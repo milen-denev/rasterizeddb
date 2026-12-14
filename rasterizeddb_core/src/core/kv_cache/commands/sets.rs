@@ -158,6 +158,11 @@ pub fn srandmember<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O) 
     if args.len() > 3 {
         return out.error(SYNTAX);
     }
+    // Repeats are allowed past the collection's size, so the count alone
+    // sizes the reply: bound it.
+    if count.is_some_and(|n| n < -(1 << 20)) {
+        return out.err(&KvError::Other("value is out of range, must be at least -1048576".into()));
+    }
     read_key(a, args[1], out, |slot, out| {
         let set = match slot.map(|s| &s.value) {
             None => return if count.is_some() { out.array(0) } else { out.null() },

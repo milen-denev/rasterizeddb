@@ -119,7 +119,7 @@ impl Topic {
         self.partitions.get(p as usize).ok_or_else(|| {
             BrokerError::new(
                 Code::NoPartition,
-                format!("topic \"{}\" has {} partitions, not {}", self.name, self.partitions.len(), p + 1),
+                format!("topic \"{}\" has {} partitions, not {}", self.name, self.partitions.len(), p as u64 + 1),
             )
         })
     }
@@ -794,6 +794,7 @@ impl Broker {
         if verify {
             let limit = topic.config.read().max_batch_bytes as usize;
             batch::check(batch, limit, true)?;
+            one_plain_batch(batch)?;
         } else if batch.len() < batch::HEADER {
             return Err(BrokerError::new(Code::BadBatch, "batch too short"));
         }
@@ -815,8 +816,23 @@ impl Broker {
     ) -> Result<Vec<(Arc<Partition>, Appended)>, BrokerError> {
         if verify {
             batch::check(batch, batch::MAX_BATCH, true)?;
+            one_plain_batch(batch)?;
         }
         let topics = self.route(exchange, key, batch)?;
+        if verify {
+            // Each topic's own limit holds for what an exchange routes to it,
+            // and is asked of all of them before any takes the batch.
+            for t in &topics {
+                let Some(topic) = self.topic_by_id(*t) else { continue };
+                let limit = topic.config.read().max_batch_bytes as usize;
+                if batch.len() > limit {
+                    return Err(BrokerError::new(
+                        Code::BadBatch,
+                        format!("batch of {} bytes passes \"{}\"'s limit of {limit}", batch.len(), topic.name),
+                    ));
+                }
+            }
+        }
         let mut out = Vec::with_capacity(topics.len());
         let n = topics.len();
         for (i, t) in topics.into_iter().enumerate() {
@@ -948,6 +964,9 @@ impl Broker {
 
     pub fn bind(&self, b: Binding) -> Result<bool, BrokerError> {
         self.check_running()?;
+        if super::trie::too_deep(b.key.as_bytes(), b'.') || super::trie::too_deep(b.key.as_bytes(), b'/') {
+            return Err(BrokerError::invalid(format!("a binding key has at most {} levels", super::trie::MAX_LEVELS)));
+        }
         let mut meta = self.meta.lock();
         let topic = self.require_topic(&b.topic)?;
         let mut xs = self.exchanges.write();
@@ -1093,4 +1112,21 @@ impl std::fmt::Debug for Topic {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Topic").field("id", &self.id).field("name", &self.name).field("partitions", &self.partitions.len()).finish()
     }
+}
+
+/// What a client's PRODUCE or PUBLISH body must be besides a valid batch:
+/// exactly that batch, uncompressed. [`batch::check`] reads the batch at the
+/// start of the buffer and ignores what follows, and the append stores the
+/// whole buffer: bytes after the batch would reach the log unchecked, as
+/// damage or as a batch nobody stamped. A compressed batch's records cannot
+/// be walked here, so its record count, which moves offsets, is unverifiable;
+/// nothing reads or writes one yet.
+pub(super) fn one_plain_batch(buf: &[u8]) -> Result<(), BrokerError> {
+    if batch::claimed_len(buf) != Some(buf.len()) {
+        return Err(BrokerError::new(Code::BadBatch, "bytes after the batch"));
+    }
+    if batch::BatchView::trusted(buf).codec() != batch::CODEC_NONE {
+        return Err(BrokerError::new(Code::BadBatch, "compressed batches are not accepted"));
+    }
+    Ok(())
 }

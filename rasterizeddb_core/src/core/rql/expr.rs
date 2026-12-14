@@ -105,6 +105,13 @@ pub enum Cond {
 pub enum Expr {
     /// A column of the row being evaluated.
     Column(SchemaField),
+    /// A condition's truth as a boolean value, the condition evaluated once:
+    /// TRUE, FALSE, or NULL for unknown. What `CASE WHEN c THEN true WHEN
+    /// NOT (c) THEN false END` means, the form a condition is written as a
+    /// value in ([`parse_case`]). Read as that `CASE`, `c` ran twice, and
+    /// with a volatile function in it the two could disagree:
+    /// `(random() < 0.8)` came out NULL for about one row in six.
+    Truth(Box<Cond>),
     /// A written constant.
     Literal {
         bytes: Vec<u8>,
@@ -778,7 +785,8 @@ pub(crate) fn cast_target(name: &str) -> Option<DbType> {
             "JSON" => DbType::JSONTEXT,
             "JSONB" => DbType::JSONB,
             "BYTEA" => DbType::BYTEA,
-            "INET" | "CIDR" => DbType::INET,
+            "INET" => DbType::INET,
+            "CIDR" => DbType::CIDR,
             "INTERVAL" => DbType::INTERVAL,
             "MACADDR" => DbType::MACADDR,
             "MACADDR8" => DbType::MACADDR8,
@@ -794,6 +802,7 @@ pub(crate) fn cast_target(name: &str) -> Option<DbType> {
             "VECTOR" => DbType::VECTOR,
             "HALFVEC" => DbType::HALFVEC,
             "SPARSEVEC" => DbType::SPARSEVEC,
+            "TSVECTOR" => DbType::TSVECTOR,
             "POLYGON" => DbType::POLYGON,
             "CIRCLE" => DbType::CIRCLE,
             "INT4RANGE" => DbType::INT4RANGE,
@@ -834,6 +843,16 @@ fn cast_to(inner: Expr, target: &str) -> Result<Expr, String> {
     // `double` alone names no type in PostgreSQL (`double precision` does).
     if target.trim().eq_ignore_ascii_case("double") {
         return Err("type \"double\" does not exist".to_string());
+    }
+    // `'fat & rat'::tsquery`: query syntax with its words as written, no
+    // stemming and no stop words: `to_tsquery('simple', …)`, which the
+    // matcher and a full-text index read as a query, each word kept as
+    // written, its case too, as PostgreSQL's input does.
+    if target.trim().eq_ignore_ascii_case("tsquery") {
+        return Ok(Expr::Call(
+            TextFunc::ToTsQuery,
+            vec![Expr::Literal { bytes: crate::core::text_search::TSQUERY_INPUT.as_bytes().to_vec(), db_type: DbType::STRING }, inner],
+        ));
     }
     // `x::integer[]`, `CAST(x AS float8[][])`: an array of the element type,
     // each element read as a typed array column holds it.
@@ -2393,8 +2412,8 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                     if args.len() == 3 {
                         args.push(Expr::Literal { bytes: 0i32.to_le_bytes().to_vec(), db_type: DbType::I32 });
                     }
-                    // No column holds a vector here: only `to_tsvector` makes one.
-                    if !matches!(args[1], Expr::Call(TextFunc::ToTsVector, _)) {
+                    // A vector: `to_tsvector(…)`, or a `tsvector` column or cast.
+                    if !matches!(args[1], Expr::Call(TextFunc::ToTsVector, _)) && static_type(&args[1]) != DbType::TSVECTOR {
                         return Err("function ts_rank(text, tsquery) does not exist".to_string());
                     }
                     Ok(Expr::Call(TextFunc::TsRank, args))
@@ -2718,6 +2737,13 @@ fn clock_keyword_type(name: &str) -> Option<&'static str> {
 /// Quoted and qualified names are left alone. PostgreSQL reserves these words,
 /// so a column may only be named one of them by quoting it, and `t.x` is always
 /// a column of `t` — folding either would replace stored data with the clock.
+/// Whether `text` is one of the value keywords written without parentheses
+/// (`current_timestamp`, `localtimestamp`, `current_date`, …): a value, never
+/// a column, wherever a select list sorts its items into the two.
+pub(crate) fn is_value_keyword(text: &str) -> bool {
+    keyword_constant(text).is_some()
+}
+
 fn keyword_constant(text: &str) -> Option<Expr> {
     let trimmed = text.trim();
     if trimmed.contains('"') || trimmed.contains('.') {
@@ -2835,6 +2861,18 @@ fn parse_case(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
     // The `ELSE` first: PostgreSQL resolves a `CASE`'s type with its default
     // result ahead of the `THEN`s, so `CASE … THEN a ELSE t END` is text.
     blank_pad_text_branches(otherwise.iter_mut().map(|b| b.as_mut()).chain(whens.iter_mut().map(|(_, e)| e)));
+    // `CASE WHEN c THEN true WHEN NOT (c) THEN false END`: the truth of `c`,
+    // evaluated once (see `Expr::Truth`).
+    if otherwise.is_none()
+        && let [(first, Expr::Literal { bytes: t, db_type: DbType::BOOL }), (Cond::Not(negated), Expr::Literal { bytes: f, db_type: DbType::BOOL })] =
+            whens.as_slice()
+        && t.as_slice() == [1]
+        && f.as_slice() == [0]
+        && format!("{first:?}") == format!("{negated:?}")
+    {
+        let (first, _) = whens.swap_remove(0);
+        return Ok(Expr::Truth(Box::new(first)));
+    }
     Ok(Expr::Case { whens, otherwise })
 }
 
@@ -3981,6 +4019,13 @@ pub fn columns_of(expr: &Expr) -> Vec<SchemaField> {
             }
             Expr::Cast(inner, _) => walk(inner, out),
             Expr::NumericCast { value, .. } | Expr::TypmodCast { value, .. } => walk(value, out),
+            Expr::Truth(cond) => {
+                for field in cond_columns(cond) {
+                    if !out.iter().any(|f| f.name == field.name) {
+                        out.push(field);
+                    }
+                }
+            }
             Expr::Case { whens, otherwise } => {
                 fn walk_cond(cond: &Cond, out: &mut Vec<SchemaField>) {
                     match cond {
@@ -4065,8 +4110,10 @@ fn unify_literal_types(args: &mut [Expr]) {
 
 pub fn static_type(expr: &Expr) -> DbType {
     match expr {
+        Expr::Truth(_) => DbType::BOOL,
         Expr::Null => DbType::STRING,
         Expr::Literal { db_type, .. } => db_type.clone(),
+        Expr::Column(field) if field.cidr => DbType::CIDR,
         Expr::Column(field) => field.db_type.clone(),
         // `->>` is text by definition; `->` stays a document.
         // Of a `json` column, `->` is the member's text too, typed `json`
@@ -4140,6 +4187,7 @@ pub fn static_type(expr: &Expr) -> DbType {
         Expr::Call(TextFunc::ArrayLength | TextFunc::ArrayNdims, _) => DbType::I32,
         Expr::Call(TextFunc::TsMatchVq | TextFunc::TsMatchTq | TextFunc::TsMatchTt, _) => DbType::BOOL,
         Expr::Call(TextFunc::TsRank, _) => DbType::F32,
+        Expr::Call(TextFunc::ToTsVector, _) => DbType::TSVECTOR,
         // The argument's own type, as PostgreSQL's `abs` family returns.
         Expr::Call(TextFunc::Abs, args) => args.first().map(static_type).unwrap_or(DbType::I32),
         // The argument's own type: what SQL Server's `ROUND` returns.
@@ -4914,7 +4962,8 @@ pub(crate) fn as_text(value: &Value) -> String {
     match value {
         Value::Null => String::new(),
         Value::Data { bytes, db_type } => match db_type {
-            DbType::STRING => String::from_utf8_lossy(bytes).to_string(),
+            // A `tsvector` is stored as its canonical text.
+            DbType::STRING | DbType::TSVECTOR => String::from_utf8_lossy(bytes).to_string(),
             DbType::CHAR => crate::core::value_codec::legacy_char_text(bytes).to_string(),
             // A document's text is its JSON, not its encoding.
             DbType::JSONB => {
@@ -5205,10 +5254,10 @@ fn call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, String> {
         // `crate::core::text_search` for why that rather than a packed layout —
         // so a `tsvector` and a `tsquery` are strings here, and `@@` compares
         // them.
-        TextFunc::ToTsVector => string(crate::core::text_search::to_tsvector(
-            &as_text(&args[0]),
-            &as_text(&args[1]),
-        )),
+        TextFunc::ToTsVector => Value::Data {
+            bytes: crate::core::text_search::to_tsvector(&as_text(&args[0]), &as_text(&args[1])).into_bytes(),
+            db_type: DbType::TSVECTOR,
+        },
         TextFunc::ToTsQuery => {
             match crate::core::text_search::to_tsquery(&as_text(&args[0]), &as_text(&args[1])) {
                 Ok(query) => string(empty_query_notice(query)),
@@ -5276,8 +5325,16 @@ fn call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, String> {
             use crate::core::text_search as ts;
             let left = as_text(&args[0]);
             let right = as_text(&args[1]);
-            let vector = if func == TextFunc::TsMatchVq { left } else { ts::to_tsvector("english", &left) };
-            let query = if func == TextFunc::TsMatchTt { ts::plainto_tsquery("english", &right) } else { right };
+            // A `tsvector` value (a column of that type, a cast) is already
+            // a vector, whatever the operator was read as from its spelling
+            // (`check::lower_text_match` reads a column name as text).
+            let is_vector = func == TextFunc::TsMatchVq || matches!(&args[0], Value::Data { db_type: DbType::TSVECTOR, .. });
+            let vector = if is_vector { left } else { ts::to_tsvector("english", &left) };
+            // Text against a vector is PostgreSQL's `text::tsquery`: read
+            // as query syntax, its words as written (`v @@ 'paid & invoice'`
+            // asks for `invoice`, not the stem `invoic`). Text against text
+            // is `plainto_tsquery` of the default configuration.
+            let query = if func == TextFunc::TsMatchTt && !is_vector { ts::plainto_tsquery("english", &right) } else { right };
             Value::Data { bytes: vec![u8::from(ts::matches(&vector, &query))], db_type: DbType::BOOL }
         }
 
@@ -5513,11 +5570,28 @@ fn call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, String> {
         // expression evaluator sees only a row. Reaching here means the call
         // survived into a context that cannot resolve it, and saying so beats
         // returning a plausible number.
+        // Over `pg_class` it is the row's `relsize` (`catalog_views`); a
+        // relation named otherwise (`pg_total_relation_size('t'::regclass)`)
+        // reads the model, as `pg_table_size` does: every file the
+        // relation owns, which is the total here.
         TextFunc::RelationSize => {
-            return Err(
-                "pg_total_relation_size is only available in a select list over pg_class"
-                    .to_string(),
-            );
+            let (oid, name) = match args.first() {
+                Some(Value::Null) | None => return Ok(Value::Null),
+                Some(v @ Value::Data { db_type: DbType::I16 | DbType::I32 | DbType::I64 | DbType::U32 | DbType::U64, .. }) => {
+                    (as_text(v).parse::<i64>().ok(), None)
+                }
+                Some(v) => {
+                    let text = as_text(v);
+                    match text.trim().parse::<i64>() {
+                        Ok(oid) => (Some(oid), None),
+                        Err(_) => (None, Some(text.trim().trim_matches('"').to_string())),
+                    }
+                }
+            };
+            return Ok(match crate::core::rql::catalog_model::relation_bytes(oid, name.as_deref()) {
+                Some(bytes) => Value::Data { bytes: bytes.to_le_bytes().to_vec(), db_type: DbType::I64 },
+                None => Value::Null,
+            });
         }
         TextFunc::ColumnSize => {
             let size = match args.first() {
@@ -5579,7 +5653,7 @@ fn empty_query_notice(query: String) -> String {
 /// tsvector` is read the other way round; a vector against text reads the
 /// text as a query.
 pub(crate) fn text_match(left: Expr, right: Expr) -> Expr {
-    let vector = |e: &Expr| matches!(e, Expr::Call(TextFunc::ToTsVector, _));
+    let vector = |e: &Expr| matches!(e, Expr::Call(TextFunc::ToTsVector, _)) || static_type(e) == DbType::TSVECTOR;
     let query = |e: &Expr| {
         matches!(
             e,
@@ -6922,6 +6996,8 @@ fn numeric_product_or_quotient(expr: &Expr) -> bool {
             whens.iter().any(|(_, r)| numeric_product_or_quotient(r))
                 || otherwise.as_deref().is_some_and(numeric_product_or_quotient)
         }
+        // A truth value, as a `CASE`'s results are read above.
+        Expr::Truth(_) => false,
         Expr::Column(_)
         | Expr::Literal { .. }
         | Expr::Null
@@ -6939,6 +7015,13 @@ fn numeric_product_or_quotient(expr: &Expr) -> bool {
 /// which cost 2–7% of the instructions of `a * 1.1` over 60k rows.
 fn reads_wide_decimal(expr: &Expr, schema: &[SchemaField]) -> bool {
     let _ = schema;
+    fn wide_cond(cond: &Cond) -> bool {
+        match cond {
+            Cond::Cmp(c) => wide(&c.left) || c.right.as_deref().is_some_and(wide),
+            Cond::And(parts) | Cond::Or(parts) => parts.iter().any(wide_cond),
+            Cond::Not(inner) => wide_cond(inner),
+        }
+    }
     fn wide(expr: &Expr) -> bool {
         match expr {
             Expr::Column(f) => {
@@ -6951,15 +7034,9 @@ fn reads_wide_decimal(expr: &Expr, schema: &[SchemaField]) -> bool {
             Expr::Cast(inner, _) => wide(inner),
             Expr::NumericCast { value, .. } | Expr::TypmodCast { value, .. } => wide(value),
             Expr::Case { whens, otherwise } => {
-                fn wide_cond(cond: &Cond) -> bool {
-                    match cond {
-                        Cond::Cmp(c) => wide(&c.left) || c.right.as_deref().is_some_and(wide),
-                        Cond::And(parts) | Cond::Or(parts) => parts.iter().any(wide_cond),
-                        Cond::Not(inner) => wide_cond(inner),
-                    }
-                }
                 whens.iter().any(|(c, r)| wide_cond(c) || wide(r)) || otherwise.as_deref().is_some_and(wide)
             }
+            Expr::Truth(cond) => wide_cond(cond),
         }
     }
     wide(expr)
@@ -8965,6 +9042,12 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
             bytes: bytes.clone(),
             db_type: db_type.clone(),
         },
+        // A `cidr` column's value is tagged as one (`DbType::CIDR`): stored,
+        // it is the bytes an `inet` would be.
+        Expr::Column(field) if field.cidr => match column_value(field, row, schema) {
+            Value::Data { bytes, db_type: DbType::INET } => Value::Data { bytes, db_type: DbType::CIDR },
+            other => other,
+        },
         Expr::Column(field) => to_engine_scale(column_value(field, row, schema), field)?,
         Expr::JsonPath {
             column,
@@ -9211,6 +9294,10 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
                 db_type: DbType::I64,
             }
         }
+        Expr::Truth(condition) => match eval_cond_3vl(condition, row, schema)? {
+            Some(truth) => Value::Data { bytes: vec![u8::from(truth)], db_type: DbType::BOOL },
+            None => Value::Null,
+        },
         Expr::Case { whens, otherwise } => {
             for (condition, result) in whens {
                 if eval_cond(condition, row, schema)? {
@@ -9752,6 +9839,36 @@ pub fn cast(value: Value, target: &DbType) -> Result<Value, String> {
     let Value::Data { bytes, db_type } = value else {
         return Ok(Value::Null);
     };
+    // To `cidr`: an address as its network, the bits right of the netmask
+    // cleared (`inet::cidr`); text read as `cidr_in` reads it, refused with
+    // such bits set. A `cidr` value is tagged `CIDR` and holds the bytes an
+    // `inet` would (`value_codec::cidr_of_inet`).
+    if *target == DbType::CIDR && db_type != DbType::CIDR {
+        return match db_type {
+            DbType::INET => crate::core::value_codec::cidr_of_inet(&bytes)
+                .map(|b| Value::Data { bytes: b.to_vec(), db_type: DbType::CIDR })
+                .ok_or_else(|| "invalid inet value".to_string()),
+            DbType::STRING | DbType::CHAR | DbType::UNKNOWN => {
+                let text = String::from_utf8_lossy(&bytes);
+                crate::core::value_codec::parse_cidr(&text).map(|b| Value::Data { bytes: b.to_vec(), db_type: DbType::CIDR })
+            }
+            other => Err(format!(
+                "cannot cast type {} to cidr",
+                crate::core::value_codec::pg_input_type_name(&other)
+            )),
+        };
+    }
+    // From `cidr`: to `inet` the same bytes; to text with its netmask.
+    if db_type == DbType::CIDR {
+        match target {
+            DbType::INET => return Ok(Value::Data { bytes, db_type: DbType::INET }),
+            DbType::STRING => {
+                let text = crate::core::value_codec::format_cidr(&bytes).ok_or_else(|| "invalid cidr value".to_string())?;
+                return Ok(Value::Data { bytes: text.into_bytes(), db_type: DbType::STRING });
+            }
+            _ => {}
+        }
+    }
     if db_type == *target {
         return Ok(Value::Data { bytes, db_type });
     }
@@ -9770,6 +9887,32 @@ pub fn cast(value: Value, target: &DbType) -> Result<Value, String> {
             crate::core::vector::encode(&numbers).ok_or("a vector cannot be empty")?
         };
         return Ok(Value::Data { bytes, db_type: target.clone() });
+    }
+    // To `tsvector`: text read as `tsvector_in` reads it (a vector made
+    // by `to_tsvector` is already its canonical text); from one, its text.
+    if *target == DbType::TSVECTOR {
+        return match db_type {
+            DbType::STRING | DbType::CHAR | DbType::UNKNOWN => {
+                let text = String::from_utf8_lossy(&bytes);
+                Ok(Value::Data {
+                    bytes: crate::core::text_search::canonical_tsvector(&text)?.into_bytes(),
+                    db_type: DbType::TSVECTOR,
+                })
+            }
+            other => Err(format!(
+                "cannot cast type {} to tsvector",
+                crate::core::value_codec::pg_input_type_name(&other)
+            )),
+        };
+    }
+    if db_type == DbType::TSVECTOR {
+        return match target {
+            DbType::STRING => Ok(Value::Data { bytes, db_type: DbType::STRING }),
+            other => Err(format!(
+                "cannot cast type tsvector to {}",
+                crate::core::value_codec::pg_input_type_name(other)
+            )),
+        };
     }
     // To `json`: text checked to be one document and kept as written; a
     // `jsonb` document as its text. A value travels as the `STRING` a `json`

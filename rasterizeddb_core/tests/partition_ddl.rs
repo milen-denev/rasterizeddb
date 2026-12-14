@@ -224,7 +224,8 @@ fn refused_shapes_write_nothing() {
         run(&db, "CREATE TABLE pd_parent (id INT PRIMARY KEY)").await.expect("parent");
 
         for (sql, names) in [
-            ("CREATE TABLE pr (k INT) PARTITION BY HASH (k)", "nullable"),
+            // A nullable key is taken since 1.2.7, as PostgreSQL takes it: NULL
+            // keys hash to one partition (`partition_tests`).
             ("CREATE TABLE pr (k INT NOT NULL, id INT, PRIMARY KEY (id)) PARTITION BY HASH (k)", "UNIQUE"),
             ("CREATE TABLE pr (k INT NOT NULL, id INT UNIQUE) PARTITION BY HASH (k)", "UNIQUE"),
             ("CREATE TABLE pr (k INT NOT NULL, id INT NOT NULL, UNIQUE (id)) PARTITION BY HASH (k)", "UNIQUE"),

@@ -521,6 +521,11 @@ pub struct TransactionManager {
     /// so an unrelated in-place overwrite starting or finishing knocked the
     /// ten-thousand-row fast path back out to L3 mid-statement.
     last_writer: CacheGuard<AtomicU64>,
+    /// Transactions committed and rolled back since this manager started
+    /// (`pg_stat_database.xact_commit`, `xact_rollback`). Padded: every
+    /// commit of every session adds to one.
+    pub committed: CacheGuard<AtomicU64>,
+    pub aborted: CacheGuard<AtomicU64>,
     /// Every live snapshot's `xmin`. See [`SnapshotRegistry`].
     snapshots: Arc<SnapshotRegistry>,
     /// Settling the status log as the process runs: the next id at which a
@@ -929,6 +934,8 @@ impl TransactionManager {
             savepoints: AtomicUsize::new(0),
             oldest_savepoint: AtomicU64::new(TxId::MAX).into(),
             last_writer: AtomicU64::new(NO_TX).into(),
+            committed: AtomicU64::new(0).into(),
+            aborted: AtomicU64::new(0).into(),
             snapshots: Arc::new(SnapshotRegistry::default()),
             next_settle_at: AtomicU64::new(0),
             settle_window: AtomicU64::new(super::status::DEFAULT_SETTLE_WINDOW),
@@ -1726,6 +1733,7 @@ impl TransactionManager {
             return;
         }
         self.status.record(tx, TxOutcome::Committed);
+        self.committed.fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
         commit_test_hooks::recorded(self, tx);
         self.retire_family(tx);
@@ -1737,6 +1745,7 @@ impl TransactionManager {
     /// no snapshot will ever see them.
     pub fn abort(&self, tx: TxId) {
         self.status.record(tx, TxOutcome::Aborted);
+        self.aborted.fetch_add(1, Ordering::Relaxed);
         // A ledger table's rows this transaction wrote are never chained,
         // nor those of its released savepoints, which only its commit would
         // have taken (they stayed pending, in memory, for good).
@@ -2251,6 +2260,16 @@ impl TransactionManager {
     /// See [`StatusLog::flush_deferred`].
     pub fn flush_deferred(&self) -> std::io::Result<()> {
         self.status.flush_deferred()
+    }
+
+    /// `tx`'s committed record, into the log ahead of its commit in memory
+    /// and unsynced; the sequence the caller's sync must reach. See
+    /// [`StatusLog::log_commit_ahead`] and [`crate::core::mvcc::commit_ahead`].
+    pub fn log_commit_ahead(&self, tx: TxId) -> std::io::Result<Option<u64>> {
+        if !self.inner.read().running.contains(&tx) {
+            return Ok(None);
+        }
+        Ok(self.status.log_commit_ahead(tx)?.map(|(_, seq)| seq))
     }
 
     /// The log every transaction outcome is recorded in: the database's own

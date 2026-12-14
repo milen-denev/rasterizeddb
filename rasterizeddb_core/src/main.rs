@@ -204,6 +204,12 @@ struct Args {
     #[arg(long = "semantic-exact", value_name = "on|off")]
     semantic_exact: Option<String>,
 
+    /// PREVIEW. Whether functions written in JavaScript (`CREATE FUNCTION …
+    /// LANGUAGE javascript`) can be created and called (default: off). The
+    /// starting value of the hot `SET CONFIG js.enabled`.
+    #[arg(long = "js", value_name = "on|off")]
+    js: Option<String>,
+
     /// Whether the server log keeps the values written into a statement's
     /// text when it logs one (a failed statement, a describe gap). `off`
     /// blanks every string literal, as a hosted server needs: the operator's
@@ -1588,6 +1594,7 @@ fn apply_saved_hot_keys(args: &Args, stored: &std::collections::BTreeMap<String,
             "semantic.enabled" => args.semantic.is_some(),
             "semantic.threads" => args.semantic_threads.is_some(),
             "semantic.exact" => args.semantic_exact.is_some(),
+            "js.enabled" => args.js.is_some(),
             "auto_compact.interval_secs" => args.auto_compact_interval_secs.is_some(),
             "auto_compact.min_slots" => args.auto_compact_min_slots.is_some(),
             "auto_compact.ratio" => args.auto_compact_ratio.is_some(),
@@ -1986,6 +1993,8 @@ fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
 }
 
 fn main() -> std::io::Result<()> {
+    // `pg_postmaster_start_time()` answers this moment.
+    rasterizeddb_core::core::rql::pg_functions::server_started();
     // First, before anything compiled for x86-64-v3 has a chance to run: on a
     // CPU without AVX2 the alternative is a SIGILL with no explanation.
     rasterizeddb_core::simds::cpu::ensure_baseline_or_exit();
@@ -2322,6 +2331,12 @@ fn main() -> std::io::Result<()> {
         match rasterizeddb_core::core::introspect::parse_bool(spec) {
             Ok(on) => rasterizeddb_core::core::semantic::set_enabled(on),
             Err(e) => return Err(std::io::Error::other(format!("--semantic: {}", e))),
+        }
+    }
+    if let Some(spec) = args.js.as_deref() {
+        match rasterizeddb_core::core::introspect::parse_bool(spec) {
+            Ok(on) => rasterizeddb_core::core::js::set_enabled(on),
+            Err(e) => return Err(std::io::Error::other(format!("--js: {}", e))),
         }
     }
     if let Some(dir) = args.semantic_model_dir.as_deref() {
@@ -2951,6 +2966,10 @@ fn main() -> std::io::Result<()> {
         match args.shard.listener() {
             Ok(Some(config)) => {
                 let catalog = catalog.clone();
+                // At the stop signal the gateways' requests are refused
+                // before effect, so a gateway holds them for the process
+                // that starts next; those running finish (`drain`, below).
+                rasterizeddb_core::shutdown::on_termination(rasterizeddb_core::core::shard::rshard::stop_admitting);
                 tokio::spawn(async move {
                     // A shard the gateways cannot reach only looks alive: its
                     // own pgwire answers, every routed statement fails. Its
@@ -3664,6 +3683,10 @@ fn main() -> std::io::Result<()> {
         if let Some(server) = mssql_server {
             server.drain(std::time::Duration::from_secs(10)).await;
         }
+        // The gateways' requests that were running answer, then their
+        // connections close.
+        #[cfg(feature = "sharding")]
+        rasterizeddb_core::core::shard::rshard::drain(std::time::Duration::from_secs(10)).await;
         // Every listener has drained and ended its sessions: the shutdown
         // clean point (docs/persistent-indexes.md §3).
         rasterizeddb_core::shutdown::seal_all(&sealing).await;

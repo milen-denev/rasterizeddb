@@ -94,28 +94,25 @@ async fn a_subquery_reading_two_joined_relations() {
     .await;
     assert_eq!(urls, vec![Some("u2".into()), Some("none".into())]);
 
-    // Over a LEFT JOIN the key is not equal on a NULL-extended row: no
-    // substitution, the statement stays refused rather than reading
-    // v.product_id where p.id is NULL.
+    // Over a LEFT JOIN the key is not equal on a NULL-extended row: the
+    // subquery is run with that row's NULLs (C has no product), not with
+    // v.product_id read where p.id is NULL. Once refused (0A000).
     exec(&pool, "INSERT INTO variants VALUES ('77777777-7777-7777-7777-777777777777', NULL, 'C')").await;
-    let left = sqlx::raw_sql(
+    let left = texts(
+        &pool,
         "SELECT (SELECT i.url FROM images i WHERE i.product_id = p.id AND i.variant_id IS DISTINCT FROM v.id ORDER BY i.ord LIMIT 1) \
          FROM variants v LEFT JOIN products p ON v.product_id = p.id ORDER BY v.code",
     )
-    .fetch_all(&pool)
     .await;
-    match left {
-        Err(sqlx::Error::Database(e)) => assert_eq!(e.code().as_deref(), Some("0A000"), "{e}"),
-        other => panic!("a LEFT JOIN's key was substituted: {other:?}"),
-    }
-    // Nor an equality under OR.
-    let or = sqlx::raw_sql(
+    assert_eq!(left, vec![Some("u1".into()), None, None]);
+    // Nor an equality under OR: C joins both products, and each pair is run.
+    let or = texts(
+        &pool,
         "SELECT (SELECT i.url FROM images i WHERE i.product_id = p.id AND i.variant_id = v.id LIMIT 1) \
          FROM variants v INNER JOIN products p ON (v.product_id = p.id OR v.code = 'C') ORDER BY v.code",
     )
-    .fetch_all(&pool)
     .await;
-    assert!(or.is_err(), "an OR'd key was substituted: {or:?}");
+    assert_eq!(or, vec![Some("u2".into()), None, None, None]);
 }
 
 /// A correlated subquery over an outer WHERE that keeps no row is an

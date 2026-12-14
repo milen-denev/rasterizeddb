@@ -296,7 +296,7 @@ fn value_to_mb(value_str: &str, db_type: &DbType) -> Option<MemoryBlock> {
         // what they accept. An unparsable literal yields an empty block rather
         // than a plausible-looking zero value.
         // `TIMESTAMP` is a `timestamp` column's literal: its zone is discarded.
-        DbType::DATETIME | DbType::TIMESTAMP | DbType::UUID | DbType::INET | DbType::DECIMAL => {
+        DbType::DATETIME | DbType::TIMESTAMP | DbType::UUID | DbType::INET | DbType::CIDR | DbType::DECIMAL => {
             match crate::core::value_codec::encode_literal(db_type, value_str) {
                 Some(bytes) => {
                     let mut mb = MEMORY_POOL.acquire(bytes.len());
@@ -406,6 +406,7 @@ fn value_to_mb(value_str: &str, db_type: &DbType) -> Option<MemoryBlock> {
         | DbType::VECTOR
         | DbType::HALFVEC
         | DbType::SPARSEVEC
+        | DbType::TSVECTOR
         | DbType::POLYGON
         | DbType::CIRCLE
         | DbType::INT4RANGE
@@ -1819,17 +1820,17 @@ pub(crate) fn insert_row_parts(
         }
         let default_owned;
         let value: &str = if value.trim().eq_ignore_ascii_case("DEFAULT") {
-            default_owned =
-                crate::core::rql::column_default::expression_for(col_name, defaults)
-                    .and_then(|e| {
-                        crate::core::rql::column_default::evaluate(
-                            e,
-                            &schema_field.db_type,
-                            database,
-                        )
-                        .ok()
-                    })
-                    .unwrap_or_else(|| "NULL".to_string());
+            let evaluated = match crate::core::rql::column_default::expression_for(col_name, defaults) {
+                Some(e) => crate::core::rql::column_default::evaluate_for_row(e, &schema_field.db_type, database),
+                None => Ok(None),
+            };
+            default_owned = match evaluated {
+                Ok(literal) => literal.unwrap_or_else(|| "NULL".to_string()),
+                Err(e) => {
+                    REFUSAL.with(|r| *r.borrow_mut() = Some(e));
+                    return None;
+                }
+            };
             &default_owned
         } else {
             value
@@ -1902,11 +1903,17 @@ pub(crate) fn insert_row_parts(
             mb.into_slice_mut().copy_from_slice(&bytes);
             mb
         } else if let Some(data) =
-            match crate::core::rql::column_default::expression_for(&field.name, defaults)
-                .and_then(|e| {
-                    crate::core::rql::column_default::evaluate(e, &field.db_type, database).ok()
-                })
-                .filter(|literal| literal != "NULL")
+            match match crate::core::rql::column_default::expression_for(&field.name, defaults) {
+                Some(e) => match crate::core::rql::column_default::evaluate_for_row(e, &field.db_type, database) {
+                    Ok(literal) => literal,
+                    Err(e) => {
+                        REFUSAL.with(|r| *r.borrow_mut() = Some(e));
+                        return None;
+                    }
+                },
+                None => None,
+            }
+            .filter(|literal| literal != "NULL")
             {
                 None => None,
                 // A default the column cannot hold refuses the row, as the
@@ -2082,6 +2089,7 @@ mod tests {
                 db_type: DbType::I32,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 4,
                 offset: 0,
                 write_order: 0,
@@ -2096,6 +2104,7 @@ mod tests {
                 db_type: DbType::STRING,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 4 + 8,
                 offset: 4,
                 write_order: 1,
@@ -2133,6 +2142,7 @@ mod tests {
             db_type: DbType::I32,
             without_time_zone: false,
             json_text: false,
+            cidr: false,
             size: 4,
             offset: 0,
             write_order: 0,
@@ -2161,6 +2171,7 @@ mod tests {
                 db_type: DbType::I32,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 4,
                 offset: 0,
                 write_order: 0,
@@ -2175,6 +2186,7 @@ mod tests {
                 db_type: DbType::STRING,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 16,
                 offset: 4,
                 write_order: 1,
@@ -2189,6 +2201,7 @@ mod tests {
                 db_type: DbType::I16,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 2,
                 offset: 20,
                 write_order: 2,
@@ -2203,6 +2216,7 @@ mod tests {
                 db_type: DbType::STRING,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 32,
                 offset: 22,
                 write_order: 3,
@@ -2217,6 +2231,7 @@ mod tests {
                 db_type: DbType::U8,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 1,
                 offset: 54,
                 write_order: 4,
@@ -2231,6 +2246,7 @@ mod tests {
                 db_type: DbType::F64,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 8,
                 offset: 55,
                 write_order: 5,
@@ -2245,6 +2261,7 @@ mod tests {
                 db_type: DbType::I64,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 8,
                 offset: 63,
                 write_order: 6,
@@ -2259,6 +2276,7 @@ mod tests {
                 db_type: DbType::STRING,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 64,
                 offset: 71,
                 write_order: 7,
@@ -2339,6 +2357,7 @@ mod tests {
                 db_type: DbType::I32,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 4,
                 offset: 0,
                 write_order: 0,
@@ -2353,6 +2372,7 @@ mod tests {
                 db_type: DbType::STRING,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 16,
                 offset: 4,
                 write_order: 1,
@@ -2367,6 +2387,7 @@ mod tests {
                 db_type: DbType::I16,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 2,
                 offset: 20,
                 write_order: 2,
@@ -2423,6 +2444,7 @@ mod tests {
                 db_type: DbType::I32,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 4,
                 offset: 0,
                 write_order: 0,
@@ -2437,6 +2459,7 @@ mod tests {
                 db_type: DbType::U8,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 1,
                 offset: 4,
                 write_order: 1,
@@ -2451,6 +2474,7 @@ mod tests {
                 db_type: DbType::STRING,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 32,
                 offset: 5,
                 write_order: 2,
@@ -2487,6 +2511,7 @@ mod tests {
                 db_type: DbType::F64,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 8,
                 offset: 0,
                 write_order: 0,
@@ -2501,6 +2526,7 @@ mod tests {
                 db_type: DbType::CHAR,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 1,
                 offset: 8,
                 write_order: 1,
@@ -2536,6 +2562,7 @@ mod tests {
                 db_type: DbType::I32,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 4,
                 offset: 0,
                 write_order: 0,
@@ -2550,6 +2577,7 @@ mod tests {
                 db_type: DbType::STRING,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 16,
                 offset: 4,
                 write_order: 1,
@@ -2599,6 +2627,7 @@ mod tests {
                 db_type: DbType::BOOL,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 1,
                 offset: 0,
                 write_order: 0,
@@ -2613,6 +2642,7 @@ mod tests {
                 db_type: DbType::BOOL,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 1,
                 offset: 1,
                 write_order: 1,
@@ -2665,6 +2695,7 @@ mod tests {
                 db_type: DbType::U64,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 8,
                 offset: 0,
                 write_order: 0,
@@ -2679,6 +2710,7 @@ mod tests {
                 db_type: DbType::STRING,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 32,
                 offset: 8,
                 write_order: 1,
@@ -2693,6 +2725,7 @@ mod tests {
                 db_type: DbType::STRING,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 32,
                 offset: 40,
                 write_order: 2,
@@ -2707,6 +2740,7 @@ mod tests {
                 db_type: DbType::F32,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 4,
                 offset: 72,
                 write_order: 3,
@@ -2721,6 +2755,7 @@ mod tests {
                 db_type: DbType::STRING,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 32,
                 offset: 76,
                 write_order: 4,
@@ -2735,6 +2770,7 @@ mod tests {
                 db_type: DbType::I32,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 4,
                 offset: 108,
                 write_order: 5,
@@ -2749,6 +2785,7 @@ mod tests {
                 db_type: DbType::STRING,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 32,
                 offset: 112,
                 write_order: 6,
@@ -2763,6 +2800,7 @@ mod tests {
                 db_type: DbType::STRING,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 32,
                 offset: 144,
                 write_order: 7,
@@ -2777,6 +2815,7 @@ mod tests {
                 db_type: DbType::U64,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 8,
                 offset: 176,
                 write_order: 8,
@@ -2791,6 +2830,7 @@ mod tests {
                 db_type: DbType::STRING,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 32,
                 offset: 184,
                 write_order: 9,
@@ -2805,6 +2845,7 @@ mod tests {
                 db_type: DbType::STRING,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 64,
                 offset: 216,
                 write_order: 10,
@@ -2819,6 +2860,7 @@ mod tests {
                 db_type: DbType::STRING,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 32,
                 offset: 280,
                 write_order: 11,
@@ -2833,6 +2875,7 @@ mod tests {
                 db_type: DbType::F32,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 4,
                 offset: 312,
                 write_order: 12,
@@ -2847,6 +2890,7 @@ mod tests {
                 db_type: DbType::U8,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 1,
                 offset: 316,
                 write_order: 13,
@@ -2861,6 +2905,7 @@ mod tests {
                 db_type: DbType::U64,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 8,
                 offset: 317,
                 write_order: 14,
@@ -2875,6 +2920,7 @@ mod tests {
                 db_type: DbType::U64,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 8,
                 offset: 325,
                 write_order: 15,
@@ -2889,6 +2935,7 @@ mod tests {
                 db_type: DbType::U8,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 1,
                 offset: 333,
                 write_order: 16,
@@ -3395,6 +3442,7 @@ mod insert_parse_bench {
             db_type,
             without_time_zone: false,
             json_text: false,
+            cidr: false,
             size,
             offset: 0,
             write_order: order,

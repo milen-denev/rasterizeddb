@@ -611,7 +611,7 @@ impl NativeSession {
     /// statement past it fails with 57014, and in a block fails the block.
     /// `None` is no bound.
     pub(crate) fn with_statement_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
-        self.statement_timeout_ms = timeout.map(|t| (t.as_millis() as u64).max(1));
+        self.statement_timeout_ms = super::native_statement_limit(timeout).map(|t| (t.as_millis() as u64).max(1));
         self
     }
 
@@ -967,7 +967,9 @@ impl NativeSession {
     /// [`Self::run_alone`].
     pub(crate) async fn needs_session_path(&self, query: &str) -> bool {
         let database = &self.database;
-        let stmt = query.trim();
+        // From its first word: the checks below read the leading words, and a
+        // note before a CREATE hid it (its creator was not made the owner).
+        let stmt = crate::core::sql_scan::after_leading_comments(query.trim());
         // Certified replication: a schema change runs in a block of its own
         // (`run_alone`), so a certification it fails is undone.
         if super::certified_ddl(stmt) {
@@ -984,6 +986,11 @@ impl NativeSession {
         if crate::core::column_crypto::touches(database, stmt) {
             return true;
         }
+        // A unique index on an expression: the session path adds the
+        // hidden columns it is kept in (`rql::expression_key`).
+        if crate::core::rql::expression_key::is_statement(stmt) {
+            return true;
+        }
         // The schema-object statements below each begin with CREATE, DROP,
         // ALTER, CALL, MERGE, GRANT, REVOKE or COMMENT, so a statement that begins
         // with a reading or writing verb is none of them. Each parser
@@ -991,6 +998,9 @@ impl NativeSession {
         // first word: an eighth of a native point query.
         let schema_object = || {
             crate::core::rql::views::parse_view_statement(stmt).is_some()
+                // `CREATE | DROP | ALTER DATABASE`: pgwire's path makes the
+                // database in the server's catalogue (`attach`), with its roles.
+                || crate::core::database::catalog::parse_database_statement(stmt).is_some()
                 || crate::core::rql::sequence_catalog::parse_sequence_statement(stmt).is_some()
                 || crate::core::rql::functions::parse_routine_statement(stmt).is_some()
                 || crate::core::rql::triggers::parse_trigger_statement(stmt).is_some()
@@ -1475,10 +1485,14 @@ impl NativeSession {
         let timeout = match timeout {
             Some(0) => None,
             Some(ms) => Some(std::time::Duration::from_millis(ms)),
-            None => listener,
+            None => super::native_statement_limit(listener),
         };
         let mut signal = crate::core::cancel::StatementCancel::new(timeout.map(|t| std::time::Instant::now() + t))
             .with_lock_timeout(lock_timeout.unwrap_or(0));
+        // A client that has gone stops its statement, as a pgwire one does.
+        if let Some(gone) = super::native_peer_watch() {
+            signal = signal.watching(gone);
+        }
         if let Some(bytes) = memory {
             signal = signal.with_memory_budget(bytes);
         }

@@ -758,12 +758,44 @@ fn aggregates_in_select_list(sql: &str) -> Result<bool, String> {
     let Some(from) = find_keyword(sql, "FROM", 0) else {
         return Ok(false);
     };
-    let list = &sql[..from];
+    // A subquery's aggregates fold its own rows: `(SELECT count(*) FROM c)`
+    // beside a correlated subquery made the outer query look grouped (42803
+    // "ungrouped column" for a query with no aggregate of its own).
+    let list = without_subqueries(&sql[..from]);
+    let list = list.as_str();
     let calls = crate::core::rql::distinct_on::calls_an_aggregate(list);
     if calls && find_keyword(list, "OVER", 0).is_some() {
         return Err("a correlated scalar subquery beside a window function is not supported yet; write it as a join".into());
     }
     Ok(calls)
+}
+
+/// `text` with each parenthesised subquery (`(SELECT …)`, `(WITH …)`,
+/// `(VALUES …)`) replaced by `(NULL)`, quoted text kept as it is.
+fn without_subqueries(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let (mut copied, mut i) = (0usize, 0usize);
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if bytes[i] == b'(' {
+            let head = text[i + 1..].trim_start();
+            let opens_query = ["SELECT", "WITH", "VALUES"].iter().any(|w| starts_with_word(head, w));
+            if opens_query && let Some(close) = crate::core::rql::expr::matching_paren(text, i) {
+                out.push_str(&text[copied..i]);
+                out.push_str("(NULL)");
+                copied = close + 1;
+                i = close + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    out.push_str(&text[copied..]);
+    out
 }
 
 /// `name` or `qualifier.name`, folded as [`subquery::outer_refs`] folds

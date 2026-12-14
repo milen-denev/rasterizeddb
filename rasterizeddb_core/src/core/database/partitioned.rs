@@ -745,13 +745,11 @@ impl Database {
         if !ct.json_columns.is_empty() {
             return Err(unsupported("JSON columns stored as shadow tables are not supported on a partitioned table yet"));
         }
+        // A nullable key column is PostgreSQL's too: a NULL key is routed by
+        // the bytes a NULL is stored as (with its flag set), so every NULL
+        // lands in one partition, and `key IS NULL` reads them all, as a
+        // condition the router cannot narrow.
         for column in key {
-            let flag = crate::core::rql::nullable::flag_column_name(column);
-            if ct.columns.iter().any(|c| c.name.eq_ignore_ascii_case(&flag)) {
-                return Err(unsupported(format!(
-                    "partition key column \"{column}\" is nullable; a partition key column must be NOT NULL"
-                )));
-            }
             if ct.generated.iter().any(|g| !g.is_deleted && g.column.eq_ignore_ascii_case(column)) {
                 return Err(unsupported(format!(
                     "partition key column \"{column}\" is generated, which is not supported"

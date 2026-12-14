@@ -915,10 +915,22 @@ impl Session {
                     if let (Ok(id), Ok(param)) = (r.u32(), r.u16()) {
                         let data = r.rest().to_vec();
                         if let Some(p) = self.statements.get_mut(&id) {
-                            p.long_data
-                                .entry(param)
-                                .or_default()
-                                .extend_from_slice(&data);
+                            // Bounded: the pieces are kept until the
+                            // statement runs, and nothing else limits how
+                            // many a client sends.
+                            let held: usize = p.long_data.values().map(Vec::len).sum();
+                            if held + data.len() <= 1 << 30 {
+                                p.long_data
+                                    .entry(param)
+                                    .or_default()
+                                    .extend_from_slice(&data);
+                            } else {
+                                // This command has no answer to carry an
+                                // error, and binding part of a value would be
+                                // a silent wrong one: the statement goes, and
+                                // its execute says it is unknown.
+                                self.statements.remove(&id);
+                            }
                         }
                     }
                     continue;
@@ -5566,7 +5578,7 @@ fn decode_params(
             out.push(None);
             continue;
         }
-        if let Some(data) = prepared.long_data.get(&(k as u16)) {
+        if let Some(data) = u16::try_from(k).ok().and_then(|k| prepared.long_data.get(&k)) {
             out.push(Some(ParamValue::Bytes(data.clone())));
             continue;
         }
@@ -5644,6 +5656,8 @@ fn decode_params(
                 let b = r.bytes(len as usize).map_err(bad)?;
                 if b.is_empty() {
                     ParamValue::Text("00:00:00".into())
+                } else if b.len() != 8 && b.len() != 12 {
+                    return Err(MyError::new(1210, "HY000", "Incorrect arguments to mysqld_stmt_execute"));
                 } else {
                     let negative = b[0] == 1;
                     let days = u32::from_le_bytes([b[1], b[2], b[3], b[4]]);
@@ -5652,7 +5666,7 @@ fn decode_params(
                     } else {
                         0
                     };
-                    let hours = days * 24 + b[5] as u32;
+                    let hours = days as u64 * 24 + b[5] as u64;
                     let mut text = format!(
                         "{}{hours:02}:{:02}:{:02}",
                         if negative { "-" } else { "" },

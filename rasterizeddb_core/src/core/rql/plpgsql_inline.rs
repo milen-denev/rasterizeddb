@@ -1,0 +1,255 @@
+//! A PL/pgSQL function body as one SQL expression, so a call whose
+//! arguments read a column (`SELECT f(price) FROM items`) is evaluated row
+//! by row by the engine itself.
+//!
+//! The interpreter (`pgwire::trigger_exec`) runs a body's statements through
+//! the session, which the statement calling the function already holds: it
+//! runs a call with constant arguments before the statement, and nothing
+//! can run it once per row in the middle of a scan. A body that only
+//! computes a value can instead be written as the expression it computes:
+//!
+//! | PL/pgSQL                               | expression                                   |
+//! |----------------------------------------|----------------------------------------------|
+//! | `DECLARE v t := e`, `v := e`           | `CAST((e) AS t)`, substituted where `v` is read |
+//! | `IF c THEN … ELSIF … ELSE … END IF`    | `CASE WHEN (c) THEN … ELSE … END`            |
+//! | `SELECT a, b INTO x, y FROM …`         | `(SELECT a FROM … LIMIT 1)` for `x`, …       |
+//! | `RETURN e`                             | `e`                                          |
+//! | `NULL;`, `RAISE NOTICE` and lower      | nothing                                      |
+//! | `BEGIN … END` without handlers         | its statements                               |
+//!
+//! The statements after an `IF` are carried into each of its branches (a
+//! branch that does not `RETURN` goes on with them), so the text can grow
+//! with nested `IF`s: past [`MAX_LEN`] the body is not inlined. A body with
+//! anything else — a loop, a write, `EXECUTE`, `PERFORM`, an exception
+//! handler, `RAISE EXCEPTION` — is not this shape: `None`, and the caller
+//! refuses the call as before. PostgreSQL's 2F005 (the end reached without
+//! `RETURN`) cannot be raised by an expression, so such a path is not
+//! inlined either, unless the function returns `void`.
+
+use crate::core::rql::triggers::{PlStmt, parse_plpgsql};
+
+/// The longest expression a body is inlined as.
+const MAX_LEN: usize = 64 * 1024;
+
+/// The expression `body` computes, its variables substituted; parameters
+/// are left as written, for the caller to substitute. `None` when the body
+/// is not of the shape this writes as one expression.
+pub(crate) fn as_expression(body: &str, return_type: &str) -> Option<String> {
+    let block = parse_plpgsql(body).ok()?;
+    let mut scope = Scope { values: Vec::new(), types: Vec::new() };
+    for (name, ty, init) in &block.declarations {
+        let name = name.to_ascii_lowercase();
+        let value = match init {
+            Some(e) => format!("CAST(({}) AS {ty})", substitute(e, &scope.values)),
+            None => format!("CAST(NULL AS {ty})"),
+        };
+        scope.types.push((name.clone(), ty.clone()));
+        scope.values.push((name, value));
+    }
+    let statements: Vec<&PlStmt> = block.body.iter().collect();
+    let void = return_type.eq_ignore_ascii_case("void");
+    let expression = compile(&statements, &scope, void)?;
+    (expression.len() <= MAX_LEN).then(|| format!("({expression})"))
+}
+
+#[derive(Clone)]
+struct Scope {
+    /// Each variable's current value, the latest binding last.
+    values: Vec<(String, String)>,
+    /// The declared type of each variable.
+    types: Vec<(String, String)>,
+}
+
+impl Scope {
+    fn bind(&mut self, name: &str, value: String) {
+        let value = match self.types.iter().rev().find(|(n, _)| n == name) {
+            Some((_, ty)) => format!("CAST(({value}) AS {ty})"),
+            None => format!("({value})"),
+        };
+        self.values.push((name.to_string(), value));
+    }
+}
+
+/// The value the statements return, from the first on, in `scope`.
+fn compile(statements: &[&PlStmt], scope: &Scope, void: bool) -> Option<String> {
+    let Some((first, rest)) = statements.split_first() else {
+        // The end with no RETURN: PostgreSQL's 2F005, unless it returns void.
+        return void.then(|| "NULL".to_string());
+    };
+    match first {
+        PlStmt::Null => compile(rest, scope, void),
+        PlStmt::Raise { level, .. } => {
+            if level.eq_ignore_ascii_case("exception") || level.is_empty() {
+                return None;
+            }
+            compile(rest, scope, void)
+        }
+        PlStmt::Return(Some(e)) => Some(substitute(e, &scope.values)),
+        PlStmt::Return(None) => void.then(|| "NULL".to_string()),
+        PlStmt::Assign { target, expr } => {
+            let target = simple_name(target)?;
+            let mut scope = scope.clone();
+            let value = substitute(expr, &scope.values);
+            scope.bind(&target, value);
+            compile(rest, &scope, void)
+        }
+        PlStmt::SelectInto { targets, query } => {
+            let values = select_into(query, targets.len())?;
+            let mut scope = scope.clone();
+            for (target, value) in targets.iter().zip(values) {
+                let target = simple_name(target)?;
+                let value = substitute(&value, &scope.values);
+                scope.bind(&target, value);
+            }
+            compile(rest, &scope, void)
+        }
+        PlStmt::Block { body, handlers } if handlers.is_empty() => {
+            let joined: Vec<&PlStmt> = body.iter().chain(rest.iter().copied()).collect();
+            compile(&joined, scope, void)
+        }
+        PlStmt::If { branches, otherwise } => {
+            let mut out = String::from("CASE");
+            for (condition, body) in branches {
+                let joined: Vec<&PlStmt> = body.iter().chain(rest.iter().copied()).collect();
+                let value = compile(&joined, scope, void)?;
+                out.push_str(&format!(" WHEN ({}) THEN ({value})", substitute(condition, &scope.values)));
+                if out.len() > MAX_LEN {
+                    return None;
+                }
+            }
+            let joined: Vec<&PlStmt> = otherwise.iter().chain(rest.iter().copied()).collect();
+            let value = compile(&joined, scope, void)?;
+            out.push_str(&format!(" ELSE ({value}) END"));
+            (out.len() <= MAX_LEN).then_some(out)
+        }
+        _ => None,
+    }
+}
+
+/// A variable's name as an assignment writes it: one identifier, lowercase.
+fn simple_name(target: &str) -> Option<String> {
+    let t = target.trim();
+    (!t.is_empty() && t.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') && !t.starts_with(|c: char| c.is_ascii_digit()))
+        .then(|| t.to_ascii_lowercase())
+}
+
+/// `SELECT a, b FROM …` (its `INTO` taken off) as one scalar subquery per
+/// item, each its first row's value, as `SELECT … INTO` assigns it.
+fn select_into(query: &str, targets: usize) -> Option<Vec<String>> {
+    let q = query.trim().trim_end_matches(';').trim_end();
+    if q.len() < 7 || !q.as_bytes()[..7].eq_ignore_ascii_case(b"SELECT ") {
+        return None;
+    }
+    let find = |k: &str| crate::core::rql::join::find_keyword(q, k, 0);
+    // A set operation's or a lock's first row is not what one item gives.
+    if ["UNION", "INTERSECT", "EXCEPT", "FOR"].iter().any(|k| find(k).is_some()) {
+        return None;
+    }
+    let list_end = find("FROM").unwrap_or(q.len());
+    let items = crate::core::sql_scan::split_top_level(&q[7..list_end], b',');
+    if items.len() != targets {
+        return None;
+    }
+    let tail = &q[list_end..];
+    let limited = find("LIMIT").is_some() || find("FETCH").is_some();
+    Some(
+        items
+            .iter()
+            .map(|item| {
+                let item = item.trim();
+                // `x AS y`: the value, not the name.
+                let item = match crate::core::rql::join::find_keyword(item, "AS", 0) {
+                    Some(at) => item[..at].trim(),
+                    None => item,
+                };
+                if tail.trim().is_empty() {
+                    item.to_string()
+                } else if limited {
+                    format!("(SELECT {item} {tail})")
+                } else {
+                    format!("(SELECT {item} {tail} LIMIT 1)")
+                }
+            })
+            .collect(),
+    )
+}
+
+/// `text` with each variable read in it replaced by its value: whole words
+/// outside literals and quoted names, not a column of a qualified name.
+fn substitute(text: &str, values: &[(String, String)]) -> String {
+    if values.is_empty() {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            let end = crate::core::sql_scan::string_literal_end(bytes, i, false);
+            out.push_str(&text[i..end]);
+            i = end;
+            continue;
+        }
+        if b == b'"' {
+            let end = crate::core::sql_scan::quoted_end(bytes, i, b'"');
+            out.push_str(&text[i..end]);
+            i = end;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let mut j = i;
+            while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_' || bytes[j] == b'$') {
+                j += 1;
+            }
+            let word = text[i..j].to_ascii_lowercase();
+            let after_dot = i > 0 && bytes[i - 1] == b'.';
+            let before_dot = bytes.get(j) == Some(&b'.');
+            let cast_type = i >= 2 && &bytes[i - 2..i] == b"::";
+            match values.iter().rev().find(|(n, _)| *n == word) {
+                Some((_, value)) if !after_dot && !before_dot && !cast_type => out.push_str(value),
+                _ => out.push_str(&text[i..j]),
+            }
+            i = j;
+            continue;
+        }
+        let ch = text[i..].chars().next().expect("in bounds");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::as_expression;
+
+    #[test]
+    fn straight_line_bodies_become_one_expression() {
+        let e = as_expression("BEGIN IF x > 0 THEN RETURN 'pos'; ELSIF x < 0 THEN RETURN 'neg'; END IF; RETURN 'zero'; END", "text")
+            .expect("inlined");
+        assert_eq!(e, "(CASE WHEN (x > 0) THEN ('pos') WHEN (x < 0) THEN ('neg') ELSE ('zero') END)");
+        let e = as_expression("DECLARE d int := 2; BEGIN d := d * x; RETURN d + 1; END", "int").expect("inlined");
+        assert_eq!(e, "(CAST((CAST((2) AS int) * x) AS int) + 1)");
+        let e = as_expression("DECLARE n bigint; BEGIN SELECT count(*) INTO n FROM t WHERE k = p; RETURN n; END", "bigint")
+            .expect("inlined");
+        assert_eq!(e, "(CAST(((SELECT count(*) FROM t WHERE k = p LIMIT 1)) AS bigint))");
+        // A literal and a qualified name keep the variable's name.
+        let e = as_expression("DECLARE v text := 'a'; BEGIN RETURN 'v' || t.v || v; END", "text").expect("inlined");
+        assert_eq!(e, "('v' || t.v || CAST(('a') AS text))");
+    }
+
+    #[test]
+    fn other_bodies_are_not_inlined() {
+        for body in [
+            "BEGIN FOR i IN 1..3 LOOP NULL; END LOOP; RETURN 1; END",
+            "BEGIN INSERT INTO t VALUES (1); RETURN 1; END",
+            "BEGIN RAISE EXCEPTION 'no'; END",
+            "BEGIN IF x THEN RETURN 1; END IF; END",
+            "BEGIN RETURN 1; EXCEPTION WHEN others THEN RETURN 2; END",
+        ] {
+            assert_eq!(as_expression(body, "int"), None, "{body}");
+        }
+        assert_eq!(as_expression("BEGIN IF x THEN RETURN; END IF; END", "void").as_deref(), Some("(CASE WHEN (x) THEN (NULL) ELSE (NULL) END)"));
+    }
+}

@@ -49,7 +49,7 @@ pub fn show_gateway(shared: &Shared) -> Vec<(String, String)> {
 /// A minimal HTTP endpoint: `GET /metrics` in the Prometheus text format,
 /// anything else the `SHOW GATEWAY` rows as plain text.
 pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr) {
-    let listener = match tokio::net::TcpListener::bind(addr).await {
+    let listener = match crate::bind_side(addr).await {
         Ok(l) => l,
         Err(e) => {
             log::error!("admin endpoint {addr}: {e}");

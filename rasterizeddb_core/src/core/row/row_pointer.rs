@@ -231,6 +231,8 @@ impl<S: StorageIO> RowPointerIterator<S> {
                 slot: offset / TOTAL_LENGTH as u64,
                 position: pointer.position,
                 length: pointer.length as u64,
+                xmin: pointer.xmin,
+                xmax: pointer.xmax,
             });
             out.push(pointer);
         }

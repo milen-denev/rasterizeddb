@@ -1007,6 +1007,29 @@ impl ApiExtension for EnterpriseApi {
         })
     }
 
+    // At a handover the store is the new process's: what this one counted
+    // while it drained goes to that one, which stores it at its next flush.
+    fn handover_export(&self) -> BoxFuture<'_, Vec<u8>> {
+        Box::pin(async move {
+            #[cfg(feature = "traffic_ledger")]
+            if let Some(l) = &self.traffic {
+                return l.export();
+            }
+            Vec::new()
+        })
+    }
+
+    fn handover_import(&self, state: Vec<u8>) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            #[cfg(feature = "traffic_ledger")]
+            if let Some(l) = &self.traffic {
+                let rows = l.import(&state);
+                log::info!("traffic ledger: {rows} row(s) taken over from the gateway that handed over");
+            }
+            let _ = state;
+        })
+    }
+
     fn load<'a>(&'a self, store: &'a rasterizeddb_client::Client) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
             let levels = stored_compression(store).await?;

@@ -294,6 +294,7 @@ fn apply_one(broker: &super::Broker, kind: u8, body: &[u8]) -> Result<(), String
             let p = topic.partition(r.u32().map_err(d)?).map_err(b)?.clone();
             let batch = r.rest();
             rasterizeddb_mq::batch::check(batch, rasterizeddb_mq::batch::MAX_BATCH, true).map_err(|e| e.to_string())?;
+            super::engine::one_plain_batch(batch).map_err(b)?;
             let v = BatchView::trusted(batch);
             match p.append_replicated(batch).map_err(b)? {
                 super::partition::Replicated::Applied | super::partition::Replicated::Duplicate => {}

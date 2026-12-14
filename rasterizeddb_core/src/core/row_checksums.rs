@@ -245,6 +245,10 @@ pub struct Verifier<S: StorageIO> {
     rows: rclite::Arc<S>,
     sidecar: StdArc<Sidecar<S>>,
     table: String,
+    /// The table's transaction manager, once versioning is on (the
+    /// table's own cell, shared): what tells a reclaimed version from a
+    /// damaged one ([`Verifier::reclaimed`]).
+    versions: StdArc<arc_swap::ArcSwapOption<crate::core::mvcc::transaction::TransactionManager>>,
 }
 
 /// Verifiers by pointers file, weakly: a dropped table's goes with it.
@@ -258,9 +262,10 @@ pub fn register_verifier<S: StorageIO>(
     rows: rclite::Arc<S>,
     sidecar: StdArc<Sidecar<S>>,
     table: &str,
+    versions: StdArc<arc_swap::ArcSwapOption<crate::core::mvcc::transaction::TransactionManager>>,
 ) -> Option<StdArc<Verifier<S>>> {
     let k = key(pointers)?;
-    let v = StdArc::new(Verifier { rows, sidecar, table: table.to_string() });
+    let v = StdArc::new(Verifier { rows, sidecar, table: table.to_string(), versions });
     VERIFIERS.insert(k, Box::new(StdArc::downgrade(&v)));
     Some(v)
 }
@@ -294,9 +299,26 @@ pub struct RowAt {
     pub slot: u64,
     pub position: u64,
     pub length: u64,
+    /// The version's creator and deleter, for [`Verifier::reclaimed`].
+    pub xmin: crate::core::mvcc::TxId,
+    pub xmax: crate::core::mvcc::TxId,
 }
 
 impl<S: StorageIO> Verifier<S> {
+    /// Whether the version `r` names is one reclamation may already have
+    /// freed: its creator aborted (a failed INSERT's row), or a delete every
+    /// snapshot has seen retired it. No reader is served such a version, and
+    /// its extent may hold another row's bytes by now, under that row's own
+    /// slot and entry, so a mismatch at it is not damage. It was: a failed
+    /// `INSERT … SELECT` left its rows behind, the next INSERT was written
+    /// into their space, and every scan of the table failed with XX001.
+    fn reclaimed(&self, r: &RowAt) -> bool {
+        match self.versions.load_full() {
+            Some(manager) => crate::core::vacuum::VersionHorizon::sample(&manager).is_reclaimable(false, r.xmin, r.xmax),
+            None => false,
+        }
+    }
+
     /// Checks every row of a scan's batch against its entry: the entries in
     /// one read, each row read whole. A row whose bytes differ from what was
     /// written fails the scan with `XX001` rather than being served; a row no
@@ -362,6 +384,9 @@ impl<S: StorageIO> Verifier<S> {
                     damaged = false;
                     break;
                 }
+            }
+            if damaged && self.reclaimed(r) {
+                damaged = false;
             }
             if damaged {
                 VERIFY_FAILURES.fetch_add(1, Ordering::Relaxed);

@@ -146,6 +146,16 @@ pub struct Config {
     /// How long a login of a paused route waits for it to open again
     /// before it is refused (`57P03`, retry).
     pub route_pause_wait: Duration,
+    /// How long a call to a shard that cannot be reached waits for it to
+    /// come back before it fails (`08006`): the length of a shard restart
+    /// a client sees as a pause. Zero (the default): it fails at once.
+    /// Only a call of which nothing was sent waits.
+    pub shard_down_wait: Duration,
+    /// Whether a shard can be held for a planned restart (`PUT
+    /// /v1/shards/{id}/hold`). On, every session counts itself while it
+    /// runs a statement or a transaction, which a hold reads. Off (the
+    /// default): a hold is refused and nothing is counted.
+    pub shard_hold: bool,
     /// Per-database fair use (limits.rs), the defaults every database gets
     /// unless the configuration API gave it its own: client sessions on
     /// this gateway (`database_max_sessions`), statements in flight
@@ -236,6 +246,8 @@ impl Default for Config {
             server_version: "17.0".to_string(),
             retries: 3,
             route_pause_wait: Duration::from_secs(30),
+            shard_down_wait: Duration::ZERO,
+            shard_hold: false,
             database_max_sessions: 0,
             database_max_in_flight: 0,
             database_in_flight_wait_ms: 5_000,
@@ -431,6 +443,14 @@ impl Config {
             }
             "server_version" => self.server_version = v.to_string(),
             "route_pause_wait_secs" => self.route_pause_wait = Duration::from_secs(num(v)?),
+            "shard_down_wait_secs" => self.shard_down_wait = Duration::from_secs(num(v)?),
+            "shard_hold" => {
+                self.shard_hold = match v {
+                    "on" | "true" | "1" => true,
+                    "off" | "false" | "0" => false,
+                    _ => return Err("on or off".into()),
+                }
+            }
             "database_max_sessions" => self.database_max_sessions = num(v)? as usize,
             "database_max_in_flight" => self.database_max_in_flight = num(v)? as usize,
             "database_in_flight_wait_ms" => self.database_in_flight_wait_ms = num(v)?,

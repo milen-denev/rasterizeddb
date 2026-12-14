@@ -39,6 +39,7 @@ mod param_infer;
 mod view_statements;
 mod sequence_statements;
 mod column_origins;
+mod type_resolver;
 mod error_position;
 mod undefined_names;
 mod type_statements;
@@ -56,7 +57,7 @@ mod session_values;
 mod advisory;
 mod pg_dump;
 mod sql_prepare;
-mod privilege_statements;
+pub(crate) mod privilege_statements;
 mod ssi_hint;
 #[cfg(test)]
 mod prepared_partition_tests;
@@ -559,7 +560,10 @@ pub async fn start_pgwire_on(
     }
 
     let tcp = match listen.tcp {
-        Some((addr, port)) => Some(TcpListener::bind(format!("{}:{}", addr, port)).await?),
+        Some((addr, port)) => {
+            LISTEN_PORT.store(port, Ordering::Relaxed);
+            Some(TcpListener::bind(format!("{}:{}", addr, port)).await?)
+        }
         None => None,
     };
 
@@ -727,6 +731,8 @@ struct Accepted {
     sock: PgSock,
     peer: String,
     peer_uid: Option<u32>,
+    /// The client's address over TCP, for `pg_stat_activity`.
+    peer_addr: Option<std::net::SocketAddr>,
 }
 
 /// The next connection on the TCP listener, or never if there is none.
@@ -739,6 +745,7 @@ async fn accept_tcp(listener: Option<&TcpListener>) -> io::Result<Accepted> {
         sock: PgSock::Tcp(stream),
         peer: peer.to_string(),
         peer_uid: None,
+        peer_addr: Some(peer),
     })
 }
 
@@ -759,6 +766,7 @@ async fn accept_unix(side: Option<&UnixSide>) -> io::Result<Accepted> {
         sock: PgSock::Unix(stream),
         peer,
         peer_uid: Some(credentials.uid()),
+        peer_addr: None,
     })
 }
 
@@ -911,6 +919,7 @@ async fn serve_pgwire(
             sock: stream,
             peer,
             peer_uid,
+            peer_addr,
         } = match accepted {
             Ok(accepted) => {
                 if failed_accepts > 0 {
@@ -1037,6 +1046,7 @@ async fn serve_pgwire(
                 handshake_finished: StdArc::new(AtomicBool::new(false)),
                 limits,
                 peer_uid,
+                peer_addr,
             };
             if let Err(e) =
                 handle_connection(catalog, stream, acceptor, tls_mode, auth, &context).await
@@ -1451,6 +1461,8 @@ struct ConnectionContext {
     /// The operating-system user of a caller on the unix socket, as the
     /// kernel reports it. `None` over TCP. What peer authentication checks.
     peer_uid: Option<u32>,
+    /// The client's address over TCP (`pg_stat_activity.client_addr`).
+    peer_addr: Option<std::net::SocketAddr>,
 }
 
 /// A stream that fails with `TimedOut` once the handshake deadline passes,
@@ -2422,6 +2434,15 @@ where
     let mut key = [0u8; 4];
     crate::auth::fill_random(&mut key);
     let registration = crate::core::cancel::register_session(key);
+    {
+        let mut a = registration.session.activity.lock().unwrap_or_else(|e| e.into_inner());
+        a.user = principal.name.clone();
+        a.database = database.name.clone();
+        a.application_name = parameters.get("application_name").cloned().unwrap_or_default();
+        a.client_addr = context.peer_addr.map(|p| p.ip());
+        a.client_port = context.peer_addr.map(|p| p.port());
+        a.state = "idle";
+    }
     send_startup_responses(stream, registration.pid, registration.key).await?;
     // The session is established; from here a quiet client is an idle
     // session, bounded (if at all) by the idle timeouts instead.
@@ -2436,7 +2457,8 @@ where
         startup_shape_change(parameters),
         startup_statement_memory(parameters),
     );
-    SESSION_CANCEL
+    let viewer = crate::core::cancel::Viewer { user: principal.name.clone(), superuser: principal.superuser };
+    crate::core::cancel::VIEWER.scope(viewer, SESSION_CANCEL
         .scope(
             registration.session.clone(),
             run_message_loop(
@@ -2449,7 +2471,7 @@ where
                 startup_timeout,
                 registration.pid,
             ),
-        )
+        ))
         .await
 }
 
@@ -2527,6 +2549,27 @@ static DEFAULT_STATEMENT_TIMEOUT_MS: std::sync::atomic::AtomicU64 = std::sync::a
 
 pub fn set_default_statement_timeout_ms(ms: u64) {
     DEFAULT_STATEMENT_TIMEOUT_MS.store(ms, Ordering::Relaxed);
+}
+
+/// A native statement's bound: its listener's (the request timeout, or
+/// none for a gateway's connection) and the server's `statement_timeout`
+/// (`--statement-timeout-ms`), whichever is shorter. Native statements ran
+/// under the listener's alone: a server started with a 30 s statement
+/// timeout let a gateway's native statement wait on a lock for ever, and
+/// every statement on its table queued behind it.
+pub(crate) fn native_statement_limit(listener: Option<std::time::Duration>) -> Option<std::time::Duration> {
+    let server = default_statement_timeout().map(std::time::Duration::from_millis);
+    match (listener, server) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
+/// The client of the running native request has gone, as rastcp's probe of
+/// its connection sees it (`rastcp::peer`); `None` outside a native request.
+fn native_peer_watch() -> Option<Box<dyn Fn() -> bool + Send + Sync>> {
+    let probe = rastcp::peer::current()?;
+    Some(Box::new(move || probe.gone()))
 }
 
 fn default_statement_timeout() -> Option<u64> {
@@ -2780,6 +2823,13 @@ pub(crate) fn privileged_statement(stmt: &str) -> Option<&'static str> {
         // or store already registered is this database's business; adding
         // a location (a path the server writes to) or a store is the
         // server's.
+        // Any of them, `SHOW STORAGE` included, for another database (`…
+        // FOR DATABASE <name>`) is the operator's.
+        // Without storage pools there is no such statement to place a
+        // table with, so every `STORAGE` statement stays the server's.
+        #[cfg(feature = "storage_pools")]
+        ("STORAGE", _) | ("SHOW", "STORAGE") if crate::core::storage::sql::for_database(trimmed).is_some() => Some("STORAGE"),
+        #[cfg(feature = "storage_pools")]
         ("STORAGE", "PLACE") | ("STORAGE", "MOVE") | ("STORAGE", "SET") | ("STORAGE", "REBALANCE") => Some("STORAGE PLACE"),
         ("STORAGE", _) => Some("STORAGE"),
         ("REPLICATION", _) => Some("REPLICATION"),
@@ -6017,7 +6067,28 @@ fn substitute_placeholders(sql: &str, stand_in: &str) -> String {
                     }
                     // `i` and `j` sit on ASCII bytes, so both are boundaries.
                     out.push_str(&sql[copied..i]);
-                    out.push_str(stand_in);
+                    // An array's place takes an array: `$1::text[]`, and the
+                    // whole argument of `ANY`/`ALL`/`SOME`. With a scalar
+                    // there, `… = ANY($1) GROUP BY …` and `unnest($1::int[])`
+                    // described as nothing under every stand-in, and sqlx
+                    // read the rows without column names.
+                    let after = sql[j..].trim_start();
+                    let array_cast = after.strip_prefix("::").is_some_and(|rest| {
+                        let name_end = rest
+                            .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == ' '))
+                            .unwrap_or(rest.len());
+                        rest[name_end..].starts_with("[]")
+                    });
+                    let before = sql[..i].trim_end();
+                    let quantified = after.starts_with(')')
+                        && before.strip_suffix('(').is_some_and(|head| {
+                            let head = head.trim_end().to_ascii_uppercase();
+                            ["ANY", "ALL", "SOME"].iter().any(|w| {
+                                head.strip_suffix(w)
+                                    .is_some_and(|h| !h.ends_with(|c: char| c.is_ascii_alphanumeric() || c == '_'))
+                            })
+                        });
+                    out.push_str(if array_cast || quantified { "'{}'" } else { stand_in });
                     i = j;
                     copied = j;
                 } else {
@@ -6370,6 +6441,8 @@ pub(crate) async fn describe_query(
         std::borrow::Cow::Borrowed(stmt)
     };
     let flat = crate::core::sql_scan::flatten_whitespace(&uncommented).into_owned();
+    // A quoted name's spaces, as `rewrite_statement_text` stores them.
+    let flat = crate::core::sql_scan::spaced_identifiers(&flat).unwrap_or(flat);
     // `search(...)`, its score, highlight and snippet, as the statement
     // runs (`search::sql::rewrite_query`). Left out, a prepared search with
     // one of them in its list was described as nothing and sent its rows
@@ -6386,6 +6459,11 @@ pub(crate) async fn describe_query(
         catalog = text;
     }
     if let std::borrow::Cow::Owned(text) = crate::core::sql_scan::like_quantified_arrays(&catalog) {
+        catalog = text;
+    }
+    // As it runs: `x = ANY(ARRAY(SELECT …))` is `x = ANY(SELECT …)`. Left
+    // out, a grouped statement filtered by one ran but described as NoData.
+    if let Some(text) = crate::core::sql_scan::quantified_array_operators(&catalog) {
         catalog = text;
     }
     if let std::borrow::Cow::Owned(text) = crate::core::sql_scan::within_group(&catalog) {
@@ -6405,6 +6483,7 @@ pub(crate) async fn describe_query(
         crate::core::sql_scan::having_without_group as fn(&str) -> Option<String>,
         crate::core::sql_scan::scalar_subqueries_in_join_conditions,
         crate::core::sql_scan::keyword_spellings,
+        crate::core::sql_scan::timezone_calls,
         crate::core::sql_scan::computed_reg_casts,
         crate::core::sql_scan::bare_select_aliases,
         crate::core::sql_scan::constant_order_terms,
@@ -6475,7 +6554,11 @@ pub(crate) async fn describe_query(
     let expanded_views;
     let stmt = match crate::core::rql::views::expand(database, stmt, None, Default::default()).await {
         Ok(Some(text)) => {
-            expanded_views = text;
+            // A function a view's query calls, as the execute path puts it in.
+            expanded_views = match crate::core::rql::functions::inline_calls(database, &text, None, None, false).await {
+                Ok(Some(inlined)) => inlined,
+                _ => text,
+            };
             expanded_views.as_str()
         }
         _ => stmt,
@@ -6639,9 +6722,9 @@ pub(crate) async fn describe_query(
             };
             // As it runs (`lateral::materialize`).
             let item = crate::core::rql::lateral::fold_inner_join_keys(&text, item, database);
-            let body = match crate::core::rql::lateral::outer_references(&text, &item) {
-                Ok(Some(outer)) => crate::core::rql::lateral::null_body(database, &item, &outer).await.ok(),
-                Ok(None) => Some(item.body.clone()),
+            let body = match crate::core::rql::lateral::every_outer_reference(&text, &item) {
+                Ok(outers) if outers.is_empty() => Some(item.body.clone()),
+                Ok(outers) => crate::core::rql::lateral::null_body_over(database, &item, &outers).await.ok(),
                 Err(_) => None,
             };
             let columns = match body {
@@ -6662,6 +6745,18 @@ pub(crate) async fn describe_query(
             relations.push((name, scratch_fields(&columns)));
         }
         if described_all {
+            // A computed item beside the LATERAL ones (`… CROSS JOIN LATERAL
+            // (…) s JOIN unnest($2::text[]) AS ind(name) ON ind.name =
+            // s.suffix`): named as the relation it is materialised as, or
+            // neither resolver below knows it and a prepared statement sent
+            // its rows with no column names.
+            for index in 0..16usize {
+                let Some(item) = crate::core::rql::table_functions::next_item(&text) else { break };
+                let Ok(columns) = crate::core::rql::table_functions::columns_of(&item) else { break };
+                let name = format!("__described_fn_{index}");
+                text = format!("{}{} {}{}", &text[..item.start], name, item.alias, &text[item.end..]);
+                relations.push((name, scratch_fields(&columns)));
+            }
             if let Some(described) = Box::pin(describe_resolved(database, &text, &relations)).await? {
                 return Ok(Some(described));
             }
@@ -6707,6 +6802,12 @@ pub(crate) async fn describe_query(
     // …) v(x)`), and a select list that is only such a call: described as
     // the relation the executor materialises for it, from its constant
     // arguments, without creating anything.
+    //
+    // What that pass named is kept for the derived tables' pass below: a
+    // statement with both (`FROM (SELECT …) q JOIN unnest($1::text[]) AS
+    // n(name) ON …`) was described by neither, and a prepared one sent its
+    // rows with no column names.
+    let mut computed_named: Option<(String, Vec<(String, ScratchFields)>)> = None;
     {
         let mut text = crate::core::rql::table_functions::select_list_form(stmt).unwrap_or_else(|| stmt.to_string());
         let mut relations: Vec<(String, ScratchFields)> = Vec::new();
@@ -6731,6 +6832,7 @@ pub(crate) async fn describe_query(
             if let Some(described) = Box::pin(describe_resolved(database, &text, &relations)).await? {
                 return Ok(Some(described));
             }
+            computed_named = Some((text, relations));
         }
     }
     //
@@ -6740,8 +6842,8 @@ pub(crate) async fn describe_query(
     // or beside one (`FROM (…) a JOIN (…) b`) was described as `NoData` and
     // its rows then sent anyway ("DataRow field count does not match").
     {
-        let mut rewritten = stmt.to_string();
-        let mut relations: Vec<(String, ScratchFields)> = Vec::new();
+        let (mut rewritten, mut relations) = computed_named.unwrap_or_else(|| (stmt.to_string(), Vec::new()));
+        let computed = relations.len();
         for _ in 0..16usize {
             let Some((start, end, inner, alias)) = crate::core::rql::cte::next_derived_table(&rewritten) else {
                 break;
@@ -6756,7 +6858,7 @@ pub(crate) async fn describe_query(
             let columns = with_collation_companions(database, &inner, columns);
             relations.push((scratch, scratch_fields(&columns)));
         }
-        if !relations.is_empty() {
+        if relations.len() > computed {
             if let Some((fields, is_select)) = Box::pin(describe_resolved(database, &rewritten, &relations)).await? {
                 return Ok(Some((widen_union_fields(database, stmt, &[], fields).await?, is_select)));
             }
@@ -6942,6 +7044,16 @@ async fn cte_relations(
                 Some(described) => Some(described),
                 None => Box::pin(describe_over_derived(database, &typed, &relations)).await?,
             };
+        }
+        // A body reading no earlier CTE is a statement of its own, described
+        // through every pass (`describe_query`): one the two resolvers above
+        // do not take (a grouped body filtered by `x = ANY(SELECT … FROM t,
+        // unnest(t.xs) …)`) left the statement described as NoData, its rows
+        // sent with no column names.
+        if described.is_none()
+            && !relations.iter().any(|(name, _)| crate::core::sql_scan::contains_ignore_ascii_case(body, name.as_bytes()))
+        {
+            described = Box::pin(describe_query(database, body)).await.ok().flatten();
         }
         match described {
             // A body that is itself a `UNION` is materialised with its rows
@@ -7375,7 +7487,33 @@ async fn describe_resolved(
 
     let purpose = match recognize_query_purpose(stmt) {
         Some(p) => p,
-        None => return Ok(None),
+        None => {
+            // A FROM-less list whose scalar subquery reads a catalogue
+            // relation (`SELECT (SELECT rolsuper FROM pg_roles WHERE …)`):
+            // no statement the engine knows until that relation is built
+            // and the subquery answered. It was described as nothing, and
+            // the row that followed had no description.
+            if crate::core::rql::catalog_views::view_of_statement(stmt).is_some()
+                && let Ok(Some(built)) = crate::core::rql::catalog_views::materialize(
+                    stmt,
+                    database,
+                    crate::core::mvcc::transaction::FROZEN_TX,
+                    None,
+                )
+                .await
+            {
+                let described = if crate::core::rql::catalog_views::view_of_statement(&built.rewritten).is_some() {
+                    Ok(None)
+                } else {
+                    Box::pin(describe_query(database, &built.rewritten)).await
+                };
+                crate::core::rql::cte::drop_temps(database, &built.temps, crate::core::mvcc::transaction::FROZEN_TX).await;
+                if let Ok(Some(described)) = described {
+                    return Ok(Some(described));
+                }
+            }
+            return Ok(None);
+        }
     };
 
     // A catalogue view does not exist until the statement runs, so the arms
@@ -7671,6 +7809,9 @@ async fn describe_resolved(
             let Some(table) = database.schema_view(&name) else {
                 return Ok(Some((Vec::new(), false)));
             };
+            // As the statement's own description reads it (`result_description`).
+            let over_join = crate::core::rql::executor::returning_described_over_join(sql, database);
+            let sql = over_join.as_deref().unwrap_or(sql);
             match crate::core::rql::lexer_ir::returning_columns(sql, &table.schema().fields) {
                 Some(Ok(cols)) => {
                     let fields = cols
@@ -8225,7 +8366,21 @@ where
             {
                 return fail_statement(state, stream, "42704", &format!("role \"{owner}\" does not exist")).await;
             }
+            // An anonymous trust caller (a native or in-process session that
+            // named no role: an embedding with no password) administers a
+            // database with no roles, and only one. A database it makes from
+            // one stays without roles too: seeded with the bootstrap role, it
+            // would leave its own creator only what PUBLIC is granted, which
+            // under PostgreSQL 15's default cannot even create a table.
+            let roleless = encryption.is_none()
+                && !state.principal.authenticated
+                && state.principal.name.is_empty()
+                && match &session_db {
+                    Some(db) => crate::auth::all_roles(db).await.is_empty(),
+                    None => false,
+                };
             let roles = match session_db {
+                _ if roleless => None,
                 Some(db) if encryption.is_some() => Some((db, owner.clone().into_iter().collect())),
                 Some(db) if crate::auth::create_database_roles() == "owner" => {
                     let mut keep = vec![state.principal.name.clone()];
@@ -8274,7 +8429,9 @@ where
                     }
                     // No bootstrap role in a customer-controlled database: only its
                     // relations' owner is settled.
-                    let seeded = if encryption.is_some() {
+                    let seeded = if roleless {
+                        Ok(())
+                    } else if encryption.is_some() {
                         crate::auth::prepare_owners(&database, owner.as_deref().unwrap_or("")).await;
                         Ok(())
                     } else {
@@ -8731,7 +8888,11 @@ where
             Some(watch) => {
                 std::sync::Arc::new(base.watching(Box::new(move || watch.gone())))
             }
-            None => std::sync::Arc::new(base),
+            // A native session's statement: its rastcp connection's probe.
+            None => match native_peer_watch() {
+                Some(gone) => std::sync::Arc::new(base.watching(gone)),
+                None => std::sync::Arc::new(base),
+            },
         }
     };
 
@@ -8742,7 +8903,10 @@ where
     // signal no one reads instead of stopping the next statement. Set here,
     // above the query-stats paths, for the reason the scope below is.
     let _published = SESSION_CANCEL
-        .try_with(|session| session.publish(cancel.clone()))
+        .try_with(|session| {
+            session.statement_started(stmt);
+            session.publish(cancel.clone())
+        })
         .ok();
 
     // The statement is **not** dropped when the client goes: it is asked to
@@ -9498,7 +9662,11 @@ fn watch_step(
                 let mut query_row = l.query_row.clone();
                 query_row.where_clause = l.template.render(lits);
                 let point = match &l.index {
-                    LearnedIndex::Ready(plan) => plan.bind(lits, query_row.where_clause.as_str().into()),
+                    // A partitioned table's derivation is the express lane's:
+                    // the executor routes by `key` and reads the partition.
+                    LearnedIndex::Ready(plan) if l.route.is_none() => {
+                        plan.bind(lits, query_row.where_clause.as_str().into())
+                    }
                     _ => None,
                 };
                 WatchStep::Run(PreparedRun {
@@ -9526,7 +9694,11 @@ fn watch_step(
                 query_row.where_clause = l.template.render(lits);
                 // Checked for exactly these literals (`settle_index`).
                 let point = match &l.index {
-                    LearnedIndex::Ready(plan) => plan.bind(lits, query_row.where_clause.as_str().into()),
+                    // A partitioned table's derivation is the express lane's:
+                    // the executor routes by `key` and reads the partition.
+                    LearnedIndex::Ready(plan) if l.route.is_none() => {
+                        plan.bind(lits, query_row.where_clause.as_str().into())
+                    }
                     _ => None,
                 };
                 WatchStep::Run(PreparedRun {
@@ -9920,10 +10092,9 @@ fn learn_into(
                 let same: Vec<bool> = literals.iter().zip(&l.literals).map(|(a, b)| a == b).collect();
                 l.pinned = if same.iter().any(|s| *s) { same } else { Vec::new() };
                 l.route = learn_route(database, &l, &columns, &literals);
-                l.index = match &l.route {
-                    Some(_) => LearnedIndex::None,
-                    None => derive_index(database, &l, &columns, &literals),
-                };
+                // On a partitioned table only where its key routes, and then
+                // only for the express lane (`point` below stays unset).
+                l.index = derive_index(database, &l, &columns, &literals);
                 let mut query_row = query_row;
                 query_row.where_clause = String::new();
                 l.query_row = query_row;
@@ -10023,8 +10194,37 @@ fn derive_index(
     columns: &[String],
     literals: &[String],
 ) -> LearnedIndex {
-    let Some(crate::core::database::Relation::Plain(table)) = database.relation(&l.table_name) else {
-        return LearnedIndex::None;
+    let table = match database.relation(&l.table_name) {
+        Some(crate::core::database::Relation::Plain(table)) => table,
+        // A partitioned table whose key this statement routes (`l.route`):
+        // a unique index every partition has, holding the partition key, so
+        // one key is one partition's. Read from a partition open now; the
+        // check (`check_index`) reads the one each verifying key routes to.
+        Some(crate::core::database::Relation::Partitioned(pt)) if l.route.is_some() => {
+            let Some((_, part)) = pt.open_partitions_now().into_iter().next() else {
+                return LearnedIndex::None;
+            };
+            let Ok(spec) = pt.spec() else {
+                return LearnedIndex::None;
+            };
+            let name: StdArc<str> = pt.shell().schema.name.as_str().into();
+            let holds_the_partition_key = |key: &Vec<(u32, DbType, StdArc<str>)>| {
+                spec.levels().iter().all(|level| key.iter().any(|(wo, ty, _)| *wo == level.write_order && *ty == level.db_type))
+            };
+            return part
+                .point_indexes()
+                .unwrap_or_default()
+                .iter()
+                .filter(|key| holds_the_partition_key(key))
+                .find_map(|key| crate::core::rql::prepared::IndexPlan::derive(name.clone(), key, columns))
+                .map_or(LearnedIndex::None, |mut plan| {
+                    let pins: Vec<(usize, &str)> =
+                        plan.slots.iter().zip(&plan.names).map(|(slot, name)| (slot.param, &**name)).collect();
+                    plan.exact = l.template.pins_exactly(&pins);
+                    LearnedIndex::Pending { plan, second: literals.to_vec() }
+                });
+        }
+        _ => return LearnedIndex::None,
     };
     let name: StdArc<str> = table.schema.name.as_str().into();
     // A table that cannot answer (a shell) has no index to derive from.
@@ -10080,9 +10280,7 @@ fn pending_index(prepared: &PreparedSelect) -> Option<IndexCheck> {
 /// candidates by index either way (an index not ready, loading) keeps
 /// nothing.
 async fn check_index(database: &Arc<Database>, check: &IndexCheck) -> bool {
-    let Some(crate::core::database::Relation::Plain(table)) = database.relation(&check.table_name) else {
-        return false;
-    };
+    let relation = database.relation(&check.table_name);
     if database.slot_shape_epoch(&check.table_name) != Some(check.shape_epoch) {
         return false;
     }
@@ -10092,6 +10290,45 @@ async fn check_index(database: &Arc<Database>, check: &IndexCheck) -> bool {
             return false;
         };
         let levels: Vec<(u32, DbType, &[u8])> = key.levels.iter().map(|(w, t, b)| (*w, t.clone(), &b[..])).collect();
+        // The table the key's rows are in: a plain table's own, or the one
+        // partition a partitioned table's key routes to, materialized and
+        // opened. Both verifying keys must reach one.
+        let table = match &relation {
+            Some(crate::core::database::Relation::Plain(table)) => table.clone(),
+            Some(crate::core::database::Relation::Partitioned(pt)) => {
+                let Ok(spec) = pt.spec() else {
+                    return false;
+                };
+                let Some(routed) = spec
+                    .levels()
+                    .iter()
+                    .map(|level| levels.iter().find(|(wo, ty, _)| *wo == level.write_order && *ty == level.db_type).cloned())
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return false;
+                };
+                let Some(range) = pt.keyed_range(pt.uid(), &routed) else {
+                    return false;
+                };
+                let Ok(epoch) = pt.epoch() else {
+                    return false;
+                };
+                let Ok(planned) = pt.materialized_in(&epoch, range) else {
+                    return false;
+                };
+                let [(pid, open)] = planned.as_slice() else {
+                    return false;
+                };
+                match open {
+                    Some(table) => table.clone(),
+                    None => match pt.open_part(*pid).await {
+                        Ok(table) => table,
+                        Err(_) => return false,
+                    },
+                }
+            }
+            _ => return false,
+        };
         let names: Vec<&str> = key.names.iter().map(|n| &**n).collect();
         // The clause itself must pin the key, column by column, by equality
         // (`Table::pins_key_by_equality`). The comparison of candidates
@@ -10483,6 +10720,12 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Cow::Owned(flat) = crate::core::sql_scan::flatten_whitespace(&stmt) {
         stmt = Cow::Owned(flat);
     }
+    // `"Report Id"`: a quoted name's spaces as the stand-in every reader
+    // downstream takes whole (`sql_scan::spaced_identifiers`). Such a column
+    // was refused at CREATE TABLE, because those readers cut it at the space.
+    if let Some(text) = crate::core::sql_scan::spaced_identifiers(&stmt) {
+        stmt = Cow::Owned(text);
+    }
     // `search_text` (`core::search`): the type in a table's DDL, and
     // `search(...)` with its score, highlight and snippet in a query, before
     // anything below reads the statement.
@@ -10541,6 +10784,10 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::sql_scan::keyword_spellings(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `timezone(zone, value)` is `value AT TIME ZONE zone` (`sql_scan::timezone_calls`).
+    if let Some(text) = crate::core::sql_scan::timezone_calls(&stmt) {
+        stmt = Cow::Owned(text);
+    }
     // `(…)::regclass` of a computed name (`sql_scan::computed_reg_casts`).
     if let Some(text) = crate::core::sql_scan::computed_reg_casts(&stmt) {
         stmt = Cow::Owned(text);
@@ -10593,6 +10840,11 @@ pub(crate) fn rewrite_statement_text<'a>(
     // `x ILIKE ANY ('{…}')` as an OR of one match per pattern
     // (`sql_scan::like_quantified_arrays`).
     if let Cow::Owned(text) = crate::core::sql_scan::like_quantified_arrays(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `x <<= ANY('{…}'::inet[])` and `'{…}'::text[]::inet[]`
+    // (`sql_scan::quantified_array_operators`).
+    if let Some(text) = crate::core::sql_scan::quantified_array_operators(&stmt) {
         stmt = Cow::Owned(text);
     }
     // `percentile_cont(f) WITHIN GROUP (ORDER BY x)` as the ordered call
@@ -10937,6 +11189,14 @@ where
     if let Some(pairs) = column_origins::sqlx_origin_pairs(stmt) {
         return column_origins::answer(database, stream, &pairs, omit_description).await;
     }
+    // sqlx's query for a type it does not know by OID (a `tsvector`, an
+    // enum), whose record array the engine cannot make (`type_resolver`).
+    if let Some(query) = type_resolver::sqlx_type_lookup(stmt) {
+        return match type_resolver::lookup(database, state, &query).await? {
+            Ok(rows) => type_resolver::send(stream, &rows, omit_description).await,
+            Err(e) => fail_statement(state, stream, sqlstate_for(&e), &e).await,
+        };
+    }
     // `pg_dump`'s catalogue queries, answered from the catalogue model
     // (`pg_dump`): only in its session, which turned `synchronize_seqscans`
     // off as it connected.
@@ -11215,6 +11475,13 @@ where
 
     // Temporary tables (`temp_tables`): created here, and every reference to
     // one written as its real name before anything else reads the text.
+    // TEMPORARY on the database, PUBLIC's until revoked from it.
+    if !state.view_internal
+        && let Some((code, message)) = privilege_statements::schema_create_gate(database, state, stmt).await
+    {
+        fail_statement(state, stream, code, &message).await?;
+        return Ok(());
+    }
     if temp_tables::handle_create(database, state, stream, stmt).await? {
         return Ok(());
     }
@@ -11302,6 +11569,11 @@ where
     // Views (`core::rql::views`): their own statements are answered here,
     // table DDL is checked against them, and a statement reading one is
     // given its query as a derived table, before anything else plans it.
+    // A view and a sequence are answered here, before the privilege check
+    // a table's CREATE passes: making one needs CREATE on the schema too.
+    if let Some((code, message)) = privilege_statements::schema_create_gate(database, state, stmt).await {
+        return fail_statement(state, stream, code, &message).await;
+    }
     if let Some(parsed) = crate::core::rql::views::parse_view_statement(stmt) {
         return view_statements::handle_view_statement(database, state, stream, parsed).await;
     }
@@ -11373,6 +11645,21 @@ where
     if !state.view_internal && catalog_guards(database, state, stream, stmt).await? {
         return Ok(());
     }
+    // A PL/pgSQL function with more to its body than a RETURN, called with
+    // constant arguments: run first, its value in the call's place.
+    let plpgsql_ran;
+    let stmt = match trigger_exec::run_plpgsql_calls(database, state, stmt).await? {
+        Ok(None) => stmt,
+        Ok(Some(text)) => {
+            crate::core::rql::prepared::note_rewritten();
+            plpgsql_ran = text;
+            plpgsql_ran.as_str()
+        }
+        Err((code, message)) => {
+            fail_statement(state, stream, &code, &message).await?;
+            return Ok(());
+        }
+    };
     let prepared_sequences;
     // Checked as the session's role, unless it administers or this is the
     // engine's own statement (a view's or a routine's expansion).
@@ -11467,6 +11754,18 @@ where
             Ok(None) => stmt,
             Ok(Some(text)) => {
                 crate::core::rql::prepared::note_rewritten();
+                // A function a view's query calls is put in here: the view's
+                // text is new to this statement, and its calls were not there
+                // when the statement's own were put in. As the view's, not
+                // the reader's: EXECUTE is not asked of who reads the view.
+                let text = match crate::core::rql::functions::inline_calls(database, &text, state.current_tx(), None, false).await {
+                    Ok(Some(inlined)) => inlined,
+                    Ok(None) => text,
+                    Err((code, message)) => {
+                        fail_statement(state, stream, code, &message).await?;
+                        return Ok(());
+                    }
+                };
                 // Through the rewrites again: the derived tables are new text.
                 match rewrite_statement_text(database, &text) {
                     Ok(again) => {
@@ -11642,6 +11941,29 @@ where
     // A unique index is a constraint; rewritten into the ALTER TABLE the engine
     // enforces before anything else looks at the statement. It is still tagged
     // and refused in a read-only block as the CREATE INDEX the client sent.
+    // A unique index on an expression (`rql::expression_key`): each
+    // expression gets its hidden generated column first, added by this
+    // session so that a block which rolls back takes it too, and the index
+    // is then the ordinary key over those columns.
+    let expression_keyed;
+    let stmt = match crate::core::rql::expression_key::plan(database, stmt) {
+        Ok(None) => stmt,
+        Ok(Some(plan)) => {
+            for add in &plan.adds {
+                if let Err(e) = Box::pin(view_statements::run_internal_ddl(database, state, add)).await? {
+                    return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+                }
+            }
+            expression_keyed = plan.statement;
+            expression_keyed.as_str()
+        }
+        // PostgreSQL's code for a volatile index expression; anything else
+        // refused here is a kind of expression not indexed yet.
+        Err(e) if e.starts_with("functions in index expression") => {
+            return fail_statement(state, stream, "42P17", &e).await;
+        }
+        Err(e) => return fail_statement(state, stream, "0A000", &e).await,
+    };
     let rewritten_unique;
     let (stmt, unique_index) = match crate::core::rql::lexer_alter::unique_index_as_constraint(stmt) {
         Some(altered) => {
@@ -12129,7 +12451,8 @@ where
             // operator gave it; adding or changing one stays the operator's.
             || (!state.principal.may_administer()
                 && verb == "STORAGE PLACE"
-                && crate::auth::role_attrs(database, &state.principal.name, state.current_tx()).await.create_role);
+                && (crate::auth::role_attrs(database, &state.principal.name, state.current_tx()).await.create_role
+                    || privilege_statements::owns_placed_table(database, &state.principal.name, state.current_tx(), stmt).await));
         if !delegated && !state.principal.may_administer() {
             log::info!(
                 "permission denied: {} attempted {} without superuser",
@@ -12302,8 +12625,13 @@ where
                 // In a block, the catalogue write is the block's: a
                 // ROLLBACK takes the role back, as PostgreSQL's does.
                 let tx = state.current_tx();
-                match crate::auth::execute_role_statement_in(database, statement, state.auth.method, tx)
-                    .await
+                let session_user = state.session_user.as_ref().map_or(&state.principal.name, |s| &s.name).clone();
+                let kept = crate::auth::keep_session_user_on_first_role(database, &statement, &session_user, state.auth.method, tx).await;
+                let done = match kept {
+                    Ok(()) => crate::auth::execute_role_statement_in(database, statement, state.auth.method, tx).await,
+                    Err(e) => Err(e),
+                };
+                match done
                 {
                     Ok(()) => send_command_complete(stream, tag).await?,
                     Err(e) => fail_statement(state, stream, crate::auth::role_statement_sqlstate(&e), &e).await?,
@@ -12842,6 +13170,11 @@ pub(crate) fn result_description(
             match fields {
                 None => None,
                 Some((fields, json_columns)) => {
+                    // A list reading the FROM (USING) list's relations is
+                    // described with each of those columns a NULL of its
+                    // type (`executor::returning_described_over_join`).
+                    let over_join = crate::core::rql::executor::returning_described_over_join(sql, database);
+                    let sql = over_join.as_deref().unwrap_or(sql);
                     match crate::core::rql::lexer_ir::returning_columns(sql, &fields) {
                         Some(Ok(cols)) => Some(
                             cols.iter()
@@ -13795,13 +14128,23 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     for code in [
         "RDB02", "RDB03", "57P03", "0A000", "22003", "42501", "XX000", "55000", "XX001", "42601", "42704", "42P01",
         "42710", "22023", "22021", "42809", "42602", "58030", "22007", "22001", "25001", "08007", "25006",
-        "53100",
+        "53100", "3D000",
     ] {
         if message.get(..code.len()).is_some_and(|head| head.eq_ignore_ascii_case(code))
             && message[code.len()..].starts_with(':')
         {
             return code;
         }
+    }
+    // A `LANGUAGE javascript` function that threw or answered what its
+    // return type is not (`core::js`): external_routine_exception, whether
+    // it ran as a call, a procedure or a trigger. The internal call written
+    // by hand is no function a client may call.
+    if has("__rdb_js is internal") {
+        return "42883";
+    }
+    if m.starts_with("javascript function ") || has(": javascript function ") {
+        return "38000";
     }
     // Strict replication's refusal and shortfall, wrapped by a commit's
     // "could not commit: …".
@@ -14309,6 +14652,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         // `byteain`'s hex errors are `invalid_parameter_value`.
         "22023"
     } else if has("invalid input syntax")
+        || has("invalid cidr value")
         || has("could not parse")
         || has("cannot parse")
         || has("malformed array literal")
@@ -17765,6 +18109,10 @@ where
     send_command_complete(stream, "SELECT 1").await
 }
 
+/// The TCP port this server's pgwire listener took (`SHOW port`); 5432
+/// until one is bound, as PostgreSQL's default.
+static LISTEN_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(5432);
+
 /// The value of a run-time parameter as `SHOW` reports it, or `None` for one
 /// this server does not have.
 ///
@@ -17868,6 +18216,27 @@ fn show_parameter(state: &SessionState, key: &str) -> Option<String> {
         ShapeChangeMode::SETTING => state.shape_change.name().to_string(),
         "max_connections" => state.limits.max_connections.to_string(),
         "authentication_timeout" => format_time_setting(state.limits.handshake_timeout),
+        // The server-wide parameters a monitor reads (Studio's PostgreSQL
+        // panels, pgAdmin's dashboard), as this engine has them: no WAL
+        // archiving (backups go through `BACKUP`), no PostgreSQL standbys
+        // (replication is between this engine's own peers), no tablespaces
+        // beyond `pg_default`. Unknown, they failed the whole statement.
+        "archive_mode" => "off".to_string(),
+        "archive_command" | "cluster_name" | "default_tablespace" | "synchronous_standby_names"
+        | "temp_tablespaces" => String::new(),
+        "archive_timeout" | "max_wal_senders" | "max_replication_slots" | "wal_keep_size" => "0".to_string(),
+        "checkpoint_timeout" => "5min".to_string(),
+        "autovacuum" => "on".to_string(),
+        "shared_buffers" => "128MB".to_string(),
+        "listen_addresses" => "*".to_string(),
+        "port" => LISTEN_PORT.load(Ordering::Relaxed).to_string(),
+        // The data directory is a superuser's to read, as in PostgreSQL
+        // (pg_read_all_settings): it says where on the host the data is.
+        "data_directory" if state.principal.may_administer() => state
+            .catalog
+            .root_path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default(),
         _ => return None,
     };
     Some(value)
@@ -18718,17 +19087,19 @@ fn format_column_binary(db_type: DbType, bytes: &[u8], scale: Option<u32>) -> Op
         // the catch-all below, which sent the *text* rendering to a client
         // that asked for binary, and tokio-postgres failed to deserialise it.
         // Stored as family (4/6), sixteen address bytes, prefix.
-        DbType::INET => {
+        // A `cidr`'s is the same with the flag set.
+        DbType::INET | DbType::CIDR => {
             if bytes.len() != crate::core::value_codec::INET_LEN {
                 return None;
             }
+            let cidr = db_type == DbType::CIDR;
             let (family, len) = match bytes[0] {
                 4 => (2u8, 4usize),
                 6 => (3u8, 16usize),
                 _ => return None,
             };
             let mut out = Vec::with_capacity(4 + len);
-            out.extend_from_slice(&[family, bytes[17], 0, len as u8]);
+            out.extend_from_slice(&[family, bytes[17], cidr as u8, len as u8]);
             out.extend_from_slice(&bytes[1..1 + len]);
             Some(out)
         }
@@ -18761,6 +19132,8 @@ fn format_column_binary(db_type: DbType, bytes: &[u8], scale: Option<u32>) -> Op
         | DbType::TSRANGE
         | DbType::TSTZRANGE
         | DbType::DATERANGE => Some(bytes.to_vec()),
+        // `tsvectorsend`'s layout, from the canonical text it is stored as.
+        DbType::TSVECTOR => Some(crate::core::text_search::tsvector_to_wire(std::str::from_utf8(bytes).ok()?)),
         _ => format_column_text(db_type, bytes).map(|s| s.into_bytes()),
     }
 }
@@ -18994,7 +19367,8 @@ fn format_column_text_inner(db_type: DbType, bytes: &[u8]) -> Option<String> {
         // has already been rebuilt from its shadow table, so the bytes are the
         // JSON itself. The type exists to change what the column is *called* on
         // the wire, not how it is written.
-        DbType::STRING | DbType::UNKNOWN | DbType::JSON | DbType::JSONTEXT => {
+        // A `tsvector` is stored as its canonical text.
+        DbType::STRING | DbType::UNKNOWN | DbType::JSON | DbType::JSONTEXT | DbType::TSVECTOR => {
             // Treat as UTF-8 text. Valid text — nearly always — is one
             // validating pass and one copy; only invalid bytes take the lossy
             // path and its replacement characters.
@@ -19044,6 +19418,10 @@ fn format_column_text_inner(db_type: DbType, bytes: &[u8]) -> Option<String> {
             crate::core::value_codec::format_uuid(bytes)
         }
 
+        DbType::CIDR => match crate::core::value_codec::format_cidr(bytes) {
+            Some(s) => s,
+            None => return None,
+        },
         DbType::INET => match crate::core::value_codec::format_inet(bytes) {
             Some(s) => s,
             None => return None,
@@ -19661,6 +20039,7 @@ async fn send_ready_for_query<S>(stream: &mut S, status: u8) -> io::Result<()>
 where
     S: AsyncWrite + Unpin,
 {
+    let _ = SESSION_CANCEL.try_with(|session| session.became_idle(status));
     send_message(stream, b'Z', &[status]).await?;
     // The end of a statement or batch: the client is waiting for all of it.
     stream.flush().await
@@ -19770,6 +20149,9 @@ where
     for notice in crate::core::notice::drain() {
         send_engine_notice(stream, &notice).await?;
     }
+    // A name stored with its spaces stood in for, as the client wrote it.
+    let message = crate::core::sql_scan::shown_spaces(message);
+    let message: &str = &message;
     // ErrorResponse fields: (type_byte, cstring)..., terminated by 0.
     // Minimal set: Severity (S), SQLSTATE (C), Message (M)
     let mut payload = Vec::new();
@@ -19913,8 +20295,8 @@ where
         .filter(|o| o.len() == fields.len());
 
     for (i, (name, db_type)) in fields.iter().enumerate() {
-        // field name
-        payload.extend_from_slice(name.as_ref().as_bytes());
+        // field name, a quoted name's spaces as the client wrote them
+        payload.extend_from_slice(crate::core::sql_scan::shown_spaces(name.as_ref()).as_bytes());
         payload.push(0);
 
         let oid = db_type.pg_oid();
@@ -20580,6 +20962,7 @@ mod session_end_tests {
                 ..ConnectionLimits::default()
             },
             peer_uid: None,
+            peer_addr: None,
         };
         let parameters = HashMap::from([("user".to_string(), "rasterized".to_string())]);
 

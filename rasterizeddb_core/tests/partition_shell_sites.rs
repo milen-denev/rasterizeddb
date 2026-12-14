@@ -91,6 +91,16 @@ fn rows_text(r: &Reply) -> String {
     format!("{:?}", r.rows)
 }
 
+fn positive_size(r: &Reply, _: &Database) -> Result<(), String> {
+    match r.rows.as_slice() {
+        [row] => match row.first().and_then(|c| c.as_deref()).and_then(|v| v.parse::<i64>().ok()) {
+            Some(n) if n > 0 => Ok(()),
+            _ => Err(format!("not a positive size: {:?}", r.rows)),
+        },
+        _ => Err(format!("not one row: {:?}", r.rows)),
+    }
+}
+
 fn show_tables(r: &Reply, _: &Database) -> Result<(), String> {
     let name = r.columns.iter().position(|c| c == "table_name").ok_or("no table_name column")?;
     let columns = r.columns.iter().position(|c| c == "columns").ok_or("no columns column")?;
@@ -407,7 +417,9 @@ const SITES: &[Site] = &[
     site("SELECT * FROM pg_tables WHERE tablename = 'site_p'", Expect::LikeTwin, "not a view here"),
     site("SELECT * FROM pg_constraint", Expect::LikeTwin, "not a view here"),
     site("SELECT * FROM pg_attribute", Expect::LikeTwin, "not a view here"),
-    site("SELECT pg_total_relation_size('site_p')", Expect::LikeTwin, "not a function here"),
+    // The size counts files, and a partitioned table has more of them than
+    // its twin: a number, not the twin's.
+    site("SELECT pg_total_relation_size('site_p')", Expect::Check(positive_size), "not a function here"),
     // FKs, both directions.
     // Phase 3 P4: onto a partitioned table only by its whole partition key,
     // which `tenant_id` alone is not (the key is two columns): 42830.

@@ -448,6 +448,9 @@ fn run(broker: &Broker, toks: Vec<Tok>, g: &mut Gate) -> Result<Vec<Vec<Cell>>, 
                     config.max_deliveries = p.int("a count")?.clamp(0, u32::MAX as i64) as u32;
                 } else if p.kws(&["DEAD", "LETTER"]) {
                     config.dead_letter = p.name("a topic name")?;
+                    if broker.topic(&config.dead_letter).is_some() {
+                        g.topic(&config.dead_letter, Need::Produce)?;
+                    }
                 } else {
                     p.end()?;
                 }
@@ -798,6 +801,11 @@ fn create_queue(broker: &Broker, p: &mut P, g: &mut Gate) -> Result<Vec<Vec<Cell
             q.max_deliveries = p.int("a count")?.clamp(0, u32::MAX as i64) as u32;
         } else if p.kws(&["DEAD", "LETTER"]) {
             q.dead_letter = p.name("a topic or queue name")?;
+            // The broker writes dead letters there itself: naming it needs
+            // the right to write there.
+            if broker.topic(&q.dead_letter).is_some() {
+                g.topic(&q.dead_letter, Need::Produce)?;
+            }
         } else if p.kw("TTL") {
             q.message_ttl_ms = duration_ms(&p.name("a duration")?)?;
         } else if p.kws(&["MAX", "LENGTH"]) {

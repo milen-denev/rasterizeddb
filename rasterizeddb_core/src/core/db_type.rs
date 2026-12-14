@@ -40,6 +40,14 @@ pub enum DbType {
     /// `[family][address (16, big-endian)][prefix bits]`. Sorts by family,
     /// then address, then netmask.
     INET,
+    /// `cidr`, for *reporting* and literal reading only, as
+    /// [`DbType::TIMESTAMP`] is: nothing stores it. A `cidr` column is an
+    /// `INET` whose field carries `cidr` (`SchemaField::cidr`); its values
+    /// are the same eighteen bytes. A value read from one, or made by
+    /// `::cidr`, is tagged `CIDR`, so it prints its netmask always and
+    /// abbreviates as a network (`abbrev`). A literal for it is refused when
+    /// it has bits set to the right of its mask.
+    CIDR,
     /// Arbitrary bytes. Stored through the same variable-width mechanism as
     /// `STRING`, and distinguished from it only so the wire layer reports
     /// `bytea` rather than `text`.
@@ -166,6 +174,11 @@ pub enum DbType {
     /// pgvector's `sparsevec`: the elements that are not zero, by position
     /// (`core::vector::Sparse`).
     SPARSEVEC,
+    /// PostgreSQL's `tsvector`: a document's lexemes with their positions,
+    /// stored as its canonical text (`text_search::format_tsvector`), so it
+    /// prints, compares and is matched (`@@`) as PostgreSQL's. Physically a
+    /// `STRING`.
+    TSVECTOR,
     /// Sentinel / UNKNOWN type. Used for forward-compat and internal meta records.
     UNKNOWN,
     NULL,
@@ -209,6 +222,7 @@ impl DbType {
             | DbType::VECTOR
             | DbType::HALFVEC
             | DbType::SPARSEVEC
+            | DbType::TSVECTOR
             | DbType::POLYGON
             | DbType::INT4RANGE
             | DbType::INT8RANGE
@@ -222,6 +236,8 @@ impl DbType {
             DbType::TIMESTAMP => DbType::DATETIME,
             // The text it was written as.
             DbType::JSONTEXT => DbType::STRING,
+            // The inet bytes exactly; only the tag differs.
+            DbType::CIDR => DbType::INET,
             other => other.clone(),
         }
     }
@@ -243,6 +259,7 @@ impl DbType {
                 | DbType::VECTOR
                 | DbType::HALFVEC
                 | DbType::SPARSEVEC
+                | DbType::TSVECTOR
                 | DbType::POLYGON
                 | DbType::INT4RANGE
                 | DbType::INT8RANGE
@@ -278,6 +295,9 @@ impl DbType {
             // Never written to disk either: a `json` field is written as
             // `STRING` with its flag in the spare type byte.
             DbType::JSONTEXT => 47,
+            // Never written to disk either: a `cidr` field is written as
+            // `INET` with its flag in the spare type byte.
+            DbType::CIDR => 52,
             DbType::BOOL => 16,
             DbType::UUID => 17,
             DbType::INET => 18,
@@ -309,6 +329,7 @@ impl DbType {
             DbType::VECTOR => 48,
             DbType::HALFVEC => 49,
             DbType::SPARSEVEC => 50,
+            DbType::TSVECTOR => 51,
             DbType::UNKNOWN => 252,
             // Never written to disk: it exists only so the wire layer can say
             // `jsonb`, and so a rebuilt document keeps its JSON-ness while it
@@ -353,6 +374,7 @@ impl DbType {
             15 => DbType::DATETIME,
             46 => DbType::TIMESTAMP,
             47 => DbType::JSONTEXT,
+            52 => DbType::CIDR,
             16 => DbType::BOOL,
             17 => DbType::UUID,
             18 => DbType::INET,
@@ -384,6 +406,7 @@ impl DbType {
             48 => DbType::VECTOR,
             49 => DbType::HALFVEC,
             50 => DbType::SPARSEVEC,
+            51 => DbType::TSVECTOR,
             23 => DbType::JSON,
             45 => DbType::BPCHAR(0),
             252 => DbType::UNKNOWN,
@@ -414,7 +437,7 @@ impl DbType {
             DbType::CHAR => 4,
             DbType::STRING | DbType::JSONTEXT | DbType::BPCHAR(_) => 4 + 8,
             DbType::UUID => crate::core::value_codec::UUID_LEN as u32,
-            DbType::INET => crate::core::value_codec::INET_LEN as u32,
+            DbType::INET | DbType::CIDR => crate::core::value_codec::INET_LEN as u32,
             DbType::DECIMAL => 16,
             // Variable-width, like STRING: an 8-byte pointer and a 4-byte
             // length live in the row, and the bytes themselves follow it.
@@ -428,6 +451,7 @@ impl DbType {
             | DbType::VECTOR
             | DbType::HALFVEC
             | DbType::SPARSEVEC
+            | DbType::TSVECTOR
             | DbType::POLYGON
             | DbType::INT4RANGE
             | DbType::INT8RANGE
@@ -482,6 +506,7 @@ impl DbType {
             DbType::JSONTEXT => 114,
             DbType::UUID => 2950,
             DbType::INET => 869,
+            DbType::CIDR => 650,
             DbType::DECIMAL => 1700, // numeric
             DbType::JSON => 3802,    // jsonb
             DbType::JSONB => 3802,   // jsonb, and this one is really stored
@@ -513,6 +538,7 @@ impl DbType {
             DbType::VECTOR => crate::core::vector::VECTOR_OID,
             DbType::HALFVEC => crate::core::vector::HALFVEC_OID,
             DbType::SPARSEVEC => crate::core::vector::SPARSEVEC_OID,
+            DbType::TSVECTOR => 3614,
             _ => 25, // fallback TEXT
         }
     }
@@ -551,12 +577,12 @@ impl DbType {
             DbType::U64 | DbType::I128 | DbType::U128 => -1,
             DbType::F32 => 4,
             DbType::F64 => 8,
-            DbType::STRING | DbType::JSONTEXT => -1,
+            DbType::STRING | DbType::JSONTEXT | DbType::TSVECTOR => -1,
             DbType::DATETIME | DbType::TIMESTAMP => 8,
             DbType::UUID => 16,
             // Postgres models `inet` as a varlena, so its advertised length is
             // variable even though we store it fixed-width.
-            DbType::INET => -1,
+            DbType::INET | DbType::CIDR => -1,
             DbType::DECIMAL => -1,
             DbType::BYTEA | DbType::ARRAY | DbType::ARRAYOF(_) => -1,
             DbType::INTERVAL => crate::core::pg_types::INTERVAL_LEN as i16,
@@ -586,6 +612,7 @@ pub fn array_oid_of(oid: u32) -> u32 {
         700 => 1021,
         701 => 1022,
         869 => 1041,
+        650 => 651,
         829 => 1040,
         774 => 775,
         1082 => 1182,

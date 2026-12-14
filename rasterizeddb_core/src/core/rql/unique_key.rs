@@ -1235,7 +1235,7 @@ pub(crate) fn split_items(text: &str) -> Vec<&str> {
 /// (`lower(email)`) is refused: it used to reach the schema as a column named
 /// `lower(email`, and the statement failed as an unknown column, as though
 /// the index were mistyped rather than unsupported.
-fn key_column(item: &str) -> Result<String, String> {
+pub(crate) fn key_column(item: &str) -> Result<String, String> {
     let item = item.trim();
     if item.is_empty() {
         return Ok(String::new());

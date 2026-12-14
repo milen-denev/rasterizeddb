@@ -214,6 +214,14 @@ where
     let mut key = [0u8; 4];
     crate::auth::fill_random(&mut key);
     let registration = crate::core::cancel::register_session(key);
+    {
+        let mut a = registration.session.activity.lock().unwrap_or_else(|e| e.into_inner());
+        a.user = login.user.clone();
+        a.database = database.name.clone();
+        a.application_name = parameters.get("application_name").cloned().unwrap_or_default();
+        a.state = "idle";
+        a.protocol = "proxied";
+    }
     // `authenticate` sends AuthenticationOk for a pgwire client; the front
     // end reads the same sequence, so the bridge's startup has one shape.
     send_auth_ok(&mut conn).await?;
@@ -232,7 +240,9 @@ where
     };
     // The one kind of session that takes a front end's catalogue statements
     // (`SYSTEM_STATEMENT_TAG`).
-    let result = PROXIED_SESSION
+    let viewer = crate::core::cancel::Viewer { user: principal.name.clone(), superuser: principal.superuser };
+    let result = crate::core::cancel::VIEWER
+        .scope(viewer, PROXIED_SESSION
         .scope(
             (),
             SESSION_CANCEL.scope(
@@ -248,7 +258,7 @@ where
                 registration.pid,
             ),
             ),
-        )
+        ))
         .await;
     let _ = conn.flush().await;
     drop(guard);

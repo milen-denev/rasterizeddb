@@ -478,8 +478,9 @@ async fn gin_ddl_is_validated_and_listed() {
     exec(&pool, "CREATE INDEX d_gin ON d USING gin (doc jsonb_path_ops)").await;
     exec(&pool, "CREATE INDEX d_status ON d ((doc->>'status'))").await;
     for (sql, why) in [
-        ("CREATE INDEX d_bad ON d USING gin (note)", "one jsonb column"),
-        ("CREATE INDEX d_bad ON d USING gin (doc, note)", "one jsonb column"),
+        // Since 1.2.7 a gin index also covers an array or a tsvector column.
+        ("CREATE INDEX d_bad ON d USING gin (note)", "one jsonb, array or tsvector column"),
+        ("CREATE INDEX d_bad ON d USING gin (doc, note)", "one jsonb, array or tsvector column"),
         ("CREATE INDEX d_bad ON d USING gin (doc gin_trgm_ops)", "a trigram index covers one text column"),
     ] {
         let e = sqlx::raw_sql(AssertSqlSafe(sql)).execute(&pool).await.unwrap_err();

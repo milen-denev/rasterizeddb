@@ -47,11 +47,21 @@ pub fn constant_branch(branch: &str) -> Option<Vec<(Option<DbType>, u32)>> {
         return None;
     }
     let list = &text[7..];
-    for keyword in ["FROM", "WHERE", "GROUP", "ORDER", "LIMIT", "OFFSET"] {
+    for keyword in ["FROM", "GROUP", "HAVING"] {
         if crate::core::rql::join::find_keyword(list, keyword, 0).is_some() {
             return None;
         }
     }
+    // A constant `WHERE`, `ORDER BY`, `LIMIT` or `OFFSET` keeps it a branch
+    // of constants (`no_from` runs them): `SELECT 'a' WHERE true UNION ALL
+    // …` was described as a read of a relation named "", and refused. The
+    // select list ends where the first of them begins.
+    let end = ["WHERE", "ORDER", "LIMIT", "OFFSET"]
+        .iter()
+        .filter_map(|k| crate::core::rql::join::find_keyword(list, k, 0))
+        .min()
+        .unwrap_or(list.len());
+    let list = &list[..end];
     let list = crate::core::rql::cte::without_set_quantifier(list);
     let mut items: Vec<(Option<DbType>, u32)> =
         crate::core::rql::lexer_ct::split_definitions(list)
@@ -544,7 +554,7 @@ fn type_family(t: &DbType, stored: bool) -> Option<u8> {
         DbType::TIME | DbType::TIMETZ => 6,
         DbType::UUID => 7,
         DbType::INTERVAL => 10,
-        DbType::INET => 11,
+        DbType::INET | DbType::CIDR => 11,
         DbType::MACADDR | DbType::MACADDR8 => 12,
         DbType::BYTEA => if stored { 2 } else { 8 },
         DbType::ARRAY | DbType::ARRAYOF(_) => if stored { 2 } else { 9 },
@@ -631,8 +641,10 @@ fn constant_cast(t: &DbType) -> Option<String> {
             DbType::BYTEA => "bytea",
             DbType::INTERVAL => "interval",
             DbType::INET => "inet",
+            DbType::CIDR => "cidr",
             DbType::JSON | DbType::JSONB => "jsonb",
             DbType::JSONTEXT => "json",
+            DbType::TSVECTOR => "tsvector",
             DbType::ARRAY => "text[]",
             // An array of a declared element type, when the element has a
             // name here.
@@ -1248,7 +1260,9 @@ fn compare_values(a: &(DbType, &[u8]), b: &(DbType, &[u8]), document: bool) -> O
             };
         }
     }
-    if ta == tb {
+    // A `cidr` is an `inet`'s bytes: the two compare as one type.
+    let network = |t: &DbType| matches!(t, DbType::INET | DbType::CIDR);
+    if ta == tb || (network(ta) && network(tb)) {
         if va.is_empty() || vb.is_empty() {
             // Only text has an empty value, and it sorts first, as its bytes do.
             return va.len().cmp(&vb.len());
@@ -1464,6 +1478,11 @@ mod tests {
         assert_eq!(computed[2].0, Some(DbType::STRING));
         // A branch that reads a relation is not one.
         assert_eq!(constant_branch("SELECT id, round(v, 1) FROM t"), None);
+        // Constant clauses keep a branch with no FROM one of constants.
+        assert_eq!(constant_branch("SELECT 'a' WHERE true"), Some(vec![(Some(DbType::STRING), 0)]));
+        assert_eq!(constant_branch("SELECT 1, 'x' WHERE 1 = 1 LIMIT 1").map(|c| c.len()), Some(2));
+        assert_eq!(constant_branch("SELECT 1 FROM t WHERE true"), None);
+        assert_eq!(constant_branch("SELECT 1 GROUP BY 1"), None);
     }
     use crate::core::row::row::{Column, Row};
 

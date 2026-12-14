@@ -310,6 +310,31 @@ Every value that has a spelling the parser accepts is printed in that spelling â
 `auto:zstd:1`, not `Compression { mode: Auto, codec: Zstd, ... }` â€” so anything
 copied out of a status result can be pasted into a `REPLICATION SET`.
 
+## `SHOW SESSIONS` and `rdb_sessions` (1.2.7)
+
+Every connection on every protocol, one row each, over the native protocol and
+PostgreSQL alike. `rdb_sessions` is a relation, so it filters, sorts and joins as
+a table does; `SHOW SESSIONS` is `SELECT * FROM rdb_sessions ORDER BY pid`.
+
+```
+pid | protocol | database | role | application | client | state | connected_at | connected_ms | transaction_ms | statement_ms | idle_ms | statement
+```
+
+- `protocol` is `native`, `pgwire`, `mysql` or `tds` (SQL Server), `rshard` for
+  a gateway's session on a shard and `proxied` for one a gateway forwards;
+  `client` is `address:port`, or `local` for a socket on this machine.
+- The four `_ms` columns are how long the session has been connected, in its
+  open transaction, in its running statement, and idle since its last one, in
+  milliseconds. `transaction_ms` is NULL outside a transaction,
+  `statement_ms` while nothing runs, `idle_ms` while something does.
+- A superuser sees every session. Any other role sees its own database's
+  sessions, and the details of its own only: another role's session shows its
+  `pid`, `protocol`, `database`, `role` and `application`, NULL for the rest,
+  and `<insufficient privilege>` for its `statement`, as `pg_stat_activity`
+  shows it. `SHOW QUERIES`
+  and `pg_stat_statements` follow the same rule since 1.2.7: a role sees only
+  its own statements' text.
+
 ## `SHOW QUERIES` and `SHOW QUERY STATS`
 
 Two questions, and they are not the same one. *What has this server been doing*

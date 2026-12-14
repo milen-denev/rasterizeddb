@@ -4820,7 +4820,9 @@ pub fn plan(
             // constant was kept as bytes with no NULL of its own, so `NULL`
             // went out as an empty string.
             let (expr, alias) = select_entry(item);
-            if !is_column_reference(&expr) {
+            // `current_timestamp` is spelled like a column and is a value: resolved
+            // as one it was "Column 'current_timestamp' not found in schema".
+            if !is_column_reference(&expr) || crate::core::rql::expr::is_value_keyword(&expr) {
                 expression_items.push((items.len(), expr, alias));
                 continue;
             }
@@ -6753,9 +6755,14 @@ fn build_aggregate_stage(
                 let name = call[..open].trim();
                 let func = AggFunc::parse(name)
                     .ok_or_else(|| format!("function '{}' is not supported yet", name))?;
-                let (arg_text, second, order) =
-                    crate::core::rql::aggregate::split_call_arguments(call[open + 1..close].trim())?;
-                let extras = crate::core::rql::aggregate::build_call(func, arg_text, second, order, false, &mut |key| {
+                // `(array_agg(DISTINCT q.name))[1:3]`: each value once.
+                let inner = call[open + 1..close].trim();
+                let (distinct, inner) = match crate::core::rql::lexer_query::leading_word(inner, "DISTINCT") {
+                    Some(rest) => (true, rest),
+                    None => (false, crate::core::rql::lexer_query::leading_word(inner, "ALL").unwrap_or(inner)),
+                };
+                let (arg_text, second, order) = crate::core::rql::aggregate::split_call_arguments(inner)?;
+                let extras = crate::core::rql::aggregate::build_call(func, arg_text, second, order, distinct, &mut |key| {
                     join_order_key(key, resolve, items)
                 })?;
 
@@ -6795,7 +6802,7 @@ fn build_aggregate_stage(
                     synth.scale = func.synthetic_scale(arg.as_ref());
                 }
                 synth_schema.push(synth);
-                inputs.push(crate::core::rql::aggregate::ComputedInput { func, arg, arg_expr: None, filter, call: extras });
+                inputs.push(crate::core::rql::aggregate::ComputedInput { func, arg, arg_expr: None, filter, call: extras, distinct });
                 rewritten.push_str(&synth_name);
                 cursor = end;
             }

@@ -95,6 +95,22 @@ fn one_row_aggregates(text: &str) -> String {
             i = crate::core::sql_scan::quoted_end(bytes, i, bytes[i]);
             continue;
         }
+        // A subquery's aggregates fold its own rows, not this one row:
+        // `(SELECT count(*) FROM t)` inside a `UNION` branch with no FROM
+        // became `(SELECT 1::bigint FROM t)`.
+        if bytes[i] == b'(' {
+            let head = text[i + 1..].trim_start();
+            let starts = |w: &str| {
+                head.get(..w.len()).is_some_and(|h| h.eq_ignore_ascii_case(w))
+                    && head.as_bytes().get(w.len()).is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+            };
+            if (starts("SELECT") || starts("WITH") || starts("VALUES"))
+                && let Some(close) = crate::core::rql::expr::matching_paren(text, i)
+            {
+                i = close + 1;
+                continue;
+            }
+        }
         let boundary = i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_' || bytes[i - 1] == b'.');
         let name = ["count", "max", "min"]
             .into_iter()
@@ -416,6 +432,9 @@ mod tests {
     #[test]
     fn an_aggregate_over_the_one_row_is_its_value() {
         assert_eq!(one_row_aggregates("count(*)::int"), "1::bigint::int");
+        // A subquery's own aggregates are left to it.
+        assert_eq!(one_row_aggregates("(SELECT count(*)::text FROM t)"), "(SELECT count(*)::text FROM t)");
+        assert_eq!(one_row_aggregates("max(1) + (select max(id) from t)"), "(1) + (select max(id) from t)");
         assert_eq!(one_row_aggregates("COUNT(DISTINCT a) + max (2)"), "(CASE WHEN (a) IS NULL THEN 0 ELSE 1 END)::bigint + (2)");
         assert_eq!(one_row_aggregates("min('count(*)')"), "('count(*)')");
         // Not a call of these: other names, qualified names, windows.

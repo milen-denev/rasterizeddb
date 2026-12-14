@@ -678,6 +678,11 @@ fn binary_rows(
             return Err(refuse("22P04", "COPY file signature not recognized"));
         }
         let ext = u32::from_be_bytes([buf[15], buf[16], buf[17], buf[18]]) as usize;
+        // A length nothing real has: waiting for it would buffer the whole
+        // stream.
+        if ext > 1 << 20 {
+            return Err(refuse("22P04", "COPY file header extension is too long"));
+        }
         if buf.len() < 19 + ext {
             return Ok((Vec::new(), 0, false));
         }
@@ -706,6 +711,10 @@ fn binary_rows(
                 continue;
             }
             let len = len as usize;
+            // PostgreSQL's own limit for one field.
+            if len > 1 << 30 {
+                return Err(refuse("22P04", "COPY field is longer than 1 GB"));
+            }
             if buf.len() < i + len {
                 return Ok((rows, at, false));
             }

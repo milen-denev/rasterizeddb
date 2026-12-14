@@ -97,6 +97,18 @@ pub trait ApiExtension: Send + Sync {
     fn shutdown(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }
+    /// At a handover (`crate::handover`), in the process that drained:
+    /// what was counted since [`ApiExtension::shutdown`] wrote the store,
+    /// which is the new process's now. Opaque bytes, read back by
+    /// [`ApiExtension::handover_import`] of the same build or a later one.
+    fn handover_export(&self) -> BoxFuture<'_, Vec<u8>> {
+        Box::pin(async { Vec::new() })
+    }
+    /// In the process that took over: the drained one's last counts, to
+    /// add to its own.
+    fn handover_import(&self, _state: Vec<u8>) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// A string as an SQL literal.
@@ -175,7 +187,7 @@ pub async fn serve(
 ) {
     // The forwards kept, opened again (they need the map: it is loaded).
     crate::forward::restore(&store, &shared).await;
-    let listener = match tokio::net::TcpListener::bind(addr).await {
+    let listener = match crate::bind_side(addr).await {
         Ok(l) => l,
         Err(e) => {
             log::error!("configuration API {addr}: {e}");
@@ -404,6 +416,34 @@ async fn answer(ctx: &ApiContext, ext: Option<&dyn ApiExtension>, token_hash: &[
             edit_map(ctx, |m| m.without_shard(id), None).await
         }
         ("GET", ["v1", "overview"]) => overview(ctx).await,
+        // A shard held for a planned restart (`state::Holds`).
+        (m @ ("GET" | "PUT" | "DELETE"), ["v1", "shards", id, "hold"]) => match shard_addr(ctx, id) {
+            Ok((id, _)) => {
+                let holds = &ctx.shared.holds;
+                if m != "GET" && !ctx.shared.cfg.shard_hold {
+                    return (409, json!({ "error": "shard_hold is off in this gateway's configuration" }));
+                }
+                match m {
+                    "PUT" => {
+                        let secs = body.get("secs").and_then(Value::as_u64).unwrap_or(30);
+                        if secs == 0 || secs > crate::state::Holds::MAX.as_secs() {
+                            return (400, json!({ "error": format!("secs is 1 to {}", crate::state::Holds::MAX.as_secs()) }));
+                        }
+                        holds.hold(id, std::time::Duration::from_secs(secs));
+                        log::info!("shard {id} is held for {secs} s: statements that would start on it wait");
+                    }
+                    "DELETE" => {
+                        if holds.release(id) {
+                            log::info!("shard {id} is released");
+                        }
+                    }
+                    _ => {}
+                }
+                let (left, busy, waiting) = holds.status(id);
+                (200, json!({ "shard": id, "held": left.is_some(), "ms_left": left.map_or(0, |d| d.as_millis() as u64), "busy": busy, "waiting": waiting, "counted": ctx.shared.cfg.shard_hold }))
+            }
+            Err(r) => r,
+        },
         ("GET", ["v1", "shards", id, "status"]) => match shard_addr(ctx, id) {
             Ok((id, addr)) => (200, shard_status(ctx, id, &addr).await),
             Err(r) => r,

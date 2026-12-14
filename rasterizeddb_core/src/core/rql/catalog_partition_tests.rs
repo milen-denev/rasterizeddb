@@ -578,3 +578,24 @@ async fn a_broken_partitioned_table_refuses_rather_than_vanishing() {
         close(db, root);
     }
 }
+
+/// `pg_stat_user_tables.n_tup_ins` and `n_tup_del` were NULL: tools that
+/// chart a table's writes showed nothing. They count what the table has
+/// inserted and deleted since it opened, beside the live count; a rolled-back
+/// insert is not live (it was counted live until a vacuum).
+#[tokio::test(flavor = "multi_thread")]
+async fn pg_stat_user_tables_counts_inserts_and_deletes() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let db = open(root).await;
+    exec_ok(&db, "CREATE TABLE counted (id INT PRIMARY KEY, v TEXT)").await;
+    exec_ok(&db, "INSERT INTO counted (id, v) VALUES (1, 'a'), (2, 'b'), (3, 'c'), (4, 'd'), (5, 'e')").await;
+    exec_ok(&db, "DELETE FROM counted WHERE id <= 2").await;
+    let stat = view(&db, "pg_stat_user_tables").await;
+    let row = only(&stat, "relname", "counted");
+    assert_eq!(get(row, "n_tup_ins"), "5", "{row:?}");
+    assert_eq!(get(row, "n_tup_del"), "2", "{row:?}");
+    assert_eq!(get(row, "n_live_tup"), "3", "{row:?}");
+    drop(stat);
+    close(db, root);
+}

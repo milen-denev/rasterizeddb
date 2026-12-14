@@ -613,7 +613,7 @@ pub async fn viewdef_calls(database: &Arc<Database>, sql: &str, tx: Option<TxId>
         } else if let Some(name) = name_form {
             let bare = name.rsplit('.').next().unwrap_or(name).trim();
             let folded = match bare.strip_prefix('"').and_then(|b| b.strip_suffix('"')) {
-                Some(quoted) => quoted.replace("\"\"", "\""),
+                Some(quoted) => quoted.replace("\"\"", "\"").replace(' ', crate::core::sql_scan::SPACE_IN_NAME),
                 None => bare.to_ascii_lowercase(),
             };
             match views.iter().find(|v| v.name == folded) {

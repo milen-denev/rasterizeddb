@@ -88,6 +88,20 @@ fn key_list_operand(clause: &str, at: usize) -> Option<(String, usize)> {
                     elements.push("NULL".to_string());
                     j += 4;
                 }
+                // A number (`ARRAY[1, -2.5]`), as its text: an array of
+                // numbers' literal spells them the same way.
+                b'0'..=b'9' | b'-' | b'+' | b'.' => {
+                    let start = j;
+                    j += 1;
+                    while bytes.get(j).is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'))
+                        && !(matches!(bytes[j], b'+' | b'-') && !matches!(bytes[j - 1], b'e' | b'E'))
+                    {
+                        j += 1;
+                    }
+                    let number = &clause[start..j];
+                    number.trim_start_matches(['+', '-']).parse::<f64>().ok()?;
+                    elements.push(number.to_string());
+                }
                 _ => return None,
             }
             while bytes.get(j).is_some_and(|b| b.is_ascii_whitespace()) {
@@ -1675,6 +1689,25 @@ pub(crate) fn lex(clause: &str) -> Result<Vec<Tok>, String> {
                     .expect("the guard just found one");
                 out.push(Tok::Sym((*symbol).to_string()));
                 i += symbol.len();
+                // An array's containment and overlap take a constant array,
+                // written `ARRAY['a', 'b']` or `'{a,b}'::text[]`: both are
+                // canonicalised to one `'{a,b}'` literal, as `?|` does, which
+                // is what the scan and an array's inverted index read.
+                if matches!(*symbol, "@>" | "<@" | "&&") {
+                    let mut j = i;
+                    while bytes.get(j).is_some_and(|b| b.is_ascii_whitespace()) {
+                        j += 1;
+                    }
+                    let constructor = clause.get(j..j + 5).is_some_and(|w| w.eq_ignore_ascii_case("array"));
+                    let cast_literal = bytes.get(j) == Some(&b'\'')
+                        && quoted_end(bytes, j).is_some_and(|end| clause[end..].trim_start().starts_with("::"));
+                    if (constructor || cast_literal)
+                        && let Some((operand, end)) = key_list_operand(clause, j)
+                    {
+                        out.push(Tok::Str(operand));
+                        i = end;
+                    }
+                }
             }
             b'=' | b'<' | b'>' | b'!' => {
                 let start = i;
@@ -4229,6 +4262,25 @@ pub fn lift_evaluated_operands(
     lift_condition(clause, schema, 0)
 }
 
+/// `<constant array> <@ column` as `column @> <constant array>`, and `&&`
+/// the other way round, for an array column; `None` for anything else.
+fn constant_array_first(term: &str, schema: &SmallVec<[SchemaField; 20]>) -> Option<String> {
+    use crate::core::db_type::DbType;
+    let (at, op) = crate::core::rql::expr::top_level_structural(term)?;
+    let turned = match op {
+        "<@" => "@>",
+        "@>" => "<@",
+        "&&" => "&&",
+        _ => return None,
+    };
+    let (left, right) = (term[..at].trim(), term[at + op.len()..].trim());
+    let column = schema.iter().any(|f| {
+        !f.is_deleted && matches!(f.db_type, DbType::ARRAY | DbType::ARRAYOF(_)) && f.name.eq_ignore_ascii_case(right.trim_matches('"'))
+    });
+    let constant = left.get(..5).is_some_and(|w| w.eq_ignore_ascii_case("array")) || left.starts_with('\'');
+    (column && constant).then(|| format!("{right} {turned} {left}"))
+}
+
 /// Whether `text` may hold a comparison of arrays ([`compares_an_array`]):
 /// it names an array column of the table, or builds an array. The cheap
 /// test asked of every clause before any of it is parsed.
@@ -4647,6 +4699,12 @@ fn lift_term(
     schema: &SmallVec<[SchemaField; 20]>,
     depth: usize,
 ) -> Result<String, String> {
+    // A constant array on the left of an array column's containment or
+    // overlap (`ARRAY['a'] <@ tags`, `'{a}' && tags`) is the column's own
+    // operator turned round, which the scan and the index read.
+    if let Some(turned) = constant_array_first(term, schema) {
+        return lift_term(&turned, schema, depth);
+    }
     let plain = !evaluated(term, schema) && !char_lift_needed(term, schema) && !reads_legacy_char(term, schema);
     // A comparison of arrays, or a group that may hold one (`(a = b)`,
     // `NOT (a = b AND …)`), which is read below. Any other term naming an
@@ -4749,7 +4807,9 @@ fn distinct_from_expression(body: &str, schema: &SmallVec<[SchemaField; 20]>) ->
     let from = if at(is + 1, "NOT") { is + 3 } else { is + 2 };
     let left = body[..words[is].0].trim();
     let right = body[words[from].1..].trim();
-    let one_word = |side: &str| top_level_words(side).len() == 1 && !side.starts_with('(');
+    // A call is no one word (`CAST(1 AS int)`, `lower(x)`): the token rewrite
+    // below would take its name as the value and stop at its parenthesis.
+    let one_word = |side: &str| top_level_words(side).len() == 1 && !side.contains('(');
     let column_left = one_word(left) && resolve_column(left, schema).is_some();
     let simple_right = one_word(right) || right.starts_with('-') && one_word(right[1..].trim_start());
     !(column_left && simple_right)

@@ -834,7 +834,9 @@ fn partition_index(dm: &DumpModel, rel: &Rel) -> Option<(i64, String, String)> {
 type Cell = Option<String>;
 
 fn s(v: impl ToString) -> Cell {
-    Some(v.to_string())
+    // A name stored with its spaces stood in for (`sql_scan::spaced_identifiers`)
+    // is dumped as it was written, so the dump restores it.
+    Some(crate::core::sql_scan::shown_spaces(&v.to_string()).into_owned())
 }
 
 fn flag(v: bool) -> Cell {
@@ -898,17 +900,25 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
             }
         }
         Kind::Namespaces => {
-            let owner = catalog_model::DATABASE_OWNER_ROLE;
+            // `public`'s ACL as it is: `pg_dump` compares it with PostgreSQL
+            // 15's (`{owner=UC/owner,=U/owner}`) and writes the difference,
+            // so a database whose PUBLIC may create dumps that grant.
+            let (owner, items) = &dm.model.public_schema;
+            let public_acl = format!(
+                "{{{}}}",
+                items
+                    .iter()
+                    .map(|i| if i.contains([',', '{', '}', ' ', '"', '\\']) {
+                        format!("\"{}\"", i.replace('\\', "\\\\").replace('"', "\\\""))
+                    } else {
+                        i.clone()
+                    })
+                    .collect::<Vec<_>>()
+                    .join(",")
+            );
             for (oid, name, nspowner, acl) in [
                 (catalog_model::NS_CATALOG, "pg_catalog", catalog_model::BOOTSTRAP_ROLE, None),
-                // `public`'s standard ACL since PostgreSQL 15, which `pg_dump`
-                // compares against and then writes nothing for.
-                (
-                    catalog_model::NS_PUBLIC,
-                    "public",
-                    owner,
-                    Some("{pg_database_owner=UC/pg_database_owner,=U/pg_database_owner}".to_string()),
-                ),
+                (catalog_model::NS_PUBLIC, "public", *owner, Some(public_acl)),
                 (catalog_model::NS_INFORMATION_SCHEMA, "information_schema", catalog_model::BOOTSTRAP_ROLE, None),
             ] {
                 rows.push(vec![

@@ -284,8 +284,15 @@ impl Conn {
     }
 
     async fn run(&mut self, mut sock: Sock) -> io::Result<()> {
+        // Until it has logged in, a connection has a deadline, as an MQTT
+        // one has for its CONNECT.
+        let opened = Instant::now();
+        let login = Duration::from_secs(30);
         let mut head = [0u8; 8];
-        sock.read_exact(&mut head).await?;
+        match tokio::time::timeout(login, sock.read_exact(&mut head)).await {
+            Ok(r) => r?,
+            Err(_) => return Ok(()),
+        };
         if &head != codec::PROTOCOL_HEADER {
             sock.write_all(codec::PROTOCOL_HEADER).await?;
             return Ok(());
@@ -341,6 +348,9 @@ impl Conn {
             }
             if buf.capacity() - buf.len() < 16 * 1024 {
                 buf.reserve(64 * 1024);
+            }
+            if self.stage != Stage::Running && self.stage != Stage::Closing && opened.elapsed() > login {
+                return Ok(());
             }
             let wait = self.park_wait();
             tokio::select! {
@@ -573,6 +583,14 @@ impl Conn {
                 Ok(())
             }
             codec::FRAME_BODY => {
+                // What all of a connection's channels hold of unfinished
+                // messages is bounded together: each may claim 512 MiB, and
+                // there are 2,047 of them.
+                let pending: usize = self.channels.values().filter_map(|c| c.incoming.as_ref()).map(|i| i.body.len()).sum();
+                if pending + payload.len() > 1 << 30 {
+                    self.connection_close(out, FRAME_ERROR, "more than 1 GiB of unfinished messages on this connection", 0, 0);
+                    return Err(());
+                }
                 let Some(c) = self.channels.get_mut(&ch) else { return Ok(()) };
                 if c.closing {
                     return Ok(());
@@ -656,7 +674,7 @@ impl Conn {
                 let frame_max = r.u32().unwrap_or(0);
                 let heartbeat = r.u16().unwrap_or(0);
                 if frame_max != 0 {
-                    self.frame_max = (frame_max as usize).clamp(4096, self.shared.config.frame_max as usize);
+                    self.frame_max = (frame_max as usize).max(4096).min((self.shared.config.frame_max as usize).max(4096));
                 }
                 self.heartbeat = heartbeat;
                 self.stage = Stage::Open;
@@ -830,6 +848,23 @@ impl Conn {
                         return Err((PRECONDITION_FAILED, format!("PRECONDITION_FAILED - '{}' is a topic, not a queue", t.name)));
                     }
                     let q = queue_config(&args, durable, &self.shared.config, &name);
+                    // The broker writes dead letters there itself: naming an
+                    // existing exchange or queue needs the right to write to it.
+                    if !q.dead_letter.is_empty() && broker.topic(&name).is_none() {
+                        match q.dead_letter.strip_prefix("@x:") {
+                            Some(rest) => {
+                                let (x, _) = rest.split_once(':').unwrap_or((rest, ""));
+                                if broker.exchange_kind(x).is_some() {
+                                    self.access.exchange(x, Need::Publish).map_err(refused)?;
+                                }
+                            }
+                            None => {
+                                if broker.topic(&q.dead_letter).is_some() {
+                                    self.access.topic(&q.dead_letter, Need::Produce).map_err(refused)?;
+                                }
+                            }
+                        }
+                    }
                     let (_, created) = broker.declare_queue_reporting(&name, q, true).map_err(|e| match e.code {
                         Code::Mismatch => (PRECONDITION_FAILED, format!("PRECONDITION_FAILED - {}", e.message)),
                         _ => (INTERNAL_ERROR, e.message),
@@ -1425,7 +1460,7 @@ fn queue_config(args: &codec::Table<'_>, durable: bool, config: &AmqpConfig, nam
     }
     if let Some(v) = args.get("x-delivery-limit").and_then(|v| v.int()) {
         // Redeliveries allowed: deliveries = limit + 1.
-        q.max_deliveries = (v.max(0) + 1).min(u32::MAX as i64) as u32;
+        q.max_deliveries = v.clamp(0, u32::MAX as i64 - 1) as u32 + 1;
     }
     if let Some(v) = args.get("x-consumer-timeout").and_then(|v| v.int()) {
         q.ack_timeout_ms = v.clamp(1, u32::MAX as i64) as u32;

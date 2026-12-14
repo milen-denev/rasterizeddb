@@ -106,6 +106,18 @@ pub struct MsConfig {
     pub guid_order: bool,
 }
 
+/// Gives a connection's slot back when its task ends, however it ends: a
+/// task that panicked used to keep its slot, and enough of them refused
+/// every new connection.
+struct Slot(StdArc<Shared>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+
 pub(crate) struct Shared {
     pub(crate) config: MsConfig,
     pub(crate) catalog: Arc<DatabaseCatalog>,
@@ -302,9 +314,10 @@ async fn accept_loop(listener: MsListener, shared: StdArc<Shared>) {
                 let over = shared.active.fetch_add(1, Ordering::AcqRel)
                     >= shared.config.limits.max_connections;
                 tokio::spawn(async move {
+                    let slot = Slot(shared.clone());
                     let result =
                         conn::serve_connection(base, peer.clone(), shared.clone(), over).await;
-                    shared.active.fetch_sub(1, Ordering::AcqRel);
+                    drop(slot);
                     if let Err(e) = result {
                         log::debug!("SQL Server connection from {peer} ended: {e}");
                     }

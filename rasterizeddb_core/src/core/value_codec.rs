@@ -126,9 +126,148 @@ pub fn parse_inet(text: &str) -> Option<[u8; INET_LEN]> {
     Some(out)
 }
 
+/// An `inet` value as the `cidr` it casts to: the bits right of its netmask
+/// cleared, as PostgreSQL's `inet::cidr` clears them. A `cidr` is stored as
+/// the same eighteen bytes as an `inet`; what makes one a `cidr` is its type
+/// (`DbType::CIDR`, a column's `SchemaField::cidr`), never its bytes, so a
+/// key, a hash and a comparison read the two alike.
+pub fn cidr_of_inet(raw: &[u8]) -> Option<[u8; INET_LEN]> {
+    let mut out: [u8; INET_LEN] = raw.try_into().ok()?;
+    let bits = out[17] as usize;
+    for (i, byte) in out[1..17].iter_mut().enumerate() {
+        let start = i * 8;
+        if start >= bits {
+            *byte = 0;
+        } else if start + 8 > bits {
+            *byte &= 0xFFu8 << (8 - (bits - start));
+        }
+    }
+    Some(out)
+}
+
+/// Parses `cidr` input: an address with an optional netmask, refused when a
+/// bit right of the mask is set (`invalid cidr value`), as PostgreSQL's
+/// `cidr_in` refuses it. An IPv4 network may be written short (`10`,
+/// `192.168/24`); with no netmask, its width comes from the class of its
+/// first octet, widened to cover every octet written, as `cidr_in` does.
+pub fn parse_cidr(text: &str) -> Result<[u8; INET_LEN], String> {
+    let s = text.trim();
+    let syntax = || format!("invalid input syntax for type cidr: \"{}\"", text);
+    let (addr_part, prefix_part) = match s.split_once('/') {
+        Some((a, p)) => (a, Some(p)),
+        None => (s, None),
+    };
+    let mut out = [0u8; INET_LEN];
+    let max_prefix;
+    let mut written_bits: Option<u8> = None;
+    if addr_part.contains(':') {
+        let v6: Ipv6Addr = addr_part.parse().map_err(|_| syntax())?;
+        out[0] = 6;
+        out[1..17].copy_from_slice(&v6.octets());
+        max_prefix = 128u8;
+    } else {
+        let parts: Vec<&str> = addr_part.split('.').collect();
+        if parts.is_empty() || parts.len() > 4 {
+            return Err(syntax());
+        }
+        for (i, part) in parts.iter().enumerate() {
+            if part.is_empty() || part.len() > 3 || !part.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(syntax());
+            }
+            out[1 + i] = part.parse::<u16>().ok().filter(|v| *v <= 255).ok_or_else(syntax)? as u8;
+        }
+        out[0] = 4;
+        max_prefix = 32u8;
+        written_bits = Some(parts.len() as u8 * 8);
+    }
+    let prefix = match prefix_part {
+        Some(p) => {
+            let p = p.trim();
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(syntax());
+            }
+            p.parse::<u8>().ok().filter(|n| *n <= max_prefix).ok_or_else(syntax)?
+        }
+        None => match written_bits {
+            None => max_prefix,
+            Some(written) => {
+                let first = out[1];
+                let mut bits: u8 = if first >= 240 {
+                    32
+                } else if first >= 224 {
+                    8
+                } else if first >= 192 {
+                    24
+                } else if first >= 128 {
+                    16
+                } else {
+                    8
+                };
+                if bits < written {
+                    bits = written;
+                }
+                if bits == 8 && first == 224 {
+                    bits = 4;
+                }
+                bits
+            }
+        },
+    };
+    out[17] = prefix;
+    let masked = cidr_of_inet(&out).ok_or_else(syntax)?;
+    if masked != out {
+        return Err(format!(
+            "invalid cidr value: \"{}\": it has bits set to the right of its netmask",
+            text
+        ));
+    }
+    Ok(masked)
+}
+
+/// `abbrev()`'s text: an `inet` as it prints; a `cidr` IPv4 network as
+/// PostgreSQL abbreviates one, its octets only as far as the netmask reaches
+/// (`10.1.0.0/16` is `10.1/16`).
+pub fn abbrev_inet(raw: &[u8], cidr: bool) -> Option<String> {
+    if !cidr || raw.len() != INET_LEN || raw[0] != 4 {
+        return if cidr { format_cidr(raw) } else { format_inet(raw) };
+    }
+    let bits = raw[17] as usize;
+    let mut out = String::new();
+    if bits == 0 {
+        out.push('0');
+    }
+    let whole = bits / 8;
+    for i in 0..whole {
+        if i > 0 {
+            out.push('.');
+        }
+        out.push_str(&raw[1 + i].to_string());
+    }
+    let partial = bits % 8;
+    if partial > 0 {
+        if !out.is_empty() {
+            out.push('.');
+        }
+        let mask = 0xFFu8 << (8 - partial);
+        out.push_str(&(raw[1 + whole] & mask).to_string());
+    }
+    out.push('/');
+    out.push_str(&bits.to_string());
+    Some(out)
+}
+
+/// A `cidr`'s text: its address and netmask, the netmask always shown.
+pub fn format_cidr(raw: &[u8]) -> Option<String> {
+    format_inet_as(raw, true)
+}
+
 /// Renders the 18-byte form back to text, omitting the prefix when it covers
 /// the whole address (a plain host, which is how it is usually written).
 pub fn format_inet(raw: &[u8]) -> Option<String> {
+    format_inet_as(raw, false)
+}
+
+fn format_inet_as(raw: &[u8], cidr: bool) -> Option<String> {
     if raw.len() != INET_LEN {
         return None;
     }
@@ -145,7 +284,7 @@ pub fn format_inet(raw: &[u8]) -> Option<String> {
         _ => return None,
     };
 
-    if prefix == max_prefix {
+    if prefix == max_prefix && !cidr {
         Some(addr.to_string())
     } else {
         Some(format!("{}/{}", addr, prefix))
@@ -3271,6 +3410,7 @@ pub fn pg_input_type_name(db_type: &crate::core::db_type::DbType) -> &'static st
         DbType::BOOL => "boolean",
         DbType::UUID => "uuid",
         DbType::INET => "inet",
+        DbType::CIDR => "cidr",
         DbType::DATETIME | DbType::TIMESTAMP => "timestamp",
         DbType::DATE => "date",
         DbType::TIME => "time",
@@ -3290,6 +3430,7 @@ pub fn pg_input_type_name(db_type: &crate::core::db_type::DbType) -> &'static st
         DbType::VECTOR => "vector",
         DbType::HALFVEC => "halfvec",
         DbType::SPARSEVEC => "sparsevec",
+        DbType::TSVECTOR => "tsvector",
         DbType::POLYGON => "polygon",
         DbType::CIRCLE => "circle",
         DbType::INT4RANGE => "int4range",
@@ -3327,6 +3468,8 @@ pub fn refusal_message(db_type: &crate::core::db_type::DbType, literal: &str) ->
         // pgvector's own words: an element past a half's range, the empty
         // vector, too many dimensions; anything else is its syntax error.
         DbType::SPARSEVEC => crate::core::vector::Sparse::parse(text).err().unwrap_or_else(syntax),
+        // `tsvector_in`'s own words.
+        DbType::TSVECTOR => crate::core::text_search::parse_tsvector(text).err().unwrap_or_else(syntax),
         DbType::VECTOR | DbType::HALFVEC => match crate::core::vector::parse_text(text) {
             Err(e) if e.starts_with("invalid input syntax") && *db_type == DbType::HALFVEC => syntax(),
             Err(e) => e.replace("type vector", &format!("type {name}")).replace("vector ", &format!("{name} ")),
@@ -3429,6 +3572,7 @@ pub fn encode_literal(db_type: &crate::core::db_type::DbType, literal: &str) -> 
     match db_type {
         DbType::UUID => parse_uuid(text).map(|b| b.to_vec()),
         DbType::INET => parse_inet(text).map(|b| b.to_vec()),
+        DbType::CIDR => parse_cidr(text).ok().map(|b| b.to_vec()),
         DbType::DATETIME => parse_timestamp_us(text).map(|us| us.to_le_bytes().to_vec()),
         // A `timestamp` column's: the same eight bytes, its zone discarded.
         DbType::TIMESTAMP => parse_timestamp_local_us(text).map(|us| us.to_le_bytes().to_vec()),
@@ -3465,6 +3609,14 @@ pub fn encode_literal(db_type: &crate::core::db_type::DbType, literal: &str) -> 
         DbType::VECTOR => crate::core::vector::encode_text(text),
         DbType::HALFVEC => crate::core::vector::encode_half_text(text),
         DbType::SPARSEVEC => crate::core::vector::encode_sparse_text(text),
+        // Its canonical text. A literal as written, in quotes with each of
+        // its own quotes doubled, is read with them collapsed; a value that
+        // reached here as its own text (quoted as a vector prints, which a
+        // collapse would cut) parses only as written.
+        DbType::TSVECTOR => crate::core::text_search::canonical_tsvector(&unquote_sql(literal))
+            .or_else(|_| crate::core::text_search::canonical_tsvector(literal.trim()))
+            .ok()
+            .map(String::into_bytes),
         DbType::POLYGON => crate::core::pg_types::parse_polygon(text),
         DbType::CIRCLE => crate::core::pg_types::parse_circle(text),
         DbType::INT4RANGE
@@ -3503,6 +3655,7 @@ pub fn has_text_literal(db_type: &crate::core::db_type::DbType) -> bool {
             | DbType::VECTOR
             | DbType::HALFVEC
             | DbType::SPARSEVEC
+            | DbType::TSVECTOR
             | DbType::POLYGON
             | DbType::CIRCLE
             | DbType::INT4RANGE

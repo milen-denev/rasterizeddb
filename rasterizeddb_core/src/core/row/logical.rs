@@ -84,7 +84,8 @@ pub fn perform_comparison_operation(
         // Fixed-width and big-endian by construction, so `memcmp` gives both
         // equality and the canonical ordering with no decoding step.
         DbType::UUID => bytes_comparison(input1, input2, UUID_LEN, operation),
-        DbType::INET => bytes_comparison(input1, input2, INET_LEN, operation),
+        // A `cidr` is stored as the same bytes as an `inet`.
+        DbType::INET | DbType::CIDR => bytes_comparison(input1, input2, INET_LEN, operation),
         // Equality is between values, not bytes: a number keeps its spelling
         // when it is encoded, so `1` and `1.0` differ as bytes and PostgreSQL
         // calls them equal, at any depth. A byte compare matched `doc = '1'`
@@ -134,6 +135,7 @@ pub fn perform_comparison_operation(
         | DbType::VECTOR
         | DbType::HALFVEC
         | DbType::SPARSEVEC
+        | DbType::TSVECTOR
         | DbType::POLYGON
         | DbType::CIRCLE
         | DbType::INT4RANGE

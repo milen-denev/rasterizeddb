@@ -2632,6 +2632,34 @@ impl Database {
         crate::core::ledger_hooks::prepare_commit(&self.ledger_store(), &members).map_err(std::io::Error::other)
     }
 
+    /// Whether `tx`'s outcome may be logged ahead of its commit in memory
+    /// ([`crate::core::mvcc::commit_ahead`]): only when every step
+    /// [`Database::commit_written_transaction`] takes before the commit is
+    /// known to do nothing here, since a transaction logged ahead can no
+    /// longer be refused. One storage location, no ledger, no replication of
+    /// any kind, no change stream, no savepoints, and ids the reservation
+    /// covers.
+    pub(crate) fn may_commit_ahead(&self, tx: crate::core::mvcc::TxId) -> bool {
+        let Some(location) = self.location.as_deref() else {
+            return false;
+        };
+        if pool_paths(&self.storage).iter().any(|path| path != location) {
+            return false;
+        }
+        if crate::core::ledger_hooks::installed() || self.replication.is_active() {
+            return false;
+        }
+        #[cfg(feature = "sharding_raft")]
+        if crate::core::shard::capture::active() || crate::core::shard::certified::enabled() {
+            return false;
+        }
+        #[cfg(feature = "logical_replication")]
+        if crate::core::cdc::active() {
+            return false;
+        }
+        self.transactions.family_of(tx).len() <= 1 && self.transactions.check_ids_reserved(tx).is_ok()
+    }
+
     /// Commits a transaction with nothing to make durable first.
     ///
     /// Infallible, so a replication record that cannot be written is not a
@@ -5175,12 +5203,21 @@ impl Database {
         if let Some(group) = socket.group {
             builder = builder.unix_group(group);
         }
+        // A password method with no password anywhere yet: open, as the TCP
+        // listener is, only until a role has one.
+        let open_until_credential = !authenticates && method != AuthMethod::Trust;
         if !authenticates {
             info!(
-                "Native protocol on unix:{} accepts any caller its mode {:o} admits",
+                "Native protocol on unix:{} accepts any caller its mode {:o} admits{}",
                 socket.path.display(),
-                socket.mode
+                socket.mode,
+                if open_until_credential { " until a role has a password" } else { "" }
             );
+        }
+        if open_until_credential {
+            builder = builder.authenticator(StdArc::new(
+                RoleAuthenticator::new(database.clone(), method).with_catalog(catalog.cloned()).open_until_credential(),
+            ) as StdArc<dyn rastcp::session::ServerAuthenticator>);
         }
         if authenticates {
             builder = builder.authenticator(
@@ -5203,7 +5240,7 @@ impl Database {
             ))
         })?;
 
-        Ok((server, authenticates))
+        Ok((server, authenticates || open_until_credential))
     }
 
     #[cfg(not(unix))]
@@ -5299,6 +5336,11 @@ impl Database {
         // Certificate login needs no password anywhere: the certificate is
         // the credential.
         let cert_login = auth.method == crate::auth::AuthMethod::Cert;
+        // Open now: nobody could prove anything yet. The listener still
+        // gets its authenticator, which admits callers only until a role
+        // has a password: decided once here, a server that started empty
+        // stayed open for good after its first `CREATE ROLE … PASSWORD`.
+        let open_now = !auth.authenticates() || !(credential_exists || cert_login);
         let authenticator = if auth.authenticates() && (credential_exists || cert_login) {
             if let Err(e) = crate::native_auth::seed_roles(&database, &auth).await {
                 return Err(io::Error::other(format!(
@@ -5316,17 +5358,25 @@ impl Database {
                         .with_catalog(catalog.clone()),
                 ) as StdArc<dyn rastcp::session::ServerAuthenticator>,
             )
-        } else {
+        } else if auth.authenticates() {
             // Only about the TCP listener: with it off there is no address to
             // warn about, and a warning naming one reads as an open port. The
             // socket's own authentication is decided in `bind_native_socket`.
-            if auth.authenticates() && listen.tcp {
+            if listen.tcp {
                 warn!(
-                    "No password is configured and no role has one, so {} accepts any caller. \
-                     Pass --rdb-password, or run CREATE USER ... PASSWORD to require one.",
+                    "No password is configured and no role has one, so {} accepts any caller \
+                     until one does. Pass --rdb-password, or run CREATE USER ... PASSWORD to require one.",
                     listen
                 );
             }
+            Some(
+                StdArc::new(
+                    RoleAuthenticator::new(database.clone(), auth.method)
+                        .with_catalog(catalog.clone())
+                        .open_until_credential(),
+                ) as StdArc<dyn rastcp::session::ServerAuthenticator>,
+            )
+        } else {
             None
         };
 
@@ -5342,7 +5392,7 @@ impl Database {
 
         // The listener is about to accept anyone, so it may only do so where
         // only this machine can reach it.
-        if listen.tcp && !authentication_required && !listen.is_loopback() {
+        if listen.tcp && open_now && !listen.is_loopback() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
@@ -6964,9 +7014,35 @@ pub(crate) struct NativeConnection {
     /// admit (T7), as a pgwire login is admitted. A refusal is kept and
     /// answers every request.
     admission: tokio::sync::OnceCell<Result<crate::auth::RoleSlot, String>>,
+    /// Its row in `pg_stat_activity`, registered with its session, as a
+    /// pgwire session's is; dropped (and the row gone) with the connection.
+    activity: std::sync::OnceLock<crate::core::cancel::CancelRegistration>,
+    /// Who is at the other end, for `client_addr`.
+    peer: Option<std::net::SocketAddr>,
 }
 
 impl NativeConnection {
+    /// Records the connection in `pg_stat_activity` once its session is
+    /// made; later calls return the same registration.
+    fn activity(&self, session: &crate::pgwire::NativeSession) -> &crate::core::cancel::CancelRegistration {
+        self.activity.get_or_init(|| {
+            let mut key = [0u8; 4];
+            crate::auth::fill_random(&mut key);
+            let registration = crate::core::cancel::register_session(key);
+            {
+                let mut a = registration.session.activity.lock().unwrap_or_else(|e| e.into_inner());
+                a.user = self.principal().user.clone();
+                a.database = session.database().name.clone();
+                a.application_name = "rastcp".to_string();
+                a.protocol = "native";
+                a.client_addr = self.peer.map(|p| p.ip());
+                a.client_port = self.peer.map(|p| p.port());
+                a.state = "idle";
+            }
+            registration
+        })
+    }
+
     /// Who the connection runs as: the role a trust connection named, or the
     /// principal its login proved.
     fn principal(&self) -> &StdArc<rastcp::session::Principal> {
@@ -7115,6 +7191,16 @@ impl NativeConnection {
 }
 
 impl NativeConnection {
+    /// Stops the statement the connection is running, if any, as a client
+    /// that has gone (57014): a gateway closed the session it belonged to
+    /// (rshard `CloseSession`). Without it the statement ran on with nobody
+    /// to answer, holding its locks.
+    pub(crate) fn stop_running(&self) -> bool {
+        self.activity
+            .get()
+            .is_some_and(|a| a.session.flag_current(crate::core::cancel::CancelReason::ClientWentAway))
+    }
+
     /// Whether the connection's session holds an open transaction block.
     pub(crate) fn in_block(&self) -> bool {
         self.session.get().is_some_and(|s| s.in_block())
@@ -7148,6 +7234,8 @@ pub(crate) fn gateway_native_connection(
         session: std::sync::OnceLock::new(),
         notices: std::sync::atomic::AtomicBool::new(false),
         admission: tokio::sync::OnceCell::new(),
+        activity: std::sync::OnceLock::new(),
+        peer: None,
     });
     (context, connection)
 }
@@ -7196,8 +7284,30 @@ impl DirectEndpoint {
             session: std::sync::OnceLock::new(),
             notices: std::sync::atomic::AtomicBool::new(false),
             admission: tokio::sync::OnceCell::new(),
+            activity: std::sync::OnceLock::new(),
+            peer: None,
         });
         NativeDirect { context, connection }
+    }
+
+    /// [`Self::connect`] in the catalogue's database `name` rather than the
+    /// endpoint's own: what a client that named `name` in its login gets. On
+    /// a server that authenticates, `login` must be a role of that database,
+    /// since roles are per database. `Err` is `"<SQLSTATE>: <message>"`.
+    pub async fn connect_to(&self, login: Option<&str>, name: &str) -> Result<NativeDirect, String> {
+        let database = resolve_native_database(self.context.catalog.as_deref(), &self.context.database, name)
+            .map_err(|(code, message)| format!("{code}: {message}"))?;
+        if let Some(user) = login
+            && self.context.authentication_required
+            && crate::auth::lookup_role(&database, user).await.is_none()
+        {
+            return Err(format!(
+                "28000: role \"{user}\" does not exist in database \"{name}\": roles are per database"
+            ));
+        }
+        let mut context = self.context.clone();
+        context.database = database;
+        Ok(DirectEndpoint { context }.connect(login).await)
     }
 }
 
@@ -7247,14 +7357,21 @@ fn open_native_session(
     principal: &StdArc<rastcp::session::Principal>,
     connection: &rastcp::server::ConnectionInfo,
 ) -> NativeConnection {
+    // A listener that admits callers until a role has a password: one that
+    // came in without proving anything runs as an unauthenticated listener's
+    // caller does, one that logged in as an authenticated one's.
+    let mut context = context.clone();
+    context.authentication_required &= !principal.is_anonymous();
     NativeConnection {
-        context: context.clone(),
+        context,
         principal: principal.clone(),
         trust_principal: std::sync::OnceLock::new(),
         multiplexed: connection.multiplexed,
         session: std::sync::OnceLock::new(),
         notices: std::sync::atomic::AtomicBool::new(false),
         admission: tokio::sync::OnceCell::new(),
+        activity: std::sync::OnceLock::new(),
+        peer: connection.peer.socket_addr(),
     }
 }
 
@@ -7294,11 +7411,13 @@ fn native_session_in(
 /// One request on a connection: a database selection, or a request run in
 /// the connection's session, in the connection's database.
 async fn serve_native_request(
-    context: NativeContext,
+    mut context: NativeContext,
     _login: StdArc<rastcp::session::Principal>,
     connection: StdArc<NativeConnection>,
     request_vec: Vec<u8>,
 ) -> Vec<u8> {
+    // The connection's own word on it (`open_native_session`).
+    context.authentication_required = connection.context.authentication_required;
     // A learned point `SELECT` is answered here, before anything is set up
     // for a statement; whatever the lane is not certain of goes on below
     // exactly as it did.
@@ -7374,7 +7493,25 @@ async fn serve_native_request(
     // A connection that asked for notices has them carried with each
     // answer; any other is answered exactly as before.
     let notices = connection.notices.load(std::sync::atomic::Ordering::Relaxed);
-    process_native_request_for(context, principal, Some(session), request_vec, notices).await
+    let activity = connection.activity(session).session.clone();
+    {
+        let text = match rastcp::exec::decode(&request_vec) {
+            Some(Ok(exec)) => exec.sql.to_string(),
+            _ => String::from_utf8_lossy(&request_vec).into_owned(),
+        };
+        activity.statement_started(&text);
+    }
+    let viewer = crate::core::cancel::Viewer { user: principal.user.clone(), superuser: principal.superuser };
+    // Its statements are published in the connection's slot: what
+    // `pg_cancel_backend` and a gateway's `CloseSession` stop
+    // (`NativeConnection::stop_running`).
+    let answer = crate::pgwire::with_session_cancel(
+        activity.clone(),
+        crate::core::cancel::VIEWER.scope(viewer, process_native_request_for(context, principal, Some(session), request_vec, notices)),
+    )
+    .await;
+    activity.became_idle(if session.in_block() { b'T' } else { b'I' });
+    answer
 }
 
 /// An EXEC request answered on the express lane (`core::rql::express`), or
@@ -7747,7 +7884,9 @@ async fn process_native_request_plain(
     let privileged = crate::pgwire::privileged_statement(&query);
     // A database's own owner (CREATEROLE) places and moves its tables, as
     // on pgwire.
-    let owner_places = privileged == Some("STORAGE PLACE") && crate::auth::role_attrs(&context.database, &principal.user, None).await.create_role;
+    let owner_places = privileged == Some("STORAGE PLACE")
+        && (crate::auth::role_attrs(&context.database, &principal.user, None).await.create_role
+            || crate::pgwire::privilege_statements::owns_placed_table(&context.database, &principal.user, None, &query).await);
     if let Some(verb) = privileged
         && !owner_places
         && !native_admin(&context, &principal, session).await
@@ -7927,25 +8066,6 @@ async fn as_reader<F: std::future::Future>(reader: Option<(String, bool)>, f: F)
         Some((role, superuser)) => crate::core::ledger_hooks::with_session(role, superuser, f).await,
         None => f.await,
     }
-}
-
-/// The signal one autocommit statement runs under: the listener's statement
-/// timeout as its deadline, as pgwire's `execute_recorded` builds one from
-/// `statement_timeout`. The scan and the waits a statement makes check it,
-/// and a statement past its deadline stops and fails with 57014, its
-/// cleanup done on the way out as for any error ([`timed_out_answer`]).
-///
-/// With `notices`, it also keeps the notices the statement raises
-/// (`StatementCancel::collecting_notices`), for a connection that asked for
-/// them: no scope of their own is opened around the statement.
-fn statement_signal(
-    timeout: Option<std::time::Duration>,
-    notices: bool,
-) -> StdArc<crate::core::cancel::StatementCancel> {
-    let signal = crate::core::cancel::StatementCancel::new(
-        timeout.map(|t| std::time::Instant::now() + t),
-    );
-    StdArc::new(if notices { signal.collecting_notices() } else { signal })
 }
 
 /// `response` saying it was stopped at the statement timeout, or by a
@@ -8168,6 +8288,21 @@ async fn run_native_learned(
     Some(response)
 }
 
+/// An error answer (status 3, then its message) with each quoted name that
+/// holds a space as the client wrote it: the statement text stores a
+/// stand-in for the space (`sql_scan::spaced_identifiers`), and pgwire's
+/// error writer turns it back the same way. Over native a duplicate key was
+/// reported for `Total_0x20_Amount_0x20_x`.
+fn error_names_as_written(response: Vec<u8>) -> Vec<u8> {
+    if response.first() != Some(&3) {
+        return response;
+    }
+    match std::str::from_utf8(&response[1..]).map(crate::core::sql_scan::shown_spaces) {
+        Ok(std::borrow::Cow::Owned(message)) => error_response(&message),
+        _ => response,
+    }
+}
+
 async fn run_native_query(query: &str, database: Arc<Database>) -> Vec<u8> {
     // An autocommit statement is its own transaction: `now()` is its start,
     // one instant for every call and row of it, as pgwire's
@@ -8187,7 +8322,8 @@ async fn run_native_query(query: &str, database: Arc<Database>) -> Vec<u8> {
         && !crate::core::rql::statement_snapshot::in_scope();
     let body = Box::pin(run_native_query_body(query, database));
     let body = async move {
-        if scoped { crate::core::rql::statement_snapshot::scope(body).await } else { body.await }
+        let response = if scoped { crate::core::rql::statement_snapshot::scope(body).await } else { body.await };
+        error_names_as_written(response)
     };
     if crate::core::statement_clock::current().is_some() {
         return body.await;

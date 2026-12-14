@@ -373,6 +373,14 @@ async fn owner_refusal(database: &Arc<Database>, state: &SessionState, table: &s
     privilege_statements::check(database, state, &probe).await.map(|(code, message)| (code.to_string(), message))
 }
 
+/// Whether a parent's statement is `ALTER TABLE … OWNER TO …`.
+fn changes_owner(statement: &str) -> bool {
+    matches!(
+        crate::core::rql::privileges::parse_privilege_statement(statement),
+        Some(Ok(crate::core::rql::privileges::PrivilegeStatement::OwnerTo { .. }))
+    )
+}
+
 /// `CREATE TABLE … PARTITION BY`, `… PARTITION OF`, `ATTACH` and `DETACH
 /// PARTITION`.
 pub(super) async fn handle_statement<S>(
@@ -386,14 +394,24 @@ where
 {
     if read_only(state) {
         let verb = match statement {
-            Statement::CreateParent { .. } | Statement::CreatePartition { .. } => "CREATE TABLE",
+            Statement::CreateParent { .. } | Statement::CreatePartition { .. } | Statement::HashPartition { .. } => {
+                "CREATE TABLE"
+            }
             _ => "ALTER TABLE",
         };
         return fail_statement(state, stream, "25006", &read_only_message(verb)).await;
     }
     crate::core::rql::prepared::note_rewritten();
+    if let Statement::HashPartition { name, if_not_exists, parent, modulus, remainder } = &statement {
+        return match hash_partition(database, state, name, *if_not_exists, parent, *modulus, *remainder).await {
+            Ok(()) => send_command_complete(stream, "CREATE TABLE").await,
+            Err((code, message)) => fail_statement(state, stream, &code, &message).await,
+        };
+    }
     let (tag, exists) = match &statement {
-        Statement::CreateParent { name, if_not_exists, .. } | Statement::CreatePartition { name, if_not_exists, .. } => {
+        Statement::CreateParent { name, if_not_exists, .. }
+        | Statement::CreatePartition { name, if_not_exists, .. }
+        | Statement::HashPartition { name, if_not_exists, .. } => {
             ("CREATE TABLE", (*if_not_exists && database.has_table(name)).then(|| name.clone()))
         }
         _ => ("ALTER TABLE", None),
@@ -469,6 +487,14 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             let (bound, stored, text) = step!(bound_of(database, state, &loaded, &name, &bound).await?);
             step!(admit(database, state, &loaded, &name, &bound, &text).await?);
             for statement in &loaded.parent.recipe {
+                // Not the parent's owner: a new partition is its creator's,
+                // as in PostgreSQL. Replayed, `ALTER TABLE parent OWNER TO r`
+                // was refused for r itself ("must be owner of table
+                // <partition>": the partition had no owner yet), so no role
+                // a parent was handed to could add a partition to it.
+                if changes_owner(statement) {
+                    continue;
+                }
                 step!(run_plain(database, state, &dp::retarget(statement, &loaded.parent.name, &name), true).await?);
             }
             // The parent's sequences number every partition's rows: a
@@ -538,6 +564,8 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             step!(dp::store_partition(database, &loaded.parent, &name, &stored, tx).await.map_err(engine));
             Ok(Ok(()))
         }
+        // Answered before a block is opened (`handle_statement`).
+        Statement::HashPartition { .. } => Ok(Ok(())),
         Statement::Detach { parent, name } => {
             let Some(loaded) = step!(load(database, state, &parent).await) else {
                 return Ok(Err(not_partitioned(database, &parent)));
@@ -557,6 +585,77 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
     }
 }
 
+/// `CREATE TABLE name PARTITION OF parent FOR VALUES WITH (MODULUS m,
+/// REMAINDER r)` ([`Statement::HashPartition`]): nothing to create, so a
+/// check and a notice. The parent must be a table the engine partitions by
+/// hash (a RANGE or LIST parent takes no hash bound, as in PostgreSQL), the
+/// session its owner, and the name free. Writes nothing, so no block of its
+/// own; a `DO` loop of 1,024 of them costs 1,024 lookups.
+async fn hash_partition(
+    database: &Arc<Database>,
+    state: &SessionState,
+    name: &str,
+    if_not_exists: bool,
+    parent: &str,
+    modulus: u32,
+    remainder: u32,
+) -> Result<(), Failure> {
+    if database.partitioned_table(parent).is_none() {
+        if load(database, state, parent).await?.is_some() {
+            return Err(refuse(
+                "42P16",
+                format!("invalid bound specification for a range or list partition: \"{parent}\" is not partitioned by hash"),
+            ));
+        }
+        return Err(if database.has_table(parent) {
+            refuse("42809", format!("\"{parent}\" is not partitioned"))
+        } else {
+            refuse("42P01", format!("relation \"{parent}\" does not exist"))
+        });
+    }
+    if let Some(e) = owner_refusal(database, state, parent).await {
+        return Err(e);
+    }
+    if database.has_table(name) {
+        if if_not_exists {
+            crate::core::notice::push("NOTICE", "42P07", format!("relation \"{name}\" already exists, skipping"));
+            return Ok(());
+        }
+        return Err(refuse("42P07", format!("relation \"{name}\" already exists")));
+    }
+    crate::core::notice::push(
+        "NOTICE",
+        "00000",
+        format!(
+            "partition \"{name}\" (modulus {modulus}, remainder {remainder}) is not created: RasterizedDB places the \
+             rows of \"{parent}\", partitioned by hash, across partitions of its own; insert into, query and index \
+             \"{parent}\""
+        ),
+    );
+    Ok(())
+}
+
+/// A hash `PARTITION OF` in a PL/pgSQL body (`EXECUTE` in a `DO` block):
+/// `Some` with its answer when `parsed` is one, refused as at the top level
+/// when the statement could not be read; `None` for any other partitioning
+/// statement, which goes on as before.
+pub(super) async fn hash_partition_in_body(
+    database: &Arc<Database>,
+    state: &SessionState,
+    parsed: Result<Statement, crate::core::rql::declared_partitions::Refusal>,
+) -> Option<Result<(), Failure>> {
+    match parsed {
+        Ok(Statement::HashPartition { name, if_not_exists, parent, modulus, remainder }) => {
+            if read_only(state) {
+                return Some(Err(refuse("25006", read_only_message("CREATE TABLE"))));
+            }
+            Some(hash_partition(database, state, &name, if_not_exists, &parent, modulus, remainder).await)
+        }
+        Err((code, message)) if message.contains("hash partition") => Some(Err(refuse(code, message))),
+        _ => None,
+    }
+}
+
 fn not_partitioned(database: &Database, name: &str) -> Failure {
     // A hash-partitioned table's partitions are the engine's own: there is
     // nothing to name, attach or detach, which is a feature refusal, not a
@@ -565,8 +664,9 @@ fn not_partitioned(database: &Database, name: &str) -> Failure {
         return refuse(
             "0A000",
             format!(
-                "PARTITION OF, ATTACH PARTITION and DETACH PARTITION are not supported on \"{name}\": \
-                 it is partitioned by HASH, whose partitions the engine keeps; they apply to RANGE and LIST partitioning"
+                "PARTITION OF, ATTACH PARTITION and DETACH PARTITION are not supported on \"{name}\": it is \
+                 partitioned by HASH, whose partitions RasterizedDB creates and places itself, with no names; set \
+                 their number with PARTITIONS n on its CREATE TABLE. Named partitions are RANGE and LIST partitioning's"
             ),
         );
     }
@@ -923,7 +1023,10 @@ async fn carry_ddl(
         }
     }
     let mut recipe = parent.recipe.clone();
-    recipe.push(stmt.to_string());
+    // An owner is not part of what a partition is made from.
+    if !changes_owner(stmt) {
+        recipe.push(stmt.to_string());
+    }
     if let Err(e) = dp::store_recipe(database, &parent.name, &recipe, state.current_tx()).await {
         return Ok(Err(engine(e)));
     }

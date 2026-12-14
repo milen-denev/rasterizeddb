@@ -488,6 +488,8 @@ mod tests {
                     DbType::BPCHAR(_) => {}
                     // Reporting-only too: stored, it is an `ARRAY`.
                     DbType::ARRAYOF(_) => {}
+                    // Reporting-only: stored, it is an `INET`.
+                    DbType::CIDR => {}
                 }
             }
             let _ = exhaustive;
@@ -505,7 +507,7 @@ mod tests {
             I8, I16, I32, I64, I128, U8, U16, U32, U64, U128, F32, F64, BOOL, CHAR, STRING, DATETIME, TIMESTAMP, UUID, INET,
             BYTEA, ARRAY, DECIMAL, JSON, JSONTEXT, JSONB, INTERVAL, MACADDR, MACADDR8, BIT, VARBIT, DATE, TIME, TIMETZ, POINT,
             LINE, LSEG, BOX, PATH, POLYGON, CIRCLE, INT4RANGE, INT8RANGE, NUMRANGE, TSRANGE, TSTZRANGE, DATERANGE,
-            VECTOR, HALFVEC, SPARSEVEC, UNKNOWN, NULL, START, END,
+            VECTOR, HALFVEC, SPARSEVEC, TSVECTOR, UNKNOWN, NULL, START, END,
         );
         let mut checked = 0;
         for t in &all {

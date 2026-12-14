@@ -697,6 +697,9 @@ pub struct ComputedInput {
     /// A delimiter or an `ORDER BY` written in the call ([`AggCall`]):
     /// `COALESCE(string_agg(s, ',' ORDER BY s), '')`.
     pub call: Option<Box<AggCall>>,
+    /// `(array_agg(DISTINCT x))[1:3]`, `count(DISTINCT x) * 2`: each value
+    /// once, as on [`SelectItem::Aggregate`].
+    pub distinct: bool,
 }
 
 impl ComputedInput {
@@ -1327,6 +1330,9 @@ pub fn counted_rows(plan: &AggregatePlan, count: u64) -> Result<Vec<Row>, String
 }
 
 /// A running accumulator for one aggregate within one group.
+/// The value an [`Acc::Extreme`] holds.
+pub(crate) type ExtremeValue = smallvec::SmallVec<[u8; 16]>;
+
 #[derive(Debug, Clone)]
 pub(crate) enum Acc {
     Count(i64),
@@ -1409,9 +1415,12 @@ pub(crate) enum Acc {
         sxx: f64,
     },
     /// `MIN`/`MAX` keep the winning value's raw bytes, so the result has the
-    /// argument's own type without a decode/encode round trip.
+    /// argument's own type without a decode/encode round trip. Inline up to
+    /// sixteen bytes (every number, date and time): a grouping with a
+    /// million groups allocated two buffers per group for its least and
+    /// greatest, and freed them again.
     Extreme {
-        best: Option<Vec<u8>>,
+        best: Option<ExtremeValue>,
         ty: DbType,
         want_max: bool,
         /// Text under a nondeterministic collation, compared by its key.
@@ -1943,7 +1952,7 @@ impl Acc {
                     return;
                 }
                 match best {
-                    None => *best = Some(b.to_vec()),
+                    None => *best = Some(ExtremeValue::from_slice(b)),
                     Some(current) => {
                         let ord = match collation {
                             Some(strength) => crate::core::rql::collation::compare(b, current, *strength),
@@ -2623,9 +2632,10 @@ impl Acc {
                     v.to_le_bytes().to_vec()
                 }
             }
-            Acc::Extreme { best, ty, .. } => best
-                .clone()
-                .unwrap_or_else(|| vec![0u8; ty.get_size() as usize]),
+            Acc::Extreme { best, ty, .. } => match best {
+                Some(b) => b.to_vec(),
+                None => vec![0u8; ty.get_size() as usize],
+            },
         })
     }
 }
@@ -3380,6 +3390,45 @@ enum KeySource<'p> {
 /// layout it replaces held each key three times — the map's key `Vec`, the
 /// decoded parts with one allocation each, and the group tuple — plus three
 /// accumulator `Vec`s per group.
+
+/// Every group's key, end to end in one buffer: a box per group was an
+/// allocation per group, and a grouping into a million groups spent a
+/// tenth of its time in the allocator.
+#[derive(Default)]
+struct GroupKeys {
+    bytes: Vec<u8>,
+    /// Where each key ends in `bytes`.
+    ends: Vec<usize>,
+}
+
+impl GroupKeys {
+    #[inline]
+    fn len(&self) -> usize {
+        self.ends.len()
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        self.ends.is_empty()
+    }
+
+    #[inline]
+    fn push(&mut self, key: &[u8]) {
+        self.bytes.extend_from_slice(key);
+        self.ends.push(self.bytes.len());
+    }
+
+    #[inline]
+    fn get(&self, g: usize) -> &[u8] {
+        let start = if g == 0 { 0 } else { self.ends[g - 1] };
+        &self.bytes[start..self.ends[g]]
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &[u8]> {
+        (0..self.len()).map(|g| self.get(g))
+    }
+}
+
 pub struct Folder<'p> {
     plan: &'p AggregatePlan,
     /// A new group's accumulators: one per select item, then one per HAVING
@@ -3409,7 +3458,7 @@ pub struct Folder<'p> {
     /// Reused for every row: a key is only copied when it starts a new group.
     key: Vec<u8>,
     /// Each group's encoded key, in first-seen order — the emit order.
-    keys: Vec<Box<[u8]>>,
+    keys: GroupKeys,
     /// Which key sources are documents, keyed by value rather than by bytes:
     /// `{"a":1}` and `{"a":1.0}` are one group, as `=` says they are. A
     /// computed key counts when its expression is typed `jsonb`, and then
@@ -3497,7 +3546,7 @@ impl<'p> Folder<'p> {
         for (i, item) in plan.items.iter().enumerate() {
             if let SelectItem::Computed { inputs, .. } = item {
                 computed_at[i] = template.len();
-                template.extend(inputs.iter().map(|input| Acc::for_call(input.func, input.arg.as_ref(), false, input.call.as_deref())));
+                template.extend(inputs.iter().map(|input| Acc::for_call(input.func, input.arg.as_ref(), input.distinct, input.call.as_deref())));
             }
         }
         let stride = template.len();
@@ -3685,7 +3734,7 @@ impl<'p> Folder<'p> {
             byte_slot,
             byte_groups: [u32::MAX; 257],
             key: Vec::new(),
-            keys: Vec::new(),
+            keys: GroupKeys::default(),
             document_keys,
             legacy_char_keys,
             float_keys,
@@ -3713,7 +3762,7 @@ impl<'p> Folder<'p> {
     /// Starts a group for the key in `self.key`, returning its number.
     fn new_group(&mut self, byte_cell: Option<usize>, hash: u64) -> usize {
         let at = self.keys.len();
-        self.keys.push(self.key.as_slice().into());
+        self.keys.push(&self.key);
         if let Some(shown) = self.shown.as_mut() {
             shown.push(self.plain.as_slice().into());
         }
@@ -3734,7 +3783,7 @@ impl<'p> Folder<'p> {
                 let keys = &self.keys;
                 let state = &self.state;
                 self.index.insert_unique(hash, at as u32, |g| {
-                    state.hash_one(&*keys[*g as usize])
+                    state.hash_one(keys.get(*g as usize))
                 });
             }
         }
@@ -3758,7 +3807,7 @@ impl<'p> Folder<'p> {
         let hash = self.state.hash_one(self.key.as_slice());
         let keys = &self.keys;
         let key = self.key.as_slice();
-        match self.index.find(hash, |g| &*keys[*g as usize] == key) {
+        match self.index.find(hash, |g| keys.get(*g as usize) == key) {
             Some(g) => *g as usize,
             None => self.new_group(None, hash),
         }
@@ -4307,7 +4356,7 @@ impl<'p> Folder<'p> {
             return Ok(());
         }
         if self.keys.is_empty() && plan.group_by.is_empty() {
-            self.keys.push(Box::default());
+            self.keys.push(&[]);
             self.accs.extend(self.template.iter().cloned());
         }
         let mut skip = plan.offset.map_or(0, |o| o as usize);
@@ -4327,7 +4376,7 @@ impl<'p> Folder<'p> {
                 continue;
             }
             let key_parts = decode_key_parts(
-                self.shown.as_ref().map_or(key, |s| &s[g]),
+                self.shown.as_ref().map_or(key, |s| &*s[g]),
                 self.key_sources.len(),
             );
             emit_group(plan, &key_parts, run, &self.computed_at)?.extend_serialized(out);
@@ -4385,7 +4434,7 @@ impl<'p> Folder<'p> {
         // HAVING still decides whether that one group survives: `SELECT
         // COUNT(*) … WHERE <nothing matches> HAVING COUNT(*) > 0` is no rows.
         if self.keys.is_empty() && plan.group_by.is_empty() {
-            self.keys.push(Box::default());
+            self.keys.push(&[]);
             self.accs.extend(self.template.iter().cloned());
         }
 
@@ -4400,7 +4449,7 @@ impl<'p> Folder<'p> {
             // Decoded here, once per emitted group, rather than kept decoded
             // for every group for the whole fold.
             let key_parts = decode_key_parts(
-                self.shown.as_ref().map_or(key, |s| &s[g]),
+                self.shown.as_ref().map_or(key, |s| &*s[g]),
                 self.key_sources.len(),
             );
             out.push(emit_group(plan, &key_parts, run, &self.computed_at)?);
@@ -5255,7 +5304,7 @@ mod fold_previous {
             .map(|item| match item {
                 SelectItem::Computed { inputs, .. } => inputs
                     .iter()
-                    .map(|i| Acc::for_call(i.func, i.arg.as_ref(), false, i.call.as_deref()))
+                    .map(|i| Acc::for_call(i.func, i.arg.as_ref(), i.distinct, i.call.as_deref()))
                     .collect(),
                 _ => Vec::new(),
             })
@@ -6081,6 +6130,7 @@ mod tests {
                 arg_expr: None,
                 filter: None,
                 call: None,
+                distinct: false,
             }],
             db_type: DbType::I64,
             label: "next".to_string(),
@@ -6105,7 +6155,7 @@ mod tests {
     }
 
     fn count_input(arg: Option<SchemaField>) -> ComputedInput {
-        ComputedInput { func: AggFunc::Count, arg, arg_expr: None, filter: None, call: None }
+        ComputedInput { func: AggFunc::Count, arg, arg_expr: None, filter: None, call: None, distinct: false }
     }
 
     /// An expression over bare counts takes the counting scan, and answers
@@ -6128,7 +6178,7 @@ mod tests {
         // An input that reads a column, or is not a count, needs the rows.
         let f = field("v", DbType::I64, 0);
         assert!(!is_row_count_only(&plan(vec![input_plus_one(count_input(Some(f.clone())))], vec![])));
-        let max = ComputedInput { func: AggFunc::Max, arg: Some(f), arg_expr: None, filter: None, call: None };
+        let max = ComputedInput { func: AggFunc::Max, arg: Some(f), arg_expr: None, filter: None, call: None, distinct: false };
         assert!(!is_row_count_only(&plan(vec![input_plus_one(max)], vec![])));
     }
 
@@ -6222,6 +6272,7 @@ mod tests {
                 arg_expr: None,
                 filter: None,
                 call: None,
+                distinct: false,
             }],
             db_type: DbType::I64,
             label: "x".to_string(),
@@ -6907,7 +6958,7 @@ mod fold_reference {
                     .map(|item| match item {
                         SelectItem::Computed { inputs, .. } => inputs
                             .iter()
-                            .map(|i| Acc::for_call(i.func, i.arg.as_ref(), false, i.call.as_deref()))
+                            .map(|i| Acc::for_call(i.func, i.arg.as_ref(), i.distinct, i.call.as_deref()))
                             .collect(),
                         _ => Vec::new(),
                     })
@@ -7031,7 +7082,7 @@ mod fold_reference {
                 .map(|item| match item {
                     SelectItem::Computed { inputs, .. } => inputs
                         .iter()
-                        .map(|i| Acc::for_call(i.func, i.arg.as_ref(), false, i.call.as_deref()))
+                        .map(|i| Acc::for_call(i.func, i.arg.as_ref(), i.distinct, i.call.as_deref()))
                         .collect(),
                     _ => Vec::new(),
                 })

@@ -21,6 +21,12 @@ fn hits() -> u64 {
     HITS.load(Ordering::Relaxed)
 }
 
+/// Reads the express lane answered: a prepared point read is its since
+/// 1.2.7, by the same unique key, without the scan `HITS` counts.
+fn lane_answers() -> u64 {
+    rasterizeddb_core::core::rql::express::ANSWERED.load(Ordering::Relaxed)
+}
+
 fn render(row: &sqlx::postgres::PgRow) -> String {
     (0..row.len())
         .map(|i| {
@@ -170,14 +176,14 @@ async fn a_prepared_point_read_finds_its_row_by_the_key() {
         want.push(simple(&mut conn, &format!("SELECT k, s, n FROM items WHERE k = {k}")).await.unwrap());
     }
     set_text_shapes(true);
-    let before = hits();
+    let before = hits() + lane_answers();
     for _round in 0..3 {
         for (k, want) in keys.iter().zip(&want) {
             let rows = sqlx::query("SELECT k, s, n FROM items WHERE k = $1").bind(k).fetch_all(&mut conn).await.unwrap();
             assert_eq!(&rows.iter().map(render).collect::<Vec<_>>(), want, "k = {k}");
         }
     }
-    assert!(hits() > before, "no prepared point read found its rows by the key");
+    assert!(hits() + lane_answers() > before, "no prepared point read found its rows by the key");
 }
 
 /// A schema change forgets what was learned; the next learned plan is the

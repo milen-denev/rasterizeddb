@@ -755,6 +755,20 @@ pub async fn ensure_role_catalogue(
         is_superuser: true,
     };
     crate::replication::Replication::local_only(run(database, &role.insert_statement())).await?;
+    // A database whose first role this is starts as PostgreSQL 15 makes
+    // one: PUBLIC may not create in `public` (the bootstrap role is a
+    // superuser and needs no grant). Each node's own, as the role is.
+    if let Err(e) = crate::replication::Replication::local_only(
+        crate::core::rql::privileges::start_public_schema_closed(database, &[], bootstrap_user),
+    )
+    .await
+    {
+        log::warn!(
+            "Database \"{}\": its public schema could not be closed to PUBLIC's CREATE ({e}); every role may create in \
+             it until REVOKE CREATE ON SCHEMA public FROM PUBLIC",
+            database.name
+        );
+    }
 
     log::info!(
         "Created role catalogue with bootstrap role \"{}\"",
@@ -873,6 +887,43 @@ pub async fn trust_login(
         return Ok(true);
     }
     Err(format!("role \"{user}\" does not exist"))
+}
+
+/// Before the first `CREATE ROLE` of a `trust` server: makes the name the
+/// session logged in as a real `SUPERUSER LOGIN` role. Until a database has
+/// a role every name logs in as a superuser ([`trust_login`]); from its
+/// first role on, only roles do, so the name the first role was created
+/// from (`postgres`, as a client connects by default) was locked out at its
+/// next login: "role \"postgres\" does not exist". PostgreSQL has that
+/// role from `initdb` on. Nothing for another statement, another method
+/// (a password server's bootstrap login is its own), a database with roles,
+/// or a statement creating that name itself.
+pub async fn keep_session_user_on_first_role(
+    database: &rclite::Arc<crate::core::database::Database>,
+    statement: &RoleStatement,
+    session_user: &str,
+    method: AuthMethod,
+    tx: Option<crate::core::mvcc::TxId>,
+) -> Result<(), String> {
+    let RoleStatement::Create { name, .. } = statement else { return Ok(()) };
+    if method != AuthMethod::Trust || session_user.is_empty() || name == session_user {
+        return Ok(());
+    }
+    if !all_roles(database).await.is_empty() {
+        return Ok(());
+    }
+    // An open block's earlier CREATE ROLE has kept it already, in rows only
+    // the block sees: the second one answered "role \"postgres\" already
+    // exists" for a role nobody was creating.
+    if tx.is_some() && lookup_role_in(database, session_user, tx).await.is_some() {
+        return Ok(());
+    }
+    let sql = format!("CREATE ROLE {} SUPERUSER LOGIN", crate::core::rql::views::quote_ident(session_user));
+    let Some(Ok(create)) = parse_role_statement(&sql) else {
+        return Err(format!("role \"{session_user}\" cannot be kept as the first superuser: its name does not parse"));
+    };
+    log::info!("first role of database \"{}\": keeping \"{session_user}\", the name it was created from, as a superuser", database.name);
+    execute_role_statement_in(database, create, method, tx).await
 }
 
 /// Takes `names` out of `database` (the operator's roles, when it becomes
@@ -1712,6 +1763,19 @@ pub async fn admit_role_login(
     if superuser {
         return Ok(RoleSlot(None));
     }
+    // CONNECT on the database, PUBLIC's until `REVOKE CONNECT ON DATABASE …
+    // FROM PUBLIC`. An ACL that cannot be read refuses, as every privilege
+    // check here fails closed.
+    match crate::core::rql::privileges::load_shared(database, None).await {
+        Ok(rows) if crate::core::rql::privileges::may_use_database(&rows, role, "CONNECT") => {}
+        Ok(_) => {
+            return Err((
+                "42501",
+                format!("permission denied for database \"{}\": role \"{role}\" does not have CONNECT privilege", database.name),
+            ));
+        }
+        Err(e) => return Err(("42501", format!("permission denied for database \"{}\": {e}", database.name))),
+    }
     let attrs = role_attrs(database, role, None).await;
     if by_password
         && let Some(until) = attrs.valid_until_us
@@ -1917,7 +1981,24 @@ pub async fn execute_role_statement_in(
     // The catalogue table itself is made as a statement of its own: an
     // empty catalogue outliving a rolled-back block grants nothing.
     if !database.has_table(ROLE_TABLE) {
+        // A `trust` database's first role. Until now every login was a
+        // superuser, so no role made anything; a database with nothing in
+        // it yet starts as PostgreSQL 15's (PUBLIC may not create in
+        // `public`), one that holds relations keeps the old default.
+        let fresh = !database
+            .relation_names()
+            .iter()
+            .any(|n| !n.starts_with("__") && !n.starts_with("rdb_") && !n.starts_with("pg_"));
         run(database, ROLE_TABLE_DDL, None).await?;
+        if fresh
+            && let Err(e) = crate::core::rql::privileges::start_public_schema_closed(database, &[], "").await
+        {
+            log::warn!(
+                "Database \"{}\": its public schema could not be closed to PUBLIC's CREATE ({e}); every role may \
+                 create in it until REVOKE CREATE ON SCHEMA public FROM PUBLIC",
+                database.name
+            );
+        }
     }
 
     // The verifier format follows the configured method, as
@@ -2063,6 +2144,47 @@ pub async fn execute_role_statement_in(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    async fn empty_database(tag: &str) -> rclite::Arc<crate::core::database::Database> {
+        let dir = std::env::temp_dir().join(format!("rdb_first_role_{tag}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        rclite::Arc::new(crate::core::database::Database::new_with_backend(&dir.to_string_lossy(), true).await)
+    }
+
+    /// On a trust server, the first `CREATE ROLE` turned every login but a
+    /// role's away, so the `postgres` a client connected as could not
+    /// connect again ("role postgres does not exist"). The name the first
+    /// role is created from is kept as a superuser; a later role, a
+    /// password server, or a statement creating that name itself leave the
+    /// catalogue as they found it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_first_role_keeps_the_session_user() {
+        let db = empty_database("trust").await;
+        let create = |sql: &str| parse_role_statement(sql).unwrap().unwrap();
+
+        let first = create("CREATE ROLE app LOGIN PASSWORD 'x'");
+        keep_session_user_on_first_role(&db, &first, "postgres", AuthMethod::Trust, None).await.unwrap();
+        execute_role_statement(&db, first, AuthMethod::Trust).await.unwrap();
+        let kept = lookup_role(&db, "postgres").await.expect("postgres is kept");
+        assert!(kept.is_superuser && kept.can_login, "{kept:?}");
+
+        // A second role: nothing more is added.
+        let second = create("CREATE ROLE other");
+        keep_session_user_on_first_role(&db, &second, "someone", AuthMethod::Trust, None).await.unwrap();
+        assert!(lookup_role(&db, "someone").await.is_none());
+
+        // A password server: its bootstrap login is its own.
+        let db = empty_database("scram").await;
+        let first = create("CREATE ROLE app LOGIN PASSWORD 'x'");
+        keep_session_user_on_first_role(&db, &first, "postgres", AuthMethod::ScramSha256, None).await.unwrap();
+        assert!(lookup_role(&db, "postgres").await.is_none());
+
+        // Creating the session's own name: that statement decides it.
+        let db = empty_database("self").await;
+        let first = create("CREATE ROLE postgres LOGIN");
+        keep_session_user_on_first_role(&db, &first, "postgres", AuthMethod::Trust, None).await.unwrap();
+        assert!(lookup_role(&db, "postgres").await.is_none());
+    }
 
     #[test]
     fn create_user_implies_login_and_reads_its_password() {

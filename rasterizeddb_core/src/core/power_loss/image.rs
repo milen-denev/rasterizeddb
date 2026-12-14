@@ -47,13 +47,79 @@ pub fn file_identity(file: &std::fs::File) -> std::io::Result<u64> {
     unsafe extern "system" {
         fn GetFileInformationByHandle(file: *mut std::ffi::c_void, info: *mut ByHandleFileInformation) -> i32;
     }
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct FileIdInfo {
+        VolumeSerialNumber: u64,
+        FileId: [u8; 16],
+    }
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(file: *mut std::ffi::c_void, class: i32, info: *mut std::ffi::c_void, size: u32) -> i32;
+    }
+    const FILE_ID_INFO: i32 = 18;
+    // The 128-bit id first. ReFS (a Dev Drive, as CI's D: may be) has
+    // 128-bit file ids, and the 64-bit file index below is not unique
+    // there: two files of one image took one identity, the recorder kept
+    // one's bytes for the other, and nearly every image rebuilt its
+    // snapshot (CI windows-x86_64, whose temp directory is D:). Folded to
+    // the u64 the recorder keys by; NTFS ids, which fit in 64 bits, keep
+    // their value.
+    // With the file's creation time folded in: ReFS can give a deleted
+    // file's id to the next file created (as ext4 does inodes, and the unix
+    // pins below prevent there; a pin cannot be held on Windows), and the
+    // recorder then took the newcomer for the old file. The marker log of
+    // phase1 Root read as an older file's bytes, ending DIRTY after its
+    // CLEAN was synced: every image of two seals rebuilt (CI windows-arm64,
+    // E: Dev Drive, 2026-12-13). A rename keeps the creation time, so the
+    // identity still survives one.
+    #[repr(C)]
+    #[allow(non_snake_case)]
+    struct FileBasicInfo {
+        CreationTime: i64,
+        LastAccessTime: i64,
+        LastWriteTime: i64,
+        ChangeTime: i64,
+        FileAttributes: u32,
+    }
+    const FILE_BASIC_INFO: i32 = 0;
+    let mut basic: FileBasicInfo = unsafe { std::mem::zeroed() };
+    // SAFETY: as below: an open handle and a plain struct of the size given.
+    let created = if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle().cast(),
+            FILE_BASIC_INFO,
+            (&mut basic as *mut FileBasicInfo).cast(),
+            std::mem::size_of::<FileBasicInfo>() as u32,
+        )
+    } != 0
+    {
+        (basic.CreationTime as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F)
+    } else {
+        0
+    };
+    let mut id: FileIdInfo = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is open for the call and `id` is a plain struct of
+    // the size given, which the call fills.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            file.as_raw_handle().cast(),
+            FILE_ID_INFO,
+            (&mut id as *mut FileIdInfo).cast(),
+            std::mem::size_of::<FileIdInfo>() as u32,
+        )
+    } != 0
+    {
+        let low = u64::from_le_bytes(id.FileId[..8].try_into().expect("8 bytes"));
+        let high = u64::from_le_bytes(id.FileId[8..].try_into().expect("8 bytes"));
+        return Ok(low ^ high.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ created);
+    }
     // SAFETY: the handle is open for the call and `info` is a plain struct
     // the call fills.
     let mut info: ByHandleFileInformation = unsafe { std::mem::zeroed() };
     if unsafe { GetFileInformationByHandle(file.as_raw_handle().cast(), &mut info) } == 0 {
         return Err(std::io::Error::last_os_error());
     }
-    Ok(((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64)
+    Ok((((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64) ^ created)
 }
 
 /// [`file_identity`] of the file or directory at `path`, not following a
@@ -67,10 +133,12 @@ pub fn path_identity(path: &Path) -> std::io::Result<u64> {
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        // No access rights asked: identity only. BACKUP_SEMANTICS opens a
-        // directory, OPEN_REPARSE_POINT the link itself.
+        // Only FILE_READ_ATTRIBUTES, which the creation time in the
+        // identity needs (with no rights at all it is refused, and the
+        // identity would differ from a read handle's). BACKUP_SEMANTICS
+        // opens a directory, OPEN_REPARSE_POINT the link itself.
         let file = std::fs::OpenOptions::new()
-            .access_mode(0)
+            .access_mode(0x80)
             .custom_flags(0x0200_0000 | 0x0020_0000)
             .open(path)?;
         file_identity(&file)

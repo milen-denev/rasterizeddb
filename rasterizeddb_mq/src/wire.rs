@@ -868,7 +868,7 @@ pub fn decode_ranges(r: &mut Reader<'_>, max: usize) -> Result<Vec<Range>, Decod
     if n > max {
         return Err(DecodeError("too many ranges"));
     }
-    let mut out = Vec::with_capacity(n);
+    let mut out = Vec::with_capacity(n.min(4096));
     for _ in 0..n {
         out.push(Range { partition: r.u32()?, offset: r.u64()?, count: r.u32()? });
     }
@@ -935,7 +935,7 @@ pub fn decode_counts(r: &mut Reader<'_>, max: usize) -> Result<Vec<DeliveryCount
     if n > max {
         return Err(DecodeError("too many delivery counts"));
     }
-    let mut out = Vec::with_capacity(n);
+    let mut out = Vec::with_capacity(n.min(4096));
     for _ in 0..n {
         out.push(DeliveryCount { partition: r.u32()?, offset: r.u64()?, deliveries: r.u32()? });
     }

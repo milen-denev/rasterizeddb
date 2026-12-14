@@ -53,7 +53,6 @@ const REFUSALS: &[(&str, &str)] = &[
     ("CREATE TABLE c1 (id BIGINT PRIMARY KEY, k BIGINT NOT NULL) PARTITION BY HASH (k)", "0A000"),
     ("CREATE TABLE c2 (id BIGINT NOT NULL, k BIGINT NOT NULL, UNIQUE (id)) PARTITION BY HASH (k)", "0A000"),
     // PostgreSQL accepts a nullable key; here it is a missing feature.
-    ("CREATE TABLE c3 (id BIGINT, k BIGINT) PARTITION BY HASH (k)", "0A000"),
     // PostgreSQL: "cannot use generated column in partition key", 0A000.
     (
         "CREATE TABLE c4 (id BIGINT NOT NULL, k BIGINT NOT NULL GENERATED ALWAYS AS (id * 2) STORED) \

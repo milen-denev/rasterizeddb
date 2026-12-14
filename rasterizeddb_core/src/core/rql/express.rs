@@ -151,6 +151,11 @@ pub(crate) struct ExpressPlan {
     writer: RowWriter,
     /// The scan's row cap.
     limit: Option<u64>,
+    /// For a partitioned table: its identity, and per level of its
+    /// partition key, leading first, the position in `slots` of the key
+    /// column that level is. The unique key holds the partition key, so a
+    /// key routes to one point.
+    route: Option<(u64, SmallVec<[usize; 3]>)>,
     /// Whether the table declares a column whose cells go out retyped
     /// (`pgwire::declares_text_typed`), as of the plan's shape epoch. Set by
     /// the plan's maker.
@@ -220,8 +225,13 @@ impl ExpressPlan {
             return None;
         }
 
+        #[cfg(test)]
+        if test_counters::kept_off(table_name) {
+            return None;
+        }
         let view = database.schema_view(table_name)?;
-        if view.is_partitioned() || view.is_shell() {
+        let partitioned = view.is_partitioned();
+        if view.is_shell() && !partitioned {
             return None;
         }
         let schema = view.schema();
@@ -270,9 +280,28 @@ impl ExpressPlan {
             return None;
         }
 
+        let (handle, route) = if partitioned {
+            let handle = database.express_handle_partitioned(table_name)?;
+            let part = handle.part()?;
+            let mut levels = SmallVec::new();
+            for level in part.spec().ok()?.levels() {
+                levels.push(
+                    index
+                        .slots
+                        .iter()
+                        .position(|slot| slot.write_order == level.write_order && slot.db_type == level.db_type)?,
+                );
+            }
+            let uid = part.uid();
+            (handle, Some((uid, levels)))
+        } else {
+            (database.express_handle(table_name)?, None)
+        };
+
         Some(Self {
             table: table_name.into(),
-            handle: database.express_handle(table_name)?,
+            handle,
+            route,
             shape_epoch,
             slots: index.slots.clone(),
             key_fetch: query_row_fetch.clone(),
@@ -300,12 +329,38 @@ impl ExpressPlan {
             bound.iter().map(|(wo, ty, bytes)| (*wo, ty.clone(), bytes.as_slice())).collect();
         let mut answer = Vec::with_capacity(96);
         answer.push(2u8);
-        let read = database.express_table(&self.handle, self.shape_epoch, |table| {
-            table.express_point(&levels, &self.key_fetch, &self.writer, self.limit, &mut answer)
-        });
+        let read = match &self.route {
+            None => database.express_table(&self.handle, self.shape_epoch, |table| {
+                table.express_point(&levels, &self.key_fetch, &self.writer, self.limit, &mut answer)
+            }),
+            Some((uid, at)) => database.express_partitioned(&self.handle, self.shape_epoch, |part| {
+                let key: SmallVec<[(u32, DbType, &[u8]); 3]> = at.iter().map(|&i| levels[i].clone()).collect();
+                let range = part.keyed_range(*uid, &key)?;
+                let epoch = part.epoch().ok()?;
+                // One partition, open: a closed one is opened by the
+                // statement path, which may wait; none materialized, a
+                // range a reshape split, are its too.
+                let planned = part.materialized_in(&epoch, range).ok()?;
+                let [(_, Some(table))] = planned.as_slice() else {
+                    return None;
+                };
+                let read = table.express_point(&levels, &self.key_fetch, &self.writer, self.limit, &mut answer)?;
+                // The read's snapshot was taken after the map was (§4.4 has
+                // a statement take it before): a reshape that flipped the
+                // map since may have let a writer put a row the snapshot
+                // sees where this map does not look. Unflipped, every write
+                // the snapshot sees went where this map says.
+                if !Arc::ptr_eq(&part.epoch().ok()?, &epoch) {
+                    return None;
+                }
+                Some(read)
+            }),
+        };
         match read {
             Some(_) => {
                 ANSWERED.fetch_add(1, Ordering::Relaxed);
+                #[cfg(test)]
+                test_counters::note(&self.table);
                 Some(answer)
             }
             None => {
@@ -313,6 +368,43 @@ impl ExpressPlan {
                 Why::Declined.left()
             }
         }
+    }
+}
+
+/// Per-table counts of what the lane answered, for tests that run beside
+/// others: the process-wide [`ANSWERED`] cannot say which table's.
+#[cfg(test)]
+pub(crate) mod test_counters {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    fn answered() -> &'static Mutex<HashMap<String, usize>> {
+        static MAP: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+        MAP.get_or_init(Default::default)
+    }
+
+    pub(crate) fn note(table: &str) {
+        *answered().lock().unwrap().entry(table.to_string()).or_default() += 1;
+    }
+
+    fn off() -> &'static Mutex<Vec<String>> {
+        static OFF: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+        OFF.get_or_init(Default::default)
+    }
+
+    /// Keeps the lane off `table`, for a test of what the statement path
+    /// does there, beside tests of the lane: the switch is the process's.
+    pub(crate) fn keep_off(table: &str) {
+        off().lock().unwrap().push(table.to_string());
+    }
+
+    pub(crate) fn kept_off(table: &str) -> bool {
+        off().lock().unwrap().iter().any(|t| t == table)
+    }
+
+    /// How many reads of `table` the lane answered.
+    pub(crate) fn answered_on(table: &str) -> usize {
+        answered().lock().unwrap().get(table).copied().unwrap_or(0)
     }
 }
 

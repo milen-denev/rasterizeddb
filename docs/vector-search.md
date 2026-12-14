@@ -159,6 +159,11 @@ vectors, which have no structure and are the worst case for any such index.
 
 ## Limits
 
+- An approximate index is built on one thread: 100,000 vectors of 128
+  dimensions take about 20 seconds, and a larger table proportionally
+  longer. Queries are answered exactly by the scan until it is done.
+- Inserts and updates into one approximate index take turns: concurrent
+  writers to the column add their nodes one at a time.
 - A `real[]` column is read as a vector too, but stores its elements as
   text, as every array does: three times the space and a slower scan. Use
   `vector`.

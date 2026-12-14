@@ -150,6 +150,12 @@ pub fn split_with(sql: &str) -> Result<Option<(Vec<CteDef>, String)>, String> {
         if body.is_empty() {
             return Err(format!("the WITH clause '{}' has an empty body", name));
         }
+        // `WITH m(o, n) AS (VALUES ('x', 'y'))`: the SELECT it means, its
+        // columns `column1`… until the column list renames them. Every
+        // reader of a body takes a query; a bare `VALUES` was run as a
+        // statement ("cannot parse 'values (…)'"). A recursive body starts
+        // with its anchor and is not one (`recursive_split` reads that).
+        let body = values_as_select(&body).unwrap_or(body);
         defs.push(CteDef { name, body, columns, recursive });
 
         let after_body = rest[close + 1..].trim_start();
@@ -609,6 +615,7 @@ fn sql_type_of(db_type: &DbType) -> Option<&'static str> {
         DbType::VECTOR => "VECTOR",
         DbType::HALFVEC => "HALFVEC",
         DbType::SPARSEVEC => "SPARSEVEC",
+        DbType::TSVECTOR => "TSVECTOR",
         DbType::POLYGON => "POLYGON",
         DbType::CIRCLE => "CIRCLE",
         DbType::INT4RANGE => "INT4RANGE",
@@ -625,8 +632,22 @@ fn sql_type_of(db_type: &DbType) -> Option<&'static str> {
         // whole statement rather than just that column.
         DbType::JSONB | DbType::JSON => "JSONB",
         DbType::INET => "INET",
+        DbType::CIDR => "CIDR",
         DbType::BYTEA => "BYTEA",
-        DbType::ARRAY | DbType::ARRAYOF(_) => "ARRAY",
+        // A catalogue array keeps its element type through the copy, as a
+        // declared `smallint[]` column does: as a plain `ARRAY`
+        // `pg_constraint.conkey` became text, and `unnest(c.conkey)` over a
+        // copy (a correlated subquery run per batch of outer rows) compared
+        // text with `pg_attribute.attnum` ("text = smallint").
+        DbType::ARRAYOF(code) => match DbType::from_byte(*code) {
+            DbType::I16 => "SMALLINT[]",
+            DbType::I32 => "INTEGER[]",
+            DbType::I64 => "BIGINT[]",
+            DbType::BOOL => "BOOLEAN[]",
+            DbType::STRING => "TEXT[]",
+            _ => "ARRAY",
+        },
+        DbType::ARRAY => "ARRAY",
         // `character(n)` keeps its type through the relation: compared
         // without trailing spaces, and shown padded (`relation_columns`
         // declares it with its length).
@@ -2741,7 +2762,15 @@ fn declared_fields_among(
             .enumerate()
             .map(|(k, label)| {
                 let named = |n: &str| fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(n)).cloned();
-                named(label).or_else(|| {
+                // An item under an alias is what its expression is, not the
+                // source's column of the alias's name: `array_to_string(
+                // answers::text[], ' ') AS answers` over an `inet[]` column
+                // was typed inet[] and its text refused (22P02).
+                let aliased = items
+                    .get(k)
+                    .filter(|_| items.len() == labels.len())
+                    .is_some_and(|item| crate::core::rql::join::split_expr_alias(item).1.is_some());
+                (if aliased { None } else { named(label) }).or_else(|| {
                     let item = items.get(k).filter(|_| items.len() == labels.len())?;
                     let (expr, alias) = crate::core::rql::join::split_expr_alias(item);
                     alias?;

@@ -52,6 +52,22 @@ where
                     return fail_statement(state, stream, "42P13", "cannot change return type of existing function").await;
                 }
             }
+            // PREVIEW: a JavaScript body is compiled here, so a syntax error
+            // is its creator's, and the client is told what it is using.
+            if routine.language == crate::core::js::LANGUAGE {
+                if let Some((code, message)) = crate::core::js::refusal() {
+                    return fail_statement(state, stream, code, &message).await;
+                }
+                let checked = if routine.return_type == "trigger" {
+                    crate::core::js::check_trigger(&routine.name, &routine.body)
+                } else {
+                    crate::core::js::check(&routine.name, &routine.arg_names, &routine.body)
+                };
+                if let Err(e) = checked {
+                    return fail_statement(state, stream, "42601", &e).await;
+                }
+                crate::core::notice::push("NOTICE", "00000", crate::core::js::PREVIEW_NOTICE.to_string());
+            }
             if let Err(e) = functions::store(database, &routine, existing.is_some(), tx).await {
                 return fail_statement(state, stream, sqlstate_for(&e), &e).await;
             }

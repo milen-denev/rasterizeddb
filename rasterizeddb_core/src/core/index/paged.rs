@@ -46,6 +46,9 @@ use std::sync::{Arc, OnceLock};
 
 use parking_lot::{Mutex, RwLock};
 
+use smallvec::SmallVec;
+
+use super::point_accel::{Detached, PointAccel};
 use super::{KeyBuf, Slots};
 
 // ---------------------------------------------------------------------------
@@ -906,6 +909,97 @@ struct Inner {
     present: Arc<RwLock<Vec<u64>>>,
     /// The last background failure, for the log and the tests.
     failure: Mutex<Option<String>>,
+    /// The lock-free point lookup beside the store ([`super::point_accel`]):
+    /// every writer of `state` enters it, under `state`'s write lock.
+    accel: PointAccel,
+    /// While a table for `accel` is built from a walk of every source,
+    /// which writers do not wait for: what they did meanwhile, replayed
+    /// onto the table before it is published.
+    pending: Mutex<Option<Pending>>,
+}
+
+/// See [`Inner::pending`].
+#[derive(Default)]
+struct Pending {
+    /// `(listed, tag, slot)`, in the order they were made.
+    changes: Vec<(bool, u64, u64)>,
+    /// A change the table cannot be taught (a run loaded or adopted, the
+    /// store cleared), or too many: the build is not published.
+    void: bool,
+}
+
+/// Changes a build in progress keeps before it gives up.
+const PENDING_CAP: usize = 1 << 20;
+
+impl Inner {
+    /// Under `state`'s write lock, with `accel` entered: a pair listed or
+    /// unlisted, for a build in progress.
+    fn note(&self, listed: bool, tag: u64, slot: u64) {
+        if let Some(p) = self.pending.lock().as_mut() {
+            if p.changes.len() >= PENDING_CAP {
+                p.void = true;
+            } else if !p.void {
+                p.changes.push((listed, tag, slot));
+            }
+        }
+    }
+
+    /// Under `state`'s write lock: a change the lookup's table is not
+    /// taught. Drops the table, and any build in progress.
+    fn untaught(&self) {
+        self.accel.enter();
+        if let Some(p) = self.pending.lock().as_mut() {
+            p.void = true;
+        }
+        self.accel.leave(false);
+    }
+
+    /// Builds the lookup's table on a thread of its own: a walk of every
+    /// source can read the whole index from disk, which a point read must
+    /// not wait for.
+    fn build_accel(inner: &Arc<Inner>, slots: usize) {
+        let started = std::time::Instant::now();
+        let me = inner.clone();
+        let spawned = std::thread::Builder::new().name("rdb-idx-point".into()).spawn(move || {
+            let epoch = me.epoch.load(Ordering::Acquire);
+            // Before the walk's view is taken: a change made after this is
+            // in the log, and may be in the view too, which lists its pair
+            // twice at most (a superset, as a lookup's answer may be).
+            *me.pending.lock() = Some(Pending::default());
+            let built = me.accel.detached(slots + slots / 8 + 1024);
+            let store = PagedStore { inner: me.clone() };
+            let walked = store.for_each_key(false, |key, listed| {
+                if built.add(&me.accel, key, listed) {
+                    Ok(())
+                } else {
+                    Err(io::Error::other("the point table is full"))
+                }
+            });
+            let _writers = me.state.write();
+            let pending = me.pending.lock().take();
+            let replayed = |built: &Detached, p: &Pending| {
+                p.changes.iter().all(|&(listed, tag, slot)| {
+                    if listed {
+                        built.listed(tag, slot)
+                    } else {
+                        built.unlisted(tag, slot);
+                        true
+                    }
+                })
+            };
+            let good = walked.is_ok()
+                && me.epoch.load(Ordering::Acquire) == epoch
+                && pending.as_ref().is_some_and(|p| !p.void && replayed(&built, p));
+            if good {
+                me.accel.publish(built);
+            } else {
+                me.accel.abandon(built);
+            }
+        });
+        if spawned.is_err() {
+            inner.accel.abandon_since(started);
+        }
+    }
 }
 
 impl Drop for Inner {
@@ -986,6 +1080,8 @@ impl PagedStore {
                 busy: AtomicBool::new(false),
                 present,
                 failure: Mutex::new(None),
+                accel: PointAccel::new(),
+                pending: Mutex::new(None),
             }),
         })
     }
@@ -993,8 +1089,10 @@ impl PagedStore {
     /// Lists `slot` under `key`. The caller has already set the slot's
     /// presence bit (see the module docs).
     pub fn insert(&self, slot: u64, key: KeyBuf) {
+        let tag = self.inner.accel.tag(&key);
         let freeze = {
             let mut s = self.inner.state.write();
+            self.inner.accel.enter();
             let len = key.len() as u64;
             match s.memory.get_mut(&key) {
                 Some(slots) => add_sorted(slots, slot),
@@ -1004,6 +1102,9 @@ impl PagedStore {
                 }
             }
             s.memory_bytes += 8;
+            let applied = self.inner.accel.listed(tag, slot);
+            self.inner.note(true, tag, slot);
+            self.inner.accel.leave(applied);
             if s.memory_bytes >= self.inner.budgets.delta_bytes {
                 let full = std::mem::take(&mut s.memory);
                 s.memory_bytes = 0;
@@ -1021,7 +1122,14 @@ impl PagedStore {
     /// Removes `slot` from under `key` in the memory part. An entry already in
     /// a frozen part or a run stays, stale, until a merge or rebuild.
     pub fn remove(&self, slot: u64, key: &[u8]) {
+        let tag = self.inner.accel.tag(key);
         let mut s = self.inner.state.write();
+        // Every source may still list it (see above): the lookup's table,
+        // which lists no more than the sources, need not.
+        self.inner.accel.enter();
+        self.inner.accel.unlisted(tag, slot);
+        self.inner.note(false, tag, slot);
+        self.inner.accel.leave(true);
         let empty = match s.memory.get_mut(key) {
             Some(slots) => {
                 if let Ok(at) = slots.binary_search(&slot) {
@@ -1039,6 +1147,7 @@ impl PagedStore {
     pub fn clear(&self) {
         self.inner.epoch.fetch_add(1, Ordering::AcqRel);
         let mut s = self.inner.state.write();
+        self.inner.untaught();
         *s = State::default();
     }
 
@@ -1145,6 +1254,33 @@ impl PagedStore {
         Ok(n)
     }
 
+    /// Every slot that may be listed under `key`, appended to `out`, in no
+    /// order, a slot possibly twice: from the lookup's table with no lock
+    /// when it can say, else from every source ([`Self::posting`]), where a
+    /// table is built once the store has been asked for points often enough.
+    /// It is held to the block cache's size ([`cache_bytes`]) beside every
+    /// other: residency on disk is chosen to keep memory small.
+    pub fn point(&self, key: &[u8], out: &mut SmallVec<[u64; 8]>) -> io::Result<()> {
+        let accel = &self.inner.accel;
+        if accel.lookup(accel.tag(key), out) {
+            return Ok(());
+        }
+        out.extend_from_slice(&self.posting(key)?);
+        if accel.miss_due() {
+            let slots = self.sizes().1;
+            // No block cache (a store opened under memory residency, as the
+            // tests do): the process's budget alone.
+            let cap = match cache_bytes() {
+                0 => usize::MAX,
+                bytes => bytes as usize,
+            };
+            if accel.claim(slots, cap) {
+                Inner::build_accel(&self.inner, slots);
+            }
+        }
+        Ok(())
+    }
+
     /// Every slot under exactly `key`, sorted and distinct.
     pub fn posting(&self, key: &[u8]) -> io::Result<Vec<u64>> {
         let mut out = Vec::new();
@@ -1187,6 +1323,7 @@ impl PagedStore {
         let run = Arc::new(w.finish()?);
         let mut s = self.inner.state.write();
         if self.inner.epoch.load(Ordering::Acquire) == epoch {
+            self.inner.untaught();
             s.runs.push(run);
         }
         drop(s);
@@ -1283,6 +1420,7 @@ impl PagedStore {
         let mut run = Run::open(path)?;
         run.keep = true;
         let mut s = self.inner.state.write();
+        self.inner.untaught();
         s.runs.insert(0, Arc::new(run));
         Ok(())
     }
@@ -1651,6 +1789,74 @@ mod tests {
 
     fn k(n: u64) -> KeyBuf {
         KeyBuf::from_slice(&n.to_be_bytes())
+    }
+
+    fn point_of(s: &PagedStore, n: u64) -> Vec<u64> {
+        let mut out = SmallVec::new();
+        s.point(&k(n), &mut out).unwrap();
+        let mut v = out.to_vec();
+        v.sort_unstable();
+        v.dedup();
+        v
+    }
+
+    fn wait_built(s: &PagedStore) {
+        let t = std::time::Instant::now();
+        while !s.inner.accel.built() {
+            assert!(t.elapsed() < std::time::Duration::from_secs(30), "the point table was never built");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// An on-disk index gets the lock-free point lookup too: built from a
+    /// walk of its runs once asked often enough, kept in step with inserts
+    /// and removals made while it was built and after, and never answering
+    /// less than the store lists.
+    #[test]
+    fn points_on_a_paged_store_are_answered_by_a_table_kept_in_step() {
+        let (_d, s, present) = store(4096, 1024, 4);
+        for n in 0..20_000u64 {
+            set(&present, n * 3, true);
+            s.insert(n * 3, k(n));
+        }
+        s.settle();
+        assert!(!s.inner.state.read().runs.is_empty(), "the entries reached runs on disk");
+        // Writers carry on while the table is built from the runs.
+        let writer = {
+            let s = PagedStore { inner: s.inner.clone() };
+            let present = present.clone();
+            std::thread::spawn(move || {
+                for n in 20_000..30_000u64 {
+                    set(&present, n * 3, true);
+                    s.insert(n * 3, k(n));
+                }
+            })
+        };
+        for round in 0..=super::super::point_accel::BUILD_AFTER as u64 + 1 {
+            assert_eq!(point_of(&s, round % 20_000), vec![(round % 20_000) * 3]);
+        }
+        writer.join().unwrap();
+        wait_built(&s);
+        let hits = super::super::point_accel::HITS.load(Ordering::Relaxed);
+        for n in 0..30_000u64 {
+            assert_eq!(point_of(&s, n), vec![n * 3], "key {n}");
+        }
+        assert!(super::super::point_accel::HITS.load(Ordering::Relaxed) > hits, "the table answered");
+        // After it is built: an insert is seen at once, a second slot under
+        // a key beside the first, and a removal from the memory part.
+        s.insert(90_000, k(40_000));
+        assert_eq!(point_of(&s, 40_000), vec![90_000]);
+        s.insert(90_003, k(7));
+        assert_eq!(point_of(&s, 7), vec![21, 90_003]);
+        s.remove(90_003, &k(7));
+        assert_eq!(point_of(&s, 7), vec![21]);
+        assert!(s.inner.accel.built(), "taught changes keep the table");
+        // A run loaded is not taught: the table goes, the answer stays.
+        s.load(vec![(k(50_000), Slots::from_vec(vec![150_000]))]).unwrap();
+        assert!(!s.inner.accel.built());
+        assert_eq!(point_of(&s, 50_000), vec![150_000]);
+        s.clear();
+        assert_eq!(point_of(&s, 7), Vec::<u64>::new());
     }
 
     #[test]

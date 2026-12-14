@@ -291,9 +291,20 @@ async fn connection(mut sock: Sock, shared: Arc<Shared>) -> io::Result<()> {
     };
     let mut buf: Vec<u8> = Vec::with_capacity(64 * 1024);
     let mut out: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let login_by = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         while buf.len() < 4 {
-            if sock.read_buf(&mut buf).await? == 0 {
+            // Until it has logged in, a connection has a deadline: one that
+            // sends nothing, or a byte at a time, does not hold its slot.
+            let n = if conn.authed {
+                sock.read_buf(&mut buf).await?
+            } else {
+                match tokio::time::timeout_at(login_by, sock.read_buf(&mut buf)).await {
+                    Ok(r) => r?,
+                    Err(_) => return Ok(()),
+                }
+            };
+            if n == 0 {
                 return Ok(());
             }
         }
@@ -307,7 +318,17 @@ async fn connection(mut sock: Sock, shared: Arc<Shared>) -> io::Result<()> {
             buf.reserve(total - buf.len());
         }
         while buf.len() < total {
-            if sock.read_buf(&mut buf).await? == 0 {
+            // Until it has logged in, a connection has a deadline: one that
+            // sends nothing, or a byte at a time, does not hold its slot.
+            let n = if conn.authed {
+                sock.read_buf(&mut buf).await?
+            } else {
+                match tokio::time::timeout_at(login_by, sock.read_buf(&mut buf)).await {
+                    Ok(r) => r?,
+                    Err(_) => return Ok(()),
+                }
+            };
+            if n == 0 {
                 return Ok(());
             }
         }
@@ -511,7 +532,7 @@ impl Conn {
         let names: Option<Vec<String>> = match r.narray()? {
             None => None,
             Some(n) => {
-                let mut v = Vec::with_capacity(n);
+                let mut v = Vec::with_capacity(n.min(1024));
                 for _ in 0..n {
                     v.push(r.str()?.to_string());
                 }
@@ -519,8 +540,14 @@ impl Conn {
             }
         };
         let allow_create = if v >= 4 { r.bool()? } else { true };
-        // v0 asked for every topic with an empty list.
-        let names = names.filter(|n| !n.is_empty());
+        // v0 asked for every topic with an empty list. A name asked twice is
+        // answered once: the answer has a block per partition per name, so a
+        // list of one name repeated would be answered a thousandfold.
+        let names = names.filter(|n| !n.is_empty()).map(|mut n| {
+            let mut seen = std::collections::HashSet::new();
+            n.retain(|name| seen.insert(name.clone()));
+            n
+        });
         // As Kafka answers a role without DESCRIBE: every topic leaves out
         // those it may not see, and one asked by name is refused.
         let topics: Vec<(String, Result<Arc<super::Topic>, BrokerError>)> = match names {
@@ -612,7 +639,7 @@ impl Conn {
 
     fn create_topics(&mut self, v: i16, mut r: In<'_>, out: &mut Vec<u8>) -> codec::R<Reply> {
         let n = r.array()?;
-        let mut asked = Vec::with_capacity(n);
+        let mut asked = Vec::with_capacity(n.min(1024));
         for _ in 0..n {
             let name = r.str()?.to_string();
             let partitions = r.i32()?;
@@ -682,7 +709,7 @@ impl Conn {
 
     fn delete_topics(&mut self, v: i16, mut r: In<'_>, out: &mut Vec<u8>) -> codec::R<Reply> {
         let n = r.array()?;
-        let mut names = Vec::with_capacity(n);
+        let mut names = Vec::with_capacity(n.min(1024));
         for _ in 0..n {
             names.push(r.str()?.to_string());
         }
@@ -713,7 +740,7 @@ impl Conn {
 
     fn describe_configs(&mut self, v: i16, mut r: In<'_>, out: &mut Vec<u8>) -> codec::R<Reply> {
         let n = r.array()?;
-        let mut resources = Vec::with_capacity(n);
+        let mut resources = Vec::with_capacity(n.min(1024));
         for _ in 0..n {
             let kind = r.i8()?;
             let name = r.str()?.to_string();
@@ -729,7 +756,8 @@ impl Conn {
         w.array(resources.len());
         for (kind, name) in resources {
             // Resource type 2 is a topic; brokers (4) get an empty list.
-            let topic = if kind == 2 { self.t.broker.topic(&name) } else { None };
+            // Only of a topic the role may see, as Metadata answers.
+            let topic = if kind == 2 && self.sees_topic(&name) { self.t.broker.topic(&name) } else { None };
             let configs: Vec<(&str, String)> = match &topic {
                 Some(t) => {
                     let c = t.config();
@@ -810,7 +838,7 @@ impl Conn {
             let name = r.str()?.to_string();
             let parts = r.array()?;
             let topic = self.topic_or_create(&name).and_then(|t| self.check_topic(&name, Need::Produce).map(|()| t));
-            let mut outs = Vec::with_capacity(parts);
+            let mut outs = Vec::with_capacity(parts.min(1024));
             for _ in 0..parts {
                 let index = r.i32()?;
                 let records = r.nbytes()?.unwrap_or(&[]);
@@ -823,7 +851,7 @@ impl Conn {
                         continue;
                     }
                 };
-                let Ok(part) = t.partition(index.max(0) as u32).cloned() else {
+                let Ok(part) = u32::try_from(index).map_err(|_| ()).and_then(|i| t.partition(i).cloned().map_err(|_| ())) else {
                     po.code = E_UNKNOWN_TOPIC;
                     outs.push(po);
                     continue;
@@ -927,11 +955,11 @@ impl Conn {
             parts: Vec<(i32, i64, i32)>,
         }
         let n = r.array()?;
-        let mut wants = Vec::with_capacity(n);
+        let mut wants = Vec::with_capacity(n.min(1024));
         for _ in 0..n {
             let topic = r.str()?.to_string();
             let pn = r.array()?;
-            let mut parts = Vec::with_capacity(pn);
+            let mut parts = Vec::with_capacity(pn.min(1024));
             for _ in 0..pn {
                 let p = r.i32()?;
                 if v >= 9 {
@@ -1041,11 +1069,11 @@ impl Conn {
             let _isolation = r.i8()?;
         }
         let n = r.array()?;
-        let mut asked = Vec::with_capacity(n);
+        let mut asked = Vec::with_capacity(n.min(1024));
         for _ in 0..n {
             let name = r.str()?.to_string();
             let pn = r.array()?;
-            let mut parts = Vec::with_capacity(pn);
+            let mut parts = Vec::with_capacity(pn.min(1024));
             for _ in 0..pn {
                 let p = r.i32()?;
                 if v >= 4 {
@@ -1131,7 +1159,7 @@ impl Conn {
         }
         let protocol_type = r.str()?.to_string();
         let n = r.array()?;
-        let mut protocols = Vec::with_capacity(n);
+        let mut protocols = Vec::with_capacity(n.min(1024));
         for _ in 0..n {
             let name = r.str()?.to_string();
             let meta = r.nbytes()?.unwrap_or(&[]).to_vec();
@@ -1177,7 +1205,7 @@ impl Conn {
             let _instance = r.nstr()?;
         }
         let n = r.array()?;
-        let mut assignments = Vec::with_capacity(n);
+        let mut assignments = Vec::with_capacity(n.min(1024));
         for _ in 0..n {
             let id = r.str()?.to_string();
             let a = r.nbytes()?.unwrap_or(&[]).to_vec();
@@ -1283,13 +1311,13 @@ impl Conn {
             E_NONE
         };
         let n = r.array()?;
-        let mut results = Vec::with_capacity(n);
+        let mut results = Vec::with_capacity(n.min(1024));
         for _ in 0..n {
             let name = r.str()?.to_string();
             let pn = r.array()?;
             let allowed = self.access.topic(&name, Need::Consume).is_ok();
             let topic = self.t.broker.topic(&name);
-            let mut parts = Vec::with_capacity(pn);
+            let mut parts = Vec::with_capacity(pn.min(1024));
             for _ in 0..pn {
                 let p = r.i32()?;
                 let offset = r.i64()?;
@@ -1304,7 +1332,7 @@ impl Conn {
                 } else {
                     match &topic {
                         None => E_UNKNOWN_TOPIC,
-                        Some(t) if t.partition(p.max(0) as u32).is_err() => E_UNKNOWN_TOPIC,
+                        Some(t) if u32::try_from(p).map_or(true, |p| t.partition(p).is_err()) => E_UNKNOWN_TOPIC,
                         Some(t) => match self.offsets_sub(t, &group, Some(offset.max(0) as u64)) {
                             Some(s) => match s.commit(p as u32, offset.max(0) as u64) {
                                 Ok(()) => E_NONE,
@@ -1339,11 +1367,11 @@ impl Conn {
         let asked: Option<Vec<(String, Vec<i32>)>> = match r.narray()? {
             None => None,
             Some(n) => {
-                let mut v = Vec::with_capacity(n);
+                let mut v = Vec::with_capacity(n.min(1024));
                 for _ in 0..n {
                     let name = r.str()?.to_string();
                     let pn = r.array()?;
-                    let mut parts = Vec::with_capacity(pn);
+                    let mut parts = Vec::with_capacity(pn.min(1024));
                     for _ in 0..pn {
                         parts.push(r.i32()?);
                     }

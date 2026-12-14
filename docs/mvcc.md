@@ -330,10 +330,16 @@ reclamation bound forever, which looks like reclamation silently stopping.
 
 ## 8. What this costs
 
-**Two fsyncs per autocommit write**, the WAL data commit plus the status commit.
-They are separable in principle — the status byte could ride in the statement's
-own WAL transaction rather than its own `log_and_commit` — but that needs the
-statement's transaction threaded into `StatusLog`.
+**Two fsyncs per autocommit write**, the WAL data commit plus the status commit,
+except where `mvcc::commit_ahead` (1.2.7) merges them: a top-level autocommit
+`UPDATE` or `DELETE` with no `RETURNING` and no foreign-key work, on a database
+with one storage location and no replication, change stream, ledger or
+certified mode. There the outcome record is written into the log between the
+storage transaction's commit marker and its sync
+(`StatusLog::log_commit_ahead`), so one sync covers the rows and the outcome;
+the held in-place stamp is applied after it and the commit in memory follows.
+A tail torn between marker and outcome reads as an aborted transaction, as a
+crash between the two syncs did. `RDB_COMMIT_AHEAD=0` restores two syncs.
 
 **The row-level in-place overwrite is gone on a versioned table**, and the
 column-level one survives under two conditions. `execute` opens a transaction for

@@ -563,7 +563,9 @@ impl LocalStorageProvider {
         // The log is borrowed rather than cloned out: see `wal::with_wal_for`.
         let committed = crate::core::wal::with_wal_for(&self.location, |w| {
             w.map(|w| {
-                w.commit_txn_deferred(token)
+                // With the statement's outcome record ahead of the sync, when
+                // this is its last commit (`mvcc::commit_ahead`).
+                w.commit_txn_deferred_with(token, &crate::core::mvcc::commit_ahead::log_before_sync)
                     // Whether this commit carried the log past its checkpoint
                     // threshold, so the rare path below is the only one that
                     // needs the log as an owned `Arc`.
@@ -2609,14 +2611,25 @@ impl StorageIO for LocalStorageProvider {
             return Ok(());
         }
 
-        // Process pending reads (temp file or mmap-miss fallbacks)
-        for (idx, pos, offset) in pending {
-            let (_, buf) = &mut reads[idx];
-            let mut p = pos;
-            self.read_data_into_buffer_internal(&mut p, &mut buf[offset..])
-                .await?;
+        // Some entry missed the map (staged data, a map short of the file,
+        // and on Windows every entry: `MAPS_FILES`). Every entry again, as
+        // one step against in-place writes: each copied under a check of
+        // its own, a write landing between two of them gave a row one
+        // cell's old value and another's new one, a row no statement wrote
+        // (a row's cells are separate entries here).
+        loop {
+            let begin = self.inplace.read_begin();
+            for (pos, buf) in reads.iter_mut() {
+                if buf.is_empty() {
+                    continue;
+                }
+                let mut p = *pos;
+                self.read_unchecked(&mut p, buf)?;
+            }
+            if self.inplace.read_valid(begin) {
+                return Ok(());
+            }
         }
-        Ok(())
     }
 
     /// Synchronous fast path: copies every read directly out of the mmap if

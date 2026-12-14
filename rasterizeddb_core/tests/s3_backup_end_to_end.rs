@@ -304,7 +304,7 @@ e2e_test!(captures_writes_that_happened_after_the_snapshot, config, {
         )
         .await;
     }
-    service.archive_wal_now().await.expect("archive");
+    service.archive_wal_barrier().await.expect("archive");
 
     let target = root.join("restored");
     rasterizeddb_core::core::backup::restore_from(&config, &target, RecoveryTarget::Latest)
@@ -347,7 +347,7 @@ e2e_test!(a_table_created_after_the_snapshot_comes_back_from_the_log, config, {
         .await;
     }
     run(&database, "INSERT INTO older (id, note) VALUES (2, 'after')").await;
-    service.archive_wal_now().await.expect("archive");
+    service.archive_wal_barrier().await.expect("archive");
 
     let target = root.join("restored");
     let report = rasterizeddb_core::core::backup::restore_from(&config, &target, RecoveryTarget::Latest)
@@ -391,7 +391,7 @@ e2e_test!(a_restore_across_a_drop_and_recreate_brings_no_old_row_back, config, {
     run(&database, "CREATE TABLE reborn (id INT, note STRING)").await;
     run(&database, "INSERT INTO reborn (id, note) VALUES (100, 'new')").await;
     assert_eq!(count_rows(&database, "SELECT * FROM reborn").await, 1);
-    service.archive_wal_now().await.expect("archive");
+    service.archive_wal_barrier().await.expect("archive");
 
     let target = root.join("restored");
     rasterizeddb_core::core::backup::restore_from(&config, &target, RecoveryTarget::Latest)
@@ -442,7 +442,7 @@ e2e_test!(a_restore_keeps_a_table_renamed_onto_a_dropped_name_before_the_snapsho
         .expect("connect");
     service.snapshot_now().await.expect("snapshot");
     run(&database, "INSERT INTO x (id, note) VALUES (100, 'after')").await;
-    service.archive_wal_now().await.expect("archive");
+    service.archive_wal_barrier().await.expect("archive");
 
     let target = root.join("restored");
     rasterizeddb_core::core::backup::restore_from(&config, &target, RecoveryTarget::Latest)
@@ -548,7 +548,7 @@ e2e_test!(recovers_to_a_point_in_time, config, {
     }
     // The barrier: everything up to here is recoverable, and the commit
     // sequence at this instant is the point a recovery can be asked for.
-    service.archive_wal_now().await.expect("archive");
+    service.archive_wal_barrier().await.expect("archive");
     let good_lsn = rasterizeddb_core::core::wal::wal_for(live.to_str().unwrap())
         .expect("the log is installed")
         .commit_lsn();
@@ -561,7 +561,7 @@ e2e_test!(recovers_to_a_point_in_time, config, {
         )
         .await;
     }
-    service.archive_wal_now().await.expect("archive");
+    service.archive_wal_barrier().await.expect("archive");
 
     let full = root.join("restored-full");
     rasterizeddb_core::core::backup::restore_from(&config, &full, RecoveryTarget::Latest)
@@ -615,7 +615,7 @@ e2e_test!(recovers_to_an_instant_inside_one_archived_bundle, config, {
         run(&database, &format!("INSERT INTO ledger (id, note) VALUES ({i}, 'oops')")).await;
     }
     tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-    service.archive_wal_now().await.expect("archive");
+    service.archive_wal_barrier().await.expect("archive");
 
     let rewound = root.join("restored-at-time");
     rasterizeddb_core::core::backup::restore_from(&config, &rewound, RecoveryTarget::Time(instant))
@@ -668,7 +668,7 @@ e2e_test!(
 
         // Everything the writer did, whether it landed before, during or after the
         // copy, is now archived.
-        service.archive_wal_now().await.expect("archive");
+        service.archive_wal_barrier().await.expect("archive");
 
         let target = root.join("restored");
         rasterizeddb_core::core::backup::restore_from(&config, &target, RecoveryTarget::Latest)
@@ -779,7 +779,7 @@ e2e_test!(a_pruned_catalogue_still_restores, config, {
             .await;
         }
         service.snapshot_now().await.expect("snapshot");
-        service.archive_wal_now().await.expect("archive");
+        service.archive_wal_barrier().await.expect("archive");
     }
 
     let manifest = service.manifest_snapshot().await;
@@ -1418,7 +1418,7 @@ e2e_test!(a_rollover_removes_the_bundles_behind_it, config, {
             .await;
         }
         service.snapshot_now().await.expect("snapshot");
-        service.archive_wal_now().await.expect("archive");
+        service.archive_wal_barrier().await.expect("archive");
     }
 
     let before = service.manifest_snapshot().await;
@@ -1546,7 +1546,7 @@ e2e_test!(a_created_database_is_archived_and_restored, config, {
     )
     .await;
     run(&master, "INSERT INTO ledger (id) VALUES (2)").await;
-    service.archive_wal_now().await.expect("archive");
+    service.archive_wal_barrier().await.expect("archive");
 
     let manifest = service.manifest_snapshot().await;
     let snapshot = manifest.snapshots_newest_first()[0];
@@ -2374,7 +2374,7 @@ e2e_test!(a_table_on_another_storage_location_survives_a_restore, config, {
         )
         .await;
     }
-    service.archive_wal_now().await.expect("archive");
+    service.archive_wal_barrier().await.expect("archive");
 
     let target = root.join("restored");
     rasterizeddb_core::core::backup::restore_from(&config, &target, RecoveryTarget::Latest)
@@ -2439,7 +2439,7 @@ e2e_test!(an_in_place_restore_puts_a_location_back_on_its_own_disk, config, {
         )
         .await;
     }
-    service.archive_wal_now().await.expect("archive");
+    service.archive_wal_barrier().await.expect("archive");
 
     // The host is lost; the second disk comes back with something on it.
     drop(service);
@@ -2572,7 +2572,7 @@ e2e_test!(a_location_that_becomes_primary_later_is_archived_from_then_on, config
         )
         .await;
     }
-    service.archive_wal_now().await.expect("archive");
+    service.archive_wal_barrier().await.expect("archive");
 
     let target = root.join("restored");
     rasterizeddb_core::core::backup::restore_from(&config, &target, RecoveryTarget::Latest)
@@ -2720,7 +2720,7 @@ e2e_test!(a_created_database_keeps_its_tables_on_other_locations, config, {
         run(&shop, &format!("INSERT INTO orders (id) VALUES ({i})")).await;
     }
     run(&master, "INSERT INTO ledger (id) VALUES (6)").await;
-    service.archive_wal_now().await.expect("archive");
+    service.archive_wal_barrier().await.expect("archive");
 
     let target = root.join("restored");
     rasterizeddb_core::core::backup::restore_from(&config, &target, RecoveryTarget::Latest)
@@ -2812,7 +2812,7 @@ e2e_test!(a_table_on_a_key_value_store_is_in_the_snapshot, config, {
         run(&database, &format!("INSERT INTO cold (id, note) VALUES ({i}, 'after')")).await;
         run(&database, &format!("INSERT INTO hot (id, note) VALUES ({i}, 'after')")).await;
     }
-    service.archive_wal_now().await.expect("archive");
+    service.archive_wal_barrier().await.expect("archive");
 
     let target = root.join("restored");
     rasterizeddb_core::core::backup::restore_from(&config, &target, RecoveryTarget::Latest)

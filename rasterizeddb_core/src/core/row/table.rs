@@ -628,6 +628,28 @@ impl<S: StorageIO> Table<S> {
     /// filter (and, from B17, the indexes) costs on disk, for size
     /// reporting (docs/persistent-indexes.md §10, RV21). 0 for a table with
     /// no directory.
+    /// What the table's indexes take, for `pg_indexes_size`: their files
+    /// once a snapshot has written them, else an estimate of their memory
+    /// (per key its bytes' share and the map's overhead, per listed slot 8
+    /// bytes). An index held in memory with no file yet read as 0, which
+    /// says "no index" to whoever asks.
+    pub fn index_bytes(&self) -> std::io::Result<u64> {
+        self.data()?;
+        let on_disk = self.index_store_bytes()?;
+        if on_disk > 0 {
+            return Ok(on_disk);
+        }
+        let Some(view) = self.indexes()? else { return Ok(0) };
+        Ok(view
+            .list()
+            .iter()
+            .map(|index| {
+                let (keys, slots) = index.sizes();
+                (keys as u64) * 48 + (slots as u64) * 8
+            })
+            .sum())
+    }
+
     pub fn index_store_bytes(&self) -> std::io::Result<u64> {
         let _ = self.data()?;
         let len = |p: Option<std::path::PathBuf>| p.and_then(|p| std::fs::metadata(p).ok()).map_or(0, |m| m.len());
@@ -1587,9 +1609,19 @@ impl<S: StorageIO> Table<S> {
             load_if_proven,
         } = a;
 
+        // Here, before the row verifier and the backfill's task: both tell a
+        // reclaimed old version from damage by its transactions' outcomes.
+        let versions: StdArc<ArcSwapOption<TransactionManager>> =
+            StdArc::new(ArcSwapOption::empty());
         let checksums = crate::core::row_checksums::attach(&*io_rows).await;
         let row_verifier = checksums.as_ref().and_then(|sidecar| {
-            crate::core::row_checksums::register_verifier(&*io_pointers, io_rows.clone(), sidecar.clone(), &table_name)
+            crate::core::row_checksums::register_verifier(
+                &*io_pointers,
+                io_rows.clone(),
+                sidecar.clone(),
+                &table_name,
+                versions.clone(),
+            )
         });
         let existing_slots = io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
         // Before anything is built from rows: a revocation after this point
@@ -1630,9 +1662,14 @@ impl<S: StorageIO> Table<S> {
 
         let filter_settings = crate::core::filter::settings::settings();
         // The filter a rebuild starts from, and what a loaded one must match.
-        let template = filter_settings
-            .table_enabled(table_name)
-            .then(|| TableFilters::for_table(table_name, &schema.fields))
+        // None for a statement's own temporary (a CTE's or derived
+        // table's rows): it is written once and read about once, and
+        // keeping a filter over it cost its every insert a hash per column
+        // (TPC-H Q21's two grouped reads, 1.5 million rows each, spent a
+        // tenth of their time there) for a scan or two.
+        let template = (filter_settings.table_enabled(table_name)
+            && !table_name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX))
+        .then(|| TableFilters::for_table(table_name, &schema.fields))
             .filter(|f| !f.is_empty());
         // Only a file set that can be sealed pays for it: a statement's
         // temporary relation is memory-backed and opens per statement.
@@ -1696,6 +1733,8 @@ impl<S: StorageIO> Table<S> {
                 }
                 Err(why) => {
                     open_proof::note_rejected(stem, &why);
+                    #[cfg(test)]
+                    open_proof::note_rejected_at(gate.ixm_path(), &why);
                     // This open's structures are not the snapshot's, whatever
                     // a live word said of the instance before it (§3 rule 2).
                     gate.set_vouched(false);
@@ -1906,10 +1945,6 @@ impl<S: StorageIO> Table<S> {
         if filters.is_some() {
             filters_ready.store(!needs_backfill, AtomicOrdering::Release);
         }
-        // Here, before the backfill's task: it tells a reclaimed old version
-        // from an unreadable row by its deleter's outcome.
-        let versions: StdArc<ArcSwapOption<TransactionManager>> =
-            StdArc::new(ArcSwapOption::empty());
         if let Some(filters) = filters.clone().filter(|_| needs_backfill) {
             let versions_task = versions.clone();
             let ready = filters_ready.clone();
@@ -3909,7 +3944,13 @@ impl<S: StorageIO> Table<S> {
                     .map(|(field, value)| {
                         let rendered = crate::core::rql::subquery::stored_value_literal(field, value)
                             .unwrap_or_else(|| format!("{:02x?}", value));
-                        format!("{} = {}", field.name, rendered)
+                        // An expression of a unique index is kept in a hidden
+                        // column: the client reads the expression it wrote.
+                        format!(
+                            "{} = {}",
+                            crate::core::rql::expression_key::shown(&field.name, &self.schema.generated),
+                            rendered
+                        )
                     })
                     .collect();
                 // An update names the row it moves; an insert's row has no id
@@ -7613,7 +7654,14 @@ impl<S: StorageIO> Table<S> {
         // Failing the statement rather than reporting rows affected: a tombstone
         // that is not durable is a row that comes back, and telling the caller
         // otherwise is the difference between a failed delete and a silent one.
+        //
+        // The statement's last commit, when its caller has nothing left to
+        // fail on either (`mvcc::commit_ahead`).
+        let last_commit = (collect.is_none() && d.guard.is_none())
+            .then(|| crate::core::mvcc::commit_ahead::at_last_commit(deleted_by))
+            .flatten();
         d.io_pointers.commit_durable(txn).await?;
+        drop(last_commit);
         d.apply_pending_filters(&ticket, &mut pending_filters);
 
         // Published before the lock is released, so anyone who takes it next
@@ -8643,7 +8691,14 @@ impl<S: StorageIO> Table<S> {
             }
         }
 
+        // The statement's last commit, when its caller has nothing left to
+        // fail on either: its outcome record may go into the log ahead of
+        // this commit's sync (`mvcc::commit_ahead`).
+        let last_commit = (collect.is_none() && moves.is_none() && d.guard.is_none())
+            .then(|| crate::core::mvcc::commit_ahead::at_last_commit(written_by))
+            .flatten();
         d.io_pointers.commit_durable(txn).await?;
+        drop(last_commit);
         d.apply_pending_filters(&ticket, &mut pending_filters);
         self.dead_stamps
             .fetch_add(updated_count, AtomicOrdering::Relaxed);

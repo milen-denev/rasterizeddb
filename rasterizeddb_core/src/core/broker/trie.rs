@@ -12,7 +12,17 @@
 //! filters are stored. One topic can reach the same value by two paths
 //! (`#.#`), so callers deduplicate.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+
+/// The most levels a stored filter may have. Matching and removal recurse
+/// once per level of the trie, so this bounds their stack whatever a peer
+/// binds; a filter past it is not stored.
+pub const MAX_LEVELS: usize = 128;
+
+/// Whether `filter` has more levels than the trie stores.
+pub fn too_deep(filter: &[u8], sep: u8) -> bool {
+    filter.iter().filter(|&&b| b == sep).count() >= MAX_LEVELS
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Syntax {
@@ -63,11 +73,21 @@ impl<V: PartialEq + Clone> Trie<V> {
         self.len == 0
     }
 
-    /// Adds `value` under `filter`; a value already there is not added twice.
+    /// Adds `value` under `filter`; a value already there is not added twice,
+    /// and a filter deeper than [`MAX_LEVELS`] is not added at all. A run of
+    /// `many` words is stored as one: it matches the same topics.
     pub fn insert(&mut self, filter: &[u8], value: V) -> bool {
         let syn = self.syntax;
+        if too_deep(filter, syn.sep) {
+            return false;
+        }
         let mut node = &mut self.root;
+        let mut after_many = false;
         for word in filter.split(|&b| b == syn.sep) {
+            if word == syn.many && after_many {
+                continue;
+            }
+            after_many = word == syn.many;
             node = if word == syn.one {
                 node.one.get_or_insert_with(Default::default)
             } else if word == syn.many {
@@ -86,7 +106,12 @@ impl<V: PartialEq + Clone> Trie<V> {
 
     /// Removes `value` from under `filter`. Empty branches are pruned.
     pub fn remove(&mut self, filter: &[u8], value: &V) -> bool {
-        let words: Vec<&[u8]> = filter.split(|&b| b == self.syntax.sep).collect();
+        if too_deep(filter, self.syntax.sep) {
+            return false;
+        }
+        let mut words: Vec<&[u8]> = filter.split(|&b| b == self.syntax.sep).collect();
+        let many = self.syntax.many;
+        words.dedup_by(|b, a| *a == many && *b == many);
         let removed = remove_at(&mut self.root, &words, self.syntax, value);
         if removed {
             self.len -= 1;
@@ -98,28 +123,39 @@ impl<V: PartialEq + Clone> Trie<V> {
     pub fn matches(&self, topic: &[u8], mut emit: impl FnMut(&V)) {
         let words: smallvec::SmallVec<[&[u8]; 16]> = topic.split(|&b| b == self.syntax.sep).collect();
         let hidden = self.syntax.dollar_hidden && topic.first() == Some(&b'$');
-        walk(&self.root, &words, 0, hidden, &mut emit);
+        walk(&self.root, &words, 0, hidden, &mut HashSet::new(), &mut emit);
     }
 }
 
-fn walk<V>(node: &Node<V>, words: &[&[u8]], i: usize, hidden_first: bool, emit: &mut impl FnMut(&V)) {
+/// `seen` holds the (node, position) pairs a `many` has already tried: with
+/// several `many` words in one filter the same pair is reached by many
+/// splits of the topic, and walking each again is exponential work for
+/// nothing but repeated values.
+fn walk<V>(
+    node: &Node<V>,
+    words: &[&[u8]],
+    i: usize,
+    hidden_first: bool,
+    seen: &mut HashSet<(*const Node<V>, usize)>,
+    emit: &mut impl FnMut(&V),
+) {
     let first_level = i == 0 && hidden_first;
     if i == words.len() {
         node.values.iter().for_each(&mut *emit);
         // `many` matches zero words too: `a.#` takes `a`.
         if let Some(m) = &node.many {
-            walk(m, words, i, false, emit);
+            walk(m, words, i, false, seen, emit);
         }
         return;
     }
     if let Some(child) = node.exact.get(words[i]) {
-        walk(child, words, i + 1, false, emit);
+        walk(child, words, i + 1, false, seen, emit);
     }
     if first_level {
         return;
     }
     if let Some(one) = &node.one {
-        walk(one, words, i + 1, false, emit);
+        walk(one, words, i + 1, false, seen, emit);
     }
     if let Some(m) = &node.many {
         // Zero or more words: try every remaining length. A trailing `#` (the
@@ -128,7 +164,9 @@ fn walk<V>(node: &Node<V>, words: &[&[u8]], i: usize, hidden_first: bool, emit: 
             m.values.iter().for_each(&mut *emit);
         } else {
             for j in i..=words.len() {
-                walk(m, words, j, false, emit);
+                if seen.insert((&**m as *const Node<V>, j)) {
+                    walk(m, words, j, false, seen, emit);
+                }
             }
         }
     }
@@ -167,6 +205,38 @@ fn remove_at<V: PartialEq>(node: &mut Node<V>, words: &[&[u8]], syn: Syntax, val
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_filter_of_many_manys_matches_in_bounded_work() {
+        let mut t = Trie::new(AMQP);
+        // 20 `#` kept apart by `*`, then a word the topic never ends in.
+        let filter = format!("{}x", "#.*.".repeat(20));
+        assert!(t.insert(filter.as_bytes(), 1u32));
+        assert!(t.insert(b"#.#.#.#.end", 2u32));
+        let topic = vec!["w"; 60].join(".");
+        let started = std::time::Instant::now();
+        assert_eq!(hits(&t, &topic), Vec::<u32>::new());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "the match is not exponential");
+        assert_eq!(hits(&t, "a.b.end"), [2]);
+        assert_eq!(hits(&t, "end"), [2]);
+        assert!(t.remove(b"#.#.#.#.end", &2));
+        assert_eq!(hits(&t, "a.b.end"), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn a_filter_past_the_depth_limit_is_not_stored() {
+        let mut t = Trie::new(MQTT);
+        let deep = "/".repeat(65_535);
+        assert!(!t.insert(deep.as_bytes(), 1u32));
+        assert_eq!(t.len(), 0);
+        assert!(!t.remove(deep.as_bytes(), &1));
+        let at_limit = vec!["a"; MAX_LEVELS].join("/");
+        assert!(t.insert(at_limit.as_bytes(), 2u32));
+        assert_eq!(hits(&t, &at_limit), [2]);
+        // A topic deeper than any filter costs no more stack than the trie is deep.
+        t.insert(b"#", 3u32);
+        assert_eq!(hits(&t, &"x/".repeat(60_000)), [3]);
+    }
 
     fn hits(t: &Trie<u32>, topic: &str) -> Vec<u32> {
         let mut v = Vec::new();

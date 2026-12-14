@@ -1,6 +1,6 @@
 [package]
 name = "rasterizeddb_core"
-version = "1.2.6"
+version = "1.2.7"
 edition = "2024"
 repository = "https://github.com/milen-denev/rasterizeddb"
 license = "GPL-3.0-only"
@@ -21,7 +21,7 @@ rasterizeddb_router = { path = "../rasterizeddb_router", version = "2.0.0" }
 rasterizeddb_asm = { path = "../rasterizeddb_asm", version = "0.1.0" }
 # The message broker's batch format and wire protocol (feature `broker`),
 # shared with the client.
-rasterizeddb_mq = { path = "../rasterizeddb_mq", version = "1.0.1", optional = true }
+rasterizeddb_mq = { path = "../rasterizeddb_mq", version = "1.0.2", optional = true }
 # The Kafka adapter's codecs for what producers compress with (feature
 # `broker_kafka`; zstd is already in the tree). Pure Rust, small.
 flate2 = { version = "1", optional = true }
@@ -67,7 +67,6 @@ ryu = "1.0.23"
 # POSIX regular expressions (`~`, `~*`, `regexp_like`), for CHECKs `pg_dump` writes.
 regex = "1"
 once_cell = "1.21.4"
-stopwatch = "0.0.7"
 futures = "0.3"
 async-lazy = { version = "0.1", features = ["parking_lot"] }
 dashmap = "6.2"
@@ -78,7 +77,7 @@ dashmap = "6.2"
 # `--log-level trace` in a release build shows at most debug.
 log = { version = "0.4", features = ["release_max_level_debug"] }
 libmimalloc-sys = "0.1"
-rastcp = { path = "../rastcp", version = "1.0.4" }
+rastcp = { path = "../rastcp", version = "1.0.5" }
 env_logger = "0.11"
 crc = "3.4"
 # CRC-32/ISO-HDLC with PCLMULQDQ: the WAL, replication log, backup archives and
@@ -124,6 +123,8 @@ serde_json = "1"
 # only new code pulled in: the S3 client is built on rustls/tokio-rustls/sha2/
 # hmac/base64, which the pgwire listener already required.
 zstd = { version = "0.14", optional = true, features = ["zstdmt"] }
+# QuickJS-ng, the engine of `LANGUAGE javascript` functions (feature `js_functions`).
+rquickjs = { version = "0.15", optional = true }
 # Root certificates for the *client* side of TLS. `rustls` ships none, and
 # rustls-native-certs would add a platform dependency for a store the server
 # has no other use for.
@@ -210,8 +211,16 @@ name = "kv_table_bench"
 required-features = ["kv_storage"]
 
 [features]
-default = ["memory_pool_reuse", "replication_compression", "s3_backup", "pg_import", "storage_pools", "kv_storage", "kv_storage_s3", "query_stats", "kv_cache", "persistent_indexes", "mysql_wire", "mssql_wire", "db_branching", "storage_compression", "tde", "sharding", "broker", "broker_kafka", "broker_amqp", "broker_mqtt", "ops_http", "replication_certified", "vector", "logical_replication", "search", "semantic"]
+default = ["memory_pool_reuse", "replication_compression", "s3_backup", "pg_import", "storage_pools", "kv_storage", "kv_storage_s3", "query_stats", "kv_cache", "persistent_indexes", "mysql_wire", "mssql_wire", "db_branching", "storage_compression", "tde", "sharding", "broker", "broker_kafka", "broker_amqp", "broker_mqtt", "ops_http", "replication_certified", "vector", "logical_replication", "search", "semantic", "js_functions"]
 enable_long_row = []
+
+# PREVIEW. Scalar functions written in JavaScript (src/core/js): `CREATE
+# FUNCTION … LANGUAGE javascript`, run by QuickJS-ng with each argument bound
+# as a JavaScript value. In the default list and dormant: nothing is allocated
+# until a statement calls such a function, and `js.enabled` (off by default
+# while this is a preview) must be on to create or call one. Without the
+# feature the language is refused as before and the engine is not built.
+js_functions = ["dep:rquickjs"]
 
 # Vector search (src/core/vector.rs): pgvector's `vector` type, distance
 # operators and `USING hnsw` / `USING ivfflat` indexes, read by a rewrite of the

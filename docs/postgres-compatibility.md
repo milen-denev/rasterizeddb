@@ -88,7 +88,7 @@ the filter index entirely.
 | SQL | storage | notes |
 |---|---|---|
 | `UUID` | 16 bytes, network order | `memcmp` reproduces canonical text order |
-| `INET` / `CIDR` | 18 bytes: `[family][addr(16, BE)][prefix]` | sorts by family, then address, then netmask |
+| `INET` / `CIDR` | 18 bytes: `[family][addr(16, BE)][prefix]` | sorts by family, then address, then netmask. A `CIDR` column is an `INET` with a flag in its field record: same bytes, keys and comparisons; described as `cidr` (OID 650), always printed with its netmask, and refused with bits set right of the mask (22P02) |
 | `NUMERIC` / `DECIMAL` | `i128` at a fixed scale of 9 | one scale keeps it comparable as an integer |
 | `TIMESTAMPTZ` | `i64` microseconds from the Unix epoch | little-endian, so it compares as a signed integer |
 | `TIMESTAMP` | the same eight bytes, flagged in the field record | a literal's zone is discarded, not applied (below) |
@@ -1409,12 +1409,42 @@ the native protocol, and the MySQL and SQL Server front ends.
     `relrowsecurity`, `pg_policy` and `pg_default_acl`, so psql's `\du`,
     `\dp`, `\z` and `\ddp` work.
   - `information_schema.table_privileges`, `role_table_grants`,
-    `usage_privileges` and `routine_privileges` list every grant in the
-    database, not only the current role's.
-  - `has_table_privilege`, `has_sequence_privilege`,
-    `has_function_privilege`, `has_column_privilege` (answered at table
-    level), `has_database_privilege` and `pg_has_role`, with literal
-    arguments.
+    `column_privileges`, `role_column_grants`, `usage_privileges` and
+    `routine_privileges` list every grant in the database, not only the
+    current role's.
+  - `has_table_privilege`, `has_any_column_privilege`,
+    `has_sequence_privilege`, `has_function_privilege`,
+    `has_column_privilege` (answered at table level),
+    `has_schema_privilege`, `has_database_privilege` and `pg_has_role`.
+    The role may be a constant or `current_user`; the object a name, or
+    for a table, a schema or a role the oid column of a catalogue query
+    (`has_table_privilege(current_user, c.oid, 'SELECT')` over `pg_class`).
+- **CREATE on the schema:**
+  - A database made from 1.2.7 on starts as PostgreSQL 15 makes one:
+    PUBLIC may not create in `public`. A superuser, the role that ran
+    `CREATE DATABASE` and its `OWNER`, the schema's owner (`ALTER SCHEMA
+    public OWNER TO role`), a role granted `CREATE ON SCHEMA`, and their
+    members may create tables, views, sequences, functions and types;
+    anyone else gets `permission denied for schema public` (42501).
+    Temporary tables are not affected.
+  - A database made before 1.2.7 keeps its old default, every role may
+    create, until `REVOKE CREATE ON SCHEMA public FROM PUBLIC`.
+    `GRANT CREATE ON SCHEMA public TO PUBLIC` gives that default back.
+  - Schemas are one namespace, so the privilege is one for the database
+    whatever schema name the statement gives. `USAGE` is accepted and
+    changes nothing: every role may name the objects.
+  - `pg_namespace.nspacl` shows the privileges, so `pg_dump` carries them
+    (it writes what differs from PostgreSQL 15's default).
+- **Privileges on the database:**
+  - `GRANT`/`REVOKE CONNECT, TEMPORARY, CREATE ON DATABASE` act on the
+    database the session is in. PUBLIC holds CONNECT and TEMPORARY until
+    they are revoked from it; then a role needs a grant (to it, to a role
+    it is a member of) to log in (42501 otherwise) or to create a
+    temporary table. A superuser needs none. CREATE is recorded and shown
+    (`has_database_privilege`, `pg_database.datacl`); schemas are one
+    namespace, so there is no `CREATE SCHEMA` for it to allow.
+  - A grant naming another database is accepted and changes nothing here:
+    roles are per database, so run it connected to that database.
 
 There is no `pg_hba.conf` equivalent: one authentication method covers the
 whole listener.
@@ -1723,6 +1753,29 @@ Refused by name rather than run in part:
 
 ## Added surfaces
 
+- **Full-text search (1.2.7)**: a `tsvector` column; `to_tsvector`,
+  `to_tsquery`, `plainto_tsquery`, `'…'::tsquery` (keeping each word's case, as
+  PostgreSQL's input does) and `@@`, including a `tsvector` column against
+  text (`search_vector @@ 'paid & invoice'`). `CREATE INDEX … USING gin
+  (search_vector)` serves `@@`, and `USING gin (to_tsvector('english', col))`
+  over a text column. A `search_text` column (`docs/search.md`) is this
+  engine's own higher-level search; the two do not mix.
+- **Arrays in a `WHERE` (1.2.7)**: `@>`, `<@`, `&&`, `=` and `x = ANY(col)` on
+  a `text[]` or other array column, with `ARRAY[…]` or `'{…}'` on the other
+  side. `CREATE INDEX … USING gin (tags)` serves `@>` and `&&`; `=` and `<@`
+  read the rows.
+- **Hash partitions written PostgreSQL's way (1.2.7)**: `CREATE TABLE c
+  PARTITION OF t FOR VALUES WITH (MODULUS m, REMAINDER r)` over a table
+  partitioned `BY HASH` is checked and answered with a NOTICE, since the
+  engine places rows itself (`docs/partitioning.md`). A partition key column
+  may be nullable.
+- **Catalogue answers (1.2.7)**: `pg_tables.tableowner`, `pg_indexes_size`,
+  `pg_database_size` (never 0, and for another database to a superuser),
+  `pg_stat_user_tables.n_tup_ins` / `n_tup_del`, `pg_stat_database.
+  xact_commit` / `xact_rollback` / `stats_reset`, and a `pg_control_system()`
+  identifier that stays the same across restarts. `seq_scan`, `idx_scan`,
+  `n_tup_upd`, the vacuum columns and `pg_stat_database`'s `tup_*` are still
+  NULL. `n_live_tup` leaves out rows of rolled-back inserts.
 - **Logical replication**: publications, logical replication slots and a
   `pgoutput` / `test_decoding` walsender; slots live in memory
   (`docs/logical-replication.md`).

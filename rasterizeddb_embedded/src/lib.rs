@@ -1091,6 +1091,32 @@ impl Embedded {
         })
     }
 
+    /// [`Embedded::database`] in another database of this engine, `name`,
+    /// made with `CREATE DATABASE` (from [`Embedded::database`] or a client).
+    /// One engine serves them all; each database has its own tables, so two
+    /// stores can each have a table of one name. With [`Builder::password`],
+    /// that role must exist in `name` too: roles are per database.
+    pub async fn database_named(&self, name: &str) -> io::Result<EmbeddedDatabase> {
+        let (handle, endpoint) = self
+            .direct
+            .clone()
+            .ok_or_else(|| io::Error::other("the engine is not running"))?;
+        let user = self.user.clone();
+        let name = name.to_string();
+        let opened = handle.spawn(async move { endpoint.connect_to(user.as_deref(), &name).await });
+        let direct = opened
+            .await
+            .map_err(|_| io::Error::other("the engine stopped"))?
+            .map_err(|e| {
+                let kind = if e.starts_with("3D000") { io::ErrorKind::NotFound } else { io::ErrorKind::Other };
+                io::Error::new(kind, e)
+            })?;
+        Ok(EmbeddedDatabase {
+            handle,
+            direct: Some(std::sync::Arc::new(tokio::sync::Mutex::new(direct))),
+        })
+    }
+
     /// A client with `options` (connections, timeouts, migrations, …).
     /// Their `login` is used as given.
     pub async fn connect_with(&self, options: Options) -> Result<Client, rasterizeddb_client::Error> {

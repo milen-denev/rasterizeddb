@@ -1052,11 +1052,20 @@ fn partitioning_refusal(sql: &str) -> Option<String> {
         );
     }
     let word = |at: usize, w: &str| matches!(pieces.get(at), Some(TopLevel::Word(x)) if x == w);
+    // Partitioned tables are made where a session can run their steps
+    // (pgwire's `declared_partition_statements`, the engine's
+    // `create_partitioned_table`); this parser, which other callers share,
+    // makes plain tables only.
     let refuse = |clause: &str, what: &str| {
-        Some(format!(
-            "CREATE TABLE ... {} is not supported yet: RasterizedDB has no table {}",
-            clause, what
-        ))
+        Some(if what == "partitioning" {
+            format!(
+                "CREATE TABLE ... {clause} is not supported here: this statement path creates plain tables only. \
+                 Hash partitioning is CREATE TABLE name (columns) PARTITION BY HASH (key columns) [PARTITIONS n]; \
+                 RANGE and LIST partitions are created over the PostgreSQL protocol"
+            )
+        } else {
+            format!("CREATE TABLE ... {clause} is not supported yet: RasterizedDB has no table {what}")
+        })
     };
     let first_group = pieces.iter().position(|p| *p == TopLevel::Group);
     for at in 2..pieces.len() {
@@ -1188,7 +1197,10 @@ fn hash_partition_clause(sql: &str) -> Result<Option<(PartitionClause, usize, St
     };
     // Inheritance or a partition of a parent, wherever they sit, keep their
     // own reasons.
-    if let Some(reason) = partitioning_refusal(sql).filter(|r| !r.contains("PARTITION BY")) {
+    // (The refusal of a PARTITION OF names PARTITION BY HASH as what to
+    // write instead: only a refusal of the PARTITION BY clause itself is
+    // this parser's to word.)
+    if let Some(reason) = partitioning_refusal(sql).filter(|r| !r.starts_with("CREATE TABLE ... PARTITION BY")) {
         return Err(reason);
     }
     if !(word(0, "CREATE") && word(1, "TABLE")) {

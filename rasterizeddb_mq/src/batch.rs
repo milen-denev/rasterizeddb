@@ -135,6 +135,8 @@ pub enum BatchError {
     /// A record with a producer time in a batch whose first record had none,
     /// or the reverse.
     TimeMode,
+    /// A header sum that does not fit its type: the named one.
+    Overflow(&'static str),
 }
 
 impl fmt::Display for BatchError {
@@ -153,6 +155,7 @@ impl fmt::Display for BatchError {
             BatchError::TooLarge { limit } => write!(f, "batch would pass {limit} bytes"),
             BatchError::TimeRange => f.write_str("record time too far from the batch's others"),
             BatchError::TimeMode => f.write_str("a batch's records either all carry a time or none does"),
+            BatchError::Overflow(what) => write!(f, "batch header overflows: {what}"),
         }
     }
 }
@@ -501,6 +504,15 @@ pub fn check(buf: &[u8], limit: usize, verify_crc: bool) -> Result<(), BatchErro
     if count == 0 {
         return Err(BatchError::Count { header: 0, walked: 0 });
     }
+    // The header's two sums must fit: a reader adds them without looking
+    // again, and a wrapped time or offset would be stored as written.
+    if u64_at(b, O_BASE_OFFSET).checked_add(count as u64).is_none() {
+        return Err(BatchError::Overflow("base_offset + count"));
+    }
+    let max_delta = u32_at(b, O_MAX_DELTA);
+    if (u64_at(b, O_BASE_TIME) as i64).checked_add(max_delta as i64).is_none() {
+        return Err(BatchError::Overflow("base_time + max_time_delta"));
+    }
     if codec != CODEC_NONE {
         // Compressed records are checked by whoever decompresses them; here,
         // only that the size they claim is one a reader may allocate.
@@ -513,11 +525,11 @@ pub fn check(buf: &[u8], limit: usize, verify_crc: bool) -> Result<(), BatchErro
     if u32_at(b, O_RAW_LEN) as usize != records_len {
         return Err(BatchError::Length(len));
     }
-    walk(&b[HEADER..], count, flags)
+    walk(&b[HEADER..], count, flags, max_delta)
 }
 
 /// Walks uncompressed records, checking each one's layout.
-fn walk(records: &[u8], count: u32, flags: u16) -> Result<(), BatchError> {
+fn walk(records: &[u8], count: u32, flags: u16, max_delta: u32) -> Result<(), BatchError> {
     let mut at = 0usize;
     let mut walked = 0u32;
     let first_len = if records.len() >= 4 { u32_at(records, 0) } else { 0 };
@@ -534,6 +546,9 @@ fn walk(records: &[u8], count: u32, flags: u16) -> Result<(), BatchError> {
         }
         if flags & F_UNIFORM != 0 && rlen as u32 != first_len {
             return Err(bad("not uniform"));
+        }
+        if u32_at(r, 4) > max_delta {
+            return Err(bad("time past the batch's latest"));
         }
         let key_len = u32_at(r, 8);
         let value_len = u32_at(r, 12) as usize;
@@ -631,7 +646,7 @@ impl<'a> BatchView<'a> {
     }
     /// One past the last record's offset.
     pub fn next_offset(&self) -> u64 {
-        self.base_offset() + self.count() as u64
+        self.base_offset().saturating_add(self.count() as u64)
     }
     pub fn producer_id(&self) -> u64 {
         u64_at(self.b, O_PRODUCER)
@@ -701,8 +716,8 @@ impl<'a> RecordView<'a> {
         at += value_len;
         RecordView {
             index,
-            offset: base_offset + index as u64,
-            time_us: base_time + u32_at(r, 4) as i64,
+            offset: base_offset.saturating_add(index as u64),
+            time_us: base_time.saturating_add(u32_at(r, 4) as i64),
             key,
             value,
             header_count: u16_at(r, 16),
@@ -773,17 +788,27 @@ impl<'a> Iterator for Headers<'a> {
 /// byte limit), which [`Batches::rest`] then holds.
 pub struct Batches<'a> {
     rest: &'a [u8],
+    /// Check each batch's layout and every record's.
+    walk: bool,
+    /// And both CRCs.
     verify: bool,
 }
 
 impl<'a> Batches<'a> {
     /// Batches checked as they are read (both CRCs and every record).
     pub fn checked(buf: &'a [u8]) -> Self {
-        Batches { rest: buf, verify: true }
+        Batches { rest: buf, walk: true, verify: true }
     }
     /// Batches from storage this process wrote; framing only.
     pub fn trusted(buf: &'a [u8]) -> Self {
-        Batches { rest: buf, verify: false }
+        Batches { rest: buf, walk: false, verify: false }
+    }
+    /// Batches from another process, over a transport that already protects
+    /// the bytes: layout and every record checked, CRCs not hashed again. What
+    /// a client reads from a server, so that a record length it was sent can
+    /// fail the read and not index past the batch.
+    pub fn walked(buf: &'a [u8]) -> Self {
+        Batches { rest: buf, walk: true, verify: false }
     }
     pub fn rest(&self) -> &'a [u8] {
         self.rest
@@ -797,8 +822,8 @@ impl<'a> Iterator for Batches<'a> {
         if len < HEADER || self.rest.len() < len {
             return None;
         }
-        if self.verify {
-            if let Err(e) = check(self.rest, MAX_BATCH, true) {
+        if self.walk {
+            if let Err(e) = check(self.rest, MAX_BATCH, self.verify) {
                 self.rest = &[];
                 return Some(Err(e));
             }
@@ -875,5 +900,56 @@ mod tests {
         let t: Vec<i64> = v.records().map(|r| r.time_us).collect();
         assert_eq!(t, [1_000, 900]);
         assert_eq!(v.max_time(), 1_000);
+    }
+
+    /// Re-seals a header after a test edits it, as a hostile producer would.
+    fn reseal(b: &mut [u8]) {
+        let crc = header_crc(b);
+        put_u32(b, O_CRC, crc);
+    }
+
+    #[test]
+    fn a_header_whose_offset_sum_overflows_is_refused() {
+        let mut b = BatchBuilder::new();
+        b.push(None, b"x", &[]).unwrap();
+        b.push(None, b"y", &[]).unwrap();
+        let mut bytes = b.finish();
+        put_u64(&mut bytes, O_BASE_OFFSET, u64::MAX - 1);
+        reseal(&mut bytes);
+        assert_eq!(check(&bytes, MAX_BATCH, true), Err(BatchError::Overflow("base_offset + count")));
+        assert!(BatchView::parse(&bytes).is_err());
+        // A view of bytes nobody checked still does not wrap.
+        let v = BatchView::trusted(&bytes);
+        assert_eq!(v.next_offset(), u64::MAX);
+        assert_eq!(v.records().last().unwrap().offset, u64::MAX);
+    }
+
+    #[test]
+    fn a_producer_time_whose_sum_overflows_is_refused() {
+        let mut b = BatchBuilder::new();
+        b.push_at(None, b"x", &[], 1_000).unwrap();
+        b.push_at(None, b"y", &[], 1_500).unwrap();
+        let mut bytes = b.finish();
+        assert!(u16_at(&bytes, O_FLAGS) & F_PRODUCER_TIME != 0);
+        put_u64(&mut bytes, O_BASE_TIME, i64::MAX as u64);
+        reseal(&mut bytes);
+        assert_eq!(
+            check_and_stamp(&mut bytes.clone(), MAX_BATCH, 7, 99),
+            Err(BatchError::Overflow("base_time + max_time_delta"))
+        );
+        let v = BatchView::trusted(&bytes);
+        assert_eq!(v.max_time(), i64::MAX);
+        assert!(v.records().all(|r| r.time_us >= 0), "no record time wraps to the past");
+    }
+
+    #[test]
+    fn a_record_time_past_the_headers_latest_is_refused() {
+        let mut b = BatchBuilder::new();
+        b.push_at(None, b"x", &[], 1_000).unwrap();
+        b.push_at(None, b"y", &[], 1_500).unwrap();
+        let mut bytes = b.finish();
+        put_u32(&mut bytes, O_MAX_DELTA, 10);
+        reseal(&mut bytes);
+        assert!(matches!(check(&bytes, MAX_BATCH, true), Err(BatchError::Record { index: 1, .. })));
     }
 }

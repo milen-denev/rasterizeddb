@@ -17,7 +17,7 @@ path = "src/main.rs"
 # no crate to the build. No rasterizeddb_core: no engine, parser or
 # catalogue (sharding-plan.md §4.9 G1).
 [dependencies]
-rastcp = { path = "../rastcp", version = "1.0.4" }
+rastcp = { path = "../rastcp", version = "1.0.5" }
 rasterizeddb_router = { path = "../rasterizeddb_router", version = "2.0.0" }
 tokio = { version = "1.54", features = ["rt", "net", "io-util", "time", "sync", "macros", "signal"] }
 rustls = { version = "0.23", features = ["prefer-post-quantum"] }
@@ -41,10 +41,17 @@ rasterizeddb_embedded = { path = "../rasterizeddb_embedded", optional = true }
 rasterizeddb_client = { path = "../rasterizeddb_client", optional = true, default-features = false }
 serde_json = { version = "1", optional = true }
 
+# Passing listening sockets to the next process at an update (`handover`):
+# already in the tree (tokio's own dependency's), nothing new in the build.
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["net"] }
+
 [dev-dependencies]
 # Test certificates (a CA and what it signs) for the forwards' TLS: rastcp's
 # own dependency, so nothing new in the build.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+# The client of tests/shard_restart.rs (already the compat crate's).
+tokio-postgres = "0.7.18"
 
 [features]
 default = ["tls", "native", "fanout", "shard_compression", "config_api"]

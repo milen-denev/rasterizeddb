@@ -250,6 +250,7 @@ fn value_to_mb(value_str: &str, db_type: &DbType) -> Option<MemoryBlock> {
         | DbType::VECTOR
         | DbType::HALFVEC
         | DbType::SPARSEVEC
+        | DbType::TSVECTOR
         | DbType::POLYGON
         | DbType::CIRCLE
         | DbType::INT4RANGE
@@ -428,7 +429,7 @@ fn value_to_mb(value_str: &str, db_type: &DbType) -> Option<MemoryBlock> {
         // accept. An unparsable literal yields an empty block rather than a
         // plausible-looking zero value.
         // `TIMESTAMP` is a `timestamp` column's literal: its zone is discarded.
-        DbType::DATETIME | DbType::TIMESTAMP | DbType::UUID | DbType::INET | DbType::DECIMAL => {
+        DbType::DATETIME | DbType::TIMESTAMP | DbType::UUID | DbType::INET | DbType::CIDR | DbType::DECIMAL => {
             match crate::core::value_codec::encode_literal(db_type, value_str) {
                 Some(bytes) => {
                     let mut mb = MEMORY_POOL.acquire(bytes.len());
@@ -904,6 +905,7 @@ mod tests {
                 db_type: DbType::U64,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 8,
                 offset: 0,
                 write_order: 0,
@@ -918,6 +920,7 @@ mod tests {
                 db_type: DbType::STRING,
                 without_time_zone: false,
                 json_text: false,
+                cidr: false,
                 size: 12,
                 offset: 8,
                 write_order: 1,

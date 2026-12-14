@@ -1515,14 +1515,21 @@ fn inner_names(relation_text: &str) -> Vec<String> {
         }
     }
 
+    // `FROM a x, unnest(x.v) k(e)`: each comma-separated item names a
+    // relation of its own.
+    let pieces: Vec<&str> = pieces
+        .into_iter()
+        .flat_map(|piece| {
+            let body = match find_keyword(piece, "ON", 0) {
+                Some(at) => &piece[..at],
+                None => piece,
+            };
+            crate::core::sql_scan::split_top_level(body, b',')
+        })
+        .collect();
     let mut names: Vec<String> = Vec::new();
     for piece in pieces {
-        // An `ON` clause belongs to the join, not to the relation it follows.
-        let body = match find_keyword(piece, "ON", 0) {
-            Some(at) => &piece[..at],
-            None => piece,
-        };
-        let mut body = body.trim();
+        let mut body = piece.trim();
         if body.len() > 7 && body.as_bytes()[..7].eq_ignore_ascii_case(b"LATERAL") && !body.as_bytes()[7].is_ascii_alphanumeric() {
             body = body[7..].trim_start();
         }
@@ -1541,6 +1548,31 @@ fn inner_names(relation_text: &str) -> Vec<String> {
                     names.push(alias.trim_matches('"').to_string());
                 }
             }
+            continue;
+        }
+        // A table function (`unnest(x.v) WITH ORDINALITY AS k(e, n)`) is
+        // named by its alias, or without one by the function's name: read
+        // as words, its name was `WITH`, and `k.e` counted as an outer
+        // column, so the subquery holding it was refused as correlated.
+        let ident_end = body.find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.')).unwrap_or(body.len());
+        if ident_end > 0
+            && body[ident_end..].trim_start().starts_with('(')
+            && let Some(close) = {
+                let open = body.len() - body[ident_end..].trim_start().len();
+                crate::core::sql_scan::matching_close(body, open)
+            }
+        {
+            let mut after = body[close + 1..].trim_start();
+            for word in ["WITH", "ORDINALITY", "AS"] {
+                if after.get(..word.len()).is_some_and(|h| h.eq_ignore_ascii_case(word))
+                    && after.as_bytes().get(word.len()).is_none_or(|b| b.is_ascii_whitespace() || *b == b'(')
+                {
+                    after = after[word.len()..].trim_start();
+                }
+            }
+            let alias: &str = after.split(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("");
+            let function = body[..ident_end].rsplit('.').next().unwrap_or("");
+            names.push(if alias.is_empty() { function } else { alias }.trim_matches('"').to_string());
             continue;
         }
         let mut tokens = body.split_whitespace().filter(|t| {
@@ -1876,8 +1908,11 @@ pub fn value_to_literal(db_type: &DbType, bytes: &[u8]) -> Option<String> {
         // A `json` value is its text as written; quoted, it is read back as
         // that text again (into a `json` column, checked to be one document).
         DbType::JSONTEXT => value_codec::quote_sql(std::str::from_utf8(bytes).ok()?),
+        // Its canonical text, which reads back as the same vector.
+        DbType::TSVECTOR => value_codec::quote_sql(std::str::from_utf8(bytes).ok()?),
         DbType::UUID => value_codec::quote_sql(&value_codec::format_uuid(bytes)),
         DbType::INET => value_codec::quote_sql(&value_codec::format_inet(bytes)?),
+        DbType::CIDR => format!("{}::cidr", value_codec::quote_sql(&value_codec::format_cidr(bytes)?)),
         // A `timestamp` (without time zone) has the same eight bytes and
         // text; it had no arm, and `(SELECT now()::timestamp)` was refused.
         DbType::DATETIME | DbType::TIMESTAMP => {

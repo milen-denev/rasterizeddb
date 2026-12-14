@@ -201,6 +201,9 @@ struct Context<'a> {
     row_level: bool,
     timing: Timing,
     fields: &'a [crate::core::row::schema::SchemaField],
+    /// Running a function called from a query: `RETURN <expression>` is its
+    /// value, and `NEW`/`OLD` are nothing special.
+    function: bool,
 }
 
 pub(super) fn field<'a>(fields: &'a [crate::core::row::schema::SchemaField], name: &str) -> Option<&'a crate::core::row::schema::SchemaField> {
@@ -246,6 +249,18 @@ fn substitute(
             i = end;
             continue;
         }
+        // `$1`, a function's parameter by position.
+        if b == b'$' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+            let mut j = i + 1;
+            while j < bytes.len() && bytes[j].is_ascii_digit() {
+                j += 1;
+            }
+            if let Some((_, ty, value)) = vars.iter().find(|(name, _, _)| *name == text[i..j]) {
+                out.push_str(&variable_literal(ty, value));
+                i = j;
+                continue;
+            }
+        }
         if b.is_ascii_alphabetic() || b == b'_' {
             let mut j = i;
             while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
@@ -253,7 +268,7 @@ fn substitute(
             }
             let word = text[i..j].to_ascii_lowercase();
             let after_dot = i > 0 && bytes[i - 1] == b'.';
-            if !after_dot && (word == "new" || word == "old") && bytes.get(j) == Some(&b'.') {
+            if !after_dot && !ctx.function && (word == "new" || word == "old") && bytes.get(j) == Some(&b'.') {
                 // `NEW.col` or `NEW."Col"`.
                 let mut k = j + 1;
                 let column = if bytes.get(k) == Some(&b'"') {
@@ -351,6 +366,8 @@ enum Returned {
     Row(Option<Values>),
     /// The end of the body, or a bare `RETURN`.
     Nothing,
+    /// `RETURN <expression>` in a function called from a query: its value.
+    Value(Option<String>),
     /// `EXIT` (or `CONTINUE`, `exit` false) on its way to the loop it leaves.
     Leave { exit: bool },
 }
@@ -530,6 +547,10 @@ async fn run_statements(
     for stmt in stmts {
         match stmt {
             PlStmt::Null => {}
+            // Run whole by `fire_one`; it is no statement of a PL/pgSQL body.
+            PlStmt::JavaScript { function, .. } => {
+                return Ok(Err(("0A000".into(), format!("javascript function {function}() can only run as a trigger"))));
+            }
             PlStmt::Assign { target, expr } => {
                 let text = match substitute(expr, ctx, new.as_ref(), old.as_ref(), vars) {
                     Ok(text) => text,
@@ -578,6 +599,19 @@ async fn run_statements(
                     Ok(None) => {}
                     other => return Ok(other),
                 }
+            }
+            PlStmt::Return(expr) if ctx.function => {
+                let Some(expr) = expr.as_deref().map(str::trim).filter(|e| !e.is_empty()) else {
+                    return Ok(Ok(Some(Returned::Nothing)));
+                };
+                let text = match substitute(expr, ctx, None, None, vars) {
+                    Ok(text) => text,
+                    Err(e) => return Ok(Err(e)),
+                };
+                return match Box::pin(value_of(database, state, &text)).await? {
+                    Ok(v) => Ok(Ok(Some(Returned::Value(v)))),
+                    Err(e) => Ok(Err(e)),
+                };
             }
             PlStmt::Return(expr) => {
                 let returned = match expr.as_deref().map(|e| e.trim().to_ascii_uppercase()) {
@@ -880,6 +914,18 @@ async fn run_statements(
                         Err(e) => return Ok(Err(e)),
                     }
                 }
+                // A hash partition made one by one, as a `DO` loop over
+                // `EXECUTE format('CREATE TABLE … PARTITION OF … FOR VALUES
+                // WITH (MODULUS …)')` makes them: checked and taken as said,
+                // as at the top level (`declared_partition_statements`).
+                if let Some(parsed) = crate::core::rql::declared_partitions::parse_statement(&text)
+                    && let Some(answer) = Box::pin(super::declared_partition_statements::hash_partition_in_body(database, state, parsed)).await
+                {
+                    if let Err(e) = answer {
+                        return Ok(Err(e));
+                    }
+                    continue;
+                }
                 if let Err(e) = Box::pin(super::view_statements::run_internal(database, state, &text)).await? {
                     return Ok(Err(failure(e)));
                 }
@@ -926,6 +972,13 @@ pub(super) fn parse_do(stmt: &str) -> Option<Result<String, Failure>> {
     let (body, end) = if bytes.first() == Some(&b'$') {
         let tag = crate::core::sql_scan::dollar_tag_len(bytes, 0)?;
         let end = crate::core::sql_scan::dollar_quote_end(bytes, 0)?;
+        // An unterminated quote (`DO $$`, or a body with no closing tag)
+        // has no closing tag to cut off: `dollar_quote_end` says the end of
+        // the text for it.
+        let closed = end >= 2 * tag && bytes[end - tag..end] == bytes[..tag];
+        if !closed {
+            return Some(Err(("42601".into(), "unterminated dollar-quoted string in DO".into())));
+        }
         (rest[tag..end - tag].to_string(), end)
     } else if bytes.first() == Some(&b'\'') {
         let end = crate::core::sql_scan::string_literal_end(bytes, 0, false);
@@ -964,7 +1017,7 @@ pub(super) async fn run_do(database: &Arc<Database>, state: &mut SessionState, b
         function: "inline_code_block".to_string(),
         args: Vec::new(),
     };
-    let ctx = Context { trigger: &anonymous, event: Event::Insert, row_level: false, timing: Timing::After, fields: &[] };
+    let ctx = Context { trigger: &anonymous, event: Event::Insert, row_level: false, timing: Timing::After, fields: &[], function: false };
     let mut vars: Vec<(String, String, Option<String>)> = Vec::new();
     for (name, ty, init) in &block.declarations {
         let value = match init {
@@ -994,6 +1047,137 @@ pub(super) async fn run_do(database: &Arc<Database>, state: &mut SessionState, b
     }
 }
 
+tokio::task_local! {
+    /// How many PL/pgSQL function calls the statement running is inside.
+    static FUNCTION_DEPTH: u32;
+}
+
+/// The deepest PL/pgSQL calls go (PostgreSQL stops at its stack depth).
+const MAX_FUNCTION_DEPTH: u32 = 64;
+
+/// Runs a PL/pgSQL function called from a statement with `args`, SQL
+/// expressions of the caller's (constants: see
+/// `functions::plpgsql_calls_to_run`): its value as text, `None` for NULL.
+pub(super) async fn run_function(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    routine: &crate::core::rql::functions::Routine,
+    args: &[String],
+) -> io::Result<Result<Option<String>, Failure>> {
+    let depth = FUNCTION_DEPTH.try_with(|d| *d).unwrap_or(0);
+    if depth >= MAX_FUNCTION_DEPTH {
+        return Ok(Err(("54001".into(), "stack depth limit exceeded: PL/pgSQL functions call each other too deep".into())));
+    }
+    let block = match triggers::parse_plpgsql(&routine.body) {
+        Ok(block) => block,
+        Err((code, message)) => return Ok(Err((code.to_string(), message))),
+    };
+    let anonymous = TriggerDef {
+        name: String::new(),
+        table: String::new(),
+        timing: Timing::After,
+        events: Vec::new(),
+        update_columns: Vec::new(),
+        row_level: false,
+        when: String::new(),
+        function: routine.name.clone(),
+        args: Vec::new(),
+    };
+    let ctx = Context { trigger: &anonymous, event: Event::Insert, row_level: false, timing: Timing::After, fields: &[], function: true };
+    // Each parameter, by its name and by its position, at its type.
+    let mut vars: Vec<(String, String, Option<String>)> = Vec::new();
+    for (n, arg) in args.iter().enumerate() {
+        let ty = routine.arg_types.get(n).cloned().unwrap_or_default();
+        let value = match Box::pin(value_of(database, state, &format!("CAST(({arg}) AS {})", if ty.is_empty() { "text" } else { &ty }))).await? {
+            Ok(v) => v,
+            Err(e) => return Ok(Err(e)),
+        };
+        if value.is_none() && routine.strict {
+            return Ok(Ok(None));
+        }
+        if let Some(name) = routine.arg_names.get(n).filter(|name| !name.is_empty()) {
+            vars.push((name.to_ascii_lowercase(), ty.clone(), value.clone()));
+        }
+        vars.push((format!("${}", n + 1), ty, value));
+    }
+    for (name, ty, init) in &block.declarations {
+        let value = match init {
+            Some(expr) => {
+                let text = match substitute(expr, &ctx, None, None, &vars) {
+                    Ok(text) => text,
+                    Err(e) => return Ok(Err(e)),
+                };
+                match Box::pin(value_of(database, state, &text)).await? {
+                    Ok(v) => v,
+                    Err(e) => return Ok(Err(e)),
+                }
+            }
+            None => None,
+        };
+        vars.push((name.clone(), ty.clone(), value));
+    }
+    let mut new_row = None;
+    let ran = FUNCTION_DEPTH
+        .scope(depth + 1, Box::pin(run_statements(database, state, &ctx, &block.body, &mut new_row, &None, &mut vars)))
+        .await?;
+    let void = routine.return_type.eq_ignore_ascii_case("void");
+    match ran {
+        Ok(Some(Returned::Value(v))) => Ok(Ok(if void { None } else { v })),
+        Ok(Some(Returned::Leave { exit })) => Ok(Err((
+            "42601".into(),
+            format!("{} cannot be used outside a loop", if exit { "EXIT" } else { "CONTINUE" }),
+        ))),
+        Ok(_) if void => Ok(Ok(None)),
+        Ok(_) => Ok(Err((
+            "2F005".into(),
+            format!("control reached end of function without RETURN (function {})", routine.name),
+        ))),
+        Err(e) => Ok(Err(e)),
+    }
+}
+
+/// `stmt` with each call of a PL/pgSQL function whose body is more than
+/// one `RETURN` and whose arguments are constants replaced by the value it
+/// returns, the function run here first; `None` when it calls none.
+pub(super) async fn run_plpgsql_calls(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stmt: &str,
+) -> io::Result<Result<Option<String>, Failure>> {
+    use crate::core::rql::functions;
+    let role = (!state.principal.may_administer() && !state.view_internal).then(|| state.principal.name.clone());
+    let calls = match functions::plpgsql_calls_to_run(database, stmt, state.current_tx(), role.as_deref()).await {
+        Ok(calls) if calls.is_empty() => return Ok(Ok(None)),
+        Ok(calls) => calls,
+        Err((code, message)) => return Ok(Err((code.to_string(), message))),
+    };
+    // Run in the order they are written, as PostgreSQL evaluates a select
+    // list left to right; replaced from the last, so the earlier spans stay
+    // where they are.
+    let mut values = Vec::with_capacity(calls.len());
+    for call in &calls {
+        match Box::pin(run_function(database, state, &call.routine, &call.args)).await? {
+            Ok(v) => values.push(v),
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+    let mut text = stmt.to_string();
+    for (call, value) in calls.into_iter().zip(values).rev() {
+        let replacement = if call.routine.return_type.eq_ignore_ascii_case("void") {
+            "NULL".to_string()
+        } else {
+            format!("CAST({} AS {})", literal(&value, None), call.routine.return_type)
+        };
+        let replacement = if call.bare {
+            format!("{replacement} AS {}", crate::core::rql::views::quote_ident(&call.routine.name))
+        } else {
+            replacement
+        };
+        text.replace_range(call.span, &replacement);
+    }
+    Ok(Ok(Some(text)))
+}
+
 /// Runs `trigger`'s function over a row: the `NEW` it returns (`None` to
 /// skip the row), or for an `AFTER` or statement trigger nothing that
 /// matters.
@@ -1007,7 +1191,10 @@ async fn fire_one(
     new: Option<Values>,
     old: Option<Values>,
 ) -> io::Result<Result<Option<Values>, Failure>> {
-    let ctx = Context { trigger, event, row_level: trigger.row_level, timing: trigger.timing, fields };
+    if let [PlStmt::JavaScript { function, body }] = block.body.as_slice() {
+        return Ok(fire_javascript(trigger, function, body, event, fields, new, old));
+    }
+    let ctx = Context { trigger, event, row_level: trigger.row_level, timing: trigger.timing, fields, function: false };
     let mut vars: Vec<(String, String, Option<String>)> = Vec::new();
     for (name, ty, init) in &block.declarations {
         let value = match init {
@@ -1042,6 +1229,97 @@ async fn fire_one(
     }))
 }
 
+/// A row as the JSON object a JavaScript trigger function sees: a column
+/// a member, its value a boolean, a number (one a double holds exactly; a
+/// longer one stays a string), a document, or the value's text.
+fn javascript_row(row: &Values, fields: &[crate::core::row::schema::SchemaField]) -> String {
+    use crate::core::db_type::DbType;
+    use serde_json::Value as J;
+    let mut object = serde_json::Map::with_capacity(row.len());
+    for (name, value) in row {
+        let Some(text) = value else {
+            object.insert(name.clone(), J::Null);
+            continue;
+        };
+        let string = || J::String(text.clone());
+        let json = match field(fields, name).map(|f| (&f.db_type, f.json_text)) {
+            Some((DbType::BOOL, _)) => J::Bool(matches!(text.as_str(), "t" | "true")),
+            Some((DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U8 | DbType::U16 | DbType::U32, _)) => {
+                match text.parse::<i64>() {
+                    Ok(v) if v.unsigned_abs() < 1 << 53 => J::from(v),
+                    _ => string(),
+                }
+            }
+            Some((DbType::F32 | DbType::F64, _)) => {
+                text.parse::<f64>().ok().and_then(serde_json::Number::from_f64).map_or_else(string, J::Number)
+            }
+            Some((DbType::DECIMAL, _)) if text.bytes().filter(u8::is_ascii_digit).count() <= 15 => {
+                text.parse::<f64>().ok().and_then(serde_json::Number::from_f64).map_or_else(string, J::Number)
+            }
+            Some((DbType::JSONB, _)) | Some((DbType::STRING, true)) => serde_json::from_str(text).unwrap_or_else(|_| string()),
+            _ => string(),
+        };
+        object.insert(name.clone(), json);
+    }
+    J::Object(object).to_string()
+}
+
+/// Runs a `LANGUAGE javascript` trigger function over the row, as
+/// [`fire_one`] runs a PL/pgSQL one. What it returns is the row: a member
+/// for a column gives the column's value, a column it does not name keeps
+/// the one it had. `null` skips the row of a `BEFORE … FOR EACH ROW` trigger.
+fn fire_javascript(
+    trigger: &TriggerDef,
+    function: &str,
+    body: &str,
+    event: Event,
+    fields: &[crate::core::row::schema::SchemaField],
+    new: Option<Values>,
+    old: Option<Values>,
+) -> Result<Option<Values>, Failure> {
+    let call = crate::core::js::TriggerCall {
+        function,
+        body,
+        new: new.as_ref().map(|row| javascript_row(row, fields)),
+        old: old.as_ref().map(|row| javascript_row(row, fields)),
+        op: event.word(),
+        name: &trigger.name,
+        table: &trigger.table,
+        when: if trigger.timing == Timing::Before { "BEFORE" } else { "AFTER" },
+        level: if trigger.row_level { "ROW" } else { "STATEMENT" },
+        args: &trigger.args,
+    };
+    let returned = crate::core::js::call_trigger(&call).map_err(|message| ("38000".to_string(), message))?;
+    let base = new.or(old);
+    if !(trigger.timing == Timing::Before && trigger.row_level) {
+        return Ok(base);
+    }
+    let Some(text) = returned else {
+        return Ok(None);
+    };
+    let Some(mut row) = base else {
+        return Ok(None);
+    };
+    let serde_json::Value::Object(object) = serde_json::from_str::<serde_json::Value>(&text).map_err(|e| failure(e.to_string()))? else {
+        return Err((
+            "39P01".to_string(),
+            format!("javascript trigger function {function}() must return a row (an object) or null"),
+        ));
+    };
+    for (name, value) in &mut row {
+        let Some(member) = object.get(name.as_str()) else {
+            continue;
+        };
+        *value = match member {
+            serde_json::Value::Null => None,
+            serde_json::Value::String(s) => Some(s.clone()),
+            serde_json::Value::Bool(b) => Some(if *b { "t" } else { "f" }.to_string()),
+            other => Some(other.to_string()),
+        };
+    }
+    Ok(Some(row))
+}
+
 /// Whether `trigger` fires for this row: its `UPDATE OF` columns and its
 /// `WHEN`.
 async fn applies(
@@ -1063,7 +1341,7 @@ async fn applies(
     if trigger.when.is_empty() {
         return Ok(Ok(true));
     }
-    let ctx = Context { trigger, event, row_level: trigger.row_level, timing: trigger.timing, fields };
+    let ctx = Context { trigger, event, row_level: trigger.row_level, timing: trigger.timing, fields, function: false };
     let text = match substitute(&trigger.when, &ctx, new, old, &[]) {
         Ok(text) => text,
         Err(e) => return Ok(Err(e)),
@@ -1092,8 +1370,13 @@ async fn triggers_for(
             .into_iter()
             .find(|r| r.arg_types.is_empty() && r.return_type == "trigger")
             .ok_or_else(|| ("42883".to_string(), format!("function {}() does not exist", trigger.function)))?;
+        if routine.language == crate::core::js::LANGUAGE {
+            let body = vec![PlStmt::JavaScript { function: routine.name, body: routine.body }];
+            out.push((trigger, PlBlock { declarations: Vec::new(), body }));
+            continue;
+        }
         if routine.language != "plpgsql" {
-            return Err(("0A000".into(), format!("trigger function {}() must be LANGUAGE plpgsql", routine.name)));
+            return Err(("0A000".into(), format!("trigger function {}() must be LANGUAGE plpgsql or javascript", routine.name)));
         }
         let block = triggers::parse_plpgsql(&routine.body).map_err(|(c, m)| (c.to_string(), m))?;
         out.push((trigger, block));
@@ -1739,10 +2022,13 @@ where
             }
             // Read now, so a body this cannot run is refused here rather than
             // at the first write.
-            if routine.language != "plpgsql" {
-                return fail_statement(state, stream, "0A000", "a trigger function must be LANGUAGE plpgsql").await;
-            }
-            if let Err((code, message)) = triggers::parse_plpgsql(&routine.body) {
+            if routine.language == crate::core::js::LANGUAGE {
+                if let Some((code, message)) = crate::core::js::refusal() {
+                    return fail_statement(state, stream, code, &message).await;
+                }
+            } else if routine.language != "plpgsql" {
+                return fail_statement(state, stream, "0A000", "a trigger function must be LANGUAGE plpgsql or javascript").await;
+            } else if let Err((code, message)) = triggers::parse_plpgsql(&routine.body) {
                 return fail_statement(state, stream, code, &format!("trigger function {}(): {message}", routine.name)).await;
             }
             let existing = triggers::load(database, Some(&trigger.table), tx).await.unwrap_or_default();

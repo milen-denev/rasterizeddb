@@ -92,7 +92,28 @@ where
         info!("Termination signal received, draining before exit");
         on_signal();
 
-        termination_signal().await;
+        // A drain that does not end is reported while it waits, naming the
+        // statements it waits on: a service manager kills the process at its
+        // stop timeout (60 s in the cloud units), and a statement that held
+        // everything up was otherwise gone without a word.
+        let report = async {
+            let mut waited = 0u64;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+                waited += 15;
+                let running = crate::core::cancel::running_lines();
+                if running.is_empty() {
+                    warn!("Shutdown still draining after {waited} s; no statement is running");
+                }
+                for line in running {
+                    warn!("Shutdown still draining after {waited} s, waiting on: {line}");
+                }
+            }
+        };
+        tokio::select! {
+            _ = termination_signal() => {}
+            _ = report => {}
+        }
         warn!("Second termination signal received, exiting immediately");
         std::process::exit(130);
     });

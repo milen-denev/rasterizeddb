@@ -423,7 +423,9 @@ fn the_test_accessor_is_never_called_by_the_engine() {
 /// catalogue tables are only ever registered under their own names), and
 /// `relation_for`'s exact-spelling fast path (`slot_exactly`,
 /// `is_partitioned_exactly`), which falls back to the resolving lookups
-/// whenever it misses.
+/// whenever it misses, and the express lane's handle of a partitioned
+/// table (`partitioned_exactly`), made for the name a learned statement
+/// already resolved.
 #[test]
 fn every_lookup_by_name_goes_through_resolve() {
     const KEY_WALKS: &[&str] = &[
@@ -432,6 +434,7 @@ fn every_lookup_by_name_goes_through_resolve() {
         "note_catalogue_change",
         "slot_exactly",
         "is_partitioned_exactly",
+        "partitioned_exactly",
     ];
     fn looks_up(tokens: TokenStream) -> bool {
         let flat: Vec<TokenTree> = tokens.into_iter().collect();

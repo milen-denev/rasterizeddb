@@ -924,7 +924,8 @@ pub fn parse_column_type(tokens: &[&str]) -> Result<(DbType, usize), String> {
         "NUMERIC" | "DECIMAL" | "MONEY" => DbType::DECIMAL,
         "BOOL" | "BOOLEAN" => DbType::BOOL,
         "UUID" => DbType::UUID,
-        "INET" | "CIDR" => DbType::INET,
+        "INET" => DbType::INET,
+        "CIDR" => DbType::CIDR,
         // `DATE`, `TIME` and `TIMETZ` were all `DATETIME`, so each advertised
         // `timestamptz` on the wire and a client asking to decode a date or a
         // time of day refused the column. They are their own types now, stored
@@ -950,6 +951,7 @@ pub fn parse_column_type(tokens: &[&str]) -> Result<(DbType, usize), String> {
         "VECTOR" => DbType::VECTOR,
         "HALFVEC" => DbType::HALFVEC,
         "SPARSEVEC" => DbType::SPARSEVEC,
+        "TSVECTOR" => DbType::TSVECTOR,
         "POLYGON" => DbType::POLYGON,
         "CIRCLE" => DbType::CIRCLE,
         "INT4RANGE" => DbType::INT4RANGE,

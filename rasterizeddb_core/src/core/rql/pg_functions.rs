@@ -132,6 +132,10 @@ pub enum PgFunc {
     MakeDate,
     MakeTimestamp,
     ToTimestamp,
+    /// `host(inet)`: the address as text, without its netmask.
+    Host,
+    /// `abbrev(inet)`: the address as it is displayed.
+    Abbrev,
     ToDate,
     ToChar,
     Age,
@@ -250,6 +254,8 @@ pub enum PgFunc {
     Acos,
     Atan,
     Atan2,
+    /// `point(x, y)`: the point at those coordinates, as `'(x,y)'::point`.
+    Point,
     Sinh,
     Cosh,
     Tanh,
@@ -299,12 +305,30 @@ pub enum PgFunc {
     /// to a domain with constraints (`domains::checked_cast`): the value,
     /// or the error of the first constraint it violates.
     DomainValue,
+    /// `__rdb_js(shape, source, …)`: a call of a `LANGUAGE javascript`
+    /// function (`core::js`), as `functions::inline_calls` writes it.
+    JsCall,
     /// `pg_sleep(seconds)`, `pg_sleep_for(interval)`, `pg_sleep_until(timestamptz)`:
     /// a wait, made by the async caller of a `SELECT` with no `FROM`
     /// (`no_from::NoFrom::wait`) before it evaluates the row. Evaluated
     /// anywhere else it is refused ([`call`]): a synchronous evaluator could
     /// only wait by blocking its runtime worker.
     PgSleep,
+    /// `pg_wal_lsn_diff(a, b)`: bytes from `b` to `a`, two `X/Y` positions.
+    PgWalLsnDiff,
+    /// `pg_tablespace_location(oid)`: the empty string, as PostgreSQL
+    /// answers for `pg_default` and `pg_global`, the only tablespaces here.
+    PgTablespaceLocation,
+    /// `pg_postmaster_start_time()`: when this server process started.
+    PgPostmasterStartTime,
+    /// `pg_table_size(rel)` and `pg_relation_size(rel)`: the relation's files.
+    PgTableSize,
+    /// `pg_indexes_size(rel)`: zero. An index here lives in memory or in the
+    /// shared index store, not in files of its table's, and
+    /// `pg_table_size` already counts every file the table owns.
+    PgIndexesSize,
+    /// `pg_database_size(db)`: the current database's relations' files.
+    PgDatabaseSize,
     PgSleepFor,
     PgSleepUntil,
 }
@@ -343,10 +367,11 @@ pub const NAMES: &[&str] = &[
     "VECTOR_NORM", "L2_NORM", "VECTOR_KNN_CANDIDATE",
     "__RDB_SEARCH_TERMS", "__RDB_SEARCH_TERMS_SIMPLE", "__RDB_SEARCH_VECTOR", "__RDB_SEARCH_VECTOR_LATER", "__RDB_SEARCH_STORE",
     "__RDB_SEARCH_MATCH", "__RDB_SEARCH_SCORE", "__RDB_SEARCH_HIGHLIGHT", "__RDB_SEARCH_SNIPPET",
+    "__RDB_JS",
     "LEFT", "RIGHT", "SUBSTR", "SUBSTRING", "STRPOS", "POSITION", "REVERSE", "REPEAT", "CONCAT", "CONCAT_WS",
     "SPLIT_PART", "SUBSTRING_INDEX", "TRANSLATE", "ASCII", "CHR", "STARTS_WITH", "INITCAP", "MD5", "TO_HEX", "RDB_ROUTE_BLOCK", "RDB_ROUTE_POINT", "RDB_SHARD_OF", "QUOTE_LITERAL",
     "FORMAT", "REGEXP_REPLACE", "CEIL", "CEILING", "FLOOR", "SIGN", "POWER", "POW", "SQRT", "CBRT", "EXP", "LN",
-    "LOG", "LOG10", "PI", "DEGREES", "RADIANS", "RANDOM", "DIV", "GCD", "LCM", "WIDTH_BUCKET", "FACTORIAL", "JUSTIFY_HOURS", "JUSTIFY_DAYS", "JUSTIFY_INTERVAL", "MAKE_DATE", "MAKE_TIMESTAMP",
+    "LOG", "LOG10", "PI", "DEGREES", "RADIANS", "RANDOM", "DIV", "GCD", "LCM", "WIDTH_BUCKET", "FACTORIAL", "JUSTIFY_HOURS", "JUSTIFY_DAYS", "JUSTIFY_INTERVAL", "MAKE_DATE", "MAKE_TIMESTAMP", "HOST", "ABBREV",
     "TO_TIMESTAMP", "TO_DATE", "TO_CHAR", "AGE", "ENCODE", "DECODE", "JSON_BUILD_OBJECT", "JSONB_BUILD_OBJECT",
     "JSON_BUILD_ARRAY", "JSONB_BUILD_ARRAY", "TO_JSON", "TO_JSONB", "JSONB_ARRAY_LENGTH", "JSON_ARRAY_LENGTH",
     "NUM_NONNULLS", "NUM_NULLS", "STRING_TO_ARRAY", "ARRAY_TO_STRING", "CARDINALITY", "TRIM", "PG_TYPEOF", "PG_INPUT_IS_VALID", "__RDB_T7_DIGIT", "RDB_MYSQL_NUMBER", "RDB_REGCLASS", "RDB_REGTYPE", "__RDB_T7_TEXT", "__RDB_T7_FLOOR",
@@ -356,13 +381,15 @@ pub const NAMES: &[&str] = &[
     "PG_ENCODING_TO_CHAR", "OBJ_DESCRIPTION", "COL_DESCRIPTION", "SHOBJ_DESCRIPTION", "PG_RELATION_IS_PUBLISHABLE",
     "PG_COLUMN_IS_UPDATABLE", "__REGCLASS_NAME", "__REGTYPE_NAME", "PG_GET_STATISTICSOBJDEF_COLUMNS", "PG_GET_TRIGGERDEF",
     "PG_GET_RULEDEF", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512", "CONVERT_TO", "CONVERT_FROM",
-    "SIN", "COS", "TAN", "COT", "ASIN", "ACOS", "ATAN", "ATAN2", "SINH", "COSH", "TANH", "ASINH", "ACOSH", "ATANH",
+    "SIN", "COS", "TAN", "COT", "ASIN", "ACOS", "ATAN", "ATAN2", "POINT", "SINH", "COSH", "TANH", "ASINH", "ACOSH", "ATANH",
     "ISFINITE", "GET_BYTE", "REGEXP_COUNT", "REGEXP_SUBSTR", "REGEXP_SPLIT_TO_ARRAY", "ARRAY_POSITION",
     "ARRAY_REMOVE", "ARRAY_REPLACE", "ARRAY_UPPER", "ARRAY_LOWER", "ARRAY_DIMS", "TRIM_ARRAY", "ARRAY_FILL",
     "SCALE", "MIN_SCALE", "TRIM_SCALE", "OVERLAY", "JSONB_PRETTY", "JSONB_INSERT",
     "ISEMPTY", "LOWER_INC", "UPPER_INC", "LOWER_INF", "UPPER_INF", "RANGE_MERGE", "INT4RANGE", "INT8RANGE",
     "NUMRANGE", "DATERANGE", "TSRANGE", "TSTZRANGE", "__RDB_DOMAIN_VALUE",
     "PG_SLEEP", "PG_SLEEP_FOR", "PG_SLEEP_UNTIL",
+    "PG_WAL_LSN_DIFF", "PG_TABLESPACE_LOCATION", "PG_POSTMASTER_START_TIME",
+    "PG_TABLE_SIZE", "PG_RELATION_SIZE", "PG_INDEXES_SIZE", "PG_DATABASE_SIZE",
 ];
 
 /// `a ~ b`, `a ~* b`, `a !~ b`, `a !~* b` (one, at the top level) as the
@@ -460,6 +487,7 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "ACOS" => (Acos, &[1]),
         "ATAN" => (Atan, &[1]),
         "ATAN2" => (Atan2, &[2]),
+        "POINT" => (Point, &[2]),
         "SINH" => (Sinh, &[1]),
         "COSH" => (Cosh, &[1]),
         "TANH" => (Tanh, &[1]),
@@ -504,6 +532,8 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "MAKE_DATE" => (MakeDate, &[3]),
         "MAKE_TIMESTAMP" => (MakeTimestamp, &[6]),
         "TO_TIMESTAMP" => (ToTimestamp, &[1, 2]),
+        "HOST" => (Host, &[1]),
+        "ABBREV" => (Abbrev, &[1]),
         "TO_DATE" => (ToDate, &[2]),
         "TO_CHAR" => (ToChar, &[2]),
         "AGE" => (Age, &[1, 2]),
@@ -588,7 +618,15 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "TSRANGE" => (TsRange, &[2, 3]),
         "TSTZRANGE" => (TstzRange, &[2, 3]),
         "__RDB_DOMAIN_VALUE" => (DomainValue, &[]),
+        "__RDB_JS" => (JsCall, &[]),
         "PG_SLEEP" => (PgSleep, &[1]),
+        "PG_WAL_LSN_DIFF" => (PgWalLsnDiff, &[2]),
+        "PG_TABLESPACE_LOCATION" => (PgTablespaceLocation, &[1]),
+        "PG_POSTMASTER_START_TIME" => (PgPostmasterStartTime, &[0]),
+        "PG_TABLE_SIZE" => (PgTableSize, &[1]),
+        "PG_RELATION_SIZE" => (PgTableSize, &[1, 2]),
+        "PG_INDEXES_SIZE" => (PgIndexesSize, &[1]),
+        "PG_DATABASE_SIZE" => (PgDatabaseSize, &[1]),
         "PG_SLEEP_FOR" => (PgSleepFor, &[1]),
         "PG_SLEEP_UNTIL" => (PgSleepUntil, &[1]),
         _ => return None,
@@ -599,6 +637,7 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         JsonBuildObject | JsonBuildObjectText => n % 2 == 0,
         JsonBuildArray | JsonBuildArrayText => true,
         DomainValue => n >= 3 && (n - 3) % 2 == 0,
+        JsCall => n >= 2,
         SearchMatch | SearchScore => n >= 4,
         _ => counts.contains(&n),
     };
@@ -690,6 +729,7 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
         }
         Power | Cbrt | Exp | Ln | Log | Log10 | Pi | Degrees | Radians | Random => DbType::F64,
         Sin | Cos | Tan | Cot | Asin | Acos | Atan | Atan2 | Sinh | Cosh | Tanh | Asinh | Acosh | Atanh => DbType::F64,
+        Point => DbType::POINT,
         IsFinite => DbType::BOOL,
         GetByte | RegexpCount | ArrayPosition | ArrayUpper | ArrayLower => DbType::I32,
         RegexpSplitToArray | ArrayRemove | ArrayReplace | TrimArray | ArrayFill => DbType::ARRAY,
@@ -700,7 +740,7 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
         | PgGetFunctionArguments | PgGetExpr | PgEncodingToChar | Description | RegclassName | RegtypeName => DbType::STRING,
         RelationIsPublishable | ColumnIsUpdatable => DbType::BOOL,
         Sha1 | Sha224 | Sha256 | Sha384 | Sha512 | ConvertTo => DbType::BYTEA,
-        ConvertFrom => DbType::STRING,
+        ConvertFrom | Host | Abbrev => DbType::STRING,
         Div => DbType::DECIMAL,
         Gcd | Lcm => match first() {
             DbType::I64 => DbType::I64,
@@ -709,6 +749,10 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
         },
         MakeDate | ToDate => DbType::DATE,
         MakeTimestamp | ToTimestamp | TimezoneToLocal | TimezoneToUtc => DbType::DATETIME,
+        PgWalLsnDiff => DbType::DECIMAL,
+        PgTablespaceLocation => DbType::STRING,
+        PgPostmasterStartTime => DbType::DATETIME,
+        PgTableSize | PgIndexesSize | PgDatabaseSize => DbType::I64,
         Age | JustifyHours | JustifyDays | JustifyInterval => DbType::INTERVAL,
         Decode => DbType::BYTEA,
         JsonBuildObject | JsonBuildArray | ToJson | JsonbSet | JsonbStripNulls | JsonbInsert => DbType::JSONB,
@@ -723,6 +767,17 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
         RangeLower | RangeUpper => range_bound_type(&first()),
         RangeIsEmpty | RangeLowerInc | RangeUpperInc | RangeLowerInf | RangeUpperInf => DbType::BOOL,
         RangeMerge | DomainValue => first(),
+        // The shape's first letter: how the result is read (`js::shape`).
+        JsCall => match args.first() {
+            Some(Expr::Literal { bytes, .. }) => match bytes.first() {
+                Some(b'b') => DbType::BOOL,
+                Some(b'i') => DbType::I32,
+                Some(b'l') => DbType::I64,
+                Some(b'd') => DbType::F64,
+                _ => DbType::STRING,
+            },
+            _ => DbType::STRING,
+        },
         Int4Range | Int8Range | NumRange | DateRange | TsRange | TstzRange => constructed_range(func).expect("a constructor"),
         _ => DbType::STRING,
     }
@@ -997,7 +1052,7 @@ fn integer_width(t: &DbType) -> u8 {
 fn bitwise_type(func: PgFunc, args: &[Expr]) -> DbType {
     let types: Vec<DbType> = args.iter().map(crate::core::rql::expr::static_type).collect();
     // `<<` / `>>` between networks: containment; between ranges, position.
-    if types.iter().any(|t| *t == DbType::INET || is_range(t)) {
+    if types.iter().any(|t| matches!(t, DbType::INET | DbType::CIDR) || is_range(t)) {
         return DbType::BOOL;
     }
     if types.iter().any(|t| matches!(t, DbType::BIT | DbType::VARBIT)) {
@@ -1261,7 +1316,7 @@ fn bitwise(func: PgFunc, args: &[Value]) -> Result<Value, String> {
     // `<<` / `>>` between networks are containment, the operators PostgreSQL
     // spells the same (a `WHERE` reads them as such between a column and a
     // value; a group reaches them here).
-    if let (Value::Data { bytes: l, db_type: DbType::INET }, Value::Data { bytes: r, db_type: DbType::INET }) = (a, b)
+    if let (Value::Data { bytes: l, db_type: DbType::INET | DbType::CIDR }, Value::Data { bytes: r, db_type: DbType::INET | DbType::CIDR }) = (a, b)
         && matches!(func, ShiftLeft | ShiftRight)
     {
         let op = if func == ShiftLeft {
@@ -1568,8 +1623,20 @@ fn float_value(v: f64) -> Value {
     data(v.to_le_bytes().to_vec(), DbType::F64)
 }
 
+/// The characters `from..to` of `text` (clamped to its length), as a slice.
+fn char_span(text: &str, from: usize, to: usize) -> &str {
+    let at = |n: usize| text.char_indices().nth(n).map_or(text.len(), |(i, _)| i);
+    if from >= to {
+        return "";
+    }
+    let start = at(from);
+    let rest = &text[start..];
+    let end = rest.char_indices().nth(to - from).map_or(rest.len(), |(i, _)| i);
+    &rest[..end]
+}
+
 /// A value as the text PostgreSQL prints it.
-fn text_of(v: &Value) -> String {
+pub(crate) fn text_of(v: &Value) -> String {
     match v {
         // `boolout`: what `concat` and `format` show (JSON writes `true`).
         Value::Data { bytes, db_type: DbType::BOOL } => {
@@ -1692,6 +1759,21 @@ fn numeric_of(v: &Value) -> Result<PgNum, String> {
     }
 }
 
+/// A `pg_lsn`'s text, `X/Y` with each half in hex, as the 64-bit position
+/// it names.
+fn parse_lsn(text: &str) -> Option<u64> {
+    let (hi, lo) = text.trim().split_once('/')?;
+    let half = |h: &str| (!h.is_empty() && h.len() <= 8).then(|| u32::from_str_radix(h, 16).ok()).flatten();
+    Some((u64::from(half(hi)?) << 32) | u64::from(half(lo)?))
+}
+
+/// When this process started, for `pg_postmaster_start_time()`: fixed the
+/// first time anything asks, which the server's `main` does first thing.
+pub fn server_started() -> std::time::SystemTime {
+    static STARTED: std::sync::OnceLock<std::time::SystemTime> = std::sync::OnceLock::new();
+    *STARTED.get_or_init(std::time::SystemTime::now)
+}
+
 fn numeric_value(v: PgNum) -> Value {
     data(v.to_cell(), DbType::DECIMAL)
 }
@@ -1772,6 +1854,8 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         SearchScore => return crate::core::search::eval::score(args),
         SearchHighlight => return crate::core::search::eval::highlight(args),
         SearchSnippet => return crate::core::search::eval::snippet(args),
+        // Not strict: a NULL argument is `null` in the function.
+        JsCall => return crate::core::js::call(args),
         _ => {}
     }
     // An element argument may be NULL (it finds, removes or replaces the
@@ -1809,15 +1893,12 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             return Err(format!("0A000: {name}() is supported only as an item of a SELECT with no FROM"));
         }
         Left | Right => {
-            let chars: Vec<char> = s(0).chars().collect();
+            let text = s(0);
             let n = int_of(&args[1], "the length")?;
-            let len = chars.len() as i64;
+            let len = text.chars().count() as i64;
             let take = if n >= 0 { n.min(len) } else { (len + n).max(0) } as usize;
-            text_value(if func == Left {
-                chars[..take].iter().collect()
-            } else {
-                chars[chars.len() - take..].iter().collect()
-            })
+            let (from, to) = if func == Left { (0, take) } else { (len as usize - take, len as usize) };
+            text_value(char_span(&text, from, to).to_string())
         }
         Substr => {
             let start = int_of(&args[1], "the start")?;
@@ -1840,9 +1921,12 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 let to = (end.max(1) - 1).min(bytes.len() as i64) as usize;
                 return Ok(data(if from >= to { Vec::new() } else { bytes[from..to].to_vec() }, DbType::BYTEA));
             }
-            let chars: Vec<char> = s(0).chars().collect();
-            let to = (end.max(1) - 1).min(chars.len() as i64) as usize;
-            text_value(if from >= to { String::new() } else { chars[from..to].iter().collect() })
+            // Cut by characters without a char per element: `substring(c_phone
+            // from 1 for 2)` on every row of a scan collected the whole phone
+            // into a Vec<char> (TPC-H Q22).
+            let text = s(0);
+            let to = (end.max(1) - 1).max(0) as usize;
+            text_value(if from >= to { String::new() } else { char_span(&text, from, to).to_string() })
         }
         Strpos => {
             let (hay, needle) = (s(0), s(1));
@@ -1949,7 +2033,7 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         MysqlNumber => float_value(mysql_leading_number(&s(0))),
         // `('"' || schema || '"."' || name || '"')::regclass`: the oid the
         // catalogue gives that relation (TypeORM).
-        RdbRegclass => int_value(crate::core::rql::catalog_model::oid_of(&reg_name(&s(0)))),
+        RdbRegclass => int_value(crate::core::rql::catalog_model::regclass_oid(&reg_name(&s(0)))),
         // `…::regtype` of a computed type name: as `format_type` prints it.
         RdbRegtype => text_value(regtype_display(&reg_name(&s(0)))),
         TickFloor => {
@@ -1977,6 +2061,47 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 }
             }
             text_value(out)
+        }
+        PgWalLsnDiff => {
+            let at = |v: &Value| {
+                let text = text_of(v);
+                parse_lsn(&text).ok_or_else(|| format!("invalid input syntax for type pg_lsn: \"{text}\""))
+            };
+            let diff = i128::from(at(&args[0])?) - i128::from(at(&args[1])?);
+            numeric_value(pgn::parse_text(&diff.to_string()).ok_or("numeric out of range")?)
+        }
+        PgTablespaceLocation => text_value(String::new()),
+        PgTableSize | PgIndexesSize | PgDatabaseSize => {
+            // An oid, or a name (`'t'::regclass` left as text, `'db'`).
+            let (oid, name) = match &args[0] {
+                Value::Data { db_type: DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U32 | DbType::U64, .. } => {
+                    (Some(int_of(&args[0], "the oid")?), None)
+                }
+                other => {
+                    let text = text_of(other);
+                    match text.trim().parse::<i64>() {
+                        Ok(oid) => (Some(oid), None),
+                        Err(_) => (None, Some(text.trim().trim_matches('"').to_string())),
+                    }
+                }
+            };
+            let bytes = match func {
+                PgDatabaseSize => crate::core::rql::catalog_model::database_bytes(oid, name.as_deref())?,
+                // `pg_table_size`: the table without its indexes, as
+                // PostgreSQL's; `pg_total_relation_size` is both.
+                PgTableSize => crate::core::rql::catalog_model::relation_sizes(oid, name.as_deref()).map(|(all, ix)| all - ix),
+                _ => crate::core::rql::catalog_model::relation_sizes(oid, name.as_deref()).map(|(_, ix)| ix),
+            };
+            match bytes {
+                Some(b) => data(b.to_le_bytes().to_vec(), DbType::I64),
+                None => Value::Null,
+            }
+        }
+        PgPostmasterStartTime => {
+            let micros = server_started()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_micros() as i64);
+            data(micros.to_le_bytes().to_vec(), DbType::DATETIME)
         }
         Md5 => {
             use md5::Digest;
@@ -2038,6 +2163,7 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             })
         }
         Atan2 => float_value(float_of(&args[0])?.atan2(float_of(&args[1])?)),
+        Point => data(crate::core::pg_types::encode_point(float_of(&args[0])?, float_of(&args[1])?), DbType::POINT),
         // Finite unless it is `infinity` or `-infinity`, as a date, a
         // timestamp or an interval can be.
         IsFinite => {
@@ -2307,6 +2433,28 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             let days = days_of(y, mo, d)?;
             let us = days * 86_400_000_000 + (h * 3600 + mi * 60) * 1_000_000 + (sec * 1e6).round() as i64;
             data(us.to_le_bytes().to_vec(), DbType::DATETIME)
+        }
+        Host | Abbrev => {
+            if matches!(args[0], Value::Null) {
+                return Ok(Value::Null);
+            }
+            // A stored address is its bytes; one written as text is read first.
+            let shown = match &args[0] {
+                // A `cidr` network abbreviates as one (`10.1/16`).
+                Value::Data { bytes, db_type: t @ (DbType::INET | DbType::CIDR) } if func == Abbrev => {
+                    crate::core::value_codec::abbrev_inet(bytes, *t == DbType::CIDR)
+                        .ok_or_else(|| "invalid inet value".to_string())?
+                }
+                Value::Data { bytes, db_type: DbType::INET | DbType::CIDR } => crate::core::value_codec::format_inet(bytes)
+                    .ok_or_else(|| "invalid inet value".to_string())?,
+                _ => {
+                    let written = s(0);
+                    crate::core::value_codec::parse_inet(written.trim())
+                        .and_then(|raw| crate::core::value_codec::format_inet(&raw))
+                        .ok_or_else(|| format!("invalid input syntax for type inet: \"{}\"", written))?
+                }
+            };
+            text_value(if func == Host { shown.split('/').next().unwrap_or_default().to_string() } else { shown })
         }
         ToTimestamp if args.len() == 1 => {
             let secs = float_of(&args[0])?;
@@ -2915,7 +3063,7 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             unreachable!("range functions are answered by range_call")
         }
         SearchTerms | SearchTermsSimple | SearchVector | SearchVectorLater | SearchStore | SearchMatch | SearchScore
-        | SearchHighlight | SearchSnippet => unreachable!("search functions are answered first"),
+        | SearchHighlight | SearchSnippet | JsCall => unreachable!("search functions and a JavaScript call are answered first"),
     })
 }
 
@@ -2950,14 +3098,37 @@ fn quote_literal(text: &str) -> String {
 }
 
 /// `format(fmt, …)`: `%s` (NULL as nothing), `%I` (an identifier, quoted
-/// as needed), `%L` (a literal, NULL as `NULL`), `%%`, and `%n$` to take
-/// the n-th argument.
+/// as needed), `%L` (a literal, NULL as `NULL`) and `%%`, each as
+/// PostgreSQL's `text_format` reads it: `%[position$][flags][width]type`.
+/// `position` is `n$`; the only flag is `-` (left-justify); the width is
+/// digits (`%04s` is a width of 4: `0` is no flag there, so the pad is
+/// spaces), `*` (the next argument) or `*n$` (the n-th), and a negative
+/// width taken from an argument left-justifies.
 fn format_text(args: &[Value]) -> Result<String, String> {
     if args[0].is_null() {
         return Ok(String::new());
     }
     let fmt: Vec<char> = text_of(&args[0]).chars().collect();
+    let unterminated = || "unterminated format() type specifier".to_string();
+    // Digits at `fmt[*i..]`, if any, as PostgreSQL's
+    // `text_format_parse_digits`: leading zeros are allowed.
+    let digits = |i: &mut usize| -> Result<Option<usize>, String> {
+        let start = *i;
+        let mut n: usize = 0;
+        while let Some(d) = fmt.get(*i).and_then(|c| c.to_digit(10)) {
+            n = n
+                .checked_mul(10)
+                .and_then(|n| n.checked_add(d as usize))
+                .filter(|&n| n <= i32::MAX as usize)
+                .ok_or("number is out of range")?;
+            *i += 1;
+        }
+        Ok((*i > start).then_some(n))
+    };
+    let zero_position = || "format specifies argument 0, but arguments are numbered from 1".to_string();
     let mut out = String::new();
+    // The argument the next unnumbered specifier takes (`args[0]` is the
+    // format itself).
     let mut next = 1usize;
     let mut i = 0;
     while i < fmt.len() {
@@ -2967,34 +3138,83 @@ fn format_text(args: &[Value]) -> Result<String, String> {
             continue;
         }
         i += 1;
-        let Some(&c) = fmt.get(i) else {
-            return Err("unterminated format() type specifier".to_string());
-        };
-        if c == '%' {
+        if *fmt.get(i).ok_or_else(unterminated)? == '%' {
             out.push('%');
             i += 1;
             continue;
         }
         let mut position = None;
-        let start = i;
-        while i < fmt.len() && fmt[i].is_ascii_digit() {
-            i += 1;
+        let mut left = false;
+        let mut width: usize = 0;
+        // `Some(None)`: `*`, the next argument; `Some(Some(n))`: `*n$`.
+        let mut width_arg: Option<Option<usize>> = None;
+        let first = digits(&mut i)?;
+        let plain_width = match first {
+            Some(n) if fmt.get(i) == Some(&'$') => {
+                if n == 0 {
+                    return Err(zero_position());
+                }
+                position = Some(n);
+                i += 1;
+                false
+            }
+            // Digits with no `$`: a width straight before the type.
+            Some(n) => {
+                width = n;
+                true
+            }
+            None => false,
+        };
+        if !plain_width {
+            while fmt.get(i) == Some(&'-') {
+                left = true;
+                i += 1;
+            }
+            if fmt.get(i) == Some(&'*') {
+                i += 1;
+                match digits(&mut i)? {
+                    Some(_) if fmt.get(i) != Some(&'$') => {
+                        return Err("width argument position must be ended by \"$\"".to_string());
+                    }
+                    Some(0) => return Err(zero_position()),
+                    Some(n) => {
+                        i += 1;
+                        width_arg = Some(Some(n));
+                    }
+                    None => width_arg = Some(None),
+                }
+            } else if let Some(n) = digits(&mut i)? {
+                width = n;
+            }
         }
-        if i > start && fmt.get(i) == Some(&'$') {
-            position = Some(fmt[start..i].iter().collect::<String>().parse::<usize>().map_err(|e| e.to_string())?);
-            i += 1;
-        } else {
-            i = start;
+        let kind = *fmt.get(i).ok_or_else(unterminated)?;
+        if !matches!(kind, 's' | 'I' | 'L') {
+            return Err(format!("unrecognized format() type specifier \"{kind}\""));
         }
-        let kind = *fmt.get(i).ok_or("unterminated format() type specifier")?;
         i += 1;
+        if let Some(at) = width_arg {
+            let at = at.unwrap_or(next);
+            let arg = args.get(at).ok_or("too few arguments for format()")?;
+            next = at + 1;
+            // A NULL width is no width.
+            if !arg.is_null() {
+                let w = int_of(arg, "the format() width")?;
+                let w = i32::try_from(w).map_err(|_| "integer out of range".to_string())?;
+                if w < 0 {
+                    left = true;
+                }
+                width = w.checked_abs().ok_or("number is out of range")? as usize;
+            }
+        }
         let at = position.unwrap_or(next);
         next = at + 1;
         let arg = args.get(at).ok_or("too few arguments for format()")?;
-        match kind {
+        let text = match kind {
             's' => {
-                if !arg.is_null() {
-                    out.push_str(&text_of(arg));
+                if arg.is_null() {
+                    String::new()
+                } else {
+                    text_of(arg)
                 }
             }
             'I' => {
@@ -3004,10 +3224,24 @@ fn format_text(args: &[Value]) -> Result<String, String> {
                 let name = text_of(arg);
                 let bare = name.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
                     && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
-                out.push_str(&if bare { name } else { format!("\"{}\"", name.replace('"', "\"\"")) });
+                if bare { name } else { format!("\"{}\"", name.replace('"', "\"\"")) }
             }
-            'L' => out.push_str(&if arg.is_null() { "NULL".to_string() } else { quote_literal(&text_of(arg)) }),
-            other => return Err(format!("unrecognized format() type specifier \"{other}\"")),
+            _ => {
+                if arg.is_null() {
+                    "NULL".to_string()
+                } else {
+                    quote_literal(&text_of(arg))
+                }
+            }
+        };
+        // The pad counts characters, as PostgreSQL's `pg_mbstrlen`.
+        let pad = width.saturating_sub(text.chars().count());
+        if !left {
+            out.extend(std::iter::repeat_n(' ', pad));
+        }
+        out.push_str(&text);
+        if left {
+            out.extend(std::iter::repeat_n(' ', pad));
         }
     }
     Ok(out)
@@ -3185,7 +3419,7 @@ fn array_call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
 }
 
 /// A JSON value's text for `v`, as `to_json` writes it.
-fn json_of(v: &Value) -> Result<String, String> {
+pub(crate) fn json_of(v: &Value) -> Result<String, String> {
     Ok(match v {
         Value::Null => "null".to_string(),
         Value::Data { bytes, db_type } => match db_type {
@@ -3766,6 +4000,18 @@ fn parse_with_template(text: &str, fmt: &str) -> Result<Parsed, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn char_span_cuts_by_characters_and_clamps() {
+        use super::char_span;
+        assert_eq!(char_span("héllo", 0, 2), "hé");
+        assert_eq!(char_span("héllo", 1, 3), "él");
+        assert_eq!(char_span("héllo", 3, 99), "lo");
+        assert_eq!(char_span("héllo", 9, 12), "");
+        assert_eq!(char_span("héllo", 2, 2), "");
+        assert_eq!(char_span("", 0, 2), "");
+        assert_eq!(char_span("日本語", 1, 2), "本");
+    }
+
     use super::*;
 
     fn t(s: &str) -> Value {

@@ -130,6 +130,121 @@ struct PeerConfig {
 }
 
 static PEERS: std::sync::OnceLock<PeerConfig> = std::sync::OnceLock::new();
+
+/// The process is stopping: every request from here on is refused before
+/// effect ([`rshard::STOPPING`]), so a gateway can send it again to the
+/// process that starts next and no statement's outcome is left unknown.
+static STOPPING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Requests being handled now: what [`drain`] waits for.
+static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The listener's graceful stop, and whether it has finished.
+static LISTENER: std::sync::OnceLock<rastcp::server::ShutdownHandle> = std::sync::OnceLock::new();
+static LISTENER_DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Connections open, and those that have been told the shard is stopping
+/// (each counted once): a gateway that was told sends nothing more on its
+/// connection, so that one can be closed with nothing on its way.
+static CONNECTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static TOLD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// When the last request arrived while stopping, in milliseconds since
+/// the stop began ([`drain`] waits for the connections to fall silent).
+static LAST_REFUSED: AtomicU64 = AtomicU64::new(0);
+static STOP_BEGAN: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// One connection's place in [`CONNECTIONS`] and [`TOLD`].
+struct Counted {
+    told: std::sync::atomic::AtomicBool,
+}
+
+impl Counted {
+    fn new() -> Counted {
+        CONNECTIONS.fetch_add(1, Ordering::AcqRel);
+        Counted { told: std::sync::atomic::AtomicBool::new(false) }
+    }
+
+    fn tell(&self) {
+        if !self.told.swap(true, Ordering::AcqRel) {
+            TOLD.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+impl Drop for Counted {
+    fn drop(&mut self) {
+        if self.told.load(Ordering::Acquire) {
+            TOLD.fetch_sub(1, Ordering::AcqRel);
+        }
+        CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct InFlight;
+impl InFlight {
+    fn enter() -> InFlight {
+        IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
+        InFlight
+    }
+}
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        IN_FLIGHT.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// The first step of a stop, at the signal: no new request is taken. Those
+/// running go on.
+pub fn stop_admitting() {
+    let _ = STOP_BEGAN.set(std::time::Instant::now());
+    STOPPING.store(true, Ordering::Release);
+}
+
+/// Whether [`stop_admitting`] ran.
+pub fn is_stopping() -> bool {
+    STOPPING.load(Ordering::Acquire)
+}
+
+/// The rest of a stop, before the databases are sealed: waits (at most
+/// `limit`) for the requests that were running to answer, then closes the
+/// gateways' connections, each after its last reply was written. Returns
+/// how many requests were still running at the limit: their gateways see
+/// the connection go and report an unknown outcome, as before.
+pub async fn drain(limit: std::time::Duration) -> usize {
+    stop_admitting();
+    let Some(listener) = LISTENER.get() else { return 0 };
+    let deadline = tokio::time::Instant::now() + limit;
+    while IN_FLIGHT.load(Ordering::Acquire) > 0 && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let left = IN_FLIGHT.load(Ordering::Acquire);
+    // A connection is closed safely once its gateway knows: it then sends
+    // nothing more there. One that says nothing meanwhile is given a
+    // moment; a request that crosses its close is the gateway's "outcome
+    // unknown", though nothing of it ran.
+    // And a gateway that was just told may have sent other requests
+    // before it knew: they are refused as they arrive, so the connections
+    // are closed after a silence, not at once.
+    const SILENCE_MS: u64 = 60;
+    let since_stop = || STOP_BEGAN.get().map_or(0, |t| t.elapsed().as_millis() as u64);
+    let told = tokio::time::Instant::now() + std::time::Duration::from_millis(400);
+    loop {
+        let everyone = TOLD.load(Ordering::Acquire) >= CONNECTIONS.load(Ordering::Acquire);
+        let silent = since_stop().saturating_sub(LAST_REFUSED.load(Ordering::Acquire)) >= SILENCE_MS;
+        if (everyone && silent && IN_FLIGHT.load(Ordering::Acquire) == 0) || tokio::time::Instant::now() >= told {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    listener.shutdown();
+    // The connections close once their replies are out: a moment.
+    let closed = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    while !LISTENER_DONE.load(Ordering::Acquire) && tokio::time::Instant::now() < closed {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    if left > 0 {
+        log::warn!("rshard: {left} request(s) were still running after {limit:?}; their gateways see the connection close");
+    }
+    left
+}
 static PEER_CLIENTS: std::sync::Mutex<Option<HashMap<u32, StdArc<PeerLink>>>> = std::sync::Mutex::new(None);
 
 /// A coordinator's link to one peer shard: frames compressed both ways
@@ -166,6 +281,7 @@ pub struct Conn {
     /// The zstd level and threshold this connection's replies are
     /// compressed with, once it asked (`Request::Compression`).
     compress: std::sync::Mutex<Option<(i32, u32)>>,
+    counted: Counted,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -241,7 +357,10 @@ pub async fn serve(catalog: Arc<DatabaseCatalog>, config: RshardConfig) -> std::
         .await
         .map_err(io)?;
     log::info!("rshard listening on {}:{}", config.addr, config.port);
-    server
+    let _ = LISTENER.set(server.shutdown_handle());
+    // The stop's grace is `drain`'s to give: by the time it stops the
+    // listener nothing runs, or its limit has passed.
+    let served = server
         .run_with_session(
             catalog,
             |catalog: &Arc<DatabaseCatalog>, _principal, _info| Conn {
@@ -250,12 +369,23 @@ pub async fn serve(catalog: Arc<DatabaseCatalog>, config: RshardConfig) -> std::
                 sessions: std::sync::Mutex::new(HashMap::new()),
                 natives: std::sync::Mutex::new(HashMap::new()),
                 compress: std::sync::Mutex::new(None),
+                counted: Counted::new(),
             },
             |_catalog, _principal, conn: StdArc<Conn>, data: Vec<u8>| async move {
-                let reply = match unwrap_frame(&data) {
-                    Ok(plain) => handle(&conn, &plain).await.encode(),
-                    Err(e) => refuse(PROTOCOL, true, e).encode(),
+                // Counted before the flag is read: `drain` either sees this
+                // request or this request sees the flag.
+                let running = InFlight::enter();
+                let reply = if is_stopping() {
+                    conn.counted.tell();
+                    LAST_REFUSED.fetch_max(STOP_BEGAN.get().map_or(0, |t| t.elapsed().as_millis() as u64), Ordering::AcqRel);
+                    refuse(rshard::STOPPING, true, "the shard is stopping; send the request again when it is back").encode()
+                } else {
+                    match unwrap_frame(&data) {
+                        Ok(plain) => handle(&conn, &plain).await.encode(),
+                        Err(e) => refuse(PROTOCOL, true, e).encode(),
+                    }
                 };
+                drop(running);
                 match *conn.compress.lock().unwrap() {
                     Some((level, min)) => wrap_frame(reply, level, min),
                     None => reply,
@@ -263,7 +393,9 @@ pub async fn serve(catalog: Arc<DatabaseCatalog>, config: RshardConfig) -> std::
             },
         )
         .await
-        .map_err(io)
+        .map_err(io);
+    LISTENER_DONE.store(true, Ordering::Release);
+    served
 }
 
 fn served() -> Option<StdArc<crate::core::shard::map_state::Served>> {
@@ -353,7 +485,13 @@ async fn handle(conn: &Conn, data: &[u8]) -> Response {
         Request::CloseSession { session } => {
             // A native one ends with its last reference: its open block, if
             // any, rolls back as a dropped direct connection's does.
-            if conn.natives.lock().unwrap().remove(&session).is_some() {
+            let native = conn.natives.lock().unwrap().remove(&session);
+            if let Some(n) = native {
+                // A statement still running in it stops: the gateway gave up
+                // on it (`shard_statement_timeout_secs`) or its client left.
+                if n.connection.stop_running() {
+                    log::warn!("native session {session} closed by its gateway while a statement ran: stopped");
+                }
                 return Response::Closed { session };
             }
             let gone = conn.sessions.lock().unwrap().remove(&session);

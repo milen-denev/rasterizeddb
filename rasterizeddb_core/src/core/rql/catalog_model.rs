@@ -39,6 +39,8 @@ pub const NS_INFORMATION_SCHEMA: i64 = 13178;
 pub const BOOTSTRAP_ROLE: i64 = 10;
 /// `pg_database_owner`, the role standing for whoever owns the database.
 pub const DATABASE_OWNER_ROLE: i64 = 6171;
+/// `pg_class`'s own oid, the `classid` of a relation in `pg_depend`.
+const PG_CLASS_OID: i64 = 1259;
 
 /// A value of a catalogue row.
 #[derive(Debug, Clone)]
@@ -61,7 +63,8 @@ impl V {
     fn literal(&self) -> String {
         match self {
             V::I(n) => n.to_string(),
-            V::T(s) => crate::auth::quote(s),
+            // A name stored with its spaces stood in for, as it was written.
+            V::T(s) => crate::auth::quote(&crate::core::sql_scan::shown_spaces(s)),
             V::B(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
             V::A(items) => format!(
                 "'{{{}}}'",
@@ -462,6 +465,8 @@ pub(crate) struct Rel {
     pub indexes: Vec<Index>,
     pub constraints: Vec<Constraint>,
     pub bytes: i64,
+    /// The part of `bytes` its indexes take.
+    pub index_bytes: i64,
     pub tuples: i64,
     /// A partitioned table's key columns, outermost first, by `attnum`
     /// (`pg_partitioned_table.partattrs`); empty for any other relation.
@@ -597,6 +602,42 @@ fn grants(acl: &[crate::core::rql::privileges::AclRow], rels: &[Rel]) -> Vec<Gra
     out
 }
 
+/// The column privileges: a table-wide SELECT, INSERT, UPDATE or REFERENCES
+/// is one on each of the table's columns, as PostgreSQL lists it, and a
+/// column grant (`GRANT UPDATE (a) ON t`) is one on its column.
+fn column_grants(acl: &[crate::core::rql::privileges::AclRow], rels: &[Rel], grants: &[GrantRow]) -> Vec<(GrantRow, String)> {
+    const COLUMN_WIDE: [&str; 4] = ["SELECT", "INSERT", "UPDATE", "REFERENCES"];
+    let mut out: Vec<(GrantRow, String)> = Vec::new();
+    for g in grants.iter().filter(|g| g.kind == "TABLE" && COLUMN_WIDE.contains(&g.privilege.as_str())) {
+        let Some(rel) = rels.iter().find(|r| r.name == g.object) else { continue };
+        for column in &rel.columns {
+            out.push((g.clone(), column.name.clone()));
+        }
+    }
+    for a in acl {
+        let Some((privilege, column)) = a.privilege.split_once(':') else { continue };
+        if !COLUMN_WIDE.contains(&privilege) {
+            continue;
+        }
+        let Some(rel) = rels.iter().find(|r| r.name == a.relation && r.kind != "S") else { continue };
+        if !rel.columns.iter().any(|c| c.name == column) {
+            continue;
+        }
+        out.push((
+            GrantRow {
+                grantor: a.grantor.clone(),
+                grantee: if a.grantee == "public" { "PUBLIC".to_string() } else { a.grantee.clone() },
+                object: rel.name.clone(),
+                kind: "TABLE",
+                privilege: privilege.to_string(),
+                grantable: a.grantable,
+            },
+            column.to_string(),
+        ));
+    }
+    out
+}
+
 /// Each role's default privileges per kind (`@default:role[:kind]`), as
 /// aclitems, PUBLIC's EXECUTE taken away where a marker says so.
 fn default_acls(acl: &[crate::core::rql::privileges::AclRow], roles: &[RoleRow]) -> Vec<(i64, &'static str, Vec<String>)> {
@@ -692,6 +733,10 @@ pub(crate) struct Model {
     /// Every privilege held on a table, view, sequence or routine, the
     /// owners' own included: the `information_schema` privilege views.
     pub grants: Vec<GrantRow>,
+    /// Each column a role may read or write, with the column's name: every
+    /// column of a table it holds the privilege on, and the columns of a
+    /// column grant (`information_schema.column_privileges`).
+    pub column_grants: Vec<(GrantRow, String)>,
     /// Row-level security policies, as `pg_policy` lists them.
     pub policies: Vec<crate::core::rql::policies::Policy>,
     /// Default privileges, as `pg_default_acl` lists them: (owner oid,
@@ -704,6 +749,12 @@ pub(crate) struct Model {
     pub descriptions: Vec<(i64, i64, i32, String)>,
     /// Publications, as `pg_publication` lists them.
     pub publications: Vec<crate::core::rql::publications::Publication>,
+    /// `public`'s owner (an oid) and `nspacl`
+    /// (`privileges::public_schema_acl`).
+    pub public_schema: (i64, Vec<String>),
+    /// Each sequence a column owns, as `pg_depend` lists it: (sequence oid,
+    /// table oid, column attnum, by an identity column).
+    pub owned_sequences: Vec<(i64, i64, i64, bool)>,
 }
 
 impl Model {
@@ -740,6 +791,49 @@ impl Model {
 /// A publication's oid.
 pub fn publication_oid(name: &str) -> i64 {
     oid_of(&format!("publication:{name}"))
+}
+
+/// The fixed oid of a PostgreSQL system catalogue that a row elsewhere
+/// names as a class (`classid`, `classoid`, `refclassid`).
+pub fn catalogue_relation_oid(name: &str) -> Option<i64> {
+    Some(match name {
+        "pg_class" => 1259,
+        "pg_type" => 1247,
+        "pg_attribute" => 1249,
+        "pg_proc" => 1255,
+        "pg_namespace" => 2615,
+        "pg_constraint" => 2606,
+        "pg_index" => 2610,
+        "pg_database" => 1262,
+        "pg_authid" => 1260,
+        "pg_description" => 2609,
+        "pg_depend" => 2608,
+        "pg_trigger" => 2620,
+        "pg_extension" => 3079,
+        "pg_collation" => 3456,
+        "pg_am" => 2601,
+        "pg_attrdef" => 2604,
+        "pg_rewrite" => 2618,
+        "pg_language" => 2612,
+        "pg_operator" => 2617,
+        "pg_cast" => 2605,
+        "pg_enum" => 3501,
+        "pg_sequence" => 2224,
+        "pg_policy" => 3256,
+        "pg_publication" => 6104,
+        "pg_tablespace" => 1213,
+        "pg_default_acl" => 826,
+        "pg_init_privs" => 3394,
+        "pg_foreign_table" => 3118,
+        "pg_event_trigger" => 3466,
+        _ => return None,
+    })
+}
+
+/// The oid `'name'::regclass` gives: a system catalogue's fixed oid, any
+/// other relation's [`oid_of`].
+pub fn regclass_oid(name: &str) -> i64 {
+    catalogue_relation_oid(name).unwrap_or_else(|| oid_of(name))
 }
 
 pub fn oid_of(name: &str) -> i64 {
@@ -1104,8 +1198,16 @@ fn table_indexes(
             .fields
             .iter()
             .find(|f| !f.is_deleted && f.write_order as u32 == wo)
-            .and_then(|f| columns.iter().find(|c| c.name == f.name))
-            .map(|c| (c.attnum, c.name.clone()))
+            .and_then(|f| match columns.iter().find(|c| c.name == f.name) {
+                Some(c) => Some((c.attnum, c.name.clone())),
+                // An expression of a unique index (`rql::expression_key`):
+                // no attribute of the table, which PostgreSQL's `indkey`
+                // writes as 0, and the expression is what a definition shows.
+                None if crate::core::rql::expression_key::is_column(&f.name) => {
+                    Some((0, crate::core::rql::expression_key::shown(&f.name, &schema.generated)))
+                }
+                None => None,
+            })
     };
     let attnum_of = |column: &str| {
         columns
@@ -1138,7 +1240,7 @@ fn table_indexes(
             .map_or("btree", |d| d.method.name());
         let column_list = resolved
             .iter()
-            .map(|(_, n)| quote_ident(n))
+            .map(|(attnum, n)| if *attnum == 0 { n.clone() } else { quote_ident(n) })
             .collect::<Vec<_>>()
             .join(", ");
         let oid = index_oid(name, &index_name);
@@ -1315,7 +1417,7 @@ pub(crate) async fn build_model(
     gathered: Gathered,
     shared: &(dyn Fn(&TableSchema) -> Vec<(String, bool, Vec<u32>, Option<String>)> + Sync),
     ready_of: &(dyn Fn(&Relation) -> bool + Sync),
-    sizes: &HashMap<String, (i64, i64)>,
+    sizes: &HashMap<String, (i64, i64, i64)>,
 ) -> Model {
     let acl = if database.has_table(crate::core::rql::privileges::ACL_TABLE) {
         crate::core::rql::privileges::load(database, tx)
@@ -1360,7 +1462,7 @@ pub(crate) async fn build_model(
             shared(&schema),
             ready_of(&relation),
         );
-        let (bytes, tuples) = sizes.get(name).copied().unwrap_or((0, 0));
+        let (bytes, tuples, index_bytes) = sizes.get(name).copied().unwrap_or((0, 0, 0));
         // A partitioned table is PostgreSQL's partitioned parent, relkind
         // 'p' with its `pg_partitioned_table` row. Its partitions are not
         // relations a client can name, so nothing lists them as children
@@ -1396,6 +1498,7 @@ pub(crate) async fn build_model(
             indexes,
             constraints,
             bytes,
+            index_bytes,
             tuples,
         });
     }
@@ -1510,6 +1613,7 @@ pub(crate) async fn build_model(
             indexes: Vec::new(),
             constraints: Vec::new(),
             bytes: 0,
+            index_bytes: 0,
             tuples: 0,
         });
     }
@@ -1528,6 +1632,7 @@ pub(crate) async fn build_model(
             indexes: Vec::new(),
             constraints: Vec::new(),
             bytes: 0,
+            index_bytes: 0,
             tuples: 1,
         });
     }
@@ -1550,6 +1655,7 @@ pub(crate) async fn build_model(
     }
     let memberships = memberships(&acl, &roles);
     let grants = grants(&acl, &rels);
+    let column_grants = column_grants(&acl, &rels, &grants);
     let default_acls = default_acls(&acl, &roles);
     // Partial and expression indexes accepted without being built
     // (`declared_indexes`), each with its relation.
@@ -1581,10 +1687,59 @@ pub(crate) async fn build_model(
             predicate: d.predicate.as_ref().map(|p| format!("({p})")),
         });
     }
+    let owned_sequences = {
+        use crate::core::rql::sequence_catalog;
+        let column_of = |table: &str, column: &str| -> Option<(i64, i64, bool)> {
+            let table = table.rsplit('.').next().unwrap_or(table).trim_matches('"');
+            let rel = rels.iter().find(|r| r.name.eq_ignore_ascii_case(table))?;
+            let col = rel.columns.iter().find(|c| c.name.eq_ignore_ascii_case(column))?;
+            Some((rel.oid, col.attnum, !col.identity.is_empty()))
+        };
+        let explicit = Box::pin(sequence_catalog::load(database, None, tx)).await.unwrap_or_default();
+        let mut out: Vec<(i64, i64, i64, bool)> = Vec::new();
+        for def in &explicit {
+            if let Some((table, column)) = def.owned_by.rsplit_once('.')
+                && let Some((rel, attnum, identity)) = column_of(table, column)
+            {
+                out.push((oid_of(&def.name), rel, attnum, identity));
+            }
+        }
+        for (sequence, table, column) in sequence_catalog::implicit_sequences(database) {
+            if explicit.iter().any(|d| d.name == sequence) {
+                continue;
+            }
+            if let Some((rel, attnum, identity)) = column_of(&table, &column) {
+                out.push((oid_of(&sequence), rel, attnum, identity));
+            }
+        }
+        out.sort_unstable();
+        out.dedup();
+        out
+    };
     let comments = Box::pin(crate::core::rql::comments::load(database, tx)).await;
     let descriptions = crate::core::rql::comments::description_rows(database, &comments);
     let publications = Box::pin(crate::core::rql::publications::load(database, tx)).await.unwrap_or_default();
-    Model { database: database.name.clone(), rels, roles, memberships, grants, default_acls, policies, procs, enums, descriptions, publications }
+    let public_schema = {
+        let (owner, items) = crate::core::rql::privileges::public_schema_acl(&acl);
+        let oid = roles.iter().find(|r| r.name == owner).map_or(DATABASE_OWNER_ROLE, |r| r.oid);
+        (oid, items)
+    };
+    Model {
+        database: database.name.clone(),
+        rels,
+        roles,
+        memberships,
+        grants,
+        column_grants,
+        default_acls,
+        policies,
+        procs,
+        enums,
+        descriptions,
+        publications,
+        public_schema,
+        owned_sequences,
+    }
 }
 
 /// PostgreSQL's letter for a privilege in an aclitem.
@@ -1875,6 +2030,72 @@ fn lookup() -> Option<StdArc<Model>> {
     }
 }
 
+/// `pg_table_size(rel)` / `pg_relation_size(rel)`: every file the relation
+/// owns, as `pg_class.relpages` reads it, for an oid or a name. `None`
+/// (NULL, as PostgreSQL answers an oid that names nothing) for neither, and
+/// when no model has been built for this database.
+pub fn relation_bytes(oid: Option<i64>, name: Option<&str>) -> Option<i64> {
+    relation_sizes(oid, name).map(|(all, _)| all)
+}
+
+/// A relation's (every file, its indexes' files), by oid or name.
+pub fn relation_sizes(oid: Option<i64>, name: Option<&str>) -> Option<(i64, i64)> {
+    let model = lookup()?;
+    model
+        .rels
+        .iter()
+        .find(|r| oid.is_some_and(|o| r.oid == o) || name.is_some_and(|n| r.name.eq_ignore_ascii_case(n)))
+        .map(|r| (r.bytes, r.index_bytes))
+}
+
+/// `pg_database_size(db)`: the files of every relation of the current
+/// database, for its name or oid. `Err` for another database, whose model
+/// this session does not have: PostgreSQL measures any, so a figure for the
+/// wrong one would be the silent kind of wrong.
+pub fn database_bytes(oid: Option<i64>, name: Option<&str>) -> Result<Option<i64>, String> {
+    let Some(model) = lookup() else { return Ok(None) };
+    let current = oid.is_some_and(|o| o == oid_of(&model.database)) || name.is_some_and(|n| n == model.database);
+    // Another database: a superuser's to measure, as PostgreSQL's needs
+    // CONNECT on it; on a server of tenants anyone else would learn of
+    // theirs.
+    if !current && !crate::core::cancel::viewer().is_some_and(|v| v.superuser) {
+        return Err(match name {
+            Some(n) => format!("permission denied for database {n}"),
+            None => "permission denied for that database".to_string(),
+        });
+    }
+    let sizes = DATABASE_SIZES.lock().unwrap_or_else(|e| e.into_inner());
+    let found = sizes
+        .iter()
+        .find(|(n, _)| oid.is_some_and(|o| o == oid_of(n)) || name.is_some_and(|w| w == n))
+        .map(|(_, b)| *b);
+    match found {
+        Some(b) => Ok(Some(b)),
+        None if current => Ok(Some(model.rels.iter().filter(|r| matches!(r.kind, "r" | "p" | "m")).map(|r| r.bytes).sum())),
+        None => Err(match name {
+            Some(n) => format!("database \"{n}\" does not exist"),
+            None => format!("database with OID {} does not exist", oid.unwrap_or_default()),
+        }),
+    }
+}
+
+/// What the statement's `pg_database_size` reads: each database's bytes, as
+/// `catalog_views::measure_databases` measured them for it.
+static DATABASE_SIZES: std::sync::Mutex<Vec<(String, i64)>> = std::sync::Mutex::new(Vec::new());
+
+/// Records the databases just measured (`catalog_views::measure_databases`).
+/// Each is replaced by name, never the list: a statement measuring only its
+/// own database leaves the others a concurrent superuser's measured.
+pub fn set_database_sizes(sizes: Vec<(String, i64)>) {
+    let mut held = DATABASE_SIZES.lock().unwrap_or_else(|e| e.into_inner());
+    for (name, bytes) in sizes {
+        match held.iter_mut().find(|(n, _)| *n == name) {
+            Some(entry) => entry.1 = bytes,
+            None => held.push((name, bytes)),
+        }
+    }
+}
+
 /// `pg_get_userbyid(oid)`: the role's name, or PostgreSQL's
 /// `unknown (OID=n)`.
 pub fn user_by_id(oid: i64) -> String {
@@ -1964,6 +2185,7 @@ pub fn relation_is_publishable(oid: i64) -> bool {
 // ------------------------------------------------------------------ relations
 
 pub(crate) const NEW_VIEWS: &[&str] = &[
+    "pg_tables",
     "pg_partitioned_table",
     "pg_type",
     "pg_proc",
@@ -1998,6 +2220,8 @@ pub(crate) const NEW_VIEWS: &[&str] = &[
     "table_constraints",
     "table_privileges",
     "role_table_grants",
+    "column_privileges",
+    "role_column_grants",
     "usage_privileges",
     "routine_privileges",
     "key_column_usage",
@@ -2011,6 +2235,19 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
     // `int2[]`: `DbType::I16` is element code 2.
     const INT2_ARRAY: DbType = DbType::ARRAYOF(2);
     Some(match view {
+        // PostgreSQL's eight columns, read off `pg_class`'s rows: a table or
+        // partitioned table, its owner's name, its indexes and row-level
+        // security; no tablespace and no rules, as `pg_class` says.
+        "pg_tables" => &[
+            ("schemaname", STRING),
+            ("tablename", STRING),
+            ("tableowner", STRING),
+            ("tablespace", STRING),
+            ("hasindexes", BOOL),
+            ("hasrules", BOOL),
+            ("hastriggers", BOOL),
+            ("rowsecurity", BOOL),
+        ],
         "pg_type" => &[
             ("oid", I64),
             ("typname", STRING),
@@ -2110,6 +2347,16 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
             ("privilege_type", STRING),
             ("is_grantable", STRING),
             ("with_hierarchy", STRING),
+        ],
+        "column_privileges" | "role_column_grants" => &[
+            ("grantor", STRING),
+            ("grantee", STRING),
+            ("table_catalog", STRING),
+            ("table_schema", STRING),
+            ("table_name", STRING),
+            ("column_name", STRING),
+            ("privilege_type", STRING),
+            ("is_grantable", STRING),
         ],
         "usage_privileges" => &[
             ("grantor", STRING),
@@ -2641,6 +2888,22 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                 ]
             })
             .collect(),
+        "column_privileges" | "role_column_grants" => model
+            .column_grants
+            .iter()
+            .map(|(g, column)| {
+                vec![
+                    t(&g.grantor),
+                    t(&g.grantee),
+                    t(&model.database),
+                    t("public"),
+                    t(&g.object),
+                    t(column),
+                    t(&g.privilege),
+                    t(if g.grantable { "YES" } else { "NO" }),
+                ]
+            })
+            .collect(),
         // USAGE on sequences, as PostgreSQL lists it there; their SELECT
         // and UPDATE are in no information_schema view.
         "usage_privileges" => model
@@ -2960,12 +3223,14 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                 V::I(BOOTSTRAP_ROLE),
                 V::N,
             ],
-            // Owned by `pg_database_owner`, as PostgreSQL 15 on creates it.
+            // Owned by `pg_database_owner`, as PostgreSQL 15 on creates it,
+            // until `ALTER SCHEMA public OWNER TO`; its ACL says whether
+            // PUBLIC may create in it.
             vec![
                 V::I(NS_PUBLIC),
                 t("public"),
-                V::I(DATABASE_OWNER_ROLE),
-                V::N,
+                V::I(model.public_schema.0),
+                V::TA(model.public_schema.1.clone()),
             ],
             vec![
                 V::I(NS_INFORMATION_SCHEMA),
@@ -2974,6 +3239,23 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                 V::N,
             ],
         ],
+        "pg_tables" => model
+            .rels
+            .iter()
+            .filter(|rel| matches!(rel.kind, "r" | "p"))
+            .map(|rel| {
+                vec![
+                    t("public"),
+                    t(&rel.name),
+                    model.role_name(rel.owner).map_or(V::N, |name| t(&name)),
+                    V::N,
+                    V::B(!rel.indexes.is_empty()),
+                    V::B(false),
+                    V::B(false),
+                    V::B(rel.rls.0),
+                ]
+            })
+            .collect(),
         "pg_class" => {
             let mut rows = Vec::new();
             for rel in &model.rels {
@@ -3191,8 +3473,24 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
         | "pg_publication_namespace"
         | "pg_trigger"
         | "pg_rewrite"
-        | "pg_depend"
         | "pg_extension" => Vec::new(),
+        // A column's sequence depends on its column: `a` for a SERIAL's
+        // (`OWNED BY`), `i` for an identity's. Nothing else is recorded.
+        "pg_depend" => model
+            .owned_sequences
+            .iter()
+            .map(|(sequence, table, attnum, identity)| {
+                vec![
+                    V::I(PG_CLASS_OID),
+                    V::I(*sequence),
+                    V::I(0),
+                    V::I(PG_CLASS_OID),
+                    V::I(*table),
+                    V::I(*attnum),
+                    t(if *identity { "i" } else { "a" }),
+                ]
+            })
+            .collect(),
         _ => return None,
     })
 }

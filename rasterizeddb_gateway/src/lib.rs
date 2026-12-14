@@ -33,6 +33,8 @@ pub mod counters;
 pub mod fanout;
 #[cfg(feature = "firewall")]
 pub mod firewall;
+#[cfg(unix)]
+pub mod handover;
 pub mod hooks;
 pub mod limits;
 pub mod meter;
@@ -61,6 +63,22 @@ use crate::config::{Config, Relay, UserRoutingMode};
 use crate::counters::Board;
 use crate::hooks::Hooks;
 use crate::state::{AuthCache, CancelRegistry, MapHolder, Shared, SharedTemplates};
+
+/// `--supports <feature>` as a process's only arguments: the exit code, 0
+/// when this build has the feature. `None` for any other arguments.
+pub fn supports(mut args: impl Iterator<Item = String>) -> Option<i32> {
+    if args.next().as_deref() != Some("--supports") {
+        return None;
+    }
+    let feature = args.next()?;
+    if args.next().is_some() {
+        return None;
+    }
+    Some(match feature.as_str() {
+        "handover" if cfg!(unix) => 0,
+        _ => 1,
+    })
+}
 
 /// Runs the gateway with no hooks installed.
 pub fn run(cfg: Config) -> Result<(), String> {
@@ -92,10 +110,20 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     #[cfg(feature = "config_api")]
     forward::set_runtime(fronts.handle().clone());
+    // Started by a running gateway to take over from it (`handover`): its
+    // listeners are here already, and its store is asked for before ours
+    // is opened.
+    #[cfg(unix)]
+    let mut incoming = handover::Incoming::from_env()?;
+    #[cfg(all(unix, feature = "config_api"))]
+    if let (Some(i), Some(_)) = (incoming.as_mut(), cfg.config_dir.as_ref()) {
+        i.take_store()?;
+    }
     // The local configuration store: its settings are applied over the
     // config file's, before anything reads them.
     #[cfg(feature = "config_api")]
-    let store = match cfg.config_dir.clone() {
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut store = match cfg.config_dir.clone() {
         Some(dir) => {
             let (db, client) = side.block_on(api::open_store(&dir))?;
             let stored = side.block_on(api::stored_settings(&client))?;
@@ -146,6 +174,10 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
         Some(_) => {}
     }
     if let Relay::Tcp(addr) = &cfg.relay {
+        #[cfg(unix)]
+        if incoming.is_some() {
+            return Err("relay mode takes no handover: restart it".into());
+        }
         return relay::run(&cfg, addr.clone());
     }
     if cfg.user_routing != UserRoutingMode::Off && !hooks.has_user_routing {
@@ -173,6 +205,7 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
         hooks,
         schema_epoch: AtomicU64::new(0),
         draining: AtomicBool::new(false),
+        holds: Default::default(),
         sessions: AtomicUsize::new(0),
         tagged_txns: AtomicUsize::new(0),
         secret: scram::random_bytes::<32>(),
@@ -187,9 +220,39 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
     for _ in 0..workers {
         let mut mine = Vec::new();
         for addr in &shared.cfg.listen {
+            // The running gateway's own socket when it handed one over: what
+            // is queued on it is then accepted here.
+            #[cfg(unix)]
+            if let Some(l) = incoming.as_mut().and_then(|i| i.listener(*addr)) {
+                mine.push(l);
+                continue;
+            }
             mine.push(bind_reuse_port(*addr).map_err(|e| format!("listen {addr}: {e}"))?);
         }
         listeners.push(mine);
+    }
+    // More of them than this process has cores: the first core accepts from
+    // the rest, or what is queued on them is never served.
+    #[cfg(unix)]
+    if let Some(i) = incoming.as_mut() {
+        for (addr, l) in i.rest() {
+            if shared.cfg.listen.contains(&addr) {
+                listeners[0].push(l);
+            }
+        }
+    }
+    // A second handle on each, for the process that takes over from this
+    // one. Dropped when this one stops accepting for any other reason, so
+    // nothing queues on a socket no process accepts from.
+    #[cfg(unix)]
+    let mut to_hand: Vec<(std::net::SocketAddr, std::net::TcpListener)> = Vec::new();
+    #[cfg(unix)]
+    for mine in &listeners {
+        for l in mine {
+            if let (Ok(addr), Ok(copy)) = (l.local_addr(), l.try_clone()) {
+                to_hand.push((addr, copy));
+            }
+        }
     }
 
     let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
@@ -207,19 +270,116 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
         );
     }
 
+    // The listeners off the cores, to close when this process stops
+    // accepting: at a handover the new process has bound its own beside
+    // them.
+    let mut side_tasks: Vec<tokio::task::AbortHandle> = Vec::new();
+    #[cfg_attr(not(feature = "config_api"), allow(unused_mut, unused_variables))]
+    let mut api_task: Option<tokio::task::AbortHandle> = None;
     #[cfg(feature = "config_api")]
     if let (Some(addr), Some((_, client))) = (shared.cfg.api_listen, &store) {
         let token = api::read_token(shared.cfg.api_token_file.as_ref().expect("checked above"))?;
-        side.spawn(api::serve(shared.clone(), addr, token, client.clone(), shared.hooks.api.clone()));
+        api_task = Some(side.spawn(api::serve(shared.clone(), addr, token, client.clone(), shared.hooks.api.clone())).abort_handle());
     }
     if let Some(addr) = shared.cfg.admin {
-        side.spawn(admin::serve(shared.clone(), addr));
+        side_tasks.push(side.spawn(admin::serve(shared.clone(), addr)).abort_handle());
     }
     if let Some(addr) = shared.cfg.kv_listen {
-        fronts.spawn(kv::serve(shared.clone(), addr, shared.cfg.kv_shards.clone()));
+        side_tasks.push(fronts.spawn(kv::serve(shared.clone(), addr, shared.cfg.kv_shards.clone())).abort_handle());
     }
+    // Taking over from a running gateway: it is told this one serves, and
+    // what its extension counts while it drains is kept when it exits.
+    #[cfg(unix)]
+    if let Some(i) = incoming.take() {
+        #[cfg(feature = "config_api")]
+        let keep = {
+            let (x, rt) = (shared.hooks.api.clone(), side.handle().clone());
+            move |state: Vec<u8>| {
+                if let Some(x) = x {
+                    rt.spawn(async move { x.handover_import(state).await });
+                }
+            }
+        };
+        #[cfg(not(feature = "config_api"))]
+        let keep = |_: Vec<u8>| {};
+        i.ready(keep)?;
+        log::info!("handover: serving in place of the running gateway, which drains");
+    }
+    // Set when this process handed over to a new one, or tried to after
+    // closing its store.
+    #[cfg(unix)]
+    let mut handed: Option<handover::Handed> = None;
+    let mut store_gone: Option<String> = None;
     side.block_on(async {
-        wait_for_signal().await;
+        loop {
+            match wait_for_signal().await {
+                Signal::Stop => break,
+                #[cfg(unix)]
+                Signal::Handover => {
+                    log::info!("handover: starting the gateway at this path to take over");
+                    let copies: Vec<_> = to_hand.iter().filter_map(|(a, l)| l.try_clone().ok().map(|l| (*a, l))).collect();
+                    let offered = tokio::task::spawn_blocking(move || handover::offer(&copies)).await.unwrap_or_else(|e| Err(e.to_string()));
+                    let (offer, wants_store) = match offered {
+                        Ok(o) => o,
+                        Err(e) => {
+                            log::error!("handover refused, still serving: {e}");
+                            continue;
+                        }
+                    };
+                    let result = if wants_store {
+                        // Its API first (it answers from the store), then
+                        // what the extension holds, then the store itself.
+                        #[cfg(feature = "config_api")]
+                        let released: Result<(), String> = {
+                            if let Some(t) = api_task.take() {
+                                t.abort();
+                            }
+                            forward::close_all();
+                            match store.take() {
+                                Some((db, _client)) => {
+                                    if let Some(x) = &shared.hooks.api
+                                        && tokio::time::timeout(Duration::from_secs(5), x.shutdown()).await.is_err()
+                                    {
+                                        log::warn!("handover: the configuration API's extension did not finish writing within 5 s");
+                                    }
+                                    db.shutdown().await.map_err(|e| format!("closing the configuration store: {e}"))
+                                }
+                                None => Ok(()),
+                            }
+                        };
+                        #[cfg(not(feature = "config_api"))]
+                        let released: Result<(), String> = Ok(());
+                        tokio::task::spawn_blocking(move || offer.store_released(released))
+                            .await
+                            .unwrap_or_else(|e| Err(handover::Refused::StoreGone(e.to_string())))
+                    } else {
+                        offer.without_store()
+                    };
+                    match result {
+                        Ok(h) => {
+                            if let Err(e) = handover::notify_main_pid(h.pid) {
+                                log::error!("handover: {e}; the service manager may stop the new process when this one exits");
+                            }
+                            log::info!("handover: process {} serves; this one drains", h.pid);
+                            handed = Some(h);
+                            break;
+                        }
+                        Err(handover::Refused::StillServing(e)) => log::error!("handover refused, still serving: {e}"),
+                        Err(handover::Refused::StoreGone(e)) => {
+                            log::error!("handover failed after the configuration store was closed: {e}; draining, then exiting for a restart");
+                            store_gone = Some(e);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        // The other listeners close now: the new process has its own.
+        for t in side_tasks.drain(..).chain(api_task.take()) {
+            t.abort();
+        }
+        #[cfg(unix)]
+        to_hand.clear();
         log::info!("draining: no new connections; idle sessions close now, the rest when their transaction ends");
         shared.draining.store(true, Ordering::Release);
         let _ = stop_tx.send(true);
@@ -242,23 +402,55 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
             }
         });
     }
+    // Handed over: the store is the new process's, so what the extension
+    // counted while this one drained goes to it.
+    #[cfg(unix)]
+    if let Some(h) = handed {
+        #[cfg(feature = "config_api")]
+        let state = match &shared.hooks.api {
+            Some(x) => side.block_on(async { tokio::time::timeout(Duration::from_secs(5), x.handover_export()).await.unwrap_or_default() }),
+            None => Vec::new(),
+        };
+        #[cfg(not(feature = "config_api"))]
+        let state = Vec::new();
+        h.finish(&state);
+    }
     // Workers stop accepting at the signal; their sessions end with the
     // process past the deadline.
     drop(threads);
-    Ok(())
+    match store_gone {
+        Some(e) => Err(format!("a handover failed after the configuration store was closed: {e}")),
+        None => Ok(()),
+    }
 }
 
-async fn wait_for_signal() {
+/// What ends the wait: a stop, or a request to hand over to a new process.
+enum Signal {
+    Stop,
+    #[cfg(unix)]
+    Handover,
+}
+
+async fn wait_for_signal() -> Signal {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
         let (Ok(mut term), Ok(mut int)) = (signal(SignalKind::terminate()), signal(SignalKind::interrupt())) else {
             let _ = tokio::signal::ctrl_c().await;
-            return;
+            return Signal::Stop;
+        };
+        // SIGUSR2: hand over to the binary now at this path (`handover`).
+        let Ok(mut usr2) = signal(SignalKind::user_defined2()) else {
+            tokio::select! {
+                _ = term.recv() => {}
+                _ = int.recv() => {}
+            }
+            return Signal::Stop;
         };
         tokio::select! {
-            _ = term.recv() => {}
-            _ = int.recv() => {}
+            _ = term.recv() => Signal::Stop,
+            _ = int.recv() => Signal::Stop,
+            _ = usr2.recv() => Signal::Handover,
         }
     }
     // Ctrl+Break as well as Ctrl+C: Ctrl+Break is the event a process can
@@ -268,16 +460,18 @@ async fn wait_for_signal() {
     {
         let Ok(mut brk) = tokio::signal::windows::ctrl_break() else {
             let _ = tokio::signal::ctrl_c().await;
-            return;
+            return Signal::Stop;
         };
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
             _ = brk.recv() => {}
         }
+        Signal::Stop
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = tokio::signal::ctrl_c().await;
+        Signal::Stop
     }
 }
 
@@ -488,6 +682,24 @@ fn worker(
     });
 }
 
+/// A listener off the cores (the admin endpoint, the configuration API,
+/// KV). In a process taking over from a running gateway the address is
+/// that one's until it stops accepting, a moment after this one says it
+/// serves: an address in use is tried again for a while before it is an
+/// error.
+pub(crate) async fn bind_side(addr: std::net::SocketAddr) -> std::io::Result<tokio::net::TcpListener> {
+    let taking_over = cfg!(unix) && std::env::var_os("RDB_GATEWAY_HANDOVER").is_some();
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        match tokio::net::TcpListener::bind(addr).await {
+            Err(e) if taking_over && e.kind() == std::io::ErrorKind::AddrInUse && Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            other => return other,
+        }
+    }
+}
+
 /// A non-blocking listener with `SO_REUSEPORT`, so every core binds the
 /// same port and a new process can bind beside an old one (G2, R10).
 fn bind_reuse_port(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpListener> {
@@ -559,6 +771,7 @@ fn probe_shared(cfg: Config) -> Shared {
         hooks: Hooks::default(),
         schema_epoch: AtomicU64::new(0),
         draining: AtomicBool::new(false),
+        holds: Default::default(),
         sessions: AtomicUsize::new(0),
         tagged_txns: AtomicUsize::new(0),
         secret: [0; 32],

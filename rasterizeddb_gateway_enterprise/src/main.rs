@@ -22,6 +22,10 @@
 use std::sync::Arc;
 
 fn main() {
+    // As the gateway's own binary answers it (`rasterizeddb_gateway::supports`).
+    if let Some(code) = rasterizeddb_gateway::supports(std::env::args().skip(1)) {
+        std::process::exit(code);
+    }
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
     let mut routes_path = None;
     let mut require = false;
