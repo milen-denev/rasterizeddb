@@ -1051,13 +1051,18 @@ fn binary_param_literal(oid: i32, raw: &[u8]) -> Result<String, String> {
             Ok(quote_literal(&format_uuid(raw)))
         }
         OID_TIMESTAMP | OID_TIMESTAMPTZ => {
-            let us = be_i64(raw)? + PG_EPOCH_OFFSET_US;
+            // Checked: a value near the type's end (PostgreSQL's infinity)
+            // would wrap to an unrelated instant and be stored as it.
+            let us = be_i64(raw)?.checked_add(PG_EPOCH_OFFSET_US).ok_or("timestamp out of range")?;
             Ok(quote_literal(&format_timestamp_us(us)))
         }
         OID_DATE => {
             // Days since 2000-01-01.
             let days = be_i32(raw)? as i64;
-            let us = days * 86_400_000_000 + PG_EPOCH_OFFSET_US;
+            let us = days
+                .checked_mul(86_400_000_000)
+                .and_then(|us| us.checked_add(PG_EPOCH_OFFSET_US))
+                .ok_or("date out of range")?;
             Ok(quote_literal(&format_timestamp_us(us)))
         }
         OID_TIME => {
@@ -1312,6 +1317,11 @@ fn binary_array_literal(element_oid: i32, raw: &[u8]) -> Result<String, String> 
     let count = i32::from_be_bytes(raw[at..at + 4].try_into().expect("4 bytes"));
     at += 8; // length and lower bound
 
+    // Every element takes at least its 4-byte length, so the bytes left bound
+    // the count: a claimed 2^31 elements must not size the reservation.
+    if count.max(0) as usize > (raw.len() - at) / 4 {
+        return Err("binary array parameter ends inside an element".to_string());
+    }
     let mut parts: Vec<String> = Vec::with_capacity(count.max(0) as usize);
     for _ in 0..count.max(0) {
         if raw.len() < at + 4 {
@@ -1471,10 +1481,17 @@ fn decode_numeric(raw: &[u8]) -> Result<String, String> {
     if raw.len() < 8 {
         return Err("binary numeric parameter is too short".to_string());
     }
-    let ndigits = i16::from_be_bytes([raw[0], raw[1]]) as usize;
+    let ndigits = i16::from_be_bytes([raw[0], raw[1]]);
     let weight = i16::from_be_bytes([raw[2], raw[3]]) as i32;
     let sign = u16::from_be_bytes([raw[4], raw[5]]);
-    let dscale = i16::from_be_bytes([raw[6], raw[7]]) as usize;
+    let dscale = i16::from_be_bytes([raw[6], raw[7]]);
+    // Negative counts would become huge unsigned ones: the digit loop and
+    // the scale padding below run that many times. PostgreSQL's own display
+    // scale ends at 16383.
+    if ndigits < 0 || !(0..=16383).contains(&dscale) {
+        return Err("binary numeric parameter has an invalid digit count or scale".to_string());
+    }
+    let (ndigits, dscale) = (ndigits as usize, dscale as usize);
 
     if sign == 0xC000 {
         return Ok("'NaN'".to_string());
@@ -1600,6 +1617,21 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 
 #[cfg(test)]
 mod tests {
+    /// A binary NUMERIC's counts are the client's: a negative display scale
+    /// padded the fraction without end (the server's memory with it), and a
+    /// negative digit count passed the length check by wrapping.
+    #[test]
+    fn a_binary_numeric_with_a_negative_count_or_scale_is_refused() {
+        // ndigits 0, weight 0, sign 0, dscale -1.
+        assert!(super::decode_numeric(&[0, 0, 0, 0, 0, 0, 0xFF, 0xFF]).is_err());
+        // ndigits -1.
+        assert!(super::decode_numeric(&[0xFF, 0xFF, 0, 0, 0, 0, 0, 0]).is_err());
+        // dscale past PostgreSQL's own limit.
+        assert!(super::decode_numeric(&[0, 0, 0, 0, 0, 0, 0x7F, 0xFF]).is_err());
+        // 1.5: one digit group 1, one group 5000, scale 1.
+        assert!(super::decode_numeric(&[0, 2, 0, 0, 0, 0, 0, 1, 0, 1, 0x13, 0x88]).is_ok_and(|v| v.contains("1.5")));
+    }
+
     /// The word tests before a bound value compare bytes: a text ending in
     /// a multibyte character, cut anywhere, is answered and never panics
     /// (a `str` slice inside `Δ` or `😀` panicked the connection's handler).

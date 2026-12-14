@@ -54,6 +54,8 @@ pub const CHUNK_BYTES: usize = 1 << 20;
 pub const TAIL_BYTES: usize = 8 << 20;
 /// Batches an idempotent producer's history keeps, as Kafka's five.
 const PRODUCER_HISTORY: usize = 5;
+/// The most idempotent producers one partition remembers.
+const MAX_PRODUCERS: usize = 16_384;
 
 /// What a partition is told about where it lives: its topic's name, and the
 /// broker's replication hook.
@@ -378,13 +380,26 @@ impl Partition {
         // SAFETY: the partition mutex is held, and `room() >= len` above.
         unsafe { chunk.append(batch) };
         if let Some(seg) = st.segments.back_mut() {
-            seg.note_append(base, count, len as u64, base_time, stamped.max_time);
+            // A producer's own times may lie in the future. The segment's
+            // latest time decides when retention may remove it, so it is never
+            // later than the append: a far-future time would keep the
+            // segment, and other producers' records in it, for ever.
+            seg.note_append(base, count, len as u64, base_time, stamped.max_time.min(now_us()));
         }
         if producer != 0 {
             let p = st.producers.entry(producer).or_insert(ProducerState { epoch: stamped.epoch, history: VecDeque::new() });
             p.history.push_back((stamped.base_sequence, count, base));
             if p.history.len() > PRODUCER_HISTORY {
                 p.history.pop_front();
+            }
+            // Producer ids are the client's to choose, one entry each: past
+            // the bound the oldest-met others go (a producer forgotten is a
+            // new one at its next batch, which loses only its duplicate check).
+            if st.producers.len() > MAX_PRODUCERS {
+                let gone: Vec<u64> = st.producers.keys().copied().filter(|k| *k != producer).take(MAX_PRODUCERS / 4).collect();
+                for k in gone {
+                    st.producers.remove(&k);
+                }
             }
         }
         self.next.store(next, Ordering::Release);
@@ -697,7 +712,7 @@ impl Partition {
             let mut total: u64 = st.segments.iter().map(|s| s.len).sum();
             while st.segments.len() > 1 {
                 let s = st.segments.front().expect("non-empty");
-                let old = retention_ms >= 0 && s.max_time != i64::MIN && now - s.max_time > retention_ms.saturating_mul(1000);
+                let old = retention_ms >= 0 && s.max_time != i64::MIN && now.saturating_sub(s.max_time) > retention_ms.saturating_mul(1000);
                 let big = retention_bytes >= 0 && total > retention_bytes as u64;
                 // Only a segment wholly written goes: its chunks, if any are
                 // still held, are flushed, and go with it below.
@@ -777,7 +792,9 @@ fn check_producer(
     }
     if let Some(&(s, c, _)) = st.history.back() {
         let expected = s.wrapping_add(c);
-        if seq != expected {
+        // A Kafka producer's sequence is 31 bits and starts again at 0.
+        let kafka_wrapped = expected > i32::MAX as u32 && seq == expected & 0x7fff_ffff;
+        if seq != expected && !kafka_wrapped {
             return Err(BrokerError::new(
                 Code::OutOfOrder,
                 format!("producer {producer}: sequence {seq}, expected {expected}"),

@@ -21,7 +21,7 @@ rasterizeddb_router = { path = "../rasterizeddb_router", version = "2.0.0" }
 rasterizeddb_asm = { path = "../rasterizeddb_asm", version = "0.1.0" }
 # The message broker's batch format and wire protocol (feature `broker`),
 # shared with the client.
-rasterizeddb_mq = { path = "../rasterizeddb_mq", version = "1.0.1", optional = true }
+rasterizeddb_mq = { path = "../rasterizeddb_mq", version = "1.0.2", optional = true }
 # The Kafka adapter's codecs for what producers compress with (feature
 # `broker_kafka`; zstd is already in the tree). Pure Rust, small.
 flate2 = { version = "1", optional = true }

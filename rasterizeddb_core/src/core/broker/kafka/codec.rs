@@ -217,6 +217,7 @@ pub struct KafkaBatchInfo {
 pub fn decode_record_set(records: &[u8], max_bytes: usize) -> Result<Vec<(Vec<u8>, KafkaBatchInfo)>, BadBatch> {
     let mut out = Vec::new();
     let mut at = 0;
+    let mut decoded = 0usize;
     while at < records.len() {
         let rest = &records[at..];
         if rest.len() < 17 {
@@ -235,6 +236,13 @@ pub fn decode_record_set(records: &[u8], max_bytes: usize) -> Result<Vec<(Vec<u8
             return Err(bad(43, format!("message format v{magic}; only v2 record batches are accepted")));
         }
         out.push(decode_batch(&rest[..total], max_bytes)?);
+        // All of them are held until the set is decoded: bound the sum, or a
+        // set of many small batches that each expand to the limit is held
+        // expanded, all at once.
+        decoded += out.last().map_or(0, |b| b.0.len());
+        if decoded > max_bytes.saturating_mul(4) {
+            return Err(bad(10, "a record set expands past four times the topic's batch limit"));
+        }
         at += total;
     }
     Ok(out)

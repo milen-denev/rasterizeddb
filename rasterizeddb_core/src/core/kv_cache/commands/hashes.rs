@@ -250,6 +250,11 @@ pub fn hrandfield<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O) {
             Err(e) => return out.err(&e),
         },
     };
+    // Repeats are allowed past the collection's size, so the count alone
+    // sizes the reply: bound it.
+    if count.is_some_and(|n| n < -(1 << 20)) {
+        return out.err(&KvError::Other("value is out of range, must be at least -1048576".into()));
+    }
     let with_values = match args.get(3) {
         None => false,
         Some(o) if eq(o, b"WITHVALUES") && args.len() == 4 => true,

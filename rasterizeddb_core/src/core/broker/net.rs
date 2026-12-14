@@ -250,6 +250,10 @@ impl Conn {
                 }
             }
             inbuf.drain(..at);
+            // One large frame does not keep its buffer for the connection's life.
+            if inbuf.is_empty() && inbuf.capacity() > 16 << 20 {
+                inbuf.shrink_to(64 * 1024);
+            }
             self.release_parked(&mut out);
             while let Ok(f) = self.push_rx.try_recv() {
                 out.extend_from_slice(&f);
@@ -483,7 +487,9 @@ impl Conn {
                         format!("offset {} is before the log's start {}", req.offset, part.log_start()),
                     ));
                 }
-                if part.next_offset() > req.offset || req.max_wait_ms == 0 {
+                // A connection parks a bounded number of fetches: each wake
+                // walks them all. Past it, a fetch is answered at once.
+                if part.next_offset() > req.offset || req.max_wait_ms == 0 || self.parked.len() >= 4096 {
                     fetch_reply(out, corr, &part, &req);
                 } else {
                     let wait = Duration::from_millis(req.max_wait_ms as u64).min(MAX_WAIT);
@@ -580,9 +586,29 @@ impl Conn {
                 let req = Subscribe::decode(&mut Reader::new(body)).map_err(proto)?;
                 let topic = self.broker.require_topic_id(req.topic)?;
                 self.access.topic(&topic.name, Need::Consume)?;
+                // Whoever makes the subscription names where its dead letters
+                // go, and the broker writes them there itself: that needs the
+                // right to write there, or reading one topic would be a way
+                // to write into any other.
+                if !req.config.dead_letter.is_empty() && topic.subscription(&req.name).is_none() {
+                    match req.config.dead_letter.strip_prefix("@x:") {
+                        Some(rest) => {
+                            let (x, key) = rest.split_once(':').unwrap_or((rest, ""));
+                            self.access.publish(x, key)?;
+                        }
+                        None => self.access.topic(&req.config.dead_letter, Need::Produce)?,
+                    }
+                }
+                if self.subs.len() >= 4096 {
+                    return Err(BrokerError::invalid("a connection holds at most 4096 subscriptions").into());
+                }
                 let sub = self.broker.subscription(&topic, &req.name, req.config.clone())?;
+                // Never a handle still in use, after the counter wraps.
+                while self.subs.contains_key(&self.next_handle) {
+                    self.next_handle = self.next_handle.wrapping_add(1);
+                }
                 let handle = self.next_handle;
-                self.next_handle += 1;
+                self.next_handle = self.next_handle.wrapping_add(1);
                 let (member, assigned) = sub.join_with(handle, req.credits, req.options, self.push_tx.clone(), &self.main)?;
                 self.subs.insert(handle, (sub, member));
                 wire::frame(out, op::SUBSCRIBE, F_REPLY, corr, |w| {

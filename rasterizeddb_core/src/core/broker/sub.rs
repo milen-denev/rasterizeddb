@@ -64,6 +64,34 @@ pub const DELIVER_BYTES: usize = 1 << 20;
 /// one record no one acks must not grow the bitmap without bound.
 const MAX_WINDOW: u64 = 1 << 24;
 
+/// The most offsets one ACK, NACK or RENEW request may name in all. The
+/// ranges are a peer's: each is cut to what was handed out, and their sum
+/// to this, so a request cannot keep a partition's lock for longer than a
+/// real one could.
+const MAX_REQUEST_OFFSETS: u64 = 1 << 26;
+
+/// The part of a peer's range that was handed out and is not yet below the
+/// floor, cut to what is left of the request's budget.
+fn handed_out(r: &Range, st: &PartState, budget: &mut u64) -> std::ops::Range<u64> {
+    let start = r.offset.max(st.floor);
+    let end = r.offset.saturating_add(r.count as u64).min(st.cursor).min(start.saturating_add(*budget));
+    if end <= start {
+        return 0..0;
+    }
+    *budget -= end - start;
+    start..end
+}
+
+/// The in-flight offsets inside `span`: by the span when it is the smaller,
+/// by the in-flight set otherwise.
+fn inflight_in(st: &PartState, span: std::ops::Range<u64>) -> Vec<u64> {
+    if span.end - span.start <= st.inflight.len() as u64 {
+        span.filter(|o| st.inflight.contains_key(o)).collect()
+    } else {
+        st.inflight.keys().copied().filter(|o| span.contains(o)).collect()
+    }
+}
+
 /// Bytes of frames a member's connection may have queued and not yet taken
 /// before it is treated as out of credit: a client that grants credit and
 /// stops reading must not grow the server's memory without bound.
@@ -648,7 +676,7 @@ impl Subscription {
                 // An ack moves the committed offset forward only; `commit`
                 // can move it anywhere.
                 for r in ranges {
-                    let end = r.offset + r.count as u64;
+                    let end = r.offset.saturating_add(r.count as u64);
                     if self.committed(r.partition).is_none_or(|c| end > c) {
                         self.commit(r.partition, end)?;
                     }
@@ -657,18 +685,16 @@ impl Subscription {
             }
             SubMode::Shared => {
                 let mut records = Vec::new();
+                let mut budget = MAX_REQUEST_OFFSETS;
                 for r in ranges {
                     let Some(p) = self.parts.get(r.partition as usize) else {
                         return Err(BrokerError::new(Code::NoPartition, format!("no partition {}", r.partition)));
                     };
                     let mut st = p.lock();
                     let mut run: Option<(u64, u32)> = None;
-                    for off in r.offset..r.offset + r.count as u64 {
-                        // Only what was handed out: an offset at or past the
-                        // cursor has not been delivered.
-                        if off >= st.cursor {
-                            break;
-                        }
+                    // Only what was handed out: an offset at or past the
+                    // cursor has not been delivered.
+                    for off in handed_out(r, &st, &mut budget) {
                         st.inflight.remove(&off);
                         st.deliveries.remove(&off);
                         if st.set_acked(off) {
@@ -762,10 +788,12 @@ impl Subscription {
         let ms = if extend_ms == 0 { self.config.ack_timeout_ms } else { extend_ms };
         let deadline = Instant::now() + Duration::from_millis(ms.max(1) as u64);
         let mut n = 0;
+        let mut budget = MAX_REQUEST_OFFSETS;
         for r in ranges {
             let Some(p) = self.parts.get(r.partition as usize) else { continue };
             let mut st = p.lock();
-            for off in r.offset..r.offset + r.count as u64 {
+            let span = handed_out(r, &st, &mut budget);
+            for off in inflight_in(&st, span) {
                 if let Some(f) = st.inflight.get_mut(&off) {
                     f.deadline = deadline;
                     n += 1;
@@ -782,10 +810,12 @@ impl Subscription {
             return Err(BrokerError::invalid("only a shared subscription takes a nack; reposition an ordered one with commit"));
         }
         let due = Instant::now() + Duration::from_millis(delay_ms as u64);
+        let mut budget = MAX_REQUEST_OFFSETS;
         for r in ranges {
             let Some(p) = self.parts.get(r.partition as usize) else { continue };
             let mut st = p.lock();
-            for off in r.offset..r.offset + r.count as u64 {
+            let span = handed_out(r, &st, &mut budget);
+            for off in inflight_in(&st, span) {
                 if st.inflight.remove(&off).is_some() {
                     if delay_ms == 0 {
                         st.redeliver.push_back(off);
@@ -834,14 +864,24 @@ impl Subscription {
             let mut st = part.lock();
             match kind {
                 S_COMMIT => st.committed = Some(r.u64().map_err(bad)?),
+                // A peer's record: the ack bitmap is sized by the offsets it
+                // names, so they must lie within a few windows of the floor,
+                // as every record this node writes itself does.
                 S_FLOOR => {
                     let f = r.u64().map_err(bad)?;
+                    if f.saturating_sub(st.floor) > 4 * MAX_WINDOW {
+                        return Err(BrokerError::new(Code::Protocol, format!("a floor of {f} is far past this node's {}", st.floor)));
+                    }
                     st.raise_floor(f);
                 }
                 S_ACK | S_DEAD => {
                     let off = r.u64().map_err(bad)?;
                     let n = r.u32().map_err(bad)?;
-                    for o in off..off + n as u64 {
+                    let end = off.checked_add(n as u64).filter(|e| e.saturating_sub(st.floor) <= 4 * MAX_WINDOW);
+                    let Some(end) = end else {
+                        return Err(BrokerError::new(Code::Protocol, format!("an ack of {n} at {off} is far past this node's floor {}", st.floor)));
+                    };
+                    for o in off.max(st.floor)..end {
                         st.inflight.remove(&o);
                         st.set_acked(o);
                     }
@@ -1322,7 +1362,7 @@ impl Subscription {
             let mut end = from;
             for b in Batches::trusted(&bytes).flatten() {
                 end = end.max(b.next_offset());
-                if ttl_us >= 0 && b.max_time() + ttl_us < now_us {
+                if ttl_us >= 0 && b.max_time().saturating_add(ttl_us) < now_us {
                     for o in b.base_offset().max(from)..b.next_offset() {
                         if !st.is_acked(o) {
                             expired.push(o);
@@ -1337,7 +1377,7 @@ impl Subscription {
                         if r.offset < from || st.is_acked(r.offset) || st.inflight.contains_key(&r.offset) {
                             continue;
                         }
-                        if ttl_us >= 0 && r.time_us + ttl_us < now_us {
+                        if ttl_us >= 0 && r.time_us.saturating_add(ttl_us) < now_us {
                             expired.push(r.offset);
                             continue;
                         }
@@ -1346,7 +1386,9 @@ impl Subscription {
                         if let Some(at) = r.header(wire::DELIVER_AT_HEADER).and_then(|v| <[u8; 8]>::try_from(v).ok()) {
                             let at = i64::from_le_bytes(at);
                             if at > now_us {
-                                let due = Instant::now() + Duration::from_micros((at - now_us) as u64);
+                                // At most a year ahead: a time no clock reaches
+                                // would hold the queue's floor for good.
+                                let due = Instant::now() + Duration::from_micros(((at - now_us) as u64).min(366 * 86_400_000_000));
                                 st.delayed.push(std::cmp::Reverse((due, r.offset)));
                                 // Not delivered yet: its first delivery is
                                 // not a redelivery against max_deliveries.

@@ -802,7 +802,7 @@ pub fn parse_timetz(text: &str) -> Option<Vec<u8>> {
 pub fn format_timetz(bytes: &[u8]) -> Option<String> {
     let micros = be_i64(bytes, 0)?;
     let offset_west = be_i32(bytes, 8)?;
-    let offset_east = -offset_west;
+    let offset_east = offset_west.checked_neg()?;
     let sign = if offset_east < 0 { '-' } else { '+' };
     let magnitude = offset_east.abs();
     let hours = magnitude / 3600;

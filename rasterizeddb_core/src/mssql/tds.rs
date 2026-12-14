@@ -1813,6 +1813,9 @@ pub(crate) fn read_typed_value(r: &mut Reader<'_>) -> io::Result<(ParamValue, u3
                     (ParamValue::Text(v.to_string()), 701)
                 }
                 0x6e => {
+                    if len != 4 && len != 8 {
+                        return Err(bad());
+                    }
                     let v = if len == 4 {
                         i32::from_le_bytes(b.try_into().unwrap()) as i64
                     } else {
@@ -1826,6 +1829,9 @@ pub(crate) fn read_typed_value(r: &mut Reader<'_>) -> io::Result<(ParamValue, u3
                     )
                 }
                 0x6f => {
+                    if len != 4 && len != 8 {
+                        return Err(bad());
+                    }
                     let (days, ticks) = if len == 4 {
                         (
                             u16::from_le_bytes([b[0], b[1]]) as i64,
@@ -1846,6 +1852,9 @@ pub(crate) fn read_typed_value(r: &mut Reader<'_>) -> io::Result<(ParamValue, u3
                     )
                 }
                 _ => {
+                    if len != 16 {
+                        return Err(bad());
+                    }
                     // GUID: the first three groups little-endian.
                     let g = format!(
                         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{}",
@@ -1878,6 +1887,9 @@ pub(crate) fn read_typed_value(r: &mut Reader<'_>) -> io::Result<(ParamValue, u3
             }
             let sign = r.u8()?;
             let mut m = [0u8; 16];
+            if len - 1 > m.len() {
+                return Err(bad());
+            }
             let b = r.bytes(len - 1)?;
             m[..b.len()].copy_from_slice(b);
             (
@@ -1898,6 +1910,10 @@ pub(crate) fn read_typed_value(r: &mut Reader<'_>) -> io::Result<(ParamValue, u3
             let len = r.u8()? as usize;
             if len == 0 {
                 return Ok((ParamValue::Null, 0));
+            }
+            // SQL Server's scale ends at 7; past 19 the divisor below wraps.
+            if scale > 7 {
+                return Err(bad());
             }
             let tb = time_bytes(scale);
             let units = le_uint(r.bytes(tb)?);

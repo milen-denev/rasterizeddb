@@ -24,7 +24,7 @@ rasterizeddb_raft = { path = "../rasterizeddb_raft", version = "2.0.0", optional
 rastcp = { path = "../rastcp", version = "1.0.4" }
 tokio = { version = "1", features = ["full"] }
 # main.rs's broker flags (broker_args.rs) name these directly.
-rasterizeddb_mq = { path = "../rasterizeddb_mq", version = "1.0.1", optional = true }
+rasterizeddb_mq = { path = "../rasterizeddb_mq", version = "1.0.2", optional = true }
 tokio-rustls = { version = "0.26", optional = true }
 clap = { version = "4.6", features = ["derive"] }
 log = { version = "0.4", features = ["release_max_level_debug"] }

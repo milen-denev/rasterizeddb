@@ -5227,7 +5227,7 @@ dependencies = [
 
 [[package]]
 name = "rasterizeddb_mq"
-version = "1.0.1"
+version = "1.0.2"
 dependencies = [
  "crc32fast",
 ]

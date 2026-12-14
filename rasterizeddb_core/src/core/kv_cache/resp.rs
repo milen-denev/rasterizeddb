@@ -286,10 +286,18 @@ async fn connection(
     stats.connected.fetch_add(1, Ordering::Relaxed);
     stats.connections_total.fetch_add(1, Ordering::Relaxed);
     let mut conn = Conn::new(handle.clone(), database, &config, peer.clone(), main);
-    if let Err(e) = conn.run(socket).await {
-        if e.kind() != io::ErrorKind::ConnectionReset && e.kind() != io::ErrorKind::BrokenPipe {
+    // A command that panics unwinds out of the loop; caught here so that the
+    // cleanup below (its subscriptions, the client count) runs for it too.
+    let ran = {
+        use futures::FutureExt;
+        std::panic::AssertUnwindSafe(conn.run(socket)).catch_unwind().await
+    };
+    match ran {
+        Ok(Err(e)) if e.kind() != io::ErrorKind::ConnectionReset && e.kind() != io::ErrorKind::BrokenPipe => {
             warn!("kv cache: connection from {peer} ended: {e}");
         }
+        Ok(_) => {}
+        Err(_) => warn!("kv cache: connection from {peer} ended: a command panicked"),
     }
     conn.cleanup();
     // The database it ended on counts it now (`Conn::switch`).
@@ -345,7 +353,7 @@ fn parse_len(digits: &[u8]) -> Option<i64> {
         if !c.is_ascii_digit() {
             return None;
         }
-        v = v * 10 + (c - b'0') as i64;
+        v = v.checked_mul(10)?.checked_add((c - b'0') as i64)?;
     }
     Some(if neg { -v } else { v })
 }
@@ -633,6 +641,9 @@ impl Conn {
             // never less than a healthy read, so a large value arrives in
             // few reads and a small one costs no reallocation.
             let want = need.saturating_sub(inbuf.len()).max(16 * 1024);
+            // A step at a time: the size is the client's claim until its
+            // bytes arrive.
+            let want = want.min(8 << 20);
             if inbuf.capacity() - inbuf.len() < want {
                 inbuf.reserve(want);
             }

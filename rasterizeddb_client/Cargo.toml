@@ -48,7 +48,7 @@ serde_json = { version = "1", optional = true }
 rasterizeddb_router = { path = "../rasterizeddb_router", version = "2.0.0", optional = true }
 # The message broker's batch format and wire protocol (feature `broker`):
 # the same crate the server lays batches out with.
-rasterizeddb_mq = { path = "../rasterizeddb_mq", version = "1.0.1", optional = true }
+rasterizeddb_mq = { path = "../rasterizeddb_mq", version = "1.0.2", optional = true }
 # TLS for the broker's native port (feature `broker`); rastcp brings it
 # already, with the certificate trust this reuses.
 tokio-rustls = { version = "0.26", optional = true, default-features = false }
