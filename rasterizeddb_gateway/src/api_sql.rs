@@ -426,16 +426,27 @@ pub async fn handle(ctx: &ApiContext, body: &Value) -> Reply {
         Err(r) => return refuse(429, crate::limits::Refused::SQLSTATE, r.message(&req.database)),
     };
 
-    run(shared, shard, &addr, &req).await
+    // A shard held for its restart: the statement waits for the release,
+    // and is counted while it runs (`state::Holds`).
+    let _busy = if shared.cfg.shard_hold { Some(shared.holds.enter(Some(shard)).await) } else { None };
+    // A shard that cannot be reached is waited for (`shard_down_wait_secs`)
+    // while nothing of the statement was sent.
+    let deadline = std::time::Instant::now() + shared.cfg.shard_down_wait;
+    loop {
+        match run(shared, shard, &addr, &req).await {
+            Ok(reply) => return reply,
+            Err(down) if std::time::Instant::now() >= deadline => return refuse(502, "08006", down),
+            Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
+        }
+    }
 }
 
-async fn run(shared: &Shared, shard: u32, addr: &str, req: &SqlRequest) -> Reply {
-    let client = match crate::core::build_client(shared, addr) {
-        Ok(c) => c,
-        Err(e) => return refuse(502, "08006", e),
-    };
+/// The statement's answer, or `Err` when the shard could not be reached or
+/// is stopping and nothing of the statement was sent.
+async fn run(shared: &Shared, shard: u32, addr: &str, req: &SqlRequest) -> Result<Reply, String> {
+    let client = crate::core::build_client(shared, addr)?;
     if let Err(e) = client.connect().await {
-        return refuse(502, "08006", format!("shard {shard}: {e}"));
+        return Err(format!("shard {shard}: {e}"));
     }
     let call = |r: Vec<u8>| {
         let client = &client;
@@ -450,9 +461,9 @@ async fn run(shared: &Shared, shard: u32, addr: &str, req: &SqlRequest) -> Reply
     drop(map);
     let epoch = match call(hello.encode()).await {
         Ok(Response::HelloOk { map_epoch, .. }) => map_epoch,
-        Ok(Response::Refused(r)) => return refuse(502, "08006", format!("shard {shard}: {}", r.message)),
-        Ok(other) => return refuse(502, "08006", format!("shard {shard} answered Hello with kind {:#04x}", other.kind())),
-        Err(e) => return refuse(502, "08006", e),
+        Ok(Response::Refused(r)) => return Err(format!("shard {shard}: {}", r.message)),
+        Ok(other) => return Ok(refuse(502, "08006", format!("shard {shard} answered Hello with kind {:#04x}", other.kind()))),
+        Err(e) => return Err(e),
     };
     let session = u64::from_le_bytes(scram::random_bytes::<8>());
     let open = Request::OpenSession {
@@ -465,9 +476,10 @@ async fn run(shared: &Shared, shard: u32, addr: &str, req: &SqlRequest) -> Reply
     };
     let backend_key = match call(open.encode()).await {
         Ok(Response::SessionOpened { backend_key, .. }) => backend_key,
-        Ok(Response::Refused(r)) => return refuse(403, &r.sqlstate_str().to_string(), r.message),
-        Ok(other) => return refuse(502, "08006", format!("shard {shard} answered OpenSession with kind {:#04x}", other.kind())),
-        Err(e) => return refuse(502, "08006", e),
+        Ok(Response::Refused(r)) if r.before_effect && r.sqlstate == rasterizeddb_router::rshard::STOPPING => return Err(format!("shard {shard} is restarting")),
+        Ok(Response::Refused(r)) => return Ok(refuse(403, &r.sqlstate_str().to_string(), r.message)),
+        Ok(other) => return Ok(refuse(502, "08006", format!("shard {shard} answered OpenSession with kind {:#04x}", other.kind()))),
+        Err(e) => return Err(e),
     };
 
     let mut out = Outcome::default();
@@ -493,14 +505,14 @@ async fn run(shared: &Shared, shard: u32, addr: &str, req: &SqlRequest) -> Reply
         let _ = tokio::time::timeout(Duration::from_secs(5), call(Request::Cancel { backend_key }.encode())).await;
     }
     let _ = tokio::time::timeout(Duration::from_secs(5), call(Request::CloseSession { session }.encode())).await;
-    match done {
+    Ok(match done {
         Ok(Ok(_)) => (200, json!({ "columns": out.columns, "types": out.types, "rows": out.rows, "tags": out.tags, "truncated": out.truncated })),
         Ok(Err(Failure::Sql { sqlstate, message })) => (400, json!({ "error": message, "sqlstate": sqlstate })),
         // The link failed under a statement: whether it took effect is not
         // known here, so this is not one to repeat blindly.
         Ok(Err(Failure::Link(e))) => (502, json!({ "error": e, "sqlstate": "08006" })),
         Err(_) => (400, json!({ "error": format!("canceling statement: no answer within {} ms", req.timeout.as_millis()), "sqlstate": "57014" })),
-    }
+    })
 }
 
 #[cfg(test)]

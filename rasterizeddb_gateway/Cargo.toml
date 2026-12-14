@@ -50,6 +50,8 @@ rustix = { version = "1", features = ["net"] }
 # Test certificates (a CA and what it signs) for the forwards' TLS: rastcp's
 # own dependency, so nothing new in the build.
 rcgen = { version = "0.14", default-features = false, features = ["aws_lc_rs", "pem"] }
+# The client of tests/shard_restart.rs (already the compat crate's).
+tokio-postgres = "0.7.18"
 
 [features]
 default = ["tls", "native", "fanout", "shard_compression", "config_api"]

@@ -46,6 +46,10 @@ pub struct Link {
     circuit: Cell<Circuit>,
     /// Hello has been exchanged on the current connection.
     hello: Cell<bool>,
+    /// The shard said on this connection that it is stopping: nothing more
+    /// is sent on it (the shard closes it once every gateway knows, and a
+    /// request that crossed the close would have an unknown outcome).
+    stopping: Cell<bool>,
     /// The zstd level this connection's frames are compressed with, once
     /// the shard agreed (`shard_compression`, or the shard's own setting).
     compress: Cell<Option<i32>>,
@@ -118,6 +122,7 @@ impl Link {
             // The shard is stopping and took nothing of this request: down,
             // for as long as its restart takes.
             Ok(Response::Refused(r)) if r.before_effect && r.sqlstate == rshard::STOPPING => {
+                self.stopping.set(true);
                 self.mark_down();
                 Err(CallError::Down(format!("shard {} at {} is restarting", self.shard, self.addr)))
             }
@@ -126,6 +131,12 @@ impl Link {
     }
 
     async fn call_inner(&self, core: &Core, req: &[u8]) -> Result<Response, CallError> {
+        if self.stopping.get() {
+            if self.client.is_connected() {
+                return Err(CallError::Down(format!("shard {} at {} is restarting", self.shard, self.addr)));
+            }
+            self.stopping.set(false);
+        }
         if let Circuit::Down { until, .. } = self.circuit.get()
             && Instant::now() < until
         {
@@ -602,6 +613,7 @@ impl Core {
             client,
             circuit: Cell::new(Circuit::Up),
             hello: Cell::new(false),
+            stopping: Cell::new(false),
             compress: Cell::new(None),
             compress_epoch: Cell::new(0),
             schema_epoch: Cell::new(0),

@@ -58,7 +58,7 @@ the file. A dash in a key means the same as an underscore.
 | `session_pool` | `0` (off) | How many idle shard sessions each core keeps for its next clients (below). |
 | `session_pool_idle_secs` | `30` | How long an idle shard session is kept before it is closed. |
 | `route_pause_wait_secs` | `30` | Per-user shards: how long a login of a paused route (`PUT /v1/shards/{id}/routes/…` `{"state": "paused"}`) waits for it to open before it gets `57P03`. Only that route's logins wait. |
-| `shard_down_wait_secs` | `0` (off) | How long a statement whose shard cannot be reached waits for it to come back before it fails with `08006`. Set it above the time a shard takes to restart, and a restart is a pause for its clients, not an error: sessions stay connected, statements outside a transaction wait and then run. Only a request of which nothing was sent waits; a shard that is stopping refuses new requests before they take effect and answers the ones it was running (`shard_down_waits`, `shard_down_waiting` and `shard_down_wait_ms` on the admin endpoint). A transaction that was open on the shard is lost with it, and its next statement says so. The native front end does not wait yet. |
+| `shard_down_wait_secs` | `0` (off) | How long a statement whose shard cannot be reached waits for it to come back before it fails with `08006`. Set it above the time a shard takes to restart, and a restart is a pause for its clients, not an error: sessions stay connected, statements outside a transaction wait and then run. Only a request of which nothing was sent waits; a shard that is stopping refuses new requests before they take effect and answers the ones it was running (`shard_down_waits`, `shard_down_waiting` and `shard_down_wait_ms` on the admin endpoint). A transaction that was open on the shard is lost with it, and its next statement says so. The PostgreSQL and native front ends and `POST /v1/sql` all wait. |
 | `shard_hold` | `off` | `on`: a shard can be held for a planned restart (`PUT /v1/shards/{id}/hold`, below). Each session then counts itself while it runs a statement or a transaction; off, nothing is counted and a hold is refused (409). |
 | `database_max_sessions` | `0` (unlimited) | Per-database fair use: the client sessions one database may hold on this gateway. Over it, a login is refused with `53300` "too many connections for database". A database's own value (configuration API, `PUT /v1/databases/{db}/limits`) takes precedence. |
 | `database_max_in_flight` | `0` (unlimited) | The statements of one database in flight at once on this gateway. One over the cap waits its turn, in arrival order; statements inside an open transaction are not held. |
@@ -148,8 +148,15 @@ change) from dropped statements into a pause:
 Measured on one machine (a debug build, one shard, four sessions writing
 every 50 ms and one transaction open across the hold): no error in any
 session, every row present, a pause of 1.7 s of which 1.1 s was the wait
-for the open transaction. The native front end and `POST /v1/sql` take
-neither the wait nor the hold yet.
+for the open transaction. The native front end and `POST /v1/sql` wait and
+are held the same way; a native session is counted on every shard, and an
+open native block stays counted until it ends.
+
+A shard that stops tells each gateway connection before it closes it
+(the refusal above), waits for the connections to fall silent, and only
+then closes them. A gateway connection that had sent nothing for the
+whole stop is closed after 0.4 s; a request that crosses that close is
+reported as `08007`, outcome unknown, though nothing of it ran.
 
 The only state the gateway keeps on disk is the highest map epoch it has
 seen. A gateway restarted with an older map refuses to start.

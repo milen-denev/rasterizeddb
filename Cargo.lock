@@ -5180,6 +5180,7 @@ dependencies = [
  "serde_json",
  "socket2",
  "tokio",
+ "tokio-postgres",
  "tokio-rustls",
  "zstd",
 ]

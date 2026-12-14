@@ -419,11 +419,35 @@ impl Holds {
         }
     }
 
+    /// Counts the caller busy on `key`, after any hold that stops it has
+    /// ended: the gate every front end passes work that starts through.
+    /// The count is given back when the guard drops.
+    pub async fn enter(&self, key: Option<u32>) -> Busy {
+        let counter = self.counter(key);
+        loop {
+            counter.fetch_add(1, Ordering::SeqCst);
+            if self.until(key).is_none() {
+                return Busy(counter);
+            }
+            counter.fetch_sub(1, Ordering::SeqCst);
+            self.pass(key).await;
+        }
+    }
+
     /// `(time left, sessions busy on it, statements waiting)` for `shard`.
     pub fn status(&self, shard: u32) -> (Option<Duration>, usize, usize) {
         let left = self.until(Some(shard)).map(|u| u.saturating_duration_since(Instant::now()));
         let busy = self.busy.lock().unwrap().iter().filter(|(k, _)| k.is_none() || **k == Some(shard)).map(|(_, c)| c.load(Ordering::SeqCst)).sum();
         (left, busy, self.waiting.load(Ordering::Acquire))
+    }
+}
+
+/// One unit of work counted busy on a shard ([`Holds::enter`]).
+pub struct Busy(Arc<AtomicUsize>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
     }
 }
 
@@ -496,6 +520,12 @@ mod hold_tests {
         assert!(h.until(Some(1)).is_some() && h.until(None).is_some() && h.until(Some(2)).is_none());
         let busy = h.counter(Some(1));
         busy.fetch_add(1, Ordering::SeqCst);
+        // Work that starts on another shard is counted at once, and given
+        // back when it ends.
+        let other = tokio::time::timeout(Duration::from_secs(1), h.enter(Some(7))).await.expect("not held");
+        assert_eq!(h.status(7).1, 1);
+        drop(other);
+        assert_eq!(h.status(7).1, 0);
         h.counter(Some(2)).fetch_add(5, Ordering::SeqCst);
         h.counter(None).fetch_add(2, Ordering::SeqCst);
         let (left, n, waiting) = h.status(1);
