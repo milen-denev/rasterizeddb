@@ -24872,6 +24872,9 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
     // Each conflict waits on the transaction it met, with a wait-for edge
     // from O (slice B6, finding L1): see `conflict_wait`.
     let mut pacing = crate::core::rql::conflict_wait::Pacing::new(crate::core::rql::conflict_wait::Site::Autocommit);
+    // Set when an attempt's outcome record went into the log ahead of its
+    // commit (`mvcc::commit_ahead`): that attempt has to commit.
+    let mut logged_ahead = false;
     let (tx, response) = loop {
         let tx = match first.take() {
             Some(o) => o,
@@ -24941,11 +24944,33 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
                     None,
                 ),
                 purpose => {
-                    crate::core::rql::conflict_wait::capture(
-                        std::panic::AssertUnwindSafe(execute_attempt(purpose, database.clone(), tx))
-                            .catch_unwind(),
-                    )
-                    .await
+                    // An UPDATE or DELETE that waits for its sync may log
+                    // its outcome ahead of it and take one sync, not two.
+                    let ahead = (wait && matches!(purpose, QueryPurpose::UpdateRow(_) | QueryPurpose::DeleteRow(_))).then(|| {
+                        let database = database.clone();
+                        crate::core::mvcc::commit_ahead::Ahead::new(
+                            tx,
+                            Box::new(move |wal: &crate::core::wal::Wal| {
+                                let own = database.transactions.outcome_log();
+                                if !own.is_some_and(|own| std::ptr::eq(std::sync::Arc::as_ptr(&own), wal))
+                                    || !database.may_commit_ahead(tx)
+                                {
+                                    return Ok(None);
+                                }
+                                database.transactions.log_commit_ahead(tx)
+                            }),
+                        )
+                    });
+                    let attempt = std::panic::AssertUnwindSafe(execute_attempt(purpose, database.clone(), tx)).catch_unwind();
+                    let answered = crate::core::rql::conflict_wait::capture(async {
+                        match &ahead {
+                            Some(ahead) => crate::core::mvcc::commit_ahead::scope(ahead.clone(), attempt).await,
+                            None => attempt.await,
+                        }
+                    })
+                    .await;
+                    logged_ahead = ahead.is_some_and(|ahead| ahead.logged());
+                    answered
                 }
             };
             let response = match caught {
@@ -24959,7 +24984,7 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
         };
         let conflicted = is_retryable_conflict(&response);
 
-        if !conflicted || !retryable {
+        if !conflicted || !retryable || logged_ahead {
             // A replay that matches nothing answers that: the row the first
             // attempt met was changed by the transaction it waited for so the
             // statement's condition no longer holds, or was deleted, and under
@@ -25018,6 +25043,23 @@ async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, w
             let _ = database.transactions.flush();
         }
         return strip_conflict_marker(response);
+    }
+
+    // Its outcome record is already durable with its rows, under the table's
+    // one sync (`mvcc::commit_ahead`): what is left is the commit in memory.
+    // `may_commit_ahead` established that nothing `commit_written_transaction`
+    // does ahead of it applies here.
+    if logged_ahead {
+        let family = database.commit_transaction(tx);
+        // Its outcome bytes go to the status file now that the log holds
+        // them. No flush and no sync here: this transaction's record is
+        // durable, and other transactions' outcomes are theirs to sync.
+        let _ = database.apply_staged_outcomes();
+        fold_outcomes_if_large(&database);
+        if let Err(e) = database.publish_transaction(family).await {
+            return replication_shortfall(e);
+        }
+        return response;
     }
 
     if database.certified_doomed(tx) {
@@ -27507,6 +27549,15 @@ async fn execute_with_need_inner(
                 });
             let mut before: Vec<crate::core::row::row::Row> = Vec::new();
 
+            // Nothing after the write can fail this statement: its outcome
+            // may be logged ahead of the write's sync (`mvcc::commit_ahead`).
+            let _ahead = (depth == 0
+                && !foreign_keys_read
+                && !returning_wanted
+                && keys_after_write.is_empty()
+                && key_changes.is_none())
+            .then(|| crate::core::mvcc::commit_ahead::arm(tx))
+            .flatten();
             match table
                 .update_rows_as_of(
                     &update_plan.where_clause,
@@ -27970,6 +28021,10 @@ async fn execute_with_need_inner(
             };
             let mut before: Vec<crate::core::row::row::Row> = Vec::new();
 
+            // As for an UPDATE: nothing after the write can fail it.
+            let _ahead = (depth == 0 && !referenced && !returning_wanted && self_references.is_empty())
+                .then(|| crate::core::mvcc::commit_ahead::arm(tx))
+                .flatten();
             match table
                 .delete_rows_as_of(
                     &delete_plan.where_clause,

@@ -397,6 +397,13 @@ struct Inner {
     /// Applied in sequence order, so a flusher that was overtaken can never put
     /// an older byte back over a newer one and lose the outcome in it.
     staged: Vec<Staged>,
+    /// Transactions whose `Committed` record is in the log ahead of their
+    /// commit in memory ([`StatusLog::log_commit_ahead`]): still running, and
+    /// read as in progress by everyone. Every record `stage` writes for a
+    /// byte one of them shares carries its committed bits too, so no later
+    /// record of that byte puts it back to in progress in the log. Emptied by
+    /// the in-memory commit.
+    ahead: Vec<TxId>,
     /// Bytes of the dirty range that a settle moved out of the bitmap before
     /// they were flushed: `(first byte, bytes)`, ending exactly where the
     /// current generation's bitmap begins. `stage` writes these, so a settle
@@ -488,6 +495,7 @@ impl StatusLog {
                 wal: None,
                 dirty: None,
                 staged: Vec::new(),
+                ahead: Vec::new(),
                 captured: None,
                 persisted_below: 0,
                 persisted_forgotten: 0,
@@ -528,6 +536,7 @@ impl StatusLog {
                 wal: None,
                 dirty: None,
                 staged: Vec::new(),
+                ahead: Vec::new(),
                 captured: None,
                 persisted_below: 0,
                 persisted_forgotten: 0,
@@ -606,6 +615,20 @@ impl StatusLog {
 
         if tx > inner.highest {
             inner.highest = tx;
+        }
+        // Its committed record is already in the log (`log_commit_ahead`):
+        // the commit in memory has nothing left to write. Anything else
+        // recorded for it is written as ever, over that record.
+        if let Some(at) = inner.ahead.iter().position(|id| *id == tx) {
+            inner.ahead.swap_remove(at);
+            if bits == BITS_COMMITTED {
+                return;
+            }
+            log::error!(
+                "transaction {} had its commit logged ahead and is now recorded otherwise ({:#04b})",
+                tx,
+                bits
+            );
         }
         let dirty = match inner.dirty {
             Some((low, high)) => (low.min(index), high.max(index + 1)),
@@ -822,6 +845,8 @@ impl StatusLog {
                 .collect::<Vec<u8>>()
         };
 
+        let bytes = Self::with_ahead(&inner.ahead, low, bytes);
+
         // With no log the file is the only record, so it is written and synced
         // here and there is nothing to stage.
         let Some((wal, file_id)) = inner.wal.clone() else {
@@ -860,6 +885,68 @@ impl StatusLog {
         inner.dirty = None;
         inner.captured = None;
         self.dirty_bytes.store(0, Ordering::Relaxed);
+        Ok(Some((wal, seq)))
+    }
+
+    /// `bytes`, the bitmap from byte `low`, with every transaction in `ahead`
+    /// that falls inside it marked committed.
+    fn with_ahead(ahead: &[TxId], low: usize, mut bytes: Vec<u8>) -> Vec<u8> {
+        for tx in ahead {
+            let index = (*tx / ENTRIES_PER_BYTE) as usize;
+            if index >= low && index < low + bytes.len() {
+                let shift = (*tx % ENTRIES_PER_BYTE) * 2;
+                let byte = &mut bytes[index - low];
+                *byte = (*byte & !(0b11 << shift)) | (BITS_COMMITTED << shift);
+            }
+        }
+        bytes
+    }
+
+    /// Writes `tx`'s `Committed` record into the log without committing it in
+    /// memory and without a sync, and returns the log and the record's
+    /// sequence; `None` when there is no log to write it to or `tx` is not a
+    /// running transaction with no outcome yet.
+    ///
+    /// For a statement whose rows are in the same log and which nothing can
+    /// fail any more: one sync through the returned sequence then makes the
+    /// rows and the outcome durable together, where the rows' sync and the
+    /// outcome's were two. Until [`StatusLog::record`] commits it in memory
+    /// `tx` reads as in progress, exactly as before. The caller must commit
+    /// it: a transaction logged ahead and then aborted is a commit revoked.
+    pub fn log_commit_ahead(&self, tx: TxId) -> io::Result<Option<(std::sync::Arc<Wal>, u64)>> {
+        let mut inner = self.inner.lock();
+        if inner.file.is_none() {
+            return Ok(None);
+        }
+        let Some((wal, file_id)) = inner.wal.clone() else {
+            return Ok(None);
+        };
+        let view = self.view.load();
+        if tx < view.below() || inner.ahead.contains(&tx) {
+            return Ok(None);
+        }
+        let index = (tx / ENTRIES_PER_BYTE) as usize;
+        let shift = (tx % ENTRIES_PER_BYTE) * 2;
+        // The byte as memory has it, from what a settle captured if it has
+        // moved below the bitmap since it was dirtied.
+        let byte = match inner.captured.as_ref() {
+            Some((start, held)) if index >= *start && index < start + held.len() => held[index - start],
+            _ => view.bits.get(index).unwrap_or(0),
+        };
+        if (byte >> shift) & 0b11 != BITS_IN_PROGRESS {
+            return Ok(None);
+        }
+        inner.ahead.push(tx);
+        let bytes = Self::with_ahead(&inner.ahead, index, vec![byte]);
+        let seq = match wal.log_and_commit_deferred(file_id, index as u64, &bytes) {
+            Ok(seq) => seq,
+            Err(e) => {
+                inner.ahead.retain(|id| *id != tx);
+                return Err(e);
+            }
+        };
+        // Copied to the file once durable, as a staged range is.
+        inner.staged.push(Staged { seq, low: index, bytes });
         Ok(Some((wal, seq)))
     }
 
@@ -1985,6 +2072,7 @@ impl StatusLog {
                 wal: None,
                 dirty: None,
                 staged: Vec::new(),
+                ahead: Vec::new(),
                 captured: None,
                 persisted_below: below,
                 persisted_forgotten: settled_forgotten,

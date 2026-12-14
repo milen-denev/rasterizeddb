@@ -7654,7 +7654,14 @@ impl<S: StorageIO> Table<S> {
         // Failing the statement rather than reporting rows affected: a tombstone
         // that is not durable is a row that comes back, and telling the caller
         // otherwise is the difference between a failed delete and a silent one.
+        //
+        // The statement's last commit, when its caller has nothing left to
+        // fail on either (`mvcc::commit_ahead`).
+        let last_commit = (collect.is_none() && d.guard.is_none())
+            .then(|| crate::core::mvcc::commit_ahead::at_last_commit(deleted_by))
+            .flatten();
         d.io_pointers.commit_durable(txn).await?;
+        drop(last_commit);
         d.apply_pending_filters(&ticket, &mut pending_filters);
 
         // Published before the lock is released, so anyone who takes it next
@@ -8684,7 +8691,14 @@ impl<S: StorageIO> Table<S> {
             }
         }
 
+        // The statement's last commit, when its caller has nothing left to
+        // fail on either: its outcome record may go into the log ahead of
+        // this commit's sync (`mvcc::commit_ahead`).
+        let last_commit = (collect.is_none() && moves.is_none() && d.guard.is_none())
+            .then(|| crate::core::mvcc::commit_ahead::at_last_commit(written_by))
+            .flatten();
         d.io_pointers.commit_durable(txn).await?;
+        drop(last_commit);
         d.apply_pending_filters(&ticket, &mut pending_filters);
         self.dead_stamps
             .fetch_add(updated_count, AtomicOrdering::Relaxed);

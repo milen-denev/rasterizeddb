@@ -53,6 +53,7 @@
 //! is exactly what a non-versioned scan computes. See
 //! [`transaction::Snapshot::sees_everything`].
 
+pub mod commit_ahead;
 pub mod owner;
 
 /// The key a row or table lock on `name` is held under: the name with ASCII

@@ -2632,6 +2632,34 @@ impl Database {
         crate::core::ledger_hooks::prepare_commit(&self.ledger_store(), &members).map_err(std::io::Error::other)
     }
 
+    /// Whether `tx`'s outcome may be logged ahead of its commit in memory
+    /// ([`crate::core::mvcc::commit_ahead`]): only when every step
+    /// [`Database::commit_written_transaction`] takes before the commit is
+    /// known to do nothing here, since a transaction logged ahead can no
+    /// longer be refused. One storage location, no ledger, no replication of
+    /// any kind, no change stream, no savepoints, and ids the reservation
+    /// covers.
+    pub(crate) fn may_commit_ahead(&self, tx: crate::core::mvcc::TxId) -> bool {
+        let Some(location) = self.location.as_deref() else {
+            return false;
+        };
+        if pool_paths(&self.storage).iter().any(|path| path != location) {
+            return false;
+        }
+        if crate::core::ledger_hooks::installed() || self.replication.is_active() {
+            return false;
+        }
+        #[cfg(feature = "sharding_raft")]
+        if crate::core::shard::capture::active() || crate::core::shard::certified::enabled() {
+            return false;
+        }
+        #[cfg(feature = "logical_replication")]
+        if crate::core::cdc::active() {
+            return false;
+        }
+        self.transactions.family_of(tx).len() <= 1 && self.transactions.check_ids_reserved(tx).is_ok()
+    }
+
     /// Commits a transaction with nothing to make durable first.
     ///
     /// Infallible, so a replication record that cannot be written is not a

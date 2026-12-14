@@ -1452,3 +1452,6 @@ mod raft_crash_tests;
 
 #[path = "lazy_crash_tests.rs"]
 mod lazy_crash_tests;
+
+#[path = "one_sync_crash_tests.rs"]
+mod one_sync_crash_tests;

@@ -1671,7 +1671,29 @@ impl Wal {
         self.finish_txn(txn, true)
     }
 
+    /// [`Wal::commit_txn_deferred`], asking `ahead` for one more record to
+    /// write between the commit marker and the sync, when this commit syncs:
+    /// it returns that record's sequence, and the sync then covers both. The
+    /// held overwrites are applied after it, as ever. For
+    /// [`crate::core::mvcc::commit_ahead`].
+    pub fn commit_txn_deferred_with(
+        &self,
+        txn: u64,
+        ahead: &dyn Fn(&Wal) -> io::Result<Option<u64>>,
+    ) -> io::Result<()> {
+        self.finish_txn_with(txn, true, Some(ahead)).map(|_| ())
+    }
+
     fn finish_txn(&self, txn: u64, defer: bool) -> io::Result<u64> {
+        self.finish_txn_with(txn, defer, None)
+    }
+
+    fn finish_txn_with(
+        &self,
+        txn: u64,
+        defer: bool,
+        ahead: Option<&dyn Fn(&Wal) -> io::Result<Option<u64>>>,
+    ) -> io::Result<u64> {
         // Checked up front so a poisoned log refuses promptly, rather than
         // accepting commits that would fail later at the sync.
         //
@@ -1724,7 +1746,14 @@ impl Wal {
             return Ok(seq);
         }
 
-        if let Err(e) = self.commit_through(seq) {
+        // A record the caller wants durable with this commit, written after
+        // the marker and before the sync, so the one sync covers both.
+        let through = match ahead.map(|ahead| ahead(self)) {
+            None | Some(Ok(None)) => Ok(seq),
+            Some(Ok(Some(more))) => Ok(seq.max(more)),
+            Some(Err(e)) => Err(e),
+        };
+        if let Err(e) = through.and_then(|through| self.commit_through(through)) {
             // The entry left `pending` above, so `abort_txn` can no longer
             // find it: give its claim back here, or `pending_count` stays
             // raised and every later checkpoint declines.
