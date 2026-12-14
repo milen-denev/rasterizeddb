@@ -1,6 +1,6 @@
 # Releases
 
-## 1.2.7 (unreleased)
+## 1.2.7 (2026-12-14)
 
 A release made of the things a PostgreSQL script found on a hosted database: statements that should have run and were refused, answers that looked right and were not, a statement that would not stop, and a role that could see more than it should. TPC-H timings below are scale factor 1 on one machine, against the previous build, runs interleaved and every answer compared with PostgreSQL's.
 
