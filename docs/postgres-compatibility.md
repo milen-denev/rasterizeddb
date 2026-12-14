@@ -88,7 +88,7 @@ the filter index entirely.
 | SQL | storage | notes |
 |---|---|---|
 | `UUID` | 16 bytes, network order | `memcmp` reproduces canonical text order |
-| `INET` / `CIDR` | 18 bytes: `[family][addr(16, BE)][prefix]` | sorts by family, then address, then netmask |
+| `INET` / `CIDR` | 18 bytes: `[family][addr(16, BE)][prefix]` | sorts by family, then address, then netmask. A `CIDR` column is an `INET` with a flag in its field record: same bytes, keys and comparisons; described as `cidr` (OID 650), always printed with its netmask, and refused with bits set right of the mask (22P02) |
 | `NUMERIC` / `DECIMAL` | `i128` at a fixed scale of 9 | one scale keeps it comparable as an integer |
 | `TIMESTAMPTZ` | `i64` microseconds from the Unix epoch | little-endian, so it compares as a signed integer |
 | `TIMESTAMP` | the same eight bytes, flagged in the field record | a literal's zone is discarded, not applied (below) |

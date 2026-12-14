@@ -325,9 +325,10 @@ SET abalance = abalance + 1 WHERE aid = :aid`:
 - **Two log syncs per UPDATE or DELETE**, where an INSERT has one: the old
   version's pointer is stamped in place, and that stamp is synced before the
   transaction's own commit record. Together the two account for about 37% of
-  the UPDATE's server time here. A design that merges them into one sync is
-  written down; it changes crash ordering across four layers and is waiting
-  on review.
+  the UPDATE's server time here. Since 1.2.7 an autocommit UPDATE or DELETE
+  with no `RETURNING` and no foreign-key work takes one sync (see `mvcc.md`
+  §8); the figures on this page were measured before that and have not been
+  taken again.
 - The rest is row lookup through the filter tier, version stamping and
   statement handling.
 

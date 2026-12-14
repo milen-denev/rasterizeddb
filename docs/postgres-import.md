@@ -197,7 +197,8 @@ reported, not imported.
 | `text`, `name`, `citext`, `xml` | `TEXT` | |
 | `"char"` | `TEXT` | PostgreSQL's one-byte type, not `character(1)` |
 | `uuid` | `UUID` | |
-| `inet`, `cidr` | `INET` | same address and netmask |
+| `inet` | `INET` | same address and netmask |
+| `cidr` | `CIDR` | same network; stays `cidr` to drivers and `pg_dump` |
 | `bytea` | `BYTEA` | |
 | `timestamp`, `timestamptz` | `TIMESTAMP` | microseconds since the epoch, UTC |
 | `date` | `TIMESTAMP` | at midnight; there is no date-only type |
