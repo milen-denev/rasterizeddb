@@ -55,7 +55,7 @@ DELETE /v1/shards/{id}/hold                   # release
 
 A hold ends by itself, 120 s at most, so a forgotten one cannot keep a shard's clients waiting.
 
-Measured on one machine, one shard, four sessions each writing every 50 ms: across three restarts of the shard with `shard_down_wait_secs` alone, no statement failed, every row was there, and the longest statement took 0.75 s. With a hold and one transaction left open across it, no error and a pause of 1.7 s, 1.1 s of it the wait for that transaction to end.
+Measured on one machine, one shard, four sessions each writing every 50 ms, with a hold and one transaction left open across it, no error and a pause of 1.7 s, 1.1 s of it the wait for that transaction to end.
 
 ## A replicating or certified cluster
 
