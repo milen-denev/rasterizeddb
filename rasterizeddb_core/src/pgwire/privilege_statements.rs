@@ -880,12 +880,22 @@ pub(crate) async fn owns_placed_table(
     tx: Option<crate::core::mvcc::transaction::TxId>,
     stmt: &str,
 ) -> bool {
-    let Some(table) = crate::core::storage::sql::placed_table(stmt) else {
-        return false;
-    };
-    match privileges::load_shared(database, tx).await {
-        Ok(rows) => privileges::owns(&rows, me, &table),
-        Err(_) => false,
+    // Without storage pools no statement places a table, so nobody owns
+    // one such a statement names.
+    #[cfg(not(feature = "storage_pools"))]
+    {
+        let _ = (database, me, tx, stmt);
+        false
+    }
+    #[cfg(feature = "storage_pools")]
+    {
+        let Some(table) = crate::core::storage::sql::placed_table(stmt) else {
+            return false;
+        };
+        match privileges::load_shared(database, tx).await {
+            Ok(rows) => privileges::owns(&rows, me, &table),
+            Err(_) => false,
+        }
     }
 }
 
