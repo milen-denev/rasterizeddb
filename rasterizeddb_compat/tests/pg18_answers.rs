@@ -20,7 +20,9 @@ async fn every_recorded_query_answers_as_postgresql_does() {
 
     let mut wrong = Vec::new();
     let mut asked = 0;
-    for entry in include_str!("pg18_answers.txt").split("\n\n") {
+    // A Windows checkout may end its lines with a carriage return.
+    let recorded = include_str!("pg18_answers.txt").replace("\r\n", "\n");
+    for entry in recorded.split("\n\n") {
         let Some((query, expected)) = entry.trim_end_matches('\n').split_once('\n') else {
             // A query that answers one empty string, or no row.
             let query = entry.trim();
@@ -37,7 +39,7 @@ async fn every_recorded_query_answers_as_postgresql_does() {
         let got = ask(&client, query).await;
         let reads = |got: &str| match (expected.strip_prefix('!'), got.strip_prefix('!')) {
             (Some(code), Some(refusal)) => refusal.starts_with(code),
-            _ => got == expected,
+            _ => got == expected || one_number(got, expected),
         };
         if !reads(&got) && !DIFFERENT.iter().any(|(q, _)| *q == query) {
             wrong.push(format!("{query}\n   got {got}\n  want {expected}"));
@@ -45,6 +47,19 @@ async fn every_recorded_query_answers_as_postgresql_does() {
     }
     assert!(asked > 350, "only {asked} queries were read from the file");
     assert!(wrong.is_empty(), "{} of {asked} differ:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// Whether both are one floating-point number, apart by no more than the
+/// last digits: `erf`, `gamma` and the rest are the platform's, and were
+/// recorded on glibc.
+fn one_number(got: &str, expected: &str) -> bool {
+    if !expected.contains('.') || expected.len() < 12 {
+        return false;
+    }
+    match (got.parse::<f64>(), expected.parse::<f64>()) {
+        (Ok(a), Ok(b)) => (a - b).abs() <= b.abs() * 1e-14,
+        _ => false,
+    }
 }
 
 async fn ask(client: &tokio_postgres::Client, query: &str) -> String {
