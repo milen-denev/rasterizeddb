@@ -14,15 +14,15 @@ What the Stalwart mail server's search and message storage need, aggregates and 
 
 Checked against answers recorded from PostgreSQL 18, 384 of them, kept as a test.
 
-- **SQL/JSON**: `JSON_VALUE`, `JSON_QUERY`, `JSON_EXISTS`, `JSON_TABLE`, `JSON_OBJECT`, `JSON_ARRAY`, `JSON_OBJECTAGG`, `JSON_ARRAYAGG`, `JSON_SCALAR`, `JSON_SERIALIZE`, `x IS JSON`, and `jsonb_path_exists`, `_match`, `_query`, `_query_array` and `_query_first` over the whole path language. `json_object_agg` and its `_strict` and `_unique` forms, `jsonb_set_lax`, `#-`.
+- **SQL/JSON**: `JSON_VALUE`, `JSON_QUERY`, `JSON_EXISTS`, `JSON_TABLE`, `JSON_OBJECT`, `JSON_ARRAY`, `JSON_OBJECTAGG`, `JSON_ARRAYAGG`, `JSON_SCALAR`, `JSON_SERIALIZE`, `x IS JSON`, and `jsonb_path_exists`, `_match`, `_query`, `_query_array` and `_query_first` over the path language except its date and time methods (`.datetime()`, `.date()`, `.time()`, `.timestamp()` and their zoned forms) and `.decimal()`. `json_object_agg` and its `_strict` and `_unique` forms, `jsonb_set_lax`, `#-`.
 - **Aggregates**: `rank(…) WITHIN GROUP` and its kin, `corr`, `covar_pop`, `covar_samp`, `regr_*`, `any_value`, `bit_and`, `bit_or`, `bit_xor`, `range_intersect_agg`, and `string_agg` over `bytea`.
 - **Text**: `regexp_match`, `regexp_matches`, `regexp_instr`, `regexp_split_to_table`, `string_to_table`, `to_number`, `normalize`, `casefold`, `unistr`, `parse_ident`, `quote_nullable`, `to_bin`, `to_oct`.
 - **Full text**: `ts_headline`, `ts_rank_cd`, `ts_delete`, `ts_filter`, `ts_stat`, `strip`, `numnode`, `querytree`, `tsquery_phrase`, `array_to_tsvector`.
 - **Numbers, dates, networks and the rest**: `erf`, `erfc`, `gamma`, `lgamma`, the trigonometric functions in degrees, `random(lo, hi)`, `random_normal`, `bit_count`, `crc32`, `crc32c`; `date_bin`, `date_add`, `date_subtract`, `make_time`, `make_timestamptz`; `network`, `broadcast`, `netmask`, `masklen` and the other `inet` functions; `array_positions`, `array_reverse`, `array_sort`; `pg_size_bytes`.
-- **Spellings**: `BETWEEN SYMMETRIC`, `FETCH FIRST n ROWS WITH TIES`, `VALUES (…)` as a statement, `ARRAY[[1, 2], [3, 4]]`.
+- **Spellings**: `BETWEEN SYMMETRIC`, `FETCH FIRST n ROWS WITH TIES` (with an `ORDER BY` of columns or aliases, and no `GROUP BY`, `DISTINCT` or set operation), `VALUES (…)` as a statement, `ARRAY[[1, 2], [3, 4]]`.
 - **From other databases**: `median`, `max_by`, `min_by` (also `arg_max`, `arg_min`), `time_bucket`, `date_diff`, `try_cast`, `approx_count_distinct` (which counts exactly), `log2`, `ends_with`. PostgreSQL has none of these.
 - **`ROLLUP`, `CUBE` and `GROUPING SETS`** inside a derived table, a `WITH`, an `INSERT … SELECT` and a branch of a `UNION`.
-- **Still missing**: multirange types and `range_agg`, `NESTED PATH` and `PASSING` in `JSON_TABLE`, `WITH UNIQUE KEYS` in `JSON_OBJECT`, `JSON_ARRAY(SELECT …)`, `row_to_json` of a whole row, the XML functions.
+- **Still missing**: multirange types and `range_agg`; `NESTED PATH` in `JSON_TABLE`, and `PASSING` in `JSON_TABLE`, `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS`; `WITH UNIQUE KEYS` in `JSON_OBJECT`; `JSON_ARRAY(SELECT …)`; `row_to_json` of a whole row; `json_to_record` and `json_to_recordset`; the weights argument of `setweight` and `ts_stat`, and weights in a `tsquery`; alternation, lazy quantifiers and quantified groups in regular expressions, in the new functions as in the old; the XML functions.
 
 ### Speed
 
