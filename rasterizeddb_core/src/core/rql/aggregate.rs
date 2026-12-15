@@ -3931,7 +3931,16 @@ impl<'p> Folder<'p> {
         let mut cellwise = std::mem::take(&mut self.cellwise);
         let folded = cellwise.begin(sources, chunk).and_then(|()| self.push_chunk_with(&mut cellwise, sources, chunk));
         self.cellwise = cellwise;
-        folded
+        folded?;
+        // No scan batch follows to notice that the groups made here passed
+        // the statement's budget, or that it was told to stop.
+        if let Some(cancel) = self.cancel.as_ref() {
+            cancel.charge(std::mem::take(&mut self.uncharged));
+            if let Some(reason) = cancel.tripped() {
+                return Err(reason.eval_error().to_string());
+            }
+        }
+        Ok(())
     }
 
     fn push_chunk_with(

@@ -299,7 +299,7 @@ const FROM_CELLS: &[&str] = &[
     "SELECT COUNT(*) FILTER (WHERE s IN ('x1', 'x2')), COUNT(*) FILTER (WHERE s LIKE 'x%' AND k > 2), \
      COUNT(*) FILTER (WHERE i32c BETWEEN -5 AND 5), COUNT(*) FILTER (WHERE i8c > i16c), MAX(s2) FILTER (WHERE s = 'x3') FROM t",
     "SELECT COUNT(*) FILTER (WHERE ts >= '2024-06-01 00:00:00+00'), COUNT(*) FILTER (WHERE ts < now() - interval '1 day'), \
-     COUNT(*) FILTER (WHERE ts::date = DATE '2024-03-15'), COUNT(*) FILTER (WHERE n > 1.5 AND f < 10), COUNT(*) FILTER (WHERE r = 2.5) FROM t",
+     COUNT(*) FILTER (WHERE ts::date = '2024-03-15'::date), COUNT(*) FILTER (WHERE n > 1.5 AND f < 10), COUNT(*) FILTER (WHERE r = 2.5) FROM t",
     "SELECT COUNT(DISTINCT i8c) FILTER (WHERE i32c > 0), AVG(n) FILTER (WHERE i32c > 0), SUM(n * 2) FILTER (WHERE i32c > 0), \
      stddev(i16c) FILTER (WHERE i16c BETWEEN -50 AND 50), bool_or(flag) FILTER (WHERE k = 1) FROM t",
     "SELECT COUNT(*) FILTER (WHERE k > 100), SUM(i8c) FILTER (WHERE k > 100), MAX(s) FILTER (WHERE k > 100), COUNT(*) FROM t",
