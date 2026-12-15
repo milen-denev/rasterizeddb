@@ -270,6 +270,54 @@ const FROM_CELLS: &[&str] = &[
      MIN(i8c), MAX(u8c), MIN(i16c), MAX(u16c), MIN(u32c), MAX(i32c), COUNT(i8c) FROM t WHERE i8c IS NOT NULL AND u8c IS NOT NULL \
      AND i16c IS NOT NULL AND u16c IS NOT NULL AND i32c IS NOT NULL AND u32c IS NOT NULL AND i64c IS NOT NULL AND u64c IS NOT NULL",
     "SELECT SUM(i64c), SUM(u64c), MIN(k), MAX(k), SUM(k), MIN(id), MAX(id) FROM t WHERE i64c BETWEEN -1000 AND 1000 AND u64c < 1000",
+    // Filters, computed arguments and computed keys, evaluated over cells
+    // (`aggregate::cellwise`): each comparison the mask reads its column for,
+    // NULLs among the rows; what it evaluates; `AND`, `OR` and `NOT` over
+    // unknowns; and a part that would fail on a row an earlier one refuses.
+    "SELECT upper(s) AS g, COUNT(*) FROM t GROUP BY upper(s) ORDER BY g",
+    "SELECT MAX(s || 'z'), MIN(i32c) FROM t",
+    "SELECT COUNT(*) FILTER (WHERE i32c > 0), SUM(i8c) FROM t",
+    "SELECT SUM(i8c + 1), COUNT(*) FROM t",
+    "SELECT COUNT(*) FILTER (WHERE i32c > 0) + 1, SUM(i8c) FROM t",
+    "SELECT SUM(i8c + 1) * 2, COUNT(*) FROM t",
+    "SELECT SUM(n * (k + 1)), COUNT(*) FROM t",
+    "SELECT SUM(abs(n) * 2), COUNT(n * f) FROM t WHERE f IS NOT NULL",
+    "SELECT k + 1 AS g, COUNT(*) FROM t GROUP BY k + 1 ORDER BY g",
+    "SELECT COUNT(*), MAX(id) FROM t GROUP BY k + 1 ORDER BY MAX(id)",
+    "SELECT i8c, COUNT(*) FROM t GROUP BY i8c HAVING SUM(u8c + 1) > 0 ORDER BY i8c",
+    "SELECT i8c, COUNT(*) FROM t GROUP BY i8c HAVING COUNT(*) FILTER (WHERE u8c > 9) > 2 ORDER BY i8c",
+    "SELECT COUNT(*) FILTER (WHERE i8c = 3), COUNT(*) FILTER (WHERE i8c <> 3), COUNT(*) FILTER (WHERE i8c < 3), \
+     COUNT(*) FILTER (WHERE i8c <= 3), COUNT(*) FILTER (WHERE i8c > 3), COUNT(*) FILTER (WHERE i8c >= 3), COUNT(*) FROM t",
+    "SELECT COUNT(*) FILTER (WHERE 3 < u16c), COUNT(*) FILTER (WHERE 10 >= u64c), COUNT(*) FILTER (WHERE i64c = -7), \
+     SUM(u32c) FILTER (WHERE u32c < 90), MIN(i16c) FILTER (WHERE i16c > -40), COUNT(i32c) FILTER (WHERE u8c > 20) FROM t",
+    "SELECT COUNT(*) FILTER (WHERE i32c IS NULL), COUNT(*) FILTER (WHERE s IS NOT NULL), COUNT(n) FILTER (WHERE f IS NULL), \
+     COUNT(*) FILTER (WHERE flag), COUNT(*) FILTER (WHERE NOT flag), COUNT(*) FILTER (WHERE flag IS NOT TRUE) FROM t",
+    "SELECT COUNT(*) FILTER (WHERE NOT (i32c > 0 AND u8c > 50)), COUNT(*) FILTER (WHERE NOT (i32c > 0 OR u8c > 50)), \
+     COUNT(*) FILTER (WHERE NOT (i32c > 0) OR s = 'x5'), COUNT(*) FILTER (WHERE (i32c > 0 OR s = 'x5') AND NOT (u8c = 7)) FROM t",
+    "SELECT SUM(n) FILTER (WHERE k <> 0 AND 100 / k > 20), COUNT(*) FILTER (WHERE k = 0 OR 100 / k > 20), \
+     SUM(100 / k) FILTER (WHERE k <> 0) FROM t",
+    "SELECT COUNT(*) FILTER (WHERE s IN ('x1', 'x2')), COUNT(*) FILTER (WHERE s LIKE 'x%' AND k > 2), \
+     COUNT(*) FILTER (WHERE i32c BETWEEN -5 AND 5), COUNT(*) FILTER (WHERE i8c > i16c), MAX(s2) FILTER (WHERE s = 'x3') FROM t",
+    "SELECT COUNT(*) FILTER (WHERE ts >= '2024-06-01 00:00:00+00'), COUNT(*) FILTER (WHERE ts < now() - interval '1 day'), \
+     COUNT(*) FILTER (WHERE ts::date = DATE '2024-03-15'), COUNT(*) FILTER (WHERE n > 1.5 AND f < 10), COUNT(*) FILTER (WHERE r = 2.5) FROM t",
+    "SELECT COUNT(DISTINCT i8c) FILTER (WHERE i32c > 0), AVG(n) FILTER (WHERE i32c > 0), SUM(n * 2) FILTER (WHERE i32c > 0), \
+     stddev(i16c) FILTER (WHERE i16c BETWEEN -50 AND 50), bool_or(flag) FILTER (WHERE k = 1) FROM t",
+    "SELECT COUNT(*) FILTER (WHERE k > 100), SUM(i8c) FILTER (WHERE k > 100), MAX(s) FILTER (WHERE k > 100), COUNT(*) FROM t",
+    "SELECT k, COUNT(*) FILTER (WHERE i32c > 0), SUM(u8c) FILTER (WHERE i32c > 0), MAX(s) FILTER (WHERE flag), \
+     COUNT(*) FROM t GROUP BY k ORDER BY k",
+    "SELECT s, COUNT(*) FILTER (WHERE s2 IS NULL), SUM(n * k) FILTER (WHERE k > 3), AVG(i8c) FROM t GROUP BY s ORDER BY s",
+    "SELECT COUNT(*) FILTER (WHERE i32c > 0)::float8 / COUNT(*), COALESCE(SUM(u8c) FILTER (WHERE k = 2), 0) FROM t",
+    "SELECT SUM(CASE WHEN i32c > 0 THEN 1 ELSE 0 END), COUNT(CASE WHEN s = 'x5' THEN 1 END), SUM(CASE WHEN flag THEN u8c END), \
+     SUM(k * k), SUM(COALESCE(i8c, 1)), MAX(lower(s)), MIN(length(s2)) FROM t",
+    "SELECT date_trunc('month', ts) AS m, COUNT(*), SUM(i8c) FROM t GROUP BY date_trunc('month', ts) ORDER BY m",
+    "SELECT date_trunc('year', ts) AS y, k, COUNT(*) FILTER (WHERE i8c > 0) FROM t GROUP BY y, k ORDER BY y, k",
+    "SELECT extract(month FROM ts) AS m, COUNT(*) FROM t GROUP BY extract(month FROM ts) ORDER BY m",
+    "SELECT CASE WHEN i32c < 0 THEN 'neg' WHEN i32c >= 0 THEN 'pos' END AS g, COUNT(*), SUM(k) FROM t GROUP BY g ORDER BY g",
+    "SELECT COALESCE(i8c, 0) AS g, COUNT(*), MIN(f) FROM t GROUP BY g ORDER BY g",
+    "SELECT n * 2 AS g, COUNT(*) FROM t GROUP BY g ORDER BY g",
+    "SELECT f / 2 AS g, COUNT(*) FROM t GROUP BY g ORDER BY g",
+    "SELECT i8c % 5 + k AS g, length(s) AS l, COUNT(*) FROM t GROUP BY g, l ORDER BY g, l",
+    "SELECT id % 10 AS g, COUNT(*), MAX(id + 1) FROM t GROUP BY g ORDER BY g",
     // A NUMERIC argument computed from NUMERIC and integer columns and
     // constants runs as a program over the cells (`rql::agg_program`):
     // ungrouped, grouped by a fixed key and by a string, in a HAVING, and
@@ -290,31 +338,12 @@ const PROGRAMS: std::ops::Range<usize> = FROM_CELLS.len() - 8..FROM_CELLS.len();
 /// Aggregates that read more of a row than cells, and so fold from rows
 /// whatever the switch says.
 const FROM_ROWS: &[&str] = &[
-    "SELECT upper(s) AS g, COUNT(*) FROM t GROUP BY upper(s) ORDER BY g",
-    "SELECT MAX(s || 'z'), MIN(i32c) FROM t",
-    "SELECT COUNT(*) FILTER (WHERE i32c > 0), SUM(i8c) FROM t",
-    "SELECT SUM(i8c + 1), COUNT(*) FROM t",
-    // A computed item whose input filters, computes its argument, or keeps
-    // its values in order.
-    "SELECT COUNT(*) FILTER (WHERE i32c > 0) + 1, SUM(i8c) FROM t",
-    "SELECT SUM(i8c + 1) * 2, COUNT(*) FROM t",
-    // A NUMERIC argument with a part no program computes: integer
-    // arithmetic of its own, a function, a float. The float product is
-    // counted, not summed: `n * f` is not one of the quarters and halves
-    // `row` writes, so its sum has the last bits of the order the rows
-    // reach it in, and both runs of this statement fold rows off a scan on
-    // several threads. It differed in the full suite on all four CI
-    // platforms (run 177) and not in a run of these tests alone.
-    "SELECT SUM(n * (k + 1)), COUNT(*) FROM t",
-    "SELECT SUM(abs(n) * 2), COUNT(n * f) FROM t WHERE f IS NOT NULL",
     "SELECT COALESCE(string_agg(s, ',' ORDER BY id), '') FROM t WHERE id < 40",
-    "SELECT k + 1 AS g, COUNT(*) FROM t GROUP BY k + 1 ORDER BY g",
-    // A computed key the statement does not return, and aggregates only its
-    // HAVING reads that are more than a column.
-    "SELECT COUNT(*), MAX(id) FROM t GROUP BY k + 1 ORDER BY MAX(id)",
-    "SELECT i8c, COUNT(*) FROM t GROUP BY i8c HAVING SUM(u8c + 1) > 0 ORDER BY i8c",
-    "SELECT i8c, COUNT(*) FROM t GROUP BY i8c HAVING COUNT(*) FILTER (WHERE u8c > 9) > 2 ORDER BY i8c",
     "SELECT array_agg(i8c ORDER BY id) FROM t WHERE id < 40",
+    // An answer its columns do not fix.
+    "SELECT COUNT(*) FILTER (WHERE random() >= 0), SUM(i8c) FROM t",
+    "SELECT COUNT(random()), SUM(i8c) FROM t",
+    "SELECT random() < 2 AS g, COUNT(*) FROM t GROUP BY g",
 ];
 
 async fn differential(in_memory: bool) {
@@ -341,6 +370,15 @@ async fn differential(in_memory: bool) {
         }
         // An error is the same error: a sum past its type.
         same_both_ways(&db, None, "SELECT SUM(u64c), SUM(i64c) FROM t WHERE u64c > 10 OR i64c > 10", true, &note).await;
+        // A filter's, an argument's and a key's, in some rows of many.
+        for sql in [
+            "SELECT COUNT(*) FILTER (WHERE 100 / k > 1) FROM t",
+            "SELECT SUM(100 / k) FROM t",
+            "SELECT 100 / k AS g, COUNT(*) FROM t GROUP BY g",
+        ] {
+            let reply = same_both_ways(&db, None, sql, true, &note).await;
+            assert!(String::from_utf8_lossy(&reply).contains("division by zero"), "{note}{sql}: {}", String::from_utf8_lossy(&reply));
+        }
         // And a program's: a zero divisor, in some rows of many.
         let reply = same_both_ways(&db, None, "SELECT SUM(n / k), COUNT(*) FROM t", true, &note).await;
         assert!(String::from_utf8_lossy(&reply).contains("division by zero"), "{note}{}", String::from_utf8_lossy(&reply));
@@ -349,7 +387,11 @@ async fn differential(in_memory: bool) {
         for sql in FROM_CELLS[PROGRAMS].iter().chain(&["SELECT SUM(n / k), COUNT(*) FROM t"]) {
             let programmed = run(&db, sql).await;
             crate::core::rql::agg_program::set_enabled(false);
+            column_scan::set_enabled(false);
             let (evaluated, folds) = run_in(&db, None, sql).await;
+            column_scan::set_enabled(true);
+            let over_cells = run(&db, sql).await;
+            assert!(over_cells == evaluated, "{note}{sql}: evaluated over cells, not as over rows");
             crate::core::rql::agg_program::set_enabled(true);
             // And a column at a time or a row at a time, the same bytes.
             crate::simds::cpu::set_kernels_enabled(false);
@@ -361,7 +403,7 @@ async fn differential(in_memory: bool) {
                 String::from_utf8_lossy(&programmed),
                 String::from_utf8_lossy(&by_rows)
             );
-            assert_eq!(folds, 0, "{note}{sql}: folded from cells with no program to read them");
+            assert_eq!(folds, 0, "{note}{sql}: folded from cells while that is off");
             assert!(
                 programmed == evaluated,
                 "{note}{sql}: a program {:?}, the expression {:?}",

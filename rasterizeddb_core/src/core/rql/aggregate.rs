@@ -22,6 +22,9 @@ use crate::core::value_codec::DECIMAL_SCALE;
 use crate::core::value_codec;
 use crate::memory_pool::{MEMORY_POOL, MemoryBlock};
 
+mod cellwise;
+use cellwise::{Cellwise, Input, Which};
+
 tokio::task_local! {
     /// Set around a session the MySQL front end opens
     /// (`pgwire::proxied::BridgeOptions::lenient_booleans`): its statements
@@ -2994,46 +2997,42 @@ fn fold_with(plan: &AggregatePlan, rows: &[Row], byte_table: bool) -> Result<Vec
 }
 
 /// Whether the fold reads each row only as the stored bytes of plain
-/// columns: no computed grouping key, and every aggregate (the HAVING
-/// condition's too) a function of one column or of none, with no `FILTER`,
-/// no computed argument and no values kept in order. Everything else
-/// evaluates an expression against the row, or keeps what the row's other
-/// columns say, and needs the row.
+/// columns: every aggregate (the HAVING condition's too) a function of one
+/// column or of none, with no values kept in order, and each `FILTER`,
+/// computed argument and computed grouping key one that `cellwise` evaluates
+/// over cells. Everything else evaluates an expression against the row, or
+/// keeps what the row's other columns say, and needs the row.
 ///
 /// An allowlist over [`AggregatePlan`] and [`SelectItem`]: `group_by` keys
-/// that are not computed are plain columns; `order_by`, `limit` and `offset`
+/// that are not computed are plain columns, and the computed ones, the
+/// filters and the computed arguments are `cellwise`'s to refuse; `order_by`, `limit` and `offset`
 /// shape the folded output and read no row; `distinct` is the accumulator's
 /// own business (`Acc::Distinct` is fed bytes); a `call` matters only to the
 /// collecting functions, which are refused. A computed item is admitted when
 /// each of its inputs would be as an aggregate of its own. A select item of
 /// any other kind than those, a grouping column or a literal is refused.
-fn reads_only_cells(plan: &AggregatePlan, programs: &Programs) -> bool {
-    // A computed argument is read from cells when it runs as a program,
-    // which reads plain columns and nothing else of the row.
-    let plain = |item: &SelectItem, program: bool| match item {
-        SelectItem::Aggregate { func, filter: None, arg_expr, .. } => !func.collects() && (arg_expr.is_none() || program),
+fn reads_only_cells(plan: &AggregatePlan, cellwise: &Cellwise) -> bool {
+    let plain = |item: &SelectItem| match item {
+        SelectItem::Aggregate { func, .. } => !func.collects(),
         _ => false,
     };
     // An expression over finished aggregates (`COUNT(*)::integer`, which
     // every SQL Server `COUNT` becomes, or `SUM(a) / COUNT(*)`) reads no row
     // itself: it runs once per group on the results. Only its inputs read
     // rows, and they read them as an aggregate does.
-    let plain_input = |input: &ComputedInput, program: bool| {
-        input.filter.is_none() && (input.arg_expr.is_none() || program) && !input.func.collects()
-    };
-    plan.computed_keys.is_empty()
+    !cellwise.refused()
         && plan.items.iter().enumerate().all(|(i, item)| match item {
-            SelectItem::Aggregate { .. } => plain(item, programs.item(i).is_some()),
-            SelectItem::Computed { inputs, .. } => {
-                inputs.iter().enumerate().all(|(j, input)| plain_input(input, programs.input(i, j).is_some()))
-            }
+            SelectItem::Aggregate { .. } => plain(item),
+            SelectItem::Computed { inputs, .. } => inputs.iter().all(|input| !input.func.collects()),
             SelectItem::Column { .. } | SelectItem::Literal { .. } => true,
-            SelectItem::Scalar { .. } | SelectItem::Window { .. } | SelectItem::RowExpr { .. } => false,
+            // The select item a computed key is shown in: echoed from the key.
+            SelectItem::RowExpr { .. } => plan.computed_keys.iter().any(|k| k.item == Some(i)),
+            SelectItem::Scalar { .. } | SelectItem::Window { .. } => false,
         })
         && plan
             .having
             .as_ref()
-            .is_none_or(|h| h.aggregates.iter().enumerate().all(|(j, item)| plain(item, programs.having(j).is_some())))
+            .is_none_or(|h| h.aggregates.iter().all(plain))
 }
 
 /// Where each column a fold reads sits in a cell scan's chunks.
@@ -3263,7 +3262,7 @@ pub fn cell_sources(
     null_flags: &[(u64, u64)],
 ) -> Option<CellSources> {
     let folder = Folder::new(plan);
-    if !reads_only_cells(plan, &folder.programs) {
+    if !reads_only_cells(plan, &folder.cellwise) {
         return None;
     }
     let mut slots = Vec::with_capacity(folder.positions.wanted.len());
@@ -3294,7 +3293,7 @@ pub fn cell_sources(
                 CellKind::Flag => true,
             }
     });
-    readable.then_some(CellSources { slots })
+    (readable && folder.cellwise.readable(&slots)).then_some(CellSources { slots })
 }
 
 /// A program's value for a row of cells, as the cell the row fold's
@@ -3447,6 +3446,9 @@ pub struct Folder<'p> {
     having_slots: Vec<Option<usize>>,
     /// The aggregates whose computed `NUMERIC` argument runs as a program.
     programs: Programs,
+    /// What the fold over cells evaluates: filters, computed arguments and
+    /// computed keys.
+    cellwise: Cellwise,
     positions: ColumnPositions,
     /// A single grouping column one byte wide — `BOOL`, `I8`, `U8` — has at
     /// most 257 keys: its 256 values and NULL. Those are found by indexing a
@@ -3670,6 +3672,7 @@ impl<'p> Folder<'p> {
         } else {
             Programs::default()
         };
+        let cellwise = Cellwise::compile(plan, &programs, &mut slot_of);
         let positions = ColumnPositions::new(wanted);
 
         let byte_slot = match (key_sources.as_slice(), plan.group_by.first()) {
@@ -3730,6 +3733,7 @@ impl<'p> Folder<'p> {
             item_slots,
             having_slots,
             programs,
+            cellwise,
             positions,
             byte_slot,
             byte_groups: [u32::MAX; 257],
@@ -3872,44 +3876,8 @@ impl<'p> Folder<'p> {
                         // A computed key has no scanned column: its bytes come
                         // from evaluating the expression against the row.
                         KeySource::Computed(k) => {
-                            match crate::core::rql::expr::eval(&k.expr, row, &k.schema)? {
-                                crate::core::rql::expr::Value::Null => {
-                                    push_key_part(&mut self.key, plain.as_deref_mut(), None, false)
-                                }
-                                crate::core::rql::expr::Value::Data { bytes, db_type } => {
-                                    let canonical = crate::core::value_codec::canonical_float_cell(&db_type, &bytes);
-                                    push_key_part(
-                                        &mut self.key,
-                                        plain.as_deref_mut(),
-                                        Some(canonical.as_deref().unwrap_or(&bytes)),
-                                        *document && db_type == DbType::JSONB,
-                                    );
-                                    let pushed = canonical.as_deref().unwrap_or(&bytes).len();
-                                    // What the group shows is the value as it is,
-                                    // and a NUMERIC at its expression's display
-                                    // scale, in a cell carrying it: evaluated at
-                                    // the engine's nine places, `EXTRACT(DOW FROM
-                                    // ts)` showed 5.000000000 where PostgreSQL
-                                    // shows 5. The key itself stays as it was.
-                                    let shown = if db_type == DbType::DECIMAL && bytes.len() == 16 {
-                                        crate::core::rql::expr::display_scale(&k.expr)
-                                            .filter(|s| *s != DECIMAL_SCALE)
-                                            .and_then(|s| {
-                                                let m = i128::from_le_bytes(bytes.as_slice().try_into().ok()?);
-                                                let v = crate::core::rql::pg_numeric::PgNum::new(m, DECIMAL_SCALE)?.round_to(s)?;
-                                                Some(crate::core::value_codec::decimal_cell_with_scale(v.m, v.s))
-                                            })
-                                    } else {
-                                        canonical.as_ref().map(|_| bytes.clone())
-                                    };
-                                    if let (Some(shown), Some(plain)) = (shown, plain.as_deref_mut()) {
-                                        let n = plain.len() - 4 - pushed;
-                                        plain.truncate(n);
-                                        plain.extend_from_slice(&(shown.len() as u32).to_le_bytes());
-                                        plain.extend_from_slice(&shown);
-                                    }
-                                }
-                            }
+                            let value = crate::core::rql::expr::eval(&k.expr, row, &k.schema)?;
+                            push_computed_key_part(&mut self.key, plain.as_deref_mut(), &value, &k.expr, *document);
                         }
                         KeySource::Column(slot) => push_column_key_part(
                             &mut self.key,
@@ -3956,15 +3924,28 @@ impl<'p> Folder<'p> {
         sources: &CellSources,
         chunk: &crate::core::processor::column_scan::ColumnChunk,
     ) -> Result<(), String> {
-        let plan = self.plan;
         if sources.slots.len() != self.positions.wanted.len() {
             return Err("a cell fold was given another plan's columns".to_string());
         }
+        // Out of `self` while the accumulators are written.
+        let mut cellwise = std::mem::take(&mut self.cellwise);
+        let folded = cellwise.begin(sources, chunk).and_then(|()| self.push_chunk_with(&mut cellwise, sources, chunk));
+        self.cellwise = cellwise;
+        folded
+    }
+
+    fn push_chunk_with(
+        &mut self,
+        cellwise: &mut Cellwise,
+        sources: &CellSources,
+        chunk: &crate::core::processor::column_scan::ColumnChunk,
+    ) -> Result<(), String> {
+        let plan = self.plan;
         // No grouping key: every row is the one group, so each aggregate
         // takes its whole column at once.
         if self.key_sources.is_empty()
             && self.byte_slot.is_none()
-            && crate::core::processor::column_scan::whole_columns()
+            && (crate::core::processor::column_scan::whole_columns() || !cellwise.is_empty())
         {
             if chunk.rows == 0 {
                 return Ok(());
@@ -3997,7 +3978,18 @@ impl<'p> Folder<'p> {
             let stride = self.stride;
             for (i, item) in plan.items.iter().enumerate() {
                 match item {
-                    SelectItem::Aggregate { arg, .. } => match (programs.item(i), arg) {
+                    SelectItem::Aggregate { arg, arg_expr, .. } => match (programs.item(i), arg) {
+                        (program, _)
+                            if cellwise.fold(
+                                Which::Item(i),
+                                run,
+                                stride,
+                                i,
+                                None,
+                                Input { arg, arg_expr, slot: self.item_slots[i], program },
+                                sources,
+                                chunk,
+                            )? => {}
                         (Some(p), Some(f)) => fold_program(run, stride, i, None, p, &f.db_type, sources, chunk)?,
                         _ => fold(&mut run[i], arg, self.item_slots[i]),
                     },
@@ -4005,6 +3997,17 @@ impl<'p> Folder<'p> {
                         for (j, input) in inputs.iter().enumerate() {
                             let at = self.computed_at[i] + j;
                             match (programs.input(i, j), &input.arg) {
+                                (program, arg)
+                                    if cellwise.fold(
+                                        Which::Input(i, j),
+                                        run,
+                                        stride,
+                                        at,
+                                        None,
+                                        Input { arg, arg_expr: &input.arg_expr, slot: self.computed_slots[i][j], program },
+                                        sources,
+                                        chunk,
+                                    )? => {}
                                 (Some(p), Some(f)) => fold_program(run, stride, at, None, p, &f.db_type, sources, chunk)?,
                                 _ => fold(&mut run[at], &input.arg, self.computed_slots[i][j]),
                             }
@@ -4015,11 +4018,22 @@ impl<'p> Folder<'p> {
             }
             if let Some(h) = plan.having.as_ref() {
                 for (j, item) in h.aggregates.iter().enumerate() {
-                    let SelectItem::Aggregate { arg, .. } = item else { continue };
+                    let SelectItem::Aggregate { arg, arg_expr, .. } = item else { continue };
                     if self.n_items + j >= stride {
                         continue;
                     }
                     match (programs.having(j), arg) {
+                        (program, _)
+                            if cellwise.fold(
+                                Which::Having(j),
+                                run,
+                                stride,
+                                self.n_items + j,
+                                None,
+                                Input { arg, arg_expr, slot: self.having_slots.get(j).copied().flatten(), program },
+                                sources,
+                                chunk,
+                            )? => {}
                         (Some(p), Some(f)) => fold_program(run, stride, self.n_items + j, None, p, &f.db_type, sources, chunk)?,
                         _ => fold(&mut run[self.n_items + j], arg, self.having_slots.get(j).copied().flatten()),
                     }
@@ -4027,11 +4041,11 @@ impl<'p> Folder<'p> {
             }
             return Ok(());
         }
-        if crate::core::processor::column_scan::whole_columns() {
-            return self.push_chunk_by_groups(sources, chunk);
+        if crate::core::processor::column_scan::whole_columns() || !cellwise.is_empty() {
+            return self.push_chunk_by_groups(cellwise, sources, chunk);
         }
         for r in 0..chunk.rows {
-            let at = self.group_of_cells(sources, chunk, r)?;
+            let at = self.group_of_cells(cellwise, sources, chunk, r)?;
             let cell = |slot: usize| sources.cell(chunk, slot, r);
             let run = &mut self.accs[at * self.stride..(at + 1) * self.stride];
             // `accumulate_aggregate` for an aggregate with no FILTER and no
@@ -4095,6 +4109,7 @@ impl<'p> Folder<'p> {
     /// it: the key [`Folder::push`] builds from the row, from its cells.
     fn group_of_cells(
         &mut self,
+        cellwise: &mut Cellwise,
         sources: &CellSources,
         chunk: &crate::core::processor::column_scan::ColumnChunk,
         r: usize,
@@ -4114,17 +4129,18 @@ impl<'p> Folder<'p> {
         self.key.clear();
         self.plain.clear();
         let mut plain = self.shown.is_some().then_some(&mut self.plain);
-        for (((source, document), legacy_char), float) in self
+        for (k, (((source, document), legacy_char), float)) in self
             .key_sources
             .iter()
             .zip(&self.document_keys)
             .zip(&self.legacy_char_keys)
             .zip(&self.float_keys)
+            .enumerate()
         {
             match source {
-                // `cell_sources` accepts no such plan.
-                KeySource::Computed(_) => {
-                    return Err("a computed grouping key cannot be folded from cells".to_string());
+                KeySource::Computed(computed) => {
+                    let value = cellwise.key(k, computed, sources, chunk, r)?;
+                    push_computed_key_part(&mut self.key, plain.as_deref_mut(), value, &computed.expr, *document);
                 }
                 KeySource::Column(slot) => push_column_key_part(
                     &mut self.key,
@@ -4150,6 +4166,7 @@ impl<'p> Folder<'p> {
     /// did a row at a time, so a float sum has the same bits.
     fn push_chunk_by_groups(
         &mut self,
+        cellwise: &mut Cellwise,
         sources: &CellSources,
         chunk: &crate::core::processor::column_scan::ColumnChunk,
     ) -> Result<(), String> {
@@ -4161,6 +4178,10 @@ impl<'p> Folder<'p> {
             (None, [KeySource::Column(slot)]) if !self.memo_full => {
                 sources.fixed(chunk, *slot).filter(|cells| cells.width <= 8)
             }
+            // A key computed from one column is as fixed by its cell.
+            (None, [KeySource::Computed(_)]) if !self.memo_full => {
+                cellwise.key_slot(0).and_then(|slot| sources.fixed(chunk, slot)).filter(|cells| cells.width <= 8)
+            }
             _ => None,
         };
         match remembered {
@@ -4168,7 +4189,7 @@ impl<'p> Folder<'p> {
                 for r in 0..chunk.rows {
                     let at = if cells.is_null(r) {
                         if self.memo_null == u32::MAX {
-                            self.memo_null = self.group_of_cells(sources, chunk, r)? as u32;
+                            self.memo_null = self.group_of_cells(cellwise, sources, chunk, r)? as u32;
                         }
                         self.memo_null
                     } else {
@@ -4178,7 +4199,7 @@ impl<'p> Folder<'p> {
                         match self.memo.get(&raw) {
                             Some(at) => *at,
                             None => {
-                                let at = self.group_of_cells(sources, chunk, r)? as u32;
+                                let at = self.group_of_cells(cellwise, sources, chunk, r)? as u32;
                                 // Remembered while it is small, and past
                                 // that while the rows repeat their keys:
                                 // TPC-H Q17 has 200 000 part keys over six
@@ -4204,14 +4225,25 @@ impl<'p> Folder<'p> {
             }
             None => {
                 for r in 0..chunk.rows {
-                    gids.push(self.group_of_cells(sources, chunk, r)? as u32);
+                    gids.push(self.group_of_cells(cellwise, sources, chunk, r)? as u32);
                 }
             }
         }
         self.memo_rows += chunk.rows as u64;
         for (i, item) in plan.items.iter().enumerate() {
             match item {
-                SelectItem::Aggregate { arg, .. } => match (self.programs.item(i), arg) {
+                SelectItem::Aggregate { arg, arg_expr, .. } => match (self.programs.item(i), arg) {
+                    (program, _)
+                        if cellwise.fold(
+                            Which::Item(i),
+                            &mut self.accs,
+                            self.stride,
+                            i,
+                            Some(&gids),
+                            Input { arg, arg_expr, slot: self.item_slots[i], program },
+                            sources,
+                            chunk,
+                        )? => {}
                     (Some(p), Some(f)) => {
                         fold_program(&mut self.accs, self.stride, i, Some(&gids), p, &f.db_type, sources, chunk)?
                     }
@@ -4221,6 +4253,17 @@ impl<'p> Folder<'p> {
                     for (j, input) in inputs.iter().enumerate() {
                         let at = self.computed_at[i] + j;
                         match (self.programs.input(i, j), &input.arg) {
+                            (program, arg)
+                                if cellwise.fold(
+                                    Which::Input(i, j),
+                                    &mut self.accs,
+                                    self.stride,
+                                    at,
+                                    Some(&gids),
+                                    Input { arg, arg_expr: &input.arg_expr, slot: self.computed_slots[i][j], program },
+                                    sources,
+                                    chunk,
+                                )? => {}
                             (Some(p), Some(f)) => {
                                 fold_program(&mut self.accs, self.stride, at, Some(&gids), p, &f.db_type, sources, chunk)?
                             }
@@ -4233,12 +4276,23 @@ impl<'p> Folder<'p> {
         }
         if let Some(h) = plan.having.as_ref() {
             for (j, item) in h.aggregates.iter().enumerate() {
-                let SelectItem::Aggregate { arg, .. } = item else { continue };
+                let SelectItem::Aggregate { arg, arg_expr, .. } = item else { continue };
                 if self.n_items + j >= self.stride {
                     continue;
                 }
                 let slot = self.having_slots.get(j).copied().flatten();
                 match (self.programs.having(j), arg) {
+                    (program, _)
+                        if cellwise.fold(
+                            Which::Having(j),
+                            &mut self.accs,
+                            self.stride,
+                            self.n_items + j,
+                            Some(&gids),
+                            Input { arg, arg_expr, slot, program },
+                            sources,
+                            chunk,
+                        )? => {}
                     (Some(p), Some(f)) => {
                         fold_program(&mut self.accs, self.stride, self.n_items + j, Some(&gids), p, &f.db_type, sources, chunk)?
                     }
@@ -4609,6 +4663,47 @@ fn push_column_key_part(
             plain.extend_from_slice(&(b.len() as u32).to_le_bytes());
             plain.extend_from_slice(b);
         }
+    }
+}
+
+/// Appends a computed grouping key's part of a key from the value its
+/// expression gave. Shared by the fold over rows and the fold over cells.
+fn push_computed_key_part(
+    key: &mut Vec<u8>,
+    mut plain: Option<&mut Vec<u8>>,
+    value: &crate::core::rql::expr::Value,
+    expr: &crate::core::rql::expr::Expr,
+    document: bool,
+) {
+    let crate::core::rql::expr::Value::Data { bytes, db_type } = value else {
+        return push_key_part(key, plain, None, false);
+    };
+    let canonical = crate::core::value_codec::canonical_float_cell(db_type, bytes);
+    push_key_part(
+        key,
+        plain.as_deref_mut(),
+        Some(canonical.as_deref().unwrap_or(bytes)),
+        document && *db_type == DbType::JSONB,
+    );
+    let pushed = canonical.as_deref().unwrap_or(bytes).len();
+    // What the group shows is the value as it is, and a NUMERIC at its
+    // expression's display scale, in a cell carrying it: evaluated at the
+    // engine's nine places, `EXTRACT(DOW FROM ts)` showed 5.000000000 where
+    // PostgreSQL shows 5. The key itself stays as it was.
+    let shown = if *db_type == DbType::DECIMAL && bytes.len() == 16 {
+        crate::core::rql::expr::display_scale(expr).filter(|s| *s != DECIMAL_SCALE).and_then(|s| {
+            let m = i128::from_le_bytes(bytes.as_slice().try_into().ok()?);
+            let v = crate::core::rql::pg_numeric::PgNum::new(m, DECIMAL_SCALE)?.round_to(s)?;
+            Some(crate::core::value_codec::decimal_cell_with_scale(v.m, v.s))
+        })
+    } else {
+        canonical.as_ref().map(|_| bytes.clone())
+    };
+    if let (Some(shown), Some(plain)) = (shown, plain) {
+        let n = plain.len() - 4 - pushed;
+        plain.truncate(n);
+        plain.extend_from_slice(&(shown.len() as u32).to_le_bytes());
+        plain.extend_from_slice(&shown);
     }
 }
 
