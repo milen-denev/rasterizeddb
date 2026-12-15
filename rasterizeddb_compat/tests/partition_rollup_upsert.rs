@@ -130,6 +130,21 @@ async fn a_to_timestamp_bound_leaves_the_other_partitions_alone() {
         .expect("straddle");
     assert_eq!(straddle.get::<_, i64>(0), 3);
 
+    // As sqlx sends it: no cast in the text, the parameter declared int8 and
+    // bound in binary.
+    let typed = c
+        .prepare_typed(
+            "SELECT count(*) FROM pr WHERE ts >= to_timestamp($1) AND ts < to_timestamp($2) AND v IS NOT NULL",
+            &[tokio_postgres::types::Type::INT8, tokio_postgres::types::Type::INT8],
+        )
+        .await
+        .expect("prepare typed");
+    let before = scanned(&c, "SELECT count(*) FROM pr WHERE ts >=%v IS NOT NULL").await;
+    let by_int = c.query_one(&typed, &[&(1767225600i64 + 36000), &(1767225600i64 + 72000)]).await.expect("int8 bound");
+    assert_eq!(by_int.get::<_, i64>(0), 10);
+    let int_read = scanned(&c, "SELECT count(*) FROM pr WHERE ts >=%v IS NOT NULL").await - before;
+    assert!(int_read > 0 && int_read < 2 * 744 + 100, "the int8-bound read scanned {int_read} rows");
+
     // Three reads: two of January alone, one of January and February. Reading
     // all three partitions each time would be 6000 rows before any copy.
     let read = scanned(&c, "SELECT count(*) FROM pr WHERE ts >=%").await;
