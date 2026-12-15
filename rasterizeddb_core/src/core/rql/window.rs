@@ -100,6 +100,12 @@ impl WindowFunc {
 
     /// Whether the frame decides which rows the function sees.
     ///
+    /// The functions whose value says how far into its partition a row is, so
+    /// that a limit on it is a limit on the partition.
+    fn ranks(&self) -> bool {
+        matches!(self, WindowFunc::RowNumber | WindowFunc::Rank | WindowFunc::DenseRank)
+    }
+
     /// The ranking functions and `LAG`/`LEAD` address the partition directly
     /// and ignore any frame, exactly as PostgreSQL does — which is why a frame
     /// written alongside one of them is accepted rather than refused.
@@ -206,6 +212,10 @@ pub struct WindowSpec {
     /// for `ASC` and first for `DESC`, as in PostgreSQL.
     pub order_by: Vec<(SchemaField, bool, bool)>,
     pub frame: Frame,
+    /// Set when the statement reads only the rows this ranking function
+    /// gives this number or a smaller one ([`first_rows`]): the others may
+    /// be answered NULL, and dropped.
+    pub first: Option<i64>,
     /// `FILTER (WHERE …)` of an aggregate window call: the rows it rejects
     /// are left out of every frame, with the schema it was read against.
     pub filter: Option<(crate::core::rql::expr::Cond, Vec<SchemaField>)>,
@@ -705,8 +715,10 @@ fn build(
         .collect();
     let order_by = resolve(order_text)?;
 
+    let first = frame_at.and_then(|at| first_rows(&body[at..])).filter(|_| func.ranks());
     let frame = match frame_at {
         None => Frame::default_for(!order_by.is_empty()),
+        Some(_) if first.is_some() => Frame::default_for(!order_by.is_empty()),
         Some(at) => parse_frame(&body[at..])?,
     };
     // PostgreSQL's refusals of a frame its ORDER BY cannot carry (42P20).
@@ -728,6 +740,7 @@ fn build(
         partition_by,
         order_by,
         frame,
+        first,
         filter: None,
         label: alias.unwrap_or_else(|| name.to_ascii_lowercase()),
         around: None,
@@ -908,6 +921,19 @@ pub fn assign_output(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>
     Ok(out)
 }
 
+/// `ROWS FIRST n` where a frame would be: not SQL, but what
+/// `derived_pushdown` writes into a ranking window whose statement reads
+/// only each partition's first `n` (`WHERE rn <= n`). It sits where a frame
+/// does because every pass over a window's text carries one along.
+fn first_rows(text: &str) -> Option<i64> {
+    let mut words = text.split_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("ROWS") || !words.next()?.eq_ignore_ascii_case("FIRST") {
+        return None;
+    }
+    let n = words.next()?.parse::<i64>().ok()?;
+    words.next().is_none().then_some(n)
+}
+
 /// `ROWS BETWEEN 5 PRECEDING AND CURRENT ROW`, and the single-bound forms.
 fn parse_frame(text: &str) -> Result<Frame, String> {
     let words: Vec<String> = text
@@ -1032,46 +1058,66 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
     // from every value: its cell holds the type's zeroes (the NULL lives in
     // the column's companion, and the per-row retyping types the cell NULL),
     // so keyed by its bytes it shared a partition with 0, 0.00, '' or false.
-    let key_of = |row: &Row, fields: &[SchemaField]| -> Vec<Option<Vec<u8>>> {
-        fields
-            .iter()
-            .map(|f| {
-                row.columns
-                    .iter()
-                    .find(|c| u64::from(c.schema_id) == f.write_order)
-                    .filter(|c| c.column_type != DbType::NULL)
-                    .map(|c| {
-                        let bytes = c.data.into_slice();
-                        if f.db_type == DbType::JSONB && !bytes.is_empty() {
-                            let mut key = Vec::new();
-                            crate::core::jsonb::push_group_key(bytes, &mut key);
-                            key
-                        } else if let Some(canonical) = (f.db_type == DbType::DECIMAL)
-                            .then(|| crate::core::value_codec::canonical_numeric_cell(bytes))
-                            .flatten()
-                        {
-                            canonical
-                        } else if let Some(canonical) = crate::core::value_codec::canonical_float_cell(&f.db_type, bytes) {
-                            // -0 partitions with 0, every NaN with NaN.
-                            canonical
-                        } else {
-                            bytes.to_vec()
-                        }
-                    })
-            })
-            .collect()
+    // Each value goes in with its length, so no two lists of values spell
+    // one key.
+    let key_of = |row: &Row, fields: &[SchemaField], key: &mut Vec<u8>| {
+        fn push(key: &mut Vec<u8>, value: &[u8]) {
+            key.extend_from_slice(&(value.len() as u64).to_le_bytes());
+            key.extend_from_slice(value);
+        }
+        for f in fields {
+            let cell = row
+                .columns
+                .iter()
+                .find(|c| u64::from(c.schema_id) == f.write_order)
+                .filter(|c| c.column_type != DbType::NULL);
+            let Some(cell) = cell else {
+                // No value is this long.
+                key.extend_from_slice(&u64::MAX.to_le_bytes());
+                continue;
+            };
+            let bytes = cell.data.into_slice();
+            if f.db_type == DbType::JSONB && !bytes.is_empty() {
+                let mut document = Vec::new();
+                crate::core::jsonb::push_group_key(bytes, &mut document);
+                push(key, &document);
+            } else if let Some(canonical) = (f.db_type == DbType::DECIMAL)
+                .then(|| crate::core::value_codec::canonical_numeric_cell(bytes))
+                .flatten()
+            {
+                push(key, &canonical);
+            } else if let Some(canonical) = crate::core::value_codec::canonical_float_cell(&f.db_type, bytes) {
+                // -0 partitions with 0, every NaN with NaN.
+                push(key, &canonical);
+            } else {
+                push(key, bytes);
+            }
+        }
     };
 
     // Group the row indices by partition, preserving first-seen order so the
     // result is deterministic for equal keys.
-    let mut partitions: Vec<(Vec<Option<Vec<u8>>>, Vec<usize>)> = Vec::new();
-    for (index, row) in rows.iter().enumerate() {
-        let key = key_of(row, &spec.partition_by);
-        match partitions.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, members)) => members.push(index),
-            None => partitions.push((key, vec![index])),
+    let mut partitions: Vec<Vec<usize>> = Vec::new();
+    let mut numbered: std::collections::HashMap<Vec<u8>, usize> = std::collections::HashMap::new();
+    let mut key: Vec<u8> = Vec::new();
+    if spec.partition_by.is_empty() {
+        if !rows.is_empty() {
+            partitions.push((0..rows.len()).collect());
+        }
+    } else {
+        for (index, row) in rows.iter().enumerate() {
+            key.clear();
+            key_of(row, &spec.partition_by, &mut key);
+            match numbered.get(key.as_slice()) {
+                Some(&at) => partitions[at].push(index),
+                None => {
+                    numbered.insert(key.clone(), partitions.len());
+                    partitions.push(vec![index]);
+                }
+            }
         }
     }
+    drop(numbered);
 
     let mut out: Vec<WindowValue> = vec![None; rows.len()];
     // `FILTER (WHERE …)`: whether each row of the input passes it, once.
@@ -1083,7 +1129,10 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
                 .collect::<Result<Vec<_>, String>>()?,
         ),
     };
-    for (_, mut members) in partitions {
+    for mut members in partitions {
+        if let Some(first) = spec.first {
+            keep_first(rows, &mut members, first, spec);
+        }
         // A stable sort, so rows equal on every key keep the order they were
         // scanned in rather than an arbitrary one that could differ per run.
         members.sort_by(|a, b| compare_by_order(rows, *a, *b, &spec.order_by));
@@ -1143,6 +1192,9 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
 
         for (position, index) in members.iter().enumerate() {
             let (row_number, rank, dense) = ranks[position];
+            if spec.first.is_some_and(|first| spec.func == WindowFunc::DenseRank && dense > first) {
+                break;
+            }
             out[*index] = match spec.func {
                 WindowFunc::RowNumber => Some(row_number.to_le_bytes().to_vec()),
                 // PostgreSQL's split: `count / n` rows a bucket, and the first
@@ -1228,6 +1280,63 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
     // scale here instead, which *truncated* a column wider than nine places,
     // and the grouped aggregate over the same rows printed a different number.
     Ok(out)
+}
+
+/// Takes out of a partition the rows `row_number()` or `rank()` numbers past
+/// `first`, without sorting the partition. The rows left are those a full
+/// sort would have put ahead, in the order they were scanned.
+fn keep_first(rows: &[Row], members: &mut Vec<usize>, first: i64, spec: &WindowSpec) {
+    let first = usize::try_from(first).unwrap_or(0);
+    if first == 0 {
+        members.clear();
+    }
+    if spec.func == WindowFunc::DenseRank || members.len() <= first || first == 0 {
+        return;
+    }
+    // Equal rows in scan order, as the stable sort leaves them.
+    members.select_nth_unstable_by(first - 1, |a, b| {
+        compare_by_order(rows, *a, *b, &spec.order_by).then(a.cmp(b))
+    });
+    let last = members[first - 1];
+    if spec.func == WindowFunc::Rank {
+        // Every row that ties with the last one has its rank.
+        let ties: Vec<usize> = members[first..]
+            .iter()
+            .copied()
+            .filter(|m| compare_by_order(rows, *m, last, &spec.order_by) == std::cmp::Ordering::Equal)
+            .collect();
+        members.truncate(first);
+        members.extend(ties);
+    } else {
+        members.truncate(first);
+    }
+    members.sort_unstable();
+}
+
+/// Which rows the statement still reads once its windows are computed: not
+/// those a window cut to its first rows ([`WindowSpec::first`]) left without
+/// a number. `None` when every row stays.
+pub fn rows_read<'a>(computed: impl Iterator<Item = (&'a WindowSpec, &'a [WindowValue])>) -> Option<Vec<bool>> {
+    let mut keep: Option<Vec<bool>> = None;
+    for (spec, values) in computed {
+        if spec.first.is_none() || spec.around.is_some() {
+            continue;
+        }
+        let keep = keep.get_or_insert_with(|| vec![true; values.len()]);
+        for (k, value) in keep.iter_mut().zip(values) {
+            *k &= value.is_some();
+        }
+    }
+    keep
+}
+
+/// The items of `all` that `keep` marks; all of them when it is not about
+/// `all` (a list of another length, such as one left empty).
+pub fn only<T>(all: Vec<T>, keep: &[bool]) -> Vec<T> {
+    if all.len() != keep.len() {
+        return all;
+    }
+    all.into_iter().zip(keep).filter_map(|(item, k)| k.then_some(item)).collect()
 }
 
 /// Compares two rows on a window's `ORDER BY` list.

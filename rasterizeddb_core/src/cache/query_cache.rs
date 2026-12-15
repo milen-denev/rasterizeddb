@@ -359,7 +359,8 @@ pub fn store(
     limit: Option<u64>,
     pointers: Vec<RowPointer>,
 ) {
-    if !enabled() {
+    // A clause naming one statement's keys is never asked again.
+    if !enabled() || where_clause.contains(crate::core::rql::key_set::FUNCTION) {
         return;
     }
 

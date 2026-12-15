@@ -5314,6 +5314,11 @@ impl<S: StorageIO> Table<S> {
         Ok(self.candidates_for(d, where_clause, limit).await)
     }
 
+    /// Row slots written, live or not: what a full scan walks.
+    pub(crate) async fn row_slots(&self) -> Result<u64> {
+        Ok(self.data()?.io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64)
+    }
+
     /// [`Self::candidates_for`], skipped when the query cache already holds
     /// the answer to this clause at `cache_generation`.
     ///

@@ -382,9 +382,9 @@ fn from_less_condition(inner: &str) -> Option<Option<&str>> {
     // `SELECT *` with no table is PostgreSQL's error; a call or a subquery
     // may yield other than one row. Aggregates alone (`SELECT count(*) WHERE
     // false`) yield one row whatever the condition.
-    const AGGREGATES: [&str; 12] = [
+    const AGGREGATES: [&str; 16] = [
         "count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every", "string_agg", "array_agg", "json_agg",
-        "jsonb_agg",
+        "jsonb_agg", "bit_and", "bit_or", "bit_xor", "any_value",
     ];
     let b = items.as_bytes();
     let mut calls = 0usize;
@@ -543,7 +543,7 @@ fn contains_aggregate_call(item: &str) -> bool {
     const AGGREGATES: &[&str] = &[
         "count", "sum", "avg", "min", "max", "array_agg", "string_agg", "bool_and", "bool_or", "every",
         "json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg", "stddev", "stddev_pop", "stddev_samp",
-        "variance", "var_pop", "var_samp", "bit_and", "bit_or", "xmlagg",
+        "variance", "var_pop", "var_samp", "bit_and", "bit_or", "bit_xor", "any_value", "xmlagg",
     ];
     let bytes = item.as_bytes();
     let mut i = 0usize;

@@ -6493,6 +6493,9 @@ pub(crate) async fn describe_query(
     if let Some(text) = crate::core::sql_scan::quantified_array_operators(&catalog) {
         catalog = text;
     }
+    if let Some(text) = crate::core::rql::more_syntax::rewrite(&catalog) {
+        catalog = text;
+    }
     if let std::borrow::Cow::Owned(text) = crate::core::sql_scan::within_group(&catalog) {
         catalog = text;
     }
@@ -10993,6 +10996,11 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::sql_scan::quantified_array_operators(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `x IS JSON`, `corr(y, x)`, `ARRAY[[1, 2]]` and the rest of
+    // `more_syntax`, before the ordered calls it may write.
+    if let Some(text) = crate::core::rql::more_syntax::rewrite(&stmt) {
+        stmt = Cow::Owned(text);
+    }
     // `percentile_cont(f) WITHIN GROUP (ORDER BY x)` as the ordered call
     // (`sql_scan::within_group`).
     if let Cow::Owned(text) = crate::core::sql_scan::within_group(&stmt) {
@@ -14815,6 +14823,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         "22003"
     } else if has("division by zero") {
         "22012"
+    } else if has("duplicate json object key value") {
+        "22030"
+    } else if has("must return single scalar item") {
+        "2203F"
     } else if has("invalid regular expression") {
         "2201B"
     } else if has("statement too complex") {

@@ -1151,6 +1151,24 @@ pub(crate) fn trailing_alias(rest: &str) -> Result<Option<String>, ()> {
     }
 }
 
+/// `::int total` after a literal: how long the cast is, and the alias past
+/// it. `None` when the last word is the type's own (`::double precision`,
+/// `::timestamp with time zone`) or there is more than a cast there.
+/// `SELECT '12'::int b` was a cast to a type named "int b".
+fn alias_after_cast(rest: &str) -> Option<(usize, String)> {
+    let trimmed = rest.trim();
+    let cast = trimmed.strip_prefix("::")?;
+    let at = cast.rfind(char::is_whitespace)?;
+    let (ty, word) = (cast[..at].trim_end(), cast[at..].trim_start());
+    let alias = trailing_alias(word).ok()??;
+    let known = |ty: &str| crate::core::rql::expr::db_type_of_cast(ty).is_some();
+    if known(cast) || !known(ty) {
+        return None;
+    }
+    let lead = rest.len() - rest.trim_start().len();
+    Some((lead + "::".len() + ty.len(), alias))
+}
+
 /// Offset of a top-level ` AS ` in `item`, ignoring quotes and parentheses.
 fn find_top_level_as(item: &str) -> Option<usize> {
     let bytes = item.as_bytes();
@@ -1388,7 +1406,10 @@ pub(crate) fn split_alias(item: &str) -> (&str, Option<String>) {
             // silently discarded.
             return match trailing_alias(&item[end..]) {
                 Ok(alias) => (expr, alias),
-                Err(()) => (item.trim(), None),
+                Err(()) => match alias_after_cast(&item[end..]) {
+                    Some((cast, alias)) => (&item[..end + cast], Some(alias)),
+                    None => (item.trim(), None),
+                },
             };
         }
     }

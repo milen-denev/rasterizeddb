@@ -2726,6 +2726,34 @@ pub fn fold_joined(
     folder.finish_into(out)
 }
 
+/// [`fold_joined`] where relation `fold.fact` was folded ahead of the join
+/// ([`crate::core::rql::join_fold`]): its rows here are its groups, and each
+/// tuple brings its group's accumulators.
+pub fn fold_joined_groups(
+    plan: &JoinPlan,
+    agg: &crate::core::rql::aggregate::AggregatePlan,
+    combined: &Joined<'_>,
+    fold: &crate::core::rql::join_fold::FactFold,
+    groups: &crate::core::rql::aggregate::Folder<'_>,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    let mut projector = Projector::new(plan);
+    let mut folder = crate::core::rql::aggregate::Folder::new(agg);
+    for tuple in combined.iter() {
+        let Some(group) = tuple.slots.get(fold.fact).filter(|at| **at != NO_ROW) else { continue };
+        folder.absorb(&projector.row(tuple), groups, *group as usize)?;
+    }
+    // What the projection could not compute is an argument the fact's fold
+    // has computed already, so nothing it says counts here.
+    folder.finish_into(out)
+}
+
+/// Whether relation `rel` may be absent from a tuple ([`may_be_unmatched`]).
+pub(crate) fn may_be_unmatched_in(plan: &JoinPlan, rel: usize) -> bool {
+    let kinds: Vec<Option<JoinKind>> = plan.relations.iter().map(|r| r.join.as_ref().map(|j| j.kind)).collect();
+    may_be_unmatched(&kinds, rel)
+}
+
 /// Orders two projected cells for one `ORDER BY` key, PostgreSQL's way: a
 /// NULL is larger than every value, so it sorts last under `ASC` and first
 /// under `DESC`. (An explicit `NULLS FIRST`/`LAST` never reaches here — the

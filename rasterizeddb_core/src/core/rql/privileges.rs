@@ -793,6 +793,9 @@ const NOT_CATALOGUES: &[&str] = &[
     "__rdb_search_snippet",
     // A call of a `LANGUAGE javascript` function, as `functions` writes it.
     "__rdb_js",
+    // `ROWS FROM (…)` and `JSON_TABLE(…)`, as `more_syntax` writes them.
+    "__rdb_rows_from",
+    "__rdb_json_table",
 ];
 
 /// The prefix of the tables the MySQL and SQL Server front ends make for a
@@ -817,6 +820,8 @@ pub fn is_protected_catalog(name: &str) -> bool {
         return true;
     }
     name.starts_with("__rdb_") && !name.starts_with(FRONT_END_TEMP_PREFIX) && !NOT_CATALOGUES.contains(&name.as_str())
+        // The functions `more_syntax` writes PostgreSQL's syntax as.
+        && !crate::core::rql::pg_functions::more::MORE.iter().any(|m| m.name.eq_ignore_ascii_case(&name))
 }
 
 /// The cheap first test of [`catalog_refusal`]: a statement without the

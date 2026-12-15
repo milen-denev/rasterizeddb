@@ -2,7 +2,9 @@
 //! alias(cols)`, `generate_series(start, stop [, step])`, `unnest(array
 //! [, …])` and the jsonb ones (`jsonb_each[_text]`,
 //! `jsonb_array_elements[_text]`, `jsonb_object_keys`,
-//! `jsonb_to_record[set]`), each optionally `WITH ORDINALITY`.
+//! `jsonb_to_record[set]`), `regexp_matches`, `regexp_split_to_table`,
+//! `string_to_table`, `jsonb_path_query`, `JSON_TABLE` and `ROWS FROM (…)`,
+//! each optionally `WITH ORDINALITY`.
 //!
 //! Each was "relation '…' does not exist", though `generate_series` is how
 //! applications fill a calendar and test fixtures make rows, and `unnest`
@@ -46,6 +48,19 @@ pub enum Kind {
     Unnest(Vec<String>),
     /// A jsonb set-returning function and its arguments.
     Jsonb(JsonbFn, Vec<String>),
+    /// `regexp_matches` and `jsonb_path_query`: a row per match or item.
+    Found(Finder, Vec<String>),
+    /// `ROWS FROM (f(…), g(…))`: their rows side by side.
+    Together(Vec<Item>),
+    /// `JSON_TABLE(doc, path COLUMNS (…))`, the columns and what follows
+    /// them one literal (`more_syntax`).
+    JsonTable(Vec<String>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Finder {
+    RegexpMatches,
+    JsonbPathQuery,
 }
 
 /// The jsonb functions a `FROM` item may call.
@@ -159,6 +174,11 @@ fn item_at(sql: &str, at: usize, limit: usize) -> Option<Item> {
         ("GENERATE_SERIES", at + "GENERATE_SERIES".len())
     } else if upper.starts_with("GENERATE_SUBSCRIPTS") {
         ("GENERATE_SUBSCRIPTS", at + "GENERATE_SUBSCRIPTS".len())
+    } else if let Some(name) = ["REGEXP_SPLIT_TO_TABLE", "REGEXP_MATCHES", "STRING_TO_TABLE", "JSONB_PATH_QUERY", "__RDB_ROWS_FROM", "__RDB_JSON_TABLE"]
+        .into_iter()
+        .find(|n| upper.starts_with(n) && !upper.as_bytes().get(n.len()).is_some_and(|b| crate::core::sql_scan::is_identifier_byte(*b)))
+    {
+        (name, at + name.len())
     } else if upper.starts_with("UNNEST") {
         ("UNNEST", at + "UNNEST".len())
     } else if rest.starts_with('(') && crate::core::sql_scan::starts_with_keyword(rest[1..].trim_start(), "VALUES") {
@@ -193,6 +213,14 @@ fn item_at(sql: &str, at: usize, limit: usize) -> Option<Item> {
             match jsonb {
                 Some((_, f)) => Kind::Jsonb(*f, args),
                 None if name == "UNNEST" => Kind::Unnest(args),
+                None if name == "REGEXP_SPLIT_TO_TABLE" => Kind::Unnest(vec![format!("regexp_split_to_array({inside})")]),
+                None if name == "STRING_TO_TABLE" => Kind::Unnest(vec![format!("string_to_array({inside})")]),
+                None if name == "REGEXP_MATCHES" => Kind::Found(Finder::RegexpMatches, args),
+                None if name == "JSONB_PATH_QUERY" => Kind::Found(Finder::JsonbPathQuery, args),
+                None if name == "__RDB_JSON_TABLE" => Kind::JsonTable(args),
+                None if name == "__RDB_ROWS_FROM" => {
+                    Kind::Together(args.iter().map(|a| item_at(a, 0, a.len())).collect::<Option<Vec<_>>>()?)
+                }
                 // `generate_subscripts(a, dim [, reverse])`: the subscripts
                 // of that dimension, which for the one-based arrays this
                 // engine holds are 1 to its length; none for a NULL or an
@@ -267,6 +295,8 @@ fn item_at(sql: &str, at: usize, limit: usize) -> Option<Item> {
         "GENERATE_SERIES" => "generate_series",
         "UNNEST" => "unnest",
         "VALUES" => "",
+        "__RDB_ROWS_FROM" => "rows_from",
+        "__RDB_JSON_TABLE" => "json_table",
         _ => lowered.as_str(),
     };
     let alias = match alias {
@@ -333,6 +363,13 @@ pub(crate) fn sql_type(db_type: &DbType, scale: Option<u32>, timestamp: bool) ->
         // `unnest(answers)` over an `inet[]`: addresses, so `x <<= net` reads.
         DbType::INET => "INET".into(),
         DbType::CIDR => "CIDR".into(),
+        // As itself, or `string_agg` joined a bytea's printed form and a
+        // range aggregate met text.
+        DbType::BYTEA => "BYTEA".into(),
+        DbType::TIME => "TIME".into(),
+        other if crate::core::rql::pg_functions::is_range(other) => {
+            crate::core::value_codec::pg_input_type_name(other).to_ascii_uppercase()
+        }
         _ => "TEXT".into(),
     }
 }
@@ -344,6 +381,9 @@ pub fn compute(item: &Item) -> Result<Computed, String> {
         Kind::Unnest(args) => unnest(args)?,
         Kind::Values(rows) => values(rows)?,
         Kind::Jsonb(f, args) => jsonb_rows(*f, args, &item.columns)?,
+        Kind::Found(f, args) => found(*f, args)?,
+        Kind::Together(items) => together(items)?,
+        Kind::JsonTable(args) => json_table(args)?,
     };
     if item.ordinality {
         computed.columns.push(("ordinality".into(), DbType::I64, "BIGINT".into()));
@@ -370,10 +410,22 @@ pub fn compute(item: &Item) -> Result<Computed, String> {
     // A single-column function named by its alias alone takes the alias's
     // name, as PostgreSQL names it.
     if item.columns.is_empty()
-        && matches!(item.kind, Kind::GenerateSeries(_) | Kind::Unnest(_) | Kind::Jsonb(JsonbFn::ObjectKeys | JsonbFn::JsonObjectKeys, _))
+        && matches!(item.kind, Kind::GenerateSeries(_) | Kind::Unnest(_) | Kind::Found(..) | Kind::Jsonb(JsonbFn::ObjectKeys | JsonbFn::JsonObjectKeys, _))
         && computed.columns.len() - usize::from(item.ordinality) == 1
     {
         computed.columns[0].0 = item.alias.clone();
+    }
+    // Two columns of one name (`unnest(a, b)`, both `unnest`) cannot both be
+    // a temporary's: the second is `unnest_1`.
+    if item.columns.is_empty() {
+        for i in 1..computed.columns.len() {
+            let name = computed.columns[i].0.clone();
+            let taken = |n: &str, columns: &[(String, DbType, String)]| columns[..i].iter().any(|c| c.0.eq_ignore_ascii_case(n));
+            if taken(&name, &computed.columns) {
+                let free = (1..).map(|k| format!("{name}_{k}")).find(|n| !taken(n, &computed.columns));
+                computed.columns[i].0 = free.expect("an unused number");
+            }
+        }
     }
     let names: Vec<&str> = computed.columns.iter().map(|c| c.0.as_str()).collect();
     for (i, n) in names.iter().enumerate() {
@@ -710,6 +762,106 @@ fn unnest(args: &[String]) -> Result<Computed, String> {
     Ok(Computed { columns, rows })
 }
 
+/// `regexp_matches(…)` and `jsonb_path_query(…)`.
+fn found(f: Finder, args: &[String]) -> Result<Computed, String> {
+    use crate::core::rql::pg_functions::more;
+    let (name, most, ty, sql) = match f {
+        Finder::RegexpMatches => ("regexp_matches", 3, DbType::ARRAY, "TEXT[]"),
+        Finder::JsonbPathQuery => ("jsonb_path_query", 4, DbType::JSONB, "JSONB"),
+    };
+    if !(2..=most).contains(&args.len()) {
+        return Err(format!("function {name} does not exist with {} arguments", args.len()));
+    }
+    let args: Vec<Value> = args.iter().map(|a| constant(a, name)).collect::<Result<_, _>>()?;
+    let values: Vec<Value> = match f {
+        Finder::RegexpMatches => more::regexp_matches(&args)?,
+        Finder::JsonbPathQuery => {
+            more::jsonb_path_query(&args)?.into_iter().map(|bytes| Value::Data { bytes, db_type: DbType::JSONB }).collect()
+        }
+    };
+    if values.len() > MAX_ROWS {
+        return Err(format!("{name} producing more than {MAX_ROWS} rows is not supported"));
+    }
+    let quoted = |v: &Value| crate::core::value_codec::quote_sql(&crate::core::rql::pg_functions::text_of(v));
+    Ok(Computed { columns: vec![(name.to_string(), ty, sql.to_string())], rows: values.iter().map(|v| vec![quoted(v)]).collect() })
+}
+
+/// The functions' rows side by side, a shorter one's filled with NULLs.
+fn together(items: &[Item]) -> Result<Computed, String> {
+    let parts: Vec<Computed> = items.iter().map(compute).collect::<Result<_, _>>()?;
+    let len = parts.iter().map(|p| p.rows.len()).max().unwrap_or(0);
+    let rows = (0..len)
+        .map(|i| {
+            parts
+                .iter()
+                .flat_map(|p| match p.rows.get(i) {
+                    Some(row) => row.clone(),
+                    None => vec!["NULL".to_string(); p.columns.len()],
+                })
+                .collect()
+        })
+        .collect();
+    Ok(Computed { columns: parts.into_iter().flat_map(|p| p.columns).collect(), rows })
+}
+
+/// `JSON_TABLE`: a row per item its path finds, a column per definition.
+fn json_table(args: &[String]) -> Result<Computed, String> {
+    use crate::core::rql::more_syntax::{JsonColumn, json_table_columns};
+    use crate::core::rql::pg_functions::more;
+    let [doc, path, spec] = args else { return Err("JSON_TABLE needs a document, a path and COLUMNS".to_string()) };
+    let spec = crate::core::rql::expr::as_text(&constant(spec, "json_table")?);
+    let (definitions, strict) = json_table_columns(&spec).ok_or("this JSON_TABLE is not supported yet")?;
+    let mut columns = Vec::new();
+    for d in &definitions {
+        let ty = d.ty();
+        let db_type = match crate::core::rql::expr::db_type_of_cast(ty) {
+            Some(t) => t,
+            None if ty.eq_ignore_ascii_case("text") || ty.to_ascii_lowercase().starts_with("varchar") => DbType::STRING,
+            None => return Err(format!("type \"{ty}\" in JSON_TABLE's columns is not supported yet")),
+        };
+        columns.push((d.name().to_string(), db_type, ty.to_string()));
+    }
+    let items = match more::jsonb_path_query(&[constant(doc, "json_table")?, constant(path, "json_table")?]) {
+        Ok(items) => items,
+        Err(e) if strict => return Err(e),
+        Err(_) => Vec::new(),
+    };
+    if items.len() > MAX_ROWS {
+        return Err(format!("json_table producing more than {MAX_ROWS} rows is not supported"));
+    }
+    let mut rows = Vec::with_capacity(items.len());
+    for (n, item) in items.into_iter().enumerate() {
+        let item = Value::Data { bytes: item, db_type: DbType::JSONB };
+        let mut row = Vec::with_capacity(definitions.len());
+        for d in &definitions {
+            row.push(match d {
+                JsonColumn::Ordinality { .. } => (n + 1).to_string(),
+                JsonColumn::Read { ty, path, wanted, behaviour, .. } => {
+                    let default = |(word, text): &(String, String)| {
+                        if word == "DEFAULT" { constant(text, "json_table") } else { Ok(Value::Null) }
+                    };
+                    let value = more::json_table_cell(
+                        &item,
+                        path,
+                        *wanted,
+                        ty,
+                        (&behaviour.on_empty.0, default(&behaviour.on_empty)?),
+                        (&behaviour.on_error.0, default(&behaviour.on_error)?),
+                        behaviour.wrapper,
+                        behaviour.quotes,
+                    )?;
+                    match value {
+                        Value::Null => "NULL".to_string(),
+                        v => crate::core::value_codec::quote_sql(&crate::core::rql::pg_functions::text_of(&v)),
+                    }
+                }
+            });
+        }
+        rows.push(row);
+    }
+    Ok(Computed { columns, rows })
+}
+
 /// A jsonb function's rows. The document is a constant (a column of
 /// another relation is a lateral reference, refused by `constant` and run as
 /// the implicit `LATERAL` item it is). An object's keys come in jsonb's
@@ -965,6 +1117,10 @@ pub fn select_list_form_as(sql: &str, named: bool) -> Option<String> {
         "generate_series"
     } else if upper.starts_with("UNNEST") {
         "unnest"
+    } else if starts("regexp_matches") {
+        "regexp_matches"
+    } else if starts("jsonb_path_query") {
+        "jsonb_path_query"
     } else if let Some(n) = ELEMENTS.iter().chain(KEYS.iter()).find(|n| starts(n)) {
         *n
     } else {

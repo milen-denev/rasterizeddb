@@ -299,7 +299,7 @@ const FROM_CELLS: &[&str] = &[
     "SELECT COUNT(*) FILTER (WHERE s IN ('x1', 'x2')), COUNT(*) FILTER (WHERE s LIKE 'x%' AND k > 2), \
      COUNT(*) FILTER (WHERE i32c BETWEEN -5 AND 5), COUNT(*) FILTER (WHERE i8c > i16c), MAX(s2) FILTER (WHERE s = 'x3') FROM t",
     "SELECT COUNT(*) FILTER (WHERE ts >= '2024-06-01 00:00:00+00'), COUNT(*) FILTER (WHERE ts < now() - interval '1 day'), \
-     COUNT(*) FILTER (WHERE ts::date = DATE '2024-03-15'), COUNT(*) FILTER (WHERE n > 1.5 AND f < 10), COUNT(*) FILTER (WHERE r = 2.5) FROM t",
+     COUNT(*) FILTER (WHERE ts::date = '2024-03-15'::date), COUNT(*) FILTER (WHERE n > 1.5 AND f < 10), COUNT(*) FILTER (WHERE r = 2.5) FROM t",
     "SELECT COUNT(DISTINCT i8c) FILTER (WHERE i32c > 0), AVG(n) FILTER (WHERE i32c > 0), SUM(n * 2) FILTER (WHERE i32c > 0), \
      stddev(i16c) FILTER (WHERE i16c BETWEEN -50 AND 50), bool_or(flag) FILTER (WHERE k = 1) FROM t",
     "SELECT COUNT(*) FILTER (WHERE k > 100), SUM(i8c) FILTER (WHERE k > 100), MAX(s) FILTER (WHERE k > 100), COUNT(*) FROM t",
@@ -1535,11 +1535,17 @@ async fn a_long_in_subquery_cut_by_the_outer_keys_answers_the_same() {
     ];
     let (probes0, cut0) = semi_join_stats();
     let mut with_rows = 0;
+    use crate::core::rql::key_set;
     for sql in statements {
+        // The list written out whole, cut by the probe, and kept as a set.
+        key_set::set_enabled(false);
         crate::simds::cpu::set_kernels_enabled(false);
         let off = run(&db, sql).await;
         crate::simds::cpu::set_kernels_enabled(true);
         let on = run(&db, sql).await;
+        key_set::set_enabled(true);
+        let held = run(&db, sql).await;
+        assert!(held == off, "{sql}: the set changed the answer ({} bytes with it, {} without)", held.len(), off.len());
         assert!(on == off, "{sql}: the probe changed the answer ({} bytes on, {} off)", on.len(), off.len());
         assert!(on.first() != Some(&3), "{sql}: {}", String::from_utf8_lossy(&on));
         with_rows += usize::from(on.len() > 16);
