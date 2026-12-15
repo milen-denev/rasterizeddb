@@ -1647,6 +1647,9 @@ fn assert_no_problems(run: &Run, what: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn apply_held_fails_then_shutdown() {
     let tmp = tempfile::tempdir().unwrap();
+    // The held path is the one under test: a stamp written ahead of its
+    // log record (`write_data_txn_ahead`) has no apply at commit to fail.
+    crate::core::storage_providers::file_sync::held_stamps::hold_under(tmp.path());
     let dirs = Dirs { base: tmp.path().join("subject"), place: Place::Second, indexed: false };
     std::fs::create_dir_all(dirs.root()).unwrap();
     let mut run = loaded_run(&dirs, 0xA11).await;

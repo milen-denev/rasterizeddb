@@ -276,6 +276,43 @@ mod tests {
         assert!(all.iter().any(|t| t.table == "vt" && t.ok()), "{all:?}");
     }
 
+    /// A row's checksum entry goes to the log and to its file at once
+    /// (`row_checksums::record_new`): an insert of many rows is one sync of
+    /// the log, where every row's entry waited for its own.
+    ///
+    /// Mutation: `record_new` calls `record`; the insert takes a sync a row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_checksummed_insert_of_many_rows_takes_one_sync() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("db");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = checksummed(&dir).await;
+        run(&db, "CREATE TABLE cs (id INT PRIMARY KEY, n INT, s TEXT)").await;
+        let watch = crate::core::sync_audit::watch(&dir);
+        let _ = watch.take();
+        let values: Vec<String> = (0..200).map(|i| format!("({i}, {i}, 'row {i}')")).collect();
+        run(&db, &format!("INSERT INTO cs (id, n, s) VALUES {}", values.join(", "))).await;
+        let syncs = watch.take().into_iter().filter(|(tag, _)| *tag == "wal.log").count();
+        // One, and whatever a background flush adds while the suite is busy: a
+        // sync a row is two hundred.
+        assert!(syncs <= 8, "200 rows took {syncs} syncs of the log");
+        drop(watch);
+        run(&db, "UPDATE cs SET n = n + 1 WHERE id < 50").await;
+        // A statement that fails after writing rows leaves no entry behind.
+        let purpose = crate::core::rql::lexer_s1::recognize_query_purpose("INSERT INTO cs (id, n, s) VALUES (900, 1, 'undone'), (3, 1, 'taken')").unwrap();
+        let r = crate::core::rql::executor::execute(purpose, db.clone()).await;
+        assert_eq!(r.first(), Some(&3), "a duplicate key is refused");
+        let v = verify_table(&db, "cs", None).await;
+        assert!(v.ok(), "{v:?}");
+        assert!(v.checksum_result.starts_with("200 matched, 0 unchecked, 0 mismatched"), "{}", v.checksum_result);
+        drop(db);
+        wait_released(&dir).await;
+        let db = on_disk(&dir).await;
+        let v = verify_table(&db, "cs", None).await;
+        assert!(v.ok(), "{v:?}");
+        assert!(v.checksum_result.starts_with("200 matched, 0 unchecked, 0 mismatched"), "after a reopen: {}", v.checksum_result);
+    }
+
     async fn checksummed(dir: &std::path::Path) -> Arc<Database> {
         crate::core::row_checksums::TEST_DIRS.lock().push(dir.to_path_buf());
         on_disk(dir).await

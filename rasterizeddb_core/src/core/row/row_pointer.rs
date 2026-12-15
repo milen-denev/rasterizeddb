@@ -54,6 +54,9 @@ const TOTAL_LENGTH : usize =
     8   // xmax (u64)
     ;
 
+/// Where `xmax` starts in a record: its last eight bytes, in both layouts.
+const XMAX_OFFSET: usize = TOTAL_LENGTH - 8;
+
 /// Fixed serialized byte length of a `RowPointer` record in the row-pointer file.
 ///
 /// This depends on the `enable_long_row` feature flag.
@@ -1637,6 +1640,56 @@ impl RowPointer {
         Ok(pos)
     }
 
+    /// Whether a versioned stamp of the record at `pointer_record_pos` may be
+    /// written to the file before its log record is durable
+    /// (`StorageIO::write_data_txn_ahead`).
+    ///
+    /// The stamp rewrites the record with only `xmax` changed. A power cut
+    /// keeps or drops whole sectors, so when those eight bytes lie inside one
+    /// 512-byte sector the file holds either the old `xmax` or the new one,
+    /// never a mix; every other byte of the record is rewritten with the
+    /// value it already had. The new `xmax` names a transaction whose
+    /// outcome the cut also lost, an id the reservation mark keeps from ever
+    /// being issued again, so it reads as an aborted delete: the row as it
+    /// was. A stamp across a sector boundary (about one record in seventy)
+    /// waits for its log record as before.
+    ///
+    /// Off with `RDB_STAMP_AHEAD=0`.
+    pub fn stamps_ahead(pointer_record_pos: u64) -> bool {
+        #[cfg(feature = "enable_long_row")]
+        {
+            // The long layout's stamp also rewrites `updated_at`.
+            let _ = pointer_record_pos;
+            false
+        }
+        #[cfg(not(feature = "enable_long_row"))]
+        {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            const SECTOR: u64 = 512;
+            let first = pointer_record_pos + XMAX_OFFSET as u64;
+            first / SECTOR == (first + 7) / SECTOR
+                && *ON.get_or_init(|| std::env::var("RDB_STAMP_AHEAD").map_or(true, |v| v != "0"))
+        }
+    }
+
+    /// [`Self::save_at_in_txn`] through `StorageIO::write_data_txn_ahead`.
+    async fn save_at_ahead<S: StorageIO>(
+        &self,
+        io: &S,
+        pointer_record_pos: u64,
+        txn: u64,
+    ) -> Result<u64> {
+        if (pointer_record_pos as usize) % TOTAL_LENGTH != 0 {
+            return Err(super::error::RowError::Other(format!(
+                "RowPointer save_at must be aligned to TOTAL_LENGTH={}, got {}",
+                TOTAL_LENGTH, pointer_record_pos
+            )));
+        }
+        let block = self.into_memory_block();
+        let slice = block.into_slice();
+        Ok(io.write_data_txn_ahead(txn, pointer_record_pos, slice).await)
+    }
+
     /// Persists this RowPointer into the pointers IO at a specific byte position.
     ///
     /// This is used for in-place updates (e.g., tombstoning / updating length).
@@ -1727,9 +1780,17 @@ impl RowPointer {
         // A transaction opened here is ended here on every path: one left open
         // with a logged in-place stamp holds the log's pending count up, and
         // the log cannot be checkpointed again for the life of the process.
-        let token = match self
-            .save_at_in_txn(&*pointers_io, pointer_record_pos, txn)
-            .await
+        // A versioned stamp changes the record's `xmax` and nothing else, and
+        // means nothing until `deleted_by`'s outcome is recorded: where those
+        // eight bytes lie inside one disk sector it goes to the file at once
+        // (`stamps_ahead`), and the transaction's commit has nothing held
+        // back to sync for on the spot.
+        let saved = if deleted_by != FROZEN_TX && Self::stamps_ahead(pointer_record_pos) {
+            self.save_at_ahead(&*pointers_io, pointer_record_pos, txn).await
+        } else {
+            self.save_at_in_txn(&*pointers_io, pointer_record_pos, txn).await
+        };
+        let token = match saved
         {
             Ok(token) => token,
             Err(e) => {
@@ -3253,7 +3314,8 @@ impl RowPointer {
         };
         // The row's checksum entry, in the same transaction as its bytes and
         // pointer (`core::row_checksums`); nothing for a table without one.
-        crate::core::row_checksums::record(
+        // The slot is this row's alone until its transaction commits.
+        crate::core::row_checksums::record_new(
             &*rows_io,
             txn,
             pointer_record_pos / ROW_POINTER_RECORD_LEN as u64,
@@ -4930,5 +4992,36 @@ mod sparse_candidates_on_a_copying_provider {
         let want = (listed.len() as u64 + (n as u64 - n_slots)) * TOTAL_LENGTH as u64;
         let read = read_bytes.load(std::sync::atomic::Ordering::Relaxed);
         assert!(read <= want + TOTAL_LENGTH as u64, "read {read} bytes for {want} of candidates");
+    }
+}
+
+#[cfg(all(test, not(feature = "enable_long_row")))]
+mod stamp_ahead_tests {
+    use super::*;
+
+    /// A stamp goes to the file early only where its `xmax` cannot be torn:
+    /// inside one 512-byte sector, so inside one page as well.
+    #[test]
+    fn a_stamp_across_a_sector_boundary_is_not_written_ahead() {
+        if std::env::var("RDB_STAMP_AHEAD").is_ok_and(|v| v == "0") {
+            return;
+        }
+        let mut across = 0;
+        for record in 0..100_000u64 {
+            let pos = record * TOTAL_LENGTH as u64;
+            let (first, last) = (pos + XMAX_OFFSET as u64, pos + TOTAL_LENGTH as u64 - 1);
+            let whole = first / 512 == last / 512;
+            assert_eq!(RowPointer::stamps_ahead(pos), whole, "record {record}");
+            if !whole {
+                across += 1;
+                continue;
+            }
+            assert_eq!(first / 4096, last / 4096, "record {record}: inside a sector, across a page");
+        }
+        // Record 13 is the first whose `xmax` crosses a sector; 442 the
+        // first to cross a page.
+        assert!(!RowPointer::stamps_ahead(13 * TOTAL_LENGTH as u64));
+        assert!(!RowPointer::stamps_ahead(442 * TOTAL_LENGTH as u64));
+        assert!(across > 1000 && across < 2000, "{across}");
     }
 }

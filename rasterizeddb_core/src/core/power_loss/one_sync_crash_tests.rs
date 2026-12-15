@@ -67,7 +67,10 @@ async fn an_update_or_a_delete_takes_one_sync_of_the_log() {
     exec(&db, "INSERT INTO os VALUES (50, 1, 'x')").await.unwrap();
     assert_eq!(log_syncs(&watch), 1);
     exec(&db, "UPDATE os SET n = 9 WHERE id = 50 RETURNING n").await.unwrap();
-    assert_eq!(log_syncs(&watch), 2);
+    // Two where the old version's stamp waits for its log record; one where
+    // it goes to the file at once (`RowPointer::stamps_ahead`).
+    let syncs = log_syncs(&watch);
+    assert!((1..=2).contains(&syncs), "RETURNING: {syncs} syncs of the log");
     drop(watch);
     let live = rows(&db, "SELECT id, n, s FROM os").await.unwrap();
     close(&dir, db);
@@ -113,9 +116,10 @@ async fn a_keyed_write_of_a_partitioned_table_takes_one_sync() {
     }
     let _ = log_syncs(&watch);
     exec(&db, "UPDATE os SET n = 9 WHERE id = 7 RETURNING n").await.unwrap();
-    assert_eq!(log_syncs(&watch), 2, "RETURNING keeps the two-step commit");
+    let syncs = log_syncs(&watch);
+    assert!((1..=2).contains(&syncs), "RETURNING: {syncs} syncs of the log");
     exec(&db, "UPDATE os SET n = n + 1000 WHERE id < 3").await.unwrap();
-    assert!(log_syncs(&watch) >= 2, "several partitions are not one sync");
+    assert!(log_syncs(&watch) >= 1);
     drop(watch);
     let live = rows(&db, "SELECT id, n, s FROM os").await.unwrap();
     close(&dir, db);
@@ -234,4 +238,169 @@ async fn a_failed_sync_leaves_the_statement_aborted_in_memory() {
         assert_eq!(ids.len(), listed, "{sql}: a row twice after the restart: {after:?}");
         close(&dir, db);
     }
+}
+
+
+/// The blocks of [`a_block_takes_one_sync_at_its_commit`] and of the cut
+/// test: each is `BEGIN`, its statements, `COMMIT`. The rows they write
+/// (ids below 13, and the versions the earlier blocks appended) have their
+/// `xmax` inside one sector; id 13's record crosses a sector boundary, so
+/// its stamp waits for its log record and the block that writes it takes a
+/// sync before its commit's.
+const BLOCKS: &[&[&str]] = &[
+    &["UPDATE os SET n = n + 10 WHERE id = 1", "UPDATE os SET n = n + 10 WHERE id = 2", "INSERT INTO os VALUES (60, 1, 'h')", "UPDATE os SET n = n - 10 WHERE id = 3"],
+    &["DELETE FROM os WHERE id = 4", "UPDATE os SET s = 'longer than the text it replaces, by some way' WHERE id = 5"],
+    &["UPDATE os SET n = n + 1 WHERE id = 1", "UPDATE os SET n = n + 1 WHERE id = 1", "DELETE FROM os WHERE id = 2"],
+    &["UPDATE os SET n = 77 WHERE id = 13", "UPDATE os SET n = 78 WHERE id = 6"],
+    &["UPDATE os SET n = n + 5 WHERE id < 4"],
+];
+
+/// Runs `statements` as one transaction and commits it as the wire front
+/// end's `COMMIT` does: committed in memory, the outcome record into the
+/// log, one sync.
+async fn run_block(db: &Arc<Database>, statements: &[&str]) {
+    let tx = db.transactions.begin();
+    for sql in statements {
+        exec_in(db, tx, sql).await.unwrap();
+    }
+    let family = db.commit_written_transaction(tx).unwrap();
+    db.transactions.flush_deferred().unwrap();
+    db.sync_own_location().unwrap();
+    drop(family);
+}
+
+/// A block's `UPDATE`s and `DELETE`s take no sync of their own: the block is
+/// one sync of the log, at its commit, where each of them took one before.
+///
+/// Mutation: `RowPointer::stamps_ahead` returns `false`; every block takes a
+/// sync per `UPDATE` and `DELETE` besides its commit's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_block_takes_one_sync_at_its_commit() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("db");
+    let db = seeded(&dir, "one_sync_block").await;
+    let watch = crate::core::sync_audit::watch(&dir);
+    for (at, block) in BLOCKS.iter().enumerate() {
+        let _ = log_syncs(&watch);
+        run_block(&db, block).await;
+        let syncs = log_syncs(&watch);
+        // The fourth block writes the record that crosses a sector.
+        let most = if at == 3 { 2 } else { 1 };
+        assert!((1..=most).contains(&syncs), "block {at}: {syncs} syncs of the log");
+    }
+    drop(watch);
+    let live = rows(&db, "SELECT id, n, s FROM os").await.unwrap();
+    close(&dir, db);
+    let db = open(&dir, "one_sync_block").await.unwrap();
+    assert_eq!(rows(&db, "SELECT id, n, s FROM os").await.unwrap(), live);
+    exec(&db, "UPDATE os SET n = 1 WHERE id = 0").await.unwrap();
+    close(&dir, db);
+}
+
+/// A block rolled back after its stamps went to the file leaves every row
+/// as it was, at once and after a reopen; and a second writer meets the
+/// stamp of a block still open, as it met one applied after a sync.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_rolled_back_block_leaves_its_rows_and_an_open_one_holds_them() {
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("db");
+    let db = seeded(&dir, "one_sync_rollback").await;
+    let before = rows(&db, "SELECT id, n, s FROM os").await.unwrap();
+
+    let tx = db.transactions.begin();
+    exec_in(&db, tx, "UPDATE os SET n = 500 WHERE id = 1").await.unwrap();
+    exec_in(&db, tx, "DELETE FROM os WHERE id = 2").await.unwrap();
+    // Others still read the rows as they were, and cannot write them.
+    assert_eq!(rows(&db, "SELECT id, n, s FROM os").await.unwrap(), before);
+    let other = db.transactions.begin();
+    let met = exec_in(&db, other, "UPDATE os SET n = 9 WHERE id = 1").await;
+    assert!(met.is_err(), "a second writer took a row an open block had updated");
+    db.abort_transaction(other);
+    db.abort_transaction(tx);
+    assert_eq!(rows(&db, "SELECT id, n, s FROM os").await.unwrap(), before);
+    // The rows are free again.
+    exec(&db, "UPDATE os SET n = n WHERE id = 1").await.unwrap();
+    db.sync_durable().unwrap();
+    close(&dir, db);
+    let db = open(&dir, "one_sync_rollback").await.unwrap();
+    assert_eq!(rows(&db, "SELECT id, n, s FROM os").await.unwrap(), before);
+    close(&dir, db);
+}
+
+/// The power cut over blocks: every sync of the log a block takes is cut,
+/// under every seed kind, with the block's stamps already in the pointers
+/// file and its log records perhaps not on the disk. Each image opens
+/// holding the rows before that block or after it, never a block in part
+/// (a row stamped deleted whose replacement is not there reads as missing).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_cut_inside_a_blocks_commit_keeps_the_block_whole() {
+    let seeds = env_count("RDB_POWER_LOSS_SEEDS", 5, 1024);
+    let base = tempfile::tempdir().unwrap();
+    let dir = base.path().join("db");
+    let db = seeded(&dir, "one_sync_block_cut").await;
+    let mut states = vec![rows(&db, "SELECT id, n, s FROM os").await.unwrap()];
+
+    let rec = Recorder::start(&dir);
+    let sink: StdArc<Mutex<Vec<Result<CrashPoint, String>>>> = StdArc::new(Mutex::new(Vec::new()));
+    let watch = crate::core::sync_audit::watch(&dir);
+    let mut owner_of_sync: Vec<usize> = Vec::new();
+    let guards: Vec<_> = (1..=2 * BLOCKS.len() as u64)
+        .map(|nth| failpoint::arm("sync:wal.log", &dir, nth, rec.cut_action(format!("{nth}"), sink.clone())))
+        .collect();
+    for (at, block) in BLOCKS.iter().enumerate() {
+        run_block(&db, block).await;
+        for _ in 0..log_syncs(&watch) {
+            owner_of_sync.push(at);
+        }
+        states.push(rows(&db, "SELECT id, n, s FROM os").await.unwrap());
+        assert_eq!(log_syncs(&watch), 0);
+    }
+    drop(guards);
+    drop(watch);
+    close(&dir, db);
+    drop(rec);
+
+    let points: Vec<CrashPoint> = sink
+        .lock()
+        .drain(..)
+        .filter_map(|p| p.map_err(|why| eprintln!("{why}")).ok())
+        .collect();
+    assert!(points.len() >= BLOCKS.len() / 2, "too many cuts were disturbed: {}", points.len());
+    let img = base.path().join("image");
+    let (mut before, mut after) = (0, 0);
+    let mut problems = Vec::new();
+    for point in &points {
+        let nth: usize = point.label.split(',').next().and_then(|n| n.parse().ok()).expect("a sync's number");
+        let Some(&block) = owner_of_sync.get(nth - 1) else {
+            continue;
+        };
+        for seed in 0..seeds {
+            point.write_image(seed, &img);
+            let label = format!("sync {nth} (block {block}) seed {seed}");
+            match open(&img, "one_sync_block_cut").await {
+                Err(e) => problems.push(format!("{label}: does not open: {e}")),
+                Ok(db) => {
+                    match rows(&db, "SELECT id, n, s FROM os").await {
+                        Ok(got) if got == states[block + 1] => after += 1,
+                        Ok(got) if got == states[block] => before += 1,
+                        Ok(got) => problems.push(format!(
+                            "{label}: {} rows, neither the {} before the block nor the {} after it",
+                            got.len(),
+                            states[block].len(),
+                            states[block + 1].len()
+                        )),
+                        Err(e) => problems.push(format!("{label}: the table does not read: {e}")),
+                    }
+                    if let Err(e) = exec(&db, "UPDATE os SET n = n + 1 WHERE id = 0").await {
+                        problems.push(format!("{label}: a write after the open failed: {e}"));
+                    }
+                    close(&img, db);
+                }
+            }
+            let _ = std::fs::remove_dir_all(&img);
+        }
+    }
+    assert!(problems.is_empty(), "{} problems:\n{}", problems.len(), problems.join("\n"));
+    assert!(before > 0 && after > 0, "every image fell on one side (before {before}, after {after}); the cuts test nothing");
+    eprintln!("block cut: {} points, {before} images before, {after} after", points.len());
 }

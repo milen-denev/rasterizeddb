@@ -223,6 +223,38 @@ pub trait StorageIO: Clone + Sync + Send + 'static {
         false
     }
 
+    /// [`StorageIO::write_data_txn`] for an overwrite that may reach the file
+    /// before its log record is durable: logged, then applied at once, so the
+    /// transaction holds nothing back and its commit need not sync on the
+    /// spot. Only for an overwrite a power cut cannot tear and whose bytes
+    /// mean nothing until their transaction's outcome is recorded: a row
+    /// pointer's `xmax` stamp lying inside one disk sector
+    /// (`RowPointer::stamps_ahead`). Storage with no such path writes as
+    /// `write_data_txn` does.
+    fn write_data_txn_ahead(
+        &self,
+        txn: u64,
+        position: u64,
+        buffer: &[u8],
+    ) -> impl Future<Output = u64> + Send + Sync {
+        self.write_data_txn(txn, position, buffer)
+    }
+
+    /// [`StorageIO::write_data_txn_ahead`] for a write that may also lie
+    /// past the file's end, which it then extends: a sidecar's entry for a
+    /// slot no committed row holds yet (`row_checksums`), which means nothing
+    /// until the row's transaction commits and is written again, whole, by
+    /// whichever row takes the slot. Storage with no such path writes as
+    /// `write_data_txn` does.
+    fn write_data_txn_ahead_extending(
+        &self,
+        txn: u64,
+        position: u64,
+        buffer: &[u8],
+    ) -> impl Future<Output = u64> + Send + Sync {
+        self.write_data_txn(txn, position, buffer)
+    }
+
     /// In-place counterpart of [`StorageIO::append_data_txn`].
     fn write_data_txn(
         &self,

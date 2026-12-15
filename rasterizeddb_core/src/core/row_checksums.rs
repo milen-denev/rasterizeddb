@@ -161,6 +161,29 @@ impl<S: StorageIO> Sidecar<S> {
         let _ = self.io.write_data_txn(txn, slot * ENTRY, &entry.encode()).await;
     }
 
+    /// Writes `entry` for a `slot` no committed row holds yet (an insert's),
+    /// in `txn`, without holding the transaction's commit to a sync of its
+    /// own.
+    ///
+    /// [`Sidecar::write`] is an in-place write, held back until its log
+    /// record is durable, so the transaction's commit synced on the spot:
+    /// every row of a multi-row `INSERT` cost a sync (500 rows: 526 syncs
+    /// where a table without checksums takes 2; 2.4 s on a disk that syncs
+    /// in 5 ms). An entry for a slot no committed row holds can go to the
+    /// file at once: nothing reads it for a row until that row's
+    /// transaction commits, by which time its log record is what a restart
+    /// finishes it from; a transaction that never commits leaves an entry
+    /// for a slot with no row, which the next row to take the slot writes
+    /// over, whole, in its own transaction. Off with `RDB_CHECKSUM_AHEAD=0`.
+    pub async fn write_new(&self, txn: u64, slot: u64, entry: Entry) {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *ON.get_or_init(|| std::env::var("RDB_CHECKSUM_AHEAD").map_or(true, |v| v != "0")) {
+            let _ = self.io.write_data_txn_ahead_extending(txn, slot * ENTRY, &entry.encode()).await;
+        } else {
+            self.write(txn, slot, entry).await;
+        }
+    }
+
     /// Clears `slot`'s entry in `txn`.
     pub async fn clear(&self, txn: u64, slot: u64) {
         let _ = self.io.write_data_txn(txn, slot * ENTRY, &[0u8; ENTRY as usize]).await;
@@ -236,6 +259,14 @@ pub async fn record<S: StorageIO>(rows: &S, txn: u64, slot: u64, position: u64, 
     let Some(sidecar) = for_rows(rows) else { return };
     let Ok(length) = u32::try_from(stored.len()) else { return };
     sidecar.write(txn, slot, Entry { position, length, crc: crc(stored) }).await;
+}
+
+/// [`record`] for a row written into a slot no committed row holds: an
+/// insert's, or an update's new version ([`Sidecar::write_new`]).
+pub async fn record_new<S: StorageIO>(rows: &S, txn: u64, slot: u64, position: u64, stored: &[u8]) {
+    let Some(sidecar) = for_rows(rows) else { return };
+    let Ok(length) = u32::try_from(stored.len()) else { return };
+    sidecar.write_new(txn, slot, Entry { position, length, crc: crc(stored) }).await;
 }
 
 /// Checks rows on read for one table: its rows file and its checksum
