@@ -711,13 +711,20 @@ pub fn single_relation(sql: &str) -> Option<SingleRelation> {
     let first = toks.first()?;
     if is_kw(first, "SELECT") {
         if count("SELECT") != 1
-            || count("FROM") != 1
             || ["UNION", "INTERSECT", "EXCEPT", "JOIN", "WITH", "LATERAL", "TABLESAMPLE", "INTO"].iter().any(|kw| has(kw))
         {
             return None;
         }
-        let from = toks.iter().position(|t| is_kw(t, "FROM"))?;
-        if depth_at(&toks, from) != 0 {
+        // The `FROM` of the relation list: at the statement's own depth and
+        // not `IS DISTINCT FROM`'s. One inside a call's parentheses
+        // (`extract(epoch FROM ts)`, `substring(s FROM 2)`) reads no
+        // relation: counted, it made a time-bucketed read of a partitioned
+        // table no single-relation statement, read through every partition.
+        let mut lists = (0..toks.len()).filter(|i| {
+            is_kw(&toks[*i], "FROM") && depth_at(&toks, *i) == 0 && !(*i > 0 && is_kw(&toks[*i - 1], "DISTINCT"))
+        });
+        let from = lists.next()?;
+        if lists.next().is_some() {
             return None;
         }
         let (name, next) = relation_at(&toks, from + 1)?;
