@@ -247,6 +247,20 @@ fn random_body_corruption_never_panics() {
 }
 
 #[test]
+fn a_wild_generation_count_is_rejected_without_a_huge_reservation() {
+    // The first column's generation count sits 288 bytes into the body
+    // (write order, type, flags, three u64s and 256 register bytes before
+    // it). A corrupt value there once reserved 48 bytes per claimed
+    // generation up front: about 192 GiB for this one, which aborts the process.
+    let n = 800u64;
+    let (fields, f, _, _) = filled(n);
+    let mut bad = f.checkpoint_bytes(n);
+    let at = persist::SUPERBLOCK_LEN + 288;
+    bad[at..at + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert!(TableFilters::from_checkpoint(&bad, &fields, FilterConfig::default(), n).is_err());
+}
+
+#[test]
 fn schema_changes_are_rejected() {
     let n = 500u64;
     let (_fields, f, _, _) = filled(n);
