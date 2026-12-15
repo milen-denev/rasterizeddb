@@ -1,6 +1,6 @@
 # Releases
 
-## 1.2.8 (2026-12-15)
+## 1.2.8 (2026-12-16)
 
 A release that ends six silent wrong answers, one of them in every server release since 1.0.0: `ROLLBACK TO SAVEPOINT` could discard another session's rows. It also brings what the Stalwart mail server's search and message storage need, aggregates and rankings that no longer read more than they must, writes that wait for fewer disk syncs, and most of the functions PostgreSQL has and this engine did not.
 
