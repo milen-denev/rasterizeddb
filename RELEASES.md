@@ -12,7 +12,7 @@ What the Stalwart mail server's search and message storage need, aggregates and 
 
 ### Functions and syntax
 
-Checked against answers recorded from PostgreSQL 18, 384 of them, kept as a test.
+Checked against answers recorded from PostgreSQL 18, 394 of them, kept as a test.
 
 - **SQL/JSON**: `JSON_VALUE`, `JSON_QUERY`, `JSON_EXISTS`, `JSON_TABLE`, `JSON_OBJECT`, `JSON_ARRAY`, `JSON_OBJECTAGG`, `JSON_ARRAYAGG`, `JSON_SCALAR`, `JSON_SERIALIZE`, `x IS JSON`, and `jsonb_path_exists`, `_match`, `_query`, `_query_array` and `_query_first` over the path language except its date and time methods (`.datetime()`, `.date()`, `.time()`, `.timestamp()` and their zoned forms) and `.decimal()`. `json_object_agg` and its `_strict` and `_unique` forms, `jsonb_set_lax`, `#-`.
 - **Aggregates**: `rank(…) WITHIN GROUP` and its kin, `corr`, `covar_pop`, `covar_samp`, `regr_*`, `any_value`, `bit_and`, `bit_or`, `bit_xor`, `range_intersect_agg`, and `string_agg` over `bytea`.
@@ -64,6 +64,16 @@ Against the same build with these changes off, pgbench, two interleaved 15 s rou
 - **A bound written `to_timestamp(<number>)`, `<literal>::type` or `CAST(<literal> AS type)`** now leaves out the partitions it cannot match, when the type is the key's own. Every partition was read.
 - **`extract(epoch FROM ts)` in a select list**, or `IS DISTINCT FROM`, no longer stops pruning: their `FROM` was read as a second list of tables.
 - **The query of an `INSERT … SELECT` from a partitioned table** is narrowed by its own condition.
+
+### Wrong answers and lost writes, now right
+
+Each of these was in earlier releases and reported success. Upgrade for them alone.
+
+- **`ROLLBACK TO SAVEPOINT` could discard another session's work.** It undid every savepoint opened after it in the whole database, whoever had opened them; that session then committed without those rows and got no error. In every server release since 1.0.0. It undoes its own transaction's savepoints only. A driver or ORM that opens savepoints by itself (Django's nested `atomic`, SQLAlchemy's `begin_nested`, Spring's `NESTED`) was enough to meet it, with two sessions writing at once.
+- **An expression that starts and ends with a qualified column was read as its last column.** `sum(o.price * o.qty)` answered `sum(qty)`, and so did `ORDER BY o.price * o.qty`, `HAVING`, `DISTINCT` and the other aggregates over one table. In parentheses, or without the qualifier, it was right. A report that multiplies two columns of an aliased table should be run again.
+- **An `UPDATE` inside a block that waited for another session's row applied itself twice** to the rows it had already written: `n = n + 1` added two. It is undone and run again as a whole.
+- **A `MERGE` overwrote a change committed while it ran.** It reads the rows it will write under a lock now, and sees the newer value.
+- **`UNION` and `VALUES` of `real` with integers** gave `double precision`, so `0.1::real` was shown as `0.10000000149011612`.
 
 ### Fixed
 
