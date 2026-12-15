@@ -133,8 +133,12 @@ if [ "$BOLT" = 1 ]; then
     echo "::error::llvm-bolt not found; install bolt-20 or pass --no-bolt"
     exit 1
   fi
+  # QuickJS's interpreter loop (JS_CallInternal) jumps through a table of
+  # label addresses, which BOLT cannot relocate: it stops with "unable to get
+  # new address". Both passes leave that one function where the linker put it.
+  BOLT_SKIP='--skip-funcs=JS_CallInternal.*'
   "$LLVM_BOLT" "$BIN" -instrument -o "$WORK/bin.instrumented" \
-    --instrumentation-file="$WORK/bolt.fdata"
+    --instrumentation-file="$WORK/bolt.fdata" "$BOLT_SKIP"
   train "$WORK/bin.instrumented"
   if [ ! -s "$WORK/bolt.fdata" ]; then
     echo "::error::the BOLT training run wrote no profile"
@@ -142,7 +146,7 @@ if [ "$BOLT" = 1 ]; then
   fi
   "$LLVM_BOLT" "$BIN" -o "$WORK/bin.bolt" -data="$WORK/bolt.fdata" \
     -reorder-blocks=ext-tsp -reorder-functions=cdsort -split-functions \
-    -split-all-cold -split-eh -dyno-stats
+    -split-all-cold -split-eh -dyno-stats "$BOLT_SKIP"
   cp "$WORK/bin.bolt" "$BIN"
   echo "::endgroup::"
 else
