@@ -47,6 +47,7 @@ mod routine_statements;
 mod trigger_exec;
 mod merge_exec;
 mod declared_partition_statements;
+mod partition_aggregates;
 #[cfg(feature = "logical_replication")]
 mod logical_replication;
 mod copy;

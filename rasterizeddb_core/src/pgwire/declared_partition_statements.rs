@@ -1356,6 +1356,13 @@ async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: 
         }
     };
     let single = lock_set::single_relation(stmt);
+    // An `INSERT … SELECT`'s query, when it reads one relation: narrowed by
+    // its own condition as a statement of its own is. Read through every
+    // partition, a rollup of one hour copied the whole table to find it.
+    let source: Option<(std::ops::Range<usize>, lock_set::SingleRelation)> = (verb == Some("INSERT"))
+        .then(|| insert_query(stmt))
+        .flatten()
+        .and_then(|range| Some((range.clone(), lock_set::single_relation(stmt.get(range)?)?)));
     // Every read of a parent, as its partitions.
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     for r in &refs {
@@ -1363,7 +1370,21 @@ async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: 
             continue;
         }
         let Some(loaded) = of(&r.name) else { continue };
-        let narrowed = single.as_ref().filter(|s| reads_only && refs.len() == 1 && s.name.eq_ignore_ascii_case(&r.name));
+        // The query the read is alone in, and where it is in the statement.
+        let whole = single.as_ref().filter(|s| reads_only && refs.len() == 1 && s.name.eq_ignore_ascii_case(&r.name));
+        let alone = match whole {
+            Some(s) => Some((0..stmt.len(), s)),
+            None => source
+                .as_ref()
+                .filter(|(range, s)| {
+                    s.name.eq_ignore_ascii_case(&r.name)
+                        && range.contains(&r.span.start)
+                        && refs.iter().filter(|other| range.contains(&other.span.start)).count() == 1
+                })
+                .map(|(range, s)| (range.clone(), s)),
+        };
+        let narrowed = alone.as_ref().map(|(_, s)| *s);
+        let query = alone.as_ref().map_or(stmt, |(range, _)| &stmt[range.clone()]);
         let reachable = match narrowed {
             Some(s) => loaded.parent.reachable(&constraints(loaded, &s.conjuncts)),
             None => loaded.parent.partitions.iter().collect(),
@@ -1380,8 +1401,31 @@ async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: 
                 }
             }
             many => {
+                // Aggregates of the parent alone: each partition's own,
+                // combined (`partition_aggregates`).
+                if let Some(s) = narrowed
+                    && let Some(text) = super::partition_aggregates::per_partition(
+                        query,
+                        &super::partition_aggregates::Source {
+                            fields: &loaded.fields,
+                            parent: &loaded.parent.name,
+                            partitions: many.iter().map(|p| quote_ident(&p.name)).collect(),
+                            alias: s.alias.clone().unwrap_or_else(|| own_alias.clone()),
+                            written_alias: s.alias.as_deref(),
+                            condition: s.condition.clone(),
+                        },
+                    )
+                {
+                    match &alone {
+                        Some((range, _)) if range.len() < stmt.len() => {
+                            edits.push((range.clone(), text));
+                            continue;
+                        }
+                        _ => return Ok(Ok(Rewrite::Text(text))),
+                    }
+                }
                 let pushed = narrowed.and_then(|s| {
-                    let condition = stmt.get(s.condition.clone()?)?.trim();
+                    let condition = query.get(s.condition.clone()?)?.trim();
                     (!condition.is_empty()).then(|| (s.alias.clone().unwrap_or_else(|| own_alias.clone()), condition))
                 });
                 let union = match &pushed {
@@ -1470,6 +1514,45 @@ async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: 
             Rewrite::Many { statements, verb, counted }
         }
     }))
+}
+
+/// The bytes of the query an `INSERT … SELECT` reads its rows from: from its
+/// `SELECT` to `ON CONFLICT`, `RETURNING` or the end. `None` for any other
+/// `INSERT` (`VALUES`, a `WITH` query, a parenthesised one).
+fn insert_query(stmt: &str) -> Option<std::ops::Range<usize>> {
+    let (toks, spans) = lock_set::tokens_spanned(stmt);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    if !kw(0, "INSERT") {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut select = None;
+    let mut end = stmt.len();
+    for i in 0..toks.len() {
+        match toks[i] {
+            Tok::Punct('(') => depth += 1,
+            Tok::Punct(')') => depth = depth.saturating_sub(1),
+            Tok::Punct(';') if depth == 0 => {
+                end = spans[i].start;
+                break;
+            }
+            _ if depth != 0 => {}
+            _ if select.is_none() => {
+                if kw(i, "WITH") || kw(i, "VALUES") || kw(i, "DEFAULT") {
+                    return None;
+                }
+                if kw(i, "SELECT") {
+                    select = Some(spans[i].start);
+                }
+            }
+            _ if kw(i, "RETURNING") || (kw(i, "ON") && kw(i + 1, "CONFLICT")) => {
+                end = spans[i].start;
+                break;
+            }
+            _ => {}
+        }
+    }
+    Some(select?..end)
 }
 
 /// An `INSERT`'s parts, by where they are in its text.
