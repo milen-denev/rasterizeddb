@@ -3972,14 +3972,58 @@ pub(crate) mod test_hooks {
 /// `block_in_place` panics on a current-thread runtime (every plain
 /// `#[tokio::test]`), so there — and outside any runtime, or on a
 /// `spawn_blocking` thread, where blocking is already fine — `f` simply runs.
+///
+/// The hand-off is not free: the worker's core goes to another thread, which
+/// is woken for it, and the task finishes its poll off the runtime and is
+/// woken on a worker again (three context switches for one `fdatasync`, a
+/// tenth of a keyed UPDATE's CPU at one client). It is only needed when
+/// enough workers would be parked at once to starve the rest. So the first
+/// few threads to block ([`inline_blocking_max`], a quarter of the workers)
+/// simply block where they are, the other workers stealing what is queued
+/// behind them, and only the ones past that hand their queue off.
 #[inline]
 pub(crate) fn blocking_io<R>(f: impl FnOnce() -> R) -> R {
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            let max = inline_blocking_max(&handle);
+            if max == 0 {
+                return tokio::task::block_in_place(f);
+            }
+            struct Left;
+            impl Drop for Left {
+                fn drop(&mut self) {
+                    BLOCKED_INLINE.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            if BLOCKED_INLINE.fetch_add(1, Ordering::AcqRel) < max {
+                let _left = Left;
+                INLINE_SYNCS.fetch_add(1, Ordering::Relaxed);
+                return f();
+            }
+            BLOCKED_INLINE.fetch_sub(1, Ordering::AcqRel);
             tokio::task::block_in_place(f)
         }
         _ => f(),
     }
+}
+
+/// Runtime workers blocked in [`blocking_io`] without a hand-off, now.
+static BLOCKED_INLINE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many times [`blocking_io`] blocked a worker where it was.
+pub(crate) static INLINE_SYNCS: AtomicU64 = AtomicU64::new(0);
+
+/// How many runtime workers may block at once without handing their queue
+/// off: a quarter of the workers, at least one when there are two or more,
+/// none on a one-worker runtime (nothing could steal what is queued).
+/// `RDB_SYNC_INLINE` sets it; `0` hands off every time, as before.
+fn inline_blocking_max(handle: &tokio::runtime::Handle) -> usize {
+    static SET: OnceLock<Option<usize>> = OnceLock::new();
+    if let Some(set) = SET.get_or_init(|| std::env::var("RDB_SYNC_INLINE").ok().and_then(|v| v.trim().parse().ok())) {
+        return *set;
+    }
+    let workers = handle.metrics().num_workers();
+    if workers < 2 { 0 } else { (workers / 4).max(1) }
 }
 
 // ---------------------------------------------------------------------------
