@@ -2,7 +2,7 @@
 
 ## 1.2.8 (2026-12-15)
 
-What the Stalwart mail server's search and message storage need, aggregates and rankings that no longer read more than they must, and most of the functions PostgreSQL has and this engine did not.
+What the Stalwart mail server's search and message storage need, aggregates and rankings that no longer read more than they must, writes that wait for fewer disk syncs, and most of the functions PostgreSQL has and this engine did not.
 
 ### New: Stalwart mail server
 
@@ -47,6 +47,24 @@ Checked against answers recorded from PostgreSQL 18, 384 of them, kept as a test
 - **A ranking keeps only the rows its reader asks for** (`RDB_WINDOW_FIRST=0`).
 - **A long list of integer keys from a subquery stays a set** and is tested against a batch of rows at once; it used to be written into the statement's text (`RDB_KEY_SETS=0`).
 
+### Writes
+
+Against the same build with these changes off, pgbench, two interleaved 15 s rounds: a keyed `UPDATE` 4,724 to 6,137 transactions a second at one client and 19,909 to 22,340 at 8; TPC-B 881 to 1,093 at one client, 3,068 to 3,908 at 8 and 1,956 to 2,096 at 64.
+
+- **A prepared keyed `UPDATE` or `DELETE` runs from a learned template.** After two runs of the same shape, later runs exchange the parameter values in the statement text instead of rewriting it again. Every per-run check still runs: privileges, row security, triggers, read-only, the write floor. `INSERT` is not covered. `RDB_LEARNED_WRITES=0` turns it off.
+- **The stamp that ends an old row version, and a new row's checksum, are written at once** instead of being held until their log record is synced. The stamp sits inside one 512-byte sector, so it cannot tear, and the checksum entry is past what any reader has seen. An `UPDATE` or `DELETE` inside a block no longer costs a sync of its own, and a 500-row insert under `--data-checksums` takes about a dozen syncs where it took 526. `RDB_STAMP_AHEAD=0` and `RDB_CHECKSUM_AHEAD=0` keep the held writes.
+- **The first waiters on a log sync wait in place** instead of being handed to another thread: a quarter of the worker threads at most. `RDB_SYNC_INLINE=N` sets the number; `0` always hands off.
+- **A keyed `UPDATE` or `DELETE` of a partitioned table takes one sync of the log**, as on a plain table, when it writes one partition and has nothing to do after the write (no `RETURNING`, no moved row, no key change, no referencing table).
+- **DDL syncs each directory once** for the files it makes there: by count of disk syncs, `CREATE TABLE` 21 to 9, a new partition 25 to 13, `RENAME` 41 to 20. `RDB_SHARED_ENTRY_SYNCS=0` turns it off.
+- **`ON CONFLICT DO UPDATE` finds the conflicting row by its key when the key value is written as a `CAST`**, which is how every row routed to a declared partition arrives. Each conflict scanned the table: re-running a rollup of 4,034 rows went from 20.8 s to 1.9 s.
+- **`INSERT … SELECT` into a partitioned table** routes its rows without parsing a cast per value: 2,500 rows of 23 columns, 1.26 s to 0.21 s.
+
+### Partition pruning
+
+- **A bound written `to_timestamp(<number>)`, `<literal>::type` or `CAST(<literal> AS type)`** now leaves out the partitions it cannot match, when the type is the key's own. Every partition was read.
+- **`extract(epoch FROM ts)` in a select list**, or `IS DISTINCT FROM`, no longer stops pruning: their `FROM` was read as a second list of tables.
+- **The query of an `INSERT … SELECT` from a partitioned table** is narrowed by its own condition.
+
 ### Fixed
 
 - **`SELECT '12'::int total`**, a name without `AS` after a literal's cast, was a cast to a type called "int total".
@@ -54,6 +72,10 @@ Checked against answers recorded from PostgreSQL 18, 384 of them, kept as a test
 - **`length`, `encode` and `reverse` of a `bytea` parameter** read it as text.
 - **Grouping stops at `statement_memory`** also where it reads cells and not rows.
 - **A filter checkpoint damaged on disk is rebuilt**; reading it could end the server.
+- **`CREATE TEMP TABLE` with a `PRIMARY KEY`** failed with "schema could not be read", and `ALTER TABLE` or `CREATE INDEX` on a temporary table failed and lost the table.
+- **`DROP DATABASE`** waited five seconds on every drop: 5.1 s to 0.3 s for a one-table database.
+- **`SHOW COLUMNS FROM` a partitioned table** was refused with "takes one table name".
+- **`pg_database_size`** counted other sessions' temporary tables.
 
 ### Gateway
 

@@ -28,6 +28,7 @@ Once the new process serves, the old one stops accepting and drains: each idle s
 - **Under systemd** the old process names the new one as the unit's main process. The unit needs `NotifyAccess=main`; without it the handover is refused and the old process keeps serving.
 - **The configuration store** is closed by the old process and opened by the new one during the handover. The configuration API takes no connections for that moment; SQL sessions are not affected.
 - **If the new binary does not come up**, the old process keeps serving and logs why.
+- **Fixed in 1.2.8: a handover could fail by timing.** In 1.2.7 a message between the two processes could be read without its line ending, so the handover failed, the gateway exited and its service manager restarted it: connections were refused for a few seconds. The fix is on the receiving side, so the handover from a 1.2.7 gateway to 1.2.8 is safe. A handover between two 1.2.7 processes (a configuration change on 1.2.7) can still fail this way.
 - **Not passed:** the admin, API, key/value and native listeners and forwarded ports are bound again by the new process, so those refuse connections for a moment. A relay gateway takes no handover.
 
 ### Two gateways side by side
@@ -55,7 +56,7 @@ DELETE /v1/shards/{id}/hold                   # release
 
 A hold ends by itself, 120 s at most, so a forgotten one cannot keep a shard's clients waiting.
 
-Both settings cover SQL over the PostgreSQL protocol, the gateway's native front end and `POST /v1/sql`. Only the PostgreSQL protocol path is tested end to end across a restart; a native session counts as busy on every shard, and an open native block stays counted until it ends.
+Both settings cover SQL over the PostgreSQL protocol, the gateway's native front end and `POST /v1/sql`. Since 1.2.8 they also cover the gateway's forwarded ports (the broker, Kafka, AMQP, MQTT, Redis, MySQL and SQL Server ports a shard is reached on): a new connection waits while the shard is held, and while it restarts for up to `shard_down_wait_secs`, where it was refused. A connection already open on such a port still ends when the shard stops, and its client reconnects; open forwarded connections are not counted in `busy`, so a long-lived consumer does not keep a hold from reaching 0. Only the PostgreSQL protocol path is tested end to end across a restart; a native session counts as busy on every shard, and an open native block stays counted until it ends.
 
 Measured on one machine with one shard:
 
@@ -87,6 +88,7 @@ A server is upgraded by a clean restart. `SIGTERM` lets statements finish, write
 - A server process does not hand over to a new one: only the gateway does.
 - The handover is for Unix. On Windows a gateway is upgraded by a restart.
 - The handover passes the SQL listeners only; the gateway's other listeners refuse connections for a moment.
+- A connection open on a forwarded port ends when its shard stops; only new connections wait.
 - Sessions open on the old gateway process still close at their next idle point, and their clients reconnect to the new one.
 - Under systemd the unit needs `NotifyAccess=main`. A host installed before 1.2.7 gets it when its unit file is installed again; until then its gateway update is a restart.
 - A hold lasts 120 s at most, and is set on each gateway separately.
