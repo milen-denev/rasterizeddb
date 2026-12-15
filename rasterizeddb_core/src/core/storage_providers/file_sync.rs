@@ -982,6 +982,11 @@ pub struct LocalStorageProvider {
     /// backup, a rename). A file found already there counts as unknown, and
     /// its first landing syncs the directory.
     entry_synced: AtomicBool,
+    /// Set by the directory sync this file's creation was left to, when it
+    /// was created inside `sync_path::sharing_entry_syncs`: the entry is
+    /// durable once it reads true, and the first landing then skips its own
+    /// directory sync as it does for `entry_synced`.
+    entry_shared: Option<Arc<AtomicBool>>,
     // used to temporarily block appends during flush
     append_blocked: AtomicBool,
     /// Shared across clones so all handles to a file commit as one group.
@@ -1037,6 +1042,7 @@ impl Clone for LocalStorageProvider {
             _locked: AtomicBool::new(false).into(),
             temp_has_data: AtomicBool::new(self.temp_has_data.load(Ordering::Relaxed)).into(),
             entry_synced: AtomicBool::new(self.entry_synced.load(Ordering::Acquire)),
+            entry_shared: self.entry_shared.clone(),
             append_blocked: AtomicBool::new(false).into(),
             commit: self.commit.clone(),
         }
@@ -1408,6 +1414,7 @@ impl LocalStorageProvider {
                 temp_file_len: AtomicU64::new(temp_len).into(),
                 temp_has_data: AtomicBool::new(false).into(),
                 entry_synced: AtomicBool::new(entry_synced),
+                entry_shared: None,
                 append_blocked: AtomicBool::new(false).into(),
                 commit: Default::default(),
             };
@@ -1547,6 +1554,7 @@ impl LocalStorageProvider {
                 temp_file_len: AtomicU64::new(temp_len).into(),
                 temp_has_data: AtomicBool::new(false).into(),
                 entry_synced: AtomicBool::new(false),
+                entry_shared: None,
                 append_blocked: AtomicBool::new(false).into(),
                 commit: Default::default(),
             };
@@ -1636,8 +1644,16 @@ impl LocalStorageProvider {
         // file is only durable once its directory is. Once is enough: a
         // handle that created the file synced it then (`entry_synced`).
         if !self.entry_synced.load(Ordering::Acquire) {
-            crate::core::wal::sync_parent_dir(std::path::Path::new(&self.file_str))?;
-            self.entry_synced.store(true, Ordering::Release);
+            match &self.entry_shared {
+                Some(shared) if shared.load(Ordering::Acquire) => self.entry_synced.store(true, Ordering::Release),
+                // Created inside the `sharing_entry_syncs` this landing runs
+                // in: its one directory sync is still to come.
+                Some(shared) if crate::core::sync_path::left_to_shared_sync(shared) => {}
+                _ => {
+                    crate::core::wal::sync_parent_dir(std::path::Path::new(&self.file_str))?;
+                    self.entry_synced.store(true, Ordering::Release);
+                }
+            }
         }
         Ok(())
     }
@@ -3004,6 +3020,7 @@ impl StorageIO for LocalStorageProvider {
             _locked: AtomicBool::new(false).into(),
             temp_has_data: AtomicBool::new(false).into(),
             entry_synced: AtomicBool::new(false),
+            entry_shared: None,
             append_blocked: AtomicBool::new(false).into(),
             commit: Default::default(),
         };
@@ -3134,11 +3151,17 @@ impl StorageIO for LocalStorageProvider {
         if created_temp {
             std::fs::File::create(&temp_file_str)?;
         }
+        // Inside `sharing_entry_syncs` the directory is synced once for
+        // every file created there, not here.
+        let mut entry_shared = None;
         if created_main || created_temp {
-            crate::core::wal::sync_parent_dir(std::path::Path::new(&temp_file_str))?;
+            entry_shared = file_path.parent().and_then(crate::core::sync_path::share_entry_sync);
+            if entry_shared.is_none() {
+                crate::core::wal::sync_parent_dir(std::path::Path::new(&temp_file_str))?;
+            }
         }
         // Returned above when the sync failed.
-        let entry_synced = created_main;
+        let entry_synced = created_main && entry_shared.is_none();
 
         let temp_file = std::fs::File::options()
             .create(true)
@@ -3183,6 +3206,7 @@ impl StorageIO for LocalStorageProvider {
             _locked: AtomicBool::new(false).into(),
             temp_has_data: AtomicBool::new(false).into(),
             entry_synced: AtomicBool::new(entry_synced),
+            entry_shared,
             append_blocked: AtomicBool::new(false).into(),
             commit: Default::default(),
         };

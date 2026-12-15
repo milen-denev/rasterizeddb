@@ -3427,6 +3427,10 @@ impl Database {
     /// no more correct and briefly much less so. The names read as stale; the
     /// data resolves.
     pub async fn rename_table(&self, old_name: &str, new_name: &str) -> io::Result<()> {
+        // The files a rename creates past its copy (the reopened table's
+        // staging files and empty sidecars, twenty-one of them) share one
+        // directory sync; the copy is durable when it returns as ever.
+        crate::core::sync_path::sharing_entry_syncs(async {
         // The map key DDL mutates (`resolve_key`): where identifier case
         // folding drops in, so every mutator removes the slot a lookup finds.
         let resolved = self.resolve_key(old_name);
@@ -3711,6 +3715,8 @@ impl Database {
 
         info!("Renamed table {} to {}", old_name, new_name);
         Ok(())
+        })
+        .await
     }
 
     /// A rename's test points: the power-loss failpoint `test.rename.<label>`,
@@ -4829,7 +4835,14 @@ impl Database {
 
     /// `add_table` past its name checks. Separate so a test can make the
     /// tables older builds allowed, which the guards exist to keep out.
-    async fn add_table_unguarded(&self, mut create_table: CreateTable) -> io::Result<()> {
+    async fn add_table_unguarded(&self, create_table: CreateTable) -> io::Result<()> {
+        // The table's files share one directory sync, made before the
+        // catalogue names the table (`sync_shared_entries` below).
+        crate::core::sync_path::sharing_entry_syncs(self.add_table_files(create_table)).await
+    }
+
+    /// [`Database::add_table_unguarded`], inside its shared directory sync.
+    async fn add_table_files(&self, mut create_table: CreateTable) -> io::Result<()> {
         let own_scale = create_table.own_scale_numerics();
         #[cfg(test)]
         let own_scale = if self.legacy_numeric_slot.load(std::sync::atomic::Ordering::Relaxed) {
@@ -4928,7 +4941,12 @@ impl Database {
             let _ = table.set_vacuum_enabled(false);
         }
         // Every file durable before the catalogue names the table: an image
-        // holding any byte of the row then holds them all.
+        // holding any byte of the row then holds them all. Their entries
+        // first, in the one directory sync they were left to.
+        if let Err(e) = crate::core::sync_path::sync_shared_entries() {
+            self.abandon_create(table_name, Some(table), intent, pinned).await;
+            return Err(e);
+        }
         if durable && let Err(e) = self.sync_durable() {
             self.abandon_create(table_name, Some(table), intent, pinned).await;
             return Err(e);
@@ -6278,7 +6296,11 @@ async fn copy_between(
             .map_err(|e| io::Error::other(format!("{e:?}")))?;
         // In the destination's log too, after the logged emptying above, as
         // `copy_files_between` does.
-        log_copied_file(&destination, &file, len).await?;
+        if let Some((location, seq)) = log_copied_file(&destination, &file, len).await?
+            && let Some(wal) = crate::core::wal::wal_for(&location)
+        {
+            wal.commit_through(seq)?;
+        }
 
         // Verified rather than assumed. A short copy that nobody checked is how
         // a table becomes a file full of rows the pointers cannot resolve.
@@ -6645,6 +6667,38 @@ pub(super) async fn copy_files_between(
     new_name: &str,
     suffixes: &[&str],
 ) -> io::Result<()> {
+    // Durable when this returns, which is before the caller's catalogue step:
+    // the copies share one directory sync and one sync of the log, where
+    // each file made its own of both (three schema files held aside for a
+    // block's DDL: three and three).
+    crate::core::sync_path::sharing_entry_syncs(async {
+        let mut logged: Vec<(String, u64)> = Vec::new();
+        let copied = copy_files(from, to, old_name, new_name, suffixes, &mut logged).await;
+        // The log's records of what was copied, synced whatever the copy
+        // said: a record written is never left behind an error.
+        let mut synced = Ok(());
+        for (location, seq) in logged {
+            if let Some(wal) = crate::core::wal::wal_for(&location)
+                && let Err(e) = wal.commit_through(seq)
+            {
+                synced = Err(e);
+            }
+        }
+        copied.and(synced)
+    })
+    .await
+}
+
+/// [`copy_files_between`]'s copies. Each copy's last log commit is left
+/// unsynced, its sequence added to `logged` under its directory.
+async fn copy_files(
+    from: &DbStorageProvider,
+    to: &DbStorageProvider,
+    old_name: &str,
+    new_name: &str,
+    suffixes: &[&str],
+    logged: &mut Vec<(String, u64)>,
+) -> io::Result<()> {
     // A `memory:` destination's definition is written once, with every file
     // copied, not once per file.
     let _definition = to.hold_definition();
@@ -6700,13 +6754,20 @@ pub(super) async fn copy_files_between(
                 new_name, suffix, written, len
             )));
         }
-        log_copied_file(&destination, &format!("{}{}", new_name, suffix), len).await?;
+        if let Some((location, seq)) = log_copied_file(&destination, &format!("{}{}", new_name, suffix), len).await? {
+            match logged.iter_mut().find(|(l, _)| *l == location) {
+                Some((_, last)) => *last = (*last).max(seq),
+                None => logged.push((location, seq)),
+            }
+        }
     }
     Ok(())
 }
 
 /// Writes the `len` bytes a copy just put in `destination`'s file `name` into
-/// the log of the directory it is in, committed and synced.
+/// the log of the directory it is in, committed. The last commit is not
+/// synced: its directory and sequence are returned for the caller's
+/// `commit_through`, one sync for every file of a copy.
 ///
 /// A copy goes around the log (its bytes are staged and landed by the
 /// provider), and a copy with no record behind it was in no archive: a
@@ -6717,15 +6778,15 @@ pub(super) async fn copy_files_between(
 /// restore's, a standby's — rebuilds the file from byte 0 there, the bytes
 /// it already holds included, which redo allows. Committed every 64 MiB, so a
 /// large table is not one transaction a replay has to hold open.
-async fn log_copied_file(destination: &DbStorageProvider, name: &str, len: u64) -> io::Result<()> {
+async fn log_copied_file(destination: &DbStorageProvider, name: &str, len: u64) -> io::Result<Option<(String, u64)>> {
     let Some(location) = destination.get_location() else {
-        return Ok(());
+        return Ok(None);
     };
     if crate::core::bulk_load::is_active(&location) {
-        return Ok(());
+        return Ok(None);
     }
     let Some(wal) = crate::core::wal::wal_for(&location) else {
-        return Ok(());
+        return Ok(None);
     };
     const CHUNK: usize = 1 << 20;
     const CHUNKS_PER_COMMIT: u64 = 64;
@@ -6746,7 +6807,8 @@ async fn log_copied_file(destination: &DbStorageProvider, name: &str, len: u64) 
             txn = wal.begin();
         }
     }
-    wal.commit_txn(txn)
+    let seq = wal.commit_txn_deferred_seq(txn)?;
+    Ok(Some((location, seq)))
 }
 
 /// [`discard_files`] for only the files of `name` ending in one of

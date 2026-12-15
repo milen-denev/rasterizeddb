@@ -313,6 +313,34 @@ mod tests {
         assert!(v.checksum_result.starts_with("200 matched, 0 unchecked, 0 mismatched"), "after a reopen: {}", v.checksum_result);
     }
 
+    /// A new table's files share one sync of their directory
+    /// (`sync_path::sharing_entry_syncs`): each of the fourteen made its own,
+    /// sixteen directory syncs for one `CREATE TABLE`. The table is there
+    /// after a reopen all the same.
+    ///
+    /// Mutation: `share_entry_sync` answers `None`; sixteen again.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_new_tables_files_share_a_directory_sync() {
+        let base = tempfile::tempdir().unwrap();
+        let dir = base.path().join("db");
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = on_disk(&dir).await;
+        run(&db, "CREATE TABLE warm (id INT PRIMARY KEY)").await;
+        let watch = crate::core::sync_audit::watch(&dir);
+        let _ = watch.take();
+        run(&db, "CREATE TABLE fresh (id INT PRIMARY KEY, n INT, s TEXT)").await;
+        let dirs = watch.take().into_iter().filter(|(tag, _)| *tag == "dir").count();
+        assert!(dirs <= 8, "a CREATE TABLE synced its directory {dirs} times");
+        drop(watch);
+        run(&db, "INSERT INTO fresh (id, n, s) VALUES (1, 1, 'kept')").await;
+        drop(db);
+        wait_released(&dir).await;
+        let db = on_disk(&dir).await;
+        let purpose = crate::core::rql::lexer_s1::recognize_query_purpose("INSERT INTO fresh (id, n, s) VALUES (1, 2, 'taken')").unwrap();
+        let r = crate::core::rql::executor::execute(purpose, db.clone()).await;
+        assert_eq!(r.first(), Some(&3), "the row is there after a reopen: its key is refused");
+    }
+
     async fn checksummed(dir: &std::path::Path) -> Arc<Database> {
         crate::core::row_checksums::TEST_DIRS.lock().push(dir.to_path_buf());
         on_disk(dir).await

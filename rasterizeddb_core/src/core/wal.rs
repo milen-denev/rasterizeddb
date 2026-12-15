@@ -429,7 +429,9 @@ pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
     // power-loss harness must not take the entries as durable.
     if let Some(dir) = crate::core::sync_path::open_dir(parent)? {
         let _synced = crate::core::sync_audit::note("dir", path);
-        crate::core::sync_path::flush_dir(&dir)?;
+        // Every new file this task left to a shared sync is covered by this
+        // one (`sync_path::sharing_entry_syncs`).
+        crate::core::sync_path::covering_shared_entries(parent, || crate::core::sync_path::flush_dir(&dir).map(|_| ()))?;
     }
     Ok(())
 }
