@@ -270,9 +270,10 @@ pub static MORE: &[More] = &[
     f("__RDB_OBJECT_AGG_B", (4, 4), jsonb_, |a| object_agg(a, true)),
     f("__RDB_REGRESSION", (3, 3), f64_, regression),
     f("__RDB_RANGE_INTERSECT", (2, 2), as_first, range_intersect),
-    // `TRY_CAST(x AS type)`, SQL Server's and DuckDB's, is written to a CASE
-    // over `pg_input_is_valid`; these are other databases' names for what
-    // PostgreSQL spells otherwise.
+    // `TRY_CAST(x AS type)`, SQL Server's and DuckDB's: the text of what the
+    // cast gives, NULL where it fails.
+    f("__RDB_TRY_CAST", (2, 2), text_, try_cast),
+    // Other databases' names for what PostgreSQL spells otherwise.
     f("LOG2", (1, 1), f64_, |a| {
         let x = float_of(&a[0])?;
         if x == 0.0 {
@@ -939,6 +940,23 @@ fn substring_regex(text: &str, pattern: &str) -> Result<Value, String> {
     })
 }
 
+/// `x` cast to the type `a[1]` names, as the type's text; NULL when the cast
+/// fails. The value itself is cast (`3.7` to an integer is 4), and what it
+/// gives has to fit the type as written (`numeric(3, 1)`).
+fn try_cast(a: &[Value]) -> Result<Value, String> {
+    let name = text_of(&a[1]);
+    // A type that does not exist is an error, not a value that fails.
+    let reads = |text: &str| crate::core::rql::expr::input_is_valid(text, &name);
+    let text = match crate::core::rql::expr::cast_target(&name) {
+        Some(target) => match crate::core::rql::expr::cast(a[0].clone(), &target) {
+            Ok(value) => text_of(&value),
+            Err(_) => return reads("").map(|_| Value::Null),
+        },
+        None => text_of(&a[0]),
+    };
+    Ok(if reads(&text)? { text_value(text) } else { Value::Null })
+}
+
 /// `substring(s SIMILAR pattern ESCAPE e)`: the part of `s` between the
 /// pattern's two `e"` marks when the whole of it is like the pattern. The
 /// first part takes as little as it can and the second as much.
@@ -977,17 +995,33 @@ fn substring_similar(a: &[Value]) -> Result<Value, String> {
     }
     let (first, middle, last) = (&parts[0], &parts[1], parts.get(2).map_or("", String::as_str));
     let ends: Vec<usize> = text.char_indices().map(|(i, _)| i).chain([text.len()]).collect();
+    // Every place the last part may start at, once, the latest first.
+    let mut tails = Vec::new();
+    for to in ends.iter().rev() {
+        stop_if_told()?;
+        if is_like(&text[*to..], last)? {
+            tails.push(*to);
+        }
+    }
     for from in &ends {
+        stop_if_told()?;
         if !is_like(&text[..*from], first)? {
             continue;
         }
-        for to in ends.iter().rev().take_while(|to| *to >= from) {
-            if is_like(&text[*to..], last)? && is_like(&text[*from..*to], middle)? {
+        for to in tails.iter().take_while(|to| *to >= from) {
+            stop_if_told()?;
+            if is_like(&text[*from..*to], middle)? {
                 return Ok(text_value(text[*from..*to].to_string()));
             }
         }
     }
     Ok(Value::Null)
+}
+
+/// The error of a statement told to stop (a timeout, a cancel), for a loop
+/// over the places in one value.
+fn stop_if_told() -> Result<(), String> {
+    crate::core::cancel::tripped().map_or(Ok(()), |reason| Err(reason.eval_error().to_string()))
 }
 
 fn regexp_instr(a: &[Value]) -> Result<Value, String> {

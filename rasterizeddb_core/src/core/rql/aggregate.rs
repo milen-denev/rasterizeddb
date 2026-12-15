@@ -552,7 +552,7 @@ pub(crate) fn build_call(
                 let mut kind = None;
                 if cast_of_key && func == AggFunc::StringAgg {
                     let (expr, schema) = parse_key(&term.token)?;
-                    let column = term.token.trim().rsplit('.').next().unwrap_or("").trim_matches('"').to_ascii_lowercase();
+                    let column = crate::core::rql::lexer_query::column_name(&term.token).to_ascii_lowercase();
                     kind = schema
                         .iter()
                         .find(|f| f.name.eq_ignore_ascii_case(&column))
@@ -1057,7 +1057,7 @@ impl SelectItem {
 ///    ambiguous when a statement sums two different columns, and only reached
 ///    when nothing more precise matched.
 pub fn resolve_order_label(token: &str, items: &[SelectItem]) -> Option<String> {
-    let bare = token.rsplit('.').next().unwrap_or(token).trim_matches('"');
+    let bare = crate::core::rql::lexer_query::column_name(token);
     if let Some(item) = items.iter().find(|i| i.label().eq_ignore_ascii_case(bare)) {
         return Some(item.label().to_string());
     }
@@ -1072,12 +1072,7 @@ pub fn resolve_order_label(token: &str, items: &[SelectItem]) -> Option<String> 
         None
     } else {
         Some(
-            argument
-                .rsplit('.')
-                .next()
-                .unwrap_or(argument)
-                .trim_matches('"')
-                .to_ascii_lowercase(),
+            crate::core::rql::lexer_query::column_name(argument).to_ascii_lowercase(),
         )
     };
 
@@ -2146,6 +2141,19 @@ impl Acc {
             ) => {
                 // Partials over values carrying their own scale may stand at
                 // different places: both at the more.
+                *overflow |= *o2;
+                if *n2 == 0 {
+                    return;
+                }
+                // Nothing added here yet: this one stands where the other
+                // does, as the first value sets it. Kept at the engine's nine
+                // places, `sum(price * qty)` came out of a merge with nine.
+                if *n == 0 {
+                    (*total, *scale, *own_scale) = (*t2, *s2, *own2);
+                    *n = *n2;
+                    *dscale = (*dscale).max(*d2);
+                    return;
+                }
                 let mut t2 = *t2;
                 *own_scale |= *own2;
                 if *own_scale && *s2 != *scale {
@@ -2169,7 +2177,6 @@ impl Acc {
                     None => *overflow = true,
                 }
                 *n += *n2;
-                *overflow |= *o2;
                 *dscale = (*dscale).max(*d2);
             }
             (Acc::FloatSum { total, n }, Acc::FloatSum { total: t2, n: n2 }) => {
@@ -3835,6 +3842,13 @@ impl<'p> Folder<'p> {
             cancel: crate::core::cancel::current(),
             uncharged: 0,
         }
+    }
+
+    /// This folder, its groups charged to `cancel`'s statement: for one made
+    /// on a thread, where no statement is the current one.
+    pub fn charged_to(mut self, cancel: Option<std::sync::Arc<crate::core::cancel::StatementCancel>>) -> Self {
+        self.cancel = cancel;
+        self
     }
 
     /// How many groups have been seen so far.

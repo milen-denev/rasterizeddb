@@ -1,0 +1,296 @@
+select * from (select f.k+f.q, f.id from jf f where f.id < 4) s order by id
+2|1\n4|2\n3|3
+
+select x.id from (select f.k+1, f.id, f.k*f.q from jf f where f.id < 4) x order by 1
+1\n2\n3
+
+with c as (select f.k*f.q, f.p*f.k from jf f where f.id < 4) select * from c order by 1
+0|2.25\n1|0.25\n4|1.00
+
+select count(*) from (select f.k*f.q from jf f union select f.q+1 from jf f) u
+8
+
+select f.q, count(*), sum(f.p*f.q) from jf f join jd d on d.id=f.k group by f.q order by f.q
+0|12|0.00\n1|13|68.50\n2|12|117.00\n~|3|~
+
+select d.n, sum(f.p*d.n) from jf f join jd d on d.id=f.k group by d.n order by 1
+0|0.00\n1|80.00\n2|78.00
+
+select f.id from jf f join jd d on d.id=f.k where f.q*d.n > 1 order by f.id*d.n desc, f.id limit 5
+37\n32\n22\n17\n29
+
+select f.id, f.q*d.n from jf f left join jd d on d.id=f.q order by f.q*d.n desc nulls last, f.id limit 5
+2|4\n5|4\n8|4\n11|4\n14|4
+
+select max(f.q*d.n), min(f.q-d.n), avg(f.p/d.id) from jf f join jd d on d.id=f.k and d.id>0
+4|-2|2.52864583333333333438
+
+select d.n from jf f join jd d on d.id=f.k group by d.n having sum(f.q*d.n)>3 order by sum(f.q*d.n) desc
+2\n1
+
+select f.id from jf f join jd d on d.id*d.n=f.id+f.k order by 1
+2\n2
+
+select count(distinct f.q*d.n) from jf f join jd d on d.id=f.k
+4
+
+select distinct f.q*d.n from jf f join jd d on d.id=f.k order by f.q*d.n
+0\n1\n2\n4\n~
+
+select array_agg(f.q*d.n order by f.id) from jf f join jd d on d.id=f.k where f.id<8
+{1,4,0,1,0,0,2}
+
+select sum(f.q*d.n) over (partition by f.k*d.n order by f.id) from jf f join jd d on d.id=f.k where f.id<8 order by f.id
+1\n4\n0\n5\n0\n1\n7
+
+select f.k, (select sum(d.id*d.n) from jd d where d.id<=f.k) from jf f where f.id<5 order by f.id
+1|1\n2|5\n3|5\n4|9
+
+select f.k, d.s from jf f join (select e.id*e.n as s, e.id from jd e) d on d.id=f.k where f.id<6 order by f.id
+1|1\n2|4\n3|0\n4|4\n0|0
+
+select f.id from jf f cross join lateral (select g.id*g.n as z from jd g where g.id=f.k) l where l.z*f.q>2 order by f.id limit 4
+2\n4\n7\n14
+
+select sum(f.k*f.q) from jf f where f.p*f.q > (select avg(g.p*g.q) from jf g)
+50
+
+select f.q, d.n, sum(f.p) from jf f left join jd d on d.id=f.q group by f.q,d.n order by 1,2
+0|0|58.50\n1|1|68.50\n2|2|58.50\n~|~|19.50
+
+select sum(f.k*f.q) from jf f union all select max(d.id*d.n) from jd d order by 1
+4\n72
+
+select f.k, sum(f.p*f.q) from jf f group by rollup(f.k) order by 1 nulls last
+0|48.75\n1|17.50\n2|42.00\n3|41.50\n4|35.75\n~|185.50
+
+select sum(case when f.k>f.q then f.k*f.q else f.q-f.k end) from jf f
+65
+
+select min(f.p-f.k), max(f.p-f.k), count(f.p-f.q) from jf f where f.id between 3 and 30
+-3.00|7.50|26
+
+select f.id, f.q*d.n from jf f join jd d on d.id=f.q order by f.q*d.n, f.id limit 3
+3|0\n6|0\n9|0
+
+select k,count(*) filter (where k>q) from jf group by k order by count(*) filter (where q>0) desc,k
+0|0\n2|5\n4|7\n1|3\n3|7
+
+select f.k from jf f group by f.k having sum(f.p*f.q) > 40 order by 1
+0\n2\n3
+
+select f.k from jf f group by f.k order by sum(f.p*f.q) desc, 1 limit 2
+0\n2
+
+select f.k from jf f group by f.k order by sum(f.p*f.q) limit 2
+1\n4
+
+select f.p*f.q from jf f order by f.p*f.q desc nulls last limit 2
+19.00\n17.50
+
+select f.p*f.q x from jf f where f.p*f.q > 12 order by 1 limit 2
+14.50\n16.00
+
+select count(*) from jf f where f.id+f.q = 7
+1
+
+select f.k+f.q, count(*) from jf f group by f.k+f.q order by 1
+0|2\n1|6\n2|8\n3|7\n4|6\n5|6\n6|2\n~|3
+
+select f.k*f.k, count(*) from jf f group by f.k*f.k order by 1
+0|8\n1|8\n4|8\n9|8\n16|8
+
+select distinct f.k+f.q from jf f order by 1
+0\n1\n2\n3\n4\n5\n6\n~
+
+select sum(f.q) over (partition by f.k+f.q order by f.id+f.k) from jf f order by f.id limit 5
+1\n2\n0\n1\n3
+
+select count(distinct f.k*f.q) from jf f
+7
+
+select max(f.k+f.q) filter (where f.k+f.q<5) from jf f
+4
+
+select count(f.k*f.q) from jf f
+37
+
+select min(f.q-f.k) from jf f
+-4
+
+select bool_or(f.q>f.k) from jf f where f.id<3
+f
+
+select sum(f.p) from jf f group by f.k having min(f.k*f.q)=0 and max(f.k*f.q)>7 order by 1
+43.00
+
+select sum(f.k*d.k) from jf f join jf d on d.id=f.id
+240
+
+select f.k, sum(f.k*d.q) from jf f join jf d on d.id=f.id group by f.k order by 1
+0|0\n1|5\n2|18\n3|21\n4|28
+
+select f.k, sum(f.k*f.q) from jf f join jf d on d.id=f.id group by f.k having sum(f.k*f.q)>8 order by sum(f.k*f.q) desc
+4|28\n3|21\n2|18
+
+select sum(f.k*f.q)::bigint, round(avg(f.k*f.q),2) from jf f
+72|1.95
+
+select sum(1.5*f.q) from jf f
+55.5
+
+select sum(f.q*1.5) from jf f
+55.5
+
+select array_agg(f.k*f.q order by f.id) from jf f where f.id<8
+{1,4,0,4,0,0,2}
+
+select corr(f.k*f.q, f.k+f.q)::numeric(8,4) from jf f
+0.8444
+
+select sum(f.k*f.q) over (order by f.id) from jf f order by f.id limit 4 offset 3
+9\n9\n9\n11
+
+select greatest(f.k,f.q) from jf f group by f.k,f.q order by f.k-f.q desc nulls last, 1 limit 2
+4\n3
+
+select json_agg(f.k*f.q) from jf f where f.id<5
+[1, 4, 0, 4]
+
+select sum(f.k*f.q), sum(f.k+f.q), sum(f.q) from jf f
+72|109|37
+
+select f.k, sum(f.q) from jf f group by f.k having count(f.k+f.q) > 5 and sum(f.k-f.q) > 0 order by 1
+1|5\n2|9\n3|7\n4|7
+
+select f.k, f.q from jf f where f.id < 20 order by f.k - f.q, f.id limit 5
+0|2\n0|1\n1|2\n1|1\n2|2
+
+select f.id from jf f where f.id < 20 order by f.k*f.q desc nulls last, f.id limit 4
+14\n8\n2\n4
+
+select distinct f.k*f.q from jf f where f.id < 20 order by f.k*f.q nulls first
+~\n0\n1\n2\n4\n6\n8
+
+select distinct on (f.k+f.q) f.k+f.q, f.id from jf f where f.id < 30 order by f.k+f.q, f.id
+0|15\n1|6\n2|1\n3|3\n4|2\n5|4\n6|14\n~|13
+
+select row_number() over (order by f.k*f.q, f.id), f.id from jf f where f.id < 8 order by f.id
+4|1\n6|2\n1|3\n7|4\n2|5\n3|6\n5|7
+
+select lag(f.k*f.q) over (order by f.id) from jf f where f.id < 6 order by f.id
+~\n1\n4\n0\n4
+
+select sum(f.p) over (partition by f.k*f.q order by f.id) from jf f where f.id < 9 order by f.id
+0.25\n0.50\n0.75\n1.50\n2.00\n3.50\n1.75\n2.00
+
+select f.id from jf f where exists (select 1 from jf g where g.id+g.k = f.id) and f.id < 12 order by 1
+2\n4\n5\n6\n7\n8\n9\n10\n11
+
+select f.id from jf f where not exists (select 1 from jf g where g.id*g.k = f.id) and f.id < 12 order by 1
+2\n3\n5\n7\n8\n10
+
+select f.id from jf f where f.id in (select g.k*g.q from jf g) order by 1
+1\n2\n3\n4\n6\n8
+
+select f.id from jf f where f.id = any(select g.k+g.q from jf g) order by 1
+1\n2\n3\n4\n5\n6
+
+select (select max(g.k*g.q) from jf g where g.k = f.k) from jf f where f.id < 6 order by f.id
+2\n4\n6\n8\n0
+
+select x.y from (select f.k*f.q as y from jf f where f.id < 9) x order by x.y nulls first
+0\n0\n0\n1\n2\n4\n4\n6
+
+select "f"."k"*"f"."q" from jf "f" where "f"."id" = 2
+4
+
+select sum("f"."k"*"f"."q") from jf "f"
+72
+
+select sum("f"."k"*"f"."q"), max("f"."p"-"f"."k") from "public"."jf" "f" group by "f"."k" order by sum("f"."k"*"f"."q") desc limit 2
+28|5.75\n21|6.50
+
+with c as (select f.k*f.q from jf f where f.id < 4) select * from c order by 1
+0\n1\n4
+
+with c as (select f.k%f.id as m from jf f where f.id < 8) select sum(c.m*c.m) from c
+5
+
+select max(f.p/f.k) from jf f where f.k > 0
+9.0000000000000000
+
+select sum(f.p%f.k) from jf f where f.k > 0
+36.00
+
+select sum(f.k^f.q) from jf f where f.q is not null
+108
+
+select string_agg(f.k::text||f.q::text, ',' order by f.k*f.q, f.id) from jf f where f.id < 9
+30,02,10,11,21,22,41,32
+
+select bool_and(f.id>=f.k), bool_or(f.q>f.k) from jf f where f.id < 4
+t|f
+
+select count(f.id=f.k) from jf f
+40
+
+select f.k, count(*) filter (where f.k>f.q) from jf f group by f.k order by count(*) filter (where f.k>f.q) desc, f.k
+3|7\n4|7\n2|5\n1|3\n0|0
+
+select sum(f.k*f.q) from jf f join jf g on g.id = f.id
+72
+
+select g.k, sum(f.p*f.q) from jf f join jf g on g.id = f.id group by g.k order by g.k
+0|48.75\n1|17.50\n2|42.00\n3|41.50\n4|35.75
+
+select f.q, sum(f.p*f.id) from jf f join jf g on g.id = f.k+1 group by f.q order by f.q
+0|1462.50\n1|1940.50\n2|1540.50\n~|591.50
+
+select avg(f.p*f.q) from jf f join jf g on g.id = f.id
+5.0135135135135135
+
+select f.id+f.k as id from jf f where f.id < 5 order by id desc
+8\n6\n4\n2
+
+select min(f.id-f.k), max(f.id-f.k) from jf f
+0|40
+
+select coalesce(sum(f.k*f.q),0) + coalesce(sum(f.k+f.q),0) from jf f
+181
+
+select stddev_pop(f.k*f.q)::numeric(10,4) from jf f
+2.4378
+
+select percentile_disc(0.5) within group (order by f.k*f.q) from jf f
+1
+
+select mode() within group (order by f.k*f.q) from jf f
+0
+
+select sum(distinct f.k*f.q) from jf f
+24
+
+select f.k*f.q as v, sum(f.id) from jf f where f.id < 12 group by v order by v
+0|33\n1|1\n2|18\n4|6\n6|8
+
+select sum(f.k*f.q) from jf f where f.k*f.q between f.k and f.id
+68
+
+select sum(1.5*f.q), sum(f.q*1.5), sum(f.q/2.0) from jf f
+55.5|55.5|18.50000000000000000000
+
+select sum(f.p), sum(f.p*f.q), sum(f.p+f.k), avg(f.p-f.k) from jf f where f.k = 3
+41.00|41.50|65.00|2.1250000000000000
+
+update jf f set q = f.k*f.q where f.id = 2 returning f.k*f.q, f.k%f.q, f.p*f.q
+8|2|2.00
+
+delete from jf f where f.id = 4 returning f.id+f.k, f.p/f.id
+8|0.25000000000000000000
+
+insert into jf values (1001, 2, 3, 4.5) returning jf.k*jf.q, public.jf.p*jf.q as x
+6|13.50
+
+select count(*), sum(id), sum(q) from jf
+40|1817|41

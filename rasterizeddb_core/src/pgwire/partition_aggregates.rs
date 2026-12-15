@@ -760,6 +760,12 @@ pub(super) fn per_partition(stmt: &str, source: &Source<'_>) -> Option<String> {
             if plan.has_aggregate(key.clone()) {
                 return None;
             }
+            // A `real` key is read back from the partitions' rows as `double
+            // precision`: `0.1` was printed `0.10000000149011612`, and no
+            // longer met a `HAVING` over a `real`.
+            if plan.may_be_real(key.clone()) {
+                return None;
+            }
             let text = scan.text(key.clone());
             // A column, bare or under the relation's name.
             let column = match key.len() {
@@ -776,7 +782,7 @@ pub(super) fn per_partition(stmt: &str, source: &Source<'_>) -> Option<String> {
             } else if key.len() == 1 && matches!(scan.toks[key.start], Tok::Other) {
                 // An ordinal: that select item.
                 let item = text.parse::<usize>().ok().and_then(|n| items.get(n.checked_sub(1)?))?;
-                if !item.calls.is_empty() {
+                if !item.calls.is_empty() || plan.may_be_real(item.expr.clone()) {
                     return None;
                 }
                 match plan.key_column(item.expr.clone()) {
@@ -787,7 +793,7 @@ pub(super) fn per_partition(stmt: &str, source: &Source<'_>) -> Option<String> {
                 // A select alias: a name that is no column.
                 let (word, _) = scan.word(key.start)?;
                 let item = items.iter().find(|i| i.alias.as_deref().is_some_and(|a| a.trim_matches('"').eq_ignore_ascii_case(word)))?;
-                if !item.calls.is_empty() {
+                if !item.calls.is_empty() || plan.may_be_real(item.expr.clone()) {
                     return None;
                 }
                 match plan.key_column(item.expr.clone()) {

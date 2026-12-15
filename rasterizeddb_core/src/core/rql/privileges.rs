@@ -820,8 +820,10 @@ pub fn is_protected_catalog(name: &str) -> bool {
         return true;
     }
     name.starts_with("__rdb_") && !name.starts_with(FRONT_END_TEMP_PREFIX) && !NOT_CATALOGUES.contains(&name.as_str())
-        // The functions `more_syntax` writes PostgreSQL's syntax as.
-        && !crate::core::rql::pg_functions::more::MORE.iter().any(|m| m.name.eq_ignore_ascii_case(&name))
+        // The functions `more_syntax` writes PostgreSQL's syntax as. Not the
+        // executor's own: `key_set`'s reads a list of another statement's.
+        && (name == crate::core::rql::key_set::FUNCTION
+            || !crate::core::rql::pg_functions::more::MORE.iter().any(|m| m.name.eq_ignore_ascii_case(&name)))
 }
 
 /// The cheap first test of [`catalog_refusal`]: a statement without the

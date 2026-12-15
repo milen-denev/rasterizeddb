@@ -30,8 +30,11 @@ use crate::core::processor::column_scan::ColumnChunk;
 use crate::core::rql::expr::{Cmp, Cond, Condition, Expr, TextFunc, Value};
 use crate::core::rql::pg_functions::PgFunc;
 
-/// How many different cells one expression remembers its answer for.
+/// How many different cells one expression remembers its answer for, and how
+/// many bytes of cells and answers: a fold keeps one memo per expression and
+/// thread, so what they may hold is small whatever the values are.
 const REMEMBERED: usize = 1 << 14;
+const REMEMBERED_BYTES: usize = 2 << 20;
 
 /// Cells remembered before it is asked whether they repeat, and how many
 /// rows a cell they have to serve by then for it to go on.
@@ -43,17 +46,44 @@ pub(super) fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var_os("RDB_CELL_EXPRESSIONS").is_none_or(|v| v != "0"))
 }
 
+/// The bytes an answer holds beside itself.
+trait Held {
+    fn held(&self) -> usize;
+}
+
+impl Held for u8 {
+    fn held(&self) -> usize {
+        0
+    }
+}
+
+impl Held for Option<Vec<u8>> {
+    fn held(&self) -> usize {
+        self.as_ref().map_or(0, Vec::len)
+    }
+}
+
+impl Held for Value {
+    fn held(&self) -> usize {
+        match self {
+            Value::Null => 0,
+            Value::Data { bytes, .. } => bytes.len(),
+        }
+    }
+}
+
 /// An expression's answers by the cell of the one column it reads.
 struct Memo<T> {
     seen: hashbrown::HashMap<Box<[u8]>, T, ahash::RandomState>,
     null: Option<T>,
     asked: u64,
+    bytes: usize,
     given_up: bool,
 }
 
-impl<T> Memo<T> {
+impl<T: Held> Memo<T> {
     fn new() -> Self {
-        Memo { seen: hashbrown::HashMap::with_hasher(ahash::RandomState::new()), null: None, asked: 0, given_up: false }
+        Memo { seen: hashbrown::HashMap::with_hasher(ahash::RandomState::new()), null: None, asked: 0, bytes: 0, given_up: false }
     }
 
     /// Keeps `answer` for `cell` while remembering pays.
@@ -67,7 +97,11 @@ impl<T> Memo<T> {
                     self.given_up = true;
                     self.seen = hashbrown::HashMap::with_hasher(ahash::RandomState::new());
                 } else if self.seen.len() < REMEMBERED {
-                    self.seen.insert(cell.into(), answer);
+                    let bytes = cell.len() + answer.held();
+                    if self.bytes + bytes <= REMEMBERED_BYTES {
+                        self.bytes += bytes;
+                        self.seen.insert(cell.into(), answer);
+                    }
                 }
             }
         }
@@ -144,7 +178,7 @@ struct Evaluated<T> {
     last: Option<T>,
 }
 
-impl<T> Evaluated<T> {
+impl<T: Held> Evaluated<T> {
     fn new(reads: Reads) -> Self {
         let mut memo = Memo::new();
         memo.given_up = reads.only().is_none();

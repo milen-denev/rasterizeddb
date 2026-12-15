@@ -76,6 +76,8 @@ pub struct FactFold {
     pub plan: AggregatePlan,
     /// What the rest of the statement reads of the relation.
     pub keys: Vec<SchemaField>,
+    /// Each key's `__null_` companion, for a column that has one.
+    flags: Vec<Option<SchemaField>>,
     /// Every column the fold reads, companions included.
     pub reads: Vec<SchemaField>,
 }
@@ -159,8 +161,10 @@ pub fn plan_for(plan: &JoinPlan, fact: usize, schema: &TableSchema) -> Option<Fa
     for k in &keys {
         add_with_flag(&mut reads, k, schema);
     }
+    let flags = keys.iter().map(|k| flag_field(&k.name, &schema.fields).cloned()).collect();
     Some(FactFold {
         fact,
+        flags,
         plan: AggregatePlan {
             items,
             group_by: keys.clone(),
@@ -315,7 +319,7 @@ pub fn rows_of(fold: &FactFold, folder: &Folder<'_>) -> Result<RowSet, String> {
     let mut bytes = Vec::new();
     for g in 0..folder.groups() {
         let mut row = Row { position: 0, columns: Default::default(), length: 0 };
-        for (field, part) in fold.keys.iter().zip(folder.key_of(g)) {
+        for ((field, flag), part) in fold.keys.iter().zip(&fold.flags).zip(folder.key_of(g)) {
             let mut data = crate::memory_pool::MEMORY_POOL.acquire(part.as_ref().map_or(0, Vec::len));
             if let Some(part) = part.as_ref().filter(|p| !p.is_empty()) {
                 data.into_slice_mut().copy_from_slice(part);
@@ -325,6 +329,13 @@ pub fn rows_of(fold: &FactFold, folder: &Folder<'_>) -> Result<RowSet, String> {
                 data,
                 column_type: if part.is_some() { field.db_type.clone() } else { crate::core::db_type::DbType::NULL },
             });
+            // The projection reads a NULL from the companion alone, as it
+            // does in a row of the table: without it a NULL key was a zero.
+            if let Some(flag) = flag {
+                let mut data = crate::memory_pool::MEMORY_POOL.acquire(1);
+                data.into_slice_mut().copy_from_slice(&crate::core::rql::nullable::flag_bytes(part.is_none()));
+                row.columns.push(Column { schema_id: flag.write_order as u32, data, column_type: flag.db_type.clone() });
+            }
         }
         row.extend_serialized(&mut bytes);
     }

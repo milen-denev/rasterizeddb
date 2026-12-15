@@ -15,7 +15,7 @@
 //! for another statement's keys, and a number whose set is gone is an
 //! error, never an empty list.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Weak};
 
 use rasterizeddb_asm::table::KeyTable;
@@ -25,7 +25,20 @@ pub const FUNCTION: &str = "__rdb_in_keys";
 
 static ON: AtomicBool = AtomicBool::new(true);
 static BUILT: AtomicU64 = AtomicU64::new(0);
-static NEXT: AtomicU64 = AtomicU64::new(1);
+static LEAST: AtomicUsize = AtomicUsize::new(20_000);
+
+/// The fewest rows an `IN (SELECT …)` gives before its list is kept as a
+/// set, or cut to what the outer side holds: below it the list is cheap as
+/// it is.
+pub(crate) fn least() -> usize {
+    LEAST.load(Ordering::Relaxed)
+}
+
+/// For a test that asks on a small table what a large one is asked.
+#[doc(hidden)]
+pub fn set_least(rows: usize) {
+    LEAST.store(rows, Ordering::Relaxed);
+}
 
 /// On unless `RDB_KEY_SETS=0`, which writes every list out as before.
 pub fn enabled() -> bool {
@@ -99,7 +112,12 @@ impl KeySet {
             }
             Keys::Table(table)
         };
-        let set = Arc::new(KeySet { id: NEXT.fetch_add(1, Ordering::Relaxed), keys: held, has_null });
+        // At random, so one statement's set is not found by counting from
+        // another's. 0 is no set (`LAST`).
+        let mut id = [0u8; 8];
+        rand::fill(&mut id);
+        let id = (u64::from_le_bytes(id) >> 1).max(1);
+        let set = Arc::new(KeySet { id, keys: held, has_null });
         registry().lock().insert(set.id, Arc::downgrade(&set));
         BUILT.fetch_add(1, Ordering::Relaxed);
         set

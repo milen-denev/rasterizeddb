@@ -613,8 +613,18 @@ pub(crate) fn key_conjuncts(
         // Where `rest` starts among `toks`.
         let at = base + conjunct.len() - rest.len();
         if rest.first().is_some_and(|t| is_kw(t, "BETWEEN")) {
-            if let Some(and) = rest.iter().position(|t| is_kw(t, "AND")) {
-                push(">=", &rest[1..and], at + 1);
+            // `BETWEEN SYMMETRIC a AND b` takes its ends in either order, so
+            // neither is a bound; `ASYMMETRIC` is the default, written out.
+            // `SYMMETRIC 9` read as a cast of `9` to a type of that name and
+            // bounded the key from below by the higher end.
+            if rest.get(1).is_some_and(|t| is_kw(t, "SYMMETRIC")) {
+                continue;
+            }
+            let low = if rest.get(1).is_some_and(|t| is_kw(t, "ASYMMETRIC")) { 2 } else { 1 };
+            if let Some(and) = rest.iter().position(|t| is_kw(t, "AND"))
+                && low <= and
+            {
+                push(">=", &rest[low..and], at + low);
                 push("<=", &rest[and + 1..], at + and + 1);
             }
             continue;

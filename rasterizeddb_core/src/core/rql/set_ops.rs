@@ -230,13 +230,17 @@ pub fn widened_branch_integers(
             // came first: an integer's description dropped `2.5` as NULL.
             let integer = |t: &DbType| matches!(t, DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U8 | DbType::U16 | DbType::U32);
             // A float beside other numbers: PostgreSQL resolves the column to
-            // `double precision`, every cell converted to one (`push_widened`).
+            // `double precision` where one branch is, and to `real` where the
+            // widest float is one, every cell converted (`push_widened`).
+            // `real` beside `real` stays so: widened, `0.1` was shown as
+            // `0.10000000149011612`.
             let float = |t: &DbType| matches!(t, DbType::F32 | DbType::F64);
+            let widest = if types.iter().any(|t| **t == DbType::F64) { DbType::F64 } else { DbType::F32 };
             if types.iter().any(|t| float(t))
-                && !types.iter().all(|t| **t == DbType::F64 || **t == DbType::NULL)
+                && !types.iter().all(|t| **t == widest || **t == DbType::NULL)
                 && types.iter().all(|t| float(t) || **t == DbType::DECIMAL || **t == DbType::NULL || integer(t))
             {
-                return Some(DbType::F64);
+                return Some(widest);
             }
             if types.iter().any(|t| **t == DbType::DECIMAL)
                 && types.iter().all(|t| **t == DbType::DECIMAL || **t == DbType::NULL || integer(t))
@@ -481,15 +485,15 @@ fn push_widened(
             continue;
         }
         let wide = scaled.or_else(|| {
-            widen.get(position).and_then(|t| t.as_ref()).filter(|t| **t != DbType::F64).and_then(|ty| {
+            widen.get(position).and_then(|t| t.as_ref()).filter(|t| !matches!(**t, DbType::F32 | DbType::F64)).and_then(|ty| {
                 let bytes = integer_bytes(integer(&cell.column_type, cell.data)?, ty)?;
                 Some((ty.clone(), bytes))
             })
         });
-        // A column resolved to `double precision`: each number as one, a
-        // NUMERIC read at the scale it carries (rescaled above).
+        // A column resolved to a float: each number as one, a NUMERIC read at
+        // the scale it carries (rescaled above).
         let wide = match widen.get(position) {
-            Some(Some(DbType::F64)) => {
+            Some(Some(to @ (DbType::F32 | DbType::F64))) => {
                 let (ty, data) = match &wide {
                     Some((ty, bytes)) => (ty.clone(), bytes.as_slice()),
                     None => (cell.column_type.clone(), cell.data),
@@ -502,6 +506,7 @@ fn push_widened(
                     ref t => integer(t, data).map(|v| v as f64),
                 };
                 match value {
+                    Some(v) if *to == DbType::F32 => Some((DbType::F32, (v as f32).to_le_bytes().to_vec())),
                     Some(v) => Some((DbType::F64, v.to_le_bytes().to_vec())),
                     None => wide,
                 }

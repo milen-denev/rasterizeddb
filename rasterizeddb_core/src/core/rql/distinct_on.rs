@@ -138,8 +138,9 @@ fn grouped_order_select(sql: &str) -> Option<String> {
         };
         order.push(format!("{column}{modifiers}"));
     }
-    // Every term an item: the fold sorts by it as it is.
-    if columns.extra.is_empty() {
+    // Every term an item: the fold sorts by it as it is. Not one with a
+    // `FILTER`, which its reader of sort terms takes for a direction.
+    if columns.extra.is_empty() && !has_word(order_text, "FILTER") {
         return None;
     }
     Some(assemble("SELECT", "SELECT", &columns, body, &order, tail))

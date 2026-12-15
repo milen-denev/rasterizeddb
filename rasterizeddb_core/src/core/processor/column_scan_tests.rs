@@ -1508,12 +1508,12 @@ async fn a_long_in_subquery_cut_by_the_outer_keys_answers_the_same() {
     }
     // Keys over the outer side's range and beyond it, many times each.
     for from in (0..45_000u64).step_by(1_000) {
-        let rows: Vec<String> = (from..from + 1_000).map(|i| format!("({i}, {}, {})", rng.next() % 30_000, rng.next() % 10)).collect();
+        let rows: Vec<String> = (from..from + 1_000).map(|i| format!("({i}, {}, {})", rng.next() % 90_000, rng.next() % 10)).collect();
         must(&db, &format!("INSERT INTO l (lid, k, v) VALUES {}", rows.join(", "))).await;
         // The same, with a NULL key here and there.
         let rows: Vec<String> = (from..from + 1_000)
             .map(|i| {
-                let k = rng.next() % 30_000;
+                let k = rng.next() % 90_000;
                 format!("({i}, {}, {})", if k % 997 == 0 { "NULL".to_string() } else { k.to_string() }, rng.next() % 10)
             })
             .collect();

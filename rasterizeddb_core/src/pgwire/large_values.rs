@@ -37,7 +37,8 @@ pub(super) async fn set_aside(
     params: &Arc<[BoundParam]>,
 ) -> Option<(String, Vec<SetAside>, Arc<[BoundParam]>)> {
     let large = is_large;
-    if !enabled() || !state.temp_tables.is_empty() {
+    // A peer is sent the statement's text, where a stand-in means nothing.
+    if !enabled() || !state.temp_tables.is_empty() || database.replication.is_active() {
         return None;
     }
     let (table, stored) = stored_params(sql)?;

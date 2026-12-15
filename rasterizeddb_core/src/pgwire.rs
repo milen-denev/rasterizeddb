@@ -11973,6 +11973,12 @@ where
         match Box::pin(declared_partition_statements::rewrite(database, state, stmt)).await? {
             Ok(Rewrite::Unchanged) => stmt,
             Ok(Rewrite::Text(text)) => {
+                // The partition is named by this execution's key: the next
+                // one's may be in another, where a template learned from
+                // this text wrote nothing and said `UPDATE 0`.
+                if let Some(capture) = state.write_capture.as_mut() {
+                    *capture = learned_write::Capture::Spoiled;
+                }
                 partition_text = text;
                 partition_text.as_str()
             }

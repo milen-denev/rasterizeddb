@@ -714,7 +714,9 @@ fn elements(doc: &[u8]) -> Result<Vec<&[u8]>, String> {
 /// An object's members in the order PostgreSQL keeps them.
 fn members(doc: &[u8]) -> Result<Vec<(&[u8], &[u8])>, String> {
     let o = Composite::of(doc, OBJ_ENTRY).ok_or(UNREADABLE)?;
-    key_order(doc, &o).iter().map(|rank| o.entry(doc, position(*rank)).ok_or(UNREADABLE.to_string())).collect()
+    let mut order = key_order(doc, &o);
+    order.sort_unstable();
+    order.iter().map(|rank| o.entry(doc, position(*rank)).ok_or(UNREADABLE.to_string())).collect()
 }
 
 fn is_array(doc: &[u8]) -> bool {

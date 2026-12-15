@@ -1407,10 +1407,6 @@ fn arithmetic_fault(error: &str) -> bool {
     e.contains("out of range") || e.contains("division by zero") || e.contains("overflow")
 }
 
-/// The fewest rows an `IN (SELECT …)` gives before [`semi_join_probe`] is
-/// tried: below it the list is cheap as it is.
-const SEMI_JOIN_AT: usize = 20_000;
-
 static SEMI_JOIN_PROBES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static SEMI_JOIN_ROWS_CUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -3160,7 +3156,7 @@ pub async fn substitute_in_subqueries(
         };
         // A long one over one table's integer column stays a set
         // (`key_set`), tested where the rows are read.
-        if rows.len() >= SEMI_JOIN_AT
+        if rows.len() >= crate::core::rql::key_set::least()
             && let Some((at, test)) = Box::pin(in_keys(&current, &found, &rows, database)).await
         {
             current = format!("{}{}{}", &current[..at], test, &current[found.end..]);
@@ -3168,7 +3164,7 @@ pub async fn substitute_in_subqueries(
         }
         // A long list of integer keys is cut to the ones an outer row can
         // hold before it is written out (`semi_join_probe`).
-        let rows = if rows.len() >= SEMI_JOIN_AT && crate::simds::cpu::kernels_enabled() {
+        let rows = if rows.len() >= crate::core::rql::key_set::least() && crate::simds::cpu::kernels_enabled() {
             match Box::pin(semi_join_probe(&current, &found, rows, database, tx)).await {
                 Ok(rows) | Err(rows) => rows,
             }
@@ -17283,12 +17279,14 @@ fn folded_cells<'p>(
         // FILTER or a computed argument); it goes along as it does for the
         // fold over rows, so that stays true by construction.
         let clock = crate::core::statement_clock::current();
+        let cancel = crate::core::cancel::current();
         let handles: Vec<_> = rest
             .iter()
             .map(|run| {
+                let cancel = cancel.clone();
                 scope.spawn(move || {
                     crate::core::statement_clock::on_thread(clock, || {
-                        let mut part = Folder::new(plan);
+                        let mut part = Folder::new(plan).charged_to(cancel);
                         for chunk in run.iter() {
                             part.push_chunk(sources, chunk)?;
                         }
@@ -26060,6 +26058,30 @@ async fn execute_in_txn_inner(query: QueryPurpose, database: Arc<Database>, tx: 
     }
 }
 
+/// Whether the `UPDATE` or `DELETE` `sql` writes at most one row: its
+/// `WHERE` pins every column of the target's primary key, and no foreign key
+/// carries the write on to another table's rows.
+fn writes_at_most_one_row(database: &Database, sql: &str) -> bool {
+    let Some(one) = crate::core::rql::lock_set::single_relation(sql) else {
+        return false;
+    };
+    let Some(view) = database.schema_view(&one.name) else {
+        return false;
+    };
+    let Some(key) = crate::core::rql::unique_key::primary_key_of(view.schema()) else {
+        return false;
+    };
+    let pinned = |column: &String| one.conjuncts.iter().any(|c| c.op == "=" && c.column.eq_ignore_ascii_case(column));
+    if !key.columns.iter().all(pinned) {
+        return false;
+    }
+    let deletes = one.set_words.is_empty();
+    database
+        .referencing_keys(&view.schema().name)
+        .iter()
+        .all(|(_, fk)| !deletes && !one.set_words.iter().any(|word| fk.has_parent_column(word)))
+}
+
 async fn execute_in_txn_body(query: QueryPurpose, database: Arc<Database>, tx: TxId) -> Vec<u8> {
     let retry_sql = query_sql(&query);
     // `InsertRow` for the same reason the autocommit path replays it: the
@@ -26099,7 +26121,20 @@ async fn execute_in_txn_body(query: QueryPurpose, database: Arc<Database>, tx: T
     // A conflict waits on the transaction it met, with a wait-for edge from
     // the owner (slice B6, finding L1): see `conflict_wait`.
     let mut pacing = crate::core::rql::conflict_wait::Pacing::new(crate::core::rql::conflict_wait::Site::Block);
+    // A write of several rows can meet a conflict, or fail, with some of them
+    // written, and the block is still open: those versions are its own and
+    // its next statement sees them. Replayed over them, `SET n = n + 1`
+    // counted twice in every row written before the one it waited for. So
+    // such a statement runs each attempt in a savepoint of its own, which
+    // goes with everything the attempt wrote unless it succeeds. A write of
+    // one row by its key has written nothing when it conflicts.
+    let in_savepoint = matches!(query, QueryPurpose::UpdateRow(_) | QueryPurpose::DeleteRow(_))
+        && !retry_sql.is_empty()
+        && tx != crate::core::mvcc::transaction::FROZEN_TX
+        && !writes_at_most_one_row(&database, &retry_sql);
+    let block = tx;
     loop {
+        let tx = if in_savepoint { database.transactions.begin_savepoint(block) } else { block };
         // Every attempt runs under the same transaction, so under the same
         // owner: a block's root, or the statement's O its transaction acts for.
         crate::owner_probe!(crate::core::mvcc::owner::probe::Site::InTxnAttempt, tx, database);
@@ -26122,6 +26157,14 @@ async fn execute_in_txn_body(query: QueryPurpose, database: Arc<Database>, tx: T
                 crate::core::rql::conflict_wait::capture(execute_attempt(query, database.clone(), tx)).await
             }
         };
+        if in_savepoint {
+            // Before the wait below: nobody waits for an attempt that is over.
+            if response.first() == Some(&3) {
+                database.transactions.rollback_savepoint(tx);
+            } else {
+                database.transactions.release_savepoint(tx);
+            }
+        }
         if !retryable || !is_retryable_conflict(&response) {
             return strip_conflict_marker(response);
         }

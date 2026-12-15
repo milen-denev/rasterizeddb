@@ -738,7 +738,7 @@ fn unify(types: &[DbType]) -> DbType {
         return DbType::DECIMAL;
     }
     if distinct.iter().all(|t| matches!(t, DbType::I16 | DbType::I32 | DbType::I64 | DbType::DECIMAL | DbType::F32 | DbType::F64)) {
-        return DbType::F64;
+        return if distinct.contains(&&DbType::F64) { DbType::F64 } else { DbType::F32 };
     }
     if distinct.iter().all(|t| **t == *distinct[0]) {
         return distinct[0].clone();
@@ -1062,7 +1062,7 @@ fn values(rows: &[Vec<String>]) -> Result<Computed, String> {
     if rows.iter().any(|r| r.len() != width) {
         return Err("VALUES lists must all be the same length".to_string());
     }
-    let evaluated: Vec<Vec<Value>> = rows
+    let mut evaluated: Vec<Vec<Value>> = rows
         .iter()
         .map(|r| r.iter().map(|v| constant(v, "VALUES")).collect::<Result<Vec<_>, _>>())
         .collect::<Result<_, _>>()?;
@@ -1070,6 +1070,13 @@ fn values(rows: &[Vec<String>]) -> Result<Computed, String> {
     for c in 0..width {
         let types: Vec<DbType> = evaluated.iter().filter_map(|r| r[c].db_type().cloned()).collect();
         let ty = unify(&types);
+        // A `real` beside a `double precision` is widened as a value: read
+        // back from its text, 0.1 was 0.1 and not 0.10000000149011612.
+        if ty == DbType::F64 {
+            for r in evaluated.iter_mut().filter(|r| r[c].db_type() == Some(&DbType::F32)) {
+                r[c] = crate::core::rql::expr::cast(std::mem::replace(&mut r[c], Value::Null), &DbType::F64)?;
+            }
+        }
         let mut scale = 0u32;
         for r in &evaluated {
             if let Value::Data { bytes, db_type: DbType::DECIMAL } = &r[c] {

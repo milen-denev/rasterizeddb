@@ -1059,7 +1059,6 @@ select * from regexp_matches('abab','(a)(b)','g') m
 
 select regexp_matches('abc','x')
 
-
 select jsonb_path_query('{"a":[1,2,3]}','$.a[*] ? (@ > 1)')
 2\n3
 
@@ -1149,3 +1148,33 @@ select length(b) from (values ('\x0102'::bytea),('\x'::bytea)) v(b) order by 1
 
 select x from (select '5'::int x) q where x > 4
 5
+
+SELECT pg_typeof(r), r FROM (VALUES (0.1::real), (2)) x(r) ORDER BY 2
+real|0.1\nreal|2
+
+SELECT pg_typeof(r), r FROM (VALUES (0.1::real), (0.2::float8)) x(r) ORDER BY 2
+double precision|0.10000000149011612\ndouble precision|0.2
+
+SELECT 0.1::real AS a UNION ALL SELECT 0.2::real ORDER BY 1
+0.1\n0.2
+
+SELECT 0.1::real AS a UNION SELECT 3 ORDER BY 1
+0.1\n3
+
+SELECT 0.1::real AS a INTERSECT SELECT 0.1::real
+0.1
+
+SELECT pg_typeof(r), r FROM (SELECT 0.1::real AS r UNION ALL SELECT 2) x ORDER BY r
+real|0.1\nreal|2
+
+SELECT a, b FROM (VALUES (1, 9), (2, 8), (2, 7), (3, 6)) t(a, b) ORDER BY 1 FETCH FIRST 2 ROWS WITH TIES
+1|9\n2|8\n2|7
+
+SELECT -a AS b FROM (VALUES (1, 9), (2, 8), (2, 7), (3, 6)) t(a, b) ORDER BY b FETCH FIRST 2 ROWS WITH TIES
+-3\n-2\n-2
+
+SELECT jsonb_path_query_array('{"k": 1.50, "n": null, "long": true}', '$.*')
+[1.50, null, true]
+
+SELECT substring('a.b-c_d' SIMILAR '%#"[b-c]+-c#"%' ESCAPE '#')
+b-c

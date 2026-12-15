@@ -34,11 +34,12 @@ async fn seeded() -> (TestServer, Client) {
              INSERT INTO fact SELECT g, CASE WHEN g % 11 = 0 THEN NULL ELSE g % 17 END, g % 7, CASE WHEN g % 13 = 0 THEN NULL ELSE g % 50 END,
                  (g % 1000) / 4.0, g / 8.0, 'n' || (g % 5) FROM generate_series(1, 6000) g;
              INSERT INTO shop SELECT g, CASE WHEN g % 5 = 0 THEN NULL ELSE 'r' || (g % 3) END, g * 10 FROM generate_series(0, 12) g;
+             INSERT INTO shop VALUES (90, 'r1', 5), (91, 'alone', 6), (92, NULL, 7);
              CREATE TABLE big (id INT PRIMARY KEY, n INT, m INT);
-             INSERT INTO big SELECT g, CASE WHEN g % 101 = 100 THEN NULL ELSE g % 50 END, g % 9 FROM generate_series(0, 24999) g;
+             INSERT INTO big SELECT g, CASE WHEN g % 101 = 100 THEN NULL ELSE g % 50 END, g % 9 FROM generate_series(0, 2499) g;
              CREATE TABLE keyed (id INT PRIMARY KEY, k BIGINT, near INT, m INT, note TEXT);
              INSERT INTO keyed SELECT g, CASE WHEN g % 500 = 7 THEN NULL ELSE g * 1000003::bigint * (CASE WHEN g % 2 = 0 THEN 1 ELSE -1 END) END,
-                 CASE WHEN g % 300 = 1 THEN NULL ELSE g * 2 END, g % 9, 'n' || (g % 4) FROM generate_series(0, 29999) g;
+                 CASE WHEN g % 300 = 1 THEN NULL ELSE g * 2 END, g % 9, 'n' || (g % 4) FROM generate_series(0, 2999) g;
              INSERT INTO item SELECT g % 5, 'k' || (g % 2) FROM generate_series(0, 8) g;",
         )
         .await
@@ -60,15 +61,18 @@ const JOINS: &[(&str, bool)] = &[
     ("SELECT s.region, i.kind, count(*), sum(f.qty) FROM fact f JOIN shop s ON s.id = f.shop JOIN item i ON i.code = f.item GROUP BY s.region, i.kind ORDER BY 1, 2", true),
     ("SELECT s.region, sum(f.qty) FROM fact f JOIN shop s ON s.id = f.shop WHERE f.weight > 100 AND s.size < 90 GROUP BY s.region ORDER BY 1", true),
     ("SELECT count(*), sum(f.qty) FROM fact f JOIN shop s ON s.id = f.shop", true),
-    ("SELECT count(*), sum(f.qty) FROM fact f JOIN shop s ON s.id = f.shop WHERE s.size > 5000", true),
+    ("SELECT count(*), sum(f.qty) FROM fact f JOIN shop s ON s.id = f.shop WHERE s.size > 5000", false),
     ("SELECT stddev(f.qty), var_pop(f.qty) FROM fact f JOIN shop s ON s.id = f.shop", true),
+    // Grouped by a column of the fact that holds NULLs.
+    ("SELECT f.qty, count(*), sum(f.item) FROM fact f JOIN shop s ON s.id = f.shop GROUP BY f.qty ORDER BY 1", true),
+    ("SELECT f.qty, s.region, count(*), min(f.price) FROM fact f LEFT JOIN shop s ON s.id = f.shop GROUP BY f.qty, s.region ORDER BY 1, 2", true),
     // Not folded ahead: what it reads tells the fact's rows apart.
-    ("SELECT s.region, count(DISTINCT f.qty) FROM fact f JOIN shop s ON s.id = f.shop GROUP BY s.region ORDER BY 1", false),
+    ("SELECT s.region, count(DISTINCT f.qty) FROM fact f JOIN shop s ON s.id = f.shop GROUP BY s.region ORDER BY 1", true),
     ("SELECT s.region, sum(f.qty * s.size) FROM fact f JOIN shop s ON s.id = f.shop GROUP BY s.region ORDER BY 1", false),
     ("SELECT f.note, count(*) FROM fact f JOIN shop s ON s.id = f.shop AND f.qty < s.size GROUP BY f.note ORDER BY 1", false),
-    ("SELECT s.region, count(f.id) FROM shop s LEFT JOIN fact f ON s.id = f.shop GROUP BY s.region ORDER BY 1", true),
-    ("SELECT s.region, count(*) FROM fact f RIGHT JOIN shop s ON s.id = f.shop GROUP BY s.region ORDER BY 1", true),
-    ("SELECT s.region, count(*), sum(f.qty) FROM fact f FULL JOIN shop s ON s.id = f.shop GROUP BY s.region ORDER BY 1", true),
+    ("SELECT s.region, count(f.id) FROM shop s LEFT JOIN fact f ON s.id = f.shop GROUP BY s.region ORDER BY 1", false),
+    ("SELECT s.region, count(*) FROM fact f RIGHT JOIN shop s ON s.id = f.shop GROUP BY s.region ORDER BY 1", false),
+    ("SELECT s.region, count(*), sum(f.qty) FROM fact f FULL JOIN shop s ON s.id = f.shop GROUP BY s.region ORDER BY 1", false),
 ];
 
 /// Each statement reads only the first rows of a ranking.
@@ -90,7 +94,7 @@ const RANKINGS: &[&str] = &[
     "WITH r AS (SELECT id, row_number() OVER (ORDER BY id) AS rn FROM fact) SELECT (SELECT count(*) FROM r), id FROM r WHERE rn <= 2 ORDER BY id",
 ];
 
-/// A list of 20 000 values and more, and whether it is kept as a set. `k`
+/// A list of 2 000 values and more, and whether it is kept as a set. `k`
 /// is spread over the type and `near` is not; each has NULLs.
 const LISTS: &[(&str, bool)] = &[
     ("SELECT count(*) FROM keyed WHERE k IN (SELECT k FROM keyed WHERE m < 8)", true),
@@ -101,7 +105,7 @@ const LISTS: &[(&str, bool)] = &[
     ("SELECT count(*), min(near) FROM keyed x WHERE NOT EXISTS (SELECT 1 FROM big b WHERE b.id = x.near)", true),
     ("SELECT count(*), max(k) FROM keyed x WHERE EXISTS (SELECT 1 FROM keyed b WHERE b.k = x.k AND b.m > 0)", true),
     ("SELECT id, k, note FROM keyed WHERE k IN (SELECT k FROM keyed WHERE m < 8) AND note = 'n2' AND id < 300 ORDER BY id", true),
-    ("SELECT id FROM keyed WHERE (near IN (SELECT id FROM big) OR id % 1000 = 3) AND id > 12000 ORDER BY id LIMIT 700", true),
+    ("SELECT id FROM keyed WHERE (near IN (SELECT id FROM big) OR id % 1000 = 3) AND id > 1200 ORDER BY id LIMIT 700", true),
     ("SELECT count(*) FROM keyed WHERE NOT (near IN (SELECT id FROM big))", true),
     ("SELECT count(*) FROM keyed WHERE NOT (k IN (SELECT k FROM keyed WHERE m < 8) AND m = 3)", true),
     ("SELECT count(*) FROM keyed WHERE (near IN (SELECT id FROM big)) IS NOT TRUE", true),
@@ -110,7 +114,7 @@ const LISTS: &[(&str, bool)] = &[
     ("SELECT count(*) FROM keyed WHERE near IN (SELECT id FROM big) AND k IN (SELECT k FROM keyed)", true),
     ("SELECT count(*) FROM keyed WHERE near + 2 IN (SELECT id FROM big)", false),
     ("SELECT count(*) FROM keyed a JOIN shop s ON s.id = a.m WHERE a.near IN (SELECT id FROM big)", false),
-    ("SELECT count(*) FROM keyed WHERE near IN (SELECT n FROM big)", false),
+    ("SELECT count(*) FROM keyed WHERE near IN (SELECT n FROM big)", true),
     ("SELECT count(*) FROM keyed WHERE near IN (SELECT id FROM big) UNION ALL SELECT 1 ORDER BY 1", false),
 ];
 
@@ -142,6 +146,9 @@ const SAME: &[(&str, &str)] = &[
 async fn a_shortcut_answers_what_the_long_way_does() {
     let (_server, client) = seeded().await;
     let mut wrong = Vec::new();
+    // Written out, as it is with the sets off, a list of the real 20 000 keys
+    // takes a debug build a minute.
+    key_set::set_least(2000);
 
     for (query, folded) in JOINS {
         join_fold::set(false, 0);
@@ -184,7 +191,7 @@ async fn a_shortcut_answers_what_the_long_way_does() {
     let prepared = client.prepare(list).await.expect("prepare");
     let count = |row: tokio_postgres::Row| row.get::<_, i64>(0);
     let before = count(client.query_one(&prepared, &[]).await.expect("asked"));
-    client.batch_execute("BEGIN; INSERT INTO big SELECT g, 0, 0 FROM generate_series(25000, 25999) g").await.expect("insert");
+    client.batch_execute("BEGIN; INSERT INTO big SELECT g, 0, 0 FROM generate_series(2500, 3499) g").await.expect("insert");
     let inside = count(client.query_one(&prepared, &[]).await.expect("asked in the block"));
     client.batch_execute("ROLLBACK").await.expect("rollback");
     let after = count(client.query_one(&prepared, &[]).await.expect("asked after"));

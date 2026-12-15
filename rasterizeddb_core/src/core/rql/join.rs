@@ -7213,9 +7213,12 @@ fn is_column_reference(text: &str) -> bool {
         .next()
         .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '"');
     starts_like_a_name
+        // `t.*` ends in its star; `a.x*b.y` is a product, not a name.
         && text
+            .strip_suffix(".*")
+            .unwrap_or(text)
             .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '"' | '*' | '$'))
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '"' | '$'))
         && !["NULL", "TRUE", "FALSE"]
             .iter()
             .any(|keyword| text.eq_ignore_ascii_case(keyword))

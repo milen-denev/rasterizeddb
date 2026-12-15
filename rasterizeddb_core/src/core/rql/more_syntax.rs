@@ -710,7 +710,7 @@ fn call(t: &Text, at: usize, name: &str) -> Option<Edit> {
             let quoted = ty.replace('\'', "''");
             done(
                 scalar,
-                format!("CASE WHEN pg_input_is_valid(({x})::text, '{quoted}') THEN CAST(({x})::text AS {ty}) END"),
+                format!("CAST(__rdb_try_cast({x}, '{quoted}') AS {ty})"),
             )
         }
         "row_to_json" => {
@@ -1339,10 +1339,10 @@ fn with_ties(t: &Text) -> Option<Edit> {
         offset = Some(t.text(o + 1));
         keys_end = o;
     }
-    let keys = t.between(order + 2, keys_end);
-    // The items' names, which the outer query lists.
+    // The items' names, which the outer query lists, and what each is.
     let list = t.between(select + 1, from);
     let mut names = Vec::new();
+    let mut items = Vec::new();
     for item in split_top_level(list, b',') {
         let item = Text::of(item);
         let last = item.tokens.len().checked_sub(1)?;
@@ -1351,7 +1351,27 @@ fn with_ties(t: &Text) -> Option<Edit> {
             return None;
         }
         names.push(item.text(last).to_string());
+        let expression = if last > 0 && item.is(last - 1, "AS") { item.between(0, last - 1) } else { item.sql };
+        items.push(expression.trim().to_string());
     }
+    // A key that is a number is the item at that place, and one that is a
+    // name is the item of that name before it is a column. Inside `OVER` both
+    // are read otherwise, so the item itself is written there.
+    let mut keys = Vec::new();
+    for key in split_top_level(t.between(order + 2, keys_end), b',') {
+        let key = Text::of(key);
+        let alone = key.tokens.len() == 1 || ["ASC", "DESC", "NULLS", "USING"].iter().any(|w| key.is(1, w));
+        let item = match key.kind(0)? {
+            _ if !alone => None,
+            Kind::Word | Kind::Name => names.iter().position(|n| n.eq_ignore_ascii_case(key.text(0))),
+            _ => key.text(0).parse::<usize>().ok().map(|place| place.wrapping_sub(1)),
+        };
+        keys.push(match item {
+            Some(at) => format!("({}) {}", items.get(at)?, key.between(1, key.tokens.len())),
+            None => key.sql.trim().to_string(),
+        });
+    }
+    let keys = keys.join(", ");
     let limit = match offset {
         Some(o) => format!("__ties.place > ({o}) AND __ties.reach <= ({n}) + ({o})"),
         None => format!("__ties.reach <= ({n})"),

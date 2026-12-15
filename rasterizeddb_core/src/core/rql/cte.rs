@@ -313,7 +313,7 @@ fn bare_column(expression: &str) -> Option<String> {
     if bare.contains('(') || bare.contains(' ') || bare == "*" {
         return None;
     }
-    let last = bare.rsplit('.').next()?.trim_matches('"');
+    let last = crate::core::rql::lexer_query::column_name(expression);
     if last.is_empty() || !last.chars().all(|c| c.is_alphanumeric() || c == '_') {
         return None;
     }
@@ -491,8 +491,21 @@ async fn select_labels(query: &str, database: &Arc<Database>) -> Option<Vec<Stri
         let item = item.trim();
         item == "*" || item.ends_with(".*")
     });
+    // An item that names nothing is `?column?`, as PostgreSQL calls it; a
+    // relation holds a name once, so a second one is numbered.
     if !starred {
-        return None;
+        let mut unnamed = 0;
+        return Some(
+            items
+                .iter()
+                .map(|item| {
+                    item_label(item).unwrap_or_else(|| {
+                        unnamed += 1;
+                        if unnamed == 1 { "?column?".to_string() } else { format!("?column?{unnamed}") }
+                    })
+                })
+                .collect(),
+        );
     }
     match Box::pin(crate::pgwire::describe_query(database, query)).await {
         Ok(Some((fields, true))) if !fields.is_empty() => {
@@ -2801,7 +2814,7 @@ fn declared_fields_among(
                     // `max(c) AS v` is `c`'s type (an empty correlated
                     // `MAX(v.version)`, n8n migration 348, was typed text).
                     let expr = min_max_argument(expr).map(str::trim).unwrap_or(expr);
-                    let column = expr.rsplit('.').next()?.trim_matches('"');
+                    let column = crate::core::rql::lexer_query::column_name(expr);
                     (!column.is_empty() && column.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80))
                         .then(|| named(column))
                         .flatten()

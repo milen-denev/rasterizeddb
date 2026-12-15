@@ -1254,11 +1254,7 @@ fn parse_items(list: &str, schema: &[SchemaField]) -> Result<Vec<ReturningItem>,
             c.is_whitespace() || matches!(c, '(' | ')' | '+' | '-' | '*' | '/' | '|' | ':' | ',')
         });
         if is_single_name {
-            let name = expr_text
-                .rsplit('.')
-                .next()
-                .unwrap_or(expr_text)
-                .trim_matches('"');
+            let name = crate::core::rql::lexer_query::column_name(expr_text);
             if let Some(f) = schema.iter().find(|f| {
                 f.name.eq_ignore_ascii_case(name)
                     && !f.is_deleted

@@ -1038,7 +1038,7 @@ fn order_by(sql: &str, defs: &[EnumType], columns: &[(String, String, String)], 
 /// one relation of the statement has it as an enum column and no other.
 /// A qualified reference (`q.m`) only where `q` is that table or its alias.
 fn enum_of<'d>(sql: &str, named: &[&(String, String, String)], defs: &'d [EnumType], reference: &str) -> Option<&'d EnumType> {
-    let column = fold(reference.rsplit('.').next().unwrap_or(reference));
+    let column = fold(crate::core::rql::lexer_query::last_part(reference).unwrap_or(reference));
     let mut holders = named.iter().filter(|(_, c, _)| *c == column);
     let (table, _, ty) = holders.next()?;
     if holders.next().is_some() {

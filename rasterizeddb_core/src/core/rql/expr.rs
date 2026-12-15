@@ -2670,7 +2670,7 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
     }
 
     // A column reference, qualified or not.
-    let bare = text.rsplit('.').next().unwrap_or(text).trim_matches('"');
+    let bare = crate::core::rql::lexer_query::column_name(text);
     match schema
         .iter()
         .find(|f| f.name.eq_ignore_ascii_case(bare) && !f.is_deleted)

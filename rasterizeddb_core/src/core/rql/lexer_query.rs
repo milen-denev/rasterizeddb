@@ -349,7 +349,7 @@ fn aggregate_argument(
     arg_text: &str,
     schema: &SmallVec<[SchemaField; 20]>,
 ) -> Result<(SchemaField, Option<crate::core::rql::aggregate::ArgExpression>), String> {
-    let name = arg_text.rsplit('.').next().unwrap_or(arg_text).trim_matches('"');
+    let name = column_name(arg_text);
     if let Some(field) = schema.iter().find(|f| f.name.eq_ignore_ascii_case(name) && !f.is_deleted) {
         return Ok((field.clone(), None));
     }
@@ -933,7 +933,7 @@ fn parse_select_items(
             return Err(reason);
         }
 
-        let name = expr.rsplit('.').next().unwrap_or(expr).trim_matches('"');
+        let name = column_name(expr);
         // The name that is missing, not the item with its alias: `nope AS
         // "Nope"` was reported as column 'nope AS "Nope"', which no client
         // reads as a name, and which pgwire then sent as a syntax error
@@ -1606,12 +1606,7 @@ fn resolve_order_spec(
         // The scan's placement is PostgreSQL's default (NULLs last ascending,
         // first descending), so spelling that default out is accepted; the
         // other placement is rewritten at the wire (`distinct_on`).
-        let bare = term
-            .token
-            .rsplit('.')
-            .next()
-            .unwrap_or(&term.token)
-            .trim_matches('"');
+        let bare = column_name(&term.token);
         let field = schema
             .iter()
             .find(|f| f.name.eq_ignore_ascii_case(bare) && !f.is_deleted)
@@ -2401,7 +2396,7 @@ fn parse_select_query(
             };
             for term in &split.row_terms {
                 for column in &term.columns {
-                    let bare = column.rsplit('.').next().unwrap_or(column).trim_matches('"');
+                    let bare = column_name(column);
                     if !plain.iter().any(|f| f.name.eq_ignore_ascii_case(bare)) {
                         return Err(format!(
                             "column \"{}\" must appear in the GROUP BY clause or be used in an aggregate function",
@@ -2574,7 +2569,7 @@ fn parse_select_query(
             }
         }
         for key in &keys {
-            let bare = key.rsplit('.').next().unwrap_or(key).trim_matches('"');
+            let bare = column_name(key);
             let item_named = |i: &SelectItem| match i {
                 SelectItem::Column { field, .. } => Some(crate::core::rql::expr::Expr::Column(field.clone())),
                 SelectItem::RowExpr { expr, .. } => Some(expr.clone()),
@@ -3310,12 +3305,7 @@ fn parse_select_query(
     // NULLS FIRST/LAST — is evaluated and sorted after the scan instead.
     let scan_can_sort = !by_output && order_terms.iter().all(|term| {
         term.nulls_first.is_none() && {
-            let bare = term
-                .token
-                .rsplit('.')
-                .next()
-                .unwrap_or(&term.token)
-                .trim_matches('"');
+            let bare = column_name(&term.token);
             // A nullable key is allowed now: the scan fetches its `__null_x`
             // companion (below) and the sort reads it, so a stored NULL is no
             // longer byte-compared as the type's zeroes. Routing these to the
@@ -3408,12 +3398,7 @@ fn parse_select_query(
         // any key's are added below.
         let selected_columns = requested_columns.clone();
         for (k, term) in order_terms.iter().enumerate() {
-            let bare = term
-                .token
-                .rsplit('.')
-                .next()
-                .unwrap_or(&term.token)
-                .trim_matches('"');
+            let bare = column_name(&term.token);
             if let Some(position) = output_windows[k] {
                 window_order.push((WindowOrderKey::Window(position), term.descending, term.nulls_first));
                 continue;
@@ -3504,7 +3489,7 @@ fn parse_select_query(
             let mut windows = std::mem::take(&mut window_order).into_iter();
             let mut exprs = std::mem::take(&mut order_expressions).into_iter();
             for (k, term) in order_terms.iter().enumerate() {
-                let bare = term.token.rsplit('.').next().unwrap_or(&term.token).trim_matches('"');
+                let bare = column_name(&term.token);
                 // As the loop above decided it: an output window first, an
                 // output expression never, else a window label no column has.
                 let is_window = output_windows[k].is_some()
@@ -3678,6 +3663,18 @@ pub(crate) fn placeholder_column<K: Ord>(
         .iter()
         .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name))
         .min_by_key(|f| key(f))
+}
+
+#[cfg(test)]
+#[test]
+fn only_a_dotted_name_names_a_column() {
+    for (text, name) in [
+        ("q", "q"), ("f.q", "q"), (" public.jf.\"q\" ", "q"), ("\"a.b\"", "a.b"), ("\"a\".\"b.c\"", "b.c"), ("größe.ü", "ü"),
+        ("f.p*f.q", "f.p*f.q"), ("f.p * f.q", "f.p * f.q"), ("\"f\".\"p\"+\"f\".\"q\"", "\"f\".\"p\"+\"f\".\"q\""),
+        ("1.5", "1.5"), ("sum(f.q)", "sum(f.q)"), ("f.q::int", "f.q::int"), ("f.", "f."), ("\"open", "\"open"), ("", ""),
+    ] {
+        assert_eq!(column_name(text), name, "{text}");
+    }
 }
 
 #[cfg(test)]
@@ -4373,6 +4370,56 @@ mod distinct_on_detection {
         // it is not the operator, and refusing it would be wrong.
         assert!(!starts_with_distinct_on("on, id"));
         assert!(!starts_with_distinct_on("on"));
+    }
+}
+
+/// The column `text` names: the last part of a dotted name (`q`, `f.q`,
+/// `public.jf."q"`), without its quotes. Anything else is not a name and comes
+/// back whole, so that no column answers to it and it is read as the
+/// expression it is.
+///
+/// Every caller used to take what follows the last dot, whatever came before
+/// it: `sum(f.p * f.q)` was `sum(q)`, and `ORDER BY f.p * f.q` sorted by `q`.
+pub(crate) fn column_name(text: &str) -> &str {
+    match last_part(text) {
+        Some(part) => part.trim_matches('"'),
+        None => text.trim(),
+    }
+}
+
+/// The last part of a dotted name as it is written, quotes included; `None`
+/// when `text` is anything else.
+pub(crate) fn last_part(text: &str) -> Option<&str> {
+    let text = text.trim();
+    let bytes = text.as_bytes();
+    let mut at = 0;
+    loop {
+        let start = at;
+        if bytes.get(at) == Some(&b'"') {
+            at += 1;
+            // To the closing quote; a doubled one is part of the name.
+            loop {
+                match (bytes.get(at)?, bytes.get(at + 1)) {
+                    (b'"', Some(b'"')) => at += 2,
+                    (b'"', _) => break,
+                    _ => at += 1,
+                }
+            }
+            at += 1;
+        } else {
+            while bytes.get(at).is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') || *b >= 0x80) {
+                at += 1;
+            }
+            // `1.5` is a number, not column `5` of a relation `1`.
+            if at == start || (start == 0 && bytes[0].is_ascii_digit()) {
+                return None;
+            }
+        }
+        match bytes.get(at) {
+            None => return Some(&text[start..]),
+            Some(b'.') => at += 1,
+            Some(_) => return None,
+        }
     }
 }
 

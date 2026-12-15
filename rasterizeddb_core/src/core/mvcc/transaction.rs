@@ -1445,22 +1445,16 @@ impl TransactionManager {
     /// the same mechanism as a whole-transaction abort.
     pub fn rollback_savepoint(&self, tx: TxId) {
         let mut inner = self.inner_write();
-        // Everything opened after `tx` inside the same family goes with it: a
-        // savepoint nested inside the one being discarded cannot outlive it.
-        let doomed: Vec<TxId> = inner
-            .parent
-            .keys()
-            .copied()
-            .filter(|id| *id >= tx)
-            .collect();
-        for id in doomed {
+        // Everything opened inside `tx` goes with it: a savepoint's parent is
+        // the one open when it was made, so what `tx` contains is what lies
+        // under it. Never told by the id: every savepoint of a higher one was
+        // taken, another session's included, whose block then committed
+        // without the rows it had written since its `SAVEPOINT`.
+        for id in Self::collect_family(&inner, tx) {
             inner.rolled_back.insert(id);
             inner.running.remove(&id);
             inner.pinned.remove(&id);
         }
-        inner.rolled_back.insert(tx);
-        inner.running.remove(&tx);
-        inner.pinned.remove(&tx);
         self.publish_savepoints(&inner);
         drop(inner);
         // A conflict wait on one of its versions can go on now.
@@ -2105,6 +2099,26 @@ impl TransactionManager {
         Self::collect_family(inner, root)
     }
 
+    /// `snapshot` as `tx` reads under it: itself when it was taken for `tx`,
+    /// and for a savepoint opened since in the transaction it was taken for,
+    /// the same moment with that savepoint's writes among its own. `None` for
+    /// any other transaction.
+    pub(crate) fn snapshot_within(&self, snapshot: &Snapshot, tx: TxId) -> Option<Snapshot> {
+        if snapshot.is_mine(tx) {
+            return Some(snapshot.clone());
+        }
+        if snapshot.own == NO_TX || self.savepoints.load(Ordering::Acquire) == 0 {
+            return None;
+        }
+        let family = Self::family_locked(&self.inner.read(), tx);
+        if !family.contains(&snapshot.own) {
+            return None;
+        }
+        let mut seen = Snapshot::at_with_family(snapshot.xmax, (*snapshot.running).clone(), tx, family);
+        seen.registration = snapshot.registration.clone();
+        Some(seen)
+    }
+
     /// Fixes `tx`'s snapshot for its whole life, rather than one per statement.
     ///
     /// This is `REPEATABLE READ`. Taken at the point it is called rather than at
@@ -2740,6 +2754,27 @@ mod savepoint_tests {
             "the nested one went with it"
         );
         assert!(s.sees(outer, NO_TX, &resolver(&m)));
+    }
+
+    /// Rolling one transaction back to its savepoint leaves another's alone,
+    /// whichever was opened first.
+    #[test]
+    fn rolling_back_leaves_other_transactions_savepoints_alone() {
+        let m = TransactionManager::in_memory();
+        let mine = m.begin();
+        let my_savepoint = m.begin_savepoint(mine);
+        let other = m.begin();
+        let others_savepoint = m.begin_savepoint(other);
+        let nested = m.begin_savepoint(others_savepoint);
+        m.rollback_savepoint(my_savepoint);
+
+        assert_eq!(m.outcome(others_savepoint), TxOutcome::InProgress);
+        assert_eq!(m.outcome(nested), TxOutcome::InProgress);
+        m.commit(other);
+        let s = m.snapshot(NO_TX);
+        assert!(s.sees(others_savepoint, NO_TX, &resolver(&m)), "another session's rollback discarded it");
+        assert!(s.sees(nested, NO_TX, &resolver(&m)), "another session's rollback discarded the nested one");
+        assert_eq!(m.outcome(my_savepoint), TxOutcome::Aborted);
     }
 
     /// A savepoint has no outcome of its own — it commits when its parent does,

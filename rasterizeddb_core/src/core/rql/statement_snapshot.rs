@@ -168,17 +168,19 @@ pub fn get_or_take_noting(
 /// and for a write under a transaction the snapshot was not taken for:
 /// another transaction run in the same task (a test's hook inside a
 /// statement) scanned under it conflicted with every version committed
-/// since.
+/// since. A savepoint of the transaction it was taken for is that
+/// transaction: a write in a block runs each attempt in one.
 pub(crate) fn kept(manager: &Arc<TransactionManager>, tx: crate::core::mvcc::TxId) -> Option<Visibility> {
     if !in_write_scope() {
         return None;
     }
     READ.try_with(|read| {
-        read.lock()
-            .snapshots
-            .iter()
-            .find(|v| matches!(v, Visibility::AsOf { manager: m, snapshot } if Arc::ptr_eq(m, manager) && snapshot.is_mine(tx)))
-            .cloned()
+        read.lock().snapshots.iter().find_map(|v| match v {
+            Visibility::AsOf { manager: m, snapshot } if Arc::ptr_eq(m, manager) => {
+                manager.snapshot_within(snapshot, tx).map(|seen| Visibility::for_snapshot(seen, m.clone()))
+            }
+            _ => None,
+        })
     })
     .ok()
     .flatten()

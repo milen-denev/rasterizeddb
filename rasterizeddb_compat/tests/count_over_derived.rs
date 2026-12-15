@@ -41,7 +41,7 @@ async fn a_paginators_count_materialises_nothing() {
         .await
         .unwrap();
     assert_eq!(count, 50);
-    // A LIMIT shapes the rows: still materialised, still right.
+    // A LIMIT shapes the rows: they are read and counted, and none is kept.
     let count: i64 = sqlx::query_scalar("SELECT count(*) FROM (SELECT * FROM req WHERE domain_id = 0 ORDER BY created_at LIMIT 7) AS sub")
         .fetch_one(&pool)
         .await
@@ -57,5 +57,5 @@ async fn a_paginators_count_materialises_nothing() {
     };
     assert_eq!(materialised("num_items"), 0);
     assert_eq!(materialised("id > 150"), 0);
-    assert_eq!(materialised("LIMIT 7"), 1);
+    assert_eq!(materialised("LIMIT 7"), 0);
 }

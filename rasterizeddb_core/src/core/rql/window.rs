@@ -600,12 +600,7 @@ fn split_arguments(text: &str) -> Vec<&str> {
 }
 
 fn resolve_column(text: &str, schema: &[SchemaField]) -> Result<SchemaField, String> {
-    let bare = text
-        .trim()
-        .rsplit('.')
-        .next()
-        .unwrap_or(text)
-        .trim_matches('"');
+    let bare = crate::core::rql::lexer_query::column_name(text);
     schema
         .iter()
         .find(|f| f.name.eq_ignore_ascii_case(bare) && !f.is_deleted)
