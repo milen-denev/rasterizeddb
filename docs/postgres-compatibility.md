@@ -330,7 +330,10 @@ nothing at all, and point lookups improve ~18x.
 - **Uncorrelated `IN (SELECT …)`** — the inner query runs once and its results
   are folded into the outer statement as a literal list, which then follows the
   ordinary `IN` path, filter pruning included. A subquery returning nothing
-  makes the predicate unsatisfiable rather than raising a syntax error.
+  makes the predicate unsatisfiable rather than raising a syntax error. A list
+  of 20,000 integer keys or more against a column of the one table the query
+  reads is not written out: the scan tests its rows against the set
+  (`RDB_KEY_SETS=0` writes it out).
 - **Aggregates** — `COUNT`, `SUM`, `MIN`, `MAX`, `AVG`, with `GROUP BY`,
   `HAVING`, and ordering or paging over the grouped output, over a single table
   or over a join. `SUM` and `AVG` over an exact type stay exact rather than
@@ -1636,8 +1639,7 @@ parentheses (with correlated subqueries or `EXISTS` in them, as a group
 source) all run now and are no longer gaps. What is still missing:
 
 - **Types**: `CREATE TYPE` for composites and ranges (enums work, see
-  "Enum types" above), multirange types (`int4multirange`), multidimensional
-  array literals (`ARRAY[[1,2],[3,4]]`),
+  "Enum types" above), multirange types (`int4multirange`),
   NUMERIC `NaN`. A `money` value prints as a plain number (`12.5`), where
   PostgreSQL prints `$12.50`. `'nosuch'::regclass` is not refused (42P01 in
   PostgreSQL): a sequence's name is not known to the text pass that reads
@@ -1675,12 +1677,14 @@ source) all run now and are no longer gaps. What is still missing:
 - **Functions**: `pg_get_viewdef` answers the view's query as it was
   written (what `pg_views.definition` shows), where PostgreSQL prints its own
   layout of it, one select item to a line; the pretty flag and the wrap
-  column change nothing. The ordered-set aggregates (`percentile_cont`,
-  `percentile_disc`, `mode`), `json_object_agg`/`jsonb_object_agg`,
-  `regexp_matches` and `regexp_split_to_table` in a select list, the
-  `jsonb_path_*` functions, `row_to_json`, `to_number`, `date_bin`, the XML
-  functions, and
-  the `json_*` (not `jsonb_*`) table functions.
+  column change nothing. Missing: `range_agg`, `row_to_json` of a whole row
+  (`row_to_json(t)`; of `row(…)` it works), the XML functions,
+  `json_to_record` and `json_to_recordset` (the `jsonb_*` ones work),
+  `NESTED PATH` and `PASSING` in `JSON_TABLE`, `WITH UNIQUE KEYS` in
+  `JSON_OBJECT`, `JSON_ARRAY(SELECT …)` and the weights argument of
+  `ts_stat`. Not PostgreSQL's, and answered here: `median`, `max_by`,
+  `min_by`, `arg_max`, `arg_min`, `time_bucket`, `date_diff`, `try_cast`,
+  `approx_count_distinct` (exact), `log2` and `ends_with`.
 - **Operators**: the prefix `|/` and `@`. In a `WHERE`, a
   `jsonb` operator over a function's result (`jsonb_set(doc, '{d}', '1') ? 'd'`)
   is refused (0A000); over a column, and in a select list, it works.

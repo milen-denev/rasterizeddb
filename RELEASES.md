@@ -1,5 +1,65 @@
 # Releases
 
+## 1.2.8 (2026-12-15)
+
+What the Stalwart mail server's search and message storage need, aggregates and rankings that no longer read more than they must, and most of the functions PostgreSQL has and this engine did not.
+
+### New: Stalwart mail server
+
+- **Stalwart's full-text search runs on its PostgreSQL store.** The statements of its source are a test in this repository; they were not yet run from a live server at scale. What was missing: `'…'::regconfig`, `tsvector_to_array`, `pg_ts_config`, `setweight`, and `||` between two `tsquery` or two `tsvector` values, which joined them as text, so a search found nothing and said nothing.
+- **Only the `english` and `simple` text search configurations exist.** Any other name is read as `english`.
+- **A large `bytea` costs what it weighs.** A value is set aside while its statement is rewritten, where every step used to copy it: 25 MB is stored in 0.2 s, was 3.2 s, and a 50 MB value takes 382 MB of the server's memory, was 3.2 GB. `RDB_SET_ASIDE_VALUES=0` turns it off.
+
+### Functions and syntax
+
+Checked against answers recorded from PostgreSQL 18, 384 of them, kept as a test.
+
+- **SQL/JSON**: `JSON_VALUE`, `JSON_QUERY`, `JSON_EXISTS`, `JSON_TABLE`, `JSON_OBJECT`, `JSON_ARRAY`, `JSON_OBJECTAGG`, `JSON_ARRAYAGG`, `JSON_SCALAR`, `JSON_SERIALIZE`, `x IS JSON`, and `jsonb_path_exists`, `_match`, `_query`, `_query_array` and `_query_first` over the whole path language. `json_object_agg` and its `_strict` and `_unique` forms, `jsonb_set_lax`, `#-`.
+- **Aggregates**: `rank(…) WITHIN GROUP` and its kin, `corr`, `covar_pop`, `covar_samp`, `regr_*`, `any_value`, `bit_and`, `bit_or`, `bit_xor`, `range_intersect_agg`, and `string_agg` over `bytea`.
+- **Text**: `regexp_match`, `regexp_matches`, `regexp_instr`, `regexp_split_to_table`, `string_to_table`, `to_number`, `normalize`, `casefold`, `unistr`, `parse_ident`, `quote_nullable`, `to_bin`, `to_oct`.
+- **Full text**: `ts_headline`, `ts_rank_cd`, `ts_delete`, `ts_filter`, `ts_stat`, `strip`, `numnode`, `querytree`, `tsquery_phrase`, `array_to_tsvector`.
+- **Numbers, dates, networks and the rest**: `erf`, `erfc`, `gamma`, `lgamma`, the trigonometric functions in degrees, `random(lo, hi)`, `random_normal`, `bit_count`, `crc32`, `crc32c`; `date_bin`, `date_add`, `date_subtract`, `make_time`, `make_timestamptz`; `network`, `broadcast`, `netmask`, `masklen` and the other `inet` functions; `array_positions`, `array_reverse`, `array_sort`; `pg_size_bytes`.
+- **Spellings**: `BETWEEN SYMMETRIC`, `FETCH FIRST n ROWS WITH TIES`, `VALUES (…)` as a statement, `ARRAY[[1, 2], [3, 4]]`.
+- **From other databases**: `median`, `max_by`, `min_by` (also `arg_max`, `arg_min`), `time_bucket`, `date_diff`, `try_cast`, `approx_count_distinct` (which counts exactly), `log2`, `ends_with`. PostgreSQL has none of these.
+- **`ROLLUP`, `CUBE` and `GROUPING SETS`** inside a derived table, a `WITH`, an `INSERT … SELECT` and a branch of a `UNION`.
+- **Still missing**: multirange types and `range_agg`, `NESTED PATH` and `PASSING` in `JSON_TABLE`, `WITH UNIQUE KEYS` in `JSON_OBJECT`, `JSON_ARRAY(SELECT …)`, `row_to_json` of a whole row, the XML functions.
+
+### Speed
+
+900,000 rows, each query on this release and the one before by turns, on one busy machine. PostgreSQL is 18.7 over the same rows.
+
+| | Before | 1.2.8 | PostgreSQL |
+|---|---|---|---|
+| `count(*) FILTER (WHERE v > 50)` | 61 ms | 10 ms | 19 ms |
+| Eight such counts at once | 161 ms | 11 ms | 38 ms |
+| `sum(CASE WHEN n > 50 THEN v ELSE 0 END)` | 122 ms | 13 ms | 19 ms |
+| A join to a small table, then grouped | 142 ms | 20 ms | 68 ms |
+| The three greatest rows of each group (`row_number() … <= 3`) | 3,177 ms | 361 ms | 276 ms |
+| `EXISTS` over a large table, few keys | 189 ms | 21 ms | 71 ms |
+| `EXISTS` over 300,000 rows | 399 ms | 65 ms | 47 ms |
+| `NOT EXISTS` over 300,000 rows | 1,063 ms | 266 ms | 87 ms |
+| `count(*)` over 900,000 groups | 1,465 ms | 459 ms | 135 ms |
+| The five largest of 900,000 groups | 708 ms | 333 ms | 190 ms |
+
+- **An aggregate of a partitioned table is computed in each partition**, where the statement used to copy every partition's rows first: `count`, `sum`, `min`, `max`, `avg`, `count(DISTINCT …)` and `array_agg`. `BETWEEN` on the partition key, and a timestamp written without a zone, now leave out the partitions they cannot match. On a 559,000-row table in monthly partitions, `count(DISTINCT …)` by tenant went from 2,398 to 111 ms. Three shapes still copy: `avg` of an expression with no `GROUP BY`, two `count(DISTINCT …)` with no `GROUP BY`, and `SELECT DISTINCT` with no `WHERE` in a subquery. `RDB_PARTITION_AGGREGATES=0` turns it off.
+- **Filters, `CASE` and computed keys in an aggregate** are read a block of cells at a time (`RDB_CELL_EXPRESSIONS=0`).
+- **A join is grouped before it is joined** where the groups come from the small side (`RDB_JOIN_FOLD=0`).
+- **A ranking keeps only the rows its reader asks for** (`RDB_WINDOW_FIRST=0`).
+- **A long list of integer keys from a subquery stays a set** and is tested against a batch of rows at once; it used to be written into the statement's text (`RDB_KEY_SETS=0`).
+
+### Fixed
+
+- **`SELECT '12'::int total`**, a name without `AS` after a literal's cast, was a cast to a type called "int total".
+- **A `VALUES` column of `bytea`, `time` or a range type** was text to whatever read it.
+- **`length`, `encode` and `reverse` of a `bytea` parameter** read it as text.
+- **Grouping stops at `statement_memory`** also where it reads cells and not rows.
+- **A filter checkpoint damaged on disk is rebuilt**; reading it could end the server.
+
+### Gateway
+
+- **A hand-over no longer fails when a message and its newline arrive apart.** Upgrading a gateway from 1.2.7 to this release is safe, as the fix is on the receiving side.
+- **A new connection to a forwarded port waits for a held or restarting shard** (the broker, Kafka, AMQP, MQTT, Redis, MySQL and SQL Server ports), under the same `shard_hold` and `shard_down_wait_secs`. It was refused. Connections already open on those ports still end when the shard stops.
+
 ## 1.2.7 (2026-12-14)
 
 A release made of the things a PostgreSQL script found on a hosted database: statements that should have run and were refused, answers that looked right and were not, a statement that would not stop, and a role that could see more than it should. TPC-H timings below are scale factor 1 on one machine, against the previous build, runs interleaved and every answer compared with PostgreSQL's.
