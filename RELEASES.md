@@ -2,7 +2,17 @@
 
 ## 1.2.8 (2026-12-15)
 
-What the Stalwart mail server's search and message storage need, aggregates and rankings that no longer read more than they must, writes that wait for fewer disk syncs, and most of the functions PostgreSQL has and this engine did not.
+A release that ends five silent wrong answers, one of them in every server release since 1.0.0: `ROLLBACK TO SAVEPOINT` could discard another session's rows. It also brings what the Stalwart mail server's search and message storage need, aggregates and rankings that no longer read more than they must, writes that wait for fewer disk syncs, and most of the functions PostgreSQL has and this engine did not.
+
+### Wrong answers and lost writes, now right
+
+Each of these was in earlier releases and reported success. Upgrade for them alone.
+
+- **`ROLLBACK TO SAVEPOINT` could discard another session's work.** It undid every savepoint opened after it in the whole database, whoever had opened them; that session then committed without those rows and got no error. In every server release since 1.0.0. It undoes its own transaction's savepoints only. A driver or ORM that opens savepoints by itself (Django's nested `atomic`, SQLAlchemy's `begin_nested`, Spring's `NESTED`) was enough to meet it, with two sessions writing at once. So was a MySQL or SQL Server client: each statement of its transaction runs in a savepoint, undone when the statement fails.
+- **An expression that starts and ends with a qualified column was read as its last column.** `sum(o.price * o.qty)` answered `sum(qty)`, and so did `ORDER BY o.price * o.qty`, `HAVING`, `DISTINCT` and the other aggregates over one table. In parentheses, or without the qualifier, it was right. A report that multiplies two columns of an aliased table should be run again.
+- **An `UPDATE` inside a block that waited for another session's row applied itself twice** to the rows it had already written: `n = n + 1` added two. It is undone and run again as a whole.
+- **A `MERGE` overwrote a change committed while it ran.** It reads the rows it will write under a lock now, and sees the newer value.
+- **`UNION` and `VALUES` of `real` with integers** gave `double precision`, so `0.1::real` was shown as `0.10000000149011612`.
 
 ### New: Stalwart mail server
 
@@ -19,8 +29,8 @@ Checked against answers recorded from PostgreSQL 18, 394 of them, kept as a test
 - **Text**: `regexp_match`, `regexp_matches`, `regexp_instr`, `regexp_split_to_table`, `string_to_table`, `to_number`, `normalize`, `casefold`, `unistr`, `parse_ident`, `quote_nullable`, `to_bin`, `to_oct`.
 - **Full text**: `ts_headline`, `ts_rank_cd`, `ts_delete`, `ts_filter`, `ts_stat`, `strip`, `numnode`, `querytree`, `tsquery_phrase`, `array_to_tsvector`.
 - **Numbers, dates, networks and the rest**: `erf`, `erfc`, `gamma`, `lgamma`, the trigonometric functions in degrees, `random(lo, hi)`, `random_normal`, `bit_count`, `crc32`, `crc32c`; `date_bin`, `date_add`, `date_subtract`, `make_time`, `make_timestamptz`; `network`, `broadcast`, `netmask`, `masklen` and the other `inet` functions; `array_positions`, `array_reverse`, `array_sort`; `pg_size_bytes`.
-- **Spellings**: `BETWEEN SYMMETRIC`, `FETCH FIRST n ROWS WITH TIES` (with an `ORDER BY` of columns or aliases, and no `GROUP BY`, `DISTINCT` or set operation), `VALUES (…)` as a statement, `ARRAY[[1, 2], [3, 4]]`.
-- **From other databases**: `median`, `max_by`, `min_by` (also `arg_max`, `arg_min`), `time_bucket`, `date_diff`, `try_cast`, `approx_count_distinct` (which counts exactly), `log2`, `ends_with`. PostgreSQL has none of these.
+- **Spellings**: `BETWEEN SYMMETRIC`, `FETCH FIRST n ROWS WITH TIES` (with an `ORDER BY`, and no `GROUP BY`, `DISTINCT` or set operation), `VALUES (…)` as a statement, `ARRAY[[1, 2], [3, 4]]`.
+- **From other databases**: `median`, `max_by`, `min_by` (also `arg_max`, `arg_min`), `time_bucket`, `date_diff`, `try_cast` (a value that cannot be cast is NULL: 3.7 as `int` is 4, the text `'3.7'` is NULL), `approx_count_distinct` (which counts exactly), `log2`, `ends_with`. PostgreSQL has none of these.
 - **`ROLLUP`, `CUBE` and `GROUPING SETS`** inside a derived table, a `WITH`, an `INSERT … SELECT` and a branch of a `UNION`.
 - **Still missing**: multirange types and `range_agg`; `NESTED PATH` in `JSON_TABLE`, and `PASSING` in `JSON_TABLE`, `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS`; `WITH UNIQUE KEYS` in `JSON_OBJECT`; `JSON_ARRAY(SELECT …)`; `row_to_json` of a whole row; `json_to_record` and `json_to_recordset`; the weights argument of `setweight` and `ts_stat`, and weights in a `tsquery`; alternation, lazy quantifiers and quantified groups in regular expressions, in the new functions as in the old; the XML functions.
 
@@ -64,16 +74,6 @@ Against the same build with these changes off, pgbench, two interleaved 15 s rou
 - **A bound written `to_timestamp(<number>)`, `<literal>::type` or `CAST(<literal> AS type)`** now leaves out the partitions it cannot match, when the type is the key's own. Every partition was read.
 - **`extract(epoch FROM ts)` in a select list**, or `IS DISTINCT FROM`, no longer stops pruning: their `FROM` was read as a second list of tables.
 - **The query of an `INSERT … SELECT` from a partitioned table** is narrowed by its own condition.
-
-### Wrong answers and lost writes, now right
-
-Each of these was in earlier releases and reported success. Upgrade for them alone.
-
-- **`ROLLBACK TO SAVEPOINT` could discard another session's work.** It undid every savepoint opened after it in the whole database, whoever had opened them; that session then committed without those rows and got no error. In every server release since 1.0.0. It undoes its own transaction's savepoints only. A driver or ORM that opens savepoints by itself (Django's nested `atomic`, SQLAlchemy's `begin_nested`, Spring's `NESTED`) was enough to meet it, with two sessions writing at once.
-- **An expression that starts and ends with a qualified column was read as its last column.** `sum(o.price * o.qty)` answered `sum(qty)`, and so did `ORDER BY o.price * o.qty`, `HAVING`, `DISTINCT` and the other aggregates over one table. In parentheses, or without the qualifier, it was right. A report that multiplies two columns of an aliased table should be run again.
-- **An `UPDATE` inside a block that waited for another session's row applied itself twice** to the rows it had already written: `n = n + 1` added two. It is undone and run again as a whole.
-- **A `MERGE` overwrote a change committed while it ran.** It reads the rows it will write under a lock now, and sees the newer value.
-- **`UNION` and `VALUES` of `real` with integers** gave `double precision`, so `0.1::real` was shown as `0.10000000149011612`.
 
 ### Fixed
 

@@ -117,9 +117,20 @@ async fn a_write_that_failed_part_way_is_undone_whole() {
     let c = connect(&server).await;
     run(&c, SETUP).await;
     run(&c, "BEGIN; UPDATE w SET n = 5 WHERE id = 1; SAVEPOINT s").await;
-    for write in ["UPDATE w SET n = 6 / (id - 4)", "UPDATE w SET u = 'same'", "UPDATE w SET id = id + 1 WHERE id < 6"] {
+    let of_one = ["UPDATE w SET n = 6 / (id - 4) WHERE id = 4", "UPDATE w SET u = 'u3' WHERE id = 4", "UPDATE w SET id = 3 WHERE id = 4"];
+    for write in ["UPDATE w SET n = 6 / (id - 4)", "UPDATE w SET u = 'same'", "UPDATE w SET id = id + 1 WHERE id < 6"].iter().chain(&of_one) {
         c.batch_execute(write).await.expect_err(write);
         run(&c, "ROLLBACK TO SAVEPOINT s").await;
+    }
+    // On its own, and in a block with no savepoint, which its failure ends.
+    let other = connect(&server).await;
+    run(&other, "CREATE TABLE o AS SELECT id, u, n FROM w; ALTER TABLE o ADD PRIMARY KEY (id); CREATE UNIQUE INDEX ON o (u)").await;
+    for write in ["UPDATE o SET n = 6 / (id - 4) WHERE id = 4", "UPDATE o SET u = 'u3' WHERE id = 4"] {
+        other.batch_execute(write).await.expect_err(write);
+        run(&other, "BEGIN").await;
+        other.batch_execute(write).await.expect_err(write);
+        run(&other, "COMMIT").await;
+        assert_eq!(shown(&other, "SELECT id, n, u FROM o WHERE id = 4").await, "4:0:u4", "{write}");
     }
     run(&c, "UPDATE w SET n = n + 1; COMMIT").await;
     assert_eq!(shown(&c, "SELECT id, n, k FROM w ORDER BY id").await, "1:6:k1 2:1:k2 3:1:k3 4:1:k4 5:1:k5 6:1:k6");
