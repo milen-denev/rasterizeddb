@@ -82,26 +82,60 @@ fn statement_text(req: &[u8]) -> Option<&str> {
 #[derive(Clone, Default)]
 /// One link per shard, with the address it was made for: a shard the map
 /// moves (a placeholder taken over, a failover) gets a fresh link.
-struct Links(Arc<Mutex<HashMap<u32, (String, MuxClient)>>>);
+struct Links(Arc<Mutex<HashMap<u32, (String, MuxClient)>>>, Arc<Mutex<std::collections::HashSet<u32>>>);
 
 impl Links {
     /// One request to `shard`, saying Hello first on a fresh connection.
     /// Its bytes are the gateway's own (`hooks::GATEWAY_TRAFFIC`), or
     /// `database`'s, `statements` statements' (`on`), for an observer.
+    ///
+    /// With `shard_down_wait_secs`, a request of which nothing was sent
+    /// (the shard could not be reached, or is stopping and refused it
+    /// before effect) waits for the shard and goes again, as on the
+    /// PostgreSQL front end (`core::Link::call`).
     async fn call(&self, shared: &Shared, shard: u32, req: &[u8], on: Option<(&str, u64)>) -> Result<Response, String> {
+        let deadline = std::time::Instant::now() + shared.cfg.shard_down_wait;
+        loop {
+            match self.call_once(shared, shard, req, on).await {
+                Err((true, _)) if std::time::Instant::now() < deadline && !shared.draining.load(Ordering::Acquire) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                Ok(r) => return Ok(r),
+                Err((_, e)) => return Err(e),
+            }
+        }
+    }
+
+    /// `Err((true, _))`: nothing of `req` was sent.
+    async fn call_once(&self, shared: &Shared, shard: u32, req: &[u8], on: Option<(&str, u64)>) -> Result<Response, (bool, String)> {
         let map = shared.map.local();
         let client = {
-            let info = map.shard(shard).ok_or_else(|| format!("08006: shard {shard} is not in the map"))?;
+            let info = map.shard(shard).ok_or_else(|| (false, format!("08006: shard {shard} is not in the map")))?;
             // One front end per core: this lock is the core's own.
             let mut g = self.0.lock().unwrap_or_else(|e| e.into_inner());
             match g.get(&shard) {
                 Some((a, c)) if *a == info.addr => c.clone(),
                 _ => {
-                    let c = crate::core::build_client(shared, &info.addr).map_err(|e| format!("08006: {e}"))?;
+                    let c = crate::core::build_client(shared, &info.addr).map_err(|e| (false, format!("08006: {e}")))?;
                     g.insert(shard, (info.addr.clone(), c.clone()));
                     c
                 }
             }
+        };
+        // A shard that said it is stopping gets nothing more on that
+        // connection (`core::Link::stopping`).
+        {
+            let mut stopping = self.1.lock().unwrap_or_else(|e| e.into_inner());
+            if stopping.contains(&shard) {
+                if client.is_connected() {
+                    return Err((true, format!("08006: shard {shard} is restarting")));
+                }
+                stopping.remove(&shard);
+            }
+        }
+        let told = |e: (bool, String)| {
+            self.1.lock().unwrap_or_else(|e| e.into_inner()).insert(shard);
+            e
         };
         if !client.is_connected() {
             let hello = Request::Hello {
@@ -111,10 +145,16 @@ impl Links {
                 map_digest: map.digest(),
             }
             .encode();
-            let b = client.send(&hello).await.map_err(|e| format!("08006: shard {shard}: {e}"))?;
+            let b = client.send(&hello).await.map_err(|e| (true, format!("08006: shard {shard}: {e}")))?;
             crate::meter::record_unmetered(hello.len(), hello.len(), b.len(), b.len());
+            if let Ok(Response::Refused(r)) = Response::decode(&b)
+                && r.before_effect
+                && r.sqlstate == rasterizeddb_router::rshard::STOPPING
+            {
+                return Err(told((true, format!("08006: shard {shard} is restarting"))));
+            }
         }
-        let bytes = client.send(req).await.map_err(|e| format!("08006: shard {shard}: {e}"))?;
+        let bytes = client.send(req).await.map_err(|e| (false, format!("08006: shard {shard}: {e}")))?;
         // This front end's links are not compressed: plain is wire.
         match (on, &shared.hooks.observer) {
             (Some((database, statements)), Some(o)) => o.shard_traffic(
@@ -130,7 +170,10 @@ impl Links {
             ),
             _ => crate::meter::record_unmetered(req.len(), req.len(), bytes.len(), bytes.len()),
         }
-        Response::decode(&bytes).map_err(|e| format!("08P01: shard {shard}: {e}"))
+        match Response::decode(&bytes).map_err(|e| (false, format!("08P01: shard {shard}: {e}")))? {
+            Response::Refused(r) if r.before_effect && r.sqlstate == rasterizeddb_router::rshard::STOPPING => Err(told((true, format!("08006: shard {shard} is restarting")))),
+            other => Ok(other),
+        }
     }
 }
 
@@ -331,6 +374,9 @@ struct Inner {
     inflight: AtomicUsize,
     /// The pinned session holds an open block (counted in its route).
     in_block: AtomicBool,
+    /// With `shard_hold`: an open block's place in the count of busy
+    /// sessions (`state::Holds`).
+    block_busy: std::sync::Mutex<Option<crate::state::Busy>>,
     /// A request ended: what a route edit waits on.
     idle: tokio::sync::Notify,
     route: std::sync::OnceLock<Arc<RouteWatch>>,
@@ -505,13 +551,48 @@ impl Inner {
     }
 
     async fn request(self: &Arc<Self>, req: Vec<u8>) -> Vec<u8> {
+        let in_block = self.in_block.load(Ordering::Acquire);
+        // A shard held for its restart (`state::Holds`): work that starts
+        // outside a block waits for the release, and is counted while it
+        // runs. This front end's sessions are counted on every shard.
+        let mut busy = if self.shared.cfg.shard_hold && !in_block { Some(self.shared.holds.enter(None).await) } else { None };
+        // Kept to send again when the shard dropped this session with a
+        // restart: outside a block nothing was lost with it.
+        let spare = (!self.shared.cfg.shard_down_wait.is_zero() && !in_block).then(|| req.clone());
+        let answer = match self.request_once(req).await {
+            Ok(a) => a,
+            Err(gone) => match spare {
+                Some(req) => match self.request_once(req).await {
+                    Ok(a) | Err(a) => a,
+                },
+                None => gone,
+            },
+        };
+        if self.shared.cfg.shard_hold {
+            // An open block stays counted until it ends.
+            let mut block = self.block_busy.lock().unwrap_or_else(|e| e.into_inner());
+            if self.in_block.load(Ordering::Acquire) {
+                if block.is_none() {
+                    *block = busy.take();
+                }
+            } else {
+                block.take();
+            }
+        }
+        answer
+    }
+
+    /// One request's answer; `Err` (the error to give, if it is not sent
+    /// again) when the shard no longer has this session and no block was
+    /// open on it: a new session stands in on the next try.
+    async fn request_once(self: &Arc<Self>, req: Vec<u8>) -> Result<Vec<u8>, Vec<u8>> {
         // The database's statement cap, for work that starts outside a
         // block (as on the PostgreSQL front end: a statement inside an
         // admitted block goes on).
         let _turn = match &self.slot {
             Some(slot) if !self.in_block.load(Ordering::Acquire) => match slot.limit().statement().await {
                 Ok(t) => t,
-                Err(refused) => return error(&format!("{}: {}", crate::limits::Refused::SQLSTATE, refused.message(&self.database))),
+                Err(refused) => return Ok(error(&format!("{}: {}", crate::limits::Refused::SQLSTATE, refused.message(&self.database)))),
             },
             _ => None,
         };
@@ -524,7 +605,7 @@ impl Inner {
                 };
             }
             let (pinned, sessions) = match &mut *phase {
-                Phase::Closed(m) => return error(m),
+                Phase::Closed(m) => return Ok(error(m)),
                 Phase::New => unreachable!("opened above"),
                 Phase::Open { pinned, sessions } => (*pinned, sessions),
             };
@@ -532,14 +613,14 @@ impl Inner {
             // the PostgreSQL front end (the shard would take it for a
             // setting).
             if pinned.is_some() && statement_text(&req).is_some_and(|t| matches!(crate::session::local_of(t), crate::session::Local::ShowGateway)) {
-                return error("42501: SHOW GATEWAY is the operator's: this role is locked to its shard");
+                return Ok(error("42501: SHOW GATEWAY is the operator's: this role is locked to its shard"));
             }
             let shard = match pinned {
                 Some(s) => s,
                 None => match route_of(&req, &self.shared) {
                     Ok(Some(s)) => s,
                     Ok(None) => self.shared.home(&self.shared.map.local()),
-                    Err(e) => return error(&format!("0A000: {e}")),
+                    Err(e) => return Ok(error(&format!("0A000: {e}"))),
                 },
             };
             let session = match sessions.get(&shard) {
@@ -556,9 +637,9 @@ impl Inner {
                     .encode();
                     match self.links.call(&self.shared, shard, &open, Some((&self.database, 0))).await {
                         Ok(Response::Done) => {}
-                        Ok(Response::Refused(r)) => return error(&format!("{}: {}", r.sqlstate_str(), r.message)),
-                        Ok(_) => return error("XX000: unexpected reply from the shard"),
-                        Err(e) => return error(&e),
+                        Ok(Response::Refused(r)) => return Ok(error(&format!("{}: {}", r.sqlstate_str(), r.message))),
+                        Ok(_) => return Ok(error("XX000: unexpected reply from the shard")),
+                        Err(e) => return Ok(error(&e)),
                     }
                     sessions.insert(shard, id);
                     id
@@ -595,7 +676,7 @@ impl Inner {
             log::warn!("database {}: shard {shard} gave no answer in {limit} s; the native session was closed", self.database);
             self.inflight.fetch_sub(1, Ordering::AcqRel);
             self.idle.notify_waiters();
-            return error(&format!("57014: canceling statement: shard {shard} gave no answer within {limit} s (shard_statement_timeout_secs)"));
+            return Ok(error(&format!("57014: canceling statement: shard {shard} gave no answer within {limit} s (shard_statement_timeout_secs)")));
         };
         let answer = match answered {
             Ok(Response::NativeReply { bytes, in_block, .. }) => {
@@ -606,13 +687,23 @@ impl Inner {
                 }
                 bytes
             }
+            Ok(Response::Refused(r)) if r.before_effect && r.sqlstate == rasterizeddb_router::rshard::SESSION_GONE && !self.in_block.load(Ordering::Acquire) => {
+                if let Phase::Open { sessions, .. } = &mut *self.phase.lock().await
+                    && sessions.get(&shard) == Some(&session)
+                {
+                    sessions.remove(&shard);
+                }
+                self.inflight.fetch_sub(1, Ordering::AcqRel);
+                self.idle.notify_waiters();
+                return Err(error(&format!("{}: {}", r.sqlstate_str(), r.message)));
+            }
             Ok(Response::Refused(r)) => error(&format!("{}: {}", r.sqlstate_str(), r.message)),
             Ok(_) => error("XX000: unexpected reply from the shard"),
             Err(e) => error(&e),
         };
         self.inflight.fetch_sub(1, Ordering::AcqRel);
         self.idle.notify_waiters();
-        answer
+        Ok(answer)
     }
 }
 
@@ -691,6 +782,7 @@ pub async fn serve(shared: Arc<Shared>, addr: std::net::SocketAddr, role: String
                 phase: tokio::sync::Mutex::new(phase),
                 inflight: AtomicUsize::new(0),
                 in_block: AtomicBool::new(false),
+                block_busy: std::sync::Mutex::new(None),
                 idle: tokio::sync::Notify::new(),
                 route: std::sync::OnceLock::new(),
                 gone: AtomicBool::new(false),

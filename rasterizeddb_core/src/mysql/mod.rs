@@ -111,6 +111,18 @@ pub struct MyConfig {
     pub limits: ConnectionLimits,
 }
 
+/// Gives a connection's slot back when its task ends, however it ends: a
+/// task that panicked used to keep its slot, and enough of them refused
+/// every new connection.
+struct Slot(StdArc<Shared>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+
 /// Everything a connection needs from its listener.
 pub(crate) struct Shared {
     pub(crate) config: MyConfig,
@@ -350,10 +362,11 @@ async fn accept_loop(listener: MyListener, shared: StdArc<Shared>) {
                 let over = shared.active.fetch_add(1, Ordering::AcqRel)
                     >= shared.config.limits.max_connections;
                 tokio::spawn(async move {
+                    let slot = Slot(shared.clone());
                     let result =
                         conn::serve_connection(stream, peer.clone(), uid, shared.clone(), over)
                             .await;
-                    shared.active.fetch_sub(1, Ordering::AcqRel);
+                    drop(slot);
                     if let Err(e) = result {
                         log::debug!("MySQL connection from {peer} ended: {e}");
                     }

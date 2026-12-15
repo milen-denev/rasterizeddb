@@ -2966,6 +2966,10 @@ fn main() -> std::io::Result<()> {
         match args.shard.listener() {
             Ok(Some(config)) => {
                 let catalog = catalog.clone();
+                // At the stop signal the gateways' requests are refused
+                // before effect, so a gateway holds them for the process
+                // that starts next; those running finish (`drain`, below).
+                rasterizeddb_core::shutdown::on_termination(rasterizeddb_core::core::shard::rshard::stop_admitting);
                 tokio::spawn(async move {
                     // A shard the gateways cannot reach only looks alive: its
                     // own pgwire answers, every routed statement fails. Its
@@ -3679,6 +3683,10 @@ fn main() -> std::io::Result<()> {
         if let Some(server) = mssql_server {
             server.drain(std::time::Duration::from_secs(10)).await;
         }
+        // The gateways' requests that were running answer, then their
+        // connections close.
+        #[cfg(feature = "sharding")]
+        rasterizeddb_core::core::shard::rshard::drain(std::time::Duration::from_secs(10)).await;
         // Every listener has drained and ended its sessions: the shutdown
         // clean point (docs/persistent-indexes.md §3).
         rasterizeddb_core::shutdown::seal_all(&sealing).await;

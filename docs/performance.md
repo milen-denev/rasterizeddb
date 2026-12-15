@@ -13,6 +13,164 @@ and queries of the specifications, but the runs are not audited and skip parts
 of the specifications (think times, full ACID tests, pricing). Read the
 numbers as a comparison between two databases under the same conditions.
 
+## 1.2.7 (2026-12-14)
+
+The whole set again on the 1.2.7 build, in one session on a machine with
+nothing else running. Both servers are faster here than in the 7 December
+run below, PostgreSQL by more, so do not mix figures from the two runs: the
+ratios in this section are this session's only.
+
+Setup: i9-11900K (8 cores, 16 threads), 46 GB, one SATA SSD on USB 3 shared by
+both databases, each server pinned to cores 0–7 and every client to 8–15,
+synchronous commit on for both. RasterizedDB is the 1.2.7 build in the
+release profile, without the PGO the published binaries have. PostgreSQL is
+18.7 (`postgres:18`, glibc, `shared_buffers` 2 GB).
+
+| Workload | RasterizedDB 1.2.7 | PostgreSQL 18.7 | Ratio |
+|---|---|---|---|
+| Point read as text, 256 connections (PostgreSQL protocol) | 487,000 /s | 92,500 /s | 5.3 |
+| Point read prepared, 256 connections (native protocol) | 591,100 /s | 181,500 /s | 3.3 |
+| 100-row range prepared, 256 connections (native) | 109,700 /s | 47,900 /s | 2.3 |
+| `GROUP BY` over 1M rows, 64 connections | 82 /s | 44 /s | 1.9 |
+| YCSB C, reads only, 64 clients | 275,600 ops/s | 314,400 ops/s | 0.88 |
+| YCSB C, reads only, 16 clients | 138,200 ops/s | 347,700 ops/s | 0.40 |
+| YCSB A, 50% updates, 16 clients | 12,400 ops/s | 94,300 ops/s | 0.13 |
+| TPC-B (pgbench), 8 clients | 2,814 tps | 12,177 tps | 0.23 |
+| TPC-C, 10 warehouses, 8 threads | 14,759 tpmC | 80,640 tpmC | 0.18 |
+| TPC-H SF1, ahead or level | 9 of 22 | 13 of 22 | |
+
+Reads by key and range lead at high connection counts, and by more as
+connections grow: from 16 to 256 connections PostgreSQL's point reads fall by
+about 40% while RasterizedDB's rise. Update-heavy mixes are behind, by more
+than the 7 December ratios showed. No transaction failed on either server in
+any cell.
+
+### Reads at 16, 64 and 256 connections
+
+One table of 1M rows (`id BIGINT PRIMARY KEY, name TEXT, score DOUBLE
+PRECISION, qty BIGINT`), unix sockets, one client program for both servers
+with one task per connection, every answer checked (none wrong). Queries a
+second, the mean of two 5-second rounds with the order of the servers
+swapped; the two rounds differ by up to about 15%.
+
+| Query | Connections | Native | Over the PostgreSQL protocol | PostgreSQL 18.7 |
+|---|---|---|---|---|
+| Point read, sent as text | 16 | 168,000 | 236,800 | 165,400 |
+| | 64 | 276,500 | 316,400 | 140,600 |
+| | 256 | 246,100 | 487,000 | 92,500 |
+| Point read, prepared | 16 | 523,300 | 225,200 | 313,000 |
+| | 64 | 376,100 | 299,800 | 328,100 |
+| | 256 | 591,100 | 485,400 | 181,500 |
+| 100-row range, prepared | 16 | 88,500 | 64,900 | 73,100 |
+| | 64 | 111,300 | 85,100 | 68,400 |
+| | 256 | 109,700 | 65,400 | 47,900 |
+| 1000-row range, prepared | 16 | 21,100 | 14,100 | 12,500 |
+| | 64 | 18,000 | 13,700 | 9,400 |
+| | 256 | 15,000 | 11,300 | 8,400 |
+| `GROUP BY` over the table | 16 | 76 | 78 | 43 |
+| | 64 | 82 | 80 | 44 |
+| Filtered `COUNT` and `SUM` over the table | 16 | 80 | 80 | 92 |
+| | 64 | 85 | 88 | 98 |
+| | 256 | 94 | 98 | 106 |
+| `ORDER BY … LIMIT 10` over the table | 16 | 81 | 82 | 97 |
+| | 64 | 82 | 82 | 104 |
+
+PostgreSQL leads on the filtered aggregate and the top-N over the whole
+table, and on the prepared point read over the PostgreSQL protocol at 16 and
+64 connections. PostgreSQL's whole-table `GROUP BY` and `ORDER BY` at 256
+connections are not in the table: the client's warm-up did not finish within
+its two-minute limit, so there is no figure.
+
+### YCSB
+
+As below: 1,000,000 rows of ten 100-byte text fields, Zipfian keys, prepared
+statements through pgbench, 30 s per cell. One pass of every workload:
+
+| Workload | Clients | RasterizedDB 1.2.7 | PostgreSQL 18.7 |
+|---|---|---|---|
+| A: 50% read, 50% update | 1 | 5,045 | 7,131 |
+| | 16 | 13,859 | 20,648 |
+| | 64 | 11,487 | 38,252 |
+| B: 95% read, 5% update | 1 | 13,424 | 23,792 |
+| | 16 | 47,439 | 171,477 |
+| | 64 | 54,201 | 106,074 |
+| C: read only | 1 | 36,111 | 55,058 |
+| | 16 | 204,758 | 326,529 |
+| | 64 | 306,347 | 311,386 |
+| E: 95% scan of 1–100 rows, 5% insert | 1 | 3,732 | 10,793 |
+| | 16 | 10,955 | 50,517 |
+| | 64 | 16,767 | 46,908 |
+| F: 50% read, 50% read-modify-write transaction | 1 | 1,619 | 8,450 |
+| | 16 | 6,048 | 38,672 |
+| | 64 | 5,574 | 33,551 |
+
+That pass ran RasterizedDB first and PostgreSQL straight after its load, and
+PostgreSQL's update-heavy cells were still warming up: its workload A at 16
+clients read 20,648 here, 47,597 in a second pass and 94,000 to 98,000 once
+settled. So A and C were run three more times with the order of the servers
+alternating, and the summary uses those medians:
+
+| Workload | Clients | RasterizedDB, three rounds | Median | PostgreSQL, three rounds | Median | Ratio |
+|---|---|---|---|---|---|---|
+| A | 16 | 17,280 · 12,387 · 12,334 | 12,387 | 36,329 · 94,316 · 98,400 | 94,316 | 0.13 |
+| A | 64 | 13,193 · 13,372 · 12,650 | 13,193 | 42,233 · 43,672 · 50,183 | 43,672 | 0.30 |
+| C | 16 | 131,350 · 143,014 · 138,202 | 138,202 | 347,734 · 350,270 · 347,677 | 347,734 | 0.40 |
+| C | 64 | 275,599 · 271,409 · 283,451 | 275,599 | 314,418 · 317,428 · 304,469 | 314,418 | 0.88 |
+
+Read the B, E and F cells of the single pass with the same caution: they
+were not repeated. No operation failed on either server. Loading the million
+rows took 74.1 s on RasterizedDB (13,500 rows/s) and 40.3 s on PostgreSQL
+(24,800 rows/s, its `VACUUM ANALYZE` included).
+
+### TPC-B and TPC-C
+
+pgbench's built-in transaction at scale 10, one 30-second run per cell, and
+go-tpc's TPC-C with 10 warehouses, no think time, one 60-second run.
+
+| | RasterizedDB 1.2.7 | latency | PostgreSQL 18.7 | latency | Failed (both) |
+|---|---|---|---|---|---|
+| TPC-B, 1 client | 564 tps | 1.77 ms | 4,095 tps | 0.24 ms | 0 |
+| TPC-B, 8 clients | 2,814 tps | 2.84 ms | 12,177 tps | 0.66 ms | 0 |
+| TPC-B, 64 clients | 2,070 tps | 30.9 ms | 13,420 tps | 4.77 ms | 0 |
+| TPC-C, 8 threads | 14,759 tpmC | New-Order p50 18.9, p99 88.1 ms | 80,640 tpmC | p50 1.6, p99 29.4 ms | 0 |
+
+go-tpc's consistency checks reported no failure on either server. Loading
+the TPC-C warehouses took 76 s on RasterizedDB and 25 s on PostgreSQL.
+
+1.2.7 makes an autocommit `UPDATE` or `DELETE` by key durable with one log
+sync instead of two. TPC-B and TPC-C send their updates inside `BEGIN …
+COMMIT`, which that change does not cover, and that is where most of this
+gap is.
+
+### TPC-H
+
+Scale factor 1, the same data and query files as below, one client, each
+query twice with the order of the servers alternating, the better time kept,
+each stopped after 120 seconds. Every answer both servers gave is the same,
+numbers to two decimal places (Q11's rows come back in a different order
+where values tie, which the query leaves open). Seconds.
+
+| Query | RasterizedDB 1.2.7 | PostgreSQL 18.7 | | Query | RasterizedDB 1.2.7 | PostgreSQL 18.7 |
+|---|---|---|---|---|---|---|
+| Q1 | 0.56 | 1.14 | | Q12 | 0.32 | 0.35 |
+| Q2 | 0.85 | 0.17 | | Q13 | 0.65 | 0.39 |
+| Q3 | 0.43 | 0.29 | | Q14 | 0.74 | 0.46 |
+| Q4 | 0.94 | 0.12 | | Q15 | 0.17 | 0.27 |
+| Q5 | 0.69 | 0.16 | | Q16 | 0.15 | 0.20 |
+| Q6 | 0.12 | 0.24 | | Q17 | 1.54 | over 120 |
+| Q7 | 1.19 | 0.22 | | Q18 | 0.65 | 1.96 |
+| Q8 | 0.66 | 0.21 | | Q19 | 0.32 | 0.35 |
+| Q9 | 2.44 | 0.81 | | Q20 | 1.48 | over 120 |
+| Q10 | 0.48 | 0.39 | | Q21 | 6.72 | 0.42 |
+| Q11 | 0.21 | 0.09 | | Q22 | 0.66 | 0.12 |
+
+RasterizedDB is ahead on seven (Q1, Q6, Q15, Q16, Q17, Q18, Q20) and level,
+within a tenth, on two (Q12, Q19). PostgreSQL is ahead on the other
+thirteen, by the most on Q21 (16 times), Q4 (8 times) and Q7, Q22 and Q2
+(about 5 times). Loading took 338 s on RasterizedDB and 88 s on PostgreSQL.
+
+The sections below are the earlier runs, kept as they were measured.
+
 ## Summary (2026-12-07)
 
 | Workload | RasterizedDB | PostgreSQL 18 | Ratio |
@@ -325,9 +483,16 @@ SET abalance = abalance + 1 WHERE aid = :aid`:
 - **Two log syncs per UPDATE or DELETE**, where an INSERT has one: the old
   version's pointer is stamped in place, and that stamp is synced before the
   transaction's own commit record. Together the two account for about 37% of
-  the UPDATE's server time here. A design that merges them into one sync is
-  written down; it changes crash ordering across four layers and is waiting
-  on review.
+  the UPDATE's server time here. Since 1.2.7 an autocommit UPDATE or DELETE
+  with no `RETURNING` and no foreign-key work takes one sync (see `mvcc.md`
+  §8). Measured on 14 December 2026 with pgbench (`-M prepared`, scale 10,
+  15 s, four interleaved rounds, the same binary with `RDB_COMMIT_AHEAD=0`
+  and without): an autocommit UPDATE by primary key about 2,400 → 3,200 tps
+  on one client and 9,500 → 13,200 on eight; an INSERT and DELETE pair 1,660
+  → 2,000 and 6,600 → 9,000. Runs spread by about 15%, so read these as "about
+  a third". pgbench's TPC-B runs in a `BEGIN` block and is not affected; the
+  other figures on this page were measured before the change and have not
+  been taken again.
 - The rest is row lookup through the filter tier, version stamping and
   statement handling.
 

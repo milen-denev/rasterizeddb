@@ -174,7 +174,7 @@ pub struct Fetched {
 
 impl Fetched {
     pub fn batches(&self) -> impl Iterator<Item = BatchView<'_>> {
-        Batches::trusted(&self.data).flatten()
+        Batches::walked(&self.data).flatten()
     }
     /// Every record at or after the offset asked for.
     pub fn records(&self) -> impl Iterator<Item = RecordView<'_>> {
@@ -713,8 +713,14 @@ async fn read_loop<R: AsyncRead + Unpin>(mut rd: R, inner: std::sync::Weak<Inner
         }
         buf.drain(..at);
         if let Some(need) = wire::frame_need(&buf) {
+            // The length is the server's claim: one no frame may have ends
+            // the connection, and a real one is reserved a step at a time
+            // as its bytes arrive.
+            if need > wire::MAX_FRAME + 4 {
+                break 'outer;
+            }
             if need > buf.capacity() {
-                buf.reserve(need - buf.len());
+                buf.reserve((need - buf.len()).min(8 << 20));
             }
         }
         if buf.capacity() - buf.len() < 16 * 1024 {
@@ -853,10 +859,10 @@ impl Delivery {
     /// The records delivered, in order.
     pub fn records(&self) -> impl Iterator<Item = RecordView<'_>> {
         let ranges = &self.ranges;
-        Batches::trusted(&self.data)
+        Batches::walked(&self.data)
             .flatten()
             .flat_map(|b| b.records())
-            .filter(move |r| ranges.iter().any(|g| r.offset >= g.offset && r.offset < g.offset + g.count as u64))
+            .filter(move |r| ranges.iter().any(|g| r.offset >= g.offset && r.offset < g.offset.saturating_add(g.count as u64)))
     }
 
     /// Records delivered.
@@ -1155,7 +1161,7 @@ impl Producer {
             match r {
                 Ok(base) => {
                     for (i, w) in waiters.into_iter().enumerate() {
-                        let _ = w.send(Ok(base + i as u64));
+                        let _ = w.send(Ok(base.saturating_add(i as u64)));
                     }
                 }
                 Err(e) => {

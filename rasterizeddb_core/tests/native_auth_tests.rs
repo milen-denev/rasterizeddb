@@ -700,6 +700,11 @@ mod unix_socket {
             let me = current_os_user().expect("the test runs as a named user");
             let path = socket_path("listener");
             let database = database_with_roles(&[&format!("CREATE ROLE \"{me}\" LOGIN")]).await;
+            // A new database's PUBLIC may not create in its schema, so the
+            // role is given that before it makes its table.
+            rasterizeddb_core::core::rql::privileges::start_public_schema_closed(&database, std::slice::from_ref(&me), "alice")
+                .await
+                .expect("CREATE on the schema for the connecting role");
 
             let mut socket = NativeSocket::new(&path);
             socket.method = Some(AuthMethod::Peer);

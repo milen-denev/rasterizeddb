@@ -2830,7 +2830,11 @@ pub(crate) fn privileged_statement(stmt: &str) -> Option<&'static str> {
         // server's.
         // Any of them, `SHOW STORAGE` included, for another database (`…
         // FOR DATABASE <name>`) is the operator's.
+        // Without storage pools there is no such statement to place a
+        // table with, so every `STORAGE` statement stays the server's.
+        #[cfg(feature = "storage_pools")]
         ("STORAGE", _) | ("SHOW", "STORAGE") if crate::core::storage::sql::for_database(trimmed).is_some() => Some("STORAGE"),
+        #[cfg(feature = "storage_pools")]
         ("STORAGE", "PLACE") | ("STORAGE", "MOVE") | ("STORAGE", "SET") | ("STORAGE", "REBALANCE") => Some("STORAGE PLACE"),
         ("STORAGE", _) => Some("STORAGE"),
         ("REPLICATION", _) => Some("REPLICATION"),

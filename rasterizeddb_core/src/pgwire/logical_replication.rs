@@ -569,6 +569,12 @@ where
                     return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the replication consumer closed the connection"));
                 }
                 inbox.extend_from_slice(&chunk[..n]);
+                // A consumer sends status updates of a few dozen bytes. A
+                // frame that never completes (a length under 4, or a huge
+                // one) would otherwise be kept and grown for ever.
+                if inbox.len() > 1 << 20 {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "the replication consumer sent a frame that does not end"));
+                }
             }
             _ = &mut woken => {}
             _ = tokio::time::sleep(quiet) => {

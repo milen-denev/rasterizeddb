@@ -335,7 +335,124 @@ pub struct ClientTls {
     pub cert: Arc<rastcp::tls::ReloadingCert>,
 }
 
+/// Shards held for a planned restart (`shard_hold`): work that would
+/// start on a held shard waits, and work already running is counted so
+/// the operator can wait for it to end before stopping the shard.
+///
+/// A session counts itself busy **before** it looks at the hold, and a
+/// hold is set before the count is read: one of the two always sees the
+/// other, so a count of zero under a hold means nothing of this gateway
+/// runs on the shard and nothing will start.
+pub struct Holds {
+    /// Holds in force: the one load a statement pays when there are none.
+    active: AtomicUsize,
+    held: Mutex<HashMap<u32, Instant>>,
+    version: tokio::sync::watch::Sender<u64>,
+    /// Sessions running a statement or a transaction, by the shard they
+    /// are locked to (`None`: routed by statement, so any shard).
+    busy: Mutex<HashMap<Option<u32>, Arc<AtomicUsize>>>,
+    waiting: AtomicUsize,
+}
+
+impl Default for Holds {
+    fn default() -> Holds {
+        Holds { active: AtomicUsize::new(0), held: Mutex::new(HashMap::new()), version: tokio::sync::watch::Sender::new(0), busy: Mutex::new(HashMap::new()), waiting: AtomicUsize::new(0) }
+    }
+}
+
+impl Holds {
+    /// The longest a hold lasts, whatever is asked: a shard whose restart
+    /// went wrong must not hold its clients for ever.
+    pub const MAX: Duration = Duration::from_secs(120);
+
+    /// The counter of the sessions locked to `key`.
+    pub fn counter(&self, key: Option<u32>) -> Arc<AtomicUsize> {
+        self.busy.lock().unwrap().entry(key).or_default().clone()
+    }
+
+    /// Holds `shard` for `time` from now (a second hold replaces the first).
+    pub fn hold(&self, shard: u32, time: Duration) {
+        let mut held = self.held.lock().unwrap();
+        held.insert(shard, Instant::now() + time.min(Self::MAX));
+        self.active.store(held.len(), Ordering::SeqCst);
+    }
+
+    /// Ends the hold of `shard`; whether there was one.
+    pub fn release(&self, shard: u32) -> bool {
+        let mut held = self.held.lock().unwrap();
+        let was = held.remove(&shard).is_some_and(|until| until > Instant::now());
+        self.active.store(held.len(), Ordering::SeqCst);
+        drop(held);
+        self.version.send_modify(|v| *v += 1);
+        was
+    }
+
+    /// When the hold that stops a session locked to `key` ends, if one is
+    /// in force. Holds past their time are dropped here.
+    pub fn until(&self, key: Option<u32>) -> Option<Instant> {
+        if self.active.load(Ordering::SeqCst) == 0 {
+            return None;
+        }
+        let mut held = self.held.lock().unwrap();
+        let now = Instant::now();
+        held.retain(|_, until| *until > now);
+        self.active.store(held.len(), Ordering::SeqCst);
+        match key {
+            Some(shard) => held.get(&shard).copied(),
+            None => held.values().max().copied(),
+        }
+    }
+
+    /// Waits while a hold stops `key`. Returns at once when none does.
+    pub async fn pass(&self, key: Option<u32>) {
+        let mut counted = false;
+        let mut changes = self.version.subscribe();
+        while let Some(until) = self.until(key) {
+            if !counted {
+                counted = true;
+                self.waiting.fetch_add(1, Ordering::AcqRel);
+            }
+            let _ = tokio::time::timeout(until.saturating_duration_since(Instant::now()), changes.changed()).await;
+        }
+        if counted {
+            self.waiting.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    /// Counts the caller busy on `key`, after any hold that stops it has
+    /// ended: the gate every front end passes work that starts through.
+    /// The count is given back when the guard drops.
+    pub async fn enter(&self, key: Option<u32>) -> Busy {
+        let counter = self.counter(key);
+        loop {
+            counter.fetch_add(1, Ordering::SeqCst);
+            if self.until(key).is_none() {
+                return Busy(counter);
+            }
+            counter.fetch_sub(1, Ordering::SeqCst);
+            self.pass(key).await;
+        }
+    }
+
+    /// `(time left, sessions busy on it, statements waiting)` for `shard`.
+    pub fn status(&self, shard: u32) -> (Option<Duration>, usize, usize) {
+        let left = self.until(Some(shard)).map(|u| u.saturating_duration_since(Instant::now()));
+        let busy = self.busy.lock().unwrap().iter().filter(|(k, _)| k.is_none() || **k == Some(shard)).map(|(_, c)| c.load(Ordering::SeqCst)).sum();
+        (left, busy, self.waiting.load(Ordering::Acquire))
+    }
+}
+
+/// One unit of work counted busy on a shard ([`Holds::enter`]).
+pub struct Busy(Arc<AtomicUsize>);
+
+impl Drop for Busy {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 pub struct Shared {
+    pub holds: Holds,
     pub cfg: Config,
     pub map: MapHolder,
     pub templates: SharedTemplates,
@@ -386,5 +503,51 @@ mod tests {
         assert!(super::write_atomic(dir.join("missing/x").to_str().unwrap(), b"y").is_err());
         assert_eq!(std::fs::read(&path).unwrap(), b"epoch 2\n");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_hold_stops_its_shard_until_released_or_over() {
+        let h = Holds::default();
+        assert!(h.until(Some(1)).is_none() && h.until(None).is_none());
+        h.hold(1, Duration::from_secs(30));
+        // Its own sessions and those routed by statement wait; another
+        // shard's do not.
+        assert!(h.until(Some(1)).is_some() && h.until(None).is_some() && h.until(Some(2)).is_none());
+        let busy = h.counter(Some(1));
+        busy.fetch_add(1, Ordering::SeqCst);
+        // Work that starts on another shard is counted at once, and given
+        // back when it ends.
+        let other = tokio::time::timeout(Duration::from_secs(1), h.enter(Some(7))).await.expect("not held");
+        assert_eq!(h.status(7).1, 1);
+        drop(other);
+        assert_eq!(h.status(7).1, 0);
+        h.counter(Some(2)).fetch_add(5, Ordering::SeqCst);
+        h.counter(None).fetch_add(2, Ordering::SeqCst);
+        let (left, n, waiting) = h.status(1);
+        assert!(left.is_some_and(|d| d > Duration::from_secs(28)));
+        assert_eq!((n, waiting), (3, 0));
+        // A waiter is let through by the release, not before.
+        let h = Arc::new(h);
+        let h2 = h.clone();
+        let waiter = tokio::spawn(async move { h2.pass(Some(1)).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiter.is_finished());
+        assert_eq!(h.status(1).2, 1);
+        assert!(h.release(1));
+        tokio::time::timeout(Duration::from_secs(2), waiter).await.expect("released").unwrap();
+        assert_eq!(h.status(1), (None, 3, 0));
+        assert!(!h.release(1));
+        // A hold ends by itself, and is never longer than MAX.
+        h.hold(1, Duration::from_millis(40));
+        let started = Instant::now();
+        h.pass(Some(1)).await;
+        assert!(started.elapsed() >= Duration::from_millis(35) && h.until(Some(1)).is_none());
+        h.hold(1, Duration::from_secs(100_000));
+        assert!(h.status(1).0.unwrap() <= Holds::MAX);
     }
 }

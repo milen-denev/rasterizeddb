@@ -55,8 +55,11 @@ fn relation_name(text: &str) -> Option<String> {
 fn joined_literals(expr: &str) -> Option<String> {
     let mut rest = expr.trim();
     for cast in ["::text", "::name", "::varchar"] {
-        if rest.len() > cast.len() && rest[rest.len() - cast.len()..].eq_ignore_ascii_case(cast) {
-            rest = rest[..rest.len() - cast.len()].trim_end();
+        // Bytes, not a slice of the text: the cut may fall inside a
+        // character of more than one byte, which a text slice panics on.
+        let cut = rest.len().saturating_sub(cast.len());
+        if rest.len() > cast.len() && rest.as_bytes()[cut..].eq_ignore_ascii_case(cast.as_bytes()) {
+            rest = rest[..cut].trim_end();
         }
     }
     if rest.starts_with('(') && matching_close(rest, 0) == Some(rest.len() - 1) {
@@ -75,7 +78,7 @@ fn joined_literals(expr: &str) -> Option<String> {
         out.push_str(&rest[1..end - 1].replace("''", "'"));
         rest = rest[end..].trim_start();
         for cast in ["::text", "::name", "::varchar"] {
-            if rest.len() >= cast.len() && rest[..cast.len()].eq_ignore_ascii_case(cast) && !rest.as_bytes().get(cast.len()).is_some_and(|b| is_identifier_byte(*b)) {
+            if rest.len() >= cast.len() && rest.as_bytes()[..cast.len()].eq_ignore_ascii_case(cast.as_bytes()) && !rest.as_bytes().get(cast.len()).is_some_and(|b| is_identifier_byte(*b)) {
                 rest = rest[cast.len()..].trim_start();
             }
         }
@@ -1175,6 +1178,31 @@ mod tests {
         );
         assert_eq!(r("SELECT CAST('items' AS regclass)").as_deref(), Some("SELECT 'items' AS regclass"));
         assert_eq!(r("SELECT 'int4'::regtype, 'integer'::regtype::oid").as_deref(), Some("SELECT 'integer' AS regtype, 23 AS oid"));
+    }
+
+    #[test]
+    fn to_regclass_beside_a_wide_character_does_not_panic() {
+        // The argument is not a literal, so the call is left as written.
+        for sql in ["SELECT to_regclass(😀't')", "SELECT to_regclass('t'😀)", "SELECT to_regclass(Δ't')", "SELECT to_regclass('t'Δ::text)", "SELECT to_regclass('t' || 😀)", "SELECT to_regclass('t'::te😀)"] {
+            let _ = rewrite(sql, &|n| n == "t", &|_| false);
+        }
+        // A 2-, 3- and 4-byte character at every position of statements
+        // that wake each branch of the pass.
+        for base in [
+            "SELECT ARRAY(SELECT a FROM t), 't'::regclass, to_regclass('t')",
+            "SELECT to_regclass(('public.' || 'it' || 'ems')::text), 'items'::regclass::oid, CAST('int4' AS regtype)::text",
+            "SELECT pg_typeof(x) = 'date'::regtype, 'public.items'::regclass::name FROM items WHERE c = 'a'::regclass",
+        ] {
+            for at in (0..=base.len()).filter(|&i| base.is_char_boundary(i)) {
+                for ch in ["Δ", "€", "😀"] {
+                    // An error is an answer (an unknown type, say); only a
+                    // panic fails this.
+                    let _ = rewrite(&format!("{}{}{}", &base[..at], ch, &base[at..]), &|n| n == "items", &|_| false);
+                }
+            }
+        }
+        assert_eq!(super::joined_literals("😀't'"), None);
+        assert_eq!(super::joined_literals("'t'😀"), None);
     }
 
     #[test]

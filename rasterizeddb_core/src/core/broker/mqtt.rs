@@ -333,6 +333,10 @@ impl<'a> In<'a> {
 }
 
 fn put_str(out: &mut Vec<u8>, s: &[u8]) {
+    // The length field is 16 bits: a longer string (a key put on the session's
+    // queue through another protocol) is cut to it, so that the bytes written
+    // are the bytes announced.
+    let s = &s[..s.len().min(u16::MAX as usize)];
     out.extend_from_slice(&(s.len() as u16).to_be_bytes());
     out.extend_from_slice(s);
 }
@@ -1055,7 +1059,9 @@ impl Conn {
                     // (1), never (2).
                     if retain_handling == 0 || retain_handling == 1 && fresh {
                         for (t, msg) in self.t.retained.lock().iter() {
-                            if filter_matches(&filter, t) {
+                            // Once per packet: a filter repeated in one
+                            // SUBSCRIBE must not multiply the retained set.
+                            if filter_matches(&filter, t) && !retained_out.iter().any(|(x, _, _)| x == t) {
                                 retained_out.push((t.clone(), msg.clone(), qos));
                             }
                         }
@@ -1229,7 +1235,13 @@ impl Conn {
                     credit += 1;
                     continue;
                 }
-                let id = self.packet_id();
+                // Every packet id in flight: the session queue and each shared
+                // group take the client's Receive Maximum apiece and share
+                // the one 16-bit id space. Hand the record back for later.
+                let Some(id) = self.packet_id() else {
+                    let _ = sub.nack(&[range], 1_000);
+                    continue;
+                };
                 // A record delivered before (unacked at a disconnect, or past
                 // its ack timeout) carries DUP.
                 let dup = counts.iter().any(|c| c.offset == rec.offset && c.deliveries > 1);
@@ -1246,12 +1258,16 @@ impl Conn {
         false
     }
 
-    fn packet_id(&mut self) -> u16 {
+    /// A packet id not in flight; `None` when all 65,535 are.
+    fn packet_id(&mut self) -> Option<u16> {
+        if self.outgoing.len() >= u16::MAX as usize {
+            return None;
+        }
         loop {
             let id = self.next_packet;
             self.next_packet = self.next_packet.wrapping_add(1).max(1);
             if !self.outgoing.contains_key(&id) {
-                return id;
+                return Some(id);
             }
         }
     }

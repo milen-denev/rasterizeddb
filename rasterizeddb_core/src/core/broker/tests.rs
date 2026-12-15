@@ -740,3 +740,56 @@ async fn redeliveries_carry_their_delivery_count_when_asked() {
     }
     assert_eq!(seen, [1, 2, 3], "first unlisted, then 2 and 3 (the last before dead-lettering)");
 }
+
+/// A PRODUCE body is one batch. What follows it was stored unchecked: bytes
+/// that failed every read of them, or a batch the server never stamped.
+#[test]
+fn bytes_after_a_produced_batch_are_refused() {
+    let b = Broker::open(None, "t").unwrap();
+    let t = b.create_topic("tail", config(1, Durability::Memory), false).unwrap();
+    let mut body = batch(&["a"]);
+    body.extend_from_slice(&[0u8; 64]);
+    assert_eq!(b.produce(&t, 0, &mut body, true).unwrap_err().code, Code::BadBatch);
+    // Two whole batches in one body: the second would go in unstamped.
+    let mut two = batch(&["a"]);
+    two.extend_from_slice(&batch(&["b"]));
+    assert_eq!(b.produce(&t, 0, &mut two, true).unwrap_err().code, Code::BadBatch);
+    assert_eq!(b.publish("", "tail", &mut two, true).unwrap_err().code, Code::BadBatch);
+    let mut one = batch(&["a"]);
+    b.produce(&t, 0, &mut one, true).unwrap();
+    assert_eq!(values(&t.partition(0).unwrap(), 0).len(), 1);
+    b.shutdown();
+}
+
+/// A publish through an exchange is held to the limit of the topic it lands on.
+#[test]
+fn a_publish_is_held_to_the_destinations_batch_limit() {
+    let b = Broker::open(None, "t").unwrap();
+    let mut c = config(1, Durability::Memory);
+    c.max_batch_bytes = 4096;
+    b.create_topic("small", c, false).unwrap();
+    let big = "x".repeat(8192);
+    let mut body = batch(&[&big]);
+    assert_eq!(b.publish("", "small", &mut body, true).unwrap_err().code, Code::BadBatch);
+    let mut ok = batch(&["x"]);
+    assert_eq!(b.publish("", "small", &mut ok, true).unwrap().len(), 1);
+    b.shutdown();
+}
+
+/// A range's count is the consumer's to choose: it is cut to what was handed out.
+#[test]
+fn a_renew_or_nack_of_a_huge_range_returns() {
+    let b = Broker::open(None, "t").unwrap();
+    let t = b.declare_queue("wide", QueueConfig { durability: Durability::Memory, ..QueueConfig::default() }, false).unwrap();
+    let (_, sub) = b.queue("wide").unwrap();
+    let mut body = batch(&["a", "b", "c"]);
+    b.produce(&t, 0, &mut body, true).unwrap();
+    let all = [Range { partition: 0, offset: 0, count: u32::MAX }; 64];
+    let started = std::time::Instant::now();
+    sub.renew(&all, 0);
+    sub.nack(&all, 0).unwrap();
+    sub.ack(&all).unwrap();
+    sub.ack(&[Range { partition: 0, offset: u64::MAX - 1, count: u32::MAX }]).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(5));
+    b.shutdown();
+}

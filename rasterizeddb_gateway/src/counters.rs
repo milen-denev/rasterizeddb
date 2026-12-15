@@ -28,6 +28,12 @@ pub struct Counters {
     pub retries: u64,
     pub lost_08007: u64,
     pub down_08006: u64,
+    /// Calls that found their shard down and waited for it
+    /// (`shard_down_wait_secs`), those whose wait is over, and the time
+    /// they waited.
+    pub shard_waits: u64,
+    pub shard_waits_ended: u64,
+    pub shard_wait_micros: u64,
     pub refused_no_key: u64,
     pub refused_cross_shard: u64,
     pub refusals_other: u64,
@@ -61,7 +67,7 @@ impl Counters {
         }
         sum!(
             statements, routed, fan_outs, broadcasts, broadcasts_too_large, role_statements, template_hits, template_misses, template_refuted, classify_errors, retries,
-            lost_08007, down_08006, refused_no_key, refused_cross_shard, refusals_other, bytes_in, bytes_out,
+            lost_08007, down_08006, shard_waits, shard_waits_ended, shard_wait_micros, refused_no_key, refused_cross_shard, refusals_other, bytes_in, bytes_out,
             sessions_opened, sessions_closed, virtual_sessions, virtual_sessions_reused, auth_failures, panics, map_refreshes, compressed_out,
             compressed_in, compression_saved_bytes
         );
@@ -104,6 +110,9 @@ impl Counters {
             ("retries", self.retries.to_string()),
             ("lost_08007", self.lost_08007.to_string()),
             ("shard_down_08006", self.down_08006.to_string()),
+            ("shard_down_waits", self.shard_waits.to_string()),
+            ("shard_down_waiting", self.shard_waits.saturating_sub(self.shard_waits_ended).to_string()),
+            ("shard_down_wait_ms", (self.shard_wait_micros / 1000).to_string()),
             ("refused_no_route_key", self.refused_no_key.to_string()),
             ("refused_cross_shard", self.refused_cross_shard.to_string()),
             ("refusals_other", self.refusals_other.to_string()),

@@ -1,0 +1,272 @@
+//! A shard restarted under a gateway's clients is a pause, not an error
+//! (`shard_down_wait_secs`, `shard_hold`, the engine's rshard stop drain).
+//!
+//! Needs the engine's binary: `RDB_CORE_BIN`, or `rasterizeddb_core` beside
+//! this test's gateway binary (`cargo build -p rasterizeddb_core --bin
+//! rasterizeddb_core`). Without one the tests say so and pass.
+
+#![cfg(unix)]
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, Issuer, KeyPair};
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+}
+
+fn core_bin() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("RDB_CORE_BIN") {
+        return Some(PathBuf::from(p));
+    }
+    let beside = Path::new(env!("CARGO_BIN_EXE_rasterizeddb_gateway")).with_file_name("rasterizeddb_core");
+    beside.exists().then_some(beside)
+}
+
+fn wait_port(port: u16, what: &str) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    while TcpStream::connect_timeout(&format!("127.0.0.1:{port}").parse().unwrap(), Duration::from_millis(200)).is_err() {
+        assert!(Instant::now() < deadline, "{what} did not listen on {port}");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+}
+
+fn http(addr: SocketAddr, method: &str, path: &str, token: &str, body: &str) -> String {
+    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).expect("api");
+    s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    write!(s, "{method} {path} HTTP/1.0\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len()).unwrap();
+    let mut out = String::new();
+    let _ = s.read_to_string(&mut out);
+    out
+}
+
+struct Cluster {
+    dir: PathBuf,
+    core: PathBuf,
+    shard: Option<Child>,
+    gateway: Child,
+    shard_port: u16,
+    pg_port: u16,
+    listen: u16,
+    api: SocketAddr,
+    token: String,
+}
+
+impl Cluster {
+    fn start(name: &str, core: PathBuf) -> Cluster {
+        let dir = std::env::temp_dir().join(format!("rdb-gw-restart-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        // A CA, and a certificate of it for each side of the link.
+        let ca_key = KeyPair::generate().unwrap();
+        let mut ca = CertificateParams::new(Vec::<String>::new()).unwrap();
+        ca.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+        ca.distinguished_name.push(DnType::CommonName, "restart-test-ca");
+        std::fs::write(dir.join("ca.pem"), ca.self_signed(&ca_key).unwrap().pem()).unwrap();
+        let issuer = Issuer::new(ca, ca_key);
+        for who in ["shard", "gw"] {
+            let key = KeyPair::generate().unwrap();
+            let mut p = CertificateParams::new(vec!["127.0.0.1".to_string(), "localhost".to_string()]).unwrap();
+            p.distinguished_name.push(DnType::CommonName, who);
+            std::fs::write(dir.join(format!("{who}.pem")), p.signed_by(&key, &issuer).unwrap().pem()).unwrap();
+            std::fs::write(dir.join(format!("{who}.key")), key.serialize_pem()).unwrap();
+        }
+        let (shard_port, pg_port, listen, api_port) = (free_port(), free_port(), free_port(), free_port());
+        std::fs::write(
+            dir.join("cluster.map"),
+            format!("rasterizeddb shard map\nformat 1\ncluster {:032x}\nepoch 1\nroute_v 1\nshard 0 127.0.0.1:{shard_port}\nrange 0x0 0\n", 7),
+        )
+        .unwrap();
+        let token = "restart-test-token".to_string();
+        std::fs::write(dir.join("api.token"), &token).unwrap();
+        let mut c = Cluster {
+            gateway: Command::new("true").spawn().unwrap(),
+            dir,
+            core,
+            shard: None,
+            shard_port,
+            pg_port,
+            listen,
+            api: format!("127.0.0.1:{api_port}").parse().unwrap(),
+            token,
+        };
+        c.start_shard();
+        let d = &c.dir;
+        let p = |f: &str| d.join(f).to_str().unwrap().to_string();
+        c.gateway = Command::new(env!("CARGO_BIN_EXE_rasterizeddb_gateway"))
+            .args(["--map", &p("cluster.map"), "--listen", &format!("127.0.0.1:{listen}"), "--workers", "2", "--fixed-shard", "0"])
+            .args(["--shard-cert", &p("gw.pem"), "--shard-key", &p("gw.key")])
+            .args(["--shard-down-wait-secs", "60", "--shard-hold", "on"])
+            .args(["--api-listen", &c.api.to_string(), "--api-token-file", &p("api.token"), "--config-dir", &p("store")])
+            .env_remove("NOTIFY_SOCKET")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("gateway");
+        wait_port(listen, "the gateway");
+        wait_port(api_port, "the gateway's API");
+        c
+    }
+
+    fn start_shard(&mut self) {
+        let p = |f: &str| self.dir.join(f).to_str().unwrap().to_string();
+        let child = Command::new(&self.core)
+            .args(["--location", &p("data"), "--protocol", "pgwire", "--pg-addr", "127.0.0.1", "--pg-port", &self.pg_port.to_string(), "--pg-default-db", "postgres"])
+            .args(["--role", "shard", "--cluster-map", &p("cluster.map"), "--shard-id", "0", "--cluster-id", "7"])
+            .args(["--shard-listen", &format!("127.0.0.1:{}", self.shard_port), "--shard-cert", &p("shard.pem"), "--shard-key", &p("shard.key"), "--gateway-ca", &p("ca.pem")])
+            .args(["--log-level", "warn"])
+            .env("RASTERIZEDDB_PG_PASSWORD", "pw123456")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("the engine");
+        self.shard = Some(child);
+        wait_port(self.shard_port, "the shard");
+    }
+
+    /// SIGTERM, wait for the exit, start again.
+    fn restart_shard(&mut self) {
+        let mut child = self.shard.take().unwrap();
+        assert!(Command::new("kill").args(["-TERM", &child.id().to_string()]).status().unwrap().success());
+        child.wait().unwrap();
+        self.start_shard();
+    }
+
+    async fn client(&self) -> tokio_postgres::Client {
+        let url = format!("host=127.0.0.1 port={} user=rasterized password=pw123456 dbname=postgres", self.listen);
+        let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await.expect("login through the gateway");
+        tokio::spawn(conn);
+        client
+    }
+
+    fn hold(&self, method: &str, body: &str) -> String {
+        http(self.api, method, "/v1/shards/0/hold", &self.token, body)
+    }
+}
+
+impl Drop for Cluster {
+    fn drop(&mut self) {
+        let _ = self.gateway.kill();
+        let _ = self.gateway.wait();
+        if let Some(mut s) = self.shard.take() {
+            let _ = s.kill();
+            let _ = s.wait();
+        }
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Writers that insert until told to stop; returns (rows acknowledged, errors).
+fn writers(c: &Cluster, n: usize, stop: Arc<AtomicBool>, done: Arc<AtomicUsize>, errors: Arc<std::sync::Mutex<Vec<String>>>) -> Vec<tokio::task::JoinHandle<()>> {
+    let mut tasks = Vec::new();
+    for w in 0..n {
+        let (stop, done, errors) = (stop.clone(), done.clone(), errors.clone());
+        let url = format!("host=127.0.0.1 port={} user=rasterized password=pw123456 dbname=postgres", c.listen);
+        tasks.push(tokio::spawn(async move {
+            let (client, conn) = tokio_postgres::connect(&url, tokio_postgres::NoTls).await.expect("login");
+            tokio::spawn(conn);
+            let mut i = 0u64;
+            while !stop.load(Ordering::Acquire) {
+                i += 1;
+                match client.simple_query(&format!("INSERT INTO restart_t (id, who) VALUES ({}, {w})", (w as u64 + 1) * 1_000_000 + i)).await {
+                    Ok(_) => {
+                        done.fetch_add(1, Ordering::AcqRel);
+                    }
+                    Err(e) => errors.lock().unwrap().push(format!("writer {w}, row {i}: {e:?}")),
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }));
+    }
+    tasks
+}
+
+async fn count(client: &tokio_postgres::Client) -> usize {
+    let rows = client.simple_query("SELECT count(*) FROM restart_t").await.unwrap();
+    rows.iter()
+        .find_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(r) => r.get(0).map(|v| v.parse().unwrap()),
+            _ => None,
+        })
+        .unwrap()
+}
+
+/// Nobody told the gateway: statements that find the shard stopping or
+/// gone wait for it, those running when it stopped were answered.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unannounced_restart_fails_no_statement() {
+    let Some(core) = core_bin() else {
+        eprintln!("skipped: no rasterizeddb_core binary (set RDB_CORE_BIN)");
+        return;
+    };
+    let mut c = Cluster::start("plain", core);
+    let admin = c.client().await;
+    admin.simple_query("CREATE TABLE restart_t (id BIGINT PRIMARY KEY, who INT)").await.unwrap();
+    let (stop, done, errors) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)), Arc::new(std::sync::Mutex::new(Vec::new())));
+    let tasks = writers(&c, 4, stop.clone(), done.clone(), errors.clone());
+    for _ in 0..2 {
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        tokio::task::block_in_place(|| c.restart_shard());
+    }
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    stop.store(true, Ordering::Release);
+    for t in tasks {
+        t.await.unwrap();
+    }
+    let errors = errors.lock().unwrap().clone();
+    assert!(errors.is_empty(), "{} statements failed: {:?}", errors.len(), &errors[..errors.len().min(3)]);
+    let acked = done.load(Ordering::Acquire);
+    assert!(acked > 50, "the writers wrote: {acked}");
+    assert_eq!(count(&admin).await, acked, "every acknowledged row, and none besides");
+}
+
+/// Announced: under a hold new work waits, a transaction that was open
+/// finishes, and the shard is restarted when nothing runs on it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_held_restart_breaks_no_transaction() {
+    let Some(core) = core_bin() else {
+        eprintln!("skipped: no rasterizeddb_core binary (set RDB_CORE_BIN)");
+        return;
+    };
+    let mut c = Cluster::start("held", core);
+    let admin = c.client().await;
+    admin.simple_query("CREATE TABLE restart_t (id BIGINT PRIMARY KEY, who INT)").await.unwrap();
+    let (stop, done, errors) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicUsize::new(0)), Arc::new(std::sync::Mutex::new(Vec::new())));
+    let tasks = writers(&c, 3, stop.clone(), done.clone(), errors.clone());
+    // A transaction open across the start of the hold.
+    let tx = c.client().await;
+    tx.simple_query("BEGIN").await.unwrap();
+    tx.simple_query("INSERT INTO restart_t (id, who) VALUES (1, 99)").await.unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let held = c.hold("PUT", r#"{"secs": 60}"#);
+    assert!(held.contains("\"held\":true"), "{held}");
+    // It is what the hold waits for; the writers are waiting by now.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let status = c.hold("GET", "");
+    assert!(status.contains("\"busy\":1"), "the open transaction is the one busy session: {status}");
+    assert!(status.contains("\"waiting\":3"), "the writers wait: {status}");
+    tx.simple_query("INSERT INTO restart_t (id, who) VALUES (2, 99)").await.expect("a statement inside the transaction is not held");
+    tx.simple_query("COMMIT").await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !c.hold("GET", "").contains("\"busy\":0") {
+        assert!(Instant::now() < deadline, "busy did not reach 0: {}", c.hold("GET", ""));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    tokio::task::block_in_place(|| c.restart_shard());
+    let released = c.hold("DELETE", "");
+    assert!(released.contains("\"held\":false"), "{released}");
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    stop.store(true, Ordering::Release);
+    for t in tasks {
+        t.await.unwrap();
+    }
+    let errors = errors.lock().unwrap().clone();
+    assert!(errors.is_empty(), "{} statements failed: {:?}", errors.len(), &errors[..errors.len().min(3)]);
+    assert_eq!(count(&admin).await, done.load(Ordering::Acquire) + 2, "the writers' rows and the transaction's two");
+}

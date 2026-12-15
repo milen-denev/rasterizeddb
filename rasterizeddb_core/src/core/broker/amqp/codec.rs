@@ -263,7 +263,10 @@ impl<'a> Table<'a> {
             if b.is_empty() {
                 return None;
             }
-            Some((|| {
+            // An entry that does not parse ends the table: the position
+            // cannot move past it, and the same error for ever is a hang.
+            let at = b;
+            let r = (|| {
                 let n = *b.first().ok_or(Malformed("table"))? as usize;
                 let key = std::str::from_utf8(b.get(1..1 + n).ok_or(Malformed("table key"))?)
                     .map_err(|_| Malformed("table key is not UTF-8"))?;
@@ -271,7 +274,11 @@ impl<'a> Table<'a> {
                 let v = value(&mut rest)?;
                 b = rest;
                 Ok((key, v))
-            })())
+            })();
+            if r.is_err() && std::ptr::eq(at, b) {
+                b = &[];
+            }
+            Some(r)
         })
     }
 

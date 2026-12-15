@@ -281,7 +281,7 @@ pub fn open(dir: &Path, base: u64, scan_tail: bool) -> io::Result<Opened> {
                 base_sequence: v.base_sequence(),
             });
         }
-        seg.note_append(v.base_offset(), v.count(), need as u64, v.base_time(), v.max_time());
+        seg.note_append(v.base_offset(), v.count(), need as u64, v.base_time(), v.max_time().min(super::now_us()));
         expected = Some(v.next_offset());
         pos += need as u64;
     }

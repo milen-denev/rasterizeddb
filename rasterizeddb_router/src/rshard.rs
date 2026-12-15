@@ -157,6 +157,9 @@ pub const SESSION_GONE: [u8; 5] = *b"08003";
 /// SQLSTATE: a request on a connection that has not said Hello (rastcp
 /// reconnected under it), refused before effect: Hello, then resend.
 pub const HELLO_FIRST: [u8; 5] = *b"08P02";
+/// SQLSTATE: the shard is stopping and takes no new request, refused
+/// before effect: the request is safe to send again once the shard is back.
+pub const STOPPING: [u8; 5] = *b"57P01";
 /// SQLSTATE: a protocol violation.
 pub const PROTOCOL: [u8; 5] = *b"08P01";
 
