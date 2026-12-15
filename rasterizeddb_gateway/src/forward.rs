@@ -47,6 +47,24 @@
 //! (`shard_trust = ca:`): without either it is refused when set and not
 //! opened at start, never opened as `passthrough` instead.
 //!
+//! # A shard's restart
+//!
+//! A forwarded connection is tied to one TCP connection to the shard, so a
+//! shard that stops ends the connections open through it, as it ends
+//! direct ones; their clients connect again. What the gateway does is keep
+//! those new connections from being refused while the shard restarts:
+//!
+//! - While the shard is held (`shard_hold`, `PUT /v1/shards/{id}/hold`),
+//!   a new connection waits for the hold to end before the shard is dialled.
+//! - With `shard_down_wait_secs` set, a dial the shard refuses (it is
+//!   restarting) is tried again until that long has passed.
+//!
+//! In both cases the client's connection is accepted (and in `terminate`
+//! mode its TLS is done) and then waits, with nothing sent to it, as a
+//! statement waits. Open forwarded connections are not counted in the
+//! hold's `busy`: they are long-lived (a consumer, a pub/sub subscriber),
+//! and counting them would keep a hold from ever reaching zero.
+//!
 //! # The firewall
 //!
 //! A forward's `label` names the deployment's database: with the
@@ -129,6 +147,65 @@ fn host_port(target: &str) -> Result<(&str, u16), String> {
     let (host, tport) = target.rsplit_once(':').ok_or("the target is host:port")?;
     let tport: u16 = tport.parse().map_err(|_| "the target's port is a number")?;
     Ok((host.trim_start_matches('[').trim_end_matches(']'), tport))
+}
+
+/// The id of the shard of the map whose host is `target`'s.
+fn shard_of(shared: &Shared, target: &str) -> Option<u32> {
+    let (host, _) = host_port(target).ok()?;
+    let map = shared.map.get();
+    map.shards()
+        .iter()
+        .find(|s| {
+            let a = s.addr.to_string();
+            a.rsplit_once(':').map(|(h, _)| h).unwrap_or(&a).trim_start_matches('[').trim_end_matches(']') == host
+        })
+        .map(|s| s.id)
+}
+
+/// Whether a dial that failed with `e` met a shard that is down or
+/// restarting (worth trying again), not a wrong address.
+fn down(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind::*;
+    matches!(e.kind(), ConnectionRefused | ConnectionReset | ConnectionAborted | TimedOut | HostUnreachable | NetworkUnreachable)
+}
+
+/// The TCP connection to the shard behind `target`: after any hold on that
+/// shard has ended, and, with `shard_down_wait_secs`, tried again while the
+/// shard refuses it (module docs, "A shard's restart").
+async fn dial(shared: &Shared, port: u16, from: std::net::SocketAddr, target: &str) -> std::io::Result<tokio::net::TcpStream> {
+    let started = std::time::Instant::now();
+    let shard = shard_of(shared, target);
+    if shared.cfg.shard_hold
+        && let Some(id) = shard
+    {
+        shared.holds.pass(Some(id)).await;
+    }
+    let wait = shared.cfg.shard_down_wait;
+    let deadline = std::time::Instant::now() + wait;
+    let mut tried = false;
+    loop {
+        match tokio::net::TcpStream::connect(target).await {
+            Ok(s) => {
+                if tried || started.elapsed() >= Duration::from_millis(100) {
+                    log::info!("forward {port} from {from}: {target} reached after a wait of {} ms", started.elapsed().as_millis());
+                }
+                return Ok(s);
+            }
+            Err(e) if down(&e) && !wait.is_zero() && std::time::Instant::now() < deadline && !shared.draining.load(std::sync::atomic::Ordering::Acquire) => {
+                tried = true;
+                tokio::time::sleep(Duration::from_millis(250).min(deadline.saturating_duration_since(std::time::Instant::now()))).await;
+                // A hold set meanwhile (the portal holds, then restarts).
+                if shared.cfg.shard_hold
+                    && let Some(id) = shard
+                {
+                    shared.holds.pass(Some(id)).await;
+                }
+            }
+            Err(e) => {
+                return Err(if tried { std::io::Error::new(e.kind(), format!("{e} (waited {} ms)", started.elapsed().as_millis())) } else { e });
+            }
+        }
+    }
 }
 
 /// Why `target` (`[ipv6]:port` or `host:port`) may not be forwarded to in
@@ -248,7 +325,7 @@ fn runtime() -> tokio::runtime::Handle {
 /// Opens (or re-targets, or re-labels, or changes the mode of) the forward
 /// on `port`. A `terminate` forward that cannot be one here
 /// ([`can_terminate`]) is an error, and nothing is opened.
-pub async fn start(shared: &Shared, port: u16, target: String, label: String, tls: TlsMode) -> Result<(), String> {
+pub async fn start(shared: &Arc<Shared>, port: u16, target: String, label: String, tls: TlsMode) -> Result<(), String> {
     // Asked again for the same target and mode (a portal retrying, a
     // restart's replay): it is open, and stays so; a new label applies from
     // the next connection (and to the open ones at the next rule change).
@@ -283,6 +360,7 @@ pub async fn start(shared: &Shared, port: u16, target: String, label: String, tl
         }
     };
     let t2 = target.clone();
+    let shared = shared.clone();
     // The label given here until the forward is in the table (a connection
     // may be accepted before it is), then the table's.
     #[cfg(feature = "firewall")]
@@ -311,11 +389,12 @@ pub async fn start(shared: &Shared, port: u16, target: String, label: String, tl
             };
             let t = t2.clone();
             let term = term.clone();
+            let shared = shared.clone();
             tokio::spawn(async move {
                 let relay = async {
                     match &term {
-                        None => passthrough(port, from, client, &t).await,
-                        Some(term) => terminated(port, from, client, &t, term).await,
+                        None => passthrough(&shared, port, from, client, &t).await,
+                        Some(term) => terminated(&shared, port, from, client, &t, term).await,
                     }
                 };
                 // From accept on, handshakes included: a rule change that
@@ -337,8 +416,8 @@ pub async fn start(shared: &Shared, port: u16, target: String, label: String, tl
 }
 
 /// One `passthrough` connection: the client's bytes to the shard and back.
-async fn passthrough(port: u16, from: std::net::SocketAddr, mut client: tokio::net::TcpStream, target: &str) {
-    match tokio::net::TcpStream::connect(target).await {
+async fn passthrough(shared: &Shared, port: u16, from: std::net::SocketAddr, mut client: tokio::net::TcpStream, target: &str) {
+    match dial(shared, port, from, target).await {
         Ok(mut shard) => {
             let _ = client.set_nodelay(true);
             let _ = shard.set_nodelay(true);
@@ -349,7 +428,7 @@ async fn passthrough(port: u16, from: std::net::SocketAddr, mut client: tokio::n
 }
 
 #[cfg(not(feature = "tls"))]
-async fn terminated(_port: u16, _from: std::net::SocketAddr, _client: tokio::net::TcpStream, _target: &str, term: &Terminator) {
+async fn terminated(_shared: &Shared, _port: u16, _from: std::net::SocketAddr, _client: tokio::net::TcpStream, _target: &str, term: &Terminator) {
     match *term {}
 }
 
@@ -357,7 +436,7 @@ async fn terminated(_port: u16, _from: std::net::SocketAddr, _client: tokio::net
 /// (verified), then plaintext between the two. Anything short of both
 /// sessions ends it with nothing relayed.
 #[cfg(feature = "tls")]
-async fn terminated(port: u16, from: std::net::SocketAddr, client: tokio::net::TcpStream, target: &str, term: &Terminator) {
+async fn terminated(shared: &Shared, port: u16, from: std::net::SocketAddr, client: tokio::net::TcpStream, target: &str, term: &Terminator) {
     use tokio::io::AsyncWriteExt;
     let _ = client.set_nodelay(true);
     // The client's side first: a scanner that speaks no TLS costs the
@@ -367,12 +446,15 @@ async fn terminated(port: u16, from: std::net::SocketAddr, client: tokio::net::T
         Ok(Err(e)) => return log::debug!("forward {port} from {from}: the client's TLS handshake: {e}"),
         Err(_) => return log::debug!("forward {port} from {from}: the client's TLS handshake took over {} s", HANDSHAKE_TIMEOUT.as_secs()),
     };
-    let dial = async {
-        let shard = tokio::net::TcpStream::connect(target).await.map_err(|e| e.to_string())?;
+    // The wait for a held or restarting shard comes before the handshake's
+    // time limit: only the handshake itself is held to it.
+    let shard = dial(shared, port, from, target).await.map_err(|e| e.to_string());
+    let handshake = async {
+        let shard = shard?;
         let _ = shard.set_nodelay(true);
         term.connector.connect(term.name.clone(), shard).await.map_err(|e| format!("its TLS handshake: {e}"))
     };
-    let mut shard = match tokio::time::timeout(HANDSHAKE_TIMEOUT, dial).await {
+    let mut shard = match tokio::time::timeout(HANDSHAKE_TIMEOUT, handshake).await {
         Ok(Ok(s)) => s,
         refused => {
             let why = match refused {
@@ -510,7 +592,7 @@ mod tests {
             }
         });
         let port = 30_000 + (std::process::id() % 9_000) as u16;
-        super::start(&crate::probe_shared(crate::config::Config::default()), port, target, "fw_fwd".into(), super::TlsMode::Passthrough).await.expect("the forward opens");
+        super::start(&std::sync::Arc::new(crate::probe_shared(crate::config::Config::default())), port, target, "fw_fwd".into(), super::TlsMode::Passthrough).await.expect("the forward opens");
         // Over the dual-stack listener a 127.0.0.1 client is ::ffff:127.0.0.1,
         // matched as IPv4.
         let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
@@ -926,9 +1008,114 @@ mod terminate_tests {
             cfg.shard_trust = trust;
             let mut shared = crate::probe_shared(cfg);
             shared.tls = crate::client_tls(&shared.cfg).unwrap();
-            let e = start(&shared, port, target.clone(), String::new(), TlsMode::Terminate).await.unwrap_err();
+            let e = start(&std::sync::Arc::new(shared), port, target.clone(), String::new(), TlsMode::Terminate).await.unwrap_err();
             assert!(e.contains("shard_trust = ca:"), "{e}");
         }
         assert!(super::list().iter().all(|f| f.0 != port), "nothing was opened");
+    }
+}
+
+#[cfg(test)]
+mod restart_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    use super::{TlsMode, start, stop};
+
+    /// A gateway whose one shard is on 127.0.0.1, with these settings.
+    fn shared(hold: bool, wait: Duration) -> Arc<crate::state::Shared> {
+        let mut cfg = crate::config::Config::default();
+        cfg.shard_hold = hold;
+        cfg.shard_down_wait = wait;
+        let mut shared = crate::probe_shared(cfg);
+        let map = rasterizeddb_router::shard_map::ShardMap::initial(1, vec![rasterizeddb_router::ShardInfo { id: 0, addr: "127.0.0.1:7700".into(), standbys: vec![] }]).unwrap();
+        shared.map = crate::state::MapHolder::new(map, None).unwrap();
+        Arc::new(shared)
+    }
+
+    /// An echoing "shard" on `listener`; counts what it accepts.
+    fn echo(listener: tokio::net::TcpListener) -> Arc<AtomicUsize> {
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let a = accepted.clone();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                a.fetch_add(1, Ordering::SeqCst);
+                tokio::spawn(async move {
+                    let mut b = [0u8; 64];
+                    while let Ok(n) = s.read(&mut b).await {
+                        if n == 0 || s.write_all(&b[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        accepted
+    }
+
+    fn port(n: u16) -> u16 {
+        // Apart from the other test modules' ports (theirs add up to ~10).
+        20_000 + (std::process::id() % 9_000) as u16 + 500 + n
+    }
+
+    async fn ping(port: u16, secs: u64) -> Option<Vec<u8>> {
+        let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.ok()?;
+        c.write_all(b"ping").await.ok()?;
+        let mut got = [0u8; 4];
+        match tokio::time::timeout(Duration::from_secs(secs), c.read_exact(&mut got)).await {
+            Ok(Ok(_)) => Some(got.to_vec()),
+            _ => None,
+        }
+    }
+
+    /// A connection made while the shard is held waits, the shard is not
+    /// dialled meanwhile, and it is relayed once the hold ends.
+    #[tokio::test]
+    async fn a_new_connection_waits_for_a_held_shard() {
+        let shared = shared(true, Duration::ZERO);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = listener.local_addr().unwrap().to_string();
+        let accepted = echo(listener);
+        let p = port(1);
+        start(&shared, p, target, String::new(), TlsMode::Passthrough).await.expect("the forward opens");
+        shared.holds.hold(0, Duration::from_secs(30));
+        let client = tokio::spawn(ping(p, 20));
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert_eq!(accepted.load(Ordering::SeqCst), 0, "the shard is not dialled under a hold");
+        assert_eq!(shared.holds.status(0).2, 1, "the connection is counted waiting");
+        assert!(shared.holds.release(0));
+        assert_eq!(client.await.unwrap().as_deref(), Some(&b"ping"[..]), "relayed once the hold ended");
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        assert!(stop(p));
+    }
+
+    /// With `shard_down_wait_secs`, a shard that refuses (restarting) is
+    /// dialled again until it answers; without it the client is closed.
+    #[tokio::test]
+    async fn a_new_connection_waits_for_a_restarting_shard() {
+        // A port nothing listens on yet: the shard is "down".
+        let target = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().to_string()
+        };
+
+        let without = shared(false, Duration::ZERO);
+        let p = port(2);
+        start(&without, p, target.clone(), String::new(), TlsMode::Passthrough).await.expect("the forward opens");
+        assert_eq!(ping(p, 5).await, None, "no wait: closed");
+        assert!(stop(p));
+
+        let with = shared(false, Duration::from_secs(10));
+        let p = port(3);
+        start(&with, p, target.clone(), String::new(), TlsMode::Passthrough).await.expect("the forward opens");
+        let client = tokio::spawn(ping(p, 20));
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        let accepted = echo(tokio::net::TcpListener::bind(&target).await.unwrap());
+        assert_eq!(client.await.unwrap().as_deref(), Some(&b"ping"[..]), "relayed once the shard came back");
+        assert_eq!(accepted.load(Ordering::SeqCst), 1);
+        assert!(stop(p));
     }
 }
