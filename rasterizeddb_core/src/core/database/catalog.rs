@@ -1014,6 +1014,10 @@ impl DatabaseCatalog {
             if let Err(e) = keep_stream_marks(std::path::Path::new(root), name, removed.as_deref(), &path) {
                 warn!("the counters of dropped database \"{name}\" could not be kept for its name: {e}");
             }
+            // Let go here: held to the end of this block it kept the log's file
+            // open through the wait below, which then ran its full five seconds
+            // on every DROP.
+            drop(removed);
             // And for the same reason, any data-file flush failure recorded
             // against it: a database recreated under this name reuses the path,
             // and would otherwise refuse every commit for a failure in files
