@@ -294,6 +294,16 @@ enum Node {
         /// [`in_blocks`]; empty for a long list or a width with no kernel.
         blocks: Vec<u8>,
     },
+    /// An integer column against a subquery's values (`rql::key_set`):
+    /// kept where the column is in the set, or with `wanted` false where it
+    /// is known not to be. `flag` is the column's NULL companion; a NULL is
+    /// neither. Exact.
+    Keys {
+        col: usize,
+        flag: Option<usize>,
+        set: std::sync::Arc<crate::core::rql::key_set::KeySet>,
+        wanted: bool,
+    },
     /// Two columns of one type compared with each other, a batch at a time
     /// (`rasterizeddb_asm::cmp`). TPC-H Q12's `l_commitdate < l_receiptdate`
     /// was otherwise opaque, and every row that passed the other terms was
@@ -394,6 +404,7 @@ impl TextTest {
 /// numbered from [`EXTRA_BASE`].
 #[derive(Clone, Debug)]
 enum Extra {
+    Keys { column: u32, flag: Option<u32>, set: std::sync::Arc<crate::core::rql::key_set::KeySet>, wanted: bool },
     Cols { left: u32, right: u32, op: rasterizeddb_asm::cmp::Cmp },
     Text { column: u32, test: TextTest, value: Vec<u8> },
     Arith { left: u32, right: Operand<u32>, op: ArithKind, cmp: rasterizeddb_asm::cmp::Cmp, against: Operand<u32> },
@@ -746,6 +757,28 @@ impl BatchPrefilter {
                     let value = if matches!(test, TextTest::StartsWith | TextTest::EndsWith | TextTest::Contains) { value } else { &folded };
                     Some(text(name, *wo, test, value)?)
                 }
+                // `__rdb_in_keys(x, n) = true`, or `= false`.
+                [Token::Evaluated(operand), Token::Op(operator), truth] if operator == "=" => {
+                    let wanted = match truth {
+                        Token::Number(NumericValue::I8(1) | NumericValue::I16(1) | NumericValue::I32(1) | NumericValue::I64(1) | NumericValue::U8(1) | NumericValue::U64(1)) => true,
+                        Token::Number(NumericValue::I8(0) | NumericValue::I16(0) | NumericValue::I32(0) | NumericValue::I64(0) | NumericValue::U8(0) | NumericValue::U64(0)) => false,
+                        _ => return None,
+                    };
+                    let (field, set) = crate::core::rql::expr::keys_test(&operand.expr)?;
+                    let column = u32::try_from(field.write_order).ok()?;
+                    let flag = match crate::core::rql::nullable::flag_field(&field.name, schema) {
+                        Some(flag) => Some(u32::try_from(flag.write_order).ok()?),
+                        None => None,
+                    };
+                    let read = |wo: u32| usable.iter().find(|(u, _)| *u == wo).map(|(_, c)| c.kind);
+                    if !matches!(read(column)?, Kind::I8 | Kind::I16 | Kind::I32 | Kind::I64)
+                        || !matches!(field.db_type, DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64)
+                        || flag.is_some_and(|f| read(f) != Some(Kind::U8))
+                    {
+                        return None;
+                    }
+                    Some(Extra::Keys { column, flag, set, wanted })
+                }
                 _ => None,
             };
             let found = match found.or_else(|| arithmetic(toks)) {
@@ -1096,6 +1129,43 @@ impl BatchPrefilter {
                     }
                 }
             }
+            Node::Keys { col, flag, set, wanted } => {
+                let kind = self.columns[*col].kind;
+                let bytes = |col: usize, width: usize| {
+                    let buf = &cols[col];
+                    debug_assert!(buf.len() * 8 >= m * width);
+                    // SAFETY: `buf` holds at least `m * width` initialised bytes.
+                    unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, m * width) }
+                };
+                let cells = bytes(*col, kind.width());
+                let out = &mut out[..words_for(m)];
+                // Not found where the list holds a NULL is unknown.
+                if !*wanted && set.has_null() {
+                    out.fill(0);
+                    return;
+                }
+                out.fill(0);
+                match kind {
+                    Kind::I8 => set.mark::<1>(cells, |c| i8::from_le_bytes(c) as i64, out),
+                    Kind::I16 => set.mark::<2>(cells, |c| i16::from_le_bytes(c) as i64, out),
+                    Kind::I32 => set.mark::<4>(cells, |c| i32::from_le_bytes(c) as i64, out),
+                    Kind::I64 => set.mark::<8>(cells, i64::from_le_bytes, out),
+                    _ => unreachable!("`build` takes signed integers only"),
+                }
+                if !*wanted {
+                    out.iter_mut().for_each(|w| *w = !*w);
+                    if m % 64 != 0 {
+                        out[m / 64] &= (1u64 << (m % 64)) - 1;
+                    }
+                }
+                if let Some(flag) = flag {
+                    for (word, flags) in out.iter_mut().zip(bytes(*flag, 1).chunks(64)) {
+                        for (i, null) in flags.iter().enumerate() {
+                            *word &= !(((*null != 0) as u64) << i);
+                        }
+                    }
+                }
+            }
             Node::Cols { left, right, op } => {
                 let kind = self.columns[*left].kind;
                 let bytes = |col: usize| {
@@ -1344,6 +1414,15 @@ fn compile(
                 Some(columns.len() - 1)
             };
             match also.extras.get((p.write_order - EXTRA_BASE) as usize) {
+                Some(Extra::Keys { column, flag, set, wanted }) => match (slot(*column), flag.map(&mut slot)) {
+                    (Some(col), flag @ (None | Some(Some(_)))) => {
+                        Node::Keys { col, flag: flag.flatten(), set: set.clone(), wanted: *wanted }
+                    }
+                    _ => {
+                        *exact = false;
+                        Node::All
+                    }
+                },
                 Some(Extra::Cols { left, right, op }) => match (slot(*left), slot(*right)) {
                     (Some(left), Some(right)) => {
                         COLS_NODES_BUILT.fetch_add(1, Ordering::Relaxed);

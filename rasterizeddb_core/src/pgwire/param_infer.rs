@@ -324,6 +324,9 @@ fn function_columns(name: &str) -> Option<Vec<(String, i32)>> {
         "jsonb_each" => vec![col("key", TEXT), col("value", JSONB)],
         "json_each" => vec![col("key", TEXT), col("value", JSON)],
         "jsonb_object_keys" | "json_object_keys" => vec![col(&lower, TEXT)],
+        "regexp_split_to_table" | "string_to_table" => vec![col(&lower, TEXT)],
+        "regexp_matches" => vec![col(&lower, 1009)],
+        "jsonb_path_query" => vec![col(&lower, JSONB)],
         _ => return None,
     })
 }

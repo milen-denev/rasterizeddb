@@ -10,9 +10,11 @@
 //! does without one, and:
 //!
 //!  * a `FILTER` is worked out for a whole chunk as a mask of its rows. An
-//!    integer or an instant against a constant, and a NULL test, read their
-//!    column in a loop; any other comparison is evaluated as the fold over
-//!    rows evaluates it;
+//!    integer, a float or an instant against a constant, and a NULL test,
+//!    read their column in a loop; any other comparison is evaluated as the
+//!    fold over rows evaluates it;
+//!  * a `CASE` whose results are columns and constants is the cells its
+//!    conditions' masks choose ([`Choice`]), folded as a column of them;
 //!  * what an expression over one column gives is remembered by the column's
 //!    cell, while the cells repeat: a status column of five values has its
 //!    comparison evaluated five times, and `date_trunc('hour', at)` once per
@@ -293,6 +295,9 @@ enum Node {
     Not(Box<Node>),
     /// An integer or an instant against a constant of its kind.
     Int { slot: usize, cell: IntCell, width: usize, cmp: Cmp, value: i128 },
+    /// A float column against a number: both as doubles, as
+    /// `expr::compare` compares them. Never against NaN.
+    Float { slot: usize, double: bool, cmp: Cmp, value: f64 },
     /// `IS NULL`, or with `wanted` false `IS NOT NULL`, of a column.
     Null { slot: usize, wanted: bool },
     Leaf { condition: Condition, schema: Vec<SchemaField>, value: Evaluated<u8> },
@@ -350,6 +355,13 @@ impl Node {
             )
         };
         let (bytes, ty) = literal;
+        if !matches!(cmp, Cmp::Eq | Cmp::Ne | Cmp::Lt | Cmp::Le | Cmp::Gt | Cmp::Ge) {
+            return None;
+        }
+        if let DbType::F64 | DbType::F32 = field.db_type {
+            let value = crate::core::rql::expr::nearest_double(ty, bytes).filter(|v| !v.is_nan())?;
+            return Some(Node::Float { slot: slot_of(field.write_order), double: field.db_type == DbType::F64, cmp, value });
+        }
         let value = if integer(&field.db_type) && integer(ty) {
             decode_exact(bytes, ty)?
         } else if field.db_type == DbType::DATETIME && matches!(ty, DbType::DATETIME | DbType::TIMESTAMP) {
@@ -358,9 +370,6 @@ impl Node {
         } else {
             return None;
         };
-        if !matches!(cmp, Cmp::Eq | Cmp::Ne | Cmp::Lt | Cmp::Le | Cmp::Gt | Cmp::Ge) {
-            return None;
-        }
         let width = field.db_type.get_size() as usize;
         Some(Node::Int { slot: slot_of(field.write_order), cell: IntCell::of(&field.db_type, width)?, width, cmp, value })
     }
@@ -371,6 +380,7 @@ impl Node {
             Node::And(parts) | Node::Or(parts) => parts.iter().all(|p| p.readable(slots)),
             Node::Not(inner) => inner.readable(slots),
             Node::Int { slot, width, .. } => !slots[*slot].text && slots[*slot].width == *width,
+            Node::Float { slot, double, .. } => !slots[*slot].text && slots[*slot].width == if *double { 8 } else { 4 },
             Node::Null { .. } => true,
             Node::Leaf { value, .. } => value.reads.readable(slots),
         }
@@ -382,7 +392,7 @@ impl Node {
         match self {
             Node::And(parts) | Node::Or(parts) => parts.iter().any(Node::evaluates),
             Node::Not(inner) => inner.evaluates(),
-            Node::Int { .. } | Node::Null { .. } => false,
+            Node::Int { .. } | Node::Float { .. } | Node::Null { .. } => false,
             Node::Leaf { .. } => true,
         }
     }
@@ -475,6 +485,45 @@ impl Node {
                 }
                 out
             }
+            Node::Float { slot, double, cmp, value } => {
+                let cells = sources.fixed(chunk, *slot).ok_or("a filter's column is not where it was")?;
+                let mut out = vec![FALSE; rows];
+                // NaN is the largest number there is and no constant here is
+                // one, so it passes `>`, `>=` and `<>`: the first two are
+                // written as what they are not.
+                macro_rules! compare {
+                    ($v:ident, $holds:expr) => {
+                        if *double {
+                            for (o, cell) in out.iter_mut().zip(cells.values.chunks_exact(8)) {
+                                let $v = f64::from_le_bytes(cell.try_into().expect("eight bytes"));
+                                *o = $holds as u8;
+                            }
+                        } else {
+                            for (o, cell) in out.iter_mut().zip(cells.values.chunks_exact(4)) {
+                                let $v = f64::from(f32::from_le_bytes(cell.try_into().expect("four bytes")));
+                                *o = $holds as u8;
+                            }
+                        }
+                    };
+                }
+                let c = *value;
+                match cmp {
+                    Cmp::Eq => compare!(v, v == c),
+                    Cmp::Ne => compare!(v, v != c),
+                    Cmp::Lt => compare!(v, v < c),
+                    Cmp::Le => compare!(v, v <= c),
+                    Cmp::Gt => compare!(v, !(v <= c)),
+                    _ => compare!(v, !(v < c)),
+                }
+                if cells.flags.is_some() {
+                    for (r, o) in out.iter_mut().enumerate() {
+                        if cells.is_null(r) {
+                            *o = UNKNOWN;
+                        }
+                    }
+                }
+                out
+            }
             Node::Leaf { condition, schema, value } => {
                 let mut out = vec![FALSE; rows];
                 for (r, o) in out.iter_mut().enumerate() {
@@ -529,6 +578,161 @@ struct Extra {
 
 struct Argument {
     value: Evaluated<Option<Vec<u8>>>,
+    choice: Option<Choice>,
+}
+
+/// A `CASE` whose every result is a column of the argument's own type or a
+/// constant: worked out for a chunk as a column of its results.
+struct Choice {
+    whens: Vec<(Node, Pick)>,
+    otherwise: Pick,
+    width: usize,
+    /// The results of the chunk at hand, and a byte a row set where there is
+    /// none.
+    values: Vec<u8>,
+    nulls: Vec<u8>,
+}
+
+enum Pick {
+    Column(usize),
+    Constant(Vec<u8>),
+    Null,
+}
+
+impl Choice {
+    fn compile(argument: &ArgExpression, declared: &SchemaField, slot_of: &mut dyn FnMut(u64) -> usize) -> Option<Choice> {
+        let Expr::Case { whens, otherwise } = &argument.expr else { return None };
+        let ty = &declared.db_type;
+        // A NUMERIC result has a scale besides its value; text has no width.
+        if !matches!(ty, DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::F32 | DbType::F64)
+            || crate::core::rql::expr::static_type(&argument.expr) != *ty
+        {
+            return None;
+        }
+        let width = ty.get_size() as usize;
+        let mut pick = |result: Option<&Expr>| -> Option<Pick> {
+            match result {
+                None | Some(Expr::Null) => Some(Pick::Null),
+                Some(Expr::Column(f)) => (f.db_type == *ty).then(|| Pick::Column(slot_of(f.write_order))),
+                Some(constant) if crate::core::rql::expr::columns_of(constant).is_empty() && fixed_by_its_columns(constant) => {
+                    // What the `CASE` gives when this branch is taken: the
+                    // constant in the type of them all.
+                    let one = || Box::new(Expr::Literal { bytes: 1i32.to_le_bytes().to_vec(), db_type: DbType::I32 });
+                    let taken = Cond::Cmp(Condition { left: one(), cmp: Cmp::Eq, right: Some(one()), wide: Default::default() });
+                    let mut all = vec![(taken, constant.clone())];
+                    all.extend(whens.iter().cloned());
+                    let alone = ArgExpression {
+                        expr: Expr::Case { whens: all, otherwise: otherwise.clone() },
+                        schema: argument.schema.clone(),
+                    };
+                    let row = Row { position: 0, columns: Default::default(), length: 0 };
+                    match evaluated_argument(&alone, declared, &row).ok()? {
+                        Some(bytes) if bytes.len() == width => Some(Pick::Constant(bytes)),
+                        Some(_) => None,
+                        None => Some(Pick::Null),
+                    }
+                }
+                Some(_) => None,
+            }
+        };
+        let picks: Vec<Pick> = whens.iter().map(|(_, result)| pick(Some(result))).collect::<Option<_>>()?;
+        let otherwise = pick(otherwise.as_deref())?;
+        let whens = whens
+            .iter()
+            .zip(picks)
+            .map(|((cond, _), pick)| Some((Node::compile(cond, &argument.schema, slot_of)?, pick)))
+            .collect::<Option<_>>()?;
+        Some(Choice { whens, otherwise, width, values: Vec::new(), nulls: Vec::new() })
+    }
+
+    fn readable(&self, slots: &[CellSource]) -> bool {
+        let pick = |p: &Pick| match p {
+            Pick::Column(slot) => !slots[*slot].text && slots[*slot].width == self.width,
+            _ => true,
+        };
+        pick(&self.otherwise) && self.whens.iter().all(|(node, p)| node.readable(slots) && pick(p))
+    }
+
+    /// Fills `values` and `nulls` for `chunk`; the rows `wanted` leaves out
+    /// may hold anything.
+    fn run(&mut self, sources: &CellSources, chunk: &ColumnChunk, wanted: Option<&[u8]>) -> Result<(), String> {
+        let rows = chunk.rows;
+        self.values.clear();
+        self.values.resize(rows * self.width, 0);
+        self.nulls.clear();
+        self.nulls.resize(rows, 0);
+        // The rows no earlier branch has taken.
+        let mut open: Vec<u8> = match wanted {
+            Some(mask) => mask.iter().map(|m| (*m == TRUE) as u8).collect(),
+            None => vec![1; rows],
+        };
+        for (node, pick) in &mut self.whens {
+            let mask = node.mask(sources, chunk, Some(&open), true)?;
+            let taken: Vec<u8> = mask.iter().zip(&open).map(|(m, o)| (*m == TRUE && *o != 0) as u8).collect();
+            put(&mut self.values, &mut self.nulls, self.width, pick, &taken, sources, chunk)?;
+            for (o, t) in open.iter_mut().zip(&taken) {
+                *o &= 1 - *t;
+            }
+        }
+        put(&mut self.values, &mut self.nulls, self.width, &self.otherwise, &open, sources, chunk)
+    }
+
+    fn cells(&self) -> FixedCells<'_> {
+        FixedCells { values: &self.values, width: self.width, flags: Some((&self.nulls, 1)) }
+    }
+}
+
+/// Writes one branch's result to the rows that took it.
+fn put(
+    values: &mut [u8],
+    nulls: &mut [u8],
+    width: usize,
+    pick: &Pick,
+    taken: &[u8],
+    sources: &CellSources,
+    chunk: &ColumnChunk,
+) -> Result<(), String> {
+    fn chosen<const W: usize>(values: &mut [u8], taken: &[u8], from: impl Fn(usize) -> [u8; W]) {
+        for (r, (to, t)) in values.chunks_exact_mut(W).zip(taken).enumerate() {
+            if *t != 0 {
+                to.copy_from_slice(&from(r));
+            }
+        }
+    }
+    match pick {
+        Pick::Null => nulls.iter_mut().zip(taken).for_each(|(n, t)| *n |= *t),
+        Pick::Constant(bytes) => match width {
+            8 => chosen::<8>(values, taken, |_| bytes[..].try_into().expect("eight bytes")),
+            4 => chosen::<4>(values, taken, |_| bytes[..].try_into().expect("four bytes")),
+            _ => {
+                for (to, t) in values.chunks_exact_mut(width).zip(taken) {
+                    if *t != 0 {
+                        to.copy_from_slice(bytes);
+                    }
+                }
+            }
+        },
+        Pick::Column(slot) => {
+            let cells = sources.fixed(chunk, *slot).ok_or("a CASE's column is not where it was")?;
+            match width {
+                8 => chosen::<8>(values, taken, |r| cells.cell(r).try_into().expect("eight bytes")),
+                4 => chosen::<4>(values, taken, |r| cells.cell(r).try_into().expect("four bytes")),
+                _ => {
+                    for (r, (to, t)) in values.chunks_exact_mut(width).zip(taken).enumerate() {
+                        if *t != 0 {
+                            to.copy_from_slice(cells.cell(r));
+                        }
+                    }
+                }
+            }
+            if cells.flags.is_some() {
+                for (r, (n, t)) in nulls.iter_mut().zip(taken).enumerate() {
+                    *n |= *t & cells.is_null(r) as u8;
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Everything a plan needs evaluated, or that some of it cannot be here.
@@ -587,12 +791,15 @@ impl Cellwise {
                 }
             };
             let arg = match (arg, arg_expr) {
-                (Some(_), Some(argument)) if !program => {
+                (Some(declared), Some(argument)) if !program => {
                     if !fixed_by_its_columns(&argument.expr) {
                         return None;
                     }
                     let fields = crate::core::rql::expr::columns_of(&argument.expr);
-                    Some(Argument { value: Evaluated::new(Reads::new(fields, &mut *slot_of)?) })
+                    Some(Argument {
+                        value: Evaluated::new(Reads::new(fields, &mut *slot_of)?),
+                        choice: Choice::compile(argument, declared, &mut *slot_of),
+                    })
                 }
                 _ => None,
             };
@@ -650,7 +857,9 @@ impl Cellwise {
     /// Whether the chunks of a scan laid out as `slots` hold every column as
     /// the expressions read it.
     pub(super) fn readable(&self, slots: &[CellSource]) -> bool {
-        let extra = |e: &Extra| e.arg.as_ref().is_none_or(|a| a.value.reads.readable(slots));
+        let extra = |e: &Extra| {
+            e.arg.as_ref().is_none_or(|a| a.value.reads.readable(slots) && a.choice.as_ref().is_none_or(|c| c.readable(slots)))
+        };
         self.filters.iter().all(|f| f.readable(slots))
             && self.items.iter().all(extra)
             && self.having.iter().all(extra)
@@ -767,13 +976,36 @@ fn fold_extra(
         return Ok(());
     };
     let ty = &field.db_type;
+    if let Some(choice) = extra.arg.as_mut().and_then(|a| a.choice.as_mut()) {
+        choice.run(sources, chunk, mask)?;
+        // A row the filter left out took no branch: no value, as its NULL.
+        let at_once = gids.is_none() && {
+            if let Some(mask) = mask {
+                choice.nulls.iter_mut().zip(mask).for_each(|(n, m)| *n |= (*m != TRUE) as u8);
+            }
+            accs[at].accumulate_cells(&choice.cells(), ty)
+        };
+        if !at_once {
+            let cells = choice.cells();
+            for r in 0..chunk.rows {
+                if mask.is_none_or(|m| m[r] == TRUE) {
+                    accs[place(r)].accumulate((!cells.is_null(r)).then(|| cells.cell(r)), Some(ty));
+                }
+            }
+        }
+        return Ok(());
+    }
     let fixed = match (&extra.arg, input.program, input.slot) {
         (None, None, Some(slot)) => sources.fixed(chunk, slot),
         _ => None,
     };
-    if let (Some(cells), None) = (&fixed, gids) {
-        if let (Acc::Count(n), Some(mask)) = (&mut accs[at], mask) {
-            *n += (0..chunk.rows).map(|r| (mask[r] == TRUE && !cells.is_null(r)) as i64).sum::<i64>();
+    if let (Some(cells), None, Some(mask)) = (&fixed, gids, mask) {
+        // The rows left out read as NULL, which is as good as left out for
+        // an accumulator that takes a column at once: none of those counts
+        // or keeps a NULL.
+        let nulls: Vec<u8> = (0..chunk.rows).map(|r| (mask[r] != TRUE || cells.is_null(r)) as u8).collect();
+        let kept = FixedCells { values: cells.values, width: cells.width, flags: Some((&nulls, 1)) };
+        if accs[at].accumulate_cells(&kept, ty) {
             return Ok(());
         }
     }

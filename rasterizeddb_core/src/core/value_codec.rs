@@ -2053,6 +2053,11 @@ pub fn array_elements_equal(oid: i32, x: &[u8], y: &[u8]) -> bool {
     element_order(element_type_of_oid(oid).as_ref(), x, y) == std::cmp::Ordering::Equal
 }
 
+/// How two elements of an array of `oid`s compare, as that type orders them.
+pub fn compare_array_elements(oid: i32, x: &[u8], y: &[u8]) -> std::cmp::Ordering {
+    element_order(element_type_of_oid(oid).as_ref(), x, y)
+}
+
 fn element_order(typed: Option<&crate::core::db_type::DbType>, x: &[u8], y: &[u8]) -> std::cmp::Ordering {
     if let Some(t) = typed
         && let (Ok(xs), Ok(ys)) = (std::str::from_utf8(x), std::str::from_utf8(y))

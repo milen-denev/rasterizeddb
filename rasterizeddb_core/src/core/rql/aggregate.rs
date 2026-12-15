@@ -75,6 +75,13 @@ pub enum AggFunc {
     /// the first in the order among equally frequent ones, as PostgreSQL
     /// picks. Read as `mode(x ORDER BY x)`.
     Mode,
+    /// `any_value(x)`: the first non-NULL value the fold meets.
+    AnyValue,
+    /// `bit_and`, `bit_or`, `bit_xor`: over the non-NULL integers or bit
+    /// strings.
+    BitAnd,
+    BitOr,
+    BitXor,
 }
 
 impl AggFunc {
@@ -101,6 +108,10 @@ impl AggFunc {
             "BOOL_AND" => AggFunc::BoolAnd,
             "BOOL_OR" => AggFunc::BoolOr,
             "EVERY" => AggFunc::Every,
+            "ANY_VALUE" => AggFunc::AnyValue,
+            "BIT_AND" => AggFunc::BitAnd,
+            "BIT_OR" => AggFunc::BitOr,
+            "BIT_XOR" => AggFunc::BitXor,
             _ => return None,
         })
     }
@@ -144,7 +155,16 @@ impl AggFunc {
         if let Some(f) = arg {
             let shown = || crate::core::value_codec::pg_input_type_name(&f.db_type);
             match self {
-                AggFunc::StringAgg if !matches!(f.db_type, DbType::STRING | DbType::CHAR) => {
+                AggFunc::BitAnd | AggFunc::BitOr | AggFunc::BitXor
+                    if !matches!(
+                        f.db_type,
+                        DbType::I8 | DbType::U8 | DbType::I16 | DbType::U16 | DbType::I32 | DbType::U32 | DbType::I64
+                            | DbType::U64 | DbType::BIT | DbType::VARBIT
+                    ) =>
+                {
+                    return Err(format!("function {}({}) does not exist", self.name(), shown()));
+                }
+                AggFunc::StringAgg if !matches!(f.db_type, DbType::STRING | DbType::CHAR | DbType::BYTEA) => {
                     return Err(format!("function string_agg({}, unknown) does not exist", shown()));
                 }
                 // Interpolation needs a number (PostgreSQL also takes an
@@ -254,6 +274,10 @@ impl AggFunc {
             AggFunc::BoolAnd => "bool_and",
             AggFunc::BoolOr => "bool_or",
             AggFunc::Every => "every",
+            AggFunc::AnyValue => "any_value",
+            AggFunc::BitAnd => "bit_and",
+            AggFunc::BitOr => "bit_or",
+            AggFunc::BitXor => "bit_xor",
         }
     }
 
@@ -275,7 +299,9 @@ impl AggFunc {
     pub fn result_type(&self, arg: Option<&DbType>) -> DbType {
         match self {
             AggFunc::Count => DbType::I64,
-            AggFunc::Min | AggFunc::Max => arg.cloned().unwrap_or(DbType::I64),
+            AggFunc::Min | AggFunc::Max | AggFunc::AnyValue | AggFunc::BitAnd | AggFunc::BitOr | AggFunc::BitXor => {
+                arg.cloned().unwrap_or(DbType::I64)
+            }
             AggFunc::Sum => match arg {
                 Some(DbType::INTERVAL) => DbType::INTERVAL,
                 Some(DbType::VECTOR) => DbType::VECTOR,
@@ -308,6 +334,7 @@ impl AggFunc {
                 Some(DbType::HALFVEC) if *self == AggFunc::Avg => DbType::HALFVEC,
                 _ => DbType::DECIMAL,
             },
+            AggFunc::StringAgg if arg == Some(&DbType::BYTEA) => DbType::BYTEA,
             AggFunc::StringAgg => DbType::STRING,
             AggFunc::PercentileCont => DbType::F64,
             AggFunc::PercentileDisc | AggFunc::Mode => arg.cloned().unwrap_or(DbType::F64),
@@ -339,7 +366,7 @@ impl AggFunc {
     /// read with the places they need (`expr::pg_numeric`), as the column is.
     pub(crate) fn synthetic_scale(&self, arg: Option<&SchemaField>) -> Option<u32> {
         match (self, arg) {
-            (AggFunc::Sum | AggFunc::Min | AggFunc::Max, Some(f)) if f.db_type == DbType::DECIMAL && f.scale.is_none() => {
+            (AggFunc::Sum | AggFunc::Min | AggFunc::Max | AggFunc::AnyValue, Some(f)) if f.db_type == DbType::DECIMAL && f.scale.is_none() => {
                 None
             }
             _ => Some(self.decimal_output_scale(arg)),
@@ -487,6 +514,15 @@ pub(crate) fn build_call(
         }
         (AggFunc::StringAgg, None) => return Err("function string_agg(text) does not exist".to_string()),
         (AggFunc::StringAgg, Some(text)) => {
+            // `'\x00'::bytea`, `','::text`: the constant under its type, which
+            // a delimiter of the values' type is read as anyway.
+            let text = ["::bytea", "::text", "::varchar"]
+                .iter()
+                .find_map(|ty| {
+                    let at = text.len().checked_sub(ty.len())?;
+                    text.get(at..)?.eq_ignore_ascii_case(ty).then(|| text[..at].trim_end())
+                })
+                .unwrap_or(text);
             if text.eq_ignore_ascii_case("NULL") {
                 None
             } else if text.len() >= 2 && text.starts_with('\'') && text.ends_with('\'') {
@@ -1339,6 +1375,14 @@ pub(crate) type ExtremeValue = smallvec::SmallVec<[u8; 16]>;
 #[derive(Debug, Clone)]
 pub(crate) enum Acc {
     Count(i64),
+    /// `any_value` and the bitwise aggregates: the value so far, as its cell.
+    Held {
+        value: Option<Vec<u8>>,
+        joined: AggFunc,
+        header: usize,
+        /// Two bit strings of different lengths met.
+        sizes_differ: bool,
+    },
     /// Exact running total plus the count, for `SUM` and `AVG` over exact
     /// types. `scaled` records whether the input was already in `DECIMAL`
     /// units, which decides whether `AVG` has to scale before dividing.
@@ -1561,6 +1605,13 @@ impl Acc {
                 limit: collect_limit(func),
             },
             AggFunc::BoolAnd | AggFunc::BoolOr | AggFunc::Every => Acc::Bools { seen: false, all: true, any: false },
+            AggFunc::AnyValue | AggFunc::BitAnd | AggFunc::BitOr | AggFunc::BitXor => Acc::Held {
+                value: None,
+                joined: func,
+                // A bit string's length, which is no bit of it.
+                header: if matches!(arg.map(|f| &f.db_type), Some(DbType::BIT | DbType::VARBIT)) { 4 } else { 0 },
+                sizes_differ: false,
+            },
             AggFunc::Min | AggFunc::Max => Acc::Extreme {
                 best: None,
                 ty: arg.map(|f| f.db_type.clone()).unwrap_or(DbType::I64),
@@ -1723,6 +1774,12 @@ impl Acc {
                 }
                 return;
             }
+            Acc::Held { value, joined, header, sizes_differ } => {
+                if let Some(bytes) = bytes {
+                    hold(value, *joined, *header, sizes_differ, bytes);
+                }
+                return;
+            }
             _ => {}
         }
         if let Acc::Distinct { seen, ty: own, template, null, collation, keys, .. } = self {
@@ -1762,7 +1819,7 @@ impl Acc {
         }
         match self {
             // Kept as a set, or folded, before this match.
-            Acc::Distinct { .. } | Acc::Collect { .. } | Acc::Bools { .. } => {}
+            Acc::Distinct { .. } | Acc::Collect { .. } | Acc::Bools { .. } | Acc::Held { .. } => {}
             // `COUNT(*)` counts rows; `COUNT(col)` counts rows where the column
             // has a value.
             Acc::Count(n) => {
@@ -2021,6 +2078,12 @@ impl Acc {
                     *held = total;
                 }
             }
+            (Acc::Held { value, joined, header, sizes_differ }, Acc::Held { value: theirs, sizes_differ: s2, .. }) => {
+                *sizes_differ |= *s2;
+                if let Some(bytes) = theirs {
+                    hold(value, *joined, *header, sizes_differ, bytes);
+                }
+            }
             (Acc::Bools { seen, all, any }, Acc::Bools { seen: s2, all: a2, any: y2 }) => {
                 *seen |= *s2;
                 *all &= *a2;
@@ -2188,6 +2251,15 @@ impl Acc {
             Acc::Bools { seen, all, any } => {
                 return Ok(seen.then(|| vec![u8::from(if func == AggFunc::BoolOr { *any } else { *all })]));
             }
+            Acc::Held { sizes_differ: true, joined, .. } => {
+                let verb = match joined {
+                    AggFunc::BitAnd => "AND",
+                    AggFunc::BitOr => "OR",
+                    _ => "XOR",
+                };
+                return Err(format!("cannot {verb} bit strings of different sizes"));
+            }
+            Acc::Held { value, .. } => return Ok(value.clone()),
             _ => {}
         }
         match self {
@@ -2307,11 +2379,18 @@ impl Acc {
                 if present.is_empty() {
                     return Ok(None);
                 }
-                let sep = delimiter.as_deref().unwrap_or("").as_bytes();
+                let sep = delimiter.as_deref().unwrap_or("");
+                // Bytes are joined by bytes: `'\x00'` is one of them.
+                let sep = match elem.as_ref().map(|f| &f.db_type) {
+                    Some(DbType::BYTEA) => std::borrow::Cow::Owned(
+                        crate::core::value_codec::byteain(sep)?,
+                    ),
+                    _ => std::borrow::Cow::Borrowed(sep.as_bytes()),
+                };
                 let mut out = Vec::new();
                 for (i, v) in present.iter().enumerate() {
                     if i > 0 {
-                        out.extend_from_slice(sep);
+                        out.extend_from_slice(&sep);
                     }
                     let text = match elem.as_ref().map(|f| &f.db_type) {
                         Some(DbType::CHAR) => crate::core::value_codec::legacy_char_text(v).as_bytes(),
@@ -2530,7 +2609,7 @@ impl Acc {
             // Resolved into its function's accumulator before this match.
             Acc::Distinct { .. } => return Err("a DISTINCT aggregate reached finish unresolved".to_string()),
             // Finished by `finish_nullable`, which takes them first.
-            Acc::Collect { .. } | Acc::Bools { .. } => {
+            Acc::Collect { .. } | Acc::Bools { .. } | Acc::Held { .. } => {
                 return Err(format!("{} reached finish unfinished", func.name()))
             }
             // Finished by `finish_moments`, which `finish_nullable` takes first.
@@ -3819,8 +3898,41 @@ impl<'p> Folder<'p> {
 
     /// Folds one row into its group.
     pub fn push(&mut self, row: &Row) -> Result<(), String> {
+        let at = self.group_of_row(row)?;
+        let run = &mut self.accs[at * self.stride..(at + 1) * self.stride];
+        accumulate_row(
+            self.plan,
+            row,
+            &self.positions,
+            &self.item_slots,
+            &self.having_slots,
+            &self.programs,
+            &self.computed_at,
+            self.n_items,
+            run,
+        )
+    }
+
+    /// Merges group `g` of `other`, a folder of the same aggregates under
+    /// other keys, into the group `row` belongs to.
+    pub fn absorb(&mut self, row: &Row, other: &Folder<'_>, g: usize) -> Result<(), String> {
+        debug_assert_eq!(self.stride, other.stride);
+        let at = self.group_of_row(row)?;
+        let ours = &mut self.accs[at * self.stride..(at + 1) * self.stride];
+        for (acc, their) in ours.iter_mut().zip(&other.accs[g * other.stride..(g + 1) * other.stride]) {
+            acc.merge(their);
+        }
+        Ok(())
+    }
+
+    /// Group `g`'s key, a part for each grouping column, `None` for a NULL.
+    pub fn key_of(&self, g: usize) -> Vec<Option<Vec<u8>>> {
+        decode_key_parts(self.shown.as_ref().map_or(self.keys.get(g), |s| &*s[g]), self.key_sources.len())
+    }
+
+    /// The group `row` belongs to, made if it is new.
+    fn group_of_row(&mut self, row: &Row) -> Result<usize, String> {
         self.positions.sync(row);
-        let plan = self.plan;
 
         let byte_cell = self.byte_slot.and_then(|slot| match self.positions.get(row, slot) {
             None => Some(256),
@@ -3848,7 +3960,7 @@ impl<'p> Folder<'p> {
         };
         self.memo_rows += 1;
         let known = known.or_else(|| memo_cell.and_then(|raw| self.memo.get(&raw).copied()));
-        let at = match known {
+        Ok(match known {
             Some(at) => at as usize,
             None => {
                 // The grouping key is the concatenation of the key columns'
@@ -3899,19 +4011,7 @@ impl<'p> Folder<'p> {
                 }
                 at
             }
-        };
-        let run = &mut self.accs[at * self.stride..(at + 1) * self.stride];
-        accumulate_row(
-            plan,
-            row,
-            &self.positions,
-            &self.item_slots,
-            &self.having_slots,
-            &self.programs,
-            &self.computed_at,
-            self.n_items,
-            run,
-        )
+        })
     }
 
     /// Folds every row of `chunk`, read as cells: [`Folder::push`] for a plan
@@ -4501,7 +4601,17 @@ impl<'p> Folder<'p> {
             self.accs.extend(self.template.iter().cloned());
         }
 
-        let mut out: Vec<Row> = Vec::with_capacity(self.keys.len());
+        // `ORDER BY … LIMIT n` hands over `n` groups (and the OFFSET's ahead
+        // of them): no more than a few times that are held at once.
+        let order = OutputOrder::of(plan);
+        let page = match plan.limit {
+            Some(limit) if !order.keys.is_empty() => {
+                usize::try_from(limit.saturating_add(plan.offset.unwrap_or(0))).unwrap_or(usize::MAX)
+            }
+            _ => usize::MAX,
+        };
+        let most = page.saturating_mul(2).saturating_add(4096);
+        let mut out: Vec<Row> = Vec::with_capacity(self.keys.len().min(most));
         for (g, key) in self.keys.iter().enumerate() {
             let run = &self.accs[g * self.stride..(g + 1) * self.stride];
             if let Some(h) = plan.having.as_ref() {
@@ -4516,11 +4626,17 @@ impl<'p> Folder<'p> {
                 self.key_sources.len(),
             );
             out.push(emit_group(plan, &key_parts, run, &self.computed_at)?);
+            if out.len() >= most {
+                keep_ahead(&order, &mut out, page);
+            }
         }
 
         // Groups are sorted here rather than in the scan: they do not exist
         // until the fold has run.
-        sort_output(plan, &mut out);
+        if out.len() > page {
+            keep_ahead(&order, &mut out, page);
+        }
+        order.sort(&mut out);
 
         if let Some(off) = plan.offset {
             let off = (off as usize).min(out.len());
@@ -4671,6 +4787,29 @@ fn push_column_key_part(
             plain.truncate(n);
             plain.extend_from_slice(&(b.len() as u32).to_le_bytes());
             plain.extend_from_slice(b);
+        }
+    }
+}
+
+/// One more value of an [`Acc::Held`]. An integer's cell and a bit string's
+/// are joined byte by byte.
+fn hold(value: &mut Option<Vec<u8>>, joined: AggFunc, header: usize, sizes_differ: &mut bool, bytes: &[u8]) {
+    let Some(held) = value else {
+        *value = Some(bytes.to_vec());
+        return;
+    };
+    if joined == AggFunc::AnyValue {
+        return;
+    }
+    if held.len() != bytes.len() || held.get(..header) != bytes.get(..header) {
+        *sizes_differ = true;
+        return;
+    }
+    for (h, b) in held.iter_mut().zip(bytes).skip(header) {
+        match joined {
+            AggFunc::BitAnd => *h &= b,
+            AggFunc::BitOr => *h |= b,
+            _ => *h ^= b,
         }
     }
 }
@@ -5250,11 +5389,45 @@ fn aggregate_output(
 /// **type**: a NULL group key or aggregate leaves the fold as an empty cell
 /// typed NULL. Comparing bytes instead put NULL before every value under
 /// `ASC` (empty sorts first) and tied a NULL text key with `''`.
-fn sort_output(plan: &AggregatePlan, out: &mut [Row]) {
+#[cfg(test)]
+fn sort_output(plan: &AggregatePlan, out: &mut Vec<Row>) {
+    OutputOrder::of(plan).sort(out);
+}
+
+/// Leaves the first `page` rows of `out` by `order`, in the order they were
+/// in: what a sort of all of it, cut to `page`, would have kept.
+fn keep_ahead(order: &OutputOrder, out: &mut Vec<Row>, page: usize) {
+    if page == 0 {
+        out.clear();
+    }
+    if out.len() <= page {
+        return;
+    }
+    let mut places: Vec<u32> = (0..out.len() as u32).collect();
+    // Ties go to the row that came first, as a stable sort leaves them.
+    places.select_nth_unstable_by(page - 1, |a, b| order.compare(&out[*a as usize], &out[*b as usize]).then(a.cmp(b)));
+    let mut kept = vec![false; out.len()];
+    for place in &places[..page] {
+        kept[*place as usize] = true;
+    }
+    let mut kept = kept.into_iter();
+    out.retain(|_| kept.next().unwrap_or(false));
+}
+
+/// A plan's `ORDER BY`, as it compares two rows of the output. (See
+/// [`Self::compare`] for where NULLs go.)
+struct OutputOrder {
+    /// The position of an output column, its direction, NULLs first, its
+    /// type and its collation.
+    keys: Vec<(usize, bool, bool, DbType, Option<crate::core::rql::collation::Strength>)>,
+}
+
+impl OutputOrder {
+fn of(plan: &AggregatePlan) -> Self {
     // Each key is the position of an output column plus its direction,
     // placement and type, resolved once so the label lookup stays out of the
     // comparator.
-    let sort_keys: Vec<(usize, bool, bool, DbType, Option<crate::core::rql::collation::Strength>)> = plan
+    let keys = plan
         .order_by
         .iter()
         .filter_map(|(label, descending, nulls_first)| {
@@ -5274,12 +5447,24 @@ fn sort_output(plan: &AggregatePlan, out: &mut [Row]) {
             ))
         })
         .collect();
-    if sort_keys.is_empty() {
+    Self { keys }
+}
+
+/// Sorts `out`, equal rows as they were. The rows' places are sorted and the
+/// rows moved once each: a row is some hundreds of bytes.
+fn sort(&self, out: &mut Vec<Row>) {
+    if self.keys.is_empty() || out.len() < 2 {
         return;
     }
-    out.sort_by(|a, b| {
+    let mut places: Vec<u32> = (0..out.len() as u32).collect();
+    places.sort_by(|a, b| self.compare(&out[*a as usize], &out[*b as usize]));
+    let mut rows: Vec<Option<Row>> = std::mem::take(out).into_iter().map(Some).collect();
+    out.extend(places.into_iter().filter_map(|place| rows[place as usize].take()));
+}
+
+fn compare(&self, a: &Row, b: &Row) -> std::cmp::Ordering {
         use std::cmp::Ordering;
-        for (idx, descending, nulls_first, ty, collation) in sort_keys.iter() {
+        for (idx, descending, nulls_first, ty, collation) in self.keys.iter() {
             let (ac, bc) = (a.columns.get(*idx), b.columns.get(*idx));
             let is_null = |c: Option<&Column>| c.is_none_or(|c| c.column_type == DbType::NULL);
             let ord = match (is_null(ac), is_null(bc)) {
@@ -5315,7 +5500,7 @@ fn sort_output(plan: &AggregatePlan, out: &mut [Row]) {
             }
         }
         Ordering::Equal
-    });
+}
 }
 
 /// Whether a group survives its `HAVING` condition.

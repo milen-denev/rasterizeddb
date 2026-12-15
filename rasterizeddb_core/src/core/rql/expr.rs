@@ -1099,6 +1099,7 @@ pub const FUNCTIONS: &[&str] = &[
 pub fn is_function(name: &str) -> bool {
     FUNCTIONS.iter().any(|f| f.eq_ignore_ascii_case(name))
         || crate::core::rql::pg_functions::NAMES.iter().any(|f| f.eq_ignore_ascii_case(name))
+        || crate::core::rql::pg_functions::more::is_name(name)
 }
 
 /// PostgreSQL's refusal of a path operator on a column that holds no
@@ -1784,6 +1785,11 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                 return Err(format!("'{}' has no right operand", op.symbol()));
             }
             let (l, r) = (date_operand(parse(lhs, schema)?), date_operand(parse(rhs, schema)?));
+            // `doc - 'key'`, `doc - 1`, `doc - '{a,b}'::text[]`.
+            if matches!(op, ArithOp::Sub) && static_type(&l) == DbType::JSONB {
+                let func = crate::core::rql::pg_functions::lookup("JSONB_DELETE", 2).expect("a known function")?;
+                return Ok(Expr::Call(TextFunc::Pg(func), vec![l, r]));
+            }
             let l = untyped_as_number(l, &r)?;
             let r = untyped_as_number(r, &l)?;
             if let Some(exact) = exact_literal_arith(&l, op, &r, text) {
@@ -2218,7 +2224,12 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                 if args.len() < 2 {
                     return Err(format!("function {}() needs a document and at least one path element", name.to_ascii_lowercase()));
                 }
-                let base = args.remove(0);
+                let mut base = args.remove(0);
+                // An untyped literal is a document of the function's type.
+                if matches!(base, Expr::Literal { db_type: DbType::STRING, .. }) {
+                    let ty = if upper_name.starts_with("JSONB") { DbType::JSONB } else { DbType::JSONTEXT };
+                    base = Expr::Cast(Box::new(base), ty);
+                }
                 if !yields_json_text(&base) && static_type(&base) != DbType::JSONB {
                     return Err(format!(
                         "function {}({}, …) does not exist",
@@ -2432,7 +2443,6 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                     }
                     Ok(Expr::Call(TextFunc::TsRank, args))
                 }
-                "TS_RANK_CD" => Err("ts_rank_cd is not supported yet; ts_rank is".to_string()),
                 "TS_MATCH_VQ" | "TS_MATCH_TQ" | "TS_MATCH_TT" => {
                     if args.len() != 2 {
                         return Err(format!("function {}() takes two arguments", upper_name.to_ascii_lowercase()));
@@ -3807,6 +3817,9 @@ pub fn yields_timestamp(expr: &Expr) -> bool {
             }
         }
         Expr::Call(TextFunc::DateTrunc, args) => args.get(1).is_some_and(yields_timestamp),
+        Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::More(index)), args) => {
+            crate::core::rql::pg_functions::more::is_of_its_second(*index) && args.get(1).is_some_and(yields_timestamp)
+        }
         Expr::Call(TextFunc::Pg(func), _) => crate::core::rql::pg_functions::yields_timestamp(*func),
         Expr::Coalesce(args) | Expr::Least(args) | Expr::Greatest(args) => common_timestamp(args.iter()),
         Expr::NullIf(lhs, _) => yields_timestamp(lhs),
@@ -3986,6 +3999,19 @@ pub fn condition_columns(condition: &Condition) -> Vec<SchemaField> {
         }
     }
     out
+}
+
+/// The column and the list of `__rdb_in_keys(column, n)`
+/// (`rql::key_set`), while the list is held; `None` for anything else.
+pub(crate) fn keys_test(expr: &Expr) -> Option<(&SchemaField, std::sync::Arc<crate::core::rql::key_set::KeySet>)> {
+    let Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::More(index)), args) = expr else { return None };
+    if !crate::core::rql::pg_functions::is_keys_test(*index) {
+        return None;
+    }
+    let [Expr::Column(field), id] = args.as_slice() else { return None };
+    let Expr::Literal { bytes, db_type } = id else { return None };
+    let id = as_i64(&Value::Data { bytes: bytes.clone(), db_type: db_type.clone() })?;
+    Some((field, crate::core::rql::key_set::find(id as u64)?))
 }
 
 pub fn columns_of(expr: &Expr) -> Vec<SchemaField> {
@@ -8636,7 +8662,7 @@ pub(crate) fn as_i64_bytes(db_type: &DbType, bytes: &[u8]) -> Option<i64> {
 /// A number as the double PostgreSQL converts it to when it meets a float:
 /// a `real` widened exactly, an integer or a NUMERIC rounded to the nearest
 /// double (`numeric_float8` goes through the text, `strtod`).
-fn nearest_double(t: &DbType, bytes: &[u8]) -> Option<f64> {
+pub(crate) fn nearest_double(t: &DbType, bytes: &[u8]) -> Option<f64> {
     Some(match t {
         DbType::F64 => f64::from_le_bytes(bytes.try_into().ok()?),
         DbType::F32 => f64::from(f32::from_le_bytes(bytes.try_into().ok()?)),

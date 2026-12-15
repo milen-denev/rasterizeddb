@@ -77,6 +77,8 @@
 //! Key order is therefore canonical rather than as-written — also PostgreSQL's
 //! behaviour, and what makes two equal documents equal as bytes.
 
+pub mod jsonpath;
+
 use serde_json::{Map, Value};
 
 const TAG_NULL: u8 = 0x00;

@@ -232,11 +232,38 @@ async fn execute_join_with(
             (spec, needed.saturating_mul(factor).clamp(64, JOIN_PAGE_CAP), plan.limit.unwrap_or(0))
         })
     });
+    // A shredded JSON column projected through the join has to be hydrated in
+    // the projected rows (below), which needs them decoded. Everything else is
+    // serialized straight from the tuples, or folded straight from them.
+    // Only an item that reads a column: a computed one's field is named after
+    // its alias, which may match a shredded column it never read.
+    let has_shadow_json = plan.items.iter().any(|item| {
+        item.reads_column()
+            && plan.relations.get(item.rel).is_some_and(|relation| {
+                database.schema_view(&relation.table).is_some_and(|v| {
+                    crate::core::rql::json_map::shadow_for(&item.field.name, &v.schema().json_columns)
+                        .is_some()
+                })
+            })
+    });
+    // The relation folded ahead of the join, scanned last, and its groups
+    // once it is.
+    let fact = match (&driving, has_shadow_json || legacy_rows) {
+        (None, false) => Box::pin(fact_to_fold(&plan, &database)).await,
+        _ => None,
+    };
+    let mut fact_groups: Option<crate::core::rql::aggregate::Folder<'_>> = None;
     loop {
         // A paged first relation is scanned first: it comes back small, and
         // hands its join keys to the scans of the relations joined to it.
-        let next = match &driving {
-            Some(_) if sets[0].is_none() => Some((0usize, None)),
+        let next = match (&driving, &fact) {
+            (Some(_), _) if sets[0].is_none() => Some((0usize, None)),
+            (None, Some(fact)) => match crate::core::rql::join::next_to_scan(&plan, &sets) {
+                Some((index, _)) if index == fact.fact && sets.iter().filter(|s| s.is_none()).count() > 1 => {
+                    sets.iter().enumerate().position(|(i, s)| s.is_none() && i != index).map(|i| (i, None))
+                }
+                next => next,
+            },
             _ => crate::core::rql::join::next_to_scan(&plan, &sets),
         };
         let Some((index, key_term)) = next else { break };
@@ -339,7 +366,15 @@ async fn execute_join_with(
                     }
                     _ => None,
                 };
-                if let Some(bytes) = from_keys {
+                if from_keys.is_none() && cache && let Some(fold) = fact.as_ref().filter(|f| f.fact == index) {
+                    match Box::pin(fold_fact(fold, &source, predicate, query_fetch.clone(), visibility.clone(), tx)).await {
+                        Ok(groups) => fact_groups = groups,
+                        Err(e) => return error(&e),
+                    }
+                }
+                if let (Some(fold), Some(groups)) = (&fact, &fact_groups) {
+                    crate::core::rql::join_fold::rows_of(fold, groups)
+                } else if let Some(bytes) = from_keys {
                     crate::core::rql::join::note_key_list();
                     crate::core::rql::join::RowSet::from_serialized(bytes)
                 } else if legacy_rows {
@@ -383,7 +418,15 @@ async fn execute_join_with(
             crate::core::database::Relation::Partitioned(pt) => {
                 let visibility =
                     statement_snapshot.get_or_insert_with(|| pt.read_visibility_for(tx)).clone();
-                match crate::core::rql::row_source::RowSource::partitioned_with(
+                if let Some(fold) = fact.as_ref().filter(|f| f.fact == index) {
+                    match Box::pin(fold_fact(fold, &source, &relation.predicate, query_fetch.clone(), visibility.clone(), tx)).await {
+                        Ok(groups) => fact_groups = groups,
+                        Err(e) => return error(&e),
+                    }
+                }
+                if let (Some(fold), Some(groups)) = (&fact, &fact_groups) {
+                    crate::core::rql::join_fold::rows_of(fold, groups)
+                } else { match crate::core::rql::row_source::RowSource::partitioned_with(
                     pt.clone(),
                     &relation.predicate,
                     visibility,
@@ -399,7 +442,7 @@ async fn execute_join_with(
                         .await
                         .map_err(|e| e.to_string())
                         .and_then(crate::core::rql::join::RowSet::from_serialized),
-                }
+                } }
             }
         };
         match set {
@@ -424,20 +467,17 @@ async fn execute_join_with(
             return error(&e);
         }
     };
-    // A shredded JSON column projected through the join has to be hydrated in
-    // the projected rows (below), which needs them decoded. Everything else is
-    // serialized straight from the tuples, or folded straight from them.
-    // Only an item that reads a column: a computed one's field is named after
-    // its alias, which may match a shredded column it never read.
-    let has_shadow_json = plan.items.iter().any(|item| {
-        item.reads_column()
-            && plan.relations.get(item.rel).is_some_and(|relation| {
-                database.schema_view(&relation.table).is_some_and(|v| {
-                    crate::core::rql::json_map::shadow_for(&item.field.name, &v.schema().json_columns)
-                        .is_some()
-                })
-            })
-    });
+    if let (Some(fold), Some(groups), Some(agg)) = (&fact, &fact_groups, plan.aggregate.as_ref()) {
+        crate::core::rql::join_fold::note();
+        let mut result = vec![2u8];
+        return match crate::core::rql::join::fold_joined_groups(&plan, agg, &combined, fold, groups, &mut result) {
+            Ok(()) => result,
+            Err(e) => {
+                error!("Aggregate over join failed: {}", e);
+                error(&e)
+            }
+        };
+    }
     if !has_shadow_json && !legacy_rows {
         return match plan.aggregate.as_ref() {
             Some(agg) => {
@@ -746,7 +786,69 @@ async fn run_subquery_for(
     tx: TxId,
     need: SubqueryNeed,
 ) -> Result<Vec<crate::core::row::row::Row>, String> {
-    run_subquery_scaled(sql, database, tx, need, true).await.map(|(rows, _)| rows)
+    let grouped = match need {
+        SubqueryNeed::Membership => Box::pin(values_by_groups(sql, database)).await,
+        _ => None,
+    };
+    run_subquery_scaled(grouped.as_deref().unwrap_or(sql), database, tx, need, true).await.map(|(rows, _)| rows)
+}
+
+/// `SELECT c FROM t WHERE …`, asked only which values `c` has, as the same
+/// statement `GROUP BY c`: the values are folded from the scan's cells,
+/// where every row of `t` was built and its value then looked for among
+/// those seen. `None` for anything but one plain column, of a type whose
+/// equal values are one value however they are compared, of one ordinary
+/// table large enough to tell, or for a column no two rows of which share a
+/// value.
+async fn values_by_groups(sql: &str, database: &Arc<Database>) -> Option<String> {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::join::find_keyword;
+    const LEAST_SLOTS: u64 = 20_000;
+    let sql = sql.trim().trim_end_matches(';').trim_end();
+    if !crate::core::sql_scan::starts_with_keyword(sql, "SELECT") {
+        return None;
+    }
+    let from = find_keyword(sql, "FROM", 0)?;
+    let list = sql["SELECT".len()..from].trim();
+    let list = crate::core::rql::lexer_query::leading_word(list, "DISTINCT").unwrap_or(list).trim();
+    let name = |text: &str| !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') && !text.as_bytes()[0].is_ascii_digit();
+    let column = list.rsplit('.').next()?;
+    if list.split('.').count() > 2 || !list.split('.').all(name) {
+        return None;
+    }
+    if ["GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT", "JOIN"]
+        .iter()
+        .any(|k| find_keyword(sql, k, from).is_some())
+    {
+        return None;
+    }
+    // `t`, `t x` or `t AS x`.
+    let filter = find_keyword(sql, "WHERE", from).unwrap_or(sql.len());
+    let words: Vec<&str> = sql[from + "FROM".len()..filter].split_whitespace().collect();
+    let (table, label) = match words.as_slice() {
+        [table] => (*table, *table),
+        [table, alias] => (*table, *alias),
+        [table, word, alias] if word.eq_ignore_ascii_case("AS") => (*table, *alias),
+        _ => return None,
+    };
+    if !name(table) || !name(label) || (list.contains('.') && !list.split('.').next()?.eq_ignore_ascii_case(label)) {
+        return None;
+    }
+    let source = database.relation_for(table, owner(), TableMode::AccessShare).await.ok()??;
+    let crate::core::database::Relation::Plain(plain) = &source else { return None };
+    let schema = source.schema();
+    let field = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column))?;
+    let exact = matches!(
+        field.db_type,
+        DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U8 | DbType::U16 | DbType::U32 | DbType::UUID
+    );
+    let unique = field.is_unique
+        || schema.primary_key.as_deref().is_some_and(|k| k.eq_ignore_ascii_case(column))
+        || schema.unique_keys.iter().any(|k| matches!(k.columns.as_slice(), [only] if only.eq_ignore_ascii_case(column)));
+    if !exact || unique || !schema.json_columns.is_empty() || plain.row_slots().await.ok()? < LEAST_SLOTS {
+        return None;
+    }
+    Some(format!("SELECT {list} {} GROUP BY {list}", &sql[from..]))
 }
 
 /// [`run_subquery_for`], also returning the scale each output column's
@@ -1397,6 +1499,116 @@ pub(crate) fn rest_of_conjunction(filter: &str, term: std::ops::Range<usize>) ->
         (true, false) => Some(after.to_string()),
         (false, false) => Some(format!("{before} AND {after}")),
     }
+}
+
+/// `operand [NOT] IN (rows)` as a test of a set the statement holds
+/// (`key_set`), and where the operand begins: the text from there to the
+/// end of the list is what it replaces.
+///
+/// `None`, for the list to be written out, unless the operand is an integer
+/// column of the one ordinary table a `SELECT` reads, the `IN` is in its
+/// `WHERE`, and the list is not so short beside the table that looking its
+/// values up in an index could be the better.
+async fn in_keys(
+    current: &str,
+    found: &crate::core::rql::subquery::InSubquery,
+    rows: &[crate::core::row::row::Row],
+    database: &Arc<Database>,
+) -> Option<(usize, String)> {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::join::find_keyword;
+    const SLOTS_A_KEY: u64 = 200;
+    if !crate::core::rql::key_set::enabled() {
+        return None;
+    }
+    let statement = crate::core::cancel::current()?;
+    let head = current[..found.negated_start.unwrap_or(found.start)].trim_end();
+    let head = match found.negated_start {
+        Some(_) => head,
+        None => {
+            let n = head.len().checked_sub(2).filter(|&n| head.is_char_boundary(n) && head[n..].eq_ignore_ascii_case("IN"))?;
+            current[..n].trim_end()
+        }
+    };
+    let operand_at = head
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| c.is_ascii_alphanumeric() || matches!(c, '_' | '.'))
+        .last()
+        .map(|(i, _)| i)?;
+    let operand = &head[operand_at..];
+    // The whole operand: not `a + b`, `-b` or `x::int`.
+    let before = head[..operand_at].trim_end();
+    let opens = before.ends_with('(')
+        || ["WHERE", "AND", "OR", "NOT"].iter().any(|k| {
+            before.len() > k.len()
+                && before.is_char_boundary(before.len() - k.len())
+                && before[before.len() - k.len()..].eq_ignore_ascii_case(k)
+                && !before[..before.len() - k.len()].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+        });
+    let name = |text: &str| !text.is_empty() && !text.as_bytes()[0].is_ascii_digit();
+    if !opens || operand.split('.').count() > 2 || !operand.split('.').all(name) {
+        return None;
+    }
+    let branch = set_op_branch_at(current, found.start);
+    if branch.len() != current.len() || !crate::core::sql_scan::starts_with_keyword(current.trim_start(), "SELECT") {
+        return None;
+    }
+    let from = find_keyword(current, "FROM", 0)?;
+    let filter = find_keyword(current, "WHERE", from)?;
+    if filter + 5 > operand_at
+        || ["GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"]
+            .iter()
+            .any(|k| find_keyword(current, k, filter).is_some_and(|at| at < operand_at))
+    {
+        return None;
+    }
+    // `t`, `t x` or `t AS x`.
+    let words: Vec<&str> = current[from + "FROM".len()..filter].split_whitespace().collect();
+    let (table, label) = match words.as_slice() {
+        [table] => (*table, *table),
+        [table, alias] => (*table, *alias),
+        [table, word, alias] if word.eq_ignore_ascii_case("AS") => (*table, *alias),
+        _ => return None,
+    };
+    let plain_name = |text: &str| name(text) && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !plain_name(table) || !plain_name(label) {
+        return None;
+    }
+    let column = match operand.split_once('.') {
+        Some((of, column)) if of.eq_ignore_ascii_case(label) => column,
+        Some(_) => return None,
+        None => operand,
+    };
+    let source = database.relation_for(table, owner(), TableMode::AccessShare).await.ok()??;
+    let crate::core::database::Relation::Plain(plain) = &source else { return None };
+    let schema = source.schema();
+    let field = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column))?;
+    if !matches!(field.db_type, DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64)
+        || plain.row_slots().await.ok()? > rows.len() as u64 * SLOTS_A_KEY
+    {
+        return None;
+    }
+    let mut keys = Vec::with_capacity(rows.len());
+    let mut has_null = false;
+    for row in rows {
+        let [column] = row.columns.as_slice() else { return None };
+        match integer_key(column) {
+            Some(key) => keys.push(key as i64),
+            None if column.column_type == DbType::NULL => has_null = true,
+            None => return None,
+        }
+    }
+    statement.charge(crate::core::rql::key_set::KeySet::bytes_for(keys.len()));
+    let set = crate::core::rql::key_set::KeySet::new(&keys, has_null);
+    let test = format!(
+        "({}({operand}, {}) = {})",
+        crate::core::rql::key_set::FUNCTION,
+        set.id(),
+        found.negated_start.is_none()
+    );
+    statement.hold(set);
+    Some((operand_at, test))
 }
 
 /// `rows`, the answer of `found`'s inner query, without the rows no outer
@@ -2946,6 +3158,14 @@ pub async fn substitute_in_subqueries(
             },
             Err(e) => return Err(e),
         };
+        // A long one over one table's integer column stays a set
+        // (`key_set`), tested where the rows are read.
+        if rows.len() >= SEMI_JOIN_AT
+            && let Some((at, test)) = Box::pin(in_keys(&current, &found, &rows, database)).await
+        {
+            current = format!("{}{}{}", &current[..at], test, &current[found.end..]);
+            continue;
+        }
         // A long list of integer keys is cut to the ones an outer row can
         // hold before it is written out (`semi_join_probe`).
         let rows = if rows.len() >= SEMI_JOIN_AT && crate::simds::cpu::kernels_enabled() {
@@ -7454,7 +7674,7 @@ async fn retype_using(
     }
     const AGGREGATES: &[&str] = &[
         "COUNT", "SUM", "AVG", "MIN", "MAX", "STRING_AGG", "ARRAY_AGG", "JSON_AGG", "JSONB_AGG", "BOOL_AND", "BOOL_OR",
-        "EVERY", "STDDEV", "VARIANCE",
+        "EVERY", "STDDEV", "VARIANCE", "BIT_AND", "BIT_OR", "BIT_XOR", "ANY_VALUE",
     ];
     if words.iter().enumerate().any(|(i, w)| w == "OVER" && i > 0) {
         return Err("window functions are not allowed in transform expressions".to_string());
@@ -17015,15 +17235,33 @@ fn fold_cells(
     chunks: &[crate::core::processor::column_scan::ColumnChunk],
     out: &mut Vec<u8>,
 ) -> Result<(), String> {
+    folded_cells(plan, sources, chunks, false)?.expect("folded to the end").finish_into(out)
+}
+
+/// [`fold_cells`], unfinished. `repeats`: the caller wants the groups only
+/// when they are few beside the rows, and gets `None` as soon as they are
+/// not.
+fn folded_cells<'p>(
+    plan: &'p crate::core::rql::aggregate::AggregatePlan,
+    sources: &crate::core::rql::aggregate::CellSources,
+    chunks: &[crate::core::processor::column_scan::ColumnChunk],
+    repeats: bool,
+) -> Result<Option<crate::core::rql::aggregate::Folder<'p>>, String> {
     use crate::core::rql::aggregate::Folder;
     let total: usize = chunks.iter().map(|c| c.rows).sum();
     let mut folder = Folder::new(plan);
     let threads = fold_threads();
+    let too_many = |groups: usize, rows: usize| repeats && groups > 1024 && groups.saturating_mul(4) > rows;
     if threads <= 1 || chunks.len() <= 1 || (total as u64) < PARALLEL_FOLD_MIN_ROWS {
+        let mut rows = 0;
         for chunk in chunks {
             folder.push_chunk(sources, chunk)?;
+            rows += chunk.rows;
+            if too_many(folder.groups(), rows) {
+                return Ok(None);
+            }
         }
-        return folder.finish_into(out);
+        return Ok(Some(folder));
     }
     let runs: Vec<&[crate::core::processor::column_scan::ColumnChunk]> =
         chunks.chunks(chunks.len().div_ceil(threads)).collect();
@@ -17031,11 +17269,14 @@ fn fold_cells(
         folder.push_chunk(sources, chunk)?;
     }
     let rest = &runs[1..];
+    if too_many(folder.groups(), runs[0].iter().map(|c| c.rows).sum()) {
+        return Ok(None);
+    }
     if folder.groups().saturating_mul(runs.len()).saturating_mul(4) > total {
         for chunk in rest.iter().copied().flatten() {
             folder.push_chunk(sources, chunk)?;
         }
-        return folder.finish_into(out);
+        return Ok(Some(folder));
     }
     let folded: Vec<Result<Folder<'_>, String>> = std::thread::scope(|scope| {
         // No aggregate folded here reads the statement's clock (none has a
@@ -17064,7 +17305,97 @@ fn fold_cells(
     for part in folded {
         folder.merge(part?);
     }
-    folder.finish_into(out)
+    Ok(Some(folder))
+}
+
+/// The relation of `plan` to fold ahead of the join
+/// ([`crate::core::rql::join_fold`]), and how; `None` when none may be, or
+/// none is large enough beside the rest for it to pay.
+async fn fact_to_fold(
+    plan: &crate::core::rql::join::JoinPlan,
+    database: &Arc<Database>,
+) -> Option<crate::core::rql::join_fold::FactFold> {
+    use crate::core::database::Relation;
+    use crate::core::rql::join_fold;
+    if !join_fold::enabled()
+        || plan.aggregate.is_none()
+        || !crate::core::processor::column_scan::enabled()
+        || crate::core::rql::aggregate::cluster_fold_pending()
+    {
+        return None;
+    }
+    let mut slots = Vec::with_capacity(plan.relations.len());
+    let mut relations = Vec::with_capacity(plan.relations.len());
+    for relation in &plan.relations {
+        let source = database.relation_for(&relation.table, owner(), TableMode::AccessShare).await.ok()??;
+        slots.push(match &source {
+            Relation::Plain(table) => table.row_slots().await.ok()?,
+            // Its rows are its partitions'; a table is partitioned for
+            // being large.
+            Relation::Partitioned(_) => u64::MAX / 8,
+        });
+        relations.push(source);
+    }
+    let fact = (0..slots.len()).max_by_key(|i| slots[*i])?;
+    let others = slots.iter().enumerate().filter(|(i, _)| *i != fact).fold(0u64, |sum, (_, s)| sum.saturating_add(*s));
+    if !join_fold::worthwhile(slots[fact], others) {
+        return None;
+    }
+    let schema = relations[fact].schema();
+    if !schema.json_columns.is_empty() {
+        return None;
+    }
+    let fold = join_fold::plan_for(plan, fact, schema)?;
+    // A relation its own predicate narrows through an index hands its few
+    // keys to the others' scans; that is the better order, and the rows too
+    // few to be worth folding.
+    let predicate = &plan.relations[fact].predicate;
+    if !predicate.is_empty() {
+        match &relations[fact] {
+            Relation::Plain(table) => {
+                if matches!(table.build_candidates(predicate, None).await, Ok(Some(_))) {
+                    return None;
+                }
+            }
+            Relation::Partitioned(_) => return None,
+        }
+    }
+    Some(fold)
+}
+
+/// Scans the fact's cells and folds them; `None` when the fold does not read
+/// its rows as cells, or its keys hardly repeat.
+#[allow(clippy::too_many_arguments)]
+async fn fold_fact<'f>(
+    fold: &'f crate::core::rql::join_fold::FactFold,
+    source: &crate::core::database::Relation,
+    predicate: &str,
+    query_fetch: crate::core::row::row::RowFetch,
+    visibility: crate::core::mvcc::Visibility,
+    tx: TxId,
+) -> Result<Option<crate::core::rql::aggregate::Folder<'f>>, String> {
+    use crate::core::database::Relation;
+    use crate::core::processor::column_scan::CellLayout;
+    let schema = source.schema();
+    let fetch = crate::core::rql::join::fetch_for(&fold.reads, &schema.fields);
+    let Some(layout) = CellLayout::of(&fetch) else { return Ok(None) };
+    let Some(sources) = crate::core::rql::aggregate::cell_sources(&fold.plan, &layout, &null_flag_pairs(schema)) else {
+        return Ok(None);
+    };
+    let layout = std::sync::Arc::new(layout);
+    let chunks = match source {
+        Relation::Plain(table) => {
+            table.query_columns_with_visibility(predicate, &schema.fields, query_fetch, layout, visibility, true).await
+        }
+        Relation::Partitioned(pt) => {
+            match crate::core::rql::row_source::RowSource::partitioned_with(pt.clone(), predicate, visibility) {
+                Ok(source) => source.query_columns(predicate, &schema.fields, query_fetch, layout, tx).await,
+                Err(e) => Err(e),
+            }
+        }
+    }
+    .map_err(|e| e.to_string())?;
+    folded_cells(&fold.plan, &sources, &chunks, true)
 }
 
 /// Splits a scan's serialized rows into contiguous parts for a parallel fold:
@@ -30281,6 +30612,21 @@ async fn execute_query_rows_body(
                                             result.extend_from_slice(e.as_bytes());
                                             return result;
                                         }
+                                    }
+                                }
+                                // Only each partition's first rows are read
+                                // (`WindowSpec::first`): the rest go before
+                                // they are ordered and built.
+                                let keep = crate::core::rql::window::rows_read(
+                                    computed.iter().map(|(_, spec, values)| (&**spec, values.as_slice())),
+                                );
+                                if let Some(keep) = keep {
+                                    use crate::core::rql::window::only;
+                                    kept = only(kept, &keep);
+                                    kept_literals = only(std::mem::take(&mut kept_literals), &keep);
+                                    kept_keys = only(std::mem::take(&mut kept_keys), &keep);
+                                    for (_, _, values) in computed.iter_mut() {
+                                        *values = only(std::mem::take(values), &keep);
                                     }
                                 }
                                 // `ORDER BY id, rnk`: every key, now that the

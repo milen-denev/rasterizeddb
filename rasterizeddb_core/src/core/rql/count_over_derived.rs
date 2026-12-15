@@ -93,6 +93,14 @@ fn count_prefix(prefix: &str) -> Option<&str> {
     Some(&trimmed[..trimmed.len() - 4])
 }
 
+/// Whether `sql` is `SELECT count(*) [AS name] FROM (…) alias` and nothing
+/// more, the derived table being the text at `start..end`: what its rows
+/// hold is not read, only how many there are.
+pub(crate) fn counts_all_of(sql: &str, start: usize, end: usize) -> bool {
+    let after = sql[end..].trim();
+    (after.is_empty() || after == ";") && count_prefix(&sql[..start]).is_some()
+}
+
 /// The statement as a count of the derived table's FROM and WHERE, when it
 /// is that shape and the rewrite keeps its answer; `None` otherwise.
 pub fn rewrite(sql: &str) -> Option<String> {
@@ -135,6 +143,14 @@ pub fn rewrite(sql: &str) -> Option<String> {
         return None;
     }
     Some(format!("{}{}", head, inner[from_at..order_at].trim_end()))
+}
+
+/// The select list of a statement [`counts_all_of`] answers for, reading the
+/// count from the column `count` of `relation`.
+pub(crate) fn read_count_from(sql: &str, start: usize, relation: &str) -> Option<String> {
+    let head = count_prefix(&sql[..start])?;
+    let name = head[head.rfind(')')? + 1..].trim();
+    Some(format!("SELECT \"count\" {} FROM {relation}", if name.is_empty() { "AS \"count\"" } else { name }))
 }
 
 #[cfg(test)]

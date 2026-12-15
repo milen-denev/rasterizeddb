@@ -1535,11 +1535,17 @@ async fn a_long_in_subquery_cut_by_the_outer_keys_answers_the_same() {
     ];
     let (probes0, cut0) = semi_join_stats();
     let mut with_rows = 0;
+    use crate::core::rql::key_set;
     for sql in statements {
+        // The list written out whole, cut by the probe, and kept as a set.
+        key_set::set_enabled(false);
         crate::simds::cpu::set_kernels_enabled(false);
         let off = run(&db, sql).await;
         crate::simds::cpu::set_kernels_enabled(true);
         let on = run(&db, sql).await;
+        key_set::set_enabled(true);
+        let held = run(&db, sql).await;
+        assert!(held == off, "{sql}: the set changed the answer ({} bytes with it, {} without)", held.len(), off.len());
         assert!(on == off, "{sql}: the probe changed the answer ({} bytes on, {} off)", on.len(), off.len());
         assert!(on.first() != Some(&3), "{sql}: {}", String::from_utf8_lossy(&on));
         with_rows += usize::from(on.len() > 16);

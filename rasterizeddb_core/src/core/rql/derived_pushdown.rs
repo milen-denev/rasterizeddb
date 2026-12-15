@@ -31,6 +31,11 @@
 //!   would be matched by the join and not by the list, or the reverse);
 //! - few keys.
 //!
+//! A ranking the statement reads only the start of (`row_number() OVER (…)
+//! AS rn` under `WHERE rn <= 3`, or `AND x.rn = 1` in the join's `ON`) is cut
+//! there as well: each partition's first rows are found without sorting it,
+//! and only they are built ([`first_rows_only`]).
+//!
 //! A row the predicate removes could not have joined (or passed the
 //! `WHERE`), so the statement's own join and `WHERE`, which still run,
 //! decide the same rows. Anything this cannot read is left as written.
@@ -276,10 +281,20 @@ fn literals_only(list: &str) -> bool {
     any
 }
 
+/// The WHERE of the SELECT whose FROM holds `after`: not one past a set
+/// operator, which is another branch's.
+fn own_where(statement: &str, after: usize) -> Option<&str> {
+    let (start, _, text) = clause(statement, "WHERE", after, AFTER_WHERE)?;
+    let other_branch = ["UNION", "INTERSECT", "EXCEPT"]
+        .iter()
+        .any(|word| find_keyword(statement, word, after).is_some_and(|at| at < start));
+    (!other_branch).then_some(text)
+}
+
 /// The statement's own top-level WHERE conjuncts `alias.column IN (literals)`
 /// and `alias.column = literal`: (column, the list's SQL).
 pub(crate) fn literal_predicates(statement: &str, after: usize, alias: &str) -> Vec<(String, String)> {
-    let Some((_, _, text)) = clause(statement, "WHERE", after, AFTER_WHERE) else { return Vec::new() };
+    let Some(text) = own_where(statement, after) else { return Vec::new() };
     let prefix = format!("{}.", normal(alias));
     let mut out = Vec::new();
     for term in crate::core::rql::join::split_conjuncts(text) {
@@ -307,27 +322,26 @@ pub(crate) fn literal_predicates(statement: &str, after: usize, alias: &str) -> 
     out
 }
 
-/// The equalities of the derived table's own `ON` (it is a JOIN's right
-/// side, at `start..end` of `statement`): (other item's label, its column,
-/// the derived table's column). Empty when it is not joined so, or the
-/// join is one that may keep its unmatched rows (RIGHT, FULL).
-pub(crate) fn join_equalities(statement: &str, start: usize, end: usize, alias: &str) -> Vec<(String, String, String)> {
+/// The `ON` of the join whose right side is at `start..end` of `statement`.
+/// `None` when it is not joined so, or the join is one that may keep its
+/// unmatched rows (RIGHT, FULL).
+fn own_on(statement: &str, start: usize, end: usize) -> Option<&str> {
     let before = statement[..start].trim_end();
     let upper = before.to_ascii_uppercase();
     if !upper.ends_with("JOIN") {
-        return Vec::new();
+        return None;
     }
     let head = upper[..upper.len() - 4].trim_end();
     let head = head.strip_suffix("OUTER").map(str::trim_end).unwrap_or(head);
     if head.ends_with("RIGHT") || head.ends_with("FULL") || head.ends_with("CROSS") || head.ends_with("NATURAL") {
-        return Vec::new();
+        return None;
     }
     let rest = &statement[end..];
     let trimmed = rest.trim_start();
     if !trimmed.get(..2).is_some_and(|o| o.eq_ignore_ascii_case("ON"))
         || trimmed.as_bytes().get(2).is_some_and(|b| crate::core::sql_scan::is_identifier_byte(*b))
     {
-        return Vec::new();
+        return None;
     }
     let on_at = end + (rest.len() - trimmed.len()) + 2;
     let mut stop = statement.trim_end().trim_end_matches(';').len();
@@ -339,12 +353,18 @@ pub(crate) fn join_equalities(statement: &str, start: usize, end: usize, alias: 
         }
     }
     let condition = statement[on_at..stop].trim();
-    let condition = match condition.strip_prefix('(') {
+    Some(match condition.strip_prefix('(') {
         Some(inner) if crate::core::rql::expr::matching_paren(condition, 0) == Some(condition.len() - 1) => {
             &inner[..inner.len() - 1]
         }
         _ => condition,
-    };
+    })
+}
+
+/// The equalities of the derived table's own `ON` ([`own_on`]): (other
+/// item's label, its column, the derived table's column).
+pub(crate) fn join_equalities(statement: &str, start: usize, end: usize, alias: &str) -> Vec<(String, String, String)> {
+    let Some(condition) = own_on(statement, start, end) else { return Vec::new() };
     let mine = format!("{}.", normal(alias));
     let mut out = Vec::new();
     for term in crate::core::rql::join::split_conjuncts(condition) {
@@ -368,6 +388,212 @@ pub(crate) fn join_equalities(statement: &str, start: usize, end: usize, alias: 
     }
     out
 }
+
+/// 0 until the environment is read, then 1 for on and 2 for off.
+static FIRST_ROWS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// On unless the server was started with `RDB_WINDOW_FIRST=0`.
+fn first_rows_enabled() -> bool {
+    use std::sync::atomic::Ordering;
+    match FIRST_ROWS.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = std::env::var_os("RDB_WINDOW_FIRST").is_none_or(|v| v != "0");
+            FIRST_ROWS.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+/// For a test that runs one statement both ways.
+#[doc(hidden)]
+pub fn set_first_rows(on: bool) {
+    FIRST_ROWS.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `column <= n`, `column < n`, `column = n` or the same turned around, over
+/// a whole number: the column as written, and the largest value it can have.
+fn upper_bound(term: &str) -> Option<(String, i64)> {
+    let term = term.trim();
+    let term = match term.strip_prefix('(') {
+        Some(inner) if crate::core::rql::expr::matching_paren(term, 0) == Some(term.len() - 1) => inner[..inner.len() - 1].trim(),
+        _ => term,
+    };
+    let at = term.find(['<', '>', '='])?;
+    let width = if term[at + 1..].starts_with(['=', '>']) { 2 } else { 1 };
+    let (left, op, right) = (term[..at].trim(), &term[at..at + width], term[at + width..].trim());
+    if left.ends_with('!') {
+        return None;
+    }
+    let number = |text: &str| -> Option<i64> {
+        let digits = match text.split_once("::") {
+            Some((digits, ty)) => {
+                let ty = ty.trim().to_ascii_lowercase();
+                ["bigint", "integer", "int", "int8", "int4"].contains(&ty.as_str()).then(|| digits.trim())?
+            }
+            None => text,
+        };
+        digits.bytes().all(|b| b.is_ascii_digit()).then(|| digits.parse().ok())?
+    };
+    let (column, op, n) = match (number(left), number(right)) {
+        (None, Some(n)) => (left, op, n),
+        (Some(n), None) => (right, match op { ">=" => "<=", ">" => "<", "=" => "=", _ => return None }, n),
+        _ => return None,
+    };
+    let most = match op {
+        "<=" | "=" => n,
+        "<" => n - 1,
+        _ => return None,
+    };
+    is_column(column).then(|| (column.to_string(), most))
+}
+
+/// The largest values the statement reads of the columns of the item at
+/// `start..end`, from its own WHERE and the item's `ON`.
+fn upper_bounds(statement: &str, start: usize, end: usize, alias: &str) -> Vec<(String, i64)> {
+    let mine = format!("{}.", normal(alias));
+    let mut out = Vec::new();
+    let mut read = |text: &str, unqualified: bool| {
+        for term in crate::core::rql::join::split_conjuncts(text) {
+            let Some((column, most)) = upper_bound(&term) else { continue };
+            if normal(&column).starts_with(&mine) || (unqualified && !column.contains('.')) {
+                out.push((column.rsplit('.').next().unwrap_or(&column).trim().trim_matches('"').to_string(), most));
+            }
+        }
+    };
+    if let Some(text) = own_where(statement, end) {
+        // A name with no qualifier is this item's when there is no other.
+        let before = statement[..start].trim_end();
+        let alone = before.len() >= 4
+            && before.as_bytes()[before.len() - 4..].eq_ignore_ascii_case(b"FROM")
+            && find_keyword(statement, "WHERE", end).is_some_and(|at| statement[end..at].trim().is_empty());
+        read(text, alone);
+    }
+    if let Some(text) = own_on(statement, start, end) {
+        read(text, false);
+    }
+    out
+}
+
+/// `body` with the ranking its output column `column` is cut to its first
+/// `most` (`window::first_rows`). `None` when the column is not a ranking by
+/// itself, or the body reads its rows in some way that would miss the others
+/// (a limit, a set operation, a grouping).
+fn with_first_rows(body: &str, column: &str, most: i64) -> Option<String> {
+    for word in ["LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT", "WINDOW", "GROUP", "HAVING"] {
+        if find_keyword(body, word, 0).is_some() {
+            return None;
+        }
+    }
+    if !body.trim_start().get(..6).is_some_and(|h| h.eq_ignore_ascii_case("SELECT")) {
+        return None;
+    }
+    let list = list_without_distinct(crate::core::rql::cte::select_list_of(body)?)?;
+    let want = normal(column);
+    let mut found: Option<String> = None;
+    for item in crate::core::sql_scan::split_top_level(list, b',') {
+        let (expr, alias) = crate::core::rql::join::split_expr_alias(item.trim());
+        let expr = expr.trim();
+        let name = match &alias {
+            Some(a) => normal(a),
+            None => normal(expr.split('(').next().unwrap_or(expr)),
+        };
+        if name == want {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(expr.to_string());
+        }
+    }
+    let expr = found?;
+    let open = expr.find('(')?;
+    let name = expr[..open].trim();
+    if !["row_number", "rank", "dense_rank"].iter().any(|f| name.eq_ignore_ascii_case(f)) {
+        return None;
+    }
+    let rest = expr[open + 1..].trim_start().strip_prefix(')')?.trim_start();
+    if !rest.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("OVER")) {
+        return None;
+    }
+    let window = rest[4..].trim_start();
+    if !window.starts_with('(') || crate::core::rql::expr::matching_paren(window, 0) != Some(window.len() - 1) {
+        return None;
+    }
+    let inside = window[1..window.len() - 1].trim();
+    // `OVER (w …)` builds on a named window; a frame is there already.
+    let starts = |word: &str| inside.get(..word.len()).is_some_and(|w| w.eq_ignore_ascii_case(word));
+    if !(inside.is_empty() || starts("PARTITION") || starts("ORDER"))
+        || ["ROWS", "RANGE", "GROUPS"].iter().any(|w| find_keyword(inside, w, 0).is_some())
+        || body.matches(expr.as_str()).count() != 1
+    {
+        return None;
+    }
+    let cut = format!("{name}() OVER ({inside} ROWS FIRST {})", most.max(0));
+    Some(body.replacen(expr.as_str(), &cut, 1))
+}
+
+/// `body`, the item at `start..end` of `statement`, with its rankings cut to
+/// the rows the statement reads; `None` when it reads them all.
+pub(crate) fn first_rows_only(statement: &str, start: usize, end: usize, body: &str, alias: &str) -> Option<String> {
+    if !first_rows_enabled() || find_word(body, "OVER").is_empty() {
+        return None;
+    }
+    upper_bounds(statement, start, end, alias)
+        .into_iter()
+        .find_map(|(column, most)| with_first_rows(body, &column, most))
+}
+
+/// [`first_rows_only`] for a `WITH` body: `statement` is the query after the
+/// `WITH`, the body's name in it replaced by `marker`, which nothing else
+/// in it spells. Only when that query reads it once, in its own FROM.
+pub(crate) fn first_rows_of_with(statement: &str, marker: &str, body: &str) -> Option<String> {
+    if !statement.trim_start().get(..6).is_some_and(|h| h.eq_ignore_ascii_case("SELECT")) {
+        return None;
+    }
+    let mut uses = statement.match_indices(marker).map(|(at, _)| at).filter(|at| !statement[at + marker.len()..].starts_with('.'));
+    let start = uses.next()?;
+    if uses.next().is_some() {
+        return None;
+    }
+    let own = ["FROM", "JOIN"].iter().any(|word| {
+        let mut from = 0;
+        while let Some(at) = find_keyword(statement, word, from) {
+            from = at + word.len();
+            if statement[from..].len() - statement[from..].trim_start().len() + from == start {
+                return true;
+            }
+        }
+        false
+    });
+    if !own {
+        return None;
+    }
+    // `r`, `r x`, `r AS x`.
+    let mut end = start + marker.len();
+    let mut alias = marker.to_string();
+    let tail = &statement[end..];
+    let words: Vec<&str> = tail.split_whitespace().take(2).collect();
+    let named = match words.as_slice() {
+        [first, second, ..] if first.eq_ignore_ascii_case("AS") => Some(*second),
+        [first, ..] if !AFTER_ITEM.iter().any(|w| first.eq_ignore_ascii_case(w)) => Some(*first),
+        _ => None,
+    };
+    if let Some(name) = named {
+        if !is_column(name) || name.contains('.') {
+            return None;
+        }
+        end += tail.find(name)? + name.len();
+        alias = name.trim_matches('"').to_string();
+    }
+    first_rows_only(statement, start, end, body, &alias)
+}
+
+/// The words that can follow a FROM item with no alias.
+const AFTER_ITEM: &[&str] = &[
+    "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT", "FOR", "ON",
+    "USING", "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "NATURAL", "TABLESAMPLE",
+];
 
 /// How a column compares, for deciding whether a predicate moved onto it
 /// compares as it did where it was written.
@@ -533,7 +759,8 @@ pub(crate) async fn narrowed(
             }
         }
     }
-    out
+    let cut = first_rows_only(statement, start, end, out.as_deref().unwrap_or(body), alias);
+    cut.or(out)
 }
 
 #[cfg(test)]
@@ -627,5 +854,93 @@ mod tests {
             literal_predicates(w, after, "x"),
             vec![("k".to_string(), "CAST('a' AS UUID), CAST('b' AS UUID)".to_string()), ("a".to_string(), "'q'".to_string())]
         );
+    }
+
+    /// The body of `sql`'s derived table as it is cut, if it is.
+    fn cut(sql: &str) -> Option<String> {
+        let (start, end, body, alias) = crate::core::rql::cte::next_derived_table(sql).expect("a derived table");
+        first_rows_only(sql, start, end, &body, &alias)
+    }
+
+    const RANKED: &str = "SELECT v.k, row_number() OVER (PARTITION BY v.k ORDER BY v.n DESC) AS rn FROM v";
+
+    #[test]
+    fn a_ranking_is_cut_to_the_rows_read() {
+        let cut_at = |n: i64| {
+            Some(format!("SELECT v.k, row_number() OVER (PARTITION BY v.k ORDER BY v.n DESC ROWS FIRST {n}) AS rn FROM v"))
+        };
+        for (rest, n) in [
+            ("x WHERE rn <= 3", 3),
+            ("x WHERE x.rn < 3 AND x.k > 5", 2),
+            ("AS x WHERE (x.rn = 1)", 1),
+            ("x WHERE 4 >= x.rn ORDER BY x.k LIMIT 2", 4),
+            ("x WHERE x.rn <= 2::bigint", 2),
+            ("x JOIN a ON a.id = x.k WHERE x.rn = 1", 1),
+            ("x WHERE x.rn < 1", 0),
+        ] {
+            assert_eq!(cut(&format!("SELECT * FROM ({RANKED}) {rest}")), cut_at(n), "{rest}");
+        }
+        for join in ["JOIN", "LEFT JOIN", "LEFT OUTER JOIN"] {
+            let sql = format!("SELECT * FROM a {join} ({RANKED}) x ON x.k = a.id AND x.rn = 1");
+            assert_eq!(cut(&sql), cut_at(1), "{join}");
+        }
+    }
+
+    #[test]
+    fn a_ranking_read_past_its_start_is_left() {
+        for rest in [
+            "x",
+            "x WHERE x.rn > 3",
+            "x WHERE x.rn <> 3",
+            "x WHERE x.rn != 3",
+            "x WHERE x.rn <= 3 OR x.k = 1",
+            "x WHERE NOT x.rn <= 3",
+            "x WHERE x.rn <= x.k",
+            "x WHERE x.rn <= 2.5",
+            "x WHERE x.rn + 1 <= 3",
+            "x WHERE x.k <= 3",
+            // Unqualified, with another item it may belong to.
+            "x JOIN a ON a.id = x.k WHERE rn = 1",
+            // Another branch's WHERE.
+            "x UNION ALL SELECT * FROM w x WHERE x.rn = 1",
+            "x UNION ALL SELECT * FROM w x WHERE rn = 1",
+        ] {
+            assert_eq!(cut(&format!("SELECT * FROM ({RANKED}) {rest}")), None, "{rest}");
+        }
+        for join in ["RIGHT JOIN", "FULL JOIN"] {
+            assert_eq!(cut(&format!("SELECT * FROM a {join} ({RANKED}) x ON x.k = a.id AND x.rn = 1")), None, "{join}");
+        }
+        for body in [
+            "SELECT v.k, row_number() OVER (ORDER BY v.n) AS rn FROM v LIMIT 5",
+            "SELECT v.k, row_number() OVER (ORDER BY v.n) AS rn FROM v UNION ALL SELECT w.k, w.n FROM w",
+            "SELECT v.k, row_number() OVER (ORDER BY v.n) + 1 AS rn FROM v",
+            "SELECT v.k, row_number() OVER w AS rn FROM v WINDOW w AS (ORDER BY v.n)",
+            "SELECT v.k, ntile(4) OVER (ORDER BY v.n) AS rn FROM v",
+            "SELECT v.k, count(*) OVER (ORDER BY v.n) AS rn FROM v",
+            "SELECT DISTINCT ON (v.k) v.k, row_number() OVER (ORDER BY v.n) AS rn FROM v",
+        ] {
+            assert_eq!(cut(&format!("SELECT * FROM ({body}) x WHERE x.rn <= 3")), None, "{body}");
+        }
+    }
+
+    #[test]
+    fn a_with_body_read_once_is_cut() {
+        let m = "__m";
+        for sql in [
+            "SELECT * FROM __m WHERE rn = 1",
+            "SELECT __m.k FROM __m WHERE __m.rn = 1",
+            "SELECT r.k FROM __m r WHERE r.rn = 1",
+            "SELECT r.k FROM a JOIN __m AS r ON r.k = a.id AND r.rn = 1",
+        ] {
+            assert!(first_rows_of_with(sql, m, RANKED).is_some_and(|b| b.contains("ROWS FIRST 1")), "{sql}");
+        }
+        for sql in [
+            "SELECT * FROM __m",
+            "SELECT * FROM __m a JOIN __m b ON a.k = b.k WHERE a.rn = 1",
+            "SELECT (SELECT max(rn) FROM __m WHERE rn = 1) FROM a",
+            "INSERT INTO w SELECT * FROM __m WHERE rn = 1",
+        ] {
+            assert_eq!(first_rows_of_with(sql, m, RANKED), None, "{sql}");
+        }
     }
 }

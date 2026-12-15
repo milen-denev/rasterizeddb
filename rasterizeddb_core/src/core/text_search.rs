@@ -26,6 +26,9 @@
 //! treated as `english`, because refusing it would fail a query over a
 //! distinction this cannot yet act on.
 
+mod extra;
+pub use extra::{headline, phrase_tsquery, query_nodes, query_tree, ts_rank_cd};
+
 /// PostgreSQL's `english.stop`, the words dropped from both sides.
 const STOP_WORDS: &[&str] = &[
     "i",

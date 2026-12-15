@@ -19,8 +19,12 @@ use crate::core::db_type::DbType;
 use crate::core::rql::expr::{Expr, Value};
 use crate::core::rql::pg_numeric::{self as pgn, PgNum};
 
+pub mod more;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PgFunc {
+    /// One a table describes: its index in [`more::MORE`].
+    More(u16),
     /// `ARRAY[e, …]`, the array constructor (`expr::parse` reads it; no
     /// function of this name can be called).
     ArrayCtor,
@@ -635,7 +639,13 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "PG_DATABASE_SIZE" => (PgDatabaseSize, &[1]),
         "PG_SLEEP_FOR" => (PgSleepFor, &[1]),
         "PG_SLEEP_UNTIL" => (PgSleepUntil, &[1]),
-        _ => return None,
+        _ => {
+            return more::find(upper, n).map(|found| {
+                found.map(More).map_err(|()| {
+                    format!("function {}({n} arguments) does not exist", upper.to_ascii_lowercase())
+                })
+            });
+        }
     };
     let variadic_ok = match func {
         Concat | Format | NumNonnulls | NumNulls => n >= 1,
@@ -648,6 +658,10 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         _ => counts.contains(&n),
     };
     if !variadic_ok {
+        // Another form of the name (`random(1, 10)`, `width_bucket(x, array)`).
+        if let Some(Ok(found)) = more::find(upper, n) {
+            return Some(Ok(More(found)));
+        }
         return Some(Err(if matches!(func, JsonBuildObject | JsonBuildObjectText) {
             "argument list must have even number of elements".to_string()
         } else if n == 0 {
@@ -705,6 +719,10 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
     use PgFunc::*;
     let first = || args.first().map(crate::core::rql::expr::static_type).unwrap_or(DbType::NULL);
     match func {
+        More(index) => {
+            let types: Vec<DbType> = args.iter().map(crate::core::rql::expr::static_type).collect();
+            more::answers(index, &types)
+        }
         Strpos | Ascii | JsonbArrayLength | NumNonnulls | NumNulls | Cardinality | WidthBucket | VectorDims => DbType::I32,
         L2Distance | CosineDistance | InnerProduct | NegativeInnerProduct | L1Distance | VectorNorm => DbType::F64,
         Knn | SearchMatch => DbType::BOOL,
@@ -794,7 +812,10 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
 /// Whether `func` yields `json`, text in PostgreSQL's layout, which travels
 /// as text (`expr::yields_json_text`).
 pub fn yields_json_text(func: PgFunc) -> bool {
-    matches!(func, PgFunc::JsonBuildObjectText | PgFunc::JsonBuildArrayText | PgFunc::ToJsonText)
+    match func {
+        PgFunc::More(index) => more::answers(index, &[]) == DbType::JSONTEXT,
+        _ => matches!(func, PgFunc::JsonBuildObjectText | PgFunc::JsonBuildArrayText | PgFunc::ToJsonText),
+    }
 }
 
 /// Whether `func` yields a `timestamp` (without time zone), which shows no
@@ -1846,10 +1867,18 @@ pub fn shown_at(value: Value, scale: u32) -> Value {
     }
 }
 
+/// Whether [`PgFunc::More`]`(index)` is `__rdb_in_keys`.
+pub(crate) fn is_keys_test(index: u16) -> bool {
+    more::MORE.get(index as usize).is_some_and(|f| f.name.eq_ignore_ascii_case(crate::core::rql::key_set::FUNCTION))
+}
+
 /// Calls `func` over its evaluated arguments.
 pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
     use PgFunc::*;
     let non_strict = matches!(func, DomainValue | Int4Range | Int8Range | NumRange | DateRange | TsRange | TstzRange | ArrayCtor | ArraySlice | QuantifiedCmp | Concat | ConcatWs | Format | JsonBuildObject | JsonBuildArray | JsonBuildObjectText | JsonBuildArrayText | NumNonnulls | NumNulls | ToJson | ToJsonText | StringToArray | ArrayToString | ArrayAppend | ArrayPrepend | ArrayCat | ArrayPosition | ArrayRemove | ArrayReplace | ArrayFill | FormatType);
+    if let More(index) = func {
+        return more::eval(index, args);
+    }
     // A `search_text` statement's functions read a row whose text, lexemes
     // or vector may each be NULL.
     match func {
@@ -2010,6 +2039,8 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             text_value(c.to_string())
         }
         StartsWith => data(vec![u8::from(s(0).starts_with(&s(1)))], DbType::BOOL),
+        // `point <-> point`: the operator is written to this name.
+        L2Distance if args.iter().any(|a| a.db_type() == Some(&DbType::POINT)) => more::point_distance(args)?,
         L2Distance | CosineDistance | InnerProduct | NegativeInnerProduct | L1Distance => {
             use crate::core::vector::Metric;
             let metric = match func {
@@ -2503,6 +2534,9 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 let us = days * 86_400_000_000 + parsed.micros_of_day;
                 data(us.to_le_bytes().to_vec(), DbType::DATETIME)
             }
+        }
+        ToChar if matches!(&args[0], Value::Data { db_type: DbType::INTERVAL, .. }) => {
+            text_value(more::to_char_interval(&args[0], &s(1))?)
         }
         ToChar => text_value(to_char(&args[0], &s(1))?),
         Age => {
@@ -3116,7 +3150,9 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             unreachable!("range functions are answered by range_call")
         }
         SearchTerms | SearchTermsSimple | SearchVector | SearchVectorLater | SearchStore | SearchMatch | SearchScore
-        | SearchHighlight | SearchSnippet | JsCall => unreachable!("search functions and a JavaScript call are answered first"),
+        | SearchHighlight | SearchSnippet | JsCall | More(_) => {
+            unreachable!("search functions, a JavaScript call and a described function are answered first")
+        }
     })
 }
 
