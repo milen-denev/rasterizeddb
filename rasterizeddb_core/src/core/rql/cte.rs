@@ -3697,10 +3697,22 @@ async fn materialize_derived_inner(
     // `unnest(…)` — becomes a temporary filled with its rows, as a constant
     // CTE body does: its arguments are constants, so nothing is run.
     for index in 0..16usize {
-        let Some(item) = crate::core::rql::table_functions::next_item(&current) else {
+        let Some(mut item) = crate::core::rql::table_functions::next_item(&current) else {
             break;
         };
         found_any = true;
+        // `unnest(ARRAY[(SELECT …), …])`: a subquery among the arguments is
+        // run first, or its text was read as a column named `select`.
+        let (start, end) = (item.start, item.end);
+        if let Some(text) =
+            Box::pin(crate::core::rql::executor::item_subqueries_as_values(&current[start..end], database, tx)).await?
+        {
+            current.replace_range(start..end, &text);
+            match crate::core::rql::table_functions::next_item(&current) {
+                Some(again) => item = again,
+                None => break,
+            }
+        }
         let computed = match crate::core::rql::table_functions::compute(&item) {
             Ok(computed) => computed,
             // A function over an earlier item's column is a `LATERAL` item,

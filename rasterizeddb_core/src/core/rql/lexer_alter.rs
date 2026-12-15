@@ -1309,7 +1309,9 @@ pub fn unique_index_as_constraint(sql: &str) -> Option<String> {
     let on_at = crate::core::rql::join::find_keyword(after, "ON", 0)?;
     let name = after[..on_at].trim().trim_matches('"');
     if name.is_empty() {
-        return None;
+        // `IF NOT EXISTS` needs a name, as in PostgreSQL.
+        let named = if if_not_exists { None } else { crate::core::rql::expression_key::named(trimmed) };
+        return named.and_then(|sql| unique_index_as_constraint(&sql));
     }
     // Quoted again when it is not a bare identifier (a space, a quote): the
     // constraint arm reads the name it is given (`split_constraint_name`),
@@ -1569,8 +1571,9 @@ pub fn no_op_reason(sql: &str) -> Option<&'static str> {
     {
         return Some("partial index: accepted and not built; it constrains nothing, and queries answer the same without it");
     }
+    // Never a unique one: what cannot be read here is refused, since a key
+    // that is not made is a guarantee the client believes it has.
     if upper.starts_with("CREATE INDEX")
-        || upper.starts_with("CREATE UNIQUE INDEX")
         || upper.starts_with("DROP INDEX")
     {
         // Not a silent no-op: the engine maintains its own bit-sliced filter

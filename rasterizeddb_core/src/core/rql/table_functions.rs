@@ -113,8 +113,13 @@ const CLAUSE_ENDS: &[&str] = &["WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OF
 pub fn next_item(sql: &str) -> Option<Item> {
     use crate::core::rql::join::find_keyword;
     let mut search = 0usize;
-    while let Some(from) = find_keyword(sql, "FROM", search) {
-        let list_start = from + 4;
+    // `DELETE FROM t USING unnest(…) AS v(id)`: the list a DELETE reads.
+    let mut using = if crate::core::sql_scan::starts_with_keyword(sql.trim_start(), "DELETE") {
+        find_keyword(sql, "USING", 0).map(|at| at + "USING".len())
+    } else {
+        None
+    };
+    while let Some(list_start) = using.take().or_else(|| find_keyword(sql, "FROM", search).map(|from| from + 4)) {
         // The list runs past each join's `ON`: stopping at the first one saw
         // only the first `JOIN`, so `a JOIN b ON … JOIN (VALUES …) m(x) ON …`
         // left its `VALUES` item unread ("missing FROM-clause entry for
@@ -157,7 +162,7 @@ pub fn next_item(sql: &str) -> Option<Item> {
                 return Some(item);
             }
         }
-        search = list_start;
+        search = list_start.max(search);
     }
     None
 }
@@ -594,6 +599,9 @@ fn array_argument(text: &str) -> Result<(Vec<Option<String>>, DbType, String), S
         }
         let mut elements = Vec::new();
         let mut types: Vec<DbType> = Vec::new();
+        // A bare `'…'` has no type of its own: it takes the others', as in
+        // `ARRAY[id, '…']` over a uuid, which was an array of text.
+        let mut untyped: Vec<(usize, String)> = Vec::new();
         let mut scale = 0u32;
         for e in crate::core::sql_scan::split_top_level(inner, b',') {
             let e = e.trim();
@@ -601,7 +609,10 @@ fn array_argument(text: &str) -> Result<(Vec<Option<String>>, DbType, String), S
                 continue;
             }
             let v = constant(e, "unnest")?;
-            if let Some(t) = v.db_type() {
+            let bare = e.starts_with('\'') && crate::core::sql_scan::string_literal_end(e.as_bytes(), 0, false) == e.len();
+            if bare {
+                untyped.push((elements.len(), crate::core::rql::expr::as_text(&v)));
+            } else if let Some(t) = v.db_type() {
                 types.push(t.clone());
             }
             if let Value::Data { bytes, db_type: DbType::DECIMAL } = &v {
@@ -613,6 +624,20 @@ fn array_argument(text: &str) -> Result<(Vec<Option<String>>, DbType, String), S
             });
         }
         let ty = unify(&types);
+        for (at, text) in untyped {
+            if ty == DbType::DECIMAL
+                && let Some((_, digits)) = text.trim().split_once('.')
+            {
+                scale = scale.max(digits.len().min(38) as u32);
+            }
+            if matches!(ty, DbType::I16 | DbType::I32 | DbType::I64) && text.trim().parse::<i64>().is_err() {
+                let name = crate::core::value_codec::pg_input_type_name(&ty);
+                return Err(format!("invalid input syntax for type {name}: \"{text}\""));
+            }
+            // Quoted whatever the type: nothing has read it as one yet, and
+            // the column it goes into refuses what is not.
+            elements[at] = Some(crate::core::value_codec::quote_sql(&text));
+        }
         let sql = sql_type(&ty, Some(scale), true);
         return Ok((elements, ty, sql));
     }

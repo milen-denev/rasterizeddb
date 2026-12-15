@@ -909,7 +909,20 @@ impl Replication {
     }
 
     pub fn leave_apply(&self, tx: TxId) {
-        self.applying.remove(&tx);
+        if !self.applying.is_empty() {
+            self.applying.remove(&tx);
+        }
+    }
+
+    /// `savepoint`, opened inside `block`, applies what `block` applies.
+    pub fn inherit_apply(&self, block: TxId, savepoint: TxId) {
+        if self.applying.is_empty() {
+            return;
+        }
+        let origin = self.applying.get(&block).map(|origin| *origin);
+        if let Some(origin) = origin {
+            self.applying.insert(savepoint, origin);
+        }
     }
 
     /// The lock that makes applies from `origin` take turns.

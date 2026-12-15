@@ -281,6 +281,20 @@ pub fn is_applying(db: u64, tx: TxId) -> bool {
     APPLYING.contains(&(db, tx))
 }
 
+/// `savepoint`, opened inside `block`, is the apply's when `block` is.
+pub fn inherit_apply(db: u64, block: TxId, savepoint: TxId) {
+    if is_applying(db, block) {
+        APPLYING.insert((db, savepoint));
+    }
+}
+
+/// The statement [`inherit_apply`] marked `savepoint` for is over.
+pub fn leave_apply(db: u64, savepoint: TxId) {
+    if !APPLYING.is_empty() {
+        APPLYING.remove(&(db, savepoint));
+    }
+}
+
 pub struct ShardMachine {
     catalog: Arc<DatabaseCatalog>,
     node: u64,

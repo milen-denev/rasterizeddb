@@ -187,6 +187,13 @@ pub(super) fn rewrite(temps: &[TempTable], sql: &str) -> Option<String> {
     }
     let real_of = |name: &str| temps.iter().find(|t| t.name == name).map(|t| t.real.as_str());
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    let words = std::cell::OnceCell::new();
+    let qualified = |name: &str| {
+        words
+            .get_or_init(|| crate::core::rql::lock_set::named_words(sql))
+            .iter()
+            .any(|w| w.qualifier && w.name == name)
+    };
     for r in crate::core::rql::lock_set::relation_references(sql) {
         let Some(real) = real_of(&r.name) else { continue };
         // `public.t` names the permanent table; `pg_temp.t` or `t` the
@@ -196,9 +203,25 @@ pub(super) fn rewrite(temps: &[TempTable], sql: &str) -> Option<String> {
             continue;
         }
         let quoted = crate::core::rql::views::quote_ident(real);
-        let reads = r.mode == crate::core::mvcc::table_locks::TableMode::AccessShare;
-        let text = if reads && !r.aliased { format!("{quoted} AS {}", alias_of(&r.name)) } else { quoted };
+        // What a write names as its target takes the name as an alias only
+        // when the statement qualifies a column with it (`UPDATE t SET a =
+        // v.a FROM … WHERE t.id = v.id`, `RETURNING t.id`, `DO UPDATE SET n
+        // = t.n + 1`): without it those named no relation of the statement.
+        let target = is_write_target(&sql[..r.span.start]);
+        let text = if !r.aliased && (!target || qualified(&r.name)) {
+            format!("{quoted} AS {}", alias_of(&r.name))
+        } else {
+            quoted
+        };
         edits.push((r.span, text));
+    }
+    // `MERGE INTO t [AS x] USING …`, whose target no relation list holds.
+    if let Some((span, name, aliased)) = merge_target(sql) {
+        if let Some(real) = real_of(&name) {
+            let quoted = crate::core::rql::views::quote_ident(real);
+            let text = if aliased { quoted } else { format!("{quoted} AS {}", alias_of(&name)) };
+            edits.push((span, text));
+        }
     }
     // Table DDL names its table where no relation list does.
     if edits.is_empty() {
@@ -261,6 +284,49 @@ pub(super) fn rewrite(temps: &[TempTable], sql: &str) -> Option<String> {
     Some(out)
 }
 
+/// Whether the relation written after `before` is the one its statement
+/// writes: `INSERT INTO`, `UPDATE`, `DELETE FROM`, each with `ONLY` or not.
+fn is_write_target(before: &str) -> bool {
+    let mut words = before.split_ascii_whitespace().rev().filter(|w| !w.eq_ignore_ascii_case("ONLY"));
+    let last = words.next().unwrap_or_default();
+    // `WITH u AS (UPDATE t …`.
+    let is = |w: &str, k: &str| w.rsplit('(').next().is_some_and(|w| w.eq_ignore_ascii_case(k));
+    is(last, "UPDATE") || is(last, "INTO") || (is(last, "FROM") && words.next().is_some_and(|w| is(w, "DELETE")))
+}
+
+/// The target of a `MERGE` statement: where it is written, its name, and
+/// whether it has an alias. `None` for any other statement, and for a target
+/// in a schema that is not `pg_temp`.
+fn merge_target(sql: &str) -> Option<(std::ops::Range<usize>, String, bool)> {
+    let word = |from: usize| -> Option<(usize, usize)> {
+        let start = from + sql[from..].len() - sql[from..].trim_start().len();
+        let bytes = sql.as_bytes();
+        if bytes.get(start) == Some(&b'"') {
+            return Some((start, crate::core::sql_scan::quoted_end(bytes, start, b'"')));
+        }
+        let len = bytes[start..].iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'_' || !b.is_ascii()).count();
+        (len > 0).then_some((start, start + len))
+    };
+    let is = |(s, e): (usize, usize), k: &str| sql[s..e].eq_ignore_ascii_case(k);
+    let merge = word(0).filter(|w| is(*w, "MERGE"))?;
+    let mut name = word(merge.1)?;
+    if is(name, "INTO") {
+        name = word(name.1)?;
+    }
+    if is(name, "ONLY") {
+        name = word(name.1)?;
+    }
+    let start = name.0;
+    if sql.as_bytes().get(name.1) == Some(&b'.') {
+        if !is(name, "pg_temp") {
+            return None;
+        }
+        name = word(name.1 + 1)?;
+    }
+    let aliased = !is(word(name.1)?, "USING");
+    Some((start..name.1, ident(&sql[name.0..name.1]), aliased))
+}
+
 /// Drops the session's temporary tables (all of them, or those `which`
 /// keeps), outside any block.
 async fn drop_where(database: &Arc<Database>, state: &mut SessionState, which: impl Fn(&TempTable) -> bool) {
@@ -321,6 +387,26 @@ mod tests {
         );
         assert_eq!(rewrite(&temps, "INSERT INTO t VALUES (1)").as_deref(), Some("INSERT INTO \"__cte_tmp_1_t\" VALUES (1)"));
         assert_eq!(rewrite(&temps, "SELECT * FROM public.t"), None);
+        // A write's target is named by its own name where the statement is.
+        for (sql, expected) in [
+            ("UPDATE t SET a = 1 WHERE b = 2", "UPDATE \"__cte_tmp_1_t\" SET a = 1 WHERE b = 2"),
+            ("UPDATE t SET a = v.a FROM v WHERE t.b = v.b", "UPDATE \"__cte_tmp_1_t\" AS t SET a = v.a FROM v WHERE t.b = v.b"),
+            ("UPDATE t AS x SET a = 1 WHERE x.b = 2", "UPDATE \"__cte_tmp_1_t\" AS x SET a = 1 WHERE x.b = 2"),
+            ("DELETE FROM t USING v WHERE t.b = v.b", "DELETE FROM \"__cte_tmp_1_t\" AS t USING v WHERE t.b = v.b"),
+            ("INSERT INTO t (a) VALUES (1) RETURNING t.a", "INSERT INTO \"__cte_tmp_1_t\" AS t (a) VALUES (1) RETURNING t.a"),
+            ("INSERT INTO t (a) SELECT a FROM t", "INSERT INTO \"__cte_tmp_1_t\" (a) SELECT a FROM \"__cte_tmp_1_t\" AS t"),
+            ("SELECT t.a FROM t FOR UPDATE", "SELECT t.a FROM \"__cte_tmp_1_t\" AS t FOR UPDATE"),
+            (
+                "MERGE INTO t USING v ON t.b = v.b WHEN MATCHED THEN DELETE",
+                "MERGE INTO \"__cte_tmp_1_t\" AS t USING v ON t.b = v.b WHEN MATCHED THEN DELETE",
+            ),
+            (
+                "MERGE INTO u x USING t ON x.b = t.b WHEN MATCHED THEN DELETE",
+                "MERGE INTO u x USING \"__cte_tmp_1_t\" AS t ON x.b = t.b WHEN MATCHED THEN DELETE",
+            ),
+        ] {
+            assert_eq!(rewrite(&temps, sql).as_deref(), Some(expected), "{sql}");
+        }
         assert_eq!(rewrite(&temps, "DROP TABLE pg_temp.t").as_deref(), Some("DROP TABLE \"__cte_tmp_1_t\""));
         assert_eq!(rewrite(&temps, "TRUNCATE t").as_deref(), Some("TRUNCATE \"__cte_tmp_1_t\""));
         assert_eq!(rewrite(&temps, "SELECT 't' FROM x"), None);

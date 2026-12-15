@@ -6638,6 +6638,19 @@ pub(crate) async fn describe_query(
     // `oid IN (SELECT pg_class.oid FROM pg_class JOIN pg_namespace …)` logged
     // "Cannot plan join: relation 'pg_class' does not exist" (38 per Keycloak
     // install) and fell through to that arm anyway.
+    // A computed `FROM` item's own first, each with its type: the pass below
+    // writes a bare literal, and `unnest(ARRAY[(SELECT id …)])` over a uuid
+    // was described as text.
+    let item_values = if crate::core::rql::subquery::find_scalar_subquery(stmt).is_some()
+        && crate::core::rql::catalog_views::view_of_statement(stmt).is_none()
+    {
+        let form = crate::core::rql::table_functions::select_list_form(stmt);
+        let text = form.as_deref().unwrap_or(stmt);
+        Box::pin(crate::core::rql::executor::items_with_values(text, database, crate::core::mvcc::transaction::FROZEN_TX)).await
+    } else {
+        None
+    };
+    let stmt = item_values.as_deref().unwrap_or(stmt);
     let substituted;
     let stmt = if stmt.as_bytes().get(..6).is_some_and(|w| w.eq_ignore_ascii_case(b"SELECT"))
         && crate::core::rql::catalog_views::view_of_statement(stmt).is_none()
@@ -12124,6 +12137,8 @@ where
     // expression gets its hidden generated column first, added by this
     // session so that a block which rolls back takes it too, and the index
     // is then the ordinary key over those columns.
+    let named_index = crate::core::rql::expression_key::named(stmt);
+    let stmt = named_index.as_deref().unwrap_or(stmt);
     let expression_keyed;
     let stmt = match crate::core::rql::expression_key::plan(database, stmt) {
         Ok(None) => stmt,

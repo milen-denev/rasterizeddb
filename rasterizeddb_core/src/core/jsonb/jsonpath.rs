@@ -122,7 +122,10 @@ const PUNCT: &[&str] = &[
 ];
 
 fn syntax(path: &str, what: &str) -> String {
-    format!("syntax error{what} of jsonpath input: \"{path}\"")
+    if path.trim().is_empty() {
+        return format!("invalid input syntax for type jsonpath: \"{path}\"");
+    }
+    format!("syntax error{what} of jsonpath input")
 }
 
 fn lex(path: &str) -> Result<Vec<Token>, String> {
@@ -270,10 +273,12 @@ impl Parser<'_> {
 
     fn fail<T>(&self) -> Result<T, String> {
         Err(match self.peek() {
-            None => syntax(self.path, " at end"),
+            // PostgreSQL has read past a bare word before it refuses it.
+            None | Some(Token::Word(_)) => syntax(self.path, " at end"),
             Some(t) => {
                 let shown = match t {
-                    Token::Word(w) | Token::Number(w) => w.clone(),
+                    Token::Number(w) => w.clone(),
+                    Token::Word(_) => unreachable!("answered above"),
                     Token::Text(w) => format!("\"{w}\""),
                     Token::Var(w) => format!("${w}"),
                     Token::Punct(p) => p.to_string(),
@@ -1300,6 +1305,7 @@ mod tests {
     #[test]
     fn paths_answer_as_postgresqls() {
         let doc = r#"{"a": [1, 2, 3, {"b": "x"}, [4, 5]], "o": {"k": 1.50, "n": null, "long": true}, "s": "abc", "t": "12"}"#;
+        let mut wrong = Vec::new();
         for line in CASES.lines().filter(|l| !l.trim().is_empty()) {
             let (path, want) = line.split_once(" => ").expect("a case");
             let got = match parse(path.trim()).and_then(|p| p.query(&crate::core::jsonb::encode_text(doc).expect("doc"), None)) {
@@ -1311,8 +1317,12 @@ mod tests {
                 Err(e) => format!("ERROR: {e}"),
             };
             // psql prints two spaces after the word.
-            assert_eq!(got, want.trim().replace("ERROR:  ", "ERROR: "), "{path}");
+            let want = want.trim().replace("ERROR:  ", "ERROR: ");
+            if got != want {
+                wrong.push(format!("{path}\n   {got}\n   {want}"));
+            }
         }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     }
 
     const CASES: &str = include_str!("jsonpath_pg18.txt");

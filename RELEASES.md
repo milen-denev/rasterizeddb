@@ -2,7 +2,7 @@
 
 ## 1.2.8 (2026-12-15)
 
-A release that ends five silent wrong answers, one of them in every server release since 1.0.0: `ROLLBACK TO SAVEPOINT` could discard another session's rows. It also brings what the Stalwart mail server's search and message storage need, aggregates and rankings that no longer read more than they must, writes that wait for fewer disk syncs, and most of the functions PostgreSQL has and this engine did not.
+A release that ends six silent wrong answers, one of them in every server release since 1.0.0: `ROLLBACK TO SAVEPOINT` could discard another session's rows. It also brings what the Stalwart mail server's search and message storage need, aggregates and rankings that no longer read more than they must, writes that wait for fewer disk syncs, and most of the functions PostgreSQL has and this engine did not.
 
 ### Wrong answers and lost writes, now right
 
@@ -12,6 +12,7 @@ Each of these was in earlier releases and reported success. Upgrade for them alo
 - **An expression that starts and ends with a qualified column was read as its last column.** `sum(o.price * o.qty)` answered `sum(qty)`, and so did `ORDER BY o.price * o.qty`, `HAVING`, `DISTINCT` and the other aggregates over one table. In parentheses, or without the qualifier, it was right. A report that multiplies two columns of an aliased table should be run again.
 - **An `UPDATE` inside a block that waited for another session's row applied itself twice** to the rows it had already written: `n = n + 1` added two. It is undone and run again as a whole.
 - **A `MERGE` overwrote a change committed while it ran.** It reads the rows it will write under a lock now, and sees the newer value.
+- **`CREATE UNIQUE INDEX ON t (a)`, with no name, made nothing** and answered `CREATE INDEX`, so duplicates were accepted. It makes the index, named `t_a_idx` as in PostgreSQL. If you wrote one, run it again: it fails with 23505 where duplicates came in meanwhile.
 - **`UNION` and `VALUES` of `real` with integers** gave `double precision`, so `0.1::real` was shown as `0.10000000149011612`.
 
 ### New: Stalwart mail server
@@ -31,6 +32,8 @@ Checked against answers recorded from PostgreSQL 18, 394 of them, kept as a test
 - **Numbers, dates, networks and the rest**: `erf`, `erfc`, `gamma`, `lgamma`, the trigonometric functions in degrees, `random(lo, hi)`, `random_normal`, `bit_count`, `crc32`, `crc32c`; `date_bin`, `date_add`, `date_subtract`, `make_time`, `make_timestamptz`; `network`, `broadcast`, `netmask`, `masklen` and the other `inet` functions; `array_positions`, `array_reverse`, `array_sort`; `pg_size_bytes`.
 - **Spellings**: `BETWEEN SYMMETRIC`, `FETCH FIRST n ROWS WITH TIES` (with an `ORDER BY`, and no `GROUP BY`, `DISTINCT` or set operation), `VALUES (…)` as a statement, `ARRAY[[1, 2], [3, 4]]`.
 - **From other databases**: `median`, `max_by`, `min_by` (also `arg_max`, `arg_min`), `time_bucket`, `date_diff`, `try_cast` (a value that cannot be cast is NULL: 3.7 as `int` is 4, the text `'3.7'` is NULL), `approx_count_distinct` (which counts exactly), `log2`, `ends_with`. PostgreSQL has none of these.
+- **A write that names its own temporary table** (`UPDATE tmp … FROM … WHERE tmp.id = …`, `DELETE … USING`, `RETURNING tmp.id`, `DO UPDATE SET n = tmp.n + 1`), and `MERGE INTO` one: refused before.
+- **A subquery in the arguments of a function in `FROM`**: `unnest(ARRAY[(SELECT …), …])`, `generate_series(1, (SELECT …))`, and in a `VALUES` list.
 - **`ROLLUP`, `CUBE` and `GROUPING SETS`** inside a derived table, a `WITH`, an `INSERT … SELECT` and a branch of a `UNION`.
 - **Still missing**: multirange types and `range_agg`; `NESTED PATH` in `JSON_TABLE`, and `PASSING` in `JSON_TABLE`, `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS`; `WITH UNIQUE KEYS` in `JSON_OBJECT`; `JSON_ARRAY(SELECT …)`; `row_to_json` of a whole row; `json_to_record` and `json_to_recordset`; the weights argument of `setweight` and `ts_stat`, and weights in a `tsquery`; alternation, lazy quantifiers and quantified groups in regular expressions, in the new functions as in the old; the XML functions.
 

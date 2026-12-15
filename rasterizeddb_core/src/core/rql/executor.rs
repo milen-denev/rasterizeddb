@@ -669,6 +669,71 @@ fn select_list_typed_literal(
     format!("{literal}::{cast}")
 }
 
+/// `item`, a computed `FROM` item (`unnest(ARRAY[(SELECT …), …]) AS v`), with
+/// each scalar subquery among its arguments run and written as its value,
+/// cast to its type: the item's columns are typed by its arguments, and a
+/// bare `'…'` would make a uuid text. `None` when it has none to run; one
+/// that reads another relation's row is left as it is.
+pub(crate) async fn item_subqueries_as_values(
+    item: &str,
+    database: &Arc<Database>,
+    tx: TxId,
+) -> Result<Option<String>, String> {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::{cte, subquery, table_functions};
+    let mut text: Option<String> = None;
+    for _ in 0..64usize {
+        let current = text.as_deref().unwrap_or(item);
+        let Some(found) = subquery::find_scalar_subquery(current) else { break };
+        let rows = run_subquery_for(&found.inner_sql, database, tx, SubqueryNeed::Scalar).await?;
+        let document = cte::document_columns(&found.inner_sql, database).first().copied().unwrap_or(false);
+        let exact = !cte::blank_padded_columns(&found.inner_sql, database).first().copied().unwrap_or(false);
+        let zoned = cte::zoned_timestamp_items(&found.inner_sql, database).first().copied().flatten();
+        let mut literal = subquery::rows_to_scalar(&rows, document, exact, zoned.unwrap_or(false))?;
+        let cell = rows.first().and_then(|r| r.columns.first());
+        // No row, or a NULL: the type the subquery's item is declared with.
+        let ty = cell
+            .map(|c| c.column_type.clone())
+            .filter(|t| *t != DbType::NULL && literal != "NULL")
+            .or_else(|| cte::declared_item_types(&found.inner_sql, database).first().cloned().flatten());
+        if ty == Some(DbType::BOOL) && literal != "NULL" {
+            literal = if matches!(literal.as_str(), "0" | "false") { "false" } else { "true" }.to_string();
+        }
+        let value = match ty {
+            Some(DbType::ARRAY) => match cell.and_then(|c| crate::core::value_codec::array_element_type(c.data.into_slice())) {
+                Some(element) => format!("CAST({literal} AS {}[])", table_functions::sql_type(&element, None, true)),
+                None => literal,
+            },
+            Some(ty) if document => format!("CAST({literal} AS {})", if ty == DbType::JSONTEXT { "JSON" } else { "JSONB" }),
+            Some(ty) => format!("CAST({literal} AS {})", table_functions::sql_type(&ty, None, zoned == Some(false))),
+            None => literal,
+        };
+        text = Some(format!("{}{}{}", &current[..found.start], value, &current[found.end..]));
+    }
+    Ok(text)
+}
+
+/// `sql` with the subqueries among its computed `FROM` items' arguments as
+/// their values ([`item_subqueries_as_values`]), for a describe; `None` when
+/// there is none, or one cannot be run on its own.
+pub(crate) async fn items_with_values(sql: &str, database: &Arc<Database>, tx: TxId) -> Option<String> {
+    let mut text: Option<String> = None;
+    let mut from = 0usize;
+    for _ in 0..16usize {
+        let current = text.as_deref().unwrap_or(sql);
+        let Some(item) = crate::core::rql::table_functions::next_item(&current[from..]) else { break };
+        let (start, end) = (from + item.start, from + item.end);
+        match item_subqueries_as_values(&current[start..end], database, tx).await.ok()? {
+            Some(value) => {
+                from = start + value.len();
+                text = Some(format!("{}{}{}", &current[..start], value, &current[end..]));
+            }
+            None => from = end,
+        }
+    }
+    text
+}
+
 fn scalar_subquery_label(sql: &str, start: usize, end: usize, inner: &str) -> Option<String> {
     use crate::core::rql::join::find_keyword;
     let trimmed = sql.trim_start();
@@ -23494,6 +23559,23 @@ pub(crate) enum Replicated {
     NotAWrite,
 }
 
+/// Savepoint `own`, opened for one statement of `block`, applies what was
+/// committed elsewhere when `block` does. The mark is a transaction id's:
+/// without it, what a peer's UPDATE wrote here was captured as this node's
+/// own and shipped back, and two nodes sent it to each other for ever.
+fn applies_for(database: &Database, block: TxId, own: TxId) {
+    database.replication.inherit_apply(block, own);
+    #[cfg(feature = "sharding_raft")]
+    crate::core::shard::raft_apply::inherit_apply(database.id, block, own);
+}
+
+/// The statement [`applies_for`] marked `own` for is over.
+fn applied(database: &Database, own: TxId) {
+    database.replication.leave_apply(own);
+    #[cfg(feature = "sharding_raft")]
+    crate::core::shard::raft_apply::leave_apply(database.id, own);
+}
+
 /// The decision for every statement kind, in one place and without a
 /// catch-all: a kind added to [`QueryPurpose`] does not build until someone
 /// decides whether its writes reach the peers. Checked against what the
@@ -26134,7 +26216,13 @@ async fn execute_in_txn_body(query: QueryPurpose, database: Arc<Database>, tx: T
         && !writes_at_most_one_row(&database, &retry_sql);
     let block = tx;
     loop {
-        let tx = if in_savepoint { database.transactions.begin_savepoint(block) } else { block };
+        let tx = if in_savepoint {
+            let own = database.transactions.begin_savepoint(block);
+            applies_for(&database, block, own);
+            own
+        } else {
+            block
+        };
         // Every attempt runs under the same transaction, so under the same
         // owner: a block's root, or the statement's O its transaction acts for.
         crate::owner_probe!(crate::core::mvcc::owner::probe::Site::InTxnAttempt, tx, database);
@@ -26158,6 +26246,7 @@ async fn execute_in_txn_body(query: QueryPurpose, database: Arc<Database>, tx: T
             }
         };
         if in_savepoint {
+            applied(&database, tx);
             // Before the wait below: nobody waits for an attempt that is over.
             if response.first() == Some(&3) {
                 database.transactions.rollback_savepoint(tx);
