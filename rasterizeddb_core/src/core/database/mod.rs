@@ -1135,6 +1135,24 @@ fn temp_seed(table_name: &str) -> Option<Arc<DbStorageProvider>> {
     is_statement_scoped(table_name).then(|| Arc::new(DbStorageProvider::new_memory(table_name)))
 }
 
+/// The spec a temporary relation's family is kept under in the seed cache.
+const TEMP_SEED_SPEC: &str = "temp:";
+
+/// The memory family of the temporary relation `table_name`: the one it was
+/// created on, for as long as it lives (`add_table_unguarded` starts it,
+/// `forget_seed` ends it). Its bytes are only in that family, so every
+/// reopen of the relation must be handed the same one: a new family each
+/// time (what `temp_seed` gives) reopened a temporary table as nothing, and a
+/// `CREATE TEMP TABLE` with a PRIMARY KEY, an `ALTER TABLE` or a
+/// `CREATE INDEX` on one failed with "its schema could not be read" (the
+/// last two took the table with them).
+fn kept_temp_seed(seeds: &SeedCache, table_name: &str) -> Arc<DbStorageProvider> {
+    seeds
+        .entry((TEMP_SEED_SPEC.to_string(), table_name.to_string()))
+        .or_insert_with(|| Arc::new(DbStorageProvider::new_memory(table_name)))
+        .clone()
+}
+
 #[cfg(feature = "storage_pools")]
 async fn seed_in(
     io_pointers: &Arc<DbStorageProvider>,
@@ -1144,8 +1162,8 @@ async fn seed_in(
     table_name: &str,
 ) -> Arc<DbStorageProvider> {
     // A statement-scoped relation never reaches a disk. See `temp_seed`.
-    if let Some(seed) = temp_seed(table_name) {
-        return seed;
+    if is_statement_scoped(table_name) {
+        return kept_temp_seed(seeds, table_name);
     }
 
     // Boxed, so opening a key/value store does not enlarge this frame for the
@@ -1301,8 +1319,8 @@ async fn seed_in(
     table_name: &str,
 ) -> Arc<DbStorageProvider> {
     // A statement-scoped relation never reaches a disk. See `temp_seed`.
-    if let Some(seed) = temp_seed(table_name) {
-        return seed;
+    if is_statement_scoped(table_name) {
+        return kept_temp_seed(_seeds, table_name);
     }
     io_pointers.clone()
 }
@@ -4862,6 +4880,11 @@ impl Database {
         // next `CREATE TABLE` of the name) looks for them.
         pool_place(&self.storage, table_name);
         discard_orphan_definition(&self.storage, &self.seeds, table_name);
+        // A temporary relation starts on a family of its own, whatever an
+        // earlier one of the name left kept.
+        if is_statement_scoped(table_name) {
+            self.seeds.remove(&(TEMP_SEED_SPEC.to_string(), table_name.to_string()));
+        }
         let seed = seed_in(
             &self.db_io_pointers,
             &self.storage,
