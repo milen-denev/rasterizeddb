@@ -1154,9 +1154,50 @@ fn constraints(loaded: &Loaded, conjuncts: &[lock_set::KeyConjunct]) -> Vec<KeyC
             }
             let text = if c.negative { format!("-{}", c.literal) } else { c.literal.clone() };
             let inner = dp::plain_literal(&text)??;
-            read_plain(kind, &inner).map(|v| (at, c.op, v))
+            let value = match &c.wrapper {
+                lock_set::Wrapper::None => read_plain(kind, &inner),
+                // An instant whatever the session: seconds since the epoch.
+                // Only against a `timestamptz` key, which compares instants
+                // (a `timestamp` key would compare the session's local time).
+                lock_set::Wrapper::ToTimestamp if kind == Kind::TimestampTz => epoch_seconds(&inner).map(Scalar::Instant),
+                lock_set::Wrapper::ToTimestamp => None,
+                // A literal cast to the key's own type is the literal, read
+                // as the key reads it.
+                lock_set::Wrapper::Cast(to) => {
+                    let same = match kind {
+                        Kind::TimestampTz => to == "timestamptz",
+                        Kind::Timestamp => to == "timestamp",
+                        Kind::Date => to == "date",
+                        Kind::Int => matches!(to.as_str(), "int" | "int2" | "int4" | "int8" | "integer" | "bigint" | "smallint"),
+                        Kind::Text => to == "text",
+                        Kind::Uuid => to == "uuid",
+                    };
+                    if same { read_plain(kind, &inner) } else { None }
+                }
+            };
+            value.map(|v| (at, c.op, v))
         })
         .collect()
+}
+
+/// `to_timestamp`'s argument as microseconds since the epoch: a whole or
+/// decimal number of seconds, as written. `None` for anything else, and for
+/// a fraction finer than a microsecond (the engine rounds it; not read here).
+fn epoch_seconds(number: &str) -> Option<i64> {
+    let t = number.trim();
+    let (negative, t) = match t.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, t),
+    };
+    let (whole, fraction) = t.split_once('.').unwrap_or((t, ""));
+    if whole.is_empty() || whole.len() > 12 || fraction.len() > 6 || !whole.bytes().chain(fraction.bytes()).all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut micros = whole.parse::<i64>().ok()?.checked_mul(1_000_000)?;
+    if !fraction.is_empty() {
+        micros += format!("{fraction:0<6}").parse::<i64>().ok()?;
+    }
+    Some(if negative { -micros } else { micros })
 }
 
 /// Whether `stmt` names `name` as a qualifier (`name.column`) outside the
@@ -1295,6 +1336,11 @@ async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: 
         "DELETE" => Some("DELETE"),
         _ => None,
     };
+    // `SHOW COLUMNS FROM parent` asks about the parent itself: its name stays
+    // a name. Written out as its partitions it was "takes one table name".
+    if first == "SHOW" {
+        return Ok(Ok(Rewrite::Unchanged));
+    }
     let reads_only = matches!(first.as_str(), "SELECT" | "VALUES" | "TABLE");
     let written: Vec<&lock_set::RelationRef> =
         refs.iter().filter(|r| !reads_only && r.mode != TableMode::AccessShare && of(&r.name).is_some()).collect();
@@ -1578,7 +1624,7 @@ async fn route_insert(
                 rows.push(
                     row.iter()
                         .zip(&named)
-                        .map(|(value, column)| literal(value, field(&loaded.fields, column).and_then(cast_of)))
+                        .map(|(value, column)| routed_literal(value, field(&loaded.fields, column).and_then(cast_of)))
                         .collect(),
                 );
             }
@@ -1731,6 +1777,25 @@ async fn route_insert(
             Rewrite::Many { statements, verb: "INSERT", counted }
         }
     }))
+}
+
+/// A query's value as it is written into its column in a routed `VALUES`
+/// row. A text, a whole number and a boolean are written bare: the column
+/// they go into gives them the type a cast would, and a row of bare values
+/// is read far faster than a row of casts. Every other type keeps its cast.
+fn routed_literal(value: &Option<String>, cast: Option<&str>) -> String {
+    match (value, cast) {
+        (None, _) => "NULL".to_string(),
+        (Some(v), Some("text")) => format!("'{}'", v.replace('\'', "''")),
+        (Some(v), Some("smallint" | "integer" | "bigint")) if whole_number(v) => v.clone(),
+        _ => literal(value, cast),
+    }
+}
+
+/// `-?[0-9]{1,18}`: a number every integer column reads as itself.
+fn whole_number(v: &str) -> bool {
+    let digits = v.strip_prefix('-').unwrap_or(v);
+    !digits.is_empty() && digits.len() <= 18 && digits.bytes().all(|b| b.is_ascii_digit())
 }
 
 /// Runs the statements of a [`Rewrite::Many`] in one block and answers as

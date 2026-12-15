@@ -504,6 +504,22 @@ pub struct KeyConjunct {
     pub literal: String,
     /// A minus precedes the literal.
     pub negative: bool,
+    /// What the literal is written inside: nothing, or a constant call or
+    /// cast over it, which only a reader that knows the function may use.
+    pub wrapper: Wrapper,
+}
+
+/// What a [`KeyConjunct`]'s literal is written inside.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Wrapper {
+    /// The literal alone: `column = 5`.
+    #[default]
+    None,
+    /// `to_timestamp(<literal>)`: seconds since the epoch, as an instant.
+    ToTimestamp,
+    /// `<literal>::type` or `CAST(<literal> AS type)`: the type's one word,
+    /// lowercased.
+    Cast(String),
 }
 
 /// The first top-level conjunct `[alias.]column = literal` of the `WHERE`
@@ -516,7 +532,7 @@ fn point_conjunct(
 ) -> Option<(String, String, bool)> {
     key_conjuncts(sql, toks, spans, where_at)
         .into_iter()
-        .find(|c| c.op == "=")
+        .find(|c| c.op == "=" && c.wrapper == Wrapper::None)
         .map(|c| (c.column, c.literal, c.negative))
 }
 
@@ -587,9 +603,23 @@ pub(crate) fn key_conjuncts(
             [Tok::Punct('>'), rest @ ..] => (">", rest),
             _ => continue,
         };
-        let (negative, tail) = match rest {
-            [Tok::Other] => (false, 1),
-            [Tok::Punct('-'), Tok::Other] => (true, 1),
+        // The literal's place from the conjunct's end, and what it is in.
+        let (negative, tail, wrapper) = match rest {
+            [Tok::Other] => (false, 1, Wrapper::None),
+            [Tok::Punct('-'), Tok::Other] => (true, 1, Wrapper::None),
+            [Tok::Word { text, quoted: false }, Tok::Punct('('), Tok::Other, Tok::Punct(')')]
+                if text.eq_ignore_ascii_case("to_timestamp") =>
+            {
+                (false, 2, Wrapper::ToTimestamp)
+            }
+            [Tok::Other, Tok::Punct(':'), Tok::Punct(':'), Tok::Word { text, quoted: false }] => {
+                (false, 4, Wrapper::Cast(text.to_ascii_lowercase()))
+            }
+            [Tok::Word { text: cast, quoted: false }, Tok::Punct('('), Tok::Other, Tok::Word { text: as_kw, quoted: false }, Tok::Word { text, quoted: false }, Tok::Punct(')')]
+                if cast.eq_ignore_ascii_case("CAST") && as_kw.eq_ignore_ascii_case("AS") =>
+            {
+                (false, 4, Wrapper::Cast(text.to_ascii_lowercase()))
+            }
             _ => continue,
         };
         let literal_index = base + conjunct.len() - tail;
@@ -601,6 +631,7 @@ pub(crate) fn key_conjuncts(
             op,
             literal: literal.trim().to_string(),
             negative,
+            wrapper,
         });
     }
     found
