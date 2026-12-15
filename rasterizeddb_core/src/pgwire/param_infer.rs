@@ -43,7 +43,34 @@ fn decodable(oid: i32) -> bool {
             | 1082 | 1083 | 1266 | 1186 | 869 | 650 | 829 | 774 | 790 | 1560 | 1562
             | 600 | 601 | 602 | 603 | 604 | 628 | 718
             | 3904 | 3906 | 3908 | 3910 | 3912 | 3926
-    )
+    ) || crate::pg_params::array_element_oid(oid).is_some()
+}
+
+/// The array type of an element type.
+fn array_of(element: i32) -> Option<i32> {
+    Some(match element {
+        23 => 1007,
+        20 => 1016,
+        21 => 1005,
+        25 | 1043 => 1009,
+        16 => 1000,
+        17 => 1001,
+        2950 => 2951,
+        1700 => 1231,
+        701 => 1022,
+        700 => 1021,
+        869 => 1041,
+        650 => 651,
+        1184 => 1185,
+        1114 => 1115,
+        1082 => 1182,
+        1083 => 1183,
+        1266 => 1270,
+        1186 => 1187,
+        114 => 199,
+        3802 => 3807,
+        _ => return None,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -230,18 +257,7 @@ fn cast_oid(name: &str, array: bool) -> Option<i32> {
     if !array {
         return Some(base);
     }
-    Some(match base {
-        23 => 1007,
-        20 => 1016,
-        21 => 1005,
-        25 => 1009,
-        16 => 1000,
-        2950 => 2951,
-        1700 => 1231,
-        701 => 1022,
-        700 => 1021,
-        _ => return None,
-    })
+    array_of(base)
 }
 
 fn is_comparison(t: &Tok) -> bool {
@@ -686,22 +702,7 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
             && prev(3).is_some_and(is_comparison)
         {
             let element = column_at(database, &rel, scratch, &toks, i.checked_sub(4));
-            let array = element.and_then(|oid| match oid {
-                23 => Some(1007),
-                20 => Some(1016),
-                21 => Some(1005),
-                25 | 1043 => Some(1009),
-                16 => Some(1000),
-                2950 => Some(2951),
-                1700 => Some(1231),
-                701 => Some(1022),
-                700 => Some(1021),
-                869 => Some(1041),
-                1184 => Some(1185),
-                1114 => Some(1115),
-                1082 => Some(1182),
-                _ => None,
-            });
+            let array = element.and_then(array_of);
             if array.is_some() {
                 set(n, array, &mut oids);
                 continue;

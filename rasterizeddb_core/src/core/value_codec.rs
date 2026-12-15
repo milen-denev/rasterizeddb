@@ -2191,7 +2191,17 @@ pub fn byteain(text: &str) -> Result<Vec<u8>, String> {
     let input = text.as_bytes();
     if let Some(hex) = input.strip_prefix(b"\\x") {
         let mut out = Vec::with_capacity(hex.len() / 2);
+        // Pairs with nothing between them, as every writer sends it; from
+        // the first that is not, byte by byte.
         let mut i = 0usize;
+        for pair in hex.chunks_exact(2) {
+            let (hi, lo) = (HEX_DIGITS[pair[0] as usize], HEX_DIGITS[pair[1] as usize]);
+            if (hi | lo) > 0xf {
+                break;
+            }
+            out.push((hi << 4) | lo);
+            i += 2;
+        }
         while i < hex.len() {
             let c = hex[i];
             if matches!(c, b' ' | b'\n' | b'\t' | b'\r') {
@@ -2206,6 +2216,10 @@ pub fn byteain(text: &str) -> Result<Vec<u8>, String> {
             let lo = hex_digit(c2).ok_or_else(|| invalid_hex_digit(text, 2 + i))?;
             i += 1;
             out.push((hi << 4) | lo);
+        }
+        // A large bound value's stand-in is that value.
+        if let Some(value) = crate::core::set_aside::resolve(&out) {
+            return value;
         }
         return Ok(out);
     }
@@ -2237,8 +2251,21 @@ pub fn byteain(text: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// The value of each hexadecimal digit, 0xff for any other byte.
+static HEX_DIGITS: [u8; 256] = {
+    let mut table = [0xffu8; 256];
+    let mut c = 0usize;
+    while c < 256 {
+        if let Some(v) = hex_digit(c as u8) {
+            table[c] = v;
+        }
+        c += 1;
+    }
+    table
+};
+
 #[inline]
-fn hex_digit(c: u8) -> Option<u8> {
+const fn hex_digit(c: u8) -> Option<u8> {
     match c {
         b'0'..=b'9' => Some(c - b'0'),
         b'a'..=b'f' => Some(c - b'a' + 10),

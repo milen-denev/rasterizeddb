@@ -132,6 +132,10 @@ pub enum PgFunc {
     MakeDate,
     MakeTimestamp,
     ToTimestamp,
+    /// `tsvector_to_array(v)`: its lexemes, sorted.
+    TsVectorToArray,
+    /// `setweight(v, 'A')`: the vector, every position of that class.
+    SetWeight,
     /// `host(inet)`: the address as text, without its netmask.
     Host,
     /// `abbrev(inet)`: the address as it is displayed.
@@ -371,7 +375,7 @@ pub const NAMES: &[&str] = &[
     "LEFT", "RIGHT", "SUBSTR", "SUBSTRING", "STRPOS", "POSITION", "REVERSE", "REPEAT", "CONCAT", "CONCAT_WS",
     "SPLIT_PART", "SUBSTRING_INDEX", "TRANSLATE", "ASCII", "CHR", "STARTS_WITH", "INITCAP", "MD5", "TO_HEX", "RDB_ROUTE_BLOCK", "RDB_ROUTE_POINT", "RDB_SHARD_OF", "QUOTE_LITERAL",
     "FORMAT", "REGEXP_REPLACE", "CEIL", "CEILING", "FLOOR", "SIGN", "POWER", "POW", "SQRT", "CBRT", "EXP", "LN",
-    "LOG", "LOG10", "PI", "DEGREES", "RADIANS", "RANDOM", "DIV", "GCD", "LCM", "WIDTH_BUCKET", "FACTORIAL", "JUSTIFY_HOURS", "JUSTIFY_DAYS", "JUSTIFY_INTERVAL", "MAKE_DATE", "MAKE_TIMESTAMP", "HOST", "ABBREV",
+    "LOG", "LOG10", "PI", "DEGREES", "RADIANS", "RANDOM", "DIV", "GCD", "LCM", "WIDTH_BUCKET", "FACTORIAL", "JUSTIFY_HOURS", "JUSTIFY_DAYS", "JUSTIFY_INTERVAL", "MAKE_DATE", "MAKE_TIMESTAMP", "HOST", "ABBREV", "TSVECTOR_TO_ARRAY", "SETWEIGHT",
     "TO_TIMESTAMP", "TO_DATE", "TO_CHAR", "AGE", "ENCODE", "DECODE", "JSON_BUILD_OBJECT", "JSONB_BUILD_OBJECT",
     "JSON_BUILD_ARRAY", "JSONB_BUILD_ARRAY", "TO_JSON", "TO_JSONB", "JSONB_ARRAY_LENGTH", "JSON_ARRAY_LENGTH",
     "NUM_NONNULLS", "NUM_NULLS", "STRING_TO_ARRAY", "ARRAY_TO_STRING", "CARDINALITY", "TRIM", "PG_TYPEOF", "PG_INPUT_IS_VALID", "__RDB_T7_DIGIT", "RDB_MYSQL_NUMBER", "RDB_REGCLASS", "RDB_REGTYPE", "__RDB_T7_TEXT", "__RDB_T7_FLOOR",
@@ -533,6 +537,8 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "MAKE_TIMESTAMP" => (MakeTimestamp, &[6]),
         "TO_TIMESTAMP" => (ToTimestamp, &[1, 2]),
         "HOST" => (Host, &[1]),
+        "TSVECTOR_TO_ARRAY" => (TsVectorToArray, &[1]),
+        "SETWEIGHT" => (SetWeight, &[2]),
         "ABBREV" => (Abbrev, &[1]),
         "TO_DATE" => (ToDate, &[2]),
         "TO_CHAR" => (ToChar, &[2]),
@@ -741,6 +747,8 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
         RelationIsPublishable | ColumnIsUpdatable => DbType::BOOL,
         Sha1 | Sha224 | Sha256 | Sha384 | Sha512 | ConvertTo => DbType::BYTEA,
         ConvertFrom | Host | Abbrev => DbType::STRING,
+        TsVectorToArray => DbType::ARRAY,
+        SetWeight => DbType::TSVECTOR,
         Div => DbType::DECIMAL,
         Gcd | Lcm => match first() {
             DbType::I64 => DbType::I64,
@@ -1402,7 +1410,7 @@ fn bitwise(func: PgFunc, args: &[Value]) -> Result<Value, String> {
 /// reads it, so `'\x616263'` is the three bytes it spells: taken as text,
 /// `sha256('\x616263')` hashed the eight characters and `convert_from` of
 /// one answered the literal back.
-fn bytea_argument(v: &Value) -> Vec<u8> {
+pub(crate) fn bytea_argument(v: &Value) -> Vec<u8> {
     match v {
         Value::Data { bytes, db_type: DbType::BYTEA } => bytes.clone(),
         Value::Data { bytes, db_type: DbType::STRING } if bytes.starts_with(b"\\x") => std::str::from_utf8(bytes)
@@ -1929,6 +1937,11 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             text_value(if from >= to { String::new() } else { char_span(&text, from, to).to_string() })
         }
         Strpos => {
+            // Bytes are counted, and looked for, in a `bytea`.
+            if args.iter().any(|a| matches!(a, Value::Data { db_type: DbType::BYTEA, .. })) {
+                let (hay, needle) = (bytea_argument(&args[0]), bytea_argument(&args[1]));
+                return Ok(int_value(memchr::memmem::find(&hay, &needle).map_or(0, |at| at as i64 + 1)));
+            }
             let (hay, needle) = (s(0), s(1));
             int_value(match hay.find(&needle) {
                 Some(at) => hay[..at].chars().count() as i64 + 1,
@@ -2434,6 +2447,24 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
             let us = days * 86_400_000_000 + (h * 3600 + mi * 60) * 1_000_000 + (sec * 1e6).round() as i64;
             data(us.to_le_bytes().to_vec(), DbType::DATETIME)
         }
+        TsVectorToArray => {
+            if args[0].is_null() {
+                return Ok(Value::Null);
+            }
+            let vector = s(0);
+            let lexemes: Vec<_> = crate::core::text_search::vector_entries(&vector).map(|(l, _)| l.into_owned()).collect();
+            let dims = [lexemes.len()];
+            data(
+                crate::core::value_codec::build_array_dims(25, if lexemes.is_empty() { &[] } else { &dims }, lexemes.iter().map(|l| Some(l.as_bytes()))),
+                DbType::ARRAY,
+            )
+        }
+        SetWeight => {
+            if args[0].is_null() || args[1].is_null() {
+                return Ok(Value::Null);
+            }
+            data(crate::core::text_search::set_weight(&s(0), s(1).trim())?.into_bytes(), DbType::TSVECTOR)
+        }
         Host | Abbrev => {
             if matches!(args[0], Value::Null) {
                 return Ok(Value::Null);
@@ -2497,9 +2528,28 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 "hex" => bytes.iter().map(|b| format!("{b:02x}")).collect(),
                 "base64" => {
                     use base64::Engine;
-                    base64::engine::general_purpose::STANDARD.encode(&bytes)
+                    // A line break after each 76 characters, the last included
+                    // when its bytes fill it, as PostgreSQL writes it.
+                    let mut text = String::with_capacity(bytes.len() / 57 * 77 + 80);
+                    for line in bytes.chunks(57) {
+                        base64::engine::general_purpose::STANDARD.encode_string(line, &mut text);
+                        if line.len() == 57 {
+                            text.push('\n');
+                        }
+                    }
+                    text
                 }
-                "escape" => crate::core::value_codec::format_bytea(&bytes),
+                "escape" => {
+                    let mut out = String::with_capacity(bytes.len());
+                    for b in bytes {
+                        match b {
+                            0 | 128.. => out.push_str(&format!("\\{b:03o}")),
+                            b'\\' => out.push_str("\\\\"),
+                            _ => out.push(b as char),
+                        }
+                    }
+                    out
+                }
                 other => return Err(format!("unrecognized encoding: \"{other}\"")),
             })
         }
@@ -2520,9 +2570,12 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 "base64" => {
                     use base64::Engine;
                     base64::engine::general_purpose::STANDARD
-                        .decode(text.trim())
+                        .decode(text.split_ascii_whitespace().collect::<String>())
                         .map_err(|e| format!("invalid base64 data: {e}"))?
                 }
+                // Not `byteain`: `\x` opens no hexadecimal form here.
+                "escape" if text.starts_with("\\x") => return Err("invalid input syntax for type bytea".to_string()),
+                "escape" => crate::core::value_codec::byteain(&text)?,
                 other => return Err(format!("unrecognized encoding: \"{other}\"")),
             };
             data(bytes, DbType::BYTEA)

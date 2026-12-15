@@ -517,8 +517,8 @@ pub enum Wrapper {
     None,
     /// `to_timestamp(<literal>)`: seconds since the epoch, as an instant.
     ToTimestamp,
-    /// `<literal>::type` or `CAST(<literal> AS type)`: the type's one word,
-    /// lowercased.
+    /// `<literal>::type`, `CAST(<literal> AS type)` or `type <literal>`: the
+    /// type's one word, lowercased.
     Cast(String),
 }
 
@@ -538,8 +538,8 @@ fn point_conjunct(
 
 /// Every top-level conjunct `[alias.]column <op> literal` of the `WHERE`
 /// at `toks[where_at]`, if `toks[where_at]` is `WHERE` and its condition
-/// has no top-level `OR` (or `BETWEEN`, whose `AND` joins no conjuncts);
-/// none otherwise. A conjunct must stand whole between `WHERE`/`AND` and
+/// has no top-level `OR` (or `CASE`, whose `AND`s join no conjuncts);
+/// none otherwise. `column BETWEEN a AND b` is two. A conjunct must stand whole between `WHERE`/`AND` and
 /// `AND`/the clause's end, so `NOT a = 1`, `a = 1 IS TRUE` and
 /// `a = 1::text` are none. Every row the statement can match satisfies
 /// each conjunct returned.
@@ -576,11 +576,15 @@ pub(crate) fn key_conjuncts(
     let condition = &toks[where_at + 1..end];
     let mut depth = 0usize;
     let mut starts: Vec<usize> = vec![0];
+    let mut between = false;
     for (i, t) in condition.iter().enumerate() {
         match t {
             Tok::Punct('(') => depth += 1,
             Tok::Punct(')') => depth = depth.saturating_sub(1),
-            t if depth == 0 && (is_kw(t, "OR") || is_kw(t, "BETWEEN")) => return Vec::new(),
+            t if depth == 0 && (is_kw(t, "OR") || is_kw(t, "CASE")) => return Vec::new(),
+            t if depth == 0 && is_kw(t, "BETWEEN") => between = true,
+            // A `BETWEEN`'s own `AND` joins its two ends.
+            t if depth == 0 && is_kw(t, "AND") && between => between = false,
             t if depth == 0 && is_kw(t, "AND") => starts.push(i + 1),
             _ => {}
         }
@@ -595,7 +599,27 @@ pub(crate) fn key_conjuncts(
             [Tok::Word { text, quoted }, rest @ ..] => ((*text, *quoted), rest),
             _ => continue,
         };
-        let (op, rest): (&'static str, &[Tok<'_>]) = match rest {
+        let mut push = |op: &'static str, rest: &[Tok<'_>], at: usize| {
+            let Some((negative, offset, wrapper)) = compared_literal(rest) else { return };
+            let Some(literal) = spans.get(at + offset).and_then(|span| sql.get(span.clone())) else { return };
+            found.push(KeyConjunct {
+                column: column_key(column.0, column.1),
+                op,
+                literal: literal.trim().to_string(),
+                negative,
+                wrapper,
+            });
+        };
+        // Where `rest` starts among `toks`.
+        let at = base + conjunct.len() - rest.len();
+        if rest.first().is_some_and(|t| is_kw(t, "BETWEEN")) {
+            if let Some(and) = rest.iter().position(|t| is_kw(t, "AND")) {
+                push(">=", &rest[1..and], at + 1);
+                push("<=", &rest[and + 1..], at + and + 1);
+            }
+            continue;
+        }
+        let (op, operand): (&'static str, &[Tok<'_>]) = match rest {
             [Tok::Punct('<'), Tok::Punct('='), rest @ ..] => ("<=", rest),
             [Tok::Punct('>'), Tok::Punct('='), rest @ ..] => (">=", rest),
             [Tok::Punct('='), rest @ ..] => ("=", rest),
@@ -603,38 +627,34 @@ pub(crate) fn key_conjuncts(
             [Tok::Punct('>'), rest @ ..] => (">", rest),
             _ => continue,
         };
-        // The literal's place from the conjunct's end, and what it is in.
-        let (negative, tail, wrapper) = match rest {
-            [Tok::Other] => (false, 1, Wrapper::None),
-            [Tok::Punct('-'), Tok::Other] => (true, 1, Wrapper::None),
-            [Tok::Word { text, quoted: false }, Tok::Punct('('), Tok::Other, Tok::Punct(')')]
-                if text.eq_ignore_ascii_case("to_timestamp") =>
-            {
-                (false, 2, Wrapper::ToTimestamp)
-            }
-            [Tok::Other, Tok::Punct(':'), Tok::Punct(':'), Tok::Word { text, quoted: false }] => {
-                (false, 4, Wrapper::Cast(text.to_ascii_lowercase()))
-            }
-            [Tok::Word { text: cast, quoted: false }, Tok::Punct('('), Tok::Other, Tok::Word { text: as_kw, quoted: false }, Tok::Word { text, quoted: false }, Tok::Punct(')')]
-                if cast.eq_ignore_ascii_case("CAST") && as_kw.eq_ignore_ascii_case("AS") =>
-            {
-                (false, 4, Wrapper::Cast(text.to_ascii_lowercase()))
-            }
-            _ => continue,
-        };
-        let literal_index = base + conjunct.len() - tail;
-        let Some(literal) = spans.get(literal_index).and_then(|span| sql.get(span.clone())) else {
-            continue;
-        };
-        found.push(KeyConjunct {
-            column: column_key(column.0, column.1),
-            op,
-            literal: literal.trim().to_string(),
-            negative,
-            wrapper,
-        });
+        push(op, operand, at + rest.len() - operand.len());
     }
     found
+}
+
+/// A comparison's right side when it is one literal and what it is written
+/// inside: whether it is negated, its token's place, and the [`Wrapper`].
+fn compared_literal(side: &[Tok<'_>]) -> Option<(bool, usize, Wrapper)> {
+    Some(match side {
+        [Tok::Other] => (false, 0, Wrapper::None),
+        [Tok::Punct('-'), Tok::Other] => (true, 1, Wrapper::None),
+        [Tok::Word { text, quoted: false }, Tok::Punct('('), Tok::Other, Tok::Punct(')')]
+            if text.eq_ignore_ascii_case("to_timestamp") =>
+        {
+            (false, 2, Wrapper::ToTimestamp)
+        }
+        // `DATE '2026-03-10'`.
+        [Tok::Word { text, quoted: false }, Tok::Other] => (false, 1, Wrapper::Cast(text.to_ascii_lowercase())),
+        [Tok::Other, Tok::Punct(':'), Tok::Punct(':'), Tok::Word { text, quoted: false }] => {
+            (false, 0, Wrapper::Cast(text.to_ascii_lowercase()))
+        }
+        [Tok::Word { text: cast, quoted: false }, Tok::Punct('('), Tok::Other, Tok::Word { text: as_kw, quoted: false }, Tok::Word { text, quoted: false }, Tok::Punct(')')]
+            if cast.eq_ignore_ascii_case("CAST") && as_kw.eq_ignore_ascii_case("AS") =>
+        {
+            (false, 2, Wrapper::Cast(text.to_ascii_lowercase()))
+        }
+        _ => return None,
+    })
 }
 
 /// A statement that names one relation and nothing else that could hold

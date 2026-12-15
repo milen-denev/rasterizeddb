@@ -348,6 +348,22 @@ fn inline_params_where(sql: &str, params: &[BoundParam], select_items_only: bool
                 if typed_text && params[n - 1].value.as_deref().is_some_and(|v| v.last() == Some(&b' ')) {
                     out.push_str("::text");
                 }
+                // A `bytea` a function or `||` reads keeps its type: what is
+                // written is its text form, and `length($1::bytea)` counted
+                // the digits of that. Elsewhere the column supplies the type.
+                let bytea = match consumed_cast {
+                    Some(cast) => cast.eq_ignore_ascii_case("bytea"),
+                    None => params[n - 1].oid == OID_BYTEA,
+                };
+                if bytea
+                    && out[value_at..].starts_with('\'')
+                    && !sql[i..].trim_start().starts_with("::")
+                    && (is_a_call_argument(&sql[..placeholder_at])
+                        || sql[..placeholder_at].trim_end().ends_with("||")
+                        || sql[i..].trim_start().starts_with("||"))
+                {
+                    out.push_str("::bytea");
+                }
                 // A timestamp off midnight that a WHERE compares keeps its
                 // type too, typed by its cast or by the client: a `date`
                 // column is compared with it at its midnight, as a timestamp
@@ -873,6 +889,36 @@ fn dollar_quote_end(bytes: &[u8], start: usize) -> Option<usize> {
     Some(bytes.len())
 }
 
+/// Whether what follows `before` is an argument of a function call: the
+/// innermost parenthesis still open comes right after a name that is no
+/// keyword taking a list.
+fn is_a_call_argument(before: &str) -> bool {
+    let bytes = before.as_bytes();
+    let mut open: Vec<usize> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => open.push(i),
+            b')' => {
+                open.pop();
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    let Some(&at) = open.last() else { return false };
+    let start = bytes[..at].iter().rposition(|b| !(b.is_ascii_alphanumeric() || *b == b'_')).map_or(0, |p| p + 1);
+    let name = &before[start..at];
+    !name.is_empty()
+        && !["VALUES", "IN", "ANY", "ALL", "SOME", "AND", "OR", "NOT", "ON", "WHERE", "AS", "SELECT", "WHEN", "THEN", "ELSE", "ROW", "CAST"]
+            .iter()
+            .any(|k| name.eq_ignore_ascii_case(k))
+}
+
 /// Renders one bound parameter as a SQL literal.
 pub fn param_to_literal(p: &BoundParam) -> Result<String, String> {
     let Some(raw) = p.value.as_deref() else {
@@ -1226,7 +1272,7 @@ fn inet_text(oid: i32, raw: &[u8]) -> Option<String> {
 /// Listed rather than derived: PostgreSQL's array OIDs bear no arithmetic
 /// relation to their element's, and guessing one would decode a value as
 /// something it is not.
-fn array_element_oid(oid: i32) -> Option<i32> {
+pub(crate) fn array_element_oid(oid: i32) -> Option<i32> {
     Some(match oid {
         1000 => OID_BOOL,
         1005 => OID_INT2,

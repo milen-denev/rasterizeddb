@@ -67,6 +67,7 @@ const VIEWS: &[&str] = &[
     "pg_default_acl",
     "pg_user",
     "pg_collation",
+    "pg_ts_config",
     "pg_description",
     "pg_tablespace",
     "pg_policy",

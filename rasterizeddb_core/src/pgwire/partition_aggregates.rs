@@ -24,9 +24,21 @@
 //!
 //! - one `SELECT` over the parent alone (`lock_set::single_relation`), with
 //!   no `DISTINCT`, window, `FETCH` or `FOR`;
-//! - aggregates among `count`, `sum`, `min`, `max`, `bool_and`, `bool_or`
-//!   and `every`, with or without `FILTER`, anywhere in the select list,
-//!   `HAVING` and `ORDER BY`. `avg` and the rest are not combined;
+//! - aggregates among `count`, `sum`, `avg`, `min`, `max`, `bool_and`,
+//!   `bool_or` and `every`, with or without `FILTER`, anywhere in the select
+//!   list, `HAVING` and `ORDER BY`. The rest are not combined;
+//! - `avg` over a column of a whole-number, floating or `numeric(p, s)`
+//!   type, or one cast to such a type: each partition's sum and count, the
+//!   sums' sum over the counts'. A `numeric` with no scale prints as many
+//!   places as its values have, which a sum no longer says. A `HAVING`
+//!   cannot compare a quotient of aggregates, so one with an `avg` is a
+//!   `WHERE` over the combined rows, a level further out;
+//! - `count(DISTINCT x)` and `array_agg(DISTINCT x)`, over one `x`: each
+//!   partition groups by `x` too, and the distinct values of all are counted.
+//!   The other aggregates beside it add up over the finer groups;
+//! - `array_agg`, with an `ORDER BY` only when it begins with the partition
+//!   key of range partitions: each partition's array, joined in the
+//!   partitions' order ([`ARRAY_PARTITIONS`] of them at most);
 //! - `sum` over a column whose type says what the sum's is (a `sum` of
 //!   `int` partials is `bigint`, whose own sum would be `numeric`), or
 //!   directly under a cast, which decides the type whatever is summed;
@@ -56,6 +68,9 @@ pub(super) struct Source<'a> {
     pub written_alias: Option<&'a str>,
     /// The bytes of the `WHERE`'s condition.
     pub condition: Option<Range<usize>>,
+    /// The partition key, when `partitions` are in its order: every key in
+    /// one is below every key in the next.
+    pub ordered_by: Option<&'a str>,
 }
 
 /// Off with `RDB_PARTITION_AGGREGATES=0`: every read of a parent goes
@@ -65,8 +80,11 @@ fn enabled() -> bool {
     *ON.get_or_init(|| std::env::var("RDB_PARTITION_AGGREGATES").map_or(true, |v| v != "0"))
 }
 
-/// Aggregates combined from one value per partition.
-const COMBINED: &[&str] = &["count", "sum", "min", "max", "bool_and", "bool_or", "every"];
+/// The most partitions whose arrays are joined: the statement names each.
+const ARRAY_PARTITIONS: usize = 64;
+
+/// Aggregates combined from one value per partition (`avg` from two).
+const COMBINED: &[&str] = &["count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every", "array_agg"];
 
 /// Aggregates PostgreSQL has that [`crate::core::rql::distinct_on::AGGREGATES`]
 /// does not list: a statement calling one is left alone too.
@@ -81,7 +99,7 @@ const OTHER_AGGREGATES: &[&str] = &[
 const CLAUSES: &[&str] = &["FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET"];
 
 /// Words that stop the rewrite wherever they are.
-const REFUSED: &[&str] = &["DISTINCT", "OVER", "WINDOW", "FETCH", "FOR", "WITHIN", "INTO", "TABLESAMPLE", "NATURAL"];
+const REFUSED: &[&str] = &["OVER", "WINDOW", "FETCH", "FOR", "WITHIN", "INTO", "TABLESAMPLE", "NATURAL"];
 
 struct Scan<'a> {
     sql: &'a str,
@@ -185,8 +203,16 @@ struct Call {
     combined: String,
     /// The same as one aggregate call and nothing around it, which is all a
     /// `HAVING` compares: its value is `combined`'s, its type may be wider
-    /// (`numeric` for a count).
+    /// (`numeric` for a count). An `avg`'s is a quotient of two.
     plain: String,
+    /// `combined` over rows already combined, each partition value's column
+    /// holding its group's.
+    column: String,
+    /// An `avg`, which a `HAVING` cannot compare as [`Call::plain`].
+    quotient: bool,
+    /// An `array_agg` of every partition's arrays, which is read from the
+    /// select list alone.
+    joined: bool,
 }
 
 enum Key {
@@ -199,11 +225,14 @@ enum Key {
 struct Plan<'a, 's> {
     scan: &'s Scan<'a>,
     source: &'s Source<'a>,
-    /// Each distinct aggregate's text in a partition's select list.
-    inner_calls: Vec<String>,
+    /// Each distinct aggregate's text in a partition's select list, and the
+    /// aggregate that combines its values.
+    inner_calls: Vec<(String, &'static str)>,
     keys: Vec<Key>,
     /// The select list's aliases, for `GROUP BY` and `ORDER BY` names.
     aliases: Vec<String>,
+    /// The `x` of a `DISTINCT x`, one for the statement.
+    distinct: Option<String>,
 }
 
 impl Plan<'_, '_> {
@@ -268,6 +297,33 @@ impl Plan<'_, '_> {
                 }
                 end = filter_close + 1;
             }
+            if scan.toks.get(args.start).is_some_and(|t| is_kw(t, "DISTINCT")) {
+                out.push(self.distinct_call(&lower, args.start + 1..close, i..end, close + 1 < end)?);
+                i = end;
+                continue;
+            }
+            if lower == "array_agg" {
+                out.push(self.array_call(args, i..end)?);
+                i = end;
+                continue;
+            }
+            if lower == "avg" {
+                let summed = self.averaged(args.clone())?;
+                let filter = scan.text(close + 1..end);
+                let sum = self.inner_call(normal(&format!("sum({summed}) {filter}")), "sum");
+                let count = self.inner_call(normal(&format!("count({}) {filter}", scan.text(args.clone()))), "sum");
+                let quotient = format!("(sum(__pa{sum}) / NULLIF(sum(__pa{count}), 0))");
+                out.push(Call {
+                    toks: i..end,
+                    combined: quotient.clone(),
+                    plain: quotient,
+                    column: format!("(__pa{sum} / NULLIF(__pa{count}, 0))"),
+                    quotient: true,
+                    joined: false,
+                });
+                i = end;
+                continue;
+            }
             let combined = match lower.as_str() {
                 "count" => "(COALESCE(sum({}), 0)::bigint)".to_string(),
                 // A `real` read back from the partitions' rows is `double
@@ -296,22 +352,159 @@ impl Plan<'_, '_> {
                 _ => return None,
             };
             let text = normal(scan.text(i..end));
-            let inner = match self.inner_calls.iter().position(|t| *t == text) {
-                Some(at) => at,
-                None => {
-                    self.inner_calls.push(text);
-                    self.inner_calls.len() - 1
-                }
+            let by = match lower.as_str() {
+                "count" | "sum" => "sum",
+                "min" => "min",
+                "max" => "max",
+                "bool_or" => "bool_or",
+                _ => "bool_and",
             };
-            let plain = match lower.as_str() {
-                "count" | "sum" => format!("sum(__pa{inner})"),
-                "every" => format!("bool_and(__pa{inner})"),
-                name => format!("{name}(__pa{inner})"),
-            };
-            out.push(Call { toks: i..end, combined: combined.replace("{}", &format!("__pa{inner}")), plain });
+            let inner = self.inner_call(text, by);
+            let plain = format!("{by}(__pa{inner})");
+            let combined = combined.replace("{}", &format!("__pa{inner}"));
+            let column = combined.replace(&plain, &format!("__pa{inner}"));
+            out.push(Call { toks: i..end, combined, plain, column, quotient: false, joined: false });
             i = end;
         }
         Some(out)
+    }
+
+    /// `count(DISTINCT x)` or `array_agg(DISTINCT x)`: over the partitions'
+    /// distinct values, which are a key of their own there.
+    fn distinct_call(&mut self, name: &str, x: Range<usize>, toks: Range<usize>, filtered: bool) -> Option<Call> {
+        let scan = self.scan;
+        if filtered
+            || x.is_empty()
+            || scan.split(x.clone()).len() != 1
+            || x.clone().any(|i| ["ORDER", "DISTINCT"].iter().any(|w| is_kw(&scan.toks[i], w)))
+        {
+            return None;
+        }
+        // The value printed is one of the equal ones, and read back from a
+        // derived table: a type with two spellings of one value, or another
+        // type there, is left alone.
+        let field = self.summed_column(x.clone());
+        let exact = field.is_some_and(|f| {
+            matches!(
+                f.db_type,
+                DbType::I16 | DbType::I32 | DbType::I64 | DbType::STRING | DbType::UUID | DbType::DATETIME | DbType::BOOL | DbType::INET
+            )
+        });
+        if name == "array_agg" && !exact {
+            return None;
+        }
+        if name != "count" && name != "array_agg" {
+            return None;
+        }
+        if field.is_some_and(|f| matches!(f.db_type, DbType::JSONB | DbType::JSONTEXT | DbType::ARRAY)) {
+            return None;
+        }
+        let text = normal(scan.text(x));
+        match &self.distinct {
+            Some(other) if *other != text => return None,
+            _ => self.distinct = Some(text),
+        }
+        let call = format!("{name}(DISTINCT __pd)");
+        Some(Call {
+            toks,
+            combined: format!("({call})"),
+            plain: call,
+            column: if name == "count" { "__pdc".to_string() } else { String::new() },
+            quotient: false,
+            joined: name != "count",
+        })
+    }
+
+    /// `array_agg(x [ORDER BY key …])`, its `FILTER` included in `toks`:
+    /// each partition's array, one after the other. A partition's is found
+    /// by its number: one value among its group's rows.
+    fn array_call(&mut self, args: Range<usize>, toks: Range<usize>) -> Option<Call> {
+        let scan = self.scan;
+        let partitions = self.source.partitions.len();
+        if partitions > ARRAY_PARTITIONS {
+            return None;
+        }
+        let mut depth = 0usize;
+        let mut order = None;
+        for i in args.clone() {
+            match scan.toks[i] {
+                Tok::Punct('(') | Tok::Punct('[') => depth += 1,
+                Tok::Punct(')') | Tok::Punct(']') => depth = depth.saturating_sub(1),
+                _ if is_kw(&scan.toks[i], "ORDER") => {
+                    if depth != 0 || order.is_some() {
+                        return None;
+                    }
+                    order = Some(i);
+                }
+                _ => {}
+            }
+        }
+        let mut backwards = false;
+        if let Some(at) = order {
+            if !scan.toks.get(at + 1).is_some_and(|t| is_kw(t, "BY")) {
+                return None;
+            }
+            // The key, and its direction: rows equal in it are in one
+            // partition, so what it is sorted by after that is each one's.
+            let first = scan.split(at + 2..args.end).into_iter().next()?;
+            let column = if first.len() >= 3 && scan.punct(first.start + 1, '.') { first.start + 3 } else { first.start + 1 };
+            let key = self.summed_column(first.start..column)?;
+            if !self.source.ordered_by.is_some_and(|k| k.eq_ignore_ascii_case(&key.name)) {
+                return None;
+            }
+            backwards = match first.end - column {
+                0 => false,
+                1 if is_kw(&scan.toks[column], "ASC") => false,
+                1 if is_kw(&scan.toks[column], "DESC") => true,
+                _ => return None,
+            };
+        }
+        let inner = self.inner_call(normal(scan.text(toks.clone())), "min");
+        let one = |p: usize| format!("min(__pa{inner}) FILTER (WHERE __pp = {p})");
+        let mut numbers: Vec<usize> = (0..partitions).collect();
+        if backwards {
+            numbers.reverse();
+        }
+        let joined = numbers.into_iter().map(one).reduce(|all, next| format!("array_cat({all}, {next})"))?;
+        Some(Call { toks, combined: format!("({joined})"), plain: String::new(), column: String::new(), quotient: false, joined: true })
+    }
+
+    /// The place of `text` among the partitions' aggregates, added when new.
+    fn inner_call(&mut self, text: String, by: &'static str) -> usize {
+        match self.inner_calls.iter().position(|(t, _)| *t == text) {
+            Some(at) => at,
+            None => {
+                self.inner_calls.push((text, by));
+                self.inner_calls.len() - 1
+            }
+        }
+    }
+
+    /// What a partition sums for an `avg` over `args`: a column, or one cast
+    /// to a type that says how the average prints. `None` for the rest.
+    fn averaged(&self, args: Range<usize>) -> Option<String> {
+        let scan = self.scan;
+        let text = scan.text(args.clone());
+        let cast = args.clone().find(|i| scan.punct(*i, ':'));
+        let Some(cast) = cast else {
+            let field = self.summed_column(args)?;
+            return match field.db_type {
+                DbType::I16 | DbType::I32 | DbType::I64 | DbType::F64 => Some(text.to_string()),
+                DbType::DECIMAL if field.scale.is_some() => Some(text.to_string()),
+                // `avg(real)` adds in `double precision`; `sum(real)` is a
+                // `real`.
+                DbType::F32 => Some(format!("{text}::double precision")),
+                _ => None,
+            };
+        };
+        if !scan.punct(cast + 1, ':') || cast + 2 >= args.end {
+            return None;
+        }
+        self.summed_column(args.start..cast)?;
+        let to = normal(scan.text(cast + 2..args.end)).to_ascii_lowercase();
+        ["double precision", "float8", "bigint", "int8", "integer", "int", "int4", "smallint", "int2"]
+            .contains(&to.as_str())
+            .then(|| text.to_string())
     }
 
     fn has_aggregate(&self, range: Range<usize>) -> bool {
@@ -357,12 +550,14 @@ impl Plan<'_, '_> {
     /// when what is left reads a column the combined rows do not have.
     /// `aliases_resolve` for an `ORDER BY`'s item, where a lone word may be
     /// a select alias.
-    fn combined(&self, range: Range<usize>, calls: &[Call], aliases_resolve: bool) -> Option<String> {
-        self.combined_as(range, calls, aliases_resolve, false)
-    }
-
-    /// [`Plan::combined`], each call as its plain aggregate when `plain`.
-    fn combined_as(&self, range: Range<usize>, calls: &[Call], aliases_resolve: bool, plain: bool) -> Option<String> {
+    /// `text_of` is which of its texts stands for a call.
+    fn combined(
+        &self,
+        range: Range<usize>,
+        calls: &[Call],
+        aliases_resolve: bool,
+        text_of: fn(&Call) -> &str,
+    ) -> Option<String> {
         let scan = self.scan;
         if range.is_empty() {
             return None;
@@ -390,7 +585,7 @@ impl Plan<'_, '_> {
         while at < range.end {
             if let Some(call) = calls.iter().find(|c| c.toks.start == at) {
                 out.push_str(&scan.sql[from..scan.spans[at].start]);
-                out.push_str(if plain { &call.plain } else { &call.combined });
+                out.push_str(text_of(call));
                 from = scan.spans[call.toks.end - 1].end;
                 at = call.toks.end;
                 continue;
@@ -461,6 +656,10 @@ pub(super) fn per_partition(stmt: &str, source: &Source<'_>) -> Option<String> {
     if toks.iter().any(|t| REFUSED.iter().any(|w| is_kw(t, w))) {
         return None;
     }
+    // `SELECT DISTINCT`, `IS DISTINCT FROM`: anywhere but first in a call.
+    if (0..toks.len()).any(|i| is_kw(&toks[i], "DISTINCT") && !(i > 1 && toks[i - 1] == Tok::Punct('('))) {
+        return None;
+    }
     let scan = Scan { sql: stmt, toks, spans };
     let end = scan.toks.len();
 
@@ -484,8 +683,6 @@ pub(super) fn per_partition(stmt: &str, source: &Source<'_>) -> Option<String> {
                 clause[which] = Some(i);
                 reached = which;
             }
-            // An `ORDER BY` inside a call orders an aggregate's input.
-            _ if is_kw(&scan.toks[i], "ORDER") => return None,
             _ => {}
         }
     }
@@ -507,7 +704,7 @@ pub(super) fn per_partition(stmt: &str, source: &Source<'_>) -> Option<String> {
     let having_range = having.map(|at| at + 1..next_after(at));
     let _ = where_at;
 
-    let mut plan = Plan { scan: &scan, source, inner_calls: Vec::new(), keys: Vec::new(), aliases: Vec::new() };
+    let mut plan = Plan { scan: &scan, source, inner_calls: Vec::new(), keys: Vec::new(), aliases: Vec::new(), distinct: None };
 
     // The select list: each item's expression and alias.
     struct Item {
@@ -641,15 +838,45 @@ pub(super) fn per_partition(stmt: &str, source: &Source<'_>) -> Option<String> {
         }
     }
 
-    let aggregates = !plan.inner_calls.is_empty();
+    // An `ORDER BY` inside a call orders an aggregate's input: an
+    // `array_agg`'s is read with it, and no other's is.
+    let arrays: Vec<&Range<usize>> = items.iter().flat_map(|i| &i.calls).filter(|c| c.joined).map(|c| &c.toks).collect();
+    let mut depth = 0usize;
+    for i in 1..end {
+        match scan.toks[i] {
+            Tok::Punct('(') => depth += 1,
+            Tok::Punct(')') => depth = depth.saturating_sub(1),
+            _ if depth > 0 && is_kw(&scan.toks[i], "ORDER") && !arrays.iter().any(|r| r.contains(&i)) => return None,
+            _ => {}
+        }
+    }
+    let by_partition = plan.inner_calls.iter().any(|(text, _)| text.to_ascii_lowercase().starts_with("array_agg"));
+    // A partition's array of a group is one value, not one a distinct value.
+    if by_partition && plan.distinct.is_some() {
+        return None;
+    }
+    if having_calls.iter().flatten().chain(order_items.iter().flat_map(|(_, calls)| calls)).any(|c| c.joined) {
+        return None;
+    }
+
+    let aggregates = !plan.inner_calls.is_empty() || plan.distinct.is_some();
     if !aggregates && plan.keys.is_empty() {
         return None;
     }
 
+    // A `HAVING` that compares an `avg` is a condition on rows combined
+    // first: the statement reads those, and combines nothing itself.
+    let outside = having_calls.iter().flatten().any(|c| c.quotient);
+    if outside && items.iter().flat_map(|i| &i.calls).any(|c| c.joined) {
+        return None;
+    }
+    let listed_text: fn(&Call) -> &str = if outside { |c| &c.column } else { |c| &c.combined };
+    let plain_text: fn(&Call) -> &str = if outside { |c| &c.column } else { |c| &c.plain };
+
     // The combining statement's select list.
     let mut list: Vec<String> = Vec::new();
     for item in &items {
-        let text = plan.combined(item.expr.clone(), &item.calls, false)?;
+        let text = plan.combined(item.expr.clone(), &item.calls, false, listed_text)?;
         let original = scan.text(item.expr.clone());
         let changed = normal(&text) != normal(original);
         let name = match &item.alias {
@@ -669,7 +896,7 @@ pub(super) fn per_partition(stmt: &str, source: &Source<'_>) -> Option<String> {
         });
     }
     let having_text = match (&having_range, &having_calls) {
-        (Some(range), Some(calls)) => Some(plan.combined_as(range.clone(), calls, false, true)?),
+        (Some(range), Some(calls)) => Some(plan.combined(range.clone(), calls, false, plain_text)?),
         _ => None,
     };
     let mut order_text: Vec<String> = Vec::new();
@@ -683,7 +910,7 @@ pub(super) fn per_partition(stmt: &str, source: &Source<'_>) -> Option<String> {
             .flatten();
         order_text.push(match listed {
             Some(at) => (at + 1).to_string(),
-            None => plan.combined_as(expr.clone(), calls, true, true)?,
+            None => plan.combined(expr.clone(), calls, true, plain_text)?,
         });
     }
 
@@ -695,7 +922,10 @@ pub(super) fn per_partition(stmt: &str, source: &Source<'_>) -> Option<String> {
             Key::Expression { text } => format!("{text} AS __pg{k}"),
         });
     }
-    for (n, call) in plan.inner_calls.iter().enumerate() {
+    if let Some(x) = &plan.distinct {
+        inner.push(format!("{x} AS __pd"));
+    }
+    for (n, (call, _)) in plan.inner_calls.iter().enumerate() {
         inner.push(format!("{call} AS __pa{n}"));
     }
     let inner_list = inner.join(", ");
@@ -707,31 +937,43 @@ pub(super) fn per_partition(stmt: &str, source: &Source<'_>) -> Option<String> {
         None => None,
     }
     .unwrap_or_default();
-    let inner_group = match plan.keys.len() {
+    let inner_group = match plan.keys.len() + usize::from(plan.distinct.is_some()) {
         0 => String::new(),
         n => format!(" GROUP BY {}", (1..=n).map(|i| i.to_string()).collect::<Vec<_>>().join(", ")),
     };
     let branches: Vec<String> = source
         .partitions
         .iter()
-        .map(|p| format!("SELECT {inner_list} FROM {p} AS {}{condition}{inner_group}", source.alias))
+        .enumerate()
+        .map(|(n, p)| {
+            let number = if by_partition { format!(", {n} AS __pp") } else { String::new() };
+            format!("SELECT {inner_list}{number} FROM {p} AS {}{condition}{inner_group}", source.alias)
+        })
         .collect();
 
-    let mut out = format!("SELECT {} FROM ({}) AS {}", list.join(", "), branches.join(" UNION ALL "), source.alias);
-    if !plan.keys.is_empty() {
-        let keys: Vec<String> = plan
-            .keys
-            .iter()
-            .enumerate()
-            .map(|(k, key)| match key {
-                Key::Column { written, .. } => written.clone(),
-                Key::Expression { .. } => format!("__pg{k}"),
-            })
-            .collect();
-        out.push_str(&format!(" GROUP BY {}", keys.join(", ")));
-    }
+    let keys: Vec<String> = plan
+        .keys
+        .iter()
+        .enumerate()
+        .map(|(k, key)| match key {
+            Key::Column { written, .. } => written.clone(),
+            Key::Expression { .. } => format!("__pg{k}"),
+        })
+        .collect();
+    let grouped = if keys.is_empty() { String::new() } else { format!(" GROUP BY {}", keys.join(", ")) };
+    let union = format!("({}) AS {}", branches.join(" UNION ALL "), source.alias);
+    let mut out = if outside {
+        let mut values = keys;
+        values.extend(plan.inner_calls.iter().enumerate().map(|(n, (_, by))| format!("{by}(__pa{n}) AS __pa{n}")));
+        if plan.distinct.is_some() {
+            values.push("count(DISTINCT __pd) AS __pdc".to_string());
+        }
+        format!("SELECT {} FROM (SELECT {} FROM {union}{grouped}) AS {}", list.join(", "), values.join(", "), source.alias)
+    } else {
+        format!("SELECT {} FROM {union}{grouped}", list.join(", "))
+    };
     if let Some(having) = having_text {
-        out.push_str(&format!(" HAVING {having}"));
+        out.push_str(&format!(" {} {having}", if outside { "WHERE" } else { "HAVING" }));
     }
     if !order_items.is_empty() {
         let mut parts: Vec<String> = Vec::new();
@@ -749,6 +991,58 @@ pub(super) fn per_partition(stmt: &str, source: &Source<'_>) -> Option<String> {
         out.push_str(scan.text(at..end));
     }
     Some(out)
+}
+
+/// The columns a query over the parent alone could read, for the copy of its
+/// partitions' rows it is read from: every column whose name is written in
+/// it, or none of them found, the first. `None` when it reads whole rows
+/// (`*`, the relation's name as a value) or this is off.
+pub(super) fn named_columns<'a>(query: &str, fields: &'a [SchemaField], name: &str, name_span: &Range<usize>, alias: Option<&str>) -> Option<Vec<&'a str>> {
+    if !enabled() {
+        return None;
+    }
+    let (toks, spans) = lock_set::tokens_spanned(query);
+    let own = alias.unwrap_or(name).trim_matches('"');
+    let mut found: Vec<&str> = Vec::new();
+    // The alias where the `FROM` gives it is the first after the name.
+    let mut given = alias.is_none();
+    for i in 0..toks.len() {
+        if spans[i].start >= name_span.start && spans[i].end <= name_span.end {
+            continue;
+        }
+        match &toks[i] {
+            Tok::Punct('*') => {
+                let before = i.checked_sub(1).map(|p| &toks[p]);
+                let list_word = before.is_some_and(|t| ["SELECT", "ALL", "DISTINCT"].iter().any(|w| is_kw(t, w)));
+                let list_mark = matches!(before, Some(Tok::Punct(',')) | Some(Tok::Punct('.')));
+                let after = toks.get(i + 1);
+                let ends = after.is_none_or(|t| is_kw(t, "FROM") || *t == Tok::Punct(','));
+                if list_word || list_mark || ends {
+                    return None;
+                }
+            }
+            Tok::Word { text, quoted } => {
+                let same = |n: &str| if *quoted { n == *text } else { n.eq_ignore_ascii_case(text) };
+                if same(own) && toks.get(i + 1) != Some(&Tok::Punct('.')) {
+                    if !given && spans[i].start >= name_span.end {
+                        given = true;
+                        continue;
+                    }
+                    return None;
+                }
+                for f in fields.iter().filter(|f| same(&f.name)) {
+                    if !found.contains(&f.name.as_str()) {
+                        found.push(&f.name);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if found.is_empty() {
+        found.push(&fields.first()?.name);
+    }
+    Some(found)
 }
 
 impl Plan<'_, '_> {
@@ -784,6 +1078,8 @@ mod tests {
             field("host", DbType::STRING),
             field("n", DbType::I32),
             field("v", DbType::F64),
+            // A `numeric` with no scale.
+            field("m", DbType::DECIMAL),
         ];
         let condition = lock_set::single_relation(stmt).and_then(|s| s.condition);
         let source = Source {
@@ -793,6 +1089,7 @@ mod tests {
             alias: "\"cp\"".into(),
             written_alias: None,
             condition,
+            ordered_by: Some("ts"),
         };
         per_partition(stmt, &source)
     }
@@ -837,10 +1134,80 @@ mod tests {
     }
 
     #[test]
+    fn an_average_is_its_sums_over_its_counts() {
+        assert_eq!(
+            rewritten("SELECT avg(v) FROM cp").unwrap(),
+            "SELECT (sum(__pa0) / NULLIF(sum(__pa1), 0)) AS \"avg\" FROM (SELECT sum(v) AS __pa0, count(v) AS __pa1 FROM \"p1\" \
+             AS \"cp\" UNION ALL SELECT sum(v) AS __pa0, count(v) AS __pa1 FROM \"p2\" AS \"cp\") AS \"cp\""
+        );
+        // A `HAVING` with one reads rows combined a level further in.
+        let text = rewritten("SELECT host, count(*) AS c FROM cp GROUP BY host HAVING avg(n) FILTER (WHERE n > 0) > 5 ORDER BY c").unwrap();
+        assert!(text.starts_with("SELECT host, (COALESCE(__pa0, 0)::bigint) AS c FROM (SELECT host, sum(__pa0) AS __pa0, sum(__pa1) AS __pa1, sum(__pa2) AS __pa2 FROM (SELECT host, count(*) AS __pa0, sum(n) FILTER (WHERE n > 0) AS __pa1, count(n) FILTER (WHERE n > 0) AS __pa2 FROM \"p1\""), "{text}");
+        assert!(text.ends_with("GROUP BY host) AS \"cp\" WHERE (__pa1 / NULLIF(__pa2, 0)) > 5 ORDER BY c"), "{text}");
+    }
+
+    #[test]
+    fn distinct_values_are_a_key_of_each_partition() {
+        assert_eq!(
+            rewritten("SELECT count(DISTINCT host), sum(n) FROM cp").unwrap(),
+            "SELECT (count(DISTINCT __pd)) AS \"count\", (sum(__pa0)::bigint) AS \"sum\" FROM (SELECT host AS __pd, sum(n) AS __pa0 \
+             FROM \"p1\" AS \"cp\" GROUP BY 1 UNION ALL SELECT host AS __pd, sum(n) AS __pa0 FROM \"p2\" AS \"cp\" GROUP BY 1) AS \"cp\""
+        );
+        let text = rewritten("SELECT n, count(DISTINCT host) AS h FROM cp GROUP BY n HAVING avg(v) > 1 ORDER BY h").unwrap();
+        assert!(text.contains("GROUP BY 1, 2 UNION ALL"), "{text}");
+        assert!(text.contains("count(DISTINCT __pd) AS __pdc FROM"), "{text}");
+        assert!(text.starts_with("SELECT n, __pdc AS h FROM"), "{text}");
+    }
+
+    #[test]
+    fn arrays_are_joined_in_the_partitions_order() {
+        let text = rewritten("SELECT host, (array_agg(v ORDER BY ts DESC, id))[1] AS last FROM cp GROUP BY host").unwrap();
+        assert!(
+            text.starts_with(
+                "SELECT host, ((array_cat(min(__pa0) FILTER (WHERE __pp = 1), min(__pa0) FILTER (WHERE __pp = 0))))[1] AS last FROM \
+                 (SELECT host, array_agg(v ORDER BY ts DESC, id) AS __pa0, 0 AS __pp FROM \"p1\""
+            ),
+            "{text}"
+        );
+        let text = rewritten("SELECT array_agg(v) FILTER (WHERE n > 1) FROM cp").unwrap();
+        assert!(text.contains("array_cat(min(__pa0) FILTER (WHERE __pp = 0), min(__pa0) FILTER (WHERE __pp = 1))"), "{text}");
+    }
+
+    #[test]
+    fn a_copy_holds_the_columns_a_query_names() {
+        let fields = [field("id", DbType::I64), field("host", DbType::STRING), field("v", DbType::F64)];
+        let named = |sql: &str| {
+            let s = lock_set::single_relation(sql).expect(sql);
+            named_columns(sql, &fields, &s.name, &s.name_span, s.alias.as_deref()).map(|c| c.join(","))
+        };
+        assert_eq!(named("SELECT stddev(v) FROM cp WHERE host = 'a'").as_deref(), Some("v,host"));
+        assert_eq!(named("SELECT x.v * 2 FROM cp x ORDER BY \"id\"").as_deref(), Some("v,id"));
+        assert_eq!(named("SELECT x.v FROM cp AS x").as_deref(), Some("v"));
+        assert_eq!(named("SELECT count(*) FROM cp").as_deref(), Some("id"));
+        for whole in ["SELECT * FROM cp", "SELECT x.* FROM cp x", "SELECT v, * FROM cp", "SELECT DISTINCT * FROM cp",
+            "SELECT DISTINCT ON (v) * FROM cp", "SELECT to_jsonb(cp) FROM cp", "SELECT to_jsonb(x) FROM cp AS x"] {
+            assert_eq!(named(whole), None, "{whole}");
+        }
+    }
+
+    #[test]
     fn what_cannot_be_combined_is_left() {
         for stmt in [
-            "SELECT avg(v) FROM cp",
-            "SELECT count(DISTINCT host) FROM cp",
+            "SELECT stddev(v) FROM cp",
+            "SELECT avg(n + 1) FROM cp",
+            "SELECT avg(n::numeric) FROM cp",
+            "SELECT avg(m) FROM cp",
+            "SELECT count(DISTINCT host), count(DISTINCT n) FROM cp",
+            "SELECT count(DISTINCT host) FILTER (WHERE n > 1) FROM cp",
+            "SELECT count(DISTINCT (host, n)), array_agg(v) FROM cp",
+            "SELECT sum(DISTINCT n) FROM cp",
+            "SELECT DISTINCT count(*) FROM cp GROUP BY host",
+            "SELECT count(*) FROM cp WHERE host IS DISTINCT FROM 'a'",
+            "SELECT array_agg(DISTINCT v) FROM cp",
+            "SELECT array_agg(v ORDER BY n) FROM cp",
+            "SELECT array_agg(v ORDER BY ts DESC NULLS LAST) FROM cp",
+            "SELECT count(*) FROM cp HAVING array_length(array_agg(v), 1) > 1",
+            "SELECT sum(n ORDER BY n) FROM cp",
             "SELECT count(*) OVER () FROM cp",
             "SELECT host, count(*) FROM cp GROUP BY ROLLUP (host)",
             "SELECT id, count(*) FROM cp GROUP BY host",

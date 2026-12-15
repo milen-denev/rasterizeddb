@@ -811,6 +811,7 @@ pub fn catalogue_relation_oid(name: &str) -> Option<i64> {
         "pg_trigger" => 2620,
         "pg_extension" => 3079,
         "pg_collation" => 3456,
+        "pg_ts_config" => 3602,
         "pg_am" => 2601,
         "pg_attrdef" => 2604,
         "pg_rewrite" => 2618,
@@ -2203,6 +2204,7 @@ pub(crate) const NEW_VIEWS: &[&str] = &[
     "pg_default_acl",
     "pg_user",
     "pg_collation",
+    "pg_ts_config",
     "pg_description",
     "pg_tablespace",
     "pg_policy",
@@ -2520,6 +2522,13 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
             ("passwd", STRING),
             ("valuntil", DATETIME),
             ("useconfig", ARRAY),
+        ],
+        "pg_ts_config" => &[
+            ("oid", I64),
+            ("cfgname", STRING),
+            ("cfgnamespace", I64),
+            ("cfgowner", I64),
+            ("cfgparser", I64),
         ],
         "pg_collation" => &[
             ("oid", I64),
@@ -3194,6 +3203,11 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     V::N,
                 ]
             })
+            .collect(),
+        // The default parser is PostgreSQL's 3722.
+        "pg_ts_config" => crate::core::text_search::CONFIGURATIONS
+            .iter()
+            .map(|(oid, name)| vec![V::I(*oid), t(*name), V::I(NS_CATALOG), V::I(BOOTSTRAP_ROLE), V::I(3722)])
             .collect(),
         "pg_collation" => [(100, "default", "d"), (950, "C", "c"), (951, "POSIX", "c")]
             .iter()

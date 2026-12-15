@@ -1031,6 +1031,9 @@ fn rewrite_row_size(item: &str, schema: &SmallVec<[SchemaField; 20]>) -> String 
 /// `needs_evaluation` only recognises calls and casts, so a bare `a + b` needs
 /// its own test: an operator at the top level is one.
 pub(crate) fn looks_like_row_expression(text: &str) -> bool {
+    if crate::core::rql::expr::is_one_literal(text.trim()) {
+        return false;
+    }
     // A bitwise operator, `flags & 1`, `~flags`, `1 << n`: read whole by the
     // expression parser (`expr::top_level_bitwise`), which tells them from
     // the operators they are part of. Taken for a column name before.

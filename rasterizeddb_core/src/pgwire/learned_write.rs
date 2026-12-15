@@ -375,7 +375,7 @@ pub(super) fn shape_allows(sql: &str) -> bool {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum Token<'a> {
+pub(super) enum Token<'a> {
     Word(&'a str),
     Param(usize),
     /// An unsigned whole number written in the statement.
@@ -383,7 +383,7 @@ enum Token<'a> {
     Punct(u8),
 }
 
-fn tokens(sql: &str) -> Option<Vec<Token<'_>>> {
+pub(super) fn tokens(sql: &str) -> Option<Vec<Token<'_>>> {
     let b = sql.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;

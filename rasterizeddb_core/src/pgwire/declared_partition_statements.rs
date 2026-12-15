@@ -168,6 +168,22 @@ fn read_plain(kind: Kind, inner: &str) -> Option<Scalar> {
     }
 }
 
+/// The instant a condition compares a `timestamp` or `timestamptz` key with,
+/// for a literal read as `literal`'s type (its cast's, or the key's own).
+/// Every session's time zone is UTC (`SHOW timezone`; a `SET` changes
+/// nothing), so a literal with no zone is that instant in UTC, as the engine
+/// reads it. `None` where the text's zone or time of day would be dropped by
+/// the type: the engine's to read.
+fn compared_instant(literal: Kind, inner: &str) -> Option<Scalar> {
+    match literal {
+        Kind::TimestampTz => {}
+        Kind::Timestamp if !names_a_zone(inner) => {}
+        Kind::Date if inner.trim().len() <= 10 => {}
+        _ => return None,
+    }
+    Scalar::parse(literal, inner)
+}
+
 /// `expressions`, each cast to the type beside it, as the engine prints them.
 async fn evaluate(
     database: &Arc<Database>,
@@ -1155,6 +1171,7 @@ fn constraints(loaded: &Loaded, conjuncts: &[lock_set::KeyConjunct]) -> Vec<KeyC
             let text = if c.negative { format!("-{}", c.literal) } else { c.literal.clone() };
             let inner = dp::plain_literal(&text)??;
             let value = match &c.wrapper {
+                lock_set::Wrapper::None if matches!(kind, Kind::TimestampTz | Kind::Timestamp) => compared_instant(kind, &inner),
                 lock_set::Wrapper::None => read_plain(kind, &inner),
                 // An instant whatever the session: seconds since the epoch.
                 // Only against a `timestamptz` key, which compares instants
@@ -1163,10 +1180,15 @@ fn constraints(loaded: &Loaded, conjuncts: &[lock_set::KeyConjunct]) -> Vec<KeyC
                 lock_set::Wrapper::ToTimestamp => None,
                 // A literal cast to the key's own type is the literal, read
                 // as the key reads it.
+                lock_set::Wrapper::Cast(to) if matches!(kind, Kind::TimestampTz | Kind::Timestamp) => match to.as_str() {
+                    "timestamptz" => compared_instant(Kind::TimestampTz, &inner),
+                    "timestamp" => compared_instant(Kind::Timestamp, &inner),
+                    "date" => compared_instant(Kind::Date, &inner),
+                    _ => None,
+                },
                 lock_set::Wrapper::Cast(to) => {
                     let same = match kind {
-                        Kind::TimestampTz => to == "timestamptz",
-                        Kind::Timestamp => to == "timestamp",
+                        Kind::TimestampTz | Kind::Timestamp => false,
                         Kind::Date => to == "date",
                         Kind::Int => matches!(to.as_str(), "int" | "int2" | "int4" | "int8" | "integer" | "bigint" | "smallint"),
                         Kind::Text => to == "text",
@@ -1271,8 +1293,15 @@ fn assigned_columns(stmt: &str) -> Vec<String> {
 /// The partitions' rows as one relation: `partitions` read one after the
 /// other, each filtered by `condition` when the statement's own `WHERE`
 /// can be applied to each (it is applied again outside).
-fn union_of(loaded: &Loaded, partitions: &[&Partition], alias: &str, condition: Option<&str>) -> String {
-    let columns = loaded.fields.iter().map(|f| quote_ident(&f.name)).collect::<Vec<_>>().join(", ");
+/// `named` are the columns the statement reads, every one when not known.
+fn union_of(loaded: &Loaded, partitions: &[&Partition], alias: &str, condition: Option<&str>, named: Option<&[&str]>) -> String {
+    let columns = loaded
+        .fields
+        .iter()
+        .filter(|f| named.is_none_or(|n| n.contains(&f.name.as_str())))
+        .map(|f| quote_ident(&f.name))
+        .collect::<Vec<_>>()
+        .join(", ");
     let branches: Vec<String> = partitions
         .iter()
         .map(|p| match condition {
@@ -1363,6 +1392,17 @@ async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: 
         .then(|| insert_query(stmt))
         .flatten()
         .and_then(|range| Some((range.clone(), lock_set::single_relation(stmt.get(range)?)?)));
+    // And each derived table's or `WITH` query's own, the same way: the
+    // statement `ORDER BY` an aggregate it does not select is written as, or
+    // a `count(*)` over a grouped read.
+    let derived: Vec<(std::ops::Range<usize>, lock_set::SingleRelation)> = if single.is_some() {
+        Vec::new()
+    } else {
+        derived_queries(stmt)
+            .into_iter()
+            .filter_map(|range| Some((range.clone(), lock_set::single_relation(stmt.get(range)?)?)))
+            .collect()
+    };
     // Every read of a parent, as its partitions.
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     for r in &refs {
@@ -1375,8 +1415,9 @@ async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: 
         let alone = match whole {
             Some(s) => Some((0..stmt.len(), s)),
             None => source
-                .as_ref()
-                .filter(|(range, s)| {
+                .iter()
+                .chain(derived.iter())
+                .find(|(range, s)| {
                     s.name.eq_ignore_ascii_case(&r.name)
                         && range.contains(&r.span.start)
                         && refs.iter().filter(|other| range.contains(&other.span.start)).count() == 1
@@ -1385,10 +1426,11 @@ async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: 
         };
         let narrowed = alone.as_ref().map(|(_, s)| *s);
         let query = alone.as_ref().map_or(stmt, |(range, _)| &stmt[range.clone()]);
-        let reachable = match narrowed {
+        let mut reachable = match narrowed {
             Some(s) => loaded.parent.reachable(&constraints(loaded, &s.conjuncts)),
             None => loaded.parent.partitions.iter().collect(),
         };
+        let ordered_by = in_key_order(loaded, &mut reachable);
         let own_alias = quote_ident(&r.name);
         let text = match reachable.as_slice() {
             // Nothing to read: the parent itself, which holds no row.
@@ -1413,6 +1455,7 @@ async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: 
                             alias: s.alias.clone().unwrap_or_else(|| own_alias.clone()),
                             written_alias: s.alias.as_deref(),
                             condition: s.condition.clone(),
+                            ordered_by,
                         },
                     )
                 {
@@ -1428,9 +1471,12 @@ async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: 
                     let condition = query.get(s.condition.clone()?)?.trim();
                     (!condition.is_empty()).then(|| (s.alias.clone().unwrap_or_else(|| own_alias.clone()), condition))
                 });
+                let named = narrowed.and_then(|s| {
+                    super::partition_aggregates::named_columns(query, &loaded.fields, &s.name, &s.name_span, s.alias.as_deref())
+                });
                 let union = match &pushed {
-                    Some((alias, condition)) => union_of(loaded, many, alias, Some(*condition)),
-                    None => union_of(loaded, many, &own_alias, None),
+                    Some((alias, condition)) => union_of(loaded, many, alias, Some(*condition), named.as_deref()),
+                    None => union_of(loaded, many, &own_alias, None, named.as_deref()),
                 };
                 if r.aliased { union } else { format!("{union} AS {own_alias}") }
             }
@@ -1516,6 +1562,21 @@ async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: 
     }))
 }
 
+/// Puts range partitions of one key column in that key's order, and names
+/// it: every key in one is then below every key in the next. `None`, and
+/// nothing moved, for any other (a `DEFAULT` holds keys from anywhere).
+fn in_key_order<'a>(loaded: &'a Loaded, partitions: &mut [&Partition]) -> Option<&'a str> {
+    let ([key], [kind]) = (loaded.parent.keys.as_slice(), loaded.kinds.as_slice()) else { return None };
+    if !kind.ordered() || !partitions.iter().all(|p| matches!(p.bound, Bound::Range { .. })) {
+        return None;
+    }
+    partitions.sort_by(|a, b| match (&a.bound, &b.bound) {
+        (Bound::Range { from: x, .. }, Bound::Range { from: y, .. }) => dp::edge_vs_edge(x, y),
+        _ => std::cmp::Ordering::Equal,
+    });
+    Some(key)
+}
+
 /// The bytes of the query an `INSERT … SELECT` reads its rows from: from its
 /// `SELECT` to `ON CONFLICT`, `RETURNING` or the end. `None` for any other
 /// `INSERT` (`VALUES`, a `WITH` query, a parenthesised one).
@@ -1553,6 +1614,40 @@ fn insert_query(stmt: &str) -> Option<std::ops::Range<usize>> {
         }
     }
     Some(select?..end)
+}
+
+/// The bytes inside the parentheses of each derived table (`FROM (SELECT …)`,
+/// `JOIN (SELECT …)`) and `WITH` query (`name AS (SELECT …)`) of `stmt` that
+/// is in nothing but others of them. Such a query names no column from
+/// outside itself, so it can be written anew alone. One under `LATERAL`, in a
+/// call (`extract(epoch FROM (SELECT …))`) or in an expression can.
+fn derived_queries(stmt: &str) -> Vec<std::ops::Range<usize>> {
+    let (toks, spans) = lock_set::tokens_spanned(stmt);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    let mut out = Vec::new();
+    // Whether each open parenthesis, and all around it, is one of these; and
+    // where the query inside starts.
+    let mut open: Vec<(bool, usize)> = Vec::new();
+    for i in 0..toks.len() {
+        match toks[i] {
+            Tok::Punct('(') => {
+                let introduced = i > 0
+                    && (kw(i - 1, "JOIN")
+                        || (kw(i - 1, "FROM") && !(i > 1 && kw(i - 2, "DISTINCT")))
+                        || kw(i - 1, "AS")
+                        || kw(i - 1, "MATERIALIZED"));
+                let within = open.last().is_none_or(|(ours, _)| *ours);
+                open.push((introduced && within && kw(i + 1, "SELECT"), spans[i].end));
+            }
+            Tok::Punct(')') => {
+                if let Some((true, start)) = open.pop() {
+                    out.push(start..spans[i].start);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// An `INSERT`'s parts, by where they are in its text.
@@ -1955,4 +2050,29 @@ where
     }
     let tag = if verb == "INSERT" { format!("INSERT 0 {total}") } else { format!("{verb} {total}") };
     finish(database, state, stream, own_block, result.map(|()| tag), &out).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_query_that_reads_nothing_outside_itself_is_found() {
+        let found = |sql: &str| derived_queries(sql).into_iter().map(|r| sql[r].to_string()).collect::<Vec<_>>();
+        assert_eq!(found("SELECT count(*) FROM (SELECT a FROM t GROUP BY a) q"), ["SELECT a FROM t GROUP BY a"]);
+        assert_eq!(found("SELECT * FROM u JOIN (SELECT a FROM t) q ON q.a = u.a"), ["SELECT a FROM t"]);
+        assert_eq!(found("WITH w AS MATERIALIZED (SELECT a FROM t), x(b) AS (SELECT 1) SELECT * FROM w"), ["SELECT a FROM t", "SELECT 1"]);
+        assert_eq!(found("SELECT * FROM (SELECT * FROM (SELECT a FROM t) i) o"), ["SELECT a FROM t", "SELECT * FROM (SELECT a FROM t) i"]);
+        for correlated in [
+            "SELECT (SELECT max(a) FROM t WHERE t.b = u.b) FROM u",
+            "SELECT (SELECT n FROM (SELECT count(*) AS n FROM t WHERE t.b = u.b) q) FROM u",
+            "SELECT * FROM u, LATERAL (SELECT a FROM t WHERE t.b = u.b) q",
+            "SELECT * FROM u JOIN LATERAL (SELECT a FROM t WHERE t.b = u.b) q ON true",
+            "SELECT extract(epoch FROM (SELECT max(ts) FROM t WHERE t.b = u.b)) FROM u",
+            "SELECT * FROM u WHERE u.a IS DISTINCT FROM (SELECT max(a) FROM t WHERE t.b = u.b)",
+            "SELECT * FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.b = u.b)",
+        ] {
+            assert!(found(correlated).is_empty(), "{correlated}");
+        }
+    }
 }

@@ -63,6 +63,7 @@ mod ssi_hint;
 #[cfg(test)]
 mod prepared_partition_tests;
 mod statement_intern;
+mod large_values;
 mod learned_write;
 /// How many prepared writes ran from a learned template (tests read it).
 pub use learned_write::RUNS as LEARNED_WRITE_RUNS;
@@ -5542,6 +5543,10 @@ async fn describe_for_wire(
             return Box::pin(describe_for_wire(database, &read)).await;
         }
     }
+    // `ctid IN (SELECT ctid …)` (`rql::row_address`), as the statement will run.
+    if let Some(keyed) = crate::core::rql::row_address::rewrite(database, query) {
+        return Box::pin(describe_for_wire(database, &keyed)).await;
+    }
     if let Some(stand_in) = dml_ctes_as_reads(query) {
         if let Some(described) = Box::pin(describe_for_wire(database, &stand_in)).await?
             && described.1
@@ -5706,7 +5711,17 @@ where
 
     // The engine only parses whole statements, so the bound values are folded
     // back into the SQL text as properly quoted literals.
-    let query = match inline_params(query, &params) {
+    // A large value a plain write only stores stays out of the text
+    // (`large_values`), until this returns.
+    let large = match large_values::any(&params) {
+        true => Box::pin(large_values::set_aside(database, state, query, &params)).await,
+        false => None,
+    };
+    let (inlined, _held, params) = match large {
+        Some((text, held, stand_ins)) => (Ok(text), held, stand_ins),
+        None => (inline_params(query, &params), Vec::new(), params),
+    };
+    let query = match inlined {
         Ok(q) => q,
         Err(e) => {
             state.error_in_batch = true;
@@ -11502,6 +11517,9 @@ where
     // (a lateral's outer rows) read the column as the array it is.
     let vector_text = crate::core::sql_scan::vector_outputs(stmt);
     let stmt = vector_text.as_deref().unwrap_or(stmt);
+    // `ctid IN (SELECT ctid …)`: the same rows, by key (`rql::row_address`).
+    let keyed = crate::core::rql::row_address::rewrite(database, stmt);
+    let stmt = keyed.as_deref().unwrap_or(stmt);
     // `xmin` (`rql::row_version`): the tables read get their hidden version
     // column, `xmin` reads it, and each UPDATE of such a table moves it.
     if let Err(e) = crate::core::rql::row_version::ensure(database, stmt).await {

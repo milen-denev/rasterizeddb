@@ -202,6 +202,53 @@ pub fn to_tsvector(configuration: &str, document: &str) -> String {
         .join(" ")
 }
 
+/// The configurations there are, with PostgreSQL's oids for them: what
+/// `pg_ts_config` lists. Any other name is read as `english`, so an
+/// application that looks one up here first learns that it is not one.
+pub const CONFIGURATIONS: [(i64, &str); 2] = [(3748, "simple"), (13241, "english")];
+
+/// `tsvector || tsvector`: the entries of both, the second's positions
+/// counted on from the first's last, as PostgreSQL's `tsvector_concat`.
+pub fn concat_tsvectors(a: &str, b: &str) -> Result<String, String> {
+    /// PostgreSQL's highest position (`MAXENTRYPOS - 1`): past it, all are it.
+    const LAST: u32 = 16383;
+    let (mut entries, second) = (parse_tsvector(a)?, parse_tsvector(b)?);
+    let shift = entries.iter().flat_map(|e| &e.positions).map(|(p, _)| *p).max().unwrap_or(0);
+    entries.extend(second.into_iter().map(|mut e| {
+        for (p, _) in &mut e.positions {
+            *p = p.saturating_add(shift).min(LAST);
+        }
+        e
+    }));
+    Ok(format_tsvector(&canonical_entries(entries)))
+}
+
+/// `tsquery || tsquery`: what either matches. An empty query adds nothing.
+pub fn either_tsquery(a: &str, b: &str) -> Result<String, String> {
+    let read = |q: &str| if q.trim().is_empty() { Ok(None) } else { parse_query("simple", q) };
+    Ok(match (read(a)?, read(b)?) {
+        (Some(a), Some(b)) => render(&Node::Or(Box::new(a), Box::new(b))),
+        (Some(only), None) | (None, Some(only)) => render(&only),
+        (None, None) => String::new(),
+    })
+}
+
+/// `setweight(tsvector, class)`: every position given the class.
+pub fn set_weight(vector: &str, class: &str) -> Result<String, String> {
+    let weight = match class {
+        "A" | "a" => 3,
+        "B" | "b" => 2,
+        "C" | "c" => 1,
+        "D" | "d" => 0,
+        _ => return Err(format!("unrecognized weight: {class}")),
+    };
+    let mut entries = parse_tsvector(vector)?;
+    for (_, w) in entries.iter_mut().flat_map(|e| &mut e.positions) {
+        *w = weight;
+    }
+    Ok(format_tsvector(&entries))
+}
+
 /// Whether two configuration names reduce a document to the same lexemes:
 /// every name but `simple` is read as `english` (see the module docs).
 pub fn same_configuration(a: &str, b: &str) -> bool {
@@ -831,6 +878,11 @@ pub const TSQUERY_INPUT: &str = "\u{1}tsquery";
 /// `text::tsquery`: query syntax, each word a lexeme exactly as written.
 pub fn tsquery_input(query: &str) -> Result<String, String> {
     let mut parser = Parser { tokens: tokenize_query(query), at: 0, configuration: "simple", normalise_quoted: false, verbatim: true };
+    // Nothing asked for is a query that matches nothing, as PostgreSQL reads
+    // it (with a notice).
+    if parser.tokens.is_empty() {
+        return Ok(String::new());
+    }
     let node = parser.parse_or()?;
     if parser.at != parser.tokens.len() {
         return Err(format!("syntax error in tsquery: '{}'", query));
@@ -854,6 +906,11 @@ fn parse_query_as(configuration: &str, query: &str, normalise_quoted: bool) -> R
         normalise_quoted,
         verbatim: false,
     };
+    // Nothing asked for is a query that matches nothing, as PostgreSQL reads
+    // it (with a notice).
+    if parser.tokens.is_empty() {
+        return Ok(None);
+    }
     let node = parser.parse_or()?;
     if parser.at != parser.tokens.len() {
         return Err(format!("syntax error in tsquery: '{}'", query));
@@ -1379,6 +1436,12 @@ mod tests {
     fn tsquery_input_keeps_each_word_as_written() {
         // PostgreSQL: `'Fat & Rat'::tsquery` is `'Fat' & 'Rat'`, no stemming.
         assert_eq!(tsquery_input("Fat & Rat").unwrap(), "'Fat' & 'Rat'");
+        for nothing in ["", "  "] {
+            assert_eq!(tsquery_input(nothing).unwrap(), "");
+            assert_eq!(to_tsquery("english", nothing).unwrap(), "");
+            assert!(!matches("'a':1", nothing));
+        }
+        assert!(to_tsquery("simple", "a &").is_err());
         assert_eq!(to_tsquery(TSQUERY_INPUT, "Running | cats").unwrap(), "'Running' | 'cats'");
         assert!(tsquery_input("fat &").is_err());
         // Read back, a quoted lexeme keeps its case, so it meets a vector's.
