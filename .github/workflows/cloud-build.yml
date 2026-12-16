@@ -93,6 +93,9 @@ jobs:
           rustup component add llvm-tools
           if ! ls ~/bolt-debs/*.deb >/dev/null 2>&1; then
             mkdir -p ~/bolt-debs/partial
+            # The image lists package servers nothing here needs, and one that
+            # is down fails the whole refresh.
+            sudo rm -f /etc/apt/sources.list.d/microsoft* /etc/apt/sources.list.d/azure*
             sudo apt-get update -q
             sudo apt-get install -y -q --no-install-recommends --download-only -o Dir::Cache::archives="$HOME/bolt-debs" bolt-20
             sudo rm -rf ~/bolt-debs/partial ~/bolt-debs/lock
