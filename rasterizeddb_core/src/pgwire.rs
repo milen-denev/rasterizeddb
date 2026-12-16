@@ -14561,6 +14561,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if has_raw("collation \"") && has("does not exist") {
         return "42704";
     }
+    // Text search configurations, likewise early and for the same reason.
+    if has_raw("text search configuration \"") && has("does not exist") {
+        return "42704";
+    }
     if has("could not determine which collation to use") {
         return "42P22";
     }

@@ -1,5 +1,29 @@
 # Releases
 
+## 1.2.9 (not released)
+
+### Large values
+
+- **A statement through the gateway may carry 256 MiB of parameters.** Over 16 MiB the gateway closed the connection (`FATAL: pipelined batch without Sync exceeds max_batch_bytes`), so a mail server could not store a message of that size. `max_message_bytes` and `max_batch_bytes` are 256 MiB by default and may be 1000.
+- **A statement too large is an error, not the end of the connection.** It gets `54000`, nothing of it runs, and the session goes on.
+- **The gateway's memory for large statements is bounded**: `large_message_memory`, 1 GiB for the whole process by default. A statement that finds it full gets `53200`.
+- **Reading a value of 8 MiB or more through the gateway works.** The gateway refused the shard's answer and closed the connection it shares among sessions: the reader got `08007`, and so did whoever else had a statement running on that connection.
+- **Reading a large value costs its size, not the square of it.** A buffer was cleared to its end before every 256 KB that arrived in it.
+- **One value may be 128 MiB**, was 64. A server of 1.2.8 or older cannot read a row with a value over 64 MiB, so store none before you are sure that you will not go back. Between replicated nodes one transaction still holds 32 MiB of statement text, about 16 MiB of `bytea`.
+
+### Full-text search
+
+- **PostgreSQL's 27 other languages**: `german`, `greek`, `french`, `russian` and the rest, with its stop words, in every function that takes a configuration and in `USING gin (to_tsvector('german', …))`.
+- **A configuration that does not exist is refused** (42704), as in PostgreSQL. Any name used to be read as `english`.
+- **If you already used another language's name**, what was stored under it is English. An index made with `to_tsvector('german', …)` is an English one: it stays, and no longer answers your German queries, which read the whole table until you drop it and make it again. A generated `tsvector` column keeps its old words until its rows are written again: `UPDATE t SET body = body`.
+
+### Also
+
+- **A transaction in which the gateway refused a statement can no longer commit.** When the gateway itself answered an error inside a `BEGIN` (a write that belongs on another shard, a statement without a shard key), the shard was not told: the next statement ran, and `COMMIT` kept what came before the error. The block is failed on its shards now, as PostgreSQL's is: `25P02` until `ROLLBACK`, and `COMMIT` rolls back. `ROLLBACK TO SAVEPOINT` still takes it up again.
+- **`COMMIT` and `ROLLBACK` sent as prepared statements end the transaction on every shard** with `two_phase = on`. They reached one shard only.
+- **`rdb-shard move-tenant --online` and `split --online` no longer stop on an updated row.** A row changed during the copy could be put on the destination before its old version was taken off: `duplicate key value violates unique constraint`, and the move was undone. Nothing was lost; it had to be run again.
+- **A computed `bytea` can be compared in a `WHERE`**: `k = decode('01', 'hex')`, `substring(k from 1 for 4) = $1`. It was refused.
+
 ## 1.2.8 (2026-12-16)
 
 A release that ends six silent wrong answers, one of them in every server release since 1.0.0: `ROLLBACK TO SAVEPOINT` could discard another session's rows. It also brings what the Stalwart mail server's search and message storage need, aggregates and rankings that no longer read more than they must, writes that wait for fewer disk syncs, and most of the functions PostgreSQL has and this engine did not.

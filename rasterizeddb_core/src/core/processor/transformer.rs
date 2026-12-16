@@ -747,6 +747,7 @@ impl EvaluatedOperand {
                 | DbType::U128
                 | DbType::F32
                 | DbType::F64
+                | DbType::BYTEA
                 | DbType::BIT
                 | DbType::VARBIT
                 | DbType::DECIMAL

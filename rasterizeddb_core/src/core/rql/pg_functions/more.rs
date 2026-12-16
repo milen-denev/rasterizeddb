@@ -1904,10 +1904,7 @@ fn array_to_tsvector(a: &[Value]) -> Result<Value, String> {
 fn ts_headline(a: &[Value]) -> Result<Value, String> {
     // `([config,] document, query [, options])`: a query is text here, so
     // of three arguments the first is the configuration when it names one.
-    let names_one = |v: &Value| {
-        let name = text_of(v).to_ascii_lowercase();
-        ["english", "simple"].contains(&name.strip_prefix("pg_catalog.").unwrap_or(&name))
-    };
+    let names_one = |v: &Value| ts::Config::named(&text_of(v)).is_some();
     let (config, document, query, options) = match a {
         [d, q] => (None, d, q, None),
         [d, q, o] if !names_one(d) => (None, d, q, Some(o)),
@@ -1916,6 +1913,7 @@ fn ts_headline(a: &[Value]) -> Result<Value, String> {
         _ => return Err("function ts_headline does not exist".to_string()),
     };
     let config = config.map_or("english".to_string(), text_of);
+    ts::Config::read(&config)?;
     ts::headline(&config, &text_of(document), &text_of(query), &options.map(text_of).unwrap_or_default()).map(text_value)
 }
 

@@ -2312,7 +2312,7 @@ async fn build(
                                 pg_ident(&g.decl.name),
                                 SCHEMA,
                                 pg_ident(name),
-                                if source.simple { "simple" } else { "english" },
+                                source.config.name(),
                                 document
                             ),
                         ));

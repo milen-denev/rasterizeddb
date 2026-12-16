@@ -57,6 +57,14 @@ aho-corasick = "1"
 # Collation keys (`core::rql::collation`): canonical decomposition and
 # combining marks. Already in the tree through `url`/`idna`.
 unicode-normalization = "0.1"
+# Snowball's generated stemmers for the text search languages other than
+# `english`. Exactly this version: another may stem a word otherwise, and a
+# persisted full-text index holds the stems (`text_search::languages`).
+frostem = { version = "=2.20261213.1", default-features = false, features = [
+  "arabic", "armenian", "basque", "catalan", "danish", "dutch_porter", "finnish", "french", "german", "greek",
+  "hindi", "hungarian", "indonesian", "irish", "italian", "lithuanian", "nepali", "norwegian", "portuguese",
+  "romanian", "russian", "serbian", "spanish", "swedish", "tamil", "turkish", "yiddish",
+] }
 # NUMERIC exp/ln/log/power (`rql::pg_numeric_math`): their working precision
 # runs past an i128 before the result is rounded back into one.
 num-bigint = "0.5.1"

@@ -24,6 +24,7 @@
 //! `INCLUDE` columns are fetched from the row regardless.
 
 use super::Method;
+use crate::core::text_search::Config;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CreateIndex {
@@ -216,7 +217,7 @@ pub fn parse_create(sql: &str) -> Option<Result<CreateIndex, String>> {
     // vector, which answers nothing a query asks of one.
     if method == Some(Method::GinOps) && parts.len() == 1 {
         match tsvector_expression(parts[0]) {
-            Some(Ok((simple, columns))) => {
+            Some(Ok((config, columns))) => {
                 if columns.len() > super::decl::MAX_COLUMNS {
                     return Some(Err(format!(
                         "a full-text index may cover at most {} columns",
@@ -232,7 +233,7 @@ pub fn parse_create(sql: &str) -> Option<Result<CreateIndex, String>> {
                     name,
                     if_not_exists,
                     table,
-                    method: Some(Method::GinTsvector { simple }),
+                    method: Some(Method::GinTsvector { config }),
                     columns,
                     label: Some("to_tsvector".to_string()),
                 }));
@@ -407,7 +408,7 @@ fn text_column(piece: &str) -> Option<String> {
 }
 
 /// A full-text index's expression, `to_tsvector('<configuration>',
-/// <document>)`: whether the configuration is `simple`, and the columns the
+/// <document>)`: the configuration, and the columns the
 /// document reads. `None` when `part` is not a `to_tsvector` call (the
 /// caller's other readings apply); `Err` when it is one this cannot index.
 ///
@@ -419,7 +420,7 @@ fn text_column(piece: &str) -> Option<String> {
 /// query over any of the columns is answered from it. `title || body` joins
 /// the last word of one to the first of the other into a lexeme neither
 /// column has, and is refused rather than indexed as something else.
-pub fn tsvector_expression(part: &str) -> Option<Result<(bool, Vec<String>), String>> {
+pub fn tsvector_expression(part: &str) -> Option<Result<(Config, Vec<String>), String>> {
     let t = unwrap_parens(part);
     let lower = t.to_ascii_lowercase();
     let rest = lower.strip_prefix("to_tsvector")?;
@@ -452,7 +453,10 @@ pub fn tsvector_expression(part: &str) -> Option<Result<(bool, Vec<String>), Str
     let Some(configuration) = quoted_literal(configuration) else {
         return unsupported("the configuration is not a literal");
     };
-    let simple = crate::core::text_search::is_simple(&configuration);
+    let config = match Config::read(&configuration) {
+        Ok(config) => config,
+        Err(e) => return Some(Err(e)),
+    };
     let mut columns: Vec<String> = Vec::new();
     // Whether the last piece was a column, so the next must be a separator.
     let mut after_column = false;
@@ -498,7 +502,7 @@ pub fn tsvector_expression(part: &str) -> Option<Result<(bool, Vec<String>), Str
     if columns.is_empty() {
         return unsupported("the document reads no column");
     }
-    Some(Ok((simple, columns)))
+    Some(Ok((config, columns)))
 }
 
 #[cfg(test)]
@@ -512,10 +516,10 @@ mod tests {
     #[test]
     fn full_text_indexes() {
         let c = ok("CREATE INDEX ft_body ON ft USING gin (to_tsvector('english', body))");
-        assert_eq!(c.method, Some(Method::GinTsvector { simple: false }));
+        assert_eq!(c.method, Some(Method::GinTsvector { config: Config::ENGLISH }));
         assert_eq!(c.columns, vec!["body".to_string()]);
         let c = ok("CREATE INDEX ON ft USING GIN (to_tsvector('simple'::regconfig, coalesce(title, '') || ' ' || coalesce(body, '')))");
-        assert_eq!(c.method, Some(Method::GinTsvector { simple: true }));
+        assert_eq!(c.method, Some(Method::GinTsvector { config: Config::SIMPLE }));
         assert_eq!(c.columns, vec!["title".to_string(), "body".to_string()]);
         assert_eq!(c.name_or_default(), "ft_to_tsvector_idx");
         // As PostgreSQL prints one back (pg_dump, pg_indexes).

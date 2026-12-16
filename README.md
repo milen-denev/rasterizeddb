@@ -263,7 +263,8 @@ The dialect is PostgreSQL's. What is implemented:
 - **Full-text search** — `to_tsvector`, `to_tsquery`, `plainto_tsquery`,
   `phraseto_tsquery`, `websearch_to_tsquery`, `ts_rank` and `@@`, with
   PostgreSQL's `english` stop-word list and Snowball stemmer, so a query for
-  `runs` finds a document that said `running`. `CREATE INDEX … USING gin
+  `runs` finds a document that said `running`, and with the languages
+  PostgreSQL ships (`german`, `greek`, `french` and 24 more). `CREATE INDEX … USING gin
   (to_tsvector('english', title || ' ' || body))` indexes it: a match over
   any of those columns in that configuration is answered from the index.
 - **SIMD kernels**: scans, aggregates, joins and `IN` subqueries run their

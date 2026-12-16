@@ -848,6 +848,14 @@ fn cast_to(inner: Expr, target: &str) -> Result<Expr, String> {
     // here. A literal stays one, for the index whose expression names it.
     if matches!(target.trim().to_ascii_lowercase().as_str(), "regconfig" | "pg_catalog.regconfig") {
         return Ok(match &inner {
+            // One that does not exist is refused when it is evaluated, not
+            // here: a table's own expressions are read when it is opened.
+            Expr::Literal { bytes, db_type: DbType::STRING }
+                if crate::core::text_search::Config::named(&String::from_utf8_lossy(bytes)).is_none() =>
+            {
+                let nothing = Expr::Literal { bytes: Vec::new(), db_type: DbType::STRING };
+                Expr::Call(TextFunc::ToTsQuery, vec![inner, nothing])
+            }
             Expr::Literal { db_type: DbType::STRING, .. } => inner,
             _ => Expr::Cast(Box::new(inner), DbType::STRING),
         });
@@ -5314,6 +5322,11 @@ fn call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, String> {
         // `crate::core::text_search` for why that rather than a packed layout —
         // so a `tsvector` and a `tsquery` are strings here, and `@@` compares
         // them.
+        TextFunc::ToTsVector | TextFunc::ToTsQuery | TextFunc::PlainToTsQuery | TextFunc::PhraseToTsQuery | TextFunc::WebsearchToTsQuery
+            if !text_search_configuration_exists(&args[0]) =>
+        {
+            return Err(crate::core::text_search::Config::read(&as_text(&args[0])).expect_err("just looked up"));
+        }
         TextFunc::ToTsVector => Value::Data {
             bytes: crate::core::text_search::to_tsvector(&as_text(&args[0]), &as_text(&args[1])).into_bytes(),
             db_type: DbType::TSVECTOR,
@@ -5696,6 +5709,15 @@ pub(crate) fn top_level_bitwise(text: &str) -> Option<(usize, &'static str)> {
         i += 1;
     }
     found
+}
+
+/// Whether a `to_tsvector`/`to_tsquery` call's first argument names a text
+/// search configuration there is. (`text::tsquery` is a call whose first
+/// argument is a mark of its own.)
+fn text_search_configuration_exists(name: &Value) -> bool {
+    use crate::core::text_search as ts;
+    let name = as_text(name);
+    name == ts::TSQUERY_INPUT || ts::Config::named(&name).is_some()
 }
 
 /// A query its stop words left empty, with PostgreSQL's NOTICE saying so.

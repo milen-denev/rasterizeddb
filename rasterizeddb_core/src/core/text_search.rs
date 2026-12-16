@@ -22,11 +22,11 @@
 //! 63,748-word dictionary. The stop-word list is PostgreSQL's
 //! `english.stop`. The word splitter is simpler than PostgreSQL's parser,
 //! which also emits a hyphenated word's parts and splits at an apostrophe.
-//! A configuration name other than `english` or `simple` is accepted and
-//! treated as `english`, because refusing it would fail a query over a
-//! distinction this cannot yet act on.
+//! PostgreSQL's other languages are in [`languages`].
 
 mod extra;
+mod languages;
+pub use languages::{Config, LANGUAGE_DERIVE_VERSION};
 pub use extra::{headline, phrase_tsquery, query_nodes, query_tree, ts_rank_cd};
 
 /// PostgreSQL's `english.stop`, the words dropped from both sides.
@@ -170,12 +170,10 @@ fn is_stop_word(lower: &str) -> bool {
     STOP_SET.contains(lower)
 }
 
-/// Whether a configuration stems. `simple` only lowercases.
-fn stems(configuration: &str) -> bool {
-    !configuration
-        .trim()
-        .trim_matches('\'')
-        .eq_ignore_ascii_case("simple")
+/// The configuration called `name`, for a caller past the point of refusing
+/// one: SQL reads the name with [`Config::read`] first.
+fn config(name: &str) -> Config {
+    Config::named(name).unwrap_or(Config::ENGLISH)
 }
 
 /// One lexeme and the positions it occurred at, one-based as PostgreSQL counts.
@@ -204,11 +202,6 @@ pub fn to_tsvector(configuration: &str, document: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
 }
-
-/// The configurations there are, with PostgreSQL's oids for them: what
-/// `pg_ts_config` lists. Any other name is read as `english`, so an
-/// application that looks one up here first learns that it is not one.
-pub const CONFIGURATIONS: [(i64, &str); 2] = [(3748, "simple"), (13241, "english")];
 
 /// `tsvector || tsvector`: the entries of both, the second's positions
 /// counted on from the first's last, as PostgreSQL's `tsvector_concat`.
@@ -252,40 +245,26 @@ pub fn set_weight(vector: &str, class: &str) -> Result<String, String> {
     Ok(format_tsvector(&entries))
 }
 
-/// Whether two configuration names reduce a document to the same lexemes:
-/// every name but `simple` is read as `english` (see the module docs).
-pub fn same_configuration(a: &str, b: &str) -> bool {
-    stems(a) == stems(b)
-}
-
-/// Whether `configuration` is `simple` rather than `english`.
-pub fn is_simple(configuration: &str) -> bool {
-    !stems(configuration)
-}
-
 /// A document's lexemes, sorted, each with its positions: what
 /// [`to_tsvector`] prints. An inverted index keys a row by these texts, so
 /// they and the printed vector cannot disagree.
 pub fn lexemes(configuration: &str, document: &str) -> Vec<Lexeme> {
-    let stem_it = stems(configuration);
+    lexemes_in(config(configuration), document)
+}
+
+/// [`lexemes`], of a configuration already read.
+pub fn lexemes_in(config: Config, document: &str) -> Vec<Lexeme> {
     let mut lexemes: Vec<Lexeme> = Vec::new();
     // Where each lexeme sits in `lexemes`; finding it was a linear search per
     // word, quadratic in a document's vocabulary.
     let mut index: ahash::HashMap<String, usize> = ahash::HashMap::default();
     let mut position = 0u32;
 
-    for word in words(document) {
+    for word in words(config, document) {
         position += 1;
-        let lower = word.to_lowercase();
         // `simple` has no stop words: `to_tsvector('simple', 'the fox')`
         // keeps `the`.
-        if stem_it && is_stop_word(&lower) {
-            continue;
-        }
-        let text = if stem_it { stem(&lower) } else { lower };
-        if text.is_empty() {
-            continue;
-        }
+        let Some(text) = config.lexeme(&word) else { continue };
         match index.get(&text) {
             Some(&at) => lexemes[at].positions.push(position),
             None => {
@@ -341,7 +320,8 @@ pub fn index_terms(query: &str) -> IndexTerms {
 }
 
 /// The version of how a document becomes an inverted index's lexeme items:
-/// the word splitter, stop words, stemmer and [`same_configuration`]. A
+/// the word splitter, stop words and stemmer, of `english` and `simple` (the
+/// languages' have [`LANGUAGE_DERIVE_VERSION`]). A
 /// persisted `to_tsvector` index is keyed by it (`TableIndexes::shape_hash`)
 /// and rebuilt when it differs. Bump it with any change that moves one
 /// lexeme; `index_lexemes_are_frozen` fails on such a change.
@@ -372,20 +352,8 @@ pub fn to_tsquery(configuration: &str, query: &str) -> Result<String, String> {
 /// its position (one-based, a stop word still counting one): `None` for a
 /// stop word, which `english` drops and `simple` keeps.
 fn normalised_words(configuration: &str, text: &str) -> Vec<Option<String>> {
-    let stem_it = stems(configuration);
-    words(text)
-        .into_iter()
-        .map(|w| w.to_lowercase())
-        .map(|w| {
-            if stem_it && is_stop_word(&w) {
-                None
-            } else if stem_it {
-                Some(stem(&w)).filter(|s| !s.is_empty())
-            } else {
-                Some(w)
-            }
-        })
-        .collect()
+    let config = config(configuration);
+    words(config, text).into_iter().map(|w| config.lexeme(&w)).collect()
 }
 
 /// `plainto_tsquery`: every word, `AND`ed, with no operator syntax.
@@ -1121,7 +1089,10 @@ impl Parser<'_> {
                 if suffix.chars().any(|c| c.is_ascii_alphabetic()) {
                     return Err(format!("tsquery weights ('{suffix}') are not supported yet"));
                 }
-                if quoted && self.normalise_quoted {
+                // A language's word is split as its documents are, quoted or
+                // not (`l'avion` is two); `english` takes one as written.
+                let config = config(self.configuration);
+                if (quoted && self.normalise_quoted) || (!quoted && !self.verbatim && config.is_language()) {
                     // Its words, each normalised, as one phrase; nothing left
                     // (only stop words, or no word at all) is a stop word,
                     // taken out after the parse as PostgreSQL ignores it.
@@ -1131,18 +1102,20 @@ impl Parser<'_> {
                     );
                     return Ok(node.unwrap_or_else(|| Node::Term(STOP.to_string())));
                 }
-                let lower = raw.to_lowercase();
                 // A quoted lexeme of a query's text form, read back, is the
                 // lexeme as written: `'Paid'::tsquery` asks for `Paid`.
                 let text = if self.verbatim || quoted {
                     raw
-                } else if !stems(self.configuration) {
-                    lower
-                } else if is_stop_word(&lower) {
-                    // Taken out after the parse, its place in a phrase kept.
-                    STOP.to_string()
+                } else if config == Config::SIMPLE {
+                    raw.to_lowercase()
                 } else {
-                    stem(&lower)
+                    let lower = raw.to_lowercase();
+                    if is_stop_word(&lower) {
+                        // Taken out after the parse, its place in a phrase kept.
+                        STOP.to_string()
+                    } else {
+                        stem(&lower)
+                    }
                 };
                 Ok(if prefix && text != STOP { Node::Prefix(text) } else { Node::Term(text) })
             }
@@ -1152,12 +1125,12 @@ impl Parser<'_> {
 }
 
 /// The words of a document: runs of alphanumerics, with apostrophes kept inside
-/// a word so `don't` is one token.
-fn words(text: &str) -> Vec<String> {
+/// a word so `don't` is one token ([`Config::word_char`]: not in a language).
+fn words(config: Config, text: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut current = String::new();
     for c in text.chars() {
-        if c.is_alphanumeric() || (c == '\'' && !current.is_empty()) {
+        if config.word_char(c, !current.is_empty()) {
             current.push(c);
         } else if !current.is_empty() {
             out.push(std::mem::take(&mut current));
@@ -1685,10 +1658,10 @@ mod reference {
     use super::*;
 
     pub(super) fn to_tsvector(configuration: &str, document: &str) -> String {
-        let stem_it = stems(configuration);
+        let stem_it = config(configuration) != Config::SIMPLE;
         let mut lexemes: Vec<Lexeme> = Vec::new();
         let mut position = 0u32;
-        for word in words(document) {
+        for word in words(config(configuration), document) {
             position += 1;
             let lower = word.to_lowercase();
             if stem_it && STOP_WORDS.contains(&lower.as_str()) {

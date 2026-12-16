@@ -3205,9 +3205,9 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             })
             .collect(),
         // The default parser is PostgreSQL's 3722.
-        "pg_ts_config" => crate::core::text_search::CONFIGURATIONS
-            .iter()
-            .map(|(oid, name)| vec![V::I(*oid), t(*name), V::I(NS_CATALOG), V::I(BOOTSTRAP_ROLE), V::I(3722)])
+        "pg_ts_config" => crate::core::text_search::Config::all()
+            .into_iter()
+            .map(|(oid, name)| vec![V::I(oid), t(name), V::I(NS_CATALOG), V::I(BOOTSTRAP_ROLE), V::I(3722)])
             .collect(),
         "pg_collation" => [(100, "default", "d"), (950, "C", "c"), (951, "POSIX", "c")]
             .iter()
