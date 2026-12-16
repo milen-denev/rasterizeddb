@@ -61,10 +61,15 @@ check "install.sh shard" on shard0 "/media/cluster-copy/kit/install.sh shard --k
 # A public certificate as a customer would see it (a public CA's, in
 # production), and the renewal that replaces it later.
 for n in first second; do
-  openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=db-$n.example" \
-    -keyout "$work/public-$n.key" -out "$work/public-$n.pem" 2>/dev/null
+  "$here/public-cert.sh" --out "$work/public" --name "db-$n.example" --ip "$gw_ip" >/dev/null
+  cp "$work/public/db-$n.example.pem" "$work/public-$n.pem"
+  cp "$work/public/db-$n.example.key" "$work/public-$n.key"
 done
+openssl req -x509 -newkey rsa:2048 -nodes -days 30 -subj "/CN=a-ca.example" -keyout "$work/public-ca.key" -out "$work/public-ca.pem" 2>/dev/null
 chmod a+r "$work"/public-*
+refused() { "$work/kit/install.sh" gateway --kit "$work/kit" --root "$work/staged" --bundle "$work/cluster/gateway-$gw_ip" --public-cert "$1" --public-key "$2" 2>&1 | grep -q "$3"; }
+check "a CA's certificate is refused as the gateway's own" refused "$work/public-ca.pem" "$work/public-ca.key" "CA's certificate"
+check "and one with another's key" refused "$work/public-first.pem" "$work/public-second.key" "is not the key of"
 check "install.sh gateway" on gateway "/media/cluster-copy/kit/install.sh gateway --kit /media/cluster-copy/kit --bundle /media/cluster-copy/cluster/gateway-$gw_ip --api-bind $gw_ip --public-cert /media/cluster-copy/public-first.pem --public-key /media/cluster-copy/public-first.key"
 # Checked every 2 s here (60 s by default), so the test does not wait.
 on gateway "echo 'tls_reload_secs = 2' >> /etc/rasterizeddb/gateway.conf"

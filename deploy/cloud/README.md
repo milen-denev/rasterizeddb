@@ -69,6 +69,18 @@ connections within `tls_reload_secs` (60 s) without a restart. Open
 sessions keep theirs. With another ACME client, copy the pair there the
 same way: write to a `.new` file, then rename over the old one.
 
+Without a public CA, make the pair with your own:
+
+```sh
+./public-cert.sh --out ./public --name db.example.com --ip 203.0.113.7 --ip 2001:db8:1::10
+```
+
+Pass `public/db.example.com.pem` and `.key` to install.sh, give customers
+`public/client-ca.pem` to trust, and keep `client-ca.key` offline. Use the
+same `--out` for every gateway, so customers trust one file. Do not pass a
+plain `openssl req -x509` certificate: it is a CA's, strict clients refuse it
+as a server's own, and install.sh does too.
+
 Start the shards first: a gateway refuses customers until it reaches them.
 `journalctl -u rdb-shard -f` and `journalctl -u rdb-gateway -f` follow them.
 
