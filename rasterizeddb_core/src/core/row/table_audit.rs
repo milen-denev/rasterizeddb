@@ -76,16 +76,46 @@ pub(super) fn spawn_after_load<S: StorageIO>(parts: AuditParts<S>) {
     if parts.seal.indexes.is_none() || !parts.seal.gate.loads().loading() {
         return;
     }
+    // The instance is held weakly across both waits. Its gate is what a later
+    // open of the same files finds (`FileGate::open`), so an audit that kept
+    // it while queued behind other tables' loads kept a closed table's word
+    // and slot epoch alive for as long as the queue was busy: files put back
+    // at that path meanwhile were opened against them, rebuilt where their
+    // snapshot was good and, after a `VACUUM FULL`, believed one that was
+    // not (the power-loss suites on busy Windows runners, 2026-12-13).
+    let barrier = parts.seal.gate.loads().clone();
+    let AuditParts { seal, fields, readers, alive, cache_generation } = parts;
+    let waiting = StdArc::downgrade(&seal);
+    drop(seal);
     tokio::spawn(async move {
-        parts.seal.gate.loads().settled().await;
-        let loaded = matches!(
-            load::Origin::of(parts.seal.index_origin.load(Ordering::Acquire)),
-            load::Origin::Loaded | load::Origin::Extended
-        );
-        if !loaded || parts.gone() || !audit::chosen(parts.seal.gate.dir()) {
+        barrier.settled().await;
+        drop(barrier);
+        #[cfg(test)]
+        let dir;
+        {
+            let Some(seal) = waiting.upgrade() else { return };
+            let loaded = matches!(
+                load::Origin::of(seal.index_origin.load(Ordering::Acquire)),
+                load::Origin::Loaded | load::Origin::Extended
+            );
+            let gone = !alive.load(Ordering::Relaxed) || seal.retired.load(Ordering::Acquire);
+            if !loaded || gone || !audit::chosen(seal.gate.dir()) {
+                return;
+            }
+            #[cfg(test)]
+            {
+                dir = seal.gate.dir().map(std::path::Path::to_path_buf);
+            }
+        }
+        #[cfg(test)]
+        audit::hooks::at(dir.as_deref(), Point::Queued).await;
+        let slot = load::admit_audit().await;
+        let Some(seal) = waiting.upgrade() else { return };
+        let parts = AuditParts { seal, fields, readers, alive, cache_generation };
+        if parts.gone() {
             return;
         }
-        let outcome = check(&parts, Kind::AfterLoad).await;
+        let outcome = check(&parts, Kind::AfterLoad, slot).await;
         if let Outcome::Abandoned(why) = &outcome {
             info!("{}: the index snapshot audit was abandoned: {why}", parts.seal.name);
         }
@@ -108,16 +138,18 @@ impl<S: StorageIO> Table<S> {
             alive: self.maintenance_alive.clone(),
             cache_generation: self.cache_generation.clone(),
         };
-        check(&parts, Kind::OnDemand).await
+        let slot = load::admit_audit().await;
+        check(&parts, Kind::OnDemand, slot).await
     }
 }
 
-/// One check of one instance, counted, recorded and logged.
-async fn check<S: StorageIO>(parts: &AuditParts<S>, kind: Kind) -> Outcome {
+/// One check of one instance, counted, recorded and logged. `queue_slot` is
+/// its turn on the load queue, taken before the instance is held.
+async fn check<S: StorageIO>(parts: &AuditParts<S>, kind: Kind, queue_slot: load::Slot<'_>) -> Outcome {
     audit::note_started();
     let gate_id = StdArc::as_ptr(&parts.seal.gate) as usize;
     let outcome = match Running::claim(gate_id) {
-        Some(_running) => run(parts, kind).await,
+        Some(_running) => run(parts, kind, queue_slot).await,
         None => Outcome::Abandoned("another check of this table is running".into()),
     };
     outcome.count();
@@ -143,16 +175,16 @@ async fn check<S: StorageIO>(parts: &AuditParts<S>, kind: Kind) -> Outcome {
 }
 
 /// The check (module documentation of `index_store::audit`).
-async fn run<S: StorageIO>(parts: &AuditParts<S>, kind: Kind) -> Outcome {
+///
+/// The scratch doubles the table's index memory while it lives, so the check
+/// runs on a slot of the load queue, as a load does, at the lowest rank:
+/// behind the opens, never ahead of a load someone waits for. Given back
+/// with the scratch, before any rebuild: the rebuild's ticket may wait for a
+/// load of this file set, which may wait for a slot.
+async fn run<S: StorageIO>(parts: &AuditParts<S>, kind: Kind, queue_slot: load::Slot<'_>) -> Outcome {
     let seal = &parts.seal;
     let gate = &seal.gate;
     let word = gate.word();
-    // The scratch doubles the table's index memory while it lives, so it
-    // takes a slot on the load queue, as a load does, at the lowest rank:
-    // behind the opens, never ahead of a load someone waits for. Given back
-    // with the scratch, before any rebuild: the rebuild's ticket may wait
-    // for a load of this file set, which may wait for a slot.
-    let queue_slot = load::admit_audit().await;
     if kind == Kind::AfterLoad && gate.state() != GateState::Clean {
         return Outcome::Abandoned("the table was written after its load".into());
     }

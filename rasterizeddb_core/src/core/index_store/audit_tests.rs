@@ -373,6 +373,44 @@ fn log_refuses_snapshot(d: &Path, stem: &str) -> bool {
 /// without a seal: the reopen builds (the build counter moves) and answers
 /// as the twin. A seal, then a reopen: it loads, and its audit is clean.
 ///
+/// An audit waiting for its turn keeps nothing of its table: the table
+/// closes, and its gate goes with it, so the next open of those files reads
+/// them rather than finding the closed table's word. It kept both, and
+/// files put back at the path were judged by the old word and slot epoch.
+/// Mutation: the waiting audit holds the instance (the gate never goes).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queued_audit_lets_its_table_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let _snap = storage_override::set(d, IndexStorage::Snapshot);
+    let never = hooks::rate(d, 0);
+    let mut model = Model::default();
+    {
+        let db = open(d).await;
+        populate(&db, "aq", &mut model, 500).await;
+        settled(&table(&db, "aq")).await;
+        assert!(matches!(checkpoint(&db, "aq").await, SealOutcome::Published));
+        close(d, db);
+    }
+    drop(never);
+    let _every = hooks::rate(d, 1);
+    let held = hooks::hold(d, Point::Queued);
+    let db = open(d).await;
+    settled(&table(&db, "aq")).await;
+    assert_eq!(table(&db, "aq").index_origin(), Origin::Loaded);
+    reached(d, Point::Queued, 0).await;
+    close(d, db);
+    let deadline = Instant::now() + SETTLE;
+    while crate::core::index_store::file_gate::live_gate_for(d, "aq.db").is_some() {
+        assert!(Instant::now() < deadline, "the queued audit holds the closed table's gate");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    drop(held);
+    // Its turn comes, and there is nothing left to check.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(hooks::outcomes(d).is_empty(), "a closed table was audited: {:?}", hooks::outcomes(d));
+}
+
 /// Mutations: the audit checks the safe direction (live within scratch:
 /// nothing found); a mismatch does not demote and rebuild (the row stays
 /// missing).

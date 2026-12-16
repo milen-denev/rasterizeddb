@@ -89,6 +89,7 @@ Against the same build with these changes off, pgbench, two interleaved 15 s rou
 - **`DROP DATABASE`** waited five seconds on every drop: 5.1 s to 0.3 s for a one-table database.
 - **`SHOW COLUMNS FROM` a partitioned table** was refused with "takes one table name".
 - **`pg_database_size`** counted other sessions' temporary tables.
+- **A table closed while its index snapshot check waited in line stayed in memory** until the check had run. Files put back at its path meanwhile, in the same process, were opened against the closed table's state: their indexes were rebuilt for nothing, or a snapshot older than the data was believed.
 
 ### Gateway
 

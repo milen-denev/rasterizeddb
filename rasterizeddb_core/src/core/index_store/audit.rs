@@ -358,6 +358,9 @@ pub fn compare_indexes(list: &[std::sync::Arc<LiveIndex>], scratch: Vec<IndexScr
 /// Where a test can hold a check.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Point {
+    /// An audit after a load is about to wait for its turn on the load
+    /// queue, holding nothing of the table.
+    Queued,
     /// The scratch is built; nothing compared yet.
     Scanned,
     /// The verdict is a mismatch; nothing done about it yet.
