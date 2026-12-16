@@ -60,6 +60,9 @@ pub(crate) struct SealParts<S: StorageIO> {
     pub(super) revocations_at_open: u64,
     /// Set by [`Table::retire`]: a retired instance never snapshots.
     pub(super) retired: AtomicBool,
+    /// Set when the instance is dropped: a load of its indexes still queued
+    /// leaves the queue (`load::closed`).
+    pub(super) closed: StdArc<AtomicBool>,
     /// Whether the snapshot this instance stands on holds its INDEX
     /// sections: set by a load of them, and by a capture that wrote them
     /// (B17). A seal asks it before "already clean" (§3 rule 2).
@@ -386,6 +389,8 @@ impl<S: StorageIO> Table<S> {
     /// Waits for a load of the snapshot's INDEX sections in flight, if any
     /// (B17); after it, the indexes are ready, or a build from rows runs.
     pub async fn index_load_settled(&self) {
+        // Someone waits for it: ahead of the loads nobody waits for.
+        self.gate.loads().bump();
         self.gate.loads().settled().await;
     }
 }

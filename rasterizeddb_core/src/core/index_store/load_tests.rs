@@ -985,7 +985,7 @@ async fn a_load_someone_waits_for_is_granted_next_and_never_past_the_limit() {
         let order = order.clone();
         let guard = barrier.raise();
         tasks.push(tokio::spawn(async move {
-            let slot = ONE.admit_load(cost, barrier).await;
+            let slot = ONE.admit_load(cost, barrier, Default::default()).await.expect("the table is open");
             order.lock().push(cost);
             tokio::time::sleep(Duration::from_millis(5)).await;
             drop(slot);
@@ -1016,6 +1016,60 @@ async fn a_load_someone_waits_for_is_granted_next_and_never_past_the_limit() {
     assert_eq!(*order.lock(), vec![5, 40, 50], "the loads waited for were not granted first, earliest marked first");
     assert_eq!(ONE.peak_and_reset(), 1, "a marked load was granted past the limit");
     assert!(barriers.iter().all(|b| !b.bumped()), "a granted load stayed marked");
+}
+
+/// A table that closes takes its queued load with it: a database opened and
+/// closed again and again behind one slot that is never given back leaves
+/// nothing in the queue and no gate in memory, and the loads of the one open
+/// at the end are the only ones granted.
+///
+/// Mutations: `Table`'s drop does not call `load::closed`; `forget_closed`
+/// keeps every waiter: the queue grows by the tables of every open, and the
+/// small table still open waits behind all of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_closed_table_leaves_the_load_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let _snap = storage_override::set(d, IndexStorage::Snapshot);
+    let names = ["c_one", "c_two", "c_three"];
+    {
+        let db = open(d).await;
+        for name in names {
+            create(&db, name).await;
+            insert(&db, name, &mut Model::default(), 0..200).await;
+            settled(&table(&db, name)).await;
+            assert!(matches!(checkpoint(&db, name).await, SealOutcome::Published));
+        }
+        close(d, db);
+    }
+    static ONE: LoadQueue = LoadQueue::new(|| 1);
+    let queue: &'static LoadQueue = &ONE;
+    let _queue = hooks::queue(d, queue);
+    let slot = queue.admit(1).await;
+    let deadline = Instant::now() + SETTLE;
+    for round in 0..5 {
+        let db = open(d).await;
+        while queue.waiting() < names.len() {
+            assert!(Instant::now() < deadline, "round {round}: {} loads queued", queue.waiting());
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let gates: Vec<_> = names.iter().map(|n| std::sync::Arc::downgrade(table(&db, n).gate())).collect();
+        close(d, db);
+        while queue.waiting() > 0 || gates.iter().any(|g| g.upgrade().is_some()) {
+            assert!(Instant::now() < deadline, "round {round}: {} loads of closed tables still queued", queue.waiting());
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    }
+    assert!(hooks::grants(d).is_empty(), "a closed table's load was granted");
+    let db = open(d).await;
+    drop(slot);
+    for name in names {
+        let t = table(&db, name);
+        settled(&t).await;
+        assert_eq!(t.index_origin(), Origin::Loaded, "{name}");
+    }
+    assert_eq!(hooks::grants(d).len(), names.len());
+    close(d, db);
 }
 
 /// The priority bump on a real database: four tables of different sizes

@@ -90,6 +90,7 @@ Against the same build with these changes off, pgbench, two interleaved 15 s rou
 - **`SHOW COLUMNS FROM` a partitioned table** was refused with "takes one table name".
 - **`pg_database_size`** counted other sessions' temporary tables.
 - **A table closed while its index snapshot check waited in line stayed in memory** until the check had run. Files put back at its path meanwhile, in the same process, were opened against the closed table's state: their indexes were rebuilt for nothing, or a snapshot older than the data was believed.
+- **A table closed before its index snapshot had loaded stayed in the line of loads**, with its files open, and then loaded for nobody. Larger tables load first, so a server or an embedded process that opened and closed databases faster than it loaded them kept the small tables it still had open waiting behind thousands of closed ones. Closing a table takes its load out of the line.
 
 ### Gateway
 

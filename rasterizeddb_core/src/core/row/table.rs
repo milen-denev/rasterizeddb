@@ -718,6 +718,9 @@ impl<S: StorageIO> Drop for Table<S> {
         self.maintenance_alive.store(false, AtomicOrdering::Relaxed);
         // A stored permit if the task is not waiting yet: never lost.
         self.services_released.notify_one();
+        if let Ok(d) = self.data() {
+            crate::core::index_store::load::closed(&self.gate, &d.seal.closed);
+        }
     }
 }
 
@@ -1842,6 +1845,7 @@ impl<S: StorageIO> Table<S> {
             && gate.state() == crate::core::index_store::gate_word::GateState::Clean;
         let index_sections = StdArc::new(AtomicBool::new(false));
         let index_origin = StdArc::new(std::sync::atomic::AtomicU8::new(0));
+        let closed = StdArc::new(AtomicBool::new(false));
         let mut indexes_vouch = true;
         let mut index_load = false;
         // The open's one-shot starts: run now, or by `ensure_full` for a
@@ -1865,6 +1869,7 @@ impl<S: StorageIO> Table<S> {
             let gate_task = gate.clone();
             let index_sections_task = index_sections.clone();
             let index_origin_task = index_origin.clone();
+            let closed_task = closed.clone();
             let io_pointers_task = io_pointers.clone();
             let io_rows_task = io_rows.clone();
             let fields = schema.fields.clone();
@@ -1914,6 +1919,7 @@ impl<S: StorageIO> Table<S> {
                         vouch: filter_vouches,
                         sections_in_snapshot: index_sections_task,
                         origin: index_origin_task,
+                        closed: closed_task,
                     };
                     let build = gate::build_token();
                     load::open_indexes(&build, opened, plan, |from| {
@@ -2076,6 +2082,7 @@ impl<S: StorageIO> Table<S> {
             legacy_flt: flt == FltAtOpen::LegacyPair,
             revocations_at_open,
             retired: AtomicBool::new(false),
+            closed,
             index_sections,
             index_origin,
             on_store,
