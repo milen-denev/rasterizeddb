@@ -4,6 +4,9 @@ inputs:
   target:
     description: Rust target triple
     required: true
+  cache-key:
+    description: Set apart from the other jobs' build caches for the target; empty for the usual one
+    default: ""
 runs:
   using: composite
   steps:
@@ -88,4 +91,4 @@ runs:
 
     - uses: Swatinem/rust-cache@v2
       with:
-        key: ${{ inputs.target }}
+        key: ${{ inputs.target }}${{ inputs.cache-key }}

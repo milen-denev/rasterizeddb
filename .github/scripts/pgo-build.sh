@@ -18,6 +18,14 @@
 # The result is target/<triple>/release/$PGO_BIN[.exe], where a plain
 # `cargo build --release --target <triple>` would leave it.
 #
+# PGO_PROFILE names a directory holding the pgo_train and merged.profdata an
+# earlier run left in its work directory (target/pgo-<triple>-<binary>): stages
+# 1 and 2 are then skipped, which is more than half the time. A profile
+# matches functions by name and by a hash of their control flow, so one from a
+# slightly older commit still serves every function that did not change; the
+# rest are compiled as without PGO. It must come from the same rustc. BOLT's
+# own profile follows the binary's layout, so stage 4 always trains.
+#
 # The profiling flags go in through `--config target.<triple>.rustflags`, which
 # cargo appends to the per-target flags in .cargo/config.toml (stack size,
 # target-cpu). RUSTFLAGS would replace them.
@@ -93,10 +101,18 @@ train() {
   fi
 }
 
+PGO_PROFILE="${PGO_PROFILE:-}"
+TRAIN="$WORK/pgo_train$EXE"
+if [ -n "$PGO_PROFILE" ]; then
+  cp "$PGO_PROFILE/pgo_train$EXE" "$TRAIN"
+  chmod +x "$TRAIN"
+  cp "$PGO_PROFILE/merged.profdata" "$WORK/merged.profdata"
+  echo "1/4 and 2/4: skipped, the profile in $PGO_PROFILE serves"
+  "$PROFDATA" show "$WORK/merged.profdata" | tail -n 4
+else
 echo "::group::1/4 training driver"
 cargo build --locked --release --target "$TARGET" -p pgo_train
-cp "target/$TARGET/release/pgo_train$EXE" "$WORK/pgo_train$EXE"
-TRAIN="$WORK/pgo_train$EXE"
+cp "target/$TARGET/release/pgo_train$EXE" "$TRAIN"
 echo "::endgroup::"
 
 echo "::group::2/4 instrumented $PGO_BIN and training run"
@@ -118,6 +134,7 @@ fi
 echo "merged $count profile(s)"
 "$PROFDATA" show "$WORK/merged.profdata" | tail -n 4
 echo "::endgroup::"
+fi
 
 echo "::group::3/4 optimised $PGO_BIN"
 flags="\"-Cprofile-use=$(native_path "$WORK/merged.profdata")\""
