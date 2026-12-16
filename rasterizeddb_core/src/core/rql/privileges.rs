@@ -259,6 +259,9 @@ pub fn may_create(rows: &[AclRow], role: &str) -> bool {
         return true;
     }
     let acting = roles_of(rows, role);
+    if standing_owner_of(rows, SCHEMA_KEY).is_some_and(|owner| acting.iter().any(|a| a == owner)) {
+        return true;
+    }
     rows.iter().any(|r| {
         r.relation == SCHEMA_KEY && (r.privilege == "CREATE" || r.privilege == "OWNER") && acting.iter().any(|a| *a == r.grantee)
     })
@@ -742,12 +745,15 @@ pub fn parse_privilege_statement(sql: &str) -> Option<Result<PrivilegeStatement,
         let head = text[..owner_at].split_whitespace().collect::<Vec<_>>();
         let relation = match head.get(1).map(|w| w.to_ascii_uppercase()).as_deref() {
             Some("SCHEMA") if head.len() == 3 => SCHEMA_KEY.to_string(),
+            // With its name, which only the statement's runner can check.
+            Some("DATABASE") if head.len() == 3 => format!("{DATABASE_KEY}:{}", ident(head[2])),
             Some("TOPIC" | "QUEUE") if head.len() == 3 => topic_key(&broker_name(head[2])),
             Some("EXCHANGE") if head.len() == 3 => exchange_key(&broker_name(head[2])),
             _ => name_of(head.last()?),
         };
         let owner = ident(text[owner_at + 10..].trim());
         let tag = match head.get(1).map(|w| w.to_ascii_uppercase()).as_deref() {
+            Some("DATABASE") => "ALTER DATABASE",
             Some("SEQUENCE") => "ALTER SEQUENCE",
             Some("VIEW") => "ALTER VIEW",
             Some("MATERIALIZED") => "ALTER MATERIALIZED VIEW",
@@ -1519,6 +1525,26 @@ pub fn owner_of<'a>(rows: &'a [AclRow], relation: &str) -> Option<&'a str> {
     rows.iter().find(|r| r.privilege == "OWNER" && r.relation == relation).map(|r| r.grantee.as_str())
 }
 
+/// [`owner_of`], and for the schema while no `ALTER SCHEMA … OWNER TO` gave
+/// it one, the database's owner: PostgreSQL's `public` is
+/// `pg_database_owner`'s, the role whose one member that is.
+fn standing_owner_of<'a>(rows: &'a [AclRow], relation: &str) -> Option<&'a str> {
+    owner_of(rows, relation).or_else(|| if relation == SCHEMA_KEY { owner_of(rows, DATABASE_KEY) } else { None })
+}
+
+/// Records `owner` as the database's owner (`CREATE DATABASE … OWNER`, or
+/// the role that made it): it may grant on the database and on `public`.
+pub async fn own_database(database: &Arc<Database>, owner: &str, grantor: &str) -> Result<(), String> {
+    let row = AclRow {
+        relation: DATABASE_KEY.to_string(),
+        grantee: owner.to_string(),
+        privilege: "OWNER".to_string(),
+        grantor: grantor.to_string(),
+        grantable: false,
+    };
+    put(database, &row, None).await
+}
+
 /// Whether `role` may use `privilege` on `relation` (its owner may do all).
 /// A relation with no owner is nobody's to use but a superuser's, who is not
 /// asked: fails closed.
@@ -1539,7 +1565,7 @@ pub fn allows(rows: &[AclRow], role: &str, relation: &str, privilege: &str) -> b
 
 /// Whether `role` acts as `relation`'s owner. No owner: nobody does.
 pub fn owns(rows: &[AclRow], role: &str, relation: &str) -> bool {
-    owner_of(rows, relation).is_some_and(|owner| roles_of(rows, role).iter().any(|r| r == owner))
+    standing_owner_of(rows, relation).is_some_and(|owner| roles_of(rows, role).iter().any(|r| r == owner))
 }
 
 /// Whether `role` may grant `privilege` on `relation`: its owner, or a
@@ -1547,7 +1573,7 @@ pub fn owns(rows: &[AclRow], role: &str, relation: &str) -> bool {
 /// only a superuser's to give.
 pub fn may_grant(rows: &[AclRow], role: &str, relation: &str, privilege: &str) -> bool {
     let acting = roles_of(rows, role);
-    match owner_of(rows, relation) {
+    match standing_owner_of(rows, relation) {
         None => false,
         Some(owner) if acting.iter().any(|r| r == owner) => true,
         Some(_) => rows.iter().any(|r| {

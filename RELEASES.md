@@ -6,6 +6,11 @@
 
 - **A row that could not be read was left out of the answer.** A query that matched a row and then failed to read its other columns (a disk error, a damaged row) wrote a line to the server's log and answered one row short, with no error; an `UPDATE` or `DELETE` passed such a row by. The statement fails now.
 
+### Privileges
+
+- **A database's owner may let other roles create tables.** `GRANT CREATE ON SCHEMA public TO app` by the role named in `CREATE DATABASE … OWNER` answered `GRANT` and changed nothing, so `app` still got `permission denied for schema public`. The owner is now recorded and may grant on the schema and the database, as in PostgreSQL. For a database made before this release, a superuser connected to it runs `ALTER DATABASE name OWNER TO role` once.
+- **A grant that changes nothing says so**: `no privileges were granted for "public"` (01007), and 01006 for `REVOKE`.
+
 ### Large values
 
 - **A statement through the gateway may carry 256 MiB of parameters.** Over 16 MiB the gateway closed the connection (`FATAL: pipelined batch without Sync exceeds max_batch_bytes`), so a mail server could not store a message of that size. `max_message_bytes` and `max_batch_bytes` are 256 MiB by default and may be 1000.

@@ -8547,8 +8547,21 @@ where
                     .await;
                 }
             }
+            // Whose it is: its OWNER, or the role that made it. A superuser
+            // is asked nothing, and is not written down.
+            let mut owned_by = owner.clone().or_else(|| (!roleless).then(|| state.principal.name.clone())).filter(|o| !o.is_empty());
+            if let (Some(role), Some(db)) = (&owned_by, state.catalog.get(&state.database_name))
+                && crate::auth::lookup_role(&db, role).await.is_none_or(|r| r.is_superuser)
+            {
+                owned_by = None;
+            }
             match state.catalog.create_with_options(&name, roles, encryption.as_deref()).await {
                 Ok(database) => {
+                    if let Some(role) = &owned_by
+                        && let Err(e) = crate::core::rql::privileges::own_database(&database, role, &state.principal.name).await
+                    {
+                        log::warn!("Database \"{name}\" was created but its owner could not be recorded ({e}): ALTER DATABASE {name} OWNER TO {role}");
+                    }
                     // Replicated when the default database is and its
                     // replication carries the catalogue: the catalogue starts
                     // its replication and records the CREATE for the peers

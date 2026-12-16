@@ -388,6 +388,9 @@ where
                     && !admin
                     && tables.iter().any(|(key, _)| privs.iter().any(|p| !privileges::may_grant(&rows, &me, key, p)))
                 {
+                    for (_, shown) in &tables {
+                        crate::core::notice::push("WARNING", "01007", format!("no privileges were granted for \"{shown}\""));
+                    }
                     return Ok("GRANT");
                 }
                 for (table, shown) in &tables {
@@ -455,6 +458,9 @@ where
                     && !admin
                     && tables.iter().any(|(key, _)| privs.iter().any(|p| !privileges::may_grant(&rows, &me, key, p)))
                 {
+                    for (_, shown) in &tables {
+                        crate::core::notice::push("WARNING", "01006", format!("no privileges could be revoked for \"{shown}\""));
+                    }
                     return Ok("REVOKE");
                 }
                 for (table, shown) in &tables {
@@ -633,18 +639,30 @@ where
                 }
                 Ok("ALTER DEFAULT PRIVILEGES")
             }
-            PrivilegeStatement::OwnerTo { relation, owner, tag } => {
+            PrivilegeStatement::OwnerTo { mut relation, owner, tag } => {
+                // A database keeps its owner in its own ACL.
+                let of_database = match relation.strip_prefix(privileges::DATABASE_KEY).and_then(|r| r.strip_prefix(':')) {
+                    Some(name) if name != database.name => {
+                        return Err(fail("0A000", format!("the owner of database \"{name}\" is changed connected to it")));
+                    }
+                    Some(_) => true,
+                    None => false,
+                };
+                if of_database {
+                    relation = privileges::DATABASE_KEY.to_string();
+                }
                 let broker_object = broker_object_exists(database, &relation);
                 // `topic orders`, `exchange events`, or `table t`.
                 let schema = relation == privileges::SCHEMA_KEY;
                 let shown = match relation.strip_prefix('@').and_then(|k| k.split_once(':')) {
                     Some((kind, name)) if broker_object.is_some() || schema => format!("{kind} {name}"),
+                    _ if of_database => format!("database {}", database.name),
                     _ => format!("table {relation}"),
                 };
                 if broker_object == Some(false) {
                     return Err(fail("42704", format!("{shown} does not exist")));
                 }
-                if broker_object.is_none() && !schema && !relation_exists(database, &relation, tx).await {
+                if broker_object.is_none() && !schema && !of_database && !relation_exists(database, &relation, tx).await {
                     return Err(fail("42P01", format!("relation \"{relation}\" does not exist")));
                 }
                 if !role_exists(database, &owner, tx).await || owner == "public" {

@@ -83,6 +83,37 @@ async fn a_new_database_closes_public_to_publics_create() {
     run(&admin, "CREATE DATABASE shop OWNER boss").await;
     let boss = connect(&server.url_for("shop", "boss", Some("b"))).await;
     run(&boss, "CREATE TABLE orders (id INT)").await;
+
+    // ...and may let another role create there, and take it back; that role
+    // may not pass it on.
+    run(&boss, "CREATE TABLE IF NOT EXISTS orders (id INT)").await;
+    let inside = connect(&server.url_for("shop", "rasterized", Some(ADMIN_PW))).await;
+    run(&inside, "CREATE ROLE clerk LOGIN PASSWORD 'c'").await;
+    run(&inside, "CREATE ROLE temp LOGIN PASSWORD 't'").await;
+    let clerk = connect(&server.url_for("shop", "clerk", Some("c"))).await;
+    let temp = connect(&server.url_for("shop", "temp", Some("t"))).await;
+    assert_eq!(refused(&clerk, "CREATE TABLE mine (id INT)").await, "42501");
+    run(&clerk, "GRANT CREATE ON SCHEMA public TO clerk").await;
+    assert_eq!(refused(&clerk, "CREATE TABLE mine (id INT)").await, "42501", "granted itself nothing");
+    run(&boss, "GRANT CREATE ON SCHEMA public TO clerk").await;
+    run(&clerk, "CREATE TABLE mine (id INT)").await;
+    run(&clerk, "GRANT CREATE ON SCHEMA public TO temp").await;
+    assert_eq!(refused(&temp, "CREATE TABLE his (id INT)").await, "42501", "a grantee passes nothing on");
+    assert_eq!(refused(&clerk, "ALTER DATABASE shop OWNER TO clerk").await, "42501");
+    assert_eq!(refused(&clerk, "ALTER SCHEMA public OWNER TO clerk").await, "42501");
+    run(&boss, "REVOKE CREATE ON SCHEMA public FROM clerk").await;
+    assert_eq!(refused(&clerk, "CREATE TABLE more (id INT)").await, "42501");
+    run(&boss, "GRANT ALL ON SCHEMA public TO clerk").await;
+    run(&clerk, "CREATE TABLE more (id INT)").await;
+    run(&boss, "REVOKE ALL ON SCHEMA public FROM clerk").await;
+
+    // The database given to another role: its grants count, boss's do not.
+    assert_eq!(refused(&inside, "ALTER DATABASE other OWNER TO clerk").await, "0A000");
+    run(&inside, "ALTER DATABASE shop OWNER TO clerk").await;
+    run(&boss, "GRANT CREATE ON SCHEMA public TO temp").await;
+    assert_eq!(refused(&temp, "CREATE TABLE his (id INT)").await, "42501");
+    run(&clerk, "GRANT CREATE ON SCHEMA public TO temp").await;
+    run(&temp, "CREATE TABLE his (id INT)").await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

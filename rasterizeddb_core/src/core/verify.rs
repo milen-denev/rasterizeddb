@@ -577,8 +577,10 @@ mod tests {
             let bytes = std::fs::read(file.path()).unwrap();
             let text = bytes.windows(long.len()).any(|w| w == long.as_bytes());
             let Some(at) = bytes.windows(4).position(|w| w == 0x1235u32.to_le_bytes()).filter(|_| text) else { continue };
-            use std::os::unix::fs::FileExt;
-            std::fs::OpenOptions::new().write(true).open(file.path()).unwrap().write_all_at(&0x9999u32.to_le_bytes(), at as u64).unwrap();
+            use std::io::{Seek, SeekFrom, Write};
+            let mut rows = std::fs::OpenOptions::new().write(true).open(file.path()).unwrap();
+            rows.seek(SeekFrom::Start(at as u64)).unwrap();
+            rows.write_all(&0x9999u32.to_le_bytes()).unwrap();
             damaged += 1;
         }
         assert_eq!(damaged, 1, "the rows file was not found");

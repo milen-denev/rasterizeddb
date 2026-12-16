@@ -1433,6 +1433,12 @@ the native protocol, and the MySQL and SQL Server front ends.
   - A database made before 1.2.7 keeps its old default, every role may
     create, until `REVOKE CREATE ON SCHEMA public FROM PUBLIC`.
     `GRANT CREATE ON SCHEMA public TO PUBLIC` gives that default back.
+    The database's owner (`CREATE DATABASE … OWNER role`, or the role that
+    made it) may grant on the schema and on the database. Databases made
+    before 1.2.9 have no recorded owner: a superuser connected to the
+    database sets one with `ALTER DATABASE name OWNER TO role`. A grant by a
+    role that may not give it changes nothing and says so in a warning
+    (01007; 01006 for `REVOKE`).
   - Schemas are one namespace, so the privilege is one for the database
     whatever schema name the statement gives. `USAGE` is accepted and
     changes nothing: every role may name the objects.
