@@ -1,0 +1,762 @@
+//! Column chunks: one column of one row group, encoded (plan §3.2).
+//!
+//! Each chunk is encoded every way that applies, and the smallest result is kept:
+//!
+//! | Encoding | Classes | Layout after the header |
+//! |---|---|---|
+//! | `CONST` | all | the one value |
+//! | `PLAIN` | all | Int: cells at their width; Fixed: cells; Var: lengths (bit-packed) + bytes |
+//! | `FOR` | Int | base, width, values − base bit-packed |
+//! | `DELTA` | Int | first, minimum step, width, steps − minimum bit-packed |
+//! | `RLE` | Int | run count, run values (FOR), run lengths (bit-packed) |
+//! | `DICT` | all | distinct values (as a nested chunk), codes bit-packed |
+//!
+//! A NULL row's slot holds a filler (the previous value, or the first
+//! value), so it costs no extra width. The validity bitmap says which rows
+//! are NULL.
+//!
+//! Header (24 bytes): `'C' version encoding class[3] has_nulls pad
+//! rows:u32 nulls:u32 payload_len:u32 crc32:u32`. The CRC covers the
+//! header's first 20 bytes, the validity bitmap and the payload. A chunk with a bad CRC, bad length or
+//! value past its declared bounds is refused, never read as data.
+
+use super::bits::{self, Validity};
+use super::types::{self, Class};
+use std::collections::HashMap;
+
+pub const MAGIC: u8 = b'C';
+pub const VERSION: u8 = 1;
+pub const HEADER_LEN: usize = 24;
+
+/// Dictionary candidates stop counting past this many distinct values.
+pub const DICT_MAX: usize = 1 << 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Encoding {
+    Const = 1,
+    Plain = 2,
+    For = 3,
+    Delta = 4,
+    Rle = 5,
+    Dict = 6,
+}
+
+impl Encoding {
+    pub fn from_u8(b: u8) -> Result<Self, String> {
+        Ok(match b {
+            1 => Encoding::Const,
+            2 => Encoding::Plain,
+            3 => Encoding::For,
+            4 => Encoding::Delta,
+            5 => Encoding::Rle,
+            6 => Encoding::Dict,
+            _ => return Err(format!("unknown chunk encoding {b}")),
+        })
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Encoding::Const => "constant",
+            Encoding::Plain => "plain",
+            Encoding::For => "frame-of-reference",
+            Encoding::Delta => "delta",
+            Encoding::Rle => "run-length",
+            Encoding::Dict => "dictionary",
+        }
+    }
+}
+
+/// A column's values for a run of rows, decoded. Rows whose validity bit is
+/// clear hold an unspecified value.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Data {
+    Int(Vec<i128>),
+    /// `width` bytes per row.
+    Fixed { width: u16, bytes: Vec<u8> },
+    /// Row `i` is `bytes[offsets[i]..offsets[i + 1]]`; `offsets.len() == rows + 1`.
+    Var { offsets: Vec<u32>, bytes: Vec<u8> },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Column {
+    pub rows: usize,
+    /// `None`: no NULL in the run.
+    pub validity: Option<Validity>,
+    pub data: Data,
+}
+
+impl Column {
+    pub fn is_valid(&self, i: usize) -> bool {
+        self.validity.as_ref().is_none_or(|v| v.is_valid(i))
+    }
+
+    /// Row `i`'s bytes for the Fixed and Var classes.
+    pub fn bytes(&self, i: usize) -> &[u8] {
+        match &self.data {
+            Data::Fixed { width, bytes } => &bytes[i * *width as usize..(i + 1) * *width as usize],
+            Data::Var { offsets, bytes } => &bytes[offsets[i] as usize..offsets[i + 1] as usize],
+            Data::Int(_) => &[],
+        }
+    }
+
+    pub fn null_count(&self) -> usize {
+        self.validity.as_ref().map_or(0, |v| v.null_count())
+    }
+}
+
+/// Builds a [`Column`] cell by cell.
+pub struct ColumnBuilder {
+    class: Class,
+    valid: Vec<bool>,
+    any_null: bool,
+    data: Data,
+}
+
+impl ColumnBuilder {
+    pub fn new(class: Class, capacity: usize) -> Self {
+        let data = match class {
+            Class::Int { .. } => Data::Int(Vec::with_capacity(capacity)),
+            Class::Fixed(width) => Data::Fixed { width, bytes: Vec::with_capacity(capacity * width as usize) },
+            Class::Var => Data::Var { offsets: vec![0], bytes: Vec::new() },
+        };
+        ColumnBuilder { class, valid: Vec::with_capacity(capacity), any_null: false, data }
+    }
+
+    pub fn len(&self) -> usize {
+        self.valid.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.valid.is_empty()
+    }
+
+    /// Appends a cell: `None` for NULL, else the cell's bytes as the row
+    /// format holds them (a Var cell's value bytes).
+    pub fn push(&mut self, cell: Option<&[u8]>) -> Result<(), String> {
+        self.valid.push(cell.is_some());
+        self.any_null |= cell.is_none();
+        match (&mut self.data, self.class) {
+            (Data::Int(v), Class::Int { width, signed, big_endian }) => {
+                let x = match cell {
+                    Some(b) if b.len() == width as usize => types::to_int(b, width, signed, big_endian),
+                    Some(b) => return Err(format!("{} bytes for a {width}-byte column", b.len())),
+                    None => v.last().copied().unwrap_or(0),
+                };
+                v.push(x);
+            }
+            (Data::Fixed { width, bytes }, _) => match cell {
+                Some(b) if b.len() == *width as usize => bytes.extend_from_slice(b),
+                Some(b) => return Err(format!("{} bytes for a {width}-byte column", b.len())),
+                None => bytes.resize(bytes.len() + *width as usize, 0),
+            },
+            (Data::Var { offsets, bytes }, _) => {
+                if let Some(b) = cell {
+                    bytes.extend_from_slice(b);
+                }
+                if bytes.len() > u32::MAX as usize {
+                    return Err("a column chunk's values passed 4 GiB".into());
+                }
+                offsets.push(bytes.len() as u32);
+            }
+            _ => unreachable!("data follows class"),
+        }
+        Ok(())
+    }
+
+    pub fn finish(self) -> Column {
+        let rows = self.valid.len();
+        let validity = if self.any_null { Some(Validity::from_bools(self.valid.into_iter())) } else { None };
+        Column { rows, validity, data: self.data }
+    }
+}
+
+/// What the manifest keeps of a chunk for pruning and planning.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Stats {
+    pub nulls: u32,
+    /// Int class: smallest and largest non-NULL value.
+    pub int_range: Option<(i128, i128)>,
+    /// Fixed and Var: smallest and largest non-NULL value, bytewise, when at most 64 bytes.
+    pub byte_range: Option<(Vec<u8>, Vec<u8>)>,
+    /// Exact distinct non-NULL values when counted (up to [`DICT_MAX`]).
+    pub distinct: Option<u32>,
+}
+
+pub struct Encoded {
+    pub bytes: Vec<u8>,
+    pub encoding: Encoding,
+    pub stats: Stats,
+}
+
+// ---------------------------------------------------------------- encoding
+
+fn put_i128(out: &mut Vec<u8>, v: i128) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+/// FOR payload of `vals`, or `None` when the range needs more than 64 bits.
+fn for_payload(vals: &[i128], out: &mut Vec<u8>) -> Option<()> {
+    let min = *vals.iter().min()?;
+    let max = *vals.iter().max()?;
+    let range = u64::try_from(max.checked_sub(min)?).ok()?;
+    let width = bits::width_for(range);
+    put_i128(out, min);
+    out.push(width);
+    let deltas: Vec<u64> = vals.iter().map(|v| (v - min) as u64).collect();
+    bits::pack(&deltas, width, out);
+    Some(())
+}
+
+fn delta_payload(vals: &[i128], out: &mut Vec<u8>) -> Option<()> {
+    let first = *vals.first()?;
+    let steps: Vec<i128> = vals.windows(2).map(|w| w[1].checked_sub(w[0])).collect::<Option<_>>()?;
+    let min = steps.iter().min().copied().unwrap_or(0);
+    let max = steps.iter().max().copied().unwrap_or(0);
+    let range = u64::try_from(max.checked_sub(min)?).ok()?;
+    let width = bits::width_for(range);
+    put_i128(out, first);
+    put_i128(out, min);
+    out.push(width);
+    let packed: Vec<u64> = steps.iter().map(|s| (s - min) as u64).collect();
+    bits::pack(&packed, width, out);
+    Some(())
+}
+
+fn rle_payload(vals: &[i128], out: &mut Vec<u8>) -> Option<()> {
+    let mut run_vals = Vec::new();
+    let mut run_lens = Vec::new();
+    for &v in vals {
+        if run_vals.last() == Some(&v) {
+            *run_lens.last_mut().unwrap() += 1;
+        } else {
+            run_vals.push(v);
+            run_lens.push(1u64);
+        }
+    }
+    // Runs only pay when they are long on average.
+    if run_vals.len() * 4 > vals.len() {
+        return None;
+    }
+    put_u32(out, run_vals.len() as u32);
+    for_payload(&run_vals, out)?;
+    let width = bits::width_for(*run_lens.iter().max()?);
+    out.push(width);
+    bits::pack(&run_lens, width, out);
+    Some(())
+}
+
+fn plain_int_payload(vals: &[i128], width: u8, out: &mut Vec<u8>) {
+    for &v in vals {
+        out.extend_from_slice(&v.to_le_bytes()[..width as usize]);
+    }
+}
+
+fn plain_var_payload(offsets: &[u32], bytes: &[u8], out: &mut Vec<u8>) {
+    let lens: Vec<u64> = offsets.windows(2).map(|w| (w[1] - w[0]) as u64).collect();
+    let width = bits::width_for(lens.iter().copied().max().unwrap_or(0));
+    out.push(width);
+    bits::pack(&lens, width, out);
+    put_u32(out, bytes.len() as u32);
+    out.extend_from_slice(bytes);
+}
+
+/// Distinct values (in first-seen order) and each row's code, or `None` past [`DICT_MAX`].
+fn dictionary<K: std::hash::Hash + Eq + Clone>(keys: impl Iterator<Item = K>) -> Option<(Vec<K>, Vec<u64>)> {
+    let mut map: HashMap<K, u64> = HashMap::new();
+    let mut order = Vec::new();
+    let mut codes = Vec::new();
+    for k in keys {
+        let next = order.len() as u64;
+        let code = *map.entry(k.clone()).or_insert_with(|| {
+            order.push(k);
+            next
+        });
+        if order.len() > DICT_MAX {
+            return None;
+        }
+        codes.push(code);
+    }
+    Some((order, codes))
+}
+
+fn finish_chunk(class: Class, column: &Column, encoding: Encoding, payload: Vec<u8>) -> Vec<u8> {
+    let mut body = Vec::with_capacity(payload.len() + 64);
+    if let Some(v) = &column.validity {
+        v.to_bytes(&mut body);
+    }
+    body.extend_from_slice(&payload);
+    let mut out = Vec::with_capacity(HEADER_LEN + body.len());
+    out.push(MAGIC);
+    out.push(VERSION);
+    out.push(encoding as u8);
+    out.extend_from_slice(&class.tag());
+    out.push(column.validity.is_some() as u8);
+    out.push(0);
+    put_u32(&mut out, column.rows as u32);
+    put_u32(&mut out, column.null_count() as u32);
+    put_u32(&mut out, payload.len() as u32);
+    let mut h = crc32fast::Hasher::new();
+    h.update(&out[..20]);
+    h.update(&body);
+    put_u32(&mut out, h.finalize());
+    out.extend_from_slice(&body);
+    out
+}
+
+/// Encodes `column` (of `class`) as the smallest of the encodings that apply.
+pub fn encode(class: Class, column: &Column) -> Result<Encoded, String> {
+    let rows = column.rows;
+    let valid_rows = || (0..rows).filter(|&i| column.is_valid(i));
+    let mut stats = Stats { nulls: column.null_count() as u32, ..Default::default() };
+    let mut candidates: Vec<(Encoding, Vec<u8>)> = Vec::new();
+    match (&column.data, class) {
+        (Data::Int(vals), Class::Int { width, .. }) => {
+            if vals.len() != rows {
+                return Err("int column length".into());
+            }
+            let present: Vec<i128> = valid_rows().map(|i| vals[i]).collect();
+            if let (Some(min), Some(max)) = (present.iter().min(), present.iter().max()) {
+                stats.int_range = Some((*min, *max));
+            }
+            if present.is_empty() || stats.int_range.is_some_and(|(a, b)| a == b) {
+                let mut p = Vec::new();
+                put_i128(&mut p, present.first().copied().unwrap_or(0));
+                stats.distinct = Some(!present.is_empty() as u32);
+                return Ok(Encoded { bytes: finish_chunk(class, column, Encoding::Const, p), encoding: Encoding::Const, stats });
+            }
+            // NULL slots take the previous value, so they cost no width.
+            let mut filled = vals.clone();
+            let mut last = present[0];
+            for (i, v) in filled.iter_mut().enumerate() {
+                if column.is_valid(i) {
+                    last = *v;
+                } else {
+                    *v = last;
+                }
+            }
+            let mut p = Vec::new();
+            plain_int_payload(&filled, width, &mut p);
+            candidates.push((Encoding::Plain, p));
+            let mut p = Vec::new();
+            if for_payload(&filled, &mut p).is_some() {
+                candidates.push((Encoding::For, p));
+            }
+            let mut p = Vec::new();
+            if delta_payload(&filled, &mut p).is_some() {
+                candidates.push((Encoding::Delta, p));
+            }
+            let mut p = Vec::new();
+            if rle_payload(&filled, &mut p).is_some() {
+                candidates.push((Encoding::Rle, p));
+            }
+            if let Some((dict, codes)) = dictionary(filled.iter().copied()) {
+                stats.distinct = dictionary(present.iter().copied()).map(|(d, _)| d.len() as u32);
+                let mut p = Vec::new();
+                put_u32(&mut p, dict.len() as u32);
+                if for_payload(&dict, &mut p).is_some() {
+                    let w = bits::width_for(dict.len().saturating_sub(1) as u64);
+                    p.push(w);
+                    bits::pack(&codes, w, &mut p);
+                    candidates.push((Encoding::Dict, p));
+                }
+            }
+        }
+        (Data::Fixed { width, bytes }, Class::Fixed(_)) => {
+            let w = *width as usize;
+            let cell = |i: usize| &bytes[i * w..(i + 1) * w];
+            byte_stats(valid_rows().map(cell), &mut stats);
+            let mut p = Vec::new();
+            p.extend_from_slice(bytes);
+            candidates.push((Encoding::Plain, p));
+            if let Some((dict, codes)) = dictionary((0..rows).map(cell)) {
+                stats.distinct = dictionary(valid_rows().map(cell)).map(|(d, _)| d.len() as u32);
+                if dict.len() == 1 {
+                    let p = dict[0].to_vec();
+                    return Ok(Encoded { bytes: finish_chunk(class, column, Encoding::Const, p), encoding: Encoding::Const, stats });
+                }
+                let mut p = Vec::new();
+                put_u32(&mut p, dict.len() as u32);
+                for d in &dict {
+                    p.extend_from_slice(d);
+                }
+                let cw = bits::width_for(dict.len().saturating_sub(1) as u64);
+                p.push(cw);
+                bits::pack(&codes, cw, &mut p);
+                candidates.push((Encoding::Dict, p));
+            }
+        }
+        (Data::Var { offsets, bytes }, Class::Var) => {
+            if offsets.len() != rows + 1 {
+                return Err("var column offsets".into());
+            }
+            let cell = |i: usize| &bytes[offsets[i] as usize..offsets[i + 1] as usize];
+            byte_stats(valid_rows().map(cell), &mut stats);
+            let mut p = Vec::new();
+            plain_var_payload(offsets, bytes, &mut p);
+            candidates.push((Encoding::Plain, p));
+            if let Some((dict, codes)) = dictionary((0..rows).map(cell)) {
+                stats.distinct = dictionary(valid_rows().map(cell)).map(|(d, _)| d.len() as u32);
+                if dict.len() == 1 && stats.nulls == 0 {
+                    let mut p = Vec::new();
+                    put_u32(&mut p, dict[0].len() as u32);
+                    p.extend_from_slice(dict[0]);
+                    return Ok(Encoded { bytes: finish_chunk(class, column, Encoding::Const, p), encoding: Encoding::Const, stats });
+                }
+                let mut doff = vec![0u32];
+                let mut dbytes = Vec::new();
+                for d in &dict {
+                    dbytes.extend_from_slice(d);
+                    doff.push(dbytes.len() as u32);
+                }
+                let mut p = Vec::new();
+                put_u32(&mut p, dict.len() as u32);
+                plain_var_payload(&doff, &dbytes, &mut p);
+                let cw = bits::width_for(dict.len().saturating_sub(1) as u64);
+                p.push(cw);
+                bits::pack(&codes, cw, &mut p);
+                candidates.push((Encoding::Dict, p));
+            }
+        }
+        _ => return Err("column data does not match its class".into()),
+    }
+    let (encoding, payload) = candidates.into_iter().min_by_key(|(_, p)| p.len()).expect("plain always applies");
+    Ok(Encoded { bytes: finish_chunk(class, column, encoding, payload), encoding, stats })
+}
+
+fn byte_stats<'a>(cells: impl Iterator<Item = &'a [u8]>, stats: &mut Stats) {
+    let mut min: Option<&[u8]> = None;
+    let mut max: Option<&[u8]> = None;
+    for c in cells {
+        if min.is_none_or(|m| c < m) {
+            min = Some(c);
+        }
+        if max.is_none_or(|m| c > m) {
+            max = Some(c);
+        }
+    }
+    if let (Some(a), Some(b)) = (min, max)
+        && a.len() <= 64
+        && b.len() <= 64
+    {
+        stats.byte_range = Some((a.to_vec(), b.to_vec()));
+    }
+}
+
+// ---------------------------------------------------------------- decoding
+
+struct Reader<'a> {
+    buf: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let end = self.at.checked_add(n).filter(|&e| e <= self.buf.len()).ok_or("chunk payload ends early")?;
+        let s = &self.buf[self.at..end];
+        self.at = end;
+        Ok(s)
+    }
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn i128(&mut self) -> Result<i128, String> {
+        Ok(i128::from_le_bytes(self.take(16)?.try_into().unwrap()))
+    }
+    fn packed(&mut self, n: usize, width: u8) -> Result<Vec<u64>, String> {
+        if width > 64 {
+            return Err(format!("bit width {width}"));
+        }
+        let src = self.take(bits::packed_len(n, width))?;
+        let mut out = Vec::new();
+        bits::unpack(src, width, n, &mut out)?;
+        Ok(out)
+    }
+    fn for_values(&mut self, n: usize) -> Result<Vec<i128>, String> {
+        let base = self.i128()?;
+        let w = self.u8()?;
+        Ok(self.packed(n, w)?.into_iter().map(|d| base.wrapping_add(d as i128)).collect())
+    }
+    fn var_values(&mut self, n: usize) -> Result<(Vec<u32>, Vec<u8>), String> {
+        let w = self.u8()?;
+        let lens = self.packed(n, w)?;
+        let total = self.u32()? as usize;
+        let bytes = self.take(total)?.to_vec();
+        let mut offsets = Vec::with_capacity(n + 1);
+        offsets.push(0u32);
+        let mut at = 0u64;
+        for l in lens {
+            at += l;
+            if at > total as u64 {
+                return Err("value lengths pass the chunk's bytes".into());
+            }
+            offsets.push(at as u32);
+        }
+        Ok((offsets, bytes))
+    }
+}
+
+/// The header fields of an encoded chunk.
+pub struct Header {
+    pub encoding: Encoding,
+    pub class: Class,
+    pub rows: usize,
+    pub nulls: usize,
+}
+
+pub fn header(chunk: &[u8]) -> Result<Header, String> {
+    if chunk.len() < HEADER_LEN || chunk[0] != MAGIC {
+        return Err("not a column chunk".into());
+    }
+    if chunk[1] != VERSION {
+        return Err(format!("column chunk version {} (this build reads {VERSION})", chunk[1]));
+    }
+    Ok(Header {
+        encoding: Encoding::from_u8(chunk[2])?,
+        class: Class::from_tag([chunk[3], chunk[4], chunk[5]])?,
+        rows: u32::from_le_bytes(chunk[8..12].try_into().unwrap()) as usize,
+        nulls: u32::from_le_bytes(chunk[12..16].try_into().unwrap()) as usize,
+    })
+}
+
+/// Decodes a chunk [`encode`] wrote. Checks its CRC and every length.
+pub fn decode(chunk: &[u8]) -> Result<Column, String> {
+    let h = header(chunk)?;
+    let has_nulls = chunk[6] == 1;
+    let payload_len = u32::from_le_bytes(chunk[16..20].try_into().unwrap()) as usize;
+    let crc = u32::from_le_bytes(chunk[20..24].try_into().unwrap());
+    let body = &chunk[HEADER_LEN..];
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&chunk[..20]);
+    hasher.update(body);
+    if hasher.finalize() != crc {
+        return Err("column chunk checksum mismatch".into());
+    }
+    let rows = h.rows;
+    let vlen = if has_nulls { rows.div_ceil(64) * 8 } else { 0 };
+    if body.len() != vlen + payload_len {
+        return Err(format!("column chunk is {} bytes, header says {}", body.len(), vlen + payload_len));
+    }
+    let validity = if has_nulls { Some(Validity::from_bytes(&body[..vlen], rows)?) } else { None };
+    if let Some(v) = &validity
+        && v.null_count() != h.nulls
+    {
+        return Err("column chunk null count disagrees with its bitmap".into());
+    }
+    let mut r = Reader { buf: &body[vlen..], at: 0 };
+    let data = match h.class {
+        Class::Int { width, .. } => {
+            let vals = match h.encoding {
+                Encoding::Const => vec![r.i128()?; rows],
+                Encoding::Plain => {
+                    let src = r.take(rows * width as usize)?;
+                    (0..rows).map(|i| types::to_int(&src[i * width as usize..], width, true, false)).collect()
+                }
+                Encoding::For => r.for_values(rows)?,
+                Encoding::Delta => {
+                    let first = r.i128()?;
+                    let min = r.i128()?;
+                    let w = r.u8()?;
+                    let steps = if rows > 0 { r.packed(rows - 1, w)? } else { vec![] };
+                    let mut out = Vec::with_capacity(rows);
+                    if rows > 0 {
+                        out.push(first);
+                    }
+                    let mut cur = first;
+                    for s in steps {
+                        cur = cur.wrapping_add(min.wrapping_add(s as i128));
+                        out.push(cur);
+                    }
+                    out
+                }
+                Encoding::Rle => {
+                    let runs = r.u32()? as usize;
+                    let vals = r.for_values(runs)?;
+                    let w = r.u8()?;
+                    let lens = r.packed(runs, w)?;
+                    let mut out = Vec::with_capacity(rows);
+                    for (v, l) in vals.into_iter().zip(lens) {
+                        if out.len() as u64 + l > rows as u64 {
+                            return Err("runs pass the chunk's rows".into());
+                        }
+                        out.extend(std::iter::repeat_n(v, l as usize));
+                    }
+                    out
+                }
+                Encoding::Dict => {
+                    let n = r.u32()? as usize;
+                    if n > DICT_MAX + 1 {
+                        return Err("dictionary too large".into());
+                    }
+                    let dict = r.for_values(n)?;
+                    let w = r.u8()?;
+                    let codes = r.packed(rows, w)?;
+                    codes.into_iter().map(|c| dict.get(c as usize).copied().ok_or("dictionary code out of range")).collect::<Result<_, _>>()?
+                }
+            };
+            if vals.len() != rows {
+                return Err("column chunk decoded to the wrong row count".into());
+            }
+            // Re-narrow plain values (stored at their width) to the class's sign.
+            Data::Int(vals)
+        }
+        Class::Fixed(width) => {
+            let w = width as usize;
+            let bytes = match h.encoding {
+                Encoding::Const => r.take(w)?.repeat(rows),
+                Encoding::Plain => r.take(rows * w)?.to_vec(),
+                Encoding::Dict => {
+                    let n = r.u32()? as usize;
+                    let dict = r.take(n.checked_mul(w).ok_or("dictionary size")?)?;
+                    let cw = r.u8()?;
+                    let codes = r.packed(rows, cw)?;
+                    let mut out = Vec::with_capacity(rows * w);
+                    for c in codes {
+                        let c = c as usize;
+                        if c >= n {
+                            return Err("dictionary code out of range".into());
+                        }
+                        out.extend_from_slice(&dict[c * w..(c + 1) * w]);
+                    }
+                    out
+                }
+                e => return Err(format!("{} does not apply to fixed-width columns", e.name())),
+            };
+            Data::Fixed { width, bytes }
+        }
+        Class::Var => match h.encoding {
+            Encoding::Const => {
+                let n = r.u32()? as usize;
+                let v = r.take(n)?;
+                let bytes = v.repeat(rows);
+                let offsets = (0..=rows).map(|i| (i * n) as u32).collect();
+                Data::Var { offsets, bytes }
+            }
+            Encoding::Plain => {
+                let (offsets, bytes) = r.var_values(rows)?;
+                Data::Var { offsets, bytes }
+            }
+            Encoding::Dict => {
+                let n = r.u32()? as usize;
+                if n > DICT_MAX + 1 {
+                    return Err("dictionary too large".into());
+                }
+                let (doff, dbytes) = r.var_values(n)?;
+                let cw = r.u8()?;
+                let codes = r.packed(rows, cw)?;
+                let mut offsets = Vec::with_capacity(rows + 1);
+                offsets.push(0u32);
+                let mut bytes = Vec::new();
+                for c in codes {
+                    let c = c as usize;
+                    if c >= n {
+                        return Err("dictionary code out of range".into());
+                    }
+                    bytes.extend_from_slice(&dbytes[doff[c] as usize..doff[c + 1] as usize]);
+                    offsets.push(bytes.len() as u32);
+                }
+                Data::Var { offsets, bytes }
+            }
+            e => return Err(format!("{} does not apply to variable-width columns", e.name())),
+        },
+    };
+    let mut col = Column { rows, validity, data };
+    // Plain Int cells were read sign-extended; unsigned classes need zero extension.
+    if let (Class::Int { width, signed: false, .. }, Encoding::Plain, Data::Int(v)) = (h.class, h.encoding, &mut col.data) {
+        let w = width as u32 * 8;
+        if w < 128 {
+            let mask = (1i128 << w) - 1;
+            for x in v.iter_mut() {
+                *x &= mask;
+            }
+        }
+    }
+    Ok(col)
+}
+
+/// The cell bytes of row `i` as the row format holds them (`None` for NULL).
+pub fn cell_bytes(class: Class, col: &Column, i: usize, out: &mut Vec<u8>) -> bool {
+    if !col.is_valid(i) {
+        return false;
+    }
+    match (&col.data, class) {
+        (Data::Int(v), Class::Int { width, big_endian, .. }) => types::from_int(v[i], width, big_endian, out),
+        _ => out.extend_from_slice(col.bytes(i)),
+    }
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rng(seed: &mut u64) -> u64 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *seed
+    }
+
+    fn round_trip(class: Class, cells: &[Option<Vec<u8>>]) -> Encoding {
+        let mut b = ColumnBuilder::new(class, cells.len());
+        for c in cells {
+            b.push(c.as_deref()).unwrap();
+        }
+        let col = b.finish();
+        let enc = encode(class, &col).unwrap();
+        let back = decode(&enc.bytes).unwrap();
+        assert_eq!(back.rows, cells.len());
+        for (i, c) in cells.iter().enumerate() {
+            let mut out = Vec::new();
+            let some = cell_bytes(class, &back, i, &mut out);
+            assert_eq!(some.then_some(out), *c, "row {i} under {:?}", enc.encoding);
+        }
+        // A flipped bit anywhere is refused.
+        for pos in (0..enc.bytes.len()).step_by(7) {
+            let mut bad = enc.bytes.clone();
+            bad[pos] ^= 0x10;
+            assert!(decode(&bad).is_err(), "flip at {pos} under {:?} was read", enc.encoding);
+        }
+        enc.encoding
+    }
+
+    #[test]
+    fn int_encodings_round_trip() {
+        let c = Class::Int { width: 8, signed: true, big_endian: false };
+        let cell = |v: i64| Some(v.to_le_bytes().to_vec());
+        assert_eq!(round_trip(c, &(0..1000).map(|_| cell(7)).collect::<Vec<_>>()), Encoding::Const);
+        assert_eq!(round_trip(c, &(0..1000).map(|i| cell(1_000_000 + i * 3)).collect::<Vec<_>>()), Encoding::Delta);
+        assert_eq!(round_trip(c, &(0..1000).map(|i| cell(i / 100)).collect::<Vec<_>>()), Encoding::Rle);
+        let mut s = 1u64;
+        round_trip(c, &(0..1000).map(|_| cell((rng(&mut s) % 1000) as i64 - 500)).collect::<Vec<_>>());
+        round_trip(c, &(0..1000).map(|_| cell(rng(&mut s) as i64)).collect::<Vec<_>>());
+        round_trip(c, &(0..1000).map(|i| if i % 5 == 0 { None } else { cell(i) }).collect::<Vec<_>>());
+        round_trip(c, &(0..10).map(|_| None).collect::<Vec<_>>());
+        round_trip(c, &[]);
+        let dec = Class::Int { width: 16, signed: true, big_endian: false };
+        round_trip(dec, &[Some(i128::MIN.to_le_bytes().to_vec()), Some(i128::MAX.to_le_bytes().to_vec()), Some(0i128.to_le_bytes().to_vec())]);
+        let u = Class::Int { width: 1, signed: false, big_endian: false };
+        round_trip(u, &(0..300).map(|i| Some(vec![(i * 37 % 256) as u8])).collect::<Vec<_>>());
+        let date = Class::Int { width: 4, signed: true, big_endian: true };
+        round_trip(date, &(0..300).map(|i| Some((9000 + i % 7 - 3i32).to_be_bytes().to_vec())).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn byte_encodings_round_trip() {
+        let v = Class::Var;
+        let words = ["AIR", "MAIL", "SHIP", "TRUCK", "", "RAIL"];
+        assert_eq!(round_trip(v, &(0..1000).map(|i| Some(words[i % 6].as_bytes().to_vec())).collect::<Vec<_>>()), Encoding::Dict);
+        let mut s = 3u64;
+        round_trip(v, &(0..500).map(|i| if i % 9 == 0 { None } else { Some(format!("comment {}", rng(&mut s)).into_bytes()) }).collect::<Vec<_>>());
+        assert_eq!(round_trip(v, &(0..50).map(|_| Some(b"same".to_vec())).collect::<Vec<_>>()), Encoding::Const);
+        let f = Class::Fixed(16);
+        round_trip(f, &(0..200).map(|i| if i % 4 == 0 { None } else { Some(vec![(i % 3) as u8; 16]) }).collect::<Vec<_>>());
+        round_trip(f, &(0..200).map(|_| Some((0..16).map(|_| rng(&mut s) as u8).collect())).collect::<Vec<_>>());
+    }
+}

@@ -1,0 +1,273 @@
+//! Row groups and the manifest records that describe them (plan §3.2).
+//!
+//! A row group is up to [`GROUP_ROWS`] rows, one column chunk per column,
+//! written back to back into the segment file and never changed after.
+//! Everything needed to find, prune and check a group lives in its manifest
+//! record, so planning reads no segment bytes:
+//!
+//! - `ADD` (kind 1): group id, segment offset and length, rows, the
+//!   transaction that created it, and per column the chunk's place,
+//!   encoding and stats.
+//! - `DROP` (kind 2): group id and the transaction that removed it (a
+//!   compaction or a DROP of the data). A group is visible to a snapshot
+//!   that sees its creator and does not see its dropper.
+//!
+//! Records are framed by [`crate::core::framed_log`] (length, CRC, torn-tail
+//! rule), one append-only file per table.
+
+use super::chunk::{self, Column, Encoding, Stats};
+use super::types::Class;
+use crate::core::framed_log::{self, Format};
+
+/// Rows per row group: 60 vectors of 2,048.
+pub const GROUP_ROWS: usize = 122_880;
+/// A group is cut early past this many encoded bytes, so wide text does not
+/// make huge groups (plan §6 idea 11).
+pub const GROUP_BYTES: usize = 64 << 20;
+
+pub const KIND_ADD: u8 = 1;
+pub const KIND_DROP: u8 = 2;
+pub const LAYOUT: u8 = 1;
+
+pub const FORMAT: Format = Format {
+    name: "columnar manifest",
+    max_record_len: 16 << 20,
+    layout: LAYOUT,
+    known_kind: |k| k == KIND_ADD || k == KIND_DROP,
+};
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChunkMeta {
+    /// Offset of the chunk from the group's start, and its length.
+    pub offset: u32,
+    pub len: u32,
+    pub encoding: Encoding,
+    pub stats: Stats,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct GroupMeta {
+    pub id: u64,
+    pub seg_offset: u64,
+    pub seg_len: u64,
+    pub rows: u32,
+    pub created_tx: u64,
+    /// The transaction that dropped the group, once one did.
+    pub dropped_tx: Option<u64>,
+    pub columns: Vec<ChunkMeta>,
+}
+
+/// Encodes one group's columns. Returns the segment bytes and each chunk's meta.
+pub fn encode_group(classes: &[Class], cols: &[Column]) -> Result<(Vec<u8>, Vec<ChunkMeta>), String> {
+    if classes.len() != cols.len() {
+        return Err(format!("{} columns for {} classes", cols.len(), classes.len()));
+    }
+    let rows = cols.first().map_or(0, |c| c.rows);
+    let mut bytes = Vec::new();
+    let mut metas = Vec::with_capacity(cols.len());
+    for (class, col) in classes.iter().zip(cols) {
+        if col.rows != rows {
+            return Err("columns of one group differ in length".into());
+        }
+        let enc = chunk::encode(*class, col)?;
+        let offset = u32::try_from(bytes.len()).map_err(|_| "row group over 4 GiB")?;
+        metas.push(ChunkMeta { offset, len: enc.bytes.len() as u32, encoding: enc.encoding, stats: enc.stats });
+        bytes.extend_from_slice(&enc.bytes);
+    }
+    Ok((bytes, metas))
+}
+
+/// Decodes one column of a group from the group's segment bytes.
+pub fn decode_column(group: &[u8], meta: &ChunkMeta) -> Result<Column, String> {
+    let start = meta.offset as usize;
+    let end = start.checked_add(meta.len as usize).filter(|&e| e <= group.len()).ok_or("chunk lies outside its row group")?;
+    chunk::decode(&group[start..end])
+}
+
+// ---------------------------------------------------------------- records
+
+fn put_u64(b: &mut Vec<u8>, v: u64) {
+    b.extend_from_slice(&v.to_le_bytes());
+}
+fn put_u32(b: &mut Vec<u8>, v: u32) {
+    b.extend_from_slice(&v.to_le_bytes());
+}
+
+pub fn add_record(g: &GroupMeta) -> Result<Vec<u8>, String> {
+    let mut b = framed_log::begin(KIND_ADD, LAYOUT);
+    put_u64(&mut b, g.id);
+    put_u64(&mut b, g.seg_offset);
+    put_u64(&mut b, g.seg_len);
+    put_u32(&mut b, g.rows);
+    put_u64(&mut b, g.created_tx);
+    b.extend_from_slice(&(g.columns.len() as u16).to_le_bytes());
+    for c in &g.columns {
+        put_u32(&mut b, c.offset);
+        put_u32(&mut b, c.len);
+        b.push(c.encoding as u8);
+        put_u32(&mut b, c.stats.nulls);
+        put_u32(&mut b, c.stats.distinct.unwrap_or(u32::MAX));
+        match (&c.stats.int_range, &c.stats.byte_range) {
+            (Some((lo, hi)), _) => {
+                b.push(1);
+                b.extend_from_slice(&lo.to_le_bytes());
+                b.extend_from_slice(&hi.to_le_bytes());
+            }
+            (None, Some((lo, hi))) => {
+                b.push(2);
+                b.push(lo.len() as u8);
+                b.extend_from_slice(lo);
+                b.push(hi.len() as u8);
+                b.extend_from_slice(hi);
+            }
+            (None, None) => b.push(0),
+        }
+    }
+    framed_log::finish(&FORMAT, b).map_err(|n| format!("manifest record of {n} bytes"))
+}
+
+pub fn drop_record(id: u64, tx: u64) -> Vec<u8> {
+    let mut b = framed_log::begin(KIND_DROP, LAYOUT);
+    put_u64(&mut b, id);
+    put_u64(&mut b, tx);
+    framed_log::finish(&FORMAT, b).expect("fixed size")
+}
+
+struct Cursor<'a>(&'a [u8]);
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        if self.0.len() < n {
+            return Err("manifest record ends early".into());
+        }
+        let (a, b) = self.0.split_at(n);
+        self.0 = b;
+        Ok(a)
+    }
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn i128(&mut self) -> Result<i128, String> {
+        Ok(i128::from_le_bytes(self.take(16)?.try_into().unwrap()))
+    }
+}
+
+/// What a manifest says, replayed in order.
+#[derive(Clone, Debug, Default)]
+pub struct Manifest {
+    /// Every group ever added, by id, with its drop when it has one.
+    pub groups: Vec<GroupMeta>,
+    /// Bytes of intact records; a torn tail after it is cut before appending.
+    pub valid_len: usize,
+}
+
+impl Manifest {
+    pub fn next_id(&self) -> u64 {
+        self.groups.iter().map(|g| g.id + 1).max().unwrap_or(1)
+    }
+
+    /// End of the last group's bytes in the segment file: where the next one goes.
+    pub fn segment_end(&self) -> u64 {
+        self.groups.iter().map(|g| g.seg_offset + g.seg_len).max().unwrap_or(0)
+    }
+
+    /// Replays a manifest file's bytes. A torn tail (a crash mid-append) is
+    /// dropped; damage followed by an intact record is refused.
+    pub fn replay(bytes: &[u8]) -> Result<Manifest, String> {
+        let mut groups: Vec<GroupMeta> = Vec::new();
+        let end = framed_log::scan(&FORMAT, bytes, |_, kind, payload| {
+            let mut c = Cursor(payload);
+            if c.u8()? != LAYOUT {
+                return Err("unknown manifest record layout".into());
+            }
+            match kind {
+                KIND_ADD => {
+                    let id = c.u64()?;
+                    let seg_offset = c.u64()?;
+                    let seg_len = c.u64()?;
+                    let rows = c.u32()?;
+                    let created_tx = c.u64()?;
+                    let n = u16::from_le_bytes(c.take(2)?.try_into().unwrap()) as usize;
+                    let mut columns = Vec::with_capacity(n);
+                    for _ in 0..n {
+                        let offset = c.u32()?;
+                        let len = c.u32()?;
+                        let encoding = Encoding::from_u8(c.u8()?)?;
+                        let nulls = c.u32()?;
+                        let distinct = Some(c.u32()?).filter(|d| *d != u32::MAX);
+                        let mut stats = Stats { nulls, distinct, ..Default::default() };
+                        match c.u8()? {
+                            0 => {}
+                            1 => stats.int_range = Some((c.i128()?, c.i128()?)),
+                            2 => {
+                                let l = c.u8()? as usize;
+                                let lo = c.take(l)?.to_vec();
+                                let l = c.u8()? as usize;
+                                let hi = c.take(l)?.to_vec();
+                                stats.byte_range = Some((lo, hi));
+                            }
+                            k => return Err(format!("unknown stats kind {k}")),
+                        }
+                        columns.push(ChunkMeta { offset, len, encoding, stats });
+                    }
+                    if groups.iter().any(|g| g.id == id) {
+                        return Err(format!("row group {id} added twice"));
+                    }
+                    groups.push(GroupMeta { id, seg_offset, seg_len, rows, created_tx, dropped_tx: None, columns });
+                }
+                KIND_DROP => {
+                    let id = c.u64()?;
+                    let tx = c.u64()?;
+                    let g = groups.iter_mut().find(|g| g.id == id).ok_or(format!("drop of unknown row group {id}"))?;
+                    g.dropped_tx = Some(tx);
+                }
+                k => return Err(format!("unknown manifest record kind {k}")),
+            }
+            Ok(())
+        })?;
+        Ok(Manifest { groups, valid_len: end.valid_len })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::columnar::chunk::ColumnBuilder;
+
+    #[test]
+    fn group_and_manifest_round_trip() {
+        let classes = [Class::Int { width: 8, signed: true, big_endian: false }, Class::Var];
+        let mut a = ColumnBuilder::new(classes[0], 100);
+        let mut b = ColumnBuilder::new(classes[1], 100);
+        for i in 0..100i64 {
+            a.push(Some(&i.to_le_bytes())).unwrap();
+            b.push(if i % 10 == 0 { None } else { Some(b"text".as_slice()) }).unwrap();
+        }
+        let cols = [a.finish(), b.finish()];
+        let (bytes, metas) = encode_group(&classes, &cols).unwrap();
+        for (m, c) in metas.iter().zip(&cols) {
+            assert_eq!(&decode_column(&bytes, m).unwrap(), c);
+        }
+        let g = GroupMeta { id: 1, seg_offset: 0, seg_len: bytes.len() as u64, rows: 100, created_tx: 42, dropped_tx: None, columns: metas };
+        let mut log = add_record(&g).unwrap();
+        log.extend(drop_record(1, 50));
+        let mut g2 = g.clone();
+        g2.id = 2;
+        log.extend(add_record(&g2).unwrap());
+        let full = log.len();
+        log.extend_from_slice(&[7, 0, 0]); // torn tail
+        let m = Manifest::replay(&log).unwrap();
+        assert_eq!(m.valid_len, full);
+        assert_eq!(m.groups.len(), 2);
+        assert_eq!(m.groups[0].dropped_tx, Some(50));
+        assert_eq!(m.groups[1], g2);
+        assert_eq!(m.next_id(), 3);
+        assert_eq!(m.groups[0].columns[0].stats.int_range, Some((0, 99)));
+    }
+}

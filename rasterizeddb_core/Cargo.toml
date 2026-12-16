@@ -219,7 +219,7 @@ name = "kv_table_bench"
 required-features = ["kv_storage"]
 
 [features]
-default = ["memory_pool_reuse", "replication_compression", "s3_backup", "pg_import", "storage_pools", "kv_storage", "kv_storage_s3", "query_stats", "kv_cache", "persistent_indexes", "mysql_wire", "mssql_wire", "db_branching", "storage_compression", "tde", "sharding", "broker", "broker_kafka", "broker_amqp", "broker_mqtt", "ops_http", "replication_certified", "vector", "logical_replication", "search", "semantic", "js_functions"]
+default = ["memory_pool_reuse", "replication_compression", "s3_backup", "pg_import", "storage_pools", "kv_storage", "kv_storage_s3", "query_stats", "kv_cache", "persistent_indexes", "mysql_wire", "mssql_wire", "db_branching", "storage_compression", "tde", "sharding", "broker", "broker_kafka", "broker_amqp", "broker_mqtt", "ops_http", "replication_certified", "vector", "logical_replication", "search", "semantic", "js_functions", "columnar"]
 enable_long_row = []
 
 # PREVIEW. Scalar functions written in JavaScript (src/core/js): `CREATE
@@ -229,6 +229,12 @@ enable_long_row = []
 # while this is a preview) must be on to create or call one. Without the
 # feature the language is refused as before and the engine is not built.
 js_functions = ["dep:rquickjs"]
+# Columnar analytics tables (src/core/columnar, plan .claude/plans/columnar.md):
+# `CREATE TABLE … USING columnar`, rows kept column by column in compressed,
+# immutable row groups. All encodings are our own code. In the default list
+# and dormant: nothing runs until a columnar table exists. A build without
+# the feature refuses to open one. No crate of its own.
+columnar = []
 
 # Vector search (src/core/vector.rs): pgvector's `vector` type, distance
 # operators and `USING hnsw` / `USING ivfflat` indexes, read by a rewrite of the
