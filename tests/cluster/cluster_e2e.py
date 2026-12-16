@@ -1857,8 +1857,13 @@ def tenant_roles():
     check("  ...nor in the API's audit log", code == 200 and not any(pw in str(body) for pw in (OWNER_PW, APP_PW, APP_PW2)), code)
 
     # Dropped: what it made goes to the owner, its login ends.
+    # A new database's public schema lets no role create in it until granted.
     r = app("CREATE TABLE scratch (id INT PRIMARY KEY)", APP_PW2)
-    check("tenant roles: (the engine lets any role make a table of its own)", r[0] == 0, r)
+    check("tenant roles: a role not granted CREATE makes no table", r[0] != 0 and "permission denied for schema public" in r[1], r)
+    r = owner("GRANT CREATE ON SCHEMA public TO app")
+    check("  ...the owner grants it", r[0] == 0, r)
+    r = app("CREATE TABLE scratch (id INT PRIMARY KEY)", APP_PW2)
+    check("  ...and then it makes its own", r[0] == 0, r)
     code, body = api("DELETE", f"{R}/rolesco_owner")
     check("  ...DELETE refuses the owner", code == 403, (code, body))
     code, body = api("PUT", f"{R}/app", {"grants": grants(("orders", ["SELECT"]))})
