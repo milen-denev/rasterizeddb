@@ -151,6 +151,44 @@ pub fn is_statement(sql: &str) -> bool {
     parts(sql).is_some_and(|p| p.items.iter().any(|i| is_expression(i)))
 }
 
+/// `CREATE UNIQUE INDEX ON t (a, lower(b))` with the name PostgreSQL gives
+/// the index (`t_a_lower_idx`) written in; `None` for one that has a name
+/// and for any other statement. Unnamed, it was answered `CREATE INDEX` and
+/// enforced nothing.
+pub fn named(sql: &str) -> Option<String> {
+    let parts = parts(sql)?;
+    let on_at = crate::core::rql::join::find_keyword(parts.head, "ON", 19)?;
+    let between = parts.head[19..on_at].trim();
+    if !between.is_empty() && !between.eq_ignore_ascii_case("CONCURRENTLY") {
+        return None;
+    }
+    let mut what: Vec<String> = Vec::with_capacity(parts.items.len());
+    for item in &parts.items {
+        let label = match crate::core::rql::unique_key::key_column(item) {
+            Ok(column) => column.to_string(),
+            // After its function, or `expr`.
+            Err(_) => {
+                let text = unwrapped(without_modifiers(item));
+                let word = text.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+                let call = word > 0 && text[word..].starts_with('(') && {
+                    crate::core::rql::unique_key::list_close(&text[word..]) == Some(text.len() - word - 1)
+                };
+                if call { text[..word].to_ascii_lowercase() } else { "expr".to_string() }
+            }
+        };
+        what.push(label);
+    }
+    let name = crate::core::rql::unique_key::name_with_label(&format!("{}_{}", parts.table, what.join("_")), "_idx");
+    Some(format!(
+        "{} \"{}\" {}{}{}",
+        parts.head[..on_at].trim_end(),
+        name.replace('"', "\"\""),
+        &parts.head[on_at..],
+        parts.items.join(","),
+        parts.tail
+    ))
+}
+
 /// The hidden column `expression` is kept in: [`PREFIX`] and a hash of the
 /// expression as written, letters outside quotes folded and blanks dropped,
 /// so `lower(name)` and `LOWER( name )` are one column. FNV-1a, which must

@@ -47,6 +47,7 @@ mod routine_statements;
 mod trigger_exec;
 mod merge_exec;
 mod declared_partition_statements;
+mod partition_aggregates;
 #[cfg(feature = "logical_replication")]
 mod logical_replication;
 mod copy;
@@ -62,6 +63,10 @@ mod ssi_hint;
 #[cfg(test)]
 mod prepared_partition_tests;
 mod statement_intern;
+mod large_values;
+mod learned_write;
+/// How many prepared writes ran from a learned template (tests read it).
+pub use learned_write::RUNS as LEARNED_WRITE_RUNS;
 #[cfg(test)]
 mod owner_tests;
 #[cfg(test)]
@@ -3528,6 +3533,12 @@ struct SessionState {
     /// after its lock (`prepared::STALE_PLAN`): the statement ran from its
     /// text instead, and the parse is learned again.
     stale_plan: bool,
+    /// A learned write's text for the statement about to run, taken at the
+    /// top of the statement path (`learned_write`, `run_learned_write`).
+    learned_write: Option<(String, learned_write::Kind, String)>,
+    /// Set while a prepared write is watched: what the statement path hands
+    /// the executor (`learned_write::Capture`).
+    write_capture: Option<learned_write::Capture>,
     /// What the StartupMessage set (`statement_timeout`, `lock_timeout`,
     /// `rdb.shape_change`): the values `RESET ALL` returns them to, as in
     /// PostgreSQL, where a connection option is the session's default.
@@ -3951,6 +3962,8 @@ impl SessionState {
             backend_pid: 0,
             shape_change: ShapeChangeMode::default(),
             stale_plan: false,
+            learned_write: None,
+            write_capture: None,
             startup_settings: (None, None, None, None),
             native_capture: false,
             native_result: None,
@@ -4212,6 +4225,9 @@ struct StatementInfo {
     /// The cached parse of a prepared `SELECT`, once two executions have
     /// shown the text path makes it. See [`PreparedSelect`].
     prepared: PreparedSelect,
+    /// The text the statement path hands the executor for a prepared keyed
+    /// write, once two executions have shown it (`learned_write`).
+    write: learned_write::Learned,
     /// `value_free_shape` of `sql`, read once at Parse rather than on every
     /// describe.
     value_free: Option<ValueFreeShape>,
@@ -4491,6 +4507,7 @@ where
             sql: statement_intern::sql(&query),
             param_oids,
             value_free: value_free_shape(&query),
+            write: learned_write::Learned::default(),
             describe_cache,
             inferred_oids: None,
             text_slots,
@@ -5530,6 +5547,10 @@ async fn describe_for_wire(
             return Box::pin(describe_for_wire(database, &read)).await;
         }
     }
+    // `ctid IN (SELECT ctid …)` (`rql::row_address`), as the statement will run.
+    if let Some(keyed) = crate::core::rql::row_address::rewrite(database, query) {
+        return Box::pin(describe_for_wire(database, &keyed)).await;
+    }
     if let Some(stand_in) = dml_ctes_as_reads(query) {
         if let Some(described) = Box::pin(describe_for_wire(database, &stand_in)).await?
             && described.1
@@ -5694,7 +5715,17 @@ where
 
     // The engine only parses whole statements, so the bound values are folded
     // back into the SQL text as properly quoted literals.
-    let query = match inline_params(query, &params) {
+    // A large value a plain write only stores stays out of the text
+    // (`large_values`), until this returns.
+    let large = match large_values::any(&params) {
+        true => Box::pin(large_values::set_aside(database, state, query, &params)).await,
+        false => None,
+    };
+    let (inlined, _held, params) = match large {
+        Some((text, held, stand_ins)) => (Ok(text), held, stand_ins),
+        None => (inline_params(query, &params), Vec::new(), params),
+    };
+    let query = match inlined {
         Ok(q) => q,
         Err(e) => {
             state.error_in_batch = true;
@@ -6466,6 +6497,9 @@ pub(crate) async fn describe_query(
     if let Some(text) = crate::core::sql_scan::quantified_array_operators(&catalog) {
         catalog = text;
     }
+    if let Some(text) = crate::core::rql::more_syntax::rewrite(&catalog) {
+        catalog = text;
+    }
     if let std::borrow::Cow::Owned(text) = crate::core::sql_scan::within_group(&catalog) {
         catalog = text;
     }
@@ -6604,6 +6638,19 @@ pub(crate) async fn describe_query(
     // `oid IN (SELECT pg_class.oid FROM pg_class JOIN pg_namespace …)` logged
     // "Cannot plan join: relation 'pg_class' does not exist" (38 per Keycloak
     // install) and fell through to that arm anyway.
+    // A computed `FROM` item's own first, each with its type: the pass below
+    // writes a bare literal, and `unnest(ARRAY[(SELECT id …)])` over a uuid
+    // was described as text.
+    let item_values = if crate::core::rql::subquery::find_scalar_subquery(stmt).is_some()
+        && crate::core::rql::catalog_views::view_of_statement(stmt).is_none()
+    {
+        let form = crate::core::rql::table_functions::select_list_form(stmt);
+        let text = form.as_deref().unwrap_or(stmt);
+        Box::pin(crate::core::rql::executor::items_with_values(text, database, crate::core::mvcc::transaction::FROZEN_TX)).await
+    } else {
+        None
+    };
+    let stmt = item_values.as_deref().unwrap_or(stmt);
     let substituted;
     let stmt = if stmt.as_bytes().get(..6).is_some_and(|w| w.eq_ignore_ascii_case(b"SELECT"))
         && crate::core::rql::catalog_views::view_of_statement(stmt).is_none()
@@ -9803,6 +9850,81 @@ where
         other => other,
     };
 
+    // A prepared keyed write (`learned_write`): the text path makes a
+    // statement of it for the executor, the same but for the values on
+    // every execution. Asked here what the text path asks that no schema
+    // change announces: the role's privileges, row-level security, the
+    // table's triggers, a read-only transaction.
+    if matches!(step, WatchStep::Text)
+        && !(names_a_temporary || names_a_catalogue || names_encrypted)
+        && learned_write::enabled()
+        && !state.view_internal
+        && let Watched::Named(name) = &key
+        && let Some(values) = literals.as_ref()
+    {
+        enum Write {
+            Run(learned_write::Kind, String),
+            Watch,
+            Text,
+        }
+        let write = match state.statements.get_mut(*name) {
+            Some(info) => {
+                let sql = info.sql.clone();
+                match info.write.step(&sql, generation, values) {
+                    learned_write::Step::Run(template) => Write::Run(template.kind(), template.render(values)),
+                    learned_write::Step::Watch => Write::Watch,
+                    learned_write::Step::Text => Write::Text,
+                }
+            }
+            None => Write::Text,
+        };
+        let read_only = state.transaction.as_ref().map(|t| t.read_only).unwrap_or(state.default_read_only);
+        let plain = !matches!(write, Write::Text)
+            && !read_only
+            && !crate::core::write_floor::is_low()
+            && state.transaction.as_ref().is_none_or(|t| database.block_drops_pending(t.id).is_empty())
+            && privilege_statements::check(database, state, query).await.is_none()
+            && (state.principal.may_administer()
+                || matches!(
+                    crate::core::rql::policies::context(
+                        database,
+                        query,
+                        &crate::core::rql::policies::Actor { role: &state.principal.name, superuser: false },
+                        state.current_tx(),
+                    )
+                    .await,
+                    Ok(None)
+                ))
+            && trigger_exec::triggered_write(database, state, query).await.is_none();
+        match write {
+            Write::Run(kind, text) if plain => {
+                state.learned_write = Some((query.to_string(), kind, text));
+                let result =
+                    execute_recorded(database, state, stream, query, result_formats, omit_description, None).await;
+                // Not reached (a guard above the statement path answered):
+                // it must not be there for the next statement.
+                state.learned_write = None;
+                return result;
+            }
+            Write::Watch if plain => {
+                state.write_capture = Some(learned_write::Capture::watching(query));
+                let result =
+                    execute_recorded(database, state, stream, query, result_formats, omit_description, None).await;
+                let capture = match state.write_capture.take() {
+                    Some(learned_write::Capture::Took(kind, text)) if result.is_ok() && !state.statement_failed => {
+                        Some((kind, text))
+                    }
+                    _ => None,
+                };
+                if let Some(info) = state.statements.get_mut(*name) {
+                    info.write.taught(generation, values, capture);
+                }
+                return result;
+            }
+            _ => {}
+        }
+    }
+
     match step {
         WatchStep::Run(mut run) => {
             run.express = express_for(state, database, &key, generation, literals);
@@ -10596,6 +10718,50 @@ where
     result
 }
 
+/// A prepared keyed write from its learned text (`learned_write`): what
+/// the statement path does from the hand-off to the executor on, with the
+/// text it would have arrived there with.
+#[allow(clippy::too_many_arguments)]
+async fn run_learned_write<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+    kind: learned_write::Kind,
+    text: String,
+    result_formats: &[i16],
+    omit_description: bool,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    // A statement ran in the block (`SessionTransaction::queried`).
+    if let Some(t) = state.transaction.as_mut() {
+        t.queried = true;
+    }
+    if state.transaction.as_ref().is_some_and(|t| t.failed) {
+        send_error_response(
+            stream,
+            "25P02",
+            "current transaction is aborted, commands ignored until end of transaction block",
+        )
+        .await?;
+        return Ok(());
+    }
+    let (purpose, purpose_kind) = match kind {
+        learned_write::Kind::Update => (QueryPurpose::UpdateRow(text), PurposeKind::UpdateRow),
+        learned_write::Kind::Delete => (QueryPurpose::DeleteRow(text), PurposeKind::DeleteRow),
+    };
+    let resp = match state.current_tx() {
+        Some(tx) => crate::core::rql::executor::execute_in_txn(purpose, database.clone(), tx).await,
+        None => {
+            crate::core::rql::executor::execute_with_sync(purpose, database.clone(), state.synchronous_commit()).await
+        }
+    };
+    learned_write::RUNS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    send_engine_response(state, stream, stmt, resp, purpose_kind, None, None, result_formats, omit_description).await
+}
+
 async fn execute_recorded_inner<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -10845,6 +11011,11 @@ pub(crate) fn rewrite_statement_text<'a>(
     // `x <<= ANY('{…}'::inet[])` and `'{…}'::text[]::inet[]`
     // (`sql_scan::quantified_array_operators`).
     if let Some(text) = crate::core::sql_scan::quantified_array_operators(&stmt) {
+        stmt = Cow::Owned(text);
+    }
+    // `x IS JSON`, `corr(y, x)`, `ARRAY[[1, 2]]` and the rest of
+    // `more_syntax`, before the ordered calls it may write.
+    if let Some(text) = crate::core::rql::more_syntax::rewrite(&stmt) {
         stmt = Cow::Owned(text);
     }
     // `percentile_cont(f) WITHIN GROUP (ORDER BY x)` as the ordered call
@@ -11183,6 +11354,18 @@ where
             return fail_statement(state, stream, &code, message).await;
         }
     }
+    // A prepared keyed write whose text for the executor is learned
+    // (`learned_write`): handed over from here, past everything below.
+    // Only for the statement it was learned for: one the engine runs on
+    // the way (a catalogue's upkeep) comes through here as well.
+    if state.learned_write.as_ref().is_some_and(|(watched, _, _)| watched == stmt)
+        && let Some((_, kind, text)) = state.learned_write.take()
+    {
+        return run_learned_write(database, state, stream, stmt, kind, text, result_formats, omit_description).await;
+    }
+    if let Some(capture) = state.write_capture.as_mut() {
+        capture.entered(stmt);
+    }
     // sqlx's query for where a result's columns come from, answered from the
     // tables with the record array it reads (`column_origins`), as written:
     // the passes below make its `VALUES` list a derived table.
@@ -11359,6 +11542,9 @@ where
     // (a lateral's outer rows) read the column as the array it is.
     let vector_text = crate::core::sql_scan::vector_outputs(stmt);
     let stmt = vector_text.as_deref().unwrap_or(stmt);
+    // `ctid IN (SELECT ctid …)`: the same rows, by key (`rql::row_address`).
+    let keyed = crate::core::rql::row_address::rewrite(database, stmt);
+    let stmt = keyed.as_deref().unwrap_or(stmt);
     // `xmin` (`rql::row_version`): the tables read get their hidden version
     // column, `xmin` reads it, and each UPDATE of such a table moves it.
     if let Err(e) = crate::core::rql::row_version::ensure(database, stmt).await {
@@ -11800,6 +11986,12 @@ where
         match Box::pin(declared_partition_statements::rewrite(database, state, stmt)).await? {
             Ok(Rewrite::Unchanged) => stmt,
             Ok(Rewrite::Text(text)) => {
+                // The partition is named by this execution's key: the next
+                // one's may be in another, where a template learned from
+                // this text wrote nothing and said `UPDATE 0`.
+                if let Some(capture) = state.write_capture.as_mut() {
+                    *capture = learned_write::Capture::Spoiled;
+                }
                 partition_text = text;
                 partition_text.as_str()
             }
@@ -11945,6 +12137,8 @@ where
     // expression gets its hidden generated column first, added by this
     // session so that a block which rolls back takes it too, and the index
     // is then the ordinary key over those columns.
+    let named_index = crate::core::rql::expression_key::named(stmt);
+    let stmt = named_index.as_deref().unwrap_or(stmt);
     let expression_keyed;
     let stmt = match crate::core::rql::expression_key::plan(database, stmt) {
         Ok(None) => stmt,
@@ -12925,6 +13119,16 @@ where
         fail_statement(state, stream, "XX000", "internal error: the statement could not be re-read for execution").await?;
         return Ok(());
     };
+
+    // A watched prepared write: what is handed over is what a later
+    // execution hands over with its own values (`learned_write`).
+    if let Some(capture) = state.write_capture.as_mut() {
+        capture.hand_off(match &purpose_exec {
+            QueryPurpose::UpdateRow(text) => Some((learned_write::Kind::Update, text.as_str())),
+            QueryPurpose::DeleteRow(text) => Some((learned_write::Kind::Delete, text.as_str())),
+            _ => None,
+        });
+    }
 
     // Inside a block the statement joins the session's transaction, so it sees
     // the block's own earlier writes and its effects stay invisible to everyone
@@ -14644,6 +14848,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         "22003"
     } else if has("division by zero") {
         "22012"
+    } else if has("duplicate json object key value") {
+        "22030"
+    } else if has("must return single scalar item") {
+        "2203F"
     } else if has("invalid regular expression") {
         "2201B"
     } else if has("statement too complex") {

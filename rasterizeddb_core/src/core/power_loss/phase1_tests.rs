@@ -155,6 +155,25 @@ pub(super) fn close(dirs: &Dirs, db: Arc<Database>) {
     crate::core::wal::remove_for(&path_str(&dirs.disk()));
 }
 
+/// [`close`] for an image, once nothing holds its table any more.
+fn close_image(dirs: &Dirs, db: Arc<Database>) {
+    close(dirs, db);
+    // The next image is written over these paths: an open that found this
+    // instance's gate still live would judge the new files by the old word.
+    let file = format!("{TABLE}.db");
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    for dir in [dirs.root(), dirs.disk()] {
+        while crate::core::index_store::file_gate::live_gate_for(&dir, &file).is_some() {
+            assert!(
+                std::time::Instant::now() < until,
+                "the closed table in {} is still held after 60 s",
+                dir.display()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+}
+
 /// Opens the subject for the first time: the location added and the table
 /// pinned to it before it exists.
 async fn create(dirs: &Dirs) -> Arc<Database> {
@@ -1322,7 +1341,7 @@ async fn run(place: Place, indexed: bool, run_seed: u64) -> Tally {
                     tally.index_loads += seen.indexes_loaded as usize;
                     tally.deltas += seen.extended as usize;
                     tally.narrowed += seen.narrowed;
-                    close(&img, db);
+                    close_image(&img, db);
                 }
                 Err(e) => {
                     problems.push(format!("{label}: the image would not open: {e}"));
@@ -1572,7 +1591,7 @@ async fn bug_c_holds_on_a_second_location_under_synchronous_commit_off() {
                     Ok(db) => {
                         let seen = check(&db, &label, &point.states, &point.preds, point.expect, &mut problems).await;
                         loads += seen.loaded as usize;
-                        close(&img, db);
+                        close_image(&img, db);
                     }
                     Err(e) => {
                         problems.push(format!("{label}: the image would not open: {e}"));
@@ -1647,6 +1666,9 @@ fn assert_no_problems(run: &Run, what: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn apply_held_fails_then_shutdown() {
     let tmp = tempfile::tempdir().unwrap();
+    // The held path is the one under test: a stamp written ahead of its
+    // log record (`write_data_txn_ahead`) has no apply at commit to fail.
+    crate::core::storage_providers::file_sync::held_stamps::hold_under(tmp.path());
     let dirs = Dirs { base: tmp.path().join("subject"), place: Place::Second, indexed: false };
     std::fs::create_dir_all(dirs.root()).unwrap();
     let mut run = loaded_run(&dirs, 0xA11).await;
@@ -1915,7 +1937,7 @@ async fn sync_off_outcomes_survive_as_a_prefix_across_locations() {
             if b && !a {
                 non_prefix.push(format!("{ordering}: seed {seed} kept the second statement and lost the first"));
             }
-            close(&img, db);
+            close_image(&img, db);
         }
         let _ = std::fs::remove_dir_all(&img.base);
     }

@@ -168,6 +168,22 @@ fn read_plain(kind: Kind, inner: &str) -> Option<Scalar> {
     }
 }
 
+/// The instant a condition compares a `timestamp` or `timestamptz` key with,
+/// for a literal read as `literal`'s type (its cast's, or the key's own).
+/// Every session's time zone is UTC (`SHOW timezone`; a `SET` changes
+/// nothing), so a literal with no zone is that instant in UTC, as the engine
+/// reads it. `None` where the text's zone or time of day would be dropped by
+/// the type: the engine's to read.
+fn compared_instant(literal: Kind, inner: &str) -> Option<Scalar> {
+    match literal {
+        Kind::TimestampTz => {}
+        Kind::Timestamp if !names_a_zone(inner) => {}
+        Kind::Date if inner.trim().len() <= 10 => {}
+        _ => return None,
+    }
+    Scalar::parse(literal, inner)
+}
+
 /// `expressions`, each cast to the type beside it, as the engine prints them.
 async fn evaluate(
     database: &Arc<Database>,
@@ -1154,9 +1170,56 @@ fn constraints(loaded: &Loaded, conjuncts: &[lock_set::KeyConjunct]) -> Vec<KeyC
             }
             let text = if c.negative { format!("-{}", c.literal) } else { c.literal.clone() };
             let inner = dp::plain_literal(&text)??;
-            read_plain(kind, &inner).map(|v| (at, c.op, v))
+            let value = match &c.wrapper {
+                lock_set::Wrapper::None if matches!(kind, Kind::TimestampTz | Kind::Timestamp) => compared_instant(kind, &inner),
+                lock_set::Wrapper::None => read_plain(kind, &inner),
+                // An instant whatever the session: seconds since the epoch.
+                // Only against a `timestamptz` key, which compares instants
+                // (a `timestamp` key would compare the session's local time).
+                lock_set::Wrapper::ToTimestamp if kind == Kind::TimestampTz => epoch_seconds(&inner).map(Scalar::Instant),
+                lock_set::Wrapper::ToTimestamp => None,
+                // A literal cast to the key's own type is the literal, read
+                // as the key reads it.
+                lock_set::Wrapper::Cast(to) if matches!(kind, Kind::TimestampTz | Kind::Timestamp) => match to.as_str() {
+                    "timestamptz" => compared_instant(Kind::TimestampTz, &inner),
+                    "timestamp" => compared_instant(Kind::Timestamp, &inner),
+                    "date" => compared_instant(Kind::Date, &inner),
+                    _ => None,
+                },
+                lock_set::Wrapper::Cast(to) => {
+                    let same = match kind {
+                        Kind::TimestampTz | Kind::Timestamp => false,
+                        Kind::Date => to == "date",
+                        Kind::Int => matches!(to.as_str(), "int" | "int2" | "int4" | "int8" | "integer" | "bigint" | "smallint"),
+                        Kind::Text => to == "text",
+                        Kind::Uuid => to == "uuid",
+                    };
+                    if same { read_plain(kind, &inner) } else { None }
+                }
+            };
+            value.map(|v| (at, c.op, v))
         })
         .collect()
+}
+
+/// `to_timestamp`'s argument as microseconds since the epoch: a whole or
+/// decimal number of seconds, as written. `None` for anything else, and for
+/// a fraction finer than a microsecond (the engine rounds it; not read here).
+fn epoch_seconds(number: &str) -> Option<i64> {
+    let t = number.trim();
+    let (negative, t) = match t.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, t),
+    };
+    let (whole, fraction) = t.split_once('.').unwrap_or((t, ""));
+    if whole.is_empty() || whole.len() > 12 || fraction.len() > 6 || !whole.bytes().chain(fraction.bytes()).all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut micros = whole.parse::<i64>().ok()?.checked_mul(1_000_000)?;
+    if !fraction.is_empty() {
+        micros += format!("{fraction:0<6}").parse::<i64>().ok()?;
+    }
+    Some(if negative { -micros } else { micros })
 }
 
 /// Whether `stmt` names `name` as a qualifier (`name.column`) outside the
@@ -1230,8 +1293,15 @@ fn assigned_columns(stmt: &str) -> Vec<String> {
 /// The partitions' rows as one relation: `partitions` read one after the
 /// other, each filtered by `condition` when the statement's own `WHERE`
 /// can be applied to each (it is applied again outside).
-fn union_of(loaded: &Loaded, partitions: &[&Partition], alias: &str, condition: Option<&str>) -> String {
-    let columns = loaded.fields.iter().map(|f| quote_ident(&f.name)).collect::<Vec<_>>().join(", ");
+/// `named` are the columns the statement reads, every one when not known.
+fn union_of(loaded: &Loaded, partitions: &[&Partition], alias: &str, condition: Option<&str>, named: Option<&[&str]>) -> String {
+    let columns = loaded
+        .fields
+        .iter()
+        .filter(|f| named.is_none_or(|n| n.contains(&f.name.as_str())))
+        .map(|f| quote_ident(&f.name))
+        .collect::<Vec<_>>()
+        .join(", ");
     let branches: Vec<String> = partitions
         .iter()
         .map(|p| match condition {
@@ -1295,6 +1365,11 @@ async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: 
         "DELETE" => Some("DELETE"),
         _ => None,
     };
+    // `SHOW COLUMNS FROM parent` asks about the parent itself: its name stays
+    // a name. Written out as its partitions it was "takes one table name".
+    if first == "SHOW" {
+        return Ok(Ok(Rewrite::Unchanged));
+    }
     let reads_only = matches!(first.as_str(), "SELECT" | "VALUES" | "TABLE");
     let written: Vec<&lock_set::RelationRef> =
         refs.iter().filter(|r| !reads_only && r.mode != TableMode::AccessShare && of(&r.name).is_some()).collect();
@@ -1310,6 +1385,24 @@ async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: 
         }
     };
     let single = lock_set::single_relation(stmt);
+    // An `INSERT … SELECT`'s query, when it reads one relation: narrowed by
+    // its own condition as a statement of its own is. Read through every
+    // partition, a rollup of one hour copied the whole table to find it.
+    let source: Option<(std::ops::Range<usize>, lock_set::SingleRelation)> = (verb == Some("INSERT"))
+        .then(|| insert_query(stmt))
+        .flatten()
+        .and_then(|range| Some((range.clone(), lock_set::single_relation(stmt.get(range)?)?)));
+    // And each derived table's or `WITH` query's own, the same way: the
+    // statement `ORDER BY` an aggregate it does not select is written as, or
+    // a `count(*)` over a grouped read.
+    let derived: Vec<(std::ops::Range<usize>, lock_set::SingleRelation)> = if single.is_some() {
+        Vec::new()
+    } else {
+        derived_queries(stmt)
+            .into_iter()
+            .filter_map(|range| Some((range.clone(), lock_set::single_relation(stmt.get(range)?)?)))
+            .collect()
+    };
     // Every read of a parent, as its partitions.
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     for r in &refs {
@@ -1317,11 +1410,27 @@ async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: 
             continue;
         }
         let Some(loaded) = of(&r.name) else { continue };
-        let narrowed = single.as_ref().filter(|s| reads_only && refs.len() == 1 && s.name.eq_ignore_ascii_case(&r.name));
-        let reachable = match narrowed {
+        // The query the read is alone in, and where it is in the statement.
+        let whole = single.as_ref().filter(|s| reads_only && refs.len() == 1 && s.name.eq_ignore_ascii_case(&r.name));
+        let alone = match whole {
+            Some(s) => Some((0..stmt.len(), s)),
+            None => source
+                .iter()
+                .chain(derived.iter())
+                .find(|(range, s)| {
+                    s.name.eq_ignore_ascii_case(&r.name)
+                        && range.contains(&r.span.start)
+                        && refs.iter().filter(|other| range.contains(&other.span.start)).count() == 1
+                })
+                .map(|(range, s)| (range.clone(), s)),
+        };
+        let narrowed = alone.as_ref().map(|(_, s)| *s);
+        let query = alone.as_ref().map_or(stmt, |(range, _)| &stmt[range.clone()]);
+        let mut reachable = match narrowed {
             Some(s) => loaded.parent.reachable(&constraints(loaded, &s.conjuncts)),
             None => loaded.parent.partitions.iter().collect(),
         };
+        let ordered_by = in_key_order(loaded, &mut reachable);
         let own_alias = quote_ident(&r.name);
         let text = match reachable.as_slice() {
             // Nothing to read: the parent itself, which holds no row.
@@ -1334,13 +1443,40 @@ async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: 
                 }
             }
             many => {
+                // Aggregates of the parent alone: each partition's own,
+                // combined (`partition_aggregates`).
+                if let Some(s) = narrowed
+                    && let Some(text) = super::partition_aggregates::per_partition(
+                        query,
+                        &super::partition_aggregates::Source {
+                            fields: &loaded.fields,
+                            parent: &loaded.parent.name,
+                            partitions: many.iter().map(|p| quote_ident(&p.name)).collect(),
+                            alias: s.alias.clone().unwrap_or_else(|| own_alias.clone()),
+                            written_alias: s.alias.as_deref(),
+                            condition: s.condition.clone(),
+                            ordered_by,
+                        },
+                    )
+                {
+                    match &alone {
+                        Some((range, _)) if range.len() < stmt.len() => {
+                            edits.push((range.clone(), text));
+                            continue;
+                        }
+                        _ => return Ok(Ok(Rewrite::Text(text))),
+                    }
+                }
                 let pushed = narrowed.and_then(|s| {
-                    let condition = stmt.get(s.condition.clone()?)?.trim();
+                    let condition = query.get(s.condition.clone()?)?.trim();
                     (!condition.is_empty()).then(|| (s.alias.clone().unwrap_or_else(|| own_alias.clone()), condition))
                 });
+                let named = narrowed.and_then(|s| {
+                    super::partition_aggregates::named_columns(query, &loaded.fields, &s.name, &s.name_span, s.alias.as_deref())
+                });
                 let union = match &pushed {
-                    Some((alias, condition)) => union_of(loaded, many, alias, Some(*condition)),
-                    None => union_of(loaded, many, &own_alias, None),
+                    Some((alias, condition)) => union_of(loaded, many, alias, Some(*condition), named.as_deref()),
+                    None => union_of(loaded, many, &own_alias, None, named.as_deref()),
                 };
                 if r.aliased { union } else { format!("{union} AS {own_alias}") }
             }
@@ -1424,6 +1560,94 @@ async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: 
             Rewrite::Many { statements, verb, counted }
         }
     }))
+}
+
+/// Puts range partitions of one key column in that key's order, and names
+/// it: every key in one is then below every key in the next. `None`, and
+/// nothing moved, for any other (a `DEFAULT` holds keys from anywhere).
+fn in_key_order<'a>(loaded: &'a Loaded, partitions: &mut [&Partition]) -> Option<&'a str> {
+    let ([key], [kind]) = (loaded.parent.keys.as_slice(), loaded.kinds.as_slice()) else { return None };
+    if !kind.ordered() || !partitions.iter().all(|p| matches!(p.bound, Bound::Range { .. })) {
+        return None;
+    }
+    partitions.sort_by(|a, b| match (&a.bound, &b.bound) {
+        (Bound::Range { from: x, .. }, Bound::Range { from: y, .. }) => dp::edge_vs_edge(x, y),
+        _ => std::cmp::Ordering::Equal,
+    });
+    Some(key)
+}
+
+/// The bytes of the query an `INSERT … SELECT` reads its rows from: from its
+/// `SELECT` to `ON CONFLICT`, `RETURNING` or the end. `None` for any other
+/// `INSERT` (`VALUES`, a `WITH` query, a parenthesised one).
+fn insert_query(stmt: &str) -> Option<std::ops::Range<usize>> {
+    let (toks, spans) = lock_set::tokens_spanned(stmt);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    if !kw(0, "INSERT") {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut select = None;
+    let mut end = stmt.len();
+    for i in 0..toks.len() {
+        match toks[i] {
+            Tok::Punct('(') => depth += 1,
+            Tok::Punct(')') => depth = depth.saturating_sub(1),
+            Tok::Punct(';') if depth == 0 => {
+                end = spans[i].start;
+                break;
+            }
+            _ if depth != 0 => {}
+            _ if select.is_none() => {
+                if kw(i, "WITH") || kw(i, "VALUES") || kw(i, "DEFAULT") {
+                    return None;
+                }
+                if kw(i, "SELECT") {
+                    select = Some(spans[i].start);
+                }
+            }
+            _ if kw(i, "RETURNING") || (kw(i, "ON") && kw(i + 1, "CONFLICT")) => {
+                end = spans[i].start;
+                break;
+            }
+            _ => {}
+        }
+    }
+    Some(select?..end)
+}
+
+/// The bytes inside the parentheses of each derived table (`FROM (SELECT …)`,
+/// `JOIN (SELECT …)`) and `WITH` query (`name AS (SELECT …)`) of `stmt` that
+/// is in nothing but others of them. Such a query names no column from
+/// outside itself, so it can be written anew alone. One under `LATERAL`, in a
+/// call (`extract(epoch FROM (SELECT …))`) or in an expression can.
+fn derived_queries(stmt: &str) -> Vec<std::ops::Range<usize>> {
+    let (toks, spans) = lock_set::tokens_spanned(stmt);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    let mut out = Vec::new();
+    // Whether each open parenthesis, and all around it, is one of these; and
+    // where the query inside starts.
+    let mut open: Vec<(bool, usize)> = Vec::new();
+    for i in 0..toks.len() {
+        match toks[i] {
+            Tok::Punct('(') => {
+                let introduced = i > 0
+                    && (kw(i - 1, "JOIN")
+                        || (kw(i - 1, "FROM") && !(i > 1 && kw(i - 2, "DISTINCT")))
+                        || kw(i - 1, "AS")
+                        || kw(i - 1, "MATERIALIZED"));
+                let within = open.last().is_none_or(|(ours, _)| *ours);
+                open.push((introduced && within && kw(i + 1, "SELECT"), spans[i].end));
+            }
+            Tok::Punct(')') => {
+                if let Some((true, start)) = open.pop() {
+                    out.push(start..spans[i].start);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// An `INSERT`'s parts, by where they are in its text.
@@ -1578,7 +1802,7 @@ async fn route_insert(
                 rows.push(
                     row.iter()
                         .zip(&named)
-                        .map(|(value, column)| literal(value, field(&loaded.fields, column).and_then(cast_of)))
+                        .map(|(value, column)| routed_literal(value, field(&loaded.fields, column).and_then(cast_of)))
                         .collect(),
                 );
             }
@@ -1733,6 +1957,25 @@ async fn route_insert(
     }))
 }
 
+/// A query's value as it is written into its column in a routed `VALUES`
+/// row. A text, a whole number and a boolean are written bare: the column
+/// they go into gives them the type a cast would, and a row of bare values
+/// is read far faster than a row of casts. Every other type keeps its cast.
+fn routed_literal(value: &Option<String>, cast: Option<&str>) -> String {
+    match (value, cast) {
+        (None, _) => "NULL".to_string(),
+        (Some(v), Some("text")) => format!("'{}'", v.replace('\'', "''")),
+        (Some(v), Some("smallint" | "integer" | "bigint")) if whole_number(v) => v.clone(),
+        _ => literal(value, cast),
+    }
+}
+
+/// `-?[0-9]{1,18}`: a number every integer column reads as itself.
+fn whole_number(v: &str) -> bool {
+    let digits = v.strip_prefix('-').unwrap_or(v);
+    !digits.is_empty() && digits.len() <= 18 && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Runs the statements of a [`Rewrite::Many`] in one block and answers as
 /// the one statement they stand for: one description, every row, one count.
 pub(super) async fn run_many<S>(
@@ -1807,4 +2050,29 @@ where
     }
     let tag = if verb == "INSERT" { format!("INSERT 0 {total}") } else { format!("{verb} {total}") };
     finish(database, state, stream, own_block, result.map(|()| tag), &out).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_query_that_reads_nothing_outside_itself_is_found() {
+        let found = |sql: &str| derived_queries(sql).into_iter().map(|r| sql[r].to_string()).collect::<Vec<_>>();
+        assert_eq!(found("SELECT count(*) FROM (SELECT a FROM t GROUP BY a) q"), ["SELECT a FROM t GROUP BY a"]);
+        assert_eq!(found("SELECT * FROM u JOIN (SELECT a FROM t) q ON q.a = u.a"), ["SELECT a FROM t"]);
+        assert_eq!(found("WITH w AS MATERIALIZED (SELECT a FROM t), x(b) AS (SELECT 1) SELECT * FROM w"), ["SELECT a FROM t", "SELECT 1"]);
+        assert_eq!(found("SELECT * FROM (SELECT * FROM (SELECT a FROM t) i) o"), ["SELECT a FROM t", "SELECT * FROM (SELECT a FROM t) i"]);
+        for correlated in [
+            "SELECT (SELECT max(a) FROM t WHERE t.b = u.b) FROM u",
+            "SELECT (SELECT n FROM (SELECT count(*) AS n FROM t WHERE t.b = u.b) q) FROM u",
+            "SELECT * FROM u, LATERAL (SELECT a FROM t WHERE t.b = u.b) q",
+            "SELECT * FROM u JOIN LATERAL (SELECT a FROM t WHERE t.b = u.b) q ON true",
+            "SELECT extract(epoch FROM (SELECT max(ts) FROM t WHERE t.b = u.b)) FROM u",
+            "SELECT * FROM u WHERE u.a IS DISTINCT FROM (SELECT max(a) FROM t WHERE t.b = u.b)",
+            "SELECT * FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.b = u.b)",
+        ] {
+            assert!(found(correlated).is_empty(), "{correlated}");
+        }
+    }
 }

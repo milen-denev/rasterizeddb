@@ -1,0 +1,67 @@
+//! Large bound `bytea` values kept out of the statement's text. Alone in its
+//! file: what was kept out is counted for the whole process.
+
+use rasterizeddb_compat::TestServer;
+use tokio_postgres::{Client, NoTls};
+
+async fn connect(url: &str) -> Client {
+    let (c, conn) = tokio_postgres::connect(url, NoTls).await.expect("connect");
+    tokio::spawn(conn);
+    c
+}
+
+const UPSERT: &str = "INSERT INTO t (k, v) VALUES ($1, $2) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v";
+const GET: &str = "SELECT v FROM t WHERE k = $1";
+
+fn key(n: u32) -> Vec<u8> {
+    n.to_be_bytes().to_vec()
+}
+
+/// A large value stays out of the statement's text where nothing else reads
+/// it (`core::set_aside`), and is read as ever where something does.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_large_value_is_stored_whole_whoever_reads_it() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let taken = || rasterizeddb_core::core::set_aside::USED.load(Relaxed);
+    let server = TestServer::start().await.expect("server");
+    let mut c = connect(&server.url()).await;
+    c.batch_execute("CREATE TABLE t (k BYTEA PRIMARY KEY, v BYTEA NOT NULL)").await.expect("table");
+    c.batch_execute(
+        "CREATE TABLE checked (k INT PRIMARY KEY, v BYTEA CHECK (length(v) > 100)); \
+         CREATE TABLE seen (n INT); CREATE TABLE fired (k INT PRIMARY KEY, v BYTEA); \
+         CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO seen VALUES (length(NEW.v)); RETURN NEW; END $$; \
+         CREATE TRIGGER noted AFTER INSERT ON fired FOR EACH ROW EXECUTE FUNCTION note()",
+    )
+    .await
+    .expect("tables");
+    let of = |byte: u8| vec![byte; 300_000];
+
+    let before = taken();
+    assert_eq!(c.execute(UPSERT, &[&key(1), &of(1)]).await.expect("insert"), 1);
+    assert_eq!(c.query_one(GET, &[&key(1)]).await.expect("read").get::<_, Vec<u8>>(0), of(1));
+    assert_eq!(c.execute(UPSERT, &[&key(1), &of(2)]).await.expect("replace"), 1);
+    assert_eq!(c.query_one(GET, &[&key(1)]).await.expect("read").get::<_, Vec<u8>>(0), of(2));
+    for byte in 3..7 {
+        assert_eq!(c.execute("UPDATE t SET v = $1 WHERE k = $2", &[&of(byte), &key(1)]).await.expect("update"), 1);
+        assert_eq!(c.query_one(GET, &[&key(1)]).await.expect("read").get::<_, Vec<u8>>(0), of(byte));
+    }
+    // Undone with its transaction, and one refused leaves nothing.
+    let tx = c.transaction().await.expect("begin");
+    tx.execute(UPSERT, &[&key(1), &of(9)]).await.expect("insert");
+    assert_eq!(tx.query_one(GET, &[&key(1)]).await.expect("read").get::<_, Vec<u8>>(0), of(9));
+    tx.rollback().await.expect("rollback");
+    assert_eq!(c.query_one(GET, &[&key(1)]).await.expect("read").get::<_, Vec<u8>>(0), of(6));
+    let twice = c.execute("INSERT INTO t (k, v) VALUES ($1, $2)", &[&key(1), &of(8)]).await.expect_err("a duplicate");
+    assert_eq!(twice.code().map(|s| s.code()), Some("23505"), "{twice:?}");
+    assert_eq!(taken() - before, 8, "each of these stays out of the text");
+
+    // Read by a check, a trigger, the statement's own answer or a function.
+    let before = taken();
+    assert_eq!(c.execute("INSERT INTO checked (k, v) VALUES ($1, $2)", &[&1i32, &of(1)]).await.expect("checked"), 1);
+    assert_eq!(c.execute("INSERT INTO fired (k, v) VALUES ($1, $2)", &[&1i32, &of(1)]).await.expect("fired"), 1);
+    assert_eq!(c.query_one("SELECT n FROM seen", &[]).await.expect("seen").get::<_, i32>(0), 300_000);
+    let told = c.query_one("INSERT INTO t (k, v) VALUES ($1, $2) RETURNING length(v)", &[&key(2), &of(1)]).await.expect("returning");
+    assert_eq!(told.get::<_, i32>(0), 300_000);
+    assert_eq!(c.query_one("SELECT length($1::bytea)", &[&of(1)]).await.expect("length").get::<_, i32>(0), 300_000);
+    assert_eq!(taken() - before, 0);
+}

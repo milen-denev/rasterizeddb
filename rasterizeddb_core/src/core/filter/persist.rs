@@ -599,7 +599,10 @@ pub fn deserialize_columns(
         let gen_count = r.u32().ok_or(LoadReject::Truncated)? as usize;
         r.skip(4).ok_or(LoadReject::Truncated)?;
 
-        let mut gens = Vec::with_capacity(gen_count);
+        // The count is four bytes of a file that may be corrupt: a wild
+        // value must end in `Truncated` when the bytes run out, not in a
+        // reservation of tens of gigabytes that aborts the process.
+        let mut gens = Vec::with_capacity(gen_count.min(64));
         for _ in 0..gen_count {
             let start_zone = r.u64().ok_or(LoadReject::Truncated)?;
             let f = r.u8().ok_or(LoadReject::Truncated)?;

@@ -50,6 +50,11 @@
 //!   and the write still waits for the load to finish, so nothing writes
 //!   an index before its load installs and a load still meets exactly the
 //!   snapshot (no union, no write let through).
+//! - **A table that closes takes its queued load with it** ([`closed`]).
+//!   A load left in the queue kept its table's files open and its gate
+//!   alive, then ran for nobody, and the costliest went first: a process
+//!   that opened and closed tables faster than it loaded them queued them by
+//!   the ten thousand, ahead of the small loads of the tables still open.
 //! - **Each section** is read alone against its crc32c
 //!   ([`snapshot::read_section`]), decoded ([`index_section::decode`]) into
 //!   a checked stream and installed by `LiveIndex::load_sorted` (hook C9),
@@ -440,10 +445,17 @@ struct Waiter {
     /// The load's file set barrier, which a waiting write or reader marks
     /// urgent; `None` for an audit's scratch build, which nobody waits for.
     barrier: Option<StdArc<LoadBarrier>>,
+    /// Set once the load's instance is closed ([`closed`]): the waiter leaves
+    /// the queue. `None` for an audit, which looks for itself once granted.
+    closed: Option<StdArc<AtomicBool>>,
     grant: tokio::sync::oneshot::Sender<()>,
 }
 
 impl Waiter {
+    fn closed(&self) -> bool {
+        self.closed.as_ref().is_some_and(|c| c.load(Ordering::Acquire))
+    }
+
     /// The order slots are granted in, highest first: a load marked urgent
     /// before any other (the earliest marked first); then the costliest;
     /// among equals, the first to queue.
@@ -504,6 +516,17 @@ impl LoadQueue {
         }
     }
 
+    /// Drops the waiters whose instance has closed; each wakes to `None`.
+    fn forget_closed(&self) {
+        self.inner.lock().waiting.retain(|w| !w.closed());
+    }
+
+    /// How many wait for a slot.
+    #[cfg(test)]
+    pub(crate) fn waiting(&self) -> usize {
+        self.inner.lock().waiting.len()
+    }
+
     fn regrant(&self) {
         self.grant_locked(&mut self.inner.lock());
     }
@@ -511,19 +534,35 @@ impl LoadQueue {
     /// Waits for a slot; `cost` orders the waiters. Nobody can mark it
     /// urgent.
     pub(crate) async fn admit(&self, cost: u64) -> Slot<'_> {
-        self.admit_with(cost, None).await
+        self.admit_with(cost, None, None).await.expect("only a closed table's wait ends without a slot")
     }
 
     /// Waits for a slot for the load behind `barrier`: `cost` orders the
     /// waiters, and a write or a reader waiting on `barrier` moves it to
-    /// the front ([`LoadBarrier::bump`]).
-    pub(crate) async fn admit_load(&self, cost: u64, barrier: StdArc<LoadBarrier>) -> Slot<'_> {
-        self.admit_with(cost, Some(barrier)).await
+    /// the front ([`LoadBarrier::bump`]). `None` once `closed` is set: the
+    /// instance is gone, and nobody needs its load.
+    pub(crate) async fn admit_load(
+        &self,
+        cost: u64,
+        barrier: StdArc<LoadBarrier>,
+        closed: StdArc<AtomicBool>,
+    ) -> Option<Slot<'_>> {
+        self.admit_with(cost, Some(barrier), Some(closed)).await
     }
 
-    async fn admit_with(&self, cost: u64, barrier: Option<StdArc<LoadBarrier>>) -> Slot<'_> {
+    async fn admit_with(
+        &self,
+        cost: u64,
+        barrier: Option<StdArc<LoadBarrier>>,
+        closed: Option<StdArc<AtomicBool>>,
+    ) -> Option<Slot<'_>> {
         let rx = {
             let mut q = self.inner.lock();
+            // Looked at under the lock `forget_closed` takes after the flag
+            // is set: either it is seen here, or the waiter is there to drop.
+            if closed.as_ref().is_some_and(|c| c.load(Ordering::Acquire)) {
+                return None;
+            }
             let (tx, rx) = tokio::sync::oneshot::channel();
             q.seq += 1;
             let seq = q.seq;
@@ -531,6 +570,7 @@ impl LoadQueue {
                 cost,
                 seq,
                 barrier,
+                closed,
                 grant: tx,
             });
             self.grant_locked(&mut q);
@@ -542,9 +582,9 @@ impl LoadQueue {
         let granted = pending.rx.as_mut().expect("set above").await;
         pending.rx = None;
         match granted {
-            Ok(()) => Slot(self),
-            // The queue drops a sender only by sending on it.
-            Err(_) => unreachable!("a load's slot sender was dropped unsent"),
+            Ok(()) => Some(Slot(self)),
+            // The queue drops a sender unsent only for a closed instance.
+            Err(_) => None,
         }
     }
 
@@ -564,6 +604,21 @@ impl LoadQueue {
 /// Re-reads the limit after `max_concurrent_loads` changed.
 fn regrant() {
     QUEUE.regrant();
+}
+
+/// The instance behind `flag`, of the file set of `gate`, is closed: its
+/// load, if one is still queued, leaves the queue, and lets go of the files
+/// and the gate it held. One already running finishes.
+pub(crate) fn closed(gate: &FileGate, flag: &AtomicBool) {
+    flag.store(true, Ordering::Release);
+    if !gate.loads().loading() {
+        return;
+    }
+    QUEUE.forget_closed();
+    #[cfg(test)]
+    if let Some(queue) = gate.dir().and_then(hooks::queue_for) {
+        queue.forget_closed();
+    }
 }
 
 /// A slot on the process's queue for an audit's scratch build (B18): the
@@ -709,6 +764,8 @@ pub struct OpenIndexes {
     pub sections_in_snapshot: StdArc<AtomicBool>,
     /// [`Origin`], as a byte.
     pub origin: StdArc<AtomicU8>,
+    /// Set once the instance is closed ([`closed`]).
+    pub closed: StdArc<AtomicBool>,
 }
 
 /// Why a load did not install.
@@ -975,7 +1032,10 @@ where
             let queue = o.gate.dir().and_then(hooks::queue_for).unwrap_or(&QUEUE);
             #[cfg(not(test))]
             let queue = &QUEUE;
-            let slot = queue.admit_load(cost, o.gate.loads().clone()).await;
+            let Some(slot) = queue.admit_load(cost, o.gate.loads().clone(), o.closed.clone()).await else {
+                log::debug!("{}: closed before its index snapshot loaded", o.name);
+                return;
+            };
             #[cfg(test)]
             if let Some(dir) = o.gate.dir() {
                 hooks::note_grant(dir, &o.name);

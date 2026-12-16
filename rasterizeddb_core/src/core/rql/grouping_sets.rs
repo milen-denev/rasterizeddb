@@ -139,9 +139,107 @@ fn element_sets(element: &str) -> Result<Vec<Vec<String>>, Refusal> {
     Ok(vec![vec![e.to_string()]])
 }
 
-/// The statement as the `UNION ALL` of its grouping sets' queries; `None`
-/// when its `GROUP BY` has none of them.
+/// The statement with each query in it that has grouping sets, itself or one
+/// nested at any depth (a derived table, a `WITH`, an arm of a `UNION`, the
+/// query of an `INSERT` or a `CREATE TABLE AS`), as the `UNION ALL` of its
+/// sets' queries; `None` when there is none.
 pub(crate) fn rewrite_statement(sql: &str) -> Option<Result<String, Refusal>> {
+    let has = |w: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(sql, w);
+    if !(has(b"rollup") || has(b"cube") || has(b"grouping")) {
+        return None;
+    }
+    // The queries inside parentheses first: what each becomes stays inside.
+    let mut text = sql.to_string();
+    let mut changed = false;
+    let mut i = 0usize;
+    while i < text.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(text.as_bytes(), i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if text.as_bytes()[i] != b'(' {
+            i += 1;
+            continue;
+        }
+        let Some((inner, end)) = parenthesised(&text, i) else { break };
+        let query = inner.trim_start();
+        if !["SELECT", "WITH"].iter().any(|k| crate::core::sql_scan::starts_with_keyword(query, k)) {
+            i += 1;
+            continue;
+        }
+        match rewrite_statement(inner) {
+            Some(Ok(rewritten)) => {
+                text.replace_range(i + 1..end - 1, &rewritten);
+                changed = true;
+                i += rewritten.len() + 2;
+            }
+            Some(Err(refusal)) => return Some(Err(refusal)),
+            None => i = end,
+        }
+    }
+    // Then the query that stands outside any: after `WITH …`, `INSERT INTO
+    // …` or `CREATE TABLE … AS`, or the whole statement.
+    let start = find_keyword(&text, "SELECT", 0);
+    match start.map(|at| (at, rewrite_arms(&text[at..]))) {
+        Some((at, Some(Ok(rewritten)))) => {
+            text.truncate(at);
+            text.push_str(&rewritten);
+            Some(Ok(text))
+        }
+        Some((_, Some(Err(refusal)))) => Some(Err(refusal)),
+        _ => changed.then_some(Ok(text)),
+    }
+}
+
+/// [`rewrite_query`] over each arm of a set operation, an arm that becomes
+/// several queries standing as one.
+fn rewrite_arms(sql: &str) -> Option<Result<String, Refusal>> {
+    let t = sql.trim().trim_end_matches(';').trim_end();
+    let next = |from: usize| {
+        ["UNION", "INTERSECT", "EXCEPT"].iter().filter_map(|k| find_keyword(t, k, from).map(|at| (at, k.len()))).min()
+    };
+    if next(0).is_none() {
+        return rewrite_query(t);
+    }
+    let mut out = String::new();
+    let mut changed = false;
+    let mut from = 0usize;
+    loop {
+        let operator = next(from);
+        let arm = &t[from..operator.map_or(t.len(), |(at, _)| at)];
+        // `ORDER BY` and `LIMIT` after the last arm are the whole's.
+        let cut = match operator {
+            Some(_) => arm.len(),
+            None => ["ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"].iter().filter_map(|k| find_keyword(arm, k, 0)).min().unwrap_or(arm.len()),
+        };
+        match rewrite_query(&arm[..cut]) {
+            Some(Ok(rewritten)) => {
+                changed = true;
+                out.push_str(&format!("SELECT * FROM ({rewritten}) __grouping_sets "));
+            }
+            Some(Err(refusal)) => return Some(Err(refusal)),
+            None => out.push_str(&arm[..cut]),
+        }
+        out.push_str(&arm[cut..]);
+        let Some((at, len)) = operator else { break };
+        let mut after = at + len;
+        let quantifier = t[after..].trim_start();
+        for word in ["ALL", "DISTINCT"] {
+            if crate::core::sql_scan::starts_with_keyword(quantifier, word) {
+                after = t.len() - quantifier.len() + word.len();
+            }
+        }
+        out.push_str(&t[at..after]);
+        let arm_at = after + (t[after..].len() - t[after..].trim_start().len());
+        out.push(' ');
+        from = arm_at;
+    }
+    changed.then_some(Ok(out))
+}
+
+/// One query as the `UNION ALL` of its grouping sets' queries; `None` when
+/// its `GROUP BY` has none of them.
+fn rewrite_query(sql: &str) -> Option<Result<String, Refusal>> {
     let has = |w: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(sql, w);
     if !(has(b"rollup") || has(b"cube") || has(b"grouping")) {
         return None;
@@ -288,6 +386,21 @@ mod tests {
 
     fn rw(sql: &str) -> String {
         rewrite_statement(sql).unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_nested_query_is_rewritten_where_it_stands() {
+        assert_eq!(
+            rw("SELECT count(*) FROM (SELECT a, sum(v) FROM t GROUP BY ROLLUP(a)) q"),
+            "SELECT count(*) FROM (SELECT a, sum(v) FROM t GROUP BY a UNION ALL SELECT max(CASE WHEN FALSE THEN a END) AS \"a\", sum(v) FROM t) q"
+        );
+        assert!(rw("WITH q AS (SELECT a FROM t GROUP BY CUBE(a)) SELECT * FROM q").starts_with("WITH q AS (SELECT a FROM t GROUP BY a UNION ALL "));
+        assert!(rw("INSERT INTO u SELECT a FROM t GROUP BY ROLLUP(a)").starts_with("INSERT INTO u SELECT a FROM t GROUP BY a UNION ALL "));
+        assert_eq!(
+            rw("SELECT a FROM t GROUP BY ROLLUP(a) UNION SELECT 5 ORDER BY 1"),
+            "SELECT * FROM (SELECT a FROM t GROUP BY a UNION ALL SELECT max(CASE WHEN FALSE THEN a END) AS \"a\" FROM t) __grouping_sets UNION SELECT 5 ORDER BY 1"
+        );
+        assert!(rewrite_statement("SELECT rollup FROM (SELECT cube FROM t) q UNION SELECT 1").is_none());
     }
 
     #[test]

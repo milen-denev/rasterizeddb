@@ -140,6 +140,10 @@ fn backfill(name: &str) -> String {
 async fn update_from_writes_a_batch_as_its_rows_one_by_one() {
     for partitioned in [false, true] {
         let dir = tempfile::tempdir().unwrap();
+        // Stamps held, so the row-by-row oracle costs what it did when the
+        // batch was written: a sync per row. (Written ahead of its log
+        // record, a stamp costs the statement no sync of its own.)
+        crate::core::storage_providers::file_sync::held_stamps::hold_under(dir.path());
         let db = open(dir.path(), "joined_write_update").await;
         fill_source(&db).await;
         let (batched, oracle) = if partitioned { ("ufb_part", "ufo_part") } else { ("ufb_plain", "ufo_plain") };

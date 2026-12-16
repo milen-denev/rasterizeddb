@@ -504,6 +504,22 @@ pub struct KeyConjunct {
     pub literal: String,
     /// A minus precedes the literal.
     pub negative: bool,
+    /// What the literal is written inside: nothing, or a constant call or
+    /// cast over it, which only a reader that knows the function may use.
+    pub wrapper: Wrapper,
+}
+
+/// What a [`KeyConjunct`]'s literal is written inside.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum Wrapper {
+    /// The literal alone: `column = 5`.
+    #[default]
+    None,
+    /// `to_timestamp(<literal>)`: seconds since the epoch, as an instant.
+    ToTimestamp,
+    /// `<literal>::type`, `CAST(<literal> AS type)` or `type <literal>`: the
+    /// type's one word, lowercased.
+    Cast(String),
 }
 
 /// The first top-level conjunct `[alias.]column = literal` of the `WHERE`
@@ -516,14 +532,14 @@ fn point_conjunct(
 ) -> Option<(String, String, bool)> {
     key_conjuncts(sql, toks, spans, where_at)
         .into_iter()
-        .find(|c| c.op == "=")
+        .find(|c| c.op == "=" && c.wrapper == Wrapper::None)
         .map(|c| (c.column, c.literal, c.negative))
 }
 
 /// Every top-level conjunct `[alias.]column <op> literal` of the `WHERE`
 /// at `toks[where_at]`, if `toks[where_at]` is `WHERE` and its condition
-/// has no top-level `OR` (or `BETWEEN`, whose `AND` joins no conjuncts);
-/// none otherwise. A conjunct must stand whole between `WHERE`/`AND` and
+/// has no top-level `OR` (or `CASE`, whose `AND`s join no conjuncts);
+/// none otherwise. `column BETWEEN a AND b` is two. A conjunct must stand whole between `WHERE`/`AND` and
 /// `AND`/the clause's end, so `NOT a = 1`, `a = 1 IS TRUE` and
 /// `a = 1::text` are none. Every row the statement can match satisfies
 /// each conjunct returned.
@@ -560,11 +576,15 @@ pub(crate) fn key_conjuncts(
     let condition = &toks[where_at + 1..end];
     let mut depth = 0usize;
     let mut starts: Vec<usize> = vec![0];
+    let mut between = false;
     for (i, t) in condition.iter().enumerate() {
         match t {
             Tok::Punct('(') => depth += 1,
             Tok::Punct(')') => depth = depth.saturating_sub(1),
-            t if depth == 0 && (is_kw(t, "OR") || is_kw(t, "BETWEEN")) => return Vec::new(),
+            t if depth == 0 && (is_kw(t, "OR") || is_kw(t, "CASE")) => return Vec::new(),
+            t if depth == 0 && is_kw(t, "BETWEEN") => between = true,
+            // A `BETWEEN`'s own `AND` joins its two ends.
+            t if depth == 0 && is_kw(t, "AND") && between => between = false,
             t if depth == 0 && is_kw(t, "AND") => starts.push(i + 1),
             _ => {}
         }
@@ -579,7 +599,37 @@ pub(crate) fn key_conjuncts(
             [Tok::Word { text, quoted }, rest @ ..] => ((*text, *quoted), rest),
             _ => continue,
         };
-        let (op, rest): (&'static str, &[Tok<'_>]) = match rest {
+        let mut push = |op: &'static str, rest: &[Tok<'_>], at: usize| {
+            let Some((negative, offset, wrapper)) = compared_literal(rest) else { return };
+            let Some(literal) = spans.get(at + offset).and_then(|span| sql.get(span.clone())) else { return };
+            found.push(KeyConjunct {
+                column: column_key(column.0, column.1),
+                op,
+                literal: literal.trim().to_string(),
+                negative,
+                wrapper,
+            });
+        };
+        // Where `rest` starts among `toks`.
+        let at = base + conjunct.len() - rest.len();
+        if rest.first().is_some_and(|t| is_kw(t, "BETWEEN")) {
+            // `BETWEEN SYMMETRIC a AND b` takes its ends in either order, so
+            // neither is a bound; `ASYMMETRIC` is the default, written out.
+            // `SYMMETRIC 9` read as a cast of `9` to a type of that name and
+            // bounded the key from below by the higher end.
+            if rest.get(1).is_some_and(|t| is_kw(t, "SYMMETRIC")) {
+                continue;
+            }
+            let low = if rest.get(1).is_some_and(|t| is_kw(t, "ASYMMETRIC")) { 2 } else { 1 };
+            if let Some(and) = rest.iter().position(|t| is_kw(t, "AND"))
+                && low <= and
+            {
+                push(">=", &rest[low..and], at + low);
+                push("<=", &rest[and + 1..], at + and + 1);
+            }
+            continue;
+        }
+        let (op, operand): (&'static str, &[Tok<'_>]) = match rest {
             [Tok::Punct('<'), Tok::Punct('='), rest @ ..] => ("<=", rest),
             [Tok::Punct('>'), Tok::Punct('='), rest @ ..] => (">=", rest),
             [Tok::Punct('='), rest @ ..] => ("=", rest),
@@ -587,23 +637,34 @@ pub(crate) fn key_conjuncts(
             [Tok::Punct('>'), rest @ ..] => (">", rest),
             _ => continue,
         };
-        let (negative, tail) = match rest {
-            [Tok::Other] => (false, 1),
-            [Tok::Punct('-'), Tok::Other] => (true, 1),
-            _ => continue,
-        };
-        let literal_index = base + conjunct.len() - tail;
-        let Some(literal) = spans.get(literal_index).and_then(|span| sql.get(span.clone())) else {
-            continue;
-        };
-        found.push(KeyConjunct {
-            column: column_key(column.0, column.1),
-            op,
-            literal: literal.trim().to_string(),
-            negative,
-        });
+        push(op, operand, at + rest.len() - operand.len());
     }
     found
+}
+
+/// A comparison's right side when it is one literal and what it is written
+/// inside: whether it is negated, its token's place, and the [`Wrapper`].
+fn compared_literal(side: &[Tok<'_>]) -> Option<(bool, usize, Wrapper)> {
+    Some(match side {
+        [Tok::Other] => (false, 0, Wrapper::None),
+        [Tok::Punct('-'), Tok::Other] => (true, 1, Wrapper::None),
+        [Tok::Word { text, quoted: false }, Tok::Punct('('), Tok::Other, Tok::Punct(')')]
+            if text.eq_ignore_ascii_case("to_timestamp") =>
+        {
+            (false, 2, Wrapper::ToTimestamp)
+        }
+        // `DATE '2026-03-10'`.
+        [Tok::Word { text, quoted: false }, Tok::Other] => (false, 1, Wrapper::Cast(text.to_ascii_lowercase())),
+        [Tok::Other, Tok::Punct(':'), Tok::Punct(':'), Tok::Word { text, quoted: false }] => {
+            (false, 0, Wrapper::Cast(text.to_ascii_lowercase()))
+        }
+        [Tok::Word { text: cast, quoted: false }, Tok::Punct('('), Tok::Other, Tok::Word { text: as_kw, quoted: false }, Tok::Word { text, quoted: false }, Tok::Punct(')')]
+            if cast.eq_ignore_ascii_case("CAST") && as_kw.eq_ignore_ascii_case("AS") =>
+        {
+            (false, 2, Wrapper::Cast(text.to_ascii_lowercase()))
+        }
+        _ => return None,
+    })
 }
 
 /// A statement that names one relation and nothing else that could hold
@@ -680,13 +741,20 @@ pub fn single_relation(sql: &str) -> Option<SingleRelation> {
     let first = toks.first()?;
     if is_kw(first, "SELECT") {
         if count("SELECT") != 1
-            || count("FROM") != 1
             || ["UNION", "INTERSECT", "EXCEPT", "JOIN", "WITH", "LATERAL", "TABLESAMPLE", "INTO"].iter().any(|kw| has(kw))
         {
             return None;
         }
-        let from = toks.iter().position(|t| is_kw(t, "FROM"))?;
-        if depth_at(&toks, from) != 0 {
+        // The `FROM` of the relation list: at the statement's own depth and
+        // not `IS DISTINCT FROM`'s. One inside a call's parentheses
+        // (`extract(epoch FROM ts)`, `substring(s FROM 2)`) reads no
+        // relation: counted, it made a time-bucketed read of a partitioned
+        // table no single-relation statement, read through every partition.
+        let mut lists = (0..toks.len()).filter(|i| {
+            is_kw(&toks[*i], "FROM") && depth_at(&toks, *i) == 0 && !(*i > 0 && is_kw(&toks[*i - 1], "DISTINCT"))
+        });
+        let from = lists.next()?;
+        if lists.next().is_some() {
             return None;
         }
         let (name, next) = relation_at(&toks, from + 1)?;

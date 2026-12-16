@@ -103,6 +103,37 @@ async fn both_nodes_hold_the_same_values_for_now_random_and_uuids() {
     assert_ne!(first[3], second[3], "and its own random()");
 }
 
+/// A large value reaches the other node whole: kept out of the statement's
+/// text (`core::set_aside`), it left the peer a stand-in it could not read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_value_reaches_the_other_node() {
+    let (one, two) = (TestServer::start().await.expect("one"), TestServer::start().await.expect("two"));
+    let (bound_one, bound_two) = (listener(), listener());
+    let (port_one, port_two) = (bound_one.1, bound_two.1);
+    replicate(one.database(), 1, bound_one, port_two);
+    replicate(two.database(), 2, bound_two, port_one);
+    let (a, b) = (client(&one).await, client(&two).await);
+    a.batch_execute("CREATE TABLE lv (k INT PRIMARY KEY, v BYTEA)").await.expect("create");
+    let value: Vec<u8> = (0..400_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    a.execute("INSERT INTO lv (k, v) VALUES ($1, $2)", &[&1i32, &value]).await.expect("insert");
+    a.execute("UPDATE lv SET v = $1 WHERE k = $2", &[&value, &1i32]).await.expect("update");
+    a.execute("INSERT INTO lv (k, v) VALUES ($1, $2)", &[&2i32, &vec![1u8]]).await.expect("the last");
+    let query = "SELECT k, length(v), md5(v) FROM lv ORDER BY k";
+    let on_one = rows(&a, query).await;
+    let mut on_two = Vec::new();
+    for _ in 0..200 {
+        if let Ok(found) = b.simple_query("SELECT count(*) FROM lv").await
+            && found.iter().any(|m| matches!(m, SimpleQueryMessage::Row(r) if r.get(0) == Some("2")))
+        {
+            on_two = rows(&b, query).await;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(on_one.len(), 2, "{on_one:?}");
+    assert_eq!(on_one, on_two, "the two nodes must hold the same values");
+}
+
 /// A server that does not replicate runs every statement as written.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_node_that_does_not_replicate_is_unchanged() {

@@ -178,7 +178,10 @@ pub fn compile_cached(pattern: &str, flags: &str) -> Result<Arc<PgRegex>, PgRege
 #[derive(Debug, Clone, Copy, Default)]
 struct Opts {
     ci: bool,
-    nl: bool,
+    /// `.` and a negated class stop at a newline (flags `n`, `m`, `p`).
+    stop: bool,
+    /// `^` and `$` match at each line's ends (flags `n`, `m`, `w`).
+    lines: bool,
     literal: bool,
 }
 
@@ -186,15 +189,17 @@ fn apply_flag(o: &mut Opts, c: char, embedded: bool) -> Result<(), PgRegexError>
     match c {
         'i' => o.ci = true,
         'c' => o.ci = false,
-        'n' | 'm' => o.nl = true,
-        's' => o.nl = false,
+        'n' | 'm' => (o.stop, o.lines) = (true, true),
+        's' => (o.stop, o.lines) = (false, false),
+        // Each half alone: what `like_regex` without a flag means is `p`.
+        'p' => (o.stop, o.lines) = (true, false),
+        'w' => (o.stop, o.lines) = (false, true),
         't' => {}
         'q' => o.literal = true,
         'g' if !embedded => {
             return Err(PgRegexError::BadOption("regexp_like() does not support the \"global\" option".into()));
         }
         'x' => return Err(PgRegexError::Unsupported("expanded syntax (flag x)".into())),
-        'p' | 'w' => return Err(PgRegexError::Unsupported("partial newline-sensitive matching (flags p, w)".into())),
         'b' | 'e' => return Err(PgRegexError::Unsupported("basic or extended RE syntax (flags b, e)".into())),
         other if embedded => return Err(PgRegexError::Unsupported(format!("the embedded option {other}"))),
         other => return Err(PgRegexError::BadOption(format!("invalid regular expression option: \"{other}\""))),
@@ -251,7 +256,7 @@ pub fn compile(pattern: &str, flags: &str) -> Result<PgRegex, PgRegexError> {
     if o.ci {
         full.push_str("(?i)");
     }
-    if o.nl {
+    if o.lines {
         full.push_str("(?m)");
     }
     full.push_str(&translated);
@@ -471,7 +476,7 @@ impl<'a> Parser<'a> {
                 self.i += 1;
                 (if capturing { format!("({inner})") } else { format!("(?:{inner})") }, true)
             }
-            '.' => (if self.o.nl { "[^\\n]".into() } else { "(?s:.)".into() }, true),
+            '.' => (if self.o.stop { "[^\\n]".into() } else { "(?s:.)".into() }, true),
             '^' => ("^".into(), false),
             '$' => ("$".into(), false),
             '[' => (self.bracket()?, true),
@@ -713,7 +718,7 @@ impl<'a> Parser<'a> {
                 items.push_str(&class_char(lo));
             }
         }
-        if negate && self.o.nl {
+        if negate && self.o.stop {
             items.push_str("\\n");
         }
         Ok(format!("[{}{}]", if negate { "^" } else { "" }, items))

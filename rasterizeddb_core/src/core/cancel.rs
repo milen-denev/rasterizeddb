@@ -116,6 +116,8 @@ pub struct StatementCancel {
     /// The overrun watch has logged this statement ([`overrun_lines`]):
     /// once each, however long it goes on.
     overrun_logged: std::sync::atomic::AtomicBool,
+    /// What the statement keeps until it ends ([`Self::hold`]).
+    held: parking_lot::Mutex<Vec<Arc<dyn std::any::Any + Send + Sync>>>,
 }
 
 /// What a statement over its `statement_memory` budget fails with.
@@ -175,7 +177,14 @@ impl StatementCancel {
             charged: AtomicU64::new(0),
             budget: DEFAULT_BUDGET.load(Ordering::Relaxed),
             overrun_logged: std::sync::atomic::AtomicBool::new(false),
+            held: parking_lot::Mutex::new(Vec::new()),
         }
+    }
+
+    /// Keeps `value` until the statement ends: a subquery's keys its scan
+    /// tests rows against (`rql::key_set`).
+    pub fn hold(&self, value: Arc<dyn std::any::Any + Send + Sync>) {
+        self.held.lock().push(value);
     }
 
     /// Bounds the memory this statement may charge (bytes; 0 is no bound),

@@ -844,6 +844,14 @@ fn cast_to(inner: Expr, target: &str) -> Result<Expr, String> {
     if target.trim().eq_ignore_ascii_case("double") {
         return Err("type \"double\" does not exist".to_string());
     }
+    // `c::regconfig`: a text-search configuration, which goes by its name
+    // here. A literal stays one, for the index whose expression names it.
+    if matches!(target.trim().to_ascii_lowercase().as_str(), "regconfig" | "pg_catalog.regconfig") {
+        return Ok(match &inner {
+            Expr::Literal { db_type: DbType::STRING, .. } => inner,
+            _ => Expr::Cast(Box::new(inner), DbType::STRING),
+        });
+    }
     // `'fat & rat'::tsquery`: query syntax with its words as written, no
     // stemming and no stop words: `to_tsquery('simple', …)`, which the
     // matcher and a full-text index read as a query, each word kept as
@@ -979,6 +987,12 @@ pub(crate) struct Nesting {
 
 impl Nesting {
     pub(crate) fn of(text: &str) -> Nesting {
+        // Nothing of one literal is outside its quotes. A value of tens of
+        // megabytes is written as one, and the depths below are eight times
+        // the text.
+        if is_one_literal(text) {
+            return Nesting { depth: Vec::new(), keywords: Vec::new() };
+        }
         let bytes = text.as_bytes();
         let mut depth: Vec<Option<u32>> = vec![None; bytes.len()];
         let mut keywords = Vec::new();
@@ -1085,6 +1099,7 @@ pub const FUNCTIONS: &[&str] = &[
 pub fn is_function(name: &str) -> bool {
     FUNCTIONS.iter().any(|f| f.eq_ignore_ascii_case(name))
         || crate::core::rql::pg_functions::NAMES.iter().any(|f| f.eq_ignore_ascii_case(name))
+        || crate::core::rql::pg_functions::more::is_name(name)
 }
 
 /// PostgreSQL's refusal of a path operator on a column that holds no
@@ -1770,6 +1785,11 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                 return Err(format!("'{}' has no right operand", op.symbol()));
             }
             let (l, r) = (date_operand(parse(lhs, schema)?), date_operand(parse(rhs, schema)?));
+            // `doc - 'key'`, `doc - 1`, `doc - '{a,b}'::text[]`.
+            if matches!(op, ArithOp::Sub) && static_type(&l) == DbType::JSONB {
+                let func = crate::core::rql::pg_functions::lookup("JSONB_DELETE", 2).expect("a known function")?;
+                return Ok(Expr::Call(TextFunc::Pg(func), vec![l, r]));
+            }
             let l = untyped_as_number(l, &r)?;
             let r = untyped_as_number(r, &l)?;
             if let Some(exact) = exact_literal_arith(&l, op, &r, text) {
@@ -2204,7 +2224,12 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                 if args.len() < 2 {
                     return Err(format!("function {}() needs a document and at least one path element", name.to_ascii_lowercase()));
                 }
-                let base = args.remove(0);
+                let mut base = args.remove(0);
+                // An untyped literal is a document of the function's type.
+                if matches!(base, Expr::Literal { db_type: DbType::STRING, .. }) {
+                    let ty = if upper_name.starts_with("JSONB") { DbType::JSONB } else { DbType::JSONTEXT };
+                    base = Expr::Cast(Box::new(base), ty);
+                }
                 if !yields_json_text(&base) && static_type(&base) != DbType::JSONB {
                     return Err(format!(
                         "function {}({}, …) does not exist",
@@ -2418,7 +2443,6 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                     }
                     Ok(Expr::Call(TextFunc::TsRank, args))
                 }
-                "TS_RANK_CD" => Err("ts_rank_cd is not supported yet; ts_rank is".to_string()),
                 "TS_MATCH_VQ" | "TS_MATCH_TQ" | "TS_MATCH_TT" => {
                     if args.len() != 2 {
                         return Err(format!("function {}() takes two arguments", upper_name.to_ascii_lowercase()));
@@ -2646,7 +2670,7 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
     }
 
     // A column reference, qualified or not.
-    let bare = text.rsplit('.').next().unwrap_or(text).trim_matches('"');
+    let bare = crate::core::rql::lexer_query::column_name(text);
     match schema
         .iter()
         .find(|f| f.name.eq_ignore_ascii_case(bare) && !f.is_deleted)
@@ -3793,6 +3817,9 @@ pub fn yields_timestamp(expr: &Expr) -> bool {
             }
         }
         Expr::Call(TextFunc::DateTrunc, args) => args.get(1).is_some_and(yields_timestamp),
+        Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::More(index)), args) => {
+            crate::core::rql::pg_functions::more::is_of_its_second(*index) && args.get(1).is_some_and(yields_timestamp)
+        }
         Expr::Call(TextFunc::Pg(func), _) => crate::core::rql::pg_functions::yields_timestamp(*func),
         Expr::Coalesce(args) | Expr::Least(args) | Expr::Greatest(args) => common_timestamp(args.iter()),
         Expr::NullIf(lhs, _) => yields_timestamp(lhs),
@@ -3972,6 +3999,19 @@ pub fn condition_columns(condition: &Condition) -> Vec<SchemaField> {
         }
     }
     out
+}
+
+/// The column and the list of `__rdb_in_keys(column, n)`
+/// (`rql::key_set`), while the list is held; `None` for anything else.
+pub(crate) fn keys_test(expr: &Expr) -> Option<(&SchemaField, std::sync::Arc<crate::core::rql::key_set::KeySet>)> {
+    let Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::More(index)), args) = expr else { return None };
+    if !crate::core::rql::pg_functions::is_keys_test(*index) {
+        return None;
+    }
+    let [Expr::Column(field), id] = args.as_slice() else { return None };
+    let Expr::Literal { bytes, db_type } = id else { return None };
+    let id = as_i64(&Value::Data { bytes: bytes.clone(), db_type: db_type.clone() })?;
+    Some((field, crate::core::rql::key_set::find(id as u64)?))
 }
 
 pub fn columns_of(expr: &Expr) -> Vec<SchemaField> {
@@ -4159,6 +4199,8 @@ pub fn static_type(expr: &Expr) -> DbType {
             let unknown = |e: &Expr| matches!(e, Expr::Null | Expr::Literal { db_type: DbType::STRING, .. });
             if (lt == DbType::JSONB && (rt == DbType::JSONB || unknown(rhs))) || (rt == DbType::JSONB && unknown(lhs)) {
                 DbType::JSONB
+            } else if lt == DbType::TSVECTOR && rt == DbType::TSVECTOR {
+                DbType::TSVECTOR
             } else if lt == DbType::ARRAY || rt == DbType::ARRAY {
                 DbType::ARRAY
             } else if (lt == DbType::BYTEA || matches!(**lhs, Expr::Literal { db_type: DbType::STRING, .. }))
@@ -4171,6 +4213,11 @@ pub fn static_type(expr: &Expr) -> DbType {
             }
         }
         Expr::Call(TextFunc::ColumnSize | TextFunc::RelationSize, _) => DbType::I64,
+        Expr::Call(TextFunc::Btrim | TextFunc::Ltrim | TextFunc::Rtrim, args)
+            if args.len() == 2 && static_type(&args[0]) == DbType::BYTEA =>
+        {
+            DbType::BYTEA
+        }
         Expr::Call(TextFunc::DateTrunc, _) => DbType::DATETIME,
         // `double precision`, which is what PostgreSQL's own `EXTRACT` returned
         // before it moved to `numeric`, and what every driver decodes without a
@@ -5123,6 +5170,19 @@ fn call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, String> {
             string(crate::core::rql::pg_regex::similar_to_escape(&as_text(&args[0]), escape)?)
         }
         TextFunc::Btrim | TextFunc::Ltrim | TextFunc::Rtrim => {
+            // Bytes off a `bytea`, which stays one.
+            if let (Value::Data { bytes, db_type: DbType::BYTEA }, Some(set)) = (&args[0], args.get(1)) {
+                let set = crate::core::rql::pg_functions::bytea_argument(set);
+                let from = match func {
+                    TextFunc::Rtrim => 0,
+                    _ => bytes.iter().position(|b| !set.contains(b)).unwrap_or(bytes.len()),
+                };
+                let to = match func {
+                    TextFunc::Ltrim => bytes.len(),
+                    _ => bytes.iter().rposition(|b| !set.contains(b)).map_or(from, |at| at + 1),
+                };
+                return Ok(Value::Data { bytes: bytes[from..to.max(from)].to_vec(), db_type: DbType::BYTEA });
+            }
             let text = as_text(&args[0]);
             let set: Vec<char> = match args.get(1) {
                 Some(chars) => as_text(chars).chars().collect(),
@@ -5616,6 +5676,9 @@ fn call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, String> {
 /// `<<|`, `|/`, `|&>`, `#>`, `#>>`, `#-`, `##`, `<<=`, `>>=`, `->>`, `<->`,
 /// `<<->>`.
 pub(crate) fn top_level_bitwise(text: &str) -> Option<(usize, &'static str)> {
+    if is_one_literal(text) {
+        return None;
+    }
     let bytes = text.as_bytes();
     let nesting = Nesting::of(text);
     let mut found = None;
@@ -5647,6 +5710,19 @@ fn empty_query_notice(query: String) -> String {
     query
 }
 
+/// Whether an expression is a `tsquery`, which is held as its text: a call
+/// that makes one, or two joined with `||`.
+pub(crate) fn is_tsquery(e: &Expr) -> bool {
+    match e {
+        Expr::Call(
+            TextFunc::ToTsQuery | TextFunc::PlainToTsQuery | TextFunc::PhraseToTsQuery | TextFunc::WebsearchToTsQuery,
+            _,
+        ) => true,
+        Expr::Concat(a, b) => is_tsquery(a) && is_tsquery(b),
+        _ => false,
+    }
+}
+
 /// `left @@ right` as the `ts_match_*` PostgreSQL resolves it to, from what
 /// each side is: a `to_tsvector` call a vector, a `to_tsquery`-family call a
 /// query, anything else text (no column here holds a vector). `tsquery @@
@@ -5654,15 +5730,7 @@ fn empty_query_notice(query: String) -> String {
 /// text as a query.
 pub(crate) fn text_match(left: Expr, right: Expr) -> Expr {
     let vector = |e: &Expr| matches!(e, Expr::Call(TextFunc::ToTsVector, _)) || static_type(e) == DbType::TSVECTOR;
-    let query = |e: &Expr| {
-        matches!(
-            e,
-            Expr::Call(
-                TextFunc::ToTsQuery | TextFunc::PlainToTsQuery | TextFunc::PhraseToTsQuery | TextFunc::WebsearchToTsQuery,
-                _
-            )
-        )
-    };
+    let query = is_tsquery;
     let (left, right) = if query(&left) && !query(&right) { (right, left) } else { (left, right) };
     let func = match (vector(&left), query(&right)) {
         (true, _) => TextFunc::TsMatchVq,
@@ -5675,6 +5743,9 @@ pub(crate) fn text_match(left: Expr, right: Expr) -> Expr {
 /// The rightmost top-level structural operator (`@>`, `<@`, `&&`, `?`,
 /// `?|`, `?&`, `<<=`, `>>=`) after something that can end an operand.
 pub(crate) fn top_level_structural(text: &str) -> Option<(usize, &'static str)> {
+    if is_one_literal(text) {
+        return None;
+    }
     let bytes = text.as_bytes();
     let nesting = Nesting::of(text);
     let mut found = None;
@@ -8086,21 +8157,21 @@ pub(crate) fn as_f64(value: &Value) -> Option<f64> {
     }
 }
 
-/// True when `text`, which opens with a quote, is one string literal: the
+/// True when `text` is one string literal: it opens with a quote, and the
 /// quote that closes it, a doubled quote being an escaped one, is the last
-/// character.
-fn is_one_literal(text: &str) -> bool {
+/// character. Cheap for a literal of megabytes.
+pub(crate) fn is_one_literal(text: &str) -> bool {
     let bytes = text.as_bytes();
+    if bytes.first() != Some(&b'\'') {
+        return false;
+    }
     let mut i = 1usize;
-    while i < bytes.len() {
-        if bytes[i] == b'\'' {
-            if bytes.get(i + 1) == Some(&b'\'') {
-                i += 2;
-                continue;
-            }
+    while let Some(found) = bytes.get(i..).and_then(|rest| memchr::memchr(b'\'', rest)) {
+        i += found;
+        if bytes.get(i + 1) != Some(&b'\'') {
             return i == bytes.len() - 1;
         }
-        i += 1;
+        i += 2;
     }
     false
 }
@@ -8591,7 +8662,7 @@ pub(crate) fn as_i64_bytes(db_type: &DbType, bytes: &[u8]) -> Option<i64> {
 /// A number as the double PostgreSQL converts it to when it meets a float:
 /// a `real` widened exactly, an integer or a NUMERIC rounded to the nearest
 /// double (`numeric_float8` goes through the text, `strtod`).
-fn nearest_double(t: &DbType, bytes: &[u8]) -> Option<f64> {
+pub(crate) fn nearest_double(t: &DbType, bytes: &[u8]) -> Option<f64> {
     Some(match t {
         DbType::F64 => f64::from_le_bytes(bytes.try_into().ok()?),
         DbType::F32 => f64::from(f32::from_le_bytes(bytes.try_into().ok()?)),
@@ -9117,6 +9188,16 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
                 concat_arrays((lhs, a, a_array), (rhs, b, b_array))?
             } else if a.is_null() || b.is_null() {
                 Value::Null
+            } else if static_type(lhs) == DbType::TSVECTOR && static_type(rhs) == DbType::TSVECTOR {
+                Value::Data {
+                    bytes: crate::core::text_search::concat_tsvectors(&as_text(&a), &as_text(&b))?.into_bytes(),
+                    db_type: DbType::TSVECTOR,
+                }
+            } else if is_tsquery(lhs) && is_tsquery(rhs) {
+                Value::Data {
+                    bytes: crate::core::text_search::either_tsquery(&as_text(&a), &as_text(&b))?.into_bytes(),
+                    db_type: DbType::STRING,
+                }
             } else if concat_is_jsonb(lhs, rhs) {
                 Value::Data {
                     bytes: crate::core::jsonb::concat(&as_jsonb(a)?, &as_jsonb(b)?)?,
@@ -11785,6 +11866,7 @@ mod case_nesting_tests {
         assert!(is_one_literal("'it''s'"));
         assert!(is_one_literal("''"));
         assert!(!is_one_literal("'DE', 'A'"));
+        assert!(!is_one_literal("'a''") && !is_one_literal("'") && !is_one_literal("a'") && !is_one_literal(""));
         assert!(parse("'DE', 'A'", &[]).is_err());
         assert!(matches!(
             parse("B'1010'", &[]),

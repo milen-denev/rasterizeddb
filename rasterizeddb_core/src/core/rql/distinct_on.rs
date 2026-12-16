@@ -138,8 +138,9 @@ fn grouped_order_select(sql: &str) -> Option<String> {
         };
         order.push(format!("{column}{modifiers}"));
     }
-    // Every term an item: the fold sorts by it as it is.
-    if columns.extra.is_empty() {
+    // Every term an item: the fold sorts by it as it is. Not one with a
+    // `FILTER`, which its reader of sort terms takes for a direction.
+    if columns.extra.is_empty() && !has_word(order_text, "FILTER") {
         return None;
     }
     Some(assemble("SELECT", "SELECT", &columns, body, &order, tail))
@@ -224,7 +225,7 @@ fn word_positions<'a>(text: &'a str, word: &'a str) -> impl Iterator<Item = usiz
 pub(crate) const AGGREGATES: &[&str] = &[
     "count", "sum", "avg", "min", "max", "string_agg", "array_agg", "bool_and", "bool_or", "every", "json_agg",
     "jsonb_agg", "json_object_agg", "jsonb_object_agg", "stddev", "stddev_pop", "stddev_samp", "variance",
-    "var_pop", "var_samp", "bit_and", "bit_or", "bit_xor", "percentile_cont", "percentile_disc", "mode",
+    "var_pop", "var_samp", "bit_and", "bit_or", "bit_xor", "any_value", "percentile_cont", "percentile_disc", "mode",
 ];
 
 pub(crate) fn calls_an_aggregate(text: &str) -> bool {

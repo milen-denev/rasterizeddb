@@ -699,6 +699,7 @@ pub(crate) async fn write_partitions_as_of<F, Fut>(
     tx: TxId,
     statement: Option<Visibility>,
     mut collect: Option<&mut Vec<Row>>,
+    lone_is_last: bool,
     mut write: F,
 ) -> io::Result<u64>
 where
@@ -720,7 +721,13 @@ where
         let Some((_, part)) = parts.into_iter().next() else {
             return Ok(0);
         };
+        // The statement's one table call, when its caller has nothing
+        // after it that can fail: its outcome may be logged ahead of that
+        // call's sync, as a plain table's is (`mvcc::commit_ahead`). Never
+        // with several partitions: a later one could still fail.
+        let ahead = lone_is_last.then(|| crate::core::mvcc::commit_ahead::arm(tx)).flatten();
         let (n, rows) = write(part, None, collecting).await?;
+        drop(ahead);
         if let Some(c) = collect.as_deref_mut() {
             c.extend(rows);
         }

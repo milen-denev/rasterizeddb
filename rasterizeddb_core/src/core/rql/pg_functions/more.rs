@@ -1,0 +1,2139 @@
+//! Functions a table describes: a name, how many arguments it takes, the
+//! type it answers and what works it out. [`PgFunc::More`] is an index into
+//! [`MORE`], so one added here is known to every clause that reads a call
+//! (`lookup`, `result_type`, `call`, `known`) at once.
+//!
+//! The answers are PostgreSQL 18's, recorded from a server in
+//! `more_pg18.txt`; the few names PostgreSQL has not (`time_bucket`,
+//! `date_diff`, …) say so.
+
+use super::*;
+use crate::core::jsonb;
+use crate::core::json_text;
+use crate::core::jsonb::jsonpath;
+use crate::core::pg_types::{self, Interval};
+use crate::core::text_search as ts;
+use crate::core::value_codec as codec;
+
+type Eval = fn(&[Value]) -> Result<Value, String>;
+
+/// The type a call answers, from its arguments' types.
+type Answers = fn(&[DbType]) -> DbType;
+
+pub struct More {
+    pub name: &'static str,
+    /// The least and the most arguments.
+    args: (usize, usize),
+    /// NULL for any NULL argument, as most functions are.
+    strict: bool,
+    answers: Answers,
+    eval: Eval,
+    /// Whether the arguments alone fix the answer.
+    pub fixed: bool,
+}
+
+const ANY: usize = usize::MAX;
+
+const fn f(name: &'static str, args: (usize, usize), answers: Answers, eval: Eval) -> More {
+    More { name, args, strict: true, answers, eval, fixed: true }
+}
+
+const fn nullable(name: &'static str, args: (usize, usize), answers: Answers, eval: Eval) -> More {
+    More { name, args, strict: false, answers, eval, fixed: true }
+}
+
+const fn volatile(name: &'static str, args: (usize, usize), answers: Answers, eval: Eval) -> More {
+    More { name, args, strict: true, answers, eval, fixed: false }
+}
+
+macro_rules! answer {
+    ($($name:ident = $ty:expr;)*) => { $(fn $name(_: &[DbType]) -> DbType { $ty })* };
+}
+answer! {
+    i32_ = DbType::I32;
+    i64_ = DbType::I64;
+    f64_ = DbType::F64;
+    text_ = DbType::STRING;
+    bool_ = DbType::BOOL;
+    bytea_ = DbType::BYTEA;
+    array_ = DbType::ARRAY;
+    numeric_ = DbType::DECIMAL;
+    jsonb_ = DbType::JSONB;
+    json_ = DbType::JSONTEXT;
+    inet_ = DbType::INET;
+    cidr_ = DbType::CIDR;
+    time_ = DbType::TIME;
+    stamp_ = DbType::DATETIME;
+    vector_ = DbType::TSVECTOR;
+    point_ = DbType::POINT;
+}
+
+fn as_first(types: &[DbType]) -> DbType {
+    match types.first() {
+        None | Some(DbType::NULL) => DbType::STRING,
+        Some(t) => t.clone(),
+    }
+}
+
+/// The bucketed or binned value's own type; text reads as a `timestamptz`.
+fn as_second(types: &[DbType]) -> DbType {
+    match types.get(1) {
+        Some(t @ (DbType::DATE | DbType::TIMESTAMP)) => t.clone(),
+        _ => DbType::DATETIME,
+    }
+}
+
+fn random_range_type(types: &[DbType]) -> DbType {
+    if types.iter().any(|t| *t == DbType::DECIMAL) {
+        DbType::DECIMAL
+    } else if types.iter().any(|t| *t == DbType::I64) {
+        DbType::I64
+    } else {
+        DbType::I32
+    }
+}
+
+pub static MORE: &[More] = &[
+    // Binary strings and bits.
+    f("BIT_LENGTH", (1, 1), i32_, bit_length),
+    f("SET_BYTE", (3, 3), bytea_, set_byte),
+    f("GET_BIT", (2, 2), i32_, get_bit),
+    f("SET_BIT", (3, 3), as_first, set_bit),
+    f("BIT_COUNT", (1, 1), i64_, bit_count),
+    f("CRC32", (1, 1), i64_, |a| Ok(i64_value(crc(&octets(&a[0]), 0xEDB8_8320) as i64))),
+    f("CRC32C", (1, 1), i64_, |a| Ok(i64_value(crc(&octets(&a[0]), 0x82F6_3B78) as i64))),
+    f("HASHTEXT", (1, 1), i32_, |a| Ok(i32_value(hash_bytes(text_of(&a[0]).as_bytes(), 0).1 as i32))),
+    f("HASHTEXTEXTENDED", (2, 2), i64_, |a| {
+        let (high, low) = hash_bytes(text_of(&a[0]).as_bytes(), int_of(&a[1], "the seed")? as u64);
+        Ok(i64_value(((high as u64) << 32 | low as u64) as i64))
+    }),
+    // Mathematics.
+    f("SIND", (1, 1), f64_, |a| degrees(&a[0], sind)),
+    f("COSD", (1, 1), f64_, |a| degrees(&a[0], cosd)),
+    f("TAND", (1, 1), f64_, |a| degrees(&a[0], tand)),
+    f("COTD", (1, 1), f64_, |a| degrees(&a[0], cotd)),
+    f("ASIND", (1, 1), f64_, |a| inverse_degrees(&a[0], asind)),
+    f("ACOSD", (1, 1), f64_, |a| inverse_degrees(&a[0], |x| 90.0 - asind(x))),
+    f("ATAND", (1, 1), f64_, |a| Ok(float_value(atand(float_of(&a[0])?)))),
+    f("ATAN2D", (2, 2), f64_, |a| {
+        let (y, x) = (float_of(&a[0])?, float_of(&a[1])?);
+        Ok(float_value(y.atan2(x) / 1.0f64.atan() * 45.0))
+    }),
+    f("ERF", (1, 1), f64_, |a| float_of(&a[0]).map(|x| float_value(c_math(x, erf)))),
+    f("ERFC", (1, 1), f64_, |a| float_of(&a[0]).map(|x| float_value(c_math(x, erfc)))),
+    f("GAMMA", (1, 1), f64_, |a| {
+        let x = float_of(&a[0])?;
+        let v = c_math(x, tgamma);
+        if x == 0.0 || x == f64::NEG_INFINITY || (x < 0.0 && x.fract() == 0.0) || (v.is_infinite() && x.is_finite()) {
+            return Err("value out of range: overflow".to_string());
+        }
+        Ok(float_value(v))
+    }),
+    f("LGAMMA", (1, 1), f64_, |a| {
+        let x = float_of(&a[0])?;
+        let v = c_math(x, lgamma);
+        if v.is_infinite() && x.is_finite() { Err("value out of range: overflow".to_string()) } else { Ok(float_value(v)) }
+    }),
+    f("WIDTH_BUCKET", (2, 2), i32_, width_bucket_of),
+    f("TO_BIN", (1, 1), text_, |a| based(&a[0], 1)),
+    f("TO_OCT", (1, 1), text_, |a| based(&a[0], 3)),
+    f("TO_NUMBER", (2, 2), numeric_, to_number),
+    volatile("RANDOM", (2, 2), random_range_type, random_range),
+    volatile("RANDOM_NORMAL", (0, 2), f64_, random_normal),
+    // Text.
+    f("NORMALIZE", (1, 2), text_, |a| Ok(text_value(normalized(&text_of(&a[0]), a.get(1))?))),
+    f("IS_NORMALIZED", (1, 2), bool_, |a| {
+        let text = text_of(&a[0]);
+        Ok(bool_value(normalized(&text, a.get(1))? == text))
+    }),
+    f("PARSE_IDENT", (1, 2), array_, parse_ident),
+    nullable("QUOTE_NULLABLE", (1, 1), text_, |a| {
+        if a[0].is_null() { Ok(text_value("NULL".to_string())) } else { call(PgFunc::QuoteLiteral, a) }
+    }),
+    f("UNISTR", (1, 1), text_, |a| unistr(&text_of(&a[0])).map(text_value)),
+    f("CASEFOLD", (1, 1), text_, |a| Ok(text_value(pg_lower(&text_of(&a[0])).replace('ß', "ss").replace('ς', "σ")))),
+    f("__RDB_SUBSTRING_REGEX", (2, 2), text_, |a| substring_regex(&text_of(&a[0]), &text_of(&a[1]))),
+    nullable("__RDB_SUBSTRING_SIMILAR", (3, 3), text_, substring_similar),
+    f("REGEXP_INSTR", (2, 7), i32_, regexp_instr),
+    f("REGEXP_MATCH", (2, 3), array_, regexp_match),
+    f("__RDB_REGEXP_REPLACE_FROM", (4, 6), text_, regexp_replace_from),
+    // Dates and times.
+    f("DATE_BIN", (3, 3), as_second, |a| bin(&a[0], &a[1], timestamp_of(&a[2])?)),
+    f("MAKE_TIME", (3, 3), time_, make_time),
+    f("MAKE_TIMESTAMPTZ", (6, 7), stamp_, make_timestamptz),
+    f("__RDB_DATE_SHIFT", (3, 4), stamp_, date_shift),
+    // TimescaleDB's: the start of the `width`-long bucket `at` falls in,
+    // counted from 2000-01-03, a Monday, or for months from 2000-01-01.
+    f("TIME_BUCKET", (2, 3), as_second, time_bucket),
+    // DuckDB's: how many boundaries of the unit lie between two instants.
+    f("DATE_DIFF", (3, 3), i64_, date_diff),
+    // Arrays.
+    nullable("ARRAY_POSITIONS", (2, 2), array_, array_positions),
+    f("ARRAY_REVERSE", (1, 1), array_, array_reverse),
+    f("ARRAY_SORT", (1, 3), array_, array_sort),
+    f("ARRAY_TO_JSON", (1, 2), json_, |a| Ok(data(array_json(&a[0])?.into_bytes(), DbType::JSONTEXT))),
+    nullable("__RDB_ARRAY_NESTED", (1, ANY), array_, array_nested),
+    // `x IN (SELECT …)` over a long list (`rql::key_set`).
+    f("__RDB_IN_KEYS", (2, 2), bool_, |a| {
+        let (key, id) = (int_of(&a[0], "the value")?, int_of(&a[1], "the list")?);
+        Ok(crate::core::rql::key_set::test(id as u64, key)?.map_or(Value::Null, bool_value))
+    }),
+    // Documents.
+    // `JSON_ARRAY(…)` and `JSON_OBJECT(…)` with ABSENT ON NULL.
+    nullable("__RDB_JSON_ARRAY", (0, ANY), json_, |a| call(PgFunc::JsonBuildArrayText, &present(a, 1))),
+    nullable("__RDB_JSON_ARRAY_B", (0, ANY), jsonb_, |a| call(PgFunc::JsonBuildArray, &present(a, 1))),
+    nullable("__RDB_JSON_OBJECT", (0, ANY), json_, |a| call(PgFunc::JsonBuildObjectText, &present(a, 2))),
+    nullable("__RDB_JSON_OBJECT_B", (0, ANY), jsonb_, |a| call(PgFunc::JsonBuildObject, &present(a, 2))),
+    f("JSON_OBJECT", (1, 2), json_, |a| Ok(data(object_of_texts(a, " : ")?.into_bytes(), DbType::JSONTEXT))),
+    f("JSONB_OBJECT", (1, 2), jsonb_, |a| Ok(data(jsonb::encode_text(&object_of_texts(a, ": ")?)?, DbType::JSONB))),
+    f("JSONB_EXTRACT_PATH", (1, ANY), jsonb_, |a| extract_path(a, false, false)),
+    f("JSONB_EXTRACT_PATH_TEXT", (1, ANY), text_, |a| extract_path(a, true, false)),
+    f("JSON_EXTRACT_PATH", (1, ANY), json_, |a| extract_path(a, false, true)),
+    f("JSON_EXTRACT_PATH_TEXT", (1, ANY), text_, |a| extract_path(a, true, true)),
+    nullable("JSONB_SET_LAX", (3, 5), jsonb_, jsonb_set_lax),
+    f("JSONB_PATH_EXISTS", (2, 4), bool_, |a| path_call(a, |p, d, v, silent| p.exists(d, v, silent).map(bool_or_null))),
+    f("JSONB_PATH_MATCH", (2, 4), bool_, |a| path_call(a, |p, d, v, silent| p.matches(d, v, silent).map(bool_or_null))),
+    f("JSONB_PATH_QUERY_ARRAY", (2, 4), jsonb_, |a| {
+        path_call(a, |p, d, v, silent| Ok(data(jsonpath::array_of(&silenced(p.query(d, v), silent)?), DbType::JSONB)))
+    }),
+    f("JSONB_PATH_QUERY_FIRST", (2, 4), jsonb_, |a| {
+        path_call(a, |p, d, v, silent| {
+            Ok(silenced(p.query(d, v), silent)?.into_iter().next().map_or(Value::Null, |i| data(i, DbType::JSONB)))
+        })
+    }),
+    f("__RDB_PATH_EXISTS", (2, 2), bool_, |a| Ok(bool_or_null(path_of(&a[1])?.exists(&jsonb_of(&a[0])?, None, true)?))),
+    f("__RDB_PATH_MATCH", (2, 2), bool_, |a| Ok(bool_or_null(path_of(&a[1])?.matches(&jsonb_of(&a[0])?, None, true)?))),
+    f("JSONB_DELETE", (2, 2), jsonb_, jsonb_delete),
+    f("JSONB_DELETE_PATH", (2, 2), jsonb_, |a| {
+        Ok(data(jsonpath::without_path(&jsonb_of(&a[0])?, &json_path_of(&a[1])?)?, DbType::JSONB))
+    }),
+    nullable("__RDB_IS_JSON", (3, 3), bool_, is_json),
+    nullable("__RDB_JSON_VALUE", (4, 6), text_, |a| sql_json(a, Wanted::Value)),
+    nullable("__RDB_JSON_QUERY", (4, 8), jsonb_, |a| sql_json(a, Wanted::Query)),
+    nullable("__RDB_JSON_EXISTS", (4, 4), bool_, |a| sql_json(a, Wanted::Exists)),
+    f("JSON_SCALAR", (1, 1), json_, |a| {
+        Ok(data(
+            match &a[0] {
+                Value::Data { db_type: DbType::ARRAY, .. } => return Err("cannot cast type array to json scalar".to_string()),
+                v => json_of(v)?,
+            }
+            .into_bytes(),
+            DbType::JSONTEXT,
+        ))
+    }),
+    f("JSON_SERIALIZE", (1, 1), text_, |a| Ok(text_value(text_of(&a[0])))),
+    // Networks.
+    f("MASKLEN", (1, 1), i32_, |a| inet_of(&a[0]).map(|n| i32_value(n[17] as i32))),
+    f("FAMILY", (1, 1), i32_, |a| inet_of(&a[0]).map(|n| i32_value(n[0] as i32))),
+    f("NETWORK", (1, 1), cidr_, |a| inet_of(&a[0]).map(|n| data(masked(n, n[17], false).to_vec(), DbType::CIDR))),
+    f("BROADCAST", (1, 1), inet_, |a| inet_of(&a[0]).map(|n| data(masked(n, n[17], true).to_vec(), DbType::INET))),
+    f("NETMASK", (1, 1), inet_, |a| inet_of(&a[0]).map(|n| data(mask_of(n, true).to_vec(), DbType::INET))),
+    f("HOSTMASK", (1, 1), inet_, |a| inet_of(&a[0]).map(|n| data(mask_of(n, false).to_vec(), DbType::INET))),
+    f("SET_MASKLEN", (2, 2), |t| if t.first() == Some(&DbType::CIDR) { DbType::CIDR } else { DbType::INET }, set_masklen),
+    f("INET_SAME_FAMILY", (2, 2), bool_, |a| Ok(bool_value(inet_of(&a[0])?[0] == inet_of(&a[1])?[0]))),
+    f("INET_MERGE", (2, 2), cidr_, inet_merge),
+    // Full text.
+    f("STRIP", (1, 1), vector_, |a| {
+        let mut entries = ts::parse_tsvector(&text_of(&a[0]))?;
+        entries.iter_mut().for_each(|e| e.positions.clear());
+        Ok(vector_value(&entries))
+    }),
+    f("NUMNODE", (1, 1), i32_, |a| ts::query_nodes(&text_of(&a[0])).map(|n| i32_value(n as i32))),
+    f("QUERYTREE", (1, 1), text_, |a| ts::query_tree(&text_of(&a[0])).map(text_value)),
+    f("TS_DELETE", (2, 2), vector_, ts_delete),
+    f("TS_FILTER", (2, 2), vector_, ts_filter),
+    // A vector's lexemes and how often each is in it, for `ts_stat`.
+    f("__RDB_LEXEME_COUNTS", (1, 1), jsonb_, |a| {
+        let entries = ts::parse_tsvector(&text_of(&a[0]))?;
+        let counts: Vec<String> =
+            entries.iter().map(|e| format!("{}: {}", json_string(&e.lexeme), e.positions.len().max(1))).collect();
+        Ok(data(jsonb::encode_text(&format!("{{{}}}", counts.join(", ")))?, DbType::JSONB))
+    }),
+    f("ARRAY_TO_TSVECTOR", (1, 1), vector_, array_to_tsvector),
+    f("TSQUERY_PHRASE", (2, 3), text_, |a| {
+        let distance = a.get(2).map(|d| int_of(d, "the distance")).transpose()?.unwrap_or(1);
+        ts::phrase_tsquery(&text_of(&a[0]), &text_of(&a[1]), distance).map(text_value)
+    }),
+    f("TS_HEADLINE", (2, 4), text_, ts_headline),
+    f("TS_RANK_CD", (2, 4), |_| DbType::F32, ts_rank_cd),
+    // Sizes and shapes.
+    f("PG_SIZE_PRETTY", (1, 1), text_, |a| size_pretty(&a[0]).map(text_value)),
+    f("PG_SIZE_BYTES", (1, 1), i64_, |a| size_bytes(&text_of(&a[0])).map(i64_value)),
+    f("AREA", (1, 1), f64_, area),
+    f("CENTER", (1, 1), point_, center),
+    f("DIAMETER", (1, 1), f64_, |a| radius_of(&a[0]).map(|r| float_value(2.0 * r))),
+    f("RADIUS", (1, 1), f64_, |a| radius_of(&a[0]).map(float_value)),
+    // What `more_syntax` writes its spellings to.
+    f("__RDB_JULIAN", (1, 1), numeric_, julian),
+    nullable("__RDB_RECORD_JSON", (0, ANY), json_, record_json),
+    f("__RDB_OBJECT_AGG", (4, 4), |_| DbType::JSONTEXT, |a| object_agg(a, false)),
+    f("__RDB_OBJECT_AGG_B", (4, 4), jsonb_, |a| object_agg(a, true)),
+    f("__RDB_REGRESSION", (3, 3), f64_, regression),
+    f("__RDB_RANGE_INTERSECT", (2, 2), as_first, range_intersect),
+    // `TRY_CAST(x AS type)`, SQL Server's and DuckDB's: the text of what the
+    // cast gives, NULL where it fails.
+    f("__RDB_TRY_CAST", (2, 2), text_, try_cast),
+    // Other databases' names for what PostgreSQL spells otherwise.
+    f("LOG2", (1, 1), f64_, |a| {
+        let x = float_of(&a[0])?;
+        if x == 0.0 {
+            return Err("cannot take logarithm of zero".to_string());
+        }
+        if x < 0.0 {
+            return Err("cannot take logarithm of a negative number".to_string());
+        }
+        Ok(float_value(x.log2()))
+    }),
+    f("ENDS_WITH", (2, 2), bool_, |a| Ok(bool_value(text_of(&a[0]).ends_with(&text_of(&a[1]))))),
+];
+
+/// The entry `upper` names, called with `n` arguments: `Some(Err(()))` for
+/// one that takes another number of them.
+pub fn find(upper: &str, n: usize) -> Option<Result<u16, ()>> {
+    let index = by_name().get(upper)?;
+    let found = index.iter().find(|i| {
+        let (least, most) = MORE[**i as usize].args;
+        (least..=most).contains(&n)
+    });
+    Some(found.copied().ok_or(()))
+}
+
+fn by_name() -> &'static std::collections::HashMap<&'static str, Vec<u16>> {
+    static INDEX: std::sync::OnceLock<std::collections::HashMap<&'static str, Vec<u16>>> = std::sync::OnceLock::new();
+    INDEX.get_or_init(|| {
+        let mut index: std::collections::HashMap<&'static str, Vec<u16>> = std::collections::HashMap::new();
+        for (i, entry) in MORE.iter().enumerate() {
+            index.entry(entry.name).or_default().push(i as u16);
+        }
+        index
+    })
+}
+
+/// Whether a call of this name is one of these, in any case.
+pub fn is_name(name: &str) -> bool {
+    name.len() <= 32 && by_name().contains_key(name.to_ascii_uppercase().as_str())
+}
+
+pub fn answers(index: u16, types: &[DbType]) -> DbType {
+    (MORE[index as usize].answers)(types)
+}
+
+/// Whether a call answers a timestamp when its second argument is one.
+pub fn is_of_its_second(index: u16) -> bool {
+    matches!(MORE[index as usize].name, "DATE_BIN" | "TIME_BUCKET")
+}
+
+pub fn eval(index: u16, args: &[Value]) -> Result<Value, String> {
+    let entry = &MORE[index as usize];
+    if entry.strict && args.iter().any(Value::is_null) {
+        return Ok(Value::Null);
+    }
+    (entry.eval)(args)
+}
+
+// ---------------------------------------------------------------------------
+
+fn i32_value(v: i32) -> Value {
+    data(v.to_le_bytes().to_vec(), DbType::I32)
+}
+
+fn i64_value(v: i64) -> Value {
+    data(v.to_le_bytes().to_vec(), DbType::I64)
+}
+
+fn bool_value(b: bool) -> Value {
+    data(vec![b as u8], DbType::BOOL)
+}
+
+fn bool_or_null(b: Option<bool>) -> Value {
+    b.map_or(Value::Null, bool_value)
+}
+
+/// A `bytea`'s bytes, or a text's.
+fn octets(v: &Value) -> Vec<u8> {
+    match v {
+        Value::Data { db_type: DbType::BYTEA, .. } => bytea_argument(v),
+        other => text_of(other).into_bytes(),
+    }
+}
+
+fn bit_length(a: &[Value]) -> Result<Value, String> {
+    if let Value::Data { bytes, db_type: DbType::BIT } = &a[0] {
+        return Ok(i32_value(bits_of(bytes).ok_or("could not read the bit string")?.0 as i32));
+    }
+    Ok(i32_value(octets(&a[0]).len() as i32 * 8))
+}
+
+fn set_byte(a: &[Value]) -> Result<Value, String> {
+    let mut bytes = bytea_argument(&a[0]);
+    let (at, v) = (int_of(&a[1], "the index")?, int_of(&a[2], "the new value")?);
+    let n = bytes.len();
+    *usize::try_from(at).ok().and_then(|at| bytes.get_mut(at)).ok_or_else(|| out_of_index(at, n))? = v as u8;
+    Ok(data(bytes, DbType::BYTEA))
+}
+
+fn out_of_index(at: i64, n: usize) -> String {
+    format!("index {at} out of valid range, 0..{}", n as i64 - 1)
+}
+
+fn get_bit(a: &[Value]) -> Result<Value, String> {
+    let at = int_of(&a[1], "the index")?;
+    if is_bit(&a[0]) {
+        let Value::Data { bytes, .. } = &a[0] else { return Ok(Value::Null) };
+        let (n, bits) = bits_of(bytes).ok_or("could not read the bit string")?;
+        let bit = usize::try_from(at).ok().and_then(|at| bits.get(at));
+        return bit.map(|b| i32_value(*b as i32)).ok_or_else(|| format!("bit index {at} out of valid range (0..{})", n as i64 - 1));
+    }
+    let bytes = bytea_argument(&a[0]);
+    let n = bytes.len() * 8;
+    if at < 0 || at >= n as i64 {
+        return Err(out_of_index(at, n));
+    }
+    Ok(i32_value((bytes[at as usize / 8] >> (at % 8) & 1) as i32))
+}
+
+fn set_bit(a: &[Value]) -> Result<Value, String> {
+    let (at, v) = (int_of(&a[1], "the index")?, int_of(&a[2], "the new value")?);
+    if !(0..=1).contains(&v) {
+        return Err("new bit must be 0 or 1".to_string());
+    }
+    if is_bit(&a[0]) {
+        let Value::Data { bytes, .. } = &a[0] else { return Ok(Value::Null) };
+        let (n, mut bits) = bits_of(bytes).ok_or("could not read the bit string")?;
+        let bit = usize::try_from(at).ok().and_then(|at| bits.get_mut(at));
+        *bit.ok_or_else(|| format!("bit index {at} out of valid range (0..{})", n as i64 - 1))? = v == 1;
+        return Ok(bit_value(&bits));
+    }
+    let mut bytes = bytea_argument(&a[0]);
+    let n = bytes.len() * 8;
+    if at < 0 || at >= n as i64 {
+        return Err(out_of_index(at, n));
+    }
+    let (byte, bit) = (at as usize / 8, at % 8);
+    bytes[byte] = bytes[byte] & !(1 << bit) | (v as u8) << bit;
+    Ok(data(bytes, DbType::BYTEA))
+}
+
+fn bit_count(a: &[Value]) -> Result<Value, String> {
+    if is_bit(&a[0]) {
+        let Value::Data { bytes, .. } = &a[0] else { return Ok(Value::Null) };
+        let (_, bits) = bits_of(bytes).ok_or("could not read the bit string")?;
+        return Ok(i64_value(bits.iter().filter(|b| **b).count() as i64));
+    }
+    Ok(i64_value(bytea_argument(&a[0]).iter().map(|b| b.count_ones() as i64).sum()))
+}
+
+/// A reflected CRC-32 under `polynomial`.
+fn crc(bytes: &[u8], polynomial: u32) -> u32 {
+    let mut crc = !0u32;
+    for b in bytes {
+        crc ^= *b as u32;
+        for _ in 0..8 {
+            crc = crc >> 1 ^ (polynomial & (crc & 1).wrapping_neg());
+        }
+    }
+    !crc
+}
+
+/// PostgreSQL's `hash_bytes_extended` (Jenkins' lookup3, read little-endian):
+/// the two halves it gives, the low one being `hash_bytes` when the seed is
+/// zero.
+fn hash_bytes(key: &[u8], seed: u64) -> (u32, u32) {
+    fn mix(a: &mut u32, b: &mut u32, c: &mut u32) {
+        *a = a.wrapping_sub(*c) ^ c.rotate_left(4);
+        *c = c.wrapping_add(*b);
+        *b = b.wrapping_sub(*a) ^ a.rotate_left(6);
+        *a = a.wrapping_add(*c);
+        *c = c.wrapping_sub(*b) ^ b.rotate_left(8);
+        *b = b.wrapping_add(*a);
+        *a = a.wrapping_sub(*c) ^ c.rotate_left(16);
+        *c = c.wrapping_add(*b);
+        *b = b.wrapping_sub(*a) ^ a.rotate_left(19);
+        *a = a.wrapping_add(*c);
+        *c = c.wrapping_sub(*b) ^ b.rotate_left(4);
+        *b = b.wrapping_add(*a);
+    }
+    fn last(a: &mut u32, b: &mut u32, c: &mut u32) {
+        *c = (*c ^ *b).wrapping_sub(b.rotate_left(14));
+        *a = (*a ^ *c).wrapping_sub(c.rotate_left(11));
+        *b = (*b ^ *a).wrapping_sub(a.rotate_left(25));
+        *c = (*c ^ *b).wrapping_sub(b.rotate_left(16));
+        *a = (*a ^ *c).wrapping_sub(c.rotate_left(4));
+        *b = (*b ^ *a).wrapping_sub(a.rotate_left(14));
+        *c = (*c ^ *b).wrapping_sub(b.rotate_left(24));
+    }
+    let start = 0x9e37_79b9u32.wrapping_add(key.len() as u32).wrapping_add(3_923_095);
+    let (mut a, mut b, mut c) = (start, start, start);
+    if seed != 0 {
+        a = a.wrapping_add((seed >> 32) as u32);
+        b = b.wrapping_add(seed as u32);
+        mix(&mut a, &mut b, &mut c);
+    }
+    let word = |k: &[u8], at: usize| u32::from_le_bytes([k[at], k[at + 1], k[at + 2], k[at + 3]]);
+    let mut rest = key;
+    while rest.len() >= 12 {
+        a = a.wrapping_add(word(rest, 0));
+        b = b.wrapping_add(word(rest, 4));
+        c = c.wrapping_add(word(rest, 8));
+        mix(&mut a, &mut b, &mut c);
+        rest = &rest[12..];
+    }
+    // The lowest byte of `c` is the length's.
+    for (i, byte) in rest.iter().enumerate() {
+        let v = *byte as u32;
+        match i {
+            0..=3 => a = a.wrapping_add(v << (8 * i)),
+            4..=7 => b = b.wrapping_add(v << (8 * (i - 4))),
+            _ => c = c.wrapping_add(v << (8 * (i - 7))),
+        }
+    }
+    last(&mut a, &mut b, &mut c);
+    (b, c)
+}
+
+// The C library's, which the standard library links already.
+unsafe extern "C" {
+    fn erf(x: f64) -> f64;
+    fn erfc(x: f64) -> f64;
+    fn tgamma(x: f64) -> f64;
+    fn lgamma(x: f64) -> f64;
+}
+
+fn c_math(x: f64, function: unsafe extern "C" fn(f64) -> f64) -> f64 {
+    // SAFETY: each takes a double by value and reads nothing else.
+    unsafe { function(x) }
+}
+
+fn degrees(v: &Value, function: fn(f64) -> f64) -> Result<Value, String> {
+    let x = float_of(v)?;
+    if x.is_infinite() {
+        return Err("input is out of range".to_string());
+    }
+    Ok(float_value(if x.is_nan() { x } else { function(x) }))
+}
+
+fn inverse_degrees(v: &Value, function: fn(f64) -> f64) -> Result<Value, String> {
+    let x = float_of(v)?;
+    if x.is_nan() {
+        return Ok(float_value(x));
+    }
+    if !(-1.0..=1.0).contains(&x) {
+        return Err("input is out of range".to_string());
+    }
+    Ok(float_value(function(x)))
+}
+
+/// `sin` of `x` degrees in 0..=30, exact at 0 and 30.
+fn sind_low(x: f64) -> f64 {
+    x.to_radians().sin() / 30f64.to_radians().sin() / 2.0
+}
+
+/// `cos` of `x` degrees in 0..=60, exact at 0 and 60.
+fn cosd_low(x: f64) -> f64 {
+    1.0 - (1.0 - x.to_radians().cos()) / (1.0 - 60f64.to_radians().cos()) / 2.0
+}
+
+fn sind_quadrant(x: f64) -> f64 {
+    if x <= 30.0 { sind_low(x) } else { cosd_low(90.0 - x) }
+}
+
+fn cosd_quadrant(x: f64) -> f64 {
+    if x <= 60.0 { cosd_low(x) } else { sind_low(90.0 - x) }
+}
+
+fn sind(x: f64) -> f64 {
+    let mut x = x % 360.0;
+    let mut sign = 1.0;
+    if x < 0.0 {
+        x = -x;
+        sign = -sign;
+    }
+    if x > 180.0 {
+        x = 360.0 - x;
+        sign = -sign;
+    }
+    sign * sind_quadrant(if x > 90.0 { 180.0 - x } else { x })
+}
+
+fn cosd(x: f64) -> f64 {
+    let mut x = (x % 360.0).abs();
+    if x > 180.0 {
+        x = 360.0 - x;
+    }
+    if x > 90.0 { -cosd_quadrant(180.0 - x) } else { cosd_quadrant(x) }
+}
+
+fn tand(x: f64) -> f64 {
+    let mut x = x % 360.0;
+    let mut sign = 1.0;
+    if x < 0.0 {
+        x = -x;
+        sign = -sign;
+    }
+    if x > 180.0 {
+        x = 360.0 - x;
+        sign = -sign;
+    }
+    if x > 90.0 {
+        x = 180.0 - x;
+        sign = -sign;
+    }
+    let one = sind_quadrant(45.0) / cosd_quadrant(45.0);
+    let v = sign * (sind_quadrant(x) / cosd_quadrant(x) / one);
+    if v == 0.0 { 0.0 } else { v }
+}
+
+fn cotd(x: f64) -> f64 {
+    let mut x = x % 360.0;
+    let mut sign = 1.0;
+    if x < 0.0 {
+        x = -x;
+        sign = -sign;
+    }
+    if x > 180.0 {
+        x = 360.0 - x;
+        sign = -sign;
+    }
+    if x > 90.0 {
+        x = 180.0 - x;
+        sign = -sign;
+    }
+    let one = cosd_quadrant(45.0) / sind_quadrant(45.0);
+    let v = sign * (cosd_quadrant(x) / sind_quadrant(x) / one);
+    if v == 0.0 { 0.0 } else { v }
+}
+
+fn asind(x: f64) -> f64 {
+    let quadrant = |x: f64| {
+        if x <= 0.5 { x.asin() / 0.5f64.asin() * 30.0 } else { 90.0 - x.acos() / 0.5f64.acos() * 60.0 }
+    };
+    if x >= 0.0 { quadrant(x) } else { -quadrant(-x) }
+}
+
+fn atand(x: f64) -> f64 {
+    x.atan() / 1.0f64.atan() * 45.0
+}
+
+fn width_bucket_of(a: &[Value]) -> Result<Value, String> {
+    let Value::Data { bytes: raw, db_type: DbType::ARRAY } = &a[1] else {
+        return Err("function width_bucket(anycompatible, text) does not exist".to_string());
+    };
+    let (oid, dims, thresholds) = codec::decode_array_dims(raw).ok_or("could not read the array")?;
+    if dims.len() > 1 {
+        return Err("thresholds must be one-dimensional array".to_string());
+    }
+    let operand = text_of(&a[0]);
+    // How many of the thresholds the operand has reached.
+    let mut reached = 0;
+    for t in &thresholds {
+        let t = t.ok_or("thresholds array must not contain NULLs")?;
+        if codec::compare_array_elements(oid, operand.as_bytes(), t) == std::cmp::Ordering::Less {
+            break;
+        }
+        reached += 1;
+    }
+    Ok(i32_value(reached))
+}
+
+/// `to_bin`, `to_oct`: the integer's two's complement, `bits` at a time.
+fn based(v: &Value, bits: u32) -> Result<Value, String> {
+    let n = int_of(v, "the value")?;
+    let wide = matches!(v, Value::Data { db_type: DbType::I64 | DbType::U64 | DbType::U32, .. });
+    let n = if wide { n as u64 } else { n as i32 as u32 as u64 };
+    Ok(text_value(if bits == 1 { format!("{n:b}") } else { format!("{n:o}") }))
+}
+
+/// `to_number(text, template)`: the digits the template places, and a sign.
+fn to_number(a: &[Value]) -> Result<Value, String> {
+    let (text, template) = (text_of(&a[0]), text_of(&a[1]).to_ascii_uppercase());
+    let text: Vec<char> = text.chars().collect();
+    let t: Vec<char> = template.chars().collect();
+    let (mut at, mut i) = (0usize, 0usize);
+    let (mut digits, mut negative, mut point, mut shift) = (String::new(), false, false, 0u32);
+    let leading_space = |at: &mut usize| {
+        while text.get(*at) == Some(&' ') {
+            *at += 1;
+        }
+    };
+    let starts = |i: usize, w: &str| w.chars().enumerate().all(|(k, c)| t.get(i + k) == Some(&c));
+    let has_sign_word = template.contains('S') || template.contains("MI") || template.contains("PL") || template.contains("SG");
+    leading_space(&mut at);
+    while i < t.len() {
+        if starts(i, "FM") || starts(i, "TH") {
+            i += 2;
+            continue;
+        }
+        if starts(i, "PR") {
+            if matches!(text.get(at), Some('>')) {
+                at += 1;
+            }
+            i += 2;
+            continue;
+        }
+        if starts(i, "MI") || starts(i, "PL") || starts(i, "SG") || t[i] == 'S' {
+            match text.get(at) {
+                Some('-') => {
+                    negative = true;
+                    at += 1;
+                }
+                Some('+') => at += 1,
+                _ => {}
+            }
+            i += if t[i] == 'S' && !starts(i, "SG") { 1 } else { 2 };
+            continue;
+        }
+        match t[i] {
+            '9' | '0' => {
+                if digits.is_empty() {
+                    leading_space(&mut at);
+                    match text.get(at) {
+                        Some('-') if !has_sign_word => {
+                            negative = true;
+                            at += 1;
+                        }
+                        Some('+') if !has_sign_word => at += 1,
+                        Some('<') if template.contains("PR") => {
+                            negative = true;
+                            at += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                match text.get(at) {
+                    Some(c) if c.is_ascii_digit() => {
+                        digits.push(*c);
+                        at += 1;
+                    }
+                    // Fewer digits than places before the point: the point
+                    // is met early and the place left empty.
+                    _ => {}
+                }
+            }
+            '.' | 'D' => {
+                if text.get(at) == Some(&'.') {
+                    at += 1;
+                    digits.push('.');
+                    point = true;
+                }
+            }
+            ',' | 'G' => {
+                if text.get(at) == Some(&',') {
+                    at += 1;
+                }
+            }
+            'V' => shift = t[i + 1..].iter().filter(|c| matches!(c, '9' | '0')).count() as u32,
+            'L' => {
+                if text.get(at).is_some_and(|c| !c.is_ascii_digit() && !matches!(c, '-' | '+' | '.' | ',')) {
+                    at += 1;
+                }
+            }
+            '"' => {
+                i += 1;
+                while i < t.len() && t[i] != '"' {
+                    at += 1;
+                    i += 1;
+                }
+            }
+            _ => at += 1,
+        }
+        i += 1;
+    }
+    if !digits.bytes().any(|b| b.is_ascii_digit()) {
+        return Err(format!("invalid input syntax for type numeric: \"{}\"", text_of(&a[0])));
+    }
+    // The declared places after the point, as the template writes them.
+    let places = match template.split_once(['.', 'D']) {
+        Some((_, after)) => after.chars().filter(|c| matches!(c, '9' | '0')).count() as u32,
+        None => 0,
+    };
+    let _ = point;
+    let written = if digits.starts_with('.') { format!("0{digits}") } else { digits };
+    let mut n = pgn::parse_text(written.trim_end_matches('.')).ok_or("invalid input syntax for type numeric")?;
+    if shift > 0 {
+        n = n.div(PgNum::int(10i128.pow(shift.min(30))))?.ok_or("numeric field overflow")?;
+        n = PgNum::trimmed(n.m, n.s);
+    } else {
+        n = n.round_to(places.min(n.s)).ok_or("numeric field overflow")?;
+    }
+    if negative {
+        n = PgNum::int(0).sub(n).ok_or("numeric field overflow")?;
+    }
+    Ok(numeric_value(n))
+}
+
+fn random_range(a: &[Value]) -> Result<Value, String> {
+    use rand::RngExt;
+    let mut rng = rand::rng();
+    let kinds: Vec<DbType> = a.iter().filter_map(|v| v.db_type().cloned()).collect();
+    match random_range_type(&kinds) {
+        DbType::DECIMAL => {
+            let (lo, hi) = (numeric_of(&a[0])?, numeric_of(&a[1])?);
+            let scale = lo.s.max(hi.s);
+            let (lo, hi) = (lo.units_at(scale).ok_or("numeric field overflow")?, hi.units_at(scale).ok_or("numeric field overflow")?);
+            if lo > hi {
+                return Err("lower bound must be less than or equal to upper bound".to_string());
+            }
+            Ok(numeric_value(PgNum::new(rng.random_range(lo..=hi), scale).ok_or("numeric field overflow")?))
+        }
+        kind => {
+            let (lo, hi) = (int_of(&a[0], "the lower bound")?, int_of(&a[1], "the upper bound")?);
+            if lo > hi {
+                return Err("lower bound must be less than or equal to upper bound".to_string());
+            }
+            let v = rng.random_range(lo..=hi);
+            Ok(if kind == DbType::I64 { i64_value(v) } else { i32_value(v as i32) })
+        }
+    }
+}
+
+fn random_normal(a: &[Value]) -> Result<Value, String> {
+    use rand::RngExt;
+    let mean = a.first().map(float_of).transpose()?.unwrap_or(0.0);
+    let deviation = a.get(1).map(float_of).transpose()?.unwrap_or(1.0);
+    let mut rng = rand::rng();
+    // Box and Muller's; the first is kept off zero, whose logarithm is not.
+    let (u, v): (f64, f64) = (1.0 - rng.random::<f64>(), rng.random());
+    Ok(float_value(mean + deviation * (-2.0 * u.ln()).sqrt() * (std::f64::consts::TAU * v).cos()))
+}
+
+fn normalized(text: &str, form: Option<&Value>) -> Result<String, String> {
+    use unicode_normalization::UnicodeNormalization;
+    let form = form.map_or("NFC".to_string(), |f| text_of(f).to_ascii_uppercase());
+    Ok(match form.as_str() {
+        "NFC" => text.nfc().collect(),
+        "NFD" => text.nfd().collect(),
+        "NFKC" => text.nfkc().collect(),
+        "NFKD" => text.nfkd().collect(),
+        other => return Err(format!("invalid normalization form: {}", other.to_ascii_lowercase())),
+    })
+}
+
+fn text_array(items: &[String]) -> Value {
+    let dims = [items.len()];
+    data(
+        codec::build_array_dims(25, if items.is_empty() { &[] } else { &dims }, items.iter().map(|i| Some(i.as_bytes()))),
+        DbType::ARRAY,
+    )
+}
+
+fn parse_ident(a: &[Value]) -> Result<Value, String> {
+    let text = text_of(&a[0]);
+    let strict = a.get(1).map(bool_argument).transpose()?.unwrap_or(true);
+    let invalid = |why: &str| {
+        if why.is_empty() {
+            format!("string is not a valid identifier: \"{text}\"")
+        } else {
+            format!("string is not a valid identifier: \"{text}\": {why}")
+        }
+    };
+    let mut names = Vec::new();
+    let mut rest = text.trim_start();
+    loop {
+        if let Some(quoted) = rest.strip_prefix('"') {
+            let (mut name, mut closed) = (String::new(), None);
+            let mut chars = quoted.char_indices().peekable();
+            while let Some((i, c)) = chars.next() {
+                if c != '"' {
+                    name.push(c);
+                } else if chars.peek().is_some_and(|(_, n)| *n == '"') {
+                    chars.next();
+                    name.push('"');
+                } else {
+                    closed = Some(i + 1);
+                    break;
+                }
+            }
+            let end = closed.ok_or_else(|| invalid("String has unclosed double quotes."))?;
+            if name.is_empty() {
+                return Err(invalid("Quoted identifier must not be empty."));
+            }
+            names.push(name);
+            rest = &quoted[end..];
+        } else {
+            let starts = |c: char| c == '_' || c.is_alphabetic();
+            let end = rest.find(|c: char| !(starts(c) || c.is_ascii_digit() || c == '$')).unwrap_or(rest.len());
+            if end == 0 || !rest.starts_with(starts) {
+                return Err(invalid(if names.is_empty() && !rest.starts_with('.') { "" } else { "No valid identifier before \".\"." }));
+            }
+            names.push(rest[..end].to_ascii_lowercase());
+            rest = &rest[end..];
+        }
+        rest = rest.trim_start();
+        match rest.strip_prefix('.') {
+            Some(after) => {
+                rest = after.trim_start();
+                if rest.is_empty() {
+                    return Err(invalid("No valid identifier after \".\"."));
+                }
+            }
+            None if rest.is_empty() || !strict => break,
+            None => return Err(invalid("")),
+        }
+    }
+    Ok(text_array(&names))
+}
+
+fn unistr(text: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    let bad = || "invalid Unicode escape".to_string();
+    let mut high: Option<u32> = None;
+    while let Some(at) = rest.find('\\') {
+        if at > 0 && high.is_some() {
+            return Err("invalid Unicode surrogate pair".to_string());
+        }
+        out.push_str(&rest[..at]);
+        rest = &rest[at + 1..];
+        if let Some(after) = rest.strip_prefix('\\') {
+            out.push('\\');
+            rest = after;
+            continue;
+        }
+        let (skip, digits) = match rest.chars().next() {
+            Some('+') => (1, 6),
+            Some('u') => (1, 4),
+            Some('U') => (1, 8),
+            _ => (0, 4),
+        };
+        let hex = rest.get(skip..skip + digits).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit())).ok_or_else(bad)?;
+        let code = u32::from_str_radix(hex, 16).map_err(|_| bad())?;
+        rest = &rest[skip + digits..];
+        match (high.take(), code) {
+            (None, 0xD800..=0xDBFF) => high = Some(code),
+            (Some(h), 0xDC00..=0xDFFF) => {
+                out.push(char::from_u32(0x10000 + ((h - 0xD800) << 10) + (code - 0xDC00)).ok_or_else(bad)?)
+            }
+            (Some(_), _) | (None, 0xDC00..=0xDFFF) => return Err("invalid Unicode surrogate pair".to_string()),
+            (None, c) => out.push(char::from_u32(c).filter(|c| *c != '\0').ok_or("invalid Unicode code point")?),
+        }
+    }
+    if high.is_some() {
+        return Err("invalid Unicode surrogate pair".to_string());
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// The spans of `pattern`'s matches in `text` from its `start`th character.
+#[allow(clippy::type_complexity)]
+fn spans(name: &str, text: &str, pattern: &str, start: i64, flags: &str) -> Result<Vec<Vec<Option<(usize, usize)>>>, String> {
+    if start < 1 {
+        return Err(format!("invalid value for parameter \"start\": {start}"));
+    }
+    exact_boundaries(name, pattern)?;
+    let re = crate::core::rql::pg_regex::compile_cached(pattern, flags).map_err(|e| e.message())?;
+    let from = text.char_indices().nth(start as usize - 1).map_or(text.len(), |(b, _)| b);
+    re.spans(text, from)
+        .ok_or_else(|| format!("{name} over non-ASCII text with the pattern '{pattern}' is not supported yet"))
+}
+
+/// `substring(s FROM pattern)`: the first parenthesised part of the first
+/// match, or the whole match when the pattern has none.
+fn substring_regex(text: &str, pattern: &str) -> Result<Value, String> {
+    let found = spans("substring", text, pattern, 1, "")?;
+    Ok(match found.first() {
+        None => Value::Null,
+        Some(groups) => match if groups.len() > 1 { groups[1] } else { groups[0] } {
+            Some((a, b)) => text_value(text[a..b].to_string()),
+            None => Value::Null,
+        },
+    })
+}
+
+/// `x` cast to the type `a[1]` names, as the type's text; NULL when the cast
+/// fails. The value itself is cast (`3.7` to an integer is 4), and what it
+/// gives has to fit the type as written (`numeric(3, 1)`).
+fn try_cast(a: &[Value]) -> Result<Value, String> {
+    let name = text_of(&a[1]);
+    // A type that does not exist is an error, not a value that fails.
+    let reads = |text: &str| crate::core::rql::expr::input_is_valid(text, &name);
+    let text = match crate::core::rql::expr::cast_target(&name) {
+        Some(target) => match crate::core::rql::expr::cast(a[0].clone(), &target) {
+            Ok(value) => text_of(&value),
+            Err(_) => return reads("").map(|_| Value::Null),
+        },
+        None => text_of(&a[0]),
+    };
+    Ok(if reads(&text)? { text_value(text) } else { Value::Null })
+}
+
+/// `substring(s SIMILAR pattern ESCAPE e)`: the part of `s` between the
+/// pattern's two `e"` marks when the whole of it is like the pattern. The
+/// first part takes as little as it can and the second as much.
+fn substring_similar(a: &[Value]) -> Result<Value, String> {
+    if a.iter().any(Value::is_null) {
+        return Ok(Value::Null);
+    }
+    let (text, pattern, escape) = (text_of(&a[0]), text_of(&a[1]), text_of(&a[2]));
+    let mut escapes = escape.chars();
+    let escape = escapes.next();
+    if escapes.next().is_some() {
+        return Err("invalid escape string".to_string());
+    }
+    let mut parts = vec![String::new()];
+    let mut chars = pattern.chars();
+    while let Some(c) = chars.next() {
+        if Some(c) != escape {
+            parts.last_mut().expect("one").push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('"') => parts.push(String::new()),
+            next => {
+                let part = parts.last_mut().expect("one");
+                part.push(c);
+                part.extend(next);
+            }
+        }
+    }
+    if parts.len() > 3 {
+        return Err("SQL regular expression may not contain more than two escape-double-quote separators".to_string());
+    }
+    let is_like = |t: &str, p: &str| crate::core::similar_to::matches(t, p, escape);
+    if parts.len() == 1 {
+        return Ok(if is_like(&text, &parts[0])? { text_value(text) } else { Value::Null });
+    }
+    let (first, middle, last) = (&parts[0], &parts[1], parts.get(2).map_or("", String::as_str));
+    let ends: Vec<usize> = text.char_indices().map(|(i, _)| i).chain([text.len()]).collect();
+    // Every place the last part may start at, once, the latest first.
+    let mut tails = Vec::new();
+    for to in ends.iter().rev() {
+        stop_if_told()?;
+        if is_like(&text[*to..], last)? {
+            tails.push(*to);
+        }
+    }
+    for from in &ends {
+        stop_if_told()?;
+        if !is_like(&text[..*from], first)? {
+            continue;
+        }
+        for to in tails.iter().take_while(|to| *to >= from) {
+            stop_if_told()?;
+            if is_like(&text[*from..*to], middle)? {
+                return Ok(text_value(text[*from..*to].to_string()));
+            }
+        }
+    }
+    Ok(Value::Null)
+}
+
+/// The error of a statement told to stop (a timeout, a cancel), for a loop
+/// over the places in one value.
+fn stop_if_told() -> Result<(), String> {
+    crate::core::cancel::tripped().map_or(Ok(()), |reason| Err(reason.eval_error().to_string()))
+}
+
+fn regexp_instr(a: &[Value]) -> Result<Value, String> {
+    let (text, pattern) = (text_of(&a[0]), text_of(&a[1]));
+    let at = |i: usize, what: &str, or: i64| a.get(i).map(|v| int_of(v, what)).transpose().map(|v| v.unwrap_or(or));
+    let (start, nth, end) = (at(2, "the start", 1)?, at(3, "the occurrence", 1)?, at(4, "the end option", 0)?);
+    let flags = a.get(5).map(text_of).unwrap_or_default();
+    let group = at(6, "the subexpression", 0)?;
+    for (value, name, ok) in [(start, "start", start >= 1), (nth, "n", nth >= 1), (end, "endoption", (0..=1).contains(&end)), (group, "subexpr", group >= 0)] {
+        if !ok {
+            return Err(format!("invalid value for parameter \"{name}\": {value}"));
+        }
+    }
+    if flags.contains('g') {
+        return Err("regexp_instr() does not support the \"global\" option".to_string());
+    }
+    let found = spans("regexp_instr", &text, &pattern, start, &flags)?;
+    let span = found.get(nth as usize - 1).and_then(|g| g.get(group as usize).copied().flatten());
+    Ok(i32_value(span.map_or(0, |(from, to)| text[..if end == 1 { to } else { from }].chars().count() as i32 + 1)))
+}
+
+/// What `regexp_match` gives for one match: its groups, or all of it.
+pub(super) fn groups_value(text: &str, groups: &[Option<(usize, usize)>]) -> Value {
+    let wanted = if groups.len() > 1 { &groups[1..] } else { groups };
+    let dims = [wanted.len()];
+    data(codec::build_array_dims(25, &dims, wanted.iter().map(|g| g.map(|(a, b)| text[a..b].as_bytes()))), DbType::ARRAY)
+}
+
+/// The arguments in runs of `each`, without those whose last is NULL.
+fn present(a: &[Value], each: usize) -> Vec<Value> {
+    a.chunks(each).filter(|run| run.last().is_some_and(|v| !v.is_null())).flatten().cloned().collect()
+}
+
+fn regexp_match(a: &[Value]) -> Result<Value, String> {
+    let (text, flags) = (text_of(&a[0]), a.get(2).map(text_of).unwrap_or_default());
+    if flags.contains('g') {
+        return Err("regexp_match() does not support the \"global\" option".to_string());
+    }
+    let found = spans("regexp_match", &text, &text_of(&a[1]), 1, &flags)?;
+    Ok(found.first().map_or(Value::Null, |g| groups_value(&text, g)))
+}
+
+/// Every match's groups, or the first's without the flag `g`:
+/// `regexp_matches`, a row each.
+pub fn regexp_matches(a: &[Value]) -> Result<Vec<Value>, String> {
+    if a.iter().any(Value::is_null) {
+        return Ok(Vec::new());
+    }
+    let (text, flags) = (text_of(&a[0]), a.get(2).map(text_of).unwrap_or_default());
+    let found = spans("regexp_matches", &text, &text_of(&a[1]), 1, &flags.replace('g', ""))?;
+    let take = if flags.contains('g') { found.len() } else { 1 };
+    Ok(found.iter().take(take).map(|g| groups_value(&text, g)).collect())
+}
+
+/// `regexp_replace(s, pattern, replacement, start [, n [, flags]])`.
+fn regexp_replace_from(a: &[Value]) -> Result<Value, String> {
+    let (text, pattern, replacement) = (text_of(&a[0]), text_of(&a[1]), text_of(&a[2]));
+    let start = int_of(&a[3], "the start")?;
+    let nth = a.get(4).map(|v| int_of(v, "the occurrence")).transpose()?;
+    let flags = a.get(5).map(text_of).unwrap_or_default();
+    if nth.is_some_and(|n| n < 0) {
+        return Err(format!("invalid value for parameter \"n\": {}", nth.unwrap_or(0)));
+    }
+    // A given `n` decides; without one the flag does.
+    let only = match nth {
+        Some(0) => None,
+        Some(n) => Some(n as usize),
+        None if flags.contains('g') => None,
+        None => Some(1),
+    };
+    let found = spans("regexp_replace", &text, &pattern, start, &flags.replace('g', ""))?;
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for (i, groups) in found.iter().enumerate() {
+        let Some((from, to)) = groups[0] else { continue };
+        if only.is_some_and(|n| n != i + 1) {
+            continue;
+        }
+        out.push_str(&text[last..from]);
+        let mut chars = replacement.chars();
+        while let Some(c) = chars.next() {
+            if c != '\\' {
+                out.push(c);
+                continue;
+            }
+            match chars.next() {
+                Some('&') => out.push_str(&text[from..to]),
+                Some(d @ '1'..='9') => {
+                    if let Some((x, y)) = groups.get(d as usize - '0' as usize).copied().flatten() {
+                        out.push_str(&text[x..y]);
+                    }
+                }
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        }
+        last = to;
+    }
+    out.push_str(&text[last..]);
+    Ok(text_value(out))
+}
+
+// ---------------------------------------------------------------------------
+// dates and times
+
+fn interval_of(v: &Value) -> Result<Interval, String> {
+    match v {
+        Value::Data { bytes, db_type: DbType::INTERVAL } => pg_types::decode_interval(bytes).ok_or("an interval could not be read".to_string()),
+        other => pg_types::parse_interval(&text_of(other))
+            .ok_or_else(|| format!("invalid input syntax for type interval: \"{}\"", text_of(other))),
+    }
+}
+
+/// An instant as `like`'s type holds it.
+fn stamp_like(us: i64, like: &Value) -> Value {
+    match like {
+        Value::Data { db_type: t @ (DbType::TIMESTAMP | DbType::DATETIME), .. } => data(us.to_le_bytes().to_vec(), t.clone()),
+        Value::Data { db_type: DbType::DATE, .. } => {
+            let days = us.div_euclid(86_400_000_000) - pg_types::PG_EPOCH_DAYS as i64;
+            data((days as i32).to_be_bytes().to_vec(), DbType::DATE)
+        }
+        _ => data(us.to_le_bytes().to_vec(), DbType::DATETIME),
+    }
+}
+
+/// `at` brought down to a multiple of `stride` from `origin`.
+fn bin(stride: &Value, at: &Value, origin: i64) -> Result<Value, String> {
+    let iv = interval_of(stride)?;
+    if iv.months != 0 {
+        return Err("0A000: timestamps cannot be binned into intervals containing months or years".to_string());
+    }
+    let width = iv.days as i64 * 86_400_000_000 + iv.micros;
+    if width <= 0 {
+        return Err("stride must be greater than zero".to_string());
+    }
+    let us = timestamp_of(at)?;
+    let moved = us.checked_sub(origin).ok_or("interval out of range")?.div_euclid(width) * width + origin;
+    Ok(stamp_like(moved, at))
+}
+
+fn time_bucket(a: &[Value]) -> Result<Value, String> {
+    let iv = interval_of(&a[0])?;
+    if iv.months == 0 {
+        // 2000-01-03.
+        let origin = a.get(2).map(timestamp_of).transpose()?.unwrap_or(946_857_600_000_000);
+        return bin(&a[0], &a[1], origin);
+    }
+    if iv.days != 0 || iv.micros != 0 {
+        return Err("month intervals cannot have day or time component".to_string());
+    }
+    if iv.months < 0 {
+        return Err("stride must be greater than zero".to_string());
+    }
+    let origin = fields_of(a.get(2).map(timestamp_of).transpose()?.unwrap_or(946_684_800_000_000));
+    let at = fields_of(timestamp_of(&a[1])?);
+    let since = (at.year - origin.year) * 12 + at.month - origin.month;
+    let months = since.div_euclid(iv.months as i64) * iv.months as i64 + (origin.year * 12 + origin.month - 1);
+    let days = codec::days_from_civil(months.div_euclid(12), months.rem_euclid(12) as u32 + 1, 1);
+    Ok(stamp_like(days * 86_400_000_000, &a[1]))
+}
+
+fn date_diff(a: &[Value]) -> Result<Value, String> {
+    let unit = text_of(&a[0]).trim().to_ascii_lowercase();
+    let (from, to) = (timestamp_of(&a[1])?, timestamp_of(&a[2])?);
+    let (f, t) = (fields_of(from), fields_of(to));
+    let crossed = |width: i64, origin: i64| (to - origin).div_euclid(width) - (from - origin).div_euclid(width);
+    const DAY: i64 = 86_400_000_000;
+    Ok(i64_value(match unit.trim_end_matches('s') {
+        "year" => t.year - f.year,
+        "quarter" => (t.year * 4 + (t.month - 1) / 3) - (f.year * 4 + (f.month - 1) / 3),
+        "month" => (t.year * 12 + t.month) - (f.year * 12 + f.month),
+        // Weeks start on a Monday; 1970-01-05 was one.
+        "week" => crossed(7 * DAY, 4 * DAY),
+        "day" => crossed(DAY, 0),
+        "hour" => crossed(3_600_000_000, 0),
+        "minute" => crossed(60_000_000, 0),
+        "second" => crossed(1_000_000, 0),
+        "millisecond" => crossed(1_000, 0),
+        "microsecond" => to - from,
+        _ => return Err(format!("unit \"{unit}\" not recognized for date_diff")),
+    }))
+}
+
+fn make_time(a: &[Value]) -> Result<Value, String> {
+    let (h, m, s) = (int_of(&a[0], "the hour")?, int_of(&a[1], "the minute")?, float_of(&a[2])?);
+    if !(0..=24).contains(&h) || !(0..60).contains(&m) || !(0.0..=60.0).contains(&s) || (h == 24 && (m > 0 || s > 0.0)) {
+        return Err(format!("time field value out of range: {h}:{m:02}:{s}"));
+    }
+    let us = (h * 3600 + m * 60) * 1_000_000 + (s * 1e6).round() as i64;
+    let text = format!("{:02}:{:02}:{:02}.{:06}", us / 3_600_000_000, us / 60_000_000 % 60, us / 1_000_000 % 60, us % 1_000_000);
+    crate::core::rql::expr::cast(text_value(text), &DbType::TIME)
+}
+
+fn make_timestamptz(a: &[Value]) -> Result<Value, String> {
+    let Value::Data { bytes, .. } = call(PgFunc::MakeTimestamp, &a[..6])? else { return Ok(Value::Null) };
+    let local = i64::from_le_bytes(bytes.as_slice().try_into().map_err(|_| "a timestamp could not be read")?);
+    let us = match a.get(6) {
+        None => local,
+        Some(zone) => shift_zone(local, &zone_of(zone)?, false)?,
+    };
+    Ok(data(us.to_le_bytes().to_vec(), DbType::DATETIME))
+}
+
+/// `date_add(at, span [, zone])` and, with a first argument of -1,
+/// `date_subtract`: the days and months counted on the zone's clock.
+fn date_shift(a: &[Value]) -> Result<Value, String> {
+    let sign = int_of(&a[0], "the direction")?;
+    let at = timestamp_of(&a[1])?;
+    let iv = interval_of(&a[2])?;
+    let iv = Interval { months: iv.months * sign as i32, days: iv.days * sign as i32, micros: iv.micros * sign };
+    let out_of_range = || "timestamp out of range".to_string();
+    let us = match a.get(3) {
+        None => pg_types::shift_timestamp(at, iv).ok_or_else(out_of_range)?,
+        Some(zone) => {
+            let zone = zone_of(zone)?;
+            let local = shift_zone(at, &zone, true)?;
+            let moved = pg_types::shift_timestamp(local, Interval { micros: 0, ..iv }).ok_or_else(out_of_range)?;
+            shift_zone(moved, &zone, false)?.checked_add(iv.micros).ok_or_else(out_of_range)?
+        }
+    };
+    Ok(data(us.to_le_bytes().to_vec(), DbType::DATETIME))
+}
+
+/// `extract(julian from at)`: a date's number, or a timestamp's with the
+/// part of the day that has passed.
+fn julian(a: &[Value]) -> Result<Value, String> {
+    let us = timestamp_of(&a[0])?;
+    let day = PgNum::int(2_440_588 + us.div_euclid(86_400_000_000) as i128);
+    if matches!(&a[0], Value::Data { db_type: DbType::DATE, .. }) {
+        return Ok(numeric_value(day));
+    }
+    let passed = PgNum::int(us.rem_euclid(86_400_000_000) as i128).div(PgNum::int(86_400_000_000))?;
+    passed.and_then(|p| day.add(p)).map(numeric_value).ok_or("numeric field overflow".to_string())
+}
+
+/// `to_char(interval, template)`.
+pub(super) fn to_char_interval(value: &Value, fmt: &str) -> Result<String, String> {
+    let iv = interval_of(value)?;
+    let (years, months) = (iv.months as i64 / 12, iv.months as i64 % 12);
+    let seconds = iv.micros / 1_000_000;
+    let (hour, minute, second, micros) = (seconds / 3600, seconds / 60 % 60, seconds % 60, iv.micros % 1_000_000);
+    let mut out = String::new();
+    for piece in template(fmt) {
+        let (name, fill, ordinal) = match piece {
+            Piece::Literal(text) => {
+                out.push_str(&text);
+                continue;
+            }
+            Piece::Pattern { name, fill, ordinal, .. } => (name, fill, ordinal),
+        };
+        let num = |v: i64, width: usize| {
+            let digits = if fill {
+                v.to_string()
+            } else if v < 0 {
+                format!("-{:0width$}", -v)
+            } else {
+                format!("{v:0width$}")
+            };
+            match ordinal {
+                Some(upper) => with_ordinal(digits, v, upper),
+                None => digits,
+            }
+        };
+        let upper = name.to_ascii_uppercase();
+        let hour12 = if hour % 12 == 0 { 12 * if hour < 0 { -1 } else { 1 } } else { hour % 12 };
+        out.push_str(&match upper.as_str() {
+            "YYYY" => num(years, 4),
+            "YYY" => num(years % 1000, 3),
+            "YY" => num(years % 100, 2),
+            "Y" => num(years % 10, 1),
+            "Y,YYY" => format!("{},{:03}", years / 1000, years % 1000),
+            "CC" => num(years / 100, 2),
+            "MM" => num(months, 2),
+            "DD" => num(iv.days as i64, 2),
+            "DDD" => num(iv.months as i64 * 30 + iv.days as i64, 3),
+            "HH24" => num(hour, 2),
+            "HH12" | "HH" => num(hour12, 2),
+            "MI" => num(minute, 2),
+            "SS" => num(second, 2),
+            "SSSS" | "SSSSS" => num(seconds, 1),
+            "MS" => num(micros / 1000, 3),
+            "US" => num(micros, 6),
+            "FF1" | "FF2" | "FF3" | "FF4" | "FF5" | "FF6" => {
+                let places = (upper.as_bytes()[2] - b'0') as u32;
+                num(micros / 10i64.pow(6 - places), places as usize)
+            }
+            "AM" | "PM" => cased(name, if hour.rem_euclid(24) < 12 { "AM" } else { "PM" }),
+            _ => return Err("invalid format specification for an interval value".to_string()),
+        });
+    }
+    Ok(out)
+}
+
+// ---------------------------------------------------------------------------
+// arrays
+
+type Parts<'a> = (i32, Vec<usize>, Vec<Option<&'a [u8]>>);
+
+fn array_of(v: &Value) -> Result<Parts<'_>, String> {
+    match v {
+        Value::Data { bytes, db_type: DbType::ARRAY } => codec::decode_array_dims(bytes).ok_or("could not read the array".to_string()),
+        _ => Err("the first argument must be an array".to_string()),
+    }
+}
+
+fn array_positions(a: &[Value]) -> Result<Value, String> {
+    if a[0].is_null() {
+        return Ok(Value::Null);
+    }
+    let (oid, dims, elements) = array_of(&a[0])?;
+    if dims.len() > 1 {
+        return Err("searching for elements in multidimensional arrays is not supported".to_string());
+    }
+    let wanted = (!a[1].is_null()).then(|| text_of(&a[1]).into_bytes());
+    let found: Vec<String> = elements
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| match (e, &wanted) {
+            (None, None) => true,
+            (Some(e), Some(w)) => codec::array_elements_equal(oid, e, w),
+            _ => false,
+        })
+        .map(|(i, _)| (i + 1).to_string())
+        .collect();
+    let dims = [found.len()];
+    Ok(data(
+        codec::build_array_dims(23, if found.is_empty() { &[] } else { &dims }, found.iter().map(|f| Some(f.as_bytes()))),
+        DbType::ARRAY,
+    ))
+}
+
+/// The array's elements in the slices its first dimension cuts it into.
+fn slices<'a>(dims: &[usize], elements: &'a [Option<&'a [u8]>]) -> Vec<&'a [Option<&'a [u8]>]> {
+    let each = dims.iter().skip(1).product::<usize>().max(1);
+    elements.chunks(each).collect()
+}
+
+fn array_reverse(a: &[Value]) -> Result<Value, String> {
+    let (oid, dims, elements) = array_of(&a[0])?;
+    let turned: Vec<Option<&[u8]>> = slices(&dims, &elements).into_iter().rev().flatten().copied().collect();
+    Ok(data(codec::build_array_dims(oid, &dims, turned.into_iter()), DbType::ARRAY))
+}
+
+fn array_sort(a: &[Value]) -> Result<Value, String> {
+    let (oid, dims, elements) = array_of(&a[0])?;
+    let descending = a.get(1).map(bool_argument).transpose()?.unwrap_or(false);
+    let nulls_first = a.get(2).map(bool_argument).transpose()?.unwrap_or(descending);
+    let mut parts = slices(&dims, &elements);
+    parts.sort_by(|x, y| {
+        for (p, q) in x.iter().zip(y.iter()) {
+            let order = match (p, q) {
+                (None, None) => std::cmp::Ordering::Equal,
+                (None, _) => if nulls_first { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater },
+                (_, None) => if nulls_first { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less },
+                (Some(p), Some(q)) => {
+                    let order = codec::compare_array_elements(oid, p, q);
+                    if descending { order.reverse() } else { order }
+                }
+            };
+            if order.is_ne() {
+                return order;
+            }
+        }
+        std::cmp::Ordering::Equal
+    });
+    let sorted: Vec<Option<&[u8]>> = parts.into_iter().flatten().copied().collect();
+    Ok(data(codec::build_array_dims(oid, &dims, sorted.into_iter()), DbType::ARRAY))
+}
+
+/// One element of an array of `oid`s as JSON.
+fn element_json(oid: i32, e: &Option<&[u8]>) -> String {
+    let Some(e) = e else { return "null".to_string() };
+    let text = String::from_utf8_lossy(e);
+    match oid {
+        20 | 21 | 23 => text.into_owned(),
+        700 | 701 | 1700 if text.parse::<f64>().is_ok_and(f64::is_finite) => text.into_owned(),
+        16 => if matches!(&*text, "t" | "true") { "true" } else { "false" }.to_string(),
+        114 | 3802 => text.into_owned(),
+        1114 | 1184 => json_string(&text.replacen(' ', "T", 1)),
+        _ => json_string(&text),
+    }
+}
+
+/// An array as the JSON `array_to_json` writes.
+fn array_json(v: &Value) -> Result<String, String> {
+    let (oid, dims, elements) = array_of(v)?;
+    fn level(dims: &[usize], items: &[String], out: &mut String) {
+        out.push('[');
+        match dims {
+            [] | [_] => out.push_str(&items.join(",")),
+            [n, rest @ ..] => {
+                let each = items.len() / n.max(&1);
+                for (i, part) in items.chunks(each.max(1)).enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    level(rest, part, out);
+                }
+            }
+        }
+        out.push(']');
+    }
+    let items: Vec<String> = elements.iter().map(|e| element_json(oid, e)).collect();
+    let mut out = String::new();
+    level(&dims, &items, &mut out);
+    Ok(out)
+}
+
+/// `ARRAY[ARRAY[…], ARRAY[…]]`: arrays of one shape as one array of a
+/// dimension more.
+fn array_nested(a: &[Value]) -> Result<Value, String> {
+    let mismatch = || "multidimensional arrays must have array expressions with matching dimensions".to_string();
+    let parts = a.iter().map(|v| if v.is_null() { Err(mismatch()) } else { array_of(v) }).collect::<Result<Vec<_>, _>>()?;
+    let (oid, inner, _) = &parts[0];
+    if parts.iter().any(|(_, dims, _)| dims != inner) {
+        return Err(mismatch());
+    }
+    if inner.len() >= 6 {
+        return Err("number of array dimensions (7) exceeds the maximum allowed (6)".to_string());
+    }
+    if inner.is_empty() {
+        return Ok(data(codec::build_array_dims(*oid, &[], std::iter::empty()), DbType::ARRAY));
+    }
+    let oid = if parts.iter().all(|(o, ..)| o == oid) { *oid } else { 25 };
+    let mut dims = vec![parts.len()];
+    dims.extend(inner);
+    let elements: Vec<Option<&[u8]>> = parts.iter().flat_map(|(_, _, e)| e.iter().copied()).collect();
+    Ok(data(codec::build_array_dims(oid, &dims, elements.into_iter()), DbType::ARRAY))
+}
+
+// ---------------------------------------------------------------------------
+// documents
+
+/// `json_object('{k, v, …}')`, `json_object('{{k, v}, …}')` or
+/// `json_object(keys, values)`, as JSON text.
+fn object_of_texts(a: &[Value], between: &str) -> Result<String, String> {
+    let read = |v: &Value| -> Result<(Vec<usize>, Vec<Option<String>>), String> {
+        let raw = match v {
+            Value::Data { bytes, db_type: DbType::ARRAY } => bytes.clone(),
+            other => codec::parse_array_literal(&text_of(other)).ok_or_else(|| format!("malformed array literal: \"{}\"", text_of(other)))?,
+        };
+        let (_, dims, elements) = codec::decode_array_dims(&raw).ok_or("could not read the array")?;
+        Ok((dims, elements.into_iter().map(|e| e.map(|e| String::from_utf8_lossy(e).into_owned())).collect()))
+    };
+    let pairs: Vec<(Option<String>, Option<String>)> = match a {
+        [one] => {
+            let (dims, items) = read(one)?;
+            match dims.as_slice() {
+                [] => {}
+                [n] if n % 2 == 0 => {}
+                [_] => return Err("array must have even number of elements".to_string()),
+                [_, 2] => {}
+                [_, _] => return Err("array must have two columns".to_string()),
+                _ => return Err("wrong number of array subscripts".to_string()),
+            }
+            let mut items = items.into_iter();
+            std::iter::from_fn(|| Some((items.next()?, items.next()?))).collect()
+        }
+        _ => {
+            let ((d1, keys), (d2, values)) = (read(&a[0])?, read(&a[1])?);
+            if d1.len() > 1 || d2.len() > 1 {
+                return Err("wrong number of array subscripts".to_string());
+            }
+            if keys.len() != values.len() {
+                return Err("mismatched array dimensions".to_string());
+            }
+            keys.into_iter().zip(values).collect()
+        }
+    };
+    let mut out = Vec::with_capacity(pairs.len());
+    for (k, v) in pairs {
+        let k = k.ok_or("null value not allowed for object key")?;
+        out.push(format!("{}{between}{}", json_string(&k), v.map_or("null".to_string(), |v| json_string(&v))));
+    }
+    Ok(format!("{{{}}}", out.join(", ")))
+}
+
+fn extract_path(a: &[Value], wants_text: bool, json: bool) -> Result<Value, String> {
+    // `json_extract_path(doc, VARIADIC '{a,b}')` and the plain arguments.
+    let steps: Vec<jsonb::Step> = match &a[1..] {
+        [one @ Value::Data { db_type: DbType::ARRAY, .. }] => json_path_of(one)?,
+        rest => rest.iter().map(text_of).collect(),
+    }
+    .into_iter()
+    .map(jsonb::Step::Either)
+    .collect();
+    if json {
+        // `json` keeps its spelling, which a document encoded does not.
+        let text = text_of(&a[0]);
+        return Ok(match json_text::get_path(&text, &steps)? {
+            None => Value::Null,
+            Some(span) if wants_text => json_text::as_text(&text, span)?.map_or(Value::Null, text_value),
+            Some(span) => data(text[span].as_bytes().to_vec(), DbType::JSONTEXT),
+        });
+    }
+    let doc = jsonb_of(&a[0])?;
+    Ok(match jsonb::get_path(&doc, &steps) {
+        None => Value::Null,
+        Some(found) if wants_text => jsonb::as_text(found).map_or(Value::Null, text_value),
+        Some(found) => data(found.to_vec(), DbType::JSONB),
+    })
+}
+
+fn jsonb_set_lax(a: &[Value]) -> Result<Value, String> {
+    if a[0].is_null() || a[1].is_null() || a.get(3).is_some_and(Value::is_null) {
+        return Ok(Value::Null);
+    }
+    let create = a.get(3).map(bool_argument).transpose()?.unwrap_or(true);
+    let (doc, path) = (jsonb_of(&a[0])?, json_path_of(&a[1])?);
+    if !a[2].is_null() {
+        return Ok(data(jsonb::set_path(&doc, &path, &jsonb_of(&a[2])?, create)?, DbType::JSONB));
+    }
+    let treatment = match a.get(4) {
+        None => "use_json_null".to_string(),
+        Some(v) if v.is_null() => return Err("null_value_treatment must be \"delete_key\", \"return_target\", \"use_json_null\", or \"raise_exception\"".to_string()),
+        Some(v) => text_of(v),
+    };
+    Ok(data(
+        match treatment.as_str() {
+            "raise_exception" => return Err("JSON value must not be null".to_string()),
+            "use_json_null" => jsonb::set_path(&doc, &path, &jsonb::encode_text("null")?, create)?,
+            "delete_key" => jsonpath::without_path(&doc, &path)?,
+            "return_target" => doc,
+            _ => {
+                return Err("null_value_treatment must be \"delete_key\", \"return_target\", \"use_json_null\", or \"raise_exception\"".to_string());
+            }
+        },
+        DbType::JSONB,
+    ))
+}
+
+fn path_of(v: &Value) -> Result<std::sync::Arc<jsonpath::JsonPath>, String> {
+    jsonpath::cached(&text_of(v))
+}
+
+fn silenced<T: Default>(answer: Result<T, String>, silent: bool) -> Result<T, String> {
+    if silent { Ok(answer.unwrap_or_default()) } else { answer }
+}
+
+/// A `jsonb_path_*(doc, path [, vars [, silent]])` call.
+fn path_call(
+    a: &[Value],
+    answer: impl FnOnce(&jsonpath::JsonPath, &[u8], Option<&[u8]>, bool) -> Result<Value, String>,
+) -> Result<Value, String> {
+    let doc = jsonb_of(&a[0])?;
+    let path = path_of(&a[1])?;
+    let vars = a.get(2).map(jsonb_of).transpose()?;
+    let silent = a.get(3).map(bool_argument).transpose()?.unwrap_or(false);
+    answer(&path, &doc, vars.as_deref(), silent)
+}
+
+/// `jsonb_path_query(doc, path [, vars [, silent]])`, a row per item.
+pub fn jsonb_path_query(a: &[Value]) -> Result<Vec<Vec<u8>>, String> {
+    if a.iter().any(Value::is_null) {
+        return Ok(Vec::new());
+    }
+    let silent = a.get(3).map(bool_argument).transpose()?.unwrap_or(false);
+    let vars = a.get(2).map(jsonb_of).transpose()?;
+    silenced(path_of(&a[1])?.query(&jsonb_of(&a[0])?, vars.as_deref()), silent)
+}
+
+/// `doc - key`, `doc - index`, `doc - keys`.
+fn jsonb_delete(a: &[Value]) -> Result<Value, String> {
+    let doc = jsonb_of(&a[0])?;
+    let left = match &a[1] {
+        Value::Data { db_type: DbType::ARRAY, .. } => {
+            let keys: Vec<String> = array_elements(&text_of(&a[1]))?.into_iter().flatten().collect();
+            jsonpath::without_keys(&doc, &keys)?
+        }
+        Value::Data { db_type: DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64, .. } => {
+            jsonpath::without_element(&doc, int_of(&a[1], "the index")?)?
+        }
+        key => jsonpath::without_keys(&doc, &[text_of(key)])?,
+    };
+    Ok(data(left, DbType::JSONB))
+}
+
+/// `x IS JSON [VALUE | SCALAR | ARRAY | OBJECT] [WITH UNIQUE KEYS]`.
+fn is_json(a: &[Value]) -> Result<Value, String> {
+    if a[0].is_null() {
+        return Ok(Value::Null);
+    }
+    let text = text_of(&a[0]);
+    let (kind, unique) = (text_of(&a[1]), bool_argument(&a[2])?);
+    let doc = match jsonb::encode_text(&text) {
+        Ok(doc) => doc,
+        // What `json` holds and `jsonb` cannot is JSON still.
+        Err(_) => return Ok(bool_value(kind != "ARRAY" && kind != "OBJECT" && codec::check_json_text(&text).is_ok())),
+    };
+    let shape = match kind.as_str() {
+        "SCALAR" => jsonpath::is_scalar(&doc),
+        "ARRAY" => text.trim_start().starts_with('['),
+        "OBJECT" => text.trim_start().starts_with('{'),
+        _ => true,
+    };
+    Ok(bool_value(shape && (!unique || !repeats_a_key(&text))))
+}
+
+/// Whether an object anywhere in the document has one key twice.
+fn repeats_a_key(text: &str) -> bool {
+    if let Ok(Ok(members)) = json_text::object_members(text) {
+        let mut seen = std::collections::HashSet::new();
+        return members.into_iter().any(|(k, span)| repeats_a_key(&text[span]) || !seen.insert(k));
+    }
+    if let Ok(Ok(items)) = json_text::array_elements(text) {
+        return items.into_iter().any(|span| repeats_a_key(&text[span]));
+    }
+    false
+}
+
+/// `row_to_json(row(…))`: the names and values in turn, written tight.
+fn record_json(a: &[Value]) -> Result<Value, String> {
+    let fields =
+        a.chunks(2).map(|p| Ok(format!("{}:{}", json_string(&text_of(&p[0])), json_of(&p[1])?))).collect::<Result<Vec<_>, String>>()?;
+    Ok(data(format!("{{{}}}", fields.join(",")).into_bytes(), DbType::JSONTEXT))
+}
+
+/// `json_object_agg` and its like from the keys' array and the values':
+/// `(null key's error, unique, keys, values)`.
+fn object_agg(a: &[Value], binary: bool) -> Result<Value, String> {
+    let unique = bool_argument(&a[1])?;
+    let ((_, _, keys), (oid, _, values)) = (array_of(&a[2])?, array_of(&a[3])?);
+    let mut seen = std::collections::HashSet::new();
+    let mut out = String::from("{");
+    for (i, (k, v)) in keys.iter().zip(&values).enumerate() {
+        let k: &[u8] = k.ok_or_else(|| text_of(&a[0]))?;
+        if unique && !seen.insert(k) {
+            let key = json_string(&String::from_utf8_lossy(k));
+            return Err(if binary { "duplicate JSON object key value".to_string() } else { format!("duplicate JSON object key value: {key}") });
+        }
+        out.push_str(if i > 0 { ", " } else { " " });
+        out.push_str(&json_string(&String::from_utf8_lossy(k)));
+        out.push_str(" : ");
+        out.push_str(&element_json(oid, v));
+    }
+    out.push_str(" }");
+    Ok(if binary { data(jsonb::encode_text(&out)?, DbType::JSONB) } else { data(out.into_bytes(), DbType::JSONTEXT) })
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Wanted {
+    Value,
+    Query,
+    Exists,
+}
+
+/// `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS`: `(doc, path, on empty, on
+/// error, default on empty, default on error, wrapper, quotes)`, each
+/// behaviour a word (`NULL`, `ERROR`, `DEFAULT`, `EMPTY ARRAY`, `EMPTY
+/// OBJECT`, `TRUE`, `FALSE`, `UNKNOWN`).
+fn sql_json(a: &[Value], wanted: Wanted) -> Result<Value, String> {
+    if a[0].is_null() || a[1].is_null() {
+        return Ok(Value::Null);
+    }
+    let (on_empty, on_error) = (text_of(&a[2]), text_of(&a[3]));
+    let default = |i: usize| a.get(i).cloned().unwrap_or(Value::Null);
+    let behave = |word: &str, default: Value, error: String| -> Result<Value, String> {
+        Ok(match word {
+            "ERROR" => return Err(error),
+            "DEFAULT" => default,
+            "EMPTY ARRAY" => data(jsonb::encode_text("[]")?, DbType::JSONB),
+            "EMPTY OBJECT" => data(jsonb::encode_text("{}")?, DbType::JSONB),
+            "TRUE" => bool_value(true),
+            "FALSE" => bool_value(false),
+            _ => Value::Null,
+        })
+    };
+    let found = jsonb_of(&a[0]).and_then(|doc| path_of(&a[1])?.query(&doc, None));
+    let items = match found {
+        Ok(items) => items,
+        Err(e) => return behave(&on_error, default(5), e),
+    };
+    if wanted == Wanted::Exists {
+        return Ok(bool_value(!items.is_empty()));
+    }
+    if items.is_empty() {
+        return behave(&on_empty, default(4), "no SQL/JSON item found for specified path".to_string());
+    }
+    if wanted == Wanted::Value {
+        return match items.as_slice() {
+            [one] if jsonpath::is_scalar(one) => Ok(jsonb::as_text(one).map_or(Value::Null, text_value)),
+            [_] => behave(&on_error, default(5), "JSON path expression in JSON_VALUE must return single scalar item".to_string()),
+            _ => behave(&on_error, default(5), "JSON path expression in JSON_VALUE must return single scalar item".to_string()),
+        };
+    }
+    let wrapper = a.get(6).map_or("WITHOUT".to_string(), text_of);
+    let keeps_quotes = a.get(7).is_none_or(|q| text_of(q) != "OMIT");
+    let wrapped = match (wrapper.as_str(), items.as_slice()) {
+        ("UNCONDITIONAL", _) => jsonpath::array_of(&items),
+        ("CONDITIONAL", [one]) => one.clone(),
+        ("CONDITIONAL", _) => jsonpath::array_of(&items),
+        (_, [one]) => one.clone(),
+        _ => {
+            return behave(
+                &on_error,
+                default(5),
+                "JSON path expression in JSON_QUERY must return single item when no wrapper is requested".to_string(),
+            );
+        }
+    };
+    if !keeps_quotes {
+        if let Some(text) = jsonb::as_text(&wrapped) {
+            return match jsonb::encode_text(&text) {
+                Ok(doc) => Ok(data(doc, DbType::JSONB)),
+                Err(e) => behave(&on_error, default(5), e),
+            };
+        }
+    }
+    Ok(data(wrapped, DbType::JSONB))
+}
+
+/// One cell of a `JSON_TABLE` row: what `path` finds in `item` read as `ty`,
+/// with what stands for nothing found and for an error.
+#[allow(clippy::too_many_arguments)]
+pub fn json_table_cell(
+    item: &Value,
+    path: &str,
+    wanted: Wanted,
+    ty: &str,
+    (on_empty, empty): (&str, Value),
+    (on_error, error): (&str, Value),
+    wrapper: &str,
+    quotes: &str,
+) -> Result<Value, String> {
+    let word = |w: &str| text_value(w.to_string());
+    let args =
+        [item.clone(), word(path), word(on_empty), word(on_error), empty, error.clone(), word(wrapper), word(quotes)];
+    let found = sql_json(&args, wanted)?;
+    if wanted == Wanted::Exists {
+        // Shown as the column's type reads it: `1` for an integer column.
+        let is_bool = ty.to_ascii_lowercase().starts_with("bool");
+        return Ok(match found {
+            Value::Data { bytes, .. } if !is_bool => word(if bytes == [1] { "1" } else { "0" }),
+            other => other,
+        });
+    }
+    if found.is_null() || on_error == "ERROR" {
+        return Ok(found);
+    }
+    let valid = call(PgFunc::PgInputIsValid, &[word(&text_of(&found)), word(ty)])?;
+    Ok(match valid {
+        Value::Data { bytes, .. } if bytes == [0] => error,
+        _ => found,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// networks
+
+fn inet_of(v: &Value) -> Result<[u8; 18], String> {
+    match v {
+        Value::Data { bytes, db_type: DbType::INET | DbType::CIDR } => bytes.as_slice().try_into().map_err(|_| "invalid inet value".to_string()),
+        other => {
+            let text = text_of(other);
+            codec::parse_inet(text.trim()).ok_or_else(|| format!("invalid input syntax for type inet: \"{text}\""))
+        }
+    }
+}
+
+fn address_bytes(net: &[u8; 18]) -> usize {
+    if net[0] == 4 { 4 } else { 16 }
+}
+
+/// The address with every bit past `bits` cleared, or set.
+fn masked(mut net: [u8; 18], bits: u8, set: bool) -> [u8; 18] {
+    for i in 0..address_bytes(&net) {
+        let kept = (bits as usize).saturating_sub(i * 8).min(8) as u32;
+        let host = 0xFFu8.checked_shr(kept).unwrap_or(0);
+        net[1 + i] = if set { net[1 + i] | host } else { net[1 + i] & !host };
+    }
+    net
+}
+
+fn mask_of(net: [u8; 18], network: bool) -> [u8; 18] {
+    let full = address_bytes(&net) as u8 * 8;
+    let mut out = [0u8; 18];
+    out[0] = net[0];
+    for i in 0..address_bytes(&net) {
+        out[1 + i] = 0xFF;
+    }
+    let mut out = masked(out, net[17], false);
+    if !network {
+        for i in 0..address_bytes(&net) {
+            out[1 + i] = !out[1 + i];
+        }
+    }
+    out[17] = full;
+    out
+}
+
+fn set_masklen(a: &[Value]) -> Result<Value, String> {
+    let mut net = inet_of(&a[0])?;
+    let full = address_bytes(&net) as i64 * 8;
+    let bits = match int_of(&a[1], "the mask length")? {
+        -1 => full,
+        n if (0..=full).contains(&n) => n,
+        n => return Err(format!("invalid mask length: {n}")),
+    };
+    net[17] = bits as u8;
+    let is_cidr = matches!(&a[0], Value::Data { db_type: DbType::CIDR, .. });
+    if is_cidr {
+        net = masked(net, bits as u8, false);
+    }
+    Ok(data(net.to_vec(), if is_cidr { DbType::CIDR } else { DbType::INET }))
+}
+
+fn inet_merge(a: &[Value]) -> Result<Value, String> {
+    let (x, y) = (inet_of(&a[0])?, inet_of(&a[1])?);
+    if x[0] != y[0] {
+        return Err("cannot merge addresses from different families".to_string());
+    }
+    let mut shared = 0u8;
+    for i in 0..address_bytes(&x) {
+        let differs = (x[1 + i] ^ y[1 + i]).leading_zeros() as u8;
+        shared += differs;
+        if differs < 8 {
+            break;
+        }
+    }
+    let bits = shared.min(x[17]).min(y[17]);
+    let mut out = masked(x, bits, false);
+    out[17] = bits;
+    Ok(data(out.to_vec(), DbType::CIDR))
+}
+
+// ---------------------------------------------------------------------------
+// full text
+
+fn vector_value(entries: &[ts::VectorEntry]) -> Value {
+    data(ts::format_tsvector(entries).into_bytes(), DbType::TSVECTOR)
+}
+
+fn ts_delete(a: &[Value]) -> Result<Value, String> {
+    let gone: Vec<String> = match &a[1] {
+        v @ Value::Data { db_type: DbType::ARRAY, .. } => array_elements(&text_of(v))?.into_iter().flatten().collect(),
+        v => vec![text_of(v)],
+    };
+    let mut entries = ts::parse_tsvector(&text_of(&a[0]))?;
+    entries.retain(|e| !gone.contains(&e.lexeme));
+    Ok(vector_value(&entries))
+}
+
+fn ts_filter(a: &[Value]) -> Result<Value, String> {
+    let mut classes = Vec::new();
+    for w in array_elements(&text_of(&a[1]))? {
+        let w = w.ok_or("weight array may not contain nulls")?;
+        classes.push(match w.to_ascii_uppercase().as_str() {
+            "A" => 3,
+            "B" => 2,
+            "C" => 1,
+            "D" => 0,
+            _ => return Err(format!("unrecognized weight: \"{w}\"")),
+        });
+    }
+    let mut entries = ts::parse_tsvector(&text_of(&a[0]))?;
+    entries.iter_mut().for_each(|e| e.positions.retain(|(_, w)| classes.contains(w)));
+    entries.retain(|e| !e.positions.is_empty());
+    Ok(vector_value(&entries))
+}
+
+fn array_to_tsvector(a: &[Value]) -> Result<Value, String> {
+    let mut lexemes = Vec::new();
+    for e in array_elements(&text_of(&a[0]))? {
+        let e = e.ok_or("lexeme array may not contain nulls")?;
+        if e.is_empty() {
+            return Err("lexeme array may not contain empty strings".to_string());
+        }
+        lexemes.push(e);
+    }
+    lexemes.sort_by(|x, y| x.len().cmp(&y.len()).then_with(|| x.cmp(y)));
+    lexemes.sort();
+    lexemes.dedup();
+    Ok(vector_value(&lexemes.into_iter().map(|lexeme| ts::VectorEntry { lexeme, positions: Vec::new() }).collect::<Vec<_>>()))
+}
+
+fn ts_headline(a: &[Value]) -> Result<Value, String> {
+    // `([config,] document, query [, options])`: a query is text here, so
+    // of three arguments the first is the configuration when it names one.
+    let names_one = |v: &Value| {
+        let name = text_of(v).to_ascii_lowercase();
+        ["english", "simple"].contains(&name.strip_prefix("pg_catalog.").unwrap_or(&name))
+    };
+    let (config, document, query, options) = match a {
+        [d, q] => (None, d, q, None),
+        [d, q, o] if !names_one(d) => (None, d, q, Some(o)),
+        [c, d, q] => (Some(c), d, q, None),
+        [c, d, q, o] => (Some(c), d, q, Some(o)),
+        _ => return Err("function ts_headline does not exist".to_string()),
+    };
+    let config = config.map_or("english".to_string(), text_of);
+    ts::headline(&config, &text_of(document), &text_of(query), &options.map(text_of).unwrap_or_default()).map(text_value)
+}
+
+fn ts_rank_cd(a: &[Value]) -> Result<Value, String> {
+    let (weights, rest) = match &a[0] {
+        v @ Value::Data { db_type: DbType::ARRAY, .. } => (Some(v), &a[1..]),
+        _ => (None, a),
+    };
+    let mut w = [0.1f32, 0.2, 0.4, 1.0];
+    if let Some(given) = weights {
+        let given = array_elements(&text_of(given))?;
+        if given.len() < 4 {
+            return Err("array of weight is too short".to_string());
+        }
+        for (slot, v) in w.iter_mut().zip(given) {
+            let v: f32 = v.ok_or("array of weight must not contain nulls")?.parse().map_err(|_| "invalid weight")?;
+            if v > 1.0 {
+                return Err("weight out of range".to_string());
+            }
+            if v >= 0.0 {
+                *slot = v;
+            }
+        }
+    }
+    let [vector, query, more @ ..] = rest else { return Err("function ts_rank_cd does not exist".to_string()) };
+    let method = more.first().map(|m| int_of(m, "the normalization")).transpose()?.unwrap_or(0);
+    let rank = ts::ts_rank_cd(w, &text_of(vector), &text_of(query), method as i32);
+    Ok(data(rank.to_le_bytes().to_vec(), DbType::F32))
+}
+
+// ---------------------------------------------------------------------------
+// aggregates over arrays
+
+/// `corr`, `covar_*` and `regr_*` over the two arrays of their arguments, a
+/// pair with a NULL left out; by Youngs and Cramer's updates, as PostgreSQL
+/// adds them up.
+fn regression(a: &[Value]) -> Result<Value, String> {
+    let ((_, _, ys), (_, _, xs)) = (array_of(&a[1])?, array_of(&a[2])?);
+    let number = |e: &[u8]| std::str::from_utf8(e).ok().and_then(|t| t.parse::<f64>().ok()).ok_or("could not read a number");
+    let (mut n, mut sx, mut sxx, mut sy, mut syy, mut sxy) = (0f64, 0f64, 0f64, 0f64, 0f64, 0f64);
+    for (y, x) in ys.iter().zip(&xs) {
+        let (Some(y), Some(x)) = (y, x) else { continue };
+        let (y, x) = (number(y)?, number(x)?);
+        n += 1.0;
+        sx += x;
+        sy += y;
+        if n > 1.0 {
+            let (tx, ty, scale) = (x * n - sx, y * n - sy, 1.0 / (n * (n - 1.0)));
+            sxx += tx * tx * scale;
+            syy += ty * ty * scale;
+            sxy += tx * ty * scale;
+        } else if !x.is_finite() || !y.is_finite() {
+            (sxx, syy, sxy) = (if x.is_finite() { 0.0 } else { f64::NAN }, if y.is_finite() { 0.0 } else { f64::NAN }, f64::NAN);
+        }
+    }
+    if n < 1.0 {
+        return Ok(Value::Null);
+    }
+    let answer = match text_of(&a[0]).as_str() {
+        "corr" => (sxx != 0.0 && syy != 0.0).then(|| {
+            // The product's root, as PostgreSQL takes it; the roots' product
+            // where that one leaves the type.
+            let both = sxx * syy;
+            let root = if both.is_normal() { both.sqrt() } else { sxx.sqrt() * syy.sqrt() };
+            (sxy / root).clamp(-1.0, 1.0)
+        }),
+        "covar_pop" => Some(sxy / n),
+        "covar_samp" => (n >= 2.0).then(|| sxy / (n - 1.0)),
+        "regr_avgx" => Some(sx / n),
+        "regr_avgy" => Some(sy / n),
+        "regr_sxx" => Some(sxx),
+        "regr_syy" => Some(syy),
+        "regr_sxy" => Some(sxy),
+        "regr_slope" => (sxx != 0.0).then(|| sxy / sxx),
+        "regr_intercept" => (sxx != 0.0).then(|| (sy - sx * sxy / sxx) / n),
+        "regr_r2" => (sxx != 0.0).then(|| if syy == 0.0 { 1.0 } else { (sxy * sxy) / (sxx * syy) }),
+        other => return Err(format!("function {other} does not exist")),
+    };
+    Ok(answer.map_or(Value::Null, float_value))
+}
+
+/// `range_intersect_agg`: one of the ranges, for its type, and all of them.
+fn range_intersect(a: &[Value]) -> Result<Value, String> {
+    let Value::Data { db_type, .. } = &a[0] else { return Ok(Value::Null) };
+    let (_, _, ranges) = array_of(&a[1])?;
+    let mut shared: Option<Vec<u8>> = None;
+    for r in ranges.into_iter().flatten() {
+        let text = String::from_utf8_lossy(r);
+        let r = pg_types::parse_range(db_type, &text).ok_or_else(|| format!("malformed range literal: \"{text}\""))?;
+        shared = Some(match shared {
+            None => r,
+            Some(s) => crate::core::range_ops::set_operation("*", db_type, &s, &r)?,
+        });
+    }
+    Ok(shared.map_or(Value::Null, |s| data(s, db_type.clone())))
+}
+
+// ---------------------------------------------------------------------------
+// sizes and shapes
+
+const UNITS: [(&str, u32); 6] = [("bytes", 0), ("kB", 10), ("MB", 20), ("GB", 30), ("TB", 40), ("PB", 50)];
+
+fn size_pretty(v: &Value) -> Result<String, String> {
+    // Halved by rounding away from zero, unit by unit, as `numeric` and
+    // `bigint` both are.
+    let mut size = numeric_of(v)?;
+    let limit = |n: i128| PgNum::int(n);
+    let is_numeric = is_numeric(v);
+    if is_numeric && size.abs().is_some_and(|s| s.cmp_value(limit(10 * 1024)).is_lt()) {
+        return Ok(format!("{} bytes", size.to_text()));
+    }
+    size = size.trunc_places(0).ok_or("numeric field overflow")?;
+    let mut n = size.units_at(0).ok_or("numeric field overflow")?;
+    if n.unsigned_abs() < 10 * 1024 {
+        return Ok(format!("{n} bytes"));
+    }
+    n >>= 9;
+    for (i, (unit, _)) in UNITS.iter().enumerate().skip(1) {
+        let half = |n: i128| if n >= 0 { (n + 1) / 2 } else { (n - 1) / 2 };
+        if i + 1 == UNITS.len() || n.unsigned_abs() < 20 * 1024 - 1 {
+            return Ok(format!("{} {unit}", half(n)));
+        }
+        n >>= 10;
+    }
+    unreachable!("the last unit takes any size")
+}
+
+fn size_bytes(text: &str) -> Result<i64, String> {
+    let t = text.trim();
+    let invalid = || format!("invalid size: \"{text}\"");
+    let end = t.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+'))).unwrap_or(t.len());
+    // `1e3 kB`: an exponent is part of the number.
+    let end = match t[end..].strip_prefix(['e', 'E']) {
+        Some(rest) => {
+            let digits = rest.trim_start_matches(['+', '-']);
+            let n = digits.find(|c: char| !c.is_ascii_digit()).unwrap_or(digits.len());
+            if n > 0 { end + 1 + (rest.len() - digits.len()) + n } else { end }
+        }
+        None => end,
+    };
+    let size = pgn::parse_text(&t[..end]).ok_or_else(invalid)?;
+    let unit = t[end..].trim();
+    let shift = if unit.is_empty() || unit.eq_ignore_ascii_case("b") {
+        0
+    } else {
+        UNITS
+            .iter()
+            .find(|(u, _)| u.eq_ignore_ascii_case(unit))
+            .map(|(_, s)| *s)
+            .ok_or_else(|| format!("invalid size: \"{text}\": Invalid size unit: \"{unit}\"."))?
+    };
+    let total = size.mul(PgNum::int(1i128 << shift)).and_then(|n| n.round_to(0)).ok_or("bigint out of range")?;
+    i64::try_from(total.m).map_err(|_| "bigint out of range".to_string())
+}
+
+fn point_of(v: &Value) -> Result<(f64, f64), String> {
+    let raw = match v {
+        Value::Data { bytes, db_type: DbType::POINT } => bytes.clone(),
+        other => pg_types::parse_point(&text_of(other)).ok_or_else(|| format!("invalid input syntax for type point: \"{}\"", text_of(other)))?,
+    };
+    pg_types::geometry_points(&DbType::POINT, &raw).and_then(|p| p.first().copied()).ok_or("could not read the point".to_string())
+}
+
+pub(super) fn point_distance(a: &[Value]) -> Result<Value, String> {
+    let ((x1, y1), (x2, y2)) = (point_of(&a[0])?, point_of(&a[1])?);
+    Ok(float_value((x1 - x2).hypot(y1 - y2)))
+}
+
+fn circle_of(v: &Value) -> Option<(f64, f64, f64)> {
+    match v {
+        Value::Data { bytes, db_type: DbType::CIRCLE } => pg_types::circle_parts(bytes),
+        Value::Data { db_type: DbType::STRING, .. } => pg_types::circle_parts(&pg_types::parse_circle(&text_of(v))?),
+        _ => None,
+    }
+}
+
+fn radius_of(v: &Value) -> Result<f64, String> {
+    circle_of(v).map(|(_, _, r)| r).ok_or_else(|| "the argument must be a circle".to_string())
+}
+
+fn box_corners(v: &Value) -> Option<[(f64, f64); 2]> {
+    match v {
+        Value::Data { bytes, db_type: DbType::BOX } => pg_types::geometry_points(&DbType::BOX, bytes)?.try_into().ok(),
+        _ => None,
+    }
+}
+
+fn area(a: &[Value]) -> Result<Value, String> {
+    if let Some([(x1, y1), (x2, y2)]) = box_corners(&a[0]) {
+        return Ok(float_value((x1 - x2) * (y1 - y2)));
+    }
+    if let Some((_, _, r)) = circle_of(&a[0]) {
+        return Ok(float_value(r * r * std::f64::consts::PI));
+    }
+    if let Value::Data { bytes, db_type: DbType::PATH } = &a[0] {
+        let points = pg_types::geometry_points(&DbType::PATH, bytes).ok_or("could not read the path")?;
+        // An open path has none.
+        if pg_types::format_path(bytes).is_some_and(|t| t.starts_with('[')) {
+            return Ok(Value::Null);
+        }
+        let twice: f64 = (0..points.len())
+            .map(|i| {
+                let (p, q) = (points[i], points[(i + 1) % points.len()]);
+                p.0 * q.1 - p.1 * q.0
+            })
+            .sum();
+        return Ok(float_value((twice / 2.0).abs()));
+    }
+    Err("function area does not exist for this type".to_string())
+}
+
+fn center(a: &[Value]) -> Result<Value, String> {
+    let (x, y) = if let Some([(x1, y1), (x2, y2)]) = box_corners(&a[0]) {
+        ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
+    } else if let Some((x, y, _)) = circle_of(&a[0]) {
+        (x, y)
+    } else {
+        return Err("function center does not exist for this type".to_string());
+    };
+    Ok(data(pg_types::encode_point(x, y), DbType::POINT))
+}

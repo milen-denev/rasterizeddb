@@ -6,7 +6,10 @@
 //! 1. every source row is read, and for each the target rows its `ON`
 //!    condition matches; with `WHEN NOT MATCHED BY SOURCE` clauses, every
 //!    target row no source row matched. A target row matched by two source
-//!    rows is 21000, as PostgreSQL's "cannot affect row a second time".
+//!    rows is 21000, as PostgreSQL's "cannot affect row a second time". The
+//!    rows a clause may update or delete are read `FOR UPDATE`: what is
+//!    written to them is computed from what was read, and read without the
+//!    lock it overwrote a change another session committed in between.
 //! 2. each pair, unmatched source row and unmatched target row takes the
 //!    first clause of its kind whose `AND` condition holds, and its action
 //!    is written as a statement of its own: by the target's primary key for
@@ -277,6 +280,21 @@ async fn merge_rows(
         Err(e) => return Ok(Err(failure(e))),
     };
     let has_matched = merge.clauses.iter().any(|c| c.kind == WhenKind::Matched);
+    let writes = |kind: WhenKind, delete: bool| {
+        merge.clauses.iter().any(|c| c.kind == kind && if delete { c.action == Action::Delete } else { matches!(c.action, Action::Update(_)) })
+    };
+    let (mut lock_matched, mut lock_rest) = (writes(WhenKind::Matched, false), writes(WhenKind::NotMatchedBySource, false));
+    // A row lock asks for UPDATE, which a role that may only delete has not.
+    if !(lock_matched || lock_rest) && merge.clauses.iter().any(|c| c.action == Action::Delete) {
+        let may = format!("SELECT has_table_privilege({}, 'UPDATE')", literal(&Some(target.clone()), None));
+        if query(database, state, &may).await?.is_ok_and(|r| r.rows.first().and_then(|r| r.first()).cloned().flatten().as_deref() == Some("t")) {
+            (lock_matched, lock_rest) = (writes(WhenKind::Matched, true), writes(WhenKind::NotMatchedBySource, true));
+        }
+    } else {
+        lock_matched |= writes(WhenKind::Matched, true);
+        lock_rest |= writes(WhenKind::NotMatchedBySource, true);
+    }
+    let matched_lock = if lock_matched { " FOR UPDATE" } else { "" };
     let mut pairs: Vec<(usize, Values)> = Vec::new();
     let mut unmatched: Vec<usize> = Vec::new();
     let mut matched_keys: Vec<String> = Vec::new();
@@ -296,7 +314,7 @@ async fn merge_rows(
             Ok(on) => on,
             Err(e) => return Ok(Err(e)),
         };
-        let found = match query(database, state, &format!("SELECT {columns_list} FROM {target} AS {target_alias} WHERE {on}")).await? {
+        let found = match query(database, state, &format!("SELECT {columns_list} FROM {target} AS {target_alias} WHERE {on}{matched_lock}")).await? {
             Ok(rows) => rows,
             Err(e) => return Ok(Err(failure(e))),
         };
@@ -338,7 +356,18 @@ async fn merge_rows(
     work.extend(by_source.into_iter().map(|values| (WhenKind::NotMatchedBySource, None, Some(values))));
     let mut count = 0u64;
     let mut described = false;
-    for (kind, source_at, target_row) in work {
+    for (kind, source_at, mut target_row) in work {
+        // Only now: the read above took every row of the table, matched ones
+        // and all. One that is gone by now has nothing to be done to it.
+        if kind == WhenKind::NotMatchedBySource && lock_rest && let Some(row) = &target_row {
+            let again = format!("SELECT {columns_list} FROM {target} WHERE {} FOR UPDATE", key_match(schema, &fields, row));
+            let found = match query(database, state, &again).await? {
+                Ok(rows) => rows,
+                Err(e) => return Ok(Err(failure(e))),
+            };
+            let Some(current) = found.rows.into_iter().next() else { continue };
+            target_row = Some(fields.iter().map(|f| f.name.clone()).zip(current).collect());
+        }
         let source_row = source_at.map(|at| source.rows[at].as_slice());
         let mut chosen = None;
         for clause in merge.clauses.iter().filter(|c| c.kind == kind) {

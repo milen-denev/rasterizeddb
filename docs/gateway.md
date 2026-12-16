@@ -145,6 +145,16 @@ change) from dropped statements into a pause:
   `busy` counts the sessions locked to the shard (per-user shards,
   `fixed_shard`) and every session routed by statement.
 
+Port forwards (MySQL, SQL Server, Redis, the broker, Kafka, AMQP, MQTT:
+`/v1/forwards`) carry a client's TCP connection to the shard as it is, so
+a connection open through one ends when the shard stops, as a direct one
+would. New connections do not fail: while the shard is held, a new
+forwarded connection waits for the hold to end before the shard is
+dialled, and with `shard_down_wait_secs` a dial the restarting shard
+refuses is tried again until it answers. Open forwarded connections are
+not counted in `busy`: a consumer or a subscriber keeps its connection for
+hours, and counting it would keep a hold from ever reaching zero.
+
 Measured on one machine (a debug build, one shard, four sessions writing
 every 50 ms and one transaction open across the hold): no error in any
 session, every row present, a pause of 1.7 s of which 1.1 s was the wait

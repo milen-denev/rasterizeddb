@@ -1,0 +1,1180 @@
+select bit_length('abc')
+24
+
+select position('\x02'::bytea in '\x010203'::bytea)
+2
+
+select trim(both '\x00'::bytea from '\x000100'::bytea)
+\\x01
+
+select overlay('\x01020304'::bytea placing '\xff'::bytea from 2 for 1)
+\\x01ff0304
+
+select set_byte('\x0102'::bytea,0,255)
+\\xff02
+
+select get_bit('\x01'::bytea,0)
+1
+
+select set_bit('\x00'::bytea,0,1)
+\\x01
+
+select bit_count('\x07'::bytea)
+3
+
+select convert_from('\x6162'::bytea,'UTF8')
+ab
+
+select convert_to('ab','UTF8')
+\\x6162
+
+select decode('0102','hex')
+\\x0102
+
+select encode('\x0102'::bytea,'escape')
+
+
+select abs(-3)
+3
+
+select sign(-2.5)
+-1
+
+select ceil(1.2)
+2
+
+select ceiling(1.2)
+2
+
+select floor(-1.2)
+-2
+
+select div(7,2)
+3
+
+select exp(0)
+1
+
+select factorial(5)
+120
+
+select gcd(12,18)
+6
+
+select lcm(4,6)
+12
+
+select ln(1)
+0
+
+select log(100)
+2
+
+select log10(100)
+2
+
+select log(2.0,64.0)
+6.0000000000000000
+
+select min_scale(8.4100)
+2
+
+select trim_scale(8.4100)
+8.41
+
+select scale(8.4100)
+4
+
+select pi()
+3.141592653589793
+
+select power(2,10)
+1024
+
+select degrees(pi())
+180
+
+select radians(180)
+3.141592653589793
+
+select sin(0)
+0
+
+select cos(0)
+1
+
+select tan(0)
+0
+
+select cot(1)
+0.6420926159343306
+
+select asin(0)
+0
+
+select acos(1)
+0
+
+select atan(0)
+0
+
+select atan2(0,1)
+0
+
+select sinh(0)
+0
+
+select cosh(0)
+1
+
+select tanh(0)
+0
+
+select asinh(0)
+0
+
+select acosh(1)
+0
+
+select atanh(0)
+0
+
+select sind(30)
+0.5
+
+select cosd(60)
+0.5
+
+select tand(45)
+1
+
+select erf(0)
+0
+
+select erfc(0)
+1
+
+select width_bucket(5.35,0.024,10.06,5)
+3
+
+select to_hex(255)
+ff
+
+select to_bin(5)
+101
+
+select to_oct(8)
+10
+
+select to_number('12,454.8-','99G999D9S')
+-12454.8
+
+select to_char(1234.5,'FM9,999.00')
+1,234.50
+
+select to_char(interval '15h 2m 12s','HH24:MI:SS')
+15:02:12
+
+select ascii('x')
+120
+
+select chr(65)
+A
+
+select btrim('xyxtrimyyx','xyz')
+trim
+
+select initcap('hi THOMAS')
+Hi Thomas
+
+select left('abcde',-2)
+abc
+
+select right('abcde',-2)
+cde
+
+select lpad('hi',5,'xy')
+xyxhi
+
+select rpad('hi',5,'xy')
+hixyx
+
+select normalize('a')
+a
+
+select overlay('Txxxxas' placing 'hom' from 2 for 4)
+Thomas
+
+select parse_ident('"A".b')
+{A,b}
+
+select quote_ident('a b')
+"a b"
+
+select quote_literal('a''b')
+'a''b'
+
+select quote_nullable(null)
+NULL
+
+select repeat('Pg',3)
+PgPgPg
+
+select replace('abc','b','x')
+axc
+
+select reverse('abc')
+cba
+
+select split_part('a,b,c',',',-1)
+c
+
+select starts_with('alphabet','alph')
+t
+
+select string_to_array('a,b',',')
+{a,b}
+
+select string_to_array('abc',null)
+{a,b,c}
+
+select strpos('high','ig')
+2
+
+select substr('alphabet',3,2)
+ph
+
+select substring('Thomas' from '...$')
+mas
+
+select substring('Thomas' similar '%#"o_a#"_' escape '#')
+oma
+
+select translate('12345','143','ax')
+a2x5
+
+select unistr('d\0061t')
+dat
+
+select format('%s %I %L','a','b c','d')
+a "b c" 'd'
+
+select concat('a',null,1)
+a1
+
+select concat_ws(',','a',null,'b')
+a,b
+
+select md5('a')
+0cc175b9c0f1b6a831c399e269772661
+
+select sha224('a')
+\\xabd37534c7d9a2efb9465de931cd7055ffdb8879563ae98078d6d6d5
+
+select crc32('a')
+3904355907
+
+select crc32c('a')
+3251651376
+
+select casefold('ABC')
+abc
+
+select regexp_count('ABCABC','A')
+2
+
+select regexp_instr('ABCDEF','c(.)(..)',1,1,0,'i')
+3
+
+select regexp_like('Hello','hello$','i')
+t
+
+select regexp_match('foobarbequebaz','(bar)(beque)')
+{bar,beque}
+
+select regexp_replace('Thomas','.[mN]a.','M')
+ThM
+
+select regexp_replace('ab ab','ab','x',1,2)
+ab x
+
+select regexp_split_to_array('hello world','\s+')
+{hello,world}
+
+select regexp_substr('ABCDEF','c(.)(..)',1,1,'i',2)
+EF
+
+select 'abc' similar to '%(b|d)%'
+t
+
+select age(timestamp '2001-04-10',timestamp '1957-06-13')
+43 years 9 mons 27 days
+
+select date_add('2021-10-31 00:00:00+02'::timestamptz,'1 day'::interval,'Europe/Warsaw')
+2021-10-31 23:00:00+00
+
+select date_subtract('2021-11-01 00:00:00+01'::timestamptz,'1 day'::interval)
+2021-10-30 23:00:00+00
+
+select date_bin('15 minutes',timestamp '2001-02-16 20:38:40',timestamp '2001-02-16 20:05:00')
+2001-02-16 20:35:00
+
+select date_part('hour',timestamp '2001-02-16 20:38:40')
+20
+
+select date_trunc('hour',timestamp '2001-02-16 20:38:40')
+2001-02-16 20:00:00
+
+select extract(century from timestamp '2001-02-16')
+21
+
+select extract(isodow from date '2001-02-18')
+7
+
+select extract(julian from date '2000-01-01')
+2451545
+
+select isfinite(date '2001-02-16')
+t
+
+select justify_days(interval '35 days')
+1 mon 5 days
+
+select justify_hours(interval '27 hours')
+1 day 03:00:00
+
+select justify_interval(interval '1 mon -1 hour')
+29 days 23:00:00
+
+select make_date(2013,7,15)
+2013-07-15
+
+select make_interval(days => 10)
+10 days
+
+select make_time(8,15,23.5)
+08:15:23.5
+
+select make_timestamp(2013,7,15,8,15,23.5)
+2013-07-15 08:15:23.5
+
+select make_timestamptz(2013,7,15,8,15,23.5)
+2013-07-15 08:15:23.5+00
+
+select to_timestamp(1284352323)
+2010-09-13 04:32:03+00
+
+select to_date('05 Dec 2000','DD Mon YYYY')
+2000-12-05
+
+select to_timestamp('05 Dec 2000','DD Mon YYYY')
+2000-12-05 00:00:00+00
+
+select (date '2001-01-01',date '2001-06-01') overlaps (date '2001-05-01',date '2001-07-01')
+t
+
+select array_append(array[1,2],3)
+{1,2,3}
+
+select array_prepend(1,array[2])
+{1,2}
+
+select array_cat(array[1],array[2])
+{1,2}
+
+select array_dims(array[[1,2],[3,4]])
+[1:2][1:2]
+
+select array_fill(11,array[2])
+{11,11}
+
+select array_length(array[1,2],1)
+2
+
+select array_lower(array[1],1)
+1
+
+select array_upper(array[1,8],1)
+2
+
+select array_ndims(array[[1],[2]])
+2
+
+select array_position(array['a','b'],'b')
+2
+
+select array_positions(array['A','B','A'],'A')
+{1,3}
+
+select array_remove(array[1,2,3,2],2)
+{1,3}
+
+select array_replace(array[1,2,5],5,3)
+{1,2,3}
+
+select array_to_string(array[1,null,3],',','*')
+1,*,3
+
+select cardinality(array[[1,2],[3,4]])
+4
+
+select trim_array(array[1,2,3],1)
+{1,2}
+
+select array_reverse(array[1,2,3])
+{3,2,1}
+
+select array_sort(array[3,1,2])
+{1,2,3}
+
+select (array[1,2,3])[2:3]
+{2,3}
+
+select array[1,2] @> array[1]
+t
+
+select to_json('a'::text)
+"a"
+
+select to_jsonb(1)
+1
+
+select array_to_json(array[1,2])
+[1,2]
+
+select row_to_json(row(1,'a'))
+{"f1":1,"f2":"a"}
+
+select json_build_array(1,'a')
+[1, "a"]
+
+select json_build_object('a',1)
+{"a" : 1}
+
+select jsonb_build_object('a',1)
+{"a": 1}
+
+select json_object('{a,1,b,2}')
+{"a" : "1", "b" : "2"}
+
+select jsonb_array_length('[1,2]')
+2
+
+select jsonb_extract_path('{"a":{"b":1}}','a','b')
+1
+
+select jsonb_set('{"a":1}','{a}','2')
+{"a": 2}
+
+select jsonb_set_lax('{"a":1}','{a}',null)
+{"a": null}
+
+select jsonb_insert('{"a":[0,1]}','{a,1}','"n"')
+{"a": [0, "n", 1]}
+
+select jsonb_strip_nulls('{"a":null,"b":1}')
+{"b": 1}
+
+select jsonb_pretty('{"a":1}')
+{\n    "a": 1\n}
+
+select jsonb_typeof('1')
+number
+
+select jsonb_path_exists('{"a":[1,2]}','$.a[*] ? (@ > 1)')
+t
+
+select jsonb_path_query_array('{"a":[1,2]}','$.a[*]')
+[1, 2]
+
+select jsonb_path_query_first('{"a":[1,2]}','$.a[*]')
+1
+
+select jsonb_path_match('{"a":1}','$.a == 1')
+t
+
+select '{"a":1}'::jsonb @? '$.a'
+t
+
+select '{"a":1,"b":2}'::jsonb - 'a'
+{"b": 2}
+
+select '{"a":{"b":1}}'::jsonb #- '{a,b}'
+{"a": {}}
+
+select json_value('{"a":1}','$.a')
+1
+
+select json_query('{"a":[1]}','$.a')
+[1]
+
+select json_exists('{"a":1}','$.a')
+t
+
+select json_scalar(1)
+1
+
+select json_serialize('{"a":1}')
+{"a":1}
+
+select '{"a":1}' is json object
+t
+
+select lower(int4range(1,5))
+1
+
+select range_merge(int4range(1,2),int4range(5,6))
+[1,6)
+
+select isempty(int4range(1,1))
+t
+
+select lower_inc(int4range(1,5))
+t
+
+select upper_inf(int4range(1,null))
+t
+
+select host('10.0.0.1/24'::inet)
+10.0.0.1
+
+select masklen('10.0.0.1/24'::inet)
+24
+
+select network('10.0.0.1/24'::inet)
+10.0.0.0/24
+
+select broadcast('10.0.0.1/24'::inet)
+10.0.0.255/24
+
+select netmask('10.0.0.1/24'::inet)
+255.255.255.0
+
+select hostmask('10.0.0.1/24'::inet)
+0.0.0.255
+
+select family('::1'::inet)
+6
+
+select set_masklen('10.0.0.1/24'::inet,16)
+10.0.0.1/16
+
+select abbrev('10.1.0.0/16'::cidr)
+10.1/16
+
+select inet_same_family('10.0.0.1','::1')
+f
+
+select inet_merge('192.168.1.5/24','192.168.2.5/24')
+192.168.0.0/22
+
+select strip(to_tsvector('simple','a b'))
+'a' 'b'
+
+select numnode(to_tsquery('simple','a & b'))
+3
+
+select querytree(to_tsquery('simple','a & b'))
+'a' & 'b'
+
+select ts_headline('simple','the cat sat',to_tsquery('simple','cat'))
+the <b>cat</b> sat
+
+select ts_delete('''a'':1 ''b'':2'::tsvector,'a')
+'b':2
+
+select ts_filter('''a'':1A ''b'':2'::tsvector,'{a}')
+'a':1A
+
+select array_to_tsvector(array['a','b'])
+'a' 'b'
+
+select tsquery_phrase(to_tsquery('simple','a'),to_tsquery('simple','b'))
+'a' <-> 'b'
+
+select ts_rank_cd(to_tsvector('simple','a b'),to_tsquery('simple','a'))
+0.1
+
+select num_nonnulls(1,null)
+1
+
+select num_nulls(1,null)
+1
+
+select greatest(1,null,3)
+3
+
+select pg_typeof(1)
+integer
+
+select pg_size_pretty(10240::bigint)
+10 kB
+
+select pg_size_bytes('10 kB')
+10240
+
+select pg_input_is_valid('42','integer')
+t
+
+select area(box '((0,0),(2,2))')
+4
+
+select center(circle '<(1,2),3>')
+(1,2)
+
+select point(1,2) <-> point(1,5)
+3
+
+select 1 <> all(array[2,3])
+t
+
+select row(1,2) < row(1,3)
+t
+
+select 1 is distinct from null
+t
+
+select 5 between symmetric 10 and 1
+t
+
+select any_value(x) from generate_series(1,4) x
+1
+
+select array_agg(x order by x desc) from generate_series(1,4) x
+{4,3,2,1}
+
+select avg(x) from generate_series(1,4) x
+2.5000000000000000
+
+select bit_and(x) from generate_series(1,4) x
+0
+
+select bit_or(x) from generate_series(1,4) x
+7
+
+select bit_xor(x) from generate_series(1,4) x
+4
+
+select bool_and(x>0) from generate_series(1,4) x
+t
+
+select every(x>0) from generate_series(1,4) x
+t
+
+select json_agg(x) from generate_series(1,4) x
+[1, 2, 3, 4]
+
+select jsonb_agg(x) from generate_series(1,4) x
+[1, 2, 3, 4]
+
+select json_object_agg(x,x) from generate_series(1,4) x
+{ "1" : 1, "2" : 2, "3" : 3, "4" : 4 }
+
+select jsonb_object_agg(x,x) from generate_series(1,4) x
+{"1": 1, "2": 2, "3": 3, "4": 4}
+
+select json_arrayagg(x) from generate_series(1,4) x
+[1, 2, 3, 4]
+
+select json_objectagg(x::text : x) from generate_series(1,4) x
+{ "1" : 1, "2" : 2, "3" : 3, "4" : 4 }
+
+select range_intersect_agg(int4range(1,x+1)) from generate_series(1,4) x
+[1,2)
+
+select string_agg(x::text,',' order by x) from generate_series(1,4) x
+1,2,3,4
+
+select string_agg('\x01'::bytea,'\x00'::bytea) from generate_series(1,4) x
+\\x01000100010001
+
+select corr(x,x) from generate_series(1,4) x
+1
+
+select covar_pop(x,x) from generate_series(1,4) x
+1.25
+
+select covar_samp(x,x) from generate_series(1,4) x
+1.6666666666666667
+
+select regr_slope(x,x) from generate_series(1,4) x
+1
+
+select regr_r2(x,x) from generate_series(1,4) x
+1
+
+select regr_count(x,x) from generate_series(1,4) x
+4
+
+select regr_avgx(x,x) from generate_series(1,4) x
+2.5
+
+select regr_intercept(x,x) from generate_series(1,4) x
+0
+
+select stddev(x) from generate_series(1,4) x
+1.2909944487358056
+
+select stddev_pop(x) from generate_series(1,4) x
+1.1180339887498948
+
+select variance(x) from generate_series(1,4) x
+1.6666666666666667
+
+select var_pop(x) from generate_series(1,4) x
+1.2500000000000000
+
+select mode() within group (order by x) from generate_series(1,4) x
+1
+
+select percentile_cont(0.5) within group (order by x) from generate_series(1,4) x
+2.5
+
+select percentile_cont(array[0.25,0.5]) within group (order by x) from generate_series(1,4) x
+{1.75,2.5}
+
+select percentile_disc(0.5) within group (order by x) from generate_series(1,4) x
+2
+
+select rank(3) within group (order by x) from generate_series(1,4) x
+3
+
+select dense_rank(3) within group (order by x) from generate_series(1,4) x
+3
+
+select percent_rank(3) within group (order by x) from generate_series(1,4) x
+0.5
+
+select cume_dist(3) within group (order by x) from generate_series(1,4) x
+0.8
+
+select corr(y,x) from (values (1,2::float8),(2,3.5),(4,7),(null,1),(5,9.25)) p(y,x)
+0.9977410876397114
+
+select corr(y,x) from (values (1,2::float8)) p(y,x)
+~
+
+select corr(y,x) from (values (1,2::float8),(1,3)) p(y,x)
+~
+
+select corr(y,x) from (values (1,2::float8),(2,3.5),(4,7),(null,1),(5,9.25)) p(y,x) where x > 100
+~
+
+select covar_pop(y,x) from (values (1,2::float8),(2,3.5),(4,7),(null,1),(5,9.25)) p(y,x)
+4.5
+
+select covar_pop(y,x) from (values (1,2::float8)) p(y,x)
+0
+
+select covar_pop(y,x) from (values (1,2::float8),(1,3)) p(y,x)
+0
+
+select covar_pop(y,x) from (values (1,2::float8),(2,3.5),(4,7),(null,1),(5,9.25)) p(y,x) where x > 100
+~
+
+select covar_samp(y,x) from (values (1,2::float8),(2,3.5),(4,7),(null,1),(5,9.25)) p(y,x)
+6
+
+select covar_samp(y,x) from (values (1,2::float8)) p(y,x)
+~
+
+select covar_samp(y,x) from (values (1,2::float8),(1,3)) p(y,x)
+0
+
+select covar_samp(y,x) from (values (1,2::float8),(2,3.5),(4,7),(null,1),(5,9.25)) p(y,x) where x > 100
+~
+
+select regr_slope(y,x) from (values (1,2::float8),(2,3.5),(4,7),(null,1),(5,9.25)) p(y,x)
+0.5530484877580413
+
+select regr_slope(y,x) from (values (1,2::float8)) p(y,x)
+~
+
+select regr_slope(y,x) from (values (1,2::float8),(1,3)) p(y,x)
+0
+
+select regr_slope(y,x) from (values (1,2::float8),(2,3.5),(4,7),(null,1),(5,9.25)) p(y,x) where x > 100
+~
+
+select regr_intercept(y,x) from (values (1,2::float8),(2,3.5),(4,7),(null,1),(5,9.25)) p(y,x)
+-0.0072011521843493576
+
+select regr_intercept(y,x) from (values (1,2::float8)) p(y,x)
+~
+
+select regr_intercept(y,x) from (values (1,2::float8),(1,3)) p(y,x)
+1
+
+select regr_intercept(y,x) from (values (1,2::float8),(2,3.5),(4,7),(null,1),(5,9.25)) p(y,x) where x > 100
+~
+
+select regr_r2(y,x) from (values (1,2::float8),(2,3.5),(4,7),(null,1),(5,9.25)) p(y,x)
+0.9954872779644743
+
+select regr_r2(y,x) from (values (1,2::float8)) p(y,x)
+~
+
+select regr_r2(y,x) from (values (1,2::float8),(1,3)) p(y,x)
+1
+
+select regr_r2(y,x) from (values (1,2::float8),(2,3.5),(4,7),(null,1),(5,9.25)) p(y,x) where x > 100
+~
+
+select regr_avgx(y,x) from (values (1,2::float8),(2,3.5),(4,7),(null,1),(5,9.25)) p(y,x)
+5.4375
+
+select regr_avgx(y,x) from (values (1,2::float8)) p(y,x)
+2
+
+select regr_avgx(y,x) from (values (1,2::float8),(1,3)) p(y,x)
+2.5
+
+select regr_avgx(y,x) from (values (1,2::float8),(2,3.5),(4,7),(null,1),(5,9.25)) p(y,x) where x > 100
+~
+
+select regr_avgy(y,x) from (values (1,2::float8),(2,3.5),(4,7),(null,1),(5,9.25)) p(y,x)
+3
+
+select regr_avgy(y,x) from (values (1,2::float8)) p(y,x)
+1
+
+select regr_avgy(y,x) from (values (1,2::float8),(1,3)) p(y,x)
+1
+
+select regr_avgy(y,x) from (values (1,2::float8),(2,3.5),(4,7),(null,1),(5,9.25)) p(y,x) where x > 100
+~
+
+select regr_sxx(y,x) from (values (1,2::float8),(2,3.5),(4,7),(null,1),(5,9.25)) p(y,x)
+32.546875
+
+select regr_sxx(y,x) from (values (1,2::float8)) p(y,x)
+0
+
+select regr_sxx(y,x) from (values (1,2::float8),(1,3)) p(y,x)
+0.5
+
+select regr_sxx(y,x) from (values (1,2::float8),(2,3.5),(4,7),(null,1),(5,9.25)) p(y,x) where x > 100
+~
+
+select regr_syy(y,x) from (values (1,2::float8),(2,3.5),(4,7),(null,1),(5,9.25)) p(y,x)
+10
+
+select regr_syy(y,x) from (values (1,2::float8)) p(y,x)
+0
+
+select regr_syy(y,x) from (values (1,2::float8),(1,3)) p(y,x)
+0
+
+select regr_syy(y,x) from (values (1,2::float8),(2,3.5),(4,7),(null,1),(5,9.25)) p(y,x) where x > 100
+~
+
+select regr_sxy(y,x) from (values (1,2::float8),(2,3.5),(4,7),(null,1),(5,9.25)) p(y,x)
+18
+
+select regr_sxy(y,x) from (values (1,2::float8)) p(y,x)
+0
+
+select regr_sxy(y,x) from (values (1,2::float8),(1,3)) p(y,x)
+0
+
+select regr_sxy(y,x) from (values (1,2::float8),(2,3.5),(4,7),(null,1),(5,9.25)) p(y,x) where x > 100
+~
+
+select regr_count(y,x) from (values (1,2::float8),(2,3.5),(4,7),(null,1),(5,9.25)) p(y,x)
+4
+
+select regr_count(y,x) from (values (1,2::float8)) p(y,x)
+1
+
+select regr_count(y,x) from (values (1,2::float8),(1,3)) p(y,x)
+2
+
+select regr_count(y,x) from (values (1,2::float8),(2,3.5),(4,7),(null,1),(5,9.25)) p(y,x) where x > 100
+0
+
+select json_objectagg(k : x ) from (values ('a',1),('b',null),('c',3)) v(k,x)
+{ "a" : 1, "b" : null, "c" : 3 }
+
+select json_objectagg(k value x  returning jsonb) from (values ('a',1),('b',null),('c',3)) v(k,x)
+{"a": 1, "b": null, "c": 3}
+
+select json_arrayagg(x ) from (values ('a',1),('b',null),('c',3)) v(k,x)
+[1, 3]
+
+select json_arrayagg(x order by k desc  returning jsonb) from (values ('a',1),('b',null),('c',3)) v(k,x)
+[3, 1]
+
+select json_object('a' : 1, 'b' : null )
+{"a" : 1, "b" : null}
+
+select json_array(1, null, 'x' )
+[1, "x"]
+
+select json_object('a' : 1, 'b' : null  returning jsonb)
+{"a": 1, "b": null}
+
+select json_objectagg(k : x null on null) from (values ('a',1),('b',null),('c',3)) v(k,x)
+{ "a" : 1, "b" : null, "c" : 3 }
+
+select json_objectagg(k value x null on null returning jsonb) from (values ('a',1),('b',null),('c',3)) v(k,x)
+{"a": 1, "b": null, "c": 3}
+
+select json_arrayagg(x null on null) from (values ('a',1),('b',null),('c',3)) v(k,x)
+[1, null, 3]
+
+select json_arrayagg(x order by k desc null on null returning jsonb) from (values ('a',1),('b',null),('c',3)) v(k,x)
+[3, null, 1]
+
+select json_object('a' : 1, 'b' : null null on null)
+{"a" : 1, "b" : null}
+
+select json_array(1, null, 'x' null on null)
+[1, null, "x"]
+
+select json_object('a' : 1, 'b' : null null on null returning jsonb)
+{"a": 1, "b": null}
+
+select json_objectagg(k : x absent on null) from (values ('a',1),('b',null),('c',3)) v(k,x)
+{ "a" : 1, "c" : 3 }
+
+select json_objectagg(k value x absent on null returning jsonb) from (values ('a',1),('b',null),('c',3)) v(k,x)
+{"a": 1, "c": 3}
+
+select json_arrayagg(x absent on null) from (values ('a',1),('b',null),('c',3)) v(k,x)
+[1, 3]
+
+select json_arrayagg(x order by k desc absent on null returning jsonb) from (values ('a',1),('b',null),('c',3)) v(k,x)
+[3, 1]
+
+select json_object('a' : 1, 'b' : null absent on null)
+{"a" : 1}
+
+select json_array(1, null, 'x' absent on null)
+[1, "x"]
+
+select json_object('a' : 1, 'b' : null absent on null returning jsonb)
+{"a": 1}
+
+select json_objectagg(k : x with unique keys) from (values ('a',1),('a',2)) v(k,x)
+!22030
+
+select json_objectagg(k : x with unique keys returning jsonb) from (values ('a',1),('a',2)) v(k,x)
+!22030
+
+select json_objectagg(k : x) from (values (null::text,1)) v(k,x)
+!22004
+
+select json_object_agg(k,x) from (values ('a',1),('a',2)) v(k,x)
+{ "a" : 1, "a" : 2 }
+
+select json_object_agg_strict(k,x) from (values ('a',1),('b',null),('c',3)) v(k,x)
+{ "a" : 1, "c" : 3 }
+
+select jsonb_object_agg_strict(k,x) from (values ('a',1),('b',null),('c',3)) v(k,x)
+{"a": 1, "c": 3}
+
+select json_object_agg_unique(k,x) from (values ('a',1),('b',null),('c',3)) v(k,x)
+{ "a" : 1, "b" : null, "c" : 3 }
+
+select jsonb_agg_strict(x) from (values ('a',1),('b',null),('c',3)) v(k,x)
+[1, 3]
+
+select k, any_value(x), bit_and(x), bit_or(x), bit_xor(x) from (values ('a',6),('a',3),('b',null),('b',5),('c',null::int)) v(k,x) group by k order by k
+a|6|2|7|5\nb|5|5|5|5\nc|~|~|~|~
+
+select bit_and(x::smallint), bit_or(x::bigint), bit_xor(x) from generate_series(5,7) x
+4|7|4
+
+select any_value(x) from generate_series(1,3) x where x > 5
+~
+
+select string_agg(b, '\x00'::bytea order by b) from (values ('\x01'::bytea),(null),('\x03'::bytea)) v(b)
+\\x010003
+
+select string_agg(x::text, ',' order by x desc) filter (where x > 1) from generate_series(1,4) x
+4,3,2
+
+select range_intersect_agg(r) from (values (int4range(1,10)),(int4range(5,20)),(null)) v(r)
+[5,10)
+
+select row_to_json(row(1,'a',null,true,date '2020-01-01',timestamp '2020-01-01 10:00'))
+{"f1":1,"f2":"a","f3":null,"f4":true,"f5":"2020-01-01","f6":"2020-01-01T10:00:00"}
+
+select extract(julian from timestamp '2020-01-01 12:00')
+2458850.50000000000000000000
+
+select date_part('julian', timestamp '2020-01-01 12:00')
+2458850.5
+
+select sum(x) filter (where x > 2), count(*) filter (where x > 2), avg(x) filter (where x > 9) from generate_series(1,4) x
+7|2|~
+
+select * from json_table('[{"a":1,"b":"x"},{"a":2}]', '$[*]' columns (n for ordinality, a int path '$.a', b text path '$.b', has boolean exists path '$.b'))
+1|1|x|t\n2|2|~|f
+
+select * from json_table('[{"a":1,"c":[1]},{"a":2}]', '$[*]' columns (a int path '$.a', c jsonb format json path '$.c', d int path '$.d' default 7 on empty)) t
+1|[1]|7\n2|~|7
+
+select t.a from json_table('{"r":[{"a":3},{"a":1}]}', '$.r[*]' columns (a int path '$.a')) as t order by t.a
+1\n3
+
+select json_value('{"a":"x"}','$.b' default 'none' on empty)
+none
+
+select json_value('{"a":5}','$.a' returning int) + 1
+6
+
+select json_query('{"a":[1,2]}','$.a[*]' with wrapper)
+[1, 2]
+
+select json_query('{"a":"x"}','$.a' omit quotes)
+~
+
+select json_exists('{"a":1}','$.b')
+f
+
+select json_value('{"a":[1]}','$.a' error on error)
+!2203F
+
+select regexp_split_to_table('a b c',' ')
+a\nb\nc
+
+select * from regexp_split_to_table('a1b2c','[0-9]')
+a\nb\nc
+
+select string_to_table('a,b,,c',',','')
+a\nb\n~\nc
+
+select * from string_to_table('a,b',',') with ordinality
+a|1\nb|2
+
+select regexp_matches('foobarbequebaz','(b[^b]+)(b[^b]+)','g')
+{bar,beque}
+
+select regexp_matches('abab','b','g')
+{b}\n{b}
+
+select * from regexp_matches('abab','(a)(b)','g') m
+{a,b}\n{a,b}
+
+select regexp_matches('abc','x')
+
+select jsonb_path_query('{"a":[1,2,3]}','$.a[*] ? (@ > 1)')
+2\n3
+
+select * from jsonb_path_query('{"a":[1,2]}','$.a[*]') v
+1\n2
+
+select * from rows from (generate_series(1,2),generate_series(1,3)) as t(a,b)
+1|1\n2|2\n~|3
+
+select * from rows from (generate_series(1,2), unnest(array['x','y','z'])) with ordinality as t(a,b,n)
+1|x|1\n2|y|2\n~|z|3
+
+select * from ts_stat('select to_tsvector(''simple'', d) from (values (''a b''),(''b c b'')) v(d)') order by word
+a|1|1\nb|2|3\nc|1|1
+
+select 5 between symmetric 10 and 1, 5 not between symmetric 10 and 1, null between symmetric 1 and 2
+t|f|~
+
+select 'a' is normalized, 'a' is nfc normalized, 'a' is not normalized
+t|t|f
+
+select x from generate_series(1,5) x order by x / 2 fetch first 2 rows with ties
+1\n2\n3
+
+select * from (values (1,'a'),(2,'b')) v(x,y) where row(x,y) < row(2,'a')
+1|a
+
+select querytree(to_tsquery('simple','foo & !bar')), querytree(to_tsquery('simple','!foo')), querytree(to_tsquery('simple','a | !b')), querytree('a <-> b | c'::tsquery), numnode(to_tsquery('simple','(fat & rat) | cat'))
+'foo'|T|T|'a' <-> 'b' | 'c'|5
+
+select ts_rank_cd('a:1 b:3 c:5 a:8'::tsvector,'a & b'::tsquery), ts_rank_cd('a:1 b:3 c:5 a:8'::tsvector,'a | b'::tsquery), ts_rank_cd('a:1A b:3 c:5 a:8'::tsvector,'a & c'::tsquery,4)
+0.07|0.3|0.011255411
+
+select ts_headline('english','The most common type of search is to find all documents containing given query terms and return them in order of their similarity to the query.',to_tsquery('english','query & similarity'))
+containing given <b>query</b> terms and return them in order of their <b>similarity</b> to the <b>query</b>.
+
+select ts_headline('english','Search terms may occur many times in a document, requiring ranking of the search matches to decide which occurrences to display in the result.',to_tsquery('english','search & term'),'MaxFragments=10, MaxWords=7, MinWords=3, StartSel=<<, StopSel=>>')
+<<Search>> <<terms>> may occur many times ... ranking of the <<search>> matches to decide
+
+select '[1,2,3]'::jsonb - 1, '{"a":1,"b":2}'::jsonb - array['a','b'], '["a","b"]'::jsonb - 'a'
+[1, 3]|{}|["b"]
+
+select jsonb_extract_path_text('{"a":{"b":1}}','a','b'), json_extract_path('{"a":[5,6]}','a','1')
+1|6
+
+select * from (select x, x % 3 as g, row_number() over (partition by x % 3 order by x desc) as rn from generate_series(1,12) x) t where rn <= 2 order by g, rn
+12|0|1\n9|0|2\n10|1|1\n7|1|2\n11|2|1\n8|2|2
+
+select * from (select x, rank() over (order by x / 3) as r from generate_series(1,12) x) t where r <= 3 order by x
+1|1\n2|1\n3|3\n4|3\n5|3
+
+select * from (select x, dense_rank() over (order by x / 3) as r from generate_series(1,12) x) t where r < 3 order by x
+1|1\n2|1\n3|2\n4|2\n5|2
+
+with t as (select x, row_number() over (partition by x % 2 order by x) as rn from generate_series(1,9) x) select x from t where rn = 1 order by x
+1\n2
+
+select '12'::int b
+12
+
+select '12'::int b, '1.5'::numeric c
+12|1.5
+
+select '1.5'::double precision
+1.5
+
+select '2020-01-01 10:00'::timestamp without time zone t
+2020-01-01 10:00:00
+
+select '1'::int + 1
+2
+
+select '\x01'::bytea b
+\\x01
+
+select pg_typeof(b) from (values ('\x01'::bytea)) v(b)
+bytea
+
+select pg_typeof(r), r * int4range(2,4) from (values (int4range(1,10))) v(r)
+int4range|[2,4)
+
+select pg_typeof(t), t from (values (time '10:20:30')) v(t)
+time without time zone|10:20:30
+
+select length(b) from (values ('\x0102'::bytea),('\x'::bytea)) v(b) order by 1
+0\n2
+
+select x from (select '5'::int x) q where x > 4
+5
+
+SELECT pg_typeof(r), r FROM (VALUES (0.1::real), (2)) x(r) ORDER BY 2
+real|0.1\nreal|2
+
+SELECT pg_typeof(r), r FROM (VALUES (0.1::real), (0.2::float8)) x(r) ORDER BY 2
+double precision|0.10000000149011612\ndouble precision|0.2
+
+SELECT 0.1::real AS a UNION ALL SELECT 0.2::real ORDER BY 1
+0.1\n0.2
+
+SELECT 0.1::real AS a UNION SELECT 3 ORDER BY 1
+0.1\n3
+
+SELECT 0.1::real AS a INTERSECT SELECT 0.1::real
+0.1
+
+SELECT pg_typeof(r), r FROM (SELECT 0.1::real AS r UNION ALL SELECT 2) x ORDER BY r
+real|0.1\nreal|2
+
+SELECT a, b FROM (VALUES (1, 9), (2, 8), (2, 7), (3, 6)) t(a, b) ORDER BY 1 FETCH FIRST 2 ROWS WITH TIES
+1|9\n2|8\n2|7
+
+SELECT -a AS b FROM (VALUES (1, 9), (2, 8), (2, 7), (3, 6)) t(a, b) ORDER BY b FETCH FIRST 2 ROWS WITH TIES
+-3\n-2\n-2
+
+SELECT jsonb_path_query_array('{"k": 1.50, "n": null, "long": true}', '$.*')
+[1.50, null, true]
+
+SELECT substring('a.b-c_d' SIMILAR '%#"[b-c]+-c#"%' ESCAPE '#')
+b-c

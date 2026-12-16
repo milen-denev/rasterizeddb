@@ -2726,6 +2726,34 @@ pub fn fold_joined(
     folder.finish_into(out)
 }
 
+/// [`fold_joined`] where relation `fold.fact` was folded ahead of the join
+/// ([`crate::core::rql::join_fold`]): its rows here are its groups, and each
+/// tuple brings its group's accumulators.
+pub fn fold_joined_groups(
+    plan: &JoinPlan,
+    agg: &crate::core::rql::aggregate::AggregatePlan,
+    combined: &Joined<'_>,
+    fold: &crate::core::rql::join_fold::FactFold,
+    groups: &crate::core::rql::aggregate::Folder<'_>,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    let mut projector = Projector::new(plan);
+    let mut folder = crate::core::rql::aggregate::Folder::new(agg);
+    for tuple in combined.iter() {
+        let Some(group) = tuple.slots.get(fold.fact).filter(|at| **at != NO_ROW) else { continue };
+        folder.absorb(&projector.row(tuple), groups, *group as usize)?;
+    }
+    // What the projection could not compute is an argument the fact's fold
+    // has computed already, so nothing it says counts here.
+    folder.finish_into(out)
+}
+
+/// Whether relation `rel` may be absent from a tuple ([`may_be_unmatched`]).
+pub(crate) fn may_be_unmatched_in(plan: &JoinPlan, rel: usize) -> bool {
+    let kinds: Vec<Option<JoinKind>> = plan.relations.iter().map(|r| r.join.as_ref().map(|j| j.kind)).collect();
+    may_be_unmatched(&kinds, rel)
+}
+
 /// Orders two projected cells for one `ORDER BY` key, PostgreSQL's way: a
 /// NULL is larger than every value, so it sorts last under `ASC` and first
 /// under `DESC`. (An explicit `NULLS FIRST`/`LAST` never reaches here — the
@@ -3416,7 +3444,9 @@ pub fn find_keyword(sql: &str, keyword: &str, start: usize) -> Option<usize> {
     // only answer where the keyword's bytes match ignoring case, so if no such
     // place exists at all, found by `memchr` rather than byte by byte, there
     // is nothing for it to find.
-    if let Some(&k0) = kw.first() {
+    // Not for a long text: what makes one long is a literal, full of near
+    // matches, which the scan steps over whole.
+    if let Some(&k0) = kw.first().filter(|_| bytes.len() < 4096) {
         let rest = bytes.get(start..).unwrap_or_default();
         let anywhere = memchr::memchr2_iter(k0.to_ascii_uppercase(), k0.to_ascii_lowercase(), rest)
             .any(|p| rest.len() - p >= kw.len() && rest[p..p + kw.len()].eq_ignore_ascii_case(kw));
@@ -3436,9 +3466,9 @@ pub fn find_keyword(sql: &str, keyword: &str, start: usize) -> Option<usize> {
         let c = bytes[i];
         match quote {
             Some(q) => {
-                if c == q {
-                    quote = None;
-                }
+                let Some(close) = memchr::memchr(q, &bytes[i..]) else { return None };
+                quote = None;
+                i += close;
             }
             None => {
                 if c == b'\'' || c == b'"' {
@@ -7183,9 +7213,12 @@ fn is_column_reference(text: &str) -> bool {
         .next()
         .is_some_and(|c| c.is_alphabetic() || c == '_' || c == '"');
     starts_like_a_name
+        // `t.*` ends in its star; `a.x*b.y` is a product, not a name.
         && text
+            .strip_suffix(".*")
+            .unwrap_or(text)
             .chars()
-            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '"' | '*' | '$'))
+            .all(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | '"' | '$'))
         && !["NULL", "TRUE", "FALSE"]
             .iter()
             .any(|keyword| text.eq_ignore_ascii_case(keyword))

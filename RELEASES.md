@@ -1,5 +1,102 @@
 # Releases
 
+## 1.2.8 (2026-12-16)
+
+A release that ends six silent wrong answers, one of them in every server release since 1.0.0: `ROLLBACK TO SAVEPOINT` could discard another session's rows. It also brings what the Stalwart mail server's search and message storage need, aggregates and rankings that no longer read more than they must, writes that wait for fewer disk syncs, and most of the functions PostgreSQL has and this engine did not.
+
+### Wrong answers and lost writes, now right
+
+Each of these was in earlier releases and reported success. Upgrade for them alone.
+
+- **`ROLLBACK TO SAVEPOINT` could discard another session's work.** It undid every savepoint opened after it in the whole database, whoever had opened them; that session then committed without those rows and got no error. In every server release since 1.0.0. It undoes its own transaction's savepoints only. A driver or ORM that opens savepoints by itself (Django's nested `atomic`, SQLAlchemy's `begin_nested`, Spring's `NESTED`) was enough to meet it, with two sessions writing at once. So was a MySQL or SQL Server client: each statement of its transaction runs in a savepoint, undone when the statement fails.
+- **An expression that starts and ends with a qualified column was read as its last column.** `sum(o.price * o.qty)` answered `sum(qty)`, and so did `ORDER BY o.price * o.qty`, `HAVING`, `DISTINCT` and the other aggregates over one table. In parentheses, or without the qualifier, it was right. A report that multiplies two columns of an aliased table should be run again.
+- **An `UPDATE` inside a block that waited for another session's row applied itself twice** to the rows it had already written: `n = n + 1` added two. It is undone and run again as a whole.
+- **A `MERGE` overwrote a change committed while it ran.** It reads the rows it will write under a lock now, and sees the newer value.
+- **`CREATE UNIQUE INDEX ON t (a)`, with no name, made nothing** and answered `CREATE INDEX`, so duplicates were accepted. It makes the index, named `t_a_idx` as in PostgreSQL. If you wrote one, run it again: it fails with 23505 where duplicates came in meanwhile.
+- **`UNION` and `VALUES` of `real` with integers** gave `double precision`, so `0.1::real` was shown as `0.10000000149011612`.
+
+### New: Stalwart mail server
+
+- **Stalwart's full-text search runs on its PostgreSQL store.** The statements of its source are a test in this repository; they were not yet run from a live server at scale. What was missing: `'…'::regconfig`, `tsvector_to_array`, `pg_ts_config`, `setweight`, and `||` between two `tsquery` or two `tsvector` values, which joined them as text, so a search found nothing and said nothing.
+- **Only the `english` and `simple` text search configurations exist.** Any other name is read as `english`.
+- **A large `bytea` costs what it weighs.** A value is set aside while its statement is rewritten, where every step used to copy it: 25 MB is stored in 0.2 s, was 3.2 s, and a 50 MB value takes 382 MB of the server's memory, was 3.2 GB. `RDB_SET_ASIDE_VALUES=0` turns it off.
+
+### Functions and syntax
+
+Checked against answers recorded from PostgreSQL 18, 394 of them, kept as a test.
+
+- **SQL/JSON**: `JSON_VALUE`, `JSON_QUERY`, `JSON_EXISTS`, `JSON_TABLE`, `JSON_OBJECT`, `JSON_ARRAY`, `JSON_OBJECTAGG`, `JSON_ARRAYAGG`, `JSON_SCALAR`, `JSON_SERIALIZE`, `x IS JSON`, and `jsonb_path_exists`, `_match`, `_query`, `_query_array` and `_query_first` over the path language except its date and time methods (`.datetime()`, `.date()`, `.time()`, `.timestamp()` and their zoned forms) and `.decimal()`. `json_object_agg` and its `_strict` and `_unique` forms, `jsonb_set_lax`, `#-`.
+- **Aggregates**: `rank(…) WITHIN GROUP` and its kin, `corr`, `covar_pop`, `covar_samp`, `regr_*`, `any_value`, `bit_and`, `bit_or`, `bit_xor`, `range_intersect_agg`, and `string_agg` over `bytea`.
+- **Text**: `regexp_match`, `regexp_matches`, `regexp_instr`, `regexp_split_to_table`, `string_to_table`, `to_number`, `normalize`, `casefold`, `unistr`, `parse_ident`, `quote_nullable`, `to_bin`, `to_oct`.
+- **Full text**: `ts_headline`, `ts_rank_cd`, `ts_delete`, `ts_filter`, `ts_stat`, `strip`, `numnode`, `querytree`, `tsquery_phrase`, `array_to_tsvector`.
+- **Numbers, dates, networks and the rest**: `erf`, `erfc`, `gamma`, `lgamma`, the trigonometric functions in degrees, `random(lo, hi)`, `random_normal`, `bit_count`, `crc32`, `crc32c`; `date_bin`, `date_add`, `date_subtract`, `make_time`, `make_timestamptz`; `network`, `broadcast`, `netmask`, `masklen` and the other `inet` functions; `array_positions`, `array_reverse`, `array_sort`; `pg_size_bytes`.
+- **Spellings**: `BETWEEN SYMMETRIC`, `FETCH FIRST n ROWS WITH TIES` (with an `ORDER BY`, and no `GROUP BY`, `DISTINCT` or set operation), `VALUES (…)` as a statement, `ARRAY[[1, 2], [3, 4]]`.
+- **From other databases**: `median`, `max_by`, `min_by` (also `arg_max`, `arg_min`), `time_bucket`, `date_diff`, `try_cast` (a value that cannot be cast is NULL: 3.7 as `int` is 4, the text `'3.7'` is NULL), `approx_count_distinct` (which counts exactly), `log2`, `ends_with`. PostgreSQL has none of these.
+- **A write that names its own temporary table** (`UPDATE tmp … FROM … WHERE tmp.id = …`, `DELETE … USING`, `RETURNING tmp.id`, `DO UPDATE SET n = tmp.n + 1`), and `MERGE INTO` one: refused before.
+- **A subquery in the arguments of a function in `FROM`**: `unnest(ARRAY[(SELECT …), …])`, `generate_series(1, (SELECT …))`, and in a `VALUES` list.
+- **`ROLLUP`, `CUBE` and `GROUPING SETS`** inside a derived table, a `WITH`, an `INSERT … SELECT` and a branch of a `UNION`.
+- **Still missing**: multirange types and `range_agg`; `NESTED PATH` in `JSON_TABLE`, and `PASSING` in `JSON_TABLE`, `JSON_VALUE`, `JSON_QUERY` and `JSON_EXISTS`; `WITH UNIQUE KEYS` in `JSON_OBJECT`; `JSON_ARRAY(SELECT …)`; `row_to_json` of a whole row; `json_to_record` and `json_to_recordset`; the weights argument of `setweight` and `ts_stat`, and weights in a `tsquery`; alternation, lazy quantifiers and quantified groups in regular expressions, in the new functions as in the old; the XML functions.
+
+### Speed
+
+900,000 rows, each query on this release and the one before by turns, on one busy machine. PostgreSQL is 18.7 over the same rows.
+
+| | Before | 1.2.8 | PostgreSQL |
+|---|---|---|---|
+| `count(*) FILTER (WHERE v > 50)` | 61 ms | 10 ms | 19 ms |
+| Eight such counts at once | 161 ms | 11 ms | 38 ms |
+| `sum(CASE WHEN n > 50 THEN v ELSE 0 END)` | 122 ms | 13 ms | 19 ms |
+| A join to a small table, then grouped | 142 ms | 20 ms | 68 ms |
+| The three greatest rows of each group (`row_number() … <= 3`) | 3,177 ms | 361 ms | 276 ms |
+| `EXISTS` over a large table, few keys | 189 ms | 21 ms | 71 ms |
+| `EXISTS` over 300,000 rows | 399 ms | 65 ms | 47 ms |
+| `NOT EXISTS` over 300,000 rows | 1,063 ms | 266 ms | 87 ms |
+| `count(*)` over 900,000 groups | 1,465 ms | 459 ms | 135 ms |
+| The five largest of 900,000 groups | 708 ms | 333 ms | 190 ms |
+
+- **An aggregate of a partitioned table is computed in each partition**, where the statement used to copy every partition's rows first: `count`, `sum`, `min`, `max`, `avg`, `count(DISTINCT …)` and `array_agg`. `BETWEEN` on the partition key, and a timestamp written without a zone, now leave out the partitions they cannot match. On a 559,000-row table in monthly partitions, `count(DISTINCT …)` by tenant went from 2,398 to 111 ms. Three shapes still copy: `avg` of an expression with no `GROUP BY`, two `count(DISTINCT …)` with no `GROUP BY`, and `SELECT DISTINCT` with no `WHERE` in a subquery. `RDB_PARTITION_AGGREGATES=0` turns it off.
+- **Filters, `CASE` and computed keys in an aggregate** are read a block of cells at a time (`RDB_CELL_EXPRESSIONS=0`).
+- **A join is grouped before it is joined** where the groups come from the small side (`RDB_JOIN_FOLD=0`).
+- **A ranking keeps only the rows its reader asks for** (`RDB_WINDOW_FIRST=0`).
+- **A long list of integer keys from a subquery stays a set** and is tested against a batch of rows at once; it used to be written into the statement's text (`RDB_KEY_SETS=0`).
+
+### Writes
+
+Against the same build with these changes off, pgbench, two interleaved 15 s rounds: a keyed `UPDATE` 4,724 to 6,137 transactions a second at one client and 19,909 to 22,340 at 8; TPC-B 881 to 1,093 at one client, 3,068 to 3,908 at 8 and 1,956 to 2,096 at 64.
+
+- **A prepared keyed `UPDATE` or `DELETE` runs from a learned template.** After two runs of the same shape, later runs exchange the parameter values in the statement text instead of rewriting it again. Every per-run check still runs: privileges, row security, triggers, read-only, the write floor. `INSERT` is not covered. `RDB_LEARNED_WRITES=0` turns it off.
+- **The stamp that ends an old row version, and a new row's checksum, are written at once** instead of being held until their log record is synced. The stamp sits inside one 512-byte sector, so it cannot tear, and the checksum entry is past what any reader has seen. An `UPDATE` or `DELETE` inside a block no longer costs a sync of its own, and a 500-row insert under `--data-checksums` takes about a dozen syncs where it took 526. `RDB_STAMP_AHEAD=0` and `RDB_CHECKSUM_AHEAD=0` keep the held writes.
+- **The first waiters on a log sync wait in place** instead of being handed to another thread: a quarter of the worker threads at most. `RDB_SYNC_INLINE=N` sets the number; `0` always hands off.
+- **A keyed `UPDATE` or `DELETE` of a partitioned table takes one sync of the log**, as on a plain table, when it writes one partition and has nothing to do after the write (no `RETURNING`, no moved row, no key change, no referencing table).
+- **DDL syncs each directory once** for the files it makes there: by count of disk syncs, `CREATE TABLE` 21 to 9, a new partition 25 to 13, `RENAME` 41 to 20. `RDB_SHARED_ENTRY_SYNCS=0` turns it off.
+- **`ON CONFLICT DO UPDATE` finds the conflicting row by its key when the key value is written as a `CAST`**, which is how every row routed to a declared partition arrives. Each conflict scanned the table: re-running a rollup of 4,034 rows went from 20.8 s to 1.9 s.
+- **`INSERT … SELECT` into a partitioned table** routes its rows without parsing a cast per value: 2,500 rows of 23 columns, 1.26 s to 0.21 s.
+
+### Partition pruning
+
+- **A bound written `to_timestamp(<number>)`, `<literal>::type` or `CAST(<literal> AS type)`** now leaves out the partitions it cannot match, when the type is the key's own. Every partition was read.
+- **`extract(epoch FROM ts)` in a select list**, or `IS DISTINCT FROM`, no longer stops pruning: their `FROM` was read as a second list of tables.
+- **The query of an `INSERT … SELECT` from a partitioned table** is narrowed by its own condition.
+
+### Fixed
+
+- **`SELECT '12'::int total`**, a name without `AS` after a literal's cast, was a cast to a type called "int total".
+- **A `VALUES` column of `bytea`, `time` or a range type** was text to whatever read it.
+- **`length`, `encode` and `reverse` of a `bytea` parameter** read it as text.
+- **Grouping stops at `statement_memory`** also where it reads cells and not rows.
+- **A filter checkpoint damaged on disk is rebuilt**; reading it could end the server.
+- **`CREATE TEMP TABLE` with a `PRIMARY KEY`** failed with "schema could not be read", and `ALTER TABLE` or `CREATE INDEX` on a temporary table failed and lost the table.
+- **`DROP DATABASE`** waited five seconds on every drop: 5.1 s to 0.3 s for a one-table database.
+- **`SHOW COLUMNS FROM` a partitioned table** was refused with "takes one table name".
+- **`pg_database_size`** counted other sessions' temporary tables.
+- **A table closed while its index snapshot check waited in line stayed in memory** until the check had run. Files put back at its path meanwhile, in the same process, were opened against the closed table's state: their indexes were rebuilt for nothing, or a snapshot older than the data was believed.
+- **A table closed before its index snapshot had loaded stayed in the line of loads**, with its files open, and then loaded for nobody. Larger tables load first, so a server or an embedded process that opened and closed databases faster than it loaded them kept the small tables it still had open waiting behind thousands of closed ones. Closing a table takes its load out of the line.
+
+### Gateway
+
+- **A hand-over no longer fails when a message and its newline arrive apart.** Upgrading a gateway from 1.2.7 to this release is safe, as the fix is on the receiving side.
+- **A new connection to a forwarded port waits for a held or restarting shard** (the broker, Kafka, AMQP, MQTT, Redis, MySQL and SQL Server ports), under the same `shard_hold` and `shard_down_wait_secs`. It was refused. Connections already open on those ports still end when the shard stops.
+
 ## 1.2.7 (2026-12-14)
 
 A release made of the things a PostgreSQL script found on a hosted database: statements that should have run and were refused, answers that looked right and were not, a statement that would not stop, and a role that could see more than it should. TPC-H timings below are scale factor 1 on one machine, against the previous build, runs interleaved and every answer compared with PostgreSQL's.

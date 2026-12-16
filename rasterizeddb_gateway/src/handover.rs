@@ -51,12 +51,14 @@ fn other(e: impl std::fmt::Display) -> String {
 }
 
 fn send_line(s: &mut UnixStream, line: &str) -> Result<(), String> {
-    s.write_all(line.as_bytes()).and_then(|_| s.write_all(b"\n")).map_err(|e| format!("the handover socket: {e}"))
+    // One write: `receive` takes what one recvmsg returns, and a newline
+    // written apart would be read as the (empty) next line.
+    s.write_all(format!("{line}\n").as_bytes()).map_err(|e| format!("the handover socket: {e}"))
 }
 
 /// One line, read a byte at a time: nothing past its end is taken, so a
 /// descriptor sent with the next message is still there to receive.
-fn read_line(s: &mut UnixStream) -> Result<String, String> {
+fn read_line(s: &mut impl Read) -> Result<String, String> {
     let mut out = Vec::new();
     let mut b = [0u8; 1];
     loop {
@@ -172,8 +174,13 @@ fn receive(link: &UnixStream) -> Result<(String, Option<OwnedFd>), String> {
             fd = fds.into_iter().next().or(fd);
         }
     }
-    let line = std::str::from_utf8(&bytes[..got.bytes]).map_err(other)?.trim_end_matches('\n').to_string();
-    Ok((line, fd))
+    let mut line = std::str::from_utf8(&bytes[..got.bytes]).map_err(other)?.to_string();
+    // A 1.2.7 gateway writes a line and its newline apart, so the message
+    // may end early: its rest is read here, not left for the next answer.
+    if !line.ends_with('\n') {
+        line.push_str(&read_line(&mut &*link)?);
+    }
+    Ok((line.trim_end_matches('\n').to_string(), fd))
 }
 
 // ---------------------------------------------------------------------------
@@ -456,5 +463,21 @@ mod tests {
         served.read_exact(&mut got).unwrap();
         assert_eq!(&got, b"hi");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A 1.2.7 gateway writes a line and its newline apart. The newline is
+    /// part of that line however late it comes, not an empty next answer.
+    #[test]
+    fn a_newline_that_comes_late_belongs_to_its_line() {
+        let (mut old, mut new) = UnixStream::pair().unwrap();
+        let sender = std::thread::spawn(move || {
+            old.write_all(b"E").unwrap();
+            std::thread::sleep(Duration::from_millis(100));
+            old.write_all(b"\n").unwrap();
+            send_line(&mut old, "k").unwrap();
+        });
+        assert_eq!(receive(&new).unwrap().0, "E");
+        assert_eq!(read_line(&mut new).unwrap(), "k");
+        sender.join().unwrap();
     }
 }

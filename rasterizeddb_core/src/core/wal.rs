@@ -429,7 +429,9 @@ pub fn sync_parent_dir(path: &Path) -> io::Result<()> {
     // power-loss harness must not take the entries as durable.
     if let Some(dir) = crate::core::sync_path::open_dir(parent)? {
         let _synced = crate::core::sync_audit::note("dir", path);
-        crate::core::sync_path::flush_dir(&dir)?;
+        // Every new file this task left to a shared sync is covered by this
+        // one (`sync_path::sharing_entry_syncs`).
+        crate::core::sync_path::covering_shared_entries(parent, || crate::core::sync_path::flush_dir(&dir).map(|_| ()))?;
     }
     Ok(())
 }
@@ -1575,6 +1577,7 @@ impl Wal {
                     offset,
                     log_offset: payload_at,
                     len: bytes.len(),
+                    inline: (bytes.len() <= INLINE_PENDING_MAX).then(|| bytes.into()),
                 });
                 self.pending_bytes
                     .fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -1856,20 +1859,26 @@ impl Wal {
             // commit marker is durable (the log is poisoned by the caller).
             #[cfg(any(test, feature = "index_store_failpoints"))]
             crate::core::power_loss::failpoint::hit("apply_held_fails_then_shutdown", &w.path)?;
-            // The payload is already on stable storage in the log, so read it
-            // back from there rather than having kept a second copy in memory.
-            let reader = match log_reader {
-                Some(ref mut f) => f,
+            // A large payload is already on stable storage in the log, so it
+            // is read back from there rather than kept as a second copy in
+            // memory; a small one was kept (`PendingWrite::inline`).
+            let payload: &[u8] = match &w.inline {
+                Some(bytes) => bytes,
                 None => {
-                    log_reader = Some(File::open(&self.path)?);
-                    log_reader.as_mut().expect("just opened")
+                    let reader = match log_reader {
+                        Some(ref mut f) => f,
+                        None => {
+                            log_reader = Some(File::open(&self.path)?);
+                            log_reader.as_mut().expect("just opened")
+                        }
+                    };
+                    buf.clear();
+                    buf.resize(w.len, 0);
+                    reader.seek(SeekFrom::Start(w.log_offset))?;
+                    reader.read_exact(&mut buf)?;
+                    &buf
                 }
             };
-
-            buf.clear();
-            buf.resize(w.len, 0);
-            reader.seek(SeekFrom::Start(w.log_offset))?;
-            reader.read_exact(&mut buf)?;
 
             // `create(true)`, to match what recovery does with the very same
             // record at line ~830. Without it the first in-place write to a
@@ -1881,7 +1890,7 @@ impl Wal {
             // so filter checkpoints never reached disk at all while a WAL was
             // enabled. Replaying the log after a crash would have created the
             // file correctly, which is what made the two paths disagree.
-            let (existed, mut f) = {
+            let (existed, f, seq) = {
                 let fences = self.fences.read();
                 if fences
                     .get(&w.file_id)
@@ -1890,18 +1899,14 @@ impl Wal {
                     voided += 1;
                     continue;
                 }
-                let existed = w.path.exists();
-                let f = File::options()
-                    .read(true)
-                    .write(true)
-                    .create(true)
-                    .open(&w.path)?;
-                (existed, f)
+                self.apply_target(&w.path)?
             };
             // As one step to anyone reading the file meanwhile: these bytes
             // are rewritten in place under readers (`inplace_seq`).
-            crate::core::storage_providers::inplace_seq::for_file(&f, &w.path.to_string_lossy())
-                .write(|| f.seek(SeekFrom::Start(w.offset)).and_then(|_| f.write_all(&buf)))?;
+            {
+                use crate::core::pos_io::FileExt;
+                seq.write(|| f.write_all_at(payload, w.offset))?;
+            }
             // A new file is only durable once its directory entry is.
             if !existed {
                 sync_parent_dir(&w.path)?;
@@ -1909,6 +1914,31 @@ impl Wal {
         }
 
         Ok(voided)
+    }
+
+    /// The file at `path` open for an in-place write, with its reader
+    /// sequence, and whether it existed. A file that does not exist is
+    /// created, as recovery does with the same record.
+    ///
+    /// Opened for each apply and closed after it. Keeping these open between
+    /// applies saved two system calls a stamp, and held a descriptor per
+    /// table outside the open budget (`partition::lazy`), past a schema
+    /// change that should have given the table's descriptors back; a
+    /// versioned stamp no longer comes here at all
+    /// (`StorageIO::write_data_txn_ahead`).
+    fn apply_target(
+        &self,
+        path: &Path,
+    ) -> io::Result<(bool, File, Arc<crate::core::storage_providers::inplace_seq::InPlaceSeq>)> {
+        // `create(true)`, to match what recovery does with the very same
+        // record. Without it the first in-place write to a file that does
+        // not exist yet failed with `NotFound`, and since `write_data` has no
+        // way to report, the write was simply lost: a table's filter sidecar
+        // is created by its first checkpoint, an in-place write at offset 0.
+        let existed = path.exists();
+        let file = File::options().read(true).write(true).create(true).open(path)?;
+        let seq = crate::core::storage_providers::inplace_seq::for_file(&file, &path.to_string_lossy());
+        Ok((existed, file, seq))
     }
 
     /// Returns once every record up to `seq` is on stable storage.
@@ -3701,7 +3731,16 @@ struct PendingWrite {
     /// Offset of this record's payload within the log file.
     log_offset: u64,
     len: usize,
+    /// A small payload's bytes, kept so the apply need not open the log and
+    /// read them back: a row pointer's stamp is a few dozen bytes, and a
+    /// keyed UPDATE paid four system calls to fetch them. A large payload
+    /// is still read from the log (see the type's note on memory).
+    inline: Option<Box<[u8]>>,
 }
+
+
+/// The largest in-place payload [`PendingWrite`] keeps a copy of.
+const INLINE_PENDING_MAX: usize = 512;
 
 /// The header of a data record: magic, version, ids, length and a CRC over the
 /// header's first `HEADER_CRC_LEN` bytes and the payload.
@@ -3935,14 +3974,58 @@ pub(crate) mod test_hooks {
 /// `block_in_place` panics on a current-thread runtime (every plain
 /// `#[tokio::test]`), so there — and outside any runtime, or on a
 /// `spawn_blocking` thread, where blocking is already fine — `f` simply runs.
+///
+/// The hand-off is not free: the worker's core goes to another thread, which
+/// is woken for it, and the task finishes its poll off the runtime and is
+/// woken on a worker again (three context switches for one `fdatasync`, a
+/// tenth of a keyed UPDATE's CPU at one client). It is only needed when
+/// enough workers would be parked at once to starve the rest. So the first
+/// few threads to block ([`inline_blocking_max`], a quarter of the workers)
+/// simply block where they are, the other workers stealing what is queued
+/// behind them, and only the ones past that hand their queue off.
 #[inline]
 pub(crate) fn blocking_io<R>(f: impl FnOnce() -> R) -> R {
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+            let max = inline_blocking_max(&handle);
+            if max == 0 {
+                return tokio::task::block_in_place(f);
+            }
+            struct Left;
+            impl Drop for Left {
+                fn drop(&mut self) {
+                    BLOCKED_INLINE.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+            if BLOCKED_INLINE.fetch_add(1, Ordering::AcqRel) < max {
+                let _left = Left;
+                INLINE_SYNCS.fetch_add(1, Ordering::Relaxed);
+                return f();
+            }
+            BLOCKED_INLINE.fetch_sub(1, Ordering::AcqRel);
             tokio::task::block_in_place(f)
         }
         _ => f(),
     }
+}
+
+/// Runtime workers blocked in [`blocking_io`] without a hand-off, now.
+static BLOCKED_INLINE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many times [`blocking_io`] blocked a worker where it was.
+pub(crate) static INLINE_SYNCS: AtomicU64 = AtomicU64::new(0);
+
+/// How many runtime workers may block at once without handing their queue
+/// off: a quarter of the workers, at least one when there are two or more,
+/// none on a one-worker runtime (nothing could steal what is queued).
+/// `RDB_SYNC_INLINE` sets it; `0` hands off every time, as before.
+fn inline_blocking_max(handle: &tokio::runtime::Handle) -> usize {
+    static SET: OnceLock<Option<usize>> = OnceLock::new();
+    if let Some(set) = SET.get_or_init(|| std::env::var("RDB_SYNC_INLINE").ok().and_then(|v| v.trim().parse().ok())) {
+        return *set;
+    }
+    let workers = handle.metrics().num_workers();
+    if workers < 2 { 0 } else { (workers / 4).max(1) }
 }
 
 // ---------------------------------------------------------------------------

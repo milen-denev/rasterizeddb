@@ -40,6 +40,7 @@ const T_DISTINCT: u8 = 8;
 const T_COLLECT: u8 = 9;
 const T_BOOLS: u8 = 10;
 const T_VECTOR_SUM: u8 = 11;
+const T_HELD: u8 = 12;
 
 /// The refusal for a partial that does not fit the coordinator's plan.
 fn mismatch(what: &str) -> String {
@@ -160,6 +161,11 @@ pub(crate) fn encode_acc(acc: &Acc, out: &mut Vec<u8>) {
             out.push(*seen as u8);
             out.push(*all as u8);
             out.push(*any as u8);
+        }
+        Acc::Held { value, joined: _, header: _, sizes_differ } => {
+            out.push(T_HELD);
+            out.push(*sizes_differ as u8);
+            put_opt_bytes(out, value.as_deref());
         }
     }
 }
@@ -307,6 +313,11 @@ pub(crate) fn decode_acc(template: &Acc, r: &mut Reader<'_>) -> Result<Acc, Stri
             *seen = r.bool()?;
             *all = r.bool()?;
             *any = r.bool()?;
+        }
+        Acc::Held { value, joined: _, header: _, sizes_differ } => {
+            expect(tag, T_HELD)?;
+            *sizes_differ = r.bool()?;
+            *value = r.opt_bytes()?;
         }
     }
     Ok(acc)

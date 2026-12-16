@@ -117,5 +117,6 @@ pub mod write_floor;
 pub mod verify;
 /// Per-row CRCs in `<table>_crc.db` (`--data-checksums`).
 pub mod row_checksums;
+pub mod set_aside;
 pub mod value_codec;
 pub mod wal;

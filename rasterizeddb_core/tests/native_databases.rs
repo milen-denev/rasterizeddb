@@ -455,6 +455,11 @@ async fn a_trust_connection_is_the_role_it_names() {
         // What PUBLIC is granted it has; what it makes it owns.
         admin.execute("GRANT SELECT ON menu TO PUBLIC", &[]).await.unwrap();
         assert_eq!(count(&anonymous, "menu").await.unwrap(), 1);
+        // A new database's PUBLIC may not create in its schema until it is
+        // granted that.
+        let refused = anonymous.execute("CREATE TABLE scratch (n INT)", &[]).await;
+        assert!(refused.is_err(), "an unnamed trust connection made a table without CREATE on the schema");
+        admin.execute("GRANT CREATE ON SCHEMA public TO PUBLIC", &[]).await.unwrap();
         anonymous.execute("CREATE TABLE scratch (n INT)", &[]).await.expect("it makes its own tables");
         anonymous.execute("INSERT INTO scratch (n) VALUES (1)", &[]).await.expect("and writes them");
 

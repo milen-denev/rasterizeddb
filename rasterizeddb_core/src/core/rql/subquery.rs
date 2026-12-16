@@ -1024,12 +1024,7 @@ pub fn exists_to_in_pinned(
         // the join plan read as a column `d0` that does not exist.
         inner_ref.trim().to_string()
     } else {
-        inner_ref
-            .rsplit('.')
-            .next()
-            .unwrap_or(&inner_ref)
-            .trim_matches('"')
-            .to_string()
+        crate::core::rql::lexer_query::column_name(&inner_ref).to_string()
     };
 
     // `EXISTS` is two-valued and `IN` is not, and the difference is NULL. A

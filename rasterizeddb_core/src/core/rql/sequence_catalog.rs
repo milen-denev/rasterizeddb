@@ -180,6 +180,11 @@ impl Words {
 /// Parses `CREATE SEQUENCE`, `ALTER SEQUENCE` and `DROP SEQUENCE`; `None` for
 /// any other statement.
 pub fn parse_sequence_statement(sql: &str) -> Option<Result<SequenceStatement, Refusal>> {
+    // Every statement is asked, and an INSERT can hold megabytes.
+    let first = sql.trim_start();
+    if !["CREATE", "ALTER", "DROP"].iter().any(|k| first.get(..k.len()).is_some_and(|w| w.eq_ignore_ascii_case(k))) {
+        return None;
+    }
     let mut w = Words { w: words(sql.trim()), at: 0 };
     if w.eat("CREATE") {
         let temporary = w.eat("TEMP") || w.eat("TEMPORARY");

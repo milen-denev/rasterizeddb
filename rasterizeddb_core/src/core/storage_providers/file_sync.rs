@@ -982,6 +982,11 @@ pub struct LocalStorageProvider {
     /// backup, a rename). A file found already there counts as unknown, and
     /// its first landing syncs the directory.
     entry_synced: AtomicBool,
+    /// Set by the directory sync this file's creation was left to, when it
+    /// was created inside `sync_path::sharing_entry_syncs`: the entry is
+    /// durable once it reads true, and the first landing then skips its own
+    /// directory sync as it does for `entry_synced`.
+    entry_shared: Option<Arc<AtomicBool>>,
     // used to temporarily block appends during flush
     append_blocked: AtomicBool,
     /// Shared across clones so all handles to a file commit as one group.
@@ -1037,6 +1042,7 @@ impl Clone for LocalStorageProvider {
             _locked: AtomicBool::new(false).into(),
             temp_has_data: AtomicBool::new(self.temp_has_data.load(Ordering::Relaxed)).into(),
             entry_synced: AtomicBool::new(self.entry_synced.load(Ordering::Acquire)),
+            entry_shared: self.entry_shared.clone(),
             append_blocked: AtomicBool::new(false).into(),
             commit: self.commit.clone(),
         }
@@ -1408,6 +1414,7 @@ impl LocalStorageProvider {
                 temp_file_len: AtomicU64::new(temp_len).into(),
                 temp_has_data: AtomicBool::new(false).into(),
                 entry_synced: AtomicBool::new(entry_synced),
+                entry_shared: None,
                 append_blocked: AtomicBool::new(false).into(),
                 commit: Default::default(),
             };
@@ -1547,6 +1554,7 @@ impl LocalStorageProvider {
                 temp_file_len: AtomicU64::new(temp_len).into(),
                 temp_has_data: AtomicBool::new(false).into(),
                 entry_synced: AtomicBool::new(false),
+                entry_shared: None,
                 append_blocked: AtomicBool::new(false).into(),
                 commit: Default::default(),
             };
@@ -1636,8 +1644,16 @@ impl LocalStorageProvider {
         // file is only durable once its directory is. Once is enough: a
         // handle that created the file synced it then (`entry_synced`).
         if !self.entry_synced.load(Ordering::Acquire) {
-            crate::core::wal::sync_parent_dir(std::path::Path::new(&self.file_str))?;
-            self.entry_synced.store(true, Ordering::Release);
+            match &self.entry_shared {
+                Some(shared) if shared.load(Ordering::Acquire) => self.entry_synced.store(true, Ordering::Release),
+                // Created inside the `sharing_entry_syncs` this landing runs
+                // in: its one directory sync is still to come.
+                Some(shared) if crate::core::sync_path::left_to_shared_sync(shared) => {}
+                _ => {
+                    crate::core::wal::sync_parent_dir(std::path::Path::new(&self.file_str))?;
+                    self.entry_synced.store(true, Ordering::Release);
+                }
+            }
         }
         Ok(())
     }
@@ -2169,47 +2185,78 @@ impl LocalStorageProvider {
     }
 }
 
-impl StorageIO for LocalStorageProvider {
-    async fn verify_data(&self, position: u64, buffer: &[u8]) -> bool {
-        // Bytes that cannot be read back are not verified; this used to panic.
-        let mut file_buffer = vec![0; buffer.len() as usize];
-        let read = std::fs::File::options()
-            .read(true)
-            .open(&self.file_str)
-            .and_then(|mut f| {
-                f.seek(SeekFrom::Start(position))?;
-                f.read_exact(&mut file_buffer)
-            });
-        if let Err(e) = read {
-            error!("verify of {} at {} could not read: {}", self.file_str, position, e);
-            return false;
+impl LocalStorageProvider {
+    /// `StorageIO::write_data_txn_ahead`; with `extend`, also past the
+    /// file's end (`StorageIO::write_data_txn_ahead_extending`).
+    async fn write_ahead(&self, txn: u64, position: u64, buffer: &[u8], extend: bool) -> u64 {
+        // Only inside bytes the file already has unless it may extend, and
+        // only with a log: the record is what a restart finishes the write
+        // from.
+        let end = position + buffer.len() as u64;
+        if !extend && end > self.file_len.load(Ordering::Acquire) {
+            return self.write_held(txn, position, buffer).await;
         }
-        buffer.eq(&file_buffer)
-    }
-
-    async fn write_data(&self, position: u64, buffer: &[u8]) {
-        let txn = self.begin_txn();
-        let token = self.write_data_txn(txn, position, buffer).await;
-        // `write_data` has no way to report this; callers that need to know use
-        // the transactional form and commit it themselves.
-        if let Err(e) = self.commit_durable(token).await {
-            error!("in-place write to {} is not durable: {}", self.file_str, e);
+        #[cfg(test)]
+        if held_stamps::in_force(&self.location) {
+            return self.write_held(txn, position, buffer).await;
         }
+        let _registered = gated!(self, Site::WriteInPlace, |e| {
+            GatedIo::record_failure(&self.location, &self.table_name, Failure::Txn(txn), e);
+            return txn;
+        });
+        #[cfg(test)]
+        if failed_appends::injected_inplace_failure(&self.location) {
+            failed_appends::record(&self.location, &self.file_str, txn, io::Error::other("injected in-place write failure"));
+            return txn;
+        }
+        let logged = crate::core::wal::with_wal_for(&self.location, |w| {
+            let w = w?;
+            let mut outcome = w.log_from(txn, self.wal_file_id(), position, buffer, self.commit.born);
+            if outcome.is_err() {
+                outcome = w
+                    .register_file(self.wal_file_id(), &self.file_str)
+                    .and_then(|()| w.log_from(txn, self.wal_file_id(), position, buffer, self.commit.born));
+            }
+            Some(outcome)
+        });
+        match logged {
+            Some(Ok(_)) => {}
+            Some(Err(e)) => {
+                error!("WAL log of an early in-place write for {} failed: {}", self.file_str, e);
+                failed_appends::record(&self.location, &self.file_str, txn, e);
+                return txn;
+            }
+            // No log: the ordinary path, which keeps the old bytes to put back.
+            None => {
+                drop(_registered);
+                return self.write_held(txn, position, buffer).await;
+            }
+        }
+        // Applied now, as one step to readers. The record is in the log but
+        // not yet durable: see `StorageIO::write_data_txn_ahead` for why that
+        // is safe for the one kind of write that comes here.
+        let written = {
+            use crate::core::pos_io::FileExt;
+            let file = self.write_file.write();
+            self.inplace.write(|| file.write_all_at(buffer, position))
+        };
+        let written_ok = written.is_ok();
+        if let Err(e) = written {
+            error!("early in-place write to {} failed: {}", self.file_str, e);
+            failed_appends::record(&self.location, &self.file_str, txn, e);
+        }
+        // An extension: the map before the length that describes it, as at
+        // a commit's apply (see `inplace_end`).
+        if written_ok && end > self.file_len.load(Ordering::Acquire) {
+            self.update_memory_map();
+            self.file_len.fetch_max(end, Ordering::AcqRel);
+        }
+        txn
     }
 
-    fn begin_txn(&self) -> u64 {
-        // Borrowed, not cloned: see `wal::with_wal_for`.
-        crate::core::wal::with_wal_for(&self.location, |w| w.map_or(0, |w| w.begin()))
-    }
+    /// `StorageIO::write_data_txn`: logged, and applied at the commit.
+    async fn write_held(&self, txn: u64, position: u64, buffer: &[u8]) -> u64 {
 
-    fn defers_in_place_writes(&self) -> bool {
-        // Logged, the write is applied by `commit_durable`; without a log it
-        // goes straight to the file (see `write_data_txn`).
-        crate::core::wal::wal_for(&self.location).is_some()
-    }
-
-    async fn write_data_txn(&self, txn: u64, position: u64, buffer: &[u8]) -> u64 {
-        // Registered on the file set's word until the write returns (B12).
         // A gate failure (release only) skips the write and fails `txn`'s
         // commit.
         let _registered = gated!(self, Site::WriteInPlace, |e| {
@@ -2285,6 +2332,58 @@ impl StorageIO for LocalStorageProvider {
         }
         self.flush_self(self.commit.issue());
         0
+    }
+}
+
+impl StorageIO for LocalStorageProvider {
+    async fn verify_data(&self, position: u64, buffer: &[u8]) -> bool {
+        // Bytes that cannot be read back are not verified; this used to panic.
+        let mut file_buffer = vec![0; buffer.len() as usize];
+        let read = std::fs::File::options()
+            .read(true)
+            .open(&self.file_str)
+            .and_then(|mut f| {
+                f.seek(SeekFrom::Start(position))?;
+                f.read_exact(&mut file_buffer)
+            });
+        if let Err(e) = read {
+            error!("verify of {} at {} could not read: {}", self.file_str, position, e);
+            return false;
+        }
+        buffer.eq(&file_buffer)
+    }
+
+    async fn write_data(&self, position: u64, buffer: &[u8]) {
+        let txn = self.begin_txn();
+        let token = self.write_data_txn(txn, position, buffer).await;
+        // `write_data` has no way to report this; callers that need to know use
+        // the transactional form and commit it themselves.
+        if let Err(e) = self.commit_durable(token).await {
+            error!("in-place write to {} is not durable: {}", self.file_str, e);
+        }
+    }
+
+    fn begin_txn(&self) -> u64 {
+        // Borrowed, not cloned: see `wal::with_wal_for`.
+        crate::core::wal::with_wal_for(&self.location, |w| w.map_or(0, |w| w.begin()))
+    }
+
+    fn defers_in_place_writes(&self) -> bool {
+        // Logged, the write is applied by `commit_durable`; without a log it
+        // goes straight to the file (see `write_data_txn`).
+        crate::core::wal::wal_for(&self.location).is_some()
+    }
+
+    async fn write_data_txn_ahead(&self, txn: u64, position: u64, buffer: &[u8]) -> u64 {
+        self.write_ahead(txn, position, buffer, false).await
+    }
+
+    async fn write_data_txn_ahead_extending(&self, txn: u64, position: u64, buffer: &[u8]) -> u64 {
+        self.write_ahead(txn, position, buffer, true).await
+    }
+
+    async fn write_data_txn(&self, txn: u64, position: u64, buffer: &[u8]) -> u64 {
+        self.write_held(txn, position, buffer).await
     }
 
     async fn append_data_txn(&self, txn: u64, buffer: &[u8]) -> (u64, u64) {
@@ -2921,6 +3020,7 @@ impl StorageIO for LocalStorageProvider {
             _locked: AtomicBool::new(false).into(),
             temp_has_data: AtomicBool::new(false).into(),
             entry_synced: AtomicBool::new(false),
+            entry_shared: None,
             append_blocked: AtomicBool::new(false).into(),
             commit: Default::default(),
         };
@@ -3051,11 +3151,17 @@ impl StorageIO for LocalStorageProvider {
         if created_temp {
             std::fs::File::create(&temp_file_str)?;
         }
+        // Inside `sharing_entry_syncs` the directory is synced once for
+        // every file created there, not here.
+        let mut entry_shared = None;
         if created_main || created_temp {
-            crate::core::wal::sync_parent_dir(std::path::Path::new(&temp_file_str))?;
+            entry_shared = file_path.parent().and_then(crate::core::sync_path::share_entry_sync);
+            if entry_shared.is_none() {
+                crate::core::wal::sync_parent_dir(std::path::Path::new(&temp_file_str))?;
+            }
         }
         // Returned above when the sync failed.
-        let entry_synced = created_main;
+        let entry_synced = created_main && entry_shared.is_none();
 
         let temp_file = std::fs::File::options()
             .create(true)
@@ -3100,6 +3206,7 @@ impl StorageIO for LocalStorageProvider {
             _locked: AtomicBool::new(false).into(),
             temp_has_data: AtomicBool::new(false).into(),
             entry_synced: AtomicBool::new(entry_synced),
+            entry_shared,
             append_blocked: AtomicBool::new(false).into(),
             commit: Default::default(),
         };
@@ -4497,5 +4604,26 @@ impl LocalStorageProvider {
             drop(crate::core::sync_audit::note("unlink", Path::new(&path)));
             let _ = remove_file(Path::new(&path));
         }
+    }
+}
+
+/// A test's way to keep a directory's stamps on the held path
+/// (`write_data_txn`), for the tests of that path: the log's apply at commit,
+/// its failure, the sync a held stamp costs. By directory, so tests running
+/// beside it keep the ahead path.
+#[cfg(test)]
+pub(crate) mod held_stamps {
+    use std::sync::Mutex;
+
+    static DIRS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    /// Stamps under `dir` are held from now on.
+    pub(crate) fn hold_under(dir: &std::path::Path) {
+        DIRS.lock().unwrap().push(dir.to_string_lossy().into_owned());
+    }
+
+    pub(super) fn in_force(location: &str) -> bool {
+        let dirs = DIRS.lock().unwrap();
+        !dirs.is_empty() && dirs.iter().any(|d| location.starts_with(d.as_str()))
     }
 }

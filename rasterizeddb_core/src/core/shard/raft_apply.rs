@@ -281,6 +281,20 @@ pub fn is_applying(db: u64, tx: TxId) -> bool {
     APPLYING.contains(&(db, tx))
 }
 
+/// `savepoint`, opened inside `block`, is the apply's when `block` is.
+pub fn inherit_apply(db: u64, block: TxId, savepoint: TxId) {
+    if is_applying(db, block) {
+        APPLYING.insert((db, savepoint));
+    }
+}
+
+/// The statement [`inherit_apply`] marked `savepoint` for is over.
+pub fn leave_apply(db: u64, savepoint: TxId) {
+    if !APPLYING.is_empty() {
+        APPLYING.remove(&(db, savepoint));
+    }
+}
+
 pub struct ShardMachine {
     catalog: Arc<DatabaseCatalog>,
     node: u64,
@@ -440,7 +454,7 @@ async fn delete(db: &Arc<Database>, table: &str, img: &Image, tx: TxId) -> Resul
     let fetch = crate::core::row::table::Table::<crate::core::storage_providers::backend::DbStorageProvider>::build_full_row_fetch(&schema.fields);
     let n = match relation {
         Relation::Plain(t) => t.delete_rows_in_txn(&filter, fetch, Some(1), tx).await.map_err(|e| format!("{table}: {e}"))?,
-        Relation::Partitioned(pt) => crate::core::rql::row_source::write_partitions_as_of(&pt, &filter, tx, None, None, |part, vis, _| {
+        Relation::Partitioned(pt) => crate::core::rql::row_source::write_partitions_as_of(&pt, &filter, tx, None, None, false, |part, vis, _| {
             let (fetch, filter) = (fetch.clone(), filter.clone());
             async move {
                 let n = part.delete_rows_as_of(&filter, fetch, Some(1), tx, vis, None).await?;

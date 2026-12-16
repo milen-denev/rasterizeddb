@@ -313,7 +313,7 @@ fn bare_column(expression: &str) -> Option<String> {
     if bare.contains('(') || bare.contains(' ') || bare == "*" {
         return None;
     }
-    let last = bare.rsplit('.').next()?.trim_matches('"');
+    let last = crate::core::rql::lexer_query::column_name(expression);
     if last.is_empty() || !last.chars().all(|c| c.is_alphanumeric() || c == '_') {
         return None;
     }
@@ -491,8 +491,21 @@ async fn select_labels(query: &str, database: &Arc<Database>) -> Option<Vec<Stri
         let item = item.trim();
         item == "*" || item.ends_with(".*")
     });
+    // An item that names nothing is `?column?`, as PostgreSQL calls it; a
+    // relation holds a name once, so a second one is numbered.
     if !starred {
-        return None;
+        let mut unnamed = 0;
+        return Some(
+            items
+                .iter()
+                .map(|item| {
+                    item_label(item).unwrap_or_else(|| {
+                        unnamed += 1;
+                        if unnamed == 1 { "?column?".to_string() } else { format!("?column?{unnamed}") }
+                    })
+                })
+                .collect(),
+        );
     }
     match Box::pin(crate::pgwire::describe_query(database, query)).await {
         Ok(Some((fields, true))) if !fields.is_empty() => {
@@ -2071,6 +2084,24 @@ async fn materialize_inner(
             }
         }
 
+        // `WITH r AS (SELECT …, row_number() OVER (…) AS rn FROM t) SELECT …
+        // FROM r WHERE rn = 1`: only the rows the query reads are built
+        // (`derived_pushdown`).
+        if !modifies && def.columns.is_none() {
+            const MARKER: &str = "__rdb_with_item";
+            let marked = replace_relation_references(&rewritten, &def.name, MARKER);
+            let quoted = format!("\"{}\"", def.name).to_ascii_lowercase();
+            let elsewhere = defs[index + 1..]
+                .iter()
+                .any(|later| later.body.to_ascii_lowercase().contains(&def.name.to_ascii_lowercase()))
+                || rewritten.to_ascii_lowercase().contains(&quoted);
+            if !elsewhere {
+                if let Some(cut) = crate::core::rql::derived_pushdown::first_rows_of_with(&marked, MARKER, &body) {
+                    body = cut;
+                }
+            }
+        }
+
         // A CTE body may itself select from a derived table. Those are
         // materialised in the statement path, which runs *after* this — so a
         // body reaching the scan with `FROM (SELECT …) x` still in it was
@@ -2783,7 +2814,7 @@ fn declared_fields_among(
                     // `max(c) AS v` is `c`'s type (an empty correlated
                     // `MAX(v.version)`, n8n migration 348, was typed text).
                     let expr = min_max_argument(expr).map(str::trim).unwrap_or(expr);
-                    let column = expr.rsplit('.').next()?.trim_matches('"');
+                    let column = crate::core::rql::lexer_query::column_name(expr);
                     (!column.is_empty() && column.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80))
                         .then(|| named(column))
                         .flatten()
@@ -3031,6 +3062,49 @@ async fn materialize_query_inner(
         drop_temps(database, &inner.temps, tx).await;
     }
     result
+}
+
+/// A relation holding how many rows `query` gives, and `statement` (which
+/// counts them, `count_over_derived::counts_all_of`) reading it from there.
+async fn count_rows_of(
+    query: &str,
+    alias: &str,
+    statement: &str,
+    start: usize,
+    database: &Arc<Database>,
+    tx: crate::core::mvcc::transaction::TxId,
+) -> Result<(String, String), String> {
+    let nested = Box::pin(materialize_derived(query, database, tx)).await?;
+    let body = nested.as_ref().map_or(query, |inner| inner.rewritten.as_str());
+    let counted = crate::core::rql::executor::run_query_rows_scaled(body, database, tx).await;
+    if let Some(inner) = &nested {
+        drop_temps(database, &inner.temps, tx).await;
+    }
+    let (rows, _) = counted.map_err(|e| {
+        let inner = e.strip_prefix("subquery failed: ").unwrap_or(&e);
+        if crate::core::rql::expr::is_input_error(inner) {
+            inner.to_string()
+        } else {
+            format!("the subquery for '{}' failed: {}", alias, e)
+        }
+    })?;
+    let temp = temp_name(alias, statement, 0);
+    let rewritten = crate::core::rql::count_over_derived::read_count_from(statement, start, &temp)
+        .ok_or_else(|| format!("the count over '{alias}' could not be read"))?;
+    create_temporary(&format!("CREATE TABLE {temp} (\"count\" BIGINT)"), database, tx)
+        .await
+        .map_err(|e| format!("could not materialise '{alias}': {e}"))?;
+    let filled = crate::core::rql::executor::run_statement(
+        &format!("INSERT INTO {temp} (\"count\") VALUES ({})", rows.len()),
+        database,
+        tx,
+    )
+    .await;
+    if let Err(e) = filled {
+        drop_temps(database, std::slice::from_ref(&temp), tx).await;
+        return Err(format!("could not fill '{alias}': {e}"));
+    }
+    Ok((temp, rewritten))
 }
 
 /// [`materialize_query`] for a query that reads relations only.
@@ -3623,10 +3697,22 @@ async fn materialize_derived_inner(
     // `unnest(…)` — becomes a temporary filled with its rows, as a constant
     // CTE body does: its arguments are constants, so nothing is run.
     for index in 0..16usize {
-        let Some(item) = crate::core::rql::table_functions::next_item(&current) else {
+        let Some(mut item) = crate::core::rql::table_functions::next_item(&current) else {
             break;
         };
         found_any = true;
+        // `unnest(ARRAY[(SELECT …), …])`: a subquery among the arguments is
+        // run first, or its text was read as a column named `select`.
+        let (start, end) = (item.start, item.end);
+        if let Some(text) =
+            Box::pin(crate::core::rql::executor::item_subqueries_as_values(&current[start..end], database, tx)).await?
+        {
+            current.replace_range(start..end, &text);
+            match crate::core::rql::table_functions::next_item(&current) {
+                Some(again) => item = again,
+                None => break,
+            }
+        }
         let computed = match crate::core::rql::table_functions::compute(&item) {
             Ok(computed) => computed,
             // A function over an earlier item's column is a `LATERAL` item,
@@ -3689,6 +3775,13 @@ async fn materialize_derived_inner(
         };
         // A copy of whole rows carries the hidden columns read by name.
         let inner = whole_rows_with_hidden(&inner, database).unwrap_or(inner);
+        // `SELECT count(*) FROM (…) q`: its rows are counted, not kept.
+        if crate::core::rql::count_over_derived::counts_all_of(&current, start, end) {
+            let (temp, rewritten) = count_rows_of(&inner, &alias, &current, start, database, tx).await?;
+            temps.push(temp);
+            current = rewritten;
+            continue;
+        }
         let temp = materialize_query(&inner, &alias, &current, database, tx).await?;
         temps.push(temp.clone());
         current = format!("{}{} {}{}", &current[..start], temp, alias, &current[end..]);
@@ -3705,6 +3798,18 @@ async fn materialize_derived_inner(
 
     if !found_any {
         return Ok(None);
+    }
+    // A window whose keys are computed (`OVER (ORDER BY x / 3)`) over what
+    // was a derived table or a function until now: its columns are known, so
+    // the keys can be columns of their own (`window_join`, as above).
+    if let Some(rewritten) = crate::core::rql::window_join::rewrite_statement(&current, &columns_of) {
+        match Box::pin(materialize_derived(&rewritten, database, tx)).await? {
+            Some(inner) => {
+                temps.extend(inner.temps);
+                current = inner.rewritten;
+            }
+            None => current = rewritten,
+        }
     }
     Ok(Some(Materialized {
         rewritten: current,

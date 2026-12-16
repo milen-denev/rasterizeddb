@@ -1439,40 +1439,31 @@ fn column_definitions(sql: &str) -> Vec<(String, String, Vec<String>)> {
 /// A bare `split(',')` would cut `NUMERIC(10, 2)` in half and turn
 /// `PRIMARY KEY (a, b)` into two fragments.
 pub(crate) fn split_definitions(body: &str) -> Vec<String> {
+    let bytes = body.as_bytes();
     let mut out = Vec::new();
-    let mut current = String::new();
+    let mut start = 0usize;
     let mut depth = 0usize;
-    let mut quote: Option<char> = None;
-
-    for c in body.chars() {
-        match quote {
-            Some(q) => {
-                current.push(c);
-                if c == q {
-                    quote = None;
-                }
-            }
-            None => match c {
-                '\'' | '"' => {
-                    quote = Some(c);
-                    current.push(c);
-                }
-                // Brackets too: `ARRAY[a, b]` is one argument, as `f(a, b)` is.
-                '(' | '[' => {
-                    depth += 1;
-                    current.push(c);
-                }
-                ')' | ']' => {
-                    depth = depth.saturating_sub(1);
-                    current.push(c);
-                }
-                ',' if depth == 0 => out.push(std::mem::take(&mut current)),
-                _ => current.push(c),
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            // Stepped over whole: a value can be megabytes.
+            quote @ (b'\'' | b'"') => match memchr::memchr(quote, &bytes[i + 1..]) {
+                Some(close) => i += close + 1,
+                None => break,
             },
+            // Brackets too: `ARRAY[a, b]` is one argument, as `f(a, b)` is.
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                out.push(body[start..i].to_string());
+                start = i + 1;
+            }
+            _ => {}
         }
+        i += 1;
     }
-    if !current.trim().is_empty() {
-        out.push(current);
+    if !body[start..].trim().is_empty() {
+        out.push(body[start..].to_string());
     }
     out
 }

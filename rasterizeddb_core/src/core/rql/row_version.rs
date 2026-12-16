@@ -51,7 +51,7 @@ pub fn mentions_xmin(sql: &str) -> bool {
 
 /// The byte spans of `word` in `sql` as a whole identifier (quoted or not),
 /// outside string literals; a quoted one's span includes its quotes.
-fn word_spans(sql: &str, word: &str) -> Vec<(usize, usize)> {
+pub(crate) fn word_spans(sql: &str, word: &str) -> Vec<(usize, usize)> {
     let bytes = sql.as_bytes();
     if !crate::core::sql_scan::contains_ignore_ascii_case(sql, word.as_bytes()) {
         return Vec::new();

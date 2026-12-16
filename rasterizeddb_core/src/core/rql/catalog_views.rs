@@ -67,6 +67,7 @@ const VIEWS: &[&str] = &[
     "pg_default_acl",
     "pg_user",
     "pg_collation",
+    "pg_ts_config",
     "pg_description",
     "pg_tablespace",
     "pg_policy",
@@ -2487,6 +2488,13 @@ async fn measure_databases(
     for db in &databases {
         let mut bytes = 0u64;
         for name in db.relation_names() {
+            // Not a statement's own relation (a CTE's, a derived table's):
+            // it is in memory and gone when its statement ends. Counted, a
+            // database's size swung by whatever other sessions were reading
+            // at that moment (130 MB second to second under a rollup).
+            if name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX) || name.starts_with(TEMP_PREFIX) {
+                continue;
+            }
             bytes += totals_of(db, &name).await.map(|t| t.bytes).unwrap_or(0);
         }
         sizes.push((db.name.clone(), bytes as i64));

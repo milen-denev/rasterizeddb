@@ -382,9 +382,9 @@ fn from_less_condition(inner: &str) -> Option<Option<&str>> {
     // `SELECT *` with no table is PostgreSQL's error; a call or a subquery
     // may yield other than one row. Aggregates alone (`SELECT count(*) WHERE
     // false`) yield one row whatever the condition.
-    const AGGREGATES: [&str; 12] = [
+    const AGGREGATES: [&str; 16] = [
         "count", "sum", "avg", "min", "max", "bool_and", "bool_or", "every", "string_agg", "array_agg", "json_agg",
-        "jsonb_agg",
+        "jsonb_agg", "bit_and", "bit_or", "bit_xor", "any_value",
     ];
     let b = items.as_bytes();
     let mut calls = 0usize;
@@ -543,7 +543,7 @@ fn contains_aggregate_call(item: &str) -> bool {
     const AGGREGATES: &[&str] = &[
         "count", "sum", "avg", "min", "max", "array_agg", "string_agg", "bool_and", "bool_or", "every",
         "json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg", "stddev", "stddev_pop", "stddev_samp",
-        "variance", "var_pop", "var_samp", "bit_and", "bit_or", "xmlagg",
+        "variance", "var_pop", "var_samp", "bit_and", "bit_or", "bit_xor", "any_value", "xmlagg",
     ];
     let bytes = item.as_bytes();
     let mut i = 0usize;
@@ -4821,6 +4821,38 @@ pub(crate) fn quantified_array_operators(sql: &str) -> Option<String> {
     }
     let mut text = sql.to_string();
     let mut changed = false;
+    // `x = ANY(((SELECT '{…}'::bytea[]))::bytea[])` is `x = ANY('{…}'::bytea[])`:
+    // a subselect that only hands on one array is that array. Clients write
+    // it so that the planner does not look at the values (Stalwart reads,
+    // locks and deletes its keys this way).
+    let mut i = 0usize;
+    while i < text.len() {
+        let bytes = text.as_bytes();
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        let word = [&b"ANY"[..], b"SOME", b"ALL"].into_iter().find(|w| {
+            bytes.len() - i >= w.len()
+                && bytes[i..i + w.len()].eq_ignore_ascii_case(w)
+                && (i == 0 || !is_identifier_byte(bytes[i - 1]))
+        });
+        let Some(word) = word else {
+            i += 1;
+            continue;
+        };
+        i += word.len();
+        let open = i + bytes[i..].iter().take_while(|b| b.is_ascii_whitespace()).count();
+        if bytes.get(open) != Some(&b'(') {
+            continue;
+        }
+        let Some(close) = matching_paren_at(bytes, open) else { break };
+        if let Some(array) = handed_on_array(&text[open + 1..close]) {
+            text.replace_range(open + 1..close, &array);
+            changed = true;
+            i = open + 1 + array.len();
+        }
+    }
     // `x = ANY(ARRAY(SELECT …))` is `x = ANY(SELECT …)`: the array a query's
     // rows make, compared element by element, is the query compared row by
     // row. It was "function 'ANY' is not supported yet".
@@ -4940,6 +4972,51 @@ pub(crate) fn quantified_array_operators(sql: &str) -> Option<String> {
         changed = true;
     }
     changed.then_some(text)
+}
+
+/// The array an argument of `ANY` hands on unchanged: a literal or a `$n`
+/// inside parentheses and `SELECT`s of nothing else, with its array casts in
+/// order (one given twice over is written once). `None` when there is no
+/// `SELECT` to take off, or when the argument holds anything more.
+fn handed_on_array(argument: &str) -> Option<String> {
+    let mut rest = argument.trim();
+    let mut selects = 0usize;
+    // The casts read from the outside in.
+    let mut casts: Vec<String> = Vec::new();
+    loop {
+        let bytes = rest.as_bytes();
+        if starts_with_keyword(rest, "SELECT") {
+            selects += 1;
+            rest = rest[6..].trim_start();
+            continue;
+        }
+        let end = match bytes.first()? {
+            b'(' => matching_paren_at(bytes, 0)? + 1,
+            b'\'' => string_literal_end(bytes, 0, false),
+            b'$' => 1 + bytes[1..].iter().take_while(|b| b.is_ascii_digit()).count(),
+            _ => return None,
+        };
+        let mut here = Vec::new();
+        let mut at = end;
+        while let Some(past) = array_cast_end(rest, at) {
+            here.push(rest[at..past].chars().filter(|c| !c.is_whitespace()).collect::<String>());
+            at = past;
+        }
+        if !rest[at..].trim().is_empty() {
+            return None;
+        }
+        casts.extend(here.into_iter().rev());
+        if bytes[0] == b'(' {
+            rest = rest[1..end - 1].trim();
+            continue;
+        }
+        if selects == 0 || end < 2 {
+            return None;
+        }
+        casts.reverse();
+        casts.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        return Some(format!("{}{}", &rest[..end], casts.concat()));
+    }
 }
 
 /// `::name[]` at `at` (blanks allowed around the `::`): the index just past it.
@@ -6889,6 +6966,16 @@ mod spaced_identifier_tests {
             Some("SELECT 1 FROM t WHERE id = ANY(SELECT id FROM u WHERE (a) = 1 LIMIT 3) AND b"),
         );
         assert_eq!(quantified_array_operators("SELECT ARRAY(SELECT id FROM u) FROM t"), None);
+        for (from, to) in [
+            ("k = ANY(((SELECT '{a,\"b)\"}'::bytea[]))::bytea[]) ORDER BY k", "k = ANY('{a,\"b)\"}'::bytea[]) ORDER BY k"),
+            ("k = any ((select $1::bytea[])::bytea[])", "k = any ($1::bytea[])"),
+            ("k = ANY((SELECT '{1}'::text[])::int[])", "k = ANY('{1}'::int[])"),
+        ] {
+            assert_eq!(quantified_array_operators(&format!("DELETE FROM t WHERE {from}")), Some(format!("DELETE FROM t WHERE {to}")));
+        }
+        for kept in ["(SELECT '{1}'::int[] FROM u)", "((SELECT id FROM u))", "('{1}'::int[])", "(SELECT '{1}'::int[] || '{2}'::int[])"] {
+            assert_eq!(quantified_array_operators(&format!("SELECT 1 FROM t WHERE id = ANY({kept}) AND a[] IS NULL")), None, "{kept}");
+        }
         assert_eq!(quantified_array_operators("SELECT 'x <<= ANY(''{a}''::inet[])' FROM t WHERE a[] IS NULL"), None);
     }
 

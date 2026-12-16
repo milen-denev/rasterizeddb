@@ -247,3 +247,140 @@ mod tests {
         assert!(sync_dir(&dir.path().join("absent")).is_err());
     }
 }
+
+/// New files whose directory sync is shared ([`sharing_entry_syncs`]): per
+/// directory, the flag its next sync sets.
+type Shared = std::sync::Mutex<Vec<(std::path::PathBuf, std::sync::Arc<std::sync::atomic::AtomicBool>)>>;
+
+tokio::task_local! {
+    static SHARED_ENTRIES: Shared;
+}
+
+/// Off with `RDB_SHARED_ENTRY_SYNCS=0`: every new file syncs its directory
+/// as it is created, as before.
+fn sharing_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RDB_SHARED_ENTRY_SYNCS").map_or(true, |v| v != "0"))
+}
+
+/// Runs `work`, the files it creates sharing a directory sync.
+///
+/// A new table is fourteen files and each synced the directory as it was
+/// created: fourteen flushes of one directory, where the last alone makes
+/// every entry durable (a `CREATE TABLE ... PARTITION OF` made 25, most of
+/// its time on a slow disk). Inside `work` a file created through the
+/// storage provider does not sync its directory ([`share_entry_sync`]). Its
+/// entry is durable at the first of: any sync of that directory this task
+/// makes (`wal::sync_parent_dir`), [`sync_shared_entries`], and the end of
+/// `work`, which syncs what is left and returns that sync's error when
+/// `work` itself succeeded. A durable landing of such a file inside `work`
+/// makes its bytes durable and leaves its entry to those
+/// ([`left_to_shared_sync`]); one after `work`, or on another task, syncs
+/// the directory itself unless the shared sync has.
+///
+/// Safe where nothing durable names the files before one of those: a
+/// table's creation under its intent, a copy before its catalogue step. A
+/// record logged for a file whose entry a power cut took is replayed into a
+/// file the replay creates.
+pub async fn sharing_entry_syncs<T>(work: impl Future<Output = io::Result<T>>) -> io::Result<T> {
+    if !sharing_enabled() {
+        return work.await;
+    }
+    if SHARED_ENTRIES.try_with(|_| ()).is_ok() {
+        // Inside another: its list, and this call's promise all the same.
+        let value = work.await?;
+        sync_shared_entries()?;
+        return Ok(value);
+    }
+    SHARED_ENTRIES
+        .scope(Shared::default(), async {
+            let done = work.await;
+            let synced = sync_shared_entries();
+            match done {
+                Ok(value) => synced.map(|()| value),
+                Err(e) => Err(e),
+            }
+        })
+        .await
+}
+
+/// For a file just created in `dir`: the flag that says its entry is
+/// durable, when the caller is inside [`sharing_entry_syncs`] and so skips
+/// its own directory sync. `None` outside one.
+pub fn share_entry_sync(dir: &Path) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+    SHARED_ENTRIES
+        .try_with(|shared| {
+            let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((_, flag)) = shared.iter().find(|(d, _)| d == dir) {
+                return flag.clone();
+            }
+            let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            shared.push((dir.to_path_buf(), flag.clone()));
+            flag
+        })
+        .ok()
+}
+
+/// Whether the entry behind `flag` is still waiting for this task's shared
+/// sync: a landing of its file then leaves the directory to that sync,
+/// which comes before anything durable names the file.
+pub fn left_to_shared_sync(flag: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> bool {
+    SHARED_ENTRIES
+        .try_with(|shared| {
+            shared.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|(_, f)| std::sync::Arc::ptr_eq(f, flag))
+        })
+        .unwrap_or(false)
+}
+
+/// Called around a sync of `dir` by this task: `sync` covers every entry
+/// shared so far, whose flags are set once it has returned `Ok`. Files
+/// created while it runs wait for the next.
+pub fn covering_shared_entries(dir: &Path, sync: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+    let taken = SHARED_ENTRIES
+        .try_with(|shared| {
+            let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+            shared.iter().position(|(d, _)| d == dir).map(|i| shared.swap_remove(i))
+        })
+        .ok()
+        .flatten();
+    match (sync(), taken) {
+        (Ok(()), Some((_, flag))) => {
+            flag.store(true, std::sync::atomic::Ordering::Release);
+            Ok(())
+        }
+        (Ok(()), None) => Ok(()),
+        (Err(e), Some(entry)) => {
+            // Not durable: back for the next sync. Files created meanwhile
+            // took a flag of their own, which that sync sets as well.
+            let _ = SHARED_ENTRIES.try_with(|shared| shared.lock().unwrap_or_else(|e| e.into_inner()).push(entry));
+            Err(e)
+        }
+        (Err(e), None) => Err(e),
+    }
+}
+
+/// Syncs every directory holding an entry still shared: the point inside
+/// [`sharing_entry_syncs`] past which something durable names the files.
+/// Nothing outside one.
+pub fn sync_shared_entries() -> io::Result<()> {
+    loop {
+        let next = SHARED_ENTRIES
+            .try_with(|shared| shared.lock().unwrap_or_else(|e| e.into_inner()).first().map(|(dir, _)| dir.clone()))
+            .ok()
+            .flatten();
+        let Some(dir) = next else { return Ok(()) };
+        // `sync_parent_dir` takes the directory's flags and sets them.
+        crate::core::wal::sync_parent_dir(&dir.join("entry"))?;
+        // A volume that cannot flush a directory noted nothing and took
+        // nothing: its entries are as durable as they get.
+        let _ = SHARED_ENTRIES.try_with(|shared| {
+            let mut shared = shared.lock().unwrap_or_else(|e| e.into_inner());
+            shared.retain(|(d, flag)| {
+                if d == &dir {
+                    flag.store(true, std::sync::atomic::Ordering::Release);
+                }
+                d != &dir
+            });
+        });
+    }
+}

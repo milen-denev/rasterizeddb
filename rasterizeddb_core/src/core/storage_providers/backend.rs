@@ -380,6 +380,24 @@ impl StorageIO for DbStorageProvider {
         }
     }
 
+    async fn write_data_txn_ahead_extending(&self, txn: u64, position: u64, buffer: &[u8]) -> u64 {
+        match self {
+            Self::File(p) => p.write_data_txn_ahead_extending(txn, position, buffer).await,
+            _ => self.write_data_txn(txn, position, buffer).await,
+        }
+    }
+
+    async fn write_data_txn_ahead(&self, txn: u64, position: u64, buffer: &[u8]) -> u64 {
+        match self {
+            Self::File(p) => p.write_data_txn_ahead(txn, position, buffer).await,
+            Self::Memory(p) => p.write_data_txn(txn, position, buffer).await,
+            #[cfg(feature = "kv_storage")]
+            Self::KeyValue(p) => p.write_data_txn(txn, position, buffer).await,
+            #[cfg(feature = "storage_pools")]
+            Self::Mirror(p) => p.write_data_txn(txn, position, buffer).await,
+        }
+    }
+
     async fn write_data_txn(&self, txn: u64, position: u64, buffer: &[u8]) -> u64 {
         match self {
             Self::File(p) => p.write_data_txn(txn, position, buffer).await,
