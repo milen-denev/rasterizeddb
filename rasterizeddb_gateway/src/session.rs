@@ -768,6 +768,11 @@ impl Session {
                             None
                         } else if len > self.core.shared.cfg.max_batch_bytes {
                             Some(TooLarge::Batch)
+                        } else if m.len() > pg::LARGE_MESSAGE {
+                            // The reader holds twice its size, and gives that
+                            // back once this copy is made.
+                            batch_held.take_over(len);
+                            None
                         } else if len > pg::LARGE_MESSAGE && !batch_held.hold(len) {
                             Some(TooLarge::Memory)
                         } else {

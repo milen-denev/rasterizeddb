@@ -1683,6 +1683,10 @@ tokio::task_local! {
     /// non-TLS startup paths for something only the statement path reads.
     static PEER_WATCH: Option<StdArc<PeerWatch>>;
 
+    /// Whether whoever sends this session its messages has asked for a large
+    /// one's memory already (`proxied::BridgeOptions::room_given`).
+    static ROOM_GIVEN: bool;
+
     /// Where this session publishes the statement it is running, for a
     /// `CancelRequest` arriving on another connection to find. A task-local for
     /// the reason `PEER_WATCH` is one.
@@ -3002,13 +3006,24 @@ where
     // (`read_ahead`, at an `Execute`): handled, in order, before anything more
     // is read.
     let mut pending: std::collections::VecDeque<(u8, Vec<u8>)> = std::collections::VecDeque::new();
+    // A large frame `read_ahead` met, after everything in `pending`: its tag
+    // and length have been read, its body has not.
+    let mut unread: Option<(u8, usize)> = None;
 
     // This session's flag for the shutdown drain (`SessionsEnd::end_quiet`).
     let quiet = SESSION_QUIET.try_with(|q| q.clone()).ok().flatten();
 
     loop {
+        // What the last large message was given goes back with it: a portal
+        // keeps what its own values need (`PortalInfo::room`).
+        state.room = None;
         let (tag, payload) = match pending.pop_front() {
             Some((tag, payload)) => ([tag], payload),
+            None if unread.is_some() => {
+                let (tag, len) = unread.take().expect("just seen");
+                let Some(payload) = read_with_room(state, stream, tag, len).await? else { continue };
+                ([tag], payload)
+            }
             None => {
                 let mut tag = [0u8; 1];
                 // The timer covers only this wait — the read of the first byte of the
@@ -3091,7 +3106,11 @@ where
                     Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                     Err(e) => return Err(e),
                 }
-                let payload = read_frame_body(stream, tag[0]).await?;
+                let len = read_frame_len(stream, tag[0]).await?;
+                let Some(payload) = read_with_room(state, stream, tag[0], len).await? else {
+                    ready = tag[0] == b'Q';
+                    continue;
+                };
                 (tag, payload)
             }
         };
@@ -3130,6 +3149,20 @@ where
                 // A simple query is a unit of its own, not part of a batch.
                 state.error_in_batch = false;
                 state.message_us = crate::core::statement_clock::wall_us();
+                let _for_text = if payload.len() >= crate::core::large_memory::LARGE {
+                    match Box::pin(crate::core::large_memory::room_for_text(payload.len() as u64)).await {
+                        Ok(room) => Some(room),
+                        Err(e) => {
+                            fail_statement(state, stream, "53200", e).await?;
+                            state.error_in_batch = false;
+                            let status = state.ready_status();
+                            send_ready_for_query(stream, status).await?;
+                            continue;
+                        }
+                    }
+                } else {
+                    None
+                };
                 let query = read_cstring(&payload);
                 state.system_statement = std::mem::take(&mut state.system_next);
                 let handled = handle_simple_query(database, state, stream, query).await;
@@ -3150,7 +3183,7 @@ where
                 }
             }
             b'B' => {
-                if let Err(e) = handle_bind(database, state, stream, &payload).await {
+                if let Err(e) = handle_bind(database, state, stream, payload).await {
                     return Err(malformed_message(stream, "Bind", e).await);
                 }
             }
@@ -3174,7 +3207,7 @@ where
                 // statement runs in the implicit block the session's end
                 // then rolls back. Autocommitted, it would have kept the
                 // first statement of a batch cut off after it.
-                let batch = matches!(read_ahead(stream, &mut pending).await?, Some(b'E') | None);
+                let batch = matches!(read_ahead(stream, &mut pending, &mut unread).await?, Some(b'E') | None);
                 if state.transaction.is_none()
                     && !state.error_in_batch
                     && portal_sql(state, &payload).is_some_and(|sql| {
@@ -3348,6 +3381,9 @@ struct SessionState {
     text_shapes: HashMap<StdArc<str>, TextShape>,
     // portal name -> info
     portals: HashMap<String, PortalInfo>,
+    /// The memory the large message being handled was given
+    /// (`core::large_memory`), and more its statement asked for.
+    room: Option<StdArc<crate::core::large_memory::Room>>,
     /// The explicit transaction this session is inside, if any.
     ///
     /// `None` means autocommit: each statement gets a transaction of its own.
@@ -3923,6 +3959,7 @@ impl SessionState {
             statements: HashMap::new(),
             text_shapes: HashMap::new(),
             portals: HashMap::new(),
+            room: None,
             transaction: None,
             default_isolation: IsolationLevel::default(),
             default_read_only: false,
@@ -4317,6 +4354,12 @@ struct PortalInfo {
     /// The rest of a result an `Execute` with a row limit stopped part-way
     /// through. See [`SuspendedResult`].
     suspended: Option<Box<SuspendedResult>>,
+    /// The memory the values were given, when they are large: held as long
+    /// as they are.
+    room: Option<StdArc<crate::core::large_memory::Room>>,
+    /// It ran to its end and its large values were let go of: it runs once,
+    /// as a portal does in PostgreSQL.
+    spent: bool,
 }
 
 /// What is left of a portal's result after an `Execute` with a nonzero
@@ -4522,11 +4565,12 @@ async fn handle_bind<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
     stream: &mut S,
-    payload: &[u8],
+    mut message: Vec<u8>,
 ) -> io::Result<()>
 where
     S: AsyncWrite + Unpin,
 {
+    let payload = message.as_slice();
     // Bind message payload:
     // cstring portal, cstring stmt, i16 fmt_count, [i16 fmt]...
     // i16 param_count, [i32 len + bytes]..., i16 result_fmt_count, [i16 fmt]...
@@ -4563,6 +4607,9 @@ where
 
     let (param_count, mut i) = read_count_from(payload, i)?;
     let mut params = Vec::with_capacity(param_count);
+    // The largest value, when it is large: it keeps the message's own memory
+    // rather than a copy of it, once the rest has been read.
+    let mut kept: Option<(usize, std::ops::Range<usize>)> = None;
     for idx in 0..param_count {
         let (len, next) = read_i32_be_from(payload, i)?;
         i = next;
@@ -4576,9 +4623,17 @@ where
                     "invalid Bind parameter length",
                 ));
             }
-            let v = payload[i..i + take].to_vec();
+            let at = i..i + take;
             i += take;
-            Some(v)
+            if take >= crate::core::large_memory::LARGE && kept.as_ref().is_none_or(|(_, k)| take > k.len()) {
+                if let Some((before, range)) = kept.replace((idx, at)) {
+                    let before: &mut BoundParam = &mut params[before];
+                    before.value = Some(payload[range].to_vec());
+                }
+                Some(Vec::new())
+            } else {
+                Some(payload[at].to_vec())
+            }
         };
 
         // Per protocol: zero formats means all-text, one format applies to
@@ -4594,6 +4649,19 @@ where
             format,
             oid: param_oids.get(idx).copied().unwrap_or(0),
         });
+    }
+
+    let (res_fmt_count, mut i) = read_count_from(payload, i)?;
+    let mut result_formats = Vec::with_capacity(res_fmt_count);
+    for _ in 0..res_fmt_count {
+        let (fmt, next) = read_i16_be_from(payload, i)?;
+        result_formats.push(fmt);
+        i = next;
+    }
+    if let Some((idx, range)) = kept {
+        message.truncate(range.end);
+        message.drain(..range.start);
+        params[idx].value = Some(message);
     }
 
     // An untyped text value that looks like a number is inlined unquoted
@@ -4667,12 +4735,13 @@ where
         }
     }
 
-    let (res_fmt_count, mut i) = read_count_from(payload, i)?;
-    let mut result_formats = Vec::with_capacity(res_fmt_count);
-    for _ in 0..res_fmt_count {
-        let (fmt, next) = read_i16_be_from(payload, i)?;
-        result_formats.push(fmt);
-        i = next;
+    // A large `bytea` sent as text is its bytes from here on, which is half
+    // the memory, and what a plain write stores without reading
+    // (`large_values::set_aside`).
+    if large_values::any(&params)
+        && let Some(info) = state.statements.get(&stmt)
+    {
+        large_values::read_text(database, &info.sql, &mut params);
     }
 
     // `rdb.shape_change = error` refuses where PostgreSQL does: at Bind
@@ -4694,6 +4763,8 @@ where
             result_formats,
             params: params.into(),
             suspended: None,
+            room: state.room.take(),
+            spent: false,
         },
     );
     // BindComplete
@@ -5652,6 +5723,9 @@ where
         )
         .await;
     };
+    if info.spent {
+        return fail_statement(state, stream, "55000", &format!("portal \"{portal}\" cannot be run")).await;
+    }
     // The values and the text are shared handles, not copies: the shape check
     // below needs `state` mutably, so neither can stay borrowed from it, and
     // copying every bound value per Execute was what that used to cost.
@@ -5721,6 +5795,22 @@ where
         true => Box::pin(large_values::set_aside(database, state, query, &params)).await,
         false => None,
     };
+    let bound: usize = params.iter().filter_map(|p| p.value.as_ref()).map(Vec::len).sum();
+    let holds_large = bound >= crate::core::large_memory::LARGE;
+    // One that has to be read as text costs many times its size: it waits
+    // until there is room for that too.
+    let _for_text = if (holds_large && large.is_none()) || query.len() >= crate::core::large_memory::LARGE {
+        let values: u64 = match large {
+            Some(_) => 0,
+            None => params.iter().map(|p| p.value.as_ref().map_or(0, Vec::len) as u64 * if p.format == 1 { 2 } else { 1 }).sum(),
+        };
+        match Box::pin(crate::core::large_memory::room_for_text(values + query.len() as u64)).await {
+            Ok(room) => Some(room),
+            Err(e) => return fail_statement(state, stream, "53200", e).await,
+        }
+    } else {
+        None
+    };
     let (inlined, _held, params) = match large {
         Some((text, held, stand_ins)) => (Ok(text), held, stand_ins),
         None => (inline_params(query, &params), Vec::new(), params),
@@ -5759,6 +5849,11 @@ where
         });
         let result = with_shape_check(check.clone(), run).await;
         finish_shape_check(state, &stmt_name, check.as_deref());
+        if holds_large && let Some(info) = state.portals.get_mut(&portal) {
+            info.params = StdArc::from(Vec::new());
+            info.room = None;
+            info.spent = true;
+        }
         return result;
     }
 
@@ -20678,6 +20773,16 @@ async fn read_frame_body<S>(stream: &mut S, tag: u8) -> io::Result<Vec<u8>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let len = read_frame_len(stream, tag).await?;
+    read_message_body(stream, len).await
+}
+
+/// The length of a frame's body, whose tag has been read, checked against
+/// the type's limit.
+async fn read_frame_len<S>(stream: &mut S, tag: u8) -> io::Result<usize>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let len = read_i32_be(stream).await?;
     let body = i64::from(len) - 4;
     if body < 0 || body as u64 > frontend_message_limit(tag) {
@@ -20687,7 +20792,56 @@ where
             "invalid message length",
         ));
     }
-    read_message_body(stream, body as usize).await
+    Ok(body as usize)
+}
+
+/// Whether a frame waits for memory before its body is read: a statement's
+/// text or values, when large.
+fn asks_for_room(tag: u8, len: usize) -> bool {
+    len >= crate::core::large_memory::LARGE && matches!(tag, b'Q' | b'P' | b'B')
+}
+
+/// The body of a frame of `len` bytes, once there is room for it
+/// (`core::large_memory`; `state.room` holds it). `None` when there was none:
+/// the body was read off the connection unseen and the statement refused, as
+/// is one the batch's earlier error discards.
+async fn read_with_room<S>(state: &mut SessionState, stream: &mut S, tag: u8, len: usize) -> io::Result<Option<Vec<u8>>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if !asks_for_room(tag, len) {
+        return read_message_body(stream, len).await.map(Some);
+    }
+    let discarded = state.error_in_batch && tag != b'Q';
+    let refused = if discarded {
+        None
+    } else if ROOM_GIVEN.try_with(|given| *given).unwrap_or(false) {
+        return read_message_body(stream, len).await.map(Some);
+    } else {
+        match crate::core::large_memory::room(len as u64).await {
+            Ok(room) => {
+                state.room = Some(StdArc::new(room));
+                return read_message_body(stream, len).await.map(Some);
+            }
+            Err(e) => Some(e),
+        }
+    };
+    let mut left = len;
+    let mut piece = vec![0u8; 64 * 1024];
+    while left > 0 {
+        let n = left.min(piece.len());
+        stream.read_exact(&mut piece[..n]).await?;
+        left -= n;
+    }
+    if let Some(e) = refused {
+        fail_statement(state, stream, "53200", e).await?;
+        if tag == b'Q' {
+            state.error_in_batch = false;
+            let status = state.ready_status();
+            send_ready_for_query(stream, status).await?;
+        }
+    }
+    Ok(None)
 }
 
 /// The statement text the portal an `Execute` payload names will run, if
@@ -20724,12 +20878,17 @@ const READ_AHEAD_LIMIT: usize = 16 << 20;
 async fn read_ahead<S>(
     stream: &mut S,
     pending: &mut std::collections::VecDeque<(u8, Vec<u8>)>,
+    unread: &mut Option<(u8, usize)>,
 ) -> io::Result<Option<u8>>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     if let Some(tag) = pending.iter().map(|(tag, _)| *tag).find(|tag| is_batch_boundary(*tag)) {
         return Ok(Some(tag));
+    }
+    // Another statement follows, which says it is a batch.
+    if unread.is_some() {
+        return Ok(Some(b'E'));
     }
     let mut held: usize = pending.iter().map(|(_, payload)| payload.len() + 5).sum();
     loop {
@@ -20742,7 +20901,15 @@ where
             Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
             Err(e) => return Err(e),
         }
-        let payload = read_frame_body(stream, tag[0]).await?;
+        let len = read_frame_len(stream, tag[0]).await?;
+        // A large one is not read while the statement before it, which may
+        // hold as much, has yet to run. What it begins is another statement
+        // of the batch.
+        if asks_for_room(tag[0], len) {
+            *unread = Some((tag[0], len));
+            return Ok(Some(if is_batch_boundary(tag[0]) { tag[0] } else { b'E' }));
+        }
+        let payload = read_message_body(stream, len).await?;
         held += payload.len() + 5;
         pending.push_back((tag[0], payload));
         if is_batch_boundary(tag[0]) {
@@ -20760,6 +20927,12 @@ where
     while payload.len() < len {
         let want = (len - payload.len()).min(STEP);
         let start = payload.len();
+        // Doubled as it grows, a body of 50 MB would be held in 64 and
+        // copied from 32: once an eighth of it has come, the claim is
+        // believed.
+        if start >= len / 8 {
+            payload.reserve_exact(len - start);
+        }
         payload.resize(start + want, 0);
         stream.read_exact(&mut payload[start..]).await?;
     }

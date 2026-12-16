@@ -559,6 +559,48 @@ mod tests {
         assert!(start.elapsed() >= std::time::Duration::from_millis(50) || slow.bytes() < 8, "{:?} {}", start.elapsed(), slow.bytes());
     }
 
+    /// A row the statement sees and cannot read fails it. It was left out of
+    /// the answer, with a line in the log and nothing to the client; an
+    /// UPDATE passed it by.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_row_that_cannot_be_read_is_an_error_and_never_missing() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = on_disk(dir.path()).await;
+        run(&db, "CREATE TABLE torn (id INT PRIMARY KEY, n INT, s TEXT)").await;
+        let long = "x".repeat(0x1235);
+        run(&db, &format!("INSERT INTO torn (id, n, s) VALUES (1, 1, 'one'), (2, 2, '{long}'), (3, 3, 'three')")).await;
+
+        // The length in the second row's string header, where nothing else
+        // holds it: past the row's end now, as a misread header says.
+        let mut damaged = 0;
+        for file in std::fs::read_dir(dir.path()).unwrap().flatten().filter(|f| f.file_name().to_string_lossy().starts_with("torn")) {
+            let bytes = std::fs::read(file.path()).unwrap();
+            let text = bytes.windows(long.len()).any(|w| w == long.as_bytes());
+            let Some(at) = bytes.windows(4).position(|w| w == 0x1235u32.to_le_bytes()).filter(|_| text) else { continue };
+            use std::os::unix::fs::FileExt;
+            std::fs::OpenOptions::new().write(true).open(file.path()).unwrap().write_all_at(&0x9999u32.to_le_bytes(), at as u64).unwrap();
+            damaged += 1;
+        }
+        assert_eq!(damaged, 1, "the rows file was not found");
+
+        let (ok, text) = answer(&db, "SELECT n FROM torn WHERE id = 2").await;
+        assert!(ok, "its other cells read as before: {text}");
+        for sql in [
+            "SELECT s FROM torn",
+            "SELECT s FROM torn WHERE id = 2",
+            "SELECT s FROM torn WHERE n >= 1",
+            "SELECT s FROM torn WHERE n >= 1 ORDER BY n DESC LIMIT 2",
+            "SELECT id FROM torn WHERE s <> 'one'",
+            "SELECT id FROM torn ORDER BY s",
+            "UPDATE torn SET n = 9 WHERE s <> 'one'",
+        ] {
+            let (ok, text) = answer(&db, sql).await;
+            assert!(!ok, "{sql} answered a row short: {text}");
+        }
+        let (ok, text) = answer(&db, "SELECT s FROM torn WHERE id = 3").await;
+        assert!(ok && text.contains("three"), "a row beside it: {text}");
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_table_without_checksums_says_so() {
         let dir = tempfile::tempdir().unwrap();

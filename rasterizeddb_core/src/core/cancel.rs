@@ -118,6 +118,10 @@ pub struct StatementCancel {
     overrun_logged: std::sync::atomic::AtomicBool,
     /// What the statement keeps until it ends ([`Self::hold`]).
     held: parking_lot::Mutex<Vec<Arc<dyn std::any::Any + Send + Sync>>>,
+    /// Bytes of large rows among its results, and the room asked for to read
+    /// large rows (`large_memory::room_to_read`).
+    large_results: AtomicU64,
+    large_room: AtomicU64,
 }
 
 /// What a statement over its `statement_memory` budget fails with.
@@ -178,6 +182,8 @@ impl StatementCancel {
             budget: DEFAULT_BUDGET.load(Ordering::Relaxed),
             overrun_logged: std::sync::atomic::AtomicBool::new(false),
             held: parking_lot::Mutex::new(Vec::new()),
+            large_results: AtomicU64::new(0),
+            large_room: AtomicU64::new(0),
         }
     }
 
@@ -185,6 +191,18 @@ impl StatementCancel {
     /// tests rows against (`rql::key_set`).
     pub fn hold(&self, value: Arc<dyn std::any::Any + Send + Sync>) {
         self.held.lock().push(value);
+    }
+
+    /// A large row of `bytes` bytes went into the result.
+    pub fn note_large_result(&self, bytes: u64) {
+        self.large_results.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// How much more room the statement is to ask for before it reads a row
+    /// that takes `bytes` while it is handled: 0 when what it has will do.
+    pub(crate) fn more_room_for(&self, bytes: u64) -> u64 {
+        let need = self.large_results.load(Ordering::Relaxed).saturating_add(bytes);
+        need.saturating_sub(self.large_room.fetch_max(need, Ordering::Relaxed))
     }
 
     /// Bounds the memory this statement may charge (bytes; 0 is no bound),

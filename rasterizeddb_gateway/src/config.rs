@@ -78,6 +78,8 @@ pub struct Config {
     /// The most the whole gateway holds of client messages and batches over
     /// 1 MiB, between their first byte and their shard's answer.
     pub large_message_memory: usize,
+    /// How long a large message waits for that memory before it is refused.
+    pub large_message_wait: std::time::Duration,
     pub gather_max_bytes: usize,
     /// The most a join's global tables may hold to be copied to every shard
     /// (`RouteTemplate::Broadcast`) rather than its sharded table gathered
@@ -216,6 +218,7 @@ impl Default for Config {
             max_message_bytes: 256 << 20,
             max_batch_bytes: 256 << 20,
             large_message_memory: 1 << 30,
+            large_message_wait: std::time::Duration::from_secs(30),
             gather_max_bytes: 256 << 20,
             broadcast_max_bytes: 16 << 20,
             template_cache_per_core: 4096,
@@ -401,6 +404,7 @@ impl Config {
             "max_message_bytes" => self.max_message_bytes = num(v)? as usize,
             "max_batch_bytes" => self.max_batch_bytes = num(v)? as usize,
             "large_message_memory" => self.large_message_memory = num(v)? as usize,
+            "large_message_wait_secs" => self.large_message_wait = std::time::Duration::from_secs(num(v)?),
             "gather_max_bytes" => self.gather_max_bytes = num(v)? as usize,
             "broadcast_max_bytes" => self.broadcast_max_bytes = num(v)? as usize,
             "template_cache_per_core" => self.template_cache_per_core = num(v)?.max(16) as usize,

@@ -44,6 +44,7 @@ use tokio::sync::Mutex;
 
 use super::ownership;
 use crate::core::database::catalog::DatabaseCatalog;
+use crate::core::large_memory::{self, Room};
 
 /// Bytes of backend messages one reply carries before the rest waits for
 /// `Continue`.
@@ -278,6 +279,9 @@ pub struct Conn {
     /// Native sessions a gateway opened for its native clients
     /// (`NativeOpen`), by the same session ids.
     natives: std::sync::Mutex<HashMap<u64, StdArc<NativeVSession>>>,
+    /// Memory given to messages that have yet to come
+    /// (`Request::Reserve`), by their sessions.
+    rooms: StdArc<std::sync::Mutex<HashMap<u64, Room>>>,
     /// The zstd level and threshold this connection's replies are
     /// compressed with, once it asked (`Request::Compression`).
     compress: std::sync::Mutex<Option<(i32, u32)>>,
@@ -315,6 +319,9 @@ struct VSession {
     /// and fan-out coordination are not its business. A map edit, or
     /// another tenant's, never refuses its statements.
     whole: bool,
+    /// What the large message being run was given
+    /// (`core::large_memory`), until its reply has been read.
+    room: Option<Room>,
 }
 
 /// A gateway client's native connection on this shard.
@@ -368,6 +375,7 @@ pub async fn serve(catalog: Arc<DatabaseCatalog>, config: RshardConfig) -> std::
                 hello: std::sync::Mutex::new(Hello::None),
                 sessions: std::sync::Mutex::new(HashMap::new()),
                 natives: std::sync::Mutex::new(HashMap::new()),
+                rooms: StdArc::default(),
                 compress: std::sync::Mutex::new(None),
                 counted: Counted::new(),
             },
@@ -381,7 +389,15 @@ pub async fn serve(catalog: Arc<DatabaseCatalog>, config: RshardConfig) -> std::
                     refuse(rshard::STOPPING, true, "the shard is stopping; send the request again when it is back").encode()
                 } else {
                     match unwrap_frame(&data) {
-                        Ok(plain) => handle(&conn, &plain).await.encode(),
+                        Ok(plain) => {
+                            let plain = match plain {
+                                std::borrow::Cow::Owned(unpacked) => Some(unpacked),
+                                std::borrow::Cow::Borrowed(_) => None,
+                            };
+                            // Only one of the two is kept.
+                            let plain = plain.unwrap_or(data);
+                            handle(&conn, plain).await.encode()
+                        }
                         Err(e) => refuse(PROTOCOL, true, e).encode(),
                     }
                 };
@@ -410,8 +426,8 @@ fn refuse(sqlstate: [u8; 5], before_effect: bool, message: impl Into<String>) ->
     Response::Refused(Refusal { sqlstate, before_effect, map_epoch: epoch(), message: message.into() })
 }
 
-async fn handle(conn: &Conn, data: &[u8]) -> Response {
-    let request = match Request::decode(data) {
+async fn handle(conn: &Conn, data: Vec<u8>) -> Response {
+    let request = match Request::decode_owned(data) {
         Ok(r) => r,
         Err(e) => return refuse(PROTOCOL, true, format!("rshard: {e}")),
     };
@@ -469,7 +485,8 @@ async fn handle(conn: &Conn, data: &[u8]) -> Response {
             let whole = pinned && crate::core::policy_hooks::placement().hosts_pinned_role(&database, "*");
             open_session(conn, session, &database, &role, params, whole).await
         }
-        Request::Pg { session, map_epoch, bytes, routed } => pg(conn, session, &bytes, routed, map_epoch, served.map.epoch()).await,
+        Request::Pg { session, map_epoch, bytes, routed } => pg(conn, session, bytes, routed, map_epoch, served.map.epoch()).await,
+        Request::Reserve { session, bytes } => reserve(conn, session, bytes).await,
         Request::Coordinate { session, map_epoch, partials, bytes } => {
             if let Some(r) = epoch_refusal(map_epoch, served.map.epoch()) {
                 return r;
@@ -494,6 +511,7 @@ async fn handle(conn: &Conn, data: &[u8]) -> Response {
                 }
                 return Response::Closed { session };
             }
+            conn.rooms.lock().unwrap().remove(&session);
             let gone = conn.sessions.lock().unwrap().remove(&session);
             if let Some(s) = gone
                 && let Ok(s) = StdArc::try_unwrap(s)
@@ -923,6 +941,7 @@ async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, par
         watch: None,
         parameters: params.into_iter().collect(),
         lenient_booleans: false,
+        room_given: true,
     };
     let bridge = match PgBridge::open(conn.catalog.clone(), database, options).await {
         Ok(b) => b,
@@ -943,6 +962,7 @@ async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, par
             ready_left: 0,
             owned: None,
             whole,
+            room: None,
         })),
     );
     if previous.is_some() {
@@ -1001,7 +1021,48 @@ fn last_tag(bytes: &[u8]) -> Option<u8> {
     (i == bytes.len()).then_some(last).flatten()
 }
 
-async fn pg(conn: &Conn, session: u64, bytes: &[u8], routed: bool, map_epoch: u64, served_epoch: u64) -> Response {
+/// How long a message that was given memory may take to come.
+const ROOM_KEPT: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// Memory for a message of `bytes` bytes that `session` is about to be sent.
+async fn reserve(conn: &Conn, session: u64, bytes: u64) -> Response {
+    if session_of(conn, session).is_none() {
+        return refuse(SESSION_GONE, true, format!("session {session} is gone"));
+    }
+    // One the session was given and did not use would be waited for.
+    conn.rooms.lock().unwrap().remove(&session);
+    let room = match large_memory::room(bytes).await {
+        Ok(room) => room,
+        Err(e) => return refuse(*b"53200", true, e),
+    };
+    conn.rooms.lock().unwrap().insert(session, room);
+    // A gateway that went away between the two leaves nothing behind.
+    let rooms = StdArc::downgrade(&conn.rooms);
+    tokio::spawn(async move {
+        tokio::time::sleep(ROOM_KEPT).await;
+        if let Some(rooms) = rooms.upgrade() {
+            rooms.lock().unwrap().remove(&session);
+        }
+    });
+    Response::Done
+}
+
+async fn pg(conn: &Conn, session: u64, message: Vec<u8>, routed: bool, map_epoch: u64, served_epoch: u64) -> Response {
+    let bytes = message.as_slice();
+    // Asked for before it was sent, or by a gateway that does not ask, now.
+    let room = match bytes.len() >= large_memory::LARGE {
+        false => None,
+        true => {
+            let given = conn.rooms.lock().unwrap().remove(&session);
+            match given {
+                Some(room) => Some(room),
+                None => match large_memory::room(bytes.len() as u64).await {
+                    Ok(room) => Some(room),
+                    Err(e) => return refuse(*b"53200", true, e),
+                },
+            }
+        }
+    };
     let Some(s) = session_of(conn, session) else {
         return refuse(SESSION_GONE, true, format!("session {session} is gone"));
     };
@@ -1092,10 +1153,13 @@ async fn pg(conn: &Conn, session: u64, bytes: &[u8], routed: bool, map_epoch: u6
         s.bridge.raw(bytes);
         return Response::PgReply { session, map_epoch: epoch(), more: false, status: 0, bytes: Vec::new() };
     }
-    s.bridge.raw(bytes);
     s.finished = false;
     s.ready_left = ready_owed(bytes).max(1);
     s.pending.clear();
+    s.room = room;
+    if let Err(e) = s.bridge.raw_owned(message).await {
+        return refuse(*b"08006", false, format!("the session ended: {e}"));
+    }
     read_chunk(session, &mut s).await
 }
 
@@ -1880,6 +1944,9 @@ async fn read_chunk(session: u64, s: &mut VSession) -> Response {
             s.ready_left = s.ready_left.saturating_sub(1);
             s.finished = s.ready_left == 0;
         }
+    }
+    if s.finished {
+        s.room = None;
     }
     let status = if s.finished && out.len() >= 6 && out[out.len() - 6] == b'Z' { out[out.len() - 1] } else { 0 };
     Response::PgReply { session, map_epoch: epoch(), more: !s.finished, status, bytes: out }

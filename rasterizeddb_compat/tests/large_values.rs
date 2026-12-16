@@ -45,6 +45,17 @@ async fn a_large_value_is_stored_whole_whoever_reads_it() {
         assert_eq!(c.execute("UPDATE t SET v = $1 WHERE k = $2", &[&of(byte), &key(1)]).await.expect("update"), 1);
         assert_eq!(c.query_one(GET, &[&key(1)]).await.expect("read").get::<_, Vec<u8>>(0), of(byte));
     }
+    // Cast to what it is, or sent as text and cast (a `text` parameter's
+    // binary form is the text).
+    let cast = "INSERT INTO t (k, v) VALUES ($1, $2::bytea) ON CONFLICT (k) DO UPDATE SET v = EXCLUDED.v";
+    assert_eq!(c.execute(cast, &[&key(1), &of(5)]).await.expect("cast"), 1);
+    assert_eq!(c.query_one(GET, &[&key(1)]).await.expect("read").get::<_, Vec<u8>>(0), of(5));
+    let as_text = c.prepare_typed(cast, &[tokio_postgres::types::Type::BYTEA, tokio_postgres::types::Type::TEXT]).await.expect("prepare");
+    assert_eq!(c.execute(&as_text, &[&key(1), &format!("\\x{}", "06".repeat(300_000))]).await.expect("text"), 1);
+    assert_eq!(c.query_one(GET, &[&key(1)]).await.expect("read").get::<_, Vec<u8>>(0), of(6));
+    let odd = c.execute(&as_text, &[&key(1), &format!("\\x{}0", "06".repeat(300_000))]).await.expect_err("an odd digit");
+    assert_eq!(odd.code().map(|s| s.code()), Some("22023"), "{odd:?}");
+
     // Undone with its transaction, and one refused leaves nothing.
     let tx = c.transaction().await.expect("begin");
     tx.execute(UPSERT, &[&key(1), &of(9)]).await.expect("insert");
@@ -53,7 +64,7 @@ async fn a_large_value_is_stored_whole_whoever_reads_it() {
     assert_eq!(c.query_one(GET, &[&key(1)]).await.expect("read").get::<_, Vec<u8>>(0), of(6));
     let twice = c.execute("INSERT INTO t (k, v) VALUES ($1, $2)", &[&key(1), &of(8)]).await.expect_err("a duplicate");
     assert_eq!(twice.code().map(|s| s.code()), Some("23505"), "{twice:?}");
-    assert_eq!(taken() - before, 8, "each of these stays out of the text");
+    assert_eq!(taken() - before, 10, "each of these stays out of the text");
 
     // Read by a check, a trigger, the statement's own answer or a function.
     let before = taken();

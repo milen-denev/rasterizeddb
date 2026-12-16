@@ -207,7 +207,7 @@ pub fn run_with(cfg: Config, hooks: Hooks) -> Result<(), String> {
         draining: AtomicBool::new(false),
         holds: Default::default(),
         sessions: AtomicUsize::new(0),
-        large: pg::LargeMemory::new(cfg.large_message_memory),
+        large: pg::LargeMemory::new(cfg.large_message_memory, cfg.large_message_wait),
         tagged_txns: AtomicUsize::new(0),
         secret: scram::random_bytes::<32>(),
         #[cfg(feature = "tls")]
@@ -774,7 +774,7 @@ fn probe_shared(cfg: Config) -> Shared {
         draining: AtomicBool::new(false),
         holds: Default::default(),
         sessions: AtomicUsize::new(0),
-        large: pg::LargeMemory::new(cfg.large_message_memory),
+        large: pg::LargeMemory::new(cfg.large_message_memory, cfg.large_message_wait),
         tagged_txns: AtomicUsize::new(0),
         secret: [0; 32],
         #[cfg(feature = "tls")]

@@ -59,6 +59,8 @@ pub mod log_writer;
 pub mod migrate;
 pub mod mock_helpers;
 pub mod mock_table;
+/// Room for large statements: they wait for memory, or are refused.
+pub mod large_memory;
 /// `--memory-limit`: end a statement before the kernel ends the server.
 pub mod memory_guard;
 pub mod mvcc;

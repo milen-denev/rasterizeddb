@@ -535,6 +535,71 @@ pub struct ScanFailure {
     detail: parking_lot::Mutex<Option<String>>,
 }
 
+/// A row this snapshot sees that could not be read fails its statement: left
+/// out, the answer would be a row short and say nothing of it. A scan with no
+/// snapshot (`Visibility::All`: the catalogue read at open, vacuum's own)
+/// skips it: after a power cut the catalogue can hold the torn row of a
+/// CREATE that never committed, and failing there refused to open the
+/// database.
+#[cold]
+fn unread(
+    pointer: &RowPointer,
+    e: &std::io::Error,
+    statement: &Option<StdArc<crate::core::cancel::StatementCancel>>,
+    visibility: &crate::core::mvcc::Visibility,
+    failure: &ScanFailure,
+    stop: &std::sync::atomic::AtomicBool,
+) {
+    if matches!(visibility, crate::core::mvcc::Visibility::All) {
+        log::warn!("Skipped an unreadable row, pointer {:?}: {}", pointer, e);
+        return;
+    }
+    let why = match statement.as_ref().and_then(|s| s.tripped()) {
+        Some(reason) => reason.eval_error(),
+        None => {
+            error!("Failed to fetch row for pointer {:?}: kind={:?} err={}; the statement fails", pointer, e.kind(), e);
+            EvalError::RowMovedUnderScan
+        }
+    };
+    failure.record(why);
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Fetches a row this snapshot sees that is large, once there is memory for
+/// it, or whose fetch just failed, twice more; `false` when the row is not to
+/// be had ([`unread`]).
+#[allow(clippy::too_many_arguments)]
+async fn fetch_or_fail<S: StorageIO>(
+    pointer: &RowPointer,
+    io_rows: &S,
+    fetch: &RowFetch,
+    row: &mut Row,
+    statement: &Option<StdArc<crate::core::cancel::StatementCancel>>,
+    visibility: &crate::core::mvcc::Visibility,
+    failure: &ScanFailure,
+    stop: &std::sync::atomic::AtomicBool,
+) -> bool {
+    let mut read = match pointer.is_large() {
+        true => pointer.room_to_read(io_rows, fetch, statement.as_ref(), true).await,
+        false => Ok(()),
+    };
+    if read.is_ok() {
+        for attempt in 0..3 {
+            read = pointer.fetch_row_reuse_async(io_rows, fetch, row).await;
+            if read.is_ok() {
+                return true;
+            }
+            if attempt < 2 {
+                tokio::task::yield_now().await;
+            }
+        }
+    }
+    if let Err(e) = read {
+        unread(pointer, &e, statement, visibility, failure, stop);
+    }
+    false
+}
+
 impl ScanFailure {
     /// Records `e` unless a failure is already recorded. The worker that
     /// wins keeps the message its own evaluation left on this thread.
@@ -778,6 +843,12 @@ impl ConcurrentProcessor {
             }
 
             let scan_fetch = key_fetch.as_ref().unwrap_or(requested_row_fetch);
+            if pointer.is_large()
+                && Box::pin(pointer.room_to_read(&**io_rows, scan_fetch, crate::core::cancel::current().as_ref(), true)).await.is_err()
+            {
+                query_cache::record_abandoned_hit();
+                return None;
+            }
             if pointer
                 .fetch_row_reuse_async(&**io_rows, scan_fetch, &mut row)
                 .await
@@ -844,6 +915,12 @@ impl ConcurrentProcessor {
             }
             collected_rows.reserve(collected_pairs.len());
             for (key_row, pointer) in collected_pairs.drain(..) {
+                if pointer.is_large()
+                    && Box::pin(pointer.room_to_read(&**io_rows, requested_row_fetch, crate::core::cancel::current().as_ref(), true)).await.is_err()
+                {
+                    query_cache::record_abandoned_hit();
+                    return None;
+                }
                 if pointer
                     .fetch_row_reuse_async(&**io_rows, requested_row_fetch, &mut row)
                     .await
@@ -911,6 +988,12 @@ impl ConcurrentProcessor {
 
             // See `try_collect_cached_rows`: an unreadable pointer invalidates
             // the entry rather than shortening the answer.
+            if pointer.is_large()
+                && Box::pin(pointer.room_to_read(&**io_rows, requested_row_fetch, crate::core::cancel::current().as_ref(), true)).await.is_err()
+            {
+                query_cache::record_abandoned_hit();
+                return None;
+            }
             if pointer
                 .fetch_row_reuse_async(&**io_rows, requested_row_fetch, &mut row)
                 .await
@@ -1473,11 +1556,13 @@ impl ConcurrentProcessor {
                                 && row_writer(&mut writer, scan_fetch, shape_ref.as_deref()).try_write(pointer, io_rows_ref, &mut acc_bytes);
                             if !direct
                                 && unlikely(
-                                    pointer
-                                        .fetch_row_reuse_async(io_rows_ref, scan_fetch, &mut buffer.row)
-                                        .await
-                                        .is_err(),
+                                    pointer.is_large()
+                                        || pointer
+                                            .fetch_row_reuse_async(io_rows_ref, scan_fetch, &mut buffer.row)
+                                            .await
+                                            .is_err(),
                                 )
+                                && !Box::pin(fetch_or_fail(pointer, io_rows_ref, scan_fetch, &mut buffer.row, &cancel_ref, &visibility_ref, &eval_error_ref, &stop_ref)).await
                             {
                                 continue;
                             }
@@ -1649,6 +1734,16 @@ impl ConcurrentProcessor {
                                 // is skipped, as it always was. A row this
                                 // snapshot sees fails the statement retryably
                                 // (40001) rather than answering one row short.
+                                //
+                                // A large one waits for memory first, if this
+                                // snapshot sees it.
+                                if unlikely(pointer.is_large())
+                                    && visibility_ref.visible(pointer.deleted, pointer.xmin, pointer.xmax)
+                                    && let Err(e) = Box::pin(pointer.room_to_read(io_rows_ref, query_row_fetch, cancel_ref.as_ref(), false)).await
+                                {
+                                    unread(pointer, &e, &cancel_ref, &visibility_ref, &eval_error_ref, &stop_ref);
+                                    continue;
+                                }
                                 let mut fetched = Ok(());
                                 for attempt in 0..3 {
                                     fetched = pointer
@@ -1788,20 +1883,14 @@ impl ConcurrentProcessor {
                                         row_writer(&mut writer, fetch, shape_ref.as_deref()).try_write(pointer, io_rows_ref, &mut acc_bytes)
                                     });
                                 if let Some(matched_fetch) = matched_fetch.filter(|_| !direct) {
-                                    if let Err(e) = pointer
-                                        .fetch_row_reuse_async(
-                                            io_rows_ref,
-                                            matched_fetch,
-                                            &mut buffer.row,
-                                        )
-                                        .await
+                                    if unlikely(
+                                        pointer.is_large()
+                                            || pointer
+                                                .fetch_row_reuse_async(io_rows_ref, matched_fetch, &mut buffer.row)
+                                                .await
+                                                .is_err(),
+                                    ) && !Box::pin(fetch_or_fail(pointer, io_rows_ref, matched_fetch, &mut buffer.row, &cancel_ref, &visibility_ref, &eval_error_ref, &stop_ref)).await
                                     {
-                                        error!(
-                                            "Failed to fetch requested row for pointer {:?}: kind={:?} err={}",
-                                            pointer,
-                                            e.kind(),
-                                            e
-                                        );
                                         continue;
                                     }
                                 }
@@ -1905,7 +1994,8 @@ impl ConcurrentProcessor {
                                     .fetch_row_reuse_async(io_rows_ref, key_fetch, &mut buffer.row)
                                     .await
                                     .is_err(),
-                            ) {
+                            ) && !Box::pin(fetch_or_fail(pointer, io_rows_ref, key_fetch, &mut buffer.row, &cancel_ref, &visibility_ref, &eval_error_ref, &stop_ref)).await
+                            {
                                 continue;
                             }
                             Self::keep_for_top_n(
@@ -1998,13 +2088,7 @@ impl ConcurrentProcessor {
                     acc_rows.reserve(acc_pairs.len());
                     for (key_row, pointer) in acc_pairs.drain(..) {
                         let mut row = Row::default();
-                        // A row that will not read back is dropped, matching
-                        // what the scan above does with the same failure.
-                        if pointer
-                            .fetch_row_reuse_async(io_rows_ref, requested_row_fetch, &mut row)
-                            .await
-                            .is_ok()
-                        {
+                        if fetch_or_fail(&pointer, io_rows_ref, requested_row_fetch, &mut row, &cancel_ref, &visibility_ref, &eval_error_ref, &stop_ref).await {
                             if !Self::keys_match(&key_row, &row, &top.keys) {
                                 eval_error_ref.record(EvalError::RowMovedUnderScan);
                                 stop_ref.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -3616,6 +3700,7 @@ impl ConcurrentProcessor {
                         .fetch_row_reuse_async(io_rows_ref, query_row_fetch, &mut buffer.row)
                         .await
                         .is_err()
+                        && !Box::pin(fetch_or_fail(&pwo.pointer, io_rows_ref, query_row_fetch, &mut buffer.row, &None, &visibility_ref, &eval_error_ref, &stop_ref)).await
                     {
                         continue;
                     }

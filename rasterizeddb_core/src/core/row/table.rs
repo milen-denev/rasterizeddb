@@ -6812,8 +6812,9 @@ impl<S: StorageIO> Table<S> {
                 Some(holds) => holds,
                 None => {
                     if let Err(e) = pointer.fetch_row_reuse_async(io_rows, key_fetch, &mut key_row).await {
+                        // The scan reads it again, and answers for it.
                         error!("Failed to fetch query row for pointer {:?}: {}", pointer, e);
-                        continue;
+                        return Ok(None);
                     }
                     levels.iter().all(|(wo, _, bytes)| {
                         key_row.columns.iter().any(|c| c.schema_id == *wo && c.data.into_slice() == *bytes)
@@ -6824,9 +6825,15 @@ impl<S: StorageIO> Table<S> {
                 continue;
             }
             if branches::unlikely(!pointer.try_serialize_shaped(io_rows, requested, shape.as_deref(), &mut out)) {
+                if pointer.is_large() {
+                    let statement = crate::core::cancel::current();
+                    if Box::pin(pointer.room_to_read(io_rows, requested, statement.as_ref(), true)).await.is_err() {
+                        return Ok(None);
+                    }
+                }
                 if let Err(e) = pointer.fetch_row_reuse_async(io_rows, requested, &mut row).await {
                     error!("Failed to fetch requested row for pointer {:?}: kind={:?} err={}", pointer, e.kind(), e);
-                    continue;
+                    return Ok(None);
                 }
                 let mark = out.len();
                 row.extend_serialized(&mut out);

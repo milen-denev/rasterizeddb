@@ -2,11 +2,18 @@
 
 ## 1.2.9 (not released)
 
+### A wrong answer, now an error
+
+- **A row that could not be read was left out of the answer.** A query that matched a row and then failed to read its other columns (a disk error, a damaged row) wrote a line to the server's log and answered one row short, with no error; an `UPDATE` or `DELETE` passed such a row by. The statement fails now.
+
 ### Large values
 
 - **A statement through the gateway may carry 256 MiB of parameters.** Over 16 MiB the gateway closed the connection (`FATAL: pipelined batch without Sync exceeds max_batch_bytes`), so a mail server could not store a message of that size. `max_message_bytes` and `max_batch_bytes` are 256 MiB by default and may be 1000.
 - **A statement too large is an error, not the end of the connection.** It gets `54000`, nothing of it runs, and the session goes on.
-- **The gateway's memory for large statements is bounded**: `large_message_memory`, 1 GiB for the whole process by default. A statement that finds it full gets `53200`.
+- **The gateway's memory for large statements is bounded**: `large_message_memory`, 1 GiB for the whole process by default. A message that finds it full waits up to 30 seconds (`large_message_wait_secs`), then gets `53200`.
+- **Large statements no longer take the server down.** A statement of 1 MiB or more, and one that reads a row that large, waits until the server has the memory for it under `--memory-limit` (without one, under 80% of the machine's memory), for up to 30 seconds. One that finds none, or that could never have enough, fails with `53200` and has done nothing. A `bytea` of 50 MB sent as text took 2 GB and ended a server of that size. `RDB_LARGE_MESSAGE_ROOM=0` turns the waiting off.
+- **A large `bytea` sent as text, or with `$1::bytea`, costs what a binary one does**: 50 MB take about 200 MB in a plain `INSERT`, upsert or `UPDATE … WHERE key = $1`, where they took 2 GB.
+- **`--memory-limit` no longer counts the pages of mapped files**, which the system takes back by itself. Reads of large rows were ended for them while the server held half of its limit.
 - **Reading a value of 8 MiB or more through the gateway works.** The gateway refused the shard's answer and closed the connection it shares among sessions: the reader got `08007`, and so did whoever else had a statement running on that connection.
 - **Reading a large value costs its size, not the square of it.** A buffer was cleared to its end before every 256 KB that arrived in it.
 - **One value may be 128 MiB**, was 64. A server of 1.2.8 or older cannot read a row with a value over 64 MiB, so store none before you are sure that you will not go back. Between replicated nodes one transaction still holds 32 MiB of statement text, about 16 MiB of `bytea`.

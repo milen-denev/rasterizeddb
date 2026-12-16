@@ -322,7 +322,7 @@ fn metrics(catalog: &DatabaseCatalog, started: Instant) -> String {
     if let Some((limit, rss, ended)) = crate::core::memory_guard::stats() {
         family(&mut out, "rdb_memory_limit_bytes", "gauge", "--memory-limit: statements are ended past this resident size");
         let _ = writeln!(out, "rdb_memory_limit_bytes {limit}");
-        family(&mut out, "rdb_memory_resident_bytes", "gauge", "the server's resident memory at the guard's last look");
+        family(&mut out, "rdb_memory_resident_bytes", "gauge", "the server's resident memory at the guard's last look, without mapped files");
         let _ = writeln!(out, "rdb_memory_resident_bytes {rss}");
         family(&mut out, "rdb_memory_guard_cancels_total", "counter", "statements the memory guard ended");
         let _ = writeln!(out, "rdb_memory_guard_cancels_total {ended}");

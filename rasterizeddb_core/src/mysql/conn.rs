@@ -802,6 +802,7 @@ impl Session {
             watch: self.peer_watch.clone(),
             parameters,
             lenient_booleans: true,
+            room_given: false,
         };
         match PgBridge::open(self.shared.catalog.clone(), database, options).await {
             Ok(bridge) => {
@@ -2885,6 +2886,7 @@ impl Session {
             watch: None,
             parameters: HashMap::new(),
             lenient_booleans: true,
+            room_given: false,
         };
         let mut bridge = match PgBridge::open(self.shared.catalog.clone(), database, options).await
         {

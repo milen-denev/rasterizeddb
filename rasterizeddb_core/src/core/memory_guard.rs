@@ -9,7 +9,10 @@
 //! Which statement grows is estimated, not measured (an exact count would be
 //! an atomic on every allocation): statements charge what their scans,
 //! groups and results hold at coarse points (`cancel::StatementCancel::charge`).
-//! The guard reads the process's resident size every 100 ms and, above the
+//! The guard reads the process's resident size every 100 ms, without the pages
+//! of files mapped into it (the system takes those back by itself, and a few
+//! reads of large rows were ended for them while the server held half of its
+//! limit), and, above the
 //! limit, ends the client statement that charged the most, or the one that
 //! has run longest when none charged anything. Still above the
 //! limit a second later, it ends every running client statement. Internal
@@ -81,7 +84,7 @@ pub fn start(limit: u64) {
     if limit == 0 {
         return;
     }
-    if resident_bytes().is_none() {
+    if own_bytes().is_none() {
         log::warn!("--memory-limit: this server's resident memory cannot be read on this system, so the memory guard does not run");
         return;
     }
@@ -98,17 +101,17 @@ pub fn start(limit: u64) {
         let mut trim_after = Instant::now();
         loop {
             std::thread::sleep(SAMPLE);
-            let Some(mut rss) = resident_bytes() else { continue };
+            let Some(mut rss) = own_bytes() else { continue };
             if rss > limit / 2 && Instant::now() >= trim_after {
                 crate::release_freed_memory();
-                let after = resident_bytes().unwrap_or(rss);
+                let after = own_bytes().unwrap_or(rss);
                 let freed = rss.saturating_sub(after);
                 trim_after = Instant::now() + if freed >= TRIM_WORTH { TRIM_EVERY } else { TRIM_IDLE };
                 rss = after;
             }
             if rss > limit && DROP_CACHES.load(Ordering::Relaxed) {
                 let cached = crate::cache::query_cache::cached_bytes();
-                if let Some(after) = shed(rss, cached, crate::cache::query_cache::clear, resident_bytes) {
+                if let Some(after) = shed(rss, cached, crate::cache::query_cache::clear, own_bytes) {
                     log::warn!(
                         "resident memory {} is over the limit {} (--memory-limit): dropped the query cache ({}); now {}",
                         human(rss),
@@ -137,7 +140,7 @@ pub fn start(limit: u64) {
                     // What the ended statements freed, handed back before
                     // the size is judged again.
                     crate::release_freed_memory();
-                    match resident_bytes() {
+                    match own_bytes() {
                         Some(rss) if rss <= limit => {
                             RSS.store(rss, Ordering::Relaxed);
                             acted = None;
@@ -283,7 +286,29 @@ pub(crate) fn available_memory() -> Option<u64> {
     Some(cgroup.map_or(total, |c| c.min(total)))
 }
 
+/// The limit the guard was started with, 0 when it is off.
+pub(crate) fn limit() -> u64 {
+    LIMIT.load(Ordering::Relaxed)
+}
+
+/// What the process holds of its own: the resident size without the pages of
+/// files, which the system takes back by itself.
 #[cfg(target_os = "linux")]
+pub(crate) fn own_bytes() -> Option<u64> {
+    let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
+    let mut fields = statm.split_whitespace().skip(1).map(|f| f.parse::<u64>());
+    let (resident, shared) = (fields.next()?.ok()?, fields.next()?.ok()?);
+    // SAFETY: sysconf reads a constant.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    Some(resident.saturating_sub(shared) * if page > 0 { page as u64 } else { 4096 })
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn own_bytes() -> Option<u64> {
+    resident_bytes()
+}
+
+#[cfg(all(test, target_os = "linux"))]
 fn resident_bytes() -> Option<u64> {
     let statm = std::fs::read_to_string("/proc/self/statm").ok()?;
     let pages: u64 = statm.split_whitespace().nth(1)?.parse().ok()?;

@@ -61,6 +61,9 @@ pub struct Link {
     /// Raised at each Hello: a new connection, on which the shard holds
     /// none of the sessions opened on an earlier one.
     pub connection: Cell<u64>,
+    /// The shard on this connection knows [`Request::Reserve`], as far as is
+    /// known.
+    reserves: Cell<bool>,
 }
 
 impl Link {
@@ -154,6 +157,12 @@ impl Link {
         } else if self.compress_epoch.get() != core.shared.hooks.link_compression.epoch() {
             self.renegotiate(core).await?;
         }
+        // A large message stays here until the shard has the memory for it.
+        if let Some(ask) = Request::to_reserve(req).filter(|_| self.reserves.get())
+            && let Some(refused) = self.reserve(&ask.encode()).await?
+        {
+            return Ok(refused);
+        }
         let started = Instant::now();
         let packed = self.pack(core, req);
         let bytes = match self.client.send(packed.as_deref().unwrap_or(req)).await {
@@ -191,6 +200,29 @@ impl Link {
             core.observe_epoch(self.shard, e);
         }
         Ok(resp)
+    }
+
+    /// Asks the shard for a large message's memory; its refusal, which is the
+    /// message's answer. A shard that does not know the request, or has yet
+    /// to be greeted, is sent the message as it is.
+    async fn reserve(&self, ask: &[u8]) -> Result<Option<Response>, CallError> {
+        let bytes = self.client.send(ask).await.map_err(|e| {
+            self.hello.set(false);
+            if !self.client.is_connected() {
+                self.mark_down();
+            }
+            CallError::Lost(format!("shard {} at {}: {e}", self.shard, self.addr))
+        })?;
+        crate::meter::record_unmetered(ask.len(), ask.len(), bytes.len(), bytes.len());
+        match Response::decode(&unpack(&bytes).map_err(CallError::Bad)?).map_err(CallError::Bad)? {
+            Response::Refused(r) if r.sqlstate == rshard::PROTOCOL => {
+                self.reserves.set(false);
+                Ok(None)
+            }
+            Response::Refused(r) if r.sqlstate == rshard::HELLO_FIRST => Ok(None),
+            r @ Response::Refused(_) => Ok(Some(r)),
+            _ => Ok(None),
+        }
     }
 
     /// `req` compressed, when this link compresses and that makes it
@@ -294,6 +326,7 @@ impl Link {
 
     async fn hello(&self, core: &Core) -> Result<(), CallError> {
         self.connection.set(self.connection.get() + 1);
+        self.reserves.set(true);
         let map = core.map();
         let req = Request::Hello {
             cluster_id: map.cluster_id(),
@@ -618,6 +651,7 @@ impl Core {
             compress_epoch: Cell::new(0),
             schema_epoch: Cell::new(0),
             connection: Cell::new(0),
+            reserves: Cell::new(true),
         });
         self.links.borrow_mut().insert(shard, link.clone());
         Ok(link)

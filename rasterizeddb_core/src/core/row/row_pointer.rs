@@ -988,6 +988,10 @@ impl RowWriter {
         if unlikely(!self.usable) || unlikely(pointer.deleted) || unlikely(pointer.check_column_range().is_err()) {
             return None;
         }
+        // A large row may have to wait for memory, which only a fetch can.
+        if unlikely(pointer.is_large()) && self.strings > 0 {
+            return None;
+        }
         let mut holds = true;
         let start = out.len();
         let position = pointer.position;
@@ -2763,6 +2767,41 @@ impl RowPointer {
             columns,
             length: self.length,
         })
+    }
+
+    /// Whether a fetch of this row may take enough memory to wait for
+    /// ([`Self::room_to_read`]).
+    #[inline]
+    pub fn is_large(&self) -> bool {
+        self.length as usize >= crate::core::large_memory::LARGE
+    }
+
+    /// Waits until `statement` has the memory to fetch `row_fetch`'s strings
+    /// of this large row (`large_memory::room_to_read`). `kept`: the row goes
+    /// into the result, rather than being looked at and let go.
+    pub async fn room_to_read<S: StorageIO>(
+        &self,
+        io: &S,
+        row_fetch: &RowFetch,
+        statement: Option<&std::sync::Arc<crate::core::cancel::StatementCancel>>,
+        kept: bool,
+    ) -> std::io::Result<()> {
+        let Some(statement) = statement else { return Ok(()) };
+        let mut bytes = 0usize;
+        for column in row_fetch.columns_fetching_data.iter().filter(|c| c.column_type == DbType::STRING) {
+            let mut header = [0u8; STRING_HEADER_BYTES];
+            io.read_vectored(&mut [(self.position + column.column_offset as u64, &mut header[..])]).await?;
+            bytes += match string_cell(self.position, self.length as u64, &header)? {
+                StringCell::Bytes { len, .. } | StringCell::InTail { len, .. } => len,
+            };
+        }
+        if bytes >= crate::core::large_memory::LARGE {
+            crate::core::large_memory::room_to_read(statement, bytes as u64).await?;
+            if kept {
+                statement.note_large_result(bytes as u64);
+            }
+        }
+        Ok(())
     }
 
     pub async fn fetch_row_reuse_async<S: StorageIO>(

@@ -43,7 +43,8 @@ the file. A dash in a key means the same as an underscore.
 | `max_in_flight` | `4096` | Requests in flight per mux connection. |
 | `max_message_bytes` | 256 MiB | The largest client message, up to 1000 MiB. The statement of a larger one fails with `54000`; the connection lives. Before the login a message may be 64 KiB, and a larger one ends the connection. |
 | `max_batch_bytes` | 256 MiB | Pipelined extended messages without a Sync, up to 1000 MiB. A larger batch fails with `54000` and nothing of it runs; the connection lives. Only when a Flush already sent its first part to a shard is the connection closed, so that the shard rolls that part back. |
-| `large_message_memory` | 1 GiB | What the whole gateway holds of client messages and batches over 1 MiB. A statement that does not fit in what is left fails with `53200`. A message is counted twice while it is read and then batched, so allow twice the largest value you expect, times the sessions that send one at once. |
+| `large_message_memory` | 1 GiB | What the whole gateway holds of client messages and batches over 1 MiB. A message that does not fit in what is left waits for `large_message_wait_secs`, then fails with `53200`. A message is counted twice while it is read and then batched, so allow twice the largest value you expect, times the sessions that send one at once. |
+| `large_message_wait_secs` | 30 | How long a large message waits for `large_message_memory` before it fails. Its client is not read from meanwhile. 0 refuses at once. |
 | `shard_compression` | `off` | `zstd` or `zstd:LEVEL` (-7 to 22): after Hello each link to a shard asks it to compress (rshard `Compression`, 0x14), and from then on frames of at least `shard_compression_min_bytes` go compressed both ways, each only when that makes it smaller. A shard too old to know the request leaves that link uncompressed (logged). Worth it on links between machines: fan-out rows, partials and RETURNING rows compress well; on one host it costs CPU for nothing. `SHOW GATEWAY` reports it, with `shard_frames_compressed_in`/`_out` and `shard_compression_saved_bytes`. Built with the default `shard_compression` feature. The enterprise gateway's API sets a shard's own level over this one (`PUT /v1/shards/{id}/compression`, 1 to 19 or off): each link asks its shard again at its next call, on the live connection. |
 | `shard_compression_min_bytes` | 1024 | Frames shorter than this are sent as they are. |
 | `gather_max_bytes` | 256 MiB | A fan-out's gathered result. Past it the statement fails with `54000`; it is never truncated. |
@@ -405,7 +406,7 @@ application name `rdb-sql-api`.
 | `08007` | The connection to a shard was lost after the statement was sent, so its outcome is unknown. It is not retried. Inside a transaction the client connection is closed too. |
 | `57P03` | A range kept being refused while it moved, past `retries`. |
 | `54000` | A fan-out result passed `gather_max_bytes`, or a message or batch passed `max_message_bytes` or `max_batch_bytes`. |
-| `53200` | Other sessions' large messages fill `large_message_memory`. Try again. |
+| `53200` | Other sessions' large messages filled `large_message_memory` for `large_message_wait_secs`, or the shard had no memory for the statement. Nothing was done. Try again. |
 | `53300` | `max_sessions` reached. |
 | `57P01` | The gateway is shutting down. |
 
