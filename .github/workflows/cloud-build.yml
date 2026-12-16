@@ -64,7 +64,7 @@ jobs:
   build:
     name: ${{ matrix.part }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 120
+    timeout-minutes: 75
     strategy:
       fail-fast: false  # each half records its own profile, even if the other fails
       matrix:
@@ -77,6 +77,18 @@ jobs:
         with:
           target: ${{ env.TARGET }}
           cache-key: -cloud-${{ matrix.part }}
+
+      # The server's last link holds the whole program. A runner that ran out of
+      # memory in it does not fail: it goes silent, and GitHub takes an hour to
+      # give the job up.
+      - name: Swap space
+        run: |
+          free -m; df -h / /mnt 2>/dev/null || true
+          sudo fallocate -l 12G /cloud-build.swap
+          sudo chmod 600 /cloud-build.swap
+          sudo mkswap /cloud-build.swap >/dev/null
+          sudo swapon /cloud-build.swap
+          free -m
 
       # RUSTFLAGS must stay unset: the per-target flags are in
       # .cargo/config.toml, and pgo-build.sh adds its own to them.
@@ -157,7 +169,11 @@ jobs:
           PGO_PACKAGE: ${{ matrix.package }}
           PGO_BIN: ${{ matrix.bin }}
           PGO_FEATURES: ${{ matrix.features }}
-        run: bash .github/scripts/pgo-build.sh "$TARGET"
+        run: |
+          # What the build leaves of the memory, for a run that goes silent.
+          (while sleep 60; do free -m | awk '/Mem|Swap/ {printf "%s used %s MB  ", $1, $3} END {print ""}'; done) &
+          trap "kill $!" EXIT
+          bash .github/scripts/pgo-build.sh "$TARGET"
       - name: Keep the recorded profile
         if: env.PGO == 'true' && env.PGO_PROFILE == ''
         uses: actions/upload-artifact@v4

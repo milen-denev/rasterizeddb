@@ -148,8 +148,19 @@ impl Drop for Cleanup {
     }
 }
 
+/// A port nothing listens on, never the same one twice: the tests here run
+/// side by side, and one handed the other's port can take that server for its
+/// own until it goes.
 fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port()
+    static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+    loop {
+        let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+        let mut given = GIVEN.lock().unwrap_or_else(|e| e.into_inner());
+        if !given.contains(&port) {
+            given.push(port);
+            return port;
+        }
+    }
 }
 
 /// A server on a fresh directory under /var/tmp (/tmp is a tmpfs here),
