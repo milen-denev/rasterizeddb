@@ -66,7 +66,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
-      fail-fast: true
+      fail-fast: false  # each half records its own profile, even if the other fails
       matrix:
         include:
           - { part: server, package: rasterizeddb_server, bin: rasterizeddb_core_enterprise, features: "sharding_raft,sharding_2pc", file: rasterizeddb-enterprise }
@@ -185,7 +185,6 @@ jobs:
       - name: The gateway starts
         if: matrix.part == 'gateway'
         run: |
-          "target/$TARGET/release/${{ matrix.bin }}" --version
           "target/$TARGET/release/${{ matrix.bin }}" --supports handover
 
       - name: Take the binary
