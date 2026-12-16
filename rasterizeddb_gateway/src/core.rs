@@ -720,7 +720,13 @@ pub fn build_client(shared: &Shared, addr: &str) -> Result<MuxClient, String> {
 /// `LocalSet` (`TcpClientBuilder::local_driver`).
 fn build_client_with(shared: &Shared, addr: &str, local: bool) -> Result<MuxClient, String> {
     let cfg = &shared.cfg;
-    let mut b = TcpClientBuilder::new(addr).max_in_flight(cfg.max_in_flight).local_driver(local);
+    // A reply may be as large as a request: a row with one large value is one
+    // frame, and one refused as too large would end the connection every
+    // session of this core has to the shard.
+    let mut b = TcpClientBuilder::new(addr)
+        .max_in_flight(cfg.max_in_flight)
+        .max_message_size(rshard::MAX_FIELD + 64)
+        .local_driver(local);
     b = match cfg.shard_timeout {
         Some(t) => b.timeout(t),
         // A statement may run as long as the client lets it: the

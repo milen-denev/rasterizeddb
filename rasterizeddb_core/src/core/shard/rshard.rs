@@ -1595,6 +1595,7 @@ async fn peer_client(id: u32) -> Result<StdArc<PeerLink>, String> {
     let e = |x: rastcp::error::RastcpError| x.to_string();
     let client = rastcp::client::TcpClientBuilder::new(&info.addr)
         .no_timeout()
+        .max_message_size(rshard::MAX_FIELD + 64)
         .trust(rastcp::tls::Trust::RootCa(rastcp::tls::load_certificates(ca).map_err(e)?))
         .identity(rastcp::tls::ClientIdentity::load(&peers.cert, &peers.key).map_err(e)?)
         .build_multiplexed()

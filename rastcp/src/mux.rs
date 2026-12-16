@@ -500,6 +500,9 @@ impl Drop for Ended<'_> {
     }
 }
 
+/// The largest buffer of written requests a connection keeps for the next.
+const KEEP_OUT: usize = 1 << 20;
+
 /// What the connection's task keeps between polls.
 struct Link {
     /// The connection this task owns; see [`State::epoch`].
@@ -567,6 +570,14 @@ impl Link {
                     Poll::Ready(Err(err)) => return Poll::Ready(Err(err.into())),
                     Poll::Pending => break,
                 }
+            }
+
+            // A large request's buffer goes back once it is written. Kept, as
+            // a small one's is, each connection would hold two of the largest
+            // it ever sent.
+            if self.written == self.out.len() && self.out.capacity() > KEEP_OUT {
+                self.out = Vec::new();
+                self.written = 0;
             }
 
             if self.written == self.out.len() && self.unflushed {

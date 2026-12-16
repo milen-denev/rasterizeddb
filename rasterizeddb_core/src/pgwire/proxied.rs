@@ -668,10 +668,14 @@ impl PgBridge {
                         body: &self.rbuf[start + 5..start + total],
                     });
                 }
-                self.rbuf.reserve(total - avail);
+                self.rbuf.reserve_exact(total - avail);
             }
             let old = self.rbuf.len();
-            let want = (self.rbuf.capacity() - old).max(8 * 1024);
+            // What one read can bring, not the whole room: the room is
+            // zeroed before the read, and a large frame arrives in many
+            // reads, so zeroing all of it each time costs the square of the
+            // frame's size.
+            let want = (self.rbuf.capacity() - old).clamp(8 * 1024, BRIDGE_PIPE);
             self.rbuf.resize(old + want, 0);
             let n = self.io.read(&mut self.rbuf[old..]).await;
             match n {

@@ -59,7 +59,7 @@ pub async fn handle(core: Rc<Core>, stream: TcpStream, shutdown: tokio::sync::wa
 async fn startup(core: Rc<Core>, mut stream: TcpStream, shutdown: tokio::sync::watch::Receiver<bool>) -> io::Result<()> {
     let peer_addr = stream.peer_addr().ok();
     let peer = peer_addr.map(|a| a.to_string()).unwrap_or_default();
-    let mut reader = MsgReader::new(8 << 10, core.shared.cfg.max_message_bytes);
+    let mut reader = MsgReader::new(8 << 10, pg::MAX_LOGIN_MESSAGE);
     loop {
         let (code, rest) = reader.startup(&mut stream).await?;
         match code {
@@ -114,7 +114,7 @@ async fn after_tls<S: AsyncRead + AsyncWrite + Unpin>(
     peer: String,
     peer_addr: Option<std::net::SocketAddr>,
 ) -> io::Result<()> {
-    let mut reader = MsgReader::new(8 << 10, core.shared.cfg.max_message_bytes);
+    let mut reader = MsgReader::new(8 << 10, pg::MAX_LOGIN_MESSAGE);
     loop {
         let (code, rest) = reader.startup(s).await?;
         match code {

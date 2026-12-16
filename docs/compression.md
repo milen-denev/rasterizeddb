@@ -23,8 +23,8 @@ Decided by the user, 2026-11-23:
   TEXT, BYTEA, JSONB, arrays, ranges, BIT/VARBIT, PATH/POLYGON, BPCHAR…) has a
   12-byte header cell: `u64 offset from row start | u32 length`
   (`STRING_HEADER_BYTES`, `row_pointer.rs:805`). Readers refuse a length over
-  64 MiB (`string_extent`, `row_pointer.rs:815`), so **bits 26–31 of that
-  u32 are never set in a readable row**.
+  128 MiB (`string_extent`, `row_pointer.rs`; 64 MiB up to 1.2.8), so **bits
+  28–31 of that u32 are never set in a readable row**.
 - NULL is a hidden BOOL companion cell `__null_x`, not a bitmap.
 - The hot read paths read **cells, not rows**, at `position + column_offset`:
   - the batch prefilter (`processor/prefilter.rs:487-550`, fixed-width only;
@@ -496,7 +496,8 @@ compile together. So `TableSchema::create_sql()` alone leaves compression out;
   go through `string_cell`, and nothing else reads string headers.
 - `build_row_data` is the one encoder: the inline copy in the write path was
   folded into it.
-- The writer refuses a value over 64 MiB, which no reader would return. This
+- The writer refuses a value over 128 MiB (64 MiB up to 1.2.8), which no
+  reader would return. This
   was a pre-existing bug.
 
 ### Dropped or not built

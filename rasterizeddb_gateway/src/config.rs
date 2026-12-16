@@ -75,6 +75,9 @@ pub struct Config {
     pub max_in_flight: usize,
     pub max_message_bytes: usize,
     pub max_batch_bytes: usize,
+    /// The most the whole gateway holds of client messages and batches over
+    /// 1 MiB, between their first byte and their shard's answer.
+    pub large_message_memory: usize,
     pub gather_max_bytes: usize,
     /// The most a join's global tables may hold to be copied to every shard
     /// (`RouteTemplate::Broadcast`) rather than its sharded table gathered
@@ -210,8 +213,9 @@ impl Default for Config {
             relay: Relay::Off,
             max_sessions: 100_000,
             max_in_flight: 4096,
-            max_message_bytes: 64 << 20,
-            max_batch_bytes: 16 << 20,
+            max_message_bytes: 256 << 20,
+            max_batch_bytes: 256 << 20,
+            large_message_memory: 1 << 30,
             gather_max_bytes: 256 << 20,
             broadcast_max_bytes: 16 << 20,
             template_cache_per_core: 4096,
@@ -396,6 +400,7 @@ impl Config {
             "max_in_flight" => self.max_in_flight = num(v)?.max(1) as usize,
             "max_message_bytes" => self.max_message_bytes = num(v)? as usize,
             "max_batch_bytes" => self.max_batch_bytes = num(v)? as usize,
+            "large_message_memory" => self.large_message_memory = num(v)? as usize,
             "gather_max_bytes" => self.gather_max_bytes = num(v)? as usize,
             "broadcast_max_bytes" => self.broadcast_max_bytes = num(v)? as usize,
             "template_cache_per_core" => self.template_cache_per_core = num(v)?.max(16) as usize,
@@ -528,6 +533,12 @@ impl Config {
         }
         if self.max_message_bytes < 1024 || self.max_batch_bytes < self.max_message_bytes.min(1 << 20) {
             return Err("max_message_bytes must be at least 1024 and max_batch_bytes at least 1 MiB".into());
+        }
+        // What a frame to a shard may carry (`rshard::MAX_FIELD`), with room
+        // for what the gateway puts in front of a batch.
+        const FRAME: usize = 1000 << 20;
+        if self.max_message_bytes > FRAME || self.max_batch_bytes > FRAME {
+            return Err("max_message_bytes and max_batch_bytes may be at most 1000 MiB".into());
         }
         Ok(())
     }

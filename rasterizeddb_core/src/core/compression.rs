@@ -69,14 +69,16 @@ pub const COMPRESSED: u32 = 1 << 31;
 /// Bit 30 of a string header's length: the value is in the row's tail frame.
 pub const IN_TAIL: u32 = 1 << 30;
 
-/// The length under the flags. Only the two flags are masked: a stray bit
-/// from 27 to 29 is still a length past [`MAX_VALUE_BYTES`], which a reader
-/// refuses as the misread header it is.
+/// The length under the flags. Only the two flags are masked: a stray bit 28
+/// or 29 is still a length past [`MAX_VALUE_BYTES`], which a reader refuses as
+/// the misread header it is (and so is a stray bit 27, unless nothing else is
+/// set).
 pub const LENGTH_MASK: u32 = !(COMPRESSED | IN_TAIL);
 
 /// The largest value a reader returns, compressed or not: what
-/// `row_pointer::string_extent` has always refused above.
-pub const MAX_VALUE_BYTES: usize = 64 * 1024 * 1024;
+/// `row_pointer::string_extent` refuses above. 64 MiB up to 1.2.8, whose
+/// readers refuse a row with a longer value.
+pub const MAX_VALUE_BYTES: usize = 128 * 1024 * 1024;
 
 /// zstd, no dictionary: `codec u8 | raw length u32`.
 pub const CODEC_ZSTD: u8 = 1;
