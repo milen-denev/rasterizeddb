@@ -20,6 +20,7 @@
 ### Large values
 
 - **A statement through the gateway may carry 256 MiB of parameters.** Over 16 MiB the gateway closed the connection (`FATAL: pipelined batch without Sync exceeds max_batch_bytes`), so a mail server could not store a message of that size. `max_message_bytes` and `max_batch_bytes` are 256 MiB by default and may be 1000.
+- **A statement waits 30 seconds for its turn at the gateway, not 5.** With a limit on a database's statements in flight (`database_max_in_flight`), small statements were refused with `53400` while a few large values were written to a slow disk, which every commit beside them waits for. `database_in_flight_wait_ms` sets it.
 - **A statement too large is an error, not the end of the connection.** It gets `54000`, nothing of it runs, and the session goes on.
 - **The gateway's memory for large statements is bounded**: `large_message_memory`, 1 GiB for the whole process by default. A message that finds it full waits up to 30 seconds (`large_message_wait_secs`), then gets `53200`.
 - **Large statements no longer take the server down.** A statement of 1 MiB or more, and one that reads a row that large, waits until the server has the memory for it under `--memory-limit` (without one, under 80% of the machine's memory), for up to 30 seconds. One that finds none, or that could never have enough, fails with `53200` and has done nothing. A `bytea` of 50 MB sent as text took 2 GB and ended a server of that size. `RDB_LARGE_MESSAGE_ROOM=0` turns the waiting off.
