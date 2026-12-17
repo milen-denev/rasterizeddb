@@ -63,12 +63,12 @@ fn try_par<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> Result<R, String> +
 pub struct Ctx {
     pub handle: tokio::runtime::Handle,
     /// [`Plan::Shared`] results already computed in this statement.
-    pub shared: Mutex<HashMap<usize, Vec<Batch>>>,
+    pub shared: Mutex<Map<usize, Vec<Batch>>>,
 }
 
 impl Ctx {
     pub fn new(handle: tokio::runtime::Handle) -> Ctx {
-        Ctx { handle, shared: Mutex::new(HashMap::new()) }
+        Ctx { handle, shared: Mutex::new(new_map()) }
     }
 }
 
