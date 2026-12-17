@@ -59,7 +59,7 @@ fn pick(plan: Plan, have: &[usize], need: &[usize]) -> Plan {
 }
 
 /// `plan` giving its output columns `need` (ascending), in that order.
-fn prune(plan: Plan, need: &[usize]) -> Plan {
+pub fn prune(plan: Plan, need: &[usize]) -> Plan {
     match plan {
         Plan::Scan { table, cols, filter } => {
             let have = reads(&filter, need);
@@ -174,6 +174,7 @@ fn prune(plan: Plan, need: &[usize]) -> Plan {
             pick(p, &all, need)
         }
         Plan::One => Plan::One,
+        Plan::Empty(shape) => Plan::Empty(need.iter().map(|i| shape[*i].clone()).collect()),
     }
 }
 

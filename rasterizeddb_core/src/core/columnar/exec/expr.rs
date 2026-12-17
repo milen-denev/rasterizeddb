@@ -219,9 +219,25 @@ impl BE {
 
     /// The expression with every column index mapped through `f`.
     pub fn remap(&self, f: &dyn Fn(usize) -> usize) -> BE {
-        let r = |e: &BE| Box::new(e.remap(f));
+        match self.k {
+            K::Col(i) => BE::col(f(i), self.ty, self.db.clone()),
+            _ => self.map(&mut |e| e.remap(f)),
+        }
+    }
+
+    /// The expression with `f`'s answer in the place of each column.
+    pub fn with(&self, f: &dyn Fn(usize) -> BE) -> BE {
+        match self.k {
+            K::Col(i) => f(i),
+            _ => self.map(&mut |e| e.with(f)),
+        }
+    }
+
+    /// The expression with each one directly under it mapped through `f`.
+    pub fn map(&self, f: &mut dyn FnMut(&BE) -> BE) -> BE {
+        let mut r = |e: &BE| Box::new(f(e));
         let k = match &self.k {
-            K::Col(i) => K::Col(f(*i)),
+            K::Col(i) => K::Col(*i),
             K::Lit(s) => K::Lit(s.clone()),
             K::Arith(o, a, b) => K::Arith(*o, r(a), r(b)),
             K::Cmp(o, a, b) => K::Cmp(*o, r(a), r(b)),
@@ -235,10 +251,13 @@ impl BE {
             K::Cast(e) => K::Cast(r(e)),
             K::Extract(x, e) => K::Extract(*x, r(e)),
             K::Neg(e) => K::Neg(r(e)),
-            K::And(v) => K::And(v.iter().map(|e| e.remap(f)).collect()),
-            K::Or(v) => K::Or(v.iter().map(|e| e.remap(f)).collect()),
-            K::Func(x, v) => K::Func(*x, v.iter().map(|e| e.remap(f)).collect()),
-            K::Case(w, o) => K::Case(w.iter().map(|(a, b)| (a.remap(f), b.remap(f))).collect(), o.as_ref().map(|o| r(o))),
+            K::And(v) => K::And(v.iter().map(f).collect()),
+            K::Or(v) => K::Or(v.iter().map(f).collect()),
+            K::Func(x, v) => K::Func(*x, v.iter().map(f).collect()),
+            K::Case(w, o) => {
+                let w = w.iter().map(|(a, b)| (f(a), f(b))).collect();
+                K::Case(w, o.as_ref().map(|o| Box::new(f(o))))
+            }
             K::Substr(a, b, c) => K::Substr(r(a), r(b), c.as_ref().map(|c| r(c))),
         };
         BE { k, ty: self.ty, db: self.db.clone() }

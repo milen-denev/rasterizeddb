@@ -65,7 +65,7 @@ fn try_par<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> Result<R, String> +
 pub struct Ctx {
     pub handle: tokio::runtime::Handle,
     /// [`Plan::Shared`] results already computed in this statement.
-    pub shared: Mutex<Map<Arc<str>, Vec<Batch>>>,
+    pub shared: Mutex<Map<Arc<str>, Arc<Vec<Batch>>>>,
 }
 
 impl Ctx {
@@ -108,6 +108,7 @@ pub fn run(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
         Plan::Limit { .. } => "Limit".into(),
         Plan::Distinct { .. } => "Distinct".into(),
         Plan::One => "One".into(),
+        Plan::Empty(_) => "Empty".into(),
         Plan::Shared { .. } => "Shared".into(),
         Plan::Union { .. } => "Union".into(),
         Plan::Window { funcs, .. } => format!("Window ({} functions)", funcs.len()),
@@ -124,24 +125,32 @@ pub fn run(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
 fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
     match plan {
         Plan::One => Ok(vec![Batch::new(Vec::new(), 1)]),
-        Plan::Shared { key, plan } => {
-            if let Some(b) = ctx.shared.lock().unwrap().get(key) {
-                return Ok(b.clone());
-            }
-            let out = run(plan, ctx)?;
-            ctx.shared.lock().unwrap().insert(key.clone(), out.clone());
-            Ok(out)
-        }
+        Plan::Empty(_) => Ok(Vec::new()),
+        Plan::Shared { key, plan } => Ok(shared(key, plan, ctx)?.to_vec()),
         // A scan, and a join probed by one, piece by piece: what the join
         // does not keep is never gathered, and its keys are asked for by
         // the scan itself.
         Plan::Scan { .. } => collect(&stream(plan, ctx, Vec::new())?, &plan.shape()),
         Plan::Join { .. } if !RAW.load(Ordering::Relaxed) && streams(plan) => collect(&stream(plan, ctx, Vec::new())?, &plan.shape()),
         Plan::Filter { input, pred } => {
+            // Of a shared result only what is kept is copied.
+            if let Plan::Shared { key, plan } = &**input {
+                return try_par(shared(key, plan, ctx)?.iter().collect(), |b| filter_batch(b, pred));
+            }
             let batches = run(input, ctx)?;
             try_par(batches, |b| filter_batch(&b, pred))
         }
         Plan::Project { input, exprs } => {
+            if let Plan::Shared { key, plan } = &**input {
+                let made = |b: &Batch| {
+                    let cols = exprs.iter().map(|e| {
+                        let c = eval_col(e, b)?;
+                        Ok(Col { db: e.db.clone(), ..c.into_owned() })
+                    });
+                    Ok(Batch::new(cols.collect::<Result<_, String>>()?, b.rows))
+                };
+                return try_par(shared(key, plan, ctx)?.iter().collect(), made);
+            }
             let batches = run(input, ctx)?;
             try_par(batches, |b| project(b, exprs))
         }
@@ -253,6 +262,16 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
             join(lb, rb, &lshape, &rshape, kind, lkeys, rkeys, residual)
         }
     }
+}
+
+/// The rows of a [`Plan::Shared`], made when first asked for.
+fn shared(key: &Arc<str>, plan: &Plan, ctx: &Ctx) -> Result<Arc<Vec<Batch>>, String> {
+    if let Some(b) = ctx.shared.lock().unwrap().get(key) {
+        return Ok(b.clone());
+    }
+    let out = Arc::new(run(plan, ctx)?);
+    ctx.shared.lock().unwrap().insert(key.clone(), out.clone());
+    Ok(out)
 }
 
 /// [`Plan::Exists`]: the right side read once, every test marking the left
@@ -580,7 +599,7 @@ fn project(b: Batch, exprs: &[BE]) -> Result<Batch, String> {
 type KeptSegment = crate::core::columnar::store::KeptSegment<crate::core::storage_providers::backend::DbStorageProvider>;
 
 /// `RDB_COLUMNAR_FUSE=0`: every operator takes its input whole.
-static RAW: std::sync::LazyLock<AtomicBool> = std::sync::LazyLock::new(|| {
+pub(super) static RAW: std::sync::LazyLock<AtomicBool> = std::sync::LazyLock::new(|| {
     AtomicBool::new(std::env::var("RDB_COLUMNAR_FUSE").is_ok_and(|v| v == "0"))
 });
 
@@ -845,7 +864,7 @@ fn probes_left(left: &Plan, right: &Plan, kind: JoinKind) -> bool {
 
 /// The rows a plan that [`streams`] scans: the most it can make, but for
 /// joins with more than one match.
-fn stream_rows(plan: &Plan) -> usize {
+pub(super) fn stream_rows(plan: &Plan) -> usize {
     match plan {
         Plan::Scan { table, .. } => table.rows as usize,
         Plan::Filter { input, .. } | Plan::Project { input, .. } => stream_rows(input),

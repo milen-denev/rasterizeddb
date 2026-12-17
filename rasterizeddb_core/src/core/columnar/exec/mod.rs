@@ -17,6 +17,7 @@ pub mod plan;
 mod pool;
 pub use pool::quiet;
 mod prune;
+mod rewrite;
 pub mod run;
 mod sort;
 pub mod value;
@@ -202,7 +203,7 @@ async fn answer(database: &Arc<Database>, sql: &str, tx: TxId, given: Option<Sca
             Ok(p) => p,
             Err(e) => return decline(&sql_owned, &e),
         };
-        planned.plan = prune::prune_all(plan::optimize(planned.plan));
+        planned.plan = finished(planned.plan, &ctx, false);
         let shape = planned.plan.shape();
         let scales = match given {
             Some(Scales::Given(s)) => s,
@@ -379,6 +380,17 @@ fn expr_tables(e: &Expr, out: &mut HashSet<String>, ctes: &mut HashSet<String>) 
 
 // ------------------------------------------------------------ prepare
 
+/// A statement's plan as it is run; `keep` for a scalar subquery's, run
+/// before it ([`rewrite::rewrite`]).
+fn finished(plan: plan::Plan, ctx: &run::Ctx, keep: bool) -> plan::Plan {
+    let plan = plan::optimize(plan);
+    if run::RAW.load(Ordering::Relaxed) {
+        return prune::prune_all(plan);
+    }
+    let have: HashSet<std::sync::Arc<str>> = ctx.shared.lock().unwrap().keys().cloned().collect();
+    prune::prune_all(rewrite::rewrite(plan, &|k| have.contains(k), keep))
+}
+
 /// Runs every uncorrelated scalar subquery, innermost first, and puts its
 /// value in its place. A correlated one does not plan on its own and is left
 /// for the planner to decorrelate.
@@ -441,7 +453,7 @@ fn prepare_expr(e: &mut Expr, ctes: &[Cte], planner: &Planner, ctx: &run::Ctx) -
                 if shape.len() != 1 {
                     return Err("42601: subquery must return only one column".into());
                 }
-                let plan = prune::prune_all(plan::optimize(planned.plan));
+                let plan = finished(planned.plan, ctx, true);
                 let batches = run::run(&plan, ctx)?;
                 let all = Batch::concat(batches, &shape);
                 if all.rows > 1 {

@@ -217,6 +217,8 @@ pub enum Plan {
     Window { input: Box<Plan>, parts: Vec<BE>, order: Vec<SortKey>, funcs: Vec<WinSpec> },
     /// One row with no columns: a SELECT with no FROM.
     One,
+    /// No rows, of these columns.
+    Empty(Vec<(Ty, DbType)>),
     Union { inputs: Vec<Plan>, all: bool },
     /// A WITH query's rows, computed once per statement however often it
     /// is read (`key` names it in the run's [`super::run::Ctx`]).
@@ -251,8 +253,47 @@ impl Plan {
                 s
             }
             Plan::One => Vec::new(),
+            Plan::Empty(shape) => shape.clone(),
             Plan::Union { inputs, .. } => inputs[0].shape(),
             Plan::Shared { plan, .. } => plan.shape(),
+        }
+    }
+
+    /// The plans directly under this one (a WITH query's is its own).
+    pub fn inputs(&self) -> Vec<&Plan> {
+        match self {
+            Plan::Scan { .. } | Plan::One | Plan::Empty(_) | Plan::Shared { .. } => Vec::new(),
+            Plan::Filter { input, .. }
+            | Plan::Project { input, .. }
+            | Plan::Agg { input, .. }
+            | Plan::Sort { input, .. }
+            | Plan::Limit { input, .. }
+            | Plan::Distinct { input }
+            | Plan::Window { input, .. } => vec![input],
+            Plan::Join { left, right, .. } | Plan::Exists { left, right, .. } => vec![left, right],
+            Plan::Union { inputs, .. } => inputs.iter().collect(),
+        }
+    }
+
+    /// The plan with each one directly under it mapped through `f`.
+    pub fn map(self, f: &mut dyn FnMut(Plan) -> Plan) -> Plan {
+        let mut r = |p: Box<Plan>| Box::new(f(*p));
+        match self {
+            p @ (Plan::Scan { .. } | Plan::One | Plan::Empty(_) | Plan::Shared { .. }) => p,
+            Plan::Filter { input, pred } => Plan::Filter { input: r(input), pred },
+            Plan::Project { input, exprs } => Plan::Project { input: r(input), exprs },
+            Plan::Agg { input, keys, aggs } => Plan::Agg { input: r(input), keys, aggs },
+            Plan::Sort { input, keys } => Plan::Sort { input: r(input), keys },
+            Plan::Limit { input, limit, offset } => Plan::Limit { input: r(input), limit, offset },
+            Plan::Distinct { input } => Plan::Distinct { input: r(input) },
+            Plan::Window { input, parts, order, funcs } => Plan::Window { input: r(input), parts, order, funcs },
+            Plan::Join { left, right, kind, lkeys, rkeys, residual } => {
+                Plan::Join { left: r(left), right: r(right), kind, lkeys, rkeys, residual }
+            }
+            Plan::Exists { left, right, lkeys, rkeys, tests } => {
+                Plan::Exists { left: r(left), right: r(right), lkeys, rkeys, tests }
+            }
+            Plan::Union { inputs, all } => Plan::Union { inputs: inputs.into_iter().map(f).collect(), all },
         }
     }
 }
@@ -468,7 +509,7 @@ pub fn optimize(plan: Plan) -> Plan {
         Plan::Distinct { input } => Plan::Distinct { input: rec(input) },
         Plan::Window { input, parts, order, funcs } => Plan::Window { input: rec(input), parts, order, funcs },
         Plan::Union { inputs, all } => Plan::Union { inputs: inputs.into_iter().map(optimize).collect(), all },
-        p @ (Plan::Scan { .. } | Plan::One | Plan::Shared { .. }) => p,
+        p @ (Plan::Scan { .. } | Plan::One | Plan::Empty(_) | Plan::Shared { .. }) => p,
     }
 }
 
@@ -2246,7 +2287,7 @@ fn sides(c: &Expr, l: &Scope, r: &Scope) -> Result<(bool, bool), String> {
     Ok((on_l, on_r))
 }
 
-fn add_filter(plan: Plan, pred: BE) -> Plan {
+pub fn add_filter(plan: Plan, pred: BE) -> Plan {
     match plan {
         Plan::Scan { table, cols, filter } => {
             let filter = match filter {
