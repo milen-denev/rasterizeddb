@@ -9,6 +9,9 @@
 
 use crate::core::columnar::types::{self, Class};
 use crate::core::db_type::DbType;
+use crate::simds::cpu::kernels;
+use rasterizeddb_asm::bytes::Strings;
+use rasterizeddb_asm::vec64;
 use std::borrow::Cow;
 use std::sync::Arc;
 
@@ -98,6 +101,15 @@ impl StrVec {
         self.dict.as_ref().map(|(d, c)| (d, &c[..]))
     }
 
+    /// The strings' bytes and where each ends, of a plain vector whose
+    /// first string starts at 0.
+    pub fn cells(&self) -> Option<Strings<'_>> {
+        if self.dict.is_some() || self.offsets.first() != Some(&0) {
+            return None;
+        }
+        Strings::new(&self.bytes, &self.offsets[1..])
+    }
+
     /// `f` of every row, asked once per distinct value where that is less.
     pub fn map_bool(&self, f: impl Fn(&[u8]) -> bool) -> Vec<bool> {
         match &self.dict {
@@ -120,7 +132,9 @@ impl StrVec {
 
     fn gather(&self, idx: &[u32]) -> StrVec {
         if let Some((d, codes)) = &self.dict {
-            return StrVec::coded(d.clone(), idx.iter().map(|&i| codes[i as usize]).collect());
+            let mut out = vec![0u32; idx.len()];
+            vec64::take_u32(kernels(), codes, idx, &mut out);
+            return StrVec::coded(d.clone(), out);
         }
         let mut out = StrVec::with_capacity(idx.len());
         for &i in idx {
@@ -219,6 +233,13 @@ impl Data {
     }
 }
 
+/// `v[idx[i]]` for every `i`.
+fn taken(v: &[i64], idx: &[u32]) -> Vec<i64> {
+    let mut out = vec![0i64; idx.len()];
+    vec64::take_i64(kernels(), v, idx, &mut out);
+    out
+}
+
 /// What a decimal at `scale` places (at most [`DEC_SCALE`]) is multiplied
 /// by to reach the engine's scale.
 #[inline]
@@ -311,9 +332,9 @@ impl Col {
     pub fn gather(&self, idx: &[u32]) -> Col {
         let data = match &self.data {
             Data::Bool(v) => Data::Bool(idx.iter().map(|&i| v[i as usize]).collect()),
-            Data::I64(v) => Data::I64(idx.iter().map(|&i| v[i as usize]).collect()),
+            Data::I64(v) => Data::I64(taken(v, idx)),
             Data::I128(v) => Data::I128(idx.iter().map(|&i| v[i as usize]).collect()),
-            Data::D64(v, s) => Data::D64(idx.iter().map(|&i| v[i as usize]).collect(), *s),
+            Data::D64(v, s) => Data::D64(taken(v, idx), *s),
             Data::F64(v) => Data::F64(idx.iter().map(|&i| v[i as usize]).collect()),
             Data::Str(v) => Data::Str(v.gather(idx)),
         };

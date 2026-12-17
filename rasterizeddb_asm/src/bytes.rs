@@ -221,6 +221,18 @@ pub fn fixed_eq(simd: Simd, cells: &[u8], width: usize, value: &[u8], out: &mut 
     }
 }
 
+/// Whether every one of `parts` is in `text`, each after the one before it.
+pub fn in_order(simd: Simd, text: &[u8], parts: &[&[u8]]) -> bool {
+    let mut text = text;
+    for part in parts {
+        match find(simd, text, part) {
+            Some(at) => text = &text[at + part.len()..],
+            None => return false,
+        }
+    }
+    true
+}
+
 /// A column of strings of their own lengths: the bytes of every cell end
 /// to end, and where each cell ends. Cell `i` is
 /// `bytes[ends[i - 1]..ends[i]]`, the first starting at 0.
@@ -301,6 +313,37 @@ impl<'a> Strings<'a> {
     /// Bit `i` set when cell `i` ends with `suffix`.
     pub fn ends_with(&self, simd: Simd, suffix: &[u8], out: &mut [u64]) {
         self.sweep(out, |cell| ends_with(simd, cell, suffix));
+    }
+
+    /// Bit `i` set when every one of `parts` is in cell `i`, each after the
+    /// end of the one before it (`LIKE '%a%b%'`). The first part is looked
+    /// for in all the cells' bytes at once, so cells without it are passed
+    /// over without being looked at one by one.
+    pub fn contains_in_order(&self, simd: Simd, parts: &[&[u8]], out: &mut [u64]) {
+        let Some((first, rest)) = parts.split_first().filter(|(f, _)| !f.is_empty()) else {
+            return self.sweep(out, |cell| in_order(simd, cell, parts));
+        };
+        let rows = self.len();
+        assert!(out.len() >= words_for(rows), "a word for every 64 rows");
+        out[..words_for(rows)].fill(0);
+        let bytes = &self.bytes[..self.ends.last().map_or(0, |e| *e as usize)];
+        let (mut at, mut row) = (0usize, 0usize);
+        while let Some(hit) = find(simd, &bytes[at..], first) {
+            let hit = at + hit;
+            while self.ends[row] as usize <= hit {
+                row += 1;
+            }
+            let end = self.ends[row] as usize;
+            let after = hit + first.len();
+            if after > end {
+                // Across the end of the cell: it is in neither.
+                at = hit + 1;
+                continue;
+            }
+            out[row >> 6] |= (in_order(simd, &bytes[after..end], rest) as u64) << (row & 63);
+            // The first place it is found leaves the most for the rest.
+            at = end;
+        }
     }
 
     /// Bit `i` set when `needle` is somewhere in cell `i`.
@@ -616,5 +659,36 @@ mod tests {
             }
         }
         assert!(set > 50_000, "only {set} cells matched");
+    }
+
+    #[test]
+    fn parts_are_found_in_order_inside_one_cell() {
+        let mut rng = fastrand::Rng::with_seed(61);
+        for _ in 0..400 {
+            let cells: Vec<Vec<u8>> =
+                (0..rng.usize(..150)).map(|_| (0..rng.usize(..12)).map(|_| *rng.choice(b"ab c").unwrap()).collect()).collect();
+            let bytes: Vec<u8> = cells.concat();
+            let ends: Vec<u32> = cells.iter().scan(0, |at, c| { *at += c.len() as u32; Some(*at) }).collect();
+            let strings = Strings::new(&bytes, &ends).unwrap();
+            let parts: Vec<Vec<u8>> =
+                (0..rng.usize(..4)).map(|_| (0..rng.usize(..4)).map(|_| *rng.choice(b"ab c").unwrap()).collect()).collect();
+            let parts: Vec<&[u8]> = parts.iter().map(|p| &p[..]).collect();
+            let want: Vec<bool> = cells
+                .iter()
+                .map(|c| {
+                    let mut c = &c[..];
+                    parts.iter().all(|p| match find_scalar(c, p) {
+                        Some(at) => { c = &c[at + p.len()..]; true }
+                        None => false,
+                    })
+                })
+                .collect();
+            for simd in Simd::runnable() {
+                let mut got = vec![u64::MAX; words_for(cells.len())];
+                strings.contains_in_order(simd, &parts, &mut got);
+                let got: Vec<bool> = (0..cells.len()).map(|i| got[i / 64] >> (i % 64) & 1 == 1).collect();
+                assert_eq!(got, want, "{simd:?} {parts:?} in {cells:?}");
+            }
+        }
     }
 }

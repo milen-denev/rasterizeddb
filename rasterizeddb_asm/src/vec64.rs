@@ -1,0 +1,434 @@
+//! Columns of 64-bit integers held as such: arithmetic, values taken at
+//! chosen rows, and a keep mask turned into the rows it keeps.
+//!
+//! The arithmetic does not look for overflow. A caller first bounds it
+//! from the columns' largest magnitudes ([`max_abs`]) and goes another way
+//! when the bound does not fit, so the loops have no branch in them.
+
+use crate::{Level, Simd};
+
+/// Functions whose body is one plain loop, compiled once for each level:
+/// the compiler writes the vectors, with the level's own registers and
+/// instructions (the 64-bit multiply of AVX-512DQ among them).
+macro_rules! each_level {
+    ($( $(#[$doc:meta])* pub fn $name:ident($($arg:ident: $ty:ty),* $(,)?) $(-> $ret:ty)? $body:block )*) => {$(
+        $(#[$doc])*
+        pub fn $name(simd: Simd, $($arg: $ty),*) $(-> $ret)? {
+            #[inline(always)]
+            fn plain($($arg: $ty),*) $(-> $ret)? $body
+            #[cfg(target_arch = "x86_64")]
+            {
+                #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512dq,avx2,bmi1,bmi2,popcnt")]
+                fn avx512($($arg: $ty),*) $(-> $ret)? {
+                    plain($($arg),*)
+                }
+                #[target_feature(enable = "avx2,bmi1,bmi2,popcnt")]
+                fn avx2($($arg: $ty),*) $(-> $ret)? {
+                    plain($($arg),*)
+                }
+                // SAFETY: a `Simd` of a level says the processor has it.
+                match simd.level() {
+                    Level::Avx512 => return unsafe { avx512($($arg),*) },
+                    Level::Avx2 => return unsafe { avx2($($arg),*) },
+                    Level::Scalar => {}
+                }
+            }
+            let _ = simd;
+            plain($($arg),*)
+        }
+    )*};
+}
+pub(crate) use each_level;
+
+each_level! {
+    /// The largest magnitude in `x`; 0 of no values.
+    pub fn max_abs(x: &[i64]) -> u64 {
+        let (mut lo, mut hi) = (0i64, 0i64);
+        for v in x {
+            lo = lo.min(*v);
+            hi = hi.max(*v);
+        }
+        lo.unsigned_abs().max(hi.unsigned_abs())
+    }
+
+    /// `x[i] * y[i]`, wrapping.
+    pub fn mul(x: &[i64], y: &[i64], out: &mut [i64]) {
+        assert!(x.len() == y.len() && x.len() == out.len(), "columns of one length");
+        for ((o, x), y) in out.iter_mut().zip(x).zip(y) {
+            *o = x.wrapping_mul(*y);
+        }
+    }
+
+    /// `x[i] * a + y[i] * b`, wrapping: two columns brought to one scale
+    /// and added, or subtracted with `b` negative.
+    pub fn add_scaled(x: &[i64], a: i64, y: &[i64], b: i64, out: &mut [i64]) {
+        assert!(x.len() == y.len() && x.len() == out.len(), "columns of one length");
+        if a == 1 && b == 1 {
+            for ((o, x), y) in out.iter_mut().zip(x).zip(y) {
+                *o = x.wrapping_add(*y);
+            }
+        } else if a == 1 && b == -1 {
+            for ((o, x), y) in out.iter_mut().zip(x).zip(y) {
+                *o = x.wrapping_sub(*y);
+            }
+        } else {
+            for ((o, x), y) in out.iter_mut().zip(x).zip(y) {
+                *o = x.wrapping_mul(a).wrapping_add(y.wrapping_mul(b));
+            }
+        }
+    }
+
+    /// `x[i] * a + b`, wrapping: a column with a constant.
+    pub fn scale_add(x: &[i64], a: i64, b: i64, out: &mut [i64]) {
+        assert!(x.len() == out.len(), "columns of one length");
+        if a == 1 {
+            out.iter_mut().zip(x).for_each(|(o, x)| *o = x.wrapping_add(b));
+        } else if a == -1 {
+            out.iter_mut().zip(x).for_each(|(o, x)| *o = b.wrapping_sub(*x));
+        } else if b == 0 {
+            out.iter_mut().zip(x).for_each(|(o, x)| *o = x.wrapping_mul(a));
+        } else {
+            out.iter_mut().zip(x).for_each(|(o, x)| *o = x.wrapping_mul(a).wrapping_add(b));
+        }
+    }
+
+    /// The sum, wrapping.
+    pub fn sum(x: &[i64]) -> i64 {
+        x.iter().fold(0i64, |t, v| t.wrapping_add(*v))
+    }
+
+    /// `x[i] * y[i]` summed, wrapping.
+    pub fn dot(x: &[i64], y: &[i64]) -> i64 {
+        assert!(x.len() == y.len(), "columns of one length");
+        x.iter().zip(y).fold(0i64, |t, (x, y)| t.wrapping_add(x.wrapping_mul(*y)))
+    }
+}
+
+/// Bit `i` of `out` set when `x[i]` compares so with `k`; the bits past the
+/// last value are zero.
+///
+/// # Panics
+/// When `out` has no word for every 64 values.
+pub fn compare(simd: Simd, x: &[i64], op: crate::select::Cmp, k: i64, out: &mut [u64]) {
+    // SAFETY: the same memory as the bytes of its integers, which any bit
+    // pattern is.
+    #[cfg(target_endian = "little")]
+    let cells = unsafe { std::slice::from_raw_parts(x.as_ptr() as *const u8, std::mem::size_of_val(x)) };
+    #[cfg(target_endian = "little")]
+    crate::cmp::value_i64(simd, cells, k, op, out);
+    #[cfg(target_endian = "big")]
+    {
+        let _ = simd;
+        out[..x.len().div_ceil(64)].fill(0);
+        x.iter().enumerate().for_each(|(i, v)| out[i / 64] |= (op.holds(v.cmp(&k)) as u64) << (i % 64));
+    }
+}
+
+macro_rules! takes {
+    ($( $(#[$doc:meta])* $name:ident, $ty:ty, $avx512:ident, $avx2:ident, $lanes512:literal, $lanes2:literal );* $(;)?) => {$(
+        $(#[$doc])*
+        ///
+        /// # Panics
+        /// When an index is outside `values`, or the lengths differ.
+        pub fn $name(simd: Simd, values: &[$ty], idx: &[u32], out: &mut [$ty]) {
+            assert!(idx.len() == out.len(), "a place for every index");
+            let mut done = 0usize;
+            #[cfg(target_arch = "x86_64")]
+            if simd.level() >= Level::Avx2 && values.len() <= i32::MAX as usize {
+                assert!(largest(simd, idx).is_none_or(|m| (m as usize) < values.len()), "an index outside the column");
+                // SAFETY: a `Simd` of a level says the processor has it;
+                // every index is inside `values` and below 2^31, and each
+                // step has its lanes' indexes and places.
+                unsafe {
+                    if simd.level() == Level::Avx512 {
+                        done = idx.len() / $lanes512 * $lanes512;
+                        x86::$avx512(values.as_ptr(), &idx[..done], out.as_mut_ptr());
+                    } else {
+                        done = idx.len() / $lanes2 * $lanes2;
+                        x86::$avx2(values.as_ptr(), &idx[..done], out.as_mut_ptr());
+                    }
+                }
+            }
+            let _ = simd;
+            for (o, i) in out[done..].iter_mut().zip(&idx[done..]) {
+                *o = values[*i as usize];
+            }
+        }
+    )*};
+}
+
+takes! {
+    /// `values[idx[i]]` for every `i`: rows taken from a column, or codes
+    /// looked up in a dictionary.
+    take_i64, i64, take_i64_avx512, take_i64_avx2, 8, 4;
+    /// [`take_i64`] of 32-bit values: codes taken at rows, or combinations
+    /// of codes looked up in a table of groups.
+    take_u32, u32, take_u32_avx512, take_u32_avx2, 16, 8;
+}
+
+/// The largest of `idx`; `None` of none.
+pub fn largest(simd: Simd, idx: &[u32]) -> Option<u32> {
+    each_level! {
+        pub fn most(x: &[u32]) -> u32 {
+            x.iter().fold(0, |m, v| m.max(*v))
+        }
+    }
+    (!idx.is_empty()).then(|| most(simd, idx))
+}
+
+/// [`crate::bits::mask_positions`] written eight or sixteen rows at a time:
+/// the positions of the set bits below `limit`, lowest first, appended.
+pub fn positions(simd: Simd, words: &[u64], limit: usize, out: &mut Vec<u32>) {
+    #[cfg(target_arch = "x86_64")]
+    if simd.level() == Level::Avx512 {
+        let whole = (limit / 64).min(words.len());
+        let kept: usize = words[..whole].iter().map(|w| w.count_ones() as usize).sum();
+        // Each step stores sixteen lanes and advances by those kept.
+        out.reserve(kept + 16);
+        // SAFETY: a `Simd` of this level says the processor has AVX-512;
+        // the positions of `whole` words, and the sixteen lanes the last
+        // store writes from its place, fit what was reserved.
+        unsafe {
+            let at = out.len();
+            x86::positions_avx512(&words[..whole], out.as_mut_ptr().add(at));
+            out.set_len(at + kept);
+        }
+        if whole < words.len() && limit % 64 != 0 {
+            let mut w = words[whole] & ((1u64 << (limit % 64)) - 1);
+            while w != 0 {
+                out.push((whole * 64) as u32 + w.trailing_zeros());
+                w &= w - 1;
+            }
+        }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if simd.level() == Level::Avx2 {
+        let whole = (limit / 64).min(words.len());
+        let kept: usize = words[..whole].iter().map(|w| w.count_ones() as usize).sum();
+        out.reserve(kept + 8);
+        // SAFETY: as above, with eight lanes a store.
+        unsafe {
+            let at = out.len();
+            x86::positions_avx2(&words[..whole], out.as_mut_ptr().add(at));
+            out.set_len(at + kept);
+        }
+        if whole < words.len() && limit % 64 != 0 {
+            let mut w = words[whole] & ((1u64 << (limit % 64)) - 1);
+            while w != 0 {
+                out.push((whole * 64) as u32 + w.trailing_zeros());
+                w &= w - 1;
+            }
+        }
+        return;
+    }
+    let _ = simd;
+    crate::bits::mask_positions(words, limit, out);
+}
+
+/// For each mask of eight lanes, the lanes set, lowest first: AVX2 has no
+/// compress, and a shuffle by this is one.
+#[cfg(target_arch = "x86_64")]
+pub(crate) static KEPT: [[u8; 8]; 256] = {
+    let mut t = [[0u8; 8]; 256];
+    let mut m = 0;
+    while m < 256 {
+        let (mut lane, mut n) = (0, 0);
+        while lane < 8 {
+            if m >> lane & 1 == 1 {
+                t[m][n] = lane;
+                n += 1;
+            }
+            lane += 1;
+        }
+        m += 1;
+    }
+    t
+};
+
+#[cfg(target_arch = "x86_64")]
+mod x86 {
+    use super::KEPT;
+    use std::arch::x86_64::*;
+
+    /// # Safety
+    /// Room at `out` for every set bit of `words` and seven more.
+    #[target_feature(enable = "avx2,popcnt")]
+    pub unsafe fn positions_avx2(words: &[u64], out: *mut u32) {
+        let mut at = 0usize;
+        for (w, word) in words.iter().enumerate() {
+            if *word == 0 {
+                continue;
+            }
+            for q in 0..8 {
+                let m = (word >> (q * 8)) as u8;
+                // SAFETY: at most seven lanes past the kept ones.
+                unsafe {
+                    let lanes = _mm256_cvtepu8_epi32(_mm_loadl_epi64(KEPT[m as usize].as_ptr() as *const __m128i));
+                    let rows = _mm256_add_epi32(lanes, _mm256_set1_epi32((w * 64 + q * 8) as i32));
+                    _mm256_storeu_si256(out.add(at) as *mut __m256i, rows);
+                }
+                at += m.count_ones() as usize;
+            }
+        }
+    }
+
+    /// # Safety
+    /// `idx.len()` a multiple of 8, every index inside the `values` it
+    /// points at and below 2^31, and a place at `out` for each.
+    #[target_feature(enable = "avx512f")]
+    pub unsafe fn take_i64_avx512(values: *const i64, idx: &[u32], out: *mut i64) {
+        for (k, i) in idx.chunks_exact(8).enumerate() {
+            // SAFETY: eight indexes the caller vouches for.
+            unsafe {
+                let i = _mm256_loadu_si256(i.as_ptr() as *const __m256i);
+                _mm512_storeu_si512(out.add(k * 8) as *mut _, _mm512_i32gather_epi64::<8>(i, values as *const _));
+            }
+        }
+    }
+
+    /// # Safety
+    /// As [`take_i64_avx512`], `idx.len()` a multiple of 4.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn take_i64_avx2(values: *const i64, idx: &[u32], out: *mut i64) {
+        for (k, i) in idx.chunks_exact(4).enumerate() {
+            // SAFETY: four indexes the caller vouches for.
+            unsafe {
+                let i = _mm_loadu_si128(i.as_ptr() as *const __m128i);
+                _mm256_storeu_si256(out.add(k * 4) as *mut __m256i, _mm256_i32gather_epi64::<8>(values, i));
+            }
+        }
+    }
+
+    /// # Safety
+    /// As [`take_i64_avx512`], `idx.len()` a multiple of 16.
+    #[target_feature(enable = "avx512f")]
+    pub unsafe fn take_u32_avx512(values: *const u32, idx: &[u32], out: *mut u32) {
+        for (k, i) in idx.chunks_exact(16).enumerate() {
+            // SAFETY: sixteen indexes the caller vouches for.
+            unsafe {
+                let i = _mm512_loadu_si512(i.as_ptr() as *const _);
+                _mm512_storeu_si512(out.add(k * 16) as *mut _, _mm512_i32gather_epi32::<4>(i, values as *const _));
+            }
+        }
+    }
+
+    /// # Safety
+    /// As [`take_i64_avx512`], `idx.len()` a multiple of 8.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn take_u32_avx2(values: *const u32, idx: &[u32], out: *mut u32) {
+        for (k, i) in idx.chunks_exact(8).enumerate() {
+            // SAFETY: eight indexes the caller vouches for.
+            unsafe {
+                let i = _mm256_loadu_si256(i.as_ptr() as *const __m256i);
+                _mm256_storeu_si256(out.add(k * 8) as *mut __m256i, _mm256_i32gather_epi32::<4>(values as *const i32, i));
+            }
+        }
+    }
+
+    /// # Safety
+    /// Room at `out` for every set bit of `words` and fifteen more.
+    #[target_feature(enable = "avx512f,popcnt")]
+    pub unsafe fn positions_avx512(words: &[u64], out: *mut u32) {
+        let mut row = _mm512_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15);
+        let next = _mm512_set1_epi32(16);
+        let mut at = 0usize;
+        for w in words {
+            for q in 0..4 {
+                let m = (w >> (q * 16)) as u16;
+                // Compressed in the register and stored whole: the store of
+                // only the kept lanes is slow on some processors.
+                // SAFETY: at most fifteen lanes past the kept ones.
+                unsafe { _mm512_storeu_si512(out.add(at) as *mut _, _mm512_maskz_compress_epi32(m, row)) };
+                at += m.count_ones() as usize;
+                row = _mm512_add_epi32(row, next);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn column(rng: &mut fastrand::Rng, n: usize) -> Vec<i64> {
+        (0..n).map(|_| if rng.bool() { rng.i64(-100_000..100_000) } else { rng.i64(..) }).collect()
+    }
+
+    #[test]
+    fn arithmetic_is_the_plain_loops() {
+        let mut rng = fastrand::Rng::with_seed(31);
+        for n in (0..40).chain([1000]) {
+            let (x, y) = (column(&mut rng, n), column(&mut rng, n));
+            for (a, b) in [(1, 1), (1, -1), (10, 1), (-1, 100), (7, 0), (rng.i64(..), rng.i64(..))] {
+                for simd in Simd::runnable() {
+                    let zip = |f: &dyn Fn(i64, i64) -> i64| x.iter().zip(&y).map(|(x, y)| f(*x, *y)).collect::<Vec<_>>();
+                    let mut got = vec![0; n];
+                    mul(simd, &x, &y, &mut got);
+                    assert_eq!(got, zip(&|x, y| x.wrapping_mul(y)), "{simd:?}");
+                    add_scaled(simd, &x, a, &y, b, &mut got);
+                    assert_eq!(got, zip(&|x, y| x.wrapping_mul(a).wrapping_add(y.wrapping_mul(b))), "{simd:?} {a} {b}");
+                    scale_add(simd, &x, a, b, &mut got);
+                    assert_eq!(got, zip(&|x, _| x.wrapping_mul(a).wrapping_add(b)), "{simd:?} {a} {b}");
+                    assert_eq!(sum(simd, &x), x.iter().fold(0, |t: i64, v| t.wrapping_add(*v)));
+                    assert_eq!(dot(simd, &x, &y), zip(&|x, y| x.wrapping_mul(y)).iter().fold(0, |t: i64, v| t.wrapping_add(*v)));
+                    assert_eq!(max_abs(simd, &x), x.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0));
+                }
+            }
+        }
+        assert_eq!(max_abs(Simd::detect(), &[i64::MIN, 5]), 1 << 63);
+    }
+
+    #[test]
+    fn rows_are_taken_in_the_order_asked() {
+        let mut rng = fastrand::Rng::with_seed(32);
+        for n in [1usize, 5, 1000] {
+            let x = column(&mut rng, n);
+            let y: Vec<u32> = x.iter().map(|v| *v as u32).collect();
+            for len in 0..70 {
+                let idx: Vec<u32> = (0..len).map(|_| rng.u32(..n as u32)).collect();
+                for simd in Simd::runnable() {
+                    let (mut a, mut b) = (vec![0i64; len], vec![0u32; len]);
+                    take_i64(simd, &x, &idx, &mut a);
+                    take_u32(simd, &y, &idx, &mut b);
+                    assert!(a.iter().zip(&idx).all(|(v, i)| *v == x[*i as usize]), "{simd:?}");
+                    assert!(b.iter().zip(&idx).all(|(v, i)| *v == y[*i as usize]), "{simd:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_index_outside_the_column_is_refused() {
+        for simd in Simd::runnable() {
+            for at in [0usize, 20] {
+                let mut idx = vec![0u32; 21];
+                idx[at] = 3;
+                let run = || take_i64(simd, &[1, 2, 3], &idx, &mut [0; 21]);
+                assert!(std::panic::catch_unwind(run).is_err(), "{simd:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn positions_are_those_of_the_plain_loop() {
+        let mut rng = fastrand::Rng::with_seed(33);
+        for _ in 0..500 {
+            let words: Vec<u64> = (0..rng.usize(..6))
+                .map(|_| match rng.u8(..4) {
+                    0 => u64::MAX,
+                    1 => 0,
+                    _ => rng.u64(..) & rng.u64(..),
+                })
+                .collect();
+            let limit = rng.usize(..=words.len() * 64 + 3);
+            let mut want = vec![9];
+            crate::bits::mask_positions(&words, limit, &mut want);
+            for simd in Simd::runnable() {
+                let mut got = vec![9];
+                positions(simd, &words, limit, &mut got);
+                assert_eq!(got, want, "{simd:?} limit {limit}");
+            }
+        }
+    }
+}

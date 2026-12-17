@@ -22,6 +22,9 @@
 
 use super::bits::{self, Validity};
 use super::types::{self, Class};
+use crate::simds::cpu::kernels;
+use rasterizeddb_asm::select::Cmp;
+use rasterizeddb_asm::{pack, vec64};
 use std::collections::HashMap;
 
 pub const MAGIC: u8 = b'C';
@@ -478,6 +481,27 @@ impl<'a> Reader<'a> {
         bits::unpack(src, width, n, &mut out)?;
         Ok(out)
     }
+    /// `n` values of `width` bits (at most 63), `base` added to each.
+    fn packed_i64(&mut self, n: usize, width: u8, base: i64) -> Result<Vec<i64>, String> {
+        if width > 64 {
+            return Err(format!("bit width {width}"));
+        }
+        let src = self.take(bits::packed_len(n, width))?;
+        let mut out = vec![0i64; n];
+        pack::unpack_i64(kernels(), src, width as u32, 0, base, &mut out);
+        Ok(out)
+    }
+    /// `n` dictionary codes, each checked to be below `size`.
+    fn codes(&mut self, n: usize, width: u8, size: usize) -> Result<Vec<u32>, String> {
+        if width > 32 {
+            return Err("dictionary code width".into());
+        }
+        let src = self.take(bits::packed_len(n, width))?;
+        let mut out = vec![0u32; n];
+        pack::unpack_u32(kernels(), src, width as u32, 0, &mut out);
+        check_codes(&out, size)?;
+        Ok(out)
+    }
     fn for_values(&mut self, n: usize) -> Result<Vec<i128>, String> {
         let base = self.i128()?;
         let w = self.u8()?;
@@ -508,6 +532,13 @@ impl<'a> Reader<'a> {
             offsets.push(at as u32);
         }
         Ok((offsets, bytes))
+    }
+}
+
+fn check_codes(codes: &[u32], size: usize) -> Result<(), String> {
+    match vec64::largest(kernels(), codes) {
+        Some(c) if c as usize >= size => Err("dictionary code out of range".into()),
+        _ => Ok(()),
     }
 }
 
@@ -803,7 +834,7 @@ pub fn decode_ints(chunk: &[u8]) -> Result<Option<(Vec<i64>, Option<Validity>)>,
         if w >= 64 || fits(base + ((1i128 << w) - 1)).is_none() {
             return Ok(None);
         }
-        Ok(Some(r.packed_map(n, w, |d| b.wrapping_add(d as i64))?))
+        Ok(Some(r.packed_i64(n, w, b)?))
     };
     let vals: Vec<i64> = match h.encoding {
         Encoding::Const => match fits(r.i128()?) {
@@ -832,6 +863,15 @@ pub fn decode_ints(chunk: &[u8]) -> Result<Option<(Vec<i64>, Option<Validity>)>,
             let w = r.u8()?;
             if w >= 64 {
                 return Ok(None);
+            }
+            // No running total can leave 64 bits: the plain sum.
+            let step = (min as i128).abs().max((min as i128 + ((1i128 << w) - 1)).abs());
+            if rows > 0 && (first as i128).abs() + step * rows as i128 <= i64::MAX as i128 {
+                let mut out = vec![0i64; rows];
+                let src = r.take(bits::packed_len(rows - 1, w))?;
+                pack::unpack_i64(kernels(), src, w as u32, 0, min, &mut out[1..]);
+                pack::running_sum_i64(kernels(), first, &mut out);
+                return Ok(Some((out, validity)));
             }
             let steps = if rows > 0 { r.packed(rows - 1, w)? } else { vec![] };
             let mut out = Vec::with_capacity(rows);
@@ -867,17 +907,9 @@ pub fn decode_ints(chunk: &[u8]) -> Result<Option<(Vec<i64>, Option<Validity>)>,
             }
             let Some(dict) = offsets(&mut r, n)? else { return Ok(None) };
             let w = r.u8()?;
-            let bad = std::cell::Cell::new(false);
-            let v = r.packed_map(rows, w, |c| match dict.get(c as usize) {
-                Some(x) => *x,
-                None => {
-                    bad.set(true);
-                    0
-                }
-            })?;
-            if bad.get() {
-                return Err("dictionary code out of range".into());
-            }
+            let codes = r.codes(rows, w, dict.len())?;
+            let mut v = vec![0i64; rows];
+            vec64::take_i64(kernels(), &dict, &codes, &mut v);
             v
         }
     };
@@ -945,17 +977,7 @@ pub fn decode_dict(chunk: &[u8]) -> Result<Option<DictChunk>, String> {
         vec![0u32; rows]
     } else {
         let cw = r.u8()?;
-        let bad = std::cell::Cell::new(false);
-        let codes = r.packed_map(rows, cw, |c| {
-            if c as usize >= n {
-                bad.set(true);
-            }
-            c as u32
-        })?;
-        if bad.get() {
-            return Err("dictionary code out of range".into());
-        }
-        codes
+        r.codes(rows, cw, n)?
     };
     Ok(Some(DictChunk { values: Column { rows: n, validity: None, data }, codes, validity }))
 }
@@ -1030,7 +1052,7 @@ impl<'a> IntReader<'a> {
                 if dw >= 64 || fits(base + ((1i128 << dw) - 1)).is_none() {
                     return Ok(None);
                 }
-                let dict = r.packed_map(n, dw, |d| b.wrapping_add(d as i64))?;
+                let dict = r.packed_i64(n, dw, b)?;
                 let w = r.u8()?;
                 if w > 32 {
                     return Err("dictionary code width".into());
@@ -1068,19 +1090,50 @@ impl<'a> IntReader<'a> {
                     _ => out.extend((0..len).map(|i| types::to_int(&src[i * w..], *width, *signed, false) as i64)),
                 }
             }
-            IntKind::For { base, packed, w } => bits::unpack_range(packed, *w, start, len, out, |d| base.wrapping_add(d as i64))?,
+            IntKind::For { base, packed, w } => {
+                out.resize(len, 0);
+                pack::unpack_i64(kernels(), packed, *w as u32, start, *base, out);
+            }
             IntKind::Dict { dict, packed, w } => {
-                let bad = std::cell::Cell::new(false);
-                bits::unpack_range(packed, *w, start, len, out, |c| match dict.get(c as usize) {
-                    Some(x) => *x,
-                    None => {
-                        bad.set(true);
-                        0
-                    }
-                })?;
-                if bad.get() {
-                    return Err("dictionary code out of range".into());
+                let mut codes = vec![0u32; len];
+                pack::unpack_u32(kernels(), packed, *w as u32, start, &mut codes);
+                check_codes(&codes, dict.len())?;
+                out.resize(len, 0);
+                vec64::take_i64(kernels(), dict, &codes, out);
+            }
+        }
+        Ok(())
+    }
+
+    /// Bit `i` of `out` set when row `i`'s stored value compares so with
+    /// `k`, whatever a NULL row stores; asked of the packed values where
+    /// they are.
+    pub fn compare(&self, op: Cmp, k: i64, out: &mut [u64]) -> Result<(), String> {
+        let words = self.rows.div_ceil(64);
+        let all = |out: &mut [u64], holds: bool| {
+            if holds { pack::fill_ones(&mut out[..words], self.rows) } else { out[..words].fill(0) }
+        };
+        match &self.kind {
+            IntKind::Const(v) => all(out, op.holds(v.cmp(&k))),
+            // Every value is `base` or more.
+            IntKind::For { base, .. } if k < *base => all(out, op.holds(std::cmp::Ordering::Greater)),
+            IntKind::For { base, packed, w } => {
+                let k = (k as i128 - *base as i128) as u64;
+                pack::compare(kernels(), packed, *w as u32, self.rows, op, k, out)
+            }
+            IntKind::Dict { dict, packed, w } => {
+                let pass: Vec<bool> = dict.iter().map(|v| op.holds(v.cmp(&k))).collect();
+                let mut codes = vec![0u32; self.rows];
+                pack::unpack_u32(kernels(), packed, *w as u32, 0, &mut codes);
+                check_codes(&codes, dict.len())?;
+                for (o, c) in out.iter_mut().zip(codes.chunks(64)) {
+                    *o = c.iter().enumerate().fold(0, |m, (i, c)| m | (pass[*c as usize] as u64) << i);
                 }
+            }
+            IntKind::Plain { .. } => {
+                let mut v = Vec::new();
+                self.range(0, self.rows, &mut v)?;
+                vec64::compare(kernels(), &v, op, k, out);
             }
         }
         Ok(())
@@ -1088,6 +1141,15 @@ impl<'a> IntReader<'a> {
 
     /// The values of `rows` (in order) appended to `out`.
     pub fn gather(&self, rows: &[u32], out: &mut Vec<i64>) -> Result<(), String> {
+        if let IntKind::For { base, packed, w } = &self.kind {
+            if vec64::largest(kernels(), rows).is_some_and(|r| r as usize >= self.rows) {
+                return Err("row past the chunk's".into());
+            }
+            let at = out.len();
+            out.resize(at + rows.len(), 0);
+            pack::gather_i64(kernels(), packed, *w as u32, self.rows, *base, rows, &mut out[at..]);
+            return Ok(());
+        }
         out.reserve(rows.len());
         for &i in rows {
             let i = i as usize;

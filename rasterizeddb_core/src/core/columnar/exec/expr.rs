@@ -7,6 +7,10 @@
 
 use std::borrow::Cow;
 
+use rasterizeddb_asm::vec64;
+
+use crate::simds::cpu::kernels;
+
 use super::value::*;
 use crate::core::columnar::sql::ast::{BinOp, Expr, Ident, Literal, TypeName, UnOp};
 use crate::core::db_type::DbType;
@@ -35,6 +39,19 @@ pub enum Cmp {
 }
 
 impl Cmp {
+    /// The same comparison as the kernels name it.
+    pub fn kernel(self) -> rasterizeddb_asm::select::Cmp {
+        use rasterizeddb_asm::select::Cmp as K;
+        match self {
+            Cmp::Eq => K::Eq,
+            Cmp::Ne => K::Ne,
+            Cmp::Lt => K::Lt,
+            Cmp::Le => K::Le,
+            Cmp::Gt => K::Gt,
+            Cmp::Ge => K::Ge,
+        }
+    }
+
     fn holds(self, o: std::cmp::Ordering) -> bool {
         use std::cmp::Ordering::*;
         match self {
@@ -704,6 +721,18 @@ impl Like {
         Like { starts: !p.starts_with(b"%"), ends: !p.ends_with(b"%"), pieces, finders, underscore, raw: p.to_vec() }
     }
 
+    /// The pieces of a pattern that asks only for them somewhere, in order
+    /// (`%a%b%`).
+    fn in_order(&self) -> Option<Vec<&[u8]>> {
+        let (first, rest) = self.pieces.split_first()?;
+        let (last, middle) = rest.split_last()?;
+        if self.underscore || !first.is_empty() || !last.is_empty() {
+            return None;
+        }
+        let parts: Vec<&[u8]> = middle.iter().filter(|p| !p.is_empty()).map(|p| &p[..]).collect();
+        (!parts.is_empty()).then_some(parts)
+    }
+
     pub fn matches(&self, s: &[u8]) -> bool {
         if self.underscore {
             return like_general(&self.raw, s);
@@ -872,6 +901,16 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
             let c = eval_col(x, b)?;
             let Data::Str(v) = &c.data else { return Err("LIKE of a non-string".into()) };
             let pad = padded(&c.db);
+            // `%a%b%`: looked for in all the strings at once.
+            if !pad
+                && let Some(parts) = pat.in_order()
+                && let Some(cells) = v.cells()
+            {
+                let mut bits = vec![0u64; n.div_ceil(64)];
+                cells.contains_in_order(kernels(), &parts, &mut bits);
+                let out = (0..n).map(|i| (bits[i / 64] >> (i % 64) & 1 == 1) != *neg).collect();
+                return Ok(V::Col(Col { ty: Ty::Bool, db: DbType::BOOL, data: Data::Bool(out), nulls: c.nulls.clone() }));
+            }
             let out: Vec<bool> = v.map_bool(|s| pat.matches(if pad { trim_pad(s) } else { s }) != *neg);
             V::Col(Col { ty: Ty::Bool, db: DbType::BOOL, data: Data::Bool(out), nulls: c.nulls.clone() })
         }
@@ -1192,17 +1231,11 @@ fn operand<'a>(e: &BE, b: &'a Batch) -> Result<Opnd<'a>, String> {
     })
 }
 
-/// The largest magnitude among `v`.
-pub fn max_abs(v: &[i64]) -> u64 {
-    let (lo, hi) = v.iter().fold((0i64, 0i64), |(lo, hi), x| (lo.min(*x), hi.max(*x)));
-    lo.unsigned_abs().max(hi.unsigned_abs())
-}
-
 /// `+`, `-` and `*` of decimals held in 64 bits at their own scales, where
 /// the exact result is too: aligned by multiplying, never divided. `None`
 /// when an operand is wide or the result might not fit, for the `i128` path
 /// to compute the same value.
-fn narrow_arith(op: Arith, l: &Opnd, r: &Opnd) -> Option<Data> {
+fn narrow_arith(op: Arith, l: &Opnd, r: &Opnd, n: usize) -> Option<Data> {
     enum N<'x> {
         Col(&'x [i64], u32),
         K(i64, u32),
@@ -1226,7 +1259,7 @@ fn narrow_arith(op: Arith, l: &Opnd, r: &Opnd) -> Option<Data> {
     }
     let (l, r) = (narrow(l)?, narrow(r)?);
     let of = |n: &N| match n {
-        N::Col(v, s) => (max_abs(v) as u128, *s),
+        N::Col(v, s) => (vec64::max_abs(kernels(), v) as u128, *s),
         N::K(k, s) => (k.unsigned_abs() as u128, *s),
     };
     let ((bx, sx), (by, sy)) = (of(&l), of(&r));
@@ -1236,11 +1269,12 @@ fn narrow_arith(op: Arith, l: &Opnd, r: &Opnd) -> Option<Data> {
         if s > DEC_SCALE || bx.checked_mul(by)? > MAX {
             return None;
         }
-        let out = match (l, r) {
-            (N::Col(x, _), N::Col(y, _)) => x.iter().zip(y).map(|(x, y)| x * y).collect(),
-            (N::Col(x, _), N::K(k, _)) | (N::K(k, _), N::Col(x, _)) => x.iter().map(|x| x * k).collect(),
+        let mut out = vec![0i64; n];
+        match (l, r) {
+            (N::Col(x, _), N::Col(y, _)) => vec64::mul(kernels(), x, y, &mut out),
+            (N::Col(x, _), N::K(k, _)) | (N::K(k, _), N::Col(x, _)) => vec64::scale_add(kernels(), x, k, 0, &mut out),
             _ => return None,
-        };
+        }
         return Some(Data::D64(out, s));
     }
     let s = sx.max(sy);
@@ -1254,18 +1288,13 @@ fn narrow_arith(op: Arith, l: &Opnd, r: &Opnd) -> Option<Data> {
         Arith::Sub => -my,
         _ => return None,
     };
-    let out = match (l, r) {
-        (N::Col(x, _), N::Col(y, _)) => x.iter().zip(y).map(|(x, y)| x * mx + y * my).collect(),
-        (N::Col(x, _), N::K(k, _)) => {
-            let k = k * my;
-            x.iter().map(|x| x * mx + k).collect()
-        }
-        (N::K(k, _), N::Col(y, _)) => {
-            let k = k * mx;
-            y.iter().map(|y| k + y * my).collect()
-        }
+    let mut out = vec![0i64; n];
+    match (l, r) {
+        (N::Col(x, _), N::Col(y, _)) => vec64::add_scaled(kernels(), x, mx, y, my, &mut out),
+        (N::Col(x, _), N::K(k, _)) => vec64::scale_add(kernels(), x, mx, k * my, &mut out),
+        (N::K(k, _), N::Col(y, _)) => vec64::scale_add(kernels(), y, my, k * mx, &mut out),
         _ => return None,
-    };
+    }
     Some(Data::D64(out, s))
 }
 
@@ -1277,7 +1306,7 @@ fn eval_arith<'a>(op: Arith, l: &BE, r: &BE, ty: Ty, b: &'a Batch) -> Result<V, 
         return Ok(V::Const(arith_scalar(op, x, y, ty)?, ty, ty.db()));
     }
     if ty == Ty::Dec && matches!(op, Arith::Add | Arith::Sub | Arith::Mul)
-        && let Some(data) = narrow_arith(op, &lv, &rv)
+        && let Some(data) = narrow_arith(op, &lv, &rv, n)
     {
         let of = |o: &Opnd| if let Opnd::Col(c) = o { c.nulls.clone() } else { None };
         let nulls = match (of(&lv), of(&rv)) {

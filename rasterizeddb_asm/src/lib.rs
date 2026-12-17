@@ -21,9 +21,13 @@ pub mod bits;
 pub mod bytes;
 pub mod cmp;
 pub mod gather;
+pub mod group;
+pub mod pack;
+pub mod probe;
 pub mod select;
 pub mod sum;
 pub mod table;
+pub mod vec64;
 
 /// The instructions a kernel may use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
