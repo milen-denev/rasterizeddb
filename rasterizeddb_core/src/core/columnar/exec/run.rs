@@ -600,6 +600,63 @@ fn eval_cols(b: &Batch, exprs: &[BE]) -> Result<Vec<Col>, String> {
     exprs.iter().map(|e| Ok(eval(e, b)?.into_col(b.rows))).collect()
 }
 
+/// A join's table over integer keys: key -> first row. Keys in a range at
+/// most a few times their count (ids, dates) are an array indexed by the
+/// key's distance from the smallest, with no hashing; others a hash map.
+#[derive(Default)]
+struct IntTable {
+    dense: Option<(i128, Vec<u32>)>,
+    map: Map<i128, u32>,
+}
+
+impl IntTable {
+    fn prepare(&mut self, keys: &[i128], nulls: Option<&[bool]>) {
+        let mut range: Option<(i128, i128)> = None;
+        for (i, k) in keys.iter().enumerate() {
+            if nulls.is_some_and(|n| n[i]) {
+                continue;
+            }
+            range = Some(range.map_or((*k, *k), |(a, b)| (a.min(*k), b.max(*k))));
+        }
+        if let Some((lo, hi)) = range {
+            let span = hi.saturating_sub(lo);
+            if span >= 0 && (span as u128) < (keys.len() as u128) * 4 + 1024 {
+                self.dense = Some((lo, vec![u32::MAX; span as usize + 1]));
+                return;
+            }
+        }
+        self.map.reserve(keys.len());
+    }
+
+    /// Makes `row` the head for `k`; the previous head, if any.
+    #[inline]
+    fn insert(&mut self, k: i128, row: u32) -> Option<u32> {
+        match &mut self.dense {
+            Some((lo, heads)) => {
+                let slot = &mut heads[(k - *lo) as usize];
+                let prev = std::mem::replace(slot, row);
+                (prev != u32::MAX).then_some(prev)
+            }
+            None => self.map.insert(k, row),
+        }
+    }
+
+    #[inline]
+    fn get(&self, k: i128) -> Option<u32> {
+        match &self.dense {
+            Some((lo, heads)) => {
+                let d = k.wrapping_sub(*lo);
+                if d < 0 || d >= heads.len() as i128 {
+                    return None;
+                }
+                let h = heads[d as usize];
+                (h != u32::MAX).then_some(h)
+            }
+            None => self.map.get(&k).copied(),
+        }
+    }
+}
+
 /// One key per row: a single integer column as itself, else bytes.
 enum Keys {
     /// One or two integer keys, packed.
@@ -677,12 +734,12 @@ fn join(
     let rk = eval_cols(&right, rkeys)?;
     let build = keys_of(&rk, right.rows);
     let mut next = vec![u32::MAX; right.rows];
-    let mut int_map: Map<i128, u32> = new_map();
+    let mut int_map = IntTable::default();
     let mut byte_map: Map<Vec<u8>, u32> = new_map();
     let mut build_has_null = false;
     match &build {
         Keys::Int(v, nulls) => {
-            int_map.reserve(right.rows);
+            int_map.prepare(v, nulls.as_deref());
             for i in (0..right.rows).rev() {
                 if nulls.as_ref().is_some_and(|n| n[i]) {
                     build_has_null = true;
@@ -730,7 +787,7 @@ fn join(
                     if n.as_ref().is_some_and(|n| n[i]) {
                         (true, u32::MAX)
                     } else {
-                        (false, int_map.get(&v[i]).copied().unwrap_or(u32::MAX))
+                        (false, int_map.get(v[i]).unwrap_or(u32::MAX))
                     }
                 }
                 Keys::Bytes(v, n) => {
@@ -834,13 +891,13 @@ fn semi_by_left(
     let left = Batch::concat(lb, lshape);
     let lk = eval_cols(&left, lkeys)?;
     let keys = keys_of(&lk, left.rows);
-    let mut int_map: Map<i128, u32> = new_map();
+    let mut int_map = IntTable::default();
     let mut byte_map: Map<Vec<u8>, u32> = new_map();
     let mut next = vec![u32::MAX; left.rows];
     let mut null_key = vec![false; left.rows];
     match &keys {
         Keys::Int(v, nulls) => {
-            int_map.reserve(left.rows);
+            int_map.prepare(v, nulls.as_deref());
             for i in (0..left.rows).rev() {
                 if nulls.as_ref().is_some_and(|n| n[i]) {
                     null_key[i] = true;
@@ -889,7 +946,7 @@ fn semi_by_left(
                         any_null = true;
                         continue;
                     }
-                    int_map.get(&v[i]).copied()
+                    int_map.get(v[i])
                 }
                 Keys::Bytes(v, n) => {
                     if n[i] {
@@ -1190,7 +1247,8 @@ fn aggregate(batches: Vec<Batch>, keys: &[BE], aggs: &[AggSpec]) -> Result<Batch
                     *p.imap.entry(*x).or_insert(n)
                 };
                 if g == n {
-                    p.keys.push(vec![c.scalar(i)]);
+                    // The key is the map's (`Key::Int`); nothing kept per group.
+                    p.keys.push(Vec::new());
                 }
                 gid.push(g);
             }
@@ -1294,13 +1352,22 @@ fn aggregate(batches: Vec<Batch>, keys: &[BE], aggs: &[AggSpec]) -> Result<Batch
         for (pi, g, key) in entries {
             let p = &partials[pi as usize];
             let n = total.keys.len() as u32;
-            let to = *index.entry(key).or_insert(n);
-            if to == n {
-                total.keys.push(p.keys[g as usize].clone());
-                for a in total.accs.iter_mut() {
-                    a.grow(n as usize + 1);
+            let to = match index.entry(key) {
+                hashbrown::hash_map::Entry::Occupied(o) => *o.get(),
+                hashbrown::hash_map::Entry::Vacant(v) => {
+                    let values = match v.key() {
+                        Key::Int(k) => vec![Scalar::Int(*k)],
+                        Key::Null => vec![Scalar::Null],
+                        Key::Bytes(_) => p.keys[g as usize].clone(),
+                    };
+                    v.insert(n);
+                    total.keys.push(values);
+                    for a in total.accs.iter_mut() {
+                        a.grow(n as usize + 1);
+                    }
+                    n
                 }
-            }
+            };
             for (j, (a, b)) in total.accs.iter_mut().zip(p.accs.iter()).enumerate() {
                 let is_max = matches!(aggs[j].f, AggF::Max);
                 let pad = aggs[j].arg.as_ref().is_some_and(|x| padded(&x.db));
