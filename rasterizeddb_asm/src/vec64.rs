@@ -97,6 +97,27 @@ each_level! {
         }
     }
 
+    /// One more key column put into each row's number: `at[i]` becomes
+    /// `at[i] * span + (x[i] - lo)`, the number of a combination of values
+    /// that each lie within `span` of their column's least; -1, for good,
+    /// when `x[i]` does not.
+    pub fn place(at: &mut [i64], x: &[i64], lo: i64, span: u64) {
+        assert!(at.len() == x.len(), "columns of one length");
+        for (a, x) in at.iter_mut().zip(x) {
+            let d = x.wrapping_sub(lo) as u64;
+            let n = a.wrapping_mul(span as i64).wrapping_add(d as i64);
+            *a = if (d < span) & (*a >= 0) { n } else { -1 };
+        }
+    }
+
+    /// `x[i] - lo` in 32 bits, of values known to lie that close to `lo`.
+    pub fn narrow(x: &[i64], lo: i64, out: &mut [u32]) {
+        assert!(x.len() == out.len(), "columns of one length");
+        for (o, x) in out.iter_mut().zip(x) {
+            *o = x.wrapping_sub(lo) as u32;
+        }
+    }
+
     /// The sum, wrapping.
     pub fn sum(x: &[i64]) -> i64 {
         x.iter().fold(0i64, |t, v| t.wrapping_add(*v))
@@ -535,6 +556,22 @@ mod tests {
                     }
                     x[at] = was;
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn combinations_have_their_own_numbers() {
+        let mut rng = fastrand::Rng::with_seed(17);
+        let n = 1000;
+        let (a, b): (Vec<i64>, Vec<i64>) = (0..n).map(|_| (rng.i64(-12..15), rng.i64(95..330))).unzip();
+        for simd in Simd::runnable() {
+            let mut at = vec![0i64; n];
+            place(simd, &mut at, &a, -10, 20);
+            place(simd, &mut at, &b, 100, 200);
+            for i in 0..n {
+                let inside = (-10..10).contains(&a[i]) && (100..300).contains(&b[i]);
+                assert_eq!(at[i], if inside { (a[i] + 10) * 200 + b[i] - 100 } else { -1 });
             }
         }
     }

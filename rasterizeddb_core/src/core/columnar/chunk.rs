@@ -24,7 +24,7 @@ use super::bits::{self, Validity};
 use super::types::{self, Class};
 use crate::simds::cpu::kernels;
 use rasterizeddb_asm::select::Cmp;
-use rasterizeddb_asm::{pack, vec64};
+use rasterizeddb_asm::{pack, runs, vec64};
 use std::collections::HashMap;
 
 pub const MAGIC: u8 = b'C';
@@ -1109,9 +1109,9 @@ impl<'a> DictReader<'a> {
 }
 
 /// An integer chunk read a range or a row at a time, not decoded whole:
-/// constant, plain, frame-of-reference and dictionary chunks whose values
-/// fit an `i64`. Delta and run-length chunks need every value before the
-/// one asked for, so [`IntReader::open`] gives `None` for them.
+/// constant, plain, frame-of-reference, dictionary and run-length chunks
+/// whose values fit an `i64`. Delta chunks need every value before the one
+/// asked for, so [`IntReader::open`] gives `None` for them.
 pub struct IntReader<'a> {
     rows: usize,
     validity: Option<Validity>,
@@ -1123,6 +1123,9 @@ enum IntKind<'a> {
     Plain { src: &'a [u8], width: u8, signed: bool },
     For { base: i64, packed: &'a [u8], w: u8 },
     Dict { dict: Vec<i64>, packed: &'a [u8], w: u8 },
+    /// Values, where each one's rows end, and the chunk's row this reader's
+    /// first one is.
+    Runs { vals: Vec<i64>, ends: Vec<u32>, from: u32 },
 }
 
 impl<'a> IntReader<'a> {
@@ -1178,7 +1181,33 @@ impl<'a> IntReader<'a> {
                 }
                 IntKind::Dict { dict, packed: r.take(bits::packed_len(rows, w))?, w }
             }
-            Encoding::Delta | Encoding::Rle => return Ok(None),
+            Encoding::Rle => {
+                let n = r.u32()? as usize;
+                let base = r.i128()?;
+                let vw = r.u8()?;
+                let Some(b) = fits(base) else { return Ok(None) };
+                if vw >= 64 || fits(base + ((1i128 << vw) - 1)).is_none() {
+                    return Ok(None);
+                }
+                let vals = r.packed_i64(n, vw, b)?;
+                let w = r.u8()?;
+                if w > 32 {
+                    return Err("run length width".into());
+                }
+                let src = r.take(bits::packed_len(n, w))?;
+                // SAFETY: the kernel writes every value.
+                let mut ends = unsafe { vec64::written(n, |out| pack::unpack_u32(kernels(), src, w as u32, 0, out)) };
+                let mut sum = 0u64;
+                for e in &mut ends {
+                    sum += *e as u64;
+                    *e = sum as u32;
+                }
+                if sum != rows as u64 {
+                    return Err("runs do not add up to the chunk's rows".into());
+                }
+                IntKind::Runs { vals, ends, from: 0 }
+            }
+            Encoding::Delta => return Ok(None),
         };
         Ok(Some(IntReader { rows, validity, kind }))
     }
@@ -1199,6 +1228,7 @@ impl<'a> IntReader<'a> {
             IntKind::Plain { src, width, signed } => IntKind::Plain { src: &src[from * width as usize..], width, signed },
             IntKind::For { base, packed, w } => IntKind::For { base, packed: &packed[from / 8 * w as usize..], w },
             IntKind::Dict { dict, packed, w } => IntKind::Dict { dict, packed: &packed[from / 8 * w as usize..], w },
+            IntKind::Runs { vals, ends, from: at } => IntKind::Runs { vals, ends, from: at + from as u32 },
         };
         IntReader { rows, validity: self.validity.map(|v| v.window(from, rows)), kind }
     }
@@ -1236,8 +1266,38 @@ impl<'a> IntReader<'a> {
                 // SAFETY: as above.
                 unsafe { vec64::write_over(out, len, |out| vec64::take_i64(kernels(), dict, &codes, out)) };
             }
+            IntKind::Runs { vals, ends, from } => {
+                let start = from + start as u32;
+                let first = runs::at(ends, start);
+                // SAFETY: the kernel writes every value, or panics.
+                unsafe { vec64::write_over(out, len, |out| runs::expand(kernels(), &vals[first..], &ends[first..], start, out)) };
+            }
         }
         Ok(())
+    }
+
+    /// Whether the column is stored as runs: [`Self::by_run`] then.
+    pub fn has_runs(&self) -> bool {
+        matches!(self.kind, IntKind::Runs { .. })
+    }
+
+    /// `ask` of the values of rows `start..start + len`, one for each run,
+    /// answered by a bit each; bit `i` of `out` is then row `start + i`'s.
+    ///
+    /// # Panics
+    /// When the column [`Self::has_runs`] not.
+    pub fn by_run(&self, start: usize, len: usize, out: &mut [u64], ask: impl FnOnce(&[i64], &mut [u64])) {
+        let IntKind::Runs { vals, ends, from } = &self.kind else { panic!("a column of runs") };
+        out[..len.div_ceil(64)].fill(0);
+        if len == 0 {
+            return;
+        }
+        let start = from + start as u32;
+        let first = runs::at(ends, start);
+        let last = runs::at(ends, start + len as u32 - 1);
+        let mut held = vec![0u64; (last + 1 - first).div_ceil(64)];
+        ask(&vals[first..=last], &mut held);
+        runs::spread(&held, &ends[first..=last], start, len, out);
     }
 
     /// Bit `i` of `out` set when row `i`'s stored value compares so with
@@ -1265,6 +1325,7 @@ impl<'a> IntReader<'a> {
                     *o = c.iter().enumerate().fold(0, |m, (i, c)| m | (pass[*c as usize] as u64) << i);
                 }
             }
+            IntKind::Runs { .. } => self.by_run(0, self.rows, out, |vals, held| vec64::compare(kernels(), vals, op, k, held)),
             IntKind::Plain { .. } => {
                 let mut v = Vec::new();
                 self.range(0, self.rows, &mut v)?;
@@ -1286,6 +1347,25 @@ impl<'a> IntReader<'a> {
             return Ok(());
         }
         out.reserve(rows.len());
+        if let IntKind::Runs { vals, ends, from } = &self.kind {
+            // Rows mostly come in order: the next one's run is this one's
+            // or soon after it.
+            let mut r = 0;
+            for &i in rows {
+                if i as usize >= self.rows {
+                    return Err("row past the chunk's".into());
+                }
+                let i = i + from;
+                if (r > 0 && i < ends[r - 1]) || ends.get(r + 16).is_some_and(|e| *e <= i) {
+                    r = runs::at(ends, i);
+                }
+                while ends[r] <= i {
+                    r += 1;
+                }
+                out.push(vals[r]);
+            }
+            return Ok(());
+        }
         for &i in rows {
             let i = i as usize;
             if i >= self.rows {
@@ -1301,6 +1381,7 @@ impl<'a> IntReader<'a> {
                 IntKind::Dict { dict, packed, w } => {
                     *dict.get(bits::unpack_one(packed, *w, i) as usize).ok_or("dictionary code out of range")?
                 }
+                IntKind::Runs { .. } => unreachable!("answered above"),
             });
         }
         Ok(())

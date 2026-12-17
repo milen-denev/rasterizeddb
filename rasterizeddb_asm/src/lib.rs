@@ -26,6 +26,7 @@ pub mod hash;
 pub mod pack;
 pub mod probe;
 pub mod rank;
+pub mod runs;
 pub mod select;
 pub mod sum;
 pub mod table;

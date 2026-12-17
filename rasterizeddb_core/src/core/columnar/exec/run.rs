@@ -1104,6 +1104,22 @@ fn key_test(
             only(part, start, &at, held);
             continue;
         }
+        // Asked once a run, and then of its rows.
+        if let Some(r) = &readers[t.col]
+            && r.has_runs()
+        {
+            r.by_run(start, len, holds, |keys, held| t.table.contains(keys, held));
+            and(part, &holds[..part.len()]);
+            if let Some(val) = r.validity() {
+                and(part, &val.words[start / 64..]);
+            }
+            tried += before;
+            kept += part.iter().map(|w| w.count_ones()).sum::<u32>();
+            if tried >= 4 * MORSEL as u32 && kept > tried / 4 * 3 {
+                break;
+            }
+            continue;
+        }
         let (keys, validity) = match &readers[t.col] {
             Some(r) => {
                 r.range(start, len, &mut buf).map_err(|e| format!("{}.{}: {e}", table.name, table.fields[cols[t.col]].name))?;
@@ -1648,16 +1664,64 @@ fn pruned(filter: &BE, g: &crate::core::columnar::group::GroupMeta, table: &Tabl
 
 // ----------------------------------------------------------------- keys
 
-/// Every key column's dictionary and codes, when all are dictionary text
-/// and their combinations few enough for an array of them.
-fn small_dicts<'a, C: AsRef<Col>>(cols: &'a [C]) -> Option<Vec<(&'a Arc<StrVec>, &'a [u32])>> {
+/// How a key column's values are numbered from 0, each batch's alike.
+#[derive(Clone)]
+enum Numbers {
+    /// Text by its place in a dictionary.
+    Text(Arc<StrVec>),
+    /// An integer by its distance from the first; there are so many.
+    Int(i64, u32),
+}
+
+impl Numbers {
+    fn size(&self) -> usize {
+        match self {
+            Numbers::Text(d) => d.len(),
+            Numbers::Int(_, n) => *n as usize,
+        }
+    }
+
+    fn same(&self, other: &Numbers) -> bool {
+        match (self, other) {
+            (Numbers::Text(a), Numbers::Text(b)) => Arc::ptr_eq(a, b),
+            (Numbers::Int(a, n), Numbers::Int(b, m)) => (a, n) == (b, m),
+            _ => false,
+        }
+    }
+}
+
+/// Combinations of key values that an array of groups has a place for.
+const COMBINATIONS: usize = 1 << 14;
+
+/// Every key column's values as small numbers, when all are dictionary text
+/// or integers close together and their combinations few enough for an array
+/// of them. `before` is how the last batch's were numbered: an integer
+/// column's numbers are kept for as long as they reach.
+#[allow(clippy::type_complexity)]
+fn numbered<'a, C: AsRef<Col>>(cols: &'a [C], before: &[Numbers]) -> Option<Vec<(Numbers, std::borrow::Cow<'a, [u32]>)>> {
     let mut size = 1usize;
     cols.iter()
-        .map(|c| {
-            let Data::Str(v) = &c.as_ref().data else { return None };
-            let (d, codes) = v.dict()?;
-            size = size.checked_mul(d.len() + 1).filter(|s| *s <= MORSEL)?;
-            Some((d, codes))
+        .enumerate()
+        .map(|(j, c)| {
+            let (by, codes) = match &c.as_ref().data {
+                Data::Str(v) => {
+                    let (d, codes) = v.dict()?;
+                    (Numbers::Text(d.clone()), std::borrow::Cow::Borrowed(codes))
+                }
+                Data::I64(v) if !v.is_empty() => {
+                    let (mut lo, mut hi) = vec64::min_max(kernels(), v);
+                    if let Some(Numbers::Int(l, n)) = before.get(j) {
+                        (lo, hi) = (lo.min(*l), hi.max(*l + (*n as i64 - 1)));
+                    }
+                    let n = u32::try_from(hi as i128 - lo as i128 + 1).ok().filter(|n| *n as usize <= COMBINATIONS)?;
+                    // SAFETY: the kernel writes every value.
+                    let codes = unsafe { vec64::written(v.len(), |out| vec64::narrow(kernels(), v, lo, out)) };
+                    (Numbers::Int(lo, n), std::borrow::Cow::Owned(codes))
+                }
+                _ => return None,
+            };
+            size = size.checked_mul(by.size() + 1).filter(|s| *s <= COMBINATIONS)?;
+            Some((by, codes))
         })
         .collect()
 }
@@ -2410,9 +2474,9 @@ struct Partial {
     accs: Vec<Acc>,
 }
 
-/// Groups by dictionary codes: the keys' dictionaries, and the group of each
-/// combination of codes ([`NONE`]: not met yet).
-type Coded = (Vec<Arc<StrVec>>, Vec<u32>);
+/// Groups by the numbers of their keys' values: how those are numbered, and
+/// the group of each combination ([`NONE`]: not met yet).
+type Coded = (Vec<Numbers>, Vec<u32>);
 
 impl Partial {
     fn new(aggs: &[AggSpec]) -> Self {
@@ -2681,16 +2745,16 @@ fn aggregate_pieces(
             } else if int_key {
                 let Data::I64(v) = &kc[0].data else { return Err("an integer key held as another type".into()) };
                 p.int_gids(&kc[0], v)
-            } else if let Some(dicts) = small_dicts(&kc) {
-                if coded.0.len() != dicts.len() || !coded.0.iter().zip(&dicts).all(|(a, (b, _))| Arc::ptr_eq(a, b)) {
-                    let size = dicts.iter().map(|(d, _)| d.len() + 1).product();
-                    coded = (dicts.iter().map(|(d, _)| (*d).clone()).collect(), vec![NONE; size]);
+            } else if let Some(nums) = numbered(&kc, &coded.0) {
+                if coded.0.len() != nums.len() || !coded.0.iter().zip(&nums).all(|(a, (b, _))| a.same(b)) {
+                    let size = nums.iter().map(|(by, _)| by.size() + 1).product();
+                    coded = (nums.iter().map(|(by, _)| by.clone()).collect(), vec![NONE; size]);
                 }
-                // Every row's place among the combinations of codes, and the
-                // group there.
+                // Every row's place among the combinations, and the group
+                // there.
                 let mut at = vec![0u32; b.rows];
-                for (c, (d, codes)) in kc.iter().zip(&dicts) {
-                    let size = d.len() as u32 + 1;
+                for (c, (by, codes)) in kc.iter().zip(&nums) {
+                    let size = by.size() as u32 + 1;
                     match &c.nulls {
                         None => group::combine(kernels(), &mut at, size, codes),
                         Some(n) => {

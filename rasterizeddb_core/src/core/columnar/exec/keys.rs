@@ -452,6 +452,9 @@ fn look_up(table: &KeyTable<u64>, n: usize, key: impl Fn(usize) -> u64, out: &mu
 enum Found {
     /// One integer key.
     Int(Arc<IntTable>),
+    /// Several integer keys whose combinations can be numbered: the numbers,
+    /// and each column's least value and how far its values reach.
+    Packed(IntTable, Vec<(i64, u64)>),
     /// Any other: the rows' hashes, and the key columns.
     Hash(KeyTable<u64>, Vec<KeyCol>),
 }
@@ -472,6 +475,35 @@ pub struct RowTable {
     pub unique: bool,
     /// The rows with a NULL key column; `None` when none has.
     pub nulls: Option<Vec<bool>>,
+}
+
+/// Each row's number among the combinations of `cols`' values, -1 for one
+/// with a value outside its column's part.
+fn place<C: AsRef<Col>>(cols: &[C], parts: &[(i64, u64)], rows: usize) -> Option<Vec<i64>> {
+    let mut at = vec![0i64; rows];
+    for (c, (lo, span)) in cols.iter().zip(parts) {
+        let Data::I64(v) = &c.as_ref().data else { return None };
+        vec64::place(kernels(), &mut at, v, *lo, *span);
+    }
+    Some(at)
+}
+
+/// The parts for [`place`], of two or more integer columns whose
+/// combinations are few enough to number.
+fn parts_of<C: AsRef<Col>>(cols: &[C], rows: usize) -> Option<Vec<(i64, u64)>> {
+    if cols.len() < 2 || rows == 0 {
+        return None;
+    }
+    let mut all = 1u128;
+    cols.iter()
+        .map(|c| {
+            let Data::I64(v) = &c.as_ref().data else { return None };
+            let (lo, hi) = vec64::min_max(kernels(), v);
+            let span = u64::try_from(hi as i128 - lo as i128 + 1).ok()?;
+            all = all.checked_mul(span as u128).filter(|a| *a < 1 << 62)?;
+            Some((lo, span))
+        })
+        .collect()
 }
 
 /// The pairs of rows with equal keys, by probe row, and the probe rows
@@ -497,6 +529,13 @@ impl RowTable {
                 let (t, once) = IntTable::new(v, nulls.as_deref(), Some(&mut next));
                 unique = once;
                 Found::Int(Arc::new(t))
+            }
+            _ if let Some(parts) = parts_of(&cols, b.rows)
+                && let Some(at) = place(&cols, &parts, b.rows) =>
+            {
+                let (t, once) = IntTable::new(&at, nulls.as_deref(), Some(&mut next));
+                unique = once;
+                Found::Packed(t, parts)
             }
             _ => {
                 let h = hash_rows(&cols, b.rows, None);
@@ -526,7 +565,7 @@ impl RowTable {
     pub fn ints(&self) -> Option<&Arc<IntTable>> {
         match &self.found {
             Found::Int(t) => Some(t),
-            Found::Hash(..) => None,
+            Found::Packed(..) | Found::Hash(..) => None,
         }
     }
 
@@ -539,6 +578,10 @@ impl RowTable {
             Found::Int(t) => match &cols[..] {
                 [c] if let Data::I64(v) = &c.data => t.heads(v),
                 _ => vec![NONE; probe.rows],
+            },
+            Found::Packed(t, parts) => match place(&cols, parts, probe.rows) {
+                Some(at) => t.heads(&at),
+                None => vec![NONE; probe.rows],
             },
             Found::Hash(t, _) => {
                 let h = hash_rows(&cols, probe.rows, None);
