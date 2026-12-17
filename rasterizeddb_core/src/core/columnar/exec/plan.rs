@@ -32,6 +32,26 @@ pub struct TableMeta {
     pub table: Arc<crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>>,
 }
 
+impl TableMeta {
+    /// Distinct values of field `c`, estimated: an integer column's value
+    /// span over every row group, at most the row count; the row count for
+    /// any other.
+    pub fn ndv(&self, c: usize) -> f64 {
+        let rows = self.rows.max(1) as f64;
+        let f = &self.fields[c];
+        let mut range: Option<(i128, i128)> = None;
+        for g in &self.groups {
+            let Some(k) = g.fields.iter().position(|w| *w == f.write_order) else { return rows };
+            let Some((lo, hi)) = g.columns[k].stats.int_range else { return rows };
+            range = Some(range.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
+        }
+        match range {
+            Some((lo, hi)) => ((hi.saturating_sub(lo)).saturating_add(1) as f64).min(rows).max(1.0),
+            None => rows,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FieldMeta {
     pub name: String,
@@ -136,6 +156,11 @@ pub struct ScopeCol {
     pub name: String,
     pub ty: Ty,
     pub db: DbType,
+    /// Its place in FROM order, which `*` lists columns in whatever order
+    /// the joins were made in.
+    pub from_pos: u32,
+    /// Distinct values it is estimated to hold (0: unknown), for join sizes.
+    pub ndv: f64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -261,7 +286,7 @@ impl<'a> Planner<'a> {
                     .names
                     .iter()
                     .zip(planned.plan.shape())
-                    .map(|(n, (ty, db))| ScopeCol { qual: None, name: n.clone(), ty, db })
+                    .map(|(n, (ty, db))| ScopeCol { qual: None, name: n.clone(), ty, db, from_pos: 0, ndv: 0.0 })
                     .collect(),
             };
             let mut keys = Vec::new();
@@ -338,6 +363,8 @@ impl<'a> Planner<'a> {
                             name: meta.fields[c].name.clone(),
                             ty: meta.fields[c].ty,
                             db: meta.fields[c].db.clone(),
+                            from_pos: 0,
+                            ndv: meta.ndv(c),
                         })
                         .collect(),
                 };
@@ -428,6 +455,13 @@ impl<'a> Planner<'a> {
         if rels.is_empty() {
             rels.push(Rel { plan: Plan::One, scope: Scope::default(), est: 1.0, base: 1.0 });
         }
+        let mut pos = 0u32;
+        for r in rels.iter_mut() {
+            for c in r.scope.cols.iter_mut() {
+                c.from_pos = pos;
+                pos += 1;
+            }
+        }
         // OR arms: the common conjuncts taken out.
         let mut flat = Vec::new();
         for c in conj {
@@ -492,8 +526,9 @@ impl<'a> Planner<'a> {
                 if !connected {
                     continue;
                 }
-                if best.is_none_or(|(_, e)| r.est < e) {
-                    best = Some((k, r.est));
+                let e = join_estimate(&cur, r, k, &joined, &remaining_edges);
+                if best.is_none_or(|(_, b)| e < b) {
+                    best = Some((k, e));
                 }
             }
             let next = match best {
@@ -533,7 +568,10 @@ impl<'a> Planner<'a> {
             }
             remaining_edges = keep;
             let r_sel = r.est / r.base;
-            let est = if lkeys.is_empty() { cur.est * r.est } else { cur.est.max(r.est) * cur_sel.min(r_sel).max(1e-9) };
+            let est = match best {
+                Some((_, e)) => e.max(1.0),
+                None => cur.est * r.est,
+            };
             let kind = if lkeys.is_empty() { JoinKind::Cross } else { JoinKind::Inner };
             let base = cur.base.max(r.base);
             // The hash table is built over the right side: the smaller one.
@@ -586,7 +624,11 @@ impl<'a> Planner<'a> {
             match it {
                 SelectItem::Wildcard(q) => {
                     let q = q.as_ref().map(Ident::folded);
-                    for c in &input_scope.cols {
+                    let mut in_from_order: Vec<&ScopeCol> = input_scope.cols.iter().collect();
+                    // Columns a decorrelated subquery added are the plan's, not the query's.
+                    in_from_order.retain(|c| !c.name.starts_with('\u{0}'));
+                    in_from_order.sort_by_key(|c| c.from_pos);
+                    for c in in_from_order {
                         if q.is_none() || c.qual == q {
                             items.push((
                                 Expr::Column {
@@ -822,7 +864,7 @@ impl<'a> Planner<'a> {
                 let val = inner_shape.len() - 1;
                 let mut scope = rel.scope.clone();
                 for (i, (ty, db)) in inner_shape.iter().enumerate() {
-                    scope.cols.push(ScopeCol { qual: Some("\u{0}sub".into()), name: format!("\u{0}{i}"), ty: *ty, db: db.clone() });
+                    scope.cols.push(ScopeCol { qual: Some("\u{0}sub".into()), name: format!("\u{0}{i}"), ty: *ty, db: db.clone(), from_pos: u32::MAX, ndv: 0.0 });
                 }
                 let plan = Plan::Join {
                     left: Box::new(rel.plan),
@@ -968,7 +1010,7 @@ fn derived_rel(plan: Plan, names: &[String], qual: &str) -> Rel {
         cols: names
             .iter()
             .zip(shape)
-            .map(|(n, (ty, db))| ScopeCol { qual: Some(qual.to_string()), name: n.clone(), ty, db })
+            .map(|(n, (ty, db))| ScopeCol { qual: Some(qual.to_string()), name: n.clone(), ty, db, from_pos: 0, ndv: 0.0 })
             .collect(),
     };
     Rel { plan, scope, est: 10_000.0, base: 10_000.0 }
@@ -1135,6 +1177,36 @@ fn references_outside(e: &Expr, inner: &Scope, outer: &Scope) -> Result<bool, St
         }
     }
     Ok(false)
+}
+
+/// Rows of `cur` joined with `r` (slot `k`) on the edges between them:
+/// |cur| x |r| / the larger distinct count of the most selective key pair,
+/// each count at most its side's rows.
+fn join_estimate(cur: &Rel, r: &Rel, k: usize, joined: &[usize], edges: &[(usize, usize, Expr)]) -> f64 {
+    let ndv = |be: &BE, rel: &Rel| -> f64 {
+        match &be.k {
+            K::Col(i) => match rel.scope.cols.get(*i).map(|c| c.ndv) {
+                Some(n) if n > 0.0 => n.min(rel.est.max(1.0)),
+                _ => rel.est.max(1.0),
+            },
+            _ => rel.est.max(1.0),
+        }
+    };
+    let mut div: f64 = 1.0;
+    for (a, b, c) in edges {
+        let other = if *a == k { *b } else if *b == k { *a } else { continue };
+        if !joined.contains(&other) {
+            continue;
+        }
+        if let Ok(Some((x, y))) = equi(c, &cur.scope, &r.scope) {
+            div = div.max(ndv(&x, cur).max(ndv(&y, r)));
+        }
+    }
+    if div <= 1.0 {
+        // No equality to estimate from: a filter between the two.
+        return cur.est * r.est * 0.3;
+    }
+    cur.est * r.est / div
 }
 
 /// `a = b` with `a` on the left relation and `b` on the right (either way

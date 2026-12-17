@@ -65,7 +65,7 @@ pub struct Ctx {
 }
 
 /// Whether every plan node logs its rows and time (`RDB_COLUMNAR_TRACE=1`).
-fn tracing() -> bool {
+pub(super) fn tracing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("RDB_COLUMNAR_TRACE").is_ok_and(|v| v == "1"))
 }
@@ -226,84 +226,72 @@ fn scan(table: &std::sync::Arc<TableMeta>, cols: &[usize], filter: Option<&BE>, 
     let io_schema = table.table.io_schema.clone();
     let seg_name = crate::core::torn_tail::sidecar_name(&*io_schema, crate::core::columnar::store::SEG_SUFFIX);
     let seg = ctx.handle.block_on(io_schema.create_new(seg_name));
-    let wave = (threads() * 2).max(1);
-    let mut out = Vec::new();
     // Row groups whose statistics rule the filter out are never read.
     let live: Vec<&crate::core::columnar::group::GroupMeta> =
         table.groups.iter().filter(|g| filter.is_none_or(|f| !pruned(f, g, table, cols))).collect();
-    for groups in live.chunks(wave) {
-        // Each group's wanted chunks (value, then NULL flag), in one
-        // vectored read.
-        let mut reads: Vec<Vec<Option<Vec<u8>>>> = Vec::with_capacity(groups.len());
-        for g in groups {
-            let mut bufs: Vec<Option<Vec<u8>>> = Vec::with_capacity(cols.len() * 2);
-            let mut want: Vec<u64> = Vec::new();
-            let mut add = |wo: Option<u64>, bufs: &mut Vec<Option<Vec<u8>>>| match wo
-                .and_then(|wo| g.fields.iter().position(|f| *f == wo))
-            {
-                Some(k) => {
-                    let m = &g.columns[k];
-                    want.push(g.seg_offset + m.offset as u64);
-                    bufs.push(Some(vec![0u8; m.len as usize]));
-                }
-                None => bufs.push(None),
-            };
-            for &c in cols {
-                add(Some(table.fields[c].write_order), &mut bufs);
-                add(table.fields[c].null_flag, &mut bufs);
+    // Each worker reads its group's wanted chunks (value, then NULL flag) in
+    // one vectored read, decodes and filters them.
+    let batches = try_par(live, |g| {
+        let mut bufs: Vec<Option<Vec<u8>>> = Vec::with_capacity(cols.len() * 2);
+        let mut want: Vec<u64> = Vec::new();
+        let mut add = |wo: Option<u64>, bufs: &mut Vec<Option<Vec<u8>>>| match wo
+            .and_then(|wo| g.fields.iter().position(|f| *f == wo))
+        {
+            Some(k) => {
+                let m = &g.columns[k];
+                want.push(g.seg_offset + m.offset as u64);
+                bufs.push(Some(vec![0u8; m.len as usize]));
             }
-            {
-                let mut slices: Vec<(u64, &mut [u8])> = Vec::with_capacity(want.len());
-                let mut w = want.iter();
-                for buf in bufs.iter_mut().flatten() {
-                    let at = w.next().expect("one read per wanted chunk");
-                    slices.push((*at, buf.as_mut_slice()));
-                }
-                if !slices.is_empty() && !seg.try_read_vectored_sync(&mut slices) {
-                    ctx.handle.block_on(seg.read_vectored(&mut slices)).map_err(|e| format!("reading row groups: {e}"))?;
-                }
-            }
-            reads.push(bufs);
+            None => bufs.push(None),
+        };
+        for &c in cols {
+            add(Some(table.fields[c].write_order), &mut bufs);
+            add(table.fields[c].null_flag, &mut bufs);
         }
-        let work: Vec<(usize, Vec<Option<Vec<u8>>>)> = reads.into_iter().enumerate().collect();
-        let batches = try_par(work, |(gi, bufs)| {
-            let g = groups[gi];
-            let n = g.rows as usize;
-            let mut out_cols = Vec::with_capacity(cols.len());
-            let mut bufs = bufs.into_iter();
-            for &c in cols {
-                let f = &table.fields[c];
-                let (value, flag) = (bufs.next().flatten(), bufs.next().flatten());
-                let mut col = match value {
-                    Some(bytes) => {
-                        let c = chunk::decode(&bytes).map_err(|e| format!("{}.{}: {e}", table.name, f.name))?;
-                        let mut col = from_chunk(&c, f.class, f.ty, &f.db)?;
-                        super::value::rescale_in(&mut col, f.scale);
-                        col
-                    }
-                    None => Col::repeat(&Scalar::Null, f.ty, f.db.clone(), n),
-                };
-                if let Some(bytes) = flag {
-                    let flags = chunk::decode(&bytes).map_err(|e| format!("{}.{}: {e}", table.name, f.name))?;
-                    if let chunk::Data::Int(v) = &flags.data {
-                        let mut nulls = col.nulls.take().unwrap_or_else(|| vec![false; n]);
-                        for (i, x) in v.iter().enumerate().take(n) {
-                            nulls[i] |= *x != 0;
-                        }
-                        col.nulls = nulls.iter().any(|x| *x).then_some(nulls);
-                    }
+        {
+            let mut slices: Vec<(u64, &mut [u8])> = Vec::with_capacity(want.len());
+            let mut w = want.iter();
+            for buf in bufs.iter_mut().flatten() {
+                let at = w.next().expect("one read per wanted chunk");
+                slices.push((*at, buf.as_mut_slice()));
+            }
+            if !slices.is_empty() && !seg.try_read_vectored_sync(&mut slices) {
+                ctx.handle.block_on(seg.read_vectored(&mut slices)).map_err(|e| format!("reading row groups: {e}"))?;
+            }
+        }
+        let n = g.rows as usize;
+        let mut out_cols = Vec::with_capacity(cols.len());
+        let mut bufs = bufs.into_iter();
+        for &c in cols {
+            let f = &table.fields[c];
+            let (value, flag) = (bufs.next().flatten(), bufs.next().flatten());
+            let mut col = match value {
+                Some(bytes) => {
+                    let c = chunk::decode(&bytes).map_err(|e| format!("{}.{}: {e}", table.name, f.name))?;
+                    drop(bytes);
+                    from_chunk_owned(c, f.class, f.ty, &f.db, f.scale)?
                 }
-                out_cols.push(col);
+                None => Col::repeat(&Scalar::Null, f.ty, f.db.clone(), n),
+            };
+            if let Some(bytes) = flag {
+                let flags = chunk::decode(&bytes).map_err(|e| format!("{}.{}: {e}", table.name, f.name))?;
+                if let chunk::Data::Int(v) = &flags.data {
+                    let mut nulls = col.nulls.take().unwrap_or_else(|| vec![false; n]);
+                    for (i, x) in v.iter().enumerate().take(n) {
+                        nulls[i] |= *x != 0;
+                    }
+                    col.nulls = nulls.iter().any(|x| *x).then_some(nulls);
+                }
             }
-            let b = Batch::new(out_cols, n);
-            match filter {
-                Some(p) => filter_batch(&b, p),
-                None => Ok(b),
-            }
-        })?;
-        out.extend(batches.into_iter().filter(|b| b.rows > 0));
-    }
-    Ok(out)
+            out_cols.push(col);
+        }
+        let b = Batch::new(out_cols, n);
+        match filter {
+            Some(p) => filter_batch(&b, p),
+            None => Ok(b),
+        }
+    })?;
+    Ok(batches.into_iter().filter(|b| b.rows > 0).collect())
 }
 
 /// Whether a group's statistics prove no row of it passes `filter`: some
@@ -392,6 +380,79 @@ fn encode_row_key(cols: &[Col], i: usize, out: &mut Vec<u8>, _nulls_equal: bool)
         }
     }
     any_null
+}
+
+/// [`encode_row_key`] of one row's key values.
+fn encode_scalar_key(values: &[Scalar], padded: &[bool]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (s, pad) in values.iter().zip(padded) {
+        match s {
+            Scalar::Null => {
+                out.push(0);
+                continue;
+            }
+            _ => out.push(1),
+        }
+        match s {
+            Scalar::Null => {}
+            Scalar::Bool(b) => out.push(*b as u8),
+            Scalar::Int(v) => out.extend_from_slice(&v.to_le_bytes()),
+            Scalar::Dec(v) => out.extend_from_slice(&v.to_le_bytes()),
+            Scalar::F64(v) => {
+                let x = if *v == 0.0 { 0.0 } else { *v };
+                out.extend_from_slice(&x.to_bits().to_le_bytes())
+            }
+            Scalar::Str(v) => {
+                let s = if *pad { trim_pad(v) } else { v.as_slice() };
+                out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                out.extend_from_slice(s);
+            }
+        }
+    }
+    out
+}
+
+/// Each row's key packed into a word, when every row's fits: per column a
+/// tag byte (0 NULL, else 1 + length for text), then a Bool's byte or the
+/// text's bytes (blank padding trimmed). Self-delimiting, so equal words
+/// are equal keys. `None` when a column is of another type or a key is
+/// too long.
+fn pack_keys(cols: &[Col], rows: usize) -> Option<Vec<u64>> {
+    if !cols.iter().all(|c| matches!(c.data, Data::Str(_) | Data::Bool(_))) {
+        return None;
+    }
+    let pads: Vec<bool> = cols.iter().map(|c| padded(&c.db)).collect();
+    let mut out = Vec::with_capacity(rows);
+    for i in 0..rows {
+        let mut w = [0u8; 8];
+        let mut at = 0usize;
+        for (c, pad) in cols.iter().zip(&pads) {
+            if c.is_null(i) {
+                *w.get_mut(at)? = 0;
+                at += 1;
+                continue;
+            }
+            match &c.data {
+                Data::Bool(v) => {
+                    *w.get_mut(at)? = 1;
+                    *w.get_mut(at + 1)? = v[i] as u8;
+                    at += 2;
+                }
+                Data::Str(v) => {
+                    let s = if *pad { trim_pad(v.get(i)) } else { v.get(i) };
+                    if at + 1 + s.len() > 8 {
+                        return None;
+                    }
+                    w[at] = 1 + s.len() as u8;
+                    w[at + 1..at + 1 + s.len()].copy_from_slice(s);
+                    at += 1 + s.len();
+                }
+                _ => return None,
+            }
+        }
+        out.push(u64::from_le_bytes(w));
+    }
+    Some(out)
 }
 
 fn eval_cols(b: &Batch, exprs: &[BE]) -> Result<Vec<Col>, String> {
@@ -816,13 +877,23 @@ struct Partial {
     /// Groups by one integer key (`int_key`), and the NULL key's group.
     imap: Map<i64, u32>,
     inull: Option<u32>,
+    /// Groups by short keys packed into a word ([`pack_keys`]), this
+    /// partial's only; merged through their byte encoding.
+    pmap: Map<u64, u32>,
     keys: Vec<Vec<Scalar>>,
     accs: Vec<Acc>,
 }
 
 impl Partial {
     fn new(aggs: &[AggSpec]) -> Self {
-        Partial { map: new_map(), imap: new_map(), inull: None, keys: Vec::new(), accs: aggs.iter().map(Acc::new).collect() }
+        Partial {
+            map: new_map(),
+            imap: new_map(),
+            inull: None,
+            pmap: new_map(),
+            keys: Vec::new(),
+            accs: aggs.iter().map(Acc::new).collect(),
+        }
     }
 }
 
@@ -852,6 +923,15 @@ fn aggregate(batches: Vec<Batch>, keys: &[BE], aggs: &[AggSpec]) -> Result<Batch
                 };
                 if g == n {
                     p.keys.push(vec![c.scalar(i)]);
+                }
+                gid.push(g);
+            }
+        } else if let Some(packed) = pack_keys(&kc, b.rows) {
+            for (i, x) in packed.iter().enumerate() {
+                let n = p.keys.len() as u32;
+                let g = *p.pmap.entry(*x).or_insert(n);
+                if g == n {
+                    p.keys.push(kc.iter().map(|c| c.scalar(i)).collect());
                 }
                 gid.push(g);
             }
@@ -907,6 +987,8 @@ fn aggregate(batches: Vec<Batch>, keys: &[BE], aggs: &[AggSpec]) -> Result<Batch
             (0..p.keys.len() as u32).map(|g| (Key::Global, g)).collect()
         } else {
             let mut o: Vec<(Key, u32)> = p.map.drain().map(|(k, g)| (Key::Bytes(k), g)).collect();
+            let pads: Vec<bool> = keys.iter().map(|k| padded(&k.db)).collect();
+            o.extend(p.pmap.drain().map(|(_, g)| (Key::Bytes(encode_scalar_key(&p.keys[g as usize], &pads)), g)));
             o.extend(p.imap.drain().map(|(k, g)| (Key::Int(k), g)));
             o.extend(p.inull.map(|g| (Key::Null, g)));
             o

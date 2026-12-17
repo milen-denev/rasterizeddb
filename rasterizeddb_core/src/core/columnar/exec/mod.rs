@@ -52,7 +52,11 @@ pub static DECLINED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 
 fn decline<T>(sql: &str, why: &str) -> Option<T> {
     DECLINED.fetch_add(1, Ordering::Relaxed);
-    log::debug!("columnar engine declined ({why}): {}", sql.chars().take(120).collect::<String>());
+    if run::tracing() {
+        log::warn!("columnar engine declined ({why}): {}", sql.chars().take(120).collect::<String>());
+    } else {
+        log::debug!("columnar engine declined ({why}): {}", sql.chars().take(120).collect::<String>());
+    }
     None
 }
 

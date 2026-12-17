@@ -505,3 +505,33 @@ pub fn rescale_out(col: &mut Col, scale: u32) {
         v.iter_mut().for_each(|x| *x = x.saturating_mul(f));
     }
 }
+
+/// [`from_chunk`] taking the chunk, so integer data moves rather than copies,
+/// with a DECIMAL column brought from its stored `scale` to the engine's in
+/// the same pass.
+pub fn from_chunk_owned(col: crate::core::columnar::chunk::Column, class: Class, ty: Ty, db: &DbType, scale: u32) -> Result<Col, String> {
+    use crate::core::columnar::chunk::Data as CData;
+    let n = col.rows;
+    match (col.data, ty) {
+        (CData::Int(mut v), Ty::Dec) => {
+            let nulls = col.validity.as_ref().map(|vv| (0..n).map(|i| !vv.is_valid(i)).collect::<Vec<bool>>());
+            if scale < DEC_SCALE {
+                let f = 10i128.pow(DEC_SCALE - scale);
+                v.iter_mut().for_each(|x| *x *= f);
+            } else if scale > DEC_SCALE {
+                let f = 10i128.pow(scale - DEC_SCALE);
+                v.iter_mut().for_each(|x| *x = super::expr::div_round(*x, f));
+            }
+            Ok(Col { ty, db: db.clone(), data: Data::I128(v), nulls })
+        }
+        (CData::Int(v), Ty::Int | Ty::Date | Ty::Ts) => {
+            let nulls = col.validity.as_ref().map(|vv| (0..n).map(|i| !vv.is_valid(i)).collect::<Vec<bool>>());
+            Ok(Col { ty, db: db.clone(), data: Data::I64(v.into_iter().map(|x| x as i64).collect()), nulls })
+        }
+        (data, _) => {
+            let mut c = from_chunk(&crate::core::columnar::chunk::Column { rows: n, validity: col.validity, data }, class, ty, db)?;
+            rescale_in(&mut c, scale);
+            Ok(c)
+        }
+    }
+}
