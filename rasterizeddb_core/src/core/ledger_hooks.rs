@@ -534,6 +534,10 @@ pub fn check_open(table: &TableSchema) -> Result<(), String> {
 #[inline]
 pub fn admit(table: &TableSchema, write: WriteKind<'_>) -> Result<(), String> {
     if !table.special.is_special() {
+        #[cfg(feature = "columnar")]
+        if table.special.is_columnar() {
+            return crate::core::columnar::admit(&table.name, &write);
+        }
         return Ok(());
     }
     admit_special(table, write)

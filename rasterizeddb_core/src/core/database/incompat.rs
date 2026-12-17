@@ -83,6 +83,13 @@ pub const VAULT_V1: &str = "vault_v1";
 /// names, so it refuses the whole root.
 pub const CUSTOMER_KEYS_V1: &str = "customer_keys_v1";
 
+/// A table in the directory is a columnar table (`CREATE TABLE … USING
+/// columnar`, .claude/plans/columnar.md): its header records kind `'C'` and
+/// its row groups live in `_schema_COLSEG.db` / `_schema_COLMAN.db`. A build
+/// without the `columnar` feature would refuse its header anyway; the flag
+/// says so before any table is opened.
+pub const COLUMNAR_V1: &str = "columnar_v1";
+
 /// The flags a licensed crate may make known at run time, through
 /// [`register_licensed`]. Every other flag is decided by this build's
 /// features alone.
@@ -117,6 +124,7 @@ const DESCRIBED: &[(&str, &str)] = &[
     (ENCRYPTED_VALUES_V1, "encrypted columns (the enterprise build, feature `encryption`)"),
     (VAULT_V1, "secret vaults (the enterprise build, feature `vault`)"),
     (CUSTOMER_KEYS_V1, "customer-controlled databases encrypted at rest (Cargo feature `tde`)"),
+    (COLUMNAR_V1, "columnar tables (Cargo feature `columnar`)"),
 ];
 
 /// The flags this build understands: those its features decide, and the
@@ -144,6 +152,9 @@ fn built_in() -> &'static [&'static str] {
         }
         if cfg!(feature = "tde") {
             k.push(CUSTOMER_KEYS_V1);
+        }
+        if cfg!(feature = "columnar") {
+            k.push(COLUMNAR_V1);
         }
         k
     })

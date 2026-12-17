@@ -54,7 +54,23 @@ pub struct GroupMeta {
     pub created_tx: u64,
     /// The transaction that dropped the group, once one did.
     pub dropped_tx: Option<u64>,
+    /// The table's pointer-file slots the group was frozen from:
+    /// `first_slot .. first_slot + slots`. Every live row in that range is
+    /// in the group, in slot order; the rows past the last group's range are
+    /// the table's unfrozen tail.
+    pub first_slot: u64,
+    pub slots: u64,
+    /// Per column, the schema field's write order it holds, so an ALTER of
+    /// the table never misreads an older group.
+    pub fields: Vec<u64>,
     pub columns: Vec<ChunkMeta>,
+}
+
+impl GroupMeta {
+    /// One past the last slot the group covers.
+    pub fn end_slot(&self) -> u64 {
+        self.first_slot + self.slots
+    }
 }
 
 /// Encodes one group's columns. Returns the segment bytes and each chunk's meta.
@@ -100,8 +116,14 @@ pub fn add_record(g: &GroupMeta) -> Result<Vec<u8>, String> {
     put_u64(&mut b, g.seg_len);
     put_u32(&mut b, g.rows);
     put_u64(&mut b, g.created_tx);
+    put_u64(&mut b, g.first_slot);
+    put_u64(&mut b, g.slots);
+    if g.fields.len() != g.columns.len() {
+        return Err(format!("{} field ids for {} columns", g.fields.len(), g.columns.len()));
+    }
     b.extend_from_slice(&(g.columns.len() as u16).to_le_bytes());
-    for c in &g.columns {
+    for (c, field) in g.columns.iter().zip(&g.fields) {
+        put_u64(&mut b, *field);
         put_u32(&mut b, c.offset);
         put_u32(&mut b, c.len);
         b.push(c.encoding as u8);
@@ -177,6 +199,19 @@ impl Manifest {
         self.groups.iter().map(|g| g.seg_offset + g.seg_len).max().unwrap_or(0)
     }
 
+    /// The first pointer-file slot no live group covers: where the unfrozen
+    /// tail starts.
+    pub fn frozen_slots(&self) -> u64 {
+        self.groups.iter().filter(|g| g.dropped_tx.is_none()).map(GroupMeta::end_slot).max().unwrap_or(0)
+    }
+
+    /// The groups no transaction has dropped, in slot order.
+    pub fn live(&self) -> impl Iterator<Item = &GroupMeta> {
+        let mut live: Vec<&GroupMeta> = self.groups.iter().filter(|g| g.dropped_tx.is_none()).collect();
+        live.sort_by_key(|g| g.first_slot);
+        live.into_iter()
+    }
+
     /// Replays a manifest file's bytes. A torn tail (a crash mid-append) is
     /// dropped; damage followed by an intact record is refused.
     pub fn replay(bytes: &[u8]) -> Result<Manifest, String> {
@@ -193,9 +228,13 @@ impl Manifest {
                     let seg_len = c.u64()?;
                     let rows = c.u32()?;
                     let created_tx = c.u64()?;
+                    let first_slot = c.u64()?;
+                    let slots = c.u64()?;
                     let n = u16::from_le_bytes(c.take(2)?.try_into().unwrap()) as usize;
                     let mut columns = Vec::with_capacity(n);
+                    let mut fields = Vec::with_capacity(n);
                     for _ in 0..n {
+                        fields.push(c.u64()?);
                         let offset = c.u32()?;
                         let len = c.u32()?;
                         let encoding = Encoding::from_u8(c.u8()?)?;
@@ -219,7 +258,18 @@ impl Manifest {
                     if groups.iter().any(|g| g.id == id) {
                         return Err(format!("row group {id} added twice"));
                     }
-                    groups.push(GroupMeta { id, seg_offset, seg_len, rows, created_tx, dropped_tx: None, columns });
+                    groups.push(GroupMeta {
+                        id,
+                        seg_offset,
+                        seg_len,
+                        rows,
+                        created_tx,
+                        dropped_tx: None,
+                        first_slot,
+                        slots,
+                        fields,
+                        columns,
+                    });
                 }
                 KIND_DROP => {
                     let id = c.u64()?;
@@ -254,7 +304,18 @@ mod tests {
         for (m, c) in metas.iter().zip(&cols) {
             assert_eq!(&decode_column(&bytes, m).unwrap(), c);
         }
-        let g = GroupMeta { id: 1, seg_offset: 0, seg_len: bytes.len() as u64, rows: 100, created_tx: 42, dropped_tx: None, columns: metas };
+        let g = GroupMeta {
+            id: 1,
+            seg_offset: 0,
+            seg_len: bytes.len() as u64,
+            rows: 100,
+            created_tx: 42,
+            dropped_tx: None,
+            first_slot: 0,
+            slots: 104,
+            fields: vec![3, 7],
+            columns: metas,
+        };
         let mut log = add_record(&g).unwrap();
         log.extend(drop_record(1, 50));
         let mut g2 = g.clone();
@@ -269,5 +330,9 @@ mod tests {
         assert_eq!(m.groups[1], g2);
         assert_eq!(m.next_id(), 3);
         assert_eq!(m.groups[0].columns[0].stats.int_range, Some((0, 99)));
+        assert_eq!(m.groups[1].fields, vec![3, 7]);
+        // Group 1 is dropped: only group 2 counts toward the frozen slots.
+        assert_eq!(m.frozen_slots(), 104);
+        assert_eq!(m.live().count(), 1);
     }
 }

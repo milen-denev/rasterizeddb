@@ -861,6 +861,12 @@ where
             failure = Some((sqlstate_for(&e), e));
         }
     }
+    // A columnar table's committed rows frozen into row groups now, so the
+    // load is read column by column at once (`core::columnar::store`).
+    #[cfg(feature = "columnar")]
+    if failure.is_none() && state.transaction.is_none() {
+        crate::core::columnar::freeze_after_load(database, &real).await;
+    }
     Ok(match failure {
         None => Ok(written),
         Some(e) => Err(e),

@@ -587,6 +587,11 @@ pub enum SpecialTable {
     Ledger,
     /// A secret vault (itself a ledger table, of a fixed shape).
     Vault,
+    /// A columnar table (`USING columnar`, `core::columnar`): its rows also
+    /// frozen into compressed row groups. Not licensed and not guarded by
+    /// the ledger hooks ([`SpecialTable::is_special`] is false for it); a
+    /// build without the `columnar` feature refuses its header.
+    Columnar,
 }
 
 impl SpecialTable {
@@ -598,6 +603,7 @@ impl SpecialTable {
             SpecialTable::None => is_immutable as u8,
             SpecialTable::Ledger => b'L',
             SpecialTable::Vault => b'V',
+            SpecialTable::Columnar => b'C',
         }
     }
 
@@ -610,6 +616,12 @@ impl SpecialTable {
             1 => Ok((true, SpecialTable::None)),
             b'L' => Ok((false, SpecialTable::Ledger)),
             b'V' => Ok((false, SpecialTable::Vault)),
+            #[cfg(feature = "columnar")]
+            b'C' => Ok((false, SpecialTable::Columnar)),
+            #[cfg(not(feature = "columnar"))]
+            b'C' => Err("the table is a columnar table, and this build has no columnar support \
+                         (Cargo feature `columnar`)"
+                .to_string()),
             other => Err(format!(
                 "the table's header records kind {other:#04x}, which this build does not know; \
                  it was written by a later build"
@@ -617,8 +629,14 @@ impl SpecialTable {
         }
     }
 
+    /// A licensed kind the ledger hooks guard: a ledger table or a vault.
     pub fn is_special(self) -> bool {
-        self != SpecialTable::None
+        matches!(self, SpecialTable::Ledger | SpecialTable::Vault)
+    }
+
+    /// A columnar table (`USING columnar`).
+    pub fn is_columnar(self) -> bool {
+        self == SpecialTable::Columnar
     }
 }
 

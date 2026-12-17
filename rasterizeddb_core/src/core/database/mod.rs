@@ -5052,6 +5052,7 @@ impl Database {
             SpecialTable::None => return Ok(()),
             SpecialTable::Ledger => incompat::LEDGER_V1,
             SpecialTable::Vault => incompat::VAULT_V1,
+            SpecialTable::Columnar => incompat::COLUMNAR_V1,
         };
         match self.location.as_deref() {
             Some(root) => incompat::require(std::path::Path::new(root), flag),
@@ -5808,6 +5809,9 @@ async fn write_schema_sidecars(
     if ct.special.is_special() {
         schema.special = ct.special;
         schema.ledger_policy = ct.ledger_policy.clone();
+        schema.rewrite_header(io_schema.clone()).await?;
+    } else if ct.special.is_columnar() {
+        schema.special = ct.special;
         schema.rewrite_header(io_schema.clone()).await?;
     }
     Ok(())
