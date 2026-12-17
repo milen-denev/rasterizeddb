@@ -12428,6 +12428,39 @@ where
     };
     let stmt = catalog.as_ref().map(|c| c.rewritten.as_str()).unwrap_or(stmt);
 
+    // A query over columnar tables, whole, to the vectorised engine
+    // (`core::columnar::exec`), before the passes below split its subqueries,
+    // CTEs and derived tables into statements of their own. It declines
+    // anything it does not answer, and the statement goes on as before.
+    #[cfg(feature = "columnar")]
+    if catalog.is_none()
+        && crate::core::columnar::exec::may_answer(stmt)
+        && let Some(answer) = Box::pin(crate::core::columnar::exec::try_run_described(database, stmt)).await
+    {
+        return match answer {
+            Ok(d) => {
+                send_engine_response(
+                    state,
+                    stream,
+                    stmt,
+                    d.rows,
+                    PurposeKind::QueryRows,
+                    Some(std::borrow::Cow::Owned(d.fields)),
+                    Some(&d.scales),
+                    result_formats,
+                    omit_description,
+                )
+                .await
+            }
+            Err(e) => {
+                let mut frame = vec![3u8];
+                frame.extend_from_slice(e.as_bytes());
+                send_engine_response(state, stream, stmt, frame, PurposeKind::QueryRows, None, None, result_formats, omit_description)
+                    .await
+            }
+        };
+    }
+
     // An outer column a subquery names bare, qualified by its relation
     // (`rql::outer_columns`), so the correlated passes below find it.
     let qualified_outer;

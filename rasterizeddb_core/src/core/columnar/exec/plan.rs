@@ -1445,3 +1445,99 @@ fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr), _star: &mut bool) {
         walk_query(&q, f, &mut inner_star);
     }
 }
+
+/// The decimal places each output column of `plan` is shown at, as the
+/// row executor and PostgreSQL show them: a column read through keeps its
+/// stored scale, and so do `SUM`/`MIN`/`MAX` of one; `AVG` has sixteen;
+/// `+`/`-` the larger of its sides', `*` their sum (at most the engine's);
+/// anything else the engine's. Only DECIMAL columns use theirs.
+pub fn output_scales(plan: &Plan) -> Vec<u32> {
+    scales_of(plan).into_iter().map(|s| s.unwrap_or(DEC_SCALE)).collect()
+}
+
+fn scales_of(plan: &Plan) -> Vec<Option<u32>> {
+    match plan {
+        Plan::Scan { table, cols, .. } => cols
+            .iter()
+            .map(|&c| {
+                let f = &table.fields[c];
+                match f.ty {
+                    Ty::Dec => Some(f.scale),
+                    Ty::Int => Some(0),
+                    _ => None,
+                }
+            })
+            .collect(),
+        Plan::Filter { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Distinct { input } => {
+            scales_of(input)
+        }
+        Plan::Project { input, exprs } => {
+            let inner = scales_of(input);
+            exprs.iter().map(|e| expr_scale(e, &inner)).collect()
+        }
+        Plan::Join { left, right, kind, .. } => {
+            let mut s = scales_of(left);
+            if !matches!(kind, JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware) {
+                s.extend(scales_of(right));
+            }
+            s
+        }
+        Plan::Agg { input, keys, aggs } => {
+            let inner = scales_of(input);
+            let mut s: Vec<Option<u32>> = keys.iter().map(|k| expr_scale(k, &inner)).collect();
+            for a in aggs {
+                s.push(match a.f {
+                    AggF::CountStar | AggF::Count => Some(0),
+                    AggF::Avg => Some(16),
+                    AggF::Sum | AggF::Min | AggF::Max => a.arg.as_ref().and_then(|x| expr_scale(x, &inner)),
+                });
+            }
+            s
+        }
+        Plan::One => Vec::new(),
+        Plan::Union { inputs, .. } => inputs.first().map(scales_of).unwrap_or_default(),
+    }
+}
+
+fn expr_scale(e: &BE, input: &[Option<u32>]) -> Option<u32> {
+    use super::expr::Arith;
+    if e.ty == Ty::Int {
+        return Some(0);
+    }
+    if e.ty != Ty::Dec {
+        return None;
+    }
+    match &e.k {
+        K::Col(i) => input.get(*i).copied().flatten(),
+        K::Neg(x) => expr_scale(x, input),
+        K::Lit(Scalar::Dec(v)) => {
+            let mut s = DEC_SCALE;
+            let mut v = *v;
+            while s > 0 && v % 10 == 0 {
+                v /= 10;
+                s -= 1;
+            }
+            Some(s)
+        }
+        K::Lit(Scalar::Int(_)) => Some(0),
+        K::Arith(op, a, b) => {
+            let (x, y) = (expr_scale(a, input)?, expr_scale(b, input)?);
+            match op {
+                Arith::Add | Arith::Sub => Some(x.max(y)),
+                Arith::Mul => Some((x + y).min(DEC_SCALE)),
+                _ => None,
+            }
+        }
+        K::Case(arms, otherwise) => {
+            let mut s = 0;
+            for (_, v) in arms {
+                s = s.max(expr_scale(v, input)?);
+            }
+            if let Some(o) = otherwise {
+                s = s.max(expr_scale(o, input)?);
+            }
+            Some(s)
+        }
+        _ => None,
+    }
+}

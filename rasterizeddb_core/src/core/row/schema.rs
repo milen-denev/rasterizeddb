@@ -603,7 +603,11 @@ impl SpecialTable {
             SpecialTable::None => is_immutable as u8,
             SpecialTable::Ledger => b'L',
             SpecialTable::Vault => b'V',
-            SpecialTable::Columnar => b'C',
+            SpecialTable::Columnar => {
+                #[cfg(feature = "columnar")]
+                crate::core::columnar::exec::note_columnar();
+                b'C'
+            }
         }
     }
 
@@ -617,7 +621,10 @@ impl SpecialTable {
             b'L' => Ok((false, SpecialTable::Ledger)),
             b'V' => Ok((false, SpecialTable::Vault)),
             #[cfg(feature = "columnar")]
-            b'C' => Ok((false, SpecialTable::Columnar)),
+            b'C' => {
+                crate::core::columnar::exec::note_columnar();
+                Ok((false, SpecialTable::Columnar))
+            }
             #[cfg(not(feature = "columnar"))]
             b'C' => Err("the table is a columnar table, and this build has no columnar support \
                          (Cargo feature `columnar`)"

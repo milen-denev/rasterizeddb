@@ -68,6 +68,57 @@ fn decline<T>(sql: &str, why: &str) -> Option<T> {
 /// [`DECIMAL_SCALE`](crate::core::value_codec::DECIMAL_SCALE) and rounds to
 /// them on the way out. `None` leaves every column at that scale.
 pub async fn try_run(database: &Arc<Database>, sql: &str, scales: Option<Vec<u32>>) -> Option<Result<Vec<u8>, String>> {
+    let scales = match scales {
+        Some(s) => Scales::Given(s),
+        // Described without scales: every DECIMAL at the engine's.
+        None => Scales::Engine,
+    };
+    Some(answer(database, sql, Some(scales)).await?.map(|a| a.rows))
+}
+
+/// A statement's answer with the description it goes out under: the
+/// columns' names and types, and the decimal places of each.
+pub struct Described {
+    pub rows: Vec<u8>,
+    pub fields: Vec<(String, DbType)>,
+    pub scales: Vec<u32>,
+}
+
+enum Scales {
+    /// The caller's (the description it already sent).
+    Given(Vec<u32>),
+    Engine,
+}
+
+/// Set once a columnar table's schema has been read or written in this
+/// process: until then no statement is parsed for the engine.
+static ANY_COLUMNAR: AtomicBool = AtomicBool::new(false);
+
+pub fn note_columnar() {
+    ANY_COLUMNAR.store(true, Ordering::Relaxed);
+}
+
+/// Whether `sql` is worth handing to the engine whole, before the statement
+/// path splits it: the engine is on, a columnar table exists, and the text
+/// is a query (`SELECT`, `WITH`, `(`). Cheap; the engine itself decides.
+pub fn may_answer(sql: &str) -> bool {
+    if !ANY_COLUMNAR.load(Ordering::Relaxed) || !enabled() {
+        return false;
+    }
+    let t = sql.trim_start();
+    t.starts_with('(')
+        || t.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("select"))
+        || t.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("with"))
+}
+
+/// [`try_run`] for a caller that describes the result from what the engine
+/// says (the PostgreSQL protocol's statement path, before the rewrites that
+/// would split the statement): scales as [`plan::output_scales`] gives them.
+pub async fn try_run_described(database: &Arc<Database>, sql: &str) -> Option<Result<Described, String>> {
+    answer(database, sql, None).await
+}
+
+async fn answer(database: &Arc<Database>, sql: &str, given: Option<Scales>) -> Option<Result<Described, String>> {
     if !enabled() {
         return None;
     }
@@ -111,20 +162,25 @@ pub async fn try_run(database: &Arc<Database>, sql: &str, scales: Option<Vec<u32
             Err(e) => return decline(&sql_owned, &e),
         };
         let shape = planned.plan.shape();
+        let scales = match given {
+            Some(Scales::Given(s)) => s,
+            Some(Scales::Engine) => vec![crate::core::value_codec::DECIMAL_SCALE; shape.len()],
+            None => plan::output_scales(&planned.plan),
+        };
+        let fields: Vec<(String, DbType)> =
+            planned.names.iter().cloned().zip(shape.iter().map(|(_, db)| db.clone())).collect();
         let batches = match run::run(&planned.plan, &ctx) {
             Ok(b) => b,
             Err(e) => return Some(Err(e)),
         };
         let mut all = Batch::concat(batches, &shape);
-        if let Some(scales) = &scales {
-            for (col, scale) in all.cols.iter_mut().zip(scales) {
-                value::rescale_out(col, *scale);
-            }
+        for (col, scale) in all.cols.iter_mut().zip(&scales) {
+            value::rescale_out(col, *scale);
         }
         let mut out = vec![2u8];
         put_rows(&mut out, &all);
         ANSWERED.fetch_add(1, Ordering::Relaxed);
-        Some(Ok(out))
+        Some(Ok(Described { rows: out, fields, scales }))
     })
     .await;
     joined.unwrap_or_else(|e| Some(Err(format!("columnar engine: {e}"))))
