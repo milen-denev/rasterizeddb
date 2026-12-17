@@ -824,11 +824,7 @@ fn key_tests(table: &RowTable, made: &Batch, made_keys: &[BE], keys: &[BE]) -> V
         .zip(keys)
         .filter_map(|(m, k)| {
             let (Data::I64(v), nulls) = (&made.cols[int(m)?].data, made.cols[int(m)?].nulls.as_deref()) else { return None };
-            let mut t = IntTable::over(v, nulls);
-            for (i, x) in v.iter().enumerate().filter(|(i, _)| !nulls.is_some_and(|n| n[*i])) {
-                t.insert(*x, i as u32);
-            }
-            Some(KeyTest { col: int(k)?, table: Arc::new(t) })
+            Some(KeyTest { col: int(k)?, table: Arc::new(IntTable::new(v, nulls, None).0) })
         })
         .collect()
 }
@@ -1052,6 +1048,92 @@ fn parts(live: &[&crate::core::columnar::group::GroupMeta], cut: bool) -> Vec<Pa
     out
 }
 
+/// Leaves in `m` the bits that `with` has too.
+fn and(m: &mut [u64], with: &[u64]) {
+    m.iter_mut().zip(with).for_each(|(a, b)| *a &= b);
+}
+
+/// Leaves in `part`, the bits of the rows from `start` on, those of the rows
+/// `at` that `held` has a bit for.
+fn only(part: &mut [u64], start: usize, at: &[u32], held: &[u64]) {
+    part.fill(0);
+    for (i, r) in at.iter().enumerate() {
+        let r = *r as usize - start;
+        part[r / 64] |= (held[i / 64] >> (i % 64) & 1) << (r % 64);
+    }
+}
+
+/// A key test of a scan: rows whose key the join above has none of leave
+/// `mask` and are not read further. One that lets most rows by is given up.
+#[allow(clippy::too_many_arguments)]
+fn key_test(
+    t: &KeyTest,
+    table: &TableMeta,
+    cols: &[usize],
+    readers: &[Option<chunk::IntReader<'_>>],
+    raw: &mut Vec<Option<Raw>>,
+    decode_raw: &mut impl FnMut(usize, &mut Vec<Option<Raw>>) -> Result<bool, String>,
+    n: usize,
+    m: &mut [u64],
+    holds: &mut [u64],
+) -> Result<(), String> {
+    if readers[t.col].is_none() && !decode_raw(t.col, raw)? {
+        return Ok(());
+    }
+    let (mut tried, mut kept) = (0u32, 0u32);
+    let mut buf: Vec<i64> = Vec::new();
+    for start in (0..n).step_by(MORSEL) {
+        let len = MORSEL.min(n - start);
+        let part = &mut m[start / 64..(start + len).div_ceil(64)];
+        let before: u32 = part.iter().map(|w| w.count_ones()).sum();
+        if before == 0 {
+            continue;
+        }
+        // Few rows left of these: theirs alone.
+        if (before as usize) * 8 < len
+            && let Some(r) = &readers[t.col]
+            && r.validity().is_none()
+        {
+            let mut at: Vec<u32> = Vec::with_capacity(before as usize);
+            vec64::positions(kernels(), part, len, &mut at);
+            at.iter_mut().for_each(|i| *i += start as u32);
+            buf.clear();
+            r.gather(&at, &mut buf).map_err(|e| format!("{}.{}: {e}", table.name, table.fields[cols[t.col]].name))?;
+            let held = &mut holds[..at.len().div_ceil(64)];
+            t.table.contains(&buf, held);
+            only(part, start, &at, held);
+            continue;
+        }
+        let (keys, validity) = match &readers[t.col] {
+            Some(r) => {
+                r.range(start, len, &mut buf).map_err(|e| format!("{}.{}: {e}", table.name, table.fields[cols[t.col]].name))?;
+                (&buf[..], r.validity())
+            }
+            None => {
+                let (v, validity) = raw[t.col].as_ref().unwrap().parts();
+                (&v[start..start + len], validity)
+            }
+        };
+        t.table.contains(keys, &mut holds[..part.len()]);
+        and(part, &holds[..part.len()]);
+        if let Some(val) = validity {
+            and(part, &val.words[start / 64..]);
+        }
+        tried += before;
+        kept += part.iter().map(|w| w.count_ones()).sum::<u32>();
+        if tried >= 4 * MORSEL as u32 && kept > tried / 4 * 3 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a key test is worth making before the filter's dearer parts: the
+/// join has few of the keys there are between its smallest and largest.
+fn picky(t: &KeyTest) -> bool {
+    t.table.range().is_some_and(|(lo, hi)| (hi as i128 - lo as i128 + 1) >= t.table.len() as i128 * 8)
+}
+
 /// One part of a row group of a scan: its wanted chunks (value, then NULL
 /// flag) filtered, and the rows that pass handed to `sink` a batch at a
 /// time.
@@ -1108,10 +1190,10 @@ fn scan_group(
         pack::fill_ones(&mut m, n);
         m
     };
-    let and = |m: &mut [u64], with: &[u64]| m.iter_mut().zip(with).for_each(|(a, b)| *a &= b);
     let mut mask: Option<Vec<u64>> = None;
     let mut holds = vec![0u64; words];
     let mut rest: Vec<&BE> = Vec::new();
+    let mut pairs: Vec<(usize, super::expr::Cmp, usize)> = Vec::new();
     for c in conjuncts {
         match raw_pred(c, table, cols) {
             Some(RawPred::Never) => {
@@ -1137,35 +1219,59 @@ fn scan_group(
                 }
             }
             _ => {
-                // Two integer columns of one scale compared row by row.
+                // Two integer columns of one scale, compared row by row.
                 if let super::expr::K::Cmp(op, l, r) = &c.k
                     && let (super::expr::K::Col(i), super::expr::K::Col(j)) = (&l.k, &r.k)
-                    && let (Some(a), Some(b)) = (&readers[*i], &readers[*j])
+                    && readers[*i].is_some()
+                    && readers[*j].is_some()
                     && table.fields[cols[*i]].ty == table.fields[cols[*j]].ty
                     && (l.ty, r.ty) == (table.fields[cols[*i]].ty, table.fields[cols[*j]].ty)
                     && table.fields[cols[*i]].scale == table.fields[cols[*j]].scale
                 {
-                    let m = mask.get_or_insert_with(all);
-                    let (mut x, mut y) = (Vec::new(), Vec::new());
-                    for start in (0..n).step_by(MORSEL) {
-                        let len = MORSEL.min(n - start);
-                        let part = &mut m[start / 64..(start + len).div_ceil(64)];
-                        if part.iter().all(|w| *w == 0) {
-                            continue;
-                        }
-                        let err = |e: String| format!("{}: {e}", table.name);
-                        a.range(start, len, &mut x).map_err(err)?;
-                        b.range(start, len, &mut y).map_err(err)?;
-                        vec64::compare_cols(kernels(), &x, op.kernel(), &y, &mut holds[..part.len()]);
-                        and(part, &holds[..part.len()]);
-                        for val in [a.validity(), b.validity()].into_iter().flatten() {
-                            and(part, &val.words[start / 64..]);
-                        }
-                    }
+                    pairs.push((*i, *op, *j));
                     continue;
                 }
                 rest.push(c)
             }
+        }
+    }
+    // What the joins above leave, where that is little; then two columns
+    // compared, at the rows still in question where they are few.
+    for t in tests.iter().filter(|t| picky(t)) {
+        key_test(t, table, cols, &readers, &mut raw, &mut decode_raw, n, mask.get_or_insert_with(all), &mut holds)?;
+    }
+    for (i, op, j) in pairs {
+        let (a, b) = (readers[i].as_ref().expect("checked above"), readers[j].as_ref().expect("checked above"));
+        let m = mask.get_or_insert_with(all);
+        let err = |e: String| format!("{}: {e}", table.name);
+        let (mut x, mut y, mut at) = (Vec::new(), Vec::new(), Vec::new());
+        for start in (0..n).step_by(MORSEL) {
+            let len = MORSEL.min(n - start);
+            let part = &mut m[start / 64..(start + len).div_ceil(64)];
+            let left: u32 = part.iter().map(|w| w.count_ones()).sum();
+            if left == 0 {
+                continue;
+            }
+            for val in [a.validity(), b.validity()].into_iter().flatten() {
+                and(part, &val.words[start / 64..]);
+            }
+            if (left as usize) * 8 < len {
+                at.clear();
+                vec64::positions(kernels(), part, len, &mut at);
+                at.iter_mut().for_each(|i| *i += start as u32);
+                x.clear();
+                y.clear();
+                a.gather(&at, &mut x).map_err(err)?;
+                b.gather(&at, &mut y).map_err(err)?;
+                let held = &mut holds[..at.len().div_ceil(64)];
+                vec64::compare_cols(kernels(), &x, op.kernel(), &y, held);
+                only(part, start, &at, held);
+                continue;
+            }
+            a.range(start, len, &mut x).map_err(err)?;
+            b.range(start, len, &mut y).map_err(err)?;
+            vec64::compare_cols(kernels(), &x, op.kernel(), &y, &mut holds[..part.len()]);
+            and(part, &holds[..part.len()]);
         }
     }
     // A conjunct over one dictionary-coded text column: decided once
@@ -1239,63 +1345,8 @@ fn scan_group(
             *w &= pass.iter().enumerate().fold(0u64, |b, (i, p)| b | (*p as u64) << i);
         }
     }
-    // Keys a join above asks for: rows whose key it has none of are not
-    // read further. A test that lets most rows by is given up.
-    for t in tests {
-        if readers[t.col].is_none() && !decode_raw(t.col, &mut raw)? {
-            continue;
-        }
-        let m = mask.get_or_insert_with(all);
-        let (mut tried, mut kept) = (0u32, 0u32);
-        let mut buf: Vec<i64> = Vec::new();
-        for start in (0..n).step_by(MORSEL) {
-            let len = MORSEL.min(n - start);
-            let part = &mut m[start / 64..(start + len).div_ceil(64)];
-            let before: u32 = part.iter().map(|w| w.count_ones()).sum();
-            if before == 0 {
-                continue;
-            }
-            // Few rows left of these: theirs alone.
-            if (before as usize) * 8 < len
-                && let Some(r) = &readers[t.col]
-                && r.validity().is_none()
-            {
-                let mut at: Vec<u32> = Vec::with_capacity(before as usize);
-                vec64::positions(kernels(), part, len, &mut at);
-                at.iter_mut().for_each(|i| *i += start as u32);
-                buf.clear();
-                r.gather(&at, &mut buf).map_err(|e| format!("{}.{}: {e}", table.name, table.fields[cols[t.col]].name))?;
-                let held = &mut holds[..at.len().div_ceil(64)];
-                t.table.contains(&buf, held);
-                part.iter_mut().for_each(|w| *w = 0);
-                for (i, r) in at.iter().enumerate().filter(|(i, _)| held[i / 64] >> (i % 64) & 1 == 1) {
-                    let _ = i;
-                    let r = *r as usize - start;
-                    part[r / 64] |= 1 << (r % 64);
-                }
-                continue;
-            }
-            let (keys, validity) = match &readers[t.col] {
-                Some(r) => {
-                    r.range(start, len, &mut buf).map_err(|e| format!("{}.{}: {e}", table.name, table.fields[cols[t.col]].name))?;
-                    (&buf[..], r.validity())
-                }
-                None => {
-                    let (v, validity) = raw[t.col].as_ref().unwrap().parts();
-                    (&v[start..start + len], validity)
-                }
-            };
-            t.table.contains(keys, &mut holds[..part.len()]);
-            and(part, &holds[..part.len()]);
-            if let Some(val) = validity {
-                and(part, &val.words[start / 64..]);
-            }
-            tried += before;
-            kept += part.iter().map(|w| w.count_ones()).sum::<u32>();
-            if tried >= 4 * MORSEL as u32 && kept > tried / 4 * 3 {
-                break;
-            }
-        }
+    for t in tests.iter().filter(|t| !picky(t)) {
+        key_test(t, table, cols, &readers, &mut raw, &mut decode_raw, n, mask.get_or_insert_with(all), &mut holds)?;
     }
     let sel: Option<Vec<u32>> = mask.filter(|m| m.iter().map(|w| w.count_ones() as usize).sum::<usize>() < n).map(|m| {
         let mut s = Vec::new();
@@ -2359,6 +2410,10 @@ struct Partial {
     accs: Vec<Acc>,
 }
 
+/// Groups by dictionary codes: the keys' dictionaries, and the group of each
+/// combination of codes ([`NONE`]: not met yet).
+type Coded = (Vec<Arc<StrVec>>, Vec<u32>);
+
 impl Partial {
     fn new(aggs: &[AggSpec]) -> Self {
         Partial {
@@ -2597,12 +2652,21 @@ fn aggregate_pieces(
     let (shared, cse_aggs) = share_args(aggs, width);
     let aggs_in: &[AggSpec] = &cse_aggs;
     // MIN and MAX share one accumulator kind; which one is the spec's.
-    let mut partials: Vec<Partial> = try_par((0..pieces).collect(), |i| {
+    //
+    // A piece goes on with the groups of one that is done, so that there are
+    // no more sets of groups than workers; but not where each piece has
+    // integer keys of its own, which are final as they are (rows stored in
+    // key order), nor where floats are added, whose sum is that of one order
+    // of the pieces.
+    let floats = aggs_in.iter().any(|a| a.arg.as_ref().is_some_and(|x| x.ty == Ty::F64));
+    let idle: Mutex<(Vec<(Partial, Coded)>, bool)> = Mutex::new((Vec::new(), !int_key && !floats));
+    let own: Vec<Option<Partial>> = try_par((0..pieces).collect(), |i| {
         let aggs = aggs_in;
-        let mut p = Partial::new(aggs);
-        // Groups by dictionary codes: the keys' dictionaries, and the group
-        // of each combination of codes (`u32::MAX`: not met yet).
-        let mut coded: (Vec<Arc<StrVec>>, Vec<u32>) = Default::default();
+        let on = {
+            let mut idle = idle.lock().unwrap_or_else(|e| e.into_inner());
+            if idle.1 { idle.0.pop() } else { None }
+        };
+        let (mut p, mut coded) = on.unwrap_or_else(|| (Partial::new(aggs), Coded::default()));
         // A morsel at a time: what each one computes stays in cache.
         make(i, &mut |piece| {
           for mut b in morsels(piece) {
@@ -2671,8 +2735,20 @@ fn aggregate_pieces(
           }
           Ok(())
         })?;
-        Ok(p)
+        if floats {
+            return Ok(Some(p));
+        }
+        let mut idle = idle.lock().unwrap_or_else(|e| e.into_inner());
+        if !idle.1
+            && let Some((lo, hi)) = p.irange
+        {
+            idle.1 = idle.0.iter().any(|(q, _)| q.irange.is_some_and(|(l, h)| lo < h && l < hi));
+        }
+        idle.0.push((p, coded));
+        Ok(None)
     })?;
+    let mut partials: Vec<Partial> = own.into_iter().flatten().collect();
+    partials.extend(idle.into_inner().unwrap_or_else(|e| e.into_inner()).0.into_iter().map(|(p, _)| p));
     // Merge. Each partial's groups go to one of `parts` partitions by their
     // key's hash, and the partitions merge in parallel, each into a total of
     // its own; their groups are then listed one partition after another.

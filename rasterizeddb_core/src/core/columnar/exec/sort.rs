@@ -27,31 +27,51 @@ pub fn order(b: &Batch, keys: &[SortKey], top: Option<usize>) -> Result<Vec<u32>
     let es: Vec<BE> = keys.iter().map(|k| k.e.clone()).collect();
     let cols = eval_cols(b, &es)?;
     let cols: Vec<&Col> = cols.iter().map(|c| &**c).collect();
-    let (words, whole) = words(&cols, keys, b.rows);
-    let mut rows: Vec<(u128, u32)> = words.into_iter().zip(0..).collect();
+    let (words, used, whole) = words(&cols, keys, b.rows);
+    // Where the word says all there is to say, the row goes in below it and
+    // one number is sorted, the smaller the better.
+    let low = 32 - (b.rows as u32).leading_zeros();
+    if whole && used + low <= 64 {
+        let rows = words.into_iter().zip(0u64..).map(|(w, i)| if used == 0 { i } else { ((w >> (128 - used)) as u64) << low | i });
+        let mask = (1u64 << low) - 1;
+        return Ok(first(rows.collect(), top, u64::cmp).into_iter().map(|w| (w & mask) as u32).collect());
+    }
+    if whole && used + low <= 128 {
+        let rows = words.into_iter().zip(0u128..).map(|(w, i)| (w >> (128 - used)) << low | i);
+        let mask = (1u128 << low) - 1;
+        return Ok(first(rows.collect(), top, u128::cmp).into_iter().map(|w| (w & mask) as u32).collect());
+    }
+    let rows: Vec<(u128, u32)> = words.into_iter().zip(0..).collect();
     let cmp = |a: &(u128, u32), b: &(u128, u32)| {
         a.0.cmp(&b.0)
             .then_with(|| if whole { Ordering::Equal } else { in_full(&cols, keys, a.1 as usize, b.1 as usize) })
             .then(a.1.cmp(&b.1))
     };
+    Ok(first(rows, top, cmp).into_iter().map(|(_, i)| i).collect())
+}
+
+/// `rows` in the order of `cmp`, or the first `top` of them.
+fn first<T: Copy + Send + Sync>(mut rows: Vec<T>, top: Option<usize>, cmp: impl Fn(&T, &T) -> Ordering + Sync + Copy) -> Vec<T> {
     if let Some(n) = top.filter(|n| *n < rows.len()) {
         if n == 0 {
-            return Ok(Vec::new());
+            return Vec::new();
         }
         rows.select_nth_unstable_by(n - 1, cmp);
         rows.truncate(n);
     }
-    if rows.len() >= 1 << 16 && threads() > 1 {
-        rows = in_parts(rows, &cmp);
-    } else {
-        rows.sort_unstable_by(cmp);
+    if rows.len() >= 2 * RUN && threads() > 1 {
+        return in_parts(rows, &cmp);
     }
-    Ok(rows.into_iter().map(|(_, i)| i).collect())
+    rows.sort_unstable_by(cmp);
+    rows
 }
+
+/// Rows worth a worker's sort.
+const RUN: usize = 4096;
 
 /// Sorted in parts, then merged two and two, each step over all workers.
 fn in_parts<T: Copy + Send + Sync>(rows: Vec<T>, cmp: &(impl Fn(&T, &T) -> Ordering + Sync)) -> Vec<T> {
-    let per = rows.len().div_ceil(threads().next_power_of_two());
+    let per = rows.len().div_ceil(threads().min(rows.len() / RUN).next_power_of_two());
     let mut runs: Vec<Vec<T>> = par_map(rows.chunks(per).collect(), |c| {
         let mut v = c.to_vec();
         v.sort_unstable_by(cmp);
@@ -203,16 +223,16 @@ fn ranks(c: &Col) -> Ranks {
     }
 }
 
-/// Every row's word, and whether rows of equal words are equal in every
-/// key.
-fn words(cols: &[&Col], keys: &[SortKey], rows: usize) -> (Vec<u128>, bool) {
+/// Every row's word, how many of its upper bits are in use, and whether
+/// rows of equal words are equal in every key.
+fn words(cols: &[&Col], keys: &[SortKey], rows: usize) -> (Vec<u128>, u32, bool) {
     let mut out = vec![0u128; rows];
     let mut left = 128u32;
     for (c, k) in cols.iter().zip(keys) {
         let nulls = c.nulls.as_ref().filter(|n| n.iter().any(|x| *x));
         if let Some(n) = nulls {
             if left == 0 {
-                return (out, false);
+                return (out, 128, false);
             }
             left -= 1;
             // A NULL's bit is the lower one when NULLs come first.
@@ -236,8 +256,8 @@ fn words(cols: &[&Col], keys: &[SortKey], rows: usize) -> (Vec<u128>, bool) {
         }
         // Past a key that is not whole nothing may be decided.
         if cut > 0 || !r.whole {
-            return (out, false);
+            return (out, 128 - left, false);
         }
     }
-    (out, true)
+    (out, 128 - left, true)
 }

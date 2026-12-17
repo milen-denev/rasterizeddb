@@ -13,6 +13,7 @@ pub mod expr;
 mod keys;
 pub mod plan;
 mod pool;
+pub use pool::quiet;
 mod prune;
 pub mod run;
 mod sort;
@@ -170,6 +171,7 @@ async fn answer(database: &Arc<Database>, sql: &str, given: Option<Scales>) -> O
     let handle = tokio::runtime::Handle::current();
     let sql_owned = sql.to_string();
     let joined = tokio::task::spawn_blocking(move || {
+        crate::idle_trim::columnar_statement();
         let ctx = run::Ctx::new(handle);
         let mut q = q;
         let planner = Planner { catalog: &catalog, wanted };
@@ -389,7 +391,8 @@ fn prepare_expr(e: &mut Expr, ctes: &[Cte], planner: &Planner, ctx: &run::Ctx) -
                 if shape.len() != 1 {
                     return Err("42601: subquery must return only one column".into());
                 }
-                let batches = run::run(&planned.plan, ctx)?;
+                let plan = prune::prune_all(plan::optimize(planned.plan));
+                let batches = run::run(&plan, ctx)?;
                 let all = Batch::concat(batches, &shape);
                 if all.rows > 1 {
                     return Err("21000: more than one row returned by a subquery used as an expression".into());

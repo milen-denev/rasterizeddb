@@ -11,6 +11,7 @@
 use std::sync::{Arc, LazyLock};
 
 use hashbrown::HashMap;
+use rasterizeddb_asm::rank::Ranks;
 use rasterizeddb_asm::table::KeyTable;
 use rasterizeddb_asm::{hash, probe, vec64};
 
@@ -295,21 +296,36 @@ impl Groups {
 
 // --------------------------------------------------------------- tables
 
-/// Integer keys, each with the first row that has it. Keys in a range at
-/// most a few times their count (ids, dates) are an array indexed by the
-/// key's distance from the smallest, with no hashing; others a hash table.
+/// Integer keys, each with the first row that has it.
 pub struct IntTable {
-    dense: Option<(i64, Vec<u32>)>,
-    sparse: KeyTable<u64>,
+    heads: Heads,
     /// The smallest key, and a bit for each from it to the largest, where
     /// they lie close enough for that: what [`Self::contains`] asks.
     set: Option<(i64, Vec<u32>)>,
     range: Option<(i64, i64)>,
+    rows: usize,
 }
 
+/// How a key's first row is found.
+enum Heads {
+    /// In an array, by the key's distance from the smallest.
+    Dense(i64, Vec<u32>),
+    /// By the key's number among the keys in order ([`Ranks`]): the row
+    /// itself where the rows are in that order, else its place in the list
+    /// of first rows.
+    Rank(Ranks, Option<Vec<u32>>),
+    /// In a hash table: the keys lie too far apart.
+    Sparse(KeyTable<u64>),
+}
+
+/// Keys from which on their numbers pay for being counted.
+const MANY: usize = 4096;
+
 impl IntTable {
-    /// Room for the keys `v`, those of NULL rows aside.
-    pub fn over(v: &[i64], nulls: Option<&[bool]>) -> IntTable {
+    /// A table of the keys `v`, those of NULL rows aside, and whether each
+    /// key is there once. With `next`, after every row the next one with its
+    /// key is noted there, so that a key's rows are a chain in row order.
+    pub fn new(v: &[i64], nulls: Option<&[bool]>, mut next: Option<&mut [u32]>) -> (IntTable, bool) {
         let (lo, hi) = match nulls {
             None => vec64::min_max(kernels(), v),
             Some(n) => v
@@ -319,61 +335,102 @@ impl IntTable {
                 .fold((i64::MAX, i64::MIN), |(lo, hi), (k, _)| (lo.min(*k), hi.max(*k))),
         };
         if lo > hi {
-            return IntTable { dense: None, sparse: KeyTable::with_capacity(0), set: None, range: None };
+            let heads = Heads::Sparse(KeyTable::with_capacity(0));
+            return (IntTable { heads, set: None, range: None, rows: 0 }, true);
         }
         let span = hi as i128 - lo as i128 + 1;
         let n = v.len() as i128;
-        // At most 32 MiB of bits, and no more than a few lines a key.
-        let set = (span <= (n * 1024 + 65_536).min(1 << 28)).then(|| (lo, vec![0u32; (span as usize).div_ceil(32)]));
-        let (dense, keys) = if span <= n * 4 + 1024 { (Some((lo, vec![NONE; span as usize])), 0) } else { (None, v.len()) };
-        IntTable { dense, sparse: KeyTable::with_capacity(keys), set, range: Some((lo, hi)) }
-    }
-
-    /// Makes `row` the first row of `k` (one of the keys it was made
-    /// over); the one that was, if any.
-    #[inline]
-    pub fn insert(&mut self, k: i64, row: u32) -> Option<u32> {
-        if let Some((lo, set)) = &mut self.set {
-            let at = k.wrapping_sub(*lo) as u64 as usize;
-            set[at / 32] |= 1 << (at % 32);
-        }
-        match &mut self.dense {
-            Some((lo, heads)) => {
-                let was = std::mem::replace(&mut heads[k.wrapping_sub(*lo) as u64 as usize], row);
-                (was != NONE).then_some(was)
+        // At most 32 MiB of bits and no more than a few lines a key, or
+        // eight bytes a key however many there are.
+        let bits = span <= (n * 1024 + 65_536).min(1 << 28) || span <= n * 64;
+        let held = |i: &usize| !nulls.is_some_and(|n| n[*i]);
+        let mut unique = true;
+        let mut note = |was: u32, i: usize| {
+            if was != NONE {
+                unique = false;
+                if let Some(next) = &mut next {
+                    next[i] = was;
+                }
             }
-            None => self.sparse.entry(k as u64, row).map(|v| std::mem::replace(v, row)),
+        };
+        // (From the last row to the first, so that the chains are in order.)
+        let rows = (0..v.len()).rev().filter(held);
+        let mut set = None;
+        let heads = if v.len() >= MANY && span <= n * 128 {
+            let mut ranks = Ranks::over(lo, hi);
+            rows.clone().for_each(|i| ranks.add(v[i]));
+            set = Some((lo, ranks.bits()));
+            ranks.seal();
+            let in_order = nulls.is_none() && ranks.len() == v.len() && vec64::ascending(kernels(), v);
+            let first = (!in_order).then(|| {
+                let mut first = vec![NONE; ranks.len()];
+                rows.for_each(|i| note(std::mem::replace(&mut first[ranks.rank(v[i]) as usize], i as u32), i));
+                first
+            });
+            Heads::Rank(ranks, first)
+        } else if span <= n * 4 + 1024 {
+            let mut first = vec![NONE; span as usize];
+            rows.for_each(|i| note(std::mem::replace(&mut first[v[i].wrapping_sub(lo) as u64 as usize], i as u32), i));
+            Heads::Dense(lo, first)
+        } else {
+            let mut t = KeyTable::with_capacity(v.len());
+            for i in rows {
+                if let Some(head) = t.entry(v[i] as u64, i as u32) {
+                    note(std::mem::replace(head, i as u32), i);
+                }
+            }
+            Heads::Sparse(t)
+        };
+        if bits && set.is_none() {
+            let mut words = vec![0u32; (span as usize).div_ceil(32)];
+            for i in (0..v.len()).filter(held) {
+                let at = v[i].wrapping_sub(lo) as u64 as usize;
+                words[at / 32] |= 1 << (at % 32);
+            }
+            set = Some((lo, words));
         }
+        (IntTable { heads, set, range: Some((lo, hi)), rows: v.len() }, unique)
     }
 
-    /// The range its keys lie in, or a little more; `None` without a key.
+    /// The range its keys lie in; `None` without a key.
     pub fn range(&self) -> Option<(i64, i64)> {
         self.range
     }
 
-    /// How many slots or keys, roughly: what tests are ordered by.
+    /// How many rows it was made over: what tests are ordered by.
     pub fn len(&self) -> usize {
-        self.dense.as_ref().map_or(self.sparse.len(), |(_, h)| h.len())
+        self.rows
     }
 
     /// Each key's first row ([`NONE`]: none).
     pub fn heads(&self, keys: &[i64]) -> Vec<u32> {
         let mut out = vec![NONE; keys.len()];
-        match &self.dense {
-            Some((lo, heads)) => probe::lookup(kernels(), keys, *lo, heads, &mut out),
-            None => look_up(&self.sparse, keys.len(), |i| keys[i] as u64, &mut out),
+        match &self.heads {
+            Heads::Dense(lo, first) => probe::lookup(kernels(), keys, *lo, first, &mut out),
+            Heads::Rank(ranks, first) => {
+                ranks.lookup(kernels(), keys, &mut out);
+                if let Some(first) = first {
+                    out.iter_mut().filter(|o| **o != NONE).for_each(|o| *o = first[*o as usize]);
+                }
+            }
+            Heads::Sparse(t) => look_up(t, keys.len(), |i| keys[i] as u64, &mut out),
         }
         out
     }
 
     /// Bit `i` set when the table has key `i`.
     pub fn contains(&self, keys: &[i64], out: &mut [u64]) {
-        match (&self.set, &self.dense) {
+        match (&self.set, &self.heads) {
             (Some((lo, set)), _) => probe::member(kernels(), keys, *lo, set, out),
-            (None, Some((lo, heads))) => probe::contains(kernels(), keys, *lo, heads, out),
-            _ => {
+            (None, Heads::Dense(lo, first)) => probe::contains(kernels(), keys, *lo, first, out),
+            (None, Heads::Rank(ranks, _)) => {
                 for (o, k) in out.iter_mut().zip(keys.chunks(64)) {
-                    *o = k.iter().enumerate().fold(0, |m, (i, k)| m | (self.sparse.get(*k as u64).is_some() as u64) << i);
+                    *o = k.iter().enumerate().fold(0, |m, (i, k)| m | ((ranks.rank(*k) != NONE) as u64) << i);
+                }
+            }
+            (None, Heads::Sparse(t)) => {
+                for (o, k) in out.iter_mut().zip(keys.chunks(64)) {
+                    *o = k.iter().enumerate().fold(0, |m, (i, k)| m | (t.get(*k as u64).is_some() as u64) << i);
                 }
             }
         }
@@ -435,23 +492,17 @@ impl RowTable {
         let nulls = any_null(&cols);
         let mut next = vec![NONE; b.rows];
         let mut unique = true;
-        // Back to front, so that a key's chain is in row order.
-        let rows = (0..b.rows).rev().filter(|i| !nulls.as_ref().is_some_and(|n| n[*i]));
         let found = match &cols[..] {
             [c] if int_key(keys) && let Data::I64(v) = &c.data => {
-                let mut t = IntTable::over(v, nulls.as_deref());
-                for i in rows {
-                    if let Some(head) = t.insert(v[i], i as u32) {
-                        next[i] = head;
-                        unique = false;
-                    }
-                }
+                let (t, once) = IntTable::new(v, nulls.as_deref(), Some(&mut next));
+                unique = once;
                 Found::Int(Arc::new(t))
             }
             _ => {
                 let h = hash_rows(&cols, b.rows, None);
                 let mut t: KeyTable<u64> = KeyTable::with_capacity(b.rows);
-                for i in rows {
+                // Back to front, so that a key's chain is in row order.
+                for i in (0..b.rows).rev().filter(|i| !nulls.as_ref().is_some_and(|n| n[*i])) {
                     if let Some(head) = t.entry(h[i], i as u32) {
                         next[i] = std::mem::replace(head, i as u32);
                         unique = false;

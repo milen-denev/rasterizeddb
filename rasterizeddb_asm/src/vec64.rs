@@ -191,6 +191,17 @@ takes! {
     take_u32, u32, take_u32_avx512, take_u32_avx2, 16, 8;
 }
 
+/// Whether every value is larger than the one before it.
+pub fn ascending(simd: Simd, x: &[i64]) -> bool {
+    let Some(n) = x.len().checked_sub(1) else { return true };
+    let mut bits = [0u64; 64];
+    x[..n].chunks(4096).zip(x[1..].chunks(4096)).all(|(a, b)| {
+        let words = a.len().div_ceil(64);
+        compare_cols(simd, a, crate::select::Cmp::Lt, b, &mut bits[..words]);
+        bits[..words].iter().map(|w| w.count_ones() as usize).sum::<usize>() == a.len()
+    })
+}
+
 /// A vector of `n` values that `fill` writes, its memory not cleared first.
 ///
 /// # Safety
@@ -505,6 +516,25 @@ mod tests {
                 let mut got = vec![9];
                 positions(simd, &words, limit, &mut got);
                 assert_eq!(got, want, "{simd:?} limit {limit}");
+            }
+        }
+    }
+
+    #[test]
+    fn ascending_is_strict() {
+        for n in [0usize, 1, 2, 64, 65, 4096, 4097, 4098, 9000] {
+            let mut x: Vec<i64> = (0..n as i64).map(|i| i * 3 - 50).collect();
+            for simd in Simd::runnable() {
+                assert!(ascending(simd, &x));
+            }
+            if n > 1 {
+                for at in [1, n / 2 + 1, n - 1].into_iter().filter(|a| *a < n) {
+                    let was = std::mem::replace(&mut x[at], (at as i64 - 1) * 3 - 50);
+                    for simd in Simd::runnable() {
+                        assert!(!ascending(simd, &x), "{n} values, one again at {at}");
+                    }
+                    x[at] = was;
+                }
             }
         }
     }

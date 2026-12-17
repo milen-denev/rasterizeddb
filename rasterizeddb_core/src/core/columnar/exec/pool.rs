@@ -44,8 +44,17 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+static POOL: OnceLock<&'static Pool> = OnceLock::new();
+
+/// The server is quiet: the workers, if there are any, hand the memory
+/// they hold on to back.
+pub fn quiet() {
+    if let Some(pool) = POOL.get() {
+        pool.more.notify_all();
+    }
+}
+
 fn pool() -> &'static Pool {
-    static POOL: OnceLock<&'static Pool> = OnceLock::new();
     POOL.get_or_init(|| {
         let pool: &'static Pool = Box::leak(Box::new(Pool { offers: Mutex::default(), more: Condvar::new() }));
         for i in 1..super::run::threads() {
@@ -61,6 +70,13 @@ fn worker(pool: &'static Pool) {
     loop {
         let Some((job, wanted)) = offers.pop_front() else {
             offers = pool.more.wait(offers).unwrap_or_else(PoisonError::into_inner);
+            if offers.is_empty() {
+                // Woken by [`quiet`] (or too late): what this thread's last
+                // queries freed goes back, once a quiet spell.
+                drop(offers);
+                crate::idle_trim::on_worker_park();
+                offers = lock(&pool.offers);
+            }
             continue;
         };
         // Counted in under the offers' lock: once an offer is withdrawn,

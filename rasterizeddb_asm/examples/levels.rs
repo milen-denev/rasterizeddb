@@ -3,7 +3,7 @@
 //! Nanoseconds per value, the best of many runs over a batch in cache.
 
 use rasterizeddb_asm::select::Cmp;
-use rasterizeddb_asm::{Simd, bytes::Strings, group, pack, probe, vec64};
+use rasterizeddb_asm::{Simd, bytes::Strings, group, pack, probe, rank::Ranks, vec64};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -76,6 +76,13 @@ fn main() {
         time(&format!("join lookup, table {name}"), N, |s| {
             at = (at + N) % keys.len();
             probe::lookup(s, &keys[at..at + N], 0, &heads, &mut o32)
+        });
+        let mut ranks = Ranks::over(0, slots as i64 - 1);
+        (0..slots as i64).filter(|i| i % 3 != 0).for_each(|k| ranks.add(k));
+        ranks.seal();
+        time(&format!("join lookup by rank, keys {name}"), N, |s| {
+            at = (at + N) % keys.len();
+            ranks.lookup(s, &keys[at..at + N], &mut o32)
         });
         let mut set = vec![0u32; slots.div_ceil(32)];
         heads.iter().enumerate().filter(|(_, h)| **h != probe::NONE).for_each(|(i, _)| set[i / 32] |= 1 << (i % 32));
