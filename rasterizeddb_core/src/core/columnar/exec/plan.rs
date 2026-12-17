@@ -1356,26 +1356,37 @@ fn join_estimate(cur: &Rel, r: &Rel, k: usize, joined: &[usize], edges: &[(usize
             _ => rel.est.max(1.0),
         }
     };
-    let mut divs: Vec<f64> = Vec::new();
+    // Distinct key values on each side: the product over the equalities,
+    // at most that side's rows.
+    let (mut lprod, mut rprod, mut any) = (1.0f64, 1.0f64, false);
     for (a, b, c) in edges {
         let other = if *a == k { *b } else if *b == k { *a } else { continue };
         if !joined.contains(&other) {
             continue;
         }
         if let Ok(Some((x, y))) = equi(c, &cur.scope, &r.scope) {
-            divs.push(ndv(&x, cur).max(ndv(&y, r)));
+            lprod *= ndv(&x, cur);
+            rprod *= ndv(&y, r);
+            any = true;
         }
     }
-    divs.retain(|d| *d > 1.0);
-    if divs.is_empty() {
+    if !any {
         // No equality to estimate from: a filter between the two.
         return cur.est * r.est * 0.3;
     }
-    // Several equalities (a composite key) each cut further, but a key join
-    // keeps about the smaller side's rows, not fewer.
-    let div: f64 = divs.iter().product();
-    let est = cur.est * r.est / div;
-    if divs.len() > 1 { est.max(cur.est.min(r.est)) } else { est }
+    let (lkeys, rkeys) = (lprod.min(cur.est.max(1.0)), rprod.min(r.est.max(1.0)));
+    // A side whose keys are (about) unique is the one side of a key join:
+    // each row of the other finds at most one, and finds it as often as the
+    // unique side's filters kept its rows.
+    let l_unique = lkeys >= 0.9 * cur.est;
+    let r_unique = rkeys >= 0.9 * r.est;
+    let kept = |x: &Rel| if x.base > 0.0 { (x.est / x.base).min(1.0) } else { 1.0 };
+    match (l_unique, r_unique) {
+        (false, true) => cur.est * kept(r),
+        (true, false) => r.est * kept(cur),
+        (true, true) => (cur.est * kept(r)).min(r.est * kept(cur)),
+        (false, false) => cur.est * r.est / lkeys.max(rkeys),
+    }
 }
 
 /// `a = b` with `a` on the left relation and `b` on the right (either way
