@@ -176,6 +176,14 @@ impl Col {
 
     /// A column of `n` copies of `s`.
     pub fn repeat(s: &Scalar, ty: Ty, db: DbType, n: usize) -> Col {
+        let filled = |data: Data| Col { ty, db: db.clone(), data, nulls: None };
+        match (s, ty) {
+            (Scalar::Int(v), Ty::Int | Ty::Date | Ty::Ts) => return filled(Data::I64(vec![*v; n])),
+            (Scalar::Dec(v), Ty::Dec) => return filled(Data::I128(vec![*v; n])),
+            (Scalar::F64(v), Ty::F64) => return filled(Data::F64(vec![*v; n])),
+            (Scalar::Bool(v), Ty::Bool) => return filled(Data::Bool(vec![*v; n])),
+            _ => {}
+        }
         let mut b = ColBuilder::new(ty, db, n);
         for _ in 0..n {
             b.push(s);

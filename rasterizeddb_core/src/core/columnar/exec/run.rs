@@ -188,10 +188,82 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
             let lshape = left.shape();
             let rshape = right.shape();
             let lb = run(left, ctx)?;
-            let rb = run(right, ctx)?;
+            let rb = match keyed_agg(right, rkeys) {
+                // The right side groups by the join key (a decorrelated
+                // subquery): only the groups the left side's keys reach are
+                // computed, its input filtered to them first.
+                Some(k) if matches!(kind, JoinKind::Inner | JoinKind::Left | JoinKind::Semi)
+                    && lb.iter().map(|b| b.rows).sum::<usize>() <= 1 << 18 =>
+                {
+                    match left_key_set(&lb, &lkeys[0])? {
+                        Some(set) => {
+                            let input = run(k.input, ctx)?;
+                            let filtered = try_par(input, |b| {
+                                let c = eval(k.key, &b)?.into_col(b.rows);
+                                let Data::I64(v) = &c.data else { return Ok(b) };
+                                let keep: Vec<bool> = (0..b.rows).map(|i| !c.is_null(i) && set.contains(&v[i])).collect();
+                                Ok(b.filter(&keep))
+                            })?;
+                            let grouped = vec![aggregate(filtered, k.keys, k.aggs)?];
+                            match k.project {
+                                Some(exprs) => try_par(grouped, |b| project(&b, exprs))?,
+                                None => grouped,
+                            }
+                        }
+                        None => run(right, ctx)?,
+                    }
+                }
+                _ => run(right, ctx)?,
+            };
             join(lb, rb, &lshape, &rshape, *kind, lkeys, rkeys, residual.as_ref())
         }
     }
+}
+
+/// A join's right side that groups by the (one) join key: an `Agg`, or a
+/// `Project` over one passing the key through.
+struct KeyedAgg<'a> {
+    input: &'a Plan,
+    /// The join key as the aggregate's input computes it.
+    key: &'a BE,
+    keys: &'a [BE],
+    aggs: &'a [AggSpec],
+    project: Option<&'a [BE]>,
+}
+
+fn keyed_agg<'a>(right: &'a Plan, rkeys: &[BE]) -> Option<KeyedAgg<'a>> {
+    use super::expr::K;
+    let [rk] = rkeys else { return None };
+    let K::Col(i) = rk.k else { return None };
+    let (agg, project, j) = match right {
+        Plan::Project { input, exprs } => {
+            let K::Col(j) = exprs.get(i)?.k else { return None };
+            (&**input, Some(exprs.as_slice()), j)
+        }
+        other => (other, None, i),
+    };
+    let Plan::Agg { input, keys, aggs } = agg else { return None };
+    let key = keys.get(j)?;
+    if !matches!(key.ty, Ty::Int | Ty::Date | Ty::Ts) {
+        return None;
+    }
+    Some(KeyedAgg { input, key, keys, aggs, project })
+}
+
+/// The distinct non-NULL integer values of `key` over `batches`; `None`
+/// when it is not an integer.
+fn left_key_set(batches: &[Batch], key: &BE) -> Result<Option<hashbrown::HashSet<i64, ahash::RandomState>>, String> {
+    let mut set: hashbrown::HashSet<i64, ahash::RandomState> = hashbrown::HashSet::default();
+    for b in batches {
+        let c = eval(key, b)?.into_col(b.rows);
+        let Data::I64(v) = &c.data else { return Ok(None) };
+        for (i, x) in v.iter().enumerate() {
+            if !c.is_null(i) {
+                set.insert(*x);
+            }
+        }
+    }
+    Ok(Some(set))
 }
 
 fn mask_of(c: &Col) -> Result<Vec<bool>, String> {
@@ -303,7 +375,9 @@ fn scan(table: &std::sync::Arc<TableMeta>, cols: &[usize], filter: Option<&BE>, 
                 _ => rest.push(c),
             }
         }
-        let sel: Option<Vec<u32>> = mask.map(|m| m.iter().enumerate().filter(|(_, x)| **x).map(|(i, _)| i as u32).collect());
+        let sel: Option<Vec<u32>> = mask
+            .filter(|m| !m.iter().all(|x| *x))
+            .map(|m| m.iter().enumerate().filter(|(_, x)| **x).map(|(i, _)| i as u32).collect());
         let rows = sel.as_ref().map_or(n, |s| s.len());
         let mut out_cols = Vec::with_capacity(cols.len());
         for (j, &c) in cols.iter().enumerate() {

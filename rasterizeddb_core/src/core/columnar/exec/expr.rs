@@ -534,6 +534,26 @@ fn dec_text(v: i128) -> String {
 }
 
 /// `a / b` rounded half away from zero.
+/// `div_round(a, DEC_ONE)`, by 32-bit long division (each step a 64-bit
+/// division by a constant, which compiles to multiplications) instead of a
+/// 128-bit division call.
+#[inline]
+pub fn div_round_dec(a: i128) -> i128 {
+    const D: u64 = DEC_ONE as u64;
+    let u = a.unsigned_abs();
+    let mut rem: u64 = 0;
+    let mut q: u128 = 0;
+    for shift in [96u32, 64, 32, 0] {
+        let cur = (rem << 32) | ((u >> shift) as u64 & 0xffff_ffff);
+        q |= ((cur / D) as u128) << shift;
+        rem = cur % D;
+    }
+    if rem * 2 >= D {
+        q += 1;
+    }
+    if a < 0 { -(q as i128) } else { q as i128 }
+}
+
 pub fn div_round(a: i128, b: i128) -> i128 {
     let q = a / b;
     let r = a % b;
@@ -1166,6 +1186,32 @@ fn eval_arith(op: Arith, l: &BE, r: &BE, ty: Ty, b: &Batch) -> Result<V, String>
     if let (V::Const(x, _, _), V::Const(y, _, _)) = (&lv, &rv) {
         return Ok(V::Const(arith_scalar(op, x, y, ty)?, ty, ty.db()));
     }
+    // A DECIMAL column with a constant (`1 - l_discount`, `price * 0.9`):
+    // the constant is not made a column.
+    if ty == Ty::Dec && matches!(op, Arith::Add | Arith::Sub | Arith::Mul) {
+        let (col, k, const_left) = match (&lv, &rv) {
+            (V::Col(c), V::Const(Scalar::Dec(k), ..)) => (Some(c), *k, false),
+            (V::Const(Scalar::Dec(k), ..), V::Col(c)) => (Some(c), *k, true),
+            _ => (None, 0, false),
+        };
+        if let Some(c) = col
+            && let Data::I128(x) = &c.data
+        {
+            let out: Vec<i128> = match (op, const_left) {
+                (Arith::Add, _) => x.iter().map(|v| v + k).collect(),
+                (Arith::Sub, false) => x.iter().map(|v| v - k).collect(),
+                (Arith::Sub, true) => x.iter().map(|v| k - v).collect(),
+                _ => {
+                    let mut out = Vec::with_capacity(x.len());
+                    for v in x {
+                        out.push(div_round_dec(v.checked_mul(k).ok_or("numeric field overflow")?));
+                    }
+                    out
+                }
+            };
+            return Ok(V::Col(Col { ty, db: ty.db(), data: Data::I128(out), nulls: c.nulls.clone() }));
+        }
+    }
     let lc = lv.into_col(n);
     let rc = rv.into_col(n);
     let mut nulls: Option<Vec<bool>> = match (&lc.nulls, &rc.nulls) {
@@ -1203,7 +1249,7 @@ fn eval_arith(op: Arith, l: &BE, r: &BE, ty: Ty, b: &Batch) -> Result<V, String>
                 out[i] = match op {
                     Arith::Add => x[i] + y[i],
                     Arith::Sub => x[i] - y[i],
-                    Arith::Mul => div_round(x[i].checked_mul(y[i]).ok_or("numeric field overflow")?, DEC_ONE),
+                    Arith::Mul => div_round_dec(x[i].checked_mul(y[i]).ok_or("numeric field overflow")?),
                     Arith::Div | Arith::Mod => {
                         if y[i] == 0 {
                             if nulls.as_ref().is_some_and(|z| z[i]) {
