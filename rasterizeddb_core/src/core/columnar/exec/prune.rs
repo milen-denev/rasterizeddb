@@ -92,7 +92,7 @@ pub fn prune(plan: Plan, need: &[usize]) -> Plan {
             let mut have = lhave.clone();
             have.extend(rhave.iter().map(|i| i + width));
             let residual = residual.map(|r| moved(&r, &have));
-            if !matches!(kind, JoinKind::Inner | JoinKind::Left | JoinKind::Cross) {
+            if !matches!(kind, JoinKind::Inner | JoinKind::Left | JoinKind::Cross | JoinKind::Full) {
                 have.truncate(lhave.len());
             }
             let (left, right) = (Box::new(prune(*left, &lhave)), Box::new(prune(*right, &rhave)));

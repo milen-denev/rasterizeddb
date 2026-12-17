@@ -388,7 +388,7 @@ fn finished(plan: plan::Plan, ctx: &run::Ctx, keep: bool) -> plan::Plan {
         return prune::prune_all(plan);
     }
     let have: HashSet<std::sync::Arc<str>> = ctx.shared.lock().unwrap().keys().cloned().collect();
-    prune::prune_all(rewrite::rewrite(plan, &|k| have.contains(k), keep))
+    rewrite::fused(prune::prune_all(rewrite::rewrite(plan, &|k| have.contains(k), keep)))
 }
 
 /// Runs every uncorrelated scalar subquery, innermost first, and puts its

@@ -130,6 +130,8 @@ pub enum JoinKind {
     /// outer key passes only when the inner side is empty.
     AntiNullAware,
     Cross,
+    /// The rows of both sides, those without a match beside NULLs.
+    Full,
 }
 
 #[derive(Clone, Debug)]
@@ -237,7 +239,7 @@ impl Plan {
             Plan::Exists { left, .. } => left.shape(),
             Plan::Join { left, right, kind, .. } => {
                 let mut s = left.shape();
-                if matches!(kind, JoinKind::Inner | JoinKind::Left | JoinKind::Cross) {
+                if matches!(kind, JoinKind::Inner | JoinKind::Left | JoinKind::Cross | JoinKind::Full) {
                     s.extend(right.shape());
                 }
                 s
@@ -892,43 +894,39 @@ impl<'a> Planner<'a> {
         })
     }
 
-    /// `l FULL JOIN r ON conj`: the left join, and the right side's rows
-    /// that have no match.
+    /// `l FULL JOIN r ON conj`: its table is made over the left side, so
+    /// that is the one with fewer rows.
     fn full_join(&self, l: Rel, r: Rel, conj: Vec<Expr>) -> Result<Rel, String> {
-        let (mut lkeys, mut rkeys) = (Vec::new(), Vec::new());
+        let scope = side_by_side(&l.scope, &r.scope);
+        let (mut lkeys, mut rkeys, mut residual) = (Vec::new(), Vec::new(), Vec::new());
         for c in &conj {
-            let (a, b) = equi(c, &l.scope, &r.scope)?.ok_or("FULL JOIN on more than equalities")?;
-            lkeys.push(a);
-            rkeys.push(b);
+            if c.has_subquery() {
+                return Err("a subquery in an outer join's ON".into());
+            }
+            match equi(c, &l.scope, &r.scope)? {
+                Some((a, b)) => {
+                    lkeys.push(a);
+                    rkeys.push(b);
+                }
+                None => residual.push(bind(c, &mut RowEnv { scope: &scope })?),
+            }
         }
         if lkeys.is_empty() {
             return Err("FULL JOIN without an equality".into());
         }
-        let scope = side_by_side(&l.scope, &r.scope);
+        let residual = and_all(residual);
         let (est, base) = (l.est + r.est, l.base.max(r.base));
-        let (left, right) = (shared(l.plan), shared(r.plan));
-        let nulls = left.shape().into_iter().map(|(ty, db)| BE::null(ty, db));
-        let theirs = right.shape().into_iter().enumerate().map(|(i, (ty, db))| BE::col(i, ty, db));
-        let alone = Plan::Project {
-            exprs: nulls.chain(theirs).collect(),
-            input: Box::new(Plan::Join {
-                left: Box::new(right.clone()),
-                right: Box::new(left.clone()),
-                kind: JoinKind::Anti,
-                lkeys: rkeys.clone(),
-                rkeys: lkeys.clone(),
-                residual: None,
-            }),
-        };
-        let matched = Plan::Join {
-            left: Box::new(left),
-            right: Box::new(right),
-            kind: JoinKind::Left,
-            lkeys,
-            rkeys,
-            residual: None,
-        };
-        Ok(Rel { plan: Plan::Union { inputs: vec![matched, alone], all: true }, scope, est, base })
+        let (nl, nr) = (l.scope.cols.len(), r.scope.cols.len());
+        let (left, right) = (Box::new(l.plan), Box::new(r.plan));
+        if l.est <= r.est {
+            let plan = Plan::Join { left, right, kind: JoinKind::Full, lkeys, rkeys, residual };
+            return Ok(Rel { plan, scope, est, base });
+        }
+        let residual = residual.map(|e| e.remap(&|i| if i < nl { i + nr } else { i - nl }));
+        let plan = Plan::Join { left: right, right: left, kind: JoinKind::Full, lkeys: rkeys, rkeys: lkeys, residual };
+        let shape = plan.shape();
+        let exprs = (nr..nr + nl).chain(0..nr).map(|i| BE::col(i, shape[i].0, shape[i].1.clone())).collect();
+        Ok(Rel { plan: Plan::Project { input: Box::new(plan), exprs }, scope, est, base })
     }
 
     /// FROM and WHERE: the joined relations with their filters, and the

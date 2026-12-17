@@ -226,7 +226,7 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
             let rshape = right.shape();
             let lb = run(left, ctx)?;
             let left_rows: usize = lb.iter().map(|b| b.rows).sum();
-            if left_rows == 0 {
+            if left_rows == 0 && kind != JoinKind::Full {
                 return Ok(Vec::new());
             }
             let fuse = !RAW.load(Ordering::Relaxed);
@@ -680,14 +680,16 @@ fn streams(plan: &Plan) -> bool {
     match plan {
         Plan::Scan { .. } => true,
         Plan::Filter { input, .. } | Plan::Project { input, .. } => streams(input),
+        Plan::Join { kind: JoinKind::Full, .. } => true,
+        Plan::Union { inputs, .. } => inputs.iter().any(streams),
         Plan::Join { left, right, kind, rkeys, .. } => {
             keyed_agg(right, rkeys).is_none()
                 && match kind {
                     JoinKind::Inner | JoinKind::Left => streams(left) || streams(right),
                     JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware => {
-                        streams(left) && (!streams(right) || stream_rows(right) < stream_rows(left))
+                        streams(left) && (!streams(right) || likely_rows(right) < likely_rows(left))
                     }
-                    JoinKind::Cross => false,
+                    JoinKind::Cross | JoinKind::Full => false,
                 }
         }
         _ => false,
@@ -771,15 +773,42 @@ fn stream_of<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>, emit: Em
         Plan::Filter { input, pred } => {
             stream(input, ctx, tests)?.then(|b| filter_batch(&b, pred))
         }
+        // One input's pieces after another's.
+        Plan::Union { inputs, .. } => {
+            let mut of = Vec::with_capacity(inputs.len());
+            let mut tails = Vec::new();
+            let mut starts = Vec::with_capacity(inputs.len());
+            let mut pieces = 0;
+            for p in inputs {
+                let s = if streams(p) { stream(p, ctx, tests.clone())? } else { pieces_of(run(p, ctx)?) };
+                starts.push(pieces);
+                pieces += s.pieces;
+                of.push(s.make);
+                tails.extend(s.tail);
+            }
+            let all = Stream::new(pieces, move |i, sink| {
+                let k = starts.partition_point(|s| *s <= i) - 1;
+                of[k](i - starts[k], sink)
+            });
+            let tail = (!tails.is_empty()).then(|| -> Tail<'a> { Box::new(move |sink| tails.iter().try_for_each(|t| t(sink))) });
+            Stream { tail, ..all }.then(move |b| Ok(emitted(b, &emit)))
+        }
         // The left (probe) side in pieces: the table over the right side is
         // made first, and each piece probes it as it is made.
         Plan::Join { left, right, kind, lkeys, rkeys, residual } if probes_left(left, right, *kind) => {
-            let built = Built::new(Batch::concat(run(right, ctx)?, &right.shape()), rkeys)?;
             let kind = *kind;
+            let width = left.shape().len();
+            // What a join above asks of the right side's columns.
+            let asked: Vec<KeyTest> = if kind == JoinKind::Inner {
+                tests.iter().filter(|t| t.col >= width).map(|t| KeyTest { col: t.col - width, ..t.clone() }).collect()
+            } else {
+                Vec::new()
+            };
+            let made = if !asked.is_empty() && streams(right) { collect(&stream(right, ctx, asked)?, &right.shape())? } else { run(right, ctx)? };
+            let built = Built::new(Batch::concat(made, &right.shape()), rkeys)?;
             if kind == JoinKind::AntiNullAware && built.table.nulls.is_some() {
                 return Ok(Stream::new(0, |_, _| Ok(())));
             }
-            let width = left.shape().len();
             tests.retain(|t| t.col < width);
             if matches!(kind, JoinKind::Inner | JoinKind::Semi) {
                 tests.extend(key_tests(&built.table, &built.right, rkeys, lkeys));
@@ -792,11 +821,12 @@ fn stream_of<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>, emit: Em
             let lshape = left.shape();
             let lb = run(left, ctx)?;
             let left_rows: usize = lb.iter().map(|b| b.rows).sum();
-            if left_rows == 0 {
+            let (kind, residual) = (*kind, residual.as_ref());
+            let full = kind == JoinKind::Full;
+            if left_rows == 0 && !full {
                 return Ok(Stream::new(0, |_, _| Ok(())));
             }
-            let (kind, residual) = (*kind, residual.as_ref());
-            if left_rows >= stream_rows(right) {
+            if left_rows >= stream_rows(right) && !full {
                 let built = Built::new(Batch::concat(run(right, ctx)?, &right.shape()), rkeys)?;
                 return Ok(pieces_of(lb).then(move |b| built.probe(b, kind, lkeys, residual, &emit)));
             }
@@ -804,8 +834,11 @@ fn stream_of<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>, emit: Em
             let width = lshape.len();
             tests.retain(|t| kind == JoinKind::Inner && t.col >= width);
             tests.iter_mut().for_each(|t| t.col -= width);
-            tests.extend(key_tests(&table.table, &table.left, lkeys, rkeys));
-            let right_side = stream(right, ctx, tests)?;
+            // (A full join keeps the right rows without a match too.)
+            if !full {
+                tests.extend(key_tests(&table.table, &table.left, lkeys, rkeys));
+            }
+            let right_side = if streams(right) { stream(right, ctx, tests)? } else { pieces_of(run(right, ctx)?) };
             let (of_right, rshape) = (right_side.tail, right.shape());
             let (make, t, e) = (right_side.make, table.clone(), emit.clone());
             Stream {
@@ -815,7 +848,7 @@ fn stream_of<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>, emit: Em
                     if let Some(tail) = &of_right {
                         tail(&mut |b| table.take(b, rkeys, residual, &emit, sink))?;
                     }
-                    if kind == JoinKind::Left {
+                    if matches!(kind, JoinKind::Left | JoinKind::Full) {
                         let lone = table.alone(&rshape, &emit);
                         if lone.rows > 0 {
                             return sink(lone);
@@ -859,7 +892,7 @@ fn key_tests(table: &RowTable, made: &Batch, made_keys: &[BE], keys: &[BE]) -> V
 /// does where the left side scans the more rows; an inner join's smaller
 /// side is the right one by plan.
 fn probes_left(left: &Plan, right: &Plan, kind: JoinKind) -> bool {
-    streams(left) && !(kind == JoinKind::Left && streams(right) && stream_rows(left) < stream_rows(right))
+    kind != JoinKind::Full && streams(left) && !(kind == JoinKind::Left && streams(right) && stream_rows(left) < stream_rows(right))
 }
 
 /// The rows a plan that [`streams`] scans: the most it can make, but for
@@ -869,7 +902,52 @@ pub(super) fn stream_rows(plan: &Plan) -> usize {
         Plan::Scan { table, .. } => table.rows as usize,
         Plan::Filter { input, .. } | Plan::Project { input, .. } => stream_rows(input),
         Plan::Join { left, right, .. } => stream_rows(left).max(stream_rows(right)),
+        Plan::Union { inputs, .. } => inputs.iter().map(stream_rows).sum(),
         _ => 0,
+    }
+}
+
+/// The rows a plan that [`streams`] is thought to make: those it scans, cut
+/// by its conditions and by the joins whose other side is cut.
+fn likely_rows(plan: &Plan) -> f64 {
+    fn kept(e: &BE, ndv: &dyn Fn(usize) -> f64) -> f64 {
+        match &e.k {
+            K::And(v) => v.iter().map(|e| kept(e, ndv)).product(),
+            K::Or(v) => v.iter().map(|e| kept(e, ndv)).sum::<f64>().min(1.0),
+            K::Cmp(super::expr::Cmp::Eq, a, _) => match a.k {
+                K::Col(i) => 1.0 / ndv(i).max(1.0),
+                _ => 0.1,
+            },
+            K::InList(a, l, false) => match a.k {
+                K::Col(i) => (l.len() as f64 / ndv(i).max(1.0)).min(1.0),
+                _ => 0.2,
+            },
+            K::IsNull(_, true) | K::Cmp(super::expr::Cmp::Ne, ..) => 0.9,
+            _ => 0.3,
+        }
+    }
+    match plan {
+        Plan::Scan { table, cols, filter } => {
+            let cut = filter.as_ref().map_or(1.0, |f| kept(f, &|i| cols.get(i).map_or(10.0, |c| table.ndv(*c))));
+            (table.rows as f64 * cut).max(1.0)
+        }
+        Plan::Filter { input, pred } => (likely_rows(input) * kept(pred, &|_| 10.0)).max(1.0),
+        Plan::Project { input, .. } => likely_rows(input),
+        Plan::Join { left, right, kind, .. } => {
+            let of = |p: &Plan| (likely_rows(p), (stream_rows(p) as f64).max(1.0));
+            let ((l, l_all), (r, r_all)) = (of(left), of(right));
+            match kind {
+                JoinKind::Left | JoinKind::Anti | JoinKind::AntiNullAware => l,
+                JoinKind::Full => l + r,
+                JoinKind::Semi => l * (r / r_all).min(1.0),
+                // The larger side's rows, as far as the other's are there.
+                _ if l_all >= r_all => l * (r / r_all).min(1.0),
+                _ => r * (l / l_all).min(1.0),
+            }
+            .max(1.0)
+        }
+        Plan::Union { inputs, .. } => inputs.iter().map(likely_rows).sum(),
+        _ => 1.0,
     }
 }
 
@@ -1778,7 +1856,7 @@ fn join(
     };
     let left_rows: usize = lb.iter().map(|b| b.rows).sum();
     let right_rows: usize = rb.iter().map(|b| b.rows).sum();
-    if !matches!(kind, JoinKind::Inner | JoinKind::Cross) && left_rows < right_rows {
+    if kind == JoinKind::Full || !matches!(kind, JoinKind::Inner | JoinKind::Cross) && left_rows < right_rows {
         let table = LeftTable::new(Batch::concat(lb, lshape), lkeys, kind)?;
         let mut out = try_par(rb, |b| {
             let mut out = Vec::new();
@@ -1788,7 +1866,7 @@ fn join(
             })?;
             Ok(out)
         })?;
-        out.push(vec![if kind == JoinKind::Left { table.alone(rshape, &emit) } else { table.kept(&emit) }]);
+        out.push(vec![if matches!(kind, JoinKind::Left | JoinKind::Full) { table.alone(rshape, &emit) } else { table.kept(&emit) }]);
         return Ok(out.into_iter().flatten().collect());
     }
     let right = Batch::concat(rb, rshape);
@@ -1822,7 +1900,7 @@ fn everything(
 }
 
 /// The columns `emit` of `left`'s rows `li` beside `right`'s rows `ri`
-/// ([`NONE`]: none, all NULL).
+/// ([`NONE`]: none, all NULL; on the left for every row or for no row).
 fn joined(
     left: &Batch,
     li: &[u32],
@@ -1831,10 +1909,11 @@ fn joined(
     emit: &[(usize, crate::core::db_type::DbType)],
 ) -> Batch {
     let width = left.cols.len();
+    let lone = li.first() == Some(&NONE);
     let cols = emit
         .iter()
         .map(|(i, db)| {
-            let c = if *i < width { left.cols[*i].gather(li) } else { right.cols[*i - width].gather_opt(ri) };
+            let c = if *i < width { if lone { left.cols[*i].gather_opt(li) } else { left.cols[*i].gather(li) } } else { right.cols[*i - width].gather_opt(ri) };
             Col { db: db.clone(), ..c }
         })
         .collect();
@@ -1903,6 +1982,13 @@ impl Built {
         emit: &[(usize, crate::core::db_type::DbType)],
     ) -> Result<Batch, String> {
         let right = &self.right;
+        if let (Some(res), JoinKind::Semi | JoinKind::Anti) = (residual, kind) {
+            let (mut kept, _) = self.table.any(right, &left, lkeys, &mut |li, ri| meets(res, &left, li, right, ri))?;
+            if kind == JoinKind::Anti {
+                kept.iter_mut().for_each(|k| *k = !*k);
+            }
+            return Ok(emitted(left, emit).filter(&kept));
+        }
         let Pairs { probe: mut li, build: mut ri, nulls } = self.table.pairs(right, &left, lkeys)?;
         if let Some(res) = residual {
             keep(&meets(res, &left, &li, right, &ri)?, &mut li, &mut ri);
@@ -1951,7 +2037,7 @@ impl Built {
                 }
                 emitted(left, emit).filter(&kept)
             }
-            JoinKind::Cross => unreachable!(),
+            JoinKind::Cross | JoinKind::Full => unreachable!(),
         })
     }
 }
@@ -1998,7 +2084,7 @@ impl LeftTable {
             return Ok(());
         }
         let left = &self.left;
-        let pairs = matches!(self.kind, JoinKind::Inner | JoinKind::Left);
+        let pairs = matches!(self.kind, JoinKind::Inner | JoinKind::Left | JoinKind::Full);
         let Pairs { probe: mut ri, build: mut li, nulls } = self.table.pairs(left, &b, rkeys)?;
         // Written only when it changes: the line stays shared.
         let set = |flag: &AtomicBool| {
@@ -2022,6 +2108,14 @@ impl LeftTable {
         }
         if !self.matched.is_empty() {
             li.iter().for_each(|l| set(&self.matched[*l as usize]));
+        }
+        if self.kind == JoinKind::Full {
+            let mut lone = vec![true; b.rows];
+            ri.iter().for_each(|r| lone[*r as usize] = false);
+            let lone: Vec<u32> = (0..b.rows as u32).filter(|r| lone[*r as usize]).collect();
+            if !lone.is_empty() {
+                sink(joined(left, &vec![NONE; lone.len()], &b, &lone, emit))?;
+            }
         }
         if !pairs || li.is_empty() {
             return Ok(());

@@ -588,26 +588,7 @@ impl RowTable {
     /// table was made over) that have the same key.
     pub fn pairs(&self, build: &Batch, probe: &Batch, keys: &[BE]) -> Result<Pairs, String> {
         let cols = eval_cols(probe, keys)?;
-        let nulls = any_null(&cols);
-        let mut heads = match &self.found {
-            Found::Int(t) => match &cols[..] {
-                [c] if let Data::I64(v) = &c.data => t.heads(v),
-                _ => vec![NONE; probe.rows],
-            },
-            Found::Packed(t, parts) => match place(&cols, parts, probe.rows) {
-                Some(at) => t.heads(&at),
-                None => vec![NONE; probe.rows],
-            },
-            Found::Hash(t, _) => {
-                let h = hash_rows(&cols, probe.rows, None);
-                let mut out = vec![NONE; probe.rows];
-                look_up(t, h.len(), |i| h[i], &mut out);
-                out
-            }
-        };
-        if let Some(n) = &nulls {
-            heads.iter_mut().zip(n).filter(|(_, n)| **n).for_each(|(h, _)| *h = NONE);
-        }
+        let (heads, nulls) = self.heads(&cols, probe.rows);
         let (mut pi, mut bi): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
         if self.unique {
             probe::hits(kernels(), &heads, &mut pi, &mut bi);
@@ -621,18 +602,101 @@ impl RowTable {
                 }
             }
         }
-        if let Found::Hash(_, own) = &self.found {
-            let mut ok = vec![true; pi.len()];
-            for (o, c) in own.iter().zip(&cols) {
-                let a = match o {
-                    KeyCol::At(i) => &build.cols[*i],
-                    KeyCol::Own(c) => c,
-                };
-                same(a, &bi, c, Some(&pi), &mut ok);
-            }
+        if let Some(ok) = self.alike(build, &cols, &pi, &bi) {
             keep(&ok, &mut pi, &mut bi);
         }
         Ok(Pairs { probe: pi, build: bi, nulls })
+    }
+
+    /// Which probe rows have a build row of their keys that passes `test`
+    /// (the pairs' places on both sides): each row's candidates are tried
+    /// one after another, and no further than the first that does.
+    pub fn any(
+        &self,
+        build: &Batch,
+        probe: &Batch,
+        keys: &[BE],
+        test: &mut dyn FnMut(&[u32], &[u32]) -> Result<Vec<bool>, String>,
+    ) -> Result<(Vec<bool>, Option<Vec<bool>>), String> {
+        let cols = eval_cols(probe, keys)?;
+        let (heads, nulls) = self.heads(&cols, probe.rows);
+        let mut found = vec![false; probe.rows];
+        let (mut pi, mut bi): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
+        probe::hits(kernels(), &heads, &mut pi, &mut bi);
+        let mut round = 0;
+        while !pi.is_empty() {
+            // A few rows with many candidates each: all of those at once.
+            round += 1;
+            let last = round == 8 && !self.unique;
+            if last {
+                let (mut p, mut b) = (Vec::new(), Vec::new());
+                for (i, h) in pi.iter().zip(&bi) {
+                    let mut j = *h;
+                    while j != NONE {
+                        p.push(*i);
+                        b.push(j);
+                        j = self.next[j as usize];
+                    }
+                }
+                (pi, bi) = (p, b);
+            }
+            let mut ok = test(&pi, &bi)?;
+            if let Some(alike) = self.alike(build, &cols, &pi, &bi) {
+                ok.iter_mut().zip(alike).for_each(|(o, a)| *o &= a);
+            }
+            pi.iter().zip(&ok).filter(|(_, ok)| **ok).for_each(|(i, _)| found[*i as usize] = true);
+            if last || self.unique {
+                break;
+            }
+            let mut n = 0;
+            for k in 0..pi.len() {
+                let next = self.next[bi[k] as usize];
+                (pi[n], bi[n]) = (pi[k], next);
+                n += (!ok[k] && next != NONE) as usize;
+            }
+            pi.truncate(n);
+            bi.truncate(n);
+        }
+        Ok((found, nulls))
+    }
+
+    /// Which pairs' keys are the same, where the table goes by their hash.
+    fn alike<C: AsRef<Col>>(&self, build: &Batch, cols: &[C], pi: &[u32], bi: &[u32]) -> Option<Vec<bool>> {
+        let Found::Hash(_, own) = &self.found else { return None };
+        let mut ok = vec![true; pi.len()];
+        for (o, c) in own.iter().zip(cols) {
+            let a = match o {
+                KeyCol::At(i) => &build.cols[*i],
+                KeyCol::Own(c) => c,
+            };
+            same(a, bi, c.as_ref(), Some(pi), &mut ok);
+        }
+        Some(ok)
+    }
+
+    /// Each row's first candidate, and the rows with a NULL key.
+    fn heads(&self, cols: &[std::borrow::Cow<'_, Col>], rows: usize) -> (Vec<u32>, Option<Vec<bool>>) {
+        let nulls = any_null(cols);
+        let mut heads = match &self.found {
+            Found::Int(t) => match cols {
+                [c] if let Data::I64(v) = &c.data => t.heads(v),
+                _ => vec![NONE; rows],
+            },
+            Found::Packed(t, parts) => match place(cols, parts, rows) {
+                Some(at) => t.heads(&at),
+                None => vec![NONE; rows],
+            },
+            Found::Hash(t, _) => {
+                let h = hash_rows(cols, rows, None);
+                let mut out = vec![NONE; rows];
+                look_up(t, h.len(), |i| h[i], &mut out);
+                out
+            }
+        };
+        if let Some(n) = &nulls {
+            heads.iter_mut().zip(n).filter(|(_, n)| **n).for_each(|(h, _)| *h = NONE);
+        }
+        (heads, nulls)
     }
 }
 
