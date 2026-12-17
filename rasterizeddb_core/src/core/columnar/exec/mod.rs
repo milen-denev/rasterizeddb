@@ -111,6 +111,21 @@ pub fn may_answer(sql: &str) -> bool {
         || t.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("with"))
 }
 
+/// Whether the engine would take `sql` whole: [`may_answer`], it parses,
+/// and every table it reads is columnar. For a path that would otherwise
+/// split the statement before the engine sees it (the native protocol's
+/// direct one), to send it where the engine is asked first.
+pub fn wants(database: &Database, sql: &str) -> bool {
+    if !may_answer(sql) {
+        return false;
+    }
+    let Ok(q) = super::sql::parse_query(sql) else { return false };
+    let mut names = HashSet::new();
+    let mut ctes = HashSet::new();
+    tables_of(&q, &mut names, &mut ctes);
+    !names.is_empty() && names.iter().all(|n| database.schema_view(n).is_some_and(|v| v.schema().special.is_columnar()))
+}
+
 /// [`try_run`] for a caller that describes the result from what the engine
 /// says (the PostgreSQL protocol's statement path, before the rewrites that
 /// would split the statement): scales as [`plan::output_scales`] gives them.

@@ -801,6 +801,10 @@ impl NativeSession {
     pub(crate) async fn learned_needs_session_path(&self, query: &str) -> bool {
         let database = &self.database;
         let stmt = query.trim();
+        #[cfg(feature = "columnar")]
+        if crate::core::columnar::exec::wants(database, stmt) {
+            return true;
+        }
         if crate::core::column_crypto::touches(database, stmt) {
             return true;
         }
@@ -973,6 +977,12 @@ impl NativeSession {
         // Certified replication: a schema change runs in a block of its own
         // (`run_alone`), so a certification it fails is undone.
         if super::certified_ddl(stmt) {
+            return true;
+        }
+        // A query over columnar tables: the session path hands it to the
+        // vectorised engine whole, before anything splits its subqueries.
+        #[cfg(feature = "columnar")]
+        if crate::core::columnar::exec::wants(database, stmt) {
             return true;
         }
         // Ledger and vault statements: the session path says who runs them

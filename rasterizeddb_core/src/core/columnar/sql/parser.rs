@@ -540,7 +540,7 @@ impl Parser {
         let mut e = self.primary()?;
         while self.eat_sym("::") {
             let ty = self.type_name()?;
-            e = Expr::Cast { expr: e.boxed(), ty };
+            e = cast_expr(e, ty)?;
         }
         if self.is_kw("COLLATE") || self.is_kw("AT") {
             return Err("COLLATE / AT TIME ZONE".into());
@@ -632,7 +632,7 @@ impl Parser {
                         self.expect_kw("AS")?;
                         let ty = self.type_name()?;
                         self.expect_sym(")")?;
-                        return Ok(Expr::Cast { expr: e.boxed(), ty });
+                        return cast_expr(e, ty);
                     }
                     "EXTRACT" => {
                         self.expect_sym("(")?;
@@ -762,22 +762,37 @@ impl Parser {
                 let n: i64 = text.trim().parse().map_err(|_| format!("bad interval quantity {text}"))?;
                 scale_unit(n, &u)?
             }
-            None => {
-                let mut acc = (0i64, 0i64, 0i64);
-                let parts: Vec<&str> = text.split_whitespace().collect();
-                if parts.len() % 2 != 0 || parts.is_empty() {
-                    return Err(format!("interval {text:?}"));
-                }
-                for pair in parts.chunks(2) {
-                    let n: i64 = pair[0].parse().map_err(|_| format!("interval {text:?}"))?;
-                    let (m, d, us) = scale_unit(n, pair[1])?;
-                    acc = (acc.0 + m, acc.1 + d, acc.2 + us);
-                }
-                acc
-            }
+            None => interval_text(&text)?,
         };
         Ok(Expr::Literal(Literal::Interval { months, days, micros }))
     }
+}
+
+/// `'1 year 2 mons'`: quantity and unit pairs.
+fn interval_text(text: &str) -> Result<(i64, i64, i64), String> {
+    let mut acc = (0i64, 0i64, 0i64);
+    let parts: Vec<&str> = text.split_whitespace().collect();
+    if parts.len() % 2 != 0 || parts.is_empty() {
+        return Err(format!("interval {text:?}"));
+    }
+    for pair in parts.chunks(2) {
+        let n: i64 = pair[0].parse().map_err(|_| format!("interval {text:?}"))?;
+        let (m, d, us) = scale_unit(n, pair[1])?;
+        acc = (acc.0 + m, acc.1 + d, acc.2 + us);
+    }
+    Ok(acc)
+}
+
+/// `CAST(e AS t)` / `e::t`; a string cast to INTERVAL is an interval literal
+/// (a statement path that folds constants writes them so).
+fn cast_expr(e: Expr, ty: TypeName) -> Result<Expr, String> {
+    if ty.name == "INTERVAL"
+        && let Expr::Literal(Literal::Str(text)) = &e
+    {
+        let (months, days, micros) = interval_text(text)?;
+        return Ok(Expr::Literal(Literal::Interval { months, days, micros }));
+    }
+    Ok(Expr::Cast { expr: Box::new(e), ty })
 }
 
 fn unit_of(w: &str) -> Option<&'static str> {

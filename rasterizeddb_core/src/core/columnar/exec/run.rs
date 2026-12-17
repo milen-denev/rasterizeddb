@@ -508,6 +508,14 @@ fn join(
     rkeys: &[BE],
     residual: Option<&BE>,
 ) -> Result<Vec<Batch>, String> {
+    // A semi or anti join with a small left side and nothing to check over
+    // the pairs: the table is built over the left keys, the right side only
+    // marks which of them it holds.
+    let left_rows: usize = lb.iter().map(|b| b.rows).sum();
+    let right_rows: usize = rb.iter().map(|b| b.rows).sum();
+    if matches!(kind, JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware) && residual.is_none() && left_rows < right_rows {
+        return semi_by_left(lb, rb, lshape, kind, lkeys, rkeys).map(|b| vec![b]);
+    }
     let right = Batch::concat(rb, rshape);
     if kind == JoinKind::Cross {
         let left = Batch::concat(lb, lshape);
@@ -672,6 +680,112 @@ fn join(
     })
 }
 
+/// [`join`]'s semi and anti joins built over the left side.
+fn semi_by_left(
+    lb: Vec<Batch>,
+    rb: Vec<Batch>,
+    lshape: &[(Ty, crate::core::db_type::DbType)],
+    kind: JoinKind,
+    lkeys: &[BE],
+    rkeys: &[BE],
+) -> Result<Batch, String> {
+    let left = Batch::concat(lb, lshape);
+    let lk = eval_cols(&left, lkeys)?;
+    let keys = keys_of(&lk, left.rows);
+    let mut int_map: Map<i128, u32> = new_map();
+    let mut byte_map: Map<Vec<u8>, u32> = new_map();
+    let mut next = vec![u32::MAX; left.rows];
+    let mut null_key = vec![false; left.rows];
+    match &keys {
+        Keys::Int(v, nulls) => {
+            int_map.reserve(left.rows);
+            for i in (0..left.rows).rev() {
+                if nulls.as_ref().is_some_and(|n| n[i]) {
+                    null_key[i] = true;
+                    continue;
+                }
+                if let Some(head) = int_map.insert(v[i], i as u32) {
+                    next[i] = head;
+                }
+            }
+        }
+        Keys::Bytes(v, nulls) => {
+            for i in (0..left.rows).rev() {
+                if nulls[i] {
+                    null_key[i] = true;
+                    continue;
+                }
+                if let Some(head) = byte_map.insert(v[i].clone(), i as u32) {
+                    next[i] = head;
+                }
+            }
+        }
+    }
+    let int_keys = matches!(keys, Keys::Int(..));
+    // Each right batch: the left rows it matches, and whether it has a NULL key.
+    let found: Vec<(Vec<u32>, bool)> = try_par(rb, |right| {
+        let rk = eval_cols(&right, rkeys)?;
+        let probe = if int_keys && rk.len() == lk.len() && rk.iter().all(|c| matches!(c.data, Data::I64(_))) {
+            keys_of(&rk, right.rows)
+        } else {
+            let mut out = Vec::with_capacity(right.rows);
+            let mut nulls = Vec::with_capacity(right.rows);
+            for i in 0..right.rows {
+                let mut k = Vec::new();
+                nulls.push(encode_row_key(&rk, i, &mut k, false));
+                out.push(k);
+            }
+            Keys::Bytes(out, nulls)
+        };
+        let mut hit = Vec::new();
+        let mut any_null = false;
+        for i in 0..right.rows {
+            let head = match &probe {
+                Keys::Int(v, n) => {
+                    if n.as_ref().is_some_and(|n| n[i]) {
+                        any_null = true;
+                        continue;
+                    }
+                    int_map.get(&v[i]).copied()
+                }
+                Keys::Bytes(v, n) => {
+                    if n[i] {
+                        any_null = true;
+                        continue;
+                    }
+                    if int_keys { None } else { byte_map.get(&v[i]).copied() }
+                }
+            };
+            let mut j = head.unwrap_or(u32::MAX);
+            while j != u32::MAX {
+                hit.push(j);
+                j = next[j as usize];
+            }
+        }
+        Ok((hit, any_null))
+    })?;
+    let mut matched = vec![false; left.rows];
+    let mut right_null = false;
+    for (hit, any_null) in &found {
+        right_null |= any_null;
+        for j in hit {
+            matched[*j as usize] = true;
+        }
+    }
+    if kind == JoinKind::AntiNullAware && right_null {
+        return Ok(Batch::concat(Vec::new(), lshape));
+    }
+    let right_empty = false; // right_rows > left_rows >= 0, so the right side has rows.
+    let keep: Vec<bool> = (0..left.rows)
+        .map(|i| match kind {
+            JoinKind::Semi => matched[i],
+            JoinKind::Anti => !matched[i],
+            _ => !matched[i] && (!null_key[i] || right_empty),
+        })
+        .collect();
+    Ok(left.filter(&keep))
+}
+
 // ------------------------------------------------------------ aggregate
 
 enum Acc {
@@ -826,7 +940,7 @@ impl Acc {
     }
 
     /// Merges `other`'s group `from` into this one's group `to`.
-    fn merge(&mut self, to: usize, other: &mut Acc, from: usize, is_max: bool, pad: bool) {
+    fn merge(&mut self, to: usize, other: &Acc, from: usize, is_max: bool, pad: bool) {
         match (self, other) {
             (Acc::Count(a), Acc::Count(b)) => a[to] += b[from],
             (Acc::SumI(a, sa), Acc::SumI(b, sb)) => {
@@ -846,7 +960,7 @@ impl Acc {
                 na[to] += nb[from];
             }
             (Acc::Min(a), Acc::Min(b)) | (Acc::Max(a), Acc::Max(b)) => {
-                let s = std::mem::replace(&mut b[from], Scalar::Null);
+                let s = b[from].clone();
                 if s.is_null() {
                     return;
                 }
@@ -861,9 +975,8 @@ impl Acc {
                 }
             }
             (Acc::Distinct(a), Acc::Distinct(b)) => {
-                let m = std::mem::replace(&mut b[from], new_map());
-                for (k, v) in m {
-                    a[to].entry(k).or_insert(v);
+                for (k, v) in &b[from] {
+                    a[to].entry(k.clone()).or_insert_with(|| v.clone());
                 }
             }
             _ => {}
@@ -903,7 +1016,7 @@ fn aggregate(batches: Vec<Batch>, keys: &[BE], aggs: &[AggSpec]) -> Result<Batch
     // encoded key per row.
     let int_key = keys.len() == 1 && matches!(keys[0].ty, Ty::Int | Ty::Date | Ty::Ts);
     // MIN and MAX share one accumulator kind; which one is the spec's.
-    let partials: Vec<Partial> = try_par(batches, |b| {
+    let mut partials: Vec<Partial> = try_par(batches, |b| {
         let mut p = Partial::new(aggs);
         let kc = eval_cols(&b, keys)?;
         let mut gid = Vec::with_capacity(b.rows);
@@ -974,53 +1087,83 @@ fn aggregate(batches: Vec<Batch>, keys: &[BE], aggs: &[AggSpec]) -> Result<Batch
         }
         Ok(p)
     })?;
-    // Merge, in each partial's first-seen order.
-    let mut total = Partial::new(aggs);
-    for mut p in partials {
-        enum Key {
-            Bytes(Vec<u8>),
-            Int(i64),
-            Null,
-            Global,
+    // Merge. Each partial's groups go to one of `parts` partitions by their
+    // key's hash, and the partitions merge in parallel, each into a total of
+    // its own; their groups are then listed one partition after another.
+    if global {
+        let mut total = Partial::new(aggs);
+        total.keys.push(Vec::new());
+        for a in total.accs.iter_mut() {
+            a.grow(1);
         }
-        let mut order: Vec<(Key, u32)> = if global {
-            (0..p.keys.len() as u32).map(|g| (Key::Global, g)).collect()
-        } else {
-            let mut o: Vec<(Key, u32)> = p.map.drain().map(|(k, g)| (Key::Bytes(k), g)).collect();
-            let pads: Vec<bool> = keys.iter().map(|k| padded(&k.db)).collect();
-            o.extend(p.pmap.drain().map(|(_, g)| (Key::Bytes(encode_scalar_key(&p.keys[g as usize], &pads)), g)));
-            o.extend(p.imap.drain().map(|(k, g)| (Key::Int(k), g)));
-            o.extend(p.inull.map(|g| (Key::Null, g)));
-            o
-        };
+        for p in &partials {
+            if p.keys.is_empty() {
+                continue;
+            }
+            for (j, (a, b)) in total.accs.iter_mut().zip(p.accs.iter()).enumerate() {
+                let is_max = matches!(aggs[j].f, AggF::Max);
+                let pad = aggs[j].arg.as_ref().is_some_and(|x| padded(&x.db));
+                a.merge(0, b, 0, is_max, pad);
+            }
+        }
+        return finish_groups(total, keys, aggs);
+    }
+    #[derive(Hash, PartialEq, Eq)]
+    enum Key {
+        Bytes(Vec<u8>),
+        Int(i64),
+        Null,
+    }
+    let groups_seen: usize = partials.iter().map(|p| p.keys.len()).sum();
+    let parts = if groups_seen < 50_000 { 1 } else { threads().max(1) };
+    let hasher = ahash::RandomState::with_seeds(1, 2, 3, 4);
+    let pads: Vec<bool> = keys.iter().map(|k| padded(&k.db)).collect();
+    // Per partition: (partial, its group, the key), in each partial's
+    // first-seen order.
+    let mut routed: Vec<Vec<(u32, u32, Key)>> = (0..parts).map(|_| Vec::new()).collect();
+    for (pi, p) in partials.iter_mut().enumerate() {
+        let mut order: Vec<(Key, u32)> = p.map.drain().map(|(k, g)| (Key::Bytes(k), g)).collect();
+        order.extend(p.pmap.drain().map(|(_, g)| (Key::Bytes(encode_scalar_key(&p.keys[g as usize], &pads)), g)));
+        order.extend(p.imap.drain().map(|(k, g)| (Key::Int(k), g)));
+        order.extend(p.inull.take().map(|g| (Key::Null, g)));
         order.sort_by_key(|(_, g)| *g);
-        for (key, g) in order {
+        for (k, g) in order {
+            let part = if parts == 1 { 0 } else { (hasher.hash_one(&k) % parts as u64) as usize };
+            routed[part].push((pi as u32, g, k));
+        }
+    }
+    let partials = &partials;
+    let totals: Vec<Batch> = try_par(routed, |entries| {
+        let mut total = Partial::new(aggs);
+        let mut index: Map<Key, u32> = new_map();
+        for (pi, g, key) in entries {
+            let p = &partials[pi as usize];
             let n = total.keys.len() as u32;
-            let to = match key {
-                Key::Bytes(k) => *total.map.entry(k).or_insert(n),
-                Key::Int(k) => *total.imap.entry(k).or_insert(n),
-                Key::Null => *total.inull.get_or_insert(n),
-                Key::Global => 0,
-            };
+            let to = *index.entry(key).or_insert(n);
             if to == n {
-                total.keys.push(std::mem::take(&mut p.keys[g as usize]));
+                total.keys.push(p.keys[g as usize].clone());
                 for a in total.accs.iter_mut() {
                     a.grow(n as usize + 1);
                 }
             }
-            for (j, (a, b)) in total.accs.iter_mut().zip(p.accs.iter_mut()).enumerate() {
+            for (j, (a, b)) in total.accs.iter_mut().zip(p.accs.iter()).enumerate() {
                 let is_max = matches!(aggs[j].f, AggF::Max);
                 let pad = aggs[j].arg.as_ref().is_some_and(|x| padded(&x.db));
                 a.merge(to as usize, b, g as usize, is_max, pad);
             }
         }
-    }
-    if global && total.keys.is_empty() {
-        total.keys.push(Vec::new());
-        for a in total.accs.iter_mut() {
-            a.grow(1);
-        }
-    }
+        finish_groups(total, keys, aggs)
+    })?;
+    let shape: Vec<(Ty, crate::core::db_type::DbType)> = keys
+        .iter()
+        .map(|k| (k.ty, k.db.clone()))
+        .chain(aggs.iter().map(|a| (a.ty, a.db.clone())))
+        .collect();
+    Ok(Batch::concat(totals, &shape))
+}
+
+/// The output rows of merged groups: their keys, then each aggregate.
+fn finish_groups(total: Partial, keys: &[BE], aggs: &[AggSpec]) -> Result<Batch, String> {
     let groups = total.keys.len();
     let mut cols = Vec::with_capacity(keys.len() + aggs.len());
     for (j, k) in keys.iter().enumerate() {
