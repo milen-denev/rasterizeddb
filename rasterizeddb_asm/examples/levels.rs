@@ -77,6 +77,12 @@ fn main() {
             at = (at + N) % keys.len();
             probe::lookup(s, &keys[at..at + N], 0, &heads, &mut o32)
         });
+        let mut set = vec![0u32; slots.div_ceil(32)];
+        heads.iter().enumerate().filter(|(_, h)| **h != probe::NONE).for_each(|(i, _)| set[i / 32] |= 1 << (i % 32));
+        time("    the same keys, a bit each", N, |s| {
+            at = (at + N) % keys.len();
+            probe::member(s, &keys[at..at + N], 0, &set, &mut bits)
+        });
     }
     let heads: Vec<u32> = (0..N).map(|_| if next() % 3 == 0 { probe::NONE } else { 1 }).collect();
     let (mut r, mut f) = (Vec::new(), Vec::new());

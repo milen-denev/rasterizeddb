@@ -44,18 +44,14 @@ pub fn par_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Ve
     let slots: Vec<Mutex<Option<T>>> = items.into_iter().map(|t| Mutex::new(Some(t))).collect();
     let out: Vec<Mutex<Option<R>>> = (0..slots.len()).map(|_| Mutex::new(None)).collect();
     let next = AtomicUsize::new(0);
-    std::thread::scope(|s| {
-        for _ in 0..n {
-            s.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                if i >= slots.len() {
-                    break;
-                }
-                let t = slots[i].lock().unwrap().take().unwrap();
-                let r = f(t);
-                *out[i].lock().unwrap() = Some(r);
-            });
+    super::pool::share(n - 1, &|| loop {
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        if i >= slots.len() {
+            break;
         }
+        let t = slots[i].lock().unwrap().take().unwrap();
+        let r = f(t);
+        *out[i].lock().unwrap() = Some(r);
     });
     out.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
 }
@@ -229,7 +225,7 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
             {
                 let table = LeftTable::new(Batch::concat(lb, &lshape), lkeys, kind)?;
                 // (A NULL among the right keys decides NOT IN: not left out.)
-                let tests = if kind == JoinKind::AntiNullAware { Vec::new() } else { key_test(&table.table, rkeys) };
+                let tests = if kind == JoinKind::AntiNullAware { Vec::new() } else { key_tests(&table.table, &table.left, lkeys, rkeys) };
                 let s = stream(right, ctx, tests)?;
                 try_par((0..s.pieces).collect(), |i| (s.make)(i, &mut |b| table.take(b, rkeys, residual, &mut |_| Ok(()))))?;
                 if let Some(tail) = &s.tail {
@@ -248,10 +244,61 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
 /// it is in cache, and nothing of it is kept whole.
 fn group_by(input: &Plan, keys: &[BE], aggs: &[AggSpec], ctx: &Ctx) -> Result<Vec<Batch>, String> {
     if !RAW.load(Ordering::Relaxed) && streams(input) {
+        if let Plan::Join { left, right, kind: JoinKind::Inner, lkeys, rkeys, residual: None } = input
+            && probes_left(left, right, JoinKind::Inner)
+            && let Some(out) = payload_later(left.shape().len(), lkeys, rkeys, keys, aggs)
+        {
+            let built = Built::new(Batch::concat(run(right, ctx)?, &right.shape()), rkeys)?;
+            let tests = key_tests(&built.table, &built.right, rkeys, lkeys);
+            if !built.table.unique {
+                let s = stream(left, ctx, tests)?.then(|b| built.probe(b, JoinKind::Inner, lkeys, None));
+                return aggregate_stream(&s, input.shape().len(), keys, aggs);
+            }
+            let s = stream(left, ctx, tests)?;
+            let grouped = aggregate_stream(&s, left.shape().len(), lkeys, aggs)?;
+            let at: Vec<BE> = lkeys.iter().enumerate().map(|(i, k)| BE::col(i, k.ty, k.db.clone())).collect();
+            return try_par(grouped, |b| project(built.probe(b, JoinKind::Inner, &at, None)?, &out));
+        }
         let s = stream(input, ctx, Vec::new())?;
         return aggregate_stream(&s, input.shape().len(), keys, aggs);
     }
     aggregate(run(input, ctx)?, keys, aggs)
+}
+
+/// GROUP BY over an inner join whose right side has one row a key: when the
+/// join's keys are among the group's, the group's other keys come from the
+/// right side and every aggregate from the left (`width` columns), then the
+/// join's keys alone make the same groups. The left rows are grouped by
+/// them first, and what the right side adds is read once a group, not once
+/// a row. The answer says how the group's keys and the aggregates are then
+/// found in the join of the groups (keys, aggregates) with the right side;
+/// `None` when the query is another.
+fn payload_later(width: usize, lkeys: &[BE], rkeys: &[BE], keys: &[BE], aggs: &[AggSpec]) -> Option<Vec<BE>> {
+    let int = |k: &BE| matches!(k, BE { k: K::Col(_), ty: Ty::Int | Ty::Date | Ty::Ts, .. });
+    if keys.len() < 2 || !lkeys.iter().chain(rkeys).all(int) {
+        return None;
+    }
+    let mut used = Vec::new();
+    aggs.iter().filter_map(|a| a.arg.as_ref()).for_each(|a| a.columns(&mut used));
+    if used.iter().any(|c| *c >= width) {
+        return None;
+    }
+    let col = |e: &BE| if let K::Col(i) = e.k { Some(i) } else { None };
+    let held = |e: &BE, shift: usize| keys.iter().any(|k| col(k) == col(e).map(|c| c + shift));
+    if !lkeys.iter().zip(rkeys).all(|(l, r)| held(l, 0) || held(r, width)) {
+        return None;
+    }
+    let first = lkeys.len() + aggs.len();
+    let mut out = Vec::with_capacity(keys.len() + aggs.len());
+    for k in keys {
+        let at = match col(k)? {
+            c if c >= width => first + c - width,
+            c => lkeys.iter().position(|l| col(l) == Some(c))?,
+        };
+        out.push(BE::col(at, k.ty, k.db.clone()));
+    }
+    out.extend(aggs.iter().enumerate().map(|(j, a)| BE::col(lkeys.len() + j, a.ty, a.db.clone())));
+    Some(out)
 }
 
 /// The groups of `k` that some row of `lb` joins to by `lkeys`.
@@ -270,7 +317,7 @@ fn reached_groups(k: &KeyedAgg<'_>, lb: &[Batch], lkeys: &[BE], ctx: &Ctx) -> Re
         Ok(b.filter(&held))
     };
     let grouped = if !RAW.load(Ordering::Relaxed) && streams(k.input) {
-        let s = stream(k.input, ctx, key_test(&table, &k.key))?.then(reach);
+        let s = stream(k.input, ctx, key_tests(&table, &kb, &cols, &k.key))?.then(reach);
         aggregate_stream(&s, k.input.shape().len(), k.keys, k.aggs)?
     } else {
         aggregate(try_par(run(k.input, ctx)?, reach)?, k.keys, k.aggs)?
@@ -512,7 +559,7 @@ fn stream<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>) -> Result<S
             let width = left.shape().len();
             tests.retain(|t| t.col < width);
             if matches!(kind, JoinKind::Inner | JoinKind::Semi) {
-                tests.extend(key_test(&built.table, lkeys));
+                tests.extend(key_tests(&built.table, &built.right, rkeys, lkeys));
             }
             stream(left, ctx, tests)?.then(move |b| built.probe(b, kind, lkeys, residual.as_ref()))
         }
@@ -534,7 +581,7 @@ fn stream<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>) -> Result<S
             let width = lshape.len();
             tests.retain(|t| kind == JoinKind::Inner && t.col >= width);
             tests.iter_mut().for_each(|t| t.col -= width);
-            tests.extend(key_test(&table.table, rkeys));
+            tests.extend(key_tests(&table.table, &table.left, lkeys, rkeys));
             let right_side = stream(right, ctx, tests)?;
             let (of_right, rshape) = (right_side.tail, right.shape());
             let (make, t) = (right_side.make, table.clone());
@@ -559,15 +606,33 @@ fn stream<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>) -> Result<S
     })
 }
 
-/// The test a scan can make for a join with `table`, whose other side's
-/// keys are `keys`: one integer column.
-fn key_test(table: &RowTable, keys: &[BE]) -> Vec<KeyTest> {
-    match (keys, table.ints()) {
-        ([BE { k: K::Col(col), ty: Ty::Int | Ty::Date | Ty::Ts, .. }], Some(ints)) => {
-            vec![KeyTest { col: *col, table: ints.clone() }]
-        }
-        _ => Vec::new(),
+/// The tests a scan can make for a join with `table`, made over `made`'s
+/// columns `made_keys`, when the scan's side joins by `keys`: every integer
+/// column among them, each by its own.
+fn key_tests(table: &RowTable, made: &Batch, made_keys: &[BE], keys: &[BE]) -> Vec<KeyTest> {
+    let int = |k: &BE| match k {
+        BE { k: K::Col(c), ty: Ty::Int | Ty::Date | Ty::Ts, .. } => Some(*c),
+        _ => None,
+    };
+    if let (Some(ints), [k]) = (table.ints(), keys) {
+        return int(k).map(|col| KeyTest { col, table: ints.clone() }).into_iter().collect();
     }
+    // Of several keys, a table each: worth it while they are few.
+    if made.rows > 1 << 18 {
+        return Vec::new();
+    }
+    made_keys
+        .iter()
+        .zip(keys)
+        .filter_map(|(m, k)| {
+            let (Data::I64(v), nulls) = (&made.cols[int(m)?].data, made.cols[int(m)?].nulls.as_deref()) else { return None };
+            let mut t = IntTable::over(v, nulls);
+            for (i, x) in v.iter().enumerate().filter(|(i, _)| !nulls.is_some_and(|n| n[*i])) {
+                t.insert(*x, i as u32);
+            }
+            Some(KeyTest { col: int(k)?, table: Arc::new(t) })
+        })
+        .collect()
 }
 
 /// Whether a join that [`streams`] takes its left side in pieces, its
@@ -1833,6 +1898,8 @@ struct Partial {
     iheads: Option<(i64, Vec<u32>)>,
     itable: KeyTable<u64>,
     inull: Option<u32>,
+    /// The smallest and the largest key met.
+    irange: Option<(i64, i64)>,
     /// Rows seen so far: what `iheads` may grow in proportion to.
     seen: usize,
     groups: usize,
@@ -1850,6 +1917,7 @@ impl Partial {
             iheads: None,
             itable: KeyTable::with_capacity(0),
             inull: None,
+            irange: None,
             groups: 0,
             seen: 0,
             ints: None,
@@ -1857,28 +1925,28 @@ impl Partial {
         }
     }
 
-    /// Makes `iheads` cover the keys `v`, or gives it up for the hash table
-    /// when its keys turn out to lie too far apart for their number.
+    /// Makes `iheads` cover the keys `v`, or leaves them to the hash table
+    /// for as long as the keys met lie too far apart for their number.
     fn cover(&mut self, v: &[i64]) {
-        let first = self.seen == 0;
         self.seen += v.len();
-        if v.is_empty() || (self.iheads.is_none() && !first) {
+        if v.is_empty() {
             return;
         }
-        let (mut lo, mut hi) = vec64::min_max(kernels(), v);
-        if let Some((l, h)) = &self.iheads {
-            let end = *l + (h.len() as i64 - 1);
-            if lo >= *l && hi <= end {
-                return;
-            }
-            lo = lo.min(*l);
-            hi = hi.max(end);
+        let (lo, hi) = vec64::min_max(kernels(), v);
+        let (lo, hi) = self.irange.map_or((lo, hi), |(l, h)| (lo.min(l), hi.max(h)));
+        self.irange = Some((lo, hi));
+        if let Some((l, h)) = &self.iheads
+            && lo >= *l
+            && (hi as i128) < *l as i128 + h.len() as i128
+        {
+            return;
         }
         let span = hi as i128 - lo as i128 + 1;
-        if span > self.seen as i128 * 4 + 65_536 {
-            self.iheads = None;
-            for (g, k) in self.ikeys.iter().enumerate().filter(|(g, _)| Some(*g as u32) != self.inull) {
-                self.itable.entry(*k as u64, g as u32);
+        if span > (self.seen as i128 * 4).max(1 << 18) {
+            if self.iheads.take().is_some() {
+                for (g, k) in self.ikeys.iter().enumerate().filter(|(g, _)| Some(*g as u32) != self.inull) {
+                    self.itable.entry(*k as u64, g as u32);
+                }
             }
             return;
         }
@@ -1886,13 +1954,20 @@ impl Partial {
         let len = (span + (span / 2).min(i64::MAX as i128 - hi as i128)) as usize;
         match &mut self.iheads {
             Some((l, h)) if *l == lo => h.resize(len, u32::MAX),
-            other => {
+            Some((l, h)) => {
                 let mut heads = vec![u32::MAX; len];
-                if let Some((l, h)) = other {
-                    let at = (*l - lo) as usize;
-                    heads[at..at + h.len()].copy_from_slice(h);
+                let at = (*l - lo) as usize;
+                heads[at..at + h.len()].copy_from_slice(h);
+                self.iheads = Some((lo, heads));
+            }
+            // The first keys, or enough of them now.
+            None => {
+                let mut heads = vec![u32::MAX; len];
+                for (g, k) in self.ikeys.iter().enumerate().filter(|(g, _)| Some(*g as u32) != self.inull) {
+                    heads[(*k - lo) as usize] = g as u32;
                 }
-                *other = Some((lo, heads));
+                self.itable = KeyTable::with_capacity(0);
+                self.iheads = Some((lo, heads));
             }
         }
     }

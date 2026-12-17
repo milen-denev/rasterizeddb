@@ -609,7 +609,7 @@ impl<'a> Planner<'a> {
             }
         }
         let mut with_subquery = Vec::new();
-        let mut edges: Vec<(usize, usize, Expr)> = Vec::new();
+        let mut edges: Vec<Edge> = Vec::new();
         let mut post = Vec::new();
         for c in flat {
             if c.has_subquery() {
@@ -626,7 +626,7 @@ impl<'a> Planner<'a> {
                     let plan = std::mem::replace(&mut r.plan, Plan::One);
                     r.plan = add_filter(plan, b);
                 }
-                2 if is_equality(&c) => edges.push((used[0], used[1], c)),
+                2 if is_equality(&c) => edges.push((used[0], used[1], c, None)),
                 _ => {
                     // An OR over several relations: each relation's own
                     // conditions of every arm, ORed, filter it early.
@@ -644,6 +644,7 @@ impl<'a> Planner<'a> {
                 }
             }
         }
+        close_equalities(&rels, &mut edges);
         // Greedy join order, from the start whose greedy order has the
         // smallest intermediate results in all (from the smallest relation
         // alone it can walk through the largest before a filtered one).
@@ -662,7 +663,7 @@ impl<'a> Planner<'a> {
                 let Some(r) = s else { continue };
                 let connected = remaining_edges
                     .iter()
-                    .any(|(a, b, _)| (joined.contains(a) && *b == k) || (joined.contains(b) && *a == k));
+                    .any(|(a, b, ..)| (joined.contains(a) && *b == k) || (joined.contains(b) && *a == k));
                 if !connected {
                     continue;
                 }
@@ -694,11 +695,15 @@ impl<'a> Planner<'a> {
             let mut lkeys = Vec::new();
             let mut rkeys = Vec::new();
             let mut keep = Vec::new();
-            for (a, b, c) in remaining_edges.into_iter() {
+            // Of one class of equal columns, one equality each of `r`'s
+            // takes: those joined before are equal already.
+            let mut taken: Vec<(usize, usize)> = Vec::new();
+            for (a, b, c, class) in remaining_edges.into_iter() {
                 let touches_next = a == next || b == next;
                 let other = if a == next { b } else { a };
                 if touches_next && joined.contains(&other) {
                     match equi(&c, &cur.scope, &r.scope)? {
+                        Some((_, y)) if again(&mut taken, class, &y) => {}
                         Some((x, y)) => {
                             lkeys.push(x);
                             rkeys.push(y);
@@ -706,7 +711,7 @@ impl<'a> Planner<'a> {
                         None => post.push(c),
                     }
                 } else {
-                    keep.push((a, b, c));
+                    keep.push((a, b, c, class));
                 }
             }
             remaining_edges = keep;
@@ -743,7 +748,7 @@ impl<'a> Planner<'a> {
             cur_sel = cur_sel.min(r_sel);
             joined.push(next);
         }
-        for (_, _, c) in remaining_edges {
+        for (_, _, c, _) in remaining_edges {
             post.push(c);
         }
         if !post.is_empty() {
@@ -1337,13 +1342,84 @@ fn references_outside(e: &Expr, inner: &Scope, outer: &Scope) -> Result<bool, St
     Ok(false)
 }
 
+/// An equality between two relations (their places in FROM), and the class
+/// of equal columns it belongs to.
+type Edge = (usize, usize, Expr, Option<usize>);
+
+/// Whether class `class` already gave relation column `y` its equality;
+/// noted as given otherwise.
+fn again(taken: &mut Vec<(usize, usize)>, class: Option<usize>, y: &BE) -> bool {
+    let (Some(class), K::Col(col)) = (class, &y.k) else { return false };
+    let held = taken.contains(&(class, *col));
+    if !held {
+        taken.push((class, *col));
+    }
+    held
+}
+
+/// Adds the equalities that follow from `edges`: with `a = b` and `b = c`,
+/// `a = c`. The join order may then go from `a` to `c` directly, so that a
+/// small relation cuts every other one its key reaches. Integers and dates
+/// only: their equality is the same in every pair of their types.
+fn close_equalities(rels: &[Rel], edges: &mut Vec<Edge>) {
+    /// A column: its relation, its place there, and how it was written.
+    type At = (usize, usize, Expr);
+    let find = |e: &Expr| -> Option<At> {
+        let Expr::Column { qualifier, name } = e else { return None };
+        rels.iter().enumerate().find_map(|(k, r)| {
+            let i = r.scope.resolve(qualifier.as_ref(), name).ok().flatten()?;
+            matches!(r.scope.cols[i].ty, Ty::Int | Ty::Date).then(|| (k, i, e.clone()))
+        })
+    };
+    let mut classes: Vec<Vec<At>> = Vec::new();
+    for (.., c, _) in edges.iter() {
+        let Expr::Binary { op: BinOp::Eq, left, right } = c else { continue };
+        let (Some(a), Some(b)) = (find(left), find(right)) else { continue };
+        if rels[a.0].scope.cols[a.1].ty != rels[b.0].scope.cols[b.1].ty {
+            continue;
+        }
+        let of = |classes: &[Vec<At>], x: &At| classes.iter().position(|v| v.iter().any(|y| (y.0, y.1) == (x.0, x.1)));
+        match (of(&classes, &a), of(&classes, &b)) {
+            (Some(i), Some(j)) if i == j => {}
+            (Some(i), Some(j)) => {
+                let more = classes.remove(i.max(j));
+                classes[i.min(j)].extend(more);
+            }
+            (Some(i), None) => classes[i].push(b),
+            (None, Some(j)) => classes[j].push(a),
+            (None, None) => classes.push(vec![a, b]),
+        }
+    }
+    for (n, class) in classes.iter().enumerate() {
+        let of = |e: &Expr| find(e).and_then(|x| class.iter().position(|y| (y.0, y.1) == (x.0, x.1)));
+        let mut held: Vec<(usize, usize)> = Vec::new();
+        for (.., c, id) in edges.iter_mut() {
+            if let Expr::Binary { op: BinOp::Eq, left, right } = c
+                && let (Some(a), Some(b)) = (of(left), of(right))
+            {
+                *id = Some(n);
+                held.push((a.min(b), a.max(b)));
+            }
+        }
+        for a in 0..class.len() {
+            for b in a + 1..class.len() {
+                let (x, y) = (&class[a], &class[b]);
+                if x.0 != y.0 && !held.contains(&(a, b)) {
+                    let c = Expr::Binary { op: BinOp::Eq, left: Box::new(x.2.clone()), right: Box::new(y.2.clone()) };
+                    edges.push((x.0, y.0, c, Some(n)));
+                }
+            }
+        }
+    }
+}
+
 /// Rows of `cur` joined with `r` (slot `k`) on the edges between them:
 /// |cur| x |r| / the larger distinct count of the most selective key pair,
 /// each count at most its side's rows.
 /// The greedy join order (each step the connected relation with the
 /// smallest estimated result, else the smallest) from each start, and the
 /// one whose intermediate results sum smallest.
-fn best_greedy_order(rels: &[Rel], edges: &[(usize, usize, Expr)]) -> Vec<usize> {
+fn best_greedy_order(rels: &[Rel], edges: &[Edge]) -> Vec<usize> {
     let shadow = |r: &Rel| Rel { plan: Plan::One, scope: r.scope.clone(), est: r.est, base: r.base };
     let simulate = |start: usize| -> (Vec<usize>, f64) {
         let mut joined = vec![start];
@@ -1356,7 +1432,7 @@ fn best_greedy_order(rels: &[Rel], edges: &[(usize, usize, Expr)]) -> Vec<usize>
                     continue;
                 }
                 let connected =
-                    edges.iter().any(|(a, b, _)| (joined.contains(a) && *b == k) || (joined.contains(b) && *a == k));
+                    edges.iter().any(|(a, b, ..)| (joined.contains(a) && *b == k) || (joined.contains(b) && *a == k));
                 if !connected {
                     continue;
                 }
@@ -1402,7 +1478,7 @@ fn rel_name(r: &Rel) -> String {
     r.scope.cols.first().map_or_else(|| "?".into(), |c| format!("{:?}", c.qual))
 }
 
-fn join_estimate(cur: &Rel, r: &Rel, k: usize, joined: &[usize], edges: &[(usize, usize, Expr)]) -> f64 {
+fn join_estimate(cur: &Rel, r: &Rel, k: usize, joined: &[usize], edges: &[Edge]) -> f64 {
     let ndv = |be: &BE, rel: &Rel| -> f64 {
         match &be.k {
             K::Col(i) => match rel.scope.cols.get(*i).map(|c| c.ndv) {
@@ -1415,12 +1491,15 @@ fn join_estimate(cur: &Rel, r: &Rel, k: usize, joined: &[usize], edges: &[(usize
     // Distinct key values on each side: the product over the equalities,
     // at most that side's rows.
     let (mut lprod, mut rprod, mut any) = (1.0f64, 1.0f64, false);
-    for (a, b, c) in edges {
+    let mut taken: Vec<(usize, usize)> = Vec::new();
+    for (a, b, c, class) in edges {
         let other = if *a == k { *b } else if *b == k { *a } else { continue };
         if !joined.contains(&other) {
             continue;
         }
-        if let Ok(Some((x, y))) = equi(c, &cur.scope, &r.scope) {
+        if let Ok(Some((x, y))) = equi(c, &cur.scope, &r.scope)
+            && !again(&mut taken, *class, &y)
+        {
             lprod *= ndv(&x, cur);
             rprod *= ndv(&y, r);
             any = true;

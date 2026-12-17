@@ -12,6 +12,7 @@
 pub mod expr;
 mod keys;
 pub mod plan;
+mod pool;
 pub mod run;
 pub mod value;
 

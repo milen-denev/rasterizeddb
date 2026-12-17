@@ -59,6 +59,42 @@ pub fn contains(simd: Simd, keys: &[i64], lo: i64, heads: &[u32], out: &mut [u64
     }
 }
 
+/// Bit `i` of `out` set when `set` holds key `i`: bit `key - lo` of the
+/// set, thirty-two to a word. The bits past the last key are zero. A key
+/// takes one bit here and four bytes in [`contains`], so a set over
+/// millions of keys still lies in the cache.
+///
+/// # Panics
+/// When `out` has no word for every 64 keys.
+pub fn member(simd: Simd, keys: &[i64], lo: i64, set: &[u32], out: &mut [u64]) {
+    let words = keys.len().div_ceil(64);
+    assert!(out.len() >= words, "a word for every 64 keys");
+    for (o, k) in out[..words].iter_mut().zip(keys.chunks(64)) {
+        #[cfg(target_arch = "x86_64")]
+        if k.len() == 64 {
+            // SAFETY: a `Simd` of a level says the processor has it; 64
+            // keys.
+            match simd.level() {
+                Level::Avx512 => {
+                    *o = unsafe { x86::member_avx512(k.as_ptr(), lo, set) };
+                    continue;
+                }
+                Level::Avx2 => {
+                    *o = unsafe { x86::member_avx2(k.as_ptr(), lo, set) };
+                    continue;
+                }
+                Level::Scalar => {}
+            }
+        }
+        *o = k.iter().enumerate().fold(0, |m, (i, k)| {
+            let at = k.wrapping_sub(lo) as u64;
+            let word = set.get((at >> 5) as usize).copied().unwrap_or(0);
+            m | ((word >> (at & 31) & 1) as u64) << i
+        });
+    }
+    let _ = simd;
+}
+
 /// Bit `i` set when `heads[i]` is not [`NONE`], of at most 64.
 fn some_mask(simd: Simd, heads: &[u32]) -> u64 {
     #[cfg(target_arch = "x86_64")]
@@ -162,6 +198,51 @@ mod x86 {
     }
 
     /// # Safety
+    /// 64 readable keys.
+    #[target_feature(enable = "avx512f,avx512vl")]
+    pub unsafe fn member_avx512(keys: *const i64, lo: i64, set: &[u32]) -> u64 {
+        let lo = _mm512_set1_epi64(lo);
+        let len = _mm512_set1_epi64(set.len() as i64);
+        let one = _mm256_set1_epi32(1);
+        (0..8).fold(0, |m, k| {
+            // SAFETY: the caller's keys; only words below the set's length
+            // are read.
+            unsafe {
+                let at = _mm512_sub_epi64(_mm512_loadu_si512(keys.add(k * 8) as *const _), lo);
+                let word = _mm512_srli_epi64::<5>(at);
+                let inside = _mm512_cmplt_epu64_mask(word, len);
+                let w = _mm512_mask_i64gather_epi32::<4>(_mm256_setzero_si256(), inside, word, set.as_ptr() as *const _);
+                // (A shift by the low five bits alone.)
+                let bit = _mm256_sllv_epi32(one, _mm256_and_si256(_mm512_cvtepi64_epi32(at), _mm256_set1_epi32(31)));
+                m | (_mm256_test_epi32_mask(w, bit) as u64) << (k * 8)
+            }
+        })
+    }
+
+    /// # Safety
+    /// As [`member_avx512`].
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn member_avx2(keys: *const i64, lo: i64, set: &[u32]) -> u64 {
+        let lo = _mm256_set1_epi64x(lo);
+        let len = _mm256_set1_epi64x(set.len() as i64);
+        let pick = _mm256_setr_epi32(0, 2, 4, 6, 0, 2, 4, 6);
+        let low = |v| _mm256_castsi256_si128(_mm256_permutevar8x32_epi32(v, pick));
+        (0..16).fold(0, |m, k| {
+            // SAFETY: the caller's keys; only words below the set's length
+            // are read (a word number is never negative: zeros shift in).
+            unsafe {
+                let at = _mm256_sub_epi64(_mm256_loadu_si256(keys.add(k * 4) as *const __m256i), lo);
+                let word = _mm256_srli_epi64::<5>(at);
+                let inside = low(_mm256_cmpgt_epi64(len, word));
+                let w = _mm256_mask_i64gather_epi32::<4>(_mm_setzero_si128(), set.as_ptr() as *const i32, word, inside);
+                // The key's bit moved to the top, where the mask is read.
+                let up = _mm_andnot_si128(low(at), _mm_set1_epi32(31));
+                m | (_mm_movemask_ps(_mm_castsi128_ps(_mm_sllv_epi32(w, up))) as u64) << (k * 4)
+            }
+        })
+    }
+
+    /// # Safety
     /// 64 readable heads.
     #[target_feature(enable = "avx512f")]
     pub unsafe fn some_mask_avx512(heads: *const u32) -> u64 {
@@ -257,6 +338,11 @@ mod tests {
                     assert_eq!(got, want, "{simd:?} {n} keys from {lo}, {len} slots");
                     let mut bits = vec![u64::MAX; n.div_ceil(64)];
                     contains(simd, &keys, lo, &heads, &mut bits);
+                    let mut set = vec![0u32; len.div_ceil(32)];
+                    heads.iter().enumerate().filter(|(_, h)| **h != NONE).for_each(|(i, _)| set[i / 32] |= 1 << (i % 32));
+                    let mut held = vec![u64::MAX; n.div_ceil(64)];
+                    member(simd, &keys, lo, &set, &mut held);
+                    assert_eq!(held, bits, "{simd:?} {n} keys from {lo}, {len} slots");
                     let (mut rows, mut found) = (vec![1], vec![2]);
                     hits(simd, &want, &mut rows, &mut found);
                     let kept: Vec<usize> = (0..n).filter(|i| want[*i] != NONE).collect();

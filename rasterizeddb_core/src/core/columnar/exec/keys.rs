@@ -303,6 +303,9 @@ impl Groups {
 pub struct IntTable {
     dense: Option<(i64, Vec<u32>)>,
     sparse: KeyTable<u64>,
+    /// The smallest key, and a bit for each from it to the largest, where
+    /// they lie close enough for that: what [`Self::contains`] asks.
+    set: Option<(i64, Vec<u32>)>,
 }
 
 impl IntTable {
@@ -317,19 +320,24 @@ impl IntTable {
                 .fold((i64::MAX, i64::MIN), |(lo, hi), (k, _)| (lo.min(*k), hi.max(*k))),
         };
         if lo > hi {
-            return IntTable { dense: None, sparse: KeyTable::with_capacity(0) };
+            return IntTable { dense: None, sparse: KeyTable::with_capacity(0), set: None };
         }
         let span = hi as i128 - lo as i128 + 1;
-        if span <= v.len() as i128 * 4 + 1024 {
-            return IntTable { dense: Some((lo, vec![NONE; span as usize])), sparse: KeyTable::with_capacity(0) };
-        }
-        IntTable { dense: None, sparse: KeyTable::with_capacity(v.len()) }
+        let n = v.len() as i128;
+        // At most 32 MiB of bits, and no more than a few lines a key.
+        let set = (span <= (n * 1024 + 65_536).min(1 << 28)).then(|| (lo, vec![0u32; (span as usize).div_ceil(32)]));
+        let (dense, keys) = if span <= n * 4 + 1024 { (Some((lo, vec![NONE; span as usize])), 0) } else { (None, v.len()) };
+        IntTable { dense, sparse: KeyTable::with_capacity(keys), set }
     }
 
     /// Makes `row` the first row of `k` (one of the keys it was made
     /// over); the one that was, if any.
     #[inline]
     pub fn insert(&mut self, k: i64, row: u32) -> Option<u32> {
+        if let Some((lo, set)) = &mut self.set {
+            let at = k.wrapping_sub(*lo) as u64 as usize;
+            set[at / 32] |= 1 << (at % 32);
+        }
         match &mut self.dense {
             Some((lo, heads)) => {
                 let was = std::mem::replace(&mut heads[k.wrapping_sub(*lo) as u64 as usize], row);
@@ -356,9 +364,10 @@ impl IntTable {
 
     /// Bit `i` set when the table has key `i`.
     pub fn contains(&self, keys: &[i64], out: &mut [u64]) {
-        match &self.dense {
-            Some((lo, heads)) => probe::contains(kernels(), keys, *lo, heads, out),
-            None => {
+        match (&self.set, &self.dense) {
+            (Some((lo, set)), _) => probe::member(kernels(), keys, *lo, set, out),
+            (None, Some((lo, heads))) => probe::contains(kernels(), keys, *lo, heads, out),
+            _ => {
                 for (o, k) in out.iter_mut().zip(keys.chunks(64)) {
                     *o = k.iter().enumerate().fold(0, |m, (i, k)| m | (self.sparse.get(*k as u64).is_some() as u64) << i);
                 }
