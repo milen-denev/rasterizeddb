@@ -1761,6 +1761,11 @@ fn aggregate_pieces(
         }
         return finish_groups(total, keys, aggs);
     }
+    // Integer keys whose partials hold disjoint ranges (rows stored in key
+    // order): each partial's groups are final as they are.
+    if let Some(out) = disjoint_int_groups(&mut partials, keys, aggs)? {
+        return Ok(out);
+    }
     #[derive(Hash, PartialEq, Eq)]
     enum Key {
         Bytes(Vec<u8>),
@@ -1880,6 +1885,51 @@ fn share_args(aggs: &[AggSpec], width: usize) -> (Vec<BE>, Vec<AggSpec>) {
         .map(|a| AggSpec { arg: a.arg.as_ref().map(|e| rewrite(e, &shared, width, false)), ..a.clone() })
         .collect();
     (extra, aggs)
+}
+
+/// [`aggregate_pieces`]' merge when every partial grouped one integer key
+/// and no two partials' key ranges overlap (at most one holding the NULL
+/// group): the partials' own groups, each finished alone. `None` otherwise.
+fn disjoint_int_groups(partials: &mut Vec<Partial>, keys: &[BE], aggs: &[AggSpec]) -> Result<Option<Batch>, String> {
+    if keys.len() != 1 || partials.len() < 2 {
+        return Ok(None);
+    }
+    let mut ranges: Vec<(i64, i64, usize)> = Vec::with_capacity(partials.len());
+    let mut nulls = 0;
+    for (i, p) in partials.iter().enumerate() {
+        if !p.map.is_empty() || !p.pmap.is_empty() || p.imap.len() + p.inull.is_some() as usize != p.keys.len() {
+            return Ok(None);
+        }
+        nulls += p.inull.is_some() as usize;
+        if p.imap.is_empty() {
+            continue;
+        }
+        let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+        for k in p.imap.keys() {
+            lo = lo.min(*k);
+            hi = hi.max(*k);
+        }
+        ranges.push((lo, hi, i));
+    }
+    if nulls > 1 {
+        return Ok(None);
+    }
+    ranges.sort_unstable();
+    if ranges.windows(2).any(|w| w[0].1 >= w[1].0) {
+        return Ok(None);
+    }
+    let shape: Vec<(Ty, crate::core::db_type::DbType)> =
+        keys.iter().map(|k| (k.ty, k.db.clone())).chain(aggs.iter().map(|a| (a.ty, a.db.clone()))).collect();
+    let parts: Vec<Partial> = std::mem::take(partials);
+    let done = try_par(parts, |mut p| {
+        let mut ints = vec![None; p.keys.len()];
+        for (k, g) in p.imap.drain() {
+            ints[g as usize] = Some(k);
+        }
+        p.ints = Some(ints);
+        finish_groups(p, keys, aggs)
+    })?;
+    Ok(Some(Batch::concat(done, &shape)))
 }
 
 /// The output rows of merged groups: their keys, then each aggregate.

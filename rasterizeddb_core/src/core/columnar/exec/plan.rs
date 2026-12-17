@@ -36,19 +36,52 @@ impl TableMeta {
     /// Distinct values of field `c`, estimated: an integer column's value
     /// span over every row group, at most the row count; the row count for
     /// any other.
+    ///
+    /// Each row group's chunk counts its distinct values when there are at
+    /// most `DICT_MAX`: when every group's is known, groups whose ranges do
+    /// not overlap (rows stored in key order) hold different values, so the
+    /// table holds their sum; groups that overlap share them, and the table
+    /// holds at least the largest.
     pub fn ndv(&self, c: usize) -> f64 {
         let rows = self.rows.max(1) as f64;
         let f = &self.fields[c];
         let mut range: Option<(i128, i128)> = None;
+        let mut spans: Vec<(i128, i128, u32)> = Vec::new();
+        let mut all_counted = true;
+        let mut largest = 0u32;
+        let mut int = true;
         for g in &self.groups {
             let Some(k) = g.fields.iter().position(|w| *w == f.write_order) else { return rows };
-            let Some((lo, hi)) = g.columns[k].stats.int_range else { return rows };
-            range = Some(range.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
+            let st = &g.columns[k].stats;
+            match st.distinct {
+                Some(d) => largest = largest.max(d),
+                None => all_counted = false,
+            }
+            match st.int_range {
+                Some((lo, hi)) => {
+                    range = Some(range.map_or((lo, hi), |(a, b)| (a.min(lo), b.max(hi))));
+                    if let Some(d) = st.distinct {
+                        spans.push((lo, hi, d));
+                    }
+                }
+                None => int = false,
+            }
         }
-        match range {
-            Some((lo, hi)) => ((hi.saturating_sub(lo)).saturating_add(1) as f64).min(rows).max(1.0),
-            None => rows,
+        let span = match range {
+            Some((lo, hi)) if int => ((hi.saturating_sub(lo)).saturating_add(1) as f64).min(rows).max(1.0),
+            _ => rows,
+        };
+        if !all_counted || self.groups.is_empty() {
+            return span;
         }
+        if int {
+            spans.sort_unstable();
+            if spans.windows(2).all(|w| w[0].1 < w[1].0) {
+                let sum: f64 = spans.iter().map(|s| s.2 as f64).sum();
+                return sum.min(span).max(1.0);
+            }
+        }
+        (largest as f64).min(span).max(1.0)
     }
 }
 
@@ -1384,7 +1417,15 @@ fn join_estimate(cur: &Rel, r: &Rel, k: usize, joined: &[usize], edges: &[(usize
     match (l_unique, r_unique) {
         (false, true) => cur.est * kept(r),
         (true, false) => r.est * kept(cur),
-        (true, true) => (cur.est * kept(r)).min(r.est * kept(cur)),
+        // Both look unique (a product of column counts overstates a
+        // composite key's): the smaller table is the key side.
+        (true, true) => {
+            if cur.base <= r.base {
+                r.est * kept(cur)
+            } else {
+                cur.est * kept(r)
+            }
+        }
         (false, false) => cur.est * r.est / lkeys.max(rkeys),
     }
 }
