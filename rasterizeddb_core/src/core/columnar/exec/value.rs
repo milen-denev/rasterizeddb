@@ -473,3 +473,35 @@ pub fn put_rows(out: &mut Vec<u8>, b: &Batch) {
         out[start..start + LEN].copy_from_slice(&(payload as u32).to_le_bytes());
     }
 }
+
+/// A DECIMAL column read from storage at `scale` places, brought to the
+/// engine's [`DEC_SCALE`].
+pub fn rescale_in(col: &mut Col, scale: u32) {
+    let Data::I128(v) = &mut col.data else { return };
+    if col.ty != Ty::Dec || scale == DEC_SCALE {
+        return;
+    }
+    if scale < DEC_SCALE {
+        let f = 10i128.pow(DEC_SCALE - scale);
+        v.iter_mut().for_each(|x| *x *= f);
+    } else {
+        let f = 10i128.pow(scale - DEC_SCALE);
+        v.iter_mut().for_each(|x| *x = super::expr::div_round(*x, f));
+    }
+}
+
+/// A DECIMAL result column at the engine's scale, rounded half away from
+/// zero to the `scale` places the wire reads it at.
+pub fn rescale_out(col: &mut Col, scale: u32) {
+    let Data::I128(v) = &mut col.data else { return };
+    if col.ty != Ty::Dec || scale == DEC_SCALE {
+        return;
+    }
+    if scale < DEC_SCALE {
+        let f = 10i128.pow(DEC_SCALE - scale);
+        v.iter_mut().for_each(|x| *x = super::expr::div_round(*x, f));
+    } else {
+        let f = 10i128.pow(scale - DEC_SCALE);
+        v.iter_mut().for_each(|x| *x = x.saturating_mul(f));
+    }
+}

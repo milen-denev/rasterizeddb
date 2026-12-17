@@ -64,7 +64,51 @@ pub struct Ctx {
     pub handle: tokio::runtime::Handle,
 }
 
+/// Whether every plan node logs its rows and time (`RDB_COLUMNAR_TRACE=1`).
+fn tracing() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("RDB_COLUMNAR_TRACE").is_ok_and(|v| v == "1"))
+}
+
 pub fn run(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
+    if !tracing() {
+        return run_node(plan, ctx);
+    }
+    thread_local!(static DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+    let depth = DEPTH.with(|d| {
+        d.set(d.get() + 1);
+        d.get()
+    });
+    let started = std::time::Instant::now();
+    let out = run_node(plan, ctx);
+    DEPTH.with(|d| d.set(d.get() - 1));
+    let out = out?;
+    let rows: usize = out.iter().map(|b| b.rows).sum();
+    let what = match plan {
+        Plan::Scan { table, cols, filter } => {
+            format!("Scan {} ({} cols{})", table.name, cols.len(), if filter.is_some() { ", filtered" } else { "" })
+        }
+        Plan::Join { kind, lkeys, residual, .. } => {
+            format!("Join {kind:?} ({} keys{})", lkeys.len(), if residual.is_some() { ", residual" } else { "" })
+        }
+        Plan::Filter { .. } => "Filter".into(),
+        Plan::Project { .. } => "Project".into(),
+        Plan::Agg { keys, .. } => format!("Agg ({} keys)", keys.len()),
+        Plan::Sort { .. } => "Sort".into(),
+        Plan::Limit { .. } => "Limit".into(),
+        Plan::Distinct { .. } => "Distinct".into(),
+        Plan::One => "One".into(),
+        Plan::Union { .. } => "Union".into(),
+    };
+    log::warn!(
+        "columnar trace: {}{what}: {rows} rows in {:.1} ms",
+        "  ".repeat(depth - 1),
+        started.elapsed().as_secs_f64() * 1000.0
+    );
+    Ok(out)
+}
+
+fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
     match plan {
         Plan::One => Ok(vec![Batch::new(Vec::new(), 1)]),
         Plan::Scan { table, cols, filter } => scan(table, cols, filter.as_ref(), ctx),
@@ -82,6 +126,16 @@ pub fn run(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
                 out.extend(run(p, ctx)?);
             }
             Ok(out)
+        }
+        // ORDER BY … LIMIT n: only the first offset + n rows are put in order.
+        Plan::Limit { input, limit: Some(limit), offset } if matches!(&**input, Plan::Sort { .. }) => {
+            let Plan::Sort { input: sorted, keys } = &**input else { unreachable!() };
+            let shape = sorted.shape();
+            let all = Batch::concat(run(sorted, ctx)?, &shape);
+            let top = (*offset as usize).saturating_add(*limit as usize);
+            let idx = sort_idx(&all, keys, Some(top))?;
+            let idx: Vec<u32> = idx.into_iter().skip(*offset as usize).take(*limit as usize).collect();
+            Ok(vec![all.gather(&idx)])
         }
         Plan::Limit { input, limit, offset } => {
             let batches = run(input, ctx)?;
@@ -223,7 +277,9 @@ fn scan(table: &std::sync::Arc<TableMeta>, cols: &[usize], filter: Option<&BE>, 
                 let mut col = match value {
                     Some(bytes) => {
                         let c = chunk::decode(&bytes).map_err(|e| format!("{}.{}: {e}", table.name, f.name))?;
-                        from_chunk(&c, f.class, f.ty, &f.db)?
+                        let mut col = from_chunk(&c, f.class, f.ty, &f.db)?;
+                        super::value::rescale_in(&mut col, f.scale);
+                        col
                     }
                     None => Col::repeat(&Scalar::Null, f.ty, f.db.clone(), n),
                 };
@@ -260,7 +316,16 @@ fn pruned(filter: &BE, g: &crate::core::columnar::group::GroupMeta, table: &Tabl
             return None;
         }
         let k = g.fields.iter().position(|w| *w == f.write_order)?;
-        g.columns[k].stats.int_range
+        let (lo, hi) = g.columns[k].stats.int_range?;
+        // Stored at the column's own places; constants are at the engine's.
+        if f.ty == Ty::Dec && f.scale != DEC_SCALE {
+            if f.scale > DEC_SCALE {
+                return None;
+            }
+            let m = 10i128.pow(DEC_SCALE - f.scale);
+            return Some((lo.checked_mul(m)?, hi.checked_mul(m)?));
+        }
+        Some((lo, hi))
     };
     let constant = |s: &Scalar| -> Option<i128> {
         match s {
@@ -335,15 +400,29 @@ fn eval_cols(b: &Batch, exprs: &[BE]) -> Result<Vec<Col>, String> {
 
 /// One key per row: a single integer column as itself, else bytes.
 enum Keys {
-    Int(Vec<i64>, Option<Vec<bool>>),
+    /// One or two integer keys, packed.
+    Int(Vec<i128>, Option<Vec<bool>>),
     Bytes(Vec<Vec<u8>>, Vec<bool>),
 }
 
 fn keys_of(cols: &[Col], rows: usize) -> Keys {
-    if cols.len() == 1 {
-        if let Data::I64(v) = &cols[0].data {
-            return Keys::Int(v.clone(), cols[0].nulls.clone());
+    match cols {
+        [a] => {
+            if let Data::I64(v) = &a.data {
+                return Keys::Int(v.iter().map(|x| *x as i128).collect(), a.nulls.clone());
+            }
         }
+        [a, b] => {
+            if let (Data::I64(x), Data::I64(y)) = (&a.data, &b.data) {
+                let nulls = match (&a.nulls, &b.nulls) {
+                    (None, None) => None,
+                    _ => Some((0..rows).map(|i| a.is_null(i) || b.is_null(i)).collect()),
+                };
+                let packed = x.iter().zip(y).map(|(p, q)| ((*p as i128) << 64) | (*q as u64 as i128)).collect();
+                return Keys::Int(packed, nulls);
+            }
+        }
+        _ => {}
     }
     let mut out = Vec::with_capacity(rows);
     let mut nulls = Vec::with_capacity(rows);
@@ -388,7 +467,7 @@ fn join(
     let rk = eval_cols(&right, rkeys)?;
     let build = keys_of(&rk, right.rows);
     let mut next = vec![u32::MAX; right.rows];
-    let mut int_map: Map<i64, u32> = new_map();
+    let mut int_map: Map<i128, u32> = new_map();
     let mut byte_map: Map<Vec<u8>, u32> = new_map();
     let mut build_has_null = false;
     match &build {
@@ -423,7 +502,7 @@ fn join(
     let int_keys = matches!(build, Keys::Int(..));
     try_par(lb, |left| {
         let lk = eval_cols(&left, lkeys)?;
-        let probe = if int_keys && lk.len() == 1 && matches!(lk[0].data, Data::I64(_)) {
+        let probe = if int_keys && lk.len() == rk.len() && lk.iter().all(|c| matches!(c.data, Data::I64(_))) {
             keys_of(&lk, left.rows)
         } else {
             let mut out = Vec::with_capacity(left.rows);
@@ -734,27 +813,60 @@ impl Acc {
 /// A partial aggregation: groups (first key values) and accumulators.
 struct Partial {
     map: Map<Vec<u8>, u32>,
+    /// Groups by one integer key (`int_key`), and the NULL key's group.
+    imap: Map<i64, u32>,
+    inull: Option<u32>,
     keys: Vec<Vec<Scalar>>,
     accs: Vec<Acc>,
 }
 
+impl Partial {
+    fn new(aggs: &[AggSpec]) -> Self {
+        Partial { map: new_map(), imap: new_map(), inull: None, keys: Vec::new(), accs: aggs.iter().map(Acc::new).collect() }
+    }
+}
+
 fn aggregate(batches: Vec<Batch>, keys: &[BE], aggs: &[AggSpec]) -> Result<Batch, String> {
     let global = keys.is_empty();
+    // One integer-valued key (an id, a date): grouped by its value, no
+    // encoded key per row.
+    let int_key = keys.len() == 1 && matches!(keys[0].ty, Ty::Int | Ty::Date | Ty::Ts);
     // MIN and MAX share one accumulator kind; which one is the spec's.
     let partials: Vec<Partial> = try_par(batches, |b| {
-        let mut p = Partial { map: new_map(), keys: Vec::new(), accs: aggs.iter().map(Acc::new).collect() };
+        let mut p = Partial::new(aggs);
         let kc = eval_cols(&b, keys)?;
         let mut gid = Vec::with_capacity(b.rows);
-        let mut k = Vec::new();
-        for i in 0..b.rows {
-            k.clear();
-            encode_row_key(&kc, i, &mut k, true);
-            let n = p.map.len() as u32;
-            let g = *p.map.entry_ref(&k[..]).or_insert(n);
-            if g == n {
-                p.keys.push(kc.iter().map(|c| c.scalar(i)).collect());
+        if global {
+            if b.rows > 0 {
+                p.keys.push(Vec::new());
+                gid.resize(b.rows, 0);
             }
-            gid.push(g);
+        } else if int_key && let Data::I64(v) = &kc[0].data {
+            let c = &kc[0];
+            for (i, x) in v.iter().enumerate() {
+                let n = p.keys.len() as u32;
+                let g = if c.is_null(i) {
+                    *p.inull.get_or_insert(n)
+                } else {
+                    *p.imap.entry(*x).or_insert(n)
+                };
+                if g == n {
+                    p.keys.push(vec![c.scalar(i)]);
+                }
+                gid.push(g);
+            }
+        } else {
+            let mut k = Vec::new();
+            for i in 0..b.rows {
+                k.clear();
+                encode_row_key(&kc, i, &mut k, true);
+                let n = p.map.len() as u32;
+                let g = *p.map.entry_ref(&k[..]).or_insert(n);
+                if g == n {
+                    p.keys.push(kc.iter().map(|c| c.scalar(i)).collect());
+                }
+                gid.push(g);
+            }
         }
         let groups = p.keys.len();
         for (acc, spec) in p.accs.iter_mut().zip(aggs) {
@@ -782,14 +894,32 @@ fn aggregate(batches: Vec<Batch>, keys: &[BE], aggs: &[AggSpec]) -> Result<Batch
         }
         Ok(p)
     })?;
-    // Merge.
-    let mut total = Partial { map: new_map(), keys: Vec::new(), accs: aggs.iter().map(Acc::new).collect() };
+    // Merge, in each partial's first-seen order.
+    let mut total = Partial::new(aggs);
     for mut p in partials {
-        let mut order: Vec<(Vec<u8>, u32)> = p.map.drain().collect();
+        enum Key {
+            Bytes(Vec<u8>),
+            Int(i64),
+            Null,
+            Global,
+        }
+        let mut order: Vec<(Key, u32)> = if global {
+            (0..p.keys.len() as u32).map(|g| (Key::Global, g)).collect()
+        } else {
+            let mut o: Vec<(Key, u32)> = p.map.drain().map(|(k, g)| (Key::Bytes(k), g)).collect();
+            o.extend(p.imap.drain().map(|(k, g)| (Key::Int(k), g)));
+            o.extend(p.inull.map(|g| (Key::Null, g)));
+            o
+        };
         order.sort_by_key(|(_, g)| *g);
         for (key, g) in order {
-            let n = total.map.len() as u32;
-            let to = *total.map.entry(key).or_insert(n);
+            let n = total.keys.len() as u32;
+            let to = match key {
+                Key::Bytes(k) => *total.map.entry(k).or_insert(n),
+                Key::Int(k) => *total.imap.entry(k).or_insert(n),
+                Key::Null => *total.inull.get_or_insert(n),
+                Key::Global => 0,
+            };
             if to == n {
                 total.keys.push(std::mem::take(&mut p.keys[g as usize]));
                 for a in total.accs.iter_mut() {
@@ -907,9 +1037,15 @@ fn aggregate(batches: Vec<Batch>, keys: &[BE], aggs: &[AggSpec]) -> Result<Batch
 // ----------------------------------------------------------------- sort
 
 fn sort(b: &Batch, keys: &[SortKey]) -> Result<Batch, String> {
+    Ok(b.gather(&sort_idx(b, keys, None)?))
+}
+
+/// The row order of `b` under `keys` (ties in input order); with `top`, only
+/// the first `top` positions are in order and the rest are left out.
+fn sort_idx(b: &Batch, keys: &[SortKey], top: Option<usize>) -> Result<Vec<u32>, String> {
     let kc: Vec<Col> = keys.iter().map(|k| eval(&k.e, b).map(|v| v.into_col(b.rows))).collect::<Result<_, _>>()?;
     let mut idx: Vec<u32> = (0..b.rows as u32).collect();
-    idx.sort_by(|&x, &y| {
+    let cmp = |&x: &u32, &y: &u32| {
         for (k, c) in keys.iter().zip(&kc) {
             let (x, y) = (x as usize, y as usize);
             let (nx, ny) = (c.is_null(x), c.is_null(y));
@@ -950,7 +1086,18 @@ fn sort(b: &Batch, keys: &[SortKey]) -> Result<Batch, String> {
                 return o;
             }
         }
-        std::cmp::Ordering::Equal
-    });
-    Ok(b.gather(&idx))
+        x.cmp(&y)
+    };
+    match top {
+        Some(n) if n < idx.len() => {
+            if n == 0 {
+                return Ok(Vec::new());
+            }
+            idx.select_nth_unstable_by(n - 1, cmp);
+            idx.truncate(n);
+            idx.sort_unstable_by(cmp);
+        }
+        _ => idx.sort_unstable_by(cmp),
+    }
+    Ok(idx)
 }

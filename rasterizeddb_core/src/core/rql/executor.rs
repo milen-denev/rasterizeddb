@@ -27106,7 +27106,12 @@ async fn execute_with_need_inner(
     if let QueryPurpose::QueryRows(data) = &query
         && crate::core::columnar::exec::enabled()
         && database.schema_view(&data.table_name).is_some_and(|v| v.schema().special.is_columnar())
-        && let Some(answer) = Box::pin(crate::core::columnar::exec::try_run(&database, &data.query)).await
+        && let Some(answer) = Box::pin(crate::core::columnar::exec::try_run(
+            &database,
+            &data.query,
+            query_output_scales(&query, &database),
+        ))
+        .await
     {
         return match answer {
             Ok(rows) => rows,

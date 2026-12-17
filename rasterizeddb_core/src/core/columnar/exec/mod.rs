@@ -58,7 +58,12 @@ fn decline<T>(sql: &str, why: &str) -> Option<T> {
 
 /// Answers `sql` from row groups, or `None` for the row executor. `Some(Err)`
 /// is the statement's own error (a division by zero, a subquery of two rows).
-pub async fn try_run(database: &Arc<Database>, sql: &str) -> Option<Result<Vec<u8>, String>> {
+///
+/// `scales` are the decimal places the wire reads each output column's
+/// DECIMAL cells at (`executor::query_output_scales`); the engine computes at
+/// [`DECIMAL_SCALE`](crate::core::value_codec::DECIMAL_SCALE) and rounds to
+/// them on the way out. `None` leaves every column at that scale.
+pub async fn try_run(database: &Arc<Database>, sql: &str, scales: Option<Vec<u32>>) -> Option<Result<Vec<u8>, String>> {
     if !enabled() {
         return None;
     }
@@ -106,7 +111,12 @@ pub async fn try_run(database: &Arc<Database>, sql: &str) -> Option<Result<Vec<u
             Ok(b) => b,
             Err(e) => return Some(Err(e)),
         };
-        let all = Batch::concat(batches, &shape);
+        let mut all = Batch::concat(batches, &shape);
+        if let Some(scales) = &scales {
+            for (col, scale) in all.cols.iter_mut().zip(scales) {
+                value::rescale_out(col, *scale);
+            }
+        }
         let mut out = vec![2u8];
         put_rows(&mut out, &all);
         ANSWERED.fetch_add(1, Ordering::Relaxed);
@@ -160,6 +170,7 @@ async fn load_meta(
                 class: *class,
                 write_order: f.write_order,
                 null_flag: flag_of(&f.name),
+                scale: f.scale.unwrap_or(crate::core::value_codec::DECIMAL_SCALE),
             }),
             None if all => return Ok(None),
             None => {}

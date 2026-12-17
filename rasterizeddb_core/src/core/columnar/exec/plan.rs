@@ -42,6 +42,9 @@ pub struct FieldMeta {
     /// The write order of the field's `__null_<name>` companion, when the
     /// column is nullable: its value 1 marks a NULL.
     pub null_flag: Option<u64>,
+    /// A DECIMAL column's stored decimal places (`SchemaField::scale`);
+    /// the scan brings its values to the engine's scale.
+    pub scale: u32,
 }
 
 pub type Catalog = std::collections::HashMap<String, std::sync::Arc<TableMeta>>;
