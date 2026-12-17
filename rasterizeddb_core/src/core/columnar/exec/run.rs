@@ -3,7 +3,7 @@
 //! the only waits, made through the runtime handle.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use hashbrown::HashMap;
 
@@ -496,7 +496,7 @@ fn scan_group(
         }
     }
     let n = g.rows as usize;
-    let mut bufs: Vec<Option<Vec<u8>>> = bufs;
+    let bufs: Vec<Option<Vec<u8>>> = bufs;
     // Integer-like columns with no NULL flag, decoded to their stored
     // integers (the filter's constants were brought to those).
     let mut raw: Vec<Option<(Vec<i64>, Option<crate::core::columnar::bits::Validity>)>> = vec![None; cols.len()];
@@ -572,6 +572,7 @@ fn scan_group(
     }
     // A conjunct over one dictionary-coded text column: decided once
     // per distinct value, then looked up by each row's code.
+    let mut dicts: Vec<Option<(Arc<StrVec>, Vec<u32>, Option<crate::core::columnar::bits::Validity>)>> = vec![None; cols.len()];
     let mut later: Vec<&BE> = Vec::with_capacity(rest.len());
     for c in rest {
         let mut used = Vec::new();
@@ -609,6 +610,11 @@ fn scan_group(
                         *x &= if v.is_valid(i) { pass[*code as usize] } else { null_pass };
                     }
                 }
+            }
+            if nvals > 0
+                && let Some(Col { data: Data::Str(s), .. }) = vb.cols.into_iter().next()
+            {
+                dicts[j] = Some((Arc::new(s), d.codes, d.validity));
             }
             continue;
         }
@@ -649,6 +655,32 @@ fn scan_group(
             continue;
         }
         let (value, flag) = (bufs[2 * j].as_deref(), bufs[2 * j + 1].as_deref());
+        // Dictionary text stays codes, the dictionary shared by every batch
+        // cut from this group.
+        if f.ty == Ty::Str && f.null_flag.is_none() {
+            let mut d = dicts[j].take();
+            if d.is_none()
+                && let Some(bytes) = value
+                && let Some(c) = chunk::decode_dict(bytes).map_err(|e| format!("{}.{}: {e}", table.name, f.name))?
+                && c.values.rows > 0
+                && let Data::Str(s) = from_chunk_owned(c.values, f.class, f.ty, &f.db, f.scale)?.data
+            {
+                d = Some((Arc::new(s), c.codes, c.validity));
+            }
+            if let Some((values, codes, validity)) = d {
+                let codes = match &sel {
+                    Some(s) => s.iter().map(|i| codes[*i as usize]).collect(),
+                    None => codes,
+                };
+                let nulls = validity.map(|v| match &sel {
+                    Some(s) => s.iter().map(|i| !v.is_valid(*i as usize)).collect::<Vec<bool>>(),
+                    None => (0..n).map(|i| !v.is_valid(i)).collect(),
+                });
+                let nulls = nulls.filter(|n| n.iter().any(|x| *x));
+                out_cols.push(Col { ty: f.ty, db: f.db.clone(), data: Data::Str(StrVec::coded(values, codes)), nulls });
+                continue;
+            }
+        }
         let mut col = match value {
             Some(bytes) => {
                 let c = chunk::decode(bytes).map_err(|e| format!("{}.{}: {e}", table.name, f.name))?;
@@ -740,8 +772,6 @@ fn apply_cmp(m: &mut [bool], v: &[i64], op: super::expr::Cmp, k: i64) {
     }
 }
 
-/// An engine column from a column's stored integers, only the rows `sel`
-/// names when it is given; DECIMAL brought to the engine's scale.
 /// [`raw_col`] of values already taken at the rows `sel` names (all rows
 /// when `None`); `validity` covers the whole chunk.
 fn picked_col(v: Vec<i64>, validity: Option<&crate::core::columnar::bits::Validity>, sel: Option<&[u32]>, f: &super::plan::FieldMeta) -> Col {
@@ -751,14 +781,15 @@ fn picked_col(v: Vec<i64>, validity: Option<&crate::core::columnar::bits::Validi
     });
     let nulls = nulls.filter(|n| n.iter().any(|x| *x));
     let data = if f.ty == Ty::Dec {
-        let m = 10i128.pow(DEC_SCALE - f.scale);
-        Data::I128(v.into_iter().map(|x| x as i128 * m).collect())
+        Data::D64(v, f.scale)
     } else {
         Data::I64(v)
     };
     Col { ty: f.ty, db: f.db.clone(), data, nulls }
 }
 
+/// An engine column from a column's stored integers, only the rows `sel`
+/// names when it is given; DECIMAL kept at the column's scale.
 fn raw_col(v: Vec<i64>, validity: Option<crate::core::columnar::bits::Validity>, sel: Option<&[u32]>, f: &super::plan::FieldMeta) -> Col {
     let nulls = validity.map(|val| match sel {
         Some(s) => s.iter().map(|i| !val.is_valid(*i as usize)).collect::<Vec<bool>>(),
@@ -766,11 +797,13 @@ fn raw_col(v: Vec<i64>, validity: Option<crate::core::columnar::bits::Validity>,
     });
     let nulls = nulls.filter(|n| n.iter().any(|x| *x));
     let data = if f.ty == Ty::Dec {
-        let m = 10i128.pow(DEC_SCALE - f.scale);
-        Data::I128(match sel {
-            Some(s) => s.iter().map(|i| v[*i as usize] as i128 * m).collect(),
-            None => v.into_iter().map(|x| x as i128 * m).collect(),
-        })
+        Data::D64(
+            match sel {
+                Some(s) => s.iter().map(|i| v[*i as usize]).collect(),
+                None => v,
+            },
+            f.scale,
+        )
     } else {
         Data::I64(match sel {
             Some(s) => s.iter().map(|i| v[*i as usize]).collect(),
@@ -855,6 +888,7 @@ fn encode_row_key<C: AsRef<Col>>(cols: &[C], i: usize, out: &mut Vec<u8>, _nulls
             Data::Bool(v) => out.push(v[i] as u8),
             Data::I64(v) => out.extend_from_slice(&v[i].to_le_bytes()),
             Data::I128(v) => out.extend_from_slice(&v[i].to_le_bytes()),
+            Data::D64(v, s) => out.extend_from_slice(&(v[i] as i128 * dec_mul(*s)).to_le_bytes()),
             Data::F64(v) => {
                 let x = if v[i] == 0.0 { 0.0 } else { v[i] };
                 out.extend_from_slice(&x.to_bits().to_le_bytes())
@@ -942,6 +976,20 @@ fn pack_keys<C: AsRef<Col>>(cols: &[C], rows: usize) -> Option<Vec<u64>> {
         out.push(u64::from_le_bytes(w));
     }
     Some(out)
+}
+
+/// Every key column's dictionary and codes, when all are dictionary text
+/// and their combinations few enough for an array of them.
+fn small_dicts<'a, C: AsRef<Col>>(cols: &'a [C]) -> Option<Vec<(&'a Arc<StrVec>, &'a [u32])>> {
+    let mut size = 1usize;
+    cols.iter()
+        .map(|c| {
+            let Data::Str(v) = &c.as_ref().data else { return None };
+            let (d, codes) = v.dict()?;
+            size = size.checked_mul(d.len() + 1).filter(|s| *s <= MORSEL)?;
+            Some((d, codes))
+        })
+        .collect()
 }
 
 /// Each expression's column, the batch's own borrowed.
@@ -1460,8 +1508,38 @@ impl Acc {
         }
     }
 
-    /// Folds `arg` (None for COUNT(*)) of every row into its group.
-    fn update(&mut self, gid: &[u32], arg: Option<&Col>) {
+    /// Folds `arg` (None for COUNT(*)) of every row into its group; `counts`
+    /// is each group's rows here, given when the groups are few.
+    fn update(&mut self, gid: &[u32], arg: Option<&Col>, counts: Option<&[u32]>) {
+        if arg.is_none_or(|c| c.nulls.is_none()) {
+            if let (Acc::Count(v), Some(cnt)) = (&mut *self, counts) {
+                v.iter_mut().zip(cnt).for_each(|(v, c)| *v += *c as i64);
+                return;
+            }
+            // 64-bit numbers, `m` bringing each to what the group sums.
+            let avg = matches!(self, Acc::AvgI(..));
+            let narrow = match arg.map(|c| &c.data) {
+                Some(Data::I64(x)) => Some((&x[..], if avg { DEC_ONE } else { 1 })),
+                Some(Data::D64(x, s)) => Some((&x[..], dec_mul(*s))),
+                _ => None,
+            };
+            if let Some((x, m)) = narrow
+                && let Acc::SumI(v, _) | Acc::AvgI(v, _) = &mut *self
+            {
+                match counts.and_then(|c| few_sums(gid, x, c.len())) {
+                    Some(sums) => v.iter_mut().zip(sums).for_each(|(v, s)| *v += s as i128 * m),
+                    None => gid.iter().zip(x).for_each(|(g, x)| v[*g as usize] += *x as i128 * m),
+                }
+                match (&mut *self, counts) {
+                    (Acc::SumI(_, seen), Some(cnt)) => seen.iter_mut().zip(cnt).for_each(|(s, c)| *s |= *c > 0),
+                    (Acc::SumI(_, seen), None) => gid.iter().for_each(|g| seen[*g as usize] = true),
+                    (Acc::AvgI(_, n), Some(cnt)) => n.iter_mut().zip(cnt).for_each(|(n, c)| *n += *c as i64),
+                    (Acc::AvgI(_, n), None) => gid.iter().for_each(|g| n[*g as usize] += 1),
+                    _ => {}
+                }
+                return;
+            }
+        }
         // A column with no NULL: the plain loops.
         if let Some(c) = arg
             && c.nulls.is_none()
@@ -1478,23 +1556,9 @@ impl Acc {
                     }
                     return;
                 }
-                (Acc::SumI(v, seen), Data::I64(x)) => {
-                    for (g, x) in gid.iter().zip(x) {
-                        v[*g as usize] += *x as i128;
-                        seen[*g as usize] = true;
-                    }
-                    return;
-                }
                 (Acc::AvgI(v, n), Data::I128(x)) => {
                     for (g, x) in gid.iter().zip(x) {
                         v[*g as usize] += *x;
-                        n[*g as usize] += 1;
-                    }
-                    return;
-                }
-                (Acc::AvgI(v, n), Data::I64(x)) => {
-                    for (g, x) in gid.iter().zip(x) {
-                        v[*g as usize] += *x as i128 * DEC_ONE;
                         n[*g as usize] += 1;
                     }
                     return;
@@ -1525,7 +1589,7 @@ impl Acc {
                     }
                 }
             }
-            (Acc::SumI(v, seen), Some(c)) => match &c.data {
+            (Acc::SumI(v, seen), Some(c)) => match &c.wide().data {
                 Data::I128(x) => {
                     for (i, g) in gid.iter().enumerate() {
                         if !c.is_null(i) {
@@ -1555,6 +1619,7 @@ impl Acc {
                 }
             }
             (Acc::AvgI(v, n), Some(c)) => {
+                let c = &*c.wide();
                 for (i, g) in gid.iter().enumerate() {
                     if c.is_null(i) {
                         continue;
@@ -1657,6 +1722,26 @@ impl Acc {
     }
 }
 
+/// Each of `groups` groups' sum of `x`, in 64 bits; `None` when one might
+/// not fit. Four running sums per group, so that a row need not wait for
+/// the one before it.
+fn few_sums(gid: &[u32], x: &[i64], groups: usize) -> Option<Vec<i64>> {
+    if super::expr::max_abs(x) as u128 * x.len() as u128 > i64::MAX as u128 {
+        return None;
+    }
+    let mut t = vec![[0i64; 4]; groups];
+    let (g4, x4) = (gid.chunks_exact(4), x.chunks_exact(4));
+    for (g, x) in g4.remainder().iter().zip(x4.remainder()) {
+        t[*g as usize][0] += *x;
+    }
+    for (g, x) in g4.zip(x4) {
+        for k in 0..4 {
+            t[g[k] as usize][k] += x[k];
+        }
+    }
+    Some(t.iter().map(|t| t.iter().sum()).collect())
+}
+
 /// A partial aggregation: groups (first key values) and accumulators.
 struct Partial {
     map: Map<Vec<u8>, u32>,
@@ -1689,6 +1774,24 @@ impl Partial {
 
 fn aggregate(batches: Vec<Batch>, keys: &[BE], aggs: &[AggSpec]) -> Result<Batch, String> {
     let width = batches.first().map_or(0, |b| b.cols.len());
+    let rows: usize = batches.iter().map(|b| b.rows).sum();
+    let want = threads().max(1);
+    // Fewer batches than threads (the output of a join that is not fused):
+    // each large one is cut into ranges, so that every thread folds a share.
+    if batches.len() < want && rows >= want * MORSEL * 2 {
+        let per = rows.div_ceil(want).div_ceil(MORSEL) * MORSEL;
+        let whole: Vec<Batch> = batches;
+        let ranges: Vec<(usize, usize, usize)> = whole
+            .iter()
+            .enumerate()
+            .flat_map(|(i, b)| (0..b.rows.div_ceil(per).max(1)).map(move |k| (i, k * per, per.min(b.rows - k * per))))
+            .collect();
+        let make = |i: usize| -> Result<Batch, String> {
+            let (b, start, len) = ranges[i];
+            Ok(if start == 0 && len == whole[b].rows { whole[b].clone() } else { whole[b].slice(start, len) })
+        };
+        return aggregate_pieces(ranges.len(), &make, width, keys, aggs);
+    }
     let n = batches.len();
     let slots: Vec<Mutex<Option<Batch>>> = batches.into_iter().map(|b| Mutex::new(Some(b))).collect();
     let make = |i: usize| -> Result<Batch, String> { slots[i].lock().unwrap().take().ok_or_else(|| "batch taken twice".to_string()) };
@@ -1736,6 +1839,9 @@ fn aggregate_pieces(
     let mut partials: Vec<Partial> = try_par((0..pieces).collect(), |i| {
         let aggs = aggs_in;
         let mut p = Partial::new(aggs);
+        // Groups by dictionary codes: the keys' dictionaries, and the group
+        // of each combination of codes (`u32::MAX`: not met yet).
+        let mut coded: (Vec<Arc<StrVec>>, Vec<u32>) = Default::default();
         // A morsel at a time: what each one computes stays in cache.
         for mut b in morsels(make(i)?) {
             for e in &shared {
@@ -1775,6 +1881,29 @@ fn aggregate_pieces(
                     }
                     gid.push(g);
                 }
+            } else if let Some(dicts) = small_dicts(&kc) {
+                if coded.0.len() != dicts.len() || !coded.0.iter().zip(&dicts).all(|(a, (b, _))| Arc::ptr_eq(a, b)) {
+                    let size = dicts.iter().map(|(d, _)| d.len() + 1).product();
+                    coded = (dicts.iter().map(|(d, _)| (*d).clone()).collect(), vec![u32::MAX; size]);
+                }
+                let mut k = Vec::new();
+                for i in 0..b.rows {
+                    let at = kc.iter().zip(&dicts).fold(0, |at, (c, (d, codes))| {
+                        at * (d.len() + 1) + if c.is_null(i) { d.len() } else { codes[i] as usize }
+                    });
+                    let mut g = coded.1[at];
+                    if g == u32::MAX {
+                        k.clear();
+                        encode_row_key(&kc, i, &mut k, true);
+                        let n = p.keys.len() as u32;
+                        g = *p.map.entry_ref(&k[..]).or_insert(n);
+                        if g == n {
+                            p.keys.push(kc.iter().map(|c| c.scalar(i)).collect());
+                        }
+                        coded.1[at] = g;
+                    }
+                    gid.push(g);
+                }
             } else if let Some(packed) = pack_keys(&kc, b.rows) {
                 for (i, x) in packed.iter().enumerate() {
                     let n = p.keys.len() as u32;
@@ -1789,7 +1918,8 @@ fn aggregate_pieces(
                 for i in 0..b.rows {
                     k.clear();
                     encode_row_key(&kc, i, &mut k, true);
-                    let n = p.map.len() as u32;
+                    // Not `map.len()`: an earlier morsel's keys may be in `pmap`.
+                    let n = p.keys.len() as u32;
                     let g = *p.map.entry_ref(&k[..]).or_insert(n);
                     if g == n {
                         p.keys.push(kc.iter().map(|c| c.scalar(i)).collect());
@@ -1798,6 +1928,11 @@ fn aggregate_pieces(
                 }
             }
             let groups = p.keys.len();
+            let counts = (groups <= 64).then(|| {
+                let mut c = vec![0u32; groups];
+                gid.iter().for_each(|g| c[*g as usize] += 1);
+                c
+            });
             for (acc, spec) in p.accs.iter_mut().zip(aggs) {
                 acc.grow(groups);
                 let arg = spec.arg.as_ref().map(|a| eval_col(a, &b)).transpose()?;
@@ -1818,7 +1953,7 @@ fn aggregate_pieces(
                             }
                         }
                     }
-                    (_, acc) => acc.update(&gid, arg.as_deref()),
+                    (_, acc) => acc.update(&gid, arg.as_deref(), counts.as_deref()),
                 }
             }
         }
@@ -2199,6 +2334,7 @@ fn sort_idx(b: &Batch, keys: &[SortKey], top: Option<usize>) -> Result<Vec<u32>,
                     let o = match &c.data {
                         Data::I64(v) => v[x].cmp(&v[y]),
                         Data::I128(v) => v[x].cmp(&v[y]),
+                        Data::D64(v, _) => v[x].cmp(&v[y]),
                         Data::F64(v) => v[x].total_cmp(&v[y]),
                         Data::Bool(v) => v[x].cmp(&v[y]),
                         Data::Str(v) => {

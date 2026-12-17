@@ -9,6 +9,8 @@
 
 use crate::core::columnar::types::{self, Class};
 use crate::core::db_type::DbType;
+use std::borrow::Cow;
+use std::sync::Arc;
 
 pub const DEC_SCALE: u32 = 9;
 pub const DEC_ONE: i128 = 1_000_000_000;
@@ -63,22 +65,87 @@ pub fn padded(db: &DbType) -> bool {
     matches!(db, DbType::BPCHAR(_) | DbType::CHAR)
 }
 
-/// Strings: offsets into one byte buffer.
+/// Strings: offsets into one byte buffer, or codes into a dictionary that
+/// batches share (`offsets` and `bytes` then unused).
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct StrVec {
-    pub offsets: Vec<u32>,
-    pub bytes: Vec<u8>,
+    offsets: Vec<u32>,
+    bytes: Vec<u8>,
+    dict: Option<(Arc<StrVec>, Vec<u32>)>,
 }
 
 impl StrVec {
     pub fn with_capacity(n: usize) -> StrVec {
         let mut offsets = Vec::with_capacity(n + 1);
         offsets.push(0);
-        StrVec { offsets, bytes: Vec::new() }
+        StrVec { offsets, bytes: Vec::new(), dict: None }
+    }
+
+    /// Strings written one after another in `bytes`, ending at `offsets`.
+    pub fn plain(offsets: Vec<u32>, bytes: Vec<u8>) -> StrVec {
+        StrVec { offsets, bytes, dict: None }
+    }
+
+    /// Row `i` is `values[codes[i]]`; every code is below `values.len()`
+    /// and `values` is itself plain.
+    pub fn coded(values: Arc<StrVec>, codes: Vec<u32>) -> StrVec {
+        debug_assert!(values.dict.is_none());
+        StrVec { offsets: Vec::new(), bytes: Vec::new(), dict: Some((values, codes)) }
+    }
+
+    /// The dictionary and each row's code, of a coded vector.
+    pub fn dict(&self) -> Option<(&Arc<StrVec>, &[u32])> {
+        self.dict.as_ref().map(|(d, c)| (d, &c[..]))
+    }
+
+    /// `f` of every row, asked once per distinct value where that is less.
+    pub fn map_bool(&self, f: impl Fn(&[u8]) -> bool) -> Vec<bool> {
+        match &self.dict {
+            Some((d, codes)) if d.len() <= codes.len() => {
+                let of: Vec<bool> = (0..d.len()).map(|i| f(d.get(i))).collect();
+                codes.iter().map(|c| of[*c as usize]).collect()
+            }
+            _ => (0..self.len()).map(|i| f(self.get(i))).collect(),
+        }
+    }
+
+    fn slice(&self, start: usize, len: usize) -> StrVec {
+        if let Some((d, codes)) = &self.dict {
+            return StrVec::coded(d.clone(), codes[start..start + len].to_vec());
+        }
+        let end = start + len;
+        let (a, b) = (self.offsets[start], self.offsets[end]);
+        StrVec::plain(self.offsets[start..=end].iter().map(|o| o - a).collect(), self.bytes[a as usize..b as usize].to_vec())
+    }
+
+    fn gather(&self, idx: &[u32]) -> StrVec {
+        if let Some((d, codes)) = &self.dict {
+            return StrVec::coded(d.clone(), idx.iter().map(|&i| codes[i as usize]).collect());
+        }
+        let mut out = StrVec::with_capacity(idx.len());
+        for &i in idx {
+            out.push(self.get(i as usize));
+        }
+        out
+    }
+
+    fn append(&mut self, other: &StrVec) {
+        if let (Some((a, x)), Some((b, y))) = (&mut self.dict, &other.dict)
+            && Arc::ptr_eq(a, b)
+        {
+            x.extend_from_slice(y);
+            return;
+        }
+        for i in 0..other.len() {
+            self.push(other.get(i));
+        }
     }
 
     pub fn len(&self) -> usize {
-        self.offsets.len().saturating_sub(1)
+        match &self.dict {
+            Some((_, codes)) => codes.len(),
+            None => self.offsets.len().saturating_sub(1),
+        }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -87,11 +154,22 @@ impl StrVec {
 
     #[inline]
     pub fn get(&self, i: usize) -> &[u8] {
+        if let Some((d, codes)) = &self.dict {
+            let i = codes[i] as usize;
+            return &d.bytes[d.offsets[i] as usize..d.offsets[i + 1] as usize];
+        }
         &self.bytes[self.offsets[i] as usize..self.offsets[i + 1] as usize]
     }
 
     #[inline]
     pub fn push(&mut self, b: &[u8]) {
+        if self.dict.is_some() {
+            let coded = std::mem::take(self);
+            *self = StrVec::with_capacity(coded.len() + 1);
+            for i in 0..coded.len() {
+                self.push(coded.get(i));
+            }
+        }
         if self.offsets.is_empty() {
             self.offsets.push(0);
         }
@@ -107,6 +185,9 @@ pub enum Data {
     I64(Vec<i64>),
     /// Dec.
     I128(Vec<i128>),
+    /// Dec at a scale of its own, at most [`DEC_SCALE`]: a stored column's,
+    /// or the exact result of arithmetic on such.
+    D64(Vec<i64>, u32),
     F64(Vec<f64>),
     Str(StrVec),
 }
@@ -127,6 +208,7 @@ impl Data {
             Data::Bool(v) => v.len(),
             Data::I64(v) => v.len(),
             Data::I128(v) => v.len(),
+            Data::D64(v, _) => v.len(),
             Data::F64(v) => v.len(),
             Data::Str(v) => v.len(),
         }
@@ -135,6 +217,13 @@ impl Data {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+}
+
+/// What a decimal at `scale` places (at most [`DEC_SCALE`]) is multiplied
+/// by to reach the engine's scale.
+#[inline]
+pub fn dec_mul(scale: u32) -> i128 {
+    10i128.pow(DEC_SCALE - scale)
 }
 
 /// One column of a batch. `nulls[i]` is true where row `i` is NULL; `None`
@@ -167,6 +256,26 @@ impl Col {
         self.nulls.as_ref().is_some_and(|n| n[i])
     }
 
+    /// This column, a narrow decimal one brought to `i128` at the engine's
+    /// scale.
+    pub fn wide(&self) -> Cow<'_, Col> {
+        match &self.data {
+            Data::D64(v, s) => {
+                let m = dec_mul(*s);
+                let data = Data::I128(v.iter().map(|x| *x as i128 * m).collect());
+                Cow::Owned(Col { ty: self.ty, db: self.db.clone(), data, nulls: self.nulls.clone() })
+            }
+            _ => Cow::Borrowed(self),
+        }
+    }
+
+    fn widen(&mut self) {
+        if let Data::D64(v, s) = &self.data {
+            let m = dec_mul(*s);
+            self.data = Data::I128(v.iter().map(|x| *x as i128 * m).collect());
+        }
+    }
+
     pub fn scalar(&self, i: usize) -> Scalar {
         if self.is_null(i) {
             return Scalar::Null;
@@ -175,6 +284,7 @@ impl Col {
             Data::Bool(v) => Scalar::Bool(v[i]),
             Data::I64(v) => Scalar::Int(v[i]),
             Data::I128(v) => Scalar::Dec(v[i]),
+            Data::D64(v, s) => Scalar::Dec(v[i] as i128 * dec_mul(*s)),
             Data::F64(v) => Scalar::F64(v[i]),
             Data::Str(v) => Scalar::Str(v.get(i).to_vec()),
         }
@@ -203,14 +313,9 @@ impl Col {
             Data::Bool(v) => Data::Bool(idx.iter().map(|&i| v[i as usize]).collect()),
             Data::I64(v) => Data::I64(idx.iter().map(|&i| v[i as usize]).collect()),
             Data::I128(v) => Data::I128(idx.iter().map(|&i| v[i as usize]).collect()),
+            Data::D64(v, s) => Data::D64(idx.iter().map(|&i| v[i as usize]).collect(), *s),
             Data::F64(v) => Data::F64(idx.iter().map(|&i| v[i as usize]).collect()),
-            Data::Str(v) => {
-                let mut out = StrVec::with_capacity(idx.len());
-                for &i in idx {
-                    out.push(v.get(i as usize));
-                }
-                Data::Str(out)
-            }
+            Data::Str(v) => Data::Str(v.gather(idx)),
         };
         let nulls = self.nulls.as_ref().map(|n| idx.iter().map(|&i| n[i as usize]).collect::<Vec<bool>>());
         Col { ty: self.ty, db: self.db.clone(), data, nulls: nulls.filter(|n| n.iter().any(|x| *x)) }
@@ -223,14 +328,9 @@ impl Col {
             Data::Bool(v) => Data::Bool(v[start..end].to_vec()),
             Data::I64(v) => Data::I64(v[start..end].to_vec()),
             Data::I128(v) => Data::I128(v[start..end].to_vec()),
+            Data::D64(v, s) => Data::D64(v[start..end].to_vec(), *s),
             Data::F64(v) => Data::F64(v[start..end].to_vec()),
-            Data::Str(v) => {
-                let (a, b) = (v.offsets[start], v.offsets[end]);
-                Data::Str(StrVec {
-                    offsets: v.offsets[start..=end].iter().map(|o| o - a).collect(),
-                    bytes: v.bytes[a as usize..b as usize].to_vec(),
-                })
-            }
+            Data::Str(v) => Data::Str(v.slice(start, len)),
         };
         let nulls = self.nulls.as_ref().map(|n| n[start..end].to_vec()).filter(|n| n.iter().any(|x| *x));
         Col { ty: self.ty, db: self.db.clone(), data, nulls }
@@ -253,16 +353,23 @@ impl Col {
     /// Appends `other`'s rows.
     pub fn append(&mut self, other: &Col) {
         let before = self.len();
+        // Decimals of two widths or scales meet at the engine's own.
+        let same = matches!((&self.data, &other.data), (Data::D64(_, a), Data::D64(_, b)) if a == b);
+        let wide;
+        let other = if same {
+            other
+        } else {
+            self.widen();
+            wide = other.wide();
+            &*wide
+        };
         match (&mut self.data, &other.data) {
+            (Data::D64(a, _), Data::D64(b, _)) => a.extend_from_slice(b),
             (Data::Bool(a), Data::Bool(b)) => a.extend_from_slice(b),
             (Data::I64(a), Data::I64(b)) => a.extend_from_slice(b),
             (Data::I128(a), Data::I128(b)) => a.extend_from_slice(b),
             (Data::F64(a), Data::F64(b)) => a.extend_from_slice(b),
-            (Data::Str(a), Data::Str(b)) => {
-                for i in 0..b.len() {
-                    a.push(b.get(i));
-                }
-            }
+            (Data::Str(a), Data::Str(b)) => a.append(b),
             _ => panic!("append of columns of different types"),
         }
         match (&mut self.nulls, &other.nulls) {
@@ -328,6 +435,7 @@ impl ColBuilder {
             (Data::F64(v), _) => v.push(0.0),
             (Data::Str(v), Scalar::Str(b)) => v.push(b),
             (Data::Str(v), _) => v.push(b""),
+            (Data::D64(..), _) => unreachable!("a builder's decimals are wide"),
         }
     }
 
@@ -341,6 +449,7 @@ impl ColBuilder {
             (Data::Bool(a), Data::Bool(b)) => a.push(b[i]),
             (Data::I64(a), Data::I64(b)) => a.push(b[i]),
             (Data::I128(a), Data::I128(b)) => a.push(b[i]),
+            (Data::I128(a), Data::D64(b, s)) => a.push(b[i] as i128 * dec_mul(*s)),
             (Data::F64(a), Data::F64(b)) => a.push(b[i]),
             (Data::Str(a), Data::Str(b)) => a.push(b.get(i)),
             _ => {
@@ -433,7 +542,7 @@ pub fn from_chunk(col: &crate::core::columnar::chunk::Column, class: Class, ty: 
                     .collect(),
             )
         }
-        (CData::Var { offsets, bytes }, Ty::Str) => Data::Str(StrVec { offsets: offsets.clone(), bytes: bytes.clone() }),
+        (CData::Var { offsets, bytes }, Ty::Str) => Data::Str(StrVec::plain(offsets.clone(), bytes.clone())),
         (_, ty) => return Err(format!("a {class:?} chunk read as {ty:?}")),
     };
     Ok(Col { ty, db: db.clone(), data, nulls: nulls.filter(|n| n.iter().any(|x| *x)) })
@@ -472,6 +581,10 @@ pub fn put_cell(out: &mut Vec<u8>, id: u64, col: &Col, i: usize) {
             }
             Data::I128(v) => {
                 tmp.copy_from_slice(&v[i].to_le_bytes());
+                (&tmp[..], DbType::DECIMAL)
+            }
+            Data::D64(v, s) => {
+                tmp.copy_from_slice(&(v[i] as i128 * dec_mul(*s)).to_le_bytes());
                 (&tmp[..], DbType::DECIMAL)
             }
             Data::F64(v) => {
@@ -532,6 +645,7 @@ pub fn rescale_in(col: &mut Col, scale: u32) {
 /// A DECIMAL result column at the engine's scale, rounded half away from
 /// zero to the `scale` places the wire reads it at.
 pub fn rescale_out(col: &mut Col, scale: u32) {
+    col.widen();
     let Data::I128(v) = &mut col.data else { return };
     if col.ty != Ty::Dec || scale == DEC_SCALE {
         return;

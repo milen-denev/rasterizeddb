@@ -5,6 +5,8 @@
 //! column compared with `'1995-01-01'` compares dates). Anything it does not
 //! know is an error, and the statement goes to the row executor.
 
+use std::borrow::Cow;
+
 use super::value::*;
 use crate::core::columnar::sql::ast::{BinOp, Expr, Ident, Literal, TypeName, UnOp};
 use crate::core::db_type::DbType;
@@ -845,10 +847,7 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
                 }
                 Data::Str(v) => {
                     let set: Vec<&[u8]> = list.iter().filter_map(|s| if let Scalar::Str(x) = s { Some(&x[..]) } else { None }).collect();
-                    for i in 0..n {
-                        let s = v.get(i);
-                        out[i] = set.iter().any(|t| str_eq(s, t, pad));
-                    }
+                    out = v.map_bool(|s| set.iter().any(|t| str_eq(s, t, pad)));
                 }
                 _ => {
                     for i in 0..n {
@@ -873,17 +872,12 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
             let c = eval_col(x, b)?;
             let Data::Str(v) = &c.data else { return Err("LIKE of a non-string".into()) };
             let pad = padded(&c.db);
-            let out: Vec<bool> = (0..n)
-                .map(|i| {
-                    let s = if pad { trim_pad(v.get(i)) } else { v.get(i) };
-                    pat.matches(s) != *neg
-                })
-                .collect();
+            let out: Vec<bool> = v.map_bool(|s| pat.matches(if pad { trim_pad(s) } else { s }) != *neg);
             V::Col(Col { ty: Ty::Bool, db: DbType::BOOL, data: Data::Bool(out), nulls: c.nulls.clone() })
         }
         K::Arith(op, l, r) => eval_arith(*op, l, r, e.ty, b)?,
         K::Neg(x) => {
-            let c = eval_col(x, b)?.into_owned();
+            let c = eval_col(x, b)?.wide().into_owned();
             let data = match c.data {
                 Data::I64(v) => Data::I64(v.into_iter().map(|x| -x).collect()),
                 Data::I128(v) => Data::I128(v.into_iter().map(|x| -x).collect()),
@@ -1104,18 +1098,22 @@ fn eval_cmp(c: Cmp, l: &BE, r: &BE, b: &Batch) -> Result<Col, String> {
                     let k = *k;
                     v.iter().zip(out.iter_mut()).for_each(|(x, o)| *o = c.holds(x.cmp(&k)));
                 }
+                (Data::D64(v, s), Scalar::Dec(k)) => {
+                    let (k, m) = (*k, dec_mul(*s));
+                    match i64::try_from(k / m) {
+                        Ok(q) if k % m == 0 => v.iter().zip(out.iter_mut()).for_each(|(x, o)| *o = c.holds(x.cmp(&q))),
+                        _ => v.iter().zip(out.iter_mut()).for_each(|(x, o)| *o = c.holds((*x as i128 * m).cmp(&k))),
+                    }
+                }
                 (Data::F64(v), Scalar::F64(k)) => {
                     v.iter().zip(out.iter_mut()).for_each(|(x, o)| *o = c.holds(x.total_cmp(k)));
                 }
                 (Data::Str(v), Scalar::Str(k)) => {
-                    for i in 0..n {
-                        let s = v.get(i);
-                        out[i] = match c {
-                            Cmp::Eq => str_eq(s, k, pad),
-                            Cmp::Ne => !str_eq(s, k, pad),
-                            _ => c.holds(if pad { trim_pad(s).cmp(trim_pad(k)) } else { s.cmp(&k[..]) }),
-                        };
-                    }
+                    out = v.map_bool(|s| match c {
+                        Cmp::Eq => str_eq(s, k, pad),
+                        Cmp::Ne => !str_eq(s, k, pad),
+                        _ => c.holds(if pad { trim_pad(s).cmp(trim_pad(k)) } else { s.cmp(&k[..]) }),
+                    });
                 }
                 _ => {
                     for i in 0..n {
@@ -1139,7 +1137,14 @@ fn eval_cmp(c: Cmp, l: &BE, r: &BE, b: &Batch) -> Result<Col, String> {
         _ => {
             let a = lv.into_col(n);
             let bb = rv.into_col(n);
+            let same = matches!((&a.data, &bb.data), (Data::D64(_, x), Data::D64(_, y)) if x == y);
+            let (a, bb) = if same { (Cow::Borrowed(&a), Cow::Borrowed(&bb)) } else { (a.wide(), bb.wide()) };
             match (&a.data, &bb.data) {
+                (Data::D64(x, _), Data::D64(y, _)) => {
+                    for i in 0..n {
+                        out[i] = c.holds(x[i].cmp(&y[i]));
+                    }
+                }
                 (Data::I64(x), Data::I64(y)) => {
                     for i in 0..n {
                         out[i] = c.holds(x[i].cmp(&y[i]));
@@ -1187,6 +1192,83 @@ fn operand<'a>(e: &BE, b: &'a Batch) -> Result<Opnd<'a>, String> {
     })
 }
 
+/// The largest magnitude among `v`.
+pub fn max_abs(v: &[i64]) -> u64 {
+    let (lo, hi) = v.iter().fold((0i64, 0i64), |(lo, hi), x| (lo.min(*x), hi.max(*x)));
+    lo.unsigned_abs().max(hi.unsigned_abs())
+}
+
+/// `+`, `-` and `*` of decimals held in 64 bits at their own scales, where
+/// the exact result is too: aligned by multiplying, never divided. `None`
+/// when an operand is wide or the result might not fit, for the `i128` path
+/// to compute the same value.
+fn narrow_arith(op: Arith, l: &Opnd, r: &Opnd) -> Option<Data> {
+    enum N<'x> {
+        Col(&'x [i64], u32),
+        K(i64, u32),
+    }
+    fn narrow<'x>(o: &'x Opnd) -> Option<N<'x>> {
+        match o {
+            Opnd::Col(c) => match &c.data {
+                Data::D64(v, s) => Some(N::Col(v, *s)),
+                _ => None,
+            },
+            Opnd::Const(Scalar::Dec(k), ..) => {
+                let (mut k, mut s) = (*k, DEC_SCALE);
+                while s > 0 && k % 10 == 0 {
+                    k /= 10;
+                    s -= 1;
+                }
+                Some(N::K(i64::try_from(k).ok()?, s))
+            }
+            _ => None,
+        }
+    }
+    let (l, r) = (narrow(l)?, narrow(r)?);
+    let of = |n: &N| match n {
+        N::Col(v, s) => (max_abs(v) as u128, *s),
+        N::K(k, s) => (k.unsigned_abs() as u128, *s),
+    };
+    let ((bx, sx), (by, sy)) = (of(&l), of(&r));
+    const MAX: u128 = i64::MAX as u128;
+    if op == Arith::Mul {
+        let s = sx + sy;
+        if s > DEC_SCALE || bx.checked_mul(by)? > MAX {
+            return None;
+        }
+        let out = match (l, r) {
+            (N::Col(x, _), N::Col(y, _)) => x.iter().zip(y).map(|(x, y)| x * y).collect(),
+            (N::Col(x, _), N::K(k, _)) | (N::K(k, _), N::Col(x, _)) => x.iter().map(|x| x * k).collect(),
+            _ => return None,
+        };
+        return Some(Data::D64(out, s));
+    }
+    let s = sx.max(sy);
+    let (mx, my) = (10i64.pow(s - sx), 10i64.pow(s - sy));
+    if bx * mx as u128 + by * my as u128 > MAX {
+        return None;
+    }
+    // `l - r` as `l + r * -1`.
+    let my = match op {
+        Arith::Add => my,
+        Arith::Sub => -my,
+        _ => return None,
+    };
+    let out = match (l, r) {
+        (N::Col(x, _), N::Col(y, _)) => x.iter().zip(y).map(|(x, y)| x * mx + y * my).collect(),
+        (N::Col(x, _), N::K(k, _)) => {
+            let k = k * my;
+            x.iter().map(|x| x * mx + k).collect()
+        }
+        (N::K(k, _), N::Col(y, _)) => {
+            let k = k * mx;
+            y.iter().map(|y| k + y * my).collect()
+        }
+        _ => return None,
+    };
+    Some(Data::D64(out, s))
+}
+
 fn eval_arith<'a>(op: Arith, l: &BE, r: &BE, ty: Ty, b: &'a Batch) -> Result<V, String> {
     let n = b.rows;
     let lv = operand(l, b)?;
@@ -1194,6 +1276,21 @@ fn eval_arith<'a>(op: Arith, l: &BE, r: &BE, ty: Ty, b: &'a Batch) -> Result<V, 
     if let (Opnd::Const(x, _, _), Opnd::Const(y, _, _)) = (&lv, &rv) {
         return Ok(V::Const(arith_scalar(op, x, y, ty)?, ty, ty.db()));
     }
+    if ty == Ty::Dec && matches!(op, Arith::Add | Arith::Sub | Arith::Mul)
+        && let Some(data) = narrow_arith(op, &lv, &rv)
+    {
+        let of = |o: &Opnd| if let Opnd::Col(c) = o { c.nulls.clone() } else { None };
+        let nulls = match (of(&lv), of(&rv)) {
+            (Some(a), Some(b)) => Some(a.iter().zip(&b).map(|(x, y)| *x || *y).collect()),
+            (a, b) => a.or(b),
+        };
+        return Ok(V::Col(Col { ty, db: ty.db(), data, nulls }));
+    }
+    let wide = |o: Opnd<'a>| match o {
+        Opnd::Col(c) if matches!(c.data, Data::D64(..)) => Opnd::Col(Cow::Owned(c.wide().into_owned())),
+        o => o,
+    };
+    let (lv, rv) = (wide(lv), wide(rv));
     // A DECIMAL column with a constant (`1 - l_discount`, `price * 0.9`):
     // the constant is not made a column.
     if ty == Ty::Dec && matches!(op, Arith::Add | Arith::Sub | Arith::Mul) {
@@ -1315,8 +1412,9 @@ pub fn cast_col(c: &Col, to: Ty) -> Result<Col, String> {
     if c.ty == to {
         return Ok(c.clone());
     }
+    let c = &*c.wide();
     let data = match (&c.data, c.ty, to) {
-        (Data::I64(v), Ty::Int, Ty::Dec) => Data::I128(v.iter().map(|x| *x as i128 * DEC_ONE).collect()),
+        (Data::I64(v), Ty::Int, Ty::Dec) => Data::D64(v.clone(), 0),
         (Data::I64(v), Ty::Int, Ty::F64) => Data::F64(v.iter().map(|x| *x as f64).collect()),
         (Data::I128(v), Ty::Dec, Ty::F64) => Data::F64(v.iter().map(|x| *x as f64 / DEC_ONE as f64).collect()),
         (Data::I128(v), Ty::Dec, Ty::Int) => Data::I64(v.iter().map(|x| div_round(*x, DEC_ONE) as i64).collect()),
