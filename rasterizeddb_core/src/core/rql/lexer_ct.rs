@@ -885,6 +885,40 @@ fn top_level_pieces(sql: &str) -> (Vec<TopLevel>, bool) {
 /// list: `heap` (or none) a plain table, `columnar` a columnar one. Any other
 /// method is refused with PostgreSQL's 42704, and `columnar` too in a build
 /// without the `columnar` feature.
+/// `sql` with `USING <method>` after its column list, when it is a plain
+/// `CREATE TABLE name (…)` that names no access method: the session's
+/// `default_table_access_method`. `None` leaves it as written (another
+/// statement, `CREATE TABLE … AS`, one that names a method or takes
+/// options after its column list).
+pub(crate) fn with_access_method(sql: &str, method: &str) -> Option<String> {
+    let body = sql.trim().trim_end_matches(';').trim_end();
+    let mut words = body.split_ascii_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("create") {
+        return None;
+    }
+    let next = words.next()?;
+    let table = if next.eq_ignore_ascii_case("unlogged") { words.next()? } else { next };
+    if !table.eq_ignore_ascii_case("table") || !body.ends_with(')') {
+        return None;
+    }
+    let (pieces, balanced) = top_level_spans(body);
+    if !balanced || !matches!(pieces.last(), Some((TopLevel::Group, _))) {
+        return None;
+    }
+    // The column list is the first group; anything after it (`PARTITION BY
+    // …(k)`, `INHERITS (…)`, `WITH (…)`) is left as written.
+    if pieces.iter().filter(|(p, _)| *p == TopLevel::Group).count() != 1 {
+        return None;
+    }
+    if pieces.iter().any(|(p, _)| matches!(p, TopLevel::Word(w) if w == "USING" || w == "AS")) {
+        return None;
+    }
+    if !method.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    Some(format!("{body} USING {method}"))
+}
+
 fn access_method(sql: &str) -> Result<crate::core::row::schema::SpecialTable, String> {
     use crate::core::row::schema::SpecialTable;
     let (pieces, balanced) = top_level_spans(sql);

@@ -8991,6 +8991,21 @@ where
     state.statement_sqlstate = None;
     // What an error's position counts in (`error_position`).
     state.error_text.clear();
+    // `SET default_table_access_method = columnar` (pg_dump writes it before
+    // a columnar table): a CREATE TABLE that names no method takes it.
+    let with_method;
+    let stmt = match show_parameter(state, "default_table_access_method") {
+        Some(method) if !method.trim_matches(|c| c == '\'' || c == '"').eq_ignore_ascii_case("heap") => {
+            match crate::core::rql::lexer_ct::with_access_method(stmt, method.trim_matches(|c| c == '\'' || c == '"')) {
+                Some(rewritten) => {
+                    with_method = rewritten;
+                    with_method.as_str()
+                }
+                None => stmt,
+            }
+        }
+        _ => stmt,
+    };
     // A partitioned parent is dropped with its partitions
     // (`declared_partition_statements::widen_drop`): here, before the
     // block path defers the drop.
@@ -18542,6 +18557,8 @@ fn show_parameter(state: &SessionState, key: &str) -> Option<String> {
         // (replication is between this engine's own peers), no tablespaces
         // beyond `pg_default`. Unknown, they failed the whole statement.
         "archive_mode" => "off".to_string(),
+        // pg_dump sets it before each table it writes (`USING columnar`).
+        "default_table_access_method" => "heap".to_string(),
         "archive_command" | "cluster_name" | "default_tablespace" | "synchronous_standby_names"
         | "temp_tablespaces" => String::new(),
         "archive_timeout" | "max_wal_senders" | "max_replication_slots" | "wal_keep_size" => "0".to_string(),

@@ -985,7 +985,7 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                     ("tminmxid", s(0)),
                     ("reloptions", None),
                     ("checkoption", None),
-                    ("amname", matches!(kind, "r" | "m").then(|| "heap".to_string())),
+                    ("amname", matches!(kind, "r" | "m").then(|| if rel.columnar { "columnar" } else { "heap" }.to_string())),
                     ("is_identity_sequence", flag(owner.is_some_and(|o| o.2))),
                     ("ispartition", flag(false)),
                 ]);

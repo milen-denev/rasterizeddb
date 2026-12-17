@@ -453,6 +453,10 @@ pub(crate) struct Constraint {
     pub deferral: crate::core::rql::foreign_key::Deferral,
 }
 
+/// `pg_am.oid` of the `columnar` table access method (`USING columnar`),
+/// clear of PostgreSQL's built-in ones.
+pub(crate) const COLUMNAR_AM: i64 = 16_390;
+
 /// A relation: a table (`r`), view (`v`), materialized view (`m`) or
 /// sequence (`S`).
 #[derive(Debug, Clone)]
@@ -485,6 +489,9 @@ pub(crate) struct Rel {
     /// embedding is `none`, `background` or `immediate`; pending is how many
     /// of a semantic column's texts have no vector yet, when that is known.
     pub search: Vec<(String, &'static str, &'static str, String, Option<i64>)>,
+    /// A columnar table (`USING columnar`): `pg_class.relam` names the
+    /// `columnar` access method, and pg_dump writes the table with it.
+    pub columnar: bool,
 }
 
 /// A table's `search_text` columns (`core::search`), for [`Rel::search`].
@@ -1481,6 +1488,7 @@ pub(crate) async fn build_model(
             acl: Vec::new(),
             rls: (false, false),
             search: search_columns(database.id, name, &schema),
+            columnar: schema.special.is_columnar(),
             oid: oid_of(name),
             name: name.to_string(),
             kind: if materialized.contains(&name) {
@@ -1604,6 +1612,7 @@ pub(crate) async fn build_model(
             acl: Vec::new(),
             rls: (false, false),
             search: Vec::new(),
+            columnar: false,
             oid: oid_of(&view.name),
             name: view.name.clone(),
             kind: "v",
@@ -1621,6 +1630,7 @@ pub(crate) async fn build_model(
     for name in &gathered.sequences {
         rels.push(Rel {
             search: Vec::new(),
+            columnar: false,
             oid: oid_of(name),
             name: name.clone(),
             kind: "S",
@@ -3117,6 +3127,8 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             (2742, "gin", "ginhandler", "i"),
             (4000, "spgist", "spghandler", "i"),
             (3580, "brin", "brinhandler", "i"),
+            #[cfg(feature = "columnar")]
+            (COLUMNAR_AM, "columnar", "columnar_tableam_handler", "t"),
         ]
         .iter()
         .map(|(oid, name, handler, kind)| vec![V::I(*oid), t(*name), t(*handler), t(*kind)])
@@ -3283,7 +3295,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     V::I(0),
                     V::I(0),
                     V::I(rel.owner),
-                    V::I(if matches!(rel.kind, "r" | "m") { 2 } else { 0 }),
+                    V::I(if rel.columnar { COLUMNAR_AM } else if matches!(rel.kind, "r" | "m") { 2 } else { 0 }),
                     V::I(rel.bytes / 8192),
                     V::I(0),
                     V::I(0),
