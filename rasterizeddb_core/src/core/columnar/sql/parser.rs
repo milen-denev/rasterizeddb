@@ -1,0 +1,856 @@
+//! A recursive-descent parser for the SELECT language (PostgreSQL's grammar
+//! for queries). It refuses what it does not know with an error; the caller
+//! then runs the statement on the row executor, so a refusal is never wrong,
+//! only slower.
+
+use super::ast::*;
+use super::lexer::{lex, Tok};
+
+/// Parses one query. A trailing `;` is allowed; anything after it is not.
+pub fn parse_query(sql: &str) -> Result<Query, String> {
+    let toks = lex(sql)?;
+    let mut p = Parser { toks, at: 0 };
+    let q = p.query()?;
+    while p.eat_sym(";") {}
+    if p.at != p.toks.len() {
+        return Err(format!("unexpected {:?} after the query", p.toks[p.at]));
+    }
+    Ok(q)
+}
+
+struct Parser {
+    toks: Vec<Tok>,
+    at: usize,
+}
+
+/// Words that end an expression or a select item where an alias could stand.
+const RESERVED: &[&str] = &[
+    "SELECT", "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "INTERSECT", "EXCEPT", "JOIN",
+    "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "ON", "AS", "AND", "OR", "NOT", "IN", "IS", "LIKE", "ILIKE", "BETWEEN",
+    "CASE", "WHEN", "THEN", "ELSE", "END", "WITH", "DISTINCT", "ALL", "BY", "ASC", "DESC", "NULLS", "FETCH", "FOR",
+    "WINDOW", "OVER", "USING", "NATURAL", "LATERAL", "RETURNING", "INTO", "VALUES", "OUTER", "EXISTS", "NULL", "TRUE",
+    "FALSE",
+];
+
+fn reserved(w: &str) -> bool {
+    RESERVED.iter().any(|r| r.eq_ignore_ascii_case(w))
+}
+
+impl Parser {
+    fn peek(&self) -> Option<&Tok> {
+        self.toks.get(self.at)
+    }
+
+    fn peek_at(&self, n: usize) -> Option<&Tok> {
+        self.toks.get(self.at + n)
+    }
+
+    fn next(&mut self) -> Result<Tok, String> {
+        let t = self.toks.get(self.at).cloned().ok_or("the query ends early")?;
+        self.at += 1;
+        Ok(t)
+    }
+
+    fn is_kw(&self, kw: &str) -> bool {
+        self.peek().is_some_and(|t| t.is_kw(kw))
+    }
+
+    fn eat_kw(&mut self, kw: &str) -> bool {
+        if self.is_kw(kw) {
+            self.at += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_kw(&mut self, kw: &str) -> Result<(), String> {
+        if self.eat_kw(kw) { Ok(()) } else { Err(format!("expected {kw}, found {:?}", self.peek())) }
+    }
+
+    fn eat_sym(&mut self, s: &str) -> bool {
+        if self.peek().is_some_and(|t| t.is_sym(s)) {
+            self.at += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn expect_sym(&mut self, s: &str) -> Result<(), String> {
+        if self.eat_sym(s) { Ok(()) } else { Err(format!("expected {s}, found {:?}", self.peek())) }
+    }
+
+    fn ident(&mut self) -> Result<Ident, String> {
+        match self.next()? {
+            Tok::Word(w) if !reserved(&w) => Ok(Ident { text: w, quoted: false }),
+            Tok::Quoted(q) => Ok(Ident { text: q, quoted: true }),
+            t => Err(format!("expected a name, found {t:?}")),
+        }
+    }
+
+    /// An alias after `AS`, or a bare one where a non-reserved word stands.
+    fn alias(&mut self) -> Result<Option<Ident>, String> {
+        if self.eat_kw("AS") {
+            return self.ident().map(Some);
+        }
+        match self.peek() {
+            Some(Tok::Word(w)) if !reserved(w) => self.ident().map(Some),
+            Some(Tok::Quoted(_)) => self.ident().map(Some),
+            _ => Ok(None),
+        }
+    }
+
+    // ------------------------------------------------------------ queries
+
+    fn query(&mut self) -> Result<Query, String> {
+        let mut with = Vec::new();
+        if self.eat_kw("WITH") {
+            if self.is_kw("RECURSIVE") {
+                return Err("WITH RECURSIVE".into());
+            }
+            loop {
+                let name = self.ident()?;
+                let mut columns = Vec::new();
+                if self.eat_sym("(") {
+                    loop {
+                        columns.push(self.ident()?);
+                        if !self.eat_sym(",") {
+                            break;
+                        }
+                    }
+                    self.expect_sym(")")?;
+                }
+                self.expect_kw("AS")?;
+                if self.is_kw("MATERIALIZED") || self.is_kw("NOT") {
+                    return Err("MATERIALIZED CTE".into());
+                }
+                self.expect_sym("(")?;
+                let query = self.query()?;
+                self.expect_sym(")")?;
+                with.push(Cte { name, columns, query });
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+        }
+        let body = self.set_expr(0)?;
+        let mut order_by = Vec::new();
+        if self.eat_kw("ORDER") {
+            self.expect_kw("BY")?;
+            loop {
+                let expr = self.expr()?;
+                let desc = if self.eat_kw("DESC") {
+                    true
+                } else {
+                    self.eat_kw("ASC");
+                    false
+                };
+                let mut nulls_first = None;
+                if self.eat_kw("NULLS") {
+                    nulls_first = Some(if self.eat_kw("FIRST") {
+                        true
+                    } else {
+                        self.expect_kw("LAST")?;
+                        false
+                    });
+                }
+                order_by.push(OrderItem { expr, desc, nulls_first });
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+        }
+        let (mut limit, mut offset) = (None, None);
+        loop {
+            if self.eat_kw("LIMIT") {
+                if self.eat_kw("ALL") {
+                    continue;
+                }
+                limit = Some(self.count()?);
+            } else if self.eat_kw("OFFSET") {
+                offset = Some(self.count()?);
+                let _ = self.eat_kw("ROWS") || self.eat_kw("ROW");
+            } else if self.eat_kw("FETCH") {
+                if !(self.eat_kw("FIRST") || self.eat_kw("NEXT")) {
+                    return Err("FETCH".into());
+                }
+                limit = Some(if matches!(self.peek(), Some(Tok::Number(_))) { self.count()? } else { 1 });
+                let _ = self.eat_kw("ROWS") || self.eat_kw("ROW");
+                self.expect_kw("ONLY")?;
+            } else {
+                break;
+            }
+        }
+        if self.is_kw("FOR") {
+            return Err("locking clause".into());
+        }
+        Ok(Query { with, body, order_by, limit, offset })
+    }
+
+    fn count(&mut self) -> Result<u64, String> {
+        match self.next()? {
+            Tok::Number(n) => n.parse().map_err(|_| format!("bad count {n}")),
+            t => Err(format!("expected a count, found {t:?}")),
+        }
+    }
+
+    /// Set operations: INTERSECT binds tighter than UNION and EXCEPT.
+    fn set_expr(&mut self, min: u8) -> Result<SetExpr, String> {
+        let mut left = self.set_primary()?;
+        loop {
+            let (op, prec) = if self.is_kw("UNION") {
+                (SetOp::Union, 1)
+            } else if self.is_kw("EXCEPT") {
+                (SetOp::Except, 1)
+            } else if self.is_kw("INTERSECT") {
+                (SetOp::Intersect, 2)
+            } else {
+                break;
+            };
+            if prec < min {
+                break;
+            }
+            self.at += 1;
+            let all = self.eat_kw("ALL");
+            if !all {
+                self.eat_kw("DISTINCT");
+            }
+            let right = self.set_expr(prec + 1)?;
+            left = SetExpr::SetOp { op, all, left: Box::new(left), right: Box::new(right) };
+        }
+        Ok(left)
+    }
+
+    fn set_primary(&mut self) -> Result<SetExpr, String> {
+        if self.eat_sym("(") {
+            let q = self.query()?;
+            self.expect_sym(")")?;
+            return Ok(SetExpr::Query(Box::new(q)));
+        }
+        self.expect_kw("SELECT")?;
+        Ok(SetExpr::Select(Box::new(self.select()?)))
+    }
+
+    fn select(&mut self) -> Result<Select, String> {
+        let distinct = if self.eat_kw("DISTINCT") {
+            if self.is_kw("ON") {
+                return Err("DISTINCT ON".into());
+            }
+            true
+        } else {
+            self.eat_kw("ALL");
+            false
+        };
+        let mut items = Vec::new();
+        loop {
+            if self.eat_sym("*") {
+                items.push(SelectItem::Wildcard(None));
+            } else if matches!(self.peek(), Some(Tok::Word(_) | Tok::Quoted(_)))
+                && self.peek_at(1).is_some_and(|t| t.is_sym("."))
+                && self.peek_at(2).is_some_and(|t| t.is_sym("*"))
+            {
+                let q = self.ident()?;
+                self.at += 2;
+                items.push(SelectItem::Wildcard(Some(q)));
+            } else {
+                let expr = self.expr()?;
+                let alias = self.alias()?;
+                items.push(SelectItem::Expr { expr, alias });
+            }
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        let mut from = Vec::new();
+        if self.eat_kw("FROM") {
+            loop {
+                from.push(self.table_ref()?);
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+        }
+        let selection = if self.eat_kw("WHERE") { Some(self.expr()?) } else { None };
+        let mut group_by = Vec::new();
+        if self.eat_kw("GROUP") {
+            self.expect_kw("BY")?;
+            if self.is_kw("ROLLUP") || self.is_kw("CUBE") || self.is_kw("GROUPING") {
+                return Err("grouping sets".into());
+            }
+            loop {
+                group_by.push(self.expr()?);
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+        }
+        let having = if self.eat_kw("HAVING") { Some(self.expr()?) } else { None };
+        if self.is_kw("WINDOW") {
+            return Err("WINDOW clause".into());
+        }
+        Ok(Select { distinct, items, from, selection, group_by, having })
+    }
+
+    fn table_ref(&mut self) -> Result<TableRef, String> {
+        let mut left = self.table_primary()?;
+        loop {
+            let kind = if self.eat_kw("CROSS") {
+                self.expect_kw("JOIN")?;
+                JoinKind::Cross
+            } else if self.eat_kw("JOIN") {
+                JoinKind::Inner
+            } else if self.eat_kw("INNER") {
+                self.expect_kw("JOIN")?;
+                JoinKind::Inner
+            } else if self.is_kw("LEFT") || self.is_kw("RIGHT") || self.is_kw("FULL") {
+                let k = match self.next()? {
+                    t if t.is_kw("LEFT") => JoinKind::Left,
+                    t if t.is_kw("RIGHT") => JoinKind::Right,
+                    _ => JoinKind::Full,
+                };
+                self.eat_kw("OUTER");
+                self.expect_kw("JOIN")?;
+                k
+            } else if self.is_kw("NATURAL") {
+                return Err("NATURAL JOIN".into());
+            } else {
+                break;
+            };
+            let right = self.table_primary()?;
+            let on = if kind == JoinKind::Cross {
+                None
+            } else if self.eat_kw("ON") {
+                Some(self.expr()?)
+            } else {
+                return Err("JOIN without ON".into());
+            };
+            left = TableRef::Join { left: Box::new(left), right: Box::new(right), kind, on };
+        }
+        Ok(left)
+    }
+
+    fn table_primary(&mut self) -> Result<TableRef, String> {
+        if self.is_kw("LATERAL") {
+            return Err("LATERAL".into());
+        }
+        if self.eat_sym("(") {
+            if self.is_kw("SELECT") || self.is_kw("WITH") || self.peek().is_some_and(|t| t.is_sym("(")) {
+                let query = self.query()?;
+                self.expect_sym(")")?;
+                let alias = self.alias()?.ok_or("a derived table needs an alias")?;
+                let mut columns = Vec::new();
+                if self.eat_sym("(") {
+                    loop {
+                        columns.push(self.ident()?);
+                        if !self.eat_sym(",") {
+                            break;
+                        }
+                    }
+                    self.expect_sym(")")?;
+                }
+                return Ok(TableRef::Derived { query: Box::new(query), alias, columns });
+            }
+            let inner = self.table_ref()?;
+            self.expect_sym(")")?;
+            return Ok(inner);
+        }
+        let mut name = self.ident()?;
+        if self.eat_sym(".") {
+            // `schema.table`: one namespace (memory: SQL schemas are one).
+            name = self.ident()?;
+        }
+        if self.peek().is_some_and(|t| t.is_sym("(")) {
+            return Err("table function".into());
+        }
+        let alias = self.alias()?;
+        if self.peek().is_some_and(|t| t.is_sym("(")) {
+            return Err("alias column list on a table".into());
+        }
+        Ok(TableRef::Table { name, alias })
+    }
+
+    // ------------------------------------------------------- expressions
+
+    pub fn expr(&mut self) -> Result<Expr, String> {
+        self.or()
+    }
+
+    fn or(&mut self) -> Result<Expr, String> {
+        let mut l = self.and()?;
+        while self.eat_kw("OR") {
+            let r = self.and()?;
+            l = Expr::Binary { op: BinOp::Or, left: l.boxed(), right: r.boxed() };
+        }
+        Ok(l)
+    }
+
+    fn and(&mut self) -> Result<Expr, String> {
+        let mut l = self.not()?;
+        while self.eat_kw("AND") {
+            let r = self.not()?;
+            l = Expr::Binary { op: BinOp::And, left: l.boxed(), right: r.boxed() };
+        }
+        Ok(l)
+    }
+
+    fn not(&mut self) -> Result<Expr, String> {
+        if self.is_kw("NOT") && !self.peek_at(1).is_some_and(|t| t.is_kw("EXISTS")) {
+            self.at += 1;
+            let e = self.not()?;
+            return Ok(Expr::Unary { op: UnOp::Not, expr: e.boxed() });
+        }
+        self.predicate()
+    }
+
+    fn predicate(&mut self) -> Result<Expr, String> {
+        let l = self.concat()?;
+        if self.eat_kw("IS") {
+            let negated = self.eat_kw("NOT");
+            if self.eat_kw("NULL") {
+                return Ok(Expr::IsNull { expr: l.boxed(), negated });
+            }
+            if self.is_kw("TRUE") || self.is_kw("FALSE") || self.is_kw("DISTINCT") || self.is_kw("UNKNOWN") {
+                return Err("IS TRUE/FALSE/DISTINCT".into());
+            }
+            return Err(format!("IS {:?}", self.peek()));
+        }
+        let negated = if self.is_kw("NOT")
+            && self.peek_at(1).is_some_and(|t| t.is_kw("IN") || t.is_kw("LIKE") || t.is_kw("ILIKE") || t.is_kw("BETWEEN"))
+        {
+            self.at += 1;
+            true
+        } else {
+            false
+        };
+        if self.eat_kw("BETWEEN") {
+            if self.is_kw("SYMMETRIC") {
+                return Err("BETWEEN SYMMETRIC".into());
+            }
+            self.eat_kw("ASYMMETRIC");
+            let low = self.concat()?;
+            self.expect_kw("AND")?;
+            let high = self.concat()?;
+            return Ok(Expr::Between { expr: l.boxed(), low: low.boxed(), high: high.boxed(), negated });
+        }
+        if self.is_kw("LIKE") || self.is_kw("ILIKE") {
+            let case_insensitive = self.next()?.is_kw("ILIKE");
+            let pattern = self.concat()?;
+            if self.is_kw("ESCAPE") {
+                return Err("LIKE … ESCAPE".into());
+            }
+            return Ok(Expr::Like { expr: l.boxed(), pattern: pattern.boxed(), negated, case_insensitive });
+        }
+        if self.eat_kw("IN") {
+            self.expect_sym("(")?;
+            if self.is_kw("SELECT") || self.is_kw("WITH") {
+                let q = self.query()?;
+                self.expect_sym(")")?;
+                return Ok(Expr::InSubquery { expr: l.boxed(), query: Box::new(q), negated });
+            }
+            let mut list = Vec::new();
+            loop {
+                list.push(self.expr()?);
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            self.expect_sym(")")?;
+            return Ok(Expr::InList { expr: l.boxed(), list, negated });
+        }
+        if negated {
+            return Err("NOT before an unknown predicate".into());
+        }
+        let op = match self.peek() {
+            Some(t) if t.is_sym("=") => BinOp::Eq,
+            Some(t) if t.is_sym("<>") || t.is_sym("!=") => BinOp::Ne,
+            Some(t) if t.is_sym("<") => BinOp::Lt,
+            Some(t) if t.is_sym("<=") => BinOp::Le,
+            Some(t) if t.is_sym(">") => BinOp::Gt,
+            Some(t) if t.is_sym(">=") => BinOp::Ge,
+            _ => return Ok(l),
+        };
+        self.at += 1;
+        if self.is_kw("ANY") || self.is_kw("ALL") || self.is_kw("SOME") {
+            return Err("quantified comparison".into());
+        }
+        let r = self.concat()?;
+        Ok(Expr::Binary { op, left: l.boxed(), right: r.boxed() })
+    }
+
+    fn concat(&mut self) -> Result<Expr, String> {
+        let mut l = self.additive()?;
+        while self.eat_sym("||") {
+            let r = self.additive()?;
+            l = Expr::Binary { op: BinOp::Concat, left: l.boxed(), right: r.boxed() };
+        }
+        Ok(l)
+    }
+
+    fn additive(&mut self) -> Result<Expr, String> {
+        let mut l = self.multiplicative()?;
+        loop {
+            let op = if self.eat_sym("+") {
+                BinOp::Add
+            } else if self.eat_sym("-") {
+                BinOp::Sub
+            } else {
+                break;
+            };
+            let r = self.multiplicative()?;
+            l = Expr::Binary { op, left: l.boxed(), right: r.boxed() };
+        }
+        Ok(l)
+    }
+
+    fn multiplicative(&mut self) -> Result<Expr, String> {
+        let mut l = self.unary()?;
+        loop {
+            let op = if self.eat_sym("*") {
+                BinOp::Mul
+            } else if self.eat_sym("/") {
+                BinOp::Div
+            } else if self.eat_sym("%") {
+                BinOp::Mod
+            } else {
+                break;
+            };
+            let r = self.unary()?;
+            l = Expr::Binary { op, left: l.boxed(), right: r.boxed() };
+        }
+        Ok(l)
+    }
+
+    fn unary(&mut self) -> Result<Expr, String> {
+        if self.eat_sym("-") {
+            let e = self.unary()?;
+            return Ok(match e {
+                Expr::Literal(Literal::Int(n)) => Expr::Literal(Literal::Int(-n)),
+                Expr::Literal(Literal::Number(n)) => Expr::Literal(Literal::Number(format!("-{n}"))),
+                e => Expr::Unary { op: UnOp::Neg, expr: e.boxed() },
+            });
+        }
+        if self.eat_sym("+") {
+            return self.unary();
+        }
+        self.postfix()
+    }
+
+    fn postfix(&mut self) -> Result<Expr, String> {
+        let mut e = self.primary()?;
+        while self.eat_sym("::") {
+            let ty = self.type_name()?;
+            e = Expr::Cast { expr: e.boxed(), ty };
+        }
+        if self.is_kw("COLLATE") || self.is_kw("AT") {
+            return Err("COLLATE / AT TIME ZONE".into());
+        }
+        Ok(e)
+    }
+
+    fn type_name(&mut self) -> Result<TypeName, String> {
+        let mut name = match self.next()? {
+            Tok::Word(w) => w.to_ascii_uppercase(),
+            t => return Err(format!("expected a type, found {t:?}")),
+        };
+        // Two-word types.
+        for (first, second) in [("DOUBLE", "PRECISION"), ("CHARACTER", "VARYING")] {
+            if name == first && self.eat_kw(second) {
+                name = format!("{first} {second}");
+            }
+        }
+        let mut modifiers = Vec::new();
+        if self.eat_sym("(") {
+            loop {
+                match self.next()? {
+                    Tok::Number(n) => modifiers.push(n.parse().map_err(|_| "bad type modifier")?),
+                    t => return Err(format!("bad type modifier {t:?}")),
+                }
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            self.expect_sym(")")?;
+        }
+        if self.is_kw("WITH") || self.is_kw("WITHOUT") || self.peek().is_some_and(|t| t.is_sym("(")) {
+            return Err("type with time zone".into());
+        }
+        Ok(TypeName { name, modifiers })
+    }
+
+    fn primary(&mut self) -> Result<Expr, String> {
+        let t = self.next()?;
+        match t {
+            Tok::Number(n) => Ok(Expr::Literal(match n.parse::<i128>() {
+                Ok(v) if !n.contains(['.', 'e', 'E']) => Literal::Int(v),
+                _ => Literal::Number(n),
+            })),
+            Tok::Str(s) => Ok(Expr::Literal(Literal::Str(s))),
+            Tok::Param(_) => Err("bound parameter".into()),
+            Tok::Sym("(") => {
+                if self.is_kw("SELECT") || self.is_kw("WITH") {
+                    let q = self.query()?;
+                    self.expect_sym(")")?;
+                    return Ok(Expr::Subquery(Box::new(q)));
+                }
+                let e = self.expr()?;
+                if self.peek().is_some_and(|t| t.is_sym(",")) {
+                    return Err("row constructor".into());
+                }
+                self.expect_sym(")")?;
+                Ok(e)
+            }
+            Tok::Quoted(q) => self.name_rest(Ident { text: q, quoted: true }),
+            Tok::Word(w) => {
+                let up = w.to_ascii_uppercase();
+                match up.as_str() {
+                    "NULL" => return Ok(Expr::Literal(Literal::Null)),
+                    "TRUE" => return Ok(Expr::Literal(Literal::Bool(true))),
+                    "FALSE" => return Ok(Expr::Literal(Literal::Bool(false))),
+                    "DATE" | "TIMESTAMP" if matches!(self.peek(), Some(Tok::Str(_))) => {
+                        let Tok::Str(s) = self.next()? else { unreachable!() };
+                        return Ok(Expr::Literal(if up == "DATE" { Literal::Date(s) } else { Literal::Timestamp(s) }));
+                    }
+                    "INTERVAL" => return self.interval(),
+                    "CASE" => return self.case(),
+                    "EXISTS" => {
+                        self.expect_sym("(")?;
+                        let q = self.query()?;
+                        self.expect_sym(")")?;
+                        return Ok(Expr::Exists { query: Box::new(q), negated: false });
+                    }
+                    "NOT" if self.is_kw("EXISTS") => {
+                        self.at += 1;
+                        self.expect_sym("(")?;
+                        let q = self.query()?;
+                        self.expect_sym(")")?;
+                        return Ok(Expr::Exists { query: Box::new(q), negated: true });
+                    }
+                    "CAST" => {
+                        self.expect_sym("(")?;
+                        let e = self.expr()?;
+                        self.expect_kw("AS")?;
+                        let ty = self.type_name()?;
+                        self.expect_sym(")")?;
+                        return Ok(Expr::Cast { expr: e.boxed(), ty });
+                    }
+                    "EXTRACT" => {
+                        self.expect_sym("(")?;
+                        let field = match self.next()? {
+                            Tok::Word(f) => f.to_ascii_uppercase(),
+                            Tok::Str(f) => f.to_ascii_uppercase(),
+                            t => return Err(format!("bad EXTRACT field {t:?}")),
+                        };
+                        self.expect_kw("FROM")?;
+                        let e = self.expr()?;
+                        self.expect_sym(")")?;
+                        return Ok(Expr::Extract { field, expr: e.boxed() });
+                    }
+                    "SUBSTRING" if self.peek().is_some_and(|t| t.is_sym("(")) => {
+                        self.at += 1;
+                        let e = self.expr()?;
+                        let (mut from, mut len) = (None, None);
+                        if self.eat_kw("FROM") {
+                            from = Some(self.expr()?.boxed());
+                            if self.eat_kw("FOR") {
+                                len = Some(self.expr()?.boxed());
+                            }
+                        } else if self.eat_sym(",") {
+                            from = Some(self.expr()?.boxed());
+                            if self.eat_sym(",") {
+                                len = Some(self.expr()?.boxed());
+                            }
+                        } else if self.eat_kw("FOR") {
+                            len = Some(self.expr()?.boxed());
+                        }
+                        self.expect_sym(")")?;
+                        return Ok(Expr::Substring { expr: e.boxed(), from, len });
+                    }
+                    _ => {}
+                }
+                if reserved(&w) {
+                    return Err(format!("unexpected {w}"));
+                }
+                if self.peek().is_some_and(|t| t.is_sym("(")) {
+                    return self.function(up);
+                }
+                self.name_rest(Ident { text: w, quoted: false })
+            }
+            t => Err(format!("unexpected {t:?}")),
+        }
+    }
+
+    fn name_rest(&mut self, first: Ident) -> Result<Expr, String> {
+        if self.eat_sym(".") {
+            let name = self.ident()?;
+            if self.eat_sym(".") {
+                // schema.table.column: the schema is one namespace.
+                let col = self.ident()?;
+                return Ok(Expr::Column { qualifier: Some(name), name: col });
+            }
+            return Ok(Expr::Column { qualifier: Some(first), name });
+        }
+        Ok(Expr::Column { qualifier: None, name: first })
+    }
+
+    fn function(&mut self, name: String) -> Result<Expr, String> {
+        self.expect_sym("(")?;
+        let mut args = Vec::new();
+        let mut distinct = false;
+        let mut star = false;
+        if self.eat_sym("*") {
+            star = true;
+        } else if !self.peek().is_some_and(|t| t.is_sym(")")) {
+            distinct = self.eat_kw("DISTINCT");
+            if !distinct {
+                self.eat_kw("ALL");
+            }
+            loop {
+                args.push(self.expr()?);
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            if self.is_kw("ORDER") {
+                return Err("ordered aggregate".into());
+            }
+        }
+        self.expect_sym(")")?;
+        if self.is_kw("OVER") || self.is_kw("FILTER") || self.is_kw("WITHIN") {
+            return Err("window or filtered aggregate".into());
+        }
+        Ok(Expr::Function { name, args, distinct, star })
+    }
+
+    fn case(&mut self) -> Result<Expr, String> {
+        let operand = if self.is_kw("WHEN") { None } else { Some(self.expr()?.boxed()) };
+        let mut whens = Vec::new();
+        while self.eat_kw("WHEN") {
+            let w = self.expr()?;
+            self.expect_kw("THEN")?;
+            let t = self.expr()?;
+            whens.push((w, t));
+        }
+        if whens.is_empty() {
+            return Err("CASE without WHEN".into());
+        }
+        let otherwise = if self.eat_kw("ELSE") { Some(self.expr()?.boxed()) } else { None };
+        self.expect_kw("END")?;
+        Ok(Expr::Case { operand, whens, otherwise })
+    }
+
+    /// `INTERVAL '3' MONTH`, `INTERVAL '90' DAY (3)`, `INTERVAL '1 year'`.
+    fn interval(&mut self) -> Result<Expr, String> {
+        let text = match self.next()? {
+            Tok::Str(s) => s,
+            t => return Err(format!("bad INTERVAL {t:?}")),
+        };
+        let unit = match self.peek() {
+            Some(Tok::Word(w)) if unit_of(w).is_some() => {
+                let u = w.clone();
+                self.at += 1;
+                // `DAY (3)`: a precision, which changes nothing here.
+                if self.peek().is_some_and(|t| t.is_sym("(")) && matches!(self.peek_at(1), Some(Tok::Number(_))) {
+                    self.at += 3;
+                }
+                Some(u)
+            }
+            _ => None,
+        };
+        let (months, days, micros) = match unit {
+            Some(u) => {
+                let n: i64 = text.trim().parse().map_err(|_| format!("bad interval quantity {text}"))?;
+                scale_unit(n, &u)?
+            }
+            None => {
+                let mut acc = (0i64, 0i64, 0i64);
+                let parts: Vec<&str> = text.split_whitespace().collect();
+                if parts.len() % 2 != 0 || parts.is_empty() {
+                    return Err(format!("interval {text:?}"));
+                }
+                for pair in parts.chunks(2) {
+                    let n: i64 = pair[0].parse().map_err(|_| format!("interval {text:?}"))?;
+                    let (m, d, us) = scale_unit(n, pair[1])?;
+                    acc = (acc.0 + m, acc.1 + d, acc.2 + us);
+                }
+                acc
+            }
+        };
+        Ok(Expr::Literal(Literal::Interval { months, days, micros }))
+    }
+}
+
+fn unit_of(w: &str) -> Option<&'static str> {
+    let u = w.to_ascii_uppercase();
+    let u = u.trim_end_matches('S');
+    Some(match u {
+        "YEAR" => "YEAR",
+        "MONTH" | "MON" => "MONTH",
+        "DAY" => "DAY",
+        "HOUR" => "HOUR",
+        "MINUTE" | "MIN" => "MINUTE",
+        "SECOND" | "SEC" => "SECOND",
+        "WEEK" => "WEEK",
+        _ => return None,
+    })
+}
+
+fn scale_unit(n: i64, unit: &str) -> Result<(i64, i64, i64), String> {
+    Ok(match unit_of(unit).ok_or_else(|| format!("interval unit {unit}"))? {
+        "YEAR" => (n * 12, 0, 0),
+        "MONTH" => (n, 0, 0),
+        "WEEK" => (0, n * 7, 0),
+        "DAY" => (0, n, 0),
+        "HOUR" => (0, 0, n * 3_600_000_000),
+        "MINUTE" => (0, 0, n * 60_000_000),
+        _ => (0, 0, n * 1_000_000),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_every_tpch_shape() {
+        let q = parse_query(
+            "select l_returnflag, sum(l_extendedprice * (1 - l_discount)) as rev, count(*) from lineitem \
+             where l_shipdate <= date '1998-12-01' - interval '90' day (3) and l_quantity between 1 and 1 + 10 \
+             and p_container in ('SM CASE', 'SM BOX') and o_comment not like '%special%' \
+             and not exists (select * from orders where o_custkey = c_custkey) \
+             group by l_returnflag order by l_returnflag desc, 2 limit 10;",
+        )
+        .unwrap();
+        assert_eq!(q.limit, Some(10));
+        assert_eq!(q.order_by.len(), 2);
+        let SetExpr::Select(s) = &q.body else { panic!() };
+        assert_eq!(s.items.len(), 3);
+        assert!(s.selection.as_ref().unwrap().has_subquery());
+        parse_query(
+            "with revenue (supplier_no, total_revenue) as (select l_suppkey, sum(x) from lineitem group by l_suppkey) \
+             select s_suppkey from supplier, revenue where total_revenue = (select max(total_revenue) from revenue)",
+        )
+        .unwrap();
+        parse_query(
+            "select c_count, count(*) as custdist from (select c_custkey, count(o_orderkey) as c_count from customer \
+             left outer join orders on c_custkey = o_custkey and o_comment not like '%a%' group by c_custkey) as c_orders \
+             group by c_count order by custdist desc",
+        )
+        .unwrap();
+        parse_query("select substring(c_phone from 1 for 2), extract(year from o_orderdate), case when a = 1 then 'x' else 'y' end from t")
+            .unwrap();
+    }
+
+    #[test]
+    fn refuses_what_it_does_not_know() {
+        for sql in [
+            "select * from t where a = $1",
+            "select row_number() over () from t",
+            "select * from t for update",
+            "select a from t natural join u",
+            "insert into t values (1)",
+        ] {
+            assert!(parse_query(sql).is_err(), "{sql}");
+        }
+    }
+}

@@ -1,0 +1,890 @@
+//! Runs a plan. Called on a blocking thread: the work is spread over
+//! scoped OS threads (plan §3.4: not tokio tasks), and the segment reads are
+//! the only waits, made through the runtime handle.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
+
+use hashbrown::HashMap;
+
+use super::expr::{eval, scalar_cmp, trim_pad, BE};
+use super::plan::{AggF, AggSpec, JoinKind, Plan, SortKey, TableMeta};
+use super::value::*;
+use crate::core::columnar::chunk;
+use crate::core::storage_providers::traits::StorageIO;
+
+type Map<K, V> = HashMap<K, V, ahash::RandomState>;
+
+fn new_map<K, V>() -> Map<K, V> {
+    HashMap::with_hasher(ahash::RandomState::new())
+}
+
+/// Worker threads for one query: `RDB_COLUMNAR_THREADS`, else every core.
+pub fn threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("RDB_COLUMNAR_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|n: &usize| *n > 0)
+            .unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()))
+    })
+}
+
+/// `f` over every item, on up to [`threads`] threads, results in order.
+pub fn par_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
+    let n = threads().min(items.len());
+    if n <= 1 {
+        return items.into_iter().map(f).collect();
+    }
+    let slots: Vec<Mutex<Option<T>>> = items.into_iter().map(|t| Mutex::new(Some(t))).collect();
+    let out: Vec<Mutex<Option<R>>> = (0..slots.len()).map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        for _ in 0..n {
+            s.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= slots.len() {
+                    break;
+                }
+                let t = slots[i].lock().unwrap().take().unwrap();
+                let r = f(t);
+                *out[i].lock().unwrap() = Some(r);
+            });
+        }
+    });
+    out.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
+}
+
+fn try_par<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> Result<R, String> + Sync) -> Result<Vec<R>, String> {
+    par_map(items, f).into_iter().collect()
+}
+
+pub struct Ctx {
+    pub handle: tokio::runtime::Handle,
+}
+
+pub fn run(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
+    match plan {
+        Plan::One => Ok(vec![Batch::new(Vec::new(), 1)]),
+        Plan::Scan { table, cols, filter } => scan(table, cols, filter.as_ref(), ctx),
+        Plan::Filter { input, pred } => {
+            let batches = run(input, ctx)?;
+            try_par(batches, |b| filter_batch(&b, pred))
+        }
+        Plan::Project { input, exprs } => {
+            let batches = run(input, ctx)?;
+            try_par(batches, |b| project(&b, exprs))
+        }
+        Plan::Union { inputs, .. } => {
+            let mut out = Vec::new();
+            for p in inputs {
+                out.extend(run(p, ctx)?);
+            }
+            Ok(out)
+        }
+        Plan::Limit { input, limit, offset } => {
+            let batches = run(input, ctx)?;
+            let mut skip = *offset as usize;
+            let mut left = limit.map_or(usize::MAX, |l| l as usize);
+            let mut out = Vec::new();
+            for b in batches {
+                if left == 0 {
+                    break;
+                }
+                if skip >= b.rows {
+                    skip -= b.rows;
+                    continue;
+                }
+                let take = (b.rows - skip).min(left);
+                let idx: Vec<u32> = (skip..skip + take).map(|i| i as u32).collect();
+                out.push(b.gather(&idx));
+                left -= take;
+                skip = 0;
+            }
+            Ok(out)
+        }
+        Plan::Sort { input, keys } => {
+            let shape = input.shape();
+            let batches = run(input, ctx)?;
+            let all = Batch::concat(batches, &shape);
+            Ok(vec![sort(&all, keys)?])
+        }
+        Plan::Distinct { input } => {
+            let shape = input.shape();
+            let batches = run(input, ctx)?;
+            let all = Batch::concat(batches, &shape);
+            let mut seen: Map<Vec<u8>, ()> = new_map();
+            let mut keep = Vec::new();
+            let mut key = Vec::new();
+            for i in 0..all.rows {
+                key.clear();
+                encode_row_key(&all.cols, i, &mut key, true);
+                if seen.insert(key.clone(), ()).is_none() {
+                    keep.push(i as u32);
+                }
+            }
+            Ok(vec![all.gather(&keep)])
+        }
+        Plan::Agg { input, keys, aggs } => {
+            let batches = run(input, ctx)?;
+            Ok(vec![aggregate(batches, keys, aggs)?])
+        }
+        Plan::Join { left, right, kind, lkeys, rkeys, residual } => {
+            let lshape = left.shape();
+            let rshape = right.shape();
+            let lb = run(left, ctx)?;
+            let rb = run(right, ctx)?;
+            join(lb, rb, &lshape, &rshape, *kind, lkeys, rkeys, residual.as_ref())
+        }
+    }
+}
+
+fn mask_of(c: &Col) -> Result<Vec<bool>, String> {
+    let Data::Bool(v) = &c.data else { return Err("a condition did not give booleans".into()) };
+    Ok(match &c.nulls {
+        None => v.clone(),
+        Some(n) => v.iter().zip(n).map(|(x, null)| *x && !null).collect(),
+    })
+}
+
+fn filter_batch(b: &Batch, pred: &BE) -> Result<Batch, String> {
+    let m = eval(pred, b)?.into_col(b.rows);
+    Ok(b.filter(&mask_of(&m)?))
+}
+
+fn project(b: &Batch, exprs: &[BE]) -> Result<Batch, String> {
+    let mut cols = Vec::with_capacity(exprs.len());
+    for e in exprs {
+        let mut c = eval(e, b)?.into_col(b.rows);
+        // The declared output type (a column keeps its own).
+        if c.db != e.db && matches!(e.k, super::expr::K::Col(_)) {
+            c.db = e.db.clone();
+        }
+        cols.push(c);
+    }
+    Ok(Batch::new(cols, b.rows))
+}
+
+// ----------------------------------------------------------------- scan
+
+fn scan(table: &std::sync::Arc<TableMeta>, cols: &[usize], filter: Option<&BE>, ctx: &Ctx) -> Result<Vec<Batch>, String> {
+    let io_schema = table.table.io_schema.clone();
+    let seg_name = crate::core::torn_tail::sidecar_name(&*io_schema, crate::core::columnar::store::SEG_SUFFIX);
+    let seg = ctx.handle.block_on(io_schema.create_new(seg_name));
+    let wave = (threads() * 2).max(1);
+    let mut out = Vec::new();
+    for groups in table.groups.chunks(wave) {
+        // Each group's wanted chunks, read in one vectored read.
+        let mut reads: Vec<Vec<Option<Vec<u8>>>> = Vec::with_capacity(groups.len());
+        for g in groups {
+            let mut bufs: Vec<Option<Vec<u8>>> = Vec::with_capacity(cols.len());
+            let mut want: Vec<(u64, usize)> = Vec::new();
+            for &c in cols {
+                let wo = table.fields[c].write_order;
+                match g.fields.iter().position(|f| *f == wo) {
+                    Some(k) => {
+                        let m = &g.columns[k];
+                        want.push((g.seg_offset + m.offset as u64, bufs.len()));
+                        bufs.push(Some(vec![0u8; m.len as usize]));
+                    }
+                    None => bufs.push(None),
+                }
+            }
+            {
+                let mut slices: Vec<(u64, &mut [u8])> = Vec::with_capacity(want.len());
+                let mut w = want.iter();
+                for buf in bufs.iter_mut().flatten() {
+                    let (at, _) = w.next().expect("one read per wanted chunk");
+                    slices.push((*at, buf.as_mut_slice()));
+                }
+                if !slices.is_empty() && !seg.try_read_vectored_sync(&mut slices) {
+                    ctx.handle.block_on(seg.read_vectored(&mut slices)).map_err(|e| format!("reading row groups: {e}"))?;
+                }
+            }
+            reads.push(bufs);
+        }
+        let work: Vec<(usize, Vec<Option<Vec<u8>>>)> = reads.into_iter().enumerate().collect();
+        let batches = try_par(work, |(gi, bufs)| {
+            let g = &groups[gi];
+            let n = g.rows as usize;
+            let mut out_cols = Vec::with_capacity(cols.len());
+            for (j, buf) in bufs.into_iter().enumerate() {
+                let f = &table.fields[cols[j]];
+                let col = match buf {
+                    Some(bytes) => {
+                        let c = chunk::decode(&bytes).map_err(|e| format!("{}.{}: {e}", table.name, f.name))?;
+                        from_chunk(&c, f.class, f.ty, &f.db)?
+                    }
+                    None => Col::repeat(&Scalar::Null, f.ty, f.db.clone(), n),
+                };
+                out_cols.push(col);
+            }
+            let b = Batch::new(out_cols, n);
+            match filter {
+                Some(p) => filter_batch(&b, p),
+                None => Ok(b),
+            }
+        })?;
+        out.extend(batches.into_iter().filter(|b| b.rows > 0));
+    }
+    Ok(out)
+}
+
+// ----------------------------------------------------------------- keys
+
+/// Appends a row's key: every column's value, NULLs included as a marker
+/// (for DISTINCT and GROUP BY, where NULLs are equal). Returns whether any
+/// value was NULL.
+fn encode_row_key(cols: &[Col], i: usize, out: &mut Vec<u8>, _nulls_equal: bool) -> bool {
+    let mut any_null = false;
+    for c in cols {
+        if c.is_null(i) {
+            out.push(0);
+            any_null = true;
+            continue;
+        }
+        out.push(1);
+        match &c.data {
+            Data::Bool(v) => out.push(v[i] as u8),
+            Data::I64(v) => out.extend_from_slice(&v[i].to_le_bytes()),
+            Data::I128(v) => out.extend_from_slice(&v[i].to_le_bytes()),
+            Data::F64(v) => {
+                let x = if v[i] == 0.0 { 0.0 } else { v[i] };
+                out.extend_from_slice(&x.to_bits().to_le_bytes())
+            }
+            Data::Str(v) => {
+                let s = if padded(&c.db) { trim_pad(v.get(i)) } else { v.get(i) };
+                out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                out.extend_from_slice(s);
+            }
+        }
+    }
+    any_null
+}
+
+fn eval_cols(b: &Batch, exprs: &[BE]) -> Result<Vec<Col>, String> {
+    exprs.iter().map(|e| Ok(eval(e, b)?.into_col(b.rows))).collect()
+}
+
+/// One key per row: a single integer column as itself, else bytes.
+enum Keys {
+    Int(Vec<i64>, Option<Vec<bool>>),
+    Bytes(Vec<Vec<u8>>, Vec<bool>),
+}
+
+fn keys_of(cols: &[Col], rows: usize) -> Keys {
+    if cols.len() == 1 {
+        if let Data::I64(v) = &cols[0].data {
+            return Keys::Int(v.clone(), cols[0].nulls.clone());
+        }
+    }
+    let mut out = Vec::with_capacity(rows);
+    let mut nulls = Vec::with_capacity(rows);
+    for i in 0..rows {
+        let mut k = Vec::new();
+        nulls.push(encode_row_key(cols, i, &mut k, false));
+        out.push(k);
+    }
+    Keys::Bytes(out, nulls)
+}
+
+// ----------------------------------------------------------------- join
+
+#[allow(clippy::too_many_arguments)]
+fn join(
+    lb: Vec<Batch>,
+    rb: Vec<Batch>,
+    lshape: &[(Ty, crate::core::db_type::DbType)],
+    rshape: &[(Ty, crate::core::db_type::DbType)],
+    kind: JoinKind,
+    lkeys: &[BE],
+    rkeys: &[BE],
+    residual: Option<&BE>,
+) -> Result<Vec<Batch>, String> {
+    let right = Batch::concat(rb, rshape);
+    if kind == JoinKind::Cross {
+        let left = Batch::concat(lb, lshape);
+        let mut li = Vec::new();
+        let mut ri = Vec::new();
+        for i in 0..left.rows {
+            for j in 0..right.rows {
+                li.push(i as u32);
+                ri.push(j as u32);
+            }
+        }
+        let mut cols: Vec<Col> = left.cols.iter().map(|c| c.gather(&li)).collect();
+        cols.extend(right.cols.iter().map(|c| c.gather(&ri)));
+        return Ok(vec![Batch::new(cols, li.len())]);
+    }
+    // The hash table over the right (build) side: key -> first row, and a
+    // chain of further rows with the same key.
+    let rk = eval_cols(&right, rkeys)?;
+    let build = keys_of(&rk, right.rows);
+    let mut next = vec![u32::MAX; right.rows];
+    let mut int_map: Map<i64, u32> = new_map();
+    let mut byte_map: Map<Vec<u8>, u32> = new_map();
+    let mut build_has_null = false;
+    match &build {
+        Keys::Int(v, nulls) => {
+            int_map.reserve(right.rows);
+            for i in (0..right.rows).rev() {
+                if nulls.as_ref().is_some_and(|n| n[i]) {
+                    build_has_null = true;
+                    continue;
+                }
+                if let Some(head) = int_map.insert(v[i], i as u32) {
+                    next[i] = head;
+                }
+            }
+        }
+        Keys::Bytes(v, nulls) => {
+            for i in (0..right.rows).rev() {
+                if nulls[i] {
+                    build_has_null = true;
+                    continue;
+                }
+                if let Some(head) = byte_map.insert(v[i].clone(), i as u32) {
+                    next[i] = head;
+                }
+            }
+        }
+    }
+    if kind == JoinKind::AntiNullAware && build_has_null {
+        return Ok(Vec::new());
+    }
+    let right_empty = right.rows == 0;
+    let int_keys = matches!(build, Keys::Int(..));
+    try_par(lb, |left| {
+        let lk = eval_cols(&left, lkeys)?;
+        let probe = if int_keys && lk.len() == 1 && matches!(lk[0].data, Data::I64(_)) {
+            keys_of(&lk, left.rows)
+        } else {
+            let mut out = Vec::with_capacity(left.rows);
+            let mut nulls = Vec::with_capacity(left.rows);
+            for i in 0..left.rows {
+                let mut k = Vec::new();
+                nulls.push(encode_row_key(&lk, i, &mut k, false));
+                out.push(k);
+            }
+            Keys::Bytes(out, nulls)
+        };
+        let lookup = |i: usize| -> (bool, u32) {
+            match &probe {
+                Keys::Int(v, n) => {
+                    if n.as_ref().is_some_and(|n| n[i]) {
+                        (true, u32::MAX)
+                    } else {
+                        (false, int_map.get(&v[i]).copied().unwrap_or(u32::MAX))
+                    }
+                }
+                Keys::Bytes(v, n) => {
+                    if n[i] {
+                        (true, u32::MAX)
+                    } else if int_keys {
+                        (false, u32::MAX)
+                    } else {
+                        (false, byte_map.get(&v[i]).copied().unwrap_or(u32::MAX))
+                    }
+                }
+            }
+        };
+        // Candidate pairs.
+        let mut li: Vec<u32> = Vec::new();
+        let mut ri: Vec<u32> = Vec::new();
+        let mut null_key = vec![false; left.rows];
+        for i in 0..left.rows {
+            let (null, mut j) = lookup(i);
+            null_key[i] = null;
+            while j != u32::MAX {
+                li.push(i as u32);
+                ri.push(j);
+                j = next[j as usize];
+            }
+        }
+        // The residual over the pairs.
+        if let Some(res) = residual {
+            let mut cols: Vec<Col> = left.cols.iter().map(|c| c.gather(&li)).collect();
+            cols.extend(right.cols.iter().map(|c| c.gather(&ri)));
+            let pairs = Batch::new(cols, li.len());
+            let m = mask_of(&eval(res, &pairs)?.into_col(pairs.rows))?;
+            let (mut l2, mut r2) = (Vec::new(), Vec::new());
+            for k in 0..li.len() {
+                if m[k] {
+                    l2.push(li[k]);
+                    r2.push(ri[k]);
+                }
+            }
+            li = l2;
+            ri = r2;
+        }
+        Ok(match kind {
+            JoinKind::Inner => {
+                let mut cols: Vec<Col> = left.cols.iter().map(|c| c.gather(&li)).collect();
+                cols.extend(right.cols.iter().map(|c| c.gather(&ri)));
+                Batch::new(cols, li.len())
+            }
+            JoinKind::Left => {
+                let mut matched = vec![false; left.rows];
+                for &i in &li {
+                    matched[i as usize] = true;
+                }
+                let (mut l2, mut r2) = (Vec::with_capacity(li.len()), Vec::with_capacity(li.len()));
+                let mut k = 0;
+                for i in 0..left.rows {
+                    if matched[i] {
+                        while k < li.len() && li[k] as usize == i {
+                            l2.push(li[k]);
+                            r2.push(ri[k]);
+                            k += 1;
+                        }
+                    } else {
+                        l2.push(i as u32);
+                        r2.push(u32::MAX);
+                    }
+                }
+                let mut cols: Vec<Col> = left.cols.iter().map(|c| c.gather(&l2)).collect();
+                cols.extend(right.cols.iter().map(|c| c.gather_opt(&r2)));
+                Batch::new(cols, l2.len())
+            }
+            JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware => {
+                let mut matched = vec![false; left.rows];
+                for &i in &li {
+                    matched[i as usize] = true;
+                }
+                let keep: Vec<bool> = (0..left.rows)
+                    .map(|i| match kind {
+                        JoinKind::Semi => matched[i],
+                        JoinKind::Anti => !matched[i],
+                        _ => !matched[i] && (!null_key[i] || right_empty),
+                    })
+                    .collect();
+                left.filter(&keep)
+            }
+            JoinKind::Cross => unreachable!(),
+        })
+    })
+}
+
+// ------------------------------------------------------------ aggregate
+
+enum Acc {
+    Count(Vec<i64>),
+    SumI(Vec<i128>, Vec<bool>),
+    SumF(Vec<f64>, Vec<bool>),
+    AvgI(Vec<i128>, Vec<i64>),
+    AvgF(Vec<f64>, Vec<i64>),
+    Min(Vec<Scalar>),
+    Max(Vec<Scalar>),
+    /// DISTINCT: each group's distinct values.
+    Distinct(Vec<Map<Vec<u8>, Scalar>>),
+}
+
+impl Acc {
+    fn new(s: &AggSpec) -> Acc {
+        if s.distinct {
+            return Acc::Distinct(Vec::new());
+        }
+        let float = s.arg.as_ref().is_some_and(|a| a.ty == Ty::F64);
+        match s.f {
+            AggF::CountStar | AggF::Count => Acc::Count(Vec::new()),
+            AggF::Sum if float => Acc::SumF(Vec::new(), Vec::new()),
+            AggF::Sum => Acc::SumI(Vec::new(), Vec::new()),
+            AggF::Avg if float => Acc::AvgF(Vec::new(), Vec::new()),
+            AggF::Avg => Acc::AvgI(Vec::new(), Vec::new()),
+            AggF::Min => Acc::Min(Vec::new()),
+            AggF::Max => Acc::Max(Vec::new()),
+        }
+    }
+
+    fn grow(&mut self, n: usize) {
+        match self {
+            Acc::Count(v) => v.resize(n, 0),
+            Acc::SumI(v, s) => {
+                v.resize(n, 0);
+                s.resize(n, false)
+            }
+            Acc::SumF(v, s) => {
+                v.resize(n, 0.0);
+                s.resize(n, false)
+            }
+            Acc::AvgI(v, c) => {
+                v.resize(n, 0);
+                c.resize(n, 0)
+            }
+            Acc::AvgF(v, c) => {
+                v.resize(n, 0.0);
+                c.resize(n, 0)
+            }
+            Acc::Min(v) | Acc::Max(v) => v.resize(n, Scalar::Null),
+            Acc::Distinct(v) => v.resize_with(n, new_map),
+        }
+    }
+
+    /// Folds `arg` (None for COUNT(*)) of every row into its group.
+    fn update(&mut self, gid: &[u32], arg: Option<&Col>) {
+        match (self, arg) {
+            (Acc::Count(v), None) => gid.iter().for_each(|g| v[*g as usize] += 1),
+            (Acc::Count(v), Some(c)) => {
+                for (i, g) in gid.iter().enumerate() {
+                    if !c.is_null(i) {
+                        v[*g as usize] += 1;
+                    }
+                }
+            }
+            (Acc::SumI(v, seen), Some(c)) => match &c.data {
+                Data::I128(x) => {
+                    for (i, g) in gid.iter().enumerate() {
+                        if !c.is_null(i) {
+                            v[*g as usize] += x[i];
+                            seen[*g as usize] = true;
+                        }
+                    }
+                }
+                Data::I64(x) => {
+                    for (i, g) in gid.iter().enumerate() {
+                        if !c.is_null(i) {
+                            v[*g as usize] += x[i] as i128;
+                            seen[*g as usize] = true;
+                        }
+                    }
+                }
+                _ => {}
+            },
+            (Acc::SumF(v, seen), Some(c)) => {
+                if let Data::F64(x) = &c.data {
+                    for (i, g) in gid.iter().enumerate() {
+                        if !c.is_null(i) {
+                            v[*g as usize] += x[i];
+                            seen[*g as usize] = true;
+                        }
+                    }
+                }
+            }
+            (Acc::AvgI(v, n), Some(c)) => {
+                for (i, g) in gid.iter().enumerate() {
+                    if c.is_null(i) {
+                        continue;
+                    }
+                    let x = match &c.data {
+                        Data::I128(x) => x[i],
+                        Data::I64(x) => x[i] as i128 * DEC_ONE,
+                        _ => continue,
+                    };
+                    v[*g as usize] += x;
+                    n[*g as usize] += 1;
+                }
+            }
+            (Acc::AvgF(v, n), Some(c)) => {
+                if let Data::F64(x) = &c.data {
+                    for (i, g) in gid.iter().enumerate() {
+                        if !c.is_null(i) {
+                            v[*g as usize] += x[i];
+                            n[*g as usize] += 1;
+                        }
+                    }
+                }
+            }
+            (Acc::Min(v), Some(c)) | (Acc::Max(v), Some(c)) => {
+                let max = false;
+                let _ = max;
+                for (i, g) in gid.iter().enumerate() {
+                    if c.is_null(i) {
+                        continue;
+                    }
+                    let s = c.scalar(i);
+                    let slot = &mut v[*g as usize];
+                    if slot.is_null() {
+                        *slot = s;
+                    } else {
+                        let o = scalar_cmp(&s, slot, padded(&c.db));
+                        let better = o.is_some_and(|o| o == std::cmp::Ordering::Less);
+                        if better {
+                            *slot = s;
+                        }
+                    }
+                }
+            }
+            (Acc::Distinct(v), Some(c)) => {
+                for (i, g) in gid.iter().enumerate() {
+                    if c.is_null(i) {
+                        continue;
+                    }
+                    let mut k = Vec::new();
+                    encode_row_key(std::slice::from_ref(c), i, &mut k, true);
+                    v[*g as usize].entry(k).or_insert_with(|| c.scalar(i));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Merges `other`'s group `from` into this one's group `to`.
+    fn merge(&mut self, to: usize, other: &mut Acc, from: usize, is_max: bool, pad: bool) {
+        match (self, other) {
+            (Acc::Count(a), Acc::Count(b)) => a[to] += b[from],
+            (Acc::SumI(a, sa), Acc::SumI(b, sb)) => {
+                a[to] += b[from];
+                sa[to] |= sb[from];
+            }
+            (Acc::SumF(a, sa), Acc::SumF(b, sb)) => {
+                a[to] += b[from];
+                sa[to] |= sb[from];
+            }
+            (Acc::AvgI(a, na), Acc::AvgI(b, nb)) => {
+                a[to] += b[from];
+                na[to] += nb[from];
+            }
+            (Acc::AvgF(a, na), Acc::AvgF(b, nb)) => {
+                a[to] += b[from];
+                na[to] += nb[from];
+            }
+            (Acc::Min(a), Acc::Min(b)) | (Acc::Max(a), Acc::Max(b)) => {
+                let s = std::mem::replace(&mut b[from], Scalar::Null);
+                if s.is_null() {
+                    return;
+                }
+                if a[to].is_null() {
+                    a[to] = s;
+                    return;
+                }
+                let o = scalar_cmp(&s, &a[to], pad);
+                let better = o.is_some_and(|o| if is_max { o == std::cmp::Ordering::Greater } else { o == std::cmp::Ordering::Less });
+                if better {
+                    a[to] = s;
+                }
+            }
+            (Acc::Distinct(a), Acc::Distinct(b)) => {
+                let m = std::mem::replace(&mut b[from], new_map());
+                for (k, v) in m {
+                    a[to].entry(k).or_insert(v);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// A partial aggregation: groups (first key values) and accumulators.
+struct Partial {
+    map: Map<Vec<u8>, u32>,
+    keys: Vec<Vec<Scalar>>,
+    accs: Vec<Acc>,
+}
+
+fn aggregate(batches: Vec<Batch>, keys: &[BE], aggs: &[AggSpec]) -> Result<Batch, String> {
+    let global = keys.is_empty();
+    // MIN and MAX share one accumulator kind; which one is the spec's.
+    let partials: Vec<Partial> = try_par(batches, |b| {
+        let mut p = Partial { map: new_map(), keys: Vec::new(), accs: aggs.iter().map(Acc::new).collect() };
+        let kc = eval_cols(&b, keys)?;
+        let mut gid = Vec::with_capacity(b.rows);
+        let mut k = Vec::new();
+        for i in 0..b.rows {
+            k.clear();
+            encode_row_key(&kc, i, &mut k, true);
+            let n = p.map.len() as u32;
+            let g = *p.map.entry_ref(&k[..]).or_insert(n);
+            if g == n {
+                p.keys.push(kc.iter().map(|c| c.scalar(i)).collect());
+            }
+            gid.push(g);
+        }
+        let groups = p.keys.len();
+        for (acc, spec) in p.accs.iter_mut().zip(aggs) {
+            acc.grow(groups);
+            let arg = spec.arg.as_ref().map(|a| eval(a, &b).map(|v| v.into_col(b.rows))).transpose()?;
+            match (&spec.f, acc) {
+                (AggF::Max, Acc::Max(v)) => {
+                    if let Some(c) = &arg {
+                        for (i, g) in gid.iter().enumerate() {
+                            if c.is_null(i) {
+                                continue;
+                            }
+                            let s = c.scalar(i);
+                            let slot = &mut v[*g as usize];
+                            if slot.is_null()
+                                || scalar_cmp(&s, slot, padded(&c.db)).is_some_and(|o| o == std::cmp::Ordering::Greater)
+                            {
+                                *slot = s;
+                            }
+                        }
+                    }
+                }
+                (_, acc) => acc.update(&gid, arg.as_ref()),
+            }
+        }
+        Ok(p)
+    })?;
+    // Merge.
+    let mut total = Partial { map: new_map(), keys: Vec::new(), accs: aggs.iter().map(Acc::new).collect() };
+    for mut p in partials {
+        let mut order: Vec<(Vec<u8>, u32)> = p.map.drain().collect();
+        order.sort_by_key(|(_, g)| *g);
+        for (key, g) in order {
+            let n = total.map.len() as u32;
+            let to = *total.map.entry(key).or_insert(n);
+            if to == n {
+                total.keys.push(std::mem::take(&mut p.keys[g as usize]));
+                for a in total.accs.iter_mut() {
+                    a.grow(n as usize + 1);
+                }
+            }
+            for (j, (a, b)) in total.accs.iter_mut().zip(p.accs.iter_mut()).enumerate() {
+                let is_max = matches!(aggs[j].f, AggF::Max);
+                let pad = aggs[j].arg.as_ref().is_some_and(|x| padded(&x.db));
+                a.merge(to as usize, b, g as usize, is_max, pad);
+            }
+        }
+    }
+    if global && total.keys.is_empty() {
+        total.keys.push(Vec::new());
+        for a in total.accs.iter_mut() {
+            a.grow(1);
+        }
+    }
+    let groups = total.keys.len();
+    let mut cols = Vec::with_capacity(keys.len() + aggs.len());
+    for (j, k) in keys.iter().enumerate() {
+        let mut b = ColBuilder::new(k.ty, k.db.clone(), groups);
+        for g in &total.keys {
+            b.push(&g[j]);
+        }
+        cols.push(b.finish());
+    }
+    for (acc, spec) in total.accs.iter().zip(aggs) {
+        let mut b = ColBuilder::new(spec.ty, spec.db.clone(), groups);
+        for g in 0..groups {
+            let s = match acc {
+                Acc::Count(v) => Scalar::Int(v[g]),
+                Acc::SumI(v, seen) => {
+                    if !seen[g] {
+                        Scalar::Null
+                    } else if spec.ty == Ty::Int {
+                        Scalar::Int(i64::try_from(v[g]).map_err(|_| "bigint out of range")?)
+                    } else if spec.arg.as_ref().is_some_and(|a| a.ty == Ty::Int) {
+                        Scalar::Dec(v[g] * DEC_ONE)
+                    } else {
+                        Scalar::Dec(v[g])
+                    }
+                }
+                Acc::SumF(v, seen) => {
+                    if seen[g] {
+                        Scalar::F64(v[g])
+                    } else {
+                        Scalar::Null
+                    }
+                }
+                Acc::AvgI(v, n) => {
+                    if n[g] == 0 {
+                        Scalar::Null
+                    } else {
+                        Scalar::Dec(super::expr::div_round(v[g], n[g] as i128))
+                    }
+                }
+                Acc::AvgF(v, n) => {
+                    if n[g] == 0 {
+                        Scalar::Null
+                    } else {
+                        Scalar::F64(v[g] / n[g] as f64)
+                    }
+                }
+                Acc::Min(v) | Acc::Max(v) => v[g].clone(),
+                Acc::Distinct(v) => match spec.f {
+                    AggF::Count => Scalar::Int(v[g].len() as i64),
+                    AggF::Sum => {
+                        let mut t = 0i128;
+                        let mut any = false;
+                        for s in v[g].values() {
+                            any = true;
+                            t += match s {
+                                Scalar::Int(x) => *x as i128 * if spec.ty == Ty::Int { 1 } else { DEC_ONE },
+                                Scalar::Dec(x) => *x,
+                                _ => 0,
+                            };
+                        }
+                        match (any, spec.ty) {
+                            (false, _) => Scalar::Null,
+                            (true, Ty::Int) => Scalar::Int(t as i64),
+                            _ => Scalar::Dec(t),
+                        }
+                    }
+                    AggF::Min | AggF::Max => {
+                        let mut best: Option<Scalar> = None;
+                        for s in v[g].values() {
+                            let take = match &best {
+                                None => true,
+                                Some(b) => scalar_cmp(s, b, false).is_some_and(|o| {
+                                    if matches!(spec.f, AggF::Max) {
+                                        o == std::cmp::Ordering::Greater
+                                    } else {
+                                        o == std::cmp::Ordering::Less
+                                    }
+                                }),
+                            };
+                            if take {
+                                best = Some(s.clone());
+                            }
+                        }
+                        best.unwrap_or(Scalar::Null)
+                    }
+                    _ => Scalar::Null,
+                },
+            };
+            b.push(&s);
+        }
+        cols.push(b.finish());
+    }
+    Ok(Batch::new(cols, groups))
+}
+
+// ----------------------------------------------------------------- sort
+
+fn sort(b: &Batch, keys: &[SortKey]) -> Result<Batch, String> {
+    let kc: Vec<Col> = keys.iter().map(|k| eval(&k.e, b).map(|v| v.into_col(b.rows))).collect::<Result<_, _>>()?;
+    let mut idx: Vec<u32> = (0..b.rows as u32).collect();
+    idx.sort_by(|&x, &y| {
+        for (k, c) in keys.iter().zip(&kc) {
+            let (x, y) = (x as usize, y as usize);
+            let (nx, ny) = (c.is_null(x), c.is_null(y));
+            let o = match (nx, ny) {
+                (true, true) => std::cmp::Ordering::Equal,
+                (true, false) => {
+                    if k.nulls_first {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Greater
+                    }
+                }
+                (false, true) => {
+                    if k.nulls_first {
+                        std::cmp::Ordering::Greater
+                    } else {
+                        std::cmp::Ordering::Less
+                    }
+                }
+                (false, false) => {
+                    let o = match &c.data {
+                        Data::I64(v) => v[x].cmp(&v[y]),
+                        Data::I128(v) => v[x].cmp(&v[y]),
+                        Data::F64(v) => v[x].total_cmp(&v[y]),
+                        Data::Bool(v) => v[x].cmp(&v[y]),
+                        Data::Str(v) => {
+                            if padded(&c.db) {
+                                trim_pad(v.get(x)).cmp(trim_pad(v.get(y)))
+                            } else {
+                                v.get(x).cmp(v.get(y))
+                            }
+                        }
+                    };
+                    if k.desc { o.reverse() } else { o }
+                }
+            };
+            if o != std::cmp::Ordering::Equal {
+                return o;
+            }
+        }
+        std::cmp::Ordering::Equal
+    });
+    Ok(b.gather(&idx))
+}

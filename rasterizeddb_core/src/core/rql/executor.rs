@@ -27099,6 +27099,20 @@ async fn execute_with_need_inner(
     if let Some(why) = broken_relation_refusal(&query, &database) {
         return ddl_error(&why);
     }
+    // A query over columnar tables whose rows are all frozen: answered by
+    // the vectorised engine from row groups (`core::columnar::exec`). It
+    // declines anything it does not know, and the statement goes on below.
+    #[cfg(feature = "columnar")]
+    if let QueryPurpose::QueryRows(data) = &query
+        && crate::core::columnar::exec::enabled()
+        && database.schema_view(&data.table_name).is_some_and(|v| v.schema().special.is_columnar())
+        && let Some(answer) = Box::pin(crate::core::columnar::exec::try_run(&database, &data.query)).await
+    {
+        return match answer {
+            Ok(rows) => rows,
+            Err(e) => ddl_error(&e),
+        };
+    }
     // Below the write floor (`core::write_floor`) a client's statement that
     // adds rows or objects is refused before it writes. Only at the top: a
     // DELETE's `ON DELETE SET NULL` is an UPDATE run inside it, and a DELETE
