@@ -118,6 +118,42 @@ each_level! {
         }
     }
 
+    /// `x` with `with` where `hide` says, so that a loop over the values
+    /// needs no look at which of them are NULL.
+    pub fn fill_where(x: &[i64], hide: &[bool], with: i64, out: &mut [i64]) {
+        assert!(x.len() == hide.len() && x.len() == out.len(), "columns of one length");
+        for ((o, x), h) in out.iter_mut().zip(x).zip(hide) {
+            *o = if *h { with } else { *x };
+        }
+    }
+
+    /// [`fill_where`] of floating-point values.
+    pub fn fill_where_f64(x: &[f64], hide: &[bool], with: f64, out: &mut [f64]) {
+        assert!(x.len() == hide.len() && x.len() == out.len(), "columns of one length");
+        for ((o, x), h) in out.iter_mut().zip(x).zip(hide) {
+            *o = if *h { with } else { *x };
+        }
+    }
+
+    /// How many of `x` are true.
+    pub fn count_true(x: &[bool]) -> usize {
+        // (Bytes added in bytes, which 255 of them cannot overflow.)
+        x.chunks(255).map(|c| c.iter().fold(0u8, |n, b| n + *b as u8) as usize).sum()
+    }
+
+    /// Whether each bit of `words` is clear, from the first on.
+    pub fn clear_bits(words: &[u64], out: &mut [bool]) {
+        assert!(words.len() * 64 >= out.len(), "a bit a row");
+        for (o, w) in out.chunks_mut(64).zip(words) {
+            for (b, o) in o.chunks_mut(8).zip(w.to_le_bytes()) {
+                // Eight copies of the byte, each lane with a bit of its own.
+                for (i, b) in b.iter_mut().enumerate() {
+                    *b = o & 1 << i == 0;
+                }
+            }
+        }
+    }
+
     /// The sum, wrapping.
     pub fn sum(x: &[i64]) -> i64 {
         x.iter().fold(0i64, |t, v| t.wrapping_add(*v))
@@ -465,6 +501,31 @@ mod tests {
             }
         }
         assert_eq!(max_abs(Simd::detect(), &[i64::MIN, 5]), 1 << 63);
+    }
+
+    #[test]
+    fn hidden_values_are_filled_and_bits_spread() {
+        let mut rng = fastrand::Rng::with_seed(47);
+        for n in (0..70).chain([255, 256, 700, 2048]) {
+            let x = column(&mut rng, n);
+            let hide: Vec<bool> = (0..n).map(|_| rng.u8(..4) == 0).collect();
+            let mut words = vec![0u64; n.div_ceil(64)];
+            hide.iter().enumerate().for_each(|(i, h)| words[i / 64] |= (!*h as u64) << (i % 64));
+            for simd in Simd::runnable() {
+                let mut got = vec![1; n];
+                fill_where(simd, &x, &hide, -7, &mut got);
+                assert_eq!(got, x.iter().zip(&hide).map(|(x, h)| if *h { -7 } else { *x }).collect::<Vec<_>>());
+                let f: Vec<f64> = x.iter().map(|x| *x as f64).collect();
+                let mut floats = vec![1.0; n];
+                fill_where_f64(simd, &f, &hide, 0.5, &mut floats);
+                assert_eq!(floats, f.iter().zip(&hide).map(|(x, h)| if *h { 0.5 } else { *x }).collect::<Vec<_>>());
+                assert_eq!(count_true(simd, &hide), hide.iter().filter(|h| **h).count());
+                assert_eq!(count_true(simd, &vec![true; n]), n);
+                let mut spread = vec![false; n];
+                clear_bits(simd, &words, &mut spread);
+                assert_eq!(spread, hide, "{simd:?} {n}");
+            }
+        }
     }
 
     #[test]

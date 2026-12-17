@@ -900,10 +900,16 @@ impl Pick<'_> {
     fn nulls(&self, validity: Option<&crate::core::columnar::bits::Validity>) -> Option<Vec<bool>> {
         let v = validity?;
         let nulls: Vec<bool> = match self {
+            // (A batch starts at a multiple of 64 rows.)
+            Pick::Range(start, len) if start % 64 == 0 => {
+                let mut nulls = vec![false; *len];
+                vec64::clear_bits(kernels(), &v.words[start / 64..], &mut nulls);
+                nulls
+            }
             Pick::Range(start, len) => (*start..start + len).map(|i| !v.is_valid(i)).collect(),
             Pick::Rows(s) => s.iter().map(|i| !v.is_valid(*i as usize)).collect(),
         };
-        nulls.iter().any(|x| *x).then_some(nulls)
+        (vec64::count_true(kernels(), &nulls) > 0).then_some(nulls)
     }
 }
 
@@ -969,8 +975,7 @@ fn open_text<'b>(
         let f = &table.fields[cols[j]];
         let err = |e: String| format!("{}.{}: {e}", table.name, f.name);
         if f.ty == Ty::Str
-            && f.null_flag.is_none()
-            && let Some(bytes) = &opened.bufs[2 * j]
+            && let Some(bytes) = &opened.bufs[j]
         {
             let mut slot = opened.dicts[j].lock().unwrap_or_else(|e| e.into_inner());
             if let Some((values, r)) = chunk::DictReader::open(bytes, slot.is_none()).map_err(err)?
@@ -997,39 +1002,38 @@ fn open_group(
     g: &super::plan::TableGroup,
     ctx: &Ctx,
 ) -> Result<Opened, String> {
-    let mut bufs = Vec::with_capacity(cols.len() * 2);
+    let mut bufs = Vec::with_capacity(cols.len());
     for &c in cols {
-        for wo in [Some(table.fields[c].write_order), table.fields[c].null_flag] {
-            let Some(k) = wo.and_then(|wo| g.fields.iter().position(|f| *f == wo)) else {
-                bufs.push(None);
-                continue;
-            };
-            let m = &g.columns[k];
-            if let Some(made) = &g.made {
-                let at = m.offset as usize;
-                bufs.push(Some(Arc::new(Bytes::Read(made[at..at + m.len as usize].to_vec()))));
-                continue;
-            }
-            let at = g.seg_offset + m.offset as u64;
-            let bytes = match seg.io.try_borrow_range(at, m.len as usize) {
-                Some(b) => Bytes::Map(b),
-                None => {
-                    let mut v = vec![0u8; m.len as usize];
-                    let mut read = [(at, v.as_mut_slice())];
-                    if !seg.io.try_read_vectored_sync(&mut read) {
-                        ctx.handle
-                            .block_on(seg.io.read_vectored(&mut read))
-                            .map_err(|e| format!("reading row groups: {e}"))?;
-                    }
-                    Bytes::Read(v)
-                }
-            };
-            if seg.unchecked(at) {
-                chunk::verify(&bytes).map_err(|e| format!("{}.{}: {e}", table.name, table.fields[c].name))?;
-                seg.checked(at);
-            }
-            bufs.push(Some(Arc::new(bytes)));
+        let Some(k) = g.fields.iter().position(|f| *f == table.fields[c].write_order) else {
+            // A column added after the group was made.
+            bufs.push(None);
+            continue;
+        };
+        let m = &g.columns[k];
+        if let Some(made) = &g.made {
+            let at = m.offset as usize;
+            bufs.push(Some(Arc::new(Bytes::Read(made[at..at + m.len as usize].to_vec()))));
+            continue;
         }
+        let at = g.seg_offset + m.offset as u64;
+        let bytes = match seg.io.try_borrow_range(at, m.len as usize) {
+            Some(b) => Bytes::Map(b),
+            None => {
+                let mut v = vec![0u8; m.len as usize];
+                let mut read = [(at, v.as_mut_slice())];
+                if !seg.io.try_read_vectored_sync(&mut read) {
+                    ctx.handle
+                        .block_on(seg.io.read_vectored(&mut read))
+                        .map_err(|e| format!("reading row groups: {e}"))?;
+                }
+                Bytes::Read(v)
+            }
+        };
+        if seg.unchecked(at) {
+            chunk::verify(&bytes).map_err(|e| format!("{}.{}: {e}", table.name, table.fields[c].name))?;
+            seg.checked(at);
+        }
+        bufs.push(Some(Arc::new(bytes)));
     }
     fn slots<T>(n: usize) -> Vec<Mutex<Option<T>>> {
         (0..n).map(|_| Mutex::new(None)).collect()
@@ -1163,9 +1167,8 @@ fn picky(t: &KeyTest) -> bool {
     t.table.range().is_some_and(|(lo, hi)| (hi as i128 - lo as i128 + 1) >= t.table.len() as i128 * 8)
 }
 
-/// One part of a row group of a scan: its wanted chunks (value, then NULL
-/// flag) filtered, and the rows that pass handed to `sink` a batch at a
-/// time.
+/// One part of a row group of a scan: its wanted chunks filtered, and
+/// the rows that pass handed to `sink` a batch at a time.
 #[allow(clippy::too_many_arguments)]
 fn scan_group(
     table: &TableMeta,
@@ -1178,7 +1181,7 @@ fn scan_group(
     sink: &mut Sink<'_>,
 ) -> Result<(), String> {
     let bufs = &opened.bufs;
-    // Integer-like columns with no NULL flag, decoded to their stored
+    // Integer-like columns, decoded to their stored
     // integers (the filter's constants were brought to those).
     let mut raw: Vec<Option<Raw>> = vec![None; cols.len()];
     let mut raw_tried = vec![false; cols.len()];
@@ -1186,8 +1189,8 @@ fn scan_group(
         if !raw_tried[j] {
             raw_tried[j] = true;
             let f = &table.fields[cols[j]];
-            if f.null_flag.is_none() && matches!(f.ty, Ty::Int | Ty::Date | Ty::Ts | Ty::Dec(_)) && f.scale <= DEC_SCALE
-                && let Some(bytes) = &bufs[2 * j]
+            if matches!(f.ty, Ty::Int | Ty::Date | Ty::Ts | Ty::Dec(_)) && f.scale <= DEC_SCALE
+                && let Some(bytes) = &bufs[j]
             {
                 let all = once(&opened.ints[j], || {
                     let v = chunk::decode_ints(bytes).map_err(|e| format!("{}.{}: {e}", table.name, f.name))?;
@@ -1204,8 +1207,8 @@ fn scan_group(
     let mut readers: Vec<Option<chunk::IntReader<'_>>> = Vec::with_capacity(cols.len());
     for (j, &c) in cols.iter().enumerate() {
         let f = &table.fields[c];
-        let ok = f.null_flag.is_none() && matches!(f.ty, Ty::Int | Ty::Date | Ty::Ts | Ty::Dec(_)) && f.scale <= DEC_SCALE;
-        readers.push(match &bufs[2 * j] {
+        let ok = matches!(f.ty, Ty::Int | Ty::Date | Ty::Ts | Ty::Dec(_)) && f.scale <= DEC_SCALE;
+        readers.push(match &bufs[j] {
             Some(bytes) if ok => chunk::IntReader::open(bytes)
                 .map_err(|e| format!("{}.{}: {e}", table.name, f.name))?
                 .map(|r| r.window(from, n)),
@@ -1529,12 +1532,12 @@ fn scan_group(
 /// part of the group that asks.
 fn whole_part(table: &TableMeta, cols: &[usize], opened: &Opened, (from, n): (usize, usize), j: usize) -> Result<Col, String> {
     let f = &table.fields[cols[j]];
-    let (bytes, flags) = (&opened.bufs[2 * j], &opened.bufs[2 * j + 1]);
+    let bytes = &opened.bufs[j];
     let rows = match bytes {
         Some(b) => chunk::header(b).map(|h| h.rows),
         None => Ok(from + n),
     };
-    let all = once(&opened.whole[j], || whole_col(f, bytes, flags, rows?).map(Arc::new))
+    let all = once(&opened.whole[j], || whole_col(f, bytes, rows?).map(Arc::new))
         .map_err(|e| format!("{}.{}: {e}", table.name, f.name))?;
     // (A group without the column: as many NULLs as the first asked for.)
     if bytes.is_none() && all.len() < from + n {
@@ -1543,10 +1546,9 @@ fn whole_part(table: &TableMeta, cols: &[usize], opened: &Opened, (from, n): (us
     Ok(all.slice(from, n))
 }
 
-/// A chunk decoded whole, `flags` its column's NULLs where those are kept
-/// beside it; a group without the column has NULLs.
-fn whole_col(f: &super::plan::FieldMeta, bytes: &Option<Arc<Bytes>>, flags: &Option<Arc<Bytes>>, n: usize) -> Result<Col, String> {
-    let mut col = match bytes {
+/// A chunk decoded whole; a group without the column has NULLs.
+fn whole_col(f: &super::plan::FieldMeta, bytes: &Option<Arc<Bytes>>, n: usize) -> Result<Col, String> {
+    Ok(match bytes {
         // Text stays where it is.
         Some(bytes) if f.ty == Ty::Str && let Some((offsets, at, validity)) = chunk::text_layout(bytes)? => {
             let nulls = validity.map(|v| (0..v.rows).map(|i| !v.is_valid(i)).collect::<Vec<bool>>());
@@ -1555,17 +1557,7 @@ fn whole_col(f: &super::plan::FieldMeta, bytes: &Option<Arc<Bytes>>, flags: &Opt
         }
         Some(bytes) => from_chunk_owned(chunk::decode_checked(bytes)?, f.class, f.ty, &f.db, f.scale)?,
         None => Col::repeat(&Scalar::Null, f.ty, f.db.clone(), n),
-    };
-    if let Some(bytes) = flags
-        && let chunk::Data::Int(v) = &chunk::decode_checked(bytes)?.data
-    {
-        let mut nulls = col.nulls.take().unwrap_or_else(|| vec![false; n]);
-        for (i, x) in v.iter().enumerate().take(n) {
-            nulls[i] |= *x != 0;
-        }
-        col.nulls = nulls.iter().any(|x| *x).then_some(nulls);
-    }
-    Ok(col)
+    })
 }
 
 /// A column's stored integers as the engine's: a DECIMAL at its own scale.
@@ -1593,7 +1585,7 @@ fn raw_pred(e: &BE, table: &TableMeta, cols: &[usize]) -> Option<RawPred> {
     let K::Cmp(op, l, r) = &e.k else { return None };
     let (K::Col(i), K::Lit(s)) = (&l.k, &r.k) else { return None };
     let f = &table.fields[*cols.get(*i)?];
-    if f.null_flag.is_some() || l.ty != f.ty {
+    if l.ty != f.ty {
         return None;
     }
     let op = *op;
@@ -1624,7 +1616,7 @@ fn raw_pred(e: &BE, table: &TableMeta, cols: &[usize]) -> Option<RawPred> {
 /// where its statistics say: a DECIMAL's at the engine's scale.
 fn int_range(i: usize, g: &crate::core::columnar::group::GroupMeta, table: &TableMeta, cols: &[usize]) -> Option<(i128, i128)> {
     let f = &table.fields[*cols.get(i)?];
-    if f.null_flag.is_some() || !matches!(f.ty, Ty::Int | Ty::Dec(_) | Ty::Date | Ty::Ts) {
+    if !matches!(f.ty, Ty::Int | Ty::Dec(_) | Ty::Date | Ty::Ts) {
         return None;
     }
     let k = g.fields.iter().position(|w| *w == f.write_order)?;
@@ -2223,6 +2215,59 @@ impl Acc {
         }
     }
 
+    /// [`Acc::update`] of a column with `nulls`, where what is made of it
+    /// needs no look at each row: whether it was.
+    fn hiding(&mut self, gid: &[u32], data: &Data, nulls: &[bool], few: Option<&Few>) -> bool {
+        let one = few.is_some_and(|f| f.counts.len() == 1);
+        // Adds each group's values that are there to `to`.
+        let held = |to: &mut dyn FnMut(usize, i64)| {
+            if one {
+                to(0, (nulls.len() - vec64::count_true(kernels(), nulls)) as i64);
+            } else {
+                gid.iter().zip(nulls).for_each(|(g, n)| to(*g as usize, !*n as i64));
+            }
+        };
+        let filled = |x: &[i64], with: i64| {
+            // SAFETY: the kernel writes every value.
+            unsafe { vec64::written(x.len(), |out| vec64::fill_where(kernels(), x, nulls, with, out)) }
+        };
+        let avg = matches!(self, Acc::AvgI(..));
+        let narrow = match data {
+            Data::I64(x) => Some((&x[..], if avg { DEC_ONE } else { 1 })),
+            Data::D64(x, s) => Some((&x[..], dec_mul(*s))),
+            _ => None,
+        };
+        match (&mut *self, narrow, data) {
+            (Acc::Count(v), ..) => held(&mut |g, n| v[g] += n),
+            (Acc::SumI(v, _) | Acc::AvgI(v, _), Some((x, m)), _) => {
+                let x = filled(x, 0);
+                match few.and_then(|f| f.sums(&x)) {
+                    Some(sums) => v.iter_mut().zip(sums).for_each(|(v, s)| *v += s as i128 * m),
+                    None => gid.iter().zip(&x).for_each(|(g, x)| v[*g as usize] += *x as i128 * m),
+                }
+                match self {
+                    Acc::SumI(_, seen) => held(&mut |g, n| seen[g] |= n > 0),
+                    Acc::AvgI(_, c) => held(&mut |g, n| c[g] += n),
+                    _ => {}
+                }
+            }
+            (Acc::Ends { max, v, seen }, Some((x, m)), _) if one => {
+                if vec64::count_true(kernels(), nulls) == x.len() {
+                    return true;
+                }
+                let x = filled(x, if *max { i64::MIN } else { i64::MAX });
+                let (lo, hi) = vec64::min_max(kernels(), &x);
+                let x = if *max { hi } else { lo } as i128 * m;
+                if !seen[0] || (if *max { x > v[0] } else { x < v[0] }) {
+                    v[0] = x;
+                    seen[0] = true;
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
     /// Folds `arg` (None for COUNT(*)) of every row into its group; `few`
     /// is the same rows by group, given when the groups are few.
     fn update(&mut self, gid: &[u32], arg: Option<&Col>, few: Option<&Few>) {
@@ -2255,6 +2300,13 @@ impl Acc {
                 }
                 return;
             }
+        }
+        // NULLs counted apart: a sum adds nothing for one, and the least or
+        // greatest of one group passes it over.
+        if let Some(Col { data, nulls: Some(nulls), .. }) = arg
+            && self.hiding(gid, data, nulls, few)
+        {
+            return;
         }
         // A column with no NULL: the plain loops.
         if let Some(c) = arg

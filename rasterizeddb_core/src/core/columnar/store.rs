@@ -64,9 +64,11 @@ fn freeze_lock(key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
 }
 
 /// The columns a row group holds: every live schema field, in write order,
-/// with the class each is stored as.
+/// with the class each is stored as. Not the engine's own companions: a NULL
+/// flag is its column's validity in a group ([`Cells`]), and nothing asks a
+/// group for the others.
 pub fn group_fields(fields: &[SchemaField]) -> Vec<(SchemaField, Class)> {
-    let mut live: Vec<SchemaField> = fields.iter().filter(|f| !f.is_deleted).cloned().collect();
+    let mut live: Vec<SchemaField> = fields.iter().filter(|f| !f.is_deleted && !f.name.starts_with("__")).cloned().collect();
     live.sort_by_key(|f| f.write_order);
     live.into_iter()
         .map(|f| {
@@ -401,10 +403,12 @@ struct Cells {
     fields: Vec<SchemaField>,
     classes: Vec<Class>,
     fetch: crate::core::row::row::RowFetch,
-    by_id: HashMap<u32, usize>,
+    /// A cell's column, and whether it is that column's NULL flag.
+    by_id: HashMap<u32, (usize, bool)>,
     builders: Vec<ColumnBuilder>,
-    /// The columns the row in hand had.
-    had: Vec<bool>,
+    /// Where the row in hand has each column, and which it says are NULL.
+    at: Vec<Option<usize>>,
+    null: Vec<bool>,
     rows: usize,
     bytes: usize,
 }
@@ -412,12 +416,22 @@ struct Cells {
 impl Cells {
     fn new<S: StorageIO>(table: &Table<S>, fields: &[SchemaField]) -> Cells {
         let classes: Vec<Class> = fields.iter().map(class_for).collect();
+        let id = |f: &SchemaField| crate::core::row::row::schema_id_of(f.write_order);
+        let mut read = fields.to_vec();
+        let mut by_id: HashMap<u32, (usize, bool)> = fields.iter().enumerate().map(|(i, f)| (id(f), (i, false))).collect();
+        for (i, f) in fields.iter().enumerate() {
+            if let Some(flag) = crate::core::rql::nullable::flag_field(&f.name, &table.schema.fields) {
+                by_id.insert(id(flag), (i, true));
+                read.push(flag.clone());
+            }
+        }
         Cells {
             table: table.schema.name.clone(),
-            fetch: crate::core::rql::join::fetch_for(fields, &table.schema.fields),
-            by_id: fields.iter().enumerate().map(|(i, f)| (crate::core::row::row::schema_id_of(f.write_order), i)).collect(),
+            fetch: crate::core::rql::join::fetch_for(&read, &table.schema.fields),
+            by_id,
             builders: classes.iter().map(|c| ColumnBuilder::new(*c, 0)).collect(),
-            had: vec![false; fields.len()],
+            at: vec![None; fields.len()],
+            null: vec![false; fields.len()],
             fields: fields.to_vec(),
             classes,
             rows: 0,
@@ -426,24 +440,26 @@ impl Cells {
     }
 
     fn push(&mut self, row: &crate::core::row::row::Row) -> io::Result<()> {
-        self.had.fill(false);
-        for c in row.columns.iter() {
-            let Some(&i) = self.by_id.get(&c.schema_id) else { continue };
-            if std::mem::replace(&mut self.had[i], true) {
-                continue;
+        self.at.fill(None);
+        self.null.fill(false);
+        for (k, c) in row.columns.iter().enumerate() {
+            match self.by_id.get(&c.schema_id) {
+                Some((i, false)) => _ = self.at[*i].get_or_insert(k),
+                Some((i, true)) => self.null[*i] |= crate::core::rql::nullable::flag_is_set(c.data.into_slice()),
+                None => {}
             }
-            let bytes = c.data.into_slice();
-            let cell = if c.column_type == DbType::NULL { None } else { Some(bytes) };
-            self.bytes += bytes.len();
-            self.builders[i].push(cell).map_err(|e| {
+        }
+        for (i, b) in self.builders.iter_mut().enumerate() {
+            // (None: a column added after the row was written.)
+            let cell = self.at[i]
+                .filter(|_| !self.null[i])
+                .map(|k| &row.columns[k])
+                .filter(|c| c.column_type != DbType::NULL)
+                .map(|c| c.data.into_slice());
+            self.bytes += cell.map_or(0, |c| c.len());
+            b.push(cell).map_err(|e| {
                 io::Error::new(io::ErrorKind::InvalidData, format!("{}.{}: {e}", self.table, self.fields[i].name))
             })?;
-        }
-        for (had, b) in self.had.iter().zip(&mut self.builders) {
-            if !had {
-                // A column added after the row was written: NULL.
-                b.push(None).map_err(io::Error::other)?;
-            }
         }
         self.rows += 1;
         Ok(())

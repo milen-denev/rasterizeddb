@@ -239,15 +239,10 @@ async fn load_meta(
     visibility: &Visibility,
 ) -> Result<Option<TableMeta>, String> {
     let mut fields = Vec::new();
-    // The stored fields of the wanted ones: their values, and NULL flags.
+    // The stored fields of the wanted ones.
     let mut read: Vec<(SchemaField, Class)> = Vec::new();
     let all_fields = super::store::group_fields(&table.schema.fields);
     for (f, class) in &all_fields {
-        // Hidden columns (NULL flags, row versions) are the engine's own
-        // business, not the query's.
-        if f.name.starts_with("__") {
-            continue;
-        }
         let lower = f.name.to_ascii_lowercase();
         let db = f.db_type.clone();
         let scale = f.scale.unwrap_or(crate::core::value_codec::DECIMAL_SCALE);
@@ -263,11 +258,8 @@ async fn load_meta(
             }
             continue;
         };
-        let flag = crate::core::rql::nullable::flag_column_name(&f.name);
-        let flag = all_fields.iter().find(|(f, _)| f.name.eq_ignore_ascii_case(&flag));
         if wanted.is_none_or(|w| w.contains(&lower) || w.contains(&f.name)) {
             read.push((f.clone(), *class));
-            read.extend(flag.cloned());
         }
         fields.push(FieldMeta {
             name: lower,
@@ -275,7 +267,6 @@ async fn load_meta(
             db,
             class: *class,
             write_order: f.write_order,
-            null_flag: flag.map(|(f, _)| f.write_order),
             scale,
         });
     }
