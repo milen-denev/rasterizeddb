@@ -1915,19 +1915,55 @@ fn disjoint_int_groups(partials: &mut Vec<Partial>, keys: &[BE], aggs: &[AggSpec
         return Ok(None);
     }
     ranges.sort_unstable();
-    if ranges.windows(2).any(|w| w[0].1 >= w[1].0) {
+    // Neighbours may share their boundary key (one order's rows split
+    // between two row groups); beyond that, no overlap.
+    if ranges.windows(2).any(|w| w[0].1 > w[1].0) {
         return Ok(None);
+    }
+    // A shared key's group is merged into the first partial holding it and
+    // left out of the others.
+    let mut skip: Vec<Vec<bool>> = partials.iter().map(|p| vec![false; p.keys.len()]).collect();
+    let mut owner: Option<(i64, usize, u32)> = None;
+    for &(lo, hi, i) in &ranges {
+        if let Some((k, oi, og)) = owner
+            && k == lo
+        {
+            let g = *partials[i].imap.get(&lo).ok_or("a partial's range names a key it lacks")?;
+            let (to, from) = if oi < i {
+                let (a, b) = partials.split_at_mut(i);
+                (&mut a[oi], &b[0])
+            } else {
+                let (a, b) = partials.split_at_mut(oi);
+                (&mut b[0], &a[i])
+            };
+            for (j, (x, y)) in to.accs.iter_mut().zip(from.accs.iter()).enumerate() {
+                let is_max = matches!(aggs[j].f, AggF::Max);
+                let pad = aggs[j].arg.as_ref().is_some_and(|a| padded(&a.db));
+                x.merge(og as usize, y, g as usize, is_max, pad);
+            }
+            skip[i][g as usize] = true;
+            if hi == lo {
+                continue;
+            }
+        }
+        owner = Some((hi, i, *partials[i].imap.get(&hi).ok_or("a partial's range names a key it lacks")?));
     }
     let shape: Vec<(Ty, crate::core::db_type::DbType)> =
         keys.iter().map(|k| (k.ty, k.db.clone())).chain(aggs.iter().map(|a| (a.ty, a.db.clone()))).collect();
-    let parts: Vec<Partial> = std::mem::take(partials);
-    let done = try_par(parts, |mut p| {
+    let parts: Vec<(Partial, Vec<bool>)> = std::mem::take(partials).into_iter().zip(skip).collect();
+    let done = try_par(parts, |(mut p, skip)| {
         let mut ints = vec![None; p.keys.len()];
         for (k, g) in p.imap.drain() {
             ints[g as usize] = Some(k);
         }
         p.ints = Some(ints);
-        finish_groups(p, keys, aggs)
+        let b = finish_groups(p, keys, aggs)?;
+        Ok(if skip.iter().any(|x| *x) {
+            let keep: Vec<bool> = skip.iter().map(|x| !x).collect();
+            b.filter(&keep)
+        } else {
+            b
+        })
     })?;
     Ok(Some(Batch::concat(done, &shape)))
 }
