@@ -229,6 +229,10 @@ fn scan(table: &std::sync::Arc<TableMeta>, cols: &[usize], filter: Option<&BE>, 
     // Row groups whose statistics rule the filter out are never read.
     let live: Vec<&crate::core::columnar::group::GroupMeta> =
         table.groups.iter().filter(|g| filter.is_none_or(|f| !pruned(f, g, table, cols))).collect();
+    let mut conjuncts: Vec<BE> = Vec::new();
+    if let Some(f) = filter {
+        flatten_and(f, &mut conjuncts);
+    }
     // Each worker reads its group's wanted chunks (value, then NULL flag) in
     // one vectored read, decodes and filters them.
     let batches = try_par(live, |g| {
@@ -260,11 +264,60 @@ fn scan(table: &std::sync::Arc<TableMeta>, cols: &[usize], filter: Option<&BE>, 
             }
         }
         let n = g.rows as usize;
+        let mut bufs: Vec<Option<Vec<u8>>> = bufs;
+        // Integer-like columns with no NULL flag, decoded to their stored
+        // integers (the filter's constants were brought to those).
+        let mut raw: Vec<Option<(Vec<i64>, Option<crate::core::columnar::bits::Validity>)>> = vec![None; cols.len()];
+        let mut raw_tried = vec![false; cols.len()];
+        let mut decode_raw = |j: usize, bufs: &Vec<Option<Vec<u8>>>, raw: &mut Vec<Option<(Vec<i64>, Option<crate::core::columnar::bits::Validity>)>>| -> Result<bool, String> {
+            if !raw_tried[j] {
+                raw_tried[j] = true;
+                let f = &table.fields[cols[j]];
+                if f.null_flag.is_none() && matches!(f.ty, Ty::Int | Ty::Date | Ty::Ts | Ty::Dec) && f.scale <= DEC_SCALE
+                    && let Some(bytes) = &bufs[2 * j]
+                {
+                    raw[j] = chunk::decode_ints(bytes).map_err(|e| format!("{}.{}: {e}", table.name, f.name))?;
+                }
+            }
+            Ok(raw[j].is_some())
+        };
+        // The filter's stored-integer comparisons, as a mask.
+        let mut mask: Option<Vec<bool>> = None;
+        let mut rest: Vec<&BE> = Vec::new();
+        for c in &conjuncts {
+            match raw_pred(c, table, cols) {
+                Some(RawPred::Never) => {
+                    mask = Some(vec![false; n]);
+                }
+                Some(RawPred::Always) => {}
+                Some(RawPred::Cmp { col, op, k }) if decode_raw(col, &bufs, &mut raw)? => {
+                    let (v, validity) = raw[col].as_ref().unwrap();
+                    let m = mask.get_or_insert_with(|| vec![true; n]);
+                    apply_cmp(m, v, op, k);
+                    if let Some(val) = validity {
+                        for (i, x) in m.iter_mut().enumerate() {
+                            *x &= val.is_valid(i);
+                        }
+                    }
+                }
+                _ => rest.push(c),
+            }
+        }
+        let sel: Option<Vec<u32>> = mask.map(|m| m.iter().enumerate().filter(|(_, x)| **x).map(|(i, _)| i as u32).collect());
+        let rows = sel.as_ref().map_or(n, |s| s.len());
         let mut out_cols = Vec::with_capacity(cols.len());
-        let mut bufs = bufs.into_iter();
-        for &c in cols {
+        for (j, &c) in cols.iter().enumerate() {
             let f = &table.fields[c];
-            let (value, flag) = (bufs.next().flatten(), bufs.next().flatten());
+            if rows == 0 {
+                out_cols.push(Col::repeat(&Scalar::Null, f.ty, f.db.clone(), 0));
+                continue;
+            }
+            if decode_raw(j, &bufs, &mut raw)? {
+                let (v, validity) = raw[j].take().unwrap();
+                out_cols.push(raw_col(v, validity, sel.as_deref(), f));
+                continue;
+            }
+            let (value, flag) = (bufs[2 * j].take(), bufs[2 * j + 1].take());
             let mut col = match value {
                 Some(bytes) => {
                     let c = chunk::decode(&bytes).map_err(|e| format!("{}.{}: {e}", table.name, f.name))?;
@@ -283,15 +336,103 @@ fn scan(table: &std::sync::Arc<TableMeta>, cols: &[usize], filter: Option<&BE>, 
                     col.nulls = nulls.iter().any(|x| *x).then_some(nulls);
                 }
             }
-            out_cols.push(col);
+            out_cols.push(match &sel {
+                Some(s) => col.gather(s),
+                None => col,
+            });
         }
-        let b = Batch::new(out_cols, n);
-        match filter {
-            Some(p) => filter_batch(&b, p),
-            None => Ok(b),
+        let b = Batch::new(out_cols, rows);
+        if rows == 0 || rest.is_empty() {
+            return Ok(b);
         }
+        let pred = if rest.len() == 1 { rest[0].clone() } else { BE::new(super::expr::K::And(rest.into_iter().cloned().collect()), Ty::Bool) };
+        filter_batch(&b, &pred)
     })?;
     Ok(batches.into_iter().filter(|b| b.rows > 0).collect())
+}
+
+fn flatten_and(e: &BE, out: &mut Vec<BE>) {
+    match &e.k {
+        super::expr::K::And(parts) => parts.iter().for_each(|p| flatten_and(p, out)),
+        _ => out.push(e.clone()),
+    }
+}
+
+/// A conjunct the scan evaluates on a column's stored integers.
+enum RawPred {
+    /// `cols[col] op k`, `k` at the column's stored scale.
+    Cmp { col: usize, op: super::expr::Cmp, k: i64 },
+    Never,
+    Always,
+}
+
+fn raw_pred(e: &BE, table: &TableMeta, cols: &[usize]) -> Option<RawPred> {
+    use super::expr::{Cmp, K};
+    let K::Cmp(op, l, r) = &e.k else { return None };
+    let (K::Col(i), K::Lit(s)) = (&l.k, &r.k) else { return None };
+    let f = &table.fields[*cols.get(*i)?];
+    if f.null_flag.is_some() || l.ty != f.ty {
+        return None;
+    }
+    let op = *op;
+    let k: i128 = match (f.ty, s) {
+        (Ty::Int | Ty::Date | Ty::Ts, Scalar::Int(v)) => *v as i128,
+        (Ty::Dec, Scalar::Dec(v)) => {
+            if f.scale > DEC_SCALE {
+                return None;
+            }
+            let m = 10i128.pow(DEC_SCALE - f.scale);
+            let (q, rem) = (v.div_euclid(m), v.rem_euclid(m));
+            let exact = rem == 0;
+            // x * m OP v, for the stored integer x.
+            match op {
+                Cmp::Eq if !exact => return Some(RawPred::Never),
+                Cmp::Ne if !exact => return Some(RawPred::Always),
+                Cmp::Lt | Cmp::Ge if !exact => q + 1,
+                _ => q,
+            }
+        }
+        _ => return None,
+    };
+    let k = i64::try_from(k).ok()?;
+    Some(RawPred::Cmp { col: *i, op, k })
+}
+
+/// `m[i] &= v[i] op k`.
+fn apply_cmp(m: &mut [bool], v: &[i64], op: super::expr::Cmp, k: i64) {
+    use super::expr::Cmp;
+    let it = m.iter_mut().zip(v);
+    match op {
+        Cmp::Eq => it.for_each(|(m, x)| *m &= *x == k),
+        Cmp::Ne => it.for_each(|(m, x)| *m &= *x != k),
+        Cmp::Lt => it.for_each(|(m, x)| *m &= *x < k),
+        Cmp::Le => it.for_each(|(m, x)| *m &= *x <= k),
+        Cmp::Gt => it.for_each(|(m, x)| *m &= *x > k),
+        Cmp::Ge => it.for_each(|(m, x)| *m &= *x >= k),
+    }
+}
+
+/// An engine column from a column's stored integers, only the rows `sel`
+/// names when it is given; DECIMAL brought to the engine's scale.
+fn raw_col(v: Vec<i64>, validity: Option<crate::core::columnar::bits::Validity>, sel: Option<&[u32]>, f: &super::plan::FieldMeta) -> Col {
+    let nulls = validity.map(|val| match sel {
+        Some(s) => s.iter().map(|i| !val.is_valid(*i as usize)).collect::<Vec<bool>>(),
+        None => (0..v.len()).map(|i| !val.is_valid(i)).collect(),
+    });
+    let nulls = nulls.filter(|n| n.iter().any(|x| *x));
+    let data = if f.ty == Ty::Dec {
+        let m = 10i128.pow(DEC_SCALE - f.scale);
+        Data::I128(match sel {
+            Some(s) => s.iter().map(|i| v[*i as usize] as i128 * m).collect(),
+            None => v.into_iter().map(|x| x as i128 * m).collect(),
+        })
+    } else {
+        Data::I64(match sel {
+            Some(s) => s.iter().map(|i| v[*i as usize]).collect(),
+            None => v,
+        })
+    };
+    Col { ty: f.ty, db: f.db.clone(), data, nulls }
 }
 
 /// Whether a group's statistics prove no row of it passes `filter`: some
@@ -508,13 +649,13 @@ fn join(
     rkeys: &[BE],
     residual: Option<&BE>,
 ) -> Result<Vec<Batch>, String> {
-    // A semi or anti join with a small left side and nothing to check over
-    // the pairs: the table is built over the left keys, the right side only
-    // marks which of them it holds.
+    // A semi or anti join with a small left side: the table is built over
+    // the left keys, and the right side marks which of them it matches (the
+    // residual checked over each candidate pair).
     let left_rows: usize = lb.iter().map(|b| b.rows).sum();
     let right_rows: usize = rb.iter().map(|b| b.rows).sum();
-    if matches!(kind, JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware) && residual.is_none() && left_rows < right_rows {
-        return semi_by_left(lb, rb, lshape, kind, lkeys, rkeys).map(|b| vec![b]);
+    if matches!(kind, JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware) && left_rows < right_rows {
+        return semi_by_left(lb, rb, lshape, kind, lkeys, rkeys, residual).map(|b| vec![b]);
     }
     let right = Batch::concat(rb, rshape);
     if kind == JoinKind::Cross {
@@ -688,6 +829,7 @@ fn semi_by_left(
     kind: JoinKind,
     lkeys: &[BE],
     rkeys: &[BE],
+    residual: Option<&BE>,
 ) -> Result<Batch, String> {
     let left = Batch::concat(lb, lshape);
     let lk = eval_cols(&left, lkeys)?;
@@ -738,6 +880,7 @@ fn semi_by_left(
             Keys::Bytes(out, nulls)
         };
         let mut hit = Vec::new();
+        let mut hit_right: Vec<u32> = Vec::new();
         let mut any_null = false;
         for i in 0..right.rows {
             let head = match &probe {
@@ -759,8 +902,20 @@ fn semi_by_left(
             let mut j = head.unwrap_or(u32::MAX);
             while j != u32::MAX {
                 hit.push(j);
+                if residual.is_some() {
+                    hit_right.push(i as u32);
+                }
                 j = next[j as usize];
             }
+        }
+        if let Some(res) = residual
+            && !hit.is_empty()
+        {
+            let mut cols: Vec<Col> = left.cols.iter().map(|c| c.gather(&hit)).collect();
+            cols.extend(right.cols.iter().map(|c| c.gather(&hit_right)));
+            let pairs = Batch::new(cols, hit.len());
+            let m = mask_of(&eval(res, &pairs)?.into_col(pairs.rows))?;
+            hit = hit.iter().zip(&m).filter(|(_, k)| **k).map(|(j, _)| *j).collect();
         }
         Ok((hit, any_null))
     })?;

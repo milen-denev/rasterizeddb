@@ -760,3 +760,111 @@ mod tests {
         round_trip(f, &(0..200).map(|_| Some((0..16).map(|_| rng(&mut s) as u8).collect())).collect::<Vec<_>>());
     }
 }
+
+/// An integer chunk's values as `i64`, without the `i128` column [`decode`]
+/// builds: for the scan's filters and the engine's integer columns. `None`
+/// for a chunk of another class, or one whose values do not fit an `i64`.
+/// Checks the CRC and lengths as [`decode`] does.
+pub fn decode_ints(chunk: &[u8]) -> Result<Option<(Vec<i64>, Option<Validity>)>, String> {
+    let h = header(chunk)?;
+    let Class::Int { width, signed, .. } = h.class else { return Ok(None) };
+    let has_nulls = chunk[6] == 1;
+    let payload_len = u32::from_le_bytes(chunk[16..20].try_into().unwrap()) as usize;
+    let crc = u32::from_le_bytes(chunk[20..24].try_into().unwrap());
+    let body = &chunk[HEADER_LEN..];
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&chunk[..20]);
+    hasher.update(body);
+    if hasher.finalize() != crc {
+        return Err("column chunk checksum mismatch".into());
+    }
+    let rows = h.rows;
+    let vlen = if has_nulls { rows.div_ceil(64) * 8 } else { 0 };
+    if body.len() != vlen + payload_len {
+        return Err(format!("column chunk is {} bytes, header says {}", body.len(), vlen + payload_len));
+    }
+    let validity = if has_nulls { Some(Validity::from_bytes(&body[..vlen], rows)?) } else { None };
+    let mut r = Reader { buf: &body[vlen..], at: 0 };
+    let fits = |v: i128| i64::try_from(v).ok();
+    // Base plus packed offsets, when every value fits.
+    let offsets = |r: &mut Reader, n: usize| -> Result<Option<Vec<i64>>, String> {
+        let base = r.i128()?;
+        let w = r.u8()?;
+        let Some(b) = fits(base) else { return Ok(None) };
+        if w >= 64 || fits(base + ((1i128 << w) - 1)).is_none() {
+            return Ok(None);
+        }
+        let deltas = r.packed(n, w)?;
+        Ok(Some(deltas.into_iter().map(|d| b.wrapping_add(d as i64)).collect()))
+    };
+    let vals: Vec<i64> = match h.encoding {
+        Encoding::Const => match fits(r.i128()?) {
+            Some(v) => vec![v; rows],
+            None => return Ok(None),
+        },
+        Encoding::Plain => {
+            if width > 8 || (width == 8 && !signed) {
+                return Ok(None);
+            }
+            let w = width as usize;
+            let src = r.take(rows * w)?;
+            match (w, signed) {
+                (8, _) => src.chunks_exact(8).map(|b| i64::from_le_bytes(b.try_into().unwrap())).collect(),
+                (4, true) => src.chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap()) as i64).collect(),
+                (4, false) => src.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as i64).collect(),
+                _ => (0..rows).map(|i| types::to_int(&src[i * w..], width, signed, false) as i64).collect(),
+            }
+        }
+        Encoding::For => match offsets(&mut r, rows)? {
+            Some(v) => v,
+            None => return Ok(None),
+        },
+        Encoding::Delta => {
+            let (Some(first), Some(min)) = (fits(r.i128()?), fits(r.i128()?)) else { return Ok(None) };
+            let w = r.u8()?;
+            if w >= 64 {
+                return Ok(None);
+            }
+            let steps = if rows > 0 { r.packed(rows - 1, w)? } else { vec![] };
+            let mut out = Vec::with_capacity(rows);
+            if rows > 0 {
+                out.push(first);
+            }
+            let mut cur = first as i128;
+            for s in steps {
+                cur += min as i128 + s as i128;
+                let Some(v) = fits(cur) else { return Ok(None) };
+                out.push(v);
+            }
+            out
+        }
+        Encoding::Rle => {
+            let runs = r.u32()? as usize;
+            let Some(vals) = offsets(&mut r, runs)? else { return Ok(None) };
+            let w = r.u8()?;
+            let lens = r.packed(runs, w)?;
+            let mut out = Vec::with_capacity(rows);
+            for (v, l) in vals.into_iter().zip(lens) {
+                if out.len() as u64 + l > rows as u64 {
+                    return Err("runs pass the chunk's rows".into());
+                }
+                out.extend(std::iter::repeat_n(v, l as usize));
+            }
+            out
+        }
+        Encoding::Dict => {
+            let n = r.u32()? as usize;
+            if n > DICT_MAX + 1 {
+                return Err("dictionary too large".into());
+            }
+            let Some(dict) = offsets(&mut r, n)? else { return Ok(None) };
+            let w = r.u8()?;
+            let codes = r.packed(rows, w)?;
+            codes.into_iter().map(|c| dict.get(c as usize).copied().ok_or("dictionary code out of range")).collect::<Result<_, _>>()?
+        }
+    };
+    if vals.len() != rows {
+        return Err("column chunk decoded to the wrong row count".into());
+    }
+    Ok(Some((vals, validity)))
+}
