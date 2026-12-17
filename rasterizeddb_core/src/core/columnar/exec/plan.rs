@@ -160,7 +160,7 @@ pub enum Plan {
     Union { inputs: Vec<Plan>, all: bool },
     /// A WITH query's rows, computed once per statement however often it
     /// is read (`key` names it in the run's [`super::run::Ctx`]).
-    Shared { key: usize, plan: std::sync::Arc<Plan> },
+    Shared { key: std::sync::Arc<str>, plan: std::sync::Arc<Plan> },
 }
 
 impl Plan {
@@ -297,6 +297,54 @@ pub struct Planner<'a> {
     pub wanted: Option<HashSet<String>>,
 }
 
+/// `A ⋈ (B ⋈ S)` under a GROUP BY, as `(A ⋈ B) ⋈ S` where `S` only adds
+/// columns to the groups: it is joined by a key the groups have, no aggregate
+/// reads it and nothing filters it. The executor then groups before it joins
+/// `S` (`run::payload_later`, which looks whether `S` has one row a key), and
+/// what `S` adds is not carried through the joins (TPC-H Q10's customers).
+/// The columns stay where they are.
+fn payload_last(plan: Plan, keys: &[BE], aggs: &[AggSpec]) -> Plan {
+    fn whole(p: &Plan) -> bool {
+        match p {
+            Plan::Scan { filter, .. } => filter.is_none(),
+            Plan::Project { input, .. } => whole(input),
+            Plan::Join { left, right, kind: JoinKind::Inner, residual: None, .. } => whole(left) && whole(right),
+            _ => false,
+        }
+    }
+    let col = |e: &BE| if let K::Col(i) = e.k { Some(i) } else { None };
+    let fits = match &plan {
+        Plan::Join { left: a, right, kind: JoinKind::Inner, rkeys: rk1, residual: None, .. } => match &**right {
+            Plan::Join { left: b, right: s, kind: JoinKind::Inner, lkeys: lk2, rkeys: rk2, residual: None } => {
+                let a = a.shape().len();
+                let ab = a + b.shape().len();
+                let mut read = Vec::new();
+                aggs.iter().filter_map(|g| g.arg.as_ref()).for_each(|e| e.columns(&mut read));
+                let mut joins = Vec::new();
+                rk1.iter().for_each(|k| k.columns(&mut joins));
+                let key = |at: Option<usize>| at.is_some_and(|at| keys.iter().any(|k| col(k) == Some(at)));
+                whole(s)
+                    && joins.iter().all(|i| a + *i < ab)
+                    && read.iter().all(|i| *i < ab)
+                    && keys.iter().all(|k| col(k).is_some_and(|i| i >= ab || lk2.iter().any(|l| col(l).map(|l| a + l) == Some(i))))
+                    && !lk2.is_empty()
+                    && lk2.iter().zip(rk2).all(|(l, r)| key(col(l).map(|l| a + l)) || key(col(r).map(|r| ab + r)))
+            }
+            _ => false,
+        },
+        _ => false,
+    };
+    if !fits {
+        return plan;
+    }
+    let Plan::Join { left: a, right, kind, lkeys: lk1, rkeys: rk1, .. } = plan else { unreachable!("looked at above") };
+    let Plan::Join { left: b, right: s, lkeys: lk2, rkeys: rk2, .. } = *right else { unreachable!("looked at above") };
+    let first = a.shape().len();
+    let lkeys = lk2.iter().map(|k| k.remap(&|i| i + first)).collect();
+    let left = Plan::Join { left: a, right: b, kind, lkeys: lk1, rkeys: rk1, residual: None };
+    Plan::Join { left: Box::new(left), right: s, kind, lkeys, rkeys: rk2, residual: None }
+}
+
 /// A relation of a FROM clause while joins are planned.
 struct Rel {
     plan: Plan,
@@ -335,7 +383,10 @@ pub fn optimize(plan: Plan) -> Plan {
         }
         Plan::Filter { input, pred } => Plan::Filter { input: rec(input), pred },
         Plan::Project { input, exprs } => Plan::Project { input: rec(input), exprs },
-        Plan::Agg { input, keys, aggs } => Plan::Agg { input: rec(input), keys, aggs },
+        Plan::Agg { input, keys, aggs } => {
+            let input = payload_last(*rec(input), &keys, &aggs);
+            Plan::Agg { input: Box::new(input), keys, aggs }
+        }
         Plan::Sort { input, keys } => Plan::Sort { input: rec(input), keys },
         Plan::Limit { input, limit, offset } => Plan::Limit { input: rec(input), limit, offset },
         Plan::Distinct { input } => Plan::Distinct { input: rec(input) },
@@ -571,10 +622,10 @@ impl<'a> Planner<'a> {
                         cte.columns.iter().map(Ident::folded).collect()
                     };
                     let qual = alias.as_ref().map(Ident::folded).unwrap_or(key);
-                    // One result per WITH query: its address in the statement
-                    // names it for every reference (the scalar subqueries run
-                    // before the statement read the same one).
-                    let shared = Plan::Shared { key: &cte.query as *const _ as usize, plan: std::sync::Arc::new(super::prune::prune_all(optimize(p.plan))) };
+                    // One result per WITH query: what it says, and the ones it
+                    // may read, name it for every reference (the scalar
+                    // subqueries run before the statement read the same one).
+                    let shared = Plan::Shared { key: format!("{:?} {earlier:?}", cte.query).into(), plan: std::sync::Arc::new(super::prune::prune_all(optimize(p.plan))) };
                     return Ok(derived_rel(shared, &names, &qual));
                 }
                 let meta = self.catalog.get(&key).ok_or_else(|| format!("table {key} is not columnar"))?;

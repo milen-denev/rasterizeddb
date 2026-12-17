@@ -222,6 +222,12 @@ impl Groups {
         self.hashes.len()
     }
 
+    /// Each row's hash by the key columns `cols`: what [`Self::of_hashed`]
+    /// takes.
+    pub fn hash<C: AsRef<Col>>(&mut self, cols: &[C], rows: usize) -> Vec<u64> {
+        hash_rows(cols, rows, Some(&mut self.dicts))
+    }
+
     /// Each row's group by the key columns `cols`.
     pub fn of<C: AsRef<Col>>(&mut self, cols: &[C], rows: usize) -> Vec<u32> {
         let h = hash_rows(cols, rows, Some(&mut self.dicts));

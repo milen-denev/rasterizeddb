@@ -65,7 +65,7 @@ fn try_par<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> Result<R, String> +
 pub struct Ctx {
     pub handle: tokio::runtime::Handle,
     /// [`Plan::Shared`] results already computed in this statement.
-    pub shared: Mutex<Map<usize, Vec<Batch>>>,
+    pub shared: Mutex<Map<Arc<str>, Vec<Batch>>>,
 }
 
 impl Ctx {
@@ -128,7 +128,7 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
                 return Ok(b.clone());
             }
             let out = run(plan, ctx)?;
-            ctx.shared.lock().unwrap().insert(*key, out.clone());
+            ctx.shared.lock().unwrap().insert(key.clone(), out.clone());
             Ok(out)
         }
         // A scan, and a join probed by one, piece by piece: what the join
@@ -816,7 +816,7 @@ fn key_tests(table: &RowTable, made: &Batch, made_keys: &[BE], keys: &[BE]) -> V
         return int(k).map(|col| KeyTest { col, table: ints.clone() }).into_iter().collect();
     }
     // Of several keys, a table each: worth it while they are few.
-    if made.rows > 1 << 18 {
+    if made.rows > 1 << 24 {
         return Vec::new();
     }
     made_keys
@@ -2723,6 +2723,10 @@ fn aggregate_pieces(
     // key order), nor where floats are added, whose sum is that of one order
     // of the pieces.
     let floats = aggs_in.iter().any(|a| a.arg.as_ref().is_some_and(|x| x.ty == Ty::F64));
+    // Groups of which there are many, met in no order, are kept once for all
+    // workers instead.
+    let shares = Shares::new(aggs_in, int_key);
+    let wide_ok = !global && !floats;
     let idle: Mutex<(Vec<(Partial, Coded)>, bool)> = Mutex::new((Vec::new(), !int_key && !floats));
     let own: Vec<Option<Partial>> = try_par((0..pieces).collect(), |i| {
         let aggs = aggs_in;
@@ -2731,6 +2735,7 @@ fn aggregate_pieces(
             if idle.1 { idle.0.pop() } else { None }
         };
         let (mut p, mut coded) = on.unwrap_or_else(|| (Partial::new(aggs), Coded::default()));
+        let mut held = shares.spare.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default();
         // A morsel at a time: what each one computes stays in cache.
         make(i, &mut |piece| {
           for mut b in morsels(piece) {
@@ -2744,6 +2749,10 @@ fn aggregate_pieces(
                 vec![0; b.rows]
             } else if int_key {
                 let Data::I64(v) = &kc[0].data else { return Err("an integer key held as another type".into()) };
+                if wide_ok && scattered(v) {
+                    shares.take(&mut held, kc, None, &b)?;
+                    continue;
+                }
                 p.int_gids(&kc[0], v)
             } else if let Some(nums) = numbered(&kc, &coded.0) {
                 if coded.0.len() != nums.len() || !coded.0.iter().zip(&nums).all(|(a, (b, _))| a.same(b)) {
@@ -2785,7 +2794,13 @@ fn aggregate_pieces(
                 p.groups = p.keys.len();
                 gid
             } else {
-                let gid = p.keys.of(&kc, b.rows);
+                let hashes = p.keys.hash(&kc, b.rows);
+                if wide_ok && shares.many(&p) {
+                    shares.take(&mut held, kc, Some(hashes), &b)?;
+                    continue;
+                }
+                let gid = p.keys.of_hashed(&kc, None, &hashes);
+                p.seen += b.rows;
                 p.groups = p.keys.len();
                 gid
             };
@@ -2799,6 +2814,9 @@ fn aggregate_pieces(
           }
           Ok(())
         })?;
+        if held.rows > 0 {
+            shares.spare.lock().unwrap_or_else(|e| e.into_inner()).push(held);
+        }
         if floats {
             return Ok(Some(p));
         }
@@ -2832,6 +2850,9 @@ fn aggregate_pieces(
             }
         }
         return Ok(vec![finish_groups(total, keys, aggs)?]);
+    }
+    if let Some(out) = shares.finish(&partials, keys, aggs)? {
+        return Ok(out);
     }
     // Integer keys whose partials hold disjoint ranges (rows stored in key
     // order): each partial's groups are final as they are.
@@ -2889,6 +2910,252 @@ fn merge_part<'a>(
         }
     }
     finish_groups(total, keys, aggs)
+}
+
+/// Whether the integer keys `v` lie far apart and in no order: a worker that
+/// grouped them by itself would meet most of the table's groups.
+fn scattered(v: &[i64]) -> bool {
+    if v.len() < 2 {
+        return false;
+    }
+    let (lo, hi) = vec64::min_max(kernels(), v);
+    hi as i128 - lo as i128 > 1 << 17 && v.windows(2).map(|w| (w[0] > w[1]) as usize).sum::<usize>() * 8 > v.len()
+}
+
+/// Rows a worker has yet to fold into the groups all workers share: the key
+/// columns, the keys' hashes (not for an integer key), the arguments.
+#[derive(Default)]
+struct Held {
+    batches: Vec<Batch>,
+    rows: usize,
+}
+
+/// Groups kept once for all workers, in parts by their key. A worker gathers
+/// rows, splits them by part, and folds each part's under that part's lock:
+/// what one part holds fits a core's own cache, however many groups there
+/// are, and no group is made twice.
+struct Shares<'a> {
+    aggs: &'a [AggSpec],
+    /// The distinct arguments, and which of them each aggregate takes.
+    args: Vec<&'a BE>,
+    arg_of: Vec<Option<usize>>,
+    int_key: bool,
+    parts: std::sync::OnceLock<Parts>,
+    /// What workers hold between two pieces.
+    spare: Mutex<Vec<Held>>,
+}
+
+struct Parts {
+    /// An integer key's part: its distance from `lo`, shifted.
+    lo: i64,
+    shift: u32,
+    all: Vec<Mutex<Partial>>,
+}
+
+impl Parts {
+    /// The part of integer key `k`; those outside the range the parts were
+    /// made for go to the first and the last.
+    #[inline(always)]
+    fn of_int(&self, k: i64) -> u32 {
+        ((k.saturating_sub(self.lo).max(0) as u64) >> self.shift).min(self.all.len() as u64 - 1) as u32
+    }
+
+    /// The part of a key whose hash is `h`.
+    #[inline(always)]
+    fn of_hash(&self, h: u64) -> u32 {
+        ((h >> 32) * self.all.len() as u64 >> 32) as u32
+    }
+}
+
+/// The places of `parts` by part (`n` of them), and where each part's end.
+fn by_part(parts: &[u32], n: usize) -> (Vec<u32>, Vec<usize>) {
+    let mut ends = vec![0usize; n + 1];
+    parts.iter().for_each(|p| ends[*p as usize + 1] += 1);
+    (0..n).for_each(|i| ends[i + 1] += ends[i]);
+    let mut at = ends.clone();
+    let mut order = vec![0u32; parts.len()];
+    for (i, p) in parts.iter().enumerate() {
+        order[at[*p as usize]] = i as u32;
+        at[*p as usize] += 1;
+    }
+    (order, ends)
+}
+
+impl<'a> Shares<'a> {
+    /// Parts the groups are kept in, and the rows a worker gathers first.
+    const PARTS: usize = 128;
+    const ROWS: usize = 1 << 16;
+
+    fn new(aggs: &'a [AggSpec], int_key: bool) -> Shares<'a> {
+        let mut args: Vec<&BE> = Vec::new();
+        let mut texts: Vec<String> = Vec::new();
+        let arg_of = aggs
+            .iter()
+            .map(|a| {
+                let arg = a.arg.as_ref()?;
+                let text = format!("{arg:?}");
+                Some(texts.iter().position(|t| *t == text).unwrap_or_else(|| {
+                    args.push(arg);
+                    texts.push(text);
+                    args.len() - 1
+                }))
+            })
+            .collect();
+        Shares { aggs, args, arg_of, int_key, parts: std::sync::OnceLock::new(), spare: Mutex::new(Vec::new()) }
+    }
+
+    /// Whether rows of hashed keys are to come here: a worker has met many
+    /// groups, and hardly any of them twice.
+    fn many(&self, p: &Partial) -> bool {
+        self.parts.get().is_some() || (p.groups > 1 << 14 && p.groups * 2 > p.seen)
+    }
+
+    /// Holds the rows of `b`, whose keys are `keys`, and folds what is held
+    /// when that is enough.
+    fn take(&self, held: &mut Held, keys: Vec<std::borrow::Cow<Col>>, hashes: Option<Vec<u64>>, b: &Batch) -> Result<(), String> {
+        let mut keys: Vec<Col> = keys.into_iter().map(std::borrow::Cow::into_owned).collect();
+        if let Some(h) = hashes {
+            let h = h.into_iter().map(|h| h as i64).collect();
+            keys.push(Col { ty: Ty::Int, db: Ty::Int.db(), data: Data::I64(h), nulls: None });
+        }
+        for a in &self.args {
+            keys.push(eval_col(a, b)?.into_owned());
+        }
+        held.rows += b.rows;
+        held.batches.push(Batch::new(keys, b.rows));
+        if held.rows + MORSEL > Self::ROWS {
+            self.fold(std::mem::take(held), Self::PARTS)?;
+        }
+        Ok(())
+    }
+
+    /// The parts, made for the keys `cols` when there are none yet.
+    fn parts(&self, cols: &[Col], parts: usize) -> &Parts {
+        self.parts.get_or_init(|| {
+            let (lo, hi) = match cols.first().map(|c| &c.data) {
+                Some(Data::I64(v)) if self.int_key && !v.is_empty() => vec64::min_max(kernels(), v),
+                _ => (0, 0),
+            };
+            let span = hi.saturating_sub(lo) as u64;
+            let shift = (0..64).find(|s| span >> s < parts as u64).unwrap_or(63);
+            Parts { lo, shift, all: (0..parts).map(|_| Mutex::new(Partial::new(self.aggs))).collect() }
+        })
+    }
+
+    fn fold(&self, held: Held, parts: usize) -> Result<(), String> {
+        static TURN: AtomicUsize = AtomicUsize::new(0);
+        if held.rows == 0 {
+            return Ok(());
+        }
+        let b = Batch::concat(held.batches, &[]);
+        let parts = self.parts(&b.cols, parts);
+        let keys = b.cols.len() - self.args.len() - !self.int_key as usize;
+        let at: Vec<u32> = match (&b.cols[if self.int_key { 0 } else { keys }].data, self.int_key) {
+            // The NULL key's group is the first part's.
+            (Data::I64(v), true) => match &b.cols[0].nulls {
+                Some(n) => v.iter().zip(n).map(|(k, n)| if *n { 0 } else { parts.of_int(*k) }).collect(),
+                None => v.iter().map(|k| parts.of_int(*k)).collect(),
+            },
+            (Data::I64(h), false) => h.iter().map(|h| parts.of_hash(*h as u64)).collect(),
+            _ => return Err("group keys held as another type".into()),
+        };
+        let n = parts.all.len();
+        let (order, ends) = by_part(&at, n);
+        let fold = |part: usize, p: &mut Partial| -> Result<(), String> {
+            let rows = &order[ends[part]..ends[part + 1]];
+            let gid = if self.int_key {
+                let k = b.cols[0].gather(rows);
+                let Data::I64(v) = &k.data else { return Err("an integer key held as another type".into()) };
+                p.int_gids(&k, v)
+            } else {
+                let Data::I64(h) = &b.cols[keys].data else { return Err("hashes held as another type".into()) };
+                let h: Vec<u64> = rows.iter().map(|i| h[*i as usize] as u64).collect();
+                let gid = p.keys.of_hashed(&b.cols[..keys], Some(rows), &h);
+                p.groups = p.keys.len();
+                gid
+            };
+            let args: Vec<Col> = b.cols[b.cols.len() - self.args.len()..].iter().map(|c| c.gather(rows)).collect();
+            let few = Few::new(&gid, p.groups);
+            for (acc, arg) in p.accs.iter_mut().zip(&self.arg_of) {
+                acc.grow(p.groups);
+                acc.update(&gid, arg.map(|a| &args[a]), few.as_ref());
+            }
+            Ok(())
+        };
+        // Each worker starts at another part, and comes back to those that
+        // were another's at the time.
+        let first = TURN.fetch_add(1, Ordering::Relaxed).wrapping_mul(37);
+        let mut busy = Vec::new();
+        for part in (0..n).map(|i| (first.wrapping_add(i)) % n).filter(|p| ends[*p] < ends[*p + 1]) {
+            match parts.all[part].try_lock() {
+                Ok(mut p) => fold(part, &mut p)?,
+                Err(_) => busy.push(part),
+            }
+        }
+        for part in busy {
+            let mut p = parts.all[part].lock().map_err(|_| "a worker failed while it grouped")?;
+            fold(part, &mut p)?;
+        }
+        Ok(())
+    }
+
+    /// Every group, those of `partials` merged in; `None` when no rows came
+    /// here.
+    fn finish(self, partials: &[Partial], keys: &[BE], aggs: &[AggSpec]) -> Result<Option<Vec<Batch>>, String> {
+        let spare = std::mem::take(&mut *self.spare.lock().unwrap_or_else(|e| e.into_inner()));
+        let left: usize = spare.iter().map(|h| h.rows).sum();
+        if left > 0 {
+            let parts = (left / 512).clamp(1, Self::PARTS);
+            try_par(spare, |h| self.fold(h, parts))?;
+        }
+        let Some(parts) = self.parts.into_inner() else { return Ok(None) };
+        // The groups workers have of their own, by part.
+        let routed: Vec<(Vec<u32>, Vec<usize>)> = try_par(partials.iter().collect(), |p: &Partial| {
+            let at: Vec<u32> = if self.int_key {
+                let mut at: Vec<u32> = p.ikeys.iter().map(|k| parts.of_int(*k)).collect();
+                if let Some(n) = p.inull {
+                    at[n as usize] = 0;
+                }
+                at
+            } else {
+                p.keys.hashes.iter().map(|h| parts.of_hash(*h)).collect()
+            };
+            Ok(by_part(&at, parts.all.len()))
+        })?;
+        let all: Vec<(usize, Mutex<Partial>)> = parts.all.into_iter().enumerate().collect();
+        let out = try_par(all, |(part, total)| {
+            let mut total = total.into_inner().map_err(|_| "a worker failed while it grouped")?;
+            for (p, (order, ends)) in partials.iter().zip(&routed) {
+                let from = &order[ends[part]..ends[part + 1]];
+                if from.is_empty() {
+                    continue;
+                }
+                let to = if self.int_key {
+                    let v: Vec<i64> = from.iter().map(|g| p.ikeys[*g as usize]).collect();
+                    let nulls = p.inull.map(|n| from.iter().map(|g| *g == n).collect());
+                    let k = Col { ty: keys[0].ty, db: keys[0].db.clone(), data: Data::I64(v), nulls };
+                    let Data::I64(v) = &k.data else { unreachable!("made above") };
+                    total.int_gids(&k, v)
+                } else {
+                    let h: Vec<u64> = from.iter().map(|g| p.keys.hashes[*g as usize]).collect();
+                    let to = total.keys.of_hashed(&p.keys.cols, Some(from), &h);
+                    total.groups = total.keys.len();
+                    to
+                };
+                for (j, (a, b)) in total.accs.iter_mut().zip(&p.accs).enumerate() {
+                    a.grow(total.groups);
+                    a.merge_all(&to, b, from, aggs[j].arg.as_ref().is_some_and(|x| padded(&x.db)));
+                }
+            }
+            if self.int_key {
+                let mut ints = vec![None; total.groups];
+                total.int_keys().for_each(|(g, k)| ints[g as usize] = Some(k));
+                total.ints = Some(ints);
+            }
+            finish_groups(total, keys, aggs)
+        })?;
+        Ok(Some(out))
+    }
 }
 
 /// The arithmetic subexpressions found more than once among `aggs`'
