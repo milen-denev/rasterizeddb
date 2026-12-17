@@ -788,109 +788,16 @@ impl<'a> Planner<'a> {
             }
         }
         close_equalities(&rels, &mut edges);
-        // Greedy join order, from the start whose greedy order has the
-        // smallest intermediate results in all (from the smallest relation
-        // alone it can walk through the largest before a filtered one).
-        let order = best_greedy_order(&rels, &edges);
-        let mut joined: Vec<usize> = Vec::new();
-        let start = order.first().copied().unwrap_or(0);
-        joined.push(start);
-        let mut slots: Vec<Option<Rel>> = rels.into_iter().map(Some).collect();
-        let mut cur = slots[start].take().unwrap();
-        let mut cur_sel = cur.est / cur.base;
-        let mut remaining_edges = edges;
-        while joined.len() < slots.len() {
-            // Candidates: relations with an edge into the joined set.
-            let mut best: Option<(usize, f64)> = None;
-            for (k, s) in slots.iter().enumerate() {
-                let Some(r) = s else { continue };
-                let connected = remaining_edges
-                    .iter()
-                    .any(|(a, b, ..)| (joined.contains(a) && *b == k) || (joined.contains(b) && *a == k));
-                if !connected {
-                    continue;
-                }
-                if order.get(joined.len()).is_some_and(|o| *o != k) {
-                    continue;
-                }
-                let e = join_estimate(&cur, r, k, &joined, &remaining_edges);
-                if best.is_none_or(|(_, b)| e < b) {
-                    best = Some((k, e));
-                }
-            }
-            let next = match best {
-                Some((k, _)) => k,
-                None => {
-                    // No edge: a cross join with the smallest.
-                    let k = (0..slots.len())
-                        .filter(|k| slots[*k].is_some())
-                        .min_by(|a, b| {
-                            slots[*a].as_ref().unwrap().est.partial_cmp(&slots[*b].as_ref().unwrap().est).unwrap()
-                        })
-                        .unwrap();
-                    if slots[k].as_ref().unwrap().est > 100_000.0 && cur.est > 100_000.0 {
-                        return Err("cross join of two large relations".into());
-                    }
-                    k
-                }
-            };
-            let r = slots[next].take().unwrap();
-            let mut lkeys = Vec::new();
-            let mut rkeys = Vec::new();
-            let mut keep = Vec::new();
-            // Of one class of equal columns, one equality each of `r`'s
-            // takes: those joined before are equal already.
-            let mut taken: Vec<(usize, usize)> = Vec::new();
-            for (a, b, c, class) in remaining_edges.into_iter() {
-                let touches_next = a == next || b == next;
-                let other = if a == next { b } else { a };
-                if touches_next && joined.contains(&other) {
-                    match equi(&c, &cur.scope, &r.scope)? {
-                        Some((_, y)) if again(&mut taken, class, &y) => {}
-                        Some((x, y)) => {
-                            lkeys.push(x);
-                            rkeys.push(y);
-                        }
-                        None => post.push(c),
-                    }
-                } else {
-                    keep.push((a, b, c, class));
-                }
-            }
-            remaining_edges = keep;
-            let r_sel = r.est / r.base;
-            let est = match best {
-                Some((_, e)) => e.max(1.0),
-                None => cur.est * r.est,
-            };
-            let kind = if lkeys.is_empty() { JoinKind::Cross } else { JoinKind::Inner };
-            let base = cur.base.max(r.base);
-            // The hash table is built over the right side: the smaller one.
-            cur = if kind == JoinKind::Inner && r.est > cur.est {
-                Rel {
-                    scope: r.scope.concat(&cur.scope),
-                    plan: Plan::Join {
-                        left: Box::new(r.plan),
-                        right: Box::new(cur.plan),
-                        kind,
-                        lkeys: rkeys,
-                        rkeys: lkeys,
-                        residual: None,
-                    },
-                    est,
-                    base,
-                }
-            } else {
-                Rel {
-                    scope: cur.scope.concat(&r.scope),
-                    plan: Plan::Join { left: Box::new(cur.plan), right: Box::new(r.plan), kind, lkeys, rkeys, residual: None },
-                    est,
-                    base,
-                }
-            };
-            cur_sel = cur_sel.min(r_sel);
-            joined.push(next);
+        if rels.len() > 64 {
+            return Err("a join of more than 64 relations".into());
         }
+        let tree = join_tree(&rels, &links(&rels, &edges)?);
+        if super::run::tracing() && rels.len() > 1 {
+            log::warn!("columnar trace: join order {}", tree.text(&rels));
+        }
+        let mut joining = Joining { slots: rels.into_iter().map(Some).collect(), edges, post, equal: Vec::new() };
+        let (mut cur, _) = joining.join(&tree)?;
+        let Joining { edges: remaining_edges, mut post, .. } = joining;
         for (_, _, c, _) in remaining_edges {
             post.push(c);
         }
@@ -1489,15 +1396,82 @@ fn references_outside(e: &Expr, inner: &Scope, outer: &Scope) -> Result<bool, St
 /// of equal columns it belongs to.
 type Edge = (usize, usize, Expr, Option<usize>);
 
-/// Whether class `class` already gave relation column `y` its equality;
-/// noted as given otherwise.
-fn again(taken: &mut Vec<(usize, usize)>, class: Option<usize>, y: &BE) -> bool {
-    let (Some(class), K::Col(col)) = (class, &y.k) else { return false };
-    let held = taken.contains(&(class, *col));
-    if !held {
-        taken.push((class, *col));
+/// The relations of a FROM clause while their joins are made.
+struct Joining {
+    slots: Vec<Option<Rel>>,
+    /// The equalities no join has taken yet.
+    edges: Vec<Edge>,
+    /// Conditions for after the joins.
+    post: Vec<Expr>,
+    /// Columns (by their place in FROM) the joins made so far hold equal,
+    /// each with another of its set: the sets are those this connects.
+    equal: Vec<(u32, u32)>,
+}
+
+impl Joining {
+    /// The first of the columns `col` is held equal to.
+    fn set_of(&self, mut col: u32) -> u32 {
+        while let Some((_, to)) = self.equal.iter().find(|(c, _)| *c == col) {
+            col = *to;
+        }
+        col
     }
-    held
+
+    /// Whether columns `x` and `y` of one class are held equal already;
+    /// they are from now on.
+    fn known(&mut self, x: u32, y: u32) -> bool {
+        let (x, y) = (self.set_of(x), self.set_of(y));
+        if x != y {
+            self.equal.push((x, y));
+        }
+        x == y
+    }
+
+    /// The joins of `tree`, and the relations (a bit each) in them.
+    fn join(&mut self, tree: &Tree) -> Result<(Rel, u64), String> {
+        let (l, r, est) = match tree {
+            Tree::Leaf(k) => return Ok((self.slots[*k].take().ok_or("a relation joined twice")?, 1 << k)),
+            Tree::Join(l, r, est) => (l, r, *est),
+        };
+        let (cur, in_l) = self.join(l)?;
+        let (r, in_r) = self.join(r)?;
+        let (mut lkeys, mut rkeys, mut keep) = (Vec::new(), Vec::new(), Vec::new());
+        for (a, b, c, class) in std::mem::take(&mut self.edges) {
+            let across = (in_l >> a & 1 == 1 && in_r >> b & 1 == 1) || (in_l >> b & 1 == 1 && in_r >> a & 1 == 1);
+            if !across {
+                keep.push((a, b, c, class));
+                continue;
+            }
+            match equi(&c, &cur.scope, &r.scope)? {
+                // Equal by the joins below and the keys taken here.
+                Some((x, y))
+                    if class.is_some()
+                        && let (K::Col(i), K::Col(j)) = (&x.k, &y.k)
+                        && self.known(cur.scope.cols[*i].from_pos, r.scope.cols[*j].from_pos) => {}
+                Some((x, y)) => {
+                    lkeys.push(x);
+                    rkeys.push(y);
+                }
+                None => self.post.push(c),
+            }
+        }
+        self.edges = keep;
+        let kind = if lkeys.is_empty() { JoinKind::Cross } else { JoinKind::Inner };
+        if kind == JoinKind::Cross && cur.est > 100_000.0 && r.est > 100_000.0 {
+            return Err("cross join of two large relations".into());
+        }
+        let base = cur.base.max(r.base);
+        // The hash table is built over the right side: the smaller one.
+        let (l, lkeys, r, rkeys) =
+            if kind == JoinKind::Inner && r.est > cur.est { (r, rkeys, cur, lkeys) } else { (cur, lkeys, r, rkeys) };
+        let rel = Rel {
+            scope: l.scope.concat(&r.scope),
+            plan: Plan::Join { left: Box::new(l.plan), right: Box::new(r.plan), kind, lkeys, rkeys, residual: None },
+            est: est.max(1.0),
+            base,
+        };
+        Ok((rel, in_l | in_r))
+    }
 }
 
 /// Adds the equalities that follow from `edges`: with `a = b` and `b = c`,
@@ -1556,123 +1530,211 @@ fn close_equalities(rels: &[Rel], edges: &mut Vec<Edge>) {
     }
 }
 
-/// Rows of `cur` joined with `r` (slot `k`) on the edges between them:
-/// |cur| x |r| / the larger distinct count of the most selective key pair,
-/// each count at most its side's rows.
+/// In which order relations are joined: a relation, or two sides and the
+/// rows their join is estimated to have.
+enum Tree {
+    Leaf(usize),
+    Join(Box<Tree>, Box<Tree>, f64),
+}
+
+impl Tree {
+    /// For traces.
+    fn text(&self, rels: &[Rel]) -> String {
+        match self {
+            Tree::Leaf(k) => {
+                let r = &rels[*k];
+                let name = r.scope.cols.first().and_then(|c| c.qual.clone()).unwrap_or_else(|| "?".into());
+                format!("{name}({:.0})", r.est)
+            }
+            Tree::Join(l, r, est) => format!("[{} {}]({est:.0})", l.text(rels), r.text(rels)),
+        }
+    }
+}
+
+/// An equality between relations `a` and `b`, as the join order reads it:
+/// the distinct values of its two columns (0 where they are not known).
+struct Link {
+    a: usize,
+    b: usize,
+    ndv: (f64, f64),
+    class: Option<usize>,
+    /// Whether it can be a join's key.
+    key: bool,
+}
+
+fn links(rels: &[Rel], edges: &[Edge]) -> Result<Vec<Link>, String> {
+    let ndv = |e: &BE, r: &Rel| if let K::Col(i) = e.k { r.scope.cols.get(i).map_or(0.0, |c| c.ndv) } else { 0.0 };
+    edges
+        .iter()
+        .map(|(a, b, c, class)| {
+            let key = equi(c, &rels[*a].scope, &rels[*b].scope)?;
+            let of = key.as_ref().map(|(x, y)| (ndv(x, &rels[*a]), ndv(y, &rels[*b])));
+            Ok(Link { a: *a, b: *b, ndv: of.unwrap_or((0.0, 0.0)), class: *class, key: key.is_some() })
+        })
+        .collect()
+}
+
+/// Some of the relations, joined: which (a bit each), the rows estimated,
+/// and those of the largest table among them.
+#[derive(Clone, Copy)]
+struct Part {
+    set: u64,
+    est: f64,
+    base: f64,
+}
+
+/// Every way to join up to this many relations is looked at; of more, the
+/// greedy orders.
+const EVERY: usize = 10;
+
+/// The join order whose work is estimated smallest (`RDB_COLUMNAR_JOINS=greedy`
+/// for the greedy ones alone).
+fn join_tree(rels: &[Rel], links: &[Link]) -> Tree {
+    static GREEDY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let greedy = *GREEDY.get_or_init(|| std::env::var("RDB_COLUMNAR_JOINS").is_ok_and(|v| v == "greedy"));
+    if rels.len() == 1 {
+        return Tree::Leaf(0);
+    }
+    if !greedy
+        && rels.len() <= EVERY
+        && let Some(t) = cheapest_tree(rels, links)
+    {
+        return t;
+    }
+    greedy_tree(rels, links)
+}
+
+/// The cheapest of all trees of joins by a key, by what each set of
+/// relations costs at best; `None` when some have no key between them.
+///
+/// The larger side of a join is streamed through it and the smaller one
+/// held in a table. A row made or held costs its columns; one streamed is
+/// mostly dropped by the keys' test in the scan, for little.
+fn cheapest_tree(rels: &[Rel], links: &[Link]) -> Option<Tree> {
+    let n = rels.len();
+    let mut best: Vec<Option<(f64, Part, u64)>> = vec![None; 1 << n];
+    for (k, r) in rels.iter().enumerate() {
+        best[1 << k] = Some((0.0, Part { set: 1 << k, est: r.est, base: r.base }, 0));
+    }
+    for set in 1..1u64 << n {
+        if set.count_ones() < 2 {
+            continue;
+        }
+        let low = set & set.wrapping_neg();
+        let mut found: Option<(f64, Part, u64)> = None;
+        let mut sub = (set - 1) & set;
+        while sub > 0 {
+            if sub & low != 0
+                && let (Some((cl, l, _)), Some((cr, r, _))) = (&best[sub as usize], &best[(set ^ sub) as usize])
+                && let Some((est, true)) = rows_joined(l, r, links)
+            {
+                let est = est.max(1.0);
+                let cost = cl + cr + est + 2.0 * l.est.min(r.est) + 0.1 * l.est.max(r.est);
+                if found.as_ref().is_none_or(|(c, ..)| cost < *c) {
+                    found = Some((cost, Part { set, est, base: l.base.max(r.base) }, sub));
+                }
+            }
+            sub = (sub - 1) & set;
+        }
+        best[set as usize] = found;
+    }
+    fn tree(best: &[Option<(f64, Part, u64)>], set: u64) -> Option<Tree> {
+        let (_, part, sub) = best[set as usize].as_ref()?;
+        if *sub == 0 {
+            return Some(Tree::Leaf(set.trailing_zeros() as usize));
+        }
+        Some(Tree::Join(Box::new(tree(best, *sub)?), Box::new(tree(best, set ^ sub)?), part.est))
+    }
+    tree(&best, (1 << n) - 1)
+}
+
 /// The greedy join order (each step the connected relation with the
 /// smallest estimated result, else the smallest) from each start, and the
 /// one whose intermediate results sum smallest.
-fn best_greedy_order(rels: &[Rel], edges: &[Edge]) -> Vec<usize> {
-    let shadow = |r: &Rel| Rel { plan: Plan::One, scope: r.scope.clone(), est: r.est, base: r.base };
-    let simulate = |start: usize| -> (Vec<usize>, f64) {
-        let mut joined = vec![start];
-        let mut cur = shadow(&rels[start]);
-        let mut cost = 0.0;
-        while joined.len() < rels.len() {
-            let mut best: Option<(usize, f64)> = None;
-            for (k, r) in rels.iter().enumerate() {
-                if joined.contains(&k) {
-                    continue;
-                }
-                let connected =
-                    edges.iter().any(|(a, b, ..)| (joined.contains(a) && *b == k) || (joined.contains(b) && *a == k));
-                if !connected {
-                    continue;
-                }
-                let e = join_estimate(&cur, r, k, &joined, edges);
-                if best.is_none_or(|(_, b)| e < b) {
-                    best = Some((k, e));
-                }
-            }
-            let (next, est) = match best {
-                Some((k, e)) => (k, e.max(1.0)),
-                None => {
-                    let k = (0..rels.len())
-                        .filter(|k| !joined.contains(k))
-                        .min_by(|a, b| rels[*a].est.partial_cmp(&rels[*b].est).unwrap_or(std::cmp::Ordering::Equal))
-                        .unwrap();
-                    (k, cur.est * rels[k].est)
-                }
-            };
-            cost += est;
-            cur = Rel { plan: Plan::One, scope: cur.scope.concat(&rels[next].scope), est, base: cur.base.max(rels[next].base) };
-            joined.push(next);
-        }
-        (joined, cost)
-    };
+fn greedy_tree(rels: &[Rel], links: &[Link]) -> Tree {
+    let part = |k: usize| Part { set: 1 << k, est: rels[k].est, base: rels[k].base };
+    let less = |a: f64, b: f64| a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal);
     let mut starts: Vec<usize> = (0..rels.len()).collect();
-    starts.sort_by(|a, b| rels[*a].est.partial_cmp(&rels[*b].est).unwrap_or(std::cmp::Ordering::Equal));
-    let mut best: Option<(Vec<usize>, f64)> = None;
-    for s in starts {
-        let (order, cost) = simulate(s);
-        if super::run::tracing() {
-            let names: Vec<String> = order.iter().map(|k| format!("{}({:.0})", rel_name(&rels[*k]), rels[*k].est)).collect();
-            log::warn!("columnar trace: join order {} costs {cost:.0}", names.join(" "));
+    starts.sort_by(|a, b| less(rels[*a].est, rels[*b].est));
+    let mut best: Option<(Tree, f64)> = None;
+    for start in starts {
+        let (mut cur, mut tree, mut cost) = (part(start), Tree::Leaf(start), 0.0);
+        while cur.set.count_ones() < rels.len() as u32 {
+            let left = || (0..rels.len()).filter(|k| cur.set >> k & 1 == 0);
+            let joined = left().filter_map(|k| Some((k, rows_joined(&cur, &part(k), links)?.0))).min_by(|a, b| less(a.1, b.1));
+            let (next, est) = joined.unwrap_or_else(|| {
+                let k = left().min_by(|a, b| less(rels[*a].est, rels[*b].est)).expect("one is left");
+                (k, cur.est * rels[k].est)
+            });
+            let est = est.max(1.0);
+            cost += est;
+            cur = Part { set: cur.set | 1 << next, est, base: cur.base.max(rels[next].base) };
+            tree = Tree::Join(Box::new(tree), Box::new(Tree::Leaf(next)), est);
         }
         if best.as_ref().is_none_or(|(_, c)| cost < *c) {
-            best = Some((order, cost));
+            best = Some((tree, cost));
         }
     }
-    best.map(|(o, _)| o).unwrap_or_default()
+    best.expect("a start for every relation").0
 }
 
-/// A relation's first column's qualifier, for traces.
-fn rel_name(r: &Rel) -> String {
-    r.scope.cols.first().map_or_else(|| "?".into(), |c| format!("{:?}", c.qual))
-}
-
-fn join_estimate(cur: &Rel, r: &Rel, k: usize, joined: &[usize], edges: &[Edge]) -> f64 {
-    let ndv = |be: &BE, rel: &Rel| -> f64 {
-        match &be.k {
-            K::Col(i) => match rel.scope.cols.get(*i).map(|c| c.ndv) {
-                Some(n) if n > 0.0 => n.min(rel.est.max(1.0)),
-                _ => rel.est.max(1.0),
-            },
-            _ => rel.est.max(1.0),
-        }
-    };
-    // Distinct key values on each side: the product over the equalities,
-    // at most that side's rows.
-    let (mut lprod, mut rprod, mut any) = (1.0f64, 1.0f64, false);
-    let mut taken: Vec<(usize, usize)> = Vec::new();
-    for (a, b, c, class) in edges {
-        let other = if *a == k { *b } else if *b == k { *a } else { continue };
-        if !joined.contains(&other) {
+/// The rows `l` joined with `r` has: |l| x |r| / the larger distinct count
+/// of their key, each side's at most its rows. And whether there is a key;
+/// `None` when nothing is between the two.
+fn rows_joined(l: &Part, r: &Part, links: &[Link]) -> Option<(f64, bool)> {
+    // Distinct key values on each side: the product over the equalities
+    // (one for each class of equal columns), at most that side's rows.
+    let (mut lprod, mut rprod, mut any, mut key) = (1.0f64, 1.0f64, false, false);
+    let mut taken = 0u64;
+    let count = |n: f64, p: &Part| if n > 0.0 { n.min(p.est.max(1.0)) } else { p.est.max(1.0) };
+    for k in links {
+        let (x, y) = if l.set >> k.a & 1 == 1 && r.set >> k.b & 1 == 1 {
+            k.ndv
+        } else if l.set >> k.b & 1 == 1 && r.set >> k.a & 1 == 1 {
+            (k.ndv.1, k.ndv.0)
+        } else {
+            continue;
+        };
+        any = true;
+        if !k.key {
             continue;
         }
-        if let Ok(Some((x, y))) = equi(c, &cur.scope, &r.scope)
-            && !again(&mut taken, *class, &y)
-        {
-            lprod *= ndv(&x, cur);
-            rprod *= ndv(&y, r);
-            any = true;
+        key = true;
+        if let Some(class) = k.class.filter(|c| *c < 64) {
+            if taken >> class & 1 == 1 {
+                continue;
+            }
+            taken |= 1 << class;
         }
+        lprod *= count(x, l);
+        rprod *= count(y, r);
     }
-    if !any {
+    if !key {
         // No equality to estimate from: a filter between the two.
-        return cur.est * r.est * 0.3;
+        return any.then_some((l.est * r.est * 0.3, false));
     }
-    let (lkeys, rkeys) = (lprod.min(cur.est.max(1.0)), rprod.min(r.est.max(1.0)));
+    let (lkeys, rkeys) = (lprod.min(l.est.max(1.0)), rprod.min(r.est.max(1.0)));
     // A side whose keys are (about) unique is the one side of a key join:
     // each row of the other finds at most one, and finds it as often as the
     // unique side's filters kept its rows.
-    let l_unique = lkeys >= 0.9 * cur.est;
+    let l_unique = lkeys >= 0.9 * l.est;
     let r_unique = rkeys >= 0.9 * r.est;
-    let kept = |x: &Rel| if x.base > 0.0 { (x.est / x.base).min(1.0) } else { 1.0 };
-    match (l_unique, r_unique) {
-        (false, true) => cur.est * kept(r),
-        (true, false) => r.est * kept(cur),
+    let kept = |x: &Part| if x.base > 0.0 { (x.est / x.base).min(1.0) } else { 1.0 };
+    let est = match (l_unique, r_unique) {
+        (false, true) => l.est * kept(r),
+        (true, false) => r.est * kept(l),
         // Both look unique (a product of column counts overstates a
         // composite key's): the smaller table is the key side.
         (true, true) => {
-            if cur.base <= r.base {
-                r.est * kept(cur)
+            if l.base <= r.base {
+                r.est * kept(l)
             } else {
-                cur.est * kept(r)
+                l.est * kept(r)
             }
         }
-        (false, false) => cur.est * r.est / lkeys.max(rkeys),
-    }
+        (false, false) => l.est * r.est / lkeys.max(rkeys),
+    };
+    Some((est, true))
 }
 
 /// `a = b` with `a` on the left relation and `b` on the right (either way

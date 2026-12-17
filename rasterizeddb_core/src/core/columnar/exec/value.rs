@@ -926,10 +926,12 @@ pub fn put_cell(out: &mut Vec<u8>, id: u64, col: &Col, i: usize) {
                     },
                 };
                 let Class::Int { width, big_endian, .. } = types::class_of(&db) else { unreachable!() };
-                let mut b = Vec::with_capacity(16);
-                types::from_int(v[i] as i128, width, big_endian, &mut b);
                 let w = width as usize;
-                tmp[..w].copy_from_slice(&b[..w]);
+                if big_endian {
+                    tmp[..w].copy_from_slice(&v[i].to_be_bytes()[8 - w..]);
+                } else {
+                    tmp[..w].copy_from_slice(&v[i].to_le_bytes()[..w]);
+                }
                 (&tmp[..w], db)
             }
             Data::I128(v) => {
@@ -959,13 +961,29 @@ pub fn put_cell(out: &mut Vec<u8>, id: u64, col: &Col, i: usize) {
 }
 
 /// Serializes a batch as the row executor's answer rows (after the leading
-/// `2` the caller writes).
+/// `2` the caller writes), many rows by several workers.
 pub fn put_rows(out: &mut Vec<u8>, b: &Batch) {
+    const PART: usize = 8192;
+    if b.rows < 2 * PART {
+        return put_some(out, b, 0..b.rows);
+    }
+    let parts: Vec<std::ops::Range<usize>> = (0..b.rows).step_by(PART).map(|i| i..(i + PART).min(b.rows)).collect();
+    let parts = super::run::par_map(parts, |rows| {
+        // Most cells are a number's: 17 bytes around up to 16.
+        let mut out = Vec::with_capacity(rows.len() * (8 + b.cols.len() * 33));
+        put_some(&mut out, b, rows);
+        out
+    });
+    out.reserve(parts.iter().map(Vec::len).sum());
+    parts.iter().for_each(|p| out.extend_from_slice(p));
+}
+
+fn put_some(out: &mut Vec<u8>, b: &Batch, rows: std::ops::Range<usize>) {
     #[cfg(feature = "enable_long_row")]
     const LEN: usize = 8;
     #[cfg(not(feature = "enable_long_row"))]
     const LEN: usize = 4;
-    for r in 0..b.rows {
+    for r in rows {
         let start = out.len();
         out.extend_from_slice(&[0u8; LEN]);
         for (c, col) in b.cols.iter().enumerate() {
