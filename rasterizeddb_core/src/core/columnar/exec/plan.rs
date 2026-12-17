@@ -534,13 +534,30 @@ impl<'a> Planner<'a> {
             remaining_edges = keep;
             let r_sel = r.est / r.base;
             let est = if lkeys.is_empty() { cur.est * r.est } else { cur.est.max(r.est) * cur_sel.min(r_sel).max(1e-9) };
-            let scope = cur.scope.concat(&r.scope);
             let kind = if lkeys.is_empty() { JoinKind::Cross } else { JoinKind::Inner };
-            cur = Rel {
-                plan: Plan::Join { left: Box::new(cur.plan), right: Box::new(r.plan), kind, lkeys, rkeys, residual: None },
-                scope,
-                est,
-                base: cur.base.max(r.base),
+            let base = cur.base.max(r.base);
+            // The hash table is built over the right side: the smaller one.
+            cur = if kind == JoinKind::Inner && r.est > cur.est {
+                Rel {
+                    scope: r.scope.concat(&cur.scope),
+                    plan: Plan::Join {
+                        left: Box::new(r.plan),
+                        right: Box::new(cur.plan),
+                        kind,
+                        lkeys: rkeys,
+                        rkeys: lkeys,
+                        residual: None,
+                    },
+                    est,
+                    base,
+                }
+            } else {
+                Rel {
+                    scope: cur.scope.concat(&r.scope),
+                    plan: Plan::Join { left: Box::new(cur.plan), right: Box::new(r.plan), kind, lkeys, rkeys, residual: None },
+                    est,
+                    base,
+                }
             };
             cur_sel = cur_sel.min(r_sel);
             joined.push(next);
