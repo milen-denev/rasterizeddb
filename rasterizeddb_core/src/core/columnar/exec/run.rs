@@ -178,6 +178,9 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
             if let Plan::Shared { key, plan } = &**input {
                 return try_par(shared(key, plan, ctx)?.iter().collect(), |b| filter_batch(b, pred));
             }
+            if let Plan::Agg { input, keys, aggs } = &**input {
+                return group_by(input, keys, Folds { specs: aggs, having: Some(pred) }, ctx);
+            }
             let batches = run(input, ctx)?;
             try_par(batches, |b| filter_batch(&b, pred))
         }
@@ -254,9 +257,9 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
                 let rows: usize = run(input, ctx)?.iter().map(|b| b.rows).sum();
                 return Ok(vec![Batch::new(Vec::new(), rows.min(1))]);
             }
-            group_by(input, &keys, &[], ctx)
+            group_by(input, &keys, Folds::all(&[]), ctx)
         }
-        Plan::Agg { input, keys, aggs } => group_by(input, keys, aggs, ctx),
+        Plan::Agg { input, keys, aggs } => group_by(input, keys, Folds::all(aggs), ctx),
         Plan::Exists { left, right, lkeys, rkeys, tests } => {
             let left = Batch::concat(run(left, ctx)?, &left.shape());
             exists(left, right, lkeys, rkeys, tests, ctx)
@@ -365,11 +368,11 @@ fn exists(
 /// GROUP BY over a plan's rows. One that comes in pieces (a scan, filtered,
 /// projected, joined) is folded by the worker that makes each piece, while
 /// it is in cache, and nothing of it is kept whole.
-fn group_by(input: &Plan, keys: &[BE], aggs: &[AggSpec], ctx: &Ctx) -> Result<Vec<Batch>, String> {
+fn group_by(input: &Plan, keys: &[BE], aggs: Folds<'_>, ctx: &Ctx) -> Result<Vec<Batch>, String> {
     if !RAW.load(Ordering::Relaxed) && streams(input) {
         // The join below, past a projection of plain columns, and the keys
         // and arguments as that has them.
-        let (below, keys_at, aggs_at) = past_plain(input, keys, aggs);
+        let (below, keys_at, aggs_at) = past_plain(input, keys, &aggs);
         if let Plan::Join { left, right, kind: JoinKind::Inner, lkeys, rkeys, residual: None } = below
             && keyed_agg(right, rkeys).is_none()
             && probes_left(left, right, JoinKind::Inner)
@@ -383,11 +386,11 @@ fn group_by(input: &Plan, keys: &[BE], aggs: &[AggSpec], ctx: &Ctx) -> Result<Ve
             if !built.table.unique {
                 let emit = everything(&lshape, &rshape);
                 let s = s.then(|b| built.probe(b, JoinKind::Inner, lkeys, None, &emit));
-                return aggregate_stream(&s, emit.len(), &keys_at, &aggs_at);
+                return aggregate_stream(&s, emit.len(), &keys_at, Folds { specs: &aggs_at, having: aggs.having });
             }
-            let grouped = aggregate_stream(&s, lshape.len(), lkeys, &aggs_at)?;
+            let grouped = aggregate_stream(&s, lshape.len(), lkeys, Folds::all(&aggs_at))?;
             let at: Vec<BE> = lkeys.iter().enumerate().map(|(i, k)| BE::col(i, k.ty, k.db.clone())).collect();
-            return try_par(grouped, |b| built.probe(b, JoinKind::Inner, &at, None, &out));
+            return try_par(grouped, |b| aggs.kept(built.probe(b, JoinKind::Inner, &at, None, &out)?));
         }
         let s = stream(input, ctx, Vec::new())?;
         return aggregate_stream(&s, input.shape().len(), keys, aggs);
@@ -454,7 +457,7 @@ fn top_then_payload(sorted: &Plan, order: &[super::plan::SortKey], limit: usize,
         return Ok(None);
     }
     let s = stream(left, ctx, key_tests(&built.table, &built.right, &at, lkeys))?;
-    let grouped = aggregate_stream(&s, lshape.len(), lkeys, &aggs)?;
+    let grouped = aggregate_stream(&s, lshape.len(), lkeys, Folds::all(&aggs))?;
     let group_keys: Vec<BE> = lkeys.iter().enumerate().map(|(i, k)| BE::col(i, k.ty, k.db.clone())).collect();
     let held = try_par(grouped, |b| built.probe(b, JoinKind::Semi, &group_keys, None, &group_emit(lkeys, &aggs)))?;
     let held: Vec<Batch> = held.into_iter().filter(|b| b.rows > 0).collect();
@@ -537,9 +540,9 @@ fn reached_groups(k: &KeyedAgg<'_>, lb: &[Batch], lkeys: &[BE], ctx: &Ctx) -> Re
     };
     let grouped = if !RAW.load(Ordering::Relaxed) && streams(k.input) {
         let s = stream(k.input, ctx, key_tests(&table, &kb, &cols, &k.key))?.then(reach);
-        aggregate_stream(&s, k.input.shape().len(), k.keys, k.aggs)?
+        aggregate_stream(&s, k.input.shape().len(), k.keys, Folds::all(k.aggs))?
     } else {
-        aggregate(try_par(run(k.input, ctx)?, reach)?, k.keys, k.aggs)?
+        aggregate(try_par(run(k.input, ctx)?, reach)?, k.keys, Folds::all(k.aggs))?
     };
     match k.project {
         Some(exprs) => try_par(grouped, |b| project(b, exprs)),
@@ -854,7 +857,7 @@ fn stream_of<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>, emit: Em
                     if kind == JoinKind::AntiNullAware && made.null {
                         return Ok(Stream::new(0, |_, _| Ok(())));
                     }
-                    let probe = in_parts(stream(left, ctx, tests)?, lkeys, kind)?;
+                    let probe = in_parts(stream(left, ctx, tests)?, left.shape(), lkeys, kind)?;
                     return Ok(joined_parts(made, probe, move |right, left, sink| {
                         let built = Built::new(right, rkeys)?;
                         left(&mut |b| {
@@ -893,16 +896,14 @@ fn stream_of<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>, emit: Em
             let width = lshape.len();
             tests.retain(|t| kind == JoinKind::Inner && t.col >= width);
             tests.iter_mut().for_each(|t| t.col -= width);
-            if left_rows > 0 && room::tight() {
-                let held: usize = lb.iter().map(Batch::bytes).sum();
-                let made = in_parts(pieces_of(lb), lkeys, kind)?;
+            let held: usize = lb.iter().map(Batch::bytes).sum();
+            if left_rows > 0 && room::tight(held) {
+                let made = in_parts(pieces_of(lb), lshape, lkeys, kind)?;
                 room::take(-(held as i64));
                 let right_side = if streams(right) { stream(right, ctx, tests)? } else { pieces_of(run(right, ctx)?) };
-                let probe = in_parts(right_side, rkeys, kind)?;
-                let (rshape, empty) = (right.shape(), lshape);
+                let probe = in_parts(right_side, right.shape(), rkeys, kind)?;
+                let rshape = right.shape();
                 return Ok(joined_parts(made, probe, move |left, right, sink| {
-                    // (A part with no row on this side has no columns yet.)
-                    let left = if left.cols.len() == empty.len() { left } else { Batch::concat(Vec::new(), &empty) };
                     let table = LeftTable::new(left, lkeys, kind)?;
                     right(&mut |b| table.take(b, rkeys, residual, &emit, sink))?;
                     if matches!(kind, JoinKind::Left | JoinKind::Full) {
@@ -951,6 +952,9 @@ enum Side {
     Parts(Written),
 }
 
+/// The columns of a batch.
+type Shape = Vec<(Ty, crate::core::db_type::DbType)>;
+
 /// Rows in a file, in parts by their join key's hash.
 struct Written {
     file: spill::Parts,
@@ -970,8 +974,8 @@ struct Putting<'a> {
 }
 
 impl<'a> Putting<'a> {
-    fn new(keys: &'a [BE], no_nulls: bool) -> Result<Putting<'a>, String> {
-        let file = spill::Parts::new(SPILL_PARTS)?;
+    fn new(keys: &'a [BE], no_nulls: bool, shape: Shape) -> Result<Putting<'a>, String> {
+        let file = spill::Parts::new(SPILL_PARTS, shape)?;
         Ok(Putting { file, keys, no_nulls, rows: AtomicUsize::new(0), null: AtomicBool::new(false) })
     }
 
@@ -1026,19 +1030,20 @@ fn build_side(plan: &Plan, ctx: &Ctx, asked: Vec<KeyTest>, keys: &[BE]) -> Resul
     let shape = plan.shape();
     if !streams(plan) || RAW.load(Ordering::Relaxed) {
         let made = run(plan, ctx)?;
-        if !room::tight() || made.iter().map(|b| b.rows).sum::<usize>() == 0 {
+        let held: usize = made.iter().map(Batch::bytes).sum();
+        if !room::tight(held) || made.iter().all(|b| b.rows == 0) {
             return Ok(Side::Whole(made));
         }
-        let held: usize = made.iter().map(Batch::bytes).sum();
-        let out = in_parts(pieces_of(made), keys, JoinKind::Inner)?;
+        let out = in_parts(pieces_of(made), shape, keys, JoinKind::Inner)?;
         room::take(-(held as i64));
         return Ok(Side::Parts(out));
     }
     let s = stream(plan, ctx, asked)?;
     let held: Mutex<Vec<Batch>> = Mutex::default();
+    let all_held = AtomicUsize::new(0);
     let file: std::sync::OnceLock<Result<Putting<'_>, String>> = std::sync::OnceLock::new();
     let full = AtomicBool::new(false);
-    let put = |b: Batch| match file.get_or_init(|| Putting::new(keys, false)) {
+    let put = |b: Batch| match file.get_or_init(|| Putting::new(keys, false, shape.clone())) {
         Ok(f) => f.put(b),
         Err(e) => Err(e.clone()),
     };
@@ -1060,9 +1065,10 @@ fn build_side(plan: &Plan, ctx: &Ctx, asked: Vec<KeyTest>, keys: &[BE]) -> Resul
         if full.load(Ordering::Relaxed) {
             return put(all);
         }
-        room::take(all.bytes() as i64);
+        let bytes = all.bytes();
+        room::take(bytes as i64);
         held.lock().unwrap_or_else(|e| e.into_inner()).push(all);
-        if room::tight() {
+        if room::tight(all_held.fetch_add(bytes, Ordering::Relaxed) + bytes) {
             full.store(true, Ordering::Relaxed);
         }
         Ok(())
@@ -1087,8 +1093,8 @@ fn build_side(plan: &Plan, ctx: &Ctx, asked: Vec<KeyTest>, keys: &[BE]) -> Resul
 
 /// Every row of `s`, in a file in parts by `keys`. `kind` is the join they
 /// are for: in some of them a row with a NULL key is nobody's.
-fn in_parts(s: Stream<'_>, keys: &[BE], kind: JoinKind) -> Result<Written, String> {
-    let to = Putting::new(keys, matches!(kind, JoinKind::Inner | JoinKind::Semi | JoinKind::AntiNullAware))?;
+fn in_parts(s: Stream<'_>, shape: Shape, keys: &[BE], kind: JoinKind) -> Result<Written, String> {
+    let to = Putting::new(keys, matches!(kind, JoinKind::Inner | JoinKind::Semi | JoinKind::AntiNullAware), shape)?;
     try_par((0..s.pieces).collect(), |i| gathered(|sink| (s.make)(i, sink), &mut |b| to.put(b)))?;
     if let Some(tail) = &s.tail {
         gathered(|sink| tail(sink), &mut |b| to.put(b))?;
@@ -3352,7 +3358,37 @@ impl Partial {
     }
 }
 
-fn aggregate(batches: Vec<Batch>, keys: &[BE], aggs: &[AggSpec]) -> Result<Vec<Batch>, String> {
+/// What a GROUP BY makes of each group, and which groups it hands on: a
+/// condition on the finished rows (HAVING), asked by the worker that
+/// finishes them.
+#[derive(Clone, Copy)]
+struct Folds<'a> {
+    specs: &'a [AggSpec],
+    having: Option<&'a BE>,
+}
+
+impl std::ops::Deref for Folds<'_> {
+    type Target = [AggSpec];
+    fn deref(&self) -> &[AggSpec] {
+        self.specs
+    }
+}
+
+impl<'a> Folds<'a> {
+    fn all(specs: &'a [AggSpec]) -> Folds<'a> {
+        Folds { specs, having: None }
+    }
+
+    /// The finished rows that are handed on.
+    fn kept(&self, b: Batch) -> Result<Batch, String> {
+        match self.having {
+            Some(cond) => filter_batch(&b, cond),
+            None => Ok(b),
+        }
+    }
+}
+
+fn aggregate(batches: Vec<Batch>, keys: &[BE], aggs: Folds<'_>) -> Result<Vec<Batch>, String> {
     let width = batches.first().map_or(0, |b| b.cols.len());
     let rows: usize = batches.iter().map(|b| b.rows).sum();
     let want = threads().max(1);
@@ -3402,7 +3438,7 @@ fn morsels(b: Batch) -> impl Iterator<Item = Batch> {
 
 /// GROUP BY over a stream: its pieces, and after them its tail, folded as
 /// one piece more.
-fn aggregate_stream(s: &Stream<'_>, width: usize, keys: &[BE], aggs: &[AggSpec]) -> Result<Vec<Batch>, String> {
+fn aggregate_stream(s: &Stream<'_>, width: usize, keys: &[BE], aggs: Folds<'_>) -> Result<Vec<Batch>, String> {
     let Some(tail) = &s.tail else { return aggregate_pieces(s.pieces, &*s.make, width, keys, aggs) };
     let left = (Mutex::new(s.pieces), std::sync::Condvar::new());
     /// Counts a piece off, made or failed.
@@ -3443,18 +3479,18 @@ fn aggregate_pieces(
     make: &(dyn Fn(usize, &mut Sink<'_>) -> Result<(), String> + Sync),
     width: usize,
     keys: &[BE],
-    aggs: &[AggSpec],
+    aggs: Folds<'_>,
 ) -> Result<Vec<Batch>, String> {
     // DISTINCT values of one argument: grouped with the keys first, which
     // leaves each once, then folded as if DISTINCT were not there.
-    if let Some(arg) = distinct_arg(aggs) {
+    if let Some(arg) = distinct_arg(&aggs) {
         let wider: Vec<BE> = keys.iter().chain([arg]).cloned().collect();
-        let once = aggregate_pieces(pieces, make, width, &wider, &[])?;
+        let once = aggregate_pieces(pieces, make, width, &wider, Folds::all(&[]))?;
         let mut cols = wider.iter().enumerate().map(|(i, k)| BE::col(i, k.ty, k.db.clone()));
         let keys: Vec<BE> = cols.by_ref().take(keys.len()).collect();
         let arg = cols.next();
-        let aggs: Vec<AggSpec> = aggs.iter().map(|a| AggSpec { arg: arg.clone(), distinct: false, ..a.clone() }).collect();
-        return aggregate(once, &keys, &aggs);
+        let specs: Vec<AggSpec> = aggs.iter().map(|a| AggSpec { arg: arg.clone(), distinct: false, ..a.clone() }).collect();
+        return aggregate(once, &keys, Folds { specs: &specs, having: aggs.having });
     }
     let global = keys.is_empty();
     // One integer-valued key (an id, a date): grouped by its value, no
@@ -3462,7 +3498,7 @@ fn aggregate_pieces(
     let int_key = keys.len() == 1 && matches!(keys[0].ty, Ty::Int | Ty::Date | Ty::Ts);
     // Arithmetic the arguments share (`price * (1 - disc)` in two sums) is
     // computed once per batch, as extra columns.
-    let (shared, cse_aggs) = share_args(aggs, width);
+    let (shared, cse_aggs) = share_args(&aggs, width);
     let aggs_in: &[AggSpec] = &cse_aggs;
     // MIN and MAX share one accumulator kind; which one is the spec's.
     //
@@ -3492,11 +3528,8 @@ fn aggregate_pieces(
             rows += b.rows;
             if rows >= 1 << 16 {
                 rows = 0;
-                p.say();
+                shares.say(&mut p, global);
                 room::check()?;
-                if !global && room::tight() {
-                    shares.full.store(true, Ordering::Relaxed);
-                }
             }
             for e in &shared {
                 let c = eval(e, &b)?.into_col(b.rows);
@@ -3576,7 +3609,7 @@ fn aggregate_pieces(
           }
           Ok(())
         })?;
-        p.say();
+        shares.say(&mut p, global);
         if held.rows > 0 {
             shares.spare.lock().unwrap_or_else(|e| e.into_inner()).push(held);
         }
@@ -3598,7 +3631,7 @@ fn aggregate_pieces(
     // key's hash, and the partitions merge in parallel, each into a total of
     // its own; their groups are then listed one partition after another.
     if global {
-        let mut total = Partial::new(aggs);
+        let mut total = Partial::new(&aggs);
         total.groups = 1;
         for a in total.accs.iter_mut() {
             a.grow(1);
@@ -3612,7 +3645,7 @@ fn aggregate_pieces(
                 a.merge(0, b, 0, pad);
             }
         }
-        return Ok(vec![finish_groups(total, keys, aggs)?]);
+        return Ok(vec![aggs.kept(finish_groups(total, keys, aggs)?)?]);
     }
     if let Some(out) = shares.finish(&partials, keys, aggs)? {
         return Ok(out);
@@ -3631,7 +3664,7 @@ fn aggregate_pieces(
 /// [`aggregate_pieces`]' merge of partials grouped by any other keys: their
 /// groups split by the keys' hashes, each split merged by a worker of its
 /// own.
-fn merge_keyed(partials: &[Partial], keys: &[BE], aggs: &[AggSpec]) -> Result<Vec<Batch>, String> {
+fn merge_keyed(partials: &[Partial], keys: &[BE], aggs: Folds<'_>) -> Result<Vec<Batch>, String> {
     if let [p] = partials
         && p.groups < 20_000
     {
@@ -3656,9 +3689,9 @@ fn merge_keyed(partials: &[Partial], keys: &[BE], aggs: &[AggSpec]) -> Result<Ve
 fn merge_part<'a>(
     partials: impl Iterator<Item = (&'a Partial, &'a [u32])>,
     keys: &[BE],
-    aggs: &[AggSpec],
+    aggs: Folds<'_>,
 ) -> Result<Batch, String> {
-    let mut total = Partial::new(aggs);
+    let mut total = Partial::new(&aggs);
     let partials: Vec<_> = partials.filter(|(_, from)| !from.is_empty()).collect();
     // Room for the largest share; all of them where that is little.
     let (most, all) = partials.iter().fold((0, 0), |(m, a), (_, f)| (f.len().max(m), a + f.len()));
@@ -3672,7 +3705,7 @@ fn merge_part<'a>(
             a.merge_all(&to, b, from, aggs[j].arg.as_ref().is_some_and(|x| padded(&x.db)));
         }
     }
-    finish_groups(total, keys, aggs)
+    aggs.kept(finish_groups(total, keys, aggs)?)
 }
 
 /// Whether the integer keys `v` lie far apart and in no order: a worker that
@@ -3709,6 +3742,8 @@ struct Shares<'a> {
     /// The groups take the room there is: the rows from now on are written
     /// to a file in parts, and grouped a part at a time when all are there.
     full: AtomicBool,
+    /// What all the groups hold, every worker's.
+    held: std::sync::atomic::AtomicI64,
     file: Mutex<Option<Arc<spill::Parts>>>,
 }
 
@@ -3779,7 +3814,7 @@ impl<'a> Shares<'a> {
                 })
             })
             .collect();
-        Shares { aggs, args, arg_of, int_key, parts: std::sync::OnceLock::new(), spare: Mutex::default(), full: AtomicBool::new(false), file: Mutex::default() }
+        Shares { aggs, args, arg_of, int_key, parts: std::sync::OnceLock::new(), spare: Mutex::default(), full: AtomicBool::new(false), held: Default::default(), file: Mutex::default() }
     }
 
     /// Whether rows of hashed keys are to come here: a worker has met many
@@ -3867,7 +3902,7 @@ impl<'a> Shares<'a> {
                 gid
             };
             self.add(p, &gid, &args);
-            p.say();
+            self.say(p, false);
             Ok(())
         };
         // Each worker starts at another part, and comes back to those that
@@ -3887,6 +3922,18 @@ impl<'a> Shares<'a> {
         Ok(())
     }
 
+    /// Says what `p`, one of the sets of groups, holds now, and turns to a
+    /// file when they all hold too much.
+    fn say(&self, p: &mut Partial, global: bool) {
+        let before = p.said as i64;
+        p.say();
+        let more = p.said as i64 - before;
+        let all = self.held.fetch_add(more, Ordering::Relaxed) + more;
+        if !global && room::tight(all.max(0) as usize) {
+            self.full.store(true, Ordering::Relaxed);
+        }
+    }
+
     /// The arguments `args` of rows of the groups `gid` to `p`.
     fn add(&self, p: &mut Partial, gid: &[u32], args: &[Col]) {
         let few = Few::new(gid, p.groups);
@@ -3901,13 +3948,13 @@ impl<'a> Shares<'a> {
         if let Some(f) = &*file {
             return Ok(f.clone());
         }
-        let new = Arc::new(spill::Parts::new(SPILL_PARTS)?);
+        let new = Arc::new(spill::Parts::new(SPILL_PARTS, Vec::new())?);
         Ok(file.insert(new).clone())
     }
 
     /// [`Self::finish`] when rows were written to a file: part by part, the
     /// groups there were by then, and the rows since.
-    fn finish_parts(&self, file: &spill::Parts, held: &[&Partial], keys: &[BE], aggs: &[AggSpec]) -> Result<Vec<Batch>, String> {
+    fn finish_parts(&self, file: &spill::Parts, held: &[&Partial], keys: &[BE], aggs: Folds<'_>) -> Result<Vec<Batch>, String> {
         file.finish()?;
         log::debug!("columnar: a GROUP BY wrote {} MB to a file in {} parts", file.written() >> 20, file.len());
         let routed: Vec<(Vec<u32>, Vec<usize>)> = try_par(held.to_vec(), |p: &Partial| {
@@ -3923,7 +3970,7 @@ impl<'a> Shares<'a> {
         let each = most * (32 + 24 * (keys.len() + aggs.len())) + (1 << 20);
         let at_once = (room::left() as usize / each).clamp(1, threads());
         try_par_on(at_once, (0..file.len()).collect(), |part| {
-            let mut total = Partial::new(aggs);
+            let mut total = Partial::new(&aggs);
             for (p, (order, ends)) in held.iter().zip(&routed) {
                 self.merge(&mut total, p, &order[ends[part]..ends[part + 1]], keys, aggs);
             }
@@ -3950,7 +3997,7 @@ impl<'a> Shares<'a> {
     }
 
     /// The groups `from` of `p` into `total`.
-    fn merge(&self, total: &mut Partial, p: &Partial, from: &[u32], keys: &[BE], aggs: &[AggSpec]) {
+    fn merge(&self, total: &mut Partial, p: &Partial, from: &[u32], keys: &[BE], aggs: Folds<'_>) {
         if from.is_empty() {
             return;
         }
@@ -3972,18 +4019,18 @@ impl<'a> Shares<'a> {
         }
     }
 
-    fn total(&self, mut total: Partial, keys: &[BE], aggs: &[AggSpec]) -> Result<Batch, String> {
+    fn total(&self, mut total: Partial, keys: &[BE], aggs: Folds<'_>) -> Result<Batch, String> {
         if self.int_key {
             let mut ints = vec![None; total.groups];
             total.int_keys().for_each(|(g, k)| ints[g as usize] = Some(k));
             total.ints = Some(ints);
         }
-        finish_groups(total, keys, aggs)
+        aggs.kept(finish_groups(total, keys, aggs)?)
     }
 
     /// Every group, those of `partials` merged in; `None` when no rows came
     /// here.
-    fn finish(mut self, partials: &[Partial], keys: &[BE], aggs: &[AggSpec]) -> Result<Option<Vec<Batch>>, String> {
+    fn finish(mut self, partials: &[Partial], keys: &[BE], aggs: Folds<'_>) -> Result<Option<Vec<Batch>>, String> {
         let spare = std::mem::take(&mut *self.spare.lock().unwrap_or_else(|e| e.into_inner()));
         let left: usize = spare.iter().map(|h| h.rows).sum();
         if left > 0 {
@@ -4079,7 +4126,7 @@ fn share_args(aggs: &[AggSpec], width: usize) -> (Vec<BE>, Vec<AggSpec>) {
 /// [`aggregate_pieces`]' merge when every partial grouped one integer key
 /// and no two partials' key ranges overlap (at most one holding the NULL
 /// group): the partials' own groups, each finished alone. `None` otherwise.
-fn disjoint_int_groups(partials: &mut Vec<Partial>, keys: &[BE], aggs: &[AggSpec]) -> Result<Option<Vec<Batch>>, String> {
+fn disjoint_int_groups(partials: &mut Vec<Partial>, keys: &[BE], aggs: Folds<'_>) -> Result<Option<Vec<Batch>>, String> {
     if keys.len() != 1 || partials.len() < 2 {
         return Ok(None);
     }
@@ -4143,7 +4190,7 @@ fn disjoint_int_groups(partials: &mut Vec<Partial>, keys: &[BE], aggs: &[AggSpec
         }
         p.ints = Some(ints);
         let b = finish_groups(p, keys, aggs)?;
-        Ok(if skip.iter().any(|x| *x) {
+        aggs.kept(if skip.iter().any(|x| *x) {
             let keep: Vec<bool> = skip.iter().map(|x| !x).collect();
             b.filter(&keep)
         } else {
@@ -4156,7 +4203,7 @@ fn disjoint_int_groups(partials: &mut Vec<Partial>, keys: &[BE], aggs: &[AggSpec
 /// [`aggregate_pieces`]' merge of partials grouped by one integer key:
 /// the keys split into ranges (or by hash, when they lie far apart), each
 /// merged by a worker of its own into an array over its range.
-fn merge_ints(partials: &[Partial], keys: &[BE], aggs: &[AggSpec]) -> Result<Vec<Batch>, String> {
+fn merge_ints(partials: &[Partial], keys: &[BE], aggs: Folds<'_>) -> Result<Vec<Batch>, String> {
     let seen: usize = partials.iter().map(|p| p.ikeys.len()).sum();
     let parts = if seen < 20_000 { 1 } else { threads().max(1) };
     let (lo, hi) = partials
@@ -4179,7 +4226,7 @@ fn merge_ints(partials: &[Partial], keys: &[BE], aggs: &[AggSpec]) -> Result<Vec
         Ok(to)
     })?;
     let totals = try_par((0..parts).collect(), |part| {
-        let mut total = Partial::new(aggs);
+        let mut total = Partial::new(&aggs);
         let mut ints: Vec<Option<i64>> = Vec::new();
         let base = width.map(|w| (lo as i128 + part as i128 * w as i128, vec![u32::MAX; w as usize]));
         let (base, mut heads) = base.unwrap_or_default();
@@ -4224,13 +4271,13 @@ fn merge_ints(partials: &[Partial], keys: &[BE], aggs: &[AggSpec]) -> Result<Vec
         }
         total.groups = ints.len();
         total.ints = Some(ints);
-        finish_groups(total, keys, aggs)
+        aggs.kept(finish_groups(total, keys, aggs)?)
     })?;
     Ok(totals)
 }
 
 /// The output rows of merged groups: their keys, then each aggregate.
-fn finish_groups(total: Partial, keys: &[BE], aggs: &[AggSpec]) -> Result<Batch, String> {
+fn finish_groups(total: Partial, keys: &[BE], aggs: Folds<'_>) -> Result<Batch, String> {
     let groups = total.groups;
     let mut cols = Vec::with_capacity(keys.len() + aggs.len());
     if total.ints.as_ref().is_some_and(|v| v.len() != groups) || (total.ints.is_some() && keys.len() != 1) {
@@ -4253,7 +4300,7 @@ fn finish_groups(total: Partial, keys: &[BE], aggs: &[AggSpec]) -> Result<Batch,
             });
         }
     }
-    for (acc, spec) in total.accs.into_iter().zip(aggs) {
+    for (acc, spec) in total.accs.into_iter().zip(aggs.specs) {
         cols.push(acc.finish(spec)?);
     }
     Ok(Batch::new(cols, groups))

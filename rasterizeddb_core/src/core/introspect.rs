@@ -3198,6 +3198,14 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         help: "seconds between passes over the analytics tables, which drop partitions past their retention and write settled rows into row groups (0 is off)",
     },
     ConfigKey {
+        section: "analytics",
+        key: "memory_mb",
+        hot: true,
+        set_with: "SET CONFIG analytics.memory_mb = 4096",
+        options: "",
+        help: "MiB columnar statements may hold together before their GROUP BYs and joins go on from temporary files (0 is half of --memory-limit, or of the memory there is)",
+    },
+    ConfigKey {
         section: "scrub",
         key: "interval_hours",
         hot: true,
@@ -3517,6 +3525,10 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
             ("js", "timeout_ms") => crate::core::js::timeout_ms().to_string(),
             ("data_checksums", "verify") => if crate::core::row_checksums::verify_on() { "on" } else { "off" }.to_string(),
             ("analytics", "job_secs") => crate::pgwire::declared_partition_statements::analytics::JOB_SECS.load(Ordering::Relaxed).to_string(),
+            #[cfg(feature = "columnar")]
+            ("analytics", "memory_mb") => (crate::core::columnar::exec::room::limit() >> 20).to_string(),
+            #[cfg(not(feature = "columnar"))]
+            ("analytics", "memory_mb") => "not built".to_string(),
             ("scrub", "interval_hours") => crate::core::scrub::interval_hours().to_string(),
             ("scrub", "rate_mb") => crate::core::scrub::rate_mb().to_string(),
             ("scrub", "repair_from_peers") => if crate::core::scrub::repair_from_peers() { "on" } else { "off" }.to_string(),
@@ -4091,6 +4103,12 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                     let n: u64 = v.parse().map_err(|_| format!("`{}` is not a whole number for {}", value, key))?;
                     crate::pgwire::declared_partition_statements::analytics::JOB_SECS.store(n, Ordering::Relaxed);
                     Ok(format!("{key} is now {n}"))
+                }
+                #[cfg(feature = "columnar")]
+                "memory_mb" => {
+                    let n: u64 = v.parse().map_err(|_| format!("`{}` is not a whole number for {}", value, key))?;
+                    crate::core::columnar::exec::room::set_limit(n << 20);
+                    Ok(format!("{key} is now {}", crate::core::columnar::exec::room::limit() >> 20))
                 }
                 _ => Err(format!("`{}` has no live setter", key)),
             }

@@ -39,6 +39,8 @@ pub struct Parts {
     file: File,
     end: AtomicU64,
     shape: OnceLock<Vec<(Ty, DbType)>>,
+    /// The columns of a file no row came to.
+    empty: Vec<(Ty, DbType)>,
     parts: Vec<Mutex<Part>>,
 }
 
@@ -50,13 +52,15 @@ pub fn part_of(h: u64, n: usize) -> u32 {
 }
 
 impl Parts {
-    pub fn new(n: usize) -> Result<Parts, String> {
+    /// `n` parts for rows of the columns `empty`.
+    pub fn new(n: usize, empty: Vec<(Ty, DbType)>) -> Result<Parts, String> {
         let room = super::room::current();
         let file = nameless(room.as_ref().and_then(|r| r.dir.as_deref())).map_err(failed)?;
         Ok(Parts {
             file,
             end: AtomicU64::new(0),
             shape: OnceLock::new(),
+            empty,
             parts: (0..n).map(|_| Mutex::default()).collect(),
         })
     }
@@ -114,7 +118,7 @@ impl Parts {
     }
 
     pub fn shape(&self) -> &[(Ty, DbType)] {
-        self.shape.get().map_or(&[], Vec::as_slice)
+        self.shape.get().unwrap_or(&self.empty)
     }
 
     pub fn blocks(&self, part: usize) -> Vec<Block> {
@@ -456,7 +460,7 @@ mod tests {
             ],
             n,
         );
-        let parts = Parts::new(7).unwrap();
+        let parts = Parts::new(7, Vec::new()).unwrap();
         let to: Vec<u32> = (0..n as u32).map(|i| part_of(i as u64, 7)).collect();
         for at in (0..n).step_by(1000) {
             parts.put(&b.slice(at, 1000), &to[at..at + 1000]).unwrap();

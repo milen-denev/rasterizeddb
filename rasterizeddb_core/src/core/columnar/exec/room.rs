@@ -35,7 +35,6 @@ pub fn set_limit(bytes: u64) {
 /// What columnar statements may hold together before they write to files.
 pub fn limit() -> u64 {
     static GIVEN: OnceLock<u64> = OnceLock::new();
-    static MEMORY: OnceLock<u64> = OnceLock::new();
     match LIMIT.load(Ordering::Relaxed) {
         0 => {}
         set => return set,
@@ -46,10 +45,45 @@ pub fn limit() -> u64 {
         0 => {}
         set => return set,
     }
+    memory() / 2
+}
+
+/// The memory there is: `--memory-limit`, or the machine's (the cgroup's).
+fn memory() -> u64 {
+    static MEMORY: OnceLock<u64> = OnceLock::new();
     match crate::core::memory_guard::limit() {
-        0 => *MEMORY.get_or_init(|| crate::core::memory_guard::available_memory().unwrap_or(8 << 30) / 2),
-        set => set / 2,
+        0 => *MEMORY.get_or_init(|| crate::core::memory_guard::available_memory().unwrap_or(8 << 30)),
+        set => set,
     }
+}
+
+/// What the whole process may still grow by before it fills 85% of
+/// [`memory`]: indexes, caches and the row engine's statements count too, and
+/// so does what the allocator keeps. Measured at most every 10 ms.
+fn process_left() -> u64 {
+    static BEGAN: OnceLock<std::time::Instant> = OnceLock::new();
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    static TRIM: AtomicU64 = AtomicU64::new(0);
+    static LEFT: AtomicU64 = AtomicU64::new(u64::MAX);
+    let now = BEGAN.get_or_init(std::time::Instant::now).elapsed().as_millis() as u64;
+    let turn = |at: &AtomicU64, every: u64| {
+        let due = at.load(Ordering::Relaxed);
+        now >= due && at.compare_exchange(due, now + every, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    };
+    if turn(&NEXT, 10)
+        && let Some(own) = crate::core::memory_guard::own_bytes()
+    {
+        let most = memory() / 100 * 85;
+        let mut left = most.saturating_sub(own);
+        // What statements freed and the allocator kept is handed back
+        // before anyone is told that there is little.
+        if left < memory() / 4 && turn(&TRIM, 250) {
+            crate::release_freed_memory();
+            left = most.saturating_sub(crate::core::memory_guard::own_bytes().unwrap_or(own));
+        }
+        LEFT.store(left, Ordering::Relaxed);
+    }
+    LEFT.load(Ordering::Relaxed)
 }
 
 pub struct Room {
@@ -97,7 +131,7 @@ impl Room {
             // Its own budget ends it: the files come before that.
             budget => (budget / 4 * 3) as i64 - self.held.load(Ordering::Relaxed) - self.kept.load(Ordering::Relaxed),
         };
-        all.min(own).max(0) as u64
+        (all.min(own).max(0) as u64).min(process_left())
     }
 }
 
@@ -152,9 +186,11 @@ pub fn over(bytes: u64) -> bool {
     with(|r| r.left() < bytes).unwrap_or(false)
 }
 
-/// Whether little is left: an operator that can go on from a file is to.
-pub fn tight() -> bool {
-    with(|r| r.left() < r.most() / 4).unwrap_or(false)
+/// Whether little is left and the asking operator, which holds `own` bytes,
+/// has a good part of what is taken: it is to go on from a file. (One that
+/// holds little would gain nothing by it.)
+pub fn tight(own: usize) -> bool {
+    with(|r| r.left() <= r.most() / 4 && own as u64 >= r.most() / 16).unwrap_or(false)
 }
 
 /// What may still be held.
