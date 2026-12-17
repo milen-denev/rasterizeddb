@@ -62,6 +62,14 @@ fn try_par<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> Result<R, String> +
 
 pub struct Ctx {
     pub handle: tokio::runtime::Handle,
+    /// [`Plan::Shared`] results already computed in this statement.
+    pub shared: Mutex<HashMap<usize, Vec<Batch>>>,
+}
+
+impl Ctx {
+    pub fn new(handle: tokio::runtime::Handle) -> Ctx {
+        Ctx { handle, shared: Mutex::new(HashMap::new()) }
+    }
 }
 
 /// Whether every plan node logs its rows and time (`RDB_COLUMNAR_TRACE=1`).
@@ -98,6 +106,7 @@ pub fn run(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
         Plan::Limit { .. } => "Limit".into(),
         Plan::Distinct { .. } => "Distinct".into(),
         Plan::One => "One".into(),
+        Plan::Shared { .. } => "Shared".into(),
         Plan::Union { .. } => "Union".into(),
     };
     log::warn!(
@@ -111,6 +120,14 @@ pub fn run(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
 fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
     match plan {
         Plan::One => Ok(vec![Batch::new(Vec::new(), 1)]),
+        Plan::Shared { key, plan } => {
+            if let Some(b) = ctx.shared.lock().unwrap().get(key) {
+                return Ok(b.clone());
+            }
+            let out = run(plan, ctx)?;
+            ctx.shared.lock().unwrap().insert(*key, out.clone());
+            Ok(out)
+        }
         Plan::Scan { table, cols, filter } => scan(table, cols, filter.as_ref(), ctx),
         Plan::Filter { input, pred } => {
             let batches = run(input, ctx)?;

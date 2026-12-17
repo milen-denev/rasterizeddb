@@ -152,6 +152,9 @@ pub enum Plan {
     /// One row with no columns: a SELECT with no FROM.
     One,
     Union { inputs: Vec<Plan>, all: bool },
+    /// A WITH query's rows, computed once per statement however often it
+    /// is read (`key` names it in the run's [`super::run::Ctx`]).
+    Shared { key: usize, plan: std::sync::Arc<Plan> },
 }
 
 impl Plan {
@@ -177,6 +180,7 @@ impl Plan {
                 .collect(),
             Plan::One => Vec::new(),
             Plan::Union { inputs, .. } => inputs[0].shape(),
+            Plan::Shared { plan, .. } => plan.shape(),
         }
     }
 }
@@ -326,7 +330,7 @@ pub fn optimize(plan: Plan) -> Plan {
         Plan::Limit { input, limit, offset } => Plan::Limit { input: rec(input), limit, offset },
         Plan::Distinct { input } => Plan::Distinct { input: rec(input) },
         Plan::Union { inputs, all } => Plan::Union { inputs: inputs.into_iter().map(optimize).collect(), all },
-        p @ (Plan::Scan { .. } | Plan::One) => p,
+        p @ (Plan::Scan { .. } | Plan::One | Plan::Shared { .. }) => p,
     }
 }
 
@@ -475,7 +479,11 @@ impl<'a> Planner<'a> {
                         cte.columns.iter().map(Ident::folded).collect()
                     };
                     let qual = alias.as_ref().map(Ident::folded).unwrap_or(key);
-                    return Ok(derived_rel(p.plan, &names, &qual));
+                    // One result per WITH query: its address in the statement
+                    // names it for every reference (the scalar subqueries run
+                    // before the statement read the same one).
+                    let shared = Plan::Shared { key: &cte.query as *const _ as usize, plan: std::sync::Arc::new(optimize(p.plan)) };
+                    return Ok(derived_rel(shared, &names, &qual));
                 }
                 let meta = self.catalog.get(&key).ok_or_else(|| format!("table {key} is not columnar"))?;
                 let qual = alias.as_ref().map(Ident::folded).unwrap_or(key.clone());
@@ -1732,6 +1740,7 @@ fn scales_of(plan: &Plan) -> Vec<Option<u32>> {
         }
         Plan::One => Vec::new(),
         Plan::Union { inputs, .. } => inputs.first().map(scales_of).unwrap_or_default(),
+        Plan::Shared { plan, .. } => scales_of(plan),
     }
 }
 

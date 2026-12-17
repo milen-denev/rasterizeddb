@@ -166,7 +166,7 @@ async fn answer(database: &Arc<Database>, sql: &str, given: Option<Scales>) -> O
     let handle = tokio::runtime::Handle::current();
     let sql_owned = sql.to_string();
     let joined = tokio::task::spawn_blocking(move || {
-        let ctx = run::Ctx { handle };
+        let ctx = run::Ctx::new(handle);
         let mut q = q;
         let planner = Planner { catalog: &catalog, wanted };
         if let Err(e) = prepare(&mut q, &[], &planner, &ctx) {
