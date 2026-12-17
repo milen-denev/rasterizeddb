@@ -683,6 +683,8 @@ impl BE {
 #[derive(Clone, Debug)]
 pub struct Like {
     pieces: Vec<Vec<u8>>,
+    /// A SIMD finder for each middle piece (`None` for an empty one).
+    finders: Vec<Option<memchr::memmem::Finder<'static>>>,
     starts: bool,
     ends: bool,
     underscore: bool,
@@ -693,7 +695,11 @@ impl Like {
     pub fn compile(p: &[u8]) -> Like {
         let underscore = p.contains(&b'_') || p.contains(&b'\\');
         let pieces: Vec<Vec<u8>> = p.split(|b| *b == b'%').map(|s| s.to_vec()).collect();
-        Like { starts: !p.starts_with(b"%"), ends: !p.ends_with(b"%"), pieces, underscore, raw: p.to_vec() }
+        let finders = pieces
+            .iter()
+            .map(|x| (!x.is_empty()).then(|| memchr::memmem::Finder::new(x).into_owned()))
+            .collect();
+        Like { starts: !p.starts_with(b"%"), ends: !p.ends_with(b"%"), pieces, finders, underscore, raw: p.to_vec() }
     }
 
     pub fn matches(&self, s: &[u8]) -> bool {
@@ -710,39 +716,15 @@ impl Like {
             return false;
         }
         let mut rest = &s[first.len()..s.len() - last.len()];
-        for piece in &self.pieces[1..n - 1] {
-            if piece.is_empty() {
-                continue;
-            }
-            match memfind(rest, piece) {
-                Some(at) => rest = &rest[at + piece.len()..],
+        for f in self.finders[1..n - 1].iter().flatten() {
+            match f.find(rest) {
+                Some(at) => rest = &rest[at + f.needle().len()..],
                 None => return false,
             }
         }
         let _ = (self.starts, self.ends);
         true
     }
-}
-
-fn memfind(h: &[u8], n: &[u8]) -> Option<usize> {
-    if n.len() > h.len() {
-        return None;
-    }
-    let first = n[0];
-    let mut i = 0;
-    while i + n.len() <= h.len() {
-        match h[i..h.len() - n.len() + 1].iter().position(|b| *b == first) {
-            None => return None,
-            Some(p) => {
-                i += p;
-                if &h[i..i + n.len()] == n {
-                    return Some(i);
-                }
-                i += 1;
-            }
-        }
-    }
-    None
 }
 
 /// LIKE with `_` (one character) and `\` escapes, by characters.
@@ -786,6 +768,15 @@ impl V {
     }
 }
 
+/// [`eval`] as a column, borrowing the batch's own column for a column
+/// reference instead of copying it.
+pub fn eval_col<'a>(e: &BE, b: &'a Batch) -> Result<std::borrow::Cow<'a, Col>, String> {
+    match &e.k {
+        K::Col(i) => Ok(std::borrow::Cow::Borrowed(&b.cols[*i])),
+        _ => Ok(std::borrow::Cow::Owned(eval(e, b)?.into_col(b.rows))),
+    }
+}
+
 pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
     let n = b.rows;
     Ok(match &e.k {
@@ -798,7 +789,7 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
             let mut val = vec![and; n];
             let mut null = vec![false; n];
             for p in parts {
-                let v = eval(p, b)?.into_col(n);
+                let v = eval_col(p, b)?;
                 let Data::Bool(x) = &v.data else { return Err("non-boolean in AND/OR".into()) };
                 for i in 0..n {
                     let pn = v.is_null(i);
@@ -826,9 +817,9 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
             V::Col(Col { ty: Ty::Bool, db: DbType::BOOL, data: Data::Bool(val), nulls: any.then_some(null) })
         }
         K::Not(x) => {
-            let v = eval(x, b)?.into_col(n);
+            let v = eval_col(x, b)?;
             let Data::Bool(d) = &v.data else { return Err("NOT of a non-boolean".into()) };
-            V::Col(Col { ty: Ty::Bool, db: DbType::BOOL, data: Data::Bool(d.iter().map(|x| !x).collect()), nulls: v.nulls })
+            V::Col(Col { ty: Ty::Bool, db: DbType::BOOL, data: Data::Bool(d.iter().map(|x| !x).collect()), nulls: v.nulls.clone() })
         }
         K::IsNull(x, neg) => {
             let v = eval(x, b)?;
@@ -841,7 +832,7 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
             }
         }
         K::InList(x, list, neg) => {
-            let c = eval(x, b)?.into_col(n);
+            let c = eval_col(x, b)?;
             let pad = padded(&c.db);
             let mut out = vec![false; n];
             let has_null = list.iter().any(Scalar::is_null);
@@ -879,7 +870,7 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
             V::Col(Col { ty: Ty::Bool, db: DbType::BOOL, data: Data::Bool(out), nulls: any.then_some(nulls) })
         }
         K::Like(x, pat, neg) => {
-            let c = eval(x, b)?.into_col(n);
+            let c = eval_col(x, b)?;
             let Data::Str(v) = &c.data else { return Err("LIKE of a non-string".into()) };
             let pad = padded(&c.db);
             let out: Vec<bool> = (0..n)
@@ -888,18 +879,18 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
                     pat.matches(s) != *neg
                 })
                 .collect();
-            V::Col(Col { ty: Ty::Bool, db: DbType::BOOL, data: Data::Bool(out), nulls: c.nulls })
+            V::Col(Col { ty: Ty::Bool, db: DbType::BOOL, data: Data::Bool(out), nulls: c.nulls.clone() })
         }
         K::Arith(op, l, r) => eval_arith(*op, l, r, e.ty, b)?,
         K::Neg(x) => {
-            let c = eval(x, b)?.into_col(n);
+            let c = eval_col(x, b)?.into_owned();
             let data = match c.data {
                 Data::I64(v) => Data::I64(v.into_iter().map(|x| -x).collect()),
                 Data::I128(v) => Data::I128(v.into_iter().map(|x| -x).collect()),
                 Data::F64(v) => Data::F64(v.into_iter().map(|x| -x).collect()),
                 _ => return Err("negation of a non-number".into()),
             };
-            V::Col(Col { ty: c.ty, db: c.db, data, nulls: c.nulls })
+            V::Col(Col { ty: c.ty, db: c.db.clone(), data, nulls: c.nulls.clone() })
         }
         K::Cast(x) => {
             let v = eval(x, b)?;
@@ -909,20 +900,20 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
             }
         }
         K::Shift { e: x, months, days, micros } => {
-            let c = eval(x, b)?.into_col(n);
+            let c = eval_col(x, b)?;
             let Data::I64(v) = &c.data else { return Err("shift of a non-date".into()) };
             let out: Vec<i64> = v.iter().map(|t| shift_value(*t, e.ty, *months, *days, *micros)).collect();
-            V::Col(Col { ty: e.ty, db: e.ty.db(), data: Data::I64(out), nulls: c.nulls })
+            V::Col(Col { ty: e.ty, db: e.ty.db(), data: Data::I64(out), nulls: c.nulls.clone() })
         }
         K::Extract(f, x) => {
-            let c = eval(x, b)?.into_col(n);
+            let c = eval_col(x, b)?;
             let Data::I64(v) = &c.data else { return Err("EXTRACT of a non-date".into()) };
             let is_ts = c.ty == Ty::Ts;
             let out: Vec<i128> = v.iter().map(|t| extract(*f, *t, is_ts) * DEC_ONE).collect();
-            V::Col(Col { ty: Ty::Dec, db: DbType::DECIMAL, data: Data::I128(out), nulls: c.nulls })
+            V::Col(Col { ty: Ty::Dec, db: DbType::DECIMAL, data: Data::I128(out), nulls: c.nulls.clone() })
         }
         K::Substr(x, from, len) => {
-            let c = eval(x, b)?.into_col(n);
+            let c = eval_col(x, b)?;
             let f = eval(from, b)?;
             let l = len.as_ref().map(|l| eval(l, b)).transpose()?;
             let Data::Str(v) = &c.data else { return Err("SUBSTRING of a non-string".into()) };
@@ -966,7 +957,7 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
             let mut chosen: Vec<Option<usize>> = vec![None; n];
             let mut values = Vec::with_capacity(arms.len());
             for (k, (cond, val)) in arms.iter().enumerate() {
-                let c = eval(cond, b)?.into_col(n);
+                let c = eval_col(cond, b)?;
                 let Data::Bool(m) = &c.data else { return Err("CASE condition not boolean".into()) };
                 for i in 0..n {
                     if chosen[i].is_none() && m[i] && !c.is_null(i) {
@@ -1179,19 +1170,36 @@ fn eval_cmp(c: Cmp, l: &BE, r: &BE, b: &Batch) -> Result<Col, String> {
     Ok(Col { ty: Ty::Bool, db: DbType::BOOL, data: Data::Bool(out), nulls })
 }
 
-fn eval_arith(op: Arith, l: &BE, r: &BE, ty: Ty, b: &Batch) -> Result<V, String> {
+/// An operand of [`eval_arith`]: a constant, or a column (the batch's own
+/// one borrowed).
+enum Opnd<'a> {
+    Col(std::borrow::Cow<'a, Col>),
+    Const(Scalar, Ty, DbType),
+}
+
+fn operand<'a>(e: &BE, b: &'a Batch) -> Result<Opnd<'a>, String> {
+    Ok(match &e.k {
+        K::Col(i) => Opnd::Col(std::borrow::Cow::Borrowed(&b.cols[*i])),
+        _ => match eval(e, b)? {
+            V::Col(c) => Opnd::Col(std::borrow::Cow::Owned(c)),
+            V::Const(s, t, d) => Opnd::Const(s, t, d),
+        },
+    })
+}
+
+fn eval_arith<'a>(op: Arith, l: &BE, r: &BE, ty: Ty, b: &'a Batch) -> Result<V, String> {
     let n = b.rows;
-    let lv = eval(l, b)?;
-    let rv = eval(r, b)?;
-    if let (V::Const(x, _, _), V::Const(y, _, _)) = (&lv, &rv) {
+    let lv = operand(l, b)?;
+    let rv = operand(r, b)?;
+    if let (Opnd::Const(x, _, _), Opnd::Const(y, _, _)) = (&lv, &rv) {
         return Ok(V::Const(arith_scalar(op, x, y, ty)?, ty, ty.db()));
     }
     // A DECIMAL column with a constant (`1 - l_discount`, `price * 0.9`):
     // the constant is not made a column.
     if ty == Ty::Dec && matches!(op, Arith::Add | Arith::Sub | Arith::Mul) {
         let (col, k, const_left) = match (&lv, &rv) {
-            (V::Col(c), V::Const(Scalar::Dec(k), ..)) => (Some(c), *k, false),
-            (V::Const(Scalar::Dec(k), ..), V::Col(c)) => (Some(c), *k, true),
+            (Opnd::Col(c), Opnd::Const(Scalar::Dec(k), ..)) => (Some(c), *k, false),
+            (Opnd::Const(Scalar::Dec(k), ..), Opnd::Col(c)) => (Some(c), *k, true),
             _ => (None, 0, false),
         };
         if let Some(c) = col
@@ -1212,8 +1220,14 @@ fn eval_arith(op: Arith, l: &BE, r: &BE, ty: Ty, b: &Batch) -> Result<V, String>
             return Ok(V::Col(Col { ty, db: ty.db(), data: Data::I128(out), nulls: c.nulls.clone() }));
         }
     }
-    let lc = lv.into_col(n);
-    let rc = rv.into_col(n);
+    let widen = |o: Opnd<'a>| -> std::borrow::Cow<'a, Col> {
+        match o {
+            Opnd::Col(c) => c,
+            Opnd::Const(s, t, d) => std::borrow::Cow::Owned(Col::repeat(&s, t, d, n)),
+        }
+    };
+    let lc = widen(lv);
+    let rc = widen(rv);
     let mut nulls: Option<Vec<bool>> = match (&lc.nulls, &rc.nulls) {
         (None, None) => None,
         (a, b) => Some((0..n).map(|i| a.as_ref().is_some_and(|x| x[i]) || b.as_ref().is_some_and(|x| x[i])).collect()),

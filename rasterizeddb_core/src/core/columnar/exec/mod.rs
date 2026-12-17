@@ -172,10 +172,11 @@ async fn answer(database: &Arc<Database>, sql: &str, given: Option<Scales>) -> O
         if let Err(e) = prepare(&mut q, &[], &planner, &ctx) {
             return Some(Err(e));
         }
-        let planned = match planner.query(&q, &[]) {
+        let mut planned = match planner.query(&q, &[]) {
             Ok(p) => p,
             Err(e) => return decline(&sql_owned, &e),
         };
+        planned.plan = plan::optimize(planned.plan);
         let shape = planned.plan.shape();
         let scales = match given {
             Some(Scales::Given(s)) => s,

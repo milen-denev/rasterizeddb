@@ -7,7 +7,7 @@ use std::sync::Mutex;
 
 use hashbrown::HashMap;
 
-use super::expr::{eval, scalar_cmp, trim_pad, BE};
+use super::expr::{eval, eval_col, scalar_cmp, trim_pad, BE};
 use super::plan::{AggF, AggSpec, JoinKind, Plan, SortKey, TableMeta};
 use super::value::*;
 use crate::core::columnar::chunk;
@@ -118,7 +118,7 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
         }
         Plan::Project { input, exprs } => {
             let batches = run(input, ctx)?;
-            try_par(batches, |b| project(&b, exprs))
+            try_par(batches, |b| project(b, exprs))
         }
         Plan::Union { inputs, .. } => {
             let mut out = Vec::new();
@@ -199,14 +199,14 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
                         Some(set) => {
                             let input = run(k.input, ctx)?;
                             let filtered = try_par(input, |b| {
-                                let c = eval(k.key, &b)?.into_col(b.rows);
+                                let c = eval_col(k.key, &b)?;
                                 let Data::I64(v) = &c.data else { return Ok(b) };
                                 let keep: Vec<bool> = (0..b.rows).map(|i| !c.is_null(i) && set.contains(&v[i])).collect();
                                 Ok(b.filter(&keep))
                             })?;
                             let grouped = vec![aggregate(filtered, k.keys, k.aggs)?];
                             match k.project {
-                                Some(exprs) => try_par(grouped, |b| project(&b, exprs))?,
+                                Some(exprs) => try_par(grouped, |b| project(b, exprs))?,
                                 None => grouped,
                             }
                         }
@@ -255,7 +255,7 @@ fn keyed_agg<'a>(right: &'a Plan, rkeys: &[BE]) -> Option<KeyedAgg<'a>> {
 fn left_key_set(batches: &[Batch], key: &BE) -> Result<Option<hashbrown::HashSet<i64, ahash::RandomState>>, String> {
     let mut set: hashbrown::HashSet<i64, ahash::RandomState> = hashbrown::HashSet::default();
     for b in batches {
-        let c = eval(key, b)?.into_col(b.rows);
+        let c = eval_col(key, b)?;
         let Data::I64(v) = &c.data else { return Ok(None) };
         for (i, x) in v.iter().enumerate() {
             if !c.is_null(i) {
@@ -275,21 +275,52 @@ fn mask_of(c: &Col) -> Result<Vec<bool>, String> {
 }
 
 fn filter_batch(b: &Batch, pred: &BE) -> Result<Batch, String> {
-    let m = eval(pred, b)?.into_col(b.rows);
+    let m = eval_col(pred, b)?;
     Ok(b.filter(&mask_of(&m)?))
 }
 
-fn project(b: &Batch, exprs: &[BE]) -> Result<Batch, String> {
-    let mut cols = Vec::with_capacity(exprs.len());
+/// The batch's columns an expression list names: a column named once is
+/// moved out, not copied.
+fn project(b: Batch, exprs: &[BE]) -> Result<Batch, String> {
+    use super::expr::K;
+    let rows = b.rows;
+    let mut uses = vec![0usize; b.cols.len()];
     for e in exprs {
-        let mut c = eval(e, b)?.into_col(b.rows);
-        // The declared output type (a column keeps its own).
-        if c.db != e.db && matches!(e.k, super::expr::K::Col(_)) {
-            c.db = e.db.clone();
+        if let K::Col(i) = e.k {
+            uses[i] += 1;
         }
+    }
+    // Computed values first, while the batch is whole.
+    let mut out: Vec<Option<Col>> = Vec::with_capacity(exprs.len());
+    for e in exprs {
+        out.push(match e.k {
+            K::Col(_) => None,
+            _ => Some(eval(e, &b)?.into_col(rows)),
+        });
+    }
+    let mut src: Vec<Option<Col>> = b.cols.into_iter().map(Some).collect();
+    let mut cols = Vec::with_capacity(exprs.len());
+    for (e, c) in exprs.iter().zip(out) {
+        let c = match (c, &e.k) {
+            (Some(c), _) => c,
+            (None, K::Col(i)) => {
+                uses[*i] -= 1;
+                let mut c = if uses[*i] == 0 {
+                    src[*i].take().ok_or("column moved twice")?
+                } else {
+                    src[*i].clone().ok_or("column moved twice")?
+                };
+                // The declared output type (a column keeps its own).
+                if c.db != e.db {
+                    c.db = e.db.clone();
+                }
+                c
+            }
+            (None, _) => unreachable!(),
+        };
         cols.push(c);
     }
-    Ok(Batch::new(cols, b.rows))
+    Ok(Batch::new(cols, rows))
 }
 
 // ----------------------------------------------------------------- scan
@@ -786,7 +817,12 @@ fn join(
     let left_rows: usize = lb.iter().map(|b| b.rows).sum();
     let right_rows: usize = rb.iter().map(|b| b.rows).sum();
     if matches!(kind, JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware) && left_rows < right_rows {
-        return semi_by_left(lb, rb, lshape, kind, lkeys, rkeys, residual).map(|b| vec![b]);
+        return semi_by_left(lb, rb, lshape, None, kind, lkeys, rkeys, residual);
+    }
+    // A left join with a small left side (customers left-joined to their
+    // orders): built over the left, the right side probing in parallel.
+    if kind == JoinKind::Left && left_rows < right_rows {
+        return semi_by_left(lb, rb, lshape, Some(rshape), kind, lkeys, rkeys, residual);
     }
     let right = Batch::concat(rb, rshape);
     if kind == JoinKind::Cross {
@@ -893,7 +929,8 @@ fn join(
             let mut cols: Vec<Col> = left.cols.iter().map(|c| c.gather(&li)).collect();
             cols.extend(right.cols.iter().map(|c| c.gather(&ri)));
             let pairs = Batch::new(cols, li.len());
-            let m = mask_of(&eval(res, &pairs)?.into_col(pairs.rows))?;
+            let mv = eval_col(res, &pairs)?;
+            let m = mask_of(&mv)?;
             let (mut l2, mut r2) = (Vec::new(), Vec::new());
             for k in 0..li.len() {
                 if m[k] {
@@ -952,16 +989,21 @@ fn join(
     })
 }
 
-/// [`join`]'s semi and anti joins built over the left side.
+/// [`join`]'s semi and anti joins built over the left side, and its left
+/// joins (`rshape` given: the matched pairs are its rows, then the
+/// unmatched left rows with NULLs).
+#[allow(clippy::too_many_arguments)]
 fn semi_by_left(
     lb: Vec<Batch>,
     rb: Vec<Batch>,
     lshape: &[(Ty, crate::core::db_type::DbType)],
+    rshape: Option<&[(Ty, crate::core::db_type::DbType)]>,
     kind: JoinKind,
     lkeys: &[BE],
     rkeys: &[BE],
     residual: Option<&BE>,
-) -> Result<Batch, String> {
+) -> Result<Vec<Batch>, String> {
+    let emit = rshape.is_some();
     let left = Batch::concat(lb, lshape);
     let lk = eval_cols(&left, lkeys)?;
     let keys = keys_of(&lk, left.rows);
@@ -995,8 +1037,9 @@ fn semi_by_left(
         }
     }
     let int_keys = matches!(keys, Keys::Int(..));
-    // Each right batch: the left rows it matches, and whether it has a NULL key.
-    let found: Vec<(Vec<u32>, bool)> = try_par(rb, |right| {
+    // Each right batch: the left rows it matches, whether it has a NULL key,
+    // and for a left join its matched pairs.
+    let found: Vec<(Vec<u32>, bool, Option<Batch>)> = try_par(rb, |right| {
         let rk = eval_cols(&right, rkeys)?;
         let probe = if int_keys && rk.len() == lk.len() && rk.iter().all(|c| matches!(c.data, Data::I64(_))) {
             keys_of(&rk, right.rows)
@@ -1033,7 +1076,7 @@ fn semi_by_left(
             let mut j = head.unwrap_or(u32::MAX);
             while j != u32::MAX {
                 hit.push(j);
-                if residual.is_some() {
+                if residual.is_some() || emit {
                     hit_right.push(i as u32);
                 }
                 j = next[j as usize];
@@ -1045,21 +1088,42 @@ fn semi_by_left(
             let mut cols: Vec<Col> = left.cols.iter().map(|c| c.gather(&hit)).collect();
             cols.extend(right.cols.iter().map(|c| c.gather(&hit_right)));
             let pairs = Batch::new(cols, hit.len());
-            let m = mask_of(&eval(res, &pairs)?.into_col(pairs.rows))?;
+            let mv = eval_col(res, &pairs)?;
+            let m = mask_of(&mv)?;
             hit = hit.iter().zip(&m).filter(|(_, k)| **k).map(|(j, _)| *j).collect();
+            hit_right = hit_right.iter().zip(&m).filter(|(_, k)| **k).map(|(j, _)| *j).collect();
         }
-        Ok((hit, any_null))
+        let pairs = emit.then(|| {
+            let mut cols: Vec<Col> = left.cols.iter().map(|c| c.gather(&hit)).collect();
+            cols.extend(right.cols.iter().map(|c| c.gather(&hit_right)));
+            Batch::new(cols, hit.len())
+        });
+        Ok((hit, any_null, pairs))
     })?;
     let mut matched = vec![false; left.rows];
     let mut right_null = false;
-    for (hit, any_null) in &found {
+    if let Some(rshape) = rshape {
+        let mut out = Vec::with_capacity(found.len() + 1);
+        for (hit, _, pairs) in found {
+            for j in hit {
+                matched[j as usize] = true;
+            }
+            out.extend(pairs);
+        }
+        let lone: Vec<u32> = (0..left.rows as u32).filter(|i| !matched[*i as usize]).collect();
+        let mut cols: Vec<Col> = left.cols.iter().map(|c| c.gather(&lone)).collect();
+        cols.extend(rshape.iter().map(|(ty, db)| Col::repeat(&Scalar::Null, *ty, db.clone(), lone.len())));
+        out.push(Batch::new(cols, lone.len()));
+        return Ok(out);
+    }
+    for (hit, any_null, _) in &found {
         right_null |= any_null;
         for j in hit {
             matched[*j as usize] = true;
         }
     }
     if kind == JoinKind::AntiNullAware && right_null {
-        return Ok(Batch::concat(Vec::new(), lshape));
+        return Ok(vec![Batch::concat(Vec::new(), lshape)]);
     }
     let right_empty = false; // right_rows > left_rows >= 0, so the right side has rows.
     let keep: Vec<bool> = (0..left.rows)
@@ -1069,7 +1133,7 @@ fn semi_by_left(
             _ => !matched[i] && (!null_key[i] || right_empty),
         })
         .collect();
-    Ok(left.filter(&keep))
+    Ok(vec![left.filter(&keep)])
 }
 
 // ------------------------------------------------------------ aggregate
@@ -1301,8 +1365,18 @@ fn aggregate(batches: Vec<Batch>, keys: &[BE], aggs: &[AggSpec]) -> Result<Batch
     // One integer-valued key (an id, a date): grouped by its value, no
     // encoded key per row.
     let int_key = keys.len() == 1 && matches!(keys[0].ty, Ty::Int | Ty::Date | Ty::Ts);
+    // Arithmetic the arguments share (`price * (1 - disc)` in two sums) is
+    // computed once per batch, as extra columns.
+    let width = batches.first().map_or(0, |b| b.cols.len());
+    let (shared, cse_aggs) = share_args(aggs, width);
+    let aggs_in: &[AggSpec] = &cse_aggs;
     // MIN and MAX share one accumulator kind; which one is the spec's.
-    let mut partials: Vec<Partial> = try_par(batches, |b| {
+    let mut partials: Vec<Partial> = try_par(batches, |mut b| {
+        for e in &shared {
+            let c = eval(e, &b)?.into_col(b.rows);
+            b.cols.push(c);
+        }
+        let aggs = aggs_in;
         let mut p = Partial::new(aggs);
         let kc = eval_cols(&b, keys)?;
         let mut gid = Vec::with_capacity(b.rows);
@@ -1351,7 +1425,7 @@ fn aggregate(batches: Vec<Batch>, keys: &[BE], aggs: &[AggSpec]) -> Result<Batch
         let groups = p.keys.len();
         for (acc, spec) in p.accs.iter_mut().zip(aggs) {
             acc.grow(groups);
-            let arg = spec.arg.as_ref().map(|a| eval(a, &b).map(|v| v.into_col(b.rows))).transpose()?;
+            let arg = spec.arg.as_ref().map(|a| eval_col(a, &b)).transpose()?;
             match (&spec.f, acc) {
                 (AggF::Max, Acc::Max(v)) => {
                     if let Some(c) = &arg {
@@ -1369,7 +1443,7 @@ fn aggregate(batches: Vec<Batch>, keys: &[BE], aggs: &[AggSpec]) -> Result<Batch
                         }
                     }
                 }
-                (_, acc) => acc.update(&gid, arg.as_ref()),
+                (_, acc) => acc.update(&gid, arg.as_deref()),
             }
         }
         Ok(p)
@@ -1456,6 +1530,58 @@ fn aggregate(batches: Vec<Batch>, keys: &[BE], aggs: &[AggSpec]) -> Result<Batch
         .chain(aggs.iter().map(|a| (a.ty, a.db.clone())))
         .collect();
     Ok(Batch::concat(totals, &shape))
+}
+
+/// The arithmetic subexpressions found more than once among `aggs`'
+/// arguments, each written over the input's columns and those before it
+/// (as column `width + j`), and the aggregates with them replaced.
+fn share_args(aggs: &[AggSpec], width: usize) -> (Vec<BE>, Vec<AggSpec>) {
+    use super::expr::K;
+    fn walk(e: &BE, seen: &mut Vec<(String, usize, BE)>) {
+        if let K::Arith(_, l, r) = &e.k {
+            walk(l, seen);
+            walk(r, seen);
+            let key = format!("{e:?}");
+            match seen.iter_mut().find(|(k, ..)| *k == key) {
+                Some(x) => x.1 += 1,
+                None => seen.push((key, 1, e.clone())),
+            }
+        }
+    }
+    fn rewrite(e: &BE, shared: &[(String, BE)], width: usize, skip_self: bool) -> BE {
+        if let K::Arith(op, l, r) = &e.k {
+            if !skip_self {
+                let key = format!("{e:?}");
+                if let Some(j) = shared.iter().position(|(k, _)| *k == key) {
+                    return BE { k: K::Col(width + j), ty: e.ty, db: e.db.clone() };
+                }
+            }
+            return BE {
+                k: K::Arith(*op, Box::new(rewrite(l, shared, width, false)), Box::new(rewrite(r, shared, width, false))),
+                ty: e.ty,
+                db: e.db.clone(),
+            };
+        }
+        e.clone()
+    }
+    let mut seen = Vec::new();
+    for a in aggs {
+        if let Some(e) = &a.arg {
+            walk(e, &mut seen);
+        }
+    }
+    // Children are walked first, so a shared subexpression precedes any
+    // shared one containing it.
+    let shared: Vec<(String, BE)> = seen.into_iter().filter(|(_, n, _)| *n >= 2).map(|(k, _, e)| (k, e)).collect();
+    if shared.is_empty() || width == 0 {
+        return (Vec::new(), aggs.to_vec());
+    }
+    let extra: Vec<BE> = shared.iter().map(|(_, e)| rewrite(e, &shared, width, true)).collect();
+    let aggs = aggs
+        .iter()
+        .map(|a| AggSpec { arg: a.arg.as_ref().map(|e| rewrite(e, &shared, width, false)), ..a.clone() })
+        .collect();
+    (extra, aggs)
 }
 
 /// The output rows of merged groups: their keys, then each aggregate.

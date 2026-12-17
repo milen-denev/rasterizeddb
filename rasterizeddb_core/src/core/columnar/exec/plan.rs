@@ -262,6 +262,92 @@ struct Rel {
 }
 
 /// What a planned query gives its reader.
+/// Rewrites over a whole plan: a semi or anti join on the result of a join
+/// whose keys come from one input moves down onto that input, so that it
+/// cuts the rows before the join and not after (TPC-H Q18's `IN`).
+pub fn optimize(plan: Plan) -> Plan {
+    let rec = |p: Box<Plan>| Box::new(optimize(*p));
+    match plan {
+        Plan::Join { left, right, kind, lkeys, rkeys, residual } => {
+            let left = rec(left);
+            let right = rec(right);
+            if matches!(kind, JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware) {
+                match push_semi(*left, *right, kind, lkeys, rkeys, residual) {
+                    Ok(p) => p,
+                    Err((left, right, lkeys, rkeys, residual)) => Plan::Join {
+                        left: Box::new(left),
+                        right: Box::new(right),
+                        kind,
+                        lkeys,
+                        rkeys,
+                        residual,
+                    },
+                }
+            } else {
+                Plan::Join { left, right, kind, lkeys, rkeys, residual }
+            }
+        }
+        Plan::Filter { input, pred } => Plan::Filter { input: rec(input), pred },
+        Plan::Project { input, exprs } => Plan::Project { input: rec(input), exprs },
+        Plan::Agg { input, keys, aggs } => Plan::Agg { input: rec(input), keys, aggs },
+        Plan::Sort { input, keys } => Plan::Sort { input: rec(input), keys },
+        Plan::Limit { input, limit, offset } => Plan::Limit { input: rec(input), limit, offset },
+        Plan::Distinct { input } => Plan::Distinct { input: rec(input) },
+        Plan::Union { inputs, all } => Plan::Union { inputs: inputs.into_iter().map(optimize).collect(), all },
+        p @ (Plan::Scan { .. } | Plan::One) => p,
+    }
+}
+
+type Unpushed = (Plan, Plan, Vec<BE>, Vec<BE>, Option<BE>);
+
+/// `left SEMI right` with `left` an inner join (or a left join, on its
+/// preserved side): the semi join goes onto the input its keys read.
+fn push_semi(left: Plan, right: Plan, kind: JoinKind, lkeys: Vec<BE>, rkeys: Vec<BE>, residual: Option<BE>) -> Result<Plan, Unpushed> {
+    let Plan::Join { left: a, right: b, kind: jk, lkeys: jl, rkeys: jr, residual: jres } = left else {
+        return Err((left, right, lkeys, rkeys, residual));
+    };
+    let wa = a.shape().len();
+    let wl = wa + b.shape().len();
+    let mut cols = Vec::new();
+    for k in &lkeys {
+        k.columns(&mut cols);
+    }
+    if let Some(r) = &residual {
+        let mut rc = Vec::new();
+        r.columns(&mut rc);
+        cols.extend(rc.into_iter().filter(|c| *c < wl));
+    }
+    let in_a = !cols.is_empty() && cols.iter().all(|c| *c < wa);
+    let in_b = !cols.is_empty() && cols.iter().all(|c| *c >= wa) && jk == JoinKind::Inner;
+    if !matches!(jk, JoinKind::Inner | JoinKind::Left) || !(in_a || in_b) {
+        let left = Plan::Join { left: a, right: b, kind: jk, lkeys: jl, rkeys: jr, residual: jres };
+        return Err((left, right, lkeys, rkeys, residual));
+    }
+    if in_a {
+        // The pair batch is a's columns then right's: right's move down by
+        // b's width.
+        let wb = wl - wa;
+        let residual = residual.map(|r| r.remap(&|c| if c < wl { c } else { c - wb }));
+        let a2 = optimize_semi(*a, right, kind, lkeys, rkeys, residual);
+        Ok(Plan::Join { left: Box::new(a2), right: b, kind: jk, lkeys: jl, rkeys: jr, residual: jres })
+    } else {
+        let lkeys = lkeys.iter().map(|k| k.remap(&|c| c - wa)).collect();
+        let residual = residual.map(|r| r.remap(&|c| c - wa));
+        let b2 = optimize_semi(*b, right, kind, lkeys, rkeys, residual);
+        Ok(Plan::Join { left: a, right: Box::new(b2), kind: jk, lkeys: jl, rkeys: jr, residual: jres })
+    }
+}
+
+/// A semi join over `left`, pushed further down when it can be.
+fn optimize_semi(left: Plan, right: Plan, kind: JoinKind, lkeys: Vec<BE>, rkeys: Vec<BE>, residual: Option<BE>) -> Plan {
+    match push_semi(left, right, kind, lkeys, rkeys, residual) {
+        Ok(p) => p,
+        Err((left, right, lkeys, rkeys, residual)) => {
+            Plan::Join { left: Box::new(left), right: Box::new(right), kind, lkeys, rkeys, residual }
+        }
+    }
+}
+
 pub struct Planned {
     pub plan: Plan,
     pub names: Vec<String>,
