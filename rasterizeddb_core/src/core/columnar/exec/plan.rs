@@ -140,11 +140,17 @@ pub struct SortKey {
     pub nulls_first: bool,
 }
 
+#[derive(Clone)]
 pub enum Plan {
     Scan { table: std::sync::Arc<TableMeta>, cols: Vec<usize>, filter: Option<BE> },
     Filter { input: Box<Plan>, pred: BE },
     Project { input: Box<Plan>, exprs: Vec<BE> },
     Join { left: Box<Plan>, right: Box<Plan>, kind: JoinKind, lkeys: Vec<BE>, rkeys: Vec<BE>, residual: Option<BE> },
+    /// Several EXISTS and NOT EXISTS over one table, joined to the left rows
+    /// by one key: kept are the left rows for which every test holds. A
+    /// test is whether there is to be a match (EXISTS), and what beside the
+    /// key makes one, over the left columns and then the right ones.
+    Exists { left: Box<Plan>, right: Box<Plan>, lkeys: Vec<BE>, rkeys: Vec<BE>, tests: Vec<(bool, Option<BE>)> },
     Agg { input: Box<Plan>, keys: Vec<BE>, aggs: Vec<AggSpec> },
     Sort { input: Box<Plan>, keys: Vec<SortKey> },
     Limit { input: Box<Plan>, limit: Option<u64>, offset: u64 },
@@ -166,6 +172,7 @@ impl Plan {
                 input.shape()
             }
             Plan::Project { exprs, .. } => exprs.iter().map(|e| (e.ty, e.db.clone())).collect(),
+            Plan::Exists { left, .. } => left.shape(),
             Plan::Join { left, right, kind, .. } => {
                 let mut s = left.shape();
                 if matches!(kind, JoinKind::Inner | JoinKind::Left | JoinKind::Cross) {
@@ -320,8 +327,11 @@ pub fn optimize(plan: Plan) -> Plan {
                     },
                 }
             } else {
-                Plan::Join { left, right, kind, lkeys, rkeys, residual }
+                one_scan(Plan::Join { left, right, kind, lkeys, rkeys, residual })
             }
+        }
+        Plan::Exists { left, right, lkeys, rkeys, tests } => {
+            Plan::Exists { left: rec(left), right: rec(right), lkeys, rkeys, tests }
         }
         Plan::Filter { input, pred } => Plan::Filter { input: rec(input), pred },
         Plan::Project { input, exprs } => Plan::Project { input: rec(input), exprs },
@@ -331,6 +341,88 @@ pub fn optimize(plan: Plan) -> Plan {
         Plan::Distinct { input } => Plan::Distinct { input: rec(input) },
         Plan::Union { inputs, all } => Plan::Union { inputs: inputs.into_iter().map(optimize).collect(), all },
         p @ (Plan::Scan { .. } | Plan::One | Plan::Shared { .. }) => p,
+    }
+}
+
+/// A table read as the right side of an EXISTS: the table column of each
+/// output, and the filter over table columns.
+fn plain_scan(p: &Plan) -> Option<(&std::sync::Arc<TableMeta>, Vec<usize>, Option<BE>)> {
+    match p {
+        Plan::Scan { table, cols, filter } => Some((table, cols.clone(), filter.as_ref().map(|f| f.remap(&|i| cols[i])))),
+        Plan::Project { input, exprs } => {
+            let (table, cols, filter) = plain_scan(input)?;
+            let cols = exprs.iter().map(|e| if let K::Col(i) = e.k { Some(cols[i]) } else { None }).collect::<Option<_>>()?;
+            Some((table, cols, filter))
+        }
+        _ => None,
+    }
+}
+
+/// An EXISTS or a NOT EXISTS over the result of another, of the same table
+/// by the same key (TPC-H Q21): one [`Plan::Exists`] that reads the table
+/// once. Each test takes its own filter along; the scan keeps the rows that
+/// pass any of them.
+fn one_scan(plan: Plan) -> Plan {
+    let Plan::Join { left, right, kind, lkeys, rkeys, residual } = plan else { return plan };
+    let whole = |left, right, rkeys, residual| Plan::Join { left, right, kind, lkeys: lkeys.clone(), rkeys, residual };
+    if !matches!(kind, JoinKind::Semi | JoinKind::Anti) {
+        return whole(left, right, rkeys, residual);
+    }
+    let width = left.shape().len();
+    let same_keys = |other: &[BE]| format!("{other:?}") == format!("{lkeys:?}");
+    let merged = (|| {
+        // The tests already there: those of one join, or of several.
+        let (below, r, rk, tests) = match &*left {
+            Plan::Join { left, right, kind: k @ (JoinKind::Semi | JoinKind::Anti), lkeys: lk, rkeys, residual }
+                if same_keys(lk) =>
+            {
+                (left, right, rkeys, vec![(*k == JoinKind::Semi, residual.clone())])
+            }
+            Plan::Exists { left, right, lkeys: lk, rkeys, tests } if same_keys(lk) => (left, right, rkeys, tests.clone()),
+            _ => return None,
+        };
+        let (ta, ca, fa) = plain_scan(r)?;
+        let (tb, cb, fb) = plain_scan(&right)?;
+        if !std::sync::Arc::ptr_eq(ta, tb) {
+            return None;
+        }
+        let keys_at = |keys: &[BE], cols: &[usize]| keys.iter().map(|k| format!("{:?}", k.remap(&|i| cols[i]))).collect::<Vec<_>>();
+        if keys_at(rk, &ca) != keys_at(&rkeys, &cb) {
+            return None;
+        }
+        let mut cols: Vec<usize> = ca.iter().chain(&cb).copied().collect();
+        fa.iter().chain(&fb).for_each(|f| f.columns(&mut cols));
+        cols.sort_unstable();
+        cols.dedup();
+        let at = |c: usize| cols.binary_search(&c).expect("every column read is in the list");
+        // A test over (left, its own right columns), and its filter over
+        // table columns, as one over (left, `cols`).
+        let test = |residual: &Option<BE>, own: &[usize], filter: &Option<BE>| {
+            let mut parts = Vec::new();
+            parts.extend(filter.as_ref().map(|f| f.remap(&|c| width + at(c))));
+            parts.extend(residual.as_ref().map(|r| r.remap(&|i| if i < width { i } else { width + at(own[i - width]) })));
+            and_all(parts)
+        };
+        // Tests of an `Exists` carry their filters already.
+        let single = matches!(&*left, Plan::Join { .. });
+        let mut all: Vec<(bool, Option<BE>)> =
+            tests.iter().map(|(has, r)| (*has, test(r, &ca, if single { &fa } else { &None }))).collect();
+        all.push((kind == JoinKind::Semi, test(&residual, &cb, &fb)));
+        let filter = match (&fa, &fb) {
+            (Some(a), Some(b)) => Some(BE::new(K::Or(vec![a.remap(&at), b.remap(&at)]), Ty::Bool)),
+            _ => None,
+        };
+        Some(Plan::Exists {
+            left: below.clone(),
+            rkeys: rkeys.iter().map(|k| k.remap(&|i| at(cb[i]))).collect(),
+            right: Box::new(Plan::Scan { table: ta.clone(), cols: cols.clone(), filter }),
+            lkeys: lkeys.clone(),
+            tests: all,
+        })
+    })();
+    match merged {
+        Some(p) => p,
+        None => whole(left, right, rkeys, residual),
     }
 }
 
@@ -1820,6 +1912,7 @@ fn scales_of(plan: &Plan) -> Vec<Option<u32>> {
         Plan::One => Vec::new(),
         Plan::Union { inputs, .. } => inputs.first().map(scales_of).unwrap_or_default(),
         Plan::Shared { plan, .. } => scales_of(plan),
+        Plan::Exists { left, .. } => scales_of(left),
     }
 }
 

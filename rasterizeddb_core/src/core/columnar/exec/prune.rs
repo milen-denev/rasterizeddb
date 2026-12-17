@@ -92,6 +92,24 @@ fn prune(plan: Plan, need: &[usize]) -> Plan {
             let (left, right) = (Box::new(prune(*left, &lhave)), Box::new(prune(*right, &rhave)));
             pick(Plan::Join { left, right, kind, lkeys, rkeys, residual }, &have, need)
         }
+        Plan::Exists { left, right, lkeys, rkeys, tests } => {
+            let width = left.shape().len();
+            let mut both = need.to_vec();
+            tests.iter().filter_map(|(_, t)| t.as_ref()).for_each(|t| t.columns(&mut both));
+            let (l, r): (Vec<usize>, Vec<usize>) = both.into_iter().partition(|i| *i < width);
+            let r: Vec<usize> = r.into_iter().map(|i| i - width).collect();
+            let (lhave, rhave) = (reads(&lkeys, &l), reads(&rkeys, &r));
+            let mut have = lhave.clone();
+            have.extend(rhave.iter().map(|i| i + width));
+            let node = Plan::Exists {
+                lkeys: lkeys.iter().map(|k| moved(k, &lhave)).collect(),
+                rkeys: rkeys.iter().map(|k| moved(k, &rhave)).collect(),
+                tests: tests.into_iter().map(|(has, t)| (has, t.map(|t| moved(&t, &have)))).collect(),
+                left: Box::new(prune(*left, &lhave)),
+                right: Box::new(prune(*right, &rhave)),
+            };
+            pick(node, &lhave, need)
+        }
         // Every key stays: the groups are by all of them.
         Plan::Agg { input, keys, aggs } => {
             let mut have: Vec<usize> = (0..keys.len()).collect();

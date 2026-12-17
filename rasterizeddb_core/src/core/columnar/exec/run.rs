@@ -110,6 +110,7 @@ pub fn run(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
         Plan::One => "One".into(),
         Plan::Shared { .. } => "Shared".into(),
         Plan::Union { .. } => "Union".into(),
+        Plan::Exists { tests, .. } => format!("Exists ({} tests)", tests.len()),
     };
     log::warn!(
         "columnar trace: {}{what}: {rows} rows in {:.1} ms",
@@ -197,6 +198,10 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
             group_by(input, &keys, &[], ctx)
         }
         Plan::Agg { input, keys, aggs } => group_by(input, keys, aggs, ctx),
+        Plan::Exists { left, right, lkeys, rkeys, tests } => {
+            let left = Batch::concat(run(left, ctx)?, &left.shape());
+            exists(left, right, lkeys, rkeys, tests, ctx)
+        }
         Plan::Join { left, right, kind, lkeys, rkeys, residual } => {
             let (kind, residual) = (*kind, residual.as_ref());
             let lshape = left.shape();
@@ -239,6 +244,52 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
             join(lb, rb, &lshape, &rshape, kind, lkeys, rkeys, residual)
         }
     }
+}
+
+/// [`Plan::Exists`]: the right side read once, every test marking the left
+/// rows it finds a match for.
+fn exists(
+    left: Batch,
+    right: &Plan,
+    lkeys: &[BE],
+    rkeys: &[BE],
+    tests: &[(bool, Option<BE>)],
+    ctx: &Ctx,
+) -> Result<Vec<Batch>, String> {
+    if left.rows == 0 {
+        return Ok(Vec::new());
+    }
+    let table = RowTable::new(&left, lkeys)?;
+    let matched: Vec<Vec<AtomicBool>> =
+        tests.iter().map(|_| (0..left.rows).map(|_| AtomicBool::new(false)).collect()).collect();
+    let take = |b: Batch| -> Result<(), String> {
+        let pairs = table.pairs(&left, &b, rkeys)?;
+        for ((_, test), matched) in tests.iter().zip(&matched) {
+            let (mut li, mut ri) = (pairs.build.clone(), pairs.probe.clone());
+            // What has a match needs no second one.
+            let open: Vec<bool> = li.iter().map(|l| !matched[*l as usize].load(Ordering::Relaxed)).collect();
+            keep(&open, &mut li, &mut ri);
+            if let Some(test) = test
+                && !li.is_empty()
+            {
+                keep(&meets(test, &left, &li, &b, &ri)?, &mut li, &mut ri);
+            }
+            li.iter().for_each(|l| matched[*l as usize].store(true, Ordering::Relaxed));
+        }
+        Ok(())
+    };
+    if !RAW.load(Ordering::Relaxed) && streams(right) {
+        let s = stream(right, ctx, key_tests(&table, &left, lkeys, rkeys))?;
+        try_par((0..s.pieces).collect(), |i| (s.make)(i, &mut |b| take(b)))?;
+        if let Some(tail) = &s.tail {
+            tail(&mut |b| take(b))?;
+        }
+    } else {
+        try_par(run(right, ctx)?, take)?;
+    }
+    let held = |i: &u32| tests.iter().zip(&matched).all(|((has, _), m)| m[*i as usize].load(Ordering::Relaxed) == *has);
+    let kept: Vec<u32> = (0..left.rows as u32).filter(held).collect();
+    Ok(vec![left.gather(&kept)])
 }
 
 /// GROUP BY over a plan's rows. One that comes in pieces (a scan, filtered,
