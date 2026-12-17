@@ -1610,6 +1610,27 @@ fn aggregate(batches: Vec<Batch>, keys: &[BE], aggs: &[AggSpec]) -> Result<Batch
     aggregate_pieces(n, &make, width, keys, aggs)
 }
 
+/// Rows an operator takes at a time from a larger batch, so that the
+/// columns it computes for them stay in cache.
+const MORSEL: usize = 4096;
+
+/// `b` cut into batches of [`MORSEL`] rows, each copied out as it is
+/// taken (`b` itself when it is no larger).
+fn morsels(b: Batch) -> impl Iterator<Item = Batch> {
+    let rows = b.rows;
+    let n = rows.div_ceil(MORSEL).max(1);
+    let mut whole = Some(b);
+    (0..n).map(move |k| {
+        if n == 1 {
+            return whole.take().expect("one morsel");
+        }
+        let w = whole.as_ref().expect("the batch is kept until the last morsel");
+        let start = k * MORSEL;
+        let idx: Vec<u32> = (start as u32..(start + MORSEL).min(rows) as u32).collect();
+        w.gather(&idx)
+    })
+}
+
 /// GROUP BY over `pieces` batches, piece `i` made by `make(i)` in the
 /// worker that folds it; `width` is their column count.
 fn aggregate_pieces(
@@ -1629,88 +1650,92 @@ fn aggregate_pieces(
     let aggs_in: &[AggSpec] = &cse_aggs;
     // MIN and MAX share one accumulator kind; which one is the spec's.
     let mut partials: Vec<Partial> = try_par((0..pieces).collect(), |i| {
-        let mut b = make(i)?;
-        for e in &shared {
-            let c = eval(e, &b)?.into_col(b.rows);
-            b.cols.push(c);
-        }
         let aggs = aggs_in;
         let mut p = Partial::new(aggs);
-        let kc = eval_cols(&b, keys)?;
-        let mut gid = Vec::with_capacity(b.rows);
-        if global {
-            if b.rows > 0 {
-                p.keys.push(Vec::new());
-                gid.resize(b.rows, 0);
+        // A morsel at a time: what each one computes stays in cache.
+        for mut b in morsels(make(i)?) {
+            for e in &shared {
+                let c = eval(e, &b)?.into_col(b.rows);
+                b.cols.push(c);
             }
-        } else if int_key && let Data::I64(v) = &kc[0].data {
-            let c = &kc[0];
-            // Rows stored in key order (lineitem by order) repeat the last
-            // row's key: its group, with no lookup.
-            let mut last: Option<(i64, u32)> = None;
-            for (i, x) in v.iter().enumerate() {
-                let n = p.keys.len() as u32;
-                let g = if c.is_null(i) {
-                    *p.inull.get_or_insert(n)
-                } else if let Some((k, g)) = last
-                    && k == *x
-                {
-                    g
-                } else {
-                    let g = *p.imap.entry(*x).or_insert(n);
-                    last = Some((*x, g));
-                    g
-                };
-                if g == n {
-                    // The key is the map's (`Key::Int`); nothing kept per group.
-                    p.keys.push(Vec::new());
+            let kc = eval_cols(&b, keys)?;
+            let mut gid = Vec::with_capacity(b.rows);
+            if global {
+                if b.rows > 0 {
+                    if p.keys.is_empty() {
+                        p.keys.push(Vec::new());
+                    }
+                    gid.resize(b.rows, 0);
                 }
-                gid.push(g);
-            }
-        } else if let Some(packed) = pack_keys(&kc, b.rows) {
-            for (i, x) in packed.iter().enumerate() {
-                let n = p.keys.len() as u32;
-                let g = *p.pmap.entry(*x).or_insert(n);
-                if g == n {
-                    p.keys.push(kc.iter().map(|c| c.scalar(i)).collect());
+            } else if int_key && let Data::I64(v) = &kc[0].data {
+                let c = &kc[0];
+                // Rows stored in key order (lineitem by order) repeat the last
+                // row's key: its group, with no lookup.
+                let mut last: Option<(i64, u32)> = None;
+                for (i, x) in v.iter().enumerate() {
+                    let n = p.keys.len() as u32;
+                    let g = if c.is_null(i) {
+                        *p.inull.get_or_insert(n)
+                    } else if let Some((k, g)) = last
+                        && k == *x
+                    {
+                        g
+                    } else {
+                        let g = *p.imap.entry(*x).or_insert(n);
+                        last = Some((*x, g));
+                        g
+                    };
+                    if g == n {
+                        // The key is the map's (`Key::Int`); nothing kept per group.
+                        p.keys.push(Vec::new());
+                    }
+                    gid.push(g);
                 }
-                gid.push(g);
-            }
-        } else {
-            let mut k = Vec::new();
-            for i in 0..b.rows {
-                k.clear();
-                encode_row_key(&kc, i, &mut k, true);
-                let n = p.map.len() as u32;
-                let g = *p.map.entry_ref(&k[..]).or_insert(n);
-                if g == n {
-                    p.keys.push(kc.iter().map(|c| c.scalar(i)).collect());
+            } else if let Some(packed) = pack_keys(&kc, b.rows) {
+                for (i, x) in packed.iter().enumerate() {
+                    let n = p.keys.len() as u32;
+                    let g = *p.pmap.entry(*x).or_insert(n);
+                    if g == n {
+                        p.keys.push(kc.iter().map(|c| c.scalar(i)).collect());
+                    }
+                    gid.push(g);
                 }
-                gid.push(g);
+            } else {
+                let mut k = Vec::new();
+                for i in 0..b.rows {
+                    k.clear();
+                    encode_row_key(&kc, i, &mut k, true);
+                    let n = p.map.len() as u32;
+                    let g = *p.map.entry_ref(&k[..]).or_insert(n);
+                    if g == n {
+                        p.keys.push(kc.iter().map(|c| c.scalar(i)).collect());
+                    }
+                    gid.push(g);
+                }
             }
-        }
-        let groups = p.keys.len();
-        for (acc, spec) in p.accs.iter_mut().zip(aggs) {
-            acc.grow(groups);
-            let arg = spec.arg.as_ref().map(|a| eval_col(a, &b)).transpose()?;
-            match (&spec.f, acc) {
-                (AggF::Max, Acc::Max(v)) => {
-                    if let Some(c) = &arg {
-                        for (i, g) in gid.iter().enumerate() {
-                            if c.is_null(i) {
-                                continue;
-                            }
-                            let s = c.scalar(i);
-                            let slot = &mut v[*g as usize];
-                            if slot.is_null()
-                                || scalar_cmp(&s, slot, padded(&c.db)).is_some_and(|o| o == std::cmp::Ordering::Greater)
-                            {
-                                *slot = s;
+            let groups = p.keys.len();
+            for (acc, spec) in p.accs.iter_mut().zip(aggs) {
+                acc.grow(groups);
+                let arg = spec.arg.as_ref().map(|a| eval_col(a, &b)).transpose()?;
+                match (&spec.f, acc) {
+                    (AggF::Max, Acc::Max(v)) => {
+                        if let Some(c) = &arg {
+                            for (i, g) in gid.iter().enumerate() {
+                                if c.is_null(i) {
+                                    continue;
+                                }
+                                let s = c.scalar(i);
+                                let slot = &mut v[*g as usize];
+                                if slot.is_null()
+                                    || scalar_cmp(&s, slot, padded(&c.db)).is_some_and(|o| o == std::cmp::Ordering::Greater)
+                                {
+                                    *slot = s;
+                                }
                             }
                         }
                     }
+                    (_, acc) => acc.update(&gid, arg.as_deref()),
                 }
-                (_, acc) => acc.update(&gid, arg.as_deref()),
             }
         }
         Ok(p)
