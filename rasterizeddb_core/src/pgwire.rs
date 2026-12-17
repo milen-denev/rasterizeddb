@@ -12435,7 +12435,11 @@ where
     #[cfg(feature = "columnar")]
     if catalog.is_none()
         && crate::core::columnar::exec::may_answer(stmt)
-        && let Some(answer) = Box::pin(crate::core::columnar::exec::try_run_described(database, stmt)).await
+        && let Some(answer) = Box::pin(crate::core::columnar::exec::try_run_described(
+            database,
+            stmt,
+            state.current_tx().unwrap_or(crate::core::mvcc::transaction::FROZEN_TX),
+        )).await
     {
         return match answer {
             Ok(d) => {

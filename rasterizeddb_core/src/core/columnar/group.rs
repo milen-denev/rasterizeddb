@@ -11,6 +11,9 @@
 //! - `DROP` (kind 2): group id and the transaction that removed it (a
 //!   compaction or a DROP of the data). A group is visible to a snapshot
 //!   that sees its creator and does not see its dropper.
+//! - `CHANGED` (kind 3): group id. Some of its rows were deleted or updated
+//!   since it was frozen, or were dead when it was: the table's pointer file
+//!   says which (`super::store::Changes`).
 //!
 //! Records are framed by [`crate::core::framed_log`] (length, CRC, torn-tail
 //! rule), one append-only file per table.
@@ -27,13 +30,14 @@ pub const GROUP_BYTES: usize = 64 << 20;
 
 pub const KIND_ADD: u8 = 1;
 pub const KIND_DROP: u8 = 2;
+pub const KIND_CHANGED: u8 = 3;
 pub const LAYOUT: u8 = 1;
 
 pub const FORMAT: Format = Format {
     name: "columnar manifest",
     max_record_len: 16 << 20,
     layout: LAYOUT,
-    known_kind: |k| k == KIND_ADD || k == KIND_DROP,
+    known_kind: |k| matches!(k, KIND_ADD | KIND_DROP | KIND_CHANGED),
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -59,7 +63,13 @@ pub struct GroupMeta {
     /// in the group, in slot order; the rows past the last group's range are
     /// the table's unfrozen tail.
     pub first_slot: u64,
+    ///
+    /// Row `i` is slot `first_slot + i`'s. A slot that held no live row when
+    /// the group was frozen has a row all the same, whose values mean
+    /// nothing, and the group is then `changed`.
     pub slots: u64,
+    /// Whether some rows are not the group's to give any more.
+    pub changed: bool,
     /// Per column, the schema field's write order it holds, so an ALTER of
     /// the table never misreads an older group.
     pub fields: Vec<u64>,
@@ -152,6 +162,12 @@ pub fn drop_record(id: u64, tx: u64) -> Vec<u8> {
     let mut b = framed_log::begin(KIND_DROP, LAYOUT);
     put_u64(&mut b, id);
     put_u64(&mut b, tx);
+    framed_log::finish(&FORMAT, b).expect("fixed size")
+}
+
+pub fn changed_record(id: u64) -> Vec<u8> {
+    let mut b = framed_log::begin(KIND_CHANGED, LAYOUT);
+    put_u64(&mut b, id);
     framed_log::finish(&FORMAT, b).expect("fixed size")
 }
 
@@ -267,9 +283,15 @@ impl Manifest {
                         dropped_tx: None,
                         first_slot,
                         slots,
+                        changed: false,
                         fields,
                         columns,
                     });
+                }
+                KIND_CHANGED => {
+                    let id = c.u64()?;
+                    let g = groups.iter_mut().find(|g| g.id == id).ok_or(format!("change of unknown row group {id}"))?;
+                    g.changed = true;
                 }
                 KIND_DROP => {
                     let id = c.u64()?;
@@ -312,7 +334,8 @@ mod tests {
             created_tx: 42,
             dropped_tx: None,
             first_slot: 0,
-            slots: 104,
+            slots: 100,
+            changed: false,
             fields: vec![3, 7],
             columns: metas,
         };
@@ -321,6 +344,8 @@ mod tests {
         let mut g2 = g.clone();
         g2.id = 2;
         log.extend(add_record(&g2).unwrap());
+        log.extend(changed_record(2));
+        g2.changed = true;
         let full = log.len();
         log.extend_from_slice(&[7, 0, 0]); // torn tail
         let m = Manifest::replay(&log).unwrap();
@@ -332,7 +357,7 @@ mod tests {
         assert_eq!(m.groups[0].columns[0].stats.int_range, Some((0, 99)));
         assert_eq!(m.groups[1].fields, vec![3, 7]);
         // Group 1 is dropped: only group 2 counts toward the frozen slots.
-        assert_eq!(m.frozen_slots(), 104);
+        assert_eq!(m.frozen_slots(), 100);
         assert_eq!(m.live().count(), 1);
     }
 }

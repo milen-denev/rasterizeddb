@@ -27109,6 +27109,7 @@ async fn execute_with_need_inner(
         && let Some(answer) = Box::pin(crate::core::columnar::exec::try_run(
             &database,
             &data.query,
+            tx,
             query_output_scales(&query, &database),
         ))
         .await

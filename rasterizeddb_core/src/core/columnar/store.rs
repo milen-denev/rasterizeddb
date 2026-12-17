@@ -20,10 +20,16 @@
 //! or neither is.
 //!
 //! Freezing walks the pointer file from the first slot no group covers and
-//! stops at the first row some snapshot could still disagree about (one in
-//! flight, or committed after the oldest running transaction began): a
-//! group always covers one contiguous run of slots, and the rows past the
+//! stops at the first row some snapshot does not see yet (one in flight, or
+//! committed after the oldest running transaction began): a group always
+//! covers one contiguous run of slots, a row for each, and the rows past the
 //! last group are the unfrozen tail the engine reads from the row file.
+//!
+//! A row group is never rewritten. An UPDATE or DELETE stamps the row's
+//! pointer as in any table, and notes the row as changed ([`Changes`]): a
+//! scan leaves it out of its group, and the query reads it, if its snapshot
+//! sees it, where its pointer says ([`view`]). A change costs that note, and
+//! the groups stay.
 
 use std::collections::HashMap;
 use std::io;
@@ -31,12 +37,13 @@ use std::sync::LazyLock;
 
 use rclite::Arc;
 
-use super::chunk::ColumnBuilder;
+use super::chunk::{Column, ColumnBuilder};
 use super::group::{self, GroupMeta, Manifest, GROUP_BYTES, GROUP_ROWS};
 use super::types::{self, Class};
 use crate::core::db_type::DbType;
 use crate::core::mvcc::transaction::{FROZEN_TX, NO_TX};
-use crate::core::row::row_pointer::{RowPointerIterator, ROW_POINTER_RECORD_LEN};
+use crate::core::mvcc::Visibility;
+use crate::core::row::row_pointer::{RowPointer, RowPointerIterator, ROW_POINTER_RECORD_LEN};
 use crate::core::row::schema::SchemaField;
 use crate::core::row::table::Table;
 use crate::core::storage_providers::traits::StorageIO;
@@ -112,149 +119,374 @@ pub struct Frozen {
     pub frozen_slots: u64,
 }
 
-/// Freezes `table`'s settled rows into row groups. A partial group at the
-/// end is written only when it holds at least `min_tail` rows; the rest
-/// stays in the tail for the next freeze. Returns what it wrote.
-pub async fn freeze<S: StorageIO>(table: &Table<S>, min_tail: usize) -> io::Result<Frozen> {
+// ------------------------------------------------------------- changes
+
+/// The rows of one group that are no longer the group's to give.
+#[derive(Clone, Debug, Default)]
+struct Changed {
+    /// A bit for each: left out of every scan of the group.
+    gone: std::sync::Arc<Vec<u64>>,
+    /// Those of them (by row) some snapshot may still see, as their
+    /// pointers say: read from the row file by every query. A query that
+    /// finds one dead for every snapshot strikes it off.
+    ask: std::sync::Arc<Vec<u32>>,
+}
+
+impl Changed {
+    /// Notes row `row` of a group of `rows`; false when it was noted before.
+    fn note(&mut self, row: u32, rows: u32, ask: bool) -> bool {
+        let gone = std::sync::Arc::make_mut(&mut self.gone);
+        gone.resize((rows as usize).div_ceil(64), 0);
+        let (word, bit) = (row as usize / 64, 1u64 << (row % 64));
+        if gone[word] & bit != 0 {
+            return false;
+        }
+        gone[word] |= bit;
+        if ask {
+            std::sync::Arc::make_mut(&mut self.ask).push(row);
+        }
+        true
+    }
+}
+
+/// What this process knows of a table's live row groups and of the rows
+/// changed in them, kept on the table ([`Table::columnar_changes`]).
+///
+/// A change is noted after the row's pointer is stamped and before the
+/// transaction that stamped it can commit ([`note_changes`]). A query takes
+/// its snapshot first and reads this after: a change it does not find here
+/// is one its snapshot does not see either. The group's `CHANGED` record is
+/// on disk before the note: when the table is opened again, the pointers of
+/// a changed group are read to find the rows.
+#[derive(Default)]
+pub struct Changes(tokio::sync::Mutex<State>);
+
+#[derive(Default)]
+struct State {
+    /// The live groups in slot order, once read.
+    groups: Option<Vec<std::sync::Arc<GroupMeta>>>,
+    changed: HashMap<u64, Changed>,
+    /// The manifest's intact bytes, and the next group's id and place.
+    valid_len: usize,
+    next_id: u64,
+    segment_end: u64,
+    /// Slots before this one that no group covers hold no row for anyone:
+    /// the tail starts here where that is past the last group.
+    dead_to: u64,
+}
+
+impl State {
+    /// The live groups, read from the manifest the first time, with the
+    /// changed rows of those that have some.
+    async fn load<S: StorageIO>(&mut self, table: &Table<S>) -> io::Result<()> {
+        if self.groups.is_some() {
+            return Ok(());
+        }
+        let manifest = manifest(&table.io_schema).await?;
+        self.changed.clear();
+        self.dead_to = 0;
+        for g in manifest.live().filter(|g| g.changed) {
+            self.changed.insert(g.id, changed_rows(table, g).await?);
+        }
+        self.valid_len = manifest.valid_len;
+        self.next_id = manifest.next_id();
+        self.segment_end = manifest.segment_end();
+        self.groups = Some(manifest.live().cloned().map(std::sync::Arc::new).collect());
+        Ok(())
+    }
+
+    fn live(&self) -> &[std::sync::Arc<GroupMeta>] {
+        self.groups.as_deref().unwrap_or_default()
+    }
+
+    fn frozen_slots(&self) -> u64 {
+        self.live().last().map_or(0, |g| g.end_slot()).max(self.dead_to)
+    }
+
+    /// The group that covers `slot`.
+    fn covering(&self, slot: u64) -> Option<&std::sync::Arc<GroupMeta>> {
+        let live = self.live();
+        let at = live.partition_point(|g| g.end_slot() <= slot);
+        live.get(at).filter(|g| g.first_slot <= slot)
+    }
+
+    /// Appends `records` to the manifest, and `segment` (at `segment_end`)
+    /// to the segment file, as one transaction.
+    async fn write<S: StorageIO>(&mut self, io_schema: &Arc<S>, records: &[u8], segment: &[u8]) -> io::Result<()> {
+        let man_name = sidecar_name(&**io_schema, MAN_SUFFIX);
+        let man = io_schema.create_new(man_name.clone()).await;
+        if man.get_len().await as usize != self.valid_len {
+            // A torn record no commit finished: cut before anything is
+            // appended after it, or the replay would refuse the intact
+            // record behind it.
+            man.truncate(self.valid_len as u64).await?;
+        }
+        let mut writes = SidecarWrites::default();
+        if !segment.is_empty() {
+            writes.write_at(sidecar_name(&**io_schema, SEG_SUFFIX), self.segment_end, segment);
+        }
+        writes.add(man_name, records);
+        if let Err(e) = writes.commit(&**io_schema).await {
+            // What is on disk is read again before anything else.
+            self.groups = None;
+            return Err(e);
+        }
+        self.valid_len += records.len();
+        self.segment_end += segment.len() as u64;
+        Ok(())
+    }
+}
+
+/// The pointer records of `n` slots from `first`.
+async fn pointers<S: StorageIO>(table: &Table<S>, first: u64, n: usize) -> io::Result<Vec<RowPointer>> {
+    let io = table.io_pointers()?;
+    let mut bytes = vec![0u8; n * ROW_POINTER_RECORD_LEN];
+    io.read_data_into_buffer(&mut (first * ROW_POINTER_RECORD_LEN as u64), &mut bytes).await?;
+    Ok(bytes.chunks_exact(ROW_POINTER_RECORD_LEN).map(|b| RowPointer::from_slice(b.try_into().expect("one record"))).collect())
+}
+
+/// The rows of `g` whose pointers were stamped, or never held a row.
+async fn changed_rows<S: StorageIO>(table: &Table<S>, g: &GroupMeta) -> io::Result<Changed> {
+    let horizon = table.version_horizon();
+    let mut out = Changed::default();
+    for (i, p) in pointers(table, g.first_slot, g.slots as usize).await?.iter().enumerate() {
+        let dead = horizon.is_reclaimable(p.deleted, p.xmin, p.xmax) || p.deleted;
+        if dead || p.xmax != NO_TX {
+            out.note(i as u32, g.rows, !dead);
+        }
+    }
+    Ok(out)
+}
+
+/// Notes that the versions in `slots` were stamped by a transaction still
+/// running: whatever row groups hold them leave them to their pointers from
+/// now on. Called with the stamps in the pointer file and before the
+/// statement's commit.
+pub async fn note_changes<S: StorageIO>(table: &Table<S>, slots: &[u64]) -> io::Result<()> {
+    if !table.schema.special.is_columnar() || slots.is_empty() {
+        return Ok(());
+    }
+    let mut state = table.columnar_changes.0.lock().await;
+    state.load(table).await?;
+    let mut rows: Vec<(u64, u32, u32)> = Vec::with_capacity(slots.len());
+    for slot in slots {
+        if let Some(g) = state.covering(*slot) {
+            rows.push((g.id, (slot - g.first_slot) as u32, g.rows));
+        }
+    }
+    let mut first: Vec<u64> = rows.iter().map(|(id, ..)| *id).filter(|id| !state.changed.contains_key(id)).collect();
+    first.sort_unstable();
+    first.dedup();
+    if !first.is_empty() {
+        let records: Vec<u8> = first.iter().flat_map(|id| group::changed_record(*id)).collect();
+        state.write(&table.io_schema, &records, &[]).await?;
+    }
+    for (id, row, of) in rows {
+        state.changed.entry(id).or_default().note(row, of, true);
+    }
+    Ok(())
+}
+
+// --------------------------------------------------------------- views
+
+/// A table as one query reads it.
+pub struct View {
+    /// The live groups, each with the rows (a bit each) to leave out.
+    pub groups: Vec<(std::sync::Arc<GroupMeta>, Option<std::sync::Arc<Vec<u64>>>)>,
+    /// The rows no group gives: those changed since it was frozen and those
+    /// never frozen, as the query's snapshot sees them: their columns by
+    /// field, at most a group's rows at a time, and how many rows.
+    pub loose: Vec<(Vec<Column>, usize)>,
+    /// Whether a freeze would take enough of them to be worth it.
+    pub freeze: bool,
+}
+
+/// More rows than this outside the row groups are not read for a query: it
+/// is left to the row executor.
+const LOOSE_MOST: u64 = 4 << 20;
+
+/// The table under `visibility`, the snapshot taken before this is called;
+/// `fields` are those whose loose values are wanted. `None` when too many
+/// rows lie outside the groups.
+pub async fn view<S: StorageIO>(table: &Table<S>, visibility: &Visibility, fields: &[SchemaField]) -> io::Result<Option<View>> {
+    // No compaction moves a row while its slot is in hand, and no sweep
+    // gives away the bytes of one.
+    let _gate = table.compaction_gate.read().await;
+    let _reading = table.reading()?;
+    let slots = table.io_pointers()?.get_len().await / ROW_POINTER_RECORD_LEN as u64;
+    let (groups, ask, frozen, freeze) = {
+        let mut state = table.columnar_changes.0.lock().await;
+        state.load(table).await?;
+        if state.live().iter().any(|g| g.rows as u64 != g.slots) {
+            // Written before a group had a row for every slot.
+            return Ok(None);
+        }
+        let groups: Vec<_> = state.live().iter().map(|g| (g.clone(), state.changed.get(&g.id).map(|c| c.gone.clone()))).collect();
+        let ask: Vec<_> = state
+            .live()
+            .iter()
+            .filter_map(|g| Some((g.id, g.first_slot, state.changed.get(&g.id)?.ask.clone())))
+            .filter(|(.., ask)| !ask.is_empty())
+            .collect();
+        let frozen = state.frozen_slots();
+        let freeze = slots.saturating_sub(frozen) >= worth(state.live().last().map(|g| &**g));
+        (groups, ask, frozen, freeze)
+    };
+    let tail = slots.saturating_sub(frozen);
+    if tail + ask.iter().map(|a| a.2.len() as u64).sum::<u64>() > LOOSE_MOST {
+        return Ok(None);
+    }
+    let horizon = table.version_horizon();
+    let mut seen: Vec<RowPointer> = Vec::new();
+    for (id, first, rows) in ask {
+        let mut rows = rows.to_vec();
+        rows.sort_unstable();
+        let mut dead: Vec<u32> = Vec::new();
+        // Rows that lie close together by one read.
+        let mut i = 0;
+        while i < rows.len() {
+            let from = rows[i];
+            let n = rows[i..].iter().take_while(|r| **r - from < 4096).count();
+            let records = pointers(table, first + from as u64, (rows[i + n - 1] - from) as usize + 1).await?;
+            for r in &rows[i..i + n] {
+                let p = &records[(r - from) as usize];
+                if visibility.visible(p.deleted, p.xmin, p.xmax) {
+                    seen.push(p.clone());
+                } else if horizon.is_reclaimable(p.deleted, p.xmin, p.xmax) {
+                    dead.push(*r);
+                }
+            }
+            i += n;
+        }
+        if !dead.is_empty() {
+            let mut state = table.columnar_changes.0.lock().await;
+            if let Some(c) = state.changed.get_mut(&id) {
+                std::sync::Arc::make_mut(&mut c.ask).retain(|r| dead.binary_search(r).is_err());
+            }
+        }
+    }
+    let mut at = frozen;
+    while at < slots {
+        let n = (slots - at).min(16 << 10);
+        seen.extend(pointers(table, at, n as usize).await?.into_iter().filter(|p| visibility.visible(p.deleted, p.xmin, p.xmax)));
+        at += n;
+    }
+    let mut loose = Vec::new();
+    let io_rows = table.io_rows()?.clone();
+    for some in seen.chunks(GROUP_ROWS) {
+        let mut rows = Cells::new(table, fields);
+        if !fields.is_empty() {
+            for p in some {
+                let row = p.fetch_row(io_rows.clone(), &rows.fetch).await.map_err(io::Error::from)?;
+                rows.push(&row)?;
+            }
+        }
+        loose.push((rows.finish().1, some.len()));
+    }
+    Ok(Some(View { groups, loose, freeze }))
+}
+
+/// Rows read from the row file, column by column.
+struct Cells {
+    table: String,
+    fields: Vec<SchemaField>,
+    classes: Vec<Class>,
+    fetch: crate::core::row::row::RowFetch,
+    by_id: HashMap<u32, usize>,
+    builders: Vec<ColumnBuilder>,
+    /// The columns the row in hand had.
+    had: Vec<bool>,
+    rows: usize,
+    bytes: usize,
+}
+
+impl Cells {
+    fn new<S: StorageIO>(table: &Table<S>, fields: &[SchemaField]) -> Cells {
+        let classes: Vec<Class> = fields.iter().map(class_for).collect();
+        Cells {
+            table: table.schema.name.clone(),
+            fetch: crate::core::rql::join::fetch_for(fields, &table.schema.fields),
+            by_id: fields.iter().enumerate().map(|(i, f)| (crate::core::row::row::schema_id_of(f.write_order), i)).collect(),
+            builders: classes.iter().map(|c| ColumnBuilder::new(*c, 0)).collect(),
+            had: vec![false; fields.len()],
+            fields: fields.to_vec(),
+            classes,
+            rows: 0,
+            bytes: 0,
+        }
+    }
+
+    fn push(&mut self, row: &crate::core::row::row::Row) -> io::Result<()> {
+        self.had.fill(false);
+        for c in row.columns.iter() {
+            let Some(&i) = self.by_id.get(&c.schema_id) else { continue };
+            if std::mem::replace(&mut self.had[i], true) {
+                continue;
+            }
+            let bytes = c.data.into_slice();
+            let cell = if c.column_type == DbType::NULL { None } else { Some(bytes) };
+            self.bytes += bytes.len();
+            self.builders[i].push(cell).map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("{}.{}: {e}", self.table, self.fields[i].name))
+            })?;
+        }
+        for (had, b) in self.had.iter().zip(&mut self.builders) {
+            if !had {
+                // A column added after the row was written: NULL.
+                b.push(None).map_err(io::Error::other)?;
+            }
+        }
+        self.rows += 1;
+        Ok(())
+    }
+
+    /// A row that is none: the one before it again, which costs the least
+    /// to store.
+    fn push_filler(&mut self) {
+        self.builders.iter_mut().for_each(ColumnBuilder::repeat);
+        self.rows += 1;
+    }
+
+    fn finish(self) -> (Vec<Class>, Vec<Column>) {
+        (self.classes, self.builders.into_iter().map(ColumnBuilder::finish).collect())
+    }
+}
+
+// --------------------------------------------------------------- freeze
+
+/// A last group of fewer rows is made again with those that came behind it,
+/// so that a table filled a few rows at a time does not end up in as many
+/// groups.
+const SMALL: u32 = GROUP_ROWS as u32 / 2;
+
+/// The rows behind the last row group that make a freeze worth it: an eighth
+/// of that group where it is made again, so that all the times it is cost a
+/// few times its rows and no more. Fewer are read from the row file by each
+/// query.
+fn worth(last: Option<&GroupMeta>) -> u64 {
+    (last.filter(|g| g.rows < SMALL).map_or(0, |g| g.rows as u64) / 8).max(64)
+}
+
+/// Freezes `table`'s settled rows into row groups, the last ones too when
+/// there are enough of them ([`worth`]) or `all` are to go; the rest stays
+/// in the tail for the next freeze. Returns what it wrote.
+pub async fn freeze<S: StorageIO>(table: &Table<S>, all: bool) -> io::Result<Frozen> {
     if !table.schema.special.is_columnar() {
         return Ok(Frozen::default());
     }
-    let io_schema = table.io_schema.clone();
-    let lock = freeze_lock(&io_schema.get_name());
+    let lock = freeze_lock(&table.io_schema.get_name());
     let _held = lock.lock().await;
-
-    let manifest = manifest(&io_schema).await?;
-    let seg_name = sidecar_name(&*io_schema, SEG_SUFFIX);
-    let man_name = sidecar_name(&*io_schema, MAN_SUFFIX);
-    let seg = io_schema.create_new(seg_name.clone()).await;
-    let mut seg_end = seg.get_len().await.max(manifest.segment_end());
-    let man_len = io_schema.create_new(man_name.clone()).await.get_len().await as usize;
-    if man_len != manifest.valid_len {
-        // A torn record no commit finished: cut before anything is appended
-        // after it, or the replay would refuse the intact record behind it.
-        io_schema.create_new(man_name.clone()).await.truncate(manifest.valid_len as u64).await?;
-    }
-
-    let fields = group_fields(&table.schema.fields);
-    if fields.is_empty() {
-        return Ok(Frozen { frozen_slots: manifest.frozen_slots(), ..Default::default() });
-    }
-    let field_list: Vec<SchemaField> = fields.iter().map(|(f, _)| f.clone()).collect();
-    let fetch = crate::core::rql::join::fetch_for(&field_list, &table.schema.fields);
-    let by_id: HashMap<u32, usize> = field_list
-        .iter()
-        .enumerate()
-        .map(|(i, f)| (crate::core::row::row::schema_id_of(f.write_order), i))
-        .collect();
-    let classes: Vec<Class> = fields.iter().map(|(_, c)| *c).collect();
-
-    let horizon = table.version_horizon();
-    let settled = |xmin: u64| xmin == FROZEN_TX || xmin == NO_TX || (horizon.committed(xmin) && xmin < horizon.oldest_active());
-    let created_tx = horizon.oldest_active();
-
-    let io_pointers = table.io_pointers()?.clone();
-    let io_rows = table.io_rows()?.clone();
-    let mut pointers = RowPointerIterator::new(io_pointers).await.map_err(io::Error::from)?;
-    let start_slot = manifest.frozen_slots();
-    pointers.seek_to_byte_position(start_slot * ROW_POINTER_RECORD_LEN as u64).await.map_err(io::Error::from)?;
-
-    let mut next_id = manifest.next_id();
     let mut out = Frozen::default();
-    let mut group_first = start_slot;
-    let mut next_slot = start_slot;
-    let mut builders: Vec<ColumnBuilder> = classes.iter().map(|c| ColumnBuilder::new(*c, GROUP_ROWS)).collect();
-    let mut rows_in = 0usize;
-    let mut bytes_in = 0usize;
-
+    drop_dead(table).await?;
     loop {
-        let item = pointers.next_row_pointer_with_offset().await.map_err(io::Error::from)?;
-        let mut stop = false;
-        if let Some((record_pos, pointer)) = &item {
-            let slot = record_pos / ROW_POINTER_RECORD_LEN as u64;
-            if slot != next_slot {
-                return Err(io::Error::other(format!(
-                    "{}: freeze expected slot {next_slot}, the pointer file gave {slot}",
-                    table.schema.name
-                )));
-            }
-            if horizon.aborted(pointer.xmin) || horizon.is_reclaimable(pointer.deleted, pointer.xmin, pointer.xmax) {
-                // Dead for every snapshot: covered, holds nothing.
-                next_slot += 1;
-            } else if pointer.xmax != NO_TX && !horizon.aborted(pointer.xmax) {
-                // A delete some snapshot may not see yet: not settled.
-                stop = true;
-            } else if !settled(pointer.xmin) {
-                stop = true;
-            } else {
-                let row = pointer.fetch_row(io_rows.clone(), &fetch).await.map_err(io::Error::from)?;
-                let mut seen = vec![false; builders.len()];
-                for c in row.columns.iter() {
-                    let Some(&i) = by_id.get(&c.schema_id) else { continue };
-                    if seen[i] {
-                        continue;
-                    }
-                    seen[i] = true;
-                    let bytes = c.data.into_slice();
-                    let cell = if c.column_type == DbType::NULL { None } else { Some(bytes) };
-                    bytes_in += bytes.len();
-                    builders[i].push(cell).map_err(|e| {
-                        io::Error::new(io::ErrorKind::InvalidData, format!("{}.{}: {e}", table.schema.name, field_list[i].name))
-                    })?;
-                }
-                for (i, was) in seen.iter().enumerate() {
-                    if !was {
-                        // A column added after the row was written: NULL.
-                        builders[i].push(None).map_err(io::Error::other)?;
-                    }
-                }
-                rows_in += 1;
-                next_slot += 1;
-            }
-        }
-        let full = rows_in >= GROUP_ROWS || bytes_in >= GROUP_BYTES;
-        let ending = item.is_none() || stop;
-        if full || (ending && rows_in > 0 && rows_in >= min_tail.max(1)) {
-            let cols: Vec<_> = std::mem::replace(
-                &mut builders,
-                classes.iter().map(|c| ColumnBuilder::new(*c, GROUP_ROWS)).collect(),
-            )
-            .into_iter()
-            .map(ColumnBuilder::finish)
-            .collect();
-            let (bytes, metas) = group::encode_group(&classes, &cols).map_err(io::Error::other)?;
-            let meta = GroupMeta {
-                id: next_id,
-                seg_offset: seg_end,
-                seg_len: bytes.len() as u64,
-                rows: rows_in as u32,
-                created_tx,
-                dropped_tx: None,
-                first_slot: group_first,
-                slots: next_slot - group_first,
-                fields: field_list.iter().map(|f| f.write_order).collect(),
-                columns: metas,
-            };
-            let record = group::add_record(&meta).map_err(io::Error::other)?;
-            let mut writes = SidecarWrites::default();
-            writes.write_at(seg_name.clone(), seg_end, &bytes);
-            writes.add(man_name.clone(), &record);
-            writes.commit(&*io_schema).await?;
-            seg_end += bytes.len() as u64;
-            next_id += 1;
-            out.groups += 1;
-            out.rows += rows_in as u64;
-            group_first = next_slot;
-            rows_in = 0;
-            bytes_in = 0;
-        }
-        if ending {
+        let (rows, more) = freeze_one(table, all).await?;
+        out.groups += (rows > 0) as usize;
+        out.rows += rows as u64;
+        if !more {
             break;
         }
     }
-    out.frozen_slots = group_first;
-    if out.groups > 0 || manifest.live().next().is_some() {
-        set_live(&io_schema.get_name(), true);
-    }
+    out.frozen_slots = table.columnar_changes.0.lock().await.frozen_slots();
     if out.groups > 0 {
         log::info!(
             "columnar: froze {} rows of {} into {} row group(s); tail starts at slot {}",
@@ -267,49 +499,186 @@ pub async fn freeze<S: StorageIO>(table: &Table<S>, min_tail: usize) -> io::Resu
     Ok(out)
 }
 
-/// Per table (by schema file): whether it has live row groups as far as this
-/// process knows. 0 unknown, 1 some, 2 none. Read before every change so a
-/// row-at-a-time UPDATE does not read the manifest per row.
-static LIVE: LazyLock<parking_lot::Mutex<HashMap<String, u8>>> = LazyLock::new(Default::default);
-
-fn set_live(key: &str, some: bool) {
-    LIVE.lock().insert(key.to_string(), if some { 1 } else { 2 });
+/// Drops the row groups none of whose rows any snapshot sees.
+async fn drop_dead<S: StorageIO>(table: &Table<S>) -> io::Result<()> {
+    let _gate = table.compaction_gate.read().await;
+    let mut state = table.columnar_changes.0.lock().await;
+    state.load(table).await?;
+    let dead: Vec<u64> = state
+        .changed
+        .iter()
+        .filter(|(_, c)| c.ask.is_empty())
+        .filter(|(id, c)| {
+            let rows = state.live().iter().find(|g| g.id == **id).map_or(u64::MAX, |g| g.rows as u64);
+            c.gone.iter().map(|w| w.count_ones() as u64).sum::<u64>() == rows
+        })
+        .map(|(id, _)| *id)
+        .collect();
+    if dead.is_empty() {
+        return Ok(());
+    }
+    // That the rows are gone is on disk before their group is.
+    crate::core::vacuum::outcome_barrier(&**table.io_pointers()?, &table.version_horizon())?;
+    let tail = state.frozen_slots();
+    let records: Vec<u8> = dead.iter().flat_map(|id| group::drop_record(*id, 0)).collect();
+    state.write(&table.io_schema, &records, &[]).await?;
+    state.groups.get_or_insert_default().retain(|g| !dead.contains(&g.id));
+    state.changed.retain(|id, _| !dead.contains(id));
+    state.dead_to = tail;
+    Ok(())
 }
 
-/// Drops every live row group of `table`, before a change to rows a group
-/// holds (UPDATE, DELETE, TRUNCATE, ON CONFLICT, compaction): the engine
-/// then declines the table and the row executor answers it, from the row
-/// files the change is made in, until [`freeze`] runs again. Conservative:
-/// a change that rolls back costs a re-freeze, never a wrong answer.
+/// One row group of the tail's settled rows: how many, and whether there may
+/// be more behind them. Compaction waits for one group at most.
+async fn freeze_one<S: StorageIO>(table: &Table<S>, all: bool) -> io::Result<(usize, bool)> {
+    let _gate = table.compaction_gate.read().await;
+    let _reading = table.reading()?;
+    let slots = table.io_pointers()?.get_len().await / ROW_POINTER_RECORD_LEN as u64;
+    // Where the group starts, and the small one before it that it replaces.
+    let (start_slot, frozen, again, least) = {
+        let mut state = table.columnar_changes.0.lock().await;
+        state.load(table).await?;
+        let last = state.live().last();
+        let least = if all { 1 } else { worth(last.map(|g| &**g)) };
+        let frozen = state.frozen_slots();
+        match last.filter(|g| g.rows < SMALL) {
+            Some(g) => (g.first_slot, frozen, Some(g.id), least),
+            None => (frozen, frozen, None, least),
+        }
+    };
+    if slots.saturating_sub(frozen) < least {
+        return Ok((0, false));
+    }
+    let field_list: Vec<SchemaField> = group_fields(&table.schema.fields).into_iter().map(|(f, _)| f).collect();
+    if field_list.is_empty() {
+        return Ok((0, false));
+    }
+    let horizon = table.version_horizon();
+    let settled = |xmin: u64| xmin == FROZEN_TX || xmin == NO_TX || (horizon.committed(xmin) && xmin < horizon.oldest_active());
+    let created_tx = horizon.oldest_active();
+
+    let io_rows = table.io_rows()?.clone();
+    let mut records = RowPointerIterator::new(table.io_pointers()?.clone()).await.map_err(io::Error::from)?;
+    records.seek_to_byte_position(start_slot * ROW_POINTER_RECORD_LEN as u64).await.map_err(io::Error::from)?;
+    let mut first_slot = start_slot;
+    let mut cells = Cells::new(table, &field_list);
+    // Rows that hold something, and those of them no group had.
+    let (mut live, mut new) = (0usize, 0u64);
+    let mut ended = false;
+    while cells.rows < GROUP_ROWS && cells.bytes < GROUP_BYTES {
+        let Some((at, pointer)) = records.next_row_pointer_with_offset().await.map_err(io::Error::from)? else {
+            ended = true;
+            break;
+        };
+        let slot = at / ROW_POINTER_RECORD_LEN as u64;
+        if slot != first_slot + cells.rows as u64 {
+            return Err(io::Error::other(format!(
+                "{}: freeze expected slot {}, the pointer file gave {slot}",
+                table.schema.name,
+                first_slot + cells.rows as u64
+            )));
+        }
+        if horizon.is_reclaimable(pointer.deleted, pointer.xmin, pointer.xmax) || pointer.deleted || horizon.aborted(pointer.xmin) {
+            // Dead for every snapshot. Before the group's first row, the
+            // group starts after it; behind it, it has a row nobody reads.
+            if live == 0 {
+                first_slot = slot + 1;
+            } else {
+                cells.push_filler();
+            }
+            continue;
+        }
+        if !settled(pointer.xmin) {
+            ended = true;
+            break;
+        }
+        // (A version already deleted, for some snapshots or all but the
+        // oldest: in the group, and noted as changed below.)
+        let row = pointer.fetch_row(io_rows.clone(), &cells.fetch).await.map_err(io::Error::from)?;
+        cells.push(&row)?;
+        live += 1;
+        new += (slot >= frozen) as u64;
+    }
+    let rows = cells.rows;
+    if new == 0 || (ended && new < least) {
+        if live == 0 && first_slot > frozen {
+            let mut state = table.columnar_changes.0.lock().await;
+            if state.groups.is_some() && state.frozen_slots() == frozen {
+                state.dead_to = first_slot;
+            }
+        }
+        return Ok((0, false));
+    }
+    // A group says its rows are there with no outcome to ask for: those of
+    // the transactions that wrote them are on disk first.
+    crate::core::vacuum::outcome_barrier(&**table.io_pointers()?, &horizon)?;
+    let (classes, cols) = cells.finish();
+    let (bytes, columns) = group::encode_group(&classes, &cols).map_err(io::Error::other)?;
+
+    let mut state = table.columnar_changes.0.lock().await;
+    state.load(table).await?;
+    if state.frozen_slots() != frozen {
+        // The groups were dropped meanwhile: begin again.
+        return Ok((0, true));
+    }
+    let meta = GroupMeta {
+        id: state.next_id,
+        seg_offset: state.segment_end,
+        seg_len: bytes.len() as u64,
+        rows: rows as u32,
+        created_tx,
+        dropped_tx: None,
+        first_slot,
+        slots: rows as u64,
+        changed: false,
+        fields: field_list.iter().map(|f| f.write_order).collect(),
+        columns,
+    };
+    // A version stamped since it was read above: its writer noted nothing,
+    // for no group had it. One stamped from now on is noted by its writer,
+    // who waits for this lock.
+    let changed = changed_rows(table, &meta).await?;
+    let mut records = again.map_or(Vec::new(), |id| group::drop_record(id, created_tx));
+    records.extend(group::add_record(&meta).map_err(io::Error::other)?);
+    let mut meta = meta;
+    if !changed.gone.is_empty() {
+        records.extend(group::changed_record(meta.id));
+        meta.changed = true;
+    }
+    state.write(&table.io_schema, &records, &bytes).await?;
+    state.next_id += 1;
+    if let Some(id) = again {
+        state.changed.remove(&id);
+        state.groups.get_or_insert_default().retain(|g| g.id != id);
+    }
+    if meta.changed {
+        state.changed.insert(meta.id, changed);
+    }
+    state.groups.get_or_insert_default().push(std::sync::Arc::new(meta));
+    Ok((new as usize, !ended))
+}
+
+/// Drops every live row group of `table`: before its rows move to other
+/// slots (compaction, which holds its gate), and around a change made
+/// outside any transaction, which leaves no stamp. The rows are the tail's
+/// then, until [`freeze`] runs again.
 pub async fn unfreeze<S: StorageIO>(table: &Table<S>) -> io::Result<()> {
     if !table.schema.special.is_columnar() {
         return Ok(());
     }
-    let io_schema = table.io_schema.clone();
-    let key = io_schema.get_name();
-    if LIVE.lock().get(&key) == Some(&2) {
+    let mut state = table.columnar_changes.0.lock().await;
+    state.load(table).await?;
+    let live: Vec<u64> = state.live().iter().map(|g| g.id).collect();
+    if live.is_empty() {
+        state.dead_to = 0;
         return Ok(());
     }
-    let lock = freeze_lock(&key);
-    let _held = lock.lock().await;
-    let manifest = manifest(&io_schema).await?;
-    let live: Vec<u64> = manifest.live().map(|g| g.id).collect();
-    if !live.is_empty() {
-        let man_name = sidecar_name(&*io_schema, MAN_SUFFIX);
-        let man = io_schema.create_new(man_name.clone()).await;
-        if man.get_len().await as usize != manifest.valid_len {
-            man.truncate(manifest.valid_len as u64).await?;
-        }
-        let mut records = Vec::new();
-        for id in &live {
-            records.extend(group::drop_record(*id, 0));
-        }
-        let mut writes = SidecarWrites::default();
-        writes.add(man_name, &records);
-        writes.commit(&*io_schema).await?;
-        log::info!("columnar: {} changed; its {} row group(s) dropped until it is frozen again", table.schema.name, live.len());
-    }
-    set_live(&key, false);
+    let records: Vec<u8> = live.iter().flat_map(|id| group::drop_record(*id, 0)).collect();
+    state.write(&table.io_schema, &records, &[]).await?;
+    state.groups = Some(Vec::new());
+    state.changed.clear();
+    state.dead_to = 0;
+    log::info!("columnar: {} changed; its {} row group(s) dropped until it is frozen again", table.schema.name, live.len());
     Ok(())
 }
 
@@ -336,7 +705,7 @@ pub fn refreeze_soon(table: Arc<Table<crate::core::storage_providers::backend::D
     }
     tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-        if let Err(e) = freeze(&table, 1).await {
+        if let Err(e) = freeze(&table, false).await {
             log::error!("columnar: background freeze of {} failed: {e}", table.schema.name);
         }
         REFREEZING.lock().remove(&key);

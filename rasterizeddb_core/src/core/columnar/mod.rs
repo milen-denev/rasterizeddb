@@ -26,8 +26,8 @@ pub mod types;
 use crate::core::ledger_hooks::WriteKind;
 
 /// Refuses the writes a columnar table does not take yet. Rows are changed
-/// in the table's row files as in any table; a change to rows a row group
-/// holds (UPDATE, DELETE, TRUNCATE, ON CONFLICT, compaction) first drops the
+/// in the table's row files as in any table, and a change to rows a row group
+/// holds is noted beside it ([`store::note_changes`]); compaction drops the
 /// groups ([`store::unfreeze`]), and a later freeze makes them again. An
 /// ALTER that reshapes the table, and moving versions between file sets,
 /// are refused until the groups can follow them.
@@ -59,7 +59,7 @@ pub async fn freeze_after_load(database: &crate::core::database::Database, name:
     if !table.schema.special.is_columnar() {
         return;
     }
-    if let Err(e) = store::freeze(&table, 1).await {
+    if let Err(e) = store::freeze(&table, false).await {
         log::error!("columnar: freezing {name} failed: {e}");
     }
 }

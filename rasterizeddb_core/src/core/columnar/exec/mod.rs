@@ -1,8 +1,10 @@
 //! The vectorised engine for queries over columnar tables (plan §3.4, A3/A4).
 //!
 //! [`try_run`] answers a SELECT when every table it reads is a columnar
-//! table whose rows are all frozen into row groups, and every construct in
-//! it is one the planner knows. Otherwise it answers `None`, and the
+//! table and every construct in it is one the planner knows. Rows are read
+//! from the row groups, and those changed since or not frozen yet from the
+//! table's row files under the statement's snapshot
+//! ([`super::store::view`]). Otherwise it answers `None`, and the
 //! statement runs on the row executor, which reads the same rows from the
 //! table's own row files: a refusal costs time, never correctness.
 //!
@@ -27,9 +29,11 @@ use rclite::Arc;
 use super::sql::ast::*;
 use crate::core::database::Database;
 use crate::core::db_type::DbType;
-use crate::core::row::row_pointer::ROW_POINTER_RECORD_LEN;
-use crate::core::storage_providers::traits::StorageIO;
-use plan::{Catalog, FieldMeta, Planner, TableMeta};
+use super::types::Class;
+use crate::core::mvcc::Visibility;
+use crate::core::mvcc::transaction::TxId;
+use crate::core::row::schema::SchemaField;
+use plan::{Catalog, FieldMeta, Planner, TableGroup, TableMeta};
 use value::*;
 
 static ENABLED: AtomicBool = AtomicBool::new(true);
@@ -72,13 +76,13 @@ fn decline<T>(sql: &str, why: &str) -> Option<T> {
 /// DECIMAL cells at (`executor::query_output_scales`); the engine computes at
 /// [`DECIMAL_SCALE`](crate::core::value_codec::DECIMAL_SCALE) and rounds to
 /// them on the way out. `None` leaves every column at that scale.
-pub async fn try_run(database: &Arc<Database>, sql: &str, scales: Option<Vec<u32>>) -> Option<Result<Vec<u8>, String>> {
+pub async fn try_run(database: &Arc<Database>, sql: &str, tx: TxId, scales: Option<Vec<u32>>) -> Option<Result<Vec<u8>, String>> {
     let scales = match scales {
         Some(s) => Scales::Given(s),
         // Described without scales: every DECIMAL at the engine's.
         None => Scales::Engine,
     };
-    Some(answer(database, sql, Some(scales)).await?.map(|a| a.rows))
+    Some(answer(database, sql, tx, Some(scales)).await?.map(|a| a.rows))
 }
 
 /// A statement's answer with the description it goes out under: the
@@ -134,11 +138,11 @@ pub fn wants(database: &Database, sql: &str) -> bool {
 /// [`try_run`] for a caller that describes the result from what the engine
 /// says (the PostgreSQL protocol's statement path, before the rewrites that
 /// would split the statement): scales as [`plan::output_scales`] gives them.
-pub async fn try_run_described(database: &Arc<Database>, sql: &str) -> Option<Result<Described, String>> {
-    answer(database, sql, None).await
+pub async fn try_run_described(database: &Arc<Database>, sql: &str, tx: TxId) -> Option<Result<Described, String>> {
+    answer(database, sql, tx, None).await
 }
 
-async fn answer(database: &Arc<Database>, sql: &str, given: Option<Scales>) -> Option<Result<Described, String>> {
+async fn answer(database: &Arc<Database>, sql: &str, tx: TxId, given: Option<Scales>) -> Option<Result<Described, String>> {
     if !enabled() {
         return None;
     }
@@ -153,18 +157,33 @@ async fn answer(database: &Arc<Database>, sql: &str, given: Option<Scales>) -> O
     if names.is_empty() {
         return decline(sql, "reads no table");
     }
-    let mut catalog = Catalog::new();
+    let mut tables = Vec::with_capacity(names.len());
     for name in names {
         let relation = match database.relation_for(&name, crate::core::mvcc::owner::ensure(), crate::core::mvcc::table_locks::TableMode::AccessShare).await {
             Ok(Some(r)) => r,
             _ => return decline(sql, "a table is not found"),
         };
         let crate::core::database::Relation::Plain(table) = relation else { return decline(sql, "partitioned table") };
-        match load_meta(&name, table, wanted.is_none()).await {
+        if !table.schema.special.is_columnar() {
+            return decline(sql, "a table is not columnar");
+        }
+        tables.push((name, table));
+    }
+    // The statement's snapshot, taken with every table locked and before any
+    // of them is looked into (`store::view`).
+    let visibility = tables[0].1.read_visibility_for(tx);
+    if let Visibility::AsOf { manager, .. } = &visibility
+        && manager.ssi.tracks(tx)
+    {
+        return decline(sql, "a serializable transaction's reads are recorded by the row executor");
+    }
+    let mut catalog = Catalog::new();
+    for (name, table) in tables {
+        match load_meta(&name, table, wanted.as_ref(), &visibility).await {
             Ok(Some(meta)) => {
                 catalog.insert(name, std::sync::Arc::new(meta));
             }
-            Ok(None) => return decline(sql, "a table is not columnar, or has rows not yet frozen"),
+            Ok(None) => return decline(sql, "a table holds a type the engine does not compute in, or too much outside its row groups"),
             Err(e) => return Some(Err(e)),
         }
     }
@@ -208,58 +227,83 @@ async fn answer(database: &Arc<Database>, sql: &str, given: Option<Scales>) -> O
     joined.unwrap_or_else(|e| Some(Err(format!("columnar engine: {e}"))))
 }
 
-/// A table's planning view: `None` when it is not columnar, holds a field
-/// the engine cannot compute in (only when `all` columns are wanted, or the
-/// field is referenced and then refused by the binder), or has rows past
-/// its last row group.
+/// A table as the statement under `visibility` reads it: `None` when it
+/// holds a field the engine cannot compute in (only when all columns are
+/// wanted; one that is named is refused by the binder), or more rows outside
+/// its row groups than are read for a query.
 async fn load_meta(
     name: &str,
     table: Arc<crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>>,
-    all: bool,
+    wanted: Option<&HashSet<String>>,
+    visibility: &Visibility,
 ) -> Result<Option<TableMeta>, String> {
-    if !table.schema.special.is_columnar() {
-        return Ok(None);
-    }
-    let manifest = super::store::manifest(&table.io_schema).await.map_err(|e| e.to_string())?;
-    let Ok(io_pointers) = table.io_pointers() else { return Ok(None) };
-    let slots = io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
-    if slots != manifest.frozen_slots() {
-        // Rows past the last group: the row executor answers this one, and
-        // the settled ones are frozen in the background for the next.
-        if slots > manifest.frozen_slots() && super::store::refreeze_enabled() {
-            super::store::refreeze_soon(table.clone());
-        }
-        return Ok(None);
-    }
     let mut fields = Vec::new();
+    // The stored fields of the wanted ones: their values, and NULL flags.
+    let mut read: Vec<(SchemaField, Class)> = Vec::new();
     let all_fields = super::store::group_fields(&table.schema.fields);
-    let flag_of = |name: &str| {
-        let flag = crate::core::rql::nullable::flag_column_name(name);
-        all_fields.iter().find(|(f, _)| f.name.eq_ignore_ascii_case(&flag)).map(|(f, _)| f.write_order)
-    };
     for (f, class) in &all_fields {
         // Hidden columns (NULL flags, row versions) are the engine's own
         // business, not the query's.
         if f.name.starts_with("__") {
             continue;
         }
+        let lower = f.name.to_ascii_lowercase();
         let db = f.db_type.clone();
-        match ty_of(&db.physical()).or_else(|| ty_of(&db)) {
-            Some(ty) => fields.push(FieldMeta {
-                name: f.name.to_ascii_lowercase(),
-                ty,
-                db,
-                class: *class,
-                write_order: f.write_order,
-                null_flag: flag_of(&f.name),
-                scale: f.scale.unwrap_or(crate::core::value_codec::DECIMAL_SCALE),
-            }),
-            None if all => return Ok(None),
-            None => {}
+        let Some(ty) = ty_of(&db.physical()).or_else(|| ty_of(&db)) else {
+            if wanted.is_none() {
+                return Ok(None);
+            }
+            continue;
+        };
+        let flag = crate::core::rql::nullable::flag_column_name(&f.name);
+        let flag = all_fields.iter().find(|(f, _)| f.name.eq_ignore_ascii_case(&flag));
+        if wanted.is_none_or(|w| w.contains(&lower) || w.contains(&f.name)) {
+            read.push((f.clone(), *class));
+            read.extend(flag.cloned());
         }
+        fields.push(FieldMeta {
+            name: lower,
+            ty,
+            db,
+            class: *class,
+            write_order: f.write_order,
+            null_flag: flag.map(|(f, _)| f.write_order),
+            scale: f.scale.unwrap_or(crate::core::value_codec::DECIMAL_SCALE),
+        });
     }
-    let groups: Vec<_> = manifest.live().cloned().collect();
-    let rows = groups.iter().map(|g| g.rows as u64).sum();
+    if table.io_pointers().is_err() {
+        return Ok(None);
+    }
+    let (stored, classes): (Vec<SchemaField>, Vec<Class>) = read.into_iter().unzip();
+    let view = match super::store::view(&table, visibility, &stored).await {
+        Ok(Some(v)) => v,
+        Ok(None) => return Ok(None),
+        Err(e) => return Err(format!("{name}: {e}")),
+    };
+    if view.freeze && super::store::refreeze_enabled() {
+        super::store::refreeze_soon(table.clone());
+    }
+    let mut groups: Vec<TableGroup> =
+        view.groups.into_iter().map(|(meta, gone)| TableGroup { meta, gone, made: None }).collect();
+    for (cols, rows) in view.loose {
+        let (bytes, columns) = super::group::encode_group(&classes, &cols)?;
+        let meta = super::group::GroupMeta {
+            id: u64::MAX,
+            seg_offset: 0,
+            seg_len: bytes.len() as u64,
+            rows: rows as u32,
+            created_tx: 0,
+            dropped_tx: None,
+            first_slot: 0,
+            slots: rows as u64,
+            changed: false,
+            fields: stored.iter().map(|f| f.write_order).collect(),
+            columns,
+        };
+        groups.push(TableGroup { meta: std::sync::Arc::new(meta), gone: None, made: Some(std::sync::Arc::new(bytes)) });
+    }
+    let gone = |g: &TableGroup| g.gone.as_ref().map_or(0, |b| b.iter().map(|w| w.count_ones() as u64).sum());
+    let rows = groups.iter().map(|g| g.rows as u64 - gone(g)).sum();
     Ok(Some(TableMeta { name: name.to_string(), fields, groups, rows, table }))
 }
 

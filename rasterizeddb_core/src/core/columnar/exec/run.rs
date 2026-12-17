@@ -701,7 +701,7 @@ fn stream_of<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>, emit: Em
     Ok(match plan {
         Plan::Scan { table, cols, filter } => {
             let seg = segment(table, ctx);
-            let live: Vec<&crate::core::columnar::group::GroupMeta> =
+            let live: Vec<&super::plan::TableGroup> =
                 table
                     .groups
                     .iter()
@@ -904,6 +904,8 @@ impl Pick<'_> {
 /// A row group's chunks as a scan's workers share them: the bytes, and what
 /// cannot be read in parts, made by the first who asks.
 struct Opened {
+    /// The rows (a bit each) the group does not give.
+    gone: Option<Arc<Vec<u64>>>,
     /// Per column its values' chunk, then its NULL flags'.
     bufs: Vec<Option<Arc<Bytes>>>,
     ints: Vec<Mutex<Option<Option<Arc<Ints>>>>>,
@@ -986,7 +988,7 @@ fn open_group(
     table: &TableMeta,
     cols: &[usize],
     seg: &KeptSegment,
-    g: &crate::core::columnar::group::GroupMeta,
+    g: &super::plan::TableGroup,
     ctx: &Ctx,
 ) -> Result<Opened, String> {
     let mut bufs = Vec::with_capacity(cols.len() * 2);
@@ -997,6 +999,11 @@ fn open_group(
                 continue;
             };
             let m = &g.columns[k];
+            if let Some(made) = &g.made {
+                let at = m.offset as usize;
+                bufs.push(Some(Arc::new(Bytes::Read(made[at..at + m.len as usize].to_vec()))));
+                continue;
+            }
             let at = g.seg_offset + m.offset as u64;
             let bytes = match seg.io.try_borrow_range(at, m.len as usize) {
                 Some(b) => Bytes::Map(b),
@@ -1021,7 +1028,7 @@ fn open_group(
     fn slots<T>(n: usize) -> Vec<Mutex<Option<T>>> {
         (0..n).map(|_| Mutex::new(None)).collect()
     }
-    Ok(Opened { bufs, ints: slots(cols.len()), dicts: slots(cols.len()), whole: slots(cols.len()) })
+    Ok(Opened { gone: g.gone.clone(), bufs, ints: slots(cols.len()), dicts: slots(cols.len()), whole: slots(cols.len()) })
 }
 
 /// Part of a row group: rows `from..from + n`.
@@ -1037,7 +1044,7 @@ const PART: usize = 4 * MORSEL;
 
 /// The row groups `live` cut so that a small table too has work for every
 /// worker; groups enough for all stay whole.
-fn parts(live: &[&crate::core::columnar::group::GroupMeta], cut: bool) -> Vec<Part> {
+fn parts(live: &[&super::plan::TableGroup], cut: bool) -> Vec<Part> {
     let want = if cut && live.len() < threads() * 2 { (threads() * 3).div_ceil(live.len().max(1)) } else { 1 };
     let mut out = Vec::with_capacity(live.len() * want);
     for (group, g) in live.iter().enumerate() {
@@ -1206,7 +1213,12 @@ fn scan_group(
         pack::fill_ones(&mut m, n);
         m
     };
-    let mut mask: Option<Vec<u64>> = None;
+    // (A part starts at a multiple of 64 rows.)
+    let mut mask: Option<Vec<u64>> = opened.gone.as_ref().map(|gone| {
+        let mut m = all();
+        m.iter_mut().zip(&gone[from / 64..]).for_each(|(m, g)| *m &= !g);
+        m
+    });
     let mut holds = vec![0u64; words];
     let mut rest: Vec<&BE> = Vec::new();
     let mut pairs: Vec<(usize, super::expr::Cmp, usize)> = Vec::new();

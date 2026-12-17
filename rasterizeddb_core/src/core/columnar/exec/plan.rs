@@ -27,9 +27,28 @@ use crate::core::db_type::DbType;
 pub struct TableMeta {
     pub name: String,
     pub fields: Vec<FieldMeta>,
-    pub groups: Vec<GroupMeta>,
+    pub groups: Vec<TableGroup>,
     pub rows: u64,
     pub table: Arc<crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>>,
+}
+
+/// A row group as one query reads it.
+#[derive(Clone)]
+pub struct TableGroup {
+    pub meta: std::sync::Arc<GroupMeta>,
+    /// The rows (a bit each) that are not the group's to give: changed since
+    /// it was frozen.
+    pub gone: Option<std::sync::Arc<Vec<u64>>>,
+    /// The chunks themselves, for the rows no frozen group gives, gathered
+    /// for this query; the others' are in the segment file.
+    pub made: Option<std::sync::Arc<Vec<u8>>>,
+}
+
+impl std::ops::Deref for TableGroup {
+    type Target = GroupMeta;
+    fn deref(&self) -> &GroupMeta {
+        &self.meta
+    }
 }
 
 impl TableMeta {

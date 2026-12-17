@@ -197,6 +197,9 @@ pub struct Table<S: StorageIO> {
     /// with the table, so a dropped table's file is not held open.
     #[cfg(feature = "columnar")]
     pub columnar_seg: StdArc<parking_lot::Mutex<Option<StdArc<crate::core::columnar::store::KeptSegment<S>>>>>,
+    /// A columnar table's row groups and the rows changed in them since.
+    #[cfg(feature = "columnar")]
+    pub(crate) columnar_changes: StdArc<crate::core::columnar::store::Changes>,
     /// Held shared by every read and write, exclusively by full compaction.
     ///
     /// Incremental reclamation needs no such gate — it only ever hands out
@@ -204,7 +207,7 @@ pub struct Table<S: StorageIO> {
     /// other operation stopped, not merely drained: a query that started after
     /// the drain would still be holding a pointer that compaction is about to
     /// invalidate.
-    compaction_gate: StdArc<tokio::sync::RwLock<()>>,
+    pub(crate) compaction_gate: StdArc<tokio::sync::RwLock<()>>,
     /// This table's place in the forget registry, set when versioning is
     /// enabled; shared with the vacuum service, which advances it.
     forget: StdArc<std::sync::OnceLock<crate::core::mvcc::transaction::ForgetHandle>>,
@@ -1269,6 +1272,8 @@ impl<S: StorageIO> Table<S> {
             unique_lock: StdArc::new(crate::core::row::key_locks::KeyLocks::new()),
             #[cfg(feature = "columnar")]
             columnar_seg: Default::default(),
+            #[cfg(feature = "columnar")]
+            columnar_changes: Default::default(),
             compaction_gate: StdArc::new(tokio::sync::RwLock::new(())),
             forget: StdArc::new(std::sync::OnceLock::new()),
             write_generation: StdArc::new(CacheGuard::new(AtomicU64::new(0))),
@@ -2187,6 +2192,8 @@ impl<S: StorageIO> Table<S> {
             unique_lock: StdArc::new(crate::core::row::key_locks::KeyLocks::new()),
             #[cfg(feature = "columnar")]
             columnar_seg: Default::default(),
+            #[cfg(feature = "columnar")]
+            columnar_changes: Default::default(),
             compaction_gate,
             forget,
             write_generation,
@@ -2778,6 +2785,13 @@ impl<S: StorageIO> Table<S> {
         }
     }
 
+    /// Announces a read of the row file: while the ticket is held, no bytes
+    /// of a version it may have found are given to another row.
+    #[cfg(feature = "columnar")]
+    pub(crate) fn reading(&self) -> std::io::Result<crate::core::vacuum::ReadTicket> {
+        Ok(self.data()?.read_guard())
+    }
+
     /// Samples what the transaction system can vouch for, for one sweep.
     #[inline]
     pub fn version_horizon(&self) -> VersionHorizon {
@@ -2796,8 +2810,6 @@ impl<S: StorageIO> Table<S> {
     pub async fn vacuum_now(&self) -> Result<VacuumReport> {
         let d = self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Maintenance)?;
-        #[cfg(feature = "columnar")]
-        crate::core::columnar::store::unfreeze(self).await?;
         // Joined by `retire`, like the service's own sweeps.
         let _tick = self.maintenance_tick.lock().await;
         let config = VacuumConfig::default();
@@ -2869,8 +2881,6 @@ impl<S: StorageIO> Table<S> {
         // compaction is told apart (gate wait, moves, checkpoint, rebuild).
         let started = std::time::Instant::now();
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Maintenance)?;
-        #[cfg(feature = "columnar")]
-        crate::core::columnar::store::unfreeze(self).await?;
         // Compaction is the one writer whose effects the log cannot describe:
         // it moves rows and then shortens the file, and a truncation has no
         // redo record. A backup's fuzzy copy is only made consistent by replay,
@@ -2892,6 +2902,10 @@ impl<S: StorageIO> Table<S> {
         // The express lane's reads take no part in the gate: their cells
         // are closed and waited empty (`ReaderRegistry::lane_close`).
         let _lanes = d.readers.lane_close().await;
+        // (A freeze holds the gate shared: none runs until the rows are
+        // where they stay.)
+        #[cfg(feature = "columnar")]
+        crate::core::columnar::store::unfreeze(self).await?;
         #[cfg(test)]
         compact_test_hooks::gate_point(2);
         let gated = std::time::Instant::now();
@@ -5706,8 +5720,6 @@ impl<S: StorageIO> Table<S> {
     pub(crate) async fn insert_conflict_in_txn(&self, mut row_write: RowWrite, written_by: TxId) -> Result<()> {
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::InsertOnConflict)?;
-        #[cfg(feature = "columnar")]
-        crate::core::columnar::store::unfreeze(self).await?;
         if !self.has_unique {
             return Ok(());
         }
@@ -7324,8 +7336,6 @@ impl<S: StorageIO> Table<S> {
     ) -> Result<u64> {
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Delete)?;
-        #[cfg(feature = "columnar")]
-        crate::core::columnar::store::unfreeze(self).await?;
         self.delete_rows_in_txn(where_clause, query_row_fetch, limit, FROZEN_TX)
             .await
     }
@@ -7340,8 +7350,6 @@ impl<S: StorageIO> Table<S> {
     ) -> Result<u64> {
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Delete)?;
-        #[cfg(feature = "columnar")]
-        crate::core::columnar::store::unfreeze(self).await?;
         self.delete_rows_as_of(where_clause, query_row_fetch, limit, deleted_by, None, None)
             .await
     }
@@ -7429,8 +7437,11 @@ impl<S: StorageIO> Table<S> {
     ) -> Result<Option<u64>> {
         let d = self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Delete)?;
+        // A change outside any transaction leaves no stamp to find it by.
         #[cfg(feature = "columnar")]
-        crate::core::columnar::store::unfreeze(self).await?;
+        if deleted_by == FROZEN_TX {
+            crate::core::columnar::store::unfreeze(self).await?;
+        }
         info!("Deleting rows");
         crate::core::shard_hooks::check_stamp(
             d.guard.as_ref().and_then(|g| g.stamped_range()),
@@ -7541,6 +7552,9 @@ impl<S: StorageIO> Table<S> {
         // none does, and the flush is paid once rather than once per row.
         let mut txn = d.io_pointers.begin_txn();
         let mut deleted_count: u64 = 0;
+        // As for an UPDATE.
+        #[cfg(feature = "columnar")]
+        let mut stamped: Vec<u64> = Vec::new();
         // Applied only after each batch's commit — see `PendingFilterOp`.
         let mut pending_filters: Vec<PendingFilterOp> = Vec::new();
 
@@ -7679,6 +7693,10 @@ impl<S: StorageIO> Table<S> {
             }
 
             deleted_count = deleted_count.saturating_add(1);
+            #[cfg(feature = "columnar")]
+            if self.schema.special.is_columnar() {
+                stamped.push(record_pos / ROW_POINTER_RECORD_LEN as u64);
+            }
 
             // An open transaction blocks checkpointing, so a DELETE running over
             // millions of rows would grow the log without bound — the same
@@ -7698,6 +7716,12 @@ impl<S: StorageIO> Table<S> {
         // that is not durable is a row that comes back, and telling the caller
         // otherwise is the difference between a failed delete and a silent one.
         //
+        // The row groups give these rows up before anything can commit.
+        #[cfg(feature = "columnar")]
+        if let Err(e) = crate::core::columnar::store::note_changes(self, &stamped).await {
+            d.io_pointers.abort_txn(txn).await;
+            return Err(e.into());
+        }
         // The statement's last commit, when its caller has nothing left to
         // fail on either (`mvcc::commit_ahead`).
         let last_commit = collect.is_none()
@@ -7732,8 +7756,6 @@ impl<S: StorageIO> Table<S> {
     ) -> Result<u64> {
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Update)?;
-        #[cfg(feature = "columnar")]
-        crate::core::columnar::store::unfreeze(self).await?;
         self.update_rows_in_txn(where_clause, query_row_fetch, updates, limit, FROZEN_TX)
             .await
     }
@@ -7749,8 +7771,6 @@ impl<S: StorageIO> Table<S> {
     ) -> Result<u64> {
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Update)?;
-        #[cfg(feature = "columnar")]
-        crate::core::columnar::store::unfreeze(self).await?;
         self.update_rows_with_expressions(
             where_clause,
             query_row_fetch,
@@ -7780,8 +7800,6 @@ impl<S: StorageIO> Table<S> {
     ) -> Result<u64> {
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Update)?;
-        #[cfg(feature = "columnar")]
-        crate::core::columnar::store::unfreeze(self).await?;
         self.update_rows_as_of(
             where_clause,
             query_row_fetch,
@@ -7814,8 +7832,6 @@ impl<S: StorageIO> Table<S> {
     ) -> Result<u64> {
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Update)?;
-        #[cfg(feature = "columnar")]
-        crate::core::columnar::store::unfreeze(self).await?;
         self.update_rows_body(where_clause, query_row_fetch, updates, expressions, limit, written_by, visibility, collect, None)
             .await
     }
@@ -7842,8 +7858,6 @@ impl<S: StorageIO> Table<S> {
     ) -> Result<u64> {
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Update)?;
-        #[cfg(feature = "columnar")]
-        crate::core::columnar::store::unfreeze(self).await?;
         self.update_rows_body(
             where_clause,
             query_row_fetch,
@@ -8024,6 +8038,11 @@ impl<S: StorageIO> Table<S> {
         mut moves: Option<&mut Vec<RowWrite>>,
     ) -> Result<Option<u64>> {
         let d = self.data()?;
+        // A change outside any transaction leaves no stamp to find it by.
+        #[cfg(feature = "columnar")]
+        if written_by == FROZEN_TX {
+            crate::core::columnar::store::unfreeze(self).await?;
+        }
         // A caller that brings its own snapshot is a statement with work left
         // to do after this write — foreign-key actions — and that work can
         // fail it. An in-place overwrite keeps no previous version, so a
@@ -8183,6 +8202,10 @@ impl<S: StorageIO> Table<S> {
         let mut txn = d.io_pointers.begin_txn();
 
         let mut updated_count: u64 = 0;
+        // The slots of the versions stamped, for a columnar table's row
+        // groups.
+        #[cfg(feature = "columnar")]
+        let mut stamped: Vec<u64> = Vec::new();
         // Set by the first row overwritten in place, and from then on the
         // statement takes no batch break. A batch's commit is past any abort,
         // and an overwrite keeps no previous version: a row overwritten in a
@@ -8470,6 +8493,10 @@ impl<S: StorageIO> Table<S> {
                         pending_filters.push(PendingFilterOp::Delete(record_pos / ROW_POINTER_RECORD_LEN as u64));
                     }
                     updated_count = updated_count.saturating_add(1);
+                    #[cfg(feature = "columnar")]
+                    if self.schema.special.is_columnar() {
+                        stamped.push(record_pos / ROW_POINTER_RECORD_LEN as u64);
+                    }
                     if let Some(collect) = collect.as_deref_mut() {
                         collect.push(returned_image.clone().unwrap_or_else(|| row.clone()));
                     }
@@ -8641,6 +8668,9 @@ impl<S: StorageIO> Table<S> {
                 && !may_fail_after_write
                 && !assigns_key
                 && !self.schema.special.is_special()
+                // Nor on a columnar one, whose row groups find a change by
+                // the old version's stamp.
+                && !self.schema.special.is_columnar()
                 && updates.iter().all(|u| u.column_type != DbType::STRING)
                 && self
                     .write_columns_in_place(d, &pointer, updates, txn, written_by)
@@ -8684,7 +8714,9 @@ impl<S: StorageIO> Table<S> {
                     // The columns that store their values compressed (`core::compression`).
                     &self.schema.compression,
                     Some(txn),
-                    Some(&d.free_space),
+                    // A columnar table's row groups name slot ranges: a slot
+                    // in one is never another row's.
+                    (!self.schema.special.is_columnar()).then_some(&d.free_space),
                     written_by,
                 )
                 .await;
@@ -8723,6 +8755,10 @@ impl<S: StorageIO> Table<S> {
 
             if update_result.is_ok() {
                 updated_count = updated_count.saturating_add(1);
+                #[cfg(feature = "columnar")]
+                if self.schema.special.is_columnar() {
+                    stamped.push(record_pos / ROW_POINTER_RECORD_LEN as u64);
+                }
                 if checks_own_keys {
                     own_keys.updated.insert(row_id);
                 }
@@ -8744,6 +8780,12 @@ impl<S: StorageIO> Table<S> {
             }
         }
 
+        // The row groups give these rows up before anything can commit.
+        #[cfg(feature = "columnar")]
+        if let Err(e) = crate::core::columnar::store::note_changes(self, &stamped).await {
+            d.io_pointers.abort_txn(txn).await;
+            return Err(e.into());
+        }
         // The statement's last commit, when its caller has nothing left to
         // fail on either: its outcome record may go into the log ahead of
         // this commit's sync (`mvcc::commit_ahead`).

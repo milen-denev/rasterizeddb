@@ -166,6 +166,24 @@ impl ColumnBuilder {
         Ok(())
     }
 
+    /// Appends the last cell again (a NULL first of all).
+    pub fn repeat(&mut self) {
+        let Some(valid) = self.valid.last().copied() else {
+            let _ = self.push(None);
+            return;
+        };
+        self.valid.push(valid);
+        match &mut self.data {
+            Data::Int(v) => v.push(v.last().copied().unwrap_or(0)),
+            Data::Fixed { width, bytes } => {
+                let w = *width as usize;
+                bytes.extend_from_within(bytes.len() - w..);
+            }
+            // Not the text again: its place, empty.
+            Data::Var { offsets, bytes } => offsets.push(bytes.len() as u32),
+        }
+    }
+
     pub fn finish(self) -> Column {
         let rows = self.valid.len();
         let validity = if self.any_null { Some(Validity::from_bools(self.valid.into_iter())) } else { None };
