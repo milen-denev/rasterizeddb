@@ -91,6 +91,8 @@ pub struct Table<S: StorageIO> {
     /// to know whether a commit since its snapshot could have changed what
     /// it read (`statement_snapshot::target_visibility`).
     max_writer: StdArc<AtomicU64>,
+    /// See [`Table::unchanged_mark`]; 0 once anything is written.
+    unchanged: StdArc<AtomicU64>,
     /// Transaction bound at the last sweep that cleared filter fingerprints.
     /// Shared with the service so both agree on what is already cleared.
     cleared_below: StdArc<CacheGuard<AtomicU64>>,
@@ -1260,6 +1262,7 @@ impl<S: StorageIO> Table<S> {
             in_place_column_updates: AtomicU64::new(0).into(),
             versions: StdArc::new(ArcSwapOption::empty()),
             max_writer: StdArc::new(AtomicU64::new(0)),
+            unchanged: StdArc::new(AtomicU64::new(0)),
             cleared_below: StdArc::new(CacheGuard::new(AtomicU64::new(0))),
             has_unique,
             legacy_keys_canonical: false,
@@ -2179,6 +2182,7 @@ impl<S: StorageIO> Table<S> {
             }),
             versions,
             max_writer: StdArc::new(AtomicU64::new(0)),
+            unchanged: StdArc::new(AtomicU64::new(0)),
             cleared_below,
             has_unique,
             legacy_keys_canonical: false,
@@ -2510,6 +2514,24 @@ impl<S: StorageIO> Table<S> {
         }
     }
 
+    /// A mark that no other table of this process ever had and that the next
+    /// write takes away; 0 when there has been one since the last
+    /// [`Table::mark_unchanged`]. Two looks that find the same mark have seen
+    /// the same rows, when no writer held the table's lock at the first.
+    pub fn unchanged_mark(&self) -> u64 {
+        self.unchanged.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// The table's mark, a new one if a write has taken it away.
+    pub fn mark_unchanged(&self) -> u64 {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let new = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        match self.unchanged.compare_exchange(0, new, std::sync::atomic::Ordering::SeqCst, std::sync::atomic::Ordering::SeqCst) {
+            Ok(_) => new,
+            Err(now) => now,
+        }
+    }
+
     /// Notes that `written_by` has stamped a version here.
     ///
     /// Its outcome record has to be on disk before the write is reported as
@@ -2521,6 +2543,11 @@ impl<S: StorageIO> Table<S> {
         // Before any row is written, so before the writer can commit: a
         // snapshot that sees the commit is taken after this is visible.
         self.max_writer.fetch_max(written_by, std::sync::atomic::Ordering::SeqCst);
+        // Read first: only the first write after a mark was given has the
+        // line to itself.
+        if self.unchanged.load(std::sync::atomic::Ordering::SeqCst) != 0 {
+            self.unchanged.store(0, std::sync::atomic::Ordering::SeqCst);
+        }
         if let Some(manager) = self.versions.load().as_ref() {
             manager.mark_wrote(written_by);
         }

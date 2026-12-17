@@ -148,7 +148,7 @@ fn takes(database: &Database, sql: &str, q: &Query, names: &HashSet<String>) -> 
         database.schema_view(n).is_some_and(|v| {
             let is = v.schema().special.is_columnar();
             columnar |= is;
-            is || !v.schema().special.is_special() && !n.starts_with("pg_") && !n.starts_with("__") && !n.starts_with("information_schema")
+            is || !v.schema().special.is_special() && !n.starts_with("pg_") && (!n.starts_with("__") || n.starts_with(crate::core::rql::rollups::STORE)) && !n.starts_with("information_schema")
         })
     });
     // (An encrypted column is for the path that knows whose role reads it.)

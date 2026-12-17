@@ -56,6 +56,8 @@ pub struct ViewRegistry {
     /// When the names were last read from the catalogue table, in
     /// milliseconds since the Unix epoch; 0 before the first read.
     loaded_at: AtomicU64,
+    /// What the stores of the continuous rollups hold (`rollups::reading`).
+    pub rollups: crate::core::rql::rollups::Known,
 }
 
 /// How long the names read from the catalogue table are trusted. A view this
@@ -93,6 +95,9 @@ impl ViewRegistry {
 pub enum ViewKind {
     View,
     Materialized,
+    /// A materialized view kept current by the engine (`rql::rollups`): read
+    /// as a view is, and to everyone else a materialized one.
+    Rollup,
 }
 
 impl ViewKind {
@@ -100,19 +105,29 @@ impl ViewKind {
         match self {
             ViewKind::View => "v",
             ViewKind::Materialized => "m",
+            ViewKind::Rollup => "c",
         }
     }
 
     fn from_code(code: &str) -> Self {
-        if code == "m" { ViewKind::Materialized } else { ViewKind::View }
+        match code.as_bytes().first() {
+            Some(b'm') => ViewKind::Materialized,
+            Some(b'c') => ViewKind::Rollup,
+            _ => ViewKind::View,
+        }
     }
 
     /// The word PostgreSQL's messages use.
     pub fn noun(self) -> &'static str {
         match self {
             ViewKind::View => "view",
-            ViewKind::Materialized => "materialized view",
+            ViewKind::Materialized | ViewKind::Rollup => "materialized view",
         }
+    }
+
+    /// Whether a statement for a `said` view is for one of this kind.
+    pub fn is(self, said: ViewKind) -> bool {
+        (self == ViewKind::View) == (said == ViewKind::View)
     }
 }
 
@@ -127,6 +142,8 @@ pub struct ViewDef {
     pub columns: Vec<String>,
     /// The relations the query names (views among them), lowercased.
     pub deps: Vec<String>,
+    /// What a [`ViewKind::Rollup`] keeps and how it is read.
+    pub rollup: Option<Box<crate::core::rql::rollups::Rollup>>,
 }
 
 /// A view statement, parsed.
@@ -141,6 +158,8 @@ pub enum ViewStatement {
         if_not_exists: bool,
         /// `WITH NO DATA` on a materialized view: created empty.
         with_data: bool,
+        /// How often a [`ViewKind::Rollup`] is refreshed, when it was said.
+        every: Option<String>,
     },
     Drop {
         names: Vec<String>,
@@ -361,7 +380,7 @@ fn parse_create(
     recursive: bool,
     materialized: bool,
 ) -> Result<ViewStatement, Refusal> {
-    let kind = if materialized { ViewKind::Materialized } else { ViewKind::View };
+    let mut kind = if materialized { ViewKind::Materialized } else { ViewKind::View };
     if temporary {
         return Err(refusal("0A000", "CREATE TEMPORARY VIEW is not supported yet"));
     }
@@ -391,6 +410,19 @@ fn parse_create(
             return Err(refusal("42601", "syntax error in the view's column list"));
         }
         columns = Some(list);
+    }
+    let mut every = None;
+    if materialized && c.eat("WITH") {
+        c.skip_ws();
+        let open = c.at;
+        let close = (c.rest().starts_with('(')).then(|| crate::core::sql_scan::matching_close(c.text, open)).flatten();
+        let Some(close) = close else {
+            return Err(refusal("42601", "syntax error in CREATE MATERIALIZED VIEW: expected (…) after WITH"));
+        };
+        if let Some(said) = crate::core::rql::rollups::settings(&c.text[open + 1..close])? {
+            (kind, every) = (ViewKind::Rollup, said);
+        }
+        c.at = close + 1;
     }
     if c.eat("WITH") {
         // `WITH (security_barrier, check_option = …)`: storage options.
@@ -438,7 +470,7 @@ fn parse_create(
         ));
     }
     let query = crate::core::rql::ctas::table_as_select(query).unwrap_or_else(|| query.to_string());
-    Ok(ViewStatement::Create { name, columns, query, or_replace, kind, if_not_exists, with_data })
+    Ok(ViewStatement::Create { name, columns, query, or_replace, kind, if_not_exists, with_data, every })
 }
 
 /// `text` without the trailing whitespace-separated `words`, ignoring case;
@@ -531,9 +563,17 @@ pub async fn load(
                 .map(|c| String::from_utf8_lossy(c.data.into_slice()).into_owned())
                 .unwrap_or_default()
         };
+        let code = text(1);
+        let rollup = code.strip_prefix('c').and_then(crate::core::rql::rollups::Rollup::decode).map(Box::new);
+        // One this version cannot read is its query.
+        let kind = match ViewKind::from_code(&code) {
+            ViewKind::Rollup if rollup.is_none() => ViewKind::View,
+            kind => kind,
+        };
         out.push(ViewDef {
             name: text(0),
-            kind: ViewKind::from_code(&text(1)),
+            kind,
+            rollup,
             definition: text(2),
             columns: lines(&text(3)),
             deps: lines(&text(4)),
@@ -658,11 +698,12 @@ pub async fn store(database: &Arc<Database>, view: &ViewDef, replace: bool, tx: 
         run(database, VIEW_TABLE_DDL, None).await?;
     }
     let columns = view.columns.join("\n");
+    let code = view.rollup.as_ref().map_or_else(|| view.kind.code().to_string(), |r| format!("{}{}", view.kind.code(), r.encode()));
     let deps = view.deps.join("\n");
     let sql = if replace {
         format!(
             "UPDATE {VIEW_TABLE} SET kind = {}, definition = {}, columns = {}, deps = {} WHERE name = {}",
-            quote(view.kind.code()),
+            quote(&code),
             quote(&view.definition),
             quote(&columns),
             quote(&deps),
@@ -672,7 +713,7 @@ pub async fn store(database: &Arc<Database>, view: &ViewDef, replace: bool, tx: 
         format!(
             "INSERT INTO {VIEW_TABLE} (name, kind, definition, columns, deps) VALUES ({}, {}, {}, {}, {})",
             quote(&view.name),
-            quote(view.kind.code()),
+            quote(&code),
             quote(&view.definition),
             quote(&columns),
             quote(&deps)
@@ -706,6 +747,9 @@ pub async fn retarget_dependents(database: &Arc<Database>, from: &str, to: &str,
     for mut view in dependents(database, from, tx).await? {
         view.definition = retarget(&view.definition, from, to);
         let lower_from = from.to_ascii_lowercase();
+        if let Some(rollup) = view.rollup.as_mut().filter(|r| r.source.eq_ignore_ascii_case(from)) {
+            rollup.source = to.to_string();
+        }
         for dep in view.deps.iter_mut() {
             if *dep == lower_from {
                 *dep = to.to_ascii_lowercase();
@@ -886,7 +930,10 @@ pub async fn expand(
                         return Err(refusal("42809", format!("cannot change materialized view \"{}\"", view.name)));
                     }
                 }
-                ViewKind::View => {
+                ViewKind::Rollup if writes => {
+                    return Err(refusal("42809", format!("cannot change materialized view \"{}\"", view.name)));
+                }
+                ViewKind::View | ViewKind::Rollup => {
                     if writes {
                         // PostgreSQL's words for a view it cannot write
                         // through (55000), by the verb.
@@ -908,10 +955,15 @@ pub async fn expand(
                             ),
                         ));
                     }
+                    let computed = match &view.rollup {
+                        Some(rollup) => Some(crate::core::rql::rollups::reading(database, rollup, tx).await?),
+                        None => None,
+                    };
+                    let query = computed.as_ref().unwrap_or(&view.definition);
                     let derived = if r.aliased {
-                        format!("({})", view.definition)
+                        format!("({query})")
                     } else {
-                        format!("({}) AS {}", view.definition, quote_ident(&r.name))
+                        format!("({query}) AS {}", quote_ident(&r.name))
                     };
                     replaced.push((r.span.clone(), derived));
                 }
@@ -1011,6 +1063,7 @@ mod tests {
                 kind: ViewKind::View,
                 if_not_exists: false,
                 with_data: true,
+                every: None,
             }
         );
         assert_eq!(
@@ -1023,6 +1076,7 @@ mod tests {
                 kind: ViewKind::Materialized,
                 if_not_exists: true,
                 with_data: false,
+                every: None,
             }
         );
         assert_eq!(
@@ -1035,6 +1089,7 @@ mod tests {
                 kind: ViewKind::View,
                 if_not_exists: false,
                 with_data: true,
+                every: None,
             }
         );
         assert_eq!(

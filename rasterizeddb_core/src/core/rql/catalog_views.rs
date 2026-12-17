@@ -1835,7 +1835,7 @@ async fn build(
                 }
             }
             // A view's columns and their types, as its query describes them.
-            for view in view_defs.iter().filter(|v| v.kind == crate::core::rql::views::ViewKind::View) {
+            for view in view_defs.iter().filter(|v| v.kind != crate::core::rql::views::ViewKind::Materialized) {
                 let select = format!("SELECT * FROM {}", crate::core::rql::views::quote_ident(&view.name));
                 let Ok(Some((fields, true))) = Box::pin(crate::pgwire::describe_query(database, &select)).await else {
                     continue;
@@ -1951,7 +1951,7 @@ async fn build(
             use crate::core::rql::views::ViewKind;
             let wanted = if view == "pg_matviews" { ViewKind::Materialized } else { ViewKind::View };
             let mut rows = Vec::new();
-            for def in view_defs.iter().filter(|v| v.kind == wanted) {
+            for def in view_defs.iter().filter(|v| v.kind.is(wanted)) {
                 rows.push(match view {
                     "views" => format!(
                         "INSERT INTO {} (table_catalog, table_schema, table_name, view_definition, check_option, \

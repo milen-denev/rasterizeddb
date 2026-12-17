@@ -1817,6 +1817,15 @@ pub fn contains_ignore_ascii_case(text: &str, needle: &[u8]) -> bool {
         .any(|i| b.len() - i >= needle.len() && b[i..i + needle.len()].eq_ignore_ascii_case(needle))
 }
 
+/// How often `needle` (not empty) is in `text`, ASCII case ignored, as
+/// [`contains_ignore_ascii_case`] looks for it.
+pub fn count_ignore_ascii_case(text: &str, needle: &[u8]) -> usize {
+    let b = text.as_bytes();
+    memchr::memchr2_iter(needle[0].to_ascii_uppercase(), needle[0].to_ascii_lowercase(), b)
+        .filter(|&i| b.len() - i >= needle.len() && b[i..i + needle.len()].eq_ignore_ascii_case(needle))
+        .count()
+}
+
 /// `sql` from its first word on: leading whitespace and `--` / `/* */`
 /// comments skipped. What a check that reads a statement's first words
 /// must look at: a script's statement often begins with a note.

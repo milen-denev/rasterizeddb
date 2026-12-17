@@ -1,0 +1,853 @@
+//! Continuous rollups (`.claude/plans/columnar.md`, 3.1): a materialized
+//! view over a table partitioned by time that is never stale.
+//!
+//! ```sql
+//! CREATE MATERIALIZED VIEW hourly WITH (refresh = 'continuous', refresh_every = '1 hour') AS
+//!     SELECT time_bucket('1 hour', ts) AS hour, device, avg(cpu), max(mem) FROM metrics GROUP BY ALL;
+//! ```
+//!
+//! # What is kept
+//!
+//! A table of the rollup's own (the *store*, `__rdb_rollup_…`) holds, for
+//! each partition of the source, the groups of that partition alone, with
+//! what each aggregate needs to be put together with another partition's: a
+//! sum and a count for an average. A group that spans partitions has a row
+//! in the store for each.
+//!
+//! # What is read
+//!
+//! A reader's reference to the view becomes a derived table ([`Rollup::read`]):
+//! the stored rows of the partitions nothing was written to since they were
+//! aggregated, beside the others' rows aggregated then and there from the
+//! source, grouped again. Whether a partition was written to is told by its
+//! table's mark (`Table::unchanged_mark`), which any write clears; the marks
+//! the stored rows stand for are kept in memory ([`Stored`]), so after a
+//! restart everything is read from the source until it is refreshed.
+//!
+//! The marks are looked at when the statement is planned, so the stored part
+//! of an answer is as of then, never as of earlier.
+//!
+//! # What outlives the source
+//!
+//! When the retention job drops a partition, its groups are kept: the rows
+//! are marked `kept`, and are part of every answer from then on.
+
+use crate::core::database::Database;
+use crate::core::mvcc::TxId;
+use crate::core::rql::analytics::{self, printed};
+use crate::core::rql::declared_partitions::{self as dp, Kind, Parent, Refusal};
+use crate::core::rql::lock_set::{self, Tok};
+use crate::core::rql::views::quote_ident;
+use rclite::Arc;
+use std::collections::HashMap;
+
+/// What every store's name begins with.
+pub const STORE: &str = "__rdb_rollup_";
+
+fn refusal(code: &'static str, message: impl Into<String>) -> Refusal {
+    (code, message.into())
+}
+
+fn unsupported(what: impl std::fmt::Display) -> Refusal {
+    refusal("0A000", format!("a continuous materialized view cannot have {what}"))
+}
+
+/// A continuous rollup, as it is kept beside its view's definition.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct Rollup {
+    /// How often at most it is refreshed; `None`: at every pass of the job.
+    pub every: Option<String>,
+    pub store: String,
+    /// The table it reads, what the query calls it, and its time column.
+    pub source: String,
+    pub alias: String,
+    pub time: String,
+    /// `date`, `timestamp` or `timestamptz`.
+    pub kind: String,
+    pub filter: Option<String>,
+    /// The grouping expressions, `k0`, `k1`, … in the store.
+    pub keys: Vec<String>,
+    /// What is kept of the aggregates, `p0`, `p1`, … in the store.
+    pub partials: Vec<String>,
+    /// The view's columns over those: an expression and a name each.
+    pub items: Vec<(String, String)>,
+    pub having: Option<String>,
+}
+
+/// A stretch of time, an open end `None`.
+pub type Stretch = (Option<i64>, Option<i64>);
+
+impl Rollup {
+    pub fn encode(&self) -> String {
+        serde_json::to_string(self).unwrap_or_default()
+    }
+
+    pub fn decode(stored: &str) -> Option<Rollup> {
+        serde_json::from_str(stored).ok()
+    }
+
+    fn kind(&self) -> Kind {
+        match self.kind.as_str() {
+            "date" => Kind::Date,
+            "timestamp" => Kind::Timestamp,
+            _ => Kind::TimestampTz,
+        }
+    }
+
+    /// The columns of the store after `part` and `kept`, in order.
+    pub fn kept_columns(&self) -> Vec<String> {
+        (0..self.keys.len()).map(|i| format!("k{i}")).chain((0..self.partials.len()).map(|i| format!("p{i}"))).collect()
+    }
+
+    /// The query of the store's rows over `relation`, the rows of `within`.
+    pub fn partial(&self, relation: &str, within: Stretch) -> String {
+        let mut items: Vec<String> = self.keys.iter().enumerate().map(|(i, k)| format!("{k} AS k{i}")).collect();
+        items.extend(self.partials.iter().enumerate().map(|(i, p)| format!("{p} AS p{i}")));
+        let mut tests: Vec<String> = self.filter.iter().map(|f| format!("({f})")).collect();
+        let at = |op: &str, v: i64| {
+            format!("{}.{} {op} '{}'", quote_ident(&self.alias), quote_ident(&self.time), printed(self.kind(), v))
+        };
+        tests.extend(within.0.map(|v| at(">=", v)));
+        tests.extend(within.1.map(|v| at("<", v)));
+        let filter = if tests.is_empty() { String::new() } else { format!(" WHERE {}", tests.join(" AND ")) };
+        let keys: Vec<String> = (1..=self.keys.len()).map(|i| i.to_string()).collect();
+        let group = if keys.is_empty() { String::new() } else { format!(" GROUP BY {}", keys.join(", ")) };
+        format!("SELECT {} FROM {} AS {}{filter}{group}", items.join(", "), quote_ident(relation), quote_ident(&self.alias))
+    }
+
+    /// The query a reference to the view stands for: the stored rows of the
+    /// partitions that begin in `stored`, and the source's of `live`.
+    pub fn read(&self, stored: &[(i64, i64)], live: &[Stretch]) -> String {
+        let mut which = vec!["kept".to_string()];
+        which.extend(stored.iter().map(|(from, to)| format!("part >= {from} AND part < {to}")));
+        let mut rows =
+            vec![format!("SELECT {} FROM {} WHERE {}", self.kept_columns().join(", "), quote_ident(&self.store), which.join(" OR "))];
+        rows.extend(live.iter().map(|within| self.partial(&self.source, *within)));
+        let items: Vec<String> = self.items.iter().map(|(e, name)| format!("{e} AS {}", quote_ident(name))).collect();
+        let keys: Vec<String> = (0..self.keys.len()).map(|i| format!("k{i}")).collect();
+        let group = if keys.is_empty() { String::new() } else { format!(" GROUP BY {}", keys.join(", ")) };
+        let having = self.having.as_ref().map(|h| format!(" HAVING {h}")).unwrap_or_default();
+        format!("SELECT {} FROM ({}) AS __r{group}{having}", items.join(", "), rows.join(" UNION ALL "))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Reading
+// ---------------------------------------------------------------------------
+
+/// The partition a store's rows were made of, and how it was marked then.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Stored {
+    pub from: i64,
+    pub to: i64,
+    pub mark: u64,
+}
+
+/// What this process knows its rollups' stores to hold: by the store, then
+/// by the partition's name.
+pub type Known = dashmap::DashMap<String, HashMap<String, Stored>>;
+
+/// Whether `stored` is still what partition `name` holds.
+pub fn holds(database: &Database, name: &str, stored: &Stored) -> bool {
+    match database.relation(name) {
+        Some(crate::core::database::relation::Relation::Plain(table)) => table.unchanged_mark() == stored.mark,
+        _ => false,
+    }
+}
+
+/// The time partitions of `parent` with their stretches; `None` when it has
+/// one that is not a stretch between two instants.
+pub fn partitions_of(parent: &Parent) -> Option<Vec<(String, i64, i64)>> {
+    let mut out = Vec::with_capacity(parent.partitions.len());
+    for p in &parent.partitions {
+        let (from, to) = analytics::stretch(&p.bound)?;
+        if from == i64::MIN || to == i64::MAX {
+            return None;
+        }
+        out.push((p.name.clone(), from, to));
+    }
+    out.sort_by_key(|p| p.1);
+    Some(out)
+}
+
+/// The stretches a reader takes from the store and from the source, for
+/// `partitions` in order, each with whether its stored rows are good.
+fn split(partitions: &[(i64, i64, bool)]) -> (Vec<(i64, i64)>, Vec<Stretch>) {
+    let mut stored: Vec<(i64, i64)> = Vec::new();
+    let mut live: Vec<Stretch> = Vec::new();
+    // The last partition's was live: the next live one goes on from it,
+    // over whatever gap is between them.
+    let mut open = false;
+    for &(from, to, good) in partitions {
+        if good {
+            match stored.last_mut() {
+                // Only with nothing between: a store may still have rows of
+                // a partition that is gone.
+                Some(last) if !open && last.1 == from => last.1 = to,
+                _ => stored.push((from, to)),
+            }
+        } else {
+            match live.last_mut() {
+                Some(last) if open => last.1 = Some(to),
+                _ => live.push((Some(from), Some(to))),
+            }
+        }
+        open = !good;
+    }
+    (stored, live)
+}
+
+/// The query that answers the view for `tx` now.
+pub async fn reading(database: &Arc<Database>, rollup: &Rollup, tx: Option<TxId>) -> Result<String, Refusal> {
+    let Some(schema) = database.schema_view(&rollup.source) else {
+        return Err(refusal("42P01", format!("relation \"{}\" does not exist", rollup.source)));
+    };
+    let kinds: Vec<(String, Option<Kind>)> = schema.schema().fields.iter().map(|f| (f.name.clone(), Kind::of(f))).collect();
+    drop(schema);
+    let kind_of = |key: &str| kinds.iter().find(|(n, _)| n.eq_ignore_ascii_case(key)).and_then(|(_, k)| *k);
+    // A snapshot of some time ago is not what the marks tell of.
+    let pinned = tx.is_some_and(|tx| database.transactions.has_pinned_snapshot(database.row_locks.txn_of(tx)));
+    let parent = dp::load(database, &rollup.source, kind_of, tx).await.map_err(|e| refusal("XX000", e))?;
+    let partitions = parent.as_ref().and_then(partitions_of);
+    let Some(partitions) = partitions.filter(|_| !pinned) else {
+        return Ok(rollup.read(&[], &[(None, None)]));
+    };
+    let known = database.views.rollups.get(&rollup.store);
+    let states: Vec<(i64, i64, bool)> = partitions
+        .iter()
+        .map(|(name, from, to)| {
+            let stored = known.as_ref().and_then(|k| k.get(name)).filter(|s| (s.from, s.to) == (*from, *to));
+            (*from, *to, stored.is_some_and(|s| holds(database, name, s)))
+        })
+        .collect();
+    drop(known);
+    let (stored, live) = split(&states);
+    Ok(rollup.read(&stored, &live))
+}
+
+// ---------------------------------------------------------------------------
+// Making one
+// ---------------------------------------------------------------------------
+
+/// The settings of `WITH (…)` after a materialized view's name: `None` when
+/// it is an ordinary one, and otherwise how often it is refreshed.
+pub fn settings(group: &str) -> Result<Option<Option<String>>, Refusal> {
+    let mut continuous = false;
+    let mut every = None;
+    for (name, value) in analytics::pairs(group)? {
+        let value = value.as_deref().ok_or_else(|| refusal("22023", format!("parameter \"{name}\" needs a value")))?;
+        match name.as_str() {
+            "refresh" if value.eq_ignore_ascii_case("continuous") => continuous = true,
+            "refresh" if value.eq_ignore_ascii_case("manual") => {}
+            "refresh" => {
+                return Err(refusal("22023", format!("invalid value for \"refresh\": \"{value}\" (continuous or manual)")));
+            }
+            "refresh_every" => {
+                analytics::age("refresh_every", value)?;
+                every = Some(value.trim().to_string());
+            }
+            other => return Err(refusal("22023", format!("unrecognized parameter \"{other}\""))),
+        }
+    }
+    if every.is_some() && !continuous {
+        return Err(refusal("22023", "\"refresh_every\" needs refresh = 'continuous'"));
+    }
+    Ok(continuous.then_some(every))
+}
+
+/// A token as the query's parts are compared: a name in the case it is read
+/// in, anything else as it is written; a column's qualifier left out.
+struct Word {
+    norm: String,
+    name: bool,
+    from: usize,
+    to: usize,
+}
+
+/// An aggregate call in the query.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Call {
+    name: String,
+    args: Vec<String>,
+    filter: Option<String>,
+    /// The call as it is written.
+    text: String,
+}
+
+/// A query read far enough to ask the engine for its types ([`Draft::asks`]);
+/// [`Draft::finish`] then makes the rollup.
+#[derive(Debug)]
+pub struct Draft {
+    pub source: String,
+    alias: String,
+    filter: Option<String>,
+    keys: Vec<String>,
+    calls: Vec<Call>,
+    /// The select list and HAVING over `k<n>` and the calls' marks.
+    items: Vec<String>,
+    having: Option<String>,
+}
+
+/// Where call `n` goes in an item.
+fn mark(n: usize) -> String {
+    format!("\u{1}{n}\u{1}")
+}
+
+/// The aggregates that can be put together from each partition's.
+const TAKEN: &[&str] = &[
+    "count", "sum", "avg", "min", "max", "bool_and", "every", "bool_or", "count_if", "arg_min", "arg_max", "min_by", "max_by",
+    "first", "last",
+];
+
+/// Those that cannot, or not yet.
+const REFUSED: &[&str] = &[
+    "any_value", "median", "mode", "percentile_cont", "percentile_disc", "quantile", "quantile_cont", "quantile_disc",
+    "approx_count_distinct", "stddev", "stddev_samp", "stddev_pop", "variance", "var_samp", "var_pop", "string_agg", "array_agg",
+    "json_agg", "jsonb_agg", "json_object_agg", "jsonb_object_agg", "bit_and", "bit_or", "bit_xor", "corr", "covar_pop",
+    "covar_samp", "regr_slope", "regr_intercept", "regr_r2", "regr_count", "regr_avgx", "regr_avgy", "regr_sxx", "regr_syy",
+    "regr_sxy", "grouping", "xmlagg", "range_agg",
+];
+
+/// What has another value at another time: a stored row would keep the one
+/// it was made with.
+const CHANGING: &[&str] = &[
+    "now", "current_timestamp", "current_date", "current_time", "localtimestamp", "localtime", "clock_timestamp",
+    "statement_timestamp", "transaction_timestamp", "timeofday", "random", "gen_random_uuid", "uuidv4", "uuidv7", "nextval",
+    "currval", "lastval", "current_user", "session_user", "current_role", "current_setting", "txid_current", "pg_backend_pid",
+];
+
+struct Reader<'a> {
+    sql: &'a str,
+    words: Vec<Word>,
+    columns: &'a [String],
+    keys: Vec<(String, Vec<String>)>,
+    calls: Vec<Call>,
+}
+
+impl Reader<'_> {
+    fn text(&self, from: usize, to: usize) -> &str {
+        if from >= to { "" } else { &self.sql[self.words[from].from..self.words[to - 1].to] }
+    }
+
+    fn is(&self, at: usize, norm: &str) -> bool {
+        self.words.get(at).is_some_and(|w| w.norm == norm)
+    }
+
+    /// Past the group that opens at `open`.
+    fn close(&self, open: usize, end: usize) -> usize {
+        let mut depth = 0usize;
+        for i in open..end {
+            match self.words[i].norm.as_str() {
+                "(" | "[" => depth += 1,
+                ")" | "]" => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return i + 1;
+                    }
+                }
+                _ => {}
+            }
+        }
+        end
+    }
+
+    /// The pieces of `from..to` between commas outside any brackets.
+    fn pieces(&self, from: usize, to: usize) -> Vec<(usize, usize)> {
+        let mut out = Vec::new();
+        let (mut at, mut start) = (from, from);
+        while at < to {
+            match self.words[at].norm.as_str() {
+                "(" | "[" => at = self.close(at, to),
+                "," => {
+                    out.push((start, at));
+                    at += 1;
+                    start = at;
+                }
+                _ => at += 1,
+            }
+        }
+        out.push((start, to));
+        out
+    }
+
+    fn norms(&self, from: usize, to: usize) -> Vec<String> {
+        self.words[from..to].iter().map(|w| w.norm.clone()).collect()
+    }
+
+    /// The aggregate call that begins at `at`, and where it ends.
+    fn call(&self, at: usize, end: usize) -> Result<Option<(Call, usize)>, Refusal> {
+        let word = &self.words[at];
+        if !word.name || !self.is(at + 1, "(") || at + 1 >= end {
+            return Ok(None);
+        }
+        let name = word.norm.as_str();
+        if REFUSED.contains(&name) {
+            return Err(unsupported(format!(
+                "{name}(): it cannot be put together from partitions; count, sum, avg, min, max, bool_and, bool_or, arg_min, arg_max, first and last can"
+            )));
+        }
+        if !TAKEN.contains(&name) {
+            return Ok(None);
+        }
+        let mut past = self.close(at + 1, end);
+        let inside = (at + 2, past.saturating_sub(1));
+        if self.is(inside.0, "distinct") {
+            return Err(unsupported(format!("{name}(DISTINCT …): it cannot be put together from partitions")));
+        }
+        for i in inside.0..inside.1 {
+            let nested = self.words[i].name && self.is(i + 1, "(") && (TAKEN.contains(&self.words[i].norm.as_str()) || REFUSED.contains(&self.words[i].norm.as_str()));
+            if nested {
+                return Err(refusal("42803", "aggregate function calls cannot be nested"));
+            }
+            if self.words[i].norm == "order" && self.is(i + 1, "by") {
+                return Err(unsupported(format!("ORDER BY in {name}()")));
+            }
+        }
+        let args: Vec<String> = match inside {
+            (a, b) if a >= b => Vec::new(),
+            (a, b) => self.pieces(a, b).into_iter().map(|(x, y)| self.text(x, y).to_string()).collect(),
+        };
+        let wanted = match name {
+            "arg_min" | "arg_max" | "min_by" | "max_by" | "first" | "last" => 2,
+            _ => 1,
+        };
+        if args.len() != wanted {
+            return Err(refusal("42883", format!("function {name} of {} arguments does not exist", args.len())));
+        }
+        let mut filter = None;
+        if self.is(past, "filter") && self.is(past + 1, "(") && self.is(past + 2, "where") && past + 3 < end {
+            let close = self.close(past + 1, end);
+            filter = Some(self.text(past + 3, close - 1).to_string());
+            past = close;
+        }
+        if self.is(past, "over") || self.is(past, "within") {
+            return Err(unsupported("a window function"));
+        }
+        Ok(Some((Call { name: name.to_string(), args, filter, text: self.text(at, past).to_string() }, past)))
+    }
+
+    fn aggregates(&self, from: usize, to: usize) -> Result<bool, Refusal> {
+        for i in from..to {
+            if self.call(i, to)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// `from..to` over the store's columns: each grouping expression `k<n>`,
+    /// each aggregate its mark.
+    fn over(&mut self, from: usize, to: usize) -> Result<String, Refusal> {
+        let mut out = String::new();
+        let mut at = from;
+        let mut copied = self.words.get(from).map_or(0, |w| w.from);
+        while at < to {
+            let start = self.words[at].from;
+            // A type's name after `::` or AS is not a column's.
+            let typed = at > from && (self.is(at - 1, ":") || self.is(at - 1, "as"));
+            let key = (!typed).then(|| self.key_at(at, from, to)).flatten();
+            let (text, past) = if let Some((n, past)) = key {
+                (format!("k{n}"), past)
+            } else if let Some((call, past)) = self.call(at, to)? {
+                let n = self.calls.iter().position(|c| *c == call).unwrap_or_else(|| {
+                    self.calls.push(call);
+                    self.calls.len() - 1
+                });
+                (mark(n), past)
+            } else {
+                let w = &self.words[at];
+                if w.name && !typed && !self.is(at + 1, "(") && self.columns.iter().any(|c| c.eq_ignore_ascii_case(&w.norm)) {
+                    return Err(refusal(
+                        "42803",
+                        format!("column \"{}\" must appear in the GROUP BY clause or be used in an aggregate function", w.norm),
+                    ));
+                }
+                at += 1;
+                continue;
+            };
+            out.push_str(&self.sql[copied..start]);
+            out.push_str(&text);
+            copied = self.words[past - 1].to;
+            at = past;
+        }
+        if to > from {
+            out.push_str(&self.sql[copied..self.words[to - 1].to]);
+        }
+        Ok(out)
+    }
+
+    /// The grouping expression at `at`, and where it ends.
+    fn key_at(&self, at: usize, from: usize, to: usize) -> Option<(usize, usize)> {
+        let fits = |key: &[String]| {
+            let past = at + key.len();
+            if past > to || !self.words[at..past].iter().zip(key).all(|(w, k)| w.norm == *k) {
+                return None;
+            }
+            // A name that is the whole of the key is not a function's.
+            if key.len() == 1 && self.is(past, "(") && past < to {
+                return None;
+            }
+            // One thing (a name, a call) goes anywhere; more only where
+            // nothing beside it could bind tighter.
+            let one = key.len() == 1 || key.get(1).is_some_and(|k| k == "(") && self.words[at].name && self.close(at + 1, past) == past;
+            let alone = (at == from || self.is(at - 1, "(") || self.is(at - 1, ",")) && (past == to || self.is(past, ")") || self.is(past, ","));
+            (one || alone).then_some(past)
+        };
+        self.keys.iter().enumerate().filter_map(|(n, (_, key))| fits(key).map(|past| (n, past))).max_by_key(|(_, past)| *past)
+    }
+}
+
+/// Reads a rollup's query over a source with `columns`.
+pub fn draft(sql: &str, columns_of: impl Fn(&str) -> Option<Vec<String>>) -> Result<Draft, Refusal> {
+    let sql = sql.trim().trim_end_matches(';').trim_end();
+    let (toks, spans) = lock_set::tokens_spanned(sql);
+    if !toks.first().is_some_and(|t| lock_set::is_kw(t, "SELECT")) {
+        return Err(unsupported("a query that is not one SELECT over one table"));
+    }
+    // The clauses, by their first words outside any brackets.
+    let mut depth = 0usize;
+    let mut clauses: Vec<(&str, usize)> = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        let is = |w: &str| lock_set::is_kw(t, w);
+        match t {
+            Tok::Punct('(' | '[') => depth += 1,
+            Tok::Punct(')' | ']') => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        if i > 0 && is("SELECT") {
+            return Err(unsupported("a subquery, a UNION or a WITH"));
+        }
+        if let Some(word) = CHANGING.iter().find(|w| is(w)) {
+            return Err(unsupported(format!("{word}: the rows kept would go by the moment they were made")));
+        }
+        if matches!(t, Tok::Punct('$')) {
+            return Err(unsupported("a parameter"));
+        }
+        if depth > 0 {
+            continue;
+        }
+        let from = is("FROM") && !(i > 0 && lock_set::is_kw(&toks[i - 1], "DISTINCT"));
+        for word in ["WHERE", "GROUP", "HAVING"] {
+            if is(word) {
+                clauses.push((word, i));
+            }
+        }
+        if from {
+            clauses.push(("FROM", i));
+        }
+        for word in ["ORDER", "LIMIT", "OFFSET", "FETCH", "QUALIFY", "WINDOW", "UNION", "INTERSECT", "EXCEPT"] {
+            if is(word) {
+                return Err(unsupported(format!("{word}: say it in the queries that read the view")));
+            }
+        }
+    }
+    let order: Vec<&str> = clauses.iter().map(|(w, _)| *w).collect();
+    let expected: Vec<&str> = ["FROM", "WHERE", "GROUP", "HAVING"].into_iter().filter(|w| order.contains(w)).collect();
+    if order != expected || order.first() != Some(&"FROM") {
+        return Err(unsupported("a query that is not SELECT … FROM one table [WHERE …] [GROUP BY …] [HAVING …]"));
+    }
+    let clause = |word: &str| -> Option<(usize, usize)> {
+        let at = clauses.iter().position(|(w, _)| *w == word)?;
+        Some((clauses[at].1 + 1, clauses.get(at + 1).map_or(toks.len(), |(_, i)| *i)))
+    };
+    // The one table.
+    let (from, from_end) = clause("FROM").unwrap_or((0, 0));
+    let one = || unsupported("a join: it reads one table, partitioned by time");
+    let (source, _, past) = lock_set::relation_span_at(&toks[..from_end], from).ok_or_else(one)?;
+    let columns = columns_of(&source).ok_or_else(|| refusal("42P01", format!("relation \"{source}\" does not exist")))?;
+    let named = past + toks.get(past).is_some_and(|t| lock_set::is_kw(t, "AS")) as usize;
+    let alias = match toks.get(named).filter(|_| named < from_end) {
+        Some(Tok::Word { text, quoted }) => Some(if *quoted { lock_set::word_text(text, true) } else { text.to_ascii_lowercase() }),
+        Some(_) => return Err(one()),
+        None => None,
+    };
+    if past + (alias.is_some() as usize) + (named - past) != from_end {
+        return Err(one());
+    }
+    let alias = alias.unwrap_or_else(|| source.clone());
+
+    // The tokens, columns without their qualifier.
+    let mut words: Vec<Word> = Vec::with_capacity(toks.len());
+    let mut place = vec![0usize; toks.len() + 1];
+    let mut i = 0;
+    while i < toks.len() {
+        place[i] = words.len();
+        let norm = |t: &Tok<'_>, at: usize| match t {
+            Tok::Word { text, quoted: true } => lock_set::word_text(text, true),
+            Tok::Word { text, .. } => text.to_ascii_lowercase(),
+            _ => sql[spans[at].clone()].to_string(),
+        };
+        let qualifier = matches!(&toks[i], Tok::Word { .. })
+            && toks.get(i + 1) == Some(&Tok::Punct('.'))
+            && matches!(toks.get(i + 2), Some(Tok::Word { .. }))
+            && norm(&toks[i], i).eq_ignore_ascii_case(&alias);
+        let at = if qualifier { i + 2 } else { i };
+        for hidden in place.iter_mut().take(at + 1).skip(i) {
+            *hidden = words.len();
+        }
+        words.push(Word { norm: norm(&toks[at], at), name: matches!(&toks[at], Tok::Word { .. }), from: spans[i].start, to: spans[at].end });
+        i = at + 1;
+    }
+    place[toks.len()] = words.len();
+    let mut r = Reader { sql, words, columns: &columns, keys: Vec::new(), calls: Vec::new() };
+    let range = |word: &str| clause(word).map(|(a, b)| (place[a], place[b]));
+
+    // The select list, without its aliases.
+    let list_end = place[clauses[0].1];
+    if r.is(1, "distinct") || r.is(1, "all") {
+        return Err(unsupported("SELECT DISTINCT"));
+    }
+    let mut items: Vec<(usize, usize, Option<String>)> = Vec::new();
+    for (a, b) in r.pieces(1, list_end) {
+        if a >= b || r.words[b - 1].norm == "*" {
+            return Err(refusal("42803", "a continuous materialized view needs each column named, and grouped by or aggregated"));
+        }
+        let last = &r.words[b - 1];
+        let said = b - a >= 3 && last.name && r.is(b - 2, "as");
+        let bare = b - a >= 2 && last.name && !said && (r.is(b - 2, ")") && last.norm != "end" || b - a == 2 && r.words[a].name && r.columns.iter().any(|c| c.eq_ignore_ascii_case(&r.words[a].norm)));
+        let name = (said || bare).then(|| last.norm.clone());
+        items.push((a, b - if said { 2 } else { bare as usize }, name));
+    }
+    // What it is grouped by.
+    let mut keys: Vec<(usize, usize)> = Vec::new();
+    if let Some((mut a, b)) = range("GROUP") {
+        if !r.is(a, "by") {
+            return Err(refusal("42601", "syntax error at or near \"GROUP\""));
+        }
+        a += 1;
+        if b == a + 1 && r.is(a, "all") {
+            for &(x, y, _) in &items {
+                // A constant is the same in every group.
+                let reads = (x..y).any(|i| r.words[i].name && r.columns.iter().any(|c| c.eq_ignore_ascii_case(&r.words[i].norm)));
+                if reads && !r.aggregates(x, y)? {
+                    keys.push((x, y));
+                }
+            }
+        } else {
+            for (x, y) in r.pieces(a, b) {
+                if x >= y {
+                    return Err(refusal("42601", "syntax error in GROUP BY"));
+                }
+                let word = &r.words[x];
+                if ["rollup", "cube", "grouping"].contains(&word.norm.as_str()) && y > x + 1 {
+                    return Err(unsupported("grouping sets"));
+                }
+                let mut key = (x, y);
+                if y == x + 1 {
+                    let alias = || items.iter().find(|(.., name)| name.as_deref() == Some(word.norm.as_str()));
+                    if let Ok(n) = word.norm.parse::<usize>() {
+                        let item = n.checked_sub(1).and_then(|n| items.get(n));
+                        let &(p, q, _) = item.ok_or_else(|| refusal("42P10", format!("GROUP BY position {n} is not in select list")))?;
+                        key = (p, q);
+                    } else if word.name
+                        && !r.columns.iter().any(|c| c.eq_ignore_ascii_case(&word.norm))
+                        && let Some(&(p, q, _)) = alias()
+                    {
+                        key = (p, q);
+                    }
+                }
+                if r.aggregates(key.0, key.1)? {
+                    return Err(refusal("42803", "aggregate functions are not allowed in GROUP BY"));
+                }
+                keys.push(key);
+            }
+        }
+    }
+    for (a, b) in keys {
+        let norms = r.norms(a, b);
+        if !r.keys.iter().any(|(_, k)| *k == norms) {
+            let text = r.text(a, b).to_string();
+            r.keys.push((text, norms));
+        }
+    }
+    let filter = range("WHERE").map(|(a, b)| r.text(a, b).to_string());
+    if let Some((a, b)) = range("WHERE")
+        && r.aggregates(a, b)?
+    {
+        return Err(refusal("42803", "aggregate functions are not allowed in WHERE"));
+    }
+    let mut written = Vec::with_capacity(items.len());
+    for (a, b, _) in &items {
+        written.push(r.over(*a, *b)?);
+    }
+    let having = match range("HAVING") {
+        Some((a, b)) => Some(r.over(a, b)?),
+        None => None,
+    };
+    if r.calls.is_empty() && r.keys.is_empty() {
+        return Err(unsupported("no GROUP BY and no aggregate: it is for what is computed over the rows"));
+    }
+    let (keys, calls) = (r.keys.into_iter().map(|(text, _)| text).collect(), r.calls);
+    Ok(Draft { source, alias, filter, keys, calls, items: written, having })
+}
+
+impl Draft {
+    /// A query whose columns are the aggregates, for their types; `None`
+    /// when there is none.
+    pub fn asks(&self) -> Option<String> {
+        let calls: Vec<String> = self.calls.iter().enumerate().map(|(i, c)| format!("{} AS a{i}", c.text)).collect();
+        (!calls.is_empty()).then(|| {
+            format!("SELECT {} FROM {} AS {}", calls.join(", "), quote_ident(&self.source), quote_ident(&self.alias))
+        })
+    }
+
+    /// The rollup, its aggregates of the SQL types `types`, its columns
+    /// named `names`.
+    pub fn finish(self, types: &[String], names: &[String], every: Option<String>, store: String, time: &str, kind: Kind) -> Result<Rollup, Refusal> {
+        let mut partials: Vec<String> = Vec::new();
+        let mut finals: Vec<String> = Vec::with_capacity(self.calls.len());
+        for (call, ty) in self.calls.iter().zip(types) {
+            let mut part = |text: String| {
+                partials.iter().position(|p| *p == text).unwrap_or_else(|| {
+                    partials.push(text);
+                    partials.len() - 1
+                })
+            };
+            let only = |more: Option<String>| {
+                let tests: Vec<String> = call.filter.iter().cloned().chain(more).map(|t| format!("({t})")).collect();
+                if tests.is_empty() { String::new() } else { format!(" FILTER (WHERE {})", tests.join(" AND ")) }
+            };
+            let x = call.args.first().map_or("*", String::as_str);
+            finals.push(match call.name.as_str() {
+                "count" => format!("coalesce(sum(p{}), 0)::bigint", part(format!("count({x}){}", only(None)))),
+                "count_if" => format!("coalesce(sum(p{}), 0)::bigint", part(format!("count(*){}", only(Some(x.to_string()))))),
+                "sum" => format!("sum(p{})::{ty}", part(format!("sum({x}){}", only(None)))),
+                "avg" => {
+                    let rows = part(format!("count({x}){}", only(None)));
+                    match ty.as_str() {
+                        "numeric" => format!("(sum(p{})::numeric / nullif(sum(p{rows})::numeric, 0))", part(format!("sum({x}){}", only(None)))),
+                        "double precision" => format!(
+                            "(sum(p{}) / nullif(sum(p{rows}), 0)::double precision)",
+                            part(format!("sum(({x})::double precision){}", only(None)))
+                        ),
+                        other => return Err(unsupported(format!("avg() of {other}"))),
+                    }
+                }
+                "min" | "max" | "bool_and" | "bool_or" => format!("{}(p{})", call.name, part(format!("{}({x}){}", call.name, only(None)))),
+                "every" => format!("bool_and(p{})", part(format!("bool_and({x}){}", only(None)))),
+                pick => {
+                    let by = call.args.get(1).map_or("", String::as_str);
+                    let (f, end) = if ["arg_min", "min_by", "first"].contains(&pick) { ("arg_min", "min") } else { ("arg_max", "max") };
+                    let value = part(format!("{f}({x}, {by}){}", only(None)));
+                    // The instant of the value picked: rows without a value
+                    // are not picked from.
+                    let at = part(format!("{end}({by}){}", only(Some(format!("({x}) IS NOT NULL")))));
+                    format!("{f}(p{value}, p{at})")
+                }
+            });
+        }
+        let filled = |text: &String| {
+            let mut out = text.clone();
+            for (n, f) in finals.iter().enumerate() {
+                out = out.replace(&mark(n), f);
+            }
+            out
+        };
+        Ok(Rollup {
+            every,
+            store,
+            source: self.source.clone(),
+            alias: self.alias.clone(),
+            time: time.to_string(),
+            kind: match kind {
+                Kind::Date => "date",
+                Kind::Timestamp => "timestamp",
+                _ => "timestamptz",
+            }
+            .to_string(),
+            filter: self.filter.clone(),
+            keys: self.keys.clone(),
+            partials,
+            items: self.items.iter().map(filled).zip(names.iter().cloned()).collect(),
+            having: self.having.as_ref().map(filled),
+        })
+    }
+}
+
+/// The SQL type a store's column of `ty` is declared with.
+pub fn sql_type(ty: &crate::core::db_type::DbType) -> Option<&'static str> {
+    use crate::core::db_type::DbType as T;
+    Some(match ty {
+        T::I8 | T::I16 | T::U8 => "smallint",
+        T::I32 | T::U16 => "integer",
+        T::I64 | T::U32 => "bigint",
+        T::F32 => "real",
+        T::F64 => "double precision",
+        T::DECIMAL => "numeric",
+        T::BOOL => "boolean",
+        T::CHAR | T::STRING => "text",
+        T::DATE => "date",
+        T::TIMESTAMP => "timestamp",
+        T::DATETIME => "timestamptz",
+        T::TIME => "time",
+        T::UUID => "uuid",
+        T::INTERVAL => "interval",
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(sql: &str) -> Result<Draft, Refusal> {
+        draft(sql, |t| (t == "m").then(|| ["ts", "k", "v", "date"].map(String::from).to_vec()))
+    }
+
+    #[test]
+    fn a_query_becomes_keys_and_partials() {
+        let d = read("SELECT time_bucket('1 hour', ts) AS h, k, avg(v) a, max(x.v) - min(v), 1 FROM m x WHERE v > 0 GROUP BY ALL HAVING count(*) > 1").unwrap();
+        assert_eq!(d.keys, ["time_bucket('1 hour', ts)", "k"]);
+        assert_eq!(d.items, ["k0", "k1", "\u{1}0\u{1}", "\u{1}1\u{1} - \u{1}2\u{1}", "1"]);
+        assert_eq!(d.having.as_deref(), Some("\u{1}3\u{1} > 1"));
+        let names: Vec<String> = ["h", "k", "a", "d", "o"].map(String::from).to_vec();
+        let types: Vec<String> = ["numeric", "integer", "integer", "bigint"].map(String::from).to_vec();
+        let r = d.finish(&types, &names, None, "__rdb_rollup_x".into(), "ts", Kind::TimestampTz).unwrap();
+        assert_eq!(r.partials, ["count(v)", "sum(v)", "max(x.v)", "min(v)", "count(*)"]);
+        assert_eq!(Rollup::decode(&r.encode()), Some(r.clone()));
+        assert_eq!(
+            r.read(&[(5, 9)], &[(Some(0), None)]),
+            "SELECT k0 AS \"h\", k1 AS \"k\", (sum(p1)::numeric / nullif(sum(p0)::numeric, 0)) AS \"a\", max(p2) - min(p3) AS \"d\", \
+             1 AS \"o\" FROM (SELECT k0, k1, p0, p1, p2, p3, p4 FROM \"__rdb_rollup_x\" WHERE kept OR part >= 5 AND part < 9 \
+             UNION ALL SELECT time_bucket('1 hour', ts) AS k0, k AS k1, count(v) AS p0, sum(v) AS p1, max(x.v) AS p2, \
+             min(v) AS p3, count(*) AS p4 FROM \"m\" AS \"x\" WHERE (v > 0) AND \"x\".\"ts\" >= '1970-01-01 00:00:00+00' \
+             GROUP BY 1, 2) AS __r GROUP BY k0, k1 HAVING coalesce(sum(p4), 0)::bigint > 1"
+        );
+    }
+
+    #[test]
+    fn a_key_is_found_only_where_it_is_one() {
+        // `k + v` inside `k + v * 2` is not the key.
+        assert_eq!(read("SELECT k + v * 2, count(*) FROM m GROUP BY k + v").unwrap_err().0, "42803");
+        assert_eq!(read("SELECT (k + v) * 2, count(*) FROM m GROUP BY k + v").unwrap().items[0], "(k0) * 2");
+        assert_eq!(read("SELECT ts::date, count(*) FROM m GROUP BY ts").unwrap().items[0], "k0::date");
+        assert_eq!(read("SELECT m.k, count(*) FROM m GROUP BY k").unwrap().items[0], "k0");
+        assert_eq!(read("SELECT v, count(*) FROM m GROUP BY k").unwrap_err().0, "42803");
+    }
+
+    #[test]
+    fn what_cannot_be_put_together_is_refused() {
+        for sql in [
+            "SELECT k, count(DISTINCT v) FROM m GROUP BY k",
+            "SELECT k, median(v) FROM m GROUP BY k",
+            "SELECT k, sum(v) FROM m WHERE ts > now() GROUP BY k",
+            "SELECT k, sum(v) OVER () FROM m GROUP BY k",
+            "SELECT k, sum(v) FROM m GROUP BY k ORDER BY k",
+            "SELECT k, sum(v) FROM m, n GROUP BY k",
+            "SELECT k, sum(v) FROM m JOIN m b ON true GROUP BY k",
+            "SELECT k FROM m",
+            "SELECT DISTINCT k FROM m",
+            "SELECT k, sum(v) FROM (SELECT * FROM m) m GROUP BY k",
+            "SELECT k, sum(v) FROM m GROUP BY ROLLUP (k)",
+        ] {
+            assert!(matches!(read(sql).unwrap_err().0, "0A000" | "42803"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn stretches_join_only_over_what_is_there() {
+        let (stored, live) = split(&[(0, 5, true), (5, 9, true), (12, 15, true), (20, 22, false), (30, 31, false), (31, 40, true), (40, 41, false)]);
+        assert_eq!(stored, [(0, 9), (12, 15), (31, 40)]);
+        assert_eq!(live, [(Some(20), Some(31)), (Some(40), Some(41))]);
+    }
+}

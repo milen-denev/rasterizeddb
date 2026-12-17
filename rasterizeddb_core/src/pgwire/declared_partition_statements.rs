@@ -19,6 +19,7 @@ use crate::core::rql::declared_partitions::{
 use crate::core::rql::lock_set::{self, Tok};
 
 pub(crate) mod analytics;
+pub(super) mod rollups;
 
 type Failure = (String, String);
 

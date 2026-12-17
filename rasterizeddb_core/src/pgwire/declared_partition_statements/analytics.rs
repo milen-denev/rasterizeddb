@@ -5,7 +5,7 @@
 
 use super::*;
 use crate::core::mvcc::table_locks::LockOwner;
-use crate::core::rql::analytics::{self, Held, Manage, Options};
+use crate::core::rql::analytics::{self, Held, Manage, Options, stretch};
 use crate::core::rql::privileges;
 use crate::core::storage_providers::traits::StorageIO;
 use std::collections::HashMap;
@@ -16,17 +16,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// caller, who may be what it waits for, makes the partition itself.
 const WAIT_MS: u64 = 3_000;
 
-type Boxed<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
+pub(super) type Boxed<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
 /// A session of the server's own, for what a statement does beside itself:
 /// its work is committed whatever becomes of the statement.
-struct Own {
+pub(super) struct Own {
     database: Arc<Database>,
-    state: SessionState,
+    pub(super) state: SessionState,
 }
 
 impl Own {
-    fn new(database: &Arc<Database>, role: &str) -> Own {
+    pub(super) fn new(database: &Arc<Database>, role: &str) -> Own {
         let mut state = SessionState::new(
             crate::core::database::catalog::DatabaseCatalog::single_unmanaged(database.clone()),
             database.name.clone(),
@@ -41,7 +41,7 @@ impl Own {
 
     /// Named, not `async`: a statement makes a partition by running one, and
     /// the compiler cannot see through a future that holds itself.
-    fn run<'a>(&'a mut self, sql: &'a str) -> Boxed<'a, Result<(), Failure>> {
+    pub(super) fn run<'a>(&'a mut self, sql: &'a str) -> Boxed<'a, Result<(), Failure>> {
         Box::pin(self.run_one(sql))
     }
 
@@ -62,7 +62,7 @@ impl Own {
         Ok(())
     }
 
-    async fn rollback(&mut self) {
+    pub(super) async fn rollback(&mut self) {
         if self.state.transaction.is_some() {
             let _ = self.run("ROLLBACK").await;
         }
@@ -70,7 +70,7 @@ impl Own {
 }
 
 /// One maker of partitions at a time for each table.
-fn making(database: u64, table: &str) -> StdArc<tokio::sync::Mutex<()>> {
+pub(super) fn making(database: u64, table: &str) -> StdArc<tokio::sync::Mutex<()>> {
     type Made = HashMap<(u64, String), StdArc<tokio::sync::Mutex<()>>>;
     static MAKING: LazyLock<std::sync::Mutex<Made>> = LazyLock::new(Default::default);
     MAKING.lock().unwrap_or_else(|e| e.into_inner()).entry((database, table.to_ascii_lowercase())).or_default().clone()
@@ -95,18 +95,6 @@ pub(super) async fn slots(database: &Database, name: &str) -> u64 {
         },
         _ => 0,
     }
-}
-
-/// The stretch of one partition; an open end is the end of time.
-fn stretch(bound: &Bound) -> Option<(i64, i64)> {
-    let Bound::Range { from, to } = bound else { return None };
-    let at = |edge: Option<&Edge>| match edge? {
-        Edge::Min => Some(i64::MIN),
-        Edge::Max => Some(i64::MAX),
-        Edge::Value(Scalar::Instant(v)) => Some(*v),
-        Edge::Value(_) => None,
-    };
-    Some((at(from.first())?, at(to.first())?))
 }
 
 async fn held(database: &Database, parent: &Parent) -> Vec<Held> {
@@ -445,7 +433,7 @@ pub fn ran(database: u64, table: &str, job: &'static str) -> Option<Ran> {
     RAN.lock().unwrap_or_else(|e| e.into_inner()).get(&(database, table.to_string(), job)).cloned()
 }
 
-fn note(database: u64, table: &str, job: &'static str, started: std::time::Instant, done: Result<u64, String>) {
+pub(super) fn note(database: u64, table: &str, job: &'static str, started: std::time::Instant, done: Result<u64, String>) {
     let (partitions, error) = match done {
         Ok(n) => (n, None),
         Err(e) => {
@@ -490,6 +478,7 @@ where
 }
 
 async fn pass(database: &Arc<Database>, frozen: &mut HashMap<(u64, String), (u64, bool)>) {
+    rollups::pass(database).await;
     let Ok(tables) = dp::analytics_tables(database).await else { return };
     for table in tables {
         let Some(view) = database.schema_view(&table) else { continue };
@@ -549,8 +538,13 @@ async fn retire(database: &Arc<Database>, table: &str, partitions: &[String]) ->
     let rows = privileges::load_shared(database, None).await.ok();
     let owner = rows.as_deref().and_then(|rows| privileges::owner_of(rows, table)).unwrap_or("rdb_analytics").to_string();
     let mut own = Own::new(database, &owner);
+    // What a rollup has of them stays.
+    let keeping = rollups::of(database, table).await?;
     for name in partitions {
-        let ran = own.run(&format!("DROP TABLE IF EXISTS {}", quote_ident(name))).await;
+        let ran = match keeping.is_empty() {
+            true => own.run(&format!("DROP TABLE IF EXISTS {}", quote_ident(name))).await,
+            false => rollups::keep(database, &mut own, &keeping, table, name).await,
+        };
         own.rollback().await;
         ran?;
         log::info!("analytics: dropped {name}, past the retention of \"{table}\"");
@@ -729,6 +723,23 @@ pub(crate) async fn rows_of(
         }
         "pg_rdb_analytics_jobs" => {
             let every = JOB_SECS.load(Ordering::Relaxed);
+            for (name, job_secs) in rollups::listed(database, every, tx).await {
+                let ran = ran(database.id, &name, "rollup");
+                let shown = |at: i64| V::T(analytics::printed(Kind::TimestampTz, at / 1_000_000 * 1_000_000));
+                out.push(vec![
+                    t(&name),
+                    t("rollup"),
+                    n(job_secs),
+                    ran.as_ref().map_or(V::N, |r| shown(r.at)),
+                    ran.as_ref().map_or(V::N, |r| n(r.took_ms)),
+                    ran.as_ref().map_or(V::N, |r| n(r.partitions)),
+                    ran.as_ref().and_then(|r| r.error.as_deref()).map_or(V::N, t),
+                    match &ran {
+                        Some(r) if every > 0 => shown(r.at + job_secs as i64 * 1_000_000),
+                        _ => V::N,
+                    },
+                ]);
+            }
             for (parent, _) in &parents {
                 let Some(options) = &parent.analytics else { continue };
                 for job in ["retention", "columnar"] {

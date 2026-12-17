@@ -1580,7 +1580,7 @@ pub(crate) async fn build_model(
     for view in gathered
         .views
         .iter()
-        .filter(|v| v.kind == crate::core::rql::views::ViewKind::View)
+        .filter(|v| v.kind != crate::core::rql::views::ViewKind::Materialized)
     {
         let select = format!("SELECT * FROM {}", quote_ident(&view.name));
         let fields = match Box::pin(crate::pgwire::describe_query(database, &select)).await {
@@ -1615,9 +1615,14 @@ pub(crate) async fn build_model(
             columnar: false,
             oid: oid_of(&view.name),
             name: view.name.clone(),
-            kind: "v",
+            kind: if view.rollup.is_some() { "m" } else { "v" },
             partition_key: Vec::new(),
-            options: Vec::new(),
+            options: match &view.rollup {
+                Some(r) => std::iter::once("refresh=continuous".to_string())
+                    .chain(r.every.iter().map(|e| format!("refresh_every={e}")))
+                    .collect(),
+                None => Vec::new(),
+            },
             owner: owner(&view.name),
             columns,
             indexes: Vec::new(),

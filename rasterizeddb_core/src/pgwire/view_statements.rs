@@ -197,8 +197,8 @@ where
         }
     }
     match statement {
-        ViewStatement::Create { name, columns, query, or_replace, kind, if_not_exists, with_data } => {
-            create_view(database, state, stream, name, columns, query, or_replace, kind, if_not_exists, with_data).await
+        ViewStatement::Create { name, columns, query, or_replace, kind, if_not_exists, with_data, every } => {
+            create_view(database, state, stream, name, columns, query, or_replace, kind, if_not_exists, with_data, every).await
         }
         ViewStatement::Drop { names, kind, if_exists, cascade } => {
             drop_views(database, state, stream, names, kind, if_exists, cascade, verb).await
@@ -222,6 +222,7 @@ async fn create_view<S>(
     kind: ViewKind,
     if_not_exists: bool,
     with_data: bool,
+    every: Option<String>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -235,7 +236,7 @@ where
         return fail_statement(state, stream, "42809", &format!("\"{name}\" is not a view")).await;
     }
     let taken = existing.is_some() || database.has_table(&name);
-    if taken && (kind == ViewKind::Materialized || !or_replace || existing.is_none()) {
+    if taken && (kind != ViewKind::View || !or_replace || existing.is_none()) {
         if if_not_exists {
             crate::core::notice::push("NOTICE", "42P07", format!("relation \"{name}\" already exists, skipping"));
             return send_command_complete(stream, "CREATE MATERIALIZED VIEW").await;
@@ -243,7 +244,7 @@ where
         return fail_statement(state, stream, "42P07", &format!("relation \"{name}\" already exists")).await;
     }
     if let Some(existing) = &existing
-        && existing.kind != kind
+        && !existing.kind.is(kind)
     {
         return fail_statement(state, stream, "42809", &format!("\"{name}\" is not a {}", kind.noun())).await;
     }
@@ -384,7 +385,14 @@ where
         }
     }
 
-    let view = ViewDef { name: name.clone(), kind, definition: definition.clone(), columns: names.clone(), deps };
+    if kind == ViewKind::Rollup {
+        let view = ViewDef { name, kind, definition, columns: names, deps, rollup: None };
+        return match super::declared_partition_statements::rollups::create(database, state, view, &query, every, with_data).await? {
+            Ok(()) => send_command_complete(stream, "CREATE MATERIALIZED VIEW").await,
+            Err((code, message)) => fail_statement(state, stream, &code, &message).await,
+        };
+    }
+    let view = ViewDef { name: name.clone(), kind, definition: definition.clone(), columns: names.clone(), deps, rollup: None };
     let tag = if kind == ViewKind::Materialized {
         // The table, filled by the query (expanded, so a view it reads is
         // read as one), then its row.
@@ -428,7 +436,7 @@ async fn drop_order(
         match all.iter().find(|v| v.name == *name) {
             Some(view) => {
                 if let Some(kind) = kind
-                    && view.kind != kind
+                    && !view.kind.is(kind)
                 {
                     return Err(("42809", format!("\"{name}\" is not a {}", kind.noun())));
                 }
@@ -511,6 +519,15 @@ where
                 return Ok(Err(()));
             }
         }
+        if let Some(rollup) = &view.rollup {
+            let was = std::mem::replace(&mut state.system_catalog, true);
+            let dropped = run_internal_ddl(database, state, &format!("DROP TABLE IF EXISTS {}", views::quote_ident(&rollup.store))).await;
+            state.system_catalog = was;
+            if let Err(e) = dropped? {
+                report_run_failure(stream, &e).await?;
+                return Ok(Err(()));
+            }
+        }
     }
     Ok(Ok(()))
 }
@@ -553,6 +570,13 @@ where
     let tx = state.current_tx();
     let view = match views::lookup(database, &name, tx).await {
         Ok(Some(view)) if view.kind == ViewKind::Materialized => view,
+        // Its rows are right as they are: what it has not kept yet is kept.
+        Ok(Some(view)) if view.kind == ViewKind::Rollup => {
+            if with_data && let Err((code, message)) = super::declared_partition_statements::rollups::refresh(database, &view, true).await {
+                return fail_statement(state, stream, &code, &message).await;
+            }
+            return send_command_complete(stream, "REFRESH MATERIALIZED VIEW").await;
+        }
         Ok(Some(_)) => {
             return fail_statement(state, stream, "0A000", &format!("\"{name}\" is not a materialized view")).await;
         }
@@ -637,7 +661,7 @@ where
         Err(e) => return fail_statement(state, stream, "XX000", &e).await,
     };
     if let Some(kind) = kind
-        && view.kind != kind
+        && !view.kind.is(kind)
     {
         return fail_statement(state, stream, "42809", &format!("\"{from}\" is not a {}", kind.noun())).await;
     }
@@ -695,7 +719,7 @@ where
             if let Some(view) = found.first() {
                 let hint = match view.kind {
                     ViewKind::View => "DROP VIEW",
-                    ViewKind::Materialized => "DROP MATERIALIZED VIEW",
+                    ViewKind::Materialized | ViewKind::Rollup => "DROP MATERIALIZED VIEW",
                 };
                 fail_statement(state, stream, "42809", &format!("\"{}\" is not a table (use {hint} to remove it)", view.name))
                     .await?;

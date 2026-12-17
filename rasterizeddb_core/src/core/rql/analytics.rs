@@ -20,7 +20,7 @@
 //! along.
 
 use crate::core::pg_types::{Interval, parse_interval};
-use crate::core::rql::declared_partitions::{Kind, Refusal};
+use crate::core::rql::declared_partitions::{Bound, Edge, Kind, Refusal, Scalar};
 use crate::core::rql::lock_set::{self, Tok};
 use crate::core::value_codec::{civil_from_days, days_from_civil};
 
@@ -62,7 +62,7 @@ pub const COLUMNAR_AFTER: &str = "7 days";
 /// nobody believes one is in effect.
 const PLANNED: &[&str] = &["group_by_column", "order_by", "row_group_size", "compression"];
 
-fn age(name: &str, text: &str) -> Result<Interval, Refusal> {
+pub(crate) fn age(name: &str, text: &str) -> Result<Interval, Refusal> {
     let found = parse_interval(text).ok_or_else(|| refusal("22007", format!("invalid value for \"{name}\": \"{text}\" is not an interval")))?;
     if found.months < 0 || found.days < 0 || found.micros < 0 || found == Interval::default() {
         return Err(refusal("22023", format!("\"{name}\" must be longer than zero")));
@@ -516,6 +516,18 @@ pub fn before(now: i64, age: Interval) -> i64 {
 /// The instant `age` ago.
 pub fn older_than(now: i64, age: &str) -> Option<i64> {
     parse_interval(age).map(|i| before(now, i))
+}
+
+/// The stretch of time of one partition; an open end is the end of time.
+pub fn stretch(bound: &Bound) -> Option<(i64, i64)> {
+    let Bound::Range { from, to } = bound else { return None };
+    let at = |edge: Option<&Edge>| match edge? {
+        Edge::Min => Some(i64::MIN),
+        Edge::Max => Some(i64::MAX),
+        Edge::Value(Scalar::Instant(v)) => Some(*v),
+        Edge::Value(_) => None,
+    };
+    Some((at(from.first())?, at(to.first())?))
 }
 
 pub fn now() -> i64 {

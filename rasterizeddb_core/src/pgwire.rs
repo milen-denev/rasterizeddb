@@ -12130,10 +12130,19 @@ where
     };
     let stmt = with_viewdefs.as_deref().unwrap_or(stmt);
     let expanded_views;
+    let mut stores_read = false;
     let stmt = if database.has_table(crate::core::rql::views::VIEW_TABLE) {
         let options = crate::core::rql::views::ExpandOptions {
             writing_materialized: state.refreshing_materialized.as_deref(),
         };
+        // A rollup's store is read only through its view: named in what a
+        // function's body put in, it is refused before the views are.
+        let stores = |text: &str| crate::core::sql_scan::count_ignore_ascii_case(text, crate::core::rql::rollups::STORE.as_bytes());
+        if stores(stmt) > 0
+            && let Some((code, message)) = catalogue_guard(state, stmt)
+        {
+            return fail_statement(state, stream, code, &message).await;
+        }
         match crate::core::rql::views::expand(database, stmt, state.current_tx(), options).await {
             Ok(None) => stmt,
             Ok(Some(text)) => {
@@ -12143,6 +12152,10 @@ where
                 // when the statement's own were put in. As the view's, not
                 // the reader's: EXECUTE is not asked of who reads the view.
                 let text = match crate::core::rql::functions::inline_calls(database, &text, state.current_tx(), None, false).await {
+                    Ok(Some(inlined)) if stores(&inlined) > stores(&text) => {
+                        let named = format!("permission denied: \"{}…\" is a system catalog", crate::core::rql::rollups::STORE);
+                        return fail_statement(state, stream, "42501", &named).await;
+                    }
                     Ok(Some(inlined)) => inlined,
                     Ok(None) => text,
                     Err((code, message)) => {
@@ -12150,6 +12163,7 @@ where
                         return Ok(());
                     }
                 };
+                stores_read = stores(&text) > 0;
                 // Through the rewrites again: the derived tables are new text.
                 match rewrite_statement_text(database, &text) {
                     Ok(again) => {
@@ -12218,7 +12232,12 @@ where
     // the guard existed may read a catalogue. Then every read of
     // `rdb_roles` left is given its masked projection, last, so nothing
     // after this reads a verifier.
-    if let Some((code, message)) = catalogue_guard(state, stmt) {
+    let guarded = match stores_read {
+        // Put there by the views' expansion.
+        true => std::borrow::Cow::Owned(stmt.replace(crate::core::rql::rollups::STORE, "rollup_")),
+        false => std::borrow::Cow::Borrowed(stmt),
+    };
+    if let Some((code, message)) = catalogue_guard(state, &guarded) {
         return fail_statement(state, stream, code, &message).await;
     }
     let masked_roles;
