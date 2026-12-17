@@ -276,7 +276,14 @@ async fn load_meta(
     let (stored, classes): (Vec<SchemaField>, Vec<Class>) = read.into_iter().unzip();
     let view = match super::store::view(&table, visibility, &stored).await {
         Ok(Some(v)) => v,
-        Ok(None) => return Ok(None),
+        Ok(None) => {
+            // Too much of it outside its groups: the row executor's this
+            // time, and the next query's once it is frozen.
+            if super::store::refreeze_enabled() {
+                super::store::refreeze_soon(table.clone());
+            }
+            return Ok(None);
+        }
         Err(e) => return Err(format!("{name}: {e}")),
     };
     if view.freeze && super::store::refreeze_enabled() {
