@@ -17,6 +17,12 @@ pub fn prune_all(plan: Plan) -> Plan {
     prune(plan, &all)
 }
 
+/// `plan` giving only the columns `keys` read, and the keys over those.
+pub fn only(plan: &Plan, keys: &[BE]) -> (Plan, Vec<BE>) {
+    let have = reads(keys, &[]);
+    (prune(plan.clone(), &have), keys.iter().map(|k| moved(k, &have)).collect())
+}
+
 /// The columns `es` read and those of `more`, each once, in order.
 fn reads<'a>(es: impl IntoIterator<Item = &'a BE>, more: &[usize]) -> Vec<usize> {
     let mut out = more.to_vec();

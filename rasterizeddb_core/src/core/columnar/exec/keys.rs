@@ -99,8 +99,7 @@ pub fn hash_rows<C: AsRef<Col>>(cols: &[C], rows: usize, mut dicts: Option<&mut 
             Data::Str(v) => {
                 let pad = padded(&c.db);
                 match (v.dict(), dicts.as_deref_mut()) {
-                    // (Not a join's shared column: as long as the table.)
-                    (Some((d, codes)), Some(kept)) if !v.repeats() => {
+                    (Some((d, codes)), Some(kept)) => {
                         let kept = &mut kept[j];
                         if !kept.as_ref().is_some_and(|(a, _)| Arc::ptr_eq(a, d)) {
                             *kept = Some((d.clone(), (0..d.len()).map(|i| text_word(d.get(i), pad)).collect()));
@@ -179,8 +178,7 @@ fn same(a: &Col, ai: &[u32], b: &Col, bi: Option<&[u32]>, ok: &mut [bool]) {
             let (p, q) = (padded(&a.db), padded(&b.db));
             match (x.dict(), y.dict()) {
                 (Some((d, cx)), Some((e, cy))) if Arc::ptr_eq(d, e) && !p && !q => {
-                    let again = x.repeats();
-                    nulls(a, ai, b, bi, ok, |i, j| cx[i] == cy[j] || (again && x.get(i) == y.get(j)))
+                    nulls(a, ai, b, bi, ok, |i, j| cx[i] == cy[j])
                 }
                 _ if p || q => nulls(a, ai, b, bi, ok, |i, j| {
                     let (s, t) = (x.get(i), y.get(j));

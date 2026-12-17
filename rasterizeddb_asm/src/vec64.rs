@@ -191,6 +191,35 @@ takes! {
     take_u32, u32, take_u32_avx512, take_u32_avx2, 16, 8;
 }
 
+/// A vector of `n` values that `fill` writes, its memory not cleared first.
+///
+/// # Safety
+/// `fill` writes every value of the slice it is given, and reads none
+/// before it wrote it.
+#[inline(always)]
+pub unsafe fn written<T: Copy>(n: usize, fill: impl FnOnce(&mut [T])) -> Vec<T> {
+    let mut out = Vec::new();
+    // SAFETY: the caller's promise.
+    unsafe { write_over(&mut out, n, fill) };
+    out
+}
+
+/// [`written`] into a vector whose values are no longer wanted.
+///
+/// # Safety
+/// As [`written`].
+#[inline(always)]
+pub unsafe fn write_over<T: Copy>(out: &mut Vec<T>, n: usize, fill: impl FnOnce(&mut [T])) {
+    out.clear();
+    out.reserve(n);
+    // SAFETY: room for `n` values was just made and `fill` writes them all;
+    // the length is set after it did, so a panic in it leaves none.
+    unsafe {
+        fill(std::slice::from_raw_parts_mut(out.as_mut_ptr(), n));
+        out.set_len(n);
+    }
+}
+
 /// The largest of `idx`; `None` of none.
 pub fn largest(simd: Simd, idx: &[u32]) -> Option<u32> {
     each_level! {

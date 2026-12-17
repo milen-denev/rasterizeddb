@@ -154,6 +154,9 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
         // ORDER BY … LIMIT n: only the first offset + n rows are put in order.
         Plan::Limit { input, limit: Some(limit), offset } if matches!(&**input, Plan::Sort { .. }) => {
             let Plan::Sort { input: sorted, keys } = &**input else { unreachable!() };
+            if let Some(out) = top_then_payload(sorted, keys, *limit as usize, *offset as usize, ctx)? {
+                return Ok(out);
+            }
             let shape = sorted.shape();
             let all = Batch::concat(run(sorted, ctx)?, &shape);
             let top = (*offset as usize).saturating_add(*limit as usize);
@@ -299,14 +302,7 @@ fn group_by(input: &Plan, keys: &[BE], aggs: &[AggSpec], ctx: &Ctx) -> Result<Ve
     if !RAW.load(Ordering::Relaxed) && streams(input) {
         // The join below, past a projection of plain columns, and the keys
         // and arguments as that has them.
-        let (below, keys_at, aggs_at) = match input {
-            Plan::Project { input, exprs } if plain(exprs).is_some() => {
-                let at = |e: &BE| e.remap(&|i| if let K::Col(j) = exprs[i].k { j } else { i });
-                let aggs_at = aggs.iter().map(|a| AggSpec { arg: a.arg.as_ref().map(at), ..a.clone() }).collect();
-                (&**input, keys.iter().map(at).collect(), aggs_at)
-            }
-            p => (p, keys.to_vec(), aggs.to_vec()),
-        };
+        let (below, keys_at, aggs_at) = past_plain(input, keys, aggs);
         if let Plan::Join { left, right, kind: JoinKind::Inner, lkeys, rkeys, residual: None } = below
             && keyed_agg(right, rkeys).is_none()
             && probes_left(left, right, JoinKind::Inner)
@@ -329,6 +325,95 @@ fn group_by(input: &Plan, keys: &[BE], aggs: &[AggSpec], ctx: &Ctx) -> Result<Ve
         return aggregate_stream(&s, input.shape().len(), keys, aggs);
     }
     aggregate(run(input, ctx)?, keys, aggs)
+}
+
+/// `input` without a projection of plain columns on it, and the group's
+/// keys and aggregates as what is below has them.
+fn past_plain<'a>(input: &'a Plan, keys: &[BE], aggs: &[AggSpec]) -> (&'a Plan, Vec<BE>, Vec<AggSpec>) {
+    match input {
+        Plan::Project { input, exprs } if plain(exprs).is_some() => {
+            let at = |e: &BE| e.remap(&|i| if let K::Col(j) = exprs[i].k { j } else { i });
+            let aggs = aggs.iter().map(|a| AggSpec { arg: a.arg.as_ref().map(at), ..a.clone() }).collect();
+            (input, keys.iter().map(at).collect(), aggs)
+        }
+        p => (p, keys.to_vec(), aggs.to_vec()),
+    }
+}
+
+/// ORDER BY … LIMIT over groups that [`payload_later`] makes before their
+/// join, ordered by what is known without it: the first groups are found
+/// first, and the right side is read for those alone. Of the rest of the
+/// right side only the keys are read, for which of them there are and that
+/// each is there once. `None` when the plan is another, or a key is there
+/// twice.
+fn top_then_payload(sorted: &Plan, order: &[super::plan::SortKey], limit: usize, offset: usize, ctx: &Ctx) -> Result<Option<Vec<Batch>>, String> {
+    let (agg, made) = match sorted {
+        Plan::Project { input, exprs } => (&**input, Some(exprs)),
+        p => (p, None),
+    };
+    let Plan::Agg { input, keys, aggs } = agg else { return Ok(None) };
+    if RAW.load(Ordering::Relaxed) || distinct_arg(aggs).is_some() {
+        return Ok(None);
+    }
+    let (below, keys, aggs) = past_plain(input, keys, aggs);
+    let Plan::Join { left, right, kind: JoinKind::Inner, lkeys, rkeys, residual: None } = below else { return Ok(None) };
+    if keyed_agg(right, rkeys).is_some() || !streams(right) || !streams(left) || !probes_left(left, right, JoinKind::Inner) {
+        return Ok(None);
+    }
+    let (lshape, rshape) = (left.shape(), right.shape());
+    let Some(out) = payload_later(lshape.len(), lkeys, rkeys, &keys, &aggs) else { return Ok(None) };
+    // The order's keys over the groups alone.
+    let width = lkeys.len() + aggs.len();
+    let mut by = Vec::with_capacity(order.len());
+    for k in order {
+        let e = match (made, &k.e.k) {
+            (Some(made), K::Col(i)) => &made[*i],
+            (None, _) => &k.e,
+            _ => return Ok(None),
+        };
+        let mut used = Vec::new();
+        e.columns(&mut used);
+        if used.iter().any(|i| out[*i].0 >= width) {
+            return Ok(None);
+        }
+        by.push(super::plan::SortKey { e: e.remap(&|i| out[i].0), ..k.clone() });
+    }
+    // The right side's keys.
+    let (only, at) = super::prune::only(right, rkeys);
+    let shape = only.shape();
+    let built = Built::new(Batch::concat(run(&only, ctx)?, &shape), &at)?;
+    if !built.table.unique {
+        return Ok(None);
+    }
+    let s = stream(left, ctx, key_tests(&built.table, &built.right, &at, lkeys))?;
+    let grouped = aggregate_stream(&s, lshape.len(), lkeys, &aggs)?;
+    let group_keys: Vec<BE> = lkeys.iter().enumerate().map(|(i, k)| BE::col(i, k.ty, k.db.clone())).collect();
+    let held = try_par(grouped, |b| built.probe(b, JoinKind::Semi, &group_keys, None, &group_emit(lkeys, &aggs)))?;
+    let held: Vec<Batch> = held.into_iter().filter(|b| b.rows > 0).collect();
+    if held.is_empty() {
+        return Ok(Some(Vec::new()));
+    }
+    let all = Batch::concat(held, &[]);
+    let first = sort::order(&all, &by, Some(limit.saturating_add(offset)))?;
+    let first: Vec<u32> = first.into_iter().skip(offset).take(limit).collect();
+    let top = all.gather(&first);
+    if top.rows == 0 {
+        return Ok(Some(Vec::new()));
+    }
+    // And what the right side adds to them.
+    let table = RowTable::new(&top, &group_keys)?;
+    let s = stream(right, ctx, key_tests(&table, &top, &group_keys, rkeys))?;
+    let added = Built::new(Batch::concat(collect(&s, &rshape)?, &rshape), rkeys)?;
+    let b = added.probe(top, JoinKind::Inner, &group_keys, None, &out)?;
+    Ok(Some(vec![match made {
+        Some(exprs) => project(b, exprs)?,
+        None => b,
+    }]))
+}
+
+/// The columns of groups made by `keys`: the keys, then the aggregates.
+fn group_emit(keys: &[BE], aggs: &[AggSpec]) -> Emit {
+    keys.iter().map(|k| k.db.clone()).chain(aggs.iter().map(|a| a.db.clone())).enumerate().collect()
 }
 
 /// GROUP BY over an inner join whose right side has one row a key: when the
@@ -636,7 +721,27 @@ fn stream_of<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>, emit: Em
             }
             // The fewest keys first.
             tests.sort_by_key(|t| t.table.len());
-            Stream::new(live.len(), move |i, sink| scan_group(table, cols, &conjuncts, &tests, &emit, &seg, live[i], ctx, sink))
+            let parts = parts(&live, !cols.is_empty());
+            // Each group's chunks, for as long as parts of it are left.
+            let mut left = vec![0usize; live.len()];
+            parts.iter().for_each(|p| left[p.group] += 1);
+            let opened: Vec<Mutex<(Option<Arc<Opened>>, usize)>> = left.into_iter().map(|n| Mutex::new((None, n))).collect();
+            Stream::new(parts.len(), move |i, sink| {
+                let p = parts[i];
+                let group = {
+                    let mut slot = opened[p.group].lock().unwrap_or_else(|e| e.into_inner());
+                    slot.1 -= 1;
+                    let group = match slot.0.take() {
+                        Some(g) => g,
+                        None => Arc::new(open_group(table, cols, &seg, live[p.group], ctx)?),
+                    };
+                    if slot.1 > 0 {
+                        slot.0 = Some(group.clone());
+                    }
+                    group
+                };
+                scan_group(table, cols, &conjuncts, &tests, &emit, &group, (p.from, p.n), sink)
+            })
         }
         Plan::Filter { input, pred } => {
             stream(input, ctx, tests)?.then(|b| filter_batch(&b, pred))
@@ -771,27 +876,6 @@ fn segment(table: &TableMeta, ctx: &Ctx) -> Arc<KeptSegment> {
     seg
 }
 
-/// A chunk's bytes: where the segment file is mapped, or read from it.
-///
-/// Segment files only grow (changing a table drops its groups from the
-/// manifest, not from here), which is what lets a query hold mapped bytes
-/// without a lock. Anything that comes to rewrite a segment must write
-/// another file instead.
-enum Bytes {
-    Map(crate::core::storage_providers::traits::BorrowedBytes),
-    Read(Vec<u8>),
-}
-
-impl std::ops::Deref for Bytes {
-    type Target = [u8];
-    fn deref(&self) -> &[u8] {
-        match self {
-            Bytes::Map(b) => b.as_slice(),
-            Bytes::Read(v) => v,
-        }
-    }
-}
-
 /// The rows of one batch a scan hands on.
 enum Pick<'a> {
     Range(usize, usize),
@@ -821,6 +905,46 @@ impl Pick<'_> {
     }
 }
 
+/// A row group's chunks as a scan's workers share them: the bytes, and what
+/// cannot be read in parts, made by the first who asks.
+struct Opened {
+    /// Per column its values' chunk, then its NULL flags'.
+    bufs: Vec<Option<Arc<Bytes>>>,
+    ints: Vec<Mutex<Option<Option<Arc<Ints>>>>>,
+    dicts: Vec<Mutex<Option<Arc<StrVec>>>>,
+    whole: Vec<Mutex<Option<Arc<Col>>>>,
+}
+
+/// A chunk's integers and which of them are values.
+type Ints = (Vec<i64>, Option<crate::core::columnar::bits::Validity>);
+
+/// What `slot` holds, made first if it is empty.
+fn once<T: Clone>(slot: &Mutex<Option<T>>, make: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(v) = &*slot {
+        return Ok(v.clone());
+    }
+    let v = make()?;
+    *slot = Some(v.clone());
+    Ok(v)
+}
+
+/// Rows `from..from + n` of a chunk's integers.
+#[derive(Clone)]
+struct Raw {
+    all: Arc<Ints>,
+    from: usize,
+    n: usize,
+    /// Of these rows.
+    validity: Option<crate::core::columnar::bits::Validity>,
+}
+
+impl Raw {
+    fn parts(&self) -> (&[i64], Option<&crate::core::columnar::bits::Validity>) {
+        (&self.all.0[self.from..self.from + self.n], self.validity.as_ref())
+    }
+}
+
 /// A dictionary text chunk: its values, shared by every batch cut from it,
 /// and the reader of its codes.
 type Text<'b> = (Arc<StrVec>, chunk::DictReader<'b>);
@@ -830,7 +954,8 @@ type Text<'b> = (Arc<StrVec>, chunk::DictReader<'b>);
 fn open_text<'b>(
     table: &TableMeta,
     cols: &[usize],
-    bufs: &'b [Option<Bytes>],
+    opened: &'b Opened,
+    (from, n): (usize, usize),
     j: usize,
     tried: &mut [bool],
     texts: &mut [Option<Text<'b>>],
@@ -841,19 +966,95 @@ fn open_text<'b>(
         let err = |e: String| format!("{}.{}: {e}", table.name, f.name);
         if f.ty == Ty::Str
             && f.null_flag.is_none()
-            && let Some(bytes) = &bufs[2 * j]
-            && let Some((values, r)) = chunk::DictReader::open(bytes).map_err(err)?
-            && values.rows > 0
-            && let Data::Str(s) = from_chunk_owned(values, f.class, f.ty, &f.db, f.scale)?.data
+            && let Some(bytes) = &opened.bufs[2 * j]
         {
-            texts[j] = Some((Arc::new(s), r));
+            let mut slot = opened.dicts[j].lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((values, r)) = chunk::DictReader::open(bytes, slot.is_none()).map_err(err)?
+                && r.size() > 0
+            {
+                if slot.is_none()
+                    && let Data::Str(s) = from_chunk_owned(values, f.class, f.ty, &f.db, f.scale)?.data
+                {
+                    *slot = Some(Arc::new(s));
+                }
+                texts[j] = slot.clone().map(|values| (values, r.window(from, n)));
+            }
         }
     }
     Ok(texts[j].is_some())
 }
 
-/// One row group of a scan: its wanted chunks (value, then NULL flag)
-/// filtered, and the rows that pass handed to `sink` a batch at a time.
+/// The chunks of a row group's columns `cols`, each checked the first time
+/// it is read.
+fn open_group(
+    table: &TableMeta,
+    cols: &[usize],
+    seg: &KeptSegment,
+    g: &crate::core::columnar::group::GroupMeta,
+    ctx: &Ctx,
+) -> Result<Opened, String> {
+    let mut bufs = Vec::with_capacity(cols.len() * 2);
+    for &c in cols {
+        for wo in [Some(table.fields[c].write_order), table.fields[c].null_flag] {
+            let Some(k) = wo.and_then(|wo| g.fields.iter().position(|f| *f == wo)) else {
+                bufs.push(None);
+                continue;
+            };
+            let m = &g.columns[k];
+            let at = g.seg_offset + m.offset as u64;
+            let bytes = match seg.io.try_borrow_range(at, m.len as usize) {
+                Some(b) => Bytes::Map(b),
+                None => {
+                    let mut v = vec![0u8; m.len as usize];
+                    let mut read = [(at, v.as_mut_slice())];
+                    if !seg.io.try_read_vectored_sync(&mut read) {
+                        ctx.handle
+                            .block_on(seg.io.read_vectored(&mut read))
+                            .map_err(|e| format!("reading row groups: {e}"))?;
+                    }
+                    Bytes::Read(v)
+                }
+            };
+            if seg.unchecked(at) {
+                chunk::verify(&bytes).map_err(|e| format!("{}.{}: {e}", table.name, table.fields[c].name))?;
+                seg.checked(at);
+            }
+            bufs.push(Some(Arc::new(bytes)));
+        }
+    }
+    fn slots<T>(n: usize) -> Vec<Mutex<Option<T>>> {
+        (0..n).map(|_| Mutex::new(None)).collect()
+    }
+    Ok(Opened { bufs, ints: slots(cols.len()), dicts: slots(cols.len()), whole: slots(cols.len()) })
+}
+
+/// Part of a row group: rows `from..from + n`.
+#[derive(Clone, Copy)]
+struct Part {
+    group: usize,
+    from: usize,
+    n: usize,
+}
+
+/// Fewer rows than this are not worth a worker of their own.
+const PART: usize = 4 * MORSEL;
+
+/// The row groups `live` cut so that a small table too has work for every
+/// worker; groups enough for all stay whole.
+fn parts(live: &[&crate::core::columnar::group::GroupMeta], cut: bool) -> Vec<Part> {
+    let want = if cut && live.len() < threads() * 2 { (threads() * 3).div_ceil(live.len().max(1)) } else { 1 };
+    let mut out = Vec::with_capacity(live.len() * want);
+    for (group, g) in live.iter().enumerate() {
+        let rows = g.rows as usize;
+        let step = rows.div_ceil(want).max(PART).next_multiple_of(MORSEL);
+        (0..rows).step_by(step).for_each(|from| out.push(Part { group, from, n: step.min(rows - from) }));
+    }
+    out
+}
+
+/// One part of a row group of a scan: its wanted chunks (value, then NULL
+/// flag) filtered, and the rows that pass handed to `sink` a batch at a
+/// time.
 #[allow(clippy::too_many_arguments)]
 fn scan_group(
     table: &TableMeta,
@@ -861,54 +1062,27 @@ fn scan_group(
     conjuncts: &[BE],
     tests: &[KeyTest],
     emit: &[(usize, crate::core::db_type::DbType)],
-    seg: &KeptSegment,
-    g: &crate::core::columnar::group::GroupMeta,
-    ctx: &Ctx,
+    opened: &Opened,
+    (from, n): (usize, usize),
     sink: &mut Sink<'_>,
 ) -> Result<(), String> {
-    let mut bufs: Vec<Option<Bytes>> = Vec::with_capacity(cols.len() * 2);
-    for &c in cols {
-        for wo in [Some(table.fields[c].write_order), table.fields[c].null_flag] {
-            bufs.push(match wo.and_then(|wo| g.fields.iter().position(|f| *f == wo)) {
-                Some(k) => {
-                    let m = &g.columns[k];
-                    let at = g.seg_offset + m.offset as u64;
-                    let bytes = match seg.io.try_borrow_range(at, m.len as usize) {
-                        Some(b) => Bytes::Map(b),
-                        None => {
-                            let mut v = vec![0u8; m.len as usize];
-                            let mut read = [(at, v.as_mut_slice())];
-                            if !seg.io.try_read_vectored_sync(&mut read) {
-                                ctx.handle
-                                    .block_on(seg.io.read_vectored(&mut read))
-                                    .map_err(|e| format!("reading row groups: {e}"))?;
-                            }
-                            Bytes::Read(v)
-                        }
-                    };
-                    if seg.unchecked(at) {
-                        chunk::verify(&bytes).map_err(|e| format!("{}.{}: {e}", table.name, table.fields[c].name))?;
-                        seg.checked(at);
-                    }
-                    Some(bytes)
-                }
-                None => None,
-            });
-        }
-    }
-    let n = g.rows as usize;
+    let bufs = &opened.bufs;
     // Integer-like columns with no NULL flag, decoded to their stored
     // integers (the filter's constants were brought to those).
-    let mut raw: Vec<Option<(Vec<i64>, Option<crate::core::columnar::bits::Validity>)>> = vec![None; cols.len()];
+    let mut raw: Vec<Option<Raw>> = vec![None; cols.len()];
     let mut raw_tried = vec![false; cols.len()];
-    let mut decode_raw = |j: usize, bufs: &Vec<Option<Bytes>>, raw: &mut Vec<Option<(Vec<i64>, Option<crate::core::columnar::bits::Validity>)>>| -> Result<bool, String> {
+    let mut decode_raw = |j: usize, raw: &mut Vec<Option<Raw>>| -> Result<bool, String> {
         if !raw_tried[j] {
             raw_tried[j] = true;
             let f = &table.fields[cols[j]];
             if f.null_flag.is_none() && matches!(f.ty, Ty::Int | Ty::Date | Ty::Ts | Ty::Dec) && f.scale <= DEC_SCALE
                 && let Some(bytes) = &bufs[2 * j]
             {
-                raw[j] = chunk::decode_ints(bytes).map_err(|e| format!("{}.{}: {e}", table.name, f.name))?;
+                let all = once(&opened.ints[j], || {
+                    let v = chunk::decode_ints(bytes).map_err(|e| format!("{}.{}: {e}", table.name, f.name))?;
+                    Ok(v.map(Arc::new))
+                })?;
+                raw[j] = all.map(|all| Raw { from, n, validity: all.1.as_ref().map(|v| v.window(from, n)), all });
             }
         }
         Ok(raw[j].is_some())
@@ -921,7 +1095,9 @@ fn scan_group(
         let f = &table.fields[c];
         let ok = f.null_flag.is_none() && matches!(f.ty, Ty::Int | Ty::Date | Ty::Ts | Ty::Dec) && f.scale <= DEC_SCALE;
         readers.push(match &bufs[2 * j] {
-            Some(bytes) if ok => chunk::IntReader::open(bytes).map_err(|e| format!("{}.{}: {e}", table.name, f.name))?,
+            Some(bytes) if ok => chunk::IntReader::open(bytes)
+                .map_err(|e| format!("{}.{}: {e}", table.name, f.name))?
+                .map(|r| r.window(from, n)),
             _ => None,
         });
     }
@@ -951,8 +1127,8 @@ fn scan_group(
                     and(m, &val.words);
                 }
             }
-            Some(RawPred::Cmp { col, op, k }) if decode_raw(col, &bufs, &mut raw)? => {
-                let (v, validity) = raw[col].as_ref().unwrap();
+            Some(RawPred::Cmp { col, op, k }) if decode_raw(col, &mut raw)? => {
+                let (v, validity) = raw[col].as_ref().unwrap().parts();
                 let m = mask.get_or_insert_with(all);
                 vec64::compare(kernels(), v, op.kernel(), k, &mut holds);
                 and(m, &holds);
@@ -1004,7 +1180,7 @@ fn scan_group(
             later.push(c);
             continue;
         };
-        if !open_text(table, cols, &bufs, j, &mut text_tried, &mut texts)? {
+        if !open_text(table, cols, opened, (from, n), j, &mut text_tried, &mut texts)? {
             later.push(c);
             continue;
         }
@@ -1053,7 +1229,7 @@ fn scan_group(
             continue;
         }
         if whole[j].is_none() {
-            whole[j] = Some(whole_col(f, &bufs[2 * j], &bufs[2 * j + 1], n).map_err(|e| format!("{}.{}: {e}", table.name, f.name))?);
+            whole[j] = Some(whole_part(table, cols, opened, (from, n), j)?);
         }
         let one = Batch::new(vec![whole[j].take().expect("just set")], n);
         let pass = mask_of(&*eval_col(&c.remap(&|_| 0), &one)?)?;
@@ -1066,7 +1242,7 @@ fn scan_group(
     // Keys a join above asks for: rows whose key it has none of are not
     // read further. A test that lets most rows by is given up.
     for t in tests {
-        if readers[t.col].is_none() && !decode_raw(t.col, &bufs, &mut raw)? {
+        if readers[t.col].is_none() && !decode_raw(t.col, &mut raw)? {
             continue;
         }
         let m = mask.get_or_insert_with(all);
@@ -1105,8 +1281,8 @@ fn scan_group(
                     (&buf[..], r.validity())
                 }
                 None => {
-                    let (v, validity) = raw[t.col].as_ref().unwrap();
-                    (&v[start..start + len], validity.as_ref())
+                    let (v, validity) = raw[t.col].as_ref().unwrap().parts();
+                    (&v[start..start + len], validity)
                 }
             };
             t.table.contains(keys, &mut holds[..part.len()]);
@@ -1142,18 +1318,25 @@ fn scan_group(
     let mut used = Vec::new();
     pred.iter().for_each(|p| p.columns(&mut used));
     used.iter().for_each(|i| wanted[*i] = true);
-    for (j, &c) in cols.iter().enumerate() {
-        let f = &table.fields[c];
+    for j in 0..cols.len() {
         if !wanted[j]
             || whole[j].is_some()
             || readers[j].is_some()
-            || open_text(table, cols, &bufs, j, &mut text_tried, &mut texts)?
-            || decode_raw(j, &bufs, &mut raw)?
+            || open_text(table, cols, opened, (from, n), j, &mut text_tried, &mut texts)?
+            || decode_raw(j, &mut raw)?
         {
             continue;
         }
-        whole[j] = Some(whole_col(f, &bufs[2 * j], &bufs[2 * j + 1], n).map_err(|e| format!("{}.{}: {e}", table.name, f.name))?);
+        whole[j] = Some(whole_part(table, cols, opened, (from, n), j)?);
     }
+    // Text goes on as where it lies: whoever needs the strings reads them.
+    let lie: Vec<Option<Arc<StrVec>>> = whole
+        .iter_mut()
+        .map(|c| match &mut c.as_mut()?.data {
+            Data::Str(v) => Some(Arc::new(std::mem::take(v))),
+            _ => None,
+        })
+        .collect();
     let mut buf: Vec<i64> = Vec::new();
     let mut near: Vec<u32> = Vec::new();
     // A count of rows needs no batches of them.
@@ -1192,9 +1375,8 @@ fn scan_group(
                     }
                     (Pick::Rows(_), Some((first, n))) => {
                         r.range(first, n, &mut buf).map_err(err)?;
-                        let mut v = vec![0i64; near.len()];
-                        vec64::take_i64(kernels(), &buf, &near, &mut v);
-                        v
+                        // SAFETY: the kernel writes every value.
+                        unsafe { vec64::written(near.len(), |out| vec64::take_i64(kernels(), &buf, &near, out)) }
                     }
                     (Pick::Rows(s), None) => {
                         let mut v = Vec::with_capacity(s.len());
@@ -1208,17 +1390,32 @@ fn scan_group(
                     (Pick::Range(start, len), _) => r.range(*start, *len).map_err(err)?,
                     (Pick::Rows(_), Some((first, n))) => {
                         let all = r.range(first, n).map_err(err)?;
-                        let mut v = vec![0u32; near.len()];
-                        vec64::take_u32(kernels(), &all, &near, &mut v);
-                        v
+                        // SAFETY: the kernel writes every value.
+                        unsafe { vec64::written(near.len(), |out| vec64::take_u32(kernels(), &all, &near, out)) }
                     }
                     (Pick::Rows(s), None) => r.gather(s).map_err(err)?,
                 };
                 (Data::Str(StrVec::coded(values.clone(), codes)), pick.nulls(r.validity()))
-            } else if let Some((v, validity)) = &raw[j] {
-                (int_data(pick.of(v), f), pick.nulls(validity.as_ref()))
+            } else if let Some(v) = &raw[j] {
+                let (v, validity) = v.parts();
+                (int_data(pick.of(v), f), pick.nulls(validity))
             } else {
                 let col = whole[j].as_ref().expect("every column is read one way");
+                if let Some(text) = &lie[j] {
+                    let (v, nulls) = match &pick {
+                        Pick::Range(start, len) => (
+                            StrVec::views(text, *start as u32..(start + len) as u32),
+                            col.nulls.as_ref().map(|n| n[*start..start + len].to_vec()),
+                        ),
+                        Pick::Rows(s) => (
+                            StrVec::views(text, s.iter().copied()),
+                            col.nulls.as_ref().map(|n| s.iter().map(|i| n[*i as usize]).collect()),
+                        ),
+                    };
+                    let nulls = nulls.filter(|n: &Vec<bool>| n.contains(&true));
+                    out.push(Col { ty: f.ty, db: f.db.clone(), data: Data::Str(v), nulls });
+                    continue;
+                }
                 out.push(match &pick {
                     Pick::Range(start, len) => col.slice(*start, *len),
                     Pick::Rows(s) => col.gather(s),
@@ -1243,10 +1440,34 @@ fn scan_group(
     Ok(())
 }
 
+/// Rows `from..from + n` of column `j`'s chunk, decoded whole by the first
+/// part of the group that asks.
+fn whole_part(table: &TableMeta, cols: &[usize], opened: &Opened, (from, n): (usize, usize), j: usize) -> Result<Col, String> {
+    let f = &table.fields[cols[j]];
+    let (bytes, flags) = (&opened.bufs[2 * j], &opened.bufs[2 * j + 1]);
+    let rows = match bytes {
+        Some(b) => chunk::header(b).map(|h| h.rows),
+        None => Ok(from + n),
+    };
+    let all = once(&opened.whole[j], || whole_col(f, bytes, flags, rows?).map(Arc::new))
+        .map_err(|e| format!("{}.{}: {e}", table.name, f.name))?;
+    // (A group without the column: as many NULLs as the first asked for.)
+    if bytes.is_none() && all.len() < from + n {
+        return Ok(Col::repeat(&Scalar::Null, f.ty, f.db.clone(), n));
+    }
+    Ok(all.slice(from, n))
+}
+
 /// A chunk decoded whole, `flags` its column's NULLs where those are kept
 /// beside it; a group without the column has NULLs.
-fn whole_col(f: &super::plan::FieldMeta, bytes: &Option<Bytes>, flags: &Option<Bytes>, n: usize) -> Result<Col, String> {
+fn whole_col(f: &super::plan::FieldMeta, bytes: &Option<Arc<Bytes>>, flags: &Option<Arc<Bytes>>, n: usize) -> Result<Col, String> {
     let mut col = match bytes {
+        // Text stays where it is.
+        Some(bytes) if f.ty == Ty::Str && let Some((offsets, at, validity)) = chunk::text_layout(bytes)? => {
+            let nulls = validity.map(|v| (0..v.rows).map(|i| !v.is_valid(i)).collect::<Vec<bool>>());
+            let data = Data::Str(StrVec::lent(offsets, bytes.clone(), at.start, at.end));
+            Col { ty: f.ty, db: f.db.clone(), data, nulls: nulls.filter(|n| n.contains(&true)) }
+        }
         Some(bytes) => from_chunk_owned(chunk::decode_checked(bytes)?, f.class, f.ty, &f.db, f.scale)?,
         None => Col::repeat(&Scalar::Null, f.ty, f.db.clone(), n),
     };
@@ -1383,7 +1604,7 @@ fn small_dicts<'a, C: AsRef<Col>>(cols: &'a [C]) -> Option<Vec<(&'a Arc<StrVec>,
     cols.iter()
         .map(|c| {
             let Data::Str(v) = &c.as_ref().data else { return None };
-            let (d, codes) = v.dict().filter(|_| !v.repeats())?;
+            let (d, codes) = v.dict()?;
             size = size.checked_mul(d.len() + 1).filter(|s| *s <= MORSEL)?;
             Some((d, codes))
         })
@@ -2514,7 +2735,11 @@ fn merge_part<'a>(
     aggs: &[AggSpec],
 ) -> Result<Batch, String> {
     let mut total = Partial::new(aggs);
-    for (p, from) in partials.filter(|(_, from)| !from.is_empty()) {
+    let partials: Vec<_> = partials.filter(|(_, from)| !from.is_empty()).collect();
+    // Room for the largest share; all of them where that is little.
+    let (most, all) = partials.iter().fold((0, 0), |(m, a), (_, f)| (f.len().max(m), a + f.len()));
+    total.keys = Groups::new(if all <= 1 << 16 { all } else { most });
+    for (p, from) in partials {
         let hashes: Vec<u64> = from.iter().map(|g| p.keys.hashes[*g as usize]).collect();
         let to = total.keys.of_hashed(&p.keys.cols, Some(from), &hashes);
         total.groups = total.keys.len();

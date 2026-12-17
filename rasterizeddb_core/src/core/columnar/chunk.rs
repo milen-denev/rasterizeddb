@@ -487,9 +487,8 @@ impl<'a> Reader<'a> {
             return Err(format!("bit width {width}"));
         }
         let src = self.take(bits::packed_len(n, width))?;
-        let mut out = vec![0i64; n];
-        pack::unpack_i64(kernels(), src, width as u32, 0, base, &mut out);
-        Ok(out)
+        // SAFETY: the kernel writes every value.
+        Ok(unsafe { vec64::written(n, |out| pack::unpack_i64(kernels(), src, width as u32, 0, base, out)) })
     }
     /// `n` dictionary codes, each checked to be below `size`.
     fn codes(&mut self, n: usize, width: u8, size: usize) -> Result<Vec<u32>, String> {
@@ -497,8 +496,8 @@ impl<'a> Reader<'a> {
             return Err("dictionary code width".into());
         }
         let src = self.take(bits::packed_len(n, width))?;
-        let mut out = vec![0u32; n];
-        pack::unpack_u32(kernels(), src, width as u32, 0, &mut out);
+        // SAFETY: the kernel writes every value.
+        let out = unsafe { vec64::written(n, |out| pack::unpack_u32(kernels(), src, width as u32, 0, out)) };
         check_codes(&out, size)?;
         Ok(out)
     }
@@ -515,6 +514,42 @@ impl<'a> Reader<'a> {
         let mut out = Vec::new();
         bits::unpack_map(src, width, n, &mut out, f)?;
         Ok(out)
+    }
+    /// Past `n` strings [`Self::var_values`] would give.
+    fn skip_var(&mut self, n: usize) -> Result<(), String> {
+        let w = self.u8()?;
+        self.take(bits::packed_len(n, w))?;
+        let total = self.u32()? as usize;
+        self.take(total)?;
+        Ok(())
+    }
+    /// `n` strings' offsets, and where their bytes lie in the payload.
+    fn var_layout(&mut self, n: usize) -> Result<(Vec<u32>, std::ops::Range<usize>), String> {
+        let w = self.u8()?;
+        if w > 32 {
+            return Err("string length width".into());
+        }
+        let src = self.take(bits::packed_len(n, w))?;
+        let total = self.u32()? as usize;
+        let at = self.at;
+        self.take(total)?;
+        // SAFETY: the first value is written here and the others by the
+        // kernel.
+        let mut offsets: Vec<u32> = unsafe {
+            vec64::written(n + 1, |out: &mut [u32]| {
+                out[0] = 0;
+                pack::unpack_u32(kernels(), src, w as u32, 0, &mut out[1..]);
+            })
+        };
+        let mut sum = 0u64;
+        for o in &mut offsets {
+            sum += *o as u64;
+            *o = sum as u32;
+        }
+        if sum > total as u64 {
+            return Err("value lengths pass the chunk's bytes".into());
+        }
+        Ok((offsets, at..at + total))
     }
     fn var_values(&mut self, n: usize) -> Result<(Vec<u32>, Vec<u8>), String> {
         let w = self.u8()?;
@@ -872,9 +907,15 @@ pub fn decode_ints(chunk: &[u8]) -> Result<Option<(Vec<i64>, Option<Validity>)>,
             // No running total can leave 64 bits: the plain sum.
             let step = (min as i128).abs().max((min as i128 + ((1i128 << w) - 1)).abs());
             if rows > 0 && (first as i128).abs() + step * rows as i128 <= i64::MAX as i128 {
-                let mut out = vec![0i64; rows];
                 let src = r.take(bits::packed_len(rows - 1, w))?;
-                pack::unpack_i64(kernels(), src, w as u32, 0, min, &mut out[1..]);
+                // SAFETY: the first value is written here, the others by
+                // the kernel.
+                let mut out: Vec<i64> = unsafe {
+                    vec64::written(rows, |out: &mut [i64]| {
+                        out[0] = 0;
+                        pack::unpack_i64(kernels(), src, w as u32, 0, min, &mut out[1..]);
+                    })
+                };
                 pack::running_sum_i64(kernels(), first, &mut out);
                 return Ok(Some((out, validity)));
             }
@@ -924,6 +965,27 @@ pub fn decode_ints(chunk: &[u8]) -> Result<Option<(Vec<i64>, Option<Validity>)>,
     Ok(Some((vals, validity)))
 }
 
+/// A text chunk's strings where they lie in it: their offsets, the bytes
+/// the offsets count in, and which rows hold a value. `None` for a chunk
+/// that is not plain text.
+#[allow(clippy::type_complexity)]
+pub fn text_layout(chunk: &[u8]) -> Result<Option<(Vec<u32>, std::ops::Range<usize>, Option<Validity>)>, String> {
+    let h = header(chunk)?;
+    if h.encoding != Encoding::Plain || h.class != Class::Var {
+        return Ok(None);
+    }
+    let payload_len = u32::from_le_bytes(chunk[16..20].try_into().unwrap()) as usize;
+    let vlen = if chunk[6] == 1 { h.rows.div_ceil(64) * 8 } else { 0 };
+    let body = &chunk[HEADER_LEN..];
+    if body.len() != vlen + payload_len {
+        return Err(format!("column chunk is {} bytes, header says {}", body.len(), vlen + payload_len));
+    }
+    let validity = if chunk[6] == 1 { Some(Validity::from_bytes(&body[..vlen], h.rows)?) } else { None };
+    let (offsets, at) = Reader { buf: &body[vlen..], at: 0 }.var_layout(h.rows)?;
+    let first = HEADER_LEN + vlen;
+    Ok(Some((offsets, first + at.start..first + at.end, validity)))
+}
+
 /// A byte column's dictionary chunk: its distinct values ([`DictReader::open`]
 /// gives them apart) and each row's code into them, read a range or a row
 /// at a time. A constant chunk is a dictionary of one.
@@ -938,8 +1000,9 @@ pub struct DictReader<'a> {
 
 impl<'a> DictReader<'a> {
     /// The distinct values as a column, and the reader; `None` for a chunk
-    /// that is not a dictionary of bytes.
-    pub fn open(chunk: &'a [u8]) -> Result<Option<(Column, DictReader<'a>)>, String> {
+    /// that is not a dictionary of bytes. Without `values` the column is
+    /// empty, for a caller who has them.
+    pub fn open(chunk: &'a [u8], values: bool) -> Result<Option<(Column, DictReader<'a>)>, String> {
         let h = header(chunk)?;
         if !matches!(h.encoding, Encoding::Dict | Encoding::Const) || matches!(h.class, Class::Int { .. }) {
             return Ok(None);
@@ -971,8 +1034,13 @@ impl<'a> DictReader<'a> {
                 if n > DICT_MAX + 1 {
                     return Err("dictionary too large".into());
                 }
-                let (offsets, bytes) = r.var_values(n)?;
-                (Data::Var { offsets, bytes }, n)
+                if values {
+                    let (offsets, bytes) = r.var_values(n)?;
+                    (Data::Var { offsets, bytes }, n)
+                } else {
+                    r.skip_var(n)?;
+                    (Data::Var { offsets: vec![0], bytes: Vec::new() }, n)
+                }
             }
             _ => return Ok(None),
         };
@@ -988,6 +1056,26 @@ impl<'a> DictReader<'a> {
         Ok(Some((Column { rows: size, validity: None, data }, DictReader { rows, size, validity, packed })))
     }
 
+    /// The number of distinct values.
+    pub fn size(&self) -> usize {
+        self.size
+    }
+
+    /// The rows `from..from + rows` of these (`from` a multiple of 64) as
+    /// a reader of their own.
+    pub fn window(self, from: usize, rows: usize) -> DictReader<'a> {
+        if from == 0 && rows == self.rows {
+            return self;
+        }
+        assert!(from % 64 == 0 && from + rows <= self.rows);
+        DictReader {
+            rows,
+            size: self.size,
+            validity: self.validity.map(|v| v.window(from, rows)),
+            packed: self.packed.map(|(src, w)| (&src[from / 8 * w as usize..], w)),
+        }
+    }
+
     pub fn validity(&self) -> Option<&Validity> {
         self.validity.as_ref()
     }
@@ -997,10 +1085,11 @@ impl<'a> DictReader<'a> {
         if start + len > self.rows {
             return Err("rows past the chunk's".into());
         }
-        let mut out = vec![0u32; len];
-        if let Some((src, w)) = self.packed {
-            pack::unpack_u32(kernels(), src, w as u32, start, &mut out);
-        }
+        let out = match self.packed {
+            // SAFETY: the kernel writes every value.
+            Some((src, w)) => unsafe { vec64::written(len, |out| pack::unpack_u32(kernels(), src, w as u32, start, out)) },
+            None => vec![0; len],
+        };
         check_codes(&out, self.size)?;
         Ok(out)
     }
@@ -1098,6 +1187,22 @@ impl<'a> IntReader<'a> {
         self.rows
     }
 
+    /// The rows `from..from + rows` of these (`from` a multiple of 64) as
+    /// a reader of their own.
+    pub fn window(self, from: usize, rows: usize) -> IntReader<'a> {
+        if from == 0 && rows == self.rows {
+            return self;
+        }
+        assert!(from % 64 == 0 && from + rows <= self.rows);
+        let kind = match self.kind {
+            IntKind::Const(v) => IntKind::Const(v),
+            IntKind::Plain { src, width, signed } => IntKind::Plain { src: &src[from * width as usize..], width, signed },
+            IntKind::For { base, packed, w } => IntKind::For { base, packed: &packed[from / 8 * w as usize..], w },
+            IntKind::Dict { dict, packed, w } => IntKind::Dict { dict, packed: &packed[from / 8 * w as usize..], w },
+        };
+        IntReader { rows, validity: self.validity.map(|v| v.window(from, rows)), kind }
+    }
+
     pub fn validity(&self) -> Option<&Validity> {
         self.validity.as_ref()
     }
@@ -1120,16 +1225,16 @@ impl<'a> IntReader<'a> {
                     _ => out.extend((0..len).map(|i| types::to_int(&src[i * w..], *width, *signed, false) as i64)),
                 }
             }
-            IntKind::For { base, packed, w } => {
-                out.resize(len, 0);
-                pack::unpack_i64(kernels(), packed, *w as u32, start, *base, out);
-            }
+            // SAFETY: the kernels write every value.
+            IntKind::For { base, packed, w } => unsafe {
+                vec64::write_over(out, len, |out| pack::unpack_i64(kernels(), packed, *w as u32, start, *base, out));
+            },
             IntKind::Dict { dict, packed, w } => {
-                let mut codes = vec![0u32; len];
-                pack::unpack_u32(kernels(), packed, *w as u32, start, &mut codes);
+                // SAFETY: as above.
+                let codes = unsafe { vec64::written(len, |out| pack::unpack_u32(kernels(), packed, *w as u32, start, out)) };
                 check_codes(&codes, dict.len())?;
-                out.resize(len, 0);
-                vec64::take_i64(kernels(), dict, &codes, out);
+                // SAFETY: as above.
+                unsafe { vec64::write_over(out, len, |out| vec64::take_i64(kernels(), dict, &codes, out)) };
             }
         }
         Ok(())

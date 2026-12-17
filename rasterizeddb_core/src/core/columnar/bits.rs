@@ -168,6 +168,18 @@ impl Validity {
         self.words[i / 64] >> (i % 64) & 1 == 1
     }
 
+    /// Rows `from..from + rows` (`from` a multiple of 64).
+    pub fn window(&self, from: usize, rows: usize) -> Validity {
+        debug_assert!(from % 64 == 0 && from + rows <= self.rows);
+        let mut words = self.words[from / 64..(from + rows).div_ceil(64)].to_vec();
+        if rows % 64 != 0
+            && let Some(last) = words.last_mut()
+        {
+            *last &= (1u64 << (rows % 64)) - 1;
+        }
+        Validity { words, rows }
+    }
+
     pub fn null_count(&self) -> usize {
         self.rows - self.words.iter().map(|w| w.count_ones() as usize).sum::<usize>()
     }

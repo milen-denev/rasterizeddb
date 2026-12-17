@@ -68,73 +68,210 @@ pub fn padded(db: &DbType) -> bool {
     matches!(db, DbType::BPCHAR(_) | DbType::CHAR)
 }
 
-/// Strings: offsets into one byte buffer, or codes into a dictionary that
-/// batches share (`offsets` and `bytes` then unused).
-#[derive(Clone, Debug, Default, PartialEq)]
+/// The bytes of a stored chunk: where its segment file is mapped, or read
+/// from it.
+///
+/// Segment files only grow (changing a table drops its groups from the
+/// manifest, not from here), which is what lets a query hold mapped bytes
+/// without a lock. Anything that comes to rewrite a segment must write
+/// another file instead.
+pub enum Bytes {
+    Map(crate::core::storage_providers::traits::BorrowedBytes),
+    Read(Vec<u8>),
+}
+
+impl std::ops::Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        match self {
+            Bytes::Map(b) => b.as_slice(),
+            Bytes::Read(v) => v,
+        }
+    }
+}
+
+/// A text column's bytes: its own, or a part of a chunk's.
+#[derive(Clone)]
+enum Text {
+    Own(Vec<u8>),
+    Lent(Lent),
+}
+
+/// Part of a chunk, which it keeps.
+#[derive(Clone)]
+struct Lent {
+    _of: Arc<Bytes>,
+    at: *const u8,
+    len: usize,
+}
+
+// SAFETY: the bytes are read only, and `_of`, which may be sent and shared,
+// keeps them.
+unsafe impl Send for Lent {}
+// SAFETY: as above.
+unsafe impl Sync for Lent {}
+
+impl Lent {
+    fn part(&self, from: usize, to: usize) -> Lent {
+        assert!(from <= to && to <= self.len);
+        // SAFETY: inside the bytes `_of` keeps, as just checked.
+        Lent { _of: self._of.clone(), at: unsafe { self.at.add(from) }, len: to - from }
+    }
+}
+
+impl std::ops::Deref for Text {
+    type Target = [u8];
+    #[inline(always)]
+    fn deref(&self) -> &[u8] {
+        match self {
+            Text::Own(v) => v,
+            // SAFETY: `_of` keeps the bytes where they are and nobody
+            // writes to them.
+            Text::Lent(l) => unsafe { std::slice::from_raw_parts(l.at, l.len) },
+        }
+    }
+}
+
+impl Text {
+    /// The bytes to add to: copied first when they are a chunk's.
+    fn own(&mut self) -> &mut Vec<u8> {
+        if let Text::Lent(_) = self {
+            *self = Text::Own(self.to_vec());
+        }
+        match self {
+            Text::Own(v) => v,
+            Text::Lent(_) => unreachable!("just copied"),
+        }
+    }
+}
+
+/// Where one string lies, in a column its vector keeps.
+#[derive(Clone, Copy)]
+struct View {
+    at: *const u8,
+    len: u32,
+}
+
+// SAFETY: read only, and kept by the vector the view is in.
+unsafe impl Send for View {}
+// SAFETY: as above.
+unsafe impl Sync for View {}
+
+#[derive(Clone)]
+enum Form {
+    /// Strings one after another: string `i` is the bytes between its
+    /// offset and the next one's.
+    Plain { offsets: Vec<u32>, bytes: Text },
+    /// Codes into a dictionary that batches share, itself plain, with no
+    /// string in it twice.
+    Coded(Arc<StrVec>, Vec<u32>),
+    /// Where each string lies in the plain columns kept beside: rows that a
+    /// scan or a join picked from larger columns, whose text is read when
+    /// somebody asks for it.
+    Views(Vec<View>, Arc<Vec<Arc<StrVec>>>),
+}
+
+/// Strings, in one of three forms.
+#[derive(Clone)]
 pub struct StrVec {
-    offsets: Vec<u32>,
-    bytes: Vec<u8>,
-    dict: Option<(Arc<StrVec>, Vec<u32>)>,
-    /// A dictionary in which a string may stand twice: a column that a
-    /// join's rows share ([`Self::shared`]).
-    repeats: bool,
+    form: Form,
+}
+
+impl Default for StrVec {
+    fn default() -> StrVec {
+        StrVec::with_capacity(0)
+    }
+}
+
+impl PartialEq for StrVec {
+    fn eq(&self, other: &StrVec) -> bool {
+        self.len() == other.len() && (0..self.len()).all(|i| self.get(i) == other.get(i))
+    }
+}
+
+impl std::fmt::Debug for StrVec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries((0..self.len()).map(|i| String::from_utf8_lossy(self.get(i)))).finish()
+    }
 }
 
 impl StrVec {
     pub fn with_capacity(n: usize) -> StrVec {
         let mut offsets = Vec::with_capacity(n + 1);
         offsets.push(0);
-        StrVec { offsets, bytes: Vec::new(), dict: None, repeats: false }
+        StrVec::plain(offsets, Vec::new())
     }
 
     /// Strings written one after another in `bytes`, ending at `offsets`.
     pub fn plain(offsets: Vec<u32>, bytes: Vec<u8>) -> StrVec {
-        StrVec { offsets, bytes, dict: None, repeats: false }
+        StrVec { form: Form::Plain { offsets, bytes: Text::Own(bytes) } }
+    }
+
+    /// [`Self::plain`] over bytes `from..to` of a chunk, not copied.
+    pub fn lent(offsets: Vec<u32>, of: Arc<Bytes>, from: usize, to: usize) -> StrVec {
+        let whole = Lent { at: of.as_ptr(), len: of.len(), _of: of };
+        StrVec { form: Form::Plain { offsets, bytes: Text::Lent(whole.part(from, to)) } }
     }
 
     /// Row `i` is `values[codes[i]]`; every code is below `values.len()`
     /// `values` is itself plain, and holds no string twice.
     pub fn coded(values: Arc<StrVec>, codes: Vec<u32>) -> StrVec {
-        debug_assert!(values.dict.is_none());
-        StrVec { offsets: Vec::new(), bytes: Vec::new(), dict: Some((values, codes)), repeats: false }
+        debug_assert!(matches!(values.form, Form::Plain { .. }));
+        StrVec { form: Form::Coded(values, codes) }
     }
 
-    fn recoded(&self, values: &Arc<StrVec>, codes: Vec<u32>) -> StrVec {
-        StrVec { repeats: self.repeats, ..StrVec::coded(values.clone(), codes) }
+    /// Rows `rows` of the plain column `of`, none of their bytes read.
+    pub fn views(of: &Arc<StrVec>, rows: impl Iterator<Item = u32>) -> StrVec {
+        let Form::Plain { offsets, bytes } = &of.form else { panic!("views of a column that is not plain") };
+        let bytes: &[u8] = bytes;
+        let at = rows.map(|i| {
+            let (from, to) = (offsets[i as usize], offsets[i as usize + 1]);
+            View { at: bytes[from as usize..to as usize].as_ptr(), len: to - from }
+        });
+        StrVec { form: Form::Views(at.collect(), Arc::new(vec![of.clone()])) }
     }
 
     /// This column for rows to be gathered from again and again: what is
-    /// gathered names its strings instead of copying them.
-    pub fn shared(self) -> StrVec {
-        if self.dict.is_some() {
-            return self;
+    /// gathered says where its strings lie instead of copying them.
+    pub fn shared(mut self) -> StrVec {
+        self.to_views(false);
+        self
+    }
+
+    /// Makes a plain column views of itself, and with `coded` a dictionary
+    /// one views into its dictionary.
+    fn to_views(&mut self, coded: bool) {
+        match &self.form {
+            Form::Plain { offsets, .. } => {
+                let n = offsets.len().saturating_sub(1) as u32;
+                let of = Arc::new(std::mem::take(self));
+                *self = StrVec::views(&of, 0..n);
+            }
+            Form::Coded(d, codes) if coded => *self = StrVec::views(d, codes.iter().copied()),
+            _ => {}
         }
-        let codes = (0..self.len() as u32).collect();
-        StrVec { repeats: true, ..StrVec::coded(Arc::new(self), codes) }
     }
 
-    /// The dictionary and each row's code, of a coded vector. Two codes may
-    /// name equal strings when it [`Self::repeats`].
+    /// The dictionary and each row's code, of a coded vector.
     pub fn dict(&self) -> Option<(&Arc<StrVec>, &[u32])> {
-        self.dict.as_ref().map(|(d, c)| (d, &c[..]))
-    }
-
-    pub fn repeats(&self) -> bool {
-        self.repeats
+        match &self.form {
+            Form::Coded(d, c) => Some((d, c)),
+            _ => None,
+        }
     }
 
     /// The strings' bytes and where each ends, of a plain vector whose
     /// first string starts at 0.
     pub fn cells(&self) -> Option<Strings<'_>> {
-        if self.dict.is_some() || self.offsets.first() != Some(&0) {
-            return None;
+        match &self.form {
+            Form::Plain { offsets, bytes } if offsets.first() == Some(&0) => Strings::new(bytes, &offsets[1..]),
+            _ => None,
         }
-        Strings::new(&self.bytes, &self.offsets[1..])
     }
 
     /// `f` of every row, asked once per distinct value where that is less.
     pub fn map_bool(&self, f: impl Fn(&[u8]) -> bool) -> Vec<bool> {
-        match &self.dict {
+        match self.dict() {
             Some((d, codes)) if d.len() <= codes.len() => {
                 let of: Vec<bool> = (0..d.len()).map(|i| f(d.get(i))).collect();
                 codes.iter().map(|c| of[*c as usize]).collect()
@@ -143,55 +280,152 @@ impl StrVec {
         }
     }
 
-    fn slice(&self, start: usize, len: usize) -> StrVec {
-        if let Some((d, codes)) = &self.dict {
-            return self.recoded(d, codes[start..start + len].to_vec());
-        }
+    pub fn slice(&self, start: usize, len: usize) -> StrVec {
         let end = start + len;
-        let (a, b) = (self.offsets[start], self.offsets[end]);
-        StrVec::plain(self.offsets[start..=end].iter().map(|o| o - a).collect(), self.bytes[a as usize..b as usize].to_vec())
+        let form = match &self.form {
+            Form::Coded(d, codes) => Form::Coded(d.clone(), codes[start..end].to_vec()),
+            Form::Views(v, of) => Form::Views(v[start..end].to_vec(), of.clone()),
+            Form::Plain { offsets, bytes } => {
+                let (a, b) = (offsets[start], offsets[end]);
+                let offsets = offsets[start..=end].iter().map(|o| o - a).collect();
+                let bytes = match bytes {
+                    Text::Own(v) => Text::Own(v[a as usize..b as usize].to_vec()),
+                    Text::Lent(l) => Text::Lent(l.part(a as usize, b as usize)),
+                };
+                Form::Plain { offsets, bytes }
+            }
+        };
+        StrVec { form }
     }
 
     fn gather(&self, idx: &[u32]) -> StrVec {
-        if let Some((d, codes)) = &self.dict {
-            let mut out = vec![0u32; idx.len()];
-            vec64::take_u32(kernels(), codes, idx, &mut out);
-            return self.recoded(d, out);
+        match &self.form {
+            Form::Coded(d, codes) => {
+                // SAFETY: the kernel writes every value.
+                let out = unsafe { vec64::written(idx.len(), |out| vec64::take_u32(kernels(), codes, idx, out)) };
+                StrVec::coded(d.clone(), out)
+            }
+            Form::Views(v, of) => {
+                let picked = idx.iter().map(|i| v[*i as usize]).collect();
+                StrVec { form: Form::Views(picked, of.clone()) }
+            }
+            Form::Plain { offsets, .. } => {
+                let len: usize = idx.iter().map(|i| (offsets[*i as usize + 1] - offsets[*i as usize]) as usize).sum();
+                fits(len);
+                let mut out = Vec::with_capacity(len);
+                let mut ends = Vec::with_capacity(idx.len() + 1);
+                ends.push(0);
+                for &i in idx {
+                    out.extend_from_slice(self.get(i as usize));
+                    ends.push(out.len() as u32);
+                }
+                StrVec::plain(ends, out)
+            }
         }
-        let len: usize = idx.iter().map(|i| (self.offsets[*i as usize + 1] - self.offsets[*i as usize]) as usize).sum();
-        let mut out = StrVec::with_capacity(idx.len());
-        out.bytes.reserve(len);
-        for &i in idx {
-            out.push(self.get(i as usize));
+    }
+
+    fn reserve(&mut self, more: usize) {
+        match &mut self.form {
+            Form::Plain { offsets, .. } => offsets.reserve(more),
+            Form::Coded(_, codes) => codes.reserve(more),
+            Form::Views(v, _) => v.reserve(more),
         }
-        out
     }
 
     fn append(&mut self, other: &StrVec) {
-        if let (Some((a, x)), Some((b, y))) = (&mut self.dict, &other.dict)
-            && Arc::ptr_eq(a, b)
-        {
-            x.extend_from_slice(y);
+        if other.is_empty() {
             return;
         }
-        if other.dict.is_none() && !other.is_empty() {
-            self.flatten();
-            let (from, to) = (other.offsets[0], *other.offsets.last().unwrap());
-            let at = self.bytes.len() as u32;
-            fits(self.bytes.len() + (to - from) as usize);
-            self.bytes.extend_from_slice(&other.bytes[from as usize..to as usize]);
-            self.offsets.extend(other.offsets[1..].iter().map(|o| o - from + at));
+        if self.is_empty() {
+            *self = other.clone();
             return;
         }
-        for i in 0..other.len() {
-            self.push(other.get(i));
+        match (&mut self.form, &other.form) {
+            (Form::Coded(a, x), Form::Coded(b, y)) if Arc::ptr_eq(a, b) => return x.extend_from_slice(y),
+            (Form::Plain { offsets, bytes }, Form::Plain { offsets: more, bytes: from }) => {
+                let (a, b) = (more[0], *more.last().expect("it has rows"));
+                let bytes = bytes.own();
+                // (Offsets that start past 0 end where the bytes are cut.)
+                let at = bytes.len() as u32;
+                fits(bytes.len() + (b - a) as usize);
+                bytes.extend_from_slice(&from[a as usize..b as usize]);
+                offsets.extend(more[1..].iter().map(|o| o - a + at));
+                return;
+            }
+            _ => {}
+        }
+        // Two dictionaries, or two forms: where each string lies.
+        self.to_views(true);
+        let theirs = match &other.form {
+            Form::Views(..) => None,
+            Form::Coded(d, codes) => Some(StrVec::views(d, codes.iter().copied())),
+            Form::Plain { .. } => Some(other.clone().shared()),
+        };
+        let (Form::Views(v, of), Form::Views(w, from)) = (&mut self.form, &theirs.as_ref().unwrap_or(other).form) else {
+            unreachable!("both made views")
+        };
+        v.extend_from_slice(w);
+        if !Arc::ptr_eq(of, from) {
+            let held: std::collections::HashSet<*const StrVec> =
+                if from.len() > 8 { of.iter().map(Arc::as_ptr).collect() } else { Default::default() };
+            let new: Vec<Arc<StrVec>> = from
+                .iter()
+                .filter(|f| if from.len() > 8 { !held.contains(&Arc::as_ptr(f)) } else { !of.iter().any(|o| Arc::ptr_eq(o, f)) })
+                .cloned()
+                .collect();
+            if !new.is_empty() {
+                Arc::make_mut(of).extend(new);
+            }
         }
     }
 
+    /// `parts` one after another, where all are coded by dictionaries that
+    /// are small for their rows: one dictionary for all of them.
+    fn one_dict(parts: &[&StrVec]) -> Option<StrVec> {
+        let mut dicts: Vec<&Arc<StrVec>> = Vec::new();
+        let mut rows = 0;
+        for p in parts {
+            let (d, codes) = p.dict()?;
+            rows += codes.len();
+            if !dicts.iter().any(|x| Arc::ptr_eq(x, d)) {
+                dicts.push(d);
+            }
+        }
+        if dicts.len() < 2 || dicts.iter().map(|d| d.len()).sum::<usize>() * 2 > rows {
+            return None;
+        }
+        let mut values = StrVec::with_capacity(dicts[0].len());
+        let mut at: hashbrown::HashMap<&[u8], u32, ahash::RandomState> = Default::default();
+        let mut to: Vec<Vec<u32>> = Vec::with_capacity(dicts.len());
+        for d in &dicts {
+            to.push(
+                (0..d.len())
+                    .map(|i| {
+                        let next = at.len() as u32;
+                        *at.entry(d.get(i)).or_insert_with(|| {
+                            values.push(d.get(i));
+                            next
+                        })
+                    })
+                    .collect(),
+            );
+        }
+        let mut codes = vec![0u32; rows];
+        let mut start = 0;
+        for p in parts {
+            let (d, c) = p.dict().expect("every part is coded");
+            let k = dicts.iter().position(|x| Arc::ptr_eq(x, d)).expect("listed above");
+            vec64::take_u32(kernels(), &to[k], c, &mut codes[start..start + c.len()]);
+            start += c.len();
+        }
+        Some(StrVec::coded(Arc::new(values), codes))
+    }
+
     pub fn len(&self) -> usize {
-        match &self.dict {
-            Some((_, codes)) => codes.len(),
-            None => self.offsets.len().saturating_sub(1),
+        match &self.form {
+            Form::Plain { offsets, .. } => offsets.len().saturating_sub(1),
+            Form::Coded(_, codes) => codes.len(),
+            Form::Views(v, _) => v.len(),
         }
     }
 
@@ -201,35 +435,29 @@ impl StrVec {
 
     #[inline]
     pub fn get(&self, i: usize) -> &[u8] {
-        if let Some((d, codes)) = &self.dict {
-            let i = codes[i] as usize;
-            return &d.bytes[d.offsets[i] as usize..d.offsets[i + 1] as usize];
-        }
-        &self.bytes[self.offsets[i] as usize..self.offsets[i + 1] as usize]
+        let (of, i) = match &self.form {
+            Form::Plain { .. } => (self, i),
+            Form::Coded(d, codes) => (&**d, codes[i] as usize),
+            // SAFETY: the view lies in a column kept beside it, which
+            // nobody changes.
+            Form::Views(v, _) => return unsafe { std::slice::from_raw_parts(v[i].at, v[i].len as usize) },
+        };
+        let Form::Plain { offsets, bytes } = &of.form else { unreachable!("a dictionary is plain") };
+        &bytes[offsets[i] as usize..offsets[i + 1] as usize]
     }
 
     #[inline]
     pub fn push(&mut self, b: &[u8]) {
-        if self.dict.is_some() || self.offsets.is_empty() {
-            self.flatten();
+        if !matches!(self.form, Form::Plain { .. }) {
+            let mut plain = StrVec::with_capacity(self.len() + 1);
+            (0..self.len()).for_each(|i| plain.push(self.get(i)));
+            *self = plain;
         }
-        fits(self.bytes.len() + b.len());
-        self.bytes.extend_from_slice(b);
-        self.offsets.push(self.bytes.len() as u32);
-    }
-
-    /// Makes this plain: its own strings, one after another.
-    fn flatten(&mut self) {
-        if self.dict.is_some() {
-            let coded = std::mem::take(self);
-            *self = StrVec::with_capacity(coded.len() + 1);
-            for i in 0..coded.len() {
-                self.push(coded.get(i));
-            }
-        }
-        if self.offsets.is_empty() {
-            self.offsets.push(0);
-        }
+        let Form::Plain { offsets, bytes } = &mut self.form else { unreachable!("just made plain") };
+        let bytes = bytes.own();
+        fits(bytes.len() + b.len());
+        bytes.extend_from_slice(b);
+        offsets.push(bytes.len() as u32);
     }
 }
 
@@ -290,9 +518,8 @@ impl Data {
 
 /// `v[idx[i]]` for every `i`.
 fn taken(v: &[i64], idx: &[u32]) -> Vec<i64> {
-    let mut out = vec![0i64; idx.len()];
-    vec64::take_i64(kernels(), v, idx, &mut out);
-    out
+    // SAFETY: the kernel writes every value.
+    unsafe { vec64::written(idx.len(), |out| vec64::take_i64(kernels(), v, idx, out)) }
 }
 
 /// What a decimal at `scale` places (at most [`DEC_SCALE`]) is multiplied
@@ -437,10 +664,7 @@ impl Col {
             Data::I64(v) | Data::D64(v, _) => v.reserve(more),
             Data::I128(v) => v.reserve(more),
             Data::F64(v) => v.reserve(more),
-            Data::Str(v) => match &mut v.dict {
-                Some((_, codes)) => codes.reserve(more),
-                None => v.offsets.reserve(more),
-            },
+            Data::Str(v) => v.reserve(more),
         }
     }
 
@@ -617,6 +841,26 @@ impl Batch {
         let more: usize = rest.iter().map(|b| b.rows).sum();
         first.rows += more;
         let join = |(j, mut a): (usize, Col)| {
+            if let Data::Str(v) = &a.data {
+                let parts: Option<Vec<&StrVec>> =
+                    std::iter::once(Some(v)).chain(rest.iter().map(|b| if let Data::Str(v) = &b.cols[j].data { Some(v) } else { None })).collect();
+                if let Some(all) = parts.and_then(|p| StrVec::one_dict(&p)) {
+                    let mut nulls = None;
+                    let mut at = a.len();
+                    if a.nulls.is_some() || rest.iter().any(|b| b.cols[j].nulls.is_some()) {
+                        let mut n = a.nulls.take().unwrap_or_else(|| vec![false; at]);
+                        for b in &rest {
+                            at += b.rows;
+                            match &b.cols[j].nulls {
+                                Some(m) => n.extend_from_slice(m),
+                                None => n.resize(at, false),
+                            }
+                        }
+                        nulls = Some(n);
+                    }
+                    return Col { data: Data::Str(all), nulls, ..a };
+                }
+            }
             a.reserve(more);
             rest.iter().for_each(|b| a.append(&b.cols[j]));
             a
@@ -789,6 +1033,10 @@ pub fn from_chunk_owned(col: crate::core::columnar::chunk::Column, class: Class,
         (CData::Int(v), Ty::Int | Ty::Date | Ty::Ts) => {
             let nulls = col.validity.as_ref().map(|vv| (0..n).map(|i| !vv.is_valid(i)).collect::<Vec<bool>>());
             Ok(Col { ty, db: db.clone(), data: Data::I64(v.into_iter().map(|x| x as i64).collect()), nulls })
+        }
+        (CData::Var { offsets, bytes }, Ty::Str) => {
+            let nulls = col.validity.as_ref().map(|vv| (0..n).map(|i| !vv.is_valid(i)).collect::<Vec<bool>>());
+            Ok(Col { ty, db: db.clone(), data: Data::Str(StrVec::plain(offsets, bytes)), nulls: nulls.filter(|n| n.iter().any(|x| *x)) })
         }
         (data, _) => {
             let mut c = from_chunk(&crate::core::columnar::chunk::Column { rows: n, validity: col.validity, data }, class, ty, db)?;
