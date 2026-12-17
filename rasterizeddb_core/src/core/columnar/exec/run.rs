@@ -1565,6 +1565,9 @@ struct Partial {
     /// partial's only; merged through their byte encoding.
     pmap: Map<u64, u32>,
     keys: Vec<Vec<Scalar>>,
+    /// Merged groups of one integer key: their keys (`None` the NULL
+    /// group), `keys` then holding empty rows.
+    ints: Option<Vec<Option<i64>>>,
     accs: Vec<Acc>,
 }
 
@@ -1576,6 +1579,7 @@ impl Partial {
             inull: None,
             pmap: new_map(),
             keys: Vec::new(),
+            ints: None,
             accs: aggs.iter().map(Acc::new).collect(),
         }
     }
@@ -1750,8 +1754,14 @@ fn aggregate_pieces(
                 hashbrown::hash_map::Entry::Occupied(o) => *o.get(),
                 hashbrown::hash_map::Entry::Vacant(v) => {
                     let values = match v.key() {
-                        Key::Int(k) => vec![Scalar::Int(*k)],
-                        Key::Null => vec![Scalar::Null],
+                        Key::Int(k) => {
+                            total.ints.get_or_insert_with(Vec::new).push(Some(*k));
+                            Vec::new()
+                        }
+                        Key::Null => {
+                            total.ints.get_or_insert_with(Vec::new).push(None);
+                            Vec::new()
+                        }
                         Key::Bytes(_) => p.keys[g as usize].clone(),
                     };
                     v.insert(n);
@@ -1834,7 +1844,22 @@ fn share_args(aggs: &[AggSpec], width: usize) -> (Vec<BE>, Vec<AggSpec>) {
 fn finish_groups(total: Partial, keys: &[BE], aggs: &[AggSpec]) -> Result<Batch, String> {
     let groups = total.keys.len();
     let mut cols = Vec::with_capacity(keys.len() + aggs.len());
+    if total.ints.as_ref().is_some_and(|v| v.len() != groups) || (total.ints.is_some() && keys.len() != 1) {
+        return Err("integer and other group keys mixed".into());
+    }
+    if let (Some(ints), [k]) = (&total.ints, keys) {
+        let any_null = ints.iter().any(|x| x.is_none());
+        cols.push(Col {
+            ty: k.ty,
+            db: k.db.clone(),
+            data: Data::I64(ints.iter().map(|x| x.unwrap_or(0)).collect()),
+            nulls: any_null.then(|| ints.iter().map(|x| x.is_none()).collect()),
+        });
+    }
     for (j, k) in keys.iter().enumerate() {
+        if total.ints.is_some() {
+            break;
+        }
         let mut b = ColBuilder::new(k.ty, k.db.clone(), groups);
         for g in &total.keys {
             b.push(&g[j]);

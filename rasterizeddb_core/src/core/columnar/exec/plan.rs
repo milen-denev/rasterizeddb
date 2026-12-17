@@ -1330,11 +1330,20 @@ fn best_greedy_order(rels: &[Rel], edges: &[(usize, usize, Expr)]) -> Vec<usize>
     let mut best: Option<(Vec<usize>, f64)> = None;
     for s in starts {
         let (order, cost) = simulate(s);
+        if super::run::tracing() {
+            let names: Vec<String> = order.iter().map(|k| format!("{}({:.0})", rel_name(&rels[*k]), rels[*k].est)).collect();
+            log::warn!("columnar trace: join order {} costs {cost:.0}", names.join(" "));
+        }
         if best.as_ref().is_none_or(|(_, c)| cost < *c) {
             best = Some((order, cost));
         }
     }
     best.map(|(o, _)| o).unwrap_or_default()
+}
+
+/// A relation's first column's qualifier, for traces.
+fn rel_name(r: &Rel) -> String {
+    r.scope.cols.first().map_or_else(|| "?".into(), |c| format!("{:?}", c.qual))
 }
 
 fn join_estimate(cur: &Rel, r: &Rel, k: usize, joined: &[usize], edges: &[(usize, usize, Expr)]) -> f64 {
@@ -1347,21 +1356,26 @@ fn join_estimate(cur: &Rel, r: &Rel, k: usize, joined: &[usize], edges: &[(usize
             _ => rel.est.max(1.0),
         }
     };
-    let mut div: f64 = 1.0;
+    let mut divs: Vec<f64> = Vec::new();
     for (a, b, c) in edges {
         let other = if *a == k { *b } else if *b == k { *a } else { continue };
         if !joined.contains(&other) {
             continue;
         }
         if let Ok(Some((x, y))) = equi(c, &cur.scope, &r.scope) {
-            div = div.max(ndv(&x, cur).max(ndv(&y, r)));
+            divs.push(ndv(&x, cur).max(ndv(&y, r)));
         }
     }
-    if div <= 1.0 {
+    divs.retain(|d| *d > 1.0);
+    if divs.is_empty() {
         // No equality to estimate from: a filter between the two.
         return cur.est * r.est * 0.3;
     }
-    cur.est * r.est / div
+    // Several equalities (a composite key) each cut further, but a key join
+    // keeps about the smaller side's rows, not fewer.
+    let div: f64 = divs.iter().product();
+    let est = cur.est * r.est / div;
+    if divs.len() > 1 { est.max(cur.est.min(r.est)) } else { est }
 }
 
 /// `a = b` with `a` on the left relation and `b` on the right (either way
