@@ -339,11 +339,18 @@ const COLUMNAR: &[&str] = &["arg_max", "max_by", "arg_min", "min_by", "approx_co
 /// answers it.
 pub fn rewrite_in(database: &crate::core::database::Database, sql: &str) -> Option<String> {
     #[cfg(feature = "columnar")]
-    if crate::core::columnar::exec::may_answer(sql)
-        && COLUMNAR.iter().any(|c| crate::core::sql_scan::contains_ignore_ascii_case(sql, c.as_bytes()))
-        && crate::core::columnar::exec::wants(database, sql)
-    {
-        return rewrite_but(sql, COLUMNAR);
+    if COLUMNAR.iter().any(|c| crate::core::sql_scan::contains_ignore_ascii_case(sql, c.as_bytes())) {
+        // A view's query, or the rows of an INSERT, is answered where it
+        // would be on its own.
+        let head = sql.trim_start().as_bytes();
+        let within = head.len() > 6 && (head[..6].eq_ignore_ascii_case(b"CREATE") || head[..6].eq_ignore_ascii_case(b"INSERT"));
+        let query = match within {
+            true => crate::core::rql::join::find_keyword(sql, "SELECT", 0).map(|at| &sql[at..]),
+            false => Some(sql),
+        };
+        if query.is_some_and(|q| crate::core::columnar::exec::may_answer(q) && crate::core::columnar::exec::wants(database, q)) {
+            return rewrite_but(sql, COLUMNAR);
+        }
     }
     let _ = database;
     rewrite(sql)

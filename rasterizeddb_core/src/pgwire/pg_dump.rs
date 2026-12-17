@@ -34,6 +34,11 @@
 //! `partition`, so a restore there fails that one statement and keeps a plain
 //! table with every row (docs/postgres-import.md, "pg_dump").
 //!
+//! A declared parent (`PARTITION BY RANGE`, an analytics table) is dumped as
+//! PostgreSQL dumps one: its own `CREATE TABLE … PARTITION BY`, each
+//! partition a table with its rows, then `ATTACH PARTITION`. An index a
+//! partition has from its parent is left to the parent's.
+//!
 //! **Names.** A dump sets `search_path` to `''` before it creates anything,
 //! so every relation an expression names must be schema-qualified as
 //! PostgreSQL's own deparser qualifies it then: a sequence default is
@@ -111,6 +116,12 @@ pub(super) enum Kind {
     SequenceData(String),
     /// `pg_get_viewdef(<oid>)`.
     ViewDefinition(i64),
+    /// `pg_get_partkeydef(<oid>)` of a declared parent.
+    PartitionKey(i64),
+    /// `pg_get_expr(relpartbound, …)` of one partition.
+    PartitionBound(i64),
+    /// Which tables are partitions of which.
+    Inherits,
     /// An enum type's labels.
     EnumLabels(i64),
     /// Comments: only `public`'s, the one `initdb` gives it.
@@ -165,6 +176,15 @@ pub(super) fn recognize(sql: &str) -> Option<Kind> {
     }
     if f.starts_with("select pg_get_viewdef(") {
         return quoted_number_after(f, "pg_get_viewdef(").map(Kind::ViewDefinition);
+    }
+    if f.starts_with("select pg_get_partkeydef(") {
+        return quoted_number_after(f, "pg_get_partkeydef(").map(Kind::PartitionKey);
+    }
+    if f.starts_with("select pg_get_expr(c.relpartbound, c.oid) from pg_class c where c.oid =") {
+        return quoted_number_after(f, "where c.oid =").map(Kind::PartitionBound);
+    }
+    if f.starts_with("select inhrelid, inhparent from pg_inherits") {
+        return Some(Kind::Inherits);
     }
     if has("from pg_enum where enumtypid") {
         return quoted_number_after(f, "enumtypid =").map(Kind::EnumLabels);
@@ -429,6 +449,10 @@ pub(super) struct DumpModel {
     /// A partitioned table's declared partition count, by oid (`None`:
     /// unknown, its map did not replay).
     partitions: HashMap<i64, Option<u32>>,
+    /// A declared parent's key as `pg_get_partkeydef` prints it, by oid.
+    parents: HashMap<i64, String>,
+    /// A declared partition's parent and bound, by oid.
+    attached: HashMap<i64, (i64, String)>,
     /// The database's name.
     database: String,
     /// What this database holds that a dump from here leaves out: its
@@ -519,6 +543,25 @@ async fn build(database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxI
             partitions.insert(rel.oid, pt.declared());
         }
     }
+    let mut parents = HashMap::new();
+    let mut attached = HashMap::new();
+    if database.has_table(crate::core::rql::declared_partitions::PART_TABLE) {
+        use crate::core::rql::declared_partitions as dp;
+        for name in dp::parent_names(database, view_tx).await? {
+            let Some(schema) = database.schema_view(&name) else { continue };
+            let kinds: Vec<(String, Option<dp::Kind>)> =
+                schema.schema().fields.iter().filter(|f| !f.is_deleted).map(|f| (f.name.clone(), dp::Kind::of(f))).collect();
+            drop(schema);
+            let kind_of = |key: &str| kinds.iter().find(|(n, _)| n.eq_ignore_ascii_case(key)).and_then(|(_, k)| *k);
+            let Some(parent) = dp::load(database, &name, kind_of, view_tx).await? else { continue };
+            let oid = catalog_model::oid_of(&name);
+            let keys: Vec<String> = parent.keys.iter().map(|k| ident(k)).collect();
+            parents.insert(oid, format!("{} ({})", parent.strategy.word().to_ascii_uppercase(), keys.join(", ")));
+            for p in &parent.partitions {
+                attached.insert(catalog_model::oid_of(&p.name), (oid, p.written.clone()));
+            }
+        }
+    }
     let mut not_dumped: Vec<String> = Vec::new();
     for p in &model.procs {
         not_dumped.push(format!("{} {}", if p.kind == "p" { "procedure" } else { "function" }, p.name));
@@ -536,7 +579,7 @@ async fn build(database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxI
             }
         }
     }
-    Ok(DumpModel { model, sequences, views: view_map, partitions, database: database.name.clone(), not_dumped })
+    Ok(DumpModel { model, sequences, views: view_map, partitions, parents, attached, database: database.name.clone(), not_dumped })
 }
 
 /// The model this session's transaction sees, built once per transaction:
@@ -946,7 +989,18 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                     || dm.model.rels.iter().any(|r| r.constraints.iter().any(|c| c.contype == "f" && c.foreign_table == rel.oid));
                 // A partitioned table is the table its rows are read from
                 // (the module's comment says why).
-                let kind = if rel.kind == "p" { "r" } else { rel.kind };
+                let parent = dm.parents.contains_key(&rel.oid);
+                let kind = match rel.kind {
+                    _ if parent => "p",
+                    "p" => "r",
+                    kind => kind,
+                };
+                // What makes the table more than a partitioned one, or the
+                // view more than a materialized one.
+                let options = (parent || rel.kind == "m").then_some(&rel.options).filter(|o| !o.is_empty()).map(|o| {
+                    let quoted: Vec<String> = o.iter().map(|o| format!("\"{}\"", o.replace('\\', "\\\\").replace('"', "\\\""))).collect();
+                    format!("{{{}}}", quoted.join(","))
+                });
                 rows.push(vec![
                     ("tableoid", s(PG_CLASS)),
                     ("oid", s(rel.oid)),
@@ -983,11 +1037,11 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                     ("relforcerowsecurity", flag(false)),
                     ("relminmxid", s(0)),
                     ("tminmxid", s(0)),
-                    ("reloptions", None),
+                    ("reloptions", options),
                     ("checkoption", None),
                     ("amname", matches!(kind, "r" | "m").then(|| if rel.columnar { "columnar" } else { "heap" }.to_string())),
                     ("is_identity_sequence", flag(owner.is_some_and(|o| o.2))),
-                    ("ispartition", flag(false)),
+                    ("ispartition", flag(dm.attached.contains_key(&rel.oid))),
                 ]);
             }
         }
@@ -1095,7 +1149,16 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
             for rel in listed(dm, &listed_oids(sql)) {
                 let mut entries: Vec<Vec<(&'static str, Cell)>> = Vec::new();
                 let mut names: Vec<String> = Vec::new();
+                // A partition's, when the parent has it too.
+                let above = dm.attached.get(&rel.oid).and_then(|(parent, _)| dm.rel(*parent));
+                let named = |r: &Rel, keys: &[i64]| -> Vec<String> {
+                    keys.iter().filter_map(|k| r.columns.iter().find(|c| c.attnum == *k)).map(|c| c.name.to_ascii_lowercase()).collect()
+                };
                 for index in &rel.indexes {
+                    let mine = named(rel, &index.keys);
+                    if above.is_some_and(|p| p.indexes.iter().any(|i| named(p, &i.keys) == mine)) {
+                        continue;
+                    }
                     let constraint = rel
                         .constraints
                         .iter()
@@ -1257,6 +1320,19 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                 ("objoid", s(catalog_model::NS_PUBLIC)),
                 ("objsubid", s(0)),
             ]);
+        }
+        Kind::Inherits => {
+            let mut pairs: Vec<(i64, i64)> = dm.attached.iter().map(|(child, (parent, _))| (*child, *parent)).collect();
+            pairs.sort();
+            for (child, parent) in pairs {
+                rows.push(vec![("inhrelid", s(child)), ("inhparent", s(parent))]);
+            }
+        }
+        Kind::PartitionKey(oid) => {
+            rows.push(vec![("pg_get_partkeydef", dm.parents.get(oid).cloned())]);
+        }
+        Kind::PartitionBound(oid) => {
+            rows.push(vec![("pg_get_expr", dm.attached.get(oid).map(|(_, bound)| bound.clone()))]);
         }
         Kind::ViewDefinition(oid) => {
             if let Some((definition, _)) = dm.views.get(oid) {
@@ -1479,7 +1555,9 @@ mod tests {
             ("SELECT p.tableoid, p.oid, p.proname FROM pg_proc p LEFT JOIN pg_init_privs pip ON (p.oid = pip.objoid) WHERE p.prokind <> 'a'", Kind::Empty),
             ("SELECT tableoid, oid, typname, typnamespace, typacl, CASE WHEN typrelid = 0 THEN ' '::\"char\" ELSE (SELECT relkind FROM pg_class WHERE oid = typrelid) END AS typrelkind, typtype FROM pg_type", Kind::Types),
             ("SELECT tableoid, oid, amname, amtype, amhandler::pg_catalog.regproc AS amhandler FROM pg_am", Kind::Empty),
-            ("SELECT inhrelid, inhparent FROM pg_inherits", Kind::Empty),
+            ("SELECT inhrelid, inhparent FROM pg_inherits", Kind::Inherits),
+            ("SELECT pg_get_partkeydef('16431')", Kind::PartitionKey(16431)),
+            ("SELECT pg_get_expr(c.relpartbound, c.oid) FROM pg_class c WHERE c.oid = CAST('16431' AS pg_catalog.oid)", Kind::PartitionBound(16431)),
             ("SELECT\na.attrelid,\na.attnum\nFROM unnest('{16391,16405}'::pg_catalog.oid[]) AS src(tbloid)\nJOIN pg_catalog.pg_attribute a ON (src.tbloid = a.attrelid) LEFT JOIN pg_catalog.pg_type t ON (a.atttypid = t.oid)\nWHERE a.attnum > 0::pg_catalog.int2\nORDER BY a.attrelid, a.attnum", Kind::Attributes),
             ("SELECT a.tableoid, a.oid, adrelid, adnum, pg_catalog.pg_get_expr(adbin, adrelid) AS adsrc\nFROM unnest('{16391,16405}'::pg_catalog.oid[]) AS src(tbloid)\nJOIN pg_catalog.pg_attrdef a ON (src.tbloid = a.adrelid)\nORDER BY a.adrelid, a.adnum", Kind::Defaults),
             ("SELECT c.tableoid, c.oid, conrelid, conname, pg_catalog.pg_get_constraintdef(c.oid) AS consrc, conislocal, convalidated FROM unnest('{16391}'::pg_catalog.oid[]) AS src(tbloid)\nJOIN pg_catalog.pg_constraint c ON (src.tbloid = c.conrelid)\nWHERE contype = 'c' ORDER BY c.conrelid, c.conname", Kind::Checks),

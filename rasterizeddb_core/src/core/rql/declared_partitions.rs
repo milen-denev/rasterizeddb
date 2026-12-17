@@ -1076,6 +1076,11 @@ pub fn parse_statement(sql: &str) -> Option<Result<Statement, Refusal>> {
         if analytics.is_some() && (strategy != Strategy::Range || keys.len() != 1) {
             return Some(Err(refusal("42P16", "an analytics table is partitioned BY RANGE of one time column")));
         }
+        // As `pg_dump` writes an analytics table: what it is says how it is
+        // stored.
+        if analytics.is_some() && method.is_empty() {
+            method = "USING columnar";
+        }
         let mut table_sql = sql[..spans[by].start].trim_end().to_string();
         if !method.is_empty() {
             table_sql.push(' ');

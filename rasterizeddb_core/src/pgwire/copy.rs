@@ -866,20 +866,233 @@ where
     }
     // A columnar table's committed rows frozen into row groups now, so the
     // load is read column by column at once (`core::columnar::store`).
-    #[cfg(feature = "columnar")]
     if failure.is_none() && state.transaction.is_none() {
-        crate::core::columnar::freeze_after_load(database, &real).await;
-        // A partitioned table's rows are in its partitions.
-        if database.declared_partitions.contains(&real) {
-            for partition in crate::core::rql::declared_partitions::partition_names(database, &real, None).await.unwrap_or_default() {
-                crate::core::columnar::freeze_after_load(database, &partition).await;
-            }
-        }
+        settle(database, &real).await;
     }
     Ok(match failure {
         None => Ok(written),
         Some(e) => Err(e),
     })
+}
+
+/// What was loaded into `table`, if it is columnar, written into row groups.
+async fn settle(database: &Arc<Database>, table: &str) {
+    #[cfg(feature = "columnar")]
+    {
+        crate::core::columnar::freeze_after_load(database, table).await;
+        // A partitioned table's rows are in its partitions.
+        if database.declared_partitions.contains(table) {
+            for partition in crate::core::rql::declared_partitions::partition_names(database, table, None).await.unwrap_or_default() {
+                crate::core::columnar::freeze_after_load(database, &partition).await;
+            }
+        }
+    }
+    #[cfg(not(feature = "columnar"))]
+    let _ = (database, table);
+}
+
+/// Whether a value of the type `from`, written out, is read by a column of
+/// the type `to` as the assignment of the value itself would store it.
+#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+fn reads_as(from: i64, to: i64) -> bool {
+    let whole = |t| matches!(t, 20 | 21 | 23);
+    from == to && from != 1042
+        || whole(from) && (whole(to) || matches!(to, 700 | 701 | 1700))
+        || from == 1700 && matches!(to, 700 | 701)
+        || matches!(from, 25 | 1043) && matches!(to, 25 | 1043)
+        || from == 1082 && matches!(to, 1114 | 1184)
+        || matches!((from, to), (1114, 1184) | (1184, 1114))
+}
+
+/// `INSERT INTO t [(…)] SELECT …` of a columnar table by the lane of a COPY:
+/// the query's rows are written as a COPY's are. `None` when the statement
+/// is not one, or says something a COPY cannot.
+#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+pub(super) async fn insert_select<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+) -> io::Result<Option<()>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    use crate::core::rql::lock_set::{self, Tok};
+    if !stmt.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("INSERT")) || !bulk::enabled() {
+        return Ok(None);
+    }
+    let (toks, spans) = lock_set::tokens_spanned(stmt);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    if !(kw(0, "INSERT") && kw(1, "INTO")) {
+        return Ok(None);
+    }
+    let Some((table, _, mut at)) = lock_set::relation_span_at(&toks, 2) else { return Ok(None) };
+    let mut named = Vec::new();
+    if toks.get(at) == Some(&Tok::Punct('(')) && !kw(at + 1, "SELECT") && !kw(at + 1, "WITH") {
+        let past = lock_set::past_parens(&toks, at);
+        for t in &toks[at + 1..past - 1] {
+            match t {
+                Tok::Word { text, quoted } => named.push(if *quoted { lock_set::word_text(text, true) } else { text.to_ascii_lowercase() }),
+                Tok::Punct(',') => {}
+                _ => return Ok(None),
+            }
+        }
+        at = past;
+    }
+    if !(kw(at, "SELECT") || kw(at, "WITH")) {
+        return Ok(None);
+    }
+    let mut depth = 0usize;
+    for (i, t) in toks.iter().enumerate().skip(at) {
+        match t {
+            Tok::Punct('(') => depth += 1,
+            Tok::Punct(')') => depth = depth.saturating_sub(1),
+            _ if depth == 0 && (kw(i, "RETURNING") || kw(i, "CONFLICT")) => return Ok(None),
+            _ => {}
+        }
+    }
+    let real = state.temp_tables.iter().find(|t| t.name == table).map_or_else(|| table.clone(), |t| t.real.clone());
+    let parent = database.declared_partitions.contains(&real);
+    let Some(view) = database.schema_view(&real) else { return Ok(None) };
+    let fits = (parent || view.schema().special.is_columnar())
+        && view.schema().foreign_keys.is_empty()
+        && !view.schema().defaults.iter().any(|d| !d.is_deleted && d.identity.is_some());
+    drop(view);
+    if !fits || parent && !bulk::columnar_parent(database, &real).await || crate::core::rql::triggers::may_have_triggers(database, &real).await {
+        return Ok(None);
+    }
+    let query = stmt[spans[at].start..].trim_end().trim_end_matches(';');
+    let Ok(mut columns) = target_columns(database, &real, &named) else { return Ok(None) };
+    let Ok(Some((given, _))) = Box::pin(super::describe_query(database, query)).await else { return Ok(None) };
+    // Fewer values than columns: the first ones are given.
+    if named.is_empty() && given.len() < columns.len() {
+        columns.truncate(given.len());
+    }
+    if given.is_empty() || given.len() != columns.len() {
+        return Ok(None);
+    }
+    if !given.iter().zip(&columns).all(|((_, from), (_, to))| reads_as(i64::from(from.pg_oid()), *to)) {
+        return Ok(None);
+    }
+    let Some(Ok(copy)) = parse_copy("COPY t FROM STDIN") else { return Ok(None) };
+    let head = format!(
+        "INSERT INTO {} ({}) VALUES ",
+        crate::core::rql::views::quote_ident(&table),
+        columns.iter().map(|(n, _)| crate::core::rql::views::quote_ident(n)).collect::<Vec<_>>().join(", ")
+    );
+    let own_block = state.transaction.is_none();
+    let mut result: Result<u64, Refusal> = Ok(0);
+    if own_block && let Err(e) = run_internal(database, state, "BEGIN").await? {
+        result = Err((sqlstate_for(&e), e));
+    }
+    if result.is_ok() {
+        result = Box::pin(select_into(database, state, query, &copy, &columns, &head, &real)).await?;
+    }
+    if own_block && state.transaction.is_some() {
+        let end = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
+        if let Err(e) = run_internal(database, state, end).await?
+            && result.is_ok()
+        {
+            result = Err((sqlstate_for(&e), e));
+        }
+    }
+    match result {
+        Ok(n) => {
+            if state.transaction.is_none() {
+                settle(database, &real).await;
+            }
+            send_command_complete(stream, &format!("INSERT 0 {n}")).await?;
+        }
+        Err((code, message)) => fail_statement(state, stream, code, &message).await?,
+    }
+    Ok(Some(()))
+}
+
+/// The rows of `query` written into `table`, in the session's transaction.
+#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+async fn select_into(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    query: &str,
+    copy: &Copy,
+    columns: &[(String, i64)],
+    head: &str,
+    table: &str,
+) -> io::Result<Result<u64, Refusal>> {
+    // The rows as the wire has them, every value as text.
+    let wire = match wire_of(database, state, query).await? {
+        Ok(wire) => wire,
+        Err(e) => return Ok(Err((failed_with(state, &e), e))),
+    };
+    let mut writer =
+        Writer { copy, columns, head, pending: Vec::new(), written: 0, header_skipped: true, binary_header: false, ended: false };
+    let mut lane: Option<bulk::Lane> = None;
+    let mut asked = false;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut at = 0;
+    loop {
+        // The first rows by statement; then as much as a COPY gathers.
+        let wanted = if lane.is_some() { bulk::GATHER } else { 64 << 10 };
+        while buf.len() < wanted && at + 5 <= wire.len() {
+            let size = u32::from_be_bytes([wire[at + 1], wire[at + 2], wire[at + 3], wire[at + 4]]) as usize;
+            let message = &wire[at..(at + 1 + size).min(wire.len())];
+            at += message.len();
+            if message[0] != b'D' {
+                continue;
+            }
+            for (i, value) in data_row_fields(message).into_iter().enumerate() {
+                if i > 0 {
+                    buf.push(b'\t');
+                }
+                match value {
+                    Some(plain) if !plain.iter().any(|b| *b < 32 || *b == b'\\') => buf.extend_from_slice(plain),
+                    value => text_field(value.map(|v| std::str::from_utf8(v).unwrap_or_default()), copy, &mut buf),
+                }
+            }
+            buf.push(b'\n');
+        }
+        let done = at + 5 > wire.len();
+        let ran = match &mut lane {
+            Some(lane) => lane_blocks(database, state, lane, &mut writer, &mut buf, done).await?,
+            None => writer.rows(database, state, &buf, done).await?.map(|taken| {
+                buf.drain(..taken.min(buf.len()));
+            }),
+        };
+        if let Err(e) = ran {
+            return Ok(Err(e));
+        }
+        if done {
+            break;
+        }
+        if !asked && writer.written > 0 {
+            asked = true;
+            lane = bulk::Lane::open(database, state, table, columns, copy).await;
+            if lane.is_some()
+                && let Err(e) = writer.flush(database, state).await?
+            {
+                return Ok(Err(e));
+            }
+        }
+    }
+    Ok(writer.flush(database, state).await?.map(|()| writer.written))
+}
+
+/// What a query's reply is on the wire.
+#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+async fn wire_of(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> io::Result<Result<Vec<u8>, String>> {
+    let mut sink = std::io::Cursor::new(Vec::<u8>::new());
+    let was_internal = std::mem::replace(&mut state.view_internal, true);
+    let was_capturing = std::mem::replace(&mut state.native_capture, false);
+    let kept_result = state.native_result.take();
+    let ran = super::internal_run(Box::pin(super::execute_single_statement(database, state, &mut sink, sql, &[], false))).await;
+    state.native_capture = was_capturing;
+    state.native_result = kept_result;
+    state.view_internal = was_internal;
+    ran?;
+    if state.statement_failed {
+        return Ok(Err(state.statement_error.clone().unwrap_or_else(|| "statement failed".to_string())));
+    }
+    Ok(Ok(sink.into_inner()))
 }
 
 /// The rows of a `COPY … FROM STDIN`, read off the client to its CopyDone
@@ -1149,8 +1362,25 @@ async fn insert(
     pending.clear();
     Ok(match run_internal(database, state, &sql).await? {
         Ok(_) => Ok(count),
-        Err(e) => Err((sqlstate_for(&e), e)),
+        Err(e) => Err((failed_with(state, &e), e)),
     })
+}
+
+/// The code the statement that failed with `message` was refused with; that
+/// of its message when it left none.
+fn failed_with(state: &SessionState, message: &str) -> &'static str {
+    // A few dozen codes at most, each kept once.
+    static CODES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let Some(code) = state.statement_sqlstate.as_deref().filter(|c| c.len() == 5 && *c != "XX000") else {
+        return sqlstate_for(message);
+    };
+    let mut codes = CODES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(known) = codes.iter().find(|c| **c == code) {
+        return known;
+    }
+    let kept: &'static str = Box::leak(code.to_string().into_boxed_str());
+    codes.push(kept);
+    kept
 }
 
 // ------------------------------------------------------------------ output

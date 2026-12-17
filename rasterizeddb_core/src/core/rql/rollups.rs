@@ -490,7 +490,16 @@ impl Reader<'_> {
             // One thing (a name, a call) goes anywhere; more only where
             // nothing beside it could bind tighter.
             let one = key.len() == 1 || key.get(1).is_some_and(|k| k == "(") && self.words[at].name && self.close(at + 1, past) == past;
-            let alone = (at == from || self.is(at - 1, "(") || self.is(at - 1, ",")) && (past == to || self.is(past, ")") || self.is(past, ","));
+            // Arithmetic is also whole beside a comparison or a keyword.
+            const LOOSE: &[&str] = &["<", ">", "=", "and", "or", "not", "is", "in", "between", "like", "ilike", "!"];
+            const AROUND: &[&str] = &["<", ">", "=", "and", "or", "not", "case", "when", "then", "else", "end", "is", "in", "between"];
+            let sums = !key.iter().any(|k| LOOSE.contains(&k.as_str()));
+            let beside = |i: usize| AROUND.iter().any(|w| self.is(i, w));
+            // The `>` of `->` is not a comparison.
+            let arrow = at >= from + 2 && self.is(at - 1, ">") && self.words[at - 2].to == self.words[at - 1].from && !self.is(at - 2, "<");
+            let before = at == from || self.is(at - 1, "(") || self.is(at - 1, ",") || sums && beside(at - 1) && !arrow;
+            let after = past == to || self.is(past, ")") || self.is(past, ",") || sums && beside(past);
+            let alone = before && after;
             (one || alone).then_some(past)
         };
         self.keys.iter().enumerate().filter_map(|(n, (_, key))| fits(key).map(|past| (n, past))).max_by_key(|(_, past)| *past)
@@ -819,6 +828,7 @@ mod tests {
     fn a_key_is_found_only_where_it_is_one() {
         // `k + v` inside `k + v * 2` is not the key.
         assert_eq!(read("SELECT k + v * 2, count(*) FROM m GROUP BY k + v").unwrap_err().0, "42803");
+        assert_eq!(read("SELECT CASE WHEN k + v > 3 THEN k + v END, count(*) FROM m GROUP BY k + v").unwrap().items[0], "CASE WHEN k0 > 3 THEN k0 END");
         assert_eq!(read("SELECT (k + v) * 2, count(*) FROM m GROUP BY k + v").unwrap().items[0], "(k0) * 2");
         assert_eq!(read("SELECT ts::date, count(*) FROM m GROUP BY ts").unwrap().items[0], "k0::date");
         assert_eq!(read("SELECT m.k, count(*) FROM m GROUP BY k").unwrap().items[0], "k0");

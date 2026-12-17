@@ -111,6 +111,11 @@ pub fn note_columnar() {
     ANY_COLUMNAR.store(true, Ordering::Relaxed);
 }
 
+/// Whether this process has seen a columnar table.
+pub fn any_columnar() -> bool {
+    ANY_COLUMNAR.load(Ordering::Relaxed)
+}
+
 /// Whether `sql` is worth handing to the engine whole, before the statement
 /// path splits it: the engine is on, a columnar table exists, and the text
 /// is a query (`SELECT`, `WITH`, `(`). Cheap; the engine itself decides.

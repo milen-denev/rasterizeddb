@@ -50,6 +50,12 @@ enum How {
     Text,
     /// A whole number of units of `10^-scale`, 16 bytes.
     Decimal { scale: u32, precision: u32 },
+    /// `2026-03-01`.
+    Date,
+    /// `2026-03-01 05:06:07.089`, with `zoned` also followed by `+00` or
+    /// `Z`.
+    Instant { zoned: bool },
+    Float,
     /// As the statement path reads its literal.
     Literal,
 }
@@ -112,7 +118,7 @@ pub(super) enum Loaded {
     Failed(String),
 }
 
-fn enabled() -> bool {
+pub(super) fn enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var("RDB_COPY_LANE").map_or(true, |v| v != "0"))
 }
@@ -140,6 +146,9 @@ impl Shape {
                     Some(m) if m.scale <= 18 => How::Decimal { scale: u32::from(m.scale), precision: u32::from(m.precision) },
                     _ => How::Literal,
                 },
+                DbType::DATE if field.size == 4 => How::Date,
+                DbType::DATETIME if field.size == 8 && scale.is_none() => How::Instant { zoned: !field.without_time_zone },
+                DbType::F64 => How::Float,
                 _ => How::Literal,
             };
             taken.push((field.clone(), how, nullable::flag_field(&field.name, &schema.fields).is_some()));
@@ -209,6 +218,21 @@ impl Shape {
                 if let Some(v) = units(text.as_bytes(), *scale)
                     && crate::core::value_codec::check_numeric_precision(v, *precision, *scale).is_ok()
                 {
+                    return Some(block(&v.to_le_bytes()));
+                }
+            }
+            How::Date => {
+                if let (Some(days), 10) = (day(text.as_bytes()), text.len()) {
+                    return Some(block(&((days - PG_EPOCH_DAYS) as i32).to_be_bytes()));
+                }
+            }
+            How::Instant { zoned } => {
+                if let Some(us) = instant(text.as_bytes(), *zoned) {
+                    return Some(block(&us.to_le_bytes()));
+                }
+            }
+            How::Float => {
+                if let Some(v) = crate::core::value_codec::parse_float8(text) {
                     return Some(block(&v.to_le_bytes()));
                 }
             }
@@ -290,6 +314,45 @@ fn whole(text: &[u8]) -> Option<i64> {
         v = v * 10 + i64::from(d);
     }
     Some(if negative { -v } else { v })
+}
+
+/// 2000-01-01, from which a stored date counts, in days since 1970-01-01.
+const PG_EPOCH_DAYS: i64 = 10_957;
+
+/// Digits alone, as many as there are.
+fn digits(text: &[u8]) -> Option<u32> {
+    text.iter().try_fold(0u32, |v, d| {
+        let d = d.wrapping_sub(b'0');
+        (d <= 9).then(|| v * 10 + u32::from(d))
+    })
+}
+
+/// The day `text` begins with, `2026-03-01`, in days since 1970-01-01.
+fn day(text: &[u8]) -> Option<i64> {
+    let [y @ .., b'-', m1, m2, b'-', d1, d2] = text.get(..10)? else { return None };
+    let (y, m, d) = (i64::from(digits(y)?), digits(&[*m1, *m2])?, digits(&[*d1, *d2])?);
+    let real = y > 0 && (1..=12).contains(&m) && d > 0 && d <= crate::core::value_codec::days_in_month(y, m);
+    real.then(|| crate::core::value_codec::days_from_civil(y, m, d))
+}
+
+/// `2026-03-01 05:06:07[.089][+00]` in microseconds since 1970.
+fn instant(text: &[u8], zoned: bool) -> Option<i64> {
+    let days = day(text)?;
+    let mut rest = text.get(10..)?;
+    if zoned {
+        rest = rest.strip_suffix(b"+00").or_else(|| rest.strip_suffix(b"Z")).unwrap_or(rest);
+    }
+    let [b' ' | b'T', h1, h2, b':', m1, m2, b':', s1, s2, rest @ ..] = rest else { return None };
+    let (h, m, s) = (digits(&[*h1, *h2])?, digits(&[*m1, *m2])?, digits(&[*s1, *s2])?);
+    if h > 23 || m > 59 || s > 59 {
+        return None;
+    }
+    let part = match rest {
+        [] => 0,
+        [b'.', part @ ..] if (1..=6).contains(&part.len()) => digits(part)? * 10u32.pow(6 - part.len() as u32),
+        _ => return None,
+    };
+    Some((days * 86_400 + i64::from(h * 3600 + m * 60 + s)) * 1_000_000 + i64::from(part))
 }
 
 fn fits(v: i64, width: usize) -> bool {
@@ -674,6 +737,17 @@ pub(super) fn cuts(buf: &[u8], copy: &Copy, done: bool) -> Vec<usize> {
         ends.push(buf.len());
     }
     ends
+}
+
+/// Whether every partition of the declared parent `table` is columnar, or
+/// those it makes are.
+pub(super) async fn columnar_parent(database: &Arc<Database>, table: &str) -> bool {
+    let names = crate::core::rql::declared_partitions::partition_names(database, table, None).await.unwrap_or_default();
+    let all = names.iter().all(|n| database.schema_view(n).is_some_and(|v| v.schema().special.is_columnar()));
+    match names.is_empty() {
+        true => crate::core::rql::declared_partitions::analytics_tables(database).await.is_ok_and(|t| t.iter().any(|t| t.eq_ignore_ascii_case(table))),
+        false => all,
+    }
 }
 
 impl Lane {

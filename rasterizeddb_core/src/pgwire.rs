@@ -12092,6 +12092,17 @@ where
         fail_statement(state, stream, code, &message).await?;
         return Ok(());
     }
+    // Only whether there is one from here on: what is below takes the
+    // session whole.
+    let sequence_role = sequence_role.map(|_| ());
+    // The rows of a query into a columnar table, written as a COPY's are.
+    #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+    if !state.partition_internal
+        && crate::core::columnar::exec::any_columnar()
+        && Box::pin(copy::insert_select(database, state, stream, stmt)).await?.is_some()
+    {
+        return Ok(());
+    }
     // SECURITY DEFINER functions, left as calls above: checked as their
     // owners, then put in (R2).
     let inlined_definers;

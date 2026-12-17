@@ -14,6 +14,9 @@ use std::sync::LazyLock;
 /// written to is read from the source anyway.
 const WAIT_MS: u64 = 250;
 
+/// The rows of a store left outside its row groups.
+const FEW_ROWS: u64 = 20_000;
+
 /// The role a rollup is refreshed as.
 const ROLE: &str = "rdb_analytics";
 
@@ -205,6 +208,18 @@ pub(in crate::pgwire) async fn refresh(database: &Arc<Database>, view: &ViewDef,
                 own.rollback().await;
                 return Err(e);
             }
+        }
+    }
+    // Read by every reader of the view: in row groups at once, when there is
+    // enough of it to matter.
+    #[cfg(feature = "columnar")]
+    if done > 0
+        && let Some(crate::core::database::relation::Relation::Plain(store)) = database.relation(&rollup.store)
+        && store.schema.special.is_columnar()
+    {
+        let figures = crate::core::columnar::store::figures(&store).await.map_err(|e| engine(e.to_string()))?;
+        if super::analytics::slots(database, &rollup.store).await.saturating_sub(figures.frozen_slots) > FEW_ROWS {
+            crate::core::columnar::store::freeze(&store, true).await.map_err(|e| engine(e.to_string()))?;
         }
     }
     Ok(done)
