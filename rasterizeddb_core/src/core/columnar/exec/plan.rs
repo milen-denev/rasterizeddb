@@ -620,6 +620,10 @@ fn optimize_semi(left: Plan, right: Plan, kind: JoinKind, lkeys: Vec<BE>, rkeys:
 pub struct Planned {
     pub plan: Plan,
     pub names: Vec<String>,
+    /// The rows it is thought to have, and each column's distinct values (0:
+    /// not known), for the join order of whatever reads it.
+    est: f64,
+    ndv: Vec<f64>,
 }
 
 impl<'a> Planner<'a> {
@@ -659,6 +663,7 @@ impl<'a> Planner<'a> {
         }
         if q.limit.is_some() || q.offset.is_some() {
             planned.plan = Plan::Limit { input: Box::new(planned.plan), limit: q.limit, offset: q.offset.unwrap_or(0) };
+            planned.est = q.limit.map_or(planned.est, |n| planned.est.min(n as f64));
         }
         Ok(planned)
     }
@@ -689,13 +694,16 @@ impl<'a> Planner<'a> {
                     if *all {
                         return Err("INTERSECT ALL / EXCEPT ALL".into());
                     }
-                    return Ok(Planned { plan: in_both(inputs, &to, *op == SetOp::Intersect), names: l.names });
+                    let est = if *op == SetOp::Intersect { l.est.min(r.est) } else { l.est };
+                    return Ok(Planned { plan: in_both(inputs, &to, *op == SetOp::Intersect), names: l.names, est, ndv: l.ndv });
                 }
                 let mut plan = Plan::Union { inputs, all: *all };
                 if !*all {
                     plan = Plan::Distinct { input: Box::new(plan) };
                 }
-                Ok(Planned { plan, names: l.names })
+                // (The same values on both sides, or others: between the two.)
+                let ndv = l.ndv.iter().zip(&r.ndv).map(|(a, b)| if *a > 0.0 && *b > 0.0 { a.max(*b) } else { 0.0 }).collect();
+                Ok(Planned { plan, names: l.names, est: l.est + r.est, ndv })
             }
         }
     }
@@ -719,7 +727,7 @@ impl<'a> Planner<'a> {
                     // may read, name it for every reference (the scalar
                     // subqueries run before the statement read the same one).
                     let shared = Plan::Shared { key: format!("{:?} {earlier:?}", cte.query).into(), plan: std::sync::Arc::new(super::prune::prune_all(optimize(p.plan))) };
-                    return Ok(derived_rel(shared, &names, &qual));
+                    return Ok(derived_rel(shared, &names, &qual, p.est, &p.ndv));
                 }
                 let meta = self.catalog.get(&key).ok_or_else(|| format!("table {key} is not columnar"))?;
                 let qual = alias.as_ref().map(Ident::folded).unwrap_or(key.clone());
@@ -750,7 +758,7 @@ impl<'a> Planner<'a> {
                 let p = self.query(query, ctes)?;
                 let names: Vec<String> =
                     if columns.is_empty() { p.names.clone() } else { columns.iter().map(Ident::folded).collect() };
-                Ok(derived_rel(p.plan, &names, &alias.folded()))
+                Ok(derived_rel(p.plan, &names, &alias.folded(), p.est, &p.ndv))
             }
             TableRef::Join { left, right, kind, on } => {
                 let kind = *kind;
@@ -823,9 +831,13 @@ impl<'a> Planner<'a> {
             return Err("LEFT JOIN without an equality".into());
         }
         let both = side_by_side(&l.scope, &r.scope);
+        // Every row of the left once, or as often as its key is on the right.
+        let ndv = |e: &BE, scope: &Scope| if let K::Col(i) = e.k { scope.cols.get(i).map_or(0.0, |c| c.ndv) } else { 0.0 };
+        let keys: f64 = rkeys.iter().map(|k| ndv(k, &r.scope).max(1.0)).product();
+        let est = l.est * (r.est / keys.min(r.base).max(1.0)).max(1.0);
         let residual = and_all(residual.iter().map(|c| bind(c, &mut RowEnv { scope: &both })).collect::<Result<_, _>>()?);
         Ok(Rel {
-            est: l.est.max(r.est),
+            est,
             base: l.base.max(r.base),
             scope: both,
             plan: Plan::Join {
@@ -881,6 +893,25 @@ impl<'a> Planner<'a> {
     /// FROM and WHERE: the joined relations with their filters, and the
     /// conjuncts that hold a subquery, left for the caller.
     fn from_where(&self, s: &Select, ctes: &[Cte]) -> Result<(Rel, Vec<Expr>), String> {
+        // The outer joins last, after every inner one and WHERE's conditions
+        // on what those join; as written where that cannot be.
+        fn outer(t: &TableRef) -> bool {
+            match t {
+                TableRef::Join { left, right, kind, .. } => {
+                    matches!(kind, JoinKind_::Left | JoinKind_::Right) || outer(left) || outer(right)
+                }
+                _ => false,
+            }
+        }
+        if s.from.iter().any(outer)
+            && let Ok(done) = self.from_where_as(s, ctes, true)
+        {
+            return Ok(done);
+        }
+        self.from_where_as(s, ctes, false)
+    }
+
+    fn from_where_as(&self, s: &Select, ctes: &[Cte], outer_last: bool) -> Result<(Rel, Vec<Expr>), String> {
         let mut conj = Vec::new();
         if let Some(w) = &s.selection {
             conjuncts(w, &mut conj);
@@ -888,18 +919,27 @@ impl<'a> Planner<'a> {
         // Inner joins written with JOIN … ON are comma joins with their ON
         // conditions in WHERE.
         let mut items = Vec::new();
+        let mut outer: Vec<(&TableRef, Option<&Expr>)> = Vec::new();
+        // Each item's place in FROM, by where it lies.
+        let mut places: Vec<*const TableRef> = Vec::new();
         for t in &s.from {
-            flatten_inner(t, &mut items, &mut conj);
+            flatten_from(t, outer_last, &mut items, &mut outer, &mut places, &mut conj);
         }
+        let place = |t: &TableRef| places.iter().position(|p| std::ptr::eq(*p, t)).unwrap_or(0);
+        let mut order: Vec<usize> = items.iter().copied().chain(outer.iter().map(|(t, _)| *t)).map(place).collect();
+        let inner = items.len();
         let mut rels = Vec::new();
-        for t in items {
+        for t in items.into_iter().chain(outer.iter().map(|(t, _)| *t)) {
             rels.push(self.from_item(t, ctes, &mut conj)?);
         }
         if rels.is_empty() {
             rels.push(Rel { plan: Plan::One, scope: Scope::default(), est: 1.0, base: 1.0 });
+            order.push(0);
         }
         let mut pos = 0u32;
-        for r in rels.iter_mut() {
+        let mut in_order: Vec<(usize, &mut Rel)> = order.into_iter().zip(rels.iter_mut()).collect();
+        in_order.sort_by_key(|(place, _)| *place);
+        for (_, r) in in_order {
             // (One that is itself a join has its own order.)
             let mut own: Vec<usize> = (0..r.scope.cols.len()).collect();
             own.sort_by_key(|i| r.scope.cols[*i].from_pos);
@@ -918,12 +958,20 @@ impl<'a> Planner<'a> {
         let mut with_subquery = Vec::new();
         let mut edges: Vec<Edge> = Vec::new();
         let mut post = Vec::new();
+        let mut late = Vec::new();
         for c in flat {
             if c.has_subquery() {
                 with_subquery.push(c);
                 continue;
             }
             let used = rels_of(&c, &rels)?;
+            if !outer.is_empty() && used.iter().any(|k| *k >= inner) {
+                if is_equality(&c) && used.len() > 1 {
+                    return Err("an inner join by an outer one's columns".into());
+                }
+                late.push(c);
+                continue;
+            }
             match used.len() {
                 0 => post.push(c),
                 1 => {
@@ -951,6 +999,7 @@ impl<'a> Planner<'a> {
                 }
             }
         }
+        let after = if outer.is_empty() { Vec::new() } else { rels.split_off(inner) };
         close_equalities(&rels, &mut edges);
         if rels.len() > 64 {
             return Err("a join of more than 64 relations".into());
@@ -969,6 +1018,17 @@ impl<'a> Planner<'a> {
             let b = and_all(post.iter().map(|c| bind(c, &mut RowEnv { scope: &cur.scope })).collect::<Result<_, _>>()?)
                 .unwrap();
             cur.plan = add_filter(cur.plan, b);
+        }
+        for ((_, on), r) in outer.iter().zip(after) {
+            let mut conj = Vec::new();
+            on.iter().for_each(|on| conjuncts(on, &mut conj));
+            let places: Vec<u32> = cur.scope.cols.iter().chain(&r.scope.cols).map(|c| c.from_pos).collect();
+            cur = self.outer_join(cur, r, conj)?;
+            cur.scope.cols.iter_mut().zip(places).for_each(|(c, p)| c.from_pos = p);
+        }
+        if !late.is_empty() {
+            let b = late.iter().map(|c| bind(c, &mut RowEnv { scope: &cur.scope })).collect::<Result<_, _>>()?;
+            cur.plan = add_filter(cur.plan, and_all(b).expect("one at least"));
         }
         Ok((cur, with_subquery))
     }
@@ -1052,6 +1112,14 @@ impl<'a> Planner<'a> {
             || order_exprs.iter().any(has_aggregate);
 
         let mut plan = rel.plan;
+        let mut est = rel.est.max(1.0);
+        let distinct_of = |e: &Expr| match e {
+            Expr::Column { qualifier, name } => {
+                let at = input_scope.resolve(qualifier.as_ref(), name).ok().flatten();
+                at.map_or(0.0, |i| input_scope.cols[i].ndv.min(rel.est.max(1.0)))
+            }
+            _ => 0.0,
+        };
         let (outputs, sort_keys): (Vec<BE>, Vec<SortKey>);
         if grouped {
             // Keys: GROUP BY items (positions and output names allowed).
@@ -1070,6 +1138,16 @@ impl<'a> Planner<'a> {
                     e => e.clone(),
                 };
                 key_exprs.push(e);
+            }
+            // A group for every combination of the keys' values, where those
+            // are known, and fewer than rows.
+            let groups: f64 = key_exprs.iter().map(|k| match distinct_of(k) {
+                n if n > 0.0 => n,
+                _ => est.sqrt(),
+            }).product();
+            est = groups.min(est);
+            if s.having.is_some() {
+                est = (est * 0.3).max(1.0);
             }
             let mut keys = Vec::new();
             for k in &key_exprs {
@@ -1147,6 +1225,8 @@ impl<'a> Planner<'a> {
                 .collect::<Result<_, String>>()?;
         }
         let names: Vec<String> = items.iter().map(|(_, n)| n.clone()).collect();
+        let ndv: Vec<f64> = items.iter().map(|(e, _)| distinct_of(e)).collect();
+        est = limit.map_or(est, |n| est.min(n as f64));
         let n_out = outputs.len();
         if s.distinct {
             // Ordered by what it lists.
@@ -1180,12 +1260,12 @@ impl<'a> Planner<'a> {
             let shape = plan.shape();
             let keep: Vec<BE> = (0..n_out).map(|i| BE::col(i, shape[i].0, shape[i].1.clone())).collect();
             plan = Plan::Project { input: Box::new(plan), exprs: keep };
-            return Ok(Planned { plan, names });
+            return Ok(Planned { plan, names, est, ndv });
         }
         if limit.is_some() || offset.is_some() {
             plan = Plan::Limit { input: Box::new(plan), limit, offset: offset.unwrap_or(0) };
         }
-        Ok(Planned { plan, names })
+        Ok(Planned { plan, names, est, ndv })
     }
 
     /// `plan` with the windows the select list and ORDER BY call for, one
@@ -1425,7 +1505,7 @@ impl<'a> Planner<'a> {
         }
         let mut items = Vec::new();
         for t in &s.from {
-            flatten_inner(t, &mut items, &mut conj);
+            flatten_from(t, false, &mut items, &mut Vec::new(), &mut Vec::new(), &mut conj);
         }
         let mut inner_scope = Scope::default();
         for t in &items {
@@ -1511,11 +1591,11 @@ impl<'a> Planner<'a> {
                 .enumerate()
                 .map(|(i, (o, ik))| (o.clone(), BE::col(i, ik.ty, ik.db.clone())))
                 .collect();
-            return Ok((Planned { plan, names: vec![] }, rkeys, None));
+            return Ok((Planned { plan, names: vec![], est: 0.0, ndv: vec![] }, rkeys, None));
         }
         let both = outer.concat(&rel.scope);
         let residual = and_all(rest.iter().map(|c| bind(c, &mut RowEnv { scope: &both })).collect::<Result<_, _>>()?);
-        Ok((Planned { plan: rel.plan, names: vec![] }, keys, residual))
+        Ok((Planned { plan: rel.plan, names: vec![], est: rel.est, ndv: vec![] }, keys, residual))
     }
 }
 
@@ -1548,16 +1628,19 @@ fn shared(plan: Plan) -> Plan {
     Plan::Shared { key: format!("\u{0}{n}").into(), plan }
 }
 
-fn derived_rel(plan: Plan, names: &[String], qual: &str) -> Rel {
+fn derived_rel(plan: Plan, names: &[String], qual: &str, est: f64, ndv: &[f64]) -> Rel {
+    let est = est.max(1.0);
+    let ndv = ndv.iter().map(|n| n.min(est)).chain(std::iter::repeat(0.0));
     let shape = plan.shape();
     let scope = Scope {
         cols: names
             .iter()
             .zip(shape)
-            .map(|(n, (ty, db))| ScopeCol { qual: Some(qual.to_string()), name: n.clone(), ty, db, from_pos: 0, ndv: 0.0 })
+            .zip(ndv)
+            .map(|((n, (ty, db)), ndv)| ScopeCol { qual: Some(qual.to_string()), name: n.clone(), ty, db, from_pos: 0, ndv })
             .collect(),
     };
-    Rel { plan, scope, est: 10_000.0, base: 10_000.0 }
+    Rel { plan, scope, est, base: est }
 }
 
 /// The columns of both, the right ones after the left in FROM order.
@@ -1581,16 +1664,39 @@ fn coerce_keys(a: BE, b: BE) -> Result<(BE, BE), String> {
     }
 }
 
-fn flatten_inner<'t>(t: &'t TableRef, items: &mut Vec<&'t TableRef>, conj: &mut Vec<Expr>) {
+/// The relations an inner join is made of, and the ON conditions of those
+/// joins; where `outer_last`, also the sides that outer joins add columns
+/// from, with their conditions, in the order they are joined.
+fn flatten_from<'t>(
+    t: &'t TableRef,
+    outer_last: bool,
+    items: &mut Vec<&'t TableRef>,
+    outer: &mut Vec<(&'t TableRef, Option<&'t Expr>)>,
+    places: &mut Vec<*const TableRef>,
+    conj: &mut Vec<Expr>,
+) {
     match t {
         TableRef::Join { left, right, kind: JoinKind_::Inner | JoinKind_::Cross, on } => {
-            flatten_inner(left, items, conj);
-            flatten_inner(right, items, conj);
+            flatten_from(left, outer_last, items, outer, places, conj);
+            flatten_from(right, outer_last, items, outer, places, conj);
             if let Some(on) = on {
                 conjuncts(on, conj);
             }
         }
-        t => items.push(t),
+        TableRef::Join { left, right, kind: JoinKind_::Left, on } if outer_last => {
+            flatten_from(left, outer_last, items, outer, places, conj);
+            places.push(&**right);
+            outer.push((right, on.as_ref()));
+        }
+        TableRef::Join { left, right, kind: JoinKind_::Right, on } if outer_last => {
+            places.push(&**left);
+            flatten_from(right, outer_last, items, outer, places, conj);
+            outer.push((left, on.as_ref()));
+        }
+        t => {
+            places.push(t);
+            items.push(t)
+        }
     }
 }
 
