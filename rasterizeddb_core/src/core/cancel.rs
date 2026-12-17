@@ -110,6 +110,9 @@ pub struct StatementCancel {
     /// at coarse points (per scan batch, per thousand groups), never per
     /// allocation, so it costs an atomic add per batch.
     charged: AtomicU64,
+    /// Memory given to the statement to read its large text
+    /// (`core::large_memory`): what it may hold outside [`Self::charged`].
+    reserved: u64,
     /// Past this many charged bytes the statement ends with 53200; 0 is no
     /// budget (`statement_memory`, `--statement-memory`).
     budget: u64,
@@ -179,6 +182,7 @@ impl StatementCancel {
             notices: None,
             started: Instant::now(),
             charged: AtomicU64::new(0),
+            reserved: 0,
             budget: DEFAULT_BUDGET.load(Ordering::Relaxed),
             overrun_logged: std::sync::atomic::AtomicBool::new(false),
             held: parking_lot::Mutex::new(Vec::new()),
@@ -215,6 +219,18 @@ impl StatementCancel {
     /// This statement's budget in bytes; 0 is none.
     pub fn memory_budget(&self) -> u64 {
         self.budget
+    }
+
+    /// The statement was given `bytes` of memory to read its text with.
+    pub fn with_reserved(mut self, bytes: u64) -> Self {
+        self.reserved = bytes;
+        self
+    }
+
+    /// What the statement is taken to hold: what it charged, and what it was
+    /// given for its text.
+    pub fn holding(&self) -> u64 {
+        self.charged().saturating_add(self.reserved)
     }
 
     /// Bytes this statement has charged so far.
@@ -427,6 +443,16 @@ pub fn charge(bytes: u64) -> Result<(), EvalError> {
 /// Why the current statement should stop, if there is a signal and it tripped.
 pub fn tripped() -> Option<CancelReason> {
     STATEMENT_CANCEL.try_with(|c| c.tripped()).ok().flatten()
+}
+
+/// The error of a statement the memory guard ended, if this one was. Asked
+/// between the steps of reading a large text, and before a write: a step that
+/// failed for it may have been taken for a text that is no expression.
+pub fn out_of_memory() -> Option<&'static str> {
+    STATEMENT_CANCEL
+        .try_with(|c| c.flagged.load(Ordering::Acquire) == 5)
+        .unwrap_or(false)
+        .then_some(crate::core::memory_guard::CANCELLED)
 }
 
 /// Waits `span` without holding a runtime worker (`pg_sleep`), and stops

@@ -7608,7 +7608,8 @@ impl<S: StorageIO> Table<S> {
                 .await
             {
                 error!("Failed to delete row pointer {:?}: {}", pointer, e);
-                continue;
+                d.io_pointers.abort_txn(txn).await;
+                return Err(e.into());
             }
             #[cfg(feature = "sharding_raft")]
             if capturing
@@ -8207,12 +8208,20 @@ impl<S: StorageIO> Table<S> {
             }
 
             // Load full row so we can merge updates.
-            if pointer
-                .fetch_row_reuse_async(&*d.io_rows, &full_fetch, &mut row)
-                .await
-                .is_err()
-            {
-                continue;
+            // A row the scan matched and this cannot read fails the statement:
+            // passed over, the client was told of one row fewer.
+            let read = async {
+                if pointer.is_large() {
+                    let assigned = |id: u32| updates.iter().any(|u| u.write_order as u32 == id);
+                    Box::pin(pointer.room_to_rewrite(&*d.io_rows, &full_fetch, crate::core::cancel::current().as_ref(), assigned))
+                        .await?;
+                }
+                pointer.fetch_row_reuse_async(&*d.io_rows, &full_fetch, &mut row).await.map_err(std::io::Error::from)
+            };
+            if let Err(e) = read.await {
+                error!("UPDATE could not read row {}: {}", row_id, e);
+                d.io_pointers.abort_txn(txn).await;
+                return Err(e.into());
             }
 
             if let Some(marker) = &marker {
@@ -8654,8 +8663,18 @@ impl<S: StorageIO> Table<S> {
                     written_by,
                 )
                 .await;
+            // A version that cannot be stored (a value over the limit) fails
+            // the statement: passed over, the client was told `UPDATE 0` and
+            // the old value stayed.
+            let relocated = match update_result {
+                Ok((_, relocated)) => relocated,
+                Err(e) => {
+                    d.io_pointers.abort_txn(txn).await;
+                    return Err(e.into());
+                }
+            };
 
-            if let Ok((_, relocated)) = &update_result {
+            {
                 if d.maintains_indexes() {
                     let old_slot = record_pos / ROW_POINTER_RECORD_LEN as u64;
                     match relocated {
@@ -8675,7 +8694,7 @@ impl<S: StorageIO> Table<S> {
                                 pending_filters.push(PendingFilterOp::Delete(old_slot));
                             }
                             pending_filters.push(PendingFilterOp::Insert(
-                                *new_pos / ROW_POINTER_RECORD_LEN as u64,
+                                new_pos / ROW_POINTER_RECORD_LEN as u64,
                                 row_write,
                                 None,
                             ));
@@ -8687,14 +8706,12 @@ impl<S: StorageIO> Table<S> {
                 }
             }
 
-            if update_result.is_ok() {
-                updated_count = updated_count.saturating_add(1);
-                if checks_own_keys {
-                    own_keys.updated.insert(row_id);
-                }
-                if let Some(collect) = collect.as_deref_mut() {
-                    collect.push(returned_image.clone().unwrap_or_else(|| row.clone()));
-                }
+            updated_count = updated_count.saturating_add(1);
+            if checks_own_keys {
+                own_keys.updated.insert(row_id);
+            }
+            if let Some(collect) = collect.as_deref_mut() {
+                collect.push(returned_image.clone().unwrap_or_else(|| row.clone()));
             }
 
             // An open transaction blocks checkpointing, so a statement running

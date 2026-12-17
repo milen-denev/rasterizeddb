@@ -32,13 +32,18 @@ const LOOK: Duration = Duration::from_millis(100);
 
 /// What a message's bytes cost while it is read and its values are stored as
 /// they are: the message as it arrived, the session's copy, and the row on
-/// its way to the log and the table.
-pub const PER_BYTE: u64 = 4;
+/// its way to the log and the table. Measured: 4 for a new row, 6 for an
+/// upsert of a large value over another.
+pub const PER_BYTE: u64 = 6;
+/// What a byte of a stored large value costs while its row is read for a
+/// client, or written again with another column changed. Measured: 3.
+pub const PER_STORED_BYTE: u64 = 3;
 /// What a byte of statement text costs more when the statement is read as
 /// text: parsed, rewritten and copied on its way to the executor. Measured,
-/// with [`PER_BYTE`]: 12 to 17 for inserts of one large value and of many
-/// small rows, 8 to 11 for a comparison.
-pub const PER_TEXT_BYTE: u64 = 12;
+/// with [`PER_BYTE`]: 8 to 17 for a value stored as written or decoded, 16 to
+/// 21 for one other functions read (`upper(replace($1, …))`) or a column is
+/// compared with.
+pub const PER_TEXT_BYTE: u64 = 16;
 
 #[derive(Default)]
 struct Ledger {
@@ -53,11 +58,13 @@ impl Ledger {
     ///
     /// Reserved memory is counted whether it is taken yet or not, and `held`
     /// includes what of it is. The server's own part is therefore what it was
-    /// at rest, or `held` less everything reserved when that is more.
+    /// at rest, or `held` less everything reserved when that is more; and
+    /// never more than `held`, when what was held at rest was let go of since.
     fn take(&mut self, need: u64, held: u64, limit: u64) -> bool {
         if self.reserved == 0 {
             self.at_rest = held;
         }
+        self.at_rest = self.at_rest.min(held);
         let own = self.at_rest.max(held.saturating_sub(self.reserved));
         let fits = own.saturating_add(self.reserved).saturating_add(need) <= limit;
         if fits {
@@ -82,6 +89,12 @@ fn freed() -> &'static tokio::sync::Notify {
 #[derive(Debug)]
 pub struct Room {
     bytes: u64,
+}
+
+impl Room {
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
 }
 
 impl Drop for Room {
@@ -116,15 +129,15 @@ fn limit() -> Option<u64> {
 pub async fn room(bytes: u64) -> Result<Room, &'static str> {
     // One at a time, in order of arrival (the mutex is fair).
     static QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    wait(bytes.saturating_mul(PER_BYTE), Some(&QUEUE), None).await
+    wait(bytes.saturating_mul(PER_BYTE), 0, Some(&QUEUE), None).await
 }
 
 /// More memory, for a statement that has `text` bytes of text to be read as
 /// text. In a queue of its own: it may be long to come, and a message that
-/// needs little passes it.
+/// needs little passes it. The text has its [`room`] already.
 pub async fn room_for_text(text: u64) -> Result<Room, &'static str> {
     static QUEUE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
-    wait(text.saturating_mul(PER_TEXT_BYTE), Some(&QUEUE), None).await
+    wait(text.saturating_mul(PER_TEXT_BYTE), text.saturating_mul(PER_BYTE), Some(&QUEUE), None).await
 }
 
 /// Room for `statement` to read a row of `bytes` bytes, held until
@@ -135,11 +148,22 @@ pub async fn room_for_text(text: u64) -> Result<Room, &'static str> {
 /// In no queue: the statement may hold room already, which one ahead of it
 /// could be waiting for.
 pub async fn room_to_read(statement: &std::sync::Arc<StatementCancel>, bytes: u64) -> std::io::Result<()> {
-    let more = statement.more_room_for(bytes.saturating_mul(PER_BYTE));
+    room_for(statement, bytes.saturating_mul(PER_STORED_BYTE)).await
+}
+
+/// Room for `statement` to write a row again that keeps `bytes` bytes of
+/// large values: an `UPDATE` of another column reads them, merges them into
+/// the new version and encodes it.
+pub async fn room_to_rewrite(statement: &std::sync::Arc<StatementCancel>, bytes: u64) -> std::io::Result<()> {
+    room_for(statement, bytes.saturating_mul(PER_STORED_BYTE)).await
+}
+
+async fn room_for(statement: &std::sync::Arc<StatementCancel>, need: u64) -> std::io::Result<()> {
+    let more = statement.more_room_for(need);
     if more == 0 {
         return Ok(());
     }
-    match wait(more, None, Some(statement)).await {
+    match wait(more, 0, None, Some(statement)).await {
         Ok(room) => {
             statement.hold(std::sync::Arc::new(room));
             Ok(())
@@ -151,13 +175,15 @@ pub async fn room_to_read(statement: &std::sync::Arc<StatementCancel>, bytes: u6
     }
 }
 
+/// `mine`: what the statement holds already, which no wait gives back.
 async fn wait(
     need: u64,
+    mine: u64,
     queue: Option<&tokio::sync::Mutex<()>>,
     statement: Option<&std::sync::Arc<StatementCancel>>,
 ) -> Result<Room, &'static str> {
     let Some(limit) = limit() else { return Ok(Room { bytes: 0 }) };
-    if need > limit {
+    if need.saturating_add(mine) > limit {
         return Err(NO_ROOM);
     }
     let began = Instant::now();
@@ -182,7 +208,7 @@ async fn wait(
             if l.take(need, held, limit) {
                 return Ok(Room { bytes: need });
             }
-            l.reserved == 0
+            l.reserved <= mine
         };
         // Freed memory the allocator keeps, and the cache, are room too.
         if looked.is_multiple_of(5) {
@@ -232,6 +258,11 @@ mod tests {
         // What the server holds besides grew meanwhile.
         l.reserved -= 300 * MB;
         assert!(!l.take(300 * MB, 1400 * MB, 1500 * MB));
+        // What it held at rest was a cache, dropped since.
+        l.reserved = 0;
+        assert!(l.take(300 * MB, 900 * MB, 1500 * MB));
+        assert!(!l.take(600 * MB, 900 * MB, 1500 * MB));
+        assert!(l.take(600 * MB, 400 * MB, 1500 * MB));
         // Nothing reserved: what is held now is what it holds at rest.
         l.reserved = 0;
         assert!(l.take(300 * MB, 100 * MB, 500 * MB));
@@ -242,6 +273,8 @@ mod tests {
         let began = Instant::now();
         assert!(room(u64::MAX / 2).await.is_err());
         assert!(began.elapsed() < Duration::from_secs(1));
+        // Nor one whose own room leaves too little for the rest.
+        assert!(wait(limit().unwrap_or(u64::MAX / 2), 1 << 20, None, None).await.is_err() || limit().is_none());
         let small = room(LARGE as u64).await.expect("room for a megabyte");
         drop(small);
     }

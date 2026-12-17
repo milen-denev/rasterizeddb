@@ -3149,9 +3149,13 @@ where
                 // A simple query is a unit of its own, not part of a batch.
                 state.error_in_batch = false;
                 state.message_us = crate::core::statement_clock::wall_us();
+                state.text_room = 0;
                 let _for_text = if payload.len() >= crate::core::large_memory::LARGE {
                     match Box::pin(crate::core::large_memory::room_for_text(payload.len() as u64)).await {
-                        Ok(room) => Some(room),
+                        Ok(room) => {
+                            state.text_room = room.bytes();
+                            Some(room)
+                        }
                         Err(e) => {
                             fail_statement(state, stream, "53200", e).await?;
                             state.error_in_batch = false;
@@ -3384,6 +3388,9 @@ struct SessionState {
     /// The memory the large message being handled was given
     /// (`core::large_memory`), and more its statement asked for.
     room: Option<StdArc<crate::core::large_memory::Room>>,
+    /// How much of it the message's statement was given to read its text
+    /// with; 0 for a small one.
+    text_room: u64,
     /// The explicit transaction this session is inside, if any.
     ///
     /// `None` means autocommit: each statement gets a transaction of its own.
@@ -3960,6 +3967,7 @@ impl SessionState {
             text_shapes: HashMap::new(),
             portals: HashMap::new(),
             room: None,
+            text_room: 0,
             transaction: None,
             default_isolation: IsolationLevel::default(),
             default_read_only: false,
@@ -5791,6 +5799,17 @@ where
     // back into the SQL text as properly quoted literals.
     // A large value a plain write only stores stays out of the text
     // (`large_values`), until this returns.
+    // And one it decodes first (`decode($2, 'hex')`) is decoded here.
+    let decoded = match large_values::any(&params) {
+        true => large_values::read_decoded(query, &params),
+        false => None,
+    };
+    let was_decoded = decoded.is_some();
+    let (decoded_text, params) = match decoded {
+        Some((text, read)) => (Some(text), read),
+        None => (None, params),
+    };
+    let query = decoded_text.as_deref().unwrap_or(query);
     let large = match large_values::any(&params) {
         true => Box::pin(large_values::set_aside(database, state, query, &params)).await,
         false => None,
@@ -5799,13 +5818,17 @@ where
     let holds_large = bound >= crate::core::large_memory::LARGE;
     // One that has to be read as text costs many times its size: it waits
     // until there is room for that too.
+    state.text_room = 0;
     let _for_text = if (holds_large && large.is_none()) || query.len() >= crate::core::large_memory::LARGE {
         let values: u64 = match large {
             Some(_) => 0,
             None => params.iter().map(|p| p.value.as_ref().map_or(0, Vec::len) as u64 * if p.format == 1 { 2 } else { 1 }).sum(),
         };
         match Box::pin(crate::core::large_memory::room_for_text(values + query.len() as u64)).await {
-            Ok(room) => Some(room),
+            Ok(room) => {
+                state.text_room = room.bytes();
+                Some(room)
+            }
             Err(e) => return fail_statement(state, stream, "53200", e).await,
         }
     } else {
@@ -5839,7 +5862,8 @@ where
         // encoders store as sent (`value_codec::written_constant_text`).
         let untyped = crate::pg_params::untyped_number_texts(&params);
         let run = crate::core::value_codec::with_untyped_params(untyped, async {
-            if !is_copy {
+            // One with decoded values is no longer the text it was prepared as.
+            if !is_copy && !was_decoded {
                 // Each value as `inline_params` wrote it into `query`.
                 let literals = params.iter().map(|p| crate::pg_params::param_literal(p).ok()).collect();
                 execute_watched(database, state, stream, Watched::Named(&stmt_name), &query, literals, &result_formats, true).await
@@ -9032,7 +9056,8 @@ where
     let holds_reply = state.transaction.is_none();
     let cancel = {
         let mut base = crate::core::cancel::StatementCancel::new(deadline)
-            .with_lock_timeout(state.lock_timeout_ms.unwrap_or(0));
+            .with_lock_timeout(state.lock_timeout_ms.unwrap_or(0))
+            .with_reserved(state.text_room);
         if let Some(bytes) = state.statement_memory {
             base = base.with_memory_budget(bytes);
         }
@@ -14591,7 +14616,11 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if has("negative substring length not allowed") {
         return "22011";
     }
-    if has("null character not permitted") || has("requested character too large") || has("requested length too large") {
+    if has("null character not permitted")
+        || has("requested character too large")
+        || has("requested length too large")
+        || has("-byte limit of a stored value")
+    {
         return "54000";
     }
     if has("cannot take square root of a negative number")

@@ -15,8 +15,9 @@ use crate::core::db_type::DbType;
 use crate::core::set_aside::{SetAside, enabled};
 use crate::pg_params::{BoundParam, OID_BPCHAR, OID_BYTEA, OID_TEXT, OID_VARCHAR, inline_params};
 
-/// Below this a value's text costs little.
-const LARGE: usize = 256 * 1024;
+/// Below this a value's text costs no more than setting the value aside: about
+/// 0.1 ms per kilobyte, so a mail of 60 KB took 6 ms as text.
+const LARGE: usize = 512;
 
 fn is_large(p: &BoundParam) -> bool {
     p.oid == OID_BYTEA && p.format == 1 && p.value.as_ref().is_some_and(|v| v.len() >= LARGE)
@@ -62,6 +63,98 @@ pub(super) fn read_text(database: &rclite::Arc<Database>, sql: &str, params: &mu
             Err(text) => p.value = Some(text),
         }
     }
+}
+
+/// The large values the statement names only to decode them (`decode($2,
+/// 'hex')`, `'base64'`), decoded, each named in the statement as the `bytea`
+/// it then is. `None` when there is none, and for a value that does not
+/// decode: the statement refuses it.
+pub(super) fn read_decoded(sql: &str, params: &[BoundParam]) -> Option<(String, Arc<[BoundParam]>)> {
+    let (text, named) = decodes(sql)?;
+    let mut read: Option<Vec<BoundParam>> = None;
+    for (at, hex) in named {
+        // One not large is decoded by the statement: all are, or none.
+        let p = params.get(at.checked_sub(1)?)?;
+        let textual = matches!(p.oid, 0 | OID_TEXT | OID_VARCHAR | OID_BPCHAR) && (p.format == 0 || p.oid != 0);
+        let value = p.value.as_ref().filter(|v| textual && v.len() >= LARGE)?;
+        let bytes = match hex {
+            true => crate::core::rql::pg_functions::decode_hex(value),
+            false => crate::core::rql::pg_functions::decode_base64(value),
+        }
+        .ok()?;
+        let read = read.get_or_insert_with(|| {
+            // Without the values that go.
+            let stays = |p: &BoundParam| p.value.as_ref().is_none_or(|v| v.len() < LARGE);
+            params.iter().map(|p| if stays(p) { p.clone() } else { BoundParam { value: None, ..*p } }).collect()
+        });
+        read[at - 1] = BoundParam { value: Some(bytes), format: 1, oid: OID_BYTEA };
+    }
+    let mut read = read?;
+    for (now, p) in read.iter_mut().zip(params) {
+        if now.value.is_none() && p.value.is_some() {
+            *now = p.clone();
+        }
+    }
+    Some((text, Arc::from(read)))
+}
+
+/// `sql` with each `decode($n, 'hex')` and `decode($n, 'base64')` as
+/// `$n::bytea`, and the parameters so decoded, with whether each is hex.
+/// `None` when there are none, when one of them is named anywhere else, and
+/// for text with other quotes or comments.
+fn decodes(sql: &str) -> Option<(String, Vec<(usize, bool)>)> {
+    let b = sql.as_bytes();
+    let blank = |mut i: usize| {
+        while b.get(i).is_some_and(u8::is_ascii_whitespace) {
+            i += 1;
+        }
+        i
+    };
+    let (mut out, mut named, mut from) = (String::new(), Vec::new(), 0);
+    let mut i = 0;
+    while i + 6 <= b.len() {
+        let starts = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || matches!(b[i - 1], b'_' | b'$' | b'.' | b'"') || b[i - 1] >= 0x80);
+        let call = (starts && b[i..i + 6].eq_ignore_ascii_case(b"decode"))
+            .then(|| {
+                let open = blank(i + 6);
+                let param = blank(open + 1);
+                (b.get(open) == Some(&b'(') && b.get(param) == Some(&b'$')).then_some(())?;
+                let digits = b[param + 1..].iter().take_while(|c| c.is_ascii_digit()).count();
+                let n: usize = sql.get(param + 1..param + 1 + digits)?.parse().ok()?;
+                let mut at = blank(param + 1 + digits);
+                // `$2::text`, which is what it takes.
+                if let Some(cast) = b.get(at..at + 2).filter(|c| *c == b"::").map(|_| blank(at + 2))
+                    && b.get(cast..cast + 4).is_some_and(|t| t.eq_ignore_ascii_case(b"text"))
+                {
+                    at = blank(cast + 4);
+                }
+                (b.get(at) == Some(&b',')).then_some(())?;
+                let quoted = blank(at + 1);
+                let (hex, end) = [(true, "'hex'"), (false, "'base64'")]
+                    .into_iter()
+                    .find(|(_, w)| b.get(quoted..quoted + w.len()).is_some_and(|t| t.eq_ignore_ascii_case(w.as_bytes())))
+                    .map(|(hex, w)| (hex, blank(quoted + w.len())))?;
+                (b.get(end) == Some(&b')')).then_some((n, hex, end + 1))
+            })
+            .flatten();
+        let Some((n, hex, end)) = call else {
+            i += 1;
+            continue;
+        };
+        out.push_str(&sql[from..i]);
+        out.push_str(&format!("${n}::bytea"));
+        named.push((n, hex));
+        (i, from) = (end, end);
+    }
+    if named.is_empty() {
+        return None;
+    }
+    out.push_str(&sql[from..]);
+    // Read the same way everywhere, and named nowhere else. (A name in what
+    // is left that stands in quotes or a comment makes this `None`.)
+    let all = bytea_casts(&out)?;
+    let once = |n: usize| named.iter().filter(|(p, _)| *p == n).count() == 1 && all.iter().filter(|c| c.param == n).count() == 1;
+    named.iter().all(|(n, _)| once(*n)).then_some((out, named))
 }
 
 /// `text` read as `byteain` reads it, in its own memory when it is
@@ -354,7 +447,49 @@ impl Reader<'_> {
 
 #[cfg(test)]
 mod tests {
-    use super::{always_cast, bytea_casts, bytea_of_text, stored_params, without_casts};
+    use super::{always_cast, bytea_casts, bytea_of_text, decodes, read_decoded, stored_params, without_casts};
+    use crate::pg_params::{BoundParam, OID_BYTEA};
+
+    #[test]
+    fn a_value_only_decoded_is_read_once() {
+        let read = |sql: &str| decodes(sql).map(|(t, n)| (t, n.iter().map(|(n, hex)| format!("{n}{hex}")).collect::<Vec<_>>().join(" ")));
+        assert_eq!(
+            read("INSERT INTO t (k, v) VALUES ($1, Decode ( $2 :: TEXT , 'HEX' )) ON CONFLICT DO NOTHING"),
+            Some(("INSERT INTO t (k, v) VALUES ($1, $2::bytea) ON CONFLICT DO NOTHING".to_string(), "2true".to_string()))
+        );
+        assert_eq!(
+            read("SELECT length(decode($1,'base64')), md5(decode($2,'hex'))"),
+            Some(("SELECT length($1::bytea), md5($2::bytea)".to_string(), "1false 2true".to_string()))
+        );
+        for other in [
+            "SELECT decode($1, 'escape')",
+            "SELECT decode($1, $2)",
+            "SELECT decode($1 || 'a', 'hex')",
+            "SELECT decode($1, 'hex'), $1",
+            "SELECT decode($1, 'hex'), decode($1, 'base64')",
+            "SELECT my.decode($1, 'hex')",
+            "SELECT mydecode($1, 'hex')",
+            "SELECT 'x', decode($1, 'hex')",
+            "SELECT ' decode($1, ''hex'') '",
+            "SELECT \"decode($1, 'hex')\"",
+            "SELECT decode($1, 'hex') -- as bytes",
+            "SELECT 1",
+        ] {
+            assert_eq!(read(other), None, "{other}");
+        }
+
+        let text = |v: String, oid| BoundParam { value: Some(v.into_bytes()), format: 0, oid };
+        let sql = "INSERT INTO t (k, v) VALUES ($1, decode($2, 'hex'))";
+        let (_, now) = read_decoded(sql, &[text("k".into(), 25), text("0aFf".repeat(200_000), 0)]).expect("decoded");
+        assert_eq!((now[0].value.as_deref(), now[0].oid), (Some(&b"k"[..]), 25));
+        assert_eq!((now[1].oid, now[1].format), (OID_BYTEA, 1));
+        assert!(now[1].value.as_deref() == Some(&[0x0a, 0xff].repeat(200_000)[..]));
+        // Not hexadecimal, an odd digit, small, or bound as `bytea`: the
+        // statement's to read.
+        for p in [text("0g".repeat(200_000), 25), text("0".repeat(400_001), 25), text("00".into(), 25), text("00".repeat(200_000), OID_BYTEA)] {
+            assert!(read_decoded(sql, &[text("k".into(), 25), p]).is_none());
+        }
+    }
 
     #[test]
     fn a_cast_is_found_where_it_is_one() {

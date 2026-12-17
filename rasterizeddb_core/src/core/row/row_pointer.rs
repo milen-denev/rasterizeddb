@@ -2787,14 +2787,7 @@ impl RowPointer {
         kept: bool,
     ) -> std::io::Result<()> {
         let Some(statement) = statement else { return Ok(()) };
-        let mut bytes = 0usize;
-        for column in row_fetch.columns_fetching_data.iter().filter(|c| c.column_type == DbType::STRING) {
-            let mut header = [0u8; STRING_HEADER_BYTES];
-            io.read_vectored(&mut [(self.position + column.column_offset as u64, &mut header[..])]).await?;
-            bytes += match string_cell(self.position, self.length as u64, &header)? {
-                StringCell::Bytes { len, .. } | StringCell::InTail { len, .. } => len,
-            };
-        }
+        let bytes = self.string_bytes(io, row_fetch, |_| true).await?;
         if bytes >= crate::core::large_memory::LARGE {
             crate::core::large_memory::room_to_read(statement, bytes as u64).await?;
             if kept {
@@ -2802,6 +2795,45 @@ impl RowPointer {
             }
         }
         Ok(())
+    }
+
+    /// Waits until `statement` has the memory to write this large row anew
+    /// with other values in the columns `assigned` (by schema id): the rest
+    /// is read, merged and encoded again (`large_memory::room_to_rewrite`).
+    pub async fn room_to_rewrite<S: StorageIO>(
+        &self,
+        io: &S,
+        full_fetch: &RowFetch,
+        statement: Option<&std::sync::Arc<crate::core::cancel::StatementCancel>>,
+        assigned: impl Fn(u32) -> bool,
+    ) -> std::io::Result<()> {
+        let Some(statement) = statement else { return Ok(()) };
+        let bytes = self.string_bytes(io, full_fetch, |schema_id| !assigned(schema_id)).await?;
+        if bytes >= crate::core::large_memory::LARGE {
+            crate::core::large_memory::room_to_rewrite(statement, bytes as u64).await?;
+        }
+        Ok(())
+    }
+
+    /// The stored length of the strings of `row_fetch` whose schema id `which`
+    /// picks.
+    async fn string_bytes<S: StorageIO>(
+        &self,
+        io: &S,
+        row_fetch: &RowFetch,
+        which: impl Fn(u32) -> bool,
+    ) -> std::io::Result<usize> {
+        let mut bytes = 0usize;
+        for column in
+            row_fetch.columns_fetching_data.iter().filter(|c| c.column_type == DbType::STRING && which(c.schema_id as u32))
+        {
+            let mut header = [0u8; STRING_HEADER_BYTES];
+            io.read_vectored(&mut [(self.position + column.column_offset as u64, &mut header[..])]).await?;
+            bytes += match string_cell(self.position, self.length as u64, &header)? {
+                StringCell::Bytes { len, .. } | StringCell::InTail { len, .. } => len,
+            };
+        }
+        Ok(bytes)
     }
 
     pub async fn fetch_row_reuse_async<S: StorageIO>(

@@ -16,9 +16,9 @@ fn key(n: u32) -> Vec<u8> {
     n.to_be_bytes().to_vec()
 }
 
-/// The largest stored value is 128 MiB (it was 64): a mail server keeps a
-/// whole message, 75 MB and more, in one column. One over it is refused and
-/// stores nothing.
+/// The largest stored value is 256 MiB (it was 64): a mail server keeps a
+/// whole message, 150 MB and more, in one column. One over it is refused and
+/// changes nothing, whether its row is new or there already.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_value_of_a_hundred_megabytes_is_stored_and_read_back() {
     let dir = std::env::temp_dir().join(format!("rdb_large_values_{}", std::process::id()));
@@ -40,19 +40,24 @@ async fn a_value_of_a_hundred_megabytes_is_stored_and_read_back() {
         let server = TestServer::start_file_backed(&root).await.expect("server");
         let c = connect(&server.url()).await;
         c.batch_execute("CREATE TABLE t (k BYTEA PRIMARY KEY, v BYTEA NOT NULL)").await.expect("table");
-        for mb in [8, 65, 100] {
+        for mb in [8, 65, 150] {
             assert_eq!(c.execute(UPSERT, &[&key(mb as u32), &of(mb)]).await.expect("insert"), 1);
         }
-        let e = c.execute(UPSERT, &[&key(129), &of(129)]).await.expect_err("over the limit");
-        assert!(e.to_string().contains("limit of a stored value") || format!("{e:?}").contains("limit of a stored value"), "{e:?}");
-        assert!(c.query_opt(GET, &[&key(129)]).await.expect("read").is_none());
-        for mb in [8, 65, 100] {
+        let vast = of(257);
+        for (sql, row) in [(UPSERT, 257), (UPSERT, 8), ("UPDATE t SET v = $2 WHERE k = $1", 8)] {
+            let e = c.execute(sql, &[&key(row), &vast]).await.expect_err("over the limit");
+            assert!(format!("{e:?}").contains("limit of a stored value"), "{e:?}");
+            assert_eq!(e.code().map(|c| c.code()), Some("54000"), "{e:?}");
+        }
+        drop(vast);
+        assert!(c.query_opt(GET, &[&key(257)]).await.expect("read").is_none());
+        for mb in [8, 65, 150] {
             assert!(c.query_one(GET, &[&key(mb as u32)]).await.expect("read").get::<_, Vec<u8>>(0) == of(mb), "{mb} MiB");
         }
     }
     let server = TestServer::start_file_backed(&root).await.expect("restart");
     let c = connect(&server.url()).await;
-    for mb in [8, 65, 100] {
+    for mb in [8, 65, 150] {
         assert!(c.query_one(GET, &[&key(mb as u32)]).await.expect("read").get::<_, Vec<u8>>(0) == of(mb), "{mb} MiB after a restart");
     }
     drop(server);

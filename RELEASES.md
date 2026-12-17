@@ -5,6 +5,8 @@
 ### A wrong answer, now an error
 
 - **A row that could not be read was left out of the answer.** A query that matched a row and then failed to read its other columns (a disk error, a damaged row) wrote a line to the server's log and answered one row short, with no error; an `UPDATE` or `DELETE` passed such a row by. The statement fails now.
+- **An `UPDATE` passed by a row it matched and then could not read**, and counted one row fewer. It fails now.
+- **An `UPDATE` to a value over the size limit answered `UPDATE 0`**, and an upsert of one over an existing row `INSERT 0 0`, and the old value stayed. Both fail with `54000`, as an `INSERT` of one does.
 
 ### Privileges
 
@@ -21,7 +23,10 @@
 - **`--memory-limit` no longer counts the pages of mapped files**, which the system takes back by itself. Reads of large rows were ended for them while the server held half of its limit.
 - **Reading a value of 8 MiB or more through the gateway works.** The gateway refused the shard's answer and closed the connection it shares among sessions: the reader got `08007`, and so did whoever else had a statement running on that connection.
 - **Reading a large value costs its size, not the square of it.** A buffer was cleared to its end before every 256 KB that arrived in it.
-- **One value may be 128 MiB**, was 64. A server of 1.2.8 or older cannot read a row with a value over 64 MiB, so store none before you are sure that you will not go back. Between replicated nodes one transaction still holds 32 MiB of statement text, about 16 MiB of `bytea`.
+- **Binary `bytea` values from 512 bytes up are stored without being turned into text.** That began at 256 KB. A bound value of 200 KB takes 0.9 ms to write instead of 12.7, one of 20 KB 0.2 ms instead of 1.2.
+- **The server gives back the memory of a large value once it is written.** After two writes of 100 MB it held 500 MB that nothing used, for up to half a minute, and the next large statement could end it.
+- **A large value in `decode($1, 'hex')` or `'base64'` costs what a binary one does.** 36 MB took 1.6 GB, more than was set aside for it, and ended a server of 2 GB; a plain write of it takes 240 MB now. What other statements with a large text need is set higher as well, and when the server passes its memory limit all the same, the statement with the large text is ended, not the small ones beside it.
+- **One value may be 256 MiB**, was 64. A server of 1.2.8 or older cannot read a row with a value over 64 MiB, so store none before you are sure that you will not go back. Between replicated nodes one transaction still holds 32 MiB of statement text, about 16 MiB of `bytea`.
 
 ### Full-text search
 

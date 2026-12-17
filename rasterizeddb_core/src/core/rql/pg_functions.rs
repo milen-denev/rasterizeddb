@@ -2590,23 +2590,8 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         Decode => {
             let text = s(0);
             let bytes = match s(1).to_ascii_lowercase().as_str() {
-                "hex" => {
-                    let clean: Vec<u8> = text.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-                    if clean.len() % 2 != 0 {
-                        return Err("invalid hexadecimal data: odd number of digits".to_string());
-                    }
-                    clean
-                        .chunks(2)
-                        .map(|p| u8::from_str_radix(std::str::from_utf8(p).unwrap_or("zz"), 16))
-                        .collect::<Result<Vec<u8>, _>>()
-                        .map_err(|_| "invalid hexadecimal digit".to_string())?
-                }
-                "base64" => {
-                    use base64::Engine;
-                    base64::engine::general_purpose::STANDARD
-                        .decode(text.split_ascii_whitespace().collect::<String>())
-                        .map_err(|e| format!("invalid base64 data: {e}"))?
-                }
+                "hex" => decode_hex(text.as_bytes())?,
+                "base64" => decode_base64(text.as_bytes())?,
                 // Not `byteain`: `\x` opens no hexadecimal form here.
                 "escape" if text.starts_with("\\x") => return Err("invalid input syntax for type bytea".to_string()),
                 "escape" => crate::core::value_codec::byteain(&text)?,
@@ -4085,6 +4070,33 @@ fn parse_with_template(text: &str, fmt: &str) -> Result<Parsed, String> {
     p.micros_of_day = ((hour * 60 + minute) * 60 + second) * 1_000_000 + frac;
     days_of(p.year, p.month, p.day)?;
     Ok(p)
+}
+
+/// `decode(text, 'hex')`.
+pub(crate) fn decode_hex(text: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(text.len() / 2);
+    let mut high = None;
+    for &b in text.iter().filter(|b| !b.is_ascii_whitespace()) {
+        let digit = (b as char).to_digit(16).ok_or("invalid hexadecimal digit")? as u8;
+        match high.take() {
+            None => high = Some(digit << 4),
+            Some(h) => out.push(h | digit),
+        }
+    }
+    match high {
+        Some(_) => Err("invalid hexadecimal data: odd number of digits".to_string()),
+        None => Ok(out),
+    }
+}
+
+/// `decode(text, 'base64')`.
+pub(crate) fn decode_base64(text: &[u8]) -> Result<Vec<u8>, String> {
+    use base64::Engine;
+    let clean: std::borrow::Cow<'_, [u8]> = match text.iter().any(u8::is_ascii_whitespace) {
+        true => text.iter().copied().filter(|b| !b.is_ascii_whitespace()).collect::<Vec<u8>>().into(),
+        false => text.into(),
+    };
+    base64::engine::general_purpose::STANDARD.decode(&clean[..]).map_err(|e| format!("invalid base64 data: {e}"))
 }
 
 #[cfg(test)]

@@ -26682,6 +26682,9 @@ async fn insert_row_resolved(
         ),
     };
     if let Some(insert_row) = insert_row {
+        if let Some(e) = crate::core::cancel::out_of_memory() {
+            return ddl_error(e);
+        }
         // Every `CHECK` the table declares, evaluated against the row
         // as it will be stored. Before the write, so a violation
         // leaves nothing behind to undo.
@@ -28103,6 +28106,9 @@ async fn execute_with_need_inner(
                         .collect()
                 });
             let mut before: Vec<crate::core::row::row::Row> = Vec::new();
+            if let Some(e) = crate::core::cancel::out_of_memory() {
+                return ddl_error(e);
+            }
 
             // Nothing after the write can fail this statement: its outcome
             // may be logged ahead of the write's sync (`mvcc::commit_ahead`).
@@ -29020,6 +29026,9 @@ async fn execute_partitioned_update(
                 .collect()
         });
     let mut before: Vec<crate::core::row::row::Row> = Vec::new();
+    if let Some(e) = crate::core::cancel::out_of_memory() {
+        return ddl_error(e);
+    }
     let outcome = crate::core::rql::row_source::write_partitions_as_of(
         &pt,
         &where_clause,
