@@ -1006,15 +1006,7 @@ impl<'a> Planner<'a> {
                     }
                 }
                 SelectItem::Expr { expr, alias } => {
-                    let name = match (alias, expr) {
-                        (Some(a), _) => a.folded(),
-                        (None, Expr::Column { name, .. }) => name.folded(),
-                        (None, Expr::Function { name, .. }) => name.to_ascii_lowercase(),
-                        (None, Expr::Extract { .. }) => "extract".into(),
-                        (None, Expr::Substring { .. }) => "substring".into(),
-                        (None, Expr::Case { .. }) => "case".into(),
-                        _ => "?column?".into(),
-                    };
+                    let name = alias.as_ref().map_or_else(|| output_name(expr).0, Ident::folded);
                     items.push((expr.clone(), name));
                 }
             }
@@ -1030,12 +1022,22 @@ impl<'a> Planner<'a> {
                 }
                 Expr::Column { qualifier: None, name } => {
                     let n = name.folded();
-                    let alias_hit: Vec<&(Expr, String)> = items.iter().filter(|(_, nm)| *nm == n).collect();
-                    let is_input = input_scope.resolve(None, name).ok().flatten().is_some();
-                    if alias_hit.len() == 1 && (!is_input || matches!(alias_hit[0].0, Expr::Column { .. })) {
-                        alias_hit[0].0.clone()
-                    } else {
-                        o.expr.clone()
+                    // An output column of the name before an input one, as in
+                    // the standard; two of them only when they are the same.
+                    let mut hits = items.iter().filter(|(_, nm)| *nm == n).map(|(e, _)| e);
+                    let same = |a: &Expr, b: &Expr| match (a, b) {
+                        (Expr::Column { qualifier: p, name: x }, Expr::Column { qualifier: q, name: y }) => {
+                            let at = |q: &Option<Ident>, n: &Ident| input_scope.resolve(q.as_ref(), n).ok().flatten();
+                            at(p, x).is_some() && at(p, x) == at(q, y)
+                        }
+                        _ => a == b,
+                    };
+                    match hits.next() {
+                        Some(hit) if hits.any(|e| !same(hit, e)) => {
+                            return Err(format!("42702: ORDER BY \"{n}\" is ambiguous"));
+                        }
+                        Some(hit) => hit.clone(),
+                        None => o.expr.clone(),
                     }
                 }
                 e => {
@@ -1279,44 +1281,49 @@ impl<'a> Planner<'a> {
                     base: rel.base,
                 })
             }
-            Expr::Binary { op, left, right }
-                if matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
-                    && (matches!(**right, Expr::Subquery(_)) || matches!(**left, Expr::Subquery(_))) =>
-            {
-                let sub_expr = if matches!(**right, Expr::Subquery(_)) { &**right } else { &**left };
-                let Expr::Subquery(query) = sub_expr else { unreachable!() };
-                let counts = is_count(query);
-                let (inner, keys, residual) = self.correlated(query, &rel.scope, ctes, true)?;
-                if residual.is_some() {
-                    return Err("scalar subquery with a non-equality correlation".into());
-                }
-                let (lkeys, rkeys): (Vec<BE>, Vec<BE>) = keys.into_iter().unzip();
-                if lkeys.is_empty() {
-                    return Err("scalar subquery the prepare pass did not run".into());
-                }
+            // Scalar subqueries anywhere in a condition without EXISTS or IN:
+            // each joined by what it is correlated with, then the condition
+            // tested over their values.
+            c if scalar_subqueries(c).is_some() => {
                 let n_left = rel.scope.cols.len();
-                let inner_shape = inner.plan.shape();
-                let val = inner_shape.len() - 1;
                 let mut scope = rel.scope.clone();
-                for (i, (ty, db)) in inner_shape.iter().enumerate() {
-                    scope.cols.push(ScopeCol { qual: Some("\u{0}sub".into()), name: format!("\u{0}{i}"), ty: *ty, db: db.clone(), from_pos: u32::MAX, ndv: 0.0 });
+                let mut plan = rel.plan;
+                let mut subst: Vec<(Expr, BE)> = Vec::new();
+                for sub_expr in scalar_subqueries(c).unwrap_or_default() {
+                    let Expr::Subquery(query) = &sub_expr else { unreachable!() };
+                    let counts = is_count(query);
+                    let (inner, keys, residual) = self.correlated(query, &rel.scope, ctes, true)?;
+                    if residual.is_some() {
+                        return Err("scalar subquery with a non-equality correlation".into());
+                    }
+                    let (lkeys, rkeys): (Vec<BE>, Vec<BE>) = keys.into_iter().unzip();
+                    if lkeys.is_empty() {
+                        return Err("scalar subquery the prepare pass did not run".into());
+                    }
+                    let at = scope.cols.len();
+                    let inner_shape = inner.plan.shape();
+                    let val = inner_shape.len() - 1;
+                    for (i, (ty, db)) in inner_shape.iter().enumerate() {
+                        let name = format!("\u{0}{}", at + i);
+                        scope.cols.push(ScopeCol { qual: Some("\u{0}sub".into()), name, ty: *ty, db: db.clone(), from_pos: u32::MAX, ndv: 0.0 });
+                    }
+                    plan = Plan::Join {
+                        left: Box::new(plan),
+                        right: Box::new(inner.plan),
+                        kind: JoinKind::Left,
+                        lkeys,
+                        rkeys,
+                        residual: None,
+                    };
+                    let (ty, db) = inner_shape[val].clone();
+                    let mut value = BE::col(at + val, ty, db.clone());
+                    // Of no rows at all a count is 0, and there is no group.
+                    if counts {
+                        let none = BE { k: K::Lit(Scalar::Int(0)), ty, db: db.clone() };
+                        value = BE { k: K::Func(expr::Func::Coalesce, vec![value, none]), ty, db };
+                    }
+                    subst.push((sub_expr, value));
                 }
-                let plan = Plan::Join {
-                    left: Box::new(rel.plan),
-                    right: Box::new(inner.plan),
-                    kind: JoinKind::Left,
-                    lkeys,
-                    rkeys,
-                    residual: None,
-                };
-                let (ty, db) = inner_shape[val].clone();
-                let mut value = BE::col(n_left + val, ty, db.clone());
-                // Of no rows at all a count is 0, and there is no group.
-                if counts {
-                    let none = BE { k: K::Lit(Scalar::Int(0)), ty, db: db.clone() };
-                    value = BE { k: K::Func(expr::Func::Coalesce, vec![value, none]), ty, db };
-                }
-                let subst = [(sub_expr.clone(), value)];
                 let pred = bind(c, &mut SubstEnv { scope: &scope, subst: &subst })?;
                 let plan = add_filter(plan, pred);
                 // The joined columns are dropped again.
@@ -1662,6 +1669,17 @@ fn implied_or(c: &Expr, _k: usize, scope: &Scope) -> Option<Expr> {
         parts.push(and_expr(own)?);
     }
     or_expr(parts)
+}
+
+/// The scalar subqueries of a condition that has no other kind, each once.
+fn scalar_subqueries(c: &Expr) -> Option<Vec<Expr>> {
+    let (mut subs, mut other) = (Vec::new(), false);
+    c.walk(&mut |e| match e {
+        Expr::Subquery(_) if !subs.contains(e) => subs.push(e.clone()),
+        Expr::Exists { .. } | Expr::InSubquery { .. } => other = true,
+        _ => {}
+    });
+    (!other && !subs.is_empty()).then_some(subs)
 }
 
 /// Whether a subquery is one count and nothing else.
@@ -2144,6 +2162,35 @@ fn and_all(v: Vec<BE>) -> Option<BE> {
         0 => None,
         1 => v.into_iter().next(),
         _ => Some(BE::new(K::And(v), Ty::Bool)),
+    }
+}
+
+/// The name PostgreSQL gives an output column without an alias, and how firm
+/// it is: a type's or `case` (1) gives way to one from inside.
+fn output_name(e: &Expr) -> (String, u8) {
+    let inner = |e: &Expr, or: &dyn Fn() -> String| match output_name(e) {
+        (n, 2) => (n, 2),
+        _ => (or(), 1),
+    };
+    match e {
+        Expr::Column { name, .. } => (name.folded(), 2),
+        Expr::Function { name, .. } => (name.to_ascii_lowercase(), 2),
+        Expr::Window { func, .. } => output_name(func),
+        Expr::Extract { .. } => ("extract".into(), 2),
+        Expr::Substring { .. } => ("substring".into(), 2),
+        Expr::Exists { negated: false, .. } => ("exists".into(), 2),
+        Expr::Cast { expr, ty } => inner(expr, &|| ty.name.to_ascii_lowercase()),
+        Expr::Case { otherwise: Some(e), .. } => inner(e, &|| "case".into()),
+        Expr::Case { .. } => ("case".into(), 1),
+        Expr::Subquery(q) => match &q.body {
+            SetExpr::Select(s) => match s.items.first() {
+                Some(SelectItem::Expr { alias: Some(a), .. }) => (a.folded(), 2),
+                Some(SelectItem::Expr { expr, .. }) => output_name(expr),
+                _ => ("?column?".into(), 0),
+            },
+            _ => ("?column?".into(), 0),
+        },
+        _ => ("?column?".into(), 0),
     }
 }
 

@@ -98,6 +98,32 @@ pub enum Func {
     Coalesce,
     Round,
     Trim,
+    Ltrim,
+    Rtrim,
+    Left,
+    Right,
+    Replace,
+    Strpos,
+    StartsWith,
+    SplitPart,
+    Floor,
+    Ceil,
+    Greatest,
+    Least,
+    /// `date_trunc` of a timestamp.
+    Trunc(Unit),
+}
+
+/// What `date_trunc` cuts to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unit {
+    /// So many microseconds, from midnight.
+    Micros(i64),
+    Week,
+    /// So many months, from January.
+    Months(i64),
+    /// So many years.
+    Years(i64),
 }
 
 #[derive(Clone, Debug)]
@@ -371,7 +397,23 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             Ok(BE::new(K::Substr(Box::new(x), Box::new(from), len.map(Box::new)), Ty::Str))
         }
         Expr::Function { name, args, distinct: false, star: false } => {
+            if let Some(means) = means(name, args, env)? {
+                return bind(&means, env);
+            }
             let f = match name.as_str() {
+                "LTRIM" => Func::Ltrim,
+                "RTRIM" => Func::Rtrim,
+                "LEFT" => Func::Left,
+                "RIGHT" => Func::Right,
+                "REPLACE" => Func::Replace,
+                "STRPOS" => Func::Strpos,
+                "STARTS_WITH" => Func::StartsWith,
+                "SPLIT_PART" => Func::SplitPart,
+                "FLOOR" => Func::Floor,
+                "CEIL" | "CEILING" => Func::Ceil,
+                "GREATEST" => Func::Greatest,
+                "LEAST" => Func::Least,
+                "DATE_TRUNC" => Func::Trunc(Unit::Week),
                 "UPPER" => Func::Upper,
                 "LOWER" => Func::Lower,
                 "ABS" => Func::Abs,
@@ -383,9 +425,53 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             };
             let mut bound = args.iter().map(|a| bind(a, env)).collect::<Result<Vec<_>, String>>()?;
             let mut db = None;
+            let mut f = f;
+            // The arguments' types, for the calls that take just those.
+            let takes: &[Ty] = match f {
+                Func::Ltrim | Func::Rtrim => &[Ty::Str],
+                Func::Left | Func::Right => &[Ty::Str, Ty::Int],
+                Func::Replace => &[Ty::Str, Ty::Str, Ty::Str],
+                Func::Strpos | Func::StartsWith => &[Ty::Str, Ty::Str],
+                Func::SplitPart => &[Ty::Str, Ty::Str, Ty::Int],
+                _ => &[],
+            };
+            if !takes.is_empty() && !bound.iter().map(|b| b.ty).eq(takes.iter().copied()) {
+                return Err(format!("{f:?} arguments"));
+            }
             let ty = match f {
                 Func::Upper | Func::Lower | Func::Trim => Ty::Str,
-                Func::Length => Ty::Int,
+                Func::Ltrim | Func::Rtrim | Func::Left | Func::Right | Func::Replace | Func::SplitPart => Ty::Str,
+                Func::StartsWith => Ty::Bool,
+                Func::Length | Func::Strpos => Ty::Int,
+                Func::Floor | Func::Ceil => match bound.iter().map(|b| b.ty).collect::<Vec<_>>()[..] {
+                    [Ty::F64] => Ty::F64,
+                    [Ty::Dec(_)] => Ty::Dec(0),
+                    _ => return Err("FLOOR or CEIL of this type".into()),
+                },
+                Func::Trunc(_) => {
+                    let (K::Lit(Scalar::Str(unit)), [x]) = (bound.first().map(|b| b.k.clone()).ok_or("DATE_TRUNC()")?, &bound[1..]) else {
+                        return Err("DATE_TRUNC arguments".into());
+                    };
+                    // (Of a timestamptz it cuts in the session's zone.)
+                    if x.ty != Ty::Ts || x.db != DbType::TIMESTAMP {
+                        return Err("DATE_TRUNC of this type".into());
+                    }
+                    f = Func::Trunc(match &unit.to_ascii_lowercase()[..] {
+                        b"microsecond" | b"microseconds" => Unit::Micros(1),
+                        b"millisecond" | b"milliseconds" => Unit::Micros(1_000),
+                        b"second" | b"seconds" => Unit::Micros(1_000_000),
+                        b"minute" | b"minutes" => Unit::Micros(60_000_000),
+                        b"hour" | b"hours" => Unit::Micros(3_600_000_000),
+                        b"day" | b"days" => Unit::Micros(DAY_US),
+                        b"week" | b"weeks" => Unit::Week,
+                        b"month" | b"months" => Unit::Months(1),
+                        b"quarter" => Unit::Months(3),
+                        b"year" | b"years" => Unit::Years(1),
+                        _ => return Err("DATE_TRUNC to this unit".into()),
+                    });
+                    bound.remove(0);
+                    Ty::Ts
+                }
                 Func::Abs => bound.first().map(|b| b.ty).ok_or("ABS()")?,
                 Func::Round => match bound.first().map(|b| b.ty) {
                     Some(Ty::F64) if bound.len() == 1 => Ty::F64,
@@ -404,7 +490,10 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                     }
                     _ => return Err("ROUND of a non-number".into()),
                 },
-                Func::Coalesce => {
+                Func::Coalesce | Func::Greatest | Func::Least => {
+                    if f != Func::Coalesce && bound.iter().any(|b| b.ty == Ty::Str) {
+                        return Err("GREATEST or LEAST of strings".into());
+                    }
                     let mut ty = None;
                     for b in &bound {
                         if !matches!(b.k, K::Lit(Scalar::Null)) {
@@ -427,7 +516,7 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                 return Err(format!("{f:?} arguments"));
             }
             let db = match f {
-                Func::Length => DbType::I32,
+                Func::Length | Func::Strpos => DbType::I32,
                 Func::Abs => bound[0].db.clone(),
                 _ => db.unwrap_or(ty.db()),
             };
@@ -437,6 +526,35 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
         Expr::Window { .. } => Err("a window function where none is allowed".into()),
         Expr::InSubquery { .. } | Expr::Exists { .. } | Expr::Subquery(_) => Err("subquery the planner did not take".into()),
     }
+}
+
+/// A call that is another expression: what it means.
+fn means(name: &str, args: &[Expr], env: &mut dyn Env) -> Result<Option<Expr>, String> {
+    Ok(match (name, args) {
+        // NULLs read as nothing at all.
+        ("CONCAT", [_, ..]) => {
+            let mut all: Option<Expr> = None;
+            for a in args {
+                if bind(a, env)?.ty == Ty::Bool {
+                    return Err("CONCAT of a boolean".into());
+                }
+                let text = Expr::Cast { expr: a.clone().boxed(), ty: TypeName { name: "TEXT".into(), modifiers: Vec::new() } };
+                let none = Expr::Literal(Literal::Str(String::new()));
+                let text = Expr::Function { name: "COALESCE".into(), args: vec![text, none], distinct: false, star: false };
+                all = Some(match all {
+                    None => text,
+                    Some(l) => Expr::Binary { op: BinOp::Concat, left: l.boxed(), right: text.boxed() },
+                });
+            }
+            all
+        }
+        ("NULLIF", [a, b]) => {
+            let same = Expr::Binary { op: BinOp::Eq, left: a.clone().boxed(), right: b.clone().boxed() };
+            Some(Expr::Case { operand: None, whens: vec![(same, Expr::Literal(Literal::Null))], otherwise: Some(a.clone().boxed()) })
+        }
+        ("MOD", [a, b]) => Some(Expr::Binary { op: BinOp::Mod, left: a.clone().boxed(), right: b.clone().boxed() }),
+        _ => None,
+    })
 }
 
 fn flatten<'a>(e: &'a Expr, op: BinOp, out: &mut Vec<&'a Expr>) {
@@ -594,6 +712,10 @@ fn int_db(width: u32) -> DbType {
 /// The storage type of a value that is one of `of`, each cast to `ty`: for
 /// integers the widest of theirs.
 fn common_db<'e>(ty: Ty, of: impl Iterator<Item = &'e BE>) -> DbType {
+    if ty == Ty::Ts {
+        let zoned = of.map(|e| &e.db).any(|db| *db == DbType::DATETIME);
+        return if zoned { DbType::DATETIME } else { ty.db() };
+    }
     if ty != Ty::Int {
         return ty.db();
     }
@@ -1048,6 +1170,15 @@ impl V {
         }
     }
 
+    /// Row `i` of a string: its bytes, or `None` of NULL.
+    fn bytes(&self, i: usize) -> Option<&[u8]> {
+        match self {
+            V::Col(Col { data: Data::Str(v), nulls, .. }) if !nulls.as_ref().is_some_and(|n| n[i]) => Some(v.get(i)),
+            V::Const(Scalar::Str(s), ..) => Some(s),
+            _ => None,
+        }
+    }
+
     pub fn into_col(self, n: usize) -> Col {
         match self {
             V::Col(c) => c,
@@ -1304,17 +1435,21 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
         }
         K::Concat(l, r) => {
             let (lc, rc) = (eval(l, b)?, eval(r, b)?);
-            let mut bld = ColBuilder::new(Ty::Str, DbType::STRING, n);
-            for i in 0..n {
-                match (lc.scalar(i), rc.scalar(i)) {
-                    (Scalar::Str(mut a), Scalar::Str(c)) => {
-                        a.extend_from_slice(&c);
-                        bld.push(&Scalar::Str(a));
+            let mut out = StrVec::with_capacity(n);
+            let mut nulls = vec![false; n];
+            let mut text = Vec::new();
+            for (i, null) in nulls.iter_mut().enumerate() {
+                text.clear();
+                for side in [&lc, &rc] {
+                    match side.bytes(i) {
+                        Some(s) => text.extend_from_slice(s),
+                        None => *null = true,
                     }
-                    _ => bld.push(&Scalar::Null),
                 }
+                out.push(if *null { b"" } else { &text });
             }
-            V::Col(bld.finish())
+            let any = nulls.contains(&true);
+            V::Col(Col { ty: Ty::Str, db: DbType::STRING, data: Data::Str(out), nulls: any.then_some(nulls) })
         }
         K::Case(arms, otherwise) => {
             // Rows no arm has taken yet, and each arm's own.
@@ -1368,6 +1503,32 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
                 }
             }
             V::Col(blend(&parts, e.ty, &e.db, n))
+        }
+        K::Func(Func::Trunc(unit), args) => {
+            let c = eval_col(&args[0], b)?.into_owned();
+            let Data::I64(v) = &c.data else { return Err("DATE_TRUNC of a non-timestamp".into()) };
+            let out: Vec<i64> = match unit {
+                Unit::Micros(u) => v.iter().map(|t| t - t.rem_euclid(*u)).collect(),
+                _ => v.iter().map(|t| truncate(*t, *unit)).collect(),
+            };
+            V::Col(Col { data: Data::I64(out), ..c })
+        }
+        K::Func(f @ (Func::Greatest | Func::Least), args) => {
+            // NULLs are passed over.
+            let want = if *f == Func::Greatest { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
+            let vals = args.iter().map(|a| eval(a, b)).collect::<Result<Vec<_>, String>>()?;
+            let mut bld = ColBuilder::new(e.ty, e.db.clone(), n);
+            for i in 0..n {
+                let mut best = Scalar::Null;
+                for v in &vals {
+                    let s = v.scalar(i);
+                    if !s.is_null() && (best.is_null() || scalar_order(&s, &best)? == want) {
+                        best = s;
+                    }
+                }
+                bld.push(&best);
+            }
+            V::Col(bld.finish())
         }
         K::Func(f, args) => {
             let vals = args.iter().map(|a| eval(a, b)).collect::<Result<Vec<_>, String>>()?;
@@ -1519,8 +1680,88 @@ fn blend(parts: &[(Vec<bool>, V)], ty: Ty, db: &DbType, n: usize) -> Col {
     bld.finish()
 }
 
+/// Two values of one type, neither NULL.
+fn scalar_order(a: &Scalar, b: &Scalar) -> Result<std::cmp::Ordering, String> {
+    Ok(match (a, b) {
+        (Scalar::Int(a), Scalar::Int(b)) => a.cmp(b),
+        (Scalar::Dec(a), Scalar::Dec(b)) => a.cmp(b),
+        (Scalar::Bool(a), Scalar::Bool(b)) => a.cmp(b),
+        (Scalar::Num(a), Scalar::Num(b)) => a.cmp_value(*b),
+        // NaN is the greatest, as everywhere.
+        (Scalar::F64(a), Scalar::F64(b)) => a.partial_cmp(b).unwrap_or_else(|| a.is_nan().cmp(&b.is_nan())),
+        _ => return Err("GREATEST or LEAST of these types".into()),
+    })
+}
+
+/// A timestamp cut to the start of its week, month, quarter or year.
+fn truncate(t: i64, unit: Unit) -> i64 {
+    use crate::core::value_codec::{civil_from_days, days_from_civil};
+    let day = t.div_euclid(DAY_US);
+    let day = match unit {
+        Unit::Micros(u) => return t - t.rem_euclid(u),
+        // Monday: 1970-01-01 was a Thursday.
+        Unit::Week => day - (day + 3).rem_euclid(7),
+        Unit::Months(k) => {
+            let (y, m, _) = civil_from_days(day);
+            let m = m as i64 - 1;
+            days_from_civil(y, (m - m % k + 1) as _, 1)
+        }
+        Unit::Years(k) => {
+            let (y, ..) = civil_from_days(day);
+            days_from_civil(y - y.rem_euclid(k), 1, 1)
+        }
+    };
+    day * DAY_US
+}
+
+/// A string function's value at row `i`, its arguments not NULL.
+fn text1(f: Func, vals: &[V], i: usize) -> Result<Scalar, String> {
+    let text = |k: usize| String::from_utf8_lossy(vals[k].bytes(i).unwrap_or_default());
+    let int = |k: usize| match vals[k].scalar(i) {
+        Scalar::Int(n) => n,
+        _ => 0,
+    };
+    let s = text(0);
+    // Where character `n` starts, counted from the end when negative.
+    let at = |n: i64| {
+        let chars = s.chars().count() as i64;
+        let n = if n < 0 { (chars + n).max(0) } else { n.min(chars) };
+        s.char_indices().nth(n as usize).map_or(s.len(), |(b, _)| b)
+    };
+    Ok(Scalar::Str(match f {
+        Func::Ltrim => s.trim_start_matches(' ').as_bytes().to_vec(),
+        Func::Rtrim => s.trim_end_matches(' ').as_bytes().to_vec(),
+        Func::Left => s[..at(int(1))].as_bytes().to_vec(),
+        Func::Right => {
+            let n = int(1);
+            let chars = s.chars().count() as i64;
+            let from = if n < 0 { n.saturating_neg().min(chars) } else { (chars - n).max(0) };
+            s[at(from)..].as_bytes().to_vec()
+        }
+        Func::Replace => {
+            let from = text(1);
+            if from.is_empty() { s.as_bytes().to_vec() } else { s.replace(&*from, &text(2)).into_bytes() }
+        }
+        Func::Strpos => return Ok(Scalar::Int(s.find(&*text(1)).map_or(0, |b| s[..b].chars().count() as i64 + 1))),
+        Func::StartsWith => return Ok(Scalar::Bool(s.starts_with(&*text(1)))),
+        Func::SplitPart => {
+            let (by, n) = (text(1), int(2));
+            if n == 0 {
+                return Err("22023: field position must not be zero".into());
+            }
+            let parts: Vec<&str> = if by.is_empty() { vec![&s] } else { s.split(&*by).collect() };
+            let k = if n > 0 { n - 1 } else { parts.len() as i64 + n };
+            usize::try_from(k).ok().and_then(|k| parts.get(k)).copied().unwrap_or("").as_bytes().to_vec()
+        }
+        _ => return Err(format!("{f:?} of this type")),
+    }))
+}
+
 fn func1(f: Func, vals: &[V], i: usize) -> Result<Scalar, String> {
     let s = vals[0].scalar(i);
+    if vals.iter().any(|v| matches!(v, V::Const(Scalar::Null, ..)) || v.scalar(i).is_null()) {
+        return Ok(Scalar::Null);
+    }
     Ok(match (f, s) {
         (_, Scalar::Null) => Scalar::Null,
         (Func::Upper, Scalar::Str(b)) => Scalar::Str(String::from_utf8_lossy(&b).to_uppercase().into_bytes()),
@@ -1531,6 +1772,10 @@ fn func1(f: Func, vals: &[V], i: usize) -> Result<Scalar, String> {
         (Func::Abs, Scalar::Dec(x)) => Scalar::Dec(x.abs()),
         (Func::Abs, Scalar::Num(x)) => Scalar::Num(x.abs().ok_or("22003: value overflows numeric format")?),
         (Func::Abs, Scalar::F64(x)) => Scalar::F64(x.abs()),
+        (Func::Floor, Scalar::F64(x)) => Scalar::F64(x.floor()),
+        (Func::Ceil, Scalar::F64(x)) => Scalar::F64(x.ceil()),
+        (Func::Floor, Scalar::Dec(x)) => Scalar::Dec(x - x.rem_euclid(DEC_ONE)),
+        (Func::Ceil, Scalar::Dec(x)) => Scalar::Dec(x + (-x).rem_euclid(DEC_ONE)),
         (Func::Round, x) => {
             let places = match vals.get(1).map(|v| v.scalar(i)) {
                 Some(Scalar::Int(p)) => p,
@@ -1553,6 +1798,7 @@ fn func1(f: Func, vals: &[V], i: usize) -> Result<Scalar, String> {
                 _ => Scalar::Null,
             }
         }
+        (_, Scalar::Str(_)) => text1(f, vals, i)?,
         _ => return Err(format!("{f:?} of this type")),
     })
 }

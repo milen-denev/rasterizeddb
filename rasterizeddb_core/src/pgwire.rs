@@ -11233,34 +11233,16 @@ pub(crate) fn rewrite_statement_text<'a>(
         Some(Err(refusal)) => return Err(refusal),
         None => {}
     }
-    // ROLLUP, CUBE and GROUPING SETS as the UNION ALL of their grouping
-    // sets' queries (`core::rql::grouping_sets`).
-    match crate::core::rql::grouping_sets::rewrite_statement(&stmt) {
-        Some(Ok(text)) => take(&mut stmt, Some(text)),
-        Some(Err(refusal)) => return Err(refusal),
-        None => {}
+    // A query the columnar engine would answer goes to it whole; what it
+    // declines is rewritten then (`execute_single_statement`).
+    #[cfg(feature = "columnar")]
+    let whole = crate::core::columnar::exec::wants(database, &stmt);
+    #[cfg(not(feature = "columnar"))]
+    let whole = false;
+    if !whole {
+        let relational = relational_rewrites(&stmt, database)?;
+        take(&mut stmt, relational);
     }
-    let window_join =
-        crate::core::rql::window_join::rewrite_statement(&stmt, &|name| relation_column_names(database, name));
-    take(&mut stmt, window_join);
-    // A join operand that is an expression (`ON a.g = b.id::text`), computed
-    // by a derived table standing in for its relation (`core::rql::join_on`).
-    // After the window rewrite, whose inner query may hold the join.
-    // A JOIN whose right side is a join (`LEFT JOIN a x INNER JOIN b y ON …
-    // ON …`, NPoco's): the group as a derived table (`core::rql::nested_join`).
-    let nested_join = crate::core::rql::nested_join::rewrite_statement(&stmt, &|name| relation_column_names(database, name));
-    take(&mut stmt, nested_join);
-    let join_on = crate::core::rql::join_on::rewrite_statement(&stmt, &|name| relation_column_names_carried(database, name));
-    take(&mut stmt, join_on);
-    // `DISTINCT ON` over a join or with an aggregate or a window: the same
-    // statement over a derived table, before anything reads its table set
-    // (`core::rql::distinct_on`).
-    let distinct_on = crate::core::rql::distinct_on::rewrite_statement(&stmt);
-    take(&mut stmt, distinct_on);
-    // A grouped query sorted by an aggregate or a key that is no select
-    // item, over a derived table that computes it (same module).
-    let grouped_order = crate::core::rql::distinct_on::rewrite_grouped_order(&stmt);
-    take(&mut stmt, grouped_order);
 
     // A quoted identifier holding a quote (`"a""b"`) is refused before
     // anything reads it: every reader below dropped the name at the first
@@ -11296,6 +11278,51 @@ pub(crate) fn rewrite_statement_text<'a>(
     let hoisted = crate::core::rql::cte::hoist_insert_with(&stmt);
     take(&mut stmt, hoisted);
     Ok(stmt)
+}
+
+/// The rewrites of a query the row executor needs: grouping sets, windows
+/// over joins, nested joins, `DISTINCT ON` and grouped orders, each as plain
+/// queries over derived tables. `None` when there is nothing to rewrite.
+fn relational_rewrites(sql: &str, database: &Database) -> Result<Option<String>, (&'static str, String)> {
+    use std::borrow::Cow;
+    let mut stmt = Cow::Borrowed(sql);
+    fn take(stmt: &mut Cow<'_, str>, text: Option<String>) {
+        if let Some(text) = text {
+            *stmt = Cow::Owned(text);
+        }
+    }
+    // ROLLUP, CUBE and GROUPING SETS as the UNION ALL of their grouping
+    // sets' queries (`core::rql::grouping_sets`).
+    match crate::core::rql::grouping_sets::rewrite_statement(&stmt) {
+        Some(Ok(text)) => take(&mut stmt, Some(text)),
+        Some(Err(refusal)) => return Err(refusal),
+        None => {}
+    }
+    let window_join =
+        crate::core::rql::window_join::rewrite_statement(&stmt, &|name| relation_column_names(database, name));
+    take(&mut stmt, window_join);
+    // A join operand that is an expression (`ON a.g = b.id::text`), computed
+    // by a derived table standing in for its relation (`core::rql::join_on`).
+    // After the window rewrite, whose inner query may hold the join.
+    // A JOIN whose right side is a join (`LEFT JOIN a x INNER JOIN b y ON …
+    // ON …`, NPoco's): the group as a derived table (`core::rql::nested_join`).
+    let nested_join = crate::core::rql::nested_join::rewrite_statement(&stmt, &|name| relation_column_names(database, name));
+    take(&mut stmt, nested_join);
+    let join_on = crate::core::rql::join_on::rewrite_statement(&stmt, &|name| relation_column_names_carried(database, name));
+    take(&mut stmt, join_on);
+    // `DISTINCT ON` over a join or with an aggregate or a window: the same
+    // statement over a derived table, before anything reads its table set
+    // (`core::rql::distinct_on`).
+    let distinct_on = crate::core::rql::distinct_on::rewrite_statement(&stmt);
+    take(&mut stmt, distinct_on);
+    // A grouped query sorted by an aggregate or a key that is no select
+    // item, over a derived table that computes it (same module).
+    let grouped_order = crate::core::rql::distinct_on::rewrite_grouped_order(&stmt);
+    take(&mut stmt, grouped_order);
+    Ok(match stmt {
+        Cow::Owned(text) => Some(text),
+        Cow::Borrowed(_) => None,
+    })
 }
 
 /// Runs one statement, materialising any `WITH` clause first.
@@ -12464,6 +12491,30 @@ where
             }
         };
     }
+
+    // Declined: the rewrites it was spared, for the row executor.
+    #[cfg(feature = "columnar")]
+    let spared;
+    #[cfg(feature = "columnar")]
+    let stmt = if crate::core::columnar::exec::wants(database, stmt) {
+        match relational_rewrites(stmt, database) {
+            Ok(None) => stmt,
+            Ok(Some(text)) => {
+                crate::core::rql::prepared::note_rewritten();
+                spared = text;
+                spared.as_str()
+            }
+            Err((code, message)) => {
+                if let Some(c) = &catalog {
+                    crate::core::rql::cte::drop_temps(database, &c.temps, effective_tx).await;
+                }
+                fail_statement(state, stream, code, &message).await?;
+                return Ok(());
+            }
+        }
+    } else {
+        stmt
+    };
 
     // An outer column a subquery names bare, qualified by its relation
     // (`rql::outer_columns`), so the correlated passes below find it.

@@ -29,8 +29,11 @@ use crate::core::ledger_hooks::WriteKind;
 /// in the table's row files as in any table, and a change to rows a row group
 /// holds is noted beside it ([`store::note_changes`]); compaction drops the
 /// groups ([`store::unfreeze`]), and a later freeze makes them again. An
-/// ALTER that reshapes the table, and moving versions between file sets,
-/// are refused until the groups can follow them.
+/// ALTER either rewrites every row into new files, which start without
+/// groups, or changes the schema alone: a group names its columns by write
+/// order, so one added reads as NULL in it and one dropped is not asked for.
+/// Partitioning a columnar table, and moving versions between file sets, are
+/// refused until the groups can follow them.
 pub fn admit(table: &str, write: &WriteKind<'_>) -> Result<(), String> {
     let what = match write {
         WriteKind::Insert
@@ -42,7 +45,7 @@ pub fn admit(table: &str, write: &WriteKind<'_>) -> Result<(), String> {
         | WriteKind::Drop
         | WriteKind::Rewind
         | WriteKind::Other(_) => return Ok(()),
-        WriteKind::Alter(clause) if clause.eq_ignore_ascii_case("RENAME") => return Ok(()),
+        WriteKind::Alter(clause) if !clause.eq_ignore_ascii_case("PARTITION BY") => return Ok(()),
         WriteKind::Alter(clause) => format!("ALTER TABLE … {clause}"),
         WriteKind::RawVersion | WriteKind::Move => "moving row versions".to_string(),
     };
