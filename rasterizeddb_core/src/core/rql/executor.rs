@@ -21092,6 +21092,62 @@ async fn recompress(database: &Arc<Database>, table_name: &str, schema: &crate::
     .await
 }
 
+/// `ALTER TABLE … SET ACCESS METHOD`: the header's kind changed, and the row
+/// groups of a table that was columnar (now, or before an undone change)
+/// dropped, in one reload. A table made columnar answers at once, from its
+/// rows; its row groups are made behind the statement.
+async fn set_access_method(
+    database: &Arc<Database>,
+    table_name: &str,
+    mut schema: crate::core::row::schema::TableSchema,
+    kind: crate::core::row::schema::SpecialTable,
+) -> Vec<u8> {
+    if schema.special == kind {
+        return ddl_ok(0);
+    }
+    if schema.special.is_special() || schema.is_immutable {
+        return ddl_error(&format!("0A000: the access method of \"{table_name}\" cannot be changed"));
+    }
+    #[cfg(feature = "columnar")]
+    {
+        if database.partitioned_table(table_name).is_some() {
+            return ddl_error(&format!(
+                "0A000: \"{table_name}\" is partitioned BY HASH, and a columnar table is not supported there yet"
+            ));
+        }
+        if let Err(e) = database.require_special(kind) {
+            return ddl_error(&format!("the database could not be marked for columnar tables: {e}"));
+        }
+        schema.special = kind;
+        let changed = database
+            .reload_atomic(table_name, |old| async move {
+                let io = old.io_schema.clone();
+                crate::core::columnar::store::forget(&io).await.map_err(|e| e.to_string())?;
+                schema.rewrite_header(io).await.map_err(|e| e.to_string())
+            })
+            .await;
+        if let Err(failure) = changed {
+            return reload_failed(failure, "");
+        }
+        // The lock is the statement's still.
+        if let Ok(table_ref) = database.table_for(table_name, owner(), TableMode::AccessExclusive).await
+            && let Some(table) = table_ref.as_ref().clone()
+        {
+            if kind.is_columnar() {
+                crate::core::columnar::store::refreeze_soon(table.clone());
+            } else if let Err(e) = crate::core::columnar::store::give_back(&table.io_schema).await {
+                log::warn!("the row groups {table_name} had still take their room: {e}");
+            }
+        }
+        ddl_ok(0)
+    }
+    #[cfg(not(feature = "columnar"))]
+    {
+        let _ = (database, &mut schema);
+        ddl_error("0A000: columnar tables are not supported by this build (Cargo feature `columnar`)")
+    }
+}
+
 async fn execute_alter_table_action(
     plan: crate::core::rql::lexer_alter::AlterTable,
     database: &Arc<Database>,
@@ -21208,6 +21264,9 @@ async fn execute_alter_table_action(
                 Ok(()) => ddl_ok(0),
                 Err(failure) => reload_failed(failure, ""),
             };
+        }
+        AlterAction::SetAccessMethod { kind } => {
+            return Box::pin(set_access_method(database, &plan.table_name, schema, kind)).await;
         }
         AlterAction::Recompress => {
             // Boxed: the rewrite's state would otherwise sit in this

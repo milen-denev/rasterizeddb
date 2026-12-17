@@ -1,0 +1,191 @@
+//! What a columnar statement holds in memory, and when it has to stop.
+//!
+//! A statement's operators say what they hold at coarse points (a build
+//! side, the groups after a piece), never per allocation. What every
+//! statement of the process holds together is kept under a limit: a GROUP BY
+//! or a join that would pass it writes its rows to a file in parts instead
+//! ([`super::spill`]). The same numbers are charged to the statement's signal
+//! (`core::cancel`), so `statement_memory` and the memory guard see a
+//! columnar statement as they see any other.
+//!
+//! The room is the thread's own while it works for the statement: the pool
+//! hands it to the workers that take part ([`super::pool::share`]).
+
+use std::cell::RefCell;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
+
+use super::value::Batch;
+use crate::core::cancel::StatementCancel;
+
+/// What all columnar statements hold.
+static HELD: AtomicI64 = AtomicI64::new(0);
+/// The limit of [`HELD`] (`--columnar-memory`); 0: worked out ([`limit`]).
+static LIMIT: AtomicU64 = AtomicU64::new(0);
+/// Bytes written to spill files since the server started.
+pub static SPILLED: AtomicU64 = AtomicU64::new(0);
+
+/// Sets what columnar statements may hold together, in bytes; 0 for half
+/// of `--memory-limit`, or without one of the memory there is.
+pub fn set_limit(bytes: u64) {
+    LIMIT.store(bytes, Ordering::Relaxed);
+}
+
+/// What columnar statements may hold together before they write to files.
+pub fn limit() -> u64 {
+    static GIVEN: OnceLock<u64> = OnceLock::new();
+    static MEMORY: OnceLock<u64> = OnceLock::new();
+    match LIMIT.load(Ordering::Relaxed) {
+        0 => {}
+        set => return set,
+    }
+    match *GIVEN.get_or_init(|| {
+        std::env::var("RDB_COLUMNAR_MEMORY").ok().and_then(|v| crate::core::memory_guard::parse_limit(&v)).unwrap_or(0)
+    }) {
+        0 => {}
+        set => return set,
+    }
+    match crate::core::memory_guard::limit() {
+        0 => *MEMORY.get_or_init(|| crate::core::memory_guard::available_memory().unwrap_or(8 << 30) / 2),
+        set => set / 2,
+    }
+}
+
+pub struct Room {
+    cancel: Option<Arc<StatementCancel>>,
+    /// Bytes held by the operators running now, and by results kept until
+    /// the statement ends.
+    held: AtomicI64,
+    kept: AtomicI64,
+    /// Where a file of its rows may lie: the database's own directory.
+    pub dir: Option<PathBuf>,
+}
+
+impl Room {
+    pub fn new(cancel: Option<Arc<StatementCancel>>, dir: Option<PathBuf>) -> Arc<Room> {
+        Arc::new(Room { cancel, held: AtomicI64::new(0), kept: AtomicI64::new(0), dir })
+    }
+
+    fn add(&self, bytes: i64) {
+        HELD.fetch_add(bytes, Ordering::Relaxed);
+        if let Some(c) = &self.cancel {
+            if bytes >= 0 { c.charge(bytes as u64) } else { c.give_back(bytes.unsigned_abs()) }
+        }
+    }
+
+    fn check(&self) -> Result<(), String> {
+        match self.cancel.as_ref().and_then(|c| c.tripped()) {
+            Some(why) => Err(why.eval_error().to_string()),
+            None => Ok(()),
+        }
+    }
+
+    /// What this statement could hold were it alone.
+    fn most(&self) -> u64 {
+        match self.cancel.as_ref().map_or(0, |c| c.memory_budget()) {
+            0 => limit(),
+            budget => limit().min(budget / 4 * 3),
+        }
+    }
+
+    /// What this statement may still take before it is to write to a file.
+    fn left(&self) -> u64 {
+        let all = limit() as i64 - HELD.load(Ordering::Relaxed);
+        let own = match self.cancel.as_ref().map_or(0, |c| c.memory_budget()) {
+            0 => i64::MAX,
+            // Its own budget ends it: the files come before that.
+            budget => (budget / 4 * 3) as i64 - self.held.load(Ordering::Relaxed) - self.kept.load(Ordering::Relaxed),
+        };
+        all.min(own).max(0) as u64
+    }
+}
+
+impl Drop for Room {
+    fn drop(&mut self) {
+        let left = *self.held.get_mut() + *self.kept.get_mut();
+        self.add(-left);
+    }
+}
+
+thread_local!(static ROOM: RefCell<Option<Arc<Room>>> = const { RefCell::new(None) });
+
+/// The room of the statement this thread works for.
+pub fn current() -> Option<Arc<Room>> {
+    ROOM.with(|r| r.borrow().clone())
+}
+
+/// `f` with `room` as this thread's.
+pub fn within<R>(room: Option<Arc<Room>>, f: impl FnOnce() -> R) -> R {
+    struct Back(Option<Arc<Room>>);
+    impl Drop for Back {
+        fn drop(&mut self) {
+            ROOM.with(|r| *r.borrow_mut() = self.0.take());
+        }
+    }
+    let _back = Back(ROOM.with(|r| r.replace(room)));
+    f()
+}
+
+fn with<R>(f: impl FnOnce(&Room) -> R) -> Option<R> {
+    ROOM.with(|r| r.borrow().as_deref().map(f))
+}
+
+/// The error the statement must end with, when it must.
+pub fn check() -> Result<(), String> {
+    with(Room::check).unwrap_or(Ok(()))
+}
+
+/// Says that the running operator holds `bytes` more (or fewer). What it
+/// holds is taken as let go of when its result is handed on ([`Frame`]).
+pub fn take(bytes: i64) {
+    if bytes != 0 {
+        with(|r| {
+            r.held.fetch_add(bytes, Ordering::Relaxed);
+            r.add(bytes);
+        });
+    }
+}
+
+/// Whether `bytes` more would be too much to hold.
+pub fn over(bytes: u64) -> bool {
+    with(|r| r.left() < bytes).unwrap_or(false)
+}
+
+/// Whether little is left: an operator that can go on from a file is to.
+pub fn tight() -> bool {
+    with(|r| r.left() < r.most() / 4).unwrap_or(false)
+}
+
+/// What may still be held.
+pub fn left() -> u64 {
+    with(Room::left).unwrap_or(u64::MAX)
+}
+
+/// What one operator and those below it hold: when it ends, only its result
+/// is left.
+pub struct Frame(i64);
+
+impl Frame {
+    pub fn begin() -> Frame {
+        Frame(with(|r| r.held.load(Ordering::Relaxed)).unwrap_or(0))
+    }
+
+    pub fn end(self, out: &[Batch]) -> Result<(), String> {
+        with(|r| {
+            let now = self.0 + out.iter().map(Batch::bytes).sum::<usize>() as i64;
+            r.add(now - r.held.swap(now, Ordering::Relaxed));
+            r.check()
+        })
+        .unwrap_or(Ok(()))
+    }
+}
+
+/// A result kept until the statement ends.
+pub fn keep(out: &[Batch]) {
+    with(|r| {
+        let bytes = out.iter().map(Batch::bytes).sum::<usize>() as i64;
+        r.kept.fetch_add(bytes, Ordering::Relaxed);
+        r.add(bytes);
+    });
+}

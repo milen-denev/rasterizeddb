@@ -17,6 +17,8 @@ mod held;
 mod keys;
 pub mod plan;
 mod pool;
+pub mod room;
+mod spill;
 pub use pool::quiet;
 mod prune;
 mod rewrite;
@@ -279,8 +281,10 @@ async fn answer(database: &Arc<Database>, sql: &str, tx: TxId, given: Option<Sca
     }
     let handle = tokio::runtime::Handle::current();
     let sql_owned = sql.to_string();
+    let room = room::Room::new(crate::core::cancel::current(), database.location.as_ref().map(std::path::PathBuf::from));
     let joined = tokio::task::spawn_blocking(move || {
         crate::idle_trim::columnar_statement();
+        room::within(Some(room), move || {
         let ctx = run::Ctx::new(handle);
         let mut q = q;
         let planner = Planner { catalog: &catalog, wanted };
@@ -312,6 +316,7 @@ async fn answer(database: &Arc<Database>, sql: &str, tx: TxId, given: Option<Sca
         put_rows(&mut out, &all);
         ANSWERED.fetch_add(1, Ordering::Relaxed);
         Some(Ok(Described { rows: out, fields, scales }))
+        })
     })
     .await;
     joined.unwrap_or_else(|e| Some(Err(format!("columnar engine: {e}"))))

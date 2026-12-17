@@ -113,6 +113,13 @@ pub enum AlterAction {
     SetRowCompression {
         level: Option<i32>,
     },
+    /// `SET ACCESS METHOD columnar` / `heap` (or `DEFAULT`): a plain table
+    /// made columnar, or the other way. The row files are the same either
+    /// way, so no row is rewritten: the header says which it is, and the row
+    /// groups are made, or dropped.
+    SetAccessMethod {
+        kind: crate::core::row::schema::SpecialTable,
+    },
     /// `RECOMPRESS`: every row rewritten under the table's compression as it
     /// stands now, with dictionaries trained from the values the table holds
     /// (`core::compression::train`).
@@ -205,6 +212,7 @@ impl AlterAction {
             AlterAction::RenameConstraint { .. } => "RENAME CONSTRAINT",
             AlterAction::RenameIndex { .. } => "RENAME INDEX",
             AlterAction::SetRowCompression { .. } => "SET COMPRESSION",
+            AlterAction::SetAccessMethod { .. } => "SET ACCESS METHOD",
             AlterAction::Recompress => "RECOMPRESS",
             AlterAction::NoOp { .. } => "NO-OP",
         }
@@ -747,6 +755,21 @@ pub fn parse_alter_table(sql: &str) -> Result<AlterTable, String> {
                     reason: "table storage options: RasterizedDB manages its own storage",
                 },
             }
+        }
+        "SET" if rest_upper.get(1).map(String::as_str) == Some("ACCESS")
+            && rest_upper.get(2).map(String::as_str) == Some("METHOD") =>
+        {
+            let [method] = &rest[3..] else {
+                return Err("42601: syntax error: SET ACCESS METHOD takes one access method name".to_string());
+            };
+            let kind = if method.eq_ignore_ascii_case("DEFAULT") {
+                crate::core::row::schema::SpecialTable::None
+            } else if let Some(quoted) = method.strip_prefix('"').and_then(|m| m.strip_suffix('"')) {
+                crate::core::rql::lexer_ct::access_method_named(quoted)?
+            } else {
+                crate::core::rql::lexer_ct::access_method_named(&method.to_ascii_lowercase())?
+            };
+            AlterAction::SetAccessMethod { kind }
         }
         "SET" => AlterAction::NoOp {
             reason: "table storage options: RasterizedDB manages its own storage",

@@ -236,6 +236,11 @@ impl StatementCancel {
         }
     }
 
+    /// Takes `bytes` charged before off again: an operator let go of them.
+    pub fn give_back(&self, bytes: u64) {
+        let _ = self.charged.try_update(Ordering::Relaxed, Ordering::Relaxed, |now| Some(now.saturating_sub(bytes)));
+    }
+
     /// When this statement began.
     pub fn started(&self) -> Instant {
         self.started

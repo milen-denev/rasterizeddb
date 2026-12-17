@@ -231,6 +231,11 @@ impl Groups {
         self.hashes.len()
     }
 
+    /// About what it holds.
+    pub fn bytes(&self) -> usize {
+        self.table.bytes() + self.hashes.capacity() * 8 + self.cols.iter().map(|c| c.data.bytes()).sum::<usize>()
+    }
+
     /// Each row's hash by the key columns `cols`: what [`Self::of_hashed`]
     /// takes.
     pub fn hash<C: AsRef<Col>>(&mut self, cols: &[C], rows: usize) -> Vec<u64> {
@@ -534,6 +539,11 @@ fn int_key(keys: &[BE]) -> bool {
 }
 
 impl RowTable {
+    /// About what it holds.
+    pub fn bytes(&self) -> usize {
+        self.next.len() * 16 + self.nulls.as_ref().map_or(0, Vec::len)
+    }
+
     pub fn new(b: &Batch, keys: &[BE]) -> Result<RowTable, String> {
         let cols = eval_cols(b, keys)?;
         let nulls = any_null(&cols);

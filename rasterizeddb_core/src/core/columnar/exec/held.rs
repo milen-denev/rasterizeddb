@@ -31,6 +31,30 @@ impl More {
         })
     }
 
+    /// About what it holds.
+    pub fn bytes(&self) -> usize {
+        match self {
+            More::Values(v) => {
+                let held = match &v.v {
+                    Held::I(v) => v.capacity() * 8,
+                    Held::D(v) => v.capacity() * 16,
+                    Held::S(v) => Scalar::bytes_of(v),
+                };
+                held + v.gid.capacity() * 4
+            }
+            More::Pick(p) => Scalar::bytes_of(&p.v) + Scalar::bytes_of(&p.any) + p.v.len() * 20,
+            // (A sketch's registers are 4 KB; most groups never need them.)
+            More::Sketch(v) => {
+                let first = &v[..v.len().min(64)];
+                let each = first.iter().map(|s| match s {
+                    Sketch::Few(v) => v.capacity() * 8 + 32,
+                    Sketch::Many(_) => REGISTERS + 32,
+                });
+                each.sum::<usize>() * v.len() / first.len().max(1)
+            }
+        }
+    }
+
     pub fn grow(&mut self, n: usize) {
         match self {
             More::Values(v) => v.groups = n,

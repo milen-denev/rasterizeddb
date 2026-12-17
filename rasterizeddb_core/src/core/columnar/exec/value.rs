@@ -294,6 +294,18 @@ impl StrVec {
         }
     }
 
+    /// About what it holds. What several columns share counts in part.
+    pub fn bytes(&self) -> usize {
+        match &self.form {
+            Form::Plain { offsets, bytes } => offsets.len() * 4 + bytes.len(),
+            Form::Coded(d, codes) => codes.len() * 4 + d.bytes() / Arc::strong_count(d).max(1),
+            Form::Views(v, of) => {
+                let held: usize = of.iter().map(|o| o.bytes() / Arc::strong_count(o).max(1)).sum();
+                std::mem::size_of_val(&v[..]) + held / Arc::strong_count(of).max(1)
+            }
+        }
+    }
+
     /// `f` of every row, asked once per distinct value where that is less.
     pub fn map_bool(&self, f: impl Fn(&[u8]) -> bool) -> Vec<bool> {
         match self.dict() {
@@ -542,6 +554,18 @@ impl Data {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// About what it holds.
+    pub fn bytes(&self) -> usize {
+        match self {
+            Data::Bool(v) => v.len(),
+            Data::I64(v) | Data::D64(v, _) => v.len() * 8,
+            Data::F64(v) => v.len() * 8,
+            Data::I128(v) => v.len() * 16,
+            Data::Num(v) => std::mem::size_of_val(&v[..]),
+            Data::Str(v) => v.bytes(),
+        }
+    }
 }
 
 /// `v[idx[i]]` for every `i`.
@@ -751,6 +775,20 @@ pub enum Scalar {
 }
 
 impl Scalar {
+    /// About what `v` holds, by its first ones.
+    pub fn bytes_of(v: &[Scalar]) -> usize {
+        let first = &v[..v.len().min(256)];
+        size_of_val(v) + first.iter().map(Scalar::bytes).sum::<usize>() * v.len() / first.len().max(1)
+    }
+
+    /// What it holds beside itself.
+    pub fn bytes(&self) -> usize {
+        match self {
+            Scalar::Str(s) => s.capacity(),
+            _ => 0,
+        }
+    }
+
     pub fn is_null(&self) -> bool {
         matches!(self, Scalar::Null)
     }
@@ -832,6 +870,11 @@ impl Batch {
     pub fn new(cols: Vec<Col>, rows: usize) -> Batch {
         debug_assert!(cols.iter().all(|c| c.len() == rows));
         Batch { cols, rows }
+    }
+
+    /// About what it holds.
+    pub fn bytes(&self) -> usize {
+        self.cols.iter().map(|c| c.data.bytes() + c.nulls.as_ref().map_or(0, Vec::len)).sum()
     }
 
     /// This batch for rows to be gathered from again and again

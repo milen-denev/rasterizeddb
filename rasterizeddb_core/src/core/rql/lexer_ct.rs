@@ -881,10 +881,6 @@ fn top_level_pieces(sql: &str) -> (Vec<TopLevel>, bool) {
     (spans.into_iter().map(|(piece, _)| piece).collect(), balanced)
 }
 
-/// The table kind a `CREATE TABLE`'s `USING <method>` names, after its column
-/// list: `heap` (or none) a plain table, `columnar` a columnar one. Any other
-/// method is refused with PostgreSQL's 42704, and `columnar` too in a build
-/// without the `columnar` feature.
 /// `sql` with `USING <method>` after its column list, when it is a plain
 /// `CREATE TABLE name (…)` that names no access method: the session's
 /// `default_table_access_method`. `None` leaves it as written (another
@@ -919,6 +915,10 @@ pub(crate) fn with_access_method(sql: &str, method: &str) -> Option<String> {
     Some(format!("{body} USING {method}"))
 }
 
+/// The table kind a `CREATE TABLE`'s `USING <method>` names, after its column
+/// list: `heap` (or none) a plain table, `columnar` a columnar one. Any other
+/// method is refused with PostgreSQL's 42704, and `columnar` too in a build
+/// without the `columnar` feature.
 fn access_method(sql: &str) -> Result<crate::core::row::schema::SpecialTable, String> {
     use crate::core::row::schema::SpecialTable;
     let (pieces, balanced) = top_level_spans(sql);
@@ -937,16 +937,22 @@ fn access_method(sql: &str) -> Result<crate::core::row::schema::SpecialTable, St
             Some((TopLevel::Quoted, span)) => sql[span.start + 1..span.end - 1].replace("\"\"", "\""),
             _ => return Err("42601: syntax error: USING needs an access method name".to_string()),
         };
-        return match method.as_str() {
-            "heap" => Ok(SpecialTable::None),
-            #[cfg(feature = "columnar")]
-            "columnar" => Ok(SpecialTable::Columnar),
-            #[cfg(not(feature = "columnar"))]
-            "columnar" => Err("0A000: columnar tables are not supported by this build (Cargo feature `columnar`)".to_string()),
-            other => Err(format!("42704: access method \"{other}\" does not exist")),
-        };
+        return access_method_named(&method);
     }
     Ok(SpecialTable::None)
+}
+
+/// The table kind an access method's name (case folded unless quoted) says.
+pub(crate) fn access_method_named(method: &str) -> Result<crate::core::row::schema::SpecialTable, String> {
+    use crate::core::row::schema::SpecialTable;
+    match method {
+        "heap" => Ok(SpecialTable::None),
+        #[cfg(feature = "columnar")]
+        "columnar" => Ok(SpecialTable::Columnar),
+        #[cfg(not(feature = "columnar"))]
+        "columnar" => Err("0A000: columnar tables are not supported by this build (Cargo feature `columnar`)".to_string()),
+        other => Err(format!("42704: access method \"{other}\" does not exist")),
+    }
 }
 
 /// The `WITH (…)` storage options after a `CREATE TABLE`'s column list: the

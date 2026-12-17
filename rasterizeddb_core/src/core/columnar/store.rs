@@ -849,6 +849,24 @@ pub async fn unfreeze<S: StorageIO>(table: &Table<S>) -> io::Result<()> {
     Ok(())
 }
 
+/// Drops every row group a table's files still name, for a table whose kind
+/// changes: the caller has retired its instance, and none is open.
+pub async fn forget<S: StorageIO>(io_schema: &Arc<S>) -> io::Result<()> {
+    let manifest = manifest(io_schema).await?;
+    let records: Vec<u8> = manifest.live().flat_map(|g| group::drop_record(g.id, 0)).collect();
+    if records.is_empty() {
+        return Ok(());
+    }
+    let mut state = State { valid_len: manifest.valid_len, ..State::default() };
+    state.write(io_schema, &records, &[]).await
+}
+
+/// Empties the segment file of a table that is no longer columnar, once
+/// [`forget`]'s records are on disk.
+pub async fn give_back<S: StorageIO>(io_schema: &Arc<S>) -> io::Result<()> {
+    io_schema.create_new(sidecar_name(&**io_schema, SEG_SUFFIX)).await.truncate(0).await
+}
+
 /// Whether a query that finds unfrozen rows starts a background freeze
 /// (`RDB_COLUMNAR_REFREEZE=0` turns it off; a load still freezes).
 pub fn refreeze_enabled() -> bool {

@@ -450,7 +450,7 @@ pub(super) struct DumpModel {
     /// unknown, its map did not replay).
     partitions: HashMap<i64, Option<u32>>,
     /// A declared parent's key as `pg_get_partkeydef` prints it, by oid.
-    parents: HashMap<i64, String>,
+    parents: HashMap<i64, (String, Vec<String>)>,
     /// A declared partition's parent and bound, by oid.
     attached: HashMap<i64, (i64, String)>,
     /// The database's name.
@@ -556,7 +556,8 @@ async fn build(database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxI
             let Some(parent) = dp::load(database, &name, kind_of, view_tx).await? else { continue };
             let oid = catalog_model::oid_of(&name);
             let keys: Vec<String> = parent.keys.iter().map(|k| ident(k)).collect();
-            parents.insert(oid, format!("{} ({})", parent.strategy.word().to_ascii_uppercase(), keys.join(", ")));
+            let settings = parent.analytics.as_ref().map(|o| o.listed()).unwrap_or_default();
+            parents.insert(oid, (format!("{} ({})", parent.strategy.word().to_ascii_uppercase(), keys.join(", ")), settings));
             for p in &parent.partitions {
                 attached.insert(catalog_model::oid_of(&p.name), (oid, p.written.clone()));
             }
@@ -989,15 +990,19 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                     || dm.model.rels.iter().any(|r| r.constraints.iter().any(|c| c.contype == "f" && c.foreign_table == rel.oid));
                 // A partitioned table is the table its rows are read from
                 // (the module's comment says why).
-                let parent = dm.parents.contains_key(&rel.oid);
+                let parent = dm.parents.get(&rel.oid);
                 let kind = match rel.kind {
-                    _ if parent => "p",
+                    _ if parent.is_some() => "p",
                     "p" => "r",
                     kind => kind,
                 };
                 // What makes the table more than a partitioned one, or the
                 // view more than a materialized one.
-                let options = (parent || rel.kind == "m").then_some(&rel.options).filter(|o| !o.is_empty()).map(|o| {
+                let options = match parent {
+                    Some((_, settings)) => Some(settings),
+                    None => (rel.kind == "m").then_some(&rel.options),
+                };
+                let options = options.filter(|o| !o.is_empty()).map(|o| {
                     let quoted: Vec<String> = o.iter().map(|o| format!("\"{}\"", o.replace('\\', "\\\\").replace('"', "\\\""))).collect();
                     format!("{{{}}}", quoted.join(","))
                 });
@@ -1039,7 +1044,13 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                     ("tminmxid", s(0)),
                     ("reloptions", options),
                     ("checkoption", None),
-                    ("amname", matches!(kind, "r" | "m").then(|| if rel.columnar { "columnar" } else { "heap" }.to_string())),
+                    // A partitioned table's only when it has one of its own:
+                    // `pg_dump` 17 writes it as `SET ACCESS METHOD`.
+                    (
+                        "amname",
+                        (matches!(kind, "r" | "m") || (kind == "p" && rel.columnar))
+                            .then(|| if rel.columnar { "columnar" } else { "heap" }.to_string()),
+                    ),
                     ("is_identity_sequence", flag(owner.is_some_and(|o| o.2))),
                     ("ispartition", flag(dm.attached.contains_key(&rel.oid))),
                 ]);
@@ -1329,7 +1340,7 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
             }
         }
         Kind::PartitionKey(oid) => {
-            rows.push(vec![("pg_get_partkeydef", dm.parents.get(oid).cloned())]);
+            rows.push(vec![("pg_get_partkeydef", dm.parents.get(oid).map(|p| p.0.clone()))]);
         }
         Kind::PartitionBound(oid) => {
             rows.push(vec![("pg_get_expr", dm.attached.get(oid).map(|(_, bound)| bound.clone()))]);

@@ -9,10 +9,12 @@ use hashbrown::HashMap;
 
 use super::held::More;
 use super::expr::{BE, K, eval, eval_col, scalar_cmp};
-use super::keys::{Groups, IntTable, NONE, Pairs, RowTable, eval_cols, keep};
+use super::keys::{Groups, IntTable, NONE, Pairs, RowTable, any_null, eval_cols, hash_rows, keep};
 use super::plan::{AggF, AggSpec, JoinKind, Plan, TableMeta};
 use super::prune::plain;
+use super::room;
 use super::sort;
+use super::spill;
 use super::value::*;
 use crate::simds::cpu::kernels;
 use rasterizeddb_asm::table::KeyTable;
@@ -40,7 +42,12 @@ pub fn threads() -> usize {
 
 /// `f` over every item, on up to [`threads`] threads, results in order.
 pub fn par_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
-    let n = threads().min(items.len());
+    par_on(threads(), items, f)
+}
+
+/// [`par_map`] on at most `most` threads.
+fn par_on<T: Send, R: Send>(most: usize, items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
+    let n = most.min(threads()).min(items.len());
     if n <= 1 {
         return items.into_iter().map(f).collect();
     }
@@ -59,8 +66,34 @@ pub fn par_map<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> R + Sync) -> Ve
     out.into_iter().map(|m| m.into_inner().unwrap().unwrap()).collect()
 }
 
-fn try_par<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> Result<R, String> + Sync) -> Result<Vec<R>, String> {
-    par_map(items, f).into_iter().collect()
+/// [`par_map`] of what may fail. No item is begun once the statement is to
+/// stop, or another one failed.
+pub(super) fn try_par<T: Send, R: Send>(items: Vec<T>, f: impl Fn(T) -> Result<R, String> + Sync) -> Result<Vec<R>, String> {
+    try_par_on(threads(), items, f)
+}
+
+/// [`try_par`] on at most `most` threads.
+fn try_par_on<T: Send, R: Send>(most: usize, items: Vec<T>, f: impl Fn(T) -> Result<R, String> + Sync) -> Result<Vec<R>, String> {
+    let failed = AtomicBool::new(false);
+    let out = par_on(most, items, |t| {
+        if failed.load(Ordering::Relaxed) {
+            return Err(None);
+        }
+        room::check().and_then(|()| f(t)).map_err(|e| {
+            failed.store(true, Ordering::Relaxed);
+            Some(e)
+        })
+    });
+    let mut all = Vec::with_capacity(out.len());
+    let mut why = None;
+    for r in out {
+        match r {
+            Ok(r) => all.push(r),
+            // The first by order, of those that failed.
+            Err(e) => why = why.or(e),
+        }
+    }
+    if failed.into_inner() { Err(why.unwrap_or_else(|| "a worker failed".into())) } else { Ok(all) }
 }
 
 pub struct Ctx {
@@ -82,6 +115,13 @@ pub(super) fn tracing() -> bool {
 }
 
 pub fn run(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
+    let held = room::Frame::begin();
+    let out = traced(plan, ctx)?;
+    held.end(&out)?;
+    Ok(out)
+}
+
+fn traced(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
     if !tracing() {
         return run_node(plan, ctx);
     }
@@ -271,6 +311,7 @@ fn shared(key: &Arc<str>, plan: &Plan, ctx: &Ctx) -> Result<Arc<Vec<Batch>>, Str
         return Ok(b.clone());
     }
     let out = Arc::new(run(plan, ctx)?);
+    room::keep(&out);
     ctx.shared.lock().unwrap().insert(key.clone(), out.clone());
     Ok(out)
 }
@@ -333,6 +374,7 @@ fn group_by(input: &Plan, keys: &[BE], aggs: &[AggSpec], ctx: &Ctx) -> Result<Ve
             && keyed_agg(right, rkeys).is_none()
             && probes_left(left, right, JoinKind::Inner)
             && let (lshape, rshape) = (left.shape(), right.shape())
+            && !room::over((likely_rows(right) * rshape.len() as f64 * 32.0) as u64)
             && let Some(out) = payload_later(lshape.len(), lkeys, rkeys, &keys_at, &aggs_at)
         {
             let built = Built::new(Batch::concat(run(right, ctx)?, &rshape), rkeys)?;
@@ -805,8 +847,25 @@ fn stream_of<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>, emit: Em
             } else {
                 Vec::new()
             };
-            let made = if !asked.is_empty() && streams(right) { collect(&stream(right, ctx, asked)?, &right.shape())? } else { run(right, ctx)? };
+            let made = match build_side(right, ctx, asked, rkeys)? {
+                Side::Whole(made) => made,
+                Side::Parts(made) => {
+                    tests.retain(|t| t.col < width);
+                    if kind == JoinKind::AntiNullAware && made.null {
+                        return Ok(Stream::new(0, |_, _| Ok(())));
+                    }
+                    let probe = in_parts(stream(left, ctx, tests)?, lkeys, kind)?;
+                    return Ok(joined_parts(made, probe, move |right, left, sink| {
+                        let built = Built::new(right, rkeys)?;
+                        left(&mut |b| {
+                            let out = built.probe(b, kind, lkeys, residual.as_ref(), &emit)?;
+                            if out.rows == 0 { Ok(()) } else { sink(out) }
+                        })
+                    }));
+                }
+            };
             let built = Built::new(Batch::concat(made, &right.shape()), rkeys)?;
+            room::take(built.table.bytes() as i64);
             if kind == JoinKind::AntiNullAware && built.table.nulls.is_some() {
                 return Ok(Stream::new(0, |_, _| Ok(())));
             }
@@ -831,10 +890,32 @@ fn stream_of<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>, emit: Em
                 let built = Built::new(Batch::concat(run(right, ctx)?, &right.shape()), rkeys)?;
                 return Ok(pieces_of(lb).then(move |b| built.probe(b, kind, lkeys, residual, &emit)));
             }
-            let table = Arc::new(LeftTable::new(Batch::concat(lb, &lshape), lkeys, kind)?);
             let width = lshape.len();
             tests.retain(|t| kind == JoinKind::Inner && t.col >= width);
             tests.iter_mut().for_each(|t| t.col -= width);
+            if left_rows > 0 && room::tight() {
+                let held: usize = lb.iter().map(Batch::bytes).sum();
+                let made = in_parts(pieces_of(lb), lkeys, kind)?;
+                room::take(-(held as i64));
+                let right_side = if streams(right) { stream(right, ctx, tests)? } else { pieces_of(run(right, ctx)?) };
+                let probe = in_parts(right_side, rkeys, kind)?;
+                let (rshape, empty) = (right.shape(), lshape);
+                return Ok(joined_parts(made, probe, move |left, right, sink| {
+                    // (A part with no row on this side has no columns yet.)
+                    let left = if left.cols.len() == empty.len() { left } else { Batch::concat(Vec::new(), &empty) };
+                    let table = LeftTable::new(left, lkeys, kind)?;
+                    right(&mut |b| table.take(b, rkeys, residual, &emit, sink))?;
+                    if matches!(kind, JoinKind::Left | JoinKind::Full) {
+                        let lone = table.alone(&rshape, &emit);
+                        if lone.rows > 0 {
+                            return sink(lone);
+                        }
+                    }
+                    Ok(())
+                }));
+            }
+            let table = Arc::new(LeftTable::new(Batch::concat(lb, &lshape), lkeys, kind)?);
+            room::take(table.table.bytes() as i64);
             // (A full join keeps the right rows without a match too.)
             if !full {
                 tests.extend(key_tests(&table.table, &table.left, lkeys, rkeys));
@@ -860,6 +941,206 @@ fn stream_of<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>, emit: Em
             }
         }
         _ => return Err("a plan that does not come in pieces".into()),
+    })
+}
+
+/// A join's build side: in memory, or past the room there is written to a
+/// file in parts by its key's hash.
+enum Side {
+    Whole(Vec<Batch>),
+    Parts(Written),
+}
+
+/// Rows in a file, in parts by their join key's hash.
+struct Written {
+    file: spill::Parts,
+    rows: usize,
+    /// Whether a key was NULL.
+    null: bool,
+}
+
+/// Puts batches of one side of a join to a file.
+struct Putting<'a> {
+    file: spill::Parts,
+    keys: &'a [BE],
+    /// Rows with a NULL key match nothing and are not wanted.
+    no_nulls: bool,
+    rows: AtomicUsize,
+    null: AtomicBool,
+}
+
+impl<'a> Putting<'a> {
+    fn new(keys: &'a [BE], no_nulls: bool) -> Result<Putting<'a>, String> {
+        let file = spill::Parts::new(SPILL_PARTS)?;
+        Ok(Putting { file, keys, no_nulls, rows: AtomicUsize::new(0), null: AtomicBool::new(false) })
+    }
+
+    fn put(&self, b: Batch) -> Result<(), String> {
+        let (b, to) = {
+            let keys = eval_cols(&b, self.keys)?;
+            let nulls = any_null(&keys);
+            if nulls.is_some() {
+                self.null.store(true, Ordering::Relaxed);
+            }
+            let to: Vec<u32> = hash_rows(&keys, b.rows, None).into_iter().map(|h| spill::part_of(h, SPILL_PARTS)).collect();
+            drop(keys);
+            match nulls {
+                Some(n) if self.no_nulls => {
+                    let kept: Vec<u32> = (0..b.rows as u32).filter(|i| !n[*i as usize]).collect();
+                    (b.gather(&kept), kept.iter().map(|i| to[*i as usize]).collect())
+                }
+                _ => (b, to),
+            }
+        };
+        self.rows.fetch_add(b.rows, Ordering::Relaxed);
+        self.file.put(&b, &to)
+    }
+
+    fn done(self) -> Result<Written, String> {
+        self.file.finish()?;
+        log::debug!("columnar: one side of a join wrote {} MB to a file", self.file.written() >> 20);
+        Ok(Written { file: self.file, rows: self.rows.into_inner(), null: self.null.into_inner() })
+    }
+}
+
+/// Rows gathered before they are split into parts.
+const GATHERED: usize = 1 << 16;
+
+/// Hands the batches of `make` on in larger ones.
+fn gathered(make: impl FnOnce(&mut Sink<'_>) -> Result<(), String>, sink: &mut Sink<'_>) -> Result<(), String> {
+    let (mut held, mut rows) = (Vec::new(), 0);
+    make(&mut |b| {
+        rows += b.rows;
+        held.push(b);
+        if rows < GATHERED {
+            return Ok(());
+        }
+        rows = 0;
+        sink(Batch::concat(std::mem::take(&mut held), &[]))
+    })?;
+    if rows > 0 { sink(Batch::concat(held, &[])) } else { Ok(()) }
+}
+
+/// The rows of `plan` a join's table is to be made over.
+fn build_side(plan: &Plan, ctx: &Ctx, asked: Vec<KeyTest>, keys: &[BE]) -> Result<Side, String> {
+    let shape = plan.shape();
+    if !streams(plan) || RAW.load(Ordering::Relaxed) {
+        let made = run(plan, ctx)?;
+        if !room::tight() || made.iter().map(|b| b.rows).sum::<usize>() == 0 {
+            return Ok(Side::Whole(made));
+        }
+        let held: usize = made.iter().map(Batch::bytes).sum();
+        let out = in_parts(pieces_of(made), keys, JoinKind::Inner)?;
+        room::take(-(held as i64));
+        return Ok(Side::Parts(out));
+    }
+    let s = stream(plan, ctx, asked)?;
+    let held: Mutex<Vec<Batch>> = Mutex::default();
+    let file: std::sync::OnceLock<Result<Putting<'_>, String>> = std::sync::OnceLock::new();
+    let full = AtomicBool::new(false);
+    let put = |b: Batch| match file.get_or_init(|| Putting::new(keys, false)) {
+        Ok(f) => f.put(b),
+        Err(e) => Err(e.clone()),
+    };
+    let piece = |make: &dyn Fn(&mut Sink<'_>) -> Result<(), String>| -> Result<(), String> {
+        let (mut mine, mut rows) = (Vec::new(), 0);
+        make(&mut |b| {
+            rows += b.rows;
+            mine.push(b);
+            if rows >= GATHERED && full.load(Ordering::Relaxed) {
+                rows = 0;
+                return put(Batch::concat(std::mem::take(&mut mine), &shape));
+            }
+            Ok(())
+        })?;
+        let all = Batch::concat(mine, &shape);
+        if all.rows == 0 {
+            return Ok(());
+        }
+        if full.load(Ordering::Relaxed) {
+            return put(all);
+        }
+        room::take(all.bytes() as i64);
+        held.lock().unwrap_or_else(|e| e.into_inner()).push(all);
+        if room::tight() {
+            full.store(true, Ordering::Relaxed);
+        }
+        Ok(())
+    };
+    try_par((0..s.pieces).collect(), |i| piece(&|sink| (s.make)(i, sink)))?;
+    if let Some(tail) = &s.tail {
+        piece(&|sink| tail(sink))?;
+    }
+    drop(s);
+    let held = held.into_inner().unwrap_or_else(|e| e.into_inner());
+    if !full.into_inner() {
+        return Ok(Side::Whole(held));
+    }
+    let bytes: usize = held.iter().map(Batch::bytes).sum();
+    try_par(held, put)?;
+    room::take(-(bytes as i64));
+    match file.into_inner() {
+        Some(f) => Ok(Side::Parts(f?.done()?)),
+        None => Ok(Side::Whole(Vec::new())),
+    }
+}
+
+/// Every row of `s`, in a file in parts by `keys`. `kind` is the join they
+/// are for: in some of them a row with a NULL key is nobody's.
+fn in_parts(s: Stream<'_>, keys: &[BE], kind: JoinKind) -> Result<Written, String> {
+    let to = Putting::new(keys, matches!(kind, JoinKind::Inner | JoinKind::Semi | JoinKind::AntiNullAware))?;
+    try_par((0..s.pieces).collect(), |i| gathered(|sink| (s.make)(i, sink), &mut |b| to.put(b)))?;
+    if let Some(tail) = &s.tail {
+        gathered(|sink| tail(sink), &mut |b| to.put(b))?;
+    }
+    to.done()
+}
+
+/// What hands a part's probe rows to a sink, a morsel at a time.
+type Probe<'p> = &'p dyn Fn(&mut Sink<'_>) -> Result<(), String>;
+
+/// A join of two files' parts, a piece for each. `join` gets a part of the
+/// side the table is made over, whole, and the other side's.
+fn joined_parts<'a>(
+    made: Written,
+    probe: Written,
+    join: impl Fn(Batch, Probe<'_>, &mut Sink<'_>) -> Result<(), String> + Sync + 'a,
+) -> Stream<'a> {
+    // As many parts at once as there is room for.
+    let most = (0..made.file.len()).map(|p| made.file.size(p)).map(|(rows, bytes)| rows * 24 + bytes * 4).max().unwrap_or(0);
+    let at_once = (room::left() as usize / (most + (1 << 20))).clamp(1, threads());
+    log::debug!("columnar: a join of {} with {} rows in {} parts, {at_once} at once", made.rows, probe.rows, made.file.len());
+    let turns = (Mutex::new(at_once), std::sync::Condvar::new());
+    Stream::new(made.file.len(), move |part, sink| {
+        struct Turn<'a>(&'a (Mutex<usize>, std::sync::Condvar));
+        impl Drop for Turn<'_> {
+            fn drop(&mut self) {
+                *self.0.0.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+                self.0.1.notify_one();
+            }
+        }
+        let mut free = turns.0.lock().unwrap_or_else(|e| e.into_inner());
+        while *free == 0 {
+            free = turns.1.wait(free).unwrap_or_else(|e| e.into_inner());
+        }
+        *free -= 1;
+        drop(free);
+        let _turn = Turn(&turns);
+        let table = made.file.whole(part)?;
+        let blocks = probe.file.blocks(part);
+        let rows = |sink: &mut Sink<'_>| -> Result<(), String> {
+            for block in &blocks {
+                for b in morsels(probe.file.read(*block)?) {
+                    sink(b)?;
+                }
+            }
+            Ok(())
+        };
+        let held = (table.bytes() + table.rows * 16) as i64;
+        room::take(held);
+        let out = join(table, &rows, sink);
+        room::take(-held);
+        out
     })
 }
 
@@ -2369,6 +2650,23 @@ impl Acc {
         }
     }
 
+    /// About what it holds.
+    fn bytes(&self) -> usize {
+        match self {
+            Acc::Count(v) => v.capacity() * 8,
+            Acc::SumI(v, s) => v.capacity() * 16 + s.capacity(),
+            Acc::SumF(v, s) => v.capacity() * 8 + s.capacity(),
+            Acc::AvgI(v, c) => v.capacity() * 16 + c.capacity() * 8,
+            Acc::AvgF(v, c) => v.capacity() * 8 + c.capacity() * 8,
+            Acc::Ends { v, seen, .. } => v.capacity() * 16 + seen.capacity(),
+            Acc::EndsAny { v, .. } => Scalar::bytes_of(v),
+            Acc::Spread(v) => v.capacity() * size_of::<Moments>(),
+            Acc::Nums { v, n, .. } => v.capacity() * size_of::<PgNum>() + n.capacity() * 8,
+            Acc::Distinct(g, _) => g.bytes(),
+            Acc::More(m) => m.bytes(),
+        }
+    }
+
     fn grow(&mut self, n: usize) {
         match self {
             Acc::Count(v) => v.resize(n, 0),
@@ -2904,6 +3202,8 @@ struct Partial {
     /// group).
     ints: Option<Vec<Option<i64>>>,
     accs: Vec<Acc>,
+    /// What of it was said to the statement's room.
+    said: usize,
 }
 
 /// Groups by the numbers of their keys' values: how those are numbered, and
@@ -2923,7 +3223,24 @@ impl Partial {
             seen: 0,
             ints: None,
             accs: aggs.iter().map(Acc::new).collect(),
+            said: 0,
         }
+    }
+
+    /// Says what it holds now.
+    fn say(&mut self) {
+        let now = self.bytes();
+        room::take(now as i64 - self.said as i64);
+        self.said = now;
+    }
+
+    /// About what its groups hold.
+    fn bytes(&self) -> usize {
+        self.keys.bytes()
+            + self.ikeys.capacity() * 8
+            + self.iheads.as_ref().map_or(0, |(_, h)| h.capacity() * 4)
+            + self.itable.bytes()
+            + self.accs.iter().map(Acc::bytes).sum::<usize>()
     }
 
     /// Makes `iheads` cover the keys `v`, or leaves them to the hash table
@@ -3168,9 +3485,19 @@ fn aggregate_pieces(
         };
         let (mut p, mut coded) = on.unwrap_or_else(|| (Partial::new(aggs), Coded::default()));
         let mut held = shares.spare.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default();
+        let mut rows = 0;
         // A morsel at a time: what each one computes stays in cache.
         make(i, &mut |piece| {
           for mut b in morsels(piece) {
+            rows += b.rows;
+            if rows >= 1 << 16 {
+                rows = 0;
+                p.say();
+                room::check()?;
+                if !global && room::tight() {
+                    shares.full.store(true, Ordering::Relaxed);
+                }
+            }
             for e in &shared {
                 let c = eval(e, &b)?.into_col(b.rows);
                 b.cols.push(c);
@@ -3181,12 +3508,14 @@ fn aggregate_pieces(
                 vec![0; b.rows]
             } else if int_key {
                 let Data::I64(v) = &kc[0].data else { return Err("an integer key held as another type".into()) };
-                if wide_ok && scattered(v) {
+                if shares.full.load(Ordering::Relaxed) || wide_ok && scattered(v) {
                     shares.take(&mut held, kc, None, &b)?;
                     continue;
                 }
                 p.int_gids(&kc[0], v)
-            } else if let Some(nums) = numbered(&kc, &coded.0) {
+            } else if !shares.full.load(Ordering::Relaxed)
+                && let Some(nums) = numbered(&kc, &coded.0)
+            {
                 if coded.0.len() != nums.len() || !coded.0.iter().zip(&nums).all(|(a, (b, _))| a.same(b)) {
                     let size = nums.iter().map(|(by, _)| by.size() + 1).product();
                     coded = (nums.iter().map(|(by, _)| by.clone()).collect(), vec![NONE; size]);
@@ -3227,7 +3556,7 @@ fn aggregate_pieces(
                 gid
             } else {
                 let hashes = p.keys.hash(&kc, b.rows);
-                if wide_ok && shares.many(&p) {
+                if shares.full.load(Ordering::Relaxed) || wide_ok && shares.many(&p) {
                     shares.take(&mut held, kc, Some(hashes), &b)?;
                     continue;
                 }
@@ -3247,6 +3576,7 @@ fn aggregate_pieces(
           }
           Ok(())
         })?;
+        p.say();
         if held.rows > 0 {
             shares.spare.lock().unwrap_or_else(|e| e.into_inner()).push(held);
         }
@@ -3376,6 +3706,10 @@ struct Shares<'a> {
     parts: std::sync::OnceLock<Parts>,
     /// What workers hold between two pieces.
     spare: Mutex<Vec<Held>>,
+    /// The groups take the room there is: the rows from now on are written
+    /// to a file in parts, and grouped a part at a time when all are there.
+    full: AtomicBool,
+    file: Mutex<Option<Arc<spill::Parts>>>,
 }
 
 struct Parts {
@@ -3401,7 +3735,7 @@ impl Parts {
 }
 
 /// The places of `parts` by part (`n` of them), and where each part's end.
-fn by_part(parts: &[u32], n: usize) -> (Vec<u32>, Vec<usize>) {
+pub(super) fn by_part(parts: &[u32], n: usize) -> (Vec<u32>, Vec<usize>) {
     let mut ends = vec![0usize; n + 1];
     parts.iter().for_each(|p| ends[*p as usize + 1] += 1);
     (0..n).for_each(|i| ends[i + 1] += ends[i]);
@@ -3412,6 +3746,15 @@ fn by_part(parts: &[u32], n: usize) -> (Vec<u32>, Vec<usize>) {
         at[*p as usize] += 1;
     }
     (order, ends)
+}
+
+/// Parts a spill file has.
+const SPILL_PARTS: usize = 128;
+
+/// The spill part of an integer key (`None`: NULL).
+#[inline(always)]
+fn part_of_int(k: Option<i64>) -> u32 {
+    k.map_or(0, |k| spill::part_of(k as u64, SPILL_PARTS))
 }
 
 impl<'a> Shares<'a> {
@@ -3436,7 +3779,7 @@ impl<'a> Shares<'a> {
                 })
             })
             .collect();
-        Shares { aggs, args, arg_of, int_key, parts: std::sync::OnceLock::new(), spare: Mutex::new(Vec::new()) }
+        Shares { aggs, args, arg_of, int_key, parts: std::sync::OnceLock::new(), spare: Mutex::default(), full: AtomicBool::new(false), file: Mutex::default() }
     }
 
     /// Whether rows of hashed keys are to come here: a worker has met many
@@ -3482,9 +3825,22 @@ impl<'a> Shares<'a> {
         if held.rows == 0 {
             return Ok(());
         }
-        let b = Batch::concat(held.batches, &[]);
-        let parts = self.parts(&b.cols, parts);
+        let mut b = Batch::concat(held.batches, &[]);
         let keys = b.cols.len() - self.args.len() - !self.int_key as usize;
+        if self.full.load(Ordering::Relaxed) {
+            let to = match &b.cols[if self.int_key { 0 } else { keys }] {
+                Col { data: Data::I64(v), nulls: Some(n), .. } if self.int_key => v.iter().zip(n).map(|(k, n)| part_of_int((!n).then_some(*k))).collect(),
+                Col { data: Data::I64(v), .. } if self.int_key => v.iter().map(|k| part_of_int(Some(*k))).collect::<Vec<u32>>(),
+                Col { data: Data::I64(h), .. } => h.iter().map(|h| spill::part_of(*h as u64, SPILL_PARTS)).collect(),
+                _ => return Err("group keys held as another type".into()),
+            };
+            if !self.int_key {
+                // Made again from the keys when they are read back.
+                b.cols.remove(keys);
+            }
+            return self.file()?.put(&b, &to);
+        }
+        let parts = self.parts(&b.cols, parts);
         let at: Vec<u32> = match (&b.cols[if self.int_key { 0 } else { keys }].data, self.int_key) {
             // The NULL key's group is the first part's.
             (Data::I64(v), true) => match &b.cols[0].nulls {
@@ -3498,6 +3854,7 @@ impl<'a> Shares<'a> {
         let (order, ends) = by_part(&at, n);
         let fold = |part: usize, p: &mut Partial| -> Result<(), String> {
             let rows = &order[ends[part]..ends[part + 1]];
+            let args: Vec<Col> = b.cols[b.cols.len() - self.args.len()..].iter().map(|c| c.gather(rows)).collect();
             let gid = if self.int_key {
                 let k = b.cols[0].gather(rows);
                 let Data::I64(v) = &k.data else { return Err("an integer key held as another type".into()) };
@@ -3509,12 +3866,8 @@ impl<'a> Shares<'a> {
                 p.groups = p.keys.len();
                 gid
             };
-            let args: Vec<Col> = b.cols[b.cols.len() - self.args.len()..].iter().map(|c| c.gather(rows)).collect();
-            let few = Few::new(&gid, p.groups);
-            for (acc, [arg, by]) in p.accs.iter_mut().zip(&self.arg_of) {
-                acc.grow(p.groups);
-                acc.update(&gid, arg.map(|a| &args[a]), by.map(|a| &args[a]), few.as_ref());
-            }
+            self.add(p, &gid, &args);
+            p.say();
             Ok(())
         };
         // Each worker starts at another part, and comes back to those that
@@ -3534,16 +3887,119 @@ impl<'a> Shares<'a> {
         Ok(())
     }
 
+    /// The arguments `args` of rows of the groups `gid` to `p`.
+    fn add(&self, p: &mut Partial, gid: &[u32], args: &[Col]) {
+        let few = Few::new(gid, p.groups);
+        for (acc, [arg, by]) in p.accs.iter_mut().zip(&self.arg_of) {
+            acc.grow(p.groups);
+            acc.update(gid, arg.map(|a| &args[a]), by.map(|a| &args[a]), few.as_ref());
+        }
+    }
+
+    fn file(&self) -> Result<Arc<spill::Parts>, String> {
+        let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(f) = &*file {
+            return Ok(f.clone());
+        }
+        let new = Arc::new(spill::Parts::new(SPILL_PARTS)?);
+        Ok(file.insert(new).clone())
+    }
+
+    /// [`Self::finish`] when rows were written to a file: part by part, the
+    /// groups there were by then, and the rows since.
+    fn finish_parts(&self, file: &spill::Parts, held: &[&Partial], keys: &[BE], aggs: &[AggSpec]) -> Result<Vec<Batch>, String> {
+        file.finish()?;
+        log::debug!("columnar: a GROUP BY wrote {} MB to a file in {} parts", file.written() >> 20, file.len());
+        let routed: Vec<(Vec<u32>, Vec<usize>)> = try_par(held.to_vec(), |p: &Partial| {
+            let at: Vec<u32> = if self.int_key {
+                (0..p.ikeys.len()).map(|g| part_of_int((Some(g as u32) != p.inull).then(|| p.ikeys[g]))).collect()
+            } else {
+                p.keys.hashes.iter().map(|h| spill::part_of(*h, SPILL_PARTS)).collect()
+            };
+            Ok(by_part(&at, SPILL_PARTS))
+        })?;
+        // As many at once as there is room for, were every row a group.
+        let most = (0..file.len()).map(|p| file.size(p).0).max().unwrap_or(0);
+        let each = most * (32 + 24 * (keys.len() + aggs.len())) + (1 << 20);
+        let at_once = (room::left() as usize / each).clamp(1, threads());
+        try_par_on(at_once, (0..file.len()).collect(), |part| {
+            let mut total = Partial::new(aggs);
+            for (p, (order, ends)) in held.iter().zip(&routed) {
+                self.merge(&mut total, p, &order[ends[part]..ends[part + 1]], keys, aggs);
+            }
+            for block in file.blocks(part) {
+                let b = file.read(block)?;
+                let (by, args) = b.cols.split_at(b.cols.len() - self.args.len());
+                let gid = if self.int_key {
+                    let Data::I64(v) = &by[0].data else { return Err("an integer key held as another type".into()) };
+                    total.int_gids(&by[0], v)
+                } else {
+                    let h = total.keys.hash(by, b.rows);
+                    let gid = total.keys.of_hashed(by, None, &h);
+                    total.groups = total.keys.len();
+                    gid
+                };
+                self.add(&mut total, &gid, args);
+                total.say();
+            }
+            let held = total.said;
+            let out = self.total(total, keys, aggs);
+            room::take(-(held as i64));
+            out
+        })
+    }
+
+    /// The groups `from` of `p` into `total`.
+    fn merge(&self, total: &mut Partial, p: &Partial, from: &[u32], keys: &[BE], aggs: &[AggSpec]) {
+        if from.is_empty() {
+            return;
+        }
+        let to = if self.int_key {
+            let v: Vec<i64> = from.iter().map(|g| p.ikeys[*g as usize]).collect();
+            let nulls = p.inull.map(|n| from.iter().map(|g| *g == n).collect());
+            let k = Col { ty: keys[0].ty, db: keys[0].db.clone(), data: Data::I64(v), nulls };
+            let Data::I64(v) = &k.data else { unreachable!("made above") };
+            total.int_gids(&k, v)
+        } else {
+            let h: Vec<u64> = from.iter().map(|g| p.keys.hashes[*g as usize]).collect();
+            let to = total.keys.of_hashed(&p.keys.cols, Some(from), &h);
+            total.groups = total.keys.len();
+            to
+        };
+        for (j, (a, b)) in total.accs.iter_mut().zip(&p.accs).enumerate() {
+            a.grow(total.groups);
+            a.merge_all(&to, b, from, aggs[j].arg.as_ref().is_some_and(|x| padded(&x.db)));
+        }
+    }
+
+    fn total(&self, mut total: Partial, keys: &[BE], aggs: &[AggSpec]) -> Result<Batch, String> {
+        if self.int_key {
+            let mut ints = vec![None; total.groups];
+            total.int_keys().for_each(|(g, k)| ints[g as usize] = Some(k));
+            total.ints = Some(ints);
+        }
+        finish_groups(total, keys, aggs)
+    }
+
     /// Every group, those of `partials` merged in; `None` when no rows came
     /// here.
-    fn finish(self, partials: &[Partial], keys: &[BE], aggs: &[AggSpec]) -> Result<Option<Vec<Batch>>, String> {
+    fn finish(mut self, partials: &[Partial], keys: &[BE], aggs: &[AggSpec]) -> Result<Option<Vec<Batch>>, String> {
         let spare = std::mem::take(&mut *self.spare.lock().unwrap_or_else(|e| e.into_inner()));
         let left: usize = spare.iter().map(|h| h.rows).sum();
         if left > 0 {
             let parts = (left / 512).clamp(1, Self::PARTS);
             try_par(spare, |h| self.fold(h, parts))?;
         }
-        let Some(parts) = self.parts.into_inner() else { return Ok(None) };
+        let file = self.file.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(file) = file {
+            let mine: Vec<Partial> = match self.parts.get_mut() {
+                Some(p) => std::mem::take(&mut p.all).into_iter().map(|p| p.into_inner().unwrap_or_else(|e| e.into_inner())).collect(),
+                None => Vec::new(),
+            };
+            let held: Vec<&Partial> = partials.iter().chain(&mine).filter(|p| p.groups > 0).collect();
+            return self.finish_parts(&file, &held, keys, aggs).map(Some);
+        }
+        let Some(parts) = self.parts.take() else { return Ok(None) };
         // The groups workers have of their own, by part.
         let routed: Vec<(Vec<u32>, Vec<usize>)> = try_par(partials.iter().collect(), |p: &Partial| {
             let at: Vec<u32> = if self.int_key {
@@ -3561,33 +4017,9 @@ impl<'a> Shares<'a> {
         let out = try_par(all, |(part, total)| {
             let mut total = total.into_inner().map_err(|_| "a worker failed while it grouped")?;
             for (p, (order, ends)) in partials.iter().zip(&routed) {
-                let from = &order[ends[part]..ends[part + 1]];
-                if from.is_empty() {
-                    continue;
-                }
-                let to = if self.int_key {
-                    let v: Vec<i64> = from.iter().map(|g| p.ikeys[*g as usize]).collect();
-                    let nulls = p.inull.map(|n| from.iter().map(|g| *g == n).collect());
-                    let k = Col { ty: keys[0].ty, db: keys[0].db.clone(), data: Data::I64(v), nulls };
-                    let Data::I64(v) = &k.data else { unreachable!("made above") };
-                    total.int_gids(&k, v)
-                } else {
-                    let h: Vec<u64> = from.iter().map(|g| p.keys.hashes[*g as usize]).collect();
-                    let to = total.keys.of_hashed(&p.keys.cols, Some(from), &h);
-                    total.groups = total.keys.len();
-                    to
-                };
-                for (j, (a, b)) in total.accs.iter_mut().zip(&p.accs).enumerate() {
-                    a.grow(total.groups);
-                    a.merge_all(&to, b, from, aggs[j].arg.as_ref().is_some_and(|x| padded(&x.db)));
-                }
+                self.merge(&mut total, p, &order[ends[part]..ends[part + 1]], keys, aggs);
             }
-            if self.int_key {
-                let mut ints = vec![None; total.groups];
-                total.int_keys().for_each(|(g, k)| ints[g as usize] = Some(k));
-                total.ints = Some(ints);
-            }
-            finish_groups(total, keys, aggs)
+            self.total(total, keys, aggs)
         })?;
         Ok(Some(out))
     }
