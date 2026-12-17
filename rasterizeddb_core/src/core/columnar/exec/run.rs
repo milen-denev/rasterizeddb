@@ -356,7 +356,7 @@ fn scan(table: &std::sync::Arc<TableMeta>, cols: &[usize], filter: Option<&BE>, 
     }
     // Each worker reads its group's wanted chunks (value, then NULL flag) in
     // one vectored read, decodes and filters them.
-    let batches = try_par(live, |g| scan_group(table, cols, &conjuncts, &seg, g, ctx))?;
+    let batches = try_par(live, |g| scan_group(table, cols, &conjuncts, &*seg, g, ctx))?;
     Ok(batches.into_iter().filter(|b| b.rows > 0).collect())
 }
 
@@ -387,7 +387,7 @@ fn stream<'a>(plan: &'a Plan, ctx: &'a Ctx) -> Result<Option<Stream<'a>>, String
             }
             Some(Stream {
                 pieces: live.len(),
-                make: Box::new(move |i| scan_group(table, cols, &conjuncts, &seg, live[i], ctx)),
+                make: Box::new(move |i| scan_group(table, cols, &conjuncts, &*seg, live[i], ctx)),
             })
         }
         Plan::Filter { input, pred } => stream(input, ctx)?.map(|s| Stream {
@@ -417,11 +417,28 @@ fn stream<'a>(plan: &'a Plan, ctx: &'a Ctx) -> Result<Option<Stream<'a>>, String
     })
 }
 
-/// The segment file of a table's row groups.
-fn segment(table: &TableMeta, ctx: &Ctx) -> Seg {
+/// The segment file of a table's row groups: the table's kept reader
+/// while the file has the length and modification time it was opened at,
+/// else a new one (kept in its place).
+fn segment(table: &TableMeta, ctx: &Ctx) -> std::sync::Arc<Seg> {
+    use crate::core::storage_providers::traits::StorageIO;
     let io_schema = table.table.io_schema.clone();
     let seg_name = crate::core::torn_tail::sidecar_name(&*io_schema, crate::core::columnar::store::SEG_SUFFIX);
-    ctx.handle.block_on(io_schema.create_new(seg_name))
+    let stamp = io_schema
+        .get_location()
+        .map(|l| std::path::Path::new(&l).join(&seg_name))
+        .and_then(|p| std::fs::metadata(p).ok())
+        .and_then(|m| Some((m.len(), m.modified().ok()?)));
+    let kept = &table.table.columnar_seg;
+    if let Some((len, at)) = stamp
+        && let Some((l, a, seg)) = &*kept.lock()
+        && (*l, *a) == (len, at)
+    {
+        return seg.clone();
+    }
+    let seg = std::sync::Arc::new(ctx.handle.block_on(io_schema.create_new(seg_name)));
+    *kept.lock() = stamp.map(|(len, at)| (len, at, seg.clone()));
+    seg
 }
 
 /// One row group of a scan: its wanted chunks (value, then NULL flag) read

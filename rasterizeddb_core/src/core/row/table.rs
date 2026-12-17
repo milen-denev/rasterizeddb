@@ -191,6 +191,12 @@ pub struct Table<S: StorageIO> {
     /// snapshot makes it sample again (`Supersessions`). Order: `write_lock`,
     /// then this.
     unique_lock: StdArc<crate::core::row::key_locks::KeyLocks>,
+    /// A columnar table's segment-file reader, kept between queries (a new
+    /// one maps the file afresh and faults in every page it reads), with
+    /// the file's length and modification time it was opened at. It goes
+    /// with the table, so a dropped table's file is not held open.
+    #[cfg(feature = "columnar")]
+    pub columnar_seg: StdArc<parking_lot::Mutex<Option<(u64, std::time::SystemTime, StdArc<S>)>>>,
     /// Held shared by every read and write, exclusively by full compaction.
     ///
     /// Incremental reclamation needs no such gate — it only ever hands out
@@ -1261,6 +1267,8 @@ impl<S: StorageIO> Table<S> {
             cache_instance: 0,
             write_lock: StdArc::new(tokio::sync::RwLock::new(())),
             unique_lock: StdArc::new(crate::core::row::key_locks::KeyLocks::new()),
+            #[cfg(feature = "columnar")]
+            columnar_seg: Default::default(),
             compaction_gate: StdArc::new(tokio::sync::RwLock::new(())),
             forget: StdArc::new(std::sync::OnceLock::new()),
             write_generation: StdArc::new(CacheGuard::new(AtomicU64::new(0))),
@@ -2177,6 +2185,8 @@ impl<S: StorageIO> Table<S> {
             cache_instance,
             write_lock,
             unique_lock: StdArc::new(crate::core::row::key_locks::KeyLocks::new()),
+            #[cfg(feature = "columnar")]
+            columnar_seg: Default::default(),
             compaction_gate,
             forget,
             write_generation,
