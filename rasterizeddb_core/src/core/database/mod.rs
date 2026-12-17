@@ -8389,6 +8389,14 @@ fn error_names_as_written(response: Vec<u8>) -> Vec<u8> {
 }
 
 async fn run_native_query(query: &str, database: Arc<Database>) -> Vec<u8> {
+    // Without its final `;`, and a comment after it, as pgwire's splitter
+    // leaves a statement: the passes below read it as part of the last
+    // term. `… OR (a = 1 AND n <= 10 + 10);` is no longer a group in
+    // brackets with it, so its constants were not folded, and a NUMERIC
+    // column refused the sum ("operand size does not match").
+    let mut alone = if query.contains(';') { crate::pgwire::split_statements(query) } else { Vec::new() };
+    let alone = if alone.len() == 1 { alone.pop() } else { None };
+    let query = alone.as_deref().unwrap_or(query);
     // An autocommit statement is its own transaction: `now()` is its start,
     // one instant for every call and row of it, as pgwire's
     // `execute_single_statement` sets (`statement_clock`). With no clock set

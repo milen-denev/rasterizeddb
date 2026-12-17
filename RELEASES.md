@@ -8,6 +8,10 @@
 - **An `UPDATE` passed by a row it matched and then could not read**, and counted one row fewer. It fails now.
 - **An `UPDATE` to a value over the size limit answered `UPDATE 0`**, and an upsert of one over an existing row `INSERT 0 0`, and the old value stayed. Both fail with `54000`, as an `INSERT` of one does.
 
+### Native protocol
+
+- **A statement ending in `;` could fail over the native protocol and no other**, with `operand size does not match the column type being evaluated`: TPC-H Q19, and others whose last condition is in brackets and computes a constant (`… OR (n >= 10 AND n <= 10 + 10);`).
+
 ### Privileges
 
 - **A database's owner may let other roles create tables.** `GRANT CREATE ON SCHEMA public TO app` by the role named in `CREATE DATABASE … OWNER` answered `GRANT` and changed nothing, so `app` still got `permission denied for schema public`. The owner is now recorded and may grant on the schema and the database, as in PostgreSQL. For a database made before this release, a superuser connected to it runs `ALTER DATABASE name OWNER TO role` once.

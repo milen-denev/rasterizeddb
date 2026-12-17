@@ -2252,3 +2252,25 @@ async fn a_role_statement_timeout_reaches_the_native_path() {
     let answer = tokio::time::timeout(std::time::Duration::from_secs(10), waiting).await.unwrap().unwrap();
     assert_eq!(answer[0], 2, "{}", String::from_utf8_lossy(&answer));
 }
+
+/// A statement's final `;` is no part of it. Read as part of the last
+/// branch, TPC-H Q19 failed over native alone ("operand size does not match
+/// the column type being evaluated"): the branch was no group in brackets
+/// any more, and its `10 + 10` was not folded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_final_semicolon_is_no_part_of_the_last_condition() {
+    let (_dir, db) = database().await;
+    let c = context(&db, false);
+    ok(&c, "CREATE TABLE line (id BIGINT PRIMARY KEY, part BIGINT, quantity NUMERIC(15,2), price NUMERIC(15,2))").await;
+    ok(&c, "CREATE TABLE part (partkey BIGINT PRIMARY KEY, brand CHAR(10), size BIGINT)").await;
+    ok(&c, "INSERT INTO part (partkey, brand, size) VALUES (1, 'Brand#31', 3), (2, 'Brand#32', 7)").await;
+    ok(&c, "INSERT INTO line (id, part, quantity, price) VALUES (1, 1, 5, 100), (2, 1, 12, 100), (3, 2, 20, 50), (4, 2, 21, 70)").await;
+    let joined = "SELECT id FROM line, part WHERE (partkey = part AND brand = 'Brand#31' AND quantity >= 1 AND quantity <= 1 + 10) \
+                  OR (partkey = part AND brand = 'Brand#32' AND quantity >= 10 AND quantity <= 10 + 10)";
+    for end in ["", ";", " ; ", ";\n-- done; really", "; /* ; */"] {
+        assert_eq!(rows(&c, &format!("{joined}{end}")).await.len(), 2, "{end:?}");
+        assert_eq!(rows(&c, &format!("SELECT id FROM line WHERE (quantity <= 1 + 10){end}")).await.len(), 1, "{end:?}");
+        assert_eq!(rows(&c, &format!("SELECT brand FROM part WHERE brand <> ';'{end}")).await.len(), 2, "{end:?}");
+        assert_eq!(affected(&c, &format!("UPDATE line SET price = price + 1 WHERE (quantity > 10 + 10){end}")).await, 1, "{end:?}");
+    }
+}
