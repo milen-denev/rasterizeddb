@@ -614,7 +614,7 @@ impl<'a> Planner<'a> {
                 1 => {
                     let r = &mut rels[used[0]];
                     let b = bind(&c, &mut RowEnv { scope: &r.scope })?;
-                    r.est *= selectivity(&c);
+                    r.est *= bound_selectivity(&b, &r.scope).unwrap_or_else(|| selectivity(&c));
                     let plan = std::mem::replace(&mut r.plan, Plan::One);
                     r.plan = add_filter(plan, b);
                 }
@@ -1252,6 +1252,21 @@ fn implied_or(c: &Expr, _k: usize, scope: &Scope) -> Option<Expr> {
 
 fn is_equality(c: &Expr) -> bool {
     matches!(c, Expr::Binary { op: BinOp::Eq, .. })
+}
+
+/// A bound condition's share of rows from its column's distinct values,
+/// when known: `col = k` one of them, `col IN (…)` as many as listed.
+fn bound_selectivity(b: &BE, scope: &Scope) -> Option<f64> {
+    let ndv = |e: &BE| match e.k {
+        K::Col(i) => scope.cols.get(i).map(|c| c.ndv).filter(|n| *n >= 1.0),
+        _ => None,
+    };
+    match &b.k {
+        K::Cmp(expr::Cmp::Eq, l, r) if r.is_const() => ndv(l).map(|n| 1.0 / n),
+        K::Cmp(expr::Cmp::Eq, l, r) if l.is_const() => ndv(r).map(|n| 1.0 / n),
+        K::InList(e, list, false) => ndv(e).map(|n| (list.len() as f64 / n).min(1.0)),
+        _ => None,
+    }
 }
 
 fn selectivity(c: &Expr) -> f64 {
