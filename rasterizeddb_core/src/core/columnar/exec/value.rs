@@ -75,30 +75,52 @@ pub struct StrVec {
     offsets: Vec<u32>,
     bytes: Vec<u8>,
     dict: Option<(Arc<StrVec>, Vec<u32>)>,
+    /// A dictionary in which a string may stand twice: a column that a
+    /// join's rows share ([`Self::shared`]).
+    repeats: bool,
 }
 
 impl StrVec {
     pub fn with_capacity(n: usize) -> StrVec {
         let mut offsets = Vec::with_capacity(n + 1);
         offsets.push(0);
-        StrVec { offsets, bytes: Vec::new(), dict: None }
+        StrVec { offsets, bytes: Vec::new(), dict: None, repeats: false }
     }
 
     /// Strings written one after another in `bytes`, ending at `offsets`.
     pub fn plain(offsets: Vec<u32>, bytes: Vec<u8>) -> StrVec {
-        StrVec { offsets, bytes, dict: None }
+        StrVec { offsets, bytes, dict: None, repeats: false }
     }
 
     /// Row `i` is `values[codes[i]]`; every code is below `values.len()`
-    /// and `values` is itself plain.
+    /// `values` is itself plain, and holds no string twice.
     pub fn coded(values: Arc<StrVec>, codes: Vec<u32>) -> StrVec {
         debug_assert!(values.dict.is_none());
-        StrVec { offsets: Vec::new(), bytes: Vec::new(), dict: Some((values, codes)) }
+        StrVec { offsets: Vec::new(), bytes: Vec::new(), dict: Some((values, codes)), repeats: false }
     }
 
-    /// The dictionary and each row's code, of a coded vector.
+    fn recoded(&self, values: &Arc<StrVec>, codes: Vec<u32>) -> StrVec {
+        StrVec { repeats: self.repeats, ..StrVec::coded(values.clone(), codes) }
+    }
+
+    /// This column for rows to be gathered from again and again: what is
+    /// gathered names its strings instead of copying them.
+    pub fn shared(self) -> StrVec {
+        if self.dict.is_some() {
+            return self;
+        }
+        let codes = (0..self.len() as u32).collect();
+        StrVec { repeats: true, ..StrVec::coded(Arc::new(self), codes) }
+    }
+
+    /// The dictionary and each row's code, of a coded vector. Two codes may
+    /// name equal strings when it [`Self::repeats`].
     pub fn dict(&self) -> Option<(&Arc<StrVec>, &[u32])> {
         self.dict.as_ref().map(|(d, c)| (d, &c[..]))
+    }
+
+    pub fn repeats(&self) -> bool {
+        self.repeats
     }
 
     /// The strings' bytes and where each ends, of a plain vector whose
@@ -123,7 +145,7 @@ impl StrVec {
 
     fn slice(&self, start: usize, len: usize) -> StrVec {
         if let Some((d, codes)) = &self.dict {
-            return StrVec::coded(d.clone(), codes[start..start + len].to_vec());
+            return self.recoded(d, codes[start..start + len].to_vec());
         }
         let end = start + len;
         let (a, b) = (self.offsets[start], self.offsets[end]);
@@ -134,9 +156,11 @@ impl StrVec {
         if let Some((d, codes)) = &self.dict {
             let mut out = vec![0u32; idx.len()];
             vec64::take_u32(kernels(), codes, idx, &mut out);
-            return StrVec::coded(d.clone(), out);
+            return self.recoded(d, out);
         }
+        let len: usize = idx.iter().map(|i| (self.offsets[*i as usize + 1] - self.offsets[*i as usize]) as usize).sum();
         let mut out = StrVec::with_capacity(idx.len());
+        out.bytes.reserve(len);
         for &i in idx {
             out.push(self.get(i as usize));
         }
@@ -148,6 +172,15 @@ impl StrVec {
             && Arc::ptr_eq(a, b)
         {
             x.extend_from_slice(y);
+            return;
+        }
+        if other.dict.is_none() && !other.is_empty() {
+            self.flatten();
+            let (from, to) = (other.offsets[0], *other.offsets.last().unwrap());
+            let at = self.bytes.len() as u32;
+            fits(self.bytes.len() + (to - from) as usize);
+            self.bytes.extend_from_slice(&other.bytes[from as usize..to as usize]);
+            self.offsets.extend(other.offsets[1..].iter().map(|o| o - from + at));
             return;
         }
         for i in 0..other.len() {
@@ -177,6 +210,16 @@ impl StrVec {
 
     #[inline]
     pub fn push(&mut self, b: &[u8]) {
+        if self.dict.is_some() || self.offsets.is_empty() {
+            self.flatten();
+        }
+        fits(self.bytes.len() + b.len());
+        self.bytes.extend_from_slice(b);
+        self.offsets.push(self.bytes.len() as u32);
+    }
+
+    /// Makes this plain: its own strings, one after another.
+    fn flatten(&mut self) {
         if self.dict.is_some() {
             let coded = std::mem::take(self);
             *self = StrVec::with_capacity(coded.len() + 1);
@@ -187,9 +230,21 @@ impl StrVec {
         if self.offsets.is_empty() {
             self.offsets.push(0);
         }
-        self.bytes.extend_from_slice(b);
-        self.offsets.push(self.bytes.len() as u32);
     }
+}
+
+/// Stops a column of more text than its offsets count, instead of wrapping
+/// them round to other rows' strings.
+#[inline(always)]
+fn fits(bytes: usize) {
+    if bytes > u32::MAX as usize {
+        too_much_text();
+    }
+}
+
+#[cold]
+fn too_much_text() -> ! {
+    panic!("a column of more than 4 GiB of text in one batch")
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -360,15 +415,33 @@ impl Col {
     /// [`Self::gather`] where an index of `u32::MAX` is a NULL (an outer
     /// join's unmatched side).
     pub fn gather_opt(&self, idx: &[u32]) -> Col {
-        let mut b = ColBuilder::new(self.ty, self.db.clone(), idx.len());
-        for &i in idx {
-            if i == u32::MAX {
-                b.push(&Scalar::Null);
-            } else {
-                b.push_from(self, i as usize);
-            }
+        let none: Vec<bool> = idx.iter().map(|i| *i == u32::MAX).collect();
+        if !none.contains(&true) {
+            return self.gather(idx);
         }
-        b.finish()
+        if self.is_empty() {
+            return Col::repeat(&Scalar::Null, self.ty, self.db.clone(), idx.len());
+        }
+        // Row 0's value stands under the NULL.
+        let some: Vec<u32> = idx.iter().map(|i| if *i == u32::MAX { 0 } else { *i }).collect();
+        let mut c = self.gather(&some);
+        let held = c.nulls.take();
+        c.nulls = Some(none.iter().enumerate().map(|(i, n)| *n || held.as_ref().is_some_and(|h| h[i])).collect());
+        c
+    }
+
+    /// Room for `more` rows.
+    fn reserve(&mut self, more: usize) {
+        match &mut self.data {
+            Data::Bool(v) => v.reserve(more),
+            Data::I64(v) | Data::D64(v, _) => v.reserve(more),
+            Data::I128(v) => v.reserve(more),
+            Data::F64(v) => v.reserve(more),
+            Data::Str(v) => match &mut v.dict {
+                Some((_, codes)) => codes.reserve(more),
+                None => v.offsets.reserve(more),
+            },
+        }
     }
 
     /// Appends `other`'s rows.
@@ -498,6 +571,17 @@ impl Batch {
         Batch { cols, rows }
     }
 
+    /// This batch for rows to be gathered from again and again
+    /// ([`StrVec::shared`]).
+    pub fn shared(mut self) -> Batch {
+        for c in &mut self.cols {
+            if let Data::Str(v) = &mut c.data {
+                *v = std::mem::take(v).shared();
+            }
+        }
+        self
+    }
+
     /// Rows `start..start + len`, copied.
     pub fn slice(&self, start: usize, len: usize) -> Batch {
         Batch::new(self.cols.iter().map(|c| c.slice(start, len)).collect(), len)
@@ -529,12 +613,16 @@ impl Batch {
                 rows: 0,
             };
         };
-        for b in it {
-            for (a, c) in first.cols.iter_mut().zip(&b.cols) {
-                a.append(c);
-            }
-            first.rows += b.rows;
-        }
+        let rest: Vec<Batch> = it.collect();
+        let more: usize = rest.iter().map(|b| b.rows).sum();
+        first.rows += more;
+        let join = |(j, mut a): (usize, Col)| {
+            a.reserve(more);
+            rest.iter().for_each(|b| a.append(&b.cols[j]));
+            a
+        };
+        let cols = std::mem::take(&mut first.cols).into_iter().enumerate();
+        first.cols = if more >= 1 << 16 { super::run::par_map(cols.collect(), join) } else { cols.map(join).collect() };
         first
     }
 }

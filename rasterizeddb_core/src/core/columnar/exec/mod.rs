@@ -10,6 +10,7 @@
 //! [`set_enabled`] (`SET CONFIG columnar.exec`).
 
 pub mod expr;
+mod keys;
 pub mod plan;
 pub mod run;
 pub mod value;

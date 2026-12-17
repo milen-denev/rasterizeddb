@@ -22,6 +22,7 @@ pub mod bytes;
 pub mod cmp;
 pub mod gather;
 pub mod group;
+pub mod hash;
 pub mod pack;
 pub mod probe;
 pub mod select;
