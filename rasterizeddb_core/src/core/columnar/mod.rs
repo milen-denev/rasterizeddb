@@ -25,22 +25,26 @@ pub mod types;
 
 use crate::core::ledger_hooks::WriteKind;
 
-/// Refuses the writes a columnar table does not take yet (A1): only new rows
-/// (`INSERT`, `COPY`), `DROP` and `RENAME` reach it. A change to a frozen row
-/// needs the delete records of A2, and a write that moves rows (compaction,
-/// vacuum's slot reuse, a partition move) would leave the row groups naming
-/// slots that hold other rows.
+/// Refuses the writes a columnar table does not take yet. Rows are changed
+/// in the table's row files as in any table; a change to rows a row group
+/// holds (UPDATE, DELETE, TRUNCATE, ON CONFLICT, compaction) first drops the
+/// groups ([`store::unfreeze`]), and a later freeze makes them again. An
+/// ALTER that reshapes the table, and moving versions between file sets,
+/// are refused until the groups can follow them.
 pub fn admit(table: &str, write: &WriteKind<'_>) -> Result<(), String> {
     let what = match write {
-        WriteKind::Insert | WriteKind::Drop | WriteKind::Rewind | WriteKind::Other(_) => return Ok(()),
+        WriteKind::Insert
+        | WriteKind::InsertOnConflict
+        | WriteKind::Update
+        | WriteKind::Delete
+        | WriteKind::Truncate
+        | WriteKind::Maintenance
+        | WriteKind::Drop
+        | WriteKind::Rewind
+        | WriteKind::Other(_) => return Ok(()),
         WriteKind::Alter(clause) if clause.eq_ignore_ascii_case("RENAME") => return Ok(()),
         WriteKind::Alter(clause) => format!("ALTER TABLE … {clause}"),
-        WriteKind::InsertOnConflict => "INSERT … ON CONFLICT".to_string(),
         WriteKind::RawVersion | WriteKind::Move => "moving row versions".to_string(),
-        WriteKind::Update => "UPDATE".to_string(),
-        WriteKind::Delete => "DELETE".to_string(),
-        WriteKind::Truncate => "TRUNCATE".to_string(),
-        WriteKind::Maintenance => "VACUUM or compaction".to_string(),
     };
     Err(format!("0A000: {what} is not supported on columnar table \"{table}\" yet"))
 }

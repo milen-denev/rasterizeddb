@@ -614,6 +614,24 @@ pub fn compare(c: Cmp, l: BE, r: BE) -> Result<BE, String> {
     if matches!(l.k, K::Lit(Scalar::Null)) || matches!(r.k, K::Lit(Scalar::Null)) {
         return Ok(BE::lit(Scalar::Null, Ty::Bool));
     }
+    // A date compared with a timestamp constant: compared as dates, the
+    // bound moved to the day that keeps the answer (the column stays a date,
+    // so its statistics prune and nothing is converted per row).
+    let (c, l, r) = if l.is_const() && !r.is_const() { (c.flip(), r, l) } else { (c, l, r) };
+    if l.ty == Ty::Date && r.ty == Ty::Ts {
+        if let K::Lit(Scalar::Int(t)) = r.k {
+            let day = t.div_euclid(DAY_US) - PG_EPOCH_DAYS;
+            let exact = t.rem_euclid(DAY_US) == 0;
+            let (c, bound) = match c {
+                Cmp::Lt | Cmp::Ge if !exact => (c, day + 1),
+                Cmp::Eq if !exact => return Ok(BE::lit(Scalar::Bool(false), Ty::Bool)),
+                Cmp::Ne if !exact => return Ok(BE::lit(Scalar::Bool(true), Ty::Bool)),
+                c => (c, day),
+            };
+            let r = BE::lit(Scalar::Int(bound), Ty::Date);
+            return Ok(BE::new(K::Cmp(c, Box::new(l), Box::new(r)), Ty::Bool));
+        }
+    }
     let (l, r) = coerce_pair(l, r)?;
     // Constants on the right, so evaluation has one shape to look for.
     let (c, l, r) = if l.is_const() && !r.is_const() { (c.flip(), r, l) } else { (c, l, r) };

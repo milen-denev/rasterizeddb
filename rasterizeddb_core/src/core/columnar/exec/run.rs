@@ -174,28 +174,35 @@ fn scan(table: &std::sync::Arc<TableMeta>, cols: &[usize], filter: Option<&BE>, 
     let seg = ctx.handle.block_on(io_schema.create_new(seg_name));
     let wave = (threads() * 2).max(1);
     let mut out = Vec::new();
-    for groups in table.groups.chunks(wave) {
-        // Each group's wanted chunks, read in one vectored read.
+    // Row groups whose statistics rule the filter out are never read.
+    let live: Vec<&crate::core::columnar::group::GroupMeta> =
+        table.groups.iter().filter(|g| filter.is_none_or(|f| !pruned(f, g, table, cols))).collect();
+    for groups in live.chunks(wave) {
+        // Each group's wanted chunks (value, then NULL flag), in one
+        // vectored read.
         let mut reads: Vec<Vec<Option<Vec<u8>>>> = Vec::with_capacity(groups.len());
         for g in groups {
-            let mut bufs: Vec<Option<Vec<u8>>> = Vec::with_capacity(cols.len());
-            let mut want: Vec<(u64, usize)> = Vec::new();
-            for &c in cols {
-                let wo = table.fields[c].write_order;
-                match g.fields.iter().position(|f| *f == wo) {
-                    Some(k) => {
-                        let m = &g.columns[k];
-                        want.push((g.seg_offset + m.offset as u64, bufs.len()));
-                        bufs.push(Some(vec![0u8; m.len as usize]));
-                    }
-                    None => bufs.push(None),
+            let mut bufs: Vec<Option<Vec<u8>>> = Vec::with_capacity(cols.len() * 2);
+            let mut want: Vec<u64> = Vec::new();
+            let mut add = |wo: Option<u64>, bufs: &mut Vec<Option<Vec<u8>>>| match wo
+                .and_then(|wo| g.fields.iter().position(|f| *f == wo))
+            {
+                Some(k) => {
+                    let m = &g.columns[k];
+                    want.push(g.seg_offset + m.offset as u64);
+                    bufs.push(Some(vec![0u8; m.len as usize]));
                 }
+                None => bufs.push(None),
+            };
+            for &c in cols {
+                add(Some(table.fields[c].write_order), &mut bufs);
+                add(table.fields[c].null_flag, &mut bufs);
             }
             {
                 let mut slices: Vec<(u64, &mut [u8])> = Vec::with_capacity(want.len());
                 let mut w = want.iter();
                 for buf in bufs.iter_mut().flatten() {
-                    let (at, _) = w.next().expect("one read per wanted chunk");
+                    let at = w.next().expect("one read per wanted chunk");
                     slices.push((*at, buf.as_mut_slice()));
                 }
                 if !slices.is_empty() && !seg.try_read_vectored_sync(&mut slices) {
@@ -206,18 +213,30 @@ fn scan(table: &std::sync::Arc<TableMeta>, cols: &[usize], filter: Option<&BE>, 
         }
         let work: Vec<(usize, Vec<Option<Vec<u8>>>)> = reads.into_iter().enumerate().collect();
         let batches = try_par(work, |(gi, bufs)| {
-            let g = &groups[gi];
+            let g = groups[gi];
             let n = g.rows as usize;
             let mut out_cols = Vec::with_capacity(cols.len());
-            for (j, buf) in bufs.into_iter().enumerate() {
-                let f = &table.fields[cols[j]];
-                let col = match buf {
+            let mut bufs = bufs.into_iter();
+            for &c in cols {
+                let f = &table.fields[c];
+                let (value, flag) = (bufs.next().flatten(), bufs.next().flatten());
+                let mut col = match value {
                     Some(bytes) => {
                         let c = chunk::decode(&bytes).map_err(|e| format!("{}.{}: {e}", table.name, f.name))?;
                         from_chunk(&c, f.class, f.ty, &f.db)?
                     }
                     None => Col::repeat(&Scalar::Null, f.ty, f.db.clone(), n),
                 };
+                if let Some(bytes) = flag {
+                    let flags = chunk::decode(&bytes).map_err(|e| format!("{}.{}: {e}", table.name, f.name))?;
+                    if let chunk::Data::Int(v) = &flags.data {
+                        let mut nulls = col.nulls.take().unwrap_or_else(|| vec![false; n]);
+                        for (i, x) in v.iter().enumerate().take(n) {
+                            nulls[i] |= *x != 0;
+                        }
+                        col.nulls = nulls.iter().any(|x| *x).then_some(nulls);
+                    }
+                }
                 out_cols.push(col);
             }
             let b = Batch::new(out_cols, n);
@@ -229,6 +248,53 @@ fn scan(table: &std::sync::Arc<TableMeta>, cols: &[usize], filter: Option<&BE>, 
         out.extend(batches.into_iter().filter(|b| b.rows > 0));
     }
     Ok(out)
+}
+
+/// Whether a group's statistics prove no row of it passes `filter`: some
+/// conjunct compares a column with a constant its min and max rule out.
+fn pruned(filter: &BE, g: &crate::core::columnar::group::GroupMeta, table: &TableMeta, cols: &[usize]) -> bool {
+    use super::expr::{Cmp, K};
+    let range = |i: usize| -> Option<(i128, i128)> {
+        let f = &table.fields[*cols.get(i)?];
+        if f.null_flag.is_some() || !matches!(f.ty, Ty::Int | Ty::Dec | Ty::Date | Ty::Ts) {
+            return None;
+        }
+        let k = g.fields.iter().position(|w| *w == f.write_order)?;
+        g.columns[k].stats.int_range
+    };
+    let constant = |s: &Scalar| -> Option<i128> {
+        match s {
+            Scalar::Int(v) => Some(*v as i128),
+            Scalar::Dec(v) => Some(*v),
+            _ => None,
+        }
+    };
+    let rules_out = |e: &BE| -> bool {
+        match &e.k {
+            K::Cmp(c, l, r) => {
+                let (K::Col(i), K::Lit(s)) = (&l.k, &r.k) else { return false };
+                let (Some((lo, hi)), Some(k)) = (range(*i), constant(s)) else { return false };
+                match c {
+                    Cmp::Eq => k < lo || k > hi,
+                    Cmp::Lt => lo >= k,
+                    Cmp::Le => lo > k,
+                    Cmp::Gt => hi <= k,
+                    Cmp::Ge => hi < k,
+                    Cmp::Ne => lo == hi && lo == k,
+                }
+            }
+            K::InList(x, list, false) => {
+                let K::Col(i) = x.k else { return false };
+                let Some((lo, hi)) = range(i) else { return false };
+                list.iter().all(|s| constant(s).is_some_and(|k| k < lo || k > hi))
+            }
+            _ => false,
+        }
+    };
+    match &filter.k {
+        K::And(parts) => parts.iter().any(|p| rules_out(p) || matches!(p.k, K::And(_)) && pruned(p, g, table, cols)),
+        _ => rules_out(filter),
+    }
 }
 
 // ----------------------------------------------------------------- keys

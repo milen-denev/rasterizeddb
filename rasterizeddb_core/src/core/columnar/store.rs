@@ -252,6 +252,9 @@ pub async fn freeze<S: StorageIO>(table: &Table<S>, min_tail: usize) -> io::Resu
         }
     }
     out.frozen_slots = group_first;
+    if out.groups > 0 || manifest.live().next().is_some() {
+        set_live(&io_schema.get_name(), true);
+    }
     if out.groups > 0 {
         log::info!(
             "columnar: froze {} rows of {} into {} row group(s); tail starts at slot {}",
@@ -262,4 +265,80 @@ pub async fn freeze<S: StorageIO>(table: &Table<S>, min_tail: usize) -> io::Resu
         );
     }
     Ok(out)
+}
+
+/// Per table (by schema file): whether it has live row groups as far as this
+/// process knows. 0 unknown, 1 some, 2 none. Read before every change so a
+/// row-at-a-time UPDATE does not read the manifest per row.
+static LIVE: LazyLock<parking_lot::Mutex<HashMap<String, u8>>> = LazyLock::new(Default::default);
+
+fn set_live(key: &str, some: bool) {
+    LIVE.lock().insert(key.to_string(), if some { 1 } else { 2 });
+}
+
+/// Drops every live row group of `table`, before a change to rows a group
+/// holds (UPDATE, DELETE, TRUNCATE, ON CONFLICT, compaction): the engine
+/// then declines the table and the row executor answers it, from the row
+/// files the change is made in, until [`freeze`] runs again. Conservative:
+/// a change that rolls back costs a re-freeze, never a wrong answer.
+pub async fn unfreeze<S: StorageIO>(table: &Table<S>) -> io::Result<()> {
+    if !table.schema.special.is_columnar() {
+        return Ok(());
+    }
+    let io_schema = table.io_schema.clone();
+    let key = io_schema.get_name();
+    if LIVE.lock().get(&key) == Some(&2) {
+        return Ok(());
+    }
+    let lock = freeze_lock(&key);
+    let _held = lock.lock().await;
+    let manifest = manifest(&io_schema).await?;
+    let live: Vec<u64> = manifest.live().map(|g| g.id).collect();
+    if !live.is_empty() {
+        let man_name = sidecar_name(&*io_schema, MAN_SUFFIX);
+        let man = io_schema.create_new(man_name.clone()).await;
+        if man.get_len().await as usize != manifest.valid_len {
+            man.truncate(manifest.valid_len as u64).await?;
+        }
+        let mut records = Vec::new();
+        for id in &live {
+            records.extend(group::drop_record(*id, 0));
+        }
+        let mut writes = SidecarWrites::default();
+        writes.add(man_name, &records);
+        writes.commit(&*io_schema).await?;
+        log::info!("columnar: {} changed; its {} row group(s) dropped until it is frozen again", table.schema.name, live.len());
+    }
+    set_live(&key, false);
+    Ok(())
+}
+
+/// Whether a query that finds unfrozen rows starts a background freeze
+/// (`RDB_COLUMNAR_REFREEZE=0` turns it off; a load still freezes).
+pub fn refreeze_enabled() -> bool {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("RDB_COLUMNAR_REFREEZE").map_or(true, |v| v != "0"));
+    *ON
+}
+
+/// Tables a background freeze is running or queued for.
+static REFREEZING: LazyLock<parking_lot::Mutex<std::collections::HashSet<String>>> = LazyLock::new(Default::default);
+
+/// Freezes `table` in the background, once at a time per table, after a
+/// short pause (a burst of writes settles first). Called when a query found
+/// rows past the last row group.
+pub fn refreeze_soon(table: Arc<Table<crate::core::storage_providers::backend::DbStorageProvider>>) {
+    if !table.schema.special.is_columnar() {
+        return;
+    }
+    let key = table.io_schema.get_name();
+    if !REFREEZING.lock().insert(key.clone()) {
+        return;
+    }
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        if let Err(e) = freeze(&table, 1).await {
+            log::error!("columnar: background freeze of {} failed: {e}", table.schema.name);
+        }
+        REFREEZING.lock().remove(&key);
+    });
 }

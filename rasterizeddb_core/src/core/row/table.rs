@@ -2786,6 +2786,8 @@ impl<S: StorageIO> Table<S> {
     pub async fn vacuum_now(&self) -> Result<VacuumReport> {
         let d = self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Maintenance)?;
+        #[cfg(feature = "columnar")]
+        crate::core::columnar::store::unfreeze(self).await?;
         // Joined by `retire`, like the service's own sweeps.
         let _tick = self.maintenance_tick.lock().await;
         let config = VacuumConfig::default();
@@ -2857,6 +2859,8 @@ impl<S: StorageIO> Table<S> {
         // compaction is told apart (gate wait, moves, checkpoint, rebuild).
         let started = std::time::Instant::now();
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Maintenance)?;
+        #[cfg(feature = "columnar")]
+        crate::core::columnar::store::unfreeze(self).await?;
         // Compaction is the one writer whose effects the log cannot describe:
         // it moves rows and then shortens the file, and a truncation has no
         // redo record. A backup's fuzzy copy is only made consistent by replay,
@@ -5692,6 +5696,8 @@ impl<S: StorageIO> Table<S> {
     pub(crate) async fn insert_conflict_in_txn(&self, mut row_write: RowWrite, written_by: TxId) -> Result<()> {
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::InsertOnConflict)?;
+        #[cfg(feature = "columnar")]
+        crate::core::columnar::store::unfreeze(self).await?;
         if !self.has_unique {
             return Ok(());
         }
@@ -5784,7 +5790,9 @@ impl<S: StorageIO> Table<S> {
             // The columns that store their values compressed (`core::compression`).
             &self.schema.compression,
             None,
-            Some(&d.free_space),
+            // A columnar table's row groups name slot ranges (`columnar::store`):
+            // a new row written into a freed slot inside one would be missed.
+            (!self.schema.special.is_columnar()).then_some(&d.free_space),
             None,
             written_by,
         )
@@ -7306,6 +7314,8 @@ impl<S: StorageIO> Table<S> {
     ) -> Result<u64> {
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Delete)?;
+        #[cfg(feature = "columnar")]
+        crate::core::columnar::store::unfreeze(self).await?;
         self.delete_rows_in_txn(where_clause, query_row_fetch, limit, FROZEN_TX)
             .await
     }
@@ -7320,6 +7330,8 @@ impl<S: StorageIO> Table<S> {
     ) -> Result<u64> {
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Delete)?;
+        #[cfg(feature = "columnar")]
+        crate::core::columnar::store::unfreeze(self).await?;
         self.delete_rows_as_of(where_clause, query_row_fetch, limit, deleted_by, None, None)
             .await
     }
@@ -7407,6 +7419,8 @@ impl<S: StorageIO> Table<S> {
     ) -> Result<Option<u64>> {
         let d = self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Delete)?;
+        #[cfg(feature = "columnar")]
+        crate::core::columnar::store::unfreeze(self).await?;
         info!("Deleting rows");
         crate::core::shard_hooks::check_stamp(
             d.guard.as_ref().and_then(|g| g.stamped_range()),
@@ -7708,6 +7722,8 @@ impl<S: StorageIO> Table<S> {
     ) -> Result<u64> {
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Update)?;
+        #[cfg(feature = "columnar")]
+        crate::core::columnar::store::unfreeze(self).await?;
         self.update_rows_in_txn(where_clause, query_row_fetch, updates, limit, FROZEN_TX)
             .await
     }
@@ -7723,6 +7739,8 @@ impl<S: StorageIO> Table<S> {
     ) -> Result<u64> {
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Update)?;
+        #[cfg(feature = "columnar")]
+        crate::core::columnar::store::unfreeze(self).await?;
         self.update_rows_with_expressions(
             where_clause,
             query_row_fetch,
@@ -7752,6 +7770,8 @@ impl<S: StorageIO> Table<S> {
     ) -> Result<u64> {
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Update)?;
+        #[cfg(feature = "columnar")]
+        crate::core::columnar::store::unfreeze(self).await?;
         self.update_rows_as_of(
             where_clause,
             query_row_fetch,
@@ -7784,6 +7804,8 @@ impl<S: StorageIO> Table<S> {
     ) -> Result<u64> {
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Update)?;
+        #[cfg(feature = "columnar")]
+        crate::core::columnar::store::unfreeze(self).await?;
         self.update_rows_body(where_clause, query_row_fetch, updates, expressions, limit, written_by, visibility, collect, None)
             .await
     }
@@ -7810,6 +7832,8 @@ impl<S: StorageIO> Table<S> {
     ) -> Result<u64> {
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Update)?;
+        #[cfg(feature = "columnar")]
+        crate::core::columnar::store::unfreeze(self).await?;
         self.update_rows_body(
             where_clause,
             query_row_fetch,

@@ -132,10 +132,20 @@ async fn load_meta(
     let Ok(io_pointers) = table.io_pointers() else { return Ok(None) };
     let slots = io_pointers.get_len().await / ROW_POINTER_RECORD_LEN as u64;
     if slots != manifest.frozen_slots() {
+        // Rows past the last group: the row executor answers this one, and
+        // the settled ones are frozen in the background for the next.
+        if slots > manifest.frozen_slots() && super::store::refreeze_enabled() {
+            super::store::refreeze_soon(table.clone());
+        }
         return Ok(None);
     }
     let mut fields = Vec::new();
-    for (f, class) in super::store::group_fields(&table.schema.fields) {
+    let all_fields = super::store::group_fields(&table.schema.fields);
+    let flag_of = |name: &str| {
+        let flag = crate::core::rql::nullable::flag_column_name(name);
+        all_fields.iter().find(|(f, _)| f.name.eq_ignore_ascii_case(&flag)).map(|(f, _)| f.write_order)
+    };
+    for (f, class) in &all_fields {
         // Hidden columns (NULL flags, row versions) are the engine's own
         // business, not the query's.
         if f.name.starts_with("__") {
@@ -143,15 +153,17 @@ async fn load_meta(
         }
         let db = f.db_type.clone();
         match ty_of(&db.physical()).or_else(|| ty_of(&db)) {
-            Some(ty) => fields.push(FieldMeta { name: f.name.to_ascii_lowercase(), ty, db, class, write_order: f.write_order }),
+            Some(ty) => fields.push(FieldMeta {
+                name: f.name.to_ascii_lowercase(),
+                ty,
+                db,
+                class: *class,
+                write_order: f.write_order,
+                null_flag: flag_of(&f.name),
+            }),
             None if all => return Ok(None),
             None => {}
         }
-    }
-    // A NULL flag column says a value is NULL; the engine has not learned
-    // to read them yet.
-    if table.schema.fields.iter().any(|f| !f.is_deleted && f.name.starts_with(crate::core::rql::nullable::NULL_FLAG_PREFIX)) {
-        return Ok(None);
     }
     let groups: Vec<_> = manifest.live().cloned().collect();
     let rows = groups.iter().map(|g| g.rows as u64).sum();
