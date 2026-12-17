@@ -51,6 +51,11 @@ each_level! {
         lo.unsigned_abs().max(hi.unsigned_abs())
     }
 
+    /// The least and the greatest value; `(i64::MAX, i64::MIN)` of none.
+    pub fn min_max(x: &[i64]) -> (i64, i64) {
+        x.iter().fold((i64::MAX, i64::MIN), |(lo, hi), v| (lo.min(*v), hi.max(*v)))
+    }
+
     /// `x[i] * y[i]`, wrapping.
     pub fn mul(x: &[i64], y: &[i64], out: &mut [i64]) {
         assert!(x.len() == y.len() && x.len() == out.len(), "columns of one length");
@@ -372,6 +377,8 @@ mod tests {
                     assert_eq!(got, zip(&|x, _| x.wrapping_mul(a).wrapping_add(b)), "{simd:?} {a} {b}");
                     assert_eq!(sum(simd, &x), x.iter().fold(0, |t: i64, v| t.wrapping_add(*v)));
                     assert_eq!(dot(simd, &x, &y), zip(&|x, y| x.wrapping_mul(y)).iter().fold(0, |t: i64, v| t.wrapping_add(*v)));
+                    let want = (x.iter().min().copied().unwrap_or(i64::MAX), x.iter().max().copied().unwrap_or(i64::MIN));
+                    assert_eq!(min_max(simd, &x), want);
                     assert_eq!(max_abs(simd, &x), x.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0));
                 }
             }

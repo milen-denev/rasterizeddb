@@ -11,6 +11,7 @@ use super::expr::{eval, eval_col, scalar_cmp, trim_pad, BE};
 use super::plan::{AggF, AggSpec, JoinKind, Plan, SortKey, TableMeta};
 use super::value::*;
 use crate::simds::cpu::kernels;
+use rasterizeddb_asm::table::KeyTable;
 use rasterizeddb_asm::{group, pack, probe, vec64};
 use crate::core::columnar::chunk;
 use crate::core::storage_providers::traits::StorageIO;
@@ -1836,6 +1837,24 @@ impl Acc {
         }
     }
 
+    /// Merges `other`'s group `from[i]` into this one's group `to[i]`, for
+    /// every `i`.
+    fn merge_all(&mut self, to: &[u32], other: &Acc, from: &[u32], is_max: bool, pad: bool) {
+        let pairs = to.iter().zip(from).map(|(t, f)| (*t as usize, *f as usize));
+        match (&mut *self, other) {
+            (Acc::Count(a), Acc::Count(b)) => pairs.for_each(|(t, f)| a[t] += b[f]),
+            (Acc::SumI(a, sa), Acc::SumI(b, sb)) => pairs.for_each(|(t, f)| {
+                a[t] += b[f];
+                sa[t] |= sb[f];
+            }),
+            (Acc::AvgI(a, na), Acc::AvgI(b, nb)) => pairs.for_each(|(t, f)| {
+                a[t] += b[f];
+                na[t] += nb[f];
+            }),
+            _ => pairs.for_each(|(t, f)| self.merge(t, other, f, is_max, pad)),
+        }
+    }
+
     /// Merges `other`'s group `from` into this one's group `to`.
     fn merge(&mut self, to: usize, other: &Acc, from: usize, is_max: bool, pad: bool) {
         match (self, other) {
@@ -1927,8 +1946,13 @@ impl Few {
 /// A partial aggregation: groups (first key values) and accumulators.
 struct Partial {
     map: Map<Vec<u8>, u32>,
-    /// Groups by one integer key (`int_key`), and the NULL key's group.
-    imap: Map<i64, u32>,
+    /// Groups by one integer key (`int_key`): each group's key (0 for the
+    /// NULL key's, which is `inull`), and how a key's group is found: by
+    /// its distance from the smallest, where the piece's keys lie close
+    /// together, or in a hash table.
+    ikeys: Vec<i64>,
+    iheads: Option<(i64, Vec<u32>)>,
+    itable: KeyTable<u64>,
     inull: Option<u32>,
     /// Groups by short keys packed into a word ([`pack_keys`]), this
     /// partial's only; merged through their byte encoding.
@@ -1944,13 +1968,84 @@ impl Partial {
     fn new(aggs: &[AggSpec]) -> Self {
         Partial {
             map: new_map(),
-            imap: new_map(),
+            ikeys: Vec::new(),
+            iheads: None,
+            itable: KeyTable::with_capacity(0),
             inull: None,
             pmap: new_map(),
             keys: Vec::new(),
             ints: None,
             accs: aggs.iter().map(Acc::new).collect(),
         }
+    }
+
+    /// Chooses how the integer keys `v`, all this partial will see, are
+    /// found.
+    fn expect_ints(&mut self, v: &[i64]) {
+        let (lo, hi) = vec64::min_max(kernels(), v);
+        if !v.is_empty() && (hi as i128 - lo as i128) < v.len() as i128 * 4 + 1024 {
+            self.iheads = Some((lo, vec![u32::MAX; (hi - lo) as usize + 1]));
+        }
+    }
+
+    /// Each row's group under one integer key, new ones added.
+    fn int_gids(&mut self, c: &Col, v: &[i64]) -> Vec<u32> {
+        let mut gid = vec![u32::MAX; v.len()];
+        if let Some((lo, heads)) = &self.iheads {
+            probe::lookup(kernels(), v, *lo, heads, &mut gid);
+        }
+        // Rows stored in key order (lineitem by order) repeat the last
+        // row's key: its group, with no lookup.
+        let mut last: Option<(i64, u32)> = None;
+        for (i, (g, k)) in gid.iter_mut().zip(v).enumerate() {
+            let n = self.keys.len() as u32;
+            let found = if c.is_null(i) {
+                *self.inull.get_or_insert(n)
+            } else if *g != u32::MAX {
+                continue;
+            } else if let Some((l, g)) = last
+                && l == *k
+            {
+                g
+            } else {
+                let slot = match &mut self.iheads {
+                    Some((lo, heads)) => heads.get_mut(k.wrapping_sub(*lo) as u64 as usize),
+                    None => None,
+                };
+                let g = match slot {
+                    Some(h) => {
+                        if *h == u32::MAX {
+                            *h = n;
+                        }
+                        *h
+                    }
+                    None => self.itable.entry(*k as u64, n).map_or(n, |g| *g),
+                };
+                last = Some((*k, g));
+                g
+            };
+            if found == n {
+                self.keys.push(Vec::new());
+                self.ikeys.push(if c.is_null(i) { 0 } else { *k });
+            }
+            *g = found;
+        }
+        gid
+    }
+
+    /// The group of integer key `k`.
+    fn int_group(&self, k: i64) -> Option<u32> {
+        self.iheads
+            .as_ref()
+            .and_then(|(lo, h)| h.get(k.wrapping_sub(*lo) as u64 as usize).copied())
+            .filter(|g| *g != u32::MAX)
+            .or_else(|| self.itable.get(k as u64))
+    }
+
+    /// Its groups with an integer key: (group, key).
+    fn int_keys(&self) -> impl Iterator<Item = (u32, i64)> + '_ {
+        let null = self.inull;
+        self.ikeys.iter().enumerate().map(|(g, k)| (g as u32, *k)).filter(move |(g, _)| Some(*g) != null)
     }
 }
 
@@ -2025,7 +2120,14 @@ fn aggregate_pieces(
         // of each combination of codes (`u32::MAX`: not met yet).
         let mut coded: (Vec<Arc<StrVec>>, Vec<u32>) = Default::default();
         // A morsel at a time: what each one computes stays in cache.
-        for mut b in morsels(make(i)?) {
+        let piece = make(i)?;
+        if int_key
+            && let super::expr::K::Col(j) = keys[0].k
+            && let Data::I64(v) = &piece.cols[j].data
+        {
+            p.expect_ints(v);
+        }
+        for mut b in morsels(piece) {
             for e in &shared {
                 let c = eval(e, &b)?.into_col(b.rows);
                 b.cols.push(c);
@@ -2040,29 +2142,7 @@ fn aggregate_pieces(
                     gid.resize(b.rows, 0);
                 }
             } else if int_key && let Data::I64(v) = &kc[0].data {
-                let c = &kc[0];
-                // Rows stored in key order (lineitem by order) repeat the last
-                // row's key: its group, with no lookup.
-                let mut last: Option<(i64, u32)> = None;
-                for (i, x) in v.iter().enumerate() {
-                    let n = p.keys.len() as u32;
-                    let g = if c.is_null(i) {
-                        *p.inull.get_or_insert(n)
-                    } else if let Some((k, g)) = last
-                        && k == *x
-                    {
-                        g
-                    } else {
-                        let g = *p.imap.entry(*x).or_insert(n);
-                        last = Some((*x, g));
-                        g
-                    };
-                    if g == n {
-                        // The key is the map's (`Key::Int`); nothing kept per group.
-                        p.keys.push(Vec::new());
-                    }
-                    gid.push(g);
-                }
+                gid = p.int_gids(&kc[0], v);
             } else if let Some(dicts) = small_dicts(&kc) {
                 if coded.0.len() != dicts.len() || !coded.0.iter().zip(&dicts).all(|(a, (b, _))| Arc::ptr_eq(a, b)) {
                     let size = dicts.iter().map(|(d, _)| d.len() + 1).product();
@@ -2179,11 +2259,8 @@ fn aggregate_pieces(
     if let Some(out) = disjoint_int_groups(&mut partials, keys, aggs)? {
         return Ok(out);
     }
-    #[derive(Hash, PartialEq, Eq)]
-    enum Key {
-        Bytes(Vec<u8>),
-        Int(i64),
-        Null,
+    if int_key {
+        return merge_ints(&partials, keys, aggs);
     }
     let groups_seen: usize = partials.iter().map(|p| p.keys.len()).sum();
     let parts = if groups_seen < 50_000 { 1 } else { threads().max(1) };
@@ -2191,12 +2268,10 @@ fn aggregate_pieces(
     let pads: Vec<bool> = keys.iter().map(|k| padded(&k.db)).collect();
     // Per partition: (partial, its group, the key), in each partial's
     // first-seen order.
-    let mut routed: Vec<Vec<(u32, u32, Key)>> = (0..parts).map(|_| Vec::new()).collect();
+    let mut routed: Vec<Vec<(u32, u32, Vec<u8>)>> = (0..parts).map(|_| Vec::new()).collect();
     for (pi, p) in partials.iter_mut().enumerate() {
-        let mut order: Vec<(Key, u32)> = p.map.drain().map(|(k, g)| (Key::Bytes(k), g)).collect();
-        order.extend(p.pmap.drain().map(|(_, g)| (Key::Bytes(encode_scalar_key(&p.keys[g as usize], &pads)), g)));
-        order.extend(p.imap.drain().map(|(k, g)| (Key::Int(k), g)));
-        order.extend(p.inull.take().map(|g| (Key::Null, g)));
+        let mut order: Vec<(Vec<u8>, u32)> = p.map.drain().collect();
+        order.extend(p.pmap.drain().map(|(_, g)| (encode_scalar_key(&p.keys[g as usize], &pads), g)));
         order.sort_by_key(|(_, g)| *g);
         for (k, g) in order {
             let part = if parts == 1 { 0 } else { (hasher.hash_one(&k) % parts as u64) as usize };
@@ -2206,24 +2281,14 @@ fn aggregate_pieces(
     let partials = &partials;
     let totals: Vec<Batch> = try_par(routed, |entries| {
         let mut total = Partial::new(aggs);
-        let mut index: Map<Key, u32> = new_map();
+        let mut index: Map<Vec<u8>, u32> = new_map();
         for (pi, g, key) in entries {
             let p = &partials[pi as usize];
             let n = total.keys.len() as u32;
             let to = match index.entry(key) {
                 hashbrown::hash_map::Entry::Occupied(o) => *o.get(),
                 hashbrown::hash_map::Entry::Vacant(v) => {
-                    let values = match v.key() {
-                        Key::Int(k) => {
-                            total.ints.get_or_insert_with(Vec::new).push(Some(*k));
-                            Vec::new()
-                        }
-                        Key::Null => {
-                            total.ints.get_or_insert_with(Vec::new).push(None);
-                            Vec::new()
-                        }
-                        Key::Bytes(_) => p.keys[g as usize].clone(),
-                    };
+                    let values = p.keys[g as usize].clone();
                     v.insert(n);
                     total.keys.push(values);
                     for a in total.accs.iter_mut() {
@@ -2310,19 +2375,18 @@ fn disjoint_int_groups(partials: &mut Vec<Partial>, keys: &[BE], aggs: &[AggSpec
     let mut ranges: Vec<(i64, i64, usize)> = Vec::with_capacity(partials.len());
     let mut nulls = 0;
     for (i, p) in partials.iter().enumerate() {
-        if !p.map.is_empty() || !p.pmap.is_empty() || p.imap.len() + p.inull.is_some() as usize != p.keys.len() {
+        if p.ikeys.len() != p.keys.len() {
             return Ok(None);
         }
         nulls += p.inull.is_some() as usize;
-        if p.imap.is_empty() {
-            continue;
-        }
         let (mut lo, mut hi) = (i64::MAX, i64::MIN);
-        for k in p.imap.keys() {
-            lo = lo.min(*k);
-            hi = hi.max(*k);
+        for (_, k) in p.int_keys() {
+            lo = lo.min(k);
+            hi = hi.max(k);
         }
-        ranges.push((lo, hi, i));
+        if lo <= hi {
+            ranges.push((lo, hi, i));
+        }
     }
     if nulls > 1 {
         return Ok(None);
@@ -2341,7 +2405,7 @@ fn disjoint_int_groups(partials: &mut Vec<Partial>, keys: &[BE], aggs: &[AggSpec
         if let Some((k, oi, og)) = owner
             && k == lo
         {
-            let g = *partials[i].imap.get(&lo).ok_or("a partial's range names a key it lacks")?;
+            let g = partials[i].int_group(lo).ok_or("a partial's range names a key it lacks")?;
             let (to, from) = if oi < i {
                 let (a, b) = partials.split_at_mut(i);
                 (&mut a[oi], &b[0])
@@ -2359,14 +2423,14 @@ fn disjoint_int_groups(partials: &mut Vec<Partial>, keys: &[BE], aggs: &[AggSpec
                 continue;
             }
         }
-        owner = Some((hi, i, *partials[i].imap.get(&hi).ok_or("a partial's range names a key it lacks")?));
+        owner = Some((hi, i, partials[i].int_group(hi).ok_or("a partial's range names a key it lacks")?));
     }
     let shape: Vec<(Ty, crate::core::db_type::DbType)> =
         keys.iter().map(|k| (k.ty, k.db.clone())).chain(aggs.iter().map(|a| (a.ty, a.db.clone()))).collect();
     let parts: Vec<(Partial, Vec<bool>)> = std::mem::take(partials).into_iter().zip(skip).collect();
     let done = try_par(parts, |(mut p, skip)| {
         let mut ints = vec![None; p.keys.len()];
-        for (k, g) in p.imap.drain() {
+        for (g, k) in p.int_keys() {
             ints[g as usize] = Some(k);
         }
         p.ints = Some(ints);
@@ -2379,6 +2443,85 @@ fn disjoint_int_groups(partials: &mut Vec<Partial>, keys: &[BE], aggs: &[AggSpec
         })
     })?;
     Ok(Some(Batch::concat(done, &shape)))
+}
+
+/// [`aggregate_pieces`]' merge of partials grouped by one integer key:
+/// the keys split into ranges (or by hash, when they lie far apart), each
+/// merged by a worker of its own into an array over its range.
+fn merge_ints(partials: &[Partial], keys: &[BE], aggs: &[AggSpec]) -> Result<Batch, String> {
+    let seen: usize = partials.iter().map(|p| p.ikeys.len()).sum();
+    let parts = if seen < 20_000 { 1 } else { threads().max(1) };
+    let (lo, hi) = partials
+        .iter()
+        .flat_map(|p| p.int_keys())
+        .fold((i64::MAX, i64::MIN), |(lo, hi), (_, k)| (lo.min(k), hi.max(k)));
+    let span = (hi as i128 - lo as i128 + 1).max(1);
+    let width = (span <= seen as i128 * 8 + 1024).then(|| (span as u64).div_ceil(parts as u64));
+    let part_of = |k: i64| -> usize {
+        match width {
+            Some(w) => (k.wrapping_sub(lo) as u64 / w) as usize,
+            None => ((k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32) as usize % parts,
+        }
+    };
+    // Each partial's groups by the part they go to.
+    let routed: Vec<Vec<Vec<u32>>> = try_par((0..partials.len()).collect(), |i| {
+        let p = &partials[i];
+        let mut to: Vec<Vec<u32>> = vec![Vec::with_capacity(p.ikeys.len() / parts + 1); parts];
+        p.int_keys().for_each(|(g, k)| to[part_of(k)].push(g));
+        Ok(to)
+    })?;
+    let totals = try_par((0..parts).collect(), |part| {
+        let mut total = Partial::new(aggs);
+        let mut ints: Vec<Option<i64>> = Vec::new();
+        let base = width.map(|w| (lo as i128 + part as i128 * w as i128, vec![u32::MAX; w as usize]));
+        let (base, mut heads) = base.unwrap_or_default();
+        let mut table: KeyTable<u64> = KeyTable::with_capacity(0);
+        let mut null: Option<u32> = None;
+        let mut to: Vec<u32> = Vec::new();
+        for (p, routed) in partials.iter().zip(&routed) {
+            let mut from: std::borrow::Cow<[u32]> = std::borrow::Cow::Borrowed(&routed[part]);
+            to.clear();
+            for g in from.iter() {
+                let k = p.ikeys[*g as usize];
+                let n = ints.len() as u32;
+                let t = if width.is_some() {
+                    let h = &mut heads[(k as i128 - base) as usize];
+                    if *h == u32::MAX {
+                        *h = n;
+                    }
+                    *h
+                } else {
+                    table.entry(k as u64, n).map_or(n, |g| *g)
+                };
+                if t == n {
+                    ints.push(Some(k));
+                }
+                to.push(t);
+            }
+            if part == 0
+                && let Some(g) = p.inull
+            {
+                let t = *null.get_or_insert_with(|| {
+                    ints.push(None);
+                    ints.len() as u32 - 1
+                });
+                to.push(t);
+                from.to_mut().push(g);
+            }
+            for (j, (a, b)) in total.accs.iter_mut().zip(&p.accs).enumerate() {
+                a.grow(ints.len());
+                let is_max = matches!(aggs[j].f, AggF::Max);
+                let pad = aggs[j].arg.as_ref().is_some_and(|x| padded(&x.db));
+                a.merge_all(&to, b, &from, is_max, pad);
+            }
+        }
+        total.keys = vec![Vec::new(); ints.len()];
+        total.ints = Some(ints);
+        finish_groups(total, keys, aggs)
+    })?;
+    let shape: Vec<(Ty, crate::core::db_type::DbType)> =
+        keys.iter().map(|k| (k.ty, k.db.clone())).chain(aggs.iter().map(|a| (a.ty, a.db.clone()))).collect();
+    Ok(Batch::concat(totals, &shape))
 }
 
 /// The output rows of merged groups: their keys, then each aggregate.
