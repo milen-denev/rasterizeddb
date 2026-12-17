@@ -121,9 +121,9 @@ pub fn prune(plan: Plan, need: &[usize]) -> Plan {
             let mut have: Vec<usize> = (0..keys.len()).collect();
             have.extend(need.iter().filter(|i| **i >= keys.len()));
             let aggs: Vec<AggSpec> = have[keys.len()..].iter().map(|i| aggs[*i - keys.len()].clone()).collect();
-            let below = reads(keys.iter().chain(aggs.iter().filter_map(|a| a.arg.as_ref())), &[]);
+            let below = reads(keys.iter().chain(aggs.iter().flat_map(|a| a.reads())), &[]);
             let keys = keys.iter().map(|k| moved(k, &below)).collect();
-            let aggs = aggs.into_iter().map(|a| AggSpec { arg: a.arg.as_ref().map(|e| moved(e, &below)), ..a }).collect();
+            let aggs = aggs.into_iter().map(|a| a.over(|e| moved(e, &below))).collect();
             pick(Plan::Agg { input: Box::new(prune(*input, &below)), keys, aggs }, &have, need)
         }
         Plan::Sort { input, keys } => {

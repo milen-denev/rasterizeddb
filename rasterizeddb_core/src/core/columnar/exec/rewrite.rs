@@ -629,7 +629,7 @@ fn thin(plan: Plan, set: Set) -> Plan {
             thin(Plan::Project { input, exprs: keys }, set)
         }
         Plan::Agg { input, keys, aggs } => {
-            let once = |a: &AggSpec| a.distinct || matches!(a.f, AggF::Min | AggF::Max);
+            let once = |a: &AggSpec| a.distinct || matches!(a.f, AggF::Min | AggF::Max | AggF::Pick { .. } | AggF::Approx);
             let set = if aggs.iter().all(once) { Set::Rows } else { Set::No };
             Plan::Agg { input: rec(input, set), keys, aggs }
         }

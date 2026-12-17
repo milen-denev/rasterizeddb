@@ -315,6 +315,16 @@ pub struct View {
 /// is left to the row executor.
 const LOOSE_MOST: u64 = 4 << 20;
 
+/// The same of a table that is not columnar, read beside one that is: all of
+/// its rows, every time.
+const ROWS_MOST: u64 = 1 << 20;
+
+/// Holds the table's column file as it is, for a reader that asks for none
+/// of its rows.
+pub async fn held<S: StorageIO>(table: &Table<S>) -> tokio::sync::OwnedRwLockReadGuard<()> {
+    table.columnar_changes.segment.clone().read_owned().await
+}
+
 /// The table under `visibility`, the snapshot taken before this is called;
 /// `fields` are those whose loose values are wanted. `None` when too many
 /// rows lie outside the groups.
@@ -325,7 +335,10 @@ pub async fn view<S: StorageIO>(table: &Table<S>, visibility: &Visibility, field
     let _reading = table.reading()?;
     let segment = table.columnar_changes.segment.clone().read_owned().await;
     let slots = table.io_pointers()?.get_len().await / ROW_POINTER_RECORD_LEN as u64;
-    let (groups, ask, frozen, freeze) = {
+    let columnar = table.schema.special.is_columnar();
+    let (groups, ask, frozen, freeze) = if !columnar {
+        (Vec::new(), Vec::new(), 0, false)
+    } else {
         let mut state = table.columnar_changes.state.lock().await;
         state.load(table).await?;
         if state.live().iter().any(|g| g.rows as u64 != g.slots) {
@@ -344,7 +357,8 @@ pub async fn view<S: StorageIO>(table: &Table<S>, visibility: &Visibility, field
         (groups, ask, frozen, freeze)
     };
     let tail = slots.saturating_sub(frozen);
-    if tail + ask.iter().map(|a| a.2.len() as u64).sum::<u64>() > LOOSE_MOST {
+    let most = if columnar { LOOSE_MOST } else { ROWS_MOST };
+    if tail + ask.iter().map(|a| a.2.len() as u64).sum::<u64>() > most {
         return Ok(None);
     }
     let horizon = table.version_horizon();
@@ -521,6 +535,46 @@ pub async fn freeze<S: StorageIO>(table: &Table<S>, all: bool) -> io::Result<Fro
             out.groups,
             out.frozen_slots
         );
+    }
+    Ok(out)
+}
+
+/// What a table's row groups are, for the catalogue views.
+#[derive(Debug, Clone, Default)]
+pub struct Figures {
+    pub groups: u64,
+    /// The rows the groups give: those changed since are not among them.
+    pub rows: u64,
+    /// The slot the unfrozen tail starts at.
+    pub frozen_slots: u64,
+    pub bytes: u64,
+    /// By the schema field's write order.
+    pub columns: std::collections::BTreeMap<u64, ColumnFigures>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ColumnFigures {
+    pub bytes: u64,
+    pub nulls: u64,
+    /// How many chunks each encoding has.
+    pub encodings: std::collections::BTreeMap<&'static str, u64>,
+}
+
+pub async fn figures<S: StorageIO>(table: &Table<S>) -> io::Result<Figures> {
+    let mut state = table.columnar_changes.state.lock().await;
+    state.load(table).await?;
+    let mut out = Figures { frozen_slots: state.frozen_slots(), ..Figures::default() };
+    for g in state.live() {
+        let gone = state.changed.get(&g.id).map_or(0, |c| c.gone.iter().map(|w| w.count_ones() as u64).sum());
+        out.groups += 1;
+        out.rows += (g.rows as u64).saturating_sub(gone);
+        out.bytes += g.seg_len;
+        for (field, chunk) in g.fields.iter().zip(&g.columns) {
+            let c = out.columns.entry(*field).or_default();
+            c.bytes += chunk.len as u64;
+            c.nulls += chunk.stats.nulls as u64;
+            *c.encodings.entry(chunk.encoding.name()).or_default() += 1;
+        }
     }
     Ok(out)
 }

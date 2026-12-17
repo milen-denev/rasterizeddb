@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 
 use hashbrown::HashMap;
 
+use super::held::More;
 use super::expr::{BE, K, eval, eval_col, scalar_cmp};
 use super::keys::{Groups, IntTable, NONE, Pairs, RowTable, eval_cols, keep};
 use super::plan::{AggF, AggSpec, JoinKind, Plan, TableMeta};
@@ -15,7 +16,7 @@ use super::sort;
 use super::value::*;
 use crate::simds::cpu::kernels;
 use rasterizeddb_asm::table::KeyTable;
-use rasterizeddb_asm::{group, pack, probe, vec64};
+use rasterizeddb_asm::{floats, group, pack, probe, vec64};
 use crate::core::columnar::chunk;
 use crate::core::storage_providers::traits::StorageIO;
 
@@ -358,7 +359,7 @@ fn past_plain<'a>(input: &'a Plan, keys: &[BE], aggs: &[AggSpec]) -> (&'a Plan, 
     match input {
         Plan::Project { input, exprs } if plain(exprs).is_some() => {
             let at = |e: &BE| e.remap(&|i| if let K::Col(j) = exprs[i].k { j } else { i });
-            let aggs = aggs.iter().map(|a| AggSpec { arg: a.arg.as_ref().map(at), ..a.clone() }).collect();
+            let aggs = aggs.iter().map(|a| a.over(at)).collect();
             (input, keys.iter().map(at).collect(), aggs)
         }
         p => (p, keys.to_vec(), aggs.to_vec()),
@@ -455,7 +456,7 @@ fn payload_later(width: usize, lkeys: &[BE], rkeys: &[BE], keys: &[BE], aggs: &[
         return None;
     }
     let mut used = Vec::new();
-    aggs.iter().filter_map(|a| a.arg.as_ref()).for_each(|a| a.columns(&mut used));
+    aggs.iter().flat_map(|a| a.reads()).for_each(|a| a.columns(&mut used));
     if used.iter().any(|c| *c >= width) {
         return None;
     }
@@ -1312,6 +1313,17 @@ fn scan_group(
             _ => None,
         });
     }
+    // Doubles the same way.
+    let mut floats: Vec<Option<chunk::FloatReader<'_>>> = Vec::with_capacity(cols.len());
+    for (j, &c) in cols.iter().enumerate() {
+        let f = &table.fields[c];
+        floats.push(match &bufs[j] {
+            Some(bytes) if f.ty == Ty::F64 => chunk::FloatReader::open(bytes)
+                .map_err(|e| format!("{}.{}: {e}", table.name, f.name))?
+                .map(|r| r.window(from, n)),
+            _ => None,
+        });
+    }
     // The filter's stored-integer comparisons, as a mask of a bit a row.
     let words = n.div_ceil(64);
     let all = || {
@@ -1408,6 +1420,51 @@ fn scan_group(
             and(part, &holds[..part.len()]);
         }
     }
+    // Doubles compared with a constant.
+    let mut fbuf: Vec<f64> = Vec::new();
+    let mut at: Vec<u32> = Vec::new();
+    let mut undone: Vec<&BE> = Vec::with_capacity(rest.len());
+    for c in rest {
+        let super::expr::K::Cmp(op, l, r) = &c.k else {
+            undone.push(c);
+            continue;
+        };
+        let (super::expr::K::Col(j), super::expr::K::Lit(Scalar::F64(k))) = (&l.k, &r.k) else {
+            undone.push(c);
+            continue;
+        };
+        let Some(r) = floats[*j].as_ref().filter(|_| !k.is_nan()) else {
+            undone.push(c);
+            continue;
+        };
+        let err = |e: String| format!("{}.{}: {e}", table.name, table.fields[cols[*j]].name);
+        let m = mask.get_or_insert_with(all);
+        for start in (0..n).step_by(MORSEL) {
+            let len = MORSEL.min(n - start);
+            let part = &mut m[start / 64..(start + len).div_ceil(64)];
+            let left: usize = part.iter().map(|w| w.count_ones() as usize).sum();
+            if left == 0 {
+                continue;
+            }
+            if left * 8 < len {
+                at.clear();
+                vec64::positions(kernels(), part, len, &mut at);
+                at.iter_mut().for_each(|i| *i += start as u32);
+                r.gather(&at, &mut fbuf).map_err(err)?;
+                let held = &mut holds[..at.len().div_ceil(64)];
+                floats::compare(kernels(), &fbuf, op.kernel(), *k, held);
+                only(part, start, &at, held);
+            } else {
+                r.range(start, len, &mut fbuf).map_err(err)?;
+                floats::compare(kernels(), &fbuf, op.kernel(), *k, &mut holds[..part.len()]);
+                and(part, &holds[..part.len()]);
+            }
+            if let Some(val) = r.validity() {
+                and(part, &val.words[start / 64..]);
+            }
+        }
+    }
+    let rest = undone;
     // A conjunct over one dictionary-coded text column: decided once
     // per distinct value, then looked up by each row's code.
     let mut texts: Vec<Option<Text<'_>>> = cols.iter().map(|_| None).collect();
@@ -1507,6 +1564,7 @@ fn scan_group(
         if !wanted[j]
             || whole[j].is_some()
             || readers[j].is_some()
+            || floats[j].is_some()
             || open_text(table, cols, opened, (from, n), j, &mut text_tried, &mut texts)?
             || decode_raw(j, &mut raw)?
         {
@@ -1570,6 +1628,17 @@ fn scan_group(
                     }
                 };
                 (int_data(v, f), pick.nulls(r.validity()))
+            } else if let Some(r) = &floats[j] {
+                let mut v = Vec::with_capacity(len);
+                match (&pick, span) {
+                    (Pick::Range(start, len), _) => r.range(*start, *len, &mut v).map_err(err)?,
+                    (Pick::Rows(_), Some((first, n))) => {
+                        r.range(first, n, &mut fbuf).map_err(err)?;
+                        v.extend(near.iter().map(|i| fbuf[*i as usize]));
+                    }
+                    (Pick::Rows(s), None) => r.gather(s, &mut v).map_err(err)?,
+                }
+                (Data::F64(v), pick.nulls(r.validity()))
             } else if let Some((values, r)) = &texts[j] {
                 let codes = match (&pick, span) {
                     (Pick::Range(start, len), _) => r.range(*start, *len).map_err(err)?,
@@ -2168,6 +2237,7 @@ enum Acc {
     /// DISTINCT, beside aggregates that are not (or are of another
     /// argument): each (group, value) once, and how many groups there are.
     Distinct(Box<Groups>, usize),
+    More(More),
 }
 
 /// A sum divided by its count, as PostgreSQL's AVG does; 0 by none.
@@ -2273,6 +2343,9 @@ impl Acc {
         if s.distinct {
             return Acc::Distinct(Box::new(Groups::new(0)), 0);
         }
+        if let Some(m) = More::new(s) {
+            return Acc::More(m);
+        }
         let float = s.arg.as_ref().is_some_and(|a| a.ty == Ty::F64);
         let own = s.arg.as_ref().is_some_and(|a| a.ty == Ty::Num);
         match s.f {
@@ -2292,6 +2365,7 @@ impl Acc {
                     _ => Acc::EndsAny { max, v: Vec::new() },
                 }
             }
+            _ => unreachable!("made above"),
         }
     }
 
@@ -2325,6 +2399,7 @@ impl Acc {
                 c.resize(n, 0)
             }
             Acc::Distinct(_, groups) => *groups = n,
+            Acc::More(m) => m.grow(n),
         }
     }
 
@@ -2381,9 +2456,13 @@ impl Acc {
         true
     }
 
-    /// Folds `arg` (None for COUNT(*)) of every row into its group; `few`
-    /// is the same rows by group, given when the groups are few.
-    fn update(&mut self, gid: &[u32], arg: Option<&Col>, few: Option<&Few>) {
+    /// Folds `arg` (None for COUNT(*)) of every row into its group; `by` is
+    /// [`AggSpec::by`], and `few` the same rows by group, given when the
+    /// groups are few.
+    fn update(&mut self, gid: &[u32], arg: Option<&Col>, by: Option<&Col>, few: Option<&Few>) {
+        if let Acc::More(m) = self {
+            return m.update(gid, arg, by);
+        }
         let counts = few.map(|f| &f.counts[..]);
         if arg.is_none_or(|c| c.nulls.is_none()) {
             if let (Acc::Count(v), Some(cnt)) = (&mut *self, counts) {
@@ -2627,6 +2706,7 @@ impl Acc {
                 let g = Col { ty: Ty::Int, db: Ty::Int.db(), data: Data::I64(g), nulls: None };
                 a.of(&[g, x.gather(&held)], held.len());
             }
+            (Acc::More(a), Acc::More(b)) => a.merge(to, b, from, pad),
             _ => pairs.for_each(|(t, f)| self.merge(t, other, f, pad)),
         }
     }
@@ -2672,7 +2752,7 @@ impl Acc {
                     a[to] = b[from].clone();
                 }
             }
-            (a @ Acc::Distinct(..), Acc::Distinct(..)) => a.merge_all(&[to as u32], other, &[from as u32], pad),
+            (a @ Acc::Distinct(..), Acc::Distinct(..)) | (a @ Acc::More(_), Acc::More(_)) => a.merge_all(&[to as u32], other, &[from as u32], pad),
             _ => {}
         }
     }
@@ -2734,6 +2814,7 @@ impl Acc {
                 v.iter().for_each(|s| b.push(s));
                 return Ok(b.finish());
             }
+            Acc::More(m) => return m.finish(spec),
             // The values left, folded as any others.
             Acc::Distinct(seen, groups) => {
                 let spec = AggSpec { distinct: false, ..spec.clone() };
@@ -2743,7 +2824,7 @@ impl Acc {
                     && let Data::I64(g) = &g.data
                 {
                     let gid: Vec<u32> = g.iter().map(|g| *g as u32).collect();
-                    acc.update(&gid, Some(x), None);
+                    acc.update(&gid, Some(x), None, None);
                 }
                 return acc.finish(&spec);
             }
@@ -3160,7 +3241,8 @@ fn aggregate_pieces(
             for (acc, spec) in p.accs.iter_mut().zip(aggs) {
                 acc.grow(groups);
                 let arg = spec.arg.as_ref().map(|a| eval_col(a, &b)).transpose()?;
-                acc.update(&gid, arg.as_deref(), few.as_ref());
+                let by = spec.by.as_ref().map(|a| eval_col(a, &b)).transpose()?;
+                acc.update(&gid, arg.as_deref(), by.as_deref(), few.as_ref());
             }
           }
           Ok(())
@@ -3289,7 +3371,7 @@ struct Shares<'a> {
     aggs: &'a [AggSpec],
     /// The distinct arguments, and which of them each aggregate takes.
     args: Vec<&'a BE>,
-    arg_of: Vec<Option<usize>>,
+    arg_of: Vec<[Option<usize>; 2]>,
     int_key: bool,
     parts: std::sync::OnceLock<Parts>,
     /// What workers hold between two pieces.
@@ -3343,13 +3425,15 @@ impl<'a> Shares<'a> {
         let arg_of = aggs
             .iter()
             .map(|a| {
-                let arg = a.arg.as_ref()?;
-                let text = format!("{arg:?}");
-                Some(texts.iter().position(|t| *t == text).unwrap_or_else(|| {
-                    args.push(arg);
-                    texts.push(text);
-                    args.len() - 1
-                }))
+                [&a.arg, &a.by].map(|arg| {
+                    let arg = arg.as_ref()?;
+                    let text = format!("{arg:?}");
+                    Some(texts.iter().position(|t| *t == text).unwrap_or_else(|| {
+                        args.push(arg);
+                        texts.push(text);
+                        args.len() - 1
+                    }))
+                })
             })
             .collect();
         Shares { aggs, args, arg_of, int_key, parts: std::sync::OnceLock::new(), spare: Mutex::new(Vec::new()) }
@@ -3427,9 +3511,9 @@ impl<'a> Shares<'a> {
             };
             let args: Vec<Col> = b.cols[b.cols.len() - self.args.len()..].iter().map(|c| c.gather(rows)).collect();
             let few = Few::new(&gid, p.groups);
-            for (acc, arg) in p.accs.iter_mut().zip(&self.arg_of) {
+            for (acc, [arg, by]) in p.accs.iter_mut().zip(&self.arg_of) {
                 acc.grow(p.groups);
-                acc.update(&gid, arg.map(|a| &args[a]), few.as_ref());
+                acc.update(&gid, arg.map(|a| &args[a]), by.map(|a| &args[a]), few.as_ref());
             }
             Ok(())
         };

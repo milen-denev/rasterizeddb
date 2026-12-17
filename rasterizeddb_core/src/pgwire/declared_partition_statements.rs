@@ -18,6 +18,8 @@ use crate::core::rql::declared_partitions::{
 };
 use crate::core::rql::lock_set::{self, Tok};
 
+pub(crate) mod analytics;
+
 type Failure = (String, String);
 
 fn refuse(code: &str, message: impl Into<String>) -> Failure {
@@ -35,6 +37,7 @@ const ROWS_PER_INSERT: usize = 256;
 const VALUES_PER_QUERY: usize = 200;
 
 /// A parent with what its statements are planned from.
+#[derive(Clone)]
 struct Loaded {
     parent: Parent,
     /// How each key column's values compare, in the key's order.
@@ -71,7 +74,8 @@ async fn load(database: &Arc<Database>, state: &SessionState, name: &str) -> Res
     let parent = dp::load(database, name, |key| field(&fields, key).and_then(Kind::of), state.current_tx())
         .await
         .map_err(engine)?;
-    Ok(parent.and_then(|parent| {
+    Ok(parent.and_then(|mut parent| {
+        analytics::with_made(database, state, &mut parent);
         let mut kinds = Vec::with_capacity(parent.keys.len());
         let mut casts = Vec::with_capacity(parent.keys.len());
         for key in &parent.keys {
@@ -454,7 +458,7 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
         };
     }
     match statement {
-        Statement::CreateParent { name, strategy, keys, table_sql, .. } => {
+        Statement::CreateParent { name, strategy, keys, table_sql, analytics, .. } => {
             step!(run_plain(database, state, &table_sql, true).await?);
             let Some(view) = database.schema_view(&name) else {
                 return Ok(Err(refuse("XX000", format!("the table \"{name}\" was not created"))));
@@ -487,7 +491,25 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             if let Some(what) = unique_without_key(&schema, &named) {
                 return Ok(Err(unique_refusal(&what, &named)));
             }
-            step!(dp::store_parent(database, &name, strategy, &named, &[table_sql], state.current_tx()).await.map_err(engine));
+            if let Some(options) = &analytics {
+                let kind = field(&fields, &keys[0]).and_then(Kind::of);
+                if !matches!(kind, Some(Kind::Date | Kind::Timestamp | Kind::TimestampTz)) {
+                    return Ok(Err(refuse(
+                        "42P16",
+                        format!("the time column \"{}\" of an analytics table must be a timestamptz, timestamp or date", keys[0]),
+                    )));
+                }
+                // Refused now, not at the first row.
+                step!(
+                    crate::core::rql::analytics::place(options, kind.unwrap_or(Kind::Date), &[], 0)
+                        .map_err(|(code, message)| refuse(code, message))
+                );
+            }
+            step!(
+                dp::store_parent(database, &name, strategy, &named, &[table_sql], analytics.as_ref(), state.current_tx())
+                    .await
+                    .map_err(engine)
+            );
             Ok(Ok(()))
         }
         Statement::CreatePartition { name, parent, bound, .. } => {
@@ -844,6 +866,9 @@ where
             }
         };
     }
+    if analytics::manage(database, state, stream, stmt).await?.is_some() {
+        return Ok(true);
+    }
     let Some(ddl) = dp::parent_ddl(stmt) else {
         return Ok(false);
     };
@@ -1107,7 +1132,18 @@ pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, 
     }
 }
 
-/// `COPY` of a parent: `TO` reads it as a query does, `FROM` is refused.
+/// `ALTER TABLE t DROP PARTITIONS OLDER THAN '…'` as the `DROP TABLE` it
+/// runs as; `None` for any other statement.
+pub(super) async fn drop_older(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<String> {
+    let head = stmt.trim_start().as_bytes();
+    if !(head.len() > 5 && head[..5].eq_ignore_ascii_case(b"ALTER")) || !database.has_table(dp::PART_TABLE) {
+        return None;
+    }
+    analytics::as_drop(database, state, stmt).await
+}
+
+/// `COPY` of a parent: `TO` reads it as a query does; `FROM` writes it as
+/// `INSERT`s, each routed to the partitions of its rows.
 pub(super) async fn copy_of_parent(
     database: &Arc<Database>,
     state: &SessionState,
@@ -1123,13 +1159,7 @@ pub(super) async fn copy_of_parent(
         return Ok(());
     };
     if copy.from {
-        return Err(refuse(
-            "0A000",
-            format!(
-                "COPY … FROM into the partitioned table \"{}\" is not supported: copy into its partitions, or INSERT",
-                loaded.parent.name
-            ),
-        ));
+        return Ok(());
     }
     let columns = if copy.columns.is_empty() {
         loaded.fields.iter().map(|f| quote_ident(&f.name)).collect::<Vec<_>>().join(", ")
@@ -1743,6 +1773,65 @@ fn no_partition(parent: &Parent, values: &[Option<String>]) -> Failure {
     refuse("23514", format!("no partition of relation \"{}\" found for row ({detail})", parent.name))
 }
 
+/// Where the rows of a partitioned table go, for a load that writes them
+/// without statements (`copy::bulk`).
+pub(super) struct Routes {
+    loaded: Loaded,
+}
+
+impl Routes {
+    pub(super) async fn load(database: &Arc<Database>, state: &SessionState, table: &str) -> Option<Routes> {
+        load(database, state, table).await.ok().flatten().map(|loaded| Routes { loaded })
+    }
+
+    pub(super) fn key_columns(&self) -> &[String] {
+        &self.loaded.parent.keys
+    }
+
+    /// The value of the key column at `column` a field's text is; `None` when
+    /// only the engine can read it.
+    pub(super) fn scalar(&self, column: usize, text: &str) -> Option<Scalar> {
+        compared_instant_or_plain(self.loaded.kinds[column], text)
+    }
+
+    /// The place of the partition a row with this key goes to; `guess` is
+    /// looked at first.
+    pub(super) fn of(&self, key: &[Option<Scalar>], guess: Option<usize>) -> Option<usize> {
+        let partitions = &self.loaded.parent.partitions;
+        if let Some(at) = guess
+            && partitions.get(at).is_some_and(|p| p.bound.takes(key))
+        {
+            return Some(at);
+        }
+        let found = self.loaded.parent.route(key)?;
+        partitions.iter().position(|p| p.name == found.name)
+    }
+
+    pub(super) fn name(&self, at: usize) -> &str {
+        &self.loaded.parent.partitions[at].name
+    }
+
+    /// Whether a row with no partition gets one made.
+    pub(super) fn grows(&self) -> bool {
+        self.loaded.parent.analytics.is_some()
+    }
+
+    /// Makes the partitions these keys need; `false` when that failed, for
+    /// the statement path to meet and report.
+    pub(super) async fn grow(&mut self, database: &Arc<Database>, state: &mut SessionState, keys: &[Vec<Option<Scalar>>]) -> io::Result<bool> {
+        Ok(analytics::make_missing(database, state, &mut self.loaded, keys).await?.is_ok())
+    }
+}
+
+/// A key column's value in a row's own text: an instant with no zone is UTC,
+/// every session's zone.
+fn compared_instant_or_plain(kind: Kind, text: &str) -> Option<Scalar> {
+    match kind {
+        Kind::TimestampTz | Kind::Timestamp | Kind::Date => compared_instant(kind, text),
+        _ => read_plain(kind, text),
+    }
+}
+
 async fn route_insert(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -1876,6 +1965,19 @@ async fn route_insert(
             appended.push(column);
         }
     }
+    // An analytics table gets the partitions these rows need and it does not
+    // have.
+    let grown;
+    let parent = if parent.analytics.is_some() && keys.iter().any(|k| parent.route(k).is_none()) {
+        let mut more = loaded.clone();
+        if let Err(e) = analytics::make_missing(database, state, &mut more, &keys).await? {
+            return Ok(Err(e));
+        }
+        grown = more;
+        &grown.parent
+    } else {
+        parent
+    };
     let mut groups: Vec<(&Partition, Vec<String>)> = Vec::new();
     for (i, row) in rows.into_iter().enumerate() {
         let Some(partition) = parent.route(&keys[i]) else {

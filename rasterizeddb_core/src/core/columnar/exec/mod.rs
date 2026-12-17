@@ -1,7 +1,8 @@
 //! The vectorised engine for queries over columnar tables (plan §3.4, A3/A4).
 //!
-//! [`try_run`] answers a SELECT when every table it reads is a columnar
-//! table and every construct in it is one the planner knows. Rows are read
+//! [`try_run`] answers a SELECT when a table it reads is a columnar table
+//! (the others may be row tables, read whole) and every construct in it is
+//! one the planner knows. Rows are read
 //! from the row groups, and those changed since or not frozen yet from the
 //! table's row files under the statement's snapshot
 //! ([`super::store::view`]). Otherwise it answers `None`, and the
@@ -12,6 +13,7 @@
 //! [`set_enabled`] (`SET CONFIG columnar.exec`).
 
 pub mod expr;
+mod held;
 mod keys;
 pub mod plan;
 mod pool;
@@ -123,7 +125,7 @@ pub fn may_answer(sql: &str) -> bool {
 }
 
 /// Whether the engine would take `sql` whole: [`may_answer`], it parses,
-/// and every table it reads is columnar. For a path that would otherwise
+/// and it reads every table the query names ([`takes`]). For a path that would otherwise
 /// split the statement before the engine sees it (the native protocol's
 /// direct one), to send it where the engine is asked first.
 pub fn wants(database: &Database, sql: &str) -> bool {
@@ -134,7 +136,88 @@ pub fn wants(database: &Database, sql: &str) -> bool {
     let mut names = HashSet::new();
     let mut ctes = HashSet::new();
     tables_of(&q, &mut names, &mut ctes);
-    !names.is_empty() && names.iter().all(|n| database.schema_view(n).is_some_and(|v| v.schema().special.is_columnar()))
+    takes(database, sql, &q, &names)
+}
+
+/// Whether the engine reads every one of `names`, and is the one to: a
+/// columnar table is among them, or the query says something only this
+/// engine knows.
+fn takes(database: &Database, sql: &str, q: &Query, names: &HashSet<String>) -> bool {
+    let mut columnar = false;
+    let all = names.iter().all(|n| {
+        database.schema_view(n).is_some_and(|v| {
+            let is = v.schema().special.is_columnar();
+            columnar |= is;
+            is || !v.schema().special.is_special() && !n.starts_with("pg_") && !n.starts_with("__") && !n.starts_with("information_schema")
+        })
+    });
+    // (An encrypted column is for the path that knows whose role reads it.)
+    !names.is_empty() && all && (columnar || only_here(q)) && !crate::core::column_crypto::touches(database, sql)
+}
+
+/// Whether `q` has a construct the row executor does not know.
+fn only_here(q: &Query) -> bool {
+    fn set(s: &SetExpr) -> bool {
+        match s {
+            SetExpr::Select(s) => {
+                let star = |i: &SelectItem| matches!(i, SelectItem::Wildcard { exclude, replace, .. } if exclude.len() + replace.len() > 0);
+                s.qualify.is_some() || s.group_all || s.items.iter().any(star) || s.from.iter().any(table)
+            }
+            SetExpr::SetOp { left, right, .. } => set(left) || set(right),
+            SetExpr::Query(q) => only_here(q),
+        }
+    }
+    fn table(t: &TableRef) -> bool {
+        match t {
+            TableRef::Table { .. } => false,
+            TableRef::Derived { query, .. } => only_here(query),
+            TableRef::Join { left, right, .. } => table(left) || table(right),
+        }
+    }
+    let mut found = q.with.iter().any(|c| only_here(&c.query)) || set(&q.body);
+    plan::each_expr(q, &mut |e| match e {
+        Expr::Function { name, .. } => found |= plan::own_function(name),
+        Expr::Column { qualifier: None, name } => found |= name.text == ALL_COLUMNS,
+        _ => {}
+    });
+    found
+}
+
+/// The columns `sql` answers with, where the engine is the one to answer
+/// it: what it is described as before it runs. The tables are taken as
+/// empty, so nothing is read.
+pub async fn describe(database: &Arc<Database>, sql: &str) -> Option<Vec<(String, DbType)>> {
+    if !may_answer(sql) {
+        return None;
+    }
+    let q = super::sql::parse_query(sql).ok()?;
+    let wanted = plan::wanted_columns(&q);
+    let mut names = HashSet::new();
+    tables_of(&q, &mut names, &mut HashSet::new());
+    if !takes(database, sql, &q, &names) {
+        return None;
+    }
+    let mut catalog = Catalog::new();
+    for name in names {
+        let mode = crate::core::mvcc::table_locks::TableMode::AccessShare;
+        let relation = database.relation_for(&name, crate::core::mvcc::owner::ensure(), mode).await.ok()??;
+        let crate::core::database::Relation::Plain(table) = relation else { return None };
+        let segment = super::store::held(&table).await;
+        let (fields, _) = fields_of(&table.schema.fields, wanted.as_ref())?;
+        let meta = TableMeta { name: name.clone(), fields, groups: Vec::new(), rows: 0, segment, table };
+        catalog.insert(name, std::sync::Arc::new(meta));
+    }
+    let handle = tokio::runtime::Handle::current();
+    let planned = tokio::task::spawn_blocking(move || {
+        let ctx = run::Ctx::new(handle);
+        let mut q = q;
+        let planner = Planner { catalog: &catalog, wanted };
+        prepare(&mut q, &[], &planner, &ctx).ok()?;
+        let planned = planner.query(&q, &[]).ok()?;
+        let shape = planned.plan.shape();
+        Some(planned.names.into_iter().zip(shape.into_iter().map(|(_, db)| db)).collect())
+    });
+    planned.await.ok()?
 }
 
 /// [`try_run`] for a caller that describes the result from what the engine
@@ -159,6 +242,9 @@ async fn answer(database: &Arc<Database>, sql: &str, tx: TxId, given: Option<Sca
     if names.is_empty() {
         return decline(sql, "reads no table");
     }
+    if !takes(database, sql, &q, &names) {
+        return decline(sql, "a table the engine does not read, or none that is columnar");
+    }
     let mut tables = Vec::with_capacity(names.len());
     for name in names {
         let relation = match database.relation_for(&name, crate::core::mvcc::owner::ensure(), crate::core::mvcc::table_locks::TableMode::AccessShare).await {
@@ -166,9 +252,6 @@ async fn answer(database: &Arc<Database>, sql: &str, tx: TxId, given: Option<Sca
             _ => return decline(sql, "a table is not found"),
         };
         let crate::core::database::Relation::Plain(table) = relation else { return decline(sql, "partitioned table") };
-        if !table.schema.special.is_columnar() {
-            return decline(sql, "a table is not columnar");
-        }
         tables.push((name, table));
     }
     // The statement's snapshot, taken with every table locked and before any
@@ -229,23 +312,21 @@ async fn answer(database: &Arc<Database>, sql: &str, tx: TxId, given: Option<Sca
     joined.unwrap_or_else(|e| Some(Err(format!("columnar engine: {e}"))))
 }
 
-/// A table as the statement under `visibility` reads it: `None` when it
-/// holds a field the engine cannot compute in (only when all columns are
-/// wanted; one that is named is refused by the binder), or more rows outside
-/// its row groups than are read for a query.
-async fn load_meta(
-    name: &str,
-    table: Arc<crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>>,
-    wanted: Option<&HashSet<String>>,
-    visibility: &Visibility,
-) -> Result<Option<TableMeta>, String> {
+/// A table's fields as the engine computes in them, and the stored ones of
+/// those that are wanted; `None` when all are and one is of a type it does
+/// not know.
+#[allow(clippy::type_complexity)]
+fn fields_of(fields: &[SchemaField], wanted: Option<&HashSet<String>>) -> Option<(Vec<FieldMeta>, Vec<(SchemaField, Class)>)> {
+    let all_fields = super::store::group_fields(fields);
     let mut fields = Vec::new();
-    // The stored fields of the wanted ones.
     let mut read: Vec<(SchemaField, Class)> = Vec::new();
-    let all_fields = super::store::group_fields(&table.schema.fields);
     for (f, class) in &all_fields {
         let lower = f.name.to_ascii_lowercase();
-        let db = f.db_type.clone();
+        // `timestamp` and `timestamptz` are stored alike and shown apart.
+        let db = match f.literal_type() {
+            DbType::TIMESTAMP => DbType::TIMESTAMP,
+            _ => f.db_type.clone(),
+        };
         let scale = f.scale.unwrap_or(crate::core::value_codec::DECIMAL_SCALE);
         let ty = ty_of(&db.physical()).or_else(|| ty_of(&db)).map(|ty| match (ty, class) {
             (Ty::Dec(_), Class::Int { .. }) if scale <= DEC_SCALE => Ty::Dec(scale as u8),
@@ -255,7 +336,7 @@ async fn load_meta(
         });
         let Some(ty) = ty else {
             if wanted.is_none() {
-                return Ok(None);
+                return None;
             }
             continue;
         };
@@ -271,23 +352,38 @@ async fn load_meta(
             scale,
         });
     }
+    Some((fields, read))
+}
+
+/// A table as the statement under `visibility` reads it: `None` when it
+/// holds a field the engine cannot compute in (only when all columns are
+/// wanted; one that is named is refused by the binder), or more rows outside
+/// its row groups than are read for a query.
+async fn load_meta(
+    name: &str,
+    table: Arc<crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>>,
+    wanted: Option<&HashSet<String>>,
+    visibility: &Visibility,
+) -> Result<Option<TableMeta>, String> {
+    let Some((fields, read)) = fields_of(&table.schema.fields, wanted) else { return Ok(None) };
     if table.io_pointers().is_err() {
         return Ok(None);
     }
+    let refreeze = table.schema.special.is_columnar() && super::store::refreeze_enabled();
     let (stored, classes): (Vec<SchemaField>, Vec<Class>) = read.into_iter().unzip();
     let view = match super::store::view(&table, visibility, &stored).await {
         Ok(Some(v)) => v,
         Ok(None) => {
             // Too much of it outside its groups: the row executor's this
             // time, and the next query's once it is frozen.
-            if super::store::refreeze_enabled() {
+            if refreeze {
                 super::store::refreeze_soon(table.clone());
             }
             return Ok(None);
         }
         Err(e) => return Err(format!("{name}: {e}")),
     };
-    if view.freeze && super::store::refreeze_enabled() {
+    if view.freeze && refreeze {
         super::store::refreeze_soon(table.clone());
     }
     let mut groups: Vec<TableGroup> =
@@ -336,7 +432,7 @@ fn set_tables(s: &SetExpr, out: &mut HashSet<String>, ctes: &mut HashSet<String>
                     expr_tables(expr, out, ctes);
                 }
             }
-            for e in sel.selection.iter().chain(sel.having.iter()).chain(sel.group_by.iter()) {
+            for e in sel.clauses() {
                 expr_tables(e, out, ctes);
             }
         }
@@ -416,7 +512,7 @@ fn prepare_set(s: &mut SetExpr, ctes: &[Cte], planner: &Planner, ctx: &run::Ctx)
                     prepare_expr(expr, ctes, planner, ctx)?;
                 }
             }
-            for e in sel.selection.iter_mut().chain(sel.having.iter_mut()) {
+            for e in sel.selection.iter_mut().chain(&mut sel.having).chain(&mut sel.qualify) {
                 prepare_expr(e, ctes, planner, ctx)?;
             }
             Ok(())
@@ -502,6 +598,21 @@ fn to_literal(s: &Scalar, ty: Ty, db: &DbType) -> Expr {
         (Scalar::F64(v), _) => Literal::Float(*v),
         (Scalar::Str(b), _) => Literal::Str(String::from_utf8_lossy(b).into_owned()),
     });
+    // A NULL keeps its type.
+    if s.is_null() {
+        let name = match db {
+            DbType::I16 => "SMALLINT",
+            DbType::I32 => "INTEGER",
+            DbType::I64 => "BIGINT",
+            DbType::DECIMAL => "NUMERIC",
+            DbType::F64 => "DOUBLE PRECISION",
+            DbType::BOOL => "BOOLEAN",
+            DbType::DATE => "DATE",
+            DbType::TIMESTAMP => "TIMESTAMP",
+            _ => return l,
+        };
+        return Expr::Cast { expr: Box::new(l), ty: TypeName { name: name.into(), modifiers: Vec::new() } };
+    }
     // A bigint stays one however small it is.
     if matches!((s, db), (Scalar::Int(_), DbType::I64 | DbType::U32)) && ty == Ty::Int {
         return Expr::Cast { expr: Box::new(l), ty: TypeName { name: "BIGINT".into(), modifiers: Vec::new() } };

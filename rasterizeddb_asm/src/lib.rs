@@ -20,6 +20,7 @@ pub mod arith;
 pub mod bits;
 pub mod bytes;
 pub mod cmp;
+pub mod floats;
 pub mod gather;
 pub mod group;
 pub mod hash;

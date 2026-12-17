@@ -124,6 +124,10 @@ pub enum Unit {
     Months(i64),
     /// So many years.
     Years(i64),
+    /// `time_bucket`: so many microseconds, counted from an origin.
+    Bin { width: i64, origin: i64 },
+    /// So many months, counted from one (months since year 0).
+    MonthBin { months: i64, origin: i64 },
 }
 
 #[derive(Clone, Debug)]
@@ -419,6 +423,9 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             if let Some(means) = means(name, args, env)? {
                 return bind(&means, env);
             }
+            if name == "TIME_BUCKET" {
+                return time_bucket(args, env);
+            }
             let f = match name.as_str() {
                 "LTRIM" => Func::Ltrim,
                 "RTRIM" => Func::Rtrim,
@@ -471,8 +478,9 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                     let (K::Lit(Scalar::Str(unit)), [x]) = (bound.first().map(|b| b.k.clone()).ok_or("DATE_TRUNC()")?, &bound[1..]) else {
                         return Err("DATE_TRUNC arguments".into());
                     };
-                    // (Of a timestamptz it cuts in the session's zone.)
-                    if x.ty != Ty::Ts || x.db != DbType::TIMESTAMP {
+                    // (Of a timestamptz it cuts in the session's zone, which
+                    // is UTC for every session.)
+                    if x.ty != Ty::Ts {
                         return Err("DATE_TRUNC of this type".into());
                     }
                     f = Func::Trunc(match &unit.to_ascii_lowercase()[..] {
@@ -489,6 +497,7 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                         _ => return Err("DATE_TRUNC to this unit".into()),
                     });
                     bound.remove(0);
+                    db = Some(bound[0].db.clone());
                     Ty::Ts
                 }
                 Func::Abs => bound.first().map(|b| b.ty).ok_or("ABS()")?,
@@ -551,6 +560,10 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
 fn means(name: &str, args: &[Expr], env: &mut dyn Env) -> Result<Option<Expr>, String> {
     Ok(match (name, args) {
         // NULLs read as nothing at all.
+        ("DATE_PART", [Expr::Literal(Literal::Str(field)), x]) => {
+            let part = Expr::Extract { field: field.trim().to_ascii_uppercase(), expr: x.clone().boxed() };
+            Some(Expr::Cast { expr: part.boxed(), ty: TypeName { name: "DOUBLE PRECISION".into(), modifiers: Vec::new() } })
+        }
         ("CONCAT", [_, ..]) => {
             let mut all: Option<Expr> = None;
             for a in args {
@@ -659,7 +672,16 @@ fn cast_named(b: BE, t: &TypeName) -> Result<BE, String> {
         }
         "FLOAT" | "FLOAT8" | "DOUBLE PRECISION" => (Ty::F64, DbType::F64),
         "DATE" => (Ty::Date, DbType::DATE),
+        // (Every session's time zone is UTC: the two are one value.)
         "TIMESTAMP" => (Ty::Ts, DbType::TIMESTAMP),
+        "TIMESTAMPTZ" => {
+            if let K::Lit(Scalar::Str(s)) = &b.k {
+                let s = std::str::from_utf8(s).map_err(|_| "literal is not UTF-8")?;
+                let us = crate::core::value_codec::parse_timestamp_us(s).ok_or_else(|| format!("bad timestamp {s:?}"))?;
+                return Ok(BE { k: K::Lit(Scalar::Int(us)), ty: Ty::Ts, db: DbType::DATETIME });
+            }
+            (Ty::Ts, DbType::DATETIME)
+        }
         "TEXT" | "VARCHAR" | "CHARACTER VARYING" => (Ty::Str, DbType::STRING),
         "BOOLEAN" | "BOOL" => (Ty::Bool, DbType::BOOL),
         n => return Err(format!("cast to {n}")),
@@ -673,7 +695,7 @@ fn cast_named(b: BE, t: &TypeName) -> Result<BE, String> {
 /// `b` as `ty`, kept as `db`: integers of another width are checked.
 pub fn cast_to(b: BE, ty: Ty, db: DbType) -> Result<BE, String> {
     let b = cast(b, ty)?;
-    if ty != Ty::Int || b.db == db {
+    if !matches!(ty, Ty::Int | Ty::Ts) || b.db == db {
         return Ok(b);
     }
     Ok(BE { k: K::Cast(Box::new(b)), ty, db })
@@ -844,6 +866,11 @@ pub fn coerce_scalar(s: &Scalar, from: Ty, to: Ty) -> Result<Scalar, String> {
             let t = std::str::from_utf8(t).map_err(|_| "literal is not UTF-8")?.trim();
             match to {
                 Ty::Date => Scalar::Int(parse_date(t)?),
+                // (Of a timestamptz the zone counts, of a timestamp it does
+                // not, and which this is compared with is not known here.)
+                Ty::Ts if crate::core::value_codec::parse_timestamp_us(t) != Some(parse_ts(t)?) => {
+                    return Err("a time zone in a literal".into());
+                }
                 Ty::Ts => Scalar::Int(parse_ts(t)?),
                 Ty::Int => Scalar::Int(t.parse().map_err(|_| format!("bad integer {t:?}"))?),
                 Ty::Dec(_) | Ty::Num => {
@@ -1021,7 +1048,9 @@ pub fn shift(e: BE, sign: i64, months: i64, days: i64, micros: i64) -> Result<BE
     }
     // PostgreSQL: date ± interval is a timestamp.
     let e = cast(e, Ty::Ts)?;
-    Ok(BE::new(K::Shift { e: Box::new(e), months: sign * months, days: sign * days, micros: sign * micros }, Ty::Ts).folded())
+    let db = e.db.clone();
+    let k = K::Shift { e: Box::new(e), months: sign * months, days: sign * days, micros: sign * micros };
+    Ok(BE { k, ty: Ty::Ts, db }.folded())
 }
 
 pub fn coerce_pair(l: BE, r: BE) -> Result<(BE, BE), String> {
@@ -1414,7 +1443,7 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
             let c = eval_col(x, b)?;
             let Data::I64(v) = &c.data else { return Err("shift of a non-date".into()) };
             let out: Vec<i64> = v.iter().map(|t| shift_value(*t, e.ty, *months, *days, *micros)).collect();
-            V::Col(Col { ty: e.ty, db: e.ty.db(), data: Data::I64(out), nulls: c.nulls.clone() })
+            V::Col(Col { ty: e.ty, db: e.db.clone(), data: Data::I64(out), nulls: c.nulls.clone() })
         }
         K::Extract(f, x) => {
             let c = eval_col(x, b)?;
@@ -1527,7 +1556,8 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
             let c = eval_col(&args[0], b)?.into_owned();
             let Data::I64(v) = &c.data else { return Err("DATE_TRUNC of a non-timestamp".into()) };
             let out: Vec<i64> = match unit {
-                Unit::Micros(u) => v.iter().map(|t| t - t.rem_euclid(*u)).collect(),
+                Unit::Micros(u) => binned(v, *u, 0),
+                Unit::Bin { width, origin } => binned(v, *width, *origin),
                 _ => v.iter().map(|t| truncate(*t, *unit)).collect(),
             };
             V::Col(Col { data: Data::I64(out), ..c })
@@ -1713,11 +1743,72 @@ fn scalar_order(a: &Scalar, b: &Scalar) -> Result<std::cmp::Ordering, String> {
 }
 
 /// A timestamp cut to the start of its week, month, quarter or year.
+/// Each of `v` brought down to a multiple of `width` from `origin`. Times
+/// come in order more often than not: one in the bucket of the one before it
+/// takes no division.
+fn binned(v: &[i64], width: i64, origin: i64) -> Vec<i64> {
+    let (mut from, mut to) = (0, 0);
+    let bin = |t: &i64| {
+        if *t < from || *t >= to {
+            from = *t - t.wrapping_sub(origin).rem_euclid(width);
+            to = from.saturating_add(width);
+        }
+        from
+    };
+    v.iter().map(bin).collect()
+}
+
+/// `time_bucket(width, at [, origin])`, as the row executor has it: from
+/// 2000-01-03 (a Monday), months from 2000-01.
+fn time_bucket(args: &[Expr], env: &mut dyn Env) -> Result<BE, String> {
+    let (width, at, origin) = match args {
+        [w, at] => (w, at, None),
+        [w, at, o] => (w, at, Some(o)),
+        _ => return Err("TIME_BUCKET arguments".into()),
+    };
+    let (months, days, micros) = match width {
+        Expr::Literal(Literal::Interval { months, days, micros }) => (*months, *days, *micros),
+        Expr::Literal(Literal::Str(s)) => crate::core::columnar::sql::parser::interval_text(s)?,
+        _ => return Err("TIME_BUCKET of a computed width".into()),
+    };
+    let origin = match origin.map(|o| bind(o, env).and_then(|o| cast(o, Ty::Ts))).transpose()? {
+        None => None,
+        Some(BE { k: K::Lit(Scalar::Int(o)), .. }) => Some(o),
+        Some(_) => return Err("TIME_BUCKET from a computed origin".into()),
+    };
+    let of_days = days.checked_mul(DAY_US).and_then(|d| d.checked_add(micros)).ok_or("TIME_BUCKET that wide")?;
+    let unit = if months > 0 && of_days == 0 {
+        use crate::core::value_codec::civil_from_days;
+        let (y, m, _) = civil_from_days(origin.unwrap_or(946_684_800_000_000).div_euclid(DAY_US));
+        Unit::MonthBin { months, origin: y * 12 + m as i64 - 1 }
+    } else if months == 0 && of_days > 0 {
+        Unit::Bin { width: of_days, origin: origin.unwrap_or(946_857_600_000_000) }
+    } else {
+        return Err("TIME_BUCKET of this width".into());
+    };
+    let x = bind(at, env)?;
+    let date = x.ty == Ty::Date;
+    if !date && x.ty != Ty::Ts {
+        return Err("TIME_BUCKET of this type".into());
+    }
+    let x = cast(x, Ty::Ts)?;
+    let db = x.db.clone();
+    let b = BE { k: K::Func(Func::Trunc(unit), vec![x]), ty: Ty::Ts, db };
+    if date { cast(b, Ty::Date) } else { Ok(b) }
+}
+
 fn truncate(t: i64, unit: Unit) -> i64 {
     use crate::core::value_codec::{civil_from_days, days_from_civil};
     let day = t.div_euclid(DAY_US);
     let day = match unit {
         Unit::Micros(u) => return t - t.rem_euclid(u),
+        Unit::Bin { width, origin } => return t - t.wrapping_sub(origin).rem_euclid(width),
+        Unit::MonthBin { months, origin } => {
+            let (y, m, _) = civil_from_days(day);
+            let at = y * 12 + m as i64 - 1;
+            let at = at - (at - origin).rem_euclid(months);
+            days_from_civil(at.div_euclid(12), at.rem_euclid(12) as u32 + 1, 1)
+        }
         // Monday: 1970-01-01 was a Thursday.
         Unit::Week => day - (day + 3).rem_euclid(7),
         Unit::Months(k) => {

@@ -107,6 +107,7 @@ pub mod unique_key;
 pub mod window;
 pub mod views;
 pub mod vector_sql;
+pub mod analytics;
 pub mod declared_partitions;
 pub mod publications;
 pub mod sequence_catalog;

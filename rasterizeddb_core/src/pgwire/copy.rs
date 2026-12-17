@@ -26,6 +26,9 @@ use super::{
 };
 use crate::core::database::Database;
 
+#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+mod bulk;
+
 /// A COPY's data format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Format {
@@ -832,7 +835,7 @@ where
     // a later batch, and PostgreSQL checks the whole COPY at its end.
     // Read to the client's end even after a failure, as the protocol asks.
     // Only in a database with a key onto itself (`may_reference_itself`).
-    let rows = Box::pin(copy_rows(database, state, stream, copy, &columns, &insert_head, failure));
+    let rows = Box::pin(copy_rows(database, state, stream, copy, &columns, &insert_head, &real, failure));
     let (rows, deferred) = if database.may_reference_itself() {
         match crate::core::rql::executor::statement_foreign_keys_scope(rows).await {
             Ok((rows, deferred)) => (rows, Some(deferred)),
@@ -866,6 +869,12 @@ where
     #[cfg(feature = "columnar")]
     if failure.is_none() && state.transaction.is_none() {
         crate::core::columnar::freeze_after_load(database, &real).await;
+        // A partitioned table's rows are in its partitions.
+        if database.declared_partitions.contains(&real) {
+            for partition in crate::core::rql::declared_partitions::partition_names(database, &real, None).await.unwrap_or_default() {
+                crate::core::columnar::freeze_after_load(database, &partition).await;
+            }
+        }
     }
     Ok(match failure {
         None => Ok(written),
@@ -883,18 +892,29 @@ async fn copy_rows<S>(
     copy: &Copy,
     columns: &[(String, i64)],
     insert_head: &str,
+    #[cfg_attr(not(feature = "columnar"), allow(unused_variables))] table: &str,
     mut failure: Option<Refusal>,
 ) -> io::Result<(u64, Option<Refusal>)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let binary = copy.format == Format::Binary;
     let mut buf: Vec<u8> = Vec::new();
-    let mut pending: Vec<String> = Vec::new();
-    let mut written = 0u64;
-    let mut header_skipped = !copy.header;
-    let mut binary_header = false;
-    let mut ended = false;
+    let mut writer = Writer {
+        copy,
+        columns,
+        head: insert_head,
+        pending: Vec::new(),
+        written: 0,
+        header_skipped: !copy.header,
+        binary_header: false,
+        ended: false,
+    };
+    // The lane of a large load into a columnar table, asked for once, when
+    // the first rows are in.
+    #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+    let mut lane: Option<bulk::Lane> = None;
+    #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+    let mut lane_asked = false;
     loop {
         // The client's messages, to its CopyDone or CopyFail.
         let mut tag = [0u8; 1];
@@ -902,7 +922,7 @@ where
         let payload = read_frame_body(stream, tag[0]).await?;
         let done = match tag[0] {
             b'd' => {
-                if failure.is_none() && !ended {
+                if failure.is_none() && !writer.ended {
                     buf.extend_from_slice(&payload);
                 }
                 false
@@ -929,108 +949,193 @@ where
                 true
             }
         };
-        if failure.is_none() && !ended {
-            let parsed = match copy.format {
-                Format::Text => text_rows(&buf, copy, done).map(|(r, n, e)| {
-                    (
-                        r.into_iter()
-                            .map(|row| row.into_iter().map(|f| f.map(String::into_bytes)).collect())
-                            .collect(),
-                        n,
-                        e,
-                    )
-                }),
-                Format::Csv => csv_rows(&buf, copy, done).map(|(r, n, e)| {
-                    (
-                        r.into_iter()
-                            .map(|row| row.into_iter().map(|f| f.map(String::into_bytes)).collect())
-                            .collect(),
-                        n,
-                        e,
-                    )
-                }),
-                Format::Binary => binary_rows(&buf, &mut binary_header),
-            };
-            match parsed {
-                Ok((rows, consumed, end)) => {
+        #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+        if let Some(lane) = &mut lane
+            && failure.is_none()
+            && !writer.ended
+        {
+            if buf.len() >= bulk::GATHER || (done && !buf.is_empty()) {
+                match lane_blocks(database, state, lane, &mut writer, &mut buf, done).await? {
+                    Ok(()) => {}
+                    Err(e) => failure = Some(e),
+                }
+            }
+            if done {
+                break;
+            }
+            continue;
+        }
+        if failure.is_none() && !writer.ended {
+            match writer.rows(database, state, &buf, done).await? {
+                Ok(consumed) => {
                     buf.drain(..consumed.min(buf.len()));
-                    ended |= end;
-                    for row in rows {
-                        if !header_skipped {
-                            header_skipped = true;
-                            continue;
-                        }
-                        let row: Vec<Option<Vec<u8>>> = row;
-                        if row.len() != columns.len() {
-                            failure = Some((
-                                "22P04",
-                                if row.len() < columns.len() {
-                                    format!("missing data for column \"{}\"", columns[row.len()].0)
-                                } else {
-                                    "extra data after last expected column".to_string()
-                                },
-                            ));
-                            break;
-                        }
-                        let mut values = Vec::with_capacity(row.len());
-                        for (field, (_, oid)) in row.into_iter().zip(columns.iter()) {
-                            let value = if binary {
-                                let param = crate::pg_params::BoundParam {
-                                    value: field,
-                                    format: 1,
-                                    oid: *oid as i32,
-                                };
-                                match crate::pg_params::param_to_literal(&param) {
-                                    Ok(v) => v,
-                                    Err(e) => {
-                                        failure = Some(("22P03", e));
-                                        break;
-                                    }
-                                }
-                            } else {
-                                literal(
-                                    field
-                                        .as_deref()
-                                        .map(|b| std::str::from_utf8(b).unwrap_or_default()),
-                                )
-                            };
-                            values.push(value);
-                        }
-                        if failure.is_some() {
-                            break;
-                        }
-                        pending.push(format!("({})", values.join(", ")));
-                        if pending.len() >= BATCH {
-                            match insert(database, state, insert_head, &mut pending).await? {
-                                Ok(n) => written += n,
-                                Err(e) => {
-                                    failure = Some(e);
-                                    break;
-                                }
-                            }
-                        }
-                    }
                 }
                 Err(e) => failure = Some(e),
+            }
+        }
+        #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+        if !lane_asked && failure.is_none() && !done && writer.written > 0 {
+            lane_asked = true;
+            lane = bulk::Lane::open(database, state, table, columns, copy).await;
+            if lane.is_some()
+                && let Err(e) = writer.flush(database, state).await?
+            {
+                failure = Some(e);
             }
         }
         if done {
             break;
         }
     }
-    if failure.is_none() && !pending.is_empty() {
-        match insert(database, state, insert_head, &mut pending).await? {
-            Ok(n) => written += n,
-            Err(e) => failure = Some(e),
-        }
+    if failure.is_none() && let Err(e) = writer.flush(database, state).await? {
+        failure = Some(e);
     }
-    if failure.is_none() && binary && !ended {
+    if failure.is_none() && copy.format == Format::Binary && !writer.ended {
         failure = Some((
             "22P04",
             "COPY binary data ended without its trailer".to_string(),
         ));
     }
-    Ok((written, failure))
+    Ok((writer.written, failure))
+}
+
+/// The whole rows of `buf` by the lane, those it hands back as statements.
+#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+async fn lane_blocks(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    lane: &mut bulk::Lane,
+    writer: &mut Writer<'_>,
+    buf: &mut Vec<u8>,
+    done: bool,
+) -> io::Result<Result<(), Refusal>> {
+    let ends = bulk::cuts(buf, writer.copy, done);
+    let Some(end) = ends.last().copied() else {
+        // A row longer than what is gathered: more of it is read, unless
+        // there is no more.
+        return match done {
+            true => Ok(writer.rows(database, state, buf, true).await?.map(|_| ())),
+            false => Ok(Ok(())),
+        };
+    };
+    let (loaded, ended) = Box::pin(lane.load(database, state, buf, &ends, done)).await?;
+    for block in loaded {
+        match block {
+            bulk::Loaded::Rows(n) => writer.written += n,
+            bulk::Loaded::Failed(e) => return Ok(Err((sqlstate_for(&e), e))),
+            bulk::Loaded::Statements(span) => {
+                if writer.ended {
+                    break;
+                }
+                // Read as the copy's end only where it is: whole rows else.
+                let last = done && span.end == end;
+                if let Err(e) = writer.rows(database, state, &buf[span], last).await? {
+                    return Ok(Err(e));
+                }
+                if let Err(e) = writer.flush(database, state).await? {
+                    return Ok(Err(e));
+                }
+            }
+        }
+    }
+    writer.ended |= ended;
+    buf.drain(..end);
+    Ok(Ok(()))
+}
+
+/// A COPY's rows written as INSERTs.
+struct Writer<'a> {
+    copy: &'a Copy,
+    columns: &'a [(String, i64)],
+    /// `INSERT INTO … VALUES `.
+    head: &'a str,
+    /// Tuples read and not written yet.
+    pending: Vec<String>,
+    written: u64,
+    header_skipped: bool,
+    binary_header: bool,
+    /// The data's end marker was read.
+    ended: bool,
+}
+
+impl Writer<'_> {
+    /// The complete rows at the start of `buf`, written [`BATCH`] at a time;
+    /// the bytes they took. `done`: nothing follows `buf`.
+    async fn rows(&mut self, database: &Arc<Database>, state: &mut SessionState, buf: &[u8], done: bool) -> io::Result<Result<usize, Refusal>> {
+        let (copy, columns) = (self.copy, self.columns);
+        let binary = copy.format == Format::Binary;
+        let bytes = |rows: Vec<Vec<Option<String>>>| -> Vec<Vec<Option<Vec<u8>>>> {
+            rows.into_iter().map(|row| row.into_iter().map(|f| f.map(String::into_bytes)).collect()).collect()
+        };
+        let parsed = match copy.format {
+            Format::Text => text_rows(buf, copy, done).map(|(r, n, e)| (bytes(r), n, e)),
+            Format::Csv => csv_rows(buf, copy, done).map(|(r, n, e)| (bytes(r), n, e)),
+            Format::Binary => binary_rows(buf, &mut self.binary_header),
+        };
+        let (rows, consumed, end) = match parsed {
+            Ok(parsed) => parsed,
+            Err(e) => return Ok(Err(e)),
+        };
+        self.ended |= end;
+        for row in rows {
+            if !self.header_skipped {
+                self.header_skipped = true;
+                continue;
+            }
+            if row.len() != columns.len() {
+                return Ok(Err((
+                    "22P04",
+                    if row.len() < columns.len() {
+                        format!("missing data for column \"{}\"", columns[row.len()].0)
+                    } else {
+                        "extra data after last expected column".to_string()
+                    },
+                )));
+            }
+            let mut values = Vec::with_capacity(row.len());
+            for (field, (_, oid)) in row.into_iter().zip(columns.iter()) {
+                values.push(if binary {
+                    let param = crate::pg_params::BoundParam {
+                        value: field,
+                        format: 1,
+                        oid: *oid as i32,
+                    };
+                    match crate::pg_params::param_to_literal(&param) {
+                        Ok(v) => v,
+                        Err(e) => return Ok(Err(("22P03", e))),
+                    }
+                } else {
+                    // `\000` in the text format, or the byte itself: no text
+                    // holds it.
+                    if field.as_ref().is_some_and(|b| memchr::memchr(0, b).is_some()) {
+                        return Ok(Err(refuse("22021", "invalid byte sequence for encoding \"UTF8\": 0x00")));
+                    }
+                    literal(field.as_deref().map(|b| std::str::from_utf8(b).unwrap_or_default()))
+                });
+            }
+            self.pending.push(format!("({})", values.join(", ")));
+            if self.pending.len() >= BATCH
+                && let Err(e) = self.flush(database, state).await?
+            {
+                return Ok(Err(e));
+            }
+        }
+        Ok(Ok(consumed))
+    }
+
+    /// Writes the tuples read so far.
+    async fn flush(&mut self, database: &Arc<Database>, state: &mut SessionState) -> io::Result<Result<(), Refusal>> {
+        if self.pending.is_empty() {
+            return Ok(Ok(()));
+        }
+        Ok(match insert(database, state, self.head, &mut self.pending).await? {
+            Ok(n) => {
+                self.written += n;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        })
+    }
 }
 
 async fn insert(

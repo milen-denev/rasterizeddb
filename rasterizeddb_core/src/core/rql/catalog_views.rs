@@ -60,6 +60,10 @@ const VIEWS: &[&str] = &[
     "pg_constraint",
     "pg_rdb_constraint_keys",
     "pg_rdb_search_columns",
+    "pg_rdb_analytics_tables",
+    "pg_rdb_analytics_jobs",
+    "pg_rdb_columnar_partitions",
+    "pg_rdb_columnar_columns",
     "pg_am",
     "pg_roles",
     "pg_authid",
@@ -121,6 +125,9 @@ pub fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]> {
     use DbType::{BOOL, DATETIME, I64, STRING};
     if from_model(view) {
         return crate::core::rql::catalog_model::columns_of(view);
+    }
+    if let Some(columns) = crate::pgwire::declared_partition_statements::analytics::columns_of(view) {
+        return Some(columns);
     }
     Some(match view {
         // `pg_stat_statements`, as its extension defines it, minus the columns
@@ -1745,6 +1752,10 @@ async fn build(
             let rows = crate::core::rql::catalog_model::rows_of(v, model).expect("a model relation has rows");
             crate::core::rql::catalog_model::table_sql(&temp, columns, &rows)
         }
+        v if let Some(columns) = crate::pgwire::declared_partition_statements::analytics::columns_of(v) => {
+            let rows = crate::pgwire::declared_partition_statements::analytics::rows_of(v, database, &tables, view_tx).await?;
+            crate::core::rql::catalog_model::table_sql(&temp, columns, &rows)
+        }
         // `information_schema.columns`, which is how an application asks
         // whether a column exists before using it. Named `columns` here because
         // the qualifier is stripped before the lookup.
@@ -2503,7 +2514,7 @@ async fn measure_databases(
     Ok(())
 }
 
-async fn relation_size(database: &Arc<Database>, name: &str) -> Result<(u64, i64, u64), String> {
+pub(crate) async fn relation_size(database: &Arc<Database>, name: &str) -> Result<(u64, i64, u64), String> {
     let totals = totals_of(database, name).await?;
     Ok((totals.bytes, live_and_dead(&totals).0, totals.index_bytes))
 }

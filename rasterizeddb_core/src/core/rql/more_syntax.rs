@@ -327,6 +327,30 @@ type Edit = (usize, usize, String);
 /// The statement with every spelling here read as what it means; `None`
 /// when it has none.
 pub fn rewrite(sql: &str) -> Option<String> {
+    rewrite_but(sql, &[])
+}
+
+/// The aggregates of [`CALLS`] the columnar engine has itself: left as they
+/// are in a statement it is the one to answer.
+#[cfg(feature = "columnar")]
+const COLUMNAR: &[&str] = &["arg_max", "max_by", "arg_min", "min_by", "approx_count_distinct"];
+
+/// [`rewrite`] for a statement of `database`, whose tables say which engine
+/// answers it.
+pub fn rewrite_in(database: &crate::core::database::Database, sql: &str) -> Option<String> {
+    #[cfg(feature = "columnar")]
+    if crate::core::columnar::exec::may_answer(sql)
+        && COLUMNAR.iter().any(|c| crate::core::sql_scan::contains_ignore_ascii_case(sql, c.as_bytes()))
+        && crate::core::columnar::exec::wants(database, sql)
+    {
+        return rewrite_but(sql, COLUMNAR);
+    }
+    let _ = database;
+    rewrite(sql)
+}
+
+/// [`rewrite`], the functions in `kept` left as written.
+fn rewrite_but(sql: &str, kept: &[&str]) -> Option<String> {
     if !may_have_one(sql) {
         return None;
     }
@@ -336,7 +360,7 @@ pub fn rewrite(sql: &str) -> Option<String> {
     // another. Each replacement takes its spelling away, so this ends; the
     // bound is against one that would not.
     for _ in 0..4096 {
-        let Some((from, to, with)) = next_edit(&text) else { break };
+        let Some((from, to, with)) = next_edit(&text, kept) else { break };
         text.replace_range(from..to, &with);
         changed = true;
     }
@@ -408,7 +432,7 @@ fn may_have_one(sql: &str) -> bool {
     false
 }
 
-fn next_edit(sql: &str) -> Option<Edit> {
+fn next_edit(sql: &str, kept: &[&str]) -> Option<Edit> {
     let t = Text::of(sql);
     if let Some(edit) = standalone_values(&t) {
         return Some(edit);
@@ -420,7 +444,7 @@ fn next_edit(sql: &str) -> Option<Edit> {
             Kind::Word if t.opens(i + 1, "(") || t.opens(i + 1, "[") => {
                 let qualified = i > 0 && t.kind(i - 1) == Some(Kind::Dot);
                 let name = t.text(i);
-                (!qualified && CALLS.iter().any(|c| name.eq_ignore_ascii_case(c)))
+                (!qualified && CALLS.iter().any(|c| name.eq_ignore_ascii_case(c)) && !kept.iter().any(|c| name.eq_ignore_ascii_case(c)))
                     .then(|| call(&t, i, &name.to_ascii_lowercase()))
                     .flatten()
             }

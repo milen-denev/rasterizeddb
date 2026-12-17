@@ -51,6 +51,12 @@ impl KeyLocks {
     /// key has no canonical form; every value of that constraint then shares
     /// one stripe, which is the single lock this replaced.
     pub fn stripe_of(constraint: usize, canonical: Option<&[u8]>) -> usize {
+        (Self::hash_of(constraint, canonical) as usize) % STRIPES
+    }
+
+    /// The whole hash a stripe is cut from: two keys of one constraint with
+    /// different hashes are different keys.
+    pub fn hash_of(constraint: usize, canonical: Option<&[u8]>) -> u64 {
         use std::hash::{BuildHasher, Hasher};
         // Fixed seeds: two statements must agree on a key's stripe.
         let mut h = ahash::RandomState::with_seeds(0x5eed_0001, 0x5eed_0002, 0x5eed_0003, 0x5eed_0004).build_hasher();
@@ -58,7 +64,7 @@ impl KeyLocks {
         if let Some(key) = canonical {
             h.write(key);
         }
-        (h.finish() as usize) % STRIPES
+        h.finish()
     }
 
     /// Takes these stripes, in ascending order.

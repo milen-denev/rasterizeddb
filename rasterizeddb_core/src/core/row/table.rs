@@ -4298,6 +4298,16 @@ impl<S: StorageIO> Table<S> {
     /// share with the evaluator's equality. A type without one puts its whole
     /// constraint on a single stripe, which is what the one lock was.
     fn constraint_stripe<'a>(constraint: usize, values: impl Iterator<Item = (&'a SchemaField, &'a [u8])>) -> usize {
+        (Self::constraint_hash(constraint, values).unwrap_or_else(|all| all) as usize) % crate::core::row::key_locks::STRIPES
+    }
+
+    /// The hash [`Self::constraint_stripe`] cuts its stripe from; `Err` with
+    /// the hash every key of the constraint shares when a type of it has no
+    /// canonical form.
+    fn constraint_hash<'a>(
+        constraint: usize,
+        values: impl Iterator<Item = (&'a SchemaField, &'a [u8])>,
+    ) -> std::result::Result<u64, u64> {
         let mut canonical = Vec::with_capacity(32);
         let mut one = Vec::with_capacity(16);
         for (field, value) in values {
@@ -4311,12 +4321,12 @@ impl<S: StorageIO> Table<S> {
                 value
             };
             if crate::core::index::key::encode_canonical(&field.db_type, value, &mut one).is_none() {
-                return crate::core::row::key_locks::KeyLocks::stripe_of(constraint, None);
+                return Err(crate::core::row::key_locks::KeyLocks::hash_of(constraint, None));
             }
             canonical.extend_from_slice(&(one.len() as u32).to_le_bytes());
             canonical.extend_from_slice(&one);
         }
-        crate::core::row::key_locks::KeyLocks::stripe_of(constraint, Some(&canonical))
+        Ok(crate::core::row::key_locks::KeyLocks::hash_of(constraint, Some(&canonical)))
     }
 
     /// The constraint id `constraint_stripe` takes for a table-level key.
@@ -4410,6 +4420,14 @@ impl<S: StorageIO> Table<S> {
     /// The `unique_lock` stripes a row's keys fall on: one per constraint it
     /// holds a key for. A NULL key conflicts with nothing, so it needs none.
     fn unique_stripes(&self, row_write: &RowWrite) -> SmallVec<[usize; 4]> {
+        self.unique_hashes(row_write)
+            .into_iter()
+            .map(|h| (h.unwrap_or_else(|all| all) as usize) % crate::core::row::key_locks::STRIPES)
+            .collect()
+    }
+
+    /// The hash of each key a row holds ([`Self::constraint_hash`]).
+    fn unique_hashes(&self, row_write: &RowWrite) -> SmallVec<[std::result::Result<u64, u64>; 4]> {
         let value_of = |wo: u32| {
             row_write
                 .columns_writing_data
@@ -4425,7 +4443,7 @@ impl<S: StorageIO> Table<S> {
             if self.written_value_is_null(row_write, field, value) {
                 continue;
             }
-            stripes.push(Self::constraint_stripe(
+            stripes.push(Self::constraint_hash(
                 field.write_order as usize,
                 std::iter::once((field, value)),
             ));
@@ -4444,7 +4462,7 @@ impl<S: StorageIO> Table<S> {
             if values.iter().any(|(f, v)| self.written_value_is_null(row_write, f, v)) {
                 continue;
             }
-            stripes.push(Self::constraint_stripe(
+            stripes.push(Self::constraint_hash(
                 Self::unique_key_constraint(position),
                 values.into_iter(),
             ));
@@ -9334,6 +9352,9 @@ mod candidate_mask_tests {
 #[path = "snapshot_order_tests.rs"]
 mod snapshot_order_tests;
 
+#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+#[path = "table_load.rs"]
+pub(crate) mod load;
 #[path = "table_seal.rs"]
 pub(crate) mod table_seal;
 

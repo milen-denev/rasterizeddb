@@ -49,6 +49,7 @@ use crate::core::database::Database;
 use crate::core::db_type::DbType;
 use crate::core::mvcc::TxId;
 use crate::core::row::schema::SchemaField;
+use crate::core::rql::analytics::{self, Options};
 use crate::core::rql::lock_set::{self, Tok};
 
 /// The per-database system table of parents and partitions.
@@ -433,7 +434,7 @@ pub type KeyConstraint = (usize, &'static str, Scalar);
 impl Bound {
     /// Whether a row with these key values (one a key column, `None` for a
     /// `NULL`) is this partition's. A range takes no row with a `NULL` key.
-    fn takes(&self, values: &[Option<Scalar>]) -> bool {
+    pub fn takes(&self, values: &[Option<Scalar>]) -> bool {
         match self {
             Bound::Default => false,
             Bound::List { values: listed, null } => match values.first() {
@@ -597,6 +598,9 @@ pub struct Parent {
     /// each written for the parent's own name.
     pub recipe: Vec<String>,
     pub partitions: Vec<Partition>,
+    /// The settings of a table made by `CREATE ANALYTICS TABLE`
+    /// (`rql::analytics`): its partitions are made when a row needs one.
+    pub analytics: Option<Options>,
 }
 
 impl Parent {
@@ -741,8 +745,11 @@ pub enum Statement {
         if_not_exists: bool,
         strategy: Strategy,
         keys: Vec<String>,
-        /// The statement without its `PARTITION BY` clause.
+        /// The statement without its `PARTITION BY` clause, the access
+        /// method named after that kept (a partition takes the parent's).
         table_sql: String,
+        /// `WITH (analytics = true, …)` after the clause.
+        analytics: Option<Options>,
     },
     /// `CREATE TABLE name PARTITION OF parent FOR VALUES … | DEFAULT`.
     CreatePartition { name: String, if_not_exists: bool, parent: String, bound: WrittenBound },
@@ -1045,17 +1052,36 @@ pub fn parse_statement(sql: &str) -> Option<Result<Statement, Refusal>> {
             return Some(Err(refusal("54011", format!("cannot use more than {MAX_KEY_COLUMNS} columns in partition key"))));
         }
         let mut at = after;
+        let mut method = "";
+        let mut analytics = None;
         while !end_of(at) {
             if kw(at, "WITH") && toks.get(at + 1) == Some(&Tok::Punct('(')) {
-                at = lock_set::past_parens(&toks, at + 1);
+                let Some((group, past)) = inside(sql, &toks, &spans, at + 1) else {
+                    return Some(Err(refusal("42601", "syntax error: WITH ( is not closed")));
+                };
+                match analytics::options_of(group) {
+                    Ok(found) => analytics = found.or(analytics),
+                    Err(e) => return Some(Err(e)),
+                }
+                at = past;
+            } else if kw(at, "USING") && matches!(toks.get(at + 1), Some(Tok::Word { .. })) {
+                method = &sql[spans[at].start..spans[at + 1].end];
+                at += 2;
             } else if kw(at, "TABLESPACE") {
                 at += 2;
             } else {
                 return Some(Err(refusal("42601", "syntax error after the PARTITION BY clause")));
             }
         }
-        let table_sql = sql[..spans[by].start].trim_end().to_string();
-        return Some(Ok(Statement::CreateParent { name, if_not_exists, strategy, keys, table_sql }));
+        if analytics.is_some() && (strategy != Strategy::Range || keys.len() != 1) {
+            return Some(Err(refusal("42P16", "an analytics table is partitioned BY RANGE of one time column")));
+        }
+        let mut table_sql = sql[..spans[by].start].trim_end().to_string();
+        if !method.is_empty() {
+            table_sql.push(' ');
+            table_sql.push_str(method);
+        }
+        return Some(Ok(Statement::CreateParent { name, if_not_exists, strategy, keys, table_sql, analytics }));
     }
     if kw(0, "ALTER") && kw(1, "TABLE") {
         let mut at = 2;
@@ -1425,7 +1451,7 @@ pub async fn load(
     }
     // By name, so a read lists them the same way every time.
     partitions.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(Some(Parent { name: head[0].clone(), strategy, keys, recipe, partitions }))
+    Ok(Some(Parent { name: head[0].clone(), strategy, keys, recipe, partitions, analytics: Options::decode(&head[4]) }))
 }
 
 /// The key columns as the catalogue row keeps them: one a line (a single
@@ -1466,16 +1492,18 @@ pub async fn store_parent(
     strategy: Strategy,
     keys: &[String],
     recipe: &[String],
+    analytics: Option<&Options>,
     tx: Option<TxId>,
 ) -> Result<(), String> {
     use crate::auth::quote;
     ensure_table(database).await?;
     let recipe = serde_json::to_string(recipe).map_err(|e| e.to_string())?;
     let sql = format!(
-        "INSERT INTO {PART_TABLE} (name, parent, strategy, key_column, bound, recipe) VALUES ({}, '', {}, {}, '', {})",
+        "INSERT INTO {PART_TABLE} (name, parent, strategy, key_column, bound, recipe) VALUES ({}, '', {}, {}, {}, {})",
         quote(&name.to_ascii_lowercase()),
         quote(strategy.word()),
         quote(&join_keys(keys)),
+        quote(&analytics.map(Options::encode).unwrap_or_default()),
         quote(&recipe)
     );
     run(database, &sql, tx).await?;
@@ -1493,6 +1521,40 @@ pub async fn store_recipe(database: &Arc<Database>, name: &str, recipe: &[String
         quote(&name.to_ascii_lowercase())
     );
     run(database, &sql, tx).await.map(|_| ())
+}
+
+/// Keeps an analytics table's settings, in the parent's row: its `bound`,
+/// which a parent has no other use for.
+pub async fn store_analytics(database: &Arc<Database>, name: &str, options: &Options, tx: Option<TxId>) -> Result<(), String> {
+    use crate::auth::quote;
+    let sql = format!(
+        "UPDATE {PART_TABLE} SET bound = {} WHERE name = {} AND parent = ''",
+        quote(&options.encode()),
+        quote(&name.to_ascii_lowercase())
+    );
+    run(database, &sql, tx).await.map(|_| ())
+}
+
+/// The partitions of `name`, by name, as committed; empty for a table that
+/// has none.
+pub async fn partition_names(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<Vec<String>, String> {
+    if !database.has_table(PART_TABLE) {
+        return Ok(Vec::new());
+    }
+    let sql = format!("SELECT name FROM {PART_TABLE} WHERE parent = {}", crate::auth::quote(&name.to_ascii_lowercase()));
+    let mut names: Vec<String> = rows(database, &sql, tx).await?.into_iter().filter_map(|r| r.into_iter().next()).collect();
+    names.sort();
+    Ok(names)
+}
+
+/// The analytics tables of a database, as committed.
+pub async fn analytics_tables(database: &Arc<Database>) -> Result<Vec<String>, String> {
+    if !database.has_table(PART_TABLE) {
+        return Ok(Vec::new());
+    }
+    let sql = format!("SELECT name, bound FROM {PART_TABLE} WHERE parent = '' AND bound <> ''");
+    let found = rows(database, &sql, None).await?;
+    Ok(found.into_iter().filter(|r| r.len() == 2 && Options::decode(&r[1]).is_some()).map(|mut r| r.swap_remove(0)).collect())
 }
 
 /// Writes a partition's row; `bound` is [`encode_bound`]'s.
@@ -1625,6 +1687,7 @@ mod tests {
                 strategy: Strategy::Range,
                 keys: vec!["at".into()],
                 table_sql: "CREATE TABLE events (id bigint, at timestamptz NOT NULL, body text)".into(),
+                analytics: None,
             }
         );
         assert!(matches!(

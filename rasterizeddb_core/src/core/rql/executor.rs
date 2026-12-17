@@ -18256,7 +18256,7 @@ async fn drop_dependent_foreign_keys(database: &Arc<Database>, table_name: &str,
 /// `Ok(())` when every constraint holds, or when the table declares none,
 /// which is the common case and costs one `is_empty`.
 #[inline(never)]
-fn check_constraints_hold(
+pub(crate) fn check_constraints_hold(
     table_name: &str,
     schema: &crate::core::row::schema::TableSchema,
     payloads: &[crate::core::row::row::ColumnWritePayload],

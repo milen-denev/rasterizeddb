@@ -34,6 +34,8 @@ pub enum SetOp {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Select {
     pub distinct: bool,
+    /// `DISTINCT ON (…)`: the first row of each of these.
+    pub distinct_on: Vec<Expr>,
     pub items: Vec<SelectItem>,
     pub from: Vec<TableRef>,
     pub selection: Option<Expr>,
@@ -41,13 +43,34 @@ pub struct Select {
     /// `ROLLUP`, `CUBE`, `GROUPING SETS`: the sets to group by, each as
     /// places in `group_by`. `None` is the one set of them all.
     pub sets: Option<Vec<Vec<usize>>>,
+    /// `GROUP BY ALL`: by every item that is no aggregate.
+    pub group_all: bool,
     pub having: Option<Expr>,
+    /// `QUALIFY`: which rows stay after the windows.
+    pub qualify: Option<Expr>,
 }
+
+impl Select {
+    /// Every expression but the items' and those of FROM.
+    pub fn clauses(&self) -> impl Iterator<Item = &Expr> {
+        self.selection.iter().chain(&self.group_by).chain(&self.having).chain(&self.qualify).chain(&self.distinct_on)
+    }
+
+    /// Whether it has none of `DISTINCT ON`, `QUALIFY` and `GROUP BY ALL`.
+    pub fn plain(&self) -> bool {
+        self.distinct_on.is_empty() && self.qualify.is_none() && !self.group_all
+    }
+}
+
+/// The name of the expression `ORDER BY ALL` is read as, which no column
+/// can have: every output column, from left to right.
+pub const ALL_COLUMNS: &str = "\u{0}all";
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SelectItem {
-    /// `*` or `t.*`.
-    Wildcard(Option<Ident>),
+    /// `*` or `t.*`, without some columns (`EXCLUDE`) and with others
+    /// computed in their place (`REPLACE`).
+    Wildcard { of: Option<Ident>, exclude: Vec<Ident>, replace: Vec<(Expr, Ident)> },
     Expr { expr: Expr, alias: Option<Ident> },
 }
 

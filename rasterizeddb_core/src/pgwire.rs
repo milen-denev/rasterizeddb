@@ -46,7 +46,7 @@ mod type_statements;
 mod routine_statements;
 mod trigger_exec;
 mod merge_exec;
-mod declared_partition_statements;
+pub(crate) mod declared_partition_statements;
 mod partition_aggregates;
 #[cfg(feature = "logical_replication")]
 mod logical_replication;
@@ -3484,6 +3484,9 @@ struct SessionState {
     /// for the parent itself: not carried to the partitions again, and not
     /// asked for the privilege the statement it stands for was asked for.
     partition_internal: bool,
+    /// Partitions made beside this session's transaction for its rows
+    /// (`declared_partition_statements::analytics`).
+    analytics_made: declared_partition_statements::analytics::Made,
     /// A session of the engine's own (a branch merge's [`branch_merge`]
     /// side): the catalogue guard lets its statements reach the `__rdb_*`
     /// catalogues and `rdb_roles` (`privileges::catalog_refusal`). Never set
@@ -3978,6 +3981,7 @@ impl SessionState {
             statement_sqlstate: None,
             view_internal: false,
             partition_internal: false,
+            analytics_made: Default::default(),
             system_catalog: false,
             system_statement: false,
             system_next: false,
@@ -6553,6 +6557,10 @@ pub(crate) async fn describe_query(
     if stmt.is_empty() {
         return Ok(None);
     }
+    // `SUMMARIZE t`, `SHOW PARTITIONS FROM t`: the queries that run.
+    if let Some(Ok(text)) = crate::core::rql::analytics::as_query(database, stmt) {
+        return Box::pin(describe_query(database, &text)).await;
+    }
     // An advisory lock call, as the constant it answers (`advisory::shape`):
     // described, it takes nothing.
     if let Some(answer) = advisory::shape(stmt) {
@@ -6592,7 +6600,7 @@ pub(crate) async fn describe_query(
     if let Some(text) = crate::core::sql_scan::quantified_array_operators(&catalog) {
         catalog = text;
     }
-    if let Some(text) = crate::core::rql::more_syntax::rewrite(&catalog) {
+    if let Some(text) = crate::core::rql::more_syntax::rewrite_in(database, &catalog) {
         catalog = text;
     }
     if let std::borrow::Cow::Owned(text) = crate::core::sql_scan::within_group(&catalog) {
@@ -6701,6 +6709,12 @@ pub(crate) async fn describe_query(
         }
         _ => stmt,
     };
+    // A query the columnar engine answers whole is described by it, before
+    // the passes below run its subqueries to split it.
+    #[cfg(feature = "columnar")]
+    if let Some(fields) = Box::pin(crate::core::columnar::exec::describe(database, stmt)).await {
+        return Ok(Some((fields, true)));
+    }
     // An outer column a subquery names bare, qualified by its relation
     // (`rql::outer_columns`), so the correlated passes below find it.
     let qualified_outer;
@@ -6778,6 +6792,13 @@ pub(crate) async fn describe_query(
         _ => None,
     };
     let stmt = join_using.as_deref().unwrap_or(stmt);
+    // As above, once its `USING` is an ON.
+    #[cfg(feature = "columnar")]
+    if join_using.is_some()
+        && let Some(fields) = Box::pin(crate::core::columnar::exec::describe(database, stmt)).await
+    {
+        return Ok(Some((fields, true)));
+    }
     let grouping_sets = match crate::core::rql::grouping_sets::rewrite_statement(stmt) {
         Some(Ok(text)) => Some(text),
         _ => None,
@@ -8143,6 +8164,9 @@ pub(crate) fn refine_syntax_sqlstate<'a>(sqlstate: &'a str, message: &str) -> &'
         // `CASE types integer and text cannot be matched` — PostgreSQL's
         // datatype_mismatch.
         "42804"
+    } else if message.starts_with("no partition of relation \"") {
+        // A row no partition of its table takes.
+        "23514"
     } else if message.starts_with("missing FROM-clause entry for table") {
         // A qualifier naming no relation of the statement.
         "42P01"
@@ -8991,6 +9015,27 @@ where
     state.statement_sqlstate = None;
     // What an error's position counts in (`error_position`).
     state.error_text.clear();
+    // `CREATE ANALYTICS TABLE` is the CREATE TABLE it stands for from here
+    // on (`rql::analytics`).
+    let expanded;
+    let stmt = match crate::core::rql::analytics::expand(stmt) {
+        None => stmt,
+        Some(Ok(text)) => {
+            expanded = text;
+            expanded.as_str()
+        }
+        Some(Err((code, message))) => return fail_statement(state, stream, code, &message).await,
+    };
+    // `SUMMARIZE t`, `SHOW PARTITIONS FROM t`: the queries they are.
+    let as_query;
+    let stmt = match crate::core::rql::analytics::as_query(database, stmt) {
+        None => stmt,
+        Some(Ok(text)) => {
+            as_query = text;
+            as_query.as_str()
+        }
+        Some(Err((code, message))) => return fail_statement(state, stream, code, &message).await,
+    };
     // `SET default_table_access_method = columnar` (pg_dump writes it before
     // a columnar table): a CREATE TABLE that names no method takes it.
     let with_method;
@@ -9012,7 +9057,10 @@ where
     let widened_drop = if state.partition_internal {
         None
     } else {
-        Box::pin(declared_partition_statements::widen_drop(database, state, stmt)).await
+        match Box::pin(declared_partition_statements::widen_drop(database, state, stmt)).await {
+            Some(text) => Some(text),
+            None => Box::pin(declared_partition_statements::drop_older(database, state, stmt)).await,
+        }
     };
     let stmt = widened_drop.as_deref().unwrap_or(stmt);
     state.error_text.push_str(stmt);
@@ -11138,7 +11186,7 @@ pub(crate) fn rewrite_statement_text<'a>(
     }
     // `x IS JSON`, `corr(y, x)`, `ARRAY[[1, 2]]` and the rest of
     // `more_syntax`, before the ordered calls it may write.
-    if let Some(text) = crate::core::rql::more_syntax::rewrite(&stmt) {
+    if let Some(text) = crate::core::rql::more_syntax::rewrite_in(database, &stmt) {
         stmt = Cow::Owned(text);
     }
     // `percentile_cont(f) WITHIN GROUP (ORDER BY x)` as the ordered call

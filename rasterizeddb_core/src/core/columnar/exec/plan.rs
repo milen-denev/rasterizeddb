@@ -145,15 +145,38 @@ pub enum AggF {
     /// STDDEV and VARIANCE: the square root taken or not, of a sample or
     /// of the whole.
     Spread { root: bool, sample: bool },
+    /// The value at a fraction of the ordered ones, between two (MEDIAN,
+    /// PERCENTILE_CONT) or one of them (PERCENTILE_DISC); the commonest.
+    Cont(f64),
+    Disc(f64),
+    Mode,
+    /// The value where [`AggSpec::by`] is least or (`max`) greatest.
+    Pick { max: bool },
+    /// Nearly how many distinct values.
+    Approx,
 }
 
 #[derive(Clone, Debug)]
 pub struct AggSpec {
     pub f: AggF,
     pub arg: Option<BE>,
+    /// What [`AggF::Pick`] picks by.
+    pub by: Option<BE>,
     pub distinct: bool,
     pub ty: Ty,
     pub db: DbType,
+}
+
+impl AggSpec {
+    /// The expressions it reads.
+    pub fn reads(&self) -> impl Iterator<Item = &BE> {
+        self.arg.iter().chain(&self.by)
+    }
+
+    /// The same over other columns.
+    pub fn over(&self, at: impl Fn(&BE) -> BE) -> AggSpec {
+        AggSpec { arg: self.arg.as_ref().map(&at), by: self.by.as_ref().map(&at), ..self.clone() }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -370,7 +393,26 @@ impl Env for RowEnv<'_> {
 }
 
 pub fn is_aggregate(name: &str) -> bool {
-    matches!(name, "SUM" | "AVG" | "COUNT" | "MIN" | "MAX") || spread(name).is_some()
+    matches!(
+        name,
+        "SUM" | "AVG" | "COUNT" | "MIN" | "MAX" | "COUNT_IF" | "ANY_VALUE" | "BOOL_AND" | "EVERY" | "BOOL_OR" | "MEDIAN"
+            | "MODE" | "PERCENTILE_CONT" | "PERCENTILE_DISC" | "QUANTILE" | "QUANTILE_CONT" | "QUANTILE_DISC" | "FIRST"
+            | "LAST" | "ARG_MIN" | "ARG_MAX" | "MIN_BY" | "MAX_BY" | "APPROX_COUNT_DISTINCT"
+    ) || spread(name).is_some()
+}
+
+/// Whether only this engine has the function, not the row executor.
+pub fn own_function(name: &str) -> bool {
+    matches!(
+        name,
+        "COUNT_IF" | "MEDIAN" | "QUANTILE" | "QUANTILE_CONT" | "QUANTILE_DISC" | "FIRST" | "LAST" | "ARG_MIN" | "ARG_MAX"
+            | "MIN_BY" | "MAX_BY" | "APPROX_COUNT_DISTINCT"
+    )
+}
+
+/// Calls `f` on every expression of `q`, those of its subqueries too.
+pub fn each_expr(q: &Query, f: &mut dyn FnMut(&Expr)) {
+    walk_query(q, f, &mut false)
 }
 
 /// STDDEV and VARIANCE by their names: the root taken, over a sample.
@@ -438,7 +480,7 @@ fn payload_last(plan: Plan, keys: &[BE], aggs: &[AggSpec]) -> Plan {
                 let a = a.shape().len();
                 let ab = a + b.shape().len();
                 let mut read = Vec::new();
-                aggs.iter().filter_map(|g| g.arg.as_ref()).for_each(|e| e.columns(&mut read));
+                aggs.iter().flat_map(|g| g.reads()).for_each(|e| e.columns(&mut read));
                 let mut joins = Vec::new();
                 rk1.iter().for_each(|k| k.columns(&mut joins));
                 let key = |at: Option<usize>| at.is_some_and(|at| keys.iter().any(|k| col(k) == Some(at)));
@@ -682,7 +724,8 @@ impl<'a> Planner<'a> {
         }
         // A set operation: ORDER BY may name output columns only.
         let mut planned = self.set_expr(&q.body, &all)?;
-        if !q.order_by.is_empty() {
+        let order_by = every(&q.order_by, planned.names.len());
+        if !order_by.is_empty() {
             let scope = Scope {
                 cols: planned
                     .names
@@ -692,7 +735,7 @@ impl<'a> Planner<'a> {
                     .collect(),
             };
             let mut keys = Vec::new();
-            for o in &q.order_by {
+            for o in &order_by {
                 let e = match &o.expr {
                     Expr::Literal(Literal::Int(k)) if *k >= 1 && (*k as usize) <= scope.cols.len() => {
                         let c = &scope.cols[*k as usize - 1];
@@ -810,12 +853,15 @@ impl<'a> Planner<'a> {
                 if matches!(kind, JoinKind_::Inner | JoinKind_::Cross) {
                     let s = Select {
                         distinct: false,
-                        items: vec![SelectItem::Wildcard(None)],
+                        distinct_on: Vec::new(),
+                        items: vec![SelectItem::Wildcard { of: None, exclude: Vec::new(), replace: Vec::new() }],
                         from: vec![t.clone()],
                         selection: None,
                         group_by: Vec::new(),
                         sets: None,
+                        group_all: false,
                         having: None,
+                        qualify: None,
                     };
                     let (rel, subq) = self.from_where(&s, ctes)?;
                     return if subq.is_empty() { Ok(rel) } else { Err("a subquery in an inner JOIN's ON".into()) };
@@ -1083,8 +1129,9 @@ impl<'a> Planner<'a> {
         let mut items: Vec<(Expr, String)> = Vec::new();
         for it in &s.items {
             match it {
-                SelectItem::Wildcard(q) => {
-                    let q = q.as_ref().map(Ident::folded);
+                SelectItem::Wildcard { of, exclude, replace } => {
+                    let q = of.as_ref().map(Ident::folded);
+                    let from = items.len();
                     let mut in_from_order: Vec<&ScopeCol> = input_scope.cols.iter().collect();
                     // Columns a decorrelated subquery added are the plan's, not the query's.
                     in_from_order.retain(|c| !c.name.starts_with('\u{0}'));
@@ -1100,6 +1147,23 @@ impl<'a> Planner<'a> {
                             ));
                         }
                     }
+                    for n in exclude.iter().map(Ident::folded) {
+                        let before = items.len();
+                        let mut at = 0;
+                        items.retain(|(_, name)| {
+                            at += 1;
+                            at <= from || *name != n
+                        });
+                        if items.len() == before {
+                            return Err(format!("42703: column \"{n}\" in EXCLUDE list not found"));
+                        }
+                    }
+                    for (e, n) in replace {
+                        let n = n.folded();
+                        let at = items[from..].iter().position(|(_, name)| *name == n);
+                        let at = at.ok_or_else(|| format!("42703: column \"{n}\" in REPLACE list not found"))?;
+                        items[from + at].0 = e.clone();
+                    }
                 }
                 SelectItem::Expr { expr, alias } => {
                     let name = alias.as_ref().map_or_else(|| output_name(expr).0, Ident::folded);
@@ -1110,6 +1174,7 @@ impl<'a> Planner<'a> {
 
         // ORDER BY: an output name or position, or an expression.
         let mut order_exprs: Vec<Expr> = Vec::new();
+        let order = &every(order, items.len())[..];
         for o in order {
             let e = match &o.expr {
                 Expr::Literal(Literal::Int(k)) => {
@@ -1145,10 +1210,48 @@ impl<'a> Planner<'a> {
             order_exprs.push(e);
         }
 
-        let grouped = !s.group_by.is_empty()
+        // DISTINCT ON: the first of each in the order; QUALIFY as it stands,
+        // after the windows either way.
+        let mut qualify = s.qualify.clone();
+        if let Some(q) = &mut qualify {
+            by_alias(q, &items, &input_scope);
+        }
+        if !s.distinct_on.is_empty() {
+            if qualify.is_some() {
+                return Err("DISTINCT ON with QUALIFY".into());
+            }
+            let mut on = Vec::new();
+            for e in &s.distinct_on {
+                let mut e = match e {
+                    Expr::Literal(Literal::Int(k)) => {
+                        items.get((*k as usize).wrapping_sub(1)).map(|(e, _)| e.clone()).ok_or("DISTINCT ON position")?
+                    }
+                    e => e.clone(),
+                };
+                by_alias(&mut e, &items, &input_scope);
+                if !on.contains(&e) {
+                    on.push(e);
+                }
+            }
+            if order_exprs.iter().take(on.len()).any(|e| !on.contains(e)) {
+                return Err("42P10: SELECT DISTINCT ON expressions must match initial ORDER BY expressions".into());
+            }
+            let order = order.iter().zip(&order_exprs).map(|(o, e)| OrderItem { expr: e.clone(), ..o.clone() });
+            let first = Expr::Window {
+                func: Expr::Function { name: "ROW_NUMBER".into(), args: Vec::new(), distinct: false, star: false }.boxed(),
+                partition: on,
+                order: order.collect(),
+                frame: Frame { rows: false, start: Bound::All, end: Bound::Rows(0) },
+            };
+            let one = Expr::Literal(Literal::Int(1)).boxed();
+            qualify = Some(Expr::Binary { op: BinOp::Eq, left: first.boxed(), right: one });
+        }
+        let after: Vec<Expr> = order_exprs.iter().chain(&qualify).cloned().collect();
+        let grouped = s.group_all
+            || !s.group_by.is_empty()
             || items.iter().any(|(e, _)| has_aggregate(e))
             || s.having.as_ref().is_some_and(has_aggregate)
-            || order_exprs.iter().any(has_aggregate);
+            || after.iter().any(has_aggregate);
 
         let mut plan = rel.plan;
         let mut est = rel.est.max(1.0);
@@ -1163,6 +1266,16 @@ impl<'a> Planner<'a> {
         if grouped {
             // Keys: GROUP BY items (positions and output names allowed).
             let mut key_exprs: Vec<Expr> = Vec::new();
+            if s.group_all {
+                for (e, _) in items.iter().filter(|(e, _)| !has_aggregate(e)) {
+                    if matches!(e, Expr::Window { .. }) || e.has_subquery() {
+                        return Err("GROUP BY ALL of this item".into());
+                    }
+                    if !key_exprs.contains(e) {
+                        key_exprs.push(e.clone());
+                    }
+                }
+            }
             for g in &s.group_by {
                 let e = match g {
                     Expr::Literal(Literal::Int(k)) => {
@@ -1201,7 +1314,7 @@ impl<'a> Planner<'a> {
             if let Some(h) = &s.having {
                 collect(h);
             }
-            for e in &order_exprs {
+            for e in &after {
                 collect(e);
             }
             let mut aggs = Vec::new();
@@ -1211,7 +1324,7 @@ impl<'a> Planner<'a> {
             let nk = keys.len();
             // GROUPING(…): which of its arguments a row is not grouped by.
             let mut groupings: Vec<Expr> = Vec::new();
-            for e in items.iter().map(|(e, _)| e).chain(&s.having).chain(&order_exprs) {
+            for e in items.iter().map(|(e, _)| e).chain(&s.having).chain(&after) {
                 e.walk(&mut |x| {
                     if matches!(x, Expr::Function { name, .. } if name == "GROUPING") && !groupings.contains(x) {
                         groupings.push(x.clone());
@@ -1238,9 +1351,12 @@ impl<'a> Planner<'a> {
                 let pred = bind(h, &mut env)?;
                 plan = add_filter(plan, pred);
             }
-            let (with, calls) = self.windows(plan, &items, &order_exprs, &mut env)?;
+            let (with, calls) = self.windows(plan, &items, &after, &mut env)?;
             plan = with;
             let mut env = WinEnv { under: &mut env, calls: &calls };
+            if let Some(q) = &qualify {
+                plan = add_filter(plan, bind(q, &mut env)?);
+            }
             outputs = items.iter().map(|(e, _)| bind(e, &mut env)).collect::<Result<_, _>>()?;
             sort_keys = order
                 .iter()
@@ -1251,9 +1367,12 @@ impl<'a> Planner<'a> {
                 .collect::<Result<_, String>>()?;
         } else {
             let mut env = RowEnv { scope: &input_scope };
-            let (with, calls) = self.windows(plan, &items, &order_exprs, &mut env)?;
+            let (with, calls) = self.windows(plan, &items, &after, &mut env)?;
             plan = with;
             let mut env = WinEnv { under: &mut env, calls: &calls };
+            if let Some(q) = &qualify {
+                plan = add_filter(plan, bind(q, &mut env)?);
+            }
             outputs = items.iter().map(|(e, _)| bind(e, &mut env)).collect::<Result<_, _>>()?;
             sort_keys = order
                 .iter()
@@ -1534,7 +1653,7 @@ impl<'a> Planner<'a> {
     #[allow(clippy::type_complexity)]
     fn correlated(&self, q: &Query, outer: &Scope, ctes: &[Cte], scalar: bool) -> Result<(Planned, Vec<(BE, BE)>, Option<BE>), String> {
         let SetExpr::Select(s) = &q.body else { return Err("correlated set operation".into()) };
-        if !q.order_by.is_empty() || q.limit.is_some() || !s.group_by.is_empty() || s.having.is_some() || s.distinct {
+        if !q.order_by.is_empty() || q.limit.is_some() || !s.group_by.is_empty() || s.having.is_some() || s.distinct || !s.plain() {
             return Err("correlated subquery with ORDER/LIMIT/GROUP/HAVING/DISTINCT".into());
         }
         // The subquery's own FROM, with the conjuncts that do not reach out.
@@ -1562,12 +1681,15 @@ impl<'a> Planner<'a> {
         }
         let inner_sel = Select {
             distinct: false,
-            items: vec![SelectItem::Wildcard(None)],
+            distinct_on: Vec::new(),
+            items: vec![SelectItem::Wildcard { of: None, exclude: Vec::new(), replace: Vec::new() }],
             from: s.from.clone(),
             selection: and_expr(local),
             group_by: vec![],
             sets: None,
+            group_all: false,
             having: None,
+            qualify: None,
         };
         let (rel, subq) = self.from_where(&inner_sel, ctes)?;
         if !subq.is_empty() {
@@ -1651,7 +1773,7 @@ fn in_both(inputs: Vec<Plan>, shape: &[(Ty, DbType)], both: bool) -> Plan {
         input: Box::new(p),
         exprs: cols().chain([one((side == 0) as i64), one((side == 1) as i64)]).collect(),
     });
-    let max = |i| AggSpec { f: AggF::Max, arg: Some(BE::col(i, Ty::Int, DbType::I64)), distinct: false, ty: Ty::Int, db: DbType::I64 };
+    let max = |i| AggSpec { f: AggF::Max, arg: Some(BE::col(i, Ty::Int, DbType::I64)), by: None, distinct: false, ty: Ty::Int, db: DbType::I64 };
     let union = Plan::Union { inputs: marked.collect(), all: true };
     let grouped = Plan::Agg { input: Box::new(union), keys: cols().collect(), aggs: vec![max(n), max(n + 1)] };
     let is = |i, v| BE::new(K::Cmp(expr::Cmp::Eq, Box::new(BE::col(i, Ty::Int, DbType::I64)), Box::new(one(v))), Ty::Bool);
@@ -2336,6 +2458,19 @@ fn output_name(e: &Expr) -> (String, u8) {
     }
 }
 
+/// ORDER BY's items, `ALL` as the places of the `n` output columns.
+fn every(order: &[OrderItem], n: usize) -> Vec<OrderItem> {
+    let all = |o: &OrderItem| matches!(&o.expr, Expr::Column { qualifier: None, name } if name.text == ALL_COLUMNS);
+    let place = |k: usize| Expr::Literal(Literal::Int(k as i128));
+    order
+        .iter()
+        .flat_map(|o| match all(o) {
+            true => (1..=n).map(|k| OrderItem { expr: place(k), ..o.clone() }).collect(),
+            false => vec![o.clone()],
+        })
+        .collect()
+}
+
 /// Output names inside an ORDER BY expression, put as what they name (where
 /// no input column has the name).
 fn by_alias(e: &mut Expr, items: &[(Expr, String)], scope: &Scope) {
@@ -2409,7 +2544,7 @@ fn win_spec(call: &Expr, frame: Frame, env: &mut dyn Env) -> Result<WinSpec, Str
             AggF::Avg => WinAgg::Avg,
             AggF::Min => WinAgg::Min,
             AggF::Max => WinAgg::Max,
-            AggF::Spread { .. } => return Err(format!("{name} over a window")),
+            _ => return Err(format!("{name} over a window")),
         };
         return Ok(WinSpec { f: WinF::Agg(f), arg: a.arg, otherwise: Scalar::Null, frame, ty: a.ty, db: a.db });
     }
@@ -2467,7 +2602,9 @@ fn grouping_sets(input: Plan, keys: &[BE], aggs: &[AggSpec], sets: &[Vec<usize>]
         BE { k: K::Lit(Scalar::Int(n)), ty: Ty::Int, db: DbType::I32 }
     };
     let mut inputs = Vec::with_capacity(sets.len());
-    let again = |a: &AggSpec| !a.distinct && !matches!(a.f, AggF::Spread { .. });
+    let again = |a: &AggSpec| {
+        !a.distinct && matches!(a.f, AggF::CountStar | AggF::Count | AggF::Sum | AggF::Avg | AggF::Min | AggF::Max)
+    };
     if !aggs.iter().all(again) {
         // Each set over the rows themselves.
         let rows = shared(input);
@@ -2494,8 +2631,8 @@ fn grouping_sets(input: Plan, keys: &[BE], aggs: &[AggSpec], sets: &[Vec<usize>]
             AggF::Avg => {
                 let of = a.arg.clone().ok_or("AVG()")?;
                 let ty = if of.ty == Ty::Int { Ty::Dec(0) } else { of.ty };
-                parts.push(AggSpec { f: AggF::Sum, arg: Some(of.clone()), distinct: false, ty, db: ty.db() });
-                parts.push(AggSpec { f: AggF::Count, arg: Some(of), distinct: false, ty: Ty::Int, db: DbType::I64 });
+                parts.push(AggSpec { f: AggF::Sum, arg: Some(of.clone()), by: None, distinct: false, ty, db: ty.db() });
+                parts.push(AggSpec { f: AggF::Count, arg: Some(of), by: None, distinct: false, ty: Ty::Int, db: DbType::I64 });
             }
             _ => parts.push(a.clone()),
         }
@@ -2522,6 +2659,7 @@ fn grouping_sets(input: Plan, keys: &[BE], aggs: &[AggSpec], sets: &[Vec<usize>]
                     _ => AggF::Sum,
                 },
                 arg: Some(col(from.len() + j, &shape[from.len() + j])),
+                by: None,
                 distinct: false,
                 ty: p.ty,
                 db: p.db.clone(),
@@ -2572,10 +2710,37 @@ fn agg_spec_in(call: &Expr, env: &mut dyn Env) -> Result<AggSpec, String> {
         if name != "COUNT" {
             return Err(format!("{name}(*)"));
         }
-        return Ok(AggSpec { f: AggF::CountStar, arg: None, distinct: false, ty: Ty::Int, db: DbType::I64 });
+        return Ok(AggSpec { f: AggF::CountStar, arg: None, by: None, distinct: false, ty: Ty::Int, db: DbType::I64 });
     }
-    if args.len() != 1 {
+    let count = match name.as_str() {
+        "PERCENTILE_CONT" | "PERCENTILE_DISC" | "QUANTILE" | "QUANTILE_CONT" | "QUANTILE_DISC" | "FIRST" | "LAST"
+        | "ARG_MIN" | "ARG_MAX" | "MIN_BY" | "MAX_BY" => 2,
+        _ => 1,
+    };
+    if args.len() != count {
         return Err(format!("{name} of {} arguments", args.len()));
+    }
+    if name == "COUNT_IF" {
+        let one = Expr::Literal(Literal::Int(1));
+        let when = Expr::Case { operand: None, whens: vec![(args[0].clone(), one)], otherwise: None };
+        return agg_spec_in(&Expr::Function { name: "COUNT".into(), args: vec![when], distinct: false, star: false }, env);
+    }
+    let mut by = None;
+    let mut at = 0.5;
+    if count == 2 {
+        let second = bind(&args[1], env)?;
+        if matches!(name.as_str(), "FIRST" | "LAST" | "ARG_MIN" | "ARG_MAX" | "MIN_BY" | "MAX_BY") {
+            by = Some(second);
+        } else {
+            at = match &second.k {
+                K::Lit(s) => match expr::coerce_scalar(s, second.ty, Ty::F64)? {
+                    Scalar::F64(f) if (0.0..=1.0).contains(&f) => f,
+                    Scalar::F64(f) => return Err(format!("22003: percentile value {f} is not between 0 and 1")),
+                    _ => return Err(format!("{name} at NULL")),
+                },
+                _ => return Err(format!("{name} at a computed fraction")),
+            };
+        }
     }
     let mut arg = bind(&args[0], env)?;
     if matches!(name.as_str(), "COUNT" | "SUM" | "AVG") {
@@ -2599,6 +2764,24 @@ fn agg_spec_in(call: &Expr, env: &mut dyn Env) -> Result<AggSpec, String> {
         },
         "MIN" => (AggF::Min, arg.ty, arg.db.clone()),
         "MAX" => (AggF::Max, arg.ty, arg.db.clone()),
+        "ANY_VALUE" => (AggF::Min, arg.ty, arg.db.clone()),
+        "BOOL_AND" | "EVERY" | "BOOL_OR" => {
+            if arg.ty != Ty::Bool {
+                return Err(format!("{name} of {:?}", arg.ty));
+            }
+            (if name == "BOOL_OR" { AggF::Max } else { AggF::Min }, Ty::Bool, DbType::BOOL)
+        }
+        "MEDIAN" | "PERCENTILE_CONT" | "QUANTILE_CONT" => {
+            if !arg.ty.numeric() {
+                return Err(format!("{name} of {:?}", arg.ty));
+            }
+            (AggF::Cont(at), Ty::F64, DbType::F64)
+        }
+        "PERCENTILE_DISC" | "QUANTILE" | "QUANTILE_DISC" => (AggF::Disc(at), arg.ty, arg.db.clone()),
+        "MODE" => (AggF::Mode, arg.ty, arg.db.clone()),
+        "FIRST" | "ARG_MIN" | "MIN_BY" => (AggF::Pick { max: false }, arg.ty, arg.db.clone()),
+        "LAST" | "ARG_MAX" | "MAX_BY" => (AggF::Pick { max: true }, arg.ty, arg.db.clone()),
+        "APPROX_COUNT_DISTINCT" => (AggF::Approx, Ty::Int, DbType::I64),
         n => {
             let f = spread(n).ok_or_else(|| format!("aggregate {n}"))?;
             match arg.ty {
@@ -2608,10 +2791,10 @@ fn agg_spec_in(call: &Expr, env: &mut dyn Env) -> Result<AggSpec, String> {
             }
         }
     };
-    if *distinct && !matches!(f, AggF::Count | AggF::Sum | AggF::Min | AggF::Max) {
+    if *distinct && !matches!(f, AggF::Count | AggF::Sum | AggF::Min | AggF::Max | AggF::Cont(_) | AggF::Disc(_)) {
         return Err("DISTINCT in this aggregate".into());
     }
-    Ok(AggSpec { f, arg: Some(arg), distinct: *distinct, ty, db })
+    Ok(AggSpec { f, arg: Some(arg), by, distinct: *distinct, ty, db })
 }
 
 /// Binds above an aggregation: group keys and aggregate calls are columns of
@@ -2690,14 +2873,14 @@ fn walk_set(s: &SetExpr, f: &mut dyn FnMut(&Expr), star: &mut bool) {
         SetExpr::Select(sel) => {
             for it in &sel.items {
                 match it {
-                    SelectItem::Wildcard(_) => *star = true,
+                    SelectItem::Wildcard { .. } => *star = true,
                     SelectItem::Expr { expr, .. } => walk_expr(expr, f, star),
                 }
             }
             for t in &sel.from {
                 walk_table(t, f, star);
             }
-            for e in sel.selection.iter().chain(sel.group_by.iter()).chain(sel.having.iter()) {
+            for e in sel.clauses() {
                 walk_expr(e, f, star);
             }
         }

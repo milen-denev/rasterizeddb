@@ -3190,6 +3190,14 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         help: "a damaged row the scrub finds is rewritten from a replication peer's copy with the same checksum",
     },
     ConfigKey {
+        section: "analytics",
+        key: "job_secs",
+        hot: true,
+        set_with: "SET CONFIG analytics.job_secs = 60",
+        options: "",
+        help: "seconds between passes over the analytics tables, which drop partitions past their retention and write settled rows into row groups (0 is off)",
+    },
+    ConfigKey {
         section: "scrub",
         key: "interval_hours",
         hot: true,
@@ -3508,6 +3516,7 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
             ("js", "memory_limit_mb") => crate::core::js::memory_limit_mb().to_string(),
             ("js", "timeout_ms") => crate::core::js::timeout_ms().to_string(),
             ("data_checksums", "verify") => if crate::core::row_checksums::verify_on() { "on" } else { "off" }.to_string(),
+            ("analytics", "job_secs") => crate::pgwire::declared_partition_statements::analytics::JOB_SECS.load(Ordering::Relaxed).to_string(),
             ("scrub", "interval_hours") => crate::core::scrub::interval_hours().to_string(),
             ("scrub", "rate_mb") => crate::core::scrub::rate_mb().to_string(),
             ("scrub", "repair_from_peers") => if crate::core::scrub::repair_from_peers() { "on" } else { "off" }.to_string(),
@@ -3860,7 +3869,8 @@ async fn set_config_in(database: Option<&Arc<Database>>, key: &str, value: &str)
 /// `vacuum.enabled` act on an open database and are neither.
 const PROCESS_WIDE_SECTIONS: &[&str] = &[
     "wal", "filter", "query_stats", "auto_compact", "partition", "index_snapshot", "shard", "roles", "foreign_keys", "mssql",
-    "data_checksums", "scrub", "semantic", "js",
+    "data_checksums", "scrub",
+    "analytics", "semantic", "js",
 ];
 
 /// Whether `section.name` is process-wide: its section's, or one key of a
@@ -4070,6 +4080,17 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                     let on = parse_bool(v)?;
                     crate::core::row_checksums::set_verify(on);
                     Ok(format!("checking rows against their checksums on read is now {}", if on { "on" } else { "off" }))
+                }
+                _ => Err(format!("`{}` has no live setter", key)),
+            }
+        }
+        "analytics" => {
+            let v = value.trim().trim_matches('\'');
+            match name {
+                "job_secs" => {
+                    let n: u64 = v.parse().map_err(|_| format!("`{}` is not a whole number for {}", value, key))?;
+                    crate::pgwire::declared_partition_statements::analytics::JOB_SECS.store(n, Ordering::Relaxed);
+                    Ok(format!("{key} is now {n}"))
                 }
                 _ => Err(format!("`{}` has no live setter", key)),
             }

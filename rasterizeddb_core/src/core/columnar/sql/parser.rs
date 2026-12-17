@@ -9,7 +9,7 @@ use super::lexer::{lex, Tok};
 /// Parses one query. A trailing `;` is allowed; anything after it is not.
 pub fn parse_query(sql: &str) -> Result<Query, String> {
     let toks = lex(sql)?;
-    let mut p = Parser { toks, at: 0 };
+    let mut p = Parser { toks, at: 0, windows: Vec::new() };
     let q = p.query()?;
     while p.eat_sym(";") {}
     if p.at != p.toks.len() {
@@ -28,6 +28,9 @@ fn union(a: &[usize], b: &[usize]) -> Vec<usize> {
 struct Parser {
     toks: Vec<Tok>,
     at: usize,
+    /// The query's `WINDOW` clause: each name, with what stands for a call
+    /// of no function over it.
+    windows: Vec<(String, Expr)>,
 }
 
 /// Words that end an expression or a select item where an alias could stand.
@@ -36,7 +39,7 @@ const RESERVED: &[&str] = &[
     "INNER", "LEFT", "RIGHT", "FULL", "CROSS", "ON", "AS", "AND", "OR", "NOT", "IN", "IS", "LIKE", "ILIKE", "BETWEEN",
     "CASE", "WHEN", "THEN", "ELSE", "END", "WITH", "DISTINCT", "ALL", "BY", "ASC", "DESC", "NULLS", "FETCH", "FOR",
     "WINDOW", "OVER", "USING", "NATURAL", "LATERAL", "RETURNING", "INTO", "VALUES", "OUTER", "EXISTS", "NULL", "TRUE",
-    "FALSE",
+    "FALSE", "QUALIFY",
 ];
 
 fn reserved(w: &str) -> bool {
@@ -111,6 +114,13 @@ impl Parser {
     // ------------------------------------------------------------ queries
 
     fn query(&mut self) -> Result<Query, String> {
+        let outer = std::mem::take(&mut self.windows);
+        let q = self.query_body();
+        self.windows = outer;
+        q
+    }
+
+    fn query_body(&mut self) -> Result<Query, String> {
         let mut with = Vec::new();
         if self.eat_kw("WITH") {
             if self.is_kw("RECURSIVE") {
@@ -129,8 +139,11 @@ impl Parser {
                     self.expect_sym(")")?;
                 }
                 self.expect_kw("AS")?;
-                if self.is_kw("MATERIALIZED") || self.is_kw("NOT") {
-                    return Err("MATERIALIZED CTE".into());
+                // (Read in more than one place, it is made once either way.)
+                if self.eat_kw("NOT") {
+                    self.expect_kw("MATERIALIZED")?;
+                } else {
+                    self.eat_kw("MATERIALIZED");
                 }
                 self.expect_sym("(")?;
                 let query = self.query()?;
@@ -176,7 +189,11 @@ impl Parser {
         if self.eat_kw("ORDER") {
             self.expect_kw("BY")?;
             loop {
-                let expr = self.expr()?;
+                let expr = if self.eat_kw("ALL") {
+                    Expr::Column { qualifier: None, name: Ident { text: ALL_COLUMNS.into(), quoted: true } }
+                } else {
+                    self.expr()?
+                };
                 let desc = if self.eat_kw("DESC") {
                     true
                 } else {
@@ -246,11 +263,20 @@ impl Parser {
     }
 
     fn select(&mut self) -> Result<Select, String> {
+        self.windows = self.window_clause()?;
+        let mut distinct_on = Vec::new();
         let distinct = if self.eat_kw("DISTINCT") {
-            if self.is_kw("ON") {
-                return Err("DISTINCT ON".into());
+            if self.eat_kw("ON") {
+                self.expect_sym("(")?;
+                loop {
+                    distinct_on.push(self.expr()?);
+                    if !self.eat_sym(",") {
+                        break;
+                    }
+                }
+                self.expect_sym(")")?;
             }
-            true
+            distinct_on.is_empty()
         } else {
             self.eat_kw("ALL");
             false
@@ -258,14 +284,14 @@ impl Parser {
         let mut items = Vec::new();
         loop {
             if self.eat_sym("*") {
-                items.push(SelectItem::Wildcard(None));
+                items.push(self.wildcard(None)?);
             } else if matches!(self.peek(), Some(Tok::Word(_) | Tok::Quoted(_)))
                 && self.peek_at(1).is_some_and(|t| t.is_sym("."))
                 && self.peek_at(2).is_some_and(|t| t.is_sym("*"))
             {
                 let q = self.ident()?;
                 self.at += 2;
-                items.push(SelectItem::Wildcard(Some(q)));
+                items.push(self.wildcard(Some(q))?);
             } else {
                 let expr = self.expr()?;
                 let alias = self.alias()?;
@@ -287,8 +313,12 @@ impl Parser {
         let selection = if self.eat_kw("WHERE") { Some(self.expr()?) } else { None };
         let mut group_by = Vec::new();
         let (mut sets, mut several) = (None, false);
-        if self.eat_kw("GROUP") {
+        let grouped = self.eat_kw("GROUP");
+        if grouped {
             self.expect_kw("BY")?;
+        }
+        let group_all = grouped && self.eat_kw("ALL");
+        if grouped && !group_all {
             // Each item's alternatives; the sets are one of each, combined.
             let mut all: Vec<Vec<usize>> = vec![Vec::new()];
             loop {
@@ -308,9 +338,87 @@ impl Parser {
         }
         let having = if self.eat_kw("HAVING") { Some(self.expr()?) } else { None };
         if self.is_kw("WINDOW") {
-            return Err("WINDOW clause".into());
+            // Read already, before the calls that name its windows.
+            self.window_defs()?;
         }
-        Ok(Select { distinct, items, from, selection, group_by, sets, having })
+        let qualify = if self.eat_kw("QUALIFY") { Some(self.expr()?) } else { None };
+        Ok(Select { distinct, distinct_on, items, from, selection, group_by, sets, group_all, having, qualify })
+    }
+
+    /// The rest of a `*`: `EXCLUDE (a, b)`, `REPLACE (x + 1 AS x)`.
+    fn wildcard(&mut self, of: Option<Ident>) -> Result<SelectItem, String> {
+        let (mut exclude, mut replace) = (Vec::new(), Vec::new());
+        if self.eat_kw("EXCLUDE") {
+            let many = self.eat_sym("(");
+            loop {
+                exclude.push(self.ident()?);
+                if !many || !self.eat_sym(",") {
+                    break;
+                }
+            }
+            if many {
+                self.expect_sym(")")?;
+            }
+        }
+        if self.eat_kw("REPLACE") {
+            self.expect_sym("(")?;
+            loop {
+                let e = self.expr()?;
+                self.expect_kw("AS")?;
+                if e.has_subquery() {
+                    return Err("a subquery in REPLACE".into());
+                }
+                replace.push((e, self.ident()?));
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            self.expect_sym(")")?;
+        }
+        Ok(SelectItem::Wildcard { of, exclude, replace })
+    }
+
+    /// The `WINDOW` clause of the SELECT whose items start here, read ahead.
+    fn window_clause(&mut self) -> Result<Vec<(String, Expr)>, String> {
+        let start = self.at;
+        let mut depth = 0usize;
+        let at = (start..self.toks.len()).find(|i| {
+            let t = &self.toks[*i];
+            if t.is_sym("(") {
+                depth += 1;
+            } else if t.is_sym(")") {
+                if depth == 0 {
+                    return true;
+                }
+                depth -= 1;
+            }
+            depth == 0 && ["WINDOW", "UNION", "INTERSECT", "EXCEPT", "SELECT"].iter().any(|k| t.is_kw(k))
+        });
+        let Some(at) = at.filter(|i| self.toks[*i].is_kw("WINDOW")) else { return Ok(Vec::new()) };
+        self.at = at;
+        self.windows.clear();
+        let defs = self.window_defs();
+        self.at = start;
+        defs
+    }
+
+    fn window_defs(&mut self) -> Result<Vec<(String, Expr)>, String> {
+        self.expect_kw("WINDOW")?;
+        let kept = std::mem::take(&mut self.windows);
+        loop {
+            let name = self.ident()?.folded();
+            self.expect_kw("AS")?;
+            let none = Expr::Function { name: String::new(), args: Vec::new(), distinct: false, star: false };
+            if !self.peek().is_some_and(|t| t.is_sym("(")) {
+                return Err("a window without its definition".into());
+            }
+            let def = self.window(none)?;
+            self.windows.push((name, def));
+            if !self.eat_sym(",") {
+                break;
+            }
+        }
+        Ok(std::mem::replace(&mut self.windows, kept))
     }
 
     /// One GROUP BY item as the sets it stands for, its expressions added to
@@ -516,8 +624,31 @@ impl Parser {
             if self.eat_kw("NULL") {
                 return Ok(Expr::IsNull { expr: l.boxed(), negated });
             }
-            if self.is_kw("TRUE") || self.is_kw("FALSE") || self.is_kw("DISTINCT") || self.is_kw("UNKNOWN") {
-                return Err("IS TRUE/FALSE/DISTINCT".into());
+            if self.eat_kw("UNKNOWN") {
+                return Ok(Expr::IsNull { expr: l.boxed(), negated });
+            }
+            // Never NULL: what is not so is the other.
+            let says = |whens: Vec<Expr>, yes: bool| {
+                let is = |b: bool| Expr::Literal(Literal::Bool(b));
+                let whens = whens.into_iter().map(|w| (w, is(yes))).collect();
+                Expr::Case { operand: None, whens, otherwise: Some(is(!yes).boxed()) }
+            };
+            if self.eat_kw("TRUE") {
+                return Ok(says(vec![l], !negated));
+            }
+            if self.eat_kw("FALSE") {
+                return Ok(says(vec![Expr::Unary { op: UnOp::Not, expr: l.boxed() }], !negated));
+            }
+            if self.eat_kw("DISTINCT") {
+                self.expect_kw("FROM")?;
+                let r = self.concat()?;
+                if l.has_subquery() || r.has_subquery() {
+                    return Err("IS DISTINCT FROM a subquery".into());
+                }
+                let none = |e: &Expr| Expr::IsNull { expr: e.clone().boxed(), negated: false };
+                let both = Expr::Binary { op: BinOp::And, left: none(&l).boxed(), right: none(&r).boxed() };
+                let same = Expr::Binary { op: BinOp::Eq, left: l.boxed(), right: r.boxed() };
+                return Ok(says(vec![same, both], negated));
             }
             return Err(format!("IS {:?}", self.peek()));
         }
@@ -678,8 +809,20 @@ impl Parser {
             }
             self.expect_sym(")")?;
         }
-        if self.is_kw("WITH") || self.is_kw("WITHOUT") || self.peek().is_some_and(|t| t.is_sym("(")) {
-            return Err("type with time zone".into());
+        let of_time = self.peek_at(1).is_some_and(|t| t.is_kw("TIME"));
+        if of_time && (self.is_kw("WITH") || self.is_kw("WITHOUT")) {
+            let with = self.next()?.is_kw("WITH");
+            self.expect_kw("TIME")?;
+            self.expect_kw("ZONE")?;
+            if name != "TIMESTAMP" || !modifiers.is_empty() {
+                return Err(format!("{name} with or without time zone"));
+            }
+            if with {
+                name = "TIMESTAMPTZ".into();
+            }
+        }
+        if self.peek().is_some_and(|t| t.is_sym("(")) {
+            return Err("a type of this form".into());
         }
         Ok(TypeName { name, modifiers })
     }
@@ -804,6 +947,7 @@ impl Parser {
         let mut args = Vec::new();
         let mut distinct = false;
         let mut star = false;
+        let mut inner = false;
         if self.eat_sym("*") {
             star = true;
         } else if !self.peek().is_some_and(|t| t.is_sym(")")) {
@@ -818,12 +962,32 @@ impl Parser {
                 }
             }
             if self.is_kw("ORDER") {
-                return Err("ordered aggregate".into());
+                // As the statement path writes WITHIN GROUP:
+                // `percentile_cont(x, 0.5 ORDER BY x)`.
+                let order = self.order_by()?;
+                inner = matches!(name.as_str(), "PERCENTILE_CONT" | "PERCENTILE_DISC" | "MODE")
+                    && matches!(&order[..], [OrderItem { expr, desc: false, .. }] if args.first() == Some(expr));
+                if !inner {
+                    return Err("ordered aggregate".into());
+                }
             }
         }
         self.expect_sym(")")?;
-        if self.is_kw("WITHIN") {
-            return Err("ordered-set aggregate".into());
+        let of_sets = !inner
+            && (matches!(name.as_str(), "PERCENTILE_CONT" | "PERCENTILE_DISC") || (name == "MODE" && args.is_empty()));
+        if of_sets != self.eat_kw("WITHIN") {
+            return Err(format!("{name} with or without WITHIN GROUP"));
+        }
+        if of_sets {
+            // What is ordered, then the fraction.
+            self.expect_kw("GROUP")?;
+            self.expect_sym("(")?;
+            let order = self.order_by()?;
+            self.expect_sym(")")?;
+            let [OrderItem { expr, desc: false, .. }] = &order[..] else {
+                return Err(format!("{name} in another order"));
+            };
+            args.insert(0, expr.clone());
         }
         if self.is_kw("FILTER") && self.peek_at(1).is_some_and(|t| t.is_sym("(")) {
             // The rows it leaves out are NULLs, which no aggregate counts.
@@ -831,11 +995,11 @@ impl Parser {
             self.expect_kw("WHERE")?;
             let cond = self.expr()?;
             self.expect_sym(")")?;
-            if !matches!(name.as_str(), "SUM" | "AVG" | "COUNT" | "MIN" | "MAX") || args.len() + star as usize != 1 {
+            if !crate::core::columnar::exec::plan::is_aggregate(&name) || (args.is_empty() && !star) {
                 return Err(format!("FILTER of {name}"));
             }
             let value = if star { Expr::Literal(Literal::Int(1)) } else { args.remove(0) };
-            args = vec![Expr::Case { operand: None, whens: vec![(cond, value)], otherwise: None }];
+            args.insert(0, Expr::Case { operand: None, whens: vec![(cond, value)], otherwise: None });
             star = false;
         }
         let func = Expr::Function { name, args, distinct, star };
@@ -847,10 +1011,24 @@ impl Parser {
 
     /// The rest of `f(…) OVER`.
     fn window(&mut self, func: Expr) -> Result<Expr, String> {
-        if !self.eat_sym("(") {
-            return Err("a named window".into());
+        // `OVER w`, and `OVER (w ORDER BY …)`.
+        let open = self.eat_sym("(");
+        let named = match self.peek() {
+            Some(Tok::Word(w)) if !open || !["PARTITION", "ORDER", "ROWS", "RANGE", "GROUPS"].iter().any(|k| w.eq_ignore_ascii_case(k)) => {
+                let name = self.ident()?.folded();
+                let of = self.windows.iter().find(|(n, _)| *n == name);
+                Some(of.ok_or_else(|| format!("window {name}"))?.1.clone())
+            }
+            _ => None,
+        };
+        if !open {
+            let Some(Expr::Window { partition, order, frame, .. }) = named else { return Err("OVER nothing".into()) };
+            return Ok(Expr::Window { func: func.boxed(), partition, order, frame });
         }
-        let mut partition = Vec::new();
+        let (mut partition, before) = match named {
+            Some(Expr::Window { partition, order, .. }) => (partition, order),
+            _ => (Vec::new(), Vec::new()),
+        };
         if self.eat_kw("PARTITION") {
             self.expect_kw("BY")?;
             loop {
@@ -860,7 +1038,13 @@ impl Parser {
                 }
             }
         }
-        let order = self.order_by()?;
+        let mut order = self.order_by()?;
+        if !before.is_empty() {
+            if !order.is_empty() {
+                return Err("42P20: cannot override ORDER BY clause of a window".into());
+            }
+            order = before;
+        }
         let mut frame = Frame { rows: false, start: Bound::All, end: Bound::Rows(0) };
         if self.is_kw("ROWS") || self.is_kw("RANGE") {
             frame.rows = self.next()?.is_kw("ROWS");
@@ -947,7 +1131,7 @@ impl Parser {
 }
 
 /// `'1 year 2 mons'`: quantity and unit pairs.
-fn interval_text(text: &str) -> Result<(i64, i64, i64), String> {
+pub(crate) fn interval_text(text: &str) -> Result<(i64, i64, i64), String> {
     let mut acc = (0i64, 0i64, 0i64);
     let parts: Vec<&str> = text.split_whitespace().collect();
     if parts.len() % 2 != 0 || parts.is_empty() {
@@ -1035,10 +1219,30 @@ mod tests {
     }
 
     #[test]
+    fn named_windows_and_shorthands() {
+        let items = |sql: &str| match parse_query(sql).unwrap().body {
+            SetExpr::Select(s) => s,
+            _ => panic!("{sql}"),
+        };
+        let a = items("select sum(x) over w, rank() over (w order by b) from t window w as (partition by a), v as (order by a) order by 1");
+        let b = items("select sum(x) over (partition by a), rank() over (partition by a order by b) from t");
+        assert_eq!(a.items, b.items);
+        // An inner query's windows are not the outer one's.
+        assert!(parse_query("select (select max(x) from t window w as (order by a)), sum(x) over w from t").is_err());
+        let s = items("select distinct on (a, b) * exclude (c) replace (d + 1 as d) from t group by all qualify rank() over (order by a) = 1");
+        assert_eq!((s.distinct, s.distinct_on.len(), s.group_all, s.qualify.is_some()), (false, 2, true, true));
+        let f = items("select percentile_cont(0.9) within group (order by x) filter (where y > 0), median(x) from t");
+        let SelectItem::Expr { expr: Expr::Function { args, .. }, .. } = &f.items[0] else { panic!() };
+        assert!(matches!(args[0], Expr::Case { .. }) && matches!(args[1], Expr::Literal(_)));
+        parse_query("with a as not materialized (select 1), b as materialized (select a is distinct from 1 from t) select x is not true from b order by all desc").unwrap();
+    }
+
+    #[test]
     fn refuses_what_it_does_not_know() {
         for sql in [
             "select * from t where a = $1",
-            "select row_number() over w from t window w as (order by a)",
+            "select row_number() over w from t",
+            "select percentile_cont(0.5) from t",
             "select * from t for update",
             "select a from t natural join u",
             "insert into t values (1)",

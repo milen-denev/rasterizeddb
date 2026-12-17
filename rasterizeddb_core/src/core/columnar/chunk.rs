@@ -9,6 +9,7 @@
 //! | `FOR` | Int | base, width, values − base bit-packed |
 //! | `DELTA` | Int | first, minimum step, width, steps − minimum bit-packed |
 //! | `RLE` | Int | run count, run values (FOR), run lengths (bit-packed) |
+//! | `DECIMAL` | Fixed(8), Fixed(4) | places, rows that are no such number and their cells, the numbers times 10^places as a nested Int chunk |
 //! | `DICT` | all | distinct values (as a nested chunk), codes bit-packed |
 //!
 //! A NULL row's slot holds a filler (the previous value, or the first
@@ -24,7 +25,7 @@ use super::bits::{self, Validity};
 use super::types::{self, Class};
 use crate::simds::cpu::kernels;
 use rasterizeddb_asm::select::Cmp;
-use rasterizeddb_asm::{pack, runs, vec64};
+use rasterizeddb_asm::{floats, pack, runs, vec64};
 use std::collections::HashMap;
 
 pub const MAGIC: u8 = b'C';
@@ -43,6 +44,8 @@ pub enum Encoding {
     Delta = 4,
     Rle = 5,
     Dict = 6,
+    /// Doubles with few digits, as integers.
+    Decimal = 7,
 }
 
 impl Encoding {
@@ -54,6 +57,7 @@ impl Encoding {
             4 => Encoding::Delta,
             5 => Encoding::Rle,
             6 => Encoding::Dict,
+            7 => Encoding::Decimal,
             _ => return Err(format!("unknown chunk encoding {b}")),
         })
     }
@@ -65,6 +69,7 @@ impl Encoding {
             Encoding::Delta => "delta",
             Encoding::Rle => "run-length",
             Encoding::Dict => "dictionary",
+            Encoding::Decimal => "decimal",
         }
     }
 }
@@ -285,6 +290,57 @@ fn plain_var_payload(offsets: &[u32], bytes: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(bytes);
 }
 
+/// Cells of doubles (`width` 8) or floats (4) as integers of so many decimal
+/// places: what a measurement written `21.35` is. Those that are not such a
+/// number, to the bit, are kept beside; `None` when they are many. (Any cell
+/// of the width may be given: what it is of does not matter, the bits come
+/// back.)
+fn decimal_payload(width: usize, cells: &[u8]) -> Option<Vec<u8>> {
+    let rows = cells.len() / width;
+    let cell = |i: usize| match width {
+        8 => f64::from_le_bytes(cells[i * 8..i * 8 + 8].try_into().unwrap()),
+        _ => f32::from_le_bytes(cells[i * 4..i * 4 + 4].try_into().unwrap()) as f64,
+    };
+    let of = |x: f64, by: f64| -> Option<i64> {
+        let n = (x * by).round_ties_even();
+        if !(n.abs() <= floats::SCALED_MOST as f64) {
+            return None;
+        }
+        let back = n / by;
+        let same = if width == 8 { back.to_bits() == x.to_bits() } else { (back as f32).to_bits() == (x as f32).to_bits() };
+        same.then_some(n as i64)
+    };
+    let step = rows.div_ceil(512).max(1);
+    let hits = |places: i32| (0..rows).step_by(step).filter(|i| of(cell(*i), 10f64.powi(places)).is_some()).count();
+    let most = if width == 8 { 16 } else { 9 };
+    let (places, held) = (0..most).map(|p| (p, hits(p))).max_by_key(|(p, h)| (*h, -p))?;
+    if held * 8 < rows.div_ceil(step) * 7 {
+        return None;
+    }
+    let by = 10f64.powi(places);
+    let mut whole = Vec::with_capacity(rows);
+    let mut odd: Vec<u32> = Vec::new();
+    for i in 0..rows {
+        whole.push(of(cell(i), by).unwrap_or_else(|| {
+            odd.push(i as u32);
+            whole.last().copied().unwrap_or(0) as i64
+        }) as i128);
+    }
+    if odd.len() * 4 > rows {
+        return None;
+    }
+    let class = Class::Int { width: 8, signed: true, big_endian: false };
+    let nested = encode(class, &Column { rows, validity: None, data: Data::Int(whole) }).ok()?.bytes;
+    let mut out = Vec::with_capacity(nested.len() + odd.len() * (4 + width) + 9);
+    out.push(places as u8);
+    put_u32(&mut out, odd.len() as u32);
+    odd.iter().for_each(|i| put_u32(&mut out, *i));
+    odd.iter().for_each(|i| out.extend_from_slice(&cells[*i as usize * width..][..width]));
+    put_u32(&mut out, nested.len() as u32);
+    out.extend_from_slice(&nested);
+    Some(out)
+}
+
 /// Distinct values (in first-seen order) and each row's code, or `None` past [`DICT_MAX`].
 fn dictionary<K: std::hash::Hash + Eq + Clone>(keys: impl Iterator<Item = K>) -> Option<(Vec<K>, Vec<u64>)> {
     let mut map: HashMap<K, u64> = HashMap::new();
@@ -393,6 +449,11 @@ pub fn encode(class: Class, column: &Column) -> Result<Encoded, String> {
             let mut p = Vec::new();
             p.extend_from_slice(bytes);
             candidates.push((Encoding::Plain, p));
+            if matches!(*width, 4 | 8)
+                && let Some(p) = decimal_payload(*width as usize, bytes)
+            {
+                candidates.push((Encoding::Decimal, p));
+            }
             if let Some((dict, codes)) = dictionary((0..rows).map(cell)) {
                 stats.distinct = dictionary(valid_rows().map(cell)).map(|(d, _)| d.len() as u32);
                 if dict.len() == 1 {
@@ -588,6 +649,189 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// A `DECIMAL` payload taken apart.
+struct Scaled<'a> {
+    by: f64,
+    /// The rows that are none of `ints`, in order, and their cells.
+    odd: Vec<u32>,
+    cells: &'a [u8],
+    ints: IntReader<'a>,
+}
+
+impl<'a> Reader<'a> {
+    fn decimal(&mut self, width: usize, rows: usize) -> Result<Scaled<'a>, String> {
+        let places = self.u8()?;
+        if places > 22 || !matches!(width, 4 | 8) {
+            return Err("a decimal chunk of no such places or cells".into());
+        }
+        let n = self.u32()? as usize;
+        let odd: Vec<u32> = self.take(n.checked_mul(4).ok_or("odd rows")?)?.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).collect();
+        if odd.last().is_some_and(|i| *i as usize >= rows) || odd.windows(2).any(|w| w[0] >= w[1]) {
+            return Err("odd rows out of order".into());
+        }
+        let cells = self.take(n * width)?;
+        let len = self.u32()? as usize;
+        let ints = IntReader::open(self.take(len)?)?.filter(|i| i.rows() == rows).ok_or("a decimal chunk's numbers")?;
+        Ok(Scaled { by: 10f64.powi(places as i32), odd, cells, ints })
+    }
+}
+
+/// A column of doubles or floats read a range or some rows at a time.
+pub struct FloatReader<'a> {
+    rows: usize,
+    validity: Option<Validity>,
+    narrow: bool,
+    kind: FloatKind<'a>,
+}
+
+enum FloatKind<'a> {
+    Plain(&'a [u8]),
+    Dict { dict: Vec<f64>, packed: &'a [u8], w: u8 },
+    /// `odd`: the rows (of the chunk, whose row `from` is this reader's
+    /// first) that are another value.
+    Scaled { ints: IntReader<'a>, by: f64, odd: Vec<(u32, f64)>, from: u32 },
+}
+
+impl<'a> FloatReader<'a> {
+    /// `None` for a chunk of something else, or encoded otherwise.
+    pub fn open(chunk: &'a [u8]) -> Result<Option<FloatReader<'a>>, String> {
+        let h = header(chunk)?;
+        let Class::Fixed(width @ (4 | 8)) = h.class else { return Ok(None) };
+        let w = width as usize;
+        let rows = h.rows;
+        let vlen = if chunk[6] == 1 { rows.div_ceil(64) * 8 } else { 0 };
+        let body = &chunk[HEADER_LEN..];
+        if body.len() != vlen + u32::from_le_bytes(chunk[16..20].try_into().unwrap()) as usize {
+            return Err(format!("column chunk is {} bytes, not what its header says", body.len()));
+        }
+        let validity = if vlen > 0 { Some(Validity::from_bytes(&body[..vlen], rows)?) } else { None };
+        let mut r = Reader { buf: &body[vlen..], at: 0 };
+        let kind = match h.encoding {
+            Encoding::Plain => FloatKind::Plain(r.take(rows * w)?),
+            Encoding::Dict => {
+                let n = r.u32()? as usize;
+                let dict = r.take(n.checked_mul(w).ok_or("dictionary size")?)?.chunks_exact(w).map(float).collect();
+                let cw = r.u8()?;
+                if cw > 32 {
+                    return Err("dictionary code width".into());
+                }
+                FloatKind::Dict { dict, packed: r.take(bits::packed_len(rows, cw))?, w: cw }
+            }
+            Encoding::Decimal => {
+                let d = r.decimal(w, rows)?;
+                let odd = d.odd.into_iter().zip(d.cells.chunks_exact(w).map(float)).collect();
+                FloatKind::Scaled { ints: d.ints, by: d.by, odd, from: 0 }
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(FloatReader { rows, validity, narrow: w == 4, kind }))
+    }
+
+    /// The rows `from..from + rows` of these, `from` a multiple of 64.
+    pub fn window(self, from: usize, rows: usize) -> FloatReader<'a> {
+        if from == 0 && rows == self.rows {
+            return self;
+        }
+        assert!(from % 64 == 0 && from + rows <= self.rows);
+        let kind = match self.kind {
+            FloatKind::Plain(src) => FloatKind::Plain(&src[from * if self.narrow { 4 } else { 8 }..]),
+            FloatKind::Dict { dict, packed, w } => FloatKind::Dict { dict, packed: &packed[from / 8 * w as usize..], w },
+            FloatKind::Scaled { ints, by, odd, from: at } => {
+                FloatKind::Scaled { ints: ints.window(from, rows), by, odd, from: at + from as u32 }
+            }
+        };
+        FloatReader { rows, validity: self.validity.map(|v| v.window(from, rows)), narrow: self.narrow, kind }
+    }
+
+    pub fn validity(&self) -> Option<&Validity> {
+        self.validity.as_ref()
+    }
+
+    /// Rows `start..start + len` into `out` (cleared first).
+    pub fn range(&self, start: usize, len: usize, out: &mut Vec<f64>) -> Result<(), String> {
+        if start + len > self.rows {
+            return Err("rows past the chunk's".into());
+        }
+        match &self.kind {
+            FloatKind::Plain(src) => {
+                let w = if self.narrow { 4 } else { 8 };
+                out.clear();
+                let src = &src[start * w..(start + len) * w];
+                if self.narrow {
+                    out.extend(src.chunks_exact(4).map(|b| f32::from_le_bytes(b.try_into().unwrap()) as f64));
+                } else {
+                    out.extend(src.chunks_exact(8).map(|b| f64::from_le_bytes(b.try_into().unwrap())));
+                }
+            }
+            FloatKind::Dict { dict, packed, w } => {
+                // SAFETY: the kernel writes every value.
+                let codes = unsafe { vec64::written(len, |out| pack::unpack_u32(kernels(), packed, *w as u32, start, out)) };
+                check_codes(&codes, dict.len())?;
+                out.clear();
+                out.extend(codes.iter().map(|c| dict[*c as usize]));
+            }
+            FloatKind::Scaled { ints, by, odd, from } => {
+                let mut whole = Vec::new();
+                ints.range(start, len, &mut whole)?;
+                self.scaled(&whole, *by, out);
+                let first = from + start as u32;
+                let at = odd.partition_point(|(i, _)| *i < first);
+                for (i, x) in odd[at..].iter().take_while(|(i, _)| *i < first + len as u32) {
+                    out[(*i - first) as usize] = *x;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn scaled(&self, whole: &[i64], by: f64, out: &mut Vec<f64>) {
+        // SAFETY: the kernel writes every value.
+        unsafe { vec64::write_over(out, whole.len(), |out| floats::from_scaled(kernels(), whole, by, out)) };
+        if self.narrow {
+            floats::narrowed(kernels(), out);
+        }
+    }
+
+    /// The values of `rows` (in order) into `out` (cleared first).
+    pub fn gather(&self, rows: &[u32], out: &mut Vec<f64>) -> Result<(), String> {
+        if vec64::largest(kernels(), rows).is_some_and(|r| r as usize >= self.rows) {
+            return Err("row past the chunk's".into());
+        }
+        out.clear();
+        match &self.kind {
+            FloatKind::Plain(src) if self.narrow => out.extend(rows.iter().map(|i| float(&src[*i as usize * 4..][..4]))),
+            FloatKind::Plain(src) => out.extend(rows.iter().map(|i| float(&src[*i as usize * 8..][..8]))),
+            FloatKind::Dict { dict, packed, w } => {
+                for i in rows {
+                    let c = bits::unpack_one(packed, *w, *i as usize) as usize;
+                    out.push(*dict.get(c).ok_or("dictionary code out of range")?);
+                }
+            }
+            FloatKind::Scaled { ints, by, odd, from } => {
+                let mut whole = Vec::new();
+                ints.gather(rows, &mut whole)?;
+                self.scaled(&whole, *by, out);
+                if !odd.is_empty() {
+                    for (o, i) in out.iter_mut().zip(rows) {
+                        if let Ok(at) = odd.binary_search_by_key(&(i + from), |(i, _)| *i) {
+                            *o = odd[at].1;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// A cell of a double, or of a float.
+fn float(b: &[u8]) -> f64 {
+    match b.try_into() {
+        Ok(b) => f64::from_le_bytes(b),
+        Err(_) => f32::from_le_bytes(b.try_into().unwrap()) as f64,
+    }
+}
+
 fn check_codes(codes: &[u32], size: usize) -> Result<(), String> {
     match vec64::largest(kernels(), codes) {
         Some(c) if c as usize >= size => Err("dictionary code out of range".into()),
@@ -704,6 +948,7 @@ pub fn decode_checked(chunk: &[u8]) -> Result<Column, String> {
                     let codes = r.packed(rows, w)?;
                     codes.into_iter().map(|c| dict.get(c as usize).copied().ok_or("dictionary code out of range")).collect::<Result<_, _>>()?
                 }
+                Encoding::Decimal => return Err("an integer column as decimals".into()),
             };
             if vals.len() != rows {
                 return Err("column chunk decoded to the wrong row count".into());
@@ -728,6 +973,20 @@ pub fn decode_checked(chunk: &[u8]) -> Result<Column, String> {
                             return Err("dictionary code out of range".into());
                         }
                         out.extend_from_slice(&dict[c * w..(c + 1) * w]);
+                    }
+                    out
+                }
+                Encoding::Decimal => {
+                    let d = r.decimal(w, rows)?;
+                    let mut whole = Vec::new();
+                    d.ints.range(0, rows, &mut whole)?;
+                    let mut out = Vec::with_capacity(rows * w);
+                    for x in whole {
+                        let x = x as f64 / d.by;
+                        if w == 8 { out.extend(x.to_le_bytes()) } else { out.extend((x as f32).to_le_bytes()) }
+                    }
+                    for (k, i) in d.odd.iter().enumerate() {
+                        out[*i as usize * w..][..w].copy_from_slice(&d.cells[k * w..][..w]);
                     }
                     out
                 }
@@ -853,6 +1112,56 @@ mod tests {
     }
 
     #[test]
+    fn doubles_read_as_they_were_written() {
+        let mut seed = 99;
+        for width in [8usize, 4] {
+            for (kind, want) in [(0, Encoding::Decimal), (1, Encoding::Decimal), (2, Encoding::Plain), (3, Encoding::Dict)] {
+                let n = 5000usize;
+                let cells: Vec<Option<Vec<u8>>> = (0..n)
+                    .map(|i| {
+                        let r = rng(&mut seed);
+                        let x = match kind {
+                            0 => (r % 400_000) as f64 / 100.0 - 1000.0,
+                            // Some that are no short decimal among them.
+                            1 if r % 50 == 0 => [f64::NAN, f64::INFINITY, -0.0, 0.1 + 0.2, 1e300][r as usize / 50 % 5],
+                            1 => (r % 90_000) as f64 / 1000.0,
+                            2 => f64::from_bits(r >> 2 | 1 << 60).sqrt(),
+                            _ => [1.0f64, 2.5, f64::MAX].map(f64::sqrt)[r as usize % 3],
+                        };
+                        (kind == 2 || i % 11 != 0).then(|| if width == 8 { x.to_le_bytes().to_vec() } else { (x as f32).to_le_bytes().to_vec() })
+                    })
+                    .collect();
+                let class = Class::Fixed(width as u16);
+                assert_eq!(round_trip(class, &cells), want, "kind {kind} of {width} bytes");
+                let mut b = ColumnBuilder::new(class, n);
+                cells.iter().for_each(|c| b.push(c.as_deref()).unwrap());
+                let chunk = encode(class, &b.finish()).unwrap().bytes;
+                let value = |i: usize| cells[i].as_deref().map(|c| float(c).to_bits());
+                let check = |r: &FloatReader<'_>, from: usize, rows: &[u32], got: &[f64]| {
+                    for (i, x) in rows.iter().zip(got) {
+                        if r.validity().is_none_or(|v| v.is_valid(*i as usize)) {
+                            assert_eq!(Some(x.to_bits()), value(from + *i as usize), "kind {kind} row {i} after {from}");
+                        }
+                    }
+                };
+                for (from, rows) in [(0, n), (64, n - 64), (2048, 700)] {
+                    let r = FloatReader::open(&chunk).unwrap().unwrap().window(from, rows);
+                    let mut out = Vec::new();
+                    for (start, len) in [(0, rows), (3, 100), (rows - 1, 1), (rows, 0)] {
+                        r.range(start, len, &mut out).unwrap();
+                        check(&r, from, &(start as u32..(start + len) as u32).collect::<Vec<_>>(), &out);
+                        assert_eq!(out.len(), len);
+                    }
+                    let some: Vec<u32> = (0..rows as u32).filter(|i| i % 7 == 2).collect();
+                    r.gather(&some, &mut out).unwrap();
+                    check(&r, from, &some, &out);
+                    assert!(r.range(rows, 1, &mut out).is_err() && r.gather(&[rows as u32], &mut out).is_err());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn byte_encodings_round_trip() {
         let v = Class::Var;
         let words = ["AIR", "MAIL", "SHIP", "TRUCK", "", "RAIL"];
@@ -895,6 +1204,8 @@ pub fn decode_ints(chunk: &[u8]) -> Result<Option<(Vec<i64>, Option<Validity>)>,
         Ok(Some(r.packed_i64(n, w, b)?))
     };
     let vals: Vec<i64> = match h.encoding {
+        // Doubles, read by [`FloatReader`].
+        Encoding::Decimal => return Ok(None),
         Encoding::Const => match fits(r.i128()?) {
             Some(v) => vec![v; rows],
             None => return Ok(None),
@@ -1300,6 +1611,7 @@ impl<'a> IntReader<'a> {
                 let packed = r.take(bits::packed_len(rows - 1, w))?;
                 IntKind::Delta(Steps { packed, w, min, first, rows, from: 0, noted: Default::default() })
             }
+            Encoding::Decimal => return Ok(None),
         };
         Ok(Some(IntReader { rows, validity, kind }))
     }
