@@ -63,31 +63,50 @@ fn word_at(src: &[u8], i: usize) -> u64 {
 /// Reads `n` values of `width` bits from `src` into `out` (appended).
 /// Errs when `src` is shorter than `n` values need.
 pub fn unpack(src: &[u8], width: u8, n: usize, out: &mut Vec<u64>) -> Result<(), String> {
+    unpack_map(src, width, n, out, |v| v)
+}
+
+/// [`unpack`], each value passed through `f` as it is read (a base added,
+/// a dictionary looked up) into `out`.
+pub fn unpack_map<T>(src: &[u8], width: u8, n: usize, out: &mut Vec<T>, f: impl Fn(u64) -> T) -> Result<(), String> {
     if width > 64 {
         return Err(format!("bit width {width} over 64"));
-    }
-    if width == 0 {
-        out.resize(out.len() + n, 0);
-        return Ok(());
     }
     if src.len() < packed_len(n, width) {
         return Err(format!("{} packed bytes, {n} values of {width} bits need {}", src.len(), packed_len(n, width)));
     }
     out.reserve(n);
+    if width == 0 {
+        out.extend((0..n).map(|_| f(0)));
+        return Ok(());
+    }
     if width == 64 {
-        out.extend((0..n).map(|i| word_at(src, i)));
+        out.extend((0..n).map(|i| f(word_at(src, i))));
         return Ok(());
     }
     let w = width as usize;
     let mask = (1u64 << w) - 1;
-    for i in 0..n {
+    let mut i = 0;
+    // Up to 56 bits: one unaligned eight-byte load at the value's first
+    // byte holds all of it, while eight bytes remain.
+    if w <= 56 {
+        while i < n {
+            let bit = i * w;
+            let at = bit / 8;
+            let Some(b) = src.get(at..at + 8) else { break };
+            let v = u64::from_le_bytes(b.try_into().unwrap()) >> (bit % 8);
+            out.push(f(v & mask));
+            i += 1;
+        }
+    }
+    for i in i..n {
         let bit = i * w;
         let (word, off) = (bit / 64, bit % 64);
         let mut v = word_at(src, word) >> off;
         if off + w > 64 {
             v |= word_at(src, word + 1) << (64 - off);
         }
-        out.push(v & mask);
+        out.push(f(v & mask));
     }
     Ok(())
 }

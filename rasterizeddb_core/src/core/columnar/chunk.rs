@@ -481,7 +481,16 @@ impl<'a> Reader<'a> {
     fn for_values(&mut self, n: usize) -> Result<Vec<i128>, String> {
         let base = self.i128()?;
         let w = self.u8()?;
-        Ok(self.packed(n, w)?.into_iter().map(|d| base.wrapping_add(d as i128)).collect())
+        self.packed_map(n, w, |d| base.wrapping_add(d as i128))
+    }
+    fn packed_map<T>(&mut self, n: usize, width: u8, f: impl Fn(u64) -> T) -> Result<Vec<T>, String> {
+        if width > 64 {
+            return Err(format!("bit width {width}"));
+        }
+        let src = self.take(bits::packed_len(n, width))?;
+        let mut out = Vec::new();
+        bits::unpack_map(src, width, n, &mut out, f)?;
+        Ok(out)
     }
     fn var_values(&mut self, n: usize) -> Result<(Vec<u32>, Vec<u8>), String> {
         let w = self.u8()?;
@@ -794,8 +803,7 @@ pub fn decode_ints(chunk: &[u8]) -> Result<Option<(Vec<i64>, Option<Validity>)>,
         if w >= 64 || fits(base + ((1i128 << w) - 1)).is_none() {
             return Ok(None);
         }
-        let deltas = r.packed(n, w)?;
-        Ok(Some(deltas.into_iter().map(|d| b.wrapping_add(d as i64)).collect()))
+        Ok(Some(r.packed_map(n, w, |d| b.wrapping_add(d as i64))?))
     };
     let vals: Vec<i64> = match h.encoding {
         Encoding::Const => match fits(r.i128()?) {
@@ -859,12 +867,95 @@ pub fn decode_ints(chunk: &[u8]) -> Result<Option<(Vec<i64>, Option<Validity>)>,
             }
             let Some(dict) = offsets(&mut r, n)? else { return Ok(None) };
             let w = r.u8()?;
-            let codes = r.packed(rows, w)?;
-            codes.into_iter().map(|c| dict.get(c as usize).copied().ok_or("dictionary code out of range")).collect::<Result<_, _>>()?
+            let bad = std::cell::Cell::new(false);
+            let v = r.packed_map(rows, w, |c| match dict.get(c as usize) {
+                Some(x) => *x,
+                None => {
+                    bad.set(true);
+                    0
+                }
+            })?;
+            if bad.get() {
+                return Err("dictionary code out of range".into());
+            }
+            v
         }
     };
     if vals.len() != rows {
         return Err("column chunk decoded to the wrong row count".into());
     }
     Ok(Some((vals, validity)))
+}
+
+/// A byte column's dictionary chunk as its distinct values and each row's
+/// code into them; `None` for any other chunk. A constant chunk is a
+/// dictionary of one.
+pub struct DictChunk {
+    /// The distinct values, as a column of `values_rows` rows.
+    pub values: Column,
+    pub codes: Vec<u32>,
+    pub validity: Option<Validity>,
+}
+
+pub fn decode_dict(chunk: &[u8]) -> Result<Option<DictChunk>, String> {
+    let h = header(chunk)?;
+    if !matches!(h.encoding, Encoding::Dict | Encoding::Const) || matches!(h.class, Class::Int { .. }) {
+        return Ok(None);
+    }
+    let has_nulls = chunk[6] == 1;
+    let payload_len = u32::from_le_bytes(chunk[16..20].try_into().unwrap()) as usize;
+    let crc = u32::from_le_bytes(chunk[20..24].try_into().unwrap());
+    let body = &chunk[HEADER_LEN..];
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&chunk[..20]);
+    hasher.update(body);
+    if hasher.finalize() != crc {
+        return Err("column chunk checksum mismatch".into());
+    }
+    let rows = h.rows;
+    let vlen = if has_nulls { rows.div_ceil(64) * 8 } else { 0 };
+    if body.len() != vlen + payload_len {
+        return Err(format!("column chunk is {} bytes, header says {}", body.len(), vlen + payload_len));
+    }
+    let validity = if has_nulls { Some(Validity::from_bytes(&body[..vlen], rows)?) } else { None };
+    let mut r = Reader { buf: &body[vlen..], at: 0 };
+    let (data, n) = match (h.class, h.encoding) {
+        (Class::Fixed(width), Encoding::Const) => (Data::Fixed { width, bytes: r.take(width as usize)?.to_vec() }, 1),
+        (Class::Var, Encoding::Const) => {
+            let n = r.u32()? as usize;
+            let v = r.take(n)?.to_vec();
+            (Data::Var { offsets: vec![0, n as u32], bytes: v }, 1)
+        }
+        (Class::Fixed(width), _) => {
+            let n = r.u32()? as usize;
+            let dict = r.take(n.checked_mul(width as usize).ok_or("dictionary size")?)?.to_vec();
+            (Data::Fixed { width, bytes: dict }, n)
+        }
+        (Class::Var, _) => {
+            let n = r.u32()? as usize;
+            if n > DICT_MAX + 1 {
+                return Err("dictionary too large".into());
+            }
+            let (offsets, bytes) = r.var_values(n)?;
+            (Data::Var { offsets, bytes }, n)
+        }
+        _ => return Ok(None),
+    };
+    let codes = if h.encoding == Encoding::Const {
+        vec![0u32; rows]
+    } else {
+        let cw = r.u8()?;
+        let bad = std::cell::Cell::new(false);
+        let codes = r.packed_map(rows, cw, |c| {
+            if c as usize >= n {
+                bad.set(true);
+            }
+            c as u32
+        })?;
+        if bad.get() {
+            return Err("dictionary code out of range".into());
+        }
+        codes
+    };
+    Ok(Some(DictChunk { values: Column { rows: n, validity: None, data }, codes, validity }))
 }

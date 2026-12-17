@@ -261,7 +261,6 @@ struct Rel {
     base: f64,
 }
 
-/// What a planned query gives its reader.
 /// Rewrites over a whole plan: a semi or anti join on the result of a join
 /// whose keys come from one input moves down onto that input, so that it
 /// cuts the rows before the join and not after (TPC-H Q18's `IN`).
@@ -271,7 +270,7 @@ pub fn optimize(plan: Plan) -> Plan {
         Plan::Join { left, right, kind, lkeys, rkeys, residual } => {
             let left = rec(left);
             let right = rec(right);
-            if matches!(kind, JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware) {
+            if matches!(kind, JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware) && grouped(&right) {
                 match push_semi(*left, *right, kind, lkeys, rkeys, residual) {
                     Ok(p) => p,
                     Err((left, right, lkeys, rkeys, residual)) => Plan::Join {
@@ -295,6 +294,18 @@ pub fn optimize(plan: Plan) -> Plan {
         Plan::Distinct { input } => Plan::Distinct { input: rec(input) },
         Plan::Union { inputs, all } => Plan::Union { inputs: inputs.into_iter().map(optimize).collect(), all },
         p @ (Plan::Scan { .. } | Plan::One) => p,
+    }
+}
+
+/// Whether a plan's rows are an aggregate's groups (past projections and
+/// filters, as a HAVING leaves them): a semi join on those cuts rows enough
+/// to go first. One on a table (an EXISTS) can keep most of its input, so
+/// it stays after the joins that cut it.
+fn grouped(p: &Plan) -> bool {
+    match p {
+        Plan::Project { input, .. } | Plan::Filter { input, .. } | Plan::Distinct { input } => grouped(input),
+        Plan::Agg { .. } => true,
+        _ => false,
     }
 }
 
@@ -348,6 +359,7 @@ fn optimize_semi(left: Plan, right: Plan, kind: JoinKind, lkeys: Vec<BE>, rkeys:
     }
 }
 
+/// What a planned query gives its reader.
 pub struct Planned {
     pub plan: Plan,
     pub names: Vec<String>,
@@ -591,11 +603,12 @@ impl<'a> Planner<'a> {
                 }
             }
         }
-        // Greedy join order.
+        // Greedy join order, from the start whose greedy order has the
+        // smallest intermediate results in all (from the smallest relation
+        // alone it can walk through the largest before a filtered one).
+        let order = best_greedy_order(&rels, &edges);
         let mut joined: Vec<usize> = Vec::new();
-        let start = (0..rels.len())
-            .min_by(|a, b| rels[*a].est.partial_cmp(&rels[*b].est).unwrap_or(std::cmp::Ordering::Equal))
-            .unwrap_or(0);
+        let start = order.first().copied().unwrap_or(0);
         joined.push(start);
         let mut slots: Vec<Option<Rel>> = rels.into_iter().map(Some).collect();
         let mut cur = slots[start].take().unwrap();
@@ -610,6 +623,9 @@ impl<'a> Planner<'a> {
                     .iter()
                     .any(|(a, b, _)| (joined.contains(a) && *b == k) || (joined.contains(b) && *a == k));
                 if !connected {
+                    continue;
+                }
+                if order.get(joined.len()).is_some_and(|o| *o != k) {
                     continue;
                 }
                 let e = join_estimate(&cur, r, k, &joined, &remaining_edges);
@@ -1268,6 +1284,59 @@ fn references_outside(e: &Expr, inner: &Scope, outer: &Scope) -> Result<bool, St
 /// Rows of `cur` joined with `r` (slot `k`) on the edges between them:
 /// |cur| x |r| / the larger distinct count of the most selective key pair,
 /// each count at most its side's rows.
+/// The greedy join order (each step the connected relation with the
+/// smallest estimated result, else the smallest) from each start, and the
+/// one whose intermediate results sum smallest.
+fn best_greedy_order(rels: &[Rel], edges: &[(usize, usize, Expr)]) -> Vec<usize> {
+    let shadow = |r: &Rel| Rel { plan: Plan::One, scope: r.scope.clone(), est: r.est, base: r.base };
+    let simulate = |start: usize| -> (Vec<usize>, f64) {
+        let mut joined = vec![start];
+        let mut cur = shadow(&rels[start]);
+        let mut cost = 0.0;
+        while joined.len() < rels.len() {
+            let mut best: Option<(usize, f64)> = None;
+            for (k, r) in rels.iter().enumerate() {
+                if joined.contains(&k) {
+                    continue;
+                }
+                let connected =
+                    edges.iter().any(|(a, b, _)| (joined.contains(a) && *b == k) || (joined.contains(b) && *a == k));
+                if !connected {
+                    continue;
+                }
+                let e = join_estimate(&cur, r, k, &joined, edges);
+                if best.is_none_or(|(_, b)| e < b) {
+                    best = Some((k, e));
+                }
+            }
+            let (next, est) = match best {
+                Some((k, e)) => (k, e.max(1.0)),
+                None => {
+                    let k = (0..rels.len())
+                        .filter(|k| !joined.contains(k))
+                        .min_by(|a, b| rels[*a].est.partial_cmp(&rels[*b].est).unwrap_or(std::cmp::Ordering::Equal))
+                        .unwrap();
+                    (k, cur.est * rels[k].est)
+                }
+            };
+            cost += est;
+            cur = Rel { plan: Plan::One, scope: cur.scope.concat(&rels[next].scope), est, base: cur.base.max(rels[next].base) };
+            joined.push(next);
+        }
+        (joined, cost)
+    };
+    let mut starts: Vec<usize> = (0..rels.len()).collect();
+    starts.sort_by(|a, b| rels[*a].est.partial_cmp(&rels[*b].est).unwrap_or(std::cmp::Ordering::Equal));
+    let mut best: Option<(Vec<usize>, f64)> = None;
+    for s in starts {
+        let (order, cost) = simulate(s);
+        if best.as_ref().is_none_or(|(_, c)| cost < *c) {
+            best = Some((order, cost));
+        }
+    }
+    best.map(|(o, _)| o).unwrap_or_default()
+}
+
 fn join_estimate(cur: &Rel, r: &Rel, k: usize, joined: &[usize], edges: &[(usize, usize, Expr)]) -> f64 {
     let ndv = |be: &BE, rel: &Rel| -> f64 {
         match &be.k {

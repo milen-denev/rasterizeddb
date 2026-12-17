@@ -195,13 +195,15 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
                 Some(k) if matches!(kind, JoinKind::Inner | JoinKind::Left | JoinKind::Semi)
                     && lb.iter().map(|b| b.rows).sum::<usize>() <= 1 << 18 =>
                 {
-                    match left_key_set(&lb, &lkeys[0])? {
+                    match left_key_set(&lb, lkeys)? {
                         Some(set) => {
                             let input = run(k.input, ctx)?;
                             let filtered = try_par(input, |b| {
-                                let c = eval_col(k.key, &b)?;
-                                let Data::I64(v) = &c.data else { return Ok(b) };
-                                let keep: Vec<bool> = (0..b.rows).map(|i| !c.is_null(i) && set.contains(&v[i])).collect();
+                                let kc = eval_cols(&b, &k.key)?;
+                                let Keys::Int(v, nulls) = keys_of(&kc, b.rows) else { return Ok(b) };
+                                let keep: Vec<bool> = (0..b.rows)
+                                    .map(|i| !nulls.as_ref().is_some_and(|n| n[i]) && set.contains(&v[i]))
+                                    .collect();
                                 Ok(b.filter(&keep))
                             })?;
                             let grouped = vec![aggregate(filtered, k.keys, k.aggs)?];
@@ -220,12 +222,12 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
     }
 }
 
-/// A join's right side that groups by the (one) join key: an `Agg`, or a
-/// `Project` over one passing the key through.
+/// A join's right side that groups by the join keys (one or two
+/// integers): an `Agg`, or a `Project` over one passing the keys through.
 struct KeyedAgg<'a> {
     input: &'a Plan,
-    /// The join key as the aggregate's input computes it.
-    key: &'a BE,
+    /// The join keys as the aggregate's input computes them.
+    key: Vec<BE>,
     keys: &'a [BE],
     aggs: &'a [AggSpec],
     project: Option<&'a [BE]>,
@@ -233,32 +235,42 @@ struct KeyedAgg<'a> {
 
 fn keyed_agg<'a>(right: &'a Plan, rkeys: &[BE]) -> Option<KeyedAgg<'a>> {
     use super::expr::K;
-    let [rk] = rkeys else { return None };
-    let K::Col(i) = rk.k else { return None };
-    let (agg, project, j) = match right {
-        Plan::Project { input, exprs } => {
-            let K::Col(j) = exprs.get(i)?.k else { return None };
-            (&**input, Some(exprs.as_slice()), j)
-        }
-        other => (other, None, i),
+    if rkeys.is_empty() || rkeys.len() > 2 {
+        return None;
+    }
+    let (agg, project) = match right {
+        Plan::Project { input, exprs } => (&**input, Some(exprs.as_slice())),
+        other => (other, None),
     };
     let Plan::Agg { input, keys, aggs } = agg else { return None };
-    let key = keys.get(j)?;
-    if !matches!(key.ty, Ty::Int | Ty::Date | Ty::Ts) {
-        return None;
+    let mut key = Vec::with_capacity(rkeys.len());
+    for rk in rkeys {
+        let K::Col(i) = rk.k else { return None };
+        let j = match project {
+            Some(exprs) => {
+                let K::Col(j) = exprs.get(i)?.k else { return None };
+                j
+            }
+            None => i,
+        };
+        let k = keys.get(j)?;
+        if !matches!(k.ty, Ty::Int | Ty::Date | Ty::Ts) {
+            return None;
+        }
+        key.push(k.clone());
     }
     Some(KeyedAgg { input, key, keys, aggs, project })
 }
 
-/// The distinct non-NULL integer values of `key` over `batches`; `None`
-/// when it is not an integer.
-fn left_key_set(batches: &[Batch], key: &BE) -> Result<Option<hashbrown::HashSet<i64, ahash::RandomState>>, String> {
-    let mut set: hashbrown::HashSet<i64, ahash::RandomState> = hashbrown::HashSet::default();
+/// The distinct non-NULL integer key tuples of `keys` over `batches`,
+/// packed as [`keys_of`] packs them; `None` when they are not integers.
+fn left_key_set(batches: &[Batch], keys: &[BE]) -> Result<Option<hashbrown::HashSet<i128, ahash::RandomState>>, String> {
+    let mut set: hashbrown::HashSet<i128, ahash::RandomState> = hashbrown::HashSet::default();
     for b in batches {
-        let c = eval_col(key, b)?;
-        let Data::I64(v) = &c.data else { return Ok(None) };
+        let kc = eval_cols(b, keys)?;
+        let Keys::Int(v, nulls) = keys_of(&kc, b.rows) else { return Ok(None) };
         for (i, x) in v.iter().enumerate() {
-            if !c.is_null(i) {
+            if !nulls.as_ref().is_some_and(|n| n[i]) {
                 set.insert(*x);
             }
         }
@@ -406,6 +418,51 @@ fn scan(table: &std::sync::Arc<TableMeta>, cols: &[usize], filter: Option<&BE>, 
                 _ => rest.push(c),
             }
         }
+        // A conjunct over one dictionary-coded text column: decided once
+        // per distinct value, then looked up by each row's code.
+        let mut later: Vec<&BE> = Vec::with_capacity(rest.len());
+        for c in rest {
+            let mut used = Vec::new();
+            c.columns(&mut used);
+            if let [j] = used[..]
+                && table.fields[cols[j]].ty == Ty::Str
+                && table.fields[cols[j]].null_flag.is_none()
+                && let Some(bytes) = &bufs[2 * j]
+                && let Some(d) = chunk::decode_dict(bytes).map_err(|e| format!("{}.{}: {e}", table.name, table.fields[cols[j]].name))?
+            {
+                let f = &table.fields[cols[j]];
+                let nvals = d.values.rows;
+                let vals = from_chunk_owned(d.values, f.class, f.ty, &f.db, f.scale)?;
+                let e = c.remap(&|_| 0);
+                let vb = Batch::new(vec![vals], nvals);
+                let pv = eval_col(&e, &vb)?;
+                let pass = mask_of(&pv)?;
+                let null_pass = match &d.validity {
+                    Some(_) => {
+                        let nb = Batch::new(vec![Col::repeat(&Scalar::Null, f.ty, f.db.clone(), 1)], 1);
+                        let nv = eval_col(&e, &nb)?;
+                        mask_of(&nv)?[0]
+                    }
+                    None => false,
+                };
+                let m = mask.get_or_insert_with(|| vec![true; n]);
+                match &d.validity {
+                    None => {
+                        for (x, code) in m.iter_mut().zip(&d.codes) {
+                            *x &= pass[*code as usize];
+                        }
+                    }
+                    Some(v) => {
+                        for (i, (x, code)) in m.iter_mut().zip(&d.codes).enumerate() {
+                            *x &= if v.is_valid(i) { pass[*code as usize] } else { null_pass };
+                        }
+                    }
+                }
+                continue;
+            }
+            later.push(c);
+        }
+        let rest = later;
         let sel: Option<Vec<u32>> = mask
             .filter(|m| !m.iter().all(|x| *x))
             .map(|m| m.iter().enumerate().filter(|(_, x)| **x).map(|(i, _)| i as u32).collect());
@@ -601,9 +658,10 @@ fn pruned(filter: &BE, g: &crate::core::columnar::group::GroupMeta, table: &Tabl
 /// Appends a row's key: every column's value, NULLs included as a marker
 /// (for DISTINCT and GROUP BY, where NULLs are equal). Returns whether any
 /// value was NULL.
-fn encode_row_key(cols: &[Col], i: usize, out: &mut Vec<u8>, _nulls_equal: bool) -> bool {
+fn encode_row_key<C: AsRef<Col>>(cols: &[C], i: usize, out: &mut Vec<u8>, _nulls_equal: bool) -> bool {
     let mut any_null = false;
     for c in cols {
+        let c = c.as_ref();
         if c.is_null(i) {
             out.push(0);
             any_null = true;
@@ -663,7 +721,9 @@ fn encode_scalar_key(values: &[Scalar], padded: &[bool]) -> Vec<u8> {
 /// text's bytes (blank padding trimmed). Self-delimiting, so equal words
 /// are equal keys. `None` when a column is of another type or a key is
 /// too long.
-fn pack_keys(cols: &[Col], rows: usize) -> Option<Vec<u64>> {
+fn pack_keys<C: AsRef<Col>>(cols: &[C], rows: usize) -> Option<Vec<u64>> {
+    let cols: Vec<&Col> = cols.iter().map(|c| c.as_ref()).collect();
+    let cols = &cols[..];
     if !cols.iter().all(|c| matches!(c.data, Data::Str(_) | Data::Bool(_))) {
         return None;
     }
@@ -701,8 +761,9 @@ fn pack_keys(cols: &[Col], rows: usize) -> Option<Vec<u64>> {
     Some(out)
 }
 
-fn eval_cols(b: &Batch, exprs: &[BE]) -> Result<Vec<Col>, String> {
-    exprs.iter().map(|e| Ok(eval(e, b)?.into_col(b.rows))).collect()
+/// Each expression's column, the batch's own borrowed.
+fn eval_cols<'a>(b: &'a Batch, exprs: &[BE]) -> Result<Vec<std::borrow::Cow<'a, Col>>, String> {
+    exprs.iter().map(|e| eval_col(e, b)).collect()
 }
 
 /// A join's table over integer keys: key -> first row. Keys in a range at
@@ -769,8 +830,9 @@ enum Keys {
     Bytes(Vec<Vec<u8>>, Vec<bool>),
 }
 
-fn keys_of(cols: &[Col], rows: usize) -> Keys {
-    match cols {
+fn keys_of<C: AsRef<Col>>(cols: &[C], rows: usize) -> Keys {
+    let refs: Vec<&Col> = cols.iter().map(|c| c.as_ref()).collect();
+    match &refs[..] {
         [a] => {
             if let Data::I64(v) = &a.data {
                 return Keys::Int(v.iter().map(|x| *x as i128).collect(), a.nulls.clone());
@@ -1193,6 +1255,60 @@ impl Acc {
 
     /// Folds `arg` (None for COUNT(*)) of every row into its group.
     fn update(&mut self, gid: &[u32], arg: Option<&Col>) {
+        // A column with no NULL: the plain loops.
+        if let Some(c) = arg
+            && c.nulls.is_none()
+        {
+            match (&mut *self, &c.data) {
+                (Acc::Count(v), _) => {
+                    gid.iter().for_each(|g| v[*g as usize] += 1);
+                    return;
+                }
+                (Acc::SumI(v, seen), Data::I128(x)) => {
+                    for (g, x) in gid.iter().zip(x) {
+                        v[*g as usize] += *x;
+                        seen[*g as usize] = true;
+                    }
+                    return;
+                }
+                (Acc::SumI(v, seen), Data::I64(x)) => {
+                    for (g, x) in gid.iter().zip(x) {
+                        v[*g as usize] += *x as i128;
+                        seen[*g as usize] = true;
+                    }
+                    return;
+                }
+                (Acc::AvgI(v, n), Data::I128(x)) => {
+                    for (g, x) in gid.iter().zip(x) {
+                        v[*g as usize] += *x;
+                        n[*g as usize] += 1;
+                    }
+                    return;
+                }
+                (Acc::AvgI(v, n), Data::I64(x)) => {
+                    for (g, x) in gid.iter().zip(x) {
+                        v[*g as usize] += *x as i128 * DEC_ONE;
+                        n[*g as usize] += 1;
+                    }
+                    return;
+                }
+                (Acc::SumF(v, seen), Data::F64(x)) => {
+                    for (g, x) in gid.iter().zip(x) {
+                        v[*g as usize] += *x;
+                        seen[*g as usize] = true;
+                    }
+                    return;
+                }
+                (Acc::AvgF(v, n), Data::F64(x)) => {
+                    for (g, x) in gid.iter().zip(x) {
+                        v[*g as usize] += *x;
+                        n[*g as usize] += 1;
+                    }
+                    return;
+                }
+                _ => {}
+            }
+        }
         match (self, arg) {
             (Acc::Count(v), None) => gid.iter().for_each(|g| v[*g as usize] += 1),
             (Acc::Count(v), Some(c)) => {
@@ -1387,12 +1503,21 @@ fn aggregate(batches: Vec<Batch>, keys: &[BE], aggs: &[AggSpec]) -> Result<Batch
             }
         } else if int_key && let Data::I64(v) = &kc[0].data {
             let c = &kc[0];
+            // Rows stored in key order (lineitem by order) repeat the last
+            // row's key: its group, with no lookup.
+            let mut last: Option<(i64, u32)> = None;
             for (i, x) in v.iter().enumerate() {
                 let n = p.keys.len() as u32;
                 let g = if c.is_null(i) {
                     *p.inull.get_or_insert(n)
+                } else if let Some((k, g)) = last
+                    && k == *x
+                {
+                    g
                 } else {
-                    *p.imap.entry(*x).or_insert(n)
+                    let g = *p.imap.entry(*x).or_insert(n);
+                    last = Some((*x, g));
+                    g
                 };
                 if g == n {
                     // The key is the map's (`Key::Int`); nothing kept per group.

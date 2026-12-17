@@ -147,6 +147,12 @@ pub struct Col {
     pub nulls: Option<Vec<bool>>,
 }
 
+impl AsRef<Col> for Col {
+    fn as_ref(&self) -> &Col {
+        self
+    }
+}
+
 impl Col {
     pub fn len(&self) -> usize {
         self.data.len()
