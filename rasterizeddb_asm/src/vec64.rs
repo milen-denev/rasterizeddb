@@ -129,6 +129,26 @@ pub fn compare(simd: Simd, x: &[i64], op: crate::select::Cmp, k: i64, out: &mut 
     }
 }
 
+/// [`compare`] of two columns, row by row.
+///
+/// # Panics
+/// When the lengths differ, or `out` has no word for every 64 values.
+pub fn compare_cols(simd: Simd, x: &[i64], op: crate::select::Cmp, y: &[i64], out: &mut [u64]) {
+    assert!(x.len() == y.len(), "columns of one length");
+    #[cfg(target_endian = "little")]
+    {
+        // SAFETY: the same memory as the bytes of its integers.
+        let cells = |x: &[i64]| unsafe { std::slice::from_raw_parts(x.as_ptr() as *const u8, std::mem::size_of_val(x)) };
+        crate::cmp::cols_i64(simd, cells(x), cells(y), op, out);
+    }
+    #[cfg(target_endian = "big")]
+    {
+        let _ = simd;
+        out[..x.len().div_ceil(64)].fill(0);
+        x.iter().zip(y).enumerate().for_each(|(i, (a, b))| out[i / 64] |= (op.holds(a.cmp(b)) as u64) << (i % 64));
+    }
+}
+
 macro_rules! takes {
     ($( $(#[$doc:meta])* $name:ident, $ty:ty, $avx512:ident, $avx2:ident, $lanes512:literal, $lanes2:literal );* $(;)?) => {$(
         $(#[$doc])*
@@ -384,6 +404,27 @@ mod tests {
             }
         }
         assert_eq!(max_abs(Simd::detect(), &[i64::MIN, 5]), 1 << 63);
+    }
+
+    #[test]
+    fn comparisons_are_the_integers_own() {
+        use crate::select::Cmp;
+        let mut rng = fastrand::Rng::with_seed(34);
+        for n in [0usize, 1, 64, 65, 333] {
+            let (x, y): (Vec<i64>, Vec<i64>) = (0..n).map(|_| (rng.i64(-5..5), rng.i64(-5..5))).unzip();
+            for op in [Cmp::Eq, Cmp::Ne, Cmp::Lt, Cmp::Le, Cmp::Gt, Cmp::Ge] {
+                for simd in Simd::runnable() {
+                    let (mut a, mut b) = (vec![u64::MAX; n.div_ceil(64)], vec![u64::MAX; n.div_ceil(64)]);
+                    compare(simd, &x, op, 2, &mut a);
+                    compare_cols(simd, &x, op, &y, &mut b);
+                    for i in 0..n.div_ceil(64) * 64 {
+                        let bit = |w: &[u64]| w[i / 64] >> (i % 64) & 1 == 1;
+                        assert_eq!(bit(&a), i < n && op.holds(x[i].cmp(&2)), "{simd:?} {op:?}");
+                        assert_eq!(bit(&b), i < n && op.holds(x[i].cmp(&y[i])), "{simd:?} {op:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]

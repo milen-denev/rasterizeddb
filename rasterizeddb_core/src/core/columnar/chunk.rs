@@ -919,67 +919,106 @@ pub fn decode_ints(chunk: &[u8]) -> Result<Option<(Vec<i64>, Option<Validity>)>,
     Ok(Some((vals, validity)))
 }
 
-/// A byte column's dictionary chunk as its distinct values and each row's
-/// code into them; `None` for any other chunk. A constant chunk is a
-/// dictionary of one.
-pub struct DictChunk {
-    /// The distinct values, as a column of `values_rows` rows.
-    pub values: Column,
-    pub codes: Vec<u32>,
-    pub validity: Option<Validity>,
+/// A byte column's dictionary chunk: its distinct values ([`DictReader::open`]
+/// gives them apart) and each row's code into them, read a range or a row
+/// at a time. A constant chunk is a dictionary of one.
+pub struct DictReader<'a> {
+    rows: usize,
+    /// How many distinct values there are.
+    size: usize,
+    validity: Option<Validity>,
+    /// The packed codes and their width; `None` when every code is 0.
+    packed: Option<(&'a [u8], u8)>,
 }
 
-pub fn decode_dict(chunk: &[u8]) -> Result<Option<DictChunk>, String> {
-    let h = header(chunk)?;
-    if !matches!(h.encoding, Encoding::Dict | Encoding::Const) || matches!(h.class, Class::Int { .. }) {
-        return Ok(None);
-    }
-    let has_nulls = chunk[6] == 1;
-    let payload_len = u32::from_le_bytes(chunk[16..20].try_into().unwrap()) as usize;
-    let crc = u32::from_le_bytes(chunk[20..24].try_into().unwrap());
-    let body = &chunk[HEADER_LEN..];
-    let mut hasher = crc32fast::Hasher::new();
-    hasher.update(&chunk[..20]);
-    hasher.update(body);
-    if hasher.finalize() != crc {
-        return Err("column chunk checksum mismatch".into());
-    }
-    let rows = h.rows;
-    let vlen = if has_nulls { rows.div_ceil(64) * 8 } else { 0 };
-    if body.len() != vlen + payload_len {
-        return Err(format!("column chunk is {} bytes, header says {}", body.len(), vlen + payload_len));
-    }
-    let validity = if has_nulls { Some(Validity::from_bytes(&body[..vlen], rows)?) } else { None };
-    let mut r = Reader { buf: &body[vlen..], at: 0 };
-    let (data, n) = match (h.class, h.encoding) {
-        (Class::Fixed(width), Encoding::Const) => (Data::Fixed { width, bytes: r.take(width as usize)?.to_vec() }, 1),
-        (Class::Var, Encoding::Const) => {
-            let n = r.u32()? as usize;
-            let v = r.take(n)?.to_vec();
-            (Data::Var { offsets: vec![0, n as u32], bytes: v }, 1)
+impl<'a> DictReader<'a> {
+    /// The distinct values as a column, and the reader; `None` for a chunk
+    /// that is not a dictionary of bytes.
+    pub fn open(chunk: &'a [u8]) -> Result<Option<(Column, DictReader<'a>)>, String> {
+        let h = header(chunk)?;
+        if !matches!(h.encoding, Encoding::Dict | Encoding::Const) || matches!(h.class, Class::Int { .. }) {
+            return Ok(None);
         }
-        (Class::Fixed(width), _) => {
-            let n = r.u32()? as usize;
-            let dict = r.take(n.checked_mul(width as usize).ok_or("dictionary size")?)?.to_vec();
-            (Data::Fixed { width, bytes: dict }, n)
+        let has_nulls = chunk[6] == 1;
+        let payload_len = u32::from_le_bytes(chunk[16..20].try_into().unwrap()) as usize;
+        let crc = u32::from_le_bytes(chunk[20..24].try_into().unwrap());
+        let body = &chunk[HEADER_LEN..];
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&chunk[..20]);
+        hasher.update(body);
+        if hasher.finalize() != crc {
+            return Err("column chunk checksum mismatch".into());
         }
-        (Class::Var, _) => {
-            let n = r.u32()? as usize;
-            if n > DICT_MAX + 1 {
-                return Err("dictionary too large".into());
+        let rows = h.rows;
+        let vlen = if has_nulls { rows.div_ceil(64) * 8 } else { 0 };
+        if body.len() != vlen + payload_len {
+            return Err(format!("column chunk is {} bytes, header says {}", body.len(), vlen + payload_len));
+        }
+        let validity = if has_nulls { Some(Validity::from_bytes(&body[..vlen], rows)?) } else { None };
+        let mut r = Reader { buf: &body[vlen..], at: 0 };
+        let (data, size) = match (h.class, h.encoding) {
+            (Class::Fixed(width), Encoding::Const) => (Data::Fixed { width, bytes: r.take(width as usize)?.to_vec() }, 1),
+            (Class::Var, Encoding::Const) => {
+                let n = r.u32()? as usize;
+                let v = r.take(n)?.to_vec();
+                (Data::Var { offsets: vec![0, n as u32], bytes: v }, 1)
             }
-            let (offsets, bytes) = r.var_values(n)?;
-            (Data::Var { offsets, bytes }, n)
+            (Class::Fixed(width), _) => {
+                let n = r.u32()? as usize;
+                let dict = r.take(n.checked_mul(width as usize).ok_or("dictionary size")?)?.to_vec();
+                (Data::Fixed { width, bytes: dict }, n)
+            }
+            (Class::Var, _) => {
+                let n = r.u32()? as usize;
+                if n > DICT_MAX + 1 {
+                    return Err("dictionary too large".into());
+                }
+                let (offsets, bytes) = r.var_values(n)?;
+                (Data::Var { offsets, bytes }, n)
+            }
+            _ => return Ok(None),
+        };
+        let packed = if h.encoding == Encoding::Const {
+            None
+        } else {
+            let w = r.u8()?;
+            if w > 32 {
+                return Err("dictionary code width".into());
+            }
+            Some((r.take(bits::packed_len(rows, w))?, w))
+        };
+        Ok(Some((Column { rows: size, validity: None, data }, DictReader { rows, size, validity, packed })))
+    }
+
+    pub fn validity(&self) -> Option<&Validity> {
+        self.validity.as_ref()
+    }
+
+    /// The codes of rows `start..start + len`, each checked to name a value.
+    pub fn range(&self, start: usize, len: usize) -> Result<Vec<u32>, String> {
+        if start + len > self.rows {
+            return Err("rows past the chunk's".into());
         }
-        _ => return Ok(None),
-    };
-    let codes = if h.encoding == Encoding::Const {
-        vec![0u32; rows]
-    } else {
-        let cw = r.u8()?;
-        r.codes(rows, cw, n)?
-    };
-    Ok(Some(DictChunk { values: Column { rows: n, validity: None, data }, codes, validity }))
+        let mut out = vec![0u32; len];
+        if let Some((src, w)) = self.packed {
+            pack::unpack_u32(kernels(), src, w as u32, start, &mut out);
+        }
+        check_codes(&out, self.size)?;
+        Ok(out)
+    }
+
+    /// The codes of `rows`, in order.
+    pub fn gather(&self, rows: &[u32]) -> Result<Vec<u32>, String> {
+        if vec64::largest(kernels(), rows).is_some_and(|r| r as usize >= self.rows) {
+            return Err("row past the chunk's".into());
+        }
+        let out: Vec<u32> = match self.packed {
+            Some((src, w)) => rows.iter().map(|r| pack::one(src, w as u32, *r as usize) as u32).collect(),
+            None => vec![0; rows.len()],
+        };
+        check_codes(&out, self.size)?;
+        Ok(out)
+    }
 }
 
 /// An integer chunk read a range or a row at a time, not decoded whole:
