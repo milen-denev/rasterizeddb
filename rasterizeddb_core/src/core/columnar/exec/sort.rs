@@ -1,0 +1,243 @@
+//! ORDER BY: rows put in order by one 128-bit word each.
+//!
+//! The keys of a row are written one after another into a word whose order
+//! as a number is the rows' order: an integer as its distance from the
+//! column's least, in as many bits as the range needs; text of a small
+//! dictionary as its rank there; other text as its first eight bytes; NULL
+//! as a bit before the value. Comparing two rows is then comparing two
+//! numbers. Where the word leaves something out (a long string, keys past
+//! 128 bits), rows of equal words are compared in full.
+
+use std::cmp::Ordering;
+
+use super::expr::{BE, trim_pad};
+use super::keys::eval_cols;
+use super::plan::SortKey;
+use super::run::{par_map, threads};
+use super::value::*;
+use rasterizeddb_asm::vec64;
+
+pub fn sort(b: &Batch, keys: &[SortKey]) -> Result<Batch, String> {
+    Ok(b.gather(&order(b, keys, None)?))
+}
+
+/// The rows' order under `keys`, ties in input order; with `top`, the first
+/// `top` of it.
+pub fn order(b: &Batch, keys: &[SortKey], top: Option<usize>) -> Result<Vec<u32>, String> {
+    let es: Vec<BE> = keys.iter().map(|k| k.e.clone()).collect();
+    let cols = eval_cols(b, &es)?;
+    let cols: Vec<&Col> = cols.iter().map(|c| &**c).collect();
+    let (words, whole) = words(&cols, keys, b.rows);
+    let mut rows: Vec<(u128, u32)> = words.into_iter().zip(0..).collect();
+    let cmp = |a: &(u128, u32), b: &(u128, u32)| {
+        a.0.cmp(&b.0)
+            .then_with(|| if whole { Ordering::Equal } else { in_full(&cols, keys, a.1 as usize, b.1 as usize) })
+            .then(a.1.cmp(&b.1))
+    };
+    if let Some(n) = top.filter(|n| *n < rows.len()) {
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        rows.select_nth_unstable_by(n - 1, cmp);
+        rows.truncate(n);
+    }
+    if rows.len() >= 1 << 16 && threads() > 1 {
+        rows = in_parts(rows, &cmp);
+    } else {
+        rows.sort_unstable_by(cmp);
+    }
+    Ok(rows.into_iter().map(|(_, i)| i).collect())
+}
+
+/// Sorted in parts, then merged two and two, each step over all workers.
+fn in_parts<T: Copy + Send + Sync>(rows: Vec<T>, cmp: &(impl Fn(&T, &T) -> Ordering + Sync)) -> Vec<T> {
+    let per = rows.len().div_ceil(threads().next_power_of_two());
+    let mut runs: Vec<Vec<T>> = par_map(rows.chunks(per).collect(), |c| {
+        let mut v = c.to_vec();
+        v.sort_unstable_by(cmp);
+        v
+    });
+    while runs.len() > 1 {
+        let mut pairs = Vec::with_capacity(runs.len().div_ceil(2));
+        let mut it = runs.into_iter();
+        while let Some(a) = it.next() {
+            pairs.push((a, it.next()));
+        }
+        // Each pair cut where both halves merge apart, so that the last
+        // merges are shared out too.
+        let cut = threads().div_ceil(pairs.len());
+        let mut work: Vec<(usize, &[T], &[T])> = Vec::new();
+        for (n, (a, b)) in pairs.iter().enumerate() {
+            let (mut a, mut b): (&[T], &[T]) = (a, b.as_deref().unwrap_or(&[]));
+            for left in (1..=cut).rev() {
+                let i = a.len() / left;
+                let j = if left == 1 || i == a.len() { b.len() } else { b.partition_point(|x| cmp(x, &a[i]) == Ordering::Less) };
+                let i = if left == 1 { a.len() } else { i };
+                work.push((n, &a[..i], &b[..j]));
+                (a, b) = (&a[i..], &b[j..]);
+            }
+        }
+        let merged = par_map(work, |(n, a, b)| {
+            let mut out = Vec::with_capacity(a.len() + b.len());
+            let (mut i, mut j) = (0, 0);
+            while i < a.len() && j < b.len() {
+                if cmp(&b[j], &a[i]) == Ordering::Less {
+                    out.push(b[j]);
+                    j += 1;
+                } else {
+                    out.push(a[i]);
+                    i += 1;
+                }
+            }
+            out.extend_from_slice(&a[i..]);
+            out.extend_from_slice(&b[j..]);
+            (n, out)
+        });
+        let mut next: Vec<Vec<T>> = Vec::with_capacity(pairs.len());
+        for (n, part) in merged {
+            match next.get_mut(n) {
+                Some(v) => v.extend_from_slice(&part),
+                None => next.push(part),
+            }
+        }
+        runs = next;
+    }
+    runs.pop().unwrap_or_default()
+}
+
+/// Rows `x` and `y` by every key.
+fn in_full(cols: &[&Col], keys: &[SortKey], x: usize, y: usize) -> Ordering {
+    for (k, c) in keys.iter().zip(cols) {
+        let nulls = |first: bool| if first == k.nulls_first { Ordering::Less } else { Ordering::Greater };
+        let o = match (c.is_null(x), c.is_null(y)) {
+            (true, true) => Ordering::Equal,
+            (true, false) => nulls(true),
+            (false, true) => nulls(false),
+            (false, false) => {
+                let o = match &c.data {
+                    Data::I64(v) => v[x].cmp(&v[y]),
+                    Data::I128(v) => v[x].cmp(&v[y]),
+                    Data::D64(v, _) => v[x].cmp(&v[y]),
+                    Data::F64(v) => v[x].total_cmp(&v[y]),
+                    Data::Bool(v) => v[x].cmp(&v[y]),
+                    Data::Str(v) if padded(&c.db) => trim_pad(v.get(x)).cmp(trim_pad(v.get(y))),
+                    Data::Str(v) => v.get(x).cmp(v.get(y)),
+                };
+                if k.desc { o.reverse() } else { o }
+            }
+        };
+        if o != Ordering::Equal {
+            return o;
+        }
+    }
+    Ordering::Equal
+}
+
+/// One key column as numbers below `1 << bits` in the key's order, and
+/// whether equal numbers are equal values.
+struct Ranks {
+    of: Vec<u64>,
+    bits: u32,
+    whole: bool,
+}
+
+/// Bits that hold every number up to `most`.
+fn width(most: u64) -> u32 {
+    64 - most.leading_zeros()
+}
+
+fn ranks(c: &Col) -> Ranks {
+    let from_ints = |v: &[i64]| {
+        let (lo, hi) = vec64::min_max(crate::simds::cpu::kernels(), v);
+        if v.is_empty() {
+            return Ranks { of: Vec::new(), bits: 0, whole: true };
+        }
+        let of = v.iter().map(|x| x.wrapping_sub(lo) as u64).collect();
+        Ranks { of, bits: width(hi.wrapping_sub(lo) as u64), whole: true }
+    };
+    match &c.data {
+        Data::I64(v) | Data::D64(v, _) => from_ints(v),
+        Data::I128(v) => {
+            let (Some(lo), Some(hi)) = (v.iter().min().copied(), v.iter().max().copied()) else {
+                return Ranks { of: Vec::new(), bits: 0, whole: true };
+            };
+            let span = hi.wrapping_sub(lo) as u128;
+            let shift = (128 - span.leading_zeros()).saturating_sub(64);
+            let of = v.iter().map(|x| ((x.wrapping_sub(lo) as u128) >> shift) as u64).collect();
+            Ranks { of, bits: width((span >> shift) as u64), whole: shift == 0 }
+        }
+        Data::F64(v) => {
+            // Negative numbers count down from the middle.
+            let of = v.iter().map(|x| {
+                let b = x.to_bits();
+                if b >> 63 == 1 { !b } else { b | 1 << 63 }
+            });
+            Ranks { of: of.collect(), bits: 64, whole: true }
+        }
+        Data::Bool(v) => Ranks { of: v.iter().map(|b| *b as u64).collect(), bits: 1, whole: true },
+        Data::Str(v) => {
+            let pad = padded(&c.db);
+            let at = |s| if pad { trim_pad(s) } else { s };
+            if let Some((d, codes)) = v.dict()
+                && d.len() <= codes.len()
+            {
+                let mut sorted: Vec<u32> = (0..d.len() as u32).collect();
+                sorted.sort_unstable_by(|a, b| at(d.get(*a as usize)).cmp(at(d.get(*b as usize))));
+                let mut rank = vec![0u64; d.len()];
+                for w in 1..sorted.len() {
+                    let (a, b) = (sorted[w - 1] as usize, sorted[w] as usize);
+                    rank[b] = rank[a] + (at(d.get(a)) != at(d.get(b))) as u64;
+                }
+                let most = sorted.last().map_or(0, |i| rank[*i as usize]);
+                return Ranks { of: codes.iter().map(|c| rank[*c as usize]).collect(), bits: width(most), whole: true };
+            }
+            let head = |i| {
+                let s: &[u8] = at(v.get(i));
+                let mut w = [0u8; 8];
+                let n = s.len().min(8);
+                w[..n].copy_from_slice(&s[..n]);
+                u64::from_be_bytes(w)
+            };
+            Ranks { of: (0..v.len()).map(head).collect(), bits: 64, whole: false }
+        }
+    }
+}
+
+/// Every row's word, and whether rows of equal words are equal in every
+/// key.
+fn words(cols: &[&Col], keys: &[SortKey], rows: usize) -> (Vec<u128>, bool) {
+    let mut out = vec![0u128; rows];
+    let mut left = 128u32;
+    for (c, k) in cols.iter().zip(keys) {
+        let nulls = c.nulls.as_ref().filter(|n| n.iter().any(|x| *x));
+        if let Some(n) = nulls {
+            if left == 0 {
+                return (out, false);
+            }
+            left -= 1;
+            // A NULL's bit is the lower one when NULLs come first.
+            out.iter_mut().zip(n).for_each(|(w, n)| *w |= ((*n != k.nulls_first) as u128) << left);
+        }
+        let r = ranks(c);
+        let cut = r.bits.saturating_sub(left);
+        let bits = r.bits - cut;
+        let most = if r.bits == 64 { u64::MAX } else { (1 << r.bits) - 1 };
+        left -= bits;
+        // (A key of no bits, one value in every row, says nothing.)
+        for (i, (w, x)) in out.iter_mut().zip(&r.of).enumerate().take(if bits == 0 { 0 } else { rows }) {
+            let x = if nulls.is_some_and(|n| n[i]) {
+                0
+            } else if k.desc {
+                most - x
+            } else {
+                *x
+            };
+            *w |= ((x >> cut.min(63) >> (cut == 64) as u32) as u128) << left;
+        }
+        // Past a key that is not whole nothing may be decided.
+        if cut > 0 || !r.whole {
+            return (out, false);
+        }
+    }
+    (out, true)
+}

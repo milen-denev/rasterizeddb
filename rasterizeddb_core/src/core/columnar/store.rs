@@ -342,3 +342,28 @@ pub fn refreeze_soon(table: Arc<Table<crate::core::storage_providers::backend::D
         REFREEZING.lock().remove(&key);
     });
 }
+
+/// A table's segment file, open, kept between queries.
+pub struct KeptSegment<S> {
+    pub io: S,
+    /// The file's length and modification time when it was opened.
+    pub stamp: Option<(u64, std::time::SystemTime)>,
+    /// The chunks (by where they start) whose checksums were right. A chunk
+    /// is checked the first time this process reads it, not at every query;
+    /// a file changed since it was opened is opened, and checked, anew.
+    /// `RDB_COLUMNAR_CRC=always` checks every read.
+    pub sound: parking_lot::RwLock<std::collections::HashSet<u64>>,
+}
+
+impl<S> KeptSegment<S> {
+    /// Whether the chunk at `at` is still to be checked.
+    pub fn unchecked(&self, at: u64) -> bool {
+        static ALWAYS: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| std::env::var("RDB_COLUMNAR_CRC").is_ok_and(|v| v == "always"));
+        *ALWAYS || !self.sound.read().contains(&at)
+    }
+
+    pub fn checked(&self, at: u64) {
+        self.sound.write().insert(at);
+    }
+}

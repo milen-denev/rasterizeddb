@@ -196,7 +196,7 @@ pub struct Table<S: StorageIO> {
     /// the file's length and modification time it was opened at. It goes
     /// with the table, so a dropped table's file is not held open.
     #[cfg(feature = "columnar")]
-    pub columnar_seg: StdArc<parking_lot::Mutex<Option<(u64, std::time::SystemTime, StdArc<S>)>>>,
+    pub columnar_seg: StdArc<parking_lot::Mutex<Option<StdArc<crate::core::columnar::store::KeptSegment<S>>>>>,
     /// Held shared by every read and write, exclusively by full compaction.
     ///
     /// Incremental reclamation needs no such gate — it only ever hands out

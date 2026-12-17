@@ -565,19 +565,31 @@ pub fn header(chunk: &[u8]) -> Result<Header, String> {
     })
 }
 
+/// Whether a chunk is as [`encode`] wrote it, by its checksum.
+pub fn verify(chunk: &[u8]) -> Result<(), String> {
+    header(chunk)?;
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&chunk[..20]);
+    hasher.update(&chunk[HEADER_LEN..]);
+    if hasher.finalize() != u32::from_le_bytes(chunk[20..24].try_into().unwrap()) {
+        return Err("column chunk checksum mismatch".into());
+    }
+    Ok(())
+}
+
 /// Decodes a chunk [`encode`] wrote. Checks its CRC and every length.
 pub fn decode(chunk: &[u8]) -> Result<Column, String> {
+    verify(chunk)?;
+    decode_checked(chunk)
+}
+
+/// [`decode`] of a chunk whose checksum was [`verify`]ed. Every length is
+/// still checked.
+pub fn decode_checked(chunk: &[u8]) -> Result<Column, String> {
     let h = header(chunk)?;
     let has_nulls = chunk[6] == 1;
     let payload_len = u32::from_le_bytes(chunk[16..20].try_into().unwrap()) as usize;
-    let crc = u32::from_le_bytes(chunk[20..24].try_into().unwrap());
     let body = &chunk[HEADER_LEN..];
-    let mut hasher = crc32fast::Hasher::new();
-    hasher.update(&chunk[..20]);
-    hasher.update(body);
-    if hasher.finalize() != crc {
-        return Err("column chunk checksum mismatch".into());
-    }
     let rows = h.rows;
     let vlen = if has_nulls { rows.div_ceil(64) * 8 } else { 0 };
     if body.len() != vlen + payload_len {
@@ -804,20 +816,13 @@ mod tests {
 /// An integer chunk's values as `i64`, without the `i128` column [`decode`]
 /// builds: for the scan's filters and the engine's integer columns. `None`
 /// for a chunk of another class, or one whose values do not fit an `i64`.
-/// Checks the CRC and lengths as [`decode`] does.
+/// The caller has [`verify`]ed the chunk; every length is checked.
 pub fn decode_ints(chunk: &[u8]) -> Result<Option<(Vec<i64>, Option<Validity>)>, String> {
     let h = header(chunk)?;
     let Class::Int { width, signed, .. } = h.class else { return Ok(None) };
     let has_nulls = chunk[6] == 1;
     let payload_len = u32::from_le_bytes(chunk[16..20].try_into().unwrap()) as usize;
-    let crc = u32::from_le_bytes(chunk[20..24].try_into().unwrap());
     let body = &chunk[HEADER_LEN..];
-    let mut hasher = crc32fast::Hasher::new();
-    hasher.update(&chunk[..20]);
-    hasher.update(body);
-    if hasher.finalize() != crc {
-        return Err("column chunk checksum mismatch".into());
-    }
     let rows = h.rows;
     let vlen = if has_nulls { rows.div_ceil(64) * 8 } else { 0 };
     if body.len() != vlen + payload_len {
@@ -941,14 +946,7 @@ impl<'a> DictReader<'a> {
         }
         let has_nulls = chunk[6] == 1;
         let payload_len = u32::from_le_bytes(chunk[16..20].try_into().unwrap()) as usize;
-        let crc = u32::from_le_bytes(chunk[20..24].try_into().unwrap());
         let body = &chunk[HEADER_LEN..];
-        let mut hasher = crc32fast::Hasher::new();
-        hasher.update(&chunk[..20]);
-        hasher.update(body);
-        if hasher.finalize() != crc {
-            return Err("column chunk checksum mismatch".into());
-        }
         let rows = h.rows;
         let vlen = if has_nulls { rows.div_ceil(64) * 8 } else { 0 };
         if body.len() != vlen + payload_len {
@@ -1044,14 +1042,7 @@ impl<'a> IntReader<'a> {
         let Class::Int { width, signed, .. } = h.class else { return Ok(None) };
         let has_nulls = chunk[6] == 1;
         let payload_len = u32::from_le_bytes(chunk[16..20].try_into().unwrap()) as usize;
-        let crc = u32::from_le_bytes(chunk[20..24].try_into().unwrap());
         let body = &chunk[HEADER_LEN..];
-        let mut hasher = crc32fast::Hasher::new();
-        hasher.update(&chunk[..20]);
-        hasher.update(body);
-        if hasher.finalize() != crc {
-            return Err("column chunk checksum mismatch".into());
-        }
         let rows = h.rows;
         let vlen = if has_nulls { rows.div_ceil(64) * 8 } else { 0 };
         if body.len() != vlen + payload_len {

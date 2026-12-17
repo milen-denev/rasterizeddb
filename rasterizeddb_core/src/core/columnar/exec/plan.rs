@@ -482,7 +482,7 @@ impl<'a> Planner<'a> {
                     // One result per WITH query: its address in the statement
                     // names it for every reference (the scalar subqueries run
                     // before the statement read the same one).
-                    let shared = Plan::Shared { key: &cte.query as *const _ as usize, plan: std::sync::Arc::new(optimize(p.plan)) };
+                    let shared = Plan::Shared { key: &cte.query as *const _ as usize, plan: std::sync::Arc::new(super::prune::prune_all(optimize(p.plan))) };
                     return Ok(derived_rel(shared, &names, &qual));
                 }
                 let meta = self.catalog.get(&key).ok_or_else(|| format!("table {key} is not columnar"))?;

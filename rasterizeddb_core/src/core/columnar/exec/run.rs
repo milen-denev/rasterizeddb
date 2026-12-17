@@ -7,9 +7,11 @@ use std::sync::{Arc, Mutex};
 
 use hashbrown::HashMap;
 
-use super::expr::{BE, K, eval, eval_col, scalar_cmp, trim_pad};
+use super::expr::{BE, K, eval, eval_col, scalar_cmp};
 use super::keys::{Groups, IntTable, NONE, Pairs, RowTable, eval_cols, keep};
-use super::plan::{AggF, AggSpec, JoinKind, Plan, SortKey, TableMeta};
+use super::plan::{AggF, AggSpec, JoinKind, Plan, TableMeta};
+use super::prune::plain;
+use super::sort;
 use super::value::*;
 use crate::simds::cpu::kernels;
 use rasterizeddb_asm::table::KeyTable;
@@ -154,7 +156,7 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
             let shape = sorted.shape();
             let all = Batch::concat(run(sorted, ctx)?, &shape);
             let top = (*offset as usize).saturating_add(*limit as usize);
-            let idx = sort_idx(&all, keys, Some(top))?;
+            let idx = sort::order(&all, keys, Some(top))?;
             let idx: Vec<u32> = idx.into_iter().skip(*offset as usize).take(*limit as usize).collect();
             Ok(vec![all.gather(&idx)])
         }
@@ -183,7 +185,7 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
             let shape = input.shape();
             let batches = run(input, ctx)?;
             let all = Batch::concat(batches, &shape);
-            Ok(vec![sort(&all, keys)?])
+            Ok(vec![sort::sort(&all, keys)?])
         }
         // Grouped by every column, with nothing to add up.
         Plan::Distinct { input } => {
@@ -227,11 +229,11 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
                 // (A NULL among the right keys decides NOT IN: not left out.)
                 let tests = if kind == JoinKind::AntiNullAware { Vec::new() } else { key_tests(&table.table, &table.left, lkeys, rkeys) };
                 let s = stream(right, ctx, tests)?;
-                try_par((0..s.pieces).collect(), |i| (s.make)(i, &mut |b| table.take(b, rkeys, residual, &mut |_| Ok(()))))?;
+                try_par((0..s.pieces).collect(), |i| (s.make)(i, &mut |b| table.take(b, rkeys, residual, &[], &mut |_| Ok(()))))?;
                 if let Some(tail) = &s.tail {
-                    tail(&mut |b| table.take(b, rkeys, residual, &mut |_| Ok(())))?;
+                    tail(&mut |b| table.take(b, rkeys, residual, &[], &mut |_| Ok(())))?;
                 }
-                return Ok(vec![table.kept()]);
+                return Ok(vec![table.kept(&everything(&lshape, &[]))]);
             }
             let rb = run(right, ctx)?;
             join(lb, rb, &lshape, &rshape, kind, lkeys, rkeys, residual)
@@ -244,20 +246,33 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
 /// it is in cache, and nothing of it is kept whole.
 fn group_by(input: &Plan, keys: &[BE], aggs: &[AggSpec], ctx: &Ctx) -> Result<Vec<Batch>, String> {
     if !RAW.load(Ordering::Relaxed) && streams(input) {
-        if let Plan::Join { left, right, kind: JoinKind::Inner, lkeys, rkeys, residual: None } = input
-            && probes_left(left, right, JoinKind::Inner)
-            && let Some(out) = payload_later(left.shape().len(), lkeys, rkeys, keys, aggs)
-        {
-            let built = Built::new(Batch::concat(run(right, ctx)?, &right.shape()), rkeys)?;
-            let tests = key_tests(&built.table, &built.right, rkeys, lkeys);
-            if !built.table.unique {
-                let s = stream(left, ctx, tests)?.then(|b| built.probe(b, JoinKind::Inner, lkeys, None));
-                return aggregate_stream(&s, input.shape().len(), keys, aggs);
+        // The join below, past a projection of plain columns, and the keys
+        // and arguments as that has them.
+        let (below, keys_at, aggs_at) = match input {
+            Plan::Project { input, exprs } if plain(exprs).is_some() => {
+                let at = |e: &BE| e.remap(&|i| if let K::Col(j) = exprs[i].k { j } else { i });
+                let aggs_at = aggs.iter().map(|a| AggSpec { arg: a.arg.as_ref().map(at), ..a.clone() }).collect();
+                (&**input, keys.iter().map(at).collect(), aggs_at)
             }
+            p => (p, keys.to_vec(), aggs.to_vec()),
+        };
+        if let Plan::Join { left, right, kind: JoinKind::Inner, lkeys, rkeys, residual: None } = below
+            && keyed_agg(right, rkeys).is_none()
+            && probes_left(left, right, JoinKind::Inner)
+            && let (lshape, rshape) = (left.shape(), right.shape())
+            && let Some(out) = payload_later(lshape.len(), lkeys, rkeys, &keys_at, &aggs_at)
+        {
+            let built = Built::new(Batch::concat(run(right, ctx)?, &rshape), rkeys)?;
+            let tests = key_tests(&built.table, &built.right, rkeys, lkeys);
             let s = stream(left, ctx, tests)?;
-            let grouped = aggregate_stream(&s, left.shape().len(), lkeys, aggs)?;
+            if !built.table.unique {
+                let emit = everything(&lshape, &rshape);
+                let s = s.then(|b| built.probe(b, JoinKind::Inner, lkeys, None, &emit));
+                return aggregate_stream(&s, emit.len(), &keys_at, &aggs_at);
+            }
+            let grouped = aggregate_stream(&s, lshape.len(), lkeys, &aggs_at)?;
             let at: Vec<BE> = lkeys.iter().enumerate().map(|(i, k)| BE::col(i, k.ty, k.db.clone())).collect();
-            return try_par(grouped, |b| project(built.probe(b, JoinKind::Inner, &at, None)?, &out));
+            return try_par(grouped, |b| built.probe(b, JoinKind::Inner, &at, None, &out));
         }
         let s = stream(input, ctx, Vec::new())?;
         return aggregate_stream(&s, input.shape().len(), keys, aggs);
@@ -273,7 +288,7 @@ fn group_by(input: &Plan, keys: &[BE], aggs: &[AggSpec], ctx: &Ctx) -> Result<Ve
 /// a row. The answer says how the group's keys and the aggregates are then
 /// found in the join of the groups (keys, aggregates) with the right side;
 /// `None` when the query is another.
-fn payload_later(width: usize, lkeys: &[BE], rkeys: &[BE], keys: &[BE], aggs: &[AggSpec]) -> Option<Vec<BE>> {
+fn payload_later(width: usize, lkeys: &[BE], rkeys: &[BE], keys: &[BE], aggs: &[AggSpec]) -> Option<Emit> {
     let int = |k: &BE| matches!(k, BE { k: K::Col(_), ty: Ty::Int | Ty::Date | Ty::Ts, .. });
     if keys.len() < 2 || !lkeys.iter().chain(rkeys).all(int) {
         return None;
@@ -295,9 +310,9 @@ fn payload_later(width: usize, lkeys: &[BE], rkeys: &[BE], keys: &[BE], aggs: &[
             c if c >= width => first + c - width,
             c => lkeys.iter().position(|l| col(l) == Some(c))?,
         };
-        out.push(BE::col(at, k.ty, k.db.clone()));
+        out.push((at, k.db.clone()));
     }
-    out.extend(aggs.iter().enumerate().map(|(j, a)| BE::col(lkeys.len() + j, a.ty, a.db.clone())));
+    out.extend(aggs.iter().enumerate().map(|(j, a)| (lkeys.len() + j, a.db.clone())));
     Some(out)
 }
 
@@ -420,7 +435,7 @@ fn project(b: Batch, exprs: &[BE]) -> Result<Batch, String> {
 
 // ----------------------------------------------------------------- scan
 
-type Seg = crate::core::storage_providers::backend::DbStorageProvider;
+type KeptSegment = crate::core::columnar::store::KeptSegment<crate::core::storage_providers::backend::DbStorageProvider>;
 
 /// `RDB_COLUMNAR_FUSE=0`: every operator takes its input whole.
 static RAW: std::sync::LazyLock<AtomicBool> = std::sync::LazyLock::new(|| {
@@ -521,32 +536,59 @@ fn streams(plan: &Plan) -> bool {
 /// `plan` (one that [`streams`]) in pieces. Rows failing `tests`, on its
 /// output columns, may be left out: whoever passes them drops such rows
 /// anyway.
-fn stream<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>) -> Result<Stream<'a>, String> {
+fn stream<'a>(plan: &'a Plan, ctx: &'a Ctx, tests: Vec<KeyTest>) -> Result<Stream<'a>, String> {
+    if let Plan::Project { input, exprs } = plan {
+        let tests = tests
+            .into_iter()
+            .filter_map(|t| match exprs[t.col].k {
+                K::Col(col) => Some(KeyTest { col, ..t }),
+                _ => None,
+            })
+            .collect();
+        return match plain(exprs) {
+            // What a scan or a join makes for itself is not handed on.
+            Some(emit) if matches!(&**input, Plan::Scan { .. } | Plan::Join { .. }) => stream_of(input, ctx, tests, emit),
+            _ => Ok(stream(input, ctx, tests)?.then(|b| project(b, exprs))),
+        };
+    }
+    let all = plan.shape().into_iter().enumerate().map(|(i, (_, db))| (i, db)).collect();
+    stream_of(plan, ctx, tests, all)
+}
+
+/// The columns of its output a node hands on, with the type each goes out
+/// as.
+type Emit = Vec<(usize, crate::core::db_type::DbType)>;
+
+/// [`stream`] of a node of which only the columns `emit` are asked. `tests`
+/// are on all it has.
+fn stream_of<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>, emit: Emit) -> Result<Stream<'a>, String> {
     Ok(match plan {
         Plan::Scan { table, cols, filter } => {
             let seg = segment(table, ctx);
             let live: Vec<&crate::core::columnar::group::GroupMeta> =
-                table.groups.iter().filter(|g| filter.as_ref().is_none_or(|f| !pruned(f, g, table, cols))).collect();
+                table
+                    .groups
+                    .iter()
+                    .filter(|g| filter.as_ref().is_none_or(|f| !pruned(f, g, table, cols)))
+                    .filter(|g| {
+                        // A join's keys all outside the group's own.
+                        tests.iter().all(|t| match (int_range(t.col, g, table, cols), t.table.range()) {
+                            (Some((lo, hi)), Some((a, b))) => lo <= b as i128 && hi >= a as i128,
+                            (_, None) => false,
+                            _ => true,
+                        })
+                    })
+                    .collect();
             let mut conjuncts: Vec<BE> = Vec::new();
             if let Some(f) = filter {
                 flatten_and(f, &mut conjuncts);
             }
             // The fewest keys first.
             tests.sort_by_key(|t| t.table.len());
-            Stream::new(live.len(), move |i, sink| scan_group(table, cols, &conjuncts, &tests, &*seg, live[i], ctx, sink))
+            Stream::new(live.len(), move |i, sink| scan_group(table, cols, &conjuncts, &tests, &emit, &seg, live[i], ctx, sink))
         }
         Plan::Filter { input, pred } => {
             stream(input, ctx, tests)?.then(|b| filter_batch(&b, pred))
-        }
-        Plan::Project { input, exprs } => {
-            let tests = tests
-                .into_iter()
-                .filter_map(|t| match exprs[t.col].k {
-                    K::Col(col) => Some(KeyTest { col, ..t }),
-                    _ => None,
-                })
-                .collect();
-            stream(input, ctx, tests)?.then(|b| project(b, exprs))
         }
         // The left (probe) side in pieces: the table over the right side is
         // made first, and each piece probes it as it is made.
@@ -561,7 +603,7 @@ fn stream<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>) -> Result<S
             if matches!(kind, JoinKind::Inner | JoinKind::Semi) {
                 tests.extend(key_tests(&built.table, &built.right, rkeys, lkeys));
             }
-            stream(left, ctx, tests)?.then(move |b| built.probe(b, kind, lkeys, residual.as_ref()))
+            stream(left, ctx, tests)?.then(move |b| built.probe(b, kind, lkeys, residual.as_ref(), &emit))
         }
         // Only the right side in pieces: the table over the left, if that
         // is the smaller.
@@ -575,7 +617,7 @@ fn stream<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>) -> Result<S
             let (kind, residual) = (*kind, residual.as_ref());
             if left_rows >= stream_rows(right) {
                 let built = Built::new(Batch::concat(run(right, ctx)?, &right.shape()), rkeys)?;
-                return Ok(pieces_of(lb).then(move |b| built.probe(b, kind, lkeys, residual)));
+                return Ok(pieces_of(lb).then(move |b| built.probe(b, kind, lkeys, residual, &emit)));
             }
             let table = Arc::new(LeftTable::new(Batch::concat(lb, &lshape), lkeys, kind)?);
             let width = lshape.len();
@@ -584,16 +626,16 @@ fn stream<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>) -> Result<S
             tests.extend(key_tests(&table.table, &table.left, lkeys, rkeys));
             let right_side = stream(right, ctx, tests)?;
             let (of_right, rshape) = (right_side.tail, right.shape());
-            let (make, t) = (right_side.make, table.clone());
+            let (make, t, e) = (right_side.make, table.clone(), emit.clone());
             Stream {
                 pieces: right_side.pieces,
-                make: Box::new(move |i, sink| make(i, &mut |b| t.take(b, rkeys, residual, sink))),
+                make: Box::new(move |i, sink| make(i, &mut |b| t.take(b, rkeys, residual, &e, sink))),
                 tail: Some(Box::new(move |sink| {
                     if let Some(tail) = &of_right {
-                        tail(&mut |b| table.take(b, rkeys, residual, sink))?;
+                        tail(&mut |b| table.take(b, rkeys, residual, &emit, sink))?;
                     }
                     if kind == JoinKind::Left {
-                        let lone = table.alone(&rshape);
+                        let lone = table.alone(&rshape, &emit);
                         if lone.rows > 0 {
                             return sink(lone);
                         }
@@ -657,8 +699,7 @@ fn stream_rows(plan: &Plan) -> usize {
 /// The segment file of a table's row groups: the table's kept reader
 /// while the file has the length and modification time it was opened at,
 /// else a new one (kept in its place).
-fn segment(table: &TableMeta, ctx: &Ctx) -> std::sync::Arc<Seg> {
-    use crate::core::storage_providers::traits::StorageIO;
+fn segment(table: &TableMeta, ctx: &Ctx) -> Arc<KeptSegment> {
     let io_schema = table.table.io_schema.clone();
     let seg_name = crate::core::torn_tail::sidecar_name(&*io_schema, crate::core::columnar::store::SEG_SUFFIX);
     let stamp = io_schema
@@ -667,14 +708,15 @@ fn segment(table: &TableMeta, ctx: &Ctx) -> std::sync::Arc<Seg> {
         .and_then(|p| std::fs::metadata(p).ok())
         .and_then(|m| Some((m.len(), m.modified().ok()?)));
     let kept = &table.table.columnar_seg;
-    if let Some((len, at)) = stamp
-        && let Some((l, a, seg)) = &*kept.lock()
-        && (*l, *a) == (len, at)
+    if stamp.is_some()
+        && let Some(seg) = &*kept.lock()
+        && seg.stamp == stamp
     {
         return seg.clone();
     }
-    let seg = std::sync::Arc::new(ctx.handle.block_on(io_schema.create_new(seg_name)));
-    *kept.lock() = stamp.map(|(len, at)| (len, at, seg.clone()));
+    let io = ctx.handle.block_on(io_schema.create_new(seg_name));
+    let seg = Arc::new(KeptSegment { io, stamp, sound: Default::default() });
+    *kept.lock() = stamp.map(|_| seg.clone());
     seg
 }
 
@@ -767,7 +809,8 @@ fn scan_group(
     cols: &[usize],
     conjuncts: &[BE],
     tests: &[KeyTest],
-    seg: &Seg,
+    emit: &[(usize, crate::core::db_type::DbType)],
+    seg: &KeptSegment,
     g: &crate::core::columnar::group::GroupMeta,
     ctx: &Ctx,
     sink: &mut Sink<'_>,
@@ -779,19 +822,24 @@ fn scan_group(
                 Some(k) => {
                     let m = &g.columns[k];
                     let at = g.seg_offset + m.offset as u64;
-                    Some(match seg.try_borrow_range(at, m.len as usize) {
+                    let bytes = match seg.io.try_borrow_range(at, m.len as usize) {
                         Some(b) => Bytes::Map(b),
                         None => {
                             let mut v = vec![0u8; m.len as usize];
                             let mut read = [(at, v.as_mut_slice())];
-                            if !seg.try_read_vectored_sync(&mut read) {
+                            if !seg.io.try_read_vectored_sync(&mut read) {
                                 ctx.handle
-                                    .block_on(seg.read_vectored(&mut read))
+                                    .block_on(seg.io.read_vectored(&mut read))
                                     .map_err(|e| format!("reading row groups: {e}"))?;
                             }
                             Bytes::Read(v)
                         }
-                    })
+                    };
+                    if seg.unchecked(at) {
+                        chunk::verify(&bytes).map_err(|e| format!("{}.{}: {e}", table.name, table.fields[c].name))?;
+                        seg.checked(at);
+                    }
+                    Some(bytes)
                 }
                 None => None,
             });
@@ -936,7 +984,34 @@ fn scan_group(
             }
         }
     }
-    let rest = later;
+    // One over a text column of its own strings: the chunk's at once, as
+    // they lie, where most rows are still in question.
+    let mut whole: Vec<Option<Col>> = vec![None; cols.len()];
+    let mut rest: Vec<&BE> = Vec::with_capacity(later.len());
+    for c in later {
+        let mut used = Vec::new();
+        c.columns(&mut used);
+        let left = mask.as_ref().map_or(n, |m| m.iter().map(|w| w.count_ones() as usize).sum());
+        let [j] = used[..] else {
+            rest.push(c);
+            continue;
+        };
+        let f = &table.fields[cols[j]];
+        if f.ty != Ty::Str || left < n / 4 {
+            rest.push(c);
+            continue;
+        }
+        if whole[j].is_none() {
+            whole[j] = Some(whole_col(f, &bufs[2 * j], &bufs[2 * j + 1], n).map_err(|e| format!("{}.{}: {e}", table.name, f.name))?);
+        }
+        let one = Batch::new(vec![whole[j].take().expect("just set")], n);
+        let pass = mask_of(&*eval_col(&c.remap(&|_| 0), &one)?)?;
+        whole[j] = one.cols.into_iter().next();
+        let m = mask.get_or_insert_with(all);
+        for (w, pass) in m.iter_mut().zip(pass.chunks(64)) {
+            *w &= pass.iter().enumerate().fold(0u64, |b, (i, p)| b | (*p as u64) << i);
+        }
+    }
     // Keys a join above asks for: rows whose key it has none of are not
     // read further. A test that lets most rows by is given up.
     for t in tests {
@@ -951,6 +1026,26 @@ fn scan_group(
             let part = &mut m[start / 64..(start + len).div_ceil(64)];
             let before: u32 = part.iter().map(|w| w.count_ones()).sum();
             if before == 0 {
+                continue;
+            }
+            // Few rows left of these: theirs alone.
+            if (before as usize) * 8 < len
+                && let Some(r) = &readers[t.col]
+                && r.validity().is_none()
+            {
+                let mut at: Vec<u32> = Vec::with_capacity(before as usize);
+                vec64::positions(kernels(), part, len, &mut at);
+                at.iter_mut().for_each(|i| *i += start as u32);
+                buf.clear();
+                r.gather(&at, &mut buf).map_err(|e| format!("{}.{}: {e}", table.name, table.fields[cols[t.col]].name))?;
+                let held = &mut holds[..at.len().div_ceil(64)];
+                t.table.contains(&buf, held);
+                part.iter_mut().for_each(|w| *w = 0);
+                for (i, r) in at.iter().enumerate().filter(|(i, _)| held[i / 64] >> (i % 64) & 1 == 1) {
+                    let _ = i;
+                    let r = *r as usize - start;
+                    part[r / 64] |= 1 << (r % 64);
+                }
                 continue;
             }
             let (keys, validity) = match &readers[t.col] {
@@ -989,32 +1084,24 @@ fn scan_group(
         [one] => Some((*one).clone()),
         _ => Some(BE::new(super::expr::K::And(rest.into_iter().cloned().collect()), Ty::Bool)),
     };
-    // Columns none of the readers above take, decoded whole.
-    let mut whole: Vec<Option<Col>> = Vec::with_capacity(cols.len());
+    // Columns none of the readers above take, decoded whole; none that only
+    // the mask was made from.
+    let mut wanted = vec![false; cols.len()];
+    emit.iter().for_each(|(i, _)| wanted[*i] = true);
+    let mut used = Vec::new();
+    pred.iter().for_each(|p| p.columns(&mut used));
+    used.iter().for_each(|i| wanted[*i] = true);
     for (j, &c) in cols.iter().enumerate() {
         let f = &table.fields[c];
-        if readers[j].is_some() || open_text(table, cols, &bufs, j, &mut text_tried, &mut texts)? || decode_raw(j, &bufs, &mut raw)? {
-            whole.push(None);
+        if !wanted[j]
+            || whole[j].is_some()
+            || readers[j].is_some()
+            || open_text(table, cols, &bufs, j, &mut text_tried, &mut texts)?
+            || decode_raw(j, &bufs, &mut raw)?
+        {
             continue;
         }
-        let mut col = match &bufs[2 * j] {
-            Some(bytes) => {
-                let c = chunk::decode(bytes).map_err(|e| format!("{}.{}: {e}", table.name, f.name))?;
-                from_chunk_owned(c, f.class, f.ty, &f.db, f.scale)?
-            }
-            None => Col::repeat(&Scalar::Null, f.ty, f.db.clone(), n),
-        };
-        if let Some(bytes) = &bufs[2 * j + 1] {
-            let flags = chunk::decode(bytes).map_err(|e| format!("{}.{}: {e}", table.name, f.name))?;
-            if let chunk::Data::Int(v) = &flags.data {
-                let mut nulls = col.nulls.take().unwrap_or_else(|| vec![false; n]);
-                for (i, x) in v.iter().enumerate().take(n) {
-                    nulls[i] |= *x != 0;
-                }
-                col.nulls = nulls.iter().any(|x| *x).then_some(nulls);
-            }
-        }
-        whole.push(Some(col));
+        whole[j] = Some(whole_col(f, &bufs[2 * j], &bufs[2 * j + 1], n).map_err(|e| format!("{}.{}: {e}", table.name, f.name))?);
     }
     let mut buf: Vec<i64> = Vec::new();
     let mut near: Vec<u32> = Vec::new();
@@ -1040,6 +1127,10 @@ fn scan_group(
         let mut out = Vec::with_capacity(cols.len());
         for (j, &c) in cols.iter().enumerate() {
             let f = &table.fields[c];
+            if !wanted[j] {
+                out.push(Col { ty: f.ty, db: f.db.clone(), data: Data::empty(f.ty, 0), nulls: None });
+                continue;
+            }
             let err = |e: String| format!("{}.{}: {e}", table.name, f.name);
             let (data, nulls) = if let Some(r) = &readers[j] {
                 let v = match (&pick, span) {
@@ -1085,16 +1176,39 @@ fn scan_group(
             };
             out.push(Col { ty: f.ty, db: f.db.clone(), data, nulls });
         }
-        let b = Batch::new(out, len);
+        // (Not `Batch::new`: the columns not wanted are empty.)
+        let b = Batch { cols: out, rows: len };
         let b = match &pred {
-            Some(p) => filter_batch(&b, p)?,
-            None => b,
+            Some(p) => {
+                let pass = mask_of(&*eval_col(p, &b)?)?;
+                emitted(b, emit).filter(&pass)
+            }
+            None => emitted(b, emit),
         };
         if b.rows > 0 {
             sink(b)?;
         }
     }
     Ok(())
+}
+
+/// A chunk decoded whole, `flags` its column's NULLs where those are kept
+/// beside it; a group without the column has NULLs.
+fn whole_col(f: &super::plan::FieldMeta, bytes: &Option<Bytes>, flags: &Option<Bytes>, n: usize) -> Result<Col, String> {
+    let mut col = match bytes {
+        Some(bytes) => from_chunk_owned(chunk::decode_checked(bytes)?, f.class, f.ty, &f.db, f.scale)?,
+        None => Col::repeat(&Scalar::Null, f.ty, f.db.clone(), n),
+    };
+    if let Some(bytes) = flags
+        && let chunk::Data::Int(v) = &chunk::decode_checked(bytes)?.data
+    {
+        let mut nulls = col.nulls.take().unwrap_or_else(|| vec![false; n]);
+        for (i, x) in v.iter().enumerate().take(n) {
+            nulls[i] |= *x != 0;
+        }
+        col.nulls = nulls.iter().any(|x| *x).then_some(nulls);
+    }
+    Ok(col)
 }
 
 /// A column's stored integers as the engine's: a DECIMAL at its own scale.
@@ -1149,27 +1263,31 @@ fn raw_pred(e: &BE, table: &TableMeta, cols: &[usize]) -> Option<RawPred> {
     Some(RawPred::Cmp { col: *i, op, k })
 }
 
+/// The least and the greatest value of the scan's column `i` in a group,
+/// where its statistics say: a DECIMAL's at the engine's scale.
+fn int_range(i: usize, g: &crate::core::columnar::group::GroupMeta, table: &TableMeta, cols: &[usize]) -> Option<(i128, i128)> {
+    let f = &table.fields[*cols.get(i)?];
+    if f.null_flag.is_some() || !matches!(f.ty, Ty::Int | Ty::Dec | Ty::Date | Ty::Ts) {
+        return None;
+    }
+    let k = g.fields.iter().position(|w| *w == f.write_order)?;
+    let (lo, hi) = g.columns[k].stats.int_range?;
+    // Stored at the column's own places; constants are at the engine's.
+    if f.ty == Ty::Dec && f.scale != DEC_SCALE {
+        if f.scale > DEC_SCALE {
+            return None;
+        }
+        let m = 10i128.pow(DEC_SCALE - f.scale);
+        return Some((lo.checked_mul(m)?, hi.checked_mul(m)?));
+    }
+    Some((lo, hi))
+}
+
 /// Whether a group's statistics prove no row of it passes `filter`: some
 /// conjunct compares a column with a constant its min and max rule out.
 fn pruned(filter: &BE, g: &crate::core::columnar::group::GroupMeta, table: &TableMeta, cols: &[usize]) -> bool {
-    use super::expr::{Cmp, K};
-    let range = |i: usize| -> Option<(i128, i128)> {
-        let f = &table.fields[*cols.get(i)?];
-        if f.null_flag.is_some() || !matches!(f.ty, Ty::Int | Ty::Dec | Ty::Date | Ty::Ts) {
-            return None;
-        }
-        let k = g.fields.iter().position(|w| *w == f.write_order)?;
-        let (lo, hi) = g.columns[k].stats.int_range?;
-        // Stored at the column's own places; constants are at the engine's.
-        if f.ty == Ty::Dec && f.scale != DEC_SCALE {
-            if f.scale > DEC_SCALE {
-                return None;
-            }
-            let m = 10i128.pow(DEC_SCALE - f.scale);
-            return Some((lo.checked_mul(m)?, hi.checked_mul(m)?));
-        }
-        Some((lo, hi))
-    };
+    use super::expr::Cmp;
+    let range = |i: usize| int_range(i, g, table, cols);
     let constant = |s: &Scalar| -> Option<i128> {
         match s {
             Scalar::Int(v) => Some(*v as i128),
@@ -1237,19 +1355,24 @@ fn join(
     // A semi, anti or left join with a small left side (customers
     // left-joined to their orders): the table is made over the left, and
     // the right side marks which of it is matched.
+    let emit = if matches!(kind, JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware) {
+        everything(lshape, &[])
+    } else {
+        everything(lshape, rshape)
+    };
     let left_rows: usize = lb.iter().map(|b| b.rows).sum();
     let right_rows: usize = rb.iter().map(|b| b.rows).sum();
     if !matches!(kind, JoinKind::Inner | JoinKind::Cross) && left_rows < right_rows {
         let table = LeftTable::new(Batch::concat(lb, lshape), lkeys, kind)?;
         let mut out = try_par(rb, |b| {
             let mut out = Vec::new();
-            table.take(b, rkeys, residual, &mut |b| {
+            table.take(b, rkeys, residual, &emit, &mut |b| {
                 out.push(b);
                 Ok(())
             })?;
             Ok(out)
         })?;
-        out.push(vec![if kind == JoinKind::Left { table.alone(rshape) } else { table.kept() }]);
+        out.push(vec![if kind == JoinKind::Left { table.alone(rshape, &emit) } else { table.kept(&emit) }]);
         return Ok(out.into_iter().flatten().collect());
     }
     let right = Batch::concat(rb, rshape);
@@ -1271,7 +1394,51 @@ fn join(
     if kind == JoinKind::AntiNullAware && built.table.nulls.is_some() {
         return Ok(Vec::new());
     }
-    try_par(lb, |left| built.probe(left, kind, lkeys, residual))
+    try_par(lb, |left| built.probe(left, kind, lkeys, residual, &emit))
+}
+
+/// Every column of one shape and then another.
+fn everything(
+    left: &[(Ty, crate::core::db_type::DbType)],
+    right: &[(Ty, crate::core::db_type::DbType)],
+) -> Emit {
+    left.iter().chain(right).enumerate().map(|(i, (_, db))| (i, db.clone())).collect()
+}
+
+/// The columns `emit` of `left`'s rows `li` beside `right`'s rows `ri`
+/// ([`NONE`]: none, all NULL).
+fn joined(
+    left: &Batch,
+    li: &[u32],
+    right: &Batch,
+    ri: &[u32],
+    emit: &[(usize, crate::core::db_type::DbType)],
+) -> Batch {
+    let width = left.cols.len();
+    let cols = emit
+        .iter()
+        .map(|(i, db)| {
+            let c = if *i < width { left.cols[*i].gather(li) } else { right.cols[*i - width].gather_opt(ri) };
+            Col { db: db.clone(), ..c }
+        })
+        .collect();
+    Batch::new(cols, li.len())
+}
+
+/// `b`'s columns `emit` (those named once moved, not copied).
+fn emitted(b: Batch, emit: &[(usize, crate::core::db_type::DbType)]) -> Batch {
+    let rows = b.rows;
+    let mut src: Vec<Option<Col>> = b.cols.into_iter().map(Some).collect();
+    let cols = emit
+        .iter()
+        .enumerate()
+        .map(|(n, (i, db))| {
+            let again = emit[n + 1..].iter().any(|(j, _)| j == i);
+            let c = if again { src[*i].clone() } else { src[*i].take() };
+            Col { db: db.clone(), ..c.expect("taken at its last use") }
+        })
+        .collect();
+    Batch::new(cols, rows)
 }
 
 /// Batches already made, as a stream of one piece each.
@@ -1311,7 +1478,14 @@ impl Built {
     }
 
     /// One left batch joined to the table.
-    fn probe(&self, left: Batch, kind: JoinKind, lkeys: &[BE], residual: Option<&BE>) -> Result<Batch, String> {
+    fn probe(
+        &self,
+        left: Batch,
+        kind: JoinKind,
+        lkeys: &[BE],
+        residual: Option<&BE>,
+        emit: &[(usize, crate::core::db_type::DbType)],
+    ) -> Result<Batch, String> {
         let right = &self.right;
         let Pairs { probe: mut li, build: mut ri, nulls } = self.table.pairs(right, &left, lkeys)?;
         if let Some(res) = residual {
@@ -1319,14 +1493,18 @@ impl Built {
         }
         Ok(match kind {
             JoinKind::Inner => {
+                if !self.table.unique || li.len() != left.rows {
+                    return Ok(joined(&left, &li, right, &ri, emit));
+                }
                 // Each left row once, in order: the left columns as they are.
-                let mut cols: Vec<Col> = if self.table.unique && li.len() == left.rows {
-                    left.cols
-                } else {
-                    left.cols.iter().map(|c| c.gather(&li)).collect()
-                };
-                cols.extend(right.cols.iter().map(|c| c.gather(&ri)));
-                Batch::new(cols, li.len())
+                let width = left.cols.len();
+                let rows = left.rows;
+                let mut all = left.cols;
+                all.extend(right.cols.iter().enumerate().map(|(j, c)| {
+                    if emit.iter().any(|(i, _)| *i == width + j) { c.gather(&ri) } else { c.gather(&[]) }
+                }));
+                // (Not `Batch::new`: the columns not asked for are empty.)
+                emitted(Batch { cols: all, rows }, emit)
             }
             JoinKind::Left => {
                 let (mut l2, mut r2) = (Vec::with_capacity(li.len()), Vec::with_capacity(li.len()));
@@ -1342,9 +1520,7 @@ impl Built {
                         k += 1;
                     }
                 }
-                let mut cols: Vec<Col> = left.cols.iter().map(|c| c.gather(&l2)).collect();
-                cols.extend(right.cols.iter().map(|c| c.gather_opt(&r2)));
-                Batch::new(cols, l2.len())
+                joined(&left, &l2, right, &r2, emit)
             }
             JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware => {
                 let mut kept = vec![kind != JoinKind::Semi; left.rows];
@@ -1357,7 +1533,7 @@ impl Built {
                 {
                     kept.iter_mut().zip(n).for_each(|(k, n)| *k &= !n);
                 }
-                left.filter(&kept)
+                emitted(left, emit).filter(&kept)
             }
             JoinKind::Cross => unreachable!(),
         })
@@ -1394,12 +1570,19 @@ impl LeftTable {
 
     /// Takes a batch of the right side: an inner or a left join's pairs go
     /// to `sink`.
-    fn take(&self, b: Batch, rkeys: &[BE], residual: Option<&BE>, sink: &mut Sink<'_>) -> Result<(), String> {
+    fn take(
+        &self,
+        b: Batch,
+        rkeys: &[BE],
+        residual: Option<&BE>,
+        emit: &[(usize, crate::core::db_type::DbType)],
+        sink: &mut Sink<'_>,
+    ) -> Result<(), String> {
         if b.rows == 0 {
             return Ok(());
         }
         let left = &self.left;
-        let emit = matches!(self.kind, JoinKind::Inner | JoinKind::Left);
+        let pairs = matches!(self.kind, JoinKind::Inner | JoinKind::Left);
         let Pairs { probe: mut ri, build: mut li, nulls } = self.table.pairs(left, &b, rkeys)?;
         // Written only when it changes: the line stays shared.
         let set = |flag: &AtomicBool| {
@@ -1412,7 +1595,7 @@ impl LeftTable {
             set(&self.right_null);
         }
         if let Some(res) = residual {
-            if !emit {
+            if !pairs {
                 // What has a match needs no second one.
                 let open: Vec<bool> = li.iter().map(|l| !self.matched[*l as usize].load(Ordering::Relaxed)).collect();
                 keep(&open, &mut li, &mut ri);
@@ -1424,39 +1607,34 @@ impl LeftTable {
         if !self.matched.is_empty() {
             li.iter().for_each(|l| set(&self.matched[*l as usize]));
         }
-        if !emit || li.is_empty() {
+        if !pairs || li.is_empty() {
             return Ok(());
         }
-        let mut cols: Vec<Col> = left.cols.iter().map(|c| c.gather(&li)).collect();
-        cols.extend(b.cols.iter().map(|c| c.gather(&ri)));
-        sink(Batch::new(cols, li.len()))
+        sink(joined(left, &li, &b, &ri, emit))
     }
 
     /// A left join's rows without a match, once every batch was taken.
-    fn alone(&self, rshape: &[(Ty, crate::core::db_type::DbType)]) -> Batch {
+    fn alone(&self, rshape: &[(Ty, crate::core::db_type::DbType)], emit: &[(usize, crate::core::db_type::DbType)]) -> Batch {
         let lone: Vec<u32> = (0..self.left.rows as u32).filter(|i| !self.matched[*i as usize].load(Ordering::Relaxed)).collect();
-        let mut cols: Vec<Col> = self.left.cols.iter().map(|c| c.gather(&lone)).collect();
-        cols.extend(rshape.iter().map(|(ty, db)| Col::repeat(&Scalar::Null, *ty, db.clone(), lone.len())));
-        Batch::new(cols, lone.len())
+        let none = Batch::concat(Vec::new(), rshape);
+        joined(&self.left, &lone, &none, &vec![NONE; lone.len()], emit)
     }
 
     /// The left rows a semi or an anti join keeps, once every batch was
     /// taken.
-    fn kept(&self) -> Batch {
+    fn kept(&self, emit: &[(usize, crate::core::db_type::DbType)]) -> Batch {
         let aware = self.kind == JoinKind::AntiNullAware;
-        if aware && self.right_null.load(Ordering::Relaxed) {
-            return self.left.gather(&[]);
-        }
+        let nothing = aware && self.right_null.load(Ordering::Relaxed);
         let semi = self.kind == JoinKind::Semi;
         // NOT IN of a NULL is not true, unless there is nothing to be in.
         let nulls = self.table.nulls.as_ref().filter(|_| aware && self.right_rows.load(Ordering::Relaxed));
-        let kept: Vec<bool> = self
-            .matched
-            .iter()
-            .enumerate()
-            .map(|(i, m)| m.load(Ordering::Relaxed) == semi && !nulls.is_some_and(|n| n[i]))
+        let kept: Vec<u32> = (0..self.matched.len() as u32)
+            .filter(|i| {
+                let i = *i as usize;
+                !nothing && self.matched[i].load(Ordering::Relaxed) == semi && !nulls.is_some_and(|n| n[i])
+            })
             .collect();
-        self.left.filter(&kept)
+        joined(&self.left, &kept, &Batch::default(), &[], emit)
     }
 }
 
@@ -2529,73 +2707,4 @@ fn finish_groups(total: Partial, keys: &[BE], aggs: &[AggSpec]) -> Result<Batch,
         cols.push(acc.finish(spec)?);
     }
     Ok(Batch::new(cols, groups))
-}
-
-// ----------------------------------------------------------------- sort
-
-fn sort(b: &Batch, keys: &[SortKey]) -> Result<Batch, String> {
-    Ok(b.gather(&sort_idx(b, keys, None)?))
-}
-
-/// The row order of `b` under `keys` (ties in input order); with `top`, only
-/// the first `top` positions are in order and the rest are left out.
-fn sort_idx(b: &Batch, keys: &[SortKey], top: Option<usize>) -> Result<Vec<u32>, String> {
-    let kc: Vec<Col> = keys.iter().map(|k| eval(&k.e, b).map(|v| v.into_col(b.rows))).collect::<Result<_, _>>()?;
-    let mut idx: Vec<u32> = (0..b.rows as u32).collect();
-    let cmp = |&x: &u32, &y: &u32| {
-        for (k, c) in keys.iter().zip(&kc) {
-            let (x, y) = (x as usize, y as usize);
-            let (nx, ny) = (c.is_null(x), c.is_null(y));
-            let o = match (nx, ny) {
-                (true, true) => std::cmp::Ordering::Equal,
-                (true, false) => {
-                    if k.nulls_first {
-                        std::cmp::Ordering::Less
-                    } else {
-                        std::cmp::Ordering::Greater
-                    }
-                }
-                (false, true) => {
-                    if k.nulls_first {
-                        std::cmp::Ordering::Greater
-                    } else {
-                        std::cmp::Ordering::Less
-                    }
-                }
-                (false, false) => {
-                    let o = match &c.data {
-                        Data::I64(v) => v[x].cmp(&v[y]),
-                        Data::I128(v) => v[x].cmp(&v[y]),
-                        Data::D64(v, _) => v[x].cmp(&v[y]),
-                        Data::F64(v) => v[x].total_cmp(&v[y]),
-                        Data::Bool(v) => v[x].cmp(&v[y]),
-                        Data::Str(v) => {
-                            if padded(&c.db) {
-                                trim_pad(v.get(x)).cmp(trim_pad(v.get(y)))
-                            } else {
-                                v.get(x).cmp(v.get(y))
-                            }
-                        }
-                    };
-                    if k.desc { o.reverse() } else { o }
-                }
-            };
-            if o != std::cmp::Ordering::Equal {
-                return o;
-            }
-        }
-        x.cmp(&y)
-    };
-    match top {
-        Some(n) if n < idx.len() => {
-            if n == 0 {
-                return Ok(Vec::new());
-            }
-            idx.select_nth_unstable_by(n - 1, cmp);
-            idx.truncate(n);
-            idx.sort_unstable_by(cmp);
-        }
-        _ => idx.sort_unstable_by(cmp),
-    }
-    Ok(idx)
 }

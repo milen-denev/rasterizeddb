@@ -13,7 +13,9 @@ pub mod expr;
 mod keys;
 pub mod plan;
 mod pool;
+mod prune;
 pub mod run;
+mod sort;
 pub mod value;
 
 use std::collections::HashSet;
@@ -178,7 +180,7 @@ async fn answer(database: &Arc<Database>, sql: &str, given: Option<Scales>) -> O
             Ok(p) => p,
             Err(e) => return decline(&sql_owned, &e),
         };
-        planned.plan = plan::optimize(planned.plan);
+        planned.plan = prune::prune_all(plan::optimize(planned.plan));
         let shape = planned.plan.shape();
         let scales = match given {
             Some(Scales::Given(s)) => s,

@@ -306,6 +306,7 @@ pub struct IntTable {
     /// The smallest key, and a bit for each from it to the largest, where
     /// they lie close enough for that: what [`Self::contains`] asks.
     set: Option<(i64, Vec<u32>)>,
+    range: Option<(i64, i64)>,
 }
 
 impl IntTable {
@@ -320,14 +321,14 @@ impl IntTable {
                 .fold((i64::MAX, i64::MIN), |(lo, hi), (k, _)| (lo.min(*k), hi.max(*k))),
         };
         if lo > hi {
-            return IntTable { dense: None, sparse: KeyTable::with_capacity(0), set: None };
+            return IntTable { dense: None, sparse: KeyTable::with_capacity(0), set: None, range: None };
         }
         let span = hi as i128 - lo as i128 + 1;
         let n = v.len() as i128;
         // At most 32 MiB of bits, and no more than a few lines a key.
         let set = (span <= (n * 1024 + 65_536).min(1 << 28)).then(|| (lo, vec![0u32; (span as usize).div_ceil(32)]));
         let (dense, keys) = if span <= n * 4 + 1024 { (Some((lo, vec![NONE; span as usize])), 0) } else { (None, v.len()) };
-        IntTable { dense, sparse: KeyTable::with_capacity(keys), set }
+        IntTable { dense, sparse: KeyTable::with_capacity(keys), set, range: Some((lo, hi)) }
     }
 
     /// Makes `row` the first row of `k` (one of the keys it was made
@@ -345,6 +346,11 @@ impl IntTable {
             }
             None => self.sparse.entry(k as u64, row).map(|v| std::mem::replace(v, row)),
         }
+    }
+
+    /// The range its keys lie in, or a little more; `None` without a key.
+    pub fn range(&self) -> Option<(i64, i64)> {
+        self.range
     }
 
     /// How many slots or keys, roughly: what tests are ordered by.
