@@ -1246,7 +1246,7 @@ mod tests {
             }
         }
         names.push((format!("{}.db", schema_stem(UID)), PartFile::Schema { uid: UID }));
-        for sidecar in ["FIELDS", "FK", "DEF", "UK", "JSON", "TYP", "CHK", "GEN", "PIX", "IDX"] {
+        for sidecar in ["FIELDS", "FK", "DEF", "UK", "JSON", "TYP", "CHK", "GEN", "PIX", "IDX", "COLSEG", "COLMAN"] {
             names.push((format!("{}_{sidecar}.db", schema_stem(UID)), PartFile::Schema { uid: UID }));
         }
         for generation in [0u64, 1, 10, u64::MAX] {

@@ -20,6 +20,7 @@ mod prune;
 pub mod run;
 mod sort;
 pub mod value;
+mod window;
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -249,7 +250,14 @@ async fn load_meta(
         }
         let lower = f.name.to_ascii_lowercase();
         let db = f.db_type.clone();
-        let Some(ty) = ty_of(&db.physical()).or_else(|| ty_of(&db)) else {
+        let scale = f.scale.unwrap_or(crate::core::value_codec::DECIMAL_SCALE);
+        let ty = ty_of(&db.physical()).or_else(|| ty_of(&db)).map(|ty| match (ty, class) {
+            (Ty::Dec(_), Class::Int { .. }) if scale <= DEC_SCALE => Ty::Dec(scale as u8),
+            // Each value with places of its own, or more than the engine's.
+            (Ty::Dec(_), _) => Ty::Num,
+            (ty, _) => ty,
+        });
+        let Some(ty) = ty else {
             if wanted.is_none() {
                 return Ok(None);
             }
@@ -268,7 +276,7 @@ async fn load_meta(
             class: *class,
             write_order: f.write_order,
             null_flag: flag.map(|(f, _)| f.write_order),
-            scale: f.scale.unwrap_or(crate::core::value_codec::DECIMAL_SCALE),
+            scale,
         });
     }
     if table.io_pointers().is_err() {
@@ -304,7 +312,7 @@ async fn load_meta(
     }
     let gone = |g: &TableGroup| g.gone.as_ref().map_or(0, |b| b.iter().map(|w| w.count_ones() as u64).sum());
     let rows = groups.iter().map(|g| g.rows as u64 - gone(g)).sum();
-    Ok(Some(TableMeta { name: name.to_string(), fields, groups, rows, table }))
+    Ok(Some(TableMeta { name: name.to_string(), fields, groups, rows, segment: view.segment, table }))
 }
 
 fn tables_of(q: &Query, out: &mut HashSet<String>, ctes: &mut HashSet<String>) {
@@ -442,7 +450,7 @@ fn prepare_expr(e: &mut Expr, ctes: &[Cte], planner: &Planner, ctx: &run::Ctx) -
                     return Err("21000: more than one row returned by a subquery used as an expression".into());
                 }
                 let s = if all.rows == 0 { Scalar::Null } else { all.cols[0].scalar(0) };
-                *e = Expr::Literal(to_literal(&s, shape[0].0, &shape[0].1));
+                *e = to_literal(&s, shape[0].0, &shape[0].1);
             }
             Ok(())
         }
@@ -451,65 +459,18 @@ fn prepare_expr(e: &mut Expr, ctes: &[Cte], planner: &Planner, ctx: &run::Ctx) -
             prepare_expr(expr, ctes, planner, ctx)?;
             prepare(query, ctes, planner, ctx)
         }
-        Expr::Column { .. } | Expr::Literal(_) => Ok(()),
-        Expr::Unary { expr, .. } | Expr::IsNull { expr, .. } | Expr::Cast { expr, .. } | Expr::Extract { expr, .. } => {
-            prepare_expr(expr, ctes, planner, ctx)
-        }
-        Expr::Binary { left, right, .. } => {
-            prepare_expr(left, ctes, planner, ctx)?;
-            prepare_expr(right, ctes, planner, ctx)
-        }
-        Expr::Between { expr, low, high, .. } => {
-            prepare_expr(expr, ctes, planner, ctx)?;
-            prepare_expr(low, ctes, planner, ctx)?;
-            prepare_expr(high, ctes, planner, ctx)
-        }
-        Expr::InList { expr, list, .. } => {
-            prepare_expr(expr, ctes, planner, ctx)?;
-            for x in list.iter_mut() {
+        e => {
+            for x in e.children_mut() {
                 prepare_expr(x, ctes, planner, ctx)?;
-            }
-            Ok(())
-        }
-        Expr::Like { expr, pattern, .. } => {
-            prepare_expr(expr, ctes, planner, ctx)?;
-            prepare_expr(pattern, ctes, planner, ctx)
-        }
-        Expr::Case { operand, whens, otherwise } => {
-            if let Some(o) = operand {
-                prepare_expr(o, ctes, planner, ctx)?;
-            }
-            for (w, t) in whens.iter_mut() {
-                prepare_expr(w, ctes, planner, ctx)?;
-                prepare_expr(t, ctes, planner, ctx)?;
-            }
-            if let Some(o) = otherwise {
-                prepare_expr(o, ctes, planner, ctx)?;
-            }
-            Ok(())
-        }
-        Expr::Substring { expr, from, len } => {
-            prepare_expr(expr, ctes, planner, ctx)?;
-            if let Some(f) = from {
-                prepare_expr(f, ctes, planner, ctx)?;
-            }
-            if let Some(l) = len {
-                prepare_expr(l, ctes, planner, ctx)?;
-            }
-            Ok(())
-        }
-        Expr::Function { args, .. } => {
-            for a in args.iter_mut() {
-                prepare_expr(a, ctes, planner, ctx)?;
             }
             Ok(())
         }
     }
 }
 
-/// A computed value as a literal of the same type.
-fn to_literal(s: &Scalar, ty: Ty, _db: &DbType) -> Literal {
-    match (s, ty) {
+/// A computed value as a constant of the same type.
+fn to_literal(s: &Scalar, ty: Ty, db: &DbType) -> Expr {
+    let l = Expr::Literal(match (s, ty) {
         (Scalar::Null, _) => Literal::Null,
         (Scalar::Bool(b), _) => Literal::Bool(*b),
         (Scalar::Int(v), Ty::Date) => {
@@ -524,12 +485,16 @@ fn to_literal(s: &Scalar, ty: Ty, _db: &DbType) -> Literal {
             Literal::Timestamp(format!("{y:04}-{m:02}-{d:02} {h:02}:{mi:02}:{se:02}.{us:06}"))
         }
         (Scalar::Int(v), _) => Literal::Int(*v as i128),
-        (Scalar::Dec(v), _) => {
-            let neg = *v < 0;
-            let a = v.unsigned_abs();
-            Literal::Number(format!("{}{}.{:09}", if neg { "-" } else { "" }, a / DEC_ONE as u128, a % DEC_ONE as u128))
-        }
-        (Scalar::F64(v), _) => Literal::Number(format!("{v:e}")),
+        // With every place it is shown with: the text says them.
+        (Scalar::Dec(v), Ty::Dec(s)) => Literal::Number(num_of(*v, s).to_text()),
+        (Scalar::Dec(v), _) => Literal::Number(num_of(*v, DEC_SCALE as u8).to_text()),
+        (Scalar::Num(v), _) => Literal::Number(v.to_text()),
+        (Scalar::F64(v), _) => Literal::Float(*v),
         (Scalar::Str(b), _) => Literal::Str(String::from_utf8_lossy(b).into_owned()),
+    });
+    // A bigint stays one however small it is.
+    if matches!((s, db), (Scalar::Int(_), DbType::I64 | DbType::U32)) && ty == Ty::Int {
+        return Expr::Cast { expr: Box::new(l), ty: TypeName { name: "BIGINT".into(), modifiers: Vec::new() } };
     }
+    l
 }

@@ -138,6 +138,7 @@ fn in_full(cols: &[&Col], keys: &[SortKey], x: usize, y: usize) -> Ordering {
                     Data::I64(v) => v[x].cmp(&v[y]),
                     Data::I128(v) => v[x].cmp(&v[y]),
                     Data::D64(v, _) => v[x].cmp(&v[y]),
+                    Data::Num(v) => v[x].cmp_value(v[y]),
                     Data::F64(v) => v[x].total_cmp(&v[y]),
                     Data::Bool(v) => v[x].cmp(&v[y]),
                     Data::Str(v) if padded(&c.db) => trim_pad(v.get(x)).cmp(trim_pad(v.get(y))),
@@ -166,6 +167,29 @@ fn width(most: u64) -> u32 {
     64 - most.leading_zeros()
 }
 
+/// Each value's place among the distinct values.
+fn places(v: &[PgNum]) -> Ranks {
+    let mut order: Vec<u32> = (0..v.len() as u32).collect();
+    order.sort_unstable_by(|a, b| v[*a as usize].cmp_value(v[*b as usize]));
+    let mut of = vec![0u64; v.len()];
+    for w in 1..order.len() {
+        let (a, b) = (order[w - 1] as usize, order[w] as usize);
+        of[b] = of[a] + v[a].cmp_value(v[b]).is_ne() as u64;
+    }
+    let most = order.last().map_or(0, |i| of[*i as usize]);
+    Ranks { of, bits: width(most), whole: true }
+}
+
+fn wide_ranks(v: &[i128]) -> Ranks {
+    let (Some(lo), Some(hi)) = (v.iter().min().copied(), v.iter().max().copied()) else {
+        return Ranks { of: Vec::new(), bits: 0, whole: true };
+    };
+    let span = hi.wrapping_sub(lo) as u128;
+    let shift = (128 - span.leading_zeros()).saturating_sub(64);
+    let of = v.iter().map(|x| ((x.wrapping_sub(lo) as u128) >> shift) as u64).collect();
+    Ranks { of, bits: width((span >> shift) as u64), whole: shift == 0 }
+}
+
 fn ranks(c: &Col) -> Ranks {
     let from_ints = |v: &[i64]| {
         let (lo, hi) = vec64::min_max(crate::simds::cpu::kernels(), v);
@@ -177,14 +201,11 @@ fn ranks(c: &Col) -> Ranks {
     };
     match &c.data {
         Data::I64(v) | Data::D64(v, _) => from_ints(v),
-        Data::I128(v) => {
-            let (Some(lo), Some(hi)) = (v.iter().min().copied(), v.iter().max().copied()) else {
-                return Ranks { of: Vec::new(), bits: 0, whole: true };
-            };
-            let span = hi.wrapping_sub(lo) as u128;
-            let shift = (128 - span.leading_zeros()).saturating_sub(64);
-            let of = v.iter().map(|x| ((x.wrapping_sub(lo) as u128) >> shift) as u64).collect();
-            Ranks { of, bits: width((span >> shift) as u64), whole: shift == 0 }
+        Data::I128(v) => wide_ranks(v),
+        Data::Num(v) => {
+            let most = v.iter().map(|x| x.s).max().unwrap_or(0);
+            let at: Option<Vec<i128>> = v.iter().map(|x| x.units_at(most)).collect();
+            at.map_or_else(|| places(v), |v| wide_ranks(&v))
         }
         Data::F64(v) => {
             // Negative numbers count down from the middle.

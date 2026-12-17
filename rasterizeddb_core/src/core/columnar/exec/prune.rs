@@ -8,7 +8,7 @@
 //! makes only those ([`super::run`]'s `Emit`).
 
 use super::expr::{BE, K};
-use super::plan::{AggSpec, JoinKind, Plan, SortKey};
+use super::plan::{AggSpec, JoinKind, Plan, SortKey, WinSpec};
 
 /// `plan` with every output column kept, and nothing under it that does not
 /// reach one.
@@ -146,6 +146,26 @@ fn prune(plan: Plan, need: &[usize]) -> Plan {
         Plan::Distinct { input } => {
             let all: Vec<usize> = (0..input.shape().len()).collect();
             pick(Plan::Distinct { input: Box::new(prune(*input, &all)) }, &all, need)
+        }
+        // Windows nobody reads are not made.
+        Plan::Window { input, parts, order, funcs } => {
+            let width = input.shape().len();
+            let (below, own): (Vec<usize>, Vec<usize>) = need.iter().partition(|i| **i < width);
+            if own.is_empty() {
+                return prune(*input, need);
+            }
+            let funcs: Vec<_> = own.iter().map(|i| funcs[*i - width].clone()).collect();
+            let read = parts.iter().chain(order.iter().map(|k| &k.e)).chain(funcs.iter().filter_map(|f| f.arg.as_ref()));
+            let have = reads(read, &below);
+            let node = Plan::Window {
+                parts: parts.iter().map(|e| moved(e, &have)).collect(),
+                order: order.into_iter().map(|k| SortKey { e: moved(&k.e, &have), ..k }).collect(),
+                funcs: funcs.into_iter().map(|f| WinSpec { arg: f.arg.as_ref().map(|e| moved(e, &have)), ..f }).collect(),
+                input: Box::new(prune(*input, &have)),
+            };
+            let mut out = have.clone();
+            out.extend(own);
+            pick(node, &out, need)
         }
         Plan::Union { inputs, all } => Plan::Union { inputs: inputs.into_iter().map(|p| prune(p, need)).collect(), all },
         // Read in more than one place, by each its own columns.

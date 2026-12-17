@@ -116,6 +116,9 @@ pub enum K {
     Like(Box<BE>, Like, bool),
     Case(Vec<(BE, BE)>, Option<Box<BE>>),
     Cast(Box<BE>),
+    /// `::numeric(p, s)`: a decimal rounded to `places`, refused past
+    /// `digits`.
+    Fit { e: Box<BE>, digits: u32, places: u32 },
     Extract(Field, Box<BE>),
     Substr(Box<BE>, Box<BE>, Option<Box<BE>>),
     Neg(Box<BE>),
@@ -144,6 +147,11 @@ impl BE {
         BE::new(K::Lit(s), ty)
     }
 
+    /// NULL, of a column's type.
+    pub fn null(ty: Ty, db: DbType) -> BE {
+        BE { k: K::Lit(Scalar::Null), ty, db }
+    }
+
     pub fn is_const(&self) -> bool {
         matches!(self.k, K::Lit(_))
     }
@@ -161,7 +169,7 @@ impl BE {
                 a.columns(out);
                 b.columns(out);
             }
-            K::Shift { e, .. } | K::Not(e) | K::IsNull(e, _) | K::InList(e, _, _) | K::Like(e, _, _) | K::Cast(e)
+            K::Shift { e, .. } | K::Fit { e, .. } | K::Not(e) | K::IsNull(e, _) | K::InList(e, _, _) | K::Like(e, _, _) | K::Cast(e)
             | K::Extract(_, e) | K::Neg(e) => e.columns(out),
             K::And(v) | K::Or(v) | K::Func(_, v) => v.iter().for_each(|e| e.columns(out)),
             K::Case(w, o) => {
@@ -193,6 +201,7 @@ impl BE {
             K::Cmp(o, a, b) => K::Cmp(*o, r(a), r(b)),
             K::Concat(a, b) => K::Concat(r(a), r(b)),
             K::Shift { e, months, days, micros } => K::Shift { e: r(e), months: *months, days: *days, micros: *micros },
+            K::Fit { e, digits, places } => K::Fit { e: r(e), digits: *digits, places: *places },
             K::Not(e) => K::Not(r(e)),
             K::IsNull(e, n) => K::IsNull(r(e), *n),
             K::InList(e, l, n) => K::InList(r(e), l.clone(), *n),
@@ -272,12 +281,19 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             Ok(if *negated { BE::new(K::Not(Box::new(both)), Ty::Bool) } else { both })
         }
         Expr::InList { expr, list, negated } => {
-            let x = bind(expr, env)?;
+            let mut x = bind(expr, env)?;
+            let list = list.iter().map(|item| bind(item, env)).collect::<Result<Vec<_>, _>>()?;
+            // Compared in a type that holds them all: `i IN (0.5)` is not
+            // `i IN (1)`.
+            for b in &list {
+                if b.ty.numeric() && x.ty.numeric() {
+                    x = in_common(x, b.ty)?;
+                }
+            }
             let mut values = Vec::with_capacity(list.len());
-            for item in list {
-                let b = bind(item, env)?;
+            for b in &list {
                 let K::Lit(s) = &b.k else { return Err("IN list of non-constants".into()) };
-                values.push(coerce_scalar(s, b.ty, x.ty)?);
+                values.push(coerce_scalar(s, b.ty, if alike(b.ty, x.ty) { b.ty } else { x.ty })?);
             }
             Ok(BE::new(K::InList(Box::new(x), values, *negated), Ty::Bool))
         }
@@ -314,11 +330,12 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                 });
             }
             let ty = ty.unwrap_or(Ty::Str);
+            let db = common_db(ty, arms.iter().map(|(_, t)| t).chain(otherwise.iter()));
             let arms = arms.into_iter().map(|(c, t)| Ok((c, cast(t, ty)?))).collect::<Result<Vec<_>, String>>()?;
             let otherwise = otherwise.map(|o| cast(o, ty)).transpose()?.map(Box::new);
-            Ok(BE::new(K::Case(arms, otherwise), ty))
+            Ok(BE { k: K::Case(arms, otherwise), ty, db })
         }
-        Expr::Cast { expr, ty } => cast(bind(expr, env)?, ty_of_name(ty)?).map(|b| b.folded()),
+        Expr::Cast { expr, ty } => cast_named(bind(expr, env)?, ty).map(|b| b.folded()),
         Expr::Extract { field, expr } => {
             let x = bind(expr, env)?;
             if !matches!(x.ty, Ty::Date | Ty::Ts) {
@@ -338,7 +355,8 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                 f => return Err(format!("EXTRACT {f}")),
             };
             // PostgreSQL's EXTRACT is numeric.
-            Ok(BE::new(K::Extract(f, Box::new(x)), Ty::Dec))
+            let micros = x.ty == Ty::Ts && matches!(f, Field::Second | Field::Epoch);
+            Ok(BE::new(K::Extract(f, Box::new(x)), Ty::Dec(if micros { 6 } else { 0 })))
         }
         Expr::Substring { expr, from, len } => {
             let x = bind(expr, env)?;
@@ -364,13 +382,26 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                 n => return Err(format!("function {n}")),
             };
             let mut bound = args.iter().map(|a| bind(a, env)).collect::<Result<Vec<_>, String>>()?;
+            let mut db = None;
             let ty = match f {
                 Func::Upper | Func::Lower | Func::Trim => Ty::Str,
                 Func::Length => Ty::Int,
                 Func::Abs => bound.first().map(|b| b.ty).ok_or("ABS()")?,
                 Func::Round => match bound.first().map(|b| b.ty) {
-                    Some(Ty::F64) => Ty::F64,
-                    Some(Ty::Int | Ty::Dec) => Ty::Dec,
+                    Some(Ty::F64) if bound.len() == 1 => Ty::F64,
+                    Some(Ty::Int | Ty::Dec(_) | Ty::Num) => {
+                        let places = match bound.get(1).map(|b| &b.k) {
+                            None => 0,
+                            Some(K::Lit(Scalar::Int(p))) => (*p).clamp(-100, 100),
+                            _ => return Err("ROUND arguments".into()),
+                        };
+                        // To the places asked for, be they more than it has.
+                        let ty = if bound[0].ty != Ty::Num && places <= DEC_SCALE as i64 { Ty::Dec(places.max(0) as u8) } else { Ty::Num };
+                        let x = bound.remove(0);
+                        let x = if ty == Ty::Num { cast(x, Ty::Num)? } else { in_common(x, Ty::Dec(0))? };
+                        bound.insert(0, x);
+                        ty
+                    }
                     _ => return Err("ROUND of a non-number".into()),
                 },
                 Func::Coalesce => {
@@ -384,6 +415,7 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                         }
                     }
                     let ty = ty.unwrap_or(Ty::Str);
+                    db = Some(common_db(ty, bound.iter()));
                     bound = bound.into_iter().map(|b| cast(b, ty)).collect::<Result<_, _>>()?;
                     ty
                 }
@@ -391,12 +423,18 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             if matches!(f, Func::Upper | Func::Lower | Func::Length | Func::Trim) && (bound.len() != 1 || bound[0].ty != Ty::Str) {
                 return Err(format!("{f:?} arguments"));
             }
-            if f == Func::Round && !(bound.len() == 1 || (bound.len() == 2 && bound[1].is_const())) {
-                return Err("ROUND arguments".into());
+            if matches!(f, Func::Round | Func::Abs) && bound.len() > 1 + (f == Func::Round) as usize {
+                return Err(format!("{f:?} arguments"));
             }
-            Ok(BE::new(K::Func(f, bound), ty))
+            let db = match f {
+                Func::Length => DbType::I32,
+                Func::Abs => bound[0].db.clone(),
+                _ => db.unwrap_or(ty.db()),
+            };
+            Ok(BE { k: K::Func(f, bound), ty, db })
         }
         Expr::Function { name, .. } => Err(format!("aggregate {name} where none is allowed")),
+        Expr::Window { .. } => Err("a window function where none is allowed".into()),
         Expr::InSubquery { .. } | Expr::Exists { .. } | Expr::Subquery(_) => Err("subquery the planner did not take".into()),
     }
 }
@@ -418,13 +456,16 @@ fn want_bool(b: &BE) -> Result<(), String> {
 pub fn literal(l: &Literal) -> Result<BE, String> {
     Ok(match l {
         Literal::Int(n) => match i64::try_from(*n) {
-            Ok(v) => BE::lit(Scalar::Int(v), Ty::Int),
-            Err(_) => BE::lit(Scalar::Dec(n.checked_mul(DEC_ONE).ok_or("number out of range")?), Ty::Dec),
+            // An integer where it fits one, as PostgreSQL reads it.
+            Ok(v) => {
+                let db = if i32::try_from(v).is_ok() { DbType::I32 } else { DbType::I64 };
+                BE { k: K::Lit(Scalar::Int(v)), ty: Ty::Int, db }
+            }
+            Err(_) => number(PgNum::int(*n)),
         },
-        Literal::Number(s) if s.contains(['e', 'E']) => BE::lit(Scalar::F64(s.parse().map_err(|_| "bad number")?), Ty::F64),
-        Literal::Number(s) => {
-            BE::lit(Scalar::Dec(crate::core::value_codec::parse_decimal(s).ok_or("bad number")?), Ty::Dec)
-        }
+        // With the places it is written with: `1.50` has two.
+        Literal::Number(s) => number(crate::core::rql::pg_numeric::parse_text(s).ok_or("bad number")?),
+        Literal::Float(v) => BE::lit(Scalar::F64(*v), Ty::F64),
         // An untyped string: a string until compared with something typed.
         Literal::Str(s) => BE::lit(Scalar::Str(s.as_bytes().to_vec()), Ty::Str),
         Literal::Bool(b) => BE::lit(Scalar::Bool(*b), Ty::Bool),
@@ -443,23 +484,185 @@ fn parse_ts(s: &str) -> Result<i64, String> {
     crate::core::value_codec::parse_timestamp_local_us(s).ok_or_else(|| format!("bad timestamp {s:?}"))
 }
 
-fn ty_of_name(t: &TypeName) -> Result<Ty, String> {
-    Ok(match t.name.as_str() {
-        "INT" | "INTEGER" | "INT4" | "BIGINT" | "INT8" | "SMALLINT" | "INT2" => Ty::Int,
-        "NUMERIC" | "DECIMAL" => Ty::Dec,
-        "FLOAT" | "FLOAT8" | "DOUBLE PRECISION" | "REAL" | "FLOAT4" => Ty::F64,
-        "DATE" => Ty::Date,
-        "TIMESTAMP" => Ty::Ts,
-        "TEXT" | "VARCHAR" | "CHARACTER VARYING" => Ty::Str,
-        "BOOLEAN" | "BOOL" => Ty::Bool,
+/// A number as a constant: of the engine's decimals where they hold it.
+fn number(x: PgNum) -> BE {
+    const ROOM: i128 = i128::MAX / DEC_ONE;
+    if x.s <= DEC_SCALE
+        && let Some(v) = x.m.checked_mul(dec_mul(x.s)).filter(|v| v.abs() <= ROOM)
+    {
+        return BE::lit(Scalar::Dec(v), Ty::Dec(x.s as u8));
+    }
+    BE::lit(Scalar::Num(x), Ty::Num)
+}
+
+/// `b::t`.
+fn cast_named(b: BE, t: &TypeName) -> Result<BE, String> {
+    let (ty, db) = match t.name.as_str() {
+        "INT" | "INTEGER" | "INT4" => (Ty::Int, DbType::I32),
+        "BIGINT" | "INT8" => (Ty::Int, DbType::I64),
+        "SMALLINT" | "INT2" => (Ty::Int, DbType::I16),
+        "NUMERIC" | "DECIMAL" => {
+            let b = match b.ty {
+                Ty::Dec(_) | Ty::Num => b,
+                Ty::Int => cast(b, Ty::Dec(0))?,
+                _ => cast(b, Ty::Num)?,
+            };
+            let (digits, places) = match t.modifiers[..] {
+                [] => return Ok(b),
+                [p] => (p, 0),
+                [p, s] => (p, s),
+                _ => return Err("cast to NUMERIC".into()),
+            };
+            if !(1..=38).contains(&digits) || !(0..=digits).contains(&places) {
+                return Err(format!("cast to NUMERIC({digits}, {places})"));
+            }
+            let ty = if b.ty != Ty::Num && places <= DEC_SCALE as i64 { Ty::Dec(places as u8) } else { Ty::Num };
+            let b = if ty == Ty::Num { cast(b, Ty::Num)? } else { b };
+            return Ok(BE::new(K::Fit { e: Box::new(b), digits: digits as u32, places: places as u32 }, ty));
+        }
+        "FLOAT" | "FLOAT8" | "DOUBLE PRECISION" => (Ty::F64, DbType::F64),
+        "DATE" => (Ty::Date, DbType::DATE),
+        "TIMESTAMP" => (Ty::Ts, DbType::TIMESTAMP),
+        "TEXT" | "VARCHAR" | "CHARACTER VARYING" => (Ty::Str, DbType::STRING),
+        "BOOLEAN" | "BOOL" => (Ty::Bool, DbType::BOOL),
         n => return Err(format!("cast to {n}")),
+    };
+    if !t.modifiers.is_empty() {
+        return Err(format!("cast to {} of a length", t.name));
+    }
+    cast_to(b, ty, db)
+}
+
+/// `b` as `ty`, kept as `db`: integers of another width are checked.
+pub fn cast_to(b: BE, ty: Ty, db: DbType) -> Result<BE, String> {
+    let b = cast(b, ty)?;
+    if ty != Ty::Int || b.db == db {
+        return Ok(b);
+    }
+    Ok(BE { k: K::Cast(Box::new(b)), ty, db })
+}
+
+/// Whether values of the two types are kept alike, so that neither is
+/// converted to compare them or to add them up.
+pub fn alike(a: Ty, b: Ty) -> bool {
+    a == b || matches!((a, b), (Ty::Dec(_), Ty::Dec(_)))
+}
+
+/// The type two numbers are compared and computed in.
+pub fn common(a: Ty, b: Ty) -> Result<Ty, String> {
+    Ok(match (a, b) {
+        (a, b) if alike(a, b) => a,
+        (Ty::Int, Ty::Dec(_)) | (Ty::Dec(_), Ty::Int) => Ty::Dec(0),
+        (Ty::Num, Ty::Int | Ty::Dec(_)) | (Ty::Int | Ty::Dec(_), Ty::Num) => Ty::Num,
+        (a, b) => unify(a, b)?,
     })
+}
+
+/// The type of a UNION's column over columns of types `a` and `b`.
+pub fn union_type(a: &(Ty, DbType), b: &(Ty, DbType)) -> Result<(Ty, DbType), String> {
+    let ty = unify(a.0, b.0)?;
+    Ok(match ty {
+        Ty::Int => (ty, int_db(int_width(&a.1).max(int_width(&b.1)))),
+        _ if a.0 == b.0 => a.clone(),
+        _ => (ty, ty.db()),
+    })
+}
+
+/// `x` in the type it has in common with one of `other`.
+pub fn in_common(x: BE, other: Ty) -> Result<BE, String> {
+    let ty = common(x.ty, other)?;
+    if alike(x.ty, ty) { Ok(x) } else { cast(x, ty) }
+}
+
+/// The width of an integer type, as PostgreSQL's: 2, 4 or 8 bytes.
+fn int_width(db: &DbType) -> u32 {
+    match db {
+        DbType::I8 | DbType::I16 | DbType::U8 => 2,
+        DbType::I32 | DbType::U16 => 4,
+        _ => 8,
+    }
+}
+
+fn int_db(width: u32) -> DbType {
+    match width {
+        2 => DbType::I16,
+        4 => DbType::I32,
+        _ => DbType::I64,
+    }
+}
+
+/// The storage type of a value that is one of `of`, each cast to `ty`: for
+/// integers the widest of theirs.
+fn common_db<'e>(ty: Ty, of: impl Iterator<Item = &'e BE>) -> DbType {
+    if ty != Ty::Int {
+        return ty.db();
+    }
+    int_db(of.filter(|e| !matches!(e.k, K::Lit(Scalar::Null))).map(|e| int_width(&e.db)).max().unwrap_or(8))
+}
+
+/// Refuses an integer past the width `db` holds.
+fn check_width(v: &[i64], nulls: Option<&Vec<bool>>, db: &DbType) -> Result<(), String> {
+    let (lo, hi, what) = match db {
+        DbType::I16 => (i16::MIN as i64, i16::MAX as i64, "22003: smallint out of range"),
+        DbType::I32 => (i32::MIN as i64, i32::MAX as i64, "22003: integer out of range"),
+        _ => return Ok(()),
+    };
+    let (a, b) = vec64::min_max(kernels(), v);
+    if v.is_empty() || (a >= lo && b <= hi) {
+        return Ok(());
+    }
+    let out = |(i, x): (usize, &i64)| !(lo..=hi).contains(x) && !nulls.is_some_and(|n| n[i]);
+    if v.iter().enumerate().any(out) { Err(what.into()) } else { Ok(()) }
+}
+
+/// The same value for a reader that takes no notice of its display scale
+/// (a comparison, a sum), in the engine's decimals where it can be: `CASE
+/// WHEN … THEN price ELSE 0 END` is a `Num` only to be shown.
+pub fn plain(e: BE) -> BE {
+    fn go(e: &BE) -> Option<BE> {
+        let dec = |e: BE| if matches!(e.ty, Ty::Dec(_)) { Some(e) } else { None };
+        let most = |es: &[&BE]| {
+            es.iter().map(|e| if let Ty::Dec(s) = e.ty { s } else { 0 }).max().unwrap_or(0)
+        };
+        match &e.k {
+            _ if e.ty == Ty::Int => cast(e.clone(), Ty::Dec(0)).ok(),
+            _ if matches!(e.ty, Ty::Dec(_)) => Some(e.clone()),
+            _ if e.ty != Ty::Num => None,
+            K::Lit(Scalar::Null) => Some(BE::lit(Scalar::Null, Ty::Dec(0))),
+            K::Lit(Scalar::Num(x)) => dec(number(*x)),
+            K::Cast(x) => go(x),
+            K::Neg(x) => {
+                let x = go(x)?;
+                let ty = x.ty;
+                Some(BE::new(K::Neg(Box::new(x)), ty))
+            }
+            K::Arith(op @ (Arith::Add | Arith::Sub | Arith::Mul), a, b) => dec(arith(*op, go(a)?, go(b)?).ok()?),
+            K::Case(arms, otherwise) => {
+                let arms: Vec<(BE, BE)> = arms.iter().map(|(c, v)| Some((c.clone(), go(v)?))).collect::<Option<_>>()?;
+                let otherwise = match otherwise {
+                    Some(o) => Some(Box::new(go(o)?)),
+                    None => None,
+                };
+                let s = most(&arms.iter().map(|(_, v)| v).chain(otherwise.as_deref()).collect::<Vec<_>>());
+                Some(BE::new(K::Case(arms, otherwise), Ty::Dec(s)))
+            }
+            K::Func(Func::Coalesce, v) => {
+                let v: Vec<BE> = v.iter().map(go).collect::<Option<_>>()?;
+                let s = most(&v.iter().collect::<Vec<_>>());
+                Some(BE::new(K::Func(Func::Coalesce, v), Ty::Dec(s)))
+            }
+            _ => None,
+        }
+    }
+    if e.ty != Ty::Num { e } else { go(&e).unwrap_or(e) }
 }
 
 fn unify(a: Ty, b: Ty) -> Result<Ty, String> {
     Ok(match (a, b) {
         (a, b) if a == b => a,
-        (Ty::Int, Ty::Dec) | (Ty::Dec, Ty::Int) => Ty::Dec,
+        // Each value keeps the places it has.
+        (Ty::Int, Ty::Dec(0)) | (Ty::Dec(0), Ty::Int) => Ty::Dec(0),
+        (Ty::Int | Ty::Dec(_) | Ty::Num, Ty::Int | Ty::Dec(_) | Ty::Num) => Ty::Num,
         (Ty::F64, x) | (x, Ty::F64) if x.numeric() => Ty::F64,
         (Ty::Date, Ty::Ts) | (Ty::Ts, Ty::Date) => Ty::Ts,
         (a, b) => return Err(format!("no common type for {a:?} and {b:?}")),
@@ -476,12 +679,12 @@ pub fn cast(b: BE, ty: Ty) -> Result<BE, String> {
     }
     let ok = matches!(
         (b.ty, ty),
-        (Ty::Int, Ty::Dec | Ty::F64)
-            | (Ty::Dec, Ty::F64 | Ty::Int)
-            | (Ty::F64, Ty::Int | Ty::Dec)
+        (Ty::Int, Ty::Dec(_) | Ty::Num | Ty::F64)
+            | (Ty::Dec(_) | Ty::Num, Ty::F64 | Ty::Int | Ty::Num)
+            | (Ty::F64, Ty::Int | Ty::Num)
             | (Ty::Date, Ty::Ts)
             | (Ty::Ts, Ty::Date)
-            | (Ty::Int | Ty::Dec, Ty::Str)
+            | (Ty::Int | Ty::Dec(_) | Ty::Num, Ty::Str)
     );
     if !ok {
         return Err(format!("cast from {:?} to {ty:?}", b.ty));
@@ -502,7 +705,14 @@ pub fn coerce_scalar(s: &Scalar, from: Ty, to: Ty) -> Result<Scalar, String> {
                 Ty::Date => Scalar::Int(parse_date(t)?),
                 Ty::Ts => Scalar::Int(parse_ts(t)?),
                 Ty::Int => Scalar::Int(t.parse().map_err(|_| format!("bad integer {t:?}"))?),
-                Ty::Dec => Scalar::Dec(crate::core::value_codec::parse_decimal(t).ok_or("bad numeric")?),
+                Ty::Dec(_) | Ty::Num => {
+                    let x = crate::core::rql::pg_numeric::parse_text(t).ok_or("bad numeric")?;
+                    match (to, number(x).k) {
+                        (Ty::Num, _) => Scalar::Num(x),
+                        (_, K::Lit(s @ Scalar::Dec(_))) => s,
+                        _ => return Err("a numeric of too many digits".into()),
+                    }
+                }
                 Ty::F64 => Scalar::F64(t.parse().map_err(|_| "bad float")?),
                 Ty::Bool => match t.to_ascii_lowercase().as_str() {
                     "t" | "true" | "yes" | "on" | "1" => Scalar::Bool(true),
@@ -512,12 +722,17 @@ pub fn coerce_scalar(s: &Scalar, from: Ty, to: Ty) -> Result<Scalar, String> {
                 Ty::Str => s.clone(),
             }
         }
-        (Scalar::Int(v), Ty::Dec) => Scalar::Dec(*v as i128 * DEC_ONE),
+        (Scalar::Int(v), Ty::Dec(_)) => Scalar::Dec(*v as i128 * DEC_ONE),
+        (Scalar::Int(v), Ty::Num) => Scalar::Num(PgNum::int(*v as i128)),
+        (Scalar::Dec(v), Ty::Num) => Scalar::Num(num_of(*v, places(from))),
+        (Scalar::Dec(v), Ty::Dec(_)) => Scalar::Dec(*v),
+        (Scalar::Num(v), Ty::F64) => Scalar::F64(num_f64(*v)),
+        (Scalar::Num(v), Ty::Int) => Scalar::Int(num_int(*v)?),
+        (Scalar::F64(v), Ty::Num) => Scalar::Num(f64_num(*v)?),
         (Scalar::Int(v), Ty::F64) => Scalar::F64(*v as f64),
-        (Scalar::Dec(v), Ty::F64) => Scalar::F64(*v as f64 / DEC_ONE as f64),
-        (Scalar::Dec(v), Ty::Int) => Scalar::Int(i64::try_from(div_round(*v, DEC_ONE)).map_err(|_| "integer out of range")?),
-        (Scalar::F64(v), Ty::Int) => Scalar::Int(v.round() as i64),
-        (Scalar::F64(v), Ty::Dec) => Scalar::Dec((v * DEC_ONE as f64).round() as i128),
+        (Scalar::Dec(v), Ty::F64) => Scalar::F64(num_f64(num_of(*v, places(from)))),
+        (Scalar::Dec(v), Ty::Int) => Scalar::Int(i64::try_from(div_round(*v, DEC_ONE)).map_err(|_| "22003: bigint out of range")?),
+        (Scalar::F64(v), Ty::Int) => Scalar::Int(f64_int(*v)?),
         (Scalar::Int(d), Ty::Ts) if from == Ty::Date => Scalar::Int((d + PG_EPOCH_DAYS) * DAY_US),
         (Scalar::Int(t), Ty::Date) if from == Ty::Ts => Scalar::Int(t.div_euclid(DAY_US) - PG_EPOCH_DAYS),
         (s, Ty::Str) => Scalar::Str(scalar_text(s, from).into_bytes()),
@@ -525,10 +740,30 @@ pub fn coerce_scalar(s: &Scalar, from: Ty, to: Ty) -> Result<Scalar, String> {
     })
 }
 
+/// The places a decimal type shows.
+fn places(ty: Ty) -> u8 {
+    if let Ty::Dec(s) = ty { s } else { DEC_SCALE as u8 }
+}
+
+fn num_int(v: PgNum) -> Result<i64, String> {
+    v.units_at(0).and_then(|m| i64::try_from(m).ok()).ok_or_else(|| "22003: bigint out of range".into())
+}
+
+fn f64_num(v: f64) -> Result<PgNum, String> {
+    crate::core::rql::pg_numeric::from_f64(v).ok_or_else(|| "22003: value out of range for NUMERIC".into())
+}
+
+/// Half to even, as PostgreSQL's cast.
+fn f64_int(v: f64) -> Result<i64, String> {
+    let v = v.round_ties_even();
+    if v >= -(2f64.powi(63)) && v < 2f64.powi(63) { Ok(v as i64) } else { Err("22003: bigint out of range".into()) }
+}
+
 fn scalar_text(s: &Scalar, ty: Ty) -> String {
     match (s, ty) {
         (Scalar::Int(v), Ty::Int) => v.to_string(),
-        (Scalar::Dec(v), _) => dec_text(*v),
+        (Scalar::Dec(v), _) => num_of(*v, places(ty)).to_text(),
+        (Scalar::Num(v), _) => v.to_text(),
         (Scalar::F64(v), _) => v.to_string(),
         (Scalar::Bool(b), _) => if *b { "true" } else { "false" }.into(),
         (Scalar::Str(b), _) => String::from_utf8_lossy(b).into_owned(),
@@ -537,22 +772,6 @@ fn scalar_text(s: &Scalar, ty: Ty) -> String {
     }
 }
 
-/// A DECIMAL's text with no trailing zeros past the point.
-fn dec_text(v: i128) -> String {
-    let neg = v < 0;
-    let a = v.unsigned_abs();
-    let int = a / DEC_ONE as u128;
-    let frac = a % DEC_ONE as u128;
-    let mut s = format!("{}{int}", if neg { "-" } else { "" });
-    if frac != 0 {
-        let f = format!("{frac:09}");
-        s.push('.');
-        s.push_str(f.trim_end_matches('0'));
-    }
-    s
-}
-
-/// `a / b` rounded half away from zero.
 /// `div_round(a, DEC_ONE)`, by 32-bit long division (each step a 64-bit
 /// division by a constant, which compiles to multiplications) instead of a
 /// 128-bit division call.
@@ -573,6 +792,20 @@ pub fn div_round_dec(a: i128) -> i128 {
     if a < 0 { -(q as i128) } else { q as i128 }
 }
 
+/// The product of two decimals whose places together are the engine's at
+/// most, at the engine's scale.
+#[inline]
+fn mul_dec(x: i128, y: i128) -> Result<i128, String> {
+    match x.checked_mul(y) {
+        Some(p) => Ok(div_round_dec(p)),
+        None => PgNum::trimmed(x, DEC_SCALE)
+            .mul(PgNum::trimmed(y, DEC_SCALE))
+            .and_then(|p| p.units_at(DEC_SCALE))
+            .ok_or_else(|| crate::core::rql::expr::PAST_38_DIGITS.into()),
+    }
+}
+
+/// `a / b` rounded half away from zero.
 pub fn div_round(a: i128, b: i128) -> i128 {
     let q = a / b;
     let r = a % b;
@@ -612,12 +845,31 @@ fn binary(op: BinOp, l: BE, r: BE) -> Result<BE, String> {
             return Ok(BE::new(K::Shift { e: Box::new(l), months: 0, days: n, micros: 0 }, Ty::Date).folded());
         }
     }
+    arith(a, l, r)
+}
+
+/// `l op r` in the type PostgreSQL's operator gives, places and all: the
+/// more of the two for `+`, `-` and `%`, their sum for `*`; a quotient's
+/// depend on its value.
+pub fn arith(op: Arith, l: BE, r: BE) -> Result<BE, String> {
     let (l, r) = coerce_pair(l, r)?;
-    let ty = l.ty;
-    if !ty.numeric() {
-        return Err(format!("arithmetic on {ty:?}"));
+    if !l.ty.numeric() {
+        return Err(format!("arithmetic on {:?}", l.ty));
     }
-    Ok(BE::new(K::Arith(a, Box::new(l), Box::new(r)), ty).folded())
+    let (ty, db) = match (l.ty, r.ty) {
+        (Ty::Int, _) => (Ty::Int, int_db(int_width(&l.db).max(int_width(&r.db)))),
+        (Ty::Dec(a), Ty::Dec(b)) => {
+            let ty = match op {
+                Arith::Add | Arith::Sub | Arith::Mod => Ty::Dec(a.max(b)),
+                Arith::Mul if (a + b) as u32 <= DEC_SCALE => Ty::Dec(a + b),
+                _ => Ty::Num,
+            };
+            (ty, DbType::DECIMAL)
+        }
+        (ty, _) => (ty, ty.db()),
+    };
+    let (l, r) = if ty == Ty::Num { (cast(l, ty)?, cast(r, ty)?) } else { (l, r) };
+    Ok(BE { k: K::Arith(op, Box::new(l), Box::new(r)), ty, db }.folded())
 }
 
 /// Binds `date ± INTERVAL …`: the parser's interval literal never reaches
@@ -631,8 +883,8 @@ pub fn shift(e: BE, sign: i64, months: i64, days: i64, micros: i64) -> Result<BE
     Ok(BE::new(K::Shift { e: Box::new(e), months: sign * months, days: sign * days, micros: sign * micros }, Ty::Ts).folded())
 }
 
-fn coerce_pair(l: BE, r: BE) -> Result<(BE, BE), String> {
-    if l.ty == r.ty {
+pub fn coerce_pair(l: BE, r: BE) -> Result<(BE, BE), String> {
+    if alike(l.ty, r.ty) {
         return Ok((l, r));
     }
     // An untyped string literal takes the other side's type.
@@ -644,8 +896,10 @@ fn coerce_pair(l: BE, r: BE) -> Result<(BE, BE), String> {
         let ty = l.ty;
         return Ok((l, cast(r, ty)?));
     }
-    let ty = unify(l.ty, r.ty)?;
-    Ok((cast(l, ty)?, cast(r, ty)?))
+    let ty = r.ty;
+    let l = in_common(l, ty)?;
+    let ty = l.ty;
+    Ok((l, in_common(r, ty)?))
 }
 
 pub fn compare(c: Cmp, l: BE, r: BE) -> Result<BE, String> {
@@ -671,7 +925,7 @@ pub fn compare(c: Cmp, l: BE, r: BE) -> Result<BE, String> {
             return Ok(BE::new(K::Cmp(c, Box::new(l), Box::new(r)), Ty::Bool));
         }
     }
-    let (l, r) = coerce_pair(l, r)?;
+    let (l, r) = coerce_pair(plain(l), plain(r))?;
     // Constants on the right, so evaluation has one shape to look for.
     let (c, l, r) = if l.is_const() && !r.is_const() { (c.flip(), r, l) } else { (c, l, r) };
     Ok(BE::new(K::Cmp(c, Box::new(l), Box::new(r)), Ty::Bool).folded())
@@ -689,6 +943,9 @@ impl BE {
         match eval(&self, &one) {
             Ok(v) => {
                 let s = v.scalar(0);
+                if matches!((&s, self.ty), (Scalar::Int(v), Ty::Int) if check_width(&[*v], None, &self.db).is_err()) {
+                    return self;
+                }
                 BE { k: K::Lit(s), ty: self.ty, db: self.db }
             }
             Err(_) => self,
@@ -820,7 +1077,14 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
             let mut val = vec![and; n];
             let mut null = vec![false; n];
             for p in parts {
-                let v = eval_col(p, b)?;
+                let v = match eval_col(p, b) {
+                    Ok(v) => v,
+                    // An error in rows an earlier part has decided is none.
+                    Err(_) => {
+                        let undecided: Vec<bool> = val.iter().zip(&null).map(|(v, n)| *v == and || *n).collect();
+                        Cow::Owned(eval_where(p, b, &undecided)?.into_col(n))
+                    }
+                };
                 let Data::Bool(x) = &v.data else { return Err("non-boolean in AND/OR".into()) };
                 for i in 0..n {
                     let pn = v.is_null(i);
@@ -914,12 +1178,60 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
             let out: Vec<bool> = v.map_bool(|s| pat.matches(if pad { trim_pad(s) } else { s }) != *neg);
             V::Col(Col { ty: Ty::Bool, db: DbType::BOOL, data: Data::Bool(out), nulls: c.nulls.clone() })
         }
-        K::Arith(op, l, r) => eval_arith(*op, l, r, e.ty, b)?,
+        K::Arith(op, l, r) => {
+            let v = eval_arith(*op, l, r, e.ty, b)?;
+            match v {
+                V::Col(mut c) if e.ty == Ty::Int => {
+                    if let Data::I64(x) = &c.data {
+                        check_width(x, c.nulls.as_ref(), &e.db)?;
+                    }
+                    c.db = e.db.clone();
+                    V::Col(c)
+                }
+                V::Const(Scalar::Int(x), Ty::Int, _) => {
+                    check_width(&[x], None, &e.db)?;
+                    V::Const(Scalar::Int(x), Ty::Int, e.db.clone())
+                }
+                v => v,
+            }
+        }
+        K::Fit { e: x, digits, places } => {
+            let past = || "22003: numeric field overflow".to_string();
+            let c = eval(x, b)?.into_col(n).wide().into_owned();
+            let data = match c.data {
+                Data::I128(mut v) => {
+                    let (unit, most) = (dec_mul(*places), 10i128.checked_pow(digits + DEC_SCALE - places));
+                    let round = self::places(c.ty) as u32 > *places;
+                    for (_, x) in v.iter_mut().enumerate().filter(|(i, _)| !c.nulls.as_ref().is_some_and(|n| n[*i])) {
+                        if round {
+                            *x = div_round(*x, unit) * unit;
+                        }
+                        if most.is_some_and(|m| x.abs() >= m) {
+                            return Err(past());
+                        }
+                    }
+                    Data::I128(v)
+                }
+                Data::Num(mut v) => {
+                    let most = 10i128.pow(*digits);
+                    for (i, x) in v.iter_mut().enumerate() {
+                        if c.nulls.as_ref().is_some_and(|n| n[i]) {
+                            continue;
+                        }
+                        *x = x.round_to(*places).filter(|x| x.m.abs() < most).ok_or_else(past)?;
+                    }
+                    Data::Num(v)
+                }
+                _ => return Err("a cast to NUMERIC of another type".into()),
+            };
+            V::Col(Col { ty: e.ty, db: DbType::DECIMAL, data, nulls: c.nulls })
+        }
         K::Neg(x) => {
             let c = eval_col(x, b)?.wide().into_owned();
             let data = match c.data {
                 Data::I64(v) => Data::I64(v.into_iter().map(|x| -x).collect()),
                 Data::I128(v) => Data::I128(v.into_iter().map(|x| -x).collect()),
+                Data::Num(v) => Data::Num(v.into_iter().map(|x| PgNum { m: -x.m, s: x.s }).collect()),
                 Data::F64(v) => Data::F64(v.into_iter().map(|x| -x).collect()),
                 _ => return Err("negation of a non-number".into()),
             };
@@ -928,8 +1240,24 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
         K::Cast(x) => {
             let v = eval(x, b)?;
             match v {
-                V::Const(s, ty, _) => V::Const(coerce_scalar(&s, ty, e.ty)?, e.ty, e.ty.db()),
-                V::Col(c) => V::Col(cast_col(&c, e.ty)?),
+                V::Const(s, ty, _) => {
+                    let s = coerce_scalar(&s, ty, e.ty)?;
+                    if let (Scalar::Int(v), Ty::Int) = (&s, e.ty) {
+                        check_width(&[*v], None, &e.db)?;
+                    }
+                    V::Const(s, e.ty, e.db.clone())
+                }
+                V::Col(c) => {
+                    let mut c = cast_col(c, e.ty)?;
+                    if let Data::I64(v) = &c.data
+                        && e.ty == Ty::Int
+                        && int_width(&e.db) < int_width(if x.ty == Ty::Int { &x.db } else { &DbType::I64 })
+                    {
+                        check_width(v, c.nulls.as_ref(), &e.db)?;
+                    }
+                    c.db = e.db.clone();
+                    V::Col(c)
+                }
             }
         }
         K::Shift { e: x, months, days, micros } => {
@@ -942,8 +1270,10 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
             let c = eval_col(x, b)?;
             let Data::I64(v) = &c.data else { return Err("EXTRACT of a non-date".into()) };
             let is_ts = c.ty == Ty::Ts;
-            let out: Vec<i128> = v.iter().map(|t| extract(*f, *t, is_ts) * DEC_ONE).collect();
-            V::Col(Col { ty: Ty::Dec, db: DbType::DECIMAL, data: Data::I128(out), nulls: c.nulls.clone() })
+            // Seconds have their fraction: both count microseconds.
+            let unit = if e.ty == Ty::Dec(6) { DEC_ONE / 1_000_000 } else { DEC_ONE };
+            let out: Vec<i128> = v.iter().map(|t| extract(*f, *t, is_ts) * unit).collect();
+            V::Col(Col { ty: e.ty, db: DbType::DECIMAL, data: Data::I128(out), nulls: c.nulls.clone() })
         }
         K::Substr(x, from, len) => {
             let c = eval_col(x, b)?;
@@ -987,41 +1317,206 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
             V::Col(bld.finish())
         }
         K::Case(arms, otherwise) => {
-            let mut chosen: Vec<Option<usize>> = vec![None; n];
-            let mut values = Vec::with_capacity(arms.len());
-            for (k, (cond, val)) in arms.iter().enumerate() {
-                let c = eval_col(cond, b)?;
-                let Data::Bool(m) = &c.data else { return Err("CASE condition not boolean".into()) };
-                for i in 0..n {
-                    if chosen[i].is_none() && m[i] && !c.is_null(i) {
-                        chosen[i] = Some(k);
+            // Rows no arm has taken yet, and each arm's own.
+            let mut open = vec![true; n];
+            let mut parts: Vec<(Vec<bool>, V)> = Vec::with_capacity(arms.len() + 1);
+            for (cond, val) in arms {
+                let c = eval_where(cond, b, &open)?;
+                let mask: Vec<bool> = match &c {
+                    V::Const(s, ..) => {
+                        let holds = *s == Scalar::Bool(true);
+                        open.iter().map(|o| *o && holds).collect()
                     }
-                }
-                values.push(eval(val, b)?);
+                    V::Col(c) => {
+                        let Data::Bool(m) = &c.data else { return Err("CASE condition not boolean".into()) };
+                        let mut mask: Vec<bool> = open.iter().zip(m).map(|(o, m)| *o & *m).collect();
+                        if let Some(nulls) = &c.nulls {
+                            mask.iter_mut().zip(nulls).for_each(|(m, n)| *m &= !*n);
+                        }
+                        mask
+                    }
+                };
+                open.iter_mut().zip(&mask).for_each(|(o, m)| *o &= !*m);
+                let v = eval_where(val, b, &mask)?;
+                parts.push((mask, v));
             }
-            let other = otherwise.as_ref().map(|o| eval(o, b)).transpose()?;
-            let mut bld = ColBuilder::new(e.ty, e.ty.db(), n);
-            for i in 0..n {
-                match chosen[i] {
-                    Some(k) => bld.push(&values[k].scalar(i)),
-                    None => bld.push(&other.as_ref().map_or(Scalar::Null, |o| o.scalar(i))),
+            if let Some(o) = otherwise {
+                let v = eval_where(o, b, &open)?;
+                parts.push((open, v));
+            }
+            V::Col(blend(&parts, e.ty, &e.db, n))
+        }
+        K::Func(Func::Coalesce, args) => {
+            let mut open = vec![true; n];
+            let mut parts: Vec<(Vec<bool>, V)> = Vec::with_capacity(args.len());
+            for a in args {
+                let v = eval_where(a, b, &open)?;
+                let mask: Vec<bool> = match &v {
+                    V::Const(s, ..) => {
+                        let held = !s.is_null();
+                        open.iter().map(|o| *o && held).collect()
+                    }
+                    V::Col(c) => match &c.nulls {
+                        Some(nulls) => open.iter().zip(nulls).map(|(o, n)| *o & !*n).collect(),
+                        None => open.clone(),
+                    },
+                };
+                open.iter_mut().zip(&mask).for_each(|(o, m)| *o &= !*m);
+                parts.push((mask, v));
+                if !open.contains(&true) {
+                    break;
                 }
             }
-            V::Col(bld.finish())
+            V::Col(blend(&parts, e.ty, &e.db, n))
         }
         K::Func(f, args) => {
             let vals = args.iter().map(|a| eval(a, b)).collect::<Result<Vec<_>, String>>()?;
-            let mut bld = ColBuilder::new(e.ty, e.ty.db(), n);
+            let mut bld = ColBuilder::new(e.ty, e.db.clone(), n);
             for i in 0..n {
-                let s = match f {
-                    Func::Coalesce => vals.iter().map(|v| v.scalar(i)).find(|s| !s.is_null()).unwrap_or(Scalar::Null),
-                    _ => func1(*f, &vals, i)?,
-                };
-                bld.push(&s);
+                bld.push(&func1(*f, &vals, i)?);
             }
             V::Col(bld.finish())
         }
     })
+}
+
+/// [`eval`] for the rows of `mask`: the others' values mean nothing, and
+/// what cannot be computed of them (a division by zero that the CASE around
+/// it keeps away) is no error.
+fn eval_where(e: &BE, b: &Batch, mask: &[bool]) -> Result<V, String> {
+    if let Ok(v) = eval(e, b) {
+        return Ok(v);
+    }
+    let rows: Vec<u32> = (0u32..).zip(mask).filter(|(_, m)| **m).map(|(i, _)| i).collect();
+    let mut read = Vec::new();
+    e.columns(&mut read);
+    let some = Batch::new(read.iter().map(|c| b.cols[*c].gather(&rows)).collect(), rows.len());
+    let e = e.remap(&|c| read.iter().position(|r| *r == c).unwrap_or(0));
+    let v = eval(&e, &some)?.into_col(rows.len());
+    let mut at = vec![u32::MAX; b.rows];
+    (0u32..).zip(&rows).for_each(|(k, i)| at[*i as usize] = k);
+    Ok(V::Col(v.gather_opt(&at)))
+}
+
+/// The column that has each part's values in the rows of its mask (no two
+/// of which overlap), and NULL in those of none.
+fn blend(parts: &[(Vec<bool>, V)], ty: Ty, db: &DbType, n: usize) -> Col {
+    /// Where a part's numbers come from.
+    enum From<'x, T> {
+        Each(&'x [T]),
+        Same(T),
+    }
+    #[inline(always)]
+    fn fill<T: Copy>(out: &mut [T], mask: &[bool], from: &From<T>, of: impl Fn(T) -> T) {
+        match from {
+            From::Each(v) => out.iter_mut().zip(mask).zip(*v).for_each(|((o, m), v)| *o = if *m { of(*v) } else { *o }),
+            From::Same(v) => {
+                let v = of(*v);
+                out.iter_mut().zip(mask).for_each(|(o, m)| *o = if *m { v } else { *o })
+            }
+        }
+    }
+    let mut nulls = vec![true; n];
+    for (mask, v) in parts {
+        match v {
+            V::Const(Scalar::Null, ..) => {}
+            V::Const(..) | V::Col(Col { nulls: None, .. }) => nulls.iter_mut().zip(mask).for_each(|(o, m)| *o &= !*m),
+            V::Col(Col { nulls: Some(z), .. }) => nulls.iter_mut().zip(mask).zip(z).for_each(|((o, m), z)| *o &= !*m | *z),
+        }
+    }
+    let nulls = nulls.contains(&true).then_some(nulls);
+    let held = || parts.iter().filter(|(_, v)| !matches!(v, V::Const(Scalar::Null, ..)));
+    let col = |data| Col { ty, db: db.clone(), data, nulls: nulls.clone() };
+    match ty {
+        Ty::Int | Ty::Date | Ty::Ts => {
+            let mut out = vec![0i64; n];
+            let mut all = true;
+            for (mask, v) in held() {
+                match v {
+                    V::Const(Scalar::Int(k), ..) => fill(&mut out, mask, &From::Same(*k), |x| x),
+                    V::Col(Col { data: Data::I64(v), .. }) => fill(&mut out, mask, &From::Each(v), |x| x),
+                    _ => all = false,
+                }
+            }
+            if all {
+                return col(Data::I64(out));
+            }
+        }
+        Ty::Dec(_) => {
+            // In 64 bits at the widest of the parts' places, where all fit.
+            let narrow: Option<Vec<(&Vec<bool>, From<i64>, u32)>> = held()
+                .map(|(mask, v)| match v {
+                    V::Const(Scalar::Dec(k), ..) => {
+                        let k = PgNum::trimmed(*k, DEC_SCALE);
+                        Some((mask, From::Same(i64::try_from(k.m).ok()?), k.s))
+                    }
+                    V::Col(Col { data: Data::D64(v, s), .. }) => Some((mask, From::Each(&v[..]), *s)),
+                    _ => None,
+                })
+                .collect();
+            if let Some(parts) = narrow {
+                let s = parts.iter().map(|p| p.2).max().unwrap_or(0);
+                let fits = |from: &From<i64>, m: i64| {
+                    let most = match from {
+                        From::Each(v) => vec64::max_abs(kernels(), v),
+                        From::Same(k) => k.unsigned_abs(),
+                    };
+                    m == 1 || most <= i64::MAX as u64 / m as u64
+                };
+                if parts.iter().all(|(_, from, at)| fits(from, 10i64.pow(s - at))) {
+                    let mut out = vec![0i64; n];
+                    for (mask, from, at) in &parts {
+                        let m = 10i64.pow(s - at);
+                        fill(&mut out, mask, from, |x| x.wrapping_mul(m));
+                    }
+                    return col(Data::D64(out, s));
+                }
+            }
+            let mut out = vec![0i128; n];
+            let mut all = true;
+            for (mask, v) in held() {
+                match v {
+                    V::Const(Scalar::Dec(k), ..) => fill(&mut out, mask, &From::Same(*k), |x| x),
+                    V::Col(c) => match &c.wide().data {
+                        Data::I128(v) => fill(&mut out, mask, &From::Each(v), |x| x),
+                        _ => all = false,
+                    },
+                    _ => all = false,
+                }
+            }
+            if all {
+                return col(Data::I128(out));
+            }
+        }
+        Ty::F64 => {
+            let mut out = vec![0f64; n];
+            let mut all = true;
+            for (mask, v) in held() {
+                match v {
+                    V::Const(Scalar::F64(k), ..) => fill(&mut out, mask, &From::Same(*k), |x| x),
+                    V::Col(Col { data: Data::F64(v), .. }) => fill(&mut out, mask, &From::Each(v), |x| x),
+                    _ => all = false,
+                }
+            }
+            if all {
+                return col(Data::F64(out));
+            }
+        }
+        _ => {}
+    }
+    let mut which = vec![usize::MAX; n];
+    for (k, (mask, _)) in parts.iter().enumerate() {
+        which.iter_mut().zip(mask).for_each(|(w, m)| *w = if *m { k } else { *w });
+    }
+    let mut bld = ColBuilder::new(ty, db.clone(), n);
+    for (i, w) in which.into_iter().enumerate() {
+        match parts.get(w) {
+            Some((_, V::Col(c))) => bld.push_from(c, i),
+            Some((_, V::Const(s, ..))) => bld.push(s),
+            None => bld.push(&Scalar::Null),
+        }
+    }
+    bld.finish()
 }
 
 fn func1(f: Func, vals: &[V], i: usize) -> Result<Scalar, String> {
@@ -1034,6 +1529,7 @@ fn func1(f: Func, vals: &[V], i: usize) -> Result<Scalar, String> {
         (Func::Length, Scalar::Str(b)) => Scalar::Int(String::from_utf8_lossy(&b).chars().count() as i64),
         (Func::Abs, Scalar::Int(x)) => Scalar::Int(x.abs()),
         (Func::Abs, Scalar::Dec(x)) => Scalar::Dec(x.abs()),
+        (Func::Abs, Scalar::Num(x)) => Scalar::Num(x.abs().ok_or("22003: value overflows numeric format")?),
         (Func::Abs, Scalar::F64(x)) => Scalar::F64(x.abs()),
         (Func::Round, x) => {
             let places = match vals.get(1).map(|v| v.scalar(i)) {
@@ -1041,11 +1537,11 @@ fn func1(f: Func, vals: &[V], i: usize) -> Result<Scalar, String> {
                 _ => 0,
             };
             match x {
-                Scalar::F64(v) => {
-                    let m = 10f64.powi(places as i32);
-                    Scalar::F64((v * m).round() / m)
+                Scalar::F64(v) => Scalar::F64(v.round_ties_even()),
+                Scalar::Num(v) => {
+                    let places = places.clamp(-100, 100) as i32;
+                    Scalar::Num(v.round_places(places).ok_or("22003: value overflows numeric format")?)
                 }
-                Scalar::Int(v) => Scalar::Dec(v as i128 * DEC_ONE),
                 Scalar::Dec(v) => {
                     if places >= DEC_SCALE as i64 {
                         Scalar::Dec(v)
@@ -1091,6 +1587,7 @@ pub fn scalar_cmp(a: &Scalar, b: &Scalar, pad: bool) -> Option<std::cmp::Orderin
         (Scalar::Null, _) | (_, Scalar::Null) => return None,
         (Scalar::Int(x), Scalar::Int(y)) => x.cmp(y),
         (Scalar::Dec(x), Scalar::Dec(y)) => x.cmp(y),
+        (Scalar::Num(x), Scalar::Num(y)) => x.cmp_value(*y),
         (Scalar::Int(x), Scalar::Dec(y)) => (*x as i128 * DEC_ONE).cmp(y),
         (Scalar::Dec(x), Scalar::Int(y)) => x.cmp(&(*y as i128 * DEC_ONE)),
         (Scalar::F64(x), Scalar::F64(y)) => x.total_cmp(y),
@@ -1143,6 +1640,9 @@ fn eval_cmp(c: Cmp, l: &BE, r: &BE, b: &Batch) -> Result<Col, String> {
                         Ok(q) if k % m == 0 => v.iter().zip(out.iter_mut()).for_each(|(x, o)| *o = c.holds(x.cmp(&q))),
                         _ => v.iter().zip(out.iter_mut()).for_each(|(x, o)| *o = c.holds((*x as i128 * m).cmp(&k))),
                     }
+                }
+                (Data::Num(v), Scalar::Num(k)) => {
+                    v.iter().zip(out.iter_mut()).for_each(|(x, o)| *o = c.holds(x.cmp_value(*k)));
                 }
                 (Data::F64(v), Scalar::F64(k)) => {
                     v.iter().zip(out.iter_mut()).for_each(|(x, o)| *o = c.holds(x.total_cmp(k)));
@@ -1305,7 +1805,7 @@ fn eval_arith<'a>(op: Arith, l: &BE, r: &BE, ty: Ty, b: &'a Batch) -> Result<V, 
     if let (Opnd::Const(x, _, _), Opnd::Const(y, _, _)) = (&lv, &rv) {
         return Ok(V::Const(arith_scalar(op, x, y, ty)?, ty, ty.db()));
     }
-    if ty == Ty::Dec && matches!(op, Arith::Add | Arith::Sub | Arith::Mul)
+    if matches!(ty, Ty::Dec(_)) && matches!(op, Arith::Add | Arith::Sub | Arith::Mul)
         && let Some(data) = narrow_arith(op, &lv, &rv, n)
     {
         let of = |o: &Opnd| if let Opnd::Col(c) = o { c.nulls.clone() } else { None };
@@ -1322,7 +1822,7 @@ fn eval_arith<'a>(op: Arith, l: &BE, r: &BE, ty: Ty, b: &'a Batch) -> Result<V, 
     let (lv, rv) = (wide(lv), wide(rv));
     // A DECIMAL column with a constant (`1 - l_discount`, `price * 0.9`):
     // the constant is not made a column.
-    if ty == Ty::Dec && matches!(op, Arith::Add | Arith::Sub | Arith::Mul) {
+    if matches!(ty, Ty::Dec(_)) && matches!(op, Arith::Add | Arith::Sub | Arith::Mul) {
         let (col, k, const_left) = match (&lv, &rv) {
             (Opnd::Col(c), Opnd::Const(Scalar::Dec(k), ..)) => (Some(c), *k, false),
             (Opnd::Const(Scalar::Dec(k), ..), Opnd::Col(c)) => (Some(c), *k, true),
@@ -1338,7 +1838,7 @@ fn eval_arith<'a>(op: Arith, l: &BE, r: &BE, ty: Ty, b: &'a Batch) -> Result<V, 
                 _ => {
                     let mut out = Vec::with_capacity(x.len());
                     for v in x {
-                        out.push(div_round_dec(v.checked_mul(k).ok_or("numeric field overflow")?));
+                        out.push(mul_dec(*v, k)?);
                     }
                     out
                 }
@@ -1389,16 +1889,15 @@ fn eval_arith<'a>(op: Arith, l: &BE, r: &BE, ty: Ty, b: &'a Batch) -> Result<V, 
                 out[i] = match op {
                     Arith::Add => x[i] + y[i],
                     Arith::Sub => x[i] - y[i],
-                    Arith::Mul => div_round_dec(x[i].checked_mul(y[i]).ok_or("numeric field overflow")?),
-                    Arith::Div | Arith::Mod => {
+                    Arith::Mul => mul_dec(x[i], y[i])?,
+                    Arith::Div => return Err("a quotient at a fixed scale".into()),
+                    Arith::Mod => {
                         if y[i] == 0 {
                             if nulls.as_ref().is_some_and(|z| z[i]) {
                                 0
                             } else {
                                 return Err("22012: division by zero".into());
                             }
-                        } else if op == Arith::Div {
-                            div_round(x[i].checked_mul(DEC_ONE).ok_or("numeric field overflow")?, y[i])
                         } else {
                             x[i] % y[i]
                         }
@@ -1406,6 +1905,24 @@ fn eval_arith<'a>(op: Arith, l: &BE, r: &BE, ty: Ty, b: &'a Batch) -> Result<V, 
                 };
             }
             Data::I128(out)
+        }
+        (Data::Num(x), Data::Num(y)) => {
+            let mut out = vec![PgNum::int(0); n];
+            for i in 0..n {
+                if nulls.as_ref().is_some_and(|z| z[i]) {
+                    continue;
+                }
+                let (x, y) = (x[i], y[i]);
+                let v = match op {
+                    Arith::Add => x.add(y),
+                    Arith::Sub => x.sub(y),
+                    Arith::Mul => x.mul(y),
+                    Arith::Div => x.div(y).map_err(|e| format!("22012: {e}"))?,
+                    Arith::Mod => x.rem(y).map_err(|e| format!("22012: {e}"))?,
+                };
+                out[i] = v.ok_or(crate::core::rql::expr::PAST_38_DIGITS)?;
+            }
+            Data::Num(out)
         }
         (Data::F64(x), Data::F64(y)) => {
             let mut out = vec![0f64; n];
@@ -1437,18 +1954,39 @@ pub fn arith_scalar(op: Arith, x: &Scalar, y: &Scalar, ty: Ty) -> Result<Scalar,
     Ok(eval(&e, &b)?.scalar(0))
 }
 
-pub fn cast_col(c: &Col, to: Ty) -> Result<Col, String> {
-    if c.ty == to {
-        return Ok(c.clone());
+pub fn cast_col(c: Col, to: Ty) -> Result<Col, String> {
+    // Other places, the same values.
+    if alike(c.ty, to) {
+        return Ok(Col { ty: to, ..c });
     }
-    let c = &*c.wide();
+    let s = places(c.ty);
+    let held = |i: usize| !c.is_null(i);
     let data = match (&c.data, c.ty, to) {
-        (Data::I64(v), Ty::Int, Ty::Dec) => Data::D64(v.clone(), 0),
+        (Data::I64(v), Ty::Int, Ty::Dec(_)) => Data::D64(v.clone(), 0),
+        (Data::I64(v), Ty::Int, Ty::Num) => Data::Num(v.iter().map(|x| PgNum::int(*x as i128)).collect()),
+        (Data::D64(v, at), Ty::Dec(_), Ty::Num) if *at == s as u32 => {
+            Data::Num(v.iter().map(|x| PgNum { m: *x as i128, s: *at }).collect())
+        }
+        (Data::D64(v, at), Ty::Dec(_), Ty::F64) => Data::F64(v.iter().map(|x| num_f64(PgNum { m: *x as i128, s: *at })).collect()),
+        (Data::D64(..), ..) => return cast_col(c.wide().into_owned(), to),
+        (Data::I128(v), Ty::Dec(_), Ty::Num) => Data::Num(v.iter().map(|x| num_of(*x, s)).collect()),
+        (Data::Num(v), Ty::Num, Ty::F64) => Data::F64(v.iter().map(|x| num_f64(*x)).collect()),
+        (Data::Num(v), Ty::Num, Ty::Int) => {
+            Data::I64(v.iter().enumerate().map(|(i, x)| if held(i) { num_int(*x) } else { Ok(0) }).collect::<Result<_, _>>()?)
+        }
+        (Data::F64(v), Ty::F64, Ty::Num) => {
+            let of = |(i, x): (usize, &f64)| if held(i) { f64_num(*x) } else { Ok(PgNum::int(0)) };
+            Data::Num(v.iter().enumerate().map(of).collect::<Result<_, _>>()?)
+        }
         (Data::I64(v), Ty::Int, Ty::F64) => Data::F64(v.iter().map(|x| *x as f64).collect()),
-        (Data::I128(v), Ty::Dec, Ty::F64) => Data::F64(v.iter().map(|x| *x as f64 / DEC_ONE as f64).collect()),
-        (Data::I128(v), Ty::Dec, Ty::Int) => Data::I64(v.iter().map(|x| div_round(*x, DEC_ONE) as i64).collect()),
-        (Data::F64(v), Ty::F64, Ty::Int) => Data::I64(v.iter().map(|x| x.round() as i64).collect()),
-        (Data::F64(v), Ty::F64, Ty::Dec) => Data::I128(v.iter().map(|x| (x * DEC_ONE as f64).round() as i128).collect()),
+        (Data::I128(v), Ty::Dec(_), Ty::F64) => Data::F64(v.iter().map(|x| num_f64(num_of(*x, s))).collect()),
+        (Data::I128(v), Ty::Dec(_), Ty::Int) => {
+            let of = |x: &i128| i64::try_from(div_round_dec(*x)).map_err(|_| "22003: bigint out of range".to_string());
+            Data::I64(v.iter().enumerate().map(|(i, x)| if held(i) { of(x) } else { Ok(0) }).collect::<Result<_, _>>()?)
+        }
+        (Data::F64(v), Ty::F64, Ty::Int) => {
+            Data::I64(v.iter().enumerate().map(|(i, x)| if held(i) { f64_int(*x) } else { Ok(0) }).collect::<Result<_, _>>()?)
+        }
         (Data::I64(v), Ty::Date, Ty::Ts) => Data::I64(v.iter().map(|d| (d + PG_EPOCH_DAYS) * DAY_US).collect()),
         (Data::I64(v), Ty::Ts, Ty::Date) => Data::I64(v.iter().map(|t| t.div_euclid(DAY_US) - PG_EPOCH_DAYS).collect()),
         (_, from, Ty::Str) => {
@@ -1489,7 +2027,9 @@ fn extract(f: Field, t: i64, is_ts: bool) -> i128 {
         Field::Doy => day + PG_EPOCH_DAYS - crate::core::value_codec::days_from_civil(y, 1, 1) + 1,
         Field::Hour => rem / 3_600_000_000,
         Field::Minute => rem / 60_000_000 % 60,
-        Field::Second => rem / 1_000_000 % 60,
-        Field::Epoch => (day + PG_EPOCH_DAYS) * 86_400 + rem / 1_000_000,
+        // Of a timestamp, in microseconds.
+        Field::Second => rem % 60_000_000,
+        Field::Epoch if is_ts => t,
+        Field::Epoch => (day + PG_EPOCH_DAYS) * 86_400,
     }) as i128
 }

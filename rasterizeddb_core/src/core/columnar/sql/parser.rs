@@ -18,6 +18,13 @@ pub fn parse_query(sql: &str) -> Result<Query, String> {
     Ok(q)
 }
 
+/// Both lists of places, each place once.
+fn union(a: &[usize], b: &[usize]) -> Vec<usize> {
+    let mut out = a.to_vec();
+    out.extend(b.iter().filter(|x| !a.contains(x)));
+    out
+}
+
 struct Parser {
     toks: Vec<Tok>,
     at: usize,
@@ -135,6 +142,36 @@ impl Parser {
             }
         }
         let body = self.set_expr(0)?;
+        let order_by = self.order_by()?;
+        let (mut limit, mut offset) = (None, None);
+        loop {
+            if self.eat_kw("LIMIT") {
+                if self.eat_kw("ALL") {
+                    continue;
+                }
+                limit = Some(self.count()?);
+            } else if self.eat_kw("OFFSET") {
+                offset = Some(self.count()?);
+                let _ = self.eat_kw("ROWS") || self.eat_kw("ROW");
+            } else if self.eat_kw("FETCH") {
+                if !(self.eat_kw("FIRST") || self.eat_kw("NEXT")) {
+                    return Err("FETCH".into());
+                }
+                limit = Some(if matches!(self.peek(), Some(Tok::Number(_))) { self.count()? } else { 1 });
+                let _ = self.eat_kw("ROWS") || self.eat_kw("ROW");
+                self.expect_kw("ONLY")?;
+            } else {
+                break;
+            }
+        }
+        if self.is_kw("FOR") {
+            return Err("locking clause".into());
+        }
+        Ok(Query { with, body, order_by, limit, offset })
+    }
+
+    /// `ORDER BY …`, where one is.
+    fn order_by(&mut self) -> Result<Vec<OrderItem>, String> {
         let mut order_by = Vec::new();
         if self.eat_kw("ORDER") {
             self.expect_kw("BY")?;
@@ -161,31 +198,7 @@ impl Parser {
                 }
             }
         }
-        let (mut limit, mut offset) = (None, None);
-        loop {
-            if self.eat_kw("LIMIT") {
-                if self.eat_kw("ALL") {
-                    continue;
-                }
-                limit = Some(self.count()?);
-            } else if self.eat_kw("OFFSET") {
-                offset = Some(self.count()?);
-                let _ = self.eat_kw("ROWS") || self.eat_kw("ROW");
-            } else if self.eat_kw("FETCH") {
-                if !(self.eat_kw("FIRST") || self.eat_kw("NEXT")) {
-                    return Err("FETCH".into());
-                }
-                limit = Some(if matches!(self.peek(), Some(Tok::Number(_))) { self.count()? } else { 1 });
-                let _ = self.eat_kw("ROWS") || self.eat_kw("ROW");
-                self.expect_kw("ONLY")?;
-            } else {
-                break;
-            }
-        }
-        if self.is_kw("FOR") {
-            return Err("locking clause".into());
-        }
-        Ok(Query { with, body, order_by, limit, offset })
+        Ok(order_by)
     }
 
     fn count(&mut self) -> Result<u64, String> {
@@ -273,23 +286,116 @@ impl Parser {
         }
         let selection = if self.eat_kw("WHERE") { Some(self.expr()?) } else { None };
         let mut group_by = Vec::new();
+        let (mut sets, mut several) = (None, false);
         if self.eat_kw("GROUP") {
             self.expect_kw("BY")?;
-            if self.is_kw("ROLLUP") || self.is_kw("CUBE") || self.is_kw("GROUPING") {
-                return Err("grouping sets".into());
-            }
+            // Each item's alternatives; the sets are one of each, combined.
+            let mut all: Vec<Vec<usize>> = vec![Vec::new()];
             loop {
-                group_by.push(self.expr()?);
+                let item = self.grouping(&mut group_by)?;
+                several |= item.len() != 1;
+                all = all.iter().flat_map(|a| item.iter().map(|b| union(a, b))).collect();
+                if all.len() > 4096 {
+                    return Err("54001: too many grouping sets present (maximum 4096)".into());
+                }
                 if !self.eat_sym(",") {
                     break;
                 }
+            }
+            if several {
+                sets = Some(all);
             }
         }
         let having = if self.eat_kw("HAVING") { Some(self.expr()?) } else { None };
         if self.is_kw("WINDOW") {
             return Err("WINDOW clause".into());
         }
-        Ok(Select { distinct, items, from, selection, group_by, having })
+        Ok(Select { distinct, items, from, selection, group_by, sets, having })
+    }
+
+    /// One GROUP BY item as the sets it stands for, its expressions added to
+    /// `keys` where they are not there yet.
+    fn grouping(&mut self, keys: &mut Vec<Expr>) -> Result<Vec<Vec<usize>>, String> {
+        let next_opens = self.peek_at(1).is_some_and(|t| t.is_sym("("));
+        if (self.is_kw("ROLLUP") || self.is_kw("CUBE")) && next_opens {
+            let cube = self.next()?.is_kw("CUBE");
+            self.expect_sym("(")?;
+            let mut parts = Vec::new();
+            loop {
+                parts.push(self.grouping_part(keys)?);
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            self.expect_sym(")")?;
+            if cube && parts.len() > 12 {
+                return Err("54001: too many grouping sets present (maximum 4096)".into());
+            }
+            let of = |picked: &dyn Fn(usize) -> bool| {
+                parts.iter().enumerate().filter(|(i, _)| picked(*i)).fold(Vec::new(), |a, (_, p)| union(&a, p))
+            };
+            return Ok(if cube {
+                (0..1usize << parts.len()).rev().map(|m| of(&|i| m >> (parts.len() - 1 - i) & 1 == 1)).collect()
+            } else {
+                (0..=parts.len()).rev().map(|n| of(&|i| i < n)).collect()
+            });
+        }
+        if self.is_kw("GROUPING") && self.peek_at(1).is_some_and(|t| t.is_kw("SETS")) {
+            self.at += 2;
+            self.expect_sym("(")?;
+            let mut out = Vec::new();
+            loop {
+                out.extend(self.grouping(keys)?);
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+            self.expect_sym(")")?;
+            return Ok(out);
+        }
+        Ok(vec![self.grouping_part(keys)?])
+    }
+
+    /// `a` or `(a, b)`, as places in `keys`.
+    fn grouping_part(&mut self, keys: &mut Vec<Expr>) -> Result<Vec<usize>, String> {
+        let mut out = Vec::new();
+        let start = self.at;
+        let mut place = |e: Expr| {
+            let at = keys.iter().position(|k| *k == e).unwrap_or_else(|| {
+                keys.push(e);
+                keys.len() - 1
+            });
+            if !out.contains(&at) {
+                out.push(at);
+            }
+        };
+        if self.eat_sym("(") {
+            if self.eat_sym(")") {
+                return Ok(Vec::new());
+            }
+            let mut list = Vec::new();
+            let closed = loop {
+                match self.expr() {
+                    Ok(e) => list.push(e),
+                    Err(_) => break false,
+                }
+                if !self.eat_sym(",") {
+                    break self.eat_sym(")");
+                }
+            };
+            // `(a + b) * c` opens with a bracket too.
+            let ends = self.peek().is_none_or(|t| {
+                t.is_sym(",") || t.is_sym(")") || t.is_sym(";") || matches!(t, Tok::Word(w) if reserved(w))
+            });
+            if closed && ends {
+                list.into_iter().for_each(&mut place);
+                return Ok(out);
+            }
+            self.at = start;
+        }
+        let e = self.expr()?;
+        place(e);
+        Ok(out)
     }
 
     fn table_ref(&mut self) -> Result<TableRef, String> {
@@ -716,10 +822,82 @@ impl Parser {
             }
         }
         self.expect_sym(")")?;
-        if self.is_kw("OVER") || self.is_kw("FILTER") || self.is_kw("WITHIN") {
-            return Err("window or filtered aggregate".into());
+        if self.is_kw("WITHIN") {
+            return Err("ordered-set aggregate".into());
         }
-        Ok(Expr::Function { name, args, distinct, star })
+        if self.is_kw("FILTER") && self.peek_at(1).is_some_and(|t| t.is_sym("(")) {
+            // The rows it leaves out are NULLs, which no aggregate counts.
+            self.at += 2;
+            self.expect_kw("WHERE")?;
+            let cond = self.expr()?;
+            self.expect_sym(")")?;
+            if !matches!(name.as_str(), "SUM" | "AVG" | "COUNT" | "MIN" | "MAX") || args.len() + star as usize != 1 {
+                return Err(format!("FILTER of {name}"));
+            }
+            let value = if star { Expr::Literal(Literal::Int(1)) } else { args.remove(0) };
+            args = vec![Expr::Case { operand: None, whens: vec![(cond, value)], otherwise: None }];
+            star = false;
+        }
+        let func = Expr::Function { name, args, distinct, star };
+        if !self.eat_kw("OVER") {
+            return Ok(func);
+        }
+        self.window(func)
+    }
+
+    /// The rest of `f(…) OVER`.
+    fn window(&mut self, func: Expr) -> Result<Expr, String> {
+        if !self.eat_sym("(") {
+            return Err("a named window".into());
+        }
+        let mut partition = Vec::new();
+        if self.eat_kw("PARTITION") {
+            self.expect_kw("BY")?;
+            loop {
+                partition.push(self.expr()?);
+                if !self.eat_sym(",") {
+                    break;
+                }
+            }
+        }
+        let order = self.order_by()?;
+        let mut frame = Frame { rows: false, start: Bound::All, end: Bound::Rows(0) };
+        if self.is_kw("ROWS") || self.is_kw("RANGE") {
+            frame.rows = self.next()?.is_kw("ROWS");
+            let between = self.eat_kw("BETWEEN");
+            frame.start = self.bound(true)?;
+            if between {
+                self.expect_kw("AND")?;
+                frame.end = self.bound(false)?;
+            }
+            let offset = |b| matches!(b, Bound::Rows(n) if n != 0);
+            if !frame.rows && (offset(frame.start) || offset(frame.end)) {
+                return Err("RANGE with an offset".into());
+            }
+        }
+        if self.is_kw("GROUPS") || self.is_kw("EXCLUDE") {
+            return Err("this window frame".into());
+        }
+        self.expect_sym(")")?;
+        Ok(Expr::Window { func: func.boxed(), partition, order, frame })
+    }
+
+    /// One end of a frame.
+    fn bound(&mut self, start: bool) -> Result<Bound, String> {
+        if self.eat_kw("UNBOUNDED") {
+            self.expect_kw(if start { "PRECEDING" } else { "FOLLOWING" })?;
+            return Ok(Bound::All);
+        }
+        if self.eat_kw("CURRENT") {
+            self.expect_kw("ROW")?;
+            return Ok(Bound::Rows(0));
+        }
+        let n = i64::try_from(self.count()?).map_err(|_| "a frame that far")?;
+        if self.eat_kw("PRECEDING") {
+            return Ok(Bound::Rows(-n));
+        }
+        self.expect_kw("FOLLOWING")?;
+        Ok(Bound::Rows(n))
     }
 
     fn case(&mut self) -> Result<Expr, String> {
@@ -860,7 +1038,7 @@ mod tests {
     fn refuses_what_it_does_not_know() {
         for sql in [
             "select * from t where a = $1",
-            "select row_number() over () from t",
+            "select row_number() over w from t window w as (order by a)",
             "select * from t for update",
             "select a from t natural join u",
             "insert into t values (1)",

@@ -210,9 +210,10 @@ impl Manifest {
         self.groups.iter().map(|g| g.id + 1).max().unwrap_or(1)
     }
 
-    /// End of the last group's bytes in the segment file: where the next one goes.
+    /// End of the last live group's bytes in the segment file: where the next
+    /// one goes, once no query reads a dropped one's.
     pub fn segment_end(&self) -> u64 {
-        self.groups.iter().map(|g| g.seg_offset + g.seg_len).max().unwrap_or(0)
+        self.live().map(|g| g.seg_offset + g.seg_len).max().unwrap_or(0)
     }
 
     /// The first pointer-file slot no live group covers: where the unfrozen

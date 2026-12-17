@@ -110,6 +110,7 @@ pub fn run(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
         Plan::One => "One".into(),
         Plan::Shared { .. } => "Shared".into(),
         Plan::Union { .. } => "Union".into(),
+        Plan::Window { funcs, .. } => format!("Window ({} functions)", funcs.len()),
         Plan::Exists { tests, .. } => format!("Exists ({} tests)", tests.len()),
     };
     log::warn!(
@@ -190,6 +191,11 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
             let batches = run(input, ctx)?;
             let all = Batch::concat(batches, &shape);
             Ok(vec![sort::sort(&all, keys)?])
+        }
+        Plan::Window { input, parts, order, funcs } => {
+            let shape = input.shape();
+            let all = Batch::concat(run(input, ctx)?, &shape);
+            Ok(vec![super::window::window(&all, parts, order, funcs)?])
         }
         // Grouped by every column, with nothing to add up.
         Plan::Distinct { input } => {
@@ -1180,7 +1186,7 @@ fn scan_group(
         if !raw_tried[j] {
             raw_tried[j] = true;
             let f = &table.fields[cols[j]];
-            if f.null_flag.is_none() && matches!(f.ty, Ty::Int | Ty::Date | Ty::Ts | Ty::Dec) && f.scale <= DEC_SCALE
+            if f.null_flag.is_none() && matches!(f.ty, Ty::Int | Ty::Date | Ty::Ts | Ty::Dec(_)) && f.scale <= DEC_SCALE
                 && let Some(bytes) = &bufs[2 * j]
             {
                 let all = once(&opened.ints[j], || {
@@ -1198,7 +1204,7 @@ fn scan_group(
     let mut readers: Vec<Option<chunk::IntReader<'_>>> = Vec::with_capacity(cols.len());
     for (j, &c) in cols.iter().enumerate() {
         let f = &table.fields[c];
-        let ok = f.null_flag.is_none() && matches!(f.ty, Ty::Int | Ty::Date | Ty::Ts | Ty::Dec) && f.scale <= DEC_SCALE;
+        let ok = f.null_flag.is_none() && matches!(f.ty, Ty::Int | Ty::Date | Ty::Ts | Ty::Dec(_)) && f.scale <= DEC_SCALE;
         readers.push(match &bufs[2 * j] {
             Some(bytes) if ok => chunk::IntReader::open(bytes)
                 .map_err(|e| format!("{}.{}: {e}", table.name, f.name))?
@@ -1564,7 +1570,7 @@ fn whole_col(f: &super::plan::FieldMeta, bytes: &Option<Arc<Bytes>>, flags: &Opt
 
 /// A column's stored integers as the engine's: a DECIMAL at its own scale.
 fn int_data(v: Vec<i64>, f: &super::plan::FieldMeta) -> Data {
-    if f.ty == Ty::Dec { Data::D64(v, f.scale) } else { Data::I64(v) }
+    if matches!(f.ty, Ty::Dec(_)) { Data::D64(v, f.scale) } else { Data::I64(v) }
 }
 
 fn flatten_and(e: &BE, out: &mut Vec<BE>) {
@@ -1593,7 +1599,7 @@ fn raw_pred(e: &BE, table: &TableMeta, cols: &[usize]) -> Option<RawPred> {
     let op = *op;
     let k: i128 = match (f.ty, s) {
         (Ty::Int | Ty::Date | Ty::Ts, Scalar::Int(v)) => *v as i128,
-        (Ty::Dec, Scalar::Dec(v)) => {
+        (Ty::Dec(_), Scalar::Dec(v)) => {
             if f.scale > DEC_SCALE {
                 return None;
             }
@@ -1618,13 +1624,13 @@ fn raw_pred(e: &BE, table: &TableMeta, cols: &[usize]) -> Option<RawPred> {
 /// where its statistics say: a DECIMAL's at the engine's scale.
 fn int_range(i: usize, g: &crate::core::columnar::group::GroupMeta, table: &TableMeta, cols: &[usize]) -> Option<(i128, i128)> {
     let f = &table.fields[*cols.get(i)?];
-    if f.null_flag.is_some() || !matches!(f.ty, Ty::Int | Ty::Dec | Ty::Date | Ty::Ts) {
+    if f.null_flag.is_some() || !matches!(f.ty, Ty::Int | Ty::Dec(_) | Ty::Date | Ty::Ts) {
         return None;
     }
     let k = g.fields.iter().position(|w| *w == f.write_order)?;
     let (lo, hi) = g.columns[k].stats.int_range?;
     // Stored at the column's own places; constants are at the engine's.
-    if f.ty == Ty::Dec && f.scale != DEC_SCALE {
+    if matches!(f.ty, Ty::Dec(_)) && f.scale != DEC_SCALE {
         if f.scale > DEC_SCALE {
             return None;
         }
@@ -2048,11 +2054,113 @@ enum Acc {
     /// MIN or (`max`) MAX of integers, dates and decimals: the value, and
     /// whether there is one.
     Ends { max: bool, v: Vec<i128>, seen: Vec<bool> },
+    /// SUM or (`avg`) AVG of decimals with places of their own: the sum,
+    /// how many, and whether one went past the digits there are.
+    Nums { avg: bool, v: Vec<PgNum>, n: Vec<i64>, past: bool },
+    Spread(Vec<Moments>),
     /// MIN or MAX of anything else.
     EndsAny { max: bool, v: Vec<Scalar> },
     /// DISTINCT, beside aggregates that are not (or are of another
     /// argument): each (group, value) once, and how many groups there are.
     Distinct(Box<Groups>, usize),
+}
+
+/// A sum divided by its count, as PostgreSQL's AVG does; 0 by none.
+pub fn quotient(sum: PgNum, n: i64) -> Result<PgNum, String> {
+    match sum.div(PgNum::int(n as i128)) {
+        _ if n == 0 => Ok(PgNum::int(0)),
+        Ok(Some(q)) => Ok(q),
+        _ => Err(crate::core::rql::expr::PAST_38_DIGITS.into()),
+    }
+}
+
+fn quotients(sums: impl Iterator<Item = PgNum>, n: &[i64]) -> Result<Vec<PgNum>, String> {
+    sums.zip(n).map(|(v, n)| quotient(v, *n)).collect()
+}
+
+/// What a variance is made from: how many, their sum, and the sum of their
+/// squares; of doubles, the sum of the squares of their distances instead,
+/// added up as PostgreSQL's `float8_accum` does.
+#[derive(Clone, Copy, Default)]
+struct Moments {
+    n: i64,
+    sum: i128,
+    squares: i128,
+    sx: f64,
+    sxx: f64,
+    past: bool,
+}
+
+impl Moments {
+    fn add(&mut self, x: i128) {
+        self.n += 1;
+        self.sum += x;
+        match x.checked_mul(x).and_then(|s| self.squares.checked_add(s)) {
+            Some(s) => self.squares = s,
+            None => self.past = true,
+        }
+    }
+
+    fn add_float(&mut self, x: f64) {
+        let before = self.n as f64;
+        self.n += 1;
+        self.sx += x;
+        if before > 0.0 {
+            let n = before + 1.0;
+            let d = x * n - self.sx;
+            self.sxx += d * d / (n * before);
+        }
+    }
+
+    fn merge(&mut self, o: &Moments) {
+        if o.n == 0 {
+            return;
+        }
+        if self.n == 0 {
+            *self = *o;
+            return;
+        }
+        let (a, b) = (self.n as f64, o.n as f64);
+        let d = self.sx / a - o.sx / b;
+        self.sxx += o.sxx + a * b * d * d / (a + b);
+        self.sx += o.sx;
+        self.n += o.n;
+        self.sum += o.sum;
+        self.past |= o.past;
+        match self.squares.checked_add(o.squares) {
+            Some(s) => self.squares = s,
+            None => self.past = true,
+        }
+    }
+
+    /// The variance or its `root`, of values `s` places down; `None` (NULL)
+    /// where there are too few.
+    fn exact(&self, root: bool, sample: bool, s: u8) -> Result<Option<PgNum>, String> {
+        let past = || String::from(crate::core::rql::expr::PAST_38_DIGITS);
+        if self.n == 0 || (sample && self.n == 1) {
+            return Ok(None);
+        }
+        if self.past {
+            return Err(past());
+        }
+        let n = self.n as i128;
+        let sum = PgNum { m: self.sum, s: s as u32 };
+        let squares = PgNum { m: self.squares, s: 2 * s as u32 };
+        let top = PgNum::int(n).mul(squares).zip(sum.mul(sum)).and_then(|(a, b)| a.sub(b)).ok_or_else(past)?;
+        if top.m <= 0 {
+            return Ok(Some(PgNum::int(0)));
+        }
+        let v = top.div(PgNum::int(if sample { n * (n - 1) } else { n * n })).ok().flatten().ok_or_else(past)?;
+        Ok(Some(if root { v.sqrt_at(v.s).ok_or_else(past)? } else { v }))
+    }
+
+    fn float(&self, root: bool, sample: bool) -> Option<f64> {
+        if self.n == 0 || (sample && self.n == 1) {
+            return None;
+        }
+        let v = self.sxx / if sample { self.n as f64 - 1.0 } else { self.n as f64 };
+        Some(if root { v.sqrt() } else { v })
+    }
 }
 
 impl Acc {
@@ -2061,8 +2169,13 @@ impl Acc {
             return Acc::Distinct(Box::new(Groups::new(0)), 0);
         }
         let float = s.arg.as_ref().is_some_and(|a| a.ty == Ty::F64);
+        let own = s.arg.as_ref().is_some_and(|a| a.ty == Ty::Num);
         match s.f {
             AggF::CountStar | AggF::Count => Acc::Count(Vec::new()),
+            AggF::Spread { .. } => Acc::Spread(Vec::new()),
+            AggF::Sum | AggF::Avg if own => {
+                Acc::Nums { avg: matches!(s.f, AggF::Avg), v: Vec::new(), n: Vec::new(), past: false }
+            }
             AggF::Sum if float => Acc::SumF(Vec::new(), Vec::new()),
             AggF::Sum => Acc::SumI(Vec::new(), Vec::new()),
             AggF::Avg if float => Acc::AvgF(Vec::new(), Vec::new()),
@@ -2070,7 +2183,7 @@ impl Acc {
             AggF::Min | AggF::Max => {
                 let max = matches!(s.f, AggF::Max);
                 match s.arg.as_ref().map(|a| a.ty) {
-                    Some(Ty::Int | Ty::Date | Ty::Ts | Ty::Dec) => Acc::Ends { max, v: Vec::new(), seen: Vec::new() },
+                    Some(Ty::Int | Ty::Date | Ty::Ts | Ty::Dec(_)) => Acc::Ends { max, v: Vec::new(), seen: Vec::new() },
                     _ => Acc::EndsAny { max, v: Vec::new() },
                 }
             }
@@ -2101,6 +2214,11 @@ impl Acc {
                 seen.resize(n, false)
             }
             Acc::EndsAny { v, .. } => v.resize(n, Scalar::Null),
+            Acc::Spread(v) => v.resize(n, Moments::default()),
+            Acc::Nums { v, n: c, .. } => {
+                v.resize(n, PgNum::int(0));
+                c.resize(n, 0)
+            }
             Acc::Distinct(_, groups) => *groups = n,
         }
     }
@@ -2275,6 +2393,31 @@ impl Acc {
                     _ => {}
                 }
             }
+            (Acc::Spread(v), Some(c)) => {
+                let held = gid.iter().enumerate().filter(|(i, _)| !c.is_null(*i));
+                // (A decimal's places are its type's: counted in those.)
+                let unit = if let Ty::Dec(s) = c.ty { dec_mul(s as u32) } else { 1 };
+                match &c.data {
+                    Data::I64(x) => held.for_each(|(i, g)| v[*g as usize].add(x[i] as i128)),
+                    Data::D64(x, s) if dec_mul(*s) == unit => held.for_each(|(i, g)| v[*g as usize].add(x[i] as i128)),
+                    Data::D64(x, s) => held.for_each(|(i, g)| v[*g as usize].add(x[i] as i128 * dec_mul(*s) / unit)),
+                    Data::I128(x) => held.for_each(|(i, g)| v[*g as usize].add(x[i] / unit)),
+                    Data::F64(x) => held.for_each(|(i, g)| v[*g as usize].add_float(x[i])),
+                    _ => {}
+                }
+            }
+            (Acc::Nums { v, n, past, .. }, Some(c)) => {
+                if let Data::Num(x) = &c.data {
+                    for (i, g) in gid.iter().enumerate().filter(|(i, _)| !c.is_null(*i)) {
+                        let g = *g as usize;
+                        match v[g].add(x[i]) {
+                            Some(s) => v[g] = s,
+                            None => *past = true,
+                        }
+                        n[g] += 1;
+                    }
+                }
+            }
             (Acc::EndsAny { max, v }, Some(c)) => {
                 let better = if *max { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
                 for (i, g) in gid.iter().enumerate().filter(|(i, _)| !c.is_null(*i)) {
@@ -2349,6 +2492,15 @@ impl Acc {
                     sa[to] = true;
                 }
             }
+            (Acc::Spread(a), Acc::Spread(b)) => a[to].merge(&b[from]),
+            (Acc::Nums { v: a, n: na, past, .. }, Acc::Nums { v: b, n: nb, past: other, .. }) => {
+                match a[to].add(b[from]) {
+                    Some(s) => a[to] = s,
+                    None => *past = true,
+                }
+                *past |= other;
+                na[to] += nb[from];
+            }
             (Acc::EndsAny { max, v: a }, Acc::EndsAny { v: b, .. }) => {
                 let better = if *max { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
                 if !b[from].is_null() && (a[to].is_null() || scalar_cmp(&b[from], &a[to], pad) == Some(better)) {
@@ -2382,14 +2534,36 @@ impl Acc {
             }
             Acc::SumF(v, seen) => (Data::F64(v), none(&seen)),
             Acc::AvgI(v, n) => {
-                let avg = |(v, n): (&i128, &i64)| if *n == 0 { 0 } else { super::expr::div_round(*v, *n as i128) };
-                (Data::I128(v.iter().zip(&n).map(avg).collect()), no_rows(&n))
+                let s = match spec.arg.as_ref().map(|a| a.ty) {
+                    Some(Ty::Dec(s)) => s,
+                    _ => 0,
+                };
+                (Data::Num(quotients(v.iter().map(|v| num_of(*v, s)), &n)?), no_rows(&n))
+            }
+            Acc::Spread(v) => {
+                let AggF::Spread { root, sample } = spec.f else { return Err("a variance of something else".into()) };
+                let of = spec.arg.as_ref().map(|a| a.ty);
+                let mut b = ColBuilder::new(spec.ty, spec.db.clone(), v.len());
+                for m in &v {
+                    let s = match of {
+                        Some(Ty::F64) => m.float(root, sample).map(Scalar::F64),
+                        Some(Ty::Dec(s)) => m.exact(root, sample, s)?.map(Scalar::Num),
+                        _ => m.exact(root, sample, 0)?.map(Scalar::Num),
+                    };
+                    b.push(&s.unwrap_or(Scalar::Null));
+                }
+                return Ok(b.finish());
+            }
+            Acc::Nums { past: true, .. } => return Err(crate::core::rql::expr::PAST_38_DIGITS.into()),
+            Acc::Nums { avg, v, n, .. } => {
+                let v = if avg { quotients(v.into_iter(), &n)? } else { v };
+                (Data::Num(v), no_rows(&n))
             }
             Acc::AvgF(v, n) => {
                 let avg = |(v, n): (&f64, &i64)| if *n == 0 { 0.0 } else { *v / *n as f64 };
                 (Data::F64(v.iter().zip(&n).map(avg).collect()), no_rows(&n))
             }
-            Acc::Ends { v, seen, .. } => (if spec.ty == Ty::Dec { Data::I128(v) } else { whole(v)? }, none(&seen)),
+            Acc::Ends { v, seen, .. } => (if matches!(spec.ty, Ty::Dec(_)) { Data::I128(v) } else { whole(v)? }, none(&seen)),
             Acc::EndsAny { v, .. } => {
                 let mut b = ColBuilder::new(spec.ty, spec.db.clone(), v.len());
                 v.iter().for_each(|s| b.push(s));

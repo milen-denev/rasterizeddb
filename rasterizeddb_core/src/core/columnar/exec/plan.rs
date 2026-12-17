@@ -29,6 +29,8 @@ pub struct TableMeta {
     pub fields: Vec<FieldMeta>,
     pub groups: Vec<TableGroup>,
     pub rows: u64,
+    /// Keeps the groups' bytes where they are while the query runs.
+    pub segment: tokio::sync::OwnedRwLockReadGuard<()>,
     pub table: Arc<crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>>,
 }
 
@@ -141,6 +143,9 @@ pub enum AggF {
     Avg,
     Min,
     Max,
+    /// STDDEV and VARIANCE: the square root taken or not, of a sample or
+    /// of the whole.
+    Spread { root: bool, sample: bool },
 }
 
 #[derive(Clone, Debug)]
@@ -148,6 +153,42 @@ pub struct AggSpec {
     pub f: AggF,
     pub arg: Option<BE>,
     pub distinct: bool,
+    pub ty: Ty,
+    pub db: DbType,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WinF {
+    Agg(WinAgg),
+    RowNumber,
+    Rank,
+    DenseRank,
+    PercentRank,
+    CumeDist,
+    Ntile(i64),
+    /// The value so many rows on (LAG: back).
+    Offset(i64),
+    First,
+    Last,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WinAgg {
+    CountStar,
+    Count,
+    Sum,
+    Avg,
+    Min,
+    Max,
+}
+
+#[derive(Clone, Debug)]
+pub struct WinSpec {
+    pub f: WinF,
+    pub arg: Option<BE>,
+    /// LAG and LEAD's value where there is no such row.
+    pub otherwise: Scalar,
+    pub frame: Frame,
     pub ty: Ty,
     pub db: DbType,
 }
@@ -174,6 +215,9 @@ pub enum Plan {
     Sort { input: Box<Plan>, keys: Vec<SortKey> },
     Limit { input: Box<Plan>, limit: Option<u64>, offset: u64 },
     Distinct { input: Box<Plan> },
+    /// The input's rows, each with the windows' values after its columns:
+    /// window functions of one PARTITION BY and ORDER BY.
+    Window { input: Box<Plan>, parts: Vec<BE>, order: Vec<SortKey>, funcs: Vec<WinSpec> },
     /// One row with no columns: a SELECT with no FROM.
     One,
     Union { inputs: Vec<Plan>, all: bool },
@@ -204,6 +248,11 @@ impl Plan {
                 .map(|k| (k.ty, k.db.clone()))
                 .chain(aggs.iter().map(|a| (a.ty, a.db.clone())))
                 .collect(),
+            Plan::Window { input, funcs, .. } => {
+                let mut s = input.shape();
+                s.extend(funcs.iter().map(|f| (f.ty, f.db.clone())));
+                s
+            }
             Plan::One => Vec::new(),
             Plan::Union { inputs, .. } => inputs[0].shape(),
             Plan::Shared { plan, .. } => plan.shape(),
@@ -281,14 +330,26 @@ impl Env for RowEnv<'_> {
 }
 
 pub fn is_aggregate(name: &str) -> bool {
-    matches!(name, "SUM" | "AVG" | "COUNT" | "MIN" | "MAX")
+    matches!(name, "SUM" | "AVG" | "COUNT" | "MIN" | "MAX") || spread(name).is_some()
+}
+
+/// STDDEV and VARIANCE by their names: the root taken, over a sample.
+fn spread(name: &str) -> Option<AggF> {
+    let (root, sample) = match name {
+        "STDDEV" | "STDDEV_SAMP" => (true, true),
+        "STDDEV_POP" => (true, false),
+        "VARIANCE" | "VAR_SAMP" => (false, true),
+        "VAR_POP" => (false, false),
+        _ => return None,
+    };
+    Some(AggF::Spread { root, sample })
 }
 
 /// Binds against a scope, with some expressions replaced by given columns
 /// (a decorrelated subquery's answer).
 struct SubstEnv<'a> {
     scope: &'a Scope,
-    subst: &'a [(Expr, usize)],
+    subst: &'a [(Expr, BE)],
 }
 
 impl Env for SubstEnv<'_> {
@@ -297,10 +358,9 @@ impl Env for SubstEnv<'_> {
     }
 
     fn special(&mut self, e: &Expr) -> Result<Option<BE>, String> {
-        for (x, i) in self.subst {
+        for (x, b) in self.subst {
             if x == e {
-                let c = &self.scope.cols[*i];
-                return Ok(Some(BE::col(*i, c.ty, c.db.clone())));
+                return Ok(Some(b.clone()));
             }
         }
         RowEnv { scope: self.scope }.special(e)
@@ -409,6 +469,7 @@ pub fn optimize(plan: Plan) -> Plan {
         Plan::Sort { input, keys } => Plan::Sort { input: rec(input), keys },
         Plan::Limit { input, limit, offset } => Plan::Limit { input: rec(input), limit, offset },
         Plan::Distinct { input } => Plan::Distinct { input: rec(input) },
+        Plan::Window { input, parts, order, funcs } => Plan::Window { input: rec(input), parts, order, funcs },
         Plan::Union { inputs, all } => Plan::Union { inputs: inputs.into_iter().map(optimize).collect(), all },
         p @ (Plan::Scan { .. } | Plan::One | Plan::Shared { .. }) => p,
     }
@@ -609,20 +670,36 @@ impl<'a> Planner<'a> {
         match s {
             SetExpr::Select(sel) => self.select(sel, &[], None, None, ctes),
             SetExpr::Query(q) => self.query(q, ctes),
-            SetExpr::SetOp { op: SetOp::Union, all, left, right } => {
+            SetExpr::SetOp { op, all, left, right } => {
                 let l = self.set_expr(left, ctes)?;
                 let r = self.set_expr(right, ctes)?;
                 let (ls, rs) = (l.plan.shape(), r.plan.shape());
-                if ls.len() != rs.len() || ls.iter().zip(&rs).any(|(a, b)| a.0 != b.0) {
-                    return Err("UNION of different shapes".into());
+                if ls.len() != rs.len() {
+                    return Err("a set operation of different shapes".into());
                 }
-                let mut plan = Plan::Union { inputs: vec![l.plan, r.plan], all: *all };
+                let to = ls.iter().zip(&rs).map(|(a, b)| expr::union_type(a, b)).collect::<Result<Vec<_>, String>>()?;
+                let mut inputs = Vec::with_capacity(2);
+                for (plan, is) in [(l.plan, ls), (r.plan, rs)] {
+                    if is.iter().zip(&to).all(|(a, b)| a.0 == b.0 && (a.0 != Ty::Int || a.1 == b.1)) {
+                        inputs.push(plan);
+                        continue;
+                    }
+                    let exprs = is.into_iter().zip(&to).enumerate();
+                    let exprs = exprs.map(|(i, ((ty, db), to))| expr::cast_to(BE::col(i, ty, db), to.0, to.1.clone()));
+                    inputs.push(Plan::Project { input: Box::new(plan), exprs: exprs.collect::<Result<_, _>>()? });
+                }
+                if *op != SetOp::Union {
+                    if *all {
+                        return Err("INTERSECT ALL / EXCEPT ALL".into());
+                    }
+                    return Ok(Planned { plan: in_both(inputs, &to, *op == SetOp::Intersect), names: l.names });
+                }
+                let mut plan = Plan::Union { inputs, all: *all };
                 if !*all {
                     plan = Plan::Distinct { input: Box::new(plan) };
                 }
                 Ok(Planned { plan, names: l.names })
             }
-            SetExpr::SetOp { .. } => Err("INTERSECT / EXCEPT".into()),
         }
     }
 
@@ -680,60 +757,128 @@ impl<'a> Planner<'a> {
             }
             TableRef::Join { left, right, kind, on } => {
                 let kind = *kind;
-                if matches!(kind, JoinKind_::Inner | JoinKind_::Cross) {
-                    return Err("inner join tree inside a FROM item".into());
-                }
                 let _ = pending;
-                let l = self.from_item(left, ctes, &mut Vec::new())?;
-                let mut r = self.from_item(right, ctes, &mut Vec::new())?;
-                if kind != JoinKind_::Left {
-                    return Err("RIGHT / FULL join".into());
+                // Inner joins under an outer one: joined as a FROM of their own.
+                if matches!(kind, JoinKind_::Inner | JoinKind_::Cross) {
+                    let s = Select {
+                        distinct: false,
+                        items: vec![SelectItem::Wildcard(None)],
+                        from: vec![t.clone()],
+                        selection: None,
+                        group_by: Vec::new(),
+                        sets: None,
+                        having: None,
+                    };
+                    let (rel, subq) = self.from_where(&s, ctes)?;
+                    return if subq.is_empty() { Ok(rel) } else { Err("a subquery in an inner JOIN's ON".into()) };
                 }
+                let l = self.from_item(left, ctes, &mut Vec::new())?;
+                let r = self.from_item(right, ctes, &mut Vec::new())?;
                 let mut conj = Vec::new();
                 if let Some(on) = on {
                     conjuncts(on, &mut conj);
                 }
-                let (mut lkeys, mut rkeys, mut residual) = (Vec::new(), Vec::new(), Vec::new());
-                for c in conj {
-                    let side = sides(&c, &l.scope, &r.scope)?;
-                    match side {
-                        (false, true) => {
-                            // A condition on the inner side alone filters it.
-                            let b = bind(&c, &mut RowEnv { scope: &r.scope })?;
-                            r.plan = add_filter(r.plan, b);
-                            r.est *= 0.3;
-                        }
-                        (true, true) => match equi(&c, &l.scope, &r.scope)? {
-                            Some((a, b)) => {
-                                lkeys.push(a);
-                                rkeys.push(b);
-                            }
-                            None => residual.push(c),
-                        },
-                        _ => return Err("LEFT JOIN condition on the outer side alone".into()),
+                match kind {
+                    JoinKind_::Right => {
+                        // The other way round, and the columns put back.
+                        let (nl, nr) = (l.scope.cols.len(), r.scope.cols.len());
+                        let joined = self.outer_join(r, l, conj)?;
+                        let shape = joined.plan.shape();
+                        let order: Vec<usize> = (nr..nr + nl).chain(0..nr).collect();
+                        let exprs = order.iter().map(|&i| BE::col(i, shape[i].0, shape[i].1.clone())).collect();
+                        let mut scope = Scope { cols: order.iter().map(|&i| joined.scope.cols[i].clone()).collect() };
+                        scope.cols.iter_mut().zip(0..).for_each(|(c, i)| c.from_pos = i);
+                        Ok(Rel { plan: Plan::Project { input: Box::new(joined.plan), exprs }, scope, ..joined })
                     }
+                    JoinKind_::Full => self.full_join(l, r, conj),
+                    _ => self.outer_join(l, r, conj),
                 }
-                if lkeys.is_empty() {
-                    return Err("LEFT JOIN without an equality".into());
-                }
-                let both = l.scope.concat(&r.scope);
-                let residual = and_all(residual.iter().map(|c| bind(c, &mut RowEnv { scope: &both })).collect::<Result<_, _>>()?);
-                let est = l.est.max(r.est);
-                Ok(Rel {
-                    plan: Plan::Join {
-                        left: Box::new(l.plan),
-                        right: Box::new(r.plan),
-                        kind: JoinKind::Left,
-                        lkeys,
-                        rkeys,
-                        residual,
-                    },
-                    scope: both,
-                    est,
-                    base: l.base.max(r.base),
-                })
             }
         }
+    }
+
+    /// `l LEFT JOIN r ON conj`.
+    fn outer_join(&self, l: Rel, mut r: Rel, conj: Vec<Expr>) -> Result<Rel, String> {
+        let (mut lkeys, mut rkeys, mut residual) = (Vec::new(), Vec::new(), Vec::new());
+        for c in conj {
+            if c.has_subquery() {
+                return Err("a subquery in an outer join's ON".into());
+            }
+            match sides(&c, &l.scope, &r.scope)? {
+                (false, true) => {
+                    // A condition on the inner side alone filters it.
+                    let b = bind(&c, &mut RowEnv { scope: &r.scope })?;
+                    r.plan = add_filter(r.plan, b);
+                    r.est *= 0.3;
+                }
+                (true, true) => match equi(&c, &l.scope, &r.scope)? {
+                    Some((a, b)) => {
+                        lkeys.push(a);
+                        rkeys.push(b);
+                    }
+                    None => residual.push(c),
+                },
+                // One on the outer side decides what matches, not what stays.
+                _ => residual.push(c),
+            }
+        }
+        if lkeys.is_empty() {
+            return Err("LEFT JOIN without an equality".into());
+        }
+        let both = side_by_side(&l.scope, &r.scope);
+        let residual = and_all(residual.iter().map(|c| bind(c, &mut RowEnv { scope: &both })).collect::<Result<_, _>>()?);
+        Ok(Rel {
+            est: l.est.max(r.est),
+            base: l.base.max(r.base),
+            scope: both,
+            plan: Plan::Join {
+                left: Box::new(l.plan),
+                right: Box::new(r.plan),
+                kind: JoinKind::Left,
+                lkeys,
+                rkeys,
+                residual,
+            },
+        })
+    }
+
+    /// `l FULL JOIN r ON conj`: the left join, and the right side's rows
+    /// that have no match.
+    fn full_join(&self, l: Rel, r: Rel, conj: Vec<Expr>) -> Result<Rel, String> {
+        let (mut lkeys, mut rkeys) = (Vec::new(), Vec::new());
+        for c in &conj {
+            let (a, b) = equi(c, &l.scope, &r.scope)?.ok_or("FULL JOIN on more than equalities")?;
+            lkeys.push(a);
+            rkeys.push(b);
+        }
+        if lkeys.is_empty() {
+            return Err("FULL JOIN without an equality".into());
+        }
+        let scope = side_by_side(&l.scope, &r.scope);
+        let (est, base) = (l.est + r.est, l.base.max(r.base));
+        let (left, right) = (shared(l.plan), shared(r.plan));
+        let nulls = left.shape().into_iter().map(|(ty, db)| BE::null(ty, db));
+        let theirs = right.shape().into_iter().enumerate().map(|(i, (ty, db))| BE::col(i, ty, db));
+        let alone = Plan::Project {
+            exprs: nulls.chain(theirs).collect(),
+            input: Box::new(Plan::Join {
+                left: Box::new(right.clone()),
+                right: Box::new(left.clone()),
+                kind: JoinKind::Anti,
+                lkeys: rkeys.clone(),
+                rkeys: lkeys.clone(),
+                residual: None,
+            }),
+        };
+        let matched = Plan::Join {
+            left: Box::new(left),
+            right: Box::new(right),
+            kind: JoinKind::Left,
+            lkeys,
+            rkeys,
+            residual: None,
+        };
+        Ok(Rel { plan: Plan::Union { inputs: vec![matched, alone], all: true }, scope, est, base })
     }
 
     /// FROM and WHERE: the joined relations with their filters, and the
@@ -758,8 +903,11 @@ impl<'a> Planner<'a> {
         }
         let mut pos = 0u32;
         for r in rels.iter_mut() {
-            for c in r.scope.cols.iter_mut() {
-                c.from_pos = pos;
+            // (One that is itself a join has its own order.)
+            let mut own: Vec<usize> = (0..r.scope.cols.len()).collect();
+            own.sort_by_key(|i| r.scope.cols[*i].from_pos);
+            for i in own {
+                r.scope.cols[i].from_pos = pos;
                 pos += 1;
             }
         }
@@ -890,7 +1038,11 @@ impl<'a> Planner<'a> {
                         o.expr.clone()
                     }
                 }
-                e => e.clone(),
+                e => {
+                    let mut e = e.clone();
+                    by_alias(&mut e, &items, &input_scope);
+                    e
+                }
             };
             order_exprs.push(e);
         }
@@ -941,12 +1093,38 @@ impl<'a> Planner<'a> {
                 aggs.push(agg_spec(c, &input_scope)?);
             }
             let nk = keys.len();
-            plan = Plan::Agg { input: Box::new(plan), keys: keys.clone(), aggs: aggs.clone() };
-            let mut env = AggEnv { keys: &key_exprs, key_be: &keys, calls: &calls, aggs: &aggs, input: &input_scope, nk };
+            // GROUPING(…): which of its arguments a row is not grouped by.
+            let mut groupings: Vec<Expr> = Vec::new();
+            for e in items.iter().map(|(e, _)| e).chain(&s.having).chain(&order_exprs) {
+                e.walk(&mut |x| {
+                    if matches!(x, Expr::Function { name, .. } if name == "GROUPING") && !groupings.contains(x) {
+                        groupings.push(x.clone());
+                    }
+                });
+            }
+            let asked: Vec<Vec<usize>> = groupings
+                .iter()
+                .map(|g| {
+                    let Expr::Function { args, .. } = g else { unreachable!() };
+                    let at = |a: &Expr| key_exprs.iter().position(|k| k == a);
+                    args.iter().map(|a| at(a).ok_or("42803: arguments to GROUPING must be grouping expressions")).collect()
+                })
+                .collect::<Result<_, _>>()?;
+            plan = match &s.sets {
+                None if groupings.is_empty() => Plan::Agg { input: Box::new(plan), keys: keys.clone(), aggs: aggs.clone() },
+                sets => {
+                    let whole = [(0..nk).collect::<Vec<usize>>()];
+                    grouping_sets(plan, &keys, &aggs, sets.as_deref().unwrap_or(&whole), &asked)?
+                }
+            };
+            let mut env = AggEnv { keys: &key_exprs, key_be: &keys, calls: &calls, aggs: &aggs, groupings: &groupings, input: &input_scope, nk };
             if let Some(h) = &s.having {
                 let pred = bind(h, &mut env)?;
                 plan = add_filter(plan, pred);
             }
+            let (with, calls) = self.windows(plan, &items, &order_exprs, &mut env)?;
+            plan = with;
+            let mut env = WinEnv { under: &mut env, calls: &calls };
             outputs = items.iter().map(|(e, _)| bind(e, &mut env)).collect::<Result<_, _>>()?;
             sort_keys = order
                 .iter()
@@ -957,6 +1135,9 @@ impl<'a> Planner<'a> {
                 .collect::<Result<_, String>>()?;
         } else {
             let mut env = RowEnv { scope: &input_scope };
+            let (with, calls) = self.windows(plan, &items, &order_exprs, &mut env)?;
+            plan = with;
+            let mut env = WinEnv { under: &mut env, calls: &calls };
             outputs = items.iter().map(|(e, _)| bind(e, &mut env)).collect::<Result<_, _>>()?;
             sort_keys = order
                 .iter()
@@ -969,11 +1150,18 @@ impl<'a> Planner<'a> {
         let names: Vec<String> = items.iter().map(|(_, n)| n.clone()).collect();
         let n_out = outputs.len();
         if s.distinct {
-            if !sort_keys.is_empty() {
-                return Err("ORDER BY with DISTINCT".into());
+            // Ordered by what it lists.
+            let mut keys = Vec::with_capacity(sort_keys.len());
+            for (k, e) in sort_keys.into_iter().zip(&order_exprs) {
+                let i = items.iter().position(|(x, _)| x == e);
+                let i = i.ok_or("42P10: for SELECT DISTINCT, ORDER BY expressions must appear in select list")?;
+                keys.push(SortKey { e: BE::col(i, k.e.ty, k.e.db.clone()), ..k });
             }
             plan = Plan::Project { input: Box::new(plan), exprs: outputs };
             plan = Plan::Distinct { input: Box::new(plan) };
+            if !keys.is_empty() {
+                plan = Plan::Sort { input: Box::new(plan), keys };
+            }
         } else if sort_keys.is_empty() {
             plan = Plan::Project { input: Box::new(plan), exprs: outputs };
         } else {
@@ -999,6 +1187,41 @@ impl<'a> Planner<'a> {
             plan = Plan::Limit { input: Box::new(plan), limit, offset: offset.unwrap_or(0) };
         }
         Ok(Planned { plan, names })
+    }
+
+    /// `plan` with the windows the select list and ORDER BY call for, one
+    /// node for each PARTITION BY and ORDER BY among them, and each call
+    /// with the column its value is in.
+    fn windows(&self, mut plan: Plan, items: &[(Expr, String)], order: &[Expr], env: &mut dyn Env) -> Result<(Plan, Vec<(Expr, BE)>), String> {
+        let mut calls: Vec<Expr> = Vec::new();
+        for e in items.iter().map(|(e, _)| e).chain(order) {
+            e.walk(&mut |x| {
+                if matches!(x, Expr::Window { .. }) && !calls.contains(x) {
+                    calls.push(x.clone());
+                }
+            });
+        }
+        let mut out: Vec<(Expr, BE)> = Vec::new();
+        while let Some(Expr::Window { partition, order, .. }) = calls.first().cloned() {
+            let same = |c: &Expr| matches!(c, Expr::Window { partition: p, order: o, .. } if *p == partition && *o == order);
+            let (now, rest): (Vec<Expr>, Vec<Expr>) = calls.into_iter().partition(same);
+            calls = rest;
+            let width = plan.shape().len();
+            let parts = partition.iter().map(|e| bind(e, env)).collect::<Result<Vec<_>, _>>()?;
+            let keys = order
+                .iter()
+                .map(|o| Ok(SortKey { e: bind(&o.expr, env)?, desc: o.desc, nulls_first: o.nulls_first.unwrap_or(o.desc) }))
+                .collect::<Result<Vec<_>, String>>()?;
+            let mut funcs = Vec::with_capacity(now.len());
+            for c in now {
+                let Expr::Window { func, frame, .. } = &c else { unreachable!() };
+                let f = win_spec(func, *frame, env)?;
+                out.push((c, BE::col(width + funcs.len(), f.ty, f.db.clone())));
+                funcs.push(f);
+            }
+            plan = Plan::Window { input: Box::new(plan), parts, order: keys, funcs };
+        }
+        Ok((plan, out))
     }
 
     /// Joins the answer of a WHERE conjunct's subquery onto `rel`.
@@ -1041,13 +1264,7 @@ impl<'a> Planner<'a> {
                 }
                 let l = bind(expr, &mut RowEnv { scope: &rel.scope })?;
                 let (rty, rdb) = sub.plan.shape()[0].clone();
-                let mut r = BE::col(0, rty, rdb);
-                let mut l2 = l;
-                if l2.ty != r.ty {
-                    let ty = if l2.ty == Ty::Dec || r.ty == Ty::Dec { Ty::Dec } else { return Err("IN of different types".into()) };
-                    l2 = expr::cast(l2, ty)?;
-                    r = expr::cast(r, ty)?;
-                }
+                let (l2, r) = coerce_keys(l, BE::col(0, rty, rdb))?;
                 Ok(Rel {
                     plan: Plan::Join {
                         left: Box::new(rel.plan),
@@ -1068,6 +1285,7 @@ impl<'a> Planner<'a> {
             {
                 let sub_expr = if matches!(**right, Expr::Subquery(_)) { &**right } else { &**left };
                 let Expr::Subquery(query) = sub_expr else { unreachable!() };
+                let counts = is_count(query);
                 let (inner, keys, residual) = self.correlated(query, &rel.scope, ctes, true)?;
                 if residual.is_some() {
                     return Err("scalar subquery with a non-equality correlation".into());
@@ -1091,7 +1309,14 @@ impl<'a> Planner<'a> {
                     rkeys,
                     residual: None,
                 };
-                let subst = [(sub_expr.clone(), n_left + val)];
+                let (ty, db) = inner_shape[val].clone();
+                let mut value = BE::col(n_left + val, ty, db.clone());
+                // Of no rows at all a count is 0, and there is no group.
+                if counts {
+                    let none = BE { k: K::Lit(Scalar::Int(0)), ty, db: db.clone() };
+                    value = BE { k: K::Func(expr::Func::Coalesce, vec![value, none]), ty, db };
+                }
+                let subst = [(sub_expr.clone(), value)];
                 let pred = bind(c, &mut SubstEnv { scope: &scope, subst: &subst })?;
                 let plan = add_filter(plan, pred);
                 // The joined columns are dropped again.
@@ -1103,8 +1328,79 @@ impl<'a> Planner<'a> {
                     base: rel.base,
                 })
             }
-            _ => Err("a subquery in this position".into()),
+            c => self.marked(rel, c, ctes),
         }
+    }
+
+    /// A condition with EXISTS or IN somewhere under AND and OR: each joined
+    /// as a mark that says whether there is a match, and the condition
+    /// tested over the marks.
+    fn marked(&self, mut rel: Rel, c: &Expr, ctes: &[Cte]) -> Result<Rel, String> {
+        fn find(e: &Expr, out: &mut Vec<Expr>) -> Result<(), String> {
+            match e {
+                Expr::Binary { op: BinOp::And | BinOp::Or, left, right } => {
+                    find(left, out)?;
+                    find(right, out)
+                }
+                // (NOT IN over a NULL is neither true nor false: not a mark.)
+                Expr::Exists { .. } | Expr::InSubquery { negated: false, .. } => {
+                    if !out.contains(e) {
+                        out.push(e.clone());
+                    }
+                    Ok(())
+                }
+                e if e.has_subquery() => Err("a subquery in this position".into()),
+                _ => Ok(()),
+            }
+        }
+        let mut subs = Vec::new();
+        find(c, &mut subs)?;
+        let outer = rel.scope.clone();
+        let n_left = outer.cols.len();
+        let mut subst = Vec::with_capacity(subs.len());
+        let mut width = n_left;
+        for e in subs {
+            let (inner, lkeys, rkeys, negated) = match &e {
+                Expr::Exists { query, negated } => {
+                    let (inner, keys, residual) = self.correlated(query, &outer, ctes, false)?;
+                    if residual.is_some() || keys.is_empty() {
+                        return Err("EXISTS under OR with more than equalities".into());
+                    }
+                    let (l, r): (Vec<BE>, Vec<BE>) = keys.into_iter().unzip();
+                    (inner.plan, l, r, *negated)
+                }
+                Expr::InSubquery { expr, query, .. } => {
+                    let inner = self.query(query, ctes)?.plan;
+                    let shape = inner.shape();
+                    let [(ty, db)] = &shape[..] else { return Err("IN subquery of several columns".into()) };
+                    let l = bind(expr, &mut RowEnv { scope: &outer })?;
+                    let (l, r) = coerce_keys(l, BE::col(0, *ty, db.clone()))?;
+                    (inner, vec![l], vec![r], false)
+                }
+                _ => unreachable!(),
+            };
+            let nk = rkeys.len();
+            let distinct = Plan::Distinct { input: Box::new(Plan::Project { input: Box::new(inner), exprs: rkeys.clone() }) };
+            let at: Vec<BE> = rkeys.iter().enumerate().map(|(i, k)| BE::col(i, k.ty, k.db.clone())).collect();
+            let yes = BE::lit(Scalar::Bool(true), Ty::Bool);
+            let right = Plan::Project { input: Box::new(distinct), exprs: at.iter().cloned().chain([yes]).collect() };
+            rel.plan = Plan::Join {
+                left: Box::new(rel.plan),
+                right: Box::new(right),
+                kind: JoinKind::Left,
+                lkeys,
+                rkeys: at,
+                residual: None,
+            };
+            let mark = BE::col(width + nk, Ty::Bool, DbType::BOOL);
+            subst.push((e, BE::new(K::IsNull(Box::new(mark), !negated), Ty::Bool)));
+            width += nk + 1;
+        }
+        let pred = bind(c, &mut SubstEnv { scope: &outer, subst: &subst })?;
+        let keep = outer.cols.iter().enumerate().map(|(i, c)| BE::col(i, c.ty, c.db.clone())).collect();
+        rel.plan = Plan::Project { input: Box::new(add_filter(rel.plan, pred)), exprs: keep };
+        rel.est *= 0.5;
+        Ok(rel)
     }
 
     /// Plans a correlated subquery against `outer`. Returns the inner plan,
@@ -1134,7 +1430,7 @@ impl<'a> Planner<'a> {
         }
         let mut local = Vec::new();
         let mut corr = Vec::new();
-        for c in conj {
+        for c in conj.into_iter().flat_map(factor_or) {
             if references_outside(&c, &inner_scope, outer)? {
                 corr.push(c);
             } else {
@@ -1147,6 +1443,7 @@ impl<'a> Planner<'a> {
             from: s.from.clone(),
             selection: and_expr(local),
             group_by: vec![],
+            sets: None,
             having: None,
         };
         let (rel, subq) = self.from_where(&inner_sel, ctes)?;
@@ -1190,14 +1487,14 @@ impl<'a> Planner<'a> {
             if calls.is_empty() {
                 return Err("correlated scalar subquery without an aggregate".into());
             }
-            if calls.iter().any(|c| matches!(c, Expr::Function { name, .. } if name == "COUNT")) {
+            if !is_count(q) && calls.iter().any(|c| matches!(c, Expr::Function { name, .. } if name == "COUNT")) {
                 return Err("correlated COUNT subquery".into());
             }
             let gkeys: Vec<BE> = keys.iter().map(|(_, i)| i.clone()).collect();
             let gkey_exprs: Vec<Expr> = keys_ast.iter().map(|(_, i)| i.clone()).collect();
             let aggs = calls.iter().map(|c| agg_spec(c, &rel.scope)).collect::<Result<Vec<_>, _>>()?;
             let nk = gkeys.len();
-            let mut env = AggEnv { keys: &gkey_exprs, key_be: &gkeys, calls: &calls, aggs: &aggs, input: &rel.scope, nk };
+            let mut env = AggEnv { keys: &gkey_exprs, key_be: &gkeys, calls: &calls, aggs: &aggs, groupings: &[], input: &rel.scope, nk };
             let value = bind(item, &mut env)?;
             let mut exprs: Vec<BE> = (0..nk).map(|i| BE::col(i, gkeys[i].ty, gkeys[i].db.clone())).collect();
             exprs.push(value);
@@ -1221,6 +1518,32 @@ impl<'a> Planner<'a> {
 // Re-exported so `from_item` can name the AST's join kinds apart from ours.
 use crate::core::columnar::sql::ast::JoinKind as JoinKind_;
 
+/// The distinct rows of the first input that are (`both`) or are not in the
+/// second: grouped together, with a mark for each side they came from.
+fn in_both(inputs: Vec<Plan>, shape: &[(Ty, DbType)], both: bool) -> Plan {
+    let one = |v: i64| BE::lit(Scalar::Int(v), Ty::Int);
+    let cols = || shape.iter().enumerate().map(|(i, (ty, db))| BE::col(i, *ty, db.clone()));
+    let n = shape.len();
+    let marked = inputs.into_iter().enumerate().map(|(side, p)| Plan::Project {
+        input: Box::new(p),
+        exprs: cols().chain([one((side == 0) as i64), one((side == 1) as i64)]).collect(),
+    });
+    let max = |i| AggSpec { f: AggF::Max, arg: Some(BE::col(i, Ty::Int, DbType::I64)), distinct: false, ty: Ty::Int, db: DbType::I64 };
+    let union = Plan::Union { inputs: marked.collect(), all: true };
+    let grouped = Plan::Agg { input: Box::new(union), keys: cols().collect(), aggs: vec![max(n), max(n + 1)] };
+    let is = |i, v| BE::new(K::Cmp(expr::Cmp::Eq, Box::new(BE::col(i, Ty::Int, DbType::I64)), Box::new(one(v))), Ty::Bool);
+    let pred = BE::new(K::And(vec![is(n, 1), is(n + 1, both as i64)]), Ty::Bool);
+    Plan::Project { input: Box::new(Plan::Filter { input: Box::new(grouped), pred }), exprs: cols().collect() }
+}
+
+/// `plan` read in several places and made once.
+fn shared(plan: Plan) -> Plan {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let plan = std::sync::Arc::new(super::prune::prune_all(optimize(plan)));
+    Plan::Shared { key: format!("\u{0}{n}").into(), plan }
+}
+
 fn derived_rel(plan: Plan, names: &[String], qual: &str) -> Rel {
     let shape = plan.shape();
     let scope = Scope {
@@ -1233,16 +1556,25 @@ fn derived_rel(plan: Plan, names: &[String], qual: &str) -> Rel {
     Rel { plan, scope, est: 10_000.0, base: 10_000.0 }
 }
 
+/// The columns of both, the right ones after the left in FROM order.
+fn side_by_side(l: &Scope, r: &Scope) -> Scope {
+    let mut both = l.concat(r);
+    let after = l.cols.iter().map(|c| c.from_pos + 1).max().unwrap_or(0);
+    both.cols[l.cols.len()..].iter_mut().for_each(|c| c.from_pos += after);
+    both
+}
+
 fn coerce_keys(a: BE, b: BE) -> Result<(BE, BE), String> {
-    if a.ty == b.ty {
+    let (a, b) = (expr::plain(a), expr::plain(b));
+    if expr::alike(a.ty, b.ty) {
         return Ok((a, b));
     }
-    let ty = match (a.ty, b.ty) {
-        (Ty::Int, Ty::Dec) | (Ty::Dec, Ty::Int) => Ty::Dec,
-        (Ty::Date, Ty::Ts) | (Ty::Ts, Ty::Date) => Ty::Ts,
-        _ => return Err("join keys of different types".into()),
-    };
-    Ok((expr::cast(a, ty)?, expr::cast(b, ty)?))
+    match (a.ty, b.ty) {
+        (Ty::Int | Ty::Dec(_) | Ty::Num, Ty::Int | Ty::Dec(_) | Ty::Num) | (Ty::Date, Ty::Ts) | (Ty::Ts, Ty::Date) => {
+            expr::coerce_pair(a, b)
+        }
+        _ => Err("join keys of different types".into()),
+    }
 }
 
 fn flatten_inner<'t>(t: &'t TableRef, items: &mut Vec<&'t TableRef>, conj: &mut Vec<Expr>) {
@@ -1330,6 +1662,12 @@ fn implied_or(c: &Expr, _k: usize, scope: &Scope) -> Option<Expr> {
         parts.push(and_expr(own)?);
     }
     or_expr(parts)
+}
+
+/// Whether a subquery is one count and nothing else.
+fn is_count(q: &Query) -> bool {
+    matches!(&q.body, SetExpr::Select(s)
+        if matches!(&s.items[..], [SelectItem::Expr { expr: Expr::Function { name, .. }, .. }] if name == "COUNT"))
 }
 
 fn is_equality(c: &Expr) -> bool {
@@ -1809,6 +2147,22 @@ fn and_all(v: Vec<BE>) -> Option<BE> {
     }
 }
 
+/// Output names inside an ORDER BY expression, put as what they name (where
+/// no input column has the name).
+fn by_alias(e: &mut Expr, items: &[(Expr, String)], scope: &Scope) {
+    if let Expr::Column { qualifier: None, name } = e {
+        let n = name.folded();
+        if !matches!(scope.resolve(None, name), Ok(None)) {
+            return;
+        }
+        if let Some((x, _)) = items.iter().find(|(_, nm)| *nm == n) {
+            *e = x.clone();
+        }
+        return;
+    }
+    e.children_mut().into_iter().for_each(|x| by_alias(x, items, scope));
+}
+
 pub fn has_aggregate(e: &Expr) -> bool {
     let mut found = false;
     e.walk(&mut |x| {
@@ -1831,11 +2185,200 @@ fn collect_aggs(e: &Expr, out: &mut Vec<Expr>) {
     });
 }
 
+/// Binds above the windows: each call is a column of theirs.
+struct WinEnv<'a> {
+    under: &'a mut dyn Env,
+    calls: &'a [(Expr, BE)],
+}
+
+impl Env for WinEnv<'_> {
+    fn column(&mut self, q: Option<&Ident>, n: &Ident) -> Result<BE, String> {
+        self.under.column(q, n)
+    }
+
+    fn special(&mut self, e: &Expr) -> Result<Option<BE>, String> {
+        match self.calls.iter().find(|(c, _)| c == e) {
+            Some((_, b)) => Ok(Some(b.clone())),
+            None => self.under.special(e),
+        }
+    }
+}
+
+/// A window's function, bound against its input.
+fn win_spec(call: &Expr, frame: Frame, env: &mut dyn Env) -> Result<WinSpec, String> {
+    let Expr::Function { name, args, distinct, star } = call else { return Err("a window without a function".into()) };
+    if *distinct {
+        return Err("DISTINCT in a window function".into());
+    }
+    let plain = |f, ty: Ty, db| Ok(WinSpec { f, arg: None, otherwise: Scalar::Null, frame, ty, db });
+    if is_aggregate(name) {
+        let a = agg_spec_in(call, env)?;
+        let f = match a.f {
+            AggF::CountStar => WinAgg::CountStar,
+            AggF::Count => WinAgg::Count,
+            AggF::Sum => WinAgg::Sum,
+            AggF::Avg => WinAgg::Avg,
+            AggF::Min => WinAgg::Min,
+            AggF::Max => WinAgg::Max,
+            AggF::Spread { .. } => return Err(format!("{name} over a window")),
+        };
+        return Ok(WinSpec { f: WinF::Agg(f), arg: a.arg, otherwise: Scalar::Null, frame, ty: a.ty, db: a.db });
+    }
+    if *star {
+        return Err(format!("{name}(*)"));
+    }
+    let whole = |e: &Expr| match e {
+        Expr::Literal(Literal::Int(n)) => i64::try_from(*n).map_err(|_| format!("{name} that far")),
+        _ => Err(format!("{name} by more than a number")),
+    };
+    match (name.as_str(), args.len()) {
+        ("ROW_NUMBER", 0) => plain(WinF::RowNumber, Ty::Int, DbType::I64),
+        ("RANK", 0) => plain(WinF::Rank, Ty::Int, DbType::I64),
+        ("DENSE_RANK", 0) => plain(WinF::DenseRank, Ty::Int, DbType::I64),
+        ("PERCENT_RANK", 0) => plain(WinF::PercentRank, Ty::F64, DbType::F64),
+        ("CUME_DIST", 0) => plain(WinF::CumeDist, Ty::F64, DbType::F64),
+        ("NTILE", 1) => match whole(&args[0])? {
+            n @ 1.. => plain(WinF::Ntile(n), Ty::Int, DbType::I32),
+            _ => Err("22014: argument of ntile must be greater than zero".into()),
+        },
+        ("LAG" | "LEAD", 1..=3) => {
+            let arg = bind(&args[0], env)?;
+            let n = args.get(1).map_or(Ok(1), whole)?;
+            let otherwise = match args.get(2) {
+                None => Scalar::Null,
+                Some(e) => {
+                    let d = bind(e, env)?;
+                    let K::Lit(s) = &d.k else { return Err(format!("{name} with a computed default")) };
+                    if !s.is_null() && expr::union_type(&(arg.ty, arg.db.clone()), &(d.ty, d.db.clone()))?.0 != arg.ty {
+                        return Err(format!("{name} with a default of another type"));
+                    }
+                    expr::coerce_scalar(s, d.ty, arg.ty)?
+                }
+            };
+            let n = if name == "LAG" { -n } else { n };
+            Ok(WinSpec { f: WinF::Offset(n), ty: arg.ty, db: arg.db.clone(), arg: Some(arg), otherwise, frame })
+        }
+        ("FIRST_VALUE" | "LAST_VALUE", 1) => {
+            let arg = bind(&args[0], env)?;
+            let f = if name == "FIRST_VALUE" { WinF::First } else { WinF::Last };
+            Ok(WinSpec { f, ty: arg.ty, db: arg.db.clone(), arg: Some(arg), otherwise: Scalar::Null, frame })
+        }
+        _ => Err(format!("window function {name}")),
+    }
+}
+
+/// `GROUP BY GROUPING SETS`: every set's groups, the keys a set leaves out
+/// NULL, then the aggregates, then each GROUPING call's number. Sums, counts
+/// and extremes of a set are made from the groups of the smallest set
+/// already there that has all its keys, not from the rows.
+fn grouping_sets(input: Plan, keys: &[BE], aggs: &[AggSpec], sets: &[Vec<usize>], asked: &[Vec<usize>]) -> Result<Plan, String> {
+    let col = |i: usize, (ty, db): &(Ty, DbType)| BE::col(i, *ty, db.clone());
+    let number = |set: &[usize], of: &[usize]| {
+        let n = of.iter().fold(0i64, |n, k| n << 1 | !set.contains(k) as i64);
+        BE { k: K::Lit(Scalar::Int(n)), ty: Ty::Int, db: DbType::I32 }
+    };
+    let mut inputs = Vec::with_capacity(sets.len());
+    let again = |a: &AggSpec| !a.distinct && !matches!(a.f, AggF::Spread { .. });
+    if !aggs.iter().all(again) {
+        // Each set over the rows themselves.
+        let rows = shared(input);
+        for set in sets {
+            let own: Vec<BE> = set.iter().map(|k| keys[*k].clone()).collect();
+            let agg = Plan::Agg { input: Box::new(rows.clone()), keys: own, aggs: aggs.to_vec() };
+            let shape = agg.shape();
+            let of_keys = keys.iter().enumerate().map(|(k, e)| match set.iter().position(|s| *s == k) {
+                Some(i) => col(i, &shape[i]),
+                None => BE::null(e.ty, e.db.clone()),
+            });
+            let of_aggs = (set.len()..set.len() + aggs.len()).map(|i| col(i, &shape[i]));
+            let exprs = of_keys.chain(of_aggs).chain(asked.iter().map(|of| number(set, of))).collect();
+            inputs.push(Plan::Project { input: Box::new(agg), exprs });
+        }
+        return Ok(Plan::Union { inputs, all: true });
+    }
+    // An average is kept as its sum and count.
+    let mut parts: Vec<AggSpec> = Vec::new();
+    let mut at: Vec<usize> = Vec::new();
+    for a in aggs {
+        at.push(parts.len());
+        match a.f {
+            AggF::Avg => {
+                let of = a.arg.clone().ok_or("AVG()")?;
+                let ty = if of.ty == Ty::Int { Ty::Dec(0) } else { of.ty };
+                parts.push(AggSpec { f: AggF::Sum, arg: Some(of.clone()), distinct: false, ty, db: ty.db() });
+                parts.push(AggSpec { f: AggF::Count, arg: Some(of), distinct: false, ty: Ty::Int, db: DbType::I64 });
+            }
+            _ => parts.push(a.clone()),
+        }
+    }
+    let mut order: Vec<usize> = (0..sets.len()).collect();
+    order.sort_by_key(|i| std::cmp::Reverse(sets[*i].len()));
+    let mut all: Vec<usize> = sets.iter().flatten().copied().collect();
+    all.sort_unstable();
+    all.dedup();
+    let finest = Plan::Agg { input: Box::new(input), keys: all.iter().map(|k| keys[*k].clone()).collect(), aggs: parts.clone() };
+    let mut made: Vec<(Vec<usize>, Plan)> = vec![(all, shared(finest))];
+    let mut plans: Vec<Option<Plan>> = vec![None; sets.len()];
+    for i in order {
+        let set = &sets[i];
+        let has = |m: &(Vec<usize>, Plan)| set.iter().all(|k| m.0.contains(k));
+        let (from, below) = made.iter().filter(|m| has(m)).min_by_key(|m| m.0.len()).expect("the finest set has every key");
+        if from.len() > set.len() {
+            let shape = below.shape();
+            let keys = set.iter().map(|k| from.iter().position(|f| f == k).expect("has every key")).map(|j| col(j, &shape[j]));
+            let merged = parts.iter().enumerate().map(|(j, p)| AggSpec {
+                f: match p.f {
+                    AggF::Min => AggF::Min,
+                    AggF::Max => AggF::Max,
+                    _ => AggF::Sum,
+                },
+                arg: Some(col(from.len() + j, &shape[from.len() + j])),
+                distinct: false,
+                ty: p.ty,
+                db: p.db.clone(),
+            });
+            let agg = Plan::Agg { input: Box::new(below.clone()), keys: keys.collect(), aggs: merged.collect() };
+            made.push((set.clone(), shared(agg)));
+        }
+        let (from, plan) = made.iter().filter(|m| has(m)).min_by_key(|m| m.0.len()).expect("just made");
+        let shape = plan.shape();
+        let mut exprs: Vec<BE> = keys
+            .iter()
+            .enumerate()
+            .map(|(k, e)| match from.iter().position(|f| *f == k).filter(|_| set.contains(&k)) {
+                Some(j) => col(j, &shape[j]),
+                None => BE::null(e.ty, e.db.clone()),
+            })
+            .collect();
+        for (a, j) in aggs.iter().zip(&at) {
+            let part = |j: usize| col(from.len() + j, &shape[from.len() + j]);
+            exprs.push(match a.f {
+                AggF::Avg => expr::arith(expr::Arith::Div, part(*j), part(j + 1))?,
+                // Of no groups at all: none.
+                AggF::Count | AggF::CountStar => {
+                    let none = BE { k: K::Lit(Scalar::Int(0)), ty: Ty::Int, db: DbType::I64 };
+                    BE { k: K::Func(expr::Func::Coalesce, vec![part(*j), none]), ty: Ty::Int, db: DbType::I64 }
+                }
+                _ => part(*j),
+            });
+        }
+        exprs.extend(asked.iter().map(|of| number(set, of)));
+        plans[i] = Some(Plan::Project { input: Box::new(plan.clone()), exprs });
+    }
+    inputs.extend(plans.into_iter().flatten());
+    Ok(Plan::Union { inputs, all: true })
+}
+
 fn agg_spec(call: &Expr, scope: &Scope) -> Result<AggSpec, String> {
-    let Expr::Function { name, args, distinct, star } = call else { unreachable!() };
+    let Expr::Function { args, .. } = call else { unreachable!() };
     if args.iter().any(has_aggregate) {
         return Err("nested aggregate".into());
     }
+    agg_spec_in(call, &mut RowEnv { scope })
+}
+
+fn agg_spec_in(call: &Expr, env: &mut dyn Env) -> Result<AggSpec, String> {
+    let Expr::Function { name, args, distinct, star } = call else { unreachable!() };
     if *star {
         if name != "COUNT" {
             return Err(format!("{name}(*)"));
@@ -1845,26 +2388,36 @@ fn agg_spec(call: &Expr, scope: &Scope) -> Result<AggSpec, String> {
     if args.len() != 1 {
         return Err(format!("{name} of {} arguments", args.len()));
     }
-    let arg = bind(&args[0], &mut RowEnv { scope })?;
+    let mut arg = bind(&args[0], env)?;
+    if matches!(name.as_str(), "COUNT" | "SUM" | "AVG") {
+        arg = expr::plain(arg);
+    }
     let (f, ty, db) = match name.as_str() {
         "COUNT" => (AggF::Count, Ty::Int, DbType::I64),
         "SUM" => match arg.ty {
             Ty::Int => match arg.db {
-                DbType::I64 => (AggF::Sum, Ty::Dec, DbType::DECIMAL),
+                DbType::I64 | DbType::U32 => (AggF::Sum, Ty::Dec(0), DbType::DECIMAL),
                 _ => (AggF::Sum, Ty::Int, DbType::I64),
             },
-            Ty::Dec => (AggF::Sum, Ty::Dec, DbType::DECIMAL),
+            ty @ (Ty::Dec(_) | Ty::Num) => (AggF::Sum, ty, DbType::DECIMAL),
             Ty::F64 => (AggF::Sum, Ty::F64, DbType::F64),
             t => return Err(format!("SUM of {t:?}")),
         },
         "AVG" => match arg.ty {
-            Ty::Int | Ty::Dec => (AggF::Avg, Ty::Dec, DbType::DECIMAL),
+            Ty::Int | Ty::Dec(_) | Ty::Num => (AggF::Avg, Ty::Num, DbType::DECIMAL),
             Ty::F64 => (AggF::Avg, Ty::F64, DbType::F64),
             t => return Err(format!("AVG of {t:?}")),
         },
         "MIN" => (AggF::Min, arg.ty, arg.db.clone()),
         "MAX" => (AggF::Max, arg.ty, arg.db.clone()),
-        n => return Err(format!("aggregate {n}")),
+        n => {
+            let f = spread(n).ok_or_else(|| format!("aggregate {n}"))?;
+            match arg.ty {
+                Ty::Int | Ty::Dec(_) => (f, Ty::Num, DbType::DECIMAL),
+                Ty::F64 => (f, Ty::F64, DbType::F64),
+                t => return Err(format!("{n} of {t:?}")),
+            }
+        }
     };
     if *distinct && !matches!(f, AggF::Count | AggF::Sum | AggF::Min | AggF::Max) {
         return Err("DISTINCT in this aggregate".into());
@@ -1879,6 +2432,8 @@ struct AggEnv<'a> {
     key_be: &'a [BE],
     calls: &'a [Expr],
     aggs: &'a [AggSpec],
+    /// The GROUPING(…) calls: columns after the aggregates.
+    groupings: &'a [Expr],
     input: &'a Scope,
     nk: usize,
 }
@@ -1903,6 +2458,9 @@ impl Env for AggEnv<'_> {
                 let b = &self.key_be[k];
                 return Ok(Some(BE::col(k, b.ty, b.db.clone())));
             }
+        }
+        if let Some(g) = self.groupings.iter().position(|c| c == e) {
+            return Ok(Some(BE::col(self.nk + self.aggs.len() + g, Ty::Int, DbType::I32)));
         }
         if let Some(a) = self.calls.iter().position(|c| c == e) {
             let s = &self.aggs[a];
@@ -1999,94 +2557,14 @@ fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr), _star: &mut bool) {
 /// `+`/`-` the larger of its sides', `*` their sum (at most the engine's);
 /// anything else the engine's. Only DECIMAL columns use theirs.
 pub fn output_scales(plan: &Plan) -> Vec<u32> {
-    scales_of(plan).into_iter().map(|s| s.unwrap_or(DEC_SCALE)).collect()
-}
-
-fn scales_of(plan: &Plan) -> Vec<Option<u32>> {
-    match plan {
-        Plan::Scan { table, cols, .. } => cols
-            .iter()
-            .map(|&c| {
-                let f = &table.fields[c];
-                match f.ty {
-                    Ty::Dec => Some(f.scale),
-                    Ty::Int => Some(0),
-                    _ => None,
-                }
-            })
-            .collect(),
-        Plan::Filter { input, .. } | Plan::Sort { input, .. } | Plan::Limit { input, .. } | Plan::Distinct { input } => {
-            scales_of(input)
-        }
-        Plan::Project { input, exprs } => {
-            let inner = scales_of(input);
-            exprs.iter().map(|e| expr_scale(e, &inner)).collect()
-        }
-        Plan::Join { left, right, kind, .. } => {
-            let mut s = scales_of(left);
-            if !matches!(kind, JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware) {
-                s.extend(scales_of(right));
-            }
-            s
-        }
-        Plan::Agg { input, keys, aggs } => {
-            let inner = scales_of(input);
-            let mut s: Vec<Option<u32>> = keys.iter().map(|k| expr_scale(k, &inner)).collect();
-            for a in aggs {
-                s.push(match a.f {
-                    AggF::CountStar | AggF::Count => Some(0),
-                    AggF::Avg => Some(16),
-                    AggF::Sum | AggF::Min | AggF::Max => a.arg.as_ref().and_then(|x| expr_scale(x, &inner)),
-                });
-            }
-            s
-        }
-        Plan::One => Vec::new(),
-        Plan::Union { inputs, .. } => inputs.first().map(scales_of).unwrap_or_default(),
-        Plan::Shared { plan, .. } => scales_of(plan),
-        Plan::Exists { left, .. } => scales_of(left),
-    }
-}
-
-fn expr_scale(e: &BE, input: &[Option<u32>]) -> Option<u32> {
-    use super::expr::Arith;
-    if e.ty == Ty::Int {
-        return Some(0);
-    }
-    if e.ty != Ty::Dec {
-        return None;
-    }
-    match &e.k {
-        K::Col(i) => input.get(*i).copied().flatten(),
-        K::Neg(x) => expr_scale(x, input),
-        K::Lit(Scalar::Dec(v)) => {
-            let mut s = DEC_SCALE;
-            let mut v = *v;
-            while s > 0 && v % 10 == 0 {
-                v /= 10;
-                s -= 1;
-            }
-            Some(s)
-        }
-        K::Lit(Scalar::Int(_)) => Some(0),
-        K::Arith(op, a, b) => {
-            let (x, y) = (expr_scale(a, input)?, expr_scale(b, input)?);
-            match op {
-                Arith::Add | Arith::Sub => Some(x.max(y)),
-                Arith::Mul => Some((x + y).min(DEC_SCALE)),
-                _ => None,
-            }
-        }
-        K::Case(arms, otherwise) => {
-            let mut s = 0;
-            for (_, v) in arms {
-                s = s.max(expr_scale(v, input)?);
-            }
-            if let Some(o) = otherwise {
-                s = s.max(expr_scale(o, input)?);
-            }
-            Some(s)
-        }
-        _ => None,
-    }
+    plan.shape()
+        .iter()
+        .map(|(ty, _)| match ty {
+            Ty::Dec(s) => *s as u32,
+            Ty::Int => 0,
+            // Its cells say their own; described as an average is.
+            Ty::Num => crate::core::rql::aggregate::AVG_SCALE,
+            _ => DEC_SCALE,
+        })
+        .collect()
 }

@@ -40,7 +40,7 @@ const DEC_DIGITS: i32 = 4;
 /// PostgreSQL shows it with (trailing zeros included: `m` is 250 and `s` 2 for
 /// `2.50`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct PgNum {
+pub struct PgNum {
     pub m: i128,
     pub s: u32,
 }

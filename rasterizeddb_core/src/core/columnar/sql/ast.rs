@@ -38,6 +38,9 @@ pub struct Select {
     pub from: Vec<TableRef>,
     pub selection: Option<Expr>,
     pub group_by: Vec<Expr>,
+    /// `ROLLUP`, `CUBE`, `GROUPING SETS`: the sets to group by, each as
+    /// places in `group_by`. `None` is the one set of them all.
+    pub sets: Option<Vec<Vec<usize>>>,
     pub having: Option<Expr>,
 }
 
@@ -98,6 +101,8 @@ pub enum Literal {
     Int(i128),
     /// A number with a fraction or exponent, as written.
     Number(String),
+    /// A `double precision` value: never written, a subquery's answer.
+    Float(f64),
     Str(String),
     Bool(bool),
     Null,
@@ -152,6 +157,26 @@ pub enum Expr {
     Extract { field: String, expr: Box<Expr> },
     Substring { expr: Box<Expr>, from: Option<Box<Expr>>, len: Option<Box<Expr>> },
     Function { name: String, args: Vec<Expr>, distinct: bool, star: bool },
+    /// `f(…) OVER (PARTITION BY … ORDER BY … frame)`.
+    Window { func: Box<Expr>, partition: Vec<Expr>, order: Vec<OrderItem>, frame: Frame },
+}
+
+/// A window's frame: the rows around each row its function reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Frame {
+    /// `ROWS`: counted in rows. `RANGE` otherwise, whose current row is all
+    /// the rows equal to it in the window's order.
+    pub rows: bool,
+    pub start: Bound,
+    pub end: Bound,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Bound {
+    /// Unbounded, before or after by which end it is.
+    All,
+    /// So many rows after the current one (before it when negative).
+    Rows(i64),
 }
 
 /// A type as written in a cast: its name, upper-cased, and modifiers.
@@ -220,6 +245,51 @@ impl Expr {
                 for a in args {
                     a.walk(f);
                 }
+            }
+            // What its function reads; the call itself is the window's, not
+            // an aggregate of the query's.
+            Expr::Window { func, partition, order, .. } => {
+                if let Expr::Function { args, .. } = &**func {
+                    args.iter().for_each(|a| a.walk(f));
+                }
+                for e in partition.iter().chain(order.iter().map(|o| &o.expr)) {
+                    e.walk(f);
+                }
+            }
+        }
+    }
+
+    /// The expressions directly under this one, not those of a subquery.
+    pub fn children_mut(&mut self) -> Vec<&mut Expr> {
+        match self {
+            Expr::Column { .. } | Expr::Literal(_) | Expr::Exists { .. } | Expr::Subquery(_) => Vec::new(),
+            Expr::Unary { expr, .. }
+            | Expr::IsNull { expr, .. }
+            | Expr::Cast { expr, .. }
+            | Expr::Extract { expr, .. }
+            | Expr::InSubquery { expr, .. } => vec![expr],
+            Expr::Binary { left, right, .. } => vec![left, right],
+            Expr::Between { expr, low, high, .. } => vec![expr, low, high],
+            Expr::InList { expr, list, .. } => std::iter::once(&mut **expr).chain(list).collect(),
+            Expr::Like { expr, pattern, .. } => vec![expr, pattern],
+            Expr::Case { operand, whens, otherwise } => {
+                let mut out: Vec<&mut Expr> = operand.iter_mut().map(|o| &mut **o).collect();
+                for (w, t) in whens {
+                    out.extend([w, t]);
+                }
+                out.extend(otherwise.iter_mut().map(|o| &mut **o));
+                out
+            }
+            Expr::Substring { expr, from, len } => {
+                let rest = from.iter_mut().chain(len).map(|e| &mut **e);
+                std::iter::once(&mut **expr).chain(rest).collect()
+            }
+            Expr::Function { args, .. } => args.iter_mut().collect(),
+            Expr::Window { func, partition, order, .. } => {
+                let mut out = func.children_mut();
+                out.extend(partition);
+                out.extend(order.iter_mut().map(|o| &mut o.expr));
+                out
             }
         }
     }

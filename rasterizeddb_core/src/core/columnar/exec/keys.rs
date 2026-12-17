@@ -93,6 +93,14 @@ pub fn hash_rows<C: AsRef<Col>>(cols: &[C], rows: usize, mut dicts: Option<&mut 
                 words.extend(v.iter().map(|x| wide_word(*x as i128 * m)));
                 None
             }
+            // By value: 1.5 and 1.50 are one key.
+            Data::Num(v) => {
+                words.extend(v.iter().map(|x| {
+                    let x = PgNum::trimmed(x.m, x.s);
+                    wide_word(x.m) ^ (x.s as i64).rotate_right(8)
+                }));
+                None
+            }
             Data::F64(v) => {
                 words.extend(v.iter().map(|x| float_bits(*x) as i64));
                 None
@@ -141,7 +149,7 @@ pub fn any_null<C: AsRef<Col>>(cols: &[C]) -> Option<Vec<bool>> {
 
 /// Clears `ok[i]` where `a`'s row `ai[i]` and `b`'s row `bi[i]` (row `i`
 /// when `bi` is `None`) differ. NULL is the same as NULL here.
-fn same(a: &Col, ai: &[u32], b: &Col, bi: Option<&[u32]>, ok: &mut [bool]) {
+pub fn same(a: &Col, ai: &[u32], b: &Col, bi: Option<&[u32]>, ok: &mut [bool]) {
     #[inline(always)]
     fn go(ai: &[u32], bi: Option<&[u32]>, ok: &mut [bool], eq: impl Fn(usize, usize) -> bool) {
         match bi {
@@ -173,6 +181,7 @@ fn same(a: &Col, ai: &[u32], b: &Col, bi: Option<&[u32]>, ok: &mut [bool]) {
             }
             nulls(a, ai, b, bi, ok, |i, j| at(&a.data, i) == at(&b.data, j))
         }
+        (Data::Num(x), Data::Num(y)) => nulls(a, ai, b, bi, ok, |i, j| x[i].cmp_value(y[j]).is_eq()),
         (Data::Bool(x), Data::Bool(y)) => nulls(a, ai, b, bi, ok, |i, j| x[i] == y[j]),
         (Data::F64(x), Data::F64(y)) => nulls(a, ai, b, bi, ok, |i, j| float_bits(x[i]) == float_bits(y[j])),
         (Data::Str(x), Data::Str(y)) => {

@@ -2333,6 +2333,11 @@ impl<S: StorageIO> Table<S> {
             let _ = self.gate.word().cancel_seal();
             let _sealed = self.gate.maintenance().lock().await;
         }
+        // A freeze checks the flag once it holds this gate: after this none
+        // writes row groups, into files that are another table's by then.
+        if self.schema.special.is_columnar() {
+            let _frozen = self.compaction_gate.write().await;
+        }
     }
 
     /// The exclusive close of a partition opened `External`

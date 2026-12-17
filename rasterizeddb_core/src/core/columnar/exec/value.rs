@@ -9,6 +9,7 @@
 
 use crate::core::columnar::types::{self, Class};
 use crate::core::db_type::DbType;
+pub use crate::core::rql::pg_numeric::PgNum;
 use crate::simds::cpu::kernels;
 use rasterizeddb_asm::bytes::Strings;
 use rasterizeddb_asm::vec64;
@@ -18,11 +19,35 @@ use std::sync::Arc;
 pub const DEC_SCALE: u32 = 9;
 pub const DEC_ONE: i128 = 1_000_000_000;
 
+/// The places a decimal of type `Dec(s)` has, as the exact value and display
+/// scale PostgreSQL gives it (`v` is at the engine's scale).
+#[inline]
+pub fn num_of(v: i128, s: u8) -> PgNum {
+    let s = (s as u32).min(DEC_SCALE);
+    PgNum { m: if v == 0 { 0 } else { v / dec_mul(s) }, s }
+}
+
+/// A number with `s` places as a double, rounded once as PostgreSQL's cast
+/// (by way of its text) is.
+pub fn num_f64(x: PgNum) -> f64 {
+    if x.m.unsigned_abs() < 1 << 53 && x.s <= 22 {
+        x.m as f64 / 10f64.powi(x.s as i32)
+    } else {
+        x.to_text().parse().unwrap_or(f64::NAN)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Ty {
     Bool,
     Int,
-    Dec,
+    /// Exact decimals of so many places, at most [`DEC_SCALE`], every value
+    /// shown with all of them. The places are the type's: the values
+    /// themselves are at the engine's scale, or say their own.
+    Dec(u8),
+    /// Exact decimals that each have a display scale of their own, as
+    /// PostgreSQL's averages and quotients do.
+    Num,
     F64,
     Date,
     Ts,
@@ -31,7 +56,7 @@ pub enum Ty {
 
 impl Ty {
     pub fn numeric(self) -> bool {
-        matches!(self, Ty::Int | Ty::Dec | Ty::F64)
+        matches!(self, Ty::Int | Ty::Dec(_) | Ty::Num | Ty::F64)
     }
 
     /// The storage type a computed value of this type goes out as.
@@ -39,7 +64,7 @@ impl Ty {
         match self {
             Ty::Bool => DbType::BOOL,
             Ty::Int => DbType::I64,
-            Ty::Dec => DbType::DECIMAL,
+            Ty::Dec(_) | Ty::Num => DbType::DECIMAL,
             Ty::F64 => DbType::F64,
             Ty::Date => DbType::DATE,
             Ty::Ts => DbType::TIMESTAMP,
@@ -54,7 +79,7 @@ pub fn ty_of(db: &DbType) -> Option<Ty> {
     Some(match db {
         DbType::BOOL => Ty::Bool,
         DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U8 | DbType::U16 | DbType::U32 => Ty::Int,
-        DbType::DECIMAL => Ty::Dec,
+        DbType::DECIMAL => Ty::Dec(DEC_SCALE as u8),
         DbType::F32 | DbType::F64 => Ty::F64,
         DbType::DATE => Ty::Date,
         DbType::TIMESTAMP | DbType::DATETIME => Ty::Ts,
@@ -485,6 +510,7 @@ pub enum Data {
     /// Dec at a scale of its own, at most [`DEC_SCALE`]: a stored column's,
     /// or the exact result of arithmetic on such.
     D64(Vec<i64>, u32),
+    Num(Vec<PgNum>),
     F64(Vec<f64>),
     Str(StrVec),
 }
@@ -494,7 +520,8 @@ impl Data {
         match ty {
             Ty::Bool => Data::Bool(Vec::with_capacity(cap)),
             Ty::Int | Ty::Date | Ty::Ts => Data::I64(Vec::with_capacity(cap)),
-            Ty::Dec => Data::I128(Vec::with_capacity(cap)),
+            Ty::Dec(_) => Data::I128(Vec::with_capacity(cap)),
+            Ty::Num => Data::Num(Vec::with_capacity(cap)),
             Ty::F64 => Data::F64(Vec::with_capacity(cap)),
             Ty::Str => Data::Str(StrVec::with_capacity(cap)),
         }
@@ -506,6 +533,7 @@ impl Data {
             Data::I64(v) => v.len(),
             Data::I128(v) => v.len(),
             Data::D64(v, _) => v.len(),
+            Data::Num(v) => v.len(),
             Data::F64(v) => v.len(),
             Data::Str(v) => v.len(),
         }
@@ -588,6 +616,7 @@ impl Col {
             Data::I64(v) => Scalar::Int(v[i]),
             Data::I128(v) => Scalar::Dec(v[i]),
             Data::D64(v, s) => Scalar::Dec(v[i] as i128 * dec_mul(*s)),
+            Data::Num(v) => Scalar::Num(v[i]),
             Data::F64(v) => Scalar::F64(v[i]),
             Data::Str(v) => Scalar::Str(v.get(i).to_vec()),
         }
@@ -598,7 +627,8 @@ impl Col {
         let filled = |data: Data| Col { ty, db: db.clone(), data, nulls: None };
         match (s, ty) {
             (Scalar::Int(v), Ty::Int | Ty::Date | Ty::Ts) => return filled(Data::I64(vec![*v; n])),
-            (Scalar::Dec(v), Ty::Dec) => return filled(Data::I128(vec![*v; n])),
+            (Scalar::Num(v), Ty::Num) => return filled(Data::Num(vec![*v; n])),
+            (Scalar::Dec(v), Ty::Dec(_)) => return filled(Data::I128(vec![*v; n])),
             (Scalar::F64(v), Ty::F64) => return filled(Data::F64(vec![*v; n])),
             (Scalar::Bool(v), Ty::Bool) => return filled(Data::Bool(vec![*v; n])),
             _ => {}
@@ -617,6 +647,7 @@ impl Col {
             Data::I64(v) => Data::I64(taken(v, idx)),
             Data::I128(v) => Data::I128(idx.iter().map(|&i| v[i as usize]).collect()),
             Data::D64(v, s) => Data::D64(taken(v, idx), *s),
+            Data::Num(v) => Data::Num(idx.iter().map(|&i| v[i as usize]).collect()),
             Data::F64(v) => Data::F64(idx.iter().map(|&i| v[i as usize]).collect()),
             Data::Str(v) => Data::Str(v.gather(idx)),
         };
@@ -632,6 +663,7 @@ impl Col {
             Data::I64(v) => Data::I64(v[start..end].to_vec()),
             Data::I128(v) => Data::I128(v[start..end].to_vec()),
             Data::D64(v, s) => Data::D64(v[start..end].to_vec(), *s),
+            Data::Num(v) => Data::Num(v[start..end].to_vec()),
             Data::F64(v) => Data::F64(v[start..end].to_vec()),
             Data::Str(v) => Data::Str(v.slice(start, len)),
         };
@@ -663,6 +695,7 @@ impl Col {
             Data::Bool(v) => v.reserve(more),
             Data::I64(v) | Data::D64(v, _) => v.reserve(more),
             Data::I128(v) => v.reserve(more),
+            Data::Num(v) => v.reserve(more),
             Data::F64(v) => v.reserve(more),
             Data::Str(v) => v.reserve(more),
         }
@@ -686,6 +719,7 @@ impl Col {
             (Data::Bool(a), Data::Bool(b)) => a.extend_from_slice(b),
             (Data::I64(a), Data::I64(b)) => a.extend_from_slice(b),
             (Data::I128(a), Data::I128(b)) => a.extend_from_slice(b),
+            (Data::Num(a), Data::Num(b)) => a.extend_from_slice(b),
             (Data::F64(a), Data::F64(b)) => a.extend_from_slice(b),
             (Data::Str(a), Data::Str(b)) => a.append(b),
             _ => panic!("append of columns of different types"),
@@ -711,6 +745,7 @@ pub enum Scalar {
     /// Int, Date and Ts.
     Int(i64),
     Dec(i128),
+    Num(PgNum),
     F64(f64),
     Str(Vec<u8>),
 }
@@ -747,6 +782,9 @@ impl ColBuilder {
             (Data::I128(v), Scalar::Dec(x)) => v.push(*x),
             (Data::I128(v), Scalar::Int(x)) => v.push(*x as i128 * DEC_ONE),
             (Data::I128(v), _) => v.push(0),
+            (Data::Num(v), Scalar::Num(x)) => v.push(*x),
+            (Data::Num(v), Scalar::Int(x)) => v.push(PgNum::int(*x as i128)),
+            (Data::Num(v), _) => v.push(PgNum::int(0)),
             (Data::F64(v), Scalar::F64(x)) => v.push(*x),
             (Data::F64(v), Scalar::Int(x)) => v.push(*x as f64),
             (Data::F64(v), Scalar::Dec(x)) => v.push(*x as f64 / DEC_ONE as f64),
@@ -768,6 +806,7 @@ impl ColBuilder {
             (Data::I64(a), Data::I64(b)) => a.push(b[i]),
             (Data::I128(a), Data::I128(b)) => a.push(b[i]),
             (Data::I128(a), Data::D64(b, s)) => a.push(b[i] as i128 * dec_mul(*s)),
+            (Data::Num(a), Data::Num(b)) => a.push(b[i]),
             (Data::F64(a), Data::F64(b)) => a.push(b[i]),
             (Data::Str(a), Data::Str(b)) => a.push(b.get(i)),
             _ => {
@@ -881,7 +920,17 @@ pub fn from_chunk(col: &crate::core::columnar::chunk::Column, class: Class, ty: 
     let data = match (&col.data, ty) {
         (CData::Int(v), Ty::Bool) => Data::Bool(v.iter().map(|x| *x != 0).collect()),
         (CData::Int(v), Ty::Int | Ty::Date | Ty::Ts) => Data::I64(v.iter().map(|x| *x as i64).collect()),
-        (CData::Int(v), Ty::Dec) => Data::I128(v.clone()),
+        (CData::Int(v), Ty::Dec(_)) => Data::I128(v.clone()),
+        // An unconstrained NUMERIC's cells, each with its places.
+        (CData::Fixed { width: 17, bytes }, Ty::Num) => Data::Num(
+            bytes
+                .chunks_exact(17)
+                .map(|b| match crate::core::value_codec::split_decimal_cell(b) {
+                    Some((m, s)) => PgNum { m, s: s.unwrap_or(0) },
+                    None => PgNum::int(0),
+                })
+                .collect(),
+        ),
         (CData::Fixed { width, bytes }, Ty::F64) => {
             let w = *width as usize;
             Data::F64(
@@ -904,7 +953,7 @@ pub fn from_chunk(col: &crate::core::columnar::chunk::Column, class: Class, ty: 
 /// Appends row `i` of `col` as a serialized cell (`size u64 | id u64 | data
 /// | type u8`), the row executor's own cell for the value.
 pub fn put_cell(out: &mut Vec<u8>, id: u64, col: &Col, i: usize) {
-    let mut tmp = [0u8; 16];
+    let mut tmp = [0u8; 17];
     let (bytes, db): (&[u8], DbType) = if col.is_null(i) {
         (&[], DbType::NULL)
     } else {
@@ -935,11 +984,16 @@ pub fn put_cell(out: &mut Vec<u8>, id: u64, col: &Col, i: usize) {
                 (&tmp[..w], db)
             }
             Data::I128(v) => {
-                tmp.copy_from_slice(&v[i].to_le_bytes());
-                (&tmp[..], DbType::DECIMAL)
+                tmp[..16].copy_from_slice(&v[i].to_le_bytes());
+                (&tmp[..16], DbType::DECIMAL)
             }
             Data::D64(v, s) => {
-                tmp.copy_from_slice(&(v[i] as i128 * dec_mul(*s)).to_le_bytes());
+                tmp[..16].copy_from_slice(&(v[i] as i128 * dec_mul(*s)).to_le_bytes());
+                (&tmp[..16], DbType::DECIMAL)
+            }
+            // The cell that says its own places.
+            Data::Num(v) => {
+                tmp = v[i].to_cell_array();
                 (&tmp[..], DbType::DECIMAL)
             }
             Data::F64(v) => {
@@ -1001,7 +1055,7 @@ fn put_some(out: &mut Vec<u8>, b: &Batch, rows: std::ops::Range<usize>) {
 /// engine's [`DEC_SCALE`].
 pub fn rescale_in(col: &mut Col, scale: u32) {
     let Data::I128(v) = &mut col.data else { return };
-    if col.ty != Ty::Dec || scale == DEC_SCALE {
+    if !matches!(col.ty, Ty::Dec(_)) || scale == DEC_SCALE {
         return;
     }
     if scale < DEC_SCALE {
@@ -1013,20 +1067,32 @@ pub fn rescale_in(col: &mut Col, scale: u32) {
     }
 }
 
-/// A DECIMAL result column at the engine's scale, rounded half away from
-/// zero to the `scale` places the wire reads it at.
+/// A DECIMAL result column as the wire reads it at `scale` places: at that
+/// scale when those are the column's own, as cells that each say their
+/// places otherwise.
 pub fn rescale_out(col: &mut Col, scale: u32) {
-    col.widen();
-    let Data::I128(v) = &mut col.data else { return };
-    if col.ty != Ty::Dec || scale == DEC_SCALE {
+    let Ty::Dec(places) = col.ty else { return };
+    let f = dec_mul(places as u32);
+    if places as u32 == scale {
+        match &mut col.data {
+            Data::D64(v, s) if *s == scale => {
+                col.data = Data::I128(v.iter().map(|x| *x as i128).collect());
+                return;
+            }
+            _ => {}
+        }
+        col.widen();
+        if let Data::I128(v) = &mut col.data
+            && f != 1
+        {
+            v.iter_mut().for_each(|x| *x /= f);
+        }
         return;
     }
-    if scale < DEC_SCALE {
-        let f = 10i128.pow(DEC_SCALE - scale);
-        v.iter_mut().for_each(|x| *x = super::expr::div_round(*x, f));
-    } else {
-        let f = 10i128.pow(scale - DEC_SCALE);
-        v.iter_mut().for_each(|x| *x = x.saturating_mul(f));
+    col.widen();
+    if let Data::I128(v) = &col.data {
+        col.data = Data::Num(v.iter().map(|x| num_of(*x, places)).collect());
+        col.ty = Ty::Num;
     }
 }
 
@@ -1037,7 +1103,12 @@ pub fn from_chunk_owned(col: crate::core::columnar::chunk::Column, class: Class,
     use crate::core::columnar::chunk::Data as CData;
     let n = col.rows;
     match (col.data, ty) {
-        (CData::Int(mut v), Ty::Dec) => {
+        // A column of more places than the engine's scale.
+        (CData::Int(v), Ty::Num) => {
+            let nulls = col.validity.as_ref().map(|vv| (0..n).map(|i| !vv.is_valid(i)).collect::<Vec<bool>>());
+            Ok(Col { ty, db: db.clone(), data: Data::Num(v.into_iter().map(|m| PgNum { m, s: scale }).collect()), nulls })
+        }
+        (CData::Int(mut v), Ty::Dec(_)) => {
             let nulls = col.validity.as_ref().map(|vv| (0..n).map(|i| !vv.is_valid(i)).collect::<Vec<bool>>());
             if scale < DEC_SCALE {
                 let f = 10i128.pow(DEC_SCALE - scale);

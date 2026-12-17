@@ -483,6 +483,11 @@ pub(crate) const RENAMED_SUFFIXES: &[&str] = &[
     // A ledger table's or vault's policy records (`ledger_hooks::policy_sidecar`):
     // a table that says it is one refuses to open without them.
     "_schema_LEDGER.db",
+    // A columnar table's row groups and their manifest (`columnar::store`).
+    // Derived, but a manifest left behind would be the next table's of the
+    // name: rows of one table answered for another.
+    "_schema_COLSEG.db",
+    "_schema_COLMAN.db",
     // Derived: the filter rebuilds from the pointers and the sequence from
     // `load_id_sequence`, so a failure to copy either is recoverable. They are
     // copied anyway because copying is cheaper than rebuilding.

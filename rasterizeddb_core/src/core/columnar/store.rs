@@ -159,7 +159,12 @@ impl Changed {
 /// on disk before the note: when the table is opened again, the pointers of
 /// a changed group are read to find the rows.
 #[derive(Default)]
-pub struct Changes(tokio::sync::Mutex<State>);
+pub struct Changes {
+    state: tokio::sync::Mutex<State>,
+    /// Held shared by every query for as long as it may read the segment
+    /// file, and exclusively while groups are moved in it.
+    segment: std::sync::Arc<tokio::sync::RwLock<()>>,
+}
 
 #[derive(Default)]
 struct State {
@@ -190,7 +195,8 @@ impl State {
         }
         self.valid_len = manifest.valid_len;
         self.next_id = manifest.next_id();
-        self.segment_end = manifest.segment_end();
+        // (Queries of this process may still read groups dropped behind it.)
+        self.segment_end = self.segment_end.max(manifest.segment_end());
         self.groups = Some(manifest.live().cloned().map(std::sync::Arc::new).collect());
         Ok(())
     }
@@ -266,7 +272,7 @@ pub async fn note_changes<S: StorageIO>(table: &Table<S>, slots: &[u64]) -> io::
     if !table.schema.special.is_columnar() || slots.is_empty() {
         return Ok(());
     }
-    let mut state = table.columnar_changes.0.lock().await;
+    let mut state = table.columnar_changes.state.lock().await;
     state.load(table).await?;
     let mut rows: Vec<(u64, u32, u32)> = Vec::with_capacity(slots.len());
     for slot in slots {
@@ -299,6 +305,8 @@ pub struct View {
     pub loose: Vec<(Vec<Column>, usize)>,
     /// Whether a freeze would take enough of them to be worth it.
     pub freeze: bool,
+    /// Keeps the groups' bytes where they are.
+    pub segment: tokio::sync::OwnedRwLockReadGuard<()>,
 }
 
 /// More rows than this outside the row groups are not read for a query: it
@@ -313,9 +321,10 @@ pub async fn view<S: StorageIO>(table: &Table<S>, visibility: &Visibility, field
     // gives away the bytes of one.
     let _gate = table.compaction_gate.read().await;
     let _reading = table.reading()?;
+    let segment = table.columnar_changes.segment.clone().read_owned().await;
     let slots = table.io_pointers()?.get_len().await / ROW_POINTER_RECORD_LEN as u64;
     let (groups, ask, frozen, freeze) = {
-        let mut state = table.columnar_changes.0.lock().await;
+        let mut state = table.columnar_changes.state.lock().await;
         state.load(table).await?;
         if state.live().iter().any(|g| g.rows as u64 != g.slots) {
             // Written before a group had a row for every slot.
@@ -359,7 +368,7 @@ pub async fn view<S: StorageIO>(table: &Table<S>, visibility: &Visibility, field
             i += n;
         }
         if !dead.is_empty() {
-            let mut state = table.columnar_changes.0.lock().await;
+            let mut state = table.columnar_changes.state.lock().await;
             if let Some(c) = state.changed.get_mut(&id) {
                 std::sync::Arc::make_mut(&mut c.ask).retain(|r| dead.binary_search(r).is_err());
             }
@@ -383,7 +392,7 @@ pub async fn view<S: StorageIO>(table: &Table<S>, visibility: &Visibility, field
         }
         loose.push((rows.finish().1, some.len()));
     }
-    Ok(Some(View { groups, loose, freeze }))
+    Ok(Some(View { groups, loose, freeze, segment }))
 }
 
 /// Rows read from the row file, column by column.
@@ -486,7 +495,8 @@ pub async fn freeze<S: StorageIO>(table: &Table<S>, all: bool) -> io::Result<Fro
             break;
         }
     }
-    out.frozen_slots = table.columnar_changes.0.lock().await.frozen_slots();
+    tidy(table).await?;
+    out.frozen_slots = table.columnar_changes.state.lock().await.frozen_slots();
     if out.groups > 0 {
         log::info!(
             "columnar: froze {} rows of {} into {} row group(s); tail starts at slot {}",
@@ -502,7 +512,10 @@ pub async fn freeze<S: StorageIO>(table: &Table<S>, all: bool) -> io::Result<Fro
 /// Drops the row groups none of whose rows any snapshot sees.
 async fn drop_dead<S: StorageIO>(table: &Table<S>) -> io::Result<()> {
     let _gate = table.compaction_gate.read().await;
-    let mut state = table.columnar_changes.0.lock().await;
+    if table.is_retired() {
+        return Ok(());
+    }
+    let mut state = table.columnar_changes.state.lock().await;
     state.load(table).await?;
     let dead: Vec<u64> = state
         .changed
@@ -532,11 +545,14 @@ async fn drop_dead<S: StorageIO>(table: &Table<S>) -> io::Result<()> {
 /// be more behind them. Compaction waits for one group at most.
 async fn freeze_one<S: StorageIO>(table: &Table<S>, all: bool) -> io::Result<(usize, bool)> {
     let _gate = table.compaction_gate.read().await;
+    if table.is_retired() {
+        return Ok((0, false));
+    }
     let _reading = table.reading()?;
     let slots = table.io_pointers()?.get_len().await / ROW_POINTER_RECORD_LEN as u64;
     // Where the group starts, and the small one before it that it replaces.
     let (start_slot, frozen, again, least) = {
-        let mut state = table.columnar_changes.0.lock().await;
+        let mut state = table.columnar_changes.state.lock().await;
         state.load(table).await?;
         let last = state.live().last();
         let least = if all { 1 } else { worth(last.map(|g| &**g)) };
@@ -602,7 +618,7 @@ async fn freeze_one<S: StorageIO>(table: &Table<S>, all: bool) -> io::Result<(us
     let rows = cells.rows;
     if new == 0 || (ended && new < least) {
         if live == 0 && first_slot > frozen {
-            let mut state = table.columnar_changes.0.lock().await;
+            let mut state = table.columnar_changes.state.lock().await;
             if state.groups.is_some() && state.frozen_slots() == frozen {
                 state.dead_to = first_slot;
             }
@@ -615,7 +631,7 @@ async fn freeze_one<S: StorageIO>(table: &Table<S>, all: bool) -> io::Result<(us
     let (classes, cols) = cells.finish();
     let (bytes, columns) = group::encode_group(&classes, &cols).map_err(io::Error::other)?;
 
-    let mut state = table.columnar_changes.0.lock().await;
+    let mut state = table.columnar_changes.state.lock().await;
     state.load(table).await?;
     if state.frozen_slots() != frozen {
         // The groups were dropped meanwhile: begin again.
@@ -658,6 +674,87 @@ async fn freeze_one<S: StorageIO>(table: &Table<S>, all: bool) -> io::Result<(us
     Ok((new as usize, !ended))
 }
 
+/// Bytes of dropped groups a segment file may hold before the live ones are
+/// moved together: as many as those have, and these at least.
+const WASTE: u64 = 64 << 20;
+
+/// Moves the last groups of the segment file into the room dropped ones left
+/// before them, and cuts the file behind what is then the last. Only while
+/// no query reads the file: one that does keeps the room for another time.
+async fn tidy<S: StorageIO>(table: &Table<S>) -> io::Result<()> {
+    let _gate = table.compaction_gate.read().await;
+    if table.is_retired() {
+        return Ok(());
+    }
+    let io_schema = &table.io_schema;
+    let wasted = |state: &State| {
+        let live: u64 = state.live().iter().map(|g| g.seg_len).sum();
+        state.segment_end.saturating_sub(live) > live.max(WASTE)
+    };
+    {
+        let mut state = table.columnar_changes.state.lock().await;
+        state.load(table).await?;
+        if !wasted(&state) {
+            return Ok(());
+        }
+    }
+    let Ok(_alone) = table.columnar_changes.segment.clone().try_write_owned() else { return Ok(()) };
+    let mut state = table.columnar_changes.state.lock().await;
+    state.load(table).await?;
+    let seg_name = sidecar_name(&**io_schema, SEG_SUFFIX);
+    let man_name = sidecar_name(&**io_schema, MAN_SUFFIX);
+    let before = state.segment_end;
+    loop {
+        // The group furthest back, and the first room before it that it fits.
+        let mut by_place: Vec<_> = state.live().to_vec();
+        by_place.sort_by_key(|g| g.seg_offset);
+        let Some(last) = by_place.last().cloned() else { break };
+        let mut end = 0;
+        let mut room = None;
+        for g in &by_place {
+            if g.seg_offset - end >= last.seg_len {
+                room = Some(end);
+                break;
+            }
+            end = g.seg_offset + g.seg_len;
+        }
+        let Some(at) = room else { break };
+        let bytes = read_group(io_schema, &last).await?;
+        let moved = GroupMeta { id: state.next_id, seg_offset: at, ..(*last).clone() };
+        let mut records = group::drop_record(last.id, 0);
+        records.extend(group::add_record(&moved).map_err(io::Error::other)?);
+        if moved.changed {
+            records.extend(group::changed_record(moved.id));
+        }
+        let mut writes = SidecarWrites::default();
+        writes.write_at(seg_name.clone(), at, &bytes);
+        writes.add(man_name.clone(), &records);
+        if let Err(e) = writes.commit(&**io_schema).await {
+            state.groups = None;
+            return Err(e);
+        }
+        state.valid_len += records.len();
+        state.next_id += 1;
+        if let Some(c) = state.changed.remove(&last.id) {
+            state.changed.insert(moved.id, c);
+        }
+        let groups = state.groups.get_or_insert_default();
+        groups.retain(|g| g.id != last.id);
+        let place = groups.partition_point(|g| g.first_slot < moved.first_slot);
+        groups.insert(place, std::sync::Arc::new(moved));
+    }
+    let end = state.live().iter().map(|g| g.seg_offset + g.seg_len).max().unwrap_or(0);
+    if end < before {
+        // The moves are on disk: their records no longer name what is cut.
+        // (The kept reader goes first: it maps the file.)
+        *table.columnar_seg.lock() = None;
+        io_schema.create_new(seg_name).await.truncate(end).await?;
+        state.segment_end = end;
+        log::info!("columnar: {}'s row groups moved together, {} MB given back", table.schema.name, (before - end) >> 20);
+    }
+    Ok(())
+}
+
 /// Drops every live row group of `table`: before its rows move to other
 /// slots (compaction, which holds its gate), and around a change made
 /// outside any transaction, which leaves no stamp. The rows are the tail's
@@ -666,7 +763,7 @@ pub async fn unfreeze<S: StorageIO>(table: &Table<S>) -> io::Result<()> {
     if !table.schema.special.is_columnar() {
         return Ok(());
     }
-    let mut state = table.columnar_changes.0.lock().await;
+    let mut state = table.columnar_changes.state.lock().await;
     state.load(table).await?;
     let live: Vec<u64> = state.live().iter().map(|g| g.id).collect();
     if live.is_empty() {
