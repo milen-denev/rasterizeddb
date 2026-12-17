@@ -628,11 +628,18 @@ fn scan_group(
         }
         if let Some(r) = &readers[j] {
             let mut v = Vec::with_capacity(rows);
+            let err = |e: String| format!("{}.{}: {e}", table.name, f.name);
             match &sel {
-                Some(s) => r.gather(s, &mut v),
-                None => r.range(0, n, &mut v),
+                // Few rows pass: each read where it is.
+                Some(s) if s.len() * 4 < n => r.gather(s, &mut v).map_err(err)?,
+                // Most pass: the whole chunk read in order, then picked.
+                Some(s) => {
+                    let mut all = Vec::with_capacity(n);
+                    r.range(0, n, &mut all).map_err(err)?;
+                    v.extend(s.iter().map(|i| all[*i as usize]));
+                }
+                None => r.range(0, n, &mut v).map_err(err)?,
             }
-            .map_err(|e| format!("{}.{}: {e}", table.name, f.name))?;
             out_cols.push(picked_col(v, r.validity(), sel.as_deref(), f));
             continue;
         }
@@ -1704,8 +1711,7 @@ fn morsels(b: Batch) -> impl Iterator<Item = Batch> {
         }
         let w = whole.as_ref().expect("the batch is kept until the last morsel");
         let start = k * MORSEL;
-        let idx: Vec<u32> = (start as u32..(start + MORSEL).min(rows) as u32).collect();
-        w.gather(&idx)
+        w.slice(start, MORSEL.min(rows - start))
     })
 }
 

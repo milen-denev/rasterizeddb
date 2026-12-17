@@ -216,6 +216,26 @@ impl Col {
         Col { ty: self.ty, db: self.db.clone(), data, nulls: nulls.filter(|n| n.iter().any(|x| *x)) }
     }
 
+    /// Rows `start..start + len`, copied.
+    pub fn slice(&self, start: usize, len: usize) -> Col {
+        let end = start + len;
+        let data = match &self.data {
+            Data::Bool(v) => Data::Bool(v[start..end].to_vec()),
+            Data::I64(v) => Data::I64(v[start..end].to_vec()),
+            Data::I128(v) => Data::I128(v[start..end].to_vec()),
+            Data::F64(v) => Data::F64(v[start..end].to_vec()),
+            Data::Str(v) => {
+                let (a, b) = (v.offsets[start], v.offsets[end]);
+                Data::Str(StrVec {
+                    offsets: v.offsets[start..=end].iter().map(|o| o - a).collect(),
+                    bytes: v.bytes[a as usize..b as usize].to_vec(),
+                })
+            }
+        };
+        let nulls = self.nulls.as_ref().map(|n| n[start..end].to_vec()).filter(|n| n.iter().any(|x| *x));
+        Col { ty: self.ty, db: self.db.clone(), data, nulls }
+    }
+
     /// [`Self::gather`] where an index of `u32::MAX` is a NULL (an outer
     /// join's unmatched side).
     pub fn gather_opt(&self, idx: &[u32]) -> Col {
@@ -346,6 +366,11 @@ impl Batch {
     pub fn new(cols: Vec<Col>, rows: usize) -> Batch {
         debug_assert!(cols.iter().all(|c| c.len() == rows));
         Batch { cols, rows }
+    }
+
+    /// Rows `start..start + len`, copied.
+    pub fn slice(&self, start: usize, len: usize) -> Batch {
+        Batch::new(self.cols.iter().map(|c| c.slice(start, len)).collect(), len)
     }
 
     pub fn gather(&self, idx: &[u32]) -> Batch {
