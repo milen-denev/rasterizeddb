@@ -1109,9 +1109,10 @@ impl<'a> DictReader<'a> {
 }
 
 /// An integer chunk read a range or a row at a time, not decoded whole:
-/// constant, plain, frame-of-reference, dictionary and run-length chunks
-/// whose values fit an `i64`. Delta chunks need every value before the one
-/// asked for, so [`IntReader::open`] gives `None` for them.
+/// constant, plain, frame-of-reference, dictionary, run-length and delta
+/// chunks whose values fit an `i64`. A delta chunk's values each need those
+/// before: it is read from the nearest of the values noted every
+/// [`NOTED`] rows, which are found the first time one is asked for.
 pub struct IntReader<'a> {
     rows: usize,
     validity: Option<Validity>,
@@ -1126,6 +1127,66 @@ enum IntKind<'a> {
     /// Values, where each one's rows end, and the chunk's row this reader's
     /// first one is.
     Runs { vals: Vec<i64>, ends: Vec<u32>, from: u32 },
+    Delta(Steps<'a>),
+}
+
+/// Rows between two noted values of a delta chunk: a block that fits the
+/// nearest cache, decoded for any row in it.
+const NOTED: usize = 1024;
+
+/// A delta chunk's packed steps.
+struct Steps<'a> {
+    packed: &'a [u8],
+    w: u8,
+    min: i64,
+    first: i64,
+    /// The chunk's rows, and which of them this reader's first one is.
+    rows: usize,
+    from: usize,
+    /// The values of rows 0, `NOTED`, 2 x `NOTED`, ...
+    noted: std::cell::OnceCell<Vec<i64>>,
+}
+
+impl Steps<'_> {
+    fn noted(&self) -> &[i64] {
+        self.noted.get_or_init(|| {
+            let mut out = Vec::with_capacity(self.rows.div_ceil(NOTED));
+            let mut buf = [0i64; NOTED];
+            let mut at = self.first;
+            out.push(at);
+            for start in (NOTED..self.rows).step_by(NOTED) {
+                pack::unpack_i64(kernels(), self.packed, self.w as u32, start - NOTED, self.min, &mut buf);
+                at = at.wrapping_add(vec64::sum(kernels(), &buf));
+                out.push(at);
+            }
+            out
+        })
+    }
+
+    /// The chunk's rows from `block * NOTED` on, as many as `out` holds.
+    fn blocks(&self, block: usize, out: &mut [i64]) {
+        if out.is_empty() {
+            return;
+        }
+        out[0] = 0;
+        pack::unpack_i64(kernels(), self.packed, self.w as u32, block * NOTED, self.min, &mut out[1..]);
+        pack::running_sum_i64(kernels(), self.noted()[block], out);
+    }
+
+    /// `ask` of every block of rows `0..rows`: the first one's number, and
+    /// the values.
+    fn each(&self, rows: usize, mut ask: impl FnMut(usize, &[i64])) {
+        let mut buf = [0i64; NOTED];
+        let mut at = 0;
+        while at < rows {
+            let row = self.from + at;
+            let skip = row % NOTED;
+            let n = (NOTED - skip).min(rows - at);
+            self.blocks(row / NOTED, &mut buf[..skip + n]);
+            ask(at, &buf[skip..skip + n]);
+            at += n;
+        }
+    }
 }
 
 impl<'a> IntReader<'a> {
@@ -1207,7 +1268,20 @@ impl<'a> IntReader<'a> {
                 }
                 IntKind::Runs { vals, ends, from: 0 }
             }
-            Encoding::Delta => return Ok(None),
+            Encoding::Delta => {
+                let (Some(first), Some(min)) = (fits(r.i128()?), fits(r.i128()?)) else { return Ok(None) };
+                let w = r.u8()?;
+                if w >= 64 || rows == 0 {
+                    return Ok(None);
+                }
+                // Only where no running total can leave 64 bits.
+                let step = (min as i128).abs().max((min as i128 + ((1i128 << w) - 1)).abs());
+                if (first as i128).abs() + step * rows as i128 > i64::MAX as i128 {
+                    return Ok(None);
+                }
+                let packed = r.take(bits::packed_len(rows - 1, w))?;
+                IntKind::Delta(Steps { packed, w, min, first, rows, from: 0, noted: Default::default() })
+            }
         };
         Ok(Some(IntReader { rows, validity, kind }))
     }
@@ -1229,6 +1303,7 @@ impl<'a> IntReader<'a> {
             IntKind::For { base, packed, w } => IntKind::For { base, packed: &packed[from / 8 * w as usize..], w },
             IntKind::Dict { dict, packed, w } => IntKind::Dict { dict, packed: &packed[from / 8 * w as usize..], w },
             IntKind::Runs { vals, ends, from: at } => IntKind::Runs { vals, ends, from: at + from as u32 },
+            IntKind::Delta(d) => IntKind::Delta(Steps { from: d.from + from, ..d }),
         };
         IntReader { rows, validity: self.validity.map(|v| v.window(from, rows)), kind }
     }
@@ -1271,6 +1346,17 @@ impl<'a> IntReader<'a> {
                 let first = runs::at(ends, start);
                 // SAFETY: the kernel writes every value, or panics.
                 unsafe { vec64::write_over(out, len, |out| runs::expand(kernels(), &vals[first..], &ends[first..], start, out)) };
+            }
+            IntKind::Delta(d) => {
+                let (block, skip) = ((d.from + start) / NOTED, (d.from + start) % NOTED);
+                if len == 0 {
+                    return Ok(());
+                }
+                // SAFETY: `blocks` writes every value.
+                unsafe { vec64::write_over(out, skip + len, |out| d.blocks(block, out)) };
+                if skip > 0 {
+                    out.drain(..skip);
+                }
             }
         }
         Ok(())
@@ -1326,6 +1412,9 @@ impl<'a> IntReader<'a> {
                 }
             }
             IntKind::Runs { .. } => self.by_run(0, self.rows, out, |vals, held| vec64::compare(kernels(), vals, op, k, held)),
+            // A multiple of 64 rows at a time: `from` is one, and so is
+            // `NOTED`.
+            IntKind::Delta(d) => d.each(self.rows, |at, v| vec64::compare(kernels(), v, op, k, &mut out[at / 64..])),
             IntKind::Plain { .. } => {
                 let mut v = Vec::new();
                 self.range(0, self.rows, &mut v)?;
@@ -1366,6 +1455,23 @@ impl<'a> IntReader<'a> {
             }
             return Ok(());
         }
+        if let IntKind::Delta(d) = &self.kind {
+            if vec64::largest(kernels(), rows).is_some_and(|r| r as usize >= self.rows) {
+                return Err("row past the chunk's".into());
+            }
+            let mut buf = [0i64; NOTED];
+            let mut held = usize::MAX;
+            for &i in rows {
+                let at = d.from + i as usize;
+                if at / NOTED != held {
+                    held = at / NOTED;
+                    let n = NOTED.min(d.rows - held * NOTED);
+                    d.blocks(held, &mut buf[..n]);
+                }
+                out.push(buf[at % NOTED]);
+            }
+            return Ok(());
+        }
         for &i in rows {
             let i = i as usize;
             if i >= self.rows {
@@ -1381,7 +1487,7 @@ impl<'a> IntReader<'a> {
                 IntKind::Dict { dict, packed, w } => {
                     *dict.get(bits::unpack_one(packed, *w, i) as usize).ok_or("dictionary code out of range")?
                 }
-                IntKind::Runs { .. } => unreachable!("answered above"),
+                IntKind::Runs { .. } | IntKind::Delta(_) => unreachable!("answered above"),
             });
         }
         Ok(())

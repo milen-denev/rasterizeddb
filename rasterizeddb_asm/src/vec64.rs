@@ -542,6 +542,21 @@ mod tests {
     }
 
     #[test]
+    fn narrowed_values_are_distances() {
+        for lo in [i64::MIN, -5, 0, 1 << 40, i64::MAX - u32::MAX as i64] {
+            for n in [0usize, 1, 7, 8, 9, 16, 31, 1000] {
+                let want: Vec<u32> = (0..n as u32).map(|i| i.wrapping_mul(0x9E37_79B9)).chain([0, u32::MAX]).collect();
+                let x: Vec<i64> = want.iter().map(|d| lo + *d as i64).collect();
+                for simd in Simd::runnable() {
+                    let mut got = vec![7u32; x.len()];
+                    narrow(simd, &x, lo, &mut got);
+                    assert_eq!(got, want, "{simd:?} from {lo}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ascending_is_strict() {
         for n in [0usize, 1, 2, 64, 65, 4096, 4097, 4098, 9000] {
             let mut x: Vec<i64> = (0..n as i64).map(|i| i * 3 - 50).collect();
