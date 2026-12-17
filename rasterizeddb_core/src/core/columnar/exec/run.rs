@@ -496,15 +496,29 @@ fn scan_group(
         }
         Ok(raw[j].is_some())
     };
+    // Integer columns that can be read a range or a row at a time
+    // (frame-of-reference, dictionary, plain): filtered a morsel at a time
+    // and gathered at the rows that pass, never decoded whole.
+    let mut readers: Vec<Option<chunk::IntReader<'_>>> = Vec::with_capacity(cols.len());
+    for (j, &c) in cols.iter().enumerate() {
+        let f = &table.fields[c];
+        let ok = f.null_flag.is_none() && matches!(f.ty, Ty::Int | Ty::Date | Ty::Ts | Ty::Dec) && f.scale <= DEC_SCALE;
+        readers.push(match &bufs[2 * j] {
+            Some(bytes) if ok => chunk::IntReader::open(bytes).map_err(|e| format!("{}.{}: {e}", table.name, f.name))?,
+            _ => None,
+        });
+    }
     // The filter's stored-integer comparisons, as a mask.
     let mut mask: Option<Vec<bool>> = None;
     let mut rest: Vec<&BE> = Vec::new();
+    let mut ranged: Vec<(usize, super::expr::Cmp, i64)> = Vec::new();
     for c in conjuncts {
         match raw_pred(c, table, cols) {
             Some(RawPred::Never) => {
                 mask = Some(vec![false; n]);
             }
             Some(RawPred::Always) => {}
+            Some(RawPred::Cmp { col, op, k }) if readers[col].is_some() => ranged.push((col, op, k)),
             Some(RawPred::Cmp { col, op, k }) if decode_raw(col, &bufs, &mut raw)? => {
                 let (v, validity) = raw[col].as_ref().unwrap();
                 let m = mask.get_or_insert_with(|| vec![true; n]);
@@ -516,6 +530,27 @@ fn scan_group(
                 }
             }
             _ => rest.push(c),
+        }
+    }
+    if !ranged.is_empty() {
+        let m = mask.get_or_insert_with(|| vec![true; n]);
+        let mut buf: Vec<i64> = Vec::with_capacity(MORSEL);
+        for start in (0..n).step_by(MORSEL) {
+            let len = MORSEL.min(n - start);
+            let mm = &mut m[start..start + len];
+            for (col, op, k) in &ranged {
+                if !mm.iter().any(|x| *x) {
+                    break;
+                }
+                let r = readers[*col].as_ref().expect("a ranged column has a reader");
+                r.range(start, len, &mut buf).map_err(|e| format!("{}.{}: {e}", table.name, table.fields[cols[*col]].name))?;
+                apply_cmp(mm, &buf, *op, *k);
+                if let Some(val) = r.validity() {
+                    for (i, x) in mm.iter_mut().enumerate() {
+                        *x &= val.is_valid(start + i);
+                    }
+                }
+            }
         }
     }
     // A conjunct over one dictionary-coded text column: decided once
@@ -574,22 +609,31 @@ fn scan_group(
             out_cols.push(Col::repeat(&Scalar::Null, f.ty, f.db.clone(), 0));
             continue;
         }
+        if let Some(r) = &readers[j] {
+            let mut v = Vec::with_capacity(rows);
+            match &sel {
+                Some(s) => r.gather(s, &mut v),
+                None => r.range(0, n, &mut v),
+            }
+            .map_err(|e| format!("{}.{}: {e}", table.name, f.name))?;
+            out_cols.push(picked_col(v, r.validity(), sel.as_deref(), f));
+            continue;
+        }
         if decode_raw(j, &bufs, &mut raw)? {
             let (v, validity) = raw[j].take().unwrap();
             out_cols.push(raw_col(v, validity, sel.as_deref(), f));
             continue;
         }
-        let (value, flag) = (bufs[2 * j].take(), bufs[2 * j + 1].take());
+        let (value, flag) = (bufs[2 * j].as_deref(), bufs[2 * j + 1].as_deref());
         let mut col = match value {
             Some(bytes) => {
-                let c = chunk::decode(&bytes).map_err(|e| format!("{}.{}: {e}", table.name, f.name))?;
-                drop(bytes);
+                let c = chunk::decode(bytes).map_err(|e| format!("{}.{}: {e}", table.name, f.name))?;
                 from_chunk_owned(c, f.class, f.ty, &f.db, f.scale)?
             }
             None => Col::repeat(&Scalar::Null, f.ty, f.db.clone(), n),
         };
         if let Some(bytes) = flag {
-            let flags = chunk::decode(&bytes).map_err(|e| format!("{}.{}: {e}", table.name, f.name))?;
+            let flags = chunk::decode(bytes).map_err(|e| format!("{}.{}: {e}", table.name, f.name))?;
             if let chunk::Data::Int(v) = &flags.data {
                 let mut nulls = col.nulls.take().unwrap_or_else(|| vec![false; n]);
                 for (i, x) in v.iter().enumerate().take(n) {
@@ -674,6 +718,23 @@ fn apply_cmp(m: &mut [bool], v: &[i64], op: super::expr::Cmp, k: i64) {
 
 /// An engine column from a column's stored integers, only the rows `sel`
 /// names when it is given; DECIMAL brought to the engine's scale.
+/// [`raw_col`] of values already taken at the rows `sel` names (all rows
+/// when `None`); `validity` covers the whole chunk.
+fn picked_col(v: Vec<i64>, validity: Option<&crate::core::columnar::bits::Validity>, sel: Option<&[u32]>, f: &super::plan::FieldMeta) -> Col {
+    let nulls = validity.map(|val| match sel {
+        Some(s) => s.iter().map(|i| !val.is_valid(*i as usize)).collect::<Vec<bool>>(),
+        None => (0..v.len()).map(|i| !val.is_valid(i)).collect(),
+    });
+    let nulls = nulls.filter(|n| n.iter().any(|x| *x));
+    let data = if f.ty == Ty::Dec {
+        let m = 10i128.pow(DEC_SCALE - f.scale);
+        Data::I128(v.into_iter().map(|x| x as i128 * m).collect())
+    } else {
+        Data::I64(v)
+    };
+    Col { ty: f.ty, db: f.db.clone(), data, nulls }
+}
+
 fn raw_col(v: Vec<i64>, validity: Option<crate::core::columnar::bits::Validity>, sel: Option<&[u32]>, f: &super::plan::FieldMeta) -> Col {
     let nulls = validity.map(|val| match sel {
         Some(s) => s.iter().map(|i| !val.is_valid(*i as usize)).collect::<Vec<bool>>(),

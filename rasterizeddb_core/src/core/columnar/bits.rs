@@ -69,11 +69,17 @@ pub fn unpack(src: &[u8], width: u8, n: usize, out: &mut Vec<u64>) -> Result<(),
 /// [`unpack`], each value passed through `f` as it is read (a base added,
 /// a dictionary looked up) into `out`.
 pub fn unpack_map<T>(src: &[u8], width: u8, n: usize, out: &mut Vec<T>, f: impl Fn(u64) -> T) -> Result<(), String> {
+    unpack_range(src, width, 0, n, out, f)
+}
+
+/// [`unpack_map`] of the values `start..start + n` only (appended).
+pub fn unpack_range<T>(src: &[u8], width: u8, start: usize, n: usize, out: &mut Vec<T>, f: impl Fn(u64) -> T) -> Result<(), String> {
     if width > 64 {
         return Err(format!("bit width {width} over 64"));
     }
-    if src.len() < packed_len(n, width) {
-        return Err(format!("{} packed bytes, {n} values of {width} bits need {}", src.len(), packed_len(n, width)));
+    let end = start + n;
+    if src.len() < packed_len(end, width) {
+        return Err(format!("{} packed bytes, {end} values of {width} bits need {}", src.len(), packed_len(end, width)));
     }
     out.reserve(n);
     if width == 0 {
@@ -81,34 +87,47 @@ pub fn unpack_map<T>(src: &[u8], width: u8, n: usize, out: &mut Vec<T>, f: impl 
         return Ok(());
     }
     if width == 64 {
-        out.extend((0..n).map(|i| f(word_at(src, i))));
+        out.extend((start..end).map(|i| f(word_at(src, i))));
         return Ok(());
     }
     let w = width as usize;
     let mask = (1u64 << w) - 1;
-    let mut i = 0;
+    let mut i = start;
     // Up to 56 bits: one unaligned eight-byte load at the value's first
     // byte holds all of it, while eight bytes remain.
-    if w <= 56 {
-        while i < n {
+    if w <= 56 && src.len() >= 8 {
+        let safe = (((src.len() - 8) * 8) / w + 1).min(end);
+        while i < safe {
             let bit = i * w;
             let at = bit / 8;
-            let Some(b) = src.get(at..at + 8) else { break };
-            let v = u64::from_le_bytes(b.try_into().unwrap()) >> (bit % 8);
+            let v = u64::from_le_bytes(src[at..at + 8].try_into().unwrap()) >> (bit % 8);
             out.push(f(v & mask));
             i += 1;
         }
     }
-    for i in i..n {
-        let bit = i * w;
-        let (word, off) = (bit / 64, bit % 64);
-        let mut v = word_at(src, word) >> off;
-        if off + w > 64 {
-            v |= word_at(src, word + 1) << (64 - off);
-        }
-        out.push(f(v & mask));
+    for i in i..end {
+        out.push(f(unpack_one(src, width, i)));
     }
     Ok(())
+}
+
+/// Value `i` of `width` bits; the caller has checked `src` holds it.
+#[inline]
+pub fn unpack_one(src: &[u8], width: u8, i: usize) -> u64 {
+    if width == 0 {
+        return 0;
+    }
+    if width == 64 {
+        return word_at(src, i);
+    }
+    let w = width as usize;
+    let bit = i * w;
+    let (word, off) = (bit / 64, bit % 64);
+    let mut v = word_at(src, word) >> off;
+    if off + w > 64 {
+        v |= word_at(src, word + 1) << (64 - off);
+    }
+    v & ((1u64 << w) - 1)
 }
 
 /// A validity bitmap: bit `i` set when row `i` holds a value (not NULL).

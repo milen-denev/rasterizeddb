@@ -959,3 +959,153 @@ pub fn decode_dict(chunk: &[u8]) -> Result<Option<DictChunk>, String> {
     };
     Ok(Some(DictChunk { values: Column { rows: n, validity: None, data }, codes, validity }))
 }
+
+/// An integer chunk read a range or a row at a time, not decoded whole:
+/// constant, plain, frame-of-reference and dictionary chunks whose values
+/// fit an `i64`. Delta and run-length chunks need every value before the
+/// one asked for, so [`IntReader::open`] gives `None` for them.
+pub struct IntReader<'a> {
+    rows: usize,
+    validity: Option<Validity>,
+    kind: IntKind<'a>,
+}
+
+enum IntKind<'a> {
+    Const(i64),
+    Plain { src: &'a [u8], width: u8, signed: bool },
+    For { base: i64, packed: &'a [u8], w: u8 },
+    Dict { dict: Vec<i64>, packed: &'a [u8], w: u8 },
+}
+
+impl<'a> IntReader<'a> {
+    pub fn open(chunk: &'a [u8]) -> Result<Option<IntReader<'a>>, String> {
+        let h = header(chunk)?;
+        let Class::Int { width, signed, .. } = h.class else { return Ok(None) };
+        let has_nulls = chunk[6] == 1;
+        let payload_len = u32::from_le_bytes(chunk[16..20].try_into().unwrap()) as usize;
+        let crc = u32::from_le_bytes(chunk[20..24].try_into().unwrap());
+        let body = &chunk[HEADER_LEN..];
+        let mut hasher = crc32fast::Hasher::new();
+        hasher.update(&chunk[..20]);
+        hasher.update(body);
+        if hasher.finalize() != crc {
+            return Err("column chunk checksum mismatch".into());
+        }
+        let rows = h.rows;
+        let vlen = if has_nulls { rows.div_ceil(64) * 8 } else { 0 };
+        if body.len() != vlen + payload_len {
+            return Err(format!("column chunk is {} bytes, header says {}", body.len(), vlen + payload_len));
+        }
+        let validity = if has_nulls { Some(Validity::from_bytes(&body[..vlen], rows)?) } else { None };
+        let mut r = Reader { buf: &body[vlen..], at: 0 };
+        let fits = |v: i128| i64::try_from(v).ok();
+        let kind = match h.encoding {
+            Encoding::Const => match fits(r.i128()?) {
+                Some(v) => IntKind::Const(v),
+                None => return Ok(None),
+            },
+            Encoding::Plain => {
+                if width > 8 || (width == 8 && !signed) {
+                    return Ok(None);
+                }
+                IntKind::Plain { src: r.take(rows * width as usize)?, width, signed }
+            }
+            Encoding::For => {
+                let base = r.i128()?;
+                let w = r.u8()?;
+                let Some(b) = fits(base) else { return Ok(None) };
+                if w >= 64 || fits(base + ((1i128 << w) - 1)).is_none() {
+                    return Ok(None);
+                }
+                IntKind::For { base: b, packed: r.take(bits::packed_len(rows, w))?, w }
+            }
+            Encoding::Dict => {
+                let n = r.u32()? as usize;
+                if n > DICT_MAX + 1 {
+                    return Err("dictionary too large".into());
+                }
+                let base = r.i128()?;
+                let dw = r.u8()?;
+                let Some(b) = fits(base) else { return Ok(None) };
+                if dw >= 64 || fits(base + ((1i128 << dw) - 1)).is_none() {
+                    return Ok(None);
+                }
+                let dict = r.packed_map(n, dw, |d| b.wrapping_add(d as i64))?;
+                let w = r.u8()?;
+                if w > 32 {
+                    return Err("dictionary code width".into());
+                }
+                IntKind::Dict { dict, packed: r.take(bits::packed_len(rows, w))?, w }
+            }
+            Encoding::Delta | Encoding::Rle => return Ok(None),
+        };
+        Ok(Some(IntReader { rows, validity, kind }))
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn validity(&self) -> Option<&Validity> {
+        self.validity.as_ref()
+    }
+
+    /// Rows `start..start + len` into `out` (cleared first).
+    pub fn range(&self, start: usize, len: usize, out: &mut Vec<i64>) -> Result<(), String> {
+        out.clear();
+        if start + len > self.rows {
+            return Err("rows past the chunk's".into());
+        }
+        match &self.kind {
+            IntKind::Const(v) => out.resize(len, *v),
+            IntKind::Plain { src, width, signed } => {
+                let w = *width as usize;
+                let src = &src[start * w..(start + len) * w];
+                match (w, *signed) {
+                    (8, _) => out.extend(src.chunks_exact(8).map(|b| i64::from_le_bytes(b.try_into().unwrap()))),
+                    (4, true) => out.extend(src.chunks_exact(4).map(|b| i32::from_le_bytes(b.try_into().unwrap()) as i64)),
+                    (4, false) => out.extend(src.chunks_exact(4).map(|b| u32::from_le_bytes(b.try_into().unwrap()) as i64)),
+                    _ => out.extend((0..len).map(|i| types::to_int(&src[i * w..], *width, *signed, false) as i64)),
+                }
+            }
+            IntKind::For { base, packed, w } => bits::unpack_range(packed, *w, start, len, out, |d| base.wrapping_add(d as i64))?,
+            IntKind::Dict { dict, packed, w } => {
+                let bad = std::cell::Cell::new(false);
+                bits::unpack_range(packed, *w, start, len, out, |c| match dict.get(c as usize) {
+                    Some(x) => *x,
+                    None => {
+                        bad.set(true);
+                        0
+                    }
+                })?;
+                if bad.get() {
+                    return Err("dictionary code out of range".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The values of `rows` (in order) appended to `out`.
+    pub fn gather(&self, rows: &[u32], out: &mut Vec<i64>) -> Result<(), String> {
+        out.reserve(rows.len());
+        for &i in rows {
+            let i = i as usize;
+            if i >= self.rows {
+                return Err("row past the chunk's".into());
+            }
+            out.push(match &self.kind {
+                IntKind::Const(v) => *v,
+                IntKind::Plain { src, width, signed } => {
+                    let w = *width as usize;
+                    types::to_int(&src[i * w..], *width, *signed, false) as i64
+                }
+                IntKind::For { base, packed, w } => base.wrapping_add(bits::unpack_one(packed, *w, i) as i64),
+                IntKind::Dict { dict, packed, w } => {
+                    *dict.get(bits::unpack_one(packed, *w, i) as usize).ok_or("dictionary code out of range")?
+                }
+            });
+        }
+        Ok(())
+    }
+}
