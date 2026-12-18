@@ -639,6 +639,14 @@ impl Link {
                     broken = Some(RastcpError::ConnectionClosed);
                 }
 
+                // Down before any caller is woken: one answered here sends
+                // its next request at once, and while the connection still
+                // counted as up that request went out on it and failed with
+                // it, though it was never sent.
+                if let Some(reason) = &broken {
+                    state.lose(reason, &mut self.wakers);
+                }
+
                 if broken.is_none() && self.deadline.is_some() {
                     next = state.next_expiry();
                 }
