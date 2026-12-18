@@ -787,6 +787,8 @@ const NOT_CATALOGUES: &[&str] = &[
     // SQL Server's ROUND, which keeps its argument's type (`expr`).
     "__rdb_round_kept",
     "__rdb_trunc_kept",
+    // The bucket of an analytics table's `partition_by` value (`analytics`).
+    "__rdb_bucket",
     // What `search::sql` writes a `search_text` statement with.
     "__rdb_search_terms",
     "__rdb_search_terms_simple",

@@ -129,7 +129,7 @@ pub(super) fn enabled() -> bool {
 }
 
 /// The types whose stored value depends on their text and their column alone.
-const KNOWN: [i64; 19] = [16, 17, 20, 21, 23, 25, 114, 700, 701, 1042, 1043, 1082, 1083, 1114, 1184, 1186, 1700, 2950, 3802];
+const KNOWN: [i64; 22] = [16, 17, 20, 21, 23, 25, 114, 650, 700, 701, 829, 869, 1042, 1043, 1082, 1083, 1114, 1184, 1186, 1700, 2950, 3802];
 
 impl Shape {
     fn of(schema: &TableSchema, columns: &[(String, i64)], copy: &Copy) -> Option<Shape> {

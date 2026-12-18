@@ -92,6 +92,10 @@ pub enum Error {
     /// on the model's shard column, or say `on_shard(key)` or
     /// `all_shards()`.
     NeedsRouteKey(String),
+    /// A file on this side could not be read or written, or is not what it
+    /// should be (a `.crdb` file whose hash does not match). The text names
+    /// the file.
+    File(String),
 }
 
 impl Error {
@@ -313,6 +317,7 @@ impl fmt::Display for Error {
             }
             Error::CrossShard(message) => write!(f, "cross-shard: {message}"),
             Error::NeedsRouteKey(message) => write!(f, "no route key: {message}"),
+            Error::File(message) => write!(f, "{message}"),
             Error::RowCount { expected, got } => {
                 write!(
                     f,

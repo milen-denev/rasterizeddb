@@ -38,7 +38,7 @@ use std::sync::LazyLock;
 use rclite::Arc;
 
 use super::chunk::{Column, ColumnBuilder};
-use super::group::{self, GroupMeta, Manifest, GROUP_BYTES, GROUP_ROWS};
+use super::group::{self, GroupMeta, Manifest, GROUP_BYTES};
 use super::types::{self, Class};
 use crate::core::db_type::DbType;
 use crate::core::mvcc::transaction::{FROZEN_TX, NO_TX};
@@ -166,6 +166,22 @@ pub struct Changes {
     /// Held shared by every query for as long as it may read the segment
     /// file, and exclusively while groups are moved in it.
     segment: std::sync::Arc<tokio::sync::RwLock<()>>,
+    /// The rows a new row group of this table ends at, when the table says
+    /// (an analytics table's `row_group_size`); 0 for the engine's.
+    rows_most: std::sync::atomic::AtomicU32,
+}
+
+/// Sets the rows a new row group of `table` ends at; `None` for the
+/// engine's ([`group::rows_most`]).
+pub fn set_rows_most<S: StorageIO>(table: &Table<S>, rows: Option<u32>) {
+    table.columnar_changes.rows_most.store(rows.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+}
+
+fn rows_most_of<S: StorageIO>(table: &Table<S>) -> usize {
+    match table.columnar_changes.rows_most.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => group::rows_most(),
+        n => (n as usize).clamp(group::GROUP_ROWS_LEAST, group::GROUP_ROWS),
+    }
 }
 
 #[derive(Default)]
@@ -450,7 +466,7 @@ pub async fn view<S: StorageIO>(table: &Table<S>, visibility: &Visibility, field
     }
     let mut loose = Vec::new();
     let io_rows = table.io_rows()?.clone();
-    for some in seen.chunks(GROUP_ROWS) {
+    for some in seen.chunks(group::rows_most()) {
         let mut rows = Cells::new(table, fields);
         if !fields.is_empty() {
             for p in some {
@@ -554,14 +570,16 @@ impl Cells {
 /// A last group of fewer rows is made again with those that came behind it,
 /// so that a table filled a few rows at a time does not end up in as many
 /// groups.
-const SMALL: u32 = GROUP_ROWS as u32 / 2;
+fn small() -> u32 {
+    group::rows_most() as u32 / 2
+}
 
 /// The rows behind the last row group that make a freeze worth it: an eighth
 /// of that group where it is made again, so that all the times it is cost a
 /// few times its rows and no more. Fewer are read from the row file by each
 /// query.
 fn worth(last: Option<&GroupMeta>) -> u64 {
-    (last.filter(|g| g.rows < SMALL).map_or(0, |g| g.rows as u64) / 8).max(64)
+    (last.filter(|g| g.rows < small()).map_or(0, |g| g.rows as u64) / 8).max(64)
 }
 
 /// Freezes `table`'s settled rows into row groups, the last ones too when
@@ -689,7 +707,7 @@ async fn freeze_one<S: StorageIO>(table: &Table<S>, all: bool) -> io::Result<(us
         let last = state.live().last();
         let least = if all { 1 } else { worth(last.map(|g| &**g)) };
         let frozen = state.frozen_slots();
-        match last.filter(|g| g.rows < SMALL) {
+        match last.filter(|g| g.rows < small()) {
             Some(g) => (g.first_slot, frozen, Some(g.id), least),
             None => (frozen, frozen, None, least),
         }
@@ -713,7 +731,7 @@ async fn freeze_one<S: StorageIO>(table: &Table<S>, all: bool) -> io::Result<(us
     // Rows that hold something, and those of them no group had.
     let (mut live, mut new) = (0usize, 0u64);
     let mut ended = false;
-    while cells.rows < GROUP_ROWS && cells.bytes < GROUP_BYTES {
+    while cells.rows < rows_most_of(table) && cells.bytes < GROUP_BYTES {
         let Some((at, pointer)) = records.next_row_pointer_with_offset().await.map_err(io::Error::from)? else {
             ended = true;
             break;
@@ -954,18 +972,37 @@ impl Encoded {
     pub fn rows(&self) -> u32 {
         self.rows
     }
+
+    /// A group made elsewhere (a `.crdb` file's): its bytes, where each
+    /// column's chunk is in them, and the write order of the field each is.
+    pub fn from_parts(bytes: Vec<u8>, columns: Vec<group::ChunkMeta>, rows: u32, fields: Vec<u64>) -> Encoded {
+        Encoded { bytes, columns, rows, fields }
+    }
+}
+
+/// The row groups of column-only `table` that `visibility` sees, to be read
+/// one by one ([`read_group`]) while [`held`] is held.
+pub async fn seen<S: StorageIO>(table: &Table<S>, visibility: &Visibility) -> io::Result<Vec<std::sync::Arc<GroupMeta>>> {
+    if !table.schema.special.is_column_only() {
+        return Err(io::Error::other(format!("{} is not a column-only table", table.schema.name)));
+    }
+    let mut state = table.columnar_changes.state.lock().await;
+    state.load(table).await?;
+    Ok(state.live().iter().filter(|g| visibility.visible(false, g.created_tx, g.dropped_tx.unwrap_or(NO_TX))).cloned().collect())
 }
 
 /// Rows on their way into a column-only table's row groups, column by
 /// column: as many as a group holds at most, then [`Loading::encode`].
 pub struct Loading {
     cells: Cells,
+    /// The rows a group of the table ends at.
+    most: usize,
 }
 
 impl Loading {
     pub fn new<S: StorageIO>(table: &Table<S>) -> Loading {
         let fields: Vec<SchemaField> = group_fields(&table.schema.fields).into_iter().map(|(f, _)| f).collect();
-        Loading { cells: Cells::new(table, &fields) }
+        Loading { cells: Cells::new(table, &fields), most: rows_most_of(table) }
     }
 
     /// A row as an INSERT would store it.
@@ -983,7 +1020,7 @@ impl Loading {
 
     /// Whether a group of them is to be cut here.
     pub fn full(&self) -> bool {
-        self.cells.rows >= GROUP_ROWS || self.cells.bytes >= GROUP_BYTES
+        self.cells.rows >= self.most || self.cells.bytes >= GROUP_BYTES
     }
 
     /// The rows as one group; `None` of none.
@@ -1022,43 +1059,62 @@ async fn add<S: StorageIO>(table: &Table<S>, groups: Vec<Encoded>, tx: u64, move
     table.note_columnar_write(tx);
     let mut state = table.columnar_changes.state.lock().await;
     state.load(table).await?;
-    let mut records = Vec::new();
-    let mut segment = Vec::with_capacity(groups.iter().map(|g| g.bytes.len()).sum());
-    let mut metas = Vec::with_capacity(groups.len());
+    // Written a batch at a time: one write is one log record, which has a
+    // most it can carry. Every batch is `tx`'s, so the groups are seen
+    // together, when `tx` commits, or never.
     let mut rows = 0u64;
-    for (i, g) in groups.into_iter().enumerate() {
-        let id = state.next_id + i as u64;
-        let meta = GroupMeta {
-            id,
-            seg_offset: state.segment_end + segment.len() as u64,
-            seg_len: g.bytes.len() as u64,
-            rows: g.rows,
-            created_tx: tx,
-            dropped_tx: None,
-            first_slot: id,
-            slots: g.rows as u64,
-            changed: false,
-            fields: g.fields,
-            columns: g.columns,
-        };
-        records.extend(group::add_record(&meta).map_err(io::Error::other)?);
-        segment.extend_from_slice(&g.bytes);
-        rows += meta.rows as u64;
-        metas.push(std::sync::Arc::new(meta));
+    let mut groups = groups.into_iter().peekable();
+    while groups.peek().is_some() {
+        let mut records = Vec::new();
+        let mut segment = Vec::new();
+        let mut metas = Vec::new();
+        while let Some(g) = groups.next_if(|g| segment.is_empty() || segment.len() + g.bytes.len() <= WRITE_MOST) {
+            let id = state.next_id + metas.len() as u64;
+            let meta = GroupMeta {
+                id,
+                seg_offset: state.segment_end + segment.len() as u64,
+                seg_len: g.bytes.len() as u64,
+                rows: g.rows,
+                created_tx: tx,
+                dropped_tx: None,
+                first_slot: id,
+                slots: g.rows as u64,
+                changed: false,
+                fields: g.fields,
+                columns: g.columns,
+            };
+            records.extend(group::add_record(&meta).map_err(io::Error::other)?);
+            segment.extend_from_slice(&g.bytes);
+            rows += meta.rows as u64;
+            metas.push(std::sync::Arc::new(meta));
+        }
+        state.write(&table.io_schema, &records, &segment).await?;
+        state.next_id += metas.len() as u64;
+        if moved {
+            state.moved.extend(metas.iter().map(|g| g.id));
+        }
+        state.groups.get_or_insert_default().extend(metas);
     }
-    state.write(&table.io_schema, &records, &segment).await?;
-    state.next_id += metas.len() as u64;
-    if moved {
-        state.moved.extend(metas.iter().map(|g| g.id));
-    }
-    state.groups.get_or_insert_default().extend(metas);
     Ok(rows)
 }
+
+/// The most bytes of row groups one write carries.
+const WRITE_MOST: usize = 96 << 20;
 
 /// Drops, as `tx`, every row group of column-only `table` that `visibility`
 /// (its snapshot) sees: `DELETE` of all rows, and `TRUNCATE`. The rows they
 /// held, or the reason when another transaction is dropping one of them.
 pub async fn drop_all<S: StorageIO>(table: &Table<S>, visibility: &Visibility, tx: u64) -> io::Result<u64> {
+    drop_groups(table, visibility, tx, None).await
+}
+
+/// [`drop_all`] of the groups `only` names and no other (those an export
+/// wrote to its file): every one of them, or the reason.
+pub async fn drop_these<S: StorageIO>(table: &Table<S>, visibility: &Visibility, tx: u64, only: &[u64]) -> io::Result<u64> {
+    drop_groups(table, visibility, tx, Some(only)).await
+}
+
+async fn drop_groups<S: StorageIO>(table: &Table<S>, visibility: &Visibility, tx: u64, only: Option<&[u64]>) -> io::Result<u64> {
     if !table.schema.special.is_column_only() {
         return Ok(0);
     }
@@ -1069,6 +1125,9 @@ pub async fn drop_all<S: StorageIO>(table: &Table<S>, visibility: &Visibility, t
     let mut ids = Vec::new();
     let mut rows = 0u64;
     for g in state.live() {
+        if only.is_some_and(|only| !only.contains(&g.id)) {
+            continue;
+        }
         if !visibility.visible(false, g.created_tx, NO_TX) {
             // Rows this snapshot sees in the row files, on their way into a
             // group it does not see: deleted there, they would stay here.
@@ -1096,6 +1155,12 @@ pub async fn drop_all<S: StorageIO>(table: &Table<S>, visibility: &Visibility, t
         }
         ids.push(g.id);
         rows += g.rows as u64;
+    }
+    if only.is_some_and(|only| only.len() != ids.len()) {
+        return Err(io::Error::other(format!(
+            "40001: could not serialize access: row groups of \"{}\" were dropped while they were exported",
+            table.schema.name
+        )));
     }
     if ids.is_empty() {
         return Ok(0);
@@ -1245,7 +1310,7 @@ pub async fn move_waiting<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result
         let _reading = table.reading()?;
         let io_rows = table.io_rows()?.clone();
         let slots = table.io_pointers()?.get_len().await / ROW_POINTER_RECORD_LEN as u64;
-        let mut loading = Loading { cells: Cells::new(table, &fields) };
+        let mut loading = Loading { cells: Cells::new(table, &fields), most: rows_most_of(table) };
         let mut at = 0;
         while at < slots {
             let n = (slots - at).min(16 << 10);
@@ -1257,7 +1322,7 @@ pub async fn move_waiting<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result
                 loading.cells.push(&row)?;
                 moved += 1;
                 if loading.full() {
-                    let full = std::mem::replace(&mut loading, Loading { cells: Cells::new(table, &fields) });
+                    let full = std::mem::replace(&mut loading, Loading { cells: Cells::new(table, &fields), most: rows_most_of(table) });
                     groups.extend(full.encode()?);
                 }
             }

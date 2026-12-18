@@ -1,0 +1,849 @@
+//! `.crdb` files on the wire (`core::columnar::crdb`): a table's rows
+//! written as one, and one taken into a table.
+//!
+//! ```sql
+//! EXPORT CRDB FROM events INTO pieces [DRAIN] [META '<hex>'] [FILE ID '<hex>'];
+//! IMPORT CRDB INTO events FROM pieces [ONCE] [SET (tenant_id = 7, site = 'a')] [PUBLISH TO topic];
+//! ```
+//!
+//! A file travels as the rows of a table of pieces, `(seq INTEGER PRIMARY
+//! KEY, piece BYTEA NOT NULL)`, numbered from 0: every client that can read
+//! and write a `bytea` can carry one, and a file larger than memory is never
+//! held whole on either side. `EXPORT` makes that table and fills it;
+//! `IMPORT` reads one the client filled. Dropping it is the client's.
+//!
+//! `EXPORT … DRAIN` deletes what it wrote, in the same transaction: inside a
+//! block, a client reads the pieces, makes its file durable, and only then
+//! commits. `META` is the caller's block of the file's header, kept byte for
+//! byte. `FILE ID` names the file (16 bytes; a random one otherwise).
+//!
+//! `IMPORT` matches the file's columns to the table's by name: one the table
+//! does not have is refused, one the file does not have takes its default,
+//! or NULL. `SET` gives a column the same value in every row. `ONCE` takes a
+//! file id once per table: a repeat is answered `IMPORT 0`. `PUBLISH TO`
+//! sends one message to a broker topic when the import has committed, as
+//! the session's user: a JSON object of the table, the file's id, hash and
+//! caller's block, and its rows. A commit is not undone by a message that
+//! could not be sent, so one may be missing after a failure; none is sent
+//! for an import that did not commit, or for a repeat.
+//!
+//! A column-only table gives and takes its row groups as they are stored;
+//! any other table goes through a column-only table of its own, made for the
+//! statement and dropped by it.
+
+use super::*;
+use crate::core::columnar::{chunk, crdb, store};
+use crate::core::database::relation::Relation;
+use crate::core::mvcc::owner::{self, OwnerKind};
+use crate::core::row::table::Table;
+use crate::core::storage_providers::backend::DbStorageProvider;
+
+/// A piece's bytes: what one row of the pieces table carries.
+const PIECE: usize = 512 << 10;
+/// The pieces an import reads at a time.
+const PIECES_AT_ONCE: i64 = 8;
+
+/// `(table, file id)` of every file an `IMPORT … ONCE` took.
+pub(crate) const FILES_TABLE: &str = "__rdb_crdb_files";
+const FILES_TABLE_DDL: &str = "CREATE TABLE __rdb_crdb_files (id TEXT PRIMARY KEY, tbl TEXT NOT NULL, file_id TEXT NOT NULL, \
+                               row_count BIGINT NOT NULL, sha256 TEXT NOT NULL, taken_at TIMESTAMPTZ NOT NULL)";
+
+type Own = Arc<Table<DbStorageProvider>>;
+
+#[derive(Debug, PartialEq)]
+pub(crate) enum Statement {
+    Export { table: String, pieces: String, drain: bool, meta: Vec<u8>, file_id: Option<[u8; 16]> },
+    Import { table: String, pieces: String, once: bool, set: Vec<(String, String)>, publish: Option<String> },
+}
+
+fn syntax(message: impl Into<String>) -> Failure {
+    refuse("42601", message)
+}
+
+fn unhex(text: &str) -> Option<Vec<u8>> {
+    let text = text.strip_prefix("\\x").unwrap_or(text);
+    let digits: Vec<u8> = text.bytes().filter(|b| *b != b'-').collect();
+    if digits.len() % 2 != 0 {
+        return None;
+    }
+    digits
+        .chunks(2)
+        .map(|pair| Some(((pair[0] as char).to_digit(16)? * 16 + (pair[1] as char).to_digit(16)?) as u8))
+        .collect()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 15) as usize] as char);
+    }
+    out
+}
+
+/// The inside of a `'…'` literal.
+fn string(text: &str) -> Option<String> {
+    let inner = text.strip_prefix('\'')?.strip_suffix('\'')?;
+    Some(inner.replace("''", "'"))
+}
+
+/// The statement `sql` is, when it is one of these.
+pub(crate) fn parse(sql: &str) -> Option<Result<Statement, Failure>> {
+    let head = sql.trim_start();
+    let export = head.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("EXPORT"));
+    if !export && !head.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("IMPORT")) {
+        return None;
+    }
+    let (tokens, spans) = lock_set::tokens_spanned(sql);
+    let tokens: Vec<_> = tokens.iter().zip(&spans).filter(|(t, _)| **t != Tok::Punct(';')).collect();
+    let kw = |i: usize, word: &str| matches!(tokens.get(i), Some((Tok::Word { text, quoted: false }, _)) if text.eq_ignore_ascii_case(word));
+    if !kw(1, "CRDB") {
+        return None;
+    }
+    // A table's name, perhaps after its schema's (one namespace here).
+    let name = |i: &mut usize| -> Option<String> {
+        let Some((Tok::Word { text, quoted }, _)) = tokens.get(*i) else { return None };
+        let mut name = if *quoted { lock_set::word_text(text, true) } else { text.to_ascii_lowercase() };
+        *i += 1;
+        if let (Some((Tok::Punct('.'), _)), Some((Tok::Word { text, quoted }, _))) = (tokens.get(*i), tokens.get(*i + 1)) {
+            name = if *quoted { lock_set::word_text(text, true) } else { text.to_ascii_lowercase() };
+            *i += 2;
+        }
+        Some(name)
+    };
+    let text = |i: usize| tokens.get(i).map(|(_, span)| &sql[(*span).clone()]);
+    let (first, second) = if export { ("FROM", "INTO") } else { ("INTO", "FROM") };
+    let usage = if export {
+        "EXPORT CRDB FROM table INTO pieces_table [DRAIN] [META 'hex'] [FILE ID 'hex']"
+    } else {
+        "IMPORT CRDB INTO table FROM pieces_table [ONCE] [SET (column = value, …)] [PUBLISH TO topic]"
+    };
+    let mut i = 2;
+    let mut names = Vec::new();
+    for word in [first, second] {
+        if !kw(i, word) {
+            return Some(Err(syntax(format!("expected {usage}"))));
+        }
+        i += 1;
+        match name(&mut i) {
+            Some(n) => names.push(n),
+            None => return Some(Err(syntax(format!("expected {usage}")))),
+        }
+    }
+    let pieces = names.pop().expect("two names");
+    let table = names.pop().expect("two names");
+    if table == pieces {
+        return Some(Err(syntax("the table of pieces is the table itself")));
+    }
+    let (mut drain, mut meta, mut file_id, mut once, mut set) = (false, Vec::new(), None, false, Vec::new());
+    let mut publish = None;
+    while i < tokens.len() {
+        if export && kw(i, "DRAIN") {
+            drain = true;
+            i += 1;
+        } else if export && kw(i, "META") {
+            let Some(bytes) = text(i + 1).and_then(string).and_then(|s| unhex(&s)) else {
+                return Some(Err(syntax("META takes the block as hex digits in quotes")));
+            };
+            if bytes.len() > crdb::META_MOST {
+                return Some(Err(refuse("54000", format!("a META block of {} bytes; a file takes {}", bytes.len(), crdb::META_MOST))));
+            }
+            meta = bytes;
+            i += 2;
+        } else if export && kw(i, "FILE") && kw(i + 1, "ID") {
+            let id = text(i + 2).and_then(string).and_then(|s| unhex(&s)).and_then(|b| <[u8; 16]>::try_from(b).ok());
+            let Some(id) = id else {
+                return Some(Err(syntax("FILE ID takes 16 bytes as hex digits in quotes (a uuid is one)")));
+            };
+            file_id = Some(id);
+            i += 3;
+        } else if !export && kw(i, "ONCE") {
+            once = true;
+            i += 1;
+        } else if !export && kw(i, "PUBLISH") && kw(i + 1, "TO") {
+            i += 2;
+            match name(&mut i) {
+                Some(topic) => publish = Some(topic),
+                None => return Some(Err(syntax("PUBLISH TO takes a broker topic's name"))),
+            }
+        } else if !export && kw(i, "SET") && matches!(tokens.get(i + 1), Some((Tok::Punct('('), _))) {
+            i += 2;
+            loop {
+                let Some(column) = name(&mut i) else {
+                    return Some(Err(syntax("SET takes (column = value, …)")));
+                };
+                if !matches!(tokens.get(i), Some((Tok::Punct('='), _))) {
+                    return Some(Err(syntax("SET takes (column = value, …)")));
+                }
+                i += 1;
+                let from = i;
+                let mut depth = 0usize;
+                while i < tokens.len() {
+                    match tokens[i].0 {
+                        Tok::Punct('(') => depth += 1,
+                        Tok::Punct(')') if depth > 0 => depth -= 1,
+                        Tok::Punct(',') | Tok::Punct(')') if depth == 0 => break,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                let value: Vec<&Tok> = tokens[from..i].iter().map(|(t, _)| *t).collect();
+                if i >= tokens.len() || !constant(&value) {
+                    return Some(Err(syntax(format!(
+                        "SET {column}: a value is a literal (a number, a quoted string, TRUE, FALSE, NULL), perhaps with a ::type, or now()"
+                    ))));
+                }
+                if set.iter().any(|(c, _): &(String, String)| *c == column) {
+                    return Some(Err(refuse("42701", format!("column \"{column}\" is set twice"))));
+                }
+                set.push((column, sql[tokens[from].1.start..tokens[i - 1].1.end].to_string()));
+                i += 1;
+                if matches!(tokens[i - 1].0, Tok::Punct(')')) {
+                    break;
+                }
+            }
+        } else {
+            return Some(Err(syntax(format!("expected {usage}"))));
+        }
+    }
+    Some(Ok(if export { Statement::Export { table, pieces, drain, meta, file_id } } else { Statement::Import { table, pieces, once, set, publish } }))
+}
+
+/// Whether a `SET` value is one this statement writes into its own
+/// `INSERT … SELECT`, which runs as the engine's: a constant, and nothing
+/// that reads a table.
+fn constant(value: &[&Tok]) -> bool {
+    let word = |t: &Tok, w: &str| matches!(t, Tok::Word { text, quoted: false } if text.eq_ignore_ascii_case(w));
+    let (value, cast) = match value {
+        [rest @ .., Tok::Punct(':'), Tok::Punct(':'), Tok::Word { .. }] => (rest, true),
+        other => (other, false),
+    };
+    let _ = cast;
+    match value {
+        [Tok::Other] | [Tok::Punct('-'), Tok::Other] => true,
+        [w] => word(w, "TRUE") || word(w, "FALSE") || word(w, "NULL"),
+        [w, Tok::Punct('('), Tok::Punct(')')] => word(w, "now"),
+        _ => false,
+    }
+}
+
+/// Answers `stmt` when it is one of these statements.
+pub(in crate::pgwire) async fn statement<S>(database: &Arc<Database>, state: &mut SessionState, stream: &mut S, stmt: &str) -> io::Result<Option<()>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let Some(parsed) = parse(stmt) else { return Ok(None) };
+    // (The block's end is `work`'s too: nothing this future holds runs a
+    // statement, which keeps it out of the statement path's own type.)
+    match work(database, state, parsed).await? {
+        Ok(tag) => send_command_complete(stream, &tag).await,
+        Err((code, message)) if state.transaction.is_some() => fail_statement(state, stream, &code, &message).await,
+        Err((code, message)) => send_error_response(stream, &code, &message).await,
+    }
+    .map(Some)
+}
+
+/// What the statement does, in a block of its own unless one is open. Its
+/// future is named as `Send` here: what it runs comes back through the
+/// statement path that called it, and the compiler is not left to work that
+/// circle out.
+fn work<'a>(
+    database: &'a Arc<Database>,
+    state: &'a mut SessionState,
+    parsed: Result<Statement, Failure>,
+) -> analytics::Boxed<'a, io::Result<Result<String, Failure>>> {
+    Box::pin(async move {
+        let (own_block, mut result) = run(database, state, parsed).await?;
+        if own_block {
+            let end = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
+            let ended = run_internal(database, state, end).await?;
+            if result.is_ok()
+                && let Err(e) = ended
+            {
+                result = Err(engine(e));
+            }
+        }
+        Ok(result)
+    })
+}
+
+async fn run(database: &Arc<Database>, state: &mut SessionState, parsed: Result<Statement, Failure>) -> io::Result<(bool, Result<String, Failure>)> {
+    let statement = match parsed {
+        Ok(statement) => statement,
+        Err(failure) => return Ok((false, Err(failure))),
+    };
+    let word = if matches!(statement, Statement::Export { .. }) { "EXPORT CRDB" } else { "IMPORT CRDB" };
+    let mut refusal = read_only(state).then(|| refuse("25006", read_only_message(word)));
+    if refusal.is_none() && !state.view_internal {
+        // What the statement does, asked as the statements that do it.
+        let probes: Vec<String> = match &statement {
+            Statement::Export { table, pieces, drain, .. } => {
+                let mut probes = vec![
+                    format!("SELECT * FROM {}", quote_ident(table)),
+                    format!("CREATE TABLE {} (seq INTEGER PRIMARY KEY, piece BYTEA NOT NULL)", quote_ident(pieces)),
+                ];
+                if *drain {
+                    probes.push(format!("DELETE FROM {}", quote_ident(table)));
+                }
+                probes
+            }
+            Statement::Import { table, pieces, .. } => {
+                vec![format!("SELECT * FROM {}", quote_ident(pieces)), format!("INSERT INTO {} DEFAULT VALUES", quote_ident(table))]
+            }
+        };
+        for probe in probes {
+            if let Some((code, message)) = privilege_statements::check(database, state, &probe).await {
+                refusal = Some((code.to_string(), message));
+                break;
+            }
+        }
+    }
+    if let Some(refusal) = refusal {
+        return Ok((false, Err(refusal)));
+    }
+    let own_block = match begin_own(database, state).await? {
+        Ok(own) => own,
+        Err(failure) => return Ok((false, Err(failure))),
+    };
+    let result = match statement {
+        Statement::Export { table, pieces, drain, meta, file_id } => Box::pin(export(database, state, &table, &pieces, drain, meta, file_id)).await?,
+        Statement::Import { table, pieces, once, set, publish } => {
+            Box::pin(import(database, state, &table, &pieces, once, &set, publish.as_deref())).await?
+        }
+    };
+    Ok((own_block, result))
+}
+
+fn no_table(name: &str) -> Failure {
+    refuse("42P01", format!("relation \"{name}\" does not exist"))
+}
+
+fn io_failure(e: io::Error) -> Failure {
+    engine(e.to_string())
+}
+
+/// The plain table `name`, locked for the block in `mode`.
+async fn plain(database: &Arc<Database>, tx: TxId, name: &str, mode: TableMode) -> Result<Own, Failure> {
+    owner::under(&database.transactions, tx, OwnerKind::Block, async {
+        match Box::pin(database.relation_for(name, owner::current(), mode)).await {
+            Ok(Some(Relation::Plain(table))) => Ok(table),
+            Ok(Some(_)) => Err(refuse("0A000", format!("\"{name}\" is a hash-partitioned table, which gives and takes no .crdb file here"))),
+            Ok(None) => Err(no_table(name)),
+            Err(e) => Err(engine(e)),
+        }
+    })
+    .await
+}
+
+fn staging_name() -> String {
+    // (Not one of the engine's own `__rdb_` names: it is made, filled and
+    // dropped by statements, as the session's.)
+    format!("crdb_stage_{}", hex(&crate::core::value_codec::random_uuid_v4()[..8]))
+}
+
+/// The count a command tag ends with.
+fn tag_count(tag: &str) -> u64 {
+    tag.rsplit(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0)
+}
+
+macro_rules! tri {
+    ($e:expr) => {
+        match $e {
+            Ok(v) => v,
+            Err(failure) => return Ok(Err(failure)),
+        }
+    };
+}
+
+/// The pieces table as an export fills it.
+struct Pieces {
+    table: String,
+    next: i64,
+    pending: Vec<u8>,
+}
+
+impl Pieces {
+    async fn put(&mut self, database: &Arc<Database>, state: &mut SessionState, bytes: Vec<u8>, last: bool) -> io::Result<Result<(), Failure>> {
+        if self.pending.is_empty() {
+            self.pending = bytes;
+        } else {
+            self.pending.extend_from_slice(&bytes);
+        }
+        let mut at = 0;
+        while self.pending.len() - at >= PIECE || (last && at < self.pending.len()) {
+            let end = (at + PIECE).min(self.pending.len());
+            let sql = format!("INSERT INTO {} (seq, piece) VALUES ({}, '\\x{}'::bytea)", self.table, self.next, hex(&self.pending[at..end]));
+            tri!(run_plain(database, state, &sql, false).await?);
+            self.next += 1;
+            at = end;
+        }
+        self.pending.drain(..at);
+        Ok(Ok(()))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn export(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    table: &str,
+    pieces: &str,
+    drain: bool,
+    meta: Vec<u8>,
+    file_id: Option<[u8; 16]>,
+) -> io::Result<Result<String, Failure>> {
+    let Some(tx) = state.current_tx() else { return Ok(Err(engine("no transaction to export in".to_string()))) };
+    let parent = tri!(load(database, state, table).await).is_some();
+    let Some(view) = database.schema_view(table) else { return Ok(Err(no_table(table))) };
+    let schema = view.schema().clone();
+    drop(view);
+    let direct = !parent && schema.special.is_column_only();
+    let create = format!("CREATE TABLE {} (seq INTEGER PRIMARY KEY, piece BYTEA NOT NULL)", quote_ident(pieces));
+    tri!(run_plain(database, state, &create, true).await?);
+    let source = if direct {
+        table.to_string()
+    } else {
+        if drain {
+            // No row comes or goes between what is written and what is
+            // deleted.
+            tri!(run_internal(database, state, &format!("LOCK TABLE {} IN EXCLUSIVE MODE", quote_ident(table))).await?.map_err(engine));
+        }
+        let fields = visible_fields(&schema);
+        let staging = staging_name();
+        let columns: Vec<String> =
+            fields.iter().map(|f| format!("{} {}", quote_ident(&f.name), crate::core::introspect::declared_type(f, &schema))).collect();
+        let create = format!("CREATE TABLE {} ({}) USING column_only", quote_ident(&staging), columns.join(", "));
+        tri!(run_plain(database, state, &create, true).await?);
+        let names: Vec<String> = fields.iter().map(|f| quote_ident(&f.name)).collect();
+        let names = names.join(", ");
+        let fill = format!("INSERT INTO {} ({names}) SELECT {names} FROM {}", quote_ident(&staging), quote_ident(table));
+        tri!(run_internal(database, state, &fill).await?.map_err(engine));
+        staging
+    };
+    let from = tri!(plain(database, tx, &source, TableMode::RowExclusive).await);
+    let moved = owner::under(&database.transactions, tx, OwnerKind::Block, store::move_waiting(&from, tx)).await;
+    tri!(moved.map_err(io_failure));
+    let visibility = from.visibility_for(tx);
+    let groups = tri!(store::seen(&from, &visibility).await.map_err(io_failure));
+    let rows: u64 = groups.iter().map(|g| g.rows as u64).sum();
+    let columns = store::group_fields(&from.schema.fields);
+    let header = crdb::Header {
+        file_id: file_id.unwrap_or_else(crate::core::value_codec::random_uuid_v4),
+        made_at: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_micros() as i64),
+        rows,
+        groups: groups.len() as u32,
+        meta,
+        table: table.to_string(),
+        columns: columns
+            .iter()
+            .map(|(f, class)| crdb::FileColumn {
+                name: f.name.clone(),
+                sql_type: crate::core::introspect::declared_type(f, &from.schema),
+                class: *class,
+            })
+            .collect(),
+    };
+    let mut writer = tri!(crdb::Writer::new(&header).map_err(engine));
+    let mut out = Pieces { table: quote_ident(pieces), next: 0, pending: Vec::new() };
+    {
+        // The groups' bytes stay where they are while they are read.
+        let _held = store::held(&from).await;
+        for g in &groups {
+            let bytes = tri!(store::read_group(&from.io_schema, g).await.map_err(io_failure));
+            let mut chunks = Vec::with_capacity(g.fields.len());
+            for (order, meta) in g.fields.iter().zip(&g.columns) {
+                // A column dropped since the group was written is not the
+                // file's.
+                let Some(at) = columns.iter().position(|(f, _)| f.write_order == *order) else { continue };
+                let chunk = bytes.get(meta.offset as usize..meta.offset as usize + meta.len as usize);
+                let class = chunk.and_then(|c| chunk::header(c).ok()).map(|h| h.class);
+                let Some(chunk) = chunk.filter(|_| class == Some(columns[at].1)) else {
+                    return Ok(Err(engine(format!("a row group of \"{table}\" does not hold column \"{}\" as the table declares it", columns[at].0.name))));
+                };
+                chunks.push(crdb::FileChunk { column: at as u16, encoding: meta.encoding, stats: meta.stats.clone(), bytes: chunk.to_vec() });
+            }
+            tri!(writer.group(&crdb::FileGroup { rows: g.rows, chunks }).map_err(engine));
+            tri!(out.put(database, state, writer.take(), false).await?);
+        }
+    }
+    let end = tri!(writer.finish().map_err(engine));
+    tri!(out.put(database, state, end, true).await?);
+    if drain {
+        if direct {
+            let ids: Vec<u64> = groups.iter().map(|g| g.id).collect();
+            let dropped = owner::under(&database.transactions, tx, OwnerKind::Block, store::drop_these(&from, &visibility, tx, &ids)).await;
+            tri!(dropped.map_err(io_failure));
+        } else {
+            let tag = tri!(run_internal(database, state, &format!("DELETE FROM {}", quote_ident(table))).await?.map_err(engine));
+            if tag_count(&tag) != rows {
+                return Ok(Err(refuse(
+                    "40001",
+                    format!("could not serialize access: {rows} rows of \"{table}\" were written and {} were there to delete", tag_count(&tag)),
+                )));
+            }
+        }
+    }
+    drop(from);
+    if !direct {
+        tri!(run_plain(database, state, &format!("DROP TABLE {}", quote_ident(&source)), true).await?);
+    }
+    Ok(Ok(format!("EXPORT {rows}")))
+}
+
+/// How an import takes the file's groups.
+struct Plan {
+    /// The table the groups are added to: the target, or the one made for
+    /// the statement.
+    into: Own,
+    /// Per column of the file, the write order of the field that takes it.
+    orders: Vec<u64>,
+    /// The fields of `into` no row may leave NULL.
+    required: Vec<(u64, String)>,
+    /// The table made for the statement, and the statement that carries its
+    /// rows on.
+    staged: Option<(String, String)>,
+}
+
+fn bad_file(e: String) -> Failure {
+    refuse("22P04", format!("not a .crdb file this server takes: {e}"))
+}
+
+/// The rows of `sql`, each column's bytes as stored.
+async fn raw_rows(database: &Arc<Database>, sql: &str, tx: TxId) -> Result<Vec<Vec<Vec<u8>>>, Failure> {
+    let response = dp::run(database, sql, Some(tx)).await.map_err(engine)?;
+    if response.first() != Some(&2) {
+        return Ok(Vec::new());
+    }
+    let rows = crate::core::row::row::vec_into_rows(&response[1..]).map_err(|e| engine(e.to_string()))?;
+    Ok(rows.into_iter().map(|row| row.columns.iter().map(|c| c.data.into_slice().to_vec()).collect()).collect())
+}
+
+async fn import(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    table: &str,
+    pieces: &str,
+    once: bool,
+    set: &[(String, String)],
+    publish: Option<&str>,
+) -> io::Result<Result<String, Failure>> {
+    let Some(tx) = state.current_tx() else { return Ok(Err(engine("no transaction to import in".to_string()))) };
+    if let Some(topic) = publish {
+        // Asked now, of the session's user: after the commit is too late to
+        // refuse.
+        #[cfg(feature = "broker")]
+        {
+            let probe = format!("BROKER SHOW PARTITIONS {}", crate::auth::quote(topic));
+            let answer = privilege_statements::broker_statement(database, state, &probe).await;
+            if answer.first() == Some(&3) {
+                return Ok(Err(refuse("42704", format!("PUBLISH TO {topic}: {}", String::from_utf8_lossy(&answer[1..])))));
+            }
+        }
+        #[cfg(not(feature = "broker"))]
+        return Ok(Err(refuse("0A000", format!("PUBLISH TO {topic}: this build has no message broker"))));
+    }
+    if database.schema_view(pieces).is_none() {
+        return Ok(Err(no_table(pieces)));
+    }
+    let mut reader = crdb::Reader::default();
+    let mut plan: Option<Plan> = None;
+    let mut at = 0i64;
+    let mut rows = 0u64;
+    loop {
+        let sql = format!(
+            "SELECT piece FROM {} WHERE seq >= {at} AND seq < {} ORDER BY seq",
+            quote_ident(pieces),
+            at + PIECES_AT_ONCE
+        );
+        let got = tri!(raw_rows(database, &sql, tx).await);
+        let n = got.len() as i64;
+        for row in got {
+            let Some(piece) = row.into_iter().next() else { continue };
+            let groups = tri!(reader.push(&piece).map_err(bad_file));
+            if plan.is_none()
+                && let Some(header) = reader.header()
+            {
+                let header = header.clone();
+                match tri!(Box::pin(plan_for(database, state, tx, table, &header, once, set)).await?) {
+                    Some(made) => plan = Some(made),
+                    None => {
+                        crate::core::notice::push(
+                            "NOTICE",
+                            "00000",
+                            format!("file {} was imported into \"{table}\" before: nothing is taken from it again", hex(&header.file_id)),
+                        );
+                        return Ok(Ok("IMPORT 0".to_string()));
+                    }
+                }
+            }
+            if groups.is_empty() {
+                continue;
+            }
+            let plan = plan.as_ref().expect("a group follows the header");
+            let mut encoded = Vec::with_capacity(groups.len());
+            for g in &groups {
+                for (order, name) in &plan.required {
+                    let filled = g.chunks.iter().any(|c| plan.orders[c.column as usize] == *order && c.stats.nulls == 0);
+                    if !filled && g.rows > 0 {
+                        return Ok(Err(refuse("23502", format!("null value in column \"{name}\" of relation \"{table}\" violates not-null constraint"))));
+                    }
+                }
+                let (bytes, metas) = g.stored();
+                let fields = g.chunks.iter().map(|c| plan.orders[c.column as usize]).collect();
+                rows += g.rows as u64;
+                encoded.push(store::Encoded::from_parts(bytes, metas, g.rows, fields));
+            }
+            let added = owner::under(&database.transactions, tx, OwnerKind::Block, store::append(&plan.into, encoded, tx)).await;
+            tri!(added.map_err(io_failure));
+        }
+        if n < PIECES_AT_ONCE {
+            break;
+        }
+        at += PIECES_AT_ONCE;
+    }
+    let (header, sha256) = tri!(reader.finish().map_err(bad_file));
+    debug_assert_eq!(header.rows, rows);
+    let Some(plan) = plan else { return Ok(Err(bad_file("the file ends early".to_string()))) };
+    let Plan { into, staged, .. } = plan;
+    drop(into);
+    if let Some((staging, carry)) = staged {
+        let tag = tri!(run_internal(database, state, &carry).await?.map_err(engine));
+        if tag_count(&tag) != rows {
+            return Ok(Err(engine(format!("{rows} rows were read from the file and {} were stored in \"{table}\"", tag_count(&tag)))));
+        }
+        tri!(run_plain(database, state, &format!("DROP TABLE {}", quote_ident(&staging)), true).await?);
+    }
+    if once {
+        // The row `plan_for` wrote says how much the file held.
+        let sql = format!(
+            "UPDATE {FILES_TABLE} SET row_count = {rows}, sha256 = '{}' WHERE id = {}",
+            hex(&sha256),
+            crate::auth::quote(&file_key(table, &header.file_id))
+        );
+        tri!(dp::run(database, &sql, Some(tx)).await.map_err(engine));
+    }
+    #[cfg(feature = "broker")]
+    if let Some(topic) = publish {
+        let message = serde_json::json!({
+            "table": table,
+            "file_id": hex(&header.file_id),
+            "sha256": hex(&sha256),
+            "rows": rows,
+            "made_at": header.made_at,
+            "meta": hex(&header.meta),
+        })
+        .to_string();
+        let send = format!("BROKER PUBLISH {} {} KEY {}", crate::auth::quote(topic), crate::auth::quote(&message), crate::auth::quote(table));
+        match state.transaction.as_mut() {
+            Some(block) => block.after_commit.push(send),
+            None => return Ok(Err(engine("no block to publish the import's message after".to_string()))),
+        }
+    }
+    let _ = sha256;
+    Ok(Ok(format!("IMPORT {rows}")))
+}
+
+/// The files a dropped table took are forgotten with it (a table made
+/// again under its name takes them again), and a renamed table's follow it.
+pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, ddl: &crate::core::rql::views::TableDdl) {
+    use crate::auth::quote;
+    use crate::core::rql::views::TableDdl;
+    if !database.has_table(FILES_TABLE) {
+        return;
+    }
+    let named = |name: &str| format!("tbl IN ({}, {})", quote(name), quote(&name.to_ascii_lowercase()));
+    let statements: Vec<String> = match ddl {
+        TableDdl::Drop { names, .. } => names.iter().map(|n| format!("DELETE FROM {FILES_TABLE} WHERE {}", named(n))).collect(),
+        TableDdl::Alter { name, rename_to: Some(to) } => {
+            let to = to.to_ascii_lowercase();
+            vec![format!("UPDATE {FILES_TABLE} SET tbl = {}, id = file_id || {} WHERE {}", quote(&to), quote(&format!("/{to}")), named(name))]
+        }
+        _ => Vec::new(),
+    };
+    for sql in statements {
+        if let Err(e) = dp::run(database, &sql, tx).await {
+            crate::core::notice::push("WARNING", "01000", format!("the list of imported files did not follow the statement: {e}"));
+        }
+    }
+}
+
+fn file_key(table: &str, id: &[u8; 16]) -> String {
+    format!("{}/{}", hex(id), table)
+}
+
+/// How the file `header` describes is taken into `table`; `None` when
+/// `once` and it was taken before.
+async fn plan_for(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    tx: TxId,
+    table: &str,
+    header: &crdb::Header,
+    once: bool,
+    set: &[(String, String)],
+) -> io::Result<Result<Option<Plan>, Failure>> {
+    use crate::auth::quote;
+    let parent = tri!(load(database, state, table).await).is_some();
+    let Some(view) = database.schema_view(table) else { return Ok(Err(no_table(table))) };
+    let schema = view.schema().clone();
+    drop(view);
+    let fields = visible_fields(&schema);
+    for (column, _) in set {
+        if field(&fields, column).is_none() {
+            return Ok(Err(refuse("42703", format!("column \"{column}\" of relation \"{table}\" does not exist"))));
+        }
+    }
+    let mut taken = Vec::with_capacity(header.columns.len());
+    for c in &header.columns {
+        let Some(f) = field(&fields, &c.name) else {
+            return Ok(Err(refuse(
+                "42703",
+                format!("the file's column \"{}\" is not a column of \"{table}\": nothing of the file was taken", c.name),
+            )));
+        };
+        taken.push(f);
+    }
+    let has_default = |name: &str| {
+        schema.defaults.iter().any(|d| !d.is_deleted && d.column.eq_ignore_ascii_case(name))
+            || schema.generated.iter().any(|g| g.column.eq_ignore_ascii_case(name))
+    };
+    let in_file = |name: &str| header.columns.iter().any(|c| c.name.eq_ignore_ascii_case(name));
+    let is_set = |name: &str| set.iter().any(|(c, _)| c.eq_ignore_ascii_case(name));
+    let not_null = |name: &str| !crate::core::rql::nullable::is_nullable(name, &schema.fields);
+    for f in &fields {
+        if not_null(&f.name) && !in_file(&f.name) && !is_set(&f.name) && !has_default(&f.name) {
+            return Ok(Err(refuse(
+                "23502",
+                format!("column \"{}\" of \"{table}\" is NOT NULL and the file has no such column: nothing of the file was taken", f.name),
+            )));
+        }
+    }
+    if once {
+        if !database.has_table(FILES_TABLE) {
+            // A statement of its own: an empty table outliving a
+            // rolled-back block holds nothing.
+            tri!(dp::run(database, FILES_TABLE_DDL, None).await.map_err(engine));
+        }
+        let key = quote(&file_key(table, &header.file_id));
+        let found = tri!(dp::rows(database, &format!("SELECT id FROM {FILES_TABLE} WHERE id = {key}"), Some(tx)).await.map_err(engine));
+        if !found.is_empty() {
+            return Ok(Ok(None));
+        }
+        let sql = format!(
+            "INSERT INTO {FILES_TABLE} (id, tbl, file_id, row_count, sha256, taken_at) VALUES ({key}, {}, {}, 0, '', now())",
+            quote(table),
+            quote(&hex(&header.file_id)),
+        );
+        tri!(dp::run(database, &sql, Some(tx)).await.map_err(engine));
+    }
+    // As they are, when the table stores them as the file does and nothing
+    // is to be computed for a row.
+    let same = |f: &SchemaField, c: &crdb::FileColumn| {
+        store::class_for(f) == c.class && crate::core::introspect::declared_type(f, &schema).eq_ignore_ascii_case(&c.sql_type)
+    };
+    let direct = !parent
+        && schema.special.is_column_only()
+        && set.is_empty()
+        && taken.iter().zip(&header.columns).all(|(f, c)| same(f, c))
+        && !fields.iter().any(|f| !in_file(&f.name) && has_default(&f.name))
+        && !schema.generated.iter().any(|g| in_file(&g.column));
+    if direct {
+        let into = tri!(plain(database, tx, table, TableMode::RowExclusive).await);
+        let required = taken.iter().filter(|f| not_null(&f.name)).map(|f| (f.write_order, f.name.clone())).collect();
+        return Ok(Ok(Some(Plan { into, orders: taken.iter().map(|f| f.write_order).collect(), required, staged: None })));
+    }
+    let staging = staging_name();
+    let columns: Vec<String> = header.columns.iter().map(|c| format!("{} {}", quote_ident(&c.name), c.sql_type)).collect();
+    if columns.is_empty() {
+        return Ok(Err(bad_file("it has no columns".to_string())));
+    }
+    let create = format!("CREATE TABLE {} ({}) USING column_only", quote_ident(&staging), columns.join(", "));
+    tri!(run_plain(database, state, &create, true).await?);
+    let into = tri!(plain(database, tx, &staging, TableMode::RowExclusive).await);
+    let mut orders = Vec::with_capacity(header.columns.len());
+    for c in &header.columns {
+        match field(&into.schema.fields, &c.name) {
+            Some(f) if store::class_for(f) == c.class => orders.push(f.write_order),
+            _ => {
+                return Ok(Err(refuse(
+                    "0A000",
+                    format!("the file's column \"{}\" ({}) is stored in a way this server does not store that type", c.name, c.sql_type),
+                )));
+            }
+        }
+    }
+    let mut targets = Vec::new();
+    let mut values = Vec::new();
+    for c in &header.columns {
+        if !is_set(&c.name) {
+            targets.push(quote_ident(&c.name));
+            values.push(quote_ident(&c.name));
+        }
+    }
+    for (column, value) in set {
+        targets.push(quote_ident(column));
+        values.push(value.clone());
+    }
+    let carry = format!(
+        "INSERT INTO {} ({}) SELECT {} FROM {}",
+        quote_ident(table),
+        targets.join(", "),
+        values.join(", "),
+        quote_ident(&staging)
+    );
+    Ok(Ok(Some(Plan { into, orders, required: Vec::new(), staged: Some((staging, carry)) })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn statements_are_read() {
+        assert!(parse("SELECT 1").is_none());
+        assert!(parse("EXPORT something").is_none());
+        assert_eq!(
+            parse("export crdb from Events into p drain meta '00ff' file id '00112233-4455-6677-8899-aabbccddeeff';").unwrap().unwrap(),
+            Statement::Export {
+                table: "events".into(),
+                pieces: "p".into(),
+                drain: true,
+                meta: vec![0, 255],
+                file_id: Some([0, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
+            }
+        );
+        assert_eq!(
+            parse("IMPORT CRDB INTO public.\"Ev\" FROM p ONCE SET (tenant_id = 7, site = 'a,b)', at = now(), n = -1.5::numeric, u = NULL) PUBLISH TO imports")
+                .unwrap()
+                .unwrap(),
+            Statement::Import {
+                table: "Ev".into(),
+                pieces: "p".into(),
+                publish: Some("imports".into()),
+                once: true,
+                set: vec![
+                    ("tenant_id".into(), "7".into()),
+                    ("site".into(), "'a,b)'".into()),
+                    ("at".into(), "now()".into()),
+                    ("n".into(), "-1.5::numeric".into()),
+                    ("u".into(), "NULL".into()),
+                ],
+            }
+        );
+        for bad in [
+            "EXPORT CRDB events INTO p",
+            "EXPORT CRDB FROM events INTO events",
+            "EXPORT CRDB FROM events INTO p META 'xyz'",
+            "EXPORT CRDB FROM events INTO p FILE ID '00'",
+            "EXPORT CRDB FROM events INTO p ONCE",
+            "IMPORT CRDB INTO events FROM p DRAIN",
+            "IMPORT CRDB INTO events FROM p SET (a = (SELECT 1))",
+            "IMPORT CRDB INTO events FROM p SET (a = b)",
+            "IMPORT CRDB INTO events FROM p SET (a = 1, a = 2)",
+            "IMPORT CRDB INTO events FROM p SET (a = 1",
+        ] {
+            assert!(parse(bad).unwrap().is_err(), "{bad}");
+        }
+    }
+}

@@ -24,6 +24,34 @@ use crate::core::framed_log::{self, Format};
 
 /// Rows per row group: 60 vectors of 2,048.
 pub const GROUP_ROWS: usize = 122_880;
+
+/// The fewest rows `analytics.row_group_rows` may ask a group to end at.
+pub const GROUP_ROWS_LEAST: usize = 1024;
+
+/// 0: not read yet.
+static ROWS_MOST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The rows a new row group ends at: [`GROUP_ROWS`], or fewer where memory
+/// is short (`analytics.row_group_rows`, `RDB_COLUMNAR_GROUP_ROWS` at
+/// start): a group is built whole in memory before it is written. Groups
+/// already written are read whatever they hold.
+pub fn rows_most() -> usize {
+    use std::sync::atomic::Ordering::Relaxed;
+    match ROWS_MOST.load(Relaxed) {
+        0 => {
+            let n = std::env::var("RDB_COLUMNAR_GROUP_ROWS").ok().and_then(|v| v.trim().parse::<usize>().ok()).unwrap_or(GROUP_ROWS);
+            set_rows_most(n)
+        }
+        n => n,
+    }
+}
+
+/// Sets [`rows_most`], kept within what a group may hold; what it is now.
+pub fn set_rows_most(rows: usize) -> usize {
+    let n = rows.clamp(GROUP_ROWS_LEAST, GROUP_ROWS);
+    ROWS_MOST.store(n, std::sync::atomic::Ordering::Relaxed);
+    n
+}
 /// A group is cut early past this many encoded bytes, so wide text does not
 /// make huge groups (plan §6 idea 11).
 pub const GROUP_BYTES: usize = 64 << 20;

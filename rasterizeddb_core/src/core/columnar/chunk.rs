@@ -368,9 +368,31 @@ fn dictionary<K: std::hash::Hash + Eq + Clone>(keys: impl Iterator<Item = K>) ->
     Some((order, codes))
 }
 
+/// The bytes of a chunk's validity bitmap: none when no row is NULL, and
+/// none when every row is ([`ALL_NULL`]).
+fn bitmap_len(chunk: &[u8], rows: usize) -> usize {
+    if chunk[6] == 1 { rows.div_ceil(64) * 8 } else { 0 }
+}
+
+/// A chunk's validity, from its bitmap or from its "every row is NULL" mark.
+fn validity_in(chunk: &[u8], body: &[u8], rows: usize) -> Result<Option<Validity>, String> {
+    match chunk[6] {
+        1 => Ok(Some(Validity::from_bytes(&body[..rows.div_ceil(64) * 8], rows)?)),
+        ALL_NULL => Ok(Some(Validity { words: vec![0; rows.div_ceil(64)], rows })),
+        _ => Ok(None),
+    }
+}
+
+/// The header's NULL byte for a chunk whose every row is NULL: it stores no
+/// bitmap, so a column nobody fills costs its header and a constant.
+const ALL_NULL: u8 = 2;
+
 fn finish_chunk(class: Class, column: &Column, encoding: Encoding, payload: Vec<u8>) -> Vec<u8> {
     let mut body = Vec::with_capacity(payload.len() + 64);
-    if let Some(v) = &column.validity {
+    let all_null = column.rows > 0 && column.null_count() == column.rows;
+    if let Some(v) = &column.validity
+        && !all_null
+    {
         v.to_bytes(&mut body);
     }
     body.extend_from_slice(&payload);
@@ -379,7 +401,7 @@ fn finish_chunk(class: Class, column: &Column, encoding: Encoding, payload: Vec<
     out.push(VERSION);
     out.push(encoding as u8);
     out.extend_from_slice(&class.tag());
-    out.push(column.validity.is_some() as u8);
+    out.push(if all_null { ALL_NULL } else { column.validity.is_some() as u8 });
     out.push(0);
     put_u32(&mut out, column.rows as u32);
     put_u32(&mut out, column.null_count() as u32);
@@ -398,6 +420,17 @@ pub fn encode(class: Class, column: &Column) -> Result<Encoded, String> {
     let valid_rows = || (0..rows).filter(|&i| column.is_valid(i));
     let mut stats = Stats { nulls: column.null_count() as u32, ..Default::default() };
     let mut candidates: Vec<(Encoding, Vec<u8>)> = Vec::new();
+    if rows > 0 && stats.nulls as usize == rows {
+        // Nothing to keep but the count: one constant of the class.
+        let mut p = Vec::new();
+        match class {
+            Class::Int { .. } => put_i128(&mut p, 0),
+            Class::Fixed(w) => p.resize(w as usize, 0),
+            Class::Var => put_u32(&mut p, 0),
+        }
+        stats.distinct = Some(0);
+        return Ok(Encoded { bytes: finish_chunk(class, column, Encoding::Const, p), encoding: Encoding::Const, stats });
+    }
     match (&column.data, class) {
         (Data::Int(vals), Class::Int { width, .. }) => {
             if vals.len() != rows {
@@ -723,12 +756,12 @@ impl<'a> FloatReader<'a> {
         let Class::Fixed(width @ (4 | 8)) = h.class else { return Ok(None) };
         let w = width as usize;
         let rows = h.rows;
-        let vlen = if chunk[6] == 1 { rows.div_ceil(64) * 8 } else { 0 };
+        let vlen = bitmap_len(chunk, rows);
         let body = &chunk[HEADER_LEN..];
         if body.len() != vlen + u32::from_le_bytes(chunk[16..20].try_into().unwrap()) as usize {
             return Err(format!("column chunk is {} bytes, not what its header says", body.len()));
         }
-        let validity = if vlen > 0 { Some(Validity::from_bytes(&body[..vlen], rows)?) } else { None };
+        let validity = validity_in(chunk, body, rows)?;
         let mut r = Reader { buf: &body[vlen..], at: 0 };
         let kind = match h.encoding {
             Encoding::Plain => FloatKind::Plain(r.take(rows * w)?),
@@ -908,15 +941,14 @@ pub fn decode(chunk: &[u8]) -> Result<Column, String> {
 /// still checked.
 pub fn decode_checked(chunk: &[u8]) -> Result<Column, String> {
     let h = header(chunk)?;
-    let has_nulls = chunk[6] == 1;
-    let payload_len = u32::from_le_bytes(chunk[16..20].try_into().unwrap()) as usize;
+        let payload_len = u32::from_le_bytes(chunk[16..20].try_into().unwrap()) as usize;
     let body = &chunk[HEADER_LEN..];
     let rows = h.rows;
-    let vlen = if has_nulls { rows.div_ceil(64) * 8 } else { 0 };
+    let vlen = bitmap_len(chunk, rows);
     if body.len() != vlen + payload_len {
         return Err(format!("column chunk is {} bytes, header says {}", body.len(), vlen + payload_len));
     }
-    let validity = if has_nulls { Some(Validity::from_bytes(&body[..vlen], rows)?) } else { None };
+    let validity = validity_in(chunk, body, rows)?;
     if let Some(v) = &validity
         && v.null_count() != h.nulls
     {
@@ -1123,6 +1155,33 @@ mod tests {
     }
 
     #[test]
+    fn a_column_of_nulls_is_its_header_and_a_constant() {
+        let rows = 122_880;
+        for (class, most) in [
+            (Class::Int { width: 8, signed: true, big_endian: false }, 16),
+            (Class::Fixed(8), 8),
+            (Class::Fixed(16), 16),
+            (Class::Var, 4),
+        ] {
+            let cells: Vec<Option<Vec<u8>>> = vec![None; rows];
+            assert_eq!(round_trip(class, &cells), Encoding::Const);
+            let mut b = ColumnBuilder::new(class, rows);
+            for _ in 0..rows {
+                b.push(None).unwrap();
+            }
+            let enc = encode(class, &b.finish()).unwrap();
+            assert_eq!(enc.bytes.len(), HEADER_LEN + most, "{class:?}");
+            assert_eq!(enc.stats.nulls as usize, rows);
+            assert_eq!(header(&enc.bytes).unwrap().nulls, rows);
+        }
+        // One value among the NULLs keeps its bitmap.
+        let c = Class::Var;
+        let mut cells: Vec<Option<Vec<u8>>> = vec![None; 1000];
+        cells[777] = Some(b"here".to_vec());
+        round_trip(c, &cells);
+    }
+
+    #[test]
     fn int_encodings_round_trip() {
         let c = Class::Int { width: 8, signed: true, big_endian: false };
         let cell = |v: i64| Some(v.to_le_bytes().to_vec());
@@ -1218,15 +1277,14 @@ mod tests {
 pub fn decode_ints(chunk: &[u8]) -> Result<Option<(Vec<i64>, Option<Validity>)>, String> {
     let h = header(chunk)?;
     let Class::Int { width, signed, .. } = h.class else { return Ok(None) };
-    let has_nulls = chunk[6] == 1;
-    let payload_len = u32::from_le_bytes(chunk[16..20].try_into().unwrap()) as usize;
+        let payload_len = u32::from_le_bytes(chunk[16..20].try_into().unwrap()) as usize;
     let body = &chunk[HEADER_LEN..];
     let rows = h.rows;
-    let vlen = if has_nulls { rows.div_ceil(64) * 8 } else { 0 };
+    let vlen = bitmap_len(chunk, rows);
     if body.len() != vlen + payload_len {
         return Err(format!("column chunk is {} bytes, header says {}", body.len(), vlen + payload_len));
     }
-    let validity = if has_nulls { Some(Validity::from_bytes(&body[..vlen], rows)?) } else { None };
+    let validity = validity_in(chunk, body, rows)?;
     let mut r = Reader { buf: &body[vlen..], at: 0 };
     let fits = |v: i128| i64::try_from(v).ok();
     // Base plus packed offsets, when every value fits.
@@ -1340,12 +1398,12 @@ pub fn text_layout(chunk: &[u8]) -> Result<Option<(Vec<u32>, std::ops::Range<usi
         return Ok(None);
     }
     let payload_len = u32::from_le_bytes(chunk[16..20].try_into().unwrap()) as usize;
-    let vlen = if chunk[6] == 1 { h.rows.div_ceil(64) * 8 } else { 0 };
+    let vlen = bitmap_len(chunk, h.rows);
     let body = &chunk[HEADER_LEN..];
     if body.len() != vlen + payload_len {
         return Err(format!("column chunk is {} bytes, header says {}", body.len(), vlen + payload_len));
     }
-    let validity = if chunk[6] == 1 { Some(Validity::from_bytes(&body[..vlen], h.rows)?) } else { None };
+    let validity = validity_in(chunk, body, h.rows)?;
     let (offsets, at) = Reader { buf: &body[vlen..], at: 0 }.var_layout(h.rows)?;
     let first = HEADER_LEN + vlen;
     Ok(Some((offsets, first + at.start..first + at.end, validity)))
@@ -1372,15 +1430,14 @@ impl<'a> DictReader<'a> {
         if !matches!(h.encoding, Encoding::Dict | Encoding::Const) || matches!(h.class, Class::Int { .. }) {
             return Ok(None);
         }
-        let has_nulls = chunk[6] == 1;
-        let payload_len = u32::from_le_bytes(chunk[16..20].try_into().unwrap()) as usize;
+                let payload_len = u32::from_le_bytes(chunk[16..20].try_into().unwrap()) as usize;
         let body = &chunk[HEADER_LEN..];
         let rows = h.rows;
-        let vlen = if has_nulls { rows.div_ceil(64) * 8 } else { 0 };
+        let vlen = bitmap_len(chunk, rows);
         if body.len() != vlen + payload_len {
             return Err(format!("column chunk is {} bytes, header says {}", body.len(), vlen + payload_len));
         }
-        let validity = if has_nulls { Some(Validity::from_bytes(&body[..vlen], rows)?) } else { None };
+        let validity = validity_in(chunk, body, rows)?;
         let mut r = Reader { buf: &body[vlen..], at: 0 };
         let (data, size) = match (h.class, h.encoding) {
             (Class::Fixed(width), Encoding::Const) => (Data::Fixed { width, bytes: r.take(width as usize)?.to_vec() }, 1),
@@ -1558,15 +1615,14 @@ impl<'a> IntReader<'a> {
     pub fn open(chunk: &'a [u8]) -> Result<Option<IntReader<'a>>, String> {
         let h = header(chunk)?;
         let Class::Int { width, signed, .. } = h.class else { return Ok(None) };
-        let has_nulls = chunk[6] == 1;
-        let payload_len = u32::from_le_bytes(chunk[16..20].try_into().unwrap()) as usize;
+                let payload_len = u32::from_le_bytes(chunk[16..20].try_into().unwrap()) as usize;
         let body = &chunk[HEADER_LEN..];
         let rows = h.rows;
-        let vlen = if has_nulls { rows.div_ceil(64) * 8 } else { 0 };
+        let vlen = bitmap_len(chunk, rows);
         if body.len() != vlen + payload_len {
             return Err(format!("column chunk is {} bytes, header says {}", body.len(), vlen + payload_len));
         }
-        let validity = if has_nulls { Some(Validity::from_bytes(&body[..vlen], rows)?) } else { None };
+        let validity = validity_in(chunk, body, rows)?;
         let mut r = Reader { buf: &body[vlen..], at: 0 };
         let fits = |v: i128| i64::try_from(v).ok();
         let kind = match h.encoding {

@@ -55,6 +55,39 @@ pub struct Options {
     /// How old a partition is when it becomes a column-only table, which
     /// keeps no row copy and takes no UPDATE; never while `None`.
     pub column_only_after: Option<String>,
+    /// How many buckets the values of the `partition_by` column are spread
+    /// over, each with its own partition of every stretch of time; `None`
+    /// for a table partitioned by time alone. Chosen when the table is made.
+    pub partitions: Option<u32>,
+    /// The key/value store (`STORAGE ADD STORE`) a partition is moved onto
+    /// when it is `store_after` old, and that age: nothing moves while
+    /// either is `None`.
+    pub store: Option<String>,
+    pub store_after: Option<String>,
+    /// The rows a new row group of the table's partitions ends at; the
+    /// engine's (`analytics.row_group_rows`) while `None`.
+    pub row_group_size: Option<u32>,
+}
+
+/// What `row_group_size` may be.
+pub const ROW_GROUP_SIZES: std::ops::RangeInclusive<u32> = 1024..=122_880;
+
+/// `__rdb_bucket(value, buckets)`: the bucket a `partition_by` value falls
+/// in ([`crate::core::rql::declared_partitions::bucket_of`]), as SQL.
+pub const BUCKET_FUNCTION: &str = "__rdb_bucket";
+
+/// The buckets of a `partition_by` column when `partitions` does not say.
+pub const PARTITIONS: u32 = 8;
+/// The most `partitions` may ask for: each stretch of time has that many
+/// tables.
+pub const MOST_PARTITIONS: u32 = 256;
+
+/// `partitions`' value, read.
+pub fn partitions_of(text: &str) -> Result<u32, Refusal> {
+    match text.trim().parse::<u32>() {
+        Ok(n) if (2..=MOST_PARTITIONS).contains(&n) => Ok(n),
+        _ => Err(refusal("22023", format!("invalid value for \"partitions\": \"{text}\" is not a number from 2 to {MOST_PARTITIONS}"))),
+    }
 }
 
 /// How old a partition is when the last of its rows are written into row
@@ -63,7 +96,7 @@ pub const COLUMNAR_AFTER: &str = "7 days";
 
 /// The parameters a later version is meant to take. Refused by name, so that
 /// nobody believes one is in effect.
-const PLANNED: &[&str] = &["group_by_column", "order_by", "row_group_size", "compression"];
+const PLANNED: &[&str] = &["group_by_column", "order_by", "compression"];
 
 pub(crate) fn age(name: &str, text: &str) -> Result<Interval, Refusal> {
     let found = parse_interval(text).ok_or_else(|| refusal("22007", format!("invalid value for \"{name}\": \"{text}\" is not an interval")))?;
@@ -81,8 +114,45 @@ impl Options {
             "retention" => &mut self.retention,
             "columnar_after" => &mut self.columnar_after,
             "column_only_after" => &mut self.column_only_after,
+            "store_after" => &mut self.store_after,
+            "row_group_size" => {
+                self.row_group_size = match value {
+                    None => None,
+                    Some(text) => match text.trim().parse::<u32>() {
+                        Ok(n) if ROW_GROUP_SIZES.contains(&n) => Some(n),
+                        _ => {
+                            return Err(refusal(
+                                "22023",
+                                format!(
+                                    "invalid value for \"row_group_size\": \"{text}\" is not a number of rows from {} to {}",
+                                    ROW_GROUP_SIZES.start(),
+                                    ROW_GROUP_SIZES.end()
+                                ),
+                            ));
+                        }
+                    },
+                };
+                return Ok(());
+            }
+            "store" => {
+                if let Some(name) = value {
+                    let name = name.trim();
+                    let plain = !name.is_empty() && name.bytes().all(|b| b == b'_' || b == b'-' || b.is_ascii_alphanumeric());
+                    if !plain {
+                        return Err(refusal("22023", format!("invalid value for \"store\": \"{name}\" is not a key/value store's name")));
+                    }
+                }
+                self.store = value.map(|v| v.trim().to_string());
+                return Ok(());
+            }
             "time_column" => {
                 return Err(refusal("0A000", "\"time_column\" is what the table is partitioned by: it is chosen when the table is made"));
+            }
+            "partition_by" | "partitions" => {
+                return Err(refusal(
+                    "0A000",
+                    format!("\"{name}\" places every row the table holds: it is chosen when the table is made"),
+                ));
             }
             planned if PLANNED.contains(&planned) => {
                 return Err(refusal("0A000", format!("parameter \"{planned}\" is not supported yet: the engine chooses it")));
@@ -107,10 +177,18 @@ impl Options {
             ("retention", &self.retention),
             ("columnar_after", &self.columnar_after),
             ("column_only_after", &self.column_only_after),
+            ("store", &self.store),
+            ("store_after", &self.store_after),
         ] {
             if let Some(v) = value {
                 out.push(format!("{name}={v}"));
             }
+        }
+        if let Some(n) = self.partitions {
+            out.push(format!("partitions={n}"));
+        }
+        if let Some(n) = self.row_group_size {
+            out.push(format!("row_group_size={n}"));
         }
         out
     }
@@ -129,11 +207,21 @@ impl Options {
         let mut out = Options::default();
         for line in lines {
             let Some((name, value)) = line.split_once('=') else { continue };
+            if name == "partitions" {
+                out.partitions = value.parse().ok();
+                continue;
+            }
+            if name == "row_group_size" {
+                out.row_group_size = value.parse().ok();
+                continue;
+            }
             let slot = match name {
                 "partition_interval" => &mut out.partition_interval,
                 "retention" => &mut out.retention,
                 "columnar_after" => &mut out.columnar_after,
                 "column_only_after" => &mut out.column_only_after,
+                "store" => &mut out.store,
+                "store_after" => &mut out.store_after,
                 // A newer version's.
                 _ => continue,
             };
@@ -152,6 +240,12 @@ impl Options {
     /// `None` while none does.
     pub fn column_only_before(&self, now: i64) -> Option<i64> {
         Some(before(now, parse_interval(self.column_only_after.as_deref()?)?))
+    }
+
+    /// The store a partition is moved onto, and the instant before which
+    /// one is; `None` while none is.
+    pub fn stored_before(&self, now: i64) -> Option<(&str, i64)> {
+        Some((self.store.as_deref()?, before(now, parse_interval(self.store_after.as_deref()?)?)))
     }
 
     /// The instant before which a partition is written whole into row groups.
@@ -217,6 +311,10 @@ pub fn options_of(group: &str) -> Result<Option<Options>, Refusal> {
     let mut out = Options::default();
     for (name, value) in pairs.iter().filter(|(n, _)| n != "analytics") {
         let value = value.as_deref().ok_or_else(|| refusal("22023", format!("parameter \"{name}\" needs a value")))?;
+        if name == "partitions" {
+            out.partitions = Some(partitions_of(value)?);
+            continue;
+        }
         out.set(name, Some(value))?;
     }
     Ok(Some(out))
@@ -296,12 +394,26 @@ fn expand_tokens(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>]) 
         return Err(bad_end());
     }
     let mut column = None;
+    let mut by = None;
+    let mut buckets = None;
     settings.retain(|(name, value)| {
-        if name == "time_column" {
-            column = Some(value.clone().unwrap_or_default());
+        match name.as_str() {
+            "time_column" => column = Some(value.clone().unwrap_or_default()),
+            "partition_by" => by = Some(value.clone().unwrap_or_default()),
+            "partitions" => buckets = Some(value.clone().unwrap_or_default()),
+            _ => {}
         }
-        name != "time_column" && name != "analytics"
+        !matches!(name.as_str(), "time_column" | "analytics" | "partition_by" | "partitions")
     });
+    let buckets = buckets.as_deref().map(partitions_of).transpose()?;
+    let by = match (by, buckets) {
+        (Some(named), _) if named.trim().is_empty() => return Err(refusal("22023", "parameter \"partition_by\" needs a column's name")),
+        (Some(named), _) => Some(named),
+        (None, Some(_)) => {
+            return Err(refusal("22023", "parameter \"partitions\" needs \"partition_by\": the column whose values are spread over them"));
+        }
+        (None, None) => None,
+    };
     // Checked now, while the words are the statement's own.
     let mut options = Options::default();
     for (name, value) in &settings {
@@ -329,12 +441,21 @@ fn expand_tokens(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>]) 
             }
         },
     };
+    if by.as_deref().is_some_and(|b| b.eq_ignore_ascii_case(&column)) {
+        return Err(refusal("22023", "\"partition_by\" names the time column: the table is partitioned by it already"));
+    }
+    options.partitions = by.as_ref().map(|_| buckets.unwrap_or(PARTITIONS));
     let mut with = String::from("analytics = true");
     for entry in options.listed().iter().skip(1) {
         let (name, value) = entry.split_once('=').unwrap_or((entry, ""));
         with.push_str(&format!(", {name} = {}", crate::auth::quote(value)));
     }
-    Ok(format!("{head} PARTITION BY RANGE ({}) USING columnar WITH ({with})", crate::core::rql::views::quote_ident(&column)))
+    let quote = crate::core::rql::views::quote_ident;
+    let key = match &by {
+        Some(by) => format!("{}, {}", quote(by), quote(&column)),
+        None => quote(&column),
+    };
+    Ok(format!("{head} PARTITION BY RANGE ({key}) USING columnar WITH ({with})"))
 }
 
 /// A statement that manages an analytics table.
@@ -532,6 +653,7 @@ pub fn older_than(now: i64, age: &str) -> Option<i64> {
 
 /// The stretch of time of one partition; an open end is the end of time.
 pub fn stretch(bound: &Bound) -> Option<(i64, i64)> {
+    // The time column is the key's last: alone, or after a bucket's number.
     let Bound::Range { from, to } = bound else { return None };
     let at = |edge: Option<&Edge>| match edge? {
         Edge::Min => Some(i64::MIN),
@@ -539,7 +661,7 @@ pub fn stretch(bound: &Bound) -> Option<(i64, i64)> {
         Edge::Value(Scalar::Instant(v)) => Some(*v),
         Edge::Value(_) => None,
     };
-    Some((at(from.first())?, at(to.first())?))
+    Some((at(from.last())?, at(to.last())?))
 }
 
 pub fn now() -> i64 {

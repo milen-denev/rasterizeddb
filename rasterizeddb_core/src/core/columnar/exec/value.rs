@@ -52,6 +52,41 @@ pub enum Ty {
     Date,
     Ts,
     Str,
+    /// A value the engine carries as its stored bytes and never looks
+    /// inside ([`Raw`]): read, compared, grouped, joined and sorted by them,
+    /// which order as the values do (`value_codec`).
+    Raw(Raw),
+}
+
+/// The types of [`Ty::Raw`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Raw {
+    Uuid,
+    Inet,
+    Cidr,
+    Mac,
+}
+
+impl Raw {
+    pub fn db(self) -> DbType {
+        match self {
+            Raw::Uuid => DbType::UUID,
+            Raw::Inet => DbType::INET,
+            Raw::Cidr => DbType::CIDR,
+            Raw::Mac => DbType::MACADDR,
+        }
+    }
+
+    /// The stored bytes of a literal's text; `None` for text that is no
+    /// value of the type.
+    pub fn parse(self, text: &str) -> Option<Vec<u8>> {
+        let text = text.trim();
+        match self {
+            Raw::Uuid => crate::core::value_codec::parse_uuid(text).map(|b| b.to_vec()),
+            Raw::Inet | Raw::Cidr => crate::core::value_codec::parse_inet(text).map(|b| b.to_vec()),
+            Raw::Mac => crate::core::pg_types::parse_macaddr::<6>(text).map(|b| b.to_vec()),
+        }
+    }
 }
 
 impl Ty {
@@ -69,6 +104,7 @@ impl Ty {
             Ty::Date => DbType::DATE,
             Ty::Ts => DbType::TIMESTAMP,
             Ty::Str => DbType::STRING,
+            Ty::Raw(raw) => raw.db(),
         }
     }
 }
@@ -84,6 +120,10 @@ pub fn ty_of(db: &DbType) -> Option<Ty> {
         DbType::DATE => Ty::Date,
         DbType::TIMESTAMP | DbType::DATETIME => Ty::Ts,
         DbType::STRING | DbType::CHAR | DbType::BPCHAR(_) => Ty::Str,
+        DbType::UUID => Ty::Raw(Raw::Uuid),
+        DbType::INET => Ty::Raw(Raw::Inet),
+        DbType::CIDR => Ty::Raw(Raw::Cidr),
+        DbType::MACADDR => Ty::Raw(Raw::Mac),
         _ => return None,
     })
 }
@@ -535,7 +575,7 @@ impl Data {
             Ty::Dec(_) => Data::I128(Vec::with_capacity(cap)),
             Ty::Num => Data::Num(Vec::with_capacity(cap)),
             Ty::F64 => Data::F64(Vec::with_capacity(cap)),
-            Ty::Str => Data::Str(StrVec::with_capacity(cap)),
+            Ty::Str | Ty::Raw(_) => Data::Str(StrVec::with_capacity(cap)),
         }
     }
 
@@ -988,6 +1028,10 @@ pub fn from_chunk(col: &crate::core::columnar::chunk::Column, class: Class, ty: 
             )
         }
         (CData::Var { offsets, bytes }, Ty::Str) => Data::Str(StrVec::plain(offsets.clone(), bytes.clone())),
+        // Each cell as its stored bytes.
+        (CData::Fixed { width, bytes }, Ty::Raw(_)) => {
+            Data::Str(StrVec::plain((0..=n as u32).map(|i| i * *width as u32).collect(), bytes.clone()))
+        }
         (_, ty) => return Err(format!("a {class:?} chunk read as {ty:?}")),
     };
     Ok(Col { ty, db: db.clone(), data, nulls: nulls.filter(|n| n.iter().any(|x| *x)) })
@@ -1048,7 +1092,14 @@ pub fn put_cell(out: &mut Vec<u8>, id: u64, col: &Col, i: usize) {
                     (&tmp[..8], DbType::F64)
                 }
             }
-            Data::Str(v) => (v.get(i), if col.db == DbType::CHAR { DbType::CHAR } else { DbType::STRING }),
+            Data::Str(v) => (
+                v.get(i),
+                match col.ty {
+                    Ty::Raw(raw) => raw.db(),
+                    _ if col.db == DbType::CHAR => DbType::CHAR,
+                    _ => DbType::STRING,
+                },
+            ),
         }
     };
     out.extend_from_slice(&(bytes.len() as u64).to_le_bytes());

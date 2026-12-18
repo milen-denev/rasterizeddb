@@ -481,6 +481,10 @@ pub enum TextFunc {
     OctetLength,
     /// `abs(x)` — the magnitude, in `x`'s own type.
     Abs,
+    /// `__rdb_bucket(value, buckets)`: the bucket of an analytics table's
+    /// `partition_by` value (`declared_partitions::bucket_of`); a NULL's is
+    /// the first.
+    Bucket,
     /// `round(x)` and `round(x, places)`, as PostgreSQL's overloads: a
     /// NUMERIC rounds half away from zero and keeps NUMERIC; an integer or a
     /// float alone becomes `double precision` rounded half to even (`rint`).
@@ -2503,6 +2507,12 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                     }
                     Ok(Expr::Call(TextFunc::Abs, args))
                 }
+                "__RDB_BUCKET" => {
+                    if args.len() != 2 {
+                        return Err("__rdb_bucket takes a value and the number of buckets".to_string());
+                    }
+                    Ok(Expr::Call(TextFunc::Bucket, args))
+                }
                 "__RDB_ROUND_KEPT" | "__RDB_TRUNC_KEPT" => {
                     let mut args = args;
                     let func = if upper_name == "__RDB_TRUNC_KEPT" { TextFunc::TruncKept } else { TextFunc::RoundKept };
@@ -4245,6 +4255,7 @@ pub fn static_type(expr: &Expr) -> DbType {
         Expr::Call(TextFunc::ToTsVector, _) => DbType::TSVECTOR,
         // The argument's own type, as PostgreSQL's `abs` family returns.
         Expr::Call(TextFunc::Abs, args) => args.first().map(static_type).unwrap_or(DbType::I32),
+        Expr::Call(TextFunc::Bucket, _) => DbType::I64,
         // The argument's own type: what SQL Server's `ROUND` returns.
         Expr::Call(TextFunc::RoundKept | TextFunc::TruncKept, args) => args.first().map(static_type).unwrap_or(DbType::DECIMAL),
         // `round(numeric)` and `round(…, places)` are NUMERIC; `round` of an
@@ -5484,6 +5495,19 @@ fn call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, String> {
                 bytes: (n as i32).to_le_bytes().to_vec(),
                 db_type: DbType::I32,
             }
+        }
+        TextFunc::Bucket => {
+            use crate::core::rql::declared_partitions::{Scalar, bucket_of};
+            let buckets = args.get(1).and_then(as_i64).filter(|n| (1..=u32::MAX as i64).contains(n)).ok_or("the number of buckets must be a positive integer")?;
+            let key = match &args[0] {
+                Value::Null => None,
+                Value::Data { db_type: DbType::UUID, .. } => Some(Scalar::Text(as_text(&args[0]).to_ascii_lowercase())),
+                value => Some(match as_i64(value) {
+                    Some(v) => Scalar::Int(v as i128),
+                    None => Scalar::Text(as_text(value)),
+                }),
+            };
+            Value::Data { bytes: (bucket_of(key.as_ref(), buckets as u32) as i64).to_le_bytes().to_vec(), db_type: DbType::I64 }
         }
         // Checked like every other integer result: the magnitude of the
         // smallest value of a type is one past its largest.

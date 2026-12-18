@@ -3825,6 +3825,11 @@ struct SessionTransaction {
     /// `NOTIFY`s raised in the block, sent when it commits (`notify`) and
     /// dropped with it when it does not.
     notifies: Vec<(String, String)>,
+    /// `BROKER` statements run once the block has committed, as the
+    /// session's own (an import's message, `declared_partition_statements::crdb`),
+    /// and dropped with it when it does not.
+    #[cfg(feature = "broker")]
+    after_commit: Vec<String>,
     /// What to put `SessionState::synchronous_commit` back to when this block
     /// ends, if a `SET LOCAL` inside it changed the value.
     ///
@@ -11906,6 +11911,13 @@ where
     if let Some(parsed) = crate::core::rql::publications::parse(stmt) {
         return Box::pin(logical_replication::handle_publication(database, state, stream, parsed)).await;
     }
+    // A `.crdb` file written from a table or taken into one.
+    #[cfg(feature = "columnar")]
+    if !state.partition_internal
+        && let Some(done) = Box::pin(declared_partition_statements::crdb::statement(database, state, stream, stmt)).await?
+    {
+        return Ok(done);
+    }
     if let Some(parsed) = crate::core::rql::declared_partitions::parse_statement(stmt) {
         let parsed = match parsed {
             Ok(statement) if !state.view_internal => match privilege_statements::check(database, state, stmt).await {
@@ -15565,6 +15577,8 @@ fn open_block(
     state.transaction = Some(SessionTransaction {
         id,
         notifies: Vec::new(),
+        #[cfg(feature = "broker")]
+        after_commit: Vec::new(),
         // A chained block starts fresh: `SET LOCAL` belongs to the block that
         // ran it, and `COMMIT AND CHAIN` carries the characteristics over, not
         // the settings.
@@ -15666,12 +15680,23 @@ async fn commit_block(
 ) -> Result<(), (&'static str, String)> {
     // The block's notifications, sent once it has committed (`notify`).
     let notifies = std::mem::take(&mut t.notifies);
+    #[cfg(feature = "broker")]
+    let after_commit = std::mem::take(&mut t.after_commit);
     let committed = Box::pin(commit_block_inner(database, state, t)).await;
     // 08007 is a block that committed here and whose peers did not
     // acknowledge it in time: committed, so its notifications go.
     if committed.is_ok() || matches!(committed, Err(("08007", _))) {
         for (channel, payload) in &notifies {
             notify::publish(database.id, state.backend_pid, channel, payload);
+        }
+        // What the block is done for cannot be undone by a message that
+        // could not be sent: said in the log, and the commit stands.
+        #[cfg(feature = "broker")]
+        for sql in &after_commit {
+            let answer = privilege_statements::broker_statement(database, state, sql).await;
+            if answer.first() == Some(&3) {
+                log::warn!("a message of a committed block was not published: {}", String::from_utf8_lossy(&answer[1..]));
+            }
         }
     }
     committed

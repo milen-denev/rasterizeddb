@@ -234,7 +234,7 @@ js_functions = ["dep:rquickjs"]
 # immutable row groups. All encodings are our own code. In the default list
 # and dormant: nothing runs until a columnar table exists. A build without
 # the feature refuses to open one. No crate of its own.
-columnar = []
+columnar = ["dep:zstd"]
 
 # Vector search (src/core/vector.rs): pgvector's `vector` type, distance
 # operators and `USING hnsw` / `USING ivfflat` indexes, read by a rewrite of the

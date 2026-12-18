@@ -426,6 +426,19 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             if name == "TIME_BUCKET" {
                 return time_bucket(args, env);
             }
+            // The statement's clock: one value for every row, as the row
+            // executor gives.
+            if args.is_empty() {
+                use crate::core::statement_clock;
+                let us = match name.as_str() {
+                    "NOW" | "TRANSACTION_TIMESTAMP" | "CURRENT_TIMESTAMP" => Some(statement_clock::transaction_us()),
+                    "STATEMENT_TIMESTAMP" => Some(statement_clock::statement_us()),
+                    _ => None,
+                };
+                if let Some(us) = us {
+                    return Ok(BE { k: K::Lit(Scalar::Int(us)), ty: Ty::Ts, db: DbType::DATETIME });
+                }
+            }
             let f = match name.as_str() {
                 "LTRIM" => Func::Ltrim,
                 "RTRIM" => Func::Rtrim,
@@ -684,6 +697,10 @@ fn cast_named(b: BE, t: &TypeName) -> Result<BE, String> {
         }
         "TEXT" | "VARCHAR" | "CHARACTER VARYING" => (Ty::Str, DbType::STRING),
         "BOOLEAN" | "BOOL" => (Ty::Bool, DbType::BOOL),
+        "UUID" => (Ty::Raw(Raw::Uuid), DbType::UUID),
+        "INET" => (Ty::Raw(Raw::Inet), DbType::INET),
+        "CIDR" => (Ty::Raw(Raw::Cidr), DbType::CIDR),
+        "MACADDR" => (Ty::Raw(Raw::Mac), DbType::MACADDR),
         n => return Err(format!("cast to {n}")),
     };
     if !t.modifiers.is_empty() {
@@ -847,7 +864,7 @@ pub fn cast(b: BE, ty: Ty) -> Result<BE, String> {
             | (Ty::F64, Ty::Int | Ty::Num)
             | (Ty::Date, Ty::Ts)
             | (Ty::Ts, Ty::Date)
-            | (Ty::Int | Ty::Dec(_) | Ty::Num, Ty::Str)
+            | (Ty::Int | Ty::Dec(_) | Ty::Num | Ty::Raw(_), Ty::Str)
     );
     if !ok {
         return Err(format!("cast from {:?} to {ty:?}", b.ty));
@@ -888,6 +905,7 @@ pub fn coerce_scalar(s: &Scalar, from: Ty, to: Ty) -> Result<Scalar, String> {
                     _ => return Err("bad boolean".into()),
                 },
                 Ty::Str => s.clone(),
+                Ty::Raw(raw) => Scalar::Str(raw.parse(t).ok_or_else(|| format!("22P02: invalid input syntax for type {}: \"{t}\"", raw.db()))?),
             }
         }
         (Scalar::Int(v), Ty::Dec(_)) => Scalar::Dec(*v as i128 * DEC_ONE),
@@ -934,6 +952,12 @@ fn scalar_text(s: &Scalar, ty: Ty) -> String {
         (Scalar::Num(v), _) => v.to_text(),
         (Scalar::F64(v), _) => v.to_string(),
         (Scalar::Bool(b), _) => if *b { "true" } else { "false" }.into(),
+        (Scalar::Str(b), Ty::Raw(raw)) => match raw {
+            Raw::Uuid => crate::core::value_codec::format_uuid(b),
+            Raw::Inet => crate::core::value_codec::format_inet(b).unwrap_or_default(),
+            Raw::Cidr => crate::core::value_codec::format_cidr(b).unwrap_or_default(),
+            Raw::Mac => crate::core::pg_types::format_macaddr(b),
+        },
         (Scalar::Str(b), _) => String::from_utf8_lossy(b).into_owned(),
         (Scalar::Int(v), _) => v.to_string(),
         (Scalar::Null, _) => String::new(),

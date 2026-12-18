@@ -103,6 +103,10 @@ doc-scrape-examples = true
 required-features = ["derive"]
 
 [[example]]
+name = "crdb"
+doc-scrape-examples = true
+
+[[example]]
 name = "kv"
 doc-scrape-examples = true
 required-features = ["derive"]

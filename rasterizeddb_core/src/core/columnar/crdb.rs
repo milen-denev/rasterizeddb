@@ -1,0 +1,589 @@
+//! The `.crdb` file: row groups of a columnar table on their own, to carry
+//! rows from one database to another (`EXPORT CRDB`, `IMPORT CRDB`).
+//!
+//! A file holds the column chunks a table's row groups hold, as they are
+//! stored ([`super::chunk`]): nothing is decoded to write one, and a table
+//! of the same column types takes them as they are. Each group's chunks are
+//! compressed once more together (zstd), which is what makes a file smaller
+//! than the table it came from.
+//!
+//! ```text
+//! magic            8   "CRDB\x01\r\n\0"
+//! header length    4
+//! header           …   version, flags, file id, made at, rows, groups,
+//!                      the caller's block, table name, columns
+//! header crc32     4
+//! group            …   'G', rows, columns, stored length, length, body
+//!   body (zstd)        per column: its place in the header's list, its
+//!                      encoding and statistics, its chunk
+//! end              1   'E'
+//! sha-256         32   of every byte before it
+//! ```
+//!
+//! The caller's block is the caller's: kept byte for byte, never read here.
+//! The file id names the file to an import that is asked to take each file
+//! once. Every length is checked on reading, every chunk by its own
+//! checksum, and the whole by its hash, before a row of it is stored.
+
+use super::chunk::{self, Encoding, Stats};
+use super::group::ChunkMeta;
+use super::types::Class;
+
+pub const MAGIC: &[u8; 8] = b"CRDB\x01\r\n\0";
+const VERSION: u16 = 1;
+/// The groups' bodies are zstd frames.
+const FLAG_ZSTD: u16 = 1;
+/// The most a group's body may say it holds, and a header: a file that
+/// claims more is refused before anything is allocated for it.
+const BODY_MOST: usize = 1 << 30;
+const HEADER_MOST: usize = 16 << 20;
+/// The most bytes of the caller's block.
+pub const META_MOST: usize = 1 << 20;
+const LEVEL: i32 = 9;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileColumn {
+    pub name: String,
+    /// The column's type as SQL writes it (`numeric(15,2)`, `timestamptz`).
+    pub sql_type: String,
+    pub class: Class,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Header {
+    pub file_id: [u8; 16],
+    /// Microseconds since 1970-01-01 UTC.
+    pub made_at: i64,
+    pub rows: u64,
+    pub groups: u32,
+    /// The caller's block.
+    pub meta: Vec<u8>,
+    pub table: String,
+    pub columns: Vec<FileColumn>,
+}
+
+/// One column of a group: its place in [`Header::columns`] and its chunk.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileChunk {
+    pub column: u16,
+    pub encoding: Encoding,
+    pub stats: Stats,
+    pub bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct FileGroup {
+    pub rows: u32,
+    pub chunks: Vec<FileChunk>,
+}
+
+impl FileGroup {
+    /// The group as a table's segment holds it: the chunks one after the
+    /// other, and where each is.
+    pub fn stored(&self) -> (Vec<u8>, Vec<ChunkMeta>) {
+        let mut bytes = Vec::with_capacity(self.chunks.iter().map(|c| c.bytes.len()).sum());
+        let mut metas = Vec::with_capacity(self.chunks.len());
+        for c in &self.chunks {
+            metas.push(ChunkMeta { offset: bytes.len() as u32, len: c.bytes.len() as u32, encoding: c.encoding, stats: c.stats.clone() });
+            bytes.extend_from_slice(&c.bytes);
+        }
+        (bytes, metas)
+    }
+}
+
+fn put_str(b: &mut Vec<u8>, s: &str) -> Result<(), String> {
+    let len = u16::try_from(s.len()).map_err(|_| format!("a name of {} bytes", s.len()))?;
+    b.extend_from_slice(&len.to_le_bytes());
+    b.extend_from_slice(s.as_bytes());
+    Ok(())
+}
+
+fn put_stats(b: &mut Vec<u8>, stats: &Stats) {
+    b.extend_from_slice(&stats.nulls.to_le_bytes());
+    b.extend_from_slice(&stats.distinct.unwrap_or(u32::MAX).to_le_bytes());
+    match (&stats.int_range, &stats.byte_range) {
+        (Some((lo, hi)), _) => {
+            b.push(1);
+            b.extend_from_slice(&lo.to_le_bytes());
+            b.extend_from_slice(&hi.to_le_bytes());
+        }
+        (None, Some((lo, hi))) => {
+            b.push(2);
+            b.push(lo.len() as u8);
+            b.extend_from_slice(lo);
+            b.push(hi.len() as u8);
+            b.extend_from_slice(hi);
+        }
+        (None, None) => b.push(0),
+    }
+}
+
+/// Writes a file, group by group: what is written so far is handed over by
+/// [`Writer::take`], so a file larger than memory is never held whole.
+pub struct Writer {
+    out: Vec<u8>,
+    hash: crate::core::fips::Sha256,
+    rows: u64,
+    groups: u32,
+    /// What the header says the file holds.
+    said: (u64, u32),
+    columns: usize,
+}
+
+impl Writer {
+    /// `header.rows` and `header.groups` are what the file will hold:
+    /// [`Writer::finish`] refuses any other count.
+    pub fn new(header: &Header) -> Result<Writer, String> {
+        if header.meta.len() > META_MOST {
+            return Err(format!("the caller's block is {} bytes, more than the {META_MOST} a file takes", header.meta.len()));
+        }
+        let mut out = MAGIC.to_vec();
+        let mut h = Vec::new();
+        h.extend_from_slice(&VERSION.to_le_bytes());
+        h.extend_from_slice(&FLAG_ZSTD.to_le_bytes());
+        h.extend_from_slice(&header.file_id);
+        h.extend_from_slice(&header.made_at.to_le_bytes());
+        h.extend_from_slice(&header.rows.to_le_bytes());
+        h.extend_from_slice(&header.groups.to_le_bytes());
+        h.extend_from_slice(&(header.meta.len() as u32).to_le_bytes());
+        h.extend_from_slice(&header.meta);
+        put_str(&mut h, &header.table)?;
+        let n = u16::try_from(header.columns.len()).map_err(|_| "too many columns".to_string())?;
+        h.extend_from_slice(&n.to_le_bytes());
+        for c in &header.columns {
+            put_str(&mut h, &c.name)?;
+            put_str(&mut h, &c.sql_type)?;
+            h.extend_from_slice(&c.class.tag());
+        }
+        if h.len() > HEADER_MOST {
+            return Err(format!("a header of {} bytes", h.len()));
+        }
+        out.extend_from_slice(&(h.len() as u32).to_le_bytes());
+        out.extend_from_slice(&h);
+        out.extend_from_slice(&crc32fast::hash(&h).to_le_bytes());
+        Ok(Writer {
+            out,
+            hash: crate::core::fips::Sha256::new(),
+            rows: 0,
+            groups: 0,
+            said: (header.rows, header.groups),
+            columns: header.columns.len(),
+        })
+    }
+
+    pub fn group(&mut self, group: &FileGroup) -> Result<(), String> {
+        let mut body = Vec::with_capacity(group.chunks.iter().map(|c| c.bytes.len() + 64).sum());
+        for c in &group.chunks {
+            if c.column as usize >= self.columns {
+                return Err(format!("a chunk of column {} in a file of {}", c.column, self.columns));
+            }
+            body.extend_from_slice(&c.column.to_le_bytes());
+            body.push(c.encoding as u8);
+            put_stats(&mut body, &c.stats);
+            body.extend_from_slice(&(c.bytes.len() as u32).to_le_bytes());
+            body.extend_from_slice(&c.bytes);
+        }
+        if body.len() > BODY_MOST {
+            return Err(format!("a row group of {} bytes", body.len()));
+        }
+        let stored = zstd::bulk::compress(&body, LEVEL).map_err(|e| format!("a row group could not be compressed: {e}"))?;
+        self.out.push(b'G');
+        self.out.extend_from_slice(&group.rows.to_le_bytes());
+        self.out.extend_from_slice(&(group.chunks.len() as u16).to_le_bytes());
+        self.out.extend_from_slice(&(stored.len() as u32).to_le_bytes());
+        self.out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        self.out.extend_from_slice(&stored);
+        self.rows += group.rows as u64;
+        self.groups += 1;
+        Ok(())
+    }
+
+    /// The bytes written since the last call: the file's next ones.
+    pub fn take(&mut self) -> Vec<u8> {
+        self.hash.update(&self.out);
+        std::mem::take(&mut self.out)
+    }
+
+    /// The file's last bytes, after those [`Writer::take`] gave.
+    pub fn finish(mut self) -> Result<Vec<u8>, String> {
+        if (self.rows, self.groups) != self.said {
+            return Err(format!(
+                "{} rows in {} row groups were written to a file whose header counts {} in {}",
+                self.rows, self.groups, self.said.0, self.said.1
+            ));
+        }
+        self.out.push(b'E');
+        self.hash.update(&self.out);
+        let hash = self.hash.finalize();
+        self.out.extend_from_slice(&hash);
+        Ok(self.out)
+    }
+}
+
+struct Cursor<'a> {
+    buf: &'a [u8],
+    at: usize,
+}
+
+impl<'a> Cursor<'a> {
+    fn take(&mut self, n: usize) -> Result<&'a [u8], String> {
+        let end = self.at.checked_add(n).filter(|e| *e <= self.buf.len()).ok_or("the file ends early")?;
+        let out = &self.buf[self.at..end];
+        self.at = end;
+        Ok(out)
+    }
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.take(1)?[0])
+    }
+    fn u16(&mut self) -> Result<u16, String> {
+        Ok(u16::from_le_bytes(self.take(2)?.try_into().unwrap()))
+    }
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.take(4)?.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.take(8)?.try_into().unwrap()))
+    }
+    fn i128(&mut self) -> Result<i128, String> {
+        Ok(i128::from_le_bytes(self.take(16)?.try_into().unwrap()))
+    }
+    fn str(&mut self) -> Result<String, String> {
+        let n = self.u16()? as usize;
+        String::from_utf8(self.take(n)?.to_vec()).map_err(|_| "a name that is not UTF-8".to_string())
+    }
+    fn stats(&mut self) -> Result<Stats, String> {
+        let nulls = self.u32()?;
+        let distinct = Some(self.u32()?).filter(|d| *d != u32::MAX);
+        let mut stats = Stats { nulls, distinct, ..Default::default() };
+        match self.u8()? {
+            0 => {}
+            1 => stats.int_range = Some((self.i128()?, self.i128()?)),
+            2 => {
+                let n = self.u8()? as usize;
+                let lo = self.take(n)?.to_vec();
+                let n = self.u8()? as usize;
+                stats.byte_range = Some((lo, self.take(n)?.to_vec()));
+            }
+            k => return Err(format!("unknown statistics kind {k}")),
+        }
+        Ok(stats)
+    }
+}
+
+/// The file's SHA-256, as its last 32 bytes say it; `None` for bytes too
+/// few to be a file.
+pub fn content_hash(file: &[u8]) -> Option<[u8; 32]> {
+    file.len().checked_sub(32).map(|at| file[at..].try_into().unwrap())
+}
+
+/// The header alone, checked by its own checksum: what a file is, before
+/// the whole of it is read.
+pub fn read_header(file: &[u8]) -> Result<(Header, usize), String> {
+    let mut c = Cursor { buf: file, at: 0 };
+    if c.take(8).ok() != Some(MAGIC.as_slice()) {
+        return Err("not a .crdb file".into());
+    }
+    let len = c.u32()? as usize;
+    if len > HEADER_MOST {
+        return Err(format!("a header of {len} bytes"));
+    }
+    let h = c.take(len)?;
+    if crc32fast::hash(h) != c.u32()? {
+        return Err("the header's checksum does not match".into());
+    }
+    let past = c.at;
+    let mut c = Cursor { buf: h, at: 0 };
+    let version = c.u16()?;
+    if version != VERSION {
+        return Err(format!(".crdb version {version} (this build reads {VERSION})"));
+    }
+    let flags = c.u16()?;
+    if flags != FLAG_ZSTD {
+        return Err(format!("unknown .crdb flags {flags:#x}"));
+    }
+    let file_id: [u8; 16] = c.take(16)?.try_into().unwrap();
+    let made_at = c.u64()? as i64;
+    let rows = c.u64()?;
+    let groups = c.u32()?;
+    let n = c.u32()? as usize;
+    let meta = c.take(n)?.to_vec();
+    let table = c.str()?;
+    let n = c.u16()? as usize;
+    let mut columns = Vec::with_capacity(n);
+    for _ in 0..n {
+        let name = c.str()?;
+        let sql_type = c.str()?;
+        let class = Class::from_tag(c.take(3)?.try_into().unwrap())?;
+        columns.push(FileColumn { name, sql_type, class });
+    }
+    if c.at != h.len() {
+        return Err("the header holds more than it says".into());
+    }
+    Ok((Header { file_id, made_at, rows, groups, meta, table, columns }, past))
+}
+
+/// Reads a whole file: its hash, its header, and every group with every
+/// chunk checked (its checksum, its class, its rows).
+pub fn read(file: &[u8]) -> Result<(Header, Vec<FileGroup>), String> {
+    let mut reader = Reader::default();
+    let groups = reader.push(file)?;
+    Ok((reader.finish()?.0, groups))
+}
+
+/// Reads a file as its bytes come, group by group: a file larger than
+/// memory is never held whole. The groups [`Reader::push`] gives are checked
+/// each by its chunks' checksums; the file's hash is known only at
+/// [`Reader::finish`], so what is done with them must be undone when that
+/// refuses.
+#[derive(Default)]
+pub struct Reader {
+    buf: Vec<u8>,
+    hash: Option<crate::core::fips::Sha256>,
+    header: Option<Header>,
+    rows: u64,
+    groups: u32,
+    /// The end mark was read: what is left is the hash.
+    ended: bool,
+}
+
+/// A group's own header: its mark, rows, columns, stored length, length.
+const GROUP_HEAD: usize = 15;
+
+impl Reader {
+    /// The header, once enough of the file was pushed.
+    pub fn header(&self) -> Option<&Header> {
+        self.header.as_ref()
+    }
+
+    fn hashed(&mut self, n: usize) {
+        self.hash.get_or_insert_with(crate::core::fips::Sha256::new).update(&self.buf[..n]);
+        self.buf.drain(..n);
+    }
+
+    /// The file's next bytes; the groups they complete.
+    pub fn push(&mut self, bytes: &[u8]) -> Result<Vec<FileGroup>, String> {
+        self.buf.extend_from_slice(bytes);
+        let mut out = Vec::new();
+        if self.header.is_none() {
+            if self.buf.len() < 12 {
+                return Ok(out);
+            }
+            if &self.buf[..8] != MAGIC.as_slice() {
+                return Err("not a .crdb file".into());
+            }
+            let len = u32::from_le_bytes(self.buf[8..12].try_into().unwrap()) as usize;
+            if len > HEADER_MOST {
+                return Err(format!("a header of {len} bytes"));
+            }
+            if self.buf.len() < 16 + len {
+                return Ok(out);
+            }
+            let (header, past) = read_header(&self.buf)?;
+            self.header = Some(header);
+            self.hashed(past);
+        }
+        while !self.ended {
+            match self.buf.first() {
+                None => break,
+                Some(b'E') => {
+                    self.hashed(1);
+                    self.ended = true;
+                }
+                Some(b'G') => {
+                    if self.buf.len() < GROUP_HEAD {
+                        break;
+                    }
+                    let mut c = Cursor { buf: &self.buf, at: 1 };
+                    let group_rows = c.u32()?;
+                    let n = c.u16()? as usize;
+                    let stored = c.u32()? as usize;
+                    let len = c.u32()? as usize;
+                    if len > BODY_MOST || stored > BODY_MOST {
+                        return Err(format!("a row group of {len} bytes"));
+                    }
+                    if self.buf.len() < GROUP_HEAD + stored {
+                        break;
+                    }
+                    let body = zstd::bulk::decompress(c.take(stored)?, len).map_err(|e| format!("a row group could not be read: {e}"))?;
+                    let header = self.header.as_ref().expect("read above");
+                    out.push(group_of(header, group_rows, n, &body, len)?);
+                    self.rows += group_rows as u64;
+                    self.groups += 1;
+                    self.hashed(GROUP_HEAD + stored);
+                }
+                Some(_) => return Err("a row group was expected".into()),
+            }
+        }
+        if self.ended && self.buf.len() > 32 {
+            return Err("more was written after the file's end".into());
+        }
+        Ok(out)
+    }
+
+    /// The file is whole and is what its hash says: its header, and the
+    /// hash.
+    pub fn finish(self) -> Result<(Header, [u8; 32]), String> {
+        let Some(header) = self.header else {
+            return Err(if self.buf.len() >= 8 && &self.buf[..8] != MAGIC.as_slice() { "not a .crdb file".into() } else { "the file ends early".into() });
+        };
+        if !self.ended || self.buf.len() != 32 {
+            return Err("the file has no end mark: it was cut, or more was written after it".into());
+        }
+        let hash = self.hash.map(|h| h.finalize()).unwrap_or_default();
+        if hash.as_slice() != self.buf.as_slice() {
+            return Err("the file's SHA-256 does not match its content".into());
+        }
+        if self.rows != header.rows || self.groups != header.groups {
+            return Err("the file's row groups are not the ones its header counts".into());
+        }
+        Ok((header, hash))
+    }
+}
+
+fn group_of(header: &Header, group_rows: u32, n: usize, body: &[u8], len: usize) -> Result<FileGroup, String> {
+    if body.len() != len {
+        return Err("a row group is not as long as it says".into());
+    }
+    let mut b = Cursor { buf: body, at: 0 };
+    let mut chunks = Vec::with_capacity(n.min(header.columns.len()));
+    for _ in 0..n {
+        let column = b.u16()?;
+        let encoding = Encoding::from_u8(b.u8()?)?;
+        let stats = b.stats()?;
+        let n = b.u32()? as usize;
+        let bytes = b.take(n)?;
+        let of = header.columns.get(column as usize).ok_or_else(|| format!("a chunk of column {column}, which the file does not list"))?;
+        chunk::verify(bytes)?;
+        let h = chunk::header(bytes)?;
+        if h.class != of.class || h.rows != group_rows as usize || h.encoding != encoding {
+            return Err(format!("a chunk of column \"{}\" is not what the file says it is", of.name));
+        }
+        if chunks.iter().any(|c: &FileChunk| c.column == column) {
+            return Err(format!("column \"{}\" twice in a row group", of.name));
+        }
+        chunks.push(FileChunk { column, encoding, stats, bytes: bytes.to_vec() });
+    }
+    if b.at != body.len() {
+        return Err("a row group holds more than it says".into());
+    }
+    Ok(FileGroup { rows: group_rows, chunks })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::columnar::chunk::ColumnBuilder;
+
+    fn chunk_of(class: Class, cells: &[Option<Vec<u8>>]) -> (Encoding, Stats, Vec<u8>) {
+        let mut b = ColumnBuilder::new(class, cells.len());
+        for c in cells {
+            b.push(c.as_deref()).unwrap();
+        }
+        let e = chunk::encode(class, &b.finish()).unwrap();
+        (e.encoding, e.stats, e.bytes)
+    }
+
+    fn sample() -> (Header, Vec<FileGroup>) {
+        let int = Class::Int { width: 8, signed: true, big_endian: false };
+        let header = Header {
+            file_id: *b"0123456789abcdef",
+            made_at: 1_800_000_000_000_000,
+            rows: 0,
+            groups: 0,
+            meta: vec![7, 0, 255, 1],
+            table: "events".into(),
+            columns: vec![
+                FileColumn { name: "id".into(), sql_type: "bigint".into(), class: int },
+                FileColumn { name: "note".into(), sql_type: "text".into(), class: Class::Var },
+                FileColumn { name: "never".into(), sql_type: "uuid".into(), class: Class::Fixed(16) },
+            ],
+        };
+        let mut groups = Vec::new();
+        for g in 0..3u32 {
+            let rows = 1000 + g as usize * 17;
+            let ids: Vec<Option<Vec<u8>>> = (0..rows).map(|i| Some(((g as i64) << 32 | i as i64).to_le_bytes().to_vec())).collect();
+            let notes: Vec<Option<Vec<u8>>> =
+                (0..rows).map(|i| (i % 7 != 0).then(|| format!("note number {i} of group {g}").into_bytes())).collect();
+            let nulls: Vec<Option<Vec<u8>>> = vec![None; rows];
+            let mut chunks = Vec::new();
+            // The last group has no chunk of the last column: read as NULL.
+            for (column, (class, cells)) in [(int, &ids), (Class::Var, &notes), (Class::Fixed(16), &nulls)].into_iter().enumerate() {
+                if g == 2 && column == 2 {
+                    continue;
+                }
+                let (encoding, stats, bytes) = chunk_of(class, cells);
+                chunks.push(FileChunk { column: column as u16, encoding, stats, bytes });
+            }
+            groups.push(FileGroup { rows: rows as u32, chunks });
+        }
+        (header, groups)
+    }
+
+    fn written(header: &Header, groups: &[FileGroup]) -> Vec<u8> {
+        let header = Header { rows: groups.iter().map(|g| g.rows as u64).sum(), groups: groups.len() as u32, ..header.clone() };
+        let mut w = Writer::new(&header).unwrap();
+        let mut file = Vec::new();
+        for g in groups {
+            w.group(g).unwrap();
+            // In pieces, as an export hands it over.
+            file.extend(w.take());
+        }
+        file.extend(w.finish().unwrap());
+        file
+    }
+
+    #[test]
+    fn a_file_is_read_as_it_was_written() {
+        let (header, groups) = sample();
+        let file = written(&header, &groups);
+        let (h, g) = read(&file).unwrap();
+        assert_eq!(h.rows, groups.iter().map(|g| g.rows as u64).sum::<u64>());
+        assert_eq!(h.groups, 3);
+        assert_eq!((h.file_id, h.made_at, &h.meta, &h.table, &h.columns), (header.file_id, header.made_at, &header.meta, &header.table, &header.columns));
+        assert_eq!(g, groups);
+        assert_eq!(read_header(&file).unwrap().0, h);
+        // And in pieces of any size, as an import is handed it.
+        for piece in [1, 7, 4096] {
+            let mut reader = Reader::default();
+            let mut got = Vec::new();
+            for bytes in file.chunks(piece) {
+                got.extend(reader.push(bytes).unwrap());
+            }
+            assert_eq!((reader.finish().unwrap(), &got), ((h.clone(), content_hash(&file).unwrap()), &groups));
+        }
+        assert_eq!(content_hash(&file).unwrap().as_slice(), &file[file.len() - 32..]);
+        // A group as a segment holds it: each chunk where its meta says.
+        let (bytes, metas) = g[0].stored();
+        for (m, c) in metas.iter().zip(&g[0].chunks) {
+            assert_eq!(&bytes[m.offset as usize..(m.offset + m.len) as usize], c.bytes.as_slice());
+        }
+        // The same rows twice give the same bytes: a file's hash names it.
+        assert_eq!(file, written(&header, &groups));
+    }
+
+    #[test]
+    fn a_damaged_or_cut_file_is_refused() {
+        let (header, groups) = sample();
+        let file = written(&header, &groups);
+        for at in (0..file.len()).step_by(file.len() / 97 + 1) {
+            let mut bad = file.clone();
+            bad[at] ^= 0x20;
+            assert!(read(&bad).is_err(), "a flip at {at} of {} was read", file.len());
+        }
+        for cut in [0, 7, 8, 40, file.len() / 2, file.len() - 33, file.len() - 1] {
+            assert!(read(&file[..cut]).is_err(), "a file cut at {cut} was read");
+        }
+        let mut longer = file.clone();
+        longer.extend_from_slice(b"more");
+        assert!(read(&longer).is_err());
+        assert!(read(b"not a file at all, but long enough to look at").is_err());
+    }
+
+    #[test]
+    fn an_empty_file_is_a_file() {
+        let (header, _) = sample();
+        let file = written(&header, &[]);
+        let (h, g) = read(&file).unwrap();
+        assert_eq!((h.rows, h.groups, g.len()), (0, 0, 0));
+    }
+}

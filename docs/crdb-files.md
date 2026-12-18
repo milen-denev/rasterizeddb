@@ -1,0 +1,93 @@
+# `.crdb` files
+
+A `.crdb` file holds a table's rows column by column, encoded as the server's columnar tables
+hold them and compressed once more. It carries rows from one database to another, or out of a
+database for good. A file checks itself: each column chunk has a checksum and the file ends
+with a SHA-256 of everything before it.
+
+Needs a server built with the `columnar` feature (it is in the default build).
+
+## From the Rust client
+
+```rust
+use rasterizeddb_client::crdb::{self, Export, Import};
+
+// Every row of `events` into a file. `drain` deletes the rows once the file is on disk.
+let written = client
+    .export_crdb("events", "events.crdb", &Export::new().drain(true).meta(b"batch 7".to_vec()))
+    .await?;
+
+// What a file is, without a server.
+let info = crdb::info("events.crdb")?;      // id, rows, columns, the caller's block
+let hash = crdb::verify("events.crdb")?;    // reads it all, checks the SHA-256
+
+// Into a table. `once` takes a file id one time per table.
+let options = Import::new().once(true).set("tenant_id", &7i64)?.set_now("ingested_at")?;
+let taken = client.import_crdb("events", "events.crdb", &options).await?;
+```
+
+`export_crdb` writes the file under a temporary name, checks it against its hash, syncs it,
+renames it into place, and only then commits. With `drain`, a failure before the commit leaves
+the table as it was. If the commit's own answer is lost, the file exists and the rows may
+too: import such files with `once`, so a second import of the same file takes nothing.
+
+The same calls work against the embedded engine (`rasterizeddb_embedded`), which is how a
+program writes `.crdb` files without a server: insert into a column-only table, then export
+with `drain`.
+
+## The statements
+
+Any client can do what the Rust client does. The file travels as the rows of an ordinary
+table of pieces, numbered from 0:
+
+```sql
+CREATE TABLE pieces (seq INTEGER PRIMARY KEY, piece BYTEA NOT NULL);
+```
+
+```sql
+EXPORT CRDB FROM events INTO pieces [DRAIN] [META '<hex>'] [FILE ID '<hex>'];
+IMPORT CRDB INTO events FROM pieces [ONCE] [SET (column = value, …)] [PUBLISH TO topic];
+```
+
+`EXPORT` creates the pieces table and fills it; read it with
+`SELECT piece FROM pieces ORDER BY seq` and write the bytes one after the other. For `IMPORT`,
+create the table and insert the file's bytes in pieces of any size, in order. Dropping the
+pieces table is the client's.
+
+| Clause | Meaning |
+|---|---|
+| `DRAIN` | Deletes the exported rows in the same transaction. Inside `BEGIN … COMMIT`, read the pieces and make the file durable before `COMMIT`. |
+| `META '<hex>'` | A block of your own in the file's header, at most 1 MiB, kept byte for byte and never read by the server. |
+| `FILE ID '<hex>'` | The file's 16-byte id (a UUID works). A random one otherwise. |
+| `ONCE` | A file id is taken once per table. A repeat is answered `IMPORT 0` with a notice. The memory of it goes with the table when it is dropped. |
+| `SET (…)` | Gives a column one value in every imported row: a number, a quoted string, `TRUE`, `FALSE`, `NULL` (each perhaps with a `::type`), or `now()`. |
+| `PUBLISH TO topic` | Sends one broker message to `topic` when the import has committed: a JSON object with `table`, `file_id`, `sha256`, `rows`, `made_at` and `meta`. |
+
+## How columns are matched
+
+By name. A column of the file that the table does not have refuses the whole file. A column
+of the table that the file does not have takes its default, or NULL; if it is `NOT NULL`
+with no default and no `SET`, the file is refused. Types may differ where a cast exists
+(`integer` into `bigint`).
+
+## What it costs
+
+A column-only table (`USING column_only`) gives and takes its row groups as they are stored,
+with nothing decoded, when the column types match and no `SET` is given. Every other case
+(a row table, a columnar table, a partitioned or analytics table, different types, `SET`,
+defaults) goes through a column-only table made for the statement and dropped by it, which
+costs one extra copy of the rows.
+
+An import is all or nothing. A damaged, cut or extended file is refused and nothing of it is
+stored.
+
+## Limits
+
+- A table with JSON columns cannot be exported: column-only tables hold none.
+- The pieces pass through the write-ahead log like any rows, so for the length of the
+  transaction the file is stored a second time.
+- A `PUBLISH TO` message is sent after the commit. If the server stops between the two, the
+  import stands and the message is missing. A transaction ended with `PREPARE TRANSACTION`
+  sends none.
+- Needs the right to read the table (and to delete from it, for `DRAIN`), to insert into the
+  target, and to create the pieces table.

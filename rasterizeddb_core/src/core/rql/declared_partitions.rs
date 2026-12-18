@@ -495,6 +495,25 @@ impl Bound {
                 if let Some(row) = fixed_row(constraints, width) {
                     return self.takes(&row.into_iter().map(Some).collect::<Vec<_>>());
                 }
+                // One value in the first column on both sides (`FROM (3, a)
+                // TO (3, b)`): the rows are that value's, from a to b in the
+                // second column, read as a key of one column is.
+                if width == 2
+                    && let (Edge::Value(first), Edge::Value(same)) = (&from[0], &to[0])
+                    && first == same
+                {
+                    let fits = constraints.iter().filter(|(at, _, _)| *at == 0).all(|(_, op, c)| match *op {
+                        "=" => first == c,
+                        "<" => first < c,
+                        "<=" => first <= c,
+                        ">" => first > c,
+                        ">=" => first >= c,
+                        _ => true,
+                    });
+                    let rest: Vec<KeyConstraint> =
+                        constraints.iter().filter(|(at, _, _)| *at == 1).map(|(_, op, c)| (0, *op, c.clone())).collect();
+                    return fits && Bound::Range { from: vec![from[1].clone()], to: vec![to[1].clone()] }.admits(&rest);
+                }
                 let to_edges = to;
                 let (Some(from), Some(to)) = (from.first(), to.first()) else {
                     return true;
@@ -532,6 +551,30 @@ impl Bound {
             }
         }
     }
+}
+
+/// The bucket, of `buckets`, a value of an analytics table's `partition_by`
+/// column falls in; a `NULL` is in the first. The SQL function
+/// `__rdb_bucket` computes the same from a column's value, and the number
+/// is kept in partition bounds: it never changes.
+pub fn bucket_of(value: Option<&Scalar>, buckets: u32) -> u32 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut eat = |bytes: &[u8]| {
+        for b in bytes {
+            h = (h ^ *b as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    };
+    match value {
+        None => return 0,
+        Some(Scalar::Int(v)) => eat(&(*v as i64).to_le_bytes()),
+        Some(Scalar::Instant(v)) => eat(&v.to_le_bytes()),
+        Some(Scalar::Text(t)) => eat(t.as_bytes()),
+    }
+    // FNV's low bits are weak for short keys: mixed before the remainder.
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    (h % buckets.max(1) as u64) as u32
 }
 
 /// The key row `constraints` fix, when an `=` names every one of `width`
@@ -607,10 +650,37 @@ impl Parent {
     /// The partition a row with these key values goes to (one a key
     /// column, `None` for a `NULL`).
     pub fn route(&self, values: &[Option<Scalar>]) -> Option<&Partition> {
+        let values = self.bucketed(values);
         self.partitions
             .iter()
-            .find(|p| p.bound.takes(values))
+            .find(|p| p.bound.takes(&values))
             .or_else(|| self.partitions.iter().find(|p| p.bound == Bound::Default))
+    }
+
+    /// How many buckets the first key column's values are spread over: an
+    /// analytics table with `partition_by`, whose key is that column and
+    /// then its time column. A partition's bound names a bucket's number
+    /// where another table's names a value.
+    pub fn buckets(&self) -> Option<u32> {
+        self.analytics.as_ref().and_then(|o| o.partitions).filter(|_| self.keys.len() == 2)
+    }
+
+    /// A row's key values as the bounds are compared with them: the first
+    /// one's bucket in its place, in a table with [`Parent::buckets`].
+    pub fn bucketed<'v>(&self, values: &'v [Option<Scalar>]) -> std::borrow::Cow<'v, [Option<Scalar>]> {
+        match self.buckets() {
+            Some(n) if !values.is_empty() => {
+                let mut own = values.to_vec();
+                own[0] = Some(Scalar::Int(bucket_of(values[0].as_ref(), n) as i128));
+                own.into()
+            }
+            _ => values.into(),
+        }
+    }
+
+    /// Whether a row with these key values is `partition`'s.
+    pub fn takes(&self, partition: &Partition, values: &[Option<Scalar>]) -> bool {
+        partition.bound.takes(&self.bucketed(values))
     }
 
     /// The partitions a row satisfying every constraint on the key could be
@@ -621,6 +691,22 @@ impl Parent {
         if constraints.is_empty() {
             return self.partitions.iter().collect();
         }
+        // Of a bucketed column only `=` says anything: its bucket.
+        let bucketed: Vec<KeyConstraint>;
+        let constraints = match self.buckets() {
+            Some(n) => {
+                bucketed = constraints
+                    .iter()
+                    .filter(|(at, op, _)| *at != 0 || *op == "=")
+                    .map(|(at, op, v)| if *at == 0 { (0, *op, Scalar::Int(bucket_of(Some(v), n) as i128)) } else { (*at, *op, v.clone()) })
+                    .collect();
+                if bucketed.is_empty() {
+                    return self.partitions.iter().collect();
+                }
+                bucketed.as_slice()
+            }
+            None => constraints,
+        };
         let pinned = fixed_row(constraints, self.keys.len()).is_some_and(|row| {
             let row: Vec<Option<Scalar>> = row.into_iter().map(Some).collect();
             self.partitions.iter().any(|p| p.bound.takes(&row))
@@ -1073,8 +1159,12 @@ pub fn parse_statement(sql: &str) -> Option<Result<Statement, Refusal>> {
                 return Some(Err(refusal("42601", "syntax error after the PARTITION BY clause")));
             }
         }
-        if analytics.is_some() && (strategy != Strategy::Range || keys.len() != 1) {
-            return Some(Err(refusal("42P16", "an analytics table is partitioned BY RANGE of one time column")));
+        let wanted = if analytics.as_ref().is_some_and(|o| o.partitions.is_some()) { 2 } else { 1 };
+        if analytics.is_some() && (strategy != Strategy::Range || keys.len() != wanted) {
+            return Some(Err(refusal(
+                "42P16",
+                "an analytics table is partitioned BY RANGE of one time column, after its \"partition_by\" column when \"partitions\" is set",
+            )));
         }
         // As `pg_dump` writes an analytics table: what it is says how it is
         // stored.
@@ -1448,6 +1538,11 @@ pub async fn load(
         kinds.push(kind(key).ok_or_else(|| format!("the partition key column \"{key}\" of \"{name}\" is gone or retyped"))?);
     }
     let recipe: Vec<String> = serde_json::from_str(&head[5]).map_err(|e| format!("unreadable partition recipe: {e}"))?;
+    let analytics = Options::decode(&head[4]);
+    // A bound names a bucket's number in the place of a `partition_by` value.
+    if keys.len() == 2 && analytics.as_ref().is_some_and(|o| o.partitions.is_some()) {
+        kinds[0] = Kind::Int;
+    }
     let mut partitions = Vec::new();
     for row in found.iter().filter(|r| r.len() == 6 && !r[1].is_empty()) {
         let (bound, written) = decode_bound(strategy, &kinds, &row[4])
@@ -1456,7 +1551,7 @@ pub async fn load(
     }
     // By name, so a read lists them the same way every time.
     partitions.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(Some(Parent { name: head[0].clone(), strategy, keys, recipe, partitions, analytics: Options::decode(&head[4]) }))
+    Ok(Some(Parent { name: head[0].clone(), strategy, keys, recipe, partitions, analytics }))
 }
 
 /// The key columns as the catalogue row keeps them: one a line (a single
@@ -1901,6 +1996,54 @@ mod tests {
             condition_from_written("FOR VALUES FROM (2027, MINVALUE) TO (MAXVALUE, MAXVALUE)", &["y".into(), "m".into()], &["int", "int"]),
             "(y IS NOT NULL AND m IS NOT NULL AND y >= CAST(2027 AS int))"
         );
+    }
+
+    #[test]
+    fn a_bucketed_key_routes_and_narrows_by_its_bucket() {
+        let v = |n: i128| Edge::Value(Scalar::Int(n));
+        let at = |n: i64| Edge::Value(Scalar::Instant(n));
+        let mut partitions = Vec::new();
+        for bucket in 0..4 {
+            for month in 0..3i64 {
+                partitions.push(Partition {
+                    name: format!("p{bucket}_{month}"),
+                    bound: Bound::Range { from: vec![v(bucket), at(month * 100)], to: vec![v(bucket), at(month * 100 + 100)] },
+                    written: String::new(),
+                });
+            }
+        }
+        let p = Parent {
+            name: "t".into(),
+            strategy: Strategy::Range,
+            keys: vec!["tenant".into(), "ts".into()],
+            recipe: Vec::new(),
+            partitions,
+            analytics: Some(Options { partitions: Some(4), ..Options::default() }),
+        };
+        // Every value has one bucket, and a NULL the first.
+        assert_eq!(bucket_of(None, 4), 0);
+        let mut seen = [0; 4];
+        for tenant in 0..1000i128 {
+            let b = bucket_of(Some(&Scalar::Int(tenant)), 4);
+            seen[b as usize] += 1;
+            let to = p.route(&[Some(Scalar::Int(tenant)), Some(Scalar::Instant(150))]).unwrap();
+            assert_eq!(to.name, format!("p{b}_1"));
+            assert!(p.takes(to, &[Some(Scalar::Int(tenant)), Some(Scalar::Instant(150))]));
+        }
+        assert!(seen.iter().all(|n| *n > 150), "{seen:?}");
+        assert_eq!(p.route(&[None, Some(Scalar::Instant(0))]).unwrap().name, "p0_0");
+        assert!(p.route(&[Some(Scalar::Int(1)), Some(Scalar::Instant(300))]).is_none());
+        assert_ne!(bucket_of(Some(&Scalar::Text("a".into())), 256), bucket_of(Some(&Scalar::Text("b".into())), 256));
+        // A tenant and a stretch of time: one partition.
+        let b = bucket_of(Some(&Scalar::Int(7)), 4);
+        let names = |c: &[KeyConstraint]| p.reachable(c).iter().map(|q| q.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&[(0, "=", Scalar::Int(7)), (1, ">=", Scalar::Instant(100)), (1, "<", Scalar::Instant(200))]), [format!("p{b}_1")]);
+        assert_eq!(names(&[(0, "=", Scalar::Int(7))]).len(), 3);
+        // Time alone: that stretch of every bucket.
+        assert_eq!(names(&[(1, ">=", Scalar::Instant(200))]), ["p0_2", "p1_2", "p2_2", "p3_2"]);
+        // A range of tenants says nothing of their buckets.
+        assert_eq!(names(&[(0, ">", Scalar::Int(7))]).len(), 12);
+        assert_eq!(names(&[(0, ">", Scalar::Int(7)), (1, "<", Scalar::Instant(100))]).len(), 4);
     }
 
     #[test]

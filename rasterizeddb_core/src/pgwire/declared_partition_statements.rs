@@ -19,6 +19,8 @@ use crate::core::rql::declared_partitions::{
 use crate::core::rql::lock_set::{self, Tok};
 
 pub(crate) mod analytics;
+#[cfg(feature = "columnar")]
+pub(crate) mod crdb;
 pub(super) mod rollups;
 
 type Failure = (String, String);
@@ -56,9 +58,38 @@ impl Loaded {
         self.parent.keys.iter().map(|k| quote_ident(k)).collect()
     }
 
-    /// The condition of `partition`'s bound over its own columns.
+    /// The condition of `partition`'s bound over its own columns. In a
+    /// table with buckets the first key is a row's bucket, as the bounds
+    /// name it.
     fn condition(&self, partition: &Partition) -> String {
-        self.parent.condition(partition, &self.quoted_keys(), &self.casts)
+        let mut keys = self.quoted_keys();
+        if let Some(n) = self.parent.buckets() {
+            keys[0] = format!("{}({}, {n})", crate::core::rql::analytics::BUCKET_FUNCTION, keys[0]);
+        }
+        self.parent.condition(partition, &keys, &self.bound_casts())
+    }
+
+    /// How each key column's value in a bound compares: as the column's do,
+    /// but for a bucket's number.
+    fn bound_kinds(&self) -> Vec<Kind> {
+        let mut kinds = self.kinds.clone();
+        if self.parent.buckets().is_some() {
+            kinds[0] = Kind::Int;
+        }
+        kinds
+    }
+
+    fn bound_casts(&self) -> Vec<&'static str> {
+        let mut casts = self.casts.clone();
+        if self.parent.buckets().is_some() {
+            casts[0] = "bigint";
+        }
+        casts
+    }
+
+    /// The kind of an analytics table's time column: the key's last.
+    fn time_kind(&self) -> Kind {
+        *self.kinds.last().expect("a parent has a key column")
     }
 }
 
@@ -227,6 +258,7 @@ async fn bound_of(
 ) -> io::Result<Result<(Bound, String, String), Failure>> {
     let unreadable = |v: &str| refuse("22P02", format!("the partition bound value {v:?} cannot be read as the key column's type"));
     let width = loaded.kinds.len();
+    let (bound_kinds, bound_casts) = (loaded.bound_kinds(), loaded.bound_casts());
     match (written, loaded.parent.strategy) {
         (WrittenBound::Default, _) => Ok(Ok((Bound::Default, "DEFAULT".to_string(), "DEFAULT".to_string()))),
         (WrittenBound::Range { from, to }, Strategy::Range) => {
@@ -261,7 +293,7 @@ async fn bound_of(
                 .iter()
                 .zip(&edges)
                 .filter(|(_, e)| **e == 0)
-                .map(|((at, text), _)| (text.to_string(), loaded.casts[*at]))
+                .map(|((at, text), _)| (text.to_string(), bound_casts[*at]))
                 .collect();
             let mut computed = match evaluate(database, state, &expressions).await? {
                 Ok(values) => values.into_iter(),
@@ -271,7 +303,7 @@ async fn bound_of(
             let mut ends: Vec<Edge> = Vec::new();
             let mut shown: Vec<String> = Vec::new();
             for ((at, _), edge) in written.iter().zip(&edges) {
-                let kind = loaded.kinds[*at];
+                let kind = bound_kinds[*at];
                 match edge {
                     1 => {
                         values.push(None);
@@ -481,7 +513,15 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                         ),
                     )));
                 };
-                if strategy == Strategy::Range && !kind.ordered() {
+                // A `partition_by` column is not compared: its values' buckets are.
+                let bucketed = named.is_empty() && keys.len() == 2 && analytics.as_ref().is_some_and(|o| o.partitions.is_some());
+                if bucketed && !matches!(kind, Kind::Int | Kind::Text | Kind::Uuid) {
+                    return Ok(Err(refuse(
+                        "42P16",
+                        format!("the \"partition_by\" column \"{key}\" of an analytics table must be an integer, text or uuid column"),
+                    )));
+                }
+                if strategy == Strategy::Range && !kind.ordered() && !bucketed {
                     return Ok(Err(refuse(
                         "0A000",
                         format!("PARTITION BY RANGE needs an integer, date, timestamp or timestamptz column; \"{key}\" is {}", kind.cast()),
@@ -493,11 +533,19 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                 return Ok(Err(unique_refusal(&what, &named)));
             }
             if let Some(options) = &analytics {
-                let kind = field(&fields, &keys[0]).and_then(Kind::of);
+                // By time alone, or by `partition_by` and then time.
+                if keys.len() != if options.partitions.is_some() { 2 } else { 1 } {
+                    return Ok(Err(refuse(
+                        "42P16",
+                        "an analytics table is partitioned by its time column, after its \"partition_by\" column when \"partitions\" is set",
+                    )));
+                }
+                let time = &keys[keys.len() - 1];
+                let kind = field(&fields, time).and_then(Kind::of);
                 if !matches!(kind, Some(Kind::Date | Kind::Timestamp | Kind::TimestampTz)) {
                     return Ok(Err(refuse(
                         "42P16",
-                        format!("the time column \"{}\" of an analytics table must be a timestamptz, timestamp or date", keys[0]),
+                        format!("the time column \"{time}\" of an analytics table must be a timestamptz, timestamp or date"),
                     )));
                 }
                 // Refused now, not at the first row.
@@ -1121,6 +1169,8 @@ pub(super) async fn widen_drop(database: &Arc<Database>, state: &SessionState, s
 /// and a renamed one's follow it.
 pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, ddl: &crate::core::rql::views::TableDdl) {
     use crate::core::rql::views::TableDdl;
+    #[cfg(feature = "columnar")]
+    crdb::after_table_ddl(database, tx, ddl).await;
     if !database.has_table(dp::PART_TABLE) {
         return;
     }
@@ -1800,7 +1850,7 @@ impl Routes {
     pub(super) fn of(&self, key: &[Option<Scalar>], guess: Option<usize>) -> Option<usize> {
         let partitions = &self.loaded.parent.partitions;
         if let Some(at) = guess
-            && partitions.get(at).is_some_and(|p| p.bound.takes(key))
+            && partitions.get(at).is_some_and(|p| self.loaded.parent.takes(p, key))
         {
             return Some(at);
         }

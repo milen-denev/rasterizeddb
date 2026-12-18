@@ -3222,6 +3222,14 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         help: "whether new row groups store long text by a table of its most common byte sequences: about half the size, and read a little slower (row groups already written are read either way)",
     },
     ConfigKey {
+        section: "analytics",
+        key: "row_group_rows",
+        hot: true,
+        set_with: "SET CONFIG analytics.row_group_rows = 8192",
+        options: "1024 to 122880",
+        help: "the rows a new row group of a columnar table ends at; a group is built whole in memory before it is written, so fewer rows bound that memory on a small machine, and compress and prune a little worse (row groups already written are read whatever they hold)",
+    },
+    ConfigKey {
         section: "scrub",
         key: "interval_hours",
         hot: true,
@@ -3553,6 +3561,10 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
             ("analytics", "compress_text") => if crate::core::columnar::symbols::enabled() { "on" } else { "off" }.to_string(),
             #[cfg(not(feature = "columnar"))]
             ("analytics", "compress_text") => "not built".to_string(),
+            #[cfg(feature = "columnar")]
+            ("analytics", "row_group_rows") => crate::core::columnar::group::rows_most().to_string(),
+            #[cfg(not(feature = "columnar"))]
+            ("analytics", "row_group_rows") => "not built".to_string(),
             ("scrub", "interval_hours") => crate::core::scrub::interval_hours().to_string(),
             ("scrub", "rate_mb") => crate::core::scrub::rate_mb().to_string(),
             ("scrub", "repair_from_peers") => if crate::core::scrub::repair_from_peers() { "on" } else { "off" }.to_string(),
@@ -4145,6 +4157,11 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                     Ok(format!("{key} is now {}", if on { "on" } else { "off" }))
                 }
                 #[cfg(feature = "columnar")]
+                "row_group_rows" => {
+                    let n: usize = v.parse().map_err(|_| format!("`{}` is not a whole number for {}", value, key))?;
+                    Ok(format!("{key} is now {}", crate::core::columnar::group::set_rows_most(n)))
+                }
+                #[cfg(feature = "columnar")]
                 "compress_text" => {
                     let on = match v.to_ascii_lowercase().as_str() {
                         "on" | "true" | "1" => true,
@@ -4331,7 +4348,7 @@ pub fn parse_bool(value: &str) -> Result<bool, String> {
 /// and a `NUMERIC(10,2)` one `NUMERIC`, so a console editing the column
 /// offered a different type than the one it had, and saving the form
 /// unchanged would have lifted the length limit.
-fn declared_type(
+pub(crate) fn declared_type(
     field: &crate::core::row::schema::SchemaField,
     schema: &crate::core::row::schema::TableSchema,
 ) -> String {

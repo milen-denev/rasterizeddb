@@ -148,6 +148,56 @@ pub(super) fn with_made(database: &Database, state: &SessionState, parent: &mut 
 /// the statement, as a sequence's value is: two sessions writing the same
 /// new week do not wait for each other's transaction. Inside the
 /// transaction instead when it holds the table, or changed it.
+/// Where a row of an analytics table goes: its bucket, in a table with
+/// `partition_by`, and its instant.
+type Spot = (Option<u32>, i64);
+
+fn spot_of(parent: &Parent, row: &[Option<Scalar>]) -> Option<Spot> {
+    let Some(Some(Scalar::Instant(at))) = row.last() else { return None };
+    Some((parent.buckets().map(|n| dp::bucket_of(row.first().and_then(Option::as_ref), n)), *at))
+}
+
+/// Whether a partition of `parent` takes the rows of `spot`.
+fn has(parent: &Parent, spot: Spot) -> bool {
+    let key = match spot {
+        (Some(bucket), at) => vec![Some(Scalar::Int(bucket as i128)), Some(Scalar::Instant(at))],
+        (None, at) => vec![Some(Scalar::Instant(at))],
+    };
+    parent.partitions.iter().any(|p| p.bound.takes(&key))
+}
+
+/// The stretch of time of a new partition for `at`: the one another bucket's
+/// partition has there, so every bucket is cut at the same instants, or
+/// what [`analytics::place`] finds.
+fn stretch_for(options: &Options, kind: Kind, known: &[Held], at: i64) -> Result<(i64, i64), Failure> {
+    if let Some(h) = known.iter().find(|h| h.from <= at && at < h.to) {
+        return Ok((h.from, h.to));
+    }
+    analytics::place(options, kind, known, at).map_err(|(code, m)| refuse(code, m))
+}
+
+/// A new partition's name and the bound it is made with.
+fn named(database: &Database, parent: &str, kind: Kind, spot: Spot, from: i64, to: i64) -> (String, String, Bound) {
+    let [low, high] = [from, to].map(|v| crate::auth::quote(&analytics::printed(kind, v)));
+    let ends = |v: i64| Edge::Value(Scalar::Instant(v));
+    match spot.0 {
+        Some(bucket) => {
+            let name = analytics::partition_name(&format!("{parent}_p{bucket}"), from, |n| database.has_table(n));
+            let b = Edge::Value(Scalar::Int(bucket as i128));
+            (
+                name,
+                format!("FOR VALUES FROM ({bucket}, {low}) TO ({bucket}, {high})"),
+                Bound::Range { from: vec![b.clone(), ends(from)], to: vec![b, ends(to)] },
+            )
+        }
+        None => (
+            analytics::partition_name(parent, from, |n| database.has_table(n)),
+            format!("FOR VALUES FROM ({low}) TO ({high})"),
+            Bound::Range { from: vec![ends(from)], to: vec![ends(to)] },
+        ),
+    }
+}
+
 pub(super) fn make_missing<'a>(
     database: &'a Arc<Database>,
     state: &'a mut SessionState,
@@ -164,21 +214,15 @@ async fn make_them(
     keys: &[Vec<Option<Scalar>>],
 ) -> io::Result<Result<(), Failure>> {
     let Some(options) = loaded.parent.analytics.clone() else { return Ok(Ok(())) };
-    let mut missing: Vec<i64> = keys
-        .iter()
-        .filter(|row| loaded.parent.route(row).is_none())
-        .filter_map(|row| match row.first() {
-            Some(Some(Scalar::Instant(at))) => Some(*at),
-            _ => None,
-        })
-        .collect();
+    let mut missing: Vec<Spot> =
+        keys.iter().filter(|row| loaded.parent.route(row).is_none()).filter_map(|row| spot_of(&loaded.parent, row)).collect();
     if missing.is_empty() {
         return Ok(Ok(()));
     }
     missing.sort_unstable();
     missing.dedup();
     let name = loaded.parent.name.clone();
-    let kind = loaded.kinds[0];
+    let kind = loaded.time_kind();
     let fields = loaded.fields.clone();
     let key_kind = move |key: &str| field(&fields, key).and_then(Kind::of);
     let owner = owner_of(database, state, &name).await;
@@ -198,6 +242,12 @@ async fn make_them(
         match made {
             Ok(Some(added)) => {
                 for p in added {
+                    #[cfg(feature = "columnar")]
+                    if options.row_group_size.is_some()
+                        && let Some(crate::core::database::relation::Relation::Plain(t)) = database.relation(&p.name)
+                    {
+                        crate::core::columnar::store::set_rows_most(&t, options.row_group_size);
+                    }
                     if let Some(tx) = root {
                         state.analytics_made.add(tx, &name, p.clone());
                     }
@@ -215,17 +265,22 @@ async fn make_them(
         }
     }
     // In the statement's own transaction.
-    while let Some(at) = missing.first().copied() {
-        let (from, to) = match analytics::place(&options, kind, &held(database, &loaded.parent).await, at) {
+    while let Some(spot) = missing.first().copied() {
+        let (from, to) = match stretch_for(&options, kind, &held(database, &loaded.parent).await, spot.1) {
             Ok(found) => found,
-            Err((code, message)) => return Ok(Err(refuse(code, message))),
+            Err(e) => return Ok(Err(e)),
         };
-        let partition = analytics::partition_name(&name, from, |n| database.has_table(n));
+        let (partition, _, _) = named(database, &name, kind, spot, from, to);
+        let [low, high] = [from, to].map(|v| crate::auth::quote(&analytics::printed(kind, v)));
+        let side = |v: String| match spot.0 {
+            Some(bucket) => vec![bucket.to_string(), v],
+            None => vec![v],
+        };
         let statement = Statement::CreatePartition {
             name: partition.clone(),
             if_not_exists: false,
             parent: name.clone(),
-            bound: WrittenBound::Range { from: vec![crate::auth::quote(&analytics::printed(kind, from))], to: vec![crate::auth::quote(&analytics::printed(kind, to))] },
+            bound: WrittenBound::Range { from: side(low), to: side(high) },
         };
         // The role may write the table without owning it.
         let was = std::mem::replace(&mut state.view_internal, true);
@@ -249,7 +304,7 @@ async fn make_them(
             Ok(None) => return Ok(Err(not_partitioned(database, &name))),
             Err(e) => return Ok(Err(e)),
         };
-        missing.retain(|at| loaded.parent.route(&[Some(Scalar::Instant(*at))]).is_none());
+        missing.retain(|spot| !has(&loaded.parent, *spot));
     }
     Ok(Ok(()))
 }
@@ -264,7 +319,7 @@ async fn make_beside(
     options: &Options,
     kind: Kind,
     key_kind: &(impl Fn(&str) -> Option<Kind> + Send + Sync),
-    missing: &[i64],
+    missing: &[Spot],
 ) -> Result<Option<Vec<Partition>>, Failure> {
     let name = &loaded.parent.name;
     let same = |committed: &Parent| committed.recipe == loaded.parent.recipe;
@@ -281,21 +336,15 @@ async fn make_beside(
     };
     let mut known = held(database, &parent).await;
     let mut made = Vec::new();
-    for &at in missing {
-        let key = [Some(Scalar::Instant(at))];
-        if parent.route(&key).is_some() {
+    for &spot in missing {
+        if has(&parent, spot) {
             continue;
         }
-        let (from, to) = analytics::place(options, kind, &known, at).map_err(|(code, m)| refuse(code, m))?;
-        let partition = analytics::partition_name(name, from, |n| database.has_table(n));
-        let [low, high] = [from, to].map(|v| crate::auth::quote(&analytics::printed(kind, v)));
-        own.run(&format!("CREATE TABLE {} PARTITION OF {} FOR VALUES FROM ({low}) TO ({high})", quote_ident(&partition), quote_ident(name))).await?;
+        let (from, to) = stretch_for(options, kind, &known, spot.1)?;
+        let (partition, written, bound) = named(database, name, kind, spot, from, to);
+        own.run(&format!("CREATE TABLE {} PARTITION OF {} {written}", quote_ident(&partition), quote_ident(name))).await?;
         known.push(Held { from, to, rows: 0 });
-        parent.partitions.push(Partition {
-            name: partition.clone(),
-            bound: Bound::Range { from: vec![Edge::Value(Scalar::Instant(from))], to: vec![Edge::Value(Scalar::Instant(to))] },
-            written: format!("FOR VALUES FROM ({low}) TO ({high})"),
-        });
+        parent.partitions.push(Partition { name: partition.clone(), bound, written });
         made.push(partition);
     }
     own.run("COMMIT").await?;
@@ -354,7 +403,7 @@ where
     if refusal.is_none() {
         refusal = owner_refusal(database, state, &loaded.parent.name).await;
     }
-    if refusal.is_none() && !settings && !matches!(loaded.kinds.as_slice(), [Kind::Date | Kind::Timestamp | Kind::TimestampTz]) {
+    if refusal.is_none() && !settings && !(matches!(loaded.kinds.as_slice(), [Kind::Date | Kind::Timestamp | Kind::TimestampTz]) || loaded.parent.buckets().is_some()) {
         refusal = Some(refuse("42809", format!("\"{}\" is not partitioned by one time column", loaded.parent.name)));
     }
     if let Some((code, message)) = refusal {
@@ -386,7 +435,7 @@ async fn store(database: &Arc<Database>, state: &SessionState, loaded: &Loaded, 
         options.set(name, value.as_deref()).map_err(|(code, m)| refuse(code, m))?;
     }
     // Refused now, not at the next row that needs a partition.
-    analytics::place(&options, loaded.kinds[0], &[], 0).map_err(|(code, m)| refuse(code, m))?;
+    analytics::place(&options, loaded.time_kind(), &[], 0).map_err(|(code, m)| refuse(code, m))?;
     dp::store_analytics(database, &loaded.parent.name, &options, state.current_tx()).await.map_err(engine)
 }
 
@@ -505,6 +554,7 @@ async fn pass(database: &Arc<Database>, frozen: &mut HashMap<(u64, String), (u64
                 if !t.schema.special.is_columnar() {
                     continue;
                 }
+                crate::core::columnar::store::set_rows_most(&t, options.row_group_size);
                 let whole = stretch(&p.bound).is_some_and(|(_, to)| to <= cutoff);
                 let state = (slots(database, &p.name).await, whole);
                 let key = (database.id, p.name.clone());
@@ -554,6 +604,32 @@ async fn pass(database: &Arc<Database>, frozen: &mut HashMap<(u64, String), (u64
                 }
                 note(database.id, &table, "column_only", started, failed.map_or(Ok(count), Err));
             }
+        }
+        // The partitions old enough to live on the table's store.
+        if let Some((store, cutoff)) = options.stored_before(now) {
+            use crate::core::storage::TableBackend;
+            let started = std::time::Instant::now();
+            let mut count = 0;
+            let mut failed = None;
+            for p in parent.partitions.iter().filter(|p| !dropped.contains(&p.name)) {
+                if !stretch(&p.bound).is_some_and(|(_, to)| to <= cutoff) {
+                    continue;
+                }
+                if matches!(database.storage.backend_of(&p.name), Some(TableBackend::KeyValue(on)) if on == store) {
+                    continue;
+                }
+                let mut own = Own::new(database, "rdb_analytics");
+                let ran = own.run(&format!("STORAGE MOVE TABLE {} TO 'kv:{store}'", quote_ident(&p.name))).await;
+                own.rollback().await;
+                match ran {
+                    Ok(_) => {
+                        count += 1;
+                        log::info!("analytics: {} is on the store \"{store}\" now, past the store_after of \"{table}\"", p.name);
+                    }
+                    Err((_, e)) => failed = Some(format!("{}: {e}", p.name)),
+                }
+            }
+            note(database.id, &table, "store", started, failed.map_or(Ok(count), Err));
         }
         #[cfg(not(feature = "columnar"))]
         let _ = (&dropped, &frozen);
@@ -695,7 +771,8 @@ pub(crate) async fn rows_of(
         let fields = visible_fields(schema.schema());
         drop(schema);
         if let Some(parent) = dp::load(database, &name, |key| field(&fields, key).and_then(Kind::of), tx).await? {
-            let kind = field(&fields, &parent.keys[0]).and_then(Kind::of).unwrap_or(Kind::Text);
+            // The time column: the key's last.
+            let kind = parent.keys.last().and_then(|k| field(&fields, k)).and_then(Kind::of).unwrap_or(Kind::Text);
             parents.push((parent, kind));
         }
     }
@@ -738,7 +815,7 @@ pub(crate) async fn rows_of(
                 let at = |v: Option<i64>| v.map_or(V::N, |v| V::T(analytics::printed(*kind, v)));
                 out.push(vec![
                     t(&parent.name),
-                    t(&parent.keys[0]),
+                    t(parent.keys.last().map_or("", String::as_str)),
                     V::T(options.partition_interval.clone().unwrap_or_else(automatic)),
                     options.retention.as_deref().map_or(V::N, t),
                     V::T(options.columnar_after.clone().unwrap_or_else(|| format!("automatic ({})", analytics::COLUMNAR_AFTER))),
@@ -773,8 +850,11 @@ pub(crate) async fn rows_of(
             }
             for (parent, _) in &parents {
                 let Some(options) = &parent.analytics else { continue };
-                for job in ["retention", "columnar", "column_only"] {
-                    if job == "retention" && options.retention.is_none() || job == "column_only" && options.column_only_after.is_none() {
+                for job in ["retention", "columnar", "column_only", "store"] {
+                    if job == "retention" && options.retention.is_none()
+                        || job == "column_only" && options.column_only_after.is_none()
+                        || job == "store" && options.stored_before(0).is_none()
+                    {
                         continue;
                     }
                     let ran = ran(database.id, &parent.name, job);

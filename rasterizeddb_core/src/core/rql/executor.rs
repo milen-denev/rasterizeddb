@@ -6011,6 +6011,8 @@ fn rewrite_definition(
             })
             .collect(),
         is_immutable: false,
+        // (A columnar table's kind is put back when its rows are rewritten:
+        // `rewrite_rows`.)
         special: crate::core::row::schema::SpecialTable::None,
         ledger_policy: Vec::new(),
         if_not_exists: false,
@@ -6172,6 +6174,11 @@ where
     // guard, or, past it, re-file the table under a second name.
     let canonical = database.resolve_key(table_name);
     let table_name = canonical.as_deref().unwrap_or(table_name);
+    // A columnar table is rewritten as a plain one, whose files take raw
+    // row versions, and is columnar again at the end.
+    #[cfg(feature = "columnar")]
+    let was_columnar =
+        database.schema_view(table_name).is_some_and(|v| v.schema().special == crate::core::row::schema::SpecialTable::Columnar);
     // The rewrite recreates the table's files under its name. A name older
     // builds accepted can be refused by the create; asked after the old files
     // were released, that refusal would lose every row.
@@ -6330,6 +6337,28 @@ where
         // Held already (the family wrote here first); confirmed, so the
         // statement's end keeps it (finding L5).
         database.table_for(table_name, owner(), TableMode::RowExclusive).await?;
+    }
+    #[cfg(feature = "columnar")]
+    if was_columnar && let Some(view) = database.schema_view(table_name) {
+        let mut schema = view.schema().clone();
+        drop(view);
+        if schema.special == crate::core::row::schema::SpecialTable::None {
+            schema.special = crate::core::row::schema::SpecialTable::Columnar;
+            database
+                .reload_atomic(table_name, |old| async move {
+                    let io = old.io_schema.clone();
+                    // The row groups there were are of the rows' old places.
+                    crate::core::columnar::store::forget(&io).await.map_err(|e| e.to_string())?;
+                    schema.rewrite_header(io).await.map_err(|e| e.to_string())
+                })
+                .await
+                .map_err(|failure| format!("\"{table_name}\" was rewritten and could not be made columnar again: {failure}"))?;
+            if let Ok(table_ref) = database.table_for(table_name, owner(), TableMode::AccessExclusive).await
+                && let Some(table) = table_ref.as_ref().clone()
+            {
+                crate::core::columnar::store::refreeze_soon(table.clone());
+            }
+        }
     }
     Ok(())
 }
@@ -21198,6 +21227,24 @@ async fn execute_alter_table_action(
         let row_count = match database.rows_len_held(&plan.table_name).await {
             Ok(len) => len,
             Err(e) => return ddl_error(&e.to_string()),
+        };
+        // A column-only table's rows are in its row groups, which no rewrite
+        // of its row files carries: a column is added to its schema alone
+        // (a group without it reads NULL), after the few rows that wait in
+        // the row files are moved into groups, as this transaction.
+        #[cfg(feature = "columnar")]
+        let row_count = if table.schema.special.is_column_only() && matches!(plan.action, AlterAction::AddColumn { .. }) {
+            if let AlterAction::AddColumn { json, db_type, .. } = &plan.action
+                && (*json || matches!(db_type, crate::core::db_type::DbType::JSONB))
+            {
+                return ddl_error("0A000: a JSON column is not supported on a column-only table");
+            }
+            if let Err(e) = crate::core::columnar::store::move_waiting(&table, tx).await {
+                return ddl_error(&format!("the rows waiting in \"{}\" could not be moved into its row groups: {e}", plan.table_name));
+            }
+            0
+        } else {
+            row_count
         };
         // A schema change is written to storage and the table handle rebuilt
         // from it, because `Table` owns its schema by value.

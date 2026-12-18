@@ -21,6 +21,7 @@ pub mod exec;
 pub mod group;
 pub mod sql;
 pub mod store;
+pub mod crdb;
 pub mod symbols;
 pub mod types;
 
@@ -44,7 +45,11 @@ pub fn admit(table: &str, only: bool, write: &WriteKind<'_>) -> Result<(), Strin
         let what = match write {
             WriteKind::Update => "UPDATE".to_string(),
             WriteKind::InsertOnConflict => "INSERT … ON CONFLICT".to_string(),
-            WriteKind::Alter(clause) if !(clause.starts_with("RENAME") || *clause == "NO-OP") => format!("ALTER TABLE … {clause}"),
+            // A column added with no value for the rows there are changes
+            // the schema alone: a row group without it reads NULL.
+            WriteKind::Alter(clause) if !(clause.starts_with("RENAME") || matches!(*clause, "NO-OP" | "ADD COLUMN NULL")) => {
+                format!("ALTER TABLE … {clause}")
+            }
             _ => String::new(),
         };
         if !what.is_empty() {

@@ -2,7 +2,9 @@
 //! whatever is asked, the three answer alike. And what is a column-only
 //! table's own: what it refuses, a load seen when it commits, rows deleted
 //! all at once, a table made one by `SET ACCESS METHOD`, key reads by index
-//! or by row groups, long text by symbols, groups finished per row group.
+//! or by row groups, long text by symbols, groups finished per row group, a
+//! nullable column added, `uuid` and `inet` columns, an analytics table
+//! partitioned by tenant under time, and rows carried as a `.crdb` file.
 
 use super::correlated_subquery_tests::pg_rows;
 use super::owner_tests::{Session, ok, send, session};
@@ -142,7 +144,10 @@ async fn a_column_only_table_refuses_what_changes_a_row() {
         "UPDATE ro SET qty = 1 WHERE id = 5",
         "DELETE FROM ro WHERE id = 5",
         "CREATE INDEX ro_k ON ro (k)",
-        "ALTER TABLE ro ADD COLUMN z INT",
+        "ALTER TABLE ro ADD COLUMN z INT NOT NULL DEFAULT 4",
+        "ALTER TABLE ro ADD COLUMN z INT DEFAULT 4",
+        "ALTER TABLE ro ADD COLUMN z JSONB",
+        "ALTER TABLE ro DROP COLUMN note",
         "ALTER TABLE ro SET ACCESS METHOD heap",
         "CREATE TABLE ro_bad (id BIGINT PRIMARY KEY) USING column_only",
         "CREATE TABLE ro_bad (id BIGINT UNIQUE) USING column_only",
@@ -276,4 +281,223 @@ async fn groups_by_a_stored_order_key_finish_per_row_group() {
         "SELECT d, count(*) FROM {t} GROUP BY d ORDER BY d LIMIT 30",
     ];
     alike(&db, &mut s, "gr", &["go", "gc"], &queries).await;
+}
+
+const AM: &str = "SELECT a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.relname = '{t}'";
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_column_only_table_takes_a_nullable_column() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    fill(&db, &mut s, "ar", 9_000, 3).await;
+    copy_of(&db, &mut s, "ao", "ar", "column_only").await;
+    // Rows that wait in the row files are there when the column comes.
+    for t in ["ar", "ao"] {
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES {}", row(9_500, 3))).await;
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN z BIGINT")).await;
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN w TEXT")).await;
+    }
+    assert_eq!(one(&db, &mut s, &AM.replace("{t}", "ao")).await, "column_only");
+    assert!(failed(&db, &mut s, "UPDATE ao SET z = 1 WHERE id = 5").await.contains("not supported"));
+    alike(&db, &mut s, "ar", &["ao"], &["SELECT count(*), count(z), count(w), sum(id) FROM {t}"]).await;
+    for t in ["ar", "ao"] {
+        ok(&db, &mut s, &format!("INSERT INTO {t} SELECT id + 100000, k, grp, price, qty, d, flag, name, note, f, id * 2, 'w' || id FROM ar WHERE id BETWEEN 0 AND 3999")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} (id, k, grp, price, qty, d, flag, name, f, z) VALUES (-1, 0, 0, 1, 1, DATE '2025-01-01', 'A', 'n', 1.5, 7)")).await;
+    }
+    alike(
+        &db,
+        &mut s,
+        "ar",
+        &["ao"],
+        &[
+            "SELECT count(*), count(z), count(w), sum(z), min(w), max(w), sum(id) FROM {t}",
+            "SELECT count(*) FROM {t} WHERE z IS NULL",
+            "SELECT id, z, w FROM {t} WHERE z > 7000 ORDER BY id",
+            "SELECT grp, count(z), sum(z) FROM {t} GROUP BY grp ORDER BY grp",
+        ],
+    )
+    .await;
+    alike(&db, &mut s, "ar", &["ao"], &QUERIES[..6]).await;
+    // A columnar table rewritten for a column with a default is one still.
+    ok(&db, &mut s, &format!("CREATE TABLE ac ({COLUMNS}, z BIGINT, w TEXT) USING columnar")).await;
+    ok(&db, &mut s, "INSERT INTO ac SELECT * FROM ar ORDER BY id").await;
+    for t in ["ar", "ac"] {
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN n BIGINT NOT NULL DEFAULT 5")).await;
+        ok(&db, &mut s, &format!("UPDATE {t} SET n = 6 WHERE grp = 2")).await;
+    }
+    assert_eq!(one(&db, &mut s, &AM.replace("{t}", "ac")).await, "columnar");
+    alike(&db, &mut s, "ar", &["ac"], &["SELECT count(*), sum(n), count(z), sum(id) FROM {t}", "SELECT grp, sum(n) FROM {t} GROUP BY grp ORDER BY grp"]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn uuid_and_inet_columns_answer_as_a_row_table() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let columns = "id BIGINT NOT NULL, dev UUID, ip INET, net CIDR, mac MACADDR, empty UUID";
+    let rows = "SELECT i, CASE WHEN i % 7 = 0 THEN NULL ELSE ('00000000-0000-4000-8000-' || lpad((i % 300)::text, 12, '0'))::uuid END, \
+                ('10.' || (i % 3) || '.' || (i % 250) || '.' || (i % 199))::inet, ('10.' || (i % 5) || '.0.0/16')::cidr, \
+                ('08:00:2b:01:02:' || lpad((i % 90)::text, 2, '0'))::macaddr, NULL FROM generate_series(1, 20000) i";
+    for (t, using) in [("ur", ""), ("uc", " USING columnar"), ("uo", " USING column_only")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {t} ({columns}){using}")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} {rows}")).await;
+    }
+    alike(
+        &db,
+        &mut s,
+        "ur",
+        &["uc", "uo"],
+        &[
+            "SELECT count(*), count(dev), count(DISTINCT dev), count(DISTINCT ip), min(dev), max(dev), min(ip), max(ip), count(empty) FROM {t}",
+            "SELECT dev, count(*) FROM {t} GROUP BY dev ORDER BY dev NULLS FIRST LIMIT 20",
+            "SELECT count(*) FROM {t} WHERE dev = '00000000-0000-4000-8000-000000000017'",
+            "SELECT count(*) FROM {t} WHERE dev <> '00000000-0000-4000-8000-000000000017'::uuid",
+            "SELECT count(*) FROM {t} WHERE dev IN ('00000000-0000-4000-8000-000000000001', '00000000-0000-4000-8000-000000000002')",
+            "SELECT count(*) FROM {t} WHERE dev IS NULL",
+            "SELECT count(*) FROM {t} WHERE ip < '10.1.0.0' AND dev > '00000000-0000-4000-8000-000000000100'",
+            "SELECT net, count(*), min(mac), max(mac) FROM {t} GROUP BY net ORDER BY net",
+            "SELECT id, dev, ip, net, mac, empty FROM {t} WHERE id BETWEEN 100 AND 110 ORDER BY id",
+            "SELECT DISTINCT ip FROM {t} WHERE id < 300 ORDER BY ip DESC LIMIT 7",
+            "SELECT dev::text, count(*) FROM {t} WHERE id < 2000 GROUP BY 1 ORDER BY 1 NULLS LAST LIMIT 5",
+            "SELECT a.id, b.id FROM {t} a JOIN {t} b ON a.dev = b.dev WHERE a.id < 30 AND b.id BETWEEN 300 AND 330 ORDER BY 1, 2",
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_analytics_table_by_tenant_under_month_answers_as_a_row_table() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE ANALYTICS TABLE bad (ts TIMESTAMPTZ NOT NULL, t INT) WITH (partitions = 4)",
+        "CREATE ANALYTICS TABLE bad (ts TIMESTAMPTZ NOT NULL, t INT) WITH (partition_by = 't', partitions = 1)",
+        "CREATE ANALYTICS TABLE bad (ts TIMESTAMPTZ NOT NULL, t INT) WITH (partition_by = 't', partitions = 257)",
+        "CREATE ANALYTICS TABLE bad (ts TIMESTAMPTZ NOT NULL, t INT) WITH (partition_by = 'ts')",
+        "CREATE ANALYTICS TABLE bad (ts TIMESTAMPTZ NOT NULL, t DOUBLE PRECISION) WITH (partition_by = 't')",
+        "CREATE ANALYTICS TABLE bad (ts TIMESTAMPTZ NOT NULL, t INT) WITH (partition_by = 'nope')",
+    ] {
+        failed(&db, &mut s, sql).await;
+    }
+    let columns = "ts TIMESTAMPTZ NOT NULL, tenant_id BIGINT, kind TEXT, v BIGINT";
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE te ({columns}) WITH (partition_by = 'tenant_id', partitions = 4, partition_interval = '1 month')")).await;
+    ok(&db, &mut s, &format!("CREATE TABLE tr ({columns})")).await;
+    assert!(failed(&db, &mut s, "ALTER TABLE te SET (partitions = 8)").await.contains("partitions"));
+    let rows = "SELECT TIMESTAMPTZ '2026-01-01 00:00:00+00' + (i * 400 || ' seconds')::interval, CASE WHEN i % 13 = 0 THEN NULL ELSE i % 9 END, \
+                'k' || (i % 4), i FROM generate_series(1, 30000) i";
+    for t in ["te", "tr"] {
+        ok(&db, &mut s, &format!("INSERT INTO {t} {rows}")).await;
+    }
+    let queries = [
+        "SELECT count(*), sum(v), min(ts), max(ts), count(tenant_id) FROM {t}",
+        "SELECT tenant_id, count(*), sum(v) FROM {t} GROUP BY tenant_id ORDER BY tenant_id NULLS FIRST",
+        "SELECT count(*), sum(v) FROM {t} WHERE tenant_id = 3",
+        "SELECT count(*), sum(v) FROM {t} WHERE tenant_id = 3 AND ts >= '2026-02-01' AND ts < '2026-03-01'",
+        "SELECT count(*), sum(v) FROM {t} WHERE tenant_id IN (1, 5) AND ts < '2026-02-10'",
+        "SELECT count(*), sum(v) FROM {t} WHERE tenant_id IS NULL",
+        "SELECT count(*), sum(v) FROM {t} WHERE tenant_id > 6",
+        "SELECT kind, count(*) FROM {t} WHERE ts >= '2026-03-01' GROUP BY kind ORDER BY kind",
+        "SELECT ts, tenant_id, kind, v FROM {t} WHERE v BETWEEN 5000 AND 5010 ORDER BY v",
+    ];
+    alike(&db, &mut s, "tr", &["te"], &queries).await;
+    // A tenant's rows are in one bucket, and every bucket has some.
+    assert_eq!(one(&db, &mut s, "SELECT count(DISTINCT __rdb_bucket(tenant_id, 4)) FROM tr WHERE tenant_id = 3").await, "1");
+    assert_eq!(one(&db, &mut s, "SELECT count(DISTINCT __rdb_bucket(tenant_id, 4)) FROM tr").await, "4");
+    // Rows that change tenant or month move; rows deleted are gone.
+    for t in ["te", "tr"] {
+        ok(&db, &mut s, &format!("UPDATE {t} SET tenant_id = 8 WHERE tenant_id = 2 AND v % 2 = 0")).await;
+        ok(&db, &mut s, &format!("UPDATE {t} SET ts = ts + INTERVAL '40 days' WHERE v < 500")).await;
+        ok(&db, &mut s, &format!("DELETE FROM {t} WHERE tenant_id = 4 AND ts < '2026-02-01'")).await;
+    }
+    alike(&db, &mut s, "tr", &["te"], &queries).await;
+}
+
+/// The pieces of `from`, with `change` done to one of them, as table `to`.
+async fn pieces_changed(db: &Arc<Database>, s: &mut Session, from: &str, to: &str, change: impl Fn(&mut String)) {
+    let pieces = pg_rows(db, s, &format!("SELECT seq, piece FROM {from} ORDER BY seq")).await;
+    ok(db, s, &format!("CREATE TABLE {to} (seq INTEGER PRIMARY KEY, piece BYTEA NOT NULL)")).await;
+    let middle = pieces.len() / 2;
+    for (i, row) in pieces.into_iter().enumerate() {
+        let mut piece = row[1].clone().expect("a piece");
+        if i == middle {
+            change(&mut piece);
+        }
+        ok(db, s, &format!("INSERT INTO {to} VALUES ({}, '{piece}')", row[0].as_deref().expect("a seq"))).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_carries_rows_between_tables() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    fill(&db, &mut s, "fr", 12_000, 3).await;
+    copy_of(&db, &mut s, "fo", "fr", "column_only").await;
+    ok(&db, &mut s, &format!("INSERT INTO fo VALUES {}", row(12_001, 3))).await;
+    ok(&db, &mut s, &format!("INSERT INTO fr VALUES {}", row(12_001, 3))).await;
+    ok(&db, &mut s, "EXPORT CRDB FROM fo INTO fp META 'c0ffee' FILE ID '000102030405060708090a0b0c0d0e0f'").await;
+    alike(&db, &mut s, "fr", &["fo"], &QUERIES[..4]).await;
+    // Into a column-only table of the same columns: the groups as they are.
+    ok(&db, &mut s, &format!("CREATE TABLE fi ({COLUMNS}) USING column_only")).await;
+    ok(&db, &mut s, "IMPORT CRDB INTO fi FROM fp").await;
+    alike(&db, &mut s, "fr", &["fi"], QUERIES).await;
+    // Into a row table with more columns: a default, a NULL, a value set.
+    ok(&db, &mut s, &format!("CREATE TABLE fh ({COLUMNS}, extra TEXT, src TEXT DEFAULT 'dflt', tenant BIGINT NOT NULL, at TIMESTAMPTZ)")).await;
+    ok(&db, &mut s, "IMPORT CRDB INTO fh FROM fp SET (tenant = 9, at = now())").await;
+    alike(&db, &mut s, "fr", &["fh"], QUERIES).await;
+    assert_eq!(
+        pg_rows(&db, &mut s, "SELECT count(*), min(tenant), max(tenant), count(extra), min(src), max(src), count(at) FROM fh").await[0],
+        ["12001", "9", "9", "0", "dflt", "dflt", "12001"].map(|v| Some(v.to_string()))
+    );
+    // Once per table and file id, and not at all when the block is undone.
+    ok(&db, &mut s, &format!("CREATE TABLE f1 ({COLUMNS}) USING column_only")).await;
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "IMPORT CRDB INTO f1 FROM fp ONCE").await;
+    ok(&db, &mut s, "ROLLBACK").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM f1").await, "0");
+    for _ in 0..3 {
+        ok(&db, &mut s, "IMPORT CRDB INTO f1 FROM fp ONCE").await;
+    }
+    alike(&db, &mut s, "fr", &["f1"], &QUERIES[..4]).await;
+    // A file with fewer columns, and one with a column the table lacks.
+    ok(&db, &mut s, "CREATE TABLE fn (id BIGINT NOT NULL, grp INT NOT NULL, note TEXT) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO fn SELECT id, grp, note FROM fr").await;
+    ok(&db, &mut s, "EXPORT CRDB FROM fn INTO fnp").await;
+    ok(&db, &mut s, "CREATE TABLE fw (id BIGINT NOT NULL, k BIGINT, grp INT NOT NULL, note TEXT, later UUID) USING column_only").await;
+    ok(&db, &mut s, "IMPORT CRDB INTO fw FROM fnp").await;
+    alike(&db, &mut s, "fr", &["fw"], &["SELECT count(*), sum(id), sum(grp), count(note), min(note), max(note) FROM {t}"]).await;
+    assert_eq!(one(&db, &mut s, "SELECT count(k) + count(later) FROM fw").await, "0");
+    assert!(failed(&db, &mut s, "IMPORT CRDB INTO fn FROM fp").await.contains("is not a column of"));
+    assert!(failed(&db, &mut s, "IMPORT CRDB INTO fi FROM fnp").await.contains("NOT NULL"));
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM fn").await, "12001");
+    // Out of a row table, through a table made for it.
+    ok(&db, &mut s, "EXPORT CRDB FROM fr INTO frp").await;
+    ok(&db, &mut s, &format!("CREATE TABLE f2 ({COLUMNS}) USING column_only")).await;
+    ok(&db, &mut s, "IMPORT CRDB INTO f2 FROM frp").await;
+    alike(&db, &mut s, "fr", &["f2"], QUERIES).await;
+    // A damaged file is refused whole.
+    pieces_changed(&db, &mut s, "fp", "fbad", |piece| {
+        let at = piece.len() / 2;
+        let was = piece.as_bytes()[at];
+        piece.replace_range(at..at + 1, if was == b'0' { "1" } else { "0" });
+    })
+    .await;
+    pieces_changed(&db, &mut s, "fp", "fcut", |piece| piece.truncate(piece.len() / 4 * 2)).await;
+    ok(&db, &mut s, &format!("CREATE TABLE f3 ({COLUMNS}) USING column_only")).await;
+    for bad in ["fbad", "fcut"] {
+        assert!(failed(&db, &mut s, &format!("IMPORT CRDB INTO f3 FROM {bad}")).await.contains("not a .crdb file"), "{bad}");
+    }
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM f3").await, "0");
+    // Drained: the rows are in the file and out of the table, or neither.
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "EXPORT CRDB FROM fi INTO fd0 DRAIN").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM fi").await, "0");
+    ok(&db, &mut s, "ROLLBACK").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM fi").await, "12001");
+    ok(&db, &mut s, "EXPORT CRDB FROM fi INTO fd1 DRAIN").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM fi").await, "0");
+    ok(&db, &mut s, "IMPORT CRDB INTO fi FROM fd1").await;
+    alike(&db, &mut s, "fr", &["fi"], &QUERIES[..4]).await;
+    ok(&db, &mut s, "EXPORT CRDB FROM fh INTO fd2 DRAIN").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM fh").await, "0");
+    // Nothing made for a statement outlives it.
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM pg_class WHERE relname LIKE 'crdb_stage_%'").await, "0");
 }
