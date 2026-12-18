@@ -171,14 +171,36 @@ pub struct Changes {
     rows_most: std::sync::atomic::AtomicU32,
 }
 
+/// The row group size each table was given, by the name of its schema file:
+/// a table made again (a rewrite, a change of access method) is another
+/// `Table`, and keeps the size.
+static GROUP_SIZES: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, u32>>> = std::sync::LazyLock::new(Default::default);
+
 /// Sets the rows a new row group of `table` ends at; `None` for the
 /// engine's ([`group::rows_most`]).
 pub fn set_rows_most<S: StorageIO>(table: &Table<S>, rows: Option<u32>) {
-    table.columnar_changes.rows_most.store(rows.unwrap_or(0), std::sync::atomic::Ordering::Relaxed);
+    let rows = rows.unwrap_or(0);
+    if table.columnar_changes.rows_most.swap(rows, std::sync::atomic::Ordering::Relaxed) == rows {
+        return;
+    }
+    let mut known = GROUP_SIZES.lock().unwrap_or_else(|e| e.into_inner());
+    if rows == 0 {
+        known.remove(&table.io_schema.get_name());
+    } else {
+        known.insert(table.io_schema.get_name(), rows);
+    }
+    drop(known);
 }
 
 fn rows_most_of<S: StorageIO>(table: &Table<S>) -> usize {
-    match table.columnar_changes.rows_most.load(std::sync::atomic::Ordering::Relaxed) {
+    let mut n = table.columnar_changes.rows_most.load(std::sync::atomic::Ordering::Relaxed);
+    if n == 0 {
+        let known = GROUP_SIZES.lock().unwrap_or_else(|e| e.into_inner());
+        if !known.is_empty() {
+            n = known.get(&table.io_schema.get_name()).copied().unwrap_or(0);
+        }
+    }
+    match n {
         0 => group::rows_most(),
         n => (n as usize).clamp(group::GROUP_ROWS_LEAST, group::GROUP_ROWS),
     }
@@ -410,7 +432,7 @@ pub async fn view<S: StorageIO>(table: &Table<S>, visibility: &Visibility, field
             .filter(|(.., ask)| !ask.is_empty())
             .collect();
         let frozen = state.frozen_slots();
-        let freeze = slots.saturating_sub(frozen) >= worth(state.live().last().map(|g| &**g));
+        let freeze = slots.saturating_sub(frozen) >= worth(state.live().last().map(|g| &**g), rows_most_of(table));
         (groups, ask, frozen, freeze)
     };
     let tail = slots.saturating_sub(frozen);
@@ -570,16 +592,16 @@ impl Cells {
 /// A last group of fewer rows is made again with those that came behind it,
 /// so that a table filled a few rows at a time does not end up in as many
 /// groups.
-fn small() -> u32 {
-    group::rows_most() as u32 / 2
+fn small(most: usize) -> u32 {
+    most as u32 / 2
 }
 
 /// The rows behind the last row group that make a freeze worth it: an eighth
 /// of that group where it is made again, so that all the times it is cost a
 /// few times its rows and no more. Fewer are read from the row file by each
 /// query.
-fn worth(last: Option<&GroupMeta>) -> u64 {
-    (last.filter(|g| g.rows < small()).map_or(0, |g| g.rows as u64) / 8).max(64)
+fn worth(last: Option<&GroupMeta>, most: usize) -> u64 {
+    (last.filter(|g| g.rows < small(most)).map_or(0, |g| g.rows as u64) / 8).max(64)
 }
 
 /// Freezes `table`'s settled rows into row groups, the last ones too when
@@ -705,9 +727,9 @@ async fn freeze_one<S: StorageIO>(table: &Table<S>, all: bool) -> io::Result<(us
         let mut state = table.columnar_changes.state.lock().await;
         state.load(table).await?;
         let last = state.live().last();
-        let least = if all { 1 } else { worth(last.map(|g| &**g)) };
+        let least = if all { 1 } else { worth(last.map(|g| &**g), rows_most_of(table)) };
         let frozen = state.frozen_slots();
-        match last.filter(|g| g.rows < small()) {
+        match last.filter(|g| g.rows < small(rows_most_of(table))) {
             Some(g) => (g.first_slot, frozen, Some(g.id), least),
             None => (frozen, frozen, None, least),
         }

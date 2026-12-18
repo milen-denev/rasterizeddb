@@ -110,4 +110,66 @@ public class LiveFeatureTests(ServerFixture servers)
             await connection.Admin.DropPublicationAsync(slot + "_pub");
         }
     }
+
+    [Fact]
+    public async Task A_crdb_file_carries_rows_out_of_a_table_and_into_another()
+    {
+        await using var connection = await Open();
+        if (connection is null)
+        {
+            return;
+        }
+
+        var from = Table("spool");
+        var into = Table("kept");
+        var path = Path.Combine(Path.GetTempPath(), $"{from}.crdb");
+        await Run(connection, $"CREATE TABLE {from} (id BIGINT NOT NULL, dev UUID, note TEXT) USING column_only");
+        await Run(connection, $"INSERT INTO {from} SELECT i, md5(i::text)::uuid, 'n' || (i % 50) FROM generate_series(1, 30000) i");
+        await Run(connection, $"CREATE TABLE {into} (id BIGINT NOT NULL, dev UUID, note TEXT, site TEXT, taken_at TIMESTAMPTZ) USING column_only");
+        try
+        {
+            var id = Guid.NewGuid();
+            var written = await connection.Admin.ExportCrdbAsync(from, path, new RasterizedDbCrdbExport { Drain = true, Meta = new byte[] { 1, 2, 3 }, FileId = id });
+            Assert.Equal(30000, written.Rows);
+            Assert.Equal(new FileInfo(path).Length, written.Bytes);
+            Assert.Equal(id, written.FileId);
+            Assert.False(File.Exists(path + ".part"));
+            await using (var left = new RasterizedDbCommand($"SELECT count(*) FROM {from}", connection))
+            {
+                Assert.Equal(0L, Convert.ToInt64(await left.ExecuteScalarAsync()));
+            }
+
+            var info = RasterizedDbCrdbFile.Info(path);
+            Assert.Equal((id, 30000L, from), (info.FileId, info.Rows, info.Table));
+            Assert.Equal(new byte[] { 1, 2, 3 }, info.Meta);
+            Assert.Equal(["id", "dev", "note"], info.Columns.Select(c => c.Name));
+            Assert.Equal(written.Sha256, RasterizedDbCrdbFile.Verify(path));
+
+            var options = new RasterizedDbCrdbImport { Once = true }.Set("site", "north").SetNow("taken_at");
+            var taken = await connection.Admin.ImportCrdbAsync(into, path, options);
+            Assert.Equal((30000L, false), (taken.Rows, taken.Repeat));
+            var again = connection.Admin.ImportCrdb(into, path, options);
+            Assert.Equal((0L, true), (again.Rows, again.Repeat));
+            await using var check = new RasterizedDbCommand($"SELECT count(*), sum(id), count(DISTINCT site), count(taken_at) FROM {into}", connection);
+            await using var reader = await check.ExecuteReaderAsync();
+            Assert.True(reader.Read());
+            Assert.Equal((30000L, 450015000L, 1L, 30000L), (Convert.ToInt64(reader.GetValue(0)), Convert.ToInt64(reader.GetValue(1)), Convert.ToInt64(reader.GetValue(2)), Convert.ToInt64(reader.GetValue(3))));
+        }
+        finally
+        {
+            File.Delete(path);
+        }
+
+        // A file that is not one is refused before anything is sent.
+        var junk = Path.Combine(Path.GetTempPath(), $"{from}.junk");
+        await File.WriteAllTextAsync(junk, "not a file of rows");
+        try
+        {
+            await Assert.ThrowsAsync<InvalidDataException>(() => connection.Admin.ImportCrdbAsync(into, junk));
+        }
+        finally
+        {
+            File.Delete(junk);
+        }
+    }
 }

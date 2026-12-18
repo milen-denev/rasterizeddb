@@ -878,10 +878,26 @@ fn partition_section<'a>(
     columns: &'a [crate::app::NewColumn],
     partitioning: &'a crate::app::Partitioning,
 ) -> Element<'a, Message> {
-    use crate::app::{PartitionEdit, PartitionStrategy};
+    use crate::app::{PartitionEdit, TableLayout};
     if flavor != Flavor::Rasterized {
         return Space::new().height(0).into();
     }
+    // How the rows are kept, above how they are spread.
+    let mut layouts = row![text("Storage").size(11).color(theme::TEXT_DIM)].spacing(6).align_y(Center);
+    for layout in TableLayout::ALL {
+        layouts = layouts.push(chip(
+            layout.label(),
+            (partitioning.layout == layout).then_some(0),
+            Some(Message::PartitionForm(PartitionEdit::Layout(layout))),
+        ));
+    }
+    layouts = layouts.push(text(partitioning.layout.hint()).size(10).color(theme::TEXT_FAINT));
+    column![layouts, partition_part(columns, partitioning)].spacing(8).into()
+}
+
+/// The partitioning itself.
+fn partition_part<'a>(columns: &'a [crate::app::NewColumn], partitioning: &'a crate::app::Partitioning) -> Element<'a, Message> {
+    use crate::app::{PartitionEdit, PartitionStrategy};
     let enable = toggle("Partition", partitioning.enabled, |v| {
         Message::PartitionForm(PartitionEdit::Enabled(v))
     });

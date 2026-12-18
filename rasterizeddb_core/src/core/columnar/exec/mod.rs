@@ -788,6 +788,27 @@ fn prepare_expr(e: &mut Expr, ctes: &[Cte], planner: &Planner, ctx: &run::Ctx) -
 
 /// A computed value as a constant of the same type.
 fn to_literal(s: &Scalar, ty: Ty, db: &DbType) -> Expr {
+    // A value carried as its stored bytes is said as its text, of its type:
+    // also a NULL, which keeps the type so.
+    if let Ty::Raw(raw) = ty {
+        let l = match s {
+            Scalar::Str(b) => Literal::Str(match raw {
+                value::Raw::Uuid => crate::core::value_codec::format_uuid(b),
+                value::Raw::Inet => crate::core::value_codec::format_inet(b).unwrap_or_default(),
+                value::Raw::Cidr => crate::core::value_codec::format_cidr(b).unwrap_or_default(),
+                value::Raw::Mac | value::Raw::Mac8 => crate::core::pg_types::format_macaddr(b),
+            }),
+            _ => Literal::Null,
+        };
+        let name = match raw {
+            value::Raw::Uuid => "UUID",
+            value::Raw::Inet => "INET",
+            value::Raw::Cidr => "CIDR",
+            value::Raw::Mac => "MACADDR",
+            value::Raw::Mac8 => "MACADDR8",
+        };
+        return Expr::Cast { expr: Box::new(Expr::Literal(l)), ty: TypeName { name: name.into(), modifiers: Vec::new() } };
+    }
     let l = Expr::Literal(match (s, ty) {
         (Scalar::Null, _) => Literal::Null,
         (Scalar::Bool(b), _) => Literal::Bool(*b),

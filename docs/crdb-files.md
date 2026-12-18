@@ -35,6 +35,38 @@ The same calls work against the embedded engine (`rasterizeddb_embedded`), which
 program writes `.crdb` files without a server: insert into a column-only table, then export
 with `drain`.
 
+## From the C# driver
+
+`RasterizedDb.Data`, on a connection that is not in a transaction:
+
+```csharp
+var written = await connection.Admin.ExportCrdbAsync("events", "events-2026-01.crdb",
+    new RasterizedDbCrdbExport { Drain = true });
+var taken = await other.Admin.ImportCrdbAsync("events", "events-2026-01.crdb",
+    new RasterizedDbCrdbImport { Once = true }.Set("site", "north").SetNow("taken_at"));
+
+RasterizedDbCrdbInfo info = RasterizedDbCrdbFile.Info("events-2026-01.crdb");   // header only
+byte[] sha256 = RasterizedDbCrdbFile.Verify("events-2026-01.crdb");             // reads the whole file
+```
+
+`ExportCrdb` and `ImportCrdb` are the same calls with blocking I/O.
+
+## From the JavaScript client
+
+Node.js, Bun and Deno (the file is on disk), from the package's default entry:
+
+```ts
+import { connect, exportCrdb, importCrdb, crdbInfo, crdbVerify } from 'rasterizeddb';
+
+const written = await exportCrdb(db, 'events', 'events-2026-01.crdb', { drain: true });
+const taken = await importCrdb(other, 'events', 'events-2026-01.crdb',
+  { once: true, set: { site: 'north' }, setNow: ['taken_at'] });
+const info = await crdbInfo('events-2026-01.crdb');
+```
+
+All three clients do the same thing in the same order: the file is written beside its path, checked
+against its hash, synced and renamed, and only then does the transaction commit.
+
 ## The statements
 
 Any client can do what the Rust client does. The file travels as the rows of an ordinary
@@ -83,7 +115,8 @@ stored.
 
 ## Limits
 
-- A table with JSON columns cannot be exported: column-only tables hold none.
+- A JSON or JSONB column travels as its text: the file says `TEXT`. A table that declares the
+  column JSON reads the text back as a document; a column-only table takes it as `TEXT`.
 - The pieces pass through the write-ahead log like any rows, so for the length of the
   transaction the file is stored a second time.
 - A `PUBLISH TO` message is sent after the commit. If the server stops between the two, the

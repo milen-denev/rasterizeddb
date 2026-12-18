@@ -333,10 +333,11 @@ async fn a_column_only_table_takes_a_nullable_column() {
 async fn uuid_and_inet_columns_answer_as_a_row_table() {
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
-    let columns = "id BIGINT NOT NULL, dev UUID, ip INET, net CIDR, mac MACADDR, empty UUID";
+    let columns = "id BIGINT NOT NULL, dev UUID, ip INET, net CIDR, mac MACADDR, empty UUID, mac8 MACADDR8";
     let rows = "SELECT i, CASE WHEN i % 7 = 0 THEN NULL ELSE ('00000000-0000-4000-8000-' || lpad((i % 300)::text, 12, '0'))::uuid END, \
                 ('10.' || (i % 3) || '.' || (i % 250) || '.' || (i % 199))::inet, ('10.' || (i % 5) || '.0.0/16')::cidr, \
-                ('08:00:2b:01:02:' || lpad((i % 90)::text, 2, '0'))::macaddr, NULL FROM generate_series(1, 20000) i";
+                ('08:00:2b:01:02:' || lpad((i % 90)::text, 2, '0'))::macaddr, NULL, \
+                ('08:00:2b:01:02:03:04:' || lpad((i % 70)::text, 2, '0'))::macaddr8 FROM generate_series(1, 20000) i";
     for (t, using) in [("ur", ""), ("uc", " USING columnar"), ("uo", " USING column_only")] {
         ok(&db, &mut s, &format!("CREATE TABLE {t} ({columns}){using}")).await;
         ok(&db, &mut s, &format!("INSERT INTO {t} {rows}")).await;
@@ -359,6 +360,14 @@ async fn uuid_and_inet_columns_answer_as_a_row_table() {
             "SELECT DISTINCT ip FROM {t} WHERE id < 300 ORDER BY ip DESC LIMIT 7",
             "SELECT dev::text, count(*) FROM {t} WHERE id < 2000 GROUP BY 1 ORDER BY 1 NULLS LAST LIMIT 5",
             "SELECT a.id, b.id FROM {t} a JOIN {t} b ON a.dev = b.dev WHERE a.id < 30 AND b.id BETWEEN 300 AND 330 ORDER BY 1, 2",
+            // A subquery's one value of these types, as a constant.
+            "SELECT count(*) FROM {t} WHERE dev = (SELECT dev FROM {t} WHERE id = 8 LIMIT 1)",
+            "SELECT count(*) FROM {t} WHERE dev = (SELECT dev FROM {t} WHERE id = 7)",
+            "SELECT count(*) FROM {t} WHERE dev = (SELECT dev FROM {t} WHERE id = -1)",
+            "SELECT count(*) FROM {t} WHERE ip = (SELECT ip FROM {t} WHERE id = 8) AND net = (SELECT net FROM {t} WHERE id = 8)",
+            "SELECT count(*) FROM {t} WHERE mac >= (SELECT max(mac) FROM {t}) OR mac8 = (SELECT mac8 FROM {t} WHERE id = 9)",
+            "SELECT (SELECT min(dev) FROM {t}), (SELECT max(ip) FROM {t}), (SELECT min(mac8) FROM {t}), (SELECT empty FROM {t} WHERE id = 3)",
+            "SELECT mac8, count(*) FROM {t} WHERE mac8 < '08:00:2b:01:02:03:04:05' GROUP BY mac8 ORDER BY mac8",
         ],
     )
     .await;
@@ -500,4 +509,92 @@ async fn a_file_carries_rows_between_tables() {
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM fh").await, "0");
     // Nothing made for a statement outlives it.
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM pg_class WHERE relname LIKE 'crdb_stage_%'").await, "0");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_analytics_table_keeps_its_row_group_size() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let columns = "ts TIMESTAMPTZ NOT NULL, v BIGINT, k TEXT";
+    for bad in ["10", "1000000", "'many'"] {
+        failed(&db, &mut s, &format!("CREATE ANALYTICS TABLE bad ({columns}) WITH (row_group_size = {bad})")).await;
+    }
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE rg ({columns}) WITH (partition_interval = '1 month', row_group_size = 2048, column_only_after = '1 day')")).await;
+    ok(&db, &mut s, &format!("CREATE TABLE rr ({columns})")).await;
+    for t in ["rg", "rr"] {
+        ok(
+            &db,
+            &mut s,
+            &format!("INSERT INTO {t} SELECT TIMESTAMPTZ '2026-01-05 00:00:00+00' + (i || ' seconds')::interval, i, 'k' || (i % 9) FROM generate_series(1, 20000) i"),
+        )
+        .await;
+    }
+    alike(&db, &mut s, "rr", &["rg"], &["SELECT count(*), sum(v), min(ts), max(ts), count(DISTINCT k) FROM {t}", "SELECT k, count(*) FROM {t} GROUP BY k ORDER BY k"]).await;
+    // 20,000 rows in groups of at most 2,048 are ten groups or more.
+    super::declared_partition_statements::analytics::pass_now(&db).await;
+    alike(&db, &mut s, "rr", &["rg"], &["SELECT count(*), sum(v), min(ts), max(ts), count(DISTINCT k) FROM {t}"]).await;
+    let groups: i64 = one(&db, &mut s, "SELECT sum(row_groups) FROM pg_rdb_columnar_partitions WHERE table_name = 'rg'").await.parse().unwrap();
+    let rows = one(&db, &mut s, "SELECT sum(rows_in_columns) FROM pg_rdb_columnar_partitions WHERE table_name = 'rg'").await;
+    let rows: i64 = rows.parse().unwrap();
+    // (The last rows wait in the row file until there are enough of them.)
+    assert!(rows >= 18_000 && groups >= 9, "{rows} rows in {groups} row groups");
+}
+
+/// A database on disk, for what moves a table to a store.
+async fn on_disk(name: &str) -> (tempfile::TempDir, Arc<Database>) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::new_named(&dir.path().to_string_lossy(), false, name).await);
+    (dir, db)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn column_only_tables_and_partitions_live_on_an_s3_store() {
+    let s3 = crate::core::backup::fake_s3::start();
+    let (dir, db) = on_disk("colstore").await;
+    let mut s = session(&db);
+    crate::core::storage::sql::execute(
+        &format!(
+            "STORAGE ADD STORE cold S3 WITH (ENDPOINT = '{}', REGION = 'us-east-1', BUCKET = 'b', PREFIX = 'cold', \
+             ADDRESSING = 'path', ACCESS_KEY_ID = 'k', SECRET_ACCESS_KEY = 's')",
+            s3.endpoint()
+        ),
+        &db,
+    )
+    .await
+    .unwrap();
+    fill(&db, &mut s, "sr", 9_000, 3).await;
+    copy_of(&db, &mut s, "so", "sr", "column_only").await;
+    crate::core::storage::sql::execute("STORAGE MOVE TABLE so TO 'kv:cold'", &db).await.unwrap();
+    assert!(!s3.keys("b", "cold").is_empty(), "nothing was written to the store");
+    alike(&db, &mut s, "sr", &["so"], QUERIES).await;
+    // Loads, a file out and a file in, on the store.
+    for t in ["sr", "so"] {
+        let values: Vec<String> = (9_000..11_000).map(|i| row(i, 3)).collect();
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES {}", values.join(", "))).await;
+    }
+    alike(&db, &mut s, "sr", &["so"], QUERIES).await;
+    ok(&db, &mut s, "EXPORT CRDB FROM so INTO sp").await;
+    ok(&db, &mut s, &format!("CREATE TABLE s2 ({COLUMNS}) USING column_only")).await;
+    crate::core::storage::sql::execute("STORAGE MOVE TABLE s2 TO 'kv:cold'", &db).await.unwrap();
+    ok(&db, &mut s, "IMPORT CRDB INTO s2 FROM sp").await;
+    alike(&db, &mut s, "sr", &["s2"], QUERIES).await;
+    // An analytics table's old partitions go there by its job.
+    let columns = "ts TIMESTAMPTZ NOT NULL, v BIGINT, k TEXT";
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE sa ({columns}) WITH (partition_interval = '1 month', store = 'cold', store_after = '2 months', column_only_after = '1 day')")).await;
+    ok(&db, &mut s, &format!("CREATE TABLE sb ({columns})")).await;
+    for t in ["sa", "sb"] {
+        ok(
+            &db,
+            &mut s,
+            &format!("INSERT INTO {t} SELECT now() - (i % 200 || ' days')::interval - (i || ' seconds')::interval, i, 'k' || (i % 9) FROM generate_series(1, 8000) i"),
+        )
+        .await;
+    }
+    let before = s3.keys("b", "cold").len();
+    super::declared_partition_statements::analytics::pass_now(&db).await;
+    assert!(s3.keys("b", "cold").len() > before, "no partition was moved to the store");
+    alike(&db, &mut s, "sb", &["sa"], &["SELECT count(*), sum(v), count(DISTINCT k) FROM {t}", "SELECT k, count(*), min(v), max(v) FROM {t} GROUP BY k ORDER BY k"]).await;
+    drop(s);
+    drop(db);
+    crate::core::wal::remove_for(&dir.path().to_string_lossy());
 }

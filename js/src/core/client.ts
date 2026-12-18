@@ -745,6 +745,15 @@ export class Transaction implements Executor {
     return this.client.run<R>(this.conn, toStatement(statement), options);
   }
 
+  /**
+   * Text sent in the simple-query form inside this transaction: the count is
+   * the one the statement's own tag says (`EXPORT 12`, `IMPORT 12`).
+   */
+  script(text: string, options?: Pick<QueryOptions, 'signal' | 'timeout'>): Promise<QueryResult> {
+    if (this.done) return Promise.reject(new RasterizedDbError('usage', 'the transaction has already ended'));
+    return this.client.runSimple(this.conn, { sql: text }, options);
+  }
+
   private savepoints = 0;
 
   /**

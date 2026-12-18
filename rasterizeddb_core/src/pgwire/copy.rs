@@ -879,11 +879,24 @@ where
 async fn settle(database: &Arc<Database>, table: &str) {
     #[cfg(feature = "columnar")]
     {
-        crate::core::columnar::freeze_after_load(database, table).await;
+        let mut names = vec![table.to_string()];
         // A partitioned table's rows are in its partitions.
         if database.declared_partitions.contains(table) {
-            for partition in crate::core::rql::declared_partitions::partition_names(database, table, None).await.unwrap_or_default() {
-                crate::core::columnar::freeze_after_load(database, &partition).await;
+            names.extend(crate::core::rql::declared_partitions::partition_names(database, table, None).await.unwrap_or_default());
+        }
+        for name in names {
+            let column_only = matches!(
+                database.relation(&name),
+                Some(crate::core::database::relation::Relation::Plain(t)) if t.schema.special.is_column_only()
+            );
+            if column_only {
+                // Rows a load left in the row files (one that went statement
+                // by statement) are moved now, not by the next query.
+                if let Err((_, e)) = super::declared_partition_statements::analytics::move_waiting(database, &name).await {
+                    log::debug!("columnar: the rows loaded into {name} wait in its row files: {e}");
+                }
+            } else {
+                crate::core::columnar::freeze_after_load(database, &name).await;
             }
         }
     }

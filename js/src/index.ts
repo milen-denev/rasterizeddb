@@ -9,6 +9,7 @@ import { nodeTransport } from './transport/node.js';
 
 export * from './core.js';
 export { nodeTransport };
+export { exportCrdb, importCrdb, crdbInfo, crdbVerify, type CrdbExport, type CrdbImport, type CrdbExported, type CrdbImported, type CrdbInfo } from './crdb.js';
 
 /**
  * The ORM client: `db.user.findMany(…)`, `db.$queryRaw\`…\``, `db.$transaction(…)`.

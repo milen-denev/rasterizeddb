@@ -48,7 +48,7 @@ pub(crate) const FILES_TABLE: &str = "__rdb_crdb_files";
 const FILES_TABLE_DDL: &str = "CREATE TABLE __rdb_crdb_files (id TEXT PRIMARY KEY, tbl TEXT NOT NULL, file_id TEXT NOT NULL, \
                                row_count BIGINT NOT NULL, sha256 TEXT NOT NULL, taken_at TIMESTAMPTZ NOT NULL)";
 
-type Own = Arc<Table<DbStorageProvider>>;
+pub(crate) type Own = Arc<Table<DbStorageProvider>>;
 
 #[derive(Debug, PartialEq)]
 pub(crate) enum Statement {
@@ -411,19 +411,36 @@ async fn export(
         }
         let fields = visible_fields(&schema);
         let staging = staging_name();
-        let columns: Vec<String> =
-            fields.iter().map(|f| format!("{} {}", quote_ident(&f.name), crate::core::introspect::declared_type(f, &schema))).collect();
+        // A JSON document travels as its text: a column file holds no
+        // documents, and the table that takes the file reads the text back.
+        let typed: Vec<(String, String)> = fields
+            .iter()
+            .map(|f| {
+                let declared = crate::core::introspect::declared_type(f, &schema);
+                let json = declared.to_ascii_uppercase().starts_with("JSON");
+                (quote_ident(&f.name), if json { "TEXT".to_string() } else { declared })
+            })
+            .collect();
+        let columns: Vec<String> = typed.iter().map(|(name, ty)| format!("{name} {ty}")).collect();
         let create = format!("CREATE TABLE {} ({}) USING column_only", quote_ident(&staging), columns.join(", "));
         tri!(run_plain(database, state, &create, true).await?);
-        let names: Vec<String> = fields.iter().map(|f| quote_ident(&f.name)).collect();
+        let names: Vec<String> = typed.iter().map(|(name, _)| name.clone()).collect();
         let names = names.join(", ");
-        let fill = format!("INSERT INTO {} ({names}) SELECT {names} FROM {}", quote_ident(&staging), quote_ident(table));
+        let read: Vec<String> = fields
+            .iter()
+            .zip(&typed)
+            .map(|(f, (name, ty))| {
+                let declared = crate::core::introspect::declared_type(f, &schema);
+                if *ty == declared { name.clone() } else { format!("{name}::text") }
+            })
+            .collect();
+        let fill = format!("INSERT INTO {} ({names}) SELECT {} FROM {}", quote_ident(&staging), read.join(", "), quote_ident(table));
         tri!(run_internal(database, state, &fill).await?.map_err(engine));
         staging
     };
     let from = tri!(plain(database, tx, &source, TableMode::RowExclusive).await);
     let moved = owner::under(&database.transactions, tx, OwnerKind::Block, store::move_waiting(&from, tx)).await;
-    tri!(moved.map_err(io_failure));
+    let moved = tri!(moved.map_err(io_failure));
     let visibility = from.visibility_for(tx);
     let groups = tri!(store::seen(&from, &visibility).await.map_err(io_failure));
     let rows: u64 = groups.iter().map(|g| g.rows as u64).sum();
@@ -483,6 +500,13 @@ async fn export(
                 )));
             }
         }
+    }
+    if direct
+        && moved > 0
+        && let Some(block) = state.transaction.as_mut()
+        && !block.compact_after.iter().any(|t| Arc::ptr_eq(t, &from))
+    {
+        block.compact_after.push(from.clone());
     }
     drop(from);
     if !direct {

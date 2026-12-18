@@ -61,6 +61,24 @@ pub async fn save(spec: SaveSpec, contents: String) -> Result<Option<PathBuf>, S
     Ok(Some(path))
 }
 
+/// Asks where to put a file something else will write: the path chosen, with
+/// the expected extension when none was typed.
+pub async fn pick_save(spec: SaveSpec) -> Option<PathBuf> {
+    let handle = rfd::AsyncFileDialog::new()
+        .set_title(format!("Save {}", spec.kind))
+        .set_file_name(&spec.name)
+        .add_filter(spec.kind, spec.extensions)
+        .save_file()
+        .await?;
+    Some(with_extension(handle.path().to_path_buf(), spec.extensions.first().copied().unwrap_or("txt")))
+}
+
+/// Asks for a file something else will read.
+pub async fn pick_open(kind: &'static str, extensions: &'static [&'static str]) -> Option<PathBuf> {
+    let handle = rfd::AsyncFileDialog::new().set_title(format!("Open {}", kind)).add_filter(kind, extensions).pick_file().await?;
+    Some(handle.path().to_path_buf())
+}
+
 /// Asks for a file and reads it.
 pub async fn open(kind: &'static str, extensions: &'static [&'static str]) -> Result<Option<(PathBuf, String)>, String> {
     let handle = rfd::AsyncFileDialog::new()

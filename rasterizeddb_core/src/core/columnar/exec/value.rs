@@ -65,6 +65,7 @@ pub enum Raw {
     Inet,
     Cidr,
     Mac,
+    Mac8,
 }
 
 impl Raw {
@@ -74,6 +75,7 @@ impl Raw {
             Raw::Inet => DbType::INET,
             Raw::Cidr => DbType::CIDR,
             Raw::Mac => DbType::MACADDR,
+            Raw::Mac8 => DbType::MACADDR8,
         }
     }
 
@@ -85,6 +87,7 @@ impl Raw {
             Raw::Uuid => crate::core::value_codec::parse_uuid(text).map(|b| b.to_vec()),
             Raw::Inet | Raw::Cidr => crate::core::value_codec::parse_inet(text).map(|b| b.to_vec()),
             Raw::Mac => crate::core::pg_types::parse_macaddr::<6>(text).map(|b| b.to_vec()),
+            Raw::Mac8 => crate::core::pg_types::parse_macaddr::<8>(text).map(|b| b.to_vec()),
         }
     }
 }
@@ -124,6 +127,7 @@ pub fn ty_of(db: &DbType) -> Option<Ty> {
         DbType::INET => Ty::Raw(Raw::Inet),
         DbType::CIDR => Ty::Raw(Raw::Cidr),
         DbType::MACADDR => Ty::Raw(Raw::Mac),
+        DbType::MACADDR8 => Ty::Raw(Raw::Mac8),
         _ => return None,
     })
 }

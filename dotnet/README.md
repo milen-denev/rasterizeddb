@@ -193,6 +193,14 @@ foreach (var change in await admin.SlotChangesAsync("search_index", consume: tru
 Every call has a synchronous twin without the `Async` (`admin.Tables()`, `kv.Set(…)`,
 `sessions.TryGet(id)`), which sends with blocking I/O on the calling thread.
 
+### `.crdb` files
+
+`connection.Admin.ExportCrdbAsync(table, path, new RasterizedDbCrdbExport { Drain = true })` writes a
+table's rows to a compressed columnar file, and `ImportCrdbAsync(table, path, new
+RasterizedDbCrdbImport { Once = true })` takes one into a table, each in one transaction on the
+connection. `RasterizedDbCrdbFile.Info(path)` reads a file's header and `Verify(path)` checks it
+against its hash. See `docs/crdb-files.md`.
+
 ## Entity Framework Core
 
 ```csharp

@@ -526,6 +526,12 @@ where
     });
 }
 
+/// One pass of the jobs over `database`, now.
+#[cfg(test)]
+pub(crate) async fn pass_now(database: &Arc<Database>) {
+    pass(database, &mut HashMap::new()).await;
+}
+
 async fn pass(database: &Arc<Database>, frozen: &mut HashMap<(u64, String), (u64, bool)>) {
     rollups::pass(database).await;
     let Ok(tables) = dp::analytics_tables(database).await else { return };

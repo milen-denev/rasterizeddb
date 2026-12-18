@@ -3830,6 +3830,10 @@ struct SessionTransaction {
     /// and dropped with it when it does not.
     #[cfg(feature = "broker")]
     after_commit: Vec<String>,
+    /// Tables whose row files give their room back once the block has
+    /// committed: an export moved or drained the rows that waited in them.
+    #[cfg(feature = "columnar")]
+    compact_after: Vec<declared_partition_statements::crdb::Own>,
     /// What to put `SessionState::synchronous_commit` back to when this block
     /// ends, if a `SET LOCAL` inside it changed the value.
     ///
@@ -15579,6 +15583,8 @@ fn open_block(
         notifies: Vec::new(),
         #[cfg(feature = "broker")]
         after_commit: Vec::new(),
+        #[cfg(feature = "columnar")]
+        compact_after: Vec::new(),
         // A chained block starts fresh: `SET LOCAL` belongs to the block that
         // ran it, and `COMMIT AND CHAIN` carries the characteristics over, not
         // the settings.
@@ -15682,7 +15688,20 @@ async fn commit_block(
     let notifies = std::mem::take(&mut t.notifies);
     #[cfg(feature = "broker")]
     let after_commit = std::mem::take(&mut t.after_commit);
+    #[cfg(feature = "columnar")]
+    let compact_after = std::mem::take(&mut t.compact_after);
     let committed = Box::pin(commit_block_inner(database, state, t)).await;
+    #[cfg(feature = "columnar")]
+    if committed.is_ok() && !compact_after.is_empty() {
+        // Not the commit's to wait for: the rows are dead either way.
+        tokio::spawn(async move {
+            for table in compact_after {
+                if let Err(e) = table.compact().await {
+                    log::debug!("columnar: the row files of an exported table keep the room of the rows moved out of them for now: {e}");
+                }
+            }
+        });
+    }
     // 08007 is a block that committed here and whose peers did not
     // acknowledge it in time: committed, so its notifications go.
     if committed.is_ok() || matches!(committed, Err(("08007", _))) {

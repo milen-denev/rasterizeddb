@@ -14,14 +14,34 @@ const TEXTS: usize = 60;
 const NUMBERS: usize = 60;
 const OTHERS: usize = 40;
 
-fn rss_mb() -> f64 {
+fn field_mb(name: &str) -> f64 {
     let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
     let kb = status
         .lines()
-        .find_map(|l| l.strip_prefix("VmRSS:"))
+        .find_map(|l| l.strip_prefix(name))
         .and_then(|l| l.split_whitespace().next()?.parse::<f64>().ok())
         .unwrap_or(0.0);
     kb / 1024.0
+}
+
+/// Resident memory: all of it, as the system counts it.
+fn rss_mb() -> f64 {
+    field_mb("VmRSS:")
+}
+
+/// The part of it that is the process's own (not pages of mapped files,
+/// which the system takes back when it needs them).
+fn own_mb() -> f64 {
+    field_mb("RssAnon:")
+}
+
+fn dir_mb(dir: &str) -> f64 {
+    fn walk(path: &std::path::Path) -> u64 {
+        std::fs::read_dir(path).map_or(0, |entries| {
+            entries.flatten().map(|e| if e.path().is_dir() { walk(&e.path()) } else { e.metadata().map_or(0, |m| m.len()) }).sum()
+        })
+    }
+    walk(std::path::Path::new(dir)) as f64 / (1 << 20) as f64
 }
 
 #[tokio::main]
@@ -33,7 +53,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let group_rows: u64 = args.next().and_then(|a| a.parse().ok()).unwrap_or(8192);
     println!("start: {:.1} MiB", rss_mb());
 
-    let mut builder = Builder::open(&dir).low_memory().worker_threads(2).query_threads(2).config("analytics.row_group_rows", group_rows.to_string());
+    let mut builder = Builder::open(&dir).low_memory().worker_threads(2).query_threads(2).wal_checkpoint_bytes(16 << 20).config("analytics.row_group_rows", group_rows.to_string());
     if cfg!(not(unix)) {
         builder = builder.password("spool", "change-me");
     }
@@ -94,8 +114,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         peak = peak.max(filled).max(drained);
         bytes += written.bytes;
         rows += written.rows;
-        println!("cycle {cycle:3}: {} rows -> {} bytes; {filled:.1} MiB filled, {drained:.1} MiB drained", written.rows, written.bytes);
         std::fs::remove_file(&path)?;
+        println!(
+            "cycle {cycle:3}: {} rows -> {} bytes; {filled:.1} MiB filled, {drained:.1} MiB drained ({:.1} MiB its own); {:.1} MiB on disk",
+            written.rows,
+            written.bytes,
+            own_mb(),
+            dir_mb(&dir)
+        );
     }
     println!("{rows} rows in {bytes} bytes of files ({:.1} bytes a row); peak {peak:.1} MiB", bytes as f64 / rows.max(1) as f64);
     drop(client);

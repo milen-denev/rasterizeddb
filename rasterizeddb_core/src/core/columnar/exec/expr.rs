@@ -701,6 +701,7 @@ fn cast_named(b: BE, t: &TypeName) -> Result<BE, String> {
         "INET" => (Ty::Raw(Raw::Inet), DbType::INET),
         "CIDR" => (Ty::Raw(Raw::Cidr), DbType::CIDR),
         "MACADDR" => (Ty::Raw(Raw::Mac), DbType::MACADDR),
+        "MACADDR8" => (Ty::Raw(Raw::Mac8), DbType::MACADDR8),
         n => return Err(format!("cast to {n}")),
     };
     if !t.modifiers.is_empty() {
@@ -956,7 +957,7 @@ fn scalar_text(s: &Scalar, ty: Ty) -> String {
             Raw::Uuid => crate::core::value_codec::format_uuid(b),
             Raw::Inet => crate::core::value_codec::format_inet(b).unwrap_or_default(),
             Raw::Cidr => crate::core::value_codec::format_cidr(b).unwrap_or_default(),
-            Raw::Mac => crate::core::pg_types::format_macaddr(b),
+            Raw::Mac | Raw::Mac8 => crate::core::pg_types::format_macaddr(b),
         },
         (Scalar::Str(b), _) => String::from_utf8_lossy(b).into_owned(),
         (Scalar::Int(v), _) => v.to_string(),
