@@ -34,6 +34,8 @@ pub const HEADER_LEN: usize = 24;
 
 /// Dictionary candidates stop counting past this many distinct values.
 pub const DICT_MAX: usize = 1 << 16;
+/// Bytes of text from which a chunk may be written by symbols.
+const SYMBOLS_FROM: usize = 4096;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
@@ -46,6 +48,8 @@ pub enum Encoding {
     Dict = 6,
     /// Doubles with few digits, as integers.
     Decimal = 7,
+    /// Text by a table of symbols ([`super::symbols`]).
+    Symbols = 8,
 }
 
 impl Encoding {
@@ -58,6 +62,7 @@ impl Encoding {
             5 => Encoding::Rle,
             6 => Encoding::Dict,
             7 => Encoding::Decimal,
+            8 => Encoding::Symbols,
             _ => return Err(format!("unknown chunk encoding {b}")),
         })
     }
@@ -70,6 +75,7 @@ impl Encoding {
             Encoding::Rle => "run-length",
             Encoding::Dict => "dictionary",
             Encoding::Decimal => "decimal",
+            Encoding::Symbols => "symbols",
         }
     }
 }
@@ -479,7 +485,9 @@ pub fn encode(class: Class, column: &Column) -> Result<Encoded, String> {
             byte_stats(valid_rows().map(cell), &mut stats);
             let mut p = Vec::new();
             plain_var_payload(offsets, bytes, &mut p);
+            let plain = p.len();
             candidates.push((Encoding::Plain, p));
+            let mut least = plain;
             if let Some((dict, codes)) = dictionary((0..rows).map(cell)) {
                 stats.distinct = dictionary(valid_rows().map(cell)).map(|(d, _)| d.len() as u32);
                 if dict.len() == 1 && stats.nulls == 0 {
@@ -500,7 +508,21 @@ pub fn encode(class: Class, column: &Column) -> Result<Encoded, String> {
                 let cw = bits::width_for(dict.len().saturating_sub(1) as u64);
                 p.push(cw);
                 bits::pack(&codes, cw, &mut p);
+                least = least.min(p.len());
                 candidates.push((Encoding::Dict, p));
+            }
+            // By symbols when that is a good deal smaller: its strings are
+            // put back together to be read.
+            if bytes.len() >= SYMBOLS_FROM && least > plain / 2 && super::symbols::enabled() {
+                let table = super::symbols::Table::train(offsets, bytes);
+                let (at, written) = table.write(offsets, bytes);
+                let mut p = Vec::with_capacity(written.len() + rows + 2100);
+                table.put(&mut p);
+                put_u32(&mut p, bytes.len() as u32);
+                plain_var_payload(&at, &written, &mut p);
+                if p.len() < least - least / 8 {
+                    candidates.push((Encoding::Symbols, p));
+                }
             }
         }
         _ => return Err("column data does not match its class".into()),
@@ -948,7 +970,7 @@ pub fn decode_checked(chunk: &[u8]) -> Result<Column, String> {
                     let codes = r.packed(rows, w)?;
                     codes.into_iter().map(|c| dict.get(c as usize).copied().ok_or("dictionary code out of range")).collect::<Result<_, _>>()?
                 }
-                Encoding::Decimal => return Err("an integer column as decimals".into()),
+                Encoding::Decimal | Encoding::Symbols => return Err("an integer column as decimals or symbols".into()),
             };
             if vals.len() != rows {
                 return Err("column chunk decoded to the wrong row count".into());
@@ -1004,6 +1026,14 @@ pub fn decode_checked(chunk: &[u8]) -> Result<Column, String> {
             }
             Encoding::Plain => {
                 let (offsets, bytes) = r.var_values(rows)?;
+                Data::Var { offsets, bytes }
+            }
+            Encoding::Symbols => {
+                let (table, used) = super::symbols::Table::read(&r.buf[r.at..])?;
+                r.take(used)?;
+                let raw = r.u32()? as usize;
+                let (at, written) = r.var_layout(rows)?;
+                let (offsets, bytes) = table.strings(&at, &r.buf[written], raw)?;
                 Data::Var { offsets, bytes }
             }
             Encoding::Dict => {
@@ -1205,7 +1235,7 @@ pub fn decode_ints(chunk: &[u8]) -> Result<Option<(Vec<i64>, Option<Validity>)>,
     };
     let vals: Vec<i64> = match h.encoding {
         // Doubles, read by [`FloatReader`].
-        Encoding::Decimal => return Ok(None),
+        Encoding::Decimal | Encoding::Symbols => return Ok(None),
         Encoding::Const => match fits(r.i128()?) {
             Some(v) => vec![v; rows],
             None => return Ok(None),
@@ -1611,7 +1641,7 @@ impl<'a> IntReader<'a> {
                 let packed = r.take(bits::packed_len(rows - 1, w))?;
                 IntKind::Delta(Steps { packed, w, min, first, rows, from: 0, noted: Default::default() })
             }
-            Encoding::Decimal => return Ok(None),
+            Encoding::Decimal | Encoding::Symbols => return Ok(None),
         };
         Ok(Some(IntReader { rows, validity, kind }))
     }

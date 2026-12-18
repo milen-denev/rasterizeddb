@@ -21,6 +21,7 @@ pub mod exec;
 pub mod group;
 pub mod sql;
 pub mod store;
+pub mod symbols;
 pub mod types;
 
 use crate::core::ledger_hooks::WriteKind;
