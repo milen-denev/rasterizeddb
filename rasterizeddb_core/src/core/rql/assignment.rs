@@ -17,8 +17,9 @@
 use crate::core::database::Database;
 
 tokio::task_local! {
-    /// Set around a session of a front end whose SQL converts on assignment.
-    pub(crate) static IMPLICIT_ASSIGNMENT: ();
+    /// `true` around a session of a front end whose SQL converts on
+    /// assignment.
+    pub(crate) static IMPLICIT_ASSIGNMENT: bool;
 }
 
 /// The same, as a parameter of the session: a front-end node's sessions run
@@ -70,7 +71,7 @@ fn assignable(from: i64, to: i64) -> bool {
 /// statement.
 pub(crate) fn refusal(database: &Database, stmt: &str) -> Option<String> {
     let head = stmt.trim_start();
-    if !crate::core::sql_scan::starts_with_keyword(head, "INSERT") || IMPLICIT_ASSIGNMENT.try_with(|_| ()).is_ok() {
+    if !crate::core::sql_scan::starts_with_keyword(head, "INSERT") || IMPLICIT_ASSIGNMENT.try_with(|on| *on).unwrap_or(false) {
         return None;
     }
     let without_returning = crate::core::rql::lexer_ir::returning_split(head).map_or(head, |(h, _)| h);
