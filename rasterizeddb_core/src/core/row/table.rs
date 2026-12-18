@@ -2600,6 +2600,7 @@ impl<S: StorageIO> Table<S> {
     /// has written as row groups.
     #[cfg(feature = "columnar")]
     pub(crate) async fn delete_waiting_rows(&self, deleted_by: TxId, visibility: Visibility) -> Result<u64> {
+        self.data()?;
         let fetch = Self::build_full_row_fetch(&self.schema.fields);
         self.delete_rows_stamping("", fetch, None, deleted_by, Some(visibility), None).await
     }

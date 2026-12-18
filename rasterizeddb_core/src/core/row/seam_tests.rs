@@ -57,6 +57,13 @@ const SCHEMA_ONLY: &[&str] = &[
     "dead_stamps",
     "in_place_column_updates",
     "is_shell",
+    // The columnar result cache's mark and a load's notice of a write:
+    // atomics and caches on `Table`, none on its data.
+    "unchanged_mark",
+    "mark_unchanged",
+    "note_columnar_write",
+    // A loaded row's text lengths, held to the schema's limits.
+    "hold_loaded",
     // Whether a clause fixes a key by equality: read from the clause and
     // the schema, never from the data, and false for a shell.
     "pins_key_by_equality",
@@ -103,6 +110,8 @@ const CALLED_ON_SHELL: &[&str] = &[
     "vacuum_enabled",
     "set_vacuum_enabled",
     "locate_row_by_id",
+    "reading",
+    "delete_waiting_rows",
     "filters_ready",
     "wait_indexes_ready",
     "wait_filters_ready",
@@ -274,7 +283,16 @@ fn public_methods(src: &str) -> Vec<Method> {
                         || params.starts_with("mut self");
                     if public && has_self {
                         let body = &code[body_open + 1..body_close];
-                        let first = body.split(';').next().unwrap_or("").trim().to_string();
+                        // A column-only table's refusal (`row_reads`,
+                        // `row_writes`) reads the schema alone and may
+                        // stand before the check: the statement after it
+                        // is then the one held to the rule.
+                        let mut parts = body.split(';').map(str::trim);
+                        let mut first = parts.next().unwrap_or("");
+                        if first == "self.row_reads()?" || first == "self.row_writes()?" {
+                            first = parts.next().unwrap_or("");
+                        }
+                        let first = first.to_string();
                         methods.push(Method { name, first });
                     }
                     k = body_close + 1;
@@ -482,6 +500,11 @@ async fn a_shell_refuses_every_data_method() {
     expect("vacuum_enabled", unit(shell.vacuum_enabled()));
     expect("set_vacuum_enabled", unit(shell.set_vacuum_enabled(true)));
     expect("locate_row_by_id", unit(shell.locate_row_by_id(1).await));
+    #[cfg(feature = "columnar")]
+    {
+        expect("reading", unit(shell.reading()));
+        expect("delete_waiting_rows", unit(shell.delete_waiting_rows(1, vis()).await));
+    }
     expect("filters_ready", unit(shell.filters_ready()));
     expect("wait_indexes_ready", unit(shell.wait_indexes_ready(std::time::Duration::from_millis(1)).await));
     // No error to give: a shell holds nothing resident.

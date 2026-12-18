@@ -3039,6 +3039,9 @@ mod tests {
                     if tx as usize >= cap - 1024 {
                         full.store(true, Ordering::Relaxed);
                         m.abort(tx);
+                        // In the model as well: the last pass below reads
+                        // every id up to the next one.
+                        model[tx as usize].store(2, Ordering::Release);
                         break;
                     }
                     let roll = xorshift(&mut rng) % 1000;
