@@ -11243,8 +11243,13 @@ pub(crate) fn rewrite_statement_text<'a>(
         Some(Err(refusal)) => return Err(refusal),
         None => {}
     }
+    // `ORDER BY x` with two output columns called `x` (`rql::output_names`).
+    if let Some(message) = crate::core::rql::output_names::ambiguous(&stmt, &|name| relation_column_names(database, name)) {
+        return Err(("42702", message));
+    }
     // ROLLUP, CUBE and GROUPING SETS as the UNION ALL of their grouping
-    // sets' queries (`core::rql::grouping_sets`).
+    // sets' queries, and a window over groups over a derived table of them
+    // (`core::rql::grouping_sets`).
     match crate::core::rql::grouping_sets::rewrite_statement(&stmt) {
         Some(Ok(text)) => take(&mut stmt, Some(text)),
         Some(Err(refusal)) => return Err(refusal),
@@ -11828,6 +11833,14 @@ where
         }
         None => stmt,
     };
+    // An `INSERT … SELECT` of a column its target does not take, refused
+    // from the types (`rql::assignment`).
+    if !state.view_internal
+        && let Some(message) = crate::core::rql::assignment::refusal(database, stmt)
+        && !show_parameter(state, crate::core::rql::assignment::IMPLICIT_PARAMETER).is_some_and(|v| v.trim_matches('\'') == "on")
+    {
+        return fail_statement(state, stream, "42804", &message).await;
+    }
     // `ALTER VIEW v OWNER TO r` and `ALTER SEQUENCE s OWNER TO r`, which
     // `pg_dump` writes after each: the privilege statement they are, before
     // the view and sequence statements, which read only their own `ALTER`
@@ -14770,6 +14783,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // and the message answered XX000 (0A000 from a derived table).
     if (raw.starts_with("column reference \"") && raw.ends_with("\" is ambiguous"))
         || (has("column ") && has(" is ambiguous; qualify"))
+        || ((raw.starts_with("order by \"") || raw.starts_with("group by \"")) && raw.ends_with("\" is ambiguous"))
     {
         return "42702";
     }
@@ -14830,6 +14844,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         || has("cannot be cast automatically to type")
     {
         return "42804";
+    }
+    // A set operation sorted by what is no column of its result.
+    if has("must name a column of the union's result") {
+        return "0A000";
     }
     // A set operation over two type families (`set_ops`): "UNION types text
     // and bigint cannot be matched", also under the name of the CTE or the

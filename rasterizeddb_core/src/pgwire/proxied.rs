@@ -472,6 +472,7 @@ impl PgBridge {
             }
         };
         let session = ROOM_GIVEN.scope(room_given, session);
+        let session = crate::core::rql::assignment::IMPLICIT_ASSIGNMENT.scope((), session);
         if lenient_booleans {
             tokio::spawn(PEER_WATCH.scope(
                 watch,
@@ -832,10 +833,15 @@ impl PgBridge {
                     bridge.pid = i32::from_be_bytes(body[0..4].try_into().unwrap());
                     bridge.key = i32::from_be_bytes(body[4..8].try_into().unwrap());
                 }
-                b'Z' => return Ok(bridge),
+                b'Z' => break,
                 _ => {}
             }
         }
+        // The session runs on the cluster, where the local bridge's
+        // `IMPLICIT_ASSIGNMENT` does not reach.
+        bridge.query(&format!("SET {} = on", crate::core::rql::assignment::IMPLICIT_PARAMETER));
+        while bridge.next().await.map_err(OpenRefused::Io)?.tag != b'Z' {}
+        Ok(bridge)
     }
 
     /// Whether a transaction block is open (or failed and not yet closed).

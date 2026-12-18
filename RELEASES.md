@@ -2,11 +2,25 @@
 
 ## 1.2.9 (not released)
 
+### Wrong answers and rows, now right
+
+- **`INSERT … SELECT` of constants stored its own SQL as a value.** With no `FROM`, everything after the first item was taken for it: `INSERT INTO t (name) SELECT 'a' UNION ALL SELECT 'b'` stored the one row `a' UNION ALL SELECT 'b`, `SELECT 'a' AS name` stored `'a' AS name`, and `SELECT 'a' LIMIT 0` stored a row. If you have used such a statement, look for rows holding the words of it.
+- **`numeric` values read through a `UNION` in a derived table or a `WITH` could be wrong by a power of ten**, with no error: `SELECT * FROM (SELECT sum(price) … WHERE id > (SELECT min(id) …) UNION ALL …) q` gave 34.00 as 0.0000034. It needed a computed `numeric` column (an aggregate, an expression) and a subquery used as a value in a branch's `WHERE`; a `ROLLUP`, `CUBE` or `GROUPING SETS` in a derived table counts as such a `UNION`.
+- **`SELECT DISTINCT` with `ROLLUP`, `CUBE` or `GROUPING SETS` kept duplicates**: each set was made distinct by itself. A select list with no key and no aggregate (`SELECT GROUPING(g) … GROUP BY ROLLUP (g)`) had a row for each row of the table in the set that groups by nothing.
+- **A window over a column that is neither grouped nor in an aggregate answered NULL** (`rank() OVER (PARTITION BY v) … GROUP BY g`). It is refused (42803), as in PostgreSQL.
+
 ### A wrong answer, now an error
 
 - **A row that could not be read was left out of the answer.** A query that matched a row and then failed to read its other columns (a disk error, a damaged row) wrote a line to the server's log and answered one row short, with no error; an `UPDATE` or `DELETE` passed such a row by. The statement fails now.
 - **An `UPDATE` passed by a row it matched and then could not read**, and counted one row fewer. It fails now.
 - **An `UPDATE` to a value over the size limit answered `UPDATE 0`**, and an upsert of one over an existing row `INSERT 0 0`, and the old value stayed. Both fail with `54000`, as an `INSERT` of one does.
+
+### Grouping and sorting
+
+- **A window function takes aggregates and expressions over groups**: `rank() OVER (PARTITION BY length(g) ORDER BY sum(v))`, `100 * sum(v) / sum(sum(v)) OVER ()`, `lag(count(*)) OVER (ORDER BY g)`, also over the groups of a `ROLLUP`. It was `Column 'sum(v)' not found in schema`.
+- **A query with grouping sets may be sorted by any expression** (`ORDER BY GROUPING(g), g`), may compute with its keys (`coalesce(g, 'all')`), and may name them by position or output name.
+- **`ORDER BY x` with two different output columns called `x` is refused** (42702), as in PostgreSQL. It sorted by the first. `GROUP BY x` the same, where no input column is called so.
+- **`INSERT … SELECT` of a column whose type the target does not take is refused before it runs** (42804): a text column into an integer one, for example. It failed only on the first text that was no number (22P02), and otherwise stored the rows. Write the cast (`SELECT s::int`). MySQL and SQL Server clients keep their implicit conversion.
 
 ### Native protocol
 
@@ -32,6 +46,10 @@
 - **The server gives back the memory of a large value once it is written.** After two writes of 100 MB it held 500 MB that nothing used, for up to half a minute, and the next large statement could end it.
 - **A large value in `decode($1, 'hex')` or `'base64'` costs what a binary one does.** 36 MB took 1.6 GB, more than was set aside for it, and ended a server of 2 GB; a plain write of it takes 240 MB now. What other statements with a large text need is set higher as well, and when the server passes its memory limit all the same, the statement with the large text is ended, not the small ones beside it.
 - **One value may be 256 MiB**, was 64. A server of 1.2.8 or older cannot read a row with a value over 64 MiB, so store none before you are sure that you will not go back. Between replicated nodes one transaction still holds 32 MiB of statement text, about 16 MiB of `bytea`.
+
+### Rust client
+
+- **The statement after an answer over `max_message_size` is sent on a new connection.** It could be put on the one just given up, and failed with `ConnectionClosed`.
 
 ### Full-text search
 

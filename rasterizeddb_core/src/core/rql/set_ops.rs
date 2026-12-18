@@ -156,9 +156,9 @@ pub fn branch_types(
         return constants.into_iter().map(|(t, _)| t).collect();
     }
     let mut types = crate::core::rql::cte::declared_item_types_among(branch, database, relations);
-    if let Some(own) = crate::core::rql::lexer_s1::recognize_query_purpose(branch)
-        .and_then(|p| crate::core::rql::executor::query_output_types(&p, database, in_later_branch))
-    {
+    if let Some(own) = crate::core::rql::executor::of_select_list(branch, |p| {
+        crate::core::rql::executor::query_output_types(p, database, in_later_branch)
+    }) {
         types.resize(types.len().max(own.len()), None);
         for (at, t) in own.into_iter().enumerate() {
             if types[at].is_none() {
@@ -1197,7 +1197,7 @@ fn resolve_sort(clause: &str, names: &[Option<String>]) -> Result<Vec<SortKey>, 
                         token
                     ));
                 }
-                _ => return Err(format!("ORDER BY '{}' is ambiguous", token)),
+                _ => return Err(format!("ORDER BY \"{}\" is ambiguous", token.trim_matches('"'))),
             }
         };
         keys.push(SortKey {

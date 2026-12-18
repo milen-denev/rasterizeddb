@@ -12,6 +12,11 @@
 //! in a grouped select list); `GROUPING(…)` is the branch's constant. The
 //! `WHERE` and `HAVING` stay with every branch; `ORDER BY`, `LIMIT` and
 //! `OFFSET` apply to the whole, as PostgreSQL applies them.
+//!
+//! A window function, a `DISTINCT` or a sort by an expression reads the rows
+//! of every set together, so such a query is first made one over a derived
+//! table of its groups (`grouped_select`), as a window over an ordinary
+//! `GROUP BY` is.
 
 use crate::core::rql::join::find_keyword;
 
@@ -139,13 +144,105 @@ fn element_sets(element: &str) -> Result<Vec<Vec<String>>, Refusal> {
     Ok(vec![vec![e.to_string()]])
 }
 
+/// Whether two grouping expressions are the same key: the same text, or one
+/// column written with its relation and without it.
+fn same_key(a: &str, b: &str) -> bool {
+    let (a, b) = (normalize(a), normalize(b));
+    if a == b {
+        return true;
+    }
+    let bare = |t: &str| crate::core::rql::window_join::is_bare_reference(t);
+    let split = |t: &str| t.rsplit_once('.').map(|(q, c)| (q.to_string(), c.to_string()));
+    bare(&a)
+        && bare(&b)
+        && match (split(&a), split(&b)) {
+            (Some((_, c)), None) => c == b,
+            (None, Some((_, c))) => c == a,
+            _ => false,
+        }
+}
+
+/// `text` with every key of `absent` read outside an aggregate's arguments
+/// as a NULL of the key's type.
+fn nulls_for(text: &str, absent: &[&str]) -> String {
+    if absent.is_empty() {
+        return text.to_string();
+    }
+    let bytes = text.as_bytes();
+    let word = |b: u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'$') || b >= 0x80;
+    let mut out = String::with_capacity(text.len());
+    let mut copied = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\'' {
+            i = crate::core::sql_scan::skip_quoted(bytes, i).unwrap_or(bytes.len()).max(i + 1);
+            continue;
+        }
+        // A subquery's names are its own.
+        if bytes[i] == b'('
+            && ["SELECT", "WITH", "VALUES"]
+                .iter()
+                .any(|k| crate::core::sql_scan::starts_with_keyword(text[i + 1..].trim_start(), k))
+        {
+            i = crate::core::rql::expr::matching_paren(text, i).map_or(bytes.len(), |c| c + 1);
+            continue;
+        }
+        let starts = i == 0 || !(word(bytes[i - 1]) || bytes[i - 1] == b'.');
+        if !starts {
+            i += 1;
+            continue;
+        }
+        // A key that is an expression, as written.
+        let whole = absent.iter().find(|k| {
+            !crate::core::rql::window_join::is_bare_reference(k)
+                && text.get(i..i + k.len()).is_some_and(|t| t.eq_ignore_ascii_case(k))
+                && !bytes.get(i + k.len()).is_some_and(|b| word(*b))
+        });
+        if let Some(key) = whole {
+            out.push_str(&text[copied..i]);
+            out.push_str(&format!("max(CASE WHEN FALSE THEN {key} END)"));
+            i += key.len();
+            copied = i;
+            continue;
+        }
+        let quoted = bytes[i] == b'"';
+        if !quoted && !(word(bytes[i]) && !bytes[i].is_ascii_digit()) {
+            i += 1;
+            continue;
+        }
+        let part_end = |at: usize| match bytes.get(at) {
+            Some(b'"') => crate::core::sql_scan::skip_quoted(bytes, at).unwrap_or(bytes.len()),
+            _ => at + bytes[at..].iter().take_while(|b| word(**b)).count(),
+        };
+        let mut end = part_end(i);
+        if bytes.get(end) == Some(&b'.') && bytes.get(end + 1).is_some() {
+            end = part_end(end + 1);
+        }
+        let name = &text[i..end];
+        let next = end + (text[end..].len() - text[end..].trim_start().len());
+        if !quoted && bytes.get(next) == Some(&b'(') {
+            // An aggregate reads the rows, whatever they are grouped by.
+            let folds = super::distinct_on::AGGREGATES.iter().any(|a| name.eq_ignore_ascii_case(a));
+            i = if folds { crate::core::rql::expr::matching_paren(text, next).map_or(bytes.len(), |c| c + 1) } else { next + 1 };
+            continue;
+        }
+        if let Some(key) = absent.iter().find(|k| crate::core::rql::window_join::is_bare_reference(k) && same_key(k, name)) {
+            out.push_str(&text[copied..i]);
+            out.push_str(&format!("max(CASE WHEN FALSE THEN {key} END)"));
+            copied = end;
+        }
+        i = end.max(i + 1);
+    }
+    out.push_str(&text[copied..]);
+    out
+}
+
 /// The statement with each query in it that has grouping sets, itself or one
 /// nested at any depth (a derived table, a `WITH`, an arm of a `UNION`, the
 /// query of an `INSERT` or a `CREATE TABLE AS`), as the `UNION ALL` of its
 /// sets' queries; `None` when there is none.
 pub(crate) fn rewrite_statement(sql: &str) -> Option<Result<String, Refusal>> {
-    let has = |w: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(sql, w);
-    if !(has(b"rollup") || has(b"cube") || has(b"grouping")) {
+    if !concerns(sql) {
         return None;
     }
     // The queries inside parentheses first: what each becomes stays inside.
@@ -189,6 +286,33 @@ pub(crate) fn rewrite_statement(sql: &str) -> Option<Result<String, Refusal>> {
         Some((_, Some(Err(refusal)))) => Some(Err(refusal)),
         _ => changed.then_some(Ok(text)),
     }
+}
+
+/// Whether `sql` may have grouping sets or a window over groups.
+fn concerns(sql: &str) -> bool {
+    let has = |w: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(sql, w);
+    has(b"rollup") || has(b"cube") || has(b"grouping") || has(b"over") && find_window(sql)
+}
+
+/// Whether `OVER (` stands anywhere in `sql`, quoted text aside.
+fn find_window(sql: &str) -> bool {
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if matches!(bytes[i], b'o' | b'O')
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+            && crate::core::sql_scan::starts_with_keyword(&sql[i..], "OVER")
+            && sql[i + 4..].trim_start().starts_with('(')
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// [`rewrite_query`] over each arm of a set operation, an arm that becomes
@@ -240,11 +364,14 @@ fn rewrite_arms(sql: &str) -> Option<Result<String, Refusal>> {
 /// One query as the `UNION ALL` of its grouping sets' queries; `None` when
 /// its `GROUP BY` has none of them.
 fn rewrite_query(sql: &str) -> Option<Result<String, Refusal>> {
-    let has = |w: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(sql, w);
-    if !(has(b"rollup") || has(b"cube") || has(b"grouping")) {
+    if !concerns(sql) {
         return None;
     }
     let t = sql.trim().trim_end_matches(';').trim_end();
+    if let Some(over_groups) = super::grouped_select::rewrite(t) {
+        // Its grouping sets are in the derived table now.
+        return Some(rewrite_statement(&over_groups).unwrap_or(Ok(over_groups)));
+    }
     if !t.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT"))
         || find_keyword(t, "UNION", 0).is_some()
     {
@@ -260,7 +387,18 @@ fn rewrite_query(sql: &str) -> Option<Result<String, Refusal>> {
     .min()
     .unwrap_or(after_group.len());
     let spec = after_group[..group_end].trim();
-    let elements: Vec<&str> = crate::core::sql_scan::split_top_level(spec, b',');
+    // The select list, for a key that is an output name or position.
+    let from = match find_keyword(t, "FROM", 0) {
+        Some(f) if f < group => f,
+        _ => return None,
+    };
+    let list = &t[6..from];
+    let items: Vec<&str> = crate::core::sql_scan::split_top_level(list, b',');
+    let aliased: Vec<(&str, Option<String>)> =
+        items.iter().map(|i| crate::core::rql::lexer_query::split_alias(i.trim())).collect();
+    let named: Vec<(Option<&str>, &str)> = aliased.iter().map(|(e, a)| (a.as_deref(), *e)).collect();
+    let spec = super::grouped_select::resolve_keys(spec, &named);
+    let elements: Vec<&str> = crate::core::sql_scan::split_top_level(&spec, b',');
     let special = |e: &str| {
         let u = e.trim().to_ascii_uppercase();
         (u.starts_with("ROLLUP") || u.starts_with("CUBE")) && u.contains('(')
@@ -281,7 +419,7 @@ fn rewrite_query(sql: &str) -> Option<Result<String, Refusal>> {
             for option in &options {
                 let mut set = base.clone();
                 for item in option {
-                    if !set.iter().any(|s| normalize(s) == normalize(item)) {
+                    if !set.iter().any(|s| same_key(s, item)) {
                         set.push(item.clone());
                     }
                 }
@@ -300,7 +438,7 @@ fn rewrite_query(sql: &str) -> Option<Result<String, Refusal>> {
     let mut keys: Vec<String> = Vec::new();
     for set in &sets {
         for item in set {
-            if !keys.iter().any(|k| normalize(k) == normalize(item)) {
+            if !keys.iter().any(|k| same_key(k, item)) {
                 keys.push(item.clone());
             }
         }
@@ -313,16 +451,13 @@ fn rewrite_query(sql: &str) -> Option<Result<String, Refusal>> {
         .unwrap_or(rest.len());
     let having = rest[..having_end].trim();
     let tail = rest[having_end..].trim();
-    let from = match find_keyword(t, "FROM", 0) {
-        Some(f) if f < group => f,
-        _ => return None,
-    };
-    let list = &t[6..from];
     let body = t[from..group].trim();
-    let items: Vec<&str> = crate::core::sql_scan::split_top_level(list, b',');
     let mut branches = Vec::with_capacity(sets.len());
     for set in &sets {
-        let grouped = |e: &str| set.iter().any(|s| normalize(s) == normalize(e));
+        let grouped = |e: &str| set.iter().any(|s| same_key(s, e));
+        // The keys this set does not group by: NULL wherever an expression
+        // reads one (`coalesce(g, 'all')`).
+        let absent: Vec<&str> = keys.iter().map(String::as_str).filter(|k| !grouped(k)).collect();
         let rewrite = |text: &str| -> String {
             let mut out = text.to_string();
             // `GROUPING(a, b)`: bit set for each key this set does not group.
@@ -341,13 +476,13 @@ fn rewrite_query(sql: &str) -> Option<Result<String, Refusal>> {
                 }
                 out = format!("{}{}{}", &out[..at], bits, &out[end..]);
             }
-            out
+            nulls_for(&out, &absent)
         };
         let selected: Vec<String> = items
             .iter()
             .map(|item| {
                 let (expr, alias) = crate::core::rql::lexer_query::split_alias(item.trim());
-                let is_key = keys.iter().any(|k| normalize(k) == normalize(expr));
+                let is_key = keys.iter().any(|k| same_key(k, expr));
                 if is_key && !grouped(expr) {
                     let name = alias
                         .clone()
@@ -358,19 +493,29 @@ fn rewrite_query(sql: &str) -> Option<Result<String, Refusal>> {
                         crate::core::rql::views::quote_ident(&name)
                     )
                 } else {
-                    rewrite(item.trim())
+                    // Named as the item is named: what is written in its
+                    // place may be named otherwise.
+                    let written = rewrite(expr.trim());
+                    if written == expr.trim() {
+                        return item.trim().to_string();
+                    }
+                    let name = alias.clone().unwrap_or_else(|| super::distinct_on::figure_name(expr));
+                    format!("{written} AS {}", crate::core::rql::views::quote_ident(&name))
                 }
             })
             .collect();
-        let mut branch = format!("SELECT {} {}", selected.join(", "), body);
-        if !set.is_empty() {
-            branch.push_str(&format!(" GROUP BY {}", set.join(", ")));
-        }
-        if !having.is_empty() {
-            branch.push(' ');
-            branch.push_str(&rewrite(having));
-        }
-        branches.push(branch);
+        let having = if having.is_empty() { String::new() } else { format!(" {}", rewrite(having)) };
+        let list = selected.join(", ");
+        branches.push(if !set.is_empty() {
+            format!("SELECT {list} {body} GROUP BY {}{having}", set.join(", "))
+        } else if super::distinct_on::calls_an_aggregate(&list) {
+            format!("SELECT {list} {body}{having}")
+        } else {
+            // The empty set is one group, and nothing in the list says so:
+            // `SELECT GROUPING(g) … GROUP BY ROLLUP (g)` was a row for
+            // each row of the table.
+            format!("SELECT {list} FROM (SELECT count(*) AS __n {body}{having}) __total")
+        });
     }
     let mut out = branches.join(" UNION ALL ");
     if !tail.is_empty() {
@@ -421,7 +566,7 @@ mod tests {
         assert_eq!(c.matches("UNION ALL").count(), 3);
         // The set grouping by `b` alone marks `a` not grouped: bitmask 2.
         assert!(
-            c.contains("max(CASE WHEN FALSE THEN a END) AS \"a\", b, 2 FROM t GROUP BY b"),
+            c.contains("max(CASE WHEN FALSE THEN a END) AS \"a\", b, 2 AS \"grouping\" FROM t GROUP BY b"),
             "{c}"
         );
         let g = rw("SELECT k, v, count(*) FROM sa GROUP BY GROUPING SETS ((k), (v), ())");

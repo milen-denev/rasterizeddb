@@ -8446,6 +8446,9 @@ async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> 
         Err((_, message)) => return error_response(&message),
     };
     let stmt = with_types.as_deref().unwrap_or(stmt);
+    if let Some(message) = crate::core::rql::assignment::refusal(&database, stmt) {
+        return error_response(&message);
+    }
 
     // Views (`rql::views`) are read as derived tables and kept in a catalogue
     // written in a session's transaction; neither is open to a native

@@ -1054,6 +1054,14 @@ pub(crate) fn returning_origins(database: &Database, table: &str, sql: &str) -> 
     )
 }
 
+/// The columns of table `name`, in order, each with its type's oid; `None`
+/// for a relation that is no table here.
+pub(crate) fn column_types(database: &Database, name: &str) -> Option<Vec<(String, i64)>> {
+    let relation = database.relation(name)?;
+    let schema = relation.schema();
+    Some(origin_columns(&schema).into_iter().map(|c| (c.name, c.type_oid)).collect())
+}
+
 /// Each result column of `sql`, a SELECT whose items are columns of the
 /// tables it names (`*`, `t.*`, `col`, `t.col`, aliased or not), as the
 /// table and column it reads; `None` for an item that computes. `None`

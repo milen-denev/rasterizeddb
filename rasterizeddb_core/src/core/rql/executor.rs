@@ -1069,6 +1069,20 @@ async fn run_subquery_scaled_body(
     Ok((rows, scales))
 }
 
+/// What `read` makes of a branch's select list: of the branch without its row
+/// filter, which decides no type and no scale, and of the whole where that
+/// tells nothing. A filter may hold what the parser cannot read (`id >
+/// (SELECT min(id) …)`): the branch was then of no known type, so in a
+/// derived table or a CTE `SELECT sum(price) … UNION ALL …` gave its
+/// NUMERIC(10,2) cells out as engine-scale ones, 34.00 as 0.0000034.
+pub(crate) fn of_select_list<T>(branch: &str, read: impl Fn(&QueryPurpose) -> Option<T>) -> Option<T> {
+    crate::pgwire::without_where(branch)
+        .as_deref()
+        .and_then(recognize_query_purpose)
+        .and_then(|p| read(&p))
+        .or_else(|| recognize_query_purpose(branch).and_then(|p| read(&p)))
+}
+
 /// The scale each output column's `DECIMAL` bytes are stored at, slot for
 /// slot, for a `SELECT` — what a reader of the result must interpret them at.
 ///
@@ -8327,6 +8341,33 @@ fn is_uniqueness_violation(error: &std::io::Error) -> bool {
     error.kind() == std::io::ErrorKind::AlreadyExists
 }
 
+/// Whether `select_sql` is one `SELECT` of items with no `FROM` and no clause
+/// but `WHERE`: what [`constant_select_insert`] reads. Everything after the
+/// list was taken for the last item, so `INSERT INTO t (s) SELECT 'a' UNION
+/// ALL SELECT 'b'` stored the one row `a' UNION ALL SELECT 'b`, and `SELECT
+/// 'a' LIMIT 0` stored a row. Such a source is run as the query it is.
+fn is_constant_select(select_sql: &str) -> bool {
+    const CLAUSES: &[&str] = &[
+        "FROM", "UNION", "INTERSECT", "EXCEPT", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR",
+    ];
+    use crate::core::rql::join::find_keyword;
+    if CLAUSES.iter().any(|k| find_keyword(select_sql, k, 0).is_some()) {
+        return false;
+    }
+    let list = select_sql.trim_start().get("SELECT".len()..).unwrap_or("");
+    let list = &list[..find_keyword(list, "WHERE", 0).unwrap_or(list.len())];
+    // An item the tuple cannot carry as written (`true`, `current_date`,
+    // `DISTINCT 8`) is the query's to evaluate too.
+    crate::core::rql::lexer_ct::split_definitions(list).iter().all(|item| {
+        let (item, _) = crate::core::rql::lexer_query::split_alias(item.trim());
+        !crate::core::sql_scan::starts_with_keyword(item, "DISTINCT")
+            && (item.is_empty()
+                || item.contains('(')
+                || item.starts_with(|c: char| matches!(c, '\'' | '"' | '-') || c.is_ascii_digit())
+                || item.eq_ignore_ascii_case("NULL"))
+    })
+}
+
 /// Executes a multi-tuple `INSERT … VALUES (…), (…)`, or reports why it cannot.
 ///
 /// `None` means the statement has a single tuple and the ordinary path should
@@ -8401,6 +8442,9 @@ async fn constant_select_insert(
         if item.is_empty() {
             continue;
         }
+        // An output name names nothing here: `SELECT 'a' AS x` stored the
+        // text `'a' AS x`.
+        let (item, _) = crate::core::rql::lexer_query::split_alias(item);
         // A nullary scalar function is evaluated for this one row.
         let literal = if let Some(open) = item.find('(') {
             let name = item[..open].trim();
@@ -8564,7 +8608,7 @@ fn branches_without_numeric_types(sql: &str, database: &Arc<Database>) -> Vec<(u
         if crate::core::rql::set_ops::constant_branch(branch).is_some() {
             continue;
         }
-        let scales = || recognize_query_purpose(branch).and_then(|p| query_output_scales(&p, database));
+        let scales = || of_select_list(branch, |p| query_output_scales(p, database));
         let unknown = numeric.iter().any(|&at| match declared[n].get(at) {
             None | Some(None) => true,
             Some(Some(crate::core::db_type::DbType::DECIMAL)) => scales().and_then(|s| s.get(at).copied()).is_none(),
@@ -8723,7 +8767,7 @@ async fn execute_union_inner(sql: &str, database: &Arc<Database>, tx: TxId) -> V
                 .iter()
                 .map(|b| match crate::core::rql::set_ops::constant_branch(b) {
                     Some(constants) => Some(constants.into_iter().map(|(_, scale)| scale).collect()),
-                    None => recognize_query_purpose(b).and_then(|p| query_output_scales(&p, database)),
+                    None => of_select_list(b, |p| query_output_scales(p, database)),
                 })
                 .collect();
             match crate::core::rql::set_ops::union_decimal_scales(&declared, &scales) {
@@ -14664,7 +14708,7 @@ async fn insert_from_select(
     // it does not. It arises from `INSERT … SELECT … WHERE NOT EXISTS (…)` —
     // the standard "insert only if absent" idiom — once the EXISTS has been
     // folded to a constant.
-    if crate::core::rql::join::find_keyword(select_sql, "FROM", 0).is_none() {
+    if is_constant_select(select_sql) {
         return Some(
             match constant_select_insert(prefix, select_sql, returning_tail, conflict, database, depth, tx)
                 .await
