@@ -4869,6 +4869,25 @@ impl Database {
         {
             self.require_composite_foreign_keys()?;
         }
+        // A column-only table's rows are not where a key's check, or a
+        // document's store, would look for them.
+        if create_table.special.is_column_only() {
+            let what = if create_table.primary_key.is_some() || !create_table.unique_columns.is_empty() || !create_table.unique_keys.is_empty() {
+                Some("a PRIMARY KEY or UNIQUE constraint")
+            } else if !create_table.foreign_keys.is_empty() {
+                Some("a FOREIGN KEY")
+            } else if !create_table.json_columns.is_empty() {
+                Some("a JSON column")
+            } else {
+                None
+            };
+            if let Some(what) = what {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("0A000: {what} is not supported on a column-only table (\"{}\")", create_table.table_name),
+                ));
+            }
+        }
         // A ledger table or vault: the directory is fenced first.
         self.require_special(create_table.special)?;
         let table_name = &create_table.table_name;
@@ -4999,7 +5018,11 @@ impl Database {
         // (`<table>_<column>_key`) until a restart renamed it `<table>_pkey`.
         // pg_indexes showed a name `DROP INDEX` and `DROP CONSTRAINT` did not
         // know, and the name changed under the client at the next restart.
-        let reopen = (!create_table.unique_keys.is_empty() || create_table.primary_key.is_some())
+        //
+        // So for a column-only table, whose kind its header took after it
+        // opened: reopened, it is known to the forget sweep by its row
+        // groups (`columnar::store::register_only`) and keeps no filter.
+        let reopen = (!create_table.unique_keys.is_empty() || create_table.primary_key.is_some() || create_table.special.is_column_only())
             .then(|| create_table.table_name.clone());
         self.install_table(create_table.table_name, Arc::new(table));
         if let Some(name) = reopen {
@@ -5057,7 +5080,7 @@ impl Database {
             SpecialTable::None => return Ok(()),
             SpecialTable::Ledger => incompat::LEDGER_V1,
             SpecialTable::Vault => incompat::VAULT_V1,
-            SpecialTable::Columnar => incompat::COLUMNAR_V1,
+            SpecialTable::Columnar | SpecialTable::ColumnOnly => incompat::COLUMNAR_V1,
         };
         match self.location.as_deref() {
             Some(root) => incompat::require(std::path::Path::new(root), flag),

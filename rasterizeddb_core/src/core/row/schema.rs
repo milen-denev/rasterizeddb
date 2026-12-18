@@ -592,6 +592,12 @@ pub enum SpecialTable {
     /// the ledger hooks ([`SpecialTable::is_special`] is false for it); a
     /// build without the `columnar` feature refuses its header.
     Columnar,
+    /// A column-only table (`USING column_only`): a columnar table whose
+    /// loaded rows live in its row groups alone, with no copy in the row
+    /// files. Rows written one statement at a time wait in the row files
+    /// until they are moved into a group. No row is updated, and none is
+    /// deleted but all of them at once.
+    ColumnOnly,
 }
 
 impl SpecialTable {
@@ -607,6 +613,11 @@ impl SpecialTable {
                 #[cfg(feature = "columnar")]
                 crate::core::columnar::exec::note_columnar();
                 b'C'
+            }
+            SpecialTable::ColumnOnly => {
+                #[cfg(feature = "columnar")]
+                crate::core::columnar::exec::note_columnar();
+                b'O'
             }
         }
     }
@@ -625,8 +636,13 @@ impl SpecialTable {
                 crate::core::columnar::exec::note_columnar();
                 Ok((false, SpecialTable::Columnar))
             }
+            #[cfg(feature = "columnar")]
+            b'O' => {
+                crate::core::columnar::exec::note_columnar();
+                Ok((false, SpecialTable::ColumnOnly))
+            }
             #[cfg(not(feature = "columnar"))]
-            b'C' => Err("the table is a columnar table, and this build has no columnar support \
+            b'C' | b'O' => Err("the table is a columnar table, and this build has no columnar support \
                          (Cargo feature `columnar`)"
                 .to_string()),
             other => Err(format!(
@@ -641,9 +657,25 @@ impl SpecialTable {
         matches!(self, SpecialTable::Ledger | SpecialTable::Vault)
     }
 
-    /// A columnar table (`USING columnar`).
+    /// A columnar table (`USING columnar` or `USING column_only`): one with
+    /// row groups.
     pub fn is_columnar(self) -> bool {
-        self == SpecialTable::Columnar
+        matches!(self, SpecialTable::Columnar | SpecialTable::ColumnOnly)
+    }
+
+    /// A column-only table (`USING column_only`): its row groups are not
+    /// copies of rows in its row files.
+    pub fn is_column_only(self) -> bool {
+        self == SpecialTable::ColumnOnly
+    }
+
+    /// The access method's name (`pg_am.amname`).
+    pub fn access_method(self) -> &'static str {
+        match self {
+            SpecialTable::Columnar => "columnar",
+            SpecialTable::ColumnOnly => "column_only",
+            _ => "heap",
+        }
     }
 }
 

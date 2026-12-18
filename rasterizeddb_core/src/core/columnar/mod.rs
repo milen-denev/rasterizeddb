@@ -34,7 +34,24 @@ use crate::core::ledger_hooks::WriteKind;
 /// order, so one added reads as NULL in it and one dropped is not asked for.
 /// Partitioning a columnar table, and moving versions between file sets, are
 /// refused until the groups can follow them.
-pub fn admit(table: &str, write: &WriteKind<'_>) -> Result<(), String> {
+///
+/// A column-only table (`only`) takes new rows and gives all of them up at
+/// once; the rest is refused: no row of it is in a place an UPDATE, or an
+/// ALTER that rewrites rows, would find it.
+pub fn admit(table: &str, only: bool, write: &WriteKind<'_>) -> Result<(), String> {
+    if only {
+        let what = match write {
+            WriteKind::Update => "UPDATE".to_string(),
+            WriteKind::InsertOnConflict => "INSERT … ON CONFLICT".to_string(),
+            WriteKind::Alter(clause) if !(clause.starts_with("RENAME") || *clause == "NO-OP") => format!("ALTER TABLE … {clause}"),
+            _ => String::new(),
+        };
+        if !what.is_empty() {
+            return Err(format!(
+                "0A000: {what} is not supported on column-only table \"{table}\": its rows are loaded, read by queries, and deleted all at once"
+            ));
+        }
+    }
     let what = match write {
         WriteKind::Insert
         | WriteKind::InsertOnConflict

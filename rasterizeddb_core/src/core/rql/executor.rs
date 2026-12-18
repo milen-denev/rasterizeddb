@@ -23318,6 +23318,12 @@ async fn execute_create_index(sql: &str, database: &Arc<Database>) -> Vec<u8> {
         let Some(table) = entry.as_ref().clone() else {
             return ddl_error(&format!("relation '{}' does not exist", statement.table));
         };
+        if table.schema.special.is_column_only() {
+            return ddl_error(&format!(
+                "0A000: an index is not supported on column-only table \"{}\": its row groups are pruned by what each column holds",
+                statement.table
+            ));
+        }
         let mut columns = Vec::new();
         let mut types = Vec::new();
         for column in &statement.columns {
@@ -28656,7 +28662,9 @@ async fn execute_with_need_inner(
             let mut before: Vec<crate::core::row::row::Row> = Vec::new();
 
             // As for an UPDATE: nothing after the write can fail it.
-            let _ahead = (depth == 0 && !referenced && !returning_wanted && self_references.is_empty())
+            // (Nor a column-only table's, whose row groups are dropped by a
+            // write of their own.)
+            let _ahead = (depth == 0 && !referenced && !returning_wanted && self_references.is_empty() && !table.schema.special.is_column_only())
                 .then(|| crate::core::mvcc::commit_ahead::arm(tx))
                 .flatten();
             match table

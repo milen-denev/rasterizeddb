@@ -805,3 +805,85 @@ pub(crate) async fn rows_of(
     }
     Ok(out)
 }
+
+/// Moves the rows that wait in column-only `table`'s row files into its row
+/// groups, in the background and one move at a time for a table: a
+/// transaction of the server's own, committed like any other. Asked for by
+/// a query that found enough of them; a table asked about again within a few
+/// seconds of a move that found nothing waits those out (its dead rows are
+/// the compaction's to take away).
+#[cfg(feature = "columnar")]
+pub(crate) fn move_waiting_soon(database: Arc<Database>, table: String) {
+    static MOVING: LazyLock<std::sync::Mutex<HashMap<(u64, String), Option<std::time::Instant>>>> = LazyLock::new(Default::default);
+    const REST: std::time::Duration = std::time::Duration::from_secs(5);
+    let key = (database.id, table.clone());
+    {
+        let mut moving = MOVING.lock().unwrap_or_else(|e| e.into_inner());
+        match moving.get(&key) {
+            // Running now.
+            Some(None) => return,
+            Some(Some(at)) if at.elapsed() < REST => return,
+            _ => {}
+        }
+        moving.insert(key.clone(), None);
+    }
+    tokio::spawn(async move {
+        let moved = move_waiting(&database, &table).await;
+        let mut moving = MOVING.lock().unwrap_or_else(|e| e.into_inner());
+        match moved {
+            Ok(n) if n > 0 => {
+                log::info!("columnar: moved {n} rows of {table} from its row files into row groups");
+                moving.remove(&key);
+            }
+            Ok(_) => _ = moving.insert(key, Some(std::time::Instant::now())),
+            Err((_, e)) => {
+                log::warn!("columnar: the rows of {table} could not be moved into row groups: {e}");
+                moving.insert(key, Some(std::time::Instant::now()));
+            }
+        }
+    });
+}
+
+/// [`move_waiting_soon`], now: how many rows were moved.
+#[cfg(feature = "columnar")]
+pub(crate) async fn move_waiting(database: &Arc<Database>, table: &str) -> Result<u64, Failure> {
+    use crate::core::mvcc::owner::{self, OwnerKind};
+    let mut own = Own::new(database, "rdb_analytics");
+    own.run("BEGIN").await?;
+    let Some(tx) = own.state.current_tx() else {
+        own.rollback().await;
+        return Err(engine("no transaction to move rows in".to_string()));
+    };
+    let moved = owner::under(&database.transactions, tx, OwnerKind::Block, async {
+        let found = Box::pin(database.relation_for(table, owner::current(), TableMode::RowExclusive)).await;
+        let Ok(Some(crate::core::database::relation::Relation::Plain(target))) = found else { return Ok((0, None)) };
+        let moved = crate::core::columnar::store::move_waiting(&target, tx).await.map_err(|e| e.to_string())?;
+        Ok((moved, Some(target)))
+    })
+    .await;
+    match moved {
+        Ok((n, target)) if n > 0 => {
+            if let Err(e) = own.run("COMMIT").await {
+                own.rollback().await;
+                return Err(e);
+            }
+            // The rows left behind are dead to every snapshot that begins
+            // now: the row files give their room back, so that the next
+            // query does not read past them.
+            if let Some(target) = target
+                && let Err(e) = target.compact().await
+            {
+                log::debug!("columnar: the row files of {table} keep the room of the rows moved out of them for now: {e}");
+            }
+            Ok(n)
+        }
+        Ok(_) => {
+            own.rollback().await;
+            Ok(0)
+        }
+        Err(e) => {
+            own.rollback().await;
+            Err(engine(e))
+        }
+    }
+}

@@ -896,10 +896,12 @@ async fn settle(database: &Arc<Database>, table: &str) {
 #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
 fn reads_as(from: i64, to: i64) -> bool {
     let whole = |t| matches!(t, 20 | 21 | 23);
-    from == to && from != 1042
+    // (A `character(n)` value is written out padded, and held to the
+    // column's length as an assignment holds it: `bulk::Shape::encode`.)
+    from == to
         || whole(from) && (whole(to) || matches!(to, 700 | 701 | 1700))
         || from == 1700 && matches!(to, 700 | 701)
-        || matches!(from, 25 | 1043) && matches!(to, 25 | 1043)
+        || matches!(from, 25 | 1043) && matches!(to, 25 | 1042 | 1043)
         || from == 1082 && matches!(to, 1114 | 1184)
         || matches!((from, to), (1114, 1184) | (1184, 1114))
 }
@@ -1074,6 +1076,11 @@ async fn select_into(
             }
         }
     }
+    if let Some(lane) = &mut lane
+        && let Err(e) = lane.finish(database, state).await
+    {
+        return Ok(Err((sqlstate_for(&e), e)));
+    }
     Ok(writer.flush(database, state).await?.map(|()| writer.written))
 }
 
@@ -1202,6 +1209,13 @@ where
     }
     if failure.is_none() && let Err(e) = writer.flush(database, state).await? {
         failure = Some(e);
+    }
+    #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+    if failure.is_none()
+        && let Some(lane) = &mut lane
+        && let Err(e) = lane.finish(database, state).await
+    {
+        failure = Some((sqlstate_for(&e), e));
     }
     if failure.is_none() && copy.format == Format::Binary && !writer.ended {
         failure = Some((

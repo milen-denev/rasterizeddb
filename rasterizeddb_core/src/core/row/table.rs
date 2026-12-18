@@ -596,6 +596,18 @@ struct Assembly<'a, S: StorageIO> {
 /// before it returns and spawns the rest.
 type DeferredStart = Box<dyn FnOnce() + Send>;
 
+/// What a column-only table refuses `what` with (0A000 on the wire: the
+/// text says "not supported").
+#[cfg(feature = "columnar")]
+pub(crate) fn column_only_refusal(name: &str, what: &str) -> std::io::Error {
+    std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        format!(
+            "0A000: {what} is not supported on column-only table \"{name}\": its rows are loaded, read by queries, and deleted all at once"
+        ),
+    )
+}
+
 /// The `ErrorKind` and text a partition shell refuses data access with. The
 /// text says "not supported", which pgwire reports as 0A000.
 fn shell_refusal(name: &str) -> std::io::Error {
@@ -617,6 +629,25 @@ impl<S: StorageIO> Table<S> {
     #[inline]
     pub(crate) fn data(&self) -> std::io::Result<&TableData<S>> {
         self.data.as_ref().ok_or_else(|| shell_refusal(&self.schema.name))
+    }
+
+    /// Refuses a read of the row files of a column-only table: its rows
+    /// are in its row groups, which only the columnar engine reads, and an
+    /// answer from the row files alone would be short of them.
+    #[inline]
+    fn row_reads(&self) -> std::io::Result<()> {
+        #[cfg(feature = "columnar")]
+        if self.schema.special.is_column_only() {
+            return Err(column_only_refusal(&self.schema.name, "this statement"));
+        }
+        Ok(())
+    }
+
+    /// Refuses a write that finds its rows in the row files, as
+    /// [`Self::row_reads`] refuses a read.
+    #[inline]
+    fn row_writes(&self) -> std::io::Result<()> {
+        self.row_reads()
     }
 
     /// Whether this is a partitioned table's shell: schema only, no rows.
@@ -1686,7 +1717,10 @@ impl<S: StorageIO> Table<S> {
         // keeping a filter over it cost its every insert a hash per column
         // (TPC-H Q21's two grouped reads, 1.5 million rows each, spent a
         // tenth of their time there) for a scan or two.
+        // Nor for a column-only table, whose row files hold the few rows
+        // that wait to be moved into its row groups, and are read whole.
         let template = (filter_settings.table_enabled(table_name)
+            && !schema.special.is_column_only()
             && !table_name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX))
         .then(|| TableFilters::for_table(table_name, &schema.fields))
             .filter(|f| !f.is_empty());
@@ -2161,6 +2195,14 @@ impl<S: StorageIO> Table<S> {
             crate::core::partition::budget::note_plain_open();
         }
 
+        #[cfg(feature = "columnar")]
+        let columnar_changes: StdArc<crate::core::columnar::store::Changes> = Default::default();
+        // Its row groups carry transaction ids of their own: known to the
+        // forget sweep before one can run.
+        #[cfg(feature = "columnar")]
+        if schema.special.is_column_only() {
+            crate::core::columnar::store::register_only(&io_pointers.get_name(), columnar_changes.clone(), io_schema.clone());
+        }
         Self {
             schema,
             schema_unreadable,
@@ -2197,7 +2239,7 @@ impl<S: StorageIO> Table<S> {
             #[cfg(feature = "columnar")]
             columnar_seg: Default::default(),
             #[cfg(feature = "columnar")]
-            columnar_changes: Default::default(),
+            columnar_changes,
             compaction_gate,
             forget,
             write_generation,
@@ -2341,6 +2383,12 @@ impl<S: StorageIO> Table<S> {
         // writes row groups, into files that are another table's by then.
         if self.schema.special.is_columnar() {
             let _frozen = self.compaction_gate.write().await;
+        }
+        #[cfg(feature = "columnar")]
+        if self.schema.special.is_column_only()
+            && let Ok(d) = self.data()
+        {
+            crate::core::columnar::store::unregister_only(&d.io_pointers.get_name());
         }
     }
 
@@ -2539,6 +2587,30 @@ impl<S: StorageIO> Table<S> {
     /// — see [`TransactionManager::mark_wrote`]. Called from the write paths
     /// rather than decided from the shape of the statement, because a `SELECT`
     /// with a data-modifying CTE writes rows through exactly these paths.
+    /// [`Self::note_write`] for row groups `written_by` adds to or drops
+    /// from a column-only table, which no row write announces.
+    #[cfg(feature = "columnar")]
+    pub(crate) fn note_columnar_write(&self, written_by: TxId) {
+        self.note_write(written_by);
+        self.invalidate_query_caches();
+    }
+
+    /// Deletes, as `deleted_by`, the rows of a column-only table's row files
+    /// that `visibility` sees: those [`crate::core::columnar::store::move_waiting`]
+    /// has written as row groups.
+    #[cfg(feature = "columnar")]
+    pub(crate) async fn delete_waiting_rows(&self, deleted_by: TxId, visibility: Visibility) -> Result<u64> {
+        let fetch = Self::build_full_row_fetch(&self.schema.fields);
+        self.delete_rows_stamping("", fetch, None, deleted_by, Some(visibility), None).await
+    }
+
+    /// A row on its way into a column-only table's row groups, held to what
+    /// [`Self::insert_row_in_txn`] holds one to before it writes it.
+    #[cfg(feature = "columnar")]
+    pub(crate) fn hold_loaded(&self, row: &mut RowWrite) -> std::result::Result<(), String> {
+        self.hold_text_lengths(row, |_| true, true)
+    }
+
     fn note_write(&self, written_by: TxId) {
         // Before any row is written, so before the writer can commit: a
         // snapshot that sees the commit is taken after this is visible.
@@ -4853,6 +4925,7 @@ impl<S: StorageIO> Table<S> {
     /// Linear in the pointer file. Intended for resolving a handle, not for
     /// query execution, which goes through the filter index.
     pub async fn locate_row_by_id(&self, id: u64) -> Result<Option<(u64, RowPointer)>> {
+        self.row_reads()?;
         let d = self.data()?;
         const RECORD: usize = ROW_POINTER_RECORD_LEN;
 
@@ -5768,6 +5841,7 @@ impl<S: StorageIO> Table<S> {
     /// stops (`ON CONFLICT` skipping or updating it, or 23505) never has its
     /// key checked.
     pub(crate) async fn insert_conflict_in_txn(&self, mut row_write: RowWrite, written_by: TxId) -> Result<()> {
+        self.row_writes()?;
         self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::InsertOnConflict)?;
         if !self.has_unique {
@@ -5998,6 +6072,7 @@ impl<S: StorageIO> Table<S> {
     /// nothing else writes the table meanwhile. Indexed and filtered like any
     /// insert.
     pub(crate) async fn insert_version(&self, mut row_write: RowWrite, xmin: TxId, xmax: TxId) -> Result<()> {
+        self.row_writes()?;
         let d = self.data()?;
         crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::RawVersion)?;
         crate::core::shard_hooks::check_stamp(
@@ -6071,6 +6146,7 @@ impl<S: StorageIO> Table<S> {
         limit: Option<u64>,
         order_by: Option<String>,
     ) -> Result<Vec<Row>> {
+        self.row_reads()?;
         self.data()?;
         self.query_row_in_txn(
             query,
@@ -6104,6 +6180,7 @@ impl<S: StorageIO> Table<S> {
         query_row_fetch: RowFetch,
         reader: TxId,
     ) -> Result<u64> {
+        self.row_reads()?;
         self.data()?;
         let visibility = self.read_visibility_for(reader);
         self.count_rows_with_visibility(query, schema_fields, query_row_fetch, visibility, true)
@@ -6122,6 +6199,7 @@ impl<S: StorageIO> Table<S> {
         visibility: Visibility,
         cache: bool,
     ) -> Result<u64> {
+        self.row_reads()?;
         let d = self.data()?;
 
         // The same two guards the row path takes, for the same reason:
@@ -6163,6 +6241,7 @@ impl<S: StorageIO> Table<S> {
         order_by: Option<String>,
         reader: TxId,
     ) -> Result<Vec<Row>> {
+        self.row_reads()?;
         self.data()?;
         let visibility = self.read_visibility_for(reader);
         self.query_row_with_visibility(
@@ -6193,6 +6272,7 @@ impl<S: StorageIO> Table<S> {
         order_by: Option<String>,
         visibility: Visibility,
     ) -> Result<Vec<Row>> {
+        self.row_reads()?;
         self.data()?;
         self.query_row_with_visibility_cached(
             query,
@@ -6222,6 +6302,7 @@ impl<S: StorageIO> Table<S> {
         visibility: Visibility,
         cache: bool,
     ) -> Result<Vec<Row>> {
+        self.row_reads()?;
         let d = self.data()?;
         // Implementation for querying a row from the table
 
@@ -6350,6 +6431,7 @@ impl<S: StorageIO> Table<S> {
         limit: Option<u64>,
         order_by: Option<String>,
     ) -> Result<Vec<u8>> {
+        self.row_reads()?;
         self.data()?;
         self.query_row_bytes_in_txn(
             query,
@@ -6374,6 +6456,7 @@ impl<S: StorageIO> Table<S> {
         order_by: Option<String>,
         reader: TxId,
     ) -> Result<Vec<u8>> {
+        self.row_reads()?;
         self.data()?;
         self.query_row_bytes_reporting_in_txn(
             query,
@@ -6403,6 +6486,7 @@ impl<S: StorageIO> Table<S> {
         order_by: Option<String>,
         reader: TxId,
     ) -> Result<(Vec<u8>, bool)> {
+        self.row_reads()?;
         self.data()?;
         self.query_row_bytes_reporting(
             query,
@@ -6436,6 +6520,7 @@ impl<S: StorageIO> Table<S> {
         visibility: Visibility,
         cache: bool,
     ) -> Result<Vec<u8>> {
+        self.row_reads()?;
         self.data()?;
         self.query_row_bytes_reporting(
             query,
@@ -6474,6 +6559,7 @@ impl<S: StorageIO> Table<S> {
         keys: &[i128],
         visibility: Visibility,
     ) -> Result<Option<Vec<u8>>> {
+        self.row_reads()?;
         let d = self.data()?;
         let _gate = self.compaction_gate.read().await;
         let _read = d.read_guard();
@@ -6582,6 +6668,7 @@ impl<S: StorageIO> Table<S> {
         visibility: Visibility,
         cache: bool,
     ) -> Result<(Vec<u8>, bool)> {
+        self.row_reads()?;
         self.data()?;
         self.query_row_bytes_reporting(
             query,
@@ -7107,6 +7194,7 @@ impl<S: StorageIO> Table<S> {
         layout: std::sync::Arc<crate::core::processor::column_scan::CellLayout>,
         reader: TxId,
     ) -> Result<Vec<crate::core::processor::column_scan::ColumnChunk>> {
+        self.row_reads()?;
         self.data()?;
         self.query_columns(query, schema_fields, query_row_fetch, layout, reader, None, true).await
     }
@@ -7123,6 +7211,7 @@ impl<S: StorageIO> Table<S> {
         visibility: Visibility,
         cache: bool,
     ) -> Result<Vec<crate::core::processor::column_scan::ColumnChunk>> {
+        self.row_reads()?;
         self.data()?;
         self.query_columns(query, schema_fields, query_row_fetch, layout, FROZEN_TX, Some(visibility), cache)
             .await
@@ -7418,6 +7507,33 @@ impl<S: StorageIO> Table<S> {
     /// what `DELETE … RETURNING` reports. Read anywhere else, under another
     /// snapshot, it could name rows this statement did not delete.
     pub async fn delete_rows_as_of(
+        &self,
+        where_clause: &str,
+        query_row_fetch: RowFetch,
+        limit: Option<u64>,
+        deleted_by: TxId,
+        visibility: Option<Visibility>,
+        collect: Option<&mut Vec<Row>>,
+    ) -> Result<u64> {
+        self.data()?;
+        // A column-only table gives up all its rows or none: its row groups
+        // as this statement's snapshot sees them, then the rows that wait in
+        // its row files.
+        #[cfg(feature = "columnar")]
+        if self.schema.special.is_column_only() {
+            if !where_clause.trim().is_empty() || limit.is_some() || collect.is_some() {
+                return Err(column_only_refusal(&self.schema.name, "DELETE of some of its rows, or with RETURNING,").into());
+            }
+            let seen = visibility.clone().unwrap_or_else(|| self.visibility_for(deleted_by));
+            let groups = crate::core::columnar::store::drop_all(self, &seen, deleted_by).await?;
+            let rows = self.delete_rows_stamping(where_clause, query_row_fetch, limit, deleted_by, visibility, collect).await?;
+            return Ok(groups + rows);
+        }
+        self.delete_rows_stamping(where_clause, query_row_fetch, limit, deleted_by, visibility, collect).await
+    }
+
+    /// [`Self::delete_rows_as_of`] of the rows in the row files.
+    async fn delete_rows_stamping(
         &self,
         where_clause: &str,
         query_row_fetch: RowFetch,

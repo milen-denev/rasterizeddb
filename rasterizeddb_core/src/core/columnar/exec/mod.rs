@@ -75,6 +75,16 @@ fn decline<T>(sql: &str, why: &str) -> Option<T> {
     None
 }
 
+/// [`decline`], unless a column-only table is read (`only`): then the
+/// statement's refusal, since the row executor does not read one.
+fn declined<T>(only: bool, sql: &str, why: &str) -> Option<Result<T, String>> {
+    if !only {
+        return decline(sql, why);
+    }
+    DECLINED.fetch_add(1, Ordering::Relaxed);
+    Some(Err(format!("0A000: this statement is not supported on a column-only table: the columnar engine does not run it ({why})")))
+}
+
 /// Answers `sql` from row groups, or `None` for the row executor. `Some(Err)`
 /// is the statement's own error (a division by zero, a subquery of two rows).
 ///
@@ -249,16 +259,31 @@ async fn answer(database: &Arc<Database>, sql: &str, tx: TxId, given: Option<Sca
     if names.is_empty() {
         return decline(sql, "reads no table");
     }
+    // A column-only table is no other executor's to read: what the engine
+    // does not run is refused, with its reason.
+    let only = names.iter().any(|n| database.schema_view(n).is_some_and(|v| v.schema().special.is_column_only()));
     if !takes(database, sql, &q, &names) {
-        return decline(sql, "a table the engine does not read, or none that is columnar");
+        return declined(only, sql, "a table the engine does not read, or none that is columnar");
     }
     let mut tables = Vec::with_capacity(names.len());
     for name in names {
         let relation = match database.relation_for(&name, crate::core::mvcc::owner::ensure(), crate::core::mvcc::table_locks::TableMode::AccessShare).await {
             Ok(Some(r)) => r,
-            _ => return decline(sql, "a table is not found"),
+            _ => return declined(only, sql, "a table is not found"),
         };
-        let crate::core::database::Relation::Plain(table) = relation else { return decline(sql, "partitioned table") };
+        let crate::core::database::Relation::Plain(table) = relation else { return declined(only, sql, "partitioned table") };
+        // Rows written one statement at a time wait in a column-only
+        // table's row files: enough of them are moved into its row groups.
+        // More than a query reads from there: moved first.
+        match super::store::waiting(&table).await {
+            Some(slots) if slots > super::store::LOOSE_MOST => {
+                if let Err((_, e)) = Box::pin(crate::pgwire::declared_partition_statements::analytics::move_waiting(database, &name)).await {
+                    log::warn!("columnar: the rows of {name} could not be moved into row groups: {e}");
+                }
+            }
+            Some(_) => crate::pgwire::declared_partition_statements::analytics::move_waiting_soon(database.clone(), name.clone()),
+            None => {}
+        }
         tables.push((name, table));
     }
     // The statement's snapshot, taken with every table locked and before any
@@ -267,7 +292,7 @@ async fn answer(database: &Arc<Database>, sql: &str, tx: TxId, given: Option<Sca
     if let Visibility::AsOf { manager, .. } = &visibility
         && manager.ssi.tracks(tx)
     {
-        return decline(sql, "a serializable transaction's reads are recorded by the row executor");
+        return declined(only, sql, "a serializable transaction's reads are recorded by the row executor");
     }
     let mut catalog = Catalog::new();
     for (name, table) in tables {
@@ -275,7 +300,7 @@ async fn answer(database: &Arc<Database>, sql: &str, tx: TxId, given: Option<Sca
             Ok(Some(meta)) => {
                 catalog.insert(name, std::sync::Arc::new(meta));
             }
-            Ok(None) => return decline(sql, "a table holds a type the engine does not compute in, or too much outside its row groups"),
+            Ok(None) => return declined(only, sql, "a table holds a type the engine does not compute in, or too much outside its row groups"),
             Err(e) => return Some(Err(e)),
         }
     }
@@ -293,7 +318,7 @@ async fn answer(database: &Arc<Database>, sql: &str, tx: TxId, given: Option<Sca
         }
         let mut planned = match planner.query(&q, &[]) {
             Ok(p) => p,
-            Err(e) => return decline(&sql_owned, &e),
+            Err(e) => return declined(only, &sql_owned, &e),
         };
         planned.plan = finished(planned.plan, &ctx, false);
         let shape = planned.plan.shape();

@@ -456,6 +456,8 @@ pub(crate) struct Constraint {
 /// `pg_am.oid` of the `columnar` table access method (`USING columnar`),
 /// clear of PostgreSQL's built-in ones.
 pub(crate) const COLUMNAR_AM: i64 = 16_390;
+/// `pg_am.oid` of the `column_only` access method.
+pub(crate) const COLUMN_ONLY_AM: i64 = 16_391;
 
 /// A relation: a table (`r`), view (`v`), materialized view (`m`) or
 /// sequence (`S`).
@@ -492,6 +494,8 @@ pub(crate) struct Rel {
     /// A columnar table (`USING columnar`): `pg_class.relam` names the
     /// `columnar` access method, and pg_dump writes the table with it.
     pub columnar: bool,
+    /// Of those, a column-only one (`USING column_only`).
+    pub column_only: bool,
 }
 
 /// A table's `search_text` columns (`core::search`), for [`Rel::search`].
@@ -1489,6 +1493,7 @@ pub(crate) async fn build_model(
             rls: (false, false),
             search: search_columns(database.id, name, &schema),
             columnar: schema.special.is_columnar(),
+            column_only: schema.special.is_column_only(),
             oid: oid_of(name),
             name: name.to_string(),
             kind: if materialized.contains(&name) {
@@ -1613,6 +1618,7 @@ pub(crate) async fn build_model(
             rls: (false, false),
             search: Vec::new(),
             columnar: false,
+            column_only: false,
             oid: oid_of(&view.name),
             name: view.name.clone(),
             kind: if view.rollup.is_some() { "m" } else { "v" },
@@ -1636,6 +1642,7 @@ pub(crate) async fn build_model(
         rels.push(Rel {
             search: Vec::new(),
             columnar: false,
+            column_only: false,
             oid: oid_of(name),
             name: name.clone(),
             kind: "S",
@@ -3134,6 +3141,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             (3580, "brin", "brinhandler", "i"),
             #[cfg(feature = "columnar")]
             (COLUMNAR_AM, "columnar", "columnar_tableam_handler", "t"),
+            (COLUMN_ONLY_AM, "column_only", "column_only_tableam_handler", "t"),
         ]
         .iter()
         .map(|(oid, name, handler, kind)| vec![V::I(*oid), t(*name), t(*handler), t(*kind)])
@@ -3300,7 +3308,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     V::I(0),
                     V::I(0),
                     V::I(rel.owner),
-                    V::I(if rel.columnar { COLUMNAR_AM } else if matches!(rel.kind, "r" | "m") { 2 } else { 0 }),
+                    V::I(if rel.column_only { COLUMN_ONLY_AM } else if rel.columnar { COLUMNAR_AM } else if matches!(rel.kind, "r" | "m") { 2 } else { 0 }),
                     V::I(rel.bytes / 8192),
                     V::I(0),
                     V::I(0),

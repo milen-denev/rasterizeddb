@@ -1049,7 +1049,7 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                     (
                         "amname",
                         (matches!(kind, "r" | "m") || (kind == "p" && rel.columnar))
-                            .then(|| if rel.columnar { "columnar" } else { "heap" }.to_string()),
+                            .then(|| if rel.column_only { "column_only" } else if rel.columnar { "columnar" } else { "heap" }.to_string()),
                     ),
                     ("is_identity_sequence", flag(owner.is_some_and(|o| o.2))),
                     ("ispartition", flag(dm.attached.contains_key(&rel.oid))),

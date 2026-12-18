@@ -949,8 +949,10 @@ pub(crate) fn access_method_named(method: &str) -> Result<crate::core::row::sche
         "heap" => Ok(SpecialTable::None),
         #[cfg(feature = "columnar")]
         "columnar" => Ok(SpecialTable::Columnar),
+        #[cfg(feature = "columnar")]
+        "column_only" => Ok(SpecialTable::ColumnOnly),
         #[cfg(not(feature = "columnar"))]
-        "columnar" => Err("0A000: columnar tables are not supported by this build (Cargo feature `columnar`)".to_string()),
+        "columnar" | "column_only" => Err("0A000: columnar tables are not supported by this build (Cargo feature `columnar`)".to_string()),
         other => Err(format!("42704: access method \"{other}\" does not exist")),
     }
 }

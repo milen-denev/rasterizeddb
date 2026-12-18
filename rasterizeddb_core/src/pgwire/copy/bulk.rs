@@ -19,6 +19,7 @@ use super::super::SessionState;
 use super::super::declared_partition_statements::Routes;
 use super::{Copy, Format};
 use crate::core::columnar::exec::run;
+use crate::core::columnar::store::Loading;
 use crate::core::database::{Database, Relation};
 use crate::core::db_type::DbType;
 use crate::core::mvcc::owner::{self, OwnerKind};
@@ -108,6 +109,10 @@ pub(super) struct Lane {
     /// The partitions, when the table has them, and the places of their key
     /// columns among the copied ones.
     routes: Option<(Routes, Vec<usize>)>,
+    /// Rows on their way into column-only tables, fewer than a row group of
+    /// each: written when there is one, and when the load ends
+    /// ([`Lane::finish`]).
+    loading: parking_lot::Mutex<Vec<(Target, Loading)>>,
 }
 
 /// What became of a block: written, or its bytes for the statement path.
@@ -141,7 +146,7 @@ impl Shape {
                 DbType::I16 if *oid == 21 && field.size == 2 => How::Int(2),
                 DbType::I32 if *oid == 23 && field.size == 4 => How::Int(4),
                 DbType::I64 if *oid == 20 && field.size == 8 => How::Int(8),
-                DbType::STRING if matches!(oid, 25 | 1043) && !field.json_text => How::Text,
+                DbType::STRING if matches!(oid, 25 | 1042 | 1043) && !field.json_text => How::Text,
                 DbType::DECIMAL if field.size == 16 && !crate::core::value_codec::keeps_own_scale(field) => match scale {
                     Some(m) if m.scale <= 18 => How::Decimal { scale: u32::from(m.scale), precision: u32::from(m.precision) },
                     _ => How::Literal,
@@ -807,7 +812,7 @@ impl Lane {
             }
             None
         };
-        Some(Lane { shape, table: table.to_string(), routes })
+        Some(Lane { shape, table: table.to_string(), routes, loading: Default::default() })
     }
 
     /// Reads and writes the blocks of `buf` that `ends` cuts it into (whole
@@ -905,6 +910,7 @@ impl Lane {
     /// clashes or its table is no longer what it was.
     async fn write(&self, database: &Arc<Database>, block: Block, tx: TxId) -> Result<bool, String> {
         let mut targets: Vec<(Target, Vec<RowWrite>)> = Vec::with_capacity(block.rows.len());
+        let mut only: Vec<(Target, Vec<RowWrite>)> = Vec::new();
         for (name, rows) in block.rows {
             let found = Box::pin(database.relation_for(&name, owner::current(), TableMode::RowExclusive)).await;
             let Ok(Some(Relation::Plain(table))) = found else { return Ok(false) };
@@ -914,7 +920,53 @@ impl Lane {
             if self.routes.is_some() && crate::core::rql::triggers::may_have_triggers(database, &name).await {
                 return Ok(false);
             }
+            if table.schema.special.is_column_only() {
+                only.push((table, rows));
+                continue;
+            }
             targets.push((table, rows));
+        }
+        if !only.is_empty() {
+            // Rows a group holds are in no log a replica or a change stream
+            // reads: by the statements then.
+            #[cfg(feature = "sharding_raft")]
+            if crate::core::shard::capture::active() {
+                return Ok(false);
+            }
+            #[cfg(feature = "logical_replication")]
+            if crate::core::cdc::active() {
+                return Ok(false);
+            }
+            // Every row held to what an INSERT holds it to before any is
+            // taken: one that fails is the statement path's to report.
+            for (table, rows) in &mut only {
+                if crate::core::ledger_hooks::admit(&table.schema, crate::core::ledger_hooks::WriteKind::Insert).is_err()
+                    || crate::core::shard_hooks::check_stamp(None, crate::core::shard_hooks::StampOp::Insert).is_err()
+                    || rows.iter_mut().any(|row| table.hold_loaded(row).is_err())
+                {
+                    return Ok(false);
+                }
+            }
+            let mut full: Vec<(Target, Loading)> = Vec::new();
+            {
+                let mut loading = self.loading.lock();
+                for (table, rows) in only {
+                    let at = match loading.iter().position(|(t, _)| Arc::ptr_eq(t, &table)) {
+                        Some(at) => at,
+                        None => {
+                            loading.push((table.clone(), Loading::new(&table)));
+                            loading.len() - 1
+                        }
+                    };
+                    for row in &rows {
+                        loading[at].1.push(row).map_err(|e| e.to_string())?;
+                        if loading[at].1.full() {
+                            full.push((table.clone(), std::mem::replace(&mut loading[at].1, Loading::new(&table))));
+                        }
+                    }
+                }
+            }
+            add_groups(full, tx).await?;
         }
         let packed = off_the_reactor(|| run::par_map(targets, |(table, rows)| table.pack(rows).map(|p| (table, p))));
         let Ok(packed) = packed.into_iter().collect::<Result<Vec<(Target, Packed)>, String>>() else { return Ok(false) };
@@ -930,6 +982,34 @@ impl Lane {
         }
         Ok(true)
     }
+}
+
+impl Lane {
+    /// Writes the rows still on their way into column-only tables, as the
+    /// load's last row groups. Called once, when the load has ended well.
+    pub(in crate::pgwire) async fn finish(&mut self, database: &Arc<Database>, state: &SessionState) -> Result<(), String> {
+        let rest: Vec<(Target, Loading)> = std::mem::take(&mut *self.loading.lock());
+        if rest.is_empty() {
+            return Ok(());
+        }
+        let tx = state.current_tx().ok_or("the load's transaction ended before its rows were written")?;
+        owner::under(&database.transactions, tx, OwnerKind::Block, add_groups(rest, tx)).await
+    }
+}
+
+/// Encodes `loading` on every core and adds each table's row groups to it.
+async fn add_groups(loading: Vec<(Target, Loading)>, tx: TxId) -> Result<(), String> {
+    if loading.is_empty() {
+        return Ok(());
+    }
+    let encoded = off_the_reactor(|| run::par_map(loading, |(table, rows)| rows.encode().map(|g| (table, g))));
+    for group in encoded {
+        let (table, group) = group.map_err(|e| e.to_string())?;
+        if let Some(group) = group {
+            crate::core::columnar::store::append(&table, vec![group], tx).await.map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether a partition stores its rows as its parent was read to.
