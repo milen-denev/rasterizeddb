@@ -42,6 +42,7 @@ pub struct Parts {
     /// The columns of a file no row came to.
     empty: Vec<(Ty, DbType)>,
     parts: Vec<Mutex<Part>>,
+    spilled: Option<Arc<super::room::Spilled>>,
 }
 
 /// The part among `n` of a row whose key's hash is `h`. Not by the bits a
@@ -56,8 +57,13 @@ impl Parts {
     pub fn new(n: usize, empty: Vec<(Ty, DbType)>) -> Result<Parts, String> {
         let room = super::room::current();
         let file = nameless(room.as_ref().and_then(|r| r.dir.as_deref())).map_err(failed)?;
+        let spilled = room.as_ref().and_then(|r| r.spilled.clone());
+        if let Some(s) = &spilled {
+            s.files.fetch_add(1, Ordering::Relaxed);
+        }
         Ok(Parts {
             file,
+            spilled,
             end: AtomicU64::new(0),
             shape: OnceLock::new(),
             empty,
@@ -104,6 +110,9 @@ impl Parts {
         let at = self.end.fetch_add(out.len() as u64, Ordering::Relaxed);
         write_at(&self.file, &out, at).map_err(failed)?;
         super::room::SPILLED.fetch_add(out.len() as u64, Ordering::Relaxed);
+        if let Some(s) = &self.spilled {
+            s.bytes.fetch_add(out.len() as u64, Ordering::Relaxed);
+        }
         part.lock().unwrap_or_else(PoisonError::into_inner).blocks.push(Block { at, len: out.len(), rows: all.rows });
         Ok(())
     }

@@ -26,6 +26,22 @@ static LIMIT: AtomicU64 = AtomicU64::new(0);
 /// Bytes written to spill files since the server started.
 pub static SPILLED: AtomicU64 = AtomicU64::new(0);
 
+/// The files one database's statements wrote rows to, and their bytes,
+/// since the server started (`pg_stat_database`).
+#[derive(Default)]
+pub struct Spilled {
+    pub files: AtomicU64,
+    pub bytes: AtomicU64,
+}
+
+static BY_DATABASE: std::sync::LazyLock<parking_lot::Mutex<std::collections::HashMap<PathBuf, Arc<Spilled>>>> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The counters of the database kept at `dir`.
+pub fn spilled(dir: &std::path::Path) -> Arc<Spilled> {
+    BY_DATABASE.lock().entry(dir.to_path_buf()).or_default().clone()
+}
+
 /// Sets what columnar statements may hold together, in bytes; 0 for half
 /// of `--memory-limit`, or without one of the memory there is.
 pub fn set_limit(bytes: u64) {
@@ -94,11 +110,13 @@ pub struct Room {
     kept: AtomicI64,
     /// Where a file of its rows may lie: the database's own directory.
     pub dir: Option<PathBuf>,
+    pub spilled: Option<Arc<Spilled>>,
 }
 
 impl Room {
     pub fn new(cancel: Option<Arc<StatementCancel>>, dir: Option<PathBuf>) -> Arc<Room> {
-        Arc::new(Room { cancel, held: AtomicI64::new(0), kept: AtomicI64::new(0), dir })
+        let spilled = dir.as_deref().map(spilled);
+        Arc::new(Room { cancel, held: AtomicI64::new(0), kept: AtomicI64::new(0), dir, spilled })
     }
 
     fn add(&self, bytes: i64) {

@@ -642,6 +642,14 @@ fn statistics_relation(name: &str, session: &Session) -> Option<String> {
                 row[4] = db.transactions.aborted.load(Ordering::Relaxed).to_string();
             }
             row[12] = "0".to_string();
+            // Rows a statement wrote to a file of its own for want of memory.
+            #[cfg(feature = "columnar")]
+            if let Some(dir) = crate::core::database::catalog::served().and_then(|c| c.get(session.database)).and_then(|db| db.location.clone()) {
+                use std::sync::atomic::Ordering;
+                let spilled = crate::core::columnar::exec::room::spilled(std::path::Path::new(&dir));
+                row[13] = spilled.files.load(Ordering::Relaxed).to_string();
+                row[14] = spilled.bytes.load(Ordering::Relaxed).to_string();
+            }
             row[27] = timestamp_sql(crate::core::rql::pg_functions::server_started());
             typed_relation(&columns, vec![row])
         }

@@ -1795,7 +1795,7 @@ mod tests {
     }
 
     fn parent(partitions: Vec<Partition>) -> Parent {
-        Parent { name: "t".into(), strategy: Strategy::Range, keys: vec!["k".into()], recipe: Vec::new(), partitions }
+        Parent { name: "t".into(), strategy: Strategy::Range, keys: vec!["k".into()], recipe: Vec::new(), partitions, analytics: None }
     }
 
     #[test]
@@ -1857,6 +1857,7 @@ mod tests {
             strategy: Strategy::Range,
             keys: vec!["y".into(), "m".into()],
             recipe: Vec::new(),
+            analytics: None,
             partitions: vec![
                 two("y2025", vec![v(2025), Edge::Min], vec![v(2026), Edge::Min]),
                 two("h1", vec![v(2026), v(1)], vec![v(2026), v(7)]),
