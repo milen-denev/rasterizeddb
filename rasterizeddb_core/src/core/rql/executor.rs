@@ -21115,6 +21115,25 @@ async fn set_access_method(
                 "0A000: \"{table_name}\" is partitioned BY HASH, and a columnar table is not supported there yet"
             ));
         }
+        // A column-only table keeps none of what reads a row by its place.
+        if kind.is_column_only() {
+            let what = if schema.primary_key.is_some() || schema.unique_keys.iter().any(|k| !k.is_deleted) {
+                Some("a PRIMARY KEY or UNIQUE constraint")
+            } else if schema.foreign_keys.iter().any(|k| !k.is_deleted) {
+                Some("a FOREIGN KEY")
+            } else if schema.json_columns.iter().any(|c| !c.is_deleted) {
+                Some("a JSON column")
+            } else if schema.secondary_indexes.iter().any(|i| !i.is_deleted) || schema.path_indexes.iter().any(|i| !i.is_deleted) {
+                Some("an index")
+            } else {
+                None
+            };
+            if let Some(what) = what {
+                return ddl_error(&format!(
+                    "0A000: {what} is not supported on a column-only table: \"{table_name}\" has one, and keeps its access method until it is dropped"
+                ));
+            }
+        }
         if let Err(e) = database.require_special(kind) {
             return ddl_error(&format!("the database could not be marked for columnar tables: {e}"));
         }
@@ -21133,7 +21152,11 @@ async fn set_access_method(
         if let Ok(table_ref) = database.table_for(table_name, owner(), TableMode::AccessExclusive).await
             && let Some(table) = table_ref.as_ref().clone()
         {
-            if kind.is_columnar() {
+            if kind.is_column_only() {
+                // Its rows are read from the row files until they are moved
+                // into row groups, behind the statement.
+                crate::pgwire::declared_partition_statements::analytics::move_waiting_soon(database.clone(), table_name.to_string());
+            } else if kind.is_columnar() {
                 crate::core::columnar::store::refreeze_soon(table.clone());
             } else if let Err(e) = crate::core::columnar::store::give_back(&table.io_schema).await {
                 log::warn!("the row groups {table_name} had still take their room: {e}");

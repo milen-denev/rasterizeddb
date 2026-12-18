@@ -279,7 +279,7 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
             // computed, its input filtered to them first.
             if let Some(k) = keyed_agg(right, rkeys)
                 && matches!(kind, JoinKind::Inner | JoinKind::Left | JoinKind::Semi)
-                && left_rows <= 1 << 18
+                && (left_rows <= 1 << 18 || fuse && left_rows <= 1 << 24 && streams(k.input) && left_rows.saturating_mul(16) <= stream_rows(k.input))
             {
                 let rb = reached_groups(&k, &lb, lkeys, ctx)?;
                 return join(lb, rb, &lshape, &rshape, kind, lkeys, rkeys, residual);
@@ -661,13 +661,18 @@ struct Stream<'a> {
     /// Rows known only once every piece is made (a left join's without a
     /// match): handed over last, by one worker.
     tail: Option<Tail<'a>>,
+    /// A scan of whole row groups: the least and the greatest value each
+    /// piece can hold of the output column asked for, when that is an
+    /// integer the row groups keep statistics of.
+    ranges: Option<Ranges<'a>>,
 }
 
 type Tail<'a> = Box<dyn Fn(&mut Sink<'_>) -> Result<(), String> + Sync + 'a>;
+type Ranges<'a> = Box<dyn Fn(usize) -> Option<Vec<(i64, i64)>> + Sync + 'a>;
 
 impl<'a> Stream<'a> {
     fn new(pieces: usize, make: impl Fn(usize, &mut Sink<'_>) -> Result<(), String> + Sync + 'a) -> Stream<'a> {
-        Stream { pieces, make: Box::new(make), tail: None }
+        Stream { pieces, make: Box::new(make), tail: None, ranges: None }
     }
 
     /// Every batch passed through `f`; empty ones go no further.
@@ -678,6 +683,7 @@ impl<'a> Stream<'a> {
             pieces: self.pieces,
             make: Box::new(move |i, sink| make(i, &mut through(&*g, sink))),
             tail: self.tail.map(|tail| -> Tail<'a> { Box::new(move |sink| tail(&mut through(&*f, sink))) }),
+            ranges: None,
         }
     }
 }
@@ -799,7 +805,23 @@ fn stream_of<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>, emit: Em
             let mut left = vec![0usize; live.len()];
             parts.iter().for_each(|p| left[p.group] += 1);
             let opened: Vec<Mutex<(Option<Arc<Opened>>, usize)>> = left.into_iter().map(|n| Mutex::new((None, n))).collect();
-            Stream::new(parts.len(), move |i, sink| {
+            let whole: Vec<Part> = parts.clone();
+            let (asked, groups) = (emit.clone(), live.clone());
+            let ranges: Ranges<'a> = Box::new(move |col| {
+                let col = asked.get(col)?.0;
+                whole
+                    .iter()
+                    .map(|p| {
+                        let g = groups[p.group];
+                        if p.from != 0 || p.n != g.rows as usize {
+                            return None;
+                        }
+                        let (lo, hi) = int_range(col, g, table, cols)?;
+                        Some((i64::try_from(lo).ok()?, i64::try_from(hi).ok()?))
+                    })
+                    .collect()
+            });
+            let scanned = Stream::new(parts.len(), move |i, sink| {
                 let p = parts[i];
                 let group = {
                     let mut slot = opened[p.group].lock().unwrap_or_else(|e| e.into_inner());
@@ -814,7 +836,8 @@ fn stream_of<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>, emit: Em
                     group
                 };
                 scan_group(table, cols, &conjuncts, &tests, &emit, &group, (p.from, p.n), sink)
-            })
+            });
+            Stream { ranges: Some(ranges), ..scanned }
         }
         Plan::Filter { input, pred } => {
             stream(input, ctx, tests)?.then(|b| filter_batch(&b, pred))
@@ -926,6 +949,7 @@ fn stream_of<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>, emit: Em
             let (make, t, e) = (right_side.make, table.clone(), emit.clone());
             Stream {
                 pieces: right_side.pieces,
+                ranges: None,
                 make: Box::new(move |i, sink| make(i, &mut |b| t.take(b, rkeys, residual, &e, sink))),
                 tail: Some(Box::new(move |sink| {
                     if let Some(tail) = &of_right {
@@ -3471,7 +3495,26 @@ fn morsels(b: Batch) -> impl Iterator<Item = Batch> {
 /// GROUP BY over a stream: its pieces, and after them its tail, folded as
 /// one piece more.
 fn aggregate_stream(s: &Stream<'_>, width: usize, keys: &[BE], aggs: Folds<'_>) -> Result<Vec<Batch>, String> {
-    let Some(tail) = &s.tail else { return aggregate_pieces(s.pieces, &*s.make, width, keys, aggs) };
+    let Some(tail) = &s.tail else {
+        // Row groups stored in the key's order: each one's groups are its
+        // own but for the keys two of them share, and are finished, and
+        // asked the HAVING, when the row group is read.
+        let bounds = match (&s.ranges, keys) {
+            (Some(ranges), [k]) if matches!(k.ty, Ty::Int | Ty::Date | Ty::Ts) && distinct_arg(&aggs).is_none() => match k.k {
+                K::Col(col) => ranges(col).filter(|b| b.len() == s.pieces && b.len() >= 2).and_then(|b| apart(&b)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if tracing() {
+            log::warn!("columnar trace: GROUP BY over {} pieces, {}", s.pieces, if bounds.is_some() { "each finished as it is read" } else { "merged at the end" });
+        }
+        let Some(bounds) = bounds else { return aggregate_pieces(s.pieces, &*s.make, width, keys, aggs) };
+        let early = Mutex::new(Vec::new());
+        let mut out = aggregate_inner(s.pieces, &*s.make, width, keys, aggs, Some((&bounds, &early)))?;
+        out.extend(early.into_inner().unwrap_or_else(|e| e.into_inner()));
+        return Ok(out);
+    };
     let left = (Mutex::new(s.pieces), std::sync::Condvar::new());
     /// Counts a piece off, made or failed.
     struct Off<'a>(&'a (Mutex<usize>, std::sync::Condvar));
@@ -3513,6 +3556,53 @@ fn aggregate_pieces(
     keys: &[BE],
     aggs: Folds<'_>,
 ) -> Result<Vec<Batch>, String> {
+    aggregate_inner(pieces, make, width, keys, aggs, None)
+}
+
+/// A piece's least and greatest key, and whether another piece's range
+/// ends at each.
+type Apart = (i64, i64, bool, bool);
+
+/// The pieces' key ranges, when no two of them share more than an end.
+fn apart(ranges: &[(i64, i64)]) -> Option<Vec<Apart>> {
+    if ranges.iter().any(|(lo, hi)| lo > hi) {
+        return None;
+    }
+    let mut order: Vec<usize> = (0..ranges.len()).collect();
+    order.sort_unstable_by_key(|i| ranges[*i]);
+    let mut out: Vec<Apart> = ranges.iter().map(|(lo, hi)| (*lo, *hi, false, false)).collect();
+    for w in order.windows(2) {
+        let (a, b) = (ranges[w[0]], ranges[w[1]]);
+        if a.1 > b.0 {
+            return None;
+        }
+        if a.1 == b.0 {
+            out[w[0]].3 = true;
+            out[w[1]].2 = true;
+            // (A range of one key between two that end at it: both its ends.)
+            if a.0 == a.1 {
+                out[w[0]].2 = true;
+            }
+            if b.0 == b.1 {
+                out[w[1]].3 = true;
+            }
+        }
+    }
+    Some(out)
+}
+
+/// [`aggregate_pieces`]. With `early`: each piece's key range, no two
+/// sharing more than an end, and where the groups finished as their piece
+/// ends are put; what is returned are the others.
+fn aggregate_inner(
+    pieces: usize,
+    make: &(dyn Fn(usize, &mut Sink<'_>) -> Result<(), String> + Sync),
+    width: usize,
+    keys: &[BE],
+    aggs: Folds<'_>,
+    early: Option<(&[Apart], &Mutex<Vec<Batch>>)>,
+) -> Result<Vec<Batch>, String> {
+    let folds = aggs;
     // DISTINCT values of one argument: grouped with the keys first, which
     // leaves each once, then folded as if DISTINCT were not there.
     if let Some(arg) = distinct_arg(&aggs) {
@@ -3554,6 +3644,7 @@ fn aggregate_pieces(
         let (mut p, mut coded) = on.unwrap_or_else(|| (Partial::new(aggs), Coded::default()));
         let mut held = shares.spare.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default();
         let mut rows = 0;
+        let mut elsewhere = false;
         // A morsel at a time: what each one computes stays in cache.
         make(i, &mut |piece| {
           for mut b in morsels(piece) {
@@ -3575,6 +3666,7 @@ fn aggregate_pieces(
                 let Data::I64(v) = &kc[0].data else { return Err("an integer key held as another type".into()) };
                 if shares.full.load(Ordering::Relaxed) || wide_ok && scattered(v) {
                     shares.take(&mut held, kc, None, &b)?;
+                    elsewhere = true;
                     continue;
                 }
                 p.int_gids(&kc[0], v)
@@ -3623,6 +3715,7 @@ fn aggregate_pieces(
                 let hashes = p.keys.hash(&kc, b.rows);
                 if shares.full.load(Ordering::Relaxed) || wide_ok && shares.many(&p) {
                     shares.take(&mut held, kc, Some(hashes), &b)?;
+                    elsewhere = true;
                     continue;
                 }
                 let gid = p.keys.of_hashed(&kc, None, &hashes);
@@ -3644,6 +3737,64 @@ fn aggregate_pieces(
         shares.say(&mut p, global);
         if held.rows > 0 {
             shares.spare.lock().unwrap_or_else(|e| e.into_inner()).push(held);
+        }
+        // The piece's keys are its own, but for the ends of its range that
+        // a neighbour's range ends at too: those groups wait for the merge,
+        // the others are done.
+        if let Some((bounds, done)) = early
+            && int_key
+            && !floats
+            && !elsewhere
+            && p.inull.is_none()
+            && p.ikeys.len() == p.groups
+            && let (lo, hi, lo_shared, hi_shared) = bounds[i]
+            && p.irange.is_none_or(|(a, b)| a >= lo && b <= hi)
+        {
+            if p.groups == 0 {
+                return Ok(None);
+            }
+            let mut shared = Vec::with_capacity(2);
+            if lo_shared {
+                shared.push(lo);
+            }
+            if hi_shared && !shared.contains(&hi) {
+                shared.push(hi);
+            }
+            let mut q = Partial::new(aggs);
+            let mut skip = vec![false; p.groups];
+            for k in shared {
+                let Some(g) = p.int_group(k) else { continue };
+                let one = Col { ty: keys[0].ty, db: keys[0].db.clone(), data: Data::I64(vec![k]), nulls: None };
+                let to = q.int_gids(&one, &[k])[0] as usize;
+                for (j, (x, y)) in q.accs.iter_mut().zip(p.accs.iter()).enumerate() {
+                    x.grow(to + 1);
+                    let pad = folds[j].arg.as_ref().is_some_and(|a| padded(&a.db));
+                    x.merge(to, y, g as usize, pad);
+                }
+                skip[g as usize] = true;
+            }
+            room::take(-(p.said as i64));
+            shares.held.fetch_sub(p.said as i64, Ordering::Relaxed);
+            p.said = 0;
+            let mut ints = vec![None; p.groups];
+            for (g, k) in p.int_keys() {
+                ints[g as usize] = Some(k);
+            }
+            p.ints = Some(ints);
+            let b = finish_groups(p, keys, folds)?;
+            let b = folds.kept(if skip.iter().any(|x| *x) {
+                let keep: Vec<bool> = skip.iter().map(|x| !x).collect();
+                b.filter(&keep)
+            } else {
+                b
+            })?;
+            if b.rows > 0 {
+                done.lock().unwrap_or_else(|e| e.into_inner()).push(b);
+            }
+            if q.groups > 0 {
+                idle.lock().unwrap_or_else(|e| e.into_inner()).0.push((q, Coded::default()));
+            }
+            return Ok(None);
         }
         if floats {
             return Ok(Some(p));

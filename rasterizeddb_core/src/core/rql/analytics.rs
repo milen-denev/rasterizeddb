@@ -52,6 +52,9 @@ pub struct Options {
     pub partition_interval: Option<String>,
     pub retention: Option<String>,
     pub columnar_after: Option<String>,
+    /// How old a partition is when it becomes a column-only table, which
+    /// keeps no row copy and takes no UPDATE; never while `None`.
+    pub column_only_after: Option<String>,
 }
 
 /// How old a partition is when the last of its rows are written into row
@@ -77,6 +80,7 @@ impl Options {
             "partition_interval" => &mut self.partition_interval,
             "retention" => &mut self.retention,
             "columnar_after" => &mut self.columnar_after,
+            "column_only_after" => &mut self.column_only_after,
             "time_column" => {
                 return Err(refusal("0A000", "\"time_column\" is what the table is partitioned by: it is chosen when the table is made"));
             }
@@ -102,6 +106,7 @@ impl Options {
             ("partition_interval", &self.partition_interval),
             ("retention", &self.retention),
             ("columnar_after", &self.columnar_after),
+            ("column_only_after", &self.column_only_after),
         ] {
             if let Some(v) = value {
                 out.push(format!("{name}={v}"));
@@ -128,6 +133,7 @@ impl Options {
                 "partition_interval" => &mut out.partition_interval,
                 "retention" => &mut out.retention,
                 "columnar_after" => &mut out.columnar_after,
+                "column_only_after" => &mut out.column_only_after,
                 // A newer version's.
                 _ => continue,
             };
@@ -140,6 +146,12 @@ impl Options {
     /// age at `now`; `None` while they are kept for good.
     pub fn retained_from(&self, now: i64) -> Option<i64> {
         Some(before(now, parse_interval(self.retention.as_deref()?)?))
+    }
+
+    /// The instant before which a partition becomes a column-only table;
+    /// `None` while none does.
+    pub fn column_only_before(&self, now: i64) -> Option<i64> {
+        Some(before(now, parse_interval(self.column_only_after.as_deref()?)?))
     }
 
     /// The instant before which a partition is written whole into row groups.

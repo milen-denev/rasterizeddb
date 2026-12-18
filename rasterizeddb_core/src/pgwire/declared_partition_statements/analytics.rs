@@ -523,6 +523,37 @@ async fn pass(database: &Arc<Database>, frozen: &mut HashMap<(u64, String), (u64
                 }
             }
             note(database.id, &table, "columnar", started, failed.map_or(Ok(count), Err));
+            // The partitions old enough to keep no row copy.
+            if let Some(cutoff) = options.column_only_before(now) {
+                let started = std::time::Instant::now();
+                let mut count = 0;
+                let mut failed = None;
+                for p in parent.partitions.iter().filter(|p| !dropped.contains(&p.name)) {
+                    let Some(crate::core::database::relation::Relation::Plain(t)) = database.relation(&p.name) else { continue };
+                    if t.schema.special.is_column_only() {
+                        // Rows that came late wait in its row files.
+                        if crate::core::columnar::store::waiting(&t).await.is_some() {
+                            move_waiting_soon(database.clone(), p.name.clone());
+                        }
+                        continue;
+                    }
+                    if !stretch(&p.bound).is_some_and(|(_, to)| to <= cutoff) {
+                        continue;
+                    }
+                    drop(t);
+                    let mut own = Own::new(database, "rdb_analytics");
+                    let ran = own.run(&format!("ALTER TABLE {} SET ACCESS METHOD column_only", quote_ident(&p.name))).await;
+                    own.rollback().await;
+                    match ran {
+                        Ok(_) => {
+                            count += 1;
+                            log::info!("analytics: {} is column-only now, past the column_only_after of \"{table}\"", p.name);
+                        }
+                        Err((_, e)) => failed = Some(format!("{}: {e}", p.name)),
+                    }
+                }
+                note(database.id, &table, "column_only", started, failed.map_or(Ok(count), Err));
+            }
         }
         #[cfg(not(feature = "columnar"))]
         let _ = (&dropped, &frozen);
@@ -742,8 +773,8 @@ pub(crate) async fn rows_of(
             }
             for (parent, _) in &parents {
                 let Some(options) = &parent.analytics else { continue };
-                for job in ["retention", "columnar"] {
-                    if job == "retention" && options.retention.is_none() {
+                for job in ["retention", "columnar", "column_only"] {
+                    if job == "retention" && options.retention.is_none() || job == "column_only" && options.column_only_after.is_none() {
                         continue;
                     }
                     let ran = ran(database.id, &parent.name, job);
