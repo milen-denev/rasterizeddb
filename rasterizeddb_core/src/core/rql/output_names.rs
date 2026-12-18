@@ -41,6 +41,26 @@ pub(crate) fn ambiguous(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<Strin
     of_query(&sql[find_keyword(sql, "SELECT", 0)?..], columns_of)
 }
 
+/// PostgreSQL's 42601 for a statement sorted by a string: `ORDER BY 'o'`
+/// names no column and is no position ("non-integer constant in ORDER BY").
+/// It sorted nothing here, and the statement was answered.
+pub(crate) fn constant_sort(sql: &str) -> Option<String> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"order") {
+        return None;
+    }
+    let words = ["ORDER", "BY"];
+    let at = find_phrase(sql, &words, 0)?;
+    let start = phrase_end(sql, at, &words);
+    let end = ["LIMIT", "OFFSET", "FETCH", "FOR", "RETURNING", "ON"].iter().filter_map(|w| find_keyword(sql, w, start)).min().unwrap_or(sql.len());
+    split_definitions(sql[start..end].trim_end().trim_end_matches(';')).iter().find_map(|raw| {
+        let term = sort_term(raw)?.0.trim();
+        let inner = term.strip_prefix(QUOTE)?.strip_suffix(QUOTE)?;
+        (!inner.replace("''", "").contains(QUOTE)).then(|| "non-integer constant in ORDER BY".to_string())
+    })
+}
+
+const QUOTE: char = 0x27 as char;
+
 fn of_query(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
     let mut list_text = strip_word(sql, "SELECT")?;
     if let Some(rest) = strip_word(list_text, "DISTINCT") {
@@ -168,6 +188,24 @@ fn unqualified(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_sort_by_a_string_is_refused() {
+        for sql in ["SELECT 'n' ORDER BY 'o'", "select k from t order by k, 'it''s' desc limit 1", "INSERT INTO t SELECT 1 ORDER BY 'a' RETURNING k"] {
+            assert_eq!(constant_sort(sql).as_deref(), Some("non-integer constant in ORDER BY"), "{sql}");
+        }
+        for sql in [
+            "SELECT k FROM t ORDER BY k",
+            "SELECT k FROM t ORDER BY 1",
+            "SELECT k FROM t ORDER BY s || 'a'",
+            "SELECT string_agg(s, ',' ORDER BY 'a') FROM t",
+            "SELECT rank() OVER (ORDER BY 'a') FROM t",
+            "SELECT k FROM t ORDER BY 'a' || s, 'b'::text",
+            "SELECT 'order by ''x'''",
+        ] {
+            assert_eq!(constant_sort(sql), None, "{sql}");
+        }
+    }
 
     fn says(sql: &str) -> Option<String> {
         ambiguous(sql, &|t| (t == "rb").then(|| ["k", "g", "v", "s"].map(str::to_string).to_vec()))

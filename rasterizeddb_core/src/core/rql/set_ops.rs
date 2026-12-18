@@ -1021,9 +1021,8 @@ impl Combined {
                 }
                 if let Some(key) = self.sort.iter().find(|k| k.position >= row.len()) {
                     return Err(format!(
-                        "ORDER BY position {} is not in the UNION's result, which has {} column(s)",
-                        key.position + 1,
-                        row.len()
+                        "ORDER BY position {} is not in select list",
+                        key.position + 1
                     ));
                 }
                 cells.push(row);
@@ -1177,7 +1176,7 @@ fn resolve_sort(clause: &str, names: &[Option<String>]) -> Result<Vec<SortKey>, 
                 Ok(n) if n >= 1 => n - 1,
                 _ => {
                     return Err(format!(
-                        "ORDER BY position {} is not in the UNION's result",
+                        "ORDER BY position {} is not in select list",
                         token
                     ));
                 }

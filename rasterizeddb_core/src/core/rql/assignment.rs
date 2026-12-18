@@ -1,4 +1,4 @@
-//! Whether an `INSERT … SELECT` assigns a column a type it does not take.
+//! Whether an `INSERT … SELECT` or an `UPDATE` assigns a column a type it does not take.
 //!
 //! PostgreSQL decides this from the types, before a row is read:
 //! `INSERT INTO t (n) SELECT s FROM u`, `s` text and `n` integer, is 42804
@@ -7,9 +7,10 @@
 //! only on the first text that was no number (22P02), and stored the rows
 //! where each happened to be one or there was none.
 //!
-//! Only an item that is a column of a table is judged: its type is declared.
-//! What an expression computes is not always the type PostgreSQL gives it,
-//! and a statement that is right must not be refused for that.
+//! Only a value whose type is certain is judged: a column of a table, a
+//! cast, a concatenation of texts, a call of a function of one result type.
+//! What another expression computes is not always the type PostgreSQL gives
+//! it, and a statement that is right must not be refused for that.
 //!
 //! The MySQL and SQL Server front ends convert text and numbers into each
 //! other on assignment, as those servers do, and are not asked.
@@ -67,11 +68,18 @@ fn assignable(from: i64, to: i64) -> bool {
 }
 
 /// PostgreSQL's 42804 for `stmt`, an `INSERT … SELECT` one of whose items is
-/// a column of a type its target column does not take. `None` for every other
+/// a column of a type its target column does not take, or an `UPDATE` that
+/// assigns such a column. `None` for every other
 /// statement.
 pub(crate) fn refusal(database: &Database, stmt: &str) -> Option<String> {
     let head = stmt.trim_start();
-    if !crate::core::sql_scan::starts_with_keyword(head, "INSERT") || IMPLICIT_ASSIGNMENT.try_with(|on| *on).unwrap_or(false) {
+    if IMPLICIT_ASSIGNMENT.try_with(|on| *on).unwrap_or(false) {
+        return None;
+    }
+    if crate::core::sql_scan::starts_with_keyword(head, "UPDATE") {
+        return update_refusal(database, head);
+    }
+    if !crate::core::sql_scan::starts_with_keyword(head, "INSERT") {
         return None;
     }
     let without_returning = crate::core::rql::lexer_ir::returning_split(head).map_or(head, |(h, _)| h);
@@ -80,15 +88,368 @@ pub(crate) fn refusal(database: &Database, stmt: &str) -> Option<String> {
         Some(at) => &source[..at],
         None => source,
     };
-    let items = crate::core::rql::catalog_model::column_origins(database, source)?;
     let targets = target_columns(database, prefix)?;
-    items.iter().zip(&targets).find_map(|(item, (name, to))| {
-        let from = item.as_ref()?.type_oid as i64;
-        (!assignable(from, *to)).then(|| {
-            let named = |oid| crate::core::rql::catalog_model::format_type(oid, None).unwrap_or_else(|| "unknown".into());
-            format!("column \"{name}\" is of type {} but expression is of type {}", named(*to), named(from))
-        })
+    let kinds = select_kinds(database, source)?;
+    kinds.iter().zip(&targets).find_map(|(from, (name, to))| {
+        let Typed::Known(from) = *from else { return None };
+        (!assignable(from, *to)).then(|| mismatch(name, *to, from))
     })
+}
+
+/// What is known of a value's type before a row is read.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Typed {
+    Known(i64),
+    /// A string or NULL: PostgreSQL reads it as the type of the column it is
+    /// assigned to, and as text where a query has to settle on a type first
+    /// (`DISTINCT`, a set operation, `CASE`, a subquery's result).
+    Literal,
+    /// Whatever the value computes to: not judged.
+    Uncertain,
+}
+
+/// The one type several values settle on, as the branches of a set operation
+/// or the results of a `CASE` do.
+fn settled(kinds: &[Typed]) -> Typed {
+    if kinds.contains(&Typed::Uncertain) {
+        return Typed::Uncertain;
+    }
+    let mut known = kinds.iter().filter_map(|k| match k {
+        Typed::Known(oid) => Some(*oid),
+        _ => None,
+    });
+    let Some(first) = known.next() else { return Typed::Known(25) };
+    match family(first) {
+        Some(f) if known.all(|oid| family(oid) == Some(f)) => Typed::Known(first),
+        _ => Typed::Uncertain,
+    }
+}
+
+/// The type of each result column of `source`, a SELECT or several joined by
+/// set operations; `None` for what is neither (a `WITH`, a bracketed branch).
+fn select_kinds(database: &Database, source: &str) -> Option<Vec<Typed>> {
+    use crate::core::rql::join::find_keyword;
+    let source = source.trim().trim_end_matches(';').trim_end();
+    let mut branches: Vec<&str> = Vec::new();
+    let mut rest = source;
+    loop {
+        let cut = ["UNION", "INTERSECT", "EXCEPT"].iter().filter_map(|k| find_keyword(rest, k, 0).map(|at| (at, k.len()))).min();
+        let Some((at, len)) = cut else {
+            branches.push(rest);
+            break;
+        };
+        branches.push(&rest[..at]);
+        rest = rest[at + len..].trim_start();
+        for word in ["ALL", "DISTINCT"] {
+            if crate::core::sql_scan::starts_with_keyword(rest, word) {
+                rest = rest[word.len()..].trim_start();
+            }
+        }
+    }
+    if let [only] = branches[..] {
+        let (kinds, distinct) = branch_kinds(database, only)?;
+        return Some(if distinct { kinds.iter().map(|k| settled(&[*k])).collect() } else { kinds });
+    }
+    let each: Vec<Vec<Typed>> = branches.iter().map(|b| branch_kinds(database, b).map(|(k, _)| k)).collect::<Option<_>>()?;
+    let width = each[0].len();
+    each.iter().all(|b| b.len() == width).then(|| (0..width).map(|c| settled(&each.iter().map(|b| b[c]).collect::<Vec<_>>())).collect())
+}
+
+/// One SELECT's result columns, and whether it is `DISTINCT`.
+fn branch_kinds(database: &Database, source: &str) -> Option<(Vec<Typed>, bool)> {
+    let source = source.trim();
+    let origins = crate::core::rql::catalog_model::column_origins(database, source);
+    let column = |o: &Option<crate::core::rql::catalog_model::ColumnOrigin>| o.as_ref().map(|o| Typed::Known(o.type_oid as i64));
+    let distinct = crate::core::sql_scan::starts_with_keyword(source.get(6..).unwrap_or("").trim_start(), "DISTINCT");
+    let kinds = match (origins, select_items(source)) {
+        // Each item as it is written: a column, or a value whose type its
+        // spelling fixes.
+        (origins, Some((items, sources))) if origins.as_ref().is_none_or(|o| o.len() == items.len()) => {
+            let scope = Scope { database, sources, seen: Default::default() };
+            let computed = items.iter().map(|item| scope.kind(item, true));
+            match origins {
+                Some(origins) => origins.iter().zip(computed).map(|(o, c)| column(o).unwrap_or(c)).collect(),
+                None => computed.collect(),
+            }
+        }
+        // `*` among them: the columns alone.
+        (Some(origins), _) => origins.iter().map(|o| column(o).unwrap_or(Typed::Uncertain)).collect(),
+        (None, _) => return None,
+    };
+    Some((kinds, distinct))
+}
+
+/// The items of one `SELECT`, without their aliases, and what follows its
+/// `FROM`; `None` for `DISTINCT ON`, a `*` item, or what is no SELECT.
+fn select_items(source: &str) -> Option<(Vec<&str>, Option<&str>)> {
+    use crate::core::rql::join::find_keyword;
+    let source = source.trim().trim_end_matches(';').trim_end();
+    if !crate::core::sql_scan::starts_with_keyword(source, "SELECT") {
+        return None;
+    }
+    let mut list = source[6..].trim_start();
+    if crate::core::sql_scan::starts_with_keyword(list, "DISTINCT") {
+        list = list[8..].trim_start();
+        if crate::core::sql_scan::starts_with_keyword(list, "ON") {
+            return None;
+        }
+    } else if crate::core::sql_scan::starts_with_keyword(list, "ALL") {
+        list = list[3..].trim_start();
+    }
+    let (list, sources) = match find_keyword(list, "FROM", 0) {
+        Some(at) => (&list[..at], Some(list[at + 4..].trim())),
+        None => {
+            let end = ["WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "WINDOW"]
+                .iter()
+                .filter_map(|k| find_keyword(list, k, 0))
+                .min()
+                .unwrap_or(list.len());
+            (&list[..end], None)
+        }
+    };
+    let items = crate::core::sql_scan::split_top_level(list, b',')
+        .into_iter()
+        .map(|item| crate::core::rql::lexer_query::split_alias(item.trim()).0.trim())
+        .collect::<Vec<_>>();
+    (!items.iter().any(|i| i.is_empty() || i.ends_with('*'))).then_some((items, sources))
+}
+
+/// Where a value's columns come from: what follows a `FROM`.
+struct Scope<'a> {
+    database: &'a Database,
+    sources: Option<&'a str>,
+    /// Each name asked for, with its type.
+    seen: std::cell::RefCell<Vec<(String, Option<i64>)>>,
+}
+
+impl Scope<'_> {
+    fn column(&self, name: &str) -> Option<i64> {
+        if let Some((_, oid)) = self.seen.borrow().iter().find(|(n, _)| n == name) {
+            return *oid;
+        }
+        let oid = self.sources.and_then(|sources| {
+            let origins = crate::core::rql::catalog_model::column_origins(self.database, &format!("SELECT {name} FROM {sources}"))?;
+            match &origins[..] {
+                [Some(origin)] => Some(origin.type_oid as i64),
+                _ => None,
+            }
+        });
+        self.seen.borrow_mut().push((name.to_string(), oid));
+        oid
+    }
+
+    /// The type `value` has, where its spelling fixes one: a column, a cast,
+    /// a concatenation of texts, a call of a function that returns one type
+    /// whatever it is given, `min`/`max` of such a value, a `CASE` over
+    /// them, a subquery of one such item. A number or TRUE/FALSE is of its
+    /// type only where `literals` (an UPDATE's are left to the value's own
+    /// path, as before).
+    fn kind(&self, value: &str, literals: bool) -> Typed {
+        let value = value.trim();
+        if is_string(value) || value.eq_ignore_ascii_case("NULL") {
+            return Typed::Literal;
+        }
+        if let Some(oid) = literal_type(value) {
+            return if literals { Typed::Known(oid) } else { Typed::Uncertain };
+        }
+        if is_column_name(value) {
+            return self.column(value).map_or(Typed::Uncertain, Typed::Known);
+        }
+        if let Some(oid) = spelled_type(value) {
+            return Typed::Known(oid);
+        }
+        if let Some(parts) = concatenated(value) {
+            // Each a text: a string, a text column, a value cast to text.
+            // An array or a document concatenates to its own type.
+            let texts = parts.iter().all(|part| match self.kind(part, literals) {
+                Typed::Literal => true,
+                Typed::Known(oid) => family(oid) == Some(Family::Text),
+                Typed::Uncertain => false,
+            });
+            return if texts { Typed::Known(25) } else { Typed::Uncertain };
+        }
+        if let Some(results) = case_results(value) {
+            return settled(&results.iter().map(|r| self.kind(r, literals)).collect::<Vec<_>>());
+        }
+        let Some(open) = value.find('(') else { return Typed::Uncertain };
+        if crate::core::rql::expr::matching_paren(value, open) != Some(value.len() - 1) {
+            return Typed::Uncertain;
+        }
+        let inner = value[open + 1..value.len() - 1].trim();
+        let name = value[..open].trim();
+        if name.is_empty() && crate::core::sql_scan::starts_with_keyword(inner, "SELECT") {
+            // A subquery's one column, a string among them, is text.
+            return match select_kinds(self.database, inner).as_deref() {
+                Some([one]) => settled(&[*one]),
+                _ => Typed::Uncertain,
+            };
+        }
+        if name.eq_ignore_ascii_case("min") || name.eq_ignore_ascii_case("max") {
+            return match self.kind(inner, literals) {
+                Typed::Known(oid) => Typed::Known(oid),
+                _ => Typed::Uncertain,
+            };
+        }
+        Typed::Uncertain
+    }
+}
+
+/// `5`, `-5.5`, `TRUE`: a value whose spelling is its type.
+fn literal_type(value: &str) -> Option<i64> {
+    if value.eq_ignore_ascii_case("TRUE") || value.eq_ignore_ascii_case("FALSE") {
+        return Some(16);
+    }
+    let digits = value.strip_prefix('-').unwrap_or(value).trim_start();
+    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+    let all_digits = |t: &str| t.bytes().all(|b| b.is_ascii_digit());
+    if digits.is_empty() || !all_digits(whole) || !all_digits(fraction) || (whole.is_empty() && fraction.is_empty()) {
+        return None;
+    }
+    Some(if digits.contains('.') {
+        1700
+    } else if digits.parse::<i32>().is_ok() {
+        23
+    } else if digits.parse::<i64>().is_ok() {
+        20
+    } else {
+        1700
+    })
+}
+
+/// The results of a `CASE … END` that holds no other `CASE`: what follows
+/// each `THEN`, and its `ELSE`.
+fn case_results(value: &str) -> Option<Vec<&str>> {
+    use crate::core::rql::join::find_keyword;
+    if !crate::core::sql_scan::starts_with_keyword(value, "CASE")
+        || !value.get(value.len().checked_sub(3)?..)?.eq_ignore_ascii_case("END")
+        || find_keyword(value, "CASE", 4).is_some()
+    {
+        return None;
+    }
+    let body = &value[..value.len() - 3];
+    let mut results = Vec::new();
+    let mut at = 0;
+    while let Some(then) = find_keyword(body, "THEN", at) {
+        let from = then + 4;
+        let end = ["WHEN", "ELSE"].iter().filter_map(|k| find_keyword(body, k, from)).min().unwrap_or(body.len());
+        results.push(body[from..end].trim());
+        at = end;
+    }
+    if let Some(other) = find_keyword(body, "ELSE", at) {
+        results.push(body[other + 4..].trim());
+    }
+    (!results.is_empty()).then_some(results)
+}
+
+/// The operands of a top-level `||`, two or more.
+fn concatenated(value: &str) -> Option<Vec<&str>> {
+    let pieces = crate::core::sql_scan::split_top_level(value, b'|');
+    (pieces.len() >= 3
+        && pieces.len() % 2 == 1
+        && pieces.iter().enumerate().all(|(i, p)| p.trim().is_empty() == (i % 2 == 1)))
+    .then(|| pieces.iter().step_by(2).map(|p| p.trim()).collect())
+}
+
+/// `'…'` and nothing after it.
+fn is_string(value: &str) -> bool {
+    let Some(inner) = value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) else { return false };
+    !inner.replace("''", "").contains('\'')
+}
+
+/// The type a value's own spelling names: `x::int`, `CAST(x AS int)`, or a
+/// call of a function of one result type.
+fn spelled_type(value: &str) -> Option<i64> {
+    let known = |name: &str| Some(crate::core::rql::catalog_model::type_oid_by_name(name)).filter(|oid| *oid != 0);
+    if concatenated(value).is_some() {
+        return None;
+    }
+    if let Some((_, name)) = crate::core::rql::expr::trailing_cast(value) {
+        // `a::int + 1` ends in no type's name.
+        return name.chars().all(|c| c.is_alphanumeric() || " _()[],".contains(c)).then(|| known(name)).flatten();
+    }
+    let open = value.find('(')?;
+    if crate::core::rql::expr::matching_paren(value, open)? != value.len() - 1 {
+        return None;
+    }
+    let name = value[..open].trim().to_ascii_lowercase();
+    if name == "cast" {
+        let inner = &value[open + 1..value.len() - 1];
+        let at = crate::core::rql::join::find_keyword(inner, "AS", 0)?;
+        return known(inner[at + 2..].trim());
+    }
+    Some(match name.as_str() {
+        "lower" | "upper" | "btrim" | "ltrim" | "rtrim" | "substr" | "replace" | "md5" | "concat" | "concat_ws" | "left" | "right"
+        | "repeat" | "lpad" | "rpad" | "initcap" | "to_char" => 25,
+        "length" | "char_length" | "character_length" | "strpos" => 23,
+        "count" => 20,
+        "gen_random_uuid" => 2950,
+        "now" => 1184,
+        _ => return None,
+    })
+}
+
+fn mismatch(name: &str, to: i64, from: i64) -> String {
+    let named = |oid| crate::core::rql::catalog_model::format_type(oid, None).unwrap_or_else(|| "unknown".into());
+    format!("column \"{name}\" is of type {} but expression is of type {}", named(to), named(from))
+}
+
+/// The same for `UPDATE t SET n = s`: an assignment whose right side is a
+/// column, of the table or of one in `FROM`, or a value of a spelled type.
+fn update_refusal(database: &Database, head: &str) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    let head = crate::core::rql::lexer_ir::returning_split(head).map_or(head, |(h, _)| h);
+    let head = head.trim_end().trim_end_matches(';');
+    let set = find_keyword(head, "SET", 0)?;
+    let target = head.get("UPDATE".len()..set)?.trim();
+    let target = match target.get(..5) {
+        Some(only) if only.eq_ignore_ascii_case("ONLY ") => target[5..].trim_start(),
+        _ => target,
+    };
+    let rest = &head[set + 3..];
+    let from = find_keyword(rest, "FROM", 0);
+    let end = [from, find_keyword(rest, "WHERE", 0)].into_iter().flatten().min().unwrap_or(rest.len());
+    let sources = match from {
+        Some(at) if at == end => {
+            let tail = &rest[at + 4..];
+            let stop = find_keyword(tail, "WHERE", 0).unwrap_or(tail.len());
+            format!("{target}, {}", tail[..stop].trim())
+        }
+        _ => target.to_string(),
+    };
+    let table = target.split_whitespace().next()?.trim_matches('"');
+    let columns = crate::core::rql::catalog_model::column_types(database, table)?;
+    let mut judged: Vec<(&(String, i64), String)> = Vec::new();
+    for assignment in crate::core::rql::lexer_ct::split_definitions(&rest[..end]) {
+        let Some((left, value)) = assignment.split_once('=') else { continue };
+        let (left, value) = (left.trim(), value.trim());
+        let exact = left.starts_with('"');
+        let bare = left.trim_matches('"');
+        if let Some(column) = columns.iter().find(|(n, _)| if exact { n == bare } else { n.eq_ignore_ascii_case(bare) }) {
+            judged.push((column, value.to_string()));
+        }
+    }
+    let scope = Scope { database, sources: Some(&sources), seen: Default::default() };
+    judged.iter().find_map(|((name, to), value)| {
+        let Typed::Known(from) = scope.kind(value, false) else { return None };
+        (!assignable(from, *to)).then(|| mismatch(name, *to, from))
+    })
+}
+
+/// `s`, `t.s`, `"S"`: a name, with no operator, call, cast or literal, and no
+/// word that is a value of its own.
+fn is_column_name(value: &str) -> bool {
+    let plain = |part: &str| {
+        let part = part.strip_prefix('"').and_then(|p| p.strip_suffix('"')).unwrap_or(part);
+        !part.is_empty()
+            && !part.starts_with(|c: char| c.is_ascii_digit())
+            && part.chars().all(|c| c.is_alphanumeric() || c == '_')
+    };
+    let parts: Vec<&str> = value.split('.').collect();
+    parts.len() <= 2
+        && parts.iter().all(|p| plain(p))
+        && !["DEFAULT", "NULL", "TRUE", "FALSE", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP", "CURRENT_USER", "LOCALTIME", "LOCALTIMESTAMP", "SESSION_USER", "USER"]
+            .iter()
+            .any(|w| value.eq_ignore_ascii_case(w))
 }
 
 /// The columns an `INSERT` assigns, in order, each with its type's oid.
@@ -123,6 +484,47 @@ fn target_columns(database: &Database, prefix: &str) -> Option<Vec<(String, i64)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_type_a_spelling_fixes() {
+        for (v, oid) in [("s::int", 23), ("CAST(s AS numeric(10,2))", 1700), ("lower(s)", 25), ("length(s)", 23), ("count(*)", 20), ("x::timestamp with time zone", 1184)] {
+            assert_eq!(spelled_type(v), Some(oid), "{v}");
+        }
+        for v in ["s::int + 1", "'5'", "f(s)", "lower(s) || 'a'", "s::mood", "length(s) + length(t)", "(s)", "1"] {
+            assert_eq!(spelled_type(v), None, "{v}");
+        }
+        assert_eq!(concatenated("a || 'b|c' || f(x, y)"), Some(vec!["a", "'b|c'", "f(x, y)"]));
+        assert_eq!(concatenated("a | b"), None);
+        assert_eq!(concatenated("a"), None);
+        assert!(is_string("'it''s'") && !is_string("'a' + 'b'") && !is_string("a"));
+        let (items, sources) = select_items("SELECT DISTINCT a AS x, f(b, c) y, 'k' FROM t WHERE a > 1").unwrap();
+        assert_eq!((items, sources), (vec!["a", "f(b, c)", "'k'"], Some("t WHERE a > 1")));
+        assert_eq!(select_items("SELECT 'a' || 'b' LIMIT 1").unwrap(), (vec!["'a' || 'b'"], None));
+        assert!(select_items("SELECT * FROM t").is_none() && select_items("WITH w AS (SELECT 1) SELECT 2").is_none());
+        for (v, oid) in [("5", 23), ("-5", 23), ("5000000000", 20), ("5.5", 1700), ("true", 16)] {
+            assert_eq!(literal_type(v), Some(oid), "{v}");
+        }
+        for v in ["'5'", "a5", "5a", "-", ".", "1e3", "null"] {
+            assert_eq!(literal_type(v), None, "{v}");
+        }
+        assert_eq!(case_results("CASE WHEN a THEN 'x' WHEN b THEN f(c, d) ELSE NULL END"), Some(vec!["'x'", "f(c, d)", "NULL"]));
+        assert_eq!(case_results("CASE WHEN a THEN CASE WHEN b THEN 1 END END"), None);
+        assert_eq!(settled(&[Typed::Literal, Typed::Literal]), Typed::Known(25));
+        assert_eq!(settled(&[Typed::Literal, Typed::Known(23)]), Typed::Known(23));
+        assert_eq!(settled(&[Typed::Known(20), Typed::Known(23)]), Typed::Known(20));
+        assert_eq!(settled(&[Typed::Known(25), Typed::Known(23)]), Typed::Uncertain);
+        assert_eq!(settled(&[Typed::Literal, Typed::Uncertain]), Typed::Uncertain);
+    }
+
+    #[test]
+    fn a_value_that_is_a_column_name() {
+        for v in ["s", "t.s", "\"S\"", "rb.\"S\"", "_a1"] {
+            assert!(is_column_name(v), "{v}");
+        }
+        for v in ["'s'", "s || ''", "s::int", "1", "1.5", "f(s)", "null", "DEFAULT", "true", "a.b.c", "$1", "current_user", "-s", ""] {
+            assert!(!is_column_name(v), "{v}");
+        }
+    }
 
     #[test]
     fn what_postgresql_assigns() {

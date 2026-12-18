@@ -20,7 +20,9 @@
 - **A window function takes aggregates and expressions over groups**: `rank() OVER (PARTITION BY length(g) ORDER BY sum(v))`, `100 * sum(v) / sum(sum(v)) OVER ()`, `lag(count(*)) OVER (ORDER BY g)`, also over the groups of a `ROLLUP`. It was `Column 'sum(v)' not found in schema`.
 - **A query with grouping sets may be sorted by any expression** (`ORDER BY GROUPING(g), g`), may compute with its keys (`coalesce(g, 'all')`), and may name them by position or output name.
 - **`ORDER BY x` with two different output columns called `x` is refused** (42702), as in PostgreSQL. It sorted by the first. `GROUP BY x` the same, where no input column is called so.
-- **`INSERT … SELECT` of a column whose type the target does not take is refused before it runs** (42804): a text column into an integer one, for example. It failed only on the first text that was no number (22P02), and otherwise stored the rows. Write the cast (`SELECT s::int`). MySQL and SQL Server clients keep their implicit conversion.
+- **An `INSERT … SELECT` or `UPDATE` that assigns a value of a type its column does not take is refused before it runs** (42804): a text column or a text expression (`s || 'x'`, `lower(s)`, `v::text`, a `CASE` or subquery of strings, a string through `DISTINCT` or `UNION`) into an integer column, a number into a boolean or a date. It failed only on the first value that did not convert (22P02), and otherwise stored the rows. Write the cast (`SELECT s::int`, `SET k = s::int`). A plain string or NULL is still read as the column's type. MySQL and SQL Server clients keep their implicit conversion.
+- **`ORDER BY 'text'` is refused** (42601, "non-integer constant in ORDER BY"); it sorted by nothing. An `ORDER BY` position outside the select list of a grouping-sets query is reported in PostgreSQL's words.
+- **After a kill during an INSERT, the next start no longer warns "could not read … rows (likely misread header)" at every open.** The row belongs to a transaction that never committed; it was never visible, but it kept that table's filter from pruning until a vacuum. It is now skipped.
 
 ### Native protocol
 

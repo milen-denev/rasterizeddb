@@ -181,3 +181,70 @@ async fn an_insert_of_a_column_of_another_type_is_refused_before_it_runs() {
     }
     assert_eq!(rows(&c, "SELECT count(*) FROM rb").await, "5");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_or_insert_of_a_value_of_another_type_is_refused_before_it_runs() {
+    let (_server, c) = rb().await;
+    run(&c, "CREATE TABLE ra (d date, t timestamptz, n numeric, b bool, r text)").await;
+    run(&c, "INSERT INTO ra VALUES ('2024-01-02', now(), 1.5, true, '7')").await;
+    for (sql, message) in [
+        ("UPDATE rb SET k = s", "column \"k\" is of type integer but expression is of type text"),
+        ("UPDATE rb SET k = s WHERE false", "column \"k\" is of type integer but expression is of type text"),
+        ("UPDATE rb SET s = 'q', v = rb.g WHERE k = 1 RETURNING k", "column \"v\" is of type integer but expression is of type text"),
+        ("UPDATE rb x SET k = x.s", "column \"k\" is of type integer but expression is of type text"),
+        ("UPDATE rb SET k = ra.r FROM ra WHERE rb.k = 1", "column \"k\" is of type integer but expression is of type text"),
+        ("UPDATE ra SET d = n", "column \"d\" is of type date but expression is of type numeric"),
+        ("UPDATE ra SET b = n", "column \"b\" is of type boolean but expression is of type numeric"),
+        ("UPDATE rb SET k = s || ''", "column \"k\" is of type integer but expression is of type text"),
+        ("UPDATE rb SET k = lower(s)", "column \"k\" is of type integer but expression is of type text"),
+        ("UPDATE rb SET k = v::text", "column \"k\" is of type integer but expression is of type text"),
+        ("UPDATE ra SET d = length(r)", "column \"d\" is of type date but expression is of type integer"),
+        ("INSERT INTO rb (k) SELECT s || 'x' FROM rb", "column \"k\" is of type integer but expression is of type text"),
+        ("INSERT INTO rb (k) SELECT '1' || '2'", "column \"k\" is of type integer but expression is of type text"),
+        ("INSERT INTO rb (k) SELECT CAST(v AS text) FROM rb", "column \"k\" is of type integer but expression is of type text"),
+        ("INSERT INTO ra (b) SELECT count(*) FROM rb", "column \"b\" is of type boolean but expression is of type bigint"),
+        ("INSERT INTO rb (k) SELECT DISTINCT '5' FROM rb WHERE false", "column \"k\" is of type integer but expression is of type text"),
+        ("INSERT INTO rb (k) SELECT '5' UNION ALL SELECT '6'", "column \"k\" is of type integer but expression is of type text"),
+        ("INSERT INTO rb (k) SELECT s FROM rb UNION ALL SELECT s FROM rb LIMIT 0", "column \"k\" is of type integer but expression is of type text"),
+        ("INSERT INTO ra (d, r) SELECT '2024-01-02', 'y' UNION ALL SELECT '2024-01-03', 'z'", "column \"d\" is of type date but expression is of type text"),
+        ("INSERT INTO rb (k) SELECT true FROM rb WHERE false", "column \"k\" is of type integer but expression is of type boolean"),
+        ("INSERT INTO ra (b) SELECT 1 FROM ra", "column \"b\" is of type boolean but expression is of type integer"),
+        ("INSERT INTO ra (d) SELECT 1 FROM ra", "column \"d\" is of type date but expression is of type integer"),
+        ("INSERT INTO rb (k) SELECT max(s) FROM rb WHERE false", "column \"k\" is of type integer but expression is of type text"),
+        ("INSERT INTO rb (k) SELECT CASE WHEN true THEN '7' END WHERE false", "column \"k\" is of type integer but expression is of type text"),
+        ("UPDATE rb SET k = (SELECT s FROM rb LIMIT 1) WHERE false", "column \"k\" is of type integer but expression is of type text"),
+        ("UPDATE ra SET b = (SELECT count(*) FROM rb)", "column \"b\" is of type boolean but expression is of type bigint"),
+    ] {
+        assert_eq!(refused(&c, sql).await, ("42804".to_string(), message.to_string()), "{sql}");
+    }
+    for sql in [
+        "UPDATE rb SET s = k WHERE k = 1",
+        "UPDATE rb SET k = v + 100 WHERE k = 2",
+        "UPDATE rb SET k = '30' WHERE k = 3",
+        "UPDATE rb SET k = s::int WHERE false",
+        "UPDATE ra SET n = rb.k FROM rb WHERE rb.k = 4",
+        "UPDATE ra SET d = t, r = n",
+        "INSERT INTO rb (k) SELECT length(s) FROM rb WHERE k = 4",
+        "INSERT INTO rb (s) SELECT k || 'x' FROM rb WHERE k = 4",
+        "INSERT INTO rb (k) SELECT '5' FROM rb WHERE false",
+        "INSERT INTO rb (k) SELECT NULL FROM rb WHERE false",
+        "INSERT INTO rb (k) SELECT 5.5 WHERE false",
+        "INSERT INTO rb (k) SELECT 1 UNION ALL SELECT 2 LIMIT 0",
+        "INSERT INTO rb (k, s) SELECT v, CASE WHEN v > 0 THEN 'p' ELSE s END FROM rb WHERE false",
+        "INSERT INTO ra (n) SELECT max(k) FROM rb WHERE false",
+        "UPDATE rb SET k = (SELECT max(v) FROM rb) WHERE false",
+        "UPDATE ra SET b = true, n = 3",
+    ] {
+        run(&c, sql).await;
+    }
+    assert_eq!(rows(&c, "SELECT k, s FROM rb ORDER BY k, s").await, "1|1 1|- 4|w 30|z 120|y -|4x");
+    assert_eq!(rows(&c, "SELECT n, r FROM ra ORDER BY r").await, "3|4 3|-");
+    // A sort by a string sorts by nothing: refused, in an INSERT's source too.
+    for sql in ["SELECT k FROM rb ORDER BY 'o'", "INSERT INTO rb (s) SELECT 'n' ORDER BY 'o'"] {
+        assert_eq!(refused(&c, sql).await, ("42601".to_string(), "non-integer constant in ORDER BY".to_string()), "{sql}");
+    }
+    assert_eq!(
+        refused(&c, "SELECT g, sum(v) FROM rb GROUP BY ROLLUP (g) ORDER BY 3").await,
+        ("42P10".to_string(), "ORDER BY position 3 is not in select list".to_string())
+    );
+}

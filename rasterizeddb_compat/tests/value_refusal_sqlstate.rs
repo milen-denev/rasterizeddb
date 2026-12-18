@@ -100,8 +100,9 @@ async fn refused_values_carry_postgres_sqlstates() {
 }
 
 /// `INSERT … SELECT` hands each selected value to the same encoder. The
-/// text is computed: a text column itself is refused from its type, before a
-/// row is read (42804, `windows_over_groups`), as PostgreSQL 18 refuses it.
+/// text is a literal: a text column, and a value computed from one, is
+/// refused from its type, before a row is read (42804,
+/// `windows_over_groups`), as PostgreSQL 18 refuses it.
 #[tokio::test(flavor = "multi_thread")]
 async fn insert_select_refusals_carry_the_same_sqlstate() {
     let (_s, pool) = setup().await;
@@ -112,12 +113,15 @@ async fn insert_select_refusals_carry_the_same_sqlstate() {
         ("i", 1, "22P02", r#"invalid input syntax for type integer: "abc""#),
         ("u", 2, "22P02", r#"invalid input syntax for type uuid: "nope""#),
     ] {
-        let sql = format!("INSERT INTO v (id, {}) SELECT 9, t || '' FROM src WHERE k = {}", column, key);
+        let literal = if key == 1 { "abc" } else { "nope" };
+        let sql = format!("INSERT INTO v (id, {}) SELECT 9, '{}' FROM src WHERE k = {}", column, literal, key);
         let r = pool.execute(sqlx::raw_sql(AssertSqlSafe(sql.clone()))).await;
         check(&mut failures, &sql, column, r, code, text);
-        let sql = format!("INSERT INTO v (id, {}) SELECT 9, t FROM src WHERE k = {}", column, key);
-        let r = pool.execute(sqlx::raw_sql(AssertSqlSafe(sql.clone()))).await;
-        check(&mut failures, &sql, column, r, "42804", "but expression is of type text");
+        for value in ["t", "t || ''"] {
+            let sql = format!("INSERT INTO v (id, {}) SELECT 9, {} FROM src WHERE k = {}", column, value, key);
+            let r = pool.execute(sqlx::raw_sql(AssertSqlSafe(sql.clone()))).await;
+            check(&mut failures, &sql, column, r, "42804", "but expression is of type text");
+        }
     }
     assert!(failures.is_empty(), "\n{}", failures.join("\n"));
 }

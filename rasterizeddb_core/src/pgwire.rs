@@ -11243,6 +11243,13 @@ pub(crate) fn rewrite_statement_text<'a>(
         Some(Err(refusal)) => return Err(refusal),
         None => {}
     }
+    // `ORDER BY 'o'`, which sorts by nothing: PostgreSQL's 42601. The MySQL
+    // and SQL Server front ends sort by a constant as those servers do.
+    if !crate::core::rql::assignment::IMPLICIT_ASSIGNMENT.try_with(|on| *on).unwrap_or(false)
+        && let Some(message) = crate::core::rql::output_names::constant_sort(&stmt)
+    {
+        return Err(("42601", message));
+    }
     // `ORDER BY x` with two output columns called `x` (`rql::output_names`).
     if let Some(message) = crate::core::rql::output_names::ambiguous(&stmt, &|name| relation_column_names(database, name)) {
         return Err(("42702", message));
@@ -14800,7 +14807,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     }
     // `invalid_column_reference` too: `GROUP BY 3` or `ORDER BY 3` past the
     // select list, or a UNION's result.
-    if has(" position ") && (has("is not in the select list") || has("is not in the union")) {
+    if has(" position ") && (has("is not in the select list") || has("is not in select list") || has("is not in the union")) {
         return "42P10";
     }
     // A foreign key's definition (phase 3 P4), in PostgreSQL's words, ahead
@@ -21659,7 +21666,7 @@ mod sqlstate_tests {
             ("NOT LIKE is not supported yet", "0A000"),
             ("GROUP BY position 3 is not in the select list, which has 2 item(s)", "42P10"),
             ("ORDER BY position 0 is not in the select list, which has 1 item(s)", "42P10"),
-            ("ORDER BY position 4 is not in the UNION's result", "42P10"),
+            ("ORDER BY position 4 is not in select list", "42P10"),
             ("'FOR UPDATE NOWAIT SKIP LOCKED' is not a supported locking clause", "0A000"),
             (
                 "unexpected Ident(\"x\") after the end of the expression",

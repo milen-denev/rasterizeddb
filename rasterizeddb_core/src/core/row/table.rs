@@ -8846,6 +8846,8 @@ async fn backfill_into<S: StorageIO>(
     // The deleters of rows that could not be read and have one: an old
     // version whose bytes were reclaimed is skipped, not unread (below).
     let mut superseded: Vec<TxId> = Vec::new();
+    // The writers of rows that could not be read and have no deleter.
+    let mut unborn: Vec<TxId> = Vec::new();
     #[cfg(test)]
     let failing = backfill_test_hooks::failing_slots(io_rows.get_location());
 
@@ -8892,6 +8894,19 @@ async fn backfill_into<S: StorageIO>(
                 superseded.push(pointer.xmax);
                 continue;
             }
+            // A row of a transaction that never committed and no longer
+            // runs: rolled back, or cut off by a crash between its pointer
+            // and its bytes (a kill mid-INSERT leaves exactly this, "likely
+            // misread header"). Nothing will ever see it, so it is skipped
+            // like the old version above. Counted unread, it kept the prefix
+            // at every open until a vacuum removed its pointer.
+            if pointer.xmin > crate::core::mvcc::transaction::FROZEN_TX {
+                if first_unread.is_none() {
+                    first_unread = Some((offset / ROW_POINTER_RECORD_LEN as u64, e.to_string()));
+                }
+                unborn.push(pointer.xmin);
+                continue;
+            }
             // Unreadable here is not unreadable to a query, which may read
             // it later (the index build keeps such a slot for the same
             // reason). Skipped, it would read as having no value once the
@@ -8925,8 +8940,8 @@ async fn backfill_into<S: StorageIO>(
         return Err(renumbered());
     }
 
-    let reclaimed = settle_superseded(versions, &superseded).await;
-    unread += superseded.len() as u64 - reclaimed;
+    let (reclaimed, never_written) = settle_unreadable(versions, &superseded, &unborn).await;
+    unread += superseded.len() as u64 - reclaimed + unborn.len() as u64 - never_written;
 
     // Only a scan that started at the beginning, and read every row, can
     // vouch for the prefix. With a row unread the prefix stays: every slot
@@ -8945,19 +8960,25 @@ async fn backfill_into<S: StorageIO>(
         return Err(renumbered());
     }
     info!(
-        "Filter backfill indexed {} rows from slot {} ({} reclaimed old versions skipped)",
-        indexed, start_slot, reclaimed
+        "Filter backfill indexed {} rows from slot {} ({} reclaimed old versions and {} rows of transactions that never committed skipped)",
+        indexed, start_slot, reclaimed, never_written
     );
     Ok(indexed)
 }
 
-/// How many of `deleters` (of rows the backfill could not read) committed:
-/// those rows are old versions whose bytes reclamation reused. Waits up to
-/// ten seconds for the table's versioning to be switched on (an open's
-/// backfill starts before it); without it, none.
-async fn settle_superseded(versions: Option<&StdArc<ArcSwapOption<TransactionManager>>>, deleters: &[TxId]) -> u64 {
-    let Some(versions) = versions.filter(|_| !deleters.is_empty()) else {
-        return 0;
+/// Of the rows the backfill could not read: how many of `deleters` committed
+/// (old versions whose bytes reclamation reused), and how many of `writers`
+/// never committed and never will (rolled back, or cut off by a crash).
+/// Waits up to ten seconds for the table's versioning to be switched on (an
+/// open's backfill starts before it); without it, none of either.
+async fn settle_unreadable(
+    versions: Option<&StdArc<ArcSwapOption<TransactionManager>>>,
+    deleters: &[TxId],
+    writers: &[TxId],
+) -> (u64, u64) {
+    use crate::core::mvcc::transaction::TxOutcome;
+    let Some(versions) = versions.filter(|_| !deleters.is_empty() || !writers.is_empty()) else {
+        return (0, 0);
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let manager = loop {
@@ -8965,14 +8986,18 @@ async fn settle_superseded(versions: Option<&StdArc<ArcSwapOption<TransactionMan
             break m;
         }
         if std::time::Instant::now() >= deadline {
-            return 0;
+            return (0, 0);
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     };
-    deleters
-        .iter()
-        .filter(|&&x| manager.outcome(x) == crate::core::mvcc::transaction::TxOutcome::Committed)
-        .count() as u64
+    let reclaimed = deleters.iter().filter(|&&x| manager.outcome(x) == TxOutcome::Committed).count() as u64;
+    // Read first: nothing below it is in flight, so an outcome read after
+    // it that is not "committed" stays so (a crashed run's transaction
+    // answers "in progress" for good).
+    let oldest_active = manager.oldest_active();
+    let never_written =
+        writers.iter().filter(|&&x| x < oldest_active && manager.outcome(x) != TxOutcome::Committed).count() as u64;
+    (reclaimed, never_written)
 }
 
 /// Fills `indexes` from every version on disk.
