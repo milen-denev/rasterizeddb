@@ -1309,6 +1309,11 @@ pub async fn waiting<S: StorageIO>(table: &Table<S>) -> Option<u64> {
     (slots >= MOVE_AT).then_some(slots)
 }
 
+/// What the name of a table an `EXPORT CRDB` or `IMPORT CRDB` makes for
+/// itself starts with.
+pub const STAGE_PREFIX: &str = "crdb_stage_";
+
+
 /// Moves the rows that wait in column-only `table`'s row files into row
 /// groups, as transaction `tx`: the rows `tx` sees are written as groups
 /// `tx` adds, and deleted from the row files by `tx`. A snapshot that sees
@@ -1316,6 +1321,15 @@ pub async fn waiting<S: StorageIO>(table: &Table<S>) -> Option<u64> {
 /// row once. How many were moved; nothing is written for none.
 pub async fn move_waiting<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result<u64> {
     if !table.schema.special.is_column_only() {
+        return Ok(0);
+    }
+    // A shard's Raft group carries rows as images, and a follower holds the
+    // rows it was sent in its row files: a table whose leader had moved them
+    // into groups would give up all its rows on the leader alone. There the
+    // rows stay where every replica has them. (The table an export or an
+    // import makes for itself is this node's from start to end.)
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::capture::active() && !table.schema.name.starts_with(STAGE_PREFIX) {
         return Ok(0);
     }
     let lock = freeze_lock(&table.io_schema.get_name());
@@ -1333,13 +1347,38 @@ pub async fn move_waiting<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result
         let io_rows = table.io_rows()?.clone();
         let slots = table.io_pointers()?.get_len().await / ROW_POINTER_RECORD_LEN as u64;
         let mut loading = Loading { cells: Cells::new(table, &fields), most: rows_most_of(table) };
+        // The rows in the order they were inserted (a row's id grows with
+        // it): slots are reused, so their order is not that one, and groups
+        // made in slot order overlap in every column that grows with time,
+        // an event's id or its timestamp, and none of them can be skipped.
+        let mut order: Vec<(u64, u64)> = Vec::new();
+        let mut sorted = true;
         let mut at = 0;
         while at < slots {
             let n = (slots - at).min(16 << 10);
-            for p in pointers(table, at, n as usize).await? {
+            for (i, p) in pointers(table, at, n as usize).await?.iter().enumerate() {
                 if !visibility.visible(p.deleted, p.xmin, p.xmax) {
                     continue;
                 }
+                let id = p.id as u64;
+                sorted &= order.last().is_none_or(|(last, _)| *last <= id);
+                order.push((id, at + i as u64));
+            }
+            at += n;
+        }
+        if !sorted {
+            order.sort_unstable();
+        }
+        let mut next = 0;
+        while next < order.len() {
+            // A run of slots side by side is read at once.
+            let first = order[next].1;
+            let mut run = 1;
+            while next + run < order.len() && run < (16 << 10) && order[next + run].1 == first + run as u64 {
+                run += 1;
+            }
+            for p in pointers(table, first, run).await? {
+                // (Seen above, by this snapshot: it still is.)
                 let row = p.fetch_row(io_rows.clone(), &loading.cells.fetch).await.map_err(io::Error::from)?;
                 loading.cells.push(&row)?;
                 moved += 1;
@@ -1348,7 +1387,7 @@ pub async fn move_waiting<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result
                     groups.extend(full.encode()?);
                 }
             }
-            at += n;
+            next += run;
         }
         groups.extend(loading.encode()?);
     }
@@ -1356,7 +1395,12 @@ pub async fn move_waiting<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result
         return Ok(0);
     }
     add(table, groups, tx, true).await?;
-    let deleted = table.delete_waiting_rows(tx, visibility).await.map_err(|e| io::Error::other(e.to_string()))?;
+    // No row a reader sees comes or goes: a change stream is told nothing.
+    #[cfg(feature = "logical_replication")]
+    let deleted = crate::core::cdc::unstreamed(table.delete_waiting_rows(tx, visibility)).await;
+    #[cfg(not(feature = "logical_replication"))]
+    let deleted = table.delete_waiting_rows(tx, visibility).await;
+    let deleted = deleted.map_err(|e| io::Error::other(e.to_string()))?;
     if deleted != moved {
         // (The transaction is rolled back by the caller: nothing is moved.)
         return Err(io::Error::other(format!(

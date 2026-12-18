@@ -5,7 +5,8 @@
 //! or by row groups, long text by symbols, groups finished per row group, a
 //! nullable column added, `uuid` and `inet` columns, an analytics table
 //! partitioned by tenant under time, rows carried as a `.crdb` file, and a
-//! settling table's rows moved to its settled side.
+//! settling table's rows moved to its settled side, a file's rows reported to
+//! a change stream and to a replica, and a row found by a text or uuid id.
 
 use super::correlated_subquery_tests::pg_rows;
 use super::owner_tests::{Session, ok, send, session};
@@ -666,4 +667,174 @@ async fn a_settling_table_moves_the_rows_its_rule_names() {
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM pg_class WHERE relname IN ('j', 'j_settled', 'j_all')").await, "0");
     ok(&db, &mut s, "DROP SETTLING TABLE carts").await;
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM pg_class WHERE relname IN ('carts', 'carts_settled', 'carts_all')").await, "0");
+}
+
+/// With a change stream attached an import's rows are written as rows, each
+/// one reported, and a drain deletes by statement; the table the statement
+/// makes for itself is not reported.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_reaches_a_change_stream() {
+    let (_dir, db) = on_disk("stream").await;
+    let mut s = session(&db);
+    fill(&db, &mut s, "sr", 1_500, 3).await;
+    copy_of(&db, &mut s, "so", "sr", "column_only").await;
+    ok(&db, &mut s, "EXPORT CRDB FROM so INTO sp").await;
+    super::feature_round_tests::ok(&db, &mut s, "SELECT pg_create_logical_replication_slot('col_stream', 'test_decoding', true)").await;
+    ok(&db, &mut s, &format!("CREATE TABLE si ({COLUMNS}) USING column_only")).await;
+    ok(&db, &mut s, "IMPORT CRDB INTO si FROM sp").await;
+    alike(&db, &mut s, "sr", &["si"], &QUERIES[..3]).await;
+    // (A few hundred at a time: the test's pipe holds no more.)
+    let mut data: Vec<String> = Vec::new();
+    loop {
+        let changes = super::feature_round_tests::ok(&db, &mut s, "SELECT * FROM pg_logical_slot_get_changes('col_stream', NULL, 200)").await;
+        if changes.is_empty() {
+            break;
+        }
+        data.extend(changes.iter().filter_map(|r| r.get(2).cloned().flatten()));
+    }
+    assert_eq!(data.iter().filter(|d| d.contains("si: INSERT")).count(), 1_500);
+    assert!(!data.iter().any(|d| d.contains("crdb_stage")), "the statement's own table is reported");
+    // Its rows moved into row groups: nothing a reader sees changed.
+    ok(&db, &mut s, "SELECT count(*) FROM si").await;
+    crate::pgwire::declared_partition_statements::analytics::move_waiting(&db, "si").await.unwrap();
+    assert!(super::feature_round_tests::ok(&db, &mut s, "SELECT * FROM pg_logical_slot_get_changes('col_stream', NULL, NULL)").await.is_empty());
+    alike(&db, &mut s, "sr", &["si"], &QUERIES[..3]).await;
+    ok(&db, &mut s, "EXPORT CRDB FROM si INTO sq DRAIN").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM si").await, "0");
+    ok(&db, &mut s, "IMPORT CRDB INTO si FROM sq SET (note = 'back')").await;
+    assert_eq!(pg_rows(&db, &mut s, "SELECT count(*), min(note), max(note) FROM si").await[0], ["1500", "back", "back"].map(|v| Some(v.to_string())));
+    super::feature_round_tests::ok(&db, &mut s, "SELECT pg_drop_replication_slot('col_stream')").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM pg_class WHERE relname LIKE 'crdb_stage_%'").await, "0");
+}
+
+/// A row looked for by an id that is a text or a uuid: found, or not, as a
+/// row table finds it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_is_found_by_a_text_or_uuid_id() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let columns = "id UUID, tid TEXT, code CHARACTER(6), v BIGINT NOT NULL";
+    let rows = "SELECT CASE WHEN i % 9 = 0 THEN NULL ELSE (lpad(to_hex(i), 12, '0') || '7' || substr(md5(i::text), 1, 19))::uuid END, \
+                CASE WHEN i % 13 = 0 THEN NULL ELSE 'evt_' || lpad(i::text, 9, '0') END, 'c' || (i % 50), i FROM generate_series(1, 30000) i";
+    for (t, using) in [("ir", ""), ("ic", " USING columnar"), ("io", " USING column_only")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {t} ({columns}){using}")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} {rows}")).await;
+    }
+    let id = one(&db, &mut s, "SELECT id::text FROM ir WHERE v = 20001").await;
+    let queries = [
+        format!("SELECT v, tid FROM {{t}} WHERE id = '{id}'"),
+        "SELECT count(*) FROM {t} WHERE id = 'ffffffff-ffff-7fff-bfff-ffffffffffff'".to_string(),
+        "SELECT count(*) FROM {t} WHERE id = '00000000-0000-7000-8000-000000000000'".to_string(),
+        "SELECT v, id FROM {t} WHERE tid = 'evt_000000007'".to_string(),
+        "SELECT count(*) FROM {t} WHERE tid = 'evt_000000013'".to_string(),
+        "SELECT count(*) FROM {t} WHERE tid = 'evt_00000000'".to_string(),
+        "SELECT count(*) FROM {t} WHERE tid = 'zzz' OR tid = 'evt_000029999'".to_string(),
+        "SELECT sum(v), count(*) FROM {t} WHERE tid IN ('evt_000000005', 'evt_000030000', 'nope')".to_string(),
+        "SELECT count(*), sum(v) FROM {t} WHERE code = 'c7'".to_string(),
+        "SELECT count(*), sum(v) FROM {t} WHERE code = 'c7    ' AND tid = 'evt_000000057'".to_string(),
+        format!("SELECT count(*) FROM {{t}} WHERE id = '{id}' AND tid = 'evt_000020001' AND v > 5"),
+        format!("SELECT count(*) FROM {{t}} WHERE id = '{id}' AND tid = 'evt_000020002'"),
+    ];
+    let queries: Vec<&str> = queries.iter().map(String::as_str).collect();
+    alike(&db, &mut s, "ir", &["ic", "io"], &queries).await;
+}
+
+/// One node of a replicating pair, as `replication::hardening_tests` makes
+/// them.
+async fn replicating(node_id: u64, bound: (std::net::TcpListener, u16), peer: (&str, u16)) -> Arc<Database> {
+    use crate::replication::config::{PeerConfig, ReplicationConfig};
+    use std::time::Duration;
+    let (socket, port) = bound;
+    let database = crate::replication::test_support::in_memory_database().await;
+    let config = ReplicationConfig {
+        node_id,
+        listen_port: port,
+        peers: vec![PeerConfig::new(peer.0, format!("127.0.0.1:{}", peer.1))],
+        listen_addr: "127.0.0.1".to_string(),
+        batch_linger: Duration::from_micros(200),
+        reconnect_base: Duration::from_millis(25),
+        reconnect_max: Duration::from_millis(200),
+        connect_timeout: Duration::from_secs(2),
+        request_timeout: Duration::from_secs(5),
+        ack_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    database.replication.set_config(config).expect("a valid configuration");
+    database.replication.serve_on(socket);
+    Database::start_replication(database.clone()).expect("replication should start");
+    database
+}
+
+/// On a replicating node a file's rows are sent on as the statements that
+/// write them, and a drain as the one that deletes them: the other node
+/// ends with the same rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_reaches_a_replica() {
+    use crate::replication::test_support::listener;
+    let (bound_one, bound_two) = (listener(), listener());
+    let (port_one, port_two) = (bound_one.1, bound_two.1);
+    let first = replicating(1, bound_one, ("two", port_two)).await;
+    let second = replicating(2, bound_two, ("one", port_one)).await;
+    let mut s = session(&first);
+    let mut t = session(&second);
+    fill(&first, &mut s, "pr", 6_000, 3).await;
+    copy_of(&first, &mut s, "po", "pr", "column_only").await;
+    ok(&first, &mut s, "EXPORT CRDB FROM po INTO pp").await;
+    ok(&first, &mut s, &format!("CREATE TABLE pi ({COLUMNS}) USING column_only")).await;
+    ok(&first, &mut s, &format!("CREATE TABLE ph ({COLUMNS}, tenant BIGINT)")).await;
+    ok(&first, &mut s, "IMPORT CRDB INTO pi FROM pp").await;
+    ok(&first, &mut s, "IMPORT CRDB INTO ph FROM pp SET (tenant = 4)").await;
+    ok(&first, &mut s, "EXPORT CRDB FROM po INTO pq DRAIN").await;
+    ok(&first, &mut s, "CREATE TABLE pdone (id BIGINT PRIMARY KEY)").await;
+    alike(&first, &mut s, "pr", &["pi", "ph"], QUERIES).await;
+    assert_eq!(one(&first, &mut s, "SELECT count(*) FROM po").await, "0");
+    // The last statement of the first node has arrived: so has all before it.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while send(&second, &mut t, "SELECT count(*) FROM pdone").await.is_err() {
+        assert!(std::time::Instant::now() < deadline, "the second node never got the first one's statements");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    alike(&second, &mut t, "pr", &["pi", "ph"], QUERIES).await;
+    assert_eq!(one(&second, &mut t, "SELECT count(*) FROM po").await, "0");
+    assert_eq!(pg_rows(&second, &mut t, "SELECT count(*), min(tenant), max(tenant) FROM ph").await[0], ["6000", "4", "4"].map(|v| Some(v.to_string())));
+    assert_eq!(one(&second, &mut t, "SELECT count(*) FROM pg_class WHERE relname LIKE 'crdb_stage_%'").await, "0");
+}
+
+/// A `character(n)` column is shown and compared blank-padded, as a row
+/// table's is: equal to a constant with spaces after it, text beside a text
+/// column, and matched by `LIKE` as it is shown.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_character_column_is_padded_as_in_a_row_table() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let columns = "code CHARACTER(6), x TEXT, tid TEXT, v BIGINT NOT NULL";
+    let rows = "SELECT CASE WHEN i % 17 = 0 THEN NULL ELSE 'c' || (i % 50) END, 'c' || (i % 50) || '    ', 'evt_' || lpad(i::text, 9, '0'), i FROM generate_series(1, 3000) i";
+    for (t, using) in [("cr", ""), ("cc", " USING columnar"), ("co", " USING column_only")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {t} ({columns}){using}")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} {rows}")).await;
+    }
+    alike(
+        &db,
+        &mut s,
+        "cr",
+        &["cc", "co"],
+        &[
+            "SELECT code, v FROM {t} WHERE v IN (7, 17, 34) ORDER BY v",
+            "SELECT count(*) FROM {t} WHERE code = 'c7    '",
+            "SELECT count(*) FROM {t} WHERE code = 'c7'",
+            "SELECT count(*) FROM {t} WHERE code = x",
+            "SELECT count(*) FROM {t} WHERE code IN ('c7  ', 'c8')",
+            "SELECT count(*) FROM {t} WHERE code LIKE 'c7'",
+            "SELECT count(*) FROM {t} WHERE code LIKE 'c7%'",
+            "SELECT count(*) FROM {t} WHERE code LIKE 'c7    '",
+            "SELECT count(*) FROM {t} WHERE code < 'c1 '",
+            "SELECT count(*) FROM {t} WHERE code <> 'c7  '",
+            "SELECT max(code), min(code), count(DISTINCT code), count(code) FROM {t}",
+            "SELECT code, count(*) FROM {t} GROUP BY code ORDER BY code NULLS FIRST LIMIT 5",
+            "SELECT count(*), sum(v) FROM {t} WHERE code = 'c7    ' AND tid = 'evt_000000057'",
+            "SELECT count(*) FROM {t} a JOIN {t} b ON a.code = b.x WHERE a.v = 7",
+            "SELECT count(*) FROM {t} a JOIN {t} b ON a.code = b.code WHERE a.v = 7",
+        ],
+    )
+    .await;
 }

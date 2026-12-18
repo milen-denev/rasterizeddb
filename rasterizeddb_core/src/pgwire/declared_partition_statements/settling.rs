@@ -355,7 +355,7 @@ async fn drop_table(database: &Arc<Database>, state: &mut SessionState, name: &s
 
 /// `rule` with every `now()` (and what else names the current time) as the
 /// one instant `at`: what a move asks twice, of the same rows.
-fn at_instant(rule: &str, at: &str) -> String {
+pub(super) fn at_instant(rule: &str, at: &str) -> String {
     let (tokens, spans) = lock_set::tokens_spanned(rule);
     let word = |i: usize| match tokens.get(i) {
         Some(Tok::Word { text, quoted: false }) => text.to_ascii_lowercase(),
@@ -390,7 +390,7 @@ fn at_instant(rule: &str, at: &str) -> String {
 }
 
 /// Microseconds since 1970 as a `timestamptz` is written.
-fn instant(us: i64) -> String {
+pub(super) fn instant(us: i64) -> String {
     let (days, rem) = (us.div_euclid(86_400_000_000), us.rem_euclid(86_400_000_000));
     let (y, m, d) = crate::core::value_codec::civil_from_days(days);
     let (h, mi, se, f) = (rem / 3_600_000_000, rem / 60_000_000 % 60, rem / 1_000_000 % 60, rem % 1_000_000);

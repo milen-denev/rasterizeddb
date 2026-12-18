@@ -1379,7 +1379,25 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
                 let out = (0..n).map(|i| (bits[i / 64] >> (i % 64) & 1 == 1) != *neg).collect();
                 return Ok(V::Col(Col { ty: Ty::Bool, db: DbType::BOOL, data: Data::Bool(out), nulls: c.nulls.clone() }));
             }
-            let out: Vec<bool> = v.map_bool(|s| pat.matches(if pad { trim_pad(s) } else { s }) != *neg);
+            // A `character(n)` is matched as it is shown: padded to `n`.
+            let width = match &c.db {
+                DbType::BPCHAR(w) => *w as usize,
+                _ => 0,
+            };
+            let out: Vec<bool> = v.map_bool(|s| {
+                if !pad {
+                    return pat.matches(s) != *neg;
+                }
+                let s = trim_pad(s);
+                let chars = s.iter().filter(|b| **b & 0xC0 != 0x80).count();
+                if chars >= width {
+                    return pat.matches(s) != *neg;
+                }
+                let mut shown = Vec::with_capacity(s.len() + width - chars);
+                shown.extend_from_slice(s);
+                shown.resize(s.len() + width - chars, b' ');
+                pat.matches(&shown) != *neg
+            });
             V::Col(Col { ty: Ty::Bool, db: DbType::BOOL, data: Data::Bool(out), nulls: c.nulls.clone() })
         }
         K::Arith(op, l, r) => {
@@ -1988,7 +2006,15 @@ fn eval_cmp(c: Cmp, l: &BE, r: &BE, b: &Batch) -> Result<Col, String> {
     let n = b.rows;
     let lv = eval(l, b)?;
     let rv = eval(r, b)?;
-    let pad = padded(&l.db) || padded(&r.db);
+    // A `character(n)` compares blank-padded with another, and with a
+    // constant (which takes its type); beside a text column it is text,
+    // its padding gone and the other's spaces counted.
+    let pad = match (padded(&l.db), padded(&r.db)) {
+        (true, true) => true,
+        (true, false) => r.is_const(),
+        (false, true) => l.is_const(),
+        (false, false) => false,
+    };
     let mut out = vec![false; n];
     let mut nulls: Option<Vec<bool>> = None;
     let mark_null = |i: usize, nulls: &mut Option<Vec<bool>>| {

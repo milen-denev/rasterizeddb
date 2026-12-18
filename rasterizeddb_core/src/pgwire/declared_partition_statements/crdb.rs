@@ -339,12 +339,7 @@ async fn plain(database: &Arc<Database>, tx: TxId, name: &str, mode: TableMode) 
 fn staging_name() -> String {
     // (Not one of the engine's own `__rdb_` names: it is made, filled and
     // dropped by statements, as the session's.)
-    format!("crdb_stage_{}", hex(&crate::core::value_codec::random_uuid_v4()[..8]))
-}
-
-/// The count a command tag ends with.
-fn tag_count(tag: &str) -> u64 {
-    tag.rsplit(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0)
+    format!("{}{}", store::STAGE_PREFIX, hex(&crate::core::value_codec::random_uuid_v4()[..8]))
 }
 
 macro_rules! tri {
@@ -354,6 +349,144 @@ macro_rules! tri {
             Err(failure) => return Ok(Err(failure)),
         }
     };
+}
+
+/// Whether what this database writes is sent on: to a replica as its
+/// statements, to a shard's Raft group or a change stream as row images.
+/// Row groups written or dropped as they are reach none of them, so a file's
+/// rows come and go by statements there.
+fn sent_on(database: &Arc<Database>) -> bool {
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::capture::active() {
+        return true;
+    }
+    #[cfg(feature = "logical_replication")]
+    if crate::core::cdc::active() {
+        return true;
+    }
+    database.replication.is_active()
+}
+
+/// Whether `name` is a table a statement here made for itself, and what is
+/// done to it stays on this node: it holds nothing another node needs, and
+/// a replica that was sent its making kept it. (A shard's Raft group takes a
+/// transaction's writes whole, so there it travels with the rest.)
+fn stays_here(name: &str) -> bool {
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::capture::active() {
+        return false;
+    }
+    name.trim_matches('"').starts_with(store::STAGE_PREFIX)
+}
+
+/// [`run_plain`], as this node's alone when `name` is a table of the
+/// statement's own ([`stays_here`]).
+async fn run_own(database: &Arc<Database>, state: &mut SessionState, name: &str, sql: &str, ddl: bool) -> io::Result<Result<String, Failure>> {
+    if stays_here(name) {
+        crate::replication::Replication::local_only(run_plain(database, state, sql, ddl)).await
+    } else {
+        run_plain(database, state, sql, ddl).await
+    }
+}
+
+/// Rows of one `INSERT` that carries a file's rows by their values.
+const ROWS_PER_INSERT: usize = 500;
+/// The most text one such `INSERT` holds, about.
+const BYTES_PER_INSERT: usize = 1 << 20;
+
+/// Carries the rows of `staging` into `table` by `INSERT … VALUES`
+/// statements, each row's values as their text: what a replica replays and a
+/// change stream reports. How many rows.
+async fn carry_by_values(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    tx: TxId,
+    table: &str,
+    staging: &str,
+    columns: &[String],
+    set: &[(String, String)],
+) -> io::Result<Result<u64, Failure>> {
+    use crate::auth::quote;
+    let mut targets: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
+    // One instant for every row and every replica.
+    let at = settling::instant(crate::core::rql::analytics::now());
+    let mut fixed = String::new();
+    for (column, value) in set {
+        targets.push(quote_ident(column));
+        fixed.push_str(", ");
+        fixed.push_str(&settling::at_instant(value, &at));
+    }
+    let head = format!("INSERT INTO {} ({}) VALUES ", quote_ident(table), targets.join(", "));
+    // Each value as the wire would write it in text, the form a dump
+    // restores from.
+    let (scales, bytea): (Vec<Option<u32>>, Vec<bool>) = {
+        let Some(view) = database.schema_view(staging) else { return Ok(Err(no_table(staging))) };
+        let of = |c: &String| field(&view.schema().fields, c);
+        (columns.iter().map(|c| of(c).and_then(|f| f.scale)).collect(), columns.iter().map(|c| of(c).is_some_and(|f| f.db_type == DbType::BYTEA)).collect())
+    };
+    let read: Vec<String> = columns.iter().map(|c| quote_ident(c)).collect();
+    let select = if read.is_empty() {
+        format!("SELECT 1 FROM {}", quote_ident(staging))
+    } else {
+        format!("SELECT {} FROM {}", read.join(", "), quote_ident(staging))
+    };
+    let response = tri!(dp::run(database, &select, Some(tx)).await.map_err(engine));
+    if response.first() != Some(&2) {
+        return Ok(Ok(0));
+    }
+    let rows = tri!(crate::core::row::row::vec_into_rows(&response[1..]).map_err(|e| engine(e.to_string())));
+    drop(response);
+    let mut carried = 0u64;
+    let mut sql = head.clone();
+    let mut held = 0usize;
+    for row in &rows {
+        if held > 0 {
+            sql.push_str(", ");
+        }
+        sql.push('(');
+        for (i, _) in columns.iter().enumerate() {
+            if i > 0 {
+                sql.push_str(", ");
+            }
+            match row.columns.get(i) {
+                Some(c) if c.column_type != DbType::NULL && (bytea[i] || c.column_type == DbType::BYTEA) => {
+                    sql.push_str("'\\x");
+                    sql.push_str(&hex(c.data.into_slice()));
+                    sql.push_str("'::bytea");
+                }
+                Some(c) if c.column_type != DbType::NULL => {
+                    let Some(text) = crate::pgwire::format_column_text_scaled(c.column_type.clone(), c.data.into_slice(), scales[i]) else {
+                        return Ok(Err(refuse("0A000", format!("a value of column \"{}\" has no text form to send on", columns[i]))));
+                    };
+                    sql.push_str(&quote(&text));
+                }
+                _ => sql.push_str("NULL"),
+            }
+        }
+        if columns.is_empty() {
+            sql.push_str(fixed.trim_start_matches(", "));
+        } else {
+            sql.push_str(&fixed);
+        }
+        sql.push(')');
+        held += 1;
+        if held == ROWS_PER_INSERT || sql.len() >= BYTES_PER_INSERT {
+            let tag = tri!(run_internal(database, state, &sql).await?.map_err(engine));
+            carried += tag_count(&tag);
+            sql.truncate(head.len());
+            held = 0;
+        }
+    }
+    if held > 0 {
+        let tag = tri!(run_internal(database, state, &sql).await?.map_err(engine));
+        carried += tag_count(&tag);
+    }
+    Ok(Ok(carried))
+}
+
+/// The count a command tag ends with.
+fn tag_count(tag: &str) -> u64 {
+    tag.rsplit(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0)
 }
 
 /// The pieces table as an export fills it.
@@ -374,12 +507,108 @@ impl Pieces {
         while self.pending.len() - at >= PIECE || (last && at < self.pending.len()) {
             let end = (at + PIECE).min(self.pending.len());
             let sql = format!("INSERT INTO {} (seq, piece) VALUES ({}, '\\x{}'::bytea)", self.table, self.next, hex(&self.pending[at..end]));
-            tri!(run_plain(database, state, &sql, false).await?);
+            tri!(run_own(database, state, &self.table, &sql, false).await?);
             self.next += 1;
             at = end;
         }
         self.pending.drain(..at);
         Ok(Ok(()))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// COPY … (FORMAT crdb)
+// ---------------------------------------------------------------------------
+
+/// The name of a pieces table a `COPY` makes for itself.
+fn own_pieces() -> String {
+    format!("{}p_{}", store::STAGE_PREFIX, hex(&crate::core::value_codec::random_uuid_v4()[..8]))
+}
+
+/// Opens the block a `COPY (FORMAT crdb)` does all its work in, unless the
+/// session has one open: the pieces table it makes is read, and dropped, by
+/// the transaction that made it.
+pub(in crate::pgwire) async fn copy_begin(database: &Arc<Database>, state: &mut SessionState) -> io::Result<Result<bool, Failure>> {
+    begin_own(database, state).await
+}
+
+/// Ends the block [`copy_begin`] opened.
+pub(in crate::pgwire) async fn copy_end(database: &Arc<Database>, state: &mut SessionState, own: bool, ok: bool) -> io::Result<Result<(), Failure>> {
+    if !own {
+        return Ok(Ok(()));
+    }
+    let ended = run_internal(database, state, if ok { "COMMIT" } else { "ROLLBACK" }).await?;
+    Ok(if ok { ended.map(|_| ()).map_err(engine) } else { Ok(()) })
+}
+
+/// `COPY table TO STDOUT (FORMAT crdb)`: the table's rows as one file, in a
+/// pieces table made for the statement. Its name and how many rows.
+pub(in crate::pgwire) async fn copy_out(database: &Arc<Database>, state: &mut SessionState, table: &str) -> io::Result<Result<(String, u64), Failure>> {
+    let pieces = own_pieces();
+    let export = Statement::Export { table: table.to_string(), pieces: pieces.clone(), drain: false, meta: Vec::new(), file_id: None };
+    match work(database, state, Ok(export)).await? {
+        Ok(tag) => Ok(Ok((pieces, tag_count(&tag)))),
+        Err(failure) => {
+            drop_pieces(database, state, &pieces).await?;
+            Ok(Err(failure))
+        }
+    }
+}
+
+/// The pieces of `pieces` from `at` on, a few at a time; none when it ends.
+pub(in crate::pgwire) async fn pieces_from(database: &Arc<Database>, state: &SessionState, pieces: &str, at: i64) -> Result<Vec<Vec<u8>>, Failure> {
+    let sql = format!("SELECT piece FROM {} WHERE seq >= {at} AND seq < {} ORDER BY seq", quote_ident(pieces), at + PIECES_AT_ONCE);
+    let response = dp::run(database, &sql, state.current_tx()).await.map_err(engine)?;
+    if response.first() != Some(&2) {
+        return Ok(Vec::new());
+    }
+    let rows = crate::core::row::row::vec_into_rows(&response[1..]).map_err(|e| engine(e.to_string()))?;
+    Ok(rows.into_iter().filter_map(|row| row.columns.first().map(|c| c.data.into_slice().to_vec())).collect())
+}
+
+/// Drops a pieces table a `COPY` made, if it is there.
+pub(in crate::pgwire) async fn drop_pieces(database: &Arc<Database>, state: &mut SessionState, pieces: &str) -> io::Result<()> {
+    if database.schema_view(pieces).is_some() && !state.transaction.as_ref().is_some_and(|t| t.failed) {
+        let _ = run_own(database, state, pieces, &format!("DROP TABLE IF EXISTS {}", quote_ident(pieces)), true).await?;
+    }
+    Ok(())
+}
+
+/// `COPY table FROM STDIN (FORMAT crdb)`: the file as it arrives.
+pub(in crate::pgwire) struct CopyIn {
+    pieces: Pieces,
+}
+
+impl CopyIn {
+    pub(in crate::pgwire) async fn begin(database: &Arc<Database>, state: &mut SessionState) -> io::Result<Result<CopyIn, Failure>> {
+        let table = own_pieces();
+        let create = format!("CREATE TABLE {} (seq INTEGER PRIMARY KEY, piece BYTEA NOT NULL)", quote_ident(&table));
+        tri!(run_own(database, state, &table, &create, true).await?);
+        Ok(Ok(CopyIn { pieces: Pieces { table, next: 0, pending: Vec::new() } }))
+    }
+
+    pub(in crate::pgwire) async fn put(&mut self, database: &Arc<Database>, state: &mut SessionState, bytes: Vec<u8>) -> io::Result<Result<(), Failure>> {
+        self.pieces.put(database, state, bytes, false).await
+    }
+
+    /// The file is whole: its rows go into `table`. How many.
+    pub(in crate::pgwire) async fn finish(mut self, database: &Arc<Database>, state: &mut SessionState, table: &str) -> io::Result<Result<u64, Failure>> {
+        let name = self.pieces.table.clone();
+        let put = self.pieces.put(database, state, Vec::new(), true).await?;
+        let done = match put {
+            Ok(()) => {
+                let import = Statement::Import { table: table.to_string(), pieces: name.clone(), once: false, set: Vec::new(), publish: None };
+                work(database, state, Ok(import)).await?.map(|tag| tag_count(&tag))
+            }
+            Err(failure) => Err(failure),
+        };
+        drop_pieces(database, state, &name).await?;
+        Ok(done)
+    }
+
+    /// The client gave up: nothing is kept.
+    pub(in crate::pgwire) async fn abandon(self, database: &Arc<Database>, state: &mut SessionState) -> io::Result<()> {
+        drop_pieces(database, state, &self.pieces.table).await
     }
 }
 
@@ -398,9 +627,10 @@ async fn export(
     let Some(view) = database.schema_view(table) else { return Ok(Err(no_table(table))) };
     let schema = view.schema().clone();
     drop(view);
-    let direct = !parent && schema.special.is_column_only();
+    // (Sent on, a drain is the `DELETE` the other nodes are sent.)
+    let direct = !parent && schema.special.is_column_only() && !(drain && sent_on(database));
     let create = format!("CREATE TABLE {} (seq INTEGER PRIMARY KEY, piece BYTEA NOT NULL)", quote_ident(pieces));
-    tri!(run_plain(database, state, &create, true).await?);
+    tri!(run_own(database, state, pieces, &create, true).await?);
     let source = if direct {
         table.to_string()
     } else {
@@ -423,7 +653,7 @@ async fn export(
             .collect();
         let columns: Vec<String> = typed.iter().map(|(name, ty)| format!("{name} {ty}")).collect();
         let create = format!("CREATE TABLE {} ({}) USING column_only", quote_ident(&staging), columns.join(", "));
-        tri!(run_plain(database, state, &create, true).await?);
+        tri!(run_own(database, state, &staging, &create, true).await?);
         let names: Vec<String> = typed.iter().map(|(name, _)| name.clone()).collect();
         let names = names.join(", ");
         let read: Vec<String> = fields
@@ -435,7 +665,12 @@ async fn export(
             })
             .collect();
         let fill = format!("INSERT INTO {} ({names}) SELECT {} FROM {}", quote_ident(&staging), read.join(", "), quote_ident(table));
-        tri!(run_internal(database, state, &fill).await?.map_err(engine));
+        let filled = if stays_here(&staging) {
+            crate::replication::Replication::local_only(run_internal(database, state, &fill)).await?
+        } else {
+            run_internal(database, state, &fill).await?
+        };
+        tri!(filled.map_err(engine));
         staging
     };
     let from = tri!(plain(database, tx, &source, TableMode::RowExclusive).await);
@@ -510,7 +745,7 @@ async fn export(
     }
     drop(from);
     if !direct {
-        tri!(run_plain(database, state, &format!("DROP TABLE {}", quote_ident(&source)), true).await?);
+        tri!(run_own(database, state, &source, &format!("DROP TABLE {}", quote_ident(&source)), true).await?);
     }
     Ok(Ok(format!("EXPORT {rows}")))
 }
@@ -527,6 +762,9 @@ struct Plan {
     /// The table made for the statement, and the statement that carries its
     /// rows on.
     staged: Option<(String, String)>,
+    /// The file's columns that are carried, when the rows go on by their
+    /// values ([`carry_by_values`]).
+    by_values: Option<Vec<String>>,
 }
 
 fn bad_file(e: String) -> Failure {
@@ -629,14 +867,17 @@ async fn import(
     let (header, sha256) = tri!(reader.finish().map_err(bad_file));
     debug_assert_eq!(header.rows, rows);
     let Some(plan) = plan else { return Ok(Err(bad_file("the file ends early".to_string()))) };
-    let Plan { into, staged, .. } = plan;
+    let Plan { into, staged, by_values, .. } = plan;
     drop(into);
     if let Some((staging, carry)) = staged {
-        let tag = tri!(run_internal(database, state, &carry).await?.map_err(engine));
-        if tag_count(&tag) != rows {
-            return Ok(Err(engine(format!("{rows} rows were read from the file and {} were stored in \"{table}\"", tag_count(&tag)))));
+        let stored = match &by_values {
+            Some(columns) => tri!(carry_by_values(database, state, tx, table, &staging, columns, set).await?),
+            None => tag_count(&tri!(run_internal(database, state, &carry).await?.map_err(engine))),
+        };
+        if stored != rows {
+            return Ok(Err(engine(format!("{rows} rows were read from the file and {stored} were stored in \"{table}\""))));
         }
-        tri!(run_plain(database, state, &format!("DROP TABLE {}", quote_ident(&staging)), true).await?);
+        tri!(run_own(database, state, &staging, &format!("DROP TABLE {}", quote_ident(&staging)), true).await?);
     }
     if once {
         // The row `plan_for` wrote says how much the file held.
@@ -766,7 +1007,9 @@ async fn plan_for(
     let same = |f: &SchemaField, c: &crdb::FileColumn| {
         store::class_for(f) == c.class && crate::core::introspect::declared_type(f, &schema).eq_ignore_ascii_case(&c.sql_type)
     };
-    let direct = !parent
+    let sent_on = sent_on(database);
+    let direct = !sent_on
+        && !parent
         && schema.special.is_column_only()
         && set.is_empty()
         && taken.iter().zip(&header.columns).all(|(f, c)| same(f, c))
@@ -775,7 +1018,7 @@ async fn plan_for(
     if direct {
         let into = tri!(plain(database, tx, table, TableMode::RowExclusive).await);
         let required = taken.iter().filter(|f| not_null(&f.name)).map(|f| (f.write_order, f.name.clone())).collect();
-        return Ok(Ok(Some(Plan { into, orders: taken.iter().map(|f| f.write_order).collect(), required, staged: None })));
+        return Ok(Ok(Some(Plan { into, orders: taken.iter().map(|f| f.write_order).collect(), required, staged: None, by_values: None })));
     }
     let staging = staging_name();
     let columns: Vec<String> = header.columns.iter().map(|c| format!("{} {}", quote_ident(&c.name), c.sql_type)).collect();
@@ -783,7 +1026,7 @@ async fn plan_for(
         return Ok(Err(bad_file("it has no columns".to_string())));
     }
     let create = format!("CREATE TABLE {} ({}) USING column_only", quote_ident(&staging), columns.join(", "));
-    tri!(run_plain(database, state, &create, true).await?);
+    tri!(run_own(database, state, &staging, &create, true).await?);
     let into = tri!(plain(database, tx, &staging, TableMode::RowExclusive).await);
     let mut orders = Vec::with_capacity(header.columns.len());
     for c in &header.columns {
@@ -816,7 +1059,8 @@ async fn plan_for(
         values.join(", "),
         quote_ident(&staging)
     );
-    Ok(Ok(Some(Plan { into, orders, required: Vec::new(), staged: Some((staging, carry)) })))
+    let by_values = sent_on.then(|| header.columns.iter().filter(|c| !is_set(&c.name)).map(|c| c.name.clone()).collect());
+    Ok(Ok(Some(Plan { into, orders, required: Vec::new(), staged: Some((staging, carry)), by_values })))
 }
 
 #[cfg(test)]

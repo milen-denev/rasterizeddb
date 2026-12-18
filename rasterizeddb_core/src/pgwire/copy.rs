@@ -54,6 +54,9 @@ pub(crate) struct Copy {
     /// Columns `FORCE_QUOTE` names (`*` is every column).
     pub force_quote: Vec<String>,
     pub force_quote_all: bool,
+    /// `(FORMAT crdb)`: the table as one column file (docs/crdb-files.md),
+    /// not as rows.
+    pub crdb: bool,
 }
 
 /// `(sqlstate, message)`.
@@ -190,6 +193,7 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
         escape: b'"',
         force_quote: Vec::new(),
         force_quote_all: false,
+        crdb: false,
     };
     let rest = sql[4..].trim_start();
     // `COPY (query) TO …`.
@@ -279,6 +283,10 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
                         "text" => Format::Text,
                         "csv" => Format::Csv,
                         "binary" => Format::Binary,
+                        "crdb" => {
+                            copy.crdb = true;
+                            Format::Binary
+                        }
                         other => {
                             return Err(refuse(
                                 "22023",
@@ -418,6 +426,9 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
         ));
     }
     let _ = format_set;
+    if copy.crdb && (copy.query.is_some() || !copy.columns.is_empty()) {
+        return Err(refuse("0A000", "COPY (FORMAT crdb) takes a whole table: no query and no column list"));
+    }
     if copy.format == Format::Csv {
         if !delimiter_set {
             copy.delimiter = b',';
@@ -785,6 +796,9 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let table = copy.table.clone().unwrap_or_default();
+    if copy.crdb {
+        return crdb_from(database, state, stream, &table).await;
+    }
     // A temporary table by the name the session writes.
     let real = state
         .temp_tables
@@ -1489,6 +1503,9 @@ async fn copy_to<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    if copy.crdb {
+        return crdb_to(database, state, stream, copy.table.as_deref().unwrap_or_default()).await;
+    }
     let sql = match (&copy.query, &copy.table) {
         (Some(q), _) => q.clone(),
         (None, Some(t)) => {
@@ -1594,6 +1611,159 @@ where
     }
     send_message(stream, b'c', &[]).await?;
     Ok(Ok(rows.rows.len() as u64))
+}
+
+/// A refusal's SQLSTATE as this file carries one. (They are few: each is
+/// kept once.)
+#[cfg(feature = "columnar")]
+fn kept_code(code: &str) -> &'static str {
+    static CODES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut codes = CODES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(known) = codes.iter().find(|c| **c == code) {
+        return known;
+    }
+    if codes.len() >= 256 {
+        return "XX000";
+    }
+    let kept: &'static str = Box::leak(code.to_string().into_boxed_str());
+    codes.push(kept);
+    kept
+}
+
+#[cfg(not(feature = "columnar"))]
+async fn crdb_to<S>(_: &Arc<Database>, _: &mut SessionState, _: &mut S, _: &str) -> io::Result<Result<u64, Refusal>> {
+    Ok(Err(refuse("0A000", "COPY (FORMAT crdb): this build has no columnar tables")))
+}
+
+#[cfg(not(feature = "columnar"))]
+async fn crdb_from<S>(_: &Arc<Database>, _: &mut SessionState, _: &mut S, _: &str) -> io::Result<Result<u64, Refusal>> {
+    Ok(Err(refuse("0A000", "COPY (FORMAT crdb): this build has no columnar tables")))
+}
+
+/// `COPY table TO STDOUT (FORMAT crdb)`: the table as one column file.
+#[cfg(feature = "columnar")]
+async fn crdb_to<S>(database: &Arc<Database>, state: &mut SessionState, stream: &mut S, table: &str) -> io::Result<Result<u64, Refusal>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    use super::declared_partition_statements::crdb;
+    let refusal = |(code, message): (String, String)| (kept_code(&code), message);
+    let own = match crdb::copy_begin(database, state).await? {
+        Ok(own) => own,
+        Err(failure) => return Ok(Err(refusal(failure))),
+    };
+    let (pieces, rows) = match Box::pin(crdb::copy_out(database, state, table)).await? {
+        Ok(made) => made,
+        Err(failure) => {
+            let _ = crdb::copy_end(database, state, own, false).await?;
+            return Ok(Err(refusal(failure)));
+        }
+    };
+    // CopyOutResponse: binary, and no columns of its own.
+    send_message(stream, b'H', &[1, 0, 0]).await?;
+    let mut at = 0i64;
+    let mut failed = None;
+    loop {
+        match crdb::pieces_from(database, state, &pieces, at).await {
+            Ok(got) if got.is_empty() => break,
+            Ok(got) => {
+                at += got.len() as i64;
+                for piece in &got {
+                    send_message(stream, b'd', piece).await?;
+                }
+            }
+            Err(failure) => {
+                failed = Some(refusal(failure));
+                break;
+            }
+        }
+    }
+    Box::pin(crdb::drop_pieces(database, state, &pieces)).await?;
+    let ended = crdb::copy_end(database, state, own, failed.is_none()).await?;
+    if let Some(failure) = failed {
+        return Ok(Err(failure));
+    }
+    if let Err(failure) = ended {
+        return Ok(Err(refusal(failure)));
+    }
+    send_message(stream, b'c', &[]).await?;
+    Ok(Ok(rows))
+}
+
+/// `COPY table FROM STDIN (FORMAT crdb)`: a column file's rows into the
+/// table.
+#[cfg(feature = "columnar")]
+async fn crdb_from<S>(database: &Arc<Database>, state: &mut SessionState, stream: &mut S, table: &str) -> io::Result<Result<u64, Refusal>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    use super::declared_partition_statements::crdb;
+    let refusal = |(code, message): (String, String)| (kept_code(&code), message);
+    let mut failure: Option<Refusal> = None;
+    let own = match crdb::copy_begin(database, state).await? {
+        Ok(own) => own,
+        Err(e) => {
+            failure = Some(refusal(e));
+            false
+        }
+    };
+    let mut file = if failure.is_some() {
+        None
+    } else {
+        match Box::pin(crdb::CopyIn::begin(database, state)).await? {
+            Ok(file) => Some(file),
+            Err(e) => {
+                failure = Some(refusal(e));
+                None
+            }
+        }
+    };
+    send_message(stream, b'G', &[1, 0, 0]).await?;
+    state.copy_in_ran = true;
+    let mut gave_up = false;
+    loop {
+        let mut tag = [0u8; 1];
+        tokio::io::AsyncReadExt::read_exact(stream, &mut tag).await?;
+        let payload = read_frame_body(stream, tag[0]).await?;
+        match tag[0] {
+            b'd' => {
+                if failure.is_none()
+                    && let Some(file) = file.as_mut()
+                    && let Err(e) = Box::pin(file.put(database, state, payload)).await?
+                {
+                    failure = Some(refusal(e));
+                }
+            }
+            b'c' => break,
+            b'f' => {
+                let message = String::from_utf8_lossy(&payload).trim_end_matches('\0').to_string();
+                failure.get_or_insert(("57014", format!("COPY from stdin failed: {message}")));
+                gave_up = true;
+                break;
+            }
+            b'H' | b'S' => {}
+            other => {
+                failure.get_or_insert(("08P01", format!("unexpected message type 0x{other:02X} during COPY from stdin")));
+                gave_up = true;
+                break;
+            }
+        }
+    }
+    let _ = gave_up;
+    let Some(file) = file else {
+        let _ = crdb::copy_end(database, state, own, false).await?;
+        return Ok(Err(failure.unwrap_or(("XX000", "COPY (FORMAT crdb) could not start".to_string()))));
+    };
+    if let Some(failure) = failure {
+        Box::pin(file.abandon(database, state)).await?;
+        let _ = crdb::copy_end(database, state, own, false).await?;
+        return Ok(Err(failure));
+    }
+    let done = Box::pin(file.finish(database, state, table)).await?.map_err(refusal);
+    match crdb::copy_end(database, state, own, done.is_ok()).await? {
+        Err(failure) if done.is_ok() => Ok(Err(refusal(failure))),
+        _ => Ok(done),
+    }
 }
 
 /// Runs a `COPY`, replying `COPY n` or the error.

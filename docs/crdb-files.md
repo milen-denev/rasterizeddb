@@ -95,6 +95,21 @@ pieces table is the client's.
 | `SET (…)` | Gives a column one value in every imported row: a number, a quoted string, `TRUE`, `FALSE`, `NULL` (each perhaps with a `::type`), or `now()`. |
 | `PUBLISH TO topic` | Sends one broker message to `topic` when the import has committed: a JSON object with `table`, `file_id`, `sha256`, `rows`, `made_at` and `meta`. |
 
+## With COPY
+
+`COPY` moves a whole table as one file with no pieces table to manage, so `psql` alone is
+enough:
+
+```sql
+\copy events to 'events.crdb' (format crdb)
+\copy events_copy from 'events.crdb' (format crdb)
+```
+
+`COPY table TO STDOUT (FORMAT crdb)` and `COPY table FROM STDIN (FORMAT crdb)` are the same
+from any driver that speaks the COPY protocol; the stream is the file's bytes. It takes a
+whole table: no column list and no query. The options of the statements above (`DRAIN`,
+`META`, `ONCE`, `SET`, `PUBLISH TO`) are not available through `COPY`.
+
 ## How columns are matched
 
 By name. A column of the file that the table does not have refuses the whole file. A column
@@ -109,6 +124,11 @@ with nothing decoded, when the column types match and no `SET` is given. Every o
 (a row table, a columnar table, a partitioned or analytics table, different types, `SET`,
 defaults) goes through a column-only table made for the statement and dropped by it, which
 costs one extra copy of the rows.
+
+While the database is replicated (a replica, a shard's Raft group or a change stream is
+attached), an import sends its rows on as `INSERT` statements of their values, and a drain
+as a `DELETE`, so every node and consumer gets them. That path holds the file's rows in
+memory as text while it runs and is several times slower.
 
 An import is all or nothing. A damaged, cut or extended file is refused and nothing of it is
 stored.

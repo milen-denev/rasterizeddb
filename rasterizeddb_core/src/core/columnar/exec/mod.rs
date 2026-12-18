@@ -535,8 +535,11 @@ fn fields_of(fields: &[SchemaField], wanted: Option<&HashSet<String>>) -> Option
     for (f, class) in &all_fields {
         let lower = f.name.to_ascii_lowercase();
         // `timestamp` and `timestamptz` are stored alike and shown apart.
-        let db = match f.literal_type() {
-            DbType::TIMESTAMP => DbType::TIMESTAMP,
+        // And a `character(n)` is stored as text and compared, and shown,
+        // blank-padded.
+        let db = match (f.literal_type(), f.text_typmod()) {
+            (DbType::TIMESTAMP, _) => DbType::TIMESTAMP,
+            (DbType::STRING, Some(crate::core::rql::type_modifier::TextTypmod::Bpchar(n))) => DbType::bpchar(n),
             _ => f.db_type.clone(),
         };
         let scale = f.scale.unwrap_or(crate::core::value_codec::DECIMAL_SCALE);

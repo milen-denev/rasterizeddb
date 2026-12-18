@@ -1880,6 +1880,42 @@ fn scan_group(
             continue;
         };
         let f = &table.fields[cols[j]];
+        // An id looked for (`id = '…'`, a text or a uuid): each value is
+        // compared where the decoded chunk holds it; no column is made of
+        // the rows first.
+        if let super::expr::K::Cmp(super::expr::Cmp::Eq, l, r) = &c.k
+            && let (super::expr::K::Col(_), super::expr::K::Lit(Scalar::Str(key))) = (&l.k, &r.k)
+            && matches!(f.ty, Ty::Str | Ty::Raw(_))
+            && l.ty == f.ty
+            && !padded(&l.db)
+            && !padded(&r.db)
+            && opened.bufs[j].is_some()
+        {
+            let stored = whole_all(table, cols, opened, j, from + n)?;
+            if let Data::Str(values) = &stored.data
+                && values.len() >= from + n
+            {
+                let m = mask.get_or_insert_with(all);
+                // (Ids made in time order share their first bytes: the last
+                // byte tells most rows apart.)
+                let (len, last) = (key.len(), key.last().copied());
+                for (w, word) in m.iter_mut().enumerate() {
+                    let mut left = *word;
+                    let mut keep = 0u64;
+                    while left != 0 {
+                        let bit = left.trailing_zeros() as usize;
+                        left &= left - 1;
+                        let i = from + w * 64 + bit;
+                        let value = values.get(i);
+                        if value.len() == len && value.last().copied() == last && value == &key[..] && !stored.nulls.as_ref().is_some_and(|nulls| nulls[i]) {
+                            keep |= 1 << bit;
+                        }
+                    }
+                    *word = keep;
+                }
+                continue;
+            }
+        }
         if f.ty != Ty::Str || left < n / 4 {
             rest.push(c);
             continue;
@@ -2058,17 +2094,23 @@ fn scan_group(
 fn whole_part(table: &TableMeta, cols: &[usize], opened: &Opened, (from, n): (usize, usize), j: usize) -> Result<Col, String> {
     let f = &table.fields[cols[j]];
     let bytes = &opened.bufs[j];
-    let rows = match bytes {
-        Some(b) => chunk::header(b).map(|h| h.rows),
-        None => Ok(from + n),
-    };
-    let all = once(&opened.whole[j], || whole_col(f, bytes, rows?).map(Arc::new))
-        .map_err(|e| format!("{}.{}: {e}", table.name, f.name))?;
+    let all = whole_all(table, cols, opened, j, from + n)?;
     // (A group without the column: as many NULLs as the first asked for.)
     if bytes.is_none() && all.len() < from + n {
         return Ok(Col::repeat(&Scalar::Null, f.ty, f.db.clone(), n));
     }
     Ok(all.slice(from, n))
+}
+
+/// Column `j` of the group, decoded once for every part of it that asks.
+fn whole_all(table: &TableMeta, cols: &[usize], opened: &Opened, j: usize, most: usize) -> Result<Arc<Col>, String> {
+    let f = &table.fields[cols[j]];
+    let bytes = &opened.bufs[j];
+    let rows = match bytes {
+        Some(b) => chunk::header(b).map(|h| h.rows),
+        None => Ok(most),
+    };
+    once(&opened.whole[j], || whole_col(f, bytes, rows?).map(Arc::new)).map_err(|e| format!("{}.{}: {e}", table.name, f.name))
 }
 
 /// A chunk decoded whole; a group without the column has NULLs.
@@ -2169,10 +2211,30 @@ fn pruned(filter: &BE, g: &crate::core::columnar::group::GroupMeta, table: &Tabl
             _ => None,
         }
     };
+    // A text or a uuid (an event's id, a device's): equal values are equal
+    // bytes, so one outside the group's least and greatest is in no row.
+    let bytes = |i: usize| -> Option<(&[u8], &[u8])> {
+        let f = &table.fields[*cols.get(i)?];
+        if !matches!(f.ty, Ty::Str | Ty::Raw(_)) || padded(&f.db) {
+            return None;
+        }
+        let k = g.fields.iter().position(|w| *w == f.write_order)?;
+        let (lo, hi) = g.columns[k].stats.byte_range.as_ref()?;
+        Some((lo.as_slice(), hi.as_slice()))
+    };
+    let outside = |i: usize, s: &Scalar| -> bool {
+        match (bytes(i), s) {
+            (Some((lo, hi)), Scalar::Str(k)) => k.as_slice() < lo || k.as_slice() > hi,
+            _ => false,
+        }
+    };
     let rules_out = |e: &BE| -> bool {
         match &e.k {
             K::Cmp(c, l, r) => {
                 let (K::Col(i), K::Lit(s)) = (&l.k, &r.k) else { return false };
+                if *c == Cmp::Eq && outside(*i, s) {
+                    return true;
+                }
                 let (Some((lo, hi)), Some(k)) = (range(*i), constant(s)) else { return false };
                 match c {
                     Cmp::Eq => k < lo || k > hi,
@@ -2185,6 +2247,9 @@ fn pruned(filter: &BE, g: &crate::core::columnar::group::GroupMeta, table: &Tabl
             }
             K::InList(x, list, false) => {
                 let K::Col(i) = x.k else { return false };
+                if !list.is_empty() && list.iter().all(|s| outside(i, s)) {
+                    return true;
+                }
                 let Some((lo, hi)) = range(i) else { return false };
                 list.iter().all(|s| constant(s).is_some_and(|k| k < lo || k > hi))
             }
