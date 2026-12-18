@@ -11813,10 +11813,33 @@ where
         fail_statement(state, stream, code, &message).await?;
         return Ok(());
     }
+    // `CREATE TABLE t (LIKE s …)`: written out as `s`'s columns, then run
+    // as written; the indexes `INCLUDING INDEXES` copies are made after it
+    // (`rql::create_like`).
+    let like = {
+        let temps = &state.temp_tables;
+        let source = |name: &str| temps.iter().find(|t| t.name == name).map_or_else(|| name.to_string(), |t| t.real.clone());
+        crate::core::rql::create_like::expand(database, stmt, &source)
+    };
+    match like {
+        Some(Err((code, message))) => return fail_statement(state, stream, code, &message).await,
+        Some(Ok((text, after))) => {
+            Box::pin(execute_single_statement_unscoped(database, state, stream, &text, result_formats, omit_description)).await?;
+            if !state.statement_failed {
+                for sql in after {
+                    if let Err(e) = Box::pin(view_statements::run_internal_ddl(database, state, &sql)).await? {
+                        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        None => {}
+    }
     if temp_tables::handle_create(database, state, stream, stmt).await? {
         return Ok(());
     }
-    {
+    if crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "DISCARD") {
         let lower = stmt.trim().trim_end_matches(';').to_ascii_lowercase();
         let words: Vec<&str> = lower.split_whitespace().collect();
         match words.as_slice() {
@@ -12341,13 +12364,16 @@ where
     // divergence is warned when it becomes possible, which is the only moment
     // it can be seen: by abort time the damage is already applied.
     if state.current_tx().is_some() {
-        let head = stmt.trim_start().to_ascii_uppercase();
+        // Its first word only: not a copy of a 100 KB batch upper-cased.
+        let head = stmt.trim_start().as_bytes();
         // Not TRUNCATE: it deletes rows in the block's transaction, and
         // rolls back with it (`executor::execute_truncate`).
         // Nor a role statement, whose catalogue write is the block's
         // (`execute_role_statement_in`), nor CREATE/DROP DATABASE, which a
         // block refuses (25001).
-        if (head.starts_with("CREATE") || head.starts_with("ALTER") || head.starts_with("DROP"))
+        if ["CREATE", "ALTER", "DROP"]
+            .iter()
+            .any(|w| head.get(..w.len()).is_some_and(|h| h.eq_ignore_ascii_case(w.as_bytes())))
             && !database.block_ddl_covers(stmt)
             && crate::auth::parse_role_statement(stmt).is_none()
             && parse_database_statement(stmt).is_none()
@@ -17527,6 +17553,12 @@ where
     S: AsyncWrite + Unpin,
 {
     let s = stmt.trim();
+    // Nothing answered here is a row change, and a row change can be a
+    // 100 KB batch (`COPY` sends them): it is not lower-cased and scanned
+    // by every check below to learn that.
+    if ["INSERT", "UPDATE", "DELETE"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(s, w)) {
+        return Ok(false);
+    }
     let s_lower = s.to_ascii_lowercase();
     // `SET LOCAL rdb.global_txn = 'g'`: the gateway's id for the
     // multi-shard transaction this block is one part of, so the cluster's

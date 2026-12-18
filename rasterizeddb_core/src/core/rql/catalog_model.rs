@@ -1192,6 +1192,18 @@ fn action_code(
     }
 }
 
+/// The columns, indexes and constraints of the table `name`, as the
+/// catalogues list them; `None` for a name that is no table here. What
+/// `CREATE TABLE … (LIKE name …)` copies (`rql::create_like`).
+pub(crate) fn table_parts(database: &Database, name: &str) -> Option<(Vec<Column>, Vec<Index>, Vec<Constraint>)> {
+    let relation = database.relation(name)?;
+    let schema = relation.schema();
+    let columns = table_columns(&schema);
+    let (indexes, constraints) =
+        table_indexes(name, &schema, &columns, crate::core::rql::catalog_views::shared_declarations(&schema), true);
+    Some((columns, indexes, constraints))
+}
+
 /// A table's indexes and constraints, from the declarations `pg_indexes`
 /// lists (`shared` is `catalog_views::shared_declarations`).
 fn table_indexes(

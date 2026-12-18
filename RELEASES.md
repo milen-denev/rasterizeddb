@@ -24,6 +24,15 @@
 - **`ORDER BY 'text'` is refused** (42601, "non-integer constant in ORDER BY"); it sorted by nothing. An `ORDER BY` position outside the select list of a grouping-sets query is reported in PostgreSQL's words.
 - **After a kill during an INSERT, the next start no longer warns "could not read … rows (likely misread header)" at every open.** The row belongs to a transaction that never committed; it was never visible, but it kept that table's filter from pruning until a vacuum. It is now skipped.
 
+### New
+
+- **`CREATE TABLE t (LIKE s …)`** copies another table's columns and NOT NULLs, with `INCLUDING DEFAULTS | GENERATED | IDENTITY | CONSTRAINTS | INDEXES | ALL` (and `EXCLUDING …`) as in PostgreSQL, beside columns of its own; a temporary table may be the source or the copy. It was a syntax error. Over the native protocol too.
+
+### Faster
+
+- **`EXISTS` and `IN (SELECT …)` over many rows on many cores**: each row's test of the subquery's values no longer touches a counter shared by every scan thread. That test was 30% of TPC-H Q4; it is under 1%.
+- **`COPY` and large multi-row `INSERT`s take about a quarter less CPU** (800k rows: 16.4–16.9 s against 21.9–23.9 s). About ten checks for other statements (`ALTER`, `CREATE INDEX`, `DISCARD`, `SET` and others) looked at every word of each 100 KB batch before learning it was not theirs; they now look at its first word.
+
 ### Native protocol
 
 - **A statement ending in `;` could fail over the native protocol and no other**, with `operand size does not match the column type being evaluated`: TPC-H Q19, and others whose last condition is in brackets and computes a constant (`… OR (n >= 10 AND n <= 10 + 10);`).

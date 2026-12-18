@@ -43,7 +43,7 @@ pub fn is_identifier_byte(b: u8) -> bool {
 /// are arrays here, whose text is `{3,1}`. `None` when there is none.
 pub fn vector_columns_as_text(sql: &str) -> Option<String> {
     const VECTORS: [&str; 6] = ["indkey", "indclass", "indoption", "indcollation", "proargtypes", "partattrs"];
-    if !VECTORS.iter().any(|v| contains_ignore_ascii_case(sql, v.as_bytes())) || !sql.contains("::") {
+    if !sql.contains("::") || !VECTORS.iter().any(|v| contains_ignore_ascii_case(sql, v.as_bytes())) {
         return None;
     }
     let bytes = sql.as_bytes();
@@ -1812,9 +1812,62 @@ pub fn missing_from_entry(qualifier: &str) -> String {
 /// `needle` must not be empty.
 pub fn contains_ignore_ascii_case(text: &str, needle: &[u8]) -> bool {
     let b = text.as_bytes();
-    let first = needle[0];
-    memchr::memchr2_iter(first.to_ascii_uppercase(), first.to_ascii_lowercase(), b)
-        .any(|i| b.len() - i >= needle.len() && b[i..i + needle.len()].eq_ignore_ascii_case(needle))
+    if b.len() < needle.len() {
+        return false;
+    }
+    // Searched for by its least common byte, not its first: a statement's
+    // values are mostly text and numbers, where `i` or `p` occur every few
+    // bytes and a search led by them checked a candidate at each.
+    let at = (0..needle.len()).min_by_key(|&j| commonness(needle[j])).unwrap_or(0);
+    let rare = needle[at];
+    // A hit at `k` (counted from `at`) puts the needle at `k`: the window
+    // leaves room for the bytes on either side of `rare`.
+    let window = &b[at..b.len() - (needle.len() - 1 - at)];
+    let fits = |k: usize| b[k..k + needle.len()].eq_ignore_ascii_case(needle);
+    if rare.is_ascii_alphabetic() {
+        memchr::memchr2_iter(rare.to_ascii_uppercase(), rare.to_ascii_lowercase(), window).any(fits)
+    } else {
+        memchr::memchr_iter(rare, window).any(fits)
+    }
+}
+
+/// How often a byte occurs in SQL text and the values in it, roughly: the
+/// rarest byte of a needle is the one searched for.
+#[inline]
+fn commonness(b: u8) -> u8 {
+    match b.to_ascii_lowercase() {
+        b' ' => 255,
+        b'e' => 200,
+        b't' => 190,
+        b'a' => 185,
+        b'o' => 180,
+        b'i' => 178,
+        b'n' => 175,
+        b's' => 170,
+        b'r' => 165,
+        b'0'..=b'9' => 160,
+        b'h' => 150,
+        b'l' => 140,
+        b'd' => 135,
+        b'c' => 130,
+        b'u' => 125,
+        b',' | b'\'' => 120,
+        b'm' => 115,
+        b'f' => 110,
+        b'p' => 108,
+        b'g' => 100,
+        b'w' | b'y' => 95,
+        b'b' => 90,
+        b'.' | b'(' | b')' => 80,
+        b'v' => 70,
+        b'k' => 60,
+        b'_' => 40,
+        b'x' => 30,
+        b'j' => 25,
+        b'q' => 20,
+        b'z' => 15,
+        _ => 50,
+    }
 }
 
 /// `sql` from its first word on: leading whitespace and `--` / `/* */`
@@ -5883,6 +5936,29 @@ fn read_hex(body: &[u8], at: usize, width: usize) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    /// Found wherever it is, whichever of its bytes leads the search, and
+    /// never read past either end of the text.
+    #[test]
+    fn contains_ignore_ascii_case_finds_the_needle_anywhere() {
+        for (text, needle, found) in [
+            ("indkey", "INDKEY", true),
+            ("x.indkey::text", "indkey", true),
+            ("pg_index", "indkey", false),
+            ("indke", "indkey", false),
+            ("ndkey", "indkey", false),
+            ("USING INDEX", "using index", true),
+            ("using  index", "using index", false),
+            ("a::b", "::", true),
+            ("z", "z", true),
+            ("", "z", false),
+            ("partattrs", "partattrs", true),
+            ("xxpartattr", "partattrs", false),
+            ("é_indkeyé", "INDKEY", true),
+        ] {
+            assert_eq!(contains_ignore_ascii_case(text, needle.as_bytes()), found, "{needle} in {text}");
+        }
+    }
+
     #[test]
     fn a_subquery_reading_an_outer_relation_is_correlated() {
         use super::reads_outer_labels;

@@ -1682,7 +1682,7 @@ async fn in_keys(
         set.id(),
         found.negated_start.is_none()
     );
-    statement.hold(set);
+    statement.hold(std::sync::Arc::new(set));
     Some((operand_at, test))
 }
 

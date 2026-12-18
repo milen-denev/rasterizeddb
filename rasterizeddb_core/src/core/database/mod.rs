@@ -8449,6 +8449,25 @@ async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> 
     if let Some(message) = crate::core::rql::assignment::refusal(&database, stmt) {
         return error_response(&message);
     }
+    // `CREATE TABLE t (LIKE s …)`, as the PostgreSQL protocol runs it
+    // (`rql::create_like`): the table as written out, then its indexes.
+    match crate::core::rql::create_like::expand(&database, stmt, &|name: &str| name.to_string()) {
+        Some(Err((_, message))) => return error_response(&message),
+        Some(Ok((text, after))) => {
+            let reply = Box::pin(run_native_query_body(&text, database.clone())).await;
+            if reply.first() == Some(&3) {
+                return reply;
+            }
+            for sql in after {
+                let made = Box::pin(run_native_query_body(&sql, database.clone())).await;
+                if made.first() == Some(&3) {
+                    return made;
+                }
+            }
+            return reply;
+        }
+        None => {}
+    }
 
     // Views (`rql::views`) are read as derived tables and kept in a catalogue
     // written in a session's transaction; neither is open to a native

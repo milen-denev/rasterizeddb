@@ -144,6 +144,9 @@ fn bare_name(raw: &str) -> String {
 /// EXISTS` was written, and its new name. `None` for any other statement;
 /// `Err` for an `ALTER INDEX … RENAME` that names nothing.
 pub fn parse_alter_index_rename(sql: &str) -> Option<Result<(String, bool, String), String>> {
+    if !crate::core::sql_scan::starts_with_keyword(sql.trim_start(), "ALTER") {
+        return None;
+    }
     let words: Vec<&str> = sql.trim().trim_end_matches(';').split_whitespace().collect();
     let is = |at: usize, word: &str| words.get(at).is_some_and(|w| w.eq_ignore_ascii_case(word));
     if !(is(0, "ALTER") && is(1, "INDEX")) {
@@ -1156,6 +1159,9 @@ fn syntax_error_near(text: &str) -> String {
 #[allow(clippy::type_complexity)]
 pub fn using_index_constraint(sql: &str) -> Option<(String, Option<String>, Vec<(String, &'static str, String)>)> {
     let text = sql.trim().trim_end_matches(';').trim_end();
+    if !crate::core::sql_scan::starts_with_keyword(text, "ALTER") {
+        return None;
+    }
     let words: Vec<&str> = text.split_whitespace().collect();
     let is = |i: usize, w: &str| words.get(i).is_some_and(|x| x.eq_ignore_ascii_case(w));
     if !(is(0, "ALTER") && is(1, "TABLE")) || !crate::core::sql_scan::contains_ignore_ascii_case(text, b"USING INDEX") {
@@ -1222,6 +1228,11 @@ pub fn using_index_constraint(sql: &str) -> Option<(String, Option<String>, Vec<
 
 pub fn serial_add_column(sql: &str) -> Option<(String, String)> {
     let trimmed = sql.trim().trim_end_matches(';').trim();
+    // Asked of every statement: a 100 KB `INSERT` is not split into words
+    // to learn that it is not an `ALTER`.
+    if !crate::core::sql_scan::starts_with_keyword(trimmed, "ALTER") {
+        return None;
+    }
     let words: Vec<&str> = trimmed.split_whitespace().collect();
     let upper: Vec<String> = words.iter().map(|w| w.to_ascii_uppercase()).collect();
     if upper.first().map(String::as_str) != Some("ALTER") || upper.get(1).map(String::as_str) != Some("TABLE") {
@@ -1541,6 +1552,12 @@ pub fn parse_analyze(sql: &str) -> Option<Result<Vec<String>, String>> {
 ///
 /// Returns `None` when the statement is not one of them.
 pub fn no_op_reason(sql: &str) -> Option<&'static str> {
+    // Every statement is asked; only these five verbs can be a no-op, and
+    // the rest are not upper-cased and parsed three times to learn that.
+    let head = sql.trim_start();
+    if !["CREATE", "DROP", "COMMENT", "ANALYZE", "ANALYSE"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(head, w)) {
+        return None;
+    }
     let upper = sql.trim_start().to_ascii_uppercase();
 
     // A non-partial `CREATE UNIQUE INDEX` is a constraint and is rewritten into

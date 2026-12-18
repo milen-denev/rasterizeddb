@@ -2633,7 +2633,7 @@ fn live_and_dead(totals: &crate::core::database::RelationTotals) -> (i64, i64) {
 /// [`crate::core::index::for_schema`] builds them: `CREATE INDEX`, then the
 /// primary key, inline UNIQUE columns and table-level keys. Gin and path
 /// indexes are left out; each is always built under its own name.
-fn shared_declarations(schema: &crate::core::row::schema::TableSchema) -> Vec<(String, bool, Vec<u32>, Option<String>)> {
+pub(crate) fn shared_declarations(schema: &crate::core::row::schema::TableSchema) -> Vec<(String, bool, Vec<u32>, Option<String>)> {
     use crate::core::rql::unique_key::{implicit_key_name, pkey_name};
     let by_name = |name: &str| {
         schema

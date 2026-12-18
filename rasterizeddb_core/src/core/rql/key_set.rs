@@ -71,6 +71,28 @@ pub struct KeySet {
     id: u64,
     keys: Keys,
     has_null: bool,
+    /// Its statement still holds it ([`Holding`]). Read on every row a
+    /// thread tests while it keeps the set itself (`HELD`).
+    live: AtomicBool,
+    /// About how many bytes `keys` takes.
+    size: usize,
+}
+
+/// A statement's hold on its set: the set is answered for while this
+/// lives, and not after, whoever else still points at it.
+pub struct Holding(Arc<KeySet>);
+
+impl std::ops::Deref for Holding {
+    type Target = KeySet;
+    fn deref(&self) -> &KeySet {
+        &self.0
+    }
+}
+
+impl Drop for Holding {
+    fn drop(&mut self) {
+        self.0.live.store(false, Ordering::Release);
+    }
 }
 
 impl std::fmt::Debug for KeySet {
@@ -94,7 +116,7 @@ const AHEAD: usize = 12;
 impl KeySet {
     /// A set of `keys`, findable by its [`Self::id`] for as long as it is
     /// held. `has_null`: a NULL was one of the list's values.
-    pub fn new(keys: &[i64], has_null: bool) -> Arc<KeySet> {
+    pub fn new(keys: &[i64], has_null: bool) -> Holding {
         let least = keys.iter().copied().min().unwrap_or(0);
         let most = keys.iter().copied().max().unwrap_or(0);
         let span = (most as i128 - least as i128) as u128 + 1;
@@ -117,10 +139,14 @@ impl KeySet {
         let mut id = [0u8; 8];
         rand::fill(&mut id);
         let id = (u64::from_le_bytes(id) >> 1).max(1);
-        let set = Arc::new(KeySet { id, keys: held, has_null });
+        let size = match &held {
+            Keys::Bits { bits, .. } => bits.len() * 8,
+            Keys::Table(_) => keys.len() * 16,
+        };
+        let set = Arc::new(KeySet { id, keys: held, has_null, live: AtomicBool::new(true), size });
         registry().lock().insert(set.id, Arc::downgrade(&set));
         BUILT.fetch_add(1, Ordering::Relaxed);
-        set
+        Holding(set)
     }
 
     pub fn id(&self) -> u64 {
@@ -178,23 +204,56 @@ fn in_bits(bits: &[u64], least: i64, key: i64) -> bool {
 
 /// The set `id` names, while its statement runs.
 pub fn find(id: u64) -> Option<Arc<KeySet>> {
-    registry().lock().get(&id).and_then(Weak::upgrade)
+    registry().lock().get(&id).and_then(Weak::upgrade).filter(|s| s.live.load(Ordering::Acquire))
 }
+
+/// The largest set a thread keeps itself between rows (`HELD`). A thread
+/// lets go of a set only at its next test of another, so this bounds what
+/// one may keep after its statement ended.
+const HELD_AT_MOST: usize = 16 << 20;
 
 thread_local! {
     /// The set this thread last tested a row against.
     static LAST: std::cell::RefCell<(u64, Weak<KeySet>)> = const { std::cell::RefCell::new((0, Weak::new())) };
+    /// The same, kept: a row's test reads whether the statement still holds
+    /// it, and writes nothing. Upgrading `LAST` for each row wrote the
+    /// set's count from every scanning thread, and that one contended
+    /// line was 30% of TPC-H Q4.
+    static HELD: std::cell::RefCell<Option<Arc<KeySet>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// `key IN (the list)`, three-valued: `None` when `key` is not found and the
 /// list holds a NULL.
 pub fn test(id: u64, key: i64) -> Result<Option<bool>, String> {
+    let kept = HELD.with_borrow_mut(|held| {
+        match held {
+            Some(set) if set.id == id => {
+                if !set.live.load(Ordering::Acquire) {
+                    *held = None;
+                    return Some(Err("the subquery's values are no longer held".to_string()));
+                }
+            }
+            _ => {
+                let set = find(id).filter(|s| s.live.load(Ordering::Acquire))?;
+                if set.size > HELD_AT_MOST {
+                    *held = None;
+                    return None;
+                }
+                *held = Some(set);
+            }
+        }
+        let set = held.as_ref()?;
+        Some(Ok(if set.holds(key) { Some(true) } else if set.has_null { None } else { Some(false) }))
+    });
+    if let Some(answer) = kept {
+        return answer;
+    }
     LAST.with_borrow_mut(|last| {
         if last.0 != id || last.1.strong_count() == 0 {
             let set = find(id).ok_or("the subquery's values are no longer held")?;
             *last = (id, Arc::downgrade(&set));
         }
-        let set = last.1.upgrade().ok_or("the subquery's values are no longer held")?;
+        let set = last.1.upgrade().filter(|s| s.live.load(Ordering::Acquire)).ok_or("the subquery's values are no longer held")?;
         Ok(if set.holds(key) { Some(true) } else if set.has_null { None } else { Some(false) })
     })
 }
@@ -202,6 +261,24 @@ pub fn test(id: u64, key: i64) -> Result<Option<bool>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A thread keeps the set it tests, and answers from it while its
+    /// statement holds it; once the statement lets go, the number is an
+    /// error on that thread too, never an empty list.
+    #[test]
+    fn a_kept_set_answers_only_while_its_statement_holds_it() {
+        let holding = KeySet::new(&[3, 5, 7], false);
+        let id = holding.id();
+        assert_eq!(test(id, 5), Ok(Some(true)));
+        assert_eq!(test(id, 6), Ok(Some(false)));
+        assert!(HELD.with_borrow(|h| h.as_ref().is_some_and(|s| s.id == id)), "the thread did not keep the set");
+        let other = std::thread::spawn(move || test(id, 7)).join().unwrap();
+        assert_eq!(other, Ok(Some(true)));
+        drop(holding);
+        assert!(test(id, 5).is_err(), "a set its statement let go of still answered");
+        assert!(HELD.with_borrow(|h| h.is_none()), "the thread kept a set no statement holds");
+        assert!(find(id).is_none());
+    }
 
     /// Close together, far apart, at the ends of the type, none at all: a
     /// cell at a time and a batch at a time find what a set does.
