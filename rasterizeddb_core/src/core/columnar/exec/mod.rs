@@ -197,20 +197,23 @@ pub fn set_by_key(on: bool) {
 /// The most rows a query may name by key and still be read by index.
 const KEYED_MOST: usize = 64;
 
-/// Whether `q` reads one table and its WHERE names, by constants, every
-/// column of the primary key or of a unique key of it: at most
-/// [`KEYED_MOST`] rows, which an index finds.
-fn by_key(database: &Database, q: &Query) -> bool {
-    let SetExpr::Select(s) = &q.body else { return false };
-    let [TableRef::Table { name, .. }] = s.from.as_slice() else { return false };
-    let Some(selection) = &s.selection else { return false };
+/// A column a query's WHERE holds to constants: its name, how many of them,
+/// and the one whole number it is held to.
+type Held<'a> = (&'a Ident, usize, Option<i128>);
+
+/// The one table `q` reads, when it is a plain SELECT of it with nothing
+/// only this engine knows, and the columns its WHERE holds to constants.
+fn held_by_constants(q: &Query) -> Option<(String, Vec<Held<'_>>)> {
+    let SetExpr::Select(s) = &q.body else { return None };
+    let [TableRef::Table { name, .. }] = s.from.as_slice() else { return None };
+    let selection = s.selection.as_ref()?;
     if !q.with.is_empty() || only_here(q) {
-        return false;
+        return None;
     }
     let mut nested = false;
     plan::each_expr(q, &mut |e| nested |= matches!(e, Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. }));
     if nested {
-        return false;
+        return None;
     }
     fn constant(e: &Expr) -> bool {
         match e {
@@ -219,20 +222,26 @@ fn by_key(database: &Database, q: &Query) -> bool {
             _ => false,
         }
     }
-    // The columns a conjunct holds to constants, and to how many.
-    fn pinned<'a>(e: &'a Expr, out: &mut Vec<(&'a Ident, usize)>) {
+    fn whole(e: &Expr) -> Option<i128> {
+        match e {
+            Expr::Literal(Literal::Int(v)) => Some(*v),
+            Expr::Unary { op: UnOp::Neg, expr } => whole(expr).map(|v| -v),
+            _ => None,
+        }
+    }
+    fn pinned<'a>(e: &'a Expr, out: &mut Vec<Held<'a>>) {
         match e {
             Expr::Binary { op: BinOp::And, left, right } => {
                 pinned(left, out);
                 pinned(right, out);
             }
             Expr::Binary { op: BinOp::Eq, left, right } => match (&**left, &**right) {
-                (Expr::Column { name, .. }, k) | (k, Expr::Column { name, .. }) if constant(k) => out.push((name, 1)),
+                (Expr::Column { name, .. }, k) | (k, Expr::Column { name, .. }) if constant(k) => out.push((name, 1, whole(k))),
                 _ => {}
             },
             Expr::InList { expr, list, negated: false } if !list.is_empty() && list.iter().all(constant) => {
                 if let Expr::Column { name, .. } = &**expr {
-                    out.push((name, list.len()));
+                    out.push((name, list.len(), None));
                 }
             }
             _ => {}
@@ -240,15 +249,20 @@ fn by_key(database: &Database, q: &Query) -> bool {
     }
     let mut held = Vec::new();
     pinned(selection, &mut held);
-    if held.is_empty() {
-        return false;
-    }
-    let Some(view) = database.schema_view(&name.folded()) else { return false };
+    (!held.is_empty()).then(|| (name.folded(), held))
+}
+
+/// Whether `q` reads one table and its WHERE names, by constants, every
+/// column of the primary key or of a unique key of it: at most
+/// [`KEYED_MOST`] rows, which an index finds.
+fn by_key(database: &Database, q: &Query) -> bool {
+    let Some((name, held)) = held_by_constants(q) else { return false };
+    let Some(view) = database.schema_view(&name) else { return false };
     let schema = view.schema();
     if !schema.special.is_columnar() || schema.special.is_column_only() {
         return false;
     }
-    let values = |column: &str| held.iter().filter(|(n, _)| n.text.eq_ignore_ascii_case(column)).map(|(_, k)| *k).min();
+    let values = |column: &str| held.iter().filter(|(n, ..)| n.text.eq_ignore_ascii_case(column)).map(|(_, k, _)| *k).min();
     // The rows a key's columns name together, when all are held.
     let rows = |columns: &mut dyn Iterator<Item = &str>| columns.map(values).try_fold(1usize, |n, k| Some(n.saturating_mul(k?)));
     let few = |n: Option<usize>| n.is_some_and(|n| n <= KEYED_MOST);
@@ -273,6 +287,56 @@ fn by_key(database: &Database, q: &Query) -> bool {
             .map(|wo| schema.fields.iter().find(|f| !f.is_deleted && f.write_order == u64::from(*wo)).map(|f| f.name.as_str()))
             .collect();
         names.is_some_and(|names| few(rows(&mut names.into_iter())))
+    })
+}
+
+/// The most rows an index is thought to find for a query that is still
+/// read by it: fewer than a fiftieth of a row group.
+const INDEXED_MOST: u64 = 2048;
+
+/// Whether `q` reads one table and its WHERE holds the first column of one
+/// of its indexes to constants that few rows have, by what its row groups
+/// know of the column: the least and greatest value of each, and how many
+/// different ones.
+fn by_index(database: &Database, q: &Query, catalog: &Catalog) -> bool {
+    let Some((name, held)) = held_by_constants(q) else { return false };
+    let (Some(view), Some(meta)) = (database.schema_view(&name), catalog.get(&name)) else { return false };
+    let schema = view.schema();
+    if !schema.special.is_columnar() || schema.special.is_column_only() {
+        return false;
+    }
+    schema.secondary_indexes.iter().any(|i| {
+        use crate::core::index::Method;
+        if i.is_deleted || !matches!(i.method, Method::BTree | Method::Hash) {
+            return false;
+        }
+        let field = |wo: &u32| meta.fields.iter().find(|f| f.write_order == u64::from(*wo));
+        let of = |f: &FieldMeta| held.iter().filter(|(n, ..)| n.text.eq_ignore_ascii_case(&f.name)).min_by_key(|(_, k, _)| *k).copied();
+        // (A hash index answers by all its columns.)
+        if i.method == Method::Hash && !i.columns.iter().all(|wo| field(wo).is_some_and(|f| of(f).is_some())) {
+            return false;
+        }
+        let Some(first) = i.columns.first().and_then(field) else { return false };
+        let Some((_, values, one)) = of(first) else { return false };
+        let one = one.filter(|_| first.ty == Ty::Int);
+        let mut likely = 0u64;
+        for g in &meta.groups {
+            let Some(k) = g.fields.iter().position(|w| *w == first.write_order) else { continue };
+            let stats = &g.columns[k].stats;
+            if let (Some(v), Some((lo, hi))) = (one, stats.int_range)
+                && (v < lo || v > hi)
+            {
+                continue;
+            }
+            let rows = g.rows as u64;
+            // (None counted: more than a dictionary holds.)
+            let distinct = stats.distinct.map_or(rows.min(super::chunk::DICT_MAX as u64 + 1), u64::from).max(1);
+            likely += rows.div_ceil(distinct) * values as u64;
+            if likely > INDEXED_MOST {
+                return false;
+            }
+        }
+        true
     })
 }
 
@@ -412,6 +476,10 @@ async fn answer(database: &Arc<Database>, sql: &str, tx: TxId, given: Option<Sca
             Ok(None) => return declined(only, sql, "a table holds a type the engine does not compute in, or too much outside its row groups"),
             Err(e) => return Some(Err(e)),
         }
+    }
+    // A query that an index answers with few rows: left to it.
+    if !only && by_key_on() && by_index(database, &q, &catalog) {
+        return decline(sql, "an index finds its few rows, which the row executor reads");
     }
     let handle = tokio::runtime::Handle::current();
     let sql_owned = sql.to_string();

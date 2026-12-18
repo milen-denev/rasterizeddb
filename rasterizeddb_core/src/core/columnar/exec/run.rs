@@ -763,7 +763,19 @@ fn stream<'a>(plan: &'a Plan, ctx: &'a Ctx, tests: Vec<KeyTest>) -> Result<Strea
         return match plain(exprs) {
             // What a scan or a join makes for itself is not handed on.
             Some(emit) if matches!(&**input, Plan::Scan { .. } | Plan::Join { .. }) => stream_of(input, ctx, tests, emit),
-            _ => Ok(stream(input, ctx, tests)?.then(|b| project(b, exprs))),
+            _ => {
+                // (A column handed on as it is keeps what is known of it.)
+                let mut below = stream(input, ctx, tests)?;
+                let ranges = below.ranges.take();
+                let mut out = below.then(|b| project(b, exprs));
+                out.ranges = ranges.map(|of| -> Ranges<'a> {
+                    Box::new(move |col| match exprs.get(col)?.k {
+                        K::Col(from) => of(from),
+                        _ => None,
+                    })
+                });
+                Ok(out)
+            }
         };
     }
     let all = plan.shape().into_iter().enumerate().map(|(i, (_, db))| (i, db)).collect();
@@ -840,7 +852,11 @@ fn stream_of<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>, emit: Em
             Stream { ranges: Some(ranges), ..scanned }
         }
         Plan::Filter { input, pred } => {
-            stream(input, ctx, tests)?.then(|b| filter_batch(&b, pred))
+            let mut below = stream(input, ctx, tests)?;
+            let ranges = below.ranges.take();
+            let mut out = below.then(|b| filter_batch(&b, pred));
+            out.ranges = ranges;
+            out
         }
         // One input's pieces after another's.
         Plan::Union { inputs, .. } => {
@@ -3507,7 +3523,19 @@ fn aggregate_stream(s: &Stream<'_>, width: usize, keys: &[BE], aggs: Folds<'_>) 
             _ => None,
         };
         if tracing() {
-            log::warn!("columnar trace: GROUP BY over {} pieces, {}", s.pieces, if bounds.is_some() { "each finished as it is read" } else { "merged at the end" });
+            let why = match (&s.ranges, keys) {
+                (None, _) => "no ranges",
+                (_, [k]) => match k.k {
+                    K::Col(col) => match s.ranges.as_ref().and_then(|r| r(col)) {
+                        None => "a piece without a range",
+                        Some(b) if apart(&b).is_none() => "ranges overlap",
+                        _ => "",
+                    },
+                    _ => "a computed key",
+                },
+                _ => "several keys",
+            };
+            log::warn!("columnar trace: GROUP BY over {} pieces, {} {why}", s.pieces, if bounds.is_some() { "each finished as it is read" } else { "merged at the end:" });
         }
         let Some(bounds) = bounds else { return aggregate_pieces(s.pieces, &*s.make, width, keys, aggs) };
         let early = Mutex::new(Vec::new());
