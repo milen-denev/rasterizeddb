@@ -807,7 +807,7 @@ async fn freeze_one<S: StorageIO>(table: &Table<S>, all: bool) -> io::Result<(us
 }
 
 /// Bytes of dropped groups a segment file may hold before the live ones are
-/// moved together: as many as those have, and these at least.
+/// moved together: a quarter of what those have, and these at least.
 const WASTE: u64 = 64 << 20;
 
 /// Moves the last groups of the segment file into the room dropped ones left
@@ -821,7 +821,7 @@ async fn tidy<S: StorageIO>(table: &Table<S>) -> io::Result<()> {
     let io_schema = &table.io_schema;
     let wasted = |state: &State| {
         let live: u64 = state.live().iter().map(|g| g.seg_len).sum();
-        state.segment_end.saturating_sub(live) > live.max(WASTE)
+        state.segment_end.saturating_sub(live) > (live / 4).max(WASTE)
     };
     {
         let mut state = table.columnar_changes.state.lock().await;
@@ -852,9 +852,16 @@ async fn tidy<S: StorageIO>(table: &Table<S>) -> io::Result<()> {
         }
         let Some(at) = room else { break };
         let bytes = read_group(io_schema, &last).await?;
-        let moved = GroupMeta { id: state.next_id, seg_offset: at, ..(*last).clone() };
-        let mut records = group::drop_record(last.id, 0);
+        let mut moved = GroupMeta { id: state.next_id, seg_offset: at, ..(*last).clone() };
+        if state.only {
+            // (A column-only table's groups are in the order of their ids.)
+            moved.first_slot = moved.id;
+        }
+        let mut records = group::drop_record(last.id, NO_TX);
         records.extend(group::add_record(&moved).map_err(io::Error::other)?);
+        if let Some(by) = moved.dropped_tx.filter(|_| state.only) {
+            records.extend(group::drop_record(moved.id, by));
+        }
         if moved.changed {
             records.extend(group::changed_record(moved.id));
         }
@@ -869,6 +876,9 @@ async fn tidy<S: StorageIO>(table: &Table<S>) -> io::Result<()> {
         state.next_id += 1;
         if let Some(c) = state.changed.remove(&last.id) {
             state.changed.insert(moved.id, c);
+        }
+        if state.moved.remove(&last.id) {
+            state.moved.insert(moved.id);
         }
         let groups = state.groups.get_or_insert_default();
         groups.retain(|g| g.id != last.id);
@@ -1198,7 +1208,7 @@ pub async fn sweep_before_forget(
 /// A column-only table's rows are moved by a transaction of the server's
 /// own ([`move_waiting`]), not by a freeze.
 async fn move_tail<S: StorageIO>(table: &Table<S>) -> io::Result<Frozen> {
-    let _ = table;
+    tidy(table).await?;
     Ok(Frozen::default())
 }
 

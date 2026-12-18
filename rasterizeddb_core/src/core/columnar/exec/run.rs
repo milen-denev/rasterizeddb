@@ -1378,6 +1378,37 @@ fn open_text<'b>(
     Ok(texts[j].is_some())
 }
 
+/// Asks for the chunks of a group's columns that were never read here, all
+/// at once: read from a cold disk one after the other, each waits for its
+/// own pages. (`RDB_COLUMNAR_AHEAD=0`: not asked.)
+fn ahead(table: &TableMeta, cols: &[usize], seg: &KeptSegment, g: &super::plan::TableGroup) {
+    #[cfg(target_os = "linux")]
+    {
+        static ON: std::sync::LazyLock<bool> =
+            std::sync::LazyLock::new(|| !std::env::var("RDB_COLUMNAR_AHEAD").is_ok_and(|v| v.trim() == "0"));
+        if g.made.is_some() || !*ON {
+            return;
+        }
+        for &c in cols {
+            let Some(k) = g.fields.iter().position(|f| *f == table.fields[c].write_order) else { continue };
+            let m = &g.columns[k];
+            let at = g.seg_offset + m.offset as u64;
+            if !seg.unchecked(at) {
+                continue;
+            }
+            let Some(b) = seg.io.try_borrow_range(at, m.len as usize) else { return };
+            let bytes: &[u8] = b.as_slice();
+            let start = bytes.as_ptr() as usize & !4095;
+            let len = bytes.as_ptr() as usize + bytes.len() - start;
+            // SAFETY: the range lies in the mapping `b` borrows; the call
+            // only asks the kernel to read it.
+            unsafe { libc::madvise(start as *mut libc::c_void, len, libc::MADV_WILLNEED) };
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (table, cols, seg, g);
+}
+
 /// The chunks of a row group's columns `cols`, each checked the first time
 /// it is read.
 fn open_group(
@@ -1388,6 +1419,7 @@ fn open_group(
     ctx: &Ctx,
 ) -> Result<Opened, String> {
     let mut bufs = Vec::with_capacity(cols.len());
+    ahead(table, cols, seg, g);
     for &c in cols {
         let Some(k) = g.fields.iter().position(|f| *f == table.fields[c].write_order) else {
             // A column added after the group was made.

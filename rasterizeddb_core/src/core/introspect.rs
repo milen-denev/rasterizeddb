@@ -3207,6 +3207,14 @@ const CONFIG_KEYS: &[ConfigKey] = &[
     },
     ConfigKey {
         section: "analytics",
+        key: "key_reads_by_index",
+        hot: true,
+        set_with: "SET CONFIG analytics.key_reads_by_index = off",
+        options: "on, off",
+        help: "whether a query that names rows of a columnar table by its primary or a unique key is answered through the table's index and row copy, and not from its row groups",
+    },
+    ConfigKey {
+        section: "analytics",
         key: "compress_text",
         hot: true,
         set_with: "SET CONFIG analytics.compress_text = off",
@@ -3537,6 +3545,10 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
             ("analytics", "memory_mb") => (crate::core::columnar::exec::room::limit() >> 20).to_string(),
             #[cfg(not(feature = "columnar"))]
             ("analytics", "memory_mb") => "not built".to_string(),
+            #[cfg(feature = "columnar")]
+            ("analytics", "key_reads_by_index") => if crate::core::columnar::exec::by_key_on() { "on" } else { "off" }.to_string(),
+            #[cfg(not(feature = "columnar"))]
+            ("analytics", "key_reads_by_index") => "not built".to_string(),
             #[cfg(feature = "columnar")]
             ("analytics", "compress_text") => if crate::core::columnar::symbols::enabled() { "on" } else { "off" }.to_string(),
             #[cfg(not(feature = "columnar"))]
@@ -4121,6 +4133,16 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                     let n: u64 = v.parse().map_err(|_| format!("`{}` is not a whole number for {}", value, key))?;
                     crate::core::columnar::exec::room::set_limit(n << 20);
                     Ok(format!("{key} is now {}", crate::core::columnar::exec::room::limit() >> 20))
+                }
+                #[cfg(feature = "columnar")]
+                "key_reads_by_index" => {
+                    let on = match v.to_ascii_lowercase().as_str() {
+                        "on" | "true" | "1" => true,
+                        "off" | "false" | "0" => false,
+                        _ => return Err(format!("`{}` is not on or off for {}", value, key)),
+                    };
+                    crate::core::columnar::exec::set_by_key(on);
+                    Ok(format!("{key} is now {}", if on { "on" } else { "off" }))
                 }
                 #[cfg(feature = "columnar")]
                 "compress_text" => {

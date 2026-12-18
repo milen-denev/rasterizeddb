@@ -172,6 +172,110 @@ fn takes(database: &Database, sql: &str, q: &Query, names: &HashSet<String>) -> 
     !names.is_empty() && all && (columnar || only_here(q)) && !crate::core::column_crypto::touches(database, sql)
 }
 
+/// 0: not read yet; 1: on; 2: off.
+static BY_KEY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Whether a query that names its rows by a unique key is left to the row
+/// executor (`analytics.key_reads_by_index`, `RDB_COLUMNAR_KEY_READS=0` at
+/// start).
+pub fn by_key_on() -> bool {
+    match BY_KEY.load(Ordering::Relaxed) {
+        1 => true,
+        2 => false,
+        _ => {
+            let on = !std::env::var("RDB_COLUMNAR_KEY_READS").is_ok_and(|v| matches!(v.trim(), "0" | "off" | "false"));
+            BY_KEY.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+            on
+        }
+    }
+}
+
+pub fn set_by_key(on: bool) {
+    BY_KEY.store(if on { 1 } else { 2 }, Ordering::Relaxed);
+}
+
+/// The most rows a query may name by key and still be read by index.
+const KEYED_MOST: usize = 64;
+
+/// Whether `q` reads one table and its WHERE names, by constants, every
+/// column of the primary key or of a unique key of it: at most
+/// [`KEYED_MOST`] rows, which an index finds.
+fn by_key(database: &Database, q: &Query) -> bool {
+    let SetExpr::Select(s) = &q.body else { return false };
+    let [TableRef::Table { name, .. }] = s.from.as_slice() else { return false };
+    let Some(selection) = &s.selection else { return false };
+    if !q.with.is_empty() || only_here(q) {
+        return false;
+    }
+    let mut nested = false;
+    plan::each_expr(q, &mut |e| nested |= matches!(e, Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. }));
+    if nested {
+        return false;
+    }
+    fn constant(e: &Expr) -> bool {
+        match e {
+            Expr::Literal(l) => !matches!(l, Literal::Null),
+            Expr::Cast { expr, .. } | Expr::Unary { op: UnOp::Neg, expr } => constant(expr),
+            _ => false,
+        }
+    }
+    // The columns a conjunct holds to constants, and to how many.
+    fn pinned<'a>(e: &'a Expr, out: &mut Vec<(&'a Ident, usize)>) {
+        match e {
+            Expr::Binary { op: BinOp::And, left, right } => {
+                pinned(left, out);
+                pinned(right, out);
+            }
+            Expr::Binary { op: BinOp::Eq, left, right } => match (&**left, &**right) {
+                (Expr::Column { name, .. }, k) | (k, Expr::Column { name, .. }) if constant(k) => out.push((name, 1)),
+                _ => {}
+            },
+            Expr::InList { expr, list, negated: false } if !list.is_empty() && list.iter().all(constant) => {
+                if let Expr::Column { name, .. } = &**expr {
+                    out.push((name, list.len()));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut held = Vec::new();
+    pinned(selection, &mut held);
+    if held.is_empty() {
+        return false;
+    }
+    let Some(view) = database.schema_view(&name.folded()) else { return false };
+    let schema = view.schema();
+    if !schema.special.is_columnar() || schema.special.is_column_only() {
+        return false;
+    }
+    let values = |column: &str| held.iter().filter(|(n, _)| n.text.eq_ignore_ascii_case(column)).map(|(_, k)| *k).min();
+    // The rows a key's columns name together, when all are held.
+    let rows = |columns: &mut dyn Iterator<Item = &str>| columns.map(values).try_fold(1usize, |n, k| Some(n.saturating_mul(k?)));
+    let few = |n: Option<usize>| n.is_some_and(|n| n <= KEYED_MOST);
+    if let Some(key) = &schema.primary_key
+        && few(rows(&mut std::iter::once(key.as_str())))
+    {
+        return true;
+    }
+    if schema.unique_keys.iter().any(|k| {
+        !k.is_deleted && k.predicate.is_none() && !k.columns.is_empty() && few(rows(&mut k.columns.iter().map(|c| c.as_str())))
+    }) {
+        return true;
+    }
+    schema.secondary_indexes.iter().any(|i| {
+        use crate::core::index::Method;
+        if i.is_deleted || !i.unique || i.columns.is_empty() || !matches!(i.method, Method::BTree | Method::Hash) {
+            return false;
+        }
+        let names: Option<Vec<&str>> = i
+            .columns
+            .iter()
+            .map(|wo| schema.fields.iter().find(|f| !f.is_deleted && f.write_order == u64::from(*wo)).map(|f| f.name.as_str()))
+            .collect();
+        names.is_some_and(|names| few(rows(&mut names.into_iter())))
+    })
+}
+
 /// Whether `q` has a construct the row executor does not know.
 fn only_here(q: &Query) -> bool {
     fn set(s: &SetExpr) -> bool {
@@ -264,6 +368,11 @@ async fn answer(database: &Arc<Database>, sql: &str, tx: TxId, given: Option<Sca
     let only = names.iter().any(|n| database.schema_view(n).is_some_and(|v| v.schema().special.is_column_only()));
     if !takes(database, sql, &q, &names) {
         return declined(only, sql, "a table the engine does not read, or none that is columnar");
+    }
+    // A query whose rows a unique key names: found by the table's index,
+    // where the engine would read a row group for each.
+    if !only && by_key_on() && by_key(database, &q) {
+        return decline(sql, "its rows are found by a unique key, which the row executor reads by index");
     }
     let mut tables = Vec::with_capacity(names.len());
     for name in names {
