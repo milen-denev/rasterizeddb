@@ -11922,6 +11922,13 @@ where
     {
         return Ok(done);
     }
+    // A settling table made, changed, settled now or dropped.
+    #[cfg(feature = "columnar")]
+    if !state.partition_internal
+        && let Some(done) = Box::pin(declared_partition_statements::settling::statement(database, state, stream, stmt)).await?
+    {
+        return Ok(done);
+    }
     if let Some(parsed) = crate::core::rql::declared_partitions::parse_statement(stmt) {
         let parsed = match parsed {
             Ok(statement) if !state.view_internal => match privilege_statements::check(database, state, stmt).await {

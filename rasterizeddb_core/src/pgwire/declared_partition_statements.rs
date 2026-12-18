@@ -22,6 +22,8 @@ pub(crate) mod analytics;
 #[cfg(feature = "columnar")]
 pub(crate) mod crdb;
 pub(super) mod rollups;
+#[cfg(feature = "columnar")]
+pub(crate) mod settling;
 
 type Failure = (String, String);
 
@@ -1171,6 +1173,8 @@ pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, 
     use crate::core::rql::views::TableDdl;
     #[cfg(feature = "columnar")]
     crdb::after_table_ddl(database, tx, ddl).await;
+    #[cfg(feature = "columnar")]
+    settling::after_table_ddl(database, tx, ddl).await;
     if !database.has_table(dp::PART_TABLE) {
         return;
     }

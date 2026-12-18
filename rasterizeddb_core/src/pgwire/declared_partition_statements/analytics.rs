@@ -534,6 +534,8 @@ pub(crate) async fn pass_now(database: &Arc<Database>) {
 
 async fn pass(database: &Arc<Database>, frozen: &mut HashMap<(u64, String), (u64, bool)>) {
     rollups::pass(database).await;
+    #[cfg(feature = "columnar")]
+    settling::pass(database).await;
     let Ok(tables) = dp::analytics_tables(database).await else { return };
     for table in tables {
         let Some(view) = database.schema_view(&table) else { continue };

@@ -4,7 +4,8 @@
 //! all at once, a table made one by `SET ACCESS METHOD`, key reads by index
 //! or by row groups, long text by symbols, groups finished per row group, a
 //! nullable column added, `uuid` and `inet` columns, an analytics table
-//! partitioned by tenant under time, and rows carried as a `.crdb` file.
+//! partitioned by tenant under time, rows carried as a `.crdb` file, and a
+//! settling table's rows moved to its settled side.
 
 use super::correlated_subquery_tests::pg_rows;
 use super::owner_tests::{Session, ok, send, session};
@@ -597,4 +598,72 @@ async fn column_only_tables_and_partitions_live_on_an_s3_store() {
     drop(s);
     drop(db);
     crate::core::wal::remove_for(&dir.path().to_string_lossy());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settling_table_moves_the_rows_its_rule_names() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let columns = "id BIGINT PRIMARY KEY, status TEXT NOT NULL, open BOOLEAN NOT NULL, total NUMERIC(12,2), created_at TIMESTAMPTZ NOT NULL, note TEXT";
+    ok(
+        &db,
+        &mut s,
+        &format!("CREATE SETTLING TABLE carts ({columns}) SETTLE WHEN (status = 'submitted' AND NOT open OR created_at < now() - INTERVAL '72 hours')"),
+    )
+    .await;
+    ok(&db, &mut s, &format!("CREATE TABLE plain ({columns})")).await;
+    for t in ["carts", "plain"] {
+        ok(
+            &db,
+            &mut s,
+            &format!(
+                "INSERT INTO {t} SELECT i, CASE WHEN i % 3 = 0 THEN 'submitted' ELSE 'created' END, i % 6 <> 0, i * 1.25, \
+                 TIMESTAMPTZ '2026-01-01 00:00:00+00' + (i || ' minutes')::interval, 'n' || i FROM generate_series(1, 6000) i"
+            ),
+        )
+        .await;
+    }
+    // Every row is older than the rule's 72 hours but those made now.
+    for t in ["carts", "plain"] {
+        ok(&db, &mut s, &format!("INSERT INTO {t} SELECT 100000 + i, CASE WHEN i % 2 = 0 THEN 'submitted' ELSE 'created' END, i % 4 <> 0, i, now(), NULL FROM generate_series(1, 400) i")).await;
+    }
+    let whole = ["SELECT count(*), sum(id), sum(total), count(note) FROM {t}", "SELECT status, open, count(*) FROM {t} GROUP BY status, open ORDER BY 1, 2"];
+    let all = |q: &str| q.replace("{t}", "carts_all");
+    let want: Vec<Rows> = {
+        let mut want = Vec::new();
+        for q in whole {
+            want.push(pg_rows(&db, &mut s, &q.replace("{t}", "plain")).await);
+        }
+        want
+    };
+    for (q, want) in whole.iter().zip(&want) {
+        assert_eq!(&pg_rows(&db, &mut s, &all(q)).await, want, "before a move: {q}");
+    }
+    // 6,000 old rows and the 100 new ones that are submitted and closed.
+    ok(&db, &mut s, "SETTLE TABLE carts").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM carts_settled").await, "6100");
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM carts").await, "300");
+    for (q, want) in whole.iter().zip(&want) {
+        assert_eq!(&pg_rows(&db, &mut s, &all(q)).await, want, "after a move: {q}");
+    }
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM (SELECT id FROM carts_all GROUP BY id HAVING count(*) > 1) x").await, "0");
+    // A row that comes to match is moved by the job's pass; a settled row is not changed.
+    ok(&db, &mut s, "UPDATE carts SET status = 'submitted', open = false WHERE id = 100001").await;
+    super::declared_partition_statements::analytics::pass_now(&db).await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM carts_settled WHERE id = 100001").await, "1");
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM carts WHERE id = 100001").await, "0");
+    assert!(failed(&db, &mut s, "UPDATE carts_settled SET note = 'x' WHERE id = 100001").await.contains("column-only"));
+    // The rule changed, a column added, and what is refused.
+    ok(&db, &mut s, "ALTER TABLE carts ADD COLUMN site TEXT").await;
+    ok(&db, &mut s, "UPDATE carts SET site = 'north'").await;
+    ok(&db, &mut s, "ALTER SETTLING TABLE carts SETTLE WHEN (site IS NOT NULL)").await;
+    ok(&db, &mut s, "SETTLE TABLE carts").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM carts").await, "0");
+    assert_eq!(one(&db, &mut s, "SELECT count(site) FROM carts_all").await, "299");
+    assert!(failed(&db, &mut s, "ALTER SETTLING TABLE carts SETTLE WHEN (nope)").await.contains("SETTLE WHEN"));
+    assert!(failed(&db, &mut s, "CREATE SETTLING TABLE j (id INT, d JSONB) SETTLE WHEN (id > 0)").await.contains("JSON"));
+    assert!(failed(&db, &mut s, "SETTLE TABLE plain").await.contains("not a settling table"));
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM pg_class WHERE relname IN ('j', 'j_settled', 'j_all')").await, "0");
+    ok(&db, &mut s, "DROP SETTLING TABLE carts").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM pg_class WHERE relname IN ('carts', 'carts_settled', 'carts_all')").await, "0");
 }
