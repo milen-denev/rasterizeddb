@@ -1513,8 +1513,11 @@ impl KvFile {
             let n = (copy_end - copy_start) as usize;
             match resident.get(&page) {
                 Some(bytes) => {
-                    let src_at = (copy_start - page_start) as usize;
-                    let available = bytes.len().saturating_sub(src_at);
+                    // (Past the object's end, when it ends before the read
+                    // starts: indexed there, the slice panicked, and a file
+                    // with such a page could not be read at all.)
+                    let src_at = ((copy_start - page_start) as usize).min(bytes.len());
+                    let available = bytes.len() - src_at;
                     let copied = n.min(available);
                     dst[dst_at..dst_at + copied].copy_from_slice(&bytes[src_at..src_at + copied]);
                     if copied < n {
@@ -1888,8 +1891,8 @@ impl KvFile {
                                 let dst_at = (copy_start - *position) as usize;
                                 let n = (copy_end - copy_start) as usize;
                                 let bytes = page_bytes(page);
-                                let src_at = (copy_start - page_start) as usize;
-                                let available = bytes.len().saturating_sub(src_at);
+                                let src_at = ((copy_start - page_start) as usize).min(bytes.len());
+                                let available = bytes.len() - src_at;
                                 let copied = n.min(available);
                                 buf[dst_at..dst_at + copied]
                                     .copy_from_slice(&bytes[src_at..src_at + copied]);

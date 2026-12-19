@@ -270,6 +270,7 @@ static SESSION_WORDS: std::sync::LazyLock<aho_corasick::AhoCorasick> = std::sync
             "pg_settings",
             "pg_get_keywords",
             "pg_stat_",
+            "pg_locks",
             "pg_control_system",
             "rdb_sessions",
             "sessions",
@@ -325,6 +326,7 @@ fn from_session_relations(sql: &str, session: &Session) -> Option<String> {
     if !(contains_ignore_ascii_case(sql, b"pg_settings")
         || contains_ignore_ascii_case(sql, b"pg_get_keywords")
         || contains_ignore_ascii_case(sql, b"pg_stat_")
+        || contains_ignore_ascii_case(sql, b"pg_locks")
         || contains_ignore_ascii_case(sql, b"pg_control_system")
         || contains_ignore_ascii_case(sql, b"rdb_sessions")
         || SCALAR_RELATIONS.iter().any(|f| contains_ignore_ascii_case(sql, f.as_bytes())))
@@ -537,7 +539,20 @@ fn typed_relation(columns: &[(&str, &str)], rows: Vec<Vec<String>>) -> String {
         format!("({})", cells.join(", "))
     };
     let (values, filter) = if rows.is_empty() {
-        (typed(&vec!["NULL".to_string(); columns.len()]), " WHERE false")
+        // A value of each column's type, never shown: a column of NULLs
+        // alone was compared as text (`WHERE objid = 5` on an empty
+        // relation: "operator does not exist: text = integer").
+        let stand_in: Vec<String> = columns
+            .iter()
+            .map(|(_, t)| match *t {
+                "text" => "''",
+                "integer" | "bigint" | "smallint" | "double precision" => "0",
+                "boolean" => "false",
+                _ => "NULL",
+            })
+            .map(str::to_string)
+            .collect();
+        (typed(&stand_in), " WHERE false")
     } else {
         (rows.iter().map(|r| typed(r)).collect::<Vec<_>>().join(", "), "")
     };
@@ -559,6 +574,11 @@ fn typed_relation(columns: &[(&str, &str)], rows: Vec<Vec<String>>) -> String {
 /// - `pg_stat_replication`: empty. No PostgreSQL standby streams from this
 ///   server; its own peers replicate through the engine (`SHOW REPLICATION`).
 /// - `pg_stat_archiver`: nothing archived, since `archive_mode` is off.
+/// - `pg_locks`: the advisory locks held and waited for (`advisory::listed`),
+///   with PostgreSQL's columns: `classid` and `objid` are the key's high
+///   and low halves, `objsubid` 1 for a `bigint` key and 2 for a pair. A
+///   role that is no superuser sees its own database's. Table and row
+///   locks are not listed.
 fn statistics_relation(name: &str, session: &Session) -> Option<String> {
     Some(match name {
         "rdb_sessions" => sessions_relation(session),
@@ -610,6 +630,43 @@ fn statistics_relation(name: &str, session: &Session) -> Option<String> {
                         literal(if shown { &a.query } else { "<insufficient privilege>" }),
                         literal("client backend"),
                     ]
+                })
+                .collect();
+            typed_relation(&columns, rows)
+        }
+        "pg_locks" => {
+            let columns = [
+                ("locktype", "text"), ("database", "bigint"), ("relation", "bigint"), ("page", "integer"),
+                ("tuple", "smallint"), ("virtualxid", "text"), ("transactionid", "bigint"), ("classid", "bigint"),
+                ("objid", "bigint"), ("objsubid", "smallint"), ("virtualtransaction", "text"), ("pid", "integer"),
+                ("mode", "text"), ("granted", "boolean"), ("fastpath", "boolean"), ("waitstart", "timestamptz"),
+            ];
+            // (No catalogue is served by an embedded engine: its one
+            // database's locks are the session's.)
+            let served = crate::core::database::catalog::served();
+            let databases = served.as_ref().map(|c| c.all()).unwrap_or_default();
+            let rows = crate::pgwire::advisory::listed()
+                .into_iter()
+                .filter_map(|l| {
+                    let name = match &served {
+                        Some(_) => databases.iter().find(|d| d.id == l.database).map(|d| d.name.clone())?,
+                        None => session.database.to_string(),
+                    };
+                    if !session.superuser && name != session.database {
+                        return None;
+                    }
+                    let mut row = vec!["NULL".to_string(); columns.len()];
+                    row[0] = literal("advisory");
+                    row[1] = crate::core::rql::catalog_model::oid_of(&name).to_string();
+                    row[7] = ((l.key as u64) >> 32).to_string();
+                    row[8] = ((l.key as u64) & 0xFFFF_FFFF).to_string();
+                    row[9] = if l.pair { "2" } else { "1" }.to_string();
+                    row[10] = literal(&format!("{}/0", l.pid));
+                    row[11] = l.pid.to_string();
+                    row[12] = literal("ExclusiveLock");
+                    row[13] = l.granted.to_string();
+                    row[14] = "false".to_string();
+                    Some(row)
                 })
                 .collect();
             typed_relation(&columns, rows)

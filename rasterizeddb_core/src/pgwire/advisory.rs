@@ -27,8 +27,59 @@ type Key = (u64, bool, i64);
 
 struct Lock {
     session: u64,
+    /// The holder's backend process id, for `pg_locks`.
+    pid: i32,
     session_count: u32,
     xact_count: u32,
+}
+
+/// The sessions waiting for a key, each with its backend process id.
+fn waiting() -> &'static Mutex<Vec<(u64, Key, i32)>> {
+    static WAITING: OnceLock<Mutex<Vec<(u64, Key, i32)>>> = OnceLock::new();
+    WAITING.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// A session's place among the waiting, left when the wait ends however it
+/// ends (the lock taken, or the statement cancelled).
+struct Waits(u64);
+
+impl Drop for Waits {
+    fn drop(&mut self) {
+        waiting().lock().expect("advisory waiters").retain(|(session, ..)| *session != self.0);
+    }
+}
+
+/// One row of `pg_locks`: an advisory lock held, or waited for.
+pub(crate) struct Listed {
+    pub database: u64,
+    /// A pair of `integer`s (`objsubid` 2), not one `bigint` (1).
+    pub pair: bool,
+    pub key: i64,
+    pub pid: i32,
+    pub granted: bool,
+}
+
+/// Every advisory lock held or waited for, the server's named locks
+/// (MySQL's `GET_LOCK`) left out.
+pub(crate) fn listed() -> Vec<Listed> {
+    let mut out: Vec<Listed> = table()
+        .0
+        .lock()
+        .expect("advisory lock table")
+        .iter()
+        .filter(|(key, l)| key.0 != NAMED && l.session_count + l.xact_count > 0)
+        .map(|(key, l)| Listed { database: key.0, pair: key.1, key: key.2, pid: l.pid, granted: true })
+        .collect();
+    out.extend(
+        waiting()
+            .lock()
+            .expect("advisory waiters")
+            .iter()
+            .filter(|(_, key, _)| key.0 != NAMED)
+            .map(|(_, key, pid)| Listed { database: key.0, pair: key.1, key: key.2, pid: *pid, granted: false }),
+    );
+    out.sort_by_key(|l| (l.database, l.pair, l.key, !l.granted, l.pid));
+    out
 }
 
 fn table() -> &'static (Mutex<HashMap<Key, Lock>>, tokio::sync::Notify) {
@@ -39,24 +90,33 @@ fn table() -> &'static (Mutex<HashMap<Key, Lock>>, tokio::sync::Notify) {
 /// The locks one session holds; dropping it releases every one.
 pub(crate) struct Held {
     session: u64,
+    pid: std::sync::atomic::AtomicI32,
 }
 
 impl Held {
     pub(crate) fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(1);
-        Held { session: NEXT.fetch_add(1, Ordering::Relaxed) }
+        Held { session: NEXT.fetch_add(1, Ordering::Relaxed), pid: std::sync::atomic::AtomicI32::new(0) }
+    }
+
+    /// The session's backend process id, once it has one.
+    pub(crate) fn set_pid(&self, pid: i32) {
+        self.pid.store(pid, Ordering::Relaxed);
     }
 
     /// Takes `key` for this session: `true` when held. With `wait`, waits
     /// for another session to let go.
     async fn lock(&self, key: Key, xact: bool, wait: bool) -> bool {
+        let pid = self.pid.load(Ordering::Relaxed);
+        let mut waits = None;
         loop {
             let notified = table().1.notified();
             {
                 let mut locks = table().0.lock().expect("advisory lock table");
-                let entry = locks.entry(key).or_insert(Lock { session: self.session, session_count: 0, xact_count: 0 });
+                let entry = locks.entry(key).or_insert(Lock { session: self.session, pid, session_count: 0, xact_count: 0 });
                 if entry.session == self.session || entry.session_count + entry.xact_count == 0 {
                     entry.session = self.session;
+                    entry.pid = pid;
                     if xact {
                         entry.xact_count += 1;
                     } else {
@@ -67,6 +127,10 @@ impl Held {
             }
             if !wait {
                 return false;
+            }
+            if waits.is_none() {
+                waiting().lock().expect("advisory waiters").push((self.session, key, pid));
+                waits = Some(Waits(self.session));
             }
             notified.await;
         }
@@ -226,6 +290,50 @@ fn number(text: &str) -> Option<i64> {
     at.rest.is_empty().then_some(value)
 }
 
+/// PostgreSQL's `hashtext`: its `hash_bytes` (Bob Jenkins' lookup3) over the
+/// text's bytes, so a key made from a name is the key PostgreSQL makes.
+fn hashtext(key: &[u8]) -> i32 {
+    let rot = |x: u32, k: u32| x.rotate_left(k);
+    let word = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let mut a = 0x9e37_79b9u32.wrapping_add(key.len() as u32).wrapping_add(3_923_095);
+    let (mut b, mut c) = (a, a);
+    let mut blocks = key.chunks_exact(12);
+    for k in &mut blocks {
+        a = a.wrapping_add(word(&k[0..4]));
+        b = b.wrapping_add(word(&k[4..8]));
+        c = c.wrapping_add(word(&k[8..12]));
+        a = a.wrapping_sub(c) ^ rot(c, 4);
+        c = c.wrapping_add(b);
+        b = b.wrapping_sub(a) ^ rot(a, 6);
+        a = a.wrapping_add(c);
+        c = c.wrapping_sub(b) ^ rot(b, 8);
+        b = b.wrapping_add(a);
+        a = a.wrapping_sub(c) ^ rot(c, 16);
+        c = c.wrapping_add(b);
+        b = b.wrapping_sub(a) ^ rot(a, 19);
+        a = a.wrapping_add(c);
+        c = c.wrapping_sub(b) ^ rot(b, 4);
+        b = b.wrapping_add(a);
+    }
+    // (The lowest byte of `c` is the length's.)
+    for (i, byte) in blocks.remainder().iter().enumerate() {
+        let byte = *byte as u32;
+        match i {
+            0..4 => a = a.wrapping_add(byte << (8 * i)),
+            4..8 => b = b.wrapping_add(byte << (8 * (i - 4))),
+            _ => c = c.wrapping_add(byte << (8 * (i - 7))),
+        }
+    }
+    c = (c ^ b).wrapping_sub(rot(b, 14));
+    a = (a ^ c).wrapping_sub(rot(c, 11));
+    b = (b ^ a).wrapping_sub(rot(a, 25));
+    c = (c ^ b).wrapping_sub(rot(b, 16));
+    a = (a ^ c).wrapping_sub(rot(c, 4));
+    b = (b ^ a).wrapping_sub(rot(a, 14));
+    c = (c ^ b).wrapping_sub(rot(b, 24));
+    c as i32
+}
+
 struct Arithmetic<'a> {
     rest: &'a [u8],
 }
@@ -248,6 +356,19 @@ impl Arithmetic<'_> {
             }
             _ => false,
         }
+    }
+
+    /// Takes `word` (any case) when it is next and a whole word.
+    fn word(&mut self, word: &str) -> bool {
+        self.blank();
+        let n = word.len();
+        let found = self.rest.len() >= n
+            && self.rest[..n].eq_ignore_ascii_case(word.as_bytes())
+            && !self.rest.get(n).is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+        if found {
+            self.rest = &self.rest[n..];
+        }
+        found
     }
 
     fn sum(&mut self) -> Option<i64> {
@@ -289,6 +410,36 @@ impl Arithmetic<'_> {
                 return None;
             }
             inner
+        } else if self.word("hashtext") {
+            // `hashtext('name')`, how a migrator turns a name into a key.
+            if !(self.eat(b'(') && self.eat(b'\'')) {
+                return None;
+            }
+            let mut text = Vec::new();
+            loop {
+                match self.rest {
+                    [b'\'', b'\'', rest @ ..] => {
+                        text.push(b'\'');
+                        self.rest = rest;
+                    }
+                    [b'\'', rest @ ..] => {
+                        self.rest = rest;
+                        break;
+                    }
+                    [b, rest @ ..] => {
+                        text.push(*b);
+                        self.rest = rest;
+                    }
+                    [] => return None,
+                }
+            }
+            if self.rest.starts_with(b"::text") {
+                self.rest = &self.rest[6..];
+            }
+            if !self.eat(b')') {
+                return None;
+            }
+            hashtext(&text) as i64
         } else if self.eat(b'\'') {
             let end = self.rest.iter().position(|b| *b == b'\'')?;
             let inner = std::str::from_utf8(&self.rest[..end]).ok()?.trim().parse::<i64>().ok()?;
@@ -438,6 +589,38 @@ mod tests {
         ok(&db, &mut a, "DISCARD ALL").await;
         assert_eq!(pg_rows(&db, &mut b, try_lock).await[0][0].as_deref(), Some("t"));
         assert_eq!(pg_rows(&db, &mut a, try_lock).await[0][0].as_deref(), Some("f"));
+        // Empty, it is still compared by its columns' types.
+        assert_eq!(pg_rows(&db, &mut a, "SELECT count(*) FROM pg_locks WHERE objid = 424242 AND granted AND locktype = 'advisory'").await[0][0].as_deref(), Some("0"));
+        // `pg_locks` shows who holds it: the key's two halves, and granted.
+        ok(&db, &mut b, "SELECT pg_advisory_lock(7, 9)").await;
+        let held = pg_rows(
+            &db,
+            &mut a,
+            "SELECT locktype, classid, objid, objsubid, mode, granted FROM pg_locks WHERE locktype = 'advisory' AND objid IN (880017, 9) ORDER BY objid",
+        )
+        .await;
+        let cells = |r: &Vec<Option<String>>| r.iter().map(|c| c.clone().unwrap_or_default()).collect::<Vec<_>>().join(" ");
+        assert_eq!(held.iter().map(cells).collect::<Vec<_>>(), ["advisory 7 9 2 ExclusiveLock t", "advisory 0 880017 1 ExclusiveLock t"]);
+        // One waited for is listed as not granted, until the wait ends.
+        let waiter = tokio::spawn({
+            let db = db.clone();
+            async move {
+                let mut c = session(&db);
+                ok(&db, &mut c, "SELECT pg_advisory_lock(880017)").await;
+            }
+        });
+        let count = "SELECT count(*) FROM pg_locks WHERE objid = 880017 AND NOT granted";
+        for _ in 0..200 {
+            if pg_rows(&db, &mut a, count).await[0][0].as_deref() == Some("1") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(pg_rows(&db, &mut a, count).await[0][0].as_deref(), Some("1"));
+        ok(&db, &mut b, "SELECT pg_advisory_unlock_all()").await;
+        waiter.await.unwrap();
+        assert_eq!(pg_rows(&db, &mut a, count).await[0][0].as_deref(), Some("0"));
+        assert_eq!(pg_rows(&db, &mut a, "SELECT count(*) FROM pg_locks WHERE objid = 9").await[0][0].as_deref(), Some("0"));
     }
 
     #[test]
@@ -455,7 +638,22 @@ mod tests {
         assert_eq!(call("SELECT pg_advisory_lock((7 * 100) % 13 - -2)"), Some(Ok(Call::Lock { key: (false, 13), xact: false, wait: true })));
         assert_eq!(call("SELECT pg_advisory_unlock('42'::bigint + 1::int)"), Some(Ok(Call::Unlock((false, 43)))));
         assert_eq!(call("SELECT pg_advisory_unlock(-9223372036854775807 - 1)"), Some(Ok(Call::Unlock((false, i64::MIN)))));
-        for bad in ["1 +", "9223372036854775807 + 1", "1 / 0", "now()", "1 2", "'a'", "1::text"] {
+        // PostgreSQL 18's own values.
+        for (text, hash) in [
+            ("", -1477818771),
+            ("a", 1075015857),
+            ("abc", -785388649),
+            ("migrations", 331260518),
+            ("hello world, this is a longer string!", -1018346466),
+            ("abcdefghijkl", -1586087212),
+            ("abcdefghijklm", 405849808),
+            ("süß", -2145690921),
+        ] {
+            assert_eq!(hashtext(text.as_bytes()), hash, "{text}");
+        }
+        assert_eq!(call("SELECT pg_advisory_lock(hashtext('migrations'))"), Some(Ok(Call::Lock { key: (false, 331260518), xact: false, wait: true })));
+        assert_eq!(call("SELECT pg_try_advisory_lock(42, HASHTEXT('abc'::text))"), Some(Ok(Call::Lock { key: (true, (42 << 32) | (-785388649i32 as u32 as i64)), xact: false, wait: false })));
+        for bad in ["hashtext(1)", "hashtext('a' || 'b')", "hashtexts('a')", "1 +", "9223372036854775807 + 1", "1 / 0", "now()", "1 2", "'a'", "1::text"] {
             assert!(matches!(call(&format!("SELECT pg_advisory_lock({bad})")), Some(Err(_))), "{bad}");
         }
         assert_eq!(

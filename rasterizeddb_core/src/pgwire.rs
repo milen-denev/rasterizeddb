@@ -2896,6 +2896,7 @@ where
 {
     let mut state = SessionState::new(catalog, database.name.clone(), auth, principal, limits);
     state.backend_pid = backend_pid;
+    state.advisory.set_pid(backend_pid);
     // Applied before the first statement, so a driver that set it at connection
     // time is protected by it from the very first query rather than from
     // whenever it happens to issue a `SET`.
