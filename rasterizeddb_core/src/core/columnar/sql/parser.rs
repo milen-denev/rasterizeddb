@@ -672,9 +672,14 @@ impl Parser {
         }
         if self.is_kw("LIKE") || self.is_kw("ILIKE") {
             let case_insensitive = self.next()?.is_kw("ILIKE");
-            let pattern = self.concat()?;
-            if self.is_kw("ESCAPE") {
-                return Err("LIKE … ESCAPE".into());
+            let mut pattern = self.concat()?;
+            // `ESCAPE 'e'` with a constant pattern: the pattern rewritten
+            // with `\` as its escape, which is what the matcher reads.
+            if self.eat_kw("ESCAPE") {
+                let (Expr::Literal(Literal::Str(p)), Tok::Str(e)) = (&pattern, self.next()?) else {
+                    return Err("LIKE … ESCAPE of a computed pattern".into());
+                };
+                pattern = Expr::Literal(Literal::Str(like_escaped(p, &e)?));
             }
             return Ok(Expr::Like { expr: l.boxed(), pattern: pattern.boxed(), negated, case_insensitive });
         }
@@ -1372,4 +1377,45 @@ fn row_comparison(op: BinOp, left: &[Expr], right: &[Expr]) -> Result<Expr, Stri
         }
         _ => return Err("this comparison of rows".into()),
     })
+}
+
+/// LIKE pattern `p` whose escape character is `e` (none when empty),
+/// written with `\\` as its escape.
+fn like_escaped(p: &str, e: &str) -> Result<String, String> {
+    let mut chars = e.chars();
+    let esc = chars.next();
+    if chars.next().is_some() {
+        return Err("invalid escape string: it must be empty or one character".into());
+    }
+    let mut out = String::with_capacity(p.len() + 4);
+    let mut it = p.chars();
+    while let Some(c) = it.next() {
+        if Some(c) == esc {
+            match it.next() {
+                Some(n) => {
+                    out.push('\\');
+                    out.push(n);
+                }
+                None => return Err("LIKE pattern must not end with escape character".into()),
+            }
+        } else if c == '\\' {
+            out.push_str("\\\\");
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod like_escape_tests {
+    use super::like_escaped;
+
+    #[test]
+    fn an_escape_becomes_a_backslash() {
+        assert_eq!(like_escaped("1!_%", "!").unwrap(), "1\\_%");
+        assert_eq!(like_escaped("a\\b%", "").unwrap(), "a\\\\b%");
+        assert_eq!(like_escaped("50#%", "#").unwrap(), "50\\%");
+        assert!(like_escaped("x!", "!").is_err());
+    }
 }

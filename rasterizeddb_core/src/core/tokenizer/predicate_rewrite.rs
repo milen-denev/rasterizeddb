@@ -3575,10 +3575,26 @@ fn evaluated(text: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
         || own_scale_arithmetic(text, schema)
         || date_arithmetic(text, schema)
         || timestamp_columns_arithmetic(text, schema)
+        || clock_beside_interval(text)
         || mixed_numeric_columns(text, schema)
         || constant_mixed_comparison(text)
         || quoted_beside_number(text)
         || quoted_and_arithmetic(text)
+}
+
+/// Whether `text` names the clock (`now()`, `current_timestamp`, …) and an
+/// interval: it may compare a difference of the clock and a column with the
+/// interval (`now() - ts < interval '5 days'`), which only the evaluator
+/// types ([`compares_an_interval`], asked of each term). Not let through, the
+/// scan's reader met `now` as a column ("unknown column or unsupported
+/// keyword 'now'"). A term that only shifts the clock (`ts > now() -
+/// interval '1 day'`) is left to the scan by that per-term test.
+fn clock_beside_interval(text: &str) -> bool {
+    use crate::core::sql_scan::contains_ignore_ascii_case as has;
+    has(text, b"interval")
+        && [&b"now("[..], b"current_timestamp", b"localtimestamp", b"statement_timestamp", b"clock_timestamp", b"transaction_timestamp"]
+            .iter()
+            .any(|w| has(text, w))
 }
 
 /// Whether `text` holds arithmetic and names timestamp columns twice or more

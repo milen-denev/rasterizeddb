@@ -1444,6 +1444,10 @@ async fn a_statement_the_engine_declines_on_a_column_only_table_runs_over_a_copy
         "SELECT d - DATE '2026-12-01' AS days, count(*) FROM {t} GROUP BY 1 ORDER BY 1 LIMIT 6",
         "SELECT (ts AT TIME ZONE 'UTC')::text, ts AT TIME ZONE 'utc' FROM {t} WHERE n < 4 ORDER BY n",
         "SELECT count(*) FROM {t} WHERE d < CURRENT_DATE AND d - CURRENT_DATE < 100000",
+        "SELECT bit_or(n), bit_and(n + 1024), bit_xor(n), tenant_id FROM {t} GROUP BY tenant_id ORDER BY tenant_id",
+        "SELECT count(*) FROM {t} WHERE message LIKE '%5!_%' ESCAPE '!' OR message LIKE 'Alert 1#%' ESCAPE '#'",
+        "SELECT tenant_id, extract(epoch FROM max(ts) - min(ts)), extract(epoch FROM max(ts) - TIMESTAMPTZ '2026-12-01 00:00:00+00') FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT count(*) FROM {t} WHERE ts - TIMESTAMPTZ '2026-12-12 00:00:00+00' > interval '2 days 3 hours' AND now() - ts < interval '400 days'",
     ];
     alike(&db, &mut s, "fr", &["fc"], &own).await;
     let before = crate::core::columnar::exec::DECLINED.load(std::sync::atomic::Ordering::Relaxed);
@@ -1587,16 +1591,41 @@ async fn zz_native_probe() {
     let mut s = session(&db);
     ok(&db, &mut s, "CREATE ANALYTICS TABLE np (ts TIMESTAMPTZ NOT NULL, n INT, d DATE) WITH (partition_interval = '1 month', row_group_size = 1024, column_only_after = '0')").await;
     ok(&db, &mut s, "INSERT INTO np SELECT TIMESTAMPTZ '2026-12-12 00:00:00+00' + (i * 613 || ' seconds')::interval, i, DATE '2026-12-01' + (i % 40) FROM generate_series(1, 3000) i").await;
+    ok(&db, &mut s, "CREATE TABLE npr (ts TIMESTAMPTZ NOT NULL, n INT, d DATE)").await;
+    ok(&db, &mut s, "INSERT INTO npr SELECT TIMESTAMPTZ '2026-12-12 00:00:00+00' + (i * 613 || ' seconds')::interval, i, DATE '2026-12-01' + (i % 40) FROM generate_series(1, 3000) i").await;
     for q in [
-        "SELECT date_bin(interval '15 minutes', ts, TIMESTAMPTZ '2026-12-01 00:07:00+00') b, count(*) FROM np GROUP BY 1 ORDER BY 1 LIMIT 3",
-        "SELECT d - DATE '2026-12-01' AS days, count(*) FROM np GROUP BY 1 ORDER BY 1 LIMIT 3",
-        "SELECT ts AT TIME ZONE 'UTC' FROM np WHERE n < 3 ORDER BY n",
-        "SELECT count(*) FROM np WHERE d < CURRENT_DATE",
+        "SELECT bit_or(n), bit_xor(n) FROM np",
+        "SELECT extract(epoch FROM max(ts) - min(ts)) FROM np",
+        "SELECT count(*) FROM np WHERE ts - TIMESTAMPTZ '2026-12-12 00:00:00+00' > interval '2 days'",
+        "SELECT count(*) FROM np WHERE n::text LIKE '1!_%' ESCAPE '!'",
+        "SELECT count(*) FROM np WHERE n::text SIMILAR TO '(1|2)%'",
+        "SELECT greatest(n::text, 'm'), least(d::text, '2026-12-10') FROM np WHERE n < 3 ORDER BY n",
+        "SELECT encode(sha256(n::text::bytea), 'hex') FROM np WHERE n < 3 ORDER BY n",
+        "SELECT d, array_agg(n ORDER BY n) FROM np WHERE n < 50 GROUP BY d ORDER BY d LIMIT 3",
+        "SELECT max(ts) - min(ts) FROM np",
+        "SELECT extract(epoch FROM max(ts) - min(ts)) FROM np",
+        "SELECT age(TIMESTAMPTZ '2027-01-01 00:00:00+00', max(ts)) FROM np",
+        "SELECT n, ts - lag(ts) OVER (ORDER BY ts) FROM np WHERE n < 4 ORDER BY n",
+        "SELECT count(*) FILTER (WHERE n % 2 = 0), percentile_cont(0.5) WITHIN GROUP (ORDER BY n) FROM np",
+        "SELECT to_char(ts, 'Dy'), count(*) FROM np GROUP BY 1 ORDER BY 1",
+        "SELECT date_part('dow', ts), count(*) FROM np GROUP BY 1 ORDER BY 1",
+        "SELECT n FROM np WHERE ts::date = DATE '2026-12-13' ORDER BY n LIMIT 2",
+        "SELECT generate_series(1, 2), n FROM np WHERE n < 2",
+        "SELECT json_build_object('n', n, 'd', d) FROM np WHERE n < 3 ORDER BY n",
+        "SELECT n, row_number() OVER (PARTITION BY d ORDER BY ts DESC) FROM np WHERE n < 6 ORDER BY n",
+        "SELECT stddev_samp(n), variance(n), bool_and(n > 0), bit_or(n) FROM np",
+        "SELECT mode() WITHIN GROUP (ORDER BY d) FROM np",
+        "SELECT count(*) FROM np WHERE ts BETWEEN now() - interval '30 days' AND now()",
+        "SELECT n::numeric / 3, round(n / 7.0, 2) FROM np WHERE n < 3 ORDER BY n",
+        "SELECT nullif(n % 3, 0), n / nullif(n % 3, 0) FROM np WHERE n < 4 ORDER BY n",
+        "SELECT * FROM np ORDER BY ts DESC LIMIT 2 OFFSET 1",
+        "SELECT d, count(*) FROM np GROUP BY ROLLUP (d) ORDER BY d NULLS FIRST LIMIT 2",
     ] {
         let before = crate::core::columnar::exec::DECLINED.load(std::sync::atomic::Ordering::Relaxed);
         let r = rows_or_error(&db, &mut s, q).await;
         let after = crate::core::columnar::exec::DECLINED.load(std::sync::atomic::Ordering::Relaxed);
-        eprintln!("NATIVE declined={} {q}\n   -> {:?}", after - before, r);
+        let want = rows_or_error(&db, &mut s, &q.replace(" np", " npr")).await;
+        eprintln!("NATIVE declined={} alike={} {q}\n   -> {:?}\n   row {:?}", after - before, r == want, r, want);
     }
 }
 
@@ -1630,4 +1659,24 @@ async fn a_copy_is_narrowed_by_the_statements_own_conditions() {
         "SELECT e.event_id::text, e.score::text, l.seal FROM {t} e JOIN nl l ON l.event_id = e.event_id WHERE e.ts > now() - interval '2 days' ORDER BY 1 LIMIT 2",
         "SELECT event_id::text, score::text FROM {t} WHERE ts > now() - interval '2 days' AND event_id IN (SELECT event_id FROM nl) ORDER BY 1",
     ]).await;
+}
+
+/// A difference of the clock and a column compared with an interval, in a
+/// WHERE: `now() - ts < interval '5 days'` was refused ("unknown column or
+/// unsupported keyword 'now'"), though the select list computed it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_clock_less_a_column_is_compared_with_an_interval() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE nm (ts TIMESTAMPTZ NOT NULL, n INT)").await;
+    ok(&db, &mut s, "INSERT INTO nm SELECT now() - (i || ' days')::interval - interval '1 hour', i FROM generate_series(1, 10) i").await;
+    for (q, want) in [
+        ("SELECT count(*) FROM nm WHERE now() - ts < interval '5 days'", "4"),
+        ("SELECT count(*) FROM nm WHERE CURRENT_TIMESTAMP - ts < interval '5 days'", "4"),
+        ("SELECT count(*) FROM nm WHERE n > 0 AND (now() - ts) >= interval '5 days'", "6"),
+        ("SELECT count(*) FROM nm WHERE ts - now() > interval '-5 days'", "4"),
+        ("SELECT count(*) FROM nm WHERE ts > now() - interval '5 days'", "4"),
+    ] {
+        assert_eq!(one(&db, &mut s, q).await, want, "{q}");
+    }
 }

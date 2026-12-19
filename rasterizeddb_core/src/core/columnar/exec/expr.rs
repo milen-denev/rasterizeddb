@@ -395,6 +395,20 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             let sign = if *op == BinOp::Add { 1 } else { -1 };
             shift(bind(left, env)?, sign, months, days, micros)
         }
+        // `a - b > interval '1 hour'` of two timestamps: `a > b + interval`,
+        // the same for a span of fixed length (no months).
+        Expr::Binary { op: op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), left, right }
+            if matches!((&**left, &**right), (Expr::Binary { op: BinOp::Sub, .. }, Expr::Literal(Literal::Interval { months: 0, .. }))) =>
+        {
+            let (Expr::Binary { left: a, right: b, .. }, Expr::Literal(Literal::Interval { days, micros, .. })) = (&**left, &**right) else {
+                unreachable!()
+            };
+            let (a, b) = (bind(a, env)?, bind(b, env)?);
+            if a.ty != Ty::Ts || b.ty != Ty::Ts {
+                return Err("a difference compared with an interval, not of timestamps".into());
+            }
+            binary(*op, a, shift(b, 1, 0, *days, *micros)?)
+        }
         Expr::Binary { op, left, right } => {
             let l = bind(left, env)?;
             let r = bind(right, env)?;
@@ -470,6 +484,19 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             Ok(BE { k: K::Case(arms, otherwise), ty, db })
         }
         Expr::Cast { expr, ty } => cast_named(bind(expr, env)?, ty).map(|b| b.folded()),
+        // `EXTRACT(EPOCH FROM a - b)` of two timestamps: the seconds between,
+        // as the difference of their epochs (each exact to the microsecond).
+        Expr::Extract { field, expr }
+            if field == "EPOCH" && matches!(&**expr, Expr::Binary { op: BinOp::Sub, .. }) =>
+        {
+            let Expr::Binary { left, right, .. } = &**expr else { unreachable!() };
+            let (l, r) = (bind(left, env)?, bind(right, env)?);
+            if l.ty != Ty::Ts || r.ty != Ty::Ts {
+                return Err("EXTRACT EPOCH of a difference that is not of timestamps".into());
+            }
+            let epoch = |x: BE| BE::new(K::Extract(Field::Epoch, Box::new(x)), Ty::Dec(6));
+            arith(Arith::Sub, epoch(l), epoch(r))
+        }
         Expr::Extract { field, expr } => {
             let x = bind(expr, env)?;
             if !matches!(x.ty, Ty::Date | Ty::Ts) {

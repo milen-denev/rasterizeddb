@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 use super::keys::hash_rows;
 use super::expr::scalar_cmp;
-use super::plan::{AggF, AggSpec, PairF};
+use super::plan::{AggF, AggSpec, BitOp, PairF};
 use super::value::*;
 
 const NONE: u32 = u32::MAX;
@@ -22,6 +22,17 @@ pub enum More {
     Pairs(Vec<[f64; 6]>),
     /// Each group's text so far, and the delimiter.
     Texts(Vec<Option<Vec<u8>>>, Vec<u8>),
+    /// Each group's bits so far (`None` before its first value), and how
+    /// they combine.
+    Bits(Vec<Option<i64>>, BitOp),
+}
+
+fn bits(op: BitOp, a: i64, b: i64) -> i64 {
+    match op {
+        BitOp::And => a & b,
+        BitOp::Or => a | b,
+        BitOp::Xor => a ^ b,
+    }
 }
 
 /// Adds the pair (`y`, `x`) to `s`, as PostgreSQL's `float8_regr_accum`.
@@ -98,6 +109,7 @@ impl More {
             AggF::Approx => More::Sketch(Vec::new()),
             AggF::Pair(_) => More::Pairs(Vec::new()),
             AggF::StringAgg(ref d) => More::Texts(Vec::new(), d.clone()),
+            AggF::Bits(op) => More::Bits(Vec::new(), op),
             _ => return None,
         })
     }
@@ -124,6 +136,7 @@ impl More {
                 each.sum::<usize>() * v.len() / first.len().max(1)
             }
             More::Pairs(v) => v.capacity() * 48,
+            More::Bits(v, _) => v.capacity() * 16,
             More::Texts(v, _) => v.iter().map(|t| t.as_ref().map_or(0, |t| t.capacity()) + 24).sum(),
         }
     }
@@ -140,6 +153,7 @@ impl More {
             More::Sketch(v) => v.resize_with(n, Sketch::default),
             More::Pairs(v) => v.resize(n, [0.0; 6]),
             More::Texts(v, _) => v.resize(n, None),
+            More::Bits(v, _) => v.resize(n, None),
         }
     }
 
@@ -174,6 +188,16 @@ impl More {
                     }
                 }
             }
+            More::Bits(v, op) => {
+                let arg = arg.wide();
+                let Data::I64(xs) = &arg.data else { return };
+                for (i, g) in gid.iter().enumerate() {
+                    if !arg.is_null(i) {
+                        let held = &mut v[*g as usize];
+                        *held = Some(held.map_or(xs[i], |h| bits(*op, h, xs[i])));
+                    }
+                }
+            }
             More::Sketch(v) => {
                 for (i, h) in hash_rows(&[arg], gid.len(), None).into_iter().enumerate() {
                     if !arg.is_null(i) {
@@ -194,6 +218,14 @@ impl More {
                 to.iter().zip(from).for_each(|(t, f)| a[*t as usize].merge(&b[*f as usize]))
             }
             (More::Pairs(a), More::Pairs(b)) => to.iter().zip(from).for_each(|(t, f)| pair_merge(&mut a[*t as usize], &b[*f as usize])),
+            (More::Bits(a, op), More::Bits(b, _)) => {
+                for (t, f) in to.iter().zip(from) {
+                    if let Some(x) = b[*f as usize] {
+                        let held = &mut a[*t as usize];
+                        *held = Some(held.map_or(x, |h| bits(*op, h, x)));
+                    }
+                }
+            }
             (More::Texts(a, d), More::Texts(b, _)) => {
                 for (t, f) in to.iter().zip(from) {
                     let Some(more) = &b[*f as usize] else { continue };
@@ -238,6 +270,11 @@ impl More {
             More::Texts(v, _) => {
                 let mut b = ColBuilder::new(spec.ty, spec.db.clone(), v.len());
                 v.into_iter().for_each(|t| b.push(&t.map_or(Scalar::Null, Scalar::Str)));
+                Ok(b.finish())
+            }
+            More::Bits(v, _) => {
+                let mut b = ColBuilder::new(spec.ty, spec.db.clone(), v.len());
+                v.into_iter().for_each(|x| b.push(&x.map_or(Scalar::Null, Scalar::Int)));
                 Ok(b.finish())
             }
         }

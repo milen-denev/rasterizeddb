@@ -159,6 +159,15 @@ pub enum AggF {
     Pair(PairF),
     /// `string_agg(text, delimiter)`, the delimiter a constant.
     StringAgg(Vec<u8>),
+    /// `bit_and`, `bit_or`, `bit_xor` of integers.
+    Bits(BitOp),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BitOp {
+    And,
+    Or,
+    Xor,
 }
 
 /// What a two-variable aggregate tells of its pairs.
@@ -437,7 +446,8 @@ pub fn is_aggregate(name: &str) -> bool {
         name,
         "SUM" | "AVG" | "COUNT" | "MIN" | "MAX" | "COUNT_IF" | "ANY_VALUE" | "BOOL_AND" | "EVERY" | "BOOL_OR" | "MEDIAN"
             | "MODE" | "PERCENTILE_CONT" | "PERCENTILE_DISC" | "QUANTILE" | "QUANTILE_CONT" | "QUANTILE_DISC" | "FIRST"
-            | "LAST" | "ARG_MIN" | "ARG_MAX" | "MIN_BY" | "MAX_BY" | "APPROX_COUNT_DISTINCT" | "STRING_AGG"
+            | "LAST" | "ARG_MIN" | "ARG_MAX" | "MIN_BY" | "MAX_BY" | "APPROX_COUNT_DISTINCT" | "STRING_AGG" | "BIT_AND"
+            | "BIT_OR" | "BIT_XOR"
     ) || spread(name).is_some()
         || pair_f(name).is_some()
 }
@@ -2853,6 +2863,17 @@ fn agg_spec_in(call: &Expr, env: &mut dyn Env) -> Result<AggSpec, String> {
         "FIRST" | "ARG_MIN" | "MIN_BY" => (AggF::Pick { max: false }, arg.ty, arg.db.clone()),
         "LAST" | "ARG_MAX" | "MAX_BY" => (AggF::Pick { max: true }, arg.ty, arg.db.clone()),
         "APPROX_COUNT_DISTINCT" => (AggF::Approx, Ty::Int, DbType::I64),
+        "BIT_AND" | "BIT_OR" | "BIT_XOR" => {
+            if arg.ty != Ty::Int {
+                return Err(format!("{name} of {:?}", arg.ty));
+            }
+            let op = match name.as_str() {
+                "BIT_AND" => BitOp::And,
+                "BIT_OR" => BitOp::Or,
+                _ => BitOp::Xor,
+            };
+            (AggF::Bits(op), Ty::Int, arg.db.clone())
+        }
         n => {
             let f = spread(n).ok_or_else(|| format!("aggregate {n}"))?;
             match arg.ty {
