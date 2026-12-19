@@ -1599,3 +1599,35 @@ async fn zz_native_probe() {
         eprintln!("NATIVE declined={} {q}\n   -> {:?}", after - before, r);
     }
 }
+
+/// A declined statement over a column-only table and a row table: the copy
+/// is narrowed by the statement's own conditions on the column-only table,
+/// and the answer is a row table's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_is_narrowed_by_the_statements_own_conditions() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let columns = "ts TIMESTAMPTZ NOT NULL, event_id UUID NOT NULL, score DOUBLE PRECISION, note TEXT";
+    ok(&db, &mut s, &format!("CREATE TABLE nc ({columns}) USING column_only")).await;
+    ok(&db, &mut s, &format!("CREATE TABLE nr ({columns})")).await;
+    ok(&db, &mut s, "CREATE TABLE nl (event_id UUID, seal TEXT)").await;
+    for t in ["nc", "nr"] {
+        ok(&db, &mut s, &format!("INSERT INTO {t} SELECT now() - (i || ' minutes')::interval, md5(i::text)::uuid, i * 0.1, 'n' || i FROM generate_series(1, 5000) i")).await;
+    }
+    ok(&db, &mut s, "INSERT INTO nl SELECT md5(i::text)::uuid, 's' || i FROM generate_series(1, 4000, 7) i").await;
+    let before = crate::core::columnar::exec::fallback::NARROWED.load(std::sync::atomic::Ordering::Relaxed);
+    let queries = [
+        // (AT TIME ZONE another zone than UTC is the row executor's.)
+        "SELECT e.event_id::text, (e.ts AT TIME ZONE 'Europe/Paris')::date, l.seal FROM {t} e JOIN nl l ON l.event_id = e.event_id WHERE e.ts > now() - interval '2 days' AND e.score < 300 ORDER BY 1",
+        "SELECT count(*), max(ts AT TIME ZONE 'America/New_York') IS NOT NULL FROM {t} WHERE score > 100 AND note LIKE 'n1%'",
+        "SELECT e.event_id::text, l.seal FROM {t} e, nl l WHERE l.event_id = e.event_id AND e.ts > now() - interval '1 day' AND (e.ts AT TIME ZONE 'Asia/Tokyo') IS NOT NULL ORDER BY 1 LIMIT 5",
+    ];
+    alike(&db, &mut s, "nr", &["nc"], &queries).await;
+    let narrowed = crate::core::columnar::exec::fallback::NARROWED.load(std::sync::atomic::Ordering::Relaxed) - before;
+    assert!(narrowed >= 3, "{narrowed} copies narrowed");
+    // The join and IN of the report: the engine's own.
+    alike(&db, &mut s, "nr", &["nc"], &[
+        "SELECT e.event_id::text, e.score::text, l.seal FROM {t} e JOIN nl l ON l.event_id = e.event_id WHERE e.ts > now() - interval '2 days' ORDER BY 1 LIMIT 2",
+        "SELECT event_id::text, score::text FROM {t} WHERE ts > now() - interval '2 days' AND event_id IN (SELECT event_id FROM nl) ORDER BY 1",
+    ]).await;
+}

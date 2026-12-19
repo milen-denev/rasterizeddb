@@ -22,6 +22,10 @@ pub const REFUSAL: &str = "0A000: this statement is not supported on a column-on
 
 static MOST: AtomicU64 = AtomicU64::new(u64::MAX);
 
+/// Copies narrowed by their statement's conditions ([`narrowing`]), for
+/// tests to see.
+pub static NARROWED: AtomicU64 = AtomicU64::new(0);
+
 /// The most rows a table is copied with (`RDB_COLUMN_ONLY_FALLBACK_ROWS`,
 /// default five million).
 pub fn most_rows() -> u64 {
@@ -139,6 +143,116 @@ async fn rows_of(database: &Arc<Database>, name: &str) -> Option<u64> {
     Some(rows)
 }
 
+/// The top-level `AND` terms of the outer `WHERE` of `sql` that read only
+/// table `t` (its `labels`), each with `t`'s alias taken off: what the
+/// copy of `t` may be narrowed by. The statement's own `WHERE` stays, so the
+/// copy only drops rows it would drop.
+///
+/// Only for a statement that reads `t` once and has no outer join (a row
+/// missing from the nullable side would be joined as NULLs), and only terms
+/// with no subquery and nothing volatile.
+fn narrowing(database: &Arc<Database>, sql: &str, t: &str, labels: &[String]) -> Option<Vec<String>> {
+    use crate::core::rql::join::{find_keyword, split_conjuncts};
+    let head = sql.trim_start();
+    if !head.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
+        return None;
+    }
+    let (all, _) = words(sql);
+    if ["left", "right", "full", "outer", "union", "intersect", "except", "lateral"].iter().any(|w| all.contains(*w)) {
+        return None;
+    }
+    // Read once: the copy is every reference's.
+    let once = crate::core::rql::cte::replace_relation_references(sql, t, "\u{1}");
+    if once.matches('\u{1}').count() != 1 {
+        return None;
+    }
+    // The name the table goes by: its alias, or its own.
+    let at = once.find('\u{1}')?;
+    let after: Vec<&str> = once[at + 1..].split(|c: char| c.is_whitespace() || c == ',' || c == ')').filter(|w| !w.is_empty()).take(2).collect();
+    let keyword = |w: &str| {
+        ["join", "inner", "cross", "on", "where", "group", "order", "limit", "offset", "having", "window", "fetch", "for", "natural", "using", "qualify"]
+            .contains(&w.to_ascii_lowercase().as_str())
+    };
+    let alias = match after.as_slice() {
+        [a, b, ..] if a.eq_ignore_ascii_case("AS") => b.to_string(),
+        [a, ..] if !keyword(a) => a.to_string(),
+        _ => t.to_string(),
+    };
+    if !alias.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    // The other relations' columns: a bare name of one of them is not `t`'s.
+    let mut others: HashSet<String> = HashSet::new();
+    for w in &all {
+        if w != t && database.schema_view(w).is_some() {
+            for l in crate::core::rql::cte::relation_labels(w, database)? {
+                others.insert(l.to_lowercase());
+            }
+        }
+    }
+    let own: HashSet<String> = labels.iter().map(|l| l.to_lowercase()).collect();
+    let from = find_keyword(sql, "WHERE", 0)?;
+    let rest = &sql[from + 5..];
+    let end = ["GROUP", "ORDER", "LIMIT", "OFFSET", "HAVING", "WINDOW", "FETCH", "QUALIFY", "FOR"]
+        .iter()
+        .filter_map(|k| find_keyword(rest, k, 0))
+        .min()
+        .unwrap_or(rest.len());
+    let prefix = format!("{}.", alias.to_lowercase());
+    let mut kept = Vec::new();
+    for term in split_conjuncts(&rest[..end]) {
+        let term = term.trim();
+        let (ws, star) = words(term);
+        if star || ["select", "random", "clock_timestamp", "timeofday", "nextval", "currval", "setval", "gen_random_uuid", "uuid_generate_v4"].iter().any(|w| ws.contains(*w)) {
+            continue;
+        }
+        // Every column it names is `t`'s: written `alias.c`, or a bare name
+        // of `t`'s and of no other relation's.
+        let stripped = strip_prefix_refs(term, &prefix);
+        let qualified_elsewhere = stripped.contains('.') && {
+            // A dot left over is another relation's reference (or a number).
+            let b = stripped.as_bytes();
+            (1..b.len()).any(|i| b[i] == b'.' && (b[i - 1].is_ascii_alphabetic() || b[i - 1] == b'_' || b[i - 1] == b'"'))
+        };
+        if qualified_elsewhere {
+            continue;
+        }
+        let (bare, _) = words(&stripped);
+        if bare.iter().any(|w| others.contains(w) && !own.contains(w)) || bare.iter().any(|w| others.contains(w) && own.contains(w) && !term.to_lowercase().contains(&format!("{prefix}{w}"))) {
+            continue;
+        }
+        if !bare.iter().any(|w| own.contains(w)) {
+            continue;
+        }
+        kept.push(format!("({stripped})"));
+    }
+    Some(kept)
+}
+
+/// `text` with every `prefix` (`alias.`, lower case) that starts a name,
+/// outside quotes, taken off.
+fn strip_prefix_refs(text: &str, prefix: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let b = text.as_bytes();
+    let mut i = 0;
+    let mut in_text = false;
+    while i < b.len() {
+        let c = b[i];
+        if c == b'\'' {
+            in_text = !in_text;
+        }
+        let starts_name = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'.' || b[i - 1] == b'"');
+        if !in_text && starts_name && text[i..].get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix)) {
+            i += prefix.len();
+            continue;
+        }
+        let ch = text[i..].chars().next().expect("not past the end");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
 /// `sql` with a copy of each column-only table it reads, for the row
 /// executor; `None` when it reads none, or one the fallback does not take
 /// (`Some(Err)`: a table of too many rows, with the reason).
@@ -213,7 +327,23 @@ pub async fn rewritten(database: &Arc<Database>, sql: &str, why: &str) -> Option
             cols.push(labels.first()?);
         }
         let list: Vec<String> = cols.iter().map(|c| format!("\"{}\"", c.replace('"', "\"\""))).collect();
-        items.push(format!("{t} AS (SELECT {} FROM {t})", list.join(", ")));
+        let body = format!("SELECT {} FROM {t}", list.join(", "));
+        // Narrowed by the statement's own conditions on the table, when the
+        // engine plans the narrowed read: a copy of the rows it can use.
+        let mut planned = Vec::new();
+        for cond in narrowing(database, sql, t, &labels).unwrap_or_default() {
+            if super::describe(database, &format!("{body} WHERE {cond}")).await.is_some() {
+                planned.push(cond);
+            }
+        }
+        let body = match planned.is_empty() {
+            true => body,
+            false => {
+                NARROWED.fetch_add(1, Ordering::Relaxed);
+                format!("{body} WHERE {}", planned.join(" AND "))
+            }
+        };
+        items.push(format!("{t} AS ({body})"));
     }
     let items = items.join(", ");
     // The calls the engine kept for itself (`corr`, `arg_max`, …), as the
@@ -226,4 +356,15 @@ pub async fn rewritten(database: &Arc<Database>, sql: &str, why: &str) -> Option
     } else {
         format!("WITH {items} {trimmed}")
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::strip_prefix_refs;
+
+    #[test]
+    fn an_alias_comes_off_names_only() {
+        assert_eq!(strip_prefix_refs("e.ts > now() - interval '2 days'", "e."), "ts > now() - interval '2 days'");
+        assert_eq!(strip_prefix_refs("E.ts = 'e.x' AND ee.y = 1 AND e.\"Z\" > 0", "e."), "ts = 'e.x' AND ee.y = 1 AND \"Z\" > 0");
+    }
 }
