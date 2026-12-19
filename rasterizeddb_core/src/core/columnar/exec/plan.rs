@@ -154,6 +154,46 @@ pub enum AggF {
     Pick { max: bool },
     /// Nearly how many distinct values.
     Approx,
+    /// `corr`, `covar_*`, `regr_*` of (y, x): [`AggSpec::arg`] is y,
+    /// [`AggSpec::by`] x, both doubles.
+    Pair(PairF),
+    /// `string_agg(text, delimiter)`, the delimiter a constant.
+    StringAgg(Vec<u8>),
+}
+
+/// What a two-variable aggregate tells of its pairs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PairF {
+    Corr,
+    CovarPop,
+    CovarSamp,
+    Slope,
+    Intercept,
+    R2,
+    Count,
+    AvgX,
+    AvgY,
+    Sxx,
+    Syy,
+    Sxy,
+}
+
+fn pair_f(name: &str) -> Option<PairF> {
+    Some(match name {
+        "CORR" => PairF::Corr,
+        "COVAR_POP" => PairF::CovarPop,
+        "COVAR_SAMP" => PairF::CovarSamp,
+        "REGR_SLOPE" => PairF::Slope,
+        "REGR_INTERCEPT" => PairF::Intercept,
+        "REGR_R2" => PairF::R2,
+        "REGR_COUNT" => PairF::Count,
+        "REGR_AVGX" => PairF::AvgX,
+        "REGR_AVGY" => PairF::AvgY,
+        "REGR_SXX" => PairF::Sxx,
+        "REGR_SYY" => PairF::Syy,
+        "REGR_SXY" => PairF::Sxy,
+        _ => return None,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -397,8 +437,9 @@ pub fn is_aggregate(name: &str) -> bool {
         name,
         "SUM" | "AVG" | "COUNT" | "MIN" | "MAX" | "COUNT_IF" | "ANY_VALUE" | "BOOL_AND" | "EVERY" | "BOOL_OR" | "MEDIAN"
             | "MODE" | "PERCENTILE_CONT" | "PERCENTILE_DISC" | "QUANTILE" | "QUANTILE_CONT" | "QUANTILE_DISC" | "FIRST"
-            | "LAST" | "ARG_MIN" | "ARG_MAX" | "MIN_BY" | "MAX_BY" | "APPROX_COUNT_DISTINCT"
+            | "LAST" | "ARG_MIN" | "ARG_MAX" | "MIN_BY" | "MAX_BY" | "APPROX_COUNT_DISTINCT" | "STRING_AGG"
     ) || spread(name).is_some()
+        || pair_f(name).is_some()
 }
 
 /// Whether only this engine has the function, not the row executor.
@@ -2714,11 +2755,41 @@ fn agg_spec_in(call: &Expr, env: &mut dyn Env) -> Result<AggSpec, String> {
     }
     let count = match name.as_str() {
         "PERCENTILE_CONT" | "PERCENTILE_DISC" | "QUANTILE" | "QUANTILE_CONT" | "QUANTILE_DISC" | "FIRST" | "LAST"
-        | "ARG_MIN" | "ARG_MAX" | "MIN_BY" | "MAX_BY" => 2,
+        | "ARG_MIN" | "ARG_MAX" | "MIN_BY" | "MAX_BY" | "STRING_AGG" => 2,
+        n if pair_f(n).is_some() => 2,
         _ => 1,
     };
     if args.len() != count {
         return Err(format!("{name} of {} arguments", args.len()));
+    }
+    if let Some(pf) = pair_f(name) {
+        if *distinct {
+            return Err("DISTINCT in this aggregate".into());
+        }
+        let mut both = Vec::with_capacity(2);
+        for a in &args[..2] {
+            let b = bind(a, env)?;
+            if !b.ty.numeric() && !matches!(b.k, K::Lit(Scalar::Null)) {
+                return Err(format!("{name} of {:?}", b.ty));
+            }
+            both.push(expr::cast(b, Ty::F64)?);
+        }
+        let x = both.pop();
+        let y = both.pop();
+        let (ty, db) = if pf == PairF::Count { (Ty::Int, DbType::I64) } else { (Ty::F64, DbType::F64) };
+        return Ok(AggSpec { f: AggF::Pair(pf), arg: y, by: x, distinct: false, ty, db });
+    }
+    if name == "STRING_AGG" {
+        let delim = bind(&args[1], env)?;
+        let delim = match &delim.k {
+            K::Lit(Scalar::Str(d)) => d.clone(),
+            _ => return Err("STRING_AGG with a delimiter that is not a constant string".into()),
+        };
+        let arg = bind(&args[0], env)?;
+        if arg.ty != Ty::Str {
+            return Err(format!("STRING_AGG of {:?}", arg.ty));
+        }
+        return Ok(AggSpec { f: AggF::StringAgg(delim), arg: Some(arg), by: None, distinct: *distinct, ty: Ty::Str, db: DbType::STRING });
     }
     if name == "COUNT_IF" {
         let one = Expr::Literal(Literal::Int(1));

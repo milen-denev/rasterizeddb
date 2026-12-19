@@ -1374,3 +1374,130 @@ async fn rows_or_error(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result
         }
     }
 }
+
+/// A WITH item named like the table it reads reads the table, on a
+/// column-only table and a row table alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_with_item_named_like_its_own_table_reads_the_table() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let columns = "ts TIMESTAMPTZ NOT NULL, tenant_id TEXT NOT NULL, n INT, message TEXT";
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE wc ({columns}) WITH (partition_interval = '1 month', partition_by = 'tenant_id', partitions = 2, row_group_size = 1024, column_only_after = '0')")).await;
+    ok(&db, &mut s, &format!("CREATE TABLE wr ({columns})")).await;
+    for t in ["wc", "wr"] {
+        ok(&db, &mut s, &format!(
+            "INSERT INTO {t} SELECT TIMESTAMPTZ '2026-12-12 00:00:00+00' + (i || ' minutes')::interval, 't' || (i % 2), i, 'm ' || i FROM generate_series(1, 2000) i")).await;
+    }
+    for t in ["wr", "wc"] {
+        for q in [
+            format!("WITH {t} AS (SELECT * FROM {t} WHERE n < 100) SELECT count(*) FROM {t}"),
+            format!("WITH {t} AS (SELECT * FROM {t}) SELECT count(*) FROM {t} WHERE message LIKE 'm 1%'"),
+            format!("WITH {t} AS MATERIALIZED (SELECT n FROM {t} WHERE n % 10 = 0) SELECT sum(n) FROM {t}"),
+        ] {
+            let want = if q.contains("n < 100") { "99" } else if q.contains("LIKE") { "1111" } else { "201000" };
+            let got = rows_or_error(&db, &mut s, &q).await;
+            assert_eq!(got.as_ref().map(|r| r.iter().map(|x| x.iter().map(|c| c.clone().unwrap_or_default()).collect::<Vec<_>>().join(",")).collect::<Vec<_>>().join(";")).map_err(|e| e.clone()), Ok(want.to_string()), "{q}");
+        }
+    }
+}
+
+/// What the columnar engine does not run on a column-only table is run by
+/// the row executor over a copy of the columns it reads: the row table's
+/// answers and errors, and over the row limit the refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_the_engine_declines_on_a_column_only_table_runs_over_a_copy() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let columns = "ts TIMESTAMPTZ NOT NULL, tenant_id TEXT NOT NULL, n INT, message TEXT, score DOUBLE PRECISION, d DATE";
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE fc ({columns}) WITH (partition_interval = '1 month', partition_by = 'tenant_id', partitions = 2, row_group_size = 1024, column_only_after = '0')")).await;
+    ok(&db, &mut s, &format!("CREATE TABLE fr ({columns})")).await;
+    ok(&db, &mut s, "CREATE TABLE ften (tenant_id TEXT PRIMARY KEY, name TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO ften VALUES ('t0', 'Zero'), ('t1', 'One')").await;
+    for t in ["fc", "fr"] {
+        ok(&db, &mut s, &format!(
+            "INSERT INTO {t} SELECT TIMESTAMPTZ '2026-12-12 00:00:00+00' + (i * 613 || ' seconds')::interval, 't' || (i % 2), i, \
+             CASE WHEN i % 7 = 0 THEN NULL ELSE 'Alert ' || i || CASE WHEN i % 3 = 0 THEN ' SCAN port' ELSE ' login ok' END END, \
+             (i % 1000) / 7.0, DATE '2026-12-01' + (i % 40) FROM generate_series(1, 3000) i")).await;
+    }
+    let queries = [
+        "SELECT to_char(ts, 'YYYY-MM-DD HH24'), count(*) FROM {t} GROUP BY 1 ORDER BY 1 LIMIT 5",
+        "SELECT count(*) FROM {t} WHERE message ~ 'SCAN'",
+        "SELECT md5(message) FROM {t} WHERE n < 5 ORDER BY n",
+        "SELECT count(*) FROM {t} WHERE n = ANY(ARRAY[1, 2, 3, 500])",
+        "SELECT x.name, (SELECT count(*) FROM {t} g WHERE g.tenant_id = x.tenant_id) FROM ften x ORDER BY 1",
+        "SELECT lpad(n::text, 6, '0'), reverse(message) FROM {t} WHERE n < 4 ORDER BY n",
+        "WITH w AS (SELECT n, message FROM {t} WHERE n < 50) SELECT count(*), max(n) FROM w WHERE message ~* 'scan'",
+        "SELECT tenant_id, round(corr(score, n)::numeric, 8), round(covar_samp(score, n)::numeric, 4), round(regr_slope(score, n)::numeric, 8), \
+         regr_count(score, n), round(regr_r2(score, n)::numeric, 8) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT round(corr(a, b)::numeric, 8) FROM (SELECT date_trunc('hour', ts) h, count(*)::float8 a, sum(n)::float8 b FROM {t} GROUP BY 1) x",
+        "SELECT tenant_id, length(string_agg(message, '|')), count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT length(string_agg(DISTINCT tenant_id, ',')), length(string_agg(DISTINCT d::text, ',')) FROM {t}",
+        "SELECT power(n, 2), sqrt(score), initcap(message), translate(message, 'aeo', 'AEO'), concat_ws('-', tenant_id, n) FROM {t} WHERE n < 6 ORDER BY n",
+        "SELECT count(*) FROM {t} WHERE tenant_id <> ALL(ARRAY['t0']) AND message !~ 'login'",
+    ];
+    let before = crate::core::columnar::exec::DECLINED.load(std::sync::atomic::Ordering::Relaxed);
+    alike(&db, &mut s, "fr", &["fc"], &queries).await;
+    // PostgreSQL's own error, not the engine's refusal.
+    let e = failed(&db, &mut s, "SELECT count(*) FROM fc WHERE message = 5").await;
+    assert!(!e.contains("column-only"), "{e}");
+    // Over the limit: refused, saying why.
+    crate::core::columnar::exec::fallback::set_most_rows(100);
+    let e = failed(&db, &mut s, "SELECT x.name, (SELECT count(*) FROM fc g WHERE g.tenant_id = x.tenant_id) FROM ften x").await;
+    assert!(e.contains("RDB_COLUMN_ONLY_FALLBACK_ROWS"), "{e}");
+    crate::core::columnar::exec::fallback::set_most_rows(5_000_000);
+    assert!(crate::core::columnar::exec::DECLINED.load(std::sync::atomic::Ordering::Relaxed) > before);
+}
+
+/// A continuous materialized view over an analytics table, by time alone and
+/// by a `partition_by` bucket and time: the answers of its query, before and
+/// after a refresh, and after rows are added.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continuous_view_over_an_analytics_table_answers_as_its_query() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let columns = "ts TIMESTAMPTZ NOT NULL, tenant_id TEXT NOT NULL, class_uid INT, n INT";
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE rb ({columns}) WITH (partition_interval = '1 month', partition_by = 'tenant_id', partitions = 4, column_only_after = '0')")).await;
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE rt ({columns}) WITH (partition_interval = '1 month')")).await;
+    let load = |t: &str, from: i64| {
+        format!(
+            "INSERT INTO {t} SELECT TIMESTAMPTZ '2026-10-20 00:00:00+00' + (i * 1907 || ' seconds')::interval, 't' || (i % 7), i % 5, i \
+             FROM generate_series({from}, {}) i",
+            from + 2999
+        )
+    };
+    for t in ["rb", "rt"] {
+        ok(&db, &mut s, &load(t, 1)).await;
+        ok(&db, &mut s, &format!(
+            "CREATE MATERIALIZED VIEW {t}_h WITH (refresh = 'continuous') AS SELECT time_bucket('1 day', ts) AS d, tenant_id, class_uid, \
+             count(*) AS c, sum(n) AS total, max(n) AS most FROM {t} GROUP BY 1, 2, 3")).await;
+    }
+    let check = |t: &'static str| {
+        (
+            format!("SELECT d, tenant_id, class_uid, c, total, most FROM {t}_h ORDER BY 1, 2, 3"),
+            format!("SELECT time_bucket('1 day', ts), tenant_id, class_uid, count(*), sum(n), max(n) FROM {t} GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"),
+        )
+    };
+    for round in 0..3 {
+        for t in ["rb", "rt"] {
+            let (view, query) = check(t);
+            let want = pg_rows(&db, &mut s, &query).await;
+            assert!(want.len() > 100, "{t}: {}", want.len());
+            assert_eq!(pg_rows(&db, &mut s, &view).await, want, "{t}, round {round}");
+        }
+        match round {
+            0 => {
+                for t in ["rb", "rt"] {
+                    ok(&db, &mut s, &format!("REFRESH MATERIALIZED VIEW {t}_h")).await;
+                }
+            }
+            _ => {
+                for t in ["rb", "rt"] {
+                    ok(&db, &mut s, &load(t, 3000 * round + 1)).await;
+                    if round == 2 {
+                        ok(&db, &mut s, &format!("REFRESH MATERIALIZED VIEW {t}_h")).await;
+                    }
+                }
+            }
+        }
+    }
+}

@@ -12649,15 +12649,50 @@ where
     // (`core::columnar::exec`), before the passes below split its subqueries,
     // CTEs and derived tables into statements of their own. It declines
     // anything it does not answer, and the statement goes on as before.
+    // What it declines over a column-only table goes on over a copy of the
+    // columns it reads (`columnar::exec::fallback`).
     #[cfg(feature = "columnar")]
-    if catalog.is_none()
-        && crate::core::columnar::exec::may_answer(stmt)
-        && let Some(answer) = Box::pin(crate::core::columnar::exec::try_run_described(
+    let copied;
+    #[cfg(feature = "columnar")]
+    let mut answer = None;
+    #[cfg(feature = "columnar")]
+    if catalog.is_none() && crate::core::columnar::exec::may_answer(stmt) {
+        answer = Box::pin(crate::core::columnar::exec::try_run_described(
             database,
             stmt,
             state.current_tx().unwrap_or(crate::core::mvcc::transaction::FROZEN_TX),
-        )).await
-    {
+        ))
+        .await;
+    }
+    #[cfg(feature = "columnar")]
+    let refused = match &answer {
+        Some(Err(e)) if e.starts_with(crate::core::columnar::exec::fallback::REFUSAL) => Some(e.clone()),
+        // Not parsed: the row executor would refuse the table by itself.
+        None if catalog.is_none() && crate::core::columnar::exec::may_answer(stmt) => Some(String::new()),
+        _ => None,
+    };
+    #[cfg(feature = "columnar")]
+    let stmt = match refused {
+        Some(e) => {
+            let why = e.rsplit_once("does not run it (").map_or("it does not parse it", |(_, w)| w.trim_end_matches(')'));
+            match Box::pin(crate::core::columnar::exec::fallback::rewritten(database, stmt, why)).await {
+                Some(Ok(text)) => {
+                    answer = None;
+                    crate::core::rql::prepared::note_rewritten();
+                    copied = text;
+                    copied.as_str()
+                }
+                Some(Err(too_big)) => {
+                    answer = Some(Err(too_big));
+                    stmt
+                }
+                None => stmt,
+            }
+        }
+        None => stmt,
+    };
+    #[cfg(feature = "columnar")]
+    if let Some(answer) = answer {
         return match answer {
             Ok(d) => {
                 send_engine_response(

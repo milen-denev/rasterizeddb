@@ -116,6 +116,79 @@ pub enum Func {
     ToTimestamp,
     /// inet containment: `a <<= b` (`strict`: `<<`); `reversed`: `>>=`/`>>`.
     InetWithin { strict: bool, reversed: bool },
+    /// A function the row executor computes, on each row's values
+    /// ([`row_function`]): its answers and errors are that executor's.
+    Row(crate::core::rql::expr::TextFunc),
+}
+
+/// The row executor's function `name` of `n` arguments the engine calls
+/// ([`Func::Row`]), with the type it answers in: `Ty::F64` takes its
+/// numbers as doubles.
+fn row_function(name: &str, n: usize) -> Option<(crate::core::rql::expr::TextFunc, Ty)> {
+    use crate::core::rql::expr::TextFunc;
+    let ty = match name {
+        "MD5" | "REVERSE" | "INITCAP" | "REPEAT" | "TRANSLATE" | "REGEXP_REPLACE" | "TO_HEX" | "CHR" | "QUOTE_LITERAL"
+        | "CONCAT_WS" | "FORMAT" | "TO_CHAR" | "HOST" | "ABBREV" | "REGEXP_SUBSTR" | "OVERLAY" | "LPAD" | "RPAD" => Ty::Str,
+        "ASCII" | "REGEXP_COUNT" | "WIDTH_BUCKET" => Ty::Int,
+        "POWER" | "POW" | "SQRT" | "CBRT" | "EXP" | "LN" | "SIN" | "COS" | "TAN" | "COT" | "ASIN" | "ACOS" | "ATAN" | "ATAN2"
+        | "SINH" | "COSH" | "TANH" | "ASINH" | "ACOSH" | "ATANH" | "DEGREES" | "RADIANS" | "PI" => Ty::F64,
+        "LOG" if n == 1 => Ty::F64,
+        "REGEXP_LIKE" => Ty::Bool,
+        _ => return None,
+    };
+    let f = match name {
+        "REGEXP_LIKE" if (2..=3).contains(&n) => TextFunc::RegexpLike,
+        "LPAD" if (2..=3).contains(&n) => TextFunc::Lpad,
+        "RPAD" if (2..=3).contains(&n) => TextFunc::Rpad,
+        "REGEXP_LIKE" | "LPAD" | "RPAD" => return None,
+        _ => TextFunc::Pg(crate::core::rql::pg_functions::lookup(name, n)?.ok()?),
+    };
+    Some((f, ty))
+}
+
+/// A value of the engine's as the row executor's.
+fn row_value(s: &Scalar, ty: Ty, db: &DbType) -> Result<crate::core::rql::expr::Value, String> {
+    use crate::core::rql::expr::Value;
+    let data = |bytes: Vec<u8>, db_type: DbType| Value::Data { bytes, db_type };
+    Ok(match (s, ty) {
+        (Scalar::Null, _) => Value::Null,
+        (Scalar::Bool(b), _) => data(vec![*b as u8], DbType::BOOL),
+        (Scalar::F64(v), _) => data(v.to_le_bytes().to_vec(), DbType::F64),
+        (Scalar::Str(b), Ty::Raw(_)) => data(b.clone(), db.clone()),
+        (Scalar::Str(b), _) => data(b.clone(), DbType::STRING),
+        (Scalar::Int(v), Ty::Date) => data((*v as i32).to_le_bytes().to_vec(), DbType::DATE),
+        (Scalar::Int(v), Ty::Ts) => data(v.to_le_bytes().to_vec(), if *db == DbType::DATETIME { DbType::DATETIME } else { DbType::TIMESTAMP }),
+        (Scalar::Int(v), _) => {
+            let db = match db {
+                DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 => db.clone(),
+                _ => DbType::I64,
+            };
+            let crate::core::columnar::types::Class::Int { width, big_endian, .. } = crate::core::columnar::types::class_of(&db) else {
+                return Err("an integer of this width".into());
+            };
+            let w = width as usize;
+            data(if big_endian { v.to_be_bytes()[8 - w..].to_vec() } else { v.to_le_bytes()[..w].to_vec() }, db)
+        }
+        (Scalar::Dec(v), _) => data(v.to_le_bytes().to_vec(), DbType::DECIMAL),
+        (Scalar::Num(v), _) => data(v.to_cell_array().to_vec(), DbType::DECIMAL),
+    })
+}
+
+/// The row executor's answer as a value of type `ty`.
+fn engine_value(v: crate::core::rql::expr::Value, ty: Ty) -> Result<Scalar, String> {
+    use crate::core::rql::expr::Value;
+    let Value::Data { bytes, db_type } = v else { return Ok(Scalar::Null) };
+    let le = |n: usize| bytes.get(..n).map(|b| { let mut a = [0u8; 8]; a[..n].copy_from_slice(b); a });
+    Ok(match (ty, bytes.len()) {
+        (Ty::Str, _) => Scalar::Str(bytes),
+        (Ty::Bool, _) => Scalar::Bool(bytes.first().is_some_and(|b| *b != 0)),
+        (Ty::F64, 8) if db_type == DbType::F64 => Scalar::F64(f64::from_le_bytes(le(8).unwrap())),
+        (Ty::F64, 4) if db_type == DbType::F32 => Scalar::F64(f32::from_le_bytes(le(4).unwrap()[..4].try_into().unwrap()) as f64),
+        (Ty::Int, 8) => Scalar::Int(i64::from_le_bytes(le(8).unwrap())),
+        (Ty::Int, 4) => Scalar::Int(i32::from_le_bytes(le(4).unwrap()[..4].try_into().unwrap()) as i64),
+        (Ty::Int, 2) => Scalar::Int(i16::from_le_bytes(le(2).unwrap()[..2].try_into().unwrap()) as i64),
+        _ => return Err(format!("a function answered a {db_type:?} where a {ty:?} was expected")),
+    })
 }
 
 /// What `date_trunc` cuts to.
@@ -476,7 +549,26 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                 "__INET_WITHIN" => Func::InetWithin { strict: true, reversed: false },
                 "__INET_CONTAINS_EQ" => Func::InetWithin { strict: false, reversed: true },
                 "__INET_CONTAINS" => Func::InetWithin { strict: true, reversed: true },
-                n => return Err(format!("function {n}")),
+                n => {
+                    let Some((rf, ty)) = row_function(n, args.len()) else { return Err(format!("function {n}")) };
+                    let mut bound = args.iter().map(|a| bind(a, env)).collect::<Result<Vec<_>, String>>()?;
+                    if ty == Ty::F64 {
+                        // Of doubles: a decimal is PostgreSQL's numeric form,
+                        // left to the row executor.
+                        if bound.iter().any(|b| !matches!(b.ty, Ty::Int | Ty::F64) && !matches!(b.k, K::Lit(Scalar::Null))) {
+                            return Err(format!("{n} of a non-double"));
+                        }
+                        bound = bound.into_iter().map(|b| cast(b, Ty::F64)).collect::<Result<_, _>>()?;
+                    }
+                    if bound.iter().any(|b| matches!(b.ty, Ty::Dec(_) | Ty::Num)) && n != "TO_CHAR" && n != "WIDTH_BUCKET" {
+                        return Err(format!("{n} of a decimal"));
+                    }
+                    let db = match ty {
+                        Ty::Int => DbType::I32,
+                        _ => ty.db(),
+                    };
+                    return Ok(BE { k: K::Func(Func::Row(rf), bound), ty, db }.folded());
+                }
             };
             let mut bound = args.iter().map(|a| bind(a, env)).collect::<Result<Vec<_>, String>>()?;
             let mut db = None;
@@ -497,6 +589,7 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                 Func::Upper | Func::Lower | Func::Trim => Ty::Str,
                 Func::Ltrim | Func::Rtrim | Func::Left | Func::Right | Func::Replace | Func::SplitPart => Ty::Str,
                 Func::StartsWith => Ty::Bool,
+                Func::Row(_) => return Err("a row function bound twice".into()),
                 Func::Length | Func::Strpos => Ty::Int,
                 Func::Floor | Func::Ceil => match bound.iter().map(|b| b.ty).collect::<Vec<_>>()[..] {
                     [Ty::F64] => Ty::F64,
@@ -1690,6 +1783,20 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
             }
             V::Col(bld.finish())
         }
+        K::Func(Func::Row(rf), args) => {
+            let vals = args.iter().map(|a| eval(a, b)).collect::<Result<Vec<_>, String>>()?;
+            let mut bld = ColBuilder::new(e.ty, e.db.clone(), n);
+            let mut values = Vec::with_capacity(args.len());
+            for i in 0..n {
+                values.clear();
+                for (v, a) in vals.iter().zip(args) {
+                    values.push(row_value(&v.scalar(i), a.ty, &a.db)?);
+                }
+                let out = crate::core::rql::expr::call_on_values(*rf, &values)?;
+                bld.push(&engine_value(out, e.ty)?);
+            }
+            V::Col(bld.finish())
+        }
         K::Func(f, args) => {
             let vals = args.iter().map(|a| eval(a, b)).collect::<Result<Vec<_>, String>>()?;
             let mut bld = ColBuilder::new(e.ty, e.db.clone(), n);
@@ -1979,6 +2086,9 @@ fn text1(f: Func, vals: &[V], i: usize) -> Result<Scalar, String> {
 }
 
 fn func1(f: Func, vals: &[V], i: usize) -> Result<Scalar, String> {
+    if let Func::Row(rf) = f {
+        return Err(format!("{rf:?} without its types"));
+    }
     let s = vals[0].scalar(i);
     if vals.iter().any(|v| matches!(v, V::Const(Scalar::Null, ..)) || v.scalar(i).is_null()) {
         return Ok(Scalar::Null);

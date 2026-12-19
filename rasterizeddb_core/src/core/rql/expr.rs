@@ -5079,6 +5079,12 @@ pub(crate) fn as_text(value: &Value) -> String {
 }
 
 /// Applies a function to its evaluated arguments.
+/// A function of the row executor's on values alone, for the columnar
+/// engine (`columnar::exec::expr`, `Func::Row`).
+pub(crate) fn call_on_values(func: TextFunc, args: &[Value]) -> Result<Value, String> {
+    call(func, args, &Row::default())
+}
+
 fn call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, String> {
     if let TextFunc::Pg(func) = func {
         return crate::core::rql::pg_functions::call(func, args);

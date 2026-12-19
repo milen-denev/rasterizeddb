@@ -9,7 +9,7 @@ use std::sync::OnceLock;
 
 use super::keys::hash_rows;
 use super::expr::scalar_cmp;
-use super::plan::{AggF, AggSpec};
+use super::plan::{AggF, AggSpec, PairF};
 use super::value::*;
 
 const NONE: u32 = u32::MAX;
@@ -18,6 +18,75 @@ pub enum More {
     Values(Values),
     Pick(Pick),
     Sketch(Vec<Sketch>),
+    /// Each group's pairs: n, Σx, Σy, Sxx, Syy, Sxy (Youngs and Cramer's).
+    Pairs(Vec<[f64; 6]>),
+    /// Each group's text so far, and the delimiter.
+    Texts(Vec<Option<Vec<u8>>>, Vec<u8>),
+}
+
+/// Adds the pair (`y`, `x`) to `s`, as PostgreSQL's `float8_regr_accum`.
+fn pair_add(s: &mut [f64; 6], y: f64, x: f64) {
+    let [n, sx, sy, sxx, syy, sxy] = s;
+    *n += 1.0;
+    *sx += x;
+    *sy += y;
+    if *n > 1.0 {
+        let (tx, ty, scale) = (x * *n - *sx, y * *n - *sy, 1.0 / (*n * (*n - 1.0)));
+        *sxx += tx * tx * scale;
+        *syy += ty * ty * scale;
+        *sxy += tx * ty * scale;
+    } else if !x.is_finite() || !y.is_finite() {
+        *sxx = if x.is_finite() { 0.0 } else { f64::NAN };
+        *syy = if y.is_finite() { 0.0 } else { f64::NAN };
+        *sxy = f64::NAN;
+    }
+}
+
+/// `b` folded into `a`, as PostgreSQL's `float8_regr_combine`.
+fn pair_merge(a: &mut [f64; 6], b: &[f64; 6]) {
+    if b[0] == 0.0 {
+        return;
+    }
+    if a[0] == 0.0 {
+        *a = *b;
+        return;
+    }
+    let (n1, n2) = (a[0], b[0]);
+    let n = n1 + n2;
+    let tx = a[1] / n1 - b[1] / n2;
+    let ty = a[2] / n1 - b[2] / n2;
+    a[3] += b[3] + n1 * n2 * tx * tx / n;
+    a[4] += b[4] + n1 * n2 * ty * ty / n;
+    a[5] += b[5] + n1 * n2 * tx * ty / n;
+    a[0] = n;
+    a[1] += b[1];
+    a[2] += b[2];
+}
+
+/// What `f` tells of pairs `s`; `None` for NULL.
+fn pair_answer(f: PairF, s: &[f64; 6]) -> Option<f64> {
+    let [n, sx, sy, sxx, syy, sxy] = *s;
+    if n < 1.0 {
+        return None;
+    }
+    match f {
+        PairF::Corr => (sxx != 0.0 && syy != 0.0).then(|| {
+            let both = sxx * syy;
+            let root = if both.is_normal() { both.sqrt() } else { sxx.sqrt() * syy.sqrt() };
+            (sxy / root).clamp(-1.0, 1.0)
+        }),
+        PairF::CovarPop => Some(sxy / n),
+        PairF::CovarSamp => (n >= 2.0).then(|| sxy / (n - 1.0)),
+        PairF::AvgX => Some(sx / n),
+        PairF::AvgY => Some(sy / n),
+        PairF::Sxx => Some(sxx),
+        PairF::Syy => Some(syy),
+        PairF::Sxy => Some(sxy),
+        PairF::Slope => (sxx != 0.0).then(|| sxy / sxx),
+        PairF::Intercept => (sxx != 0.0).then(|| (sy - sx * sxy / sxx) / n),
+        PairF::R2 => (sxx != 0.0).then(|| if syy == 0.0 { 1.0 } else { (sxy * sxy) / (sxx * syy) }),
+        PairF::Count => Some(n),
+    }
 }
 
 impl More {
@@ -27,6 +96,8 @@ impl More {
             AggF::Cont(_) | AggF::Disc(_) | AggF::Mode => More::Values(Values::default()),
             AggF::Pick { max } => More::Pick(Pick { max, ..Default::default() }),
             AggF::Approx => More::Sketch(Vec::new()),
+            AggF::Pair(_) => More::Pairs(Vec::new()),
+            AggF::StringAgg(ref d) => More::Texts(Vec::new(), d.clone()),
             _ => return None,
         })
     }
@@ -52,6 +123,8 @@ impl More {
                 });
                 each.sum::<usize>() * v.len() / first.len().max(1)
             }
+            More::Pairs(v) => v.capacity() * 48,
+            More::Texts(v, _) => v.iter().map(|t| t.as_ref().map_or(0, |t| t.capacity()) + 24).sum(),
         }
     }
 
@@ -65,6 +138,8 @@ impl More {
                 p.row.resize(n, NONE);
             }
             More::Sketch(v) => v.resize_with(n, Sketch::default),
+            More::Pairs(v) => v.resize(n, [0.0; 6]),
+            More::Texts(v, _) => v.resize(n, None),
         }
     }
 
@@ -75,6 +150,28 @@ impl More {
             More::Pick(p) => {
                 if let Some(by) = by {
                     p.add(gid, arg, by)
+                }
+            }
+            More::Pairs(v) => {
+                let (Some(x), Data::F64(ys)) = (by, &arg.data) else { return };
+                let Data::F64(xs) = &x.data else { return };
+                for (i, g) in gid.iter().enumerate() {
+                    if !arg.is_null(i) && !x.is_null(i) {
+                        pair_add(&mut v[*g as usize], ys[i], xs[i]);
+                    }
+                }
+            }
+            More::Texts(v, d) => {
+                for (i, g) in gid.iter().enumerate() {
+                    if let Scalar::Str(t) = arg.scalar(i) {
+                        match &mut v[*g as usize] {
+                            Some(held) => {
+                                held.extend_from_slice(d);
+                                held.extend_from_slice(&t);
+                            }
+                            none => *none = Some(t),
+                        }
+                    }
                 }
             }
             More::Sketch(v) => {
@@ -96,6 +193,19 @@ impl More {
             (More::Sketch(a), More::Sketch(b)) => {
                 to.iter().zip(from).for_each(|(t, f)| a[*t as usize].merge(&b[*f as usize]))
             }
+            (More::Pairs(a), More::Pairs(b)) => to.iter().zip(from).for_each(|(t, f)| pair_merge(&mut a[*t as usize], &b[*f as usize])),
+            (More::Texts(a, d), More::Texts(b, _)) => {
+                for (t, f) in to.iter().zip(from) {
+                    let Some(more) = &b[*f as usize] else { continue };
+                    match &mut a[*t as usize] {
+                        Some(held) => {
+                            held.extend_from_slice(d);
+                            held.extend_from_slice(more);
+                        }
+                        none => *none = Some(more.clone()),
+                    }
+                }
+            }
             _ => {}
         }
     }
@@ -111,6 +221,24 @@ impl More {
             More::Sketch(v) => {
                 let n = v.iter().map(Sketch::count).collect();
                 Ok(Col { ty: spec.ty, db: spec.db.clone(), data: Data::I64(n), nulls: None })
+            }
+            More::Pairs(v) => {
+                let AggF::Pair(f) = spec.f else { return Err("a pair aggregate's state for another".into()) };
+                let mut b = ColBuilder::new(spec.ty, spec.db.clone(), v.len());
+                for s in &v {
+                    b.push(&match (f, pair_answer(f, s)) {
+                        (PairF::Count, Some(n)) => Scalar::Int(n as i64),
+                        (PairF::Count, None) => Scalar::Int(0),
+                        (_, Some(x)) => Scalar::F64(x),
+                        (_, None) => Scalar::Null,
+                    });
+                }
+                Ok(b.finish())
+            }
+            More::Texts(v, _) => {
+                let mut b = ColBuilder::new(spec.ty, spec.db.clone(), v.len());
+                v.into_iter().for_each(|t| b.push(&t.map_or(Scalar::Null, Scalar::Str)));
+                Ok(b.finish())
             }
         }
     }

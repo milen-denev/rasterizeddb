@@ -1429,6 +1429,33 @@ fn union_of(loaded: &Loaded, partitions: &[&Partition], alias: &str, condition: 
 /// Plans `stmt`, which may name a parent: [`rewrite_once`], and again on
 /// what it wrote while that still reads a parent (the routed `INSERT` of
 /// values that read one).
+/// The statement's leading WITH items: name, where the body is, and
+/// whether it may name itself (`RECURSIVE`).
+fn with_items(stmt: &str) -> Vec<(String, std::ops::Range<usize>, bool)> {
+    let Ok(Some((defs, _))) = crate::core::rql::cte::split_with(stmt) else { return Vec::new() };
+    let mut at = 0;
+    let mut out = Vec::new();
+    for d in defs {
+        let Some(found) = stmt.get(at..).and_then(|rest| rest.find(d.body.as_str())) else { return Vec::new() };
+        let start = at + found;
+        at = start + d.body.len();
+        out.push((d.name.to_ascii_lowercase(), start..at, d.recursive));
+    }
+    out
+}
+
+/// Whether a reference to `name` at `at` reads a WITH item rather than the
+/// table: an item is seen after its body, and inside it only when recursive.
+/// `WITH t AS (SELECT * FROM t)` reads the table `t`.
+fn names_an_item(items: &[(String, std::ops::Range<usize>, bool)], name: &str, at: usize) -> bool {
+    let name = name.to_ascii_lowercase();
+    // Not an item of the leading WITH (a nested one's): as before, the item.
+    if !items.iter().any(|(n, ..)| *n == name) {
+        return true;
+    }
+    items.iter().any(|(n, body, recursive)| *n == name && (at >= body.end || (*recursive && body.contains(&at))))
+}
+
 pub(super) async fn rewrite(database: &Arc<Database>, state: &mut SessionState, stmt: &str) -> io::Result<Result<Rewrite, Failure>> {
     let mut text: Option<String> = None;
     for _ in 0..3 {
@@ -1447,9 +1474,10 @@ pub(super) async fn rewrite(database: &Arc<Database>, state: &mut SessionState, 
 
 async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: &str) -> io::Result<Result<Rewrite, Failure>> {
     let ctes = crate::core::rql::views::cte_names(stmt);
+    let items = with_items(stmt);
     let refs: Vec<lock_set::RelationRef> = lock_set::relation_references(stmt)
         .into_iter()
-        .filter(|r| !ctes.contains(&r.name.to_ascii_lowercase()))
+        .filter(|r| !ctes.contains(&r.name.to_ascii_lowercase()) || !names_an_item(&items, &r.name, r.span.start))
         .filter(|r| database.declared_partitions.contains(&r.name))
         .collect();
     if refs.is_empty() {

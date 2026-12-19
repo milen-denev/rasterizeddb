@@ -706,6 +706,19 @@ impl Parser {
                 return Ok(Expr::Function { name: name.into(), args: vec![l, r], distinct: false, star: false });
             }
         }
+        // POSIX regular expressions: the row executor's `regexp_like`.
+        for (sym, flags, not) in [("~", false, false), ("~*", true, false), ("!~", false, true), ("!~*", true, true)] {
+            if self.peek().is_some_and(|t| t.is_sym(sym)) {
+                self.at += 1;
+                let r = self.concat()?;
+                let mut args = vec![l, r];
+                if flags {
+                    args.push(Expr::Literal(Literal::Str("i".into())));
+                }
+                let call = Expr::Function { name: "REGEXP_LIKE".into(), args, distinct: false, star: false };
+                return Ok(if not { Expr::Unary { op: UnOp::Not, expr: call.boxed() } } else { call });
+            }
+        }
         let op = match self.peek() {
             Some(t) if t.is_sym("=") => BinOp::Eq,
             Some(t) if t.is_sym("<>") || t.is_sym("!=") => BinOp::Ne,
@@ -717,7 +730,35 @@ impl Parser {
         };
         self.at += 1;
         if self.is_kw("ANY") || self.is_kw("ALL") || self.is_kw("SOME") {
-            return Err("quantified comparison".into());
+            // `= ANY (ARRAY[…])` is `IN (…)`, `<> ALL (ARRAY[…])` `NOT IN`.
+            let any = !self.is_kw("ALL");
+            let negated = match (op, any) {
+                (BinOp::Eq, true) => false,
+                (BinOp::Ne, false) => true,
+                _ => return Err("quantified comparison".into()),
+            };
+            self.at += 1;
+            self.expect_sym("(")?;
+            if !self.is_kw("ARRAY") {
+                return Err("quantified comparison of a non-array".into());
+            }
+            self.at += 1;
+            self.expect_sym("[")?;
+            let mut list = Vec::new();
+            if !self.eat_sym("]") {
+                loop {
+                    list.push(self.expr()?);
+                    if self.eat_sym("]") {
+                        break;
+                    }
+                    self.expect_sym(",")?;
+                }
+            }
+            self.expect_sym(")")?;
+            if list.is_empty() {
+                return Err("an empty array".into());
+            }
+            return Ok(Expr::InList { expr: l.boxed(), list, negated });
         }
         let r = self.concat()?;
         if let (Some(left), Some(right)) = (row_of(&l), row_of(&r)) {

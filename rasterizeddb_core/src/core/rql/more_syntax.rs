@@ -333,7 +333,10 @@ pub fn rewrite(sql: &str) -> Option<String> {
 /// The aggregates of [`CALLS`] the columnar engine has itself: left as they
 /// are in a statement it is the one to answer.
 #[cfg(feature = "columnar")]
-const COLUMNAR: &[&str] = &["arg_max", "max_by", "arg_min", "min_by", "approx_count_distinct"];
+const COLUMNAR: &[&str] = &[
+    "arg_max", "max_by", "arg_min", "min_by", "approx_count_distinct", "corr", "covar_pop", "covar_samp", "regr_slope",
+    "regr_intercept", "regr_r2", "regr_count", "regr_avgx", "regr_avgy", "regr_sxx", "regr_syy", "regr_sxy",
+];
 
 /// [`rewrite`] for a statement of `database`, whose tables say which engine
 /// answers it.

@@ -56,6 +56,13 @@ as `WHERE id = '…'` (a number, a timestamp, a text or a uuid such as UUIDv7) r
 groups whose range can hold the value: usually one. Random ids (UUIDv4) fall in every
 group's range and every group is read.
 
+Every `SELECT` is answered: the columnar engine runs most queries itself. A query it does
+not run (a correlated subquery into the table, a function it does not compute) is run by
+the row executor over a copy of the columns the query names, with the row executor's
+answers and errors. The copy is made for tables of up to `RDB_COLUMN_ONLY_FALLBACK_ROWS`
+rows (default five million). Over that, the query is refused with `0A000`, and the message
+says why.
+
 To remove old rows from a column-only table, partition it by time (below) and let whole
 partitions be dropped, or export them with `EXPORT CRDB … DRAIN` ([crdb-files.md](crdb-files.md)).
 
@@ -92,6 +99,30 @@ turns it off). `ALTER TABLE events SET (retention = '5 years')` changes an optio
 
 For rows that change for a while and then stop, see [settling-tables.md](settling-tables.md).
 
+## Continuous materialized views
+
+A materialized view over an analytics table can keep itself up to date:
+
+```sql
+CREATE MATERIALIZED VIEW events_hourly WITH (refresh = 'continuous', refresh_every = '1 hour') AS
+  SELECT time_bucket('1 hour', ts) AS hour, tenant_id, class_uid,
+         count(*) AS events, sum(event_count) AS total, max(severity) AS worst
+  FROM events
+  GROUP BY 1, 2, 3;
+```
+
+- **How it stays current:** the view stores partial aggregates for each partition.
+  - A partition that has not changed since it was aggregated is read from those stored partials.
+  - A partition that has changed is aggregated from its rows at read time.
+  - So a read is never stale.
+- **Refresh:** a background job refreshes changed partitions every `refresh_every`. The job runs every `analytics.job_secs`, 60 seconds by default. `REFRESH MATERIALIZED VIEW events_hourly` refreshes them at once.
+- **Retention:** when a partition is dropped, the view keeps its partials, so the view still covers it.
+- **Sources:** works on analytics tables partitioned by time alone, and on those that also set `partition_by`.
+- **The query:** one table, with optional `WHERE`, `GROUP BY` and `HAVING`.
+- **Aggregates it takes:** `count`, `sum`, `avg`, `min`, `max`, `bool_and`, `bool_or`, `count_if`, `arg_min`, `arg_max`, `first`, `last`.
+- **Refused:** `DISTINCT`, percentiles, `stddev`, `string_agg`, joins, subqueries and window functions.
+- **After a restart:** the view reads its source until the next refresh.
+
 ## Moving rows as files
 
 `EXPORT CRDB` writes a table's rows as one compressed column file and `IMPORT CRDB` reads
@@ -122,6 +153,7 @@ All of these are environment variables read at start. None is needed in normal u
 | `RDB_COLUMNAR_MEMORY` | Memory one query may hold before it spills to disk. |
 | `RDB_COLUMNAR_GROUP_ROWS` | Rows per column group for tables that do not set `row_group_size`. |
 | `RDB_COLUMNAR_REFREEZE=0` | A query that finds rows not yet in the column copy does not start a background refresh of it (a load still does). |
+| `RDB_COLUMN_ONLY_FALLBACK_ROWS` | The most rows of a column-only table that a query the columnar engine does not run is copied with for the row executor (default 5000000; `0` refuses such queries). |
 | `RDB_COLUMNAR_CRC=always` | A column's checksum is verified at every read, not only the first time the server reads it. |
 
 ## Limits

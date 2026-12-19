@@ -13,6 +13,7 @@
 //! [`set_enabled`] (`SET CONFIG columnar.exec`).
 
 pub mod expr;
+pub mod fallback;
 mod held;
 mod keys;
 pub mod plan;
@@ -626,9 +627,11 @@ async fn load_meta(
 }
 
 fn tables_of(q: &Query, out: &mut HashSet<String>, ctes: &mut HashSet<String>) {
+    // A body reads the tables and earlier items it names, not its own item:
+    // `WITH t AS (SELECT * FROM t)` reads the table `t`.
     for c in &q.with {
-        ctes.insert(c.name.folded());
         tables_of(&c.query, out, ctes);
+        ctes.insert(c.name.folded());
     }
     set_tables(&q.body, out, ctes);
     for o in &q.order_by {
