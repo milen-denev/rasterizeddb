@@ -3007,6 +3007,9 @@ pub fn parse_cond(text: &str, schema: &[SchemaField]) -> Result<Cond, String> {
     if let Some(cond) = jsonb_condition(text, schema)? {
         return Ok(cond);
     }
+    if let Some(cond) = similar_condition(text, schema)? {
+        return Ok(cond);
+    }
     if let Some(cond) = like_condition(text, schema)? {
         return Ok(cond);
     }
@@ -3266,6 +3269,45 @@ fn split_top_level_commas(text: &str) -> Vec<&str> {
     }
     out.push(&text[start..]);
     out
+}
+
+/// `x [NOT] SIMILAR TO p [ESCAPE e]` as a condition, as PostgreSQL runs it:
+/// `x ~ similar_to_escape(p [, e])`. A WHERE answers it with its own matcher;
+/// an aggregate's FILTER, a CASE or a join's condition refused it ("is not a
+/// comparison").
+fn similar_condition(text: &str, schema: &[SchemaField]) -> Result<Option<Cond>, String> {
+    use crate::core::rql::join::find_keyword;
+    let Some(at) = find_keyword(text, "SIMILAR", 0) else { return Ok(None) };
+    let rest = &text[at + 7..];
+    let Some(to) = find_keyword(rest, "TO", 0).filter(|to| rest[..*to].trim().is_empty()) else { return Ok(None) };
+    let rest = &rest[to + 2..];
+    let mut left = text[..at].trim_end();
+    let negated = left.len() > 4
+        && left.as_bytes()[left.len() - 3..].eq_ignore_ascii_case(b"NOT")
+        && left.as_bytes()[left.len() - 4].is_ascii_whitespace();
+    if negated {
+        left = left[..left.len() - 3].trim_end();
+    }
+    let (pattern_text, escape) = match find_keyword(rest, "ESCAPE", 0) {
+        Some(e) => (&rest[..e], Some(rest[e + 6..].trim())),
+        None => (rest, None),
+    };
+    if left.is_empty() || pattern_text.trim().is_empty() {
+        return Ok(None);
+    }
+    let mut args = vec![parse(pattern_text, schema)?];
+    if let Some(escape) = escape {
+        args.push(parse(escape, schema)?);
+    }
+    let left = parse(left, schema)?;
+    let call = Expr::Call(TextFunc::RegexpLike, vec![left, Expr::Call(TextFunc::SimilarToEscape, args)]);
+    let cond = Cond::Cmp(Condition {
+        left: Box::new(call),
+        cmp: Cmp::Eq,
+        right: Some(Box::new(Expr::Literal { bytes: vec![1], db_type: DbType::BOOL })),
+        wide: Default::default(),
+    });
+    Ok(Some(if negated { Cond::Not(Box::new(cond)) } else { cond }))
 }
 
 /// `x [NOT] LIKE p [ESCAPE e]` and `x [NOT] ILIKE p …` as a condition,

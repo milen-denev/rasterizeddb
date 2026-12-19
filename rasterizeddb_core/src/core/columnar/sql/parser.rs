@@ -653,7 +653,7 @@ impl Parser {
             return Err(format!("IS {:?}", self.peek()));
         }
         let negated = if self.is_kw("NOT")
-            && self.peek_at(1).is_some_and(|t| t.is_kw("IN") || t.is_kw("LIKE") || t.is_kw("ILIKE") || t.is_kw("BETWEEN"))
+            && self.peek_at(1).is_some_and(|t| t.is_kw("IN") || t.is_kw("LIKE") || t.is_kw("ILIKE") || t.is_kw("BETWEEN") || t.is_kw("SIMILAR"))
         {
             self.at += 1;
             true
@@ -699,6 +699,19 @@ impl Parser {
             }
             self.expect_sym(")")?;
             return Ok(Expr::InList { expr: l.boxed(), list, negated });
+        }
+        // `x SIMILAR TO p [ESCAPE e]`, as PostgreSQL runs it: `x ~
+        // similar_to_escape(p [, e])`, both the row executor's.
+        if self.is_kw("SIMILAR") && self.peek_at(1).is_some_and(|t| t.is_kw("TO")) {
+            self.at += 2;
+            let pattern = self.concat()?;
+            let mut esc = vec![pattern];
+            if self.eat_kw("ESCAPE") {
+                esc.push(self.concat()?);
+            }
+            let regex = Expr::Function { name: "SIMILAR_TO_ESCAPE".into(), args: esc, distinct: false, star: false };
+            let call = Expr::Function { name: "REGEXP_LIKE".into(), args: vec![l, regex], distinct: false, star: false };
+            return Ok(if negated { Expr::Unary { op: UnOp::Not, expr: call.boxed() } } else { call });
         }
         if negated {
             return Err("NOT before an unknown predicate".into());

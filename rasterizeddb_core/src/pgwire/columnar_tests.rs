@@ -1448,6 +1448,8 @@ async fn a_statement_the_engine_declines_on_a_column_only_table_runs_over_a_copy
         "SELECT count(*) FROM {t} WHERE message LIKE '%5!_%' ESCAPE '!' OR message LIKE 'Alert 1#%' ESCAPE '#'",
         "SELECT tenant_id, extract(epoch FROM max(ts) - min(ts)), extract(epoch FROM max(ts) - TIMESTAMPTZ '2026-12-01 00:00:00+00') FROM {t} GROUP BY 1 ORDER BY 1",
         "SELECT count(*) FROM {t} WHERE ts - TIMESTAMPTZ '2026-12-12 00:00:00+00' > interval '2 days 3 hours' AND now() - ts < interval '400 days'",
+        "SELECT count(*) FROM {t} WHERE message SIMILAR TO 'Alert (1|2)%' AND message NOT SIMILAR TO '%[0-9]{3,} SCAN%'",
+        "SELECT count(*), count(*) FILTER (WHERE tenant_id SIMILAR TO 't_') FROM {t} WHERE message SIMILAR TO '%#_%' ESCAPE '#' OR message SIMILAR TO 'Alert [5-7]+ login ok'",
     ];
     alike(&db, &mut s, "fr", &["fc"], &own).await;
     let before = crate::core::columnar::exec::DECLINED.load(std::sync::atomic::Ordering::Relaxed);
@@ -1594,6 +1596,7 @@ async fn zz_native_probe() {
     ok(&db, &mut s, "CREATE TABLE npr (ts TIMESTAMPTZ NOT NULL, n INT, d DATE)").await;
     ok(&db, &mut s, "INSERT INTO npr SELECT TIMESTAMPTZ '2026-12-12 00:00:00+00' + (i * 613 || ' seconds')::interval, i, DATE '2026-12-01' + (i % 40) FROM generate_series(1, 3000) i").await;
     for q in [
+        "SELECT count(*) FROM np WHERE n::text SIMILAR TO '(1|2)%'",
         "SELECT bit_or(n), bit_xor(n) FROM np",
         "SELECT extract(epoch FROM max(ts) - min(ts)) FROM np",
         "SELECT count(*) FROM np WHERE ts - TIMESTAMPTZ '2026-12-12 00:00:00+00' > interval '2 days'",

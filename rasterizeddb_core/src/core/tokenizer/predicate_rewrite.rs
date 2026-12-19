@@ -8065,6 +8065,24 @@ fn rewrite_where_in(clause: &str, schema: &SmallVec<[SchemaField; 20]>, scan: bo
                     let Tok::Str(literal) = pattern else {
                         return Err("SIMILAR TO needs a quoted pattern".to_string());
                     };
+                    // `ESCAPE 'e'`: the pattern rewritten with the default
+                    // escape, `\`, the one the matcher reads. It was left
+                    // for the tokenizer ("syntax error at or near escape").
+                    let mut taken = 3;
+                    let rewritten;
+                    let literal = match (toks.get(kw_at + 3), toks.get(kw_at + 4)) {
+                        (Some(t), Some(Tok::Str(e))) if t.is_keyword("escape") => {
+                            let unquote = |q: &str| q.strip_prefix('\'').and_then(|l| l.strip_suffix('\'')).map(|l| l.replace("''", "'"));
+                            let (Some(p), Some(e)) = (unquote(literal), unquote(e)) else {
+                                return Err("SIMILAR TO … ESCAPE needs quoted strings".to_string());
+                            };
+                            let p = crate::core::similar_to::with_backslash_escape(&p, &e)?;
+                            rewritten = format!("'{}'", p.replace('\'', "''"));
+                            taken = 5;
+                            &rewritten
+                        }
+                        _ => literal,
+                    };
                     // A pattern the matcher cannot use fails the statement here
                     // rather than matching nothing on every row.
                     if let Some(inner) = literal
@@ -8084,7 +8102,7 @@ fn rewrite_where_in(clause: &str, schema: &SmallVec<[SchemaField; 20]>, scan: bo
                         &format!("{}{} SIMILARTO {}", if negated { "NOT " } else { "" }, cast_col, literal),
                         schema,
                     ));
-                    i = kw_at + 3;
+                    i = kw_at + taken;
                     continue;
                 }
 

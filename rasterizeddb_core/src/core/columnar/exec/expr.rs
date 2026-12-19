@@ -128,7 +128,8 @@ fn row_function(name: &str, n: usize) -> Option<(crate::core::rql::expr::TextFun
     use crate::core::rql::expr::TextFunc;
     let ty = match name {
         "MD5" | "REVERSE" | "INITCAP" | "REPEAT" | "TRANSLATE" | "REGEXP_REPLACE" | "TO_HEX" | "CHR" | "QUOTE_LITERAL"
-        | "CONCAT_WS" | "FORMAT" | "TO_CHAR" | "HOST" | "ABBREV" | "REGEXP_SUBSTR" | "OVERLAY" | "LPAD" | "RPAD" => Ty::Str,
+        | "CONCAT_WS" | "FORMAT" | "TO_CHAR" | "HOST" | "ABBREV" | "REGEXP_SUBSTR" | "OVERLAY" | "LPAD" | "RPAD"
+        | "SIMILAR_TO_ESCAPE" => Ty::Str,
         "ASCII" | "REGEXP_COUNT" | "WIDTH_BUCKET" => Ty::Int,
         "POWER" | "POW" | "SQRT" | "CBRT" | "EXP" | "LN" | "SIN" | "COS" | "TAN" | "COT" | "ASIN" | "ACOS" | "ATAN" | "ATAN2"
         | "SINH" | "COSH" | "TANH" | "ASINH" | "ACOSH" | "ATANH" | "DEGREES" | "RADIANS" | "PI" => Ty::F64,
@@ -140,7 +141,8 @@ fn row_function(name: &str, n: usize) -> Option<(crate::core::rql::expr::TextFun
         "REGEXP_LIKE" if (2..=3).contains(&n) => TextFunc::RegexpLike,
         "LPAD" if (2..=3).contains(&n) => TextFunc::Lpad,
         "RPAD" if (2..=3).contains(&n) => TextFunc::Rpad,
-        "REGEXP_LIKE" | "LPAD" | "RPAD" => return None,
+        "SIMILAR_TO_ESCAPE" if (1..=2).contains(&n) => TextFunc::SimilarToEscape,
+        "REGEXP_LIKE" | "LPAD" | "RPAD" | "SIMILAR_TO_ESCAPE" => return None,
         _ => TextFunc::Pg(crate::core::rql::pg_functions::lookup(name, n)?.ok()?),
     };
     Some((f, ty))
