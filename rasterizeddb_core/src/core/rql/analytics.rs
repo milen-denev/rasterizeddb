@@ -98,6 +98,11 @@ pub const COLUMNAR_AFTER: &str = "7 days";
 /// nobody believes one is in effect.
 const PLANNED: &[&str] = &["group_by_column", "order_by", "compression"];
 
+/// Whether an age is none at all (`'0'`, `'0 days'`).
+fn at_once(text: &str) -> bool {
+    parse_interval(text) == Some(Interval::default())
+}
+
 pub(crate) fn age(name: &str, text: &str) -> Result<Interval, Refusal> {
     let found = parse_interval(text).ok_or_else(|| refusal("22007", format!("invalid value for \"{name}\": \"{text}\" is not an interval")))?;
     if found.months < 0 || found.days < 0 || found.micros < 0 || found == Interval::default() {
@@ -159,6 +164,12 @@ impl Options {
             }
             other => return Err(refusal("22023", format!("unrecognized parameter \"{other}\""))),
         };
+        // No age at all: a partition is column-only from the moment it is
+        // made.
+        if name == "column_only_after" && value.is_some_and(at_once) {
+            self.column_only_after = Some("0".to_string());
+            return Ok(());
+        }
         if let Some(text) = value {
             let interval = age(name, text)?;
             if name == "partition_interval" {
@@ -234,6 +245,13 @@ impl Options {
     /// age at `now`; `None` while they are kept for good.
     pub fn retained_from(&self, now: i64) -> Option<i64> {
         Some(before(now, parse_interval(self.retention.as_deref()?)?))
+    }
+
+    /// Whether a partition is a column-only table from the moment it is
+    /// made (`column_only_after = '0'`): its rows are written into row
+    /// groups and no row copy is ever kept.
+    pub fn column_only_at_once(&self) -> bool {
+        self.column_only_after.as_deref().is_some_and(at_once)
     }
 
     /// The instant before which a partition becomes a column-only table;

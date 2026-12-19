@@ -81,7 +81,7 @@ CREATE ANALYTICS TABLE events (
 |---|---|
 | `partition_interval` | The time each partition covers (`'1 day'`, `'1 month'`, …). Partitions are made as rows arrive. |
 | `columnar_after` | A partition older than this gets a column copy (it stays updatable). |
-| `column_only_after` | A partition older than this becomes column-only. |
+| `column_only_after` | A partition older than this becomes column-only. `'0'` makes every partition column-only from the moment it is made: loads are written straight into column groups and no row copy is ever kept. The table then takes no `UPDATE`, no partial `DELETE`, and no key, index or JSON column. |
 | `retention` | A partition wholly older than this is dropped. |
 | `partition_by`, `partitions` | A second level under each time partition: rows are split by the hash of this column into this many parts (2 to 256). Use it for a tenant id. |
 | `row_group_size` | Rows per column group, 1,024 to 122,880. Smaller groups use less memory to write and are skipped more precisely; larger ones compress better. |

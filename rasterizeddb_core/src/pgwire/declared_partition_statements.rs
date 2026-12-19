@@ -177,6 +177,25 @@ where
 
 /// Runs `sql` as this session's own, with the parent rewrites off: a
 /// statement this module wrote for a table by its own name.
+/// Why `column_only_after = '0'` cannot be `table`'s: its partitions would
+/// be column-only tables, which keep nothing that reads a row by its place.
+fn at_once_refusal(options: &crate::core::rql::analytics::Options, schema: &TableSchema, table: &str) -> Option<Failure> {
+    if !options.column_only_at_once() {
+        return None;
+    }
+    #[cfg(feature = "columnar")]
+    let what = crate::core::rql::executor::column_only_obstacle(schema)?;
+    #[cfg(not(feature = "columnar"))]
+    let what = {
+        let _ = schema;
+        "this build"
+    };
+    Some(refuse(
+        "0A000",
+        format!("\"column_only_after\" cannot be '0' for \"{table}\": {what} is not supported on a column-only table, which each of its partitions would be"),
+    ))
+}
+
 async fn run_plain(database: &Arc<Database>, state: &mut SessionState, sql: &str, ddl: bool) -> io::Result<Result<String, Failure>> {
     let was = std::mem::replace(&mut state.partition_internal, true);
     let ran = if ddl { run_internal_ddl(database, state, sql).await } else { run_internal(database, state, sql).await };
@@ -550,6 +569,9 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                         format!("the time column \"{time}\" of an analytics table must be a timestamptz, timestamp or date"),
                     )));
                 }
+                if let Some(e) = at_once_refusal(options, &schema, &name) {
+                    return Ok(Err(e));
+                }
                 // Refused now, not at the first row.
                 step!(
                     crate::core::rql::analytics::place(options, kind.unwrap_or(Kind::Date), &[], 0)
@@ -585,6 +607,13 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                     continue;
                 }
                 step!(run_plain(database, state, &dp::retarget(statement, &loaded.parent.name, &name), true).await?);
+            }
+            // Column-only from the start: empty, it changes kind at no cost,
+            // and every row it is given is written into row groups.
+            #[cfg(feature = "columnar")]
+            if loaded.parent.analytics.as_ref().is_some_and(|o| o.column_only_at_once()) {
+                let sql = format!("ALTER TABLE {} SET ACCESS METHOD column_only", quote_ident(&name));
+                step!(run_plain(database, state, &sql, true).await?);
             }
             // The parent's sequences number every partition's rows: a
             // partition made from the recipe has sequences of its own.

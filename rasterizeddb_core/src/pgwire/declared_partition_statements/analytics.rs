@@ -438,6 +438,9 @@ async fn store(database: &Arc<Database>, state: &SessionState, loaded: &Loaded, 
     for (name, value) in &pairs {
         options.set(name, value.as_deref()).map_err(|(code, m)| refuse(code, m))?;
     }
+    if let Some(e) = super::at_once_refusal(&options, &loaded.schema, &loaded.parent.name) {
+        return Err(e);
+    }
     // Refused now, not at the next row that needs a partition.
     analytics::place(&options, loaded.time_kind(), &[], 0).map_err(|(code, m)| refuse(code, m))?;
     dp::store_analytics(database, &loaded.parent.name, &options, state.current_tx()).await.map_err(engine)
@@ -599,7 +602,9 @@ async fn pass(database: &Arc<Database>, frozen: &mut HashMap<(u64, String), (u64
                         }
                         continue;
                     }
-                    if !stretch(&p.bound).is_some_and(|(_, to)| to <= cutoff) {
+                    // (With no age to wait for, the ones made before the
+                    // setting was written too.)
+                    if !options.column_only_at_once() && !stretch(&p.bound).is_some_and(|(_, to)| to <= cutoff) {
                         continue;
                     }
                     drop(t);

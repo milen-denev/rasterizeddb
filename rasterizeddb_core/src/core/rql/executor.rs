@@ -21133,6 +21133,22 @@ async fn recompress(database: &Arc<Database>, table_name: &str, schema: &crate::
     .await
 }
 
+/// What a table has that a column-only table cannot keep: all that reads a
+/// row by its place.
+pub(crate) fn column_only_obstacle(schema: &crate::core::row::schema::TableSchema) -> Option<&'static str> {
+    if schema.primary_key.is_some() || schema.unique_keys.iter().any(|k| !k.is_deleted) {
+        Some("a PRIMARY KEY or UNIQUE constraint")
+    } else if schema.foreign_keys.iter().any(|k| !k.is_deleted) {
+        Some("a FOREIGN KEY")
+    } else if schema.json_columns.iter().any(|c| !c.is_deleted) {
+        Some("a JSON column")
+    } else if schema.secondary_indexes.iter().any(|i| !i.is_deleted) || schema.path_indexes.iter().any(|i| !i.is_deleted) {
+        Some("an index")
+    } else {
+        None
+    }
+}
+
 /// `ALTER TABLE … SET ACCESS METHOD`: the header's kind changed, and the row
 /// groups of a table that was columnar (now, or before an undone change)
 /// dropped, in one reload. A table made columnar answers at once, from its
@@ -21158,18 +21174,7 @@ async fn set_access_method(
         }
         // A column-only table keeps none of what reads a row by its place.
         if kind.is_column_only() {
-            let what = if schema.primary_key.is_some() || schema.unique_keys.iter().any(|k| !k.is_deleted) {
-                Some("a PRIMARY KEY or UNIQUE constraint")
-            } else if schema.foreign_keys.iter().any(|k| !k.is_deleted) {
-                Some("a FOREIGN KEY")
-            } else if schema.json_columns.iter().any(|c| !c.is_deleted) {
-                Some("a JSON column")
-            } else if schema.secondary_indexes.iter().any(|i| !i.is_deleted) || schema.path_indexes.iter().any(|i| !i.is_deleted) {
-                Some("an index")
-            } else {
-                None
-            };
-            if let Some(what) = what {
+            if let Some(what) = column_only_obstacle(&schema) {
                 return ddl_error(&format!(
                     "0A000: {what} is not supported on a column-only table: \"{table_name}\" has one, and keeps its access method until it is dropped"
                 ));

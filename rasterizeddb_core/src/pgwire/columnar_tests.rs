@@ -1013,3 +1013,71 @@ async fn a_load_whose_commit_fails_is_reported_failed() {
     let message = answer.expect_err("a load reported its rows over a COMMIT that failed");
     assert!(message.contains("could not commit"), "{message}");
 }
+
+/// `column_only_after = '0'`: every partition is a column-only table from
+/// the moment it is made, in the statement that needs it or in a block's
+/// own transaction.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_analytics_tables_partitions_are_column_only_from_creation() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let columns = "ts TIMESTAMPTZ NOT NULL, v BIGINT, k TEXT";
+    // What a column-only table cannot keep is refused when the setting is
+    // written, not at the first row.
+    let e = failed(&db, &mut s, &format!("CREATE ANALYTICS TABLE bad (id BIGINT, {columns}, PRIMARY KEY (id, ts)) WITH (column_only_after = '0')")).await;
+    assert!(e.contains("column-only"), "{e}");
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE keyed (id BIGINT, {columns}, PRIMARY KEY (id, ts))")).await;
+    let e = failed(&db, &mut s, "ALTER TABLE keyed SET (column_only_after = '0 days')").await;
+    assert!(e.contains("column-only"), "{e}");
+
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE oc ({columns}) WITH (partition_interval = '1 month', column_only_after = '0')")).await;
+    ok(&db, &mut s, &format!("CREATE TABLE orr ({columns})")).await;
+    let load = |t: &str, from: i64, to: i64| {
+        format!("INSERT INTO {t} SELECT TIMESTAMPTZ '2026-01-05 00:00:00+00' + (i || ' minutes')::interval, i, 'k' || (i % 9) FROM generate_series({from}, {to}) i")
+    };
+    // Three months of rows in one statement.
+    for t in ["oc", "orr"] {
+        ok(&db, &mut s, &load(t, 1, 120_000)).await;
+    }
+    // A partition made inside a block, and one rolled back with it.
+    for t in ["oc", "orr"] {
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &load(t, 200_000, 200_500)).await;
+        ok(&db, &mut s, "COMMIT").await;
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &load(t, 400_000, 400_100)).await;
+        ok(&db, &mut s, "ROLLBACK").await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES ('2026-01-06 00:00:00+00', -1, 'late')")).await;
+    }
+    let queries = ["SELECT count(*), sum(v), min(ts), max(ts), count(DISTINCT k) FROM {t}", "SELECT k, count(*), sum(v) FROM {t} GROUP BY k ORDER BY k"];
+    alike(&db, &mut s, "orr", &["oc"], &queries).await;
+    let (all, only) = kinds_of(&db, "oc").await;
+    assert!(all == only && all >= 4, "{all} partitions of oc, {only} of them column-only");
+    // The rows were written into row groups by the loads themselves.
+    let rows: i64 = one(&db, &mut s, "SELECT sum(rows_in_columns) FROM pg_rdb_columnar_partitions WHERE table_name = 'oc'").await.parse().unwrap();
+    assert!(rows >= 120_000, "{rows} rows in row groups");
+    // No row is changed in place.
+    failed(&db, &mut s, "UPDATE oc SET v = 0 WHERE v = 5").await;
+
+    // Written later: the partitions there are change kind at the next pass.
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE ol ({columns}) WITH (partition_interval = '1 month')")).await;
+    ok(&db, &mut s, &load("ol", 1, 120_000)).await;
+    ok(&db, &mut s, "ALTER TABLE ol SET (column_only_after = '0')").await;
+    super::declared_partition_statements::analytics::pass_now(&db).await;
+    ok(&db, &mut s, &load("ol", 200_000, 200_500)).await;
+    ok(&db, &mut s, "INSERT INTO ol VALUES ('2026-01-06 00:00:00+00', -1, 'late')").await;
+    alike(&db, &mut s, "orr", &["ol"], &queries).await;
+    let (all, only) = kinds_of(&db, "ol").await;
+    assert!(all == only && all >= 4, "{all} partitions of ol, {only} of them column-only");
+}
+
+/// How many partitions `parent` has, and how many of them are column-only.
+async fn kinds_of(db: &Arc<Database>, parent: &str) -> (usize, usize) {
+    let loaded = crate::core::rql::declared_partitions::load(db, parent, |_: &str| Some(crate::core::rql::declared_partitions::Kind::TimestampTz), None).await.unwrap().unwrap();
+    let only = loaded
+        .partitions
+        .iter()
+        .filter(|p| matches!(db.relation(&p.name), Some(crate::core::database::relation::Relation::Plain(t)) if t.schema.special.is_column_only()))
+        .count();
+    (loaded.partitions.len(), only)
+}
