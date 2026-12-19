@@ -925,6 +925,49 @@ pub(crate) async fn rows_of(
     Ok(out)
 }
 
+/// Writes the rows of column-only `table`'s row groups back into its row
+/// files, in a transaction of the server's own that commits before this
+/// returns (`store::move_back`): the first half of `ALTER TABLE … SET ACCESS
+/// METHOD` away from `column_only`, whose statement holds the table's
+/// ACCESS EXCLUSIVE, so none is asked for here. A crash after it leaves a
+/// column-only table whose rows wait in its row files, which is one.
+#[cfg(feature = "columnar")]
+pub(crate) async fn move_back(database: &Arc<Database>, table: &str) -> Result<u64, Failure> {
+    use crate::core::mvcc::owner::{self, OwnerKind};
+    let Some(crate::core::database::relation::Relation::Plain(target)) = database.relation(table) else { return Ok(0) };
+    let mut own = Own::new(database, "rdb_analytics");
+    own.run("BEGIN").await?;
+    let Some(tx) = own.state.current_tx() else {
+        own.rollback().await;
+        return Err(engine("no transaction to move rows in".to_string()));
+    };
+    // The rows change place, not what they are: no slot is told.
+    let work = owner::under(&database.transactions, tx, OwnerKind::Block, async {
+        crate::core::columnar::store::move_back(&target, tx).await.map_err(|e| e.to_string())
+    });
+    #[cfg(feature = "logical_replication")]
+    let moved = crate::core::cdc::unstreamed(work).await;
+    #[cfg(not(feature = "logical_replication"))]
+    let moved = work.await;
+    match moved {
+        Ok(n) if n > 0 => match own.run("COMMIT").await {
+            Ok(()) => Ok(n),
+            Err(e) => {
+                own.rollback().await;
+                Err(e)
+            }
+        },
+        Ok(_) => {
+            own.rollback().await;
+            Ok(0)
+        }
+        Err(e) => {
+            own.rollback().await;
+            Err(engine(e))
+        }
+    }
+}
+
 /// Moves the rows that wait in column-only `table`'s row files into its row
 /// groups, in the background and one move at a time for a table: a
 /// transaction of the server's own, committed like any other. Asked for by

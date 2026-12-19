@@ -1013,6 +1013,108 @@ pub async fn seen<S: StorageIO>(table: &Table<S>, visibility: &Visibility) -> io
     Ok(state.live().iter().filter(|g| visibility.visible(false, g.created_tx, g.dropped_tx.unwrap_or(NO_TX))).cloned().collect())
 }
 
+/// Writes the rows of column-only `table`'s row groups into its row files,
+/// as transaction `tx`, and drops the groups as `tx`: what [`move_waiting`]
+/// does, the other way, before the table becomes one that keeps its rows
+/// in its row files. A snapshot that sees `tx` committed reads them there,
+/// any other in the groups: each row once. How many were moved.
+pub async fn move_back<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result<u64> {
+    use crate::core::row::row::{ColumnWritePayload, RowWrite};
+    use crate::core::rql::nullable;
+    use crate::memory_pool::MEMORY_POOL;
+    if !table.schema.special.is_column_only() {
+        return Ok(0);
+    }
+    let lock = freeze_lock(&table.io_schema.get_name());
+    let _held = lock.lock().await;
+    let visibility = table.visibility_for(tx);
+    let groups = seen(table, &visibility).await?;
+    if groups.is_empty() {
+        return Ok(0);
+    }
+    let live = group_fields(&table.schema.fields);
+    let mut all: Vec<&SchemaField> = table.schema.fields.iter().collect();
+    all.sort_by_key(|f| f.write_order);
+    // Where each of a row's fields comes from: a column, the NULL flag of
+    // one, or nothing (a dropped column, one the engine keeps for itself).
+    enum From {
+        Column(usize),
+        IsNull(usize),
+        Nothing,
+    }
+    let from: Vec<From> = all
+        .iter()
+        .map(|f| {
+            if f.is_deleted {
+                From::Nothing
+            } else if nullable::is_flag(&f.name) {
+                let of = &f.name[nullable::NULL_FLAG_PREFIX.len()..];
+                live.iter().position(|(l, _)| l.name.eq_ignore_ascii_case(of)).map_or(From::Nothing, From::IsNull)
+            } else {
+                live.iter().position(|(l, _)| l.write_order == f.write_order).map_or(From::Nothing, From::Column)
+            }
+        })
+        .collect();
+    let block = |bytes: &[u8]| {
+        let mut b = MEMORY_POOL.acquire(bytes.len());
+        b.into_slice_mut().copy_from_slice(bytes);
+        b
+    };
+    let mut moved = 0u64;
+    let mut ids = Vec::with_capacity(groups.len());
+    let mut cell = Vec::new();
+    for g in &groups {
+        let bytes = read_group(&table.io_schema, g).await?;
+        // A column the group was written without reads NULL.
+        let mut columns: Vec<Option<Column>> = Vec::with_capacity(live.len());
+        for (f, _) in &live {
+            columns.push(match g.fields.iter().position(|o| *o == f.write_order) {
+                Some(k) => Some(group::decode_column(&bytes, &g.columns[k]).map_err(io::Error::other)?),
+                None => None,
+            });
+        }
+        for i in 0..g.rows as usize {
+            let mut row = RowWrite { columns_writing_data: smallvec::SmallVec::with_capacity(all.len()) };
+            for (field, from) in all.iter().zip(&from) {
+                let zero = || {
+                    if field.db_type.is_variable_width() {
+                        return crate::memory_pool::MemoryBlock::default();
+                    }
+                    let mut zero = MEMORY_POOL.acquire(field.size as usize);
+                    zero.into_slice_mut().fill(0);
+                    zero
+                };
+                let data = match from {
+                    From::Column(at) => {
+                        cell.clear();
+                        match &columns[*at] {
+                            Some(column) if chunk_cell(live[*at].1, column, i, &mut cell) => block(&cell),
+                            _ => zero(),
+                        }
+                    }
+                    From::IsNull(at) => block(&nullable::flag_bytes(columns[*at].as_ref().is_none_or(|c| !c.is_valid(i)))),
+                    From::Nothing => zero(),
+                };
+                row.columns_writing_data.push(ColumnWritePayload {
+                    data,
+                    write_order: field.write_order as u32,
+                    column_type: field.db_type.physical(),
+                    size: field.size,
+                });
+            }
+            table.insert_row_in_txn(row, tx).await.map_err(|e| io::Error::other(e.to_string()))?;
+            moved += 1;
+        }
+        ids.push(g.id);
+    }
+    drop_these(table, &visibility, tx, &ids).await?;
+    Ok(moved)
+}
+
+fn chunk_cell(class: Class, column: &Column, i: usize, out: &mut Vec<u8>) -> bool {
+    super::chunk::cell_bytes(class, column, i, out)
+}
+
 /// Rows on their way into a column-only table's row groups, column by
 /// column: as many as a group holds at most, then [`Loading::encode`].
 pub struct Loading {

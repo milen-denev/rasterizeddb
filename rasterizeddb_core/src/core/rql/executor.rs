@@ -21166,6 +21166,15 @@ async fn set_access_method(
         if let Err(e) = database.require_special(kind) {
             return ddl_error(&format!("the database could not be marked for columnar tables: {e}"));
         }
+        // A column-only table's rows go back into its row files first, in
+        // a transaction of their own that is committed before the kind
+        // changes: a crash between the two leaves a column-only table
+        // whose rows wait in its row files.
+        if schema.special.is_column_only() {
+            if let Err((_, e)) = Box::pin(crate::pgwire::declared_partition_statements::analytics::move_back(database, table_name)).await {
+                return ddl_error(&format!("the rows of \"{table_name}\" could not be written back into its row files: {e}"));
+            }
+        }
         schema.special = kind;
         let changed = database
             .reload_atomic(table_name, |old| async move {

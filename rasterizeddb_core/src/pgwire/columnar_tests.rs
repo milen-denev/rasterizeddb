@@ -150,7 +150,6 @@ async fn a_column_only_table_refuses_what_changes_a_row() {
         "ALTER TABLE ro ADD COLUMN z INT DEFAULT 4",
         "ALTER TABLE ro ADD COLUMN z JSONB",
         "ALTER TABLE ro DROP COLUMN note",
-        "ALTER TABLE ro SET ACCESS METHOD heap",
         "CREATE TABLE ro_bad (id BIGINT PRIMARY KEY) USING column_only",
         "CREATE TABLE ro_bad (id BIGINT UNIQUE) USING column_only",
     ] {
@@ -919,4 +918,69 @@ async fn a_load_on_a_replicating_node_reaches_its_groups_and_the_replica() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     alike(&second, &mut t, "lr", &["lo"], QUERIES).await;
+}
+
+/// A column-only table made a row table again, or a columnar one, has the
+/// rows it had, and takes what a column-only table refuses.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_column_only_table_is_changed_back() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    fill(&db, &mut s, "br", 9_000, 3).await;
+    copy_of(&db, &mut s, "bh", "br", "column_only").await;
+    copy_of(&db, &mut s, "bc", "br", "column_only").await;
+    copy_of(&db, &mut s, "bb", "br", "column_only").await;
+    for (t, to) in [("bh", "heap"), ("bc", "columnar")] {
+        // A column the groups were written without, and rows after it that
+        // wait in the row files.
+        ok(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN later INT")).await;
+        ok(&db, &mut s, "ALTER TABLE br ADD COLUMN IF NOT EXISTS later INT").await;
+        ok(&db, &mut s, &format!("ALTER TABLE {t} SET ACCESS METHOD {to}")).await;
+        assert_eq!(one(&db, &mut s, &format!("SELECT amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE relname = '{t}'")).await, to);
+        alike(&db, &mut s, "br", &[t], QUERIES).await;
+        assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM {t} WHERE later IS NULL")).await, "9000");
+        ok(&db, &mut s, &format!("UPDATE {t} SET qty = qty + 1 WHERE id = 5")).await;
+        ok(&db, &mut s, &format!("DELETE FROM {t} WHERE id = 6")).await;
+        ok(&db, &mut s, &format!("CREATE INDEX {t}_k ON {t} (k)")).await;
+        assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM {t}")).await, "8999");
+        assert_eq!(
+            one(&db, &mut s, &format!("SELECT qty FROM {t} WHERE id = 5")).await,
+            one(&db, &mut s, "SELECT qty + 1 FROM br WHERE id = 5").await
+        );
+    }
+    // A block refuses it, and the table is the column-only one it was.
+    ok(&db, &mut s, "ALTER TABLE br DROP COLUMN later").await;
+    ok(&db, &mut s, "BEGIN").await;
+    assert!(failed(&db, &mut s, "ALTER TABLE bb SET ACCESS METHOD heap").await.contains("25001"));
+    ok(&db, &mut s, "ROLLBACK").await;
+    assert_eq!(one(&db, &mut s, "SELECT amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE relname = 'bb'").await, "column_only");
+    alike(&db, &mut s, "br", &["bb"], QUERIES).await;
+}
+
+/// An ALTER of a column-only table that its block rolls back leaves the
+/// table's rows where they were.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rolled_back_alter_keeps_a_column_only_tables_rows() {
+    for on_disk_db in [false, true] {
+        let (_dir, db) = if on_disk_db {
+            let (d, db) = on_disk("rbalter").await;
+            (Some(d), db)
+        } else {
+            (None, crate::replication::test_support::in_memory_database().await)
+        };
+        let mut s = session(&db);
+        fill(&db, &mut s, "ar", 6_000, 3).await;
+        copy_of(&db, &mut s, "ao", "ar", "column_only").await;
+        copy_of(&db, &mut s, "ac", "ar", "columnar").await;
+        for t in ["ao", "ac"] {
+            ok(&db, &mut s, "BEGIN").await;
+            ok(&db, &mut s, &format!("ALTER TABLE {t} ADD COLUMN z INT")).await;
+            ok(&db, &mut s, "ROLLBACK").await;
+            assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM {t}")).await, "6000", "{t}, on disk: {on_disk_db}");
+            ok(&db, &mut s, "BEGIN").await;
+            ok(&db, &mut s, &format!("ALTER TABLE {t} RENAME COLUMN note TO note2")).await;
+            ok(&db, &mut s, "ROLLBACK").await;
+        }
+        alike(&db, &mut s, "ar", &["ao", "ac"], QUERIES).await;
+    }
 }

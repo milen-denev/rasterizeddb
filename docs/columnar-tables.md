@@ -12,8 +12,10 @@ There are two kinds, chosen per table:
 | Columnar | `CREATE TABLE t (…) USING columnar` | The normal row files **and** a column copy of them | A table that is updated and looked up by key, and is also reported on |
 | Column-only | `CREATE TABLE t (…) USING column_only` | The columns alone | Rows that are written once and never changed: events, logs, measurements, closed orders |
 
-`ALTER TABLE t SET ACCESS METHOD columnar` (or `column_only`, or `heap` for a columnar
-table) changes an existing table. A column-only table cannot be changed back.
+`ALTER TABLE t SET ACCESS METHOD columnar` (or `column_only`, or `heap`) changes an existing
+table. Changing a column-only table to `heap` or `columnar` writes every row back into row
+files, one row at a time, so it takes as long as inserting them did; it cannot run inside a
+`BEGIN … COMMIT` block.
 
 ## Columnar (`USING columnar`)
 
@@ -100,12 +102,13 @@ have calls for both. See [crdb-files.md](crdb-files.md).
 
 | Setup | What happens to a column-only table |
 |---|---|
-| Replica by statements ([replication.md](replication.md)) | Every statement is replayed on the replica, which keeps its own column groups. An `IMPORT CRDB` sends its rows as `INSERT` statements, and a drain as a `DELETE`. |
+| Replica by statements ([replication.md](replication.md)) | Every statement is replayed on the replica, which keeps its own column groups. A `COPY` or a large `INSERT … SELECT` is loaded directly on the node that runs it and sent to the replica as `INSERT` statements. An `IMPORT CRDB` sends its rows as `INSERT` statements, and a drain as a `DELETE`. |
 | Shard with Raft ([high-availability.md](high-availability.md)) | Rows stay in the row files on every node and are not moved into column groups, so the table is correct on every node but takes the space of a normal table. `COPY`, `IMPORT CRDB` and a drain go row by row. |
-| Change stream ([logical-replication.md](logical-replication.md)) | Every inserted row is reported, including the rows of a `COPY` or an `IMPORT CRDB`. The background move into column groups reports nothing. A `DELETE` of all rows reports only the rows that had not yet been moved into groups. |
+| Change stream ([logical-replication.md](logical-replication.md)) | Every inserted row is reported, including the rows of a `COPY` or an `IMPORT CRDB`. The background move into column groups reports nothing. A `DELETE` of all rows reports every row, read back from the column groups. |
 
-While any of these is on, loads into a column-only table take the row-by-row path and are
-several times slower than a direct load.
+With a Raft shard or a change stream, loads into a column-only table take the row-by-row path
+and are several times slower than a direct load. With a replica by statements the load is
+direct on the node that runs it, and row by row on the replica.
 
 ## Switches
 

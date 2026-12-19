@@ -12432,6 +12432,20 @@ where
         fail_statement(state, stream, "25001", &format!("{verb} cannot run inside a transaction block")).await?;
         return Ok(());
     }
+    // A column-only table made a row table again: its rows are written
+    // back into its row files by a transaction that commits on its own
+    // (`analytics::move_back`), which no ROLLBACK undoes.
+    #[cfg(feature = "columnar")]
+    if state.transaction.is_some() && leaves_column_only(database, stmt) {
+        fail_statement(
+            state,
+            stream,
+            "25001",
+            "ALTER TABLE … SET ACCESS METHOD of a column-only table cannot run inside a transaction block",
+        )
+        .await?;
+        return Ok(());
+    }
 
     // DDL `database::block_ddl` does not cover does not participate in
     // rollback here: what is left of it applied inside this block persists
@@ -15671,8 +15685,11 @@ fn opens_an_implicit_block(sql: &str) -> bool {
         // A partition restructure, which a block refuses (25001): only
         // parsed when a word could make it one.
         || (is(first, &["CREATE", "ALTER"])
-            && words.any(|w| is(w, &["PARTITION", "PARTITIONS", "ISOLATE", "SPLIT"]))
-            && crate::core::partition::reshape::restructure_verb(sql).is_some());
+            && words.clone().any(|w| is(w, &["PARTITION", "PARTITIONS", "ISOLATE", "SPLIT"]))
+            && crate::core::partition::reshape::restructure_verb(sql).is_some())
+        // A change of access method, which a block refuses for a
+        // column-only table (25001, `leaves_column_only`).
+        || (is(first, &["ALTER"]) && words.any(|w| is(w, &["ACCESS"])));
     !first.is_empty() && !control && !outside
 }
 
@@ -15880,6 +15897,20 @@ async fn commit_block_inner(
     // here. Under strict replication a block its peers missed is reported
     // (08007): it committed here.
     publish_block(database, family, t.id, dropped).await.map_err(|e| ("08007", e))
+}
+
+/// Whether `sql` is an `ALTER TABLE … SET ACCESS METHOD` that takes a
+/// column-only table to another kind.
+#[cfg(feature = "columnar")]
+fn leaves_column_only(database: &Arc<Database>, sql: &str) -> bool {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"access") {
+        return false;
+    }
+    let Ok(actions) = crate::core::rql::lexer_alter::parse_alter_table_actions(sql) else { return false };
+    actions.iter().any(|a| {
+        matches!(&a.action, crate::core::rql::lexer_alter::AlterAction::SetAccessMethod { kind } if !kind.is_column_only())
+            && matches!(database.relation(&a.table_name), Some(crate::core::database::relation::Relation::Plain(t)) if t.schema.special.is_column_only())
+    })
 }
 
 /// A committed block's writes go to the other instances, and after them

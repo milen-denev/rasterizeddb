@@ -73,7 +73,9 @@ pub(crate) enum FileSet {
 /// A columnar table's row groups: as many bytes as the table, and made from
 /// its rows, so they are never held aside. A table put back as it was starts
 /// with none (the ones there may have been made under the undone schema, or
-/// from the undone rows) and the next freeze makes them again.
+/// from the undone rows) and the next freeze makes them again. A column-only
+/// table's are kept where they are (`restore_from_backup`): its rows are
+/// nowhere else.
 const ROW_GROUPS: &[&str] = &["_schema_COLSEG.db", "_schema_COLMAN.db"];
 
 impl FileSet {
@@ -675,7 +677,19 @@ pub(super) async fn restore_from_backup(
     // half changed once the store was back.
     let table_seed = super::seed_or_unavailable(io_pointers, pool, kv, seeds, table).await?;
     let backup_seed = super::seed_or_unavailable(io_pointers, pool, kv, seeds, backup).await?;
-    let changed: Vec<&str> = suffixes.iter().chain(ROW_GROUPS).copied().collect();
+    // A column-only table's row groups are its rows, not copies of them:
+    // they stay. What the undone transaction added to them or dropped from
+    // them carries its id, and is undone with it.
+    let column_only = match crate::core::row::schema::TableSchema::load(Arc::new(
+        backup_seed.create_new(format!("{backup}_schema.db")).await,
+    ))
+    .await
+    {
+        Ok(schema) => schema.special.is_column_only(),
+        Err(_) => false,
+    };
+    let groups: &[&str] = if column_only { &[] } else { ROW_GROUPS };
+    let changed: Vec<&str> = suffixes.iter().chain(groups).copied().collect();
     if !discard_files_in(&table_seed, pool, own, table, &changed).await {
         return Err(io::Error::other(format!(
             "the changed files of \"{table}\" could not be released"

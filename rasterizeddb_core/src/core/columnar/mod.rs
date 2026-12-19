@@ -47,7 +47,7 @@ pub fn admit(table: &str, only: bool, write: &WriteKind<'_>) -> Result<(), Strin
             WriteKind::InsertOnConflict => "INSERT … ON CONFLICT".to_string(),
             // A column added with no value for the rows there are changes
             // the schema alone: a row group without it reads NULL.
-            WriteKind::Alter(clause) if !(clause.starts_with("RENAME") || matches!(*clause, "NO-OP" | "ADD COLUMN NULL")) => {
+            WriteKind::Alter(clause) if !(clause.starts_with("RENAME") || matches!(*clause, "NO-OP" | "ADD COLUMN NULL" | "SET ACCESS METHOD")) => {
                 format!("ALTER TABLE … {clause}")
             }
             _ => String::new(),
