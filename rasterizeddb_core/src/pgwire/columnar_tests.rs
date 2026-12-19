@@ -1683,3 +1683,27 @@ async fn the_clock_less_a_column_is_compared_with_an_interval() {
         assert_eq!(one(&db, &mut s, q).await, want, "{q}");
     }
 }
+
+/// `generate_series` in a select list is a row source: each row of the FROM
+/// once for each value. It was "function 'generate_series' is not supported
+/// yet" beside anything else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_series_in_a_select_list_repeats_its_row() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE sr (n INT, a INT, b INT)").await;
+    ok(&db, &mut s, "INSERT INTO sr VALUES (1, 1, 3), (2, 5, 6), (3, 4, 2)").await;
+    let rows = |r: &[&[&str]]| -> Result<Rows, String> {
+        Ok(r.iter().map(|row| row.iter().map(|c| Some(c.to_string())).collect()).collect())
+    };
+    assert_eq!(
+        rows_or_error(&db, &mut s, "SELECT n, generate_series(a, b) FROM sr ORDER BY 1, 2").await,
+        rows(&[&["1", "1"], &["1", "2"], &["1", "3"], &["2", "5"], &["2", "6"]])
+    );
+    assert_eq!(rows_or_error(&db, &mut s, "SELECT generate_series(1, 2) AS g, 'x'").await, rows(&[&["1", "x"], &["2", "x"]]));
+    assert_eq!(
+        rows_or_error(&db, &mut s, "SELECT generate_series(TIMESTAMPTZ '2026-01-01 00:00:00+00', TIMESTAMPTZ '2026-01-03 00:00:00+00', interval '1 day')::date").await,
+        rows(&[&["2026-01-01"], &["2026-01-02"], &["2026-01-03"]])
+    );
+    assert_eq!(rows_or_error(&db, &mut s, "SELECT n, generate_series(1, n) g FROM sr WHERE n > 1 ORDER BY n, g LIMIT 3").await, rows(&[&["2", "1"], &["2", "2"], &["3", "1"]]));
+}
