@@ -11885,6 +11885,7 @@ where
         let words: Vec<&str> = lower.split_whitespace().collect();
         match words.as_slice() {
             ["discard", "all"] if state.transaction.is_none() => {
+                state.advisory.unlock_all();
                 temp_tables::drop_all(database, state).await;
                 *state.sequence_values.lock().unwrap_or_else(|e| e.into_inner()) = Default::default();
             }

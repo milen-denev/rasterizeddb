@@ -113,6 +113,12 @@ impl Held {
         }
     }
 
+    /// `DISCARD ALL`, which includes `pg_advisory_unlock_all()`: a pool's
+    /// connection keeps no lock of the client that left it.
+    pub(crate) fn unlock_all(&self) {
+        self.release(false);
+    }
+
     /// The block ended (COMMIT or ROLLBACK): its xact locks go.
     pub(crate) fn end_block(&self) {
         self.release(true);
@@ -210,11 +216,102 @@ pub(crate) fn shape(stmt: &str) -> Option<String> {
     Some(format!("SELECT {value} AS \"{}\"", label.replace('"', "\"\"")))
 }
 
-/// A key's value: a number, quoted or not, or a bound one.
+/// A key's value: a number, quoted or not, or a bound one, or integer
+/// arithmetic over such numbers (`923456 + 1`, `(7 * 100) % 13`, `-(5)`).
+/// `None` for anything else, and for arithmetic out of a `bigint`'s range.
 fn number(text: &str) -> Option<i64> {
-    let t = text.trim();
-    let t = t.split("::").next().unwrap_or(t).trim();
-    t.trim_matches('\'').trim().parse::<i64>().ok()
+    let mut at = Arithmetic { rest: text.as_bytes() };
+    let value = at.sum()?;
+    at.blank();
+    at.rest.is_empty().then_some(value)
+}
+
+struct Arithmetic<'a> {
+    rest: &'a [u8],
+}
+
+impl Arithmetic<'_> {
+    fn blank(&mut self) {
+        while let [b, rest @ ..] = self.rest
+            && b.is_ascii_whitespace()
+        {
+            self.rest = rest;
+        }
+    }
+
+    fn eat(&mut self, byte: u8) -> bool {
+        self.blank();
+        match self.rest {
+            [b, rest @ ..] if *b == byte => {
+                self.rest = rest;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn sum(&mut self) -> Option<i64> {
+        let mut value = self.product()?;
+        loop {
+            if self.eat(b'+') {
+                value = value.checked_add(self.product()?)?;
+            } else if self.eat(b'-') {
+                value = value.checked_sub(self.product()?)?;
+            } else {
+                return Some(value);
+            }
+        }
+    }
+
+    fn product(&mut self) -> Option<i64> {
+        let mut value = self.term()?;
+        loop {
+            if self.eat(b'*') {
+                value = value.checked_mul(self.term()?)?;
+            } else if self.eat(b'/') {
+                value = value.checked_div(self.term()?)?;
+            } else if self.eat(b'%') {
+                value = value.checked_rem(self.term()?)?;
+            } else {
+                return Some(value);
+            }
+        }
+    }
+
+    fn term(&mut self) -> Option<i64> {
+        let value = if self.eat(b'-') {
+            self.term()?.checked_neg()?
+        } else if self.eat(b'+') {
+            self.term()?
+        } else if self.eat(b'(') {
+            let inner = self.sum()?;
+            if !self.eat(b')') {
+                return None;
+            }
+            inner
+        } else if self.eat(b'\'') {
+            let end = self.rest.iter().position(|b| *b == b'\'')?;
+            let inner = std::str::from_utf8(&self.rest[..end]).ok()?.trim().parse::<i64>().ok()?;
+            self.rest = &self.rest[end + 1..];
+            inner
+        } else {
+            let digits = self.rest.iter().take_while(|b| b.is_ascii_digit()).count();
+            let found = std::str::from_utf8(&self.rest[..digits]).ok()?.parse::<i64>().ok()?;
+            self.rest = &self.rest[digits..];
+            found
+        };
+        // An integer cast changes nothing here.
+        loop {
+            self.blank();
+            let Some(after) = self.rest.strip_prefix(b"::") else { return Some(value) };
+            let name = after.iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'_').count();
+            let cast = std::str::from_utf8(&after[..name]).ok()?.to_ascii_lowercase();
+            if !matches!(cast.as_str(), "bigint" | "int8" | "integer" | "int" | "int4" | "smallint" | "int2") {
+                return None;
+            }
+            self.rest = &after[name..];
+        }
+    }
 }
 
 /// The call `stmt` makes, `Some(Err)` for one with arguments that are no
@@ -325,6 +422,24 @@ pub(crate) async fn run(held: &Held, database: u64, call: Call, in_block: bool) 
 mod tests {
     use super::*;
 
+    /// `DISCARD ALL` lets go of the session's locks, as PostgreSQL's does: a
+    /// pool resets a connection with it, and the client that left held one
+    /// on the pooled connection until the pool restarted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn discard_all_releases_the_sessions_locks() {
+        use crate::pgwire::correlated_subquery_tests::pg_rows;
+        use crate::pgwire::owner_tests::{ok, session};
+        let db = crate::replication::test_support::in_memory_database().await;
+        let (mut a, mut b) = (session(&db), session(&db));
+        let try_lock = "SELECT pg_try_advisory_lock(880000 + 17)";
+        ok(&db, &mut a, "SELECT pg_advisory_lock(880017)").await;
+        ok(&db, &mut a, "SELECT pg_advisory_lock(880017)").await;
+        assert_eq!(pg_rows(&db, &mut b, try_lock).await[0][0].as_deref(), Some("f"));
+        ok(&db, &mut a, "DISCARD ALL").await;
+        assert_eq!(pg_rows(&db, &mut b, try_lock).await[0][0].as_deref(), Some("t"));
+        assert_eq!(pg_rows(&db, &mut a, try_lock).await[0][0].as_deref(), Some("f"));
+    }
+
     #[test]
     fn calls_are_read() {
         assert_eq!(call("SELECT pg_try_advisory_lock(12345)"), Some(Ok(Call::Lock { key: (false, 12345), xact: false, wait: false })));
@@ -335,6 +450,14 @@ mod tests {
         assert_eq!(call("select pg_advisory_unlock('7')"), Some(Ok(Call::Unlock((false, 7)))));
         assert_eq!(call("SELECT pg_advisory_unlock_all()"), Some(Ok(Call::UnlockAll)));
         assert_eq!(call("SELECT 1"), None);
+        // A key computed from integers, as PostgreSQL takes one.
+        assert_eq!(call("SELECT pg_try_advisory_lock(923456+1)"), Some(Ok(Call::Lock { key: (false, 923457), xact: false, wait: false })));
+        assert_eq!(call("SELECT pg_advisory_lock((7 * 100) % 13 - -2)"), Some(Ok(Call::Lock { key: (false, 13), xact: false, wait: true })));
+        assert_eq!(call("SELECT pg_advisory_unlock('42'::bigint + 1::int)"), Some(Ok(Call::Unlock((false, 43)))));
+        assert_eq!(call("SELECT pg_advisory_unlock(-9223372036854775807 - 1)"), Some(Ok(Call::Unlock((false, i64::MIN)))));
+        for bad in ["1 +", "9223372036854775807 + 1", "1 / 0", "now()", "1 2", "'a'", "1::text"] {
+            assert!(matches!(call(&format!("SELECT pg_advisory_lock({bad})")), Some(Err(_))), "{bad}");
+        }
         assert_eq!(
             call("SELECT get_lock('1667824628', '0') AS \"GET_LOCK(?, ?)\""),
             Some(Ok(Call::Named { name: "1667824628".into(), timeout: 0.0 }))
