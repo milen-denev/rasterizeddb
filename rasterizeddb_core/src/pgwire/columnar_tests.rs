@@ -539,6 +539,13 @@ async fn an_analytics_table_keeps_its_row_group_size() {
     let rows: i64 = rows.parse().unwrap();
     // (The last rows wait in the row file until there are enough of them.)
     assert!(rows >= 18_000 && groups >= 9, "{rows} rows in {groups} row groups");
+    // The catalogue lists the settings; a plain table has none.
+    let listed = one(&db, &mut s, "SELECT array_to_string(reloptions, ',') FROM pg_class WHERE relname = 'rg'").await;
+    for setting in ["analytics=true", "row_group_size=2048", "column_only_after=1 day"] {
+        assert!(listed.contains(setting), "reloptions of rg: {listed}");
+    }
+    let plain = one(&db, &mut s, "SELECT count(*) FROM pg_class WHERE relname = 'rr' AND reloptions IS NULL").await;
+    assert_eq!(plain, "1");
 }
 
 /// A database on disk, for what moves a table to a store.

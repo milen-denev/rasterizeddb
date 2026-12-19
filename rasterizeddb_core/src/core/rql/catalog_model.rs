@@ -1676,6 +1676,12 @@ pub(crate) async fn build_model(
             rel.rls = crate::core::rql::policies::rls_state(rows, &rel.name);
         }
     }
+    // An analytics table's settings, after its row compression.
+    for (name, settings) in Box::pin(crate::core::rql::declared_partitions::analytics_settings(database, tx)).await {
+        if let Some(rel) = rels.iter_mut().find(|r| r.name.eq_ignore_ascii_case(&name)) {
+            rel.options.extend(settings);
+        }
+    }
     let memberships = memberships(&acl, &roles);
     let grants = grants(&acl, &rels);
     let column_grants = column_grants(&acl, &rels, &grants);

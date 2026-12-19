@@ -1564,6 +1564,21 @@ fn split_keys(stored: &str) -> Vec<String> {
     stored.split('\n').map(str::to_string).collect()
 }
 
+/// Each analytics table with its settings as `name=value`
+/// ([`Options::listed`]): what `pg_class.reloptions` shows for it.
+pub(crate) async fn analytics_settings(database: &Arc<Database>, tx: Option<TxId>) -> Vec<(String, Vec<String>)> {
+    if !database.has_table(PART_TABLE) {
+        return Vec::new();
+    }
+    let sql = format!("SELECT name, bound FROM {PART_TABLE} WHERE parent = ''");
+    let Ok(found) = rows(database, &sql, tx).await else { return Vec::new() };
+    found
+        .into_iter()
+        .filter(|r| r.len() == 2)
+        .filter_map(|r| Options::decode(&r[1]).map(|o| (r[0].clone(), o.listed())))
+        .collect()
+}
+
 /// The parent of the partition `name`, if it is one.
 pub async fn parent_of(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<Option<String>, String> {
     if !database.has_table(PART_TABLE) {
