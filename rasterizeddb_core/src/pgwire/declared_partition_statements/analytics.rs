@@ -59,6 +59,10 @@ impl Own {
                 _ => engine(message),
             });
         }
+        // (A `COMMIT` that failed: the session is left clean.)
+        if let Some((code, message)) = crate::pgwire::view_statements::error_in(sink.get_ref()) {
+            return Err(if code.is_empty() || code == "XX000" { engine(message) } else { (code, message) });
+        }
         Ok(())
     }
 

@@ -20,6 +20,35 @@ fn last_command_tag(bytes: &[u8]) -> String {
     tag
 }
 
+/// The first `ErrorResponse` in a run's output: its SQLSTATE and message.
+///
+/// A `COMMIT` that fails answers with one and leaves the session clean (no
+/// failed statement, no block), so a caller that ran the `COMMIT` itself
+/// and asks the session alone is told nothing went wrong.
+pub(super) fn error_in(bytes: &[u8]) -> Option<(String, String)> {
+    let mut at = 0;
+    while at + 5 <= bytes.len() {
+        let kind = bytes[at];
+        let len = u32::from_be_bytes([bytes[at + 1], bytes[at + 2], bytes[at + 3], bytes[at + 4]]) as usize;
+        let end = (at + 1 + len).min(bytes.len());
+        if kind == b'E' {
+            let (mut code, mut message) = (String::new(), String::new());
+            let mut fields = bytes[(at + 5).min(end)..end].split(|b| *b == 0);
+            while let Some(field) = fields.next().filter(|f| !f.is_empty()) {
+                let text = String::from_utf8_lossy(&field[1..]).into_owned();
+                match field[0] {
+                    b'C' => code = text,
+                    b'M' => message = text,
+                    _ => {}
+                }
+            }
+            return Some((code, message));
+        }
+        at = end.max(at + 5);
+    }
+    None
+}
+
 /// Runs `sql` through this session's own statement path, for a view
 /// statement: its output goes nowhere, and a failure comes back as its
 /// message, already recorded on the session (a block already failed by it)
@@ -37,6 +66,9 @@ pub(super) async fn run_internal(database: &Arc<Database>, state: &mut SessionSt
     ran?;
     if state.statement_failed {
         return Ok(Err(state.statement_error.clone().unwrap_or_else(|| "statement failed".to_string())));
+    }
+    if let Some((_, message)) = error_in(sink.get_ref()) {
+        return Ok(Err(message));
     }
     Ok(Ok(last_command_tag(sink.get_ref())))
 }

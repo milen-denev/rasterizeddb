@@ -991,3 +991,25 @@ async fn a_rolled_back_alter_keeps_a_column_only_tables_rows() {
         alike(&db, &mut s, "ar", &["ao", "ac"], QUERIES).await;
     }
 }
+
+/// A load whose own COMMIT fails is reported failed. The session is left
+/// clean by a failed COMMIT (no failed statement, no block), and the load,
+/// which ran the COMMIT itself, answered `INSERT 0 n` over rows that were
+/// never committed: under certified replication, every load into a
+/// column-only table, which has no key to certify.
+///
+/// Mutation: `view_statements::run_internal` does not look for an
+/// `ErrorResponse`; the load reports its rows.
+#[tokio::test]
+async fn a_load_whose_commit_fails_is_reported_failed() {
+    let (_dir, db) = on_disk("colcommit").await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE lc (id BIGINT NOT NULL, n INT) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO lc VALUES (1, 1)").await;
+    crate::core::wal::test_hooks::FAIL_LOG_SYNC.with(|f| f.set(Some(5)));
+    let answer = send(&db, &mut s, "INSERT INTO lc SELECT g, g FROM generate_series(10, 300) g").await;
+    let armed = crate::core::wal::test_hooks::FAIL_LOG_SYNC.with(|f| f.take());
+    assert!(armed.is_none(), "the sync ran on another thread, so nothing was failed");
+    let message = answer.expect_err("a load reported its rows over a COMMIT that failed");
+    assert!(message.contains("could not commit"), "{message}");
+}
