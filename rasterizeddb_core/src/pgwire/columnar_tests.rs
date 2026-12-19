@@ -1706,4 +1706,10 @@ async fn a_series_in_a_select_list_repeats_its_row() {
         rows(&[&["2026-01-01"], &["2026-01-02"], &["2026-01-03"]])
     );
     assert_eq!(rows_or_error(&db, &mut s, "SELECT n, generate_series(1, n) g FROM sr WHERE n > 1 ORDER BY n, g LIMIT 3").await, rows(&[&["2", "1"], &["2", "2"], &["3", "1"]]));
+    // `unnest` there, beside a column named `n` (its expansion's position
+    // column was `n` too: "column 'n' is ambiguous").
+    assert_eq!(
+        rows_or_error(&db, &mut s, "SELECT n, unnest(ARRAY[a, b]) FROM sr ORDER BY 1, 2").await,
+        rows(&[&["1", "1"], &["1", "3"], &["2", "5"], &["2", "6"], &["3", "2"], &["3", "4"]])
+    );
 }
