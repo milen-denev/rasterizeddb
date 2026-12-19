@@ -1455,3 +1455,7 @@ mod lazy_crash_tests;
 
 #[path = "one_sync_crash_tests.rs"]
 mod one_sync_crash_tests;
+
+#[cfg(feature = "columnar")]
+#[path = "columnar_crash_tests.rs"]
+mod columnar_crash_tests;
