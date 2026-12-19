@@ -534,10 +534,21 @@ async fn an_analytics_table_keeps_its_row_group_size() {
     // 20,000 rows in groups of at most 2,048 are ten groups or more.
     super::declared_partition_statements::analytics::pass_now(&db).await;
     alike(&db, &mut s, "rr", &["rg"], &["SELECT count(*), sum(v), min(ts), max(ts), count(DISTINCT k) FROM {t}"]).await;
-    let groups: i64 = one(&db, &mut s, "SELECT sum(row_groups) FROM pg_rdb_columnar_partitions WHERE table_name = 'rg'").await.parse().unwrap();
-    let rows = one(&db, &mut s, "SELECT sum(rows_in_columns) FROM pg_rdb_columnar_partitions WHERE table_name = 'rg'").await;
-    let rows: i64 = rows.parse().unwrap();
-    // (The last rows wait in the row file until there are enough of them.)
+    // The pass makes the old partitions column-only, and their rows are
+    // moved into row groups behind it: waited for, both read at once (read
+    // apart on a slow machine, the rows were counted after the move and the
+    // groups before it).
+    let figures = "SELECT sum(rows_in_columns) || ' ' || sum(row_groups) FROM pg_rdb_columnar_partitions WHERE table_name = 'rg'";
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let (rows, groups) = loop {
+        let both = one(&db, &mut s, figures).await;
+        let (rows, groups) = both.split_once(' ').map(|(r, g)| (r.parse::<i64>().unwrap(), g.parse::<i64>().unwrap())).unwrap();
+        // (The last rows wait in the row file until there are enough of them.)
+        if rows >= 18_000 && groups >= 9 || std::time::Instant::now() > deadline {
+            break (rows, groups);
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
     assert!(rows >= 18_000 && groups >= 9, "{rows} rows in {groups} row groups");
     // The catalogue lists the settings; a plain table has none.
     let listed = one(&db, &mut s, "SELECT array_to_string(reloptions, ',') FROM pg_class WHERE relname = 'rg'").await;
@@ -1081,3 +1092,61 @@ async fn kinds_of(db: &Arc<Database>, parent: &str) -> (usize, usize) {
         .count();
     (loaded.partitions.len(), only)
 }
+
+/// What the Data Platform pages ask of a column-only analytics table split
+/// by tenant (sec_direct_engine's `sec_event`): time bounds by
+/// `to_timestamp`, hour buckets by `floor` of the epoch, `ILIKE`, inet
+/// containment and keyset paging by a row comparison. Each was refused
+/// (0A000) once a partition had rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_data_platform_reads_of_a_column_only_table_answer_as_a_row_table() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let columns = "ts TIMESTAMPTZ NOT NULL, event_id UUID NOT NULL, tenant_id TEXT NOT NULL, message TEXT, find_title TEXT, \
+                   net_src_ip INET, event_count INT, sample_rate INT";
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE se ({columns}) WITH (partition_interval = '1 month', partition_by = 'tenant_id', partitions = 16, row_group_size = 2048, column_only_after = '0')")).await;
+    ok(&db, &mut s, &format!("CREATE TABLE sr ({columns})")).await;
+    for t in ["se", "sr"] {
+        ok(
+            &db,
+            &mut s,
+            &format!(
+                "INSERT INTO {t} SELECT TIMESTAMPTZ '2026-12-12 00:00:00+00' + (i * 97 || ' seconds')::interval, \
+                 md5(i::text)::uuid, 't' || (i % 5), CASE WHEN i % 7 = 0 THEN NULL ELSE 'Alert ' || i || CASE WHEN i % 3 = 0 THEN ' SCAN' ELSE ' login' END END, \
+                 'Find ' || (i % 11), ('10.' || (i % 3) * 100 || '.' || (i % 250) || '.' || (i % 200))::inet, \
+                 CASE WHEN i % 4 = 0 THEN NULL ELSE i % 9 END, CASE WHEN i % 5 = 0 THEN NULL ELSE 2 END \
+                 FROM generate_series(1, 6000) i"
+            ),
+        )
+        .await;
+    }
+    let w = "ts >= '2026-12-12T00:00:00Z'::timestamptz AND ts < '2026-12-20T00:00:00Z'::timestamptz";
+    let queries: Vec<String> = [
+        "SELECT count(*) FROM {t} WHERE ts >= to_timestamp(1797000000) AND ts < to_timestamp(1797400000.5)".to_string(),
+        "SELECT count(*), min(ts) FROM {t} WHERE ts = to_timestamp(1797000000 + 97 * 60)".to_string(),
+        format!("SELECT (floor((extract(epoch FROM ts) - 1797000000) / 10800.0))::bigint AS b, coalesce(sum((coalesce(event_count,1)::bigint * coalesce(sample_rate,1)::bigint)),0)::double precision FROM {{t}} WHERE {w} GROUP BY 1 ORDER BY 1"),
+        format!("SELECT (floor(extract(epoch FROM ts) / 3600.0))::bigint AS h, count(*) FROM {{t}} WHERE {w} GROUP BY 1 ORDER BY 1"),
+        format!("SELECT (ceil(extract(epoch FROM ts) / 3600.0))::bigint AS h, count(*) FROM {{t}} WHERE {w} GROUP BY 1 ORDER BY 1"),
+        format!("SELECT count(*) FROM {{t}} WHERE {w} AND (message ILIKE '%scan%' OR find_title ILIKE '%D 1%')"),
+        format!("SELECT count(*) FROM {{t}} WHERE {w} AND message NOT ILIKE 'alert 1%'"),
+        format!("SELECT count(*) FROM {{t}} WHERE {w} AND net_src_ip::text LIKE '10.100.%'"),
+        format!("SELECT count(*) FROM {{t}} WHERE {w} AND net_src_ip <<= '10.0.0.0/8'::inet"),
+        format!("SELECT count(*) FROM {{t}} WHERE {w} AND net_src_ip <<= '10.100.0.0/16'::inet"),
+        format!("SELECT count(*) FROM {{t}} WHERE {w} AND net_src_ip << '10.200.7.0/24'"),
+        format!("SELECT event_id::text, ts FROM {{t}} WHERE {w} AND (ts, event_id) < ('2026-12-17T14:00:00Z'::timestamptz, 'e93028bd-c1aa-cdfb-3687-181f2031765d'::uuid) ORDER BY ts DESC, event_id DESC LIMIT 5"),
+        format!("SELECT event_id::text, ts FROM {{t}} WHERE {w} AND (ts, event_id) >= ('2026-12-17T14:00:00Z'::timestamptz, 'e93028bd-c1aa-cdfb-3687-181f2031765d'::uuid) ORDER BY ts, event_id LIMIT 5"),
+        format!("SELECT count(*) FROM {{t}} WHERE {w} AND (ts < to_timestamp(1797500000) OR (ts = to_timestamp(1797500000) AND event_id < '45c48cce-2e2d-7fbd-ea1a-fc51c7c6ad26'::uuid))"),
+    ]
+    .into_iter()
+    .collect();
+    let queries: Vec<&str> = queries.iter().map(String::as_str).collect();
+    let before = crate::core::columnar::exec::ANSWERED.load(std::sync::atomic::Ordering::Relaxed);
+    alike(&db, &mut s, "sr", &["se"], &queries).await;
+    // Answered by the columnar engine, not refused and not left to the row
+    // executor.
+    let answered = crate::core::columnar::exec::ANSWERED.load(std::sync::atomic::Ordering::Relaxed) - before;
+    assert!(answered >= queries.len() as u64, "{answered} of {} answered by the columnar engine", queries.len());
+    // A row of a row comparison that is no comparison stays refused.
+    failed(&db, &mut s, "SELECT (ts, event_id) FROM se").await;
+}
+

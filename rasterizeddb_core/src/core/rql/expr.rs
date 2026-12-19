@@ -1423,6 +1423,11 @@ pub(crate) fn array_constructor_body(text: &str) -> Option<&str> {
 /// outside parentheses and quotes.
 fn top_level_comparison(text: &str) -> bool {
     let bytes = text.as_bytes();
+    // A comparison inside a `CASE` block is that block's own: `'A' || CASE
+    // WHEN v = 2 THEN … END` is a string, and read as a condition it was
+    // refused ("is not a comparison").
+    let nesting = text.contains(['=', '<', '>', '!']).then(|| Nesting::of(text));
+    let outside_case = |at: usize| nesting.as_ref().is_none_or(|n| n.top_level(at));
     let mut depth = 0usize;
     let mut i = 0;
     while i < bytes.len() {
@@ -1433,7 +1438,7 @@ fn top_level_comparison(text: &str) -> bool {
             }
             b'(' | b'[' => depth += 1,
             b')' | b']' => depth = depth.saturating_sub(1),
-            b'=' | b'<' | b'>' if depth == 0 => {
+            b'=' | b'<' | b'>' if depth == 0 && outside_case(i) => {
                 // Not `->`, `->>`, `=>`, `<@`, `@>`, `<<`, `>>`.
                 let prev = i.checked_sub(1).map(|p| bytes[p]);
                 let next = bytes.get(i + 1).copied();
@@ -1444,7 +1449,7 @@ fn top_level_comparison(text: &str) -> bool {
                     return true;
                 }
             }
-            b'!' if depth == 0 && bytes.get(i + 1) == Some(&b'=') => return true,
+            b'!' if depth == 0 && bytes.get(i + 1) == Some(&b'=') && outside_case(i) => return true,
             _ => {}
         }
         i += 1;
@@ -11019,6 +11024,22 @@ mod tests {
             Some(3)
         );
         assert!(eval(&parse("MOD(v, 0)", &s).unwrap(), &r, &s).is_err());
+    }
+
+    /// An arm that joins a string to a nested `CASE` is a string: the
+    /// nested block's `=` made the arm read as a condition, and the item
+    /// was refused.
+    #[test]
+    fn a_case_arm_holding_a_nested_case_is_a_value() {
+        let s = schema();
+        let e = parse("CASE WHEN v = 1 THEN 'q' ELSE 'A' || CASE WHEN v = 2 THEN 'x' ELSE 'y' END END", &s).unwrap();
+        let text = |v: i32| match eval(&e, &row_with(Some(v), ""), &s).unwrap() {
+            Value::Data { bytes, .. } => String::from_utf8(bytes.to_vec()).unwrap(),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!([text(1), text(2), text(3)], ["q", "Ax", "Ay"]);
+        // A comparison that is the arm itself still is one.
+        assert!(parse("CASE WHEN v = 1 THEN v = 2 ELSE false END", &s).is_ok());
     }
 
     #[test]

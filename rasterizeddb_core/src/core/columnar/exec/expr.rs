@@ -112,6 +112,10 @@ pub enum Func {
     Least,
     /// `date_trunc` of a timestamp.
     Trunc(Unit),
+    /// `to_timestamp(seconds)`: the instant so many seconds after 1970.
+    ToTimestamp,
+    /// inet containment: `a <<= b` (`strict`: `<<`); `reversed`: `>>=`/`>>`.
+    InetWithin { strict: bool, reversed: bool },
 }
 
 /// What `date_trunc` cuts to.
@@ -347,12 +351,19 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             Ok(BE::new(K::InList(Box::new(x), values, *negated), Ty::Bool))
         }
         Expr::Like { expr, pattern, negated, case_insensitive } => {
-            let x = bind(expr, env)?;
-            if x.ty != Ty::Str || *case_insensitive {
-                return Err("LIKE on a non-string, or ILIKE".into());
+            let mut x = bind(expr, env)?;
+            if x.ty != Ty::Str {
+                // As its text, as PostgreSQL's `LIKE` on a value cast to it.
+                x = cast(x, Ty::Str).map_err(|_| "LIKE on a value with no text".to_string())?;
             }
             let p = bind(pattern, env)?;
             let K::Lit(Scalar::Str(p)) = &p.k else { return Err("LIKE with a non-constant pattern".into()) };
+            if *case_insensitive {
+                // ILIKE: both sides lowered.
+                let lowered = String::from_utf8_lossy(p).to_lowercase().into_bytes();
+                let x = BE::new(K::Func(Func::Lower, vec![x]), Ty::Str);
+                return Ok(BE::new(K::Like(Box::new(x), Like::compile(&lowered), *negated), Ty::Bool));
+            }
             Ok(BE::new(K::Like(Box::new(x), Like::compile(p), *negated), Ty::Bool))
         }
         Expr::IsNull { expr, negated } => Ok(BE::new(K::IsNull(Box::new(bind(expr, env)?), *negated), Ty::Bool)),
@@ -460,6 +471,11 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                 "COALESCE" => Func::Coalesce,
                 "ROUND" => Func::Round,
                 "TRIM" | "BTRIM" => Func::Trim,
+                "TO_TIMESTAMP" if args.len() == 1 => Func::ToTimestamp,
+                "__INET_WITHIN_EQ" => Func::InetWithin { strict: false, reversed: false },
+                "__INET_WITHIN" => Func::InetWithin { strict: true, reversed: false },
+                "__INET_CONTAINS_EQ" => Func::InetWithin { strict: false, reversed: true },
+                "__INET_CONTAINS" => Func::InetWithin { strict: true, reversed: true },
                 n => return Err(format!("function {n}")),
             };
             let mut bound = args.iter().map(|a| bind(a, env)).collect::<Result<Vec<_>, String>>()?;
@@ -485,6 +501,8 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                 Func::Floor | Func::Ceil => match bound.iter().map(|b| b.ty).collect::<Vec<_>>()[..] {
                     [Ty::F64] => Ty::F64,
                     [Ty::Dec(_)] => Ty::Dec(0),
+                    // A quotient of decimals (`extract(epoch FROM ts) / 3600.0`).
+                    [Ty::Num] => Ty::Num,
                     _ => return Err("FLOOR or CEIL of this type".into()),
                 },
                 Func::Trunc(_) => {
@@ -514,6 +532,34 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                     Ty::Ts
                 }
                 Func::Abs => bound.first().map(|b| b.ty).ok_or("ABS()")?,
+                Func::ToTimestamp => {
+                    if !matches!(bound[0].ty, Ty::Int | Ty::Dec(_) | Ty::Num | Ty::F64) {
+                        return Err("TO_TIMESTAMP of a non-number".into());
+                    }
+                    let x = bound.remove(0);
+                    bound.push(cast(x, Ty::F64)?);
+                    db = Some(DbType::DATETIME);
+                    Ty::Ts
+                }
+                Func::InetWithin { .. } => {
+                    if bound.len() != 2 {
+                        return Err("inet containment arguments".into());
+                    }
+                    for b in &mut bound {
+                        if b.ty == Ty::Str
+                            && let K::Lit(Scalar::Str(text)) = &b.k
+                        {
+                            let parsed = std::str::from_utf8(text).ok().and_then(crate::core::value_codec::parse_inet);
+                            let bytes = parsed.ok_or("22P02: invalid input syntax for type inet")?;
+                            *b = BE::lit(Scalar::Str(bytes.to_vec()), Ty::Raw(Raw::Inet));
+                        }
+                        if !matches!(b.ty, Ty::Raw(Raw::Inet | Raw::Cidr)) {
+                            return Err("inet containment of a non-inet".into());
+                        }
+                    }
+                    db = Some(DbType::BOOL);
+                    Ty::Bool
+                }
                 Func::Round => match bound.first().map(|b| b.ty) {
                     Some(Ty::F64) if bound.len() == 1 => Ty::F64,
                     Some(Ty::Int | Ty::Dec(_) | Ty::Num) => {
@@ -561,7 +607,7 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                 Func::Abs => bound[0].db.clone(),
                 _ => db.unwrap_or(ty.db()),
             };
-            Ok(BE { k: K::Func(f, bound), ty, db })
+            Ok(BE { k: K::Func(f, bound), ty, db }.folded())
         }
         Expr::Function { name, .. } => Err(format!("aggregate {name} where none is allowed")),
         Expr::Window { .. } => Err("a window function where none is allowed".into()),
@@ -1928,6 +1974,31 @@ fn func1(f: Func, vals: &[V], i: usize) -> Result<Scalar, String> {
         (Func::Floor, Scalar::F64(x)) => Scalar::F64(x.floor()),
         (Func::Ceil, Scalar::F64(x)) => Scalar::F64(x.ceil()),
         (Func::Floor, Scalar::Dec(x)) => Scalar::Dec(x - x.rem_euclid(DEC_ONE)),
+        (Func::Floor | Func::Ceil, Scalar::Num(x)) => {
+            let overflow = "22003: value overflows numeric format";
+            let whole = x.trunc_places(0).ok_or(overflow)?;
+            let step = match (f, whole.cmp_value(x)) {
+                (Func::Floor, std::cmp::Ordering::Greater) => Some(-1),
+                (Func::Ceil, std::cmp::Ordering::Less) => Some(1),
+                _ => None,
+            };
+            Scalar::Num(match step {
+                Some(s) => whole.add(PgNum::int(s)).ok_or(overflow)?,
+                None => whole,
+            })
+        }
+        (Func::ToTimestamp, Scalar::F64(x)) => {
+            let micros = (x * 1_000_000.0).round();
+            if !micros.is_finite() || micros.abs() > 9.2e18 {
+                return Err("22008: timestamp out of range".into());
+            }
+            Scalar::Int(micros as i64)
+        }
+        (Func::InetWithin { strict, reversed }, Scalar::Str(a)) => {
+            let Scalar::Str(b) = vals[1].scalar(i) else { return Ok(Scalar::Null) };
+            let (inner, outer) = if reversed { (&b[..], &a[..]) } else { (&a[..], &b[..]) };
+            Scalar::Bool(inet_within(inner, outer, strict))
+        }
         (Func::Ceil, Scalar::Dec(x)) => Scalar::Dec(x + (-x).rem_euclid(DEC_ONE)),
         (Func::Round, x) => {
             let places = match vals.get(1).map(|v| v.scalar(i)) {
@@ -2439,4 +2510,28 @@ fn extract(f: Field, t: i64, is_ts: bool) -> i128 {
         Field::Epoch if is_ts => t,
         Field::Epoch => (day + PG_EPOCH_DAYS) * 86_400,
     }) as i128
+}
+
+/// Whether the network or address `inner` is inside `outer`
+/// (`value_codec::parse_inet`'s form: family, 16 address bytes, prefix
+/// length): of one family, with a prefix at least as long (`strict`:
+/// longer), and the same first `outer`-prefix bits.
+fn inet_within(inner: &[u8], outer: &[u8], strict: bool) -> bool {
+    if inner.len() < 18 || outer.len() < 18 || inner[0] != outer[0] {
+        return false;
+    }
+    let (bits_in, bits_out) = (inner[17] as usize, outer[17] as usize);
+    if bits_in < bits_out || strict && bits_in == bits_out {
+        return false;
+    }
+    let (a, b) = (&inner[1..17], &outer[1..17]);
+    let whole = bits_out / 8;
+    if a[..whole] != b[..whole] {
+        return false;
+    }
+    let rest = bits_out % 8;
+    rest == 0 || {
+        let mask = 0xFFu8 << (8 - rest);
+        a[whole] & mask == b[whole] & mask
+    }
 }

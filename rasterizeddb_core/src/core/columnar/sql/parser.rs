@@ -698,6 +698,14 @@ impl Parser {
         if negated {
             return Err("NOT before an unknown predicate".into());
         }
+        // inet containment: `a <<= b`, `a << b`, `a >>= b`, `a >> b`.
+        for (sym, name) in [("<<=", "__INET_WITHIN_EQ"), ("<<", "__INET_WITHIN"), (">>=", "__INET_CONTAINS_EQ"), (">>", "__INET_CONTAINS")] {
+            if self.peek().is_some_and(|t| t.is_sym(sym)) {
+                self.at += 1;
+                let r = self.concat()?;
+                return Ok(Expr::Function { name: name.into(), args: vec![l, r], distinct: false, star: false });
+            }
+        }
         let op = match self.peek() {
             Some(t) if t.is_sym("=") => BinOp::Eq,
             Some(t) if t.is_sym("<>") || t.is_sym("!=") => BinOp::Ne,
@@ -712,6 +720,9 @@ impl Parser {
             return Err("quantified comparison".into());
         }
         let r = self.concat()?;
+        if let (Some(left), Some(right)) = (row_of(&l), row_of(&r)) {
+            return row_comparison(op, left, right);
+        }
         Ok(Expr::Binary { op, left: l.boxed(), right: r.boxed() })
     }
 
@@ -844,7 +855,13 @@ impl Parser {
                 }
                 let e = self.expr()?;
                 if self.peek().is_some_and(|t| t.is_sym(",")) {
-                    return Err("row constructor".into());
+                    // A row, which only a comparison with another takes.
+                    let mut items = vec![e];
+                    while self.eat_sym(",") {
+                        items.push(self.expr()?);
+                    }
+                    self.expect_sym(")")?;
+                    return Ok(Expr::Function { name: ROW.into(), args: items, distinct: false, star: false });
                 }
                 self.expect_sym(")")?;
                 Ok(e)
@@ -1250,4 +1267,49 @@ mod tests {
             assert!(parse_query(sql).is_err(), "{sql}");
         }
     }
+}
+
+/// The name a row constructor `(a, b)` is parsed as, until a comparison
+/// spells it out; anywhere else it is a function no one knows.
+const ROW: &str = "__ROW";
+
+fn row_of(e: &Expr) -> Option<&[Expr]> {
+    match e {
+        Expr::Function { name, args, .. } if name == ROW => Some(args),
+        _ => None,
+    }
+}
+
+/// `(a, b) < (x, y)` as PostgreSQL compares rows: by the first pair that
+/// differs, `a < x OR (a = x AND b < y)`; NULL where that is decided by a
+/// NULL.
+fn row_comparison(op: BinOp, left: &[Expr], right: &[Expr]) -> Result<Expr, String> {
+    if left.len() != right.len() || left.is_empty() {
+        return Err("rows of different lengths compared".into());
+    }
+    let bin = |op, l: &Expr, r: &Expr| Expr::Binary { op, left: l.clone().boxed(), right: r.clone().boxed() };
+    let pairs: Vec<(&Expr, &Expr)> = left.iter().zip(right).collect();
+    Ok(match op {
+        BinOp::Eq | BinOp::Ne => {
+            let joined = if op == BinOp::Eq { BinOp::And } else { BinOp::Or };
+            let mut it = pairs.iter().map(|(l, r)| bin(op, l, r));
+            let first = it.next().expect("not empty");
+            it.fold(first, |acc, e| Expr::Binary { op: joined, left: acc.boxed(), right: e.boxed() })
+        }
+        BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+            let strict = match op {
+                BinOp::Le => BinOp::Lt,
+                BinOp::Ge => BinOp::Gt,
+                o => o,
+            };
+            let (last_l, last_r) = pairs[pairs.len() - 1];
+            let mut out = bin(op, last_l, last_r);
+            for (l, r) in pairs[..pairs.len() - 1].iter().rev() {
+                let tie = Expr::Binary { op: BinOp::And, left: bin(BinOp::Eq, l, r).boxed(), right: out.boxed() };
+                out = Expr::Binary { op: BinOp::Or, left: bin(strict, l, r).boxed(), right: tie.boxed() };
+            }
+            out
+        }
+        _ => return Err("this comparison of rows".into()),
+    })
 }
