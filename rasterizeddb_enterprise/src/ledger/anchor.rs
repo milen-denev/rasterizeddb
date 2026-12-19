@@ -173,6 +173,49 @@ pub fn note_append(store_key: &str, chain: &Arc<Mutex<Chain>>, hash: Hash) {
     }
 }
 
+/// At open: the chain's head anchored to every sink not holding it yet. A
+/// sink set after the last entry was written (`RDB_LEDGER_ANCHORS` added to
+/// a running service) otherwise anchors nothing until the next entry. What
+/// each sink holds already is read first, so a restart writes nothing new.
+pub fn note_open(store_key: &str, chain: &Arc<Mutex<Chain>>) {
+    let (seq, head) = {
+        let c = chain.lock();
+        (c.seq, c.head)
+    };
+    let sinks = sinks_of(store_key);
+    if seq == 0 || sinks.is_empty() {
+        return;
+    }
+    let mut behind = false;
+    for sink in &sinks {
+        // What the sink holds is the truth at open; what this process
+        // remembers only where the sink cannot be read.
+        let held = read_sink(sink, store_key).map(|v| v.iter().map(|(n, _, _)| *n).max().unwrap_or(0));
+        let mut s = states().lock();
+        let st = s.entry(store_key.to_string()).or_default();
+        let mark = st.anchored.entry(sink.clone()).or_insert(0);
+        if let Ok(held) = held {
+            *mark = held;
+        }
+        behind |= *mark < seq;
+    }
+    if !behind {
+        return;
+    }
+    {
+        let mut s = states().lock();
+        let st = s.entry(store_key.to_string()).or_default();
+        if st.pending.is_none_or(|(p, _, _)| p < seq) {
+            st.pending = Some((seq, head, Instant::now()));
+        }
+    }
+    if sync_mode() {
+        anchor_now(store_key);
+    } else {
+        start_worker();
+    }
+}
+
 fn start_worker() {
     WORKER.get_or_init(|| {
         let _ = std::thread::Builder::new().name("rdb-ledger-anchor".into()).spawn(|| loop {
@@ -265,8 +308,13 @@ fn write(sink: &str, store_key: &str, seq: u64, head: &Hash, text: &str) -> Resu
         let dir = PathBuf::from(path).join(store_dir_name(store_key));
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let file = dir.join(&name);
-        // Never over an existing anchor.
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&file).map_err(|e| e.to_string())?;
+        // Never over an existing anchor. One of this name is this entry's
+        // (its seq and head are the name), written by an earlier run.
+        let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).open(&file) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+        };
         f.write_all(text.as_bytes()).and_then(|()| f.sync_all()).map_err(|e| e.to_string())?;
         if let Ok(d) = std::fs::File::open(&dir) {
             let _ = d.sync_all();

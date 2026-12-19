@@ -178,6 +178,38 @@ async fn ledger_tables_and_vaults() {
     let report = lines(&c, "VERIFY LEDGER").await;
     assert!(intact(&report), "{report:#?}");
 
+    // --- reopening ---------------------------------------------------------------
+    // The head is anchored already: a restart writes no anchor of its own
+    // and refuses no write.
+    drop(c);
+    db.shutdown().await.unwrap();
+    let anchor_files = |dir: &std::path::Path| -> Vec<std::path::PathBuf> {
+        let mut out = Vec::new();
+        for store in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            for f in std::fs::read_dir(store.path()).into_iter().flatten().flatten() {
+                out.push(f.path());
+            }
+        }
+        out
+    };
+    let held = anchor_files(&anchors).len();
+    assert!(held > 0, "no anchor after the writes");
+    let db = Builder::open(&data).worker_threads(2).allow_unauthenticated_loopback(true).start().await.unwrap();
+    let c = db.connect().await.unwrap();
+    assert_eq!(anchor_files(&anchors).len(), held, "a restart wrote an anchor of a head already held");
+    let report = lines(&c, "VERIFY LEDGER pay").await;
+    assert!(intact(&report), "{report:#?}");
+    // A sink that holds nothing yet (as one set after the last entry was
+    // written) is given the head at open, not only at the next entry.
+    drop(c);
+    db.shutdown().await.unwrap();
+    std::fs::remove_dir_all(&anchors).unwrap();
+    let db = Builder::open(&data).worker_threads(2).allow_unauthenticated_loopback(true).start().await.unwrap();
+    let c = db.connect().await.unwrap();
+    assert_eq!(anchor_files(&anchors).len(), 1, "the head was not anchored at open");
+    let report = lines(&c, "VERIFY LEDGER pay").await;
+    assert!(report.iter().any(|l| l.starts_with("OK        anchor")), "{report:#?}");
+
     // --- tampering -------------------------------------------------------------
     drop(c);
     db.shutdown().await.unwrap();
