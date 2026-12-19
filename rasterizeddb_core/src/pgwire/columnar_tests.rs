@@ -1436,6 +1436,16 @@ async fn a_statement_the_engine_declines_on_a_column_only_table_runs_over_a_copy
         "SELECT count(*) FROM {t} WHERE tenant_id <> ALL(ARRAY['t0']) AND message !~ 'login'",
         "SELECT to_char(d, 'Mon DD YYYY'), to_char(ts, 'YYYY-MM-DD\"T\"HH24:MI'), count(*) FROM {t} GROUP BY 1, 2 ORDER BY 1, 2 LIMIT 20",
     ];
+    // The engine's own since: date_bin, date - date, AT TIME ZONE 'UTC',
+    // CURRENT_DATE.
+    let own = [
+        "SELECT date_bin(interval '15 minutes', ts, TIMESTAMPTZ '2026-12-01 00:07:00+00') b, count(*), sum(n) FROM {t} GROUP BY 1 ORDER BY 1 LIMIT 8",
+        "SELECT date_bin('1 day', ts, TIMESTAMP '2001-01-01 06:00:00') b, count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT d - DATE '2026-12-01' AS days, count(*) FROM {t} GROUP BY 1 ORDER BY 1 LIMIT 6",
+        "SELECT (ts AT TIME ZONE 'UTC')::text, ts AT TIME ZONE 'utc' FROM {t} WHERE n < 4 ORDER BY n",
+        "SELECT count(*) FROM {t} WHERE d < CURRENT_DATE AND d - CURRENT_DATE < 100000",
+    ];
+    alike(&db, &mut s, "fr", &["fc"], &own).await;
     let before = crate::core::columnar::exec::DECLINED.load(std::sync::atomic::Ordering::Relaxed);
     alike(&db, &mut s, "fr", &["fc"], &queries).await;
     // PostgreSQL's own error, not the engine's refusal.
@@ -1568,4 +1578,24 @@ async fn a_join_groups_by_an_expression_and_a_row_is_counted_distinct() {
         rows_or_error(&db, &mut s, "SELECT kind, count(DISTINCT (tenant_id, kind)) FROM ge WHERE id <= 200 GROUP BY kind ORDER BY kind").await,
         rows(&[&["k0", "5"], &["k1", "5"], &["k2", "5"]])
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn zz_native_probe() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE ANALYTICS TABLE np (ts TIMESTAMPTZ NOT NULL, n INT, d DATE) WITH (partition_interval = '1 month', row_group_size = 1024, column_only_after = '0')").await;
+    ok(&db, &mut s, "INSERT INTO np SELECT TIMESTAMPTZ '2026-12-12 00:00:00+00' + (i * 613 || ' seconds')::interval, i, DATE '2026-12-01' + (i % 40) FROM generate_series(1, 3000) i").await;
+    for q in [
+        "SELECT date_bin(interval '15 minutes', ts, TIMESTAMPTZ '2026-12-01 00:07:00+00') b, count(*) FROM np GROUP BY 1 ORDER BY 1 LIMIT 3",
+        "SELECT d - DATE '2026-12-01' AS days, count(*) FROM np GROUP BY 1 ORDER BY 1 LIMIT 3",
+        "SELECT ts AT TIME ZONE 'UTC' FROM np WHERE n < 3 ORDER BY n",
+        "SELECT count(*) FROM np WHERE d < CURRENT_DATE",
+    ] {
+        let before = crate::core::columnar::exec::DECLINED.load(std::sync::atomic::Ordering::Relaxed);
+        let r = rows_or_error(&db, &mut s, q).await;
+        let after = crate::core::columnar::exec::DECLINED.load(std::sync::atomic::Ordering::Relaxed);
+        eprintln!("NATIVE declined={} {q}\n   -> {:?}", after - before, r);
+    }
 }

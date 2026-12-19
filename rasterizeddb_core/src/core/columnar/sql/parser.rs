@@ -831,6 +831,22 @@ impl Parser {
             let ty = self.type_name()?;
             e = cast_expr(e, ty)?;
         }
+        // `ts AT TIME ZONE 'UTC'`: every session's zone is UTC, so the
+        // instant and the wall-clock time are the same microseconds, read
+        // the other way. Another zone is left to the row executor.
+        if self.is_kw("AT") && self.toks.get(self.at + 1).is_some_and(|t| matches!(t, Tok::Word(w) if w.eq_ignore_ascii_case("TIME"))) {
+            self.at += 1;
+            self.expect_kw("TIME")?;
+            self.expect_kw("ZONE")?;
+            let zone = match self.next()? {
+                Tok::Str(z) => z,
+                t => return Err(format!("AT TIME ZONE {t:?}")),
+            };
+            if !["utc", "etc/utc", "gmt", "etc/gmt", "z", "zulu", "+00", "+00:00", "uct", "universal"].contains(&zone.trim().to_ascii_lowercase().as_str()) {
+                return Err("AT TIME ZONE of a zone other than UTC".into());
+            }
+            e = Expr::Function { name: "__AT_UTC".into(), args: vec![e], distinct: false, star: false };
+        }
         if self.is_kw("COLLATE") || self.is_kw("AT") {
             return Err("COLLATE / AT TIME ZONE".into());
         }
@@ -919,6 +935,9 @@ impl Parser {
                         return Ok(Expr::Literal(if up == "DATE" { Literal::Date(s) } else { Literal::Timestamp(s) }));
                     }
                     "INTERVAL" => return self.interval(),
+                    "CURRENT_DATE" | "CURRENT_TIMESTAMP" | "LOCALTIMESTAMP" if !self.peek().is_some_and(|t| t.is_sym("(")) => {
+                        return Ok(Expr::Function { name: up, args: vec![], distinct: false, star: false });
+                    }
                     "CASE" => return self.case(),
                     "EXISTS" => {
                         self.expect_sym("(")?;

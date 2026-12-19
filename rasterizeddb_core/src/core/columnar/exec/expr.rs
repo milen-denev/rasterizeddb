@@ -511,6 +511,19 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             if name == "TIME_BUCKET" {
                 return time_bucket(args, env);
             }
+            if name == "DATE_BIN" {
+                return date_bin(args, env);
+            }
+            if name == "__AT_UTC" {
+                let [x] = &args[..] else { return Err("AT TIME ZONE arguments".into()) };
+                let x = bind(x, env)?;
+                if x.ty != Ty::Ts {
+                    return Err("AT TIME ZONE of this type".into());
+                }
+                // timestamptz gives timestamp, and timestamp timestamptz.
+                let db = if x.db == DbType::DATETIME { DbType::TIMESTAMP } else { DbType::DATETIME };
+                return Ok(BE { db, ..x });
+            }
             // The statement's clock: one value for every row, as the row
             // executor gives.
             if args.is_empty() {
@@ -518,6 +531,14 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                 let us = match name.as_str() {
                     "NOW" | "TRANSACTION_TIMESTAMP" | "CURRENT_TIMESTAMP" => Some(statement_clock::transaction_us()),
                     "STATEMENT_TIMESTAMP" => Some(statement_clock::statement_us()),
+                    "LOCALTIMESTAMP" => {
+                        return Ok(BE { k: K::Lit(Scalar::Int(statement_clock::transaction_us())), ty: Ty::Ts, db: DbType::TIMESTAMP });
+                    }
+                    // The day in the session's zone, UTC.
+                    "CURRENT_DATE" => {
+                        let day = statement_clock::transaction_us().div_euclid(DAY_US) - PG_EPOCH_DAYS;
+                        return Ok(BE { k: K::Lit(Scalar::Int(day)), ty: Ty::Date, db: DbType::DATE });
+                    }
                     _ => None,
                 };
                 if let Some(us) = us {
@@ -1189,6 +1210,11 @@ fn binary(op: BinOp, l: BE, r: BE) -> Result<BE, String> {
         BinOp::Mod => Arith::Mod,
         _ => unreachable!(),
     };
+    // date - date: the days between, an integer.
+    if l.ty == Ty::Date && r.ty == Ty::Date && a == Arith::Sub {
+        let days = |b: BE| BE { ty: Ty::Int, db: DbType::I32, ..b };
+        return arith(a, days(l), days(r));
+    }
     // date ± integer: a date that many days on.
     if l.ty == Ty::Date && matches!(a, Arith::Add | Arith::Sub) && r.ty == Ty::Int {
         if let K::Lit(Scalar::Int(n)) = r.k {
@@ -1631,7 +1657,13 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
                     }
                     V::Const(s, e.ty, e.db.clone())
                 }
-                V::Col(c) => {
+                V::Col(mut c) => {
+                    // A timestamp's text follows the type it was bound as:
+                    // `ts AT TIME ZONE 'UTC'` reads a timestamptz column as a
+                    // timestamp, shown with no zone.
+                    if x.ty == Ty::Ts && c.ty == Ty::Ts {
+                        c.db = x.db.clone();
+                    }
                     let mut c = cast_col(c, e.ty)?;
                     if let Data::I64(v) = &c.data
                         && e.ty == Ty::Int
@@ -2014,6 +2046,33 @@ fn time_bucket(args: &[Expr], env: &mut dyn Env) -> Result<BE, String> {
     let db = x.db.clone();
     let b = BE { k: K::Func(Func::Trunc(unit), vec![x]), ty: Ty::Ts, db };
     if date { cast(b, Ty::Date) } else { Ok(b) }
+}
+
+/// `date_bin(stride, at, origin)`: the start of the stride, counted from
+/// `origin`, that `at` falls in. A stride of months has no fixed length and
+/// is refused, as PostgreSQL refuses it; a date is read as its midnight.
+fn date_bin(args: &[Expr], env: &mut dyn Env) -> Result<BE, String> {
+    let [width, at, origin] = args else { return Err("DATE_BIN arguments".into()) };
+    let (months, days, micros) = match width {
+        Expr::Literal(Literal::Interval { months, days, micros }) => (*months, *days, *micros),
+        Expr::Literal(Literal::Str(s)) => crate::core::columnar::sql::parser::interval_text(s)?,
+        _ => return Err("DATE_BIN of a computed stride".into()),
+    };
+    let width = days.checked_mul(DAY_US).and_then(|d| d.checked_add(micros)).ok_or("DATE_BIN that wide")?;
+    if months != 0 || width <= 0 {
+        return Err("DATE_BIN of this stride".into());
+    }
+    let origin = match cast(bind(origin, env)?, Ty::Ts)? {
+        BE { k: K::Lit(Scalar::Int(o)), .. } => o,
+        _ => return Err("DATE_BIN from a computed origin".into()),
+    };
+    let x = bind(at, env)?;
+    if !matches!(x.ty, Ty::Ts | Ty::Date) {
+        return Err("DATE_BIN of this type".into());
+    }
+    let x = cast(x, Ty::Ts)?;
+    let db = x.db.clone();
+    Ok(BE { k: K::Func(Func::Trunc(Unit::Bin { width, origin }), vec![x]), ty: Ty::Ts, db })
 }
 
 fn truncate(t: i64, unit: Unit) -> i64 {
