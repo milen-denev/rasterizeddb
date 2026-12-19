@@ -3013,7 +3013,24 @@ fn parse_select_query(
                 // A group can only be sorted by something the fold produced:
                 // the input rows are gone by then.
                 let mut keys = Vec::with_capacity(order_terms.len());
-                for term in &order_terms {
+                // Two unaliased items share a label (`to_char(d, …)` and
+                // `to_char(ts, …)` are both "to_char"): a key naming the
+                // second by its position carries the position, which the
+                // label would have turned into the first.
+                let positions: Option<&[Option<usize>]> =
+                    (order_outputs.len() == order_terms.len()).then_some(&order_outputs[..]);
+                for (k, term) in order_terms.iter().enumerate() {
+                    if let Some(position) = positions.and_then(|p| p[k]) {
+                        let label = select_items[position].label();
+                        if select_items.iter().filter(|i| i.label() == label).count() > 1 {
+                            keys.push((
+                                crate::core::rql::aggregate::output_position_key(position),
+                                term.descending,
+                                term.nulls_first,
+                            ));
+                            continue;
+                        }
+                    }
                     // `NULLS FIRST`/`LAST` is carried through: the fold's
                     // sort reads NULL-ness from each output cell's type.
                     let label =

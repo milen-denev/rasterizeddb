@@ -5428,6 +5428,15 @@ fn keep_ahead(order: &OutputOrder, out: &mut Vec<Row>, page: usize) {
     out.retain(|_| kept.next().unwrap_or(false));
 }
 
+/// Marks an `order_by` key that names an output column by its position, not
+/// its label: two items can share a label, and the label finds the first.
+const OUTPUT_POSITION: &str = "\u{1}#";
+
+/// The `order_by` key for the output column at `position` (zero-based).
+pub(crate) fn output_position_key(position: usize) -> String {
+    format!("{OUTPUT_POSITION}{position}")
+}
+
 /// A plan's `ORDER BY`, as it compares two rows of the output. (See
 /// [`Self::compare`] for where NULLs go.)
 struct OutputOrder {
@@ -5445,7 +5454,10 @@ fn of(plan: &AggregatePlan) -> Self {
         .order_by
         .iter()
         .filter_map(|(label, descending, nulls_first)| {
-            let idx = plan.items.iter().position(|i| i.label() == label)?;
+            let idx = match label.strip_prefix(OUTPUT_POSITION) {
+                Some(n) => n.parse::<usize>().ok().filter(|n| *n < plan.items.len())?,
+                None => plan.items.iter().position(|i| i.label() == label)?,
+            };
             // The spelling of a group of a nondeterministic column (or its
             // min/max) sorts by the collation.
             let collation = match &plan.items[idx] {

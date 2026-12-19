@@ -1434,6 +1434,7 @@ async fn a_statement_the_engine_declines_on_a_column_only_table_runs_over_a_copy
         "SELECT length(string_agg(DISTINCT tenant_id, ',')), length(string_agg(DISTINCT d::text, ',')) FROM {t}",
         "SELECT power(n, 2), sqrt(score), initcap(message), translate(message, 'aeo', 'AEO'), concat_ws('-', tenant_id, n) FROM {t} WHERE n < 6 ORDER BY n",
         "SELECT count(*) FROM {t} WHERE tenant_id <> ALL(ARRAY['t0']) AND message !~ 'login'",
+        "SELECT to_char(d, 'Mon DD YYYY'), to_char(ts, 'YYYY-MM-DD\"T\"HH24:MI'), count(*) FROM {t} GROUP BY 1, 2 ORDER BY 1, 2 LIMIT 20",
     ];
     let before = crate::core::columnar::exec::DECLINED.load(std::sync::atomic::Ordering::Relaxed);
     alike(&db, &mut s, "fr", &["fc"], &queries).await;
@@ -1499,5 +1500,36 @@ async fn a_continuous_view_over_an_analytics_table_answers_as_its_query() {
                 }
             }
         }
+    }
+}
+
+/// Two unaliased items with one label (`to_char` twice): `ORDER BY 2` sorts by
+/// the second, as the same query with aliases does. It sorted by the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordinal_names_its_item_when_two_items_share_a_label() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE op (ts TIMESTAMPTZ NOT NULL, d DATE, n INT)").await;
+    ok(&db, &mut s, "INSERT INTO op SELECT TIMESTAMPTZ '2026-12-12 00:00:00+00' + (i * 613 || ' seconds')::interval, DATE '2026-12-01' + (i % 40), i FROM generate_series(1, 3000) i").await;
+    let a = "to_char(d, 'Mon DD YYYY')";
+    let b = "to_char(ts, 'YYYY-MM-DD\"T\"HH24:MI')";
+    for (by_position, by_alias) in [
+        (
+            format!("SELECT {a}, {b}, count(*) FROM op GROUP BY 1, 2 ORDER BY 1, 2 LIMIT 5"),
+            format!("SELECT {a} x, {b} y, count(*) FROM op GROUP BY 1, 2 ORDER BY x, y LIMIT 5"),
+        ),
+        (
+            format!("SELECT {a}, {b}, count(*) FROM op GROUP BY 1, 2 ORDER BY 2 DESC, 1 LIMIT 5"),
+            format!("SELECT {a} x, {b} y, count(*) FROM op GROUP BY 1, 2 ORDER BY y DESC, x LIMIT 5"),
+        ),
+        (
+            format!("SELECT {a}, {b} FROM op ORDER BY 1, 2 LIMIT 5"),
+            format!("SELECT {a} x, {b} y FROM op ORDER BY x, y LIMIT 5"),
+        ),
+    ] {
+        let got = rows_or_error(&db, &mut s, &by_position).await;
+        let want = rows_or_error(&db, &mut s, &by_alias).await;
+        assert!(want.is_ok(), "{by_alias}: {want:?}");
+        assert_eq!(got, want, "{by_position}");
     }
 }

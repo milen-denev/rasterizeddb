@@ -156,7 +156,8 @@ fn row_value(s: &Scalar, ty: Ty, db: &DbType) -> Result<crate::core::rql::expr::
         (Scalar::F64(v), _) => data(v.to_le_bytes().to_vec(), DbType::F64),
         (Scalar::Str(b), Ty::Raw(_)) => data(b.clone(), db.clone()),
         (Scalar::Str(b), _) => data(b.clone(), DbType::STRING),
-        (Scalar::Int(v), Ty::Date) => data((*v as i32).to_le_bytes().to_vec(), DbType::DATE),
+        // (The row format's date is big-endian: `pg_types::format_date`.)
+        (Scalar::Int(v), Ty::Date) => data((*v as i32).to_be_bytes().to_vec(), DbType::DATE),
         (Scalar::Int(v), Ty::Ts) => data(v.to_le_bytes().to_vec(), if *db == DbType::DATETIME { DbType::DATETIME } else { DbType::TIMESTAMP }),
         (Scalar::Int(v), _) => {
             let db = match db {
