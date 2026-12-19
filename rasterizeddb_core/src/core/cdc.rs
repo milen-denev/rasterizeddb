@@ -146,6 +146,12 @@ pub fn database_of_scope(scope: &str) -> Option<u64> {
     scope.split('\0').next()?.parse().ok()
 }
 
+/// Whether a change of `table`'s rows in `database` reaches a slot: asked
+/// before rows are read only to be recorded.
+pub fn streams(database: u64, table: &str) -> bool {
+    active() && !internal(table) && has_slot(database) && UNSTREAMED.try_with(|_| ()).is_err()
+}
+
 /// A stored row as an image.
 pub fn image_of_row(row: &crate::core::row::row::Row) -> Image {
     row.columns

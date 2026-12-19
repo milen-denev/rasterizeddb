@@ -62,6 +62,8 @@ const SCHEMA_ONLY: &[&str] = &[
     "unchanged_mark",
     "mark_unchanged",
     "note_columnar_write",
+    // The database a change stream knows the table by: its cache scope.
+    "stream_database",
     // A loaded row's text lengths, held to the schema's limits.
     "hold_loaded",
     // Whether a clause fixes a key by equality: read from the clause and

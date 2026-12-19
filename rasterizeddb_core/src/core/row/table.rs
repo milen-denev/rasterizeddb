@@ -2595,6 +2595,12 @@ impl<S: StorageIO> Table<S> {
         self.invalidate_query_caches();
     }
 
+    /// The database whose change stream this table's rows are reported to.
+    #[cfg(feature = "logical_replication")]
+    pub(crate) fn stream_database(&self) -> Option<u64> {
+        crate::core::cdc::database_of_scope(&self.cache_scope)
+    }
+
     /// Deletes, as `deleted_by`, the rows of a column-only table's row files
     /// that `visibility` sees: those [`crate::core::columnar::store::move_waiting`]
     /// has written as row groups.

@@ -1187,6 +1187,37 @@ async fn drop_groups<S: StorageIO>(table: &Table<S>, visibility: &Visibility, tx
     if ids.is_empty() {
         return Ok(0);
     }
+    // A change stream is told of each row the groups held, as it is of a
+    // row deleted from the row files: read here, the groups being in no
+    // log a slot reads.
+    #[cfg(feature = "logical_replication")]
+    if let Some(db) = table.stream_database()
+        && crate::core::cdc::streams(db, &table.schema.name)
+    {
+        let fields = group_fields(&table.schema.fields);
+        for g in state.live().iter().filter(|g| ids.contains(&g.id)) {
+            let bytes = read_group(&table.io_schema, g).await?;
+            let mut columns = Vec::with_capacity(g.columns.len());
+            for (order, meta) in g.fields.iter().zip(&g.columns) {
+                // A column dropped since the group was written is no part
+                // of the row any more.
+                let Some((field, class)) = fields.iter().find(|(f, _)| f.write_order == *order) else { continue };
+                let column = group::decode_column(&bytes, meta).map_err(io::Error::other)?;
+                columns.push((field.write_order as u32, field.db_type.to_byte(), *class, column));
+            }
+            for i in 0..g.rows as usize {
+                let mut old = Vec::with_capacity(columns.len());
+                for (order, ty, class, column) in &columns {
+                    let mut cell = Vec::new();
+                    // A NULL is a column the image does not have.
+                    if super::chunk::cell_bytes(*class, column, i, &mut cell) {
+                        old.push((*order, *ty, cell));
+                    }
+                }
+                crate::core::cdc::record(db, tx, crate::core::cdc::Raw::Delete { table: table.schema.name.clone(), old });
+            }
+        }
+    }
     table.note_columnar_write(tx);
     let records: Vec<u8> = ids.iter().flat_map(|id| group::drop_record(*id, tx)).collect();
     state.write(&table.io_schema, &records, &[]).await?;

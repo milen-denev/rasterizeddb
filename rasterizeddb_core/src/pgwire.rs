@@ -15787,10 +15787,10 @@ async fn commit_block_inner(
 
     if !wrote {
         let family = database.commit_transaction(t.id);
-        run_deferred_drops(database, t.id).await;
+        let dropped = run_deferred_drops(database, t.id).await;
         database.block_ddl_commit(t.id).await;
         t.owner.release();
-        return database.publish_transaction(family).await.map_err(|e| ("08007", e));
+        return publish_block(database, family, t.id, dropped).await.map_err(|e| ("08007", e));
     }
 
     // The block's rows on the other storage locations are synced before the
@@ -15868,7 +15868,7 @@ async fn commit_block_inner(
     // crash before the commit, never touched the tables, and a failure to
     // make the commit durable rolls back a block whose tables are all still
     // there. Run before it, such a failure left them dropped.
-    run_deferred_drops(database, t.id).await;
+    let dropped = run_deferred_drops(database, t.id).await;
 
     // The last durability step is done: the block's DDL copies are not
     // needed any more, and its table locks go now, before the reply
@@ -15879,16 +15879,39 @@ async fn commit_block_inner(
     // Before the flush they could have been published and then rolled back
     // here. Under strict replication a block its peers missed is reported
     // (08007): it committed here.
-    database.publish_transaction(family).await.map_err(|e| ("08007", e))
+    publish_block(database, family, t.id, dropped).await.map_err(|e| ("08007", e))
+}
+
+/// A committed block's writes go to the other instances, and after them
+/// the drops that ran at its commit. Those run once the block's record is
+/// made, so they travel as a record of their own: left in the block's
+/// buffer, no peer ever dropped a table a block had dropped.
+async fn publish_block(
+    database: &Arc<Database>,
+    family: crate::core::database::TransactionFamily,
+    root: crate::core::mvcc::TxId,
+    dropped: bool,
+) -> Result<(), String> {
+    let sent = database.publish_transaction(family).await;
+    if dropped {
+        let _ = database.replication.commit_record(root);
+    }
+    sent
 }
 
 /// A committed block's deferred drops, each run under its locks. The
 /// commit is durable already, so one that fails cannot fail it: it is
 /// logged, and its intent stays for the next open to finish
 /// (`block_ddl::Recovered::DropCommitted`), as one a crash cut short is.
-async fn run_deferred_drops(database: &Arc<Database>, root: crate::core::mvcc::TxId) {
+async fn run_deferred_drops(database: &Arc<Database>, root: crate::core::mvcc::TxId) -> bool {
+    let mut any = false;
     for drop in database.block_drops_take(root, None) {
-        let resp = crate::core::rql::executor::execute_in_txn(QueryPurpose::DropTable(drop.sql.clone()), database.clone(), root).await;
+        any = true;
+        let run = crate::core::rql::executor::execute_in_txn(QueryPurpose::DropTable(drop.sql.clone()), database.clone(), root);
+        let resp = match drop.local {
+            true => crate::replication::Replication::local_only(run).await,
+            false => run.await,
+        };
         if resp.first() == Some(&3) {
             log::error!(
                 "The transaction committed, but dropping \"{}\" failed ({}); the next start finishes the drop",
@@ -15899,6 +15922,7 @@ async fn run_deferred_drops(database: &Arc<Database>, root: crate::core::mvcc::T
         }
         drop.done();
     }
+    any
 }
 
 /// A block's `DROP TABLE [IF EXISTS] a, … [CASCADE]` as the single-table

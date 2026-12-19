@@ -113,11 +113,14 @@ pub(super) struct Lane {
     /// each: written when there is one, and when the load ends
     /// ([`Lane::finish`]).
     loading: parking_lot::Mutex<Vec<(Target, Loading)>>,
+    /// The node replicates by statements ([`Lane::sent_on`]).
+    sent_on: bool,
 }
 
 /// What became of a block: written, or its bytes for the statement path.
 pub(super) enum Loaded {
-    Rows(u64),
+    /// So many rows, of these bytes.
+    Rows(u64, Range<usize>),
     Statements(Range<usize>),
     /// Part of it is in, and the rest could not follow.
     Failed(String),
@@ -766,9 +769,14 @@ impl Lane {
         columns: &[(String, i64)],
         copy: &Copy,
     ) -> Option<Lane> {
-        if !enabled() || database.replication.is_active() {
+        if !enabled() {
             return None;
         }
+        // On a replicating node the rows of a column-only table still go
+        // straight into its groups, and to the peers as the statements that
+        // would have written them (`Lane::sent_on`); any other table's by
+        // the statements, as before.
+        let sent_on = database.replication.is_active();
         if copy.format == Format::Csv && copy.escape != copy.quote {
             return None;
         }
@@ -797,6 +805,9 @@ impl Lane {
         if !plain {
             return None;
         }
+        if sent_on && !schema.special.is_column_only() {
+            return None;
+        }
         let shape = Shape::of(schema, columns, copy)?;
         let routes = if database.declared_partitions.contains(table) {
             let routes = Routes::load(database, state, table).await?;
@@ -812,7 +823,13 @@ impl Lane {
             }
             None
         };
-        Some(Lane { shape, table: table.to_string(), routes, loading: Default::default() })
+        Some(Lane { shape, table: table.to_string(), routes, loading: Default::default(), sent_on })
+    }
+
+    /// The table whose rows the peers are sent as statements, on a
+    /// replicating node: the lane writes them into no log a peer reads.
+    pub(super) fn sent_on(&self) -> Option<&str> {
+        self.sent_on.then_some(self.table.as_str())
     }
 
     /// Reads and writes the blocks of `buf` that `ends` cuts it into (whole
@@ -898,7 +915,7 @@ impl Lane {
                 }
                 return Ok((out, false));
             }
-            out.push(Loaded::Rows(count));
+            out.push(Loaded::Rows(count, span));
             if ended {
                 return Ok((out, true));
             }

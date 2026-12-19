@@ -1054,7 +1054,7 @@ async fn select_into(
         Err(e) => return Ok(Err((failed_with(state, &e), e))),
     };
     let mut writer =
-        Writer { copy, columns, head, pending: Vec::new(), written: 0, header_skipped: true, binary_header: false, ended: false };
+        Writer { copy, columns, head, pending: Vec::new(), written: 0, header_skipped: true, binary_header: false, ended: false, noting: None };
     let mut lane: Option<bulk::Lane> = None;
     let mut asked = false;
     let mut buf: Vec<u8> = Vec::new();
@@ -1155,6 +1155,7 @@ where
         header_skipped: !copy.header,
         binary_header: false,
         ended: false,
+        noting: None,
     };
     // The lane of a large load into a columnar table, asked for once, when
     // the first rows are in.
@@ -1275,7 +1276,24 @@ async fn lane_blocks(
     let (loaded, ended) = Box::pin(lane.load(database, state, buf, &ends, done)).await?;
     for block in loaded {
         match block {
-            bulk::Loaded::Rows(n) => writer.written += n,
+            bulk::Loaded::Rows(n, span) => {
+                writer.written += n;
+                // To the peers of a replicating node as statements: read
+                // again as tuples, and kept for them instead of run.
+                if let Some(table) = lane.sent_on() {
+                    writer.noting = Some(table.to_string());
+                    let last = done && span.end == end;
+                    let read = writer.rows(database, state, &buf[span], last).await?;
+                    let kept = match read {
+                        Ok(_) => writer.flush(database, state).await?,
+                        Err(e) => Err(e),
+                    };
+                    writer.noting = None;
+                    if let Err(e) = kept {
+                        return Ok(Err(e));
+                    }
+                }
+            }
             bulk::Loaded::Failed(e) => return Ok(Err((sqlstate_for(&e), e))),
             bulk::Loaded::Statements(span) => {
                 if writer.ended {
@@ -1310,6 +1328,9 @@ struct Writer<'a> {
     binary_header: bool,
     /// The data's end marker was read.
     ended: bool,
+    /// The table whose tuples are kept for the peers as statements, their
+    /// rows being written already (`bulk::Lane::sent_on`).
+    noting: Option<String>,
 }
 
 impl Writer<'_> {
@@ -1380,6 +1401,14 @@ impl Writer<'_> {
     /// Writes the tuples read so far.
     async fn flush(&mut self, database: &Arc<Database>, state: &mut SessionState) -> io::Result<Result<(), Refusal>> {
         if self.pending.is_empty() {
+            return Ok(Ok(()));
+        }
+        if let Some(table) = &self.noting {
+            let sql = format!("{}{}", self.head, self.pending.join(", "));
+            self.pending.clear();
+            if let Some(tx) = state.current_tx() {
+                crate::core::rql::executor::note_fill(database, tx, &sql, table);
+            }
             return Ok(Ok(()));
         }
         Ok(match insert(database, state, self.head, &mut self.pending).await? {

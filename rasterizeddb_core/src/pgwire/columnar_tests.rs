@@ -703,6 +703,22 @@ async fn a_file_reaches_a_change_stream() {
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM si").await, "0");
     ok(&db, &mut s, "IMPORT CRDB INTO si FROM sq SET (note = 'back')").await;
     assert_eq!(pg_rows(&db, &mut s, "SELECT count(*), min(note), max(note) FROM si").await[0], ["1500", "back", "back"].map(|v| Some(v.to_string())));
+    // A DELETE of rows that are in row groups reports each of them, as it
+    // was.
+    crate::pgwire::declared_partition_statements::analytics::move_waiting(&db, "si").await.unwrap();
+    while !super::feature_round_tests::ok(&db, &mut s, "SELECT * FROM pg_logical_slot_get_changes('col_stream', NULL, 200)").await.is_empty() {}
+    ok(&db, &mut s, "DELETE FROM si").await;
+    let mut gone: Vec<String> = Vec::new();
+    loop {
+        let changes = super::feature_round_tests::ok(&db, &mut s, "SELECT * FROM pg_logical_slot_get_changes('col_stream', NULL, 200)").await;
+        if changes.is_empty() {
+            break;
+        }
+        gone.extend(changes.iter().filter_map(|r| r.get(2).cloned().flatten()).filter(|d| d.contains("si: DELETE")));
+    }
+    assert_eq!(gone.len(), 1_500);
+    assert!(gone.iter().all(|d| d.contains("'back'")), "a deleted row is reported without its values: {:?}", gone.first());
+    assert!(gone.iter().any(|d| d.contains("id[bigint]:1499")), "{:?}", gone.first());
     super::feature_round_tests::ok(&db, &mut s, "SELECT pg_drop_replication_slot('col_stream')").await;
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM pg_class WHERE relname LIKE 'crdb_stage_%'").await, "0");
 }
@@ -837,4 +853,70 @@ async fn a_character_column_is_padded_as_in_a_row_table() {
         ],
     )
     .await;
+}
+
+/// A table made and dropped inside one block is on no node afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_made_and_dropped_in_one_block_reaches_no_replica() {
+    use crate::replication::test_support::listener;
+    let (bound_one, bound_two) = (listener(), listener());
+    let (port_one, port_two) = (bound_one.1, bound_two.1);
+    let first = replicating(1, bound_one, ("two", port_two)).await;
+    let second = replicating(2, bound_two, ("one", port_one)).await;
+    let mut s = session(&first);
+    let mut t = session(&second);
+    ok(&first, &mut s, "BEGIN").await;
+    ok(&first, &mut s, "CREATE TABLE gone_a (id BIGINT PRIMARY KEY, v TEXT)").await;
+    ok(&first, &mut s, "INSERT INTO gone_a VALUES (1, 'a')").await;
+    ok(&first, &mut s, "DROP TABLE gone_a").await;
+    ok(&first, &mut s, "COMMIT").await;
+    ok(&first, &mut s, "CREATE TABLE gone_b (id BIGINT PRIMARY KEY)").await;
+    ok(&first, &mut s, "DROP TABLE gone_b").await;
+    // One that was there before the block, dropped beside a row written.
+    ok(&first, &mut s, "CREATE TABLE gone_c (id BIGINT PRIMARY KEY)").await;
+    ok(&first, &mut s, "CREATE TABLE kept (id BIGINT PRIMARY KEY)").await;
+    ok(&first, &mut s, "BEGIN").await;
+    ok(&first, &mut s, "INSERT INTO kept VALUES (1)").await;
+    ok(&first, &mut s, "DROP TABLE gone_c").await;
+    ok(&first, &mut s, "COMMIT").await;
+    // And one dropped by a block that does nothing else.
+    ok(&first, &mut s, "CREATE TABLE gone_d (id BIGINT PRIMARY KEY)").await;
+    ok(&first, &mut s, "BEGIN").await;
+    ok(&first, &mut s, "DROP TABLE gone_d").await;
+    ok(&first, &mut s, "COMMIT").await;
+    ok(&first, &mut s, "CREATE TABLE gdone (id BIGINT PRIMARY KEY)").await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while send(&second, &mut t, "SELECT count(*) FROM gdone").await.is_err() {
+        assert!(std::time::Instant::now() < deadline, "the second node never got the first one's statements");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(one(&first, &mut s, "SELECT count(*) FROM pg_class WHERE relname LIKE 'gone_%'").await, "0");
+    assert_eq!(one(&second, &mut t, "SELECT string_agg(relname, ',') FROM pg_class WHERE relname LIKE 'gone_%'").await, "");
+    assert_eq!(one(&second, &mut t, "SELECT count(*) FROM kept").await, "1");
+}
+
+/// A load into a column-only table on a replicating node goes into row
+/// groups there, and to the other node as the statements of its rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_load_on_a_replicating_node_reaches_its_groups_and_the_replica() {
+    use crate::replication::test_support::listener;
+    let (bound_one, bound_two) = (listener(), listener());
+    let (port_one, port_two) = (bound_one.1, bound_two.1);
+    let first = replicating(1, bound_one, ("two", port_two)).await;
+    let second = replicating(2, bound_two, ("one", port_one)).await;
+    let mut s = session(&first);
+    let mut t = session(&second);
+    fill(&first, &mut s, "lr", 24_000, 3).await;
+    copy_of(&first, &mut s, "lo", "lr", "column_only").await;
+    let in_groups: i64 =
+        one(&first, &mut s, "SELECT sum(rows_in_columns) FROM pg_rdb_columnar_partitions WHERE table_name = 'lo'").await.parse().unwrap();
+    assert!(in_groups > 12_000, "the load went by single rows: {in_groups} in groups");
+    ok(&first, &mut s, "CREATE TABLE ldone (id BIGINT PRIMARY KEY)").await;
+    alike(&first, &mut s, "lr", &["lo"], QUERIES).await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    while send(&second, &mut t, "SELECT count(*) FROM ldone").await.is_err() {
+        assert!(std::time::Instant::now() < deadline, "the second node never got the first one's statements");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    alike(&second, &mut t, "lr", &["lo"], QUERIES).await;
 }
