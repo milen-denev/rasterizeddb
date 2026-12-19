@@ -1533,3 +1533,39 @@ async fn an_ordinal_names_its_item_when_two_items_share_a_label() {
         assert_eq!(got, want, "{by_position}");
     }
 }
+
+/// Over a join, a GROUP BY expression groups (`coalesce(n.name, '?')`,
+/// `g::date`): it was refused, and its comma cut the key in two. And a row
+/// value is counted distinct: `count(DISTINCT (a, b))`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_groups_by_an_expression_and_a_row_is_counted_distinct() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE ge (id INT, tenant_id INT, kind TEXT, ts TIMESTAMPTZ)").await;
+    ok(&db, &mut s, "CREATE TABLE gn (id INT, name TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO ge SELECT i, i % 5, 'k' || (i % 3), TIMESTAMPTZ '2026-12-01 00:00:00+00' + (i || ' hours')::interval FROM generate_series(1, 200) i").await;
+    ok(&db, &mut s, "INSERT INTO ge VALUES (201, NULL, 'null', NULL), (202, NULL, NULL, NULL), (203, NULL, NULL, NULL)").await;
+    ok(&db, &mut s, "INSERT INTO gn VALUES (1, 'one'), (2, 'two')").await;
+    let rows = |r: &[&[&str]]| -> Result<Rows, String> {
+        Ok(r.iter().map(|row| row.iter().map(|c| Some(c.to_string())).collect()).collect())
+    };
+    assert_eq!(
+        rows_or_error(&db, &mut s, "SELECT coalesce(n.name, '?') nm, count(*) FROM ge e LEFT JOIN gn n ON n.id = e.tenant_id GROUP BY coalesce(n.name, '?') ORDER BY 1").await,
+        rows(&[&["?", "123"], &["one", "40"], &["two", "40"]])
+    );
+    assert_eq!(
+        rows_or_error(&db, &mut s, "SELECT upper(COALESCE(n.name,'?')), count(*) FROM ge e LEFT JOIN gn n ON n.id = e.tenant_id GROUP BY 1 ORDER BY 2, 1").await,
+        rows(&[&["ONE", "40"], &["TWO", "40"], &["?", "123"]])
+    );
+    assert_eq!(
+        rows_or_error(&db, &mut s, "SELECT g::date, count(e.id) FROM generate_series(TIMESTAMPTZ '2026-12-01 00:00:00+00', TIMESTAMPTZ '2026-12-03 00:00:00+00', interval '1 day') g LEFT JOIN ge e ON e.ts >= g AND e.ts < g + interval '1 day' GROUP BY g::date ORDER BY 1").await,
+        rows(&[&["2026-12-01", "23"], &["2026-12-02", "24"], &["2026-12-03", "24"]])
+    );
+    // 15 pairs of (i % 5, i % 3), the pair (NULL, 'null'), and (NULL, NULL)
+    // once: a row of NULLs is a value, counted once.
+    assert_eq!(rows_or_error(&db, &mut s, "SELECT count(DISTINCT (tenant_id, kind)) FROM ge").await, rows(&[&["17"]]));
+    assert_eq!(
+        rows_or_error(&db, &mut s, "SELECT kind, count(DISTINCT (tenant_id, kind)) FROM ge WHERE id <= 200 GROUP BY kind ORDER BY kind").await,
+        rows(&[&["k0", "5"], &["k1", "5"], &["k2", "5"]])
+    );
+}

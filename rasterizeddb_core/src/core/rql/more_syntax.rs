@@ -392,6 +392,13 @@ const CALLS: &[&str] = &[
 /// Whether any of it can be in the text, in one pass over its words: a
 /// statement of every other kind pays this and nothing more. Literals are
 /// stepped over.
+/// Whether `rest`, the text after a `count`, opens `(DISTINCT (`.
+fn counts_a_row(rest: &str) -> bool {
+    let Some(r) = rest.trim_start().strip_prefix('(') else { return false };
+    let r = r.trim_start();
+    r.get(..8).is_some_and(|w| w.eq_ignore_ascii_case("DISTINCT")) && r[8..].trim_start().starts_with('(')
+}
+
 fn may_have_one(sql: &str) -> bool {
     let b = sql.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80;
@@ -415,6 +422,12 @@ fn may_have_one(sql: &str) -> bool {
                 return true;
             }
             first = false;
+            // `count(DISTINCT (a, b))`, a row value counted: looked at only
+            // when the words after the name say so, which every other count
+            // does not pay for.
+            if w.eq_ignore_ascii_case("count") && counts_a_row(&sql[i..]) {
+                return true;
+            }
             let hit = match c.to_ascii_lowercase() {
                 b'b' | b'f' | b'g' | b'h' | b'i' | b'k' | b'l' | b'o' | b'q' | b'u' | b'v' | b'x' | b'y' | b'z' | b'0'..=b'9' => false,
                 _ if w.eq_ignore_ascii_case("ARRAY") => {
@@ -451,6 +464,9 @@ fn next_edit(sql: &str, kept: &[&str]) -> Option<Edit> {
         let edit = match t.kind(i)? {
             Kind::Word if t.is(i, "BETWEEN") => between(&t, i),
             Kind::Word if t.is(i, "IS") => is_predicate(&t, i),
+            Kind::Word if t.is(i, "count") && t.opens(i + 1, "(") && counts_a_row(&t.sql[t.tokens[i].end..]) => {
+                call(&t, i, "count")
+            }
             Kind::Word if t.opens(i + 1, "(") || t.opens(i + 1, "[") => {
                 let qualified = i > 0 && t.kind(i - 1) == Some(Kind::Dot);
                 let name = t.text(i);
@@ -674,6 +690,18 @@ fn call(t: &Text, at: usize, name: &str) -> Option<Edit> {
     };
     if name == "array" {
         return nested_array(t, at, close, inside);
+    }
+    if name == "count" {
+        // `count(DISTINCT (a, b))` counts the distinct row values: each
+        // spelled as the JSON array of its fields, which keeps a NULL apart
+        // from the text 'null' and one field's text from the next one's.
+        let rest = inside.get(8..).filter(|_| inside.get(..8).is_some_and(|w| w.eq_ignore_ascii_case("DISTINCT")))?.trim_start();
+        let open = rest.strip_prefix('(')?;
+        let end = crate::core::rql::expr::matching_paren(rest, 0)?;
+        if end != rest.len() - 1 || split_top_level(&open[..end - 1], b',').len() < 2 {
+            return None;
+        }
+        return done(close + 1, format!("count(DISTINCT CAST(json_build_array({}) AS TEXT))", &open[..end - 1]));
     }
     if t.text(at + 1) != "(" {
         return None;
