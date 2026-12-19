@@ -623,6 +623,7 @@ async fn pass(database: &Arc<Database>, frozen: &mut HashMap<(u64, String), (u64
             }
         }
         // The partitions old enough to live on the table's store.
+        #[cfg(feature = "storage_pools")]
         if let Some((store, cutoff)) = options.stored_before(now) {
             use crate::core::storage::TableBackend;
             let started = std::time::Instant::now();

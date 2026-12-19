@@ -140,6 +140,11 @@ impl Options {
                 return Ok(());
             }
             "store" => {
+                // Nothing would ever move a partition there.
+                #[cfg(not(feature = "storage_pools"))]
+                if value.is_some() {
+                    return Err(refusal("0A000", "\"store\" needs key/value stores, which this build leaves out (Cargo feature `storage_pools`)"));
+                }
                 if let Some(name) = value {
                     let name = name.trim();
                     let plain = !name.is_empty() && name.bytes().all(|b| b == b'_' || b == b'-' || b.is_ascii_alphanumeric());

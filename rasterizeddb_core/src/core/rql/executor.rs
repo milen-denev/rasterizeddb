@@ -21504,12 +21504,11 @@ async fn execute_alter_table_action(
         // of its row files carries: a column is added to its schema alone
         // (a group without it reads NULL), after the few rows that wait in
         // the row files are moved into groups, as this transaction.
-        #[cfg(feature = "columnar")]
         // (In a shard's Raft group its rows stay in the row files, which
         // take the column as any table's do.)
-        #[cfg(feature = "sharding_raft")]
+        #[cfg(all(feature = "columnar", feature = "sharding_raft"))]
         let in_groups = !crate::core::shard::capture::active();
-        #[cfg(not(feature = "sharding_raft"))]
+        #[cfg(all(feature = "columnar", not(feature = "sharding_raft")))]
         let in_groups = true;
         #[cfg(feature = "columnar")]
         let row_count = if in_groups && table.schema.special.is_column_only() && matches!(plan.action, AlterAction::AddColumn { .. }) {
