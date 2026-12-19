@@ -902,6 +902,9 @@ pub fn cast(b: BE, ty: Ty) -> Result<BE, String> {
         return Ok(b);
     }
     if let K::Lit(s) = &b.k {
+        if ty == Ty::Str && !s.is_null() {
+            return Ok(BE::lit(Scalar::Str(scalar_text(s, b.ty, b.db).into_bytes()), ty));
+        }
         return Ok(BE::lit(coerce_scalar(s, b.ty, ty)?, ty));
     }
     let ok = matches!(
@@ -911,7 +914,7 @@ pub fn cast(b: BE, ty: Ty) -> Result<BE, String> {
             | (Ty::F64, Ty::Int | Ty::Num)
             | (Ty::Date, Ty::Ts)
             | (Ty::Ts, Ty::Date)
-            | (Ty::Int | Ty::Dec(_) | Ty::Num | Ty::Raw(_), Ty::Str)
+            | (Ty::Int | Ty::Dec(_) | Ty::Num | Ty::Raw(_) | Ty::Bool | Ty::F64 | Ty::Ts | Ty::Date, Ty::Str)
     );
     if !ok {
         return Err(format!("cast from {:?} to {ty:?}", b.ty));
@@ -968,7 +971,7 @@ pub fn coerce_scalar(s: &Scalar, from: Ty, to: Ty) -> Result<Scalar, String> {
         (Scalar::F64(v), Ty::Int) => Scalar::Int(f64_int(*v)?),
         (Scalar::Int(d), Ty::Ts) if from == Ty::Date => Scalar::Int((d + PG_EPOCH_DAYS) * DAY_US),
         (Scalar::Int(t), Ty::Date) if from == Ty::Ts => Scalar::Int(t.div_euclid(DAY_US) - PG_EPOCH_DAYS),
-        (s, Ty::Str) => Scalar::Str(scalar_text(s, from).into_bytes()),
+        (s, Ty::Str) => Scalar::Str(scalar_text(s, from, from.db()).into_bytes()),
         _ => return Err(format!("{from:?} constant as {to:?}")),
     })
 }
@@ -992,12 +995,27 @@ fn f64_int(v: f64) -> Result<i64, String> {
     if v >= -(2f64.powi(63)) && v < 2f64.powi(63) { Ok(v as i64) } else { Err("22003: bigint out of range".into()) }
 }
 
-fn scalar_text(s: &Scalar, ty: Ty) -> String {
+/// A value's PostgreSQL text (`db` tells a timestamptz, shown with its
+/// `+00`, from a timestamp).
+fn scalar_text(s: &Scalar, ty: Ty, db: DbType) -> String {
+    use crate::core::value_codec as vc;
     match (s, ty) {
         (Scalar::Int(v), Ty::Int) => v.to_string(),
+        (Scalar::Int(v), Ty::Ts) => {
+            let mut t = vc::format_timestamp_us(*v);
+            if db == DbType::DATETIME {
+                t.push_str("+00");
+            }
+            t
+        }
+        (Scalar::Int(v), Ty::Date) => {
+            let mut t = vc::format_timestamp_us((*v + PG_EPOCH_DAYS) * DAY_US);
+            t.truncate(t.find(' ').unwrap_or(t.len()));
+            t
+        }
         (Scalar::Dec(v), _) => num_of(*v, places(ty)).to_text(),
         (Scalar::Num(v), _) => v.to_text(),
-        (Scalar::F64(v), _) => v.to_string(),
+        (Scalar::F64(v), _) => vc::pg_float8_text(*v),
         (Scalar::Bool(b), _) => if *b { "true" } else { "false" }.into(),
         (Scalar::Str(b), Ty::Raw(raw)) => match raw {
             Raw::Uuid => crate::core::value_codec::format_uuid(b),
@@ -1508,8 +1526,12 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
         K::Cast(x) => {
             let v = eval(x, b)?;
             match v {
-                V::Const(s, ty, _) => {
-                    let s = coerce_scalar(&s, ty, e.ty)?;
+                V::Const(s, ty, db) => {
+                    let s = if e.ty == Ty::Str && !s.is_null() {
+                        Scalar::Str(scalar_text(&s, ty, db).into_bytes())
+                    } else {
+                        coerce_scalar(&s, ty, e.ty)?
+                    };
                     if let (Scalar::Int(v), Ty::Int) = (&s, e.ty) {
                         check_width(&[*v], None, &e.db)?;
                     }
@@ -2470,7 +2492,7 @@ pub fn cast_col(c: Col, to: Ty) -> Result<Col, String> {
         (_, from, Ty::Str) => {
             let mut s = StrVec::with_capacity(c.len());
             for i in 0..c.len() {
-                s.push(scalar_text(&c.scalar(i), from).as_bytes());
+                s.push(scalar_text(&c.scalar(i), from, c.db.clone()).as_bytes());
             }
             Data::Str(s)
         }

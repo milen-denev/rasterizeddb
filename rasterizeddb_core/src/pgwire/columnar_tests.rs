@@ -1150,3 +1150,227 @@ async fn the_data_platform_reads_of_a_column_only_table_answer_as_a_row_table() 
     failed(&db, &mut s, "SELECT (ts, event_id) FROM se").await;
 }
 
+
+/// A boolean, double precision, timestamptz, timestamp or date cast to text
+/// on a column-only table is the row table's text (the single-record view).
+#[tokio::test(flavor = "multi_thread")]
+async fn casts_to_text_of_a_column_only_table_answer_as_a_row_table() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let columns = "ts TIMESTAMPTZ NOT NULL, tenant_id TEXT NOT NULL, lt TIMESTAMP, score DOUBLE PRECISION, ok BOOLEAN, d DATE, n INT";
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE xc ({columns}) WITH (partition_interval = '1 month', partition_by = 'tenant_id', partitions = 2, row_group_size = 1024, column_only_after = '0')")).await;
+    ok(&db, &mut s, &format!("CREATE TABLE xr ({columns})")).await;
+    for t in ["xc", "xr"] {
+        ok(&db, &mut s, &format!(
+            "INSERT INTO {t} SELECT TIMESTAMPTZ '2026-12-12 00:00:00+00' + (i * 613.25 || ' seconds')::interval, 't' || (i % 2), \
+             CASE WHEN i % 6 = 0 THEN NULL ELSE TIMESTAMP '2026-12-01 10:00:00' + (i || ' minutes')::interval END, \
+             CASE i % 5 WHEN 0 THEN NULL WHEN 1 THEN i / 7.0 WHEN 2 THEN i * 1e18 WHEN 3 THEN i * 1e-9 ELSE -i END, \
+             CASE WHEN i % 3 = 0 THEN NULL ELSE i % 2 = 0 END, CASE WHEN i % 4 = 0 THEN NULL ELSE DATE '2026-12-01' + (i % 40) END, i \
+             FROM generate_series(1, 3000) i")).await;
+    }
+    let queries = [
+        "SELECT n, ok::text, score::text, ts::text, lt::text, d::text FROM {t} WHERE n < 40 ORDER BY n",
+        "SELECT n, CAST(ok AS text), CAST(score AS varchar), CAST(ts AS text) || '|' || coalesce(d::text, '-') FROM {t} WHERE n % 97 = 1 ORDER BY n",
+        "SELECT count(*) FROM {t} WHERE ok::text = 'true' AND ts::text LIKE '2026-12-1%'",
+        "SELECT d::text, count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+    ];
+    alike(&db, &mut s, "xr", &["xc"], &queries).await;
+}
+
+/// Not a test: prints which of many everyday analytics queries the columnar
+/// engine refuses or answers differently from a row table. `--ignored`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn zz_gap_survey() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let columns = "ts TIMESTAMPTZ NOT NULL, event_id UUID NOT NULL, tenant_id TEXT NOT NULL, message TEXT, kind TEXT, \
+                   net_src_ip INET, event_count INT, severity SMALLINT, score DOUBLE PRECISION, amount NUMERIC(12,2), ok BOOLEAN, d DATE";
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE gc ({columns}) WITH (partition_interval = '1 month', partition_by = 'tenant_id', partitions = 4, row_group_size = 2048, column_only_after = '0')")).await;
+    ok(&db, &mut s, &format!("CREATE TABLE gr ({columns})")).await;
+    ok(&db, &mut s, "CREATE TABLE tenants (tenant_id TEXT PRIMARY KEY, name TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO tenants VALUES ('t0', 'Zero'), ('t1', 'One'), ('t2', 'Two')").await;
+    for t in ["gc", "gr"] {
+        ok(&db, &mut s, &format!(
+            "INSERT INTO {t} SELECT TIMESTAMPTZ '2026-11-20 00:00:00+00' + (i * 613 || ' seconds')::interval, md5(i::text)::uuid, 't' || (i % 5), \
+             CASE WHEN i % 7 = 0 THEN NULL ELSE 'Alert ' || i || CASE WHEN i % 3 = 0 THEN ' SCAN port' ELSE ' login ok' END END, \
+             CASE i % 4 WHEN 0 THEN 'ids' WHEN 1 THEN 'fw' WHEN 2 THEN 'auth' ELSE NULL END, \
+             ('10.' || (i % 3) * 100 || '.' || (i % 250) || '.' || (i % 200))::inet, CASE WHEN i % 4 = 0 THEN NULL ELSE i % 9 END, \
+             (i % 5)::smallint, (i % 1000) / 7.0, ((i % 5000) / 3.0)::numeric(12,2), i % 2 = 0, DATE '2026-11-20' + (i % 40) \
+             FROM generate_series(1, 8000) i")).await;
+    }
+    if std::env::var("SURVEY_CTE").is_ok() {
+        for q in [
+            "WITH x AS (SELECT * FROM gc) SELECT count(*) FROM x WHERE message ~ 'SCAN|login'",
+            "WITH gc AS (SELECT * FROM gc) SELECT count(*) FROM gc WHERE message ~ 'SCAN|login'",
+            "WITH x AS (SELECT message FROM gc) SELECT count(*) FROM x WHERE message ~ 'SCAN|login'",
+            "SELECT count(*) FROM gr WHERE message ~ 'SCAN|login'",
+            "WITH x AS MATERIALIZED (SELECT ts, tenant_id FROM gc) SELECT to_char(ts, 'YYYY-MM-DD'), count(*) FROM x GROUP BY 1 ORDER BY 1 LIMIT 3",
+            "SELECT * FROM (SELECT message FROM gc) x WHERE message ~ 'SCAN|login' LIMIT 1",
+        ] {
+            eprintln!("CTEPROBE {q}\n    -> {:?}", rows_or_error(&db, &mut s, q).await.map(|r| r.into_iter().take(3).collect::<Vec<_>>()));
+        }
+        return;
+    }
+    let queries = [
+        "SELECT date_trunc('hour', ts) AS h, count(*) FROM {t} GROUP BY 1 ORDER BY 1 LIMIT 20",
+        "SELECT date_trunc('day', ts)::date, count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT date_bin('15 minutes', ts, TIMESTAMPTZ '2000-01-01') AS b, count(*) FROM {t} GROUP BY 1 ORDER BY 1 LIMIT 10",
+        "SELECT time_bucket('1 hour', ts) AS b, count(*) FROM {t} GROUP BY 1 ORDER BY 1 LIMIT 10",
+        "SELECT to_char(ts, 'YYYY-MM-DD') AS day, count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT ts::date, count(*) FROM {t} GROUP BY ts::date ORDER BY 1",
+        "SELECT extract(hour FROM ts) AS h, extract(dow FROM ts) AS w, count(*) FROM {t} GROUP BY 1, 2 ORDER BY 1, 2 LIMIT 30",
+        "SELECT date_part('hour', ts), count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT count(*) FROM {t} WHERE ts > TIMESTAMPTZ '2026-12-20 00:00:00+00' - interval '7 days'",
+        "SELECT count(*) FROM {t} WHERE ts > '2026-12-20'::timestamptz - '7 days'::interval",
+        "SELECT count(*) FROM {t} WHERE ts >= now() - interval '100 years'",
+        "SELECT count(*) FROM {t} WHERE ts::date >= current_date - 3650",
+        "SELECT (ts AT TIME ZONE 'UTC')::date, count(*) FROM {t} GROUP BY 1 ORDER BY 1 LIMIT 5",
+        "SELECT kind, percentile_cont(0.95) WITHIN GROUP (ORDER BY score) FROM {t} GROUP BY kind ORDER BY kind",
+        "SELECT kind, percentile_disc(0.5) WITHIN GROUP (ORDER BY event_count) FROM {t} GROUP BY kind ORDER BY kind",
+        "SELECT kind, round(stddev(score)::numeric, 6), round(variance(score)::numeric, 4) FROM {t} GROUP BY kind ORDER BY kind",
+        "SELECT tenant_id, string_agg(DISTINCT kind, ',' ORDER BY kind) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT tenant_id, array_agg(DISTINCT severity ORDER BY severity) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT tenant_id, count(*) FILTER (WHERE kind = 'ids'), count(*) FILTER (WHERE severity >= 3) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT tenant_id, bool_or(ok), bool_and(ok), every(severity < 9) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT count(*) FROM {t} WHERE lower(message) LIKE '%scan%'",
+        "SELECT count(*) FROM {t} WHERE message ~ 'SCAN|login'",
+        "SELECT count(*) FROM {t} WHERE message ~* 'scan'",
+        "SELECT count(*) FROM {t} WHERE message !~ '^Alert 1'",
+        "SELECT regexp_replace(message, '[0-9]+', 'N') AS m, count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT substring(message FROM 1 FOR 7), count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT split_part(message, ' ', 3) AS w, count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT position('SCAN' IN message) > 0, count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT concat_ws('/', tenant_id, kind) AS k, count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT tenant_id || ':' || coalesce(kind, '-') AS k, count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT coalesce(nullif(kind, 'fw'), 'other'), count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT CASE WHEN severity >= 3 THEN 'high' WHEN severity >= 1 THEN 'mid' ELSE 'low' END AS s, count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT count(*) FROM {t} WHERE tenant_id IN (SELECT tenant_id FROM tenants)",
+        "SELECT n.name, count(*) FROM {t} e JOIN tenants n ON n.tenant_id = e.tenant_id GROUP BY 1 ORDER BY 1",
+        "SELECT coalesce(n.name, '?'), count(*) FROM {t} e LEFT JOIN tenants n ON n.tenant_id = e.tenant_id GROUP BY 1 ORDER BY 1",
+        "SELECT count(*) FROM {t} e WHERE EXISTS (SELECT 1 FROM tenants n WHERE n.tenant_id = e.tenant_id)",
+        "SELECT count(*) FROM {t} e WHERE NOT EXISTS (SELECT 1 FROM tenants n WHERE n.tenant_id = e.tenant_id)",
+        "SELECT tenant_id, ts, event_id FROM (SELECT tenant_id, ts, event_id, row_number() OVER (PARTITION BY tenant_id ORDER BY ts DESC, event_id) AS r FROM {t}) x WHERE r <= 2 ORDER BY 1, 2",
+        "SELECT h, c, c - lag(c) OVER (ORDER BY h) FROM (SELECT date_trunc('day', ts) AS h, count(*) AS c FROM {t} GROUP BY 1) x ORDER BY h",
+        "SELECT h, sum(c) OVER (ORDER BY h) FROM (SELECT date_trunc('day', ts) AS h, count(*) AS c FROM {t} GROUP BY 1) x ORDER BY h",
+        "SELECT DISTINCT ON (tenant_id) tenant_id, ts, severity FROM {t} ORDER BY tenant_id, ts DESC",
+        "SELECT kind FROM {t} WHERE severity = 4 UNION SELECT kind FROM {t} WHERE severity = 0 ORDER BY 1",
+        "WITH x AS (SELECT tenant_id, count(*) AS c FROM {t} GROUP BY 1) SELECT max(c), min(c) FROM x",
+        "SELECT tenant_id, kind, count(*) FROM {t} GROUP BY ROLLUP (tenant_id, kind) ORDER BY 1, 2",
+        "SELECT tenant_id, count(*) FROM {t} GROUP BY 1 HAVING count(*) > 1500 ORDER BY 1",
+        "SELECT message, count(*) AS c FROM {t} GROUP BY 1 ORDER BY c DESC, 1 LIMIT 5",
+        "SELECT count(*) FROM {t} WHERE message LIKE 'Alert 1\\_%' ESCAPE '\\'",
+        "SELECT count(*) FROM {t} WHERE kind IS DISTINCT FROM 'fw'",
+        "SELECT count(*) FROM {t} WHERE kind IS NOT DISTINCT FROM NULL",
+        "SELECT count(*) FROM {t} WHERE ts BETWEEN '2026-11-25' AND '2026-12-01'",
+        "SELECT tenant_id, count(*), count(*) OVER () FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT g::date, count(e.ts) FROM generate_series(TIMESTAMPTZ '2026-11-20', TIMESTAMPTZ '2026-11-30', interval '1 day') g LEFT JOIN {t} e ON date_trunc('day', e.ts) = g GROUP BY 1 ORDER BY 1",
+        "SELECT ts, tenant_id FROM {t} WHERE event_id = 'c4ca4238-a0b9-2382-0dcc-509a6f75849b'",
+        "SELECT count(*) FROM {t} WHERE event_id IN ('c4ca4238-a0b9-2382-0dcc-509a6f75849b', 'c81e728d-9d4c-2f63-6f06-7f89cc14862c')",
+        "SELECT host(net_src_ip), count(*) FROM {t} GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 5",
+        "SELECT net_src_ip::text, count(*) FROM {t} GROUP BY 1 ORDER BY 2 DESC, 1 LIMIT 5",
+        "SELECT network(set_masklen(net_src_ip, 16)), count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT round(avg(amount), 2), avg(amount)::numeric(10,2), round(avg(score)::numeric, 3) FROM {t}",
+        "SELECT sum(event_count) / nullif(count(*), 0) FROM {t}",
+        "SELECT sum(event_count)::float8 / nullif(count(*), 0) FROM {t}",
+        "SELECT greatest(kind, 'b'), least(tenant_id, 't2'), count(*) FROM {t} GROUP BY 1, 2 ORDER BY 1, 2",
+        "SELECT length(message), count(*) FROM {t} GROUP BY 1 ORDER BY 1 LIMIT 5",
+        "SELECT md5(tenant_id), count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT ts, severity FROM {t} ORDER BY ts DESC LIMIT 5 OFFSET 100",
+        "SELECT extract(epoch FROM max(ts) - min(ts)) FROM {t}",
+        "SELECT max(ts) - min(ts) FROM {t}",
+        "SELECT tenant_id, age(max(ts), min(ts)) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT d, count(*) FROM {t} WHERE d > DATE '2026-12-01' GROUP BY d ORDER BY d",
+        "SELECT d - DATE '2026-11-20', count(*) FROM {t} GROUP BY 1 ORDER BY 1 LIMIT 5",
+        "SELECT to_char(d, 'Mon DD'), count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT count(*) FROM {t} WHERE ok",
+        "SELECT count(*) FROM {t} WHERE NOT ok AND severity IN (1, 2)",
+        "SELECT ok, count(*) FROM {t} GROUP BY ok ORDER BY ok",
+        "SELECT severity::text || '/' || kind, count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT count(DISTINCT (tenant_id, kind)) FROM {t}",
+        "SELECT count(*) FROM (SELECT DISTINCT tenant_id, kind FROM {t}) x",
+        "SELECT tenant_id, mode() WITHIN GROUP (ORDER BY kind) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT corr(score, severity), covar_pop(score, severity), regr_slope(score, severity) FROM {t}",
+        "SELECT width_bucket(score, 0, 150, 10) AS b, count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT abs(score - 50)::int, count(*) FROM {t} GROUP BY 1 ORDER BY 1 LIMIT 5",
+        "SELECT trunc(score), count(*) FROM {t} GROUP BY 1 ORDER BY 1 LIMIT 5",
+        "SELECT (score::int / 10) * 10 AS b, count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT ln(score + 1)::numeric(10,4), count(*) FROM {t} GROUP BY 1 ORDER BY 1 LIMIT 3",
+        "SELECT power(severity, 2), sqrt(severity::float8), count(*) FROM {t} GROUP BY 1, 2 ORDER BY 1",
+        "SELECT ts FROM {t} WHERE ts = (SELECT max(ts) FROM {t})",
+        "SELECT e.tenant_id, (SELECT count(*) FROM {t} x WHERE x.tenant_id = e.tenant_id AND x.severity = 4) FROM tenants e ORDER BY 1",
+        "SELECT * FROM {t} ORDER BY ts, event_id LIMIT 3",
+        "SELECT count(*) FROM {t} WHERE net_src_ip = '10.0.1.1'::inet",
+        "SELECT count(*) FROM {t} WHERE upper(kind) = 'IDS'",
+        "SELECT initcap(kind), count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT left(message, 5), right(message, 4), count(*) FROM {t} GROUP BY 1, 2 ORDER BY 1, 2 LIMIT 5",
+        "SELECT lpad(severity::text, 3, '0'), count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT reverse(kind), count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT translate(kind, 'aeiou', 'AEIOU'), count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT count(*) FROM {t} WHERE message SIMILAR TO 'Alert 1%'",
+        "SELECT count(*) FROM {t} WHERE kind = ANY (ARRAY['fw', 'ids'])",
+        "SELECT count(*) FROM {t} WHERE severity <> ALL (ARRAY[1, 2])",
+        "SELECT encode(sha256(tenant_id::bytea), 'hex'), count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT date_trunc('week', ts), count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT date_trunc('month', ts AT TIME ZONE 'Europe/Sofia'), count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT to_timestamp(floor(extract(epoch FROM ts) / 3600) * 3600) AS h, count(*) FROM {t} GROUP BY 1 ORDER BY 1 LIMIT 5",
+        "SELECT count(*) FROM {t} WHERE ts >= to_timestamp(1795000000.0::float8)",
+        "SELECT count(*) FROM {t} WHERE ts < '2026-12-01T00:00:00.000Z'",
+        "SELECT (extract(epoch FROM ts) * 1000)::bigint AS ms FROM {t} ORDER BY ts LIMIT 3",
+        "SELECT ts::text, ts::date::text FROM {t} ORDER BY ts LIMIT 2",
+        "SELECT event_id::text FROM {t} ORDER BY event_id LIMIT 3",
+        "SELECT count(*), count(kind), count(DISTINCT kind), approx_count_distinct(kind) FROM {t}",
+    ];
+    let (mut good, mut bad) = (0, Vec::new());
+    for q in queries {
+        let want = rows_or_error(&db, &mut s, &q.replace("{t}", "gr")).await;
+        let got = rows_or_error(&db, &mut s, &q.replace("{t}", "gc")).await;
+        match (&want, &got) {
+            (Err(_), _) => eprintln!("SURVEY ROWFAIL {q}\n      {}", want.as_ref().err().unwrap().chars().take(200).collect::<String>()),
+            (Ok(a), Ok(b)) if a == b => good += 1,
+            (Ok(_), Ok(_)) => bad.push(format!("DIFF {q}")),
+            (Ok(_), Err(e)) => bad.push(format!("FAIL {q}\n      {}", e.chars().take(220).collect::<String>())),
+        }
+    }
+    for b in &bad {
+        eprintln!("SURVEY {b}");
+    }
+    eprintln!("SURVEY {good} alike, {} not", bad.len());
+}
+
+/// A statement's rows as text, or its error.
+async fn rows_or_error(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<Rows, String> {
+    use tokio::io::AsyncReadExt;
+    Box::pin(execute_recorded(db, &mut s.state, &mut s.server, sql, &[], false, None)).await.map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    loop {
+        let kind = s.client.read_u8().await.unwrap();
+        let len = s.client.read_i32().await.unwrap() as usize;
+        let mut body = vec![0u8; len - 4];
+        s.client.read_exact(&mut body).await.unwrap();
+        match kind {
+            b'D' => {
+                let n = i16::from_be_bytes([body[0], body[1]]) as usize;
+                let mut at = 2;
+                let mut row = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let l = i32::from_be_bytes(body[at..at + 4].try_into().unwrap());
+                    at += 4;
+                    if l < 0 {
+                        row.push(None);
+                    } else {
+                        row.push(Some(String::from_utf8_lossy(&body[at..at + l as usize]).into_owned()));
+                        at += l as usize;
+                    }
+                }
+                out.push(row);
+            }
+            b'C' => return Ok(out),
+            b'E' => {
+                let message = String::from_utf8_lossy(&body).replace('\0', " ");
+                return Err(message);
+            }
+            _ => {}
+        }
+    }
+}
