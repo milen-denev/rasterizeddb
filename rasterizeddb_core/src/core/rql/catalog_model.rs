@@ -1065,6 +1065,14 @@ pub(crate) fn returning_origins(database: &Database, table: &str, sql: &str) -> 
     )
 }
 
+/// The columns of table `name`, in order, each with its type's oid; `None`
+/// for a relation that is no table here.
+pub(crate) fn column_types(database: &Database, name: &str) -> Option<Vec<(String, i64)>> {
+    let relation = database.relation(name)?;
+    let schema = relation.schema();
+    Some(origin_columns(&schema).into_iter().map(|c| (c.name, c.type_oid)).collect())
+}
+
 /// Each result column of `sql`, a SELECT whose items are columns of the
 /// tables it names (`*`, `t.*`, `col`, `t.col`, aliased or not), as the
 /// table and column it reads; `None` for an item that computes. `None`
@@ -1193,6 +1201,18 @@ fn action_code(
         SetNull => ("n", "SET NULL"),
         SetDefault => ("d", "SET DEFAULT"),
     }
+}
+
+/// The columns, indexes and constraints of the table `name`, as the
+/// catalogues list them; `None` for a name that is no table here. What
+/// `CREATE TABLE … (LIKE name …)` copies (`rql::create_like`).
+pub(crate) fn table_parts(database: &Database, name: &str) -> Option<(Vec<Column>, Vec<Index>, Vec<Constraint>)> {
+    let relation = database.relation(name)?;
+    let schema = relation.schema();
+    let columns = table_columns(&schema);
+    let (indexes, constraints) =
+        table_indexes(name, &schema, &columns, crate::core::rql::catalog_views::shared_declarations(&schema), true);
+    Some((columns, indexes, constraints))
 }
 
 /// A table's indexes and constraints, from the declarations `pg_indexes`

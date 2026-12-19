@@ -1239,6 +1239,15 @@ impl<S: StorageIO> Table<S> {
         !self.schema.name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
     }
 
+    /// Whether the query cache holds this table's answer to `where_clause`
+    /// now (`query_cache::holds`, no hit or miss counted): a join then reads
+    /// it from there rather than narrow its scan by a neighbour's keys, a
+    /// scan the cache does not keep.
+    pub(crate) fn scan_is_cached(&self, where_clause: &str) -> Result<bool> {
+        self.data()?;
+        Ok(self.caches_queries() && crate::cache::query_cache::holds(&self.cache_scope, where_clause, self.cache_generation(), None))
+    }
+
     /// The query-cache scope and current generation: what an entry this
     /// table stores is keyed and stamped with.
     #[cfg(test)]
@@ -7819,7 +7828,8 @@ impl<S: StorageIO> Table<S> {
                 .await
             {
                 error!("Failed to delete row pointer {:?}: {}", pointer, e);
-                continue;
+                d.io_pointers.abort_txn(txn).await;
+                return Err(e.into());
             }
             #[cfg(feature = "sharding_raft")]
             if capturing
@@ -8437,12 +8447,20 @@ impl<S: StorageIO> Table<S> {
             }
 
             // Load full row so we can merge updates.
-            if pointer
-                .fetch_row_reuse_async(&*d.io_rows, &full_fetch, &mut row)
-                .await
-                .is_err()
-            {
-                continue;
+            // A row the scan matched and this cannot read fails the statement:
+            // passed over, the client was told of one row fewer.
+            let read = async {
+                if pointer.is_large() {
+                    let assigned = |id: u32| updates.iter().any(|u| u.write_order as u32 == id);
+                    Box::pin(pointer.room_to_rewrite(&*d.io_rows, &full_fetch, crate::core::cancel::current().as_ref(), assigned))
+                        .await?;
+                }
+                pointer.fetch_row_reuse_async(&*d.io_rows, &full_fetch, &mut row).await.map_err(std::io::Error::from)
+            };
+            if let Err(e) = read.await {
+                error!("UPDATE could not read row {}: {}", row_id, e);
+                d.io_pointers.abort_txn(txn).await;
+                return Err(e.into());
             }
 
             if let Some(marker) = &marker {
@@ -8893,8 +8911,18 @@ impl<S: StorageIO> Table<S> {
                     written_by,
                 )
                 .await;
+            // A version that cannot be stored (a value over the limit) fails
+            // the statement: passed over, the client was told `UPDATE 0` and
+            // the old value stayed.
+            let relocated = match update_result {
+                Ok((_, relocated)) => relocated,
+                Err(e) => {
+                    d.io_pointers.abort_txn(txn).await;
+                    return Err(e.into());
+                }
+            };
 
-            if let Ok((_, relocated)) = &update_result {
+            {
                 if d.maintains_indexes() {
                     let old_slot = record_pos / ROW_POINTER_RECORD_LEN as u64;
                     match relocated {
@@ -8914,7 +8942,7 @@ impl<S: StorageIO> Table<S> {
                                 pending_filters.push(PendingFilterOp::Delete(old_slot));
                             }
                             pending_filters.push(PendingFilterOp::Insert(
-                                *new_pos / ROW_POINTER_RECORD_LEN as u64,
+                                new_pos / ROW_POINTER_RECORD_LEN as u64,
                                 row_write,
                                 None,
                             ));
@@ -8926,18 +8954,16 @@ impl<S: StorageIO> Table<S> {
                 }
             }
 
-            if update_result.is_ok() {
-                updated_count = updated_count.saturating_add(1);
-                #[cfg(feature = "columnar")]
-                if self.schema.special.is_columnar() {
-                    stamped.push(record_pos / ROW_POINTER_RECORD_LEN as u64);
-                }
-                if checks_own_keys {
-                    own_keys.updated.insert(row_id);
-                }
-                if let Some(collect) = collect.as_deref_mut() {
-                    collect.push(returned_image.clone().unwrap_or_else(|| row.clone()));
-                }
+            updated_count = updated_count.saturating_add(1);
+            #[cfg(feature = "columnar")]
+            if self.schema.special.is_columnar() {
+                stamped.push(record_pos / ROW_POINTER_RECORD_LEN as u64);
+            }
+            if checks_own_keys {
+                own_keys.updated.insert(row_id);
+            }
+            if let Some(collect) = collect.as_deref_mut() {
+                collect.push(returned_image.clone().unwrap_or_else(|| row.clone()));
             }
 
             // An open transaction blocks checkpointing, so a statement running
@@ -9078,6 +9104,8 @@ async fn backfill_into<S: StorageIO>(
     // The deleters of rows that could not be read and have one: an old
     // version whose bytes were reclaimed is skipped, not unread (below).
     let mut superseded: Vec<TxId> = Vec::new();
+    // The writers of rows that could not be read and have no deleter.
+    let mut unborn: Vec<TxId> = Vec::new();
     #[cfg(test)]
     let failing = backfill_test_hooks::failing_slots(io_rows.get_location());
 
@@ -9124,6 +9152,19 @@ async fn backfill_into<S: StorageIO>(
                 superseded.push(pointer.xmax);
                 continue;
             }
+            // A row of a transaction that never committed and no longer
+            // runs: rolled back, or cut off by a crash between its pointer
+            // and its bytes (a kill mid-INSERT leaves exactly this, "likely
+            // misread header"). Nothing will ever see it, so it is skipped
+            // like the old version above. Counted unread, it kept the prefix
+            // at every open until a vacuum removed its pointer.
+            if pointer.xmin > crate::core::mvcc::transaction::FROZEN_TX {
+                if first_unread.is_none() {
+                    first_unread = Some((offset / ROW_POINTER_RECORD_LEN as u64, e.to_string()));
+                }
+                unborn.push(pointer.xmin);
+                continue;
+            }
             // Unreadable here is not unreadable to a query, which may read
             // it later (the index build keeps such a slot for the same
             // reason). Skipped, it would read as having no value once the
@@ -9157,8 +9198,8 @@ async fn backfill_into<S: StorageIO>(
         return Err(renumbered());
     }
 
-    let reclaimed = settle_superseded(versions, &superseded).await;
-    unread += superseded.len() as u64 - reclaimed;
+    let (reclaimed, never_written) = settle_unreadable(versions, &superseded, &unborn).await;
+    unread += superseded.len() as u64 - reclaimed + unborn.len() as u64 - never_written;
 
     // Only a scan that started at the beginning, and read every row, can
     // vouch for the prefix. With a row unread the prefix stays: every slot
@@ -9177,19 +9218,25 @@ async fn backfill_into<S: StorageIO>(
         return Err(renumbered());
     }
     info!(
-        "Filter backfill indexed {} rows from slot {} ({} reclaimed old versions skipped)",
-        indexed, start_slot, reclaimed
+        "Filter backfill indexed {} rows from slot {} ({} reclaimed old versions and {} rows of transactions that never committed skipped)",
+        indexed, start_slot, reclaimed, never_written
     );
     Ok(indexed)
 }
 
-/// How many of `deleters` (of rows the backfill could not read) committed:
-/// those rows are old versions whose bytes reclamation reused. Waits up to
-/// ten seconds for the table's versioning to be switched on (an open's
-/// backfill starts before it); without it, none.
-async fn settle_superseded(versions: Option<&StdArc<ArcSwapOption<TransactionManager>>>, deleters: &[TxId]) -> u64 {
-    let Some(versions) = versions.filter(|_| !deleters.is_empty()) else {
-        return 0;
+/// Of the rows the backfill could not read: how many of `deleters` committed
+/// (old versions whose bytes reclamation reused), and how many of `writers`
+/// never committed and never will (rolled back, or cut off by a crash).
+/// Waits up to ten seconds for the table's versioning to be switched on (an
+/// open's backfill starts before it); without it, none of either.
+async fn settle_unreadable(
+    versions: Option<&StdArc<ArcSwapOption<TransactionManager>>>,
+    deleters: &[TxId],
+    writers: &[TxId],
+) -> (u64, u64) {
+    use crate::core::mvcc::transaction::TxOutcome;
+    let Some(versions) = versions.filter(|_| !deleters.is_empty() || !writers.is_empty()) else {
+        return (0, 0);
     };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     let manager = loop {
@@ -9197,14 +9244,18 @@ async fn settle_superseded(versions: Option<&StdArc<ArcSwapOption<TransactionMan
             break m;
         }
         if std::time::Instant::now() >= deadline {
-            return 0;
+            return (0, 0);
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     };
-    deleters
-        .iter()
-        .filter(|&&x| manager.outcome(x) == crate::core::mvcc::transaction::TxOutcome::Committed)
-        .count() as u64
+    let reclaimed = deleters.iter().filter(|&&x| manager.outcome(x) == TxOutcome::Committed).count() as u64;
+    // Read first: nothing below it is in flight, so an outcome read after
+    // it that is not "committed" stays so (a crashed run's transaction
+    // answers "in progress" for good).
+    let oldest_active = manager.oldest_active();
+    let never_written =
+        writers.iter().filter(|&&x| x < oldest_active && manager.outcome(x) != TxOutcome::Committed).count() as u64;
+    (reclaimed, never_written)
 }
 
 /// Fills `indexes` from every version on disk.

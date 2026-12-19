@@ -554,6 +554,12 @@ fn done(toks: &[Tok<'_>], i: usize, verb: &str) -> Result<(), String> {
 /// (25001), as PostgreSQL refuses its own commands that cannot roll back
 /// (2026-11-12; applied at once with a warning before).
 pub fn restructure_verb(sql: &str) -> Option<&'static str> {
+    // Asked of every statement: only `ALTER` and `CREATE` can reshape, and
+    // the others are not tokenised three times to learn that.
+    let head = sql.trim_start();
+    if !crate::core::sql_scan::starts_with_keyword(head, "ALTER") && !crate::core::sql_scan::starts_with_keyword(head, "CREATE") {
+        return None;
+    }
     if let Some(parsed) = parse_alter(sql) {
         return Some(parsed.map_or("ALTER TABLE … PARTITION", |(_, op)| op.verb()));
     }

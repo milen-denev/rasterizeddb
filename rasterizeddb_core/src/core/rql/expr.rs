@@ -990,23 +990,29 @@ fn top_level_cast(text: &str) -> Option<usize> {
 /// The `CASE` and `END` words sit at the depth of the block they open and
 /// close, so the block as a whole reads as one top-level term.
 pub(crate) struct Nesting {
-    /// The depth of each byte, `None` inside a quoted literal or identifier.
-    depth: Vec<Option<u32>>,
+    /// Where each byte stands: [`TOP`], [`NESTED`] or [`QUOTED`] (inside a
+    /// quoted literal or identifier). A byte each, since a text may be tens
+    /// of megabytes.
+    place: Vec<u8>,
     /// Each `CASE`, `WHEN`, `THEN`, `ELSE` and `END` outside quotes, as
     /// `(start, end, depth)`, in order.
     keywords: Vec<(usize, usize, u32)>,
 }
 
+const TOP: u8 = 0;
+const NESTED: u8 = 1;
+const QUOTED: u8 = 2;
+
 impl Nesting {
     pub(crate) fn of(text: &str) -> Nesting {
         // Nothing of one literal is outside its quotes. A value of tens of
-        // megabytes is written as one, and the depths below are eight times
-        // the text.
+        // megabytes is written as one, and the places below are its size again.
         if is_one_literal(text) {
-            return Nesting { depth: Vec::new(), keywords: Vec::new() };
+            return Nesting { place: Vec::new(), keywords: Vec::new() };
         }
         let bytes = text.as_bytes();
-        let mut depth: Vec<Option<u32>> = vec![None; bytes.len()];
+        let mut place = vec![QUOTED; bytes.len()];
+        let at_level = |level: u32| if level == 0 { TOP } else { NESTED };
         let mut keywords = Vec::new();
         let mut level = 0u32;
         let mut quote: Option<u8> = None;
@@ -1026,12 +1032,12 @@ impl Nesting {
                 // Brackets nest as parentheses do: the `+` of `a[i + 1]` is
                 // the subscript's.
                 b'(' | b'[' => {
-                    depth[i] = Some(level);
+                    place[i] = at_level(level);
                     level += 1;
                 }
                 b')' | b']' => {
                     level = level.saturating_sub(1);
-                    depth[i] = Some(level);
+                    place[i] = at_level(level);
                 }
                 _ if is_word(c) && (i == 0 || !is_word(bytes[i - 1])) => {
                     let mut end = i;
@@ -1054,23 +1060,26 @@ impl Nesting {
                     if at.is_some() {
                         keywords.push((i, end, word_depth));
                     }
-                    for d in &mut depth[i..end] {
-                        *d = Some(word_depth);
-                    }
+                    place[i..end].fill(at_level(word_depth));
                     i = end;
                     continue;
                 }
-                _ => depth[i] = Some(level),
+                _ => place[i] = at_level(level),
             }
             i += 1;
         }
-        Nesting { depth, keywords }
+        Nesting { place, keywords }
     }
 
     /// Whether the byte at `at` is outside every quote, parenthesis and
     /// `CASE` block.
     pub(crate) fn top_level(&self, at: usize) -> bool {
-        self.depth.get(at).copied().flatten() == Some(0)
+        self.place.get(at) == Some(&TOP)
+    }
+
+    /// Whether the byte at `at` is outside every quote, at any depth.
+    fn unquoted(&self, at: usize) -> bool {
+        self.place.get(at).is_some_and(|p| *p != QUOTED)
     }
 }
 
@@ -1529,6 +1538,14 @@ pub(crate) fn is_predicate(text: &str) -> bool {
 
 pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
     let text = text.trim();
+    // Each step over a large text copies it again: one the memory guard
+    // ended stops here. What takes this for no expression is stopped before
+    // it writes.
+    if text.len() >= crate::core::large_memory::LARGE
+        && let Some(e) = crate::core::cancel::out_of_memory()
+    {
+        return Err(e.to_string());
+    }
     if text.is_empty() {
         return Err("empty expression".to_string());
     }
@@ -8364,7 +8381,7 @@ fn find_at_time_zone(text: &str, any_depth: bool) -> Option<(usize, usize)> {
     };
     let mut found = None;
     for i in 0..bytes.len() {
-        let reachable = if any_depth { nesting.depth.get(i).copied().flatten().is_some() } else { nesting.top_level(i) };
+        let reachable = if any_depth { nesting.unquoted(i) } else { nesting.top_level(i) };
         if !reachable || !word_at(i, b"AT") {
             continue;
         }

@@ -257,7 +257,7 @@ impl Default for Config {
             shard_hold: false,
             database_max_sessions: 0,
             database_max_in_flight: 0,
-            database_in_flight_wait_ms: 5_000,
+            database_in_flight_wait_ms: 30_000,
             tls_reload: Duration::from_secs(60),
             api_shard_role: "rasterized".to_string(),
             api_shard_database: "postgres".to_string(),

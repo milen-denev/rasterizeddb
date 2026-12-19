@@ -209,10 +209,10 @@ fn end_among(mut running: Vec<std::sync::Arc<crate::core::cancel::StatementCance
         return running.len();
     }
     // The statement holding the most, by what it charged
-    // (`StatementCancel::charge`); the oldest when none charged anything (a
-    // statement whose memory is in no charged structure).
-    let chosen = match running.iter().max_by_key(|s| s.charged()) {
-        Some(most) if most.charged() > 0 => Some(most),
+    // (`StatementCancel::charge`) and was given for a large text; the oldest
+    // when none holds anything so counted.
+    let chosen = match running.iter().max_by_key(|s| s.holding()) {
+        Some(most) if most.holding() > 0 => Some(most),
         _ => running.iter().min_by_key(|s| s.started()),
     };
     match chosen {
@@ -405,6 +405,17 @@ mod tests {
         assert_eq!(end_among(vec![old.clone(), big.clone()], false), 1);
         assert_eq!(big.tripped(), Some(CancelReason::OutOfMemory));
         assert_eq!(old.tripped(), None);
+    }
+
+    /// One reading a large text holds what it was given for that.
+    #[test]
+    fn a_statement_reading_a_large_text_is_ended_before_small_ones() {
+        let small = Arc::new(StatementCancel::new(None));
+        small.charge(1 << 20);
+        let large = Arc::new(StatementCancel::new(None).with_reserved(1 << 30));
+        assert_eq!(end_among(vec![small.clone(), large.clone()], false), 1);
+        assert_eq!(large.tripped(), Some(CancelReason::OutOfMemory));
+        assert_eq!(small.tripped(), None);
     }
 
     /// The oldest running statement is the one ended (none charged), then

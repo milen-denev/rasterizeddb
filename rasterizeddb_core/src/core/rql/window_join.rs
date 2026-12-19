@@ -217,7 +217,7 @@ fn rewrite_select(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -
 }
 
 /// The index of `reference` in `refs`, added when it is new.
-fn slot(refs: &mut Vec<String>, reference: String) -> usize {
+pub(super) fn slot(refs: &mut Vec<String>, reference: String) -> usize {
     refs.iter().position(|r| r.eq_ignore_ascii_case(&reference)).unwrap_or_else(|| {
         refs.push(reference);
         refs.len() - 1
@@ -227,7 +227,7 @@ fn slot(refs: &mut Vec<String>, reference: String) -> usize {
 /// `text` with each `PARTITION BY` and `ORDER BY` term of every `OVER (…)`
 /// that is not a bare column replaced by `__wN`, its expression added to
 /// `refs` for the inner query to compute. `None` for a named window.
-fn window_terms(text: &str, refs: &mut Vec<String>) -> Option<String> {
+pub(super) fn window_terms(text: &str, refs: &mut Vec<String>) -> Option<String> {
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
     let mut from = 0;

@@ -1004,3 +1004,41 @@ async fn an_oversized_answer_fails_its_own_request_and_closes_the_rest() {
     })
     .await
 }
+
+/// The caller told its answer was too long sends its next request on a new
+/// connection, however soon it sends it. The connection used to count as up
+/// until its task had ended, so a request sent right away was queued on it
+/// and failed with `ConnectionClosed` (CI on linux-arm64, 2026-12-17).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_request_after_an_oversized_answer_is_not_sent_on_the_dead_connection() {
+    bounded(async {
+        const BIG: u8 = 9;
+        let running = serve_with(
+            |builder| builder,
+            |data: Vec<u8>| async move {
+                match data.first().copied() {
+                    Some(BIG) => vec![BIG; 8 * 1024],
+                    _ => respond(data).await,
+                }
+            },
+        )
+        .await;
+        let client = TcpClientBuilder::new(&running.addr)
+            .timeout(Duration::from_secs(30))
+            .max_message_size(1024)
+            .build_multiplexed()
+            .await
+            .unwrap();
+        for round in 0..2000 {
+            let big = client.send(&[BIG]).await;
+            assert!(matches!(big, Err(RastcpError::MessageTooLarge { .. })), "round {round}: got {big:?}");
+            let again = request(ECHO, 7, 16);
+            match client.send(&again).await {
+                Ok(answer) => assert!(answer == again),
+                Err(e) => panic!("round {round}: {e:?}"),
+            }
+        }
+        running.task.abort();
+    })
+    .await
+}

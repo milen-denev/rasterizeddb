@@ -23,7 +23,7 @@
 #
 # The CA is for the cluster's own links only (gateway <-> shard mTLS). What
 # customers connect to is the gateway's public certificate, from a public CA
-# (install.sh --public-cert). A second run with the same --out adds missing
+# or from public-cert.sh (install.sh --public-cert). A second run with the same --out adds missing
 # hosts and leaves existing keys alone; a host's address is in its
 # certificate, so a host that moves needs its bundle made again (delete its
 # directory first).

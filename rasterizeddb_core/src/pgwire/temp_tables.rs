@@ -61,6 +61,9 @@ struct CreateTemp {
 
 fn parse_create_temp(stmt: &str) -> Option<Result<CreateTemp, (&'static str, String)>> {
     let text = stmt.trim().trim_end_matches(';').trim_end();
+    if !crate::core::sql_scan::starts_with_keyword(text, "CREATE") {
+        return None;
+    }
     let words: Vec<&str> = text.split_whitespace().collect();
     let is = |i: usize, kw: &str| words.get(i).is_some_and(|w| w.eq_ignore_ascii_case(kw));
     if !is(0, "CREATE") {

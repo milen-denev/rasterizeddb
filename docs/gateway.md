@@ -64,7 +64,7 @@ the file. A dash in a key means the same as an underscore.
 | `shard_hold` | `off` | `on`: a shard can be held for a planned restart (`PUT /v1/shards/{id}/hold`, below). Each session then counts itself while it runs a statement or a transaction; off, nothing is counted and a hold is refused (409). |
 | `database_max_sessions` | `0` (unlimited) | Per-database fair use: the client sessions one database may hold on this gateway. Over it, a login is refused with `53300` "too many connections for database". A database's own value (configuration API, `PUT /v1/databases/{db}/limits`) takes precedence. |
 | `database_max_in_flight` | `0` (unlimited) | The statements of one database in flight at once on this gateway. One over the cap waits its turn, in arrival order; statements inside an open transaction are not held. |
-| `database_in_flight_wait_ms` | `5000` | How long a statement waits for its turn before it is refused with `53400` (it had no effect, and is safe to retry). |
+| `database_in_flight_wait_ms` | `30000` | How long a statement waits for its turn before it is refused with `53400` (it had no effect, and is safe to retry). |
 | `api_sql` | `off` | `on`: the configuration API also serves `POST /v1/sql`, one statement as a database role that proves its password (below). Off, the path is 404. |
 | `api_shard_role`, `api_shard_database` | `rasterized`, `postgres` | Who the configuration API runs its shard statements as (`SHARD MAP INSTALL` for `/v1/shards` edits): a superuser of the shards' operator database. |
 

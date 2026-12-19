@@ -8421,6 +8421,14 @@ fn error_names_as_written(response: Vec<u8>) -> Vec<u8> {
 }
 
 async fn run_native_query(query: &str, database: Arc<Database>) -> Vec<u8> {
+    // Without its final `;`, and a comment after it, as pgwire's splitter
+    // leaves a statement: the passes below read it as part of the last
+    // term. `… OR (a = 1 AND n <= 10 + 10);` is no longer a group in
+    // brackets with it, so its constants were not folded, and a NUMERIC
+    // column refused the sum ("operand size does not match").
+    let mut alone = if query.contains(';') { crate::pgwire::split_statements(query) } else { Vec::new() };
+    let alone = if alone.len() == 1 { alone.pop() } else { None };
+    let query = alone.as_deref().unwrap_or(query);
     // An autocommit statement is its own transaction: `now()` is its start,
     // one instant for every call and row of it, as pgwire's
     // `execute_single_statement` sets (`statement_clock`). With no clock set
@@ -8470,6 +8478,28 @@ async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> 
         Err((_, message)) => return error_response(&message),
     };
     let stmt = with_types.as_deref().unwrap_or(stmt);
+    if let Some(message) = crate::core::rql::assignment::refusal(&database, stmt) {
+        return error_response(&message);
+    }
+    // `CREATE TABLE t (LIKE s …)`, as the PostgreSQL protocol runs it
+    // (`rql::create_like`): the table as written out, then its indexes.
+    match crate::core::rql::create_like::expand(&database, stmt, &|name: &str| name.to_string()) {
+        Some(Err((_, message))) => return error_response(&message),
+        Some(Ok((text, after))) => {
+            let reply = Box::pin(run_native_query_body(&text, database.clone())).await;
+            if reply.first() == Some(&3) {
+                return reply;
+            }
+            for sql in after {
+                let made = Box::pin(run_native_query_body(&sql, database.clone())).await;
+                if made.first() == Some(&3) {
+                    return made;
+                }
+            }
+            return reply;
+        }
+        None => {}
+    }
 
     // Views (`rql::views`) are read as derived tables and kept in a catalogue
     // written in a session's transaction; neither is open to a native

@@ -3081,8 +3081,9 @@ async fn count_rows_of(
         drop_temps(database, &inner.temps, tx).await;
     }
     let (rows, _) = counted.map_err(|e| {
-        let inner = e.strip_prefix("subquery failed: ").unwrap_or(&e);
-        if crate::core::rql::expr::is_input_error(inner) {
+        let inner = e.trim_start_matches("subquery failed: ");
+        // Nor is a derived table a rewrite made named to a client.
+        if crate::core::rql::expr::is_input_error(inner) || alias.starts_with("__") {
             inner.to_string()
         } else {
             format!("the subquery for '{}' failed: {}", alias, e)
@@ -3121,8 +3122,9 @@ async fn build_derived(
             // A value's input error is PostgreSQL's own words, unwrapped:
             // a join operand computed by a derived table (`join_on`) is
             // reported as the join reports it there.
-            let inner = e.strip_prefix("subquery failed: ").unwrap_or(&e);
-            if crate::core::rql::expr::is_input_error(inner) {
+            let inner = e.trim_start_matches("subquery failed: ");
+            // Nor is a derived table a rewrite made named to a client.
+            if crate::core::rql::expr::is_input_error(inner) || alias.starts_with("__") {
                 inner.to_string()
             } else {
                 format!("the subquery for '{}' failed: {}", alias, e)

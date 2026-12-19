@@ -23,8 +23,8 @@ cp "$repo/docker/cloud/bin/rasterizeddb_core_enterprise" "$repo/docker/cloud/bin
 cp "$repo/docker/cloud/scripts/shard.sh" "$repo/docker/cloud/scripts/gateway.sh" "$here/scripts/kms-store.sh" "$here/scripts/net-rps.sh" "$out/scripts/"
 cp "$repo/docker/cloud/config/shard.conf" "$here/config/gateway.conf.in" "$here/config/kms.conf.in" "$here/config/99-rdb-kms.sysctl.conf" "$here/config/99-rdb-kms.grub.cfg" "$here/config/90-rdb-net.sysctl.conf" "$out/config/"
 cp "$here/systemd/"*.service "$out/systemd/"
-cp "$here/install.sh" "$here/install-kms.sh" "$here/pki.sh" "$here/README.md" "$out/"
-chmod 0755 "$out/install.sh" "$out/install-kms.sh" "$out/pki.sh" "$out/scripts/"*.sh "$out/bin/"*
+cp "$here/install.sh" "$here/install-kms.sh" "$here/pki.sh" "$here/public-cert.sh" "$here/README.md" "$out/"
+chmod 0755 "$out/install.sh" "$out/install-kms.sh" "$out/pki.sh" "$out/public-cert.sh" "$out/scripts/"*.sh "$out/bin/"*
 version=$(git -C "$repo" describe --always --dirty 2>/dev/null || echo unknown)
 echo "$version" > "$out/VERSION"
 tar -C "$(dirname "$out")" -czf "$out.tar.gz" "$(basename "$out")"

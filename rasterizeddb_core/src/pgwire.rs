@@ -3152,9 +3152,13 @@ where
                 // A simple query is a unit of its own, not part of a batch.
                 state.error_in_batch = false;
                 state.message_us = crate::core::statement_clock::wall_us();
+                state.text_room = 0;
                 let _for_text = if payload.len() >= crate::core::large_memory::LARGE {
                     match Box::pin(crate::core::large_memory::room_for_text(payload.len() as u64)).await {
-                        Ok(room) => Some(room),
+                        Ok(room) => {
+                            state.text_room = room.bytes();
+                            Some(room)
+                        }
                         Err(e) => {
                             fail_statement(state, stream, "53200", e).await?;
                             state.error_in_batch = false;
@@ -3387,6 +3391,9 @@ struct SessionState {
     /// The memory the large message being handled was given
     /// (`core::large_memory`), and more its statement asked for.
     room: Option<StdArc<crate::core::large_memory::Room>>,
+    /// How much of it the message's statement was given to read its text
+    /// with; 0 for a small one.
+    text_room: u64,
     /// The explicit transaction this session is inside, if any.
     ///
     /// `None` means autocommit: each statement gets a transaction of its own.
@@ -3975,6 +3982,7 @@ impl SessionState {
             text_shapes: HashMap::new(),
             portals: HashMap::new(),
             room: None,
+            text_room: 0,
             transaction: None,
             default_isolation: IsolationLevel::default(),
             default_read_only: false,
@@ -5807,6 +5815,17 @@ where
     // back into the SQL text as properly quoted literals.
     // A large value a plain write only stores stays out of the text
     // (`large_values`), until this returns.
+    // And one it decodes first (`decode($2, 'hex')`) is decoded here.
+    let decoded = match large_values::any(&params) {
+        true => large_values::read_decoded(query, &params),
+        false => None,
+    };
+    let was_decoded = decoded.is_some();
+    let (decoded_text, params) = match decoded {
+        Some((text, read)) => (Some(text), read),
+        None => (None, params),
+    };
+    let query = decoded_text.as_deref().unwrap_or(query);
     let large = match large_values::any(&params) {
         true => Box::pin(large_values::set_aside(database, state, query, &params)).await,
         false => None,
@@ -5815,13 +5834,17 @@ where
     let holds_large = bound >= crate::core::large_memory::LARGE;
     // One that has to be read as text costs many times its size: it waits
     // until there is room for that too.
+    state.text_room = 0;
     let _for_text = if (holds_large && large.is_none()) || query.len() >= crate::core::large_memory::LARGE {
         let values: u64 = match large {
             Some(_) => 0,
             None => params.iter().map(|p| p.value.as_ref().map_or(0, Vec::len) as u64 * if p.format == 1 { 2 } else { 1 }).sum(),
         };
         match Box::pin(crate::core::large_memory::room_for_text(values + query.len() as u64)).await {
-            Ok(room) => Some(room),
+            Ok(room) => {
+                state.text_room = room.bytes();
+                Some(room)
+            }
             Err(e) => return fail_statement(state, stream, "53200", e).await,
         }
     } else {
@@ -5855,7 +5878,8 @@ where
         // encoders store as sent (`value_codec::written_constant_text`).
         let untyped = crate::pg_params::untyped_number_texts(&params);
         let run = crate::core::value_codec::with_untyped_params(untyped, async {
-            if !is_copy {
+            // One with decoded values is no longer the text it was prepared as.
+            if !is_copy && !was_decoded {
                 // Each value as `inline_params` wrote it into `query`.
                 let literals = params.iter().map(|p| crate::pg_params::param_literal(p).ok()).collect();
                 execute_watched(database, state, stream, Watched::Named(&stmt_name), &query, literals, &result_formats, true).await
@@ -9107,7 +9131,8 @@ where
     let holds_reply = state.transaction.is_none();
     let cancel = {
         let mut base = crate::core::cancel::StatementCancel::new(deadline)
-            .with_lock_timeout(state.lock_timeout_ms.unwrap_or(0));
+            .with_lock_timeout(state.lock_timeout_ms.unwrap_or(0))
+            .with_reserved(state.text_room);
         if let Some(bytes) = state.statement_memory {
             base = base.with_memory_budget(bytes);
         }
@@ -11293,6 +11318,17 @@ pub(crate) fn rewrite_statement_text<'a>(
         Some(Err(refusal)) => return Err(refusal),
         None => {}
     }
+    // `ORDER BY 'o'`, which sorts by nothing: PostgreSQL's 42601. The MySQL
+    // and SQL Server front ends sort by a constant as those servers do.
+    if !crate::core::rql::assignment::IMPLICIT_ASSIGNMENT.try_with(|on| *on).unwrap_or(false)
+        && let Some(message) = crate::core::rql::output_names::constant_sort(&stmt)
+    {
+        return Err(("42601", message));
+    }
+    // `ORDER BY x` with two output columns called `x` (`rql::output_names`).
+    if let Some(message) = crate::core::rql::output_names::ambiguous(&stmt, &|name| relation_column_names(database, name)) {
+        return Err(("42702", message));
+    }
     // A query the columnar engine would answer goes to it whole; what it
     // declines is rewritten then (`execute_single_statement`).
     #[cfg(feature = "columnar")]
@@ -11352,7 +11388,8 @@ fn relational_rewrites(sql: &str, database: &Database) -> Result<Option<String>,
         }
     }
     // ROLLUP, CUBE and GROUPING SETS as the UNION ALL of their grouping
-    // sets' queries (`core::rql::grouping_sets`).
+    // sets' queries, and a window over groups over a derived table of them
+    // (`core::rql::grouping_sets`).
     match crate::core::rql::grouping_sets::rewrite_statement(&stmt) {
         Some(Ok(text)) => take(&mut stmt, Some(text)),
         Some(Err(refusal)) => return Err(refusal),
@@ -11878,10 +11915,33 @@ where
         fail_statement(state, stream, code, &message).await?;
         return Ok(());
     }
+    // `CREATE TABLE t (LIKE s …)`: written out as `s`'s columns, then run
+    // as written; the indexes `INCLUDING INDEXES` copies are made after it
+    // (`rql::create_like`).
+    let like = {
+        let temps = &state.temp_tables;
+        let source = |name: &str| temps.iter().find(|t| t.name == name).map_or_else(|| name.to_string(), |t| t.real.clone());
+        crate::core::rql::create_like::expand(database, stmt, &source)
+    };
+    match like {
+        Some(Err((code, message))) => return fail_statement(state, stream, code, &message).await,
+        Some(Ok((text, after))) => {
+            Box::pin(execute_single_statement_unscoped(database, state, stream, &text, result_formats, omit_description)).await?;
+            if !state.statement_failed {
+                for sql in after {
+                    if let Err(e) = Box::pin(view_statements::run_internal_ddl(database, state, &sql)).await? {
+                        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        None => {}
+    }
     if temp_tables::handle_create(database, state, stream, stmt).await? {
         return Ok(());
     }
-    {
+    if crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "DISCARD") {
         let lower = stmt.trim().trim_end_matches(';').to_ascii_lowercase();
         let words: Vec<&str> = lower.split_whitespace().collect();
         match words.as_slice() {
@@ -11906,6 +11966,14 @@ where
         }
         None => stmt,
     };
+    // An `INSERT … SELECT` of a column its target does not take, refused
+    // from the types (`rql::assignment`).
+    if !state.view_internal
+        && let Some(message) = crate::core::rql::assignment::refusal(database, stmt)
+        && !show_parameter(state, crate::core::rql::assignment::IMPLICIT_PARAMETER).is_some_and(|v| v.trim_matches('\'') == "on")
+    {
+        return fail_statement(state, stream, "42804", &message).await;
+    }
     // `ALTER VIEW v OWNER TO r` and `ALTER SEQUENCE s OWNER TO r`, which
     // `pg_dump` writes after each: the privilege statement they are, before
     // the view and sequence statements, which read only their own `ALTER`
@@ -12457,13 +12525,16 @@ where
     // divergence is warned when it becomes possible, which is the only moment
     // it can be seen: by abort time the damage is already applied.
     if state.current_tx().is_some() {
-        let head = stmt.trim_start().to_ascii_uppercase();
+        // Its first word only: not a copy of a 100 KB batch upper-cased.
+        let head = stmt.trim_start().as_bytes();
         // Not TRUNCATE: it deletes rows in the block's transaction, and
         // rolls back with it (`executor::execute_truncate`).
         // Nor a role statement, whose catalogue write is the block's
         // (`execute_role_statement_in`), nor CREATE/DROP DATABASE, which a
         // block refuses (25001).
-        if (head.starts_with("CREATE") || head.starts_with("ALTER") || head.starts_with("DROP"))
+        if ["CREATE", "ALTER", "DROP"]
+            .iter()
+            .any(|w| head.get(..w.len()).is_some_and(|h| h.eq_ignore_ascii_case(w.as_bytes())))
             && !database.block_ddl_covers(stmt)
             && crate::auth::parse_role_statement(stmt).is_none()
             && parse_database_statement(stmt).is_none()
@@ -14813,7 +14884,11 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     if has("negative substring length not allowed") {
         return "22011";
     }
-    if has("null character not permitted") || has("requested character too large") || has("requested length too large") {
+    if has("null character not permitted")
+        || has("requested character too large")
+        || has("requested length too large")
+        || has("-byte limit of a stored value")
+    {
         return "54000";
     }
     if has("cannot take square root of a negative number")
@@ -14963,6 +15038,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // and the message answered XX000 (0A000 from a derived table).
     if (raw.starts_with("column reference \"") && raw.ends_with("\" is ambiguous"))
         || (has("column ") && has(" is ambiguous; qualify"))
+        || ((raw.starts_with("order by \"") || raw.starts_with("group by \"")) && raw.ends_with("\" is ambiguous"))
     {
         return "42702";
     }
@@ -14979,7 +15055,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     }
     // `invalid_column_reference` too: `GROUP BY 3` or `ORDER BY 3` past the
     // select list, or a UNION's result.
-    if has(" position ") && (has("is not in the select list") || has("is not in the union")) {
+    if has(" position ") && (has("is not in the select list") || has("is not in select list") || has("is not in the union")) {
         return "42P10";
     }
     // A foreign key's definition (phase 3 P4), in PostgreSQL's words, ahead
@@ -15023,6 +15099,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         || has("cannot be cast automatically to type")
     {
         return "42804";
+    }
+    // A set operation sorted by what is no column of its result.
+    if has("must name a column of the union's result") {
+        return "0A000";
     }
     // A set operation over two type families (`set_ops`): "UNION types text
     // and bigint cannot be matched", also under the name of the CTE or the
@@ -17764,6 +17844,12 @@ where
     S: AsyncWrite + Unpin,
 {
     let s = stmt.trim();
+    // Nothing answered here is a row change, and a row change can be a
+    // 100 KB batch (`COPY` sends them): it is not lower-cased and scanned
+    // by every check below to learn that.
+    if ["INSERT", "UPDATE", "DELETE"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(s, w)) {
+        return Ok(false);
+    }
     let s_lower = s.to_ascii_lowercase();
     // `SET LOCAL rdb.global_txn = 'g'`: the gateway's id for the
     // multi-shard transaction this block is one part of, so the cluster's
@@ -21905,7 +21991,7 @@ mod sqlstate_tests {
             ("NOT LIKE is not supported yet", "0A000"),
             ("GROUP BY position 3 is not in the select list, which has 2 item(s)", "42P10"),
             ("ORDER BY position 0 is not in the select list, which has 1 item(s)", "42P10"),
-            ("ORDER BY position 4 is not in the UNION's result", "42P10"),
+            ("ORDER BY position 4 is not in select list", "42P10"),
             ("'FOR UPDATE NOWAIT SKIP LOCKED' is not a supported locking clause", "0A000"),
             (
                 "unexpected Ident(\"x\") after the end of the expression",

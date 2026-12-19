@@ -275,6 +275,10 @@ pub(crate) struct BridgeOptions {
     /// The front end's own leniency over booleans: MySQL's `SUM(active)`.
     /// See `aggregate::MYSQL_BOOLEAN_AGGREGATES`.
     pub(crate) lenient_booleans: bool,
+    /// Text and numbers converted into each other on assignment, as MySQL
+    /// and SQL Server convert them (`rql::assignment`). Not a gateway's
+    /// sessions, which are PostgreSQL clients'.
+    pub(crate) implicit_assignment: bool,
     /// The front end asks for a large message's memory itself, before the
     /// message reaches it (`core::large_memory`): the session does not.
     pub(crate) room_given: bool,
@@ -452,12 +456,13 @@ impl PgBridge {
             watch,
             parameters,
             lenient_booleans,
+            implicit_assignment,
             room_given,
         } = options;
         // A front-end node (B4.7): the session runs on the cluster, and this
         // node's database is the copy of its schema the front end reads.
         if let Some(gateway) = upstream() {
-            let _ = (limits, watch, parameters, lenient_booleans, room_given);
+            let _ = (limits, watch, parameters, lenient_booleans, implicit_assignment, room_given);
             drop(guard);
             return Self::open_remote(gateway, database, database_name, login).await;
         }
@@ -472,6 +477,7 @@ impl PgBridge {
             }
         };
         let session = ROOM_GIVEN.scope(room_given, session);
+        let session = crate::core::rql::assignment::IMPLICIT_ASSIGNMENT.scope(implicit_assignment, session);
         if lenient_booleans {
             tokio::spawn(PEER_WATCH.scope(
                 watch,
@@ -832,10 +838,15 @@ impl PgBridge {
                     bridge.pid = i32::from_be_bytes(body[0..4].try_into().unwrap());
                     bridge.key = i32::from_be_bytes(body[4..8].try_into().unwrap());
                 }
-                b'Z' => return Ok(bridge),
+                b'Z' => break,
                 _ => {}
             }
         }
+        // The session runs on the cluster, where the local bridge's
+        // `IMPLICIT_ASSIGNMENT` does not reach.
+        bridge.query(&format!("SET {} = on", crate::core::rql::assignment::IMPLICIT_PARAMETER));
+        while bridge.next().await.map_err(OpenRefused::Io)?.tag != b'Z' {}
+        Ok(bridge)
     }
 
     /// Whether a transaction block is open (or failed and not yet closed).

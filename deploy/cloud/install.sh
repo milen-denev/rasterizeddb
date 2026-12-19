@@ -100,6 +100,25 @@ user=rasterizeddb
 if [ "$role" = shard ]; then data=$R/var/lib/rasterizeddb; bin=rasterizeddb_core_enterprise; else data=$R/var/lib/rdb-gateway; bin=rasterizeddb_gateway_enterprise; fi
 [ -x "$kit/bin/$bin" ] || die "the kit has no bin/$bin"
 
+# What customers will be shown, checked before anything is installed: a
+# certificate of the wrong kind works with lenient clients and is refused by
+# strict ones, so it would be found out by a customer.
+if [ "$role" = gateway ] && [ -n "$public_cert" ]; then
+  [ -f "$public_cert" ] && [ -f "$public_key" ] || die "--public-cert needs --public-key, both files"
+  if ! command -v openssl >/dev/null; then
+    echo "install.sh: no openssl here: $public_cert is installed unchecked" >&2
+  else
+    openssl x509 -in "$public_cert" -noout 2>/dev/null || die "$public_cert holds no certificate"
+    # The first in the file is the gateway's own; a CA's may follow it.
+    if openssl x509 -in "$public_cert" -noout -text | grep -q 'CA:TRUE'; then
+      die "$public_cert begins with a CA's certificate (openssl req -x509 makes one): strict clients refuse it as a server's own. public-cert.sh makes a right one"
+    fi
+    openssl x509 -in "$public_cert" -noout -checkend 0 >/dev/null || die "$public_cert has expired"
+    [ "$(openssl x509 -in "$public_cert" -noout -pubkey)" = "$(openssl pkey -in "$public_key" -pubout 2>/dev/null)" ] ||
+      die "$public_key is not the key of $public_cert"
+  fi
+fi
+
 # The service user: no login, no home but its data.
 if [ "$root" = / ] && ! id "$user" >/dev/null 2>&1; then
   useradd --system --user-group --no-create-home --home-dir /var/lib/rasterizeddb --shell /usr/sbin/nologin "$user"
@@ -163,7 +182,6 @@ else
   install -m 0600 "$bundle/gateway.key" "$etc/tls/gateway.key"
   install -m 0600 "$bundle/secrets/api.token" "$etc/secrets/api.token"
   if [ -n "$public_cert" ]; then
-    [ -f "$public_cert" ] && [ -f "$public_key" ] || die "--public-cert needs --public-key, both files"
     install -m 0644 "$public_cert" "$etc/tls/public.pem"
     install -m 0600 "$public_key" "$etc/tls/public.key"
     client_cert=/etc/rasterizeddb/tls/public.pem client_key=/etc/rasterizeddb/tls/public.key

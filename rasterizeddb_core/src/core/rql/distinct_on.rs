@@ -151,7 +151,7 @@ fn mentions_distinct(sql: &str) -> bool {
 }
 
 /// `text` past a leading `word` (any case) and the whitespace after it.
-fn strip_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
+pub(super) fn strip_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
     let t = text.trim_start();
     let head = t.get(..word.len())?;
     if !head.eq_ignore_ascii_case(word) {
@@ -165,7 +165,7 @@ fn strip_word<'a>(text: &'a str, word: &str) -> Option<&'a str> {
 }
 
 /// Where the phrase starting at `at` (`ORDER BY`, `GROUP BY`) ends.
-fn phrase_end(sql: &str, at: usize, words: &[&str]) -> usize {
+pub(super) fn phrase_end(sql: &str, at: usize, words: &[&str]) -> usize {
     let mut cursor = at;
     for (i, word) in words.iter().enumerate() {
         if i > 0 {
@@ -182,7 +182,7 @@ fn top_level_comma(text: &str) -> bool {
 }
 
 /// Whether `text` holds `word` as a whole word outside quotes.
-fn has_word(text: &str, word: &str) -> bool {
+pub(super) fn has_word(text: &str, word: &str) -> bool {
     word_positions(text, word).next().is_some()
 }
 
@@ -238,7 +238,7 @@ pub(crate) fn calls_an_aggregate(text: &str) -> bool {
 /// dropped beside punctuation), letters folded and enclosing parentheses
 /// removed, all outside quotes, so `(ts % 2)` and `ts%2` are one key and
 /// `x = 'A'` and `x = 'a'` are two.
-fn norm(text: &str) -> String {
+pub(super) fn norm(text: &str) -> String {
     let mut t = text.trim();
     while t.starts_with('(') && crate::core::rql::expr::matching_paren(t, 0) == Some(t.len() - 1) {
         t = t[1..t.len() - 1].trim();
@@ -289,7 +289,11 @@ fn may_have_bare_alias(item: &str) -> bool {
 /// PostgreSQL's name for an unaliased item: a window call or a filtered
 /// aggregate is named after its function (`count(*) OVER ()` is `count`), so
 /// the name is figured from the text before a top-level `OVER` or `FILTER`.
-fn figure_name(expr: &str) -> String {
+pub(super) fn figure_name(expr: &str) -> String {
+    // A window in a `CASE` is not what names it.
+    if crate::core::sql_scan::starts_with_keyword(expr.trim_start(), "CASE") {
+        return pg_column_name(expr);
+    }
     let cut = ["OVER", "FILTER"]
         .iter()
         .filter_map(|w| word_positions(expr, w).find(|&at| depth_at(expr, at) == 0))
@@ -298,7 +302,7 @@ fn figure_name(expr: &str) -> String {
 }
 
 /// A bare identifier, maybe quoted: what can name an output column.
-fn as_identifier(text: &str) -> Option<(&str, bool)> {
+pub(super) fn as_identifier(text: &str) -> Option<(&str, bool)> {
     let t = text.trim();
     if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') && !t[1..t.len() - 1].contains('"') {
         return Some((&t[1..t.len() - 1], true));
@@ -327,7 +331,7 @@ fn split_as(item: &str) -> (&str, Option<&str>) {
 }
 
 /// Parenthesis depth at byte `at`, outside quotes.
-fn depth_at(text: &str, at: usize) -> usize {
+pub(super) fn depth_at(text: &str, at: usize) -> usize {
     let mut depth = 0usize;
     let mut quote: Option<u8> = None;
     for &c in &text.as_bytes()[..at] {
@@ -452,7 +456,7 @@ impl Columns {
 /// FIRST`/`NULLS LAST`, rendered back as written (`""`, `" DESC NULLS
 /// LAST"`). Read from the end, so an expression of any shape — a window call
 /// with its own `ORDER BY`, a `CASE` — is kept whole.
-fn sort_term(raw: &str) -> Option<(&str, String)> {
+pub(super) fn sort_term(raw: &str) -> Option<(&str, String)> {
     let mut rest = raw.trim();
     let mut nulls = "";
     if let Some((before, w)) = last_word(rest) {

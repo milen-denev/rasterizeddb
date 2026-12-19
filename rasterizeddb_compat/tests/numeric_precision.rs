@@ -478,7 +478,7 @@ async fn an_own_scale_refusal_names_its_own_limit() {
         format!("INSERT INTO w VALUES (2, '{too_long}')"),
         format!("UPDATE w SET n = {too_long} WHERE id = 1"),
         format!("UPDATE w SET n = '{too_long}' WHERE id = 1"),
-        format!("UPDATE w SET n = '{too_long}' || '' WHERE id = 1"),
+        format!("UPDATE w SET n = ('{too_long}' || '')::numeric WHERE id = 1"),
     ] {
         let message = error_text(&c, &sql).await;
         assert_eq!(

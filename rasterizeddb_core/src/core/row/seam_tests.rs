@@ -91,6 +91,7 @@ const SCHEMA_ONLY: &[&str] = &[
 /// new one cannot be added without also being proven to refuse.
 const CALLED_ON_SHELL: &[&str] = &[
     "express_point",
+    "scan_is_cached",
     "point_of_row",
     "io_rows",
     "io_pointers",
@@ -488,6 +489,7 @@ async fn a_shell_refuses_every_data_method() {
     expect("index_bytes", unit(shell.index_bytes()));
     expect("io_sequence", unit(shell.io_sequence()));
     expect("filters", unit(shell.filters()));
+    expect("scan_is_cached", unit(shell.scan_is_cached("id = 1")));
     expect("indexes", unit(shell.indexes()));
     expect("last_row_id", unit(shell.last_row_id()));
     expect("ids_reserved_upto", unit(shell.ids_reserved_upto()));
