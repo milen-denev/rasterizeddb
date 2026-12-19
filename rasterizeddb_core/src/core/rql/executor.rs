@@ -303,6 +303,9 @@ async fn execute_join_with(
         // — and the statement's keys are its own, so the result is not cached.
         let mut predicate = std::borrow::Cow::Borrowed(relation.predicate.as_str());
         let mut cache = true;
+        // Restricted by a key set (below): still folded ahead of the join
+        // when it is the fact, uncached.
+        let mut keyed = false;
         if let (Some(term), crate::core::database::Relation::Plain(table)) = (key_term.as_ref(), &source) {
             if let Ok(term) = crate::core::tokenizer::predicate_rewrite::rewrite_scan_where(term, schema) {
                 let restricted = if relation.predicate.is_empty() {
@@ -314,6 +317,48 @@ async fn execute_join_with(
                     crate::core::rql::join::note_key_pushdown();
                     predicate = std::borrow::Cow::Owned(restricted);
                     cache = false;
+                }
+            }
+        }
+        // No index took the neighbour's keys: a large relation is still read
+        // only for them, tested on each row as a key set (`key_set_edge`).
+        // Fewer keys than a quarter of its row slots, or the test costs more
+        // than the rows it saves (TPC-H Q14's parts, a third kept); not the
+        // relation folded ahead of the join, whose column scan is cheaper
+        // than the test (Q11's partsupp, Q21's lineitem); and not when the
+        // cache holds the whole scan, which costs less to read.
+        if cache
+            && fact.as_ref().is_none_or(|f| f.fact != index)
+            && let crate::core::database::Relation::Plain(table) = &source
+            && table.scan_is_cached(&relation.predicate).is_ok_and(|cached| !cached)
+        {
+            if let Some((column, keys, from)) = crate::core::rql::join::key_set_edge(&plan, index, &sets) {
+                let slots = table.row_slots().await.unwrap_or(0);
+                // What share of its own table the neighbour kept: a whole
+                // table's keys keep every row that refers to it (TPC-H Q13's
+                // orders, every customer's), however few they are beside it.
+                let source_slots = match database.relation_for(&plan.relations[from].table, owner(), TableMode::AccessShare).await {
+                    Ok(Some(crate::core::database::Relation::Plain(t))) => t.row_slots().await.unwrap_or(0),
+                    _ => 0,
+                };
+                let kept = sets[from].as_ref().map_or(u64::MAX, |set| set.len() as u64);
+                let keys: Option<Vec<i64>> = keys.iter().map(|k| i64::try_from(*k).ok()).collect();
+                if let (Some(keys), Some(statement)) = (keys, crate::core::cancel::current())
+                    && slots >= 20_000
+                    && (keys.len() as u64).saturating_mul(4) <= slots
+                    && kept.saturating_mul(4) <= source_slots
+                {
+                    statement.charge(crate::core::rql::key_set::KeySet::bytes_for(keys.len()));
+                    let set = crate::core::rql::key_set::KeySet::new(&keys, false);
+                    let term = format!("{}({column}, {}) = true", crate::core::rql::key_set::FUNCTION, set.id());
+                    statement.hold(std::sync::Arc::new(set));
+                    // In the scan's own words, as a neighbour's key term is.
+                    if let Ok(term) = crate::core::tokenizer::predicate_rewrite::rewrite_scan_where(&term, schema) {
+                        predicate = std::borrow::Cow::Owned(if predicate.is_empty() { term } else { format!("({predicate}) AND {term}") });
+                        cache = false;
+                        keyed = true;
+                        JOIN_KEY_SETS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                 }
             }
         }
@@ -366,8 +411,8 @@ async fn execute_join_with(
                     }
                     _ => None,
                 };
-                if from_keys.is_none() && cache && let Some(fold) = fact.as_ref().filter(|f| f.fact == index) {
-                    match Box::pin(fold_fact(fold, &source, predicate, query_fetch.clone(), visibility.clone(), tx)).await {
+                if from_keys.is_none() && (cache || keyed) && let Some(fold) = fact.as_ref().filter(|f| f.fact == index) {
+                    match Box::pin(fold_fact(fold, &source, predicate, query_fetch.clone(), visibility.clone(), tx, cache)).await {
                         Ok(groups) => fact_groups = groups,
                         Err(e) => return error(&e),
                     }
@@ -419,7 +464,7 @@ async fn execute_join_with(
                 let visibility =
                     statement_snapshot.get_or_insert_with(|| pt.read_visibility_for(tx)).clone();
                 if let Some(fold) = fact.as_ref().filter(|f| f.fact == index) {
-                    match Box::pin(fold_fact(fold, &source, &relation.predicate, query_fetch.clone(), visibility.clone(), tx)).await {
+                    match Box::pin(fold_fact(fold, &source, &relation.predicate, query_fetch.clone(), visibility.clone(), tx, true)).await {
                         Ok(groups) => fact_groups = groups,
                         Err(e) => return error(&e),
                     }
@@ -1686,6 +1731,201 @@ async fn in_keys(
     Some((operand_at, test))
 }
 
+/// `SELECT DISTINCT operand FROM <the statement's FROM> WHERE <the rest of
+/// its WHERE>` for `found`, an `operand [NOT] IN (SELECT …)` that is a
+/// conjunct of one `SELECT`'s `WHERE`: every outer row the `IN` is asked
+/// about holds one of these values (the other conjuncts only take rows
+/// away). `None` for any other shape, or when the rest reads a subquery.
+fn outer_keys_sql(current: &str, found: &crate::core::rql::subquery::InSubquery) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    // `operand [NOT] IN (`.
+    let term_end = found.end;
+    let head = current[..found.negated_start.unwrap_or(found.start)].trim_end();
+    let head = match found.negated_start {
+        Some(_) => head,
+        None => {
+            let n = head.len().checked_sub(2).filter(|&n| head[n..].eq_ignore_ascii_case("IN"))?;
+            current[..n].trim_end()
+        }
+    };
+    let operand_at = head
+        .char_indices()
+        .rev()
+        .take_while(|(_, c)| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '"'))
+        .last()
+        .map(|(i, _)| i)?;
+    let operand = &head[operand_at..];
+    if !operand.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '"') {
+        return None;
+    }
+    // The statement: one `SELECT … FROM … WHERE …`, the `IN` in its
+    // `WHERE`.
+    let branch = set_op_branch_at(current, found.start);
+    if branch.len() != current.len() || !crate::core::sql_scan::starts_with_keyword(current.trim_start(), "SELECT") {
+        return None;
+    }
+    let from = find_keyword(current, "FROM", 0)?;
+    let filter = find_keyword(current, "WHERE", from)?;
+    if filter + 5 > operand_at {
+        return None;
+    }
+    let filter_end = ["GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"]
+        .iter()
+        .filter_map(|k| find_keyword(current, k, term_end))
+        .min()
+        .unwrap_or(current.len());
+    let body = &current[filter + 5..filter_end];
+    let rest = rest_of_conjunction(body, operand_at - (filter + 5)..term_end - (filter + 5))?;
+    let relations = current[from + 4..filter].trim();
+    let has_select = |text: &str| find_keyword(text, "SELECT", 0).is_some() || text.to_ascii_uppercase().contains("SELECT");
+    if has_select(&rest) || has_select(relations) {
+        return None;
+    }
+    Some(format!("SELECT DISTINCT {operand} FROM {relations} WHERE {rest}"))
+}
+
+/// The answer of `found`, an `operand IN (SELECT k FROM t … )` conjunct of a
+/// `SELECT`'s `WHERE`, read only for the keys an outer row holds: the outer
+/// side's keys first (`outer_keys_sql`), held as a key set, and the inner
+/// query run with `__rdb_in_keys(k, set)` as one more conjunct of its own
+/// `WHERE`. TPC-H Q4's `EXISTS` grouped every late lineitem's order (3.8
+/// million rows, 2.7 s) to answer for the 57 thousand orders of one
+/// quarter; [`semi_join_probe`] cut that list only after it was built.
+/// PostgreSQL's semi-join starts from the smaller side too.
+///
+/// Every outer row the `IN` is asked about holds one of those keys, and an
+/// inner row with any other key (or a NULL one) equals no such row: a
+/// conjunct of a `WHERE`, the `IN` is true for the same outer rows. Not for
+/// `NOT IN`, where an inner NULL decides.
+///
+/// `None` (run as written) unless the inner query is `SELECT [DISTINCT]
+/// [q.]k [AS n] FROM t [[AS] q] [WHERE …] [GROUP BY …] [ORDER BY …]` with
+/// `k` an integer column of `t`, `t` holds at least `LEAST_INNER` row slots,
+/// and the outer keys are integers and under a quarter of them.
+/// `RDB_SEMI_JOIN_FIRST=0` turns it off.
+async fn outer_first_rows(
+    current: &str,
+    found: &crate::core::rql::subquery::InSubquery,
+    database: &Arc<Database>,
+    tx: TxId,
+) -> Option<Vec<crate::core::row::row::Row>> {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::join::find_keyword;
+    // (A test's tables are small.)
+    const LEAST_INNER: u64 = if cfg!(test) { 1_000 } else { 200_000 };
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("RDB_SEMI_JOIN_FIRST").map_or(true, |v| v != "0"))
+        || !crate::core::rql::key_set::enabled()
+        || found.negated_start.is_some()
+    {
+        return None;
+    }
+    let inner = found.inner_sql.trim().trim_end_matches(';').trim_end();
+    if !crate::core::sql_scan::starts_with_keyword(inner, "SELECT") {
+        return None;
+    }
+    let from = find_keyword(inner, "FROM", 0)?;
+    if ["UNION", "INTERSECT", "EXCEPT", "LIMIT", "OFFSET", "FETCH", "HAVING", "WINDOW", "FOR"]
+        .iter()
+        .any(|w| find_keyword(inner, w, 0).is_some())
+    {
+        return None;
+    }
+    // The one item: `[DISTINCT] [q.]k [AS n]`.
+    let mut list = inner["SELECT".len()..from].trim();
+    if crate::core::sql_scan::starts_with_keyword(list, "DISTINCT") {
+        list = list["DISTINCT".len()..].trim_start();
+    }
+    let column = find_keyword(list, "AS", 0).map_or(list, |at| list[..at].trim());
+    let word = |t: &str| !t.is_empty() && !t.as_bytes()[0].is_ascii_digit() && t.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    let (qualifier, name) = match column.split_once('.') {
+        Some((q, n)) => (Some(q), n),
+        None => (None, column),
+    };
+    if !word(name) || qualifier.is_some_and(|q| !word(q)) {
+        return None;
+    }
+    let tail_at = ["GROUP", "ORDER"].iter().filter_map(|w| find_keyword(inner, w, from)).min().unwrap_or(inner.len());
+    let where_at = find_keyword(inner, "WHERE", from).filter(|at| *at < tail_at);
+    // `t`, `t q` or `t AS q`.
+    let words: Vec<&str> = inner[from + "FROM".len()..where_at.unwrap_or(tail_at)].split_whitespace().collect();
+    let (table, label) = match words.as_slice() {
+        [table] => (*table, *table),
+        [table, alias] => (*table, *alias),
+        [table, kw, alias] if kw.eq_ignore_ascii_case("AS") => (*table, *alias),
+        _ => return None,
+    };
+    if !word(table) || !word(label) || qualifier.is_some_and(|q| !q.eq_ignore_ascii_case(label)) {
+        return None;
+    }
+    let source = database.relation_for(table, owner(), TableMode::AccessShare).await.ok()??;
+    let crate::core::database::Relation::Plain(plain) = &source else { return None };
+    let field = source.schema().fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name)).cloned()?;
+    if !matches!(field.db_type, DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64) {
+        return None;
+    }
+    let slots = plain.row_slots().await.ok()?;
+    if slots < LEAST_INNER {
+        return None;
+    }
+    let statement = crate::core::cancel::current()?;
+    let keys_sql = outer_keys_sql(current, found)?;
+    let outer = run_subquery_for(&keys_sql, database, tx, SubqueryNeed::Membership).await.ok()?;
+    if outer.len() as u64 > slots / 4 {
+        return None;
+    }
+    let mut keys = Vec::with_capacity(outer.len());
+    for row in &outer {
+        match row.columns.as_slice() {
+            [c] if c.column_type == DbType::NULL => {}
+            [c] => keys.push(integer_key(c)? as i64),
+            _ => return None,
+        }
+    }
+    statement.charge(crate::core::rql::key_set::KeySet::bytes_for(keys.len()));
+    let set = crate::core::rql::key_set::KeySet::new(&keys, false);
+    let test = format!("{}({column}, {}) = true", crate::core::rql::key_set::FUNCTION, set.id());
+    statement.hold(std::sync::Arc::new(set));
+    // Each conjunct of its own `WHERE` kept one, beside the test: under one
+    // pair of parentheses they were one term over every relation the inner
+    // query joins, and TPC-H Q20's `ps_partkey IN (…)` no longer narrowed
+    // `partsupp`'s scan. A conjunct is parenthesised only for its `OR`.
+    let narrowed = match where_at {
+        Some(at) => {
+            let mut terms = vec![test];
+            for term in crate::core::rql::join::split_conjuncts(inner[at + "WHERE".len()..tail_at].trim()) {
+                let term = term.trim();
+                if term.is_empty() {
+                    continue;
+                }
+                let or = crate::core::rql::join::find_keyword(term, "OR", 0).is_some();
+                terms.push(if or { format!("({term})") } else { term.to_string() });
+            }
+            format!("{} WHERE {} {}", &inner[..at], terms.join(" AND "), &inner[tail_at..])
+        }
+        None => format!("{} WHERE {test} {}", inner[..tail_at].trim_end(), &inner[tail_at..]),
+    };
+    let rows = run_subquery_for(&narrowed, database, tx, SubqueryNeed::Membership).await.ok()?;
+    SEMI_JOINS_FIRST.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    Some(rows)
+}
+
+/// The join scans read through a neighbour's key set (`join::key_set_edge`).
+static JOIN_KEY_SETS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many join scans were read through a neighbour's key set.
+pub fn join_key_sets() -> u64 {
+    JOIN_KEY_SETS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The `IN`s answered outer side first ([`outer_first_rows`]).
+static SEMI_JOINS_FIRST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// How many `IN`s were answered outer side first.
+pub fn semi_joins_first() -> u64 {
+    SEMI_JOINS_FIRST.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `rows`, the answer of `found`'s inner query, without the rows no outer
 /// row can match: a hash semi-join's probe, the outer side's keys in a
 /// `rasterizeddb_asm::table::KeyTable`.
@@ -1712,57 +1952,11 @@ async fn semi_join_probe(
     tx: TxId,
 ) -> Result<Vec<crate::core::row::row::Row>, Vec<crate::core::row::row::Row>> {
     use crate::core::db_type::DbType;
-    use crate::core::rql::join::find_keyword;
     // One integer column, or a NULL.
     if rows.iter().any(|r| r.columns.len() != 1 || (r.columns[0].column_type != DbType::NULL && integer_key(&r.columns[0]).is_none())) {
         return Err(rows);
     }
-    let keys_sql = (|| {
-        // `operand [NOT] IN (`.
-        let term_end = found.end;
-        let head = current[..found.negated_start.unwrap_or(found.start)].trim_end();
-        let head = match found.negated_start {
-            Some(_) => head,
-            None => {
-                let n = head.len().checked_sub(2).filter(|&n| head[n..].eq_ignore_ascii_case("IN"))?;
-                current[..n].trim_end()
-            }
-        };
-        let operand_at = head
-            .char_indices()
-            .rev()
-            .take_while(|(_, c)| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '"'))
-            .last()
-            .map(|(i, _)| i)?;
-        let operand = &head[operand_at..];
-        if !operand.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '"') {
-            return None;
-        }
-        // The statement: one `SELECT … FROM … WHERE …`, the `IN` in its
-        // `WHERE`.
-        let branch = set_op_branch_at(current, found.start);
-        if branch.len() != current.len() || !crate::core::sql_scan::starts_with_keyword(current.trim_start(), "SELECT") {
-            return None;
-        }
-        let from = find_keyword(current, "FROM", 0)?;
-        let filter = find_keyword(current, "WHERE", from)?;
-        if filter + 5 > operand_at {
-            return None;
-        }
-        let filter_end = ["GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"]
-            .iter()
-            .filter_map(|k| find_keyword(current, k, term_end))
-            .min()
-            .unwrap_or(current.len());
-        let body = &current[filter + 5..filter_end];
-        let rest = rest_of_conjunction(body, operand_at - (filter + 5)..term_end - (filter + 5))?;
-        let relations = current[from + 4..filter].trim();
-        let has_select = |text: &str| find_keyword(text, "SELECT", 0).is_some() || text.to_ascii_uppercase().contains("SELECT");
-        if has_select(&rest) || has_select(relations) {
-            return None;
-        }
-        Some(format!("SELECT DISTINCT {operand} FROM {relations} WHERE {rest}"))
-    })();
+    let keys_sql = outer_keys_sql(current, found);
     let Some(keys_sql) = keys_sql else { return Err(rows) };
     let Ok(outer) = run_subquery_for(&keys_sql, database, tx, SubqueryNeed::Membership).await else {
         return Err(rows);
@@ -3207,31 +3401,37 @@ pub async fn substitute_in_subqueries(
         // inner table's schema does not have, so it fails here by name rather
         // than being silently evaluated against the wrong relation.
         // Membership ignores order, so an unbounded ORDER BY is not run.
-        let rows = match run_subquery_for(&found.inner_sql, database, tx, SubqueryNeed::Membership).await {
-            Ok(rows) => rows,
-            // One that reads the UPDATE's or DELETE's own row, from inside
-            // (`id IN (SELECT … WHERE EXISTS (… t.id))`): run with no outer
-            // row it named a "missing FROM-clause entry", a fault the
-            // statement does not have.
-            Err(e) if write_statement
-                && outer_relation_names(sql)
-                    .iter()
-                    .any(|n| e.contains(&crate::core::sql_scan::missing_from_entry(n))) =>
-            {
-                return Err(
-                    "a subquery inside IN that reads the row the UPDATE or DELETE writes (a correlated \
-                     subquery) is not supported; write it as UPDATE … FROM / DELETE … USING"
-                        .to_string(),
-                );
-            }
-            // An arithmetic fault in the inner query's filter, over a row no
-            // outer row asks about: answered as PostgreSQL's semi-join does,
-            // which tests the key first (`semi_join_rows`).
-            Err(e) if arithmetic_fault(&e) => match Box::pin(semi_join_rows(&current, &found, database, tx)).await {
-                Some(rows) => rows?,
-                None => return Err(e),
+        // The outer side's keys first, when they narrow it (`outer_first_rows`).
+        let first = Box::pin(outer_first_rows(&current, &found, database, tx)).await;
+        let narrowed = first.is_some();
+        let rows = match first {
+            Some(rows) => rows,
+            None => match run_subquery_for(&found.inner_sql, database, tx, SubqueryNeed::Membership).await {
+                Ok(rows) => rows,
+                // One that reads the UPDATE's or DELETE's own row, from inside
+                // (`id IN (SELECT … WHERE EXISTS (… t.id))`): run with no outer
+                // row it named a "missing FROM-clause entry", a fault the
+                // statement does not have.
+                Err(e) if write_statement
+                    && outer_relation_names(sql)
+                        .iter()
+                        .any(|n| e.contains(&crate::core::sql_scan::missing_from_entry(n))) =>
+                {
+                    return Err(
+                        "a subquery inside IN that reads the row the UPDATE or DELETE writes (a correlated \
+                         subquery) is not supported; write it as UPDATE … FROM / DELETE … USING"
+                            .to_string(),
+                    );
+                }
+                // An arithmetic fault in the inner query's filter, over a row no
+                // outer row asks about: answered as PostgreSQL's semi-join does,
+                // which tests the key first (`semi_join_rows`).
+                Err(e) if arithmetic_fault(&e) => match Box::pin(semi_join_rows(&current, &found, database, tx)).await {
+                    Some(rows) => rows?,
+                    None => return Err(e),
+                },
+                Err(e) => return Err(e),
             },
-            Err(e) => return Err(e),
         };
         // A long one over one table's integer column stays a set
         // (`key_set`), tested where the rows are read.
@@ -3243,7 +3443,7 @@ pub async fn substitute_in_subqueries(
         }
         // A long list of integer keys is cut to the ones an outer row can
         // hold before it is written out (`semi_join_probe`).
-        let rows = if rows.len() >= crate::core::rql::key_set::least() && crate::simds::cpu::kernels_enabled() {
+        let rows = if !narrowed && rows.len() >= crate::core::rql::key_set::least() && crate::simds::cpu::kernels_enabled() {
             match Box::pin(semi_join_probe(&current, &found, rows, database, tx)).await {
                 Ok(rows) | Err(rows) => rows,
             }
@@ -17480,6 +17680,8 @@ async fn fold_fact<'f>(
     query_fetch: crate::core::row::row::RowFetch,
     visibility: crate::core::mvcc::Visibility,
     tx: TxId,
+    // The predicate is the relation's own, not this statement's keys.
+    cache: bool,
 ) -> Result<Option<crate::core::rql::aggregate::Folder<'f>>, String> {
     use crate::core::database::Relation;
     use crate::core::processor::column_scan::CellLayout;
@@ -17492,7 +17694,7 @@ async fn fold_fact<'f>(
     let layout = std::sync::Arc::new(layout);
     let chunks = match source {
         Relation::Plain(table) => {
-            table.query_columns_with_visibility(predicate, &schema.fields, query_fetch, layout, visibility, true).await
+            table.query_columns_with_visibility(predicate, &schema.fields, query_fetch, layout, visibility, cache).await
         }
         Relation::Partitioned(pt) => {
             match crate::core::rql::row_source::RowSource::partitioned_with(pt.clone(), predicate, visibility) {

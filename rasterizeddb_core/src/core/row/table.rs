@@ -1197,6 +1197,15 @@ impl<S: StorageIO> Table<S> {
         !self.schema.name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
     }
 
+    /// Whether the query cache holds this table's answer to `where_clause`
+    /// now (`query_cache::holds`, no hit or miss counted): a join then reads
+    /// it from there rather than narrow its scan by a neighbour's keys, a
+    /// scan the cache does not keep.
+    pub(crate) fn scan_is_cached(&self, where_clause: &str) -> Result<bool> {
+        self.data()?;
+        Ok(self.caches_queries() && crate::cache::query_cache::holds(&self.cache_scope, where_clause, self.cache_generation(), None))
+    }
+
     /// The query-cache scope and current generation: what an entry this
     /// table stores is keyed and stamped with.
     #[cfg(test)]

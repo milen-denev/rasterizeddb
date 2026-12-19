@@ -31,6 +31,10 @@
 ### Faster
 
 - **`EXISTS` and `IN (SELECT …)` over many rows on many cores**: each row's test of the subquery's values no longer touches a counter shared by every scan thread. That test was 30% of TPC-H Q4; it is under 1%.
+- **Joins read a large table only for the keys its neighbours kept.** With no index on the join column, a scan of `lineitem` read all six million rows to join the orders of one year; it now tests each row against the other side's keys as it reads (`RDB_JOIN_KEY_SET=0` turns this off). TPC-H Q8 takes 7 times less CPU, Q3 2.8 times, Q9 2.5 times, Q7 1.4 times.
+- **`EXISTS` and `IN (SELECT …)` read the subquery only for the outer rows' keys** when the outer query is the smaller side, as PostgreSQL's semi-join does: TPC-H Q4 4 times less CPU (`RDB_SEMI_JOIN_FIRST=0` turns this off).
+- **A correlated subquery over many outer rows is grouped only for the keys the rest of the query keeps**, also when the outer table is not first in `FROM`: TPC-H Q21 7.4 s → 2.5 s (`RDB_GROUPED_NARROW=0` turns this off). A copy of an outer table named without an alias (`FROM part`) now keeps only the filtered rows and the columns read: TPC-H Q2 4 times less CPU. Q17 2.3 times less.
+- **An `OR` across two tables filters each table before the join**: `(n1.name = 'A' AND n2.name = 'B') OR (n1.name = 'B' AND n2.name = 'A')` keeps only nations A and B on each side before joining, as PostgreSQL does (TPC-H Q7).
 - **`COPY` and large multi-row `INSERT`s take about a quarter less CPU** (800k rows: 16.4–16.9 s against 21.9–23.9 s). About ten checks for other statements (`ALTER`, `CREATE INDEX`, `DISCARD`, `SET` and others) looked at every word of each 100 KB batch before learning it was not theirs; they now look at its first word.
 
 ### Native protocol

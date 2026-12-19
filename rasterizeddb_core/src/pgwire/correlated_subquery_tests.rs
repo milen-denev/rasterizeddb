@@ -1504,6 +1504,117 @@ async fn many_outer_values_with_no_group_read_null_or_zero() {
     assert_eq!(pg_rows(&db, &mut s, sql).await, vec![vec![c("5000"), c("2499")]]);
 }
 
+/// TPC-H Q4's shape: an `EXISTS` (and the `IN` it becomes) over a large
+/// table is read only for the keys of the outer rows the rest of the
+/// `WHERE` keeps (`executor::outer_first_rows`), and answers as written. A
+/// `NOT IN`, where an inner NULL decides, is read whole.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_in_over_a_large_table_reads_only_the_outer_keys() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE xf_o (ok BIGINT PRIMARY KEY, d BIGINT)").await;
+    ok(&db, &mut s, "CREATE TABLE xf_i (id BIGINT PRIMARY KEY, ok BIGINT, late BIGINT)").await;
+    ok(&db, &mut s, "INSERT INTO xf_o SELECT g, g % 50 FROM generate_series(1, 3000) g").await;
+    ok(
+        &db,
+        &mut s,
+        "INSERT INTO xf_i SELECT g, CASE WHEN g % 97 = 0 THEN NULL ELSE g / 4 END, (g * 7) % 3 FROM generate_series(1, 12000) g",
+    )
+    .await;
+    let items: Vec<(Option<i64>, i64)> =
+        (1..=12000i64).map(|g| (if g % 97 == 0 { None } else { Some(g / 4) }, (g * 7) % 3)).collect();
+    let late: std::collections::HashSet<i64> = items.iter().filter(|(_, l)| *l == 1).filter_map(|(k, _)| *k).collect();
+    let mut want: Vec<Vec<Option<String>>> = Vec::new();
+    for d in 10..20i64 {
+        let n = (1..=3000i64).filter(|o| o % 50 == d && late.contains(o)).count();
+        if n > 0 {
+            want.push(vec![Some(d.to_string()), Some(n.to_string())]);
+        }
+    }
+    let before = crate::core::rql::executor::semi_joins_first();
+    let sql = "SELECT d, count(*) FROM xf_o o WHERE d >= 10 AND d < 20 \
+               AND EXISTS (SELECT * FROM xf_i i WHERE i.ok = o.ok AND i.late = 1) GROUP BY d ORDER BY d";
+    assert_eq!(pg_rows(&db, &mut s, sql).await, want);
+    let sql = "SELECT d, count(*) FROM xf_o o WHERE o.ok IN (SELECT i.ok FROM xf_i i WHERE i.late = 1) \
+               AND d >= 10 AND d < 20 GROUP BY d ORDER BY d";
+    assert_eq!(pg_rows(&db, &mut s, sql).await, want);
+    assert!(crate::core::rql::executor::semi_joins_first() >= before + 2);
+    // An inner NULL makes `NOT IN` unknown for every row: none kept.
+    let sql = "SELECT count(*) FROM xf_o o WHERE d = 3 AND o.ok NOT IN (SELECT i.ok FROM xf_i i)";
+    assert_eq!(pg_rows(&db, &mut s, sql).await, vec![vec![Some("0".to_string())]]);
+}
+
+/// TPC-H Q2's shape: the outer table named without an alias. Its copy (made
+/// to carry the join key) holds only the rows the statement's filter keeps
+/// (`lateral::copies_only` read `FROM part` as no plain copy, and copied
+/// every part).
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unaliased_outer_table_is_copied_narrowed() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE xq_p (p_key BIGINT PRIMARY KEY, p_size BIGINT, p_name TEXT)").await;
+    ok(&db, &mut s, "CREATE TABLE xq_ps (ps_part BIGINT, ps_supp BIGINT, ps_cost BIGINT)").await;
+    ok(&db, &mut s, "INSERT INTO xq_p SELECT g, g % 7, 'p' || g FROM generate_series(1, 300) g").await;
+    ok(&db, &mut s, "INSERT INTO xq_ps SELECT g / 3, g % 3, (g * 37) % 11 FROM generate_series(3, 902) g").await;
+    let ps: Vec<(i64, i64, i64)> = (3..=902i64).map(|g| (g / 3, g % 3, (g * 37) % 11)).collect();
+    let mut expected: Vec<(i64, i64)> = Vec::new();
+    for p in (1..=300i64).filter(|p| p % 7 == 3) {
+        let min = ps.iter().filter(|r| r.0 == p).map(|r| r.2).min();
+        for r in ps.iter().filter(|r| r.0 == p && Some(r.2) == min) {
+            expected.push((p, r.1));
+        }
+    }
+    expected.sort();
+    let want: Vec<Vec<Option<String>>> =
+        expected.iter().map(|(p, s)| vec![Some(p.to_string()), Some(s.to_string())]).collect();
+    use crate::core::rql::lateral::test_hooks::take_narrowed_copies;
+    take_narrowed_copies("xq_p");
+    let sql = "SELECT p_key, ps_supp FROM xq_p, xq_ps WHERE p_key = ps_part AND p_size = 3 \
+               AND ps_cost = (SELECT min(ps_cost) FROM xq_ps WHERE p_key = ps_part) ORDER BY p_key, ps_supp";
+    assert_eq!(pg_rows(&db, &mut s, sql).await, want);
+    assert_eq!(take_narrowed_copies("xq_p"), 1);
+}
+
+/// TPC-H Q21's shape with the outer table second and bare names: past
+/// 4,096 keys the grouped query keeps only the keys of the rows the
+/// statement's other conditions keep (`lateral::joined_outer_keys`), and
+/// answers as every group did. A conjunct the key query cannot take (a
+/// volatile call) is left to the statement.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grouped_join_reads_only_the_keys_the_statement_keeps() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE xn_s (sid BIGINT PRIMARY KEY, nat BIGINT)").await;
+    ok(&db, &mut s, "CREATE TABLE xn_l (id BIGINT PRIMARY KEY, k BIGINT, sk BIGINT, late BIGINT)").await;
+    ok(&db, &mut s, "INSERT INTO xn_s SELECT g, g % 5 FROM generate_series(0, 99) g").await;
+    ok(&db, &mut s, "INSERT INTO xn_l SELECT g, g / 3, (g * 7) % 100, g % 2 FROM generate_series(1, 20000) g").await;
+    // The answer, counted by hand.
+    let rows: Vec<(i64, i64, i64)> = (1..=20000i64).map(|g| (g / 3, (g * 7) % 100, g % 2)).collect();
+    let expected = rows
+        .iter()
+        .filter(|(k, sk, late)| {
+            *late == 1
+                && sk % 5 == 2
+                && rows.iter().any(|(k2, s2, _)| k2 == k && s2 != sk)
+                && !rows.iter().any(|(k3, s3, l3)| k3 == k && s3 != sk && *l3 == 1)
+        })
+        .count();
+    assert!(expected > 0);
+    use crate::core::rql::lateral::test_hooks::take_narrowed_groups;
+    take_narrowed_groups("l1");
+    let c = |v: String| vec![Some(v)];
+    let sql = "SELECT count(*) FROM xn_s, xn_l l1 WHERE sid = l1.sk AND l1.late = 1 \
+               AND EXISTS (SELECT * FROM xn_l l2 WHERE l2.k = l1.k AND l2.sk <> l1.sk) \
+               AND NOT EXISTS (SELECT * FROM xn_l l3 WHERE l3.k = l1.k AND l3.sk <> l1.sk AND l3.late = 1) AND nat = 2";
+    assert_eq!(pg_rows(&db, &mut s, sql).await, vec![c(expected.to_string())]);
+    assert_eq!(take_narrowed_groups("l1"), 1);
+    let sql = "SELECT count(*) FROM xn_s, xn_l l1 WHERE sid = l1.sk AND l1.late = 1 AND random() < 2 \
+               AND EXISTS (SELECT * FROM xn_l l2 WHERE l2.k = l1.k AND l2.sk <> l1.sk) \
+               AND NOT EXISTS (SELECT * FROM xn_l l3 WHERE l3.k = l1.k AND l3.sk <> l1.sk AND l3.late = 1) AND nat = 2";
+    assert_eq!(pg_rows(&db, &mut s, sql).await, vec![c(expected.to_string())]);
+    take_narrowed_groups("l1");
+}
+
 #[test]
 fn which_items_are_null_over_no_rows() {
     use crate::core::rql::lateral::nulls_over_no_rows_for_tests as nulls;

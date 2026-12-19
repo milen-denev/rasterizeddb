@@ -471,6 +471,33 @@ impl<'a> RowRef<'a> {
         }
     }
 
+    /// Every cell, in order: its schema id and its bytes. What [`column`]
+    /// finds for an id is the first of these carrying it; a serialized row
+    /// that ends partway through a cell gives the cells before it, as
+    /// [`column`] finds nothing past them.
+    ///
+    /// [`column`]: RowRef::column
+    #[inline]
+    pub fn cells(self, out: &mut SmallVec<[(u64, &'a [u8]); 24]>) {
+        match self {
+            RowRef::Row(row) => out.extend(row.columns.iter().map(|c| (u64::from(c.schema_id), c.data.into_slice()))),
+            RowRef::Bytes(bytes) => {
+                let mut p = ROW_HEADER;
+                while p + 17 <= bytes.len() {
+                    let size = u64::from_le_bytes(bytes[p..p + 8].try_into().unwrap());
+                    let id = u64::from_le_bytes(bytes[p + 8..p + 16].try_into().unwrap());
+                    let data_at = p + 16;
+                    let Some(end) = usize::try_from(size).ok().and_then(|s| s.checked_add(data_at)) else { return };
+                    if end >= bytes.len() {
+                        return;
+                    }
+                    out.push((id, &bytes[data_at..end]));
+                    p = end + 1;
+                }
+            }
+        }
+    }
+
     /// Runs `f` over the row as a `Row`, decoding a serialized one for the
     /// call. For the evaluator, which reads `Row`s.
     pub fn with_row<T>(self, f: impl FnOnce(&Row) -> T) -> Result<T, String> {
@@ -1511,7 +1538,7 @@ pub(crate) fn note_key_pushdown() {
 pub fn key_restriction(plan: &JoinPlan, target: usize, scanned: &[Option<RowSet>]) -> Option<String> {
     let terms: Vec<String> = edge_keys(plan, target, scanned, KEY_PUSHDOWN_MAX * 8, KEY_PUSHDOWN_MAX)
         .into_iter()
-        .map(|(column, values)| match values.as_slice() {
+        .map(|(column, values, _)| match values.as_slice() {
             [] => "1 = 0".to_string(),
             [one] => format!("{} = {}", column, one),
             many => format!("{} IN ({})", column, many.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ")),
@@ -1559,7 +1586,30 @@ pub fn key_list(plan: &JoinPlan, target: usize, scanned: &[Option<RowSet>]) -> O
     if !key_pushdown() {
         return None;
     }
-    edge_keys(plan, target, scanned, KEY_LIST_MAX * 8, KEY_LIST_MAX).into_iter().min_by_key(|(_, values)| values.len())
+    edge_keys(plan, target, scanned, KEY_LIST_MAX * 8, KEY_LIST_MAX)
+        .into_iter()
+        .min_by_key(|(_, values, _)| values.len())
+        .map(|(column, values, _)| (column, values))
+}
+
+/// The most distinct keys a scanned neighbour hands a relation's scan as a
+/// key set ([`key_set_edge`]).
+pub const KEY_SET_MAX: usize = 4_000_000;
+
+/// Relation `target`'s key column and the distinct values its scanned
+/// neighbours hold, for a scan with no index to look them up in: tested
+/// on every row as a key set (`__rdb_in_keys`), under [`key_restriction`]'s
+/// rule. Of several edges, the one with the fewest values. TPC-H Q5 read
+/// all six million lineitems to join the 227 thousand orders of one year;
+/// an index on `l_orderkey` was the only way a neighbour's keys narrowed a
+/// scan. Also returned: the neighbour the keys came from. `RDB_JOIN_KEY_SET=0`
+/// turns it off.
+pub fn key_set_edge(plan: &JoinPlan, target: usize, scanned: &[Option<RowSet>]) -> Option<(String, Vec<i128>, usize)> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !key_pushdown() || !*ON.get_or_init(|| std::env::var("RDB_JOIN_KEY_SET").map_or(true, |v| v != "0")) {
+        return None;
+    }
+    edge_keys(plan, target, scanned, KEY_SET_MAX * 8, KEY_SET_MAX).into_iter().min_by_key(|(_, values, _)| values.len())
 }
 
 /// For each join edge between `target` and a scanned relation that may
@@ -1573,7 +1623,7 @@ fn edge_keys(
     scanned: &[Option<RowSet>],
     max_rows: usize,
     max_values: usize,
-) -> Vec<(String, Vec<i128>)> {
+) -> Vec<(String, Vec<i128>, usize)> {
     let Some(relation) = plan.relations.get(target) else { return Vec::new() };
     // (the scanned relation, its key column, `target`'s key column)
     let mut edges: Vec<(usize, &str, &str)> = Vec::new();
@@ -1608,7 +1658,7 @@ fn edge_keys(
             .find(|f| f.name.eq_ignore_ascii_case(name) && !f.is_deleted)
             .cloned()
     };
-    let mut found: Vec<(String, Vec<i128>)> = Vec::new();
+    let mut found: Vec<(String, Vec<i128>, usize)> = Vec::new();
     for (source, source_column, target_column) in edges {
         let source_relation = &plan.relations[source];
         let Some(set) = scanned[source].as_ref() else { continue };
@@ -1682,7 +1732,7 @@ fn edge_keys(
         if values.len() > max_values {
             continue;
         }
-        found.push((to.name.clone(), values));
+        found.push((to.name.clone(), values, source));
     }
     found
 }
@@ -4337,6 +4387,53 @@ fn factor_common_disjunct_terms(conjunct: &str) -> Vec<String> {
     out
 }
 
+/// What an `OR` over several relations says of each one alone: `(n1.x =
+/// 'A' AND n2.x = 'B') OR (n1.x = 'B' AND n2.x = 'A')` keeps only rows of
+/// `n1` with `(n1.x = 'A') OR (n1.x = 'B')`, and of `n2` alike. Each is a
+/// filter of its relation's scan; the `OR` itself is still judged over the
+/// joined rows. TPC-H Q7 joined every nation's lineitems and orders before
+/// its nation pair kept two of twenty-five; PostgreSQL derives these too.
+///
+/// A relation is given one only when every branch has a conjunct reading
+/// it alone, and no branch has a subquery or a volatile call: a branch
+/// without one says nothing of it. Implied, never equivalent: a row it
+/// keeps may still fail the `OR`.
+fn implied_by_disjuncts(
+    conjunct: &str,
+    referenced: &[usize],
+    relations: &[RelationRef],
+    schemas: &[SmallVec<[SchemaField; 20]>],
+) -> Vec<(usize, String)> {
+    let disjuncts = split_top_level_or(strip_enclosing_parens(conjunct));
+    if disjuncts.len() < 2
+        || crate::core::sql_scan::contains_ignore_ascii_case(conjunct, b"select")
+        || crate::core::rql::replicated_values::calls_volatile(conjunct)
+        || crate::core::rql::generated::moves_a_sequence(conjunct)
+    {
+        return Vec::new();
+    }
+    let branches: Vec<Vec<String>> = disjuncts.iter().map(|d| split_conjuncts(strip_enclosing_parens(d))).collect();
+    let mut out = Vec::new();
+    for &rel in referenced {
+        let mut parts: Vec<String> = Vec::with_capacity(branches.len());
+        for branch in &branches {
+            let own: Vec<&str> = branch
+                .iter()
+                .map(|t| t.trim())
+                .filter(|t| !t.is_empty() && relations_referenced(t, relations, schemas) == [rel])
+                .collect();
+            if own.is_empty() {
+                break;
+            }
+            parts.push(format!("({})", own.join(" AND ")));
+        }
+        if parts.len() == branches.len() {
+            out.push((rel, format!("({})", parts.join(" OR "))));
+        }
+    }
+    out
+}
+
 /// Splits a `WHERE` clause into top-level `AND` conjuncts, respecting quotes and
 /// parentheses.
 pub fn split_conjuncts(where_clause: &str) -> Vec<String> {
@@ -5144,6 +5241,14 @@ pub fn plan(
                 // combined. Pushing it into either scan would run it *before*
                 // the join and change which rows pair up rather than which
                 // pairs survive.
+                // What it implies of one relation alone is that relation's
+                // filter all the same (`implied_by_disjuncts`).
+                let kinds: Vec<Option<JoinKind>> = joins.iter().map(|j| j.as_ref().map(|j| j.kind)).collect();
+                for (rel, implied) in implied_by_disjuncts(&conjunct, &referenced, &relations, &schemas) {
+                    if !may_be_unmatched(&kinds, rel) {
+                        predicates[rel].push(implied);
+                    }
+                }
                 cross_relation.push(qualify_bare(&conjunct, &relations, &schemas));
             }
         }
@@ -6104,14 +6209,28 @@ pub fn combined_row_with(
     tuple: Tuple<'_>,
 ) -> Row {
     let mut columns: crate::core::row::row::RowColumns = SmallVec::new();
+    // Each relation's row read once into its cells, then each column looked
+    // up among them: `RowRef::column` walks a serialized row from its start,
+    // and was called once a column and once a companion flag, a fifth of a
+    // many-way join's time (TPC-H Q5, Q7, Q14).
+    let mut cells: SmallVec<[(u64, &[u8]); 24]> = SmallVec::new();
     for (rel, mapping) in columns_map.iter().enumerate() {
+        let row = tuple.get(rel);
+        // One or two columns of a row (a post-join filter's): found by
+        // walking to each, which stops there, rather than reading every cell.
+        let few = mapping.len() <= 2;
+        cells.clear();
+        if !few && let Some(row) = row {
+            row.cells(&mut cells);
+        }
+        let cell = |id: u64| match (few, row) {
+            (true, Some(row)) => row.column(id).map(|(b, _)| b),
+            (true, None) => None,
+            (false, _) => cells.iter().find(|(c, _)| *c == id).map(|(_, b)| *b),
+        };
         for (i, write_order) in mapping.iter().enumerate() {
             let field = &plan.relations[rel].fetch_columns[i];
-            let data = tuple
-                .get(rel)
-                .and_then(|row| row.column(field.write_order))
-                .map(|(bytes, _)| mb_from(bytes))
-                .unwrap_or_default();
+            let data = cell(field.write_order).map(mb_from).unwrap_or_default();
 
             // An outer join that matched nothing contributes no row at all, and
             // every column it would have supplied is NULL by definition. Typed
@@ -6121,15 +6240,10 @@ pub fn combined_row_with(
             // that emptiness instead of falling through to `t.b`, and it then
             // compared as incomparable, which a sort reads as "equal" and
             // leaves in scan order while reporting the rows as ordered.
-            let unmatched = tuple.get(rel).is_none();
+            let unmatched = row.is_none();
             let is_null = unmatched
                 || companions.0[rel][i]
-                    .and_then(|flag| {
-                        tuple.get(rel).and_then(|row| {
-                            row.column(flag)
-                                .map(|(b, _)| crate::core::rql::nullable::flag_is_set(b))
-                        })
-                    })
+                    .and_then(|flag| cell(flag).map(crate::core::rql::nullable::flag_is_set))
                     .unwrap_or(false);
 
             columns.push(Column {
@@ -7950,6 +8064,41 @@ mod tests {
             position: 0,
             columns,
             length: 0,
+        }
+    }
+
+    /// `RowRef::cells` finds what `RowRef::column` finds for every id, the
+    /// first of a repeated one included, over both forms of a row; a
+    /// serialized row cut partway through a cell gives the cells before it.
+    #[test]
+    fn a_rows_cells_are_what_column_finds() {
+        let r = row(&[
+            (0, DbType::I64, &7i64.to_le_bytes()),
+            (3, DbType::STRING, b"abc"),
+            (1, DbType::STRING, b""),
+            (3, DbType::STRING, b"second"),
+            (9, DbType::U8, &[1]),
+        ]);
+        let serialized = RowSet::serialize(std::slice::from_ref(&r)).unwrap();
+        let decoded = RowSet::Rows(vec![r]);
+        for set in [&serialized, &decoded] {
+            let at = set.get(0).unwrap();
+            let mut cells = SmallVec::new();
+            at.cells(&mut cells);
+            assert_eq!(cells.len(), 5);
+            for id in 0..12u64 {
+                let found = cells.iter().find(|(c, _)| *c == id).map(|(_, b)| *b);
+                assert_eq!(found, at.column(id).map(|(b, _)| b), "id {id}");
+            }
+        }
+        let RowSet::Serialized { bytes, .. } = &serialized else { unreachable!() };
+        for cut in 0..bytes.len() {
+            let mut cells = SmallVec::new();
+            RowRef::Bytes(&bytes[..cut]).cells(&mut cells);
+            for id in 0..12u64 {
+                let found = cells.iter().find(|(c, _)| *c == id).map(|(_, b)| *b);
+                assert_eq!(found, RowRef::Bytes(&bytes[..cut]).column(id).map(|(b, _)| b), "cut {cut} id {id}");
+            }
         }
     }
 
