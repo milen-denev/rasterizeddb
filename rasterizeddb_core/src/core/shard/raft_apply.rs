@@ -417,7 +417,11 @@ fn write_of(schema: &crate::core::row::schema::TableSchema, img: &Image) -> Resu
 
 /// The predicate naming the row `img` is, by the table's identifying key.
 fn key_predicate(schema: &crate::core::row::schema::TableSchema, img: &Image) -> Result<String, String> {
+    // A table with no key: the row by every column, as the leader admitted
+    // it (`capture::addressable`). Halting on it, as this did, stopped the
+    // whole group at the first UPDATE or DELETE of such a table.
     let key = crate::core::row::identifying_key::identifying_key(schema)
+        .or_else(|| crate::core::row::identifying_key::whole_row_key(schema))
         .ok_or_else(|| format!("{} has no key a replica can address its rows by", schema.name))?;
     let cells: Vec<crate::core::row::row::Column> = key
         .fields

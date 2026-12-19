@@ -12554,7 +12554,19 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
         let Some(purpose) = recognize_query_purpose(&delete) else {
             return ddl_error(&format!("could not empty \"{table}\""));
         };
-        let response = Box::pin(execute_with_context(purpose, database.clone(), depth + 1, tx)).await;
+        let emptied = Box::pin(execute_with_context(purpose, database.clone(), depth + 1, tx));
+        // In a shard's Raft group a column-only table's rows are not sent
+        // one by one: the statement is, noted below.
+        #[cfg(feature = "sharding_raft")]
+        let response = if crate::core::shard::capture::active()
+            && database.schema_view(table).is_some_and(|v| v.schema().special.is_column_only())
+        {
+            crate::core::shard::capture::truncating(emptied).await
+        } else {
+            emptied.await
+        };
+        #[cfg(not(feature = "sharding_raft"))]
+        let response = emptied.await;
         if response.first() == Some(&3) {
             return response;
         }

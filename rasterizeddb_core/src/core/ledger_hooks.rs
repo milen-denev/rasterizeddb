@@ -533,6 +533,12 @@ pub fn check_open(table: &TableSchema) -> Result<(), String> {
 /// with one branch.
 #[inline]
 pub fn admit(table: &TableSchema, write: WriteKind<'_>) -> Result<(), String> {
+    // A shard's Raft group sends a changed row to its followers by what
+    // names it: a table with nothing that does is refused here.
+    #[cfg(feature = "sharding_raft")]
+    if matches!(write, WriteKind::Delete | WriteKind::Update) && crate::core::shard::capture::active() {
+        crate::core::shard::capture::addressable(table)?;
+    }
     if !table.special.is_special() {
         #[cfg(feature = "columnar")]
         if table.special.is_columnar() {
