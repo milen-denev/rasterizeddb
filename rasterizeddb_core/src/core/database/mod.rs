@@ -1743,6 +1743,11 @@ impl Database {
             if let Err(e) = incompat::check(std::path::Path::new(location)) {
                 return Err(format!("refusing to open the database at {location}: {e}"));
             }
+            // Rows here may point at NUMERICs in their tails: every read from
+            // now on resolves them (`wide_numeric::STORED`).
+            if incompat::flags(std::path::Path::new(location)).is_ok_and(|f| f.iter().any(|f| f == incompat::NUMERIC_WIDE_V1)) {
+                crate::core::rql::wide_numeric::STORED.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             // Asked before anything below creates a file: a directory being
             // made a database now starts a `Created` generation.
             let fresh = generation::is_fresh(std::path::Path::new(location));

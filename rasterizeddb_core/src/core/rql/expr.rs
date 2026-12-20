@@ -926,14 +926,8 @@ fn cast_to(inner: Expr, target: &str) -> Result<Expr, String> {
         return Ok(Expr::TypmodCast { value: Box::new(cast), typmod });
     }
     if db_type == DbType::DECIMAL {
-        if let Some(modifier) = crate::core::rql::type_modifier::parse_numeric_modifier(target) {
+        if let Some(modifier) = crate::core::rql::type_modifier::parse_numeric_cast_modifier(target) {
             let (precision, scale) = modifier?;
-            if u32::from(scale) > crate::core::value_codec::DECIMAL_SCALE {
-                return Err(format!(
-                    "a cast to numeric with more than {} places is not supported yet",
-                    crate::core::value_codec::DECIMAL_SCALE
-                ));
-            }
             return Ok(Expr::NumericCast {
                 value: Box::new(cast),
                 precision: u32::from(precision),
@@ -6671,10 +6665,13 @@ pub(crate) fn eval_into(expr: &Expr, row: &Row, schema: &[SchemaField], target: 
                     };
                     match v {
                         Some(v) => pg_numeric_into(v, target),
-                        None => Err(crate::core::value_codec::own_scale_refusal(
-                            &format!("\"{}\"", exact.text()),
-                            &target.name,
-                        )),
+                        None => {
+                            let w = crate::core::rql::wide_numeric::WideNum {
+                                m: num_bigint::BigInt::from(exact.m) * crate::core::rql::wide_numeric::pow10(exact.e.max(0) as u32),
+                                s: exact.e.min(0).unsigned_abs(),
+                            };
+                            pg_numeric_into_any(w.into(), target)
+                        }
                     }
                 }
                 Some(_) if crate::core::value_codec::keeps_own_scale(target) => eval(expr, row, schema)
@@ -6742,8 +6739,10 @@ pub(crate) fn pg_numeric_into_any(v: crate::core::rql::wide_numeric::AnyNum, tar
         }
         return Err("value overflows numeric format".to_string());
     }
+    // A column that keeps each value's own scale stores it whole, past 38
+    // digits in its row's tail (`row_pointer::WIDE_NUMERIC_ESCAPE`).
     if crate::core::value_codec::keeps_own_scale(target) {
-        return Err(crate::core::value_codec::own_scale_refusal(&format!("\"{}\"", w.to_text()), &target.name));
+        return Ok(Value::Data { bytes: w.to_cell(), db_type: DbType::DECIMAL });
     }
     Err(crate::core::value_codec::old_numeric_refusal(&format!("\"{}\"", w.to_text()), &target.name))
 }
@@ -7523,6 +7522,34 @@ pub(crate) fn to_engine_scale(value: Value, field: &SchemaField) -> Result<Value
 /// from zero, as its `numeric → int` cast does.
 pub(crate) fn from_engine_scale(mut value: Value, field: &SchemaField) -> Result<Value, String> {
     use crate::core::value_codec::DECIMAL_SCALE;
+    // A NUMERIC past 38 digits: stored whole where the column keeps each
+    // value's own scale, rounded where it declares one, and as an integer or
+    // a float what PostgreSQL's assignment cast makes of it.
+    if let Value::Data { bytes, db_type: DbType::DECIMAL } = &value
+        && crate::core::rql::wide_numeric::is_wide_cell(bytes)
+    {
+        let n = decimal_value_as_any(bytes)?;
+        return match field.db_type {
+            DbType::DECIMAL => pg_numeric_into_any(n, field),
+            DbType::F32 | DbType::F64 => {
+                let f = n.to_f64();
+                if !f.is_finite() {
+                    return Err("value out of range: overflow".to_string());
+                }
+                Ok(Value::Data { bytes: f.to_le_bytes().to_vec(), db_type: DbType::F64 })
+            }
+            DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U8 | DbType::U16 | DbType::U32 | DbType::U64 => {
+                match n.round_to(0) {
+                    crate::core::rql::wide_numeric::AnyNum::N(w) => {
+                        let whole = i64::try_from(w.m).map_err(|_| integer_out_of_range(&field.db_type))?;
+                        Ok(Value::Data { bytes: whole.to_le_bytes().to_vec(), db_type: DbType::I64 })
+                    }
+                    crate::core::rql::wide_numeric::AnyNum::W(_) => Err(integer_out_of_range(&field.db_type)),
+                }
+            }
+            _ => Ok(Value::Data { bytes: n.to_text().into_bytes(), db_type: DbType::STRING }),
+        };
+    }
     // A NUMERIC carrying its own scale (a constant past nine places, folded
     // or not) bound for another type: PostgreSQL's assignment cast from
     // `numeric`, rounded half away from zero for an integer. Its seventeen
@@ -9677,6 +9704,19 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
             scale,
         } => {
             use crate::core::value_codec::DECIMAL_SCALE;
+            // More places than the engine's nine, or more digits than 38: the
+            // value as PostgreSQL computes it, at the cast's scale.
+            if *scale > DECIMAL_SCALE || *precision > 38 {
+                if let Some(v) = pg_numeric(expr, row, schema)? {
+                    return Ok(match v {
+                        None => Value::Null,
+                        Some(v) => Value::Data { bytes: v.to_cell(), db_type: DbType::DECIMAL },
+                    });
+                }
+                if *scale > 38 {
+                    return Err("a cast to numeric with more than 38 places of this value is not supported yet".to_string());
+                }
+            }
             // Over a NUMERIC with more places than the engine's, rounded from
             // the exact value (it was refused for the places past nine).
             if *scale <= DECIMAL_SCALE {

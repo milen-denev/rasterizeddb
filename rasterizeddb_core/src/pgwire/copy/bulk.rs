@@ -283,7 +283,7 @@ impl Shape {
                 zero.into_slice_mut().fill(0);
                 zero
             });
-            if !field.db_type.is_variable_width() && data.into_slice().len() != field.size as usize {
+            if !crate::core::value_codec::fits_slot(&field.db_type, field.size, data.into_slice()) {
                 return None;
             }
             row.columns_writing_data.push(ColumnWritePayload {

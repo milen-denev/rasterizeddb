@@ -1132,6 +1132,12 @@ impl Loading {
     /// A row as an INSERT would store it.
     pub fn push(&mut self, row: &crate::core::row::row::RowWrite) -> io::Result<()> {
         let cells = &row.columns_writing_data;
+        if cells.iter().any(crate::core::row::row_pointer::is_wide_numeric_write) {
+            return Err(io::Error::other(
+                "a NUMERIC value of more than 38 digits or 38 decimal places cannot be stored in a columnar table \
+                 (not supported)",
+            ));
+        }
         self.cells.push_with(cells.len(), |k| {
             let c = &cells[k];
             (crate::core::row::row::schema_id_of(c.write_order as u64), c.data.into_slice(), c.column_type == DbType::NULL)

@@ -3338,6 +3338,29 @@ pub fn own_scale_cell(text: &str) -> Option<Vec<u8>> {
     crate::core::rql::pg_numeric::parse_text(t).map(|v| v.to_cell())
 }
 
+/// Whether `data` may be written into a slot of `size` bytes declared
+/// `db_type`: a variable-width type's any length, a fixed one's exactly its
+/// width, and a NUMERIC past 38 digits in an unconstrained column's slot
+/// (which its row keeps in its tail, `row_pointer::WIDE_NUMERIC_ESCAPE`).
+pub fn fits_slot(db_type: &crate::core::db_type::DbType, size: u32, data: &[u8]) -> bool {
+    db_type.is_variable_width()
+        || data.len() == size as usize
+        || (*db_type == crate::core::db_type::DbType::DECIMAL
+            && size == NUMERIC_OWN_SCALE_SIZE
+            && crate::core::rql::wide_numeric::is_wide_cell(data))
+}
+
+/// [`own_scale_cell`] for a value bound for storage: past 38 digits or
+/// places, the wide cell (`wide_numeric`), which its row keeps in its tail.
+pub fn own_scale_cell_any(text: &str) -> Option<Vec<u8>> {
+    let t = text.trim().trim_matches('\'').trim_matches('"').trim();
+    match crate::core::rql::pg_numeric::parse_text(t) {
+        Some(v) => Some(v.to_cell()),
+        None => crate::core::rql::wide_numeric::parse_text(t)
+            .map(|w| crate::core::rql::wide_numeric::AnyNum::from(w).to_cell()),
+    }
+}
+
 /// Two NUMERIC cells compared by value, where either may carry its own scale
 /// ([`decimal_cell_with_scale`]): a seventeen-byte cell at the scale it
 /// carries, a sixteen-byte one at [`DECIMAL_SCALE`] (the engine's, which is

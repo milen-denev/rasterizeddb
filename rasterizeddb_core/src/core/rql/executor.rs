@@ -6634,7 +6634,7 @@ fn rewrite_payload(
                     // `ADD COLUMN v NUMERIC DEFAULT 1.5` on a table with rows
                     // wrote sixteen bytes into it and failed every time.
                     if crate::core::value_codec::keeps_own_scale(field) {
-                        return crate::core::value_codec::own_scale_cell(literal.trim_matches('\''));
+                        return crate::core::value_codec::own_scale_cell_any(literal.trim_matches('\''));
                     }
                     // A NUMERIC(p, s) column stores its values at its own
                     // scale; the plain encoder writes the engine's.
@@ -6723,7 +6723,7 @@ fn rewrite_payload(
         // at the wrong offset and come back as a plausible number for a
         // value nobody wrote. Refusing here turns silent corruption of an
         // existing table into a failed `ALTER` that names the column.
-        if !field.db_type.is_variable_width() && data.len() != field.size as usize {
+        if !crate::core::value_codec::fits_slot(&field.db_type, field.size, data.into_slice()) {
             return Err(format!(
                 "cannot rewrite '{}': column '{}' holds {} bytes but its type needs {}. \
                  Writing it would shift every later column and corrupt the row.",

@@ -37,6 +37,13 @@ pub const INDEX_STORE_V1: &str = "index_store_v1";
 /// bytes padded with a scale of zero — wrong values both ways, never an error.
 pub const NUMERIC_OWN_SCALE_V1: &str = "numeric_own_scale_v1";
 
+/// A NUMERIC past 38 digits is stored in this directory: its column's
+/// seventeen-byte slot points at the value in the row's tail (scale byte
+/// 0xFF, `row_pointer::WIDE_NUMERIC_ESCAPE`). Set before the first such row
+/// is written: a binary that does not know it refuses such a value as
+/// unreadable, and would not read it at all through its fast paths.
+pub const NUMERIC_WIDE_V1: &str = "numeric_wide_v1";
+
 /// A table in this directory has a column declared `COMPRESSION`, so its
 /// rows may hold compressed values (`core::compression`): a string header
 /// whose length has bit 31 set and whose bytes are a zstd frame. Set before a
@@ -117,6 +124,7 @@ pub fn register_licensed(flag: &str) -> Result<(), String> {
 const DESCRIBED: &[(&str, &str)] = &[
     (INDEX_STORE_V1, "persistent index snapshots (Cargo feature `persistent_indexes`)"),
     (NUMERIC_OWN_SCALE_V1, "unconstrained NUMERIC columns that keep each value's own scale"),
+    (NUMERIC_WIDE_V1, "NUMERIC values of more than 38 digits stored in columns"),
     (COMPRESSED_VALUES_V1, "compressed column values (Cargo feature `storage_compression`)"),
     (COMPOSITE_FOREIGN_KEY_V1, "foreign keys over several columns"),
     (SHARD_V1, "a shard's data directory (Cargo feature `sharding`)"),
@@ -143,7 +151,7 @@ fn built_in() -> &'static [&'static str] {
         if cfg!(feature = "persistent_indexes") {
             k.push(INDEX_STORE_V1);
         }
-        k.extend([NUMERIC_OWN_SCALE_V1, COMPOSITE_FOREIGN_KEY_V1]);
+        k.extend([NUMERIC_OWN_SCALE_V1, NUMERIC_WIDE_V1, COMPOSITE_FOREIGN_KEY_V1]);
         if cfg!(feature = "storage_compression") {
             k.push(COMPRESSED_VALUES_V1);
         }

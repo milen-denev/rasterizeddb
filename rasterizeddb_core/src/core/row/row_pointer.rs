@@ -883,6 +883,33 @@ fn string_position(row_position: u64, header: &[u8]) -> std::io::Result<u64> {
     })
 }
 
+/// The scale byte of a NUMERIC slot whose value lives in the row's tail: no
+/// cell this engine writes has a scale past 38. The slot's first twelve bytes
+/// are then a string header (offset from the row's start, length word), its
+/// next four zero; the tail holds the wide cell (`wide_numeric`).
+pub(crate) const WIDE_NUMERIC_ESCAPE: u8 = 0xFF;
+
+/// Whether `column`'s value is stored in the row's tail: a string, or a
+/// NUMERIC past 38 digits in an unconstrained column's seventeen-byte slot.
+#[inline]
+pub(crate) fn in_tail(column: &ColumnWritePayload) -> bool {
+    column.column_type == DbType::STRING || is_wide_numeric_write(column)
+}
+
+#[inline]
+pub(crate) fn is_wide_numeric_write(column: &ColumnWritePayload) -> bool {
+    column.column_type == DbType::DECIMAL
+        && column.size == crate::core::value_codec::NUMERIC_OWN_SCALE_SIZE
+        && crate::core::rql::wide_numeric::is_wide_cell(column.data.into_slice())
+}
+
+/// Whether a seventeen-byte NUMERIC slot as stored is the escape to a value
+/// in the tail ([`WIDE_NUMERIC_ESCAPE`]).
+#[inline]
+pub(crate) fn is_wide_numeric_slot(slot: &[u8]) -> bool {
+    slot.len() == crate::core::value_codec::NUMERIC_OWN_SCALE_SIZE as usize && slot[16] == WIDE_NUMERIC_ESCAPE
+}
+
 /// The length word of a string header: the stored size, and above it the
 /// compression flag.
 #[inline(always)]
@@ -1048,6 +1075,10 @@ impl RowWriter {
                         }
                     } else {
                         let Some(data) = cell(at, c.size as usize) else { return false };
+                        // A NUMERIC whose value is in the tail: a fetch reads it.
+                        if unlikely(c.size == 17 && data[16] == WIDE_NUMERIC_ESCAPE && c.type_byte == DbType::DECIMAL.to_byte()) {
+                            return false;
+                        }
                         data
                     };
                     w.cast::<u64>().write_unaligned((data.len() as u64).to_le());
@@ -1534,7 +1565,7 @@ impl RowPointer {
             let total_string_size = row_write
                 .columns_writing_data
                 .iter()
-                .filter(|col| col.column_type == DbType::STRING)
+                .filter(|col| in_tail(col))
                 .map(|col| col.data.into_slice().len() as u32)
                 .sum::<u32>();
 
@@ -1554,7 +1585,7 @@ impl RowPointer {
             let total_string_size = row_write
                 .columns_writing_data
                 .iter()
-                .filter(|col| col.column_type == DbType::STRING)
+                .filter(|col| in_tail(col))
                 .map(|col| col.data.into_slice().len() as u32)
                 .sum::<u32>();
 
@@ -1845,7 +1876,11 @@ impl RowPointer {
             let declared = column.size as u64;
             let actual = column.data.into_slice().len() as u64;
 
-            if column.column_type == DbType::STRING {
+            if is_wide_numeric_write(column) {
+                total = total.checked_add(declared).and_then(|t| t.checked_add(actual)).ok_or_else(|| {
+                    super::error::RowError::InvalidLength("row length overflows u64".to_string())
+                })?;
+            } else if column.column_type == DbType::STRING {
                 // A string no reader returns (`string_extent` refuses one
                 // over this) was stored anyway, and every read of its row
                 // failed from then on.
@@ -1916,7 +1951,10 @@ impl RowPointer {
         policy: Option<&crate::core::compression::StoragePolicy>,
     ) -> Result<MemoryBlock> {
         Self::validate(row_write)?;
-        if let Some(policy) = policy.filter(|p| !p.is_empty()) {
+        // A row holding a NUMERIC in its tail is stored uncompressed: the
+        // compressed forms rewrite only strings' headers.
+        let wide = row_write.columns_writing_data.iter().any(is_wide_numeric_write);
+        if let Some(policy) = policy.filter(|p| !p.is_empty() && !wide) {
             if let Some(codec) = &policy.row {
                 let (total, strings) = Self::calculate_total_bytes(row_write);
                 let raw = Self::build_row_data(row_write, total as usize, strings as usize, &[]);
@@ -1948,7 +1986,7 @@ impl RowPointer {
             let total_string_size = row_write
                 .columns_writing_data
                 .iter()
-                .filter(|col| col.column_type == DbType::STRING)
+                .filter(|col| in_tail(col))
                 .map(|col| col.data.into_slice().len() as u32)
                 .sum::<u32>();
 
@@ -1967,7 +2005,7 @@ impl RowPointer {
             let total_string_size = row_write
                 .columns_writing_data
                 .iter()
-                .filter(|col| col.column_type == DbType::STRING)
+                .filter(|col| in_tail(col))
                 .map(|col| col.data.into_slice().len() as u32)
                 .sum::<u32>();
 
@@ -2017,7 +2055,19 @@ impl RowPointer {
         {
             let end_of_column = row_position + column.size as u64;
 
-            if column.column_type == DbType::STRING {
+            if is_wide_numeric_write(column) {
+                let cell = column.data.into_slice();
+                string_slice[string_data_position as usize..string_data_position as usize + cell.len()]
+                    .copy_from_slice(cell);
+                string_data_position += cell.len() as u64;
+                let slot = &mut slice[row_position as usize..end_of_column as usize];
+                slot.fill(0);
+                slot[0..8].copy_from_slice(&end_of_row.to_le_bytes());
+                slot[8..12].copy_from_slice(&(cell.len() as u32).to_le_bytes());
+                slot[16] = WIDE_NUMERIC_ESCAPE;
+                end_of_row += cell.len() as u64;
+                row_position = end_of_column;
+            } else if column.column_type == DbType::STRING {
                 let string_column_slice = column.data.into_slice();
                 let string_size = string_column_slice.len() as u32;
 
@@ -2202,6 +2252,9 @@ impl RowPointer {
         // replacement version with it.
         written_by: TxId,
     ) -> Result<(RowPointer, Option<u64>)> {
+        if unlikely(row_write.columns_writing_data.iter().any(is_wide_numeric_write)) {
+            crate::core::rql::wide_numeric::note_stored(rows_io.get_location()).map_err(super::error::RowError::Io)?;
+        }
         Self::validate(row_write)?;
 
         // A transaction opened here is ended here, on every path. The body
@@ -2761,12 +2814,53 @@ impl RowPointer {
             }
         }
 
+        if crate::core::rql::wide_numeric::STORED.load(std::sync::atomic::Ordering::Relaxed) {
+            self.resolve_wide_numerics(&*io, &mut columns).await?;
+        }
         // Create and return the Row with just the fetched columns
         Ok(Row {
             position: self.position,
             columns,
             length: self.length,
         })
+    }
+
+    /// Each fetched NUMERIC slot that is the escape to a value in the row's
+    /// tail ([`WIDE_NUMERIC_ESCAPE`]) replaced by that value's wide cell.
+    async fn resolve_wide_numerics<S: StorageIO>(
+        &self,
+        io: &S,
+        columns: &mut crate::core::row::row::RowColumns,
+    ) -> Result<()> {
+        for col in columns.iter_mut() {
+            if col.column_type != DbType::DECIMAL || !is_wide_numeric_slot(col.data.into_slice()) {
+                continue;
+            }
+            let header: [u8; STRING_HEADER_BYTES] = col.data.into_slice()[..STRING_HEADER_BYTES].try_into().unwrap();
+            let (at, len) = match string_cell(self.position, self.length as u64, &header)
+                .map_err(|e| super::error::RowError::InvalidData(e.to_string()))?
+            {
+                StringCell::Bytes { at, len, frame: false } if len >= 20 => (at, len),
+                _ => {
+                    return Err(super::error::RowError::InvalidData(
+                        "a NUMERIC slot points at no value in its row".to_string(),
+                    ));
+                }
+            };
+            let mut block = MEMORY_POOL.acquire(len);
+            {
+                let ptr = block.as_mut_ptr();
+                let buf = unsafe { std::slice::from_raw_parts_mut(ptr, len) };
+                let mut reads: SmallVec<[(u64, &mut [u8]); 1]> = SmallVec::new();
+                reads.push((at, buf));
+                io.read_vectored(&mut reads).await.map_err(super::error::RowError::Io)?;
+            }
+            if !crate::core::rql::wide_numeric::is_wide_cell(block.into_slice()) {
+                return Err(super::error::RowError::InvalidData("a NUMERIC in a row's tail is damaged".to_string()));
+            }
+            col.data = block;
+        }
+        Ok(())
     }
 
     /// Whether a fetch of this row may take enough memory to wait for
@@ -2993,6 +3087,10 @@ impl RowPointer {
             }
         }
 
+        if unlikely(crate::core::rql::wide_numeric::STORED.load(std::sync::atomic::Ordering::Relaxed)) {
+            self.resolve_wide_numerics(io, &mut row_reuse.columns).await.map_err(|e| std::io::Error::other(e.to_string()))?;
+        }
+
         row_reuse.position = self.position;
         row_reuse.length = self.length;
 
@@ -3044,7 +3142,11 @@ impl RowPointer {
                     _ => return None,
                 }
             } else {
-                cell(at, column.size as usize)?
+                let data = cell(at, column.size as usize)?;
+                if column.column_type == DbType::DECIMAL && is_wide_numeric_slot(data) {
+                    return None;
+                }
+                data
             };
             holds &= data == *value;
         }
@@ -3232,6 +3334,9 @@ impl RowPointer {
         // `FROZEN_TX` for a write outside any transaction.
         written_by: TxId,
     ) -> Result<(u64, RowPointer)> {
+        if unlikely(row_write.columns_writing_data.iter().any(is_wide_numeric_write)) {
+            crate::core::rql::wide_numeric::note_stored(rows_io.get_location()).map_err(super::error::RowError::Io)?;
+        }
         // Before an id is allocated or a byte is written: every check inside is
         // an assumption the encoder below would otherwise discover by panicking
         // part-way through.

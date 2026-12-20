@@ -65,6 +65,32 @@ fn digit_count(m: &BigInt) -> usize {
     d
 }
 
+/// Set once a NUMERIC past 38 digits has been stored in a column in this
+/// process, or a database that holds one has been opened
+/// (`incompat::NUMERIC_WIDE_V1`): from then on row reads resolve a slot that
+/// points at a value in its row's tail (`row_pointer::WIDE_NUMERIC_ESCAPE`),
+/// and the column-cell scan leaves such columns to them.
+pub(crate) static STORED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Marks `location` (a database directory, `None` in memory) as holding
+/// stored wide NUMERICs, before the first such row is written there.
+pub(crate) fn note_stored(location: Option<String>) -> std::io::Result<()> {
+    use std::sync::atomic::Ordering;
+    static MARKED: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+    if let Some(dir) = location.filter(|d| std::path::Path::new(d).is_dir()) {
+        let mut marked = MARKED.lock().unwrap_or_else(|e| e.into_inner());
+        if !marked.contains(&dir) {
+            crate::core::database::incompat::require(
+                std::path::Path::new(&dir),
+                crate::core::database::incompat::NUMERIC_WIDE_V1,
+            )?;
+            marked.push(dir);
+        }
+    }
+    STORED.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
 /// A `numeric` of any size: `m × 10^-s`, `s` the display scale.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WideNum {

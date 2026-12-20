@@ -115,6 +115,8 @@ mod debezium_queries_tests;
 mod derived_pushdown_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
+mod wide_numeric_tests;
 #[cfg(test)]
 mod vacuum_snapshot_tests;
 #[cfg(test)]

@@ -1127,6 +1127,23 @@ pub fn precision_of(column: &str, modifiers: &[TypeModifier]) -> Option<u32> {
 /// Returns `None` when the type carries no modifier, which is the ordinary
 /// case and means the column keeps the default scale.
 pub fn parse_numeric_modifier(declared: &str) -> Option<Result<(u16, u16), String>> {
+    parse_numeric_modifier_within(declared, MAX_DECIMAL_SCALE)
+}
+
+/// [`parse_numeric_modifier`] for a cast, which keeps no column: PostgreSQL's
+/// own limits, a precision of 1 to 1000 (`numeric_wide`).
+pub fn parse_numeric_cast_modifier(declared: &str) -> Option<Result<(u16, u16), String>> {
+    let parsed = parse_numeric_modifier_within(declared, 1000)?;
+    Some(parsed.and_then(|(p, s)| {
+        if p == 0 || p > 1000 {
+            Err(format!("NUMERIC precision {p} must be between 1 and 1000"))
+        } else {
+            Ok((p, s))
+        }
+    }))
+}
+
+fn parse_numeric_modifier_within(declared: &str, max_scale: u16) -> Option<Result<(u16, u16), String>> {
     let text = declared.trim();
     let open = text.find('(')?;
     let close = text.rfind(')')?;
@@ -1157,11 +1174,11 @@ pub fn parse_numeric_modifier(declared: &str) -> Option<Result<(u16, u16), Strin
             scale, precision
         )));
     }
-    if scale > MAX_DECIMAL_SCALE {
+    if scale > max_scale {
         return Some(Err(format!(
             "a scale of {} is more than this engine stores: a decimal is held in 38 digits, \
              so at most {} may be fractional",
-            scale, MAX_DECIMAL_SCALE
+            scale, max_scale
         )));
     }
     Some(Ok((precision, scale)))
