@@ -595,6 +595,7 @@ fn statement(item: String, items: &[String], at: &mut usize) -> Result<PlStmt, R
         "CASE" => case_statement(item, items, at),
         "BEGIN" => nested_block(item, items, at),
         "FOR" => for_loop(item, items, at),
+        "FOREACH" => foreach_loop(item, items, at),
         "WHILE" => {
             let do_at = keyword_at(&item, "LOOP").ok_or_else(|| ("42601", format!("WHILE without LOOP: {item}")))?;
             let cond = item[5..do_at].trim().to_string();
@@ -728,6 +729,40 @@ fn for_loop(item: String, items: &[String], at: &mut usize) -> Result<PlStmt, Re
     };
     let body = loop_body(body_tail, items, at)?;
     Ok(PlStmt::ForQuery { targets, query, dynamic, body })
+}
+
+/// `FOREACH target [SLICE 0] IN ARRAY expr LOOP … END LOOP`: each element
+/// of the array in storage order, as the query loop over `unnest(expr)`
+/// gives them (one target; several for a composite element are not taken).
+/// A slice of a multidimensional array is not supported yet.
+fn foreach_loop(item: String, items: &[String], at: &mut usize) -> Result<PlStmt, Refusal> {
+    let loop_at = keyword_at(&item, "LOOP").ok_or_else(|| ("42601", format!("FOREACH without LOOP: {item}")))?;
+    let header = &item["FOREACH".len()..loop_at];
+    let in_at = keyword_at(header, "IN").ok_or_else(|| ("42601", format!("FOREACH without IN: {item}")))?;
+    let mut target = header[..in_at].trim();
+    if let Some(slice_at) = keyword_at(target, "SLICE") {
+        let n = target[slice_at + 5..].trim();
+        match n.parse::<u32>() {
+            Ok(0) => {}
+            Ok(_) => return Err(("0A000", "PL/pgSQL FOREACH … SLICE is not supported yet".to_string())),
+            Err(_) => return Err(("42601", format!("SLICE needs an integer constant: {item}"))),
+        }
+        target = target[..slice_at].trim();
+    }
+    let targets: Vec<String> =
+        target.split(',').map(|t| t.trim().to_ascii_lowercase()).filter(|t| !t.is_empty()).collect();
+    if targets.len() != 1 || targets[0].contains(char::is_whitespace) {
+        return Err(("42601", format!("FOREACH names one loop variable: {item}")));
+    }
+    let source = header[in_at + 2..].trim();
+    if head(source) != "ARRAY" || source[5..].trim().is_empty() {
+        return Err(("42601", format!("FOREACH needs IN ARRAY: {item}")));
+    }
+    // `IN ARRAY ARRAY['a', 'b']` and `IN ARRAY arr`: the word after IN is the
+    // loop's, and what follows it the array expression.
+    let array = source[5..].trim();
+    let body = loop_body(item[loop_at + 4..].trim(), items, at)?;
+    Ok(PlStmt::ForQuery { targets, query: format!("SELECT unnest({array})"), dynamic: false, body })
 }
 
 /// Where the `..` of an integer `FOR` range is, outside quotes and
@@ -944,7 +979,7 @@ fn simple(item: &str) -> Result<PlStmt, Refusal> {
             };
             PlStmt::Leave { exit: first == "EXIT", when }
         }
-        "FOREACH" | "GET" | "OPEN" | "FETCH" | "CLOSE" | "COMMIT" | "ROLLBACK" | "CALL" | "ASSERT" => {
+        "GET" | "OPEN" | "FETCH" | "CLOSE" | "COMMIT" | "ROLLBACK" | "CALL" | "ASSERT" => {
             return Err(unsupported(&first));
         }
         _ => {
@@ -1054,7 +1089,7 @@ mod tests {
         for body in [
             "DECLARE x t.c%TYPE; BEGIN NULL; END",
             "BEGIN <<outer>> LOOP EXIT outer; END LOOP; END",
-            "BEGIN FOREACH x IN ARRAY a LOOP NULL; END LOOP; END",
+            "BEGIN FOREACH x SLICE 1 IN ARRAY a LOOP NULL; END LOOP; END",
         ] {
             assert_eq!(parse_plpgsql(body).unwrap_err().0, "0A000", "{body}");
         }

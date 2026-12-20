@@ -106,7 +106,10 @@ fn privilege_answer(function: &str, args: &str, session: &Session) -> Option<Str
     let base = if function == "has_column_privilege" { 3 } else { 2 };
     let (role, rest) = match raw.len() {
         n if n == base => (session.user.to_string(), &raw[..]),
-        n if n == base + 1 => (name_argument(raw[0], session)?, &raw[1..]),
+        n if n == base + 1 => match name_argument(raw[0], session) {
+            Some(role) => (role, &raw[1..]),
+            None => return privilege_over_role_column(function, raw[0], &raw[1..], session, acl),
+        },
         _ => return None,
     };
     let wanted: Vec<String> = name_argument(rest[rest.len() - 1], session)?
@@ -192,6 +195,69 @@ fn privilege_answer(function: &str, args: &str, session: &Session) -> Option<Str
         }
         _ => None,
     }
+}
+
+/// A privilege function whose role is an expression (a column:
+/// `has_table_privilege(r.rolname, c.oid, 'SELECT')`): the answer for each
+/// role the ACL names, and for any other role the answer of a role that
+/// holds nothing of its own, put together as one expression over the role.
+/// `None` when an answer for one role is not a plain one.
+fn privilege_over_role_column(
+    function: &str,
+    role_expr: &str,
+    rest: &[&str],
+    session: &Session,
+    acl: &[crate::core::rql::privileges::AclRow],
+) -> Option<String> {
+    if role_expr.is_empty() || function == "pg_has_role" {
+        return None;
+    }
+    let mut roles: Vec<String> = acl
+        .iter()
+        .flat_map(|r| [r.grantee.clone(), r.grantor.clone()])
+        .filter(|r| !r.is_empty() && r != "public" && !r.starts_with('@'))
+        .collect();
+    if session.superuser {
+        roles.push(session.user.to_string());
+    }
+    roles.sort();
+    roles.dedup();
+    let args_for = |role: &str| -> String {
+        let mut a = vec![literal(role)];
+        a.extend(rest.iter().map(|x| x.to_string()));
+        a.join(", ")
+    };
+    // A name no role has: what PUBLIC alone gives.
+    let other = privilege_answer(function, &args_for("\u{1}rdb no role"), session)?;
+    // `(role = 'r' AND answer) OR …`, an answer of TRUE or FALSE folded
+    // away, so the whole stays a condition the WHERE reader takes.
+    let arm = |test: String, answer: &str| -> Option<String> {
+        match answer {
+            "TRUE" => Some(test),
+            "FALSE" => None,
+            other => Some(format!("({test} AND {other})")),
+        }
+    };
+    let mut differing: Vec<String> = Vec::new();
+    let mut arms: Vec<String> = Vec::new();
+    for role in &roles {
+        let answer = privilege_answer(function, &args_for(role), session)?;
+        if answer != other {
+            differing.push(literal(role));
+            arms.extend(arm(format!("({role_expr}) = {}", literal(role)), &answer));
+        }
+    }
+    let rest_test = if differing.is_empty() {
+        format!("({role_expr}) IS NOT NULL")
+    } else {
+        format!("({role_expr}) NOT IN ({})", differing.join(", "))
+    };
+    arms.extend(arm(rest_test, &other));
+    if arms.is_empty() {
+        // No role holds it: a comparison that is never true.
+        return Some(format!("(({role_expr}) IS NULL AND ({role_expr}) IS NOT NULL)"));
+    }
+    Some(format!("({})", arms.join(" OR ")))
 }
 
 /// `pg_has_role([role,] <expression>, 'privilege')` with a non-literal

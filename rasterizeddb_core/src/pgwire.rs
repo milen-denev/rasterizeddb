@@ -118,6 +118,10 @@ mod columnar_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod wide_numeric_tests;
 #[cfg(test)]
+mod plpgsql_foreach_tests;
+#[cfg(test)]
+mod privilege_role_column_tests;
+#[cfg(test)]
 mod vacuum_snapshot_tests;
 #[cfg(test)]
 mod shape_repair_tests;
