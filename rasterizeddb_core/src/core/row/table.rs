@@ -4515,15 +4515,6 @@ impl<S: StorageIO> Table<S> {
         columns: impl Fn(u32) -> bool,
         legacy_char: bool,
     ) -> std::result::Result<(), String> {
-        // A columnar table's row groups keep a NUMERIC in its 38 digits: one
-        // past them is refused here, before a freeze could fail on it.
-        if (self.schema.special.is_columnar() || self.schema.special.is_column_only())
-            && row_write.columns_writing_data.iter().any(crate::core::row::row_pointer::is_wide_numeric_write)
-        {
-            return Err("a NUMERIC value of more than 38 digits or 38 decimal places cannot be stored in a \
-                        columnar table (not supported)"
-                .to_string());
-        }
         for field in self.schema.fields.iter() {
             let held = field.text_typmod().is_some()
                 || field.db_type == DbType::ARRAY

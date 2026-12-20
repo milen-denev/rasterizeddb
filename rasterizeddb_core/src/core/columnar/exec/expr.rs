@@ -1214,6 +1214,7 @@ fn scalar_text(s: &Scalar, ty: Ty, db: DbType) -> String {
             Raw::Cidr => crate::core::value_codec::format_cidr(b).unwrap_or_default(),
             Raw::Mac | Raw::Mac8 => crate::core::pg_types::format_macaddr(b),
             Raw::Bytea => crate::core::value_codec::format_bytea(b),
+            Raw::Numeric => crate::core::rql::wide_numeric::read_cell(b, None).map(|v| v.to_text()).unwrap_or_default(),
         },
         (Scalar::Str(b), _) => String::from_utf8_lossy(b).into_owned(),
         (Scalar::Int(v), _) => v.to_string(),

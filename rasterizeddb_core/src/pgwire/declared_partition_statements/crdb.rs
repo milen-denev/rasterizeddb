@@ -710,7 +710,7 @@ async fn export(
                 let Some(at) = columns.iter().position(|(f, _)| f.write_order == *order) else { continue };
                 let chunk = bytes.get(meta.offset as usize..meta.offset as usize + meta.len as usize);
                 let class = chunk.and_then(|c| chunk::header(c).ok()).map(|h| h.class);
-                let Some(chunk) = chunk.filter(|_| class == Some(columns[at].1)) else {
+                let Some(chunk) = chunk.filter(|_| class.is_some_and(|c| chunk::class_holds(columns[at].1, c))) else {
                     return Ok(Err(engine(format!("a row group of \"{table}\" does not hold column \"{}\" as the table declares it", columns[at].0.name))));
                 };
                 chunks.push(crdb::FileChunk { column: at as u16, encoding: meta.encoding, stats: meta.stats.clone(), bytes: chunk.to_vec() });

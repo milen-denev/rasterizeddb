@@ -71,12 +71,51 @@ async fn declared_scales_round_and_columnar_tables_refuse() {
     ok(&db, &mut s, "INSERT INTO d VALUES (exp(-83.0)), (exp(10.0))").await;
     let rows = texts(pg_rows(&db, &mut s, "SELECT v FROM d ORDER BY v").await);
     assert_eq!(rows, ["0.0000", "22026.4658"]);
-    #[cfg(feature = "columnar")]
-    for using in ["columnar", "column_only"] {
-        ok(&db, &mut s, &format!("CREATE TABLE c_{using} (v numeric) USING {using}")).await;
-        let e = send(&db, &mut s, &format!("INSERT INTO c_{using} VALUES (1e60)")).await.expect_err(using);
-        assert!(e.contains("more than 38 digits") && e.contains("columnar"), "{using}: {e}");
-        ok(&db, &mut s, &format!("INSERT INTO c_{using} VALUES (1.5)")).await;
+}
+
+/// Columnar and column-only tables keep a NUMERIC past 38 digits whole, in
+/// row groups (a column of 17-byte cells meeting one becomes a column of
+/// varying cells) and in the rows not yet moved, read alike with a row table
+/// of the same rows, and carried whole by a CRDB file.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread")]
+async fn columnar_tables_keep_values_past_38_digits() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let value = |i: i64| match i % 97 {
+        0 => format!("{BIG}"),
+        1 => "1e-50".to_string(),
+        2 => "NULL".to_string(),
+        _ => format!("{}.{:02}", i * 7, i % 100),
+    };
+    let rows: Vec<String> = (0..3000).map(|i| format!("({i}, {}, {}, 'k{}')", value(i), value(i + 3), i % 3)).collect();
+    for (t, using) in [("wr", ""), ("wc", " USING columnar"), ("wo", " USING column_only")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id int, v numeric, d numeric(60,10), k text){using}")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES {}", rows.join(", "))).await;
+        crate::core::columnar::freeze_after_load(&db, t).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (9000, 9e45, 1e40, 'z'), (9001, 2.5, 1.25, 'z')")).await;
+    }
+    let queries = [
+        "SELECT count(*), count(v), max(v), min(v), sum(d) FROM {t}",
+        "SELECT id, v, d FROM {t} ORDER BY id",
+        "SELECT * FROM {t} WHERE id IN (97, 98, 9000) ORDER BY id",
+        "SELECT k, sum(v), max(d) FROM {t} GROUP BY k ORDER BY k",
+        "SELECT id FROM {t} WHERE v > 1e40 ORDER BY id",
+    ];
+    for q in queries {
+        let want = pg_rows(&db, &mut s, &q.replace("{t}", "wr")).await;
+        for t in ["wc", "wo"] {
+            assert_eq!(pg_rows(&db, &mut s, &q.replace("{t}", t)).await, want, "{t}: {q}");
+        }
+    }
+    ok(&db, &mut s, "EXPORT CRDB FROM wo INTO wp").await;
+    for (t, using) in [("xo", " USING column_only"), ("xr", ""), ("xc", " USING columnar")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id int, v numeric, d numeric(60,10), k text){using}")).await;
+        ok(&db, &mut s, &format!("IMPORT CRDB INTO {t} FROM wp")).await;
+        for q in queries {
+            let want = pg_rows(&db, &mut s, &q.replace("{t}", "wr")).await;
+            assert_eq!(pg_rows(&db, &mut s, &q.replace("{t}", t)).await, want, "{t}: {q}");
+        }
     }
 }
 

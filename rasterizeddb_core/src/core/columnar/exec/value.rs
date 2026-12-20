@@ -77,6 +77,10 @@ pub enum Raw {
     /// bytes order as PostgreSQL's `byteacmp` does, byte by byte and then
     /// the shorter first.
     Bytea,
+    /// A stored NUMERIC cell passed through as it is, past 38 digits too
+    /// (`wide_numeric`): only a plain read of a table's columns plans it
+    /// (`mod::plain_read`), as its bytes do not order as its values do.
+    Numeric,
 }
 
 impl Raw {
@@ -88,6 +92,7 @@ impl Raw {
             Raw::Mac => DbType::MACADDR,
             Raw::Mac8 => DbType::MACADDR8,
             Raw::Bytea => DbType::BYTEA,
+            Raw::Numeric => DbType::DECIMAL,
         }
     }
 
@@ -102,6 +107,7 @@ impl Raw {
             Raw::Mac8 => crate::core::pg_types::parse_macaddr::<8>(text).map(|b| b.to_vec()),
             // (Not trimmed: `' ab '` is four bytes.)
             Raw::Bytea => None,
+            Raw::Numeric => crate::core::value_codec::own_scale_cell_any(text),
         }
     }
 }
@@ -1047,6 +1053,28 @@ pub fn from_chunk(col: &crate::core::columnar::chunk::Column, class: Class, ty: 
             )
         }
         (CData::Var { offsets, bytes }, Ty::Str) => Data::Str(StrVec::plain(offsets.clone(), bytes.clone())),
+        // A NUMERIC column whose group holds a value past 38 digits: its
+        // cells are of any length (`chunk::ColumnBuilder::push`). The engine
+        // computes in 38 digits, so such a value gives the statement to the
+        // row executor (the decline of `PAST_38_DIGITS`); a cell of no bytes
+        // is a filler row's.
+        (CData::Var { offsets, bytes }, Ty::Num) => Data::Num(
+            offsets
+                .windows(2)
+                .map(|w| {
+                    let b = &bytes[w[0] as usize..w[1] as usize];
+                    match b.len() {
+                        0 => Ok(PgNum::int(0)),
+                        17 => Ok(match crate::core::value_codec::split_decimal_cell(b) {
+                            Some((m, s)) => PgNum { m, s: s.unwrap_or(0) },
+                            None => PgNum::int(0),
+                        }),
+                        _ => Err(crate::core::rql::expr::PAST_38_DIGITS.to_string()),
+                    }
+                })
+                .collect::<Result<Vec<_>, String>>()?,
+        ),
+        (CData::Var { offsets, bytes }, Ty::Raw(_)) => Data::Str(StrVec::plain(offsets.clone(), bytes.clone())),
         // Each cell as its stored bytes.
         (CData::Fixed { width, bytes }, Ty::Raw(_)) => {
             Data::Str(StrVec::plain((0..=n as u32).map(|i| i * *width as u32).collect(), bytes.clone()))

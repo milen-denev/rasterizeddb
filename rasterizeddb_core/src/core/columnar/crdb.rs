@@ -455,7 +455,7 @@ fn group_of(header: &Header, group_rows: u32, n: usize, body: &[u8], len: usize)
         let of = header.columns.get(column as usize).ok_or_else(|| format!("a chunk of column {column}, which the file does not list"))?;
         chunk::verify(bytes)?;
         let h = chunk::header(bytes)?;
-        if h.class != of.class || h.rows != group_rows as usize || h.encoding != encoding {
+        if !chunk::class_holds(of.class, h.class) || h.rows != group_rows as usize || h.encoding != encoding {
             return Err(format!("a chunk of column \"{}\" is not what the file says it is", of.name));
         }
         if chunks.iter().any(|c: &FileChunk| c.column == column) {
