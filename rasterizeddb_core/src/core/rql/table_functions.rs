@@ -484,34 +484,43 @@ fn generate_series(args: &[String], alias: &str) -> Result<Computed, String> {
     // NUMERIC (an integer mixed in counts as one).
     let numeric = |t: &DbType| *t == DbType::DECIMAL || integer(t);
     if values.iter().all(|v| numeric(&ty(v))) {
-        let num = |v: &Value| -> Result<PgNum, String> {
+        use crate::core::rql::wide_numeric::AnyNum;
+        let num = |v: &Value| -> Result<AnyNum, String> {
             match v {
-                Value::Data { bytes, db_type: DbType::DECIMAL } => crate::core::rql::expr::decimal_value_as_pgnum(bytes),
-                other => Ok(PgNum::int(crate::core::rql::expr::as_i64(other).ok_or("an integer could not be read")? as i128)),
+                Value::Data { bytes, db_type: DbType::DECIMAL } => crate::core::rql::expr::decimal_value_as_any(bytes),
+                other => Ok(AnyNum::N(PgNum::int(
+                    crate::core::rql::expr::as_i64(other).ok_or("an integer could not be read")? as i128,
+                ))),
             }
         };
         let (start, stop) = (num(&values[0])?, num(&values[1])?);
         let step = match values.get(2) {
             Some(s) => num(s)?,
-            None => PgNum::int(1),
+            None => AnyNum::N(PgNum::int(1)),
         };
-        if step.m == 0 {
+        if step.is_zero() {
             return Err("step size cannot equal zero".to_string());
         }
-        let scale = start.s.max(stop.s).max(step.s);
-        let up = step.m > 0;
+        let scale = start.scale().max(stop.scale()).max(step.scale());
+        let up = !step.is_negative();
         let mut rows = Vec::new();
         let mut v = start;
+        let mut wide = false;
         loop {
-            let ord = v.cmp_value(stop);
+            let ord = v.cmp_value(&stop);
             if (up && ord == std::cmp::Ordering::Greater) || (!up && ord == std::cmp::Ordering::Less) {
                 break;
             }
             if rows.len() == MAX_ROWS {
                 return Err(too_many());
             }
-            rows.push(vec![v.round_to(scale).ok_or("numeric out of range")?.to_text()]);
-            v = v.add(step).ok_or("numeric out of range")?;
+            let shown = v.round_to(scale);
+            wide |= matches!(shown, AnyNum::W(_));
+            rows.push(vec![shown.to_text()]);
+            v = v.add(&step)?;
+        }
+        if wide || scale > 38 {
+            return Ok(Computed { columns: vec![(alias.to_string(), DbType::DECIMAL, "NUMERIC".into())], rows });
         }
         return Ok(Computed { columns: vec![(alias.to_string(), DbType::DECIMAL, format!("NUMERIC(38,{scale})"))], rows });
     }

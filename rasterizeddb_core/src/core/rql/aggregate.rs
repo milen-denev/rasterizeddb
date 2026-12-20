@@ -1415,6 +1415,15 @@ pub(crate) enum Acc {
         total: f64,
         n: i64,
     },
+    /// `SUM`/`AVG` over NUMERIC once the total is past what [`Acc::ExactSum`]
+    /// holds (an i128 at 38 places) or a value past it arrives: PostgreSQL's
+    /// `numeric` sum, at the most places any input shows. `base` is the scale
+    /// a sixteen-byte input is at.
+    WideSum {
+        total: crate::core::rql::wide_numeric::WideNum,
+        n: i64,
+        base: u32,
+    },
     /// `SUM`/`AVG` over intervals: months, days and microseconds summed
     /// apart, as PostgreSQL's `interval_pl` adds them. Over an interval the
     /// exact accumulator read the sixteen bytes as a number and the result
@@ -1448,6 +1457,13 @@ pub(crate) enum Acc {
         /// whose sixteen-byte cells are at the engine's nine places.
         declared: Option<u32>,
         overflow: bool,
+    },
+    /// [`Acc::Moments`] past what its i128 sums hold: the same sums, wide.
+    WideMoments {
+        n: i64,
+        sum: crate::core::rql::wide_numeric::WideNum,
+        sum_sq: crate::core::rql::wide_numeric::WideNum,
+        declared: Option<u32>,
     },
     /// `stddev`/`variance` over floats, as PostgreSQL's `float8_accum`
     /// (Youngs–Cramer): the count, sum and sum of squared deviations.
@@ -1752,7 +1768,134 @@ impl Acc {
         }
     }
 
+    /// A NUMERIC cell's value for [`Acc::WideSum`]: a sixteen-byte one at
+    /// `base` places.
+    fn wide_value(b: &[u8], base: u32) -> Option<crate::core::rql::wide_numeric::WideNum> {
+        crate::core::rql::wide_numeric::read_cell(b, Some(base)).map(|v| v.wide())
+    }
+
+    /// The exact total as a wide one, when it is a NUMERIC sum: at the places
+    /// it stands at.
+    fn widened(&self) -> Option<Acc> {
+        let Acc::ExactSum { total, n, scaled, scale, overflow: false, own_scale, base, .. } = self else {
+            return None;
+        };
+        // Nothing added yet: the sum starts at the places the values bring.
+        let at = if *n == 0 { 0 } else if *own_scale || *scaled { *scale } else { 0 };
+        Some(Acc::WideSum {
+            total: crate::core::rql::wide_numeric::WideNum { m: num_bigint::BigInt::from(*total), s: at },
+            n: *n,
+            base: if *own_scale { *base } else { *scale },
+        })
+    }
+
+    /// Adds a NUMERIC cell wide when it must be: the sum is already wide, the
+    /// cell is, or the exact total would leave an i128. `false` leaves the
+    /// cell to [`Acc::accumulate`]'s own paths.
+    fn accumulate_wide(&mut self, b: &[u8]) -> bool {
+        use crate::core::rql::wide_numeric::is_wide_cell;
+        let past = match self {
+            Acc::WideSum { .. } => true,
+            Acc::ExactSum { total, n, scale, own_scale, base, overflow: false, .. } => {
+                is_wide_cell(b) || {
+                    // Would this one overflow the exact total, as the own-scale
+                    // path below adds it? (A sixteen-byte total outside it
+                    // keeps its overflow flag.)
+                    let (m, own) = match crate::core::value_codec::split_decimal_cell(b) {
+                        Some(v) => v,
+                        None => return false,
+                    };
+                    let will_own = *own_scale || b.len() == 17;
+                    let current = if !*own_scale && *n == 0 { 0 } else { *scale };
+                    let at = own.unwrap_or(*base);
+                    let to = current.max(at);
+                    let lift = |v: i128, from: u32| 10i128.checked_pow(to - from.min(to)).and_then(|p| v.checked_mul(p));
+                    will_own && lift(*total, current).zip(lift(m, at)).and_then(|(t, v)| t.checked_add(v)).is_none()
+                }
+            }
+            _ => false,
+        };
+        if !past {
+            return false;
+        }
+        if let Some(wide) = self.widened() {
+            *self = wide;
+        }
+        let Acc::WideSum { total, n, base } = self else { return false };
+        let Some(v) = Self::wide_value(b, *base) else { return true };
+        match total.add(&v) {
+            Ok(sum) => *total = sum,
+            // Past numeric's own range: kept as it was; PostgreSQL's error
+            // is the total's, which a later value may not bring back.
+            Err(_) => return true,
+        }
+        *n += 1;
+        true
+    }
+
+    /// The exact moments as wide ones.
+    fn widened_moments(&self) -> Option<Acc> {
+        use crate::core::rql::wide_numeric::WideNum;
+        let Acc::Moments { n, sum, sum_sq, scale, declared, overflow: false } = self else { return None };
+        Some(Acc::WideMoments {
+            n: *n,
+            sum: WideNum { m: num_bigint::BigInt::from(*sum), s: if *n == 0 { 0 } else { *scale } },
+            sum_sq: WideNum { m: num_bigint::BigInt::from(*sum_sq), s: if *n == 0 { 0 } else { 2 * *scale } },
+            declared: *declared,
+        })
+    }
+
+    /// Adds one value to [`Acc::WideMoments`].
+    fn add_wide_moment(&mut self, b: &[u8], t: &DbType) {
+        let Acc::WideMoments { n, sum, sum_sq, declared } = self else { return };
+        let v = if *t == DbType::DECIMAL && crate::core::rql::wide_numeric::is_wide_cell(b) {
+            crate::core::rql::wide_numeric::WideNum::from_wide_cell(b)
+        } else {
+            moment_value(b, t, *declared).map(crate::core::rql::wide_numeric::WideNum::from)
+        };
+        let Some(v) = v else { return };
+        let (Ok(a), Ok(a2)) = (sum.add(&v), v.mul(&v).and_then(|x2| sum_sq.add(&x2))) else { return };
+        (*sum, *sum_sq) = (a, a2);
+        *n += 1;
+    }
+
     pub(crate) fn accumulate(&mut self, bytes: Option<&[u8]>, ty: Option<&DbType>) {
+        // `stddev`/`variance` over NUMERIC: wide once a value or the sums
+        // leave what the i128 sums hold.
+        if let (Some(b), Some(t)) = (bytes, ty)
+            && matches!(self, Acc::WideMoments { .. } | Acc::Moments { overflow: false, .. })
+        {
+            if matches!(self, Acc::WideMoments { .. }) {
+                self.add_wide_moment(b, t);
+                return;
+            }
+            if *t == DbType::DECIMAL && crate::core::rql::wide_numeric::is_wide_cell(b) {
+                if let Some(wide) = self.widened_moments() {
+                    *self = wide;
+                }
+                self.add_wide_moment(b, t);
+                return;
+            }
+            let before = self.clone();
+            self.accumulate_one(bytes, ty);
+            if matches!(self, Acc::Moments { overflow: true, .. })
+                && let Some(wide) = before.widened_moments()
+            {
+                *self = wide;
+                self.add_wide_moment(b, t);
+            }
+            return;
+        }
+        self.accumulate_one(bytes, ty);
+    }
+
+    fn accumulate_one(&mut self, bytes: Option<&[u8]>, ty: Option<&DbType>) {
+        if let (Some(b), Some(DbType::DECIMAL)) = (bytes, ty)
+            && matches!(self, Acc::ExactSum { .. } | Acc::WideSum { .. })
+            && self.accumulate_wide(b)
+        {
+            return;
+        }
         match self {
             // A DISTINCT replay, or a call with no ORDER BY: no keys.
             Acc::Collect { values, held, limit, .. } => {
@@ -1815,6 +1958,8 @@ impl Acc {
         match self {
             // Kept as a set, or folded, before this match.
             Acc::Distinct { .. } | Acc::Collect { .. } | Acc::Bools { .. } | Acc::Held { .. } => {}
+            // A NUMERIC took `accumulate_wide`; anything else is not summed.
+            Acc::WideSum { .. } | Acc::WideMoments { .. } => {}
             // `COUNT(*)` counts rows; `COUNT(col)` counts rows where the column
             // has a value.
             Acc::Count(n) => {
@@ -2020,7 +2165,7 @@ impl Acc {
                             ord == std::cmp::Ordering::Greater
                         } else {
                             ord == std::cmp::Ordering::Less
-                        } || (ord == std::cmp::Ordering::Equal && b.len() == 17 && *acc_ty == DbType::DECIMAL);
+                        } || (ord == std::cmp::Ordering::Equal && b.len() != 16 && *acc_ty == DbType::DECIMAL);
                         // Overwritten in place: the winner changes often on
                         // unordered input, and a fresh allocation per change
                         // was most of what MIN/MAX cost.
@@ -2040,6 +2185,42 @@ impl Acc {
     /// Exact totals add checked, as `accumulate` does: an overflow in either
     /// part, or in the sum of the two, is reported by `finish`.
     pub(crate) fn merge(&mut self, other: &Acc) {
+        if matches!(self, Acc::WideMoments { .. }) || matches!(other, Acc::WideMoments { .. }) {
+            let theirs = match other {
+                Acc::WideMoments { .. } => Some(other.clone()),
+                Acc::Moments { .. } => other.widened_moments(),
+                _ => None,
+            };
+            if let Some(mine) = self.widened_moments() {
+                *self = mine;
+            }
+            if let (Acc::WideMoments { n, sum, sum_sq, .. }, Some(Acc::WideMoments { n: n2, sum: s2, sum_sq: q2, .. })) =
+                (&mut *self, theirs)
+                && let (Ok(a), Ok(a2)) = (sum.add(&s2), sum_sq.add(&q2))
+            {
+                (*sum, *sum_sq) = (a, a2);
+                *n += n2;
+            }
+            return;
+        }
+        // Either partial wide: both are.
+        if matches!(self, Acc::WideSum { .. }) || matches!(other, Acc::WideSum { .. }) {
+            let theirs = match other {
+                Acc::WideSum { .. } => Some(other.clone()),
+                Acc::ExactSum { .. } => other.widened(),
+                _ => None,
+            };
+            if let Some(mine) = self.widened() {
+                *self = mine;
+            }
+            if let (Acc::WideSum { total, n, .. }, Some(Acc::WideSum { total: t2, n: n2, .. })) = (&mut *self, theirs) {
+                if let Ok(sum) = total.add(&t2) {
+                    *total = sum;
+                }
+                *n += n2;
+                return;
+            }
+        }
         if let (
             Acc::Distinct { seen, null, collation, keys, .. },
             Acc::Distinct { seen: theirs, null: their_null, .. },
@@ -2268,6 +2449,17 @@ impl Acc {
             }
             Acc::Held { value, .. } => return Ok(value.clone()),
             _ => {}
+        }
+        if let Acc::WideSum { total, n, .. } = self {
+            use crate::core::rql::wide_numeric::{AnyNum, WideNum};
+            if *n == 0 {
+                return Ok(None);
+            }
+            let value = match func {
+                AggFunc::Avg => total.div(&WideNum::int(num_bigint::BigInt::from(*n)))?,
+                _ => total.clone(),
+            };
+            return Ok(Some(AnyNum::from(value).to_cell()));
         }
         match self {
             Acc::Extreme { best: None, .. } => Ok(None),
@@ -2523,6 +2715,22 @@ impl Acc {
                 let value = if variance { var } else { var.sqrt_at(var.s).ok_or_else(past)? };
                 Ok(Some(crate::core::value_codec::decimal_cell_with_scale(value.m, value.s)))
             }
+            Acc::WideMoments { n, sum, sum_sq, .. } => {
+                use crate::core::rql::wide_numeric::{AnyNum, WideNum};
+                use num_traits::Signed;
+                if *n == 0 || (sample && *n == 1) {
+                    return Ok(None);
+                }
+                let count = WideNum::int(num_bigint::BigInt::from(*n));
+                let numerator = count.mul(sum_sq)?.sub(&sum.mul(sum)?)?;
+                if !numerator.m.is_positive() {
+                    return Ok(Some(crate::core::value_codec::decimal_cell_with_scale(0, 0)));
+                }
+                let pairs = num_bigint::BigInt::from(*n) * num_bigint::BigInt::from(if sample { *n - 1 } else { *n });
+                let var = numerator.div(&WideNum::int(pairs))?;
+                let value = if variance { var } else { var.sqrt_at(var.s).ok_or("numeric out of range")? };
+                Ok(Some(AnyNum::from(value).to_cell()))
+            }
             Acc::FloatMoments { n, sxx, .. } => {
                 if *n == 0.0 || (sample && *n <= 1.0) {
                     return Ok(None);
@@ -2616,11 +2824,11 @@ impl Acc {
             // Resolved into its function's accumulator before this match.
             Acc::Distinct { .. } => return Err("a DISTINCT aggregate reached finish unresolved".to_string()),
             // Finished by `finish_nullable`, which takes them first.
-            Acc::Collect { .. } | Acc::Bools { .. } | Acc::Held { .. } => {
+            Acc::Collect { .. } | Acc::Bools { .. } | Acc::Held { .. } | Acc::WideSum { .. } => {
                 return Err(format!("{} reached finish unfinished", func.name()))
             }
             // Finished by `finish_moments`, which `finish_nullable` takes first.
-            Acc::Moments { .. } | Acc::FloatMoments { .. } => {
+            Acc::Moments { .. } | Acc::FloatMoments { .. } | Acc::WideMoments { .. } => {
                 return Err("a dispersion aggregate reached finish".to_string());
             }
             Acc::Count(n) => n.to_le_bytes().to_vec(),
@@ -2932,6 +3140,12 @@ pub(crate) fn compare_values(a: &[u8], b: &[u8], ty: &DbType) -> std::cmp::Order
     }
     // Decimals that carry their own scale (an `AVG` result) are compared as
     // numbers at a common scale; their bytes alone are not comparable.
+    if *ty == DbType::DECIMAL
+        && (crate::core::rql::wide_numeric::is_wide_cell(a) || crate::core::rql::wide_numeric::is_wide_cell(b))
+        && let Some(o) = crate::core::value_codec::numeric_cell_cmp(a, b)
+    {
+        return o;
+    }
     if *ty == DbType::DECIMAL && (a.len() == 17 || b.len() == 17) {
         if let (Some((x, sx)), Some((y, sy))) = (
             crate::core::value_codec::split_decimal_cell(a),
@@ -3388,10 +3602,11 @@ pub fn cell_sources(
 fn program_cell<'c>(
     program: &crate::core::rql::agg_program::NumericProgram,
     cell: impl Fn(usize) -> Option<&'c [u8]>,
-) -> Result<Option<[u8; 17]>, String> {
+) -> Result<Option<smallvec::SmallVec<[u8; 17]>>, String> {
     use crate::core::rql::agg_program::Outcome;
     match program.run(cell)? {
-        Outcome::Value(v) => Ok(Some(v.to_cell_array())),
+        Outcome::Value(v) => Ok(Some(smallvec::SmallVec::from_buf(v.to_cell_array()))),
+        Outcome::Wide(v) => Ok(Some(smallvec::SmallVec::from_vec(v.to_cell()))),
         Outcome::Null => Ok(None),
         Outcome::Unread => Err("an aggregate argument's cell could not be read".to_string()),
     }
@@ -3444,6 +3659,7 @@ fn fold_program(
         let acc = &mut accs[gids.map_or(0, |gids| gids[r] as usize * stride) + at];
         match program.run(|slot| sources.cell(chunk, slot, r))? {
             Outcome::Value(v) => acc.accumulate(Some(&v.to_cell_array()), Some(ty)),
+            Outcome::Wide(v) => acc.accumulate(Some(&v.to_cell()), Some(ty)),
             Outcome::Null => acc.accumulate(None, Some(ty)),
             // `cell_sources` admits only widths the program reads.
             Outcome::Unread => return Err("an aggregate argument's cell could not be read".to_string()),
@@ -5153,6 +5369,8 @@ fn program_argument(
     use crate::core::rql::agg_program::Outcome;
     Ok(match program.run(|slot| positions.get(row, slot))? {
         Outcome::Value(v) => Some(Some(v.to_cell_array())),
+        // Past the fast form: the expression's evaluator gives the row.
+        Outcome::Wide(_) => None,
         Outcome::Null => Some(None),
         Outcome::Unread => None,
     })

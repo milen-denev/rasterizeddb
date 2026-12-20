@@ -3346,6 +3346,10 @@ pub fn own_scale_cell(text: &str) -> Option<Vec<u8>> {
 /// kept their scale). `None` when either is not a NUMERIC cell.
 pub fn numeric_cell_cmp(a: &[u8], b: &[u8]) -> Option<std::cmp::Ordering> {
     use crate::core::rql::pg_numeric::PgNum;
+    use crate::core::rql::wide_numeric::{is_wide_cell, read_cell};
+    if is_wide_cell(a) || is_wide_cell(b) {
+        return Some(read_cell(a, Some(DECIMAL_SCALE))?.cmp_value(&read_cell(b, Some(DECIMAL_SCALE))?));
+    }
     let read = |c: &[u8]| -> Option<PgNum> {
         let (m, own) = split_decimal_cell(c)?;
         Some(PgNum { m, s: own.unwrap_or(DECIMAL_SCALE) })
@@ -3359,6 +3363,9 @@ pub fn numeric_cell_cmp(a: &[u8], b: &[u8]) -> Option<std::cmp::Ordering> {
 /// or a unique check keys such a cell by, where its bytes alone keyed equal
 /// values apart. `None` for anything else.
 pub fn canonical_numeric_cell(bytes: &[u8]) -> Option<Vec<u8>> {
+    if crate::core::rql::wide_numeric::is_wide_cell(bytes) {
+        return crate::core::rql::wide_numeric::canonical_wide_cell(bytes);
+    }
     if bytes.len() != 17 {
         return None;
     }

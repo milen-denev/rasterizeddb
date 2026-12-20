@@ -19228,7 +19228,15 @@ fn encode_result_cell(
         .then(|| crate::core::value_codec::split_decimal_cell(data))
         .flatten()
         .and_then(|(v, s)| s.map(|s| (v, s)));
-    let present = if let Some((v, s)) = own_scale {
+    let wide = (*db_type == DbType::DECIMAL).then(|| crate::core::rql::wide_numeric::WideNum::from_wide_cell(data)).flatten();
+    let present = if let Some(w) = wide {
+        if format_code == 1 {
+            frame.extend_from_slice(&w.to_pg_binary());
+        } else {
+            frame.extend_from_slice(w.to_text().as_bytes());
+        }
+        true
+    } else if let Some((v, s)) = own_scale {
         if format_code == 1 {
             frame.extend_from_slice(&crate::core::value_codec::encode_pg_numeric_with_dscale(v, s));
         } else {
@@ -19771,6 +19779,9 @@ fn format_column_binary(db_type: DbType, bytes: &[u8], scale: Option<u32>) -> Op
         // Binary `numeric` is a base-10000 digit string, not a machine integer.
         DbType::DECIMAL => {
             // A value carrying its own display scale (an `AVG` result).
+            if let Some(w) = crate::core::rql::wide_numeric::WideNum::from_wide_cell(bytes) {
+                return Some(w.to_pg_binary());
+            }
             if let Some((v, Some(own))) = crate::core::value_codec::split_decimal_cell(bytes) {
                 return Some(crate::core::value_codec::encode_pg_numeric_with_dscale(v, own));
             }
@@ -19959,6 +19970,9 @@ pub(crate) fn format_column_text_scaled(db_type: DbType, bytes: &[u8], scale: Op
     // A value carrying its own display scale (an `AVG` result) wins over the
     // column's.
     if db_type == DbType::DECIMAL {
+        if let Some(w) = crate::core::rql::wide_numeric::WideNum::from_wide_cell(bytes) {
+            return Some(w.to_text());
+        }
         if let Some((v, Some(own))) = crate::core::value_codec::split_decimal_cell(bytes) {
             return Some(crate::core::value_codec::format_decimal_scaled(v, own));
         }
@@ -20171,6 +20185,7 @@ fn format_column_text_inner(db_type: DbType, bytes: &[u8]) -> Option<String> {
 
         DbType::DECIMAL => match crate::core::value_codec::split_decimal_cell(bytes) {
             Some((v, Some(own))) => crate::core::value_codec::format_decimal_scaled(v, own),
+            None if crate::core::rql::wide_numeric::is_wide_cell(bytes) => crate::core::rql::wide_numeric::WideNum::from_wide_cell(bytes)?.to_text(),
             _ => {
                 let Some(v) = le_i128(bytes) else { return None };
                 crate::core::value_codec::format_decimal(v)

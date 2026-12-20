@@ -512,6 +512,11 @@ async fn answer(database: &Arc<Database>, sql: &str, tx: TxId, given: Option<Sca
             planned.names.iter().cloned().zip(shape.iter().map(|(_, db)| db.clone())).collect();
         let batches = match run::run(&planned.plan, &ctx) {
             Ok(b) => b,
+            // A NUMERIC past the engine's 38 digits: the row executor carries
+            // it at any size (wide_numeric).
+            Err(e) if e.contains(crate::core::rql::expr::PAST_38_DIGITS) => {
+                return declined(only, &sql_owned, fallback::PAST_38);
+            }
             Err(e) => return Some(Err(e)),
         };
         let mut all = Batch::concat(batches, &shape);

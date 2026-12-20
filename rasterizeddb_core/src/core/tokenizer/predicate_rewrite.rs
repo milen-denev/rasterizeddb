@@ -3580,6 +3580,63 @@ fn evaluated(text: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
         || constant_mixed_comparison(text)
         || quoted_beside_number(text)
         || quoted_and_arithmetic(text)
+        || past_engine_scale_literal(text)
+}
+
+/// Whether `text` writes a number the scan's nine-place arithmetic cannot
+/// carry: more than nine places (`exp(x) < 1e-20`), or past about 10^28
+/// (`x > 1e40`). The evaluator reads it as PostgreSQL's `numeric`, any size;
+/// the scan refused it ("a NUMERIC literal with more than 9 decimal places
+/// is not supported in WHERE-clause arithmetic").
+fn past_engine_scale_literal(text: &str) -> bool {
+    let b = text.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'\'' || c == b'"' {
+            quote = Some(c);
+            i += 1;
+            continue;
+        }
+        let starts = (c.is_ascii_digit() || (c == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit)))
+            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'$' || b[i - 1] == b'.'));
+        if !starts {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
+            i += 1;
+        }
+        if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+            let mut j = i + 1;
+            if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
+                j += 1;
+            }
+            if j < b.len() && b[j].is_ascii_digit() {
+                while j < b.len() && b[j].is_ascii_digit() {
+                    j += 1;
+                }
+                i = j;
+            }
+        }
+        if let Some(w) = crate::core::rql::wide_numeric::parse_text(&text[start..i]) {
+            let trimmed = w.to_text();
+            let places = trimmed.split_once('.').map_or(0, |(_, f)| f.trim_end_matches('0').len());
+            if places > crate::core::value_codec::DECIMAL_SCALE as usize || w.leading_exponent() >= 28 {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Whether `text` names the clock (`now()`, `current_timestamp`, …) and an

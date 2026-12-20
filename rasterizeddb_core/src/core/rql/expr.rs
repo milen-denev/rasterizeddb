@@ -1979,8 +1979,12 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
             if text.bytes().any(|b| b.is_ascii_digit()) {
                 return match decimal_digits(text) {
                     Some((m, e)) => numeric_constant(m, e, text),
-                    // More digits than an i128 holds: a float keeps the
-                    // leading ones, as much as a small value has.
+                    // More digits than an i128 holds: PostgreSQL's `numeric`,
+                    // every digit, in the wide cell.
+                    None if crate::core::rql::wide_numeric::parse_text(text).is_some() => {
+                        let w = crate::core::rql::wide_numeric::parse_text(text).expect("just read");
+                        Ok(Expr::Literal { bytes: crate::core::rql::wide_numeric::AnyNum::from(w).to_cell(), db_type: DbType::DECIMAL })
+                    }
                     None if v.is_finite() && v.abs() < FLOAT_KEEPS_BELOW => Ok(Expr::Literal {
                         bytes: v.to_le_bytes().to_vec(),
                         db_type: DbType::F64,
@@ -5592,6 +5596,10 @@ fn call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, String> {
                 return Ok(Value::Null);
             };
             match db_type {
+                DbType::DECIMAL if bytes.len() != 16 => Value::Data {
+                    bytes: decimal_value_as_any(bytes)?.abs().to_cell(),
+                    db_type: DbType::DECIMAL,
+                },
                 DbType::DECIMAL => {
                     let raw = i128::from_le_bytes(
                         bytes.as_slice().try_into().map_err(|_| "a numeric could not be read".to_string())?,
@@ -6002,7 +6010,7 @@ fn decimal_arith(a: &Value, op: ArithOp, b: &Value) -> Result<Value, String> {
         // answered wrong. It is computed exactly where a result is output or
         // stored; anywhere else it is refused. Asked only on this failure,
         // so the common path pays nothing for it.
-        let wide = |v: &Value| matches!(v, Value::Data { bytes, db_type: DbType::DECIMAL } if bytes.len() == 17);
+        let wide = |v: &Value| matches!(v, Value::Data { bytes, db_type: DbType::DECIMAL } if bytes.len() == 17 || crate::core::rql::wide_numeric::is_wide_cell(bytes));
         if wide(a) || wide(b) {
             return own_scale_arith(a, op, b);
         }
@@ -6043,29 +6051,23 @@ fn decimal_arith(a: &Value, op: ArithOp, b: &Value) -> Result<Value, String> {
 /// its fifteen-digit text, as `float8_numeric` reads it.
 fn own_scale_arith(a: &Value, op: ArithOp, b: &Value) -> Result<Value, String> {
     use crate::core::rql::pg_numeric::{self as pgn, PgNum};
-    let read = |v: &Value| -> Option<PgNum> {
+    use crate::core::rql::wide_numeric::AnyNum;
+    let read = |v: &Value| -> Option<AnyNum> {
         match v {
-            Value::Data { bytes, db_type: DbType::DECIMAL } => {
-                let (m, own) = crate::core::value_codec::split_decimal_cell(bytes)?;
-                match own {
-                    Some(s) => PgNum::new(m, s),
-                    None => Some(PgNum::trimmed(m, crate::core::value_codec::DECIMAL_SCALE)),
-                }
-            }
-            Value::Data { db_type: DbType::F32 | DbType::F64, .. } => pgn::from_f64(as_f64(v)?),
-            other => as_i64(other).map(|n| PgNum::int(n as i128)),
+            Value::Data { bytes, db_type: DbType::DECIMAL } => crate::core::rql::wide_numeric::read_cell(bytes, None),
+            Value::Data { db_type: DbType::F32 | DbType::F64, .. } => pgn::from_f64(as_f64(v)?).map(AnyNum::N),
+            other => as_i64(other).map(|n| AnyNum::N(PgNum::int(n as i128))),
         }
     };
     let (Some(x), Some(y)) = (read(a), read(b)) else {
         return Err(format!("'{}' needs numeric operands", op.symbol()));
     };
-    let overflow = || format!("numeric overflow in '{}'", op.symbol());
     let value = match op {
-        ArithOp::Add => x.add(y).ok_or_else(overflow)?,
-        ArithOp::Sub => x.sub(y).ok_or_else(overflow)?,
-        ArithOp::Mul => x.mul(y).ok_or_else(overflow)?,
-        ArithOp::Div => x.div(y).map_err(|e| e.to_string())?.ok_or_else(overflow)?,
-        ArithOp::Rem => x.rem(y).map_err(|e| e.to_string())?.ok_or_else(overflow)?,
+        ArithOp::Add => x.add(&y)?,
+        ArithOp::Sub => x.sub(&y)?,
+        ArithOp::Mul => x.mul(&y)?,
+        ArithOp::Div => x.div(&y)?,
+        ArithOp::Rem => x.rem(&y)?,
     };
     Ok(Value::Data { bytes: value.to_cell(), db_type: DbType::DECIMAL })
 }
@@ -6216,6 +6218,11 @@ fn numeric_constant(m: i128, e: i32, text: &str) -> Result<Expr, String> {
         }
     }
     let written = format!("{m}e{e}");
+    // Past what an i128 holds at its own scale: PostgreSQL's `numeric`, in
+    // the wide cell, as it types the constant (a float lost `1e50 + 1`'s 1).
+    if let Some(w) = crate::core::rql::wide_numeric::parse_text(&written) {
+        return Ok(Expr::Literal { bytes: w.to_cell(), db_type: DbType::DECIMAL });
+    }
     if let Ok(v) = written.parse::<f64>() {
         if v.is_finite() && (float_holds_literal(&written, v) || v.abs() < FLOAT_KEEPS_BELOW) {
             return Ok(Expr::Literal { bytes: v.to_le_bytes().to_vec(), db_type: DbType::F64 });
@@ -6624,7 +6631,7 @@ pub(crate) fn eval_into(expr: &Expr, row: &Row, schema: &[SchemaField], target: 
         // scale, as its assignment cast rounds.
         match pg_numeric(expr, row, schema)? {
             Some(None) => return Ok(Value::Null),
-            Some(Some(v)) => return pg_numeric_into(v, target),
+            Some(Some(v)) => return pg_numeric_into_any(v, target),
             None => {}
         }
         let scale = target.scale.unwrap_or(crate::core::value_codec::DECIMAL_SCALE);
@@ -6721,6 +6728,26 @@ fn column_refusal(e: String, target: &SchemaField) -> String {
 /// value; one with digits past nine is refused, as such a written constant
 /// is, rather than stored without them (`SET c = 2.0 / 3` stored
 /// 0.666666667 for PostgreSQL's 0.66666666666666666667).
+/// [`pg_numeric_into`] for a value in either form: one past 38 digits or
+/// places is stored only where the column's scale rounds it into them.
+pub(crate) fn pg_numeric_into_any(v: crate::core::rql::wide_numeric::AnyNum, target: &SchemaField) -> Result<Value, String> {
+    use crate::core::rql::wide_numeric::AnyNum;
+    let w = match v {
+        AnyNum::N(n) => return pg_numeric_into(n, target),
+        AnyNum::W(w) => w,
+    };
+    if let Some(scale) = target.scale.filter(|_| !crate::core::value_codec::keeps_own_scale(target)) {
+        if let AnyNum::N(n) = AnyNum::from(w.round_to(scale)) {
+            return pg_numeric_into(n, target);
+        }
+        return Err("value overflows numeric format".to_string());
+    }
+    if crate::core::value_codec::keeps_own_scale(target) {
+        return Err(crate::core::value_codec::own_scale_refusal(&format!("\"{}\"", w.to_text()), &target.name));
+    }
+    Err(crate::core::value_codec::old_numeric_refusal(&format!("\"{}\"", w.to_text()), &target.name))
+}
+
 pub(crate) fn pg_numeric_into(v: crate::core::rql::pg_numeric::PgNum, target: &SchemaField) -> Result<Value, String> {
     use crate::core::value_codec::DECIMAL_SCALE;
     // An unconstrained column that keeps each value's own scale stores it
@@ -6896,9 +6923,9 @@ pub(crate) fn pg_numeric(
     expr: &Expr,
     row: &Row,
     schema: &[SchemaField],
-) -> Result<Option<Option<crate::core::rql::pg_numeric::PgNum>>, String> {
+) -> Result<Option<Option<crate::core::rql::wide_numeric::AnyNum>>, String> {
     use crate::core::rql::pg_numeric::{self as pgn, PgNum};
-    use crate::core::value_codec::DECIMAL_SCALE;
+    use crate::core::rql::wide_numeric::AnyNum;
     let integer = |t: &DbType| {
         matches!(
             t,
@@ -6906,20 +6933,15 @@ pub(crate) fn pg_numeric(
         )
     };
     // A NUMERIC cell: sixteen bytes at `declared` places (the engine's, its
-    // value's own, when nothing declared them), or seventeen carrying its own.
-    let decimal = |bytes: &[u8], declared: Option<u32>| -> Option<PgNum> {
-        match crate::core::value_codec::split_decimal_cell(bytes)? {
-            (m, Some(own)) => PgNum::new(m, own),
-            (m, None) => match declared {
-                Some(s) => PgNum::new(m, s),
-                None => Some(PgNum::trimmed(m, DECIMAL_SCALE)),
-            },
-        }
+    // value's own, when nothing declared them), seventeen carrying its own,
+    // or a wide one.
+    let decimal = |bytes: &[u8], declared: Option<u32>| -> Option<AnyNum> {
+        crate::core::rql::wide_numeric::read_cell(bytes, declared)
     };
-    let whole = |value: Value| -> Option<Option<PgNum>> {
+    let whole = |value: Value| -> Option<Option<AnyNum>> {
         match value {
             Value::Null => Some(None),
-            value => as_i64(&value).map(|v| Some(PgNum::int(v as i128))),
+            value => as_i64(&value).map(|v| Some(AnyNum::N(PgNum::int(v as i128)))),
         }
     };
     Ok(match expr {
@@ -6944,23 +6966,22 @@ pub(crate) fn pg_numeric(
                 return Ok(None);
             };
             let (Some(a), Some(b)) = (a, b) else { return Ok(Some(None)) };
-            let value = match op {
-                ArithOp::Add => a.add(b),
-                ArithOp::Sub => a.sub(b),
-                ArithOp::Mul => a.mul(b),
-                ArithOp::Div => a.div(b).map_err(str::to_string)?,
-                ArithOp::Rem => a.rem(b).map_err(str::to_string)?,
-            };
-            // Past what 38 digits hold, refused: the engine's nine places
+            // Past what 38 digits hold, wide: the engine's nine places
             // answered `u / 100000000000` over 0.000000001 as 0.000000000.
-            Some(Some(value.ok_or_else(|| PAST_38_DIGITS.to_string())?))
+            Some(Some(match op {
+                ArithOp::Add => a.add(&b)?,
+                ArithOp::Sub => a.sub(&b)?,
+                ArithOp::Mul => a.mul(&b)?,
+                ArithOp::Div => a.div(&b)?,
+                ArithOp::Rem => a.rem(&b)?,
+            }))
         }
         Expr::Mod(l, r) => {
             let (Some(a), Some(b)) = (pg_numeric(l, row, schema)?, pg_numeric(r, row, schema)?) else {
                 return Ok(None);
             };
             let (Some(a), Some(b)) = (a, b) else { return Ok(Some(None)) };
-            Some(Some(a.rem(b).map_err(str::to_string)?.ok_or_else(|| PAST_38_DIGITS.to_string())?))
+            Some(Some(a.rem(&b)?))
         }
         Expr::Cast(inner, DbType::DECIMAL) => match static_type(inner) {
             t if t == DbType::DECIMAL || integer(&t) => pg_numeric(inner, row, schema)?,
@@ -6969,10 +6990,10 @@ pub(crate) fn pg_numeric(
             DbType::F64 | DbType::F32 => match eval(inner, row, schema)? {
                 Value::Null => Some(None),
                 Value::Data { bytes, db_type: DbType::F64 } => {
-                    <[u8; 8]>::try_from(bytes.as_slice()).ok().and_then(|b| pgn::from_f64(f64::from_le_bytes(b))).map(Some)
+                    <[u8; 8]>::try_from(bytes.as_slice()).ok().and_then(|b| pgn::from_f64(f64::from_le_bytes(b))).map(|v| Some(AnyNum::N(v)))
                 }
                 Value::Data { bytes, db_type: DbType::F32 } => {
-                    <[u8; 4]>::try_from(bytes.as_slice()).ok().and_then(|b| pgn::from_f32(f32::from_le_bytes(b))).map(Some)
+                    <[u8; 4]>::try_from(bytes.as_slice()).ok().and_then(|b| pgn::from_f32(f32::from_le_bytes(b))).map(|v| Some(AnyNum::N(v)))
                 }
                 _ => None,
             },
@@ -6980,7 +7001,7 @@ pub(crate) fn pg_numeric(
             DbType::STRING => match eval(inner, row, schema)? {
                 Value::Null => Some(None),
                 Value::Data { bytes, db_type: DbType::STRING } => {
-                    std::str::from_utf8(&bytes).ok().and_then(pgn::parse_text).map(Some)
+                    std::str::from_utf8(&bytes).ok().and_then(crate::core::rql::wide_numeric::parse_text).map(|v| Some(AnyNum::from(v)))
                 }
                 _ => None,
             },
@@ -6990,8 +7011,8 @@ pub(crate) fn pg_numeric(
             None => None,
             Some(None) => Some(None),
             Some(Some(v)) => {
-                let Some(rounded) = v.round_to(*scale) else { return Ok(None) };
-                crate::core::value_codec::check_numeric_precision(rounded.m, *precision, *scale)?;
+                let rounded = v.round_to(*scale);
+                crate::core::rql::wide_numeric::check_precision(&rounded, *precision, *scale)?;
                 Some(Some(rounded))
             }
         },
@@ -7020,14 +7041,14 @@ pub(crate) fn pg_numeric(
         // first is kept, scale and all.
         Expr::Least(args) | Expr::Greatest(args) => {
             let greatest = matches!(expr, Expr::Greatest(_));
-            let mut best: Option<PgNum> = None;
+            let mut best: Option<AnyNum> = None;
             for arg in args {
                 let Some(value) = pg_numeric(arg, row, schema)? else { return Ok(None) };
                 let Some(x) = value else { continue };
                 best = Some(match best {
                     None => x,
                     Some(b) => {
-                        let order = x.cmp_value(b);
+                        let order = x.cmp_value(&b);
                         if (greatest && order.is_gt()) || (!greatest && order.is_lt()) { x } else { b }
                     }
                 });
@@ -7039,17 +7060,17 @@ pub(crate) fn pg_numeric(
                 return Ok(None);
             };
             match (x, y) {
-                (Some(x), Some(y)) if x.cmp_value(y).is_eq() => Some(None),
+                (Some(x), Some(y)) if x.cmp_value(&y).is_eq() => Some(None),
                 (x, _) => Some(x),
             }
         }
         Expr::Call(TextFunc::Abs, args) if args.len() == 1 => match pg_numeric(&args[0], row, schema)? {
-            Some(Some(v)) => v.abs().map(Some),
+            Some(Some(v)) => Some(Some(v.abs())),
             other => other,
         },
         Expr::Call(TextFunc::ExtractField, args) if args.len() == 2 => {
             let field = args.first().and_then(field_literal).ok_or("EXTRACT lost its field")?;
-            Some(date_field_value(field, &eval(&args[1], row, schema)?)?)
+            Some(date_field_value(field, &eval(&args[1], row, schema)?)?.map(AnyNum::N))
         }
         // The value rounded, at the places it had.
         Expr::Call(func @ (TextFunc::RoundKept | TextFunc::TruncKept), args) if static_type(expr) == DbType::DECIMAL => {
@@ -7064,9 +7085,7 @@ pub(crate) fn pg_numeric(
                 (None, _) => None,
                 (Some(None), _) | (_, None) => Some(None),
                 (Some(Some(v)), Some(p)) => Some(Some(
-                    if *func == TextFunc::TruncKept { v.trunc_places(p) } else { v.round_places(p) }
-                        .and_then(|r| r.round_to(v.s))
-                        .ok_or_else(|| PAST_38_DIGITS.to_string())?,
+                    if *func == TextFunc::TruncKept { v.trunc_places(p)? } else { v.round_places(p)? }.round_to(v.scale()),
                 )),
             }
         }
@@ -7084,8 +7103,7 @@ pub(crate) fn pg_numeric(
                 (None, _) => None,
                 (Some(None), _) | (_, None) => Some(None),
                 (Some(Some(v)), Some(p)) => Some(Some(
-                    if *func == TextFunc::Trunc { v.trunc_places(p) } else { v.round_places(p) }
-                        .ok_or_else(|| PAST_38_DIGITS.to_string())?,
+                    if *func == TextFunc::Trunc { v.trunc_places(p)? } else { v.round_places(p)? },
                 )),
             }
         }
@@ -7895,6 +7913,16 @@ pub(crate) fn to_integer_column(value: Value, target: &DbType) -> Result<Value, 
         Value::Data {
             bytes,
             db_type: DbType::DECIMAL,
+        } if bytes.len() != 16 => {
+            let n = decimal_value_as_any(bytes)?.round_to(0);
+            match n {
+                crate::core::rql::wide_numeric::AnyNum::N(n) => n.m,
+                crate::core::rql::wide_numeric::AnyNum::W(_) => return Err(integer_out_of_range(target)),
+            }
+        }
+        Value::Data {
+            bytes,
+            db_type: DbType::DECIMAL,
         } => {
             let raw = i128::from_le_bytes(
                 bytes.as_slice().try_into().map_err(|_| "a numeric could not be read".to_string())?,
@@ -8269,6 +8297,7 @@ pub(crate) fn as_f64(value: &Value) -> Option<f64> {
             let (m, own) = crate::core::value_codec::split_decimal_cell(bytes)?;
             format!("{m}e-{}", own?).parse().ok()
         }
+        DbType::DECIMAL if crate::core::rql::wide_numeric::is_wide_cell(bytes) => Some(crate::core::rql::wide_numeric::WideNum::from_wide_cell(bytes)?.to_f64()),
         DbType::DECIMAL => crate::core::value_codec::format_decimal(i128::from_le_bytes(
             bytes.as_slice().try_into().ok()?,
         ))
@@ -8732,15 +8761,30 @@ fn round_places(places: &Expr) -> Option<i32> {
     }
 }
 
+/// The refusal of a numeric of more than 38 digits or places where only the
+/// fast form is read yet.
+pub(crate) const WIDE_NOT_HERE: &str =
+    "a numeric value of more than 38 digits or 38 decimal places is not supported here yet";
+
 /// A NUMERIC cell as an exact value: sixteen bytes at the engine's nine
 /// places, or seventeen carrying their own.
 pub(crate) fn decimal_value_as_pgnum(bytes: &[u8]) -> Result<crate::core::rql::pg_numeric::PgNum, String> {
     use crate::core::rql::pg_numeric::PgNum;
+    if crate::core::rql::wide_numeric::is_wide_cell(bytes) {
+        return Err(WIDE_NOT_HERE.to_string());
+    }
     let unreadable = || "a numeric could not be read".to_string();
     match crate::core::value_codec::split_decimal_cell(bytes).ok_or_else(unreadable)? {
         (m, Some(own)) => PgNum::new(m, own).ok_or_else(unreadable),
         (m, None) => PgNum::new(m, crate::core::value_codec::DECIMAL_SCALE).ok_or_else(unreadable),
     }
+}
+
+/// A NUMERIC cell of any form as an exact value: sixteen bytes at the
+/// engine's nine places, seventeen carrying their own, or wide.
+pub(crate) fn decimal_value_as_any(bytes: &[u8]) -> Result<crate::core::rql::wide_numeric::AnyNum, String> {
+    crate::core::rql::wide_numeric::read_cell(bytes, Some(crate::core::value_codec::DECIMAL_SCALE))
+        .ok_or_else(|| "a numeric could not be read".to_string())
 }
 
 /// An exact value as a NUMERIC cell: at the engine's nine places when it is
@@ -8797,6 +8841,7 @@ pub(crate) fn nearest_double(t: &DbType, bytes: &[u8]) -> Option<f64> {
         DbType::U32 => u32::from_le_bytes(bytes.try_into().ok()?) as f64,
         DbType::U64 => u64::from_le_bytes(bytes.try_into().ok()?) as f64,
         DbType::U128 => u128::from_le_bytes(bytes.try_into().ok()?) as f64,
+        DbType::DECIMAL if crate::core::rql::wide_numeric::is_wide_cell(bytes) => crate::core::rql::wide_numeric::WideNum::from_wide_cell(bytes)?.to_f64(),
         DbType::DECIMAL => {
             let (m, own) = crate::core::value_codec::split_decimal_cell(bytes)?;
             let scale = own.unwrap_or(crate::core::value_codec::DECIMAL_SCALE);
@@ -8849,6 +8894,32 @@ pub(crate) fn compare_total(a: &Value, b: &Value) -> Option<std::cmp::Ordering> 
                 return Some(x.cmp(&y));
             }
         }
+    }
+    // A NUMERIC past 38 digits against any number: exactly, or as a float
+    // against a float (PostgreSQL casts the numeric to it).
+    if let Value::Data { db_type: bt, .. } = b
+        && ((*at == DbType::DECIMAL && crate::core::rql::wide_numeric::is_wide_cell(ab))
+            || (*bt == DbType::DECIMAL && crate::core::rql::wide_numeric::is_wide_cell(bb)))
+    {
+        use crate::core::rql::wide_numeric::{AnyNum, WideNum, read_cell};
+        let exact = |t: &DbType, bytes: &[u8]| -> Option<AnyNum> {
+            match t {
+                DbType::DECIMAL => read_cell(bytes, Some(crate::core::value_codec::DECIMAL_SCALE)),
+                _ => match numeric_key(t, bytes)? {
+                    NumKey::Exact { neg, mag, scale } => {
+                        let m = num_bigint::BigInt::from(mag);
+                        Some(WideNum { m: if neg { -m } else { m }, s: scale }.into())
+                    }
+                    NumKey::Float(_) => None,
+                },
+            }
+        };
+        return match (exact(at, ab), exact(bt, bb)) {
+            (Some(x), Some(y)) => Some(x.cmp_value(&y)),
+            (Some(x), None) => as_f64(b).and_then(|f| x.to_f64().partial_cmp(&f)),
+            (None, Some(y)) => as_f64(a).and_then(|f| f.partial_cmp(&y.to_f64())),
+            (None, None) => None,
+        };
     }
     // Two NUMERICs, one carrying its own scale: compared at their scales.
     if let Value::Data { db_type: DbType::DECIMAL, .. } = b {
@@ -9627,6 +9698,18 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
             // seventeen bytes): rounded from its own digits. Read as sixteen
             // bytes it failed `WHERE u::numeric(4,2) = 1.01` with "could not
             // be evaluated".
+            if crate::core::rql::wide_numeric::is_wide_cell(&bytes) {
+                let rounded = decimal_value_as_any(&bytes)?.round_to(*scale);
+                crate::core::rql::wide_numeric::check_precision(&rounded, *precision, *scale)?;
+                return match rounded {
+                    crate::core::rql::wide_numeric::AnyNum::N(n) if *scale <= DECIMAL_SCALE => {
+                        let lifted = rescale_decimal(n.m, *scale, DECIMAL_SCALE)
+                            .ok_or_else(|| "value overflows numeric format".to_string())?;
+                        Ok(Value::Data { bytes: lifted.to_le_bytes().to_vec(), db_type: DbType::DECIMAL })
+                    }
+                    other => Ok(Value::Data { bytes: other.to_cell(), db_type: DbType::DECIMAL }),
+                };
+            }
             if bytes.len() == 17 {
                 let (m, own) = crate::core::value_codec::split_decimal_cell(&bytes)
                     .ok_or_else(|| "a numeric could not be read".to_string())?;
@@ -9888,7 +9971,7 @@ pub fn eval_condition_3vl(
             // false for 0.00001 * 0.00001.
             if let (Some(a), Some(b)) = (pg_numeric(&condition.left, row, schema)?, pg_numeric(right, row, schema)?) {
                 let (Some(a), Some(b)) = (a, b) else { return Ok(None) };
-                let ordering = a.cmp_value(b);
+                let ordering = a.cmp_value(&b);
                 return Ok(Some(match condition.cmp {
                     Cmp::Eq => ordering.is_eq(),
                     Cmp::Ne => !ordering.is_eq(),

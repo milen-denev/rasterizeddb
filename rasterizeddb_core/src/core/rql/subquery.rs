@@ -1919,6 +1919,7 @@ pub fn value_to_literal(db_type: &DbType, bytes: &[u8]) -> Option<String> {
         }
         // A result value may carry its own display scale (an `AVG`); see
         // `value_codec::decimal_cell_with_scale`.
+        DbType::DECIMAL if crate::core::rql::wide_numeric::is_wide_cell(bytes) => crate::core::rql::wide_numeric::WideNum::from_wide_cell(bytes)?.to_text(),
         DbType::DECIMAL => match value_codec::split_decimal_cell(bytes)? {
             (v, Some(own)) => value_codec::format_decimal_scaled(v, own),
             (v, None) => value_codec::format_decimal(v),

@@ -20,6 +20,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// The marker a refusal of the engine starts with on a column-only table.
 pub const REFUSAL: &str = "0A000: this statement is not supported on a column-only table";
 
+/// Why the engine gave up when a NUMERIC passed its 38 digits while running:
+/// a term it plans may be the one that overflows, so the copy is not narrowed.
+pub const PAST_38: &str = "a NUMERIC value past 38 digits";
+
 static MOST: AtomicU64 = AtomicU64::new(u64::MAX);
 
 /// Copies narrowed by their statement's conditions ([`narrowing`]), for
@@ -412,7 +416,8 @@ pub async fn rewritten(database: &Arc<Database>, sql: &str, why: &str) -> Option
         // Narrowed by the statement's own conditions on the table, when the
         // engine plans the narrowed read: a copy of the rows it can use.
         let mut planned = Vec::new();
-        for cond in narrowing(database, sql, t, &labels).unwrap_or_default() {
+        let conds = if why == PAST_38 { Vec::new() } else { narrowing(database, sql, t, &labels).unwrap_or_default() };
+        for cond in conds {
             if super::describe(database, &format!("{body} WHERE {cond}")).await.is_some() {
                 planned.push(cond);
             }
