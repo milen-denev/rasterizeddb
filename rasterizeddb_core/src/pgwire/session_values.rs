@@ -209,9 +209,16 @@ fn privilege_over_role_column(
     session: &Session,
     acl: &[crate::core::rql::privileges::AclRow],
 ) -> Option<String> {
-    if role_expr.is_empty() || function == "pg_has_role" {
+    if role_expr.is_empty() {
         return None;
     }
+    // `pg_has_role(role, 'name', …)`: a role is a member of itself, whatever
+    // the ACL says of it.
+    let itself = if function == "pg_has_role" {
+        Some(name_argument(rest.first()?, session)?)
+    } else {
+        None
+    };
     let mut roles: Vec<String> = acl
         .iter()
         .flat_map(|r| [r.grantee.clone(), r.grantor.clone()])
@@ -239,7 +246,13 @@ fn privilege_over_role_column(
         }
     };
     let mut differing: Vec<String> = Vec::new();
-    let mut arms: Vec<String> = Vec::new();
+    // A superuser holds every privilege and is a member of every role.
+    let mut arms: Vec<String> = vec![format!("({role_expr}) IN (SELECT rolname FROM pg_catalog.pg_roles WHERE rolsuper)")];
+    if let Some(name) = &itself {
+        roles.push(name.clone());
+        roles.sort();
+        roles.dedup();
+    }
     for role in &roles {
         let answer = privilege_answer(function, &args_for(role), session)?;
         if answer != other {
@@ -253,10 +266,6 @@ fn privilege_over_role_column(
         format!("({role_expr}) NOT IN ({})", differing.join(", "))
     };
     arms.extend(arm(rest_test, &other));
-    if arms.is_empty() {
-        // No role holds it: a comparison that is never true.
-        return Some(format!("(({role_expr}) IS NULL AND ({role_expr}) IS NOT NULL)"));
-    }
     Some(format!("({})", arms.join(" OR ")))
 }
 

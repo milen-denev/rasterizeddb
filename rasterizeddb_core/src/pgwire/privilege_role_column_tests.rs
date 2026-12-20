@@ -33,6 +33,15 @@ async fn a_role_read_from_a_column_is_asked_per_row() {
     assert_eq!(texts(pg_rows(&db, &mut s, &q).await), ["pr_reader"]);
     let q = format!("SELECT r.rolname, has_table_privilege(r.rolname, 'pr_event', 'SELECT') FROM {roles} ORDER BY 1");
     assert_eq!(texts(pg_rows(&db, &mut s, &q).await), ["pr_none|f", "pr_reader|t"]);
+    // A role that is a member of another, and the role itself.
+    ok(&db, &mut s, "CREATE ROLE pr_group").await;
+    ok(&db, &mut s, "GRANT pr_group TO pr_reader").await;
+    let q = format!("SELECT r.rolname, pg_has_role(r.rolname, 'pr_group', 'MEMBER') FROM (VALUES ('pr_reader'), ('pr_none'), ('pr_group')) AS r(rolname) ORDER BY 1");
+    assert_eq!(texts(pg_rows(&db, &mut s, &q).await), ["pr_group|t", "pr_none|f", "pr_reader|t"]);
+    // A superuser holds every privilege.
+    ok(&db, &mut s, "CREATE ROLE pr_super SUPERUSER").await;
+    let q = "SELECT r.rolname FROM (VALUES ('pr_super'), ('pr_none')) AS r(rolname) WHERE has_table_privilege(r.rolname, 'pr_event', 'DELETE')";
+    assert_eq!(texts(pg_rows(&db, &mut s, q).await), ["pr_super"]);
     // A privilege nobody was granted.
     let q = format!("SELECT r.rolname FROM {roles} WHERE has_table_privilege(r.rolname, 'pr_event', 'DELETE')");
     assert!(pg_rows(&db, &mut s, &q).await.is_empty());

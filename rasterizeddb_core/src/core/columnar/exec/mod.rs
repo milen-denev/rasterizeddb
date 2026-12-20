@@ -417,6 +417,19 @@ pub async fn try_run_described(database: &Arc<Database>, sql: &str, tx: TxId) ->
 }
 
 async fn answer(database: &Arc<Database>, sql: &str, tx: TxId, given: Option<Scales>) -> Option<Result<Described, String>> {
+    // A statement the engine gives up keeps no snapshot of its taking: the
+    // row executor, or the column-only copy, takes the statement's own.
+    let mark = crate::core::rql::statement_snapshot::mark();
+    let result = Box::pin(answer_taken(database, sql, tx, given)).await;
+    match &result {
+        None => crate::core::rql::statement_snapshot::rewind(mark),
+        Some(Err(e)) if e.starts_with(fallback::REFUSAL) => crate::core::rql::statement_snapshot::rewind(mark),
+        _ => {}
+    }
+    result
+}
+
+async fn answer_taken(database: &Arc<Database>, sql: &str, tx: TxId, given: Option<Scales>) -> Option<Result<Described, String>> {
     if !enabled() {
         return None;
     }

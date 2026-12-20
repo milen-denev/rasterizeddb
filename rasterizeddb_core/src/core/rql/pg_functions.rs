@@ -3929,12 +3929,91 @@ fn to_char(value: &Value, fmt: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// `to_char(number, '9.99EEEE')`: scientific notation with as many places
+/// as the template has digits after its point, as PostgreSQL's
+/// `numeric_out_sci`: the exponent is the value's own, taken before the
+/// mantissa is rounded (`9.99` at one place is ` 10.0e+00`); a float goes
+/// through `%e`. A sign or a space first, and an exponent of two digits at
+/// least.
+fn to_char_scientific(value: &Value, fmt: &str) -> Result<String, String> {
+    let upper = fmt.to_ascii_uppercase();
+    let at = upper.find("EEEE").unwrap_or(upper.len());
+    if !upper[at + 4..].is_empty() {
+        return Err("\"EEEE\" must be the last pattern used".to_string());
+    }
+    let body = upper[..at].replace('D', ".");
+    if body.chars().any(|c| !matches!(c, '9' | '0' | '.')) || body.matches('.').count() > 1 {
+        return Err("\"EEEE\" is incompatible with other formats".to_string());
+    }
+    let places = body.split_once('.').map_or(0, |(_, f)| f.len());
+    let exponent = |e: i64| format!("e{}{:02}", if e < 0 { '-' } else { '+' }, e.unsigned_abs());
+    if let Value::Data { db_type: DbType::F32 | DbType::F64, .. } = value {
+        let f = float_of(value)?;
+        if !f.is_finite() {
+            let hashes = format!("#.{}", "#".repeat(places));
+            return Ok(format!(" {hashes}"));
+        }
+        let text = format!("{:.*e}", places, f.abs());
+        let (mantissa, e) = text.split_once('e').ok_or("a float could not be shown")?;
+        let e: i64 = e.parse().map_err(|_| "a float could not be shown")?;
+        return Ok(format!("{}{mantissa}{}", if f.is_sign_negative() && f != 0.0 { '-' } else { ' ' }, exponent(e)));
+    }
+    let text = match value {
+        Value::Data { bytes, db_type: DbType::DECIMAL } => crate::core::rql::expr::decimal_value_as_any(bytes)?.to_text(),
+        other => text_of(other),
+    };
+    let text = text.trim();
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let (whole, frac) = digits.split_once('.').unwrap_or((digits, ""));
+    if !whole.chars().chain(frac.chars()).all(|c| c.is_ascii_digit()) || whole.is_empty() && frac.is_empty() {
+        return Err(format!("invalid input syntax for type numeric: \"{text}\""));
+    }
+    let all: String = format!("{whole}{frac}");
+    let lead = all.len() - all.trim_start_matches('0').len();
+    let significant = &all[lead..];
+    if significant.is_empty() {
+        let zeros = if places > 0 { format!("0.{}", "0".repeat(places)) } else { "0".to_string() };
+        return Ok(format!(" {zeros}{}", exponent(0)));
+    }
+    // The value is 0.<significant> × 10^(whole.len() − lead).
+    let e = whole.len() as i64 - lead as i64 - 1;
+    let keep = places + 1;
+    let mut kept: Vec<u8> = significant.bytes().take(keep).map(|b| b - b'0').collect();
+    kept.resize(keep, 0);
+    if significant.as_bytes().get(keep).is_some_and(|&b| b >= b'5') {
+        let mut i = kept.len();
+        loop {
+            if i == 0 {
+                kept.insert(0, 1);
+                break;
+            }
+            i -= 1;
+            if kept[i] == 9 {
+                kept[i] = 0;
+            } else {
+                kept[i] += 1;
+                break;
+            }
+        }
+    }
+    let shown: String = kept.iter().map(|d| (b'0' + d) as char).collect();
+    let point = shown.len() - places;
+    let mantissa = if places > 0 { format!("{}.{}", &shown[..point], &shown[point..]) } else { shown };
+    Ok(format!("{}{mantissa}{}", if negative { '-' } else { ' ' }, exponent(e)))
+}
+
 /// `to_char(number, template)` over the digit patterns `9` (a digit, a
 /// leading zero shown as a space) and `0` (a digit always), `.`, `,`, and
 /// `FM` (no padding, no trailing zeros a `9` holds). The value is rounded
 /// half away from zero to the template's places; one too wide for it is
 /// `#` in every digit place, as PostgreSQL shows it.
 fn to_char_number(value: &Value, fmt: &str) -> Result<String, String> {
+    if fmt.to_ascii_uppercase().contains("EEEE") {
+        return to_char_scientific(value, fmt);
+    }
     let fill = fmt.to_ascii_uppercase().contains("FM");
     let body: String = {
         let mut b = fmt.to_string();

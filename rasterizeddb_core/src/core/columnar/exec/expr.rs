@@ -2686,7 +2686,10 @@ fn eval_arith<'a>(op: Arith, l: &BE, r: &BE, ty: Ty, b: &'a Batch) -> Result<V, 
                 let v = match op {
                     Arith::Add => x.add(y),
                     Arith::Sub => x.sub(y),
-                    Arith::Mul => x.mul(y),
+                    // Every place kept, as PostgreSQL shows them: a product
+                    // whose places 38 digits do not hold is the row
+                    // executor's (wide), never one shown with fewer.
+                    Arith::Mul => x.m.checked_mul(y.m).and_then(|m| PgNum::new(m, x.s + y.s)),
                     Arith::Div => x.div(y).map_err(|e| format!("22012: {e}"))?,
                     Arith::Mod => x.rem(y).map_err(|e| format!("22012: {e}"))?,
                 };
