@@ -2240,9 +2240,14 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
             let args: Vec<Expr> = if args_text.trim().is_empty() {
                 Vec::new()
             } else {
+                // A comparison is the boolean it yields, as a CASE arm's is
+                // (`json_build_object('big', n > 300)`): read so only where
+                // it is no expression.
                 split_args(args_text)
                     .iter()
-                    .map(|a| parse(a, schema))
+                    .map(|a| {
+                        parse(a, schema).or_else(|e| if top_level_comparison(a.trim()) { arm_value(a, schema) } else { Err(e) })
+                    })
                     .collect::<Result<_, _>>()?
             };
 

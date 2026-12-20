@@ -129,7 +129,8 @@ fn row_function(name: &str, n: usize) -> Option<(crate::core::rql::expr::TextFun
     let ty = match name {
         "MD5" | "REVERSE" | "INITCAP" | "REPEAT" | "TRANSLATE" | "REGEXP_REPLACE" | "TO_HEX" | "CHR" | "QUOTE_LITERAL"
         | "CONCAT_WS" | "FORMAT" | "TO_CHAR" | "HOST" | "ABBREV" | "REGEXP_SUBSTR" | "OVERLAY" | "LPAD" | "RPAD"
-        | "SIMILAR_TO_ESCAPE" => Ty::Str,
+        | "SIMILAR_TO_ESCAPE" | "ENCODE" | "CONVERT_FROM" | "JSON_BUILD_OBJECT" | "JSON_BUILD_ARRAY" => Ty::Str,
+        "SHA224" | "SHA256" | "SHA384" | "SHA512" | "DECODE" | "CONVERT_TO" => Ty::Raw(Raw::Bytea),
         "ASCII" | "REGEXP_COUNT" | "WIDTH_BUCKET" => Ty::Int,
         "POWER" | "POW" | "SQRT" | "CBRT" | "EXP" | "LN" | "SIN" | "COS" | "TAN" | "COT" | "ASIN" | "ACOS" | "ATAN" | "ATAN2"
         | "SINH" | "COSH" | "TANH" | "ASINH" | "ACOSH" | "ATANH" | "DEGREES" | "RADIANS" | "PI" => Ty::F64,
@@ -157,7 +158,8 @@ fn row_value(s: &Scalar, ty: Ty, db: &DbType) -> Result<crate::core::rql::expr::
         (Scalar::Bool(b), _) => data(vec![*b as u8], DbType::BOOL),
         (Scalar::F64(v), _) => data(v.to_le_bytes().to_vec(), DbType::F64),
         (Scalar::Str(b), Ty::Raw(_)) => data(b.clone(), db.clone()),
-        (Scalar::Str(b), _) => data(b.clone(), DbType::STRING),
+        // A `json` argument is written into a document as it is.
+        (Scalar::Str(b), _) => data(b.clone(), if *db == DbType::JSONTEXT { DbType::JSONTEXT } else { DbType::STRING }),
         // (The row format's date is big-endian: `pg_types::format_date`.)
         (Scalar::Int(v), Ty::Date) => data((*v as i32).to_be_bytes().to_vec(), DbType::DATE),
         (Scalar::Int(v), Ty::Iv) => data(crate::core::pg_types::encode_interval(crate::core::pg_types::interval_between(*v)), DbType::INTERVAL),
@@ -184,7 +186,7 @@ fn engine_value(v: crate::core::rql::expr::Value, ty: Ty) -> Result<Scalar, Stri
     let Value::Data { bytes, db_type } = v else { return Ok(Scalar::Null) };
     let le = |n: usize| bytes.get(..n).map(|b| { let mut a = [0u8; 8]; a[..n].copy_from_slice(b); a });
     Ok(match (ty, bytes.len()) {
-        (Ty::Str, _) => Scalar::Str(bytes),
+        (Ty::Str | Ty::Raw(Raw::Bytea), _) => Scalar::Str(bytes),
         (Ty::Bool, _) => Scalar::Bool(bytes.first().is_some_and(|b| *b != 0)),
         (Ty::F64, 8) if db_type == DbType::F64 => Scalar::F64(f64::from_le_bytes(le(8).unwrap())),
         (Ty::F64, 4) if db_type == DbType::F32 => Scalar::F64(f32::from_le_bytes(le(4).unwrap()[..4].try_into().unwrap()) as f64),
@@ -630,11 +632,20 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                         }
                         bound = bound.into_iter().map(|b| cast(b, Ty::F64)).collect::<Result<_, _>>()?;
                     }
-                    if bound.iter().any(|b| matches!(b.ty, Ty::Dec(_) | Ty::Num)) && n != "TO_CHAR" && n != "WIDTH_BUCKET" {
+                    // A document shows a number with the places it has: each
+                    // decimal as one that says them.
+                    let json = matches!(n, "JSON_BUILD_OBJECT" | "JSON_BUILD_ARRAY");
+                    if json {
+                        bound = bound.into_iter().map(|b| if matches!(b.ty, Ty::Dec(_)) { cast(b, Ty::Num) } else { Ok(b) }).collect::<Result<_, _>>()?;
+                    }
+                    if bound.iter().any(|b| matches!(b.ty, Ty::Dec(_) | Ty::Num)) && n != "TO_CHAR" && n != "WIDTH_BUCKET" && !json {
                         return Err(format!("{n} of a decimal"));
                     }
                     let db = match ty {
                         Ty::Int => DbType::I32,
+                        // `json`: text described as json, as the row
+                        // executor's answer is.
+                        Ty::Str if json => DbType::JSONTEXT,
                         _ => ty.db(),
                     };
                     return Ok(BE { k: K::Func(Func::Row(rf), bound), ty, db }.folded());
@@ -911,6 +922,7 @@ fn cast_named(b: BE, t: &TypeName) -> Result<BE, String> {
         "CIDR" => (Ty::Raw(Raw::Cidr), DbType::CIDR),
         "MACADDR" => (Ty::Raw(Raw::Mac), DbType::MACADDR),
         "MACADDR8" => (Ty::Raw(Raw::Mac8), DbType::MACADDR8),
+        "BYTEA" => (Ty::Raw(Raw::Bytea), DbType::BYTEA),
         n => return Err(format!("cast to {n}")),
     };
     if !t.modifiers.is_empty() {
@@ -1078,6 +1090,7 @@ pub fn cast(b: BE, ty: Ty) -> Result<BE, String> {
             | (Ty::Date, Ty::Ts)
             | (Ty::Ts, Ty::Date)
             | (Ty::Int | Ty::Dec(_) | Ty::Num | Ty::Raw(_) | Ty::Bool | Ty::F64 | Ty::Ts | Ty::Date | Ty::Iv, Ty::Str)
+            | (Ty::Str, Ty::Raw(Raw::Bytea))
     );
     if !ok {
         return Err(format!("cast from {:?} to {ty:?}", b.ty));
@@ -1092,6 +1105,11 @@ pub fn coerce_scalar(s: &Scalar, from: Ty, to: Ty) -> Result<Scalar, String> {
         return Ok(s.clone());
     }
     Ok(match (s, to) {
+        // (Not trimmed.)
+        (Scalar::Str(t), Ty::Raw(Raw::Bytea)) => {
+            let t = std::str::from_utf8(t).map_err(|_| "literal is not UTF-8")?;
+            Scalar::Str(crate::core::value_codec::byteain(t).map_err(|e| format!("22P02: {e}"))?)
+        }
         (Scalar::Str(t), _) => {
             let t = std::str::from_utf8(t).map_err(|_| "literal is not UTF-8")?.trim();
             match to {
@@ -1195,6 +1213,7 @@ fn scalar_text(s: &Scalar, ty: Ty, db: DbType) -> String {
             Raw::Inet => crate::core::value_codec::format_inet(b).unwrap_or_default(),
             Raw::Cidr => crate::core::value_codec::format_cidr(b).unwrap_or_default(),
             Raw::Mac | Raw::Mac8 => crate::core::pg_types::format_macaddr(b),
+            Raw::Bytea => crate::core::value_codec::format_bytea(b),
         },
         (Scalar::Str(b), _) => String::from_utf8_lossy(b).into_owned(),
         (Scalar::Int(v), _) => v.to_string(),
@@ -2740,6 +2759,19 @@ pub fn cast_col(c: Col, to: Ty) -> Result<Col, String> {
         }
         (Data::I64(v), Ty::Date, Ty::Ts) => Data::I64(v.iter().map(|d| (d + PG_EPOCH_DAYS) * DAY_US).collect()),
         (Data::I64(v), Ty::Ts, Ty::Date) => Data::I64(v.iter().map(|t| t.div_euclid(DAY_US) - PG_EPOCH_DAYS).collect()),
+        // PostgreSQL's `byteain`: `\x` and hex pairs, or escapes.
+        (Data::Str(v), Ty::Str, Ty::Raw(Raw::Bytea)) => {
+            let mut s = StrVec::with_capacity(c.len());
+            for i in 0..c.len() {
+                if !held(i) {
+                    s.push(b"");
+                    continue;
+                }
+                let t = std::str::from_utf8(v.get(i)).map_err(|_| "22021: invalid byte sequence for encoding \"UTF8\"".to_string())?;
+                s.push(&crate::core::value_codec::byteain(t).map_err(|e| format!("22P02: {e}"))?);
+            }
+            Data::Str(s)
+        }
         (_, from, Ty::Str) => {
             let mut s = StrVec::with_capacity(c.len());
             for i in 0..c.len() {

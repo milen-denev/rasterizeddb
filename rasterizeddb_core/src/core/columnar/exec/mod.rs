@@ -806,6 +806,7 @@ fn to_literal(s: &Scalar, ty: Ty, db: &DbType) -> Expr {
                 value::Raw::Inet => crate::core::value_codec::format_inet(b).unwrap_or_default(),
                 value::Raw::Cidr => crate::core::value_codec::format_cidr(b).unwrap_or_default(),
                 value::Raw::Mac | value::Raw::Mac8 => crate::core::pg_types::format_macaddr(b),
+                value::Raw::Bytea => crate::core::value_codec::format_bytea(b),
             }),
             _ => Literal::Null,
         };
@@ -815,8 +816,19 @@ fn to_literal(s: &Scalar, ty: Ty, db: &DbType) -> Expr {
             value::Raw::Cidr => "CIDR",
             value::Raw::Mac => "MACADDR",
             value::Raw::Mac8 => "MACADDR8",
+            value::Raw::Bytea => "BYTEA",
         };
         return Expr::Cast { expr: Box::new(Expr::Literal(l)), ty: TypeName { name: name.into(), modifiers: Vec::new() } };
+    }
+    // An interval of fixed length as the difference it is of (an interval
+    // constant is shown as written, `25:00:00`, not as `ts - ts` is).
+    if ty == Ty::Iv {
+        let at = |micros: Option<i64>| match micros {
+            Some(v) => to_literal(&Scalar::Int(v), Ty::Ts, &DbType::TIMESTAMP),
+            None => to_literal(&Scalar::Null, Ty::Ts, &DbType::TIMESTAMP),
+        };
+        let v = if let Scalar::Int(v) = s { Some(*v) } else { None };
+        return Expr::Binary { op: super::sql::ast::BinOp::Sub, left: Box::new(at(v)), right: Box::new(at(v.map(|_| 0))) };
     }
     let l = Expr::Literal(match (s, ty) {
         (Scalar::Null, _) => Literal::Null,

@@ -1739,6 +1739,8 @@ async fn an_interval_between_timestamps_is_computed_by_the_engine() {
         "SELECT count(*) FROM {t} WHERE d - ts < interval '-11 days' AND ts - TIMESTAMPTZ '2026-12-12 00:00:00+00' >= interval '1 day 2 hours'",
         "SELECT ts - TIMESTAMPTZ '2026-12-12 00:00:00+00' AS s, count(*) FROM {t} WHERE n % 500 = 0 GROUP BY 1 ORDER BY 1 DESC",
         "SELECT n, ts - lag(ts) OVER (PARTITION BY tenant_id ORDER BY ts) FROM {t} WHERE n < 12 ORDER BY n",
+        "SELECT (SELECT max(ts) - min(ts) FROM {t}), n FROM {t} WHERE n < 3 ORDER BY n",
+        "SELECT count(*) FROM {t} WHERE ts - TIMESTAMPTZ '2026-12-12 00:00:00+00' < (SELECT max(ts) - min(ts) FROM {t} WHERE n < 200)",
     ];
     // Of ivo, the engine answers or the statement fails.
     crate::core::columnar::exec::fallback::refused_for_tests().lock().unwrap().insert("ivo".into());
@@ -1755,4 +1757,37 @@ async fn an_interval_between_timestamps_is_computed_by_the_engine() {
     alike(&db, &mut s, "ivr", &["ivc"], &[sum]).await;
     let e = failed(&db, &mut s, &sum.replace("{t}", "ivo")).await;
     assert!(e.contains("does not run it"), "{e}");
+}
+
+/// A digest is a `bytea` the engine computes itself (by the row executor's
+/// functions): shown as `\x…`, encoded, grouped and sorted byte by byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_digest_is_computed_by_the_engine() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let columns = "tenant_id TEXT NOT NULL, n INT, message TEXT";
+    ok(&db, &mut s, &format!("CREATE TABLE dgr ({columns})")).await;
+    ok(&db, &mut s, &format!("CREATE TABLE dgo ({columns}) USING column_only")).await;
+    for t in ["dgr", "dgo"] {
+        ok(&db, &mut s, &format!(
+            "INSERT INTO {t} SELECT 't' || (i % 3), i, CASE WHEN i % 7 = 0 THEN NULL ELSE 'Alert ' || i || CASE WHEN i % 4 = 0 THEN ' \\\\x41' ELSE ' ok' END END \
+             FROM generate_series(1, 600) i")).await;
+    }
+    let queries = [
+        "SELECT n, sha256(message::bytea), encode(sha256(message::bytea), 'hex') FROM {t} WHERE n < 9 ORDER BY n",
+        "SELECT encode(sha512(tenant_id::bytea), 'base64'), count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT count(DISTINCT md5(message)), count(DISTINCT sha224(message::bytea)), count(DISTINCT sha384(convert_to(message, 'UTF8'))) FROM {t}",
+        "SELECT decode(lpad(to_hex(n), 4, '0'), 'hex') AS b, n FROM {t} WHERE n < 300 AND n % 37 = 1 ORDER BY 1 DESC",
+        "SELECT sha256(tenant_id::bytea) h, count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT (sha256(message::bytea))::text FROM {t} WHERE n = 4",
+        "SELECT json_build_object('n', n, 'tenant', tenant_id, 'msg', message, 'big', n > 300) FROM {t} WHERE n < 8 ORDER BY n",
+        "SELECT tenant_id, json_build_array(count(*), sum(n), max(message)) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT json_build_object('o', json_build_object('k', n), 'a', json_build_array(n, n * 2)) FROM {t} WHERE n < 3 ORDER BY n",
+        "SELECT json_build_object('half', round(n / 2.0, 2), 'p', n * 1.50, 'h', sha256(tenant_id::bytea)) FROM {t} WHERE n < 4 ORDER BY n",
+    ];
+    crate::core::columnar::exec::fallback::refused_for_tests().lock().unwrap().insert("dgo".into());
+    alike(&db, &mut s, "dgr", &["dgo"], &queries).await;
+    // Text that is no bytea: PostgreSQL's error.
+    let e = failed(&db, &mut s, "SELECT count(*) FROM dgo WHERE ('\\q' || message)::bytea IS NOT NULL").await;
+    assert!(e.contains("22P02") && e.contains("bytea"), "{e}");
 }

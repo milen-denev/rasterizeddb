@@ -73,6 +73,10 @@ pub enum Raw {
     Cidr,
     Mac,
     Mac8,
+    /// `bytea`, of a computed value only (a digest, `decode`, a cast): its
+    /// bytes order as PostgreSQL's `byteacmp` does, byte by byte and then
+    /// the shorter first.
+    Bytea,
 }
 
 impl Raw {
@@ -83,6 +87,7 @@ impl Raw {
             Raw::Cidr => DbType::CIDR,
             Raw::Mac => DbType::MACADDR,
             Raw::Mac8 => DbType::MACADDR8,
+            Raw::Bytea => DbType::BYTEA,
         }
     }
 
@@ -95,6 +100,8 @@ impl Raw {
             Raw::Inet | Raw::Cidr => crate::core::value_codec::parse_inet(text).map(|b| b.to_vec()),
             Raw::Mac => crate::core::pg_types::parse_macaddr::<6>(text).map(|b| b.to_vec()),
             Raw::Mac8 => crate::core::pg_types::parse_macaddr::<8>(text).map(|b| b.to_vec()),
+            // (Not trimmed: `' ab '` is four bytes.)
+            Raw::Bytea => None,
         }
     }
 }
