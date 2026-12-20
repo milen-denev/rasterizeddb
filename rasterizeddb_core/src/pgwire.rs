@@ -12678,6 +12678,7 @@ where
             match Box::pin(crate::core::columnar::exec::fallback::rewritten(database, stmt, why)).await {
                 Some(Ok(text)) => {
                     answer = None;
+                    log::debug!("column-only copy for the row executor ({why}): {text}");
                     crate::core::rql::prepared::note_rewritten();
                     copied = text;
                     copied.as_str()

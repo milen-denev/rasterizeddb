@@ -83,10 +83,16 @@ fn words(sql: &str) -> (HashSet<String>, bool) {
             out.insert(sql[start..i].to_lowercase());
             continue;
         }
+        // Every column: `SELECT *`, `DISTINCT *`, `, *` or `t.*`. A `*`
+        // after an operand (`3 * x`, `a.b * c`, `f(x) * 2`) multiplies.
         if c == b'*' {
             let before = sql[..i].trim_end();
-            let after = sql[i + 1..].trim_start();
-            if !(before.ends_with('(') && after.starts_with(')')) {
+            let last_word = before.rsplit(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_')).next().unwrap_or("");
+            let all = before.ends_with(',')
+                || before.ends_with('.')
+                || (before.len() == last_word.len() || !before[..before.len() - last_word.len()].ends_with('.'))
+                    && ["select", "distinct", "all"].iter().any(|w| last_word.eq_ignore_ascii_case(w));
+            if all {
                 star = true;
             }
         }
@@ -166,10 +172,6 @@ fn narrowing(database: &Arc<Database>, sql: &str, t: &str, labels: &[String]) ->
     if !head.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
         return None;
     }
-    let (all, _) = words(sql);
-    if ["left", "right", "full", "outer", "union", "intersect", "except", "lateral"].iter().any(|w| all.contains(*w)) {
-        return None;
-    }
     // Read once: the copy is every reference's.
     let once = crate::core::rql::cte::replace_relation_references(sql, t, "\u{1}");
     if once.matches('\u{1}').count() != 1 {
@@ -177,14 +179,21 @@ fn narrowing(database: &Arc<Database>, sql: &str, t: &str, labels: &[String]) ->
     }
     // The name the table goes by: its alias, or its own.
     let at = once.find('\u{1}')?;
+    // The one replacement leaves everything before it where it was.
+    let (start, end) = select_around(sql, at)?;
+    let part = &sql[start..end];
+    let (part_words, _) = words(part);
+    if ["left", "right", "full", "outer", "lateral"].iter().any(|w| part_words.contains(*w)) {
+        return None;
+    }
     let after: Vec<&str> = once[at + 1..].split(|c: char| c.is_whitespace() || c == ',' || c == ')').filter(|w| !w.is_empty()).take(2).collect();
     let keyword = |w: &str| {
         ["join", "inner", "cross", "on", "where", "group", "order", "limit", "offset", "having", "window", "fetch", "for", "natural", "using", "qualify"]
             .contains(&w.to_ascii_lowercase().as_str())
     };
     let alias = match after.as_slice() {
-        [a, b, ..] if a.eq_ignore_ascii_case("AS") => b.to_string(),
-        [a, ..] if !keyword(a) => a.to_string(),
+        [a, b, ..] if a.eq_ignore_ascii_case("AS") => b.trim_matches('"').to_string(),
+        [a, ..] if !keyword(a) => a.trim_matches('"').to_string(),
         _ => t.to_string(),
     };
     if !alias.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
@@ -192,16 +201,19 @@ fn narrowing(database: &Arc<Database>, sql: &str, t: &str, labels: &[String]) ->
     }
     // The other relations' columns: a bare name of one of them is not `t`'s.
     let mut others: HashSet<String> = HashSet::new();
-    for w in &all {
-        if w != t && database.schema_view(w).is_some() {
+    // (Only those this `SELECT` reads: a bare name means one of them.)
+    // (The table's own alias may be another table's name: a partition goes
+    // by its parent's.)
+    for w in &part_words {
+        if w != t && !w.eq_ignore_ascii_case(&alias) && database.schema_view(w).is_some() {
             for l in crate::core::rql::cte::relation_labels(w, database)? {
                 others.insert(l.to_lowercase());
             }
         }
     }
     let own: HashSet<String> = labels.iter().map(|l| l.to_lowercase()).collect();
-    let from = find_keyword(sql, "WHERE", 0)?;
-    let rest = &sql[from + 5..];
+    let from = find_keyword(part, "WHERE", at - start)?;
+    let rest = &part[from + 5..];
     let end = ["GROUP", "ORDER", "LIMIT", "OFFSET", "HAVING", "WINDOW", "FETCH", "QUALIFY", "FOR"]
         .iter()
         .filter_map(|k| find_keyword(rest, k, 0))
@@ -236,6 +248,64 @@ fn narrowing(database: &Arc<Database>, sql: &str, t: &str, labels: &[String]) ->
         kept.push(format!("({stripped})"));
     }
     Some(kept)
+}
+
+/// The bounds of the `SELECT` that holds byte `at` of `sql`: inside the
+/// brackets around it, between the `UNION`, `INTERSECT` or `EXCEPT` beside
+/// it. A parent's read is written out as one branch per partition, each with
+/// its own `WHERE`.
+fn select_around(sql: &str, at: usize) -> Option<(usize, usize)> {
+    use crate::core::rql::join::find_keyword;
+    // Brackets in quotes are text.
+    let mut b = sql.as_bytes().to_vec();
+    let mut quote = None;
+    for c in b.iter_mut() {
+        match quote {
+            Some(q) if *c == q => quote = None,
+            Some(_) => *c = b' ',
+            None if *c == b'\'' || *c == b'"' => quote = Some(*c),
+            None => {}
+        }
+    }
+    let (mut start, mut depth) = (0, 0usize);
+    for i in (0..at.min(b.len())).rev() {
+        match b[i] {
+            b')' => depth += 1,
+            b'(' if depth == 0 => {
+                start = i + 1;
+                break;
+            }
+            b'(' => depth -= 1,
+            _ => {}
+        }
+    }
+    let (mut end, mut depth) = (b.len(), 0usize);
+    for (i, c) in b.iter().enumerate().skip(at) {
+        match c {
+            b'(' => depth += 1,
+            b')' if depth == 0 => {
+                end = i;
+                break;
+            }
+            b')' => depth -= 1,
+            _ => {}
+        }
+    }
+    // Branches of a set operation at this level.
+    let inner = sql.get(start..end)?;
+    let mut cuts = vec![0, inner.len()];
+    for k in ["UNION", "INTERSECT", "EXCEPT"] {
+        let mut from = 0;
+        while let Some(p) = find_keyword(inner, k, from) {
+            cuts.push(p);
+            from = p + k.len();
+        }
+    }
+    cuts.sort_unstable();
+    let rel = at - start;
+    let i = cuts.iter().rposition(|c| *c <= rel)?;
+    let (a, z) = (cuts[i], *cuts.get(i + 1)?);
+    Some((start + a, start + z))
 }
 
 /// `text` with every `prefix` (`alias.`, lower case) that starts a name,
@@ -371,7 +441,34 @@ pub async fn rewritten(database: &Arc<Database>, sql: &str, why: &str) -> Option
 
 #[cfg(test)]
 mod tests {
-    use super::strip_prefix_refs;
+    use super::{select_around, strip_prefix_refs, words};
+
+    #[test]
+    fn a_branch_is_its_own_select() {
+        let sql = "SELECT a FROM (SELECT a FROM p1 AS \"ev\" WHERE a > ')(' UNION ALL SELECT a FROM p2 AS \"ev\" WHERE a = 2) s GROUP BY a";
+        let at = sql.find("p2").unwrap();
+        let (x, y) = select_around(sql, at).unwrap();
+        assert_eq!(&sql[x..y], "UNION ALL SELECT a FROM p2 AS \"ev\" WHERE a = 2");
+        let at = sql.find("p1").unwrap();
+        let (x, y) = select_around(sql, at).unwrap();
+        assert_eq!(&sql[x..y], "SELECT a FROM p1 AS \"ev\" WHERE a > ')(' ");
+    }
+
+    #[test]
+    fn a_product_is_not_every_column() {
+        for (sql, star) in [
+            ("SELECT * FROM t", true),
+            ("SELECT DISTINCT * FROM t", true),
+            ("SELECT a, * FROM t", true),
+            ("SELECT t.* FROM t", true),
+            ("SELECT count(*) FROM t", false),
+            ("SELECT sum(3 * exp(0.5)) FROM t", false),
+            ("SELECT a*b, (x) * 2, f(y)*3, t.c * 4 FROM t", false),
+            ("SELECT count(*), 2 * a FROM t", false),
+        ] {
+            assert_eq!(words(sql).1, star, "{sql}");
+        }
+    }
 
     #[test]
     fn an_alias_comes_off_names_only() {

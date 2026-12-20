@@ -1791,3 +1791,28 @@ async fn a_digest_is_computed_by_the_engine() {
     let e = failed(&db, &mut s, "SELECT count(*) FROM dgo WHERE ('\\q' || message)::bytea IS NOT NULL").await;
     assert!(e.contains("22P02") && e.contains("bytea"), "{e}");
 }
+
+/// A declined statement over a partitioned analytics table: the parent's
+/// read is one branch per partition, each copy narrowed by its branch's own
+/// conditions, and a product (`3 * x`) is not every column.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_partition_copy_is_narrowed_by_its_branch() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let extra: String = (1..=40).map(|i| format!(", c{i} TEXT")).collect();
+    let columns = format!("ts TIMESTAMPTZ NOT NULL, device_id INT, class_uid INT{extra}");
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE pnc ({columns}) WITH (partition_interval = '1 month', row_group_size = 1024, column_only_after = '0')")).await;
+    ok(&db, &mut s, &format!("CREATE TABLE pnr ({columns})")).await;
+    for t in ["pnc", "pnr"] {
+        ok(&db, &mut s, &format!(
+            "INSERT INTO {t} (ts, device_id, class_uid, c1, c40) SELECT TIMESTAMPTZ '2026-10-01 00:00:00+00' + (i * 900 || ' seconds')::interval, \
+             i % 7, 2004 + i % 3, 'a' || i, 'z' FROM generate_series(1, 9000) i")).await;
+    }
+    let before = crate::core::columnar::exec::fallback::NARROWED.load(std::sync::atomic::Ordering::Relaxed);
+    alike(&db, &mut s, "pnr", &["pnc"], &[
+        "SELECT device_id, sum(3 * exp(0.5)), sum(3 * exp((extract(epoch FROM ts) - 1796000000) / 1000000.0)) FROM {t} \
+         WHERE ts >= TIMESTAMPTZ '2026-11-20 00:00:00+00' AND class_uid = 2004 GROUP BY 1 ORDER BY 1",
+    ]).await;
+    let narrowed = crate::core::columnar::exec::fallback::NARROWED.load(std::sync::atomic::Ordering::Relaxed) - before;
+    assert!(narrowed >= 2, "{narrowed} copies narrowed");
+}
