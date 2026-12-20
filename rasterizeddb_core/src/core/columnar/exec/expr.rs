@@ -160,6 +160,7 @@ fn row_value(s: &Scalar, ty: Ty, db: &DbType) -> Result<crate::core::rql::expr::
         (Scalar::Str(b), _) => data(b.clone(), DbType::STRING),
         // (The row format's date is big-endian: `pg_types::format_date`.)
         (Scalar::Int(v), Ty::Date) => data((*v as i32).to_be_bytes().to_vec(), DbType::DATE),
+        (Scalar::Int(v), Ty::Iv) => data(crate::core::pg_types::encode_interval(crate::core::pg_types::interval_between(*v)), DbType::INTERVAL),
         (Scalar::Int(v), Ty::Ts) => data(v.to_le_bytes().to_vec(), if *db == DbType::DATETIME { DbType::DATETIME } else { DbType::TIMESTAMP }),
         (Scalar::Int(v), _) => {
             let db = match db {
@@ -407,9 +408,16 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             };
             let (a, b) = (bind(a, env)?, bind(b, env)?);
             if a.ty != Ty::Ts || b.ty != Ty::Ts {
-                return Err("a difference compared with an interval, not of timestamps".into());
+                return compared_with_interval(*op, binary(BinOp::Sub, a, b)?, 0, *days, *micros);
             }
             binary(*op, a, shift(b, 1, 0, *days, *micros)?)
+        }
+        // An interval compared with an interval constant.
+        Expr::Binary { op: op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), left, right }
+            if matches!(**right, Expr::Literal(Literal::Interval { .. })) =>
+        {
+            let Expr::Literal(Literal::Interval { months, days, micros }) = **right else { unreachable!() };
+            compared_with_interval(*op, bind(left, env)?, months, days, micros)
         }
         Expr::Binary { op, left, right } => {
             let l = bind(left, env)?;
@@ -493,14 +501,25 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
         {
             let Expr::Binary { left, right, .. } = &**expr else { unreachable!() };
             let (l, r) = (bind(left, env)?, bind(right, env)?);
-            if l.ty != Ty::Ts || r.ty != Ty::Ts {
-                return Err("EXTRACT EPOCH of a difference that is not of timestamps".into());
-            }
             let epoch = |x: BE| BE::new(K::Extract(Field::Epoch, Box::new(x)), Ty::Dec(6));
+            if l.ty != Ty::Ts || r.ty != Ty::Ts {
+                // A date and a timestamp: their interval's seconds.
+                let x = binary(BinOp::Sub, l, r)?;
+                if x.ty != Ty::Iv {
+                    return Err("EXTRACT EPOCH of a difference that is not of timestamps".into());
+                }
+                return Ok(epoch(BE { ty: Ty::Ts, db: DbType::TIMESTAMP, ..x }));
+            }
             arith(Arith::Sub, epoch(l), epoch(r))
         }
         Expr::Extract { field, expr } => {
             let x = bind(expr, env)?;
+            // The seconds an interval spans: its microseconds, as a
+            // timestamp's epoch is.
+            if x.ty == Ty::Iv && field.as_str() == "EPOCH" {
+                let x = BE { ty: Ty::Ts, db: DbType::TIMESTAMP, ..x };
+                return Ok(BE::new(K::Extract(Field::Epoch, Box::new(x)), Ty::Dec(6)));
+            }
             if !matches!(x.ty, Ty::Date | Ty::Ts) {
                 return Err("EXTRACT from a non-date".into());
             }
@@ -1058,7 +1077,7 @@ pub fn cast(b: BE, ty: Ty) -> Result<BE, String> {
             | (Ty::F64, Ty::Int | Ty::Num)
             | (Ty::Date, Ty::Ts)
             | (Ty::Ts, Ty::Date)
-            | (Ty::Int | Ty::Dec(_) | Ty::Num | Ty::Raw(_) | Ty::Bool | Ty::F64 | Ty::Ts | Ty::Date, Ty::Str)
+            | (Ty::Int | Ty::Dec(_) | Ty::Num | Ty::Raw(_) | Ty::Bool | Ty::F64 | Ty::Ts | Ty::Date | Ty::Iv, Ty::Str)
     );
     if !ok {
         return Err(format!("cast from {:?} to {ty:?}", b.ty));
@@ -1083,6 +1102,12 @@ pub fn coerce_scalar(s: &Scalar, from: Ty, to: Ty) -> Result<Scalar, String> {
                     return Err("a time zone in a literal".into());
                 }
                 Ty::Ts => Scalar::Int(parse_ts(t)?),
+                // Compared by PostgreSQL's sort key: a month thirty days.
+                Ty::Iv => {
+                    let (months, days, micros) = crate::core::columnar::sql::parser::interval_text(t)?;
+                    let key = (months as i128 * 30 + days as i128) * DAY_US as i128 + micros as i128;
+                    Scalar::Int(i64::try_from(key).map_err(|_| "22008: interval out of range".to_string())?)
+                }
                 Ty::Int => Scalar::Int(t.parse().map_err(|_| format!("bad integer {t:?}"))?),
                 Ty::Dec(_) | Ty::Num => {
                     let x = crate::core::rql::pg_numeric::parse_text(t).ok_or("bad numeric")?;
@@ -1145,6 +1170,10 @@ fn scalar_text(s: &Scalar, ty: Ty, db: DbType) -> String {
     use crate::core::value_codec as vc;
     match (s, ty) {
         (Scalar::Int(v), Ty::Int) => v.to_string(),
+        (Scalar::Int(v), Ty::Iv) => {
+            let iv = crate::core::pg_types::interval_between(*v);
+            crate::core::pg_types::format_interval(&crate::core::pg_types::encode_interval(iv)).unwrap_or_default()
+        }
         (Scalar::Int(v), Ty::Ts) => {
             let mut t = vc::format_timestamp_us(*v);
             if db == DbType::DATETIME {
@@ -1239,6 +1268,10 @@ fn binary(op: BinOp, l: BE, r: BE) -> Result<BE, String> {
         BinOp::Mod => Arith::Mod,
         _ => unreachable!(),
     };
+    // timestamp - timestamp (a date read as its midnight): an interval.
+    if a == Arith::Sub && matches!(l.ty, Ty::Date | Ty::Ts) && matches!(r.ty, Ty::Date | Ty::Ts) && (l.ty == Ty::Ts || r.ty == Ty::Ts) {
+        return between(l, r);
+    }
     // date - date: the days between, an integer.
     if l.ty == Ty::Date && r.ty == Ty::Date && a == Arith::Sub {
         let days = |b: BE| BE { ty: Ty::Int, db: DbType::I32, ..b };
@@ -1276,6 +1309,25 @@ pub fn arith(op: Arith, l: BE, r: BE) -> Result<BE, String> {
     };
     let (l, r) = if ty == Ty::Num { (cast(l, ty)?, cast(r, ty)?) } else { (l, r) };
     Ok(BE { k: K::Arith(op, Box::new(l), Box::new(r)), ty, db }.folded())
+}
+
+/// `l - r` of two timestamps (or a date and a timestamp), an interval.
+fn between(l: BE, r: BE) -> Result<BE, String> {
+    // Both as timestamps (a cast takes the type it is bound with, so the
+    // operands keep theirs): the subtraction is of their microseconds.
+    let (l, r) = (cast(l, Ty::Ts)?, cast(r, Ty::Ts)?);
+    Ok(BE { k: K::Arith(Arith::Sub, Box::new(l), Box::new(r)), ty: Ty::Iv, db: DbType::INTERVAL }.folded())
+}
+
+/// `x <op> INTERVAL …` of an interval `x`: compared by PostgreSQL's sort key
+/// (a month thirty days, a day 24 hours), which for `x` is its microseconds.
+fn compared_with_interval(op: BinOp, x: BE, months: i64, days: i64, micros: i64) -> Result<BE, String> {
+    if x.ty != Ty::Iv {
+        return Err(format!("{:?} compared with an interval", x.ty));
+    }
+    let key = (months as i128 * 30 + days as i128) * DAY_US as i128 + micros as i128;
+    let key = i64::try_from(key).map_err(|_| "22008: interval out of range".to_string())?;
+    binary(op, x, BE::lit(Scalar::Int(key), Ty::Iv))
 }
 
 /// Binds `date ± INTERVAL …`: the parser's interval literal never reaches

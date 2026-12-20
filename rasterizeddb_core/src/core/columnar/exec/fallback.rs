@@ -39,6 +39,15 @@ pub fn most_rows() -> u64 {
     }
 }
 
+/// Tables whose statements a test wants the engine itself to answer: no
+/// copy is made of them (a per-table [`set_most_rows`]`(0)`, so tests that
+/// run beside it keep theirs).
+#[cfg(test)]
+pub fn refused_for_tests() -> &'static std::sync::Mutex<HashSet<String>> {
+    static T: std::sync::OnceLock<std::sync::Mutex<HashSet<String>>> = std::sync::OnceLock::new();
+    T.get_or_init(Default::default)
+}
+
 pub fn set_most_rows(n: u64) {
     MOST.store(n.min(u64::MAX - 1), Ordering::Relaxed);
 }
@@ -316,6 +325,8 @@ pub async fn rewritten(database: &Arc<Database>, sql: &str, why: &str) -> Option
             return None;
         }
         let rows = rows_of(database, t).await?;
+        #[cfg(test)]
+        let most = if refused_for_tests().lock().unwrap().contains(t) { 0 } else { most };
         if rows > most {
             return Some(Err(format!(
                 "{REFUSAL}: the columnar engine does not run it ({why}), and {t} holds {rows} rows, more than the {most} the row executor is given a copy of (RDB_COLUMN_ONLY_FALLBACK_ROWS)"

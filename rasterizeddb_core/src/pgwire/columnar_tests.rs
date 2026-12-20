@@ -1713,3 +1713,46 @@ async fn a_series_in_a_select_list_repeats_its_row() {
         rows(&[&["1", "1"], &["1", "3"], &["2", "5"], &["2", "6"], &["3", "2"], &["3", "4"]])
     );
 }
+
+/// A difference of two timestamps is an interval the engine computes itself:
+/// shown, sorted, grouped, compared with an interval constant (a month thirty
+/// days) and taken apart by EXTRACT(EPOCH …), as the row executor does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interval_between_timestamps_is_computed_by_the_engine() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let columns = "ts TIMESTAMPTZ NOT NULL, tenant_id TEXT NOT NULL, n INT, d DATE";
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE ivc ({columns}) WITH (partition_interval = '1 month', partition_by = 'tenant_id', partitions = 2, row_group_size = 1024, column_only_after = '0')")).await;
+    ok(&db, &mut s, &format!("CREATE TABLE ivr ({columns})")).await;
+    ok(&db, &mut s, &format!("CREATE TABLE ivo ({columns}) USING column_only")).await;
+    for t in ["ivc", "ivr", "ivo"] {
+        ok(&db, &mut s, &format!(
+            "INSERT INTO {t} SELECT TIMESTAMPTZ '2026-12-12 00:00:00+00' + (i * 613 || ' seconds')::interval + (i % 9 || ' microseconds')::interval, \
+             't' || (i % 2), i, DATE '2026-12-01' + (i % 40) FROM generate_series(1, 3000) i")).await;
+    }
+    let queries = [
+        "SELECT tenant_id, max(ts) - min(ts), min(ts - TIMESTAMPTZ '2026-12-11 23:00:00+00') FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT n, ts - TIMESTAMPTZ '2026-12-12 05:00:00+00' AS since, (ts - TIMESTAMPTZ '2026-12-12 05:00:00+00')::text FROM {t} WHERE n < 40 ORDER BY 2 DESC, 1 LIMIT 8",
+        "SELECT ts - d, count(*) FROM {t} WHERE n < 30 GROUP BY 1 ORDER BY 1 LIMIT 5",
+        "SELECT tenant_id, s FROM (SELECT tenant_id, max(ts) - min(ts) s FROM {t} GROUP BY 1) x WHERE s > interval '20 days' AND s < interval '1 mon' ORDER BY 1",
+        "SELECT extract(epoch FROM ts - d), extract(epoch FROM d - ts) FROM {t} WHERE n < 4 ORDER BY n",
+        "SELECT count(*) FROM {t} WHERE d - ts < interval '-11 days' AND ts - TIMESTAMPTZ '2026-12-12 00:00:00+00' >= interval '1 day 2 hours'",
+        "SELECT ts - TIMESTAMPTZ '2026-12-12 00:00:00+00' AS s, count(*) FROM {t} WHERE n % 500 = 0 GROUP BY 1 ORDER BY 1 DESC",
+        "SELECT n, ts - lag(ts) OVER (PARTITION BY tenant_id ORDER BY ts) FROM {t} WHERE n < 12 ORDER BY n",
+    ];
+    // Of ivo, the engine answers or the statement fails.
+    crate::core::columnar::exec::fallback::refused_for_tests().lock().unwrap().insert("ivo".into());
+    alike(&db, &mut s, "ivr", &["ivc", "ivo"], &queries).await;
+    // (The row executor's HAVING compares aggregates themselves, not
+    // expressions of them.)
+    let having = "SELECT count(*) FROM (SELECT tenant_id FROM ivc GROUP BY 1 \
+                  HAVING max(ts) - min(ts) > interval '20 days' AND max(ts) - min(ts) < interval '1 mon') x";
+    assert_eq!(one(&db, &mut s, having).await, "2");
+    let none = "SELECT count(*) FROM (SELECT tenant_id FROM ivc GROUP BY 1 HAVING max(ts) - min(ts) >= '1 mon') x";
+    assert_eq!(one(&db, &mut s, none).await, "0");
+    // A sum of intervals adds days and times apart: left to the row executor.
+    let sum = "SELECT tenant_id, sum(ts - TIMESTAMPTZ '2026-12-12 00:00:00+00') FROM {t} GROUP BY 1 ORDER BY 1";
+    alike(&db, &mut s, "ivr", &["ivc"], &[sum]).await;
+    let e = failed(&db, &mut s, &sum.replace("{t}", "ivo")).await;
+    assert!(e.contains("does not run it"), "{e}");
+}

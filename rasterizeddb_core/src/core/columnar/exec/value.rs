@@ -52,6 +52,13 @@ pub enum Ty {
     Date,
     Ts,
     Str,
+    /// An interval of fixed length (no months): a difference of two
+    /// timestamps, carried as its microseconds. PostgreSQL orders and
+    /// compares intervals by a sort key in which a day is 24 hours, so these
+    /// order as their microseconds do; one goes out as PostgreSQL writes
+    /// `ts - ts` ([`crate::core::pg_types::interval_between`]). Sums and
+    /// averages, which PostgreSQL adds field by field, are not computed.
+    Iv,
     /// A value the engine carries as its stored bytes and never looks
     /// inside ([`Raw`]): read, compared, grouped, joined and sorted by them,
     /// which order as the values do (`value_codec`).
@@ -107,6 +114,7 @@ impl Ty {
             Ty::Date => DbType::DATE,
             Ty::Ts => DbType::TIMESTAMP,
             Ty::Str => DbType::STRING,
+            Ty::Iv => DbType::INTERVAL,
             Ty::Raw(raw) => raw.db(),
         }
     }
@@ -575,7 +583,7 @@ impl Data {
     pub fn empty(ty: Ty, cap: usize) -> Data {
         match ty {
             Ty::Bool => Data::Bool(Vec::with_capacity(cap)),
-            Ty::Int | Ty::Date | Ty::Ts => Data::I64(Vec::with_capacity(cap)),
+            Ty::Int | Ty::Date | Ty::Ts | Ty::Iv => Data::I64(Vec::with_capacity(cap)),
             Ty::Dec(_) => Data::I128(Vec::with_capacity(cap)),
             Ty::Num => Data::Num(Vec::with_capacity(cap)),
             Ty::F64 => Data::F64(Vec::with_capacity(cap)),
@@ -694,7 +702,7 @@ impl Col {
     pub fn repeat(s: &Scalar, ty: Ty, db: DbType, n: usize) -> Col {
         let filled = |data: Data| Col { ty, db: db.clone(), data, nulls: None };
         match (s, ty) {
-            (Scalar::Int(v), Ty::Int | Ty::Date | Ty::Ts) => return filled(Data::I64(vec![*v; n])),
+            (Scalar::Int(v), Ty::Int | Ty::Date | Ty::Ts | Ty::Iv) => return filled(Data::I64(vec![*v; n])),
             (Scalar::Num(v), Ty::Num) => return filled(Data::Num(vec![*v; n])),
             (Scalar::Dec(v), Ty::Dec(_)) => return filled(Data::I128(vec![*v; n])),
             (Scalar::F64(v), Ty::F64) => return filled(Data::F64(vec![*v; n])),
@@ -1052,6 +1060,11 @@ pub fn put_cell(out: &mut Vec<u8>, id: u64, col: &Col, i: usize) {
             Data::Bool(v) => {
                 tmp[0] = v[i] as u8;
                 (&tmp[..1], DbType::BOOL)
+            }
+            Data::I64(v) if col.ty == Ty::Iv => {
+                let iv = crate::core::pg_types::interval_between(v[i]);
+                tmp[..16].copy_from_slice(&crate::core::pg_types::encode_interval(iv));
+                (&tmp[..16], DbType::INTERVAL)
             }
             Data::I64(v) => {
                 let db = match col.ty {
