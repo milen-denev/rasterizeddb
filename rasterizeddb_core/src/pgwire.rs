@@ -20926,9 +20926,22 @@ where
     // (`Key (a)=(20) is not present in table "p".`), and the referencing
     // table and its schema as fields of their own, which ORMs read.
     let fk = (sqlstate == "23503").then(|| foreign_key_fields(message)).flatten();
+    // A declared precision's overflow as PostgreSQL lays it out: `numeric
+    // field overflow`, and the field's limit in DETAIL (`A field with
+    // precision 5, scale 2 must round to an absolute value less than 10^3.`).
+    let overflow_detail = (sqlstate == "22003")
+        .then(|| message.strip_prefix("numeric field overflow: a field with "))
+        .flatten()
+        .map(|rest| format!("A field with {}.", rest.trim_end_matches('.')));
+    let message = if overflow_detail.is_some() { "numeric field overflow" } else { message };
     payload.push(b'M');
     payload.extend_from_slice(fk.as_ref().map_or(message, |f| f.message).as_bytes());
     payload.push(0);
+    if let Some(detail) = &overflow_detail {
+        payload.push(b'D');
+        payload.extend_from_slice(detail.as_bytes());
+        payload.push(0);
+    }
     if let Some(f) = &fk {
         if let Some(detail) = &f.detail {
             payload.push(b'D');

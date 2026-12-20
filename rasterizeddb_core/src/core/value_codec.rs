@@ -3379,6 +3379,25 @@ pub fn own_scale_cell_any(text: &str) -> Option<Vec<u8>> {
     }
 }
 
+/// A NUMERIC cell bound for a column that keeps each value's own scale, held
+/// to the column's declaration when it has one (`NUMERIC(p, s)` past 38
+/// digits, `type_modifier::numeric_keeps_own_scale`): rounded half away from
+/// zero to `s` places and shown at them, and past `p` digits PostgreSQL's
+/// `numeric field overflow` (22003). With no declared `scale` the cell is
+/// returned as it is; with no `precision` only the scale is applied (a
+/// caller that has the table's modifiers checks it,
+/// `expr::check_declared_precision`).
+pub fn hold_declared_numeric(cell: Vec<u8>, scale: Option<u32>, precision: Option<u32>) -> Result<Vec<u8>, String> {
+    use crate::core::rql::wide_numeric::{AnyNum, check_precision, read_cell};
+    let Some(scale) = scale else { return Ok(cell) };
+    let Some(v) = read_cell(&cell, None) else { return Ok(cell) };
+    let held = AnyNum::from(v.wide().round_to(scale));
+    if let Some(precision) = precision {
+        check_precision(&held, precision, scale)?;
+    }
+    Ok(held.to_cell())
+}
+
 /// Two NUMERIC cells compared by value, where either may carry its own scale
 /// ([`decimal_cell_with_scale`]): a seventeen-byte cell at the scale it
 /// carries, a sixteen-byte one at [`DECIMAL_SCALE`] (the engine's, which is

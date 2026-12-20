@@ -162,6 +162,8 @@ fn encode_assignment(
         let text = crate::core::rql::column_default::strip_redundant_cast(trimmed);
         let cell = crate::core::value_codec::own_scale_cell_any(text)
             .ok_or_else(|| crate::core::value_codec::refusal_for_column(field, text))?;
+        // Held to a declared `NUMERIC(p, s)` past 38 digits.
+        let cell = crate::core::value_codec::hold_declared_numeric(cell, scale, precision)?;
         let mut mb = MEMORY_POOL.acquire(cell.len());
         mb.into_slice_mut().copy_from_slice(&cell);
         return Ok(mb);

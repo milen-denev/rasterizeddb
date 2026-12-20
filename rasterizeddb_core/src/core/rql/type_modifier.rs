@@ -37,6 +37,20 @@ pub const DEFAULT_DECIMAL_SCALE: u16 = crate::core::value_codec::DECIMAL_SCALE a
 /// scale beyond this leaves no room for an integer part.
 pub const MAX_DECIMAL_SCALE: u16 = 30;
 
+/// The most digits a `NUMERIC(p, s)` column holds in the sixteen-byte slot
+/// of units at its scale. A column declared with more keeps each value as
+/// an unconstrained one does (`value_codec::NUMERIC_OWN_SCALE_SIZE`, past 38
+/// digits in its row's tail), held to its declaration on every write
+/// (`value_codec::hold_declared_numeric`).
+pub const SCALED_SLOT_PRECISION: u16 = 38;
+
+/// Whether a NUMERIC column with the declaration `precision` (`None` for
+/// none) keeps each value at its own scale rather than in units at its
+/// declared one.
+pub fn numeric_keeps_own_scale(precision: Option<u16>) -> bool {
+    precision.is_none_or(|p| p > SCALED_SLOT_PRECISION)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TypeModifier {
     pub column: String,
@@ -1126,8 +1140,17 @@ pub fn precision_of(column: &str, modifiers: &[TypeModifier]) -> Option<u32> {
 ///
 /// Returns `None` when the type carries no modifier, which is the ordinary
 /// case and means the column keeps the default scale.
+///
+/// A precision past [`SCALED_SLOT_PRECISION`] keeps each value at its own
+/// scale (`numeric_keeps_own_scale`), so its scale is not held to the 30
+/// places sixteen bytes of units leave.
 pub fn parse_numeric_modifier(declared: &str) -> Option<Result<(u16, u16), String>> {
-    parse_numeric_modifier_within(declared, MAX_DECIMAL_SCALE)
+    match parse_numeric_modifier_within(declared, 1000)? {
+        Ok((p, s)) if p <= SCALED_SLOT_PRECISION && s > MAX_DECIMAL_SCALE => {
+            parse_numeric_modifier_within(declared, MAX_DECIMAL_SCALE)
+        }
+        other => Some(other),
+    }
 }
 
 /// [`parse_numeric_modifier`] for a cast, which keeps no column: PostgreSQL's

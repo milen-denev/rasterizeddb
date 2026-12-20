@@ -102,3 +102,93 @@ async fn indexes_and_unique_constraints_see_wide_values() {
     assert!(e.contains("duplicate") || e.contains("unique"), "{e}");
     ok(&db, &mut s, "INSERT INTO u VALUES (1e40 + 1)").await;
 }
+
+/// A `NUMERIC(p, s)` declared past 38 digits keeps each value as an
+/// unconstrained column does, held to its declaration on every way in:
+/// rounded to `s` places and shown at them, refused past `p` digits (22003),
+/// through INSERT, UPDATE, `INSERT … SELECT`, an upsert, a float, ADD COLUMN
+/// and ALTER COLUMN TYPE. A scale past 30 is one such a column holds.
+/// Expected answers are PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_declared_precision_past_38_digits_holds_its_values() {
+    const A: &str = "12345678901234567890123456789012345678901234.5678901234";
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE dp (id int primary key, a numeric(60,10), b numeric(50,2), c numeric(45))").await;
+    ok(
+        &db,
+        &mut s,
+        &format!(
+            "INSERT INTO dp VALUES (1, {A}, 123456789012345678901234567890123456789012345678.99, \
+             123456789012345678901234567890123456789012345), (2, 1.5, 2.005, 7), (4, 1.123456789012345, 9.999, 4.5)"
+        ),
+    )
+    .await;
+    assert_eq!(
+        texts(pg_rows(&db, &mut s, "SELECT * FROM dp ORDER BY id").await),
+        [
+            format!("1|{A}|123456789012345678901234567890123456789012345678.99|123456789012345678901234567890123456789012345"),
+            "2|1.5000000000|2.01|7".to_string(),
+            "4|1.1234567890|10.00|5".to_string(),
+        ]
+    );
+    for (sql, limit) in [
+        ("INSERT INTO dp VALUES (3, 1e51, 0, 0)", "precision 60, scale 10"),
+        ("UPDATE dp SET b = b * 1e10 WHERE id = 1", "precision 50, scale 2"),
+        ("UPDATE dp SET c = c * 10 WHERE id = 1", "precision 45, scale 0"),
+    ] {
+        let e = send(&db, &mut s, sql).await.expect_err(sql);
+        assert!(e.contains("C22003") && e.contains("numeric field overflow") && e.contains(limit), "{sql}: {e}");
+    }
+    ok(&db, &mut s, "UPDATE dp SET a = a + 0.00000000005 WHERE id = 2").await;
+    ok(&db, &mut s, "UPDATE dp SET a = 0.123456789012345 WHERE id = 4").await;
+    ok(&db, &mut s, "INSERT INTO dp SELECT 5, a / 3, b / 7, c / 9 FROM dp WHERE id = 1").await;
+    ok(&db, &mut s, "INSERT INTO dp VALUES (2, 9.87654321, 1, 1) ON CONFLICT (id) DO UPDATE SET a = excluded.a * 3, b = excluded.b").await;
+    ok(&db, &mut s, "INSERT INTO dp VALUES (6, 2.5::float8, 1e45::float8, 3.7::float8)").await;
+    assert_eq!(
+        texts(pg_rows(&db, &mut s, "SELECT id, a, b, c FROM dp WHERE id <> 1 ORDER BY id").await),
+        [
+            "2|29.6296296300|1.00|7",
+            "4|0.1234567890|10.00|5",
+            "5|4115226300411522630041152263004115226300411.5226300411|17636684144620811271604938270017636684144620811.28|13717421001371742100137174210013717421001372",
+            "6|2.5000000000|1000000000000000000000000000000000000000000000.00|4",
+        ]
+    );
+    assert_eq!(texts(pg_rows(&db, &mut s, "SELECT id FROM dp WHERE a > 1e40 ORDER BY id").await), ["1", "5"]);
+    assert_eq!(
+        texts(pg_rows(&db, &mut s, "SELECT format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'dp'::regclass AND attnum > 1 ORDER BY attnum").await),
+        ["numeric(60,10)", "numeric(50,2)", "numeric(45,0)"]
+    );
+    ok(&db, &mut s, "ALTER TABLE dp ADD COLUMN e numeric(50,5)").await;
+    ok(&db, &mut s, "UPDATE dp SET e = a * 7 WHERE id = 2").await;
+    assert_eq!(texts(pg_rows(&db, &mut s, "SELECT e FROM dp WHERE id = 2").await), ["207.40741"]);
+    ok(&db, &mut s, "ALTER TABLE dp ALTER COLUMN a TYPE numeric(70,3)").await;
+    assert_eq!(
+        texts(pg_rows(&db, &mut s, "SELECT a FROM dp ORDER BY id").await),
+        [
+            "12345678901234567890123456789012345678901234.568",
+            "29.630",
+            "0.123",
+            "4115226300411522630041152263004115226300411.523",
+            "2.500"
+        ]
+    );
+    let e = send(&db, &mut s, "ALTER TABLE dp ALTER COLUMN b TYPE numeric(20,2)").await.expect_err("narrowed");
+    assert!(e.contains("precision 20, scale 2"), "{e}");
+    ok(&db, &mut s, "CREATE TABLE dr (x numeric)").await;
+    ok(&db, &mut s, "INSERT INTO dr VALUES (1.25), (123456789012345678901234567890123456789012.123456)").await;
+    ok(&db, &mut s, "ALTER TABLE dr ALTER COLUMN x TYPE numeric(55,1)").await;
+    assert_eq!(
+        texts(pg_rows(&db, &mut s, "SELECT x FROM dr ORDER BY x").await),
+        ["1.3", "123456789012345678901234567890123456789012.1"]
+    );
+    ok(&db, &mut s, "CREATE TABLE dq (x numeric(40,35))").await;
+    ok(&db, &mut s, "INSERT INTO dq VALUES (3.14159265358979323846264338327950288419), (12345.1)").await;
+    assert_eq!(
+        texts(pg_rows(&db, &mut s, "SELECT count(*), sum(x) FROM dq").await),
+        ["2|12348.24159265358979323846264338327950288"]
+    );
+    // A declaration of 38 digits or fewer still holds 30 places at most.
+    let e = send(&db, &mut s, "CREATE TABLE dz (x numeric(38,35))").await.expect_err("scale 35 of 38");
+    assert!(e.contains("at most 30"), "{e}");
+}

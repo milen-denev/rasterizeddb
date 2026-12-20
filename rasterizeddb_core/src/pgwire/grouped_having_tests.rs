@@ -97,12 +97,16 @@ async fn to_char_shows_scientific_notation() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_declared_numeric_names_its_38_digit_limit() {
+async fn a_declared_numeric_past_38_digits_stores_them() {
     let db = crate::replication::test_support::in_memory_database().await;
     let mut s = session(&db);
     ok(&db, &mut s, "CREATE TABLE dn (a numeric(60,10))").await;
     ok(&db, &mut s, "INSERT INTO dn VALUES (1.5), (1234567890123456789012345678.5)").await;
     assert_eq!(texts(pg_rows(&db, &mut s, "SELECT a FROM dn ORDER BY a").await), ["1.5000000000", "1234567890123456789012345678.5000000000"]);
-    let e = send(&db, &mut s, "INSERT INTO dn VALUES (12345678901234567890123456789012345678901234.5678901234)").await.expect_err("wide");
-    assert!(e.contains("needs more than the 38 digits") && e.contains("10 decimal places"), "{e}");
+    // Past 38 digits too: the column keeps each value at its own scale.
+    ok(&db, &mut s, "INSERT INTO dn VALUES (12345678901234567890123456789012345678901234.5678901234)").await;
+    assert_eq!(
+        texts(pg_rows(&db, &mut s, "SELECT max(a) FROM dn").await),
+        ["12345678901234567890123456789012345678901234.5678901234"]
+    );
 }

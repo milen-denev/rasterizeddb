@@ -6740,9 +6740,11 @@ pub(crate) fn pg_numeric_into_any(v: crate::core::rql::wide_numeric::AnyNum, tar
         return Err("value overflows numeric format".to_string());
     }
     // A column that keeps each value's own scale stores it whole, past 38
-    // digits in its row's tail (`row_pointer::WIDE_NUMERIC_ESCAPE`).
+    // digits in its row's tail (`row_pointer::WIDE_NUMERIC_ESCAPE`), at a
+    // declared scale when it has one.
     if crate::core::value_codec::keeps_own_scale(target) {
-        return Ok(Value::Data { bytes: w.to_cell(), db_type: DbType::DECIMAL });
+        let cell = crate::core::value_codec::hold_declared_numeric(w.to_cell(), target.scale, None)?;
+        return Ok(Value::Data { bytes: cell, db_type: DbType::DECIMAL });
     }
     Err(crate::core::value_codec::old_numeric_refusal(&format!("\"{}\"", w.to_text()), &target.name))
 }
@@ -6752,7 +6754,8 @@ pub(crate) fn pg_numeric_into(v: crate::core::rql::pg_numeric::PgNum, target: &S
     // An unconstrained column that keeps each value's own scale stores it
     // whole, with its display scale, as PostgreSQL does.
     if crate::core::value_codec::keeps_own_scale(target) {
-        return Ok(Value::Data { bytes: v.to_cell(), db_type: DbType::DECIMAL });
+        let cell = crate::core::value_codec::hold_declared_numeric(v.to_cell(), target.scale, None)?;
+        return Ok(Value::Data { bytes: cell, db_type: DbType::DECIMAL });
     }
     let overflow = || "value overflows numeric format".to_string();
     let units = match target.scale {
@@ -7614,6 +7617,16 @@ pub(crate) fn from_engine_scale(mut value: Value, field: &SchemaField) -> Result
             // A declared scale rounds a float too small for 38 places to zero,
             // as PostgreSQL's assignment does (`1e-200` into a NUMERIC(10,2)
             // is 0.00), and one too large for it overflows the field.
+            // A declared `NUMERIC(p, s)` past 38 digits takes a float past
+            // them too, by its text (`float8_numeric`), at its scale.
+            if let (Some(v), Some(_)) = (v, field.scale)
+                && v.is_finite()
+                && crate::core::value_codec::keeps_own_scale(field)
+                && let Some(w) =
+                    crate::core::rql::wide_numeric::parse_text(&crate::core::value_codec::pg_float8_text(v))
+            {
+                return pg_numeric_into_any(w.into(), field);
+            }
             if let (Some(v), Some(_)) = (v, field.scale) {
                 if v.is_finite() && v.abs() < 1.0 {
                     return pg_numeric_into(PgNum::int(0), field);
@@ -7883,6 +7896,15 @@ pub(crate) fn check_declared_precision(
     let Some(precision) = crate::core::rql::type_modifier::precision_of(&field.name, modifiers) else {
         return Ok(());
     };
+    // A declared `NUMERIC(p, s)` past 38 digits keeps each value at its own
+    // scale (`value_codec::hold_declared_numeric` put it at `s`).
+    if crate::core::value_codec::keeps_own_scale(field) {
+        let Some(scale) = field.scale else { return Ok(()) };
+        return match crate::core::rql::wide_numeric::read_cell(bytes, None) {
+            Some(v) => crate::core::rql::wide_numeric::check_precision(&v, precision, scale),
+            None => Ok(()),
+        };
+    }
     let Ok(raw) = <[u8; 16]>::try_from(bytes.as_slice()) else {
         return Ok(());
     };

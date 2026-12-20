@@ -256,7 +256,18 @@ fn plan_table(table: &SourceTable, options: &ImportOptions) -> Result<TablePlan,
         // values, so those are still checked one at a time as they arrive.
         if mapping.conversion == types::Conversion::Decimal {
             if let Some(scale) = types::numeric_scale(column.type_modifier) {
-                if scale >= 0 && scale <= crate::core::rql::type_modifier::MAX_DECIMAL_SCALE as i32
+                let declared_precision = types::numeric_precision(column.type_modifier);
+                if scale >= 0
+                    && declared_precision
+                        .is_some_and(|p| p > i32::from(crate::core::rql::type_modifier::SCALED_SLOT_PRECISION))
+                {
+                    // Past 38 digits the column keeps each value at its own
+                    // scale, held to the declaration (any scale up to the
+                    // precision): its values are checked as numbers, not as
+                    // units at the scale.
+                    let precision = declared_precision.unwrap_or_default();
+                    mapping.declared = format!("NUMERIC({}, {})", precision, scale);
+                } else if scale >= 0 && scale <= crate::core::rql::type_modifier::MAX_DECIMAL_SCALE as i32
                 {
                     let precision = types::numeric_precision(column.type_modifier).unwrap_or(38);
                     mapping.declared = format!("NUMERIC({}, {})", precision, scale);
@@ -937,10 +948,11 @@ mod tests {
     #[test]
     fn a_numeric_finer_than_the_storage_holds_is_refused_up_front() {
         let mut c = column("amount", "numeric", false);
-        // Past `MAX_DECIMAL_SCALE`, which no type modifier can record.
+        // Past `MAX_DECIMAL_SCALE`, which a column of 38 digits or fewer
+        // cannot hold.
         let scale = crate::core::rql::type_modifier::MAX_DECIMAL_SCALE as i32 + 1;
-        c.type_modifier = ((60 << 16) | scale) + 4;
-        c.formatted_type = format!("numeric(60,{})", scale);
+        c.type_modifier = ((38 << 16) | scale) + 4;
+        c.formatted_type = format!("numeric(38,{})", scale);
         let schema = SourceSchema {
             tables: vec![table("t", vec![c.clone()])],
             notes: Vec::new(),
@@ -956,6 +968,15 @@ mod tests {
         };
         let planned = plan(&schema, &options).unwrap();
         assert_eq!(planned.tables[0].columns[0].mapping.declared, "TEXT");
+
+        // Past 38 digits a column keeps each value at its own scale: any
+        // scale is carried over as declared.
+        c.type_modifier = ((60 << 16) | scale) + 4;
+        c.formatted_type = format!("numeric(60,{})", scale);
+        let schema = SourceSchema { tables: vec![table("t", vec![c])], notes: Vec::new() };
+        let planned = plan(&schema, &ImportOptions::default()).expect("numeric(60,31) is a number");
+        let mapping = &planned.tables[0].columns[0].mapping;
+        assert_eq!((mapping.declared.clone(), mapping.decimal_scale), (format!("NUMERIC(60, {scale})"), None));
     }
 
     /// `numeric(5, -2)` (PostgreSQL 15 and later) is an unconstrained NUMERIC

@@ -455,12 +455,13 @@ pub fn literal(mapping: &Mapping, value: Option<&str>) -> Result<String, String>
                 // The engine's one refusal of them, on every path in.
                 return Err(format!("NUMERIC '{}': {}", value, value_codec::NUMERIC_SPECIAL_REFUSAL));
             }
-            // An unconstrained `numeric` is created here as a column that keeps
-            // each value at its own scale (`value_codec::own_scale_cell`): any
-            // value of up to 38 digits and 38 places carries over whole.
+            // An unconstrained `numeric`, or one declared past 38 digits, is
+            // created here as a column that keeps each value at its own scale
+            // (`value_codec::own_scale_cell_any`): any value carries over
+            // whole, past 38 digits in its row's tail.
             let representable = match mapping.decimal_scale {
                 Some(scale) => value_codec::parse_decimal_scaled(value, scale).is_some(),
-                None => value_codec::own_scale_cell(value).is_some(),
+                None => value_codec::own_scale_cell_any(value).is_some(),
             };
             if representable {
                 Ok(quote(value))
@@ -471,11 +472,7 @@ pub fn literal(mapping: &Mapping, value: Option<&str>) -> Result<String, String>
                          places and a magnitude below about 1.7e29",
                         value, scale
                     ),
-                    None => format!(
-                        "NUMERIC {} cannot be carried over exactly: this engine's NUMERIC carries at \
-                         most 38 digits and 38 decimal places",
-                        value
-                    ),
+                    None => format!("NUMERIC {} cannot be carried over: it is not a number", value),
                 })
             }
         }
@@ -783,12 +780,14 @@ mod tests {
     /// zero by the insert path, which then reports success.
     #[test]
     fn values_the_engine_would_silently_zero_are_refused() {
-        assert!(
-            lit("numeric", "0.123456789012345678901234567890123456789").is_err(),
-            "39 decimal places: past what a NUMERIC cell holds"
+        // Past 38 digits or places too: the column keeps such a value in its
+        // row's tail (`wide_numeric`).
+        assert_eq!(
+            lit("numeric", "0.123456789012345678901234567890123456789").unwrap(),
+            "'0.123456789012345678901234567890123456789'"
         );
         assert!(lit("numeric", "NaN").is_err());
-        assert!(lit("numeric", "1e40").is_err(), "past the DECIMAL range");
+        assert_eq!(lit("numeric", "1e40").unwrap(), "'1e40'");
         assert!(lit("uuid", "not-a-uuid").is_err());
         assert!(lit("inet", "garbage").is_err());
         assert!(lit("timestamptz", "infinity").is_err());

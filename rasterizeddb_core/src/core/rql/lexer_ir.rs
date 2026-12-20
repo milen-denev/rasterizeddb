@@ -69,6 +69,15 @@ fn value_to_mb_scaled(
     // as written, every digit and its display scale.
     if *db_type == DbType::DECIMAL && own_scale && !value_str.trim().eq_ignore_ascii_case("NULL") {
         let cell = crate::core::value_codec::own_scale_cell_any(value_str)?;
+        // A declared `NUMERIC(p, s)` past 38 digits keeps its values so too,
+        // held to the declaration.
+        let cell = match crate::core::value_codec::hold_declared_numeric(cell, scale, precision) {
+            Ok(cell) => cell,
+            Err(reason) => {
+                REFUSAL.with(|r| *r.borrow_mut() = Some(reason));
+                return None;
+            }
+        };
         let mut mb = MEMORY_POOL.acquire(cell.len());
         mb.into_slice_mut().copy_from_slice(&cell);
         return Some(mb);
