@@ -6,7 +6,6 @@
 
 use super::correlated_subquery_tests::pg_rows;
 use super::owner_tests::{ok, send, session};
-use super::*;
 
 const BIG: &str = "123456789012345678901234567890123456789012345.6789";
 const EXP_M83: &str = "0.0000000000000000000000000000000000008985825944049381";

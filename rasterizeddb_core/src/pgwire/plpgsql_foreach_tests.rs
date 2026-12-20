@@ -3,7 +3,6 @@
 
 use super::correlated_subquery_tests::pg_rows;
 use super::owner_tests::{ok, send, session};
-use super::*;
 
 fn texts(rows: Vec<Vec<Option<String>>>) -> Vec<String> {
     rows.into_iter()

@@ -3324,6 +3324,24 @@ pub fn refusal_for_column(field: &crate::core::row::schema::SchemaField, value: 
     {
         return old_numeric_refusal(&double_quoted(text), &field.name);
     }
+    // A declared `numeric(p, s)` holds 38 digits here, its `s` places among
+    // them, whatever larger precision it declares: a value whose integer
+    // digits leave no room says so, not that it has too many places.
+    if field.db_type == crate::core::db_type::DbType::DECIMAL
+        && let Some(places) = field.scale
+        && text.parse::<f64>().is_ok()
+        && !text.contains(['e', 'E'])
+    {
+        let whole = text.trim_start_matches(['-', '+']).split('.').next().unwrap_or("").trim_start_matches('0');
+        if whole.len() + places as usize > 38 {
+            return format!(
+                "numeric value {} needs more than the 38 digits column \"{}\" holds here with its {} decimal places (not supported)",
+                double_quoted(text),
+                field.name,
+                places
+            );
+        }
+    }
     // The declared type: a `json` column's refusal names `json`, not the
     // text it is stored as.
     format!("{} for column \"{}\"", refusal_message(&field.literal_type(), value), field.name)
