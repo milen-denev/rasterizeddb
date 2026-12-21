@@ -726,6 +726,7 @@ async fn export(
             let ids: Vec<u64> = groups.iter().map(|g| g.id).collect();
             let dropped = owner::under(&database.transactions, tx, OwnerKind::Block, store::drop_these(&from, &visibility, tx, &ids)).await;
             tri!(dropped.map_err(io_failure));
+            store::reclaim_soon(from.clone());
         } else {
             let tag = tri!(run_internal(database, state, &format!("DELETE FROM {}", quote_ident(table))).await?.map_err(engine));
             if tag_count(&tag) != rows {

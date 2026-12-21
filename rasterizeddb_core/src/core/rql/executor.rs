@@ -29074,14 +29074,15 @@ async fn execute_with_need_inner(
             let _ahead = (depth == 0 && !referenced && !returning_wanted && self_references.is_empty() && !table.schema.special.is_column_only())
                 .then(|| crate::core::mvcc::commit_ahead::arm(tx))
                 .flatten();
-            match table
-                .delete_rows_as_of(
+            match crate::core::row::table::delete_rows_routed(
+                    &table,
                     &delete_plan.where_clause,
                     delete_plan.query_row_fetch,
                     None,
                     tx,
                     statement_visibility,
                     returning_wanted.then_some(&mut before),
+                    delete_plan.written.as_ref(),
                 )
                 .await
             {
@@ -29709,7 +29710,7 @@ async fn execute_partitioned_delete(
             return ddl_error(&e);
         }
     };
-    let crate::core::rql::lexer_dr::DeleteRow { where_clause, query_row_fetch, .. } = delete_plan;
+    let crate::core::rql::lexer_dr::DeleteRow { where_clause, query_row_fetch, written, .. } = delete_plan;
     // Referencing rows first (phase 3 P4), as the plain arm deals with them:
     // one snapshot for the statement when a foreign key points here, the
     // keys the routed partitions are about to lose read under it, their
@@ -29748,11 +29749,10 @@ async fn execute_partitioned_delete(
         // As for an UPDATE: nothing after a lone partition's write.
         depth == 0 && !referenced && !returning_wanted && self_references.is_empty(),
         |part, visibility, collecting| {
-            let (fetch, where_clause) = (query_row_fetch.clone(), &where_clause);
+            let (fetch, where_clause, written) = (query_row_fetch.clone(), &where_clause, written.as_ref());
             async move {
                 let mut before = Vec::new();
-                let n = part
-                    .delete_rows_as_of(where_clause, fetch, None, tx, visibility, collecting.then_some(&mut before))
+                let n = crate::core::row::table::delete_rows_routed(&part, where_clause, fetch, None, tx, visibility, collecting.then_some(&mut before), written)
                     .await?;
                 Ok((n, before))
             }

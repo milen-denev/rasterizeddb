@@ -954,3 +954,47 @@ fn to_literal(s: &Scalar, ty: Ty, db: &DbType) -> Expr {
     }
     l
 }
+
+/// The rows of column-only `table`'s row groups, as `visibility` sees them,
+/// that `where_sql` (the condition of a `DELETE`) is true for: each group
+/// that holds any, with a flag a row. The rows outside the groups are not
+/// looked at. The condition is the columnar engine's to compute, whether or
+/// not the engine answers queries ([`enabled`]): no other executor reads the
+/// groups.
+pub async fn matching_rows(
+    table: Arc<crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>>,
+    where_sql: &str,
+    alias: Option<&str>,
+    visibility: &Visibility,
+) -> Result<Vec<(std::sync::Arc<crate::core::columnar::group::GroupMeta>, Vec<bool>)>, String> {
+    let name = table.schema.name.clone();
+    let alias = alias.map(|a| format!(" AS {a}")).unwrap_or_default();
+    let sql = format!("SELECT 1 FROM {}{alias} WHERE {where_sql}", crate::core::rql::views::quote_ident(&name));
+    let of = name.clone();
+    let refused = move |why: &str| format!("0A000: DELETE … WHERE on column-only table \"{of}\" is not supported for this condition: {why}");
+    let q = super::sql::parse_query(&sql).map_err(|e| refused(&e))?;
+    let wanted = plan::wanted_columns(&q);
+    let Some(meta) = load_meta(&name.clone(), table, wanted.as_ref(), visibility, false).await? else {
+        return Err(refused("it reads a type the columnar engine does not compute in, or too many rows wait outside the row groups"));
+    };
+    let mut catalog = Catalog::new();
+    catalog.insert(name.clone(), std::sync::Arc::new(meta));
+    let handle = tokio::runtime::Handle::current();
+    let joined = tokio::task::spawn_blocking(move || {
+        let ctx = run::Ctx::new(handle);
+        let mut q = q;
+        let planner = Planner { catalog: &catalog, wanted };
+        prepare(&mut q, &[], &planner, &ctx).map_err(|e| refused(&e))?;
+        let planned = planner.query(&q, &[]).map_err(|e| refused(&e))?;
+        let plan = finished(planned.plan, &ctx, false);
+        run::matching(&plan, &ctx).map_err(|e| {
+            if e.contains(crate::core::rql::expr::PAST_38_DIGITS) || e.starts_with("its condition") {
+                refused(&e)
+            } else {
+                e
+            }
+        })
+    })
+    .await;
+    joined.unwrap_or_else(|e| Err(format!("columnar engine: {e}")))
+}

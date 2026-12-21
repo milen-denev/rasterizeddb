@@ -848,7 +848,16 @@ async fn freeze_one<S: StorageIO>(table: &Table<S>, all: bool) -> io::Result<(us
 
 /// Bytes of dropped groups a segment file may hold before the live ones are
 /// moved together: a quarter of what those have, and these at least.
-const WASTE: u64 = 64 << 20;
+const WASTE: u64 = 4 << 20;
+
+/// Whether the segment file holds enough room of groups no longer kept for
+/// [`tidy`] to move the others together.
+fn wasted(state: &State) -> bool {
+    // With no group left, all of it.
+    let live: u64 = state.live().iter().map(|g| g.seg_len).sum();
+    let waste = state.segment_end.saturating_sub(live);
+    waste > (live / 4).max(WASTE) || (state.live().is_empty() && waste > 0)
+}
 
 /// Moves the last groups of the segment file into the room dropped ones left
 /// before them, and cuts the file behind what is then the last. Only while
@@ -859,10 +868,6 @@ async fn tidy<S: StorageIO>(table: &Table<S>) -> io::Result<()> {
         return Ok(());
     }
     let io_schema = &table.io_schema;
-    let wasted = |state: &State| {
-        let live: u64 = state.live().iter().map(|g| g.seg_len).sum();
-        state.segment_end.saturating_sub(live) > (live / 4).max(WASTE)
-    };
     {
         let mut state = table.columnar_changes.state.lock().await;
         state.load(table).await?;
@@ -1109,6 +1114,108 @@ pub async fn move_back<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result<u6
     }
     drop_these(table, &visibility, tx, &ids).await?;
     Ok(moved)
+}
+
+/// `DELETE … WHERE` of column-only `table`'s row groups, as `tx`: each
+/// group `visibility` (the statement's snapshot) sees that holds a row
+/// `where_sql` is true for is dropped, and its other rows are written as new
+/// groups, both as `tx`: a snapshot that sees `tx` committed reads the new
+/// groups, any other the old. The rows of the row files are not looked at
+/// (the caller deletes there). How many rows went.
+pub async fn delete_where(
+    table: &Arc<Table<crate::core::storage_providers::backend::DbStorageProvider>>,
+    where_sql: &str,
+    alias: Option<&str>,
+    visibility: &Visibility,
+    tx: u64,
+) -> io::Result<u64> {
+    use crate::core::row::row::{ColumnWritePayload, RowWrite};
+    use crate::memory_pool::MEMORY_POOL;
+    if !table.schema.special.is_column_only() {
+        return Ok(0);
+    }
+    // No freeze adds groups between the reading and the writing.
+    let lock = freeze_lock(&table.io_schema.get_name());
+    let _held = lock.lock().await;
+    let hits = super::exec::matching_rows(table.clone(), where_sql, alias, visibility).await.map_err(|e| {
+        if e.starts_with("0A000") {
+            io::Error::new(io::ErrorKind::Unsupported, e)
+        } else {
+            io::Error::other(e)
+        }
+    })?;
+    if hits.is_empty() {
+        return Ok(0);
+    }
+    let live = group_fields(&table.schema.fields);
+    #[cfg(feature = "logical_replication")]
+    let stream = table.stream_database().filter(|db| crate::core::cdc::streams(*db, &table.schema.name));
+    let block = |bytes: &[u8]| {
+        let mut b = MEMORY_POOL.acquire(bytes.len());
+        b.into_slice_mut().copy_from_slice(bytes);
+        b
+    };
+    let mut made: Vec<Encoded> = Vec::new();
+    let mut ids = Vec::with_capacity(hits.len());
+    let mut gone = 0u64;
+    let mut cell = Vec::new();
+    for (g, hit) in &hits {
+        let bytes = read_group(&table.io_schema, g).await?;
+        // A column the group was written without reads NULL.
+        let mut columns: Vec<Option<Column>> = Vec::with_capacity(live.len());
+        for (f, _) in &live {
+            columns.push(match g.fields.iter().position(|o| *o == f.write_order) {
+                Some(k) => Some(group::decode_column(&bytes, &g.columns[k]).map_err(io::Error::other)?),
+                None => None,
+            });
+        }
+        let mut loading = Loading::new(&**table);
+        for (i, hit) in hit.iter().enumerate().take(g.rows as usize) {
+            if *hit {
+                gone += 1;
+                // A change stream is told of each row that goes, as by a
+                // DELETE of the row files; of none that stays.
+                #[cfg(feature = "logical_replication")]
+                if let Some(db) = stream {
+                    let mut old = Vec::with_capacity(live.len());
+                    for ((f, class), column) in live.iter().zip(&columns) {
+                        let mut c = Vec::new();
+                        if column.as_ref().is_some_and(|column| chunk_cell(*class, column, i, &mut c)) {
+                            old.push((f.write_order as u32, f.db_type.to_byte(), c));
+                        }
+                    }
+                    crate::core::cdc::record(db, tx, crate::core::cdc::Raw::Delete { table: table.schema.name.clone(), old });
+                }
+                continue;
+            }
+            let mut row = RowWrite { columns_writing_data: smallvec::SmallVec::with_capacity(live.len()) };
+            for ((f, class), column) in live.iter().zip(&columns) {
+                cell.clear();
+                let present = column.as_ref().is_some_and(|column| chunk_cell(*class, column, i, &mut cell));
+                row.columns_writing_data.push(ColumnWritePayload {
+                    data: if present { block(&cell) } else { crate::memory_pool::MemoryBlock::default() },
+                    write_order: f.write_order as u32,
+                    column_type: if present { f.db_type.physical() } else { DbType::NULL },
+                    size: f.size,
+                });
+            }
+            loading.push(&row)?;
+            if loading.full() {
+                made.extend(std::mem::replace(&mut loading, Loading::new(&**table)).encode()?);
+            }
+        }
+        made.extend(loading.encode()?);
+        ids.push(g.id);
+    }
+    // The old groups first: one another transaction is dropping is this
+    // statement's serialization failure, before anything is written. Their
+    // rows reach a change stream above, those that went.
+    #[cfg(feature = "logical_replication")]
+    crate::core::cdc::unstreamed(drop_these(&**table, visibility, tx, &ids)).await?;
+    #[cfg(not(feature = "logical_replication"))]
+    drop_these(&**table, visibility, tx, &ids).await?;
+    add(&**table, made, tx, false).await?;
+    Ok(gone)
 }
 
 fn chunk_cell(class: Class, column: &Column, i: usize, out: &mut Vec<u8>) -> bool {
@@ -1428,6 +1535,7 @@ pub async fn sweep_before_forget(
 /// A column-only table's rows are moved by a transaction of the server's
 /// own ([`move_waiting`]), not by a freeze.
 async fn move_tail<S: StorageIO>(table: &Table<S>) -> io::Result<Frozen> {
+    forget_gone(table).await?;
     tidy(table).await?;
     Ok(Frozen::default())
 }
@@ -1571,6 +1679,104 @@ pub fn refreeze_soon(table: Arc<Table<crate::core::storage_providers::backend::D
             log::error!("columnar: background freeze of {} failed: {e}", table.schema.name);
         }
         REFREEZING.lock().remove(&key);
+    });
+}
+
+/// Forgets the row groups of column-only `table` that no snapshot reads any
+/// more: those whose drop committed before every transaction still running
+/// began, and those a transaction that came to nothing added. What they took
+/// of the segment file is then [`tidy`]'s to give back, not only when the
+/// sweep before the status log forgets runs ([`sweep_only`]). How many
+/// dropped groups are left to forget later.
+async fn forget_gone<S: StorageIO>(table: &Table<S>) -> io::Result<usize> {
+    if !table.schema.special.is_column_only() {
+        return Ok(0);
+    }
+    let _gate = table.compaction_gate.read().await;
+    if table.is_retired() {
+        return Ok(0);
+    }
+    let horizon = table.version_horizon();
+    let mut state = table.columnar_changes.state.lock().await;
+    state.load(table).await?;
+    let usable = |tx: u64| tx != NO_TX && tx != FROZEN_TX;
+    let mut gone = Vec::new();
+    let mut left = 0;
+    for g in state.live() {
+        let dead = (usable(g.created_tx) && horizon.aborted(g.created_tx))
+            || g.dropped_tx.is_some_and(|by| usable(by) && horizon.is_reclaimable(false, g.created_tx, by));
+        if dead {
+            gone.push(g.id);
+        } else if g.dropped_tx.is_some_and(|by| !horizon.aborted(by)) {
+            left += 1;
+        }
+    }
+    if gone.is_empty() {
+        return Ok(left);
+    }
+    // That the drops committed is on disk before their groups are forgotten.
+    crate::core::vacuum::outcome_barrier(&**table.io_pointers()?, &horizon)?;
+    let records: Vec<u8> = gone.iter().flat_map(|id| group::drop_record(*id, NO_TX)).collect();
+    state.write(&table.io_schema, &records, &[]).await?;
+    state.groups.get_or_insert_default().retain(|g| !gone.contains(&g.id));
+    state.moved.retain(|id| !gone.contains(id));
+    Ok(left)
+}
+
+/// How long `table`'s segment file is, as its groups are kept: for tests.
+#[cfg(test)]
+pub async fn segment_end<S: StorageIO>(table: &Table<S>) -> u64 {
+    let mut state = table.columnar_changes.state.lock().await;
+    state.load(table).await.expect("the groups load");
+    state.segment_end
+}
+
+/// The tables whose dropped row groups a task is giving back.
+static RECLAIMING: LazyLock<parking_lot::Mutex<std::collections::HashSet<String>>> = LazyLock::new(Default::default);
+
+/// After row groups of column-only `table` were dropped (a `DELETE`, an
+/// export that drains): forgets them once no snapshot reads them, and moves
+/// the others together to give their room back ([`forget_gone`], [`tidy`]),
+/// trying again, less and less often, while a transaction still holds them
+/// or a query reads the file. `RDB_COLUMNAR_RECLAIM=0` leaves it to the next
+/// load and to the sweep.
+pub fn reclaim_soon(table: Arc<Table<crate::core::storage_providers::backend::DbStorageProvider>>) {
+    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("RDB_COLUMNAR_RECLAIM").map_or(true, |v| v != "0"));
+    if !*ON || !table.schema.special.is_column_only() {
+        return;
+    }
+    let key = table.io_schema.get_name();
+    if !RECLAIMING.lock().insert(key.clone()) {
+        return;
+    }
+    tokio::spawn(async move {
+        let mut wait = std::time::Duration::from_millis(200);
+        for _ in 0..60 {
+            tokio::time::sleep(wait).await;
+            wait = (wait * 2).min(std::time::Duration::from_secs(120));
+            if table.is_retired() {
+                break;
+            }
+            let left = match forget_gone(&*table).await {
+                Ok(left) => left,
+                Err(e) => {
+                    log::warn!("columnar: dropped row groups of {} could not be forgotten: {e}", table.schema.name);
+                    break;
+                }
+            };
+            if let Err(e) = tidy(&*table).await {
+                log::warn!("columnar: row groups of {} could not be moved together: {e}", table.schema.name);
+                break;
+            }
+            let more = {
+                let mut state = table.columnar_changes.state.lock().await;
+                state.load(&*table).await.is_ok() && wasted(&state)
+            };
+            if left == 0 && !more {
+                break;
+            }
+        }
+        RECLAIMING.lock().remove(&key);
     });
 }
 

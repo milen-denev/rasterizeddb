@@ -620,6 +620,48 @@ fn shell_refusal(name: &str) -> std::io::Error {
     )
 }
 
+/// A `DELETE` of `table`'s rows, as [`Table::delete_rows_as_of`]: that of
+/// a column-only table with a condition too, which takes the rows it holds
+/// for out of the row groups (each group that holds one made again without
+/// them, [`crate::core::columnar::store::delete_where`]) and out of the row
+/// files. `written` is the condition as the statement spells it, and the
+/// alias the table goes by in it ([`crate::core::rql::lexer_dr::DeleteRow`]).
+pub async fn delete_rows_routed(
+    table: &Arc<Table<crate::core::storage_providers::backend::DbStorageProvider>>,
+    where_clause: &str,
+    query_row_fetch: RowFetch,
+    limit: Option<u64>,
+    deleted_by: TxId,
+    visibility: Option<Visibility>,
+    collect: Option<&mut Vec<Row>>,
+    written: Option<&(String, Option<String>)>,
+) -> Result<u64> {
+    #[cfg(feature = "columnar")]
+    if table.schema.special.is_column_only()
+        && !where_clause.trim().is_empty()
+        && limit.is_none()
+        && collect.is_none()
+        && let Some((condition, alias)) = written
+    {
+        table.data()?;
+        crate::core::ledger_hooks::admit_io(&table.schema, crate::core::ledger_hooks::WriteKind::Delete)?;
+        let seen = visibility.clone().unwrap_or_else(|| table.visibility_for(deleted_by));
+        let groups = crate::core::columnar::store::delete_where(table, condition, alias.as_deref(), &seen, deleted_by).await?;
+        let rows = table.delete_rows_stamping(where_clause, query_row_fetch, limit, deleted_by, visibility, None).await?;
+        if groups > 0 {
+            crate::core::columnar::store::reclaim_soon(table.clone());
+        }
+        return Ok(groups + rows);
+    }
+    let n = table.delete_rows_as_of(where_clause, query_row_fetch, limit, deleted_by, visibility, collect).await?;
+    // The row groups a DELETE of every row dropped give their room back.
+    #[cfg(feature = "columnar")]
+    if n > 0 && table.schema.special.is_column_only() {
+        crate::core::columnar::store::reclaim_soon(table.clone());
+    }
+    Ok(n)
+}
+
 impl<S: StorageIO> Table<S> {
     /// The table's row storage, or an error on a partition shell.
     ///
@@ -7544,7 +7586,7 @@ impl<S: StorageIO> Table<S> {
         #[cfg(feature = "columnar")]
         if self.schema.special.is_column_only() {
             if !where_clause.trim().is_empty() || limit.is_some() || collect.is_some() {
-                return Err(column_only_refusal(&self.schema.name, "DELETE of some of its rows, or with RETURNING,").into());
+                return Err(column_only_refusal(&self.schema.name, "DELETE with RETURNING or a LIMIT,").into());
             }
             let seen = visibility.clone().unwrap_or_else(|| self.visibility_for(deleted_by));
             let groups = crate::core::columnar::store::drop_all(self, &seen, deleted_by).await?;

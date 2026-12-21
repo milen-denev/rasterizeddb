@@ -144,7 +144,7 @@ async fn a_column_only_table_refuses_what_changes_a_row() {
     copy_of(&db, &mut s, "ro", "rr", "column_only").await;
     for sql in [
         "UPDATE ro SET qty = 1 WHERE id = 5",
-        "DELETE FROM ro WHERE id = 5",
+        "DELETE FROM ro WHERE id = 5 RETURNING id",
         "CREATE INDEX ro_k ON ro (k)",
         "ALTER TABLE ro ADD COLUMN z INT NOT NULL DEFAULT 4",
         "ALTER TABLE ro ADD COLUMN z INT DEFAULT 4",
@@ -1853,4 +1853,129 @@ async fn sorts_and_windows_past_the_room_answer_as_a_row_table() {
             assert!(after > before, "{t}: nothing went to a file: {q}");
         }
     }
+}
+
+/// Runs `sql` and gives its CommandComplete tag, or the error.
+async fn tag(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<String, String> {
+    use tokio::io::AsyncReadExt;
+    Box::pin(execute_recorded(db, &mut s.state, &mut s.server, sql, &[], false, None)).await.unwrap();
+    loop {
+        let kind = s.client.read_u8().await.unwrap();
+        let len = s.client.read_i32().await.unwrap() as usize;
+        let mut body = vec![0u8; len - 4];
+        s.client.read_exact(&mut body).await.unwrap();
+        match kind {
+            b'C' => return Ok(String::from_utf8_lossy(&body).trim_end_matches('\0').to_string()),
+            b'E' => return Err(String::from_utf8_lossy(&body).to_string()),
+            _ => {}
+        }
+    }
+}
+
+/// `DELETE … WHERE` on a column-only table: the rows the condition holds for
+/// go, out of its row groups and out of its row files, the rest stay, the
+/// count is that of a row table's, and a block that is rolled back keeps them
+/// all. Over a column-only analytics table by month with a uuid tenant, a
+/// continuous view of it follows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_with_a_condition_takes_its_rows_out_of_a_column_only_table() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    fill(&db, &mut s, "dr", 9_000, 3).await;
+    copy_of(&db, &mut s, "do_", "dr", "column_only").await;
+    // Rows that wait in the row files too.
+    for i in 9_000..9_012 {
+        for t in ["dr", "do_"] {
+            ok(&db, &mut s, &format!("INSERT INTO {t} VALUES {}", row(i, 3))).await;
+        }
+    }
+    let gone = [
+        "grp = 3",
+        "note IS NULL AND qty > 20",
+        "id = 4243",
+        "id = 9005",
+        "d < DATE '2024-02-01' OR name LIKE 'name 1%'",
+        "price > 100000",
+        "flag = 'R' AND f BETWEEN 100 AND 400",
+    ];
+    for (n, cond) in gone.iter().enumerate() {
+        if n == 2 {
+            // Undone, nothing is gone.
+            ok(&db, &mut s, "BEGIN").await;
+            tag(&db, &mut s, &format!("DELETE FROM do_ WHERE {cond}")).await.unwrap();
+            ok(&db, &mut s, "ROLLBACK").await;
+        }
+        let want = tag(&db, &mut s, &format!("DELETE FROM dr WHERE {cond}")).await.unwrap();
+        let got = tag(&db, &mut s, &format!("DELETE FROM do_ WHERE {cond}")).await.unwrap();
+        assert_eq!(got, want, "{cond}");
+        alike(&db, &mut s, "dr", &["do_"], &QUERIES[..8]).await;
+    }
+    // By an alias.
+    let want = tag(&db, &mut s, "DELETE FROM dr AS x WHERE x.grp = 5 AND x.note IS NOT NULL").await.unwrap();
+    assert_eq!(tag(&db, &mut s, "DELETE FROM do_ x WHERE x.grp = 5 AND x.note IS NOT NULL").await.unwrap(), want);
+    alike(&db, &mut s, "dr", &["do_"], &QUERIES[..8]).await;
+    assert!(failed(&db, &mut s, "DELETE FROM do_ WHERE id = 5 RETURNING id").await.contains("not supported"));
+
+    let columns = "ts TIMESTAMPTZ NOT NULL, tenant_id UUID NOT NULL, class_uid INT, n INT";
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE eb ({columns}) WITH (partition_interval = '1 month', column_only_after = '0')")).await;
+    ok(&db, &mut s, &format!("CREATE TABLE er ({columns})")).await;
+    let load = "SELECT TIMESTAMPTZ '2026-10-20 00:00:00+00' + (i * 1907 || ' seconds')::interval, \
+                ('00000000-0000-4000-8000-' || lpad((i % 7)::text, 12, '0'))::uuid, i % 5, i FROM generate_series(1, 6000) i";
+    for t in ["eb", "er"] {
+        ok(&db, &mut s, &format!("INSERT INTO {t} {load}")).await;
+    }
+    ok(&db, &mut s, "CREATE MATERIALIZED VIEW eb_h WITH (refresh = 'continuous') AS SELECT time_bucket('1 hour', ts) AS h, tenant_id, count(*) AS c, sum(n) AS total FROM eb GROUP BY 1, 2").await;
+    ok(&db, &mut s, "REFRESH MATERIALIZED VIEW eb_h").await;
+    let view = "SELECT h, tenant_id, c, total FROM eb_h ORDER BY 1, 2";
+    let source = "SELECT time_bucket('1 hour', ts), tenant_id, count(*), sum(n) FROM {t} GROUP BY 1, 2 ORDER BY 1, 2";
+    for tenant in ["00000000-0000-4000-8000-000000000003", "00000000-0000-4000-8000-000000000005"] {
+        let want = tag(&db, &mut s, &format!("DELETE FROM er WHERE tenant_id = '{tenant}'")).await.unwrap();
+        let got = tag(&db, &mut s, &format!("DELETE FROM eb WHERE tenant_id = '{tenant}'")).await.unwrap();
+        assert_eq!(got, want, "{tenant}");
+        assert_ne!(want, "DELETE 0");
+        let rows = pg_rows(&db, &mut s, &source.replace("{t}", "er")).await;
+        assert_eq!(pg_rows(&db, &mut s, &source.replace("{t}", "eb")).await, rows, "{tenant}");
+        assert_eq!(pg_rows(&db, &mut s, view).await, rows, "{tenant}: the view");
+        assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM eb WHERE tenant_id = '{tenant}'")).await, "0");
+    }
+}
+
+/// Row groups a `DELETE … WHERE` dropped give their room in the segment file
+/// back once no snapshot reads them, without waiting for the sweep; and so do
+/// those a `DELETE` of every row dropped, all of it.
+#[tokio::test(flavor = "multi_thread")]
+async fn deleted_rows_give_their_room_back() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE rg (id BIGINT NOT NULL, t TEXT NOT NULL) USING column_only").await;
+    for c in 0..3 {
+        ok(&db, &mut s, &format!(
+            "INSERT INTO rg SELECT i, repeat(md5(i::text), 8) FROM generate_series({}, {}) i", c * 20_000 + 1, c * 20_000 + 20_000)).await;
+    }
+    let Some(crate::core::database::relation::Relation::Plain(table)) = db.relation("rg") else { panic!("rg") };
+    let end = || crate::core::columnar::store::segment_end(&table);
+    let before = end().await;
+    assert!(before > 8 << 20, "{before}");
+    assert_eq!(tag(&db, &mut s, "DELETE FROM rg WHERE id % 3 <> 0").await.unwrap(), "DELETE 40000");
+    let mut after = before;
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        after = end().await;
+        if after < before / 2 {
+            break;
+        }
+    }
+    assert!(after < before / 2, "{before} -> {after}");
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM rg").await, "20000");
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM rg WHERE id % 3 <> 0").await, "0");
+    assert_eq!(one(&db, &mut s, "SELECT sum(length(t)) FROM rg").await, "5120000");
+    ok(&db, &mut s, "DELETE FROM rg").await;
+    for _ in 0..100 {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        if end().await == 0 {
+            break;
+        }
+    }
+    assert_eq!(end().await, 0);
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM rg").await, "0");
 }

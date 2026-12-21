@@ -4699,3 +4699,72 @@ fn finish_groups(total: Partial, keys: &[BE], aggs: Folds<'_>) -> Result<Batch, 
     }
     Ok(Batch::new(cols, groups))
 }
+
+/// For `DELETE … WHERE` on a column-only table: of `plan`, a filtered read
+/// of one table (`SELECT 1 FROM t WHERE …`, planned), the rows of each of
+/// its frozen groups the condition is true for, a flag a row, by group;
+/// groups with none are left out, and so are the rows outside groups.
+pub(super) fn matching(plan: &Plan, ctx: &Ctx) -> Result<Vec<(std::sync::Arc<crate::core::columnar::group::GroupMeta>, Vec<bool>)>, String> {
+    let mut node = plan;
+    while let Plan::Project { input, .. } = node {
+        node = input;
+    }
+    let mut preds: Vec<&BE> = Vec::new();
+    while let Plan::Filter { input, pred } = node {
+        preds.push(pred);
+        node = input;
+    }
+    let Plan::Scan { table, cols, filter } = node else {
+        return Err("its condition is not one the columnar engine tests a row at a time".into());
+    };
+    let seg = segment(table, ctx);
+    let shape = node.shape();
+    let emit: Emit = shape.iter().enumerate().map(|(i, (_, db))| (i, db.clone())).collect();
+    let mut conds: Vec<&BE> = filter.iter().collect();
+    conds.extend(preds);
+    let mut out = Vec::new();
+    for g in &table.groups {
+        // (Rows outside the groups are the row files', deleted there.)
+        if g.made.is_some() {
+            continue;
+        }
+        if g.gone.is_some() {
+            return Err("a row group has rows changed since it was made".into());
+        }
+        if filter.as_ref().is_some_and(|f| pruned(f, g, table, cols)) {
+            continue;
+        }
+        let rows = g.rows as usize;
+        let b = if cols.is_empty() {
+            Batch::new(Vec::new(), rows)
+        } else {
+            let opened = open_group(table, cols, &seg, g, ctx)?;
+            let mut pieces = Vec::new();
+            scan_group(table, cols, &[], &[], &emit, &opened, (0, rows), &mut |b| {
+                pieces.push(b);
+                Ok(())
+            })?;
+            Batch::concat(pieces, &shape)
+        };
+        if b.rows != rows {
+            return Err(format!("{}: a row group read {} rows of its {rows}", table.name, b.rows));
+        }
+        let mut hit = vec![true; rows];
+        for c in &conds {
+            let m = mask_of(&*eval_col(c, &b)?)?;
+            match m.len() {
+                1 if rows != 1 => {
+                    if !m[0] {
+                        hit.fill(false);
+                    }
+                }
+                n if n == rows => hit.iter_mut().zip(m).for_each(|(h, m)| *h &= m),
+                n => return Err(format!("{}: a condition gave {n} values for {rows} rows", table.name)),
+            }
+        }
+        if hit.iter().any(|h| *h) {
+            out.push((g.meta.clone(), hit));
+        }
+    }
+    Ok(out)
+}
