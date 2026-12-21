@@ -11042,12 +11042,13 @@ where
                     .clone()
                     .unwrap_or_else(|| "failed".to_string())
             });
-        crate::core::query_stats::finish(
+        crate::core::query_stats::finish_coded(
             recording,
             stmt,
             &state.database_name,
             &state.principal.name,
             failure.as_deref(),
+            state.statement_sqlstate.as_deref(),
         );
         result
     }

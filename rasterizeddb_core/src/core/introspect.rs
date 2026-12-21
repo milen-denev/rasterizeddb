@@ -628,6 +628,11 @@ pub fn result_fields(statement: &Introspect) -> Option<Vec<(String, DbType)>> {
             text("statement"),
             // Last, so the columns before it keep their places.
             text("database"),
+            // The latest failure's code and message, empty when none: the
+            // statements a server refused as unsupported (0A000) or could
+            // not parse (42601) are found by these.
+            text("last_sqlstate"),
+            text("last_error"),
         ],
         Introspect::ResetQueryStats => vec![text("result")],
         Introspect::Checks => vec![text("table_name"), text("constraint_name"), text("status"), text("reason"), text("expression")],
@@ -4545,6 +4550,8 @@ fn query_stats(database: &str) -> Result<Vec<Row>, String> {
                 Cell::Text(crate::pg_params::format_timestamp_us(agg.last_seen_unix_us)),
                 Cell::Text(agg.query),
                 Cell::Text(agg.database),
+                Cell::Text(agg.last_sqlstate),
+                Cell::Text(agg.last_error),
             ])
         })
         .collect())
