@@ -127,31 +127,58 @@ fn in_parts<T: Copy + Send + Sync>(rows: Vec<T>, cmp: &(impl Fn(&T, &T) -> Order
 
 /// Rows `x` and `y` by every key.
 fn in_full(cols: &[&Col], keys: &[SortKey], x: usize, y: usize) -> Ordering {
-    for (k, c) in keys.iter().zip(cols) {
-        let nulls = |first: bool| if first == k.nulls_first { Ordering::Less } else { Ordering::Greater };
-        let o = match (c.is_null(x), c.is_null(y)) {
-            (true, true) => Ordering::Equal,
-            (true, false) => nulls(true),
-            (false, true) => nulls(false),
-            (false, false) => {
-                let o = match &c.data {
-                    Data::I64(v) => v[x].cmp(&v[y]),
-                    Data::I128(v) => v[x].cmp(&v[y]),
-                    Data::D64(v, _) => v[x].cmp(&v[y]),
-                    Data::Num(v) => v[x].cmp_value(v[y]),
-                    Data::F64(v) => v[x].total_cmp(&v[y]),
-                    Data::Bool(v) => v[x].cmp(&v[y]),
-                    Data::Str(v) if padded(&c.db) => trim_pad(v.get(x)).cmp(trim_pad(v.get(y))),
-                    Data::Str(v) => v.get(x).cmp(v.get(y)),
-                };
-                if k.desc { o.reverse() } else { o }
-            }
-        };
+    across(cols, x, cols, y, keys)
+}
+
+/// Row `x` of the key columns `a` and row `y` of `b` (of the same keys, from
+/// two batches of one shape) by every key.
+pub fn across<A: AsRef<Col>, B: AsRef<Col>>(a: &[A], x: usize, b: &[B], y: usize, keys: &[SortKey]) -> Ordering {
+    for (k, (c, d)) in keys.iter().zip(a.iter().zip(b)) {
+        let o = by_key(k, c.as_ref(), x, d.as_ref(), y);
         if o != Ordering::Equal {
             return o;
         }
     }
     Ordering::Equal
+}
+
+/// Row `x` of `a` and row `y` of `b` (two batches of one shape) by the keys
+/// that are their columns `at`.
+pub fn across_at(a: &Batch, x: usize, b: &Batch, y: usize, at: &[usize], keys: &[SortKey]) -> Ordering {
+    for (k, i) in keys.iter().zip(at) {
+        let o = by_key(k, &a.cols[*i], x, &b.cols[*i], y);
+        if o != Ordering::Equal {
+            return o;
+        }
+    }
+    Ordering::Equal
+}
+
+/// Row `x` of `c` and row `y` of `d` by one key.
+fn by_key(k: &SortKey, c: &Col, x: usize, d: &Col, y: usize) -> Ordering {
+    let nulls = |first: bool| if first == k.nulls_first { Ordering::Less } else { Ordering::Greater };
+    match (c.is_null(x), d.is_null(y)) {
+        (true, true) => Ordering::Equal,
+        (true, false) => nulls(true),
+        (false, true) => nulls(false),
+        (false, false) => {
+            let o = match (&c.data, &d.data) {
+                (Data::I64(v), Data::I64(w)) => v[x].cmp(&w[y]),
+                (Data::I128(v), Data::I128(w)) => v[x].cmp(&w[y]),
+                (Data::D64(v, s), Data::D64(w, t)) if s == t => v[x].cmp(&w[y]),
+                (Data::D64(v, s), Data::I128(w)) => (v[x] as i128 * dec_mul(*s)).cmp(&w[y]),
+                (Data::I128(v), Data::D64(w, t)) => v[x].cmp(&(w[y] as i128 * dec_mul(*t))),
+                (Data::D64(v, s), Data::D64(w, t)) => (v[x] as i128 * dec_mul(*s)).cmp(&(w[y] as i128 * dec_mul(*t))),
+                (Data::Num(v), Data::Num(w)) => v[x].cmp_value(w[y]),
+                (Data::F64(v), Data::F64(w)) => v[x].total_cmp(&w[y]),
+                (Data::Bool(v), Data::Bool(w)) => v[x].cmp(&w[y]),
+                (Data::Str(v), Data::Str(w)) if padded(&c.db) => trim_pad(v.get(x)).cmp(trim_pad(w.get(y))),
+                (Data::Str(v), Data::Str(w)) => v.get(x).cmp(w.get(y)),
+                _ => super::expr::scalar_cmp(&c.scalar(x), &d.scalar(y), padded(&c.db)).unwrap_or(Ordering::Equal),
+            };
+            if k.desc { o.reverse() } else { o }
+        }
+    }
 }
 
 /// One key column as numbers below `1 << bits` in the key's order, and

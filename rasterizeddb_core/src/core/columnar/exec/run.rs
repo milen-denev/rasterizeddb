@@ -239,12 +239,47 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
             }
             Ok(out)
         }
-        Plan::Sort { input, keys } => {
-            let shape = input.shape();
-            let batches = run(input, ctx)?;
-            let all = Batch::concat(batches, &shape);
-            Ok(vec![sort::sort(&all, keys)?])
-        }
+        Plan::Sort { input, keys } => match to_sort(input, keys, ctx)? {
+            ToSort::Held(batches) => {
+                let all = Batch::concat(batches, &input.shape());
+                Ok(vec![sort::sort(&all, keys)?])
+            }
+            ToSort::Runs(runs) => {
+                let mut out = Vec::new();
+                runs.finish(&mut |b| {
+                    out.push(b);
+                    Ok(())
+                })?;
+                Ok(out)
+            }
+        },
+        // Over more rows than there is room for, the rows written to a file
+        // in parts by their partitions' keys (as a join's side is), and the
+        // functions run over a part at a time, as many at once as there is
+        // room for. A partition is never split between parts.
+        Plan::Window { input, parts, order, funcs } if !parts.is_empty() => match build_side(input, ctx, Vec::new(), parts)? {
+            Side::Whole(batches) => {
+                let all = Batch::concat(batches, &input.shape());
+                Ok(vec![super::window::window(&all, parts, order, funcs)?])
+            }
+            Side::Parts(w) => {
+                let most = (0..w.file.len()).map(|p| w.file.size(p)).map(|(rows, bytes)| rows * 24 + bytes * 4).max().unwrap_or(0);
+                let at_once = (room::left() as usize / (most + (1 << 20))).clamp(1, threads());
+                log::debug!("columnar: a window over {} rows in {} parts, {at_once} at once", w.rows, w.file.len());
+                let made = try_par_on(at_once, (0..w.file.len()).collect(), |part| {
+                    let rows = w.file.whole(part)?;
+                    if rows.rows == 0 {
+                        return Ok(None);
+                    }
+                    let held = (rows.bytes() * 3) as i64;
+                    room::take(held);
+                    let out = super::window::window(&rows, parts, order, funcs);
+                    room::take(-held);
+                    out.map(Some)
+                })?;
+                Ok(made.into_iter().flatten().collect())
+            }
+        },
         Plan::Window { input, parts, order, funcs } => {
             let shape = input.shape();
             let all = Batch::concat(run(input, ctx)?, &shape);
@@ -1129,6 +1164,89 @@ fn build_side(plan: &Plan, ctx: &Ctx, asked: Vec<KeyTest>, keys: &[BE]) -> Resul
         Some(f) => Ok(Side::Parts(f?.done()?)),
         None => Ok(Side::Whole(Vec::new())),
     }
+}
+
+/// The rows of a sort's input: held, or put in order in runs written to
+/// files when there was not room to hold them.
+enum ToSort<'k> {
+    Held(Vec<Batch>),
+    Runs(super::runs::Runs<'k>),
+}
+
+/// The rows of `plan` for a sort by `keys`, gathered as [`build_side`]
+/// gathers a join's: held while there is room, and once there is not, put
+/// in order a stretch at a time and written to files.
+fn to_sort<'k>(plan: &Plan, keys: &'k [super::plan::SortKey], ctx: &Ctx) -> Result<ToSort<'k>, String> {
+    let shape = plan.shape();
+    if !streams(plan) || RAW.load(Ordering::Relaxed) {
+        let made = run(plan, ctx)?;
+        let held: usize = made.iter().map(Batch::bytes).sum();
+        if !room::tight(held) {
+            return Ok(ToSort::Held(made));
+        }
+        let runs = super::runs::Runs::new(shape, keys);
+        for b in made {
+            let bytes = b.bytes();
+            runs.put(b)?;
+            room::take(-(bytes as i64));
+        }
+        return Ok(ToSort::Runs(runs));
+    }
+    let s = stream(plan, ctx, Vec::new())?;
+    let held: Mutex<Vec<Batch>> = Mutex::default();
+    let all_held = AtomicUsize::new(0);
+    let runs: std::sync::OnceLock<super::runs::Runs<'k>> = std::sync::OnceLock::new();
+    let full = AtomicBool::new(false);
+    let put = |b: Batch| runs.get_or_init(|| super::runs::Runs::new(shape.clone(), keys)).put(b);
+    let piece = |make: &dyn Fn(&mut Sink<'_>) -> Result<(), String>| -> Result<(), String> {
+        let (mut mine, mut rows) = (Vec::new(), 0);
+        make(&mut |b| {
+            rows += b.rows;
+            mine.push(b);
+            if rows >= GATHERED && full.load(Ordering::Relaxed) {
+                rows = 0;
+                return put(Batch::concat(std::mem::take(&mut mine), &shape));
+            }
+            Ok(())
+        })?;
+        let all = Batch::concat(mine, &shape);
+        if all.rows == 0 {
+            return Ok(());
+        }
+        if full.load(Ordering::Relaxed) {
+            return put(all);
+        }
+        let bytes = all.bytes();
+        room::take(bytes as i64);
+        held.lock().unwrap_or_else(|e| e.into_inner()).push(all);
+        // Whoever finds there is no more room writes what is held, at once.
+        if room::tight(all_held.fetch_add(bytes, Ordering::Relaxed) + bytes) && !full.swap(true, Ordering::Relaxed) {
+            let was = std::mem::take(&mut *held.lock().unwrap_or_else(|e| e.into_inner()));
+            for b in was {
+                let bytes = b.bytes();
+                put(b)?;
+                room::take(-(bytes as i64));
+            }
+        }
+        Ok(())
+    };
+    try_par((0..s.pieces).collect(), |i| piece(&|sink| (s.make)(i, sink)))?;
+    if let Some(tail) = &s.tail {
+        piece(&|sink| tail(sink))?;
+    }
+    drop(s);
+    let held = held.into_inner().unwrap_or_else(|e| e.into_inner());
+    let bytes: usize = held.iter().map(Batch::bytes).sum();
+    if !full.into_inner() {
+        // Handed on as a result: no longer this operator's to count.
+        room::take(-(bytes as i64));
+        return Ok(ToSort::Held(held));
+    }
+    for b in held {
+        put(b)?;
+    }
+    room::take(-(bytes as i64));
+    Ok(ToSort::Runs(runs.into_inner().unwrap_or_else(|| super::runs::Runs::new(shape, keys))))
 }
 
 /// Every row of `s`, in a file in parts by `keys`. `kind` is the join they

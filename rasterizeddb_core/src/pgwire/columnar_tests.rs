@@ -1816,3 +1816,41 @@ async fn each_partition_copy_is_narrowed_by_its_branch() {
     let narrowed = crate::core::columnar::exec::fallback::NARROWED.load(std::sync::atomic::Ordering::Relaxed) - before;
     assert!(narrowed >= 2, "{narrowed} copies narrowed");
 }
+
+/// ORDER BY and window functions over more rows than there is room for put
+/// rows in order in files and merge them (`columnar::exec::runs`): the
+/// answers are a row table's. The tables' statements act as if little
+/// memory were left (`room::forced_for_tests`). (Results are kept small: a test's answer of
+/// more than about a megabyte stalls its pipe.)
+#[tokio::test(flavor = "multi_thread")]
+async fn sorts_and_windows_past_the_room_answer_as_a_row_table() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    fill(&db, &mut s, "sr", 8_000, 3).await;
+    copy_of(&db, &mut s, "sc", "sr", "columnar").await;
+    copy_of(&db, &mut s, "so", "sr", "column_only").await;
+    let queries = [
+        "SELECT id FROM {t} ORDER BY price DESC, note, id",
+        "SELECT id, left(note, 6), right(name, 2) FROM {t} ORDER BY note NULLS FIRST, id DESC",
+        "SELECT id, substr(name, 2, 3) FROM {t} WHERE flag <> 'N' ORDER BY qty * 2 + id % 7, id",
+        "SELECT id, d FROM {t} ORDER BY d DESC, name, id",
+        "SELECT id, grp, row_number() OVER (PARTITION BY grp ORDER BY id), sum(qty) OVER (PARTITION BY grp ORDER BY id) FROM {t} ORDER BY id",
+        "SELECT id, rank() OVER (PARTITION BY flag, grp % 4 ORDER BY price DESC), lag(price) OVER (PARTITION BY flag, grp % 4 ORDER BY price DESC, id) FROM {t} ORDER BY id",
+    ];
+    for t in ["sc", "so"] {
+        crate::core::columnar::exec::room::forced_for_tests().lock().unwrap().insert(t.to_string());
+    }
+    // A column-only table's statement the engine declined would fail.
+    crate::core::columnar::exec::fallback::refused_for_tests().lock().unwrap().insert("so".to_string());
+    for q in queries {
+        let want: Rows = pg_rows(&db, &mut s, &q.replace("{t}", "sr")).await;
+        assert_eq!(want.len() > 1000, true, "{q}");
+        for t in ["sc", "so"] {
+            let before = crate::core::columnar::exec::room::SPILLED.load(std::sync::atomic::Ordering::Relaxed);
+            let got = pg_rows(&db, &mut s, &q.replace("{t}", t)).await;
+            assert_eq!(got, want, "{t}: {q}");
+            let after = crate::core::columnar::exec::room::SPILLED.load(std::sync::atomic::Ordering::Relaxed);
+            assert!(after > before, "{t}: nothing went to a file: {q}");
+        }
+    }
+}

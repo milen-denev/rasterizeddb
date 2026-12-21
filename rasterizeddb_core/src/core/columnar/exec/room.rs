@@ -111,12 +111,19 @@ pub struct Room {
     /// Where a file of its rows may lie: the database's own directory.
     pub dir: Option<PathBuf>,
     pub spilled: Option<Arc<Spilled>>,
+    /// Acts as if little were left: tests of what goes to files.
+    forced: std::sync::atomic::AtomicBool,
 }
 
 impl Room {
     pub fn new(cancel: Option<Arc<StatementCancel>>, dir: Option<PathBuf>) -> Arc<Room> {
         let spilled = dir.as_deref().map(spilled);
-        Arc::new(Room { cancel, held: AtomicI64::new(0), kept: AtomicI64::new(0), dir, spilled })
+        Arc::new(Room { cancel, held: AtomicI64::new(0), kept: AtomicI64::new(0), dir, spilled, forced: Default::default() })
+    }
+
+    /// From now on as if little were left.
+    pub fn force(&self) {
+        self.forced.store(true, Ordering::Relaxed);
     }
 
     fn add(&self, bytes: i64) {
@@ -208,7 +215,26 @@ pub fn over(bytes: u64) -> bool {
 /// has a good part of what is taken: it is to go on from a file. (One that
 /// holds little would gain nothing by it.)
 pub fn tight(own: usize) -> bool {
-    with(|r| r.left() <= r.most() / 4 && own as u64 >= r.most() / 16).unwrap_or(false)
+    with(|r| r.forced.load(Ordering::Relaxed) && own > 0 || r.left() <= r.most() / 4 && own as u64 >= r.most() / 16).unwrap_or(false)
+}
+
+/// Whether the statement acts as if little were left ([`Room::force`]).
+pub fn forced() -> bool {
+    with(|r| r.forced.load(Ordering::Relaxed)).unwrap_or(false)
+}
+
+/// Tables whose statements act as if little were left ([`Room::force`]),
+/// for tests of what goes to files: only theirs, so tests beside them run
+/// as they would.
+#[cfg(test)]
+pub fn forced_for_tests() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
+    static T: OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    T.get_or_init(Default::default)
+}
+
+/// What this statement could hold were it alone.
+pub fn most() -> u64 {
+    with(Room::most).unwrap_or_else(limit)
 }
 
 /// What may still be held.

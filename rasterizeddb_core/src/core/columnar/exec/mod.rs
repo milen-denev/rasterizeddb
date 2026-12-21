@@ -23,6 +23,7 @@ mod spill;
 pub use pool::quiet;
 mod prune;
 mod rewrite;
+mod runs;
 pub mod run;
 mod sort;
 pub mod value;
@@ -517,6 +518,11 @@ async fn answer_taken(
     let handle = tokio::runtime::Handle::current();
     let sql_owned = sql.to_string();
     let room = room::Room::new(crate::core::cancel::current(), database.location.as_ref().map(std::path::PathBuf::from));
+    // Tests of what goes to files name the tables whose statements do so.
+    #[cfg(test)]
+    if catalog.keys().any(|n| room::forced_for_tests().lock().unwrap().contains(n.as_str())) {
+        room.force();
+    }
     let joined = tokio::task::spawn_blocking(move || {
         crate::idle_trim::columnar_statement();
         room::within(Some(room), move || {
@@ -548,12 +554,15 @@ async fn answer_taken(
             }
             Err(e) => return Some(Err(e)),
         };
-        let mut all = Batch::concat(batches, &shape);
-        for (col, scale) in all.cols.iter_mut().zip(&scales) {
-            value::rescale_out(col, *scale);
-        }
+        // Each batch written out and let go of in turn: the answer is not
+        // held twice over.
         let mut out = vec![2u8];
-        put_rows(&mut out, &all);
+        for mut b in batches {
+            for (col, scale) in b.cols.iter_mut().zip(&scales) {
+                value::rescale_out(col, *scale);
+            }
+            put_rows(&mut out, &b);
+        }
         ANSWERED.fetch_add(1, Ordering::Relaxed);
         Some(Ok(Described { rows: out, fields, scales }))
         })
