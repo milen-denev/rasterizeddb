@@ -7207,6 +7207,11 @@ fn build_aggregate_stage(
             // A term that reads no aggregate would have to move into `WHERE`,
             // which is already split per relation by the time HAVING is seen.
             // Refused rather than dropped: dropping it widens the result.
+            if let Some(column) = split.key_columns.first() {
+                return Err(format!(
+                    "HAVING over a join tests the column '{column}' together with an aggregate (not supported)"
+                ));
+            }
             if let Some(term) = split.row_terms.first() {
                 return Err(format!(
                     "HAVING term '{}' over a join must test an aggregate; move it to WHERE",

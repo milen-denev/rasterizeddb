@@ -722,6 +722,62 @@ pub enum SelectItem {
 /// collides with a real column: a schema cannot hold a name with this prefix.
 pub(crate) const COMPUTED_INPUT_PREFIX: &str = "__agg_";
 
+/// The column aggregate `slot` of a computed expression is read as: its result
+/// type and scale, named `__agg_<slot>`. One place for the computed select item
+/// and the computed `HAVING` condition.
+pub(crate) fn computed_input_field(
+    slot: usize,
+    func: AggFunc,
+    arg: Option<&SchemaField>,
+    arg_expr: Option<&ArgExpression>,
+) -> SchemaField {
+    let ty = func.result_type(arg.map(|f| &f.db_type));
+    let mut synth_field = SchemaField::new(
+        format!("{COMPUTED_INPUT_PREFIX}{slot}"),
+        ty.clone(),
+        ty.get_size(),
+        0,
+        slot as u64,
+        false,
+    );
+    // SUM, MIN and MAX of a `NUMERIC(p, s)` column fold its stored
+    // integers, so their result is at the column's scale; AVG divides at
+    // the engine scale or wider (`AggFunc::decimal_output_scale`). Carried
+    // here so the expression lifts it to the engine scale like a column
+    // read — `MIN(v) + 1` over a `NUMERIC(10,2)` added 1 to 100 as 10^9
+    // to 10^4.
+    if matches!(ty, DbType::DECIMAL) {
+        synth_field.scale = func.synthetic_scale(arg);
+    }
+    // `array_agg(n)` is an array of its argument's type, so an element
+    // of it is one: `(array_agg(n ORDER BY ts DESC))[1]` over a bigint
+    // was described (and sent) as text, and a driver reading an integer
+    // refused the column.
+    if matches!(func, AggFunc::ArrayAgg) && arg_expr.is_none() {
+        if let Some(element) = arg.map(|f| &f.db_type) {
+            if matches!(
+                element,
+                DbType::I16 | DbType::I32 | DbType::I64 | DbType::F32 | DbType::F64 | DbType::BOOL | DbType::INET | DbType::UUID
+            ) {
+                synth_field.set_text_typmod(crate::core::rql::type_modifier::element_typmod(element.to_byte(), None));
+            }
+        }
+    }
+    // MIN and MAX of a `timestamp` (without time zone) column are one
+    // too, so `max(a)::text` has no offset (`expr::yields_timestamp`).
+    if matches!(
+        func,
+        AggFunc::Min | AggFunc::Max
+    ) && ty == DbType::DATETIME
+    {
+        synth_field.without_time_zone = match arg_expr {
+            Some(computed) => crate::core::rql::expr::yields_timestamp(&computed.expr),
+            None => arg.is_some_and(|f| f.without_time_zone),
+        };
+    }
+    synth_field
+}
+
 #[derive(Debug, Clone)]
 pub struct ComputedInput {
     pub func: AggFunc,
@@ -4218,7 +4274,10 @@ impl<'p> Folder<'p> {
                         // A computed key has no scanned column: its bytes come
                         // from evaluating the expression against the row.
                         KeySource::Computed(k) => {
-                            let value = crate::core::rql::expr::eval(&k.expr, row, &k.schema)?;
+                            // Exactly, as the select list computes it: at the
+                            // engine's nine places `GROUP BY c * c` put
+                            // 0.000000000001 in the group of 0.
+                            let value = crate::core::rql::expr::eval_output(&k.expr, row, &k.schema)?;
                             push_computed_key_part(&mut self.key, plain.as_deref_mut(), &value, &k.expr, *document);
                         }
                         KeySource::Column(slot) => push_column_key_part(
@@ -5056,7 +5115,14 @@ fn push_computed_key_part(
     let crate::core::rql::expr::Value::Data { bytes, db_type } = value else {
         return push_key_part(key, plain, None, false);
     };
-    let canonical = crate::core::value_codec::canonical_float_cell(db_type, bytes);
+    // A NUMERIC at the engine's scale is keyed as one carrying its own is:
+    // which of the two an expression gives may differ from row to row.
+    let canonical = match <[u8; 16]>::try_from(bytes.as_slice()) {
+        Ok(cell) if *db_type == DbType::DECIMAL => {
+            Some(crate::core::value_codec::decimal_cell_with_scale(i128::from_le_bytes(cell), DECIMAL_SCALE))
+        }
+        _ => crate::core::value_codec::canonical_float_cell(db_type, bytes),
+    };
     push_key_part(
         key,
         plain.as_deref_mut(),
@@ -5073,7 +5139,7 @@ fn push_computed_key_part(
             let m = i128::from_le_bytes(bytes.as_slice().try_into().ok()?);
             let v = crate::core::rql::pg_numeric::PgNum::new(m, DECIMAL_SCALE)?.round_to(s)?;
             Some(crate::core::value_codec::decimal_cell_with_scale(v.m, v.s))
-        })
+        }).or_else(|| Some(bytes.clone()))
     } else {
         canonical.as_ref().map(|_| bytes.clone())
     };
@@ -5758,13 +5824,20 @@ fn compare(&self, a: &Row, b: &Row) -> std::cmp::Ordering {
 fn having_holds(h: &Having, accs: &[Acc]) -> Result<bool, String> {
     let mut values: Vec<Option<crate::core::rql::having::HValue>> =
         Vec::with_capacity(h.aggregates.len());
+    // The finished cells themselves, for a condition the evaluator reads.
+    let computed = h.cond.is_computed();
+    let mut cells: Vec<Option<Vec<u8>>> = Vec::new();
     for (item, acc) in h.aggregates.iter().zip(accs.iter()) {
         let SelectItem::Aggregate { func, .. } = item else {
             return Err("HAVING reads something that is not an aggregate".to_string());
         };
         let (result_type, scale) = crate::core::rql::having::aggregate_result(item)
             .ok_or("HAVING reads something that is not an aggregate")?;
-        let value = match acc.finish_nullable(*func, &result_type)? {
+        let finished = acc.finish_nullable(*func, &result_type)?;
+        if computed {
+            cells.push(finished.clone());
+        }
+        let value = match finished {
             None => None,
             Some(bytes) => Some(
                 crate::core::rql::having::HValue::from_stored(&bytes, &result_type, scale)
@@ -5776,7 +5849,7 @@ fn having_holds(h: &Having, accs: &[Acc]) -> Result<bool, String> {
     if values.len() != h.aggregates.len() {
         return Err("HAVING aggregates were not all folded".to_string());
     }
-    Ok(h.cond.eval(&values, &compare_values)? == Some(true))
+    Ok(h.cond.eval(&values, &cells, &compare_values)? == Some(true))
 }
 
 /// The fold as it was before `Folder` — a map from key `Vec` to group number,

@@ -4,8 +4,11 @@
 //! tail (`row_pointer::WIDE_NUMERIC_ESCAPE`). Expected answers are
 //! PostgreSQL 18's.
 
+use rclite::Arc;
+
 use super::correlated_subquery_tests::pg_rows;
 use super::owner_tests::{ok, send, session};
+use crate::core::database::Database;
 
 const BIG: &str = "123456789012345678901234567890123456789012345.6789";
 const EXP_M83: &str = "0.0000000000000000000000000000000000008985825944049381";
@@ -230,4 +233,96 @@ async fn a_declared_precision_past_38_digits_holds_its_values() {
     // A declaration of 38 digits or fewer still holds 30 places at most.
     let e = send(&db, &mut s, "CREATE TABLE dz (x numeric(38,35))").await.expect_err("scale 35 of 38");
     assert!(e.contains("at most 30"), "{e}");
+}
+
+/// A WHERE, a grouping key and a HAVING compute a NUMERIC past nine places as
+/// a select list does. Each was cut at nine: `c * c > 0` lost the row of
+/// 0.000001, and `GROUP BY c * c` put it in the group of 0.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_condition_computes_past_nine_places() {
+    // On disk: an in-memory database takes no partitioned table.
+    let dir = tempfile::tempdir().unwrap();
+    let _ = crate::MAX_PERMITS_THREADS.set(4);
+    let _ = crate::BATCH_SIZE.set(512);
+    let _ = crate::core::processor::concurrent_processor::ENABLE_CACHE.set(false);
+    let db = Arc::new(Database::new_named(&dir.path().to_string_lossy(), false, "past_nine").await);
+    let mut s = session(&db);
+    let columns = "(id int primary key, a numeric(20,12), b numeric(10,4), c numeric(12,6), h numeric(38,2), i int)";
+    ok(&db, &mut s, &format!("CREATE TABLE cp {columns}")).await;
+    ok(&db, &mut s, &format!("CREATE TABLE ch {columns} PARTITION BY HASH (id)")).await;
+    for m in 0..4 {
+        ok(&db, &mut s, &format!("CREATE TABLE ch_{m} PARTITION OF ch FOR VALUES WITH (MODULUS 4, REMAINDER {m})")).await;
+    }
+    for t in ["cp", "ch"] {
+        ok(
+            &db,
+            &mut s,
+            &format!(
+                "INSERT INTO {t} VALUES (1, 0.123456789123, 1.5, 0.000001, 1.25, 1), \
+                 (2, 99999999.999999999998, 2, 0.001, 123456789012345678901234567890123456.50, 2), \
+                 (3, -0.000000000001, 3.0001, 3, -1, 3), (4, 0.333333333333, 0, 0, 0, 0), (5, NULL, NULL, NULL, NULL, NULL)"
+            ),
+        )
+        .await;
+        for (cond, want) in [
+            ("c * c > 0", "1,2,3"),
+            ("c * c = 0.000000000001", "1"),
+            ("c * c * c > 0", "1,2,3"),
+            ("a + 0.000000000001 > 0.123456789123", "1,2,4"),
+            ("a * 2 = 0.666666666666", "4"),
+            ("a > 1/3.0", "2"),
+            ("a IN (0.123456789123, 7)", "1"),
+            ("b / 3 > 1.00003333", "3"),
+            ("h + 0.5 = 123456789012345678901234567890123457", "2"),
+            ("h > a", "1,2"),
+            ("a + 1 IS NULL", "5"),
+            ("a + 1 IS NOT NULL", "1,2,3,4"),
+            ("i * 2 IS NULL OR id = 1", "1,5"),
+            ("NOT (a * b IS NULL)", "1,2,3,4"),
+        ] {
+            let got = texts(pg_rows(&db, &mut s, &format!("SELECT id FROM {t} WHERE {cond} ORDER BY id")).await).join(",");
+            assert_eq!(got, want, "{t}: {cond}");
+            let counted = texts(pg_rows(&db, &mut s, &format!("SELECT count(*) FROM {t} WHERE {cond}")).await);
+            assert_eq!(counted, [want.split(',').count().to_string()], "{t}: count {cond}");
+        }
+        for (having, want) in [
+            ("sum(c) * sum(c) > 0", "1,2,3"),
+            ("sum(a) * 0.000000000001 > 0", "1,2,4"),
+            ("sum(a) + 1 IS NULL", "5"),
+            ("max(c) * max(c) = 0.000000000001", "1"),
+            ("round(avg(b)) = 3 OR count(*) > 1", "3"),
+            ("sum(i)::numeric / 2 = 0.5", "1"),
+            ("coalesce(max(i), 0) < id", "4,5"),
+            ("sum(i) > 1 AND sum(c) * 2 < 1", "2"),
+        ] {
+            let got = texts(pg_rows(&db, &mut s, &format!("SELECT id FROM {t} GROUP BY id HAVING {having} ORDER BY id")).await);
+            assert_eq!(got.join(","), want, "{t}: having {having}");
+        }
+        let groups = texts(pg_rows(&db, &mut s, &format!("SELECT c * c, count(*) FROM {t} GROUP BY c * c ORDER BY 1")).await);
+        assert_eq!(
+            groups,
+            ["0.000000000000|1", "0.000000000001|1", "0.000001000000|1", "9.000000000000|1", "NULL|1"],
+            "{t}"
+        );
+    }
+    // Over a join too; a column outside the grouping is still refused.
+    let joined = "SELECT cp.id FROM cp JOIN ch ON ch.id = cp.id GROUP BY cp.id HAVING sum(ch.c) * sum(cp.c) > 0 ORDER BY 1";
+    assert_eq!(texts(pg_rows(&db, &mut s, joined).await), ["1", "2", "3"]);
+    let e = send(&db, &mut s, "SELECT i FROM cp GROUP BY i HAVING sum(b) > c").await.expect_err("c is no key");
+    assert!(e.contains("must appear in the GROUP BY clause"), "{e}");
+    drop(s);
+    drop(db);
+    crate::core::wal::remove_for(&dir.path().to_string_lossy());
+}
+
+/// An ALTER COLUMN TYPE whose rounding breaks a CHECK is refused as the
+/// violation it is (23514), a CHECK with more than nine places too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retype_judges_a_check_past_nine_places() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE ck (n numeric(20,13), CHECK (n < 0.1234567891236))").await;
+    ok(&db, &mut s, "INSERT INTO ck VALUES (0.1234567891235)").await;
+    let e = send(&db, &mut s, "ALTER TABLE ck ALTER COLUMN n TYPE NUMERIC(20,12)").await.expect_err("it rounds to 0.123456789124");
+    assert!(e.contains("23514") || e.contains("violated by some row"), "{e}");
 }
