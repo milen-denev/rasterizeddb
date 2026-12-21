@@ -192,6 +192,14 @@ impl CellLayout {
             if !text && c.size == 0 {
                 return None;
             }
+            // An unconstrained NUMERIC's slot may point at a value in the
+            // row's tail once one has been stored: such rows are fetched.
+            if c.column_type == DbType::DECIMAL
+                && c.size == crate::core::value_codec::NUMERIC_OWN_SCALE_SIZE
+                && crate::core::rql::wide_numeric::STORED.load(std::sync::atomic::Ordering::Relaxed)
+            {
+                return None;
+            }
             columns.push(CellColumn {
                 schema_id: c.schema_id,
                 offset: c.column_offset,

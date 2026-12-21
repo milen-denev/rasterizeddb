@@ -84,6 +84,8 @@ pub enum HavingOperand {
 #[derive(Debug, Clone, PartialEq)]
 pub enum HValue {
     Exact { mantissa: i128, scale: u32 },
+    /// A NUMERIC past the fast form's 38 digits, as its wide cell.
+    Wide(Vec<u8>),
     Float(f64),
     Bytes { bytes: Vec<u8>, db_type: DbType },
 }
@@ -160,6 +162,7 @@ impl HValue {
             DbType::I128 => exact(i128::from_le_bytes(le::<16>(bytes)?), 0),
             // A cell carrying its own scale (an aggregate over a column that
             // keeps each value's) at that scale.
+            DbType::DECIMAL if crate::core::rql::wide_numeric::is_wide_cell(bytes) => Some(HValue::Wide(bytes.to_vec())),
             DbType::DECIMAL => match crate::core::value_codec::split_decimal_cell(bytes)? {
                 (m, Some(own)) => exact(m, own),
                 (m, None) => exact(m, scale),
@@ -189,8 +192,19 @@ impl HValue {
             HValue::Exact { mantissa, scale } => {
                 Some(*mantissa as f64 / 10f64.powi(*scale as i32))
             }
+            HValue::Wide(cell) => crate::core::rql::wide_numeric::WideNum::from_wide_cell(cell).map(|w| w.to_f64()),
             HValue::Float(f) => Some(*f),
             HValue::Bytes { .. } => None,
+        }
+    }
+
+    /// An exact value at any size.
+    fn as_wide(&self) -> Option<crate::core::rql::wide_numeric::WideNum> {
+        use crate::core::rql::wide_numeric::WideNum;
+        match self {
+            HValue::Exact { mantissa, scale } => Some(WideNum { m: (*mantissa).into(), s: *scale }),
+            HValue::Wide(cell) => WideNum::from_wide_cell(cell),
+            _ => None,
         }
     }
 }
@@ -227,11 +241,18 @@ pub fn compare(
             match lifted {
                 Some(l) if lift_first => Ok(l.cmp(m2)),
                 Some(l) => Ok(m1.cmp(&l)),
-                // Too large to lift: the magnitude alone decides, and f64 has
-                // the range to see it.
-                None => Ok(pg_float_cmp(a.as_f64().unwrap_or(0.0), b.as_f64().unwrap_or(0.0))),
+                // Too large to lift: compared exactly at any size.
+                None => match (a.as_wide(), b.as_wide()) {
+                    (Some(x), Some(y)) => Ok(x.cmp_value(&y)),
+                    _ => Ok(pg_float_cmp(a.as_f64().unwrap_or(0.0), b.as_f64().unwrap_or(0.0))),
+                },
             }
         }
+        (HValue::Wide(_), HValue::Exact { .. } | HValue::Wide(_))
+        | (HValue::Exact { .. }, HValue::Wide(_)) => match (a.as_wide(), b.as_wide()) {
+            (Some(x), Some(y)) => Ok(x.cmp_value(&y)),
+            _ => Err("a numeric could not be read".to_string()),
+        },
         (HValue::Bytes { bytes: x, db_type: tx }, HValue::Bytes { bytes: y, db_type: ty }) => {
             if tx != ty {
                 return Err(format!("cannot compare {} with {} in HAVING", tx, ty));

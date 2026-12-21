@@ -56,6 +56,9 @@ impl<S: StorageIO> Table<S> {
         let mut rows = rows;
         for row in &mut rows {
             self.hold_text_lengths(row, |_| true, true)?;
+            if row.columns_writing_data.iter().any(crate::core::row::row_pointer::is_wide_numeric_write) {
+                crate::core::rql::wide_numeric::note_stored(d.io_rows.get_location()).map_err(|e| e.to_string())?;
+            }
             let stored = RowPointer::encode_row(row, Some(&self.schema.compression)).map_err(|e| e.to_string())?;
             let stored = stored.into_slice();
             if out.bytes.is_empty() {

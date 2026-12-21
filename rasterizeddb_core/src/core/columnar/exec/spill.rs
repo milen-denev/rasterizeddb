@@ -100,6 +100,35 @@ impl Parts {
         Ok(())
     }
 
+    /// `b`'s rows after those already in part `part`, in a block of about
+    /// [`BLOCK`] bytes for each such stretch of them.
+    pub fn push(&self, part: usize, b: Batch) -> Result<(), String> {
+        if b.rows == 0 {
+            return Ok(());
+        }
+        super::room::check()?;
+        self.shape.get_or_init(|| b.cols.iter().map(|c| (c.ty, c.db.clone())).collect());
+        let per = (b.rows * BLOCK / b.bytes().max(1)).clamp(256, b.rows.max(256));
+        let mut at = 0;
+        while at < b.rows {
+            let n = per.min(b.rows - at);
+            let rows = own(if n == b.rows { b.clone() } else { b.slice(at, n) });
+            at += n;
+            let full = {
+                let mut p = self.parts[part].lock().unwrap_or_else(PoisonError::into_inner);
+                p.bytes += rows.bytes();
+                p.waiting.push(rows);
+                if p.bytes < BLOCK {
+                    continue;
+                }
+                p.bytes = 0;
+                std::mem::take(&mut p.waiting)
+            };
+            self.write(&self.parts[part], full)?;
+        }
+        Ok(())
+    }
+
     fn write(&self, part: &Mutex<Part>, waiting: Vec<Batch>) -> Result<(), String> {
         let all = Batch::concat(waiting, &[]);
         if all.rows == 0 {

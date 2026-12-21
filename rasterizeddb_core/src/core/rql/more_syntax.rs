@@ -333,7 +333,10 @@ pub fn rewrite(sql: &str) -> Option<String> {
 /// The aggregates of [`CALLS`] the columnar engine has itself: left as they
 /// are in a statement it is the one to answer.
 #[cfg(feature = "columnar")]
-const COLUMNAR: &[&str] = &["arg_max", "max_by", "arg_min", "min_by", "approx_count_distinct"];
+const COLUMNAR: &[&str] = &[
+    "arg_max", "max_by", "arg_min", "min_by", "approx_count_distinct", "corr", "covar_pop", "covar_samp", "regr_slope",
+    "regr_intercept", "regr_r2", "regr_count", "regr_avgx", "regr_avgy", "regr_sxx", "regr_syy", "regr_sxy",
+];
 
 /// [`rewrite`] for a statement of `database`, whose tables say which engine
 /// answers it.
@@ -389,6 +392,13 @@ const CALLS: &[&str] = &[
 /// Whether any of it can be in the text, in one pass over its words: a
 /// statement of every other kind pays this and nothing more. Literals are
 /// stepped over.
+/// Whether `rest`, the text after a `count`, opens `(DISTINCT (`.
+fn counts_a_row(rest: &str) -> bool {
+    let Some(r) = rest.trim_start().strip_prefix('(') else { return false };
+    let r = r.trim_start();
+    r.get(..8).is_some_and(|w| w.eq_ignore_ascii_case("DISTINCT")) && r[8..].trim_start().starts_with('(')
+}
+
 fn may_have_one(sql: &str) -> bool {
     let b = sql.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80;
@@ -412,6 +422,16 @@ fn may_have_one(sql: &str) -> bool {
                 return true;
             }
             first = false;
+            // `count(DISTINCT (a, b))`, a row value counted: looked at only
+            // when the words after the name say so, which every other count
+            // does not pay for.
+            if w.eq_ignore_ascii_case("count") && counts_a_row(&sql[i..]) {
+                return true;
+            }
+            // `generate_series(…)` in a select list ([`srf_in_select_list`]).
+            if w.eq_ignore_ascii_case("generate_series") && !first {
+                return true;
+            }
             let hit = match c.to_ascii_lowercase() {
                 b'b' | b'f' | b'g' | b'h' | b'i' | b'k' | b'l' | b'o' | b'q' | b'u' | b'v' | b'x' | b'y' | b'z' | b'0'..=b'9' => false,
                 _ if w.eq_ignore_ascii_case("ARRAY") => {
@@ -448,6 +468,9 @@ fn next_edit(sql: &str, kept: &[&str]) -> Option<Edit> {
         let edit = match t.kind(i)? {
             Kind::Word if t.is(i, "BETWEEN") => between(&t, i),
             Kind::Word if t.is(i, "IS") => is_predicate(&t, i),
+            Kind::Word if t.is(i, "count") && t.opens(i + 1, "(") && counts_a_row(&t.sql[t.tokens[i].end..]) => {
+                call(&t, i, "count")
+            }
             Kind::Word if t.opens(i + 1, "(") || t.opens(i + 1, "[") => {
                 let qualified = i > 0 && t.kind(i - 1) == Some(Kind::Dot);
                 let name = t.text(i);
@@ -465,7 +488,109 @@ fn next_edit(sql: &str, kept: &[&str]) -> Option<Edit> {
             return edit;
         }
     }
-    with_ties(&t)
+    srf_in_select_list(&t).or_else(|| with_ties(&t))
+}
+
+/// `SELECT n, generate_series(a, b) FROM t …`, a set-returning call in the
+/// select list, as the row of the FROM it is for each value:
+/// `SELECT n, __srf AS generate_series FROM t, generate_series(a, b) AS
+/// __srf …` (PostgreSQL's meaning for one such call). With no FROM the call
+/// is the FROM. Only a top-level SELECT with one call, at the top of its item,
+/// and no aggregate or GROUP BY (where the call runs after the grouping).
+fn srf_in_select_list(t: &Text) -> Option<Edit> {
+    if !t.is(0, "SELECT") {
+        return None;
+    }
+    // The select list's end, the FROM list's, and the call.
+    let (mut from, mut end, mut call) = (None, t.tokens.len(), None);
+    let mut depth = 0i32;
+    let mut item_start = 1;
+    let mut call_item = None;
+    for i in 1..t.tokens.len() {
+        match t.kind(i)? {
+            Kind::Open => depth += 1,
+            Kind::Close => depth -= 1,
+            Kind::Semicolon if depth == 0 => {
+                end = i;
+                break;
+            }
+            Kind::Comma if depth == 0 && from.is_none() => item_start = i + 1,
+            Kind::Word if depth == 0 => {
+                let w = t.text(i);
+                if from.is_none() && w.eq_ignore_ascii_case("generate_series") && t.opens(i + 1, "(") {
+                    if call.is_some() {
+                        return None;
+                    }
+                    call = Some(i);
+                    call_item = Some(item_start);
+                } else if from.is_none() && w.eq_ignore_ascii_case("FROM") {
+                    from = Some(i);
+                } else if ["WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT", "WINDOW", "FOR", "INTO"]
+                    .iter()
+                    .any(|k| w.eq_ignore_ascii_case(k))
+                {
+                    if ["GROUP", "UNION", "INTERSECT", "EXCEPT", "INTO", "WINDOW"].iter().any(|k| w.eq_ignore_ascii_case(k)) {
+                        return None;
+                    }
+                    end = i;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let (call, item_start) = (call?, call_item?);
+    let close = t.close(call + 1)?;
+    let list_end = from.unwrap_or(end);
+    if close >= list_end {
+        return None;
+    }
+    let list = t.between(1, list_end);
+    if !crate::core::rql::lexer_query::find_aggregate_calls(list).is_empty() {
+        return None;
+    }
+    // The item: the call, perhaps a cast after it, perhaps an alias.
+    let item_end = (close + 1..list_end).find(|k| t.kind(*k) == Some(Kind::Comma)).unwrap_or(list_end);
+    let after = close + 1;
+    let named = (after..item_end).any(|k| t.is(k, "AS")) || {
+        // A bare alias: a word after the call that no cast reads.
+        let mut k = after;
+        while k < item_end && t.kind(k) == Some(Kind::Cast) {
+            k += 2;
+            while k < item_end && t.kind(k) == Some(Kind::Open) {
+                k = t.close(k)? + 1;
+            }
+        }
+        k < item_end
+    };
+    // Only the call heads its item (`generate_series(…)::date`, aliased
+    // or not); one inside an expression is left alone.
+    if call != item_start {
+        return None;
+    }
+    // `SELECT generate_series(1, 3)` alone is read as it is.
+    if from.is_none() && call == 1 && item_end == list_end && after == item_end {
+        return None;
+    }
+    let args = t.between(call + 1, close + 1);
+    let item = format!(
+        "__srf{}{}",
+        match t.between(after, item_end) {
+            "" => String::new(),
+            cast if cast.starts_with("::") => cast.to_string(),
+            r => format!(" {r}"),
+        },
+        if named { "" } else { " AS generate_series" }
+    );
+    let before = t.between(1, call);
+    let rest_of_list = t.between(item_end, list_end);
+    let function = format!("generate_series{args} AS __srf");
+    let from_list = match from {
+        Some(f) => format!(" FROM {}, {function}", t.between(f + 1, end)),
+        None => format!(" FROM {function}"),
+    };
+    let span_end = if end > 0 { t.tokens[end - 1].end } else { t.sql.len() };
+    Some((t.tokens[1].start, span_end, format!("{before} {item}{rest_of_list}{from_list}").trim_start().to_string()))
 }
 
 /// `VALUES (1, 'a'), (2, 'b') ORDER BY 1`, the whole statement.
@@ -671,6 +796,18 @@ fn call(t: &Text, at: usize, name: &str) -> Option<Edit> {
     };
     if name == "array" {
         return nested_array(t, at, close, inside);
+    }
+    if name == "count" {
+        // `count(DISTINCT (a, b))` counts the distinct row values: each
+        // spelled as the JSON array of its fields, which keeps a NULL apart
+        // from the text 'null' and one field's text from the next one's.
+        let rest = inside.get(8..).filter(|_| inside.get(..8).is_some_and(|w| w.eq_ignore_ascii_case("DISTINCT")))?.trim_start();
+        let open = rest.strip_prefix('(')?;
+        let end = crate::core::rql::expr::matching_paren(rest, 0)?;
+        if end != rest.len() - 1 || split_top_level(&open[..end - 1], b',').len() < 2 {
+            return None;
+        }
+        return done(close + 1, format!("count(DISTINCT CAST(json_build_array({}) AS TEXT))", &open[..end - 1]));
     }
     if t.text(at + 1) != "(" {
         return None;
@@ -1479,6 +1616,27 @@ mod tests {
         // The window functions of the same names.
         let sql = "SELECT rank() OVER (ORDER BY v), percentile_cont(0.5) WITHIN GROUP (ORDER BY v) FROM t";
         assert_eq!(r(sql), sql);
+    }
+
+    #[test]
+    fn a_set_returning_call_in_a_select_list_is_a_row_source() {
+        assert_eq!(r("SELECT n, generate_series(a, b) FROM sr ORDER BY 1, 2"), "SELECT n, __srf AS generate_series FROM sr, generate_series(a, b) AS __srf ORDER BY 1, 2");
+        assert_eq!(r("SELECT generate_series(1, 3) AS g, 'x'"), "SELECT __srf AS g, 'x' FROM generate_series(1, 3) AS __srf");
+        assert_eq!(
+            r("SELECT generate_series(TIMESTAMPTZ '2026-01-01', TIMESTAMPTZ '2026-01-03', interval '1 day')::date"),
+            "SELECT __srf::date AS generate_series FROM generate_series(TIMESTAMPTZ '2026-01-01', TIMESTAMPTZ '2026-01-03', interval '1 day') AS __srf"
+        );
+        // Left as they are.
+        for sql in [
+            "SELECT generate_series(1, 3)",
+            "SELECT g FROM generate_series(1, 3) g",
+            "SELECT count(*), generate_series(1, 2) FROM t",
+            "SELECT a, generate_series(1, 2) FROM t GROUP BY a",
+            "SELECT generate_series(1, 2), generate_series(1, 3)",
+            "SELECT 1 + generate_series(1, 2)",
+        ] {
+            assert_eq!(r(sql), sql, "{sql}");
+        }
     }
 
     #[test]

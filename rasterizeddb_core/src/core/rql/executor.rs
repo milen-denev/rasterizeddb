@@ -6634,7 +6634,7 @@ fn rewrite_payload(
                     // `ADD COLUMN v NUMERIC DEFAULT 1.5` on a table with rows
                     // wrote sixteen bytes into it and failed every time.
                     if crate::core::value_codec::keeps_own_scale(field) {
-                        return crate::core::value_codec::own_scale_cell(literal.trim_matches('\''));
+                        return crate::core::value_codec::own_scale_cell_any(literal.trim_matches('\''));
                     }
                     // A NUMERIC(p, s) column stores its values at its own
                     // scale; the plain encoder writes the engine's.
@@ -6723,7 +6723,7 @@ fn rewrite_payload(
         // at the wrong offset and come back as a plausible number for a
         // value nobody wrote. Refusing here turns silent corruption of an
         // existing table into a failed `ALTER` that names the column.
-        if !field.db_type.is_variable_width() && data.len() != field.size as usize {
+        if !crate::core::value_codec::fits_slot(&field.db_type, field.size, data.into_slice()) {
             return Err(format!(
                 "cannot rewrite '{}': column '{}' holds {} bytes but its type needs {}. \
                  Writing it would shift every later column and corrupt the row.",
@@ -7611,6 +7611,9 @@ fn retype_value(source: &RetypeSource, target: &RetypeTarget) -> Result<Vec<u8>,
             let value = numeric_of(source)?;
             match *form {
                 NumericForm::Own => Ok(value.to_cell()),
+                NumericForm::Declared { precision, scale } => {
+                    crate::core::value_codec::hold_declared_numeric(value.to_cell(), Some(scale), Some(precision))
+                }
                 NumericForm::Scaled { precision, scale } => {
                     let rounded = value
                         .round_to(scale)
@@ -7666,6 +7669,10 @@ fn retype_null_bytes(target: &RetypeTarget) -> Vec<u8> {
         RetypeTarget::Int(_) | RetypeTarget::Float(_) | RetypeTarget::Timestamp => vec![0; 8],
         RetypeTarget::Numeric(NumericForm::Own) => crate::core::rql::pg_numeric::PgNum::int(0).to_cell(),
         RetypeTarget::Numeric(NumericForm::Scaled { .. }) => vec![0; 16],
+        RetypeTarget::Numeric(NumericForm::Declared { scale, .. }) => crate::core::rql::wide_numeric::AnyNum::from(
+            crate::core::rql::wide_numeric::WideNum::int(num_bigint::BigInt::from(0)).round_to(*scale),
+        )
+        .to_cell(),
         RetypeTarget::Text(_) => Vec::new(),
     }
 }
@@ -7704,7 +7711,7 @@ async fn retype_by_cast(
         t @ (DbType::I16 | DbType::I32 | DbType::I64) if is_number(from) => RetypeTarget::Int(t.clone()),
         t @ (DbType::F32 | DbType::F64) if is_number(from) => RetypeTarget::Float(t.clone()),
         DbType::DECIMAL if is_number(from) => RetypeTarget::Numeric(match type_modifier::parse_numeric_modifier(declared) {
-            Some(Ok((precision, scale))) => NumericForm::Scaled { precision: precision.into(), scale: scale.into() },
+            Some(Ok((precision, scale))) => numeric_form_declared(precision, scale),
             Some(Err(e)) => return Err(e),
             None => NumericForm::Own,
         }),
@@ -7808,7 +7815,9 @@ async fn retype_by_cast(
         // The column's modifiers were its old type's; the new type's replace them.
         definition.type_modifiers.retain(|m| !m.column.eq_ignore_ascii_case(&column));
         match &target {
-            RetypeTarget::Numeric(NumericForm::Scaled { precision, scale }) => {
+            RetypeTarget::Numeric(
+                NumericForm::Scaled { precision, scale } | NumericForm::Declared { precision, scale },
+            ) => {
                 let (precision, scale) = (*precision, *scale);
                 definition.type_modifiers.push(type_modifier::TypeModifier {
                     column: column.clone(),
@@ -7932,7 +7941,7 @@ async fn retype_using(
         DbType::F64 => (RetypeTarget::Float(DbType::F64), "float8"),
         DbType::DECIMAL => (
             RetypeTarget::Numeric(match type_modifier::parse_numeric_modifier(declared) {
-                Some(Ok((precision, scale))) => NumericForm::Scaled { precision: precision.into(), scale: scale.into() },
+                Some(Ok((precision, scale))) => numeric_form_declared(precision, scale),
                 Some(Err(e)) => return Err(e),
                 None => NumericForm::Own,
             }),
@@ -8060,7 +8069,9 @@ async fn retype_using(
         declared_column.data_type = target_type.clone();
         definition.type_modifiers.retain(|m| !m.column.eq_ignore_ascii_case(&column));
         match &target {
-            RetypeTarget::Numeric(NumericForm::Scaled { precision, scale }) => {
+            RetypeTarget::Numeric(
+                NumericForm::Scaled { precision, scale } | NumericForm::Declared { precision, scale },
+            ) => {
                 definition.type_modifiers.push(type_modifier::TypeModifier {
                     column: column.clone(),
                     precision: (*precision).try_into().map_err(|_| "numeric precision out of range".to_string())?,
@@ -14340,6 +14351,8 @@ pub(crate) fn stored_numeric_literal(literal: &str, field: &crate::core::row::sc
     // `SET u = excluded.u / 3` divided integers and stored 0.
     if crate::core::value_codec::keeps_own_scale(field) {
         let cell = crate::core::value_codec::own_scale_cell(text)?;
+        // At a declared scale (`NUMERIC(p, s)` past 38 digits).
+        let cell = crate::core::value_codec::hold_declared_numeric(cell, field.scale, None).ok()?;
         let (m, own) = crate::core::value_codec::split_decimal_cell(&cell)?;
         let own = own?;
         let written = crate::core::value_codec::format_decimal_scaled(m, own);
@@ -20483,10 +20496,26 @@ enum NumericForm {
     /// scale)`, or an unconstrained column made before cells kept their scale
     /// (`precision` 0, `scale` 9).
     Scaled { precision: u32, scale: u32 },
+    /// Seventeen bytes, past 38 digits the row's tail, each value at `scale`
+    /// places: a `NUMERIC(precision, scale)` past the 38 digits sixteen
+    /// bytes hold (`type_modifier::numeric_keeps_own_scale`).
+    Declared { precision: u32, scale: u32 },
+}
+
+/// The form a `NUMERIC(precision, scale)` declaration stores its values in.
+fn numeric_form_declared(precision: u16, scale: u16) -> NumericForm {
+    if crate::core::rql::type_modifier::numeric_keeps_own_scale(Some(precision)) {
+        NumericForm::Declared { precision: precision.into(), scale: scale.into() }
+    } else {
+        NumericForm::Scaled { precision: precision.into(), scale: scale.into() }
+    }
 }
 
 fn numeric_form_now(schema: &crate::core::row::schema::TableSchema, field: &crate::core::row::schema::SchemaField) -> NumericForm {
     if let Some(m) = schema.type_modifiers.iter().find(|m| !m.is_deleted && m.column.eq_ignore_ascii_case(&field.name)) {
+        if crate::core::value_codec::keeps_own_scale(field) {
+            return NumericForm::Declared { precision: m.precision.into(), scale: m.scale.into() };
+        }
         return NumericForm::Scaled { precision: m.precision.into(), scale: m.scale.into() };
     }
     if crate::core::value_codec::keeps_own_scale(field) {
@@ -20504,7 +20533,7 @@ fn numeric_retype_needed(
     declared: &str,
 ) -> bool {
     let wanted = match crate::core::rql::type_modifier::parse_numeric_modifier(declared) {
-        Some(Ok((precision, scale))) => NumericForm::Scaled { precision: precision.into(), scale: scale.into() },
+        Some(Ok((precision, scale))) => numeric_form_declared(precision, scale),
         // A malformed modifier is refused by `numeric_modifier_change`.
         Some(Err(_)) => return false,
         None => NumericForm::Own,
@@ -20513,6 +20542,9 @@ fn numeric_retype_needed(
         (NumericForm::Own, NumericForm::Own) => false,
         (NumericForm::Scaled { precision: p, scale: s }, NumericForm::Scaled { precision: p2, scale: s2 }) => {
             s != s2 || p == 0 || p2 < p
+        }
+        (NumericForm::Declared { precision: p, scale: s }, NumericForm::Declared { precision: p2, scale: s2 }) => {
+            s != s2 || p2 < p
         }
         _ => true,
     }
@@ -20531,32 +20563,41 @@ fn convert_numeric_value(
     column: &str,
 ) -> Result<(Vec<u8>, bool), String> {
     use crate::core::rql::pg_numeric::PgNum;
+    use crate::core::rql::wide_numeric::AnyNum;
     let unreadable = || format!("a value of column \"{}\" could not be read for the conversion", column);
-    let value = match from {
-        NumericForm::Own => {
-            let (m, own) = crate::core::value_codec::split_decimal_cell(bytes).ok_or_else(unreadable)?;
-            match own {
-                Some(s) => PgNum::new(m, s).ok_or_else(unreadable)?,
-                None => PgNum::trimmed(m, crate::core::value_codec::DECIMAL_SCALE),
-            }
+    let value: AnyNum = match from {
+        // Seventeen bytes at their own scale, or past 38 digits a wide cell.
+        NumericForm::Own | NumericForm::Declared { .. } => {
+            crate::core::rql::wide_numeric::read_cell(bytes, None).ok_or_else(unreadable)?
         }
         NumericForm::Scaled { precision, scale } => {
             let m = i128::from_le_bytes(bytes.try_into().map_err(|_| unreadable())?);
-            if precision == 0 {
+            AnyNum::N(if precision == 0 {
                 PgNum::trimmed(m, scale)
             } else {
                 PgNum::new(m, scale).ok_or_else(unreadable)?
-            }
+            })
         }
     };
+    let overflow = |v: &AnyNum| format!("numeric field overflow: {} does not fit column \"{}\"", v.to_text(), column);
     match to {
         NumericForm::Own => Ok((value.to_cell(), false)),
+        NumericForm::Declared { precision, scale } => {
+            let rounded = AnyNum::from(value.wide().round_to(scale));
+            crate::core::rql::wide_numeric::check_precision(&rounded, precision, scale)?;
+            let changed = rounded.cmp_value(&value) != std::cmp::Ordering::Equal;
+            Ok((rounded.to_cell(), changed))
+        }
         NumericForm::Scaled { precision, scale } => {
-            let rounded = value.round_to(scale).ok_or_else(|| {
-                format!("numeric field overflow: {} does not fit column \"{}\"", value.to_text(), column)
-            })?;
+            let wide = AnyNum::from(value.wide().round_to(scale));
+            // Past 38 digits: the declared precision's own refusal when it
+            // has one (every NUMERIC(p <= 38) is under it).
+            crate::core::rql::wide_numeric::check_precision(&wide, precision, scale)?;
+            let AnyNum::N(rounded) = wide else {
+                return Err(overflow(&value));
+            };
             crate::core::value_codec::check_numeric_precision(rounded.m, precision, scale)?;
-            let changed = rounded.cmp_value(value) != std::cmp::Ordering::Equal;
+            let changed = AnyNum::N(rounded).cmp_value(&value) != std::cmp::Ordering::Equal;
             Ok((rounded.m.to_le_bytes().to_vec(), changed))
         }
     }
@@ -20565,22 +20606,32 @@ fn convert_numeric_value(
 /// A NUMERIC value's text as the form `to` holds it: what it is shown as,
 /// and its value without trailing zeros (equal values give equal keys).
 fn converted_numeric_text(text: &str, to: Option<NumericForm>) -> Result<(String, String), String> {
-    use crate::core::rql::pg_numeric::{self as pgn, PgNum};
-    let Some(v) = pgn::parse_text(text.trim()) else {
+    use crate::core::rql::wide_numeric::{self as wn, AnyNum};
+    let Some(v) = wn::parse_text(text.trim()).map(AnyNum::from) else {
         let raw = text.trim().to_string();
         return Ok((raw.clone(), raw));
     };
     let v = match to {
         None | Some(NumericForm::Own) => v,
-        Some(NumericForm::Scaled { precision, scale }) => {
-            let rounded = v
-                .round_to(scale)
-                .ok_or_else(|| format!("numeric field overflow: {} does not fit the new type", v.to_text()))?;
-            crate::core::value_codec::check_numeric_precision(rounded.m, precision, scale)?;
+        Some(NumericForm::Scaled { precision, scale } | NumericForm::Declared { precision, scale }) => {
+            let rounded = AnyNum::from(v.wide().round_to(scale));
+            if matches!(to, Some(NumericForm::Scaled { .. })) && matches!(rounded, AnyNum::W(_)) {
+                return Err(format!("numeric field overflow: {} does not fit the new type", v.to_text()));
+            }
+            wn::check_precision(&rounded, precision, scale)?;
             rounded
         }
     };
-    Ok((v.to_text(), PgNum::trimmed(v.m, v.s).to_text()))
+    // The key: the value without the zeros that end its fraction.
+    let shown = v.to_text();
+    let key = match shown.split_once('.') {
+        Some((whole, frac)) => {
+            let frac = frac.trim_end_matches('0');
+            if frac.is_empty() { whole.to_string() } else { format!("{whole}.{frac}") }
+        }
+        None => shown.clone(),
+    };
+    Ok((shown, key))
 }
 
 /// Whether every foreign key `column` of `table_name` is a side of still
@@ -20684,7 +20735,7 @@ async fn retype_numeric(
         None => None,
     };
     let to = match wanted {
-        Some((precision, scale)) => NumericForm::Scaled { precision: precision.into(), scale: scale.into() },
+        Some((precision, scale)) => numeric_form_declared(precision, scale),
         None => NumericForm::Own,
     };
     let names: Vec<String> = schema.fields.iter().filter(|f| !f.is_deleted).map(|f| f.name.clone()).collect();
@@ -20705,7 +20756,7 @@ async fn retype_numeric(
     // nine) is left to the rewrite, which refuses only when rounding changed
     // a value it reads.
     let mut check_reading: Option<String> = None;
-    if let NumericForm::Scaled { precision, scale } = to {
+    if let NumericForm::Scaled { precision, scale } | NumericForm::Declared { precision, scale } = to {
         let cast = format!("::numeric({precision},{scale})");
         for check in schema.checks.iter().filter(|c| !c.is_deleted && reads_column(&c.expression)) {
             let normalized = crate::core::rql::check::normalize_expression(&check.expression);
@@ -21848,7 +21899,8 @@ async fn execute_alter_table_action(
             // A default is validated before anything is written, so a bad
             // expression fails the statement rather than half of it.
             if let Some(expression) = default.as_deref() {
-                let own_scale = db_type == crate::core::db_type::DbType::DECIMAL && modifier.is_none();
+                let own_scale = db_type == crate::core::db_type::DbType::DECIMAL
+                    && crate::core::rql::type_modifier::numeric_keeps_own_scale(modifier.map(|(precision, _)| precision));
                 if let Err(e) = crate::core::rql::column_default::validate(expression, &db_type, own_scale) {
                     return ddl_error(&e);
                 }
@@ -22099,7 +22151,8 @@ async fn execute_alter_table_action(
             // A NUMERIC declared without a precision or scale keeps each value
             // at its own scale, in a seventeen-byte slot; the database is
             // marked for it before the field record is written.
-            let own_scale = db_type == crate::core::db_type::DbType::DECIMAL && new_modifier.is_none();
+            let own_scale = db_type == crate::core::db_type::DbType::DECIMAL
+                && crate::core::rql::type_modifier::numeric_keeps_own_scale(new_modifier.as_ref().map(|m| m.precision));
             #[cfg(test)]
             let own_scale = own_scale && !database.legacy_numeric_slot.load(std::sync::atomic::Ordering::Relaxed);
             if own_scale {

@@ -3575,10 +3575,83 @@ fn evaluated(text: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
         || own_scale_arithmetic(text, schema)
         || date_arithmetic(text, schema)
         || timestamp_columns_arithmetic(text, schema)
+        || clock_beside_interval(text)
         || mixed_numeric_columns(text, schema)
         || constant_mixed_comparison(text)
         || quoted_beside_number(text)
         || quoted_and_arithmetic(text)
+        || past_engine_scale_literal(text)
+}
+
+/// Whether `text` writes a number the scan's nine-place arithmetic cannot
+/// carry: more than nine places (`exp(x) < 1e-20`), or past about 10^28
+/// (`x > 1e40`). The evaluator reads it as PostgreSQL's `numeric`, any size;
+/// the scan refused it ("a NUMERIC literal with more than 9 decimal places
+/// is not supported in WHERE-clause arithmetic").
+fn past_engine_scale_literal(text: &str) -> bool {
+    let b = text.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'\'' || c == b'"' {
+            quote = Some(c);
+            i += 1;
+            continue;
+        }
+        let starts = (c.is_ascii_digit() || (c == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit)))
+            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'$' || b[i - 1] == b'.'));
+        if !starts {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
+            i += 1;
+        }
+        if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+            let mut j = i + 1;
+            if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
+                j += 1;
+            }
+            if j < b.len() && b[j].is_ascii_digit() {
+                while j < b.len() && b[j].is_ascii_digit() {
+                    j += 1;
+                }
+                i = j;
+            }
+        }
+        if let Some(w) = crate::core::rql::wide_numeric::parse_text(&text[start..i]) {
+            let trimmed = w.to_text();
+            let places = trimmed.split_once('.').map_or(0, |(_, f)| f.trim_end_matches('0').len());
+            if places > crate::core::value_codec::DECIMAL_SCALE as usize || w.leading_exponent() >= 28 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether `text` names the clock (`now()`, `current_timestamp`, …) and an
+/// interval: it may compare a difference of the clock and a column with the
+/// interval (`now() - ts < interval '5 days'`), which only the evaluator
+/// types ([`compares_an_interval`], asked of each term). Not let through, the
+/// scan's reader met `now` as a column ("unknown column or unsupported
+/// keyword 'now'"). A term that only shifts the clock (`ts > now() -
+/// interval '1 day'`) is left to the scan by that per-term test.
+fn clock_beside_interval(text: &str) -> bool {
+    use crate::core::sql_scan::contains_ignore_ascii_case as has;
+    has(text, b"interval")
+        && [&b"now("[..], b"current_timestamp", b"localtimestamp", b"statement_timestamp", b"clock_timestamp", b"transaction_timestamp"]
+            .iter()
+            .any(|w| has(text, w))
 }
 
 /// Whether `text` holds arithmetic and names timestamp columns twice or more
@@ -8049,6 +8122,24 @@ fn rewrite_where_in(clause: &str, schema: &SmallVec<[SchemaField; 20]>, scan: bo
                     let Tok::Str(literal) = pattern else {
                         return Err("SIMILAR TO needs a quoted pattern".to_string());
                     };
+                    // `ESCAPE 'e'`: the pattern rewritten with the default
+                    // escape, `\`, the one the matcher reads. It was left
+                    // for the tokenizer ("syntax error at or near escape").
+                    let mut taken = 3;
+                    let rewritten;
+                    let literal = match (toks.get(kw_at + 3), toks.get(kw_at + 4)) {
+                        (Some(t), Some(Tok::Str(e))) if t.is_keyword("escape") => {
+                            let unquote = |q: &str| q.strip_prefix('\'').and_then(|l| l.strip_suffix('\'')).map(|l| l.replace("''", "'"));
+                            let (Some(p), Some(e)) = (unquote(literal), unquote(e)) else {
+                                return Err("SIMILAR TO … ESCAPE needs quoted strings".to_string());
+                            };
+                            let p = crate::core::similar_to::with_backslash_escape(&p, &e)?;
+                            rewritten = format!("'{}'", p.replace('\'', "''"));
+                            taken = 5;
+                            &rewritten
+                        }
+                        _ => literal,
+                    };
                     // A pattern the matcher cannot use fails the statement here
                     // rather than matching nothing on every row.
                     if let Some(inner) = literal
@@ -8068,7 +8159,7 @@ fn rewrite_where_in(clause: &str, schema: &SmallVec<[SchemaField; 20]>, scan: bo
                         &format!("{}{} SIMILARTO {}", if negated { "NOT " } else { "" }, cast_col, literal),
                         schema,
                     ));
-                    i = kw_at + 3;
+                    i = kw_at + taken;
                     continue;
                 }
 

@@ -1002,7 +1002,7 @@ fn same_unique_value(db_type: &DbType, stored: &[u8], value: &[u8]) -> bool {
     }
     if *db_type == DbType::JSONB {
         crate::core::jsonb::values_equal(stored, value).unwrap_or_else(|| stored == value)
-    } else if *db_type == DbType::DECIMAL && (stored.len() == 17 || value.len() == 17) {
+    } else if *db_type == DbType::DECIMAL && (stored.len() != 16 || value.len() != 16) {
         // A NUMERIC carrying its own scale by its value: 1.50 duplicates 1.5.
         crate::core::value_codec::numeric_cell_cmp(stored, value) == Some(std::cmp::Ordering::Equal)
     } else {
@@ -1103,6 +1103,12 @@ impl OwnKeys {
             } else if field.db_type == DbType::JSONB
                 && crate::core::index::key::encode_canonical(&field.db_type, value, &mut one).is_some()
             {
+            } else if let Some(canonical) =
+                (field.db_type == DbType::DECIMAL).then(|| crate::core::value_codec::canonical_numeric_cell(value)).flatten()
+            {
+                // 1.50 duplicates 1.5, and 1e40 1e40.0 (`same_unique_value`).
+                one.clear();
+                one.extend_from_slice(&canonical);
             } else {
                 one.clear();
                 one.extend_from_slice(value);
@@ -8607,7 +8613,10 @@ impl<S: StorageIO> Table<S> {
                     let existing = &row_write.columns_writing_data[slot_index];
                     (
                         existing.size as usize,
-                        existing.column_type.is_variable_width(),
+                        existing.column_type.is_variable_width()
+                            || (existing.column_type == DbType::DECIMAL
+                                && crate::core::value_codec::fits_slot(&existing.column_type, existing.size, &bytes)
+                                && bytes.len() != existing.size as usize),
                     )
                 };
                 let mut mb = crate::memory_pool::MEMORY_POOL.acquire(if variable {

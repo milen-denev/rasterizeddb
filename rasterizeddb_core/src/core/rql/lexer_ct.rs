@@ -96,10 +96,12 @@ impl CreateTable {
             .iter()
             .filter(|c| c.data_type == DbType::DECIMAL)
             .filter(|c| {
-                !self
-                    .type_modifiers
-                    .iter()
-                    .any(|m| !m.is_deleted && m.column.eq_ignore_ascii_case(&c.name))
+                crate::core::rql::type_modifier::numeric_keeps_own_scale(
+                    self.type_modifiers
+                        .iter()
+                        .find(|m| !m.is_deleted && m.column.eq_ignore_ascii_case(&c.name))
+                        .map(|m| m.precision),
+                )
             })
             .map(|c| c.name.clone())
             .collect()

@@ -115,6 +115,14 @@ mod debezium_queries_tests;
 mod derived_pushdown_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
+mod wide_numeric_tests;
+#[cfg(test)]
+mod plpgsql_foreach_tests;
+#[cfg(test)]
+mod privilege_role_column_tests;
+#[cfg(all(test, feature = "columnar"))]
+mod grouped_having_tests;
 #[cfg(test)]
 mod vacuum_snapshot_tests;
 #[cfg(test)]
@@ -12650,15 +12658,51 @@ where
     // (`core::columnar::exec`), before the passes below split its subqueries,
     // CTEs and derived tables into statements of their own. It declines
     // anything it does not answer, and the statement goes on as before.
+    // What it declines over a column-only table goes on over a copy of the
+    // columns it reads (`columnar::exec::fallback`).
     #[cfg(feature = "columnar")]
-    if catalog.is_none()
-        && crate::core::columnar::exec::may_answer(stmt)
-        && let Some(answer) = Box::pin(crate::core::columnar::exec::try_run_described(
+    let copied;
+    #[cfg(feature = "columnar")]
+    let mut answer = None;
+    #[cfg(feature = "columnar")]
+    if catalog.is_none() && crate::core::columnar::exec::may_answer(stmt) {
+        answer = Box::pin(crate::core::columnar::exec::try_run_described(
             database,
             stmt,
             state.current_tx().unwrap_or(crate::core::mvcc::transaction::FROZEN_TX),
-        )).await
-    {
+        ))
+        .await;
+    }
+    #[cfg(feature = "columnar")]
+    let refused = match &answer {
+        Some(Err(e)) if e.starts_with(crate::core::columnar::exec::fallback::REFUSAL) => Some(e.clone()),
+        // Not parsed: the row executor would refuse the table by itself.
+        None if catalog.is_none() && crate::core::columnar::exec::may_answer(stmt) => Some(String::new()),
+        _ => None,
+    };
+    #[cfg(feature = "columnar")]
+    let stmt = match refused {
+        Some(e) => {
+            let why = e.rsplit_once("does not run it (").map_or("it does not parse it", |(_, w)| w.trim_end_matches(')'));
+            match Box::pin(crate::core::columnar::exec::fallback::rewritten(database, stmt, why)).await {
+                Some(Ok(text)) => {
+                    answer = None;
+                    log::debug!("column-only copy for the row executor ({why}): {text}");
+                    crate::core::rql::prepared::note_rewritten();
+                    copied = text;
+                    copied.as_str()
+                }
+                Some(Err(too_big)) => {
+                    answer = Some(Err(too_big));
+                    stmt
+                }
+                None => stmt,
+            }
+        }
+        None => stmt,
+    };
+    #[cfg(feature = "columnar")]
+    if let Some(answer) = answer {
         return match answer {
             Ok(d) => {
                 send_engine_response(
@@ -19193,7 +19237,15 @@ fn encode_result_cell(
         .then(|| crate::core::value_codec::split_decimal_cell(data))
         .flatten()
         .and_then(|(v, s)| s.map(|s| (v, s)));
-    let present = if let Some((v, s)) = own_scale {
+    let wide = (*db_type == DbType::DECIMAL).then(|| crate::core::rql::wide_numeric::WideNum::from_wide_cell(data)).flatten();
+    let present = if let Some(w) = wide {
+        if format_code == 1 {
+            frame.extend_from_slice(&w.to_pg_binary());
+        } else {
+            frame.extend_from_slice(w.to_text().as_bytes());
+        }
+        true
+    } else if let Some((v, s)) = own_scale {
         if format_code == 1 {
             frame.extend_from_slice(&crate::core::value_codec::encode_pg_numeric_with_dscale(v, s));
         } else {
@@ -19736,6 +19788,9 @@ fn format_column_binary(db_type: DbType, bytes: &[u8], scale: Option<u32>) -> Op
         // Binary `numeric` is a base-10000 digit string, not a machine integer.
         DbType::DECIMAL => {
             // A value carrying its own display scale (an `AVG` result).
+            if let Some(w) = crate::core::rql::wide_numeric::WideNum::from_wide_cell(bytes) {
+                return Some(w.to_pg_binary());
+            }
             if let Some((v, Some(own))) = crate::core::value_codec::split_decimal_cell(bytes) {
                 return Some(crate::core::value_codec::encode_pg_numeric_with_dscale(v, own));
             }
@@ -19924,6 +19979,9 @@ pub(crate) fn format_column_text_scaled(db_type: DbType, bytes: &[u8], scale: Op
     // A value carrying its own display scale (an `AVG` result) wins over the
     // column's.
     if db_type == DbType::DECIMAL {
+        if let Some(w) = crate::core::rql::wide_numeric::WideNum::from_wide_cell(bytes) {
+            return Some(w.to_text());
+        }
         if let Some((v, Some(own))) = crate::core::value_codec::split_decimal_cell(bytes) {
             return Some(crate::core::value_codec::format_decimal_scaled(v, own));
         }
@@ -20136,6 +20194,7 @@ fn format_column_text_inner(db_type: DbType, bytes: &[u8]) -> Option<String> {
 
         DbType::DECIMAL => match crate::core::value_codec::split_decimal_cell(bytes) {
             Some((v, Some(own))) => crate::core::value_codec::format_decimal_scaled(v, own),
+            None if crate::core::rql::wide_numeric::is_wide_cell(bytes) => crate::core::rql::wide_numeric::WideNum::from_wide_cell(bytes)?.to_text(),
             _ => {
                 let Some(v) = le_i128(bytes) else { return None };
                 crate::core::value_codec::format_decimal(v)
@@ -20868,9 +20927,22 @@ where
     // (`Key (a)=(20) is not present in table "p".`), and the referencing
     // table and its schema as fields of their own, which ORMs read.
     let fk = (sqlstate == "23503").then(|| foreign_key_fields(message)).flatten();
+    // A declared precision's overflow as PostgreSQL lays it out: `numeric
+    // field overflow`, and the field's limit in DETAIL (`A field with
+    // precision 5, scale 2 must round to an absolute value less than 10^3.`).
+    let overflow_detail = (sqlstate == "22003")
+        .then(|| message.strip_prefix("numeric field overflow: a field with "))
+        .flatten()
+        .map(|rest| format!("A field with {}.", rest.trim_end_matches('.')));
+    let message = if overflow_detail.is_some() { "numeric field overflow" } else { message };
     payload.push(b'M');
     payload.extend_from_slice(fk.as_ref().map_or(message, |f| f.message).as_bytes());
     payload.push(0);
+    if let Some(detail) = &overflow_detail {
+        payload.push(b'D');
+        payload.extend_from_slice(detail.as_bytes());
+        payload.push(0);
+    }
     if let Some(f) = &fk {
         if let Some(detail) = &f.detail {
             payload.push(b'D');

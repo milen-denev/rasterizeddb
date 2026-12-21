@@ -653,7 +653,7 @@ impl Parser {
             return Err(format!("IS {:?}", self.peek()));
         }
         let negated = if self.is_kw("NOT")
-            && self.peek_at(1).is_some_and(|t| t.is_kw("IN") || t.is_kw("LIKE") || t.is_kw("ILIKE") || t.is_kw("BETWEEN"))
+            && self.peek_at(1).is_some_and(|t| t.is_kw("IN") || t.is_kw("LIKE") || t.is_kw("ILIKE") || t.is_kw("BETWEEN") || t.is_kw("SIMILAR"))
         {
             self.at += 1;
             true
@@ -672,9 +672,14 @@ impl Parser {
         }
         if self.is_kw("LIKE") || self.is_kw("ILIKE") {
             let case_insensitive = self.next()?.is_kw("ILIKE");
-            let pattern = self.concat()?;
-            if self.is_kw("ESCAPE") {
-                return Err("LIKE … ESCAPE".into());
+            let mut pattern = self.concat()?;
+            // `ESCAPE 'e'` with a constant pattern: the pattern rewritten
+            // with `\` as its escape, which is what the matcher reads.
+            if self.eat_kw("ESCAPE") {
+                let (Expr::Literal(Literal::Str(p)), Tok::Str(e)) = (&pattern, self.next()?) else {
+                    return Err("LIKE … ESCAPE of a computed pattern".into());
+                };
+                pattern = Expr::Literal(Literal::Str(like_escaped(p, &e)?));
             }
             return Ok(Expr::Like { expr: l.boxed(), pattern: pattern.boxed(), negated, case_insensitive });
         }
@@ -695,6 +700,19 @@ impl Parser {
             self.expect_sym(")")?;
             return Ok(Expr::InList { expr: l.boxed(), list, negated });
         }
+        // `x SIMILAR TO p [ESCAPE e]`, as PostgreSQL runs it: `x ~
+        // similar_to_escape(p [, e])`, both the row executor's.
+        if self.is_kw("SIMILAR") && self.peek_at(1).is_some_and(|t| t.is_kw("TO")) {
+            self.at += 2;
+            let pattern = self.concat()?;
+            let mut esc = vec![pattern];
+            if self.eat_kw("ESCAPE") {
+                esc.push(self.concat()?);
+            }
+            let regex = Expr::Function { name: "SIMILAR_TO_ESCAPE".into(), args: esc, distinct: false, star: false };
+            let call = Expr::Function { name: "REGEXP_LIKE".into(), args: vec![l, regex], distinct: false, star: false };
+            return Ok(if negated { Expr::Unary { op: UnOp::Not, expr: call.boxed() } } else { call });
+        }
         if negated {
             return Err("NOT before an unknown predicate".into());
         }
@@ -704,6 +722,19 @@ impl Parser {
                 self.at += 1;
                 let r = self.concat()?;
                 return Ok(Expr::Function { name: name.into(), args: vec![l, r], distinct: false, star: false });
+            }
+        }
+        // POSIX regular expressions: the row executor's `regexp_like`.
+        for (sym, flags, not) in [("~", false, false), ("~*", true, false), ("!~", false, true), ("!~*", true, true)] {
+            if self.peek().is_some_and(|t| t.is_sym(sym)) {
+                self.at += 1;
+                let r = self.concat()?;
+                let mut args = vec![l, r];
+                if flags {
+                    args.push(Expr::Literal(Literal::Str("i".into())));
+                }
+                let call = Expr::Function { name: "REGEXP_LIKE".into(), args, distinct: false, star: false };
+                return Ok(if not { Expr::Unary { op: UnOp::Not, expr: call.boxed() } } else { call });
             }
         }
         let op = match self.peek() {
@@ -717,7 +748,35 @@ impl Parser {
         };
         self.at += 1;
         if self.is_kw("ANY") || self.is_kw("ALL") || self.is_kw("SOME") {
-            return Err("quantified comparison".into());
+            // `= ANY (ARRAY[…])` is `IN (…)`, `<> ALL (ARRAY[…])` `NOT IN`.
+            let any = !self.is_kw("ALL");
+            let negated = match (op, any) {
+                (BinOp::Eq, true) => false,
+                (BinOp::Ne, false) => true,
+                _ => return Err("quantified comparison".into()),
+            };
+            self.at += 1;
+            self.expect_sym("(")?;
+            if !self.is_kw("ARRAY") {
+                return Err("quantified comparison of a non-array".into());
+            }
+            self.at += 1;
+            self.expect_sym("[")?;
+            let mut list = Vec::new();
+            if !self.eat_sym("]") {
+                loop {
+                    list.push(self.expr()?);
+                    if self.eat_sym("]") {
+                        break;
+                    }
+                    self.expect_sym(",")?;
+                }
+            }
+            self.expect_sym(")")?;
+            if list.is_empty() {
+                return Err("an empty array".into());
+            }
+            return Ok(Expr::InList { expr: l.boxed(), list, negated });
         }
         let r = self.concat()?;
         if let (Some(left), Some(right)) = (row_of(&l), row_of(&r)) {
@@ -789,6 +848,22 @@ impl Parser {
         while self.eat_sym("::") {
             let ty = self.type_name()?;
             e = cast_expr(e, ty)?;
+        }
+        // `ts AT TIME ZONE 'UTC'`: every session's zone is UTC, so the
+        // instant and the wall-clock time are the same microseconds, read
+        // the other way. Another zone is left to the row executor.
+        if self.is_kw("AT") && self.toks.get(self.at + 1).is_some_and(|t| matches!(t, Tok::Word(w) if w.eq_ignore_ascii_case("TIME"))) {
+            self.at += 1;
+            self.expect_kw("TIME")?;
+            self.expect_kw("ZONE")?;
+            let zone = match self.next()? {
+                Tok::Str(z) => z,
+                t => return Err(format!("AT TIME ZONE {t:?}")),
+            };
+            if !["utc", "etc/utc", "gmt", "etc/gmt", "z", "zulu", "+00", "+00:00", "uct", "universal"].contains(&zone.trim().to_ascii_lowercase().as_str()) {
+                return Err("AT TIME ZONE of a zone other than UTC".into());
+            }
+            e = Expr::Function { name: "__AT_UTC".into(), args: vec![e], distinct: false, star: false };
         }
         if self.is_kw("COLLATE") || self.is_kw("AT") {
             return Err("COLLATE / AT TIME ZONE".into());
@@ -878,6 +953,9 @@ impl Parser {
                         return Ok(Expr::Literal(if up == "DATE" { Literal::Date(s) } else { Literal::Timestamp(s) }));
                     }
                     "INTERVAL" => return self.interval(),
+                    "CURRENT_DATE" | "CURRENT_TIMESTAMP" | "LOCALTIMESTAMP" if !self.peek().is_some_and(|t| t.is_sym("(")) => {
+                        return Ok(Expr::Function { name: up, args: vec![], distinct: false, star: false });
+                    }
                     "CASE" => return self.case(),
                     "EXISTS" => {
                         self.expect_sym("(")?;
@@ -912,7 +990,7 @@ impl Parser {
                         self.expect_sym(")")?;
                         return Ok(Expr::Extract { field, expr: e.boxed() });
                     }
-                    "SUBSTRING" if self.peek().is_some_and(|t| t.is_sym("(")) => {
+                    "SUBSTRING" | "SUBSTR" if self.peek().is_some_and(|t| t.is_sym("(")) => {
                         self.at += 1;
                         let e = self.expr()?;
                         let (mut from, mut len) = (None, None);
@@ -934,10 +1012,13 @@ impl Parser {
                     }
                     _ => {}
                 }
-                if reserved(&w) {
+                // `left(s, n)` and `right(s, n)` are functions where a value
+                // is wanted, though the words begin joins elsewhere.
+                let call = self.peek().is_some_and(|t| t.is_sym("("));
+                if reserved(&w) && !(call && matches!(up.as_str(), "LEFT" | "RIGHT")) {
                     return Err(format!("unexpected {w}"));
                 }
-                if self.peek().is_some_and(|t| t.is_sym("(")) {
+                if call {
                     return self.function(up);
                 }
                 self.name_rest(Ident { text: w, quoted: false })
@@ -1312,4 +1393,45 @@ fn row_comparison(op: BinOp, left: &[Expr], right: &[Expr]) -> Result<Expr, Stri
         }
         _ => return Err("this comparison of rows".into()),
     })
+}
+
+/// LIKE pattern `p` whose escape character is `e` (none when empty),
+/// written with `\\` as its escape.
+fn like_escaped(p: &str, e: &str) -> Result<String, String> {
+    let mut chars = e.chars();
+    let esc = chars.next();
+    if chars.next().is_some() {
+        return Err("invalid escape string: it must be empty or one character".into());
+    }
+    let mut out = String::with_capacity(p.len() + 4);
+    let mut it = p.chars();
+    while let Some(c) = it.next() {
+        if Some(c) == esc {
+            match it.next() {
+                Some(n) => {
+                    out.push('\\');
+                    out.push(n);
+                }
+                None => return Err("LIKE pattern must not end with escape character".into()),
+            }
+        } else if c == '\\' {
+            out.push_str("\\\\");
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod like_escape_tests {
+    use super::like_escaped;
+
+    #[test]
+    fn an_escape_becomes_a_backslash() {
+        assert_eq!(like_escaped("1!_%", "!").unwrap(), "1\\_%");
+        assert_eq!(like_escaped("a\\b%", "").unwrap(), "a\\\\b%");
+        assert_eq!(like_escaped("50#%", "#").unwrap(), "50\\%");
+        assert!(like_escaped("x!", "!").is_err());
+    }
 }

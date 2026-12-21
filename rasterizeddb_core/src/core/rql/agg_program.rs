@@ -70,6 +70,8 @@ enum Step {
 /// What a program gives for one row.
 pub(crate) enum Outcome {
     Value(PgNum),
+    /// A value past what a [`PgNum`] holds, as `pg_numeric` computes it.
+    Wide(crate::core::rql::wide_numeric::AnyNum),
     Null,
     /// A cell that is not the column's own form (another width). The
     /// expression's evaluator decides what such a row gives.
@@ -371,6 +373,61 @@ impl NumericProgram {
         }
     }
 
+    /// [`Self::run`] in either form of `numeric`, for a row whose value
+    /// leaves the fast one.
+    #[cold]
+    fn run_wide<'c>(&self, cell: &impl Fn(usize) -> Option<&'c [u8]>) -> Result<Outcome, String> {
+        use crate::core::rql::wide_numeric::{AnyNum, read_cell};
+        let mut stack: Vec<Option<AnyNum>> = Vec::new();
+        let read = |source: &Source| -> Option<&'c [u8]> {
+            if source.flag.and_then(cell).is_some_and(crate::core::rql::nullable::flag_is_set) {
+                return None;
+            }
+            cell(source.slot)
+        };
+        for step in &self.steps {
+            match step {
+                Step::Const(v) => stack.push(Some(AnyNum::N(*v))),
+                Step::Decimal(source, scale) => match read(source) {
+                    None => stack.push(None),
+                    Some(bytes) => match read_cell(bytes, *scale) {
+                        Some(v) => stack.push(Some(v)),
+                        None => return Ok(Outcome::Unread),
+                    },
+                },
+                Step::Int(source, ty) => match read(source) {
+                    None => stack.push(None),
+                    Some(bytes) => match crate::core::rql::expr::as_i64_bytes(ty, bytes) {
+                        Some(v) => stack.push(Some(AnyNum::N(PgNum::int(v as i128)))),
+                        None => return Ok(Outcome::Unread),
+                    },
+                },
+                Step::Op(op) => {
+                    let (Some(b), Some(a)) = (stack.pop(), stack.pop()) else {
+                        return Err("an aggregate argument's program is malformed".to_string());
+                    };
+                    let (Some(a), Some(b)) = (a, b) else {
+                        stack.push(None);
+                        continue;
+                    };
+                    stack.push(Some(match op {
+                        ArithOp::Add => a.add(&b)?,
+                        ArithOp::Sub => a.sub(&b)?,
+                        ArithOp::Mul => a.mul(&b)?,
+                        ArithOp::Div => a.div(&b)?,
+                        ArithOp::Rem => a.rem(&b)?,
+                    }));
+                }
+            }
+        }
+        Ok(match stack.pop() {
+            Some(Some(AnyNum::N(v))) => Outcome::Value(v),
+            Some(Some(v)) => Outcome::Wide(v),
+            Some(None) => Outcome::Null,
+            None => return Err("an aggregate argument's program is empty".to_string()),
+        })
+    }
+
     /// The argument's value for one row. `cell` gives a slot's bytes, or
     /// `None` when the row has no value there (absent, or typed NULL).
     #[inline]
@@ -408,14 +465,25 @@ impl NumericProgram {
                         stack.push(None);
                         continue;
                     };
+                    // `wide_numeric::AnyNum`'s fast form, so a value is the
+                    // one `pg_numeric` gives: past it, the row is computed
+                    // wide.
                     let value = match op {
                         ArithOp::Add => a.add(b),
                         ArithOp::Sub => a.sub(b),
-                        ArithOp::Mul => a.mul(b),
-                        ArithOp::Div => a.div(b).map_err(str::to_string)?,
+                        ArithOp::Mul => {
+                            (a.s + b.s <= crate::core::rql::pg_numeric::MAX_SCALE).then(|| a.m.checked_mul(b.m)).flatten().map(|m| PgNum { m, s: a.s + b.s })
+                        }
+                        ArithOp::Div => {
+                            let v = a.div(b).map_err(str::to_string)?;
+                            v.filter(|_| crate::core::rql::pg_numeric::select_div_scale(a, b) <= crate::core::rql::pg_numeric::MAX_SCALE)
+                        }
                         ArithOp::Rem => a.rem(b).map_err(str::to_string)?,
                     };
-                    stack.push(Some(value.ok_or_else(|| crate::core::rql::expr::PAST_38_DIGITS.to_string())?));
+                    match value {
+                        Some(v) => stack.push(Some(v)),
+                        None => return self.run_wide(&cell),
+                    }
                 }
             }
         }
@@ -589,6 +657,7 @@ mod tests {
                     // left to the rows.
                     Err(e) => assert!(null, "seed {seed} row {r}: {e}: {expr:?}"),
                     Ok(Outcome::Unread) => panic!("seed {seed} row {r}: unread"),
+                    Ok(Outcome::Wide(w)) => panic!("seed {seed} row {r}: a wide value {w:?} in a chunk the columns ran"),
                 }
             }
         }
@@ -635,6 +704,10 @@ mod tests {
                         assert_eq!(v.to_cell(), bytes, "seed {seed}");
                         values += 1;
                     }
+                    (Ok(Outcome::Wide(w)), Ok(Value::Data { bytes, .. })) => {
+                        assert_eq!(w.to_cell(), bytes, "seed {seed}: {expr:?}");
+                        values += 1;
+                    }
                     (Ok(Outcome::Null), Ok(Value::Null)) => nulls += 1,
                     (Err(ours), Err(theirs)) => {
                         assert_eq!(ours, theirs, "seed {seed}: {expr:?}");
@@ -646,6 +719,7 @@ mod tests {
                             Ok(Outcome::Value(v)) => format!("{v:?}"),
                             Ok(Outcome::Null) => "NULL".to_string(),
                             Ok(Outcome::Unread) => "an unread cell".to_string(),
+                            Ok(Outcome::Wide(w)) => format!("{w:?}"),
                             Err(e) => format!("the error {e}"),
                         }
                     ),

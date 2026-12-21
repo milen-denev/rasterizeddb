@@ -3886,11 +3886,21 @@ pub(crate) fn expand_array_calls(sql: &str) -> Option<String> {
             counter += 1;
             format!("__ea{counter}")
         });
-        let replacement = if field == "n" { format!("{alias}.n") } else { format!("({array})[{alias}.n]") };
+        // The position column is `__ean`, a name no table has: as `n`, an
+        // `n` of the statement's own tables was ambiguous (`SELECT n,
+        // unnest(a) FROM t`). A bare `.n` item keeps its name `n`.
+        let after = text[outer_close + 3..].trim_start();
+        let next = after.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '"')).next().unwrap_or("");
+        let named = next.eq_ignore_ascii_case("AS") || (!next.is_empty() && !next.eq_ignore_ascii_case("FROM"));
+        let replacement = match (field, named) {
+            ("n", true) => format!("{alias}.__ean"),
+            ("n", false) => format!("{alias}.__ean AS n"),
+            _ => format!("({array})[{alias}.__ean]"),
+        };
         let join = if known.is_some() {
             String::new()
         } else {
-            format!(" CROSS JOIN LATERAL generate_series(1, array_length({array}, 1)) AS {alias}(n) ")
+            format!(" CROSS JOIN LATERAL generate_series(1, array_length({array}, 1)) AS {alias}(__ean) ")
         };
         text = format!(
             "{}{}{}{}{}",

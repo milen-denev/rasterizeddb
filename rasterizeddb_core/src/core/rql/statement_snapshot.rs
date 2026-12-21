@@ -113,6 +113,20 @@ pub fn get_or_take(manager: &Arc<TransactionManager>, take: impl FnOnce() -> Vis
     get_or_take_noting(manager, Noting::Unknown, take)
 }
 
+/// How many snapshots the statement holds: a mark for [`rewind`].
+pub fn mark() -> usize {
+    READ.try_with(|read| read.lock().snapshots.len()).unwrap_or(0)
+}
+
+/// Drops the snapshots taken since `mark`: a reader that took the
+/// statement's snapshot and then gave the statement up (the columnar engine
+/// declining it) used none of them, and one taken under its transaction id
+/// would hide what the statement then writes under another (a CTE's
+/// temporary relation, written under the autocommit id).
+pub fn rewind(mark: usize) {
+    let _ = READ.try_with(|read| read.lock().snapshots.truncate(mark));
+}
+
 /// What a read tells a [`write_scope`] about its table.
 pub enum Noting<'a> {
     /// A plain table, and its `max_writer`.

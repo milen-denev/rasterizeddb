@@ -1248,6 +1248,13 @@ fn compare_values(a: &(DbType, &[u8]), b: &(DbType, &[u8]), document: bool) -> O
     }
     // NUMERICs carrying their own scales (`union_decimal_scales`): compared
     // at the larger of the two.
+    if *ta == DbType::DECIMAL
+        && *tb == DbType::DECIMAL
+        && (crate::core::rql::wide_numeric::is_wide_cell(va) || crate::core::rql::wide_numeric::is_wide_cell(vb))
+        && let Some(o) = crate::core::value_codec::numeric_cell_cmp(va, vb)
+    {
+        return o;
+    }
     if *ta == DbType::DECIMAL && *tb == DbType::DECIMAL && (va.len() == 17 || vb.len() == 17) {
         let nine = crate::core::value_codec::DECIMAL_SCALE;
         if let (Some((x, sx)), Some((y, sy))) = (decimal_at(va, nine), decimal_at(vb, nine)) {

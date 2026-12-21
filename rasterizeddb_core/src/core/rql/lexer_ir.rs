@@ -68,7 +68,16 @@ fn value_to_mb_scaled(
     // An unconstrained NUMERIC that keeps each value's own scale: the number
     // as written, every digit and its display scale.
     if *db_type == DbType::DECIMAL && own_scale && !value_str.trim().eq_ignore_ascii_case("NULL") {
-        let cell = crate::core::value_codec::own_scale_cell(value_str)?;
+        let cell = crate::core::value_codec::own_scale_cell_any(value_str)?;
+        // A declared `NUMERIC(p, s)` past 38 digits keeps its values so too,
+        // held to the declaration.
+        let cell = match crate::core::value_codec::hold_declared_numeric(cell, scale, precision) {
+            Ok(cell) => cell,
+            Err(reason) => {
+                REFUSAL.with(|r| *r.borrow_mut() = Some(reason));
+                return None;
+            }
+        };
         let mut mb = MEMORY_POOL.acquire(cell.len());
         mb.into_slice_mut().copy_from_slice(&cell);
         return Some(mb);
@@ -1330,7 +1339,7 @@ pub(crate) fn parse_csv_values(s: &str) -> Vec<&str> {
 /// zero-filled value of the right width turns what would be a crashed worker
 /// into a stored default.
 fn fit_to_width(data: MemoryBlock, db_type: &DbType, width: usize, col_name: &str) -> MemoryBlock {
-    if db_type.is_variable_width() || data.into_slice().len() == width {
+    if crate::core::value_codec::fits_slot(db_type, width as u32, data.into_slice()) {
         return data;
     }
 
@@ -1486,7 +1495,14 @@ pub(crate) fn encode_column_value(
                         m,
                         own.or(scale).unwrap_or(crate::core::value_codec::DECIMAL_SCALE),
                     ),
-                    None => "NULL".to_string(),
+                    // Past 38 digits: its text, every digit (`wide_numeric`).
+                    None => match crate::core::rql::wide_numeric::WideNum::from_wide_cell(&bytes) {
+                        Some(w) => w.to_text(),
+                        None => {
+                            REFUSAL.with(|r| *r.borrow_mut() = Some("a numeric could not be read".to_string()));
+                            return None;
+                        }
+                    },
                 }
             }
             // A `real` (`CAST('0.1' AS real)`) bound for a `double

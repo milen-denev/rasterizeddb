@@ -1766,7 +1766,7 @@ fn temp_name(cte: &str, statement: &str, index: usize) -> String {
 /// A name is a relation reference when it follows `FROM`/`JOIN`, or when it
 /// qualifies something (`domain_id.id`). A name *preceded* by a dot is a column
 /// of something else and is left as it is.
-fn replace_relation_references(sql: &str, from: &str, to: &str) -> String {
+pub(crate) fn replace_relation_references(sql: &str, from: &str, to: &str) -> String {
     // Bytes, not `char`s: pushing a byte of a multi-byte character as a
     // `char` re-encoded it on its own, so `t = 'é'` in a statement over a CTE
     // compared against `'Ã©'` and matched nothing.

@@ -295,6 +295,10 @@ pub(super) fn encode_cell_text(
         DbType::DECIMAL => {
             // A value carrying its own display scale (an `AVG` result) wins
             // over the column's, exactly as `format_column_text_scaled` does.
+            if let Some(w) = crate::core::rql::wide_numeric::WideNum::from_wide_cell(bytes) {
+                out.extend_from_slice(w.to_text().as_bytes());
+                return true;
+            }
             if let Some((v, Some(own))) = vc::split_decimal_cell(bytes) {
                 vc::format_decimal_scaled_into(v, own, out);
                 return true;
@@ -485,6 +489,10 @@ pub(super) fn encode_cell_binary(
         }
         DbType::DECIMAL => {
             // Own display scale first, as `format_column_binary` does.
+            if let Some(w) = crate::core::rql::wide_numeric::WideNum::from_wide_cell(bytes) {
+                out.extend_from_slice(&w.to_pg_binary());
+                return true;
+            }
             if let Some((v, Some(own))) = crate::core::value_codec::split_decimal_cell(bytes) {
                 out.extend_from_slice(&crate::core::value_codec::encode_pg_numeric_with_dscale(v, own));
                 return true;

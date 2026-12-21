@@ -221,6 +221,17 @@ pub async fn reading(database: &Arc<Database>, rollup: &Rollup, tx: Option<TxId>
         })
         .collect();
     drop(known);
+    // A stretch is stored when each of its partitions (a `partition_by`
+    // bucket's) is.
+    let mut states: Vec<(i64, i64, bool)> = states;
+    states.sort_by_key(|s| (s.0, s.1));
+    states.dedup_by(|later, kept| {
+        let same = (later.0, later.1) == (kept.0, kept.1);
+        if same {
+            kept.2 &= later.2;
+        }
+        same
+    });
     let (stored, live) = split(&states);
     Ok(rollup.read(&stored, &live))
 }

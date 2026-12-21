@@ -882,7 +882,14 @@ impl Database {
         let own_scale: Vec<String> = columns
             .iter()
             .filter(|c| c.data_type == crate::core::db_type::DbType::DECIMAL)
-            .filter(|c| !ct.type_modifiers.iter().any(|m| !m.is_deleted && m.column.eq_ignore_ascii_case(&c.name)))
+            .filter(|c| {
+                crate::core::rql::type_modifier::numeric_keeps_own_scale(
+                    ct.type_modifiers
+                        .iter()
+                        .find(|m| !m.is_deleted && m.column.eq_ignore_ascii_case(&c.name))
+                        .map(|m| m.precision),
+                )
+            })
             .map(|c| c.name.clone())
             .collect();
         // The slot every earlier build wrote, for tests of such tables.

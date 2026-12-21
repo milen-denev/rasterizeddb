@@ -116,6 +116,85 @@ pub enum Func {
     ToTimestamp,
     /// inet containment: `a <<= b` (`strict`: `<<`); `reversed`: `>>=`/`>>`.
     InetWithin { strict: bool, reversed: bool },
+    /// A function the row executor computes, on each row's values
+    /// ([`row_function`]): its answers and errors are that executor's.
+    Row(crate::core::rql::expr::TextFunc),
+}
+
+/// The row executor's function `name` of `n` arguments the engine calls
+/// ([`Func::Row`]), with the type it answers in: `Ty::F64` takes its
+/// numbers as doubles.
+fn row_function(name: &str, n: usize) -> Option<(crate::core::rql::expr::TextFunc, Ty)> {
+    use crate::core::rql::expr::TextFunc;
+    let ty = match name {
+        "MD5" | "REVERSE" | "INITCAP" | "REPEAT" | "TRANSLATE" | "REGEXP_REPLACE" | "TO_HEX" | "CHR" | "QUOTE_LITERAL"
+        | "CONCAT_WS" | "FORMAT" | "TO_CHAR" | "HOST" | "ABBREV" | "REGEXP_SUBSTR" | "OVERLAY" | "LPAD" | "RPAD"
+        | "SIMILAR_TO_ESCAPE" | "ENCODE" | "CONVERT_FROM" | "JSON_BUILD_OBJECT" | "JSON_BUILD_ARRAY" => Ty::Str,
+        "SHA224" | "SHA256" | "SHA384" | "SHA512" | "DECODE" | "CONVERT_TO" => Ty::Raw(Raw::Bytea),
+        "ASCII" | "REGEXP_COUNT" | "WIDTH_BUCKET" => Ty::Int,
+        "POWER" | "POW" | "SQRT" | "CBRT" | "EXP" | "LN" | "SIN" | "COS" | "TAN" | "COT" | "ASIN" | "ACOS" | "ATAN" | "ATAN2"
+        | "SINH" | "COSH" | "TANH" | "ASINH" | "ACOSH" | "ATANH" | "DEGREES" | "RADIANS" | "PI" => Ty::F64,
+        "LOG" if n == 1 => Ty::F64,
+        "REGEXP_LIKE" => Ty::Bool,
+        _ => return None,
+    };
+    let f = match name {
+        "REGEXP_LIKE" if (2..=3).contains(&n) => TextFunc::RegexpLike,
+        "LPAD" if (2..=3).contains(&n) => TextFunc::Lpad,
+        "RPAD" if (2..=3).contains(&n) => TextFunc::Rpad,
+        "SIMILAR_TO_ESCAPE" if (1..=2).contains(&n) => TextFunc::SimilarToEscape,
+        "REGEXP_LIKE" | "LPAD" | "RPAD" | "SIMILAR_TO_ESCAPE" => return None,
+        _ => TextFunc::Pg(crate::core::rql::pg_functions::lookup(name, n)?.ok()?),
+    };
+    Some((f, ty))
+}
+
+/// A value of the engine's as the row executor's.
+fn row_value(s: &Scalar, ty: Ty, db: &DbType) -> Result<crate::core::rql::expr::Value, String> {
+    use crate::core::rql::expr::Value;
+    let data = |bytes: Vec<u8>, db_type: DbType| Value::Data { bytes, db_type };
+    Ok(match (s, ty) {
+        (Scalar::Null, _) => Value::Null,
+        (Scalar::Bool(b), _) => data(vec![*b as u8], DbType::BOOL),
+        (Scalar::F64(v), _) => data(v.to_le_bytes().to_vec(), DbType::F64),
+        (Scalar::Str(b), Ty::Raw(_)) => data(b.clone(), db.clone()),
+        // A `json` argument is written into a document as it is.
+        (Scalar::Str(b), _) => data(b.clone(), if *db == DbType::JSONTEXT { DbType::JSONTEXT } else { DbType::STRING }),
+        // (The row format's date is big-endian: `pg_types::format_date`.)
+        (Scalar::Int(v), Ty::Date) => data((*v as i32).to_be_bytes().to_vec(), DbType::DATE),
+        (Scalar::Int(v), Ty::Iv) => data(crate::core::pg_types::encode_interval(crate::core::pg_types::interval_between(*v)), DbType::INTERVAL),
+        (Scalar::Int(v), Ty::Ts) => data(v.to_le_bytes().to_vec(), if *db == DbType::DATETIME { DbType::DATETIME } else { DbType::TIMESTAMP }),
+        (Scalar::Int(v), _) => {
+            let db = match db {
+                DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 => db.clone(),
+                _ => DbType::I64,
+            };
+            let crate::core::columnar::types::Class::Int { width, big_endian, .. } = crate::core::columnar::types::class_of(&db) else {
+                return Err("an integer of this width".into());
+            };
+            let w = width as usize;
+            data(if big_endian { v.to_be_bytes()[8 - w..].to_vec() } else { v.to_le_bytes()[..w].to_vec() }, db)
+        }
+        (Scalar::Dec(v), _) => data(v.to_le_bytes().to_vec(), DbType::DECIMAL),
+        (Scalar::Num(v), _) => data(v.to_cell_array().to_vec(), DbType::DECIMAL),
+    })
+}
+
+/// The row executor's answer as a value of type `ty`.
+fn engine_value(v: crate::core::rql::expr::Value, ty: Ty) -> Result<Scalar, String> {
+    use crate::core::rql::expr::Value;
+    let Value::Data { bytes, db_type } = v else { return Ok(Scalar::Null) };
+    let le = |n: usize| bytes.get(..n).map(|b| { let mut a = [0u8; 8]; a[..n].copy_from_slice(b); a });
+    Ok(match (ty, bytes.len()) {
+        (Ty::Str | Ty::Raw(Raw::Bytea), _) => Scalar::Str(bytes),
+        (Ty::Bool, _) => Scalar::Bool(bytes.first().is_some_and(|b| *b != 0)),
+        (Ty::F64, 8) if db_type == DbType::F64 => Scalar::F64(f64::from_le_bytes(le(8).unwrap())),
+        (Ty::F64, 4) if db_type == DbType::F32 => Scalar::F64(f32::from_le_bytes(le(4).unwrap()[..4].try_into().unwrap()) as f64),
+        (Ty::Int, 8) => Scalar::Int(i64::from_le_bytes(le(8).unwrap())),
+        (Ty::Int, 4) => Scalar::Int(i32::from_le_bytes(le(4).unwrap()[..4].try_into().unwrap()) as i64),
+        (Ty::Int, 2) => Scalar::Int(i16::from_le_bytes(le(2).unwrap()[..2].try_into().unwrap()) as i64),
+        _ => return Err(format!("a function answered a {db_type:?} where a {ty:?} was expected")),
+    })
 }
 
 /// What `date_trunc` cuts to.
@@ -321,6 +400,27 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             let sign = if *op == BinOp::Add { 1 } else { -1 };
             shift(bind(left, env)?, sign, months, days, micros)
         }
+        // `a - b > interval '1 hour'` of two timestamps: `a > b + interval`,
+        // the same for a span of fixed length (no months).
+        Expr::Binary { op: op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), left, right }
+            if matches!((&**left, &**right), (Expr::Binary { op: BinOp::Sub, .. }, Expr::Literal(Literal::Interval { months: 0, .. }))) =>
+        {
+            let (Expr::Binary { left: a, right: b, .. }, Expr::Literal(Literal::Interval { days, micros, .. })) = (&**left, &**right) else {
+                unreachable!()
+            };
+            let (a, b) = (bind(a, env)?, bind(b, env)?);
+            if a.ty != Ty::Ts || b.ty != Ty::Ts {
+                return compared_with_interval(*op, binary(BinOp::Sub, a, b)?, 0, *days, *micros);
+            }
+            binary(*op, a, shift(b, 1, 0, *days, *micros)?)
+        }
+        // An interval compared with an interval constant.
+        Expr::Binary { op: op @ (BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge), left, right }
+            if matches!(**right, Expr::Literal(Literal::Interval { .. })) =>
+        {
+            let Expr::Literal(Literal::Interval { months, days, micros }) = **right else { unreachable!() };
+            compared_with_interval(*op, bind(left, env)?, months, days, micros)
+        }
         Expr::Binary { op, left, right } => {
             let l = bind(left, env)?;
             let r = bind(right, env)?;
@@ -396,8 +496,32 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             Ok(BE { k: K::Case(arms, otherwise), ty, db })
         }
         Expr::Cast { expr, ty } => cast_named(bind(expr, env)?, ty).map(|b| b.folded()),
+        // `EXTRACT(EPOCH FROM a - b)` of two timestamps: the seconds between,
+        // as the difference of their epochs (each exact to the microsecond).
+        Expr::Extract { field, expr }
+            if field == "EPOCH" && matches!(&**expr, Expr::Binary { op: BinOp::Sub, .. }) =>
+        {
+            let Expr::Binary { left, right, .. } = &**expr else { unreachable!() };
+            let (l, r) = (bind(left, env)?, bind(right, env)?);
+            let epoch = |x: BE| BE::new(K::Extract(Field::Epoch, Box::new(x)), Ty::Dec(6));
+            if l.ty != Ty::Ts || r.ty != Ty::Ts {
+                // A date and a timestamp: their interval's seconds.
+                let x = binary(BinOp::Sub, l, r)?;
+                if x.ty != Ty::Iv {
+                    return Err("EXTRACT EPOCH of a difference that is not of timestamps".into());
+                }
+                return Ok(epoch(BE { ty: Ty::Ts, db: DbType::TIMESTAMP, ..x }));
+            }
+            arith(Arith::Sub, epoch(l), epoch(r))
+        }
         Expr::Extract { field, expr } => {
             let x = bind(expr, env)?;
+            // The seconds an interval spans: its microseconds, as a
+            // timestamp's epoch is.
+            if x.ty == Ty::Iv && field.as_str() == "EPOCH" {
+                let x = BE { ty: Ty::Ts, db: DbType::TIMESTAMP, ..x };
+                return Ok(BE::new(K::Extract(Field::Epoch, Box::new(x)), Ty::Dec(6)));
+            }
             if !matches!(x.ty, Ty::Date | Ty::Ts) {
                 return Err("EXTRACT from a non-date".into());
             }
@@ -437,6 +561,19 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             if name == "TIME_BUCKET" {
                 return time_bucket(args, env);
             }
+            if name == "DATE_BIN" {
+                return date_bin(args, env);
+            }
+            if name == "__AT_UTC" {
+                let [x] = &args[..] else { return Err("AT TIME ZONE arguments".into()) };
+                let x = bind(x, env)?;
+                if x.ty != Ty::Ts {
+                    return Err("AT TIME ZONE of this type".into());
+                }
+                // timestamptz gives timestamp, and timestamp timestamptz.
+                let db = if x.db == DbType::DATETIME { DbType::TIMESTAMP } else { DbType::DATETIME };
+                return Ok(BE { db, ..x });
+            }
             // The statement's clock: one value for every row, as the row
             // executor gives.
             if args.is_empty() {
@@ -444,6 +581,14 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                 let us = match name.as_str() {
                     "NOW" | "TRANSACTION_TIMESTAMP" | "CURRENT_TIMESTAMP" => Some(statement_clock::transaction_us()),
                     "STATEMENT_TIMESTAMP" => Some(statement_clock::statement_us()),
+                    "LOCALTIMESTAMP" => {
+                        return Ok(BE { k: K::Lit(Scalar::Int(statement_clock::transaction_us())), ty: Ty::Ts, db: DbType::TIMESTAMP });
+                    }
+                    // The day in the session's zone, UTC.
+                    "CURRENT_DATE" => {
+                        let day = statement_clock::transaction_us().div_euclid(DAY_US) - PG_EPOCH_DAYS;
+                        return Ok(BE { k: K::Lit(Scalar::Int(day)), ty: Ty::Date, db: DbType::DATE });
+                    }
                     _ => None,
                 };
                 if let Some(us) = us {
@@ -476,7 +621,35 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                 "__INET_WITHIN" => Func::InetWithin { strict: true, reversed: false },
                 "__INET_CONTAINS_EQ" => Func::InetWithin { strict: false, reversed: true },
                 "__INET_CONTAINS" => Func::InetWithin { strict: true, reversed: true },
-                n => return Err(format!("function {n}")),
+                n => {
+                    let Some((rf, ty)) = row_function(n, args.len()) else { return Err(format!("function {n}")) };
+                    let mut bound = args.iter().map(|a| bind(a, env)).collect::<Result<Vec<_>, String>>()?;
+                    if ty == Ty::F64 {
+                        // Of doubles: a decimal is PostgreSQL's numeric form,
+                        // left to the row executor.
+                        if bound.iter().any(|b| !matches!(b.ty, Ty::Int | Ty::F64) && !matches!(b.k, K::Lit(Scalar::Null))) {
+                            return Err(format!("{n} of a non-double"));
+                        }
+                        bound = bound.into_iter().map(|b| cast(b, Ty::F64)).collect::<Result<_, _>>()?;
+                    }
+                    // A document shows a number with the places it has: each
+                    // decimal as one that says them.
+                    let json = matches!(n, "JSON_BUILD_OBJECT" | "JSON_BUILD_ARRAY");
+                    if json {
+                        bound = bound.into_iter().map(|b| if matches!(b.ty, Ty::Dec(_)) { cast(b, Ty::Num) } else { Ok(b) }).collect::<Result<_, _>>()?;
+                    }
+                    if bound.iter().any(|b| matches!(b.ty, Ty::Dec(_) | Ty::Num)) && n != "TO_CHAR" && n != "WIDTH_BUCKET" && !json {
+                        return Err(format!("{n} of a decimal"));
+                    }
+                    let db = match ty {
+                        Ty::Int => DbType::I32,
+                        // `json`: text described as json, as the row
+                        // executor's answer is.
+                        Ty::Str if json => DbType::JSONTEXT,
+                        _ => ty.db(),
+                    };
+                    return Ok(BE { k: K::Func(Func::Row(rf), bound), ty, db }.folded());
+                }
             };
             let mut bound = args.iter().map(|a| bind(a, env)).collect::<Result<Vec<_>, String>>()?;
             let mut db = None;
@@ -497,6 +670,7 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                 Func::Upper | Func::Lower | Func::Trim => Ty::Str,
                 Func::Ltrim | Func::Rtrim | Func::Left | Func::Right | Func::Replace | Func::SplitPart => Ty::Str,
                 Func::StartsWith => Ty::Bool,
+                Func::Row(_) => return Err("a row function bound twice".into()),
                 Func::Length | Func::Strpos => Ty::Int,
                 Func::Floor | Func::Ceil => match bound.iter().map(|b| b.ty).collect::<Vec<_>>()[..] {
                     [Ty::F64] => Ty::F64,
@@ -748,6 +922,7 @@ fn cast_named(b: BE, t: &TypeName) -> Result<BE, String> {
         "CIDR" => (Ty::Raw(Raw::Cidr), DbType::CIDR),
         "MACADDR" => (Ty::Raw(Raw::Mac), DbType::MACADDR),
         "MACADDR8" => (Ty::Raw(Raw::Mac8), DbType::MACADDR8),
+        "BYTEA" => (Ty::Raw(Raw::Bytea), DbType::BYTEA),
         n => return Err(format!("cast to {n}")),
     };
     if !t.modifiers.is_empty() {
@@ -914,7 +1089,8 @@ pub fn cast(b: BE, ty: Ty) -> Result<BE, String> {
             | (Ty::F64, Ty::Int | Ty::Num)
             | (Ty::Date, Ty::Ts)
             | (Ty::Ts, Ty::Date)
-            | (Ty::Int | Ty::Dec(_) | Ty::Num | Ty::Raw(_) | Ty::Bool | Ty::F64 | Ty::Ts | Ty::Date, Ty::Str)
+            | (Ty::Int | Ty::Dec(_) | Ty::Num | Ty::Raw(_) | Ty::Bool | Ty::F64 | Ty::Ts | Ty::Date | Ty::Iv, Ty::Str)
+            | (Ty::Str, Ty::Raw(Raw::Bytea))
     );
     if !ok {
         return Err(format!("cast from {:?} to {ty:?}", b.ty));
@@ -929,6 +1105,11 @@ pub fn coerce_scalar(s: &Scalar, from: Ty, to: Ty) -> Result<Scalar, String> {
         return Ok(s.clone());
     }
     Ok(match (s, to) {
+        // (Not trimmed.)
+        (Scalar::Str(t), Ty::Raw(Raw::Bytea)) => {
+            let t = std::str::from_utf8(t).map_err(|_| "literal is not UTF-8")?;
+            Scalar::Str(crate::core::value_codec::byteain(t).map_err(|e| format!("22P02: {e}"))?)
+        }
         (Scalar::Str(t), _) => {
             let t = std::str::from_utf8(t).map_err(|_| "literal is not UTF-8")?.trim();
             match to {
@@ -939,6 +1120,12 @@ pub fn coerce_scalar(s: &Scalar, from: Ty, to: Ty) -> Result<Scalar, String> {
                     return Err("a time zone in a literal".into());
                 }
                 Ty::Ts => Scalar::Int(parse_ts(t)?),
+                // Compared by PostgreSQL's sort key: a month thirty days.
+                Ty::Iv => {
+                    let (months, days, micros) = crate::core::columnar::sql::parser::interval_text(t)?;
+                    let key = (months as i128 * 30 + days as i128) * DAY_US as i128 + micros as i128;
+                    Scalar::Int(i64::try_from(key).map_err(|_| "22008: interval out of range".to_string())?)
+                }
                 Ty::Int => Scalar::Int(t.parse().map_err(|_| format!("bad integer {t:?}"))?),
                 Ty::Dec(_) | Ty::Num => {
                     let x = crate::core::rql::pg_numeric::parse_text(t).ok_or("bad numeric")?;
@@ -1001,6 +1188,10 @@ fn scalar_text(s: &Scalar, ty: Ty, db: DbType) -> String {
     use crate::core::value_codec as vc;
     match (s, ty) {
         (Scalar::Int(v), Ty::Int) => v.to_string(),
+        (Scalar::Int(v), Ty::Iv) => {
+            let iv = crate::core::pg_types::interval_between(*v);
+            crate::core::pg_types::format_interval(&crate::core::pg_types::encode_interval(iv)).unwrap_or_default()
+        }
         (Scalar::Int(v), Ty::Ts) => {
             let mut t = vc::format_timestamp_us(*v);
             if db == DbType::DATETIME {
@@ -1022,6 +1213,8 @@ fn scalar_text(s: &Scalar, ty: Ty, db: DbType) -> String {
             Raw::Inet => crate::core::value_codec::format_inet(b).unwrap_or_default(),
             Raw::Cidr => crate::core::value_codec::format_cidr(b).unwrap_or_default(),
             Raw::Mac | Raw::Mac8 => crate::core::pg_types::format_macaddr(b),
+            Raw::Bytea => crate::core::value_codec::format_bytea(b),
+            Raw::Numeric => crate::core::rql::wide_numeric::read_cell(b, None).map(|v| v.to_text()).unwrap_or_default(),
         },
         (Scalar::Str(b), _) => String::from_utf8_lossy(b).into_owned(),
         (Scalar::Int(v), _) => v.to_string(),
@@ -1095,6 +1288,15 @@ fn binary(op: BinOp, l: BE, r: BE) -> Result<BE, String> {
         BinOp::Mod => Arith::Mod,
         _ => unreachable!(),
     };
+    // timestamp - timestamp (a date read as its midnight): an interval.
+    if a == Arith::Sub && matches!(l.ty, Ty::Date | Ty::Ts) && matches!(r.ty, Ty::Date | Ty::Ts) && (l.ty == Ty::Ts || r.ty == Ty::Ts) {
+        return between(l, r);
+    }
+    // date - date: the days between, an integer.
+    if l.ty == Ty::Date && r.ty == Ty::Date && a == Arith::Sub {
+        let days = |b: BE| BE { ty: Ty::Int, db: DbType::I32, ..b };
+        return arith(a, days(l), days(r));
+    }
     // date ± integer: a date that many days on.
     if l.ty == Ty::Date && matches!(a, Arith::Add | Arith::Sub) && r.ty == Ty::Int {
         if let K::Lit(Scalar::Int(n)) = r.k {
@@ -1127,6 +1329,25 @@ pub fn arith(op: Arith, l: BE, r: BE) -> Result<BE, String> {
     };
     let (l, r) = if ty == Ty::Num { (cast(l, ty)?, cast(r, ty)?) } else { (l, r) };
     Ok(BE { k: K::Arith(op, Box::new(l), Box::new(r)), ty, db }.folded())
+}
+
+/// `l - r` of two timestamps (or a date and a timestamp), an interval.
+fn between(l: BE, r: BE) -> Result<BE, String> {
+    // Both as timestamps (a cast takes the type it is bound with, so the
+    // operands keep theirs): the subtraction is of their microseconds.
+    let (l, r) = (cast(l, Ty::Ts)?, cast(r, Ty::Ts)?);
+    Ok(BE { k: K::Arith(Arith::Sub, Box::new(l), Box::new(r)), ty: Ty::Iv, db: DbType::INTERVAL }.folded())
+}
+
+/// `x <op> INTERVAL …` of an interval `x`: compared by PostgreSQL's sort key
+/// (a month thirty days, a day 24 hours), which for `x` is its microseconds.
+fn compared_with_interval(op: BinOp, x: BE, months: i64, days: i64, micros: i64) -> Result<BE, String> {
+    if x.ty != Ty::Iv {
+        return Err(format!("{:?} compared with an interval", x.ty));
+    }
+    let key = (months as i128 * 30 + days as i128) * DAY_US as i128 + micros as i128;
+    let key = i64::try_from(key).map_err(|_| "22008: interval out of range".to_string())?;
+    binary(op, x, BE::lit(Scalar::Int(key), Ty::Iv))
 }
 
 /// Binds `date ± INTERVAL …`: the parser's interval literal never reaches
@@ -1537,7 +1758,13 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
                     }
                     V::Const(s, e.ty, e.db.clone())
                 }
-                V::Col(c) => {
+                V::Col(mut c) => {
+                    // A timestamp's text follows the type it was bound as:
+                    // `ts AT TIME ZONE 'UTC'` reads a timestamptz column as a
+                    // timestamp, shown with no zone.
+                    if x.ty == Ty::Ts && c.ty == Ty::Ts {
+                        c.db = x.db.clone();
+                    }
                     let mut c = cast_col(c, e.ty)?;
                     if let Data::I64(v) = &c.data
                         && e.ty == Ty::Int
@@ -1687,6 +1914,20 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
                     }
                 }
                 bld.push(&best);
+            }
+            V::Col(bld.finish())
+        }
+        K::Func(Func::Row(rf), args) => {
+            let vals = args.iter().map(|a| eval(a, b)).collect::<Result<Vec<_>, String>>()?;
+            let mut bld = ColBuilder::new(e.ty, e.db.clone(), n);
+            let mut values = Vec::with_capacity(args.len());
+            for i in 0..n {
+                values.clear();
+                for (v, a) in vals.iter().zip(args) {
+                    values.push(row_value(&v.scalar(i), a.ty, &a.db)?);
+                }
+                let out = crate::core::rql::expr::call_on_values(*rf, &values)?;
+                bld.push(&engine_value(out, e.ty)?);
             }
             V::Col(bld.finish())
         }
@@ -1908,6 +2149,33 @@ fn time_bucket(args: &[Expr], env: &mut dyn Env) -> Result<BE, String> {
     if date { cast(b, Ty::Date) } else { Ok(b) }
 }
 
+/// `date_bin(stride, at, origin)`: the start of the stride, counted from
+/// `origin`, that `at` falls in. A stride of months has no fixed length and
+/// is refused, as PostgreSQL refuses it; a date is read as its midnight.
+fn date_bin(args: &[Expr], env: &mut dyn Env) -> Result<BE, String> {
+    let [width, at, origin] = args else { return Err("DATE_BIN arguments".into()) };
+    let (months, days, micros) = match width {
+        Expr::Literal(Literal::Interval { months, days, micros }) => (*months, *days, *micros),
+        Expr::Literal(Literal::Str(s)) => crate::core::columnar::sql::parser::interval_text(s)?,
+        _ => return Err("DATE_BIN of a computed stride".into()),
+    };
+    let width = days.checked_mul(DAY_US).and_then(|d| d.checked_add(micros)).ok_or("DATE_BIN that wide")?;
+    if months != 0 || width <= 0 {
+        return Err("DATE_BIN of this stride".into());
+    }
+    let origin = match cast(bind(origin, env)?, Ty::Ts)? {
+        BE { k: K::Lit(Scalar::Int(o)), .. } => o,
+        _ => return Err("DATE_BIN from a computed origin".into()),
+    };
+    let x = bind(at, env)?;
+    if !matches!(x.ty, Ty::Ts | Ty::Date) {
+        return Err("DATE_BIN of this type".into());
+    }
+    let x = cast(x, Ty::Ts)?;
+    let db = x.db.clone();
+    Ok(BE { k: K::Func(Func::Trunc(Unit::Bin { width, origin }), vec![x]), ty: Ty::Ts, db })
+}
+
 fn truncate(t: i64, unit: Unit) -> i64 {
     use crate::core::value_codec::{civil_from_days, days_from_civil};
     let day = t.div_euclid(DAY_US);
@@ -1979,6 +2247,9 @@ fn text1(f: Func, vals: &[V], i: usize) -> Result<Scalar, String> {
 }
 
 fn func1(f: Func, vals: &[V], i: usize) -> Result<Scalar, String> {
+    if let Func::Row(rf) = f {
+        return Err(format!("{rf:?} without its types"));
+    }
     let s = vals[0].scalar(i);
     if vals.iter().any(|v| matches!(v, V::Const(Scalar::Null, ..)) || v.scalar(i).is_null()) {
         return Ok(Scalar::Null);
@@ -2416,7 +2687,10 @@ fn eval_arith<'a>(op: Arith, l: &BE, r: &BE, ty: Ty, b: &'a Batch) -> Result<V, 
                 let v = match op {
                     Arith::Add => x.add(y),
                     Arith::Sub => x.sub(y),
-                    Arith::Mul => x.mul(y),
+                    // Every place kept, as PostgreSQL shows them: a product
+                    // whose places 38 digits do not hold is the row
+                    // executor's (wide), never one shown with fewer.
+                    Arith::Mul => x.m.checked_mul(y.m).and_then(|m| PgNum::new(m, x.s + y.s)),
                     Arith::Div => x.div(y).map_err(|e| format!("22012: {e}"))?,
                     Arith::Mod => x.rem(y).map_err(|e| format!("22012: {e}"))?,
                 };
@@ -2489,6 +2763,19 @@ pub fn cast_col(c: Col, to: Ty) -> Result<Col, String> {
         }
         (Data::I64(v), Ty::Date, Ty::Ts) => Data::I64(v.iter().map(|d| (d + PG_EPOCH_DAYS) * DAY_US).collect()),
         (Data::I64(v), Ty::Ts, Ty::Date) => Data::I64(v.iter().map(|t| t.div_euclid(DAY_US) - PG_EPOCH_DAYS).collect()),
+        // PostgreSQL's `byteain`: `\x` and hex pairs, or escapes.
+        (Data::Str(v), Ty::Str, Ty::Raw(Raw::Bytea)) => {
+            let mut s = StrVec::with_capacity(c.len());
+            for i in 0..c.len() {
+                if !held(i) {
+                    s.push(b"");
+                    continue;
+                }
+                let t = std::str::from_utf8(v.get(i)).map_err(|_| "22021: invalid byte sequence for encoding \"UTF8\"".to_string())?;
+                s.push(&crate::core::value_codec::byteain(t).map_err(|e| format!("22P02: {e}"))?);
+            }
+            Data::Str(s)
+        }
         (_, from, Ty::Str) => {
             let mut s = StrVec::with_capacity(c.len());
             for i in 0..c.len() {

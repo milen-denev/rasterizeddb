@@ -80,6 +80,14 @@ impl Encoding {
     }
 }
 
+/// Whether a chunk of `chunk`'s class is one of a column of `declared`'s: the
+/// same class, or cells of any length in a NUMERIC column of seventeen-byte
+/// cells, whose run held a value past 38 digits ([`ColumnBuilder::push`]).
+pub fn class_holds(declared: Class, chunk: Class) -> bool {
+    declared == chunk
+        || (declared == Class::Fixed(crate::core::value_codec::NUMERIC_OWN_SCALE_SIZE as u16) && chunk == Class::Var)
+}
+
 /// A column's values for a run of rows, decoded. Rows whose validity bit is
 /// clear hold an unspecified value.
 #[derive(Clone, Debug, PartialEq)]
@@ -149,6 +157,7 @@ impl ColumnBuilder {
     pub fn push(&mut self, cell: Option<&[u8]>) -> Result<(), String> {
         self.valid.push(cell.is_some());
         self.any_null |= cell.is_none();
+        let mut promoted = None;
         match (&mut self.data, self.class) {
             (Data::Int(v), Class::Int { width, signed, big_endian }) => {
                 let x = match cell {
@@ -160,6 +169,20 @@ impl ColumnBuilder {
             }
             (Data::Fixed { width, bytes }, _) => match cell {
                 Some(b) if b.len() == *width as usize => bytes.extend_from_slice(b),
+                // A NUMERIC past 38 digits in a column of seventeen-byte
+                // cells: the column's cells become of any length, each
+                // as it was (`encode` keeps such a column as Var).
+                Some(b)
+                    if *width as u32 == crate::core::value_codec::NUMERIC_OWN_SCALE_SIZE
+                        && crate::core::rql::wide_numeric::is_wide_cell(b) =>
+                {
+                    let w = *width as usize;
+                    let mut offsets: Vec<u32> = (0..=bytes.len() / w).map(|i| (i * w) as u32).collect();
+                    let mut all = std::mem::take(bytes);
+                    all.extend_from_slice(b);
+                    offsets.push(all.len() as u32);
+                    promoted = Some(Data::Var { offsets, bytes: all });
+                }
                 Some(b) => return Err(format!("{} bytes for a {width}-byte column", b.len())),
                 None => bytes.resize(bytes.len() + *width as usize, 0),
             },
@@ -173,6 +196,10 @@ impl ColumnBuilder {
                 offsets.push(bytes.len() as u32);
             }
             _ => unreachable!("data follows class"),
+        }
+        if let Some(data) = promoted {
+            self.class = Class::Var;
+            self.data = data;
         }
         Ok(())
     }
@@ -416,6 +443,12 @@ fn finish_chunk(class: Class, column: &Column, encoding: Encoding, payload: Vec<
 
 /// Encodes `column` (of `class`) as the smallest of the encodings that apply.
 pub fn encode(class: Class, column: &Column) -> Result<Encoded, String> {
+    // A column of fixed cells whose cells were made of any length (a NUMERIC
+    // past 38 digits, `ColumnBuilder::push`): kept as what it now is.
+    let class = match (class, &column.data) {
+        (Class::Fixed(_), Data::Var { .. }) => Class::Var,
+        _ => class,
+    };
     let rows = column.rows;
     let valid_rows = || (0..rows).filter(|&i| column.is_valid(i));
     let mut stats = Stats { nulls: column.null_count() as u32, ..Default::default() };

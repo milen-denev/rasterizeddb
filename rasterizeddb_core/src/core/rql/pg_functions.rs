@@ -18,6 +18,7 @@
 use crate::core::db_type::DbType;
 use crate::core::rql::expr::{Expr, Value};
 use crate::core::rql::pg_numeric::{self as pgn, PgNum};
+use crate::core::rql::wide_numeric::{AnyNum, WideNum};
 
 pub mod more;
 
@@ -1685,7 +1686,7 @@ pub(crate) fn text_of(v: &Value) -> String {
             PgNum::trimmed(m, crate::core::value_codec::DECIMAL_SCALE).to_text()
         }
         Value::Data { db_type: DbType::DECIMAL, bytes } => {
-            crate::core::rql::expr::decimal_value_as_pgnum(bytes).map(PgNum::to_text).unwrap_or_default()
+            crate::core::rql::expr::decimal_value_as_any(bytes).map(|v| v.to_text()).unwrap_or_default()
         }
         other => crate::core::rql::expr::as_text(other),
     }
@@ -1804,6 +1805,26 @@ pub fn server_started() -> std::time::SystemTime {
 }
 
 fn numeric_value(v: PgNum) -> Value {
+    data(v.to_cell(), DbType::DECIMAL)
+}
+
+/// [`numeric_of`] in whichever form holds the value, past 38 digits too.
+fn numeric_any_of(v: &Value) -> Result<AnyNum, String> {
+    match v {
+        Value::Data { bytes, db_type: DbType::DECIMAL } => crate::core::rql::expr::decimal_value_as_any(bytes),
+        Value::Data { db_type: DbType::F32 | DbType::F64, .. } => numeric_of(v).map(AnyNum::N),
+        other => crate::core::rql::wide_numeric::parse_text(&text_of(other))
+            .map(AnyNum::from)
+            .ok_or_else(|| format!("invalid input syntax for type numeric: \"{}\"", text_of(other))),
+    }
+}
+
+/// Whether `v` is a NUMERIC past 38 digits or places.
+fn is_wide(v: &Value) -> bool {
+    matches!(v, Value::Data { bytes, db_type: DbType::DECIMAL } if crate::core::rql::wide_numeric::is_wide_cell(bytes))
+}
+
+fn any_value(v: AnyNum) -> Value {
     data(v.to_cell(), DbType::DECIMAL)
 }
 
@@ -2227,6 +2248,20 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         RegexpCount | RegexpSubstr | RegexpSplitToArray => regexp_spans_call(func, args)?,
         // A NUMERIC's scale as shown, the fewest places that keep its value,
         // and the value at that scale.
+        Scale | MinScale | TrimScale if is_numeric(&args[0]) && is_wide(&args[0]) => {
+            let mut w = numeric_any_of(&args[0])?.wide();
+            if func != Scale {
+                let ten = num_bigint::BigInt::from(10u32);
+                while w.s > 0 && (&w.m % &ten) == num_bigint::BigInt::from(0u32) {
+                    w.m /= &ten;
+                    w.s -= 1;
+                }
+            }
+            match func {
+                TrimScale => any_value(AnyNum::from(w)),
+                _ => int_value(i64::from(w.s)),
+            }
+        }
         Scale | MinScale | TrimScale => {
             let n = numeric_of(&args[0])?;
             let (mut m, mut scale) = (n.m, n.s);
@@ -2268,7 +2303,10 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         }
         ArrayPosition | ArrayRemove | ArrayReplace | ArrayUpper | ArrayLower | ArrayDims | TrimArray => array_call(func, args)?,
         Ceil | Floor => {
-            if is_numeric(&args[0]) {
+            if is_numeric(&args[0]) && is_wide(&args[0]) {
+                let w = numeric_any_of(&args[0])?.wide();
+                any_value(AnyNum::from(if func == Ceil { w.ceil() } else { w.floor() }))
+            } else if is_numeric(&args[0]) {
                 let n = numeric_of(&args[0])?;
                 let t = n.trunc_places(0).ok_or("numeric out of range")?;
                 let bump = if func == Ceil { n.cmp_value(t) == std::cmp::Ordering::Greater } else { n.cmp_value(t) == std::cmp::Ordering::Less };
@@ -2281,32 +2319,33 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         }
         Sign => {
             if is_numeric(&args[0]) {
-                let n = numeric_of(&args[0])?;
-                numeric_value(PgNum::int(n.m.signum()))
+                let n = numeric_any_of(&args[0])?;
+                numeric_value(PgNum::int(if n.is_zero() { 0 } else if n.is_negative() { -1 } else { 1 }))
             } else {
                 let f = float_of(&args[0])?;
                 float_value(if f > 0.0 { 1.0 } else if f < 0.0 { -1.0 } else { 0.0 })
             }
         }
         Sqrt if is_numeric(&args[0]) => {
-            let n = numeric_of(&args[0])?;
-            if n.m < 0 {
+            let n = numeric_any_of(&args[0])?.wide();
+            if n.is_negative() {
                 return Err("cannot take square root of a negative number".to_string());
             }
-            numeric_value(numeric_sqrt(n)?)
+            any_value(numeric_sqrt(&n)?)
         }
         // NUMERIC as PostgreSQL resolves them (`numeric_call`), at the scale
         // numeric.c gives each result (`pg_numeric_math`). `log(b, x)` exists
         // only over NUMERIC, so integers take it too.
         Exp | Ln | Log | Log10 | Power if numeric_call(func, args) => {
             use crate::core::rql::pg_numeric_math as math;
-            let ten = PgNum::int(10);
-            numeric_value(match (func, args.len()) {
-                (Exp, _) => math::exp(numeric_of(&args[0])?)?,
-                (Ln, _) => math::ln(numeric_of(&args[0])?)?,
-                (Log, 2) => math::log(numeric_of(&args[0])?, numeric_of(&args[1])?)?,
-                (Log | Log10, _) => math::log(ten, numeric_of(&args[0])?)?,
-                _ => math::power(numeric_of(&args[0])?, numeric_of(&args[1])?)?,
+            let ten = WideNum::from(PgNum::int(10));
+            let arg = |i: usize| numeric_any_of(&args[i]).map(|v| v.wide());
+            any_value(match (func, args.len()) {
+                (Exp, _) => math::exp(&arg(0)?)?,
+                (Ln, _) => math::ln(&arg(0)?)?,
+                (Log, 2) => math::log(&arg(0)?, &arg(1)?)?,
+                (Log | Log10, _) => math::log(&ten, &arg(0)?)?,
+                _ => math::power(&arg(0)?, &arg(1)?)?,
             })
         }
         Sqrt | Cbrt | Exp | Ln | Log10 | Degrees | Radians => {
@@ -3143,23 +3182,13 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
 
 /// `numeric_sqrt`: the root at PostgreSQL's result scale, at least sixteen
 /// significant digits and never fewer places than the argument shows.
-fn numeric_sqrt(n: PgNum) -> Result<PgNum, String> {
-    // The argument's weight in base-10000 digits, as `NumericVar.weight`.
-    let digits_before = {
-        let whole = n.m.unsigned_abs() / 10u128.pow(n.s);
-        if whole == 0 { 0 } else { whole.to_string().len() as i64 }
-    };
-    let weight = if digits_before > 0 {
-        (digits_before - 1).div_euclid(4)
-    } else {
-        // Leading zeros after the point, in groups of four.
-        let frac = n.m.unsigned_abs();
-        let zeros = n.s as i64 - frac.to_string().len() as i64;
-        -1 - zeros.div_euclid(4)
-    };
+fn numeric_sqrt(n: &WideNum) -> Result<AnyNum, String> {
+    // The argument's weight in base-10000 digits, as `NumericVar.weight`
+    // (zero's is 0).
+    let weight = if n.is_zero() { 0 } else { n.leading_exponent().div_euclid(4) };
     let sweight = (weight + 1) * 4 / 2 - 1;
     let rscale = (16 - sweight).max(n.s as i64).clamp(0, 1000) as u32;
-    n.sqrt_at(rscale).ok_or_else(|| "numeric out of range".to_string())
+    n.sqrt_at(rscale).map(AnyNum::from).ok_or_else(|| "numeric out of range".to_string())
 }
 
 fn quote_literal(text: &str) -> String {
@@ -3900,12 +3929,91 @@ fn to_char(value: &Value, fmt: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// `to_char(number, '9.99EEEE')`: scientific notation with as many places
+/// as the template has digits after its point, as PostgreSQL's
+/// `numeric_out_sci`: the exponent is the value's own, taken before the
+/// mantissa is rounded (`9.99` at one place is ` 10.0e+00`); a float goes
+/// through `%e`. A sign or a space first, and an exponent of two digits at
+/// least.
+fn to_char_scientific(value: &Value, fmt: &str) -> Result<String, String> {
+    let upper = fmt.to_ascii_uppercase();
+    let at = upper.find("EEEE").unwrap_or(upper.len());
+    if !upper[at + 4..].is_empty() {
+        return Err("\"EEEE\" must be the last pattern used".to_string());
+    }
+    let body = upper[..at].replace('D', ".");
+    if body.chars().any(|c| !matches!(c, '9' | '0' | '.')) || body.matches('.').count() > 1 {
+        return Err("\"EEEE\" is incompatible with other formats".to_string());
+    }
+    let places = body.split_once('.').map_or(0, |(_, f)| f.len());
+    let exponent = |e: i64| format!("e{}{:02}", if e < 0 { '-' } else { '+' }, e.unsigned_abs());
+    if let Value::Data { db_type: DbType::F32 | DbType::F64, .. } = value {
+        let f = float_of(value)?;
+        if !f.is_finite() {
+            let hashes = format!("#.{}", "#".repeat(places));
+            return Ok(format!(" {hashes}"));
+        }
+        let text = format!("{:.*e}", places, f.abs());
+        let (mantissa, e) = text.split_once('e').ok_or("a float could not be shown")?;
+        let e: i64 = e.parse().map_err(|_| "a float could not be shown")?;
+        return Ok(format!("{}{mantissa}{}", if f.is_sign_negative() && f != 0.0 { '-' } else { ' ' }, exponent(e)));
+    }
+    let text = match value {
+        Value::Data { bytes, db_type: DbType::DECIMAL } => crate::core::rql::expr::decimal_value_as_any(bytes)?.to_text(),
+        other => text_of(other),
+    };
+    let text = text.trim();
+    let (negative, digits) = match text.strip_prefix('-') {
+        Some(rest) => (true, rest),
+        None => (false, text.strip_prefix('+').unwrap_or(text)),
+    };
+    let (whole, frac) = digits.split_once('.').unwrap_or((digits, ""));
+    if !whole.chars().chain(frac.chars()).all(|c| c.is_ascii_digit()) || whole.is_empty() && frac.is_empty() {
+        return Err(format!("invalid input syntax for type numeric: \"{text}\""));
+    }
+    let all: String = format!("{whole}{frac}");
+    let lead = all.len() - all.trim_start_matches('0').len();
+    let significant = &all[lead..];
+    if significant.is_empty() {
+        let zeros = if places > 0 { format!("0.{}", "0".repeat(places)) } else { "0".to_string() };
+        return Ok(format!(" {zeros}{}", exponent(0)));
+    }
+    // The value is 0.<significant> × 10^(whole.len() − lead).
+    let e = whole.len() as i64 - lead as i64 - 1;
+    let keep = places + 1;
+    let mut kept: Vec<u8> = significant.bytes().take(keep).map(|b| b - b'0').collect();
+    kept.resize(keep, 0);
+    if significant.as_bytes().get(keep).is_some_and(|&b| b >= b'5') {
+        let mut i = kept.len();
+        loop {
+            if i == 0 {
+                kept.insert(0, 1);
+                break;
+            }
+            i -= 1;
+            if kept[i] == 9 {
+                kept[i] = 0;
+            } else {
+                kept[i] += 1;
+                break;
+            }
+        }
+    }
+    let shown: String = kept.iter().map(|d| (b'0' + d) as char).collect();
+    let point = shown.len() - places;
+    let mantissa = if places > 0 { format!("{}.{}", &shown[..point], &shown[point..]) } else { shown };
+    Ok(format!("{}{mantissa}{}", if negative { '-' } else { ' ' }, exponent(e)))
+}
+
 /// `to_char(number, template)` over the digit patterns `9` (a digit, a
 /// leading zero shown as a space) and `0` (a digit always), `.`, `,`, and
 /// `FM` (no padding, no trailing zeros a `9` holds). The value is rounded
 /// half away from zero to the template's places; one too wide for it is
 /// `#` in every digit place, as PostgreSQL shows it.
 fn to_char_number(value: &Value, fmt: &str) -> Result<String, String> {
+    if fmt.to_ascii_uppercase().contains("EEEE") {
+        return to_char_scientific(value, fmt);
+    }
     let fill = fmt.to_ascii_uppercase().contains("FM");
     let body: String = {
         let mut b = fmt.to_string();

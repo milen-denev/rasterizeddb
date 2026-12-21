@@ -175,7 +175,7 @@ fn hash_bytes(b: &[u8], seed: HashSeed) -> u64 {
 /// persisted holds such a cell.
 #[inline]
 pub fn row_hash(db_type: &DbType, bytes: &[u8], seed: HashSeed) -> Option<u64> {
-    if *db_type == DbType::DECIMAL && bytes.len() == 17 {
+    if *db_type == DbType::DECIMAL && bytes.len() != 16 {
         return crate::core::value_codec::canonical_numeric_cell(bytes).map(|c| hash_bytes(&c, seed));
     }
     canonical_hash(db_type, bytes, seed)

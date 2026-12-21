@@ -44,7 +44,13 @@ pub(in crate::pgwire) async fn create(
         Err(e) => return Ok(Err(refused(e))),
     };
     let loaded = match load(database, state, &draft.source).await {
-        Ok(Some(loaded)) if matches!(loaded.kinds.as_slice(), [Kind::Date | Kind::Timestamp | Kind::TimestampTz]) => loaded,
+        // By time alone, or by a `partition_by` bucket and then time.
+        Ok(Some(loaded))
+            if matches!(loaded.kinds.last(), Some(Kind::Date | Kind::Timestamp | Kind::TimestampTz))
+                && (loaded.kinds.len() == 1 || loaded.parent.analytics.as_ref().is_some_and(|o| o.partitions.is_some())) =>
+        {
+            loaded
+        }
         Ok(_) => {
             return Ok(Err(refuse(
                 "0A000",
@@ -65,7 +71,7 @@ pub(in crate::pgwire) async fn create(
     };
     // Its own name for ever: a rename of the view leaves it.
     let store = format!("{}{:x}_{:x}", rollups::STORE, settings::now(), crate::core::rql::catalog_model::oid_of(&view.name));
-    let rollup = match draft.finish(&types, &view.columns, every, store, &loaded.parent.keys[0], loaded.kinds[0]) {
+    let rollup = match draft.finish(&types, &view.columns, every, store, loaded.parent.keys.last().expect("a time key"), *loaded.kinds.last().expect("a time key")) {
         Ok(rollup) => rollup,
         Err(e) => return Ok(Err(refused(e))),
     };
@@ -186,21 +192,36 @@ pub(in crate::pgwire) async fn refresh(database: &Arc<Database>, view: &ViewDef,
         }
     }
     let mut done = 0;
+    // The partitions of one stretch of time (one for each `partition_by`
+    // bucket) share the store's rows of it: aggregated together.
+    let mut stretches: Vec<(i64, i64, Vec<String>)> = Vec::new();
     for (name, from, to) in partitions {
+        match stretches.last_mut() {
+            Some(last) if (last.0, last.1) == (from, to) => last.2.push(name),
+            _ => stretches.push((from, to, vec![name])),
+        }
+    }
+    for (from, to, names) in stretches {
         let at = |mark| Stored { from, to, mark };
-        if known.get(&name).is_some_and(|s| *s == at(s.mark) && rollups::holds(database, &name, s)) {
+        if names.iter().all(|name| known.get(name).is_some_and(|s| *s == at(s.mark) && rollups::holds(database, name, s))) {
             continue;
         }
-        let Some(crate::core::database::relation::Relation::Plain(table)) = database.relation(&name) else { continue };
-        let mark = table.mark_unchanged();
-        let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert((rollup.store.clone(), name.clone()), mark);
-        if !all && seen != Some(mark) {
+        let mut settled = true;
+        for name in &names {
+            let Some(crate::core::database::relation::Relation::Plain(table)) = database.relation(name) else { continue };
+            let mark = table.mark_unchanged();
+            let seen = SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert((rollup.store.clone(), name.clone()), mark);
+            settled &= seen == Some(mark);
+        }
+        if !all && !settled {
             continue;
         }
-        match aggregate(database, &mut own, rollup, &name, from).await {
-            Ok(Some(mark)) => {
-                SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert((rollup.store.clone(), name.clone()), mark);
-                database.views.rollups.entry(rollup.store.clone()).or_default().insert(name, at(mark));
+        match aggregate(database, &mut own, rollup, &names, from).await {
+            Ok(Some(marks)) => {
+                for (name, mark) in names.into_iter().zip(marks) {
+                    SEEN.lock().unwrap_or_else(|e| e.into_inner()).insert((rollup.store.clone(), name.clone()), mark);
+                    database.views.rollups.entry(rollup.store.clone()).or_default().insert(name, at(mark));
+                }
                 done += 1;
             }
             Ok(None) => {}
@@ -225,29 +246,34 @@ pub(in crate::pgwire) async fn refresh(database: &Arc<Database>, view: &ViewDef,
     Ok(done)
 }
 
-/// Writes partition `name`'s groups in place of those the store has, and
-/// tells the mark they go with; `None` when its writers were in the way.
-async fn aggregate(database: &Arc<Database>, own: &mut Own, rollup: &Rollup, name: &str, from: i64) -> Result<Option<u64>, Failure> {
+/// Writes the groups of partitions `names`, one stretch of time, in place of
+/// those the store has of it, and tells the marks they go with; `None` when
+/// their writers were in the way.
+async fn aggregate(database: &Arc<Database>, own: &mut Own, rollup: &Rollup, names: &[String], from: i64) -> Result<Option<Vec<u64>>, Failure> {
     own.run("BEGIN").await?;
-    // With this, every writer before has ended and none begins until the
-    // COMMIT: the rows read are those the mark stands for.
-    match own.run(&format!("LOCK TABLE {} IN SHARE MODE", quote_ident(name))).await {
-        Err((code, _)) if matches!(code.as_str(), "55P03" | "42P01") => {
+    let mut marks = Vec::with_capacity(names.len());
+    for name in names {
+        // With this, every writer before has ended and none begins until the
+        // COMMIT: the rows read are those the mark stands for.
+        match own.run(&format!("LOCK TABLE {} IN SHARE MODE", quote_ident(name))).await {
+            Err((code, _)) if matches!(code.as_str(), "55P03" | "42P01") => {
+                own.rollback().await;
+                return Ok(None);
+            }
+            other => other?,
+        }
+        let Some(crate::core::database::relation::Relation::Plain(table)) = database.relation(name) else {
             own.rollback().await;
             return Ok(None);
-        }
-        other => other?,
+        };
+        marks.push(table.mark_unchanged());
     }
-    let Some(crate::core::database::relation::Relation::Plain(table)) = database.relation(name) else {
-        own.rollback().await;
-        return Ok(None);
-    };
-    let mark = table.mark_unchanged();
-    drop(table);
     own.run(&forget(rollup, from)).await?;
-    own.run(&insert(rollup, name, from, false)).await?;
+    for name in names {
+        own.run(&insert(rollup, name, from, false)).await?;
+    }
     own.run("COMMIT").await?;
-    Ok(Some(mark))
+    Ok(Some(marks))
 }
 
 /// Seconds between two refreshes of `rollup`, the job running every `job`.

@@ -1374,3 +1374,483 @@ async fn rows_or_error(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result
         }
     }
 }
+
+/// A WITH item named like the table it reads reads the table, on a
+/// column-only table and a row table alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_with_item_named_like_its_own_table_reads_the_table() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let columns = "ts TIMESTAMPTZ NOT NULL, tenant_id TEXT NOT NULL, n INT, message TEXT";
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE wc ({columns}) WITH (partition_interval = '1 month', partition_by = 'tenant_id', partitions = 2, row_group_size = 1024, column_only_after = '0')")).await;
+    ok(&db, &mut s, &format!("CREATE TABLE wr ({columns})")).await;
+    for t in ["wc", "wr"] {
+        ok(&db, &mut s, &format!(
+            "INSERT INTO {t} SELECT TIMESTAMPTZ '2026-12-12 00:00:00+00' + (i || ' minutes')::interval, 't' || (i % 2), i, 'm ' || i FROM generate_series(1, 2000) i")).await;
+    }
+    for t in ["wr", "wc"] {
+        for q in [
+            format!("WITH {t} AS (SELECT * FROM {t} WHERE n < 100) SELECT count(*) FROM {t}"),
+            format!("WITH {t} AS (SELECT * FROM {t}) SELECT count(*) FROM {t} WHERE message LIKE 'm 1%'"),
+            format!("WITH {t} AS MATERIALIZED (SELECT n FROM {t} WHERE n % 10 = 0) SELECT sum(n) FROM {t}"),
+        ] {
+            let want = if q.contains("n < 100") { "99" } else if q.contains("LIKE") { "1111" } else { "201000" };
+            let got = rows_or_error(&db, &mut s, &q).await;
+            assert_eq!(got.as_ref().map(|r| r.iter().map(|x| x.iter().map(|c| c.clone().unwrap_or_default()).collect::<Vec<_>>().join(",")).collect::<Vec<_>>().join(";")).map_err(|e| e.clone()), Ok(want.to_string()), "{q}");
+        }
+    }
+}
+
+/// What the columnar engine does not run on a column-only table is run by
+/// the row executor over a copy of the columns it reads: the row table's
+/// answers and errors, and over the row limit the refusal.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_statement_the_engine_declines_on_a_column_only_table_runs_over_a_copy() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let columns = "ts TIMESTAMPTZ NOT NULL, tenant_id TEXT NOT NULL, n INT, message TEXT, score DOUBLE PRECISION, d DATE";
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE fc ({columns}) WITH (partition_interval = '1 month', partition_by = 'tenant_id', partitions = 2, row_group_size = 1024, column_only_after = '0')")).await;
+    ok(&db, &mut s, &format!("CREATE TABLE fr ({columns})")).await;
+    ok(&db, &mut s, "CREATE TABLE ften (tenant_id TEXT PRIMARY KEY, name TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO ften VALUES ('t0', 'Zero'), ('t1', 'One')").await;
+    for t in ["fc", "fr"] {
+        ok(&db, &mut s, &format!(
+            "INSERT INTO {t} SELECT TIMESTAMPTZ '2026-12-12 00:00:00+00' + (i * 613 || ' seconds')::interval, 't' || (i % 2), i, \
+             CASE WHEN i % 7 = 0 THEN NULL ELSE 'Alert ' || i || CASE WHEN i % 3 = 0 THEN ' SCAN port' ELSE ' login ok' END END, \
+             (i % 1000) / 7.0, DATE '2026-12-01' + (i % 40) FROM generate_series(1, 3000) i")).await;
+    }
+    let queries = [
+        "SELECT to_char(ts, 'YYYY-MM-DD HH24'), count(*) FROM {t} GROUP BY 1 ORDER BY 1 LIMIT 5",
+        "SELECT count(*) FROM {t} WHERE message ~ 'SCAN'",
+        "SELECT md5(message) FROM {t} WHERE n < 5 ORDER BY n",
+        "SELECT count(*) FROM {t} WHERE n = ANY(ARRAY[1, 2, 3, 500])",
+        "SELECT x.name, (SELECT count(*) FROM {t} g WHERE g.tenant_id = x.tenant_id) FROM ften x ORDER BY 1",
+        "SELECT lpad(n::text, 6, '0'), reverse(message) FROM {t} WHERE n < 4 ORDER BY n",
+        "WITH w AS (SELECT n, message FROM {t} WHERE n < 50) SELECT count(*), max(n) FROM w WHERE message ~* 'scan'",
+        "SELECT tenant_id, round(corr(score, n)::numeric, 8), round(covar_samp(score, n)::numeric, 4), round(regr_slope(score, n)::numeric, 8), \
+         regr_count(score, n), round(regr_r2(score, n)::numeric, 8) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT round(corr(a, b)::numeric, 8) FROM (SELECT date_trunc('hour', ts) h, count(*)::float8 a, sum(n)::float8 b FROM {t} GROUP BY 1) x",
+        "SELECT tenant_id, length(string_agg(message, '|')), count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT length(string_agg(DISTINCT tenant_id, ',')), length(string_agg(DISTINCT d::text, ',')) FROM {t}",
+        "SELECT power(n, 2), sqrt(score), initcap(message), translate(message, 'aeo', 'AEO'), concat_ws('-', tenant_id, n) FROM {t} WHERE n < 6 ORDER BY n",
+        "SELECT count(*) FROM {t} WHERE tenant_id <> ALL(ARRAY['t0']) AND message !~ 'login'",
+        "SELECT to_char(d, 'Mon DD YYYY'), to_char(ts, 'YYYY-MM-DD\"T\"HH24:MI'), count(*) FROM {t} GROUP BY 1, 2 ORDER BY 1, 2 LIMIT 20",
+    ];
+    // The engine's own since: date_bin, date - date, AT TIME ZONE 'UTC',
+    // CURRENT_DATE.
+    let own = [
+        "SELECT date_bin(interval '15 minutes', ts, TIMESTAMPTZ '2026-12-01 00:07:00+00') b, count(*), sum(n) FROM {t} GROUP BY 1 ORDER BY 1 LIMIT 8",
+        "SELECT date_bin('1 day', ts, TIMESTAMP '2001-01-01 06:00:00') b, count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT d - DATE '2026-12-01' AS days, count(*) FROM {t} GROUP BY 1 ORDER BY 1 LIMIT 6",
+        "SELECT (ts AT TIME ZONE 'UTC')::text, ts AT TIME ZONE 'utc' FROM {t} WHERE n < 4 ORDER BY n",
+        "SELECT count(*) FROM {t} WHERE d < CURRENT_DATE AND d - CURRENT_DATE < 100000",
+        "SELECT bit_or(n), bit_and(n + 1024), bit_xor(n), tenant_id FROM {t} GROUP BY tenant_id ORDER BY tenant_id",
+        "SELECT count(*) FROM {t} WHERE message LIKE '%5!_%' ESCAPE '!' OR message LIKE 'Alert 1#%' ESCAPE '#'",
+        "SELECT tenant_id, extract(epoch FROM max(ts) - min(ts)), extract(epoch FROM max(ts) - TIMESTAMPTZ '2026-12-01 00:00:00+00') FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT count(*) FROM {t} WHERE ts - TIMESTAMPTZ '2026-12-12 00:00:00+00' > interval '2 days 3 hours' AND now() - ts < interval '400 days'",
+        "SELECT count(*) FROM {t} WHERE message SIMILAR TO 'Alert (1|2)%' AND message NOT SIMILAR TO '%[0-9]{3,} SCAN%'",
+        "SELECT count(*), count(*) FILTER (WHERE tenant_id SIMILAR TO 't_') FROM {t} WHERE message SIMILAR TO '%#_%' ESCAPE '#' OR message SIMILAR TO 'Alert [5-7]+ login ok'",
+    ];
+    alike(&db, &mut s, "fr", &["fc"], &own).await;
+    let before = crate::core::columnar::exec::DECLINED.load(std::sync::atomic::Ordering::Relaxed);
+    alike(&db, &mut s, "fr", &["fc"], &queries).await;
+    // PostgreSQL's own error, not the engine's refusal.
+    let e = failed(&db, &mut s, "SELECT count(*) FROM fc WHERE message = 5").await;
+    assert!(!e.contains("column-only"), "{e}");
+    // Over the limit: refused, saying why.
+    crate::core::columnar::exec::fallback::set_most_rows(100);
+    let e = failed(&db, &mut s, "SELECT x.name, (SELECT count(*) FROM fc g WHERE g.tenant_id = x.tenant_id) FROM ften x").await;
+    assert!(e.contains("RDB_COLUMN_ONLY_FALLBACK_ROWS"), "{e}");
+    crate::core::columnar::exec::fallback::set_most_rows(5_000_000);
+    assert!(crate::core::columnar::exec::DECLINED.load(std::sync::atomic::Ordering::Relaxed) > before);
+}
+
+/// A continuous materialized view over an analytics table, by time alone and
+/// by a `partition_by` bucket and time: the answers of its query, before and
+/// after a refresh, and after rows are added.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_continuous_view_over_an_analytics_table_answers_as_its_query() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let columns = "ts TIMESTAMPTZ NOT NULL, tenant_id TEXT NOT NULL, class_uid INT, n INT";
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE rb ({columns}) WITH (partition_interval = '1 month', partition_by = 'tenant_id', partitions = 4, column_only_after = '0')")).await;
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE rt ({columns}) WITH (partition_interval = '1 month')")).await;
+    let load = |t: &str, from: i64| {
+        format!(
+            "INSERT INTO {t} SELECT TIMESTAMPTZ '2026-10-20 00:00:00+00' + (i * 1907 || ' seconds')::interval, 't' || (i % 7), i % 5, i \
+             FROM generate_series({from}, {}) i",
+            from + 2999
+        )
+    };
+    for t in ["rb", "rt"] {
+        ok(&db, &mut s, &load(t, 1)).await;
+        ok(&db, &mut s, &format!(
+            "CREATE MATERIALIZED VIEW {t}_h WITH (refresh = 'continuous') AS SELECT time_bucket('1 day', ts) AS d, tenant_id, class_uid, \
+             count(*) AS c, sum(n) AS total, max(n) AS most FROM {t} GROUP BY 1, 2, 3")).await;
+    }
+    let check = |t: &'static str| {
+        (
+            format!("SELECT d, tenant_id, class_uid, c, total, most FROM {t}_h ORDER BY 1, 2, 3"),
+            format!("SELECT time_bucket('1 day', ts), tenant_id, class_uid, count(*), sum(n), max(n) FROM {t} GROUP BY 1, 2, 3 ORDER BY 1, 2, 3"),
+        )
+    };
+    for round in 0..3 {
+        for t in ["rb", "rt"] {
+            let (view, query) = check(t);
+            let want = pg_rows(&db, &mut s, &query).await;
+            assert!(want.len() > 100, "{t}: {}", want.len());
+            assert_eq!(pg_rows(&db, &mut s, &view).await, want, "{t}, round {round}");
+        }
+        match round {
+            0 => {
+                for t in ["rb", "rt"] {
+                    ok(&db, &mut s, &format!("REFRESH MATERIALIZED VIEW {t}_h")).await;
+                }
+            }
+            _ => {
+                for t in ["rb", "rt"] {
+                    ok(&db, &mut s, &load(t, 3000 * round + 1)).await;
+                    if round == 2 {
+                        ok(&db, &mut s, &format!("REFRESH MATERIALIZED VIEW {t}_h")).await;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Two unaliased items with one label (`to_char` twice): `ORDER BY 2` sorts by
+/// the second, as the same query with aliases does. It sorted by the first.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_ordinal_names_its_item_when_two_items_share_a_label() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE op (ts TIMESTAMPTZ NOT NULL, d DATE, n INT)").await;
+    ok(&db, &mut s, "INSERT INTO op SELECT TIMESTAMPTZ '2026-12-12 00:00:00+00' + (i * 613 || ' seconds')::interval, DATE '2026-12-01' + (i % 40), i FROM generate_series(1, 3000) i").await;
+    let a = "to_char(d, 'Mon DD YYYY')";
+    let b = "to_char(ts, 'YYYY-MM-DD\"T\"HH24:MI')";
+    for (by_position, by_alias) in [
+        (
+            format!("SELECT {a}, {b}, count(*) FROM op GROUP BY 1, 2 ORDER BY 1, 2 LIMIT 5"),
+            format!("SELECT {a} x, {b} y, count(*) FROM op GROUP BY 1, 2 ORDER BY x, y LIMIT 5"),
+        ),
+        (
+            format!("SELECT {a}, {b}, count(*) FROM op GROUP BY 1, 2 ORDER BY 2 DESC, 1 LIMIT 5"),
+            format!("SELECT {a} x, {b} y, count(*) FROM op GROUP BY 1, 2 ORDER BY y DESC, x LIMIT 5"),
+        ),
+        (
+            format!("SELECT {a}, {b} FROM op ORDER BY 1, 2 LIMIT 5"),
+            format!("SELECT {a} x, {b} y FROM op ORDER BY x, y LIMIT 5"),
+        ),
+    ] {
+        let got = rows_or_error(&db, &mut s, &by_position).await;
+        let want = rows_or_error(&db, &mut s, &by_alias).await;
+        assert!(want.is_ok(), "{by_alias}: {want:?}");
+        assert_eq!(got, want, "{by_position}");
+    }
+}
+
+/// Over a join, a GROUP BY expression groups (`coalesce(n.name, '?')`,
+/// `g::date`): it was refused, and its comma cut the key in two. And a row
+/// value is counted distinct: `count(DISTINCT (a, b))`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_groups_by_an_expression_and_a_row_is_counted_distinct() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE ge (id INT, tenant_id INT, kind TEXT, ts TIMESTAMPTZ)").await;
+    ok(&db, &mut s, "CREATE TABLE gn (id INT, name TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO ge SELECT i, i % 5, 'k' || (i % 3), TIMESTAMPTZ '2026-12-01 00:00:00+00' + (i || ' hours')::interval FROM generate_series(1, 200) i").await;
+    ok(&db, &mut s, "INSERT INTO ge VALUES (201, NULL, 'null', NULL), (202, NULL, NULL, NULL), (203, NULL, NULL, NULL)").await;
+    ok(&db, &mut s, "INSERT INTO gn VALUES (1, 'one'), (2, 'two')").await;
+    let rows = |r: &[&[&str]]| -> Result<Rows, String> {
+        Ok(r.iter().map(|row| row.iter().map(|c| Some(c.to_string())).collect()).collect())
+    };
+    assert_eq!(
+        rows_or_error(&db, &mut s, "SELECT coalesce(n.name, '?') nm, count(*) FROM ge e LEFT JOIN gn n ON n.id = e.tenant_id GROUP BY coalesce(n.name, '?') ORDER BY 1").await,
+        rows(&[&["?", "123"], &["one", "40"], &["two", "40"]])
+    );
+    assert_eq!(
+        rows_or_error(&db, &mut s, "SELECT upper(COALESCE(n.name,'?')), count(*) FROM ge e LEFT JOIN gn n ON n.id = e.tenant_id GROUP BY 1 ORDER BY 2, 1").await,
+        rows(&[&["ONE", "40"], &["TWO", "40"], &["?", "123"]])
+    );
+    assert_eq!(
+        rows_or_error(&db, &mut s, "SELECT g::date, count(e.id) FROM generate_series(TIMESTAMPTZ '2026-12-01 00:00:00+00', TIMESTAMPTZ '2026-12-03 00:00:00+00', interval '1 day') g LEFT JOIN ge e ON e.ts >= g AND e.ts < g + interval '1 day' GROUP BY g::date ORDER BY 1").await,
+        rows(&[&["2026-12-01", "23"], &["2026-12-02", "24"], &["2026-12-03", "24"]])
+    );
+    // 15 pairs of (i % 5, i % 3), the pair (NULL, 'null'), and (NULL, NULL)
+    // once: a row of NULLs is a value, counted once.
+    assert_eq!(rows_or_error(&db, &mut s, "SELECT count(DISTINCT (tenant_id, kind)) FROM ge").await, rows(&[&["17"]]));
+    assert_eq!(
+        rows_or_error(&db, &mut s, "SELECT kind, count(DISTINCT (tenant_id, kind)) FROM ge WHERE id <= 200 GROUP BY kind ORDER BY kind").await,
+        rows(&[&["k0", "5"], &["k1", "5"], &["k2", "5"]])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore]
+async fn zz_native_probe() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE ANALYTICS TABLE np (ts TIMESTAMPTZ NOT NULL, n INT, d DATE) WITH (partition_interval = '1 month', row_group_size = 1024, column_only_after = '0')").await;
+    ok(&db, &mut s, "INSERT INTO np SELECT TIMESTAMPTZ '2026-12-12 00:00:00+00' + (i * 613 || ' seconds')::interval, i, DATE '2026-12-01' + (i % 40) FROM generate_series(1, 3000) i").await;
+    ok(&db, &mut s, "CREATE TABLE npr (ts TIMESTAMPTZ NOT NULL, n INT, d DATE)").await;
+    ok(&db, &mut s, "INSERT INTO npr SELECT TIMESTAMPTZ '2026-12-12 00:00:00+00' + (i * 613 || ' seconds')::interval, i, DATE '2026-12-01' + (i % 40) FROM generate_series(1, 3000) i").await;
+    for q in [
+        "SELECT count(*) FROM np WHERE n::text SIMILAR TO '(1|2)%'",
+        "SELECT bit_or(n), bit_xor(n) FROM np",
+        "SELECT extract(epoch FROM max(ts) - min(ts)) FROM np",
+        "SELECT count(*) FROM np WHERE ts - TIMESTAMPTZ '2026-12-12 00:00:00+00' > interval '2 days'",
+        "SELECT count(*) FROM np WHERE n::text LIKE '1!_%' ESCAPE '!'",
+        "SELECT count(*) FROM np WHERE n::text SIMILAR TO '(1|2)%'",
+        "SELECT greatest(n::text, 'm'), least(d::text, '2026-12-10') FROM np WHERE n < 3 ORDER BY n",
+        "SELECT encode(sha256(n::text::bytea), 'hex') FROM np WHERE n < 3 ORDER BY n",
+        "SELECT d, array_agg(n ORDER BY n) FROM np WHERE n < 50 GROUP BY d ORDER BY d LIMIT 3",
+        "SELECT max(ts) - min(ts) FROM np",
+        "SELECT extract(epoch FROM max(ts) - min(ts)) FROM np",
+        "SELECT age(TIMESTAMPTZ '2027-01-01 00:00:00+00', max(ts)) FROM np",
+        "SELECT n, ts - lag(ts) OVER (ORDER BY ts) FROM np WHERE n < 4 ORDER BY n",
+        "SELECT count(*) FILTER (WHERE n % 2 = 0), percentile_cont(0.5) WITHIN GROUP (ORDER BY n) FROM np",
+        "SELECT to_char(ts, 'Dy'), count(*) FROM np GROUP BY 1 ORDER BY 1",
+        "SELECT date_part('dow', ts), count(*) FROM np GROUP BY 1 ORDER BY 1",
+        "SELECT n FROM np WHERE ts::date = DATE '2026-12-13' ORDER BY n LIMIT 2",
+        "SELECT generate_series(1, 2), n FROM np WHERE n < 2",
+        "SELECT json_build_object('n', n, 'd', d) FROM np WHERE n < 3 ORDER BY n",
+        "SELECT n, row_number() OVER (PARTITION BY d ORDER BY ts DESC) FROM np WHERE n < 6 ORDER BY n",
+        "SELECT stddev_samp(n), variance(n), bool_and(n > 0), bit_or(n) FROM np",
+        "SELECT mode() WITHIN GROUP (ORDER BY d) FROM np",
+        "SELECT count(*) FROM np WHERE ts BETWEEN now() - interval '30 days' AND now()",
+        "SELECT n::numeric / 3, round(n / 7.0, 2) FROM np WHERE n < 3 ORDER BY n",
+        "SELECT nullif(n % 3, 0), n / nullif(n % 3, 0) FROM np WHERE n < 4 ORDER BY n",
+        "SELECT * FROM np ORDER BY ts DESC LIMIT 2 OFFSET 1",
+        "SELECT d, count(*) FROM np GROUP BY ROLLUP (d) ORDER BY d NULLS FIRST LIMIT 2",
+    ] {
+        let before = crate::core::columnar::exec::DECLINED.load(std::sync::atomic::Ordering::Relaxed);
+        let r = rows_or_error(&db, &mut s, q).await;
+        let after = crate::core::columnar::exec::DECLINED.load(std::sync::atomic::Ordering::Relaxed);
+        let want = rows_or_error(&db, &mut s, &q.replace(" np", " npr")).await;
+        eprintln!("NATIVE declined={} alike={} {q}\n   -> {:?}\n   row {:?}", after - before, r == want, r, want);
+    }
+}
+
+/// A declined statement over a column-only table and a row table: the copy
+/// is narrowed by the statement's own conditions on the column-only table,
+/// and the answer is a row table's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_copy_is_narrowed_by_the_statements_own_conditions() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let columns = "ts TIMESTAMPTZ NOT NULL, event_id UUID NOT NULL, score DOUBLE PRECISION, note TEXT";
+    ok(&db, &mut s, &format!("CREATE TABLE nc ({columns}) USING column_only")).await;
+    ok(&db, &mut s, &format!("CREATE TABLE nr ({columns})")).await;
+    ok(&db, &mut s, "CREATE TABLE nl (event_id UUID, seal TEXT)").await;
+    for t in ["nc", "nr"] {
+        ok(&db, &mut s, &format!("INSERT INTO {t} SELECT now() - (i || ' minutes')::interval, md5(i::text)::uuid, i * 0.1, 'n' || i FROM generate_series(1, 5000) i")).await;
+    }
+    ok(&db, &mut s, "INSERT INTO nl SELECT md5(i::text)::uuid, 's' || i FROM generate_series(1, 4000, 7) i").await;
+    let before = crate::core::columnar::exec::fallback::NARROWED.load(std::sync::atomic::Ordering::Relaxed);
+    let queries = [
+        // (AT TIME ZONE another zone than UTC is the row executor's.)
+        "SELECT e.event_id::text, (e.ts AT TIME ZONE 'Europe/Paris')::date, l.seal FROM {t} e JOIN nl l ON l.event_id = e.event_id WHERE e.ts > now() - interval '2 days' AND e.score < 300 ORDER BY 1",
+        "SELECT count(*), max(ts AT TIME ZONE 'America/New_York') IS NOT NULL FROM {t} WHERE score > 100 AND note LIKE 'n1%'",
+        "SELECT e.event_id::text, l.seal FROM {t} e, nl l WHERE l.event_id = e.event_id AND e.ts > now() - interval '1 day' AND (e.ts AT TIME ZONE 'Asia/Tokyo') IS NOT NULL ORDER BY 1 LIMIT 5",
+    ];
+    alike(&db, &mut s, "nr", &["nc"], &queries).await;
+    let narrowed = crate::core::columnar::exec::fallback::NARROWED.load(std::sync::atomic::Ordering::Relaxed) - before;
+    assert!(narrowed >= 3, "{narrowed} copies narrowed");
+    // The join and IN of the report: the engine's own.
+    alike(&db, &mut s, "nr", &["nc"], &[
+        "SELECT e.event_id::text, e.score::text, l.seal FROM {t} e JOIN nl l ON l.event_id = e.event_id WHERE e.ts > now() - interval '2 days' ORDER BY 1 LIMIT 2",
+        "SELECT event_id::text, score::text FROM {t} WHERE ts > now() - interval '2 days' AND event_id IN (SELECT event_id FROM nl) ORDER BY 1",
+    ]).await;
+}
+
+/// A difference of the clock and a column compared with an interval, in a
+/// WHERE: `now() - ts < interval '5 days'` was refused ("unknown column or
+/// unsupported keyword 'now'"), though the select list computed it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_clock_less_a_column_is_compared_with_an_interval() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE nm (ts TIMESTAMPTZ NOT NULL, n INT)").await;
+    ok(&db, &mut s, "INSERT INTO nm SELECT now() - (i || ' days')::interval - interval '1 hour', i FROM generate_series(1, 10) i").await;
+    for (q, want) in [
+        ("SELECT count(*) FROM nm WHERE now() - ts < interval '5 days'", "4"),
+        ("SELECT count(*) FROM nm WHERE CURRENT_TIMESTAMP - ts < interval '5 days'", "4"),
+        ("SELECT count(*) FROM nm WHERE n > 0 AND (now() - ts) >= interval '5 days'", "6"),
+        ("SELECT count(*) FROM nm WHERE ts - now() > interval '-5 days'", "4"),
+        ("SELECT count(*) FROM nm WHERE ts > now() - interval '5 days'", "4"),
+    ] {
+        assert_eq!(one(&db, &mut s, q).await, want, "{q}");
+    }
+}
+
+/// `generate_series` in a select list is a row source: each row of the FROM
+/// once for each value. It was "function 'generate_series' is not supported
+/// yet" beside anything else.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_series_in_a_select_list_repeats_its_row() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE sr (n INT, a INT, b INT)").await;
+    ok(&db, &mut s, "INSERT INTO sr VALUES (1, 1, 3), (2, 5, 6), (3, 4, 2)").await;
+    let rows = |r: &[&[&str]]| -> Result<Rows, String> {
+        Ok(r.iter().map(|row| row.iter().map(|c| Some(c.to_string())).collect()).collect())
+    };
+    assert_eq!(
+        rows_or_error(&db, &mut s, "SELECT n, generate_series(a, b) FROM sr ORDER BY 1, 2").await,
+        rows(&[&["1", "1"], &["1", "2"], &["1", "3"], &["2", "5"], &["2", "6"]])
+    );
+    assert_eq!(rows_or_error(&db, &mut s, "SELECT generate_series(1, 2) AS g, 'x'").await, rows(&[&["1", "x"], &["2", "x"]]));
+    assert_eq!(
+        rows_or_error(&db, &mut s, "SELECT generate_series(TIMESTAMPTZ '2026-01-01 00:00:00+00', TIMESTAMPTZ '2026-01-03 00:00:00+00', interval '1 day')::date").await,
+        rows(&[&["2026-01-01"], &["2026-01-02"], &["2026-01-03"]])
+    );
+    assert_eq!(rows_or_error(&db, &mut s, "SELECT n, generate_series(1, n) g FROM sr WHERE n > 1 ORDER BY n, g LIMIT 3").await, rows(&[&["2", "1"], &["2", "2"], &["3", "1"]]));
+    // `unnest` there, beside a column named `n` (its expansion's position
+    // column was `n` too: "column 'n' is ambiguous").
+    assert_eq!(
+        rows_or_error(&db, &mut s, "SELECT n, unnest(ARRAY[a, b]) FROM sr ORDER BY 1, 2").await,
+        rows(&[&["1", "1"], &["1", "3"], &["2", "5"], &["2", "6"], &["3", "2"], &["3", "4"]])
+    );
+}
+
+/// A difference of two timestamps is an interval the engine computes itself:
+/// shown, sorted, grouped, compared with an interval constant (a month thirty
+/// days) and taken apart by EXTRACT(EPOCH …), as the row executor does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interval_between_timestamps_is_computed_by_the_engine() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let columns = "ts TIMESTAMPTZ NOT NULL, tenant_id TEXT NOT NULL, n INT, d DATE";
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE ivc ({columns}) WITH (partition_interval = '1 month', partition_by = 'tenant_id', partitions = 2, row_group_size = 1024, column_only_after = '0')")).await;
+    ok(&db, &mut s, &format!("CREATE TABLE ivr ({columns})")).await;
+    ok(&db, &mut s, &format!("CREATE TABLE ivo ({columns}) USING column_only")).await;
+    for t in ["ivc", "ivr", "ivo"] {
+        ok(&db, &mut s, &format!(
+            "INSERT INTO {t} SELECT TIMESTAMPTZ '2026-12-12 00:00:00+00' + (i * 613 || ' seconds')::interval + (i % 9 || ' microseconds')::interval, \
+             't' || (i % 2), i, DATE '2026-12-01' + (i % 40) FROM generate_series(1, 3000) i")).await;
+    }
+    let queries = [
+        "SELECT tenant_id, max(ts) - min(ts), min(ts - TIMESTAMPTZ '2026-12-11 23:00:00+00') FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT n, ts - TIMESTAMPTZ '2026-12-12 05:00:00+00' AS since, (ts - TIMESTAMPTZ '2026-12-12 05:00:00+00')::text FROM {t} WHERE n < 40 ORDER BY 2 DESC, 1 LIMIT 8",
+        "SELECT ts - d, count(*) FROM {t} WHERE n < 30 GROUP BY 1 ORDER BY 1 LIMIT 5",
+        "SELECT tenant_id, s FROM (SELECT tenant_id, max(ts) - min(ts) s FROM {t} GROUP BY 1) x WHERE s > interval '20 days' AND s < interval '1 mon' ORDER BY 1",
+        "SELECT extract(epoch FROM ts - d), extract(epoch FROM d - ts) FROM {t} WHERE n < 4 ORDER BY n",
+        "SELECT count(*) FROM {t} WHERE d - ts < interval '-11 days' AND ts - TIMESTAMPTZ '2026-12-12 00:00:00+00' >= interval '1 day 2 hours'",
+        "SELECT ts - TIMESTAMPTZ '2026-12-12 00:00:00+00' AS s, count(*) FROM {t} WHERE n % 500 = 0 GROUP BY 1 ORDER BY 1 DESC",
+        "SELECT n, ts - lag(ts) OVER (PARTITION BY tenant_id ORDER BY ts) FROM {t} WHERE n < 12 ORDER BY n",
+        "SELECT (SELECT max(ts) - min(ts) FROM {t}), n FROM {t} WHERE n < 3 ORDER BY n",
+        "SELECT count(*) FROM {t} WHERE ts - TIMESTAMPTZ '2026-12-12 00:00:00+00' < (SELECT max(ts) - min(ts) FROM {t} WHERE n < 200)",
+    ];
+    // Of ivo, the engine answers or the statement fails.
+    crate::core::columnar::exec::fallback::refused_for_tests().lock().unwrap().insert("ivo".into());
+    alike(&db, &mut s, "ivr", &["ivc", "ivo"], &queries).await;
+    // (The row executor's HAVING compares aggregates themselves, not
+    // expressions of them.)
+    let having = "SELECT count(*) FROM (SELECT tenant_id FROM ivc GROUP BY 1 \
+                  HAVING max(ts) - min(ts) > interval '20 days' AND max(ts) - min(ts) < interval '1 mon') x";
+    assert_eq!(one(&db, &mut s, having).await, "2");
+    let none = "SELECT count(*) FROM (SELECT tenant_id FROM ivc GROUP BY 1 HAVING max(ts) - min(ts) >= '1 mon') x";
+    assert_eq!(one(&db, &mut s, none).await, "0");
+    // A sum of intervals adds days and times apart: left to the row executor.
+    let sum = "SELECT tenant_id, sum(ts - TIMESTAMPTZ '2026-12-12 00:00:00+00') FROM {t} GROUP BY 1 ORDER BY 1";
+    alike(&db, &mut s, "ivr", &["ivc"], &[sum]).await;
+    let e = failed(&db, &mut s, &sum.replace("{t}", "ivo")).await;
+    assert!(e.contains("does not run it"), "{e}");
+}
+
+/// A digest is a `bytea` the engine computes itself (by the row executor's
+/// functions): shown as `\x…`, encoded, grouped and sorted byte by byte.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_digest_is_computed_by_the_engine() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let columns = "tenant_id TEXT NOT NULL, n INT, message TEXT";
+    ok(&db, &mut s, &format!("CREATE TABLE dgr ({columns})")).await;
+    ok(&db, &mut s, &format!("CREATE TABLE dgo ({columns}) USING column_only")).await;
+    for t in ["dgr", "dgo"] {
+        ok(&db, &mut s, &format!(
+            "INSERT INTO {t} SELECT 't' || (i % 3), i, CASE WHEN i % 7 = 0 THEN NULL ELSE 'Alert ' || i || CASE WHEN i % 4 = 0 THEN ' \\\\x41' ELSE ' ok' END END \
+             FROM generate_series(1, 600) i")).await;
+    }
+    let queries = [
+        "SELECT n, sha256(message::bytea), encode(sha256(message::bytea), 'hex') FROM {t} WHERE n < 9 ORDER BY n",
+        "SELECT encode(sha512(tenant_id::bytea), 'base64'), count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT count(DISTINCT md5(message)), count(DISTINCT sha224(message::bytea)), count(DISTINCT sha384(convert_to(message, 'UTF8'))) FROM {t}",
+        "SELECT decode(lpad(to_hex(n), 4, '0'), 'hex') AS b, n FROM {t} WHERE n < 300 AND n % 37 = 1 ORDER BY 1 DESC",
+        "SELECT sha256(tenant_id::bytea) h, count(*) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT (sha256(message::bytea))::text FROM {t} WHERE n = 4",
+        "SELECT json_build_object('n', n, 'tenant', tenant_id, 'msg', message, 'big', n > 300) FROM {t} WHERE n < 8 ORDER BY n",
+        "SELECT tenant_id, json_build_array(count(*), sum(n), max(message)) FROM {t} GROUP BY 1 ORDER BY 1",
+        "SELECT json_build_object('o', json_build_object('k', n), 'a', json_build_array(n, n * 2)) FROM {t} WHERE n < 3 ORDER BY n",
+        "SELECT json_build_object('half', round(n / 2.0, 2), 'p', n * 1.50, 'h', sha256(tenant_id::bytea)) FROM {t} WHERE n < 4 ORDER BY n",
+    ];
+    crate::core::columnar::exec::fallback::refused_for_tests().lock().unwrap().insert("dgo".into());
+    alike(&db, &mut s, "dgr", &["dgo"], &queries).await;
+    // Text that is no bytea: PostgreSQL's error.
+    let e = failed(&db, &mut s, "SELECT count(*) FROM dgo WHERE ('\\q' || message)::bytea IS NOT NULL").await;
+    assert!(e.contains("22P02") && e.contains("bytea"), "{e}");
+}
+
+/// A declined statement over a partitioned analytics table: the parent's
+/// read is one branch per partition, each copy narrowed by its branch's own
+/// conditions, and a product (`3 * x`) is not every column.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_partition_copy_is_narrowed_by_its_branch() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let extra: String = (1..=40).map(|i| format!(", c{i} TEXT")).collect();
+    let columns = format!("ts TIMESTAMPTZ NOT NULL, device_id INT, class_uid INT{extra}");
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE pnc ({columns}) WITH (partition_interval = '1 month', row_group_size = 1024, column_only_after = '0')")).await;
+    ok(&db, &mut s, &format!("CREATE TABLE pnr ({columns})")).await;
+    for t in ["pnc", "pnr"] {
+        ok(&db, &mut s, &format!(
+            "INSERT INTO {t} (ts, device_id, class_uid, c1, c40) SELECT TIMESTAMPTZ '2026-10-01 00:00:00+00' + (i * 900 || ' seconds')::interval, \
+             i % 7, 2004 + i % 3, 'a' || i, 'z' FROM generate_series(1, 9000) i")).await;
+    }
+    let before = crate::core::columnar::exec::fallback::NARROWED.load(std::sync::atomic::Ordering::Relaxed);
+    alike(&db, &mut s, "pnr", &["pnc"], &[
+        "SELECT device_id, sum(3 * exp(0.5)), sum(3 * exp((extract(epoch FROM ts) - 1796000000) / 1000000.0)) FROM {t} \
+         WHERE ts >= TIMESTAMPTZ '2026-11-20 00:00:00+00' AND class_uid = 2004 GROUP BY 1 ORDER BY 1",
+    ]).await;
+    let narrowed = crate::core::columnar::exec::fallback::NARROWED.load(std::sync::atomic::Ordering::Relaxed) - before;
+    assert!(narrowed >= 2, "{narrowed} copies narrowed");
+}
+
+/// ORDER BY and window functions over more rows than there is room for put
+/// rows in order in files and merge them (`columnar::exec::runs`): the
+/// answers are a row table's. The tables' statements act as if little
+/// memory were left (`room::forced_for_tests`). (Results are kept small: a test's answer of
+/// more than about a megabyte stalls its pipe.)
+#[tokio::test(flavor = "multi_thread")]
+async fn sorts_and_windows_past_the_room_answer_as_a_row_table() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    fill(&db, &mut s, "sr", 8_000, 3).await;
+    copy_of(&db, &mut s, "sc", "sr", "columnar").await;
+    copy_of(&db, &mut s, "so", "sr", "column_only").await;
+    let queries = [
+        "SELECT id FROM {t} ORDER BY price DESC, note, id",
+        "SELECT id, left(note, 6), right(name, 2) FROM {t} ORDER BY note NULLS FIRST, id DESC",
+        "SELECT id, substr(name, 2, 3) FROM {t} WHERE flag <> 'N' ORDER BY qty * 2 + id % 7, id",
+        "SELECT id, d FROM {t} ORDER BY d DESC, name, id",
+        "SELECT id, grp, row_number() OVER (PARTITION BY grp ORDER BY id), sum(qty) OVER (PARTITION BY grp ORDER BY id) FROM {t} ORDER BY id",
+        "SELECT id, rank() OVER (PARTITION BY flag, grp % 4 ORDER BY price DESC), lag(price) OVER (PARTITION BY flag, grp % 4 ORDER BY price DESC, id) FROM {t} ORDER BY id",
+    ];
+    for t in ["sc", "so"] {
+        crate::core::columnar::exec::room::forced_for_tests().lock().unwrap().insert(t.to_string());
+    }
+    // A column-only table's statement the engine declined would fail.
+    crate::core::columnar::exec::fallback::refused_for_tests().lock().unwrap().insert("so".to_string());
+    for q in queries {
+        let want: Rows = pg_rows(&db, &mut s, &q.replace("{t}", "sr")).await;
+        assert_eq!(want.len() > 1000, true, "{q}");
+        for t in ["sc", "so"] {
+            let before = crate::core::columnar::exec::room::SPILLED.load(std::sync::atomic::Ordering::Relaxed);
+            let got = pg_rows(&db, &mut s, &q.replace("{t}", t)).await;
+            assert_eq!(got, want, "{t}: {q}");
+            let after = crate::core::columnar::exec::room::SPILLED.load(std::sync::atomic::Ordering::Relaxed);
+            assert!(after > before, "{t}: nothing went to a file: {q}");
+        }
+    }
+}

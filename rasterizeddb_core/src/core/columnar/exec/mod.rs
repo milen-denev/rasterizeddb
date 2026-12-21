@@ -13,6 +13,7 @@
 //! [`set_enabled`] (`SET CONFIG columnar.exec`).
 
 pub mod expr;
+pub mod fallback;
 mod held;
 mod keys;
 pub mod plan;
@@ -22,6 +23,7 @@ mod spill;
 pub use pool::quiet;
 mod prune;
 mod rewrite;
+mod runs;
 pub mod run;
 mod sort;
 pub mod value;
@@ -109,6 +111,7 @@ pub struct Described {
     pub scales: Vec<u32>,
 }
 
+#[derive(Clone)]
 enum Scales {
     /// The caller's (the description it already sent).
     Given(Vec<u32>),
@@ -165,7 +168,10 @@ fn takes(database: &Database, sql: &str, q: &Query, names: &HashSet<String>) -> 
         database.schema_view(n).is_some_and(|v| {
             let is = v.schema().special.is_columnar();
             columnar |= is;
-            is || !v.schema().special.is_special() && !n.starts_with("pg_") && (!n.starts_with("__") || n.starts_with(crate::core::rql::rollups::STORE)) && !n.starts_with("information_schema")
+            // A ledger table is read as any row table: its guard is on
+            // what writes it.
+            let special = v.schema().special;
+            is || (!special.is_special() || special == crate::core::row::schema::SpecialTable::Ledger) && !n.starts_with("pg_") && (!n.starts_with("__") || n.starts_with(crate::core::rql::rollups::STORE)) && !n.starts_with("information_schema")
         })
     });
     // (An encrypted column is for the path that knows whose role reads it.)
@@ -388,7 +394,7 @@ pub async fn describe(database: &Arc<Database>, sql: &str) -> Option<Vec<(String
         let relation = database.relation_for(&name, crate::core::mvcc::owner::ensure(), mode).await.ok()??;
         let crate::core::database::Relation::Plain(table) = relation else { return None };
         let segment = super::store::held(&table).await;
-        let (fields, _) = fields_of(&table.schema.fields, wanted.as_ref())?;
+        let (fields, _) = fields_of(&table.schema.fields, wanted.as_ref(), false)?;
         let meta = TableMeta { name: name.clone(), fields, groups: Vec::new(), rows: 0, segment, table };
         catalog.insert(name, std::sync::Arc::new(meta));
     }
@@ -413,6 +419,34 @@ pub async fn try_run_described(database: &Arc<Database>, sql: &str, tx: TxId) ->
 }
 
 async fn answer(database: &Arc<Database>, sql: &str, tx: TxId, given: Option<Scales>) -> Option<Result<Described, String>> {
+    // A statement the engine gives up keeps no snapshot of its taking: the
+    // row executor, or the column-only copy, takes the statement's own.
+    let mark = crate::core::rql::statement_snapshot::mark();
+    let past_38 = |r: &Option<Result<Described, String>>| {
+        matches!(r, Some(Err(e)) if e.starts_with(fallback::REFUSAL) && e.contains(fallback::PAST_38))
+    };
+    let mut result = Box::pin(answer_taken(database, sql, tx, given.clone(), false)).await;
+    // A NUMERIC past 38 digits in a column-only table, read as it is (the
+    // copy the row executor is given, `fallback`): each cell passed through.
+    if past_38(&result) && super::sql::parse_query(sql).is_ok_and(|q| plain_read(&q)) {
+        crate::core::rql::statement_snapshot::rewind(mark);
+        result = Box::pin(answer_taken(database, sql, tx, given, true)).await;
+    }
+    match &result {
+        None => crate::core::rql::statement_snapshot::rewind(mark),
+        Some(Err(e)) if e.starts_with(fallback::REFUSAL) => crate::core::rql::statement_snapshot::rewind(mark),
+        _ => {}
+    }
+    result
+}
+
+async fn answer_taken(
+    database: &Arc<Database>,
+    sql: &str,
+    tx: TxId,
+    given: Option<Scales>,
+    raw: bool,
+) -> Option<Result<Described, String>> {
     if !enabled() {
         return None;
     }
@@ -469,7 +503,7 @@ async fn answer(database: &Arc<Database>, sql: &str, tx: TxId, given: Option<Sca
     }
     let mut catalog = Catalog::new();
     for (name, table) in tables {
-        match load_meta(&name, table, wanted.as_ref(), &visibility).await {
+        match load_meta(&name, table, wanted.as_ref(), &visibility, raw).await {
             Ok(Some(meta)) => {
                 catalog.insert(name, std::sync::Arc::new(meta));
             }
@@ -484,6 +518,11 @@ async fn answer(database: &Arc<Database>, sql: &str, tx: TxId, given: Option<Sca
     let handle = tokio::runtime::Handle::current();
     let sql_owned = sql.to_string();
     let room = room::Room::new(crate::core::cancel::current(), database.location.as_ref().map(std::path::PathBuf::from));
+    // Tests of what goes to files name the tables whose statements do so.
+    #[cfg(test)]
+    if catalog.keys().any(|n| room::forced_for_tests().lock().unwrap().contains(n.as_str())) {
+        room.force();
+    }
     let joined = tokio::task::spawn_blocking(move || {
         crate::idle_trim::columnar_statement();
         room::within(Some(room), move || {
@@ -508,14 +547,22 @@ async fn answer(database: &Arc<Database>, sql: &str, tx: TxId, given: Option<Sca
             planned.names.iter().cloned().zip(shape.iter().map(|(_, db)| db.clone())).collect();
         let batches = match run::run(&planned.plan, &ctx) {
             Ok(b) => b,
+            // A NUMERIC past the engine's 38 digits: the row executor carries
+            // it at any size (wide_numeric).
+            Err(e) if e.contains(crate::core::rql::expr::PAST_38_DIGITS) => {
+                return declined(only, &sql_owned, fallback::PAST_38);
+            }
             Err(e) => return Some(Err(e)),
         };
-        let mut all = Batch::concat(batches, &shape);
-        for (col, scale) in all.cols.iter_mut().zip(&scales) {
-            value::rescale_out(col, *scale);
-        }
+        // Each batch written out and let go of in turn: the answer is not
+        // held twice over.
         let mut out = vec![2u8];
-        put_rows(&mut out, &all);
+        for mut b in batches {
+            for (col, scale) in b.cols.iter_mut().zip(&scales) {
+                value::rescale_out(col, *scale);
+            }
+            put_rows(&mut out, &b);
+        }
         ANSWERED.fetch_add(1, Ordering::Relaxed);
         Some(Ok(Described { rows: out, fields, scales }))
         })
@@ -524,11 +571,41 @@ async fn answer(database: &Arc<Database>, sql: &str, tx: TxId, given: Option<Sca
     joined.unwrap_or_else(|e| Some(Err(format!("columnar engine: {e}"))))
 }
 
+/// Whether `q` reads one table's columns as they are: `SELECT` of columns
+/// (or `*`) from a table, with no condition, grouping, order or limit. Such a
+/// read may pass NUMERIC cells through untouched (`value::Raw::Numeric`),
+/// which nothing else may, their bytes not ordering as their values do.
+fn plain_read(q: &Query) -> bool {
+    let SetExpr::Select(s) = &q.body else { return false };
+    q.with.is_empty()
+        && q.order_by.is_empty()
+        && q.limit.is_none()
+        && q.offset.is_none()
+        && !s.distinct
+        && s.distinct_on.is_empty()
+        && matches!(s.from.as_slice(), [TableRef::Table { .. }])
+        && s.selection.is_none()
+        && s.group_by.is_empty()
+        && s.sets.is_none()
+        && !s.group_all
+        && s.having.is_none()
+        && s.qualify.is_none()
+        && s.items.iter().all(|i| match i {
+            SelectItem::Wildcard { exclude, replace, .. } => exclude.is_empty() && replace.is_empty(),
+            SelectItem::Expr { expr: Expr::Column { .. }, .. } => true,
+            SelectItem::Expr { .. } => false,
+        })
+}
+
 /// A table's fields as the engine computes in them, and the stored ones of
 /// those that are wanted; `None` when all are and one is of a type it does
 /// not know.
 #[allow(clippy::type_complexity)]
-fn fields_of(fields: &[SchemaField], wanted: Option<&HashSet<String>>) -> Option<(Vec<FieldMeta>, Vec<(SchemaField, Class)>)> {
+fn fields_of(
+    fields: &[SchemaField],
+    wanted: Option<&HashSet<String>>,
+    raw: bool,
+) -> Option<(Vec<FieldMeta>, Vec<(SchemaField, Class)>)> {
     let all_fields = super::store::group_fields(fields);
     let mut fields = Vec::new();
     let mut read: Vec<(SchemaField, Class)> = Vec::new();
@@ -545,6 +622,9 @@ fn fields_of(fields: &[SchemaField], wanted: Option<&HashSet<String>>) -> Option
         let scale = f.scale.unwrap_or(crate::core::value_codec::DECIMAL_SCALE);
         let ty = ty_of(&db.physical()).or_else(|| ty_of(&db)).map(|ty| match (ty, class) {
             (Ty::Dec(_), Class::Int { .. }) if scale <= DEC_SCALE => Ty::Dec(scale as u8),
+            // A plain read passes each value's cell through, past 38 digits
+            // too ([`plain_read`]).
+            (Ty::Dec(_), Class::Fixed(_)) if raw => Ty::Raw(value::Raw::Numeric),
             // Each value with places of its own, or more than the engine's.
             (Ty::Dec(_), _) => Ty::Num,
             (ty, _) => ty,
@@ -579,8 +659,9 @@ async fn load_meta(
     table: Arc<crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>>,
     wanted: Option<&HashSet<String>>,
     visibility: &Visibility,
+    raw: bool,
 ) -> Result<Option<TableMeta>, String> {
-    let Some((fields, read)) = fields_of(&table.schema.fields, wanted) else { return Ok(None) };
+    let Some((fields, read)) = fields_of(&table.schema.fields, wanted, raw) else { return Ok(None) };
     if table.io_pointers().is_err() {
         return Ok(None);
     }
@@ -626,9 +707,11 @@ async fn load_meta(
 }
 
 fn tables_of(q: &Query, out: &mut HashSet<String>, ctes: &mut HashSet<String>) {
+    // A body reads the tables and earlier items it names, not its own item:
+    // `WITH t AS (SELECT * FROM t)` reads the table `t`.
     for c in &q.with {
-        ctes.insert(c.name.folded());
         tables_of(&c.query, out, ctes);
+        ctes.insert(c.name.folded());
     }
     set_tables(&q.body, out, ctes);
     for o in &q.order_by {
@@ -800,6 +883,10 @@ fn to_literal(s: &Scalar, ty: Ty, db: &DbType) -> Expr {
                 value::Raw::Inet => crate::core::value_codec::format_inet(b).unwrap_or_default(),
                 value::Raw::Cidr => crate::core::value_codec::format_cidr(b).unwrap_or_default(),
                 value::Raw::Mac | value::Raw::Mac8 => crate::core::pg_types::format_macaddr(b),
+                value::Raw::Bytea => crate::core::value_codec::format_bytea(b),
+                value::Raw::Numeric => {
+                    crate::core::rql::wide_numeric::read_cell(b, None).map(|v| v.to_text()).unwrap_or_default()
+                }
             }),
             _ => Literal::Null,
         };
@@ -809,8 +896,20 @@ fn to_literal(s: &Scalar, ty: Ty, db: &DbType) -> Expr {
             value::Raw::Cidr => "CIDR",
             value::Raw::Mac => "MACADDR",
             value::Raw::Mac8 => "MACADDR8",
+            value::Raw::Bytea => "BYTEA",
+            value::Raw::Numeric => "NUMERIC",
         };
         return Expr::Cast { expr: Box::new(Expr::Literal(l)), ty: TypeName { name: name.into(), modifiers: Vec::new() } };
+    }
+    // An interval of fixed length as the difference it is of (an interval
+    // constant is shown as written, `25:00:00`, not as `ts - ts` is).
+    if ty == Ty::Iv {
+        let at = |micros: Option<i64>| match micros {
+            Some(v) => to_literal(&Scalar::Int(v), Ty::Ts, &DbType::TIMESTAMP),
+            None => to_literal(&Scalar::Null, Ty::Ts, &DbType::TIMESTAMP),
+        };
+        let v = if let Scalar::Int(v) = s { Some(*v) } else { None };
+        return Expr::Binary { op: super::sql::ast::BinOp::Sub, left: Box::new(at(v)), right: Box::new(at(v.map(|_| 0))) };
     }
     let l = Expr::Literal(match (s, ty) {
         (Scalar::Null, _) => Literal::Null,

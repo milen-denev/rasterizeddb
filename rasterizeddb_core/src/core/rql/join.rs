@@ -5937,6 +5937,31 @@ fn strip_keyword_prefix<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
 /// to be parsed once the fetch lists are settled (`expr_arguments`), and
 /// returns the field the aggregate reads it by. Its type is a placeholder
 /// until then.
+/// An expression's text with the spaces outside quotes dropped and the rest
+/// lowercased outside quotes: how a select item is matched to the grouping
+/// key it repeats (`COALESCE(n.name,'?')` is `coalesce(n.name, '?')`).
+fn key_spelling(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut quote: Option<char> = None;
+    for c in text.trim().chars() {
+        match quote {
+            Some(q) => {
+                out.push(c);
+                if c == q {
+                    quote = None;
+                }
+            }
+            None if c == '\'' || c == '"' => {
+                quote = Some(c);
+                out.push(c);
+            }
+            None if c.is_whitespace() => {}
+            None => out.extend(c.to_lowercase()),
+        }
+    }
+    out
+}
+
 fn project_computed_argument(
     arg_text: &str,
     items: &mut Vec<JoinSelectItem>,
@@ -6647,8 +6672,15 @@ fn build_aggregate_stage(
     let mut determined: Vec<bool> = vec![false; schemas.len()];
     // Grouping columns with a nondeterministic collation, grouped by key.
     let mut ci_keys: Vec<(usize, u64)> = Vec::new();
+    // Computed grouping keys (`coalesce(n.name, '?')`, `g::date`), by their
+    // text with spaces and case set aside, and the projected column holding
+    // each. A select item spelled the same reads that column.
+    let mut computed_keys: Vec<(String, SchemaField)> = Vec::new();
     if let Some(list) = group_by_clause {
-        for raw in list.split(',') {
+        // Split at the commas outside parentheses: `coalesce(n.name, '?')` is
+        // one key, and was cut into `coalesce(n.name` and `'?')`.
+        for raw in split_top_level(list) {
+            let raw = raw.as_str();
             // `GROUP BY 1` and `GROUP BY k` (an output name) stand for a
             // select-list item; read that item instead. The number was looked
             // up as a column named `1`.
@@ -6662,11 +6694,26 @@ fn build_aggregate_stage(
             // over a join. Resolved as a name, it was reported as a missing
             // column of whatever preceded its last dot.
             if !is_column_reference(raw.trim()) {
-                return Err(format!(
-                    "GROUP BY {} over a join is not supported yet; group by a column, or by \
-                     the expression's value in a derived table",
-                    raw.trim()
-                ));
+                let text = raw.trim();
+                // A constant groups nothing apart: it is one group.
+                if column_references(text).iter().all(|name| resolve(name).is_err()) {
+                    if crate::core::rql::expr::parse(text, &[]).is_ok() {
+                        continue;
+                    }
+                    return Err(format!(
+                        "GROUP BY {} over a join is not supported yet; group by a column, or by \
+                         the expression's value in a derived table",
+                        text
+                    ));
+                }
+                let spelled = key_spelling(text);
+                if computed_keys.iter().any(|(k, _)| *k == spelled) {
+                    continue;
+                }
+                let field = project_computed_argument(text, items, expr_arguments);
+                group_by.push(field.clone());
+                computed_keys.push((spelled, field));
+                continue;
             }
             let (rel, field) = resolve(name)?;
             if schemas.get(rel).is_some_and(|schema| {
@@ -6850,6 +6897,12 @@ fn build_aggregate_stage(
             }
         }
         if calls.is_empty() && resolve(expr).is_err() {
+            let spelled = key_spelling(expr);
+            if let Some((_, field)) = computed_keys.iter().find(|(k, _)| *k == spelled) {
+                let label = alias.unwrap_or_else(|| pg_column_name(expr));
+                fold_items.push(SelectItem::Column { field: field.clone(), label });
+                continue;
+            }
             for name in column_references(expr) {
                 let Ok((rel, field)) = resolve(&name) else {
                     continue;

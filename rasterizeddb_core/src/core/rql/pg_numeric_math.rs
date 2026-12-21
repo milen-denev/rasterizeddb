@@ -13,16 +13,14 @@
 //! digits make the result the correctly rounded one except where the true
 //! value lies within `10^-GUARD` units of a rounding boundary.
 //!
-//! A [`PgNum`] is an `i128` with at most 38 places. A result PostgreSQL would
-//! show with more places (`exp(-100.0)` has 59), or with more than 38 digits
-//! in all (`exp(100.0)`), is refused as not supported rather than rounded to
-//! fit: the places are the value's display, and a different display is a
-//! different answer.
+//! Arguments and results are [`WideNum`]s: a result past what a [`PgNum`]
+//! holds (`exp(-100.0)` has 59 places, `exp(100.0)` 45 digits) is answered
+//! whole, as PostgreSQL answers it.
 
 use num_bigint::BigInt;
 use num_traits::{One, Signed, ToPrimitive, Zero};
 
-use super::pg_numeric::{MAX_SCALE, PgNum};
+use super::wide_numeric::{AnyNum, WideNum};
 
 /// `NUMERIC_MIN_SIG_DIGITS`.
 const MIN_SIG_DIGITS: i64 = 16;
@@ -47,14 +45,6 @@ pub(crate) const NEGATIVE_TO_FRACTION: &str =
 pub(crate) const OVERFLOW: &str = "value overflows numeric format";
 const DIVISION_BY_ZERO: &str = "division by zero";
 
-/// A result PostgreSQL shows but a [`PgNum`] cannot hold.
-fn too_wide(func: &str) -> String {
-    format!(
-        "{func}(numeric) results with more than {MAX_SCALE} digits or places are not supported yet: \
-         cast the argument to double precision"
-    )
-}
-
 fn pow10(n: i64) -> BigInt {
     BigInt::from(10u32).pow(u32::try_from(n).expect("a working scale is positive and small"))
 }
@@ -72,34 +62,37 @@ fn div_round(a: &BigInt, b: &BigInt) -> BigInt {
 
 /// `x` as an unscaled integer at `w` places; exact when `w >= x.s`, which every
 /// caller arranges.
-fn fixed(x: PgNum, w: i64) -> BigInt {
-    let m = BigInt::from(x.m);
+fn fixed(x: &WideNum, w: i64) -> BigInt {
     let s = i64::from(x.s);
-    if w >= s { m * pow10(w - s) } else { div_round(&m, &pow10(s - w)) }
+    if w >= s { &x.m * pow10(w - s) } else { div_round(&x.m, &pow10(s - w)) }
 }
 
 /// `x` as numeric.c's `numericvar_to_double_no_overflow` reads it: its text,
 /// parsed.
-fn to_f64(x: PgNum) -> f64 {
+fn to_f64(x: &WideNum) -> f64 {
     x.to_text().parse().unwrap_or(0.0)
 }
 
-/// A value at `w` places, rounded to `rscale` and handed back as a [`PgNum`],
-/// or the refusal for one that does not fit.
-fn finish(v: &BigInt, w: i64, rscale: i64, func: &str) -> Result<PgNum, String> {
+/// A value at `w` places, rounded to `rscale`.
+fn finish(v: &BigInt, w: i64, rscale: i64) -> Result<AnyNum, String> {
     let m = div_round(v, &pow10(w - rscale));
-    let m = m.to_i128().filter(|m| m.unsigned_abs() < 10u128.pow(38)).ok_or_else(|| too_wide(func))?;
-    PgNum::new(m, rscale as u32).ok_or_else(|| too_wide(func))
+    let v = WideNum { m, s: rscale as u32 };
+    // numeric.c's own range: past 131072 digits before the point.
+    if v.leading_exponent() >= 131072 {
+        return Err(OVERFLOW.to_string());
+    }
+    Ok(v.into())
 }
 
-/// A result scale clamped as every numeric.c function clamps it, and refused
-/// past what a [`PgNum`] carries.
-fn result_scale(rscale: i64, func: &str) -> Result<i64, String> {
-    let rscale = rscale.clamp(0, MAX_DISPLAY_SCALE);
-    if rscale > i64::from(MAX_SCALE) {
-        return Err(too_wide(func));
-    }
-    Ok(rscale)
+/// Zero at `scale` places: numeric.c's answer for a result below what any
+/// displayed place reaches.
+fn zero_at(scale: i64) -> AnyNum {
+    WideNum { m: BigInt::zero(), s: scale as u32 }.into()
+}
+
+/// A result scale clamped as every numeric.c function clamps it.
+fn result_scale(rscale: i64) -> i64 {
+    rscale.clamp(0, MAX_DISPLAY_SCALE)
 }
 
 /// The base-10000 digits a `NumericVar` holds for `x`: its weight (the power
@@ -110,9 +103,9 @@ struct Digits {
     digits: Vec<u32>,
 }
 
-fn digits(x: PgNum) -> Digits {
+fn digits(x: &WideNum) -> Digits {
     let s = x.s as usize;
-    let mut text = x.m.unsigned_abs().to_string();
+    let mut text = x.m.abs().to_str_radix(10);
     if text.len() <= s {
         text = "0".repeat(s + 1 - text.len()) + &text;
     }
@@ -137,24 +130,17 @@ fn digits(x: PgNum) -> Digits {
     Digits { weight, digits: groups }
 }
 
-/// The decimal exponent of `x`'s leading digit: `floor(log10(|x|))`, exactly.
-/// `x` must not be zero.
-fn leading_exponent(x: PgNum) -> i64 {
-    x.m.unsigned_abs().to_string().len() as i64 - 1 - i64::from(x.s)
-}
-
 /// `estimate_ln_dweight`: numeric.c's estimate of `ln(x)`'s decimal weight.
-fn estimate_ln_dweight(x: PgNum) -> i64 {
-    if x.m <= 0 {
+fn estimate_ln_dweight(x: &WideNum) -> i64 {
+    if !x.m.is_positive() {
         return 0;
     }
-    let (m, s) = (BigInt::from(x.m), i64::from(x.s));
+    let s = i64::from(x.s);
     let scaled = |n: u32| BigInt::from(n) * pow10(s);
     // 0.9 <= x <= 1.1: ln(x) is about x - 1, whose weight it takes.
-    if &m * 10u32 >= scaled(9) && &m * 10u32 <= scaled(11) {
-        let one = PgNum::new(10i128.pow(x.s), x.s).expect("x.s is a PgNum's scale");
-        let d = x.sub(one).expect("within 0.1 of one");
-        return if d.m == 0 { 0 } else { leading_exponent(d) };
+    if &x.m * 10u32 >= scaled(9) && &x.m * 10u32 <= scaled(11) {
+        let d = WideNum { m: &x.m - pow10(s), s: x.s };
+        return if d.m.is_zero() { 0 } else { d.leading_exponent() };
     }
     let v = digits(x);
     let mut leading = f64::from(v.digits[0]);
@@ -247,80 +233,73 @@ fn exp_fixed(x: &BigInt, w: i64) -> BigInt {
 }
 
 /// `exp(numeric)`.
-pub(crate) fn exp(x: PgNum) -> Result<PgNum, String> {
+pub(crate) fn exp(x: &WideNum) -> Result<AnyNum, String> {
     let val = to_f64(x);
-    if val.abs() > MAX_RESULT_SCALE * 3.0 {
-        // numeric.c answers a large negative argument with zero at a
-        // thousand places.
-        return Err(if val > 0.0 { OVERFLOW.to_string() } else { too_wide("exp") });
-    }
     let weight = (val * 0.434294481903252).clamp(-MAX_RESULT_SCALE, MAX_RESULT_SCALE);
-    let rscale = result_scale((MIN_SIG_DIGITS - weight as i64).max(i64::from(x.s)), "exp")?;
-    if weight > 38.0 {
-        return Err(too_wide("exp"));
+    let rscale = result_scale((MIN_SIG_DIGITS - weight as i64).max(i64::from(x.s)));
+    if val.abs() > MAX_RESULT_SCALE * 3.0 {
+        // numeric.c answers a large negative argument with zero.
+        return if val > 0.0 { Err(OVERFLOW.to_string()) } else { Ok(zero_at(rscale)) };
     }
     let w = rscale + GUARD + weight.max(0.0) as i64 + 4;
-    finish(&exp_fixed(&fixed(x, w), w), w, rscale, "exp")
+    finish(&exp_fixed(&fixed(x, w), w), w, rscale)
 }
 
-fn check_log_argument(x: PgNum) -> Result<(), String> {
-    match x.m.signum() {
-        0 => Err(LOG_OF_ZERO.to_string()),
-        -1 => Err(LOG_OF_NEGATIVE.to_string()),
+fn check_log_argument(x: &WideNum) -> Result<(), String> {
+    match x.m.sign() {
+        num_bigint::Sign::NoSign => Err(LOG_OF_ZERO.to_string()),
+        num_bigint::Sign::Minus => Err(LOG_OF_NEGATIVE.to_string()),
         _ => Ok(()),
     }
 }
 
 /// `ln(numeric)`.
-pub(crate) fn ln(x: PgNum) -> Result<PgNum, String> {
+pub(crate) fn ln(x: &WideNum) -> Result<AnyNum, String> {
     check_log_argument(x)?;
-    let rscale = result_scale((MIN_SIG_DIGITS - estimate_ln_dweight(x)).max(i64::from(x.s)), "ln")?;
+    let rscale = result_scale((MIN_SIG_DIGITS - estimate_ln_dweight(x)).max(i64::from(x.s)));
     let w = rscale + GUARD + 4;
-    finish(&ln_fixed(&fixed(x, w), w), w, rscale, "ln")
+    finish(&ln_fixed(&fixed(x, w), w), w, rscale)
 }
 
 /// `log(base, x)`: `log_var`. `log(x)` and `log10(x)` are `log(10, x)`.
-pub(crate) fn log(base: PgNum, x: PgNum) -> Result<PgNum, String> {
+pub(crate) fn log(base: &WideNum, x: &WideNum) -> Result<AnyNum, String> {
     check_log_argument(base)?;
     check_log_argument(x)?;
     let (base_weight, x_weight) = (estimate_ln_dweight(base), estimate_ln_dweight(x));
-    let rscale = result_scale(
-        (MIN_SIG_DIGITS - (x_weight - base_weight)).max(i64::from(base.s)).max(i64::from(x.s)),
-        "log",
-    )?;
-    if base.m == 10i128.pow(base.s) {
+    let rscale = result_scale((MIN_SIG_DIGITS - (x_weight - base_weight)).max(i64::from(base.s)).max(i64::from(x.s)));
+    if base.m == pow10(i64::from(base.s)) {
         return Err(DIVISION_BY_ZERO.to_string());
     }
     // A base near one has a tiny logarithm, which magnifies the error in the
     // dividend's; and a large quotient needs places for its integer digits.
     let w = rscale + GUARD + 4 + (-base_weight).max(0) + (x_weight - base_weight).max(0);
     let (lb, lx) = (ln_fixed(&fixed(base, w), w), ln_fixed(&fixed(x, w), w));
-    finish(&div_round(&(lx * pow10(w)), &lb), w, rscale, "log")
+    finish(&div_round(&(lx * pow10(w)), &lb), w, rscale)
 }
 
 /// Whether `x` is a whole number, as `power_var` asks it of the exponent.
-fn is_integral(x: PgNum) -> bool {
+fn is_integral(x: &WideNum) -> bool {
     let v = digits(x);
     v.digits.is_empty() || v.digits.len() as i64 <= v.weight + 1
 }
 
 /// `power(numeric, numeric)` and `numeric ^ numeric`.
-pub(crate) fn power(base: PgNum, exponent: PgNum) -> Result<PgNum, String> {
-    if base.m == 0 && exponent.m < 0 {
+pub(crate) fn power(base: &WideNum, exponent: &WideNum) -> Result<AnyNum, String> {
+    if base.m.is_zero() && exponent.m.is_negative() {
         return Err(ZERO_TO_NEGATIVE.to_string());
     }
     if is_integral(exponent) {
-        let whole = exponent.trunc_places(0).map(|t| t.m);
-        if let Some(n) = whole.and_then(|n| i32::try_from(n).ok()) {
+        let whole = &exponent.m / pow10(i64::from(exponent.s));
+        if let Some(n) = whole.to_i32() {
             return power_int(base, n, i64::from(exponent.s));
         }
     }
-    if base.m == 0 {
+    if base.m.is_zero() {
         // `power_var`: zero to a non-integer power is zero, shown at sixteen
         // places.
-        return Ok(PgNum::new(0, MIN_SIG_DIGITS as u32).expect("sixteen places"));
+        return Ok(zero_at(MIN_SIG_DIGITS));
     }
-    let negative = if base.m < 0 {
+    let negative = if base.m.is_negative() {
         if !is_integral(exponent) {
             return Err(NEGATIVE_TO_FRACTION.to_string());
         }
@@ -330,45 +309,36 @@ pub(crate) fn power(base: PgNum, exponent: PgNum) -> Result<PgNum, String> {
     } else {
         false
     };
-    let base = PgNum { m: base.m.abs(), s: base.s };
+    let base = base.abs();
 
     // The estimate of the result's weight that decides its scale, made as
     // `power_var` makes it: ln(base) to about eight significant digits, the
     // product with the exponent rounded at the same scale, then read as a
     // double.
-    let ln_weight = estimate_ln_dweight(base);
+    let ln_weight = estimate_ln_dweight(&base);
     let low = (8 - ln_weight).max(0);
     let lw = low + GUARD;
-    let ln_low = div_round(&ln_fixed(&fixed(base, lw), lw), &pow10(GUARD));
-    let product = div_round(
-        &(ln_low * BigInt::from(exponent.m)),
-        &pow10(i64::from(exponent.s)),
-    );
+    let ln_low = div_round(&ln_fixed(&fixed(&base, lw), lw), &pow10(GUARD));
+    let product = div_round(&(ln_low * &exponent.m), &pow10(i64::from(exponent.s)));
     let val = product.to_f64().unwrap_or(f64::INFINITY) / 10f64.powi(low as i32);
     if val.abs() > MAX_RESULT_SCALE * 3.01 {
-        return Err(if val > 0.0 { OVERFLOW.to_string() } else { too_wide("power") });
+        return if val > 0.0 { Err(OVERFLOW.to_string()) } else { Ok(zero_at(MAX_DISPLAY_SCALE)) };
     }
     let weight = val * 0.434294481903252;
-    let rscale = result_scale(
-        (MIN_SIG_DIGITS - weight as i64).max(i64::from(base.s)).max(i64::from(exponent.s)),
-        "power",
-    )?;
-    if weight > 38.0 {
-        return Err(too_wide("power"));
-    }
-    let exponent_digits = exponent.m.unsigned_abs().to_string().len() as i64 - i64::from(exponent.s);
+    let rscale = result_scale((MIN_SIG_DIGITS - weight as i64).max(i64::from(base.s)).max(i64::from(exponent.s)));
+    let exponent_digits = exponent.m.abs().to_str_radix(10).len() as i64 - i64::from(exponent.s);
     let w = rscale + GUARD + 4 + weight.max(0.0) as i64 + exponent_digits.max(0) + (-ln_weight).max(0);
-    let ln_base = ln_fixed(&fixed(base, w), w);
+    let ln_base = ln_fixed(&fixed(&base, w), w);
     let scaled = div_round(&(ln_base * fixed(exponent, w)), &pow10(w));
     let v = exp_fixed(&scaled, w);
     let v = if negative { -v } else { v };
-    finish(&v, w, rscale, "power")
+    finish(&v, w, rscale)
 }
 
 /// `power_var_int`: a base raised to an exponent that fits an `int`, at the
 /// scale numeric.c picks from a double-precision estimate of the result's
 /// weight.
-fn power_int(base: PgNum, n: i32, exponent_scale: i64) -> Result<PgNum, String> {
+fn power_int(base: &WideNum, n: i32, exponent_scale: i64) -> Result<AnyNum, String> {
     let v = digits(base);
     let f = if v.digits.is_empty() {
         0.0
@@ -385,29 +355,24 @@ fn power_int(base: PgNum, n: i32, exponent_scale: i64) -> Result<PgNum, String> 
         return Err(OVERFLOW.to_string());
     }
     if f + 1.0 < -(MAX_DISPLAY_SCALE as f64) * 1.01 {
-        return Err(too_wide("power"));
+        return Ok(zero_at(MAX_DISPLAY_SCALE));
     }
-    let rscale = result_scale(
-        (MIN_SIG_DIGITS - f as i64).max(i64::from(base.s)).max(exponent_scale),
-        "power",
-    )?;
-    if f > 38.0 {
-        return Err(too_wide("power"));
-    }
+    let rscale = result_scale((MIN_SIG_DIGITS - f as i64).max(i64::from(base.s)).max(exponent_scale));
     let s = i64::from(base.s);
-    let m = BigInt::from(base.m);
+    let m = base.m.clone();
     let rs = pow10(rscale);
+    let digits_of_base = base.m.abs().to_str_radix(10).len() as u64;
     let value = match n {
         // 0 ^ 0 is 1, as SQL:2003 has it.
         0 => rs,
         1 => div_round(&(m * rs), &pow10(s)),
-        _ if base.m == 0 => {
+        _ if base.m.is_zero() => {
             if n < 0 {
                 return Err(DIVISION_BY_ZERO.to_string());
             }
             BigInt::zero()
         }
-        _ if (u64::from(n.unsigned_abs())) * (base.m.unsigned_abs().to_string().len() as u64) <= EXACT_POWER_DIGITS => {
+        _ if (u64::from(n.unsigned_abs())) * digits_of_base <= EXACT_POWER_DIGITS => {
             let k = n.unsigned_abs();
             let num = m.pow(k);
             let den = pow10(s * i64::from(k));
@@ -416,27 +381,27 @@ fn power_int(base: PgNum, n: i32, exponent_scale: i64) -> Result<PgNum, String> 
         _ => {
             // Too many digits to raise exactly: through ln and exp, wide
             // enough for the result's integer digits and the exponent's.
-            let magnitude = PgNum { m: base.m.abs(), s: base.s };
-            let w = rscale + GUARD + 4 + f.max(0.0) as i64 + 10 + (-estimate_ln_dweight(magnitude)).max(0);
-            let ln_base = ln_fixed(&fixed(magnitude, w), w);
+            let magnitude = base.abs();
+            let w = rscale + GUARD + 4 + f.max(0.0) as i64 + 10 + (-estimate_ln_dweight(&magnitude)).max(0);
+            let ln_base = ln_fixed(&fixed(&magnitude, w), w);
             let v = exp_fixed(&(ln_base * n), w);
-            let v = if base.m < 0 && n % 2 != 0 { -v } else { v };
-            return finish(&v, w, rscale, "power");
+            let v = if base.m.is_negative() && n % 2 != 0 { -v } else { v };
+            return finish(&v, w, rscale);
         }
     };
-    finish(&value, rscale, rscale, "power")
+    finish(&value, rscale, rscale)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::rql::pg_numeric::parse_text;
+    use crate::core::rql::wide_numeric::parse_text;
 
-    fn n(text: &str) -> PgNum {
+    fn n(text: &str) -> WideNum {
         parse_text(text).unwrap()
     }
 
-    fn show(r: Result<PgNum, String>) -> String {
+    fn show(r: Result<AnyNum, String>) -> String {
         match r {
             Ok(v) => v.to_text(),
             Err(e) => format!("ERROR: {e}"),
@@ -453,13 +418,7 @@ mod tests {
             ("88.0", "165163625499400185552832979626485876707.0"),
             ("1.123456789012345678901234567890", "3.075467090314884708969442161416"),
         ] {
-            let got = show(exp(n(arg)));
-            if want.len() > 40 {
-                // 39 digits: past what a PgNum holds, so refused.
-                assert!(got.contains("not supported"), "exp({arg}) = {got}");
-            } else {
-                assert_eq!(got, want, "exp({arg})");
-            }
+            assert_eq!(show(exp(&n(arg))), want, "exp({arg})");
         }
         for (arg, want) in [
             ("2.0", "0.6931471805599453"),
@@ -467,13 +426,18 @@ mod tests {
             ("1e-30", "-69.077552789821370520539743640531"),
             ("1.0000001", "0.00000009999999500000033"),
         ] {
-            assert_eq!(show(ln(n(arg))), want, "ln({arg})");
+            assert_eq!(show(ln(&n(arg))), want, "ln({arg})");
         }
-        assert_eq!(show(ln(n("0"))), format!("ERROR: {LOG_OF_ZERO}"));
-        assert_eq!(show(ln(n("-1.5"))), format!("ERROR: {LOG_OF_NEGATIVE}"));
-        assert!(show(exp(n("-100.0"))).contains("not supported"), "59 places");
-        assert!(show(exp(n("100.0"))).contains("not supported"), "45 digits");
-        assert_eq!(show(exp(n("7000"))), format!("ERROR: {OVERFLOW}"));
+        assert_eq!(show(ln(&n("0"))), format!("ERROR: {LOG_OF_ZERO}"));
+        assert_eq!(show(ln(&n("-1.5"))), format!("ERROR: {LOG_OF_NEGATIVE}"));
+        // Past an i128, as PostgreSQL 18 answers them.
+        assert_eq!(show(exp(&n("-83.0"))), "0.0000000000000000000000000000000000008985825944049381");
+        assert_eq!(show(exp(&n("100.0"))), "26881171418161354484126255515800135873611118.8");
+        let tiny = show(exp(&n("-700.0")));
+        assert_eq!(tiny.len(), 322, "{tiny}");
+        assert_eq!(show(ln(&n("1e60"))), "138.15510557964274");
+        assert_eq!(show(power(&n("2.0"), &n("200"))), "1606938044258990275541962092341162602522202993782792835301376.0");
+        assert_eq!(show(exp(&n("7000"))), format!("ERROR: {OVERFLOW}"));
     }
 
     #[test]
@@ -484,11 +448,11 @@ mod tests {
             ("2", "8", "3.0000000000000000"),
             ("10", "0.001", "-3.0000000000000000"),
         ] {
-            assert_eq!(show(log(n(base), n(arg))), want, "log({base}, {arg})");
+            assert_eq!(show(log(&n(base), &n(arg))), want, "log({base}, {arg})");
         }
-        assert_eq!(show(log(n("1"), n("10.0"))), "ERROR: division by zero");
-        assert_eq!(show(log(n("0"), n("10.0"))), format!("ERROR: {LOG_OF_ZERO}"));
-        assert_eq!(show(log(n("10"), n("-1"))), format!("ERROR: {LOG_OF_NEGATIVE}"));
+        assert_eq!(show(log(&n("1"), &n("10.0"))), "ERROR: division by zero");
+        assert_eq!(show(log(&n("0"), &n("10.0"))), format!("ERROR: {LOG_OF_ZERO}"));
+        assert_eq!(show(log(&n("10"), &n("-1"))), format!("ERROR: {LOG_OF_NEGATIVE}"));
     }
 
     #[test]
@@ -504,21 +468,21 @@ mod tests {
             ("2.00", "100", "1267650600228229401496703205376.00"),
             ("1.0001", "10000", "2.7181459268252249"),
         ] {
-            assert_eq!(show(power(n(base), n(e))), want, "power({base}, {e})");
+            assert_eq!(show(power(&n(base), &n(e))), want, "power({base}, {e})");
         }
-        assert_eq!(show(power(n("0.0"), n("-1"))), format!("ERROR: {ZERO_TO_NEGATIVE}"));
-        assert_eq!(show(power(n("-8"), n("0.3333"))), format!("ERROR: {NEGATIVE_TO_FRACTION}"));
+        assert_eq!(show(power(&n("0.0"), &n("-1"))), format!("ERROR: {ZERO_TO_NEGATIVE}"));
+        assert_eq!(show(power(&n("-8"), &n("0.3333"))), format!("ERROR: {NEGATIVE_TO_FRACTION}"));
     }
 
     /// The base-10000 digits estimate_ln_dweight and power_var_int read.
     #[test]
     fn digits_are_numeric_cs() {
-        let v = digits(n("12345.6789"));
+        let v = digits(&n("12345.6789"));
         assert_eq!((v.weight, v.digits), (1, vec![1, 2345, 6789]));
-        let v = digits(n("0.00012"));
+        let v = digits(&n("0.00012"));
         assert_eq!((v.weight, v.digits), (-1, vec![1, 2000]));
-        let v = digits(n("10000"));
+        let v = digits(&n("10000"));
         assert_eq!((v.weight, v.digits), (1, vec![1]));
-        assert!(digits(n("0.000")).digits.is_empty());
+        assert!(digits(&n("0.000")).digits.is_empty());
     }
 }

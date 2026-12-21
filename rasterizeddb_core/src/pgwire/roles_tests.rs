@@ -385,3 +385,28 @@ async fn b42_tagged_waits_are_reported_and_a_victim_ends_with_40p01() {
     assert!(e.contains("40P01") || e.contains("deadlock detected"), "{e}");
     ok(&db, &mut a, "COMMIT").await;
 }
+
+/// A continuous materialized view is read with the view's grant, as
+/// PostgreSQL reads a view: SELECT on the view alone is enough, and SELECT
+/// on its table alone is not.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_continuous_view_is_read_with_its_own_grant() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["viewer", "tabler"]).await;
+    ok(&db, &mut s, "CREATE ANALYTICS TABLE ev (ts TIMESTAMPTZ NOT NULL, tenant_id TEXT NOT NULL, n INT) WITH (partition_interval = '1 month', partition_by = 'tenant_id', partitions = 2, column_only_after = '0')").await;
+    ok(&db, &mut s, "INSERT INTO ev SELECT TIMESTAMPTZ '2026-11-20 00:00:00+00' + (i || ' hours')::interval, 't' || (i % 3), i FROM generate_series(1, 2000) i").await;
+    ok(&db, &mut s, "CREATE MATERIALIZED VIEW ev_d WITH (refresh = 'continuous') AS SELECT time_bucket('1 day', ts) AS d, tenant_id, count(*) AS c FROM ev GROUP BY 1, 2").await;
+    ok(&db, &mut s, "REFRESH MATERIALIZED VIEW ev_d").await;
+    ok(&db, &mut s, "GRANT SELECT ON ev_d TO viewer").await;
+    ok(&db, &mut s, "GRANT SELECT ON ev TO tabler").await;
+    act_as(&mut s, Some("viewer"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT sum(c) FROM ev_d").await.as_deref(), Some("2000"));
+    let e = refused(&db, &mut s, "SELECT count(*) FROM ev").await;
+    assert!(e.contains("42501"), "{e}");
+    act_as(&mut s, Some("tabler"));
+    let e = refused(&db, &mut s, "SELECT sum(c) FROM ev_d").await;
+    assert!(e.contains("42501"), "{e}");
+    assert_eq!(first_cell(&db, &mut s, "SELECT count(*) FROM ev").await.as_deref(), Some("2000"));
+}

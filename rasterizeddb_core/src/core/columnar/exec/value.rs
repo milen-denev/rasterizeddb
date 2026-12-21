@@ -52,6 +52,13 @@ pub enum Ty {
     Date,
     Ts,
     Str,
+    /// An interval of fixed length (no months): a difference of two
+    /// timestamps, carried as its microseconds. PostgreSQL orders and
+    /// compares intervals by a sort key in which a day is 24 hours, so these
+    /// order as their microseconds do; one goes out as PostgreSQL writes
+    /// `ts - ts` ([`crate::core::pg_types::interval_between`]). Sums and
+    /// averages, which PostgreSQL adds field by field, are not computed.
+    Iv,
     /// A value the engine carries as its stored bytes and never looks
     /// inside ([`Raw`]): read, compared, grouped, joined and sorted by them,
     /// which order as the values do (`value_codec`).
@@ -66,6 +73,14 @@ pub enum Raw {
     Cidr,
     Mac,
     Mac8,
+    /// `bytea`, of a computed value only (a digest, `decode`, a cast): its
+    /// bytes order as PostgreSQL's `byteacmp` does, byte by byte and then
+    /// the shorter first.
+    Bytea,
+    /// A stored NUMERIC cell passed through as it is, past 38 digits too
+    /// (`wide_numeric`): only a plain read of a table's columns plans it
+    /// (`mod::plain_read`), as its bytes do not order as its values do.
+    Numeric,
 }
 
 impl Raw {
@@ -76,6 +91,8 @@ impl Raw {
             Raw::Cidr => DbType::CIDR,
             Raw::Mac => DbType::MACADDR,
             Raw::Mac8 => DbType::MACADDR8,
+            Raw::Bytea => DbType::BYTEA,
+            Raw::Numeric => DbType::DECIMAL,
         }
     }
 
@@ -88,6 +105,9 @@ impl Raw {
             Raw::Inet | Raw::Cidr => crate::core::value_codec::parse_inet(text).map(|b| b.to_vec()),
             Raw::Mac => crate::core::pg_types::parse_macaddr::<6>(text).map(|b| b.to_vec()),
             Raw::Mac8 => crate::core::pg_types::parse_macaddr::<8>(text).map(|b| b.to_vec()),
+            // (Not trimmed: `' ab '` is four bytes.)
+            Raw::Bytea => None,
+            Raw::Numeric => crate::core::value_codec::own_scale_cell_any(text),
         }
     }
 }
@@ -107,6 +127,7 @@ impl Ty {
             Ty::Date => DbType::DATE,
             Ty::Ts => DbType::TIMESTAMP,
             Ty::Str => DbType::STRING,
+            Ty::Iv => DbType::INTERVAL,
             Ty::Raw(raw) => raw.db(),
         }
     }
@@ -575,7 +596,7 @@ impl Data {
     pub fn empty(ty: Ty, cap: usize) -> Data {
         match ty {
             Ty::Bool => Data::Bool(Vec::with_capacity(cap)),
-            Ty::Int | Ty::Date | Ty::Ts => Data::I64(Vec::with_capacity(cap)),
+            Ty::Int | Ty::Date | Ty::Ts | Ty::Iv => Data::I64(Vec::with_capacity(cap)),
             Ty::Dec(_) => Data::I128(Vec::with_capacity(cap)),
             Ty::Num => Data::Num(Vec::with_capacity(cap)),
             Ty::F64 => Data::F64(Vec::with_capacity(cap)),
@@ -694,7 +715,7 @@ impl Col {
     pub fn repeat(s: &Scalar, ty: Ty, db: DbType, n: usize) -> Col {
         let filled = |data: Data| Col { ty, db: db.clone(), data, nulls: None };
         match (s, ty) {
-            (Scalar::Int(v), Ty::Int | Ty::Date | Ty::Ts) => return filled(Data::I64(vec![*v; n])),
+            (Scalar::Int(v), Ty::Int | Ty::Date | Ty::Ts | Ty::Iv) => return filled(Data::I64(vec![*v; n])),
             (Scalar::Num(v), Ty::Num) => return filled(Data::Num(vec![*v; n])),
             (Scalar::Dec(v), Ty::Dec(_)) => return filled(Data::I128(vec![*v; n])),
             (Scalar::F64(v), Ty::F64) => return filled(Data::F64(vec![*v; n])),
@@ -1032,6 +1053,28 @@ pub fn from_chunk(col: &crate::core::columnar::chunk::Column, class: Class, ty: 
             )
         }
         (CData::Var { offsets, bytes }, Ty::Str) => Data::Str(StrVec::plain(offsets.clone(), bytes.clone())),
+        // A NUMERIC column whose group holds a value past 38 digits: its
+        // cells are of any length (`chunk::ColumnBuilder::push`). The engine
+        // computes in 38 digits, so such a value gives the statement to the
+        // row executor (the decline of `PAST_38_DIGITS`); a cell of no bytes
+        // is a filler row's.
+        (CData::Var { offsets, bytes }, Ty::Num) => Data::Num(
+            offsets
+                .windows(2)
+                .map(|w| {
+                    let b = &bytes[w[0] as usize..w[1] as usize];
+                    match b.len() {
+                        0 => Ok(PgNum::int(0)),
+                        17 => Ok(match crate::core::value_codec::split_decimal_cell(b) {
+                            Some((m, s)) => PgNum { m, s: s.unwrap_or(0) },
+                            None => PgNum::int(0),
+                        }),
+                        _ => Err(crate::core::rql::expr::PAST_38_DIGITS.to_string()),
+                    }
+                })
+                .collect::<Result<Vec<_>, String>>()?,
+        ),
+        (CData::Var { offsets, bytes }, Ty::Raw(_)) => Data::Str(StrVec::plain(offsets.clone(), bytes.clone())),
         // Each cell as its stored bytes.
         (CData::Fixed { width, bytes }, Ty::Raw(_)) => {
             Data::Str(StrVec::plain((0..=n as u32).map(|i| i * *width as u32).collect(), bytes.clone()))
@@ -1052,6 +1095,11 @@ pub fn put_cell(out: &mut Vec<u8>, id: u64, col: &Col, i: usize) {
             Data::Bool(v) => {
                 tmp[0] = v[i] as u8;
                 (&tmp[..1], DbType::BOOL)
+            }
+            Data::I64(v) if col.ty == Ty::Iv => {
+                let iv = crate::core::pg_types::interval_between(v[i]);
+                tmp[..16].copy_from_slice(&crate::core::pg_types::encode_interval(iv));
+                (&tmp[..16], DbType::INTERVAL)
             }
             Data::I64(v) => {
                 let db = match col.ty {
