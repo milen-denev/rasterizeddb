@@ -990,7 +990,7 @@ impl Parser {
                         self.expect_sym(")")?;
                         return Ok(Expr::Extract { field, expr: e.boxed() });
                     }
-                    "SUBSTRING" if self.peek().is_some_and(|t| t.is_sym("(")) => {
+                    "SUBSTRING" | "SUBSTR" if self.peek().is_some_and(|t| t.is_sym("(")) => {
                         self.at += 1;
                         let e = self.expr()?;
                         let (mut from, mut len) = (None, None);
@@ -1012,10 +1012,13 @@ impl Parser {
                     }
                     _ => {}
                 }
-                if reserved(&w) {
+                // `left(s, n)` and `right(s, n)` are functions where a value
+                // is wanted, though the words begin joins elsewhere.
+                let call = self.peek().is_some_and(|t| t.is_sym("("));
+                if reserved(&w) && !(call && matches!(up.as_str(), "LEFT" | "RIGHT")) {
                     return Err(format!("unexpected {w}"));
                 }
-                if self.peek().is_some_and(|t| t.is_sym("(")) {
+                if call {
                     return self.function(up);
                 }
                 self.name_rest(Ident { text: w, quoted: false })
