@@ -75,7 +75,7 @@ pub fn perform_comparison_operation(
         // An unconstrained column that keeps each value's own scale: its
         // seventeen-byte cells, and whatever meets them, compared by value
         // (`value_codec::numeric_cell_cmp`). Sixteen-byte pairs never come here.
-        DbType::DECIMAL if input1.len() != 16 || input2.len() != 16 => {
+        DbType::DECIMAL if crate::core::value_codec::is_numeric_cell_with_scale(input1) || crate::core::value_codec::is_numeric_cell_with_scale(input2) => {
             let ordering = crate::core::value_codec::numeric_cell_cmp(input1, input2)
                 .ok_or(EvalError::OperandSizeMismatch)?;
             ordered_answer(ordering, operation)

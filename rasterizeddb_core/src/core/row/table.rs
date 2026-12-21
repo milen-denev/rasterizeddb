@@ -1044,7 +1044,7 @@ fn same_unique_value(db_type: &DbType, stored: &[u8], value: &[u8]) -> bool {
     }
     if *db_type == DbType::JSONB {
         crate::core::jsonb::values_equal(stored, value).unwrap_or_else(|| stored == value)
-    } else if *db_type == DbType::DECIMAL && (stored.len() != 16 || value.len() != 16) {
+    } else if *db_type == DbType::DECIMAL && (crate::core::value_codec::is_numeric_cell_with_scale(stored) || crate::core::value_codec::is_numeric_cell_with_scale(value)) {
         // A NUMERIC carrying its own scale by its value: 1.50 duplicates 1.5.
         crate::core::value_codec::numeric_cell_cmp(stored, value) == Some(std::cmp::Ordering::Equal)
     } else {

@@ -5590,7 +5590,7 @@ fn call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, String> {
                 return Ok(Value::Null);
             };
             match db_type {
-                DbType::DECIMAL if bytes.len() != 16 => Value::Data {
+                DbType::DECIMAL if crate::core::value_codec::is_numeric_cell_with_scale(bytes) => Value::Data {
                     bytes: decimal_value_as_any(bytes)?.abs().to_cell(),
                     db_type: DbType::DECIMAL,
                 },
@@ -7480,12 +7480,25 @@ pub(crate) fn to_engine_scale(value: Value, field: &SchemaField) -> Result<Value
             db_type: DbType::DECIMAL,
         } if bytes.len() == 16 => {
             let raw = i128::from_le_bytes(bytes.as_slice().try_into().unwrap());
-            let lifted = rescale_decimal(raw, scale, DECIMAL_SCALE).ok_or_else(|| {
-                format!(
-                    "numeric value of column \"{}\" is out of range for arithmetic",
-                    field.name
-                )
-            })?;
+            // More places than the engine's nine: the value at the column's
+            // own scale, in the cell that says it, which every operator and
+            // comparison reads by value. Moved down to nine places it was
+            // cut, or refused, and a refusal in a WHERE read as "no match":
+            // `a = 0.1234567891` over a NUMERIC(20,10) found nothing.
+            if scale > DECIMAL_SCALE && !field.name.starts_with(crate::core::rql::aggregate::COMPUTED_INPUT_PREFIX) {
+                return Ok(Value::Data {
+                    bytes: crate::core::value_codec::decimal_cell_with_scale(raw, scale),
+                    db_type: DbType::DECIMAL,
+                });
+            }
+            // Too many digits to carry nine places: the value at its own
+            // scale, as above (`h = 1234…456.50` over a NUMERIC(38,2)).
+            let Some(lifted) = rescale_decimal(raw, scale, DECIMAL_SCALE) else {
+                return Ok(Value::Data {
+                    bytes: crate::core::value_codec::decimal_cell_with_scale(raw, scale),
+                    db_type: DbType::DECIMAL,
+                });
+            };
             // Places past the engine's are cut by the move down. A value
             // that has digits there is refused rather than answered without
             // them: `a + 1` over a NUMERIC(20,12) holding 0.123456789123 gave
@@ -7962,7 +7975,7 @@ pub(crate) fn to_integer_column(value: Value, target: &DbType) -> Result<Value, 
         Value::Data {
             bytes,
             db_type: DbType::DECIMAL,
-        } if bytes.len() != 16 => {
+        } if crate::core::value_codec::is_numeric_cell_with_scale(bytes) => {
             let n = decimal_value_as_any(bytes)?.round_to(0);
             match n {
                 crate::core::rql::wide_numeric::AnyNum::N(n) => n.m,

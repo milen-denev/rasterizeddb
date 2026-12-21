@@ -3333,6 +3333,25 @@ pub fn refusal_for_column(field: &crate::core::row::schema::SchemaField, value: 
         && !text.contains(['e', 'E'])
     {
         let whole = text.trim_start_matches(['-', '+']).split('.').next().unwrap_or("").trim_start_matches('0');
+        // The declared precision has no room either: PostgreSQL's own
+        // overflow (22003), as it answers.
+        let declared = match field.text_typmod() {
+            Some(crate::core::rql::type_modifier::TextTypmod::Precision(p)) => {
+                Some(p & crate::core::rql::type_modifier::PRECISION_DIGITS)
+            }
+            _ => None,
+        };
+        if let Some(p) = declared
+            && p >= places
+            && whole.len() > (p - places) as usize
+        {
+            return format!(
+                "numeric field overflow: a field with precision {}, scale {} must round to an absolute value less than 10^{}",
+                p,
+                places,
+                p - places
+            );
+        }
         if whole.len() + places as usize > 38 {
             return format!(
                 "numeric value {} needs more than the 38 digits column \"{}\" holds here with its {} decimal places (not supported)",
@@ -3396,6 +3415,16 @@ pub fn hold_declared_numeric(cell: Vec<u8>, scale: Option<u32>, precision: Optio
         check_precision(&held, precision, scale)?;
     }
     Ok(held.to_cell())
+}
+
+/// Whether `bytes` is a NUMERIC cell that says its own scale: seventeen
+/// bytes carrying it ([`decimal_cell_with_scale`]), or a wide one. Not a
+/// sixteen-byte cell (at its column's scale), and not an operand of another
+/// length (a literal still in text or as a float), which is compared as it
+/// always was.
+#[inline]
+pub fn is_numeric_cell_with_scale(bytes: &[u8]) -> bool {
+    bytes.len() == 17 || crate::core::rql::wide_numeric::is_wide_cell(bytes)
 }
 
 /// Two NUMERIC cells compared by value, where either may carry its own scale

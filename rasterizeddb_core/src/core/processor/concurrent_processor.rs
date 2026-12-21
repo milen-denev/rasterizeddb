@@ -3921,7 +3921,7 @@ pub(crate) fn compare_bytes_as_type(
         // A column that keeps each value's own scale: its cells by value
         // (`value_codec::numeric_cell_cmp`); its first sixteen bytes alone
         // ignore the scale byte, and 1.50 sorted above 2.
-        DbType::DECIMAL if a.len() != 16 || b.len() != 16 => {
+        DbType::DECIMAL if crate::core::value_codec::is_numeric_cell_with_scale(a) || crate::core::value_codec::is_numeric_cell_with_scale(b) => {
             crate::core::value_codec::numeric_cell_cmp(a, b).unwrap_or_else(|| a.cmp(b))
         }
         DbType::DECIMAL => read_num::<16, i128>(a, b, i128::from_le_bytes),

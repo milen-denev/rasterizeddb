@@ -293,7 +293,7 @@ pub fn encode_canonical(t: &DbType, v: &[u8], out: &mut Vec<u8>) -> Option<()> {
         // A NUMERIC carrying its own scale by its one cell per value
         // (`value_codec::canonical_numeric_cell`): 1.5 and 1.50 are equal;
         // so are 1e40 and 1e40.0 past 38 digits (`wide_numeric`).
-        DbType::DECIMAL if v.len() != 16 => {
+        DbType::DECIMAL if crate::core::value_codec::is_numeric_cell_with_scale(v) => {
             let canonical = crate::core::value_codec::canonical_numeric_cell(v)?;
             out.extend_from_slice(&(canonical.len() as u32).to_le_bytes());
             out.extend_from_slice(&canonical);

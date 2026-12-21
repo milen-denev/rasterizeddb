@@ -107,13 +107,10 @@ async fn every_path_into_an_unconstrained_column_follows_one_rule() {
         run(&c, sql).await;
         assert_eq!(rows(&c, &format!("SELECT u::text FROM dst WHERE id = {id}")).await, [want], "{sql}");
     }
-    // Past what this engine carries: `u * 1e30` of a 20-place value has some
-    // 50 digits (PostgreSQL's 0.11111111111111111111 goes through them), and
-    // is refused whole rather than rounded.
-    let sql = "UPDATE dst SET u = u * 1e30 / 3e30 WHERE id = 8";
-    let e = c.simple_query(sql).await.expect_err(sql);
-    assert_eq!(e.code().map(|s| s.code().to_string()), Some("0A000".to_string()), "{sql}");
-    assert_eq!(rows(&c, "SELECT u::text FROM dst WHERE id = 8").await, ["0.33333333333333333333"]);
+    // `u * 1e30` of a 20-place value has some 50 digits; carried whole, as
+    // PostgreSQL 18 carries them (it was refused).
+    run(&c, "UPDATE dst SET u = u * 1e30 / 3e30 WHERE id = 8").await;
+    assert_eq!(rows(&c, "SELECT u::text FROM dst WHERE id = 8").await, ["0.11111111111111111111"]);
     for sql in [
         "INSERT INTO dst (id, u) SELECT 10, f FROM src WHERE id = 1",
         "INSERT INTO dst (id, u) SELECT 11, b FROM src WHERE id = 2",

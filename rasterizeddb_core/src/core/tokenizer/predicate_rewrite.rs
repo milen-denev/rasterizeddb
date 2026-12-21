@@ -3589,6 +3589,26 @@ fn evaluated(text: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
 /// the scan refused it ("a NUMERIC literal with more than 9 decimal places
 /// is not supported in WHERE-clause arithmetic").
 fn past_engine_scale_literal(text: &str) -> bool {
+    // A number alone, one side of a comparison: the scan meets it at the
+    // column's own scale, exactly, or bounds it there
+    // (`query_parser::bound_inexact_decimal_literal`). Evaluated, it met a
+    // NUMERIC(p, s) column's stored cell at the engine's nine places, and
+    // `a = 0.1234567891` over a NUMERIC(20,10) found nothing.
+    // Any number of places: past what the column keeps, the scan bounds it.
+    let lone = text.trim().trim_start_matches(['-', '+']);
+    if !lone.is_empty() && lone.bytes().all(|c| c.is_ascii_digit() || c == b'.') && lone.bytes().filter(|&c| c == b'.').count() <= 1 {
+        let whole = lone.split('.').next().unwrap_or("").trim_start_matches('0');
+        if whole.len() <= 28 {
+            return false;
+        }
+    }
+    if !lone.is_empty()
+        && lone.bytes().all(|c| c.is_ascii_digit() || matches!(c, b'.' | b'e' | b'E' | b'-' | b'+'))
+        && let Some(w) = crate::core::rql::wide_numeric::parse_text(lone)
+        && w.leading_exponent() < 28
+    {
+        return false;
+    }
     let b = text.as_bytes();
     let mut i = 0;
     let mut quote: Option<u8> = None;

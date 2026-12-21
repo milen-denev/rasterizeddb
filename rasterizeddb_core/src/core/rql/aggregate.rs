@@ -2165,7 +2165,7 @@ impl Acc {
                             ord == std::cmp::Ordering::Greater
                         } else {
                             ord == std::cmp::Ordering::Less
-                        } || (ord == std::cmp::Ordering::Equal && b.len() != 16 && *acc_ty == DbType::DECIMAL);
+                        } || (ord == std::cmp::Ordering::Equal && crate::core::value_codec::is_numeric_cell_with_scale(b) && *acc_ty == DbType::DECIMAL);
                         // Overwritten in place: the winner changes often on
                         // unordered input, and a fresh allocation per change
                         // was most of what MIN/MAX cost.

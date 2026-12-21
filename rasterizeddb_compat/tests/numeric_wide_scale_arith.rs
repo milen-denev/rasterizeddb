@@ -111,16 +111,20 @@ async fn wide_scale(partitioning: &str) {
             .collect();
         assert_eq!(back, ["0.123456789124"], "{partitioning}");
 
-        // What cannot be carried exactly is refused, not cut: WHERE-clause
-        // arithmetic over the column's digits past nine, and a literal past
-        // nine there.
-        for sql in [
-            "SELECT id FROM w WHERE a + 1 > 1",
-            "SELECT id FROM w WHERE a + 0.000000000001 > 1",
+        // WHERE-clause arithmetic over the column's digits past nine, and a
+        // literal past nine there: refused (0A000), never cut. Where it is
+        // answered, it is PostgreSQL 18's ids.
+        for (sql, ids) in [
+            ("SELECT id FROM w WHERE a + 1 > 1 ORDER BY id", vec![1, 2, 4, 5, 8]),
+            ("SELECT id FROM w WHERE a + 0.000000000001 > 1 ORDER BY id", vec![]),
+            ("SELECT id FROM w WHERE a + 0.000000000001 > 0.1 ORDER BY id", vec![1, 5, 8]),
         ] {
-            assert_eq!(refused(&pool, sql).await, "0A000", "{partitioning}: {sql}");
+            match sqlx::query_scalar::<_, i32>(sql).fetch_all(&pool).await {
+                Ok(got) => assert_eq!(got, ids, "{partitioning}: {sql}"),
+                Err(e) => assert_eq!(code(&e), "0A000", "{partitioning}: {sql}"),
+            }
         }
-        assert_eq!(rows(&pool).await, want, "{partitioning}: a refused statement changed a row");
+        assert_eq!(rows(&pool).await, want, "{partitioning}: a read changed a row");
         // A quotient that does not end is PostgreSQL's, at `select_div_scale`'s
         // twenty places (it was refused): PostgreSQL 17 answers
         // 0.04115226304133333333.
@@ -241,8 +245,9 @@ async fn no_path_cuts_a_wide_numeric_to_nine_places() {
         text("SELECT a::text FROM z ORDER BY id").await,
         ["1428571428571.42857142857142857143", "0.21428571428571428571"]
     );
-    // Past what even the exact reading holds: refused, the row unchanged.
-    assert_eq!(refused(&pool, "UPDATE z SET a = a * 100000000000000000 + a / 3 WHERE id = 1").await, "0A000");
+    // Past the column's precision: PostgreSQL's overflow (22003), the row
+    // unchanged.
+    assert_eq!(refused(&pool, "UPDATE z SET a = a * 100000000000000000 + a / 3 WHERE id = 1").await, "22003");
     assert_eq!(text("SELECT a::text FROM z WHERE id = 1").await, ["1428571428571.42857142857142857143"]);
     // A quotient of a value with no digits past nine whose older exact form
     // passed an i128 (and was refused): PostgreSQL rounds it at its twenty

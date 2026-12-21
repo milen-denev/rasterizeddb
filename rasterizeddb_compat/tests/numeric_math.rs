@@ -135,12 +135,13 @@ async fn errors_carry_postgresqls_codes() {
         ("SELECT exp(1000::float8)", "22003"),
         ("SELECT exp(-1000::float8)", "22003"),
         ("SELECT power(10::float8, 400)", "22003"),
-        // 45 digits and 59 places in PostgreSQL.
-        ("SELECT exp(100.0)", "0A000"),
-        ("SELECT exp(-100.0)", "0A000"),
     ] {
         assert_eq!(code(&c, sql).await, sqlstate, "{sql}");
     }
+    // 45 digits, and 59 places: answered as PostgreSQL 18 answers them (they
+    // were refused).
+    assert_eq!(rows(&c, "SELECT exp(100.0)").await, ["26881171418161354484126255515800135873611118.8"]);
+    assert_eq!(rows(&c, "SELECT exp(-100.0)").await, ["0.00000000000000000000000000000000000000000003720075976020836"]);
 }
 
 /// The functions and `^` wherever a query puts them, and over the extended

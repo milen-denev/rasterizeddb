@@ -36,31 +36,25 @@ async fn both(pool: &sqlx::PgPool, sql: &str) -> Vec<(&'static str, Result<Vec<s
     ]
 }
 
+/// Two 38-digit values in an unconstrained NUMERIC: their sum has 39 digits,
+/// answered whole (it overflowed while the engine's numeric held 38), the
+/// window's as the fold's. PostgreSQL 18's values.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_overflowing_window_sum_is_an_error_not_a_null() {
+async fn a_window_sum_past_38_digits_is_exact() {
     let server = TestServer::start().await.expect("server should start");
     let pool = server.connect_sqlx().await.expect("should connect");
-    // `sum(bigint)` is a numeric, so `n`'s total past i64 is exact (see
-    // `sum_types.rs`); only `d`, past the 38 digits the engine's numeric holds,
-    // overflows. (Two 1e29 values overflowed while an unconstrained NUMERIC
-    // kept nine places; held at their own scale, their sum is exact: see
-    // `an_unconstrained_sum_past_nine_places_is_exact`.)
     run(&pool, "CREATE TABLE big (id INT NOT NULL, g INT NOT NULL, n BIGINT NOT NULL, d NUMERIC NOT NULL)").await;
     run(&pool, "INSERT INTO big (id, g, n, d) VALUES (1, 1, 9223372036854775807, 99999999999999999999999999999999999999)").await;
     run(&pool, "INSERT INTO big (id, g, n, d) VALUES (2, 1, 1, 99999999999999999999999999999999999999)").await;
-
-    // The aggregate's wording, for the window as for the fold.
-    for (sql, wording) in [
-        ("SELECT SUM(d) FROM big", "numeric field overflow"),
-        ("SELECT id, SUM(d) OVER () FROM big", "numeric field overflow"),
-        ("SELECT id, AVG(d) OVER () FROM big", "numeric field overflow"),
+    let sum = "199999999999999999999999999999999999998";
+    let avg = "99999999999999999999999999999999999999";
+    for (sql, want) in [
+        ("SELECT SUM(d)::text FROM big", vec![sum]),
+        ("SELECT (SUM(d) OVER ())::text FROM big ORDER BY id", vec![sum, sum]),
+        ("SELECT (AVG(d) OVER ())::text FROM big ORDER BY id", vec![avg, avg]),
     ] {
-        for (protocol, got) in both(&pool, sql).await {
-            match got {
-                Err(e) => assert!(e.contains(wording), "{} / {}: unexpected error {}", protocol, sql, e),
-                Ok(rows) => panic!("{} / {}: an overflowing sum answered {} rows", protocol, sql, rows.len()),
-            }
-        }
+        let got: Vec<String> = sqlx::query_scalar(sql).fetch_all(&pool).await.expect(sql);
+        assert_eq!(got, want, "{sql}");
     }
 }
 

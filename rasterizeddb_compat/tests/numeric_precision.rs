@@ -463,49 +463,33 @@ async fn a_float_past_38_digits_into_an_unconstrained_numeric_is_refused() {
     assert_eq!(rows(&c, "SELECT id, n FROM fz ORDER BY id").await, ["1|3", "2|0.5"]);
 }
 
-/// A value an unconstrained column made by this build cannot hold is refused
-/// with the limit it has (38 digits, 38 places), not the nine places and
-/// conversion hint of a column made before cells kept their scale.
+/// A value past 38 places on an unconstrained NUMERIC is stored whole on
+/// every path (it was refused with the old 38-place limit), as PostgreSQL 18
+/// stores it.
 #[tokio::test(flavor = "multi_thread")]
-async fn an_own_scale_refusal_names_its_own_limit() {
+async fn an_unconstrained_numeric_keeps_places_past_38() {
     let server = TestServer::start().await.expect("server");
     let c = client(&server).await;
     run(&c, "CREATE TABLE w (id INT PRIMARY KEY, n NUMERIC)").await;
     run(&c, "INSERT INTO w VALUES (1, 0)").await;
-    let too_long = format!("0.{}1", "0".repeat(38));
-    for sql in [
-        format!("INSERT INTO w VALUES (2, {too_long})"),
-        format!("INSERT INTO w VALUES (2, '{too_long}')"),
-        format!("UPDATE w SET n = {too_long} WHERE id = 1"),
-        format!("UPDATE w SET n = '{too_long}' WHERE id = 1"),
-        format!("UPDATE w SET n = ('{too_long}' || '')::numeric WHERE id = 1"),
+    let long = format!("0.{}1", "0".repeat(38));
+    for (sql, id) in [
+        (format!("INSERT INTO w VALUES (2, {long})"), 2),
+        (format!("INSERT INTO w VALUES (3, '{long}')"), 3),
+        (format!("UPDATE w SET n = {long} WHERE id = 1"), 1),
+        (format!("UPDATE w SET n = '{long}' WHERE id = 1"), 1),
+        (format!("UPDATE w SET n = ('{long}' || '')::numeric WHERE id = 1"), 1),
     ] {
-        let message = error_text(&c, &sql).await;
-        assert_eq!(
-            message,
-            format!(
-                "numeric value \"{too_long}\" needs more than the 38 digits or 38 decimal places column \"n\" holds \
-                 (not supported)"
-            ),
-            "{sql}"
-        );
+        run(&c, &sql).await;
+        assert_eq!(rows(&c, &format!("SELECT n FROM w WHERE id = {id}")).await, [long.as_str()], "{sql}");
     }
     // Through an evaluated cast too (`t::numeric` of a 39-place text).
     run(&c, &format!("CREATE TABLE wt (id INT PRIMARY KEY, n NUMERIC, t TEXT)")).await;
-    run(&c, &format!("INSERT INTO wt VALUES (1, 0, '{too_long}')")).await;
+    run(&c, &format!("INSERT INTO wt VALUES (1, 0, '{long}')")).await;
     for sql in ["UPDATE wt SET n = t::numeric WHERE id = 1", "UPDATE wt SET n = CAST(t AS NUMERIC) WHERE id = 1"] {
-        assert_eq!(
-            error_text(&c, sql).await,
-            format!(
-                "numeric value \"{too_long}\" needs more than the 38 digits or 38 decimal places column \"n\" holds \
-                 (not supported)"
-            ),
-            "{sql}"
-        );
+        run(&c, sql).await;
+        assert_eq!(rows(&c, "SELECT n FROM wt").await, [long.as_str()], "{sql}");
     }
-    let message = error_text(&c, &format!("CREATE TABLE w2 (id INT PRIMARY KEY, n NUMERIC DEFAULT {too_long})")).await;
-    assert!(message.contains("38 decimal places the column holds"), "{message}");
-    assert!(!message.contains("predates") && !message.contains("nine") && !message.contains(" 9 "), "{message}");
 }
 
 /// ADD COLUMN v NUMERIC DEFAULT on a table with rows fills every row with the default at its own scale. PostgreSQL 17's values.

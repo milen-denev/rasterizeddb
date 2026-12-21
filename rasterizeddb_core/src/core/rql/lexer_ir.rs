@@ -92,7 +92,22 @@ fn value_to_mb_scaled(
         // naming neither the column nor the value. A `numeric(18,8)` column
         // holding NULL is ordinary, so this refused ordinary rows.
         if !text.eq_ignore_ascii_case("NULL") {
-            let value = crate::core::value_codec::parse_decimal_rounded(text, scale)?;
+            // Past an i128 and past a declared precision of 38 or fewer: the
+            // value overflows the column, PostgreSQL's 22003.
+            let Some(value) = crate::core::value_codec::parse_decimal_rounded(text, scale) else {
+                if let Some(p) = precision.filter(|p| (1..=38).contains(p) && *p >= scale)
+                    && text.parse::<f64>().is_ok_and(f64::is_finite)
+                {
+                    REFUSAL.with(|r| {
+                        *r.borrow_mut() = Some(format!(
+                            "numeric field overflow: a field with precision {p}, scale {scale} must round to an \
+                             absolute value less than 10^{}",
+                            p - scale
+                        ))
+                    });
+                }
+                return None;
+            };
             if let Err(reason) =
                 crate::core::value_codec::check_numeric_precision(value, precision.unwrap_or(0), scale)
             {

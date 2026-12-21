@@ -158,12 +158,16 @@ async fn each_function_answers_as_postgresql_does() {
         ("SELECT split_part(s, ',', 0) FROM t", "22023"),
         ("SELECT substr(s, 1, -1) FROM t", "22011"),
         ("SELECT chr(0) FROM t", "54000"),
-        // exp(123.450) is 54 digits in PostgreSQL, past a NUMERIC here.
-        ("SELECT exp(n * 10) FROM t", "0A000"),
         ("SELECT regexp_replace(s, 'a|b', 'x') FROM t", "0A000"),
     ] {
         assert_eq!(code(&c, sql).await, sqlstate, "{sql}");
     }
+    // exp(123.450) is 54 digits: answered whole, as PostgreSQL 18 answers it
+    // (it was refused).
+    assert_eq!(
+        rows(&c, "SELECT exp(n * 10) FROM t").await,
+        ["410822093109668964239148908443317876138879647013995774.295"]
+    );
 }
 
 /// The functions wherever a query uses them: `WHERE` (the regular
