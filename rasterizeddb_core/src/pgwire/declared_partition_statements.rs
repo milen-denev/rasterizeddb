@@ -177,14 +177,12 @@ where
     }
 }
 
-/// Runs `sql` as this session's own, with the parent rewrites off: a
-/// statement this module wrote for a table by its own name.
-/// Why `column_only_after = '0'` cannot be `table`'s: its partitions would
-/// be column-only tables, which keep nothing that reads a row by its place.
-fn at_once_refusal(options: &crate::core::rql::analytics::Options, schema: &TableSchema, table: &str) -> Option<Failure> {
-    if !options.column_only_at_once() {
-        return None;
-    }
+/// Why `column_only_after` cannot be `table`'s: its partitions would be
+/// column-only tables, from the first or once they are that old, and those
+/// keep nothing that reads a row by its place. Accepted with an age, no
+/// partition ever became one.
+fn column_only_refusal(options: &crate::core::rql::analytics::Options, schema: &TableSchema, table: &str) -> Option<Failure> {
+    options.column_only_after.as_ref()?;
     #[cfg(feature = "columnar")]
     let what = crate::core::rql::executor::column_only_obstacle(schema)?;
     #[cfg(not(feature = "columnar"))]
@@ -194,9 +192,16 @@ fn at_once_refusal(options: &crate::core::rql::analytics::Options, schema: &Tabl
     };
     Some(refuse(
         "0A000",
-        format!("\"column_only_after\" cannot be '0' for \"{table}\": {what} is not supported on a column-only table, which each of its partitions would be"),
+        format!(
+            "\"column_only_after\" cannot be set for \"{table}\": {what} is not supported on a column-only table, which each of its \
+             partitions would {} (\"columnar_after\" keeps the rows and their keys beside the columns)",
+            if options.column_only_at_once() { "be" } else { "become" }
+        ),
     ))
 }
+
+/// Runs `sql` as this session's own, with the parent rewrites off: a
+/// statement this module wrote for a table by its own name.
 
 async fn run_plain(database: &Arc<Database>, state: &mut SessionState, sql: &str, ddl: bool) -> io::Result<Result<String, Failure>> {
     let was = std::mem::replace(&mut state.partition_internal, true);
@@ -571,7 +576,7 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                         format!("the time column \"{time}\" of an analytics table must be a timestamptz, timestamp or date"),
                     )));
                 }
-                if let Some(e) = at_once_refusal(options, &schema, &name) {
+                if let Some(e) = column_only_refusal(options, &schema, &name) {
                     return Ok(Err(e));
                 }
                 // Refused now, not at the first row.
@@ -655,7 +660,11 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                 return Ok(Err(refuse("42P01", format!("relation \"{name}\" does not exist"))));
             };
             let theirs = visible_fields(view.schema());
+            let refusal = loaded.parent.analytics.as_ref().and_then(|o| column_only_refusal(o, view.schema(), &name));
             drop(view);
+            if let Some(e) = refusal {
+                return Ok(Err(e));
+            }
             let tx = state.current_tx();
             if step!(dp::parent_of(database, &name, tx).await.map_err(engine)).is_some() {
                 return Ok(Err(refuse("42809", format!("\"{name}\" is already a partition"))));
@@ -1153,6 +1162,18 @@ async fn carry_ddl(
         drop(view);
         if let Some(what) = found {
             return Ok(Err(unique_refusal(&what, &parent.keys)));
+        }
+    }
+    // A key, an index or a JSON column added where the partitions are to
+    // become column-only. (A table that has one already is altered as before.)
+    if let Some(options) = &parent.analytics
+        && column_only_refusal(options, &loaded.schema, &parent.name).is_none()
+        && let Some(view) = database.schema_view(&parent.name)
+    {
+        let refusal = column_only_refusal(options, view.schema(), &parent.name);
+        drop(view);
+        if let Some(e) = refusal {
+            return Ok(Err(e));
         }
     }
     let mut recipe = parent.recipe.clone();
