@@ -558,6 +558,11 @@ pub(super) fn note(database: u64, table: &str, job: &'static str, started: std::
             (0, Some(e))
         }
     };
+    said(database, table, job, started, partitions, error);
+}
+
+/// [`note`] of a run that is no failure and has something to say.
+pub(super) fn said(database: u64, table: &str, job: &'static str, started: std::time::Instant, partitions: u64, error: Option<String>) {
     let ran = Ran { at: analytics::now(), took_ms: started.elapsed().as_millis() as u64, partitions, error };
     RAN.lock().unwrap_or_else(|e| e.into_inner()).insert((database, table.to_string(), job), ran);
 }
