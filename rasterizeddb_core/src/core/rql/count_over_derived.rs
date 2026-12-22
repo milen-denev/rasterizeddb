@@ -149,12 +149,27 @@ pub fn rewrite(sql: &str) -> Option<String> {
 /// [`rewrite`], but not where the inner select list names a column its FROM
 /// does not have: the list is dropped unread by the rewrite, and the
 /// statement counted rows where PostgreSQL reports 42703. Left as written,
-/// the derived table is run and reports it. `columns_of` gives a relation's
-/// columns, `None` for one it does not know.
-pub(crate) fn rewrite_known(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
+/// the derived table is run and reports it: `Err` is then the column, as
+/// PostgreSQL's message names it. `columns_of` gives a relation's columns,
+/// `None` for one it does not know.
+pub(crate) fn rewrite_known(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<Result<String, String>> {
     let counted = rewrite(sql)?;
     let (_, _, inner, _) = crate::core::rql::cte::next_derived_table(sql)?;
-    (!names_an_unknown_column(&inner, columns_of)).then_some(counted)
+    Some(match unknown_column(&inner, columns_of) {
+        Some(column) => Err(column),
+        None => Ok(counted),
+    })
+}
+
+/// The error of a derived table that names `unknown` ([`rewrite_known`]),
+/// in PostgreSQL's words where `error` is that a name was not found; any
+/// other failure of it (a timeout, a bad value) is kept.
+pub(crate) fn unknown_column_error(error: String, unknown: Option<&str>) -> String {
+    let of_a_name = [" not found in ", "is neither a column nor a value", "unknown identifier", "unknown column"];
+    match unknown {
+        Some(column) if of_a_name.iter().any(|w| error.contains(w)) => format!("column {column} does not exist"),
+        _ => error,
+    }
 }
 
 /// A FROM item's name in the statement and its columns, where they are known.
@@ -217,19 +232,19 @@ const NOT_A_COLUMN: &[&str] = &[
 /// Columns every table has beside its own.
 const SYSTEM_COLUMNS: &[&str] = &["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid", "oid"];
 
-/// Whether the select list of `inner` surely names a column its FROM items
-/// do not have. Unsure is no: a name of a relation this does not know, or
+/// The first column the select list of `inner` names that its FROM items do
+/// not have. Unsure is `None`: a name of a relation this does not know, or
 /// one of an outer statement's.
-fn names_an_unknown_column(inner: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> bool {
+fn unknown_column(inner: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
     let (toks, _) = lock_set::tokens_spanned(inner);
-    let Some(from) = toks.iter().position(|t| lock_set::is_kw(t, "FROM")) else { return false };
+    let from = toks.iter().position(|t| lock_set::is_kw(t, "FROM"))?;
     let mut items: Vec<FromItem> = Vec::new();
     let mut i = from + 1;
     let mut due = true;
     while i < toks.len() {
         if due {
             due = false;
-            let Some((item, next)) = from_item(&toks, i, columns_of) else { return false };
+            let (item, next) = from_item(&toks, i, columns_of)?;
             items.push(item);
             i = next.max(i + 1);
             continue;
@@ -251,31 +266,33 @@ fn names_an_unknown_column(inner: &str, columns_of: &dyn Fn(&str) -> Option<Vec<
             || columns.iter().any(|c| c.eq_ignore_ascii_case(name))
     };
     let list = &toks[1..from];
-    (0..list.len()).any(|i| {
-        let Tok::Word { text, quoted } = &list[i] else { return false };
+    (0..list.len()).find_map(|i| {
+        let Tok::Word { text, quoted } = &list[i] else { return None };
         let name = lock_set::word_text(text, *quoted);
         let before = i.checked_sub(1).map(|p| &list[p]);
         let dot = |at: usize| list.get(at) == Some(&Tok::Punct('.'));
         if dot(i + 1) {
             // `item.column`, and not a part of a longer name or of a type's.
-            let Some(Tok::Word { text, quoted }) = list.get(i + 2) else { return false };
+            let Some(Tok::Word { text, quoted }) = list.get(i + 2) else { return None };
             if dot(i + 3) || before.is_some_and(|t| matches!(t, Tok::Punct('.' | ':'))) {
-                return false;
+                return None;
             }
             let column = lock_set::word_text(text, *quoted);
-            return items
+            let unknown = items
                 .iter()
                 .find(|(alias, _)| alias.eq_ignore_ascii_case(&name))
                 .and_then(|(_, columns)| columns.as_ref())
                 .is_some_and(|columns| !has(columns, &column));
+            return unknown.then(|| format!("{name}.{column}"));
         }
         // A bare name that begins an item; `date '2024-01-01'` is a constant.
         let begins = before.is_none_or(|t| *t == Tok::Punct(','));
-        begins
+        let unknown = begins
             && list.get(i + 1) != Some(&Tok::Other)
             && (*quoted || !NOT_A_COLUMN.iter().any(|w| text.eq_ignore_ascii_case(w)))
             && !items.iter().any(|(alias, _)| alias.eq_ignore_ascii_case(&name))
-            && items.iter().all(|(_, columns)| columns.as_ref().is_some_and(|columns| !has(columns, &name)))
+            && items.iter().all(|(_, columns)| columns.as_ref().is_some_and(|columns| !has(columns, &name)));
+        unknown.then(|| format!("\"{name}\""))
     })
 }
 
@@ -289,7 +306,7 @@ pub(crate) fn read_count_from(sql: &str, start: usize, relation: &str) -> Option
 
 #[cfg(test)]
 mod tests {
-    use super::{rewrite, rewrite_known};
+    use super::{rewrite, rewrite_known, unknown_column_error};
 
     #[test]
     fn a_list_naming_a_column_that_is_not_there_is_left_to_report_it() {
@@ -298,7 +315,15 @@ mod tests {
             "q2" => Some(vec!["id".to_string(), "m".to_string()]),
             _ => None,
         };
-        let known = |sql: &str| rewrite_known(sql, &columns_of).is_some();
+        let known = |sql: &str| rewrite_known(sql, &columns_of).is_some_and(|counted| counted.is_ok());
+        assert_eq!(
+            rewrite_known("SELECT count(*) FROM (SELECT v.nosuch FROM unnest(array[1]) AS v(id)) x", &columns_of),
+            Some(Err("v.nosuch".to_string()))
+        );
+        let failed = || "subquery failed: column 'nosuch' not found in relation 'v'".to_string();
+        assert_eq!(unknown_column_error(failed(), Some("v.nosuch")), "column v.nosuch does not exist");
+        assert_eq!(unknown_column_error(failed(), None), failed());
+        assert_eq!(unknown_column_error("canceling statement".into(), Some("v.nosuch")), "canceling statement");
         for sql in [
             "SELECT count(*) FROM (SELECT v.nosuch FROM q1 JOIN unnest(array[1,2]) AS v(id) ON v.id = q1.id) x",
             "SELECT count(*) FROM (SELECT nosuch FROM q1) x",

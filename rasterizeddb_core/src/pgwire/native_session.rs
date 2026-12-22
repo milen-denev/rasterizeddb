@@ -1232,6 +1232,15 @@ impl NativeSession {
             }
         }
         self.keep_temp_tables(&state);
+        // A role `set_config` took for the session goes with this statement's
+        // state, and the next statement would run with the login role's
+        // rights: refused, rather than answered as set.
+        if state.session_user.is_some()
+            && answer.first() != Some(&3)
+            && crate::core::sql_scan::starts_with_keyword(query.trim(), "SELECT")
+        {
+            answer = native_error("0A000", "a role set outside a transaction block is not kept over the native protocol: BEGIN one first");
+        }
         // Not reachable for a statement that is not transaction control, but
         // a block left open here would hold its locks with no client to end
         // it.

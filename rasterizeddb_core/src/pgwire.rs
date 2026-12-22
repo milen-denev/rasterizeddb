@@ -9341,7 +9341,9 @@ where
                         crate::core::notice::collect_with(trace_partitions, inner),
                     )
                     .await;
-                    state.end_statement_settings(result.is_ok());
+                    // An error some paths report without failing the statement.
+                    let refused = signal.held_reply().is_some_and(|hold| hold.lock().error);
+                    state.end_statement_settings(result.is_ok() && !refused);
                     result
                 }
             }
@@ -17840,6 +17842,8 @@ async fn handle_builtin_query<S>(
 where
     S: AsyncWrite + Unpin,
 {
+    let unquoted = set_config::unquoted_name(stmt);
+    let stmt = unquoted.as_deref().unwrap_or(stmt);
     match set_config::change_of(stmt) {
         Some((local, key)) => Box::pin(change_setting(state, stream, stmt, omit_description, local, &key)).await,
         None => answer_builtin_query(state, stream, stmt, omit_description).await,
@@ -18282,6 +18286,12 @@ where
             // client would take the rows of the wrong role for that one's.
             if set_config::change_of(s).is_some_and(|(_, k)| k == "role" || k == "session_authorization") {
                 fail_statement(state, stream, "42601", "syntax error in SET ROLE or SET SESSION AUTHORIZATION").await?;
+                return Ok(true);
+            }
+            // Nor is a custom parameter's (`SET app.org`, with no value):
+            // the client would go on under the value of before.
+            if set_config::change_of(s).is_some_and(|(_, k)| k.contains('.')) {
+                fail_statement(state, stream, "42601", "syntax error in SET or RESET of a parameter").await?;
                 return Ok(true);
             }
             // `RESET TimeZone` and the like: back to what it always is here.

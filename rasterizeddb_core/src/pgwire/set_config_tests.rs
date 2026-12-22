@@ -178,6 +178,54 @@ async fn another_roles_session_authorization_is_refused() {
     fails(&db, &mut s, "SET SESSION AUTHORIZATION rasterized", "42501").await;
 }
 
+/// A quoted name is the parameter's: acknowledged unread, the old value (or
+/// the old role) stayed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_quoted_parameter_name_is_set() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE ROLE bob LOGIN PASSWORD 'pw'").await;
+    ok(&db, &mut s, "SET app.org = '1'").await;
+    ok(&db, &mut s, "SET \"app.org\" = '2'").await;
+    assert_eq!(row(&db, &mut s, "SHOW app.org").await, "2");
+    ok(&db, &mut s, "SET app.\"org\" TO '3'").await;
+    assert_eq!(row(&db, &mut s, "SHOW app.org").await, "3");
+    fails(&db, &mut s, "SET app.org", "42601").await;
+    ok(&db, &mut s, "SET \"role\" = 'bob'").await;
+    assert_eq!(row(&db, &mut s, "SELECT current_user").await, "bob");
+}
+
+/// A comment beside a call hides none of the statement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_comment_after_a_call_hides_nothing() {
+    let db = db().await;
+    let mut s = session(&db);
+    let sql = "SELECT set_config('app.org','2',false) -- the tenant\n, current_setting('app.org') AS org -- and again";
+    let (names, cells) = answer(&db, &mut s, sql).await.unwrap();
+    assert_eq!((names.join("|").as_str(), cells.join("|").as_str()), ("set_config|org", "2|2"));
+}
+
+/// MySQL's and SQL Server's session variables outlive a ROLLBACK, and their
+/// front ends go on taking them for set.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn another_front_ends_setting_outlives_a_rollback() {
+    let db = db().await;
+    let mut s = session(&db);
+    crate::core::rql::assignment::IMPLICIT_ASSIGNMENT
+        .scope(true, async {
+            ok(&db, &mut s, "BEGIN").await;
+            ok(&db, &mut s, "SET lock_timeout = 5000").await;
+            ok(&db, &mut s, "SAVEPOINT a").await;
+            ok(&db, &mut s, "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ").await;
+            ok(&db, &mut s, "ROLLBACK TO SAVEPOINT a").await;
+            assert_eq!(row(&db, &mut s, "SHOW default_transaction_isolation").await, "repeatable read");
+            ok(&db, &mut s, "ROLLBACK").await;
+        })
+        .await;
+    assert_eq!(row(&db, &mut s, "SHOW lock_timeout").await, "5s");
+    assert_eq!(row(&db, &mut s, "SHOW default_transaction_isolation").await, "repeatable read");
+}
+
 // setconfig-1
 
 /// PostgreSQL evaluates these by its own rules (and sets nothing for most of
@@ -385,6 +433,13 @@ async fn the_native_protocol_answers_set_config() {
         // 3 begins an error.
         assert_ne!(answer.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&answer));
     }
+    // PostgreSQL keeps the role for the next statement; an autocommit native
+    // statement leaves nothing behind, so it is not answered as set.
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE ROLE bob LOGIN PASSWORD 'pw'").await;
+    let answer = native.run_alone("SELECT set_config('role', 'bob', false)").await;
+    assert_eq!(answer.first(), Some(&3));
+    assert!(String::from_utf8_lossy(&answer).contains("0A000"));
 }
 
 // setconfig-11

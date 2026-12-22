@@ -128,14 +128,27 @@ impl SessionState {
     }
 
     /// The setting `key` was changed for the session: its value now outlives
-    /// the commit.
+    /// the commit. A session variable of MySQL or SQL Server is no part of
+    /// the transaction, so for their front ends it outlives a rollback too
+    /// (they go on taking it for set).
     pub(super) fn note_session_setting(&mut self, key: &str) {
         let now = Settings::of(self);
+        let outlives = crate::core::rql::assignment::IMPLICIT_ASSIGNMENT.try_with(|on| *on).unwrap_or(false)
+            || self.settings.get(crate::core::rql::assignment::IMPLICIT_PARAMETER).is_some_and(|v| v == "on");
+        if outlives && let Some(t) = self.transaction.as_mut() {
+            for mark in t.savepoints.iter_mut().filter_map(|sp| sp.settings.as_deref_mut()) {
+                mark.0.take(now.clone(), key);
+                mark.1.take(now.clone(), key);
+            }
+        }
         let undo = match self.transaction.as_mut() {
             Some(t) => t.settings.as_mut(),
             None => self.settings_undo.as_mut(),
         };
         if let Some(undo) = undo {
+            if outlives {
+                undo.before.take(now.clone(), key);
+            }
             undo.kept.take(now, key);
         }
     }
@@ -244,6 +257,44 @@ impl SessionState {
 fn word(text: &str) -> (&str, &str) {
     let end = text.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'.').count();
     (&text[..end], text[end..].trim_start())
+}
+
+/// A `SET` or `RESET` whose parameter is written as a quoted identifier
+/// (`SET "app.org" = '1'`, `SET app."org" …`, `SET "role" = 'r'`), with the
+/// name plain; `None` when it is plain already. Unread, such a statement was
+/// acknowledged and nothing set.
+pub(super) fn unquoted_name(stmt: &str) -> Option<String> {
+    let s = stmt.trim();
+    let (verb, rest) = word(s);
+    if !verb.eq_ignore_ascii_case("SET") && !verb.eq_ignore_ascii_case("RESET") {
+        return None;
+    }
+    let (scope, after) = word(rest);
+    let scoped = scope.eq_ignore_ascii_case("LOCAL") || scope.eq_ignore_ascii_case("SESSION");
+    let from = if scoped { after } else { rest };
+    let bytes = from.as_bytes();
+    let (mut name, mut i, mut quoted) = (String::new(), 0, false);
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            // `ROLE"bob"` is two words.
+            if !name.is_empty() && !name.ends_with('.') {
+                break;
+            }
+            let end = i + 1 + from[i + 1..].find('"')?;
+            name.push_str(&from[i + 1..end]);
+            quoted = true;
+            i = end + 1;
+            if bytes.get(i) != Some(&b'.') {
+                break;
+            }
+        } else if bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.' {
+            name.push(bytes[i] as char);
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    (quoted && is_plain_setting_name(&name)).then(|| format!("{}{name} {}", &s[..s.len() - from.len()], from[i..].trim_start()))
 }
 
 /// The setting a `SET`, `RESET` or `DISCARD ALL` changes, lowercased, and
@@ -491,9 +542,24 @@ fn read(stmt: &str, found: &[Call]) -> Result<Select, Failure> {
     Ok(Select { head, items, condition: condition_at.map(|at| at..end) })
 }
 
+/// `stmt` without its comments: an item is put before other text, which a
+/// `--` in it would take in.
+fn uncommented(stmt: &str) -> std::borrow::Cow<'_, str> {
+    if stmt.contains("--") || stmt.contains("/*") {
+        crate::core::rql::lexer_s1::strip_sql_comments(stmt).into()
+    } else {
+        stmt.into()
+    }
+}
+
 /// The statement to describe for one with these calls: each as the text it
 /// answers, nothing run.
 pub(super) fn described(stmt: &str) -> Option<String> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"set_config") {
+        return None;
+    }
+    let plain = uncommented(stmt);
+    let stmt = plain.as_ref();
     let found = answered(stmt)?;
     let null = || "NULL::text".to_string();
     // One that is refused is described all the same: running it says why.
@@ -584,6 +650,8 @@ pub(super) async fn run(database: &Arc<Database>, state: &mut SessionState, stmt
     if state.transaction.as_ref().is_some_and(|t| t.failed) {
         return Ok(Ok(None));
     }
+    let plain = uncommented(stmt);
+    let stmt = plain.as_ref();
     let Some(found) = answered(stmt) else { return Ok(Ok(None)) };
     let select = match read(stmt, &found) {
         Ok(select) => select,
@@ -662,6 +730,28 @@ mod tests {
             described("SELECT concat('x', set_config('a.b','1',false), 'y')").as_deref(),
             Some("SELECT concat('x', NULL::text, 'y')")
         );
+    }
+
+    #[test]
+    fn a_comment_takes_in_no_other_item() {
+        assert_eq!(
+            described("SELECT set_config('a.b','1',false) -- the tenant\n, 1 /* one */ AS n -- end").as_deref(),
+            Some("SELECT NULL::text AS set_config, 1   AS n")
+        );
+    }
+
+    #[test]
+    fn a_quoted_parameter_name_is_read() {
+        for (sql, plain) in [
+            ("SET \"app.org\" = '2'", "SET app.org = '2'"),
+            ("SET LOCAL app.\"org\" TO '2'", "SET LOCAL app.org TO '2'"),
+            ("set session \"role\" = \"bob\"", "set session role = \"bob\""),
+        ] {
+            assert_eq!(unquoted_name(sql).as_deref(), Some(plain), "{sql}");
+        }
+        for sql in ["SET ROLE \"bob\"", "SET ROLE\"bob\"", "SET app.org = '\"x\"'", "SET TIME ZONE \"UTC\"", "SELECT \"a\"", "RESET ALL", "SET \"a"] {
+            assert_eq!(unquoted_name(sql), None, "{sql}");
+        }
     }
 
     #[test]

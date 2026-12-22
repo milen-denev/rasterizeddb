@@ -3695,9 +3695,14 @@ async fn materialize_derived_inner(
     // (`count_over_derived`). Before the computed items below: the derived
     // table's own (`unnest(…) v(id)`) become this statement's by it, and
     // were left unread ("missing FROM-clause entry for table v").
-    if let Some(counted) = crate::core::rql::count_over_derived::rewrite_known(&current, &columns_of) {
-        current = counted;
-        found_any = true;
+    let mut unknown_column = None;
+    match crate::core::rql::count_over_derived::rewrite_known(&current, &columns_of) {
+        Some(Ok(counted)) => {
+            current = counted;
+            found_any = true;
+        }
+        Some(Err(column)) => unknown_column = Some(column),
+        None => {}
     }
 
     // `SELECT generate_series(1, 3)`: the `FROM` form it means.
@@ -3781,7 +3786,9 @@ async fn materialize_derived_inner(
         let inner = whole_rows_with_hidden(&inner, database).unwrap_or(inner);
         // `SELECT count(*) FROM (…) q`: its rows are counted, not kept.
         if crate::core::rql::count_over_derived::counts_all_of(&current, start, end) {
-            let (temp, rewritten) = count_rows_of(&inner, &alias, &current, start, database, tx).await?;
+            let (temp, rewritten) = count_rows_of(&inner, &alias, &current, start, database, tx)
+                .await
+                .map_err(|e| crate::core::rql::count_over_derived::unknown_column_error(e, unknown_column.as_deref()))?;
             temps.push(temp);
             current = rewritten;
             continue;
