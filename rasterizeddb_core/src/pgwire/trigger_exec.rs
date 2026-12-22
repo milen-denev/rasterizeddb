@@ -2494,7 +2494,14 @@ fn keyed(fields: &[crate::core::row::schema::SchemaField], key: &[String], q: &s
             // reads a plain literal there as the column's type.
             let in_list = |cast: &&str| !matches!(*cast, "uuid" | "time" | "interval" | "jsonb");
             let cast = f.and_then(cast_of).filter(in_list);
-            let values: Vec<String> = rows.iter().map(|r| literal(&r[0], cast)).collect();
+            // `'1'::integer`, not `CAST('1' AS integer)`: a list of those is
+            // not looked up in the key's index, and every 200 rows locked
+            // read the whole table.
+            let one = |v: &Option<String>| match (v, cast) {
+                (Some(_), Some(cast)) if cast != "boolean" => format!("{}::{cast}", literal(v, None)),
+                _ => literal(v, cast),
+            };
+            let values: Vec<String> = rows.iter().map(|r| one(&r[0])).collect();
             return format!("{q}.{} IN ({})", quote_ident(only), values.join(", "));
         }
     }
@@ -2946,5 +2953,28 @@ pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, 
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keyed;
+    use crate::core::db_type::DbType;
+    use crate::core::row::schema::SchemaField;
+
+    /// The keys of a locking read are written as the scan looks them up in
+    /// the key's index: no `CAST(… AS …)` in the list.
+    #[test]
+    fn a_key_list_is_written_for_the_index() {
+        let text = |kind: DbType, values: &[&str]| {
+            let field = SchemaField::new("k".into(), kind, 0, 0, 0, true);
+            let rows: Vec<_> = values.iter().map(|v| vec![Some(v.to_string())]).collect();
+            keyed(&[field], &["k".to_string()], "t", &rows).replace('"', "")
+        };
+        assert_eq!(text(DbType::I32, &["1", "-5"]), "t.k IN ('1'::integer, '-5'::integer)");
+        assert_eq!(text(DbType::STRING, &["it's", "a::b"]), "t.k IN ('it''s'::text, 'a::b'::text)");
+        assert_eq!(text(DbType::DATETIME, &["2026-01-01 00:00:00+00"]), "t.k IN ('2026-01-01 00:00:00+00'::timestamptz)");
+        assert_eq!(text(DbType::BOOL, &["t", "f"]), "t.k IN (TRUE, FALSE)");
+        assert_eq!(text(DbType::UUID, &["01a29cb2-2774-7d82-bb9a-000000000001"]), "t.k IN ('01a29cb2-2774-7d82-bb9a-000000000001')");
     }
 }

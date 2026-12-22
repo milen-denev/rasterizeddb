@@ -221,6 +221,13 @@ async fn a_row_trigger_takes_enum_keys_and_spaced_names() {
     }
     assert_eq!(rows(&c, "SELECT m FROM e ORDER BY m FOR UPDATE").await, ["sad", "ok"]);
 
+    // Keys a list of literals could misread.
+    run("CREATE TABLE odd (k TEXT PRIMARY KEY, n INT)").await;
+    run("INSERT INTO odd VALUES ('it''s', 0), ('a\\b', 0), ('', 0), (' x ', 0), ('a::text', 0), ('null', 0), ('é,(', 0)").await;
+    run("CREATE TRIGGER t BEFORE UPDATE ON odd FOR EACH ROW EXECUTE FUNCTION f()").await;
+    run("UPDATE odd SET n = n + 1").await;
+    assert_eq!(rows(&c, "SELECT count(*), min(n), max(n) FROM odd").await, ["7|1|1"]);
+
     run("CREATE TABLE seen (v TEXT); CREATE TABLE s (id INT PRIMARY KEY, \"s p\" TEXT)").await;
     run("CREATE FUNCTION g() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO seen VALUES (NEW.\"s p\"); RETURN NULL; END $$").await;
     run("CREATE TRIGGER t AFTER INSERT OR UPDATE ON s FOR EACH ROW EXECUTE FUNCTION g()").await;
