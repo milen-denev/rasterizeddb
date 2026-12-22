@@ -416,3 +416,38 @@ async fn a_comma_join_and_a_null_boolean_under_policies() {
     let refused = c.simple_query("SELECT a.id FROM ta a, tb b RIGHT JOIN free f ON f.id = b.id").await.expect_err("RIGHT JOIN");
     assert_eq!(refused.code().map(|code| code.code()), Some("0A000"));
 }
+
+/// An `UPDATE` whose value a subquery reads through the row it writes, and
+/// one with `FROM`, by a login under row rules: 1.2.8 refused both ("missing
+/// FROM-clause entry").
+#[tokio::test(flavor = "multi_thread")]
+async fn an_update_under_row_security_reads_its_row_in_a_subquery() {
+    let server = TestServer::start().await.expect("server");
+    let c = client(&server).await;
+    run(
+        &c,
+        "CREATE ROLE rep_portal LOGIN;
+         CREATE TABLE rep_parent (id bigint PRIMARY KEY, key text, tenant text);
+         CREATE TABLE rep_child (id bigint PRIMARY KEY, parent text, tenant text);
+         INSERT INTO rep_parent VALUES (1, 'p1', 'a');
+         INSERT INTO rep_child VALUES (1, 'p1', NULL);
+         GRANT SELECT, INSERT, UPDATE ON rep_parent, rep_child TO rep_portal;
+         ALTER TABLE rep_parent ENABLE ROW LEVEL SECURITY;
+         ALTER TABLE rep_child ENABLE ROW LEVEL SECURITY;
+         CREATE POLICY pp ON rep_parent TO rep_portal USING (true) WITH CHECK (true);
+         CREATE POLICY pc ON rep_child TO rep_portal USING (true) WITH CHECK (true);
+         SET ROLE rep_portal",
+    )
+    .await;
+    for update in [
+        "UPDATE rep_child SET tenant = (SELECT p.tenant FROM rep_parent p WHERE p.key = rep_child.parent LIMIT 1) WHERE tenant IS NULL",
+        "UPDATE rep_child c SET tenant = (SELECT p.tenant FROM rep_parent p WHERE p.key = c.parent LIMIT 1) WHERE c.tenant IS NULL",
+        "UPDATE rep_child SET tenant = (SELECT p.tenant FROM rep_parent p WHERE p.key = 'p1' LIMIT 1) WHERE tenant IS NULL",
+        "UPDATE rep_child c SET tenant = p.tenant FROM rep_parent p WHERE p.key = c.parent AND c.tenant IS NULL",
+    ] {
+        run(&c, "BEGIN").await;
+        run(&c, update).await;
+        assert_eq!(rows(&c, "SELECT * FROM rep_child").await, "1|p1|a", "{update}");
+        run(&c, "ROLLBACK").await;
+    }
+}
