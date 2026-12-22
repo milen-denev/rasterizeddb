@@ -275,6 +275,7 @@ pub fn catalog_syntax(sql: &str) -> Cow<'_, str> {
         spaced_select_lists,
         reg_type_casts,
         nested_with_queries,
+        crate::core::rql::cte::hoist_nested_with,
         schema_qualified_columns,
         scalar_functions_as_relations,
         whole_row_json,
@@ -603,7 +604,7 @@ fn first_nested_with(sql: &str) -> Option<String> {
 
 /// `WITH a AS (…), b AS (…) SELECT …` as its SELECT with each definition it
 /// reads in the FROM list's place. `None` for one this leaves as written.
-fn with_over_derived_tables(query: &str) -> Option<String> {
+pub(crate) fn with_over_derived_tables(query: &str) -> Option<String> {
     use crate::core::rql::lock_set::relation_references;
     let (defs, rest) = crate::core::rql::cte::split_with(query).ok()??;
     let reads = |text: &str| {
@@ -1481,6 +1482,163 @@ fn expand_window_spec(spec: &str, windows: &[(String, String)]) -> Result<String
     }
 }
 
+/// `'x' = ANY('{x,y}'::text[])`, `5 <> ALL('{1,2}'::int[])`: a constant
+/// compared with an array's elements, as the comparisons it means, `('x' =
+/// 'x' OR 'x' = 'y')`. Only a column was read before the operator ("unknown
+/// column or unsupported keyword 'ANY'"). A NULL element is compared like any
+/// other, which leaves the answer unknown where no other decides it.
+///
+/// The constant and the elements are of the array's type: whole and decimal
+/// numbers, text, or `uuid`. `None` when there is none, or it is of another
+/// type, whose equal values may be written differently.
+fn constant_of_an_array(sql: &str) -> Option<String> {
+    if !["any", "all", "some"].iter().any(|w| contains_ignore_ascii_case(sql, w.as_bytes())) || !sql.contains("'{") {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let mut out = String::new();
+    let mut copied = 0;
+    // Where the last quoted literal began and ended.
+    let mut quoted = (0usize, 0usize);
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i) {
+            let end = end.max(i + 1);
+            if bytes[i] == b'\'' && (i == 0 || !is_identifier_byte(bytes[i - 1])) {
+                quoted = (i, end);
+            }
+            i = end;
+            continue;
+        }
+        if i > 0 && is_identifier_byte(bytes[i - 1]) {
+            i += 1;
+            continue;
+        }
+        let word = [&b"ANY"[..], b"ALL", b"SOME"].into_iter().find(|w| {
+            bytes.get(i..i + w.len()).is_some_and(|b| b.eq_ignore_ascii_case(w))
+                && bytes.get(i + w.len()).is_some_and(|b| !is_identifier_byte(*b))
+        });
+        if let Some(word) = word
+            && let Some((start, end, text)) = constant_over_elements(sql, i, word == b"ALL", i + word.len(), quoted)
+            && start >= copied
+        {
+            out.push_str(&sql[copied..start]);
+            out.push_str(&text);
+            copied = end;
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&sql[copied..]);
+    Some(out)
+}
+
+/// [`constant_of_an_array`] for the quantifier at `at`: the range of the
+/// whole comparison and what it is written as.
+fn constant_over_elements(sql: &str, at: usize, all: bool, after: usize, quoted: (usize, usize)) -> Option<(usize, usize, String)> {
+    let before = sql[..at].trim_end();
+    let (left, op) = if all {
+        (before.strip_suffix("<>").or_else(|| before.strip_suffix("!="))?, "<>")
+    } else {
+        (before.strip_suffix('=').filter(|l| !l.ends_with(['<', '>', '!', '=', '~', '@', '|', '&', '*', '+', '-', '/', '%', '#', '^', '?']))?, "=")
+    };
+    let left = left.trim_end();
+    // The array: a quoted literal, with its cast.
+    let open = after + (sql[after..].len() - sql[after..].trim_start().len());
+    if sql.as_bytes().get(open) != Some(&b'(') {
+        return None;
+    }
+    let close = matching_close(sql, open)?;
+    let inner = sql[open + 1..close].trim();
+    if !inner.starts_with('\'') {
+        return None;
+    }
+    let literal_end = skip_quoted(inner.as_bytes(), 0)?;
+    let cast = inner[literal_end..].trim();
+    let base = |name: &str| {
+        let name = name.trim().to_ascii_lowercase();
+        name.strip_prefix("pg_catalog.").map(str::to_string).unwrap_or(name)
+    };
+    let of = match cast {
+        "" => None,
+        cast => Some(base(cast.strip_prefix("::")?.strip_suffix("[]")?)),
+    };
+    // The constant: a quoted literal, with a cast or not, or a number.
+    let (start, constant, own) = if left.len() == quoted.1 && quoted.1 > quoted.0 {
+        (quoted.0, &sql[quoted.0..quoted.1], None)
+    } else if quoted.1 > quoted.0
+        && let Some(name) = left.get(quoted.1..).and_then(|rest| rest.trim_start().strip_prefix("::"))
+        && !name.is_empty()
+        && name.bytes().all(|b| is_identifier_byte(b) || b == b'.')
+    {
+        (quoted.0, &sql[quoted.0..quoted.1], Some(base(name)))
+    } else {
+        let digits = left.bytes().rev().take_while(|b| b.is_ascii_digit() || *b == b'.').count();
+        let mut start = left.len() - digits;
+        if digits > 0 && start > 0 && left.as_bytes()[start - 1] == b'-' {
+            start -= 1;
+        }
+        (start, &left[start..], None)
+    };
+    // Whole: what stands before it does not take it as its own operand.
+    let lead = sql[..start].trim_end();
+    let word = lead.len() - lead.bytes().rev().take_while(|b| is_identifier_byte(*b)).count();
+    let begins = lead.ends_with(['(', ','])
+        || ["WHERE", "AND", "OR", "NOT", "ON", "HAVING", "WHEN", "SELECT", "THEN", "ELSE"].iter().any(|w| lead[word..].eq_ignore_ascii_case(w));
+    if constant.is_empty() || !begins {
+        return None;
+    }
+    let text_type = |t: &str| ["text", "varchar", "character varying", "name"].contains(&t);
+    let number_type = |t: &str| {
+        ["int2", "int4", "int8", "smallint", "integer", "int", "bigint", "numeric", "decimal"].contains(&t)
+    };
+    // `'05'` and `5` alike, as the bare number.
+    let number = |value: &str| -> Option<String> {
+        let value = value.trim_matches('\'').trim();
+        let digits = value.strip_prefix('-').unwrap_or(value);
+        let (whole, part) = digits.split_once('.').unwrap_or((digits, "0"));
+        let of_digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+        (of_digits(whole) && of_digits(part)).then(|| value.to_string())
+    };
+    let uuid = |value: &str| -> Option<String> {
+        let value = value.trim_matches('\'').to_ascii_lowercase();
+        let dashes = [8usize, 13, 18, 23];
+        (value.len() == 36 && value.bytes().enumerate().all(|(k, b)| if dashes.contains(&k) { b == b'-' } else { b.is_ascii_hexdigit() }))
+            .then(|| format!("'{value}'"))
+    };
+    let same = |value: &str| -> Option<String> { Some(value.to_string()) };
+    let is_quoted = constant.starts_with('\'');
+    let read: &dyn Fn(&str) -> Option<String> = match of.as_deref() {
+        Some(t) if number_type(t) && own.as_deref().is_none_or(number_type) => &number,
+        None if !is_quoted => &number,
+        Some(t) if text_type(t) && is_quoted && own.as_deref().is_none_or(text_type) => &same,
+        None if own.as_deref().is_none_or(text_type) => &same,
+        Some("uuid") if is_quoted && own.as_deref().is_none_or(|t| t == "uuid") => &uuid,
+        _ => return None,
+    };
+    let literal = &inner[..literal_end];
+    // An array of arrays: its elements are the innermost ones.
+    if literal[1..].trim_start().get(1..).is_some_and(|rest| rest.trim_start().starts_with('{')) {
+        return None;
+    }
+    let elements = crate::core::tokenizer::predicate_rewrite::pg_array_elements(literal)?;
+    let constant = read(constant)?;
+    let terms = elements
+        .iter()
+        .map(|e| if e == "NULL" { Some(format!("{constant} {op} NULL")) } else { read(e).map(|e| format!("{constant} {op} {e}")) })
+        .collect::<Option<Vec<String>>>()?;
+    let text = match terms.is_empty() {
+        true if all => "1 = 1".to_string(),
+        true => "1 = 0".to_string(),
+        false => terms.join(if all { " AND " } else { " OR " }),
+    };
+    Some((start, close + 1, format!("({text})")))
+}
+
 /// `ANY`/`ALL`/`SOME` over a string literal or an `ARRAY[…]` with an array
 /// cast (`'{1,2}'::int[]`, `ARRAY[1,2]::bigint[]`), without the cast. `None`
 /// when there is none.
@@ -1867,6 +2025,10 @@ fn bare_alias_cut(item: &str) -> &str {
 
 pub fn statement_shorthands(sql: &str) -> Cow<'_, str> {
     let mut text = Cow::Borrowed(sql);
+    // Before the casts go: the constant is read as the array's type.
+    if let Some(t) = constant_of_an_array(&text) {
+        text = Cow::Owned(t);
+    }
     if let Some(t) = quantified_array_casts(&text) {
         text = Cow::Owned(t);
     }
@@ -5819,11 +5981,12 @@ pub(crate) fn quantified_array_operators(sql: &str) -> Option<String> {
 
 /// The array an argument of `ANY` hands on unchanged: a literal or a `$n`
 /// inside parentheses and `SELECT`s of nothing else, with its array casts in
-/// order (one given twice over is written once). `None` when there is no
-/// `SELECT` to take off, or when the argument holds anything more.
+/// order (one given twice over is written once). `None` when there is
+/// neither to take off, or when the argument holds anything more.
 fn handed_on_array(argument: &str) -> Option<String> {
     let mut rest = argument.trim();
     let mut selects = 0usize;
+    let mut grouped = false;
     // The casts read from the outside in.
     let mut casts: Vec<String> = Vec::new();
     loop {
@@ -5851,9 +6014,10 @@ fn handed_on_array(argument: &str) -> Option<String> {
         casts.extend(here.into_iter().rev());
         if bytes[0] == b'(' {
             rest = rest[1..end - 1].trim();
+            grouped = true;
             continue;
         }
-        if selects == 0 || end < 2 {
+        if selects == 0 && !grouped || end < 2 {
             return None;
         }
         casts.reverse();
@@ -7842,10 +8006,12 @@ mod spaced_identifier_tests {
             ("k = ANY(((SELECT '{a,\"b)\"}'::bytea[]))::bytea[]) ORDER BY k", "k = ANY('{a,\"b)\"}'::bytea[]) ORDER BY k"),
             ("k = any ((select $1::bytea[])::bytea[])", "k = any ($1::bytea[])"),
             ("k = ANY((SELECT '{1}'::text[])::int[])", "k = ANY('{1}'::int[])"),
+            ("k = ANY(('{1}')::int[])", "k = ANY('{1}'::int[])"),
+            ("k = ANY(('{1}'::int[]))", "k = ANY('{1}'::int[])"),
         ] {
             assert_eq!(quantified_array_operators(&format!("DELETE FROM t WHERE {from}")), Some(format!("DELETE FROM t WHERE {to}")));
         }
-        for kept in ["(SELECT '{1}'::int[] FROM u)", "((SELECT id FROM u))", "('{1}'::int[])", "(SELECT '{1}'::int[] || '{2}'::int[])"] {
+        for kept in ["(SELECT '{1}'::int[] FROM u)", "((SELECT id FROM u))", "(SELECT '{1}'::int[] || '{2}'::int[])"] {
             assert_eq!(quantified_array_operators(&format!("SELECT 1 FROM t WHERE id = ANY({kept}) AND a[] IS NULL")), None, "{kept}");
         }
         assert_eq!(quantified_array_operators("SELECT 'x <<= ANY(''{a}''::inet[])' FROM t WHERE a[] IS NULL"), None);
@@ -7926,6 +8092,36 @@ mod tool_spelling_tests {
         assert_eq!(read("n = ANY(nulls::int2[])"), "n = ANY(nulls::int2[])");
     }
 
+    /// Mutation caught: the constant compared as text with numbers, a `<>
+    /// ANY` or a computed left side read, the array's type forgotten.
+    #[test]
+    fn a_constant_and_an_arrays_elements() {
+        let read = |sql: &str| constant_of_an_array(sql);
+        for (sql, right) in [
+            ("a = 1 AND 'x' = ANY('{x,\"y z\"}'::text[])", "a = 1 AND ('x' = 'x' OR 'x' = 'y z')"),
+            ("NOT '05' = any ( '{5,NULL}'::int[] )", "NOT (05 = 5 OR 05 = NULL)"),
+            ("(-1.5 <> ALL('{1,2.50}'::numeric[]))", "((-1.5 <> 1 AND -1.5 <> 2.50))"),
+            ("a AND 'x'::text = SOME('{}'::text[])", "a AND (1 = 0)"),
+            ("a AND 5 != ALL('{}')", "a AND (1 = 1)"),
+            ("a AND 'it''s' = ANY('{it''s}')", "a AND ('it''s' = 'it''s')"),
+        ] {
+            assert_eq!(read(sql).as_deref(), Some(right), "{sql}");
+        }
+        for kept in [
+            "n = ANY('{1}'::int[])",
+            "a AND n + 5 = ANY('{1}'::int[])",
+            "a AND f || 'x' = ANY('{x}'::text[])",
+            "a AND 5 <> ANY('{1}'::int[])",
+            "a AND 5 >= ANY('{1}'::int[])",
+            "a AND 'x' = ANY('{{x},{y}}'::text[])",
+            "a AND '1' = ANY('{1.0}'::float8[])",
+            "a AND 'a' = ANY(tags)",
+            "a = '5 = ANY(''{5}'')'",
+        ] {
+            assert_eq!(read(kept), None, "{kept}");
+        }
+    }
+
     /// Mutation caught: a definition's own select list read as the
     /// subquery's, a recursive one losing its `WITH`, a `WITH` in a `FROM`
     /// list rewritten, a random one drawn twice.
@@ -7935,27 +8131,30 @@ mod tool_spelling_tests {
         assert_eq!(seen("SELECT EXISTS (WITH v AS (SELECT 1 AS a) SELECT x.a FROM v AS x)"), "SELECT EXISTS (SELECT x.a FROM (SELECT 1 AS a) AS x)");
         assert_eq!(
             seen("SELECT ARRAY(WITH RECURSIVE r AS (SELECT 1 AS a UNION ALL SELECT a+1 FROM r WHERE a<3) SELECT a FROM r)"),
-            "SELECT ARRAY(SELECT a FROM (WITH RECURSIVE r AS (SELECT 1 AS a UNION ALL SELECT a+1 FROM r WHERE a<3) SELECT * FROM r) r)"
+            "WITH RECURSIVE r_1 AS (SELECT 1 AS a UNION ALL SELECT a+1 FROM r_1 WHERE a<3) SELECT ARRAY(SELECT a FROM (SELECT * FROM r_1) r)"
         );
         assert_eq!(
             seen("SELECT 1 FROM t WHERE id IN (WITH a AS (SELECT 1 AS n), b (m) AS (SELECT n FROM a) SELECT m FROM b)"),
-            "SELECT 1 FROM t WHERE id IN (SELECT m FROM (WITH a AS (SELECT 1 AS n), b (m) AS (SELECT n FROM a) SELECT * FROM b) b)"
+            "WITH a_1 AS (SELECT 1 AS n), b_2 (m) AS (SELECT n FROM a_1) SELECT 1 FROM t WHERE id IN (SELECT m FROM (SELECT * FROM b_2) b)"
         );
         // An outer column stays where the correlated passes look for it.
         assert_eq!(
             seen("SELECT (WITH c AS (SELECT max(v) AS m FROM u WHERE u.k = t.k) SELECT m FROM c) FROM t"),
             "SELECT (SELECT m FROM (SELECT max(v) AS m FROM u WHERE u.k = t.k) c) FROM t"
         );
-        for kept in [
-            "SELECT * FROM (WITH c AS (SELECT 1 AS a) SELECT a FROM c) x",
-            "SELECT * FROM t, (WITH c AS (SELECT 1 AS a) SELECT a FROM c) x",
-            "WITH o AS (WITH c AS (SELECT 1 AS a) SELECT a FROM c) SELECT * FROM o",
-            "SELECT 1 UNION ALL (WITH c AS (SELECT 1 AS a) SELECT a FROM c)",
-            "CREATE VIEW v AS SELECT (WITH c AS (SELECT 1 AS a) SELECT a FROM c)",
-            "SELECT (WITH c AS (SELECT random() AS a) SELECT x.a - y.a FROM c x, c y)",
+        // Where a relation or a branch stands, and one drawn once but read
+        // twice: the statement's own, under a name of its own.
+        for (sql, moved) in [
+            ("SELECT * FROM (WITH c AS (SELECT 1 AS a) SELECT a FROM c) x", "WITH c_1 AS (SELECT 1 AS a) SELECT * FROM (SELECT a FROM c_1) x"),
+            ("SELECT * FROM t, (WITH c AS (SELECT 1 AS a) SELECT a FROM c) x", "WITH c_1 AS (SELECT 1 AS a) SELECT * FROM t, (SELECT a FROM c_1) x"),
+            ("WITH o AS (WITH c AS (SELECT 1 AS a) SELECT a FROM c) SELECT * FROM o", "WITH c_1 AS (SELECT 1 AS a), o AS (SELECT a FROM c_1) SELECT * FROM o"),
+            ("SELECT 1 UNION ALL (WITH c AS (SELECT 1 AS a) SELECT a FROM c)", "WITH c_1 AS (SELECT 1 AS a) SELECT 1 UNION ALL (SELECT a FROM c_1)"),
+            ("SELECT (WITH c AS (SELECT random() AS a) SELECT x.a - y.a FROM c x, c y)", "WITH c_1 AS (SELECT random() AS a) SELECT (SELECT x.a - y.a FROM c_1 x, c_1 y)"),
         ] {
-            assert_eq!(seen(kept), kept);
+            assert_eq!(seen(sql), moved);
         }
+        let kept = "CREATE VIEW v AS SELECT (WITH c AS (SELECT 1 AS a) SELECT a FROM c)";
+        assert_eq!(seen(kept), kept);
     }
 
     /// Mutation caught: the schema part kept (an unknown relation in a

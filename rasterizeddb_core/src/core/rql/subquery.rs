@@ -939,7 +939,9 @@ pub fn exists_to_in_pinned(
 
     for conjunct in crate::core::rql::join::split_conjuncts(where_clause) {
         let term = unwrap_parens(conjunct.trim());
-        let Some(eq) = find_bare_equals(term) else {
+        // An `OR` is no equality, whatever its first branch is.
+        let equals = if crate::core::rql::join::is_disjunction(term) { None } else { find_bare_equals(term) };
+        let Some(eq) = equals else {
             rest.push(term.to_string());
             continue;
         };
@@ -1051,7 +1053,7 @@ pub fn exists_to_in_pinned(
             relation_text,
             inner_column,
             pin_term,
-            rest.join(" AND "),
+            crate::core::rql::join::all_of(&rest),
             one_row
         )
     };
@@ -1289,7 +1291,9 @@ fn exists_parts(
 
     for conjunct in crate::core::rql::join::split_conjuncts(where_clause) {
         let term = unwrap_parens(conjunct.trim());
-        let Some(eq) = find_bare_equals(term) else {
+        // An `OR` is no equality, whatever its first branch is.
+        let equals = if crate::core::rql::join::is_disjunction(term) { None } else { find_bare_equals(term) };
+        let Some(eq) = equals else {
             rest.push(term.to_string());
             continue;
         };
@@ -1323,7 +1327,7 @@ fn exists_parts(
             "SELECT {} FROM {} WHERE {}",
             projection,
             relation_text,
-            rest.join(" AND ")
+            crate::core::rql::join::all_of(&rest)
         )
     };
 
@@ -1698,7 +1702,7 @@ pub(crate) fn hoist_outer_on_terms(inner: &str) -> String {
         if moved.is_empty() {
             continue;
         }
-        let new_cond = if kept.is_empty() { "TRUE".to_string() } else { kept.join(" AND ") };
+        let new_cond = if kept.is_empty() { "TRUE".to_string() } else { crate::core::rql::join::all_of(&kept) };
         edits.push((cond_start, cond_end, format!(" {} ", new_cond)));
         hoisted.extend(moved);
     }
@@ -1710,7 +1714,7 @@ pub(crate) fn hoist_outer_on_terms(inner: &str) -> String {
         relation.replace_range(start..end, &replacement);
     }
     let rest = &after_from[rel_len..];
-    let moved = hoisted.join(" AND ");
+    let moved = hoisted.iter().map(|t| crate::core::rql::join::bracketed(t)).collect::<Vec<_>>().join(" AND ");
     let tail = match find_keyword(rest, "WHERE", 0) {
         Some(0) => {
             let body = &rest["WHERE".len()..];
@@ -1764,6 +1768,10 @@ fn placeable_cast(target: &str) -> bool {
     if t.is_empty()
         || !t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b' ' | b'(' | b')' | b',' | b'[' | b']' | b'"'))
     {
+        return false;
+    }
+    // No type's name has these: `int or x is null` is a condition.
+    if t.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|w| matches!(w, "and" | "or" | "is" | "not" | "in" | "like" | "between")) {
         return false;
     }
     let base = t.split('(').next().unwrap_or("").trim().trim_matches('"');

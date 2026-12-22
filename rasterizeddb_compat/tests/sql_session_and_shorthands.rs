@@ -560,6 +560,41 @@ async fn advisory_locks_across_sessions() {
     assert_eq!(rows(&c, "SELECT pg_try_advisory_lock(1005, 349025233)").await, ["t"]);
 }
 
+/// A lock call whose answer is cast, prepared and described as a driver does
+/// it: nothing is taken by the describe, and the value is this run's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cast_advisory_lock_call_is_described_and_run() {
+    use tokio_postgres::types::Type;
+    let server = TestServer::start().await.expect("server");
+    let (a, b) = (connect(&server).await, connect(&server).await);
+    let text = a.prepare("SELECT pg_try_advisory_lock($1::bigint)::text").await.expect("prepare");
+    let number = a.prepare("SELECT pg_try_advisory_lock(991001)::int AS got").await.expect("prepare");
+    let void = a.prepare("SELECT pg_advisory_xact_lock(991002)::text").await.expect("prepare");
+    let kinds = |s: &tokio_postgres::Statement| s.columns().iter().map(|c| (c.name().to_string(), c.type_().clone())).collect::<Vec<_>>();
+    assert_eq!(kinds(&text), [("pg_try_advisory_lock".to_string(), Type::TEXT)]);
+    assert_eq!(kinds(&number), [("got".to_string(), Type::INT4)]);
+    assert_eq!(kinds(&void), [("pg_advisory_xact_lock".to_string(), Type::TEXT)]);
+    assert_eq!(rows(&b, "SELECT pg_try_advisory_lock(991001)").await, ["t"], "a describe took the lock");
+    // The same statements, held and then free, more than once.
+    for (held, said, n) in [(true, "false", 0), (false, "true", 1), (true, "false", 0)] {
+        if held {
+            rows(&a, "SELECT pg_advisory_unlock_all()").await;
+            rows(&b, "SELECT pg_try_advisory_lock(991001)").await;
+        } else {
+            rows(&b, "SELECT pg_advisory_unlock_all()").await;
+        }
+        for _ in 0..2 {
+            assert_eq!(a.query_one(&text, &[&991001i64]).await.expect("text").get::<_, String>(0), said);
+            assert_eq!(a.query_one(&number, &[]).await.expect("number").get::<_, i32>(0), n);
+        }
+    }
+    rows(&a, "BEGIN").await;
+    assert_eq!(a.query_one(&void, &[]).await.expect("void").get::<_, String>(0), "");
+    assert_eq!(rows(&b, "SELECT pg_try_advisory_lock(991002)::text").await, ["false"]);
+    rows(&a, "COMMIT").await;
+    assert_eq!(rows(&b, "SELECT pg_try_advisory_lock(991002)::text").await, ["true"]);
+}
+
 /// A quoted name standing alone in a join's ON and WHERE (Nextcloud's user
 /// list and files:scan).
 #[tokio::test(flavor = "multi_thread")]

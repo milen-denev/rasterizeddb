@@ -238,16 +238,9 @@ async fn prepare_calls(
     // A rolled back RESTART IDENTITY's counter goes back before the call, or
     // the next insert would undo a `setval`.
     crate::core::rql::executor::settle_restarts(database);
-    // A `SERIAL`'s counter before the first insert since the server started.
     for (func, name) in sequence_catalog::calls_in(stmt) {
-        if func == "nextval" {
-            crate::core::rql::executor::seed_implicit_sequence(
-                database,
-                &name,
-                tx.unwrap_or(crate::core::mvcc::transaction::FROZEN_TX),
-            )
-            .await
-            .map_err(|e| ("XX000", e))?;
+        if func != "currval" {
+            crate::core::rql::executor::ready_sequence(database, &name, tx).await.map_err(|e| ("XX000", e))?;
         }
     }
     // `'s'::regclass`, as pg_dump and ORMs write a sequence argument: the

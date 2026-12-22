@@ -387,7 +387,8 @@ fn narrower(joined: &str, rest: &str, aggregate: &str) -> Option<String> {
         return None;
     }
     let (_, _, conditions) = single_relation(&rename_qualifier(rest, &new_alias, &alias)?)?;
-    let words = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+    // A string keeps its spaces: these are the conditions that are run.
+    let words = crate::core::rql::join::squashed;
     let had: Vec<String> = had.iter().map(|c| words(c)).collect();
     let conditions: Vec<String> = conditions.iter().map(|c| words(c)).collect();
     if !had.iter().all(|h| conditions.contains(h)) {

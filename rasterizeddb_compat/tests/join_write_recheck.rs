@@ -173,3 +173,50 @@ async fn update_from_never_updates_a_row_moved_out_of_the_join() {
         &wrong[..wrong.len().min(5)]
     );
 }
+
+/// The same for a condition only a subquery makes, which reads the source
+/// and the target: it is not asked again of the row being written, so a row
+/// changed since the join read it is a conflict, and the statement runs again
+/// (or answers 40001, as it may under a writer that never rests).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_subquery_over_both_sides_never_deletes_a_row_moved_out_of_it() {
+    let server = TestServer::start().await.expect("server");
+    let pool = server.connect_sqlx().await.expect("connect");
+    const ROWS: i64 = 600;
+    setup(&pool, ROWS).await;
+    let mover = {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            let mut moved = 0u64;
+            for id in (0..ROWS).rev() {
+                let done = sqlx::query("UPDATE t SET uid = 2 WHERE id = $1").bind(id).execute(&pool).await.expect("move");
+                moved += done.rows_affected();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            moved
+        })
+    };
+    let delete = "DELETE FROM t USING users u WHERE u.id = 1 AND t.id % 7 = $1 \
+                  AND EXISTS (SELECT 1 FROM users x WHERE x.id = t.uid AND x.banned = u.banned)";
+    let mut deleted = 0u64;
+    let mut round = 0i64;
+    let deadline = Instant::now() + Duration::from_secs(90);
+    loop {
+        let last = mover.is_finished();
+        // A few rows at a time, so that the mover meets it in the middle.
+        match sqlx::query(delete).bind(round % 7).execute(&pool).await {
+            Ok(done) => deleted += done.rows_affected(),
+            Err(e) => assert_eq!(e.as_database_error().and_then(|e| e.code()).as_deref(), Some("40001"), "{e}"),
+        }
+        round += 1;
+        if last {
+            break;
+        }
+        assert!(Instant::now() < deadline, "the mover did not finish in time");
+    }
+    let moved = mover.await.expect("mover") as i64;
+    let kept: i64 = sqlx::query("SELECT COUNT(*) FROM t WHERE uid = 2").fetch_one(&pool).await.expect("count").get(0);
+    assert_eq!(kept, moved, "a row moved out of the condition was deleted");
+    let left: i64 = sqlx::query("SELECT COUNT(*) FROM t").fetch_one(&pool).await.expect("count").get(0);
+    assert_eq!(left + deleted as i64, ROWS, "rows were lost or reported twice");
+}

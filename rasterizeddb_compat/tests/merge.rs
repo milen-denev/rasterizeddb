@@ -112,3 +112,51 @@ async fn merge_answers_as_postgresql_does() {
     .expect("bound merge");
     assert_eq!((row.get::<i32, _>(0), row.get::<i32, _>(1)), (3, 33));
 }
+
+/// A column in a subquery without its table's name was taken for the row's,
+/// though the subquery's own table has one of the name: the condition held of
+/// every row, and the `DELETE` took them all without an error. It is refused;
+/// named, it is read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bare_column_in_a_subquery_of_merge_is_refused() {
+    let server = TestServer::start().await.expect("server should start");
+    let pool = server.connect_sqlx().await.expect("sqlx");
+    for sql in [
+        "CREATE TABLE goods (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO goods VALUES (1, 0), (2, 0), (3, 0), (4, 0)",
+        "CREATE TABLE came (sid INT PRIMARY KEY, w INT)",
+        "INSERT INTO came VALUES (1, 1), (2, 2), (3, 3), (4, 4)",
+        "CREATE TABLE held (id INT PRIMARY KEY, v INT, w INT)",
+        "INSERT INTO held VALUES (1, 5, 1), (2, 0, 2), (4, 0, 9)",
+    ] {
+        sqlx::raw_sql(sql).execute(&pool).await.expect(sql);
+    }
+    let left = "SELECT string_agg(id::text || ':' || v::text, ',' ORDER BY id) FROM goods";
+    let start = "MERGE INTO goods a USING came s ON a.id = s.sid WHEN MATCHED";
+    for (rest, expected) in [
+        // As PostgreSQL 18 answers.
+        ("AND EXISTS (SELECT 1 FROM held h WHERE h.id = a.id AND h.v = a.v) THEN DELETE", Some("1:0,3:0")),
+        ("AND (a.v = 0 AND (a.id > 3)) AND s.w IN (SELECT h.id FROM held h) THEN DELETE", Some("1:0,2:0,3:0")),
+        ("AND id > 2 AND w < 4 THEN UPDATE SET v = (v + 1) * 2", Some("1:0,2:0,3:2,4:0")),
+        // The target's names, the source's, and in an action.
+        ("AND EXISTS (SELECT 1 FROM held WHERE id = a.id AND v = a.v) THEN DELETE", None),
+        ("AND (EXISTS ((SELECT 1 FROM held WHERE held.id = a.id AND w = s.w))) THEN DELETE", None),
+        ("THEN UPDATE SET v = (SELECT max(v) FROM held WHERE held.id = a.id)", None),
+    ] {
+        let sql = format!("{start} {rest}");
+        let mut tx = pool.begin().await.expect("begin");
+        let done = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.as_str())).execute(&mut *tx).await;
+        match expected {
+            Some(expected) => {
+                done.expect(&sql);
+                let now: String = sqlx::query(left).fetch_one(&mut *tx).await.expect("left").get(0);
+                assert_eq!(now, expected, "{sql}");
+            }
+            None => {
+                let e = done.expect_err(&sql);
+                assert_eq!(e.as_database_error().and_then(|e| e.code()).as_deref(), Some("0A000"), "{sql}: {e}");
+            }
+        }
+        tx.rollback().await.expect("rollback");
+    }
+}

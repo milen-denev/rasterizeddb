@@ -223,6 +223,12 @@ async fn an_autocommit_write_that_keeps_losing_the_race_is_not_refused() {
         let pause = pacing.pause(&db, me, Some(ended()), 12).await;
         assert!(matches!(pause, Pause::Retry), "replay {n}: {pause:?}");
     }
+    // Mutation: no bound, and a write that can never win runs for ever.
+    let mut more = 50;
+    while matches!(pacing.pause(&db, me, Some(ended()), 12).await, Pause::Retry) {
+        more += 1;
+        assert!(more < 1000, "never refused");
+    }
     let mut block = Pacing::new(Site::Block);
     let one = ended();
     for (pacing, same) in [(&mut Pacing::new(Site::Autocommit), true), (&mut block, false)] {

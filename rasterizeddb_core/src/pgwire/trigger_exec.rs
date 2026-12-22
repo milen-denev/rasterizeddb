@@ -285,6 +285,14 @@ pub(super) fn literal(value: &Option<String>, cast: Option<&str>) -> String {
     }
 }
 
+/// Whether a row's column `kept` is the one a trigger function writes as
+/// `written`: the table keeps a space in a name its own way
+/// (`sql_scan::SPACE_IN_NAME`), and a body is read as its author wrote it.
+fn same_column(kept: &str, written: &str) -> bool {
+    use crate::core::sql_scan::shown_spaces;
+    kept.eq_ignore_ascii_case(written) || shown_spaces(kept).eq_ignore_ascii_case(&shown_spaces(written))
+}
+
 /// What a trigger function sees, besides its variables.
 struct Context<'a> {
     trigger: &'a TriggerDef,
@@ -317,14 +325,14 @@ fn substitute(
         // `OLD` in an INSERT trigger and `NEW` in a DELETE one are NULL
         // records (PostgreSQL 11 on): a field of one reads NULL.
         let Some(row) = row else {
-            return Ok(literal(&None, field(ctx.fields, column).and_then(cast_of)));
+            let f = ctx.fields.iter().find(|f| !f.is_deleted && same_column(&f.name, column));
+            return Ok(literal(&None, f.and_then(cast_of)));
         };
-        let _ = which;
-        let (_, value) = row
+        let (name, value) = row
             .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(column))
+            .find(|(name, _)| same_column(name, column))
             .ok_or_else(|| ("42703".to_string(), format!("record \"{which}\" has no field \"{column}\"")))?;
-        Ok(literal(value, field(ctx.fields, column).and_then(cast_of)))
+        Ok(literal(value, field(ctx.fields, name).and_then(cast_of)))
     };
     while i < bytes.len() {
         let b = bytes[i];
@@ -656,7 +664,7 @@ async fn run_statements(
                     let Some(row) = new.as_mut() else {
                         return Ok(Err(failure(format!("record \"NEW\" is not assigned in a {} trigger", ctx.event.word()))));
                     };
-                    match row.iter_mut().find(|(name, _)| name.eq_ignore_ascii_case(column)) {
+                    match row.iter_mut().find(|(name, _)| same_column(name, column)) {
                         Some(cell) => cell.1 = value,
                         None => return Ok(Err(("42703".into(), format!("record \"NEW\" has no field \"{column}\"")))),
                     }
@@ -1399,8 +1407,9 @@ fn javascript_row(row: &Values, fields: &[crate::core::row::schema::SchemaField]
     use serde_json::Value as J;
     let mut object = serde_json::Map::with_capacity(row.len());
     for (name, value) in row {
+        let member = crate::core::sql_scan::shown_spaces(name).into_owned();
         let Some(text) = value else {
-            object.insert(name.clone(), J::Null);
+            object.insert(member, J::Null);
             continue;
         };
         let string = || J::String(text.clone());
@@ -1421,7 +1430,7 @@ fn javascript_row(row: &Values, fields: &[crate::core::row::schema::SchemaField]
             Some((DbType::JSONB, _)) | Some((DbType::STRING, true)) => serde_json::from_str(text).unwrap_or_else(|_| string()),
             _ => string(),
         };
-        object.insert(name.clone(), json);
+        object.insert(member, json);
     }
     J::Object(object).to_string()
 }
@@ -1469,7 +1478,7 @@ fn fire_javascript(
         ));
     };
     for (name, value) in &mut row {
-        let Some(member) = object.get(name.as_str()) else {
+        let Some(member) = object.get(crate::core::sql_scan::shown_spaces(name).as_ref()) else {
             continue;
         };
         *value = match member {
@@ -1600,22 +1609,46 @@ pub(super) async fn triggered_write(database: &Arc<Database>, state: &SessionSta
     triggers::may_have_triggers(database, &table).await.then_some((event, table))
 }
 
-/// Runs the write `stmt` to `table` with its triggers (see the module
+/// A write and the triggers it fires.
+pub(super) struct Firing {
+    event: Event,
+    table: String,
+    /// What reading them failed with is what the write fails with.
+    triggers: Result<Vec<(TriggerDef, PlBlock)>, Failure>,
+}
+
+/// [`triggered_write`], when the table has a trigger for what `stmt` does.
+/// One with triggers for other events only is written as any other table is:
+/// run again as a statement of its own, its text, which holds the role's
+/// policies by then, was held to them a second time.
+pub(super) async fn firing(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<Firing> {
+    let (event, table) = triggered_write(database, state, stmt).await?;
+    let triggers = triggers_for(database, state.current_tx(), &table, event).await;
+    if triggers.as_ref().is_ok_and(Vec::is_empty) {
+        return None;
+    }
+    Some(Firing { event, table, triggers })
+}
+
+/// Runs the write `stmt` with the triggers it fires (see the module
 /// comment), and answers it.
 pub(super) async fn run_triggered_write<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
     stream: &mut S,
     stmt: &str,
-    event: Event,
-    table: &str,
+    firing: Firing,
     result_formats: &[i16],
     omit_description: bool,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    run_triggered_write_checked(database, state, stream, stmt, event, table, result_formats, omit_description, None).await
+    let Firing { event, table, triggers } = firing;
+    match triggers {
+        Ok(all) => run_with(database, state, stream, stmt, event, &table, all, result_formats, omit_description, None).await,
+        Err((code, message)) => fail_statement(state, stream, &code, &message).await,
+    }
 }
 
 /// [`run_triggered_write`], each stored row also checked against `check`,
@@ -1631,7 +1664,7 @@ pub(super) async fn run_triggered_write_checked<S>(
     table: &str,
     result_formats: &[i16],
     omit_description: bool,
-    check: Option<String>,
+    check: String,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1645,15 +1678,27 @@ where
     } else {
         Vec::new()
     };
-    if all.is_empty() && check.is_none() {
-        // The registry said maybe; the catalogue says none for this event.
-        state.triggers_suppressed.push(table.to_string());
-        state.names_resolved = true;
-        let ran = Box::pin(execute_single_statement(database, state, stream, stmt, result_formats, omit_description)).await;
-        state.names_resolved = false;
-        state.triggers_suppressed.pop();
-        return ran;
-    }
+    run_with(database, state, stream, stmt, event, table, all, result_formats, omit_description, Some(check)).await
+}
+
+/// The write `stmt` to `table` with the triggers `all` and the policy check
+/// `check`, in one transaction.
+#[allow(clippy::too_many_arguments)]
+async fn run_with<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+    event: Event,
+    table: &str,
+    all: Vec<(TriggerDef, PlBlock)>,
+    result_formats: &[i16],
+    omit_description: bool,
+    check: Option<String>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let Some(view) = database.schema_view(table) else {
         return fail_statement(state, stream, "42P01", &format!("relation \"{table}\" does not exist")).await;
     };
@@ -2046,12 +2091,23 @@ async fn fire_write(
         }
         for row in stored.rows {
             count += 1;
-            let after: Values = stored.names.iter().cloned().zip(row.into_iter()).collect();
+            // A column is told to a client with the space its name has; here
+            // it goes by the name the table keeps.
+            let kept = |name: &String| {
+                fields
+                    .iter()
+                    .find(|f| f.name == *name)
+                    .or_else(|| fields.iter().find(|f| crate::core::sql_scan::shown_spaces(&f.name) == name.as_str()))
+                    .map_or_else(|| name.clone(), |f| f.name.clone())
+            };
+            let after: Values = stored.names.iter().map(kept).zip(row.into_iter()).collect();
             // Row-level security: the row as stored, defaults filled.
             if let Some(check) = rls_check {
-                let columns = after.iter().map(|(c, _)| quote_ident(c)).collect::<Vec<_>>().join(", ");
-                let values = after.iter().map(|(c, v)| literal(v, field(fields, c).and_then(cast_of))).collect::<Vec<_>>().join(", ");
-                let probe = format!("SELECT ({check}) IS TRUE FROM (VALUES ({values})) AS {quoted}({columns})");
+                // A SELECT's columns, not those of a `VALUES`, which gives a
+                // boolean NULL no type (`x = 1 OR b` was refused).
+                let one = |(c, v): &(String, Option<String>)| format!("{} AS {}", literal(v, field(fields, c).and_then(cast_of)), quote_ident(c));
+                let values = after.iter().map(one).collect::<Vec<_>>().join(", ");
+                let probe = format!("SELECT ({check}) IS TRUE FROM (SELECT {values}) AS {quoted}");
                 let passed = match fresh(Box::pin(query_resolved(database, state, &probe))).await? {
                     Ok(rows) => rows.rows.first().and_then(|r| r.first()).cloned().flatten().is_some_and(|v| matches!(v.as_str(), "t" | "true" | "TRUE")),
                     Err(e) => return Ok(Err(failure(e))),
@@ -2444,12 +2500,19 @@ fn keyed(fields: &[crate::core::row::schema::SchemaField], key: &[String], q: &s
         // a malformed literal. `=` reads it.
         use crate::core::db_type::DbType as D;
         if f.is_none_or(|f| !matches!(f.db_type, D::ARRAY | D::ARRAYOF(_))) {
-            // The scan reads no cast to these types in an `IN` list ("yields
-            // a UUID value, which a WHERE clause cannot compare yet"); it
-            // reads a plain literal there as the column's type.
+            // The scan reads a plain literal as the column's type; a cast to
+            // one of these would only be taken off again
+            // (`predicate_rewrite::typed_constants`).
             let in_list = |cast: &&str| !matches!(*cast, "uuid" | "time" | "interval" | "jsonb");
             let cast = f.and_then(cast_of).filter(in_list);
-            let values: Vec<String> = rows.iter().map(|r| literal(&r[0], cast)).collect();
+            // `'1'::integer`, not `CAST('1' AS integer)`: a list of those is
+            // not looked up in the key's index, and every 200 rows locked
+            // read the whole table.
+            let one = |v: &Option<String>| match (v, cast) {
+                (Some(_), Some(cast)) if cast != "boolean" => format!("{}::{cast}", literal(v, None)),
+                _ => literal(v, cast),
+            };
+            let values: Vec<String> = rows.iter().map(|r| one(&r[0])).collect();
             return format!("{q}.{} IN ({})", quote_ident(only), values.join(", "));
         }
     }
@@ -2901,5 +2964,28 @@ pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, 
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keyed;
+    use crate::core::db_type::DbType;
+    use crate::core::row::schema::SchemaField;
+
+    /// The keys of a locking read are written as the scan looks them up in
+    /// the key's index: no `CAST(… AS …)` in the list.
+    #[test]
+    fn a_key_list_is_written_for_the_index() {
+        let text = |kind: DbType, values: &[&str]| {
+            let field = SchemaField::new("k".into(), kind, 0, 0, 0, true);
+            let rows: Vec<_> = values.iter().map(|v| vec![Some(v.to_string())]).collect();
+            keyed(&[field], &["k".to_string()], "t", &rows).replace('"', "")
+        };
+        assert_eq!(text(DbType::I32, &["1", "-5"]), "t.k IN ('1'::integer, '-5'::integer)");
+        assert_eq!(text(DbType::STRING, &["it's", "a::b"]), "t.k IN ('it''s'::text, 'a::b'::text)");
+        assert_eq!(text(DbType::DATETIME, &["2026-01-01 00:00:00+00"]), "t.k IN ('2026-01-01 00:00:00+00'::timestamptz)");
+        assert_eq!(text(DbType::BOOL, &["t", "f"]), "t.k IN (TRUE, FALSE)");
+        assert_eq!(text(DbType::UUID, &["01a29cb2-2774-7d82-bb9a-000000000001"]), "t.k IN ('01a29cb2-2774-7d82-bb9a-000000000001')");
     }
 }

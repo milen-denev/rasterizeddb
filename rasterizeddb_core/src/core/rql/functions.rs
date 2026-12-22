@@ -862,6 +862,31 @@ pub async fn plpgsql_calls_to_run(
     Ok(out)
 }
 
+/// `sql` as it is described: each call [`plpgsql_calls_to_run`] would run is
+/// a NULL of the type it returns, and nothing is run. `None` when there is
+/// none. Left as written, `SELECT save('x')` was described as having no
+/// columns, and a client that prepares its statements failed on the row.
+pub async fn described_calls(database: &Arc<Database>, sql: &str) -> Option<String> {
+    let calls = plpgsql_calls_to_run(database, sql, None, None).await.ok()?;
+    // One in a FROM list stands for a row, not a value.
+    let from_items: Vec<usize> = match calls.is_empty() {
+        true => return None,
+        false => crate::core::rql::lock_set::function_references(sql).into_iter().map(|r| r.span.start).collect(),
+    };
+    let mut text = sql.to_string();
+    for call in calls.into_iter().rev().filter(|c| !from_items.contains(&c.span.start)) {
+        let mut value = match call.routine.return_type.eq_ignore_ascii_case("void") {
+            true => "NULL".to_string(),
+            false => format!("CAST(NULL AS {})", call.routine.return_type),
+        };
+        if call.bare {
+            value = format!("{value} AS {}", crate::core::rql::views::quote_ident(&call.routine.name));
+        }
+        text.replace_range(call.span, &value);
+    }
+    (text != sql).then_some(text)
+}
+
 /// The one expression a function returning one value computes, for a body
 /// that is a single `SELECT` or a single PL/pgSQL `RETURN`; `None` for any
 /// other.
@@ -1326,7 +1351,9 @@ pub async fn inline_calls(
     role: Option<&str>,
     invokers_only: bool,
 ) -> Result<Option<String>, Refusal> {
-    if !may_call_a_routine(database, sql).await {
+    // `COMMENT ON FUNCTION f(numeric)` names the function and calls nothing:
+    // its body, with the type's name as an argument, was put there.
+    if crate::core::sql_scan::starts_with_keyword(sql.trim_start(), "COMMENT") || !may_call_a_routine(database, sql).await {
         return Ok(None);
     }
     let mut acl: Option<std::sync::Arc<Vec<crate::core::rql::privileges::AclRow>>> = None;

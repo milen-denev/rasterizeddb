@@ -8,9 +8,15 @@
 //! where each happened to be one or there was none.
 //!
 //! Only a value whose type is certain is judged: a column of a table, a
-//! cast, a concatenation of texts, a call of a function of one result type.
-//! What another expression computes is not always the type PostgreSQL gives
-//! it, and a statement that is right must not be refused for that.
+//! cast that is the whole value, a concatenation with a text in it, a call of
+//! a function of one result type. What another expression computes is not
+//! always the type PostgreSQL gives it, and a statement that is right must
+//! not be refused for that.
+//!
+//! A string, a number or TRUE written in the statement decides nothing: a
+//! bound parameter, a function's argument and a PL/pgSQL variable are in the
+//! text as such a constant, and their type is not. `CASE id WHEN $1 THEN
+//! $2::date … END` reads as a `CASE` of strings here and is a date.
 //!
 //! The MySQL and SQL Server front ends convert text and numbers into each
 //! other on assignment, as those servers do, and are not asked.
@@ -100,9 +106,8 @@ pub(crate) fn refusal(database: &Database, stmt: &str) -> Option<String> {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Typed {
     Known(i64),
-    /// A string or NULL: PostgreSQL reads it as the type of the column it is
-    /// assigned to, and as text where a query has to settle on a type first
-    /// (`DISTINCT`, a set operation, `CASE`, a subquery's result).
+    /// A string or NULL, which may stand for a parameter of any type: read as
+    /// the type of the column it is assigned to, or of what it is beside.
     Literal,
     /// Whatever the value computes to: not judged.
     Uncertain,
@@ -118,7 +123,8 @@ fn settled(kinds: &[Typed]) -> Typed {
         Typed::Known(oid) => Some(*oid),
         _ => None,
     });
-    let Some(first) = known.next() else { return Typed::Known(25) };
+    // (Strings alone: they may be parameters of a type that is not text.)
+    let Some(first) = known.next() else { return Typed::Uncertain };
     match family(first) {
         Some(f) if known.all(|oid| family(oid) == Some(f)) => Typed::Known(first),
         _ => Typed::Uncertain,
@@ -166,7 +172,7 @@ fn branch_kinds(database: &Database, source: &str) -> Option<(Vec<Typed>, bool)>
         // spelling fixes.
         (origins, Some((items, sources))) if origins.as_ref().is_none_or(|o| o.len() == items.len()) => {
             let scope = Scope { database, sources, seen: Default::default() };
-            let computed = items.iter().map(|item| scope.kind(item, true));
+            let computed = items.iter().map(|item| scope.kind(item));
             match origins {
                 Some(origins) => origins.iter().zip(computed).map(|(o, c)| column(o).unwrap_or(c)).collect(),
                 None => computed.collect(),
@@ -239,18 +245,13 @@ impl Scope<'_> {
     }
 
     /// The type `value` has, where its spelling fixes one: a column, a cast,
-    /// a concatenation of texts, a call of a function that returns one type
-    /// whatever it is given, `min`/`max` of such a value, a `CASE` over
-    /// them, a subquery of one such item. A number or TRUE/FALSE is of its
-    /// type only where `literals` (an UPDATE's are left to the value's own
-    /// path, as before).
-    fn kind(&self, value: &str, literals: bool) -> Typed {
+    /// a concatenation with a text, a call of a function that returns one
+    /// type whatever it is given, or its first argument's, a `CASE` over
+    /// them, a subquery of one such item.
+    fn kind(&self, value: &str) -> Typed {
         let value = value.trim();
         if is_string(value) || value.eq_ignore_ascii_case("NULL") {
             return Typed::Literal;
-        }
-        if let Some(oid) = literal_type(value) {
-            return if literals { Typed::Known(oid) } else { Typed::Uncertain };
         }
         if is_column_name(value) {
             return self.column(value).map_or(Typed::Uncertain, Typed::Known);
@@ -259,17 +260,16 @@ impl Scope<'_> {
             return Typed::Known(oid);
         }
         if let Some(parts) = concatenated(value) {
-            // Each a text: a string, a text column, a value cast to text.
-            // An array or a document concatenates to its own type.
-            let texts = parts.iter().all(|part| match self.kind(part, literals) {
-                Typed::Literal => true,
-                Typed::Known(oid) => family(oid) == Some(Family::Text),
-                Typed::Uncertain => false,
-            });
+            // Each a string, a text column or a value cast to text, and not
+            // strings alone. An array or a document concatenates to its own
+            // type.
+            let kinds: Vec<Typed> = parts.iter().map(|part| self.kind(part)).collect();
+            let text = |k: &Typed| matches!(k, Typed::Known(oid) if family(*oid) == Some(Family::Text));
+            let texts = kinds.iter().any(text) && kinds.iter().all(|k| *k == Typed::Literal || text(k));
             return if texts { Typed::Known(25) } else { Typed::Uncertain };
         }
         if let Some(results) = case_results(value) {
-            return settled(&results.iter().map(|r| self.kind(r, literals)).collect::<Vec<_>>());
+            return settled(&results.iter().map(|r| self.kind(r)).collect::<Vec<_>>());
         }
         let Some(open) = value.find('(') else { return Typed::Uncertain };
         if crate::core::rql::expr::matching_paren(value, open) != Some(value.len() - 1) {
@@ -285,35 +285,22 @@ impl Scope<'_> {
             };
         }
         if name.eq_ignore_ascii_case("min") || name.eq_ignore_ascii_case("max") {
-            return match self.kind(inner, literals) {
+            return match self.kind(inner) {
                 Typed::Known(oid) => Typed::Known(oid),
+                _ => Typed::Uncertain,
+            };
+        }
+        // Text of a text alone: `lower(r)` is a range's bound, `substr(b, 1)`
+        // of a bytea is a bytea.
+        if ["lower", "upper", "btrim", "ltrim", "rtrim", "substr"].iter().any(|f| name.eq_ignore_ascii_case(f)) {
+            let first = crate::core::sql_scan::split_top_level(inner, b',').first().map_or("", |a| a.trim());
+            return match self.kind(first) {
+                Typed::Known(oid) if family(oid) == Some(Family::Text) => Typed::Known(25),
                 _ => Typed::Uncertain,
             };
         }
         Typed::Uncertain
     }
-}
-
-/// `5`, `-5.5`, `TRUE`: a value whose spelling is its type.
-fn literal_type(value: &str) -> Option<i64> {
-    if value.eq_ignore_ascii_case("TRUE") || value.eq_ignore_ascii_case("FALSE") {
-        return Some(16);
-    }
-    let digits = value.strip_prefix('-').unwrap_or(value).trim_start();
-    let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
-    let all_digits = |t: &str| t.bytes().all(|b| b.is_ascii_digit());
-    if digits.is_empty() || !all_digits(whole) || !all_digits(fraction) || (whole.is_empty() && fraction.is_empty()) {
-        return None;
-    }
-    Some(if digits.contains('.') {
-        1700
-    } else if digits.parse::<i32>().is_ok() {
-        23
-    } else if digits.parse::<i64>().is_ok() {
-        20
-    } else {
-        1700
-    })
 }
 
 /// The results of a `CASE … END` that holds no other `CASE`: what follows
@@ -363,7 +350,11 @@ fn spelled_type(value: &str) -> Option<i64> {
     if concatenated(value).is_some() {
         return None;
     }
-    if let Some((_, name)) = crate::core::rql::expr::trailing_cast(value) {
+    if let Some((operand, name)) = crate::core::rql::expr::trailing_cast(value) {
+        // The cast is of the last operand alone in `a - b::date`.
+        if !is_one_term(operand) {
+            return None;
+        }
         // `a::int + 1` ends in no type's name.
         return name.chars().all(|c| c.is_alphanumeric() || " _()[],".contains(c)).then(|| known(name)).flatten();
     }
@@ -378,14 +369,30 @@ fn spelled_type(value: &str) -> Option<i64> {
         return known(inner[at + 2..].trim());
     }
     Some(match name.as_str() {
-        "lower" | "upper" | "btrim" | "ltrim" | "rtrim" | "substr" | "replace" | "md5" | "concat" | "concat_ws" | "left" | "right"
-        | "repeat" | "lpad" | "rpad" | "initcap" | "to_char" => 25,
+        "replace" | "md5" | "concat" | "concat_ws" | "left" | "right" | "repeat" | "lpad" | "rpad" | "initcap" | "to_char" => 25,
         "length" | "char_length" | "character_length" | "strpos" => 23,
         "count" => 20,
         "gen_random_uuid" => 2950,
         "now" => 1184,
         _ => return None,
     })
+}
+
+/// Whether a `::` after `text` casts all of it: a name, a constant, a call or
+/// a bracketed value, a cast of one of these. `::` binds tighter than every
+/// operator, so of `a - b` it casts `b`.
+fn is_one_term(text: &str) -> bool {
+    let text = text.trim();
+    if let Some((operand, name)) = crate::core::rql::expr::trailing_cast(text) {
+        return name.chars().all(|c| c.is_alphanumeric() || " _()[],".contains(c)) && is_one_term(operand);
+    }
+    if is_string(text) || is_column_name(text) || (!text.is_empty() && text.bytes().all(|b| b.is_ascii_digit() || b == b'.')) {
+        return true;
+    }
+    let Some(open) = text.find('(') else { return false };
+    let name = text[..open].trim();
+    (name.is_empty() || (is_column_name(name) && !name.eq_ignore_ascii_case("not")))
+        && crate::core::rql::expr::matching_paren(text, open) == Some(text.len() - 1)
 }
 
 fn mismatch(name: &str, to: i64, from: i64) -> String {
@@ -430,7 +437,7 @@ fn update_refusal(database: &Database, head: &str) -> Option<String> {
     }
     let scope = Scope { database, sources: Some(&sources), seen: Default::default() };
     judged.iter().find_map(|((name, to), value)| {
-        let Typed::Known(from) = scope.kind(value, false) else { return None };
+        let Typed::Known(from) = scope.kind(value) else { return None };
         (!assignable(from, *to)).then(|| mismatch(name, *to, from))
     })
 }
@@ -487,8 +494,15 @@ mod tests {
 
     #[test]
     fn the_type_a_spelling_fixes() {
-        for (v, oid) in [("s::int", 23), ("CAST(s AS numeric(10,2))", 1700), ("lower(s)", 25), ("length(s)", 23), ("count(*)", 20), ("x::timestamp with time zone", 1184)] {
+        for (v, oid) in [("s::int", 23), ("CAST(s AS numeric(10,2))", 1700), ("replace(s, 'a', 'b')", 25), ("length(s)", 23), ("count(*)", 20), ("x::timestamp with time zone", 1184), ("f(x)::int", 23), ("(a - b)::int", 23), ("s::text::int", 23), ("'5'::int", 23), ("t.\"S\"::date", 1082)] {
             assert_eq!(spelled_type(v), Some(oid), "{v}");
+        }
+        // A cast of the last operand is not the whole value's.
+        for v in [
+            "a - b::date", "s = 'x'::text", "d + 1::int", "j -> 'k'::text", "x = 1 and id = 1::int", "'1 day'::interval * 2::int",
+            "not (a)::text", "not a::text", "-b::text", "f(a) - (b)::date", "a::date - b::date", "lower(r)", "substr(b, 1, 2)",
+        ] {
+            assert_eq!(spelled_type(v), None, "{v}");
         }
         for v in ["s::int + 1", "'5'", "f(s)", "lower(s) || 'a'", "s::mood", "length(s) + length(t)", "(s)", "1"] {
             assert_eq!(spelled_type(v), None, "{v}");
@@ -501,15 +515,9 @@ mod tests {
         assert_eq!((items, sources), (vec!["a", "f(b, c)", "'k'"], Some("t WHERE a > 1")));
         assert_eq!(select_items("SELECT 'a' || 'b' LIMIT 1").unwrap(), (vec!["'a' || 'b'"], None));
         assert!(select_items("SELECT * FROM t").is_none() && select_items("WITH w AS (SELECT 1) SELECT 2").is_none());
-        for (v, oid) in [("5", 23), ("-5", 23), ("5000000000", 20), ("5.5", 1700), ("true", 16)] {
-            assert_eq!(literal_type(v), Some(oid), "{v}");
-        }
-        for v in ["'5'", "a5", "5a", "-", ".", "1e3", "null"] {
-            assert_eq!(literal_type(v), None, "{v}");
-        }
         assert_eq!(case_results("CASE WHEN a THEN 'x' WHEN b THEN f(c, d) ELSE NULL END"), Some(vec!["'x'", "f(c, d)", "NULL"]));
         assert_eq!(case_results("CASE WHEN a THEN CASE WHEN b THEN 1 END END"), None);
-        assert_eq!(settled(&[Typed::Literal, Typed::Literal]), Typed::Known(25));
+        assert_eq!(settled(&[Typed::Literal, Typed::Literal]), Typed::Uncertain);
         assert_eq!(settled(&[Typed::Literal, Typed::Known(23)]), Typed::Known(23));
         assert_eq!(settled(&[Typed::Known(20), Typed::Known(23)]), Typed::Known(20));
         assert_eq!(settled(&[Typed::Known(25), Typed::Known(23)]), Typed::Uncertain);
