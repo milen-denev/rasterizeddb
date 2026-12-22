@@ -334,7 +334,7 @@ pub(crate) fn rewrite(sql: &str, session: &Session) -> Result<Option<String>, (&
     // value. The two passes below each scan the text once per word they look
     // for (a dozen and more case-folding scans, ~1% of a native point
     // SELECT); one pass for every word first answers the common case.
-    if !SESSION_WORDS.is_match(sql) {
+    if !SESSION_WORDS.is_match(sql) && !asks_for_user(sql) {
         return Ok(None);
     }
     // `SHOW SESSIONS`: every connection, as `rdb_sessions` lists it.
@@ -349,6 +349,18 @@ pub(crate) fn rewrite(sql: &str, session: &Session) -> Result<Option<String>, (&
         Some(relations) => Ok(Some(rewrite_values(&relations, session)?.unwrap_or(relations))),
         None => rewrite_values(sql, session),
     }
+}
+
+/// Whether `sql` is a `SELECT` with no `FROM` naming `user`: there the bare
+/// word can only be the session's user, as PostgreSQL reads it everywhere
+/// (management tools ask `SELECT user`). Beside a `FROM` it stays a column's
+/// name, which this server lets a table use unquoted.
+fn asks_for_user(sql: &str) -> bool {
+    let head = sql.trim_start();
+    head.len() > 6
+        && head.as_bytes()[..6].eq_ignore_ascii_case(b"SELECT")
+        && !contains_ignore_ascii_case(head, b"from")
+        && contains_ignore_ascii_case(head, b"user")
 }
 
 /// Every word [`from_session_relations`] or [`rewrite_values`] looks for, or
@@ -939,7 +951,8 @@ fn rewrite_values(sql: &str, session: &Session) -> Result<Option<String>, (&'sta
     if !runs_now {
         return Ok(None);
     }
-    if !VALUE_WORDS.iter().any(|w| contains_ignore_ascii_case(sql, w.as_bytes()))
+    let bare_user = asks_for_user(sql);
+    if !bare_user && !VALUE_WORDS.iter().any(|w| contains_ignore_ascii_case(sql, w.as_bytes()))
     {
         return Ok(None);
     }
@@ -989,6 +1002,15 @@ fn rewrite_values(sql: &str, session: &Session) -> Result<Option<String>, (&'sta
         let call = next.starts_with('(');
         let replaced: Option<(String, usize)> = match (word.as_str(), call) {
             ("current_user" | "current_role", false) => Some((literal(session.user), j)),
+            // Not an alias given without AS: after SELECT, a comma, a
+            // parenthesis or an operator.
+            ("user", false)
+                if bare_user
+                    && (sql[..i].trim_end().ends_with(|c: char| "(,=<>|".contains(c))
+                        || previous_word(sql, i).is_some_and(|w| w.eq_ignore_ascii_case("SELECT"))) =>
+            {
+                Some((literal(session.user), j))
+            }
             ("session_user", false) => Some((literal(session.session_user), j)),
             (f, true) if session.acl.is_some() && PRIVILEGE_FUNCTIONS.contains(&f) => {
                 let open = j + gap;
@@ -1212,6 +1234,11 @@ mod tests {
             run("SELECT current_user, current_database()").unwrap().as_deref(),
             Some("SELECT 'alice' AS \"current_user\", 'shop' AS \"current_database\"")
         );
+        assert_eq!(run("SELECT user").unwrap().as_deref(), Some("SELECT 'alice' AS \"user\""));
+        assert_eq!(run("select version(), USER").unwrap().map(|s| s.contains("'alice' AS \"user\"")), Some(true));
+        for column in ["SELECT user FROM t", "SELECT u.user FROM u", "SELECT 1 AS user", "SELECT 'a user'", "SELECT 1 user"] {
+            assert_eq!(run(column).unwrap(), None, "{column}");
+        }
         assert_eq!(
             run("SELECT current_setting('server_version_num')::int >= 90000").unwrap().as_deref(),
             Some("SELECT '170000'::int >= 90000")

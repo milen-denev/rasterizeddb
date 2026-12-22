@@ -20688,7 +20688,7 @@ fn format_column_text_inner(db_type: DbType, bytes: &[u8]) -> Option<String> {
             let mut out = Vec::with_capacity(29);
             crate::core::value_codec::format_timestamp_us_into(us, &mut out);
             if db_type == DbType::DATETIME {
-                out.extend_from_slice(b"+00");
+                crate::core::value_codec::push_utc_offset(&mut out);
             }
             String::from_utf8(out).ok()?
         }

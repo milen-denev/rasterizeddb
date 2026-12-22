@@ -75,13 +75,15 @@ impl ColumnDefault {
     pub fn into_vec(&self) -> Vec<u8> {
         let mut out = vec![0u8; COLUMN_DEFAULT_SIZE as usize];
 
-        let filtered: String = self
-            .column
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
-        let name = filtered.as_bytes();
-        let name_len = name.len().min(128);
+        // The column's name as the schema keeps it (`SchemaField::into_vec`):
+        // UTF-8, cut only at a character boundary within 128 bytes. Filtered
+        // to ASCII letters and digits, as it was, the default of `naïve`
+        // was recorded for `nave` and the column silently had none.
+        let name = self.column.as_bytes();
+        let mut name_len = name.len().min(128);
+        while !self.column.is_char_boundary(name_len) {
+            name_len -= 1;
+        }
         out[..name_len].copy_from_slice(&name[..name_len]);
 
         let expression = self.expression.as_bytes();
@@ -893,6 +895,22 @@ mod tests {
             identity: None,
         };
         assert_eq!(ColumnDefault::from_vec(&entry.into_vec()).unwrap(), entry);
+    }
+
+    /// The record names its column exactly, or the column has no default.
+    #[test]
+    fn a_record_keeps_a_name_beyond_ascii_letters() {
+        for name in ["naïve", "Va]l", "日本", "first name", "a-b"] {
+            let entry = ColumnDefault {
+                column: name.to_string(),
+                expression: "7".to_string(),
+                is_deleted: false,
+                identity: None,
+            };
+            assert_eq!(ColumnDefault::from_vec(&entry.into_vec()).unwrap().column, name);
+        }
+        let long = ColumnDefault { column: "é".repeat(100), expression: "7".to_string(), is_deleted: false, identity: None };
+        assert_eq!(ColumnDefault::from_vec(&long.into_vec()).unwrap().column, "é".repeat(64), "cut inside a character");
     }
 
     /// A column whose name merely contains the keyword is not a DEFAULT clause.
