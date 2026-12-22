@@ -13,6 +13,8 @@
 //!            tag 3 list     n u64, (len u32, bytes)*
 //!            tag 4 set      n u64, (len u32, bytes)*
 //!            tag 5 zset     n u64, (len u32, member, score f64)*
+//!            tag 6 hash     n u64, (len u32, field, len u32, value, at u64)*
+//!                           with fields that expire: at 0 is one that does not
 //! ```
 //!
 //! Little-endian throughout, like the engine's other files.
@@ -50,6 +52,9 @@ const TAG_HASH: u8 = 2;
 const TAG_LIST: u8 = 3;
 const TAG_SET: u8 = 4;
 const TAG_ZSET: u8 = 5;
+/// A hash some of whose fields have a lifetime. A server older than this tag
+/// refuses the file rather than load the fields as lasting ones.
+const TAG_HASH_DEADLINES: u8 = 6;
 
 /// A writer that keeps the running CRC of what passed through it.
 struct Crc<W: Write> {
@@ -85,6 +90,15 @@ fn encode(out: &mut Vec<u8>, slot: &Slot) {
         Value::Int(n) => {
             out.push(TAG_INTEGER);
             out.extend_from_slice(&n.to_le_bytes());
+        }
+        Value::Hash(map) if map.has_deadlines() => {
+            out.push(TAG_HASH_DEADLINES);
+            out.extend_from_slice(&(map.len() as u64).to_le_bytes());
+            for (f, v) in map.iter() {
+                put_bytes(out, f);
+                put_bytes(out, v);
+                out.extend_from_slice(&map.deadline(f).unwrap_or(0).to_le_bytes());
+            }
         }
         Value::Hash(map) => {
             out.push(TAG_HASH);
@@ -248,13 +262,19 @@ fn decode<R: Read>(r: &mut Reader<R>) -> Option<Slot> {
     Some(match tag {
         TAG_STRING => Slot::string(&key, &r.bytes()?, expires_at),
         TAG_INTEGER => Slot::with_value(&key, Value::Int(r.u64()? as i64), expires_at),
-        TAG_HASH => {
+        TAG_HASH | TAG_HASH_DEADLINES => {
             let n = r.u64()?;
             let mut map = HashVal::with_capacity(cap(n));
             for _ in 0..n {
                 let f = r.bytes()?;
                 let v = r.bytes()?;
                 map.insert(&f, &v);
+                if tag == TAG_HASH_DEADLINES {
+                    let at = r.u64()?;
+                    if at != 0 {
+                        map.set_deadline(&f, at);
+                    }
+                }
             }
             Slot::with_value(&key, Value::Hash(Box::new(map)), expires_at)
         }

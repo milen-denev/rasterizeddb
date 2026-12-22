@@ -561,8 +561,12 @@ fn generate_series(args: &[String], alias: &str) -> Result<Computed, String> {
             }
             let Value::Data { bytes, .. } = &v else { break };
             let us = i64::from_le_bytes(bytes.as_slice().try_into().map_err(|_| "a timestamp could not be read")?);
-            let text = crate::core::value_codec::format_timestamp_us(us);
-            rows.push(vec![format!("'{text}{}'", if without_zone { "" } else { "+00" })]);
+            let text = if without_zone {
+                crate::core::value_codec::format_timestamp_us(us)
+            } else {
+                crate::core::value_codec::format_timestamptz_us(us)
+            };
+            rows.push(vec![format!("'{text}'")]);
             v = crate::core::rql::expr::arith(&v, ArithOp::Add, step)?;
         }
         let (t, s) = if without_zone { (DbType::DATETIME, "TIMESTAMP") } else { (DbType::DATETIME, "TIMESTAMPTZ") };

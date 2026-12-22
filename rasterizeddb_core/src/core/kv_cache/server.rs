@@ -32,6 +32,7 @@ pub fn run_as<O: Reply>(spec: &Spec, handle: &KvCacheHandle, db: usize, args: &[
         Info => info(handle, args, out, process_admin),
         Config => config(handle, args, out, process_admin),
         Command => command(args, out),
+        SlowLog => slowlog(args, out),
         LastSave => out.int(handle.inner().last_save.load(Ordering::Relaxed) as i64),
         FlushAll => {
             match args.get(1) {
@@ -94,6 +95,49 @@ pub(crate) fn move_key<O: Reply>(
     out.int(1);
 }
 
+/// `SLOWLOG`: no log of slow commands is kept, so it is an empty one. Tools
+/// show it as such, where an unknown command stops their page.
+fn slowlog<O: Reply>(args: &[&[u8]], out: &mut O) {
+    let sub = args[1];
+    if eq(sub, b"GET") && args.len() <= 3 {
+        match args.get(2).map(|n| parse_int(n)) {
+            Some(None) => out.err(&super::KvError::NotInteger),
+            Some(Some(n)) if n < -1 => out.error("ERR count should be greater than or equal to -1"),
+            _ => out.array(0),
+        }
+    } else if eq(sub, b"LEN") && args.len() == 2 {
+        out.int(0)
+    } else if eq(sub, b"RESET") && args.len() == 2 {
+        out.ok()
+    } else {
+        out.error(&format!(
+            "ERR unknown subcommand or wrong number of arguments for '{}'. Try SLOWLOG HELP.",
+            String::from_utf8_lossy(sub)
+        ))
+    }
+}
+
+/// Seconds of CPU time this process has used, in the kernel and outside it.
+#[cfg(unix)]
+fn cpu_seconds() -> Option<(f64, f64)> {
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: `getrusage` fills the struct it is given and keeps no pointer
+    // to it; zeroed is a valid value of it.
+    let usage = unsafe {
+        if libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) != 0 {
+            return None;
+        }
+        usage.assume_init()
+    };
+    let seconds = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+    Some((seconds(usage.ru_stime), seconds(usage.ru_utime)))
+}
+
+#[cfg(not(unix))]
+fn cpu_seconds() -> Option<(f64, f64)> {
+    None
+}
+
 /// `CONFIG GET` parameters that are the process's: every database's store
 /// is bounded and saved by them.
 const PROCESS_PARAMETERS: [&str; 3] = ["maxmemory", "maxmemory-policy", "save"];
@@ -125,6 +169,7 @@ fn info<O: Reply>(handle: &KvCacheHandle, args: &[&[u8]], out: &mut O, process_a
         }
     }
 
+    let peak = inner.stats.note_memory(totals.used);
     let mut text = String::new();
     let uptime = inner.started.elapsed().as_secs();
     if want("server") && !process_admin {
@@ -163,19 +208,22 @@ fn info<O: Reply>(handle: &KvCacheHandle, args: &[&[u8]], out: &mut O, process_a
     if want("memory") && !process_admin {
         let _ = write!(
             text,
-            "# Memory\r\nused_memory:{}\r\nused_memory_human:{}\r\n\
-             mem_accounting:estimated per key; see MEMORY USAGE\r\n\r\n",
+            "# Memory\r\nused_memory:{}\r\nused_memory_human:{}\r\nused_memory_peak:{peak}\r\n\
+             used_memory_peak_human:{}\r\nmem_accounting:estimated per key; see MEMORY USAGE\r\n\r\n",
             totals.used,
             human_bytes(totals.used),
+            human_bytes(peak),
         );
     } else if want("memory") {
         let max = max_memory();
         let _ = write!(
             text,
-            "# Memory\r\nused_memory:{}\r\nused_memory_human:{}\r\nmaxmemory:{max}\r\nmaxmemory_human:{}\r\n\
+            "# Memory\r\nused_memory:{}\r\nused_memory_human:{}\r\nused_memory_peak:{peak}\r\n\
+             used_memory_peak_human:{}\r\nmaxmemory:{max}\r\nmaxmemory_human:{}\r\n\
              maxmemory_policy:{}\r\nmem_accounting:estimated per key; see MEMORY USAGE\r\n\r\n",
             totals.used,
             human_bytes(totals.used),
+            human_bytes(peak),
             human_bytes(max),
             eviction_policy().name(),
         );
@@ -212,10 +260,11 @@ fn info<O: Reply>(handle: &KvCacheHandle, args: &[&[u8]], out: &mut O, process_a
         let _ = write!(
             text,
             "# Stats\r\ntotal_connections_received:{}\r\ntotal_commands_processed:{}\r\n\
-             rejected_connections:{}\r\nexpired_keys:{}\r\nevicted_keys:{}\r\nkeyspace_hits:{}\r\n\
+             instantaneous_ops_per_sec:{}\r\nrejected_connections:{}\r\nexpired_keys:{}\r\nevicted_keys:{}\r\nkeyspace_hits:{}\r\n\
              keyspace_misses:{}\r\npubsub_channels:{}\r\npubsub_patterns:{}\r\n\r\n",
             inner.stats.connections_total.load(Ordering::Relaxed),
             inner.stats.commands(),
+            inner.stats.ops_per_sec.load(Ordering::Relaxed),
             inner.stats.rejected.load(Ordering::Relaxed),
             totals.expired,
             totals.evicted,
@@ -228,6 +277,13 @@ fn info<O: Reply>(handle: &KvCacheHandle, args: &[&[u8]], out: &mut O, process_a
     if want("replication") {
         text.push_str("# Replication\r\nrole:master\r\nconnected_slaves:0\r\n\r\n");
     }
+    // The process's, not one database's.
+    if want("cpu")
+        && process_admin
+        && let Some((sys, user)) = cpu_seconds()
+    {
+        let _ = write!(text, "# CPU\r\nused_cpu_sys:{sys:.6}\r\nused_cpu_user:{user:.6}\r\n\r\n");
+    }
     if want("keyspace") {
         text.push_str("# Keyspace\r\n");
         for (d, s) in per_db {
@@ -235,7 +291,13 @@ fn info<O: Reply>(handle: &KvCacheHandle, args: &[&[u8]], out: &mut O, process_a
         }
         text.push_str("\r\n");
     }
-    out.verbatim(text.trim_end_matches("\r\n"));
+    // Every line ends in CRLF, the last one too: `redis-cli --stat` reads each
+    // to its end. The blank line between sections is not sent after the last.
+    text.truncate(text.trim_end_matches("\r\n").len());
+    if !text.is_empty() {
+        text.push_str("\r\n");
+    }
+    out.verbatim(&text);
 }
 
 /// The `CONFIG GET` parameters and their current values.
@@ -444,9 +506,10 @@ fn command<O: Reply>(args: &[&[u8]], out: &mut O) {
             }
         }
     } else if eq(sub, b"DOCS") {
-        // No docs are shipped. An empty map is the documented answer for
-        // names it has none for, and is what `redis-cli` handles.
-        out.map(0)
+        // No docs are shipped, and an empty map is taken for all there is:
+        // `redis-cli` then prints nothing for HELP. Refused as by a server
+        // older than the subcommand, it uses the help it brings itself.
+        out.error("ERR unknown subcommand 'DOCS'. Try COMMAND HELP.")
     } else if eq(sub, b"GETKEYS") {
         let Some(name) = args.get(2) else {
             return out.error("ERR wrong number of arguments for 'command|getkeys' command");

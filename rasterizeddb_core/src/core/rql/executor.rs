@@ -3281,6 +3281,7 @@ pub async fn substitute_in_subqueries(
 
     // A subquery in value position resolves to a constant, which the select
     // list then treats exactly like a written literal.
+    let mut scalars_replaced = false;
     for _ in 0..MAX_SUBQUERIES {
         let Some(found) = subquery::find_scalar_subquery(&current) else {
             break;
@@ -3389,6 +3390,15 @@ pub async fn substitute_in_subqueries(
             literal,
             &current[found.end..]
         );
+        scalars_replaced = true;
+    }
+    // `attnum = ANY((SELECT conkey …)::int2[])`, pgAdmin's primary key query,
+    // is now `ANY('{1}'::int2[])`: read as the array literal it is, which the
+    // pass over the statement as written could not see yet.
+    if scalars_replaced
+        && let Some(text) = crate::core::sql_scan::quantified_array_casts(&current)
+    {
+        current = text;
     }
 
     for _ in 0..MAX_SUBQUERIES {
@@ -7646,8 +7656,8 @@ fn retype_value(source: &RetypeSource, target: &RetypeTarget) -> Result<Vec<u8>,
         // A timestamp's day, its time of day dropped, as `timestamp::date`.
         RetypeTarget::Date => match source {
             RetypeSource::Text(ts) => {
-                let day = ts.split(' ').next().unwrap_or(ts);
-                crate::core::value_codec::encode_literal(&DbType::DATE, day)
+                // Whole: its era, ` BC`, comes after the time.
+                crate::core::value_codec::encode_literal(&DbType::DATE, ts)
                     .ok_or_else(|| format!("invalid input syntax for type date: \"{ts}\""))
             }
             _ => Err("internal error: only a timestamp converts to a date here".to_string()),

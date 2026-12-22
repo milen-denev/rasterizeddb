@@ -107,9 +107,53 @@ pub(crate) fn qualify(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>
 /// need the schema, and the derived table a list becomes has the columns
 /// a subquery may name. `None` when neither changes `sql`.
 pub(crate) fn qualify_in(database: &crate::core::database::Database, sql: &str) -> Option<String> {
+    // A partitioned table's own rows are none, so its `ONLY` is not dropped.
+    let whole = without_only(sql, &|name: &str| database.declared_partitions.contains(name));
+    let sql = whole.as_deref().unwrap_or(sql);
     let listed = crate::core::rql::table_column_lists::rewrite_in(database, sql);
     let sql_now = listed.as_deref().unwrap_or(sql);
-    qualify_columns_in(database, sql_now).or(listed)
+    qualify_columns_in(database, sql_now).or(listed).or(whole)
+}
+
+/// `FROM ONLY t`, `JOIN ONLY (t)`, as `t`: only a partitioned table
+/// (`has_children`) has rows that are not its own. A dump tool reads every
+/// table so, and `ONLY` was taken for the table's name. `None` when there is
+/// none; an UPDATE's and a DELETE's target is left as it was.
+fn without_only(sql: &str, has_children: &dyn Fn(&str) -> bool) -> Option<String> {
+    use crate::core::rql::lock_set::{is_kw, relation_span_at, tokens_spanned, Tok};
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"only") {
+        return None;
+    }
+    let (toks, spans) = tokens_spanned(sql);
+    let mut cuts: Vec<std::ops::Range<usize>> = Vec::new();
+    for i in 1..toks.len() {
+        let after = is_kw(&toks[i - 1], "JOIN")
+            || toks[i - 1] == Tok::Punct(',')
+            || is_kw(&toks[i - 1], "FROM") && !(i > 1 && is_kw(&toks[i - 2], "DELETE"));
+        if !(is_kw(&toks[i], "ONLY") && after) {
+            continue;
+        }
+        let paren = toks.get(i + 1) == Some(&Tok::Punct('('));
+        let Some((name, first, next)) = relation_span_at(&toks, if paren { i + 2 } else { i + 1 }) else { continue };
+        if has_children(&name) || paren && toks.get(next) != Some(&Tok::Punct(')')) {
+            continue;
+        }
+        cuts.push(spans[i].start..spans[first].start);
+        if paren {
+            cuts.push(spans[next].clone());
+        }
+    }
+    if cuts.is_empty() {
+        return None;
+    }
+    let mut out = String::with_capacity(sql.len());
+    let mut at = 0;
+    for cut in cuts {
+        out.push_str(&sql[at..cut.start]);
+        at = cut.end;
+    }
+    out.push_str(&sql[at..]);
+    Some(out)
 }
 
 fn qualify_columns_in(database: &crate::core::database::Database, sql: &str) -> Option<String> {
@@ -577,6 +621,27 @@ mod tests {
             Some(cols.iter().map(|c| c.to_string()).collect())
         };
         qualify(sql, &columns)
+    }
+
+    /// Mutation caught: a partitioned table's `ONLY` dropped (its rows would
+    /// appear), a write's target or a `FETCH … ONLY` cut.
+    #[test]
+    fn only_before_a_plain_table_says_nothing() {
+        let cut = |sql: &str| without_only(sql, &|name: &str| name == "parent");
+        assert_eq!(cut("SELECT a FROM ONLY public.\"Mixed Case\"").as_deref(), Some("SELECT a FROM public.\"Mixed Case\""));
+        assert_eq!(
+            cut("SELECT 1 FROM only (t) x JOIN ONLY u ON true, ONLY w").as_deref(),
+            Some("SELECT 1 FROM t x JOIN u ON true, w")
+        );
+        for kept in [
+            "SELECT 1 FROM ONLY parent",
+            "DELETE FROM ONLY t",
+            "UPDATE ONLY t SET a = 1",
+            "SELECT 1 FROM t FETCH FIRST 5 ROWS ONLY",
+            "SELECT 'FROM ONLY t', \"only\" FROM t",
+        ] {
+            assert_eq!(cut(kept), None, "{kept}");
+        }
     }
 
     #[test]

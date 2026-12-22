@@ -1047,11 +1047,11 @@ fn push_text_param_literal(out: &mut String, oid: i32, text: &str) {
             // A `timestamptz` keeps an explicit `+00` (`zone_free_timestamp_literals`
             // says why): into a text column it is shown as PostgreSQL shows it.
             let rendered = us.map(|us| {
-                let mut t = crate::core::value_codec::format_timestamp_us(us);
                 if oid == OID_TIMESTAMPTZ {
-                    t.push_str("+00");
+                    crate::core::value_codec::format_timestamptz_us(us)
+                } else {
+                    crate::core::value_codec::format_timestamp_us(us)
                 }
-                t
             });
             match rendered {
                 Some(t) if crate::core::value_codec::parse_timestamp_us(&t) == us => push_quoted_literal(out, &t),
@@ -1594,27 +1594,7 @@ fn decode_numeric(raw: &[u8]) -> Result<String, String> {
 
 /// Renders microseconds-since-Unix-epoch as `YYYY-MM-DD HH:MM:SS[.ffffff]`.
 pub fn format_timestamp_us(us: i64) -> String {
-    let secs = us.div_euclid(1_000_000);
-    let frac = us.rem_euclid(1_000_000);
-    let days = secs.div_euclid(86_400);
-    let tod = secs.rem_euclid(86_400);
-    let (y, m, d) = civil_from_days(days);
-    let base = format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        y,
-        m,
-        d,
-        tod / 3600,
-        (tod % 3600) / 60,
-        tod % 60
-    );
-    if frac == 0 {
-        base
-    } else {
-        format!("{}.{:06}", base, frac)
-            .trim_end_matches('0')
-            .to_string()
-    }
+    crate::core::value_codec::format_timestamp_us(us)
 }
 
 fn format_time_us(us: i64) -> String {

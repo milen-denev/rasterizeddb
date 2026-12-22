@@ -14,7 +14,8 @@
 //! peer that applies it gets the same answer whenever it runs:
 //!
 //! - a relative lifetime (`EX`, `PX`, `EXPIRE`, `SETEX`, `GETEX` …) becomes
-//!   the absolute one the write left on the key: `SET … PXAT`, `PEXPIREAT`;
+//!   the absolute one the write left on the key: `SET … PXAT`, `PEXPIREAT`,
+//!   and on hash fields `HPEXPIREAT`;
 //! - `SPOP` becomes `SREM` of the members it took, `ZPOPMIN`/`ZPOPMAX` a
 //!   `ZREM`;
 //! - `INCRBYFLOAT` becomes `SET` of its result, `HINCRBYFLOAT` an `HSET`;
@@ -64,6 +65,10 @@ use crate::replication::protocol::KV_FORMAT_V1;
 
 const ENTRY_COMMAND: u8 = 1;
 const ENTRY_GROUP: u8 = 2;
+
+/// Reads a lifetime as a write left it: a key's, or with a field that hash
+/// field's own ([`Pinned::lifetime`]).
+pub type Lifetime<'a> = &'a mut dyn FnMut(&[u8], Option<&[u8]>) -> Option<u64>;
 
 /// One command to ship: its name and arguments.
 pub type Effect = Vec<Vec<u8>>;
@@ -186,8 +191,8 @@ fn decimal(n: u64) -> Vec<u8> {
 }
 
 /// `key` holds `value` now, with whatever lifetime the write left on it.
-fn string_with_lifetime(key: &[u8], value: &[u8], ttl: &mut dyn FnMut(&[u8]) -> Option<u64>) -> Effect {
-    match ttl(key) {
+fn string_with_lifetime(key: &[u8], value: &[u8], ttl: Lifetime<'_>) -> Effect {
+    match ttl(key, None) {
         // Written with a lifetime that has already run out: what is left is
         // no key.
         None => named(b"DEL", &[key]),
@@ -197,8 +202,8 @@ fn string_with_lifetime(key: &[u8], value: &[u8], ttl: &mut dyn FnMut(&[u8]) -> 
 }
 
 /// `key`'s lifetime is now whatever the write left on it.
-fn lifetime_of(key: &[u8], ttl: &mut dyn FnMut(&[u8]) -> Option<u64>) -> Effect {
-    match ttl(key) {
+fn lifetime_of(key: &[u8], ttl: Lifetime<'_>) -> Effect {
+    match ttl(key, None) {
         None => named(b"DEL", &[key]),
         Some(0) => named(b"PERSIST", &[key]),
         Some(at) => named(b"PEXPIREAT", &[key, &decimal(at)]),
@@ -250,12 +255,52 @@ fn popped_members(reply: &Item) -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// What `HEXPIRE` and its kin, or `HPERSIST`, did: the absolute lifetimes they
+/// left, the lifetimes they took, and the fields a time already past removed.
+fn field_lifetimes(args: &[&[u8]], reply: &Item, ttl: Lifetime<'_>) -> Vec<Effect> {
+    let Item::Array(codes) = reply else { return Vec::new() };
+    let fields = &args[args.len().saturating_sub(codes.len())..];
+    let (mut lasting, mut removed): (Vec<&[u8]>, Vec<&[u8]>) = (Vec::new(), Vec::new());
+    let mut timed: Vec<(u64, Vec<&[u8]>)> = Vec::new();
+    for (&field, code) in fields.iter().zip(codes) {
+        match code {
+            Item::Int(1) => match ttl(args[1], Some(field)) {
+                None => lasting.push(field),
+                // One command leaves one time.
+                Some(at) => match timed.iter_mut().find(|(t, _)| *t == at) {
+                    Some((_, fields)) => fields.push(field),
+                    None => timed.push((at, vec![field])),
+                },
+            },
+            Item::Int(2) => removed.push(field),
+            _ => {}
+        }
+    }
+    let mut shipped = Vec::new();
+    if !removed.is_empty() {
+        let mut effect = named(b"HDEL", &[args[1]]);
+        effect.extend(removed.iter().map(|f| f.to_vec()));
+        shipped.push(effect);
+    }
+    if !lasting.is_empty() {
+        let mut effect = named(b"HPERSIST", &[args[1], b"FIELDS", &decimal(lasting.len() as u64)]);
+        effect.extend(lasting.iter().map(|f| f.to_vec()));
+        shipped.push(effect);
+    }
+    for (at, fields) in timed {
+        let mut effect = named(b"HPEXPIREAT", &[args[1], &decimal(at), b"FIELDS", &decimal(fields.len() as u64)]);
+        effect.extend(fields.iter().map(|f| f.to_vec()));
+        shipped.push(effect);
+    }
+    shipped
+}
+
 /// What a write command did, as the commands that make a peer do the same.
 ///
 /// `reply` is what the command answered; `ttl` reads a key's lifetime as the
 /// command left it, under the locks it ran under (see [`Pinned::live_expiry`]).
 /// Empty when the command wrote nothing.
-pub fn effects(spec: &Spec, args: &[&[u8]], reply: &Item, ttl: &mut dyn FnMut(&[u8]) -> Option<u64>) -> Vec<Effect> {
+pub fn effects(spec: &Spec, args: &[&[u8]], reply: &Item, ttl: Lifetime<'_>) -> Vec<Effect> {
     use Cmd::*;
     if matches!(reply, Item::Error(_)) || !spec.is(WRITE) {
         return Vec::new();
@@ -320,10 +365,18 @@ pub fn effects(spec: &Spec, args: &[&[u8]], reply: &Item, ttl: &mut dyn FnMut(&[
         HSetNx if positive => vec![named(b"HSET", &[args[1], args[2], args[3]])],
         HDel if positive => verbatim(),
         HIncrBy if int.is_some() => verbatim(),
+        // `HSET` takes the field's lifetime away, which the increment kept.
         HIncrByFloat => match bulk {
-            Some(value) => vec![named(b"HSET", &[args[1], args[2], value])],
+            Some(value) => {
+                let mut shipped = vec![named(b"HSET", &[args[1], args[2], value])];
+                if let Some(at) = ttl(args[1], Some(args[2])) {
+                    shipped.push(named(b"HPEXPIREAT", &[args[1], &decimal(at), b"FIELDS", b"1", args[2]]));
+                }
+                shipped
+            }
             None => none(),
         },
+        HExpire | HPExpire | HExpireAt | HPExpireAt | HPersist => field_lifetimes(args, reply, ttl),
 
         LPush | RPush if int.is_some() => verbatim(),
         LPushX | RPushX | LRem | LInsert if positive => verbatim(),
@@ -564,7 +617,7 @@ fn run_locked<O: Observed>(
         let mark = out.mark();
         commands::run(spec, &mut Direct::new(store), args, out);
         if let Some(reply) = out.reply_since(mark) {
-            then(&effects(spec, args, &reply, &mut |_| None));
+            then(&effects(spec, args, &reply, &mut |_, _| None));
         }
         return;
     }
@@ -576,7 +629,7 @@ fn run_locked<O: Observed>(
     let mark = out.mark();
     commands::run(spec, &mut pinned, args, out);
     if let Some(reply) = out.reply_since(mark) {
-        let shipped = effects(spec, args, &reply, &mut |key| pinned.live_expiry(key));
+        let shipped = effects(spec, args, &reply, &mut |key, field| pinned.lifetime(key, field));
         then(&shipped);
     }
     drop(pinned);
@@ -623,7 +676,7 @@ pub fn bpop_attempt<O: Observed>(
     let answered = commands::bpop_attempt(spec, &mut pinned, args, out);
     if answered {
         if let Some(reply) = out.reply_since(mark) {
-            let shipped = effects(spec, args, &reply, &mut |key| pinned.live_expiry(key));
+            let shipped = effects(spec, args, &reply, &mut |key, field| pinned.lifetime(key, field));
             append(replication, db, &shipped);
         }
     }
@@ -992,7 +1045,7 @@ mod tests {
                 let mark = out.mark();
                 if commands::bpop_attempt(spec, &mut pinned, &args, &mut out) {
                     let reply = out.reply_since(mark).expect("a reply");
-                    shipped = effects(spec, &args, &reply, &mut |k| pinned.live_expiry(k));
+                    shipped = effects(spec, &args, &reply, &mut |k, f| pinned.lifetime(k, f));
                 }
             } else {
                 run_locked(store, spec, &args, &mut out, |e| shipped = e.to_vec());
@@ -1194,6 +1247,8 @@ mod tests {
             &["LPOP", "l"],
             &["DEL", "b"],
             &["HSET", "h", "f", "v"],
+            // A field's lifetime ships as the absolute time it left.
+            &["HEXPIRE", "h", "1000", "FIELDS", "1", "f"],
         ];
         for args in writes {
             let (_, shipped) = ship(&origin, args, false);
@@ -1219,6 +1274,7 @@ mod tests {
             &["LRANGE", "l", "0", "-1"],
             &["HGETALL", "h"],
             &["PEXPIRETIME", "a"],
+            &["HPEXPIRETIME", "h", "FIELDS", "1", "f"],
         ] {
             let (mut a, mut b) = (read(&origin, check), read(peer_store, check));
             if let (Item::Array(x), Item::Array(y)) = (&mut a, &mut b) {

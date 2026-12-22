@@ -1178,7 +1178,8 @@ impl Conn {
                         r.bulk(&c);
                     }
                 } else if eq(sub, b"NUMSUB") {
-                    r.map(args.len() - 2);
+                    // A flat array in RESP3 too, unlike other pairs.
+                    r.array((args.len() - 2) * 2);
                     for c in &args[2..] {
                         r.bulk(c);
                         r.int(pubsub.numsub(c) as i64);
@@ -1466,7 +1467,7 @@ impl Conn {
             }
             if capture && spec.is(WRITE) {
                 if let Some((reply, _)) = super::repl::parse_reply(&r.out[mark..]) {
-                    shipped.extend(super::repl::effects(spec, &refs, &reply, &mut |key| pinned.live_expiry(key)));
+                    shipped.extend(super::repl::effects(spec, &refs, &reply, &mut |key, field| pinned.lifetime(key, field)));
                 }
             }
         }

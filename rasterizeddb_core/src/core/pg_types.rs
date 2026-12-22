@@ -680,8 +680,11 @@ pub fn format_bit_string(bytes: &[u8]) -> Option<String> {
 /// A timestamp is accepted too and its time of day dropped, because that is
 /// what an assignment to a `DATE` column does in PostgreSQL and a client
 /// sending `'2026-08-26 00:00:00'` for a date should not be an error.
+///
+/// ` BC` at the end is the era (`'0044-03-15 BC'`). It was dropped with the
+/// time of day, so 4713 BC was stored as the year 4713.
 pub fn parse_date(text: &str) -> Option<i32> {
-    let text = text.trim();
+    let (text, bc) = crate::core::value_codec::split_era(text.trim());
     let date_part = text.split([' ', 'T']).next()?;
     let mut parts = date_part.split('-');
     // A leading `-` is a BC year; the split then yields an empty first field.
@@ -690,7 +693,7 @@ pub fn parse_date(text: &str) -> Option<i32> {
         other => (false, other),
     };
     let year: i64 = first.parse().ok()?;
-    let year = if negative { -year } else { year };
+    let year = crate::core::value_codec::year_of_era(if negative { -year } else { year }, bc)?;
     let month: u32 = parts.next()?.parse().ok()?;
     let day: u32 = parts.next()?.parse().ok()?;
     if parts.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
@@ -701,13 +704,16 @@ pub fn parse_date(text: &str) -> Option<i32> {
         return None;
     }
     let days = days_from_civil(year, month, day);
+    // PostgreSQL's first day is 4714-11-24 BC.
+    if bc && days < MIN_TIMESTAMP_US / 86_400_000_000 {
+        return None;
+    }
     i32::try_from(days - PG_EPOCH_DAYS as i64).ok()
 }
 
 pub fn format_date(bytes: &[u8]) -> Option<String> {
     let days = be_i32(bytes, 0)?;
-    let (year, month, day) = civil_from_days(days as i64 + PG_EPOCH_DAYS as i64);
-    Some(format!("{:04}-{:02}-{:02}", year, month, day))
+    Some(crate::core::value_codec::format_day(days as i64 + PG_EPOCH_DAYS as i64))
 }
 
 /// Parses `HH:MM[:SS[.ffffff]]` into microseconds since midnight.

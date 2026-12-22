@@ -148,7 +148,7 @@ statement as its command alone (`KV SET <redacted>`). A key such as
 
 ## Commands
 
-157 commands across every core type, plus `SWAPDB`, which is recognised and
+167 commands across every core type, plus `SWAPDB`, which is recognised and
 answered with an error:
 
 - **Strings:** `GET SET (NX XX GET EX PX EXAT PXAT KEEPTTL) SETNX SETEX PSETEX GETSET GETDEL GETEX
@@ -158,7 +158,8 @@ answered with an error:
   EXPIRETIME PEXPIRETIME PERSIST TYPE RENAME RENAMENX COPY KEYS SCAN DBSIZE RANDOMKEY
   OBJECT MEMORY MOVE`
 - **Hashes:** `HSET HSETNX HMSET HGET HMGET HGETALL HDEL HEXISTS HLEN HKEYS HVALS HINCRBY
-  HINCRBYFLOAT HSTRLEN HRANDFIELD HSCAN`
+  HINCRBYFLOAT HSTRLEN HRANDFIELD HSCAN HEXPIRE HPEXPIRE HEXPIREAT HPEXPIREAT (NX XX GT LT)
+  HTTL HPTTL HEXPIRETIME HPEXPIRETIME HPERSIST`
 - **Lists:** `LPUSH RPUSH LPUSHX RPUSHX LPOP RPOP LLEN LRANGE LINDEX LSET LREM LTRIM LINSERT LPOS
   LMOVE RPOPLPUSH BLPOP BRPOP BLMOVE BRPOPLPUSH`
 - **Sets:** `SADD SREM SMEMBERS SISMEMBER SMISMEMBER SCARD SPOP SRANDMEMBER SINTER SINTERSTORE
@@ -172,8 +173,14 @@ answered with an error:
 - **Transactions:** `MULTI EXEC DISCARD WATCH UNWATCH`
 - **Connection:** `PING ECHO AUTH HELLO (RESP2 and RESP3) SELECT (16 databases) QUIT RESET
   CLIENT (ID SETNAME GETNAME SETINFO INFO LIST REPLY)`
-- **Server:** `INFO CONFIG (GET SET RESETSTAT) COMMAND (COUNT LIST INFO DOCS GETKEYS) SAVE BGSAVE
-  LASTSAVE FLUSHDB FLUSHALL TIME`
+- **Server:** `INFO CONFIG (GET SET RESETSTAT) COMMAND (COUNT LIST INFO GETKEYS) SAVE BGSAVE
+  LASTSAVE FLUSHDB FLUSHALL TIME SLOWLOG (GET LEN RESET)`
+
+No log of slow commands is kept, so `SLOWLOG GET` is always an empty list.
+`COMMAND DOCS` is refused, and `redis-cli` then shows the help it brings
+itself. `INFO` reports the peak memory (`used_memory_peak`) and
+`instantaneous_ops_per_sec` as sampled once a second, and the CPU time of the
+process to a process administrator.
 
 Replies and error messages are Redis's own (`WRONGTYPE …`,
 `ERR value is not an integer or out of range`, `OOM command not allowed …`), so
@@ -183,8 +190,9 @@ Every command such a client may then send is in the list above.
 
 **Not implemented:** Lua scripting (`EVAL`, `FUNCTION`), streams (`XADD` …),
 HyperLogLog, geo, `BITFIELD`/`BITOP`/`BITPOS`, `OBJECT FREQ` and the LFU
-policies, keyspace notifications, `CLIENT TRACKING`, `WAIT`, cluster mode,
-and the append-only file.
+policies, keyspace notifications, `CLIENT TRACKING`, `WAIT`, cluster mode
+(`CLUSTER INFO` too), and the append-only file. Also `DUMP`/`RESTORE`, `SORT`,
+`LMPOP`, `ZMPOP`, `ROLE`, `LATENCY` and `MEMORY DOCTOR`.
 A command outside the list is answered with Redis's `ERR unknown command`.
 
 ## How it is built

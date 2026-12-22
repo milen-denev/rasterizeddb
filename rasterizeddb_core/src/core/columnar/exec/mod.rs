@@ -915,16 +915,9 @@ fn to_literal(s: &Scalar, ty: Ty, db: &DbType) -> Expr {
         (Scalar::Null, _) => Literal::Null,
         (Scalar::Bool(b), _) => Literal::Bool(*b),
         (Scalar::Int(v), Ty::Date) => {
-            let (y, m, d) = crate::core::value_codec::civil_from_days(*v + 10_957);
-            Literal::Date(format!("{y:04}-{m:02}-{d:02}"))
+            Literal::Date(crate::core::value_codec::format_day(*v + 10_957))
         }
-        (Scalar::Int(v), Ty::Ts) => {
-            let days = v.div_euclid(86_400_000_000);
-            let rem = v.rem_euclid(86_400_000_000);
-            let (y, m, d) = crate::core::value_codec::civil_from_days(days);
-            let (h, mi, se, us) = (rem / 3_600_000_000, rem / 60_000_000 % 60, rem / 1_000_000 % 60, rem % 1_000_000);
-            Literal::Timestamp(format!("{y:04}-{m:02}-{d:02} {h:02}:{mi:02}:{se:02}.{us:06}"))
-        }
+        (Scalar::Int(v), Ty::Ts) => Literal::Timestamp(crate::core::value_codec::format_timestamp_us(*v)),
         (Scalar::Int(v), _) => Literal::Int(*v as i128),
         // With every place it is shown with: the text says them.
         (Scalar::Dec(v), Ty::Dec(s)) => Literal::Number(num_of(*v, s).to_text()),

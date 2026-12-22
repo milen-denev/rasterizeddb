@@ -409,6 +409,9 @@ fn every_command_runs_inside_a_transaction() {
         &["ZUNIONSTORE", "z2", "2", "z1", "s1"],
         &["ZINTER", "2", "z1", "z2"],
         &["HSET", "h", "f", "v"],
+        &["HEXPIRE", "h", "100", "FIELDS", "1", "f"],
+        &["HTTL", "h", "FIELDS", "1", "f"],
+        &["HPERSIST", "h", "FIELDS", "1", "f"],
         &["KEYS", "*"],
         &["SCAN", "0"],
         &["DBSIZE"],
@@ -1358,4 +1361,122 @@ async fn tenants_process_wide_commands_need_the_operator() {
     assert_eq!(clerk.call(&["AUTH", "clerk@acme", "clerkpw"]).await, "+OK");
     assert!(clerk.call(&["CONFIG", "SET", "timeout", "0"]).await.starts_with("-NOPERM"));
     assert!(clerk.call(&["FLUSHALL"]).await.starts_with("-NOPERM"));
+}
+
+/// Breaks when a field's lifetime is not kept, a reader sees a field past its
+/// time, or `HSET`/`HINCRBY` treat the lifetime alike.
+#[test]
+fn hash_fields_have_lifetimes() {
+    let _settings = default_settings();
+    let s = KvCache::new(0);
+    let ints = |v: &[i64]| Item::Array(v.iter().map(|n| Item::Int(*n)).collect());
+    assert_eq!(run(&s, &["HEXPIRE", "h", "100", "FIELDS", "2", "a", "b"]), ints(&[-2, -2]));
+    run(&s, &["HSET", "h", "a", "1", "b", "2", "c", "3"]);
+    assert_eq!(run(&s, &["HTTL", "h", "FIELDS", "2", "a", "nope"]), ints(&[-1, -2]));
+    assert_eq!(run(&s, &["HEXPIRE", "h", "100", "FIELDS", "1", "a"]), ints(&[1]));
+    assert_eq!(run(&s, &["HTTL", "h", "FIELDS", "1", "a"]), ints(&[100]));
+    assert_eq!(run(&s, &["HEXPIRE", "h", "50", "NX", "FIELDS", "2", "a", "b"]), ints(&[0, 1]));
+    assert_eq!(run(&s, &["HEXPIRE", "h", "50", "GT", "FIELDS", "2", "a", "c"]), ints(&[0, 0]));
+    assert_eq!(run(&s, &["HEXPIRE", "h", "50", "LT", "FIELDS", "1", "a"]), ints(&[1]));
+    assert_eq!(run(&s, &["HTTL", "h", "FIELDS", "1", "a"]), ints(&[50]));
+    // The increment keeps the lifetime, a new value takes it away.
+    run(&s, &["HINCRBY", "h", "a", "1"]);
+    assert_eq!(run(&s, &["HTTL", "h", "FIELDS", "1", "a"]), ints(&[50]));
+    run(&s, &["HSET", "h", "a", "9"]);
+    assert_eq!(run(&s, &["HTTL", "h", "FIELDS", "1", "a"]), ints(&[-1]));
+    assert_eq!(run(&s, &["HPERSIST", "h", "FIELDS", "3", "a", "b", "z"]), ints(&[-1, 1, -2]));
+    // A time already past removes the field.
+    assert_eq!(run(&s, &["HEXPIREAT", "h", "1", "FIELDS", "1", "c"]), ints(&[2]));
+    assert_eq!(run(&s, &["HEXISTS", "h", "c"]), Item::Int(0));
+    for (bad, message) in [
+        (&["HEXPIRE", "h", "-1", "FIELDS", "1", "a"][..], "ERR invalid expire time"),
+        (&["HEXPIRE", "h", "1", "FIELDS", "2", "a"], "ERR The `numfields` parameter"),
+        (&["HEXPIRE", "h", "1", "FIELDS", "0", "a"], "ERR Parameter `numFields`"),
+        (&["HEXPIRE", "h", "1", "SOON", "FIELDS", "1", "a"], "ERR Mandatory argument FIELDS"),
+    ] {
+        assert!(is_error(&run(&s, bad), message), "{bad:?}");
+    }
+    run(&s, &["SET", "str", "x"]);
+    assert!(is_error(&run(&s, &["HTTL", "str", "FIELDS", "1", "a"]), "WRONGTYPE"));
+
+    // Past its time a field is absent before anything removes it, and the
+    // sweep takes it, and the key with its last field.
+    run(&s, &["HSET", "short", "x", "1"]);
+    run(&s, &["HPEXPIRE", "short", "5", "FIELDS", "1", "x"]);
+    run(&s, &["HPEXPIRE", "h", "5", "FIELDS", "1", "a"]);
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    assert_eq!(run(&s, &["HGET", "h", "a"]), Item::Null);
+    assert_eq!(run(&s, &["HLEN", "h"]), Item::Int(1));
+    assert_eq!(run(&s, &["HKEYS", "h"]), bulks(&["b"]));
+    assert_eq!(run(&s, &["HRANDFIELD", "short"]), Item::Null);
+    for _ in 0..4 {
+        s.sweep(usize::MAX);
+    }
+    assert_eq!(run(&s, &["EXISTS", "short", "h"]), Item::Int(1));
+    run(&s, &["DEL", "h", "str"]);
+    assert_eq!(s.stats().used, 0, "the lifetimes' bytes were given back");
+}
+
+/// Breaks when a snapshot forgets a field's lifetime: the field would last
+/// for ever after a restart.
+#[test]
+fn snapshot_keeps_field_lifetimes() {
+    let _settings = default_settings();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let handle = KvCacheHandle::new(Some(dir.path().to_str().unwrap()));
+    let s = handle.db(0).clone();
+    run(&s, &["HSET", "h", "a", "1", "b", "2"]);
+    run(&s, &["HEXPIRE", "h", "1000", "FIELDS", "1", "a"]);
+    handle.save().expect("save");
+    let reopened = KvCacheHandle::new(Some(dir.path().to_str().unwrap()));
+    reopened.load_snapshot_if_present();
+    let r = reopened.db(0).clone();
+    let Item::Array(left) = run(&r, &["HTTL", "h", "FIELDS", "2", "a", "b"]) else { panic!("an array") };
+    assert!(matches!(left[0], Item::Int(t) if t > 990 && t <= 1000), "{left:?}");
+    assert_eq!(left[1], Item::Int(-1));
+}
+
+/// Reads one bulk string's bytes off the wire, its length line included.
+async fn raw_reply(c: &mut tokio::net::TcpStream, request: &[u8]) -> Vec<u8> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    c.write_all(request).await.unwrap();
+    let mut got = Vec::new();
+    loop {
+        let mut buf = [0u8; 4096];
+        // Everything of one reply arrives together on loopback.
+        match tokio::time::timeout(std::time::Duration::from_millis(300), c.read(&mut buf)).await {
+            Ok(Ok(n)) if n > 0 => got.extend_from_slice(&buf[..n]),
+            _ => return got,
+        }
+    }
+}
+
+/// What redis-cli and the desktop tools read, byte for byte. Breaks when
+/// INFO's last line loses its CRLF (`redis-cli --stat` stops with "out of
+/// memory" at the first key), NUMSUB is a map in RESP3, or COMMAND DOCS is
+/// an empty map (HELP prints nothing).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tcp_answers_the_tools_read() {
+    let _settings = default_settings();
+    let (port, _handle) = start_server().await;
+    let mut c = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    for key in [false, true] {
+        if key {
+            assert_eq!(raw_reply(&mut c, b"SET k v\r\n").await, b"+OK\r\n");
+        }
+        let info = String::from_utf8(raw_reply(&mut c, b"INFO\r\n").await).unwrap();
+        // The text's own CRLF and then the bulk string's.
+        assert!(info.ends_with("\r\n\r\n") && !info.ends_with("\r\n\r\n\r\n"), "{info:?}");
+        assert_eq!(info.contains("db0:keys=1,expires=0,avg_ttl=0\r\n\r\n"), key, "{info:?}");
+        for line in ["used_memory_peak:", "instantaneous_ops_per_sec:"] {
+            assert!(info.contains(line), "{line} in {info}");
+        }
+    }
+    assert_eq!(raw_reply(&mut c, b"SLOWLOG GET 5\r\n").await, b"*0\r\n");
+    assert_eq!(raw_reply(&mut c, b"SLOWLOG LEN\r\n").await, b":0\r\n");
+    assert!(raw_reply(&mut c, b"COMMAND DOCS get\r\n").await.starts_with(b"-ERR"));
+    let numsub = b"*4\r\n$1\r\na\r\n:0\r\n$1\r\nb\r\n:0\r\n";
+    assert_eq!(raw_reply(&mut c, b"PUBSUB NUMSUB a b\r\n").await, numsub);
+    raw_reply(&mut c, b"HELLO 3\r\n").await;
+    assert_eq!(raw_reply(&mut c, b"PUBSUB NUMSUB a b\r\n").await, numsub);
 }
