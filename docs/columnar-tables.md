@@ -194,8 +194,9 @@ Once one partition is column-only, the limits of a column-only table hold for th
 
 An analytics table may have a primary key; the key must include the time column, and the
 `partition_by` column if there is one. But a column-only table has no keys. So `column_only_after`
-is refused (`0A000`) on a table with a primary key, a unique constraint, an index, a foreign key or
-a JSON column, and adding one of these to a table that has `column_only_after` set is refused too.
+is refused (`0A000`) on a table with a primary key, a unique constraint, an index or a foreign key
+(or a JSON column kept in shadow tables, `--json-shadow-tables`), and adding one of these to a table
+that has `column_only_after` set is refused too.
 `columnar_after` works with all of them.
 
 Leave the key out if the table is to become column-only.

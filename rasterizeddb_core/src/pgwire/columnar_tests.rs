@@ -2218,12 +2218,13 @@ async fn column_only_after_is_refused_where_no_partition_could_become_one() {
     for (body, with) in [
         (format!("{columns}, PRIMARY KEY (id, ts)"), "'2 days'"),
         (format!("{columns}, UNIQUE (id, ts)"), "'2 days'"),
-        (format!("{columns}, j JSONB"), "'1 month'"),
     ] {
         let e = failed(&db, &mut s, &format!("CREATE ANALYTICS TABLE bad ({body}) WITH (column_only_after = {with})")).await;
         assert!(e.contains("0A000") && e.contains("column_only_after"), "{body}: {e}");
         assert!(!db.has_table("bad"), "{body}");
     }
+    // (A JSON column is no obstacle, but in a shadow table.)
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE js ({columns}, j JSONB) WITH (column_only_after = '1 month')")).await;
     ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE kd ({columns}, PRIMARY KEY (id, ts)) WITH (columnar_after = '1 day')")).await;
     let e = failed(&db, &mut s, "ALTER TABLE kd SET (column_only_after = '2 days')").await;
     assert!(e.contains("0A000") && e.contains("column_only_after"), "{e}");
@@ -2232,7 +2233,7 @@ async fn column_only_after_is_refused_where_no_partition_could_become_one() {
     // The other way round: the setting first, then the key, or the index.
     ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE ag ({columns}, v INT) WITH (partition_interval = '1 day', column_only_after = '2 days')")).await;
     ok(&db, &mut s, "INSERT INTO ag VALUES (1, now(), 1)").await;
-    for sql in ["ALTER TABLE ag ADD PRIMARY KEY (id, ts)", "CREATE INDEX agv ON ag (v)", "ALTER TABLE ag ADD COLUMN j JSONB"] {
+    for sql in ["ALTER TABLE ag ADD PRIMARY KEY (id, ts)", "CREATE INDEX agv ON ag (v)"] {
         let e = failed(&db, &mut s, sql).await;
         assert!(e.contains("0A000") && e.contains("column_only_after"), "{sql}: {e}");
     }

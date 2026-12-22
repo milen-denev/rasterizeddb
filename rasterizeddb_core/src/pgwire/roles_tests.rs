@@ -612,12 +612,15 @@ async fn a_file_is_carried_with_the_rights_on_the_table_it_names() {
             import.clone(),
             format!("EXPORT CRDB FROM {t} INTO no_{t}"),
             // Not through a body run for the role either.
-            format!("DO $$ BEGIN EXPORT CRDB FROM {t} INTO no_{t}; END $$"),
-            format!("DO $$ BEGIN IMPORT CRDB INTO {t} FROM own_{t}; END $$"),
+            format!("DO $$ BEGIN EXECUTE 'EXPORT CRDB FROM {t} INTO no_{t}'; END $$"),
+            format!("DO $$ BEGIN EXECUTE 'IMPORT CRDB INTO {t} FROM own_{t}'; END $$"),
         ] {
             let e = refused(&db, &mut s, &sql).await;
             assert!(e.contains("permission denied for table"), "{sql}: {e}");
         }
+        // Written out in a body, they are no statement PL/pgSQL knows.
+        let e = refused(&db, &mut s, &format!("DO $$ BEGIN EXPORT CRDB FROM {t} INTO no_{t}; END $$")).await;
+        assert!(e.contains("42601"), "{e}");
         act_as(&mut s, Some("drainer"));
         ok(&db, &mut s, &format!("EXPORT CRDB FROM {t} INTO drained_{t} DRAIN")).await;
         assert_eq!(first_cell(&db, &mut s, &format!("SELECT count(*) FROM {t}")).await.as_deref(), Some("0"), "{t}");

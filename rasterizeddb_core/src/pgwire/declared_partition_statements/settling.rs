@@ -326,6 +326,12 @@ async fn create(
     tri!(check_rule(database, state, name, rule).await?);
     let make = format!("CREATE TABLE {} ({}) USING column_only", quote_ident(&settled), declared.join(", "));
     tri!(run_plain(database, state, &make, true).await?);
+    // All three are the role's that made them, as a table of its `CREATE
+    // TABLE` is: with no owner, only a superuser could use any of them. The
+    // tables' first: the view is made with the role's right to read them.
+    for made in [name, &settled] {
+        privilege_statements::record_owner(database, state, made).await;
+    }
     tri!(run_plain(database, state, &view_of(name, &settled, &whole, &names), true).await?);
     if !database.has_table(TABLE) {
         // A statement of its own: an empty table outliving a rolled-back
@@ -335,11 +341,7 @@ async fn create(
     let quote = crate::auth::quote;
     let row = format!("INSERT INTO {TABLE} (tbl, rule, settled, whole) VALUES ({}, {}, {}, {})", quote(name), quote(rule), quote(&settled), quote(&whole));
     tri!(dp::run(database, &row, Some(tx)).await.map_err(engine));
-    // All three are the role's that made them, as a table of its `CREATE
-    // TABLE` is: with no owner, only a superuser could use any of them.
-    for made in [name, &settled, &whole] {
-        privilege_statements::record_owner(database, state, made).await;
-    }
+    privilege_statements::record_owner(database, state, &whole).await;
     Ok(Ok("CREATE TABLE".to_string()))
 }
 
