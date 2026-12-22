@@ -2901,6 +2901,14 @@ impl<S: StorageIO> Table<S> {
             return Visibility::All;
         };
         if self.schema.name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX) {
+            // It holds this statement's rows and no others, so it is read as
+            // the transaction that filled it: the reader's id may be another
+            // of the statement's (none at all for a subquery, a savepoint
+            // for a write in a block), under which the rows did not show.
+            let filled_by = self.last_writer();
+            if filled_by > crate::core::mvcc::transaction::FROZEN_TX {
+                return self.visibility_for(filled_by);
+            }
             return crate::core::rql::statement_snapshot::get_or_take_derived(manager, tx, || self.visibility_for(tx));
         }
         let noting = crate::core::rql::statement_snapshot::Noting::Table(&self.max_writer);
