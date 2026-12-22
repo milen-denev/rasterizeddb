@@ -689,6 +689,9 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                 return Ok(Err(refuse("23514", format!("partition constraint of relation \"{name}\" is violated by some row"))));
             }
             step!(dp::store_partition(database, &loaded.parent, &name, &stored, tx).await.map_err(engine));
+            // The files it took are in the parent now.
+            #[cfg(feature = "columnar")]
+            step!(crdb::after_attach(database, tx, &name, &loaded.parent.name).await.map_err(engine));
             Ok(Ok(()))
         }
         // Answered before a block is opened (`handle_statement`).

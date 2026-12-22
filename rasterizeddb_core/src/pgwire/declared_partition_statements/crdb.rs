@@ -20,7 +20,8 @@
 //! `IMPORT` matches the file's columns to the table's by name: one the table
 //! does not have is refused, one the file does not have takes its default,
 //! or NULL. `SET` gives a column the same value in every row. `ONCE` takes a
-//! file id once per table: a repeat is answered `IMPORT 0`. `PUBLISH TO`
+//! file id once per table, however its name is written and with its
+//! partitions as part of it: a repeat is answered `IMPORT 0`. `PUBLISH TO`
 //! sends one message to a broker topic when the import has committed, as
 //! the session's user: a JSON object of the table, the file's id, hash and
 //! caller's block, and its rows. A commit is not undone by a message that
@@ -852,6 +853,8 @@ struct Plan {
     /// The file's columns that are carried, when the rows go on by their
     /// values ([`carry_by_values`]).
     by_values: Option<Vec<String>>,
+    /// The row of [`FILES_TABLE`] an `ONCE` wrote.
+    remembered: Option<String>,
 }
 
 fn bad_file(e: String) -> Failure {
@@ -954,7 +957,7 @@ async fn import(
     let (header, sha256) = tri!(reader.finish().map_err(bad_file));
     debug_assert_eq!(header.rows, rows);
     let Some(plan) = plan else { return Ok(Err(bad_file("the file ends early".to_string()))) };
-    let Plan { into, staged, by_values, .. } = plan;
+    let Plan { into, staged, by_values, remembered, .. } = plan;
     drop(into);
     if let Some((staging, carry)) = staged {
         let stored = match &by_values {
@@ -966,12 +969,12 @@ async fn import(
         }
         tri!(run_own(database, state, &staging, &format!("DROP TABLE {}", quote_ident(&staging)), true).await?);
     }
-    if once {
+    if let Some(id) = remembered {
         // The row `plan_for` wrote says how much the file held.
         let sql = format!(
             "UPDATE {FILES_TABLE} SET row_count = {rows}, sha256 = '{}' WHERE id = {}",
             hex(&sha256),
-            crate::auth::quote(&file_key(table, &header.file_id))
+            crate::auth::quote(&id)
         );
         tri!(dp::run(database, &sql, Some(tx)).await.map_err(engine));
     }
@@ -999,29 +1002,118 @@ async fn import(
 /// The files a dropped table took are forgotten with it (a table made
 /// again under its name takes them again), and a renamed table's follow it.
 pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, ddl: &crate::core::rql::views::TableDdl) {
-    use crate::auth::quote;
     use crate::core::rql::views::TableDdl;
     if !database.has_table(FILES_TABLE) {
         return;
     }
-    let named = |name: &str| format!("tbl IN ({}, {})", quote(name), quote(&name.to_ascii_lowercase()));
-    let statements: Vec<String> = match ddl {
-        TableDdl::Drop { names, .. } => names.iter().map(|n| format!("DELETE FROM {FILES_TABLE} WHERE {}", named(n))).collect(),
-        TableDdl::Alter { name, rename_to: Some(to) } => {
-            let to = to.to_ascii_lowercase();
-            vec![format!("UPDATE {FILES_TABLE} SET tbl = {}, id = file_id || {} WHERE {}", quote(&to), quote(&format!("/{to}")), named(name))]
-        }
-        _ => Vec::new(),
+    let done = match ddl {
+        TableDdl::Drop { names, .. } => forget(database, tx, names).await,
+        TableDdl::Alter { name, rename_to: Some(to) } => follow(database, tx, name, to).await,
+        _ => return,
     };
-    for sql in statements {
-        if let Err(e) = dp::run(database, &sql, tx).await {
-            crate::core::notice::push("WARNING", "01000", format!("the list of imported files did not follow the statement: {e}"));
-        }
+    if let Err(e) = done {
+        crate::core::notice::push("WARNING", "01000", format!("the list of imported files did not follow the statement: {e}"));
     }
+}
+
+/// The names the list of imported files has for the tables `names`: written
+/// in lower case now, and as the statement wrote them by earlier versions.
+async fn spellings(database: &Arc<Database>, tx: Option<TxId>, names: &[String]) -> Result<Vec<String>, String> {
+    let found = dp::rows(database, &format!("SELECT DISTINCT tbl FROM {FILES_TABLE}"), tx).await?;
+    Ok(found.into_iter().filter_map(|r| r.into_iter().next()).filter(|t| names.iter().any(|n| n.eq_ignore_ascii_case(t))).collect())
+}
+
+fn listed(names: &[String]) -> String {
+    names.iter().map(|n| crate::auth::quote(n)).collect::<Vec<_>>().join(", ")
+}
+
+async fn forget(database: &Arc<Database>, tx: Option<TxId>, names: &[String]) -> Result<(), String> {
+    let known = spellings(database, tx, names).await?;
+    if !known.is_empty() {
+        dp::run(database, &format!("DELETE FROM {FILES_TABLE} WHERE tbl IN ({})", listed(&known)), tx).await?;
+    }
+    Ok(())
+}
+
+/// The files `from` took are `to`'s from here on: it was renamed, or is a
+/// partition of `to` now. A file both took is on the list once.
+async fn follow(database: &Arc<Database>, tx: Option<TxId>, from: &str, to: &str) -> Result<(), String> {
+    use crate::auth::quote;
+    OLD_NAMES.lock().unwrap_or_else(|e| e.into_inner()).remove(&database.id);
+    if !database.has_table(FILES_TABLE) {
+        return Ok(());
+    }
+    let to = to.to_ascii_lowercase();
+    let known: Vec<String> = spellings(database, tx, &[from.to_string()]).await?.into_iter().filter(|n| *n != to).collect();
+    if known.is_empty() {
+        return Ok(());
+    }
+    let known = listed(&known);
+    let has = dp::rows(database, &format!("SELECT file_id FROM {FILES_TABLE} WHERE tbl = {}", quote(&to)), tx).await?;
+    let mut has: std::collections::HashSet<String> = has.into_iter().filter_map(|r| r.into_iter().next()).collect();
+    let moved = dp::rows(database, &format!("SELECT id, file_id FROM {FILES_TABLE} WHERE tbl IN ({known})"), tx).await?;
+    let twice: Vec<String> = moved
+        .into_iter()
+        .filter_map(|r| {
+            let mut r = r.into_iter();
+            Some((r.next()?, r.next()?))
+        })
+        .filter(|(_, file)| !has.insert(file.clone()))
+        .map(|(id, _)| id)
+        .collect();
+    for some in twice.chunks(500) {
+        dp::run(database, &format!("DELETE FROM {FILES_TABLE} WHERE id IN ({})", listed(some)), tx).await?;
+    }
+    let sql = format!("UPDATE {FILES_TABLE} SET tbl = {}, id = file_id || {} WHERE tbl IN ({known})", quote(&to), quote(&format!("/{to}")));
+    dp::run(database, &sql, tx).await.map(|_| ())
+}
+
+/// [`follow`] for a table attached to a partitioned one.
+pub(super) async fn after_attach(database: &Arc<Database>, tx: Option<TxId>, name: &str, parent: &str) -> Result<(), String> {
+    follow(database, tx, name, parent).await
 }
 
 fn file_key(table: &str, id: &[u8; 16]) -> String {
     format!("{}/{}", hex(id), table)
+}
+
+/// The names an earlier version wrote into a database's list of files,
+/// each under the table whose memory it is now ([`memory_of`]): read once,
+/// for nothing writes one any more.
+type OldNames = std::collections::HashMap<u64, StdArc<Vec<(String, String)>>>;
+static OLD_NAMES: std::sync::LazyLock<std::sync::Mutex<OldNames>> = std::sync::LazyLock::new(Default::default);
+
+/// The table whose memory of files `table`'s is: itself, by one name however
+/// it is written, or the partitioned table it is a partition of. A file goes
+/// into a table once, whether by the table's name or by a partition's.
+async fn memory_of(database: &Arc<Database>, tx: Option<TxId>, table: &str) -> Result<String, String> {
+    let parent = dp::parent_of(database, table, tx).await?;
+    Ok(parent.as_deref().unwrap_or(table).to_ascii_lowercase())
+}
+
+/// Every key the file `id` may be remembered under for `table`, the one to
+/// write first.
+async fn file_keys(database: &Arc<Database>, tx: TxId, table: &str, id: &[u8; 16]) -> Result<Vec<String>, String> {
+    let memory = memory_of(database, Some(tx), table).await?;
+    let known = OLD_NAMES.lock().unwrap_or_else(|e| e.into_inner()).get(&database.id).cloned();
+    let old = match known {
+        Some(old) => old,
+        None => {
+            let mut old = Vec::new();
+            for name in dp::rows(database, &format!("SELECT DISTINCT tbl FROM {FILES_TABLE}"), None).await?.into_iter().flatten() {
+                let of = memory_of(database, None, &name).await?;
+                if of != name {
+                    old.push((of, name));
+                }
+            }
+            let old = StdArc::new(old);
+            OLD_NAMES.lock().unwrap_or_else(|e| e.into_inner()).insert(database.id, old.clone());
+            old
+        }
+    };
+    let mut names = vec![memory.clone()];
+    names.extend(old.iter().filter(|(of, _)| *of == memory).map(|(_, name)| name.clone()));
+    Ok(names.iter().map(|n| file_key(n, id)).collect())
 }
 
 /// How the file `header` describes is taken into `table`; `None` when
@@ -1071,23 +1163,30 @@ async fn plan_for(
             )));
         }
     }
+    let mut remembered = None;
     if once {
         if !database.has_table(FILES_TABLE) {
             // A statement of its own: an empty table outliving a
             // rolled-back block holds nothing.
             tri!(dp::run(database, FILES_TABLE_DDL, None).await.map_err(engine));
         }
-        let key = quote(&file_key(table, &header.file_id));
-        let found = tri!(dp::rows(database, &format!("SELECT id FROM {FILES_TABLE} WHERE id = {key}"), Some(tx)).await.map_err(engine));
-        if !found.is_empty() {
-            return Ok(Ok(None));
+        let keys = tri!(file_keys(database, tx, table, &header.file_id).await.map_err(engine));
+        for key in &keys {
+            let sql = format!("SELECT id FROM {FILES_TABLE} WHERE id = {}", quote(key));
+            if !tri!(dp::rows(database, &sql, Some(tx)).await.map_err(engine)).is_empty() {
+                return Ok(Ok(None));
+            }
         }
+        let id = &keys[0];
+        let memory = id.split_once('/').map_or(table, |(_, name)| name);
         let sql = format!(
-            "INSERT INTO {FILES_TABLE} (id, tbl, file_id, row_count, sha256, taken_at) VALUES ({key}, {}, {}, 0, '', now())",
-            quote(table),
+            "INSERT INTO {FILES_TABLE} (id, tbl, file_id, row_count, sha256, taken_at) VALUES ({}, {}, {}, 0, '', now())",
+            quote(id),
+            quote(memory),
             quote(&hex(&header.file_id)),
         );
         tri!(dp::run(database, &sql, Some(tx)).await.map_err(engine));
+        remembered = Some(id.clone());
     }
     // As they are, when the table stores them as the file does and nothing
     // is to be computed for a row.
@@ -1105,7 +1204,7 @@ async fn plan_for(
     if direct {
         let into = tri!(plain(database, tx, table, TableMode::RowExclusive).await);
         let required = taken.iter().filter(|f| not_null(&f.name)).map(|f| (f.write_order, f.name.clone())).collect();
-        return Ok(Ok(Some(Plan { into, orders: taken.iter().map(|f| f.write_order).collect(), required, staged: None, by_values: None })));
+        return Ok(Ok(Some(Plan { into, orders: taken.iter().map(|f| f.write_order).collect(), required, staged: None, by_values: None, remembered })));
     }
     let staging = staging_name();
     if let Some(c) = header.columns.iter().find(|c| !is_type(&c.sql_type)) {
@@ -1151,7 +1250,7 @@ async fn plan_for(
         quote_ident(&staging)
     );
     let by_values = sent_on.then(|| header.columns.iter().filter(|c| !is_set(&c.name)).map(|c| c.name.clone()).collect());
-    Ok(Ok(Some(Plan { into, orders, required: Vec::new(), staged: Some((staging, carry)), by_values })))
+    Ok(Ok(Some(Plan { into, orders, required: Vec::new(), staged: Some((staging, carry)), by_values, remembered })))
 }
 
 #[cfg(test)]
