@@ -441,7 +441,7 @@ pub const NAMES: &[&str] = &[
     "LASTVAL", "PG_GET_USERBYID", "FORMAT_TYPE", "PG_GET_INDEXDEF", "PG_GET_CONSTRAINTDEF", "PG_GET_PARTKEYDEF",
     "PG_GET_FUNCTION_RESULT", "PG_GET_FUNCTION_ARGUMENTS", "PG_GET_FUNCTION_IDENTITY_ARGUMENTS", "PG_GET_EXPR",
     "PG_ENCODING_TO_CHAR", "OBJ_DESCRIPTION", "COL_DESCRIPTION", "SHOBJ_DESCRIPTION", "PG_RELATION_IS_PUBLISHABLE",
-    "PG_COLUMN_IS_UPDATABLE", "__REGCLASS_NAME", "__REGTYPE_NAME", "PG_GET_STATISTICSOBJDEF_COLUMNS", "PG_GET_TRIGGERDEF",
+    "PG_COLUMN_IS_UPDATABLE", "__REGCLASS_NAME", "__REGTYPE_NAME", "PG_GET_STATISTICSOBJDEF_COLUMNS",
     "PG_GET_RULEDEF", "SHA1", "SHA224", "SHA256", "SHA384", "SHA512", "CONVERT_TO", "CONVERT_FROM",
     "SIN", "COS", "TAN", "COT", "ASIN", "ACOS", "ATAN", "ATAN2", "POINT", "SINH", "COSH", "TANH", "ASINH", "ACOSH", "ATANH",
     "ISFINITE", "GET_BYTE", "REGEXP_COUNT", "REGEXP_SUBSTR", "REGEXP_SPLIT_TO_ARRAY", "ARRAY_POSITION",
@@ -654,9 +654,8 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "PG_ENCODING_TO_CHAR" => (PgEncodingToChar, &[1]),
         "OBJ_DESCRIPTION" => (Description, &[1, 2]),
         "COL_DESCRIPTION" | "SHOBJ_DESCRIPTION" => (Description, &[2]),
-        // No extended statistics, triggers' text or rules exist here.
+        // No extended statistics or rules exist here.
         "PG_GET_STATISTICSOBJDEF_COLUMNS" => (Description, &[1]),
-        "PG_GET_TRIGGERDEF" => (Description, &[1, 2]),
         "PG_GET_RULEDEF" => (Description, &[1, 2]),
         // Not PostgreSQL's (pgcrypto's digest(x, 'sha1')): SQL Server's
         // HASHBYTES('SHA1', …) is written to it.
@@ -2155,7 +2154,13 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
         MysqlNumber => float_value(mysql_leading_number(&s(0))),
         // `('"' || schema || '"."' || name || '"')::regclass`: the oid the
         // catalogue gives that relation (TypeORM).
-        RdbRegclass => int_value(crate::core::rql::catalog_model::regclass_oid(&reg_name(&s(0)))),
+        RdbRegclass => {
+            // An index's is its table's and its own (`catalog_model::index_oid`),
+            // which the statement's model knows.
+            let name = reg_name(&s(0));
+            use crate::core::rql::catalog_model::{named_oid, regclass_oid};
+            int_value(named_oid(&name).unwrap_or_else(|| regclass_oid(&name)))
+        }
         // `…::regtype` of a computed type name: as `format_type` prints it.
         RdbRegtype => text_value(regtype_display(&reg_name(&s(0)))),
         TickFloor => {
