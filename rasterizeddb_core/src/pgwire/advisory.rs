@@ -1095,7 +1095,7 @@ mod tests {
         // PostgreSQL 18's `hashtextextended`.
         use crate::core::rql::pg_functions::hash_bytes;
         for (text, seed, hash) in [
-            ("", 0, -6939563903564495251i64),
+            ("", 0i64, -6939563903564495251i64),
             ("", 8589934597, 1814713441143525911),
             ("x", 0, -474845166489675639),
             ("x", 1, -504344683840945215),
