@@ -186,6 +186,14 @@ where
     if read_only {
         return fail_statement(state, stream, "25006", &read_only_message(verb)).await;
     }
+    // A rename is several catalogue writes and one statement: all of them or
+    // none, outside a block too. The row removed under the old name and not
+    // yet written under the new one would be a function lost.
+    let own_block = state.transaction.is_none()
+        && matches!(&statement, Statement::RenameTrigger { .. } | Statement::Routine { change: Change::Rename(_), .. });
+    if own_block {
+        open_implicit_block(database, state);
+    }
     let done = match statement {
         Statement::Routine { kind, name, arity, change } => {
             match alter_routine(database, state, kind, &name, arity, change).await {
@@ -201,6 +209,17 @@ where
         Statement::RenameTrigger { name, table, to } => rename_trigger(database, state, &name, &table, &to).await,
         Statement::Reindex { what, name } => reindex(database, state, what, name).await,
     };
+    if own_block && let Some(t) = state.transaction.take() {
+        state.end_block_settings(&t);
+        if done.is_err() || t.failed {
+            database.block_ddl_abort(t.id).await;
+            t.abort_unless_aborted(database);
+            t.owner.release();
+            state.advisory.end_block();
+        } else if let Err((code, message)) = commit_block(database, state, t).await {
+            return fail_statement(state, stream, code, &message).await;
+        }
+    }
     match done {
         Ok(()) => send_command_complete(stream, verb).await,
         Err((code, message)) => fail_statement(state, stream, code, &message).await,

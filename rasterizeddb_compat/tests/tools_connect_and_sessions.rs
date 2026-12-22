@@ -298,6 +298,30 @@ async fn functions_and_triggers_are_renamed_and_given() {
     assert_eq!(code(&c, "REINDEX TABLE no_such").await, "42P01");
 }
 
+/// Catches a rename outside a block that commits its writes one by one: the
+/// function was gone between the delete of its old row and the insert of its
+/// new one, and a failure there lost it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_function_being_renamed_is_never_missing() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server.url()).await;
+    c.batch_execute("CREATE FUNCTION fa() RETURNS integer LANGUAGE sql AS 'SELECT 1'").await.expect("function");
+    let renamer = connect(&server.url()).await;
+    let renames = tokio::spawn(async move {
+        for _ in 0..20 {
+            for sql in ["ALTER FUNCTION fa() RENAME TO fb", "ALTER FUNCTION fb() RENAME TO fa"] {
+                renamer.batch_execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e:?}"));
+            }
+        }
+    });
+    let mut seen = Vec::new();
+    while !renames.is_finished() {
+        seen.extend(rows(&c, "SELECT count(*) FROM pg_proc WHERE proname IN ('fa', 'fb')").await);
+    }
+    renames.await.expect("the renames");
+    assert!(seen.iter().all(|n| n == "1"), "{seen:?}");
+}
+
 /// Catches a plain role renaming or taking a function it does not own.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_its_owner_renames_a_function() {
