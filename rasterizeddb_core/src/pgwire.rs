@@ -173,6 +173,7 @@ pub(crate) use native_session::{
 };
 pub(crate) use native_session::{
     split_cancelable as native_split_cancelable,
+    statement_shown as native_statement_shown,
     DATABASE_PREFIX as NATIVE_DATABASE_PREFIX, MARK as NATIVE_MARK, ROLE_PREFIX as NATIVE_ROLE_PREFIX,
     NOTICES_PREFIX as NATIVE_NOTICES_PREFIX, NOTICES_ANSWER as NATIVE_NOTICES_ANSWER,
     answer_marked as native_answer_marked,

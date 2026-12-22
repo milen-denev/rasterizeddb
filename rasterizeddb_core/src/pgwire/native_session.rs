@@ -263,6 +263,33 @@ pub(crate) fn split_cancelable(request: &[u8]) -> Option<Result<(&str, &[u8]), &
     })
 }
 
+/// The statement in a request, as the session list shows it
+/// (`rdb_sessions`, `pg_stat_activity`): without the header it was sent
+/// under. The header is not part of the statement, a cancel token in it is
+/// the client's own, and what hides a secret (`core::redact`) knows a `KV`
+/// or `VAULT` statement by its first word. A marked request with no
+/// statement in it is shown as its name.
+pub(crate) fn statement_shown(request: &[u8]) -> String {
+    let request = match split_cancelable(request) {
+        Some(Ok((_, inner))) => inner,
+        _ => request,
+    };
+    if let Some(Ok(exec)) = rastcp::exec::decode(request) {
+        return exec.sql.to_string();
+    }
+    let text = match parse_simple(request) {
+        Some(Ok((_, text))) => text,
+        _ => request.strip_prefix(DESCRIBE_PREFIX).unwrap_or(request),
+    };
+    match text.strip_prefix(&[MARK]) {
+        Some(marked) => {
+            let name = marked.iter().take_while(|b| b.is_ascii_uppercase()).count();
+            String::from_utf8_lossy(&marked[..name]).into_owned()
+        }
+        None => String::from_utf8_lossy(text).into_owned(),
+    }
+}
+
 /// A cancel token as a client may choose it: 1 to 64 of `[A-Za-z0-9_-]`.
 fn valid_token(token: &str) -> bool {
     (1..=64).contains(&token.len())

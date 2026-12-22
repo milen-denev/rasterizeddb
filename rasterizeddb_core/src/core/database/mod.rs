@@ -7616,13 +7616,7 @@ async fn serve_native_request(
     // answer; any other is answered exactly as before.
     let notices = connection.notices.load(std::sync::atomic::Ordering::Relaxed);
     let activity = connection.activity(session).session.clone();
-    {
-        let text = match rastcp::exec::decode(&request_vec) {
-            Some(Ok(exec)) => exec.sql.to_string(),
-            _ => String::from_utf8_lossy(&request_vec).into_owned(),
-        };
-        activity.statement_started(&text);
-    }
+    activity.statement_started(&crate::pgwire::native_statement_shown(&request_vec));
     let viewer = crate::core::cancel::Viewer { user: principal.user.clone(), superuser: principal.superuser };
     // Its statements are published in the connection's slot: what
     // `pg_cancel_backend` and a gateway's `CloseSession` stop
