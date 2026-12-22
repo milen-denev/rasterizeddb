@@ -3,7 +3,9 @@
 //! PostgreSQL copies the columns of `s` into the new table: their names,
 //! types and NOT NULL constraints always, and what each `INCLUDING` names
 //! besides (defaults, generated expressions, identity, CHECK constraints,
-//! indexes). `LIKE` was read as a column called `like` of a type called
+//! indexes). An enum's or a domain's column is its base type and a check
+//! named after the type, so that check is copied always: without it the new
+//! column was `text`, which takes any label and orders by the letters. `LIKE` was read as a column called `like` of a type called
 //! `s` ("column type 'S' is not supported yet"), and an `INCLUDING` after it
 //! was a syntax error.
 //!
@@ -14,7 +16,7 @@
 //! accepted and not copied.
 
 use crate::core::database::Database;
-use crate::core::rql::catalog_model::{format_type, table_parts};
+use crate::core::rql::catalog_model::{format_type, is_type_check, table_parts};
 use crate::core::rql::lexer_ct::split_definitions;
 use crate::core::rql::views::quote_ident;
 
@@ -85,8 +87,16 @@ pub(crate) fn expand(
             }
             out.push(definition);
         }
+        // The checks that make a column its enum or domain, part of its type.
+        // The expression is written with no brackets of its own added: the
+        // type is read back from it, also from a copy of a copy.
+        for check in constraints.iter().filter(|c| c.contype == "c" && is_type_check(&c.name)) {
+            if let Some(expression) = &check.expression {
+                out.push(format!("CONSTRAINT {} CHECK {expression}", quote_ident(&check.name)));
+            }
+        }
         if copied.constraints {
-            for check in constraints.iter().filter(|c| c.contype == "c") {
+            for check in constraints.iter().filter(|c| c.contype == "c" && !is_type_check(&c.name)) {
                 out.push(format!("CONSTRAINT {} {}", quote_ident(&check.name), check.definition));
             }
         }
