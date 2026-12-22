@@ -1998,6 +1998,41 @@ async fn fire_write(
             }
             return Ok(Ok("TRUNCATE TABLE".to_string()));
         }
+        // A table with no way to name one row (a column-only one) is written
+        // by the statement as it stands when nothing asks for its rows one
+        // by one: an audit trigger FOR EACH STATEMENT refused every DELETE.
+        Event::Update | Event::Delete
+            if rls_check.is_none() && all.iter().all(|(t, _)| !t.row_level) && !triggers::names_rows(schema) =>
+        {
+            state.triggers_suppressed.push(table.to_string());
+            let ran = if returning_list.is_some() {
+                query_resolved_in(database, state, stmt, result_formats).await.map(|ran| {
+                    ran.map(|rows| {
+                        if let Some(description) = rows.description.as_ref().filter(|_| !omit_description) {
+                            out.extend_from_slice(description);
+                        }
+                        for message in &rows.data {
+                            out.extend_from_slice(message);
+                        }
+                        let verb = if event == Event::Update { "UPDATE" } else { "DELETE" };
+                        format!("{verb} {}", rows.data.len())
+                    })
+                })
+            } else {
+                super::view_statements::run_resolved(database, state, stmt).await
+            };
+            state.triggers_suppressed.pop();
+            let tag = match ran? {
+                Ok(tag) => tag,
+                Err(e) => return Ok(Err(failure(e))),
+            };
+            for (trigger, block) in statement_triggers(Timing::After) {
+                if let Err(e) = fresh(Box::pin(fire_one(database, state, trigger, block, event, fields, None, None))).await? {
+                    return Ok(Err(e));
+                }
+            }
+            return Ok(Ok(tag));
+        }
         Event::Insert => {
             if crate::core::rql::join::find_keyword(head, "CONFLICT", 0).is_some() {
                 return Ok(Err(("0A000".into(), "INSERT … ON CONFLICT on a table with triggers is not supported yet".into())));
