@@ -2904,6 +2904,17 @@ pub struct RelationRef {
     pub join: Option<RawJoin>,
 }
 
+/// The relation that `name` before a column's dot means: the one called so,
+/// and only then one whose table is. In `d x JOIN d ON x.a = d.id`, `d` is
+/// the second: matched to the first by its table, the join was every pair of
+/// rows under a condition on one of them.
+fn relation_named(relations: &[RelationRef], name: &str) -> Option<usize> {
+    relations
+        .iter()
+        .position(|r| r.label.eq_ignore_ascii_case(name))
+        .or_else(|| relations.iter().position(|r| r.table.eq_ignore_ascii_case(name)))
+}
+
 #[derive(Debug, Clone)]
 pub struct RawJoin {
     pub kind: JoinKind,
@@ -3243,7 +3254,7 @@ fn split_on_condition(on: &str) -> Result<(String, String, Vec<String>), String>
     // parentheses enclose a single term that is not a conjunction (an `OR`)
     // keeps them, as before.
     let mut terms: Vec<String> = Vec::new();
-    let mut pending: Vec<String> = split_conjuncts(on);
+    let mut pending: Vec<String> = required_terms(on);
     pending.reverse();
     while let Some(term) = pending.pop() {
         let trimmed = term.trim();
@@ -3251,9 +3262,11 @@ fn split_on_condition(on: &str) -> Result<(String, String, Vec<String>), String>
             && crate::core::rql::expr::matching_paren(trimmed, 0) == Some(trimmed.len() - 1);
         if wrapped {
             let inner = &trimmed[1..trimmed.len() - 1];
-            let parts = split_conjuncts(inner);
+            let parts = required_terms(inner);
             let single_group = parts.len() == 1 && parts[0].trim().starts_with('(');
-            if parts.len() > 1 || single_group || is_column_equality(inner) {
+            // Shorter than it was written: a branch or a repeated term left.
+            let reduced = parts.len() == 1 && squashed(&parts[0]).len() < squashed(inner).len();
+            if parts.len() > 1 || single_group || reduced || is_column_equality(inner) {
                 for part in parts.into_iter().rev() {
                     pending.push(part);
                 }
@@ -3331,6 +3344,21 @@ fn is_column_equality(term: &str) -> bool {
         && !rhs.starts_with('=')
         && is_column_reference(lhs)
         && is_column_reference(rhs)
+}
+
+/// `x BETWEEN 1 AND 2 IS NULL` with what is tested in parentheses, as SQL
+/// reads it: `IS` binds looser than every operator before it but `NOT`. As
+/// written, the evaluator over joined rows tested the `2`. `None` for a term
+/// that needs none, or is no such test.
+fn null_test_of_all(term: &str) -> Option<String> {
+    let trimmed = term.trim();
+    let head = trimmed.to_ascii_uppercase().strip_suffix("IS NULL")?.trim_end().len();
+    let tested = trimmed.get(..head)?;
+    let first = tested.get(..3).is_some_and(|w| w.eq_ignore_ascii_case("NOT"));
+    if first || is_column_reference(tested) || is_disjunction(tested) || strip_enclosing_parens(tested).len() < tested.len() {
+        return None;
+    }
+    Some(format!("({tested}) IS NULL"))
 }
 
 /// What a `WHERE` conjunct on the null-supplying side of an outer join means.
@@ -4190,10 +4218,7 @@ fn column_equality(
     let side = |text: &str| -> Option<(usize, String)> {
         let (qualifier, _) = text.split_once('.')?;
         let qualifier = qualifier.trim().trim_matches('"');
-        let rel = relations
-            .iter()
-            .position(|r| r.label.eq_ignore_ascii_case(qualifier))
-            .or_else(|| relations.iter().position(|r| r.table.eq_ignore_ascii_case(qualifier)))?;
+        let rel = relation_named(relations, qualifier)?;
         column_of(text, &relations[rel], &schemas[rel]).map(|c| (rel, c))
     };
     Some((side(lhs)?, side(rhs)?))
@@ -4381,7 +4406,67 @@ pub(crate) fn strip_enclosing_parens(text: &str) -> &str {
     t
 }
 
-/// A `WHERE` conjunct that is an `OR` of `AND`s sharing terms, as those
+/// The terms a join's `WHERE` or `ON` requires: its conjuncts, each `OR`
+/// without the branches that are never true and with the terms its branches
+/// share taken out. Read whole, `a.k = b.k AND b.x = 1 OR 1 = 0` has no key
+/// to join by, and every pair of rows was built.
+fn required_terms(condition: &str) -> Vec<String> {
+    split_conjuncts(condition)
+        .into_iter()
+        .flat_map(|c| match without_untrue_branches(&c) {
+            Some(rest) => split_conjuncts(&rest),
+            None => vec![c],
+        })
+        .flat_map(|c| factor_common_disjunct_terms(&c))
+        .collect()
+}
+
+/// `conjunct`, an `OR`, without its branches that no row meets; `None` when
+/// it has none, or nothing else.
+fn without_untrue_branches(conjunct: &str) -> Option<String> {
+    let branches = split_top_level_or(strip_enclosing_parens(conjunct));
+    let kept: Vec<&str> = branches.iter().map(String::as_str).filter(|b| !never_true(b)).collect();
+    if kept.is_empty() || kept.len() == branches.len() {
+        return None;
+    }
+    Some(match kept.as_slice() {
+        [only] => strip_enclosing_parens(only).to_string(),
+        _ => kept.join(" OR "),
+    })
+}
+
+/// Whether `branch` is false or NULL for every row by its literals alone:
+/// `FALSE`, `NULL`, `1 = 0`, `'a' = 'b'`, `5 IS NULL`, or an `AND` with one
+/// of them.
+fn never_true(branch: &str) -> bool {
+    let text = strip_enclosing_parens(branch);
+    if split_top_level_or(text).len() > 1 || is_disjunction(text) {
+        return false;
+    }
+    let terms = split_conjuncts(text);
+    if terms.len() > 1 {
+        return terms.iter().any(|t| never_true(t));
+    }
+    if text.eq_ignore_ascii_case("FALSE") || text.eq_ignore_ascii_case("NULL") {
+        return true;
+    }
+    if let Some(at) = find_keyword(text, "IS", 0) {
+        return is_plain_literal(&text[..at]) && text[at + 2..].trim().eq_ignore_ascii_case("NULL");
+    }
+    let Some((left, right)) = text.split_once('=') else { return false };
+    let (left, right) = (left.trim(), right.trim());
+    if !is_plain_literal(left) || !is_plain_literal(right) {
+        return false;
+    }
+    match (left.starts_with('\''), right.starts_with('\'')) {
+        // Letters of another case may be equal under the collation.
+        (true, true) => left.is_ascii() && right.is_ascii() && !left.trim_matches(['\'', ' ']).eq_ignore_ascii_case(right.trim_matches(['\'', ' '])),
+        (false, false) => matches!((left.parse::<i128>(), right.parse::<i128>()), (Ok(l), Ok(r)) if l != r),
+        _ => false,
+    }
+}
+
+/// A `WHERE` or `ON` conjunct that is an `OR` of `AND`s sharing terms, as those
 /// terms and the `OR` of what is left: `(a = b AND x) OR (a = b AND y)` is
 /// `a = b AND (x OR y)`, as it is in SQL's three-valued logic too. TPC-H
 /// Q19 repeats its join key in each of three branches; read as one term over
@@ -4428,7 +4513,7 @@ fn factor_common_disjunct_terms(conjunct: &str) -> Vec<String> {
 
 /// `text` with each run of whitespace outside quotes as one space: a string
 /// keeps its own (`'x  y'`).
-fn squashed(text: &str) -> String {
+pub(crate) fn squashed(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut quote: Option<char> = None;
     for c in text.trim().chars() {
@@ -4710,10 +4795,7 @@ fn rewrite_relation_size(
         return item.to_string();
     }
 
-    let Some(idx) = relations
-        .iter()
-        .position(|r| r.label.eq_ignore_ascii_case(arg) || r.table.eq_ignore_ascii_case(arg))
-    else {
+    let Some(idx) = relation_named(relations, arg) else {
         return item.to_string();
     };
 
@@ -4928,11 +5010,7 @@ pub fn plan(
         .join(", ");
     let select_list = rewritten_select_list.as_str();
 
-    let index_of_label = |label: &str| -> Option<usize> {
-        relations.iter().position(|r| {
-            r.label.eq_ignore_ascii_case(label) || r.table.eq_ignore_ascii_case(label)
-        })
-    };
+    let index_of_label = |label: &str| relation_named(&relations, label);
 
     // Resolves a possibly-qualified column to (relation, field). An unqualified
     // name is only accepted when exactly one relation has it — otherwise the
@@ -5336,7 +5414,7 @@ pub fn plan(
     let mut predicates: Vec<Vec<String>> = on_extra;
     let mut anti_join: Vec<bool> = vec![false; relations.len()];
     let mut cross_relation: Vec<String> = expression_joins;
-    for conjunct in split_conjuncts(where_clause).into_iter().flat_map(|c| factor_common_disjunct_terms(&c)) {
+    for conjunct in required_terms(where_clause) {
         if conjunct.trim().is_empty() {
             continue;
         }
@@ -5371,7 +5449,10 @@ pub fn plan(
                         // unmatched row's NULLs make it unknown. It was refused
                         // ("only '<column> IS NULL' is supported there"), and
                         // `LEFT JOIN … WHERE b.n > 0` is an ordinary query.
-                        AntiJoin::NotApplicable => cross_relation.push(qualify_bare(&conjunct, &relations, &schemas)),
+                        AntiJoin::NotApplicable => {
+                            let term = null_test_of_all(&conjunct).unwrap_or(conjunct);
+                            cross_relation.push(qualify_bare(&term, &relations, &schemas))
+                        }
                     }
                 } else {
                     predicates[rel].push(conjunct);
@@ -6325,7 +6406,8 @@ pub fn combined_layout(relations: &[Relation]) -> CombinedLayout {
                 format!("{}__{}", relation.label, field.name)
             };
             renames.push((format!("{}.{}", relation.label, field.name), name.clone()));
-            if !relation.table.eq_ignore_ascii_case(&relation.label) {
+            // Not where another relation goes by that name (`d x JOIN d`).
+            if !relations.iter().any(|r| r.label.eq_ignore_ascii_case(&relation.table)) {
                 renames.push((format!("{}.{}", relation.table, field.name), name.clone()));
             }
             let mut synthetic = field.clone();
@@ -8139,9 +8221,7 @@ fn relations_referenced(
         let (qualifier, column) = split_qualified(token);
         match qualifier {
             Some(q) => {
-                if let Some(i) = relations.iter().position(|r| {
-                    r.label.eq_ignore_ascii_case(&q) || r.table.eq_ignore_ascii_case(&q)
-                }) {
+                if let Some(i) = relation_named(relations, &q) {
                     if schemas[i]
                         .iter()
                         .any(|f| f.name.eq_ignore_ascii_case(&column))
@@ -8873,6 +8953,47 @@ mod constant_term_tests {
         assert_eq!(all_of(&terms), format!("(a OR b) AND c AND {case}"));
         assert_eq!(all_of(&terms[..1]), "a OR b");
         assert_eq!(super::squashed(" a  =\n 'x  y'  AND \"p  q\" = 1 "), "a = 'x  y' AND \"p  q\" = 1");
+    }
+
+    #[test]
+    fn a_null_test_is_of_all_before_it() {
+        use super::null_test_of_all;
+        assert_eq!(null_test_of_all("o.x between 1 and 2 is null").as_deref(), Some("(o.x between 1 and 2) IS NULL"));
+        assert_eq!(null_test_of_all("o.t LIKE 'q%'  IS NULL").as_deref(), Some("(o.t LIKE 'q%') IS NULL"));
+        for as_written in ["o.x IS NULL", "NOT o.x IS NULL", "o.y = 1 OR o.x IS NULL", "(o.x = 1) IS NULL", "o.x IS NOT NULL", "o.x = 1"] {
+            assert_eq!(null_test_of_all(as_written), None, "{as_written}");
+        }
+    }
+
+    /// A branch no row meets does not hide the key beside it, nor do branches
+    /// that repeat it.
+    #[test]
+    fn an_or_in_a_join_gives_its_required_terms() {
+        use super::{required_terms, split_on_condition};
+        for (text, terms) in [
+            ("a.k = b.k AND b.x = 1 OR 1 = 0", vec!["a.k = b.k", "b.x = 1"]),
+            ("((a.k = b.k AND b.x = 1)) OR FALSE OR (NULL)", vec!["a.k = b.k", "b.x = 1"]),
+            ("a.k = b.k OR 'x' = 'y' AND b.x = 1 OR 5 IS NULL", vec!["a.k = b.k"]),
+            ("a.k = b.k AND b.x = 1 OR a.k = b.k AND b.x = 2", vec!["a.k = b.k", "((b.x = 1) OR (b.x = 2))"]),
+            ("a.k = b.k OR b.x = 1 OR 1 = 0", vec!["a.k = b.k OR b.x = 1"]),
+        ] {
+            assert_eq!(required_terms(text), terms, "{text}");
+        }
+        for whole in [
+            "a.k = b.k OR 1 = 1", "a.k = b.k OR 1 = 01", "a.k = b.k OR 'x' = 'X '", "a.k = b.k OR 1 = '2'", "a.k = b.k OR 5 IS NOT NULL",
+            "a.k = b.k OR b.x = 0", "a.k = b.k OR NOT FALSE", "a.k = b.k OR (1 = 0 OR b.x = 1)", "1 = 0 OR FALSE",
+        ] {
+            assert_eq!(required_terms(whole), vec![whole]);
+        }
+        let key = ("a.k".to_string(), "b.k".to_string());
+        for (on, extra) in [
+            ("a.k = b.k AND b.x = 1 OR 1 = 0", vec!["b.x = 1"]),
+            ("(a.k = b.k OR 1 = 0)", vec![]),
+            ("((a.k = b.k AND b.x = 1) OR (a.k = b.k AND b.x = 2))", vec!["(b.x = 1) OR (b.x = 2)"]),
+        ] {
+            let (left, right, rest) = split_on_condition(on).unwrap();
+            assert_eq!(((left, right), rest), (key.clone(), extra.iter().map(|t| t.to_string()).collect::<Vec<_>>()), "{on}");
+        }
     }
 
     /// A term of pure literals is constant even when the operator joining them

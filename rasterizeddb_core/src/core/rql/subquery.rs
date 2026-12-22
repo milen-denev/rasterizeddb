@@ -939,7 +939,9 @@ pub fn exists_to_in_pinned(
 
     for conjunct in crate::core::rql::join::split_conjuncts(where_clause) {
         let term = unwrap_parens(conjunct.trim());
-        let Some(eq) = find_bare_equals(term) else {
+        // An `OR` is no equality, whatever its first branch is.
+        let equals = if crate::core::rql::join::is_disjunction(term) { None } else { find_bare_equals(term) };
+        let Some(eq) = equals else {
             rest.push(term.to_string());
             continue;
         };
@@ -1289,7 +1291,9 @@ fn exists_parts(
 
     for conjunct in crate::core::rql::join::split_conjuncts(where_clause) {
         let term = unwrap_parens(conjunct.trim());
-        let Some(eq) = find_bare_equals(term) else {
+        // An `OR` is no equality, whatever its first branch is.
+        let equals = if crate::core::rql::join::is_disjunction(term) { None } else { find_bare_equals(term) };
+        let Some(eq) = equals else {
             rest.push(term.to_string());
             continue;
         };
@@ -1764,6 +1768,10 @@ fn placeable_cast(target: &str) -> bool {
     if t.is_empty()
         || !t.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b' ' | b'(' | b')' | b',' | b'[' | b']' | b'"'))
     {
+        return false;
+    }
+    // No type's name has these: `int or x is null` is a condition.
+    if t.split(|c: char| !c.is_ascii_alphanumeric() && c != '_').any(|w| matches!(w, "and" | "or" | "is" | "not" | "in" | "like" | "between")) {
         return false;
     }
     let base = t.split('(').next().unwrap_or("").trim().trim_matches('"');
