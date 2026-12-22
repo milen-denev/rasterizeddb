@@ -523,11 +523,11 @@ async fn roll_back(database: &Arc<Database>, state: &mut SessionState) -> bool {
 }
 
 /// `SET`, `RESET`, `DISCARD`, `PREPARE`, `EXECUTE`, `DEALLOCATE`, `LISTEN`,
-/// `UNLISTEN`, `NOTIFY`, `COPY`: statements of a session, which the engine
-/// has none of. `SET CONFIG` and the like are the engine's own.
+/// `UNLISTEN`, `NOTIFY`, `COPY`, `EXPLAIN`: statements of a session, which the
+/// engine has none of. `SET CONFIG` and the like are the engine's own.
 fn is_session_statement(stmt: &str) -> bool {
     let first = stmt.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
-    ["set", "reset", "discard", "prepare", "execute", "deallocate", "listen", "unlisten", "notify", "copy"]
+    ["set", "reset", "discard", "prepare", "execute", "deallocate", "listen", "unlisten", "notify", "copy", "explain"]
         .iter()
         .any(|w| first.eq_ignore_ascii_case(w))
         && crate::core::rql::lexer_s1::recognize_query_purpose(stmt).is_none()
@@ -1276,7 +1276,11 @@ impl NativeSession {
         if held {
             return Lasts::Held;
         }
-        let kept = !state.settings.is_empty()
+        // A custom setting made for the statement alone (`set_config(…, true)`)
+        // leaves the key behind, empty, as in PostgreSQL. A shared connection
+        // has lost nothing with that, so it is no reason to refuse.
+        let set = |(key, value): (&String, &String)| !(self.multiplexed && value.is_empty() && key.contains('.'));
+        let kept = state.settings.iter().any(set)
             || !state.sql_prepared.is_empty()
             || state.advisory.holds_session_lock()
             || state.shape_change != shape_change.unwrap_or_default()

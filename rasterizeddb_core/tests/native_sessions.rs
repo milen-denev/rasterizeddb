@@ -292,3 +292,21 @@ async fn a_native_session_is_listed_and_ended_by_its_pid() {
     })
     .await
 }
+
+/// Catches `EXPLAIN` left to the engine, which has no such statement: it
+/// answered over the PostgreSQL protocol and failed over this one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn explain_answers_as_over_the_postgresql_protocol() {
+    bounded(async {
+        let h = Harness::start().await;
+        let mut c = h.raw().await;
+        ok(&mut c, "CREATE TABLE plan (id INT PRIMARY KEY, v INT)").await;
+        assert!(!text(&mut c, "EXPLAIN SELECT v FROM plan").await.is_empty());
+        let json = text(&mut c, "EXPLAIN (FORMAT JSON) SELECT v FROM plan").await;
+        assert!(json.trim_start().starts_with('[') && json.contains("\"Relation Name\""), "{json}");
+        // A shared connection answers it too: it leaves nothing behind.
+        let mux = h.multiplexed().await;
+        assert_eq!(mux.send(b"EXPLAIN SELECT v FROM plan").await.unwrap().first(), Some(&2));
+    })
+    .await
+}

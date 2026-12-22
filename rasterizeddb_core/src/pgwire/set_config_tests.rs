@@ -445,6 +445,10 @@ async fn the_native_protocol_answers_set_config() {
     let answer = shared.run_alone("SELECT set_config('role', 'bob', false)").await;
     assert_eq!(answer.first(), Some(&3));
     assert!(String::from_utf8_lossy(&answer).contains("0A000"));
+    // One made for the statement alone is no loss: refused when the empty
+    // value it leaves behind counted as a setting.
+    let answer = shared.run_alone("SELECT set_config('app.org', '7', true), current_setting('app.org')").await;
+    assert_ne!(answer.first(), Some(&3), "{}", String::from_utf8_lossy(&answer));
 }
 
 // setconfig-11
