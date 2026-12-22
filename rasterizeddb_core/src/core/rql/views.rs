@@ -694,6 +694,94 @@ pub async fn dependents(database: &Arc<Database>, relation: &str, tx: Option<TxI
     Ok(load(database, None, tx).await?.into_iter().filter(|v| v.deps.iter().any(|d| *d == lower)).collect())
 }
 
+/// Whether `query` names the column `column` of `table`: by its name, by a
+/// `*`, by the whole row, or in a way its text does not tell apart, which
+/// counts as naming it. `has` says whether a relation has a column.
+///
+/// PostgreSQL's views know a column by its number. These are kept as text,
+/// and read whatever has the name when they are used.
+pub fn names_column(query: &str, table: &str, column: &str, has: &dyn Fn(&str, &str) -> bool) -> bool {
+    use crate::core::rql::lock_set::{Tok, column_key, is_kw, label_of, query_around, relation_references, tokens_spanned};
+    /// A relation the query reads: the tokens of the query it is read in,
+    /// the name its columns go by, its own.
+    struct Read {
+        within: std::ops::Range<usize>,
+        label: String,
+        name: String,
+    }
+    let (toks, spans) = tokens_spanned(query);
+    let mut reads: Vec<Read> = Vec::new();
+    // The tokens that write a relation's name or its alias.
+    let mut writes = vec![false; toks.len()];
+    for r in relation_references(query) {
+        let Ok(at) = spans.binary_search_by_key(&r.span.start, |s| s.start) else { return true };
+        let next = spans.partition_point(|s| s.start < r.span.end);
+        let alias = if toks.get(next).is_some_and(|t| is_kw(t, "AS")) { next + 1 } else { next };
+        for (i, w) in writes.iter_mut().enumerate() {
+            *w |= (at..next).contains(&i) || r.aliased && i == alias;
+        }
+        reads.push(Read { within: query_around(&toks, at), label: label_of(&toks, next, &r.name), name: r.name });
+    }
+    if !reads.iter().any(|r| r.name.eq_ignore_ascii_case(table)) {
+        return false;
+    }
+    if toks.iter().any(|t| is_kw(t, "NATURAL")) {
+        return true;
+    }
+    // Of the relations read around token `i` that `wanted` takes, whether
+    // the table is among the innermost query's.
+    let nearest = |i: usize, wanted: &dyn Fn(&Read) -> bool| -> bool {
+        let around: Vec<&Read> = reads.iter().filter(|r| r.within.contains(&i) && wanted(r)).collect();
+        let Some(inner) = around.iter().map(|r| r.within.len()).min() else { return false };
+        around.iter().any(|r| r.within.len() == inner && r.name.eq_ignore_ascii_case(table))
+    };
+    // The one a name before a `.` stands for; `(row).column` may be any.
+    let qualified = |i: usize| -> bool {
+        match i.checked_sub(2).map(|p| &toks[p]) {
+            Some(Tok::Word { text, quoted }) => {
+                let label = column_key(text, *quoted);
+                nearest(i, &|r| r.label.eq_ignore_ascii_case(&label))
+            }
+            _ => true,
+        }
+    };
+    for (i, t) in toks.iter().enumerate() {
+        if writes[i] {
+            continue;
+        }
+        let before = i.checked_sub(1).map(|p| &toks[p]);
+        let after = toks.get(i + 1);
+        let named = match t {
+            Tok::Punct('*') if before == Some(&Tok::Punct('.')) => qualified(i),
+            // An item of the select list: neither `count(*)` nor a product.
+            Tok::Punct('*') => {
+                before != Some(&Tok::Punct('('))
+                    && after.is_none_or(|a| matches!(a, Tok::Punct(',' | ')')) || is_kw(a, "FROM"))
+                    && nearest(i, &|_| true)
+            }
+            Tok::Word { text, quoted } => {
+                let key = column_key(text, *quoted);
+                if matches!(after, Some(Tok::Punct('.' | '('))) || before == Some(&Tok::Punct(':')) {
+                    false
+                } else if before == Some(&Tok::Punct('.')) {
+                    key.eq_ignore_ascii_case(column) && qualified(i)
+                } else {
+                    let as_column = key.eq_ignore_ascii_case(column)
+                        && !before.is_some_and(|b| is_kw(b, "AS"))
+                        && nearest(i, &|r| has(&r.name, column));
+                    // `SELECT t FROM t`: the row.
+                    as_column || nearest(i, &|r| r.label.eq_ignore_ascii_case(&key) && !has(&r.name, &key))
+                }
+            }
+            _ => false,
+        };
+        if named {
+            return true;
+        }
+    }
+    false
+}
+
 /// Writes `view` (a new row, or the one under its name replaced).
 pub async fn store(database: &Arc<Database>, view: &ViewDef, replace: bool, tx: Option<TxId>) -> Result<(), String> {
     use crate::auth::quote;
@@ -1058,6 +1146,46 @@ mod tests {
 
     fn create(sql: &str) -> ViewStatement {
         parse_view_statement(sql).expect("a view statement").expect("parses")
+    }
+
+    #[test]
+    fn a_views_query_names_a_column_or_does_not() {
+        let has = |relation: &str, column: &str| match relation {
+            "t" => ["id", "a", "b"].contains(&column),
+            "u" => ["id", "a", "z"].contains(&column),
+            _ => false,
+        };
+        let names = |query: &str| names_column(query, "t", "a", &has);
+        for query in [
+            "SELECT a FROM t",
+            "SELECT id FROM t WHERE A > 1",
+            "SELECT \"a\" + 1 AS n FROM public.t",
+            "SELECT * FROM t",
+            "SELECT x.*, 1 FROM t x JOIN u ON u.id = x.id",
+            "SELECT x.a FROM t AS x",
+            "SELECT id FROM t JOIN u USING (id, a)",
+            "SELECT id FROM t NATURAL JOIN u",
+            "SELECT t FROM t",
+            "SELECT count(x) FROM t x",
+            "SELECT n FROM (SELECT a AS n FROM t) q",
+            "WITH q AS (SELECT * FROM t) SELECT id FROM q",
+            "SELECT z FROM u WHERE EXISTS (SELECT 1 FROM t WHERE t.a = u.a)",
+            "SELECT u.z FROM u UNION ALL SELECT a FROM t",
+        ] {
+            assert!(names(query), "{query}");
+        }
+        for query in [
+            "SELECT id, b FROM t",
+            "SELECT count(*), sum(b * id) FROM t",
+            "SELECT b AS a FROM t",
+            "SELECT u.a, u.*, t.b FROM t JOIN u ON u.id = t.id",
+            "SELECT id FROM t WHERE EXISTS (SELECT a FROM u WHERE u.id = t.id)",
+            "SELECT id FROM t WHERE b IN (SELECT z FROM (SELECT * FROM u) q)",
+            "SELECT a FROM u",
+            "SELECT 'a', b::a FROM t",
+        ] {
+            assert!(!names(query), "{query}");
+        }
     }
 
     #[test]

@@ -789,6 +789,70 @@ where
     send_command_complete(stream, verb).await
 }
 
+/// Why `stmt`, an `ALTER TABLE` of `table`, may not run: it renames, drops
+/// or retypes a column that a view's query names. The query is kept as text,
+/// and went on over whatever had the name next, another column too.
+pub(super) async fn column_ddl_refusal(database: &Arc<Database>, stmt: &str, table: &str, tx: Option<TxId>) -> Option<(&'static str, String)> {
+    use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
+    let holds = |word: &[u8]| crate::core::sql_scan::contains_ignore_ascii_case(stmt, word);
+    if !(holds(b"RENAME") || holds(b"DROP") || holds(b"TYPE")) || !database.has_table(views::VIEW_TABLE) {
+        return None;
+    }
+    // (What does not parse is the engine's to refuse.)
+    let text = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
+    let actions = parse_alter_table_actions(&crate::core::sql_scan::fold_core_statement(&text)).ok()?;
+    let all = views::load(database, None, tx).await.ok()?;
+    let lower = table.to_ascii_lowercase();
+    if !all.iter().any(|v| v.deps.contains(&lower)) {
+        return None;
+    }
+    let has = |relation: &str, column: &str| {
+        all.iter().any(|v| v.name.eq_ignore_ascii_case(relation) && v.columns.iter().any(|c| c.eq_ignore_ascii_case(column)))
+            || database.schema_view(relation).is_some_and(|v| v.schema().fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column)))
+    };
+    for action in actions {
+        let column = match &action.action {
+            AlterAction::RenameColumn { from, .. } => from,
+            AlterAction::DropColumn { name, .. } => name,
+            AlterAction::AlterColumn { name, detail } if detail.trim_start().get(..4).is_some_and(|d| d.eq_ignore_ascii_case("TYPE")) => name,
+            _ => continue,
+        };
+        // (One that is not there is the engine's to say.)
+        if !has(table, column) {
+            continue;
+        }
+        let Some(view) = all.iter().find(|v| v.deps.contains(&lower) && views::names_column(&v.definition, table, column, &has)) else {
+            continue;
+        };
+        let (noun, view) = (view.kind.noun(), &view.name);
+        return Some(match &action.action {
+            AlterAction::RenameColumn { .. } => (
+                "0A000",
+                format!(
+                    "cannot rename column \"{column}\" of table \"{table}\": {noun} \"{view}\" names it, and its query does not follow the \
+                     rename yet; drop the {noun} first and create it again"
+                ),
+            ),
+            AlterAction::DropColumn { .. } if holds(b"CASCADE") => (
+                "0A000",
+                format!("DROP COLUMN ... CASCADE does not drop {noun} \"{view}\", which depends on column {column} of table {table}: drop it first"),
+            ),
+            AlterAction::DropColumn { .. } => (
+                "2BP01",
+                format!(
+                    "cannot drop column {column} of table {table} because other objects depend on it: {noun} {view} depends on column \
+                     {column} of table {table}"
+                ),
+            ),
+            _ => (
+                "0A000",
+                format!("cannot alter type of a column used by a view or rule: {noun} \"{view}\" depends on column \"{column}\""),
+            ),
+        });
+    }
+    None
+}
+
 /// The view guards on table DDL: a table may not take a view's name, `DROP
 /// TABLE` and `ALTER TABLE` of a view are refused (as PostgreSQL's 42809) or,
 /// for a rename, done as the view's, a table views read is not dropped from
@@ -898,7 +962,13 @@ where
                 return Ok(true);
             }
             let Some(to) = rename_to else {
-                return Ok(false);
+                return Ok(match column_ddl_refusal(database, stmt, &name, tx).await {
+                    Some((code, message)) => {
+                        fail_statement(state, stream, code, &message).await?;
+                        true
+                    }
+                    None => false,
+                });
             };
             if views::dependents(database, &name, tx).await.unwrap_or_default().is_empty() {
                 return Ok(false);

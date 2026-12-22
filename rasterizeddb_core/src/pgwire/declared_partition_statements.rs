@@ -1160,6 +1160,14 @@ where
         }
         None => None,
     };
+    let refusal = match refusal {
+        None if matches!(ddl, ParentDdl::Alter { .. }) => {
+            super::view_statements::column_ddl_refusal(database, stmt, &table, state.current_tx())
+                .await
+                .map(|(code, message)| (code.to_string(), message))
+        }
+        refusal => refusal,
+    };
     if let Some((code, message)) = refusal {
         fail_statement(state, stream, &code, &message).await?;
         return Ok(true);

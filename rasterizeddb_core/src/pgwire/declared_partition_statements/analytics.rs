@@ -558,6 +558,11 @@ pub(super) fn note(database: u64, table: &str, job: &'static str, started: std::
             (0, Some(e))
         }
     };
+    said(database, table, job, started, partitions, error);
+}
+
+/// [`note`] of a run that is no failure and has something to say.
+pub(super) fn said(database: u64, table: &str, job: &'static str, started: std::time::Instant, partitions: u64, error: Option<String>) {
     let ran = Ran { at: analytics::now(), took_ms: started.elapsed().as_millis() as u64, partitions, error };
     RAN.lock().unwrap_or_else(|e| e.into_inner()).insert((database, table.to_string(), job), ran);
 }
@@ -804,25 +809,27 @@ struct Counted {
     storage: &'static str,
     groups: u64,
     rows: u64,
-    /// Row versions past the last row group, dead ones too.
+    /// The rows no row group has: a column-only table's that wait. A
+    /// columnar table's are the row versions past its last group, dead ones too.
     outside: u64,
     columnar_bytes: u64,
     total_bytes: u64,
     columns: Vec<(String, String, u64, u64)>,
 }
 
-async fn counted(database: &Arc<Database>, name: &str) -> Result<Counted, String> {
+async fn counted(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<Counted, String> {
     let (total_bytes, live, _) = crate::core::rql::catalog_views::relation_size(database, name).await?;
     let mut out = Counted { storage: "row", groups: 0, rows: 0, outside: live.max(0) as u64, columnar_bytes: 0, total_bytes, columns: Vec::new() };
     #[cfg(feature = "columnar")]
     if let Some(crate::core::database::relation::Relation::Plain(table)) = database.relation(name)
         && table.schema.special.is_columnar()
     {
-        let figures = crate::core::columnar::store::figures(&table).await.map_err(|e| e.to_string())?;
+        let visibility = table.visibility_for(tx.unwrap_or(crate::core::mvcc::transaction::FROZEN_TX));
+        let figures = crate::core::columnar::store::figures_seen(&*table, &visibility).await.map_err(|e| e.to_string())?;
         out.storage = if table.schema.special.is_column_only() { "column_only" } else { "columnar" };
         out.groups = figures.groups;
         out.rows = figures.rows;
-        out.outside = slots(database, name).await.saturating_sub(figures.frozen_slots);
+        out.outside = figures.outside;
         out.columnar_bytes = figures.bytes;
         for f in visible_fields(&table.schema) {
             if let Some(c) = figures.columns.get(&f.write_order) {
@@ -880,7 +887,7 @@ pub(crate) async fn rows_of(
                 let Some(options) = &parent.analytics else { continue };
                 let (mut rows, mut outside, mut columnar, mut total) = (0, 0, 0, 0);
                 for p in &parent.partitions {
-                    let c = counted(database, &p.name).await?;
+                    let c = counted(database, &p.name, tx).await?;
                     rows += c.rows;
                     outside += c.outside;
                     columnar += c.columnar_bytes;
@@ -911,12 +918,17 @@ pub(crate) async fn rows_of(
         }
         "pg_rdb_analytics_jobs" => {
             let every = JOB_SECS.load(Ordering::Relaxed);
-            for (name, job_secs) in rollups::listed(database, every, tx).await {
-                let ran = ran(database.id, &name, "rollup");
+            #[allow(unused_mut)]
+            let mut jobs: Vec<(String, u64, &'static str)> =
+                rollups::listed(database, every, tx).await.into_iter().map(|(name, secs)| (name, secs, "rollup")).collect();
+            #[cfg(feature = "columnar")]
+            jobs.extend(settling::listed(database, tx).await.into_iter().map(|name| (name, every, "settle")));
+            for (name, job_secs, job) in jobs {
+                let ran = ran(database.id, &name, job);
                 let shown = |at: i64| V::T(analytics::printed(Kind::TimestampTz, at / 1_000_000 * 1_000_000));
                 out.push(vec![
                     t(&name),
-                    t("rollup"),
+                    t(job),
                     n(job_secs),
                     ran.as_ref().map_or(V::N, |r| shown(r.at)),
                     ran.as_ref().map_or(V::N, |r| n(r.took_ms)),
@@ -972,7 +984,7 @@ pub(crate) async fn rows_of(
                 }
             }
             for (table, partition, [from, to]) in parts {
-                let c = counted(database, &partition).await?;
+                let c = counted(database, &partition, tx).await?;
                 if view == "pg_rdb_columnar_columns" {
                     for (column, encodings, nulls, bytes) in c.columns {
                         out.push(vec![t(&table), t(&partition), V::T(column), V::T(encodings), n(nulls), n(bytes)]);

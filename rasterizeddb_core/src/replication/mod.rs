@@ -95,6 +95,7 @@ pub mod config;
 pub mod hlc;
 pub mod log;
 pub mod manager;
+mod partitions;
 pub mod peer;
 pub mod protocol;
 pub mod repair;

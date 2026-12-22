@@ -1697,6 +1697,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     use super::declared_partition_statements::crdb;
+    // Said with the COPY's answer, and not lost with a statement it runs.
+    let _notices = crate::core::notice::hold();
     let refusal = |(code, message): (String, String)| (kept_code(&code), message);
     let own = match crdb::copy_begin(database, state).await? {
         Ok(own) => own,
@@ -1748,6 +1750,8 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     use super::declared_partition_statements::crdb;
+    // Said with the COPY's answer, and not lost with a statement it runs.
+    let _notices = crate::core::notice::hold();
     let refusal = |(code, message): (String, String)| (kept_code(&code), message);
     let mut failure: Option<Refusal> = None;
     let own = match crdb::copy_begin(database, state).await? {

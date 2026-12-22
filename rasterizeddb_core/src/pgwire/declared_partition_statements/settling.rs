@@ -20,6 +20,13 @@
 //! The rule is any condition over the table's columns. `now()` in it is
 //! the time of the move, the same for every row of one move.
 //!
+//! A row that another table's foreign key references stays while it is
+//! referenced: its DELETE here would take or blank the rows that reference
+//! it. The job's row in `pg_rdb_analytics_jobs` says how many stay.
+//!
+//! With replication one node's job settles, the one that is told to
+//! ([`SETTLE_HERE`]); its rows travel as any others.
+//!
 //! What is not carried to the settled side: keys (a settled row's id may be
 //! given to a new row) and JSON columns (a table with one is refused). A
 //! column added to the table is added to the settled side by the next move.
@@ -135,7 +142,12 @@ pub(in crate::pgwire) async fn statement<S>(database: &Arc<Database>, state: &mu
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let Some(parsed) = parse(stmt) else { return Ok(None) };
+    let Some(parsed) = parse(stmt) else {
+        return match alter_refusal(database, state, stmt).await {
+            Some((code, message)) => fail_statement(state, stream, &code, &message).await.map(Some),
+            None => Ok(None),
+        };
+    };
     match work(database, state, parsed).await? {
         Ok(tag) => send_command_complete(stream, &tag).await,
         Err((code, message)) if state.transaction.is_some() => fail_statement(state, stream, &code, &message).await,
@@ -187,7 +199,12 @@ fn work<'a>(
                 return Ok(Err(refuse("25001", "SETTLE TABLE cannot run inside a transaction block: the move is a transaction of its own")));
             }
             return Ok(match entry(database, name, None).await {
-                Ok(Some(_)) => move_rows(database, name).await.map(|n| format!("SETTLE {n}")),
+                Ok(Some(_)) => move_rows(database, name).await.map(|moved| {
+                    if let Some(staying) = moved.staying {
+                        crate::core::notice::push("NOTICE", "00000", staying);
+                    }
+                    format!("SETTLE {}", moved.rows)
+                }),
                 Ok(None) => Err(not_settling(name)),
                 Err(e) => Err(e),
             });
@@ -385,6 +402,46 @@ async fn drop_table(database: &Arc<Database>, state: &mut SessionState, name: &s
     Ok(Ok("DROP TABLE".to_string()))
 }
 
+/// Why `stmt` may not run: an `ALTER TABLE` of a settling table that its
+/// settled side does not follow. A move adds a column there and does nothing
+/// else: over a renamed column, a dropped or a retyped one, or a new one with
+/// a value of its own, the settled rows read NULL.
+async fn alter_refusal(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<Failure> {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
+    use crate::core::rql::views::TableDdl;
+    if !crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "ALTER") || !database.has_table(TABLE) {
+        return None;
+    }
+    let Some(TableDdl::Alter { name, rename_to: None }) = crate::core::rql::views::table_ddl(stmt) else { return None };
+    let name = name.to_ascii_lowercase();
+    let text = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
+    let actions = parse_alter_table_actions(&crate::core::sql_scan::fold_core_statement(&text)).ok()?;
+    let found = entry(database, &name, state.current_tx()).await.ok()??;
+    // (Whoever may not change the table is told that.)
+    if state.role_rights() && privilege_statements::check(database, state, stmt).await.is_some() {
+        return None;
+    }
+    let what = actions.iter().find_map(|a| match &a.action {
+        AlterAction::RenameColumn { .. } => Some("RENAME COLUMN"),
+        AlterAction::DropColumn { .. } => Some("DROP COLUMN"),
+        AlterAction::AlterColumn { detail, .. } if detail.trim_start().get(..4).is_some_and(|d| d.eq_ignore_ascii_case("TYPE")) => {
+            Some("ALTER COLUMN TYPE")
+        }
+        AlterAction::AddColumn { default: Some(value), .. } if !value.trim().eq_ignore_ascii_case("NULL") => Some("ADD COLUMN with a DEFAULT"),
+        AlterAction::AddColumn { generated: Some(_), .. } => Some("ADD COLUMN of a generated column"),
+        AlterAction::AddColumn { nullable: false, .. } => Some("ADD COLUMN of a NOT NULL column"),
+        AlterAction::AddColumn { json: true, .. } | AlterAction::AddColumn { db_type: DbType::JSONB | DbType::JSONTEXT, .. } => {
+            Some("ADD COLUMN of a JSON column")
+        }
+        _ => None,
+    })?;
+    Some(refuse(
+        "0A000",
+        format!("{what} on settling table \"{name}\" is not supported yet: its settled rows, in \"{}\", would not follow it", found.settled),
+    ))
+}
+
 /// `rule` with every `now()` (and what else names the current time) as the
 /// one instant `at`: what a move asks twice, of the same rows.
 pub(super) fn at_instant(rule: &str, at: &str) -> String {
@@ -464,12 +521,223 @@ async fn align(database: &Arc<Database>, own: &mut Own, name: &str, found: &Entr
     Ok(names)
 }
 
-/// Moves the rows of settling table `name` for which its rule holds to its
-/// settled side, as one transaction: how many.
-pub(crate) async fn move_rows(database: &Arc<Database>, name: &str) -> Result<u64, Failure> {
-    let Some(found) = entry(database, name, None).await? else { return Ok(0) };
+/// What a move did: how many rows settled, and what is to be said of those
+/// that meet the rule and stay.
+pub(crate) struct Moved {
+    pub(crate) rows: u64,
+    pub(crate) staying: Option<String>,
+}
+
+/// The rows one statement of a move names, by a key of one column (an `IN`
+/// list, answered by the key's index) and of several.
+const NAMED_AT_ONCE: usize = 1_000;
+const NAMED_AT_ONCE_BY_SEVERAL: usize = 128;
+
+/// A column a table's rows are named by.
+pub(super) struct KeyColumn {
+    pub(super) name: String,
+    pub(super) quoted: String,
+    /// What a value of it is cast to.
+    cast: Option<&'static str>,
+    nullable: bool,
+}
+
+/// The columns that name a row of a table of `schema`; none when it has no
+/// key.
+pub(super) fn key_columns(schema: &TableSchema) -> Vec<KeyColumn> {
+    let Some(found) = crate::core::row::identifying_key::identifying_key(schema) else { return Vec::new() };
+    let mut key = Vec::with_capacity(found.fields.len());
+    for f in &found.fields {
+        // (A key over a column with a collation of its own is kept on a
+        // column beside it.)
+        let name = crate::core::rql::collation::base_of_key(&f.name);
+        key.push(KeyColumn {
+            quoted: quote_ident(&name),
+            cast: field(&schema.fields, &name).and_then(cast_of),
+            nullable: crate::core::rql::nullable::is_nullable(&name, &schema.fields),
+            name,
+        });
+    }
+    key
+}
+
+/// The condition that names `rows` of a table whose rows are named by
+/// `key`, each the values of it.
+pub(super) fn named(key: &[KeyColumn], rows: &[Vec<Option<String>>]) -> String {
+    let value = |at: usize, row: &Vec<Option<String>>| literal_in_list(row.get(at).and_then(Option::as_deref), key[at].cast);
+    if let [only] = key {
+        let values: Vec<String> = rows.iter().map(|row| value(0, row)).collect();
+        return format!("{} IN ({})", only.quoted, values.join(", "));
+    }
+    let each: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            let terms: Vec<String> = key.iter().enumerate().map(|(at, column)| format!("{} = {}", column.quoted, value(at, row))).collect();
+            format!("({})", terms.join(" AND "))
+        })
+        .collect();
+    format!("({})", each.join(" OR "))
+}
+
+/// How many rows one statement names.
+pub(super) fn named_at_once(key: &[KeyColumn]) -> usize {
+    if key.len() == 1 { NAMED_AT_ONCE } else { NAMED_AT_ONCE_BY_SEVERAL }
+}
+
+/// Which of the rows that meet the rule may go. One that a foreign key
+/// references stays: the move deletes it here, and that DELETE would be
+/// refused, or would delete or blank the rows that reference it. So does one
+/// with no value in its key, when rows are named by it.
+struct Choice {
+    /// The columns a row is named by. None: the table has no key to name a
+    /// row by.
+    key: Vec<KeyColumn>,
+    /// The tables whose foreign keys point at the table, itself not among
+    /// them, by name.
+    children: Vec<String>,
+    /// Whether one of its own does.
+    itself: bool,
+    /// What a row that may go meets beside the rule: empty, or ` AND …`.
+    free: String,
+    /// Whether the rows are to be named by their keys though all may go.
+    by_key: bool,
+}
+
+impl Choice {
+    async fn of(database: &Arc<Database>, name: &str, rule: &str) -> Result<Choice, Failure> {
+        // (What it reads the table's owner may have no right to.)
+        let reads_more = policy_paths::holds_a_query(rule) || policy_paths::calls_a_routine(database, rule).await;
+        use crate::core::rql::collation::base_of_key;
+        let Some(view) = database.schema_view(name) else {
+            return Err(refuse("42P01", format!("relation \"{name}\" does not exist")));
+        };
+        let schema = view.schema().clone();
+        drop(view);
+        let table = quote_ident(name);
+        let key = key_columns(&schema);
+        let mut free = String::new();
+        let set: String = key.iter().filter(|c| c.nullable).map(|c| format!(" AND {} IS NOT NULL", c.quoted)).collect();
+        let mut children = Vec::new();
+        let mut itself = false;
+        for (child, fk) in database.referencing_keys(name) {
+            if fk.is_deleted || !database.has_table(&child) {
+                continue;
+            }
+            let pairs: Vec<(String, String)> = fk
+                .columns
+                .iter()
+                .zip(&fk.parent_columns)
+                .map(|(c, p)| (quote_ident(&base_of_key(c)), quote_ident(&base_of_key(p))))
+                .collect();
+            // A row that is taken for free and is not would take others with
+            // it: only what compares as the foreign key itself does.
+            if !fk.on_delete.blocks() && fk.columns.iter().chain(&fk.parent_columns).any(|c| base_of_key(c) != *c) {
+                return Err(refuse(
+                    "0A000",
+                    format!(
+                        "the rows of \"{name}\" are not settled: \"{child}\" references it ON DELETE {} by a column with a collation of its own",
+                        fk.on_delete.sql()
+                    ),
+                ));
+            }
+            if child.eq_ignore_ascii_case(name) {
+                itself = true;
+                let list = |of: Vec<&String>| of.into_iter().map(String::as_str).collect::<Vec<_>>().join(", ");
+                let (from, to) = (list(pairs.iter().map(|(c, _)| c).collect()), list(pairs.iter().map(|(_, p)| p).collect()));
+                let given: Vec<String> = pairs.iter().map(|(c, _)| format!("{c} IS NOT NULL")).collect();
+                let to = if pairs.len() == 1 { to } else { format!("({to})") };
+                free.push_str(&format!(" AND NOT ({to} IN (SELECT {from} FROM {table} WHERE {}))", given.join(" AND ")));
+                continue;
+            }
+            let same: Vec<String> = pairs.iter().map(|(c, p)| format!("rdb_child.{c} = {table}.{p}")).collect();
+            free.push_str(&format!(
+                " AND NOT EXISTS (SELECT 1 FROM {} AS rdb_child WHERE {})",
+                quote_ident(&child),
+                same.join(" AND ")
+            ));
+            children.push(child);
+        }
+        children.sort();
+        children.dedup();
+        // A peer runs the DELETE against its own rows: by the rule, it took
+        // one that had come to meet it there and was never settled here.
+        let replicating = database.replication.is_active();
+        if replicating && key.is_empty() {
+            return Err(refuse(
+                "0A000",
+                format!("the rows of \"{name}\" are not settled: with replication a move names its rows by a key, and it has none"),
+            ));
+        }
+        let by_key = !key.is_empty() && (replicating || reads_more && set.is_empty());
+        if replicating || !free.is_empty() {
+            free.insert_str(0, &set);
+        }
+        Ok(Choice { key, children, itself, free, by_key })
+    }
+
+    /// What is said of `n` rows of `name` that meet the rule and stay.
+    fn staying(&self, name: &str, n: u64) -> Option<String> {
+        if n == 0 {
+            return None;
+        }
+        let mut by: Vec<String> = self.children.iter().map(|c| format!("\"{c}\"")).collect();
+        if self.itself {
+            by.push(format!("\"{name}\" itself"));
+        }
+        Some(match by.is_empty() {
+            true => format!("{n} rows of \"{name}\" meet the rule and stay: their key holds a NULL"),
+            false => format!("{n} rows of \"{name}\" meet the rule and stay while rows of {} reference them", by.join(", ")),
+        })
+    }
+}
+
+/// `value` as a statement compares a key column of type `cast` with it: bare,
+/// for a cast there keeps the key's index from answering.
+fn literal_in_list(value: Option<&str>, cast: Option<&str>) -> String {
+    let Some(value) = value else { return "NULL".to_string() };
+    let digits = value.strip_prefix('-').unwrap_or(value);
+    let number = digits.starts_with(|c: char| c.is_ascii_digit())
+        && digits.ends_with(|c: char| c.is_ascii_digit())
+        && digits.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+    match cast {
+        Some("smallint" | "integer" | "bigint" | "numeric") if number => value.to_string(),
+        Some("boolean") if value == "t" => "TRUE".to_string(),
+        Some("boolean") => "FALSE".to_string(),
+        _ => crate::auth::quote(value),
+    }
+}
+
+/// The rows of `sql`, asked by the job itself, which may read what the
+/// table's owner may not; through the path a client's query takes, for it
+/// may join, and its values come as text. (Boxed and named, as [`Own::run`]
+/// is.)
+fn asked<'a>(database: &'a Arc<Database>, own: &'a mut Own, sql: &'a str) -> analytics::Boxed<'a, Result<Vec<Vec<Option<String>>>, Failure>> {
+    Box::pin(async move {
+        own.state.message_us = crate::core::statement_clock::wall_us();
+        // (A table that references this one may be a partitioned one.)
+        let was = std::mem::replace(&mut own.state.partition_internal, false);
+        let ran = query(database, &mut own.state, sql).await;
+        own.state.partition_internal = was;
+        Ok(ran.map_err(|e| engine(e.to_string()))?.map_err(engine)?.rows)
+    })
+}
+
+async fn number(database: &Arc<Database>, own: &mut Own, sql: &str) -> Result<u64, Failure> {
+    let rows = asked(database, own, sql).await?;
+    rows.first()
+        .and_then(|r| r.first())
+        .and_then(|n| n.as_deref())
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| engine(format!("no count came of: {sql}")))
+}
+
+/// Moves the rows of settling table `name` for which its rule holds, and
+/// which no other row references, to its settled side, as one transaction.
+pub(crate) async fn move_rows(database: &Arc<Database>, name: &str) -> Result<Moved, Failure> {
+    let nothing = Moved { rows: 0, staying: None };
+    let Some(found) = entry(database, name, None).await? else { return Ok(nothing) };
     if !database.has_table(name) || !database.has_table(&found.settled) {
-        return Ok(0);
+        return Ok(nothing);
     }
     // Rows its policies guard are not moved to where none does.
     let acl = crate::core::rql::privileges::load_shared(database, None).await.map_err(engine)?;
@@ -481,18 +749,23 @@ pub(crate) async fn move_rows(database: &Arc<Database>, name: &str) -> Result<u6
         ));
     }
     let table = quote_ident(name);
-    let count = |rule: &str| format!("SELECT count(*)::text FROM {table} WHERE ({rule})");
-    let counted = |rows: Vec<Vec<String>>| rows.first().and_then(|r| r.first()).and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
+    let count = |condition: &str| format!("SELECT count(*)::text FROM {table} WHERE {condition}");
     // Nothing to move, most times: asked without a lock.
-    if counted(dp::rows(database, &count(&found.rule), None).await.map_err(engine)?) == 0 {
-        return Ok(0);
+    let meeting = counted(dp::rows(database, &count(&format!("({})", found.rule)), None).await.map_err(engine)?);
+    if meeting == 0 {
+        return Ok(nothing);
     }
     let mut own = Own::new(database, "rdb_analytics");
     own.state.partition_internal = true;
+    // Nor is a lock taken for rows that all stay: readers wait for it.
+    let choice = Choice::of(database, name, &found.rule).await?;
+    if !choice.free.is_empty() && number(database, &mut own, &count(&format!("({}){}", found.rule, choice.free))).await? == 0 {
+        return Ok(Moved { rows: 0, staying: choice.staying(name, meeting) });
+    }
     own.run("BEGIN").await?;
-    let moved = move_in(database, &mut own, name, &found, &count, &counted).await;
+    let moved = move_in(database, &mut own, name, &found).await;
     match moved {
-        Ok(n) if n > 0 => {
+        Ok(moved) if moved.rows > 0 => {
             if let Err(e) = own.run("COMMIT").await {
                 own.rollback().await;
                 return Err(e);
@@ -500,11 +773,11 @@ pub(crate) async fn move_rows(database: &Arc<Database>, name: &str) -> Result<u6
             // Few rows wait in the settled side's row files until there
             // are enough of them for a row group.
             analytics::move_waiting_soon(database.clone(), found.settled.clone());
-            Ok(n)
+            Ok(moved)
         }
-        Ok(_) => {
+        Ok(moved) => {
             own.rollback().await;
-            Ok(0)
+            Ok(moved)
         }
         Err(e) => {
             own.rollback().await;
@@ -513,26 +786,70 @@ pub(crate) async fn move_rows(database: &Arc<Database>, name: &str) -> Result<u6
     }
 }
 
-async fn move_in(
-    database: &Arc<Database>,
-    own: &mut Own,
-    name: &str,
-    found: &Entry,
-    count: &impl Fn(&str) -> String,
-    counted: &impl Fn(Vec<Vec<String>>) -> u64,
-) -> Result<u64, Failure> {
+fn counted(rows: Vec<Vec<String>>) -> u64 {
+    rows.first().and_then(|r| r.first()).and_then(|n| n.parse::<u64>().ok()).unwrap_or(0)
+}
+
+async fn move_in(database: &Arc<Database>, own: &mut Own, name: &str, found: &Entry) -> Result<Moved, Failure> {
     let Some(tx) = own.state.current_tx() else { return Err(engine("no transaction to move rows in".to_string())) };
-    let names = align(database, own, name, found).await?.join(", ");
-    // No row comes, goes or changes between what is written and what is
-    // deleted; readers go on.
-    own.run(&format!("LOCK TABLE {} IN EXCLUSIVE MODE", quote_ident(name))).await?;
-    let now = &instant(crate::core::rql::analytics::now());
-    let rule = at_instant(&found.rule, now);
-    let rows = counted(dp::rows(database, &count(&rule), Some(tx)).await.map_err(engine)?);
-    if rows == 0 {
-        return Ok(0);
+    let (table, settled) = (quote_ident(name), quote_ident(&found.settled));
+    // The tables that reference this one first, and in one order: no row that
+    // references one of these comes while they are chosen and deleted.
+    let children = Choice::of(database, name, &found.rule).await?.children;
+    if !children.is_empty() {
+        let list: Vec<String> = children.iter().map(|c| quote_ident(c)).collect();
+        own.run(&format!("LOCK TABLE {} IN SHARE MODE", list.join(", "))).await?;
     }
-    let before = format!("SELECT count(*)::text FROM {}", quote_ident(&found.settled));
+    // No row comes, goes or changes between what is written and what is
+    // deleted.
+    own.run(&format!("LOCK TABLE {table} IN EXCLUSIVE MODE")).await?;
+    own.run(&format!("LOCK TABLE {settled} IN ROW EXCLUSIVE MODE")).await?;
+    // As they are under the locks: a foreign key made since is of a table
+    // that is not locked.
+    let choice = Choice::of(database, name, &found.rule).await?;
+    if choice.children.iter().any(|c| !children.contains(c)) {
+        return Err(refuse("40001", format!("could not serialize access: a foreign key onto \"{name}\" was made while its rows were to settle")));
+    }
+    let names = align(database, own, name, found).await?.join(", ");
+    let now = &instant(crate::core::rql::analytics::now());
+    let rule = format!("({})", at_instant(&found.rule, now));
+    let count = |from: &str, condition: &str| format!("SELECT count(*)::text FROM {from} WHERE {condition}");
+    let meeting = counted(dp::rows(database, &count(&table, &rule), Some(tx)).await.map_err(engine)?);
+    if meeting == 0 {
+        return Ok(Moved { rows: 0, staying: None });
+    }
+    // The rule names the rows where it says the same twice and every row that
+    // meets it goes. Otherwise they are chosen here, once, and named by their
+    // keys: the owner, as whom they are moved, may have no right to read what
+    // the choice reads.
+    let may_go = match choice.free.is_empty() {
+        true => meeting,
+        false => number(database, own, &count(&table, &format!("{rule}{}", choice.free))).await?,
+    };
+    if choice.key.is_empty() && may_go != meeting {
+        return Err(refuse(
+            "0A000",
+            format!("the rows of \"{name}\" are not settled: some of them are referenced, and it has no key to name the others by"),
+        ));
+    }
+    let conditions: Vec<String> = match choice.by_key || may_go != meeting {
+        false => vec![rule.clone()],
+        true => {
+            let columns: Vec<&str> = choice.key.iter().map(|column| column.quoted.as_str()).collect();
+            let sql = format!("SELECT {} FROM {table} WHERE {rule}{}", columns.join(", "), choice.free);
+            let chosen = asked(database, own, &sql).await?;
+            if chosen.len() as u64 != may_go {
+                return Err(refuse("40001", format!("could not serialize access: the rows of \"{name}\" that settle changed as they were chosen")));
+            }
+            chosen.chunks(named_at_once(&choice.key)).map(|rows| named(&choice.key, rows)).collect()
+        }
+    };
+    let rows = may_go;
+    let staying = choice.staying(name, meeting.saturating_sub(rows));
+    if rows == 0 {
+        return Ok(Moved { rows, staying });
+    }
+    let before = format!("SELECT count(*)::text FROM {settled}");
     let had = counted(dp::rows(database, &before, Some(tx)).await.map_err(engine)?);
     // As the table's owner, no superuser unless it is one: these fire the
     // triggers of either side, whose bodies are a client's.
@@ -544,10 +861,15 @@ async fn move_in(
         job = Some(std::mem::replace(&mut own.state.principal, as_owner));
     }
     own.state.system_catalog = false;
-    let mut moved =
-        own.run(&format!("INSERT INTO {} ({names}) SELECT {names} FROM {} WHERE ({rule})", quote_ident(&found.settled), quote_ident(name))).await;
-    if moved.is_ok() {
-        moved = own.run(&format!("DELETE FROM {} WHERE ({rule})", quote_ident(name))).await;
+    let mut moved = Ok(());
+    for condition in &conditions {
+        moved = own.run(&format!("INSERT INTO {settled} ({names}) SELECT {names} FROM {table} WHERE {condition}")).await;
+        if moved.is_ok() {
+            moved = own.run(&format!("DELETE FROM {table} WHERE {condition}")).await;
+        }
+        if moved.is_err() {
+            break;
+        }
     }
     own.state.system_catalog = true;
     if let Some(job) = job {
@@ -555,7 +877,10 @@ async fn move_in(
     }
     moved?;
     // Each row on one side: as many came as were asked for, and none is left.
-    let left = counted(dp::rows(database, &count(&rule), Some(tx)).await.map_err(engine)?);
+    let mut left = 0;
+    for condition in &conditions {
+        left += counted(dp::rows(database, &count(&table, condition), Some(tx)).await.map_err(engine)?);
+    }
     let has = counted(dp::rows(database, &before, Some(tx)).await.map_err(engine)?);
     if left != 0 || has != had + rows {
         return Err(refuse(
@@ -563,8 +888,22 @@ async fn move_in(
             format!("could not serialize access: {rows} rows of \"{name}\" were to settle, {} arrived and {left} stayed", has.saturating_sub(had)),
         ));
     }
-    Ok(rows)
+    Ok(Moved { rows, staying })
 }
+
+/// The settling tables, for the list of the background jobs.
+pub(super) async fn listed(database: &Arc<Database>, tx: Option<TxId>) -> Vec<String> {
+    if !database.has_table(TABLE) {
+        return Vec::new();
+    }
+    let rows = dp::rows(database, &format!("SELECT tbl FROM {TABLE} ORDER BY tbl"), tx).await.unwrap_or_default();
+    rows.into_iter().filter_map(|row| row.into_iter().next()).collect()
+}
+
+/// Whether this node's background job settles rows while the database
+/// replicates (`analytics.settle_here`). Two nodes that settle the same row
+/// each send it to the other: it was on the settled side twice.
+pub(crate) static SETTLE_HERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// One pass over the database's settling tables: each one's rows moved.
 pub(super) async fn pass(database: &Arc<Database>) {
@@ -574,13 +913,21 @@ pub(super) async fn pass(database: &Arc<Database>) {
     let Ok(tables) = dp::rows(database, &format!("SELECT tbl FROM {TABLE} ORDER BY tbl"), None).await else { return };
     for name in tables.into_iter().filter_map(|row| row.into_iter().next()) {
         let started = std::time::Instant::now();
-        let moved = move_rows(database, &name).await;
-        if let Ok(n) = &moved
-            && *n > 0
-        {
-            log::info!("settling: moved {n} rows of {name} to its settled side");
+        if database.replication.is_active() && !SETTLE_HERE.load(std::sync::atomic::Ordering::Relaxed) {
+            let said = "nothing is settled on this node: with replication one node settles, the one where SET CONFIG analytics.settle_here = on is given";
+            analytics::said(database.id, &name, "settle", started, 0, Some(said.to_string()));
+            continue;
         }
-        analytics::note(database.id, &name, "settle", started, moved.map_err(|(_, e)| e));
+        let moved = move_rows(database, &name).await;
+        match moved {
+            Ok(Moved { rows, staying }) => {
+                if rows > 0 {
+                    log::info!("settling: moved {rows} rows of {name} to its settled side");
+                }
+                analytics::said(database.id, &name, "settle", started, rows, staying);
+            }
+            Err((_, e)) => analytics::note(database.id, &name, "settle", started, Err(e)),
+        }
     }
 }
 
