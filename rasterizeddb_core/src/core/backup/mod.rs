@@ -559,6 +559,8 @@ pub(crate) struct CopyGates {
 
 impl CopyGates {
     pub(crate) async fn hold() -> CopyGates {
+        #[cfg(test)]
+        let _in_turn = gate_turn().lock().await;
         let relocation = relocation_gate().write().await;
         let compaction = compaction_gate().write().await;
         let deletion = deletion_gate().write().await;
@@ -586,11 +588,38 @@ pub(crate) fn excluded_from_copy(name: &str) -> bool {
     excluded_file(name) || name.ends_with(crate::core::wal::SEGMENT_SUFFIX)
 }
 
+/// Held while a snapshot takes its three gates, in test builds.
+///
+/// The gates are shared by every test in the process. A test that holds the
+/// deletion gate alone ([`hold_snapshot_gate`]) and then starts a rename
+/// stalled when another test's snapshot sat on the relocation gate, waiting
+/// for the deletion gate: the rename could not start, and the test let the
+/// gate go only after it had. A server never holds the deletion gate alone.
+#[cfg(test)]
+fn gate_turn() -> &'static tokio::sync::Mutex<()> {
+    static TURN: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    TURN.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// The deletion gate as [`hold_snapshot_gate`] holds it. No snapshot can
+/// begin to take its gates until this is dropped.
+#[cfg(test)]
+pub(crate) struct HeldSnapshotGate {
+    _deletion: tokio::sync::RwLockWriteGuard<'static, ()>,
+    _in_turn: tokio::sync::MutexGuard<'static, ()>,
+}
+
 /// The deletion gate as a snapshot holds it while it fixes where its copy
 /// begins, for tests.
 #[cfg(test)]
-pub(crate) async fn hold_snapshot_gate() -> tokio::sync::RwLockWriteGuard<'static, ()> {
-    deletion_gate().write().await
+pub(crate) async fn hold_snapshot_gate() -> HeldSnapshotGate {
+    let in_turn = gate_turn().lock().await;
+    // Waits out a snapshot that is copying, so that none holds the
+    // relocation gate once this returns.
+    let relocation = relocation_gate().write().await;
+    let deletion = deletion_gate().write().await;
+    drop(relocation);
+    HeldSnapshotGate { _deletion: deletion, _in_turn: in_turn }
 }
 
 /// The compaction gate as a snapshot's copy holds it, for tests.
@@ -1520,6 +1549,8 @@ impl BackupService {
         let started = std::time::Instant::now();
         let started_at = timeutil::now_unix();
 
+        #[cfg(test)]
+        let in_turn = gate_turn().lock().await;
         // Exclusive for the whole copy, and first: see `RELOCATION_GATE`.
         let no_relocation = relocation_gate().write().await;
         // Exclusive for the whole copy: compaction is the one writer whose
@@ -1528,6 +1559,8 @@ impl BackupService {
         // Exclusive only until the copy's start is fixed below: see
         // `DELETION_GATE`.
         let no_deletion = deletion_gate().write().await;
+        #[cfg(test)]
+        drop(in_turn);
 
         // Before the first cut, so each location's log is a stream of this
         // snapshot and its window opens with the copy's.

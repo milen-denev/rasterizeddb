@@ -1263,7 +1263,7 @@ async fn a_dropped_tables_held_write_does_not_bring_its_file_back() {
 /// copy begins. Bounded: a peer test holding it for long must fail this one,
 /// not hang it.
 #[cfg(feature = "s3_backup")]
-async fn hold_snapshot_start() -> tokio::sync::RwLockWriteGuard<'static, ()> {
+async fn hold_snapshot_start() -> crate::core::backup::HeldSnapshotGate {
     tokio::time::timeout(
         std::time::Duration::from_secs(60),
         crate::core::backup::hold_snapshot_gate(),
