@@ -3781,6 +3781,10 @@ fn untyped_literal_as(other: &Expr, literal: &mut Expr) -> Result<(), String> {
             }
             match parse(t, &[])? {
                 lit @ Expr::Literal { .. } => lit,
+                // `1.50`: the number, and a cast that says only its written
+                // places (`with_written_scale`), which a comparison doesn't
+                // read. It was refused: `'1.50' = 1.5` was 22003.
+                Expr::NumericCast { value, precision: 0, .. } if matches!(*value, Expr::Literal { .. }) => *value,
                 _ => return Err(refuse()),
             }
         }

@@ -222,6 +222,15 @@ const CONSTANTS: &[(&str, &str)] = &[
         r#"SELECT 'y' WHERE NOT ('2026-02-01' = '2026-02-01'::date);"#,
         "",
     ),
+    (r#"SELECT 'na' WHERE '1.50' = 1.5;"#, "na"),
+    (r#"SELECT 'nb' WHERE '1.55' = 1.5;"#, ""),
+    (r#"SELECT 'nc' WHERE '1.45' < 1.5;"#, "nc"),
+    (r#"SELECT 'nd', i FROM one WHERE '1.50' = 1.5;"#, "nd|1"),
+    (r#"SELECT 'ne', '1.50' = 1.5;"#, "ne|t"),
+    (r#"SELECT 'nf' WHERE '1.50' IN (1.5, 2);"#, "nf"),
+    (r#"SELECT 'ng', i FROM one WHERE '1.50' = i + 0.5;"#, "ng|1"),
+    (r#"SELECT 'nh' WHERE 1.5 BETWEEN '1.45' AND '1.55';"#, "nh"),
+    (r#"SELECT 'ni' WHERE '-2.0' < 1.5 AND '100e-2' = 1.0;"#, "ni"),
 ];
 
 const ROWS_AND_SUBQUERIES: &[(&str, &str)] = &[
