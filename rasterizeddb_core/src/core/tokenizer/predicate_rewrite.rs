@@ -4434,6 +4434,17 @@ fn typed_constants(clause: &str, schema: &SmallVec<[SchemaField; 20]>) -> Result
             i = end.max(i + 1);
             continue;
         }
+        // A subquery's names are its own tables', not this one's columns.
+        if bytes[i] == b'(' {
+            let inside = clause[i + 1..].trim_start();
+            if ["SELECT", "VALUES", "WITH"].iter().any(|k| starts_with_keyword(inside, k)) {
+                let Some(close) = matching_close(clause, i) else {
+                    break;
+                };
+                i = close + 1;
+                continue;
+            }
+        }
         // `column = CAST('…' AS type)`, as a row comparison is written out.
         if matches!(bytes[i], b'=' | b'<' | b'>' | b'!') {
             let start = i;
@@ -4520,7 +4531,8 @@ fn typed_constants(clause: &str, schema: &SmallVec<[SchemaField; 20]>) -> Result
                 copied = close + 1;
                 i = close + 1;
             }
-            None => i = open + 1,
+            // From the parenthesis: it may open a subquery, passed over above.
+            None => i = open,
         }
     }
     if copied == 0 {
@@ -4539,7 +4551,8 @@ fn column_before<'s>(text: &str, schema: &'s SmallVec<[SchemaField; 20]>) -> Opt
         .rfind(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '.' | '"' | '$')))
         .map_or(0, |at| past_char_at(text, at));
     let name = &text[start..];
-    if name.is_empty() {
+    // An odd quote is the end of a quoted name with a blank in it (`"x or b"`).
+    if name.is_empty() || name.matches('"').count() % 2 != 0 {
         return None;
     }
     let before = text[..start].trim_end();
@@ -4724,7 +4737,14 @@ fn typed_constant(item: &str, field: &SchemaField) -> Result<Option<String>, Str
                 .map(|text| text.strip_suffix("::cidr").map(str::to_string).unwrap_or(text)),
         });
     }
-    if called && !matches!((&own, &ty), (DbType::TIME, DbType::TIMETZ) | (DbType::CIDR, DbType::INET)) {
+    // PostgreSQL, or pgvector, does have an operator for these: they are left
+    // to the refusal that says so ("cannot compare yet"), not called missing.
+    let converted = |ty: &DbType| {
+        matches!(ty, DbType::MACADDR | DbType::MACADDR8 | DbType::VECTOR | DbType::HALFVEC | DbType::SPARSEVEC)
+    };
+    let kept = matches!((&own, &ty), (DbType::TIME, DbType::TIMETZ) | (DbType::CIDR, DbType::INET))
+        || (converted(&own) && converted(&ty));
+    if called && !kept {
         return Err(format!("operator does not exist: {} = {}", operator_type_of(field), operator_type_name(&ty)));
     }
     Ok(None)
@@ -5684,8 +5704,9 @@ fn quantified_over_expression(body: &str) -> bool {
 }
 
 /// [`quantified_over_expression`], or [`quantified_over_literal`], at any
-/// depth, outside quotes: `NOT (5 = ANY(tags))` has its quantifier inside a group, and left unlifted the
-/// `NOT` was pushed onto it as `<> ALL`, which the tokenizer cannot read.
+/// depth, outside quotes: `NOT (5 = ANY(tags))` has its quantifier inside a
+/// group, and left unlifted the `NOT` was pushed onto it as `<> ALL`, which
+/// the tokenizer cannot read.
 fn quantified_over_expression_anywhere(text: &str) -> bool {
     // Asked of every clause: one that names no quantifier is not walked.
     if !["any", "some", "all"].iter().any(|k| crate::core::sql_scan::contains_ignore_ascii_case(text, k.as_bytes())) {
@@ -5732,7 +5753,8 @@ fn quantified_over_array(body: &str) -> bool {
 /// `n > ANY('{…}')`, `2 = ANY('{…}')`. `id::text` was taken for a column, and
 /// the quantifier refused as "unsupported keyword 'any'".
 fn quantified_over_literal(body: &str) -> bool {
-    top_level_words(body).iter().any(|&(s, e)| {
+    let words = top_level_words(body);
+    words.iter().enumerate().any(|(n, &(s, e))| {
         let word = &body[s..e];
         let any = word.eq_ignore_ascii_case("ANY") || word.eq_ignore_ascii_case("SOME");
         if !(any || word.eq_ignore_ascii_case("ALL")) {
@@ -5745,7 +5767,14 @@ fn quantified_over_literal(body: &str) -> bool {
         let Some(op) = ["<>", "!=", "<=", ">=", "=", "<", ">"].into_iter().find(|op| head.ends_with(op)) else {
             return false;
         };
-        let left = head[..head.len() - op.len()].trim();
+        // Only its own term's left side: `n = 1 AND k = ANY('{…}')` and `NOT k
+        // = ANY('{…}')` compare the column still.
+        let from = words[..n]
+            .iter()
+            .rev()
+            .find(|&&(s, e)| ["AND", "OR", "NOT"].iter().any(|k| body[s..e].eq_ignore_ascii_case(k)))
+            .map_or(0, |&(_, e)| e);
+        let left = head[from..head.len() - op.len()].trim();
         let quoted_name = left.starts_with('"') && crate::core::sql_scan::quoted_end(left.as_bytes(), 0, b'"') == left.len();
         let column_left = quoted_name
             || (left.starts_with(|c: char| c.is_alphabetic() || matches!(c, '_' | '"'))
@@ -10791,6 +10820,10 @@ mod typed_constant_tests {
             format!("k = 'x' || CAST('{A}' AS uuid)"),
             format!("id = ANY(ARRAY['{A}'])"),
             "n IN (CAST(n AS int))".to_string(),
+            // A subquery's `k` is its own table's, whatever its type.
+            format!("EXISTS (SELECT 1 FROM w WHERE k IN (CAST('{A}' AS uuid)))"),
+            format!("n IN (SELECT m FROM w WHERE k IN (CAST('{A}' AS uuid)))"),
+            format!("\"x or k\" IN (CAST('{A}' AS uuid))"),
         ] {
             assert_eq!(typed(&clause), None, "{clause}");
         }
@@ -10839,6 +10872,10 @@ mod typed_constant_tests {
         for clause in ["n = ANY('{2,3}')", "n = SOME('{2,3}')", "t.n = ANY('{2,3}') AND \"k\" = 'x'"] {
             assert!(!scan(clause).as_bytes().contains(&LIFTED_OPEN), "{clause}");
         }
+        // Negated without parentheses, or after another term, it is still the
+        // column's.
+        assert!(scan("NOT k = ANY('{a,b}')").contains("k != 'a' AND k != 'b'"));
+        assert!(scan("n = 1 AND NOT k <> ALL('{a,b}')").contains("k = 'a' OR k = 'b'"));
     }
 
     /// An unquoted NULL is a NULL and a quoted one the text.

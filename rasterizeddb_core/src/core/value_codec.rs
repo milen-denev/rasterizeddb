@@ -3992,8 +3992,11 @@ mod tests {
         for text in ["2026-01-01-05:30", "2026-01-01-0530", "2026-01-01+16", "2026-01-01 10:00+16", "2026-01-01+15:60", "2026-01-01+"] {
             assert_eq!(parse_timestamp_us(text), None, "{text}");
         }
-        for text in ["2026-01-01+02", "2026-01-01Z"] {
+        for text in ["2026-01-01+02", "2026-01-01+05:30", "2026-01-01Z"] {
             assert_eq!(crate::core::pg_types::parse_date(text), crate::core::pg_types::parse_date("2026-01-01"), "{text}");
+        }
+        for text in ["2026-01-01+", "2026-01-01+zz", "2026-01-01ZZ"] {
+            assert_eq!(crate::core::pg_types::parse_date(text), None, "{text}");
         }
     }
 
