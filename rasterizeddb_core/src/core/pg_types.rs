@@ -685,7 +685,8 @@ pub fn format_bit_string(bytes: &[u8]) -> Option<String> {
 /// time of day, so 4713 BC was stored as the year 4713.
 pub fn parse_date(text: &str) -> Option<i32> {
     let (text, bc) = crate::core::value_codec::split_era(text.trim());
-    let date_part = text.split([' ', 'T']).next()?;
+    // A zone after it (`2026-01-01+02`, `2026-01-01Z`) is dropped too.
+    let date_part = text.split([' ', 'T', '+']).next()?.trim_end_matches(['Z', 'z']);
     let mut parts = date_part.split('-');
     // A leading `-` is a BC year; the split then yields an empty first field.
     let (negative, first) = match parts.next()? {

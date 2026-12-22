@@ -796,7 +796,7 @@ pub(crate) fn cast_target(name: &str) -> Option<DbType> {
             "MACADDR8" => DbType::MACADDR8,
             "BIT" => DbType::BIT,
             "VARBIT" | "BIT VARYING" => DbType::VARBIT,
-            "TIME" => DbType::TIME,
+            "TIME" | "TIME WITHOUT TIME ZONE" => DbType::TIME,
             "TIMETZ" | "TIME WITH TIME ZONE" => DbType::TIMETZ,
             "POINT" => DbType::POINT,
             "LINE" => DbType::LINE,
@@ -3199,7 +3199,12 @@ fn quantified_condition(text: &str, schema: &[SchemaField]) -> Result<Option<Con
             split_top_level_commas(body).into_iter().map(|e| e.trim().to_string()).collect()
         }
     } else if inner.starts_with('\'') {
-        match crate::core::tokenizer::predicate_rewrite::pg_array_elements(inner) {
+        // Its array cast says what the elements are read as beside the left
+        // side already.
+        let end = crate::core::sql_scan::quoted_end(inner.as_bytes(), 0, b'\'');
+        let cast = inner[end..].trim();
+        let literal = if cast.starts_with("::") && cast.ends_with("[]") { &inner[..end] } else { inner };
+        match crate::core::tokenizer::predicate_rewrite::pg_array_elements(literal) {
             Some(elements) => elements,
             None => return Ok(None),
         }

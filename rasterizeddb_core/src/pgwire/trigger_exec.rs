@@ -2444,9 +2444,9 @@ fn keyed(fields: &[crate::core::row::schema::SchemaField], key: &[String], q: &s
         // a malformed literal. `=` reads it.
         use crate::core::db_type::DbType as D;
         if f.is_none_or(|f| !matches!(f.db_type, D::ARRAY | D::ARRAYOF(_))) {
-            // The scan reads no cast to these types in an `IN` list ("yields
-            // a UUID value, which a WHERE clause cannot compare yet"); it
-            // reads a plain literal there as the column's type.
+            // The scan reads a plain literal as the column's type; a cast to
+            // one of these would only be taken off again
+            // (`predicate_rewrite::typed_constants`).
             let in_list = |cast: &&str| !matches!(*cast, "uuid" | "time" | "interval" | "jsonb");
             let cast = f.and_then(cast_of).filter(in_list);
             let values: Vec<String> = rows.iter().map(|r| literal(&r[0], cast)).collect();

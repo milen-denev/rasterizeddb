@@ -724,23 +724,10 @@ impl EvaluatedOperand {
         crate::core::rql::expr::yields_timestamp(&self.expr)
     }
 
-    /// Reads `text` as an expression over `schema`.
-    ///
-    /// Only the types whose comparison here is what PostgreSQL's is are
-    /// accepted. A `NUMERIC` is among them because the evaluator yields every
-    /// one at the engine scale, a column's value lifted there as it is read;
-    /// the comparison brings the other side to that scale (see
-    /// `QueryParser::decimal_operands`). A date and a timestamp are encoded as
-    /// their columns are, so a literal is re-encoded at the type and compared
-    /// on the same bytes.
-    pub fn new(
-        text: &str,
-        schema: &[crate::core::row::schema::SchemaField],
-    ) -> Result<Self, String> {
-        let expr = crate::core::rql::expr::parse(text, schema)?;
-        let db_type = crate::core::rql::expr::static_type(&expr);
-        let comparable = matches!(
-            db_type,
+    /// Whether a computed value of type `ty` is one a `WHERE` compares.
+    pub fn compares(ty: &DbType) -> bool {
+        matches!(
+            ty,
             DbType::STRING
                 | DbType::BOOL
                 | DbType::I8
@@ -761,8 +748,25 @@ impl EvaluatedOperand {
                 | DbType::DECIMAL
                 | DbType::DATE
                 | DbType::DATETIME
-        );
-        if !comparable {
+        )
+    }
+
+    /// Reads `text` as an expression over `schema`.
+    ///
+    /// Only the types whose comparison here is what PostgreSQL's is are
+    /// accepted. A `NUMERIC` is among them because the evaluator yields every
+    /// one at the engine scale, a column's value lifted there as it is read;
+    /// the comparison brings the other side to that scale (see
+    /// `QueryParser::decimal_operands`). A date and a timestamp are encoded as
+    /// their columns are, so a literal is re-encoded at the type and compared
+    /// on the same bytes.
+    pub fn new(
+        text: &str,
+        schema: &[crate::core::row::schema::SchemaField],
+    ) -> Result<Self, String> {
+        let expr = crate::core::rql::expr::parse(text, schema)?;
+        let db_type = crate::core::rql::expr::static_type(&expr);
+        if !Self::compares(&db_type) {
             return Err(format!(
                 "'{}' yields a {} value, which a WHERE clause cannot compare yet",
                 text.trim(),
