@@ -502,6 +502,7 @@ public sealed class RasterizedDbCommand : DbCommand
         var format = ResultFormat == RasterizedDbResultFormat.Default ? connection.DefaultResultFormat : ResultFormat;
         var text = raw ? RawIsText : format == RasterizedDbResultFormat.Text;
         var wasInBlock = connector.InBlock;
+        connector.SessionChanged |= parsed.ChangesSession(wasInBlock);
 
         bool stoppable;
         try

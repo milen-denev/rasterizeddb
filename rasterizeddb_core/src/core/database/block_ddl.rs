@@ -756,6 +756,12 @@ impl Database {
         self.schema_view(table).map_or(0, |v| v.schema().incarnation)
     }
 
+    /// Whether an open block other than `root` has run DDL its `ROLLBACK`
+    /// would take back.
+    pub(crate) fn other_block_ddl_open(&self, root: Option<TxId>) -> bool {
+        self.block_ddl.iter().any(|steps| Some(*steps.key()) != root && !steps.value().is_empty())
+    }
+
     /// The tables block `root` has a deferred drop pending for.
     pub(crate) fn block_drops_pending(&self, root: TxId) -> Vec<String> {
         self.block_ddl.get(&root).map_or_else(Vec::new, |steps| {

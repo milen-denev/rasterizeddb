@@ -877,6 +877,16 @@ impl DatabaseCatalog {
     /// discarded rather than resurrected, but the space is not reclaimed until
     /// then.
     pub async fn drop_database(&self, name: &str, current: &str) -> Result<(), String> {
+        self.drop_recorded(name, current, false).await
+    }
+
+    /// `DROP DATABASE … WITH (FORCE)`: the sessions in it are ended
+    /// (57P01), and so is each that connects before the database is gone.
+    pub async fn drop_database_force(&self, name: &str, current: &str) -> Result<(), String> {
+        self.drop_recorded(name, current, true).await
+    }
+
+    async fn drop_recorded(&self, name: &str, current: &str, force: bool) -> Result<(), String> {
         // Each ledger table and vault in it must admit its own DROP.
         if let Some(database) = self.get(name) {
             database.admit_every_special(crate::core::ledger_hooks::WriteKind::Drop)?;
@@ -890,7 +900,7 @@ impl DatabaseCatalog {
         if let Some(tombstone) = &tombstone {
             write_marker(tombstone).map_err(|e| format!("could not drop database \"{}\": {}", name, e))?;
         }
-        if let Err(e) = self.drop_unrecorded(name, current).await {
+        if let Err(e) = self.drop_held(name, current, force).await {
             if let Some(tombstone) = &tombstone {
                 let _ = std::fs::remove_file(tombstone);
             }
@@ -910,6 +920,10 @@ impl DatabaseCatalog {
     /// [`DatabaseCatalog::drop_database`] without recording it for the
     /// peers: what applying a peer's `DROP DATABASE` record does.
     pub(crate) async fn drop_unrecorded(&self, name: &str, current: &str) -> Result<(), String> {
+        self.drop_held(name, current, false).await
+    }
+
+    async fn drop_held(&self, name: &str, current: &str, force: bool) -> Result<(), String> {
         if name == self.default_name {
             return Err(format!(
                 "cannot drop the default database \"{}\"; it is the catalogue root",
@@ -923,12 +937,23 @@ impl DatabaseCatalog {
         // A client that has just closed its connections is still being
         // detached for a moment: as PostgreSQL does, the DROP waits up to
         // five seconds for the other sessions to leave before it refuses.
-        for _ in 0..50 {
+        for _ in 0..if force { 250 } else { 50 } {
             let attached = self.databases.get(name).map(|e| e.sessions.load(Ordering::Acquire)).unwrap_or(0);
             if attached == 0 {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            // Each time round: a pool connects again as soon as it is cut.
+            if force {
+                for (pid, activity) in crate::core::cancel::activities() {
+                    if activity.database == name
+                        && let Some(session) = crate::core::cancel::session_by_pid(pid)
+                    {
+                        log::info!("session {pid} ({}@{name}) ended by DROP DATABASE … WITH (FORCE)", activity.user);
+                        session.terminate();
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(if force { 20 } else { 100 })).await;
         }
 
         let Some(entry) = self.databases.get(name) else {
@@ -1465,6 +1490,75 @@ pub fn validate_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `text` with a space on each side of every `=` outside quotes.
+fn spaced_equals(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut quote = None;
+    for c in text.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c == '=' => {
+                out.push_str(" = ");
+                continue;
+            }
+            _ => {}
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Takes the options of a `CREATE DATABASE` that ask for what every database
+/// here is out of its `words` (and `tokens`, the same words as written),
+/// from `from` on; the refusal of one asking for anything else. Options it
+/// does not know stay, for the caller to refuse.
+fn drop_true_options(tokens: &mut Vec<&str>, words: &mut Vec<String>, from: usize) -> Result<(), String> {
+    if words.get(from).is_some_and(|w| w == "WITH") && words.len() > from + 1 {
+        tokens.remove(from);
+        words.remove(from);
+    }
+    let mut at = from;
+    while at < words.len() {
+        let limit = words[at] == "CONNECTION" && words.get(at + 1).is_some_and(|w| w == "LIMIT");
+        let allowed: &[&str] = match words[at].as_str() {
+            "ENCODING" => &["UTF8", "UTF-8", "UNICODE", "6"],
+            "TABLESPACE" => &["PG_DEFAULT"],
+            "CONNECTION" if limit => &["-1"],
+            "IS_TEMPLATE" => &["FALSE", "OFF", "0"],
+            "ALLOW_CONNECTIONS" => &["TRUE", "ON", "1"],
+            // What `SHOW lc_collate` and `pg_database` report.
+            "LOCALE" | "LC_COLLATE" | "LC_CTYPE" => &["C", "C.UTF-8", "C.UTF8", "POSIX", "EN_US.UTF-8", "EN_US.UTF8"],
+            "LOCALE_PROVIDER" => &["LIBC"],
+            "STRATEGY" => &["WAL_LOG", "FILE_COPY"],
+            // PostgreSQL's empty ones; any other makes a copy.
+            "TEMPLATE" => &["TEMPLATE0", "TEMPLATE1"],
+            _ => {
+                at += 1;
+                continue;
+            }
+        };
+        let mut value = at + if limit { 2 } else { 1 };
+        if words.get(value).is_some_and(|w| w == "=") {
+            value += 1;
+        }
+        let option = if limit { "CONNECTION LIMIT".to_string() } else { words[at].clone() };
+        let Some(asked) = words.get(value) else {
+            return Err(format!("CREATE DATABASE … {option} needs a value"));
+        };
+        let plain = asked.trim_matches(['\'', '"']);
+        if plain == "DEFAULT" || allowed.contains(&plain) {
+            tokens.drain(at..=value);
+            words.drain(at..=value);
+        } else if option == "TEMPLATE" {
+            at = value + 1;
+        } else {
+            return Err(format!("CREATE DATABASE … {option} {} is not supported: every database here has {}", tokens[value], allowed[0]));
+        }
+    }
+    Ok(())
+}
+
 /// A parsed `CREATE DATABASE`, `DROP DATABASE` or `SHOW DATABASES` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DatabaseStatement {
@@ -1493,6 +1587,8 @@ pub enum DatabaseStatement {
     Drop {
         name: String,
         if_exists: bool,
+        /// `[WITH] (FORCE)`: the sessions in it are ended first.
+        force: bool,
     },
     /// Lists what the catalogue holds. It belongs here rather than with the
     /// rest of the introspection surface because the executor is handed one
@@ -1678,6 +1774,8 @@ pub fn parse_database_statement(sql: &str) -> Option<Result<DatabaseStatement, S
                 }
                 None => (None, trimmed.to_string(), upper),
             };
+            // `ENCODING='UTF8'` is three words, as `ENCODING = 'UTF8'` is.
+            let (trimmed, upper) = (spaced_equals(&trimmed), spaced_equals(&upper));
             let tokens: Vec<&str> = trimmed.split_whitespace().collect();
             let if_not_exists = upper.contains("IF NOT EXISTS");
             let index = if if_not_exists { 5 } else { 2 };
@@ -1701,6 +1799,9 @@ pub fn parse_database_statement(sql: &str) -> Option<Result<DatabaseStatement, S
                 let start = if at > index + 1 && words_owned[at - 1] == "WITH" { at - 1 } else { at };
                 tokens.drain(start..=end);
                 words_owned.drain(start..=end);
+            }
+            if let Err(e) = drop_true_options(&mut tokens, &mut words_owned, index + 1) {
+                return Some(Err(e));
             }
             // `TEMPLATE db` is a copy: a branch of `db`. `template0` and
             // `template1` are PostgreSQL's empty templates, a plain create.
@@ -1737,12 +1838,11 @@ pub fn parse_database_statement(sql: &str) -> Option<Result<DatabaseStatement, S
                     });
                 }
             }
-            // `WITH OWNER`, `ENCODING` and the rest are silently
-            // accepted by nothing here; saying so beats creating a database
-            // that ignores half of what was asked for.
+            // Nothing is accepted and ignored: saying so beats creating a
+            // database that is not what was asked for.
             if tokens.len() > index + 1 {
                 return Some(Err(format!(
-                    "CREATE DATABASE takes no options here; unexpected {:?}",
+                    "CREATE DATABASE does not take this option here: {:?}",
                     tokens[index + 1]
                 )));
             }
@@ -1792,7 +1892,21 @@ pub fn parse_database_statement(sql: &str) -> Option<Result<DatabaseStatement, S
             let Some(name) = tokens.get(index).map(|t| fold(t)) else {
                 return Some(Err("DROP DATABASE names no database".to_string()));
             };
-            Some(Ok(DatabaseStatement::Drop { name, if_exists }))
+            // `[WITH] (FORCE)`, PostgreSQL's one option. Anything else after
+            // the name is refused: it was passed over, FORCE with it.
+            let rest: String = tokens.get(index + 1..).unwrap_or_default().concat().to_ascii_uppercase();
+            let options = rest.strip_prefix("WITH").unwrap_or(&rest);
+            let force = match options.strip_prefix('(').and_then(|o| o.strip_suffix(')')) {
+                None if rest.is_empty() => false,
+                Some(list) if !list.is_empty() => match list.split(',').find(|o| *o != "FORCE") {
+                    None => true,
+                    Some(other) => {
+                        return Some(Err(format!("unrecognized DROP DATABASE option \"{}\"", other.to_ascii_lowercase())));
+                    }
+                },
+                _ => return Some(Err("DROP DATABASE takes a name and WITH (FORCE)".to_string())),
+            };
+            Some(Ok(DatabaseStatement::Drop { name, if_exists, force }))
         }
         _ => None,
     }
@@ -1863,9 +1977,27 @@ mod tests {
                 .unwrap(),
             DatabaseStatement::Drop {
                 name: "staging".to_string(),
-                if_exists: true
+                if_exists: true,
+                force: false,
             }
         );
+        for (sql, want) in [
+            ("DROP DATABASE staging", Some(false)),
+            ("DROP DATABASE staging WITH (FORCE)", Some(true)),
+            ("drop database staging with(force);", Some(true)),
+            ("DROP DATABASE IF EXISTS staging ( force )", Some(true)),
+            ("DROP DATABASE staging WITH", None),
+            ("DROP DATABASE staging WITH ()", None),
+            ("DROP DATABASE staging WITH (QUICK)", None),
+            ("DROP DATABASE staging CASCADE", None),
+        ] {
+            let got = match parse_database_statement(sql) {
+                Some(Ok(DatabaseStatement::Drop { name, force, .. })) if name == "staging" => Some(force),
+                Some(Err(_)) => None,
+                other => panic!("{sql}: {other:?}"),
+            };
+            assert_eq!(got, want, "{sql}");
+        }
         assert_eq!(
             parse_database_statement("CREATE DATABASE IF NOT EXISTS staging")
                 .unwrap()
@@ -1881,11 +2013,47 @@ mod tests {
 
     #[test]
     fn unsupported_options_are_reported_rather_than_ignored() {
-        // OWNER is taken (the roles work); the rest are still refused.
-        assert!(
-            parse_database_statement("CREATE DATABASE x WITH ENCODING 'LATIN1'")
-                .unwrap()
-                .is_err()
+        // OWNER is taken (the roles work), and a value every database has.
+        for sql in [
+            "CREATE DATABASE x WITH ENCODING 'LATIN1'",
+            "CREATE DATABASE x ENCODING='SQL_ASCII'",
+            "CREATE DATABASE x TABLESPACE fast",
+            "CREATE DATABASE x CONNECTION LIMIT 5",
+            "CREATE DATABASE x IS_TEMPLATE true",
+            "CREATE DATABASE x LC_COLLATE 'de_DE.UTF-8'",
+            "CREATE DATABASE x ENCODING",
+            "CREATE DATABASE x OID 5",
+        ] {
+            assert!(parse_database_statement(sql).unwrap().is_err(), "{sql}");
+        }
+    }
+
+    /// Catches the option a tool's dialog always sends refused though it
+    /// asks for what every database is.
+    #[test]
+    fn options_that_are_already_true_are_taken() {
+        let made = |owner: Option<&str>| {
+            Some(Ok(DatabaseStatement::Create {
+                name: "x".into(),
+                if_not_exists: false,
+                owner: owner.map(str::to_string),
+                encryption: None,
+            }))
+        };
+        for sql in [
+            "CREATE DATABASE x ENCODING = 'UTF8'",
+            "CREATE DATABASE x encoding='utf-8'",
+            "CREATE DATABASE x WITH ENCODING 'UTF8' TEMPLATE = template0",
+            "CREATE DATABASE x TEMPLATE template0 ENCODING DEFAULT",
+        ] {
+            assert_eq!(parse_database_statement(sql), made(None), "{sql}");
+        }
+        assert_eq!(
+            parse_database_statement(
+                "CREATE DATABASE x\n    WITH\n    OWNER = bob\n    ENCODING = 'UTF8'\n    TABLESPACE = pg_default\n    \
+                 CONNECTION LIMIT = -1\n    IS_TEMPLATE = False;"
+            ),
+            made(Some("bob"))
         );
     }
 

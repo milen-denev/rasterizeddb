@@ -34,13 +34,26 @@ pub fn hasher() -> RandomState {
 #[derive(Default, Clone)]
 pub struct HashVal {
     map: HashMap<Box<[u8]>, Box<[u8]>, RandomState>,
+    /// The fields with a lifetime of their own (`HEXPIRE`) and the unix
+    /// millisecond each ends at. `None` for a hash without any, so that one
+    /// pays a null check and nothing else.
+    deadlines: Option<Box<Deadlines>>,
     bytes: usize,
+}
+
+#[derive(Clone)]
+struct Deadlines {
+    at: HashMap<Box<[u8]>, u64, RandomState>,
+    /// No field ends before this, so a write to a hash of many timed fields
+    /// walks them only when one may be over.
+    soonest: u64,
 }
 
 impl HashVal {
     pub fn new() -> Self {
         HashVal {
             map: HashMap::with_hasher(hasher()),
+            deadlines: None,
             bytes: 0,
         }
     }
@@ -48,6 +61,7 @@ impl HashVal {
     pub fn with_capacity(n: usize) -> Self {
         HashVal {
             map: HashMap::with_capacity_and_hasher(n, hasher()),
+            deadlines: None,
             bytes: 0,
         }
     }
@@ -68,8 +82,90 @@ impl HashVal {
         self.map.get(field).map(|v| &**v)
     }
 
-    /// Sets `field`; `true` when it is new.
+    /// Whether `field`'s lifetime has run out at `now`.
+    fn is_over(&self, field: &[u8], now: u64) -> bool {
+        self.deadlines.as_ref().is_some_and(|d| d.soonest <= now && d.at.get(field).is_some_and(|at| *at <= now))
+    }
+
+    /// [`Self::get`] for a reader: a field whose lifetime has run out and
+    /// that no write or sweep has removed yet is absent. `len`, `get` and
+    /// `iter` count such fields; after [`Self::purge`] there are none.
+    pub fn get_at(&self, field: &[u8], now: u64) -> Option<&[u8]> {
+        self.get(field).filter(|_| !self.is_over(field, now))
+    }
+
+    pub fn len_at(&self, now: u64) -> usize {
+        match &self.deadlines {
+            Some(d) if d.soonest <= now => self.iter_at(now).count(),
+            _ => self.len(),
+        }
+    }
+
+    pub fn iter_at(&self, now: u64) -> impl Iterator<Item = (&[u8], &[u8])> {
+        self.iter().filter(move |(f, _)| !self.is_over(f, now))
+    }
+
+    pub fn has_deadlines(&self) -> bool {
+        self.deadlines.is_some()
+    }
+
+    /// When `field`'s own lifetime ends.
+    pub fn deadline(&self, field: &[u8]) -> Option<u64> {
+        self.deadlines.as_ref()?.at.get(field).copied()
+    }
+
+    /// Gives a field that is there a lifetime.
+    pub fn set_deadline(&mut self, field: &[u8], at: u64) {
+        if !self.map.contains_key(field) {
+            return;
+        }
+        let deadlines = self.deadlines.get_or_insert_with(|| {
+            Box::new(Deadlines { at: HashMap::with_hasher(hasher()), soonest: u64::MAX })
+        });
+        deadlines.soonest = deadlines.soonest.min(at);
+        if deadlines.at.insert(field.into(), at).is_none() {
+            self.bytes += field.len() + ELEMENT_OVERHEAD;
+        }
+    }
+
+    /// Takes a field's lifetime away; `false` when it had none.
+    pub fn clear_deadline(&mut self, field: &[u8]) -> bool {
+        let Some(deadlines) = &mut self.deadlines else { return false };
+        if deadlines.at.remove(field).is_none() {
+            return false;
+        }
+        self.bytes -= field.len() + ELEMENT_OVERHEAD;
+        if deadlines.at.is_empty() {
+            self.deadlines = None;
+        }
+        true
+    }
+
+    /// Removes the fields whose lifetime has run out.
+    pub fn purge(&mut self, now: u64) -> usize {
+        let Some(deadlines) = &self.deadlines else { return 0 };
+        if deadlines.soonest > now {
+            return 0;
+        }
+        let over: Vec<Box<[u8]>> = deadlines.at.iter().filter(|(_, at)| **at <= now).map(|(f, _)| f.clone()).collect();
+        for field in &over {
+            self.remove(field);
+        }
+        if let Some(deadlines) = &mut self.deadlines {
+            deadlines.soonest = deadlines.at.values().copied().min().unwrap_or(u64::MAX);
+        }
+        over.len()
+    }
+
+    /// Sets `field`; `true` when it is new. A lifetime it had is gone, as
+    /// after Redis's `HSET`.
     pub fn insert(&mut self, field: &[u8], value: &[u8]) -> bool {
+        self.clear_deadline(field);
+        self.insert_keeping(field, value)
+    }
+
+    /// [`Self::insert`] that keeps the field's lifetime (`HINCRBY`).
+    pub fn insert_keeping(&mut self, field: &[u8], value: &[u8]) -> bool {
         match self.map.get_mut(field) {
             Some(old) => {
                 self.bytes = self.bytes - old.len() + value.len();
@@ -85,6 +181,7 @@ impl HashVal {
     }
 
     pub fn remove(&mut self, field: &[u8]) -> bool {
+        self.clear_deadline(field);
         match self.map.remove(field) {
             Some(old) => {
                 self.bytes -= field.len() + old.len() + ELEMENT_OVERHEAD;

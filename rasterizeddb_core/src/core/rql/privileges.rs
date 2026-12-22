@@ -1132,6 +1132,22 @@ pub async fn load_shared(database: &Arc<Database>, tx: Option<TxId>) -> Result<s
     Ok(std::sync::Arc::new(rows))
 }
 
+/// What to answer when a catalogue a rights check needs (`what`) could not
+/// be read, for `e`: the statement's own end when that is why (its timeout,
+/// a cancel, a lock wait's end, the memory guard), else a refusal. A check
+/// cut off by `statement_timeout` answered 42501, and the client looked for
+/// a missing grant instead of running the statement again.
+pub fn unreadable(what: &str, e: &str) -> (&'static str, String) {
+    if let Some(reason) = crate::core::cancel::tripped() {
+        let message = reason.eval_error().as_str().to_string();
+        return (crate::pgwire::sqlstate_for(&message), message);
+    }
+    match crate::pgwire::sqlstate_for(e) {
+        code @ ("57014" | "55P03" | "40P01" | "40001" | "53200") => (code, e.to_string()),
+        _ => ("42501", format!("permission denied: the {what} catalogue could not be read ({e})")),
+    }
+}
+
 /// [`load_shared`] for what is asked again and again in one transaction (a
 /// trigger's function, for each row): while no transaction is writing the
 /// rows, the committed ones, cached, are what `tx` sees too.
@@ -1281,8 +1297,9 @@ pub async fn rename_role(database: &Arc<Database>, from: &str, to: &str, tx: Opt
 }
 
 /// Every row of `relation`, renamed to `to` (a renamed table keeps its
-/// owner and grants).
+/// owner and grants, and its comments).
 pub async fn rename(database: &Arc<Database>, relation: &str, to: &str, tx: Option<TxId>) -> Result<(), String> {
+    crate::core::rql::comments::rename(database, relation, to, tx).await?;
     let rows: Vec<AclRow> = load(database, tx).await?.into_iter().filter(|r| r.relation == relation).collect();
     if rows.is_empty() {
         return Ok(());

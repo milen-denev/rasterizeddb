@@ -26,6 +26,81 @@ pub(crate) const PREFIX: &[u8] = b"\x01SIMPLE;";
 /// The first byte of an answer in this form.
 const ANSWER: u8 = 4;
 
+/// Whether `sql` leaves something in its connection's session that the next
+/// user of the connection would find: the server keeps a `rastcp/1`
+/// connection's session. A setting made inside a block ends with the block; a
+/// prepared statement, a temporary table and a session's advisory lock do
+/// not. Reads the text only, so it may say yes for words in a string, which
+/// costs one new connection, and cannot see into a function.
+pub(crate) fn changes_session(sql: &str, mut in_block: bool) -> bool {
+    let mut rest = sql;
+    loop {
+        rest = after_blanks(rest);
+        let (statement, next) = match rest.find(';') {
+            Some(at) => (&rest[..at], Some(&rest[at + 1..])),
+            None => (rest, None),
+        };
+        let mut words = statement
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .filter(|w| !w.is_empty());
+        let mut word = || words.next().unwrap_or("");
+        let is = |word: &str, any: &[&str]| any.iter().any(|w| word.eq_ignore_ascii_case(w));
+        let first = word();
+        if is(first, &["begin", "start"]) {
+            in_block = true;
+        } else if is(first, &["commit", "end", "rollback", "abort"]) {
+            in_block = false;
+        }
+        let changes = if is(first, &["set"]) {
+            !in_block && !is(word(), &["local", "transaction", "constraints", "config"])
+        } else if is(first, &["reset"]) {
+            !in_block
+        } else if is(first, &["prepare"]) {
+            !is(word(), &["transaction"])
+        } else if is(first, &["create"]) {
+            let second = word();
+            let kind = if is(second, &["local", "global"]) { word() } else { second };
+            is(kind, &["temp", "temporary"])
+        } else {
+            false
+        };
+        if changes || calls_for_session(statement, in_block) {
+            return true;
+        }
+        match next {
+            Some(next) => rest = next,
+            None => return false,
+        }
+    }
+}
+
+/// `sql` without the blanks and comments it starts with.
+fn after_blanks(mut sql: &str) -> &str {
+    loop {
+        sql = sql.trim_start();
+        if let Some(comment) = sql.strip_prefix("--") {
+            sql = comment.split_once('\n').map_or("", |(_, after)| after);
+        } else if let Some(comment) = sql.strip_prefix("/*") {
+            sql = comment.split_once("*/").map_or("", |(_, after)| after);
+        } else {
+            return sql;
+        }
+    }
+}
+
+/// Whether `sql` names `set_config` (outside a block) or a session's advisory
+/// lock function. Looks only around each `_`, so a long text costs little.
+fn calls_for_session(sql: &str, in_block: bool) -> bool {
+    let bytes = sql.as_bytes();
+    let around = |at: usize, before: usize, name: &str| {
+        at.checked_sub(before)
+            .and_then(|from| bytes.get(from..from + name.len()))
+            .is_some_and(|found| found.eq_ignore_ascii_case(name.as_bytes()))
+    };
+    sql.match_indices('_')
+        .any(|(at, _)| (!in_block && around(at, 3, "set_config")) || around(at, 8, "advisory_lock"))
+}
+
 /// One column of a result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SimpleColumn {
@@ -442,6 +517,43 @@ fn read_messages(bytes: &[u8]) -> Result<(SimpleAnswer, Option<Error>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A connection whose session was changed must not go to a pool's next
+    /// caller: without this one caller's advisory lock is held for another.
+    #[test]
+    fn what_a_statement_leaves_in_the_session_is_known() {
+        for sql in [
+            "SET ROLE bob",
+            " -- a; b\n/* c; d */ set search_path = a",
+            "SELECT 1; SET a.b = 1",
+            "RESET ALL",
+            "PREPARE p AS SELECT 1",
+            "SELECT \"set_config\"('a.b', 'c', false)",
+            "SELECT pg_try_advisory_lock(1)",
+            "create local temporary table t (i int)",
+            "SELECT 'é_'; SET ROLE bob",
+        ] {
+            assert!(changes_session(sql, false), "{sql}");
+        }
+        for sql in [
+            "",
+            "UPDATE t\nSET x = 1",
+            "SET  LOCAL ROLE bob",
+            "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE",
+            "BEGIN; SET ROLE bob; COMMIT",
+            "SELECT pg_advisory_xact_lock(1), pg_advisory_unlock(2)",
+            "PREPARE TRANSACTION 'x'",
+            "CREATE TABLE temp (a_ INT)",
+        ] {
+            assert!(!changes_session(sql, false), "{sql}");
+        }
+        // A block's settings end with it; its session locks do not.
+        assert!(!changes_session("SET ROLE bob", true));
+        assert!(!changes_session("SELECT set_config('a.b', 'c', false)", true));
+        assert!(changes_session("COMMIT; SET ROLE bob", true));
+        assert!(changes_session("SELECT pg_advisory_lock(1)", true));
+        assert!(changes_session("PREPARE p AS SELECT 1", true));
+    }
 
     /// A shard the gateway cannot reach is the server's failure, named as
     /// such; only an unreadable or unsupported request reads as an older

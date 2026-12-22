@@ -720,10 +720,9 @@ where
         failure = Some(e);
     }
     if own_block {
-        let end = if failure.is_some() { "ROLLBACK" } else { "COMMIT" };
-        let ended = run_internal(database, state, end).await?;
+        let ended = Box::pin(super::end_own_block(database, state, failure.is_none())).await;
         if failure.is_none()
-            && let Err(e) = ended
+            && let Err((_, e)) = ended
         {
             failure = Some(e);
         }

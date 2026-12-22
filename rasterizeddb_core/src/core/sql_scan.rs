@@ -160,7 +160,7 @@ pub fn string_literal_end(bytes: &[u8], start: usize, escapes: bool) -> usize {
 ///   columns have here.
 ///
 /// Borrowed when the text holds none of them.
-pub fn catalog_syntax(sql: &str) -> Cow<'_, str> {
+fn catalog_qualifiers(sql: &str) -> Cow<'_, str> {
     let has = |needle: &[u8]| contains_ignore_ascii_case(sql, needle);
     if !(has(b"pg_catalog.") || has(b"operator(") || has(b"collate") || has(b"_is_visible") || has(b"\"char\"") || has(b"::oid"))
     {
@@ -262,6 +262,689 @@ pub fn catalog_syntax(sql: &str) -> Cow<'_, str> {
         i += ch.len_utf8();
     }
     Cow::Owned(out)
+}
+
+/// The first pass over every statement's text: [`catalog_qualifiers`], then
+/// the spellings management tools write which no later reader takes. Each
+/// pass looks for one cheap mark first and leaves a statement without it
+/// untouched.
+pub fn catalog_syntax(sql: &str) -> Cow<'_, str> {
+    let mut text = catalog_qualifiers(sql);
+    for pass in [
+        call_names_unquoted as fn(&str) -> Option<String>,
+        spaced_select_lists,
+        reg_type_casts,
+        nested_with_queries,
+        crate::core::rql::cte::hoist_nested_with,
+        schema_qualified_columns,
+        scalar_functions_as_relations,
+        whole_row_json,
+    ] {
+        if let Some(rewritten) = pass(&text) {
+            text = Cow::Owned(rewritten);
+        }
+    }
+    text
+}
+
+/// `sql` with each `(start, end, text)` put in; the edits may come in any
+/// order. `None` when two of them overlap.
+fn with_edits(sql: &str, mut edits: Vec<(usize, usize, String)>) -> Option<String> {
+    edits.sort_by_key(|e| e.0);
+    let mut out = String::with_capacity(sql.len() + 64);
+    let mut copied = 0usize;
+    for (start, end, text) in edits {
+        if start < copied || end < start {
+            return None;
+        }
+        out.push_str(&sql[copied..start]);
+        out.push_str(&text);
+        copied = end;
+    }
+    out.push_str(&sql[copied..]);
+    Some(out)
+}
+
+/// `"substring"(name, 3)`, `pg_catalog."count"(*)`: a function's name in
+/// quotes, as DBeaver's constraint reader writes every call, without them.
+/// A quoted lower-case name is the same name bare, and the functions are
+/// looked up by the bare one ("function '"substring"' is not supported
+/// yet"; with no FROM the call was taken for a column).
+///
+/// Only a name directly before `(` that is a call: not a relation with a
+/// column list (`INSERT INTO "left"(a)`, `REFERENCES "t"(id)`, `AS "x"(a)`),
+/// and not a reserved word, which is a name only in quotes.
+fn call_names_unquoted(sql: &str) -> Option<String> {
+    let bytes = sql.as_bytes();
+    // Words a relation's (or another object's) name follows.
+    const NAMES_AN_OBJECT: &[&str] = &[
+        "INTO", "TABLE", "EXISTS", "REFERENCES", "COPY", "ONLY", "AS", "WITH", "RECURSIVE", "UPDATE", "TRUNCATE",
+        "ANALYZE", "ANALYSE", "VACUUM", "INDEX", "ADD", "COLUMN", "CONSTRAINT", "KEY", "TYPE", "VIEW",
+    ];
+    let ddl = starts_with_keyword(sql.trim_start(), "CREATE");
+    let names_a_function = |name: &str, before: &str| {
+        name.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+            && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            && name != "char"
+            && !RESERVED_WORDS.iter().any(|w| w.eq_ignore_ascii_case(name))
+            && !NAMES_AN_OBJECT.iter().any(|w| before.eq_ignore_ascii_case(w))
+            && !(ddl && before.eq_ignore_ascii_case("ON"))
+    };
+    // Looked for from each quote before a `(`, so that the `INSERT INTO "t"
+    // ("a")` an ORM writes for every row is not read word by word.
+    let candidate = memchr::memchr_iter(b'"', bytes).any(|close| {
+        if bytes[close + 1..].iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'(') {
+            return false;
+        }
+        let Some(open) = memchr::memrchr(b'"', &bytes[..close]) else { return false };
+        // Back over the name's qualifiers to the word before it.
+        let mut at = open;
+        while at > 0 && bytes[at - 1] == b'.' {
+            let part = at - 1;
+            at = if part > 0 && bytes[part - 1] == b'"' {
+                memchr::memrchr(b'"', &bytes[..part - 1]).unwrap_or(0)
+            } else {
+                bytes[..part].iter().rposition(|b| !is_identifier_byte(*b)).map_or(0, |p| p + 1)
+            };
+        }
+        let head = sql[..at].trim_end();
+        let word = head.bytes().rposition(|b| !is_identifier_byte(b)).map_or(0, |p| p + 1);
+        names_a_function(&sql[open + 1..close], &head[word..])
+    });
+    if !candidate {
+        return None;
+    }
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    // The word before the name being read, a qualified name counted as one.
+    let mut before = "";
+    let mut last = "";
+    // Where `"pg_catalog".` stands, once read: the bare form is dropped before
+    // this pass, and the quoted one goes with the call it qualifies.
+    let mut catalog: Option<(usize, usize)> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let quoted = bytes[i] == b'"';
+        if !quoted {
+            if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+                last = "";
+                i = end.max(i + 1);
+                continue;
+            }
+            if !is_identifier_byte(bytes[i]) {
+                if !bytes[i].is_ascii_whitespace() && bytes[i] != b'.' {
+                    last = "";
+                }
+                i += 1;
+                continue;
+            }
+        }
+        let start = i;
+        let end = if quoted {
+            quoted_end(bytes, i, b'"').max(i + 1).min(bytes.len())
+        } else {
+            let mut j = i;
+            while j < bytes.len() && is_identifier_byte(bytes[j]) {
+                j += 1;
+            }
+            j
+        };
+        if start == 0 || bytes[start - 1] != b'.' {
+            before = std::mem::take(&mut last);
+        }
+        if quoted {
+            last = "";
+            let name = sql.get(start + 1..end.saturating_sub(1)).unwrap_or("");
+            let called = bytes[end..].iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'(');
+            if called && names_a_function(name, before) {
+                let from = catalog.filter(|(_, dot)| dot + 1 == start).map_or(start, |(from, _)| from);
+                edits.push((from, end, name.to_string()));
+            }
+            let qualifies = name == "pg_catalog" && bytes.get(end) == Some(&b'.') && (start == 0 || bytes[start - 1] != b'.');
+            catalog = qualifies.then_some((start, end));
+        } else {
+            last = &sql[start..end];
+        }
+        i = end;
+    }
+    if edits.is_empty() { None } else { with_edits(sql, edits) }
+}
+
+/// `SELECT(count(id) > 0) FROM t` and `SELECT*FROM t` with the space every
+/// reader of a select list looks for: written inside a subquery (Metabase,
+/// Django), it was "Not a SELECT query".
+fn spaced_select_lists(sql: &str) -> Option<String> {
+    if !(contains_ignore_ascii_case(sql, b"select(") || contains_ignore_ascii_case(sql, b"select*")) {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let mut edits = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        let word = (i == 0 || !(is_identifier_byte(bytes[i - 1]) || bytes[i - 1] == b'.'))
+            && bytes.len() - i > 6
+            && bytes[i..i + 6].eq_ignore_ascii_case(b"SELECT")
+            && matches!(bytes[i + 6], b'(' | b'*');
+        if word {
+            edits.push((i + 6, i + 6, " ".to_string()));
+            i += 6;
+            continue;
+        }
+        i += 1;
+    }
+    if edits.is_empty() { None } else { with_edits(sql, edits) }
+}
+
+/// The string functions a relation's or a type's name is built with.
+const BUILDS_A_NAME: &[&str] = &["format", "quote_ident", "concat", "concat_ws", "lower", "upper"];
+
+/// The text of `expr` where it is made of constants alone and calls nothing
+/// but the string functions names are built with; `None` for anything else.
+fn constant_name_text(expr: &str) -> Option<String> {
+    let (toks, _) = crate::core::rql::lock_set::tokens_spanned(expr);
+    for tok in &toks {
+        if let crate::core::rql::lock_set::Tok::Word { text, quoted } = tok
+            && (*quoted || !BUILDS_A_NAME.iter().any(|f| f.eq_ignore_ascii_case(text)))
+        {
+            return None;
+        }
+    }
+    let parsed = crate::core::rql::expr::parse(expr, &[]).ok()?;
+    let value = crate::core::rql::expr::eval(&parsed, &crate::core::row::row::Row::default(), &[]).ok()?;
+    (!value.is_null()).then(|| crate::core::rql::expr::as_text(&value))
+}
+
+/// `CAST(format('%I.%I', 'public', 'customers') AS regclass)`: a computed
+/// operand cast to `regclass` or `regtype`. A constant one becomes the
+/// literal it computes (`'public.customers'::regclass`), which the catalogue
+/// rewrite reads as the name or the oid the place asks for; any other the
+/// `(…)::regclass` [`computed_reg_casts`] reads. A literal's and a column's
+/// `CAST` are left as written: they are read already.
+fn reg_type_casts(sql: &str) -> Option<String> {
+    if !contains_ignore_ascii_case(sql, b"regclass") && !contains_ignore_ascii_case(sql, b"regtype") {
+        return None;
+    }
+    if !contains_ignore_ascii_case(sql, b"cast") {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let mut edits = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        let word = (i == 0 || !(is_identifier_byte(bytes[i - 1]) || bytes[i - 1] == b'.'))
+            && bytes.len() - i > 4
+            && bytes[i..i + 4].eq_ignore_ascii_case(b"CAST")
+            && !is_identifier_byte(bytes[i + 4]);
+        if !word {
+            i += 1;
+            continue;
+        }
+        let open = i + 4 + (sql[i + 4..].len() - sql[i + 4..].trim_start().len());
+        if bytes.get(open) != Some(&b'(') {
+            i += 4;
+            continue;
+        }
+        let Some(close) = matching_close(sql, open) else { return None };
+        let inner = &sql[open + 1..close];
+        let found = crate::core::rql::join::find_keyword(inner, "AS", 0).and_then(|at| {
+            let target = inner[at + 2..].trim().trim_matches('"').to_ascii_lowercase();
+            let target = ["regclass", "regtype"].into_iter().find(|t| *t == target)?;
+            let operand = inner[..at].trim();
+            // Only a name that is built: a number cast to `regclass` is an
+            // oid, which the catalogue rewrite reads.
+            let builds = operand.contains("||")
+                || (operand.ends_with(')')
+                    && BUILDS_A_NAME.iter().any(|f| {
+                        starts_with_keyword(operand, f) && operand[f.len()..].trim_start().starts_with('(')
+                    }));
+            builds.then_some((operand, target))
+        });
+        match found {
+            Some((operand, target)) => {
+                let text = match constant_name_text(operand) {
+                    Some(name) => format!("'{}'::{target}", name.replace('\'', "''")),
+                    None => format!("({operand})::{target}"),
+                };
+                edits.push((i, close + 1, text));
+                i = close + 1;
+            }
+            None => i = open + 1,
+        }
+    }
+    if edits.is_empty() { None } else { with_edits(sql, edits) }
+}
+
+/// A `WITH` query standing where a value or a condition's subquery does,
+/// `(WITH c AS (SELECT 1 AS a) SELECT a FROM c)`, `EXISTS (WITH …)`,
+/// `x IN (WITH …)`, `ARRAY(WITH RECURSIVE …)`, as the query it introduces
+/// over derived tables: `(SELECT a FROM (SELECT 1 AS a) c)`. The readers of
+/// such a subquery look for its `SELECT`, its columns and the outer columns
+/// it reads, and saw those of the `WITH`'s first body ("must select exactly
+/// one column", "EXISTS must contain a SELECT"). An outer column a body
+/// reads stays where the correlated passes find it.
+///
+/// A definition that recurses, renames its columns or reads an earlier one
+/// keeps its `WITH` inside the derived table, where one is read already. A
+/// `WITH` in a `FROM` list, a branch of a set operation, a view's or a CTE's
+/// body is left as written, and so is one that writes, and one whose body
+/// draws random values and is read twice, which must see the same rows.
+fn nested_with_queries(sql: &str) -> Option<String> {
+    let bytes = sql.as_bytes();
+    let opens_a_with = |open: usize| {
+        let inner = &bytes[open + 1..];
+        let at = inner.iter().position(|b| !b.is_ascii_whitespace()).unwrap_or(inner.len());
+        inner.len() - at > 4 && inner[at..at + 4].eq_ignore_ascii_case(b"WITH") && !is_identifier_byte(inner[at + 4])
+    };
+    if !memchr::memchr_iter(b'(', bytes).any(opens_a_with) {
+        return None;
+    }
+    let head = sql.trim_start();
+    let first = head.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
+    let read = head.starts_with('(')
+        || ["SELECT", "WITH", "VALUES", "INSERT", "UPDATE", "DELETE", "MERGE", "EXPLAIN"]
+            .iter()
+            .any(|w| first.eq_ignore_ascii_case(w))
+        || (first.eq_ignore_ascii_case("CREATE")
+            && head[first.len()..]
+                .split_whitespace()
+                .next()
+                .is_some_and(|w| ["TABLE", "TEMP", "TEMPORARY", "UNLOGGED"].iter().any(|k| w.eq_ignore_ascii_case(k))));
+    if !read {
+        return None;
+    }
+    let mut text: Option<String> = None;
+    // Outermost first; what one leaves inside is found by the next pass.
+    for _ in 0..32 {
+        let Some(next) = first_nested_with(text.as_deref().unwrap_or(sql)) else { break };
+        text = Some(next);
+    }
+    text
+}
+
+/// [`nested_with_queries`] for the first such subquery.
+fn first_nested_with(sql: &str) -> Option<String> {
+    use crate::core::rql::lock_set::{is_kw, tokens_spanned, Tok};
+    let (toks, spans) = tokens_spanned(sql);
+    let set_word = |t: &Tok<'_>| ["UNION", "INTERSECT", "EXCEPT"].iter().any(|w| is_kw(t, w));
+    for i in 1..toks.len() {
+        if toks[i] != Tok::Punct('(') || !toks.get(i + 1).is_some_and(|t| is_kw(t, "WITH")) {
+            continue;
+        }
+        let open = spans[i].start;
+        let earlier = i.checked_sub(2).map(|k| &toks[k]);
+        let value_place = match &toks[i - 1] {
+            Tok::Punct(',') => !crate::core::rql::subquery::after_comma_in_from_list(sql, open),
+            Tok::Punct(c) => !matches!(*c, ')' | ']' | '.' | ';'),
+            t if is_kw(t, "FROM") => earlier.is_some_and(|e| is_kw(e, "DISTINCT")),
+            t if is_kw(t, "ALL") || is_kw(t, "DISTINCT") => !earlier.is_some_and(set_word),
+            t => [
+                "SELECT", "WHERE", "AND", "OR", "NOT", "EXISTS", "IN", "ANY", "SOME", "ARRAY", "THEN", "ELSE", "WHEN",
+                "CASE", "ON", "HAVING", "BETWEEN", "LIKE", "ILIKE", "BY", "LIMIT", "OFFSET", "RETURNING", "SET",
+            ]
+            .iter()
+            .any(|w| is_kw(t, w)),
+        };
+        if !value_place {
+            continue;
+        }
+        let Some(close) = matching_close(sql, open) else { continue };
+        if let Some(query) = with_over_derived_tables(sql[open + 1..close].trim()) {
+            return Some(format!("{}({}){}", &sql[..open], query, &sql[close + 1..]));
+        }
+    }
+    None
+}
+
+/// `WITH a AS (…), b AS (…) SELECT …` as its SELECT with each definition it
+/// reads in the FROM list's place. `None` for one this leaves as written.
+pub(crate) fn with_over_derived_tables(query: &str) -> Option<String> {
+    use crate::core::rql::lock_set::relation_references;
+    let (defs, rest) = crate::core::rql::cte::split_with(query).ok()??;
+    let reads = |text: &str| {
+        let t = text.trim_start();
+        t.starts_with('(') || ["SELECT", "WITH", "VALUES"].iter().any(|w| starts_with_keyword(t, w))
+    };
+    if !reads(&rest) || starts_with_keyword(rest.trim_start(), "WITH") || !defs.iter().all(|d| reads(&d.body)) {
+        return None;
+    }
+    // A `WITH` further in that gives one of the names again hides it there:
+    // which one a reference means is not told apart here.
+    let named_again = |text: &str| {
+        crate::core::rql::views::cte_names(text).iter().any(|n| defs.iter().any(|d| d.name.eq_ignore_ascii_case(n)))
+    };
+    let twice = defs.iter().enumerate().any(|(i, d)| defs[..i].iter().any(|e| e.name.eq_ignore_ascii_case(&d.name)));
+    if twice || named_again(&rest) || defs.iter().any(|d| named_again(&d.body)) {
+        return None;
+    }
+    let name_of = |d: &crate::core::rql::cte::CteDef| {
+        let plain = d.name.bytes().all(is_identifier_byte) && !d.name.bytes().any(|b| b.is_ascii_uppercase());
+        if plain { d.name.clone() } else { crate::core::rql::views::quote_ident(&d.name) }
+    };
+    let refers = |text: &str, d: &crate::core::rql::cte::CteDef| -> usize {
+        relation_references(text)
+            .iter()
+            .filter(|r| r.name.eq_ignore_ascii_case(&d.name) && !text[r.span.clone()].contains('.'))
+            .count()
+    };
+    const DRAWN: &[&[u8]] = &[b"random(", b"gen_random", b"uuid_generate", b"uuidv", b"clock_timestamp", b"nextval"];
+    for (i, d) in defs.iter().enumerate() {
+        if DRAWN.iter().any(|f| contains_ignore_ascii_case(&d.body, f)) {
+            let uses = refers(&rest, d) + defs[i + 1..].iter().map(|l| refers(&l.body, d)).sum::<usize>();
+            if uses > 1 {
+                return None;
+            }
+        }
+    }
+    let derived = |k: usize| -> String {
+        let d = &defs[k];
+        let own = d.recursive && refers(&d.body, d) > 0;
+        if d.columns.is_none() && !own && !defs[..k].iter().any(|e| refers(&d.body, e) > 0) {
+            return format!("({})", d.body);
+        }
+        let items: Vec<String> = defs[..=k]
+            .iter()
+            .map(|e| match &e.columns {
+                Some(columns) => format!("{} ({}) AS ({})", name_of(e), columns.join(", "), e.body),
+                None => format!("{} AS ({})", name_of(e), e.body),
+            })
+            .collect();
+        let recursive = if d.recursive { "RECURSIVE " } else { "" };
+        format!("(WITH {recursive}{} SELECT * FROM {})", items.join(", "), name_of(d))
+    };
+    let mut edits = Vec::new();
+    for r in relation_references(&rest) {
+        if rest[r.span.clone()].contains('.') {
+            continue;
+        }
+        let Some(k) = defs.iter().position(|d| r.name.eq_ignore_ascii_case(&d.name)) else { continue };
+        let alias = if r.aliased { String::new() } else { format!(" {}", name_of(&defs[k])) };
+        edits.push((r.span.start, r.span.end, format!("{}{alias}", derived(k))));
+    }
+    with_edits(rest.trim_end().trim_end_matches(';'), edits)
+}
+
+/// `"public"."customers"."state"`, as Metabase writes every column, as
+/// `"customers"."state"`: the readers of a column take a relation's label
+/// and a name, and read the first two parts as one label ("unknown relation
+/// 'public"."customers'").
+///
+/// Only a column: a name in a relation's place (`db.public.t`) and a call
+/// are left. The schema has to be `public` or one the statement writes that
+/// relation with, so a reference to another schema's table stays the error
+/// it is; two schemas' tables of one name are left as written.
+fn schema_qualified_columns(sql: &str) -> Option<String> {
+    use crate::core::rql::lock_set::{relation_references, tokens_spanned, word_text, Tok};
+    let bytes = sql.as_bytes();
+    // Two dots with one name between them, before any tokenizing.
+    let mut previous: Option<usize> = None;
+    let candidate = memchr::memchr_iter(b'.', bytes).any(|at| {
+        previous.replace(at).is_some_and(|p| {
+            at > p + 1
+                && !bytes[p + 1].is_ascii_digit()
+                && bytes[p + 1..at].iter().all(|b| is_identifier_byte(*b) || *b == b'"')
+        })
+    });
+    if !candidate || !three_part_name(bytes) {
+        return None;
+    }
+    let first = sql.trim_start().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
+    if !(sql.trim_start().starts_with('(')
+        || ["SELECT", "WITH", "INSERT", "UPDATE", "DELETE", "MERGE", "EXPLAIN"].iter().any(|w| first.eq_ignore_ascii_case(w)))
+    {
+        return None;
+    }
+    let (toks, spans) = tokens_spanned(sql);
+    let name = |at: usize| -> Option<String> {
+        match toks.get(at)? {
+            Tok::Word { text, quoted: true } => Some(word_text(text, true)),
+            Tok::Word { text, .. } => Some(text.to_ascii_lowercase()),
+            _ => None,
+        }
+    };
+    let dot = |at: usize| toks.get(at) == Some(&Tok::Punct('.'));
+    let relations: Vec<(std::ops::Range<usize>, Option<(String, String)>)> = relation_references(sql)
+        .into_iter()
+        .map(|r| {
+            let start = spans.iter().position(|s| s.start == r.span.start);
+            let written = start.and_then(|at| {
+                (dot(at + 1) && spans.get(at + 2).is_some_and(|s| s.end == r.span.end)).then(|| Some((name(at)?, name(at + 2)?)))?
+            });
+            (r.span, written)
+        })
+        .collect();
+    let mut edits = Vec::new();
+    let mut i = 0usize;
+    while i < toks.len() {
+        let starts = !(i > 0 && dot(i - 1)) && dot(i + 1) && dot(i + 3);
+        let (Some(schema), Some(table), true) = (name(i), name(i + 2), starts) else {
+            i += 1;
+            continue;
+        };
+        let column = matches!(toks.get(i + 4), Some(Tok::Word { .. } | Tok::Punct('*')));
+        let more = dot(i + 5) || toks.get(i + 5) == Some(&Tok::Punct('('));
+        let at = spans[i].start;
+        let relation = relations.iter().any(|(span, _)| span.contains(&at));
+        // The schemas the statement writes a relation of this name with.
+        let schemas: Vec<&String> =
+            relations.iter().filter_map(|(_, w)| w.as_ref()).filter(|w| w.1 == table).map(|w| &w.0).collect();
+        let known = schema == "public" || !schemas.is_empty();
+        if column && !more && !relation && known && schemas.iter().all(|s| **s == schema) {
+            edits.push((at, spans[i + 2].start, String::new()));
+        }
+        i += 5;
+    }
+    if edits.is_empty() { None } else { with_edits(sql, edits) }
+}
+
+/// Whether a name of three parts stands in `bytes` outside its strings: a
+/// value such as `'www.example.com'` in an INSERT is none.
+fn three_part_name(bytes: &[u8]) -> bool {
+    // The dot a name has followed without a break since.
+    let mut dot: Option<usize> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i = quoted_end(bytes, i, b'"').max(i + 1);
+            continue;
+        }
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            dot = None;
+            i = end.max(i + 1);
+            continue;
+        }
+        if bytes[i] == b'.' {
+            if dot.is_some_and(|p| i > p + 1) {
+                return true;
+            }
+            dot = bytes.get(i + 1).is_some_and(|b| !b.is_ascii_digit()).then_some(i);
+        } else if !is_identifier_byte(bytes[i]) {
+            dot = None;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// `FROM string_to_array('a,b', ',') s`: a function of one value read as a
+/// relation, as the one row of one column it is there: `(SELECT
+/// string_to_array('a,b', ',') AS s) s`. The set-returning ones are
+/// `table_functions`', a `CREATE FUNCTION`'s own its body's, and the
+/// session's values `session_values`'; none of those is touched. A call with
+/// a column in its arguments is left as well: it reads another relation.
+fn scalar_functions_as_relations(sql: &str) -> Option<String> {
+    let bytes = sql.as_bytes();
+    // A name right after FROM or JOIN and right before a parenthesis.
+    let called = |open: usize| {
+        let head = sql[..open].trim_end();
+        let name_at = head.bytes().rposition(|b| !is_identifier_byte(b)).map_or(0, |p| p + 1);
+        let before = head[..name_at].trim_end().as_bytes();
+        name_at < head.len()
+            && before.len() >= 4
+            && [&b"FROM"[..], b"JOIN"].iter().any(|w| before[before.len() - 4..].eq_ignore_ascii_case(w))
+    };
+    if !memchr::memchr_iter(b'(', bytes).any(called) {
+        return None;
+    }
+    const NOT_HERE: &[&str] =
+        &["now", "version", "nextval", "currval", "setval", "lastval", "pg_sleep", "pg_sleep_for", "pg_sleep_until"];
+    let mut edits = Vec::new();
+    for f in crate::core::rql::lock_set::function_references(sql) {
+        let call = &sql[f.span.clone()];
+        let lower = f.name.to_ascii_lowercase();
+        if !call.get(..f.name.len()).is_some_and(|w| w.eq_ignore_ascii_case(&f.name))
+            || NOT_HERE.contains(&lower.as_str())
+            || lower.starts_with("__")
+            || crate::core::rql::table_functions::next_item(&format!("SELECT 1 FROM {call}")).is_some()
+            || !crate::core::rql::expr::is_function(&lower)
+            || crate::core::rql::expr::parse(call, &[]).is_err()
+        {
+            continue;
+        }
+        let tail = &sql[f.span.end..];
+        let after = tail.trim_start();
+        if starts_with_keyword(after, "WITH") {
+            continue;
+        }
+        let quoted = |name: &str| if name.starts_with('"') { name.to_string() } else { name.to_ascii_lowercase() };
+        if !f.aliased {
+            edits.push((f.span.start, f.span.end, format!("(SELECT {call} AS {lower}) {lower}")));
+            continue;
+        }
+        // `[AS] alias [(column)]`.
+        let named = if starts_with_keyword(after, "AS") { after[2..].trim_start() } else { after };
+        let len = if named.starts_with('"') {
+            quoted_end(named.as_bytes(), 0, b'"').min(named.len())
+        } else {
+            named.bytes().position(|b| !is_identifier_byte(b)).unwrap_or(named.len())
+        };
+        let alias = quoted(&named[..len]);
+        if alias.is_empty() {
+            continue;
+        }
+        let list = named[len..].trim_start();
+        let alias_end = sql.len() - named.len() + len;
+        let (column, end) = if list.starts_with('(') {
+            let Some(close) = matching_close(list, 0) else { continue };
+            let column = list[1..close].trim();
+            if column.is_empty() || column.contains([',', ' ']) {
+                continue;
+            }
+            (quoted(column), sql.len() - list.len() + close + 1)
+        } else {
+            (alias.clone(), alias_end)
+        };
+        edits.push((f.span.start, end, format!("(SELECT {call} AS {column}) {alias}")));
+    }
+    if edits.is_empty() { None } else { with_edits(sql, edits) }
+}
+
+/// `SELECT row_to_json(t) FROM (SELECT a, b FROM …) t`: the row of a derived
+/// table, as its columns by name (`__rdb_record_json('a', t.a, 'b', t.b)`,
+/// what `row_to_json(row(…))` is written as too).
+///
+/// Only where the derived table is all its query reads: beside an outer join
+/// a missing row is NULL and not an object of NULLs. And only where its list
+/// names every column: `*` and a table's own row stay refused, since the
+/// columns a role may read are not known here.
+fn whole_row_json(sql: &str) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    const CALL: &str = "row_to_json";
+    if !contains_ignore_ascii_case(sql, CALL.as_bytes()) {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let mut opens: Vec<usize> = Vec::new();
+    let mut edits = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => opens.push(i),
+            b')' => {
+                opens.pop();
+            }
+            _ => {}
+        }
+        let word = is_identifier_byte(bytes[i]) && (i == 0 || !(is_identifier_byte(bytes[i - 1]) || bytes[i - 1] == b'.'));
+        if !word || !starts_with_keyword(&sql[i..], CALL) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += CALL.len();
+        let open = i + sql[i..].len() - sql[i..].trim_start().len();
+        if bytes.get(open) != Some(&b'(') {
+            continue;
+        }
+        let Some(close) = matching_close(sql, open) else { return None };
+        let row = sql[open + 1..close].trim();
+        if row.is_empty() || row.as_bytes()[0].is_ascii_digit() || !row.bytes().all(is_identifier_byte) {
+            continue;
+        }
+        // The query the call stands in.
+        let (from, to) = opens
+            .iter()
+            .rev()
+            .find(|&&o| starts_with_keyword(sql[o + 1..].trim_start(), "SELECT"))
+            .map_or(Some((0, sql.len())), |&o| matching_close(sql, o).map(|c| (o + 1, c)))?;
+        let query = &sql[from..to];
+        // Each branch of a set operation has a FROM of its own, and the first
+        // is not the one a later branch's call reads.
+        if ["UNION", "INTERSECT", "EXCEPT"].iter().any(|k| find_keyword(query, k, 0).is_some()) {
+            continue;
+        }
+        let Some(list_at) = find_keyword(query, "FROM", 0).map(|f| f + 4) else { continue };
+        let list_end = ["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"]
+            .iter()
+            .filter_map(|k| find_keyword(query, k, list_at))
+            .min()
+            .unwrap_or(query.len());
+        let list = query[list_at..list_end].trim().trim_end_matches(';').trim_end();
+        if !list.starts_with('(') {
+            continue;
+        }
+        let Some(end) = matching_close(list, 0) else { continue };
+        let alias = list[end + 1..].trim();
+        let alias = if starts_with_keyword(alias, "AS") { alias[2..].trim_start() } else { alias };
+        if !alias.eq_ignore_ascii_case(row) {
+            continue;
+        }
+        let Some(columns) = crate::core::rql::join_using::derived_columns(&list[1..end]) else { continue };
+        // A column by the row's name is that column, not the row.
+        if columns.iter().any(|c| c == "?column?" || c.eq_ignore_ascii_case(row)) {
+            continue;
+        }
+        let fields: Vec<String> = columns
+            .iter()
+            .map(|c| {
+                let bare = c.bytes().all(|b| is_identifier_byte(b) && !b.is_ascii_uppercase()) && !c.as_bytes()[0].is_ascii_digit();
+                let name = if bare { c.clone() } else { crate::core::rql::views::quote_ident(c) };
+                format!("'{}', {row}.{name}", c.replace('\'', "''"))
+            })
+            .collect();
+        // A whole select item keeps the function's name.
+        let before = sql[from..start].trim_end();
+        let after = sql[close + 1..to].trim_start();
+        let in_list = start < from + list_at && opens.last().map_or(from == 0, |&o| o + 1 == from);
+        let last_word = &before[before.bytes().rposition(|b| !is_identifier_byte(b)).map_or(0, |p| p + 1)..];
+        let item = in_list
+            && (before.ends_with(',') || last_word.eq_ignore_ascii_case("SELECT"))
+            && (after.starts_with(',') || starts_with_keyword(after, "FROM"));
+        let label = if item { " AS row_to_json" } else { "" };
+        edits.push((start, close + 1, format!("__rdb_record_json({}){label}", fields.join(", "))));
+        i = close + 1;
+    }
+    if edits.is_empty() { None } else { with_edits(sql, edits) }
 }
 
 /// The index of the parenthesis closing the one at `open`, past quotes.
@@ -799,10 +1482,167 @@ fn expand_window_spec(spec: &str, windows: &[(String, String)]) -> Result<String
     }
 }
 
+/// `'x' = ANY('{x,y}'::text[])`, `5 <> ALL('{1,2}'::int[])`: a constant
+/// compared with an array's elements, as the comparisons it means, `('x' =
+/// 'x' OR 'x' = 'y')`. Only a column was read before the operator ("unknown
+/// column or unsupported keyword 'ANY'"). A NULL element is compared like any
+/// other, which leaves the answer unknown where no other decides it.
+///
+/// The constant and the elements are of the array's type: whole and decimal
+/// numbers, text, or `uuid`. `None` when there is none, or it is of another
+/// type, whose equal values may be written differently.
+fn constant_of_an_array(sql: &str) -> Option<String> {
+    if !["any", "all", "some"].iter().any(|w| contains_ignore_ascii_case(sql, w.as_bytes())) || !sql.contains("'{") {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let mut out = String::new();
+    let mut copied = 0;
+    // Where the last quoted literal began and ended.
+    let mut quoted = (0usize, 0usize);
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i) {
+            let end = end.max(i + 1);
+            if bytes[i] == b'\'' && (i == 0 || !is_identifier_byte(bytes[i - 1])) {
+                quoted = (i, end);
+            }
+            i = end;
+            continue;
+        }
+        if i > 0 && is_identifier_byte(bytes[i - 1]) {
+            i += 1;
+            continue;
+        }
+        let word = [&b"ANY"[..], b"ALL", b"SOME"].into_iter().find(|w| {
+            bytes.get(i..i + w.len()).is_some_and(|b| b.eq_ignore_ascii_case(w))
+                && bytes.get(i + w.len()).is_some_and(|b| !is_identifier_byte(*b))
+        });
+        if let Some(word) = word
+            && let Some((start, end, text)) = constant_over_elements(sql, i, word == b"ALL", i + word.len(), quoted)
+            && start >= copied
+        {
+            out.push_str(&sql[copied..start]);
+            out.push_str(&text);
+            copied = end;
+            i = end;
+            continue;
+        }
+        i += 1;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&sql[copied..]);
+    Some(out)
+}
+
+/// [`constant_of_an_array`] for the quantifier at `at`: the range of the
+/// whole comparison and what it is written as.
+fn constant_over_elements(sql: &str, at: usize, all: bool, after: usize, quoted: (usize, usize)) -> Option<(usize, usize, String)> {
+    let before = sql[..at].trim_end();
+    let (left, op) = if all {
+        (before.strip_suffix("<>").or_else(|| before.strip_suffix("!="))?, "<>")
+    } else {
+        (before.strip_suffix('=').filter(|l| !l.ends_with(['<', '>', '!', '=', '~', '@', '|', '&', '*', '+', '-', '/', '%', '#', '^', '?']))?, "=")
+    };
+    let left = left.trim_end();
+    // The array: a quoted literal, with its cast.
+    let open = after + (sql[after..].len() - sql[after..].trim_start().len());
+    if sql.as_bytes().get(open) != Some(&b'(') {
+        return None;
+    }
+    let close = matching_close(sql, open)?;
+    let inner = sql[open + 1..close].trim();
+    if !inner.starts_with('\'') {
+        return None;
+    }
+    let literal_end = skip_quoted(inner.as_bytes(), 0)?;
+    let cast = inner[literal_end..].trim();
+    let base = |name: &str| {
+        let name = name.trim().to_ascii_lowercase();
+        name.strip_prefix("pg_catalog.").map(str::to_string).unwrap_or(name)
+    };
+    let of = match cast {
+        "" => None,
+        cast => Some(base(cast.strip_prefix("::")?.strip_suffix("[]")?)),
+    };
+    // The constant: a quoted literal, with a cast or not, or a number.
+    let (start, constant, own) = if left.len() == quoted.1 && quoted.1 > quoted.0 {
+        (quoted.0, &sql[quoted.0..quoted.1], None)
+    } else if quoted.1 > quoted.0
+        && let Some(name) = left.get(quoted.1..).and_then(|rest| rest.trim_start().strip_prefix("::"))
+        && !name.is_empty()
+        && name.bytes().all(|b| is_identifier_byte(b) || b == b'.')
+    {
+        (quoted.0, &sql[quoted.0..quoted.1], Some(base(name)))
+    } else {
+        let digits = left.bytes().rev().take_while(|b| b.is_ascii_digit() || *b == b'.').count();
+        let mut start = left.len() - digits;
+        if digits > 0 && start > 0 && left.as_bytes()[start - 1] == b'-' {
+            start -= 1;
+        }
+        (start, &left[start..], None)
+    };
+    // Whole: what stands before it does not take it as its own operand.
+    let lead = sql[..start].trim_end();
+    let word = lead.len() - lead.bytes().rev().take_while(|b| is_identifier_byte(*b)).count();
+    let begins = lead.ends_with(['(', ','])
+        || ["WHERE", "AND", "OR", "NOT", "ON", "HAVING", "WHEN", "SELECT", "THEN", "ELSE"].iter().any(|w| lead[word..].eq_ignore_ascii_case(w));
+    if constant.is_empty() || !begins {
+        return None;
+    }
+    let text_type = |t: &str| ["text", "varchar", "character varying", "name"].contains(&t);
+    let number_type = |t: &str| {
+        ["int2", "int4", "int8", "smallint", "integer", "int", "bigint", "numeric", "decimal"].contains(&t)
+    };
+    // `'05'` and `5` alike, as the bare number.
+    let number = |value: &str| -> Option<String> {
+        let value = value.trim_matches('\'').trim();
+        let digits = value.strip_prefix('-').unwrap_or(value);
+        let (whole, part) = digits.split_once('.').unwrap_or((digits, "0"));
+        let of_digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+        (of_digits(whole) && of_digits(part)).then(|| value.to_string())
+    };
+    let uuid = |value: &str| -> Option<String> {
+        let value = value.trim_matches('\'').to_ascii_lowercase();
+        let dashes = [8usize, 13, 18, 23];
+        (value.len() == 36 && value.bytes().enumerate().all(|(k, b)| if dashes.contains(&k) { b == b'-' } else { b.is_ascii_hexdigit() }))
+            .then(|| format!("'{value}'"))
+    };
+    let same = |value: &str| -> Option<String> { Some(value.to_string()) };
+    let is_quoted = constant.starts_with('\'');
+    let read: &dyn Fn(&str) -> Option<String> = match of.as_deref() {
+        Some(t) if number_type(t) && own.as_deref().is_none_or(number_type) => &number,
+        None if !is_quoted => &number,
+        Some(t) if text_type(t) && is_quoted && own.as_deref().is_none_or(text_type) => &same,
+        None if own.as_deref().is_none_or(text_type) => &same,
+        Some("uuid") if is_quoted && own.as_deref().is_none_or(|t| t == "uuid") => &uuid,
+        _ => return None,
+    };
+    let literal = &inner[..literal_end];
+    // An array of arrays: its elements are the innermost ones.
+    if literal[1..].trim_start().get(1..).is_some_and(|rest| rest.trim_start().starts_with('{')) {
+        return None;
+    }
+    let elements = crate::core::tokenizer::predicate_rewrite::pg_array_elements(literal)?;
+    let constant = read(constant)?;
+    let terms = elements
+        .iter()
+        .map(|e| if e == "NULL" { Some(format!("{constant} {op} NULL")) } else { read(e).map(|e| format!("{constant} {op} {e}")) })
+        .collect::<Option<Vec<String>>>()?;
+    let text = match terms.is_empty() {
+        true if all => "1 = 1".to_string(),
+        true => "1 = 0".to_string(),
+        false => terms.join(if all { " AND " } else { " OR " }),
+    };
+    Some((start, close + 1, format!("({text})")))
+}
+
 /// `ANY`/`ALL`/`SOME` over a string literal or an `ARRAY[…]` with an array
 /// cast (`'{1,2}'::int[]`, `ARRAY[1,2]::bigint[]`), without the cast. `None`
 /// when there is none.
-fn quantified_array_casts(sql: &str) -> Option<String> {
+pub(crate) fn quantified_array_casts(sql: &str) -> Option<String> {
     if !(contains_ignore_ascii_case(sql, b"any") || contains_ignore_ascii_case(sql, b"all") || contains_ignore_ascii_case(sql, b"some"))
         || !sql.contains("[]")
     {
@@ -851,6 +1691,11 @@ fn quantified_array_casts(sql: &str) -> Option<String> {
                         })
                         .flatten()
                 };
+                // A NULL array (`ANY((SELECT conkey …)::int2[])` with no row)
+                // compares to NULL, as one NULL element does.
+                let null_at = open + 1 + (inner.len() - inner.trim_start().len());
+                let is_null = inner.trim_start().get(..6).is_some_and(|h| h.eq_ignore_ascii_case("NULL::"));
+                let value_end = if is_null { Some(null_at + 4) } else { value_end };
                 if let Some(value_end) = value_end {
                     let cast = sql[value_end..close].trim();
                     let is_array_cast = cast.starts_with("::")
@@ -859,7 +1704,12 @@ fn quantified_array_casts(sql: &str) -> Option<String> {
                             .bytes()
                             .all(|b| is_identifier_byte(b) || b == b' ' || b == b'(' || b == b')' || b == b',' || b == b'"' || b == b'.');
                     if is_array_cast {
-                        out.push_str(&sql[copied..value_end]);
+                        if is_null {
+                            out.push_str(&sql[copied..null_at]);
+                            out.push_str("'{NULL}'");
+                        } else {
+                            out.push_str(&sql[copied..value_end]);
+                        }
                         copied = close;
                     }
                 }
@@ -1175,6 +2025,10 @@ fn bare_alias_cut(item: &str) -> &str {
 
 pub fn statement_shorthands(sql: &str) -> Cow<'_, str> {
     let mut text = Cow::Borrowed(sql);
+    // Before the casts go: the constant is read as the array's type.
+    if let Some(t) = constant_of_an_array(&text) {
+        text = Cow::Owned(t);
+    }
     if let Some(t) = quantified_array_casts(&text) {
         text = Cow::Owned(t);
     }
@@ -5127,11 +5981,12 @@ pub(crate) fn quantified_array_operators(sql: &str) -> Option<String> {
 
 /// The array an argument of `ANY` hands on unchanged: a literal or a `$n`
 /// inside parentheses and `SELECT`s of nothing else, with its array casts in
-/// order (one given twice over is written once). `None` when there is no
-/// `SELECT` to take off, or when the argument holds anything more.
+/// order (one given twice over is written once). `None` when there is
+/// neither to take off, or when the argument holds anything more.
 fn handed_on_array(argument: &str) -> Option<String> {
     let mut rest = argument.trim();
     let mut selects = 0usize;
+    let mut grouped = false;
     // The casts read from the outside in.
     let mut casts: Vec<String> = Vec::new();
     loop {
@@ -5159,9 +6014,10 @@ fn handed_on_array(argument: &str) -> Option<String> {
         casts.extend(here.into_iter().rev());
         if bytes[0] == b'(' {
             rest = rest[1..end - 1].trim();
+            grouped = true;
             continue;
         }
-        if selects == 0 || end < 2 {
+        if selects == 0 && !grouped || end < 2 {
             return None;
         }
         casts.reverse();
@@ -5696,10 +6552,7 @@ fn zone_free(body: &str, with_zone: bool) -> Option<String> {
     // A `timestamptz` keeps an explicit `+00`, which every reader takes as
     // the same instant and which is how PostgreSQL shows it as text: written
     // into a text column, `'… 10:00+02'::timestamptz` is `… 08:00:00+00`.
-    let mut text = format_timestamp_us(us);
-    if with_zone {
-        text.push_str("+00");
-    }
+    let text = if with_zone { crate::core::value_codec::format_timestamptz_us(us) } else { format_timestamp_us(us) };
     (parse_timestamp_us(&text) == Some(us)).then_some(text)
 }
 
@@ -6842,6 +7695,8 @@ mod multibyte_text_tests {
         "SELECT E'a\\nb', U&'d\\0061t', $$q$$, $t$q$t$ FROM t",
         "SELECT ARRAY(SELECT a FROM t), 't'::regclass, to_regclass('t')",
         "SELECT * FROM t WHERE a > ANY (SELECT b FROM u) AND a < ALL (SELECT c FROM v)",
+        "SELECT \"lower\"(\"public\".\"t\".\"a\") FROM \"public\".\"t\" WHERE x IN (WITH c AS (SELECT 1 AS a) SELECT a FROM c)",
+        "SELECT (SELECT(count(a) > 0) FROM t), s FROM string_to_array('a,b', ',') s, CAST(format('%I', 't') AS regclass)",
         "SELECT \"MixedCase\", Lower FROM T -- note\nWHERE /* c */ x = 1",
         "UPDATE stores SET name = 'Probe', guest_buttons = '[{\"label\":\"Call the waiter\"}]', basic_guest_buttons = '[]' WHERE id = 's1' RETURNING id",        "SELECT 1 WHERE NOT EXISTS (SELECT 'x' WHERE a = 'y') AND EXISTS (SELECT 1) OR EXISTS (SELECT 2 WHERE b > 3)",
     ];
@@ -7151,10 +8006,12 @@ mod spaced_identifier_tests {
             ("k = ANY(((SELECT '{a,\"b)\"}'::bytea[]))::bytea[]) ORDER BY k", "k = ANY('{a,\"b)\"}'::bytea[]) ORDER BY k"),
             ("k = any ((select $1::bytea[])::bytea[])", "k = any ($1::bytea[])"),
             ("k = ANY((SELECT '{1}'::text[])::int[])", "k = ANY('{1}'::int[])"),
+            ("k = ANY(('{1}')::int[])", "k = ANY('{1}'::int[])"),
+            ("k = ANY(('{1}'::int[]))", "k = ANY('{1}'::int[])"),
         ] {
             assert_eq!(quantified_array_operators(&format!("DELETE FROM t WHERE {from}")), Some(format!("DELETE FROM t WHERE {to}")));
         }
-        for kept in ["(SELECT '{1}'::int[] FROM u)", "((SELECT id FROM u))", "('{1}'::int[])", "(SELECT '{1}'::int[] || '{2}'::int[])"] {
+        for kept in ["(SELECT '{1}'::int[] FROM u)", "((SELECT id FROM u))", "(SELECT '{1}'::int[] || '{2}'::int[])"] {
             assert_eq!(quantified_array_operators(&format!("SELECT 1 FROM t WHERE id = ANY({kept}) AND a[] IS NULL")), None, "{kept}");
         }
         assert_eq!(quantified_array_operators("SELECT 'x <<= ANY(''{a}''::inet[])' FROM t WHERE a[] IS NULL"), None);
@@ -7168,5 +8025,178 @@ mod spaced_identifier_tests {
         );
         assert_eq!(timezone_calls("SELECT 'timezone(1, 2)', a.timezone FROM a"), None);
         assert_eq!(timezone_calls("INSERT INTO timezone (a, b) VALUES (1, 2)"), None);
+    }
+}
+
+#[cfg(test)]
+mod tool_spelling_tests {
+    use super::*;
+
+    fn seen(sql: &str) -> String {
+        catalog_syntax(sql).into_owned()
+    }
+
+    /// Mutation caught: the function name kept in its quotes, or a relation's
+    /// name with a column list taken for a call.
+    #[test]
+    fn a_quoted_call_loses_its_quotes_and_a_relation_keeps_them() {
+        assert_eq!(seen("SELECT \"substring\"('abcdef', 3), \"count\" (*) FROM t"), "SELECT substring('abcdef', 3), count (*) FROM t");
+        assert_eq!(seen("SELECT 1 FROM t WHERE pg_catalog.\"lower\"(a) = 'x'"), "SELECT 1 FROM t WHERE lower(a) = 'x'");
+        assert_eq!(seen("SELECT \"pg_catalog\".\"lower\"(\"a\") FROM t"), "SELECT lower(\"a\") FROM t");
+        for kept in [
+            "INSERT INTO \"left\"(a) VALUES (1)",
+            "INSERT INTO \"public\".\"index\" (a) VALUES (1)",
+            "CREATE INDEX i ON \"key\"(a)",
+            "SELECT \"user\"(1)",
+            "SELECT \"Lower\"('A')",
+            "SELECT '\"lower\"(1)', \"a\" FROM t WHERE \"b\" IN (1)",
+            "SELECT * FROM (SELECT 1) AS \"x\"(a)",
+        ] {
+            assert_eq!(seen(kept), kept);
+        }
+    }
+
+    /// Mutation caught: the row of a table or of an outer join read by its
+    /// columns, an implicit alias (`1 a`) not seen, the item losing its name.
+    #[test]
+    fn a_derived_tables_row_is_its_columns_by_name() {
+        assert_eq!(
+            seen("SELECT row_to_json(t) FROM (SELECT 1 a, b AS \"B c\" FROM u) t"),
+            "SELECT __rdb_record_json('a', t.a, 'B c', t.\"B c\") AS row_to_json FROM (SELECT 1 a, b AS \"B c\" FROM u) t"
+        );
+        assert_eq!(
+            seen("SELECT a, (SELECT row_to_json(x)::text FROM (SELECT c FROM v) AS x) FROM u"),
+            "SELECT a, (SELECT __rdb_record_json('c', x.c)::text FROM (SELECT c FROM v) AS x) FROM u"
+        );
+        for kept in [
+            "SELECT row_to_json(t) FROM t",
+            "SELECT row_to_json(t) FROM (SELECT * FROM u) t",
+            "SELECT row_to_json(t) FROM u LEFT JOIN (SELECT a FROM v) t ON true",
+            "SELECT row_to_json(t) FROM (SELECT 1 AS t) t",
+            // The second branch would be given the first one's columns.
+            "SELECT row_to_json(t) FROM (SELECT 1 AS a, 2 AS b) t UNION ALL SELECT row_to_json(t) FROM (SELECT 3 AS b, 4 AS a) t",
+            "SELECT 'row_to_json(t)' FROM (SELECT 1 AS a) t",
+            "SELECT row_to_json(row(1, 2))",
+        ] {
+            assert_eq!(seen(kept), kept);
+        }
+    }
+
+    /// Mutation caught: the cast kept once a subquery's value stands in its
+    /// place, or a NULL array read as an empty one.
+    #[test]
+    fn a_quantified_array_loses_its_cast() {
+        let read = |sql: &str| quantified_array_casts(sql).unwrap_or_else(|| sql.to_string());
+        assert_eq!(read("n = ANY('{1,2}'::int2[])"), "n = ANY('{1,2}')");
+        assert_eq!(read("n = ANY(NULL::int2[]) AND m <> ALL ( null::int[] )"), "n = ANY('{NULL}') AND m <> ALL ( '{NULL}')");
+        assert_eq!(read("n = ANY(nulls::int2[])"), "n = ANY(nulls::int2[])");
+    }
+
+    /// Mutation caught: the constant compared as text with numbers, a `<>
+    /// ANY` or a computed left side read, the array's type forgotten.
+    #[test]
+    fn a_constant_and_an_arrays_elements() {
+        let read = |sql: &str| constant_of_an_array(sql);
+        for (sql, right) in [
+            ("a = 1 AND 'x' = ANY('{x,\"y z\"}'::text[])", "a = 1 AND ('x' = 'x' OR 'x' = 'y z')"),
+            ("NOT '05' = any ( '{5,NULL}'::int[] )", "NOT (05 = 5 OR 05 = NULL)"),
+            ("(-1.5 <> ALL('{1,2.50}'::numeric[]))", "((-1.5 <> 1 AND -1.5 <> 2.50))"),
+            ("a AND 'x'::text = SOME('{}'::text[])", "a AND (1 = 0)"),
+            ("a AND 5 != ALL('{}')", "a AND (1 = 1)"),
+            ("a AND 'it''s' = ANY('{it''s}')", "a AND ('it''s' = 'it''s')"),
+        ] {
+            assert_eq!(read(sql).as_deref(), Some(right), "{sql}");
+        }
+        for kept in [
+            "n = ANY('{1}'::int[])",
+            "a AND n + 5 = ANY('{1}'::int[])",
+            "a AND f || 'x' = ANY('{x}'::text[])",
+            "a AND 5 <> ANY('{1}'::int[])",
+            "a AND 5 >= ANY('{1}'::int[])",
+            "a AND 'x' = ANY('{{x},{y}}'::text[])",
+            "a AND '1' = ANY('{1.0}'::float8[])",
+            "a AND 'a' = ANY(tags)",
+            "a = '5 = ANY(''{5}'')'",
+        ] {
+            assert_eq!(read(kept), None, "{kept}");
+        }
+    }
+
+    /// Mutation caught: a definition's own select list read as the
+    /// subquery's, a recursive one losing its `WITH`, a `WITH` in a `FROM`
+    /// list rewritten, a random one drawn twice.
+    #[test]
+    fn a_with_in_a_value_place_is_a_query_over_derived_tables() {
+        assert_eq!(seen("SELECT (WITH c AS (SELECT 1 AS a, 2 AS b) SELECT a FROM c)"), "SELECT (SELECT a FROM (SELECT 1 AS a, 2 AS b) c)");
+        assert_eq!(seen("SELECT EXISTS (WITH v AS (SELECT 1 AS a) SELECT x.a FROM v AS x)"), "SELECT EXISTS (SELECT x.a FROM (SELECT 1 AS a) AS x)");
+        assert_eq!(
+            seen("SELECT ARRAY(WITH RECURSIVE r AS (SELECT 1 AS a UNION ALL SELECT a+1 FROM r WHERE a<3) SELECT a FROM r)"),
+            "WITH RECURSIVE r_1 AS (SELECT 1 AS a UNION ALL SELECT a+1 FROM r_1 WHERE a<3) SELECT ARRAY(SELECT a FROM (SELECT * FROM r_1) r)"
+        );
+        assert_eq!(
+            seen("SELECT 1 FROM t WHERE id IN (WITH a AS (SELECT 1 AS n), b (m) AS (SELECT n FROM a) SELECT m FROM b)"),
+            "WITH a_1 AS (SELECT 1 AS n), b_2 (m) AS (SELECT n FROM a_1) SELECT 1 FROM t WHERE id IN (SELECT m FROM (SELECT * FROM b_2) b)"
+        );
+        // An outer column stays where the correlated passes look for it.
+        assert_eq!(
+            seen("SELECT (WITH c AS (SELECT max(v) AS m FROM u WHERE u.k = t.k) SELECT m FROM c) FROM t"),
+            "SELECT (SELECT m FROM (SELECT max(v) AS m FROM u WHERE u.k = t.k) c) FROM t"
+        );
+        // Where a relation or a branch stands, and one drawn once but read
+        // twice: the statement's own, under a name of its own.
+        for (sql, moved) in [
+            ("SELECT * FROM (WITH c AS (SELECT 1 AS a) SELECT a FROM c) x", "WITH c_1 AS (SELECT 1 AS a) SELECT * FROM (SELECT a FROM c_1) x"),
+            ("SELECT * FROM t, (WITH c AS (SELECT 1 AS a) SELECT a FROM c) x", "WITH c_1 AS (SELECT 1 AS a) SELECT * FROM t, (SELECT a FROM c_1) x"),
+            ("WITH o AS (WITH c AS (SELECT 1 AS a) SELECT a FROM c) SELECT * FROM o", "WITH c_1 AS (SELECT 1 AS a), o AS (SELECT a FROM c_1) SELECT * FROM o"),
+            ("SELECT 1 UNION ALL (WITH c AS (SELECT 1 AS a) SELECT a FROM c)", "WITH c_1 AS (SELECT 1 AS a) SELECT 1 UNION ALL (SELECT a FROM c_1)"),
+            ("SELECT (WITH c AS (SELECT random() AS a) SELECT x.a - y.a FROM c x, c y)", "WITH c_1 AS (SELECT random() AS a) SELECT (SELECT x.a - y.a FROM c_1 x, c_1 y)"),
+        ] {
+            assert_eq!(seen(sql), moved);
+        }
+        let kept = "CREATE VIEW v AS SELECT (WITH c AS (SELECT 1 AS a) SELECT a FROM c)";
+        assert_eq!(seen(kept), kept);
+    }
+
+    /// Mutation caught: the schema part kept (an unknown relation in a
+    /// join), a dot inside quotes split, a table's own name cut.
+    #[test]
+    fn a_column_written_with_its_schema_is_the_relations() {
+        assert_eq!(
+            seen("SELECT \"public\".\"c\".\"state\" FROM \"public\".\"c\" JOIN o ON public.c.id = o.cid ORDER BY public.c.id"),
+            "SELECT \"c\".\"state\" FROM \"public\".\"c\" JOIN o ON c.id = o.cid ORDER BY c.id"
+        );
+        assert_eq!(seen("SELECT public.c.* FROM public.c"), "SELECT c.* FROM public.c");
+        assert_eq!(seen("SELECT app.emp.\"a.b\" FROM app.emp"), "SELECT emp.\"a.b\" FROM app.emp");
+        for kept in [
+            "SELECT 1 FROM db.public.t",
+            "SELECT other.c.id FROM public.c",
+            "SELECT \"a.b.c\", '1.2.3' FROM t",
+            "INSERT INTO t (a) VALUES ('public.t.a')",
+            "SELECT a.t.x, b.t.x FROM a.t, b.t",
+        ] {
+            assert_eq!(seen(kept), kept);
+        }
+    }
+
+    /// Mutation caught: `SELECT(` left glued, a FROM inside a call read as a
+    /// relation list, a column's cast to `regclass` changed.
+    #[test]
+    fn the_other_spellings_tools_write() {
+        assert_eq!(seen("SELECT (SELECT(count(id) > 0) FROM t)"), "SELECT (SELECT (count(id) > 0) FROM t)");
+        assert_eq!(seen("SELECT s FROM string_to_array('a,b', ',') s"), "SELECT s FROM (SELECT string_to_array('a,b', ',') AS s) s");
+        assert_eq!(seen("SELECT * FROM upper('a') AS u(x)"), "SELECT * FROM (SELECT upper('a') AS x) u");
+        assert_eq!(seen("SELECT * FROM lower('A')"), "SELECT * FROM (SELECT lower('A') AS lower) lower");
+        assert_eq!(seen("SELECT CAST(format('%I.%I', 'public', 'customers') AS regclass)"), "SELECT 'public.customers'::regclass");
+        assert_eq!(seen("SELECT CAST('\"' || n || '\"' AS regclass) FROM t"), "SELECT ('\"' || n || '\"')::regclass FROM t");
+        for kept in [
+            "SELECT * FROM generate_series(1, 3) g",
+            "SELECT * FROM unnest(ARRAY[1]) u",
+            "SELECT extract(epoch FROM age(a)) FROM t",
+            "SELECT trim(both FROM lower(a)) FROM t",
+            "SELECT * FROM upper(t.a) u",
+            "SELECT CAST(c AS regclass), CAST('t' AS regclass) FROM t",
+        ] {
+            assert_eq!(seen(kept), kept);
+        }
     }
 }

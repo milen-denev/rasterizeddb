@@ -998,6 +998,23 @@ fn over_budget(out: &[u32]) -> bool {
     out.len() > join_slots_limit()
 }
 
+/// Asks whether the statement was cancelled or ran out of time, once every
+/// 4096 values of `n`, a loop's counter: a join that produced its rows from
+/// scans long finished ran to its end whatever `statement_timeout` said.
+#[inline]
+fn stop_if_cancelled(n: usize) -> Result<(), String> {
+    if n & 4095 == 4095 { cancel_reason() } else { Ok(()) }
+}
+
+#[cold]
+#[inline(never)]
+fn cancel_reason() -> Result<(), String> {
+    match crate::core::cancel::tripped() {
+        Some(reason) => Err(reason.eval_error().as_str().to_string()),
+        None => Ok(()),
+    }
+}
+
 /// A hash join's build side: each key's first row.
 trait Heads<K> {
     fn with_capacity(rows: usize) -> Self;
@@ -1128,6 +1145,7 @@ fn hash_step<'r, K: Eq, H: Heads<K>>(
         let mut heads = H::with_capacity(tuples);
         let mut next: Vec<u32> = vec![NO_ROW; tuples];
         for t in (0..tuples).rev() {
+            stop_if_cancelled(t)?;
             let Some(key) = tuple_key(t) else { continue };
             if let Some(head) = heads.head_or_insert(key, t as u32, &key_of) {
                 next[t] = *head;
@@ -1136,6 +1154,7 @@ fn hash_step<'r, K: Eq, H: Heads<K>>(
         }
         let mut out: Vec<u32> = Vec::new();
         for r in 0..right.len() {
+            stop_if_cancelled(r)?;
             if H::LOOKS_AHEAD && r + PROBE_AHEAD < right.len() {
                 if let Some(key) = right_key((r + PROBE_AHEAD) as u32) {
                     heads.ahead(&key);
@@ -1161,6 +1180,7 @@ fn hash_step<'r, K: Eq, H: Heads<K>>(
     let mut heads = H::with_capacity(right.len());
     let mut next: Vec<u32> = if anti { Vec::new() } else { vec![NO_ROW; right.len()] };
     for r in (0..right.len()).rev() {
+        stop_if_cancelled(r)?;
         if eligible.is_some_and(|e| !e[r]) {
             continue;
         }
@@ -1185,6 +1205,7 @@ fn hash_step<'r, K: Eq, H: Heads<K>>(
     let mut out: Vec<u32> = Vec::with_capacity(combined.len());
     let tuples = combined.len() / width;
     for (t, tuple) in combined.chunks_exact(width).enumerate() {
+        stop_if_cancelled(t)?;
         if H::LOOKS_AHEAD && t + PROBE_AHEAD < tuples {
             let left = combined[(t + PROBE_AHEAD) * width + left_rel];
             if left != NO_ROW {
@@ -1979,7 +2000,8 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
             };
             let mut next: Vec<u32> = Vec::new();
             next.try_reserve_exact(slots).map_err(|_| join_too_large(width))?;
-            for tuple in combined.chunks_exact(width) {
+            for (t, tuple) in combined.chunks_exact(width).enumerate() {
+                stop_if_cancelled(t)?;
                 for r in 0..right_n {
                     let at = next.len();
                     next.extend_from_slice(tuple);
@@ -2122,6 +2144,7 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
                 let right_n = scanned[idx].len();
                 let mut out = Vec::new();
                 for (t, tuple) in combined.chunks_exact(width).enumerate() {
+                    stop_if_cancelled(t)?;
                     if left_ok.as_deref().is_some_and(|ok| !ok[t]) {
                         continue;
                     }
@@ -2301,7 +2324,8 @@ fn apply_post_join(
         SmallVec::new();
 
     let companions = Companions::new(plan, &filter.columns);
-    for tuple in combined.iter() {
+    for (t, tuple) in combined.iter().enumerate() {
+        stop_if_cancelled(t)?;
         let row = combined_row_with(plan, &filter.columns, &companions, tuple);
         let mut map: SmallVec<[u8; 32]> = SmallVec::new();
         map.resize(filter.schema.len(), u8::MAX);
@@ -2622,7 +2646,8 @@ pub fn project_serialized(plan: &JoinPlan, combined: &Joined<'_>, out: &mut Vec<
     if !reorders {
         let skip = plan.offset.map_or(0, |o| o as usize);
         let take = plan.limit.map_or(usize::MAX, |l| l as usize);
-        for tuple in combined.iter().skip(skip).take(take) {
+        for (t, tuple) in combined.iter().skip(skip).take(take).enumerate() {
+            stop_if_cancelled(t)?;
             projector.row(tuple).extend_serialized(out);
         }
         return projector.finish();
@@ -2630,7 +2655,8 @@ pub fn project_serialized(plan: &JoinPlan, combined: &Joined<'_>, out: &mut Vec<
 
     let mut rows: Vec<u8> = Vec::with_capacity(combined.len() * 32);
     let mut starts: Vec<usize> = Vec::with_capacity(combined.len());
-    for tuple in combined.iter() {
+    for (t, tuple) in combined.iter().enumerate() {
+        stop_if_cancelled(t)?;
         starts.push(rows.len());
         projector.row(tuple).extend_serialized(&mut rows);
     }
@@ -2660,6 +2686,7 @@ pub fn project_serialized(plan: &JoinPlan, combined: &Joined<'_>, out: &mut Vec<
             let wide: Vec<bool> =
                 plan.order_exprs.iter().map(|(e, _, _)| crate::core::rql::expr::output_is_wide(e)).collect();
             for index in 0..combined.len() {
+                stop_if_cancelled(index)?;
                 let synthetic =
                     combined_row_with(plan, &layout.columns, &companions, combined.tuple(index));
                 let mut values = Vec::with_capacity(plan.order_exprs.len());
@@ -2800,7 +2827,8 @@ pub fn fold_joined(
 ) -> Result<(), String> {
     let mut projector = Projector::new(plan);
     let mut folder = crate::core::rql::aggregate::Folder::new(agg);
-    for tuple in combined.iter() {
+    for (t, tuple) in combined.iter().enumerate() {
+        stop_if_cancelled(t)?;
         folder.push(&projector.row(tuple))?;
     }
     projector.finish()?;
@@ -2820,7 +2848,8 @@ pub fn fold_joined_groups(
 ) -> Result<(), String> {
     let mut projector = Projector::new(plan);
     let mut folder = crate::core::rql::aggregate::Folder::new(agg);
-    for tuple in combined.iter() {
+    for (t, tuple) in combined.iter().enumerate() {
+        stop_if_cancelled(t)?;
         let Some(group) = tuple.slots.get(fold.fact).filter(|at| **at != NO_ROW) else { continue };
         folder.absorb(&projector.row(tuple), groups, *group as usize)?;
     }
@@ -3973,16 +4002,50 @@ fn unwrap_parentheses(branch: &str) -> &str {
     text
 }
 
-/// Splits a qualified name into `(qualifier, column)`.
+/// Splits a qualified name into `(qualifier, column)`. A dot inside quotes
+/// is part of the name, and of `schema.table.column` the table qualifies the
+/// column, since every relation here is known by its own name.
 pub fn split_qualified(name: &str) -> (Option<String>, String) {
-    let cleaned = name.trim().trim_matches('"');
-    match cleaned.rsplit_once('.') {
-        Some((q, c)) => (
-            Some(q.trim_matches('"').to_string()),
-            c.trim_matches('"').to_string(),
-        ),
-        None => (None, cleaned.to_string()),
+    let name = name.trim();
+    let clean = |part: &str| part.trim().trim_matches('"').to_string();
+    let Some(dot) = last_dot(name) else {
+        return (None, clean(name));
+    };
+    let qualifier = &name[..dot];
+    let is_name = |part: &str| {
+        let part = part.trim();
+        (part.len() > 2 && part.starts_with('"') && part.ends_with('"'))
+            || (!part.is_empty() && part.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '$'))
+    };
+    let qualifier = match last_dot(qualifier) {
+        Some(at) if is_name(&qualifier[..at]) && is_name(&qualifier[at + 1..]) => &qualifier[at + 1..],
+        _ => qualifier,
+    };
+    (Some(clean(qualifier)), clean(&name[dot + 1..]))
+}
+
+/// The last dot outside double quotes. In a text whose quotes are not those
+/// of a name (one end was cut off: `c"."state`), the last dot.
+fn last_dot(name: &str) -> Option<usize> {
+    if !name.contains('"') {
+        return name.rfind('.');
     }
+    let (mut quoted, mut found) = (false, None);
+    for (at, b) in name.bytes().enumerate() {
+        match b {
+            b'"' => {
+                // A name's quote opens at its start or after a dot.
+                let opens = !quoted && name[..at].trim_end().bytes().last().is_some_and(|b| b != b'.' && b != b'"');
+                if opens {
+                    return name.rfind('.');
+                }
+                quoted = !quoted;
+            }
+            b'.' if !quoted => found = Some(at),
+            _ => {}
+        }
+    }
+    if quoted { name.rfind('.') } else { found }
 }
 
 /// Makes a cross join (`FROM a, b`, `a CROSS JOIN b`, an `INNER JOIN` whose
@@ -5406,13 +5469,11 @@ pub fn plan(
                         on_extra[i].push(term.clone());
                     }
                 }
-                [] => {
-                    return Err(format!(
-                        "ON term '{}' references no column of '{}'",
-                        term.trim(),
-                        r.label
-                    ));
-                }
+                // `ON a.id = b.id AND 5 = 6`: no column at all. It still
+                // decides what matches, so a LEFT join keeps its left rows
+                // when it is false. A name that is no column of either side
+                // is refused where the term is read.
+                [] => match_terms[i].push(term.clone()),
                 // A term spanning this relation and the one it joins to is a
                 // further *equality* of the join key, not a filter — every
                 // junction table is joined on both its columns. Matching on one
@@ -6024,7 +6085,7 @@ pub fn plan(
             let schema: Vec<SchemaField> = schemas[i].iter().cloned().collect();
             let cond = crate::core::rql::expr::parse_cond(&text, &schema).map_err(|e| {
                 format!(
-                    "ON term '{}' of the outer join on '{}' could not be read: {}",
+                    "ON term '{}' of the join on '{}' could not be read: {}",
                     written.trim(),
                     r.label,
                     e
@@ -8360,6 +8421,38 @@ mod tests {
     /// The join budget is read once: the value in effect can be set again
     /// (two engines in a process asking for the same), another cannot, and
     /// zero is never a budget.
+    /// Breaks when a name is split at a dot inside its quotes, or the schema
+    /// stays in the qualifier.
+    #[test]
+    fn a_qualified_name_splits_outside_quotes() {
+        let split = |name: &str| {
+            let (q, c) = split_qualified(name);
+            (q.unwrap_or_default(), c)
+        };
+        let pair = |q: &str, c: &str| (q.to_string(), c.to_string());
+        assert_eq!(split("state"), pair("", "state"));
+        assert_eq!(split("\"c\".\"state\""), pair("c", "state"));
+        assert_eq!(split("public.c.state"), pair("c", "state"));
+        assert_eq!(split("\"public\".\"c\".\"state\""), pair("c", "state"));
+        assert_eq!(split("\"c\".\"unit.price\""), pair("c", "unit.price"));
+        assert_eq!(split("\"unit.price\""), pair("", "unit.price"));
+        assert_eq!(split("c\".\"state"), pair("c", "state"), "its outer quotes cut off");
+    }
+
+    /// A join's own loops look at the statement's signal. Breaks when they
+    /// run to the end: the scans are over by then.
+    #[tokio::test]
+    async fn a_join_past_its_time_stops() {
+        assert_eq!(stop_if_cancelled(4095), Ok(()), "outside a statement nothing stops it");
+        let signal = std::sync::Arc::new(crate::core::cancel::StatementCancel::new(Some(std::time::Instant::now())));
+        crate::core::cancel::STATEMENT_CANCEL
+            .scope(signal, async {
+                assert_eq!(stop_if_cancelled(0), Ok(()), "asked once in 4096 rows");
+                assert!(stop_if_cancelled(4095).unwrap_err().contains("statement timeout"));
+            })
+            .await;
+    }
+
     #[test]
     fn the_join_budget_is_set_once() {
         let now = join_memory_mb();

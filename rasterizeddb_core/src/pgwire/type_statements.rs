@@ -186,6 +186,12 @@ where
             let new = EnumType { name: to, labels: def.labels };
             change(database, state, stream, verb, &name, &new, None).await
         }
+        TypeStatement::Owner { name } => {
+            if find(&name).await.is_none() {
+                return fail_statement(state, stream, "42704", &format!("type \"{name}\" does not exist")).await;
+            }
+            send_command_complete(stream, verb).await
+        }
     }
 }
 

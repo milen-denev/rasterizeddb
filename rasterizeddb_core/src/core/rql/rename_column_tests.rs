@@ -438,6 +438,8 @@ async fn a_renamed_table_takes_the_serial_of_a_renamed_column() {
             "the new table took over the renamed table's counter"
         );
         assert_eq!(ints(&db, "SELECT c FROM s2 WHERE b = 3").await, vec![Some(3)]);
+        // A clean stop: a kill may skip ids.
+        let _ = db.seal_for_shutdown(std::time::Duration::from_secs(10)).await;
         drop(db);
     }
     let db = open(dir.path()).await;

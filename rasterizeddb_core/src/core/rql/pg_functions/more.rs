@@ -262,6 +262,52 @@ pub static MORE: &[More] = &[
     f("CENTER", (1, 1), point_, center),
     f("DIAMETER", (1, 1), f64_, |a| radius_of(&a[0]).map(|r| float_value(2.0 * r))),
     f("RADIUS", (1, 1), f64_, |a| radius_of(&a[0]).map(float_value)),
+    // What the catalogue knows by an oid (`catalog_model`, the statement's
+    // model). NULL for an oid that names nothing, as PostgreSQL answers.
+    volatile("PG_GET_TRIGGERDEF", (1, 2), text_, |a| {
+        let pretty = a.get(1).is_some_and(|v| text_of(v).starts_with('t'));
+        let text = crate::core::rql::catalog_model::trigger_definition_of(int_of(&a[0], "the trigger's oid")?, pretty);
+        Ok(text.map_or(Value::Null, text_value))
+    }),
+    volatile("PG_GET_FUNCTIONDEF", (1, 1), text_, |a| {
+        let text = crate::core::rql::catalog_model::function_definition(int_of(&a[0], "the function's oid")?);
+        Ok(text.map_or(Value::Null, text_value))
+    }),
+    // A body here is always text, never the SQL-standard form (`prosqlbody`).
+    volatile("PG_GET_FUNCTION_SQLBODY", (1, 1), text_, |_| Ok(Value::Null)),
+    // No extended statistics exist here.
+    volatile("PG_GET_STATISTICSOBJDEF_EXPRESSIONS", (1, 1), array_, |_| Ok(Value::Null)),
+    volatile("PG_TABLESPACE_SIZE", (1, 1), i64_, |a| {
+        let bytes = crate::core::rql::catalog_model::tablespace_bytes(&text_of(&a[0]))?;
+        Ok(bytes.map_or(Value::Null, i64_value))
+    }),
+    volatile("PG_IS_WAL_REPLAY_PAUSED", (0, 0), bool_, |_| Err("recovery is not in progress".to_string())),
+    // A relation's counters. PostgreSQL answers 0 for one it has counted
+    // nothing for; this engine counts rows alone.
+    volatile("PG_STAT_GET_NUMSCANS", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_LIVE_TUPLES", (1, 1), i64_, |a| {
+        Ok(i64_value(crate::core::rql::catalog_model::live_tuples(int_of(&a[0], "the relation's oid")?)))
+    }),
+    volatile("PG_STAT_GET_TUPLES_RETURNED", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_TUPLES_FETCHED", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_TUPLES_INSERTED", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_TUPLES_UPDATED", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_TUPLES_DELETED", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_TUPLES_HOT_UPDATED", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_DEAD_TUPLES", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_MOD_SINCE_ANALYZE", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_INS_SINCE_VACUUM", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_BLOCKS_FETCHED", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_BLOCKS_HIT", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_VACUUM_COUNT", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_AUTOVACUUM_COUNT", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_ANALYZE_COUNT", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_AUTOANALYZE_COUNT", (1, 1), i64_, |_| Ok(i64_value(0))),
+    volatile("PG_STAT_GET_LASTSCAN", (1, 1), stamp_, |_| Ok(Value::Null)),
+    volatile("PG_STAT_GET_LAST_VACUUM_TIME", (1, 1), stamp_, |_| Ok(Value::Null)),
+    volatile("PG_STAT_GET_LAST_AUTOVACUUM_TIME", (1, 1), stamp_, |_| Ok(Value::Null)),
+    volatile("PG_STAT_GET_LAST_ANALYZE_TIME", (1, 1), stamp_, |_| Ok(Value::Null)),
+    volatile("PG_STAT_GET_LAST_AUTOANALYZE_TIME", (1, 1), stamp_, |_| Ok(Value::Null)),
     // What `more_syntax` writes its spellings to.
     f("__RDB_JULIAN", (1, 1), numeric_, julian),
     nullable("__RDB_RECORD_JSON", (0, ANY), json_, record_json),
@@ -310,7 +356,7 @@ fn by_name() -> &'static std::collections::HashMap<&'static str, Vec<u16>> {
 
 /// Whether a call of this name is one of these, in any case.
 pub fn is_name(name: &str) -> bool {
-    name.len() <= 32 && by_name().contains_key(name.to_ascii_uppercase().as_str())
+    name.len() <= 48 && by_name().contains_key(name.to_ascii_uppercase().as_str())
 }
 
 pub fn answers(index: u16, types: &[DbType]) -> DbType {

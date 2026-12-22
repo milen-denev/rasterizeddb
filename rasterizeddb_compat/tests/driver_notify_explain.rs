@@ -238,8 +238,8 @@ async fn explain_describes_the_engines_plan() {
         "{analyzed:?}"
     );
     let e = c
-        .simple_query("EXPLAIN (FORMAT JSON) SELECT 1")
+        .simple_query("EXPLAIN (FORMAT YAML) SELECT 1")
         .await
-        .expect_err("json");
+        .expect_err("yaml");
     assert_eq!(e.code().map(|s| s.code()), Some("0A000"));
 }

@@ -178,7 +178,7 @@ pub fn split_with(sql: &str) -> Result<Option<(Vec<CteDef>, String)>, String> {
 ///
 /// `None` when the item has no name this can determine — refused rather than
 /// invented, since the outer query refers to these by name.
-fn item_label(item: &str) -> Option<String> {
+pub(crate) fn item_label(item: &str) -> Option<String> {
     let item = item.trim();
     if item.is_empty() {
         return None;
@@ -245,6 +245,12 @@ fn implicit_alias(expression: &str) -> Option<&str> {
     // `x IS` aliased `NULL`, caught above; `a AND b` is not aliased).
     let prev_word = before.rsplit(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("");
     const OPERATOR_WORDS: &[&str] = &["AND", "OR", "NOT", "IS", "IN", "LIKE", "ILIKE", "BETWEEN", "THEN", "ELSE", "WHEN", "CASE", "AT", "COLLATE", "SIMILAR", "TO", "ESCAPE", "DISTINCT", "SELECT"];
+    // `at` and `escape` are no reserved words, and columns are called so
+    // (`SELECT at a FROM orders`): alone before the name there is no operand
+    // for the operator, and it is the column.
+    if before.eq_ignore_ascii_case("AT") || before.eq_ignore_ascii_case("ESCAPE") {
+        return Some(last.trim_matches('"'));
+    }
     if OPERATOR_WORDS.iter().any(|k| prev_word.eq_ignore_ascii_case(k)) {
         return None;
     }
@@ -290,6 +296,14 @@ fn split_alias(item: &str) -> (&str, Option<&str>) {
     let mut depth = 0usize;
     let mut i = 0usize;
     while i + 4 <= upper.len() {
+        // Nothing in quotes is an alias or a parenthesis: a value that is a
+        // query's text (`pg_get_viewdef(oid)`, put in as a CASE over the
+        // views' texts) named its column after an ` AS ` inside it, and the
+        // relation built from it was "syntax error in CREATE TABLE".
+        if matches!(upper[i], b'\'' | b'"') {
+            i = crate::core::sql_scan::quoted_end(&upper, i, upper[i]).max(i + 1);
+            continue;
+        }
         match upper[i] {
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
@@ -998,6 +1012,17 @@ fn cell_literal(column: &RelationColumn, cell: &crate::core::row::row::Column) -
         }
     }
     crate::core::rql::subquery::value_to_literal(&as_type, cell.data.into_slice())
+}
+
+/// The type of `query`'s one item as its description gives it, for one
+/// [`declared_item_types`] does not tell (a join's column, an expression).
+pub(crate) async fn first_item_type(
+    query: &str,
+    rows: &[crate::core::row::row::Row],
+    database: &Arc<Database>,
+) -> Option<DbType> {
+    let columns = relation_columns(query, &["v".to_string()], rows, None, database).await.ok()?;
+    columns.into_iter().next()?.declared
 }
 
 /// Refuses a relation that would name one column twice.
@@ -1870,6 +1895,179 @@ pub fn has_with_clause(sql: &str) -> bool {
     trimmed.len() >= 4
         && trimmed.as_bytes()[..4].eq_ignore_ascii_case(b"WITH")
         && trimmed[4..].starts_with(|c: char| c.is_whitespace() || c == '(')
+}
+
+/// A `WITH` inside a derived table or another definition, `FROM (WITH q AS
+/// (…) SELECT … FROM q) x`, moved to the statement's own `WITH` under a name
+/// nothing else in the statement has: only that one is run. A derived table
+/// with one was "cannot parse subquery", and a recursive one "Table not
+/// found". The definitions keep their place in the order, each before the
+/// definition it was written in, so what it could name it still can.
+///
+/// One that reads a row of the query around it, or writes, is left as it is.
+/// `None` when nothing is moved.
+pub(crate) fn hoist_nested_with(sql: &str) -> Option<String> {
+    let opens_a_with = |text: &str| {
+        memchr::memchr_iter(b'(', text.as_bytes()).any(|open| starts_with_with(text[open + 1..].trim_start()))
+    };
+    if !opens_a_with(sql) {
+        return None;
+    }
+    let sql = sql.trim_start();
+    if !["SELECT", "WITH", "INSERT", "UPDATE", "DELETE"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(sql, w)) {
+        return None;
+    }
+    // `INSERT INTO t WITH …` has its own definitions behind the target.
+    let moved_front = hoist_insert_with(sql);
+    let sql = moved_front.as_deref().unwrap_or(sql);
+    let (defs, mut rest) = match split_with(sql).ok()? {
+        Some((defs, rest)) => (defs, rest),
+        None => (Vec::new(), sql.to_string()),
+    };
+    // Written back as they were read: a name that needs its quotes is not.
+    let plain = |name: &str| name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    if !defs.iter().all(|d| plain(&d.name)) {
+        return None;
+    }
+    let lower = sql.to_ascii_lowercase();
+    let mut count = 0usize;
+    let mut fresh = |name: &str| loop {
+        count += 1;
+        let candidate = format!("{name}_{count}");
+        if !lower.contains(&candidate.to_ascii_lowercase()) {
+            return candidate;
+        }
+    };
+    let recursed = |d: &CteDef| d.recursive && names_itself(&d.body, &d.name);
+    let mut all: Vec<CteDef> = Vec::new();
+    let mut moved = false;
+    for mut def in defs {
+        // A recursion's own working rows are not there before it.
+        let own = recursed(&def).then(|| def.name.clone());
+        // In its parentheses, so that a body which is a `WITH` itself is
+        // found as one inside it is.
+        let mut body = format!("({})", def.body);
+        while let Some(inner) = take_nested_with(&mut body, own.as_deref(), &mut fresh) {
+            all.extend(inner);
+            moved = true;
+        }
+        def.body = body[1..body.len() - 1].to_string();
+        all.push(def);
+    }
+    while let Some(inner) = take_nested_with(&mut rest, None, &mut fresh) {
+        all.extend(inner);
+        moved = true;
+    }
+    if !moved {
+        return None;
+    }
+    // `RECURSIVE` is the whole clause's: a definition that reads a table of
+    // its own name would read itself by it.
+    let recursive = all.iter().any(recursed);
+    if recursive && all.iter().any(|d| !d.recursive && names_itself(&d.body, &d.name)) {
+        return None;
+    }
+    let clauses: Vec<String> = all
+        .iter()
+        .map(|d| match &d.columns {
+            Some(columns) => {
+                let columns: Vec<String> = columns.iter().map(|c| crate::core::rql::ctas::quote_ident(c)).collect();
+                format!("{} ({}) AS ({})", d.name, columns.join(", "), d.body)
+            }
+            None => format!("{} AS ({})", d.name, d.body),
+        })
+        .collect();
+    Some(format!("WITH {}{} {}", if recursive { "RECURSIVE " } else { "" }, clauses.join(", "), rest))
+}
+
+/// Takes the innermost `(WITH … SELECT …)` out of `text`, leaving its SELECT
+/// in the parentheses, and gives its definitions under fresh names. `None`
+/// when there is none [`hoist_nested_with`] may move.
+fn take_nested_with(
+    text: &mut String,
+    within_recursion: Option<&str>,
+    fresh: &mut impl FnMut(&str) -> String,
+) -> Option<Vec<CteDef>> {
+    let mut opens: Vec<usize> = Vec::new();
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if bytes[i] == b'(' && starts_with_with(text[i + 1..].trim_start()) {
+            opens.push(i);
+        }
+        i += 1;
+    }
+    // The last one opened has none inside it.
+    for open in opens.into_iter().rev() {
+        let Some(close) = matching_paren(text, open) else { continue };
+        let group = text[open + 1..close].trim();
+        // Of a `LATERAL` item, whose rows are another item's.
+        let before = text[..open].trim_end();
+        let lateral = before.len() >= 7 && before.is_char_boundary(before.len() - 7) && before[before.len() - 7..].eq_ignore_ascii_case("LATERAL");
+        if lateral || reads_around(group) || within_recursion.is_some_and(|name| names_itself(group, name)) {
+            continue;
+        }
+        let Ok(Some((mut defs, mut query))) = split_with(group) else { continue };
+        let reads = |text: &str| {
+            let t = text.trim_start();
+            t.starts_with('(') || ["SELECT", "VALUES"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(t, w))
+        };
+        let plain = |name: &str| name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        // One left inside, which may give a name again, keeps this one here.
+        let holds_one = memchr::memchr_iter(b'(', group.as_bytes()).any(|p| starts_with_with(group[p + 1..].trim_start()));
+        if holds_one || !reads(&query) || !defs.iter().all(|d| reads(&d.body) && plain(&d.name)) {
+            continue;
+        }
+        for k in 0..defs.len() {
+            let name = defs[k].name.clone();
+            let new = fresh(&name);
+            // A definition that does not recurse and names itself reads what
+            // has that name around it.
+            if defs[k].recursive && names_itself(&defs[k].body, &name) {
+                defs[k].body = replace_relation_references(&defs[k].body, &name, &new);
+            } else {
+                defs[k].recursive = false;
+            }
+            for later in &mut defs[k + 1..] {
+                later.body = replace_relation_references(&later.body, &name, &new);
+            }
+            query = replace_relation_references(&query, &name, &new);
+            defs[k].name = new;
+        }
+        text.replace_range(open + 1..close, &query);
+        return Some(defs);
+    }
+    None
+}
+
+/// Whether `group`, a parenthesised query, qualifies a column by a name none
+/// of its own relations has: a row of the query around it.
+fn reads_around(group: &str) -> bool {
+    use crate::core::rql::lock_set::{is_kw, relation_references, tokens_spanned, Tok};
+    let references = relation_references(group);
+    let (toks, spans) = tokens_spanned(group);
+    let word = |i: usize| group[spans[i].clone()].trim_matches('"').to_ascii_lowercase();
+    // A relation's name, or a word that stands for itself (an alias does).
+    let mut named: ahash::HashSet<String> = references.iter().map(|r| r.name.to_ascii_lowercase()).collect();
+    for i in 0..toks.len() {
+        let qualified = i > 0 && toks[i - 1] == Tok::Punct('.');
+        if toks.get(i + 1) != Some(&Tok::Punct('.')) && !qualified {
+            named.insert(word(i));
+        }
+    }
+    (0..toks.len()).any(|i| {
+        toks.get(i + 1) == Some(&Tok::Punct('.'))
+            && !(i > 0 && toks[i - 1] == Tok::Punct('.'))
+            && !(i > 0 && (is_kw(&toks[i - 1], "FROM") || is_kw(&toks[i - 1], "JOIN")))
+            && !references.iter().any(|r| r.span.contains(&spans[i].start))
+            && word(i).starts_with(|c: char| c.is_alphabetic() || c == '_')
+            && !["public", "pg_catalog", "information_schema"].contains(&word(i).as_str())
+            && !named.contains(&word(i))
+    })
 }
 
 /// `INSERT INTO t [(cols)] WITH a AS (…) SELECT …` rewritten as
@@ -3355,6 +3553,24 @@ pub async fn drop_temps(
 mod tests {
     use super::*;
 
+    /// `at a` is a column called `at`, `d AT x` is no alias. Breaks when the
+    /// column that stands alone is read as the operator again.
+    #[test]
+    fn a_column_called_at_takes_an_alias() {
+        assert_eq!(implicit_alias("at a"), Some("a"));
+        assert_eq!(item_label("at a").as_deref(), Some("a"));
+        assert_eq!(implicit_alias("d AT x"), None);
+    }
+
+    /// Breaks when `split_alias` reads quoted text again: a view's text in a
+    /// literal holds ` AS ` and brackets.
+    #[test]
+    fn an_as_inside_a_literal_is_no_alias() {
+        let item = "CASE oid WHEN 5 THEN 'SELECT a AS b FROM t WHERE (a' END AS d";
+        assert_eq!(split_alias(item), ("CASE oid WHEN 5 THEN 'SELECT a AS b FROM t WHERE (a' END", Some("d")));
+        assert_eq!(split_alias("CASE 1 WHEN 1 THEN 'x AS y' END").1, None);
+    }
+
     /// An alias without `AS` names the item; an expression's last keyword
     /// or operand does not.
     #[test]
@@ -3815,6 +4031,11 @@ async fn materialize_derived_inner(
     if !found_any {
         return Ok(None);
     }
+    // `JOIN … USING` with what was a derived table whose columns its text did
+    // not tell (a `*`, a function's): it is a relation now (`join_using`).
+    if let Some(rewritten) = crate::core::rql::join_using::rewrite_statement(&current, &columns_of) {
+        current = rewritten.map_err(|(_, message)| message)?;
+    }
     // A window whose keys are computed (`OVER (ORDER BY x / 3)`) over what
     // was a derived table or a function until now: its columns are known, so
     // the keys can be columns of their own (`window_join`, as above).
@@ -3931,6 +4152,34 @@ pub fn next_derived_table(sql: &str) -> Option<(usize, usize, String, String)> {
 #[cfg(test)]
 mod derived_tests {
     use super::*;
+
+    #[test]
+    fn a_nested_with_moves_to_the_statements_own() {
+        let h = |sql: &str| hoist_nested_with(sql);
+        assert_eq!(
+            h("SELECT * FROM (WITH q AS (SELECT 1 AS a) SELECT q.a FROM q) x").as_deref(),
+            Some("WITH q_1 AS (SELECT 1 AS a) SELECT * FROM (SELECT q_1.a FROM q_1) x")
+        );
+        // The inner `o` is not the outer one, and its body reads the outer.
+        assert_eq!(
+            h("WITH o AS (SELECT 5 AS v) SELECT * FROM (WITH o AS (SELECT v FROM o) SELECT v FROM o) x, o").as_deref(),
+            Some("WITH o AS (SELECT 5 AS v), o_1 AS (SELECT v FROM o) SELECT * FROM (SELECT v FROM o_1) x, o")
+        );
+        assert_eq!(
+            h("WITH a AS (WITH RECURSIVE r(n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r) SELECT n FROM a").as_deref(),
+            Some("WITH RECURSIVE r_1 (n) AS (SELECT 1 UNION ALL SELECT n + 1 FROM r_1 WHERE n < 3), a AS (SELECT n FROM r_1) SELECT n FROM a")
+        );
+        for kept in [
+            "SELECT a FROM t WHERE a = '(WITH q AS (SELECT 1) SELECT 1)'",
+            "SELECT * FROM t, LATERAL (WITH q AS (SELECT t.a) SELECT * FROM q) x",
+            "SELECT 1 FROM t WHERE EXISTS (WITH q AS (SELECT a FROM u WHERE u.a = t.a) SELECT 1 FROM q)",
+            "WITH q AS (SELECT 1 AS a) SELECT a FROM q",
+            // `t` would read itself under the clause's RECURSIVE.
+            "WITH t AS (SELECT a FROM t) SELECT * FROM (WITH RECURSIVE r AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM r WHERE n < 3) SELECT n FROM r) x, t",
+        ] {
+            assert_eq!(h(kept), None, "{kept}");
+        }
+    }
 
     #[test]
     fn a_derived_table_is_found_with_its_alias() {

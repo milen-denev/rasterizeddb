@@ -369,8 +369,8 @@ statement starts. A bare `user` is left as a column name: a table here may
 have a column created as `user`, and reading the session's user in its place
 would be a wrong answer. Statements that store an expression for later
 (`DEFAULT current_user`, a view's or a function's body) keep it unevaluated.
-A native-protocol statement that names one runs through the same path, in a
-session made for it, so `SELECT current_database()` answers there too.
+A native-protocol statement that names one runs through the same path, in its
+connection's session, so `SELECT current_database()` answers there too.
 
 `SET` of a parameter nothing here acts on (`application_name`,
 `search_path`, a custom `myapp.x`) is kept per session, so `SHOW`,
@@ -380,7 +380,16 @@ set; `SET LOCAL` lasts its block, and `RESET` and `DISCARD ALL` clear it.
 as it always does. A parameter whose value decides how values are read and
 written (`TimeZone`, `DateStyle`, `IntervalStyle`, `client_encoding`,
 `extra_float_digits`, `bytea_output`) reports what this server does, whatever
-a `SET` asked for.
+a `SET` asked for. `SHOW ALL` lists every setting. At login a client is told
+`integer_datetimes`, `server_encoding`, `IntervalStyle`, `is_superuser`,
+`session_authorization` and `application_name` besides the parameters it was
+told before, and the last three again when they change; `pg_stat_activity`
+shows the `application_name` a session has now.
+
+`set_config` may stand over a relation when its arguments are constants
+(`SELECT set_config('search_path', 'a', false) FROM pg_namespace WHERE …`):
+the setting is made once, and only if a row matches. With an argument read
+from the rows it is refused (0A000).
 
 Rewritten to the statements they stand for before anything else reads them:
 `TABLE t`; a CTE's `AS [NOT] MATERIALIZED`; `INSERT … DEFAULT VALUES`;
@@ -462,8 +471,7 @@ Where it differs from PostgreSQL:
   DEFAULT` as if it had none.
 - A domain's `NOT NULL` reports the column's 23502 message, not `domain d
   does not allow null values`.
-- `pg_type` lists no domain, so `psql`'s `\dD` shows none; domain statements
-  are refused over the native protocol.
+- Domain statements are refused over the native protocol.
 
 ### Subqueries reading outer columns
 
@@ -540,12 +548,32 @@ and `'2020-01-01 00:00:00'`, `true` and `'t'` are one key each. A NULL key
 equals nothing, and an omitted or `DEFAULT` key is its column's default when
 that is a constant (a sequence's is a new value per row).
 
+`SERIAL` and identity columns do not hand out the id of a deleted row again,
+nor after a restart. Up to 1.2.8 the counter was seeded after one from the rows
+still in the table, so ids deleted from its top came back. How far it may have
+got is now recorded with the table, a block of values ahead: a clean stop
+leaves no gap, a crash one of up to 1024 values (8192 after statements that
+insert many rows). Ids deleted before the upgrade are not known. Two
+differences from PostgreSQL are left: an id written explicitly above the
+counter is passed over after a restart, and a `setval` is on disk with the next
+write to the table or the clean stop, so a crash straight after one forgets it.
+
 Statements accepted without acting, each for a stated reason rather than
 silently: index DDL (the engine maintains its own indexes), extensions, schemas,
-`COMMENT ON`, `ANALYZE`/`VACUUM`, and table storage tuning —
+`ANALYZE`/`VACUUM`, and table storage tuning —
 `ALTER TABLE … SET COMPRESSION`, `SET`/`RESET (reloptions)`,
 `VALIDATE CONSTRAINT`, `CLUSTER`, `OWNER TO`. `CHECK` is enforced; see
 [CHECK constraints](#check-constraints).
+
+`COMMENT ON` is stored and read back (`obj_description`, `col_description`,
+`psql`'s `\d+`); a comment on an object that does not exist is an error. A
+type's or a domain's comment needs a superuser. The comment of an index, a
+constraint, a sequence, a function, a type, a trigger, a policy or a role is
+lost when that object is renamed.
+
+`pg_dump` carries tables, views, sequences, functions, procedures, triggers,
+enum types, domains, row-level security and comments. It does not carry the
+`GRANT`s, and says so in a notice.
 
 **`UNIQUE` and `PRIMARY KEY` are enforced, including composite keys.** Declared
 inline, as a table constraint, or through `ALTER TABLE … ADD CONSTRAINT`;
@@ -1199,9 +1227,12 @@ asked for, and the name has to be resolved to have a catalogue to check. The
 cost is that an unauthenticated client can tell which database names exist.
 
 `CREATE DATABASE <name>` and `DROP DATABASE [IF EXISTS] <name>` work over the
-wire. `CREATE DATABASE` takes no options — `WITH OWNER`, `TEMPLATE`, `ENCODING`
-are refused rather than accepted and ignored, since nothing here would honour
-them. A dropped database is refused while any session is still attached to it,
+wire. `CREATE DATABASE` takes `OWNER`, `TEMPLATE` (a copy of that database), and
+the options that ask for what every database here already is, so a tool's dialog
+works: `ENCODING 'UTF8'`, `TABLESPACE pg_default`, `CONNECTION LIMIT -1`,
+`IS_TEMPLATE false`, `ALLOW_CONNECTIONS true`, `LOCALE`, `LC_COLLATE` and
+`LC_CTYPE` of `C` or `en_US.UTF-8`, `TEMPLATE template0`. Any other value or
+option is refused rather than accepted and ignored. A dropped database is refused while any session is still attached to it,
 as in PostgreSQL, and the default database cannot be dropped at all.
 
 Names are stricter than PostgreSQL's: letters, digits and underscores, not
@@ -1677,9 +1708,7 @@ source) all run now and are no longer gaps. What is still missing:
 - **Types**: `CREATE TYPE` for composites and ranges (enums work, see
   "Enum types" above), multirange types (`int4multirange`),
   NUMERIC `NaN`. A `money` value prints as a plain number (`12.5`), where
-  PostgreSQL prints `$12.50`. `'nosuch'::regclass` is not refused (42P01 in
-  PostgreSQL): a sequence's name is not known to the text pass that reads
-  the cast. `::regtype` over a column (`atttypid::regtype`) is the type's
+  PostgreSQL prints `$12.50`. `::regtype` over a column (`atttypid::regtype`) is the type's
   name, and sorts and compares by its oid as in PostgreSQL, except as an
   `ORDER BY` key of a grouped or `DISTINCT` query or a set operation, which
   is refused
@@ -1713,8 +1742,9 @@ source) all run now and are no longer gaps. What is still missing:
 - **Functions**: `pg_get_viewdef` answers the view's query as it was
   written (what `pg_views.definition` shows), where PostgreSQL prints its own
   layout of it, one select item to a line; the pretty flag and the wrap
-  column change nothing. Missing: `range_agg`, `row_to_json` of a whole row
-  (`row_to_json(t)`; of `row(…)` it works), the XML functions,
+  column change nothing. Missing: `range_agg`, `row_to_json` of a table's
+  whole row (`row_to_json(t)`; of `row(…)`, and of a derived table that names
+  its columns, it works), the XML functions,
   `json_to_record` and `json_to_recordset` (the `jsonb_*` ones work),
   `NESTED PATH` and `PASSING` in `JSON_TABLE`, `WITH UNIQUE KEYS` in
   `JSON_OBJECT`, `JSON_ARRAY(SELECT …)` and the weights argument of
@@ -1779,20 +1809,58 @@ statements that administer the server (`BACKUP`, `RESTORE`, `STORAGE`,
 `REPLICATION`, `SET CONFIG`, `KV FLUSHALL`, databases, roles) need a
 superuser when the listener requires authentication, as on pgwire.
 
-A transaction block (`BEGIN` … `COMMIT`, `SAVEPOINT`, `LOCK TABLE`) runs on a
-`rastcp/1` connection, which holds one session, as a pgwire connection does;
-the client gives each transaction a connection of its own. A multiplexed
-`rastcp/2` connection carries requests from unrelated callers at once, so it
-refuses transaction control (0A000).
+A `rastcp/1` connection holds one session, as a pgwire connection does. What
+a request leaves in it, the next one finds: `SET`, `SET ROLE`, `set_config`,
+`PREPARE`, `pg_advisory_lock` and temporary tables last until they are undone
+or the connection closes (they used to last one request). A transaction block
+(`BEGIN` … `COMMIT`, `SAVEPOINT`, `LOCK TABLE`) runs there too; the client
+gives each transaction a connection of its own. One difference: a `SET` made
+inside a block ends with the block, committed or not, where PostgreSQL's
+lasts. A client's pool hands such connections from caller to caller, and one's
+settings must not become another's. A client that makes a setting outside a
+block on a pooled connection sends `DISCARD ALL`, or closes it, before another
+caller has it.
+
+A multiplexed `rastcp/2` connection carries requests from unrelated callers at
+once, so it refuses (0A000) transaction control and a request whose one
+statement is only of use to the next: a `SET`, a `PREPARE`, a session's
+advisory lock. In one simple-query request with the statements they are for,
+they work.
 
 Refused by name rather than run in part:
 
 - **One statement per request.** `INSERT …; INSERT …` is refused whole. Before
   2026-11-16 the first statement ran and the second was dropped with a success
   reply.
+- **`LISTEN`** and **`COPY … FROM STDIN`** (0A000): the protocol has no way to
+  carry a notification, or rows after a statement. The connection goes on.
 
 ## Added surfaces
 
+- **Another session's statement or session**: `pg_cancel_backend(pid)` and
+  `pg_terminate_backend(pid [, timeout])`, alone or over `pg_stat_activity`,
+  for sessions of every protocol. A role may signal its own sessions and those
+  of a role it is a member of, a member of `pg_signal_backend` any session but
+  a superuser's, and only the server's administrator a session of another
+  database (42501 otherwise). An unknown pid answers `f` with a warning. An
+  ended native session answers 57P01 from then on; its socket closes when the
+  client leaves, or by the idle limit. The calls are refused (0A000) inside
+  another expression or in a `WHERE`.
+- **`EXPLAIN (FORMAT JSON)` and `(FORMAT XML)`**: the steps the text form
+  prints, as a tree of `Plan` objects with `Node Type`, `Relation Name`,
+  `Filter` and the like. A step is named by what this engine does (`Scan`), not
+  as PostgreSQL's planner would name it, there are no costs, and `Plan Rows`
+  is the table's row count, on scans only and only for a role that may read the
+  table. JSON is of type `json`, XML of type `text`; `YAML` is refused (0A000).
+- **Rename and owner**: `ALTER FUNCTION | PROCEDURE | ROUTINE … RENAME TO |
+  OWNER TO | SET SCHEMA public` and `ALTER TRIGGER … RENAME TO`, in a block
+  too. An owner may be `CURRENT_USER`, `CURRENT_ROLE` or `SESSION_USER`. The
+  owner and the grants of a function are kept by its name, for all its
+  overloads. A function that a view or a policy calls is not renamed (0A000):
+  they keep their query as text. `ALTER SCHEMA … RENAME TO` is refused, as
+  there is one schema.
+- **`REINDEX TABLE | INDEX | SCHEMA | DATABASE`** checks each index against
+  its table's rows and rebuilds what does not agree, as `rdb_index_check` does.
 - **Text search languages (1.2.9)**: `pg_ts_config` lists PostgreSQL 17's 29
   configurations, and each can be named wherever `english` can: in
   `to_tsvector`, the `to_tsquery` family, `ts_headline`, a generated column

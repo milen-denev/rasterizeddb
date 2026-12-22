@@ -321,6 +321,43 @@ fn inline_params_where(sql: &str, params: &[BoundParam], select_items_only: bool
                         i = k;
                     }
                 }
+                // A value cast to a float is a float wherever it stands, as
+                // one the client declared so is: `$1::float8 / 2` bound to 7
+                // was `7 / 2`, a division of integers, and answered (or
+                // stored) 3.
+                if let Some(ty) = consumed_cast.and_then(float_type)
+                    && param.oid != OID_BOOL
+                    && !out[value_at..].contains("::")
+                    && (is_numeric_literal(&out[value_at..]) || out[value_at..].starts_with('\''))
+                {
+                    let text = crate::core::value_codec::unquote_sql(&out[value_at..]).trim().to_string();
+                    if crate::core::value_codec::parse_float8(&text).is_some() {
+                        out.truncate(value_at);
+                        push_quoted_literal(&mut out, &text);
+                        out.push_str("::");
+                        out.push_str(ty);
+                    }
+                }
+                // A whole number typed numeric, by its cast or by the client,
+                // keeps the type where a division can read it: bare it is an
+                // integer. Elsewhere it is written bare, the form a key
+                // lookup and a stored value are read from.
+                let numeric = match consumed_cast {
+                    Some(cast) => ["numeric", "decimal", "dec"].iter().any(|n| cast.eq_ignore_ascii_case(n)),
+                    None => param.oid == OID_NUMERIC,
+                };
+                if numeric
+                    && is_whole_number(&out[value_at..])
+                    && !sql[i..].trim_start().starts_with("::")
+                    && memchr::memchr(b'/', bytes).is_some()
+                    && feeds_an_expression(&sql[..placeholder_at], &sql[i..])
+                {
+                    if out[value_at..].starts_with('-') {
+                        out.insert(value_at, '(');
+                        out.push(')');
+                    }
+                    out.push_str("::numeric");
+                }
                 // A value typed text that ends in a space keeps its type: a
                 // `character(n)` column compares with text exactly, trailing
                 // spaces kept, and with an untyped literal blank-padded
@@ -919,6 +956,38 @@ fn is_a_call_argument(before: &str) -> bool {
             .any(|k| name.eq_ignore_ascii_case(k))
 }
 
+/// The engine's name for a floating-point type, `None` for any other.
+fn float_type(cast: &str) -> Option<&'static str> {
+    let is = |n: &&str| cast.eq_ignore_ascii_case(n);
+    if ["float8", "float", "double precision"].iter().any(is) {
+        Some("float8")
+    } else if ["float4", "real"].iter().any(is) {
+        Some("real")
+    } else {
+        None
+    }
+}
+
+/// Whether `text` is digits only, after an optional sign.
+fn is_whole_number(text: &str) -> bool {
+    let digits = text.strip_prefix(['-', '+']).unwrap_or(text);
+    !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Whether a value between `before` and `after` is part of a larger
+/// expression: next to an arithmetic operator (parentheses aside), a call's
+/// argument, or a `CASE` branch.
+fn feeds_an_expression(before: &str, after: &str) -> bool {
+    let open = |c: char| c.is_whitespace() || c == '(';
+    let close = |c: char| c.is_whitespace() || c == ')';
+    let left = before.trim_end_matches(open);
+    left.ends_with(['+', '-', '*', '/', '%', '^'])
+        || after.trim_start_matches(close).starts_with(['+', '-', '*', '/', '%', '^'])
+        || ends_with_word(left.as_bytes(), "THEN")
+        || ends_with_word(left.as_bytes(), "ELSE")
+        || is_a_call_argument(before)
+}
+
 /// Renders one bound parameter as a SQL literal.
 pub fn param_to_literal(p: &BoundParam) -> Result<String, String> {
     let Some(raw) = p.value.as_deref() else {
@@ -1047,11 +1116,11 @@ fn push_text_param_literal(out: &mut String, oid: i32, text: &str) {
             // A `timestamptz` keeps an explicit `+00` (`zone_free_timestamp_literals`
             // says why): into a text column it is shown as PostgreSQL shows it.
             let rendered = us.map(|us| {
-                let mut t = crate::core::value_codec::format_timestamp_us(us);
                 if oid == OID_TIMESTAMPTZ {
-                    t.push_str("+00");
+                    crate::core::value_codec::format_timestamptz_us(us)
+                } else {
+                    crate::core::value_codec::format_timestamp_us(us)
                 }
-                t
             });
             match rendered {
                 Some(t) if crate::core::value_codec::parse_timestamp_us(&t) == us => push_quoted_literal(out, &t),
@@ -1594,27 +1663,7 @@ fn decode_numeric(raw: &[u8]) -> Result<String, String> {
 
 /// Renders microseconds-since-Unix-epoch as `YYYY-MM-DD HH:MM:SS[.ffffff]`.
 pub fn format_timestamp_us(us: i64) -> String {
-    let secs = us.div_euclid(1_000_000);
-    let frac = us.rem_euclid(1_000_000);
-    let days = secs.div_euclid(86_400);
-    let tod = secs.rem_euclid(86_400);
-    let (y, m, d) = civil_from_days(days);
-    let base = format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-        y,
-        m,
-        d,
-        tod / 3600,
-        (tod % 3600) / 60,
-        tod % 60
-    );
-    if frac == 0 {
-        base
-    } else {
-        format!("{}.{:06}", base, frac)
-            .trim_end_matches('0')
-            .to_string()
-    }
+    crate::core::value_codec::format_timestamp_us(us)
 }
 
 fn format_time_us(us: i64) -> String {
@@ -1783,7 +1832,7 @@ mod tests {
             inline_params("SELECT $1::TIMESTAMP WITHOUT TIME ZONE", &[text(0, zoned)]).unwrap(),
             "SELECT '2024-01-01 10:00:00'::timestamp"
         );
-        assert_eq!(inline_params("SELECT $1::double  precision", &[text(0, "1.5")]).unwrap(), "SELECT 1.5::float8");
+        assert_eq!(inline_params("SELECT $1::double  precision", &[text(0, "1.5")]).unwrap(), "SELECT '1.5'::float8");
         assert_eq!(inline_params("SELECT $1::character varying, $2", &[text(0, "a"), text(0, "b")]).unwrap(), "SELECT 'a', 'b'");
         assert_eq!(inline_params("SELECT $1::time with time zone", &[text(0, "10:00:00+02")]).unwrap(), "SELECT '10:00:00+02'");
         // A modifier after it: the cast stays, whole, as a one-word one does.
@@ -1869,6 +1918,27 @@ mod tests {
         assert_eq!(statement_select_items_text("SELECT a FROM t WHERE c = $1", &[OID_INT8]), None);
         assert_eq!(statement_select_items_text("SELECT $1 AS a", &[0]), None);
         assert_eq!(statement_select_items_text("SELECT $1::bigint AS a", &[0]).as_deref(), Some("SELECT NULL::bigint AS a"));
+    }
+
+    /// `$1::float8 / 1000000` divided integers, with no error (2026-12-22).
+    #[test]
+    fn a_fractional_type_survives_where_a_division_reads_it() {
+        let one = |sql: &str, p: BoundParam| inline_params(sql, &[p]).unwrap();
+        assert_eq!(one("SELECT $1::float8/2", text(0, "7")), "SELECT '7'::float8/2");
+        assert_eq!(one("SELECT ($1::double precision)/2", text(OID_INT4, "-7")), "SELECT ('-7'::float8)/2");
+        assert_eq!(one("SELECT a FROM t WHERE f < $1::real / 2", text(0, "7")), "SELECT a FROM t WHERE f < '7'::real / 2");
+        assert_eq!(one("SELECT a FROM t WHERE f < $1::float8", text(0, "NaN")), "SELECT a FROM t WHERE f < 'NaN'::float8");
+        assert_eq!(one("SELECT $1::numeric/2", text(0, "7")), "SELECT 7::numeric/2");
+        assert_eq!(one("SELECT $1/2", text(OID_NUMERIC, "-7")), "SELECT (-7)::numeric/2");
+        assert_eq!(one("SELECT (1 + $1)/2", text(OID_NUMERIC, "7")), "SELECT (1 + 7::numeric)/2");
+        assert_eq!(one("SELECT coalesce($1, 0)/2", text(OID_NUMERIC, "7")), "SELECT coalesce(7::numeric, 0)/2");
+        assert_eq!(one("SELECT CASE WHEN a THEN $1 END/2 FROM t", text(OID_NUMERIC, "7")), "SELECT CASE WHEN a THEN 7::numeric END/2 FROM t");
+        // No division to change, or the column gives the type.
+        assert_eq!(one("UPDATE t SET n = n + $1", text(OID_NUMERIC, "7")), "UPDATE t SET n = n + 7");
+        assert_eq!(one("SELECT a/2 FROM t WHERE n = $1", text(OID_NUMERIC, "7")), "SELECT a/2 FROM t WHERE n = 7");
+        assert_eq!(one("SELECT $1::int/2", text(0, "7")), "SELECT 7/2");
+        assert_eq!(one("SELECT $1::numeric/2", text(0, "7.5")), "SELECT 7.5/2");
+        assert_eq!(one("INSERT INTO t VALUES ($1::float8)", null(0)), "INSERT INTO t VALUES (NULL)");
     }
 
     #[test]

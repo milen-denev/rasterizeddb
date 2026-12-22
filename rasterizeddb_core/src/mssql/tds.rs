@@ -561,6 +561,28 @@ impl Wire {
         })
     }
 
+    /// Waits, while a request runs, for the client to say something, and
+    /// answers when that is an attention (its cancel or its command
+    /// timeout). What it reads is kept for [`Wire::read`], and dropping it
+    /// loses nothing, so it can be raced against the statement. Anything
+    /// else the client sent waits its turn. An error: the client is gone.
+    pub(crate) async fn attention(&mut self) -> io::Result<()> {
+        loop {
+            if self.attention_buffered() {
+                return Ok(());
+            }
+            if self.rpos < self.rbuf.len() {
+                return std::future::pending().await;
+            }
+            self.rbuf.clear();
+            self.rpos = 0;
+            self.rbuf.reserve(512);
+            if self.stream.read_buf(&mut self.rbuf).await? == 0 {
+                return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "client closed the connection"));
+            }
+        }
+    }
+
     /// Whether a complete attention packet is already buffered.
     pub(crate) fn attention_buffered(&self) -> bool {
         self.rbuf.get(self.rpos) == Some(&PT_ATTENTION)

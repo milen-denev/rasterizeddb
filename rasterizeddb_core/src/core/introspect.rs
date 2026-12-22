@@ -335,13 +335,7 @@ pub fn parse(sql: &str) -> Option<Result<Introspect, String>> {
     // `DESCRIBE t` / `DESC t`, which every console offers and which is the
     // shortest way to ask what a table holds.
     if matches!(words.first().copied(), Some("DESCRIBE") | Some("DESC")) {
-        return match original.get(1) {
-            Some(name) if original.len() == 2 => {
-                Some(Ok(Introspect::Columns(normalize_name(name))))
-            }
-            Some(_) => Some(Err(format!("{} takes one table name", words[0]))),
-            None => Some(Err(format!("{} names no table", words[0]))),
-        };
+        return Some(relation_after(trimmed, 1, words[0]).map(Introspect::Columns));
     }
 
     // `RESET QUERY STATS`. The only `RESET` this surface owns; every other one
@@ -406,17 +400,12 @@ pub fn parse(sql: &str) -> Option<Result<Introspect, String>> {
             Some(Ok(Introspect::DatabaseStats))
         }
         Some("DATABASE") if words.get(2).copied() == Some("QUOTA") && words.len() == 3 => Some(Ok(Introspect::DatabaseQuota)),
-        Some("TABLE") if words.get(2).copied() == Some("STATS") => match original.get(3) {
-            Some(name) if original.len() == 4 => {
-                Some(Ok(Introspect::TableStats(normalize_name(name))))
-            }
-            Some(_) => Some(Err("SHOW TABLE STATS takes one table name".to_string())),
-            None => Some(Err("SHOW TABLE STATS names no table".to_string())),
-        },
-        Some("SCHEMA") if words.get(2).copied() == Some("FINGERPRINT") => match original.get(3) {
-            Some(name) if original.len() == 4 => Some(Ok(Introspect::SchemaFingerprint(normalize_name(name)))),
-            _ => Some(Err("SHOW SCHEMA FINGERPRINT takes one table name".to_string())),
-        },
+        Some("TABLE") if words.get(2).copied() == Some("STATS") => {
+            Some(relation_after(trimmed, 3, "SHOW TABLE STATS").map(Introspect::TableStats))
+        }
+        Some("SCHEMA") if words.get(2).copied() == Some("FINGERPRINT") => {
+            Some(relation_after(trimmed, 3, "SHOW SCHEMA FINGERPRINT").map(Introspect::SchemaFingerprint))
+        }
         Some("SHARD") if words.get(2).copied() == Some("DECISION") => {
             match (trimmed.find('\''), trimmed.rfind('\'')) {
                 (Some(a), Some(b)) if b > a => Some(Ok(Introspect::Decision(trimmed[a + 1..b].to_string()))),
@@ -447,13 +436,7 @@ pub fn parse(sql: &str) -> Option<Result<Introspect, String>> {
             }
             Some(Ok(Introspect::DeclaredPartitions))
         }
-        Some("PARTITIONS") => match original.get(2) {
-            Some(name) if original.len() == 3 => {
-                Some(Ok(Introspect::Partitions(normalize_name(name))))
-            }
-            Some(_) => Some(Err("SHOW PARTITIONS takes one table name".to_string())),
-            None => Some(Err("SHOW PARTITIONS names no table".to_string())),
-        },
+        Some("PARTITIONS") => Some(relation_after(trimmed, 2, "SHOW PARTITIONS").map(Introspect::Partitions)),
         Some("COLUMNS") => {
             // `SHOW COLUMNS FROM t`, and the bare `SHOW COLUMNS t`.
             let index = if words.get(2).copied() == Some("FROM") {
@@ -461,13 +444,7 @@ pub fn parse(sql: &str) -> Option<Result<Introspect, String>> {
             } else {
                 2
             };
-            match original.get(index) {
-                Some(name) if original.len() == index + 1 => {
-                    Some(Ok(Introspect::Columns(normalize_name(name))))
-                }
-                Some(_) => Some(Err("SHOW COLUMNS takes one table name".to_string())),
-                None => Some(Err("SHOW COLUMNS names no table".to_string())),
-            }
+            Some(relation_after(trimmed, index, "SHOW COLUMNS").map(Introspect::Columns))
         }
         // `SHOW BACKUPS` belongs to the backup surface and is left to it; this
         // is the *status* of that surface, which is a different question and
@@ -535,18 +512,71 @@ pub fn parse(sql: &str) -> Option<Result<Introspect, String>> {
     }
 }
 
-/// Strips quoting and any schema qualifier from a relation reference.
+/// The one relation a statement names past its first `words` words.
+fn relation_after(statement: &str, words: usize, what: &str) -> Result<String, String> {
+    let mut rest = statement.trim_start();
+    for _ in 0..words {
+        rest = rest[rest.find(char::is_whitespace).unwrap_or(rest.len())..].trim_start();
+    }
+    let rest = rest.trim().trim_end_matches([',', ';']).trim_end();
+    if rest.is_empty() {
+        return Err(format!("{what} names no table"));
+    }
+    relation_name(rest).ok_or_else(|| format!("{what} takes one table name"))
+}
+
+/// The relation `text` names, without its quotes and its schema; `None` for
+/// anything but one name.
 ///
 /// Consoles quote every identifier, so the name arrives as `"users"` or
-/// `"public"."users"` rather than `users`.
-fn normalize_name(raw: &str) -> String {
-    let raw = raw.trim().trim_end_matches(|c| c == ',' || c == ';');
-    raw.split('.')
-        .next_back()
-        .unwrap_or(raw)
-        .trim()
-        .trim_matches('"')
-        .to_string()
+/// `"public"."users"` rather than `users`. A quoted name may hold a space
+/// or a dot: cut at either, `"Mixed Case"` was two names and `"a.b"` was
+/// `b"`. Its spaces are as a stored name has them
+/// (`sql_scan::SPACE_IN_NAME`).
+///
+/// After `FROM`, a view arrives as the query it is with its name for the
+/// alias (`rql::views::expand`): `(SELECT …) AS v`.
+fn relation_name(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    if bytes.first() == Some(&b'(') {
+        let after = text[crate::core::sql_scan::matching_close(text, 0)? + 1..].trim_start();
+        let alias = after.get(..2).filter(|w| w.eq_ignore_ascii_case("AS")).map(|_| after[2..].trim_start())?;
+        return if alias.starts_with('(') { None } else { relation_name(alias) };
+    }
+    let mut at = 0usize;
+    loop {
+        let (part, end) = if bytes.get(at) == Some(&b'"') {
+            let end = crate::core::sql_scan::quoted_end(bytes, at, b'"');
+            if end < at + 3 || end > text.len() || bytes[end - 1] != b'"' {
+                return None;
+            }
+            (text[at + 1..end - 1].replace("\"\"", "\"").replace(' ', crate::core::sql_scan::SPACE_IN_NAME), end)
+        } else {
+            let end = at + text[at..].find(|c: char| c.is_whitespace() || matches!(c, '.' | '"' | '(' | ',' | ';')).unwrap_or(text.len() - at);
+            if end == at {
+                return None;
+            }
+            (text[at..end].to_string(), end)
+        };
+        match bytes.get(end) {
+            None => return Some(part),
+            Some(b'.') => at = end + 1,
+            Some(_) => return None,
+        }
+    }
+}
+
+/// A stored name as it was written, for a console to show.
+fn shown(name: &str) -> String {
+    crate::core::sql_scan::shown_spaces(name).to_string()
+}
+
+/// `name` as the database holds it: as written, or folded when only that is
+/// there, as PostgreSQL folds a name with no quotes.
+fn stored_name(database: &Database, name: &str) -> String {
+    let there = |name: &str| database.relation(name).is_some() || database.views.contains(name);
+    let folded = name.to_ascii_lowercase();
+    if !there(name) && there(&folded) { folded } else { name.to_string() }
 }
 
 // ---------------------------------------------------------------------------
@@ -832,7 +862,7 @@ pub async fn execute(statement: &Introspect, database: &Arc<Database>) -> Vec<u8
             Ok(r) => rows(r),
             Err(e) => failure(&e),
         },
-        Introspect::Columns(name) => match columns(database, name) {
+        Introspect::Columns(name) => match columns(database, name).await {
             Ok(r) => rows(r),
             Err(e) => failure(&e),
         },
@@ -1144,7 +1174,7 @@ async fn tables(database: &Arc<Database>) -> Result<Vec<Row>, String> {
             .count();
 
         out.push(row(&[
-            Cell::Text(name),
+            Cell::Text(shown(&name)),
             // The backend holding the row data. Every file of a table is opened
             // from one seed, so this is the table's answer and not just this
             // file's — `SHOW TABLE STATS` reports where it is.
@@ -1162,7 +1192,7 @@ async fn tables(database: &Arc<Database>) -> Result<Vec<Row>, String> {
             // as the single-column field showed blank, as though it was lost.
             Cell::Text(
                 crate::core::rql::unique_key::primary_key_of(&schema)
-                    .map(|k| k.columns.join(", "))
+                    .map(|k| shown(&k.columns.join(", ")))
                     .unwrap_or_default(),
             ),
         ]));
@@ -1685,9 +1715,14 @@ fn durability_metrics(locations: &[String]) -> Vec<(String, String, String)> {
 }
 
 async fn table_stats(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, String> {
-    let relation = database
-        .relation(name)
-        .ok_or_else(|| format!("relation `{}` does not exist", name))?;
+    let name = &stored_name(database, name);
+    let relation = database.relation(name).ok_or_else(|| {
+        if database.views.contains(name) {
+            format!("`{}` is a view: it stores no rows of its own", shown(name))
+        } else {
+            format!("relation `{}` does not exist", shown(name))
+        }
+    })?;
     // A partitioned table's shell carries the schema and the per-table
     // counters below that are not about rows.
     let table = match &relation {
@@ -2687,14 +2722,21 @@ async fn partitions(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, St
         .collect())
 }
 
-fn columns(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, String> {
+async fn columns(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, String> {
+    let name = &stored_name(database, name);
+    if database.schema_view(name).is_none()
+        && let Some(view) = Box::pin(crate::core::rql::views::load(database, Some(std::slice::from_ref(name)), None)).await?.first()
+        && view.kind != crate::core::rql::views::ViewKind::Materialized
+    {
+        return view_columns(database, view).await;
+    }
     let table = database
         .schema_view(name)
         .ok_or_else(|| match database.relation(name) {
             // Its schema could not be read; an empty column list would be a
             // wrong answer.
             Some(Relation::Partitioned(t)) => t.broken().unwrap_or("its schema is unavailable").to_string(),
-            _ => format!("relation `{}` does not exist", name),
+            _ => format!("relation `{}` does not exist", shown(name)),
         })?;
     let schema = table.schema();
     let settings = crate::filter_settings();
@@ -2751,7 +2793,7 @@ fn columns(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, String> {
 
         out.push(row(&[
             Cell::Number(position),
-            Cell::Text(field.name.clone()),
+            Cell::Text(shown(&field.name)),
             Cell::Text(declared),
             Cell::Number(field.size as u64),
             Cell::Number(field.offset),
@@ -2767,6 +2809,51 @@ fn columns(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, String> {
     }
 
     Ok(out)
+}
+
+/// A view's columns, as its query describes them. What only a stored column
+/// has (a size, an offset, a key, a default) is zero, no or empty.
+///
+/// Boxed as `dyn … + Send`: describing the query reaches the executor, which
+/// answers this statement, so the future would contain itself and its `Send`
+/// could not be proven.
+fn view_columns(
+    database: &Arc<Database>,
+    view: &crate::core::rql::views::ViewDef,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Row>, String>> + Send>> {
+    let (database, view) = (database.clone(), view.clone());
+    Box::pin(async move { described_columns(&database, &view).await })
+}
+
+async fn described_columns(database: &Arc<Database>, view: &crate::core::rql::views::ViewDef) -> Result<Vec<Row>, String> {
+    use crate::core::rql::catalog_model;
+    let types = catalog_model::UserTypes::load(database, None).await;
+    let described = catalog_model::view_columns(database, std::slice::from_ref(view), &types).await;
+    let columns = described.into_iter().next().map(|(_, columns)| columns).unwrap_or_default();
+    if columns.is_empty() {
+        return Err(format!("the columns of view `{}` could not be read", shown(&view.name)));
+    }
+    Ok(columns
+        .iter()
+        .map(|c| {
+            let declared = catalog_model::format_type(c.type_oid, Some(c.typmod)).or_else(|| types.display(c.type_oid));
+            row(&[
+                Cell::Number(c.attnum as u64),
+                Cell::Text(shown(&c.name)),
+                Cell::Text(declared.unwrap_or_default().to_ascii_uppercase()),
+                Cell::Number(0),
+                Cell::Number(0),
+                Cell::Flag(true),
+                Cell::Flag(false),
+                Cell::Flag(false),
+                Cell::Text(String::new()),
+                Cell::Flag(false),
+                Cell::Flag(false),
+                Cell::Text(String::new()),
+                Cell::Flag(false),
+            ])
+        })
+        .collect())
 }
 
 /// Every relationship in the database, as edges a console can draw.
@@ -2794,18 +2881,18 @@ fn checks(database: &Arc<Database>) -> Vec<Row> {
         for check in schema.checks.iter().filter(|c| !c.is_deleted) {
             let (status, reason) = crate::core::rql::executor::check_listing(&check.expression, &schema.fields);
             out.push(row(&[
-                Cell::Text(schema.name.clone()),
-                Cell::Text(check.name.clone()),
+                Cell::Text(shown(&schema.name)),
+                Cell::Text(shown(&check.name)),
                 Cell::Text(status.to_string()),
                 Cell::Text(reason),
-                Cell::Text(check.expression.clone()),
+                Cell::Text(shown(&check.expression)),
             ]));
         }
         // A key over a legacy `CHAR` column holding two rows of one value, as
         // the table's open found it (`executor::scan_legacy_char_keys`).
         for (key, message) in table.legacy_char_duplicates() {
             out.push(row(&[
-                Cell::Text(schema.name.clone()),
+                Cell::Text(shown(&schema.name)),
                 Cell::Text(key.clone()),
                 Cell::Text("duplicates".to_string()),
                 Cell::Text(message.clone()),
@@ -2833,13 +2920,13 @@ fn schema_map(database: &Arc<Database>) -> Result<Vec<Row>, String> {
         for fk in schema.foreign_keys.iter().filter(|f| !f.is_deleted) {
             out.push(row(&[
                 Cell::Text("fk".to_string()),
-                Cell::Text(schema.name.clone()),
+                Cell::Text(shown(&schema.name)),
                 // A composite key's columns as one list, `a, b`, in key
                 // order: the row keeps its positions.
-                Cell::Text(fk.column_list()),
-                Cell::Text(fk.parent_table.clone()),
-                Cell::Text(fk.parent_column_list()),
-                Cell::Text(fk.name.clone()),
+                Cell::Text(shown(&fk.column_list())),
+                Cell::Text(shown(&fk.parent_table)),
+                Cell::Text(shown(&fk.parent_column_list())),
+                Cell::Text(shown(&fk.name)),
                 Cell::Text(action_name(&fk.on_delete).to_string()),
                 Cell::Text(action_name(&fk.on_update).to_string()),
                 // `DEFERRABLE INITIALLY DEFERRED` and the like, as
@@ -2851,8 +2938,8 @@ fn schema_map(database: &Arc<Database>) -> Result<Vec<Row>, String> {
         for json in schema.json_columns.iter().filter(|c| !c.is_deleted) {
             out.push(row(&[
                 Cell::Text("json".to_string()),
-                Cell::Text(schema.name.clone()),
-                Cell::Text(json.column.clone()),
+                Cell::Text(shown(&schema.name)),
+                Cell::Text(shown(&json.column)),
                 Cell::Text(json.shadow_table.clone()),
                 Cell::Text(String::new()),
                 Cell::Text(String::new()),
@@ -5260,6 +5347,23 @@ mod tests {
             ok("SHOW COLUMNS FROM \"public\".\"users\""),
             Introspect::Columns("users".into())
         );
+    }
+
+    /// Catches a name cut at a space or at a dot inside its quotes.
+    #[test]
+    fn a_quoted_name_may_hold_a_space_or_a_dot() {
+        let stored = "Mixed Case".replace(' ', crate::core::sql_scan::SPACE_IN_NAME);
+        for sql in ["SHOW COLUMNS FROM \"Mixed Case\"", "DESCRIBE public.\"Mixed Case\";", "SHOW COLUMNS \"public\".\"Mixed Case\""] {
+            assert_eq!(ok(sql), Introspect::Columns(stored.clone()), "{sql}");
+        }
+        assert_eq!(ok("SHOW TABLE STATS \"Mixed Case\""), Introspect::TableStats(stored));
+        assert_eq!(ok("SHOW COLUMNS FROM \"a.b\""), Introspect::Columns("a.b".into()));
+        assert_eq!(ok("SHOW COLUMNS FROM \"a\"\"b\""), Introspect::Columns("a\"b".into()));
+        // A view, as the session hands it over.
+        assert_eq!(ok("SHOW COLUMNS FROM (SELECT a, ')' FROM t) AS v"), Introspect::Columns("v".into()));
+        for sql in ["SHOW COLUMNS FROM a b", "SHOW COLUMNS FROM \"a\" b", "SHOW COLUMNS FROM (SELECT 1)", "SHOW COLUMNS FROM \"a"] {
+            assert!(parse(sql).unwrap().is_err(), "{sql}");
+        }
     }
 
     /// A start (an embedding application's Builder) sets hot keys with no

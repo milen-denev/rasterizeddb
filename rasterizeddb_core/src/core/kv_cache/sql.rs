@@ -193,7 +193,8 @@ fn shape(spec: &Spec, args: &[Vec<u8>]) -> Shape {
         SetNx | Incr | Decr | IncrBy | DecrBy | Append | StrLen | SetRange | SetBit | GetBit | BitCount | Del
         | Unlink | Exists | Touch | Expire | PExpire | ExpireAt | PExpireAt | Ttl | PTtl | ExpireTime
         | PExpireTime | Persist | RenameNx | Copy | DbSize | HSet | HSetNx | HDel | HExists | HLen
-        | HIncrBy | HStrLen | LPush | RPush | LPushX | RPushX | LLen | LRem | LInsert | LPos | SAdd | SRem
+        | HIncrBy | HStrLen | HExpire | HPExpire | HExpireAt | HPExpireAt | HTtl | HPTtl | HExpireTime
+        | HPExpireTime | HPersist | LPush | RPush | LPushX | RPushX | LLen | LRem | LInsert | LPos | SAdd | SRem
         | SIsMember | SMIsMember | SCard | SInterStore | SUnionStore | SDiffStore | SInterCard | SMove
         | ZRem | ZCard | ZCount | ZLexCount | ZRemRangeByRank | ZRemRangeByScore | ZRemRangeByLex
         | ZUnionStore | ZInterStore | ZDiffStore | Publish | LastSave | MSetNx | Move => Shape::Value(Kind::Int),
@@ -218,6 +219,7 @@ fn shape(spec: &Spec, args: &[Vec<u8>]) -> Shape {
         SScan => Shape::Scan(ScanKind::Members),
         ZScan => Shape::Scan(ScanKind::MemberScores),
         Info => Shape::Info,
+        SlowLog if args.get(1).is_some_and(|a| eq(a, b"LEN")) => Shape::Value(Kind::Int),
         _ => Shape::Value(Kind::Text),
     }
 }

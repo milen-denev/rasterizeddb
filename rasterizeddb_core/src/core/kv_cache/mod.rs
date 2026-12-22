@@ -279,6 +279,10 @@ pub struct ServerStats {
     pub connections_total: AtomicU64,
     pub blocked: AtomicUsize,
     pub rejected: AtomicU64,
+    /// Commands a second, as last sampled by the sweeper.
+    pub ops_per_sec: AtomicU64,
+    /// The most bytes the stores were seen to hold, sampled once a second.
+    peak: AtomicUsize,
     commands: [cacheguard::CacheGuard<AtomicU64>; 32],
 }
 
@@ -294,6 +298,11 @@ impl ServerStats {
         SLOT.with(|slot| self.commands[*slot].fetch_add(n, Ordering::Relaxed));
     }
 
+    /// Takes `used` into the peak, and returns the peak.
+    pub fn note_memory(&self, used: usize) -> usize {
+        self.peak.fetch_max(used, Ordering::Relaxed).max(used)
+    }
+
     pub fn commands(&self) -> u64 {
         self.commands.iter().map(|c| c.load(Ordering::Relaxed)).sum()
     }
@@ -304,6 +313,7 @@ impl ServerStats {
         }
         self.connections_total.store(0, Ordering::Relaxed);
         self.rejected.store(0, Ordering::Relaxed);
+        self.peak.store(0, Ordering::Relaxed);
     }
 }
 
@@ -483,6 +493,7 @@ impl KvCacheHandle {
             let weak = Arc::downgrade(&self.inner);
             runtime.spawn(async move {
                 let mut since_save = std::time::Instant::now();
+                let mut sampled = (std::time::Instant::now(), 0u64);
                 loop {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                     let Some(inner) = weak.upgrade() else {
@@ -499,6 +510,16 @@ impl KvCacheHandle {
                                 break;
                             }
                         }
+                    }
+                    // Once a second: what INFO says of the last second.
+                    let elapsed = sampled.0.elapsed();
+                    if elapsed >= Duration::from_secs(1) {
+                        let commands = inner.stats.commands();
+                        let rate = commands.saturating_sub(sampled.1) as f64 / elapsed.as_secs_f64();
+                        inner.stats.ops_per_sec.store(rate.round() as u64, Ordering::Relaxed);
+                        sampled = (std::time::Instant::now(), commands);
+                        let used: usize = inner.dbs.iter().filter_map(|d| d.get()).map(|s| s.stats().used).sum();
+                        inner.stats.note_memory(used);
                     }
                     if persist()
                         && inner.location.is_some()

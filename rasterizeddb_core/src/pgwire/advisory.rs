@@ -361,6 +361,18 @@ impl Held {
         self.release_session(|_| true);
     }
 
+    /// Whether a lock is held that only an unlock or the session's end lets
+    /// go.
+    pub(crate) fn holds_session_lock(&self) -> bool {
+        self.used.load(Ordering::Relaxed)
+            && table()
+                .0
+                .lock()
+                .expect("advisory lock table")
+                .values()
+                .any(|l| l.session == self.session && l.session_count > 0)
+    }
+
     /// The block ended: its xact locks go. Called once its commit is seen by
     /// every session, never before: whoever takes the lock next reads what
     /// this block wrote. Nothing for a block a part of an autocommit

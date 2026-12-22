@@ -791,7 +791,9 @@ mod tests {
         assert!(lit("uuid", "not-a-uuid").is_err());
         assert!(lit("inet", "garbage").is_err());
         assert!(lit("timestamptz", "infinity").is_err());
-        assert!(lit("timestamptz", "0001-01-01 00:00:00 BC").is_err());
+        // Before Christ is a date the engine holds.
+        assert!(lit("timestamptz", "0001-01-01 00:00:00 BC").is_ok());
+        assert!(lit("timestamptz", "0000-01-01 00:00:00 BC").is_err());
     }
 
     #[test]

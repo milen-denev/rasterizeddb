@@ -31,6 +31,9 @@ struct Item {
     label: String,
     expr: Expr,
     db_type: DbType,
+    /// The element type of an array that has one (`expr::typed_array_element`):
+    /// `ARRAY[1,2]` is described as `integer[]`, its cell the stored array.
+    element: Option<u8>,
     scale: Option<u32>,
 }
 
@@ -201,6 +204,7 @@ fn build(list: &str, condition: Option<&str>, limit: Option<&str>, offset: Optio
             } else {
                 expr::static_type(&parsed)
             },
+            element: expr::typed_array_element(&parsed),
             scale: expr::display_scale(&parsed),
             expr: parsed,
         });
@@ -332,7 +336,10 @@ fn typed_literals(text: &str) -> String {
 impl NoFrom {
     /// The columns, as `Describe` and the row description name and type them.
     pub(crate) fn columns(&self) -> Vec<(String, DbType)> {
-        self.items.iter().map(|i| (i.label.clone(), i.db_type.clone())).collect()
+        self.items
+            .iter()
+            .map(|i| (i.label.clone(), i.element.map_or_else(|| i.db_type.clone(), DbType::ARRAYOF)))
+            .collect()
     }
 
     /// Each column's NUMERIC scale: an expression's display scale, as a row
@@ -427,6 +434,25 @@ mod tests {
         // Parentheses in a string are text.
         assert!(parse("SELECT '(' AS a").unwrap().is_ok());
         assert!(parentheses_close("SELECT f('))', \"a(\")"));
+    }
+
+    /// PostgreSQL's `\gdesc`. Mutation caught: an array constructor described
+    /// as `text[]` whatever its elements are, or a mix given one's type.
+    #[test]
+    fn an_array_constructor_is_described_by_its_elements() {
+        for (sql, element) in [
+            ("SELECT ARRAY[1,2]", Some(DbType::I32)),
+            ("SELECT ARRAY[1,NULL,3000000000]", Some(DbType::I64)),
+            ("SELECT ARRAY[1,2.5]", Some(DbType::DECIMAL)),
+            ("SELECT ARRAY[1,2.5,3::float8]", Some(DbType::F64)),
+            ("SELECT ARRAY[ARRAY[true],ARRAY[false]]", Some(DbType::BOOL)),
+            ("SELECT ARRAY['a','b']", None),
+            ("SELECT ARRAY[NULL]", None),
+        ] {
+            let columns = parse(sql).unwrap().unwrap().columns();
+            let right = element.map_or(DbType::ARRAY, |e| DbType::ARRAYOF(e.to_byte()));
+            assert_eq!(columns, vec![("array".to_string(), right)], "{sql}");
+        }
     }
 
     #[test]

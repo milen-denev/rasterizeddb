@@ -24,7 +24,7 @@ pub(super) async fn held_refusal(database: &Arc<Database>, state: &SessionState,
     let tx = state.current_tx();
     let rows = match privileges::load_settled(database, tx).await {
         Ok(rows) => rows,
-        Err(e) => return Some(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
+        Err(e) => return Some(crate::core::rql::privileges::unreadable("privilege", &e.to_string())),
     };
     if !rows.iter().any(|r| r.privilege == policies::RLS) {
         return None;
@@ -76,7 +76,7 @@ pub(super) async fn calls_a_routine(database: &Arc<Database>, text: &str) -> boo
 pub(super) async fn owner_is_held(database: &Arc<Database>, relation: &str, read: &str) -> Result<bool, Refusal> {
     let rows = privileges::load_shared(database, None)
         .await
-        .map_err(|e| ("42501", format!("permission denied: the privilege catalogue could not be read ({e})")))?;
+        .map_err(|e| crate::core::rql::privileges::unreadable("privilege", &e.to_string()))?;
     if !rows.iter().any(|r| r.privilege == policies::RLS) {
         return Ok(false);
     }
@@ -98,7 +98,7 @@ pub(super) async fn role_is_held(
 ) -> Result<bool, Refusal> {
     let rows = privileges::load_shared(database, tx)
         .await
-        .map_err(|e| ("42501", format!("permission denied: the privilege catalogue could not be read ({e})")))?;
+        .map_err(|e| crate::core::rql::privileges::unreadable("privilege", &e.to_string()))?;
     if !rows.iter().any(|r| r.privilege == policies::RLS) {
         return Ok(false);
     }
@@ -200,7 +200,7 @@ pub(super) async fn enter_definer(
     let tx = state.current_tx();
     let rows = privileges::load_settled(database, tx)
         .await
-        .map_err(|e| ("42501", format!("permission denied: the privilege catalogue could not be read ({e})")))?;
+        .map_err(|e| crate::core::rql::privileges::unreadable("privilege", &e.to_string()))?;
     if !privileges::is_definer(&rows, key) {
         return Ok(None);
     }
@@ -224,7 +224,7 @@ pub(super) async fn enter_owner(
 ) -> Result<Option<BeforeDefiner>, Refusal> {
     let rows = privileges::load_settled(database, state.current_tx())
         .await
-        .map_err(|e| ("42501", format!("permission denied: the privilege catalogue could not be read ({e})")))?;
+        .map_err(|e| crate::core::rql::privileges::unreadable("privilege", &e.to_string()))?;
     match privileges::owner_of(&rows, relation) {
         Some(owner) => Ok(become_role(database, state, owner).await),
         None => Ok(None),

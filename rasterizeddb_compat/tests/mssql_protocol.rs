@@ -523,7 +523,7 @@ async fn tiberius_procedures_cursors_table_variables() {
         &mut c,
         "SELECT CASE WHEN OBJECT_ID(N'dbo.CountAbove', N'P') IS NOT NULL THEN 1 ELSE 0 END AS p,
                 CASE WHEN OBJECT_ID(N'dbo.CountAbove', N'U') IS NULL THEN 1 ELSE 0 END AS u;
-         SELECT COUNT(*) AS n FROM sys.procedures WHERE name = N'countabove'",
+         SELECT COUNT(*) AS n FROM sys.procedures WHERE name = N'CountAbove'",
     )
     .await
     .unwrap();
@@ -2318,7 +2318,7 @@ async fn tiberius_grouped_order_and_index_catalogue() {
         ]
     );
     let columns: Vec<(String, String, i32)> =
-        r[1].iter().map(|r| (r.get::<&str, _>(0).unwrap().to_string(), r.get::<&str, _>(1).unwrap().to_string(), r.get::<i32, _>(2).unwrap())).collect();
+        r[1].iter().map(|r| (r.get::<&str, _>(0).unwrap().to_string(), r.get::<&str, _>(1).unwrap().to_string(), i32::from(r.get::<u8, _>(2).unwrap()))).collect();
     assert_eq!(
         columns,
         [
@@ -3296,7 +3296,7 @@ async fn tiberius_catalogue_joins_on_an_empty_database() {
     assert_eq!(r[0][0].get::<&str, _>(2), Some("master"));
     let r = batch(&mut c, "SELECT is_read_committed_snapshot_on, snapshot_isolation_state FROM sys.databases WHERE name = DB_NAME()").await.unwrap();
     assert_eq!(r[0][0].get::<bool, _>(0), Some(true));
-    assert_eq!(r[0][0].get::<i32, _>(1), Some(1));
+    assert_eq!(r[0][0].get::<u8, _>(1), Some(1));
     let r = batch(&mut c, "SELECT COUNT(*) FROM sys.tables t JOIN sys.all_columns c ON c.object_id = t.object_id WHERE t.is_ms_shipped = 0").await.unwrap();
     assert_eq!(int(&r[0]), [0]);
     batch(&mut c, "CREATE TABLE [umbracoNode] ([id] int NOT NULL PRIMARY KEY, [uniqueId] uniqueidentifier NOT NULL); CREATE UNIQUE INDEX [IX_umbracoNode_UniqueId] ON [umbracoNode] ([uniqueId])").await.unwrap();
@@ -3678,9 +3678,10 @@ async fn tiberius_a_view_over_a_cte() {
     let s = start();
     let mut c = connect(&s).await;
     batch(&mut c, "CREATE TABLE ed_vt (a int); INSERT INTO ed_vt VALUES (1)").await.unwrap();
-    // Refused whole (one statement, one error), not split at WITH.
-    let e = batch(&mut c, "CREATE VIEW edv AS WITH c AS (SELECT a FROM ed_vt) SELECT a FROM c").await.expect_err("refused");
-    assert!(e.to_string().contains("WITH is not supported yet"), "{e}");
+    // Made whole, not split at WITH.
+    batch(&mut c, "CREATE VIEW edv AS WITH c AS (SELECT a FROM ed_vt) SELECT a FROM c").await.unwrap();
+    let r = batch(&mut c, "SELECT a FROM edv").await.unwrap();
+    assert_eq!(int(&r[0]), [1]);
     // A view that fails leaves the session usable: one error, no rows after
     // it (the next batches answer).
     let _ = batch(&mut c, "CREATE VIEW edv2 AS WITH c AS (SELECT nosuch FROM ed_vt) SELECT nosuch FROM c").await;
@@ -4625,4 +4626,595 @@ async fn tiberius_point_reads_take_the_express_lane() {
         assert_eq!(row.get::<&str, _>(0), Some(format!("moved {i}").as_str()));
         assert_eq!(row.get::<i32, _>(1), Some(i));
     }
+}
+
+// ---- what database management tools send ----
+
+/// Every value of `rows` as text, NULL as `NULL`: a catalogue's tinyint and
+/// int read alike.
+fn cells(rows: &[tiberius::Row]) -> Vec<Vec<String>> {
+    use tiberius::ColumnData as D;
+    let shown = |v: Option<String>| v.unwrap_or_else(|| "NULL".to_string());
+    rows.iter()
+        .map(|r| {
+            r.cells()
+                .map(|(_, d)| match d {
+                    D::U8(v) => shown(v.map(|v| v.to_string())),
+                    D::I16(v) => shown(v.map(|v| v.to_string())),
+                    D::I32(v) => shown(v.map(|v| v.to_string())),
+                    D::I64(v) => shown(v.map(|v| v.to_string())),
+                    D::Bit(v) => shown(v.map(|v| i32::from(v).to_string())),
+                    D::String(v) => shown(v.as_ref().map(|v| v.to_string())),
+                    D::DateTime(None) | D::DateTime2(None) | D::DateTimeOffset(None) | D::Binary(None) | D::Numeric(None) => shown(None),
+                    other => format!("{other:?}"),
+                })
+                .collect()
+        })
+        .collect()
+}
+
+/// The last result set of `sql`, as text; panics on an error.
+async fn last(c: &mut Client<Compat<tokio::net::TcpStream>>, sql: &str) -> Vec<Vec<String>> {
+    let r = batch(c, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    r.last().map(|rows| cells(rows)).unwrap_or_default()
+}
+
+/// A TDS client on a bare socket: for the attention signal and the reset
+/// flag, which tiberius sends neither of.
+struct Raw(tokio::net::TcpStream);
+
+impl Raw {
+    async fn open(s: &Servers) -> Raw {
+        let tcp = tokio::net::TcpStream::connect(("127.0.0.1", s.port)).await.unwrap();
+        tcp.set_nodelay(true).unwrap();
+        let mut raw = Raw(tcp);
+        // PRELOGIN: the version, and no encryption.
+        raw.send(0x12, 1, &[0, 0, 11, 0, 6, 1, 0, 17, 0, 1, 0xFF, 16, 0, 0, 0, 0, 0, 2]).await;
+        raw.message().await;
+        let utf16 = |t: &str| t.encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<u8>>();
+        let password: Vec<u8> = utf16(PASSWORD).into_iter().map(|b| b.rotate_left(4) ^ 0xA5).collect();
+        // LOGIN7: 36 fixed bytes, the offsets up to 94, then the texts.
+        let mut fixed = Vec::new();
+        for v in [0x7400_0004u32, 4096, 7, 1, 0] {
+            fixed.extend(v.to_le_bytes());
+        }
+        fixed.extend([0u8; 4]);
+        fixed.extend([0u8; 8]);
+        let (mut table, mut data) = (Vec::new(), Vec::new());
+        let mut field = |bytes: Vec<u8>| {
+            table.extend((94 + data.len() as u16).to_le_bytes());
+            table.extend((bytes.len() as u16 / 2).to_le_bytes());
+            data.extend(bytes);
+        };
+        field(utf16("raw"));
+        field(utf16("rasterized"));
+        field(password);
+        field(utf16("raw"));
+        field(utf16("server"));
+        field(Vec::new());
+        field(utf16("raw"));
+        field(Vec::new());
+        field(utf16("postgres"));
+        table.extend([0u8; 6]);
+        for _ in 0..3 {
+            table.extend((94 + data.len() as u16).to_le_bytes());
+            table.extend([0u8; 2]);
+        }
+        table.extend([0u8; 4]);
+        let mut login = ((4 + fixed.len() + table.len() + data.len()) as u32).to_le_bytes().to_vec();
+        login.extend(fixed);
+        login.extend(table);
+        assert_eq!(login.len(), 94);
+        login.extend(data);
+        raw.send(0x10, 1, &login).await;
+        let reply = raw.message().await;
+        assert_eq!(done(&reply).0 & 2, 0, "the login failed: {}", String::from_utf8_lossy(&reply));
+        raw
+    }
+
+    async fn send(&mut self, kind: u8, status: u8, payload: &[u8]) {
+        use tokio::io::AsyncWriteExt;
+        assert!(payload.len() < 4000);
+        let mut packet = vec![kind, status];
+        packet.extend((payload.len() as u16 + 8).to_be_bytes());
+        packet.extend([0, 0, 1, 0]);
+        packet.extend(payload);
+        self.0.write_all(&packet).await.unwrap();
+    }
+
+    /// `status`: 1, or 9 with the reset a connection pool asks for.
+    async fn batch(&mut self, status: u8, sql: &str) {
+        let mut payload = Vec::new();
+        payload.extend(22u32.to_le_bytes());
+        payload.extend(18u32.to_le_bytes());
+        payload.extend(2u16.to_le_bytes());
+        payload.extend(0u64.to_le_bytes());
+        payload.extend(1u32.to_le_bytes());
+        payload.extend(sql.encode_utf16().flat_map(u16::to_le_bytes));
+        self.send(1, status, &payload).await;
+    }
+
+    /// The next message, its packets put together.
+    async fn message(&mut self) -> Vec<u8> {
+        use tokio::io::AsyncReadExt;
+        let mut out = Vec::new();
+        loop {
+            let mut head = [0u8; 8];
+            self.0.read_exact(&mut head).await.unwrap();
+            let mut body = vec![0u8; u16::from_be_bytes([head[2], head[3]]) as usize - 8];
+            self.0.read_exact(&mut body).await.unwrap();
+            out.extend(body);
+            if head[1] & 1 != 0 {
+                return out;
+            }
+        }
+    }
+}
+
+/// The status and row count of the DONE that ends a message.
+fn done(message: &[u8]) -> (u16, u64) {
+    let d = &message[message.len() - 13..];
+    assert_eq!(d[0], 0xFD, "the message does not end in a DONE");
+    (u16::from_le_bytes([d[1], d[2]]), u64::from_le_bytes(d[5..].try_into().unwrap()))
+}
+
+/// "Estimated plan", NOEXEC and PARSEONLY never run what follows them.
+/// Mutation: refusing `SET SHOWPLAN_XML ON` as before, the tool goes on
+/// after the error and its DELETE empties the table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_plan_is_shown_without_running() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE [Tri] ([a] int NOT NULL PRIMARY KEY); INSERT INTO [Tri] VALUES (77)").await.unwrap();
+    for (on, off) in [
+        ("SET SHOWPLAN_XML ON", "SET SHOWPLAN_XML OFF"),
+        ("SET SHOWPLAN_ALL ON", "SET SHOWPLAN_ALL OFF"),
+        ("SET SHOWPLAN_TEXT ON", "SET SHOWPLAN_TEXT OFF"),
+        ("SET NOEXEC ON", "SET NOEXEC OFF"),
+        ("SET PARSEONLY ON", "SET PARSEONLY OFF"),
+    ] {
+        batch(&mut c, on).await.unwrap_or_else(|e| panic!("{on}: {e}"));
+        let held = batch(&mut c, "DELETE FROM [Tri] WHERE [a] = 77").await.unwrap_or_else(|e| panic!("{on}: {e}"));
+        let e = c.execute("DELETE FROM [Tri] WHERE [a] = @P1", &[&77i32]).await;
+        drop(e);
+        if on.contains("SHOWPLAN") {
+            let text = cells(&held[0])[0][0].clone();
+            assert!(text.contains("DELETE FROM [Tri] WHERE [a] = 77"), "{on}: {text}");
+            assert_eq!(text.starts_with("<ShowPlanXML"), on.contains("XML"), "{on}: {text}");
+        }
+        batch(&mut c, off).await.unwrap_or_else(|e| panic!("{off}: {e}"));
+        assert_eq!(last(&mut c, "SELECT [a] FROM [Tri]").await, [["77"]], "{on} ran the DELETE");
+    }
+    // In one batch with other statements the SET is an error, and nothing
+    // of the batch runs.
+    let e = batch(&mut c, "SET SHOWPLAN_XML ON; DELETE FROM [Tri]").await.unwrap_err();
+    assert_eq!(number(&e), Some(1067), "{e}");
+    assert_eq!(last(&mut c, "SELECT COUNT(*) AS n FROM [Tri]").await, [["1"]]);
+}
+
+/// SET ROWCOUNT stops every result set, and a write past it is undone and
+/// refused: never cut silently. Mutation: leaving the limit out of the
+/// second query of a batch, or keeping it after SET ROWCOUNT 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_set_rowcount() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE [Cu] ([Id] int NOT NULL PRIMARY KEY); INSERT INTO [Cu] VALUES (1), (2), (3), (4)").await.unwrap();
+    let r = batch(&mut c, "SET ROWCOUNT 2; SELECT [Id] FROM [Cu] ORDER BY [Id]; SELECT [Id] FROM [Cu] ORDER BY [Id] DESC; SET ROWCOUNT 0; SELECT [Id] FROM [Cu]")
+        .await
+        .unwrap();
+    assert_eq!(cells(&r[0]), [["1"], ["2"]]);
+    assert_eq!(cells(&r[1]), [["4"], ["3"]]);
+    assert_eq!(r[2].len(), 4);
+    // It stays for the batches that follow, as a driver's setMaxRows needs.
+    batch(&mut c, "SET ROWCOUNT 3").await.unwrap();
+    assert_eq!(last(&mut c, "SELECT [Id] FROM [Cu]").await.len(), 3);
+    assert!(batch(&mut c, "DELETE FROM [Cu]").await.is_err());
+    batch(&mut c, "DELETE FROM [Cu] WHERE [Id] = 4").await.unwrap();
+    batch(&mut c, "SET ROWCOUNT 0").await.unwrap();
+    assert_eq!(last(&mut c, "SELECT [Id] FROM [Cu] ORDER BY [Id]").await, [["1"], ["2"], ["3"]]);
+
+    // A pooled connection's next user has no limit. Mutation: leaving
+    // `rowcount_limit` out of the reset.
+    let mut raw = Raw::open(&s).await;
+    raw.batch(1, "SET ROWCOUNT 1").await;
+    raw.message().await;
+    raw.batch(1, "SELECT [Id] FROM [Cu]").await;
+    assert_eq!(done(&raw.message().await).1, 1);
+    raw.batch(9, "SELECT [Id] FROM [Cu]").await;
+    assert_eq!(done(&raw.message().await).1, 3);
+}
+
+/// A `datetime2` or `datetimeoffset` its DEFAULT filled reads as the time of
+/// the insert however it is selected. Mutation: the seventh digit's text
+/// without `coalesce(digit, 0)` is NULL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_time_from_its_default() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(
+        &mut c,
+        "CREATE TABLE [Tm] ([Id] int NOT NULL PRIMARY KEY, [A] datetime2 NOT NULL DEFAULT (sysutcdatetime()), \
+         [O] datetimeoffset NOT NULL DEFAULT (sysdatetimeoffset())); INSERT INTO [Tm] ([Id]) VALUES (1)",
+    )
+    .await
+    .unwrap();
+    for sql in [
+        "SELECT [A], [O] FROM [Tm]",
+        "SELECT [t].[A] AS [x], [t].[O] AS [y] FROM [Tm] AS [t]",
+        "SELECT [t].[A], [u].[O] FROM [Tm] AS [t] INNER JOIN [Tm] AS [u] ON [u].[Id] = [t].[Id]",
+        "SELECT [d].[A], [d].[O] FROM (SELECT [A], [O] FROM [Tm]) AS [d]",
+    ] {
+        let r = batch(&mut c, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let a = r[0][0].get::<chrono::NaiveDateTime, _>(0).unwrap_or_else(|| panic!("{sql}: A is NULL"));
+        let o = r[0][0].get::<chrono::DateTime<chrono::Utc>, _>(1).unwrap_or_else(|| panic!("{sql}: O is NULL"));
+        let now = chrono::Utc::now();
+        assert!((now.naive_utc() - a).num_minutes().abs() < 5, "{sql}: {a}");
+        assert!((now - o).num_minutes().abs() < 5, "{sql}: {o}");
+    }
+}
+
+/// Another session's uncommitted DDL does not keep a connection from
+/// opening. Mutation: reading `__rdb_tds_names` at connect without the short
+/// lock wait.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_uncommitted_ddl_lets_others_connect() {
+    let s = start();
+    let mut a = connect(&s).await;
+    batch(&mut a, "CREATE TABLE [Before] ([Id] int)").await.unwrap();
+    batch(&mut a, "BEGIN TRAN; CREATE TABLE [Held] ([Id] int)").await.unwrap();
+    // A second suffices; more, for a busy machine. It waited for `a` to end.
+    let opened = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        let mut b = connect(&s).await;
+        last(&mut b, "SELECT 1 AS n").await
+    })
+    .await
+    .expect("the connection waited for another session's transaction");
+    assert_eq!(opened, [["1"]]);
+    batch(&mut a, "COMMIT").await.unwrap();
+    let mut b = connect(&s).await;
+    assert_eq!(last(&mut b, "SELECT name FROM sys.tables WHERE name = N'Held'").await, [["Held"]]);
+}
+
+/// Cancel (and a command timeout, which is one) stops WAITFOR, a WHILE loop
+/// and a long SELECT, and the connection goes on. Mutation: reading the
+/// attention only after the batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_cancel_stops_what_runs() {
+    use std::time::Duration;
+    let s = start();
+    let mut raw = Raw::open(&s).await;
+    for sql in [
+        "WAITFOR DELAY '00:01:00'",
+        // Two loops: one alone is stopped after a million rounds.
+        "DECLARE @i int = 0; WHILE 1 = 1 BEGIN SET @i = 0; WHILE @i < 1000 SET @i = @i + 1 END",
+        "SELECT pg_sleep(60)",
+    ] {
+        raw.batch(1, sql).await;
+        // It runs: nothing is answered yet.
+        let mut byte = [0u8; 1];
+        let early = tokio::time::timeout(Duration::from_millis(400), raw.0.peek(&mut byte)).await;
+        assert!(early.is_err(), "{sql} answered before it was cancelled");
+        raw.send(6, 1, &[]).await;
+        let acknowledged = tokio::time::timeout(Duration::from_secs(10), async {
+            while done(&raw.message().await).0 & 0x20 == 0 {}
+        })
+        .await;
+        assert!(acknowledged.is_ok(), "{sql} went on after its cancel");
+        raw.batch(1, "SELECT 7 AS n").await;
+        let (status, count) = done(&raw.message().await);
+        assert_eq!((status & 0x22, count), (0, 1), "after {sql}");
+    }
+
+    // Two calls of sp_executesql in one message, cancelled in the first: the
+    // second does not run. Mutation: going on with the message's next call,
+    // the row is written after the cancel.
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE [After] ([Id] int)").await.unwrap();
+    let mut payload = Vec::new();
+    for (k, sql) in ["WAITFOR DELAY '00:01:00'", "INSERT INTO [After] VALUES (1)"].into_iter().enumerate() {
+        if k > 0 {
+            payload.push(0x80);
+        }
+        // By number (10), no flags; one unnamed nvarchar(4000).
+        payload.extend([0xFF, 0xFF, 10, 0, 0, 0, 0, 0, 0xE7]);
+        payload.extend(8000u16.to_le_bytes());
+        payload.extend([0x09, 0x04, 0xD0, 0x00, 0x34]);
+        payload.extend((sql.len() as u16 * 2).to_le_bytes());
+        payload.extend(sql.encode_utf16().flat_map(u16::to_le_bytes));
+    }
+    raw.send(3, 1, &payload).await;
+    let mut byte = [0u8; 1];
+    let early = tokio::time::timeout(Duration::from_millis(400), raw.0.peek(&mut byte)).await;
+    assert!(early.is_err(), "the call answered before it was cancelled");
+    raw.send(6, 1, &[]).await;
+    let acknowledged = tokio::time::timeout(Duration::from_secs(10), async {
+        // The calls' own answer ends in a DONEPROC.
+        loop {
+            let m = raw.message().await;
+            if m[m.len() - 13] == 0xFD && done(&m).0 & 0x20 != 0 {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(acknowledged.is_ok(), "the calls went on after their cancel");
+    assert_eq!(last(&mut c, "SELECT COUNT(*) AS n FROM [After]").await, [["0"]]);
+    // A negative delay is none. Mutation: it was a panic.
+    raw.batch(1, "WAITFOR DELAY '-1'; SELECT 7 AS n").await;
+    assert_eq!(done(&raw.message().await).1, 1);
+}
+
+/// Tables, columns, views, checks and their definitions as SQL Server lists
+/// them. Mutations: precision and scale as the constants 0; the views and
+/// checks answered as always empty; a name shown as it is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_the_catalogue_describes_what_exists() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(
+        &mut c,
+        "CREATE TABLE [dbo].[Orders] ([Id] int IDENTITY(1,1) NOT NULL PRIMARY KEY, [Total] decimal(10,2) NOT NULL CONSTRAINT [CK_Total] CHECK ([Total] >= 0), \
+         [Note] nvarchar(20) NULL, [N] int NOT NULL DEFAULT (3)); INSERT INTO [Orders] ([Total]) VALUES (1.5)",
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        last(
+            &mut c,
+            "SELECT c.name, TYPE_NAME(c.system_type_id) AS t, c.max_length, c.precision, c.scale FROM sys.columns c \
+             WHERE c.object_id = OBJECT_ID('dbo.Orders') ORDER BY c.column_id"
+        )
+        .await,
+        [
+            ["Id", "int", "4", "10", "0"],
+            ["Total", "decimal", "9", "10", "2"],
+            ["Note", "nvarchar", "40", "0", "0"],
+            ["N", "int", "4", "10", "0"],
+        ]
+    );
+    assert_eq!(last(&mut c, "SELECT name FROM sys.identity_columns WHERE object_id = OBJECT_ID('dbo.Orders')").await, [["Id"]]);
+    assert_eq!(last(&mut c, "SELECT DISTINCT is_hypothetical, is_disabled FROM sys.indexes WHERE object_id = OBJECT_ID('dbo.Orders')").await, [["0", "0"]]);
+
+    // An IDENTITY has no default; a default is in T-SQL's form.
+    assert_eq!(
+        last(&mut c, "SELECT COLUMN_NAME, COLUMN_DEFAULT FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = 'Orders' AND COLUMN_NAME IN ('Id', 'N') ORDER BY ORDINAL_POSITION").await,
+        [["Id", "NULL"], ["N", "((3))"]]
+    );
+
+    // A view whose name has capitals: made, read and listed.
+    batch(&mut c, "CREATE VIEW [dbo].[CkVw] AS SELECT [Id] FROM [dbo].[Orders]").await.unwrap();
+    assert_eq!(last(&mut c, "SELECT TOP 1 [Id] FROM [dbo].[CkVw]").await, [["1"]]);
+    assert_eq!(last(&mut c, "SELECT name FROM sys.views").await, [["CkVw"]]);
+    assert_eq!(last(&mut c, "SELECT TABLE_NAME FROM INFORMATION_SCHEMA.TABLES WHERE TABLE_TYPE = 'VIEW'").await, [["CkVw"]]);
+    for sql in [
+        "SELECT OBJECT_DEFINITION(OBJECT_ID('dbo.CkVw')) AS d",
+        "SELECT definition FROM sys.sql_modules WHERE object_id = OBJECT_ID('dbo.CkVw')",
+    ] {
+        let text = last(&mut c, sql).await[0][0].clone();
+        assert!(text.contains("CREATE VIEW") && text.contains("CkVw"), "{sql}: {text}");
+    }
+    batch(&mut c, "CREATE OR ALTER VIEW [dbo].[CkVw] AS SELECT [Id], [N] FROM [dbo].[Orders]").await.unwrap();
+    assert_eq!(last(&mut c, "SELECT * FROM [CkVw]").await, [["1", "3"]]);
+    // ALTER VIEW of a name with a space, its query after a CTE. Mutations:
+    // looking the name up as written (208); a statement ended at the SELECT.
+    batch(&mut c, "CREATE VIEW [Two Words] AS SELECT [Id] FROM [Orders]").await.unwrap();
+    batch(&mut c, "ALTER VIEW [Two Words] AS WITH [c] AS (SELECT [Id] FROM [Orders]) SELECT [Id] FROM [c] WHERE [Id] > 1").await.unwrap();
+    assert!(last(&mut c, "SELECT [Id] FROM [Two Words]").await.is_empty());
+    batch(&mut c, "DROP VIEW [Two Words]").await.unwrap();
+
+    let check = last(&mut c, "SELECT name, definition FROM sys.check_constraints").await;
+    assert_eq!(check.len(), 1, "{check:?}");
+    assert_eq!(check[0][0], "CK_Total");
+    assert!(check[0][1].to_lowercase().contains("total"), "{check:?}");
+
+    // A name with a space.
+    batch(&mut c, "CREATE TABLE [Mixed Case] ([My Col] int); INSERT INTO [Mixed Case] VALUES (5)").await.unwrap();
+    assert_eq!(last(&mut c, "SELECT name FROM sys.tables WHERE name LIKE 'Mixed%'").await, [["Mixed Case"]]);
+    assert_eq!(last(&mut c, "SELECT name FROM sys.columns WHERE object_id = OBJECT_ID('[Mixed Case]')").await, [["My Col"]]);
+
+    batch(&mut c, "CREATE PROCEDURE [GetOrder] AS SELECT 1 AS a").await.unwrap();
+    assert_eq!(last(&mut c, "SELECT name FROM sys.procedures").await, [["GetOrder"]]);
+    // From inside a procedure too. Mutation: only the EXEC's text looked at
+    // for what to read, the views are missing.
+    batch(&mut c, "CREATE PROCEDURE [ListViews] AS SELECT name FROM sys.views").await.unwrap();
+    assert_eq!(last(&mut c, "EXEC [ListViews]").await, [["CkVw"]]);
+}
+
+/// `SELECT *` names a column as its own table does. Mutation: spellings kept
+/// by the column's name alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_column_is_spelled_as_its_table_does() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(
+        &mut c,
+        "CREATE TABLE [ck_a] ([CkCol] int); CREATE TABLE [ck_b] ([ckcol] int); INSERT INTO [ck_a] VALUES (1); INSERT INTO [ck_b] VALUES (2)",
+    )
+    .await
+    .unwrap();
+    for (sql, name) in [("SELECT * FROM [ck_a]", "CkCol"), ("SELECT * FROM [ck_b]", "ckcol")] {
+        let r = batch(&mut c, sql).await.unwrap();
+        assert_eq!(r[0][0].columns()[0].name(), name, "{sql}");
+    }
+}
+
+/// `bcp` asks a query's columns, and ODBC and JDBC page by a server's
+/// cursor. Mutation: the unknown procedure run as SQL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_describe_and_api_cursors() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE [Cu] ([Id] int NOT NULL PRIMARY KEY); INSERT INTO [Cu] VALUES (1), (2), (3)").await.unwrap();
+    let r = batch(&mut c, "EXEC sp_describe_first_result_set N'SELECT 1 AS a, N''x'' AS b'").await.unwrap();
+    let names: Vec<_> = r[0].iter().map(|r| r.get::<&str, _>("name").unwrap().to_string()).collect();
+    assert_eq!(names, ["a", "b"]);
+    assert_eq!(r[0][0].get::<&str, _>("system_type_name"), Some("int"));
+
+    let r = batch(
+        &mut c,
+        "DECLARE @c int, @s int = 8, @o int = 1, @n int = 0; \
+         EXEC sp_cursoropen @c OUTPUT, N'SELECT [Id] FROM [Cu] ORDER BY [Id]', @s OUTPUT, @o OUTPUT, @n OUTPUT; \
+         EXEC sp_cursorfetch @c, 2, 0, 2; EXEC sp_cursorfetch @c, 2, 0, 2; EXEC sp_cursorclose @c; SELECT @n AS n",
+    )
+    .await
+    .unwrap();
+    let sets: Vec<_> = r.iter().filter(|rows| !rows.is_empty()).map(|rows| cells(rows).into_iter().map(|r| r[0].clone()).collect::<Vec<_>>()).collect();
+    assert_eq!(sets, [vec!["1", "2"], vec!["3"], vec!["3"]]);
+    let e = batch(&mut c, "EXEC sp_cursorfetch 12345, 2, 0, 1").await.unwrap_err();
+    assert_eq!(number(&e), Some(16909), "{e}");
+}
+
+/// The functions and procedures tools and scripts use. Each was an error or
+/// a wrong value; each line's answer is SQL Server's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_tool_procedures_and_functions() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE [dbo].[ck_r1] ([Id] int NOT NULL CONSTRAINT [PK_ck] PRIMARY KEY, [Name] nvarchar(20) NULL)").await.unwrap();
+    // Mutation: arguments read by position alone.
+    batch(&mut c, "EXEC dbo.sp_rename @objname=N'[dbo].[ck_r1]', @newname=N'Ck_r2', @objtype=N'OBJECT'").await.unwrap();
+    let names = |r: &[tiberius::Row], column: &str| r.iter().map(|r| r.get::<&str, _>(column).unwrap().to_string()).collect::<Vec<_>>();
+    let r = batch(&mut c, "EXEC sp_columns 'Ck_r2'").await.unwrap();
+    assert_eq!(names(&r[0], "COLUMN_NAME"), ["Id", "Name"]);
+    let r = batch(&mut c, "EXEC sp_tables 'Ck_r2'").await.unwrap();
+    assert_eq!(names(&r[0], "TABLE_NAME"), ["Ck_r2"]);
+    let r = batch(&mut c, "EXEC sp_pkeys 'Ck_r2'").await.unwrap();
+    assert_eq!(names(&r[0], "COLUMN_NAME"), ["Id"]);
+    batch(&mut c, "CREATE VIEW [Hv] AS SELECT 1 AS a").await.unwrap();
+    let r = batch(&mut c, "EXEC sp_helptext 'Hv'").await.unwrap();
+    assert!(names(&r[0], "Text").concat().contains("CREATE VIEW"));
+    assert!(!batch(&mut c, "EXEC sp_who").await.unwrap()[0].is_empty());
+
+    // A table's description, and none where there is none.
+    let list = "SELECT CAST(value AS nvarchar(100)) AS v FROM fn_listextendedproperty('MS_Description', 'SCHEMA', 'dbo', 'TABLE', 'Ck_r2', null, null)";
+    assert!(last(&mut c, list).await.is_empty());
+    batch(&mut c, "EXEC sp_addextendedproperty @name=N'MS_Description', @value=N'About it', @level0type=N'SCHEMA', @level0name=N'dbo', @level1type=N'TABLE', @level1name=N'Ck_r2'")
+        .await
+        .unwrap();
+    assert_eq!(last(&mut c, list).await, [["About it"]]);
+
+    let r = batch(&mut c, "SELECT DATEADD(day, 5, '1990-01-01') AS d").await.unwrap();
+    assert_eq!(r[0][0].get::<chrono::NaiveDateTime, _>(0).unwrap().to_string(), "1990-01-06 00:00:00");
+    assert_eq!(last(&mut c, "SELECT value FROM GENERATE_SERIES(1, 3) ORDER BY value").await, [["1"], ["2"], ["3"]]);
+    assert_eq!(last(&mut c, "SELECT QUOTENAME('ab', '''') AS a, QUOTENAME('ab') AS b").await, [["'ab'", "[ab]"]]);
+    // Mutation: ERROR_LINE() as the constant 1.
+    assert_eq!(last(&mut c, "BEGIN TRY\nRAISERROR('no', 16, 1)\nEND TRY\nBEGIN CATCH\nSELECT ERROR_LINE() AS n\nEND CATCH").await, [["2"]]);
+}
+
+/// CREATE LOGIN … WITH, GRANT SELECT and what the login then sees: its own
+/// tables, no other's view text, and not the server's connections (300).
+/// Mutations: a statement ended at WITH or SELECT; a catalogue that shows
+/// every role everything.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_plain_login_sees_its_own() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE [Open1] ([Id] int); CREATE TABLE [Closed1] ([Id] int); INSERT INTO [Open1] VALUES (4)").await.unwrap();
+    batch(&mut c, "CREATE VIEW [Secret] AS SELECT [Id] FROM [Closed1]").await.unwrap();
+    batch(&mut c, "CREATE PROCEDURE [Peek] AS SELECT name FROM sys.views UNION ALL SELECT name FROM sys.check_constraints").await.unwrap();
+    batch(&mut c, "ALTER TABLE [Closed1] ADD CONSTRAINT [CK_Closed] CHECK ([Id] > 0)").await.unwrap();
+    batch(&mut c, "CREATE LOGIN plain5 WITH PASSWORD='Pw_12345678'; GRANT SELECT ON dbo.Open1 TO public").await.unwrap();
+
+    let mut cfg = config(&s, PASSWORD, EncryptionLevel::Required);
+    cfg.authentication(AuthMethod::sql_server("plain5", "Pw_12345678"));
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", s.port)).await.unwrap();
+    let mut p = Client::connect(cfg, tcp.compat_write()).await.expect("the new login");
+    assert_eq!(last(&mut p, "SELECT [Id] FROM [Open1]").await, [["4"]]);
+    assert!(batch(&mut p, "SELECT [Id] FROM [Closed1]").await.is_err());
+    assert!(last(&mut p, "SELECT name FROM sys.views WHERE name = N'Secret'").await.is_empty());
+    // Nor through a procedure, whether it may run it or not. Mutation: the
+    // catalogue left open when the batch's own text does not name it.
+    if let Ok(r) = batch(&mut p, "EXEC [Peek]").await {
+        assert!(r.iter().all(|rows| rows.is_empty()), "{:?}", r.iter().map(|rows| cells(rows)).collect::<Vec<_>>());
+    }
+    let text = batch(&mut p, "SELECT definition FROM sys.sql_modules").await.unwrap();
+    assert!(text[0].iter().all(|r| !r.get::<&str, _>(0).unwrap_or("").contains("Closed1")));
+    let e = batch(&mut p, "SELECT session_id FROM sys.dm_exec_connections").await.unwrap_err();
+    assert_eq!(number(&e), Some(300), "{e}");
+}
+
+/// Statements recorded from Management Studio's library (SMO), the VS Code
+/// extension's tools service, DbGate and DBeaver as they connect and open
+/// the tree: none may fail, and those about features the engine lacks answer
+/// no row. Mutation: any view or column of these dropped from the catalogue.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_recorded_tool_statements_run() {
+    let s = start();
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE [Customers] ([Id] int IDENTITY(1,1) PRIMARY KEY, [Name] nvarchar(40) NOT NULL, [Balance] decimal(10,2) NOT NULL DEFAULT (0))")
+        .await
+        .unwrap();
+    // One row or more each.
+    for sql in [
+        "select host_platform from sys.dm_os_host_info",
+        "SELECT CONVERT(nvarchar(40), CONNECTIONPROPERTY('net_transport')) AS ConnectionProtocol",
+        "SELECT SERVERPROPERTY('EditionID') AS e",
+        "SELECT CONVERT(NVARCHAR(36), CONTEXT_INFO())",
+        "SELECT @@microsoftversion & 0xffff AS [BuildNumber]",
+        "SELECT (@@microsoftversion / 0x1000000) & 0xff AS [VersionMajor]",
+        "SELECT (select physical_memory_in_use_kb from sys.dm_os_process_memory) AS [PhysicalMemoryUsageInKB]",
+        "SELECT dtb.name AS [Name], CAST(0 AS bit) AS [IsFabricDatabase], dtb.catalog_collation_type AS [CatalogCollation], dtb.collation_name AS [Collation], dtb.database_id AS [ID], CAST(case when dtb.name in ('master','model','msdb','tempdb') then 1 else dtb.is_distributor end AS bit) AS [IsSystemObject], CAST(has_dbaccess(dtb.name) AS bit) AS [IsAccessible], dtb.name AS [DatabaseName2] FROM master.sys.databases AS dtb ORDER BY [Name] ASC",
+        "select create_date, user_access, is_distributor from sys.databases",
+        "select database_id from sys.master_files",
+        "SELECT i.name AS [Name] FROM sys.tables AS tbl INNER JOIN sys.indexes AS i ON (i.index_id > 0 and i.is_hypothetical = 0) AND (i.object_id=tbl.object_id) ORDER BY [Name] ASC",
+        "SELECT rl.name AS [Name] FROM sys.database_principals AS rl WHERE (rl.type = 'R') ORDER BY [Name] ASC",
+        "SELECT CAST(cast(g.name as varbinary(256)) AS sysname) AS [Name] FROM sys.filegroups AS g ORDER BY [Name] ASC",
+        "exec sp_executesql N'SELECT o.*,ep.value as description,t.is_external FROM sys.all_objects o LEFT OUTER JOIN sys.extended_properties ep ON ep.class=1 AND ep.major_id=o.object_id AND ep.minor_id=0 AND ep.name=''MS_Description'' LEFT OUTER JOIN sys.tables t ON t.object_id=o.object_id WHERE o.type IN (''U'',''S'',''V'',''TT'') AND o.schema_id = 1'",
+    ] {
+        let r = batch(&mut c, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert!(!r.is_empty() && !r[0].is_empty(), "{sql} answered no row");
+    }
+    // No error.
+    for sql in [
+        "exec sp_executesql N'SELECT SCHEMA_NAME(tbl.schema_id) AS [Schema], tbl.name AS [Name], tbl.object_id AS [ID], CAST(ISNULL(tbl.ledger_type, 0) AS int) AS [LedgerType], tbl.temporal_type AS [TemporalType] FROM sys.tables AS tbl WHERE (((tbl.temporal_type=@_msparam_0) or (CAST(ISNULL(tbl.ledger_type, 0) AS int)=@_msparam_1))) ORDER BY [Schema] ASC,[Name] ASC',N'@_msparam_0 nvarchar(4000),@_msparam_1 nvarchar(4000)',@_msparam_0=N'1',@_msparam_1=N'1'",
+        "SELECT tr.name AS [Name], ~trr.is_disabled AS [IsEnabled] FROM sys.tables AS tbl INNER JOIN sys.objects AS tr ON (tr.type in ('TR', 'TA')) AND (tr.parent_object_id=tbl.object_id) INNER JOIN sys.triggers AS trr ON trr.object_id = tr.object_id ORDER BY [Name] ASC",
+        "SELECT u.name AS [Name], CAST(CASE dp.state WHEN N'G' THEN 1 WHEN 'W' THEN 1 ELSE 0 END AS bit) AS [HasDBAccess] FROM sys.database_principals AS u LEFT OUTER JOIN sys.database_permissions AS dp ON dp.grantee_principal_id = u.principal_id and dp.type = N'CO' WHERE (u.type in ('U', 'S', 'G', 'C', 'K' ,'E', 'X')) ORDER BY [Name] ASC",
+        "SELECT SCHEMA_NAME(v.schema_id) AS [Schema], v.name AS [Name], CAST(ISNULL(v.ledger_view_type, 0) AS tinyint) AS [LedgerViewType] FROM sys.all_views AS v WHERE (v.type = 'V') ORDER BY [Schema] ASC,[Name] ASC",
+        "SELECT param.parameter_id AS [ID], param.name AS [Name] FROM sys.all_objects AS udf INNER JOIN sys.all_parameters AS param ON (param.is_output = 0) AND (param.object_id=udf.object_id) ORDER BY [ID] ASC",
+        "SELECT tr.name AS [Name], ~tr.is_disabled AS [IsEnabled] FROM sys.triggers AS tr WHERE (tr.parent_class = 0) ORDER BY [Name] ASC",
+        "SELECT log.name AS [Name] FROM sys.server_principals AS log WHERE (log.type in ('U', 'G', 'S', 'C', 'K', 'E', 'X') AND log.principal_id not between 101 and 255 AND log.name <> N'##MS_AgentSigningCertificate##') ORDER BY [Name] ASC",
+        "SELECT (SELECT SUM(CAST(df.size as float)) FROM sys.database_files AS df WHERE df.type in ( 0, 2, 4 ) ) AS [DbSize], (SELECT SUM(CAST(df.size as float)) FROM sys.database_files AS df WHERE df.type in (1, 3)) AS [LogSize]",
+        "SELECT SUM(CASE When it.internal_type IN (202,204,207,211,212,213,214,215,216) Then 0 When a.type <> 1 Then a.used_pages When p.index_id < 2 Then a.data_pages Else 0 END) AS [DataSpaceUsage] FROM sys.partitions p join sys.allocation_units a on p.partition_id = a.container_id left join sys.internal_tables it on p.object_id = it.object_id",
+        "SELECT cfg.name AS [Name], cfg.configuration_id AS [Number], cfg.minimum AS [Minimum], cfg.maximum AS [Maximum], cfg.is_dynamic AS [Dynamic], cfg.is_advanced AS [Advanced], cfg.value AS [ConfigValue], cfg.value_in_use AS [RunValue], cfg.description AS [Description] FROM sys.configurations AS cfg",
+        "select case when authenticating_database_id = 1 then 0 else 1 end from sys.dm_exec_sessions where session_id = @@SPID",
+        "SELECT srv.name AS [Name] FROM sys.servers AS srv WHERE (srv.server_id != 0) ORDER BY [Name] ASC",
+    ] {
+        batch(&mut c, sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    // Features the engine lacks: an empty relation.
+    for sql in [
+        "SELECT asmbl.name AS [Name] FROM sys.assemblies AS asmbl ORDER BY [Name] ASC",
+        "SELECT SCHEMA_NAME(tt.schema_id) AS [Schema], tt.name AS [Name] FROM sys.table_types AS tt INNER JOIN sys.schemas AS stt ON stt.schema_id = tt.schema_id ORDER BY [Schema] ASC,[Name] ASC",
+        "SELECT satypes.name AS [Schema], atypes.name AS [Name] FROM sys.assembly_types AS atypes INNER JOIN sys.assemblies AS asmbl ON (asmbl.assembly_id = atypes.assembly_id) and (atypes.is_user_defined = 1) INNER JOIN sys.schemas AS satypes ON satypes.schema_id = atypes.schema_id ORDER BY [Schema] ASC,[Name] ASC",
+        "SELECT sch.name AS [Schema], xsc.name AS [Name] FROM sys.xml_schema_collections AS xsc INNER JOIN sys.schemas AS sch ON xsc.schema_id = sch.schema_id WHERE ( xsc.schema_id <> 4) ORDER BY [Schema] ASC,[Name] ASC",
+        "SELECT eds.name AS [Name] FROM sys.external_data_sources AS eds ORDER BY [Name] ASC",
+        "SELECT bp.name AS [Name] FROM sys.conversation_priorities AS bp ORDER BY [Name] ASC",
+        "SELECT spf.name AS [Name] FROM sys.partition_functions AS spf ORDER BY [Name] ASC",
+        "SELECT sps.name AS [Name] FROM sys.partition_schemes AS sps ORDER BY [Name] ASC",
+        "SELECT a.name AS [Name] FROM sys.asymmetric_keys AS a ORDER BY [Name] ASC",
+        "SELECT c.name AS [Name] FROM sys.symmetric_keys AS c WHERE (c.symmetric_key_id <> 101) ORDER BY [Name] ASC",
+        "SELECT au.name AS [Name] FROM sys.server_audits AS au ORDER BY [Name] ASC",
+        "SELECT tr.name AS [Name] FROM master.sys.server_triggers AS tr WHERE (tr.parent_class = 100) ORDER BY [Name] ASC",
+        "SELECT o.name AS [Name] FROM sys.backup_devices o ORDER BY [Name] ASC",
+    ] {
+        assert!(last(&mut c, sql).await.is_empty(), "{sql} answered a row");
+    }
+}
+
+/// A column whose name is not all ASCII letters, with a case-insensitive
+/// key beside it and a DEFAULT. Mutation: `GeneratedColumn` or
+/// `ColumnDefault` stored without the name's other characters, every INSERT
+/// fails, or the default is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_column_name_with_a_bracket_takes_rows() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE [ck_m] ([K] int, [Va]]l] nvarchar(20), [N]]o] int NOT NULL DEFAULT (3))").await.unwrap();
+    batch(&mut c, "CREATE CLUSTERED INDEX [CX] ON [ck_m]([K])").await.unwrap();
+    batch(&mut c, "INSERT INTO [ck_m] ([K], [Va]]l]) VALUES (1, 'x')").await.unwrap();
+    assert_eq!(last(&mut c, "SELECT [K], [Va]]l], [N]]o] FROM [ck_m]").await, [["1", "x", "3"]]);
+    // A condition on it is refused for now, never answered wrongly: the
+    // predicate's own text writes a column's NULL flag without quotes.
+    assert!(batch(&mut c, "SELECT [K] FROM [ck_m] WHERE [Va]]l] = 'X'").await.is_err());
 }

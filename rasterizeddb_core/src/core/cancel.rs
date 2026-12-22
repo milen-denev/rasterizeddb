@@ -554,7 +554,19 @@ pub fn lock_timeout() -> crate::core::mvcc::table_locks::LockTimeout {
 /// signal nothing reads any more — it can never stop the *next* statement.
 pub struct SessionCancel {
     key: [u8; 4],
+    /// The process id it is registered under; 0 for a native token's.
+    pid: i32,
     current: std::sync::Mutex<Option<Arc<StatementCancel>>>,
+    /// The connection's own session, for a native token's: a statement run
+    /// under a token is the connection's too, so `pg_stat_activity` shows it
+    /// and `pg_cancel_backend` finds it.
+    outer: Option<Arc<SessionCancel>>,
+    /// `pg_terminate_backend` ended this session ([`SessionCancel::terminate`]).
+    terminated: std::sync::atomic::AtomicBool,
+    /// Wakes the session's read, which then ends as at the end of its input.
+    reading: futures::task::AtomicWaker,
+    /// What a session without a read to wake does when it is ended (native).
+    ended: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>>,
     /// What `pg_stat_activity` reports for this session.
     pub activity: std::sync::Mutex<Activity>,
     /// How this session's next aggregate fold ends, for a shard taking part
@@ -620,9 +632,90 @@ impl Activity {
 }
 
 impl SessionCancel {
+    fn new(key: [u8; 4], pid: i32, outer: Option<Arc<SessionCancel>>) -> Self {
+        SessionCancel {
+            key,
+            pid,
+            current: std::sync::Mutex::new(None),
+            outer,
+            terminated: std::sync::atomic::AtomicBool::new(false),
+            reading: futures::task::AtomicWaker::new(),
+            ended: std::sync::Mutex::new(None),
+            activity: std::sync::Mutex::new(Activity::started()),
+            #[cfg(feature = "sharding")]
+            fold: std::sync::Mutex::new(Fold::Normal),
+            #[cfg(feature = "sharding")]
+            fan_out_part: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(feature = "sharding")]
+            part_owned: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// The session of the connection: itself, or the one a native token's
+    /// belongs to.
+    fn connection(&self) -> &SessionCancel {
+        self.outer.as_deref().unwrap_or(self)
+    }
+
+    /// The process id `pg_stat_activity` lists this session under; 0 outside
+    /// a registered one.
+    pub fn pid(&self) -> i32 {
+        self.connection().pid
+    }
+
+    /// Ends the session, as `pg_terminate_backend` does: the statement it is
+    /// running is cancelled, its open block rolled back, and nothing more is
+    /// taken from it.
+    pub fn terminate(&self) {
+        let session = self.connection();
+        session.terminated.store(true, Ordering::Release);
+        session.flag_current(CancelReason::UserRequest);
+        session.reading.wake();
+        let ended = session.ended.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(ended) = ended {
+            ended();
+        }
+    }
+
+    /// Whether [`Self::terminate`] ended the session.
+    pub fn is_terminated(&self) -> bool {
+        self.connection().terminated.load(Ordering::Acquire)
+    }
+
+    /// Notes the task whose read waits for this session's client. The caller
+    /// asks [`Self::is_terminated`] after it, so an end between the two is
+    /// not missed.
+    pub fn reading(&self, waker: &std::task::Waker) {
+        self.connection().reading.register(waker);
+    }
+
+    /// Runs `then` when the session is ended; at once if it has been.
+    pub fn when_terminated(&self, then: Box<dyn FnOnce() + Send>) {
+        let session = self.connection();
+        {
+            let mut ended = session.ended.lock().unwrap_or_else(|e| e.into_inner());
+            if !session.terminated.load(Ordering::Acquire) {
+                *ended = Some(then);
+                return;
+            }
+        }
+        then();
+    }
+
+    /// `SET application_name`, for `pg_stat_activity`.
+    pub fn set_application_name(&self, name: &str) {
+        let mut a = self.connection().activity.lock().unwrap_or_else(|e| e.into_inner());
+        if a.application_name != name {
+            a.application_name = name.to_string();
+        }
+    }
+
     /// Records the statement this session starts running, for
     /// `pg_stat_activity`.
     pub fn statement_started(&self, text: &str) {
+        if let Some(outer) = &self.outer {
+            return outer.statement_started(text);
+        }
         let now = std::time::SystemTime::now();
         let mut a = self.activity.lock().unwrap_or_else(|e| e.into_inner());
         a.query = crate::core::redact::statement(text);
@@ -637,6 +730,9 @@ impl SessionCancel {
     /// Records the session waiting for its client again, with the
     /// transaction status its `ReadyForQuery` carries (`I`, `T` or `E`).
     pub fn became_idle(&self, status: u8) {
+        if let Some(outer) = &self.outer {
+            return outer.became_idle(status);
+        }
         let now = std::time::SystemTime::now();
         let mut a = self.activity.lock().unwrap_or_else(|e| e.into_inner());
         a.state = match status {
@@ -751,6 +847,8 @@ pub fn activities() -> Vec<(i32, Activity)> {
         registry().lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(pid, s)| (*pid, s.clone())).collect();
     let mut out: Vec<(i32, Activity)> = sessions
         .into_iter()
+        // An ended session is gone, though its client may not have hung up.
+        .filter(|(_, s)| !s.is_terminated())
         .map(|(pid, s)| (pid, s.activity.lock().unwrap_or_else(|e| e.into_inner()).clone()))
         .collect();
     out.sort_by_key(|(pid, _)| *pid);
@@ -793,6 +891,13 @@ impl SessionCancel {
     /// still holds *this* statement, so a guard outliving its statement
     /// cannot clear its successor.
     pub fn publish(self: &Arc<Self>, statement: Arc<StatementCancel>) -> PublishedStatement {
+        if let Some(outer) = &self.outer {
+            *outer.current.lock().unwrap_or_else(|e| e.into_inner()) = Some(statement.clone());
+        }
+        // Ended while its last statement was finishing: this one is not run.
+        if self.is_terminated() {
+            statement.flag(CancelReason::UserRequest);
+        }
         *self.current.lock().unwrap_or_else(|e| e.into_inner()) = Some(statement.clone());
         PublishedStatement {
             session: self.clone(),
@@ -810,9 +915,11 @@ pub struct PublishedStatement {
 
 impl Drop for PublishedStatement {
     fn drop(&mut self) {
-        let mut slot = self.session.current.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &self.statement)) {
-            *slot = None;
+        for session in std::iter::once(&self.session).chain(self.session.outer.as_ref()) {
+            let mut slot = session.current.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().is_some_and(|s| Arc::ptr_eq(s, &self.statement)) {
+                *slot = None;
+            }
         }
     }
 }
@@ -835,7 +942,6 @@ impl Drop for CancelRegistration {
 }
 
 /// The live session registered under `pid`.
-#[cfg(feature = "sharding")]
 pub fn session_by_pid(pid: i32) -> Option<Arc<SessionCancel>> {
     registry().lock().unwrap_or_else(|e| e.into_inner()).get(&pid).cloned()
 }
@@ -854,7 +960,8 @@ pub fn running_statements() -> Vec<Arc<StatementCancel>> {
     for session in registry().lock().unwrap_or_else(|e| e.into_inner()).values() {
         take(session);
     }
-    for session in tokens().lock().unwrap_or_else(|e| e.into_inner()).values() {
+    // One that runs for a registered connection is that connection's above.
+    for session in tokens().lock().unwrap_or_else(|e| e.into_inner()).values().filter(|s| s.outer.is_none()) {
         take(session);
     }
     out
@@ -873,17 +980,6 @@ fn registry() -> &'static std::sync::Mutex<std::collections::HashMap<i32, Arc<Se
 pub fn register_session(key: [u8; 4]) -> CancelRegistration {
     start_overrun_watch();
     static NEXT_PID: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(1);
-    let session = Arc::new(SessionCancel {
-        key,
-        current: std::sync::Mutex::new(None),
-        activity: std::sync::Mutex::new(Activity::started()),
-        #[cfg(feature = "sharding")]
-        fold: std::sync::Mutex::new(Fold::Normal),
-        #[cfg(feature = "sharding")]
-        fan_out_part: std::sync::atomic::AtomicBool::new(false),
-        #[cfg(feature = "sharding")]
-        part_owned: std::sync::Mutex::new(None),
-    });
     let mut map = registry().lock().unwrap_or_else(|e| e.into_inner());
     let pid = loop {
         // Positive and nonzero, and not one a live session already holds.
@@ -892,6 +988,7 @@ pub fn register_session(key: [u8; 4]) -> CancelRegistration {
             break candidate;
         }
     };
+    let session = Arc::new(SessionCancel::new(key, pid, None));
     map.insert(pid, session.clone());
     CancelRegistration {
         pid,
@@ -994,17 +1091,10 @@ pub fn register_token(user: &str, token: &str) -> Option<TokenRegistration> {
     if map.contains_key(&key) {
         return None;
     }
-    let session = Arc::new(SessionCancel {
-        key: [0; 4],
-        current: std::sync::Mutex::new(None),
-        activity: std::sync::Mutex::new(Activity::started()),
-        #[cfg(feature = "sharding")]
-        fold: std::sync::Mutex::new(Fold::Normal),
-        #[cfg(feature = "sharding")]
-        fan_out_part: std::sync::atomic::AtomicBool::new(false),
-        #[cfg(feature = "sharding")]
-        part_owned: std::sync::Mutex::new(None),
-    });
+    // The connection's session when the request came over one, so that the
+    // statement shows and can be stopped under its process id too.
+    let outer = crate::pgwire::current_session_cancel().map(|s| s.outer.clone().unwrap_or(s));
+    let session = Arc::new(SessionCancel::new([0; 4], 0, outer));
     map.insert(key.clone(), session.clone());
     Some(TokenRegistration { key, session })
 }
@@ -1123,6 +1213,43 @@ mod cancel_request_tests {
         drop(guard_a);
         assert!(cancel_request(reg.pid, reg.key), "b is still published");
         assert_eq!(b.tripped(), Some(CancelReason::UserRequest));
+    }
+
+    /// Catches a terminated session that is still listed, or whose next
+    /// statement still runs.
+    #[test]
+    fn a_terminated_session_runs_nothing_more() {
+        let reg = register_session([5, 5, 5, 5]);
+        let running = Arc::new(StatementCancel::new(None));
+        let published = reg.session.publish(running.clone());
+        let told = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let note = told.clone();
+        reg.session.when_terminated(Box::new(move || note.store(true, Ordering::Release)));
+        assert!(!reg.session.is_terminated());
+        assert_eq!(session_by_pid(reg.pid).map(|s| s.pid()), Some(reg.pid));
+        reg.session.terminate();
+        assert_eq!(running.tripped(), Some(CancelReason::UserRequest));
+        assert!(told.load(Ordering::Acquire) && reg.session.is_terminated());
+        drop(published);
+        let next = Arc::new(StatementCancel::new(None));
+        let _p = reg.session.publish(next.clone());
+        assert_eq!(next.tripped(), Some(CancelReason::UserRequest));
+        assert!(activities().iter().all(|(pid, _)| *pid != reg.pid));
+    }
+
+    /// Catches a statement run under a native token that its connection's
+    /// process id does not find.
+    #[test]
+    fn a_statement_under_a_token_is_its_connections_too() {
+        let reg = register_session([6, 6, 6, 6]);
+        let token = Arc::new(SessionCancel::new([0; 4], 0, Some(reg.session.clone())));
+        let statement = Arc::new(StatementCancel::new(None));
+        let published = token.publish(statement.clone());
+        assert_eq!(token.pid(), reg.pid);
+        assert!(reg.session.flag_current(CancelReason::UserRequest));
+        assert_eq!(statement.tripped(), Some(CancelReason::UserRequest));
+        drop(published);
+        assert!(!reg.session.flag_current(CancelReason::UserRequest));
     }
 
     #[test]

@@ -235,6 +235,9 @@ async fn prepare_calls(
     {
         return Err(refusal);
     }
+    // A rolled back RESTART IDENTITY's counter goes back before the call, or
+    // the next insert would undo a `setval`.
+    crate::core::rql::executor::settle_restarts(database);
     for (func, name) in sequence_catalog::calls_in(stmt) {
         if func != "currval" {
             crate::core::rql::executor::ready_sequence(database, &name, tx).await.map_err(|e| ("XX000", e))?;
@@ -310,7 +313,7 @@ fn fold_serial_sequence(database: &Database, explicit: &[SequenceDef], stmt: &st
         // a CASE over every serial column, as the call answers for each.
         // Folded as if they were names, every row was NULL.
         if raw.len() == 2 && raw.iter().any(|a| !a.starts_with('\'')) {
-            let mut pairs: Vec<(String, String, String)> = sequence_catalog::implicit_sequences(database);
+            let mut pairs: Vec<(String, String, String)> = sequence_catalog::owned_sequences(database);
             for d in explicit {
                 if let Some((t, c)) = d.owned_by.split_once('.') {
                     pairs.push((d.name.clone(), t.to_string(), c.to_string()));
@@ -353,7 +356,7 @@ fn fold_serial_sequence(database: &Database, explicit: &[SequenceDef], stmt: &st
         };
         let table = sequence::sequence_name_of(table);
         let column = sequence::sequence_name_of(column);
-        let answer = sequence_catalog::implicit_sequences(database)
+        let answer = sequence_catalog::owned_sequences(database)
             .into_iter()
             .find(|(_, t, c)| t.eq_ignore_ascii_case(&table) && c.eq_ignore_ascii_case(&column))
             .map(|(s, _, _)| s)
@@ -367,6 +370,10 @@ fn fold_serial_sequence(database: &Database, explicit: &[SequenceDef], stmt: &st
         match answer {
             Some(seq) => out.push_str(&format!("'public.{}'", seq.replace('\'', "''"))),
             None => out.push_str("NULL"),
+        }
+        // The column is named for the function, as PostgreSQL's is.
+        if crate::core::sql_scan::whole_select_item(stmt, at, close + 1) {
+            out.push_str(" AS pg_get_serial_sequence");
         }
         cursor = close + 1;
         from = cursor;

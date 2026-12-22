@@ -183,6 +183,13 @@ impl Database {
             let table = Arc::new(PartitionedTable::open(self.open_ctx(), name, new_uid, shell.clone()).await);
             table.check().map_err(|e| e.to_string())?;
             let wrote_family = fill(plan, table.clone()).await?;
+            // Its `SERIAL` counters go on from where the plain table's got,
+            // which the copied rows alone do not say.
+            crate::core::rql::executor::settle_restarts(self);
+            table
+                .carry_serials(plain.serial_highs())
+                .await
+                .map_err(|e| e.to_string())?;
             #[cfg(test)]
             super::super::rewrite::point(self, "convert_before_intent")?;
             self.sync_durable().map_err(|e| e.to_string())?;

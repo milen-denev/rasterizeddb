@@ -204,6 +204,44 @@ async fn a_conflict_with_the_waiters_own_family_is_not_waited_on() {
     end_block(&db, root, false);
 }
 
+/// Losing to one finished writer after another is progress, and an autocommit
+/// write goes on; the same finished writer met again and again is not, nor is
+/// either in a block, whose snapshot may be fixed.
+///
+/// Mutation: `pause` counts every ended blocker, as before: refused at 13.
+#[tokio::test]
+async fn an_autocommit_write_that_keeps_losing_the_race_is_not_refused() {
+    let db = db().await;
+    let me = db.transactions.begin();
+    let ended = || {
+        let tx = db.transactions.begin();
+        db.abort_transaction(tx);
+        tx
+    };
+    let mut pacing = Pacing::new(Site::Autocommit);
+    for n in 0..50 {
+        let pause = pacing.pause(&db, me, Some(ended()), 12).await;
+        assert!(matches!(pause, Pause::Retry), "replay {n}: {pause:?}");
+    }
+    // Mutation: no bound, and a write that can never win runs for ever.
+    let mut more = 50;
+    while matches!(pacing.pause(&db, me, Some(ended()), 12).await, Pause::Retry) {
+        more += 1;
+        assert!(more < 1000, "never refused");
+    }
+    let mut block = Pacing::new(Site::Block);
+    let one = ended();
+    for (pacing, same) in [(&mut Pacing::new(Site::Autocommit), true), (&mut block, false)] {
+        let mut replays = 0;
+        while matches!(pacing.pause(&db, me, Some(if same { one } else { ended() }), 12).await, Pause::Retry) {
+            replays += 1;
+            assert!(replays < 20, "same {same}: never refused");
+        }
+        assert_eq!(replays, if same { 13 } else { 12 });
+    }
+    db.abort_transaction(me);
+}
+
 /// Finding L8: an autocommit statement's queued ACCESS SHARE is a reader
 /// (never a victim) while its owner has written nothing, and `Other`
 /// (eligible) once an attempt acting for it has written.

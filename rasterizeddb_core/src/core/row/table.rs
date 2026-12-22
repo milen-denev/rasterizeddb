@@ -347,7 +347,8 @@ pub(crate) struct TableData<S: StorageIO> {
 /// relocated row keeps its id, so the largest id can sit anywhere. Reading
 /// the last record would then hand out ids that are already in use.
 pub(crate) struct IdSource<S: StorageIO> {
-    /// The file holding the reservation: eight bytes, little-endian.
+    /// The file holding the reservation: its first eight bytes,
+    /// little-endian (a plain table's `SERIAL` record follows).
     pub(crate) io: Arc<S>,
     /// The next id to hand out.
     pub(crate) last_row_id: CacheGuard<AtomicU64>,
@@ -363,6 +364,10 @@ pub(crate) struct IdSource<S: StorageIO> {
     /// writers could otherwise leave the smaller of their values on disk and
     /// the larger in memory.
     reserving: tokio::sync::Mutex<()>,
+    /// How far a plain table's `SERIAL` counters may have got, kept in the
+    /// same file behind the reservation. Empty and unused for a partitioned
+    /// table, which has a file of its own for them.
+    pub(crate) serials: serials::SerialRecord,
 }
 
 impl<S: StorageIO> IdSource<S> {
@@ -375,6 +380,7 @@ impl<S: StorageIO> IdSource<S> {
             reserved_upto: AtomicU64::new(next).into(),
             in_flight: AtomicU64::new(0),
             reserving: tokio::sync::Mutex::new(()),
+            serials: serials::SerialRecord::default(),
         }
     }
 
@@ -388,7 +394,9 @@ impl<S: StorageIO> IdSource<S> {
             Some(reserved) => reserved,
             None => last_pointer.map_or(0, |p| p.row_id()),
         };
-        Self::starting_at(io, next)
+        let mut source = Self::starting_at(io, next);
+        source.serials = serials::SerialRecord::load(&source.io).await;
+        source
     }
 
     /// A partitioned table's sequence. A short or unreadable file is an
@@ -1324,6 +1332,10 @@ impl<S: StorageIO> Table<S> {
         // `1_x` + `y` cannot produce the same key; this instance's number
         // after it (see `cache_instance`).
         self.cache_scope = instance_scope(&format!("{}\u{0}{}", database_id, self.schema.name), self.cache_instance);
+        // The counters a plain table's record is of are the database's.
+        if let Some(d) = &self.data {
+            d.ids.serials.set_database(database_id);
+        }
     }
 
     pub async fn new(table_name: &str, initial_io: Arc<S>, columns: Vec<CreateColumnData>) -> Self {
@@ -2609,12 +2621,19 @@ impl<S: StorageIO> Table<S> {
     /// guard to its end. A clean partition's first writer makes its pin
     /// durable here, before any stamp. `None` on every table but a partition
     /// opened `External`.
+    ///
+    /// A `SERIAL` value the caller is about to write is covered on disk
+    /// here, for a partition by its watch and otherwise by the table itself
+    /// ([`Table::cover_serials`]).
     async fn enter_write(&self) -> Result<Option<crate::core::partition::maintenance::WriteGuard<'_>>> {
         // A scan-only instance is upgraded before its first write's ticket,
         // so a load's barrier is up before anything is written (P5b-2b).
         self.ensure_full();
         match &self.watch {
-            None => Ok(None),
+            None => {
+                self.cover_serials().await?;
+                Ok(None)
+            }
             Some(watch) => watch.enter().await.map(Some),
         }
     }
@@ -9644,6 +9663,8 @@ pub(crate) mod table_seal;
 pub(crate) mod table_audit;
 #[path = "table_checksums.rs"]
 pub(crate) mod table_checksums;
+#[path = "table_serials.rs"]
+pub(crate) mod serials;
 
 /// A version's standing in a uniqueness check, before the running set is
 /// asked about it ([`Table::occupancy`], [`Table::settle_occupancy`]).

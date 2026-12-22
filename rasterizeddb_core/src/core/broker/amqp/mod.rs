@@ -1059,7 +1059,7 @@ impl Conn {
                         let left = sub.backlog().saturating_sub(sub.inflight() as u64);
                         codec::method(out, ch, 60, 71, |w| {
                             w.u64(tag);
-                            w.bit(false);
+                            w.bit(t.delivered_before > 0);
                             w.shortstr(&exchange);
                             w.shortstr(&key);
                             w.u32(left.min(u32::MAX as u64) as u32);
