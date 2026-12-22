@@ -112,6 +112,8 @@ pub struct StatementCancel {
     /// When the statement began: the memory guard ends the oldest first
     /// among statements that charged nothing.
     started: Instant,
+    /// This statement's number in the process, never used again.
+    id: u64,
     /// Bytes this statement has charged ([`Self::charge`]): what its scans
     /// accumulated, its groups, its materialized results. An estimate taken
     /// at coarse points (per scan batch, per thousand groups), never per
@@ -177,6 +179,8 @@ impl std::fmt::Debug for StatementCancel {
     }
 }
 
+static NEXT_STATEMENT: AtomicU64 = AtomicU64::new(1);
+
 impl StatementCancel {
     pub fn new(deadline: Option<Instant>) -> Self {
         Self {
@@ -189,6 +193,7 @@ impl StatementCancel {
             held_reply: None,
             notices: None,
             started: Instant::now(),
+            id: NEXT_STATEMENT.fetch_add(1, Ordering::Relaxed),
             charged: AtomicU64::new(0),
             reserved: 0,
             budget: DEFAULT_BUDGET.load(Ordering::Relaxed),
@@ -457,6 +462,44 @@ pub fn charge(bytes: u64) -> Result<(), EvalError> {
         Ok(Some(reason)) => Err(reason.eval_error()),
         _ => Ok(()),
     }
+}
+
+tokio::task_local! {
+    /// The signal of the statement a worker evaluates rows for, on a task or
+    /// a thread of its own. Not [`STATEMENT_CANCEL`], which what charges
+    /// memory and keeps notices reads on the statement's own task only.
+    static WORKS_FOR: Option<Arc<StatementCancel>>;
+}
+
+/// `f`, on a thread of its own, evaluating rows for the statement of
+/// `signal` ([`current`], read on the thread that spawned it).
+pub fn on_thread<R>(signal: Option<Arc<StatementCancel>>, f: impl FnOnce() -> R) -> R {
+    WORKS_FOR.sync_scope(signal, f)
+}
+
+/// `f`, to be spawned, evaluating rows for the statement that spawns it.
+pub fn inherit<F: std::future::Future>(f: F) -> impl std::future::Future<Output = F::Output> {
+    WORKS_FOR.scope(working_for(), f)
+}
+
+/// The signal of the statement this task or thread works for: its own, or
+/// the one it was handed.
+fn working_for() -> Option<Arc<StatementCancel>> {
+    current().or_else(|| WORKS_FOR.try_with(Clone::clone).ok().flatten())
+}
+
+/// The number of the statement this thread or task works for, where it is
+/// known: no two statements of the process have the same.
+pub fn statement_id() -> Option<u64> {
+    STATEMENT_CANCEL
+        .try_with(|c| c.id)
+        .ok()
+        .or_else(|| WORKS_FOR.try_with(|c| c.as_ref().map(|c| c.id)).ok().flatten())
+}
+
+/// [`tripped`], on a worker's task or thread too.
+pub fn tripped_anywhere() -> Option<CancelReason> {
+    working_for().and_then(|c| c.tripped())
 }
 
 /// Why the current statement should stop, if there is a signal and it tripped.

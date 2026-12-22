@@ -37,7 +37,7 @@ rclite = "0.4.2"
 tempfile = "3"
 
 [features]
-default = ["enterprise", "memory_pool_reuse", "replication_compression", "s3_backup", "pg_import", "storage_pools", "kv_storage", "kv_storage_s3", "query_stats", "kv_cache", "persistent_indexes", "mysql_wire", "mssql_wire", "db_branching", "storage_compression", "tde", "sharding", "broker", "broker_kafka", "broker_amqp", "broker_mqtt", "ops_http", "replication_certified", "vector", "logical_replication", "search", "semantic", "columnar"]
+default = ["enterprise", "memory_pool_reuse", "replication_compression", "s3_backup", "pg_import", "storage_pools", "kv_storage", "kv_storage_s3", "query_stats", "kv_cache", "persistent_indexes", "mysql_wire", "mssql_wire", "db_branching", "storage_compression", "tde", "sharding", "broker", "broker_kafka", "broker_amqp", "broker_mqtt", "ops_http", "replication_certified", "vector", "logical_replication", "search", "semantic", "js_functions", "columnar"]
 enterprise = ["dep:rasterizeddb_enterprise", "sharding"]
 memory_pool_reuse = ["rasterizeddb_core/memory_pool_reuse"]
 replication_compression = ["rasterizeddb_core/replication_compression"]
@@ -81,5 +81,8 @@ logical_replication = ["rasterizeddb_core/logical_replication"]
 # 'SEARCH_TEXT' is not supported yet", where the plain server has it.
 search = ["rasterizeddb_core/search"]
 semantic = ["rasterizeddb_core/semantic"]
+# PREVIEW. Functions written in JavaScript (docs/javascript-functions.md).
+# Off at run time until `js.enabled` is turned on.
+js_functions = ["rasterizeddb_core/js_functions"]
 # Columnar tables (`USING columnar`) and their engine (core/columnar).
 columnar = ["rasterizeddb_core/columnar"]

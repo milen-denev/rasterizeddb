@@ -446,6 +446,11 @@ mod engine {
         functions: HashMap<Box<[u8]>, Compiled>,
         /// The key of the function called last: most calls are of it.
         last: Option<Box<[u8]>>,
+        /// The statement the functions were compiled for. What a function
+        /// leaves in its globals is seen by the later calls of its statement
+        /// and by no other: two databases, or two roles, may hold a function
+        /// of the same text, and a thread serves them all.
+        statement: Option<u64>,
         runtime: Runtime,
     }
 
@@ -465,28 +470,49 @@ mod engine {
     }
 
     fn new_thread() -> Result<Thread, String> {
+        let runtime = new_runtime(super::memory_limit_mb())?;
+        super::RUNTIMES.fetch_add(1, Ordering::Relaxed);
+        Ok(Thread { functions: HashMap::new(), last: None, statement: None, runtime })
+    }
+
+    /// The clock of a call, or of reading a function's text, starts.
+    fn begin() {
+        let limit = super::timeout_ms();
+        DEADLINE.set((limit > 0).then(|| Instant::now() + Duration::from_millis(limit)));
+        STOPPED.set(None);
+    }
+
+    /// And stops: whether what ran was interrupted.
+    fn end() -> bool {
+        DEADLINE.set(None);
+        STOPPED.take().is_some()
+    }
+
+    /// Whether what is running must stop, noting why.
+    fn must_stop() -> bool {
+        if DEADLINE.get().is_some_and(|at| Instant::now() >= at) {
+            STOPPED.set(Some("ran longer than js.timeout_ms"));
+            return true;
+        }
+        if crate::core::cancel::tripped_anywhere().is_some() {
+            STOPPED.set(Some("was stopped with its statement"));
+            return true;
+        }
+        false
+    }
+
+    /// A runtime that may hold `limit` megabytes (0 is no limit), and stops
+    /// what it runs when told to.
+    fn new_runtime(limit: u64) -> Result<Runtime, String> {
         let runtime = Runtime::new().map_err(|e| format!("the JavaScript runtime could not start: {e}"))?;
-        let limit = super::memory_limit_mb();
         if limit > 0 {
             runtime.set_memory_limit((limit as usize).saturating_mul(1024 * 1024));
         }
         runtime.set_max_stack_size(STACK_BYTES);
         // Asked every few thousand operations: the call's own deadline, then
-        // the statement's cancel signal (a task-local, read on the task that
-        // runs the statement; elsewhere there is none and the deadline holds).
-        runtime.set_interrupt_handler(Some(Box::new(|| {
-            if DEADLINE.get().is_some_and(|at| Instant::now() >= at) {
-                STOPPED.set(Some("ran longer than js.timeout_ms"));
-                return true;
-            }
-            if crate::core::cancel::tripped().is_some() {
-                STOPPED.set(Some("was stopped with its statement"));
-                return true;
-            }
-            false
-        })));
-        super::RUNTIMES.fetch_add(1, Ordering::Relaxed);
-        Ok(Thread { functions: HashMap::new(), last: None, runtime })
+        // the statement's cancel signal.
+        runtime.set_interrupt_handler(Some(Box::new(must_stop)));
+        Ok(runtime)
     }
 
     /// What a thrown value says, as `TypeError: x is not a function`.
@@ -537,22 +563,36 @@ mod engine {
             Context::custom::<Intrinsics>(runtime).map_err(|e| format!("javascript function {name}: no context: {e}"))?;
         mark_stack(&context);
         let function = context.with(|ctx| {
+            // Taken before the body's text is read: native, so what the text
+            // does to the prototype it hangs on does not reach it.
+            let text_of: Function = ctx
+                .eval("Function.prototype.toString")
+                .map_err(|e| format!("javascript function {name}: {}", thrown(&ctx, e)))?;
             // The body is a function's: `return` answers. Strict, so a
             // misspelt name is an error and not a global.
-            let source = |kind: &str| format!("({kind}({params}){{\"use strict\";\n{body}\n}})");
-            match ctx.eval::<Function, _>(source("function")) {
-                Ok(f) => Ok(Persistent::save(&ctx, f)),
-                Err(e) => {
-                    let said = thrown(&ctx, e);
-                    // A body that awaits is an async function's.
-                    if body.contains("await")
-                        && let Ok(f) = ctx.eval::<Function, _>(source("async function"))
-                    {
-                        return Ok(Persistent::save(&ctx, f));
-                    }
-                    Err(format!("javascript function {name}: {said}"))
+            let read = |kind: &str| -> Result<Persistent<Function<'static>>, String> {
+                let source = format!("{kind}({params}){{\"use strict\";\n{body}\n}}");
+                let f = ctx.eval::<Function, _>(format!("({source})")).map_err(|e| thrown(&ctx, e))?;
+                // A body that closes the function it is put in (`}); … (function(){`)
+                // is a script, run here and not when it is called. The function
+                // is then a part of the text and not all of it.
+                let whole = text_of
+                    .call::<_, String>((rquickjs::function::This(f.clone()),))
+                    .is_ok_and(|text| text == source);
+                if !whole {
+                    return Err("SyntaxError: the body ends the function it is the body of".to_string());
                 }
-            }
+                Ok(Persistent::save(&ctx, f))
+            };
+            let answer = match read("function") {
+                // A body that awaits is an async function's.
+                Err(said) if body.contains("await") && STOPPED.get().is_none() => read("async function").map_err(|_| said),
+                other => other,
+            };
+            answer.map_err(|said| match STOPPED.get() {
+                Some(why) => format!("javascript function {name} {why}"),
+                None => format!("javascript function {name}: {said}"),
+            })
         })?;
         Ok(Compiled { name: name.to_string(), function, last_call: None, context })
     }
@@ -560,10 +600,11 @@ mod engine {
     pub(super) fn check(name: &str, params: &str, body: &str) -> Result<(), String> {
         // Its own runtime, dropped here: a statement that only creates
         // leaves nothing behind on its thread.
-        let runtime = Runtime::new().map_err(|e| format!("the JavaScript runtime could not start: {e}"))?;
-        runtime.set_memory_limit(8 * 1024 * 1024);
-        runtime.set_max_stack_size(STACK_BYTES);
-        compile(&runtime, name, params, body).map(|_| ())
+        let runtime = new_runtime(8)?;
+        begin();
+        let checked = compile(&runtime, name, params, body).map(|_| ());
+        end();
+        checked
     }
 
     /// A NUMERIC's text is a number when a double holds every digit of it.
@@ -649,12 +690,28 @@ mod engine {
         // An `async` function's promise: its jobs are run until it settles.
         // Nothing outside can settle it, so one still pending then never will.
         let value = match value.as_promise() {
-            Some(promise) => match promise.finish::<rquickjs::Value>() {
-                Ok(settled) => settled,
-                Err(rquickjs::Error::WouldBlock) => {
-                    return Err(format!("javascript function {name} returned a promise that never settles"));
+            Some(promise) => loop {
+                match promise.result::<rquickjs::Value>() {
+                    Some(Ok(settled)) => break settled,
+                    Some(Err(e)) => return Err(fail(e)),
+                    None => {}
                 }
-                Err(e) => return Err(fail(e)),
+                // Asked between jobs too: an endless chain of short ones
+                // interrupts none of them.
+                if must_stop() {
+                    return Err(format!("javascript function {name} {}", STOPPED.get().unwrap_or("was stopped")));
+                }
+                match ctx.try_execute_pending_job() {
+                    Ok(true) => {}
+                    Ok(false) => return Err(format!("javascript function {name} returned a promise that never settles")),
+                    Err(e) => {
+                        let e = match e.into_value(ctx) {
+                            Ok(value) => ctx.throw(value),
+                            Err(e) => e,
+                        };
+                        return Err(fail(e));
+                    }
+                }
             },
             None => value,
         };
@@ -728,6 +785,16 @@ mod engine {
                 *slot = Some(new_thread()?);
             }
             let thread = slot.as_mut().expect("made above");
+            // With no statement known, no other is known to be the same.
+            let statement = crate::core::cancel::statement_id();
+            if statement.is_none() || statement != thread.statement {
+                if !thread.functions.is_empty() {
+                    thread.functions.clear();
+                    thread.last = None;
+                    thread.runtime.run_gc();
+                }
+                thread.statement = statement;
+            }
             let known = thread.last.as_deref() == Some(source) || thread.functions.contains_key(source);
             if !known {
                 // Checked once, as it is compiled: a kept function passed.
@@ -742,8 +809,14 @@ mod engine {
                     thread.runtime.run_gc();
                 }
                 let (name, params, body) = super::decode_source(source)?;
-                let compiled = compile(&thread.runtime, &name, &params, &body)?;
-                thread.functions.insert(source.into(), compiled);
+                begin();
+                let compiled = compile(&thread.runtime, &name, &params, &body);
+                if end() || compiled.as_ref().is_err_and(|e| e.contains("out of memory")) {
+                    let said = compiled.err().unwrap_or_else(|| format!("javascript function {name} was stopped"));
+                    *slot = None;
+                    return Err(said);
+                }
+                thread.functions.insert(source.into(), compiled?);
             }
             if thread.last.as_deref() != Some(source) {
                 thread.last = Some(source.into());
@@ -754,9 +827,7 @@ mod engine {
             }
             let name = compiled.name.as_str();
 
-            let limit = super::timeout_ms();
-            DEADLINE.set((limit > 0).then(|| Instant::now() + Duration::from_millis(limit)));
-            STOPPED.set(None);
+            begin();
             mark_stack(&compiled.context);
             let answer = compiled.context.with(|ctx| {
                 let function = compiled.function.clone().restore(&ctx).map_err(|e| format!("javascript function {name}: {e}"))?;
@@ -786,10 +857,13 @@ mod engine {
                     }
                 }
             });
-            DEADLINE.set(None);
             // A runtime that ran out of memory or was interrupted is not
-            // trusted to be whole: the next call makes another.
-            let spent = STOPPED.take().is_some() || answer.as_ref().is_err_and(|e| e.contains("out of memory"));
+            // trusted to be whole: the next call makes another. Nor is one
+            // with promise jobs left: they are the runtime's, and the next
+            // function that awaits, whoever's it is, would run them.
+            let spent = end()
+                || thread.runtime.is_job_pending()
+                || answer.as_ref().is_err_and(|e| e.contains("out of memory"));
             if spent {
                 *slot = None;
             } else if how.immutable && let Ok(value) = &answer {

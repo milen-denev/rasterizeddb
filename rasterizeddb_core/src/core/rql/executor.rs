@@ -18220,11 +18220,17 @@ fn fold_serialized(
             // The statement's clock goes with each worker: an aggregate's
             // FILTER or argument may read `now()`.
             let clock = crate::core::statement_clock::current();
+            let signal = crate::core::cancel::current();
             let fold_part = &fold_part;
             let handles: Vec<_> = parts
                 .iter()
                 .skip(1)
-                .map(|part| scope.spawn(move || crate::core::statement_clock::on_thread(clock, || fold_part(part))))
+                .map(|part| {
+                    let signal = signal.clone();
+                    scope.spawn(move || {
+                        crate::core::cancel::on_thread(signal, || crate::core::statement_clock::on_thread(clock, || fold_part(part)))
+                    })
+                })
                 .collect();
             handles
                 .into_iter()
