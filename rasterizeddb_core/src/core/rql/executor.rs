@@ -19637,6 +19637,20 @@ async fn seed_sequences(
         wanted.iter().map(|(_, f)| f.clone()).collect();
     let fetch = crate::core::rql::join::fetch_for(&fetch_fields, schema);
     let empty = crate::core::rql::join::fetch_for(&[], schema);
+    // A column-only table's rows are in its row groups, which the read below
+    // refuses to answer without: its counters started again at 1.
+    #[cfg(feature = "columnar")]
+    if partitioned.is_none() && table.schema.special.is_column_only() {
+        for (name, field) in wanted {
+            let held = crate::core::columnar::store::largest(&table, &field)
+                .await
+                .map_err(|e| format!("could not read '{}' to seed its sequences: {}", table_name, e))?;
+            let last = held.unwrap_or(0).max(table.serial_floor(&name).unwrap_or(0));
+            crate::core::rql::sequence::seed(database.id, &name, last);
+            crate::core::rql::sequence::mark_floored(database.id, &name, table_name);
+        }
+        return Ok(());
+    }
     if let Some(pt) = partitioned {
         // From the durable reservation when the table has one (§10, phase 3
         // P5a): no partition is opened or read. The reservation is at or
@@ -19705,6 +19719,12 @@ async fn seed_sequences(
                 table_name,
                 e
             );
+            // What the table's record says holds all the same.
+            for (name, _) in &wanted {
+                if let Some(floor) = table.serial_floor(name) {
+                    crate::core::rql::sequence::seed(database.id, name, floor);
+                }
+            }
             return Ok(());
         }
     };
@@ -19736,6 +19756,23 @@ pub(crate) async fn seed_implicit_sequence(database: &Arc<Database>, sequence: &
         }
     }
     Ok(())
+}
+
+/// Seeds the counters of a table an older build wrote before a statement
+/// deletes its rows or changes them: it has no record, so its rows alone say
+/// how far they got. Once in the table's life: the write that follows
+/// records what is found.
+async fn seed_before_rows_go(
+    database: &Arc<Database>,
+    table_name: &str,
+    table: &Arc<crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>>,
+    tx: TxId,
+) -> Result<(), String> {
+    if !table.serials_unknown() {
+        return Ok(());
+    }
+    let target = crate::core::database::Relation::Plain(table.clone());
+    Box::pin(seed_sequences(database, table_name, Some(&target), tx)).await
 }
 
 /// Ends the `TRUNCATE … RESTART IDENTITY`s whose transaction has ended, so
@@ -28686,6 +28723,10 @@ async fn execute_with_need_inner(
                 .await;
             }
 
+            if let Err(e) = seed_before_rows_go(&database, &table_name, &table, tx).await {
+                return ddl_error(&e);
+            }
+
             // One snapshot for the statement when its foreign keys need to know
             // which rows it changes: the rows judged and the rows written must
             // be the same rows. The one its reads took when it read first (a
@@ -29206,14 +29247,8 @@ async fn execute_with_need_inner(
                 .await;
             }
 
-            // A table an older build wrote says nothing of its counters but
-            // through its rows: read before they go, once in its life (the
-            // write below records what is found).
-            if table.serials_unknown() {
-                let target = crate::core::database::Relation::Plain(table.clone());
-                if let Err(e) = Box::pin(seed_sequences(&database, &table_name, Some(&target), tx)).await {
-                    return ddl_error(&e);
-                }
+            if let Err(e) = seed_before_rows_go(&database, &table_name, &table, tx).await {
+                return ddl_error(&e);
             }
 
             // Referencing rows are dealt with before the parent goes, so a

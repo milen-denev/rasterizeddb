@@ -423,6 +423,11 @@ impl<S: StorageIO> Table<S> {
         let record = &d.ids.serials;
         let column = columns.iter().find(|c| c.name.eq_ignore_ascii_case(sequence))?;
         let entry = *record.entries.lock().get(&column.write_order)?;
+        // Asked within the block that restarted it: the counter is where the
+        // block put it, and the old reservation is for its rollback.
+        if entry.restart.is_some() {
+            return None;
+        }
         let live = sequence::current_at(&column.key).is_some()
             && (entry.run == run_of(record.database()) || sequence::times_placed(&column.key) != 0);
         (!live).then_some(entry.reserved)
@@ -430,7 +435,8 @@ impl<S: StorageIO> Table<S> {
 
     /// Whether nothing says how far one of this table's counters got: it has
     /// no record, and this process has not seeded it. So for a table an older
-    /// build wrote, whose first delete here must look at its rows first.
+    /// build wrote, whose first delete or update here must look at its rows
+    /// first.
     pub(crate) fn serials_unknown(&self) -> bool {
         let Some((d, columns)) = self.serials() else {
             return false;

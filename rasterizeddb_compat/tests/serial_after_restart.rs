@@ -292,23 +292,75 @@ async fn a_setval_and_a_bare_nextval_hold_across_a_kill() {
     placed(Stop::Killed).await;
 }
 
+/// A column-only table's rows are in its row groups, which the seeding read
+/// did not look at: its ids started again at 1 after every restart, over rows
+/// that held them.
+async fn column_only(stop: Stop) {
+    let mut site = Site::start("column_only", stop).await;
+    site.run("CREATE TABLE c (id BIGSERIAL, v BIGINT) USING column_only").await;
+    site.run("INSERT INTO c (v) SELECT g FROM generate_series(1, 5000) AS g").await;
+    site.restart().await;
+    site.run("INSERT INTO c (v) SELECT 0").await;
+    let first = site.number("SELECT max(id) FROM c").await;
+    site.follows(first, 5000, "a column-only table");
+    assert_eq!(site.number("SELECT count(DISTINCT id) FROM c").await, 5001);
+    site.run("DELETE FROM c").await;
+    site.restart().await;
+    let next = site.next("c").await;
+    site.follows(next, first, "a column-only table emptied");
+
+    // As an older build left it: no record, so its rows alone say. Opened
+    // once more first, which empties the log: replayed, it would write the
+    // record again.
+    site.restart().await;
+    site.close().await;
+    let file = find(&site.root, "c_seq.db").expect("c_seq.db");
+    let bytes = std::fs::read(&file).expect("read");
+    std::fs::write(&file, &bytes[..8]).expect("cut");
+    site.open().await;
+    let after = site.next("c").await;
+    assert_eq!(after, next + 1, "seeded from the rows of a column-only table");
+    site.end().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_column_only_table_goes_on_counting_after_a_clean_stop() {
+    column_only(Stop::Clean).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_column_only_table_goes_on_counting_after_a_kill() {
+    column_only(Stop::Killed).await;
+}
+
 /// A folder an older build wrote has eight bytes in `_seq.db` and no record:
-/// it opens as it is, and its first delete looks at the rows before they go.
+/// it opens as it is, and its first delete, or update, looks at the rows
+/// before they go.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_table_without_a_record_learns_its_count_from_its_first_delete() {
     let mut site = Site::start("older", Stop::Clean).await;
     site.run("CREATE TABLE old (id BIGSERIAL PRIMARY KEY, v BIGINT)").await;
     site.run("INSERT INTO old (v) SELECT g FROM generate_series(1, 10) AS g").await;
+    site.run("CREATE TABLE moved (id BIGSERIAL PRIMARY KEY, v BIGINT)").await;
+    site.run("INSERT INTO moved (v) SELECT g FROM generate_series(1, 10) AS g").await;
+    // Opened once more, which empties the log: replayed, it would write the
+    // records again.
+    site.restart().await;
     site.close().await;
-    let file = find(&site.root, "old_seq.db").expect("old_seq.db");
-    let bytes = std::fs::read(&file).expect("read");
-    assert!(bytes.len() > 8, "no record behind the row-id reservation");
-    std::fs::write(&file, &bytes[..8]).expect("cut");
+    for name in ["old_seq.db", "moved_seq.db"] {
+        let file = find(&site.root, name).expect(name);
+        let bytes = std::fs::read(&file).expect("read");
+        assert!(bytes.len() > 8, "no record behind the row-id reservation of {name}");
+        std::fs::write(&file, &bytes[..8]).expect("cut");
+    }
     site.stop = Stop::Killed;
     site.open().await;
     assert_eq!(site.number("SELECT count(*) FROM old").await, 10);
     site.run("DELETE FROM old WHERE id > 5").await;
+    site.run("UPDATE moved SET id = 0 WHERE id = 10").await;
     site.restart().await;
+    let next = site.next("moved").await;
+    site.follows(next, 10, "the newest id of an older build changed");
     let next = site.next("old").await;
     site.follows(next, 10, "rows of an older build deleted");
     site.end().await;

@@ -362,6 +362,9 @@ pub fn forget(database: u64, names: &[String]) {
     for name in names {
         SEQUENCES.remove(&key(database, name));
         PLACED.remove(&key(database, name));
+        // Found rolled back later, a restart of the old table would put its
+        // count into a new one of the name.
+        RESTARTED.remove(&key(database, name));
         forget_floors(database, name);
     }
 }
@@ -375,6 +378,7 @@ pub fn forget_database(database: u64) {
     SEQUENCES.retain(|name, _| !name.starts_with(&prefix));
     FLOORED.retain(|name, _| !name.starts_with(&prefix));
     PLACED.retain(|name, _| !name.starts_with(&prefix));
+    RESTARTED.retain(|name, _| !name.starts_with(&prefix));
 }
 
 /// The sequences a table owns, which go when it does.
@@ -530,6 +534,11 @@ pub fn rename(database: u64, from: &str, to: &str) {
     if let Some((_, times)) = PLACED.remove(&key(database, from)) {
         PLACED.insert(key(database, to), times);
     }
+    // A restart not found ended yet follows its counter, which its rollback
+    // puts back.
+    if let Some((_, restarted)) = RESTARTED.remove(&key(database, from)) {
+        RESTARTED.insert(key(database, to), restarted);
+    }
     SEQUENCES
         .entry(key(database, to))
         .or_insert_with(|| AtomicI64::new(last))
@@ -569,20 +578,22 @@ pub fn max_of_column(
                 .map(i64::from_le_bytes),
             _ => None,
         };
-        // On a shard, this shard's values carry its id above bit 40
-        // ([`shard_serial`]); the counter is the bits below. A row moved in
-        // from another shard carries that shard's id and says nothing about
-        // this counter.
-        let value = match (value, shard_prefix()) {
-            (Some(v), Some(prefix)) => (v >> SHARD_SERIAL_BITS == prefix as i64).then_some(v & SHARD_SERIAL_MASK),
-            (v, None) => v,
-            (None, _) => None,
-        };
-        if let Some(value) = value {
+        if let Some(value) = value.and_then(count_of) {
             max = Some(max.map_or(value, |m: i64| m.max(value)));
         }
     }
     max
+}
+
+/// The count in a stored value `v`. On a shard, this shard's values carry
+/// its id above bit 40 ([`shard_serial`]); the counter is the bits below. A
+/// row moved in from another shard carries that shard's id and says nothing
+/// about this counter: `None`.
+pub(crate) fn count_of(v: i64) -> Option<i64> {
+    match shard_prefix() {
+        Some(prefix) => (v >> SHARD_SERIAL_BITS == prefix as i64).then_some(v & SHARD_SERIAL_MASK),
+        None => Some(v),
+    }
 }
 
 /// Bits of a sharded `BIGSERIAL` value its counter fills; the shard id is
@@ -1183,7 +1194,8 @@ mod tests {
         assert!(restarted_by(DB, name, 7) && !restarted_by(DB, name, 8));
         mark_floored(DB, name, "rt");
         assert!(!is_floored(DB, name, "rt"), "a floor was marked while the restart could still roll back");
-        settle_restarts(DB, |tx| (tx != 7).then_some(true));
+        // (No other test's: they share the database.)
+        settle_restarts(DB, |_| None);
         assert!(restarted_by(DB, name, 7), "settled while its transaction was still running");
         settle_restarts(DB, |tx| (tx == 7).then_some(true));
         assert!(!restarted_by(DB, name, 7));
@@ -1208,6 +1220,26 @@ mod tests {
         assert_eq!(next(DB, name), 1);
         settle_restarts(DB, |tx| (tx == 9).then_some(false));
         assert_eq!(next(DB, name), 41);
+    }
+
+    /// A restart follows its counter through a rename, and goes with it at a
+    /// drop: a new table's counter is not put where the old one's was.
+    ///
+    /// Mutations: `rename` or `forget` leaving `RESTARTED` as it is.
+    #[test]
+    fn a_restart_follows_a_rename_and_goes_with_a_drop() {
+        let (from, to) = ("restart_from_seq", "restart_to_seq");
+        seed(DB, from, 40);
+        restart(DB, from, 11);
+        rename(DB, from, to);
+        settle_restarts(DB, |tx| (tx == 11).then_some(false));
+        assert_eq!(next(DB, to), 41);
+
+        restart(DB, to, 12);
+        forget(DB, &[to.to_string()]);
+        assert_eq!(next(DB, to), 1);
+        settle_restarts(DB, |tx| (tx == 12).then_some(false));
+        assert_eq!(next(DB, to), 2);
     }
 
     /// `setval` leaves word for the tables' records; nothing else does.

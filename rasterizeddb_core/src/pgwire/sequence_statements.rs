@@ -235,6 +235,9 @@ async fn prepare_calls(
     {
         return Err(refusal);
     }
+    // A rolled back RESTART IDENTITY's counter goes back before the call, or
+    // the next insert would undo a `setval`.
+    crate::core::rql::executor::settle_restarts(database);
     // A `SERIAL`'s counter before the first insert since the server started.
     for (func, name) in sequence_catalog::calls_in(stmt) {
         if func == "nextval" {

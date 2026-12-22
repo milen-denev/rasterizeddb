@@ -1018,6 +1018,43 @@ pub async fn seen<S: StorageIO>(table: &Table<S>, visibility: &Visibility) -> io
     Ok(state.live().iter().filter(|g| visibility.visible(false, g.created_tx, g.dropped_tx.unwrap_or(NO_TX))).cloned().collect())
 }
 
+/// The largest value column-only `table` holds in the whole-number column
+/// `field`, in its row groups (by their statistics) and in the rows that wait
+/// outside them: what its `SERIAL` counter is seeded from.
+pub async fn largest<S: StorageIO>(table: &Table<S>, field: &SchemaField) -> io::Result<Option<i64>> {
+    use crate::core::rql::sequence;
+    // No row moves between the two while they are looked at, or is counted
+    // out of both: one snapshot reads each.
+    let visibility = table.visibility_for(FROZEN_TX);
+    let _gate = table.compaction_gate.read().await;
+    let _reading = table.reading()?;
+    let mut most: Option<i64> = seen(table, &visibility)
+        .await?
+        .iter()
+        .filter_map(|g| {
+            let at = g.fields.iter().position(|f| *f == field.write_order)?;
+            let (_, largest) = g.columns.get(at)?.stats.int_range?;
+            sequence::count_of(i64::try_from(largest).ok()?)
+        })
+        .max();
+    let fetch = crate::core::rql::join::fetch_for(std::slice::from_ref(field), &table.schema.fields);
+    let io_rows = table.io_rows()?.clone();
+    let slots = table.io_pointers()?.get_len().await / ROW_POINTER_RECORD_LEN as u64;
+    let mut at = 0;
+    while at < slots {
+        let n = (slots - at).min(16 << 10);
+        for p in pointers(table, at, n as usize).await? {
+            if !visibility.visible(p.deleted, p.xmin, p.xmax) {
+                continue;
+            }
+            let row = p.fetch_row(io_rows.clone(), &fetch).await.map_err(io::Error::from)?;
+            most = most.max(sequence::max_of_column(std::slice::from_ref(&row), field.write_order, &field.db_type));
+        }
+        at += n;
+    }
+    Ok(most)
+}
+
 /// Writes the rows of column-only `table`'s row groups into its row files,
 /// as transaction `tx`, and drops the groups as `tx`: what [`move_waiting`]
 /// does, the other way, before the table becomes one that keeps its rows
