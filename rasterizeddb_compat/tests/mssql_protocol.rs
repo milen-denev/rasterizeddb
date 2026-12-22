@@ -4885,7 +4885,8 @@ async fn tiberius_cancel_stops_what_runs() {
     let mut raw = Raw::open(&s).await;
     for sql in [
         "WAITFOR DELAY '00:01:00'",
-        "DECLARE @i int = 0; WHILE @i < 100000000 SET @i = @i + 1",
+        // Two loops: one alone is stopped after a million rounds.
+        "DECLARE @i int = 0; WHILE 1 = 1 BEGIN SET @i = 0; WHILE @i < 1000 SET @i = @i + 1 END",
         "SELECT pg_sleep(60)",
     ] {
         raw.batch(1, sql).await;
@@ -4903,6 +4904,44 @@ async fn tiberius_cancel_stops_what_runs() {
         let (status, count) = done(&raw.message().await);
         assert_eq!((status & 0x22, count), (0, 1), "after {sql}");
     }
+
+    // Two calls of sp_executesql in one message, cancelled in the first: the
+    // second does not run. Mutation: going on with the message's next call,
+    // the row is written after the cancel.
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE [After] ([Id] int)").await.unwrap();
+    let mut payload = Vec::new();
+    for (k, sql) in ["WAITFOR DELAY '00:01:00'", "INSERT INTO [After] VALUES (1)"].into_iter().enumerate() {
+        if k > 0 {
+            payload.push(0x80);
+        }
+        // By number (10), no flags; one unnamed nvarchar(4000).
+        payload.extend([0xFF, 0xFF, 10, 0, 0, 0, 0, 0, 0xE7]);
+        payload.extend(8000u16.to_le_bytes());
+        payload.extend([0x09, 0x04, 0xD0, 0x00, 0x34]);
+        payload.extend((sql.len() as u16 * 2).to_le_bytes());
+        payload.extend(sql.encode_utf16().flat_map(u16::to_le_bytes));
+    }
+    raw.send(3, 1, &payload).await;
+    let mut byte = [0u8; 1];
+    let early = tokio::time::timeout(Duration::from_millis(400), raw.0.peek(&mut byte)).await;
+    assert!(early.is_err(), "the call answered before it was cancelled");
+    raw.send(6, 1, &[]).await;
+    let acknowledged = tokio::time::timeout(Duration::from_secs(10), async {
+        // The calls' own answer ends in a DONEPROC.
+        loop {
+            let m = raw.message().await;
+            if m[m.len() - 13] == 0xFD && done(&m).0 & 0x20 != 0 {
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(acknowledged.is_ok(), "the calls went on after their cancel");
+    assert_eq!(last(&mut c, "SELECT COUNT(*) AS n FROM [After]").await, [["0"]]);
+    // A negative delay is none. Mutation: it was a panic.
+    raw.batch(1, "WAITFOR DELAY '-1'; SELECT 7 AS n").await;
+    assert_eq!(done(&raw.message().await).1, 1);
 }
 
 /// Tables, columns, views, checks and their definitions as SQL Server lists
@@ -4956,6 +4995,12 @@ async fn tiberius_the_catalogue_describes_what_exists() {
     }
     batch(&mut c, "CREATE OR ALTER VIEW [dbo].[CkVw] AS SELECT [Id], [N] FROM [dbo].[Orders]").await.unwrap();
     assert_eq!(last(&mut c, "SELECT * FROM [CkVw]").await, [["1", "3"]]);
+    // ALTER VIEW of a name with a space, its query after a CTE. Mutations:
+    // looking the name up as written (208); a statement ended at the SELECT.
+    batch(&mut c, "CREATE VIEW [Two Words] AS SELECT [Id] FROM [Orders]").await.unwrap();
+    batch(&mut c, "ALTER VIEW [Two Words] AS WITH [c] AS (SELECT [Id] FROM [Orders]) SELECT [Id] FROM [c] WHERE [Id] > 1").await.unwrap();
+    assert!(last(&mut c, "SELECT [Id] FROM [Two Words]").await.is_empty());
+    batch(&mut c, "DROP VIEW [Two Words]").await.unwrap();
 
     let check = last(&mut c, "SELECT name, definition FROM sys.check_constraints").await;
     assert_eq!(check.len(), 1, "{check:?}");
@@ -4969,6 +5014,10 @@ async fn tiberius_the_catalogue_describes_what_exists() {
 
     batch(&mut c, "CREATE PROCEDURE [GetOrder] AS SELECT 1 AS a").await.unwrap();
     assert_eq!(last(&mut c, "SELECT name FROM sys.procedures").await, [["GetOrder"]]);
+    // From inside a procedure too. Mutation: only the EXEC's text looked at
+    // for what to read, the views are missing.
+    batch(&mut c, "CREATE PROCEDURE [ListViews] AS SELECT name FROM sys.views").await.unwrap();
+    assert_eq!(last(&mut c, "EXEC [ListViews]").await, [["CkVw"]]);
 }
 
 /// `SELECT *` names a column as its own table does. Mutation: spellings kept
@@ -5062,6 +5111,8 @@ async fn tiberius_a_plain_login_sees_its_own() {
     let mut c = connect(&s).await;
     batch(&mut c, "CREATE TABLE [Open1] ([Id] int); CREATE TABLE [Closed1] ([Id] int); INSERT INTO [Open1] VALUES (4)").await.unwrap();
     batch(&mut c, "CREATE VIEW [Secret] AS SELECT [Id] FROM [Closed1]").await.unwrap();
+    batch(&mut c, "CREATE PROCEDURE [Peek] AS SELECT name FROM sys.views UNION ALL SELECT name FROM sys.check_constraints").await.unwrap();
+    batch(&mut c, "ALTER TABLE [Closed1] ADD CONSTRAINT [CK_Closed] CHECK ([Id] > 0)").await.unwrap();
     batch(&mut c, "CREATE LOGIN plain5 WITH PASSWORD='Pw_12345678'; GRANT SELECT ON dbo.Open1 TO public").await.unwrap();
 
     let mut cfg = config(&s, PASSWORD, EncryptionLevel::Required);
@@ -5071,6 +5122,11 @@ async fn tiberius_a_plain_login_sees_its_own() {
     assert_eq!(last(&mut p, "SELECT [Id] FROM [Open1]").await, [["4"]]);
     assert!(batch(&mut p, "SELECT [Id] FROM [Closed1]").await.is_err());
     assert!(last(&mut p, "SELECT name FROM sys.views WHERE name = N'Secret'").await.is_empty());
+    // Nor through a procedure, whether it may run it or not. Mutation: the
+    // catalogue left open when the batch's own text does not name it.
+    if let Ok(r) = batch(&mut p, "EXEC [Peek]").await {
+        assert!(r.iter().all(|rows| rows.is_empty()), "{:?}", r.iter().map(|rows| cells(rows)).collect::<Vec<_>>());
+    }
     let text = batch(&mut p, "SELECT definition FROM sys.sql_modules").await.unwrap();
     assert!(text[0].iter().all(|r| !r.get::<&str, _>(0).unwrap_or("").contains("Closed1")));
     let e = batch(&mut p, "SELECT session_id FROM sys.dm_exec_connections").await.unwrap_err();
@@ -5143,4 +5199,19 @@ async fn tiberius_recorded_tool_statements_run() {
     ] {
         assert!(last(&mut c, sql).await.is_empty(), "{sql} answered a row");
     }
+}
+
+/// A column whose name is not all ASCII letters, with a case-insensitive
+/// key beside it and a DEFAULT. Mutation: `GeneratedColumn` or
+/// `ColumnDefault` stored without the name's other characters, every INSERT
+/// fails, or the default is lost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tiberius_a_column_name_with_a_bracket_takes_rows() {
+    let s = start_with(true);
+    let mut c = connect(&s).await;
+    batch(&mut c, "CREATE TABLE [ck_m] ([K] int, [Va]]l] nvarchar(20), [N]]o] int NOT NULL DEFAULT (3))").await.unwrap();
+    batch(&mut c, "CREATE CLUSTERED INDEX [CX] ON [ck_m]([K])").await.unwrap();
+    batch(&mut c, "INSERT INTO [ck_m] ([K], [Va]]l]) VALUES (1, 'x')").await.unwrap();
+    assert_eq!(last(&mut c, "SELECT [K], [Va]]l], [N]]o] FROM [ck_m]").await, [["1", "x", "3"]]);
+    assert_eq!(last(&mut c, "SELECT [K] FROM [ck_m] WHERE [Va]]l] = 'X'").await, [["1"]]);
 }

@@ -358,7 +358,7 @@ fn statement_end(tokens: &[Token], start: usize) -> usize {
                             || (head == "CREATE" && prev == "AS")
                             // `CREATE VIEW v AS WITH c AS (…) SELECT …`: the
                             // view's query after its CTEs.
-                            || (head == "CREATE"
+                            || (matches!(head.as_str(), "CREATE" | "ALTER")
                                 && prev_op
                                 && (start + 1..j).any(|k| tokens[k].is_word("WITH") && tokens[k - 1].is_word("AS")))
                     }
@@ -10245,7 +10245,7 @@ fn rewrite_create_view(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<For
     }
     let (name, mut i) = table_name_at(&tokens, at + 1).ok_or_else(|| TsqlError::syntax("a view name was expected"))?;
     let shown = tokens[i - 1].ident().unwrap_or(&name).to_string();
-    if alter && !cx.env.database().views.contains(&name_key(&name)) {
+    if alter && !cx.env.database().views.contains(&name_key(&name).replace(' ', crate::core::sql_scan::SPACE_IN_NAME)) {
         return Err(TsqlError::new(208, format!("Invalid object name '{}'.", super::lex::decode_dots(&shown))));
     }
     let mut columns: Vec<String> = Vec::new();
@@ -10949,6 +10949,8 @@ mod tests {
             "REVOKE GRANT OPTION FOR UPDATE ON dbo.Customers FROM app CASCADE",
             "CREATE OR ALTER VIEW dbo.v AS SELECT 7 AS a",
             "CREATE VIEW dbo.v WITH SCHEMABINDING AS SELECT a FROM dbo.t",
+            "ALTER VIEW dbo.v AS WITH c AS (SELECT 1 AS a) SELECT a FROM c",
+            "CREATE OR ALTER VIEW dbo.v AS WITH c AS (SELECT 1 AS a), d AS (SELECT a FROM c) SELECT a FROM d",
         ] {
             assert_eq!(parse_batch(&lex(sql).unwrap()).unwrap().len(), 1, "{sql}");
         }

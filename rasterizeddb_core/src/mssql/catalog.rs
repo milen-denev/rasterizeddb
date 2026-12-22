@@ -877,13 +877,13 @@ pub(crate) fn server_view(
         "dm_exec_sessions" => {
             let id = |db: &str| databases.iter().find(|(n, _)| n.eq_ignore_ascii_case(db)).map_or(current.1, |(_, id)| *id);
             filled(
-                "session_id login_time host_name program_name client_version:integer client_interface_name security_id:bytea login_name nt_domain nt_user_name status cpu_time:integer memory_usage:integer total_elapsed_time:integer last_request_start_time last_request_end_time reads:bigint writes:bigint logical_reads:bigint is_user_process original_login_name database_id open_transaction_count transaction_isolation_level:integer",
+                "session_id login_time host_name program_name client_version:integer client_interface_name security_id:bytea login_name nt_domain nt_user_name status cpu_time:integer memory_usage:integer total_elapsed_time:integer last_request_start_time last_request_end_time reads:bigint writes:bigint logical_reads:bigint is_user_process original_login_name database_id open_transaction_count transaction_isolation_level:integer authenticating_database_id:integer",
                 x.sessions
                     .iter()
                     .map(|s| {
                         format!(
                             "({}, {}, {}, {}, CAST(NULL AS integer), CAST(NULL AS text), {}, {}, '', '', {}, CAST(NULL AS integer), CAST(NULL AS integer), CAST(NULL AS integer), \
-                             {}, CAST(NULL AS timestamp), CAST(NULL AS bigint), CAST(NULL AS bigint), CAST(NULL AS bigint), true, {}, {}, {}, 2)",
+                             {}, CAST(NULL AS timestamp), CAST(NULL AS bigint), CAST(NULL AS bigint), CAST(NULL AS bigint), true, {}, {}, {}, 2, 1)",
                             s.id,
                             stamp(Some(&s.started)),
                             text(s.host.as_deref()),
@@ -933,7 +933,7 @@ pub(crate) fn server_view(
                             "({id}, {id}, {}, {}, 'TSQL', CAST(NULL AS integer), 4, CAST(NULL AS text), 'SQL', 0, CAST(NULL AS integer), CAST(NULL AS integer), CAST(NULL AS timestamp), \
                              CAST(NULL AS timestamp), CAST(NULL AS integer), {}, {}, CAST(NULL AS text), CAST(NULL AS integer), CAST(NULL AS uuid), CAST(NULL AS uuid), CAST(NULL AS bytea))",
                             stamp(Some(&s.started)),
-                            if s.address.is_some() { "'TCP'" } else { "'Shared memory'" },
+                            if s.address.is_some() { "'TCP'" } else { "CAST(NULL AS text)" },
                             text(s.address.as_deref()),
                             s.port.map_or_else(|| "CAST(NULL AS integer)".to_string(), |p| p.to_string()),
                             id = s.id,

@@ -271,7 +271,25 @@ impl Wants {
     /// first words and is asked no more.
     fn of(lower: &str) -> Wants {
         let has = |words: &[&str]| words.iter().any(|w| lower.contains(w));
-        if !has(&["sys", "object_", "information_schema", "col_name", "ident_", "extendedprop", "sp_", "xp_"]) {
+        // A word that begins `prefix`, but for those `not` of the catalogue.
+        // One too many costs a read; one missed leaves the catalogue
+        // short, so the exceptions are listed and not the readers.
+        let word = |prefix: &str, not: &dyn Fn(&str) -> bool| {
+            let part = |c: char| c.is_ascii_alphanumeric() || c == '_';
+            lower.match_indices(prefix).any(|(at, _)| {
+                let rest = &lower[at..];
+                let end = rest.find(|c: char| !part(c)).unwrap_or(rest.len());
+                !lower[..at].ends_with(part) && !not(&rest[..end])
+            })
+        };
+        // `sys` and the old `sysobjects`; not `SYSDATETIME()` or a column
+        // `system_id`.
+        let reads = has(&["object_", "information_schema", "col_name", "ident_", "extendedprop", "xp_"])
+            || word("sys", &|w: &str| {
+                w.contains('_') || matches!(w, "sysdatetime" | "sysutcdatetime" | "sysdatetimeoffset" | "sysname" | "system")
+            })
+            || word("sp_", &|w: &str| matches!(w, "sp_executesql" | "sp_getapplock" | "sp_releaseapplock"));
+        if !reads {
             return Wants::default();
         }
         Wants {
@@ -363,6 +381,22 @@ async fn heard_attention(wire: &mut Wire) -> bool {
         heard = wire.attention() => heard.is_ok(),
         _ = std::future::ready(()) => false,
     }
+}
+
+/// A line of a definition as `sp_helptext` answers it: in rows of at most
+/// 255 UTF-16 units, the width of its column.
+fn text_rows(line: &str) -> Vec<String> {
+    let (mut rows, mut row, mut units) = (Vec::new(), String::new(), 0);
+    for c in line.chars() {
+        if units + c.len_utf16() > 255 {
+            rows.push(std::mem::take(&mut row));
+            units = 0;
+        }
+        units += c.len_utf16();
+        row.push(c);
+    }
+    rows.push(row);
+    rows
 }
 
 /// The line of `text` (from 1) that byte `at` is on.
@@ -1115,6 +1149,15 @@ impl Env for Scope<'_> {
         })
     }
     fn extras(&self) -> std::borrow::Cow<'_, Extras> {
+        // Not read for this text: a plain login sees nothing by them, never
+        // what `Extras::default` leaves open.
+        if !self.s.extras_wants.any && !self.s.login.superuser {
+            return std::borrow::Cow::Owned(Extras {
+                visible: Some(Default::default()),
+                defined: Some(Default::default()),
+                ..Extras::default()
+            });
+        }
         std::borrow::Cow::Borrowed(&self.s.extras)
     }
     fn connection_property(&self, name: &str) -> Value {
@@ -3269,7 +3312,7 @@ impl Session {
                         let secs = parts.iter().fold(0.0, |acc, p| acc * 60.0 + p);
                         // Until the time has passed, or the client cancels.
                         tokio::select! {
-                            _ = tokio::time::sleep(std::time::Duration::from_secs_f64(secs.min(3600.0))) => Ok(Flow::Next),
+                            _ = tokio::time::sleep(std::time::Duration::from_secs_f64(secs.max(0.0).min(3600.0))) => Ok(Flow::Next),
                             heard = self.wire.attention() => {
                                 heard?;
                                 self.attention = true;
@@ -3720,7 +3763,7 @@ impl Session {
                 self.no_object(object)
             });
         };
-        let rows = text.split_inclusive('\n').map(|l| vec![Some(l.to_string())]).collect();
+        let rows = text.split_inclusive('\n').flat_map(text_rows).map(|l| vec![Some(l)]).collect();
         self.send_rows(&[cursors::field("Text", 1043, 255 + 4)], rows);
         Ok(Flow::Next)
     }
@@ -4513,6 +4556,8 @@ impl Session {
                 tds::return_value(self.wire.reply(), ordinal, &name, oid, bytes.as_deref(), &mut frame);
                 self.wire.commit(frame);
             }
+            // Cancelled: the calls after it in the message do not run.
+            let more = more && !self.attention;
             let mut done = if failed { tds::DONE_ERROR } else { 0 };
             if more {
                 done |= tds::DONE_MORE;
@@ -5802,6 +5847,9 @@ impl Session {
         }
         let run = match bound {
             Ok(()) => {
+                // What its body reads of the catalogue, which the EXEC's own
+                // text does not say.
+                self.refresh_routines_for(&definition).await;
                 self.nest_level += 1;
                 self.scopes.push(LocalScope {
                     owns_temps: true,
@@ -6983,6 +7031,32 @@ mod tool_tests {
         assert!(Wants::of("select * from sys.columns").columns);
         assert!(Wants::of("exec sp_who2").sessions);
         assert!(Wants::of("select * from sys.database_principals").roles);
+        // Mutation: any text with `sys` or `sp_` in it a reader, which made
+        // an ordinary INSERT read the views and the permissions first.
+        for sql in [
+            "insert into t values (sysdatetime(), sysutcdatetime(), sysdatetimeoffset(), system_user)",
+            "select system_id, msys from t where wasp_1 = 2",
+            "exec sp_executesql n'select 1'",
+            "exec sp_getapplock @resource = 'r'",
+        ] {
+            assert_eq!(Wants::of(sql), Wants::default(), "{sql}");
+        }
+        // Mutation: `sys.` alone looked for, which leaves these without the
+        // views and the permissions.
+        for sql in ["select * from [sys].[views]", "select * from sys . views", "select * from sys/**/.views", "select * from sysobjects", "select * from master..sysobjects"] {
+            assert!(Wants::of(sql).views, "{sql}");
+        }
+    }
+
+    /// Mutation: a line sent whole, longer than its column says.
+    #[test]
+    fn a_definition_is_sent_in_rows_of_255() {
+        assert_eq!(text_rows("ab\n"), ["ab\n"]);
+        let line = "x".repeat(254) + "\u{1F600}" + &"y".repeat(300);
+        let rows = text_rows(&line);
+        assert!(rows.iter().all(|r| r.encode_utf16().count() <= 255), "{rows:?}");
+        assert_eq!(rows.concat(), line);
+        assert_eq!(rows.len(), 3);
     }
 
     /// Mutation: a leap day off by one.

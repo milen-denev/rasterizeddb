@@ -243,7 +243,8 @@ the engine lacks (assemblies, table types, partition functions, keys and
 certificates, audits, …) is there and has no rows. `partitions.rows` is the
 engine's estimate. A login that is not a superuser sees the views and checks
 of tables it has a privilege on, definitions it may read, and its own
-sessions; `dm_exec_connections` is error 300 to it.
+sessions; `dm_exec_connections` is error 300 to it. A transport the engine
+does not know is NULL there.
 
 The help procedures `sp_help`, `sp_helptext`, `sp_helpindex`, `sp_columns`,
 `sp_tables`, `sp_pkeys`, `sp_databases`, `sp_who`, `sp_who2`, `sp_spaceused`
