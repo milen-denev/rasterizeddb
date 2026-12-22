@@ -59,6 +59,7 @@ pub(crate) mod create_like;
 pub mod derived_pushdown;
 pub(crate) mod lateral;
 pub(crate) mod correlated;
+pub(crate) mod enum_order;
 pub(crate) mod outer_columns;
 pub(crate) mod table_column_lists;
 pub(crate) mod reg_casts;

@@ -1219,6 +1219,10 @@ const FILL_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 /// writes has to reach a disk.
 pub const TEMP_TABLE_PREFIX: &str = "__cte_";
 
+/// The prefix of a session's temporary table (`pgwire::temp_tables`), one of
+/// [`TEMP_TABLE_PREFIX`]'s that lives as long as its session.
+pub const SESSION_TABLE_PREFIX: &str = "__cte_tmp_";
+
 tokio::task_local! {
     /// Set while this module creates one of its own temporaries, and while a
     /// replica applies a peer's statements (the peer's temporaries arrive as
@@ -3898,6 +3902,28 @@ pub fn next_derived_table(sql: &str) -> Option<(usize, usize, String, String)> {
                 alias.to_string(),
             ));
         }
+    }
+    // After a comma, where it was left one (`subquery::comma_derived_tables`).
+    if !sql.contains(',') {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if bytes[i] == b'('
+            && crate::core::sql_scan::starts_with_keyword(sql[i + 1..].trim_start(), "SELECT")
+            && crate::core::rql::subquery::after_comma_in_from_list(sql, i)
+        {
+            // Read as the one derived table of its own FROM.
+            let (start, end, inner, alias) = next_derived_table(&format!("FROM {}", &sql[i..]))?;
+            let shift = "FROM ".len();
+            return Some((i + start - shift, i + end - shift, inner, alias));
+        }
+        i += 1;
     }
     None
 }
