@@ -11445,15 +11445,11 @@ pub static EXTREMUM_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 ///
 /// Not an `async fn`, and boxed once: the retry loops box every attempt, and
 /// an `async fn` wrapper boxed the statement's future a second time.
-///
-/// The box hides the future's type: spelled out, the statement path nests so
-/// deep that a program that spawns a statement on an embedded database passes
-/// the compiler's default recursion limit when it proves the future `Send`.
 fn execute_attempt(
     query: QueryPurpose,
     database: Arc<Database>,
     tx: TxId,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send>> {
+) -> std::pin::Pin<Box<impl std::future::Future<Output = Vec<u8>>>> {
     let scoped = write_reads_first(&query) && !crate::core::rql::statement_snapshot::in_write_scope();
     let attempt = execute_with_context(query, database, 0, tx);
     Box::pin(if scoped {
@@ -25875,16 +25871,24 @@ fn defers_kv_commits(query: &QueryPurpose) -> bool {
 /// [`execute_with_sync`] inside its owner scope.
 async fn execute_autocommit(query: QueryPurpose, database: Arc<Database>, wait: bool) -> Vec<u8> {
     if !defers_kv_commits(&query) {
-        return Box::pin(execute_autocommit_body(query, database, wait)).await;
+        return execute_autocommit_boxed(query, database, wait).await;
     }
     // The commit settles the queue before the outcome; this settles whatever
     // a failed or rowless statement left in it.
     let (response, settled) =
-        crate::core::storage_providers::defer_kv_commits(Box::pin(execute_autocommit_body(query, database, wait))).await;
+        crate::core::storage_providers::defer_kv_commits(execute_autocommit_boxed(query, database, wait)).await;
     if let Err(e) = settled {
         error!("A statement's key/value rows could not be stored after it ended: {e}");
     }
     response
+}
+
+/// [`execute_autocommit_body`] in its box, its type hidden: spelled out, the statement path
+/// nests so deep that a program that spawns a statement on an embedded
+/// database passes the compiler's default recursion limit when it proves the
+/// future `Send`.
+fn execute_autocommit_boxed(query: QueryPurpose, database: Arc<Database>, wait: bool) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send>> {
+    Box::pin(execute_autocommit_body(query, database, wait))
 }
 
 async fn execute_autocommit_body(query: QueryPurpose, database: Arc<Database>, wait: bool) -> Vec<u8> {
@@ -26720,13 +26724,13 @@ pub async fn execute_in_txn(query: QueryPurpose, database: Arc<Database>, tx: Tx
 
 async fn execute_in_txn_inner(query: QueryPurpose, database: Arc<Database>, tx: TxId) -> Vec<u8> {
     if !defers_kv_commits(&query) {
-        return Box::pin(execute_in_txn_body(query, database, tx)).await;
+        return execute_in_txn_boxed(query, database, tx).await;
     }
     // Settled as the statement ends, so a block's COMMIT finds its rows
     // stored. A failure fails the statement: the block cannot commit rows
     // the store does not hold.
     let (response, settled) =
-        crate::core::storage_providers::defer_kv_commits(Box::pin(execute_in_txn_body(query, database, tx))).await;
+        crate::core::storage_providers::defer_kv_commits(execute_in_txn_boxed(query, database, tx)).await;
     match settled {
         Ok(()) => response,
         Err(e) => {
@@ -26765,6 +26769,14 @@ fn writes_at_most_one_row(database: &Database, sql: &str) -> bool {
         .referencing_keys(&view.schema().name)
         .iter()
         .all(|(_, fk)| !deletes && !one.set_words.iter().any(|word| fk.has_parent_column(word)))
+}
+
+/// [`execute_in_txn_body`] in its box, its type hidden: spelled out, the statement path
+/// nests so deep that a program that spawns a statement on an embedded
+/// database passes the compiler's default recursion limit when it proves the
+/// future `Send`.
+fn execute_in_txn_boxed(query: QueryPurpose, database: Arc<Database>, tx: TxId) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send>> {
+    Box::pin(execute_in_txn_body(query, database, tx))
 }
 
 async fn execute_in_txn_body(query: QueryPurpose, database: Arc<Database>, tx: TxId) -> Vec<u8> {
