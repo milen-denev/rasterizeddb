@@ -900,7 +900,7 @@ impl Parser {
             let with = self.next()?.is_kw("WITH");
             self.expect_kw("TIME")?;
             self.expect_kw("ZONE")?;
-            if name != "TIMESTAMP" || !modifiers.is_empty() {
+            if !(name == "TIMESTAMP" || name == "TIME" && !with) || !modifiers.is_empty() {
                 return Err(format!("{name} with or without time zone"));
             }
             if with {
@@ -951,6 +951,11 @@ impl Parser {
                     "DATE" | "TIMESTAMP" if matches!(self.peek(), Some(Tok::Str(_))) => {
                         let Tok::Str(s) = self.next()? else { unreachable!() };
                         return Ok(Expr::Literal(if up == "DATE" { Literal::Date(s) } else { Literal::Timestamp(s) }));
+                    }
+                    "TIME" if matches!(self.peek(), Some(Tok::Str(_))) => {
+                        let Tok::Str(s) = self.next()? else { unreachable!() };
+                        let ty = TypeName { name: up, modifiers: Vec::new() };
+                        return Ok(Expr::Cast { expr: Expr::Literal(Literal::Str(s)).boxed(), ty });
                     }
                     "INTERVAL" => return self.interval(),
                     "CURRENT_DATE" | "CURRENT_TIMESTAMP" | "LOCALTIMESTAMP" if !self.peek().is_some_and(|t| t.is_sym("(")) => {

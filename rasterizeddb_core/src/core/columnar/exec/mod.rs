@@ -903,6 +903,7 @@ fn to_literal(s: &Scalar, ty: Ty, db: &DbType) -> Expr {
                 value::Raw::Cidr => crate::core::value_codec::format_cidr(b).unwrap_or_default(),
                 value::Raw::Mac | value::Raw::Mac8 => crate::core::pg_types::format_macaddr(b),
                 value::Raw::Bytea => crate::core::value_codec::format_bytea(b),
+                value::Raw::Time => crate::core::pg_types::format_time(b).unwrap_or_default(),
                 value::Raw::Numeric => {
                     crate::core::rql::wide_numeric::read_cell(b, None).map(|v| v.to_text()).unwrap_or_default()
                 }
@@ -916,6 +917,7 @@ fn to_literal(s: &Scalar, ty: Ty, db: &DbType) -> Expr {
             value::Raw::Mac => "MACADDR",
             value::Raw::Mac8 => "MACADDR8",
             value::Raw::Bytea => "BYTEA",
+            value::Raw::Time => "TIME",
             value::Raw::Numeric => "NUMERIC",
         };
         return Expr::Cast { expr: Box::new(Expr::Literal(l)), ty: TypeName { name: name.into(), modifiers: Vec::new() } };

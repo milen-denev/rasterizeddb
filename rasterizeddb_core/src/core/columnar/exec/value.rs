@@ -64,8 +64,8 @@ pub enum Ty {
     /// which order as the values do (`value_codec`).
     Raw(Raw),
     /// A stored value whose bytes do not tell which of two is the greater,
-    /// nor always whether they are equal (an array, `jsonb`, a range: the
-    /// same value may be written in several ways). The engine shows it,
+    /// nor always whether they are equal (an array, `jsonb`, a range, an
+    /// `interval`: the same value may be written in several ways). The engine shows it,
     /// carries it and tells whether it is NULL; what would look inside it is
     /// refused ([`super::plan::sound`]), and the row executor's.
     Opaque,
@@ -83,6 +83,9 @@ pub enum Raw {
     /// order as PostgreSQL's `byteacmp` does, byte by byte and then the
     /// shorter first.
     Bytea,
+    /// `time`: the microseconds since midnight, eight bytes with the highest
+    /// first, and never negative, so that their bytes order as they do.
+    Time,
     /// A stored NUMERIC cell passed through as it is, past 38 digits too
     /// (`wide_numeric`): only a plain read of a table's columns plans it
     /// (`mod::plain_read`), as its bytes do not order as its values do.
@@ -98,6 +101,7 @@ impl Raw {
             Raw::Mac => DbType::MACADDR,
             Raw::Mac8 => DbType::MACADDR8,
             Raw::Bytea => DbType::BYTEA,
+            Raw::Time => DbType::TIME,
             Raw::Numeric => DbType::DECIMAL,
         }
     }
@@ -113,6 +117,7 @@ impl Raw {
             Raw::Mac8 => crate::core::pg_types::parse_macaddr::<8>(text).map(|b| b.to_vec()),
             // (Not trimmed: `' ab '` is four bytes.)
             Raw::Bytea => None,
+            Raw::Time => crate::core::pg_types::parse_time(text).map(|t| t.to_be_bytes().to_vec()),
             Raw::Numeric => crate::core::value_codec::own_scale_cell_any(text),
         }
     }
@@ -160,6 +165,7 @@ pub fn ty_of(db: &DbType) -> Option<Ty> {
         DbType::MACADDR => Ty::Raw(Raw::Mac),
         DbType::MACADDR8 => Ty::Raw(Raw::Mac8),
         DbType::BYTEA => Ty::Raw(Raw::Bytea),
+        DbType::TIME => Ty::Raw(Raw::Time),
         DbType::ARRAY
         | DbType::ARRAYOF(_)
         | DbType::JSONB
@@ -176,19 +182,18 @@ pub fn ty_of(db: &DbType) -> Option<Ty> {
         | DbType::NUMRANGE
         | DbType::TSRANGE
         | DbType::TSTZRANGE
-        | DbType::DATERANGE => Ty::Opaque,
-        DbType::I128
-        | DbType::U64
-        | DbType::U128
-        | DbType::JSON
+        | DbType::DATERANGE
         | DbType::INTERVAL
-        | DbType::TIME
         | DbType::TIMETZ
         | DbType::POINT
         | DbType::LINE
         | DbType::LSEG
         | DbType::BOX
-        | DbType::CIRCLE
+        | DbType::CIRCLE => Ty::Opaque,
+        DbType::I128
+        | DbType::U64
+        | DbType::U128
+        | DbType::JSON
         | DbType::UNKNOWN
         | DbType::NULL
         | DbType::START
@@ -1082,6 +1087,12 @@ pub fn from_chunk(col: &crate::core::columnar::chunk::Column, class: Class, ty: 
                 })
                 .collect(),
         ),
+        // A time is stored as a number: as the bytes of its cell.
+        (CData::Int(v), Ty::Raw(Raw::Time)) => {
+            let mut bytes = Vec::with_capacity(n * 8);
+            v.iter().for_each(|x| types::from_int(*x, 8, true, &mut bytes));
+            Data::Str(StrVec::plain((0..=n as u32).map(|i| i * 8).collect(), bytes))
+        }
         (CData::Fixed { width, bytes }, Ty::F64) => {
             let w = *width as usize;
             Data::F64(

@@ -1053,6 +1053,7 @@ fn cast_named(b: BE, t: &TypeName) -> Result<BE, String> {
         "MACADDR" => (Ty::Raw(Raw::Mac), DbType::MACADDR),
         "MACADDR8" => (Ty::Raw(Raw::Mac8), DbType::MACADDR8),
         "BYTEA" => (Ty::Raw(Raw::Bytea), DbType::BYTEA),
+        "TIME" => (Ty::Raw(Raw::Time), DbType::TIME),
         n => return Err(format!("cast to {n}")),
     };
     if !t.modifiers.is_empty() {
@@ -1358,6 +1359,7 @@ fn scalar_text(s: &Scalar, ty: Ty, db: DbType) -> String {
             Raw::Cidr => crate::core::value_codec::format_cidr(b).unwrap_or_default(),
             Raw::Mac | Raw::Mac8 => crate::core::pg_types::format_macaddr(b),
             Raw::Bytea => crate::core::value_codec::format_bytea(b),
+            Raw::Time => crate::core::pg_types::format_time(b).unwrap_or_default(),
             Raw::Numeric => crate::core::rql::wide_numeric::read_cell(b, None).map(|v| v.to_text()).unwrap_or_default(),
         },
         (Scalar::Str(b), _) => String::from_utf8_lossy(b).into_owned(),

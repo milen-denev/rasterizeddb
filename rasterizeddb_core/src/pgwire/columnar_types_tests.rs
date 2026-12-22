@@ -254,3 +254,76 @@ async fn one_column_only_partition_answers_as_the_others() {
     assert!(e.contains("0A000"), "{e}");
     assert_eq!(shown(&db, &mut s, "SELECT count(*) FROM pp").await, "4");
 }
+
+const CLOCK: &str = "id int, tm time, tz timetz, iv interval, p point, l line, s lseg, b box, c circle";
+const CLOCK_ROWS: [&str; 5] = [
+    "(1, '10:00', '10:00+02', '1 day', '(1,2)', '{1,2,3}', '[(0,0),(1,1)]', '((0,0),(1,1))', '<(0,0),1>')",
+    "(2, '11:00', '08:00+00', '02:00:00', '(1.5,-2)', '{1,0,3}', '[(0,0),(2,1)]', '((0,0),(2,1))', '<(1,0),2>')",
+    "(3, '09:00', '00:00-05', '1 mon', NULL, NULL, NULL, NULL, NULL)",
+    "(4, NULL, NULL, NULL, '(0,0)', '{0,1,0}', '[(3,3),(1,1)]', '((5,5),(1,1))', '<(3,4),5>')",
+    "(5, '23:59:59.5', '23:00+00', '01:30:00', NULL, NULL, NULL, NULL, NULL)",
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn times_intervals_and_shapes_are_read() {
+    everywhere(
+        CLOCK,
+        &CLOCK_ROWS,
+        &[
+            ("SELECT id, tm, tz, iv FROM t ORDER BY id", "1|10:00:00|10:00:00+02|1 day / 2|11:00:00|08:00:00+00|02:00:00 / 3|09:00:00|00:00:00-05|1 mon / 4||| / 5|23:59:59.5|23:00:00+00|01:30:00"),
+            (
+                "SELECT id, p, l, s, b, c FROM t WHERE id < 5 ORDER BY id",
+                "1|(1,2)|{1,2,3}|[(0,0),(1,1)]|(1,1),(0,0)|<(0,0),1> / 2|(1.5,-2)|{1,0,3}|[(0,0),(2,1)]|(2,1),(0,0)|<(1,0),2> / 3||||| / 4|(0,0)|{0,1,0}|[(3,3),(1,1)]|(5,5),(1,1)|<(3,4),5>",
+            ),
+            ("SELECT id FROM t WHERE tm > '09:30' ORDER BY id", "1 / 2 / 5"),
+            ("SELECT id FROM t WHERE tm >= TIME '10:00' AND tm < '23:59:59.6'::time ORDER BY id", "1 / 2 / 5"),
+            ("SELECT id FROM t WHERE tm = '11:00' OR tm IS NULL ORDER BY id", "2 / 4"),
+            ("SELECT id FROM t WHERE tm IN ('10:00', '09:00:00', '12:00') ORDER BY id", "1 / 3"),
+            ("SELECT id, tm FROM t ORDER BY tm, id", "3|09:00:00 / 1|10:00:00 / 2|11:00:00 / 5|23:59:59.5 / 4|"),
+            ("SELECT min(tm), max(tm), count(tm), count(DISTINCT tm) FROM t", "09:00:00|23:59:59.5|4|4"),
+            ("SELECT tm, count(*) FROM t GROUP BY tm ORDER BY tm DESC", "|1 / 23:59:59.5|1 / 11:00:00|1 / 10:00:00|1 / 09:00:00|1"),
+            ("SELECT x.id, y.id FROM t x JOIN t y ON x.tm = y.tm ORDER BY 1", "1|1 / 2|2 / 3|3 / 5|5"),
+            ("SELECT id, tm::text || 'h' FROM t WHERE id < 3 ORDER BY id", "1|10:00:00h / 2|11:00:00h"),
+            ("SELECT id FROM t WHERE tm = (SELECT max(tm) FROM t)", "5"),
+            ("SELECT min(iv), max(iv), min(tz), max(tz) FROM t", "01:30:00|1 mon|00:00:00-05|23:00:00+00"),
+            ("SELECT id FROM t WHERE iv = '1 day' ORDER BY id", "1"),
+            ("SELECT id FROM t WHERE iv > '2 days' ORDER BY id", "3"),
+            ("SELECT id FROM t ORDER BY iv, id", "5 / 2 / 1 / 3 / 4"),
+            ("SELECT count(iv), count(p), count(*) FROM t", "4|3|5"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_by_a_time_takes_the_rows_of_that_time() {
+    deletes(
+        CLOCK,
+        &CLOCK_ROWS,
+        &[
+            ("tm > '09:30'", 3, false),
+            ("tm = '11:00'", 1, false),
+            ("tm <> '11:00'", 3, false),
+            ("tm NOT IN ('11:00', '09:00')", 2, false),
+            ("tm IS NULL", 1, false),
+            ("iv > '2 days'", 1, true),
+            ("iv IS NOT NULL AND id > 1", 3, false),
+        ],
+    )
+    .await;
+}
+
+/// The view over a settling table's two sides reads both with one type.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settled_rows_time_and_interval_are_read_beside_the_rest() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE SETTLING TABLE st (id bigint PRIMARY KEY, done boolean NOT NULL, tm time, iv interval) SETTLE WHEN (done)").await;
+    ok(&db, &mut s, "INSERT INTO st VALUES (1, true, '10:00', '1 day'), (2, false, '11:00', '02:00:00'), (3, true, '09:00', '1 mon'), (4, false, NULL, NULL)").await;
+    let all = "1|10:00:00|1 day / 2|11:00:00|02:00:00 / 3|09:00:00|1 mon / 4||";
+    assert_eq!(shown(&db, &mut s, "SELECT id, tm, iv FROM st_all ORDER BY id").await, all);
+    ok(&db, &mut s, "SETTLE TABLE st").await;
+    assert_eq!(shown(&db, &mut s, "SELECT count(*) FROM st_settled").await, "2");
+    assert_eq!(shown(&db, &mut s, "SELECT id, tm, iv FROM st_all ORDER BY id").await, all);
+    assert_eq!(shown(&db, &mut s, "SELECT id FROM st_all WHERE tm > '09:30' ORDER BY id").await, "1 / 2");
+}
