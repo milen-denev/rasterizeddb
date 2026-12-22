@@ -20,8 +20,8 @@ pub enum More {
     Sketch(Vec<Sketch>),
     /// Each group's pairs: n, Σx, Σy, Sxx, Syy, Sxy (Youngs and Cramer's).
     Pairs(Vec<[f64; 6]>),
-    /// Each group's text so far, and the delimiter.
-    Texts(Vec<Option<Vec<u8>>>, Vec<u8>),
+    /// Each group's text so far, the delimiter, and the bytes of all of them.
+    Texts(Vec<Option<Vec<u8>>>, Vec<u8>, usize),
     /// Each group's bits so far (`None` before its first value), and how
     /// they combine.
     Bits(Vec<Option<i64>>, BitOp),
@@ -108,7 +108,7 @@ impl More {
             AggF::Pick { max } => More::Pick(Pick { max, ..Default::default() }),
             AggF::Approx => More::Sketch(Vec::new()),
             AggF::Pair(_) => More::Pairs(Vec::new()),
-            AggF::StringAgg(ref d) => More::Texts(Vec::new(), d.clone()),
+            AggF::StringAgg(ref d) => More::Texts(Vec::new(), d.clone(), 0),
             AggF::Bits(op) => More::Bits(Vec::new(), op),
             _ => return None,
         })
@@ -137,7 +137,7 @@ impl More {
             }
             More::Pairs(v) => v.capacity() * 48,
             More::Bits(v, _) => v.capacity() * 16,
-            More::Texts(v, _) => v.iter().map(|t| t.as_ref().map_or(0, |t| t.capacity()) + 24).sum(),
+            More::Texts(v, _, n) => v.capacity() * 24 + n,
         }
     }
 
@@ -152,7 +152,7 @@ impl More {
             }
             More::Sketch(v) => v.resize_with(n, Sketch::default),
             More::Pairs(v) => v.resize(n, [0.0; 6]),
-            More::Texts(v, _) => v.resize(n, None),
+            More::Texts(v, ..) => v.resize(n, None),
             More::Bits(v, _) => v.resize(n, None),
         }
     }
@@ -175,11 +175,13 @@ impl More {
                     }
                 }
             }
-            More::Texts(v, d) => {
+            More::Texts(v, d, n) => {
                 for (i, g) in gid.iter().enumerate() {
                     if let Scalar::Str(t) = arg.scalar(i) {
+                        *n += t.len();
                         match &mut v[*g as usize] {
                             Some(held) => {
+                                *n += d.len();
                                 held.extend_from_slice(d);
                                 held.extend_from_slice(&t);
                             }
@@ -226,11 +228,13 @@ impl More {
                     }
                 }
             }
-            (More::Texts(a, d), More::Texts(b, _)) => {
+            (More::Texts(a, d, n), More::Texts(b, ..)) => {
                 for (t, f) in to.iter().zip(from) {
                     let Some(more) = &b[*f as usize] else { continue };
+                    *n += more.len();
                     match &mut a[*t as usize] {
                         Some(held) => {
+                            *n += d.len();
                             held.extend_from_slice(d);
                             held.extend_from_slice(more);
                         }
@@ -267,7 +271,7 @@ impl More {
                 }
                 Ok(b.finish())
             }
-            More::Texts(v, _) => {
+            More::Texts(v, ..) => {
                 let mut b = ColBuilder::new(spec.ty, spec.db.clone(), v.len());
                 v.into_iter().for_each(|t| b.push(&t.map_or(Scalar::Null, Scalar::Str)));
                 Ok(b.finish())
@@ -459,7 +463,14 @@ impl Values {
             if self.groups > 1 { by_group(&self.gid, self.groups) } else { (Vec::new(), vec![0, self.v.len()]) };
         let mut out = ColBuilder::new(spec.ty, spec.db.clone(), self.groups);
         // The groups' values one after another.
-        let v = if self.groups > 1 { self.v.picked(&order) } else { self.v };
+        let v = if self.groups > 1 {
+            let v = self.v.picked(&order);
+            // (Not both at once for as long as the sorts below take.)
+            drop(self.v);
+            v
+        } else {
+            self.v
+        };
         match v {
             Held::I(mut v) => {
                 for w in ends.windows(2).take(self.groups) {
