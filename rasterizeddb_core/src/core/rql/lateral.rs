@@ -664,15 +664,8 @@ fn inner_join_equalities(from_text: &str) -> Vec<((String, String), (String, Str
             .min()
             .unwrap_or(from_text.len());
         let cond = &from_text[on + 2..end];
-        let cond_upper = cond.to_ascii_uppercase();
-        let mut pieces = Vec::new();
-        let mut from = 0;
-        while let Some(and) = find_keyword(&cond_upper, "AND", from) {
-            pieces.push(&cond[from..and]);
-            from = and + 3;
-        }
-        pieces.push(&cond[from..]);
-        for piece in pieces {
+        // One beside an `OR` is not true of every row the join makes.
+        for piece in crate::core::rql::join::split_conjuncts(cond) {
             let piece = piece.trim().trim_start_matches('(').trim_end_matches(')').trim();
             let Some((l, r)) = piece.split_once('=') else { continue };
             if l.ends_with(['<', '>', '!']) || r.starts_with('=') {

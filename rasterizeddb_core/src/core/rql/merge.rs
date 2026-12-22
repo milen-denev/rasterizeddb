@@ -150,7 +150,7 @@ fn parse(text: &str) -> Result<Merge, Refusal> {
         return Err(syntax("expected a source"));
     }
     let source_alias = source_alias(&source).ok_or_else(|| ("42601", "the MERGE source needs an alias here".to_string()))?;
-    let first_when = find_keyword(text, "WHEN", on).ok_or_else(|| syntax("expected WHEN"))?;
+    let first_when = crate::core::rql::join::find_outside_case(text, "WHEN", on).ok_or_else(|| syntax("expected WHEN"))?;
     let on_cond = text[on + 2..first_when].trim().to_string();
     let returning_at = find_keyword(text, "RETURNING", first_when);
     let clauses_text = &text[first_when..returning_at.unwrap_or(text.len())];
@@ -201,7 +201,7 @@ fn clause(text: &str) -> Result<WhenClause, Refusal> {
     } else {
         return Err(syntax("expected MATCHED or NOT MATCHED"));
     };
-    let then = find_keyword(rest, "THEN", 0).ok_or_else(|| syntax("expected THEN"))?;
+    let then = crate::core::rql::join::find_outside_case(rest, "THEN", 0).ok_or_else(|| syntax("expected THEN"))?;
     let head = rest[..then].trim();
     let condition = if head.is_empty() {
         None

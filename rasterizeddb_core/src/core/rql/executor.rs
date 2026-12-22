@@ -1564,6 +1564,10 @@ fn integer_key(column: &crate::core::row::row::Column) -> Option<u64> {
 /// them, and `AND` (or nothing) on each side of it. `None` otherwise, and
 /// when nothing is left.
 pub(crate) fn rest_of_conjunction(filter: &str, term: std::ops::Range<usize>) -> Option<String> {
+    // A condition of a `CASE` is not one of the filter's.
+    if crate::core::rql::join::in_a_case(filter, term.start) {
+        return None;
+    }
     let bytes = filter.as_bytes();
     let word = |at: usize, w: &[u8]| {
         bytes.len() >= at + w.len()
@@ -2276,7 +2280,7 @@ pub(crate) fn exists_over_set_operation(sql: &str) -> Option<String> {
         let mut parts: Vec<String> = Vec::with_capacity(branches.len());
         let mut readable = true;
         for branch in &branches {
-            let branch = branch.trim().trim_start_matches('(').trim_end_matches(')').trim();
+            let branch = crate::core::rql::join::strip_enclosing_parens(branch);
             if !crate::core::sql_scan::starts_with_keyword(branch, "SELECT") {
                 readable = false;
                 break;
@@ -9945,13 +9949,9 @@ async fn delete_using_join(
     let recheck = terms
         .filter(|t| !t.is_empty())
         .map(|terms| pad_varying_beside_padded(terms, table, target_alias, source_clause, database));
-    let recheck_text = recheck.as_ref().map(|terms| terms.join(" AND "));
-    let recheck_refs = recheck_text
-        .as_deref()
-        .map(|t| qualified_refs(t, &source_aliases(source_clause)))
-        .unwrap_or_default();
+    let (recheck_text, recheck_refs) = recheck_of(recheck, target_alias, &target_columns, source_clause);
     let mut projection: Vec<String> = key.names().map(|k| format!("{}.{}", target_alias, k)).collect();
-    projection.extend(recheck_refs.iter().cloned());
+    projection.extend(recheck_refs.iter().map(|(_, value)| value.clone()));
     let joined_returning = returning.and_then(|r| JoinedReturning::of(r.trim(), source_clause, database));
     let returning_at = projection.len();
     if let Some(joined) = &joined_returning {
@@ -10004,7 +10004,7 @@ async fn delete_using_join(
         let recheck = match &recheck_text {
             Some(text) => {
                 let mut bindings: Vec<(String, String)> = Vec::with_capacity(recheck_refs.len());
-                for (offset, reference) in recheck_refs.iter().enumerate() {
+                for (offset, (reference, _)) in recheck_refs.iter().enumerate() {
                     let carried = row
                         .columns
                         .get(width + offset)
@@ -10235,14 +10235,11 @@ async fn update_from_join(
     let target_columns: Vec<String> = target_schema.iter().filter(|f| !f.is_deleted).map(|f| f.name.clone()).collect();
     let (terms, shared) =
         shared_terms(recheck_terms(&join_condition, target_alias, &target_columns), table, target_alias, source_clause);
-    let recheck_text = terms
+    let recheck = terms
         .filter(|t| !t.is_empty())
-        .map(|terms| pad_varying_beside_padded(terms, table, target_alias, source_clause, database).join(" AND "));
-    let recheck_refs = recheck_text
-        .as_deref()
-        .map(|t| qualified_refs(t, &source_aliases(source_clause)))
-        .unwrap_or_default();
-    projection.extend(recheck_refs.iter().cloned());
+        .map(|terms| pad_varying_beside_padded(terms, table, target_alias, source_clause, database));
+    let (recheck_text, recheck_refs) = recheck_of(recheck, target_alias, &target_columns, source_clause);
+    projection.extend(recheck_refs.iter().map(|(_, value)| value.clone()));
     let joined_returning = returning.and_then(|r| JoinedReturning::of(r.trim(), source_clause, database));
     let returning_at = projection.len();
     if let Some(joined) = &joined_returning {
@@ -10425,7 +10422,7 @@ async fn update_from_join(
         let recheck = match &recheck_text {
             Some(text) => {
                 let mut bindings: Vec<(String, String)> = Vec::with_capacity(recheck_refs.len());
-                for (offset, reference) in recheck_refs.iter().enumerate() {
+                for (offset, (reference, _)) in recheck_refs.iter().enumerate() {
                     bindings.push((reference.clone(), literal_at(recheck_at + offset)?));
                 }
                 Some(substitute_outer_refs(&strip_qualifier(text, target_alias), &bindings))
@@ -11242,17 +11239,84 @@ fn recheck_terms(
     if upper.contains(" BETWEEN ") {
         return None;
     }
-    let target = [target_alias.to_string()];
     Some(
         crate::core::rql::join::split_conjuncts(condition)
             .into_iter()
-            .filter(|term| {
-                !qualified_refs(term, &target).is_empty() || bare_words(term).iter().any(|w| {
-                    target_columns.iter().any(|c| c.eq_ignore_ascii_case(w))
-                })
-            })
+            .filter(|term| reads_the_target(term, target_alias, target_columns))
             .collect(),
     )
+}
+
+/// The relation the parts [`source_parts`] takes out are written as columns of.
+const SOURCE_PARTS: &str = "__rdb_part";
+
+/// The recheck of a joined write as one condition, and what each reference
+/// in it stands for: a value the join carries out for each row.
+fn recheck_of(
+    terms: Option<Vec<String>>,
+    target_alias: &str,
+    target_columns: &[String],
+    source_clause: &str,
+) -> (Option<String>, Vec<(String, String)>) {
+    let Some(terms) = terms else { return (None, Vec::new()) };
+    let mut parts: Vec<String> = Vec::new();
+    let terms: Vec<String> = terms.iter().map(|t| source_parts(t, target_alias, target_columns, &mut parts)).collect();
+    let text = crate::core::rql::join::all_of(&terms);
+    let mut refs: Vec<(String, String)> =
+        qualified_refs(&text, &source_aliases(source_clause)).into_iter().map(|r| (r.clone(), r)).collect();
+    refs.extend(
+        parts.into_iter().enumerate().map(|(n, part)| (format!("{SOURCE_PARTS}.p{n}"), format!("CASE WHEN {part} THEN 1 ELSE 0 END"))),
+    );
+    (Some(text), refs)
+}
+
+/// `term`, an `AND` or an `OR` of several conditions, with each of them that
+/// reads nothing of the target taken out into `parts`: the join has its
+/// answer, which the write is given as `1 = 1` or `0 = 1`. Written out in the
+/// write, `t.a = s.id OR t.b = 1 AND s.flag` was `… AND TRUE`, which a scan's
+/// condition cannot be, and a bare column of the source named nothing there.
+/// A condition alone is left as it is.
+fn source_parts(term: &str, target_alias: &str, target_columns: &[String], parts: &mut Vec<String>) -> String {
+    use crate::core::rql::join::{split_conjuncts, split_top_level_or, strip_enclosing_parens};
+    let inner = strip_enclosing_parens(term);
+    let mut each = |of: Vec<String>, word: &str| {
+        let each: Vec<String> = of
+            .iter()
+            .map(|part| {
+                let alone = strip_enclosing_parens(part);
+                if split_top_level_or(alone).len() > 1 || split_conjuncts(alone).len() > 1 {
+                    return source_parts(part, target_alias, target_columns, parts);
+                }
+                if reads_the_target(alone, target_alias, target_columns)
+                    || crate::core::sql_scan::contains_ignore_ascii_case(alone, b"SELECT")
+                {
+                    return part.clone();
+                }
+                // Asked again it answers anew: it held when the join asked.
+                if crate::core::rql::replicated_values::calls_volatile(alone) || crate::core::rql::generated::moves_a_sequence(alone) {
+                    return "1 = 1".to_string();
+                }
+                parts.push(alone.to_string());
+                format!("{SOURCE_PARTS}.p{} = 1", parts.len() - 1)
+            })
+            .collect();
+        format!("({})", each.join(word))
+    };
+    let branches = split_top_level_or(inner);
+    if branches.len() > 1 {
+        return each(branches, " OR ");
+    }
+    let conjuncts = split_conjuncts(inner);
+    if conjuncts.len() > 1 {
+        return each(conjuncts, " AND ");
+    }
+    term.to_string()
+}
+
+/// Whether `term` reads a column of a write's target, by its alias or bare.
+fn reads_the_target(term: &str, target_alias: &str, target_columns: &[String]) -> bool {
+    !qualified_refs(term, &[target_alias.to_string()]).is_empty()
+        || bare_words(term).iter().any(|w| target_columns.iter().any(|c| c.eq_ignore_ascii_case(w)))
 }
 
 /// The unqualified identifiers in `text`, outside quotes, that are not a

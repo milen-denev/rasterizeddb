@@ -219,3 +219,83 @@ async fn and_binds_tighter_than_or_in_a_join() {
         }
     }
 }
+
+/// What the review of the rule above found beside it: an anti-join taken for
+/// a condition that only ends in one, a string's spaces, a lateral body's
+/// `OR`, what a `CASE` holds, and a joined write's condition on its source
+/// alone. PostgreSQL 18's answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn conditions_beside_an_or_and_inside_a_case() {
+    let server = TestServer::start().await.expect("server should start");
+    let pool = server.connect_sqlx().await.expect("should connect");
+    for sql in [
+        "create table d(id int primary key, a int, b int, s text)",
+        "create table o(id int primary key, x int, t text, g bool, note text)",
+        "create table e(id int primary key, d int)",
+        "insert into d values (1,1,0,'q'),(2,2,1,'z'),(3,1,0,'z'),(4,9,1,'q')",
+        "insert into o values (1,1,'q',true,'x  y'),(2,2,'z',false,'x y'),(3,7,null,null,null)",
+        "insert into e values (1,1),(2,2),(3,4)",
+    ] {
+        sqlx::raw_sql(sql).execute(&pool).await.expect(sql);
+    }
+    let cases: &[(&str, &[&str])] = &[
+        ("select d.id, o.id from d left join o on o.id = d.a where d.b = 1 or o.id is null order by 1,2", &["2|2", "4|NULL"]),
+        ("select d.id, o.id from d left join o on o.id = d.a where not o.id is null order by 1,2", &["1|1", "2|2", "3|1"]),
+        ("select d.id, o.id from d left join o on o.id = d.a where o.id is null order by 1,2", &["4|NULL"]),
+        ("select d.id, o.id from d left join o on o.id = d.a and o.x = 2 where d.s = 'q' and o.id is null or d.id = 3 order by 1,2", &["1|NULL", "3|NULL", "4|NULL"]),
+        ("select d.id, o.id from d join o on (o.id = d.a and o.note = 'x  y') or (o.id = d.a and o.note = 'zz') order by 1,2", &["1|1", "3|1"]),
+        ("select d.id, o.id from d join o on (o.note = 'x  y' and d.b = 0) or (o.note = 'x  y' and d.b = 1) order by 1,2", &["1|1", "2|1", "3|1", "4|1"]),
+        ("select d.id, l.x from d left join lateral (select o.x from o join e on e.id = o.id and e.d = d.id or o.id = 3 order by o.x limit 1) l on true order by 1", &["1|1", "2|2", "3|7", "4|7"]),
+        ("select d.id, l.id from d, lateral (select o.id from o join e on o.id = e.id or e.d = d.a and o.x = 1 order by o.id limit 1) l order by 1", &["1|1", "2|1", "3|1", "4|1"]),
+        ("select id from d where case when exists (select 1 from o where o.id = d.a and o.x = 1) and d.b = 0 then true else d.id = 4 end order by 1", &["1", "3", "4"]),
+        ("select id from d where case when a in (select id from o where x = 2) then b = 1 else false end order by 1", &["2"]),
+        ("select id from d where exists ((select 1 from o where (o.id = d.a)) union (select 1 from e where (e.d = d.id))) order by 1", &["1", "2", "3", "4"]),
+        ("select id from d where exists (select 1 from o where (o.id = d.a) union select 1 from e where (e.d = d.id)) order by 1", &["1", "2", "3", "4"]),
+        ("select a, count(*) from d group by a having case when count(*) = 2 and max(b) = 0 then true else min(b) = 1 and max(id) = 4 end order by 1", &["1|2", "9|1"]),
+        ("select a, count(*) from d group by a having case when count(*) = 2 or max(b) = 1 then max(id) > 2 else false end and max(b) = 0 order by 1", &["1|2"]),
+    ];
+    let mut wrong = Vec::new();
+    for (sql, expected) in cases {
+        match sqlx::raw_sql(*sql).fetch_all(&pool).await {
+            Err(e) => wrong.push(format!("{sql}: {e}")),
+            Ok(_) => {
+                let got = rows(&pool, sql).await;
+                if got != *expected {
+                    wrong.push(format!("{sql}: {got:?}, not {expected:?}"));
+                }
+            }
+        }
+    }
+    let writes: &[(&str, &str, &[&str])] = &[
+        ("update d set b = 7 from o where d.a = o.id or d.b = 1 and t = 'q'", "select id, b from d order by 1", &["1|7", "2|7", "3|7", "4|7"]),
+        ("update d set b = 7 from o where d.a = o.id or d.b = 1 and o.g", "select id, b from d order by 1", &["1|7", "2|7", "3|7", "4|7"]),
+        ("update d set b = 7 from o where d.a = o.id and o.x = 1 or d.b = 1 and not o.g", "select id, b from d order by 1", &["1|7", "2|7", "3|7", "4|7"]),
+        ("update d set b = 7 from o where (d.a = o.id or o.g) and (d.b = 1 or o.x in (7, 8))", "select id, b from d order by 1", &["1|0", "2|7", "3|0", "4|7"]),
+        ("update d set b = 7 from o where d.b = 1 and (d.a = o.id or (o.t is null and (d.s = 'q' or o.x > 9)))", "select id, b from d order by 1", &["1|0", "2|7", "3|0", "4|7"]),
+        ("delete from d using o where d.a = o.id and o.x = 2 or d.b = 1 and o.note = 'x  y' and d.s = 'q'", "select id, b from d order by 1", &["1|0", "3|0"]),
+        ("delete from d using o where d.a = o.id or d.b = 1 and o.g is not true", "select id, b from d order by 1", &[]),
+        ("delete from d using o where d.s = 'q' and (o.g or d.b = 1) and o.id = d.a", "select id, b from d order by 1", &["2|1", "3|0", "4|1"]),
+        ("merge into d using o on case when d.a = o.id then true else false end when matched and case when o.x = 1 then true else false end then update set b = 7 when matched then delete", "select id, b from d order by 1", &["1|7", "3|7", "4|1"]),
+        ("merge into d using o on d.a = o.id when matched and case when o.x = 1 then true else false end then update set b = 7 when not matched then insert values (o.id + 10, o.x, 0, 'n')", "select id, a, b from d order by 1", &["1|1|7", "2|2|1", "3|1|7", "4|9|1", "13|7|0"]),
+    ];
+    for (sql, read, expected) in writes {
+        let mut tx = pool.begin().await.expect("begin");
+        match sqlx::raw_sql(*sql).execute(&mut *tx).await {
+            Err(e) => wrong.push(format!("{sql}: {e}")),
+            Ok(_) => {
+                let got: Vec<String> = sqlx::raw_sql(*read)
+                    .fetch_all(&mut *tx)
+                    .await
+                    .expect(read)
+                    .iter()
+                    .map(|row| (0..row.len()).map(|i| row.try_get_unchecked::<String, _>(i).expect("text")).collect::<Vec<_>>().join("|"))
+                    .collect();
+                if got != *expected {
+                    wrong.push(format!("{sql}: {got:?}, not {expected:?}"));
+                }
+            }
+        }
+        tx.rollback().await.expect("rollback");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

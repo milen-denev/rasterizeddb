@@ -3360,6 +3360,11 @@ fn anti_join_column(
         return AntiJoin::NotApplicable;
     };
     let column_text = trimmed[..head.trim_end().len()].trim();
+    // `a = 1 OR r.id IS NULL` and `NOT r.id IS NULL` end in it too, and say
+    // something else: judged after the join.
+    if !is_column_reference(column_text) {
+        return AntiJoin::NotApplicable;
+    }
     let (_, column) = split_qualified(column_text);
 
     // A nullable column is sound too when it is one of this relation's own
@@ -4302,7 +4307,7 @@ fn is_plain_literal(text: &str) -> bool {
 }
 
 /// Splits `text` on its top-level `OR`s, respecting quotes and parentheses.
-fn split_top_level_or(text: &str) -> Vec<String> {
+pub(crate) fn split_top_level_or(text: &str) -> Vec<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let (mut start, mut depth, mut i) = (0usize, 0usize, 0usize);
@@ -4343,7 +4348,7 @@ fn split_top_level_or(text: &str) -> Vec<String> {
 }
 
 /// `text` without the parentheses around the whole of it, if they are.
-fn strip_enclosing_parens(text: &str) -> &str {
+pub(crate) fn strip_enclosing_parens(text: &str) -> &str {
     let mut t = text.trim();
     while t.starts_with('(') && t.ends_with(')') {
         let bytes = t.as_bytes();
@@ -4390,10 +4395,9 @@ fn factor_common_disjunct_terms(conjunct: &str) -> Vec<String> {
     if disjuncts.len() < 2 {
         return whole;
     }
-    let squash = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
     let branches: Vec<Vec<String>> = disjuncts
         .iter()
-        .map(|d| split_conjuncts(strip_enclosing_parens(d)).iter().map(|t| squash(t)).collect())
+        .map(|d| split_conjuncts(strip_enclosing_parens(d)).iter().map(|t| squashed(t)).collect())
         .collect();
     let common: Vec<String> = branches[0]
         .iter()
@@ -4418,6 +4422,35 @@ fn factor_common_disjunct_terms(conjunct: &str) -> Vec<String> {
             .map(|r| format!("({})", r.iter().map(|t| t.as_str()).collect::<Vec<_>>().join(" AND ")))
             .collect();
         out.push(format!("({})", ors.join(" OR ")));
+    }
+    out
+}
+
+/// `text` with each run of whitespace outside quotes as one space: a string
+/// keeps its own (`'x  y'`).
+fn squashed(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut quote: Option<char> = None;
+    for c in text.trim().chars() {
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
+                }
+                out.push(c);
+            }
+            None if c.is_whitespace() => {
+                if !out.ends_with(' ') {
+                    out.push(' ');
+                }
+            }
+            None => {
+                if c == '\'' || c == '"' {
+                    quote = Some(c);
+                }
+                out.push(c);
+            }
+        }
     }
     out
 }
@@ -4526,6 +4559,18 @@ pub(crate) fn in_a_case(text: &str, at: usize) -> bool {
         }
     }
     cases > 0
+}
+
+/// [`find_keyword`], passing over those inside a `CASE … END`.
+pub(crate) fn find_outside_case(text: &str, keyword: &str, start: usize) -> Option<usize> {
+    let mut from = start;
+    while let Some(at) = find_keyword(text, keyword, from) {
+        if !in_a_case(text, at) {
+            return Some(at);
+        }
+        from = at + keyword.len();
+    }
+    None
 }
 
 /// `term` as it stands beside an `AND`: an `OR` in parentheses.
@@ -8827,6 +8872,7 @@ mod constant_term_tests {
         let terms = ["a OR b".to_string(), "c".to_string(), format!("{case}")];
         assert_eq!(all_of(&terms), format!("(a OR b) AND c AND {case}"));
         assert_eq!(all_of(&terms[..1]), "a OR b");
+        assert_eq!(super::squashed(" a  =\n 'x  y'  AND \"p  q\" = 1 "), "a = 'x  y' AND \"p  q\" = 1");
     }
 
     /// A term of pure literals is constant even when the operator joining them

@@ -582,22 +582,30 @@ fn aggregate_end(toks: &[Token], at: usize) -> Result<usize, String> {
 /// read it as `(a OR b) AND c`.
 fn split_conjuncts(toks: &[Token]) -> Vec<(usize, usize)> {
     let mut depth = 0usize;
+    // How many `CASE`s are open: what is in one is its own.
+    let mut cases = 0usize;
     for t in toks {
         match t.tk {
             Tk::LPar => depth += 1,
             Tk::RPar => depth = depth.saturating_sub(1),
-            _ if depth == 0 && t.is_word("OR") => return vec![(0, toks.len())],
+            _ if t.is_word("CASE") => cases += 1,
+            _ if t.is_word("END") => cases = cases.saturating_sub(1),
+            _ if depth == 0 && cases == 0 && t.is_word("OR") => return vec![(0, toks.len())],
             _ => {}
         }
     }
     let mut out = Vec::new();
     let mut depth = 0usize;
+    let mut cases = 0usize;
     let mut between = false;
     let mut start = 0usize;
     for (i, t) in toks.iter().enumerate() {
         match t.tk {
             Tk::LPar => depth += 1,
             Tk::RPar => depth = depth.saturating_sub(1),
+            _ if t.is_word("CASE") => cases += 1,
+            _ if t.is_word("END") => cases = cases.saturating_sub(1),
+            _ if cases > 0 => {}
             _ if depth == 0 && t.is_word("BETWEEN") => between = true,
             _ if depth == 0 && t.is_word("AND") => {
                 if between {
