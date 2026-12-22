@@ -3472,7 +3472,7 @@ impl Database {
         }
         // The name a column-only table's changed layout is marked under.
         #[cfg(feature = "columnar")]
-        let marked_as = self.schema_file_name(old_name);
+        let marked_as = self.relaid_key(old_name);
         // §7: under ACCESS EXCLUSIVE on both names, taken in name order by
         // the statement before anything here ran.
         debug_assert!(
@@ -3737,7 +3737,7 @@ impl Database {
         // The mark goes with the table: a snapshot older than its last
         // `ADD COLUMN` is refused under the new name too.
         #[cfg(feature = "columnar")]
-        if let (Some(from), Some(to)) = (marked_as, self.schema_file_name(new_name)) {
+        if let (Some(from), Some(to)) = (marked_as, self.relaid_key(new_name)) {
             crate::core::columnar::store::move_relaid(&from, &to);
         }
 
@@ -3747,11 +3747,12 @@ impl Database {
         .await
     }
 
-    /// The name of a plain table's schema file.
+    /// What a plain table's changed layout is marked under
+    /// (`columnar::store::note_relaid`).
     #[cfg(feature = "columnar")]
-    fn schema_file_name(&self, table: &str) -> Option<String> {
+    fn relaid_key(&self, table: &str) -> Option<String> {
         match self.relation(table)? {
-            relation::Relation::Plain(table) => Some(table.io_schema.get_name()),
+            relation::Relation::Plain(table) => Some(crate::core::columnar::store::relaid_key(&table)),
             relation::Relation::Partitioned(_) => None,
         }
     }

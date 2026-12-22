@@ -22547,7 +22547,7 @@ async fn move_ahead_of_layout(
     crate::core::columnar::store::move_waiting(table, tx).await.map_err(|e| e.to_string())?;
     // Also when no row was moved now: the row files keep the rows moved
     // before until they are compacted.
-    let key = crate::core::storage_providers::traits::StorageIO::get_name(&*table.io_schema);
+    let key = crate::core::columnar::store::relaid_key(table);
     if held {
         database.block_relaid(name, &key, tx);
     } else {

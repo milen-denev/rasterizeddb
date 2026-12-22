@@ -181,8 +181,8 @@ pub(crate) struct Step {
     /// its table being on no peer.
     local: bool,
     /// The mark a column-only table's layout had before a statement under
-    /// this step changed it (`columnar::store::note_relaid`), under the name
-    /// of its schema file: put back when the step is undone.
+    /// this step changed it (`columnar::store::note_relaid`), under the key
+    /// `relaid_key` gives: put back when the step is undone.
     #[cfg(feature = "columnar")]
     relaid: Option<(String, Option<TxId>)>,
 }
