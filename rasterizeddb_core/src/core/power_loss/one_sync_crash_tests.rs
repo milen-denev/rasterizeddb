@@ -53,6 +53,9 @@ fn log_syncs(watch: &crate::core::sync_audit::Watch) -> usize {
 async fn an_update_or_a_delete_takes_one_sync_of_the_log() {
     let base = tempfile::tempdir().unwrap();
     let dir = base.path().join("db");
+    // The background round (`log_writer`) syncs too, every 200 ms: one landing
+    // in a slow statement counted as the statement's.
+    let _held = crate::core::log_writer::test_hooks::hold(base.path());
     let db = seeded(&dir, "one_sync").await;
     let watch = crate::core::sync_audit::watch(&dir);
     for sql in STATEMENTS {
@@ -107,6 +110,9 @@ async fn a_cut_inside_a_partitions_one_sync_keeps_the_statement_whole() {
 async fn a_keyed_write_of_a_partitioned_table_takes_one_sync() {
     let base = tempfile::tempdir().unwrap();
     let dir = base.path().join("db");
+    // The background round (`log_writer`) syncs too, every 200 ms: one landing
+    // in a slow statement counted as the statement's.
+    let _held = crate::core::log_writer::test_hooks::hold(base.path());
     let db = seeded_as(&dir, "one_sync_part", PARTITIONED).await;
     let watch = crate::core::sync_audit::watch(&dir);
     for sql in ["UPDATE os SET n = 100 WHERE id = 3", "UPDATE os SET s = 'a text a good deal longer than the one it replaces' WHERE id = 4", "DELETE FROM os WHERE id = 5"] {
@@ -278,6 +284,9 @@ async fn run_block(db: &Arc<Database>, statements: &[&str]) {
 async fn a_block_takes_one_sync_at_its_commit() {
     let base = tempfile::tempdir().unwrap();
     let dir = base.path().join("db");
+    // The background round (`log_writer`) syncs too, every 200 ms: one landing
+    // in a slow statement counted as the statement's.
+    let _held = crate::core::log_writer::test_hooks::hold(base.path());
     let db = seeded(&dir, "one_sync_block").await;
     let watch = crate::core::sync_audit::watch(&dir);
     for (at, block) in BLOCKS.iter().enumerate() {
