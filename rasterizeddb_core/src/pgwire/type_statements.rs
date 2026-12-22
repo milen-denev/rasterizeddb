@@ -216,6 +216,7 @@ where
             database.block_ddl_abort(t.id).await;
             t.abort_unless_aborted(database);
             t.owner.release();
+            state.advisory.end_block();
         } else if let Err((code, message)) = commit_block(database, state, t).await {
             return fail_statement(state, stream, code, &message).await;
         }
@@ -374,6 +375,7 @@ where
                     database.block_ddl_abort(t.id).await;
                     t.abort_unless_aborted(database);
                     t.owner.release();
+                    state.advisory.end_block();
                 } else if let Err((code, message)) = commit_block(database, state, t).await {
                     return fail_statement(state, stream, code, &message).await;
                 }
@@ -431,6 +433,16 @@ async fn alter_domain(
             let check = check.clone().unwrap_or_else(|| domain.next_check_name());
             if has_check(&domain, &check) {
                 return Ok(Err(("42710", format!("constraint \"{check}\" for domain \"{name}\" already exists"))));
+            }
+            // The rows are tested by the engine's own statement, which must
+            // see them all: nothing in the check may read a table through it.
+            if policy_paths::holds_a_query(expr) {
+                return Ok(Err(("0A000", "cannot use subquery in check constraint".to_string())));
+            }
+            let read = format!("SELECT ({expr})");
+            let message = "a check constraint that reads a table with row-level security is not supported";
+            if let Some(refusal) = Box::pin(policy_paths::held_refusal(database, state, &[read], message)).await {
+                return Ok(Err(refusal));
             }
             for (table, column) in &columns {
                 let test = domains::value_as(expr, &quote_ident(column));

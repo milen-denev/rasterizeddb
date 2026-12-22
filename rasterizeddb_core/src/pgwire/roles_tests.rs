@@ -385,3 +385,266 @@ async fn b42_tagged_waits_are_reported_and_a_victim_ends_with_40p01() {
     assert!(e.contains("40P01") || e.contains("deadlock detected"), "{e}");
     ok(&db, &mut a, "COMMIT").await;
 }
+
+/// A continuous materialized view is read with the view's grant, as
+/// PostgreSQL reads a view: SELECT on the view alone is enough, and SELECT
+/// on its table alone is not.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_continuous_view_is_read_with_its_own_grant() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["viewer", "tabler"]).await;
+    ok(&db, &mut s, "CREATE ANALYTICS TABLE ev (ts TIMESTAMPTZ NOT NULL, tenant_id TEXT NOT NULL, n INT) WITH (partition_interval = '1 month', partition_by = 'tenant_id', partitions = 2, column_only_after = '0')").await;
+    ok(&db, &mut s, "INSERT INTO ev SELECT TIMESTAMPTZ '2026-11-20 00:00:00+00' + (i || ' hours')::interval, 't' || (i % 3), i FROM generate_series(1, 2000) i").await;
+    ok(&db, &mut s, "CREATE MATERIALIZED VIEW ev_d WITH (refresh = 'continuous') AS SELECT time_bucket('1 day', ts) AS d, tenant_id, count(*) AS c FROM ev GROUP BY 1, 2").await;
+    ok(&db, &mut s, "REFRESH MATERIALIZED VIEW ev_d").await;
+    ok(&db, &mut s, "GRANT SELECT ON ev_d TO viewer").await;
+    ok(&db, &mut s, "GRANT SELECT ON ev TO tabler").await;
+    act_as(&mut s, Some("viewer"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT sum(c) FROM ev_d").await.as_deref(), Some("2000"));
+    let e = refused(&db, &mut s, "SELECT count(*) FROM ev").await;
+    assert!(e.contains("42501"), "{e}");
+    act_as(&mut s, Some("tabler"));
+    let e = refused(&db, &mut s, "SELECT sum(c) FROM ev_d").await;
+    assert!(e.contains("42501"), "{e}");
+    assert_eq!(first_cell(&db, &mut s, "SELECT count(*) FROM ev").await.as_deref(), Some("2000"));
+}
+
+/// A policy's subquery is run with the querying role's rights: the table it
+/// reads is held to its own policies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rls_a_policys_subquery_is_held_to_the_policies_of_what_it_reads() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["cy"]).await;
+    for sql in [
+        "CREATE TABLE a (id INT PRIMARY KEY, kind TEXT)",
+        "CREATE TABLE b (id INT PRIMARY KEY)",
+        "INSERT INTO a VALUES (1, 'risk'), (2, 'audit')",
+        "INSERT INTO b VALUES (1), (2)",
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON a, b TO cy",
+        "ALTER TABLE a ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON a FOR ALL TO cy USING (kind <> 'audit')",
+        "ALTER TABLE b ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON b FOR ALL TO cy USING (EXISTS (SELECT 1 FROM a WHERE a.id = b.id))",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("cy"));
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM a").await, 1);
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM b").await, 1);
+    refused(&db, &mut s, "INSERT INTO b VALUES (3)").await;
+    ok(&db, &mut s, "DELETE FROM b AS x WHERE x.id > 0").await;
+    act_as(&mut s, None);
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM b").await, 1, "the hidden row stays");
+    // One that comes back to its own table is refused, as in PostgreSQL.
+    ok(&db, &mut s, "CREATE POLICY q ON a FOR SELECT TO cy USING (EXISTS (SELECT 1 FROM b WHERE b.id = a.id))").await;
+    act_as(&mut s, Some("cy"));
+    let e = refused(&db, &mut s, "SELECT id FROM a").await;
+    assert!(e.contains("infinite recursion detected in policy"), "{e}");
+}
+
+/// A parent's policies hold its partitions, those made later too, for reads
+/// and writes, by the parent's name or the partition's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rls_on_a_partitioned_parent_holds_every_partition() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["cy"]).await;
+    for sql in [
+        "CREATE TABLE ev (id INT, org INT, at DATE, PRIMARY KEY (id, at)) PARTITION BY RANGE (at)",
+        "CREATE TABLE ev_25 PARTITION OF ev FOR VALUES FROM ('2025-01-01') TO ('2026-01-01')",
+        "INSERT INTO ev VALUES (1, 1, '2025-05-01'), (2, 2, '2025-05-01')",
+        "ALTER TABLE ev ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON ev TO cy USING (ev.org = 1)",
+        "CREATE TABLE ev_26 PARTITION OF ev FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')",
+        "INSERT INTO ev VALUES (3, 1, '2026-05-01'), (4, 2, '2026-05-01')",
+        "CREATE TABLE src (id INT PRIMARY KEY, org INT, at DATE)",
+        "INSERT INTO src VALUES (7, 1, '2025-06-01'), (8, 1, '2026-06-01')",
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON ev, ev_25, ev_26, src TO cy",
+        // A policy that reads a partitioned parent.
+        "CREATE TABLE notes (id INT PRIMARY KEY)",
+        "INSERT INTO notes VALUES (1), (2)",
+        "GRANT SELECT ON notes TO cy",
+        "ALTER TABLE notes ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY n ON notes TO cy USING (EXISTS (SELECT 1 FROM ev WHERE ev.id = notes.id))",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("cy"));
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM ev").await, 2);
+    assert_eq!(ok(&db, &mut s, "SELECT e.id FROM ev e WHERE e.at >= '2026-01-01'").await, 1);
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM ev_26").await, 1, "the partition by its own name");
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM notes").await, 1, "a policy reading a parent");
+    ok(&db, &mut s, "INSERT INTO ev SELECT id, org, at FROM src").await;
+    let e = refused(&db, &mut s, "INSERT INTO ev SELECT id + 10, id - 6, at FROM src").await;
+    assert!(e.contains("violates row-level security"), "{e}");
+    ok(&db, &mut s, "UPDATE ev SET id = id + 100").await;
+    let e = refused(&db, &mut s, "UPDATE ev SET org = 2").await;
+    assert!(e.contains("violates row-level security"), "{e}");
+    ok(&db, &mut s, "DELETE FROM ev WHERE id > 0").await;
+    act_as(&mut s, None);
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM ev WHERE org = 2").await, 2, "the other organisation's rows stay");
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM ev").await, 2);
+}
+
+/// `UPDATE … FROM`, `DELETE … USING` and a locking read under row security.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rls_joined_writes_and_locking_reads() {
+    let db = db().await;
+    let mut s = session(&db);
+    rls_table(&db, &mut s).await;
+    for sql in [
+        "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY own ON docs USING (owner_name = current_user)",
+        // The same column names as the target, and two rows for one of it.
+        "CREATE TABLE edits (n INT PRIMARY KEY, id INT, owner_name TEXT, body TEXT)",
+        "INSERT INTO edits VALUES (1, 1, 'ra', 'new'), (2, 2, 'ra', 'new'), (3, 1, 'ra', 'new')",
+        "GRANT SELECT ON edits TO ra",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("ra"));
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM docs WHERE id > 0 ORDER BY id FOR UPDATE").await, 2);
+    ok(&db, &mut s, "UPDATE docs SET body = e.body FROM edits e WHERE e.id = docs.id").await;
+    act_as(&mut s, None);
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM docs WHERE body = 'new'").await, 1, "ra's row only");
+    act_as(&mut s, Some("ra"));
+    let e = refused(&db, &mut s, "UPDATE docs d SET owner_name = 'rb' FROM edits e WHERE e.id = d.id").await;
+    assert!(e.contains("violates row-level security"), "{e}");
+    ok(&db, &mut s, "DELETE FROM docs d USING edits e WHERE e.id = d.id").await;
+    act_as(&mut s, None);
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM docs").await, 2, "rb's row stays");
+}
+
+/// A settling table is made, filled, settled, changed and dropped by an
+/// ordinary role that may create tables, and by no other.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_has_a_settling_table_of_its_own() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "other"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO maker").await;
+    act_as(&mut s, Some("other"));
+    refused(&db, &mut s, "CREATE SETTLING TABLE carts (id INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN (done)").await;
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "CREATE SETTLING TABLE carts (id INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN (done)").await;
+    ok(&db, &mut s, "INSERT INTO carts VALUES (1, true), (2, false)").await;
+    ok(&db, &mut s, "SETTLE TABLE carts").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT count(*) FROM carts_settled").await.as_deref(), Some("1"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT count(*) FROM carts_all").await.as_deref(), Some("2"));
+    // The view made again over a new column is still its owner's.
+    ok(&db, &mut s, "ALTER TABLE carts ADD COLUMN note TEXT").await;
+    ok(&db, &mut s, "INSERT INTO carts VALUES (3, true, 'n')").await;
+    ok(&db, &mut s, "SETTLE TABLE carts").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT count(*) FROM carts_all WHERE note = 'n'").await.as_deref(), Some("1"));
+    ok(&db, &mut s, "GRANT SELECT ON carts, carts_settled, carts_all TO other").await;
+    act_as(&mut s, Some("other"));
+    ok(&db, &mut s, "SELECT * FROM carts_all").await;
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "REVOKE SELECT ON carts_all FROM other").await;
+    ok(&db, &mut s, "ALTER SETTLING TABLE carts SETTLE WHEN (id > 1)").await;
+    act_as(&mut s, Some("other"));
+    for sql in ["SETTLE TABLE carts", "ALTER SETTLING TABLE carts SETTLE WHEN (id > 0)", "DROP SETTLING TABLE carts", "SELECT * FROM carts_all"] {
+        refused(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "DROP SETTLING TABLE carts").await;
+    // Its grants went with it: a new table of the name has none of them.
+    ok(&db, &mut s, "CREATE SETTLING TABLE carts (id INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN (done)").await;
+    act_as(&mut s, Some("other"));
+    for sql in ["SELECT * FROM carts", "SELECT * FROM carts_settled", "SELECT * FROM carts_all"] {
+        refused(&db, &mut s, sql).await;
+    }
+}
+
+/// A `.crdb` file is taken and written with the rights the role has on the
+/// table it names, whatever kind of table that is: INSERT, SELECT, and
+/// DELETE to drain. Any but a plain column-only table was a superuser's
+/// alone (42501 on the statement's own table), and so were the pieces.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_is_carried_with_the_rights_on_the_table_it_names() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "loader", "reader", "drainer", "nobody"]).await;
+    for r in ["maker", "loader", "reader", "drainer", "nobody"] {
+        ok(&db, &mut s, &format!("GRANT CREATE ON SCHEMA public TO {r}")).await;
+    }
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "CREATE TABLE rt (ts TIMESTAMPTZ NOT NULL, v INT)").await;
+    ok(&db, &mut s, "CREATE TABLE ct (ts TIMESTAMPTZ NOT NULL, v INT) USING column_only").await;
+    ok(&db, &mut s, "CREATE ANALYTICS TABLE at (ts TIMESTAMPTZ NOT NULL, v INT) WITH (partition_interval = '1 day')").await;
+    ok(&db, &mut s, "CREATE TABLE secret (ts TIMESTAMPTZ NOT NULL, v INT) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO secret VALUES ('2026-01-01', 42)").await;
+    for t in ["rt", "ct", "at"] {
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES ('2026-01-01', 1), ('2026-01-02', 2)")).await;
+        // The owner, both ways; the pieces are its own.
+        ok(&db, &mut s, &format!("EXPORT CRDB FROM {t} INTO own_{t}")).await;
+        assert_eq!(first_cell(&db, &mut s, &format!("SELECT count(*) > 0 FROM own_{t}")).await.as_deref(), Some("t"));
+        // As a file in one statement, a partitioned table's too.
+        ok(&db, &mut s, &format!("COPY {t} TO STDOUT (FORMAT crdb)")).await;
+        ok(&db, &mut s, &format!("IMPORT CRDB INTO {t} FROM own_{t} ONCE")).await;
+        ok(&db, &mut s, &format!("IMPORT CRDB INTO {t} FROM own_{t} ONCE")).await;
+        assert_eq!(first_cell(&db, &mut s, &format!("SELECT count(*) FROM {t}")).await.as_deref(), Some("4"), "{t}");
+        ok(&db, &mut s, &format!("GRANT INSERT ON {t} TO loader")).await;
+        ok(&db, &mut s, &format!("GRANT SELECT ON {t} TO reader")).await;
+        ok(&db, &mut s, &format!("GRANT SELECT, DELETE ON {t} TO drainer")).await;
+        ok(&db, &mut s, &format!("GRANT SELECT ON own_{t} TO loader, reader, nobody")).await;
+    }
+    for t in ["rt", "ct", "at"] {
+        let import = format!("IMPORT CRDB INTO {t} FROM own_{t}");
+        act_as(&mut s, Some("loader"));
+        ok(&db, &mut s, &import).await;
+        let e = refused(&db, &mut s, &format!("EXPORT CRDB FROM {t} INTO no_{t}")).await;
+        assert!(e.contains("42501") && e.contains(&format!("for table {t}")), "{e}");
+        act_as(&mut s, Some("reader"));
+        ok(&db, &mut s, &format!("EXPORT CRDB FROM {t} INTO by_reader_{t}")).await;
+        ok(&db, &mut s, &format!("DROP TABLE by_reader_{t}")).await;
+        for sql in [import.clone(), format!("{import} ONCE"), format!("EXPORT CRDB FROM {t} INTO no_{t} DRAIN")] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("42501") && e.contains(&format!("for table {t}")), "{sql}: {e}");
+        }
+        act_as(&mut s, Some("nobody"));
+        for sql in [
+            import.clone(),
+            format!("EXPORT CRDB FROM {t} INTO no_{t}"),
+            // Not through a body run for the role either.
+            format!("DO $$ BEGIN EXECUTE 'EXPORT CRDB FROM {t} INTO no_{t}'; END $$"),
+            format!("DO $$ BEGIN EXECUTE 'IMPORT CRDB INTO {t} FROM own_{t}'; END $$"),
+        ] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("permission denied for table"), "{sql}: {e}");
+        }
+        // Written out in a body, they are no statement PL/pgSQL knows.
+        let e = refused(&db, &mut s, &format!("DO $$ BEGIN EXPORT CRDB FROM {t} INTO no_{t}; END $$")).await;
+        assert!(e.contains("42601"), "{e}");
+        act_as(&mut s, Some("drainer"));
+        ok(&db, &mut s, &format!("EXPORT CRDB FROM {t} INTO drained_{t} DRAIN")).await;
+        assert_eq!(first_cell(&db, &mut s, &format!("SELECT count(*) FROM {t}")).await.as_deref(), Some("0"), "{t}");
+        // Pieces another role may not read.
+        act_as(&mut s, Some("loader"));
+        let e = refused(&db, &mut s, &format!("IMPORT CRDB INTO {t} FROM drained_{t}")).await;
+        assert!(e.contains("42501") && e.contains("drained_"), "{e}");
+    }
+    // What the statement made is nobody's afterwards.
+    assert!(s.state.own_tables.is_empty());
+    // A policy holds the rows a role may see: a file is not a way past it.
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "ALTER TABLE ct ENABLE ROW LEVEL SECURITY").await;
+    ok(&db, &mut s, "INSERT INTO ct VALUES ('2026-01-01', 1)").await;
+    ok(&db, &mut s, "EXPORT CRDB FROM ct INTO own_again").await;
+    act_as(&mut s, Some("reader"));
+    let e = refused(&db, &mut s, "EXPORT CRDB FROM ct INTO no_ct").await;
+    assert!(e.contains("0A000") && e.contains("row-level security"), "{e}");
+    // A session's temporary table is its role's to change and drop.
+    ok(&db, &mut s, "CREATE TEMP TABLE tmp (a INT)").await;
+    ok(&db, &mut s, "CREATE INDEX tmpa ON tmp (a)").await;
+    ok(&db, &mut s, "ALTER TABLE tmp ADD COLUMN b INT").await;
+    ok(&db, &mut s, "TRUNCATE tmp").await;
+    ok(&db, &mut s, "DROP TABLE tmp").await;
+    let e = refused(&db, &mut s, "SELECT * FROM secret").await;
+    assert!(e.contains("42501"), "{e}");
+}

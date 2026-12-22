@@ -121,32 +121,37 @@ impl Internal {
         Self { database, state }
     }
 
-    async fn run(&mut self, sql: &str) -> Result<Said, String> {
-        let state = &mut self.state;
-        state.message_us = crate::core::statement_clock::wall_us();
-        state.error_in_batch = false;
-        state.native_capture = false;
-        state.native_result = None;
-        let mut sink = NativeSink::default();
-        let normalized = crate::core::sql_scan::normalize_string_literals(sql)?;
-        let ran = Box::pin(execute_recorded(
-            &self.database,
-            state,
-            &mut sink,
-            &normalized,
-            &[],
-            false,
-            None,
-        ))
-        .await;
-        state.statement_failed = false;
-        ran.map_err(|e| e.to_string())?;
-        let said = read_messages(&sink.out)
-            .ok_or_else(|| "internal error: a statement's answer could not be read".to_string())?;
-        if let Some((code, message)) = &said.error {
-            return Err(format!("{message} (SQLSTATE {code})"));
-        }
-        Ok(said)
+    /// Named by its type: a statement may end in a merge, which runs
+    /// statements, and written as an `async fn` the compiler walked that
+    /// circle in the connection's type until its limit (E0275).
+    fn run<'a>(&'a mut self, sql: &'a str) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Said, String>> + Send + 'a>> {
+        Box::pin(async move {
+            let state = &mut self.state;
+            state.message_us = crate::core::statement_clock::wall_us();
+            state.error_in_batch = false;
+            state.native_capture = false;
+            state.native_result = None;
+            let mut sink = NativeSink::default();
+            let normalized = crate::core::sql_scan::normalize_string_literals(sql)?;
+            let ran = Box::pin(execute_recorded(
+                &self.database,
+                state,
+                &mut sink,
+                &normalized,
+                &[],
+                false,
+                None,
+            ))
+            .await;
+            state.statement_failed = false;
+            ran.map_err(|e| e.to_string())?;
+            let said = read_messages(&sink.out)
+                .ok_or_else(|| "internal error: a statement's answer could not be read".to_string())?;
+            if let Some((code, message)) = &said.error {
+                return Err(format!("{message} (SQLSTATE {code})"));
+            }
+            Ok(said)
+        })
     }
 
     /// Ends an open block without committing it.

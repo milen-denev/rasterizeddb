@@ -805,13 +805,38 @@ pub async fn plpgsql_calls_to_run(
     let mut acl: Option<std::sync::Arc<Vec<crate::core::rql::privileges::AclRow>>> = None;
     for call in outermost {
         let routines = load(database, Some(&call.name), tx).await.map_err(|e| ("XX000", e))?;
-        let Some(routine) = routines
+        let Some(mut routine) = routines
             .iter()
             .find(|r| r.kind == RoutineKind::Function && r.arg_types.len() == call.args.len())
             .cloned()
         else {
             continue;
         };
+        // A SECURITY DEFINER function of one query, where row-level security
+        // is used: run as its owner, whose policies then hold what it reads.
+        // Put into the statement, it was held to the caller's.
+        if role.is_some()
+            && call.args.iter().all(|a| is_constant(a))
+            && let Some(body) = one_query_body(database, &routine)
+            // One in a FROM list stands for a row, not a value.
+            && !crate::core::rql::lock_set::function_references(sql).iter().any(|r| r.span.start == call.span.start)
+        {
+            if acl.is_none() {
+                acl = Some(crate::core::rql::privileges::load_shared(database, tx).await.map_err(|e| ("XX000", e))?);
+            }
+            let rows = acl.as_deref().map(Vec::as_slice).unwrap_or_default();
+            if rows.iter().any(|r| r.privilege == crate::core::rql::policies::RLS)
+                && crate::core::rql::privileges::is_definer(rows, &format!("@function:{}", routine.name))
+            {
+                if routine.language == "sql" {
+                    // Its parameters are in the body by position already.
+                    routine.arg_names = vec![String::new(); routine.arg_types.len()];
+                }
+                // Not the one-RETURN form, which is put in and never run.
+                routine.body = format!("BEGIN NULL; RETURN {body}; END");
+                routine.language = "plpgsql".to_string();
+            }
+        }
         if routine.language != "plpgsql"
             || routine.return_type == "trigger"
             || routine.returns_set
@@ -826,11 +851,8 @@ pub async fn plpgsql_calls_to_run(
                 acl = Some(crate::core::rql::privileges::load_shared(database, tx).await.map_err(|e| ("XX000", e))?);
             }
             let rows = acl.as_deref().map(Vec::as_slice).unwrap_or_default();
-            // A SECURITY DEFINER function runs with its owner's rights,
-            // which a run in the caller's session would not have.
-            if crate::core::rql::privileges::is_definer(rows, &key) {
-                continue;
-            }
+            // A SECURITY DEFINER one too: its run makes the session its
+            // owner (`pgwire::policy_paths::enter_definer`).
             if !crate::core::rql::privileges::may_execute(rows, role, &key) {
                 return Err(("42501", format!("permission denied for function {}", routine.name)));
             }
@@ -838,6 +860,56 @@ pub async fn plpgsql_calls_to_run(
         out.push(RunCall { span: call.span.clone(), bare: bare_select_item(sql, &call.span), routine, args: call.args.clone() });
     }
     Ok(out)
+}
+
+/// `sql` as it is described: each call [`plpgsql_calls_to_run`] would run is
+/// a NULL of the type it returns, and nothing is run. `None` when there is
+/// none. Left as written, `SELECT save('x')` was described as having no
+/// columns, and a client that prepares its statements failed on the row.
+pub async fn described_calls(database: &Arc<Database>, sql: &str) -> Option<String> {
+    let calls = plpgsql_calls_to_run(database, sql, None, None).await.ok()?;
+    // One in a FROM list stands for a row, not a value.
+    let from_items: Vec<usize> = match calls.is_empty() {
+        true => return None,
+        false => crate::core::rql::lock_set::function_references(sql).into_iter().map(|r| r.span.start).collect(),
+    };
+    let mut text = sql.to_string();
+    for call in calls.into_iter().rev().filter(|c| !from_items.contains(&c.span.start)) {
+        let mut value = match call.routine.return_type.eq_ignore_ascii_case("void") {
+            true => "NULL".to_string(),
+            false => format!("CAST(NULL AS {})", call.routine.return_type),
+        };
+        if call.bare {
+            value = format!("{value} AS {}", crate::core::rql::views::quote_ident(&call.routine.name));
+        }
+        text.replace_range(call.span, &value);
+    }
+    (text != sql).then_some(text)
+}
+
+/// The one expression a function returning one value computes, for a body
+/// that is a single `SELECT` or a single PL/pgSQL `RETURN`; `None` for any
+/// other.
+fn one_query_body(database: &Arc<Database>, routine: &Routine) -> Option<String> {
+    let returns = routine.return_type.to_ascii_lowercase();
+    if routine.returns_set
+        || matches!(returns.as_str(), "" | "void" | "record" | "trigger")
+        || returns.starts_with("table")
+        || database.schema_view(&returns).is_some()
+    {
+        return None;
+    }
+    match routine.language.as_str() {
+        "plpgsql" => plpgsql_return_expression(&routine.body).map(|e| format!("({e})")),
+        "sql" => {
+            let statements = crate::pgwire::split_statements(&routine.body);
+            let [one] = statements.as_slice() else { return None };
+            let one = one.trim().trim_end_matches(';').trim_end();
+            let by_position: Vec<String> = (1..=routine.arg_types.len()).map(|n| format!("${n}")).collect();
+            crate::core::sql_scan::starts_with_keyword(one, "SELECT").then(|| format!("({})", substitute(one, routine, &by_position)))
+        }
+        _ => None,
+    }
 }
 
 /// Whether the text at `span` in `sql` is a whole item of a select list

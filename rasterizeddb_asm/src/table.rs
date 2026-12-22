@@ -58,6 +58,11 @@ pub struct KeyTable<K> {
 }
 
 impl<K: Key> KeyTable<K> {
+    /// What it holds.
+    pub fn bytes(&self) -> usize {
+        std::mem::size_of_val(&self.slots[..])
+    }
+
     /// A table that holds `keys` keys without growing.
     pub fn with_capacity(keys: usize) -> KeyTable<K> {
         use std::hash::BuildHasher;

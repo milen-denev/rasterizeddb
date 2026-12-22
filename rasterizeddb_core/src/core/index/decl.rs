@@ -11,6 +11,8 @@
 //! disagree with the data, because it is recomputed from the data the WAL
 //! already made durable.
 
+use crate::core::text_search::Config;
+
 /// How an index stores its keys.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Method {
@@ -31,9 +33,8 @@ pub enum Method {
     /// one or more text columns joined by separators
     /// (`gin (to_tsvector('english', title || ' ' || body))`): answers `@@`
     /// against a `to_tsvector` of the same configuration over any of those
-    /// columns. `simple` is the `simple` configuration, `false` every other
-    /// (each of which is `english` here). See [`super::gin`].
-    GinTsvector { simple: bool },
+    /// columns. See [`super::gin`].
+    GinTsvector { config: Config },
     /// Inverted, over the three-byte sequences of one text column
     /// (`gin (name gin_trgm_ops)`, pg_trgm's class; `gist (name
     /// gist_trgm_ops)` is read as the same): narrows `LIKE` and `ILIKE`
@@ -108,8 +109,8 @@ impl Method {
             Method::Hash => 2,
             Method::GinOps => 3,
             Method::GinPathOps => 4,
-            Method::GinTsvector { simple: false } => 5,
-            Method::GinTsvector { simple: true } => 6,
+            // 5 and 6, and from 34 on for the languages.
+            Method::GinTsvector { config } => config.method_code(),
             Method::GinTrgm => 7,
             Method::Ann { metric } => match metric {
                 crate::core::vector_graph::AnnMetric::Cosine => 8,
@@ -126,14 +127,12 @@ impl Method {
             2 => Some(Method::Hash),
             3 => Some(Method::GinOps),
             4 => Some(Method::GinPathOps),
-            5 => Some(Method::GinTsvector { simple: false }),
-            6 => Some(Method::GinTsvector { simple: true }),
             7 => Some(Method::GinTrgm),
             8 => Some(Method::Ann { metric: crate::core::vector_graph::AnnMetric::Cosine }),
             9 => Some(Method::Ann { metric: crate::core::vector_graph::AnnMetric::L2 }),
             10 => Some(Method::Ann { metric: crate::core::vector_graph::AnnMetric::Ip }),
             11 => Some(Method::Ann { metric: crate::core::vector_graph::AnnMetric::L1 }),
-            _ => None,
+            _ => Config::of_method_code(code).map(|config| Method::GinTsvector { config }),
         }
     }
 }

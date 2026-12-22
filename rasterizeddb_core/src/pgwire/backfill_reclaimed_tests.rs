@@ -55,6 +55,31 @@ async fn an_unreadable_old_version_does_not_keep_the_filter_from_pruning() {
     let rows = ok(&db, &mut s, "SELECT id FROM br WHERE n = 1").await;
     assert_eq!(rows, vec![vec![Some("1".to_string())]], "the live row is still found");
 
+    // A row of a transaction that never committed (a kill between an
+    // INSERT's pointer and its bytes leaves one, unreadable at every open)
+    // does not keep it, once that transaction is over; while it runs, it does.
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "INSERT INTO br (id, name, n) VALUES (900, 'never', 900)").await;
+    let slots = t.io_pointers().unwrap().get_len().await / crate::core::row::row_pointer::ROW_POINTER_RECORD_LEN as u64;
+    let last = slots - 1;
+    let unindexed_all = || {
+        let build = crate::core::index_store::gate::test_mint();
+        filters.set_unindexed_prefix(crate::core::index_store::gate::Proof::from(&build), slots);
+    };
+    unindexed_all();
+    backfill_test_hooks::fail_slot(&root, last);
+    t.backfill_filters().await.unwrap();
+    assert!(!filters.is_complete(), "a row of a transaction still running may yet be read");
+    ok(&db, &mut s, "ROLLBACK").await;
+    let after = t.io_pointers().unwrap().get_len().await / crate::core::row::row_pointer::ROW_POINTER_RECORD_LEN as u64;
+    assert_eq!(after, slots, "the rolled-back row keeps its pointer");
+    unindexed_all();
+    t.backfill_filters().await.unwrap();
+    backfill_test_hooks::clear_failing(&root);
+    assert!(filters.is_complete(), "an unreadable row no transaction committed kept the filter's unindexed prefix");
+    let rows = ok(&db, &mut s, "SELECT id FROM br WHERE n = 5").await;
+    assert_eq!(rows, vec![vec![Some("5".to_string())]]);
+
     drop(t);
     drop(s);
     drop(db);

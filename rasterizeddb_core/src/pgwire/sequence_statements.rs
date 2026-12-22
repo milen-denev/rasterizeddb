@@ -235,6 +235,11 @@ async fn prepare_calls(
     {
         return Err(refusal);
     }
+    for (func, name) in sequence_catalog::calls_in(stmt) {
+        if func != "currval" {
+            crate::core::rql::executor::ready_sequence(database, &name, tx).await.map_err(|e| ("XX000", e))?;
+        }
+    }
     // `'s'::regclass`, as pg_dump and ORMs write a sequence argument: the
     // name it reads is the text's (`sequence::sequence_name_of`).
     let without_regclass = strip_regclass_casts(stmt);

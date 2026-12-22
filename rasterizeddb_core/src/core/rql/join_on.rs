@@ -299,7 +299,8 @@ fn top_level_equals(term: &str) -> Option<usize> {
                     if matches!(before, Some(b'<' | b'>' | b'!' | b'=')) || matches!(after, Some(b'=' | b'>')) {
                         return None;
                     }
-                    if found.is_some() {
+                    // One in a `CASE … END` compares nothing of the term's.
+                    if found.is_some() || crate::core::rql::join::in_a_case(term, i) {
                         return None;
                     }
                     found = Some(i);

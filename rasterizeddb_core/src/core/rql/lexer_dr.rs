@@ -14,6 +14,10 @@ pub struct DeleteRow {
     pub table_name: String,
     pub where_clause: String,
     pub query_row_fetch: RowFetch,
+    /// The condition as the statement spells it, before `where_clause` was
+    /// made of it, and the alias the table goes by in it: what another
+    /// executor reads (a column-only table's row groups).
+    pub written: Option<(String, Option<String>)>,
 }
 
 fn extract_where_columns(
@@ -125,6 +129,7 @@ fn parse_delete_row(
         // Every qualifier in the condition names the target or its alias.
         // One naming no relation was dropped, so `DELETE FROM t WHERE
         // nosuch.id = 1` deleted t's row 1 (PostgreSQL: 42P01).
+        let mut written_alias: Option<String> = None;
         if let Some(idx) = where_idx {
             let head: Vec<&str> = sql[..idx].split_whitespace().collect();
             let mut allowed = crate::core::sql_scan::relation_qualifiers(table_name, None);
@@ -132,6 +137,7 @@ fn parse_delete_row(
                 [_, _, _] => {}
                 [_, _, _, alias] | [_, _, _, _, alias] if head.len() == 4 || head[3].eq_ignore_ascii_case("AS") => {
                     // Aliased, the table is known only by the alias.
+                    written_alias = Some(alias.to_string());
                     allowed = crate::core::sql_scan::relation_qualifiers(table_name, Some(alias));
                 }
                 _ => {
@@ -187,6 +193,7 @@ fn parse_delete_row(
                 query_row_fetch: RowFetch {
                     columns_fetching_data: SmallVec::new(),
                 },
+                written: None,
             });
         };
         if table_name.is_empty() || where_clause.is_empty() {
@@ -197,6 +204,7 @@ fn parse_delete_row(
         // names, the sugar predicate forms, and the guards that stop a `NULL`
         // row satisfying a comparison — which for a `DELETE` decides whether a
         // row is destroyed.
+        let written = Some((where_clause.clone(), written_alias));
         let where_clause =
             match crate::core::tokenizer::predicate_rewrite::rewrite_scan_where(&where_clause, schema) {
                 Ok(clause) => clause,
@@ -227,6 +235,7 @@ fn parse_delete_row(
             query_row_fetch: RowFetch {
                 columns_fetching_data: query_columns_fetching_data,
             },
+            written,
         })
     } else {
         None

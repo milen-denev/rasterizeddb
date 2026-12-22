@@ -1144,6 +1144,8 @@ impl Session {
             watch: self.peer_watch.clone(),
             parameters,
             lenient_booleans: false,
+            implicit_assignment: true,
+            room_given: false,
         }
     }
 

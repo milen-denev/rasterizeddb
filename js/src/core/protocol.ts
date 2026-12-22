@@ -295,7 +295,7 @@ function errorFields(a: Uint8Array, at: number, end: number): { message: string;
 }
 
 function tagCount(tag: string): number | undefined {
-  const m = /^(INSERT|UPDATE|DELETE|MERGE|COPY|SELECT)\b.*?(\d+)$/.exec(tag);
+  const m = /^(INSERT|UPDATE|DELETE|MERGE|COPY|EXPORT|IMPORT|SELECT)\b.*?(\d+)$/.exec(tag);
   return m && m[1] !== 'SELECT' ? Number(m[2]) : undefined;
 }
 

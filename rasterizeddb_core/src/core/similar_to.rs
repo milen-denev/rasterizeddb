@@ -101,6 +101,35 @@ pub fn evaluate(text: &str, pattern: &str, escape: Option<char>) -> Result<bool,
     }
 }
 
+/// Pattern `p` whose escape character is `e` (none when empty), written with
+/// `\\`, the default, as its escape: what [`matches_default`] and the
+/// predicate path read. The same for a `LIKE` pattern.
+pub fn with_backslash_escape(p: &str, e: &str) -> Result<String, String> {
+    let mut chars = e.chars();
+    let esc = chars.next();
+    if chars.next().is_some() {
+        return Err("invalid escape string: it must be empty or one character".into());
+    }
+    let mut out = String::with_capacity(p.len() + 4);
+    let mut it = p.chars();
+    while let Some(c) = it.next() {
+        if Some(c) == esc {
+            match it.next() {
+                Some(n) => {
+                    out.push('\\');
+                    out.push(n);
+                }
+                None => return Err("pattern must not end with escape character".into()),
+            }
+        } else if c == '\\' {
+            out.push_str("\\\\");
+        } else {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
 /// [`evaluate`] with its error as text.
 pub fn matches(text: &str, pattern: &str, escape: Option<char>) -> Result<bool, String> {
     evaluate(text, pattern, escape).map_err(|e| match e {

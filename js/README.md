@@ -228,6 +228,13 @@ for await (const row of db.stream(sql`SELECT * FROM events ORDER BY id`, { pageS
 - `script(text)` runs statements separated by `;` as one implicit transaction.
 - `serverVersion()` returns `{ version, major, minor, patch, text }`.
 
+### `.crdb` files (preview)
+
+`exportCrdb(db, table, path, { drain })` writes a table's rows to a compressed columnar file and
+`importCrdb(db, table, path, { once, set, setNow, publishTo })` takes one into a table, each in one
+transaction; `crdbInfo(path)` reads a file's header and `crdbVerify(path)` checks it against its
+hash. Node.js, Bun and Deno only. A preview; see `docs/crdb-files.md`.
+
 ### Replicas and several hosts
 
 ```ts

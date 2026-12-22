@@ -65,6 +65,10 @@ impl CancelReason {
     }
 }
 
+/// The database and lock owner a session's statements act for (0: none yet),
+/// which its advisory locks carry, so a wait for one is an edge to it.
+pub type OwnerCell = Arc<parking_lot::Mutex<(u64, crate::core::mvcc::TxId)>>;
+
 /// One statement's reason to stop, shared with whatever is executing it.
 pub struct StatementCancel {
     /// When this statement stops being allowed to run. `None` disables it,
@@ -93,6 +97,9 @@ pub struct StatementCancel {
     /// the statement makes; `0`, the default, is no bound (PostgreSQL's
     /// meaning, never "fail at once").
     lock_timeout_ms: u64,
+    /// Set for an autocommit statement of a session that may hold advisory
+    /// locks: told the statement's owner when it begins ([`note_owner`]).
+    owner_cell: Option<OwnerCell>,
     /// The end of the statement's wire reply, held until its lock owner has
     /// released (pgwire's `ReplyHold`); `None` when nothing is held back.
     held_reply: Option<parking_lot::Mutex<HeldReply>>,
@@ -110,6 +117,9 @@ pub struct StatementCancel {
     /// at coarse points (per scan batch, per thousand groups), never per
     /// allocation, so it costs an atomic add per batch.
     charged: AtomicU64,
+    /// Memory given to the statement to read its large text
+    /// (`core::large_memory`): what it may hold outside [`Self::charged`].
+    reserved: u64,
     /// Past this many charged bytes the statement ends with 53200; 0 is no
     /// budget (`statement_memory`, `--statement-memory`).
     budget: u64,
@@ -118,6 +128,10 @@ pub struct StatementCancel {
     overrun_logged: std::sync::atomic::AtomicBool,
     /// What the statement keeps until it ends ([`Self::hold`]).
     held: parking_lot::Mutex<Vec<Arc<dyn std::any::Any + Send + Sync>>>,
+    /// Bytes of large rows among its results, and the room asked for to read
+    /// large rows (`large_memory::room_to_read`).
+    large_results: AtomicU64,
+    large_room: AtomicU64,
 }
 
 /// What a statement over its `statement_memory` budget fails with.
@@ -171,13 +185,17 @@ impl StatementCancel {
             gone: None,
             ask_gone_from: None,
             lock_timeout_ms: 0,
+            owner_cell: None,
             held_reply: None,
             notices: None,
             started: Instant::now(),
             charged: AtomicU64::new(0),
+            reserved: 0,
             budget: DEFAULT_BUDGET.load(Ordering::Relaxed),
             overrun_logged: std::sync::atomic::AtomicBool::new(false),
             held: parking_lot::Mutex::new(Vec::new()),
+            large_results: AtomicU64::new(0),
+            large_room: AtomicU64::new(0),
         }
     }
 
@@ -185,6 +203,18 @@ impl StatementCancel {
     /// tests rows against (`rql::key_set`).
     pub fn hold(&self, value: Arc<dyn std::any::Any + Send + Sync>) {
         self.held.lock().push(value);
+    }
+
+    /// A large row of `bytes` bytes went into the result.
+    pub fn note_large_result(&self, bytes: u64) {
+        self.large_results.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    /// How much more room the statement is to ask for before it reads a row
+    /// that takes `bytes` while it is handled: 0 when what it has will do.
+    pub(crate) fn more_room_for(&self, bytes: u64) -> u64 {
+        let need = self.large_results.load(Ordering::Relaxed).saturating_add(bytes);
+        need.saturating_sub(self.large_room.fetch_max(need, Ordering::Relaxed))
     }
 
     /// Bounds the memory this statement may charge (bytes; 0 is no bound),
@@ -197,6 +227,18 @@ impl StatementCancel {
     /// This statement's budget in bytes; 0 is none.
     pub fn memory_budget(&self) -> u64 {
         self.budget
+    }
+
+    /// The statement was given `bytes` of memory to read its text with.
+    pub fn with_reserved(mut self, bytes: u64) -> Self {
+        self.reserved = bytes;
+        self
+    }
+
+    /// What the statement is taken to hold: what it charged, and what it was
+    /// given for its text.
+    pub fn holding(&self) -> u64 {
+        self.charged().saturating_add(self.reserved)
     }
 
     /// Bytes this statement has charged so far.
@@ -216,6 +258,11 @@ impl StatementCancel {
         if self.budget > 0 && now > self.budget {
             self.flag(CancelReason::MemoryBudget);
         }
+    }
+
+    /// Takes `bytes` charged before off again: an operator let go of them.
+    pub fn give_back(&self, bytes: u64) {
+        let _ = self.charged.try_update(Ordering::Relaxed, Ordering::Relaxed, |now| Some(now.saturating_sub(bytes)));
     }
 
     /// When this statement began.
@@ -267,6 +314,12 @@ impl StatementCancel {
     /// (milliseconds; `0` is no bound).
     pub fn with_lock_timeout(mut self, ms: u64) -> Self {
         self.lock_timeout_ms = ms;
+        self
+    }
+
+    /// Tells `cell` the statement's lock owner once it has one.
+    pub fn with_owner_cell(mut self, cell: Option<OwnerCell>) -> Self {
+        self.owner_cell = cell;
         self
     }
 
@@ -411,6 +464,16 @@ pub fn tripped() -> Option<CancelReason> {
     STATEMENT_CANCEL.try_with(|c| c.tripped()).ok().flatten()
 }
 
+/// The error of a statement the memory guard ended, if this one was. Asked
+/// between the steps of reading a large text, and before a write: a step that
+/// failed for it may have been taken for a text that is no expression.
+pub fn out_of_memory() -> Option<&'static str> {
+    STATEMENT_CANCEL
+        .try_with(|c| c.flagged.load(Ordering::Acquire) == 5)
+        .unwrap_or(false)
+        .then_some(crate::core::memory_guard::CANCELLED)
+}
+
 /// Waits `span` without holding a runtime worker (`pg_sleep`), and stops
 /// early with the reason's error when the current statement is cancelled:
 /// `statement_timeout`, a `CancelRequest`, the client leaving. The signal is
@@ -442,6 +505,19 @@ pub async fn with_lock_timeout<F: std::future::Future>(ms: u64, fut: F) -> F::Ou
     STATEMENT_CANCEL
         .scope(Arc::new(StatementCancel::new(None).with_lock_timeout(ms)), fut)
         .await
+}
+
+/// The current statement's owner has begun as `id`. The first one is the
+/// statement's; a later scope's within it is another's.
+pub fn note_owner(id: crate::core::mvcc::TxId) {
+    let _ = STATEMENT_CANCEL.try_with(|c| {
+        if let Some(cell) = &c.owner_cell {
+            let mut owner = cell.lock();
+            if owner.1 == crate::core::mvcc::transaction::NO_TX {
+                owner.1 = id;
+            }
+        }
+    });
 }
 
 /// The current statement's `lock_timeout`; no bound outside a statement.

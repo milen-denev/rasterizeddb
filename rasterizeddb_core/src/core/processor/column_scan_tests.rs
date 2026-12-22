@@ -992,9 +992,10 @@ fn a_string_header_is_checked_against_its_row() {
     assert!(string_extent(1000, 100, &header(u64::MAX, 0)).is_err());
     // An empty string is nowhere: its offset is not checked against the row.
     assert_eq!(string_extent(1000, 100, &header(5000, 0)).ok(), Some((6000, 0)));
-    // Sixty-four megabytes is the most a string is believed to be, even in
+    // Two hundred and fifty-six megabytes is the most a string is believed to be, even in
     // a row long enough to hold more.
-    let most = 64u32 * 1024 * 1024;
+    let most = crate::core::compression::MAX_VALUE_BYTES as u32;
+    assert_eq!(most, 256 << 20);
     assert_eq!(string_extent(0, 1 << 30, &header(12, most)).ok(), Some((12, most as usize)));
     assert!(string_extent(0, 1 << 30, &header(12, most + 1)).is_err());
 }

@@ -275,6 +275,13 @@ pub(crate) struct BridgeOptions {
     /// The front end's own leniency over booleans: MySQL's `SUM(active)`.
     /// See `aggregate::MYSQL_BOOLEAN_AGGREGATES`.
     pub(crate) lenient_booleans: bool,
+    /// Text and numbers converted into each other on assignment, as MySQL
+    /// and SQL Server convert them (`rql::assignment`). Not a gateway's
+    /// sessions, which are PostgreSQL clients'.
+    pub(crate) implicit_assignment: bool,
+    /// The front end asks for a large message's memory itself, before the
+    /// message reaches it (`core::large_memory`): the session does not.
+    pub(crate) room_given: bool,
 }
 
 /// Why a session could not be opened.
@@ -449,11 +456,13 @@ impl PgBridge {
             watch,
             parameters,
             lenient_booleans,
+            implicit_assignment,
+            room_given,
         } = options;
         // A front-end node (B4.7): the session runs on the cluster, and this
         // node's database is the copy of its schema the front end reads.
         if let Some(gateway) = upstream() {
-            let _ = (limits, watch, parameters, lenient_booleans);
+            let _ = (limits, watch, parameters, lenient_booleans, implicit_assignment, room_given);
             drop(guard);
             return Self::open_remote(gateway, database, database_name, login).await;
         }
@@ -467,6 +476,8 @@ impl PgBridge {
                 log::debug!("proxied session ended: {e}");
             }
         };
+        let session = ROOM_GIVEN.scope(room_given, session);
+        let session = crate::core::rql::assignment::IMPLICIT_ASSIGNMENT.scope(implicit_assignment, session);
         if lenient_booleans {
             tokio::spawn(PEER_WATCH.scope(
                 watch,
@@ -617,9 +628,26 @@ impl PgBridge {
         self.out.extend_from_slice(bytes);
     }
 
+    /// [`Self::raw`] and [`Self::flush`] of bytes the caller is done with: a
+    /// large message goes into the pipe from where it is, and is freed before
+    /// its statement runs.
+    #[cfg(feature = "sharding")]
+    pub(crate) async fn raw_owned(&mut self, bytes: Vec<u8>) -> io::Result<()> {
+        if bytes.len() < crate::core::large_memory::LARGE {
+            self.raw(&bytes);
+            return Ok(());
+        }
+        self.flush().await?;
+        self.write_large(&bytes).await
+    }
+
     /// Sends what is queued.
     pub(crate) async fn flush(&mut self) -> io::Result<()> {
         if !self.out.is_empty() {
+            if self.out.len() > BRIDGE_PIPE {
+                let out = std::mem::take(&mut self.out);
+                return self.write_large(&out).await;
+            }
             self.io.write_all(&self.out).await?;
             self.out.clear();
             if self.out.capacity() > 64 * 1024 {
@@ -627,6 +655,33 @@ impl PgBridge {
             }
         }
         Ok(())
+    }
+
+    /// Writes more than the pipe holds, taking in what the session answers
+    /// meanwhile: a batch's first statement may answer more than the pipe
+    /// holds while its next is still being written, and each end would wait
+    /// for the other to read.
+    async fn write_large(&mut self, bytes: &[u8]) -> io::Result<()> {
+        async fn both<S: AsyncRead + AsyncWrite>(io: S, bytes: &[u8], got: &mut Vec<u8>) -> io::Result<()> {
+            let (mut from, mut to) = tokio::io::split(io);
+            let write = to.write_all(bytes);
+            tokio::pin!(write);
+            loop {
+                if got.capacity() - got.len() < 8 * 1024 {
+                    got.reserve(64 * 1024);
+                }
+                tokio::select! {
+                    written = &mut write => return written,
+                    read = from.read_buf(got) => if read? == 0 {
+                        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "the session ended"));
+                    },
+                }
+            }
+        }
+        match &mut self.io {
+            BridgeIo::Pipe(p) => both(p, bytes, &mut self.rbuf).await,
+            BridgeIo::Tcp(t) => both(t, bytes, &mut self.rbuf).await,
+        }
     }
 
     /// Reads the next backend message, flushing what is queued first. A
@@ -668,10 +723,14 @@ impl PgBridge {
                         body: &self.rbuf[start + 5..start + total],
                     });
                 }
-                self.rbuf.reserve(total - avail);
+                self.rbuf.reserve_exact(total - avail);
             }
             let old = self.rbuf.len();
-            let want = (self.rbuf.capacity() - old).max(8 * 1024);
+            // What one read can bring, not the whole room: the room is
+            // zeroed before the read, and a large frame arrives in many
+            // reads, so zeroing all of it each time costs the square of the
+            // frame's size.
+            let want = (self.rbuf.capacity() - old).clamp(8 * 1024, BRIDGE_PIPE);
             self.rbuf.resize(old + want, 0);
             let n = self.io.read(&mut self.rbuf[old..]).await;
             match n {
@@ -779,10 +838,15 @@ impl PgBridge {
                     bridge.pid = i32::from_be_bytes(body[0..4].try_into().unwrap());
                     bridge.key = i32::from_be_bytes(body[4..8].try_into().unwrap());
                 }
-                b'Z' => return Ok(bridge),
+                b'Z' => break,
                 _ => {}
             }
         }
+        // The session runs on the cluster, where the local bridge's
+        // `IMPLICIT_ASSIGNMENT` does not reach.
+        bridge.query(&format!("SET {} = on", crate::core::rql::assignment::IMPLICIT_PARAMETER));
+        while bridge.next().await.map_err(OpenRefused::Io)?.tag != b'Z' {}
+        Ok(bridge)
     }
 
     /// Whether a transaction block is open (or failed and not yet closed).

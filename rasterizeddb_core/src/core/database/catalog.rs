@@ -280,6 +280,9 @@ impl DatabaseCatalog {
         crate::core::semantic::pending::spawn(StdArc::downgrade(&databases), |map| {
             map.iter().map(|e| e.database.clone()).collect()
         });
+        crate::pgwire::declared_partition_statements::analytics::spawn(StdArc::downgrade(&databases), |map| {
+            map.iter().map(|e| e.database.clone()).collect()
+        });
         crate::core::scrub::spawn(StdArc::downgrade(&databases), |map| {
             map.iter().map(|e| e.database.clone()).collect()
         });
@@ -328,6 +331,9 @@ impl DatabaseCatalog {
             map.iter().map(|e| e.database.clone()).collect()
         });
         crate::core::semantic::pending::spawn(StdArc::downgrade(&databases), |map| {
+            map.iter().map(|e| e.database.clone()).collect()
+        });
+        crate::pgwire::declared_partition_statements::analytics::spawn(StdArc::downgrade(&databases), |map| {
             map.iter().map(|e| e.database.clone()).collect()
         });
         crate::core::scrub::spawn(StdArc::downgrade(&databases), |map| {

@@ -43,7 +43,7 @@ pub fn is_identifier_byte(b: u8) -> bool {
 /// are arrays here, whose text is `{3,1}`. `None` when there is none.
 pub fn vector_columns_as_text(sql: &str) -> Option<String> {
     const VECTORS: [&str; 6] = ["indkey", "indclass", "indoption", "indcollation", "proargtypes", "partattrs"];
-    if !VECTORS.iter().any(|v| contains_ignore_ascii_case(sql, v.as_bytes())) || !sql.contains("::") {
+    if !sql.contains("::") || !VECTORS.iter().any(|v| contains_ignore_ascii_case(sql, v.as_bytes())) {
         return None;
     }
     let bytes = sql.as_bytes();
@@ -1217,6 +1217,11 @@ pub fn statement_shorthands(sql: &str) -> Cow<'_, str> {
         let rest = trimmed[6..].trim_start();
         text = Cow::Owned(format!("SELECT * FROM {rest}"));
     }
+    if contains_ignore_ascii_case(&text, b"table")
+        && let Some(t) = table_queries(&text)
+    {
+        text = Cow::Owned(t);
+    }
     if contains_ignore_ascii_case(&text, b"materialized") {
         let bytes = text.as_bytes();
         let mut out = String::with_capacity(text.len());
@@ -1264,6 +1269,80 @@ pub fn statement_shorthands(sql: &str) -> Cow<'_, str> {
         }
     }
     text
+}
+
+/// `TABLE t` where a query stands inside a statement (`CREATE TABLE … AS
+/// TABLE t`, `INSERT INTO a TABLE t`, `(TABLE t)`, `UNION TABLE t`) as the
+/// `SELECT * FROM t` it is; `None` when there is none. What reads a
+/// statement's relations knows only `FROM`, so `t` was held to neither its
+/// privileges nor its row-level security.
+fn table_queries(sql: &str) -> Option<String> {
+    let bytes = sql.as_bytes();
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut depth = 0usize;
+    // The word or the parenthesis before, and the statement's first word.
+    // `AS` is one only where a `CREATE` or `PREPARE` takes its query after
+    // it: elsewhere the word that follows is a label (`SELECT 1 AS table`).
+    let mut before: &str = "";
+    let mut first: Option<&str> = None;
+    let mut query_after_as = true;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            before = "";
+            continue;
+        }
+        if !is_identifier_byte(bytes[i]) {
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if !bytes[i].is_ascii_whitespace() {
+                before = match bytes[i] {
+                    b'(' => "(",
+                    b')' => ")",
+                    _ => "",
+                };
+            }
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_identifier_byte(bytes[i]) {
+            i += 1;
+        }
+        let word = &sql[start..i];
+        let named = sql[i..].trim_start();
+        let leads = |words: &[&str]| first.is_some_and(|f| words.iter().any(|w| f.eq_ignore_ascii_case(w)));
+        if word.eq_ignore_ascii_case("TABLE")
+            && named.len() < sql.len() - i
+            && named.bytes().next().is_some_and(|b| b == b'"' || is_identifier_byte(b))
+            && !starts_with_keyword(named, "FROM")
+            && (["(", "AS", "UNION", "INTERSECT", "EXCEPT", "ALL", "DISTINCT"].iter().any(|w| before.eq_ignore_ascii_case(w))
+                || (depth == 0 && before != "label" && leads(&["INSERT", "WITH"]))
+                || (depth == 0 && before == ")" && leads(&["CREATE"])))
+        {
+            out.push_str(&sql[copied..start]);
+            out.push_str("SELECT * FROM");
+            copied = i;
+        }
+        before = word;
+        if word.eq_ignore_ascii_case("AS") {
+            if !(depth == 0 && query_after_as && leads(&["CREATE", "PREPARE"])) {
+                before = "label";
+            }
+            query_after_as = query_after_as && depth > 0;
+        }
+        first.get_or_insert(word);
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&sql[copied..]);
+    Some(out)
 }
 
 /// `sql` with every tab, line break, vertical tab and form feed outside
@@ -1812,9 +1891,71 @@ pub fn missing_from_entry(qualifier: &str) -> String {
 /// `needle` must not be empty.
 pub fn contains_ignore_ascii_case(text: &str, needle: &[u8]) -> bool {
     let b = text.as_bytes();
-    let first = needle[0];
-    memchr::memchr2_iter(first.to_ascii_uppercase(), first.to_ascii_lowercase(), b)
-        .any(|i| b.len() - i >= needle.len() && b[i..i + needle.len()].eq_ignore_ascii_case(needle))
+    if b.len() < needle.len() {
+        return false;
+    }
+    // Searched for by its least common byte, not its first: a statement's
+    // values are mostly text and numbers, where `i` or `p` occur every few
+    // bytes and a search led by them checked a candidate at each.
+    let at = (0..needle.len()).min_by_key(|&j| commonness(needle[j])).unwrap_or(0);
+    let rare = needle[at];
+    // A hit at `k` (counted from `at`) puts the needle at `k`: the window
+    // leaves room for the bytes on either side of `rare`.
+    let window = &b[at..b.len() - (needle.len() - 1 - at)];
+    let fits = |k: usize| b[k..k + needle.len()].eq_ignore_ascii_case(needle);
+    if rare.is_ascii_alphabetic() {
+        memchr::memchr2_iter(rare.to_ascii_uppercase(), rare.to_ascii_lowercase(), window).any(fits)
+    } else {
+        memchr::memchr_iter(rare, window).any(fits)
+    }
+}
+
+/// How often a byte occurs in SQL text and the values in it, roughly: the
+/// rarest byte of a needle is the one searched for.
+#[inline]
+fn commonness(b: u8) -> u8 {
+    match b.to_ascii_lowercase() {
+        b' ' => 255,
+        b'e' => 200,
+        b't' => 190,
+        b'a' => 185,
+        b'o' => 180,
+        b'i' => 178,
+        b'n' => 175,
+        b's' => 170,
+        b'r' => 165,
+        b'0'..=b'9' => 160,
+        b'h' => 150,
+        b'l' => 140,
+        b'd' => 135,
+        b'c' => 130,
+        b'u' => 125,
+        b',' | b'\'' => 120,
+        b'm' => 115,
+        b'f' => 110,
+        b'p' => 108,
+        b'g' => 100,
+        b'w' | b'y' => 95,
+        b'b' => 90,
+        b'.' | b'(' | b')' => 80,
+        b'v' => 70,
+        b'k' => 60,
+        b'_' => 40,
+        b'x' => 30,
+        b'j' => 25,
+        b'q' => 20,
+        b'z' => 15,
+        _ => 50,
+    }
+}
+
+/// How often `needle` (not empty) is in `text`, ASCII case ignored, as
+/// [`contains_ignore_ascii_case`] looks for it.
+pub fn count_ignore_ascii_case(text: &str, needle: &[u8]) -> usize {
+    let b = text.as_bytes();
+    memchr::memchr2_iter(needle[0].to_ascii_uppercase(), needle[0].to_ascii_lowercase(), b)
+        .filter(|&i| b.len() - i >= needle.len() && b[i..i + needle.len()].eq_ignore_ascii_case(needle))
+        .count()
 }
 
 /// `sql` from its first word on: leading whitespace and `--` / `/* */`
@@ -3824,11 +3965,21 @@ pub(crate) fn expand_array_calls(sql: &str) -> Option<String> {
             counter += 1;
             format!("__ea{counter}")
         });
-        let replacement = if field == "n" { format!("{alias}.n") } else { format!("({array})[{alias}.n]") };
+        // The position column is `__ean`, a name no table has: as `n`, an
+        // `n` of the statement's own tables was ambiguous (`SELECT n,
+        // unnest(a) FROM t`). A bare `.n` item keeps its name `n`.
+        let after = text[outer_close + 3..].trim_start();
+        let next = after.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '"')).next().unwrap_or("");
+        let named = next.eq_ignore_ascii_case("AS") || (!next.is_empty() && !next.eq_ignore_ascii_case("FROM"));
+        let replacement = match (field, named) {
+            ("n", true) => format!("{alias}.__ean"),
+            ("n", false) => format!("{alias}.__ean AS n"),
+            _ => format!("({array})[{alias}.__ean]"),
+        };
         let join = if known.is_some() {
             String::new()
         } else {
-            format!(" CROSS JOIN LATERAL generate_series(1, array_length({array}, 1)) AS {alias}(n) ")
+            format!(" CROSS JOIN LATERAL generate_series(1, array_length({array}, 1)) AS {alias}(__ean) ")
         };
         text = format!(
             "{}{}{}{}{}",
@@ -5883,6 +6034,29 @@ fn read_hex(body: &[u8], at: usize, width: usize) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
+    /// Found wherever it is, whichever of its bytes leads the search, and
+    /// never read past either end of the text.
+    #[test]
+    fn contains_ignore_ascii_case_finds_the_needle_anywhere() {
+        for (text, needle, found) in [
+            ("indkey", "INDKEY", true),
+            ("x.indkey::text", "indkey", true),
+            ("pg_index", "indkey", false),
+            ("indke", "indkey", false),
+            ("ndkey", "indkey", false),
+            ("USING INDEX", "using index", true),
+            ("using  index", "using index", false),
+            ("a::b", "::", true),
+            ("z", "z", true),
+            ("", "z", false),
+            ("partattrs", "partattrs", true),
+            ("xxpartattr", "partattrs", false),
+            ("é_indkeyé", "INDKEY", true),
+        ] {
+            assert_eq!(contains_ignore_ascii_case(text, needle.as_bytes()), found, "{needle} in {text}");
+        }
+    }
+
     #[test]
     fn a_subquery_reading_an_outer_relation_is_correlated() {
         use super::reads_outer_labels;
@@ -6544,6 +6718,13 @@ mod statement_shorthand_tests {
     #[test]
     fn shorthands_are_the_statements_they_stand_for() {
         assert_eq!(statement_shorthands("TABLE t2 ORDER BY id LIMIT 2"), "SELECT * FROM t2 ORDER BY id LIMIT 2");
+        assert_eq!(statement_shorthands("CREATE TEMP TABLE c AS TABLE t WITH NO DATA"), "CREATE TEMP TABLE c AS SELECT * FROM t WITH NO DATA");
+        assert_eq!(statement_shorthands("INSERT INTO a (x, y) TABLE \"T\""), "INSERT INTO a (x, y) SELECT * FROM \"T\"");
+        assert_eq!(statement_shorthands("SELECT 1 UNION ALL TABLE t"), "SELECT 1 UNION ALL SELECT * FROM t");
+        assert_eq!(statement_shorthands("SELECT id FROM (TABLE t) s"), "SELECT id FROM (SELECT * FROM t) s");
+        for sql in ["SELECT 1 AS table FROM t", "INSERT INTO a SELECT 1 AS table FROM t", "CREATE TABLE t (a int)", "GRANT SELECT ON TABLE t TO r", "SELECT 'AS TABLE t'", "ALTER TABLE t ADD b int"] {
+            assert_eq!(statement_shorthands(sql), sql);
+        }
         assert_eq!(
             statement_shorthands("SELECT id FROM t WHERE id = ANY('{1,2}'::int[]) AND s <> ALL (ARRAY['a', 'b']::varchar(3)[])"),
             "SELECT id FROM t WHERE id = ANY('{1,2}') AND s <> ALL (ARRAY['a', 'b'])"

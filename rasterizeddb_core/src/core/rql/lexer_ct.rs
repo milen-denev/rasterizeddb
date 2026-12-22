@@ -96,10 +96,12 @@ impl CreateTable {
             .iter()
             .filter(|c| c.data_type == DbType::DECIMAL)
             .filter(|c| {
-                !self
-                    .type_modifiers
-                    .iter()
-                    .any(|m| !m.is_deleted && m.column.eq_ignore_ascii_case(&c.name))
+                crate::core::rql::type_modifier::numeric_keeps_own_scale(
+                    self.type_modifiers
+                        .iter()
+                        .find(|m| !m.is_deleted && m.column.eq_ignore_ascii_case(&c.name))
+                        .map(|m| m.precision),
+                )
             })
             .map(|c| c.name.clone())
             .collect()
@@ -142,6 +144,16 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
             rejection.replace(reason);
             return None;
         }
+        // `USING <access method>` after the column list: `heap` is the plain
+        // table, `columnar` a columnar one; any other is refused as
+        // PostgreSQL refuses a method it does not have.
+        let kind = match access_method(sql) {
+            Ok(kind) => kind,
+            Err(reason) => {
+                rejection.replace(reason);
+                return None;
+            }
+        };
         // `WITH (…)` storage options after the column list: read here and
         // cut from the statement, so the body below ends at the column
         // list's own `)` (it runs to the last one, which was the group's).
@@ -823,7 +835,7 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
             table_name,
             columns,
             is_immutable: false,
-            special: crate::core::row::schema::SpecialTable::None,
+            special: kind,
             ledger_policy: Vec::new(),
             foreign_keys,
             defaults,
@@ -869,6 +881,82 @@ enum TopLevel {
 fn top_level_pieces(sql: &str) -> (Vec<TopLevel>, bool) {
     let (spans, balanced) = top_level_spans(sql);
     (spans.into_iter().map(|(piece, _)| piece).collect(), balanced)
+}
+
+/// `sql` with `USING <method>` after its column list, when it is a plain
+/// `CREATE TABLE name (…)` that names no access method: the session's
+/// `default_table_access_method`. `None` leaves it as written (another
+/// statement, `CREATE TABLE … AS`, one that names a method or takes
+/// options after its column list).
+pub(crate) fn with_access_method(sql: &str, method: &str) -> Option<String> {
+    let body = sql.trim().trim_end_matches(';').trim_end();
+    let mut words = body.split_ascii_whitespace();
+    if !words.next()?.eq_ignore_ascii_case("create") {
+        return None;
+    }
+    let next = words.next()?;
+    let table = if next.eq_ignore_ascii_case("unlogged") { words.next()? } else { next };
+    if !table.eq_ignore_ascii_case("table") || !body.ends_with(')') {
+        return None;
+    }
+    let (pieces, balanced) = top_level_spans(body);
+    if !balanced || !matches!(pieces.last(), Some((TopLevel::Group, _))) {
+        return None;
+    }
+    // The column list is the first group; anything after it (`PARTITION BY
+    // …(k)`, `INHERITS (…)`, `WITH (…)`) is left as written.
+    if pieces.iter().filter(|(p, _)| *p == TopLevel::Group).count() != 1 {
+        return None;
+    }
+    if pieces.iter().any(|(p, _)| matches!(p, TopLevel::Word(w) if w == "USING" || w == "AS")) {
+        return None;
+    }
+    if !method.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return None;
+    }
+    Some(format!("{body} USING {method}"))
+}
+
+/// The table kind a `CREATE TABLE`'s `USING <method>` names, after its column
+/// list: `heap` (or none) a plain table, `columnar` a columnar one. Any other
+/// method is refused with PostgreSQL's 42704, and `columnar` too in a build
+/// without the `columnar` feature.
+fn access_method(sql: &str) -> Result<crate::core::row::schema::SpecialTable, String> {
+    use crate::core::row::schema::SpecialTable;
+    let (pieces, balanced) = top_level_spans(sql);
+    if !balanced {
+        return Ok(SpecialTable::None);
+    }
+    let Some(list) = pieces.iter().position(|(p, _)| *p == TopLevel::Group) else {
+        return Ok(SpecialTable::None);
+    };
+    for at in list + 1..pieces.len() {
+        if !matches!(&pieces[at].0, TopLevel::Word(w) if w == "USING") {
+            continue;
+        }
+        let method = match pieces.get(at + 1) {
+            Some((TopLevel::Word(w), _)) => w.to_ascii_lowercase(),
+            Some((TopLevel::Quoted, span)) => sql[span.start + 1..span.end - 1].replace("\"\"", "\""),
+            _ => return Err("42601: syntax error: USING needs an access method name".to_string()),
+        };
+        return access_method_named(&method);
+    }
+    Ok(SpecialTable::None)
+}
+
+/// The table kind an access method's name (case folded unless quoted) says.
+pub(crate) fn access_method_named(method: &str) -> Result<crate::core::row::schema::SpecialTable, String> {
+    use crate::core::row::schema::SpecialTable;
+    match method {
+        "heap" => Ok(SpecialTable::None),
+        #[cfg(feature = "columnar")]
+        "columnar" => Ok(SpecialTable::Columnar),
+        #[cfg(feature = "columnar")]
+        "column_only" => Ok(SpecialTable::ColumnOnly),
+        #[cfg(not(feature = "columnar"))]
+        "columnar" | "column_only" => Err("0A000: columnar tables are not supported by this build (Cargo feature `columnar`)".to_string()),
+        other => Err(format!("42704: access method \"{other}\" does not exist")),
+    }
 }
 
 /// The `WITH (…)` storage options after a `CREATE TABLE`'s column list: the

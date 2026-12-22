@@ -50,6 +50,9 @@ fn folded(word: &str) -> String {
 /// unique one (a unique partial index is a constraint, `unique_key`).
 pub fn parse_create(sql: &str) -> Option<Declared> {
     let text = sql.trim().trim_end_matches(';').trim_end();
+    if !crate::core::sql_scan::starts_with_keyword(text, "CREATE") {
+        return None;
+    }
     let words: Vec<&str> = text.split_whitespace().collect();
     let is = |i: usize, w: &str| words.get(i).is_some_and(|x| x.eq_ignore_ascii_case(w));
     if !(is(0, "CREATE") && is(1, "INDEX")) {
@@ -95,6 +98,9 @@ pub fn parse_create(sql: &str) -> Option<Declared> {
 /// the names, folded, and whether `IF EXISTS` was written.
 pub fn parse_drop(sql: &str) -> Option<(Vec<String>, bool)> {
     let text = sql.trim().trim_end_matches(';').trim_end();
+    if !crate::core::sql_scan::starts_with_keyword(text, "DROP") {
+        return None;
+    }
     let words: Vec<&str> = text.split_whitespace().collect();
     let is = |i: usize, w: &str| words.get(i).is_some_and(|x| x.eq_ignore_ascii_case(w));
     if !(is(0, "DROP") && is(1, "INDEX")) {

@@ -2742,83 +2742,81 @@ fn row_in_list(
 /// ordinary `(a = 1) AND (b = 2)` and a tuple `IN` list are both left alone.
 pub(crate) fn expand_row_value_comparisons(clause: &str) -> Result<String, String> {
     const OPS: &[&str] = &[">=", "<=", "<>", "!=", "=", ">", "<"];
-    let mut current = clause.to_string();
+    // One pass, left to right. A comparison's own form is gone through in its
+    // turn, for one inside it: it has a level less each time.
+    let mut out = String::new();
+    let mut copied = 0usize;
+    let bytes = clause.as_bytes();
+    let mut quote: Option<u8> = None;
 
-    // Bounded: each pass replaces one comparison with a form that has no
-    // top-level comma, so the count strictly decreases.
-    for _ in 0..64 {
-        let bytes = current.as_bytes();
-        let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
         let mut replacement: Option<(usize, usize, String)> = None;
-
-        let mut i = 0usize;
-        while i < bytes.len() {
-            let c = bytes[i];
-            match quote {
-                Some(q) => {
-                    if c == q {
-                        quote = None;
-                    }
+        let c = bytes[i];
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
                 }
-                None => {
-                    if c == b'\'' || c == b'"' {
-                        quote = Some(c);
-                    } else if c == b'(' && !opens_a_call(&current, i) {
-                        if let Some(close) = matching_paren_at(&current, i) {
-                            let left_items = split_row_items(&current[i + 1..close]);
-                            if left_items.len() >= 2 {
-                                let after = &current[close + 1..];
-                                let lead = after.len() - after.trim_start().len();
-                                let rest = after.trim_start();
-                                if let Some((text, end)) =
-                                    row_in_list(&current, close + 1 + lead, &left_items)?
-                                {
-                                    replacement = Some((i, end, text));
-                                } else if let Some(op) =
-                                    OPS.iter().find(|op| rest.starts_with(**op))
-                                {
-                                    let tail = rest[op.len()..].trim_start();
-                                    let consumed = close
-                                        + 1
-                                        + lead
-                                        + op.len()
-                                        + (rest[op.len()..].len() - tail.len());
-                                    if tail.starts_with('(') {
-                                        if let Some(rclose) = matching_paren_at(&current, consumed)
-                                        {
-                                            let right_items =
-                                                split_row_items(&current[consumed + 1..rclose]);
-                                            if right_items.len() == left_items.len() {
-                                                let expanded = match *op {
-                                                    "=" => left_items
-                                                        .iter()
-                                                        .zip(right_items.iter())
-                                                        .map(|(l, r)| format!("{l} = {r}"))
-                                                        .collect::<Vec<_>>()
-                                                        .join(" AND "),
-                                                    "<>" | "!=" => left_items
-                                                        .iter()
-                                                        .zip(right_items.iter())
-                                                        .map(|(l, r)| format!("{l} <> {r}"))
-                                                        .collect::<Vec<_>>()
-                                                        .join(" OR "),
-                                                    other => row_comparison(
-                                                        &left_items,
-                                                        &right_items,
-                                                        other,
-                                                    ),
-                                                };
-                                                replacement =
-                                                    Some((i, rclose + 1, format!("({expanded})")));
-                                            } else {
-                                                return Err(format!(
-                                                    "a row comparison needs the same number \
-                                                     of values on both sides, but the left \
-                                                     has {} and the right has {}",
-                                                    left_items.len(),
-                                                    right_items.len()
-                                                ));
-                                            }
+            }
+            None => {
+                if c == b'\'' || c == b'"' {
+                    quote = Some(c);
+                } else if c == b'(' && !opens_a_call(clause, i) {
+                    if let Some(close) = matching_paren_at(clause, i) {
+                        let left_items = split_row_items(&clause[i + 1..close]);
+                        if left_items.len() >= 2 {
+                            let after = &clause[close + 1..];
+                            let lead = after.len() - after.trim_start().len();
+                            let rest = after.trim_start();
+                            if let Some((text, end)) =
+                                row_in_list(clause, close + 1 + lead, &left_items)?
+                            {
+                                replacement = Some((i, end, text));
+                            } else if let Some(op) =
+                                OPS.iter().find(|op| rest.starts_with(**op))
+                            {
+                                let tail = rest[op.len()..].trim_start();
+                                let consumed = close
+                                    + 1
+                                    + lead
+                                    + op.len()
+                                    + (rest[op.len()..].len() - tail.len());
+                                if tail.starts_with('(') {
+                                    if let Some(rclose) = matching_paren_at(clause, consumed)
+                                    {
+                                        let right_items =
+                                            split_row_items(&clause[consumed + 1..rclose]);
+                                        if right_items.len() == left_items.len() {
+                                            let expanded = match *op {
+                                                "=" => left_items
+                                                    .iter()
+                                                    .zip(right_items.iter())
+                                                    .map(|(l, r)| format!("{l} = {r}"))
+                                                    .collect::<Vec<_>>()
+                                                    .join(" AND "),
+                                                "<>" | "!=" => left_items
+                                                    .iter()
+                                                    .zip(right_items.iter())
+                                                    .map(|(l, r)| format!("{l} <> {r}"))
+                                                    .collect::<Vec<_>>()
+                                                    .join(" OR "),
+                                                other => row_comparison(
+                                                    &left_items,
+                                                    &right_items,
+                                                    other,
+                                                ),
+                                            };
+                                            replacement =
+                                                Some((i, rclose + 1, format!("({expanded})")));
+                                        } else {
+                                            return Err(format!(
+                                                "a row comparison needs the same number \
+                                                 of values on both sides, but the left \
+                                                 has {} and the right has {}",
+                                                left_items.len(),
+                                                right_items.len()
+                                            ));
                                         }
                                     }
                                 }
@@ -2827,20 +2825,18 @@ pub(crate) fn expand_row_value_comparisons(clause: &str) -> Result<String, Strin
                     }
                 }
             }
-            if replacement.is_some() {
-                break;
-            }
-            i += 1;
         }
-
-        match replacement {
-            Some((start, end, text)) => {
-                current = format!("{}{}{}", &current[..start], text, &current[end..]);
-            }
-            None => return Ok(current),
+        if let Some((start, end, text)) = replacement {
+            out.push_str(&clause[copied..start]);
+            out.push_str(&expand_row_value_comparisons(&text)?);
+            copied = end;
+            i = end;
+            continue;
         }
+        i += 1;
     }
-    Err("too many row comparisons in one clause".to_string())
+    out.push_str(&clause[copied..]);
+    Ok(out)
 }
 
 /// What a [`NullSpan`] is, for the constant-NULL folds.
@@ -3575,10 +3571,103 @@ fn evaluated(text: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
         || own_scale_arithmetic(text, schema)
         || date_arithmetic(text, schema)
         || timestamp_columns_arithmetic(text, schema)
+        || clock_beside_interval(text)
         || mixed_numeric_columns(text, schema)
         || constant_mixed_comparison(text)
         || quoted_beside_number(text)
         || quoted_and_arithmetic(text)
+        || past_engine_scale_literal(text)
+}
+
+/// Whether `text` writes a number the scan's nine-place arithmetic cannot
+/// carry: more than nine places (`exp(x) < 1e-20`), or past about 10^28
+/// (`x > 1e40`). The evaluator reads it as PostgreSQL's `numeric`, any size;
+/// the scan refused it ("a NUMERIC literal with more than 9 decimal places
+/// is not supported in WHERE-clause arithmetic").
+fn past_engine_scale_literal(text: &str) -> bool {
+    // A number alone, one side of a comparison: the scan meets it at the
+    // column's own scale, exactly, or bounds it there
+    // (`query_parser::bound_inexact_decimal_literal`). Evaluated, it met a
+    // NUMERIC(p, s) column's stored cell at the engine's nine places, and
+    // `a = 0.1234567891` over a NUMERIC(20,10) found nothing.
+    // Any number of places: past what the column keeps, the scan bounds it.
+    let lone = text.trim().trim_start_matches(['-', '+']);
+    if !lone.is_empty() && lone.bytes().all(|c| c.is_ascii_digit() || c == b'.') && lone.bytes().filter(|&c| c == b'.').count() <= 1 {
+        let whole = lone.split('.').next().unwrap_or("").trim_start_matches('0');
+        if whole.len() <= 28 {
+            return false;
+        }
+    }
+    if !lone.is_empty()
+        && lone.bytes().all(|c| c.is_ascii_digit() || matches!(c, b'.' | b'e' | b'E' | b'-' | b'+'))
+        && let Some(w) = crate::core::rql::wide_numeric::parse_text(lone)
+        && w.leading_exponent() < 28
+    {
+        return false;
+    }
+    let b = text.as_bytes();
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    while i < b.len() {
+        let c = b[i];
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if c == b'\'' || c == b'"' {
+            quote = Some(c);
+            i += 1;
+            continue;
+        }
+        let starts = (c.is_ascii_digit() || (c == b'.' && b.get(i + 1).is_some_and(u8::is_ascii_digit)))
+            && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] == b'$' || b[i - 1] == b'.'));
+        if !starts {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < b.len() && (b[i].is_ascii_digit() || b[i] == b'.') {
+            i += 1;
+        }
+        if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
+            let mut j = i + 1;
+            if j < b.len() && (b[j] == b'+' || b[j] == b'-') {
+                j += 1;
+            }
+            if j < b.len() && b[j].is_ascii_digit() {
+                while j < b.len() && b[j].is_ascii_digit() {
+                    j += 1;
+                }
+                i = j;
+            }
+        }
+        if let Some(w) = crate::core::rql::wide_numeric::parse_text(&text[start..i]) {
+            let trimmed = w.to_text();
+            let places = trimmed.split_once('.').map_or(0, |(_, f)| f.trim_end_matches('0').len());
+            if places > crate::core::value_codec::DECIMAL_SCALE as usize || w.leading_exponent() >= 28 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Whether `text` names the clock (`now()`, `current_timestamp`, …) and an
+/// interval: it may compare a difference of the clock and a column with the
+/// interval (`now() - ts < interval '5 days'`), which only the evaluator
+/// types ([`compares_an_interval`], asked of each term). Not let through, the
+/// scan's reader met `now` as a column ("unknown column or unsupported
+/// keyword 'now'"). A term that only shifts the clock (`ts > now() -
+/// interval '1 day'`) is left to the scan by that per-term test.
+fn clock_beside_interval(text: &str) -> bool {
+    use crate::core::sql_scan::contains_ignore_ascii_case as has;
+    has(text, b"interval")
+        && [&b"now("[..], b"current_timestamp", b"localtimestamp", b"statement_timestamp", b"clock_timestamp", b"transaction_timestamp"]
+            .iter()
+            .any(|w| has(text, w))
 }
 
 /// Whether `text` holds arithmetic and names timestamp columns twice or more
@@ -8049,6 +8138,24 @@ fn rewrite_where_in(clause: &str, schema: &SmallVec<[SchemaField; 20]>, scan: bo
                     let Tok::Str(literal) = pattern else {
                         return Err("SIMILAR TO needs a quoted pattern".to_string());
                     };
+                    // `ESCAPE 'e'`: the pattern rewritten with the default
+                    // escape, `\`, the one the matcher reads. It was left
+                    // for the tokenizer ("syntax error at or near escape").
+                    let mut taken = 3;
+                    let rewritten;
+                    let literal = match (toks.get(kw_at + 3), toks.get(kw_at + 4)) {
+                        (Some(t), Some(Tok::Str(e))) if t.is_keyword("escape") => {
+                            let unquote = |q: &str| q.strip_prefix('\'').and_then(|l| l.strip_suffix('\'')).map(|l| l.replace("''", "'"));
+                            let (Some(p), Some(e)) = (unquote(literal), unquote(e)) else {
+                                return Err("SIMILAR TO … ESCAPE needs quoted strings".to_string());
+                            };
+                            let p = crate::core::similar_to::with_backslash_escape(&p, &e)?;
+                            rewritten = format!("'{}'", p.replace('\'', "''"));
+                            taken = 5;
+                            &rewritten
+                        }
+                        _ => literal,
+                    };
                     // A pattern the matcher cannot use fails the statement here
                     // rather than matching nothing on every row.
                     if let Some(inner) = literal
@@ -8068,7 +8175,7 @@ fn rewrite_where_in(clause: &str, schema: &SmallVec<[SchemaField; 20]>, scan: bo
                         &format!("{}{} SIMILARTO {}", if negated { "NOT " } else { "" }, cast_col, literal),
                         schema,
                     ));
-                    i = kw_at + 3;
+                    i = kw_at + taken;
                     continue;
                 }
 

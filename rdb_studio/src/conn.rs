@@ -700,6 +700,27 @@ impl Session {
         }
     }
 
+    /// Writes every row of `table` to a `.crdb` file at `path`: the rows and
+    /// the bytes written. The table keeps its rows.
+    pub async fn export_crdb(&self, table: &str, path: &std::path::Path) -> Result<(u64, u64), String> {
+        let Some(client) = self.native() else {
+            return Err(".crdb files travel over the native protocol: connect with a native profile".to_string());
+        };
+        let written = client.export_crdb(table, path, &rasterizeddb_client::crdb::Export::new()).await.map_err(|e| native_error(&e))?;
+        Ok((written.rows, written.bytes))
+    }
+
+    /// Takes the `.crdb` file at `path` into `table`, one time only: the rows
+    /// stored, and whether the file had been imported there before.
+    pub async fn import_crdb(&self, table: &str, path: &std::path::Path) -> Result<(u64, bool), String> {
+        let Some(client) = self.native() else {
+            return Err(".crdb files travel over the native protocol: connect with a native profile".to_string());
+        };
+        let taken =
+            client.import_crdb(table, path, &rasterizeddb_client::crdb::Import::new().once(true)).await.map_err(|e| native_error(&e))?;
+        Ok((taken.rows, taken.repeat))
+    }
+
     /// Runs one statement and returns its rows.
     ///
     /// Everything the console itself sends goes through here; a statement that

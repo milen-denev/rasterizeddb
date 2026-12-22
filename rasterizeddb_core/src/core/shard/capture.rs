@@ -68,9 +68,28 @@ pub fn database_of_scope(scope: &str) -> Option<u64> {
     scope.split('\0').next()?.parse().ok()
 }
 
+tokio::task_local! {
+    /// Set over a `TRUNCATE`'s emptying of a column-only table
+    /// ([`truncating`]).
+    static TRUNCATING: ();
+}
+
+/// Runs `work`, a `TRUNCATE`'s emptying of a column-only table: its rows
+/// are not recorded one by one (a follower could not find them: the table
+/// has no key), the statement travels instead, and every member empties the
+/// table under the ACCESS EXCLUSIVE it takes.
+pub async fn truncating<F: std::future::Future>(work: F) -> F::Output {
+    TRUNCATING.scope((), work).await
+}
+
+fn is_truncating() -> bool {
+    TRUNCATING.try_with(|_| ()).is_ok()
+}
+
 /// Records `op`, stamped by transaction `tx` of database `database`.
 pub fn record(database: u64, tx: TxId, op: Op) {
     if is_temp(&op)
+        || (is_truncating() && !matches!(op, Op::Ddl { .. }))
         || super::raft_apply::is_applying(database, tx)
         || super::certified::is_uncaptured()
         || crate::replication::Replication::is_local_only()
@@ -110,13 +129,80 @@ fn is_temp(op: &Op) -> bool {
         Op::Insert { table, .. } | Op::Delete { table, .. } | Op::Update { table, .. } => table,
         // Each replica's own bookkeeping table, made where it is first
         // needed: replicated, it would arrive where it already exists.
-        Op::Ddl { sql } => return sql.contains("__rdb_shard_applied"),
+        Op::Ddl { sql } => return sql.contains("__rdb_shard_applied") || names_temporary(sql),
     };
-    t.starts_with("__cte_tmp_")
+    // A statement's materialised relation (`__cte_<name>_…`) and a
+    // session's temporary table (`__cte_tmp_…`): this node's alone.
+    t.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
+        || is_stage(t)
         || t.starts_with("__rdb_tmp_")
         || t.starts_with("__cat_")
         // The applied index is each replica's own.
         || t == "__rdb_shard_applied"
+}
+
+/// Whether a replica can find the rows an UPDATE or a DELETE of `schema`'s
+/// table changes: by a key, or by every column when each compares exactly
+/// as stored. Asked before the leader changes a row, so that a statement no
+/// follower could apply fails there, alone; captured and sent, it halted
+/// every member of the group.
+pub fn addressable(schema: &crate::core::row::schema::TableSchema) -> Result<(), String> {
+    use crate::core::row::identifying_key::{identifying_key, whole_row_key};
+    let name = &schema.name;
+    // The engine's own tables and a statement's: not sent, or sent as
+    // they always were.
+    if name.starts_with("__") || is_stage(name) {
+        return Ok(());
+    }
+    if schema.special.is_column_only() {
+        if is_truncating() {
+            return Ok(());
+        }
+        return Err(format!(
+            "0A000: DELETE is not supported on column-only table \"{name}\" in a Raft group yet (a drain deletes too): \
+             TRUNCATE empties it, and a partition that is dropped takes its rows"
+        ));
+    }
+    if identifying_key(schema).is_some() || whole_row_key(schema).is_some() {
+        return Ok(());
+    }
+    Err(format!(
+        "0A000: UPDATE and DELETE on \"{name}\" are not supported in a Raft group: it has no PRIMARY KEY or UNIQUE \
+         constraint, and a column whose values a replica cannot match exactly (a float, JSON, an array, bytes); \
+         add a key to the table"
+    ))
+}
+
+/// The table an `EXPORT CRDB` or `IMPORT CRDB` makes for itself and drops
+/// before it ends: this node's from start to end.
+fn is_stage(table: &str) -> bool {
+    #[cfg(feature = "columnar")]
+    return table.starts_with(crate::core::columnar::store::STAGE_PREFIX);
+    #[cfg(not(feature = "columnar"))]
+    {
+        let _ = table;
+        false
+    }
+}
+
+/// Whether a schema change is of a relation a statement materialises for
+/// itself or of a session's temporary table: the name it changes, which is
+/// what stands before its first `(` or `AS`, has the reserved prefix. Such
+/// a table is on the node that made it and nowhere else; sent on, every
+/// follower refused the reserved name and its group halted.
+fn names_temporary(sql: &str) -> bool {
+    let prefix = crate::core::rql::cte::TEMP_TABLE_PREFIX;
+    let head = sql.split('(').next().unwrap_or(sql);
+    let mut words = head.split_whitespace();
+    let mut named = false;
+    for word in &mut words {
+        if word.eq_ignore_ascii_case("AS") {
+            break;
+        }
+        let name = word.rsplit('.').next().unwrap_or(word).trim_matches(|c| c == '"' || c == ';' || c == ',');
+        named |= name.starts_with(prefix) || is_stage(name);
+    }
+    named
 }
 
 /// The ops of a committing family, in stamp order: every member's, those of
@@ -302,4 +388,31 @@ pub fn image_of_write(w: &crate::core::row::row::RowWrite) -> Image {
         .iter()
         .map(|c| (c.write_order, c.column_type.to_byte(), c.data.into_slice().to_vec()))
         .collect()
+}
+
+#[cfg(test)]
+mod temporary_tests {
+    #[test]
+    fn a_statements_own_relation_is_no_schema_change_to_send() {
+        for sql in [
+            "CREATE TABLE __cte_g_100_7f82dc34b249782b (g BIGINT)",
+            "DROP TABLE IF EXISTS \"__cte_g_100_7f82dc34b249782b\"",
+            "CREATE TABLE __cte_tmp_00000000000000a1_t (id INT PRIMARY KEY)",
+            "CREATE INDEX i ON __cte_tmp_00000000000000a1_t (id)",
+            "ALTER TABLE public.__cte_tmp_00000000000000a1_t ADD COLUMN c INT",
+            "TRUNCATE __cte_tmp_00000000000000a1_t;",
+        ] {
+            assert!(super::names_temporary(sql), "{sql}");
+            assert!(super::is_temp(&super::Op::Ddl { sql: sql.to_string() }), "{sql}");
+        }
+        for sql in [
+            "CREATE TABLE t (id INT, note TEXT DEFAULT '__cte_x')",
+            "CREATE TABLE t AS SELECT * FROM __cte_w_1_ab",
+            "ALTER TABLE t ADD COLUMN c INT",
+            "CREATE INDEX i ON t (id)",
+            "DROP TABLE t",
+        ] {
+            assert!(!super::names_temporary(sql), "{sql}");
+        }
+    }
 }

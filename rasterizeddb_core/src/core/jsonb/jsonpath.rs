@@ -209,7 +209,7 @@ fn quoted(path: &str, at: usize) -> Result<(String, usize), String> {
                 Some((_, 'v')) => out.push('\u{b}'),
                 Some((j, kind @ ('x' | 'u'))) => {
                     let rest = &path[at + 1 + j + 1..];
-                    let mut take = |from: usize, n: usize| -> Result<u32, String> {
+                    let take = |from: usize, n: usize| -> Result<u32, String> {
                         hex(rest.get(from..from + n).ok_or("invalid Unicode escape sequence")?)
                     };
                     let (mut code, mut used) = if kind == 'x' {
@@ -545,7 +545,7 @@ impl Parser<'_> {
                 if !self.eat("{") {
                     return Ok(PathStep::Descend(0, u32::MAX));
                 }
-                let mut level = |p: &mut Self| -> Result<u32, String> {
+                let level = |p: &mut Self| -> Result<u32, String> {
                     if p.word("last") {
                         return Ok(u32::MAX);
                     }

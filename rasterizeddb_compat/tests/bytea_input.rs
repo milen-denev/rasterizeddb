@@ -283,3 +283,54 @@ async fn substring_of_a_bytea_cuts_its_bytes() {
     let md5: String = sqlx::query_scalar(r"SELECT md5(substr('\x1e'::bytea || decode('000000', 'hex'), 1, 4))").fetch_one(&pool).await.unwrap();
     assert_eq!(md5, "8a4125781c9514d730499f0dc44b660c");
 }
+
+/// A computed bytea in a WHERE clause: `decode(...)`, a concatenation and a
+/// cut compared with a column, a literal, a parameter and each other, as
+/// PostgreSQL's `byteacmp` orders them (bytes, the shorter first). They were
+/// refused: "yields a BYTEA value, which a WHERE clause cannot compare yet".
+#[tokio::test(flavor = "multi_thread")]
+async fn a_computed_bytea_is_compared_in_a_where_clause() {
+    let (_server, pool) = setup().await;
+    pool.execute(r"INSERT INTO blobs VALUES (1, '\x01'), (2, '\x0102'), (3, '\xff'), (4, ''), (5, '\x5c')").await.expect("insert");
+    pool.execute("CREATE TABLE opt (id INT PRIMARY KEY, b BYTEA, h TEXT)").await.unwrap();
+    pool.execute(r"INSERT INTO opt VALUES (1, '\x0102', '0102'), (2, NULL, '01'), (3, '\x', NULL)").await.unwrap();
+    for (sql, want) in [
+        ("SELECT id FROM blobs WHERE b = decode('01', 'hex') ORDER BY id", &[1][..]),
+        ("SELECT id FROM blobs WHERE decode('0102', 'hex') = b ORDER BY id", &[2]),
+        ("SELECT id FROM blobs WHERE b <> decode('01', 'hex') ORDER BY id", &[2, 3, 4, 5]),
+        ("SELECT id FROM blobs WHERE b > decode('01', 'hex') ORDER BY id", &[2, 3, 5]),
+        ("SELECT id FROM blobs WHERE b <= decode('0102', 'hex') ORDER BY id", &[1, 2, 4]),
+        ("SELECT id FROM blobs WHERE b = decode('', 'hex')", &[4]),
+        ("SELECT id FROM blobs WHERE b = decode('/w==', 'base64')", &[3]),
+        (r"SELECT id FROM blobs WHERE b = '\x01'::bytea || '\x02'::bytea", &[2]),
+        (r"SELECT id FROM blobs WHERE b || '\x02'::bytea = '\x0102'", &[1]),
+        (r"SELECT id FROM blobs WHERE substring(b from 1 for 1) = '\x01' ORDER BY id", &[1, 2]),
+        (r"SELECT id FROM blobs WHERE substring(b from 1 for 1) = substring('\x0199'::bytea from 1 for 1) ORDER BY id", &[1, 2]),
+        ("SELECT id FROM blobs WHERE b IN (decode('01', 'hex'), decode('ff', 'hex')) ORDER BY id", &[1, 3]),
+        ("SELECT id FROM blobs WHERE b NOT IN (decode('01', 'hex'), decode('ff', 'hex')) ORDER BY id", &[2, 4, 5]),
+        ("SELECT id FROM blobs WHERE b BETWEEN decode('01', 'hex') AND decode('5c', 'hex') ORDER BY id", &[1, 2, 5]),
+        (r"SELECT id FROM blobs WHERE CASE WHEN id < 3 THEN b ELSE '\x00'::bytea END = '\x01'", &[1]),
+        ("SELECT id FROM opt WHERE b = decode(h, 'hex')", &[1]),
+        ("SELECT id FROM opt WHERE coalesce(b, decode(h, 'hex')) = decode('01', 'hex')", &[2]),
+        ("SELECT id FROM opt WHERE NOT (b = decode('01', 'hex')) ORDER BY id", &[1, 3]),
+        ("SELECT id FROM opt WHERE decode(h, 'hex') IS NULL", &[3]),
+        ("SELECT o.id FROM opt o JOIN blobs b ON b.b = decode(o.h, 'hex') ORDER BY 1", &[1, 2]),
+    ] {
+        let got: Vec<i32> = sqlx::query_scalar(AssertSqlSafe(sql)).fetch_all(&pool).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(got, want, "{sql}");
+    }
+    let got: Vec<i32> = sqlx::query_scalar("SELECT id FROM blobs WHERE b = decode($1, 'hex')").bind("0102").fetch_all(&pool).await.expect("a bound hex text");
+    assert_eq!(got, [2]);
+    let got: Vec<i32> = sqlx::query_scalar("SELECT id FROM blobs WHERE substring(b from 1 for 1) = $1 ORDER BY id")
+        .bind(&[1u8][..])
+        .fetch_all(&pool)
+        .await
+        .expect("a bound bytea");
+    assert_eq!(got, [1, 2]);
+    assert_eq!(pool.execute("UPDATE blobs SET id = 9 WHERE b = decode('ff', 'hex')").await.unwrap().rows_affected(), 1);
+    assert_eq!(pool.execute("DELETE FROM blobs WHERE b = decode('ff', 'hex')").await.unwrap().rows_affected(), 1);
+    // No such operator, as in PostgreSQL: bytea with text.
+    let sql = "SELECT id FROM opt WHERE substring(b from 1 for 1) = h";
+    let e = pool.execute(sql).await.expect_err(sql);
+    assert_eq!(e.as_database_error().and_then(|d| d.code()).as_deref(), Some("42883"), "{sql}: {e}");
+}

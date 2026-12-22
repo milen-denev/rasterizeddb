@@ -139,6 +139,9 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
                 small_button("INSERT ROW", editable.then_some(Message::BeginInsert)),
                 small_button("ADD COLUMN", Some(Message::OpenModal(ModalKind::AddColumn))),
                 small_button("IMPORT CSV", Some(Message::ImportCsv)),
+                // A whole table, as the compressed column file the server writes.
+                small_button("EXPORT .CRDB", Some(Message::ExportCrdb)),
+                small_button("IMPORT .CRDB", Some(Message::ImportCrdb)),
                 small_button("REFRESH", Some(Message::SelectTable(table.to_string()))),
                 // Labelled for what it is. Exporting page 3 and getting a file
                 // called `users.csv` invites someone to think they have the

@@ -500,6 +500,9 @@ impl Drop for Ended<'_> {
     }
 }
 
+/// The largest buffer of written requests a connection keeps for the next.
+const KEEP_OUT: usize = 1 << 20;
+
 /// What the connection's task keeps between polls.
 struct Link {
     /// The connection this task owns; see [`State::epoch`].
@@ -569,6 +572,14 @@ impl Link {
                 }
             }
 
+            // A large request's buffer goes back once it is written. Kept, as
+            // a small one's is, each connection would hold two of the largest
+            // it ever sent.
+            if self.written == self.out.len() && self.out.capacity() > KEEP_OUT {
+                self.out = Vec::new();
+                self.written = 0;
+            }
+
             if self.written == self.out.len() && self.unflushed {
                 match Pin::new(&mut *stream).poll_flush(cx) {
                     Poll::Ready(Ok(())) => self.unflushed = false,
@@ -626,6 +637,14 @@ impl Link {
                     let refused = RastcpError::MessageTooLarge { len: *len, max: *max };
                     state.refuse(tag.id, refused, &mut self.wakers);
                     broken = Some(RastcpError::ConnectionClosed);
+                }
+
+                // Down before any caller is woken: one answered here sends
+                // its next request at once, and while the connection still
+                // counted as up that request went out on it and failed with
+                // it, though it was never sent.
+                if let Some(reason) = &broken {
+                    state.lose(reason, &mut self.wakers);
                 }
 
                 if broken.is_none() && self.deadline.is_some() {

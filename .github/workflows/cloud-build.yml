@@ -1,0 +1,242 @@
+name: Cloud build - enterprise server and gateway, linux x86_64
+
+# What RasterizedDB Cloud runs, and nothing else: the enterprise server
+# (rasterizeddb_core_enterprise) and the enterprise gateway
+# (rasterizeddb_gateway_enterprise) for x86-64 Linux, built exactly as
+# release-binaries.yml builds them (release profile, fat LTO, PGO, BOLT, the
+# same features) but side by side on two runners, with no Studio, tools,
+# other platforms, images or GitHub release.
+#
+# The artifact has the name and the layout of the release's, so the cloud's
+# publish-release.sh takes this run's number as it takes a release's:
+#
+#   rasterizeddb_website/deploy/pms-host/publish-release.sh RUN_ID
+#
+# Started by a push to the branch `cloud/build`, from any commit:
+#
+#   git push -f origin HEAD:cloud/build
+#
+# (always the same branch: a branch sees only its own caches and main's), or
+# by hand (Actions > this workflow, or `gh workflow run cloud-build.yml --ref
+# cloud/build`).
+#
+# The training half of PGO (an instrumented build of everything, then the
+# workload) is done once and kept: a run takes the profile of the latest run
+# of this workflow with the same rustc, up to 14 days old, and trains anew
+# when there is none, or when started by hand with `train` on. `pgo` off
+# gives plain release binaries: for a trial, not for customers.
+#
+# Everything here runs on the standard hosted runners, which are free for a
+# public repository.
+#
+# It compiles and smoke-tests; it runs no test suite. CI does that, on dev.
+
+on:
+  push:
+    branches: ["cloud/**"]
+  workflow_dispatch:
+    inputs:
+      pgo:
+        description: "Build with PGO and BOLT; off builds plain release binaries"
+        type: boolean
+        default: true
+      train:
+        description: "Record a new PGO profile instead of taking the last one"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: cloud-build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_MIN_STACK: "33554432"
+  TARGET: x86_64-unknown-linux-gnu
+  PGO: ${{ github.event_name != 'workflow_dispatch' || inputs.pgo }}
+
+jobs:
+  build:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false  # each half records its own profile, even if the other fails
+      matrix:
+        include:
+          - { part: server, package: rasterizeddb_server, bin: rasterizeddb_core_enterprise, features: "sharding_raft,sharding_2pc", file: rasterizeddb-enterprise }
+          - { part: gateway, package: rasterizeddb_gateway_enterprise, bin: rasterizeddb_gateway_enterprise, features: all, file: rasterizeddb-gateway-enterprise }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          target: ${{ env.TARGET }}
+          cache-key: -cloud-${{ matrix.part }}
+
+      # The server's last link holds the whole program. A runner that ran out of
+      # memory in it does not fail: it goes silent, and GitHub takes an hour to
+      # give the job up.
+      - name: Swap space
+        run: |
+          free -m; df -h / /mnt 2>/dev/null || true
+          sudo fallocate -l 12G /cloud-build.swap
+          sudo chmod 600 /cloud-build.swap
+          sudo mkswap /cloud-build.swap >/dev/null
+          sudo swapon /cloud-build.swap
+          free -m
+
+      # RUSTFLAGS must stay unset: the per-target flags are in
+      # .cargo/config.toml, and pgo-build.sh adds its own to them.
+      # bolt-20's packages are kept in the cache: the runners' mirror once
+      # took six minutes to send them.
+      - uses: actions/cache@v4
+        if: env.PGO == 'true'
+        with:
+          path: ~/bolt-debs
+          key: bolt-20-ubuntu-24.04-v1
+      - name: PGO and BOLT tools
+        if: env.PGO == 'true'
+        run: |
+          rustup component add llvm-tools
+          if ! ls ~/bolt-debs/*.deb >/dev/null 2>&1; then
+            mkdir -p ~/bolt-debs/partial
+            # The image lists package servers nothing here needs, and one that
+            # is down fails the whole refresh.
+            sudo rm -f /etc/apt/sources.list.d/microsoft* /etc/apt/sources.list.d/azure*
+            sudo apt-get update -q
+            sudo apt-get install -y -q --no-install-recommends --download-only -o Dir::Cache::archives="$HOME/bolt-debs" bolt-20
+            sudo rm -rf ~/bolt-debs/partial ~/bolt-debs/lock
+            sudo chown -R "$USER" ~/bolt-debs
+          fi
+          sudo dpkg -i ~/bolt-debs/*.deb
+          bolt=$(command -v llvm-bolt-20 || echo /usr/lib/llvm-20/bin/llvm-bolt)
+          "$bolt" --version | head -3
+          echo "LLVM_BOLT=$bolt" >> "$GITHUB_ENV"
+          echo "RUSTC_VERSION=$(rustc -V | cut -d' ' -f2)" >> "$GITHUB_ENV"
+
+      # Only a profile this repository's own cloud/ branches recorded: a pull
+      # request from a fork can upload an artifact under any name.
+      - name: The last recorded profile
+        if: env.PGO == 'true' && !inputs.train
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          since=$(date -u -d '14 days ago' +%Y-%m-%dT%H:%M:%SZ)
+          name="pgo-${{ matrix.part }}-$RUSTC_VERSION"
+          id=$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name&per_page=100" --jq "
+            [.artifacts[]
+              | select(.expired | not)
+              | select(.created_at > \"$since\")
+              | select(.workflow_run.head_repository_id == .workflow_run.repository_id)
+              | select(.workflow_run.head_branch | startswith(\"cloud/\"))]
+            | sort_by(.created_at) | last | .id // empty") || id=""
+          if [ -z "$id" ]; then echo "no profile named $name: this run trains"; exit 0; fi
+          mkdir -p "$RUNNER_TEMP/profile"
+          if gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/profile.zip" \
+            && unzip -q "$RUNNER_TEMP/profile.zip" -d "$RUNNER_TEMP/profile" \
+            && [ -s "$RUNNER_TEMP/profile/merged.profdata" ] && [ -s "$RUNNER_TEMP/profile/pgo_train" ]; then
+            echo "takes the profile $name (artifact $id)"
+            echo "PGO_PROFILE=$RUNNER_TEMP/profile" >> "$GITHUB_ENV"
+          else
+            echo "::warning::the profile $name (artifact $id) could not be read: this run trains"
+          fi
+
+      # The gateway trains in front of a server. The latest release's does:
+      # waiting for the other job's would put the two builds end to end
+      # again, and only the gateway is measured.
+      - name: A server for the gateway's training
+        if: env.PGO == 'true' && matrix.part == 'gateway'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag=$(gh release list --exclude-drafts --exclude-pre-releases --json tagName -q '[.[] | select(.tagName | test("^v[0-9]"))][0].tagName')
+          mkdir -p "$RUNNER_TEMP/shard"
+          gh release download "$tag" -D "$RUNNER_TEMP/shard" -p "rasterizeddb-enterprise-${tag#v}-linux-x86_64.tar.gz"
+          tar xzf "$RUNNER_TEMP"/shard/*.tar.gz -C "$RUNNER_TEMP/shard"
+          shard=$(find "$RUNNER_TEMP/shard" -type f -name rasterizeddb-enterprise | head -1)
+          [ -x "$shard" ] || { echo "::error::$tag has no enterprise server"; exit 1; }
+          echo "trains in front of the $tag server"
+          echo "PGO_SHARD=$shard" >> "$GITHUB_ENV"
+
+      - name: Build (release profile, fat LTO, PGO, BOLT)
+        if: env.PGO == 'true'
+        env:
+          PGO_PACKAGE: ${{ matrix.package }}
+          PGO_BIN: ${{ matrix.bin }}
+          PGO_FEATURES: ${{ matrix.features }}
+        run: |
+          # What the build leaves of the memory, for a run that goes silent.
+          (while sleep 60; do free -m | awk '/Mem|Swap/ {printf "%s used %s MB  ", $1, $3} END {print ""}'; done) &
+          trap "kill $!" EXIT
+          bash .github/scripts/pgo-build.sh "$TARGET"
+      - name: Keep the recorded profile
+        if: env.PGO == 'true' && env.PGO_PROFILE == ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: pgo-${{ matrix.part }}-${{ env.RUSTC_VERSION }}
+          path: |
+            target/pgo-${{ env.TARGET }}-${{ matrix.bin }}/merged.profdata
+            target/pgo-${{ env.TARGET }}-${{ matrix.bin }}/pgo_train
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Build (release profile, fat LTO)
+        if: env.PGO != 'true'
+        run: |
+          features="--features ${{ matrix.features }}"
+          [ "${{ matrix.features }}" = all ] && features=--all-features
+          cargo build --locked --release --target "$TARGET" -p ${{ matrix.package }} --bin ${{ matrix.bin }} $features
+
+      - name: Smoke test the server
+        if: matrix.part == 'server'
+        run: |
+          cargo build --locked --target "$TARGET" -p rasterizeddb_client --example quickstart
+          bash .github/scripts/smoke.sh "target/$TARGET/release/${{ matrix.bin }}" "target/$TARGET/debug/examples/quickstart"
+
+      - name: The gateway starts
+        if: matrix.part == 'gateway'
+        run: |
+          "target/$TARGET/release/${{ matrix.bin }}" --supports handover
+
+      - name: Take the binary
+        run: |
+          mkdir -p part
+          cp "target/$TARGET/release/${{ matrix.bin }}" "part/${{ matrix.file }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.part }}
+          path: part/
+          if-no-files-found: error
+          retention-days: 1
+
+  package:
+    name: package
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: part-*
+          merge-multiple: true
+          path: part
+      - name: Package, as the release does
+        run: |
+          version="$(sed -n 's/^version = "\(.*\)"/\1/p' rasterizeddb_core/Cargo.toml | head -1)"
+          name="rasterizeddb-enterprise-$version-linux-x86_64"
+          mkdir -p "dist/$name"
+          cp part/rasterizeddb-enterprise part/rasterizeddb-gateway-enterprise README.md LICENSE-POLYFORM-SB "dist/$name/"
+          chmod 0755 "dist/$name"/rasterizeddb-*
+          tar czf "dist/$name.tar.gz" -C dist "$name"
+          (cd "dist/$name" && sha256sum rasterizeddb-*) | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: enterprise-linux-x86_64
+          path: dist/*.tar.gz
+          if-no-files-found: error

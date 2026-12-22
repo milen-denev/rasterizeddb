@@ -109,3 +109,34 @@ async fn native_statements_checkpoint_a_table() {
     let r = native(&gated, true, "SELECT rdb_index_checkpoint('charges')").await;
     assert_eq!(the_line(&r), "1 of 1 clean");
 }
+
+/// `CREATE TABLE … (LIKE …)` over the native protocol makes the table that
+/// pgwire makes: the columns, and with `INCLUDING ALL` the defaults and the
+/// keys, so a duplicate is refused. A source that is not there is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn native_create_table_like_copies_columns_defaults_and_keys() {
+    let dir = tempfile::tempdir().expect("dir");
+    let database = Arc::new(Database::new(dir.path().to_str().expect("utf-8")).await);
+    for sql in [
+        "CREATE TABLE src (id BIGINT PRIMARY KEY, code TEXT UNIQUE, qty INTEGER DEFAULT 2)",
+        "CREATE TABLE plain (LIKE src)",
+        "CREATE TABLE full_copy (LIKE src INCLUDING ALL)",
+        "INSERT INTO full_copy (id, code) VALUES (1, 'a')",
+    ] {
+        let response = run_native_query_for_tests(sql, database.clone()).await;
+        assert_ne!(response.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&response));
+    }
+    let sql = "SELECT column_name FROM information_schema.columns WHERE table_name = 'plain'";
+    assert_eq!(rows(&run_native_query_for_tests(sql, database.clone()).await, sql), 3);
+    let sql = "SELECT id FROM full_copy WHERE qty = 2";
+    assert_eq!(rows(&run_native_query_for_tests(sql, database.clone()).await, sql), 1);
+    for sql in ["INSERT INTO full_copy (id, code) VALUES (2, 'a')", "CREATE TABLE nothing (LIKE missing)"] {
+        let response = run_native_query_for_tests(sql, database.clone()).await;
+        assert_eq!(response.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&response));
+    }
+    // Without INCLUDING, the default stays behind.
+    let response = run_native_query_for_tests("INSERT INTO plain (id, code) VALUES (1, 'a')", database.clone()).await;
+    assert_ne!(response.first(), Some(&3), "{}", String::from_utf8_lossy(&response));
+    let sql = "SELECT id FROM plain WHERE qty IS NULL";
+    assert_eq!(rows(&run_native_query_for_tests(sql, database.clone()).await, sql), 1);
+}

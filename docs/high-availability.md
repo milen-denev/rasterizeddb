@@ -48,4 +48,5 @@ A transaction that was open when its node stopped is rolled back and must be run
 - Asynchronous replication is eventually consistent: two nodes changing the same rows at the same moment both commit, and the conflict policy decides afterwards. Use `majority` with strict replication, or certified mode, where that is not acceptable.
 - No setup moves an open transaction to another node. It is rolled back, and the client runs it again.
 - Per-shard Raft replicas are a preview; until the gateway follows a leader change, protect each shard as a single server.
+- In a Raft group (a shard's replicas), an `UPDATE` or a `DELETE` reaches the followers by the row's key. A table with no primary key or unique constraint is addressed by every column instead, which works when each column compares exactly as stored; a table with no key and a float, JSON, array or bytes column refuses `UPDATE` and `DELETE` (`0A000`). Give such a table a key.
 - Tables kept in memory are empty after a restart of their server.

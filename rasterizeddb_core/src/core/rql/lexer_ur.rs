@@ -160,8 +160,10 @@ fn encode_assignment(
     // number as written, every digit and its display scale.
     if crate::core::value_codec::keeps_own_scale(field) && !trimmed.eq_ignore_ascii_case("NULL") {
         let text = crate::core::rql::column_default::strip_redundant_cast(trimmed);
-        let cell = crate::core::value_codec::own_scale_cell(text)
+        let cell = crate::core::value_codec::own_scale_cell_any(text)
             .ok_or_else(|| crate::core::value_codec::refusal_for_column(field, text))?;
+        // Held to a declared `NUMERIC(p, s)` past 38 digits.
+        let cell = crate::core::value_codec::hold_declared_numeric(cell, scale, precision)?;
         let mut mb = MEMORY_POOL.acquire(cell.len());
         mb.into_slice_mut().copy_from_slice(&cell);
         return Ok(mb);
@@ -811,9 +813,7 @@ fn parse_update_row(
 
         // A fixed-width column has to fill its slot; `value_to_mb` yields an
         // empty block for NULL and for anything it could not parse.
-        let data = if field.db_type.is_variable_width()
-            || data.into_slice().len() == field.size as usize
-        {
+        let data = if crate::core::value_codec::fits_slot(&field.db_type, field.size, data.into_slice()) {
             data
         } else {
             let mut mb = MEMORY_POOL.acquire(field.size as usize);

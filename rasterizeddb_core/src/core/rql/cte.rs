@@ -1766,7 +1766,7 @@ fn temp_name(cte: &str, statement: &str, index: usize) -> String {
 /// A name is a relation reference when it follows `FROM`/`JOIN`, or when it
 /// qualifies something (`domain_id.id`). A name *preceded* by a dot is a column
 /// of something else and is left as it is.
-fn replace_relation_references(sql: &str, from: &str, to: &str) -> String {
+pub(crate) fn replace_relation_references(sql: &str, from: &str, to: &str) -> String {
     // Bytes, not `char`s: pushing a byte of a multi-byte character as a
     // `char` re-encoded it on its own, so `t = 'é'` in a statement over a CTE
     // compared against `'Ã©'` and matched nothing.
@@ -3081,8 +3081,9 @@ async fn count_rows_of(
         drop_temps(database, &inner.temps, tx).await;
     }
     let (rows, _) = counted.map_err(|e| {
-        let inner = e.strip_prefix("subquery failed: ").unwrap_or(&e);
-        if crate::core::rql::expr::is_input_error(inner) {
+        let inner = e.trim_start_matches("subquery failed: ");
+        // Nor is a derived table a rewrite made named to a client.
+        if crate::core::rql::expr::is_input_error(inner) || alias.starts_with("__") {
             inner.to_string()
         } else {
             format!("the subquery for '{}' failed: {}", alias, e)
@@ -3121,8 +3122,9 @@ async fn build_derived(
             // A value's input error is PostgreSQL's own words, unwrapped:
             // a join operand computed by a derived table (`join_on`) is
             // reported as the join reports it there.
-            let inner = e.strip_prefix("subquery failed: ").unwrap_or(&e);
-            if crate::core::rql::expr::is_input_error(inner) {
+            let inner = e.trim_start_matches("subquery failed: ");
+            // Nor is a derived table a rewrite made named to a client.
+            if crate::core::rql::expr::is_input_error(inner) || alias.starts_with("__") {
                 inner.to_string()
             } else {
                 format!("the subquery for '{}' failed: {}", alias, e)
@@ -3688,6 +3690,21 @@ async fn materialize_derived_inner(
         found_any = true;
     }
 
+    // A paginator's `count(*)` over a derived table that only filters and
+    // orders: the count of its FROM and WHERE, with nothing materialised
+    // (`count_over_derived`). Before the computed items below: the derived
+    // table's own (`unnest(…) v(id)`) become this statement's by it, and
+    // were left unread ("missing FROM-clause entry for table v").
+    let mut unknown_column = None;
+    match crate::core::rql::count_over_derived::rewrite_known(&current, &columns_of) {
+        Some(Ok(counted)) => {
+            current = counted;
+            found_any = true;
+        }
+        Some(Err(column)) => unknown_column = Some(column),
+        None => {}
+    }
+
     // `SELECT generate_series(1, 3)`: the `FROM` form it means.
     if let Some(form) = crate::core::rql::table_functions::select_list_form(&current) {
         current = form;
@@ -3748,14 +3765,6 @@ async fn materialize_derived_inner(
         current = format!("{}{} {}{}", &current[..item.start], temp, item.alias, &current[item.end..]);
     }
 
-    // A paginator's `count(*)` over a derived table that only filters and
-    // orders: the count of its FROM and WHERE, with nothing materialised
-    // (`count_over_derived`).
-    if let Some(counted) = crate::core::rql::count_over_derived::rewrite(&current) {
-        current = counted;
-        found_any = true;
-    }
-
     // Bounded: each pass replaces one derived table with a name, so the count
     // strictly decreases. The cap is a backstop against a rewrite that fails to
     // shrink rather than a real limit on how many a statement may have.
@@ -3777,7 +3786,9 @@ async fn materialize_derived_inner(
         let inner = whole_rows_with_hidden(&inner, database).unwrap_or(inner);
         // `SELECT count(*) FROM (…) q`: its rows are counted, not kept.
         if crate::core::rql::count_over_derived::counts_all_of(&current, start, end) {
-            let (temp, rewritten) = count_rows_of(&inner, &alias, &current, start, database, tx).await?;
+            let (temp, rewritten) = count_rows_of(&inner, &alias, &current, start, database, tx)
+                .await
+                .map_err(|e| crate::core::rql::count_over_derived::unknown_column_error(e, unknown_column.as_deref()))?;
             temps.push(temp);
             current = rewritten;
             continue;

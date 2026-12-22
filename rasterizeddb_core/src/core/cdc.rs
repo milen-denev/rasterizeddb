@@ -114,13 +114,27 @@ fn count_slot(database: u64, added: bool) {
 }
 
 fn internal(table: &str) -> bool {
-    table.starts_with("__")
+    // (`crdb_stage_`: the table an `EXPORT CRDB` or `IMPORT CRDB` makes for
+    // itself and drops before it ends.)
+    table.starts_with("__") || table.starts_with("crdb_stage_")
+}
+
+tokio::task_local! {
+    /// Set over work that moves rows inside this node's storage and changes
+    /// no row a reader sees (a column-only table's waiting rows going into
+    /// its row groups): no slot is told.
+    static UNSTREAMED: ();
+}
+
+/// Runs `work` with none of its writes recorded for a slot.
+pub async fn unstreamed<F: std::future::Future>(work: F) -> F::Output {
+    UNSTREAMED.scope((), work).await
 }
 
 /// Records `raw`, stamped by transaction `tx` of database `database`.
 /// The caller asked [`active`].
 pub fn record(database: u64, tx: TxId, raw: Raw) {
-    if internal(raw.table()) || !has_slot(database) {
+    if internal(raw.table()) || !has_slot(database) || UNSTREAMED.try_with(|_| ()).is_ok() {
         return;
     }
     let seq = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -130,6 +144,12 @@ pub fn record(database: u64, tx: TxId, raw: Raw) {
 /// The database id a table's cache scope names (`"<db_id>\0…"`).
 pub fn database_of_scope(scope: &str) -> Option<u64> {
     scope.split('\0').next()?.parse().ok()
+}
+
+/// Whether a change of `table`'s rows in `database` reaches a slot: asked
+/// before rows are read only to be recorded.
+pub fn streams(database: u64, table: &str) -> bool {
+    active() && !internal(table) && has_slot(database) && UNSTREAMED.try_with(|_| ()).is_err()
 }
 
 /// A stored row as an image.

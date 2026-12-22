@@ -60,6 +60,10 @@ const VIEWS: &[&str] = &[
     "pg_constraint",
     "pg_rdb_constraint_keys",
     "pg_rdb_search_columns",
+    "pg_rdb_analytics_tables",
+    "pg_rdb_analytics_jobs",
+    "pg_rdb_columnar_partitions",
+    "pg_rdb_columnar_columns",
     "pg_am",
     "pg_roles",
     "pg_authid",
@@ -121,6 +125,9 @@ pub fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]> {
     use DbType::{BOOL, DATETIME, I64, STRING};
     if from_model(view) {
         return crate::core::rql::catalog_model::columns_of(view);
+    }
+    if let Some(columns) = crate::pgwire::declared_partition_statements::analytics::columns_of(view) {
+        return Some(columns);
     }
     Some(match view {
         // `pg_stat_statements`, as its extension defines it, minus the columns
@@ -1745,6 +1752,10 @@ async fn build(
             let rows = crate::core::rql::catalog_model::rows_of(v, model).expect("a model relation has rows");
             crate::core::rql::catalog_model::table_sql(&temp, columns, &rows)
         }
+        v if let Some(columns) = crate::pgwire::declared_partition_statements::analytics::columns_of(v) => {
+            let rows = crate::pgwire::declared_partition_statements::analytics::rows_of(v, database, &tables, view_tx).await?;
+            crate::core::rql::catalog_model::table_sql(&temp, columns, &rows)
+        }
         // `information_schema.columns`, which is how an application asks
         // whether a column exists before using it. Named `columns` here because
         // the qualifier is stripped before the lookup.
@@ -1824,7 +1835,7 @@ async fn build(
                 }
             }
             // A view's columns and their types, as its query describes them.
-            for view in view_defs.iter().filter(|v| v.kind == crate::core::rql::views::ViewKind::View) {
+            for view in view_defs.iter().filter(|v| v.kind != crate::core::rql::views::ViewKind::Materialized) {
                 let select = format!("SELECT * FROM {}", crate::core::rql::views::quote_ident(&view.name));
                 let Ok(Some((fields, true))) = Box::pin(crate::pgwire::describe_query(database, &select)).await else {
                     continue;
@@ -1940,7 +1951,7 @@ async fn build(
             use crate::core::rql::views::ViewKind;
             let wanted = if view == "pg_matviews" { ViewKind::Materialized } else { ViewKind::View };
             let mut rows = Vec::new();
-            for def in view_defs.iter().filter(|v| v.kind == wanted) {
+            for def in view_defs.iter().filter(|v| v.kind.is(wanted)) {
                 rows.push(match view {
                     "views" => format!(
                         "INSERT INTO {} (table_catalog, table_schema, table_name, view_definition, check_option, \
@@ -2312,7 +2323,7 @@ async fn build(
                                 pg_ident(&g.decl.name),
                                 SCHEMA,
                                 pg_ident(name),
-                                if source.simple { "simple" } else { "english" },
+                                source.config.name(),
                                 document
                             ),
                         ));
@@ -2503,7 +2514,7 @@ async fn measure_databases(
     Ok(())
 }
 
-async fn relation_size(database: &Arc<Database>, name: &str) -> Result<(u64, i64, u64), String> {
+pub(crate) async fn relation_size(database: &Arc<Database>, name: &str) -> Result<(u64, i64, u64), String> {
     let totals = totals_of(database, name).await?;
     Ok((totals.bytes, live_and_dead(&totals).0, totals.index_bytes))
 }
@@ -2633,7 +2644,7 @@ fn live_and_dead(totals: &crate::core::database::RelationTotals) -> (i64, i64) {
 /// [`crate::core::index::for_schema`] builds them: `CREATE INDEX`, then the
 /// primary key, inline UNIQUE columns and table-level keys. Gin and path
 /// indexes are left out; each is always built under its own name.
-fn shared_declarations(schema: &crate::core::row::schema::TableSchema) -> Vec<(String, bool, Vec<u32>, Option<String>)> {
+pub(crate) fn shared_declarations(schema: &crate::core::row::schema::TableSchema) -> Vec<(String, bool, Vec<u32>, Option<String>)> {
     use crate::core::rql::unique_key::{implicit_key_name, pkey_name};
     let by_name = |name: &str| {
         schema

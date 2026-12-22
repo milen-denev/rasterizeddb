@@ -483,6 +483,11 @@ pub(crate) const RENAMED_SUFFIXES: &[&str] = &[
     // A ledger table's or vault's policy records (`ledger_hooks::policy_sidecar`):
     // a table that says it is one refuses to open without them.
     "_schema_LEDGER.db",
+    // A columnar table's row groups and their manifest (`columnar::store`).
+    // Derived, but a manifest left behind would be the next table's of the
+    // name: rows of one table answered for another.
+    "_schema_COLSEG.db",
+    "_schema_COLMAN.db",
     // Derived: the filter rebuilds from the pointers and the sequence from
     // `load_id_sequence`, so a failure to copy either is recoverable. They are
     // copied anyway because copying is cheaper than rebuilding.
@@ -1737,6 +1742,11 @@ impl Database {
             // wrong for the build that wrote them (V14).
             if let Err(e) = incompat::check(std::path::Path::new(location)) {
                 return Err(format!("refusing to open the database at {location}: {e}"));
+            }
+            // Rows here may point at NUMERICs in their tails: every read from
+            // now on resolves them (`wide_numeric::STORED`).
+            if incompat::flags(std::path::Path::new(location)).is_ok_and(|f| f.iter().any(|f| f == incompat::NUMERIC_WIDE_V1)) {
+                crate::core::rql::wide_numeric::STORED.store(true, std::sync::atomic::Ordering::Relaxed);
             }
             // Asked before anything below creates a file: a directory being
             // made a database now starts a `Created` generation.
@@ -4864,6 +4874,25 @@ impl Database {
         {
             self.require_composite_foreign_keys()?;
         }
+        // A column-only table's rows are not where a key's check, or a
+        // document's store, would look for them.
+        if create_table.special.is_column_only() {
+            let what = if create_table.primary_key.is_some() || !create_table.unique_columns.is_empty() || !create_table.unique_keys.is_empty() {
+                Some("a PRIMARY KEY or UNIQUE constraint")
+            } else if !create_table.foreign_keys.is_empty() {
+                Some("a FOREIGN KEY")
+            } else if !create_table.json_columns.is_empty() {
+                Some("a JSON column")
+            } else {
+                None
+            };
+            if let Some(what) = what {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("0A000: {what} is not supported on a column-only table (\"{}\")", create_table.table_name),
+                ));
+            }
+        }
         // A ledger table or vault: the directory is fenced first.
         self.require_special(create_table.special)?;
         let table_name = &create_table.table_name;
@@ -4994,7 +5023,11 @@ impl Database {
         // (`<table>_<column>_key`) until a restart renamed it `<table>_pkey`.
         // pg_indexes showed a name `DROP INDEX` and `DROP CONSTRAINT` did not
         // know, and the name changed under the client at the next restart.
-        let reopen = (!create_table.unique_keys.is_empty() || create_table.primary_key.is_some())
+        //
+        // So for a column-only table, whose kind its header took after it
+        // opened: reopened, it is known to the forget sweep by its row
+        // groups (`columnar::store::register_only`) and keeps no filter.
+        let reopen = (!create_table.unique_keys.is_empty() || create_table.primary_key.is_some() || create_table.special.is_column_only())
             .then(|| create_table.table_name.clone());
         self.install_table(create_table.table_name, Arc::new(table));
         if let Some(name) = reopen {
@@ -5052,6 +5085,7 @@ impl Database {
             SpecialTable::None => return Ok(()),
             SpecialTable::Ledger => incompat::LEDGER_V1,
             SpecialTable::Vault => incompat::VAULT_V1,
+            SpecialTable::Columnar | SpecialTable::ColumnOnly => incompat::COLUMNAR_V1,
         };
         match self.location.as_deref() {
             Some(root) => incompat::require(std::path::Path::new(root), flag),
@@ -5808,6 +5842,9 @@ async fn write_schema_sidecars(
     if ct.special.is_special() {
         schema.special = ct.special;
         schema.ledger_policy = ct.ledger_policy.clone();
+        schema.rewrite_header(io_schema.clone()).await?;
+    } else if ct.special.is_columnar() {
+        schema.special = ct.special;
         schema.rewrite_header(io_schema.clone()).await?;
     }
     Ok(())
@@ -7579,13 +7616,7 @@ async fn serve_native_request(
     // answer; any other is answered exactly as before.
     let notices = connection.notices.load(std::sync::atomic::Ordering::Relaxed);
     let activity = connection.activity(session).session.clone();
-    {
-        let text = match rastcp::exec::decode(&request_vec) {
-            Some(Ok(exec)) => exec.sql.to_string(),
-            _ => String::from_utf8_lossy(&request_vec).into_owned(),
-        };
-        activity.statement_started(&text);
-    }
+    activity.statement_started(&crate::pgwire::native_statement_shown(&request_vec));
     let viewer = crate::core::cancel::Viewer { user: principal.user.clone(), superuser: principal.superuser };
     // Its statements are published in the connection's slot: what
     // `pg_cancel_backend` and a gateway's `CloseSession` stop
@@ -8389,6 +8420,14 @@ fn error_names_as_written(response: Vec<u8>) -> Vec<u8> {
 }
 
 async fn run_native_query(query: &str, database: Arc<Database>) -> Vec<u8> {
+    // Without its final `;`, and a comment after it, as pgwire's splitter
+    // leaves a statement: the passes below read it as part of the last
+    // term. `… OR (a = 1 AND n <= 10 + 10);` is no longer a group in
+    // brackets with it, so its constants were not folded, and a NUMERIC
+    // column refused the sum ("operand size does not match").
+    let mut alone = if query.contains(';') { crate::pgwire::split_statements(query) } else { Vec::new() };
+    let alone = if alone.len() == 1 { alone.pop() } else { None };
+    let query = alone.as_deref().unwrap_or(query);
     // An autocommit statement is its own transaction: `now()` is its start,
     // one instant for every call and row of it, as pgwire's
     // `execute_single_statement` sets (`statement_clock`). With no clock set
@@ -8438,6 +8477,28 @@ async fn run_native_query_body(query: &str, database: Arc<Database>) -> Vec<u8> 
         Err((_, message)) => return error_response(&message),
     };
     let stmt = with_types.as_deref().unwrap_or(stmt);
+    if let Some(message) = crate::core::rql::assignment::refusal(&database, stmt) {
+        return error_response(&message);
+    }
+    // `CREATE TABLE t (LIKE s …)`, as the PostgreSQL protocol runs it
+    // (`rql::create_like`): the table as written out, then its indexes.
+    match crate::core::rql::create_like::expand(&database, stmt, &|name: &str| name.to_string()) {
+        Some(Err((_, message))) => return error_response(&message),
+        Some(Ok((text, after))) => {
+            let reply = Box::pin(run_native_query_body(&text, database.clone())).await;
+            if reply.first() == Some(&3) {
+                return reply;
+            }
+            for sql in after {
+                let made = Box::pin(run_native_query_body(&sql, database.clone())).await;
+                if made.first() == Some(&3) {
+                    return made;
+                }
+            }
+            return reply;
+        }
+        None => {}
+    }
 
     // Views (`rql::views`) are read as derived tables and kept in a catalogue
     // written in a session's transaction; neither is open to a native

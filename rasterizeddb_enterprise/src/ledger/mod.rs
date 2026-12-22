@@ -410,6 +410,9 @@ impl LedgerHooks for LedgerGuard {
         if let Err(e) = store::reopen(store_key) {
             log::error!("ledger chain of {store_key}: {e}");
         }
+        if let Ok(chain) = store::chain(store_key) {
+            anchor::note_open(store_key, &chain);
+        }
     }
 
     fn statement(&self, store_key: &str, request: LedgerRequest<'_>) -> Result<LedgerReply, String> {

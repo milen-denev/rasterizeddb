@@ -3324,6 +3324,43 @@ pub fn refusal_for_column(field: &crate::core::row::schema::SchemaField, value: 
     {
         return old_numeric_refusal(&double_quoted(text), &field.name);
     }
+    // A declared `numeric(p, s)` holds 38 digits here, its `s` places among
+    // them, whatever larger precision it declares: a value whose integer
+    // digits leave no room says so, not that it has too many places.
+    if field.db_type == crate::core::db_type::DbType::DECIMAL
+        && let Some(places) = field.scale
+        && text.parse::<f64>().is_ok()
+        && !text.contains(['e', 'E'])
+    {
+        let whole = text.trim_start_matches(['-', '+']).split('.').next().unwrap_or("").trim_start_matches('0');
+        // The declared precision has no room either: PostgreSQL's own
+        // overflow (22003), as it answers.
+        let declared = match field.text_typmod() {
+            Some(crate::core::rql::type_modifier::TextTypmod::Precision(p)) => {
+                Some(p & crate::core::rql::type_modifier::PRECISION_DIGITS)
+            }
+            _ => None,
+        };
+        if let Some(p) = declared
+            && p >= places
+            && whole.len() > (p - places) as usize
+        {
+            return format!(
+                "numeric field overflow: a field with precision {}, scale {} must round to an absolute value less than 10^{}",
+                p,
+                places,
+                p - places
+            );
+        }
+        if whole.len() + places as usize > 38 {
+            return format!(
+                "numeric value {} needs more than the 38 digits column \"{}\" holds here with its {} decimal places (not supported)",
+                double_quoted(text),
+                field.name,
+                places
+            );
+        }
+    }
     // The declared type: a `json` column's refusal names `json`, not the
     // text it is stored as.
     format!("{} for column \"{}\"", refusal_message(&field.literal_type(), value), field.name)
@@ -3338,6 +3375,58 @@ pub fn own_scale_cell(text: &str) -> Option<Vec<u8>> {
     crate::core::rql::pg_numeric::parse_text(t).map(|v| v.to_cell())
 }
 
+/// Whether `data` may be written into a slot of `size` bytes declared
+/// `db_type`: a variable-width type's any length, a fixed one's exactly its
+/// width, and a NUMERIC past 38 digits in an unconstrained column's slot
+/// (which its row keeps in its tail, `row_pointer::WIDE_NUMERIC_ESCAPE`).
+pub fn fits_slot(db_type: &crate::core::db_type::DbType, size: u32, data: &[u8]) -> bool {
+    db_type.is_variable_width()
+        || data.len() == size as usize
+        || (*db_type == crate::core::db_type::DbType::DECIMAL
+            && size == NUMERIC_OWN_SCALE_SIZE
+            && crate::core::rql::wide_numeric::is_wide_cell(data))
+}
+
+/// [`own_scale_cell`] for a value bound for storage: past 38 digits or
+/// places, the wide cell (`wide_numeric`), which its row keeps in its tail.
+pub fn own_scale_cell_any(text: &str) -> Option<Vec<u8>> {
+    let t = text.trim().trim_matches('\'').trim_matches('"').trim();
+    match crate::core::rql::pg_numeric::parse_text(t) {
+        Some(v) => Some(v.to_cell()),
+        None => crate::core::rql::wide_numeric::parse_text(t)
+            .map(|w| crate::core::rql::wide_numeric::AnyNum::from(w).to_cell()),
+    }
+}
+
+/// A NUMERIC cell bound for a column that keeps each value's own scale, held
+/// to the column's declaration when it has one (`NUMERIC(p, s)` past 38
+/// digits, `type_modifier::numeric_keeps_own_scale`): rounded half away from
+/// zero to `s` places and shown at them, and past `p` digits PostgreSQL's
+/// `numeric field overflow` (22003). With no declared `scale` the cell is
+/// returned as it is; with no `precision` only the scale is applied (a
+/// caller that has the table's modifiers checks it,
+/// `expr::check_declared_precision`).
+pub fn hold_declared_numeric(cell: Vec<u8>, scale: Option<u32>, precision: Option<u32>) -> Result<Vec<u8>, String> {
+    use crate::core::rql::wide_numeric::{AnyNum, check_precision, read_cell};
+    let Some(scale) = scale else { return Ok(cell) };
+    let Some(v) = read_cell(&cell, None) else { return Ok(cell) };
+    let held = AnyNum::from(v.wide().round_to(scale));
+    if let Some(precision) = precision {
+        check_precision(&held, precision, scale)?;
+    }
+    Ok(held.to_cell())
+}
+
+/// Whether `bytes` is a NUMERIC cell that says its own scale: seventeen
+/// bytes carrying it ([`decimal_cell_with_scale`]), or a wide one. Not a
+/// sixteen-byte cell (at its column's scale), and not an operand of another
+/// length (a literal still in text or as a float), which is compared as it
+/// always was.
+#[inline]
+pub fn is_numeric_cell_with_scale(bytes: &[u8]) -> bool {
+    bytes.len() == 17 || crate::core::rql::wide_numeric::is_wide_cell(bytes)
+}
+
 /// Two NUMERIC cells compared by value, where either may carry its own scale
 /// ([`decimal_cell_with_scale`]): a seventeen-byte cell at the scale it
 /// carries, a sixteen-byte one at [`DECIMAL_SCALE`] (the engine's, which is
@@ -3346,6 +3435,10 @@ pub fn own_scale_cell(text: &str) -> Option<Vec<u8>> {
 /// kept their scale). `None` when either is not a NUMERIC cell.
 pub fn numeric_cell_cmp(a: &[u8], b: &[u8]) -> Option<std::cmp::Ordering> {
     use crate::core::rql::pg_numeric::PgNum;
+    use crate::core::rql::wide_numeric::{is_wide_cell, read_cell};
+    if is_wide_cell(a) || is_wide_cell(b) {
+        return Some(read_cell(a, Some(DECIMAL_SCALE))?.cmp_value(&read_cell(b, Some(DECIMAL_SCALE))?));
+    }
     let read = |c: &[u8]| -> Option<PgNum> {
         let (m, own) = split_decimal_cell(c)?;
         Some(PgNum { m, s: own.unwrap_or(DECIMAL_SCALE) })
@@ -3359,6 +3452,9 @@ pub fn numeric_cell_cmp(a: &[u8], b: &[u8]) -> Option<std::cmp::Ordering> {
 /// or a unique check keys such a cell by, where its bytes alone keyed equal
 /// values apart. `None` for anything else.
 pub fn canonical_numeric_cell(bytes: &[u8]) -> Option<Vec<u8>> {
+    if crate::core::rql::wide_numeric::is_wide_cell(bytes) {
+        return crate::core::rql::wide_numeric::canonical_wide_cell(bytes);
+    }
     if bytes.len() != 17 {
         return None;
     }

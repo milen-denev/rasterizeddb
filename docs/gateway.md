@@ -41,8 +41,10 @@ the file. A dash in a key means the same as an underscore.
 | `relay` | `off` | `tcp:<host:port>`: a pure byte relay to one address, with no parsing at all (G0's floor). |
 | `max_sessions` | `100000` | Above this, a new connection gets `53300`. |
 | `max_in_flight` | `4096` | Requests in flight per mux connection. |
-| `max_message_bytes` | 64 MiB | The largest client message. A larger one ends the connection with `08P01`. |
-| `max_batch_bytes` | 16 MiB | Pipelined extended messages without a Sync. A larger batch ends the connection with `54000`. |
+| `max_message_bytes` | 256 MiB | The largest client message, up to 1000 MiB. The statement of a larger one fails with `54000`; the connection lives. Before the login a message may be 64 KiB, and a larger one ends the connection. |
+| `max_batch_bytes` | 256 MiB | Pipelined extended messages without a Sync, up to 1000 MiB. A larger batch fails with `54000` and nothing of it runs; the connection lives. Only when a Flush already sent its first part to a shard is the connection closed, so that the shard rolls that part back. |
+| `large_message_memory` | 1 GiB | What the whole gateway holds of client messages and batches over 1 MiB. A message that does not fit in what is left waits for `large_message_wait_secs`, then fails with `53200`. A message is counted twice while it is read and then batched, so allow twice the largest value you expect, times the sessions that send one at once. |
+| `large_message_wait_secs` | 30 | How long a large message waits for `large_message_memory` before it fails. Its client is not read from meanwhile. 0 refuses at once. |
 | `shard_compression` | `off` | `zstd` or `zstd:LEVEL` (-7 to 22): after Hello each link to a shard asks it to compress (rshard `Compression`, 0x14), and from then on frames of at least `shard_compression_min_bytes` go compressed both ways, each only when that makes it smaller. A shard too old to know the request leaves that link uncompressed (logged). Worth it on links between machines: fan-out rows, partials and RETURNING rows compress well; on one host it costs CPU for nothing. `SHOW GATEWAY` reports it, with `shard_frames_compressed_in`/`_out` and `shard_compression_saved_bytes`. Built with the default `shard_compression` feature. The enterprise gateway's API sets a shard's own level over this one (`PUT /v1/shards/{id}/compression`, 1 to 19 or off): each link asks its shard again at its next call, on the live connection. |
 | `shard_compression_min_bytes` | 1024 | Frames shorter than this are sent as they are. |
 | `gather_max_bytes` | 256 MiB | A fan-out's gathered result. Past it the statement fails with `54000`; it is never truncated. |
@@ -62,7 +64,7 @@ the file. A dash in a key means the same as an underscore.
 | `shard_hold` | `off` | `on`: a shard can be held for a planned restart (`PUT /v1/shards/{id}/hold`, below). Each session then counts itself while it runs a statement or a transaction; off, nothing is counted and a hold is refused (409). |
 | `database_max_sessions` | `0` (unlimited) | Per-database fair use: the client sessions one database may hold on this gateway. Over it, a login is refused with `53300` "too many connections for database". A database's own value (configuration API, `PUT /v1/databases/{db}/limits`) takes precedence. |
 | `database_max_in_flight` | `0` (unlimited) | The statements of one database in flight at once on this gateway. One over the cap waits its turn, in arrival order; statements inside an open transaction are not held. |
-| `database_in_flight_wait_ms` | `5000` | How long a statement waits for its turn before it is refused with `53400` (it had no effect, and is safe to retry). |
+| `database_in_flight_wait_ms` | `30000` | How long a statement waits for its turn before it is refused with `53400` (it had no effect, and is safe to retry). |
 | `api_sql` | `off` | `on`: the configuration API also serves `POST /v1/sql`, one statement as a database role that proves its password (below). Off, the path is 404. |
 | `api_shard_role`, `api_shard_database` | `rasterized`, `postgres` | Who the configuration API runs its shard statements as (`SHARD MAP INSTALL` for `/v1/shards` edits): a superuser of the shards' operator database. |
 
@@ -403,7 +405,8 @@ application name `rdb-sql-api`.
 | `08006` | A shard is down, or the statement could not be classified because the home shard is down. Nothing was sent. |
 | `08007` | The connection to a shard was lost after the statement was sent, so its outcome is unknown. It is not retried. Inside a transaction the client connection is closed too. |
 | `57P03` | A range kept being refused while it moved, past `retries`. |
-| `54000` | A fan-out result passed `gather_max_bytes`, or a batch passed `max_batch_bytes`. |
+| `54000` | A fan-out result passed `gather_max_bytes`, or a message or batch passed `max_message_bytes` or `max_batch_bytes`. |
+| `53200` | Other sessions' large messages filled `large_message_memory` for `large_message_wait_secs`, or the shard had no memory for the statement. Nothing was done. Try again. |
 | `53300` | `max_sessions` reached. |
 | `57P01` | The gateway is shutting down. |
 

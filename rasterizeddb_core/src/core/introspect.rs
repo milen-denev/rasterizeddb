@@ -628,6 +628,11 @@ pub fn result_fields(statement: &Introspect) -> Option<Vec<(String, DbType)>> {
             text("statement"),
             // Last, so the columns before it keep their places.
             text("database"),
+            // The latest failure's code and message, empty when none: the
+            // statements a server refused as unsupported (0A000) or could
+            // not parse (42601) are found by these.
+            text("last_sqlstate"),
+            text("last_error"),
         ],
         Introspect::ResetQueryStats => vec![text("result")],
         Introspect::Checks => vec![text("table_name"), text("constraint_name"), text("status"), text("reason"), text("expression")],
@@ -3190,6 +3195,46 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         help: "a damaged row the scrub finds is rewritten from a replication peer's copy with the same checksum",
     },
     ConfigKey {
+        section: "analytics",
+        key: "job_secs",
+        hot: true,
+        set_with: "SET CONFIG analytics.job_secs = 60",
+        options: "",
+        help: "seconds between passes over the analytics tables, which drop partitions past their retention and write settled rows into row groups (0 is off)",
+    },
+    ConfigKey {
+        section: "analytics",
+        key: "memory_mb",
+        hot: true,
+        set_with: "SET CONFIG analytics.memory_mb = 4096",
+        options: "",
+        help: "MiB columnar statements may hold together before their GROUP BYs and joins go on from temporary files (0 is half of --memory-limit, or of the memory there is)",
+    },
+    ConfigKey {
+        section: "analytics",
+        key: "key_reads_by_index",
+        hot: true,
+        set_with: "SET CONFIG analytics.key_reads_by_index = off",
+        options: "on, off",
+        help: "whether a query that names rows of a columnar table by its primary or a unique key is answered through the table's index and row copy, and not from its row groups",
+    },
+    ConfigKey {
+        section: "analytics",
+        key: "compress_text",
+        hot: true,
+        set_with: "SET CONFIG analytics.compress_text = off",
+        options: "on, off",
+        help: "whether new row groups store long text by a table of its most common byte sequences: about half the size, and read a little slower (row groups already written are read either way)",
+    },
+    ConfigKey {
+        section: "analytics",
+        key: "row_group_rows",
+        hot: true,
+        set_with: "SET CONFIG analytics.row_group_rows = 8192",
+        options: "1024 to 122880",
+        help: "the rows a new row group of a columnar table ends at; a group is built whole in memory before it is written, so fewer rows bound that memory on a small machine, and compress and prune a little worse (row groups already written are read whatever they hold)",
+    },
+    ConfigKey {
         section: "scrub",
         key: "interval_hours",
         hot: true,
@@ -3508,6 +3553,23 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
             ("js", "memory_limit_mb") => crate::core::js::memory_limit_mb().to_string(),
             ("js", "timeout_ms") => crate::core::js::timeout_ms().to_string(),
             ("data_checksums", "verify") => if crate::core::row_checksums::verify_on() { "on" } else { "off" }.to_string(),
+            ("analytics", "job_secs") => crate::pgwire::declared_partition_statements::analytics::JOB_SECS.load(Ordering::Relaxed).to_string(),
+            #[cfg(feature = "columnar")]
+            ("analytics", "memory_mb") => (crate::core::columnar::exec::room::limit() >> 20).to_string(),
+            #[cfg(not(feature = "columnar"))]
+            ("analytics", "memory_mb") => "not built".to_string(),
+            #[cfg(feature = "columnar")]
+            ("analytics", "key_reads_by_index") => if crate::core::columnar::exec::by_key_on() { "on" } else { "off" }.to_string(),
+            #[cfg(not(feature = "columnar"))]
+            ("analytics", "key_reads_by_index") => "not built".to_string(),
+            #[cfg(feature = "columnar")]
+            ("analytics", "compress_text") => if crate::core::columnar::symbols::enabled() { "on" } else { "off" }.to_string(),
+            #[cfg(not(feature = "columnar"))]
+            ("analytics", "compress_text") => "not built".to_string(),
+            #[cfg(feature = "columnar")]
+            ("analytics", "row_group_rows") => crate::core::columnar::group::rows_most().to_string(),
+            #[cfg(not(feature = "columnar"))]
+            ("analytics", "row_group_rows") => "not built".to_string(),
             ("scrub", "interval_hours") => crate::core::scrub::interval_hours().to_string(),
             ("scrub", "rate_mb") => crate::core::scrub::rate_mb().to_string(),
             ("scrub", "repair_from_peers") => if crate::core::scrub::repair_from_peers() { "on" } else { "off" }.to_string(),
@@ -3860,7 +3922,8 @@ async fn set_config_in(database: Option<&Arc<Database>>, key: &str, value: &str)
 /// `vacuum.enabled` act on an open database and are neither.
 const PROCESS_WIDE_SECTIONS: &[&str] = &[
     "wal", "filter", "query_stats", "auto_compact", "partition", "index_snapshot", "shard", "roles", "foreign_keys", "mssql",
-    "data_checksums", "scrub", "semantic", "js",
+    "data_checksums", "scrub",
+    "analytics", "semantic", "js",
 ];
 
 /// Whether `section.name` is process-wide: its section's, or one key of a
@@ -4074,6 +4137,48 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                 _ => Err(format!("`{}` has no live setter", key)),
             }
         }
+        "analytics" => {
+            let v = value.trim().trim_matches('\'');
+            match name {
+                "job_secs" => {
+                    let n: u64 = v.parse().map_err(|_| format!("`{}` is not a whole number for {}", value, key))?;
+                    crate::pgwire::declared_partition_statements::analytics::JOB_SECS.store(n, Ordering::Relaxed);
+                    Ok(format!("{key} is now {n}"))
+                }
+                #[cfg(feature = "columnar")]
+                "memory_mb" => {
+                    let n: u64 = v.parse().map_err(|_| format!("`{}` is not a whole number for {}", value, key))?;
+                    crate::core::columnar::exec::room::set_limit(n << 20);
+                    Ok(format!("{key} is now {}", crate::core::columnar::exec::room::limit() >> 20))
+                }
+                #[cfg(feature = "columnar")]
+                "key_reads_by_index" => {
+                    let on = match v.to_ascii_lowercase().as_str() {
+                        "on" | "true" | "1" => true,
+                        "off" | "false" | "0" => false,
+                        _ => return Err(format!("`{}` is not on or off for {}", value, key)),
+                    };
+                    crate::core::columnar::exec::set_by_key(on);
+                    Ok(format!("{key} is now {}", if on { "on" } else { "off" }))
+                }
+                #[cfg(feature = "columnar")]
+                "row_group_rows" => {
+                    let n: usize = v.parse().map_err(|_| format!("`{}` is not a whole number for {}", value, key))?;
+                    Ok(format!("{key} is now {}", crate::core::columnar::group::set_rows_most(n)))
+                }
+                #[cfg(feature = "columnar")]
+                "compress_text" => {
+                    let on = match v.to_ascii_lowercase().as_str() {
+                        "on" | "true" | "1" => true,
+                        "off" | "false" | "0" => false,
+                        _ => return Err(format!("`{}` is not on or off for {}", value, key)),
+                    };
+                    crate::core::columnar::symbols::set_enabled(on);
+                    Ok(format!("{key} is now {}", if on { "on" } else { "off" }))
+                }
+                _ => Err(format!("`{}` has no live setter", key)),
+            }
+        }
         "scrub" => {
             let v = value.trim().trim_matches('\'');
             match name {
@@ -4248,7 +4353,7 @@ pub fn parse_bool(value: &str) -> Result<bool, String> {
 /// and a `NUMERIC(10,2)` one `NUMERIC`, so a console editing the column
 /// offered a different type than the one it had, and saving the form
 /// unchanged would have lifted the length limit.
-fn declared_type(
+pub(crate) fn declared_type(
     field: &crate::core::row::schema::SchemaField,
     schema: &crate::core::row::schema::TableSchema,
 ) -> String {
@@ -4445,6 +4550,8 @@ fn query_stats(database: &str) -> Result<Vec<Row>, String> {
                 Cell::Text(crate::pg_params::format_timestamp_us(agg.last_seen_unix_us)),
                 Cell::Text(agg.query),
                 Cell::Text(agg.database),
+                Cell::Text(agg.last_sqlstate),
+                Cell::Text(agg.last_error),
             ])
         })
         .collect())

@@ -85,7 +85,8 @@ impl IdentifyingKey {
                 return bytes.to_vec();
             }
             let Some((mut v, own)) = crate::core::value_codec::split_decimal_cell(bytes) else {
-                return bytes.to_vec();
+                // Past 38 digits: one form for one value here too.
+                return crate::core::rql::wide_numeric::canonical_wide_cell(bytes).unwrap_or_else(|| bytes.to_vec());
             };
             let mut scale = own.unwrap_or(self.scales[i]);
             while scale > 0 && v % 10 == 0 {

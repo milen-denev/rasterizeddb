@@ -253,7 +253,7 @@ impl Default for Hooks {
             #[cfg(feature = "config_api")]
             api: None,
             link_compression: Arc::default(),
-            limits: Arc::new(crate::limits::Limits::new(crate::limits::Defaults { max_sessions: 0, max_in_flight: 0, wait_ms: 5_000 })),
+            limits: Arc::new(crate::limits::Limits::new(crate::limits::Defaults { max_sessions: 0, max_in_flight: 0, wait_ms: 30_000 })),
         }
     }
 }

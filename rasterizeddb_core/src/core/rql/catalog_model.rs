@@ -453,6 +453,12 @@ pub(crate) struct Constraint {
     pub deferral: crate::core::rql::foreign_key::Deferral,
 }
 
+/// `pg_am.oid` of the `columnar` table access method (`USING columnar`),
+/// clear of PostgreSQL's built-in ones.
+pub(crate) const COLUMNAR_AM: i64 = 16_390;
+/// `pg_am.oid` of the `column_only` access method.
+pub(crate) const COLUMN_ONLY_AM: i64 = 16_391;
+
 /// A relation: a table (`r`), view (`v`), materialized view (`m`) or
 /// sequence (`S`).
 #[derive(Debug, Clone)]
@@ -485,6 +491,11 @@ pub(crate) struct Rel {
     /// embedding is `none`, `background` or `immediate`; pending is how many
     /// of a semantic column's texts have no vector yet, when that is known.
     pub search: Vec<(String, &'static str, &'static str, String, Option<i64>)>,
+    /// A columnar table (`USING columnar`): `pg_class.relam` names the
+    /// `columnar` access method, and pg_dump writes the table with it.
+    pub columnar: bool,
+    /// Of those, a column-only one (`USING column_only`).
+    pub column_only: bool,
 }
 
 /// A table's `search_text` columns (`core::search`), for [`Rel::search`].
@@ -1054,6 +1065,14 @@ pub(crate) fn returning_origins(database: &Database, table: &str, sql: &str) -> 
     )
 }
 
+/// The columns of table `name`, in order, each with its type's oid; `None`
+/// for a relation that is no table here.
+pub(crate) fn column_types(database: &Database, name: &str) -> Option<Vec<(String, i64)>> {
+    let relation = database.relation(name)?;
+    let schema = relation.schema();
+    Some(origin_columns(&schema).into_iter().map(|c| (c.name, c.type_oid)).collect())
+}
+
 /// Each result column of `sql`, a SELECT whose items are columns of the
 /// tables it names (`*`, `t.*`, `col`, `t.col`, aliased or not), as the
 /// table and column it reads; `None` for an item that computes. `None`
@@ -1182,6 +1201,18 @@ fn action_code(
         SetNull => ("n", "SET NULL"),
         SetDefault => ("d", "SET DEFAULT"),
     }
+}
+
+/// The columns, indexes and constraints of the table `name`, as the
+/// catalogues list them; `None` for a name that is no table here. What
+/// `CREATE TABLE … (LIKE name …)` copies (`rql::create_like`).
+pub(crate) fn table_parts(database: &Database, name: &str) -> Option<(Vec<Column>, Vec<Index>, Vec<Constraint>)> {
+    let relation = database.relation(name)?;
+    let schema = relation.schema();
+    let columns = table_columns(&schema);
+    let (indexes, constraints) =
+        table_indexes(name, &schema, &columns, crate::core::rql::catalog_views::shared_declarations(&schema), true);
+    Some((columns, indexes, constraints))
 }
 
 /// A table's indexes and constraints, from the declarations `pg_indexes`
@@ -1481,6 +1512,8 @@ pub(crate) async fn build_model(
             acl: Vec::new(),
             rls: (false, false),
             search: search_columns(database.id, name, &schema),
+            columnar: schema.special.is_columnar(),
+            column_only: schema.special.is_column_only(),
             oid: oid_of(name),
             name: name.to_string(),
             kind: if materialized.contains(&name) {
@@ -1572,7 +1605,7 @@ pub(crate) async fn build_model(
     for view in gathered
         .views
         .iter()
-        .filter(|v| v.kind == crate::core::rql::views::ViewKind::View)
+        .filter(|v| v.kind != crate::core::rql::views::ViewKind::Materialized)
     {
         let select = format!("SELECT * FROM {}", quote_ident(&view.name));
         let fields = match Box::pin(crate::pgwire::describe_query(database, &select)).await {
@@ -1604,11 +1637,18 @@ pub(crate) async fn build_model(
             acl: Vec::new(),
             rls: (false, false),
             search: Vec::new(),
+            columnar: false,
+            column_only: false,
             oid: oid_of(&view.name),
             name: view.name.clone(),
-            kind: "v",
+            kind: if view.rollup.is_some() { "m" } else { "v" },
             partition_key: Vec::new(),
-            options: Vec::new(),
+            options: match &view.rollup {
+                Some(r) => std::iter::once("refresh=continuous".to_string())
+                    .chain(r.every.iter().map(|e| format!("refresh_every={e}")))
+                    .collect(),
+                None => Vec::new(),
+            },
             owner: owner(&view.name),
             columns,
             indexes: Vec::new(),
@@ -1621,6 +1661,8 @@ pub(crate) async fn build_model(
     for name in &gathered.sequences {
         rels.push(Rel {
             search: Vec::new(),
+            columnar: false,
+            column_only: false,
             oid: oid_of(name),
             name: name.clone(),
             kind: "S",
@@ -1652,6 +1694,12 @@ pub(crate) async fn build_model(
         if let Some(rows) = by_relation.get(rel.name.as_str()) {
             rel.acl = aclitems(rows, &rel.name);
             rel.rls = crate::core::rql::policies::rls_state(rows, &rel.name);
+        }
+    }
+    // An analytics table's settings, after its row compression.
+    for (name, settings) in Box::pin(crate::core::rql::declared_partitions::analytics_settings(database, tx)).await {
+        if let Some(rel) = rels.iter_mut().find(|r| r.name.eq_ignore_ascii_case(&name)) {
+            rel.options.extend(settings);
         }
     }
     let memberships = memberships(&acl, &roles);
@@ -3117,6 +3165,9 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             (2742, "gin", "ginhandler", "i"),
             (4000, "spgist", "spghandler", "i"),
             (3580, "brin", "brinhandler", "i"),
+            #[cfg(feature = "columnar")]
+            (COLUMNAR_AM, "columnar", "columnar_tableam_handler", "t"),
+            (COLUMN_ONLY_AM, "column_only", "column_only_tableam_handler", "t"),
         ]
         .iter()
         .map(|(oid, name, handler, kind)| vec![V::I(*oid), t(*name), t(*handler), t(*kind)])
@@ -3205,9 +3256,9 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             })
             .collect(),
         // The default parser is PostgreSQL's 3722.
-        "pg_ts_config" => crate::core::text_search::CONFIGURATIONS
-            .iter()
-            .map(|(oid, name)| vec![V::I(*oid), t(*name), V::I(NS_CATALOG), V::I(BOOTSTRAP_ROLE), V::I(3722)])
+        "pg_ts_config" => crate::core::text_search::Config::all()
+            .into_iter()
+            .map(|(oid, name)| vec![V::I(oid), t(name), V::I(NS_CATALOG), V::I(BOOTSTRAP_ROLE), V::I(3722)])
             .collect(),
         "pg_collation" => [(100, "default", "d"), (950, "C", "c"), (951, "POSIX", "c")]
             .iter()
@@ -3283,7 +3334,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     V::I(0),
                     V::I(0),
                     V::I(rel.owner),
-                    V::I(if matches!(rel.kind, "r" | "m") { 2 } else { 0 }),
+                    V::I(if rel.column_only { COLUMN_ONLY_AM } else if rel.columnar { COLUMNAR_AM } else if matches!(rel.kind, "r" | "m") { 2 } else { 0 }),
                     V::I(rel.bytes / 8192),
                     V::I(0),
                     V::I(0),

@@ -429,15 +429,23 @@ impl ColumnTransformer {
         // places (InexactNumeric), and an order needs no arithmetic.
         let mut lifted_1 = [0u8; 16];
         let mut lifted_2 = [0u8; 16];
+        let mut own_1 = [0u8; 17];
+        let mut own_2 = [0u8; 17];
         let (input1, input2) = match self.compare_at {
             Some(common) => self.lift_for_wide_compare(input1, input2, common, &mut lifted_1, &mut lifted_2)?,
             None => (
                 match self.column_1_scale {
-                    Some(scale) => lift_to_engine_scale(input1, scale, &mut lifted_1)?,
+                    Some(scale) => match lift_to_engine_scale(input1, scale, &mut lifted_1) {
+                        Err(EvalError::ArithmeticOverflow) if self.compares() => own_scale_cell(input1, scale, &mut own_1),
+                        other => other?,
+                    },
                     None => input1,
                 },
                 match self.column_2_scale {
-                    Some(scale) => lift_to_engine_scale(input2, scale, &mut lifted_2)?,
+                    Some(scale) => match lift_to_engine_scale(input2, scale, &mut lifted_2) {
+                        Err(EvalError::ArithmeticOverflow) if self.compares() => own_scale_cell(input2, scale, &mut own_2),
+                        other => other?,
+                    },
                     None => input2,
                 },
             ),
@@ -747,6 +755,7 @@ impl EvaluatedOperand {
                 | DbType::U128
                 | DbType::F32
                 | DbType::F64
+                | DbType::BYTEA
                 | DbType::BIT
                 | DbType::VARBIT
                 | DbType::DECIMAL
@@ -1087,6 +1096,23 @@ impl ColumnTransformer {
             lift_decimal_to(input1, self.column_1_scale.unwrap_or(engine), common, lifted_1)?,
             lift_decimal_to(input2, self.column_2_scale.unwrap_or(engine), common, lifted_2)?,
         ))
+    }
+}
+
+/// A `NUMERIC` cell too large to carry nine places, in the cell that keeps
+/// its own scale: compared by value (`numeric_cell_cmp`). `h = 1234…456.50`
+/// over a NUMERIC(38,2) failed "integer out of range" on the lift to nine.
+#[cold]
+fn own_scale_cell<'a>(input: &[u8], scale: u32, buf: &'a mut [u8; 17]) -> &'a [u8] {
+    let raw = i128::from_le_bytes(input.try_into().expect("a lift overflows only a 16-byte cell"));
+    buf.copy_from_slice(&crate::core::value_codec::decimal_cell_with_scale(raw, scale));
+    &buf[..]
+}
+
+impl ColumnTransformer {
+    #[inline]
+    fn compares(&self) -> bool {
+        matches!(self.transformer_type, ColumnTransformerType::ComparerOperation(_))
     }
 }
 

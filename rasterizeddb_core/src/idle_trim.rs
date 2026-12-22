@@ -147,6 +147,23 @@ pub fn express_statement() {
 /// See [`express_statement`].
 const EXPRESS_EVERY: u32 = 64;
 
+/// Called by a columnar statement. Its workers fill and free buffers of
+/// many megabytes each, and at the working threshold (4 MiB) every one is
+/// handed back to the kernel and faulted in again by the next statement:
+/// TPC-H Q13 at scale 1 spent 133 ms of its 371 ms of processor time so, and
+/// 7 ms with 32 MiB kept. So the threshold is [`COLUMNAR_TRIM_THRESHOLD`]
+/// from the first such statement until the server is next quiet.
+/// `RDB_COLUMNAR_KEEP_MEMORY=0` leaves it alone.
+pub fn columnar_statement() {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| std::env::var_os("RDB_COLUMNAR_KEEP_MEMORY").is_none_or(|v| v != "0")) {
+        glibc::raise();
+    }
+}
+
+/// What each arena may keep while columnar statements run.
+pub const COLUMNAR_TRIM_THRESHOLD: i32 = 32 * 1024 * 1024;
+
 /// The trim threshold while the server is quiet: glibc's own default.
 pub const IDLE_TRIM_THRESHOLD: i32 = 128 * 1024;
 
@@ -156,6 +173,20 @@ mod glibc {
 
     /// Whether the threshold is lowered now.
     static LOWERED: AtomicBool = AtomicBool::new(false);
+    /// Whether a columnar statement raised it since the last quiet spell.
+    static RAISED: AtomicBool = AtomicBool::new(false);
+
+    /// See [`super::columnar_statement`].
+    pub(super) fn raise() {
+        if !RAISED.load(Ordering::Relaxed)
+            && crate::ALLOCATOR_BOUND.load(Ordering::Relaxed)
+            && super::OWN_RUNTIME.load(Ordering::Relaxed)
+            && !RAISED.swap(true, Ordering::AcqRel)
+        {
+            // SAFETY: mallopt only reads its integer arguments.
+            unsafe { libc::mallopt(libc::M_TRIM_THRESHOLD, super::COLUMNAR_TRIM_THRESHOLD) };
+        }
+    }
 
     /// Lowers the trim threshold for a quiet spell, when `bound_allocator`
     /// set it (left alone when the operator chose glibc's settings).
@@ -164,6 +195,7 @@ mod glibc {
             && super::OWN_RUNTIME.load(Ordering::Relaxed)
             && !LOWERED.swap(true, Ordering::AcqRel)
         {
+            RAISED.store(false, Ordering::Release);
             // SAFETY: mallopt only reads its integer arguments.
             unsafe { libc::mallopt(libc::M_TRIM_THRESHOLD, super::IDLE_TRIM_THRESHOLD) };
         }
@@ -199,6 +231,7 @@ mod glibc {
 #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
 mod glibc {
     pub(super) fn lower() {}
+    pub(super) fn raise() {}
     #[inline]
     pub(super) fn restore() {}
     pub(super) fn trim_this_arena() {}
@@ -266,6 +299,8 @@ pub fn spawn() {
                 // no-op tasks, only one or two of 16 workers collected, and
                 // the other arenas kept their 4 MiB tops.
                 EPOCH.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "columnar")]
+                crate::core::columnar::exec::quiet();
                 for _ in 0..workers * 2 {
                     tokio::spawn(async {
                         if !collect_on_this_thread() && OWN_RUNTIME.load(Ordering::Relaxed) {

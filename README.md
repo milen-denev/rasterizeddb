@@ -30,6 +30,7 @@ through a bit-sliced SIMD filter index rather than a B-tree.
 | **Branches** | A database copied live (or from a past point), then reset, promoted, diffed and three-way merged back |
 | **Storage pools** | One database across several directories, with a placement policy and mirrored backups |
 | **Key/value storage** | A database kept in an object store instead of files, per table, alongside file and in-memory tables |
+| **Columnar tables** (preview) | Tables stored by column for reports, tables partitioned by time, settling tables and `.crdb` files. New in 1.2.9, with known faults: read [docs/columnar-tables.md](docs/columnar-tables.md) first. See also [settling tables](docs/settling-tables.md) and [`.crdb` files](docs/crdb-files.md) |
 | **PostgreSQL import** | One-shot migration of a live PostgreSQL database |
 | **rdb_studio** | A desktop console that also speaks to PostgreSQL |
 
@@ -263,7 +264,8 @@ The dialect is PostgreSQL's. What is implemented:
 - **Full-text search** — `to_tsvector`, `to_tsquery`, `plainto_tsquery`,
   `phraseto_tsquery`, `websearch_to_tsquery`, `ts_rank` and `@@`, with
   PostgreSQL's `english` stop-word list and Snowball stemmer, so a query for
-  `runs` finds a document that said `running`. `CREATE INDEX … USING gin
+  `runs` finds a document that said `running`, and with the languages
+  PostgreSQL ships (`german`, `greek`, `french` and 24 more). `CREATE INDEX … USING gin
   (to_tsvector('english', title || ' ' || body))` indexes it: a match over
   any of those columns in that configuration is answered from the index.
 - **SIMD kernels**: scans, aggregates, joins and `IN` subqueries run their

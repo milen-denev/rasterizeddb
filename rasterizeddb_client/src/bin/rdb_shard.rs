@@ -1735,8 +1735,10 @@ async fn sync_table(src: &Client, dst: &Client, table: &str, filter: &str) -> st
     let quoted = rasterizeddb_client::quote_ident(table).map_err(|e| e.to_string())?;
     let mut changed = 0u64;
     let tx = dst.begin().await.map_err(|e| e.to_string())?;
+    // Every row that goes, before any that comes: an updated row is both,
+    // under one primary key, and its new version cannot go in beside the old.
     let keys: std::collections::BTreeSet<&String> = want.keys().chain(have.keys()).collect();
-    for key in keys {
+    for (key, removing) in keys.iter().map(|k| (*k, true)).chain(keys.iter().map(|k| (*k, false))) {
         let w = want.get(key).map_or(0, |(_, n)| *n);
         let h = have.get(key).map_or(0, |(_, n)| *n);
         if w == h {
@@ -1744,7 +1746,7 @@ async fn sync_table(src: &Client, dst: &Client, table: &str, filter: &str) -> st
         }
         let vals = &want.get(key).or(have.get(key)).expect("in one of them").0;
         // Every copy of the row out, then as many in as the source has.
-        if h > 0 {
+        if removing && h > 0 {
             let mut pred = Vec::new();
             for (c, v) in cols.iter().zip(vals) {
                 let qc = rasterizeddb_client::quote_ident(c).map_err(|e| e.to_string())?;
@@ -1760,7 +1762,9 @@ async fn sync_table(src: &Client, dst: &Client, table: &str, filter: &str) -> st
             }
             tx.run(&del).await.map_err(|e| format!("{table} on the destination: {e}"))?;
         }
-        if w > 0 {
+        if removing {
+            changed += (w - h).unsigned_abs().max(1) as u64;
+        } else if w > 0 {
             let col_list = cols.iter().map(|c| rasterizeddb_client::quote_ident(c)).collect::<Result<Vec<_>>>().map_err(|e| e.to_string())?.join(", ");
             let placeholders: Vec<String> = (1..=vals.len()).map(|i| format!("${i}")).collect();
             let params: Vec<&dyn ToSql> = vals.iter().map(|v| v as &dyn ToSql).collect();
@@ -1769,7 +1773,6 @@ async fn sync_table(src: &Client, dst: &Client, table: &str, filter: &str) -> st
                 tx.run(&format!("INSERT INTO {quoted} ({col_list}) VALUES {tuple}")).await.map_err(|e| format!("{table} into the destination: {e}"))?;
             }
         }
-        changed += (w - h).unsigned_abs().max(1) as u64;
     }
     tx.commit().await.map_err(|e| e.to_string())?;
     Ok(changed)

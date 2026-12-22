@@ -1,0 +1,515 @@
+//! Writes to a table with triggers or row-level security, which read the
+//! rows first and write each by its key (`trigger_exec::fire_write`).
+
+use rclite::Arc;
+
+use super::correlated_subquery_tests::pg_rows;
+use super::owner_tests::{Session, ok, send, session};
+use crate::core::database::Database;
+
+async fn one(db: &Arc<Database>, s: &mut super::owner_tests::Session, sql: &str) -> String {
+    let rows = pg_rows(db, s, sql).await;
+    assert_eq!(rows.len(), 1, "{sql}: {rows:?}");
+    rows[0][0].clone().unwrap_or_else(|| "NULL".into())
+}
+
+/// Sessions adding to one row each add to what the last one stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn concurrent_increments_all_count() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE b (id int PRIMARY KEY, n int, seen int)").await;
+    ok(&db, &mut s, "CREATE TABLE a (id int PRIMARY KEY, n int)").await;
+    ok(&db, &mut s, "CREATE TABLE log (id bigserial PRIMARY KEY, was int, now int)").await;
+    ok(&db, &mut s, "INSERT INTO b VALUES (1, 0, 0)").await;
+    ok(&db, &mut s, "INSERT INTO a VALUES (1, 0)").await;
+    ok(&db, &mut s, "CREATE FUNCTION fb() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.seen := OLD.n; RETURN NEW; END $$").await;
+    ok(&db, &mut s, "CREATE FUNCTION fa() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO log (was, now) VALUES (OLD.n, NEW.n); RETURN NEW; END $$").await;
+    ok(&db, &mut s, "CREATE TRIGGER tb BEFORE UPDATE ON b FOR EACH ROW EXECUTE FUNCTION fb()").await;
+    ok(&db, &mut s, "CREATE TRIGGER ta AFTER UPDATE ON a FOR EACH ROW EXECUTE FUNCTION fa()").await;
+    const SESSIONS: usize = 6;
+    const EACH: usize = 15;
+    let mut running = Vec::new();
+    for _ in 0..SESSIONS {
+        let db = db.clone();
+        running.push(tokio::spawn(async move {
+            let mut s = session(&db);
+            for _ in 0..EACH {
+                ok(&db, &mut s, "UPDATE b SET n = n + 1 WHERE id = 1").await;
+                ok(&db, &mut s, "UPDATE a SET n = n + 1 WHERE id = 1").await;
+            }
+        }));
+    }
+    for r in running {
+        r.await.unwrap();
+    }
+    let all = (SESSIONS * EACH).to_string();
+    assert_eq!(one(&db, &mut s, "SELECT n FROM b").await, all);
+    assert_eq!(one(&db, &mut s, "SELECT n - seen FROM b").await, "1");
+    assert_eq!(one(&db, &mut s, "SELECT n FROM a").await, all);
+    // Each trigger run saw the row as its own statement changed it.
+    assert_eq!(one(&db, &mut s, "SELECT count(DISTINCT now) FROM log").await, all);
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM log WHERE now <> was + 1").await, "0");
+}
+
+/// A SET or a WHERE with a subquery that names the row becomes a join, which
+/// takes no locks: the rows are locked by key first, and still every
+/// increment counts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_correlated_subquery_is_written_under_the_lock() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE step (id int PRIMARY KEY, by int)").await;
+    ok(&db, &mut s, "INSERT INTO step VALUES (1, 1), (2, 5), (3, 0)").await;
+    ok(&db, &mut s, "CREATE FUNCTION same() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN COALESCE(NEW, OLD); END $$").await;
+    for (table, ddl) in [("c1", "id int PRIMARY KEY, n int"), ("c2", "id int, sub text, n int, PRIMARY KEY (id, sub)")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {table} ({ddl})")).await;
+        let rows = if table == "c1" { "(1, 0), (2, 0), (3, 0)" } else { "(1, 'it''s', 0), (2, 'b', 0), (3, 'c', 0)" };
+        ok(&db, &mut s, &format!("INSERT INTO {table} VALUES {rows}")).await;
+        ok(&db, &mut s, &format!("CREATE TRIGGER t BEFORE UPDATE OR DELETE ON {table} FOR EACH ROW EXECUTE FUNCTION same()")).await;
+        let mut running = Vec::new();
+        for _ in 0..4 {
+            let db = db.clone();
+            running.push(tokio::spawn(async move {
+                let mut s = session(&db);
+                for _ in 0..8 {
+                    let q = format!(
+                        "UPDATE {table} SET n = n + (SELECT by FROM step WHERE step.id = {table}.id) \
+                         WHERE EXISTS (SELECT 1 FROM step WHERE step.id = {table}.id AND step.by > 0);"
+                    );
+                    ok(&db, &mut s, &q).await;
+                }
+            }));
+        }
+        for r in running {
+            r.await.unwrap();
+        }
+        assert_eq!(one(&db, &mut s, &format!("SELECT string_agg(n::text, ',' ORDER BY id) FROM {table}")).await, "32,160,0", "{table}");
+        ok(&db, &mut s, &format!("DELETE FROM {table} WHERE id IN (SELECT id FROM step WHERE by = 5)")).await;
+        ok(&db, &mut s, &format!("DELETE FROM {table} WHERE NOT EXISTS (SELECT 1 FROM step WHERE step.id = {table}.id AND by > 0)")).await;
+        assert_eq!(one(&db, &mut s, &format!("SELECT string_agg(id::text, ',') FROM {table}")).await, "1", "{table}");
+    }
+}
+
+/// The wait for another block's row is bounded by `lock_timeout` alone.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_wait_for_a_row_is_lock_timeouts() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let (mut s, mut other) = (session(&db), session(&db));
+    ok(&db, &mut s, "CREATE TABLE w (id int PRIMARY KEY, n int)").await;
+    ok(&db, &mut s, "INSERT INTO w VALUES (1, 0)").await;
+    ok(&db, &mut s, "CREATE FUNCTION same() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$").await;
+    ok(&db, &mut s, "CREATE TRIGGER t BEFORE UPDATE ON w FOR EACH ROW EXECUTE FUNCTION same()").await;
+    ok(&db, &mut other, "BEGIN").await;
+    ok(&db, &mut other, "UPDATE w SET n = n + 1 WHERE id = 1").await;
+    ok(&db, &mut s, "SET lock_timeout = '200ms'").await;
+    let e = super::owner_tests::send(&db, &mut s, "UPDATE w SET n = n + 1 WHERE id = 1").await.expect_err("the row is held");
+    assert!(e.contains("55P03") && e.contains("lock timeout"), "{e}");
+    ok(&db, &mut s, "SET lock_timeout = 0").await;
+    let waiting = {
+        let db = db.clone();
+        tokio::spawn(async move { ok(&db, &mut s, "UPDATE w SET n = n + 1 WHERE id = 1").await })
+    };
+    // Past the ten seconds the wait was once cut at.
+    tokio::time::sleep(std::time::Duration::from_secs(11)).await;
+    ok(&db, &mut other, "COMMIT").await;
+    waiting.await.unwrap();
+    assert_eq!(one(&db, &mut other, "SELECT n FROM w").await, "2");
+}
+
+/// Rows only a UNIQUE of nullable columns names cannot be locked one by one:
+/// they are still written, and a routine named like a built-in is the one
+/// that is called.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_without_a_key_to_lock_by_is_written() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE u (a int, b int, n int, note text, UNIQUE (a, b))").await;
+    ok(&db, &mut s, "INSERT INTO u VALUES (1, 1, 0, NULL), (1, 2, 0, 'x')").await;
+    ok(&db, &mut s, "CREATE FUNCTION same() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$").await;
+    ok(&db, &mut s, "CREATE TRIGGER t BEFORE UPDATE ON u FOR EACH ROW EXECUTE FUNCTION same()").await;
+    ok(&db, &mut s, "UPDATE u SET n = n + 1, note = 'y'").await;
+    ok(&db, &mut s, "UPDATE u SET n = n + 1 WHERE b = 2").await;
+    assert_eq!(one(&db, &mut s, "SELECT string_agg(n::text || note, ',' ORDER BY b) FROM u").await, "1y,2y");
+}
+
+/// A trigger that changes nothing, on `table`.
+async fn passing_trigger(db: &Arc<Database>, s: &mut Session, table: &str) {
+    ok(db, s, "CREATE OR REPLACE FUNCTION pass() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN COALESCE(NEW, OLD); END $$").await;
+    ok(db, s, &format!("CREATE TRIGGER pass_{table} BEFORE UPDATE OR DELETE ON {table} FOR EACH ROW EXECUTE FUNCTION pass()")).await;
+}
+
+fn act_as(s: &mut Session, role: Option<&str>) {
+    s.state.session_user = None;
+    s.state.principal = match role {
+        Some(name) => super::Principal { name: name.to_string(), superuser: false, authenticated: true },
+        None => super::Principal { name: "rasterized".to_string(), superuser: true, authenticated: false },
+    };
+}
+
+/// Row security on `table` under `USING (using)`, and a role `u` that may do
+/// everything the policy lets it.
+async fn held_table(db: &Arc<Database>, s: &mut Session, table: &str, using: &str) {
+    ok(db, s, "CREATE ROLE u LOGIN PASSWORD 'pw'").await;
+    ok(db, s, &format!("GRANT SELECT, INSERT, UPDATE, DELETE ON {table} TO u")).await;
+    ok(db, s, &format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")).await;
+    ok(db, s, &format!("CREATE POLICY p ON {table} USING ({using})")).await;
+}
+
+async fn cells(db: &Arc<Database>, s: &mut Session, sql: &str) -> Vec<String> {
+    pg_rows(db, s, sql)
+        .await
+        .into_iter()
+        .map(|r| r.into_iter().map(|c| c.unwrap_or_else(|| "NULL".into())).collect::<Vec<_>>().join("|"))
+        .collect()
+}
+
+/// A partial key's values are shared by rows outside it: a hidden row is not
+/// written by the key of a visible one, under an alias or without.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partial_key_names_no_row() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE d (slug text NOT NULL, org int, gone bool)").await;
+    ok(&db, &mut s, "CREATE UNIQUE INDEX d_slug ON d (slug) WHERE NOT gone").await;
+    ok(&db, &mut s, "INSERT INTO d VALUES ('a', 1, false), ('a', 2, true), ('b', 1, false)").await;
+    held_table(&db, &mut s, "d", "org = 1").await;
+    ok(&db, &mut s, "CREATE TABLE src (slug text)").await;
+    ok(&db, &mut s, "INSERT INTO src VALUES ('a')").await;
+    ok(&db, &mut s, "GRANT SELECT ON src TO u").await;
+    act_as(&mut s, Some("u"));
+    // No key names the rows a join would write.
+    let e = send(&db, &mut s, "DELETE FROM d USING src WHERE src.slug = d.slug").await.expect_err("no key");
+    assert!(e.contains("0A000"), "{e}");
+    ok(&db, &mut s, "UPDATE d SET gone = true WHERE slug = 'b'").await;
+    ok(&db, &mut s, "DELETE FROM d AS x WHERE x.slug = 'a'").await;
+    act_as(&mut s, None);
+    assert_eq!(cells(&db, &mut s, "SELECT slug, org, gone FROM d ORDER BY org").await, ["b|1|t", "a|2|t"]);
+}
+
+/// An alias a policy's subquery uses too does not take the row's name there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_alias_does_not_capture_the_policys_names() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE docs (id int PRIMARY KEY, team int, body text)").await;
+    ok(&db, &mut s, "INSERT INTO docs VALUES (1, 1, 'x'), (2, 2, 'x'), (3, 1, 'x')").await;
+    ok(&db, &mut s, "CREATE TABLE members (team int, who text)").await;
+    ok(&db, &mut s, "INSERT INTO members VALUES (1, 'u')").await;
+    held_table(&db, &mut s, "docs", "EXISTS (SELECT 1 FROM members m WHERE m.team = docs.team AND m.who = current_user)").await;
+    ok(&db, &mut s, "GRANT SELECT ON members TO u").await;
+    act_as(&mut s, Some("u"));
+    ok(&db, &mut s, "UPDATE docs AS m SET body = 'm' WHERE m.id > 0").await;
+    ok(&db, &mut s, "UPDATE docs AS q SET body = q.body || 'q'").await;
+    ok(&db, &mut s, "DELETE FROM docs AS m WHERE m.id >= 2").await;
+    act_as(&mut s, None);
+    assert_eq!(cells(&db, &mut s, "SELECT id, body FROM docs ORDER BY id").await, ["1|mq", "2|x"]);
+}
+
+/// Rows with NULL in the only key are written, by an aliased write too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rows_with_null_in_the_key_are_written() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE one (email text, n int, UNIQUE (email))").await;
+    ok(&db, &mut s, "INSERT INTO one VALUES ('a', 0), (NULL, 0), (NULL, 1), (NULL, 1)").await;
+    passing_trigger(&db, &mut s, "one").await;
+    // The second row takes the values the others are read with.
+    assert_eq!(ok(&db, &mut s, "UPDATE one SET n = n + 1 RETURNING n").await, 4);
+    assert_eq!(cells(&db, &mut s, "SELECT email, n FROM one ORDER BY email, n").await, ["a|1", "NULL|1", "NULL|2", "NULL|2"]);
+    assert_eq!(ok(&db, &mut s, "UPDATE one SET n = n + 1 WHERE n IN (SELECT 2) RETURNING n").await, 2);
+    ok(&db, &mut s, "DELETE FROM one WHERE n = 3").await;
+    assert_eq!(cells(&db, &mut s, "SELECT email, n FROM one ORDER BY email, n").await, ["a|1", "NULL|1"]);
+
+    ok(&db, &mut s, "CREATE TABLE two (a int, b int, f double precision, j jsonb, UNIQUE (a, b))").await;
+    ok(&db, &mut s, r#"INSERT INTO two VALUES (1, 1, 0.1, '{"k": 1}'), (1, NULL, 0.1, '{"k": 2}'), (1, NULL, 0.3, NULL)"#).await;
+    passing_trigger(&db, &mut s, "two").await;
+    assert_eq!(ok(&db, &mut s, "UPDATE two SET f = f + 1 RETURNING f").await, 3);
+    ok(&db, &mut s, r#"DELETE FROM two WHERE j = '{"k": 2}'"#).await;
+    assert_eq!(cells(&db, &mut s, "SELECT b, f FROM two ORDER BY f").await, ["1|1.1", "NULL|1.3"]);
+
+    // Locked and written by one key, whichever is declared first.
+    ok(&db, &mut s, "CREATE TABLE m (a int, b int, c int, d int, n int, UNIQUE (c, d), PRIMARY KEY (a, b))").await;
+    ok(&db, &mut s, "INSERT INTO m VALUES (1, 1, NULL, NULL, 0), (1, 2, NULL, NULL, 0)").await;
+    passing_trigger(&db, &mut s, "m").await;
+    ok(&db, &mut s, "CREATE TABLE added (a int, x int)").await;
+    ok(&db, &mut s, "INSERT INTO added VALUES (1, 5)").await;
+    ok(&db, &mut s, "UPDATE m SET n = added.x FROM added WHERE added.a = m.a").await;
+    ok(&db, &mut s, "UPDATE m SET n = n + 1 WHERE a = 1 AND b = 1").await;
+    assert_eq!(cells(&db, &mut s, "SELECT n FROM m ORDER BY b").await, ["6", "5"]);
+
+    ok(&db, &mut s, "CREATE TABLE l (u int, owner text, UNIQUE (u))").await;
+    ok(&db, &mut s, "INSERT INTO l VALUES (NULL, 'u'), (NULL, 'v')").await;
+    held_table(&db, &mut s, "l", "owner = current_user").await;
+    act_as(&mut s, Some("u"));
+    ok(&db, &mut s, "UPDATE l AS x SET u = 7 WHERE x.owner = 'u'").await;
+    ok(&db, &mut s, "UPDATE l AS x SET u = NULL").await;
+    ok(&db, &mut s, "DELETE FROM l AS x WHERE x.owner IS NOT NULL").await;
+    act_as(&mut s, None);
+    assert_eq!(cells(&db, &mut s, "SELECT owner FROM l").await, ["v"]);
+}
+
+/// A condition that picks its row is decided once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_picked_row_is_the_one_written() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE jobs (id int PRIMARY KEY, state text)").await;
+    ok(&db, &mut s, "INSERT INTO jobs SELECT g, 'new' FROM generate_series(1, 60) g").await;
+    passing_trigger(&db, &mut s, "jobs").await;
+    for _ in 0..10 {
+        assert_eq!(ok(&db, &mut s, "DELETE FROM jobs WHERE id IN (SELECT id FROM jobs ORDER BY random() LIMIT 1) RETURNING id").await, 1);
+    }
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM jobs").await, "50");
+    // Workers claiming while claims are rolled back: each claims a job of its own.
+    let mut running = Vec::new();
+    for worker in 0..5 {
+        let db = db.clone();
+        running.push(tokio::spawn(async move {
+            let mut s = session(&db);
+            let claim = "UPDATE jobs SET state = 'run' WHERE id = (SELECT id FROM jobs WHERE state = 'new' ORDER BY id LIMIT 1 \
+                         FOR UPDATE SKIP LOCKED) RETURNING id";
+            let mut claimed = Vec::new();
+            for n in 0..6 {
+                if (n + worker) % 3 == 0 {
+                    ok(&db, &mut s, "BEGIN").await;
+                    ok(&db, &mut s, claim).await;
+                    ok(&db, &mut s, "ROLLBACK").await;
+                }
+                let got = cells(&db, &mut s, claim).await;
+                assert_eq!(got.len(), 1, "a job is free");
+                claimed.extend(got);
+            }
+            claimed
+        }));
+    }
+    let mut claimed = Vec::new();
+    for r in running {
+        claimed.extend(r.await.unwrap());
+    }
+    claimed.sort();
+    claimed.dedup();
+    assert_eq!(claimed.len(), 30, "no job claimed twice");
+}
+
+/// A row whose key changed while its lock was waited for is followed; one
+/// that no longer meets the condition is left alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_row_changed_behind_the_lock_is_read_again() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let (mut s, mut other) = (session(&db), session(&db));
+    ok(&db, &mut s, "CREATE TABLE t (id int PRIMARY KEY, grp text, n int)").await;
+    ok(&db, &mut s, "INSERT INTO t VALUES (1, 'x', 0), (2, 'x', 0), (3, 'x', 0)").await;
+    ok(&db, &mut s, "CREATE TABLE grps (g text PRIMARY KEY)").await;
+    ok(&db, &mut s, "INSERT INTO grps VALUES ('x')").await;
+    passing_trigger(&db, &mut s, "t").await;
+    for q in ["UPDATE t SET n = n + 1 WHERE grp IN (SELECT g FROM grps)", "UPDATE t SET n = t.n + 1 FROM grps WHERE grp = g"] {
+        ok(&db, &mut other, "BEGIN").await;
+        ok(&db, &mut other, "UPDATE t SET id = id + 10 WHERE id % 10 = 1").await;
+        ok(&db, &mut other, "UPDATE t SET grp = 'y' WHERE id = 2").await;
+        ok(&db, &mut other, "UPDATE t SET n = n + 5 WHERE id = 3").await;
+        let waiting = {
+            let db = db.clone();
+            tokio::spawn(async move {
+                let mut s = session(&db);
+                ok(&db, &mut s, q).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        ok(&db, &mut other, "COMMIT").await;
+        waiting.await.unwrap();
+    }
+    assert_eq!(cells(&db, &mut s, "SELECT id, grp, n FROM t ORDER BY id").await, ["2|y|0", "3|x|12", "21|x|2"]);
+
+    // A pinned snapshot cannot follow it: 40001.
+    ok(&db, &mut s, "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
+    ok(&db, &mut s, "SELECT * FROM t").await;
+    ok(&db, &mut other, "UPDATE t SET n = n + 1 WHERE id = 3").await;
+    let e = send(&db, &mut s, "UPDATE t SET n = n + 1 WHERE grp IN (SELECT g FROM grps)").await.expect_err("changed since");
+    assert!(e.contains("40001"), "{e}");
+    ok(&db, &mut s, "ROLLBACK").await;
+}
+
+/// Many sessions, every shape of `n = n + 1` over several rows, some naming
+/// them in the other order: nothing lost, no deadlock, no 40001.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn no_increment_is_lost_in_any_shape() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE c (id int PRIMARY KEY, org int, n int)").await;
+    ok(&db, &mut s, "INSERT INTO c VALUES (1, 1, 0), (2, 1, 0), (10, 1, 0), (11, 2, 0)").await;
+    ok(&db, &mut s, "CREATE TABLE step (id int PRIMARY KEY, by int)").await;
+    ok(&db, &mut s, "INSERT INTO step VALUES (1, 1), (2, 1), (10, 1), (11, 1)").await;
+    held_table(&db, &mut s, "c", "org = 1").await;
+    ok(&db, &mut s, "GRANT SELECT ON step TO u").await;
+    passing_trigger(&db, &mut s, "c").await;
+    const SHAPES: [&str; 5] = [
+        "UPDATE c SET n = n + 1",
+        "UPDATE c AS x SET n = x.n + 1 WHERE x.id IN (10, 2, 1)",
+        "UPDATE c SET n = c.n + step.by FROM step WHERE step.id = c.id",
+        "UPDATE c SET n = c.n + s.by FROM(SELECT id, by FROM step ORDER BY id DESC) s WHERE s.id = c.id",
+        "UPDATE c SET n = n + (SELECT by FROM step WHERE step.id = c.id)",
+    ];
+    let mut running = Vec::new();
+    for worker in 0..5usize {
+        let db = db.clone();
+        running.push(tokio::spawn(async move {
+            let mut s = session(&db);
+            act_as(&mut s, Some("u"));
+            for n in 0..10 {
+                ok(&db, &mut s, SHAPES[(worker + n) % SHAPES.len()]).await;
+            }
+        }));
+    }
+    for r in running {
+        r.await.unwrap();
+    }
+    assert_eq!(cells(&db, &mut s, "SELECT n FROM c ORDER BY id").await, ["50", "50", "50", "0"]);
+}
+
+/// An UPDATE of a whole table goes through while other sessions insert.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn inserts_do_not_fail_a_wide_update() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE w (id int PRIMARY KEY, n int)").await;
+    ok(&db, &mut s, "INSERT INTO w SELECT g, 0 FROM generate_series(1, 300) g").await;
+    passing_trigger(&db, &mut s, "w").await;
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let inserting = {
+        let (db, stop) = (db.clone(), stop.clone());
+        tokio::spawn(async move {
+            let mut s = session(&db);
+            let mut id = 1000;
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                ok(&db, &mut s, &format!("INSERT INTO w VALUES ({id}, 0)")).await;
+                id += 1;
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+    };
+    for _ in 0..3 {
+        ok(&db, &mut s, "UPDATE w SET n = n + 1").await;
+    }
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    inserting.await.unwrap();
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM w WHERE id <= 300 AND n = 3").await, "300");
+}
+
+/// Without a key to lock by, a change behind the read is reported, for a
+/// float, a DELETE and a column only the WHERE reads alike.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_change_no_lock_could_stop_is_reported() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let (mut s, mut other) = (session(&db), session(&db));
+    ok(&db, &mut s, "CREATE TABLE u (a int, b int, f double precision, state text, UNIQUE (a, b))").await;
+    ok(&db, &mut s, "INSERT INTO u VALUES (1, 1, 0, 'old')").await;
+    passing_trigger(&db, &mut s, "u").await;
+    for (first, second) in [
+        ("UPDATE u SET f = f + 1", "UPDATE u SET f = f + 1"),
+        ("UPDATE u SET state = 'kept'", "DELETE FROM u WHERE state = 'old'"),
+        ("UPDATE u SET state = 'again'", "UPDATE u SET f = 9 WHERE state = 'kept'"),
+    ] {
+        ok(&db, &mut other, "BEGIN").await;
+        ok(&db, &mut other, first).await;
+        let waiting = {
+            let db = db.clone();
+            tokio::spawn(async move {
+                let mut s = session(&db);
+                send(&db, &mut s, second).await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        ok(&db, &mut other, "COMMIT").await;
+        let e = waiting.await.unwrap().expect_err(second);
+        assert!(e.contains("40001"), "{second}: {e}");
+    }
+    assert_eq!(cells(&db, &mut s, "SELECT f, state FROM u").await, ["1|again"]);
+}
+
+/// Spellings of a write PostgreSQL takes: ONLY, `*`, a parenthesis straight
+/// after FROM, quoted names, DEFAULT; and what RETURNING may name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_as_it_may_be_spelled() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE SEQUENCE sq START 100").await;
+    ok(&db, &mut s, "CREATE TABLE t (id int PRIMARY KEY, v int DEFAULT 7, status text DEFAULT 'new', on_ bool DEFAULT true, q int DEFAULT nextval('sq'))").await;
+    ok(&db, &mut s, "INSERT INTO t VALUES (1, 1, 'a', false, 1), (2, 2, 'b', false, 2)").await;
+    passing_trigger(&db, &mut s, "t").await;
+    ok(&db, &mut s, "UPDATE ONLY t SET v = 10 WHERE id = 1").await;
+    ok(&db, &mut s, "UPDATE t * SET v = v + 1 WHERE id = 1").await;
+    ok(&db, &mut s, "UPDATE ONLY t AS x SET v = x.v + 1 WHERE x.id = 1").await;
+    assert_eq!(cells(&db, &mut s, "SELECT v FROM t ORDER BY id").await, ["12", "2"]);
+    assert_eq!(
+        cells(&db, &mut s, "UPDATE t SET v = s.x FROM(SELECT 1 AS id, 2 AS x) s WHERE s.id = t.id RETURNING t.id, old.v, new.v, v").await,
+        ["1|12|2|2"]
+    );
+    assert_eq!(
+        cells(&db, &mut s, r#"UPDATE "t" SET "v" = "s"."x" FROM (SELECT 1 AS id, 3 AS x) "s" WHERE "s"."id" = "t"."id" RETURNING "t"."id""#).await,
+        ["1"]
+    );
+    let e = send(&db, &mut s, "UPDATE t SET v = s.x FROM (SELECT 1 AS id, 3 AS x) s WHERE s.id = t.id RETURNING s.x").await.expect_err("s is not t");
+    assert!(e.contains("0A000"), "{e}");
+    ok(&db, &mut s, "UPDATE t SET v = DEFAULT, status = DEFAULT, on_ = DEFAULT, q = DEFAULT").await;
+    assert_eq!(cells(&db, &mut s, "SELECT id, v, status, on_ FROM t ORDER BY id").await, ["1|7|new|t", "2|7|new|t"]);
+    assert_eq!(cells(&db, &mut s, "SELECT q FROM t ORDER BY q").await, ["100", "101"], "each row draws its own");
+    ok(&db, &mut s, "UPDATE t SET q = id").await;
+    assert_eq!(cells(&db, &mut s, "UPDATE t AS x SET v = 8 WHERE id = 1 RETURNING old.*, x.v + old.v").await, ["1|7|new|t|1|15"]);
+    assert_eq!(cells(&db, &mut s, "DELETE FROM t WHERE id = 1 RETURNING id, old.v, new.v").await, ["1|8|NULL"]);
+    for (sql, code) in [
+        ("UPDATE t SET v = 1 WHERE id = 2 RETURNING nosuch.v", "42P01"),
+        ("UPDATE t AS x SET v = 1 WHERE id = 2 RETURNING t.v", "42P01"),
+        ("UPDATE t SET nosuch = 1 WHERE id = 2", "42703"),
+    ] {
+        let e = send(&db, &mut s, sql).await.expect_err(sql);
+        assert!(e.contains(code), "{sql}: {e}");
+    }
+    assert_eq!(cells(&db, &mut s, "SELECT id, v FROM t").await, ["2|7"]);
+}
+
+/// A role that may delete and not update deletes through a trigger: the row
+/// lock is the write's own, not a client's `FOR UPDATE`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_does_not_need_the_update_privilege() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE t (id int PRIMARY KEY, n int)").await;
+    ok(&db, &mut s, "INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)").await;
+    passing_trigger(&db, &mut s, "t").await;
+    ok(&db, &mut s, "CREATE ROLE u LOGIN PASSWORD 'pw'").await;
+    ok(&db, &mut s, "GRANT SELECT, DELETE ON t TO u").await;
+    act_as(&mut s, Some("u"));
+    ok(&db, &mut s, "DELETE FROM t WHERE id = 1").await;
+    ok(&db, &mut s, "DELETE FROM t WHERE n IN (SELECT 2)").await;
+    for sql in ["UPDATE t SET n = 0", "SELECT * FROM t FOR UPDATE"] {
+        let e = send(&db, &mut s, sql).await.expect_err(sql);
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    act_as(&mut s, None);
+    assert_eq!(cells(&db, &mut s, "SELECT id, n FROM t").await, ["3|3"]);
+}
+
+/// A key on an expression names no row by a column that can be read, and a
+/// MERGE still writes a table whose one key may hold NULL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_that_is_no_plain_column_is_not_written_by() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE x (name text NOT NULL, n int)").await;
+    ok(&db, &mut s, "CREATE UNIQUE INDEX x_name ON x (lower(name))").await;
+    ok(&db, &mut s, "INSERT INTO x VALUES ('A', 1), ('b', 2)").await;
+    passing_trigger(&db, &mut s, "x").await;
+    ok(&db, &mut s, "UPDATE x SET n = n + 1").await;
+    assert_eq!(cells(&db, &mut s, "SELECT name, n FROM x ORDER BY n").await, ["A|2", "b|3"]);
+
+    ok(&db, &mut s, "CREATE TABLE m (email text, n int, UNIQUE (email))").await;
+    ok(&db, &mut s, "INSERT INTO m VALUES ('a', 1), ('b', 2)").await;
+    ok(
+        &db,
+        &mut s,
+        "MERGE INTO m USING (SELECT 'a' AS email, 5 AS n) s ON m.email = s.email WHEN MATCHED THEN UPDATE SET n = s.n",
+    )
+    .await;
+    assert_eq!(cells(&db, &mut s, "SELECT email, n FROM m ORDER BY email").await, ["a|5", "b|2"]);
+}

@@ -249,7 +249,7 @@ fn options(text: &str) -> Result<Options, String> {
 
 /// The document in words and what is between them, cut as [`words`] cuts it.
 fn tokens<'a>(configuration: &str, document: &'a str, compiled: Option<&CompiledQuery>) -> Vec<Token<'a>> {
-    let stem_it = stems(configuration);
+    let config = config(configuration);
     let mut out: Vec<Token<'a>> = Vec::new();
     let mut position = 0;
     let mut push = |range: std::ops::Range<usize>, word: bool| {
@@ -260,9 +260,9 @@ fn tokens<'a>(configuration: &str, document: &'a str, compiled: Option<&Compiled
         let mut terms = smallvec::SmallVec::new();
         if word {
             position += 1;
-            let lower = text.to_lowercase();
-            if let Some(compiled) = compiled.filter(|_| !(stem_it && is_stop_word(&lower))) {
-                let lexeme = if stem_it { stem(&lower) } else { lower };
+            if let Some(compiled) = compiled
+                && let Some(lexeme) = config.lexeme(text)
+            {
                 for (at, (term, prefix)) in compiled.terms.iter().enumerate() {
                     if *term == lexeme || (*prefix && lexeme.starts_with(term.as_str())) {
                         terms.push(at);
@@ -274,7 +274,7 @@ fn tokens<'a>(configuration: &str, document: &'a str, compiled: Option<&Compiled
     };
     let (mut start, mut in_word) = (0, false);
     for (i, c) in document.char_indices() {
-        let part_of_word = c.is_alphanumeric() || (c == '\'' && in_word);
+        let part_of_word = config.word_char(c, in_word);
         if part_of_word != in_word {
             push(start..i, in_word);
             (start, in_word) = (i, part_of_word);

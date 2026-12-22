@@ -20,10 +20,18 @@ pub mod arith;
 pub mod bits;
 pub mod bytes;
 pub mod cmp;
+pub mod floats;
 pub mod gather;
+pub mod group;
+pub mod hash;
+pub mod pack;
+pub mod probe;
+pub mod rank;
+pub mod runs;
 pub mod select;
 pub mod sum;
 pub mod table;
+pub mod vec64;
 
 /// The instructions a kernel may use.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]

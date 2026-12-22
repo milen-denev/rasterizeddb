@@ -200,6 +200,52 @@ async fn a_write_past_the_end_leaves_a_hole_of_zeros() {
     assert_eq!(&bytes[10..], b"xyz");
 }
 
+/// A chunk written while the file ended inside it keeps that length. When a
+/// later compaction folds a chunk further on (and not this one, whose few
+/// new bytes stay in the overlay), the base is longer than this chunk's
+/// object: a read that starts past the object's end in its last page is the
+/// overlay's bytes over zeros. It panicked ("range start index … out of
+/// range for slice"), and the table could not be read at all.
+#[tokio::test]
+async fn a_read_starting_past_a_short_chunks_end_is_the_overlays() {
+    let store: Arc<dyn KvStore> = Arc::new(MemoryKvStore::new());
+    let mut expected = vec![0u8; 8192 + 700];
+    let family = open_family(store.clone()).await;
+    let io = open(&family, "rows.db").await;
+    let write = |at: usize, len: usize, expected: &mut Vec<u8>| {
+        let bytes: Vec<u8> = (0..len).map(|i| ((at + i) % 251) as u8 + 1).collect();
+        expected[at..at + len].copy_from_slice(&bytes);
+        bytes
+    };
+    // The first chunk, written when the file was 3,000 bytes.
+    let bytes = write(0, 3000, &mut expected);
+    io.append_data(&bytes, true).await;
+    io.flush().await.unwrap();
+    io.compact_now().await.unwrap();
+    // A few more bytes in it (too few to fold), and enough in the third.
+    let bytes = write(3000, 100, &mut expected);
+    io.write_data(3000, &bytes).await;
+    let bytes = write(8192, 700, &mut expected);
+    io.write_data(8192, &bytes).await;
+    io.flush().await.unwrap();
+    io.compact_now().await.unwrap();
+    assert_eq!(io.get_len().await as usize, expected.len());
+
+    let check = |io: KvStorageProvider, expected: Vec<u8>| async move {
+        for (at, len) in [(3050usize, 20usize), (3000, 100), (2990, 300), (3090, 1000), (5000, 100), (0, expected.len())] {
+            let mut buffer = vec![7u8; len];
+            let mut position = at as u64;
+            io.read_data_into_buffer(&mut position, &mut buffer).await.unwrap();
+            assert_eq!(buffer, expected[at..at + len], "{len} bytes at {at}");
+        }
+    };
+    check(io, expected.clone()).await;
+    // And with nothing resident.
+    drop(family);
+    let family = open_family(store).await;
+    check(open(&family, "rows.db").await, expected).await;
+}
+
 #[tokio::test]
 async fn reading_past_the_end_reports_eof() {
     let family = open_family(Arc::new(MemoryKvStore::new())).await;

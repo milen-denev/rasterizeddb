@@ -146,6 +146,8 @@ pub(crate) const ASIDE_PREFIX: &str = "__txd_";
 pub(crate) struct TakenDrop {
     pub(crate) table: String,
     pub(crate) sql: String,
+    /// The drop is this node's alone, as the statement that asked for it.
+    pub(crate) local: bool,
     intent: Option<PathBuf>,
 }
 
@@ -174,6 +176,10 @@ pub(crate) struct Step {
     /// A [`Undo::Swapped`] step's hold, while its block runs (none after a
     /// crash, when the old table opens from the catalogue).
     hold: Option<std::sync::Arc<SwapHold>>,
+    /// Registered by a statement that is this node's alone
+    /// (`Replication::local_only`): a deferred drop then runs as one too,
+    /// its table being on no peer.
+    local: bool,
 }
 
 pub(super) fn intent_path(root: &str, tx: TxId, seq: u32) -> PathBuf {
@@ -608,7 +614,7 @@ impl Database {
             }
             None => None,
         };
-        self.block_ddl.entry(root).or_default().push(Step { undo, intent, seq, hold });
+        self.block_ddl.entry(root).or_default().push(Step { undo, intent, seq, hold, local: crate::replication::Replication::is_local_only() });
         Ok(seq)
     }
 
@@ -767,7 +773,7 @@ impl Database {
         let mut taken = Vec::new();
         steps.retain(|s| match &s.undo {
             Undo::DropAtCommit { table, sql, .. } if only.is_none_or(|o| o.eq_ignore_ascii_case(table)) => {
-                taken.push(TakenDrop { table: table.clone(), sql: sql.clone(), intent: s.intent.clone() });
+                taken.push(TakenDrop { table: table.clone(), sql: sql.clone(), local: s.local, intent: s.intent.clone() });
                 false
             }
             _ => true,
@@ -1406,7 +1412,7 @@ pub(super) async fn recover_files(
                 later.push(Recovered::Undo(tx, Vec::new()));
             }
             // Newest first here; reversed below, as `undo_steps` takes them.
-            group.push(Step { undo, intent: Some(path), seq: 0, hold: None });
+            group.push(Step { undo, intent: Some(path), seq: 0, hold: None, local: false });
             continue;
         }
         let done = match (&undo, committed(tx)) {

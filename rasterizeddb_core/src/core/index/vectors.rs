@@ -397,8 +397,7 @@ fn key_v1_digest() -> u64 {
             Method::Hash => 2,
             Method::GinOps => 3,
             Method::GinPathOps => 4,
-            Method::GinTsvector { simple: false } => 5,
-            Method::GinTsvector { simple: true } => 6,
+            Method::GinTsvector { config } => config.method_code(),
             Method::GinTrgm => 7,
             Method::Ann { metric } => 8 + *metric as u8,
         });

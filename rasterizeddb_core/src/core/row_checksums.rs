@@ -269,6 +269,23 @@ pub async fn record_new<S: StorageIO>(rows: &S, txn: u64, slot: u64, position: u
     sidecar.write_new(txn, slot, Entry { position, length, crc: crc(stored) }).await;
 }
 
+/// [`record_new`] for rows written together into the slots from `first` on:
+/// one write of all their entries.
+pub async fn record_run<S: StorageIO>(rows: &S, txn: u64, first: u64, entries: &[Entry]) {
+    if entries.is_empty() {
+        return;
+    }
+    let Some(sidecar) = for_rows(rows) else { return };
+    if std::env::var_os("RDB_CHECKSUM_AHEAD").is_some_and(|v| v == "0") {
+        for (slot, entry) in (first..).zip(entries) {
+            sidecar.write_new(txn, slot, *entry).await;
+        }
+        return;
+    }
+    let bytes: Vec<u8> = entries.iter().flat_map(Entry::encode).collect();
+    let _ = sidecar.io.write_data_txn_ahead_extending(txn, first * ENTRY, &bytes).await;
+}
+
 /// Checks rows on read for one table: its rows file and its checksum
 /// file. Owned by the table instance (`TableData::row_verifier`), found by a
 /// scan through its pointers file (`verifier_for`).

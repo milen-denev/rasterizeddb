@@ -102,10 +102,9 @@ pub static MORE: &[More] = &[
     f("BIT_COUNT", (1, 1), i64_, bit_count),
     f("CRC32", (1, 1), i64_, |a| Ok(i64_value(crc(&octets(&a[0]), 0xEDB8_8320) as i64))),
     f("CRC32C", (1, 1), i64_, |a| Ok(i64_value(crc(&octets(&a[0]), 0x82F6_3B78) as i64))),
-    f("HASHTEXT", (1, 1), i32_, |a| Ok(i32_value(hash_bytes(text_of(&a[0]).as_bytes(), 0).1 as i32))),
+    f("HASHTEXT", (1, 1), i32_, |a| Ok(i32_value(hash_bytes(text_of(&a[0]).as_bytes(), 0) as i32))),
     f("HASHTEXTEXTENDED", (2, 2), i64_, |a| {
-        let (high, low) = hash_bytes(text_of(&a[0]).as_bytes(), int_of(&a[1], "the seed")? as u64);
-        Ok(i64_value(((high as u64) << 32 | low as u64) as i64))
+        Ok(i64_value(hash_bytes(text_of(&a[0]).as_bytes(), int_of(&a[1], "the seed")? as u64) as i64))
     }),
     // Mathematics.
     f("SIND", (1, 1), f64_, |a| degrees(&a[0], sind)),
@@ -433,62 +432,6 @@ fn crc(bytes: &[u8], polynomial: u32) -> u32 {
         }
     }
     !crc
-}
-
-/// PostgreSQL's `hash_bytes_extended` (Jenkins' lookup3, read little-endian):
-/// the two halves it gives, the low one being `hash_bytes` when the seed is
-/// zero.
-fn hash_bytes(key: &[u8], seed: u64) -> (u32, u32) {
-    fn mix(a: &mut u32, b: &mut u32, c: &mut u32) {
-        *a = a.wrapping_sub(*c) ^ c.rotate_left(4);
-        *c = c.wrapping_add(*b);
-        *b = b.wrapping_sub(*a) ^ a.rotate_left(6);
-        *a = a.wrapping_add(*c);
-        *c = c.wrapping_sub(*b) ^ b.rotate_left(8);
-        *b = b.wrapping_add(*a);
-        *a = a.wrapping_sub(*c) ^ c.rotate_left(16);
-        *c = c.wrapping_add(*b);
-        *b = b.wrapping_sub(*a) ^ a.rotate_left(19);
-        *a = a.wrapping_add(*c);
-        *c = c.wrapping_sub(*b) ^ b.rotate_left(4);
-        *b = b.wrapping_add(*a);
-    }
-    fn last(a: &mut u32, b: &mut u32, c: &mut u32) {
-        *c = (*c ^ *b).wrapping_sub(b.rotate_left(14));
-        *a = (*a ^ *c).wrapping_sub(c.rotate_left(11));
-        *b = (*b ^ *a).wrapping_sub(a.rotate_left(25));
-        *c = (*c ^ *b).wrapping_sub(b.rotate_left(16));
-        *a = (*a ^ *c).wrapping_sub(c.rotate_left(4));
-        *b = (*b ^ *a).wrapping_sub(a.rotate_left(14));
-        *c = (*c ^ *b).wrapping_sub(b.rotate_left(24));
-    }
-    let start = 0x9e37_79b9u32.wrapping_add(key.len() as u32).wrapping_add(3_923_095);
-    let (mut a, mut b, mut c) = (start, start, start);
-    if seed != 0 {
-        a = a.wrapping_add((seed >> 32) as u32);
-        b = b.wrapping_add(seed as u32);
-        mix(&mut a, &mut b, &mut c);
-    }
-    let word = |k: &[u8], at: usize| u32::from_le_bytes([k[at], k[at + 1], k[at + 2], k[at + 3]]);
-    let mut rest = key;
-    while rest.len() >= 12 {
-        a = a.wrapping_add(word(rest, 0));
-        b = b.wrapping_add(word(rest, 4));
-        c = c.wrapping_add(word(rest, 8));
-        mix(&mut a, &mut b, &mut c);
-        rest = &rest[12..];
-    }
-    // The lowest byte of `c` is the length's.
-    for (i, byte) in rest.iter().enumerate() {
-        let v = *byte as u32;
-        match i {
-            0..=3 => a = a.wrapping_add(v << (8 * i)),
-            4..=7 => b = b.wrapping_add(v << (8 * (i - 4))),
-            _ => c = c.wrapping_add(v << (8 * (i - 7))),
-        }
-    }
-    last(&mut a, &mut b, &mut c);
-    (b, c)
 }
 
 // The C library's, which the standard library links already.
@@ -1904,10 +1847,7 @@ fn array_to_tsvector(a: &[Value]) -> Result<Value, String> {
 fn ts_headline(a: &[Value]) -> Result<Value, String> {
     // `([config,] document, query [, options])`: a query is text here, so
     // of three arguments the first is the configuration when it names one.
-    let names_one = |v: &Value| {
-        let name = text_of(v).to_ascii_lowercase();
-        ["english", "simple"].contains(&name.strip_prefix("pg_catalog.").unwrap_or(&name))
-    };
+    let names_one = |v: &Value| ts::Config::named(&text_of(v)).is_some();
     let (config, document, query, options) = match a {
         [d, q] => (None, d, q, None),
         [d, q, o] if !names_one(d) => (None, d, q, Some(o)),
@@ -1916,6 +1856,7 @@ fn ts_headline(a: &[Value]) -> Result<Value, String> {
         _ => return Err("function ts_headline does not exist".to_string()),
     };
     let config = config.map_or("english".to_string(), text_of);
+    ts::Config::read(&config)?;
     ts::headline(&config, &text_of(document), &text_of(query), &options.map(text_of).unwrap_or_default()).map(text_value)
 }
 

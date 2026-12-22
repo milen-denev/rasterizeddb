@@ -99,6 +99,27 @@ jobs:
         with:
           target: ${{ matrix.p.target }}
 
+      # The server's last link holds the whole program. A runner that runs out
+      # of memory in it is shut down (exit code 143) or goes silent, with no
+      # error from the compiler: all four linux-arm64 builds of 1.2.9 did.
+      # Never so large that the build is left without disk.
+      - name: Swap space
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          free -m; df -h /
+          free_gb=$(df --output=avail -BG / | tail -1 | tr -dc 0-9)
+          size=$((free_gb - 30)); [ "$size" -gt 12 ] && size=12
+          if [ "$size" -ge 4 ]; then
+            sudo fallocate -l "${size}G" /release-build.swap
+            sudo chmod 600 /release-build.swap
+            sudo mkswap /release-build.swap >/dev/null
+            sudo swapon /release-build.swap
+          else
+            echo "::warning::only ${free_gb} GB of disk free: no swap space added"
+          fi
+          free -m
+
       # aws-lc, ring, zstd and mimalloc compile C for the target: musl's gcc
       # wrapper on the native runner of each architecture.
       - name: musl C toolchain
@@ -149,7 +170,13 @@ jobs:
       - name: Build (release profile, fat LTO, PGO; BOLT on Linux)
         if: github.event_name != 'workflow_dispatch' || inputs.pgo
         shell: bash
-        run: bash .github/scripts/pgo-build.sh ${{ matrix.p.target }}
+        run: |
+          # What the build leaves of the memory, for a runner that goes silent.
+          if [ "${{ runner.os }}" = Linux ]; then
+            (while sleep 60; do free -m | awk '/Mem|Swap/ {printf "%s used %s MB  ", $1, $3} END {print ""}'; done) &
+            trap "kill $!" EXIT
+          fi
+          bash .github/scripts/pgo-build.sh ${{ matrix.p.target }}
 
       - name: Build (release profile, fat LTO, no PGO)
         if: github.event_name == 'workflow_dispatch' && !inputs.pgo

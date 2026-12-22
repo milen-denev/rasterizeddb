@@ -595,6 +595,7 @@ fn statement(item: String, items: &[String], at: &mut usize) -> Result<PlStmt, R
         "CASE" => case_statement(item, items, at),
         "BEGIN" => nested_block(item, items, at),
         "FOR" => for_loop(item, items, at),
+        "FOREACH" => foreach_loop(item, items, at),
         "WHILE" => {
             let do_at = keyword_at(&item, "LOOP").ok_or_else(|| ("42601", format!("WHILE without LOOP: {item}")))?;
             let cond = item[5..do_at].trim().to_string();
@@ -728,6 +729,40 @@ fn for_loop(item: String, items: &[String], at: &mut usize) -> Result<PlStmt, Re
     };
     let body = loop_body(body_tail, items, at)?;
     Ok(PlStmt::ForQuery { targets, query, dynamic, body })
+}
+
+/// `FOREACH target [SLICE 0] IN ARRAY expr LOOP … END LOOP`: each element
+/// of the array in storage order, as the query loop over `unnest(expr)`
+/// gives them (one target; several for a composite element are not taken).
+/// A slice of a multidimensional array is not supported yet.
+fn foreach_loop(item: String, items: &[String], at: &mut usize) -> Result<PlStmt, Refusal> {
+    let loop_at = keyword_at(&item, "LOOP").ok_or_else(|| ("42601", format!("FOREACH without LOOP: {item}")))?;
+    let header = &item["FOREACH".len()..loop_at];
+    let in_at = keyword_at(header, "IN").ok_or_else(|| ("42601", format!("FOREACH without IN: {item}")))?;
+    let mut target = header[..in_at].trim();
+    if let Some(slice_at) = keyword_at(target, "SLICE") {
+        let n = target[slice_at + 5..].trim();
+        match n.parse::<u32>() {
+            Ok(0) => {}
+            Ok(_) => return Err(("0A000", "PL/pgSQL FOREACH … SLICE is not supported yet".to_string())),
+            Err(_) => return Err(("42601", format!("SLICE needs an integer constant: {item}"))),
+        }
+        target = target[..slice_at].trim();
+    }
+    let targets: Vec<String> =
+        target.split(',').map(|t| t.trim().to_ascii_lowercase()).filter(|t| !t.is_empty()).collect();
+    if targets.len() != 1 || targets[0].contains(char::is_whitespace) {
+        return Err(("42601", format!("FOREACH names one loop variable: {item}")));
+    }
+    let source = header[in_at + 2..].trim();
+    if head(source) != "ARRAY" || source[5..].trim().is_empty() {
+        return Err(("42601", format!("FOREACH needs IN ARRAY: {item}")));
+    }
+    // `IN ARRAY ARRAY['a', 'b']` and `IN ARRAY arr`: the word after IN is the
+    // loop's, and what follows it the array expression.
+    let array = source[5..].trim();
+    let body = loop_body(item[loop_at + 4..].trim(), items, at)?;
+    Ok(PlStmt::ForQuery { targets, query: format!("SELECT unnest({array})"), dynamic: false, body })
 }
 
 /// Where the `..` of an integer `FOR` range is, outside quotes and
@@ -944,7 +979,7 @@ fn simple(item: &str) -> Result<PlStmt, Refusal> {
             };
             PlStmt::Leave { exit: first == "EXIT", when }
         }
-        "FOREACH" | "GET" | "OPEN" | "FETCH" | "CLOSE" | "COMMIT" | "ROLLBACK" | "CALL" | "ASSERT" => {
+        "GET" | "OPEN" | "FETCH" | "CLOSE" | "COMMIT" | "ROLLBACK" | "CALL" | "ASSERT" => {
             return Err(unsupported(&first));
         }
         _ => {
@@ -953,7 +988,8 @@ fn simple(item: &str) -> Result<PlStmt, Refusal> {
                 None => (item.find('=').ok_or_else(|| ("42601", format!("syntax error in PL/pgSQL: {item}")))?, 1),
             };
             let target = item[..at].trim().to_ascii_lowercase();
-            if target.is_empty() || target.contains(' ') {
+            // (A quoted column's name may hold a space: `NEW."a b" := 1`.)
+            if target.is_empty() || target.split('"').step_by(2).any(|part| part.contains(' ')) {
                 return Err(("42601", format!("syntax error in PL/pgSQL: {item}")));
             }
             PlStmt::Assign { target, expr: item[at + len..].trim().to_string() }
@@ -990,6 +1026,32 @@ fn raise(item: &str) -> Result<PlStmt, Refusal> {
     let format = format[1..format.len().saturating_sub(1)].replace("''", "'");
     let args = parts.iter().skip(1).map(|a| a.trim().to_string()).collect();
     Ok(PlStmt::Raise { level, format, args, errcode })
+}
+
+/// The columns that name one row of a table, and that `FOR UPDATE` locks it
+/// by (`identifying_key`): its primary key, else a live unique key over the
+/// whole table whose columns are all NOT NULL. A partial or a dropped key
+/// names rows outside it too, one of them perhaps hidden by a policy, and a
+/// NULL in a key names none. Nor does the hidden column of a key on an
+/// expression, which no row read here holds.
+pub(crate) fn key_columns(schema: &crate::core::row::schema::TableSchema) -> Option<Vec<String>> {
+    let columns: Vec<String> =
+        crate::core::row::identifying_key::identifying_key(schema)?.fields.into_iter().map(|f| f.name).collect();
+    let primary = crate::core::rql::unique_key::primary_key_of(schema).is_some_and(|key| {
+        key.columns.len() == columns.len() && key.columns.iter().zip(&columns).all(|(a, b)| a.eq_ignore_ascii_case(b))
+    });
+    use crate::core::rql::nullable::{is_hidden, is_nullable};
+    let names = primary || !columns.iter().any(|c| is_hidden(c) || is_nullable(c, &schema.fields));
+    names.then_some(columns)
+}
+
+/// Whether the rows of a table can be written one at a time: by
+/// [`key_columns`], or, with a unique key that may hold NULL or covers part
+/// of the table, by all their values.
+pub(crate) fn names_rows(schema: &crate::core::row::schema::TableSchema) -> bool {
+    key_columns(schema).is_some()
+        || schema.unique_keys.iter().any(|k| !k.is_deleted)
+        || schema.fields.iter().any(|f| f.is_unique && !f.is_deleted)
 }
 
 #[cfg(test)]
@@ -1054,7 +1116,7 @@ mod tests {
         for body in [
             "DECLARE x t.c%TYPE; BEGIN NULL; END",
             "BEGIN <<outer>> LOOP EXIT outer; END LOOP; END",
-            "BEGIN FOREACH x IN ARRAY a LOOP NULL; END LOOP; END",
+            "BEGIN FOREACH x SLICE 1 IN ARRAY a LOOP NULL; END LOOP; END",
         ] {
             assert_eq!(parse_plpgsql(body).unwrap_err().0, "0A000", "{body}");
         }

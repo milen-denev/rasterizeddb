@@ -1433,6 +1433,12 @@ the native protocol, and the MySQL and SQL Server front ends.
   - A database made before 1.2.7 keeps its old default, every role may
     create, until `REVOKE CREATE ON SCHEMA public FROM PUBLIC`.
     `GRANT CREATE ON SCHEMA public TO PUBLIC` gives that default back.
+    The database's owner (`CREATE DATABASE … OWNER role`, or the role that
+    made it) may grant on the schema and on the database. Databases made
+    before 1.2.9 have no recorded owner: a superuser connected to the
+    database sets one with `ALTER DATABASE name OWNER TO role`. A grant by a
+    role that may not give it changes nothing and says so in a warning
+    (01007; 01006 for `REVOKE`).
   - Schemas are one namespace, so the privilege is one for the database
     whatever schema name the statement gives. `USAGE` is accepted and
     changes nothing: every role may name the objects.
@@ -1756,6 +1762,20 @@ Refused by name rather than run in part:
   reply.
 
 ## Added surfaces
+
+- **Text search languages (1.2.9)**: `pg_ts_config` lists PostgreSQL 17's 29
+  configurations, and each can be named wherever `english` can: in
+  `to_tsvector`, the `to_tsquery` family, `ts_headline`, a generated column
+  and `USING gin (to_tsvector('german', col))`. A name that is none of them is
+  refused with 42704; it used to be read as `english`. Differences:
+  - The stemmers are a later Snowball than PostgreSQL 17's 2.2, so some stems
+    of German, French, Italian and others print differently. Documents and
+    queries use the same one here; a `tsvector` computed by PostgreSQL and
+    stored as it is may hold the older spelling.
+  - The one-argument forms are `english` always: `SET
+    default_text_search_config` changes nothing.
+  - A hyphenated word is its parts; PostgreSQL adds the whole word.
+  - `CREATE TEXT SEARCH CONFIGURATION` and dictionaries are not supported.
 
 - **Full-text search (1.2.7)**: a `tsvector` column; `to_tsvector`,
   `to_tsquery`, `plainto_tsquery`, `'…'::tsquery` (keeping each word's case, as

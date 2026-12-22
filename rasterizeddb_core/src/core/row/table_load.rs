@@ -1,0 +1,295 @@
+//! Many rows written as one: a bulk load's rows, encoded off the connection's
+//! thread ([`Table::pack`], on as many threads as the load has) and appended
+//! to a columnar table's files in one write each ([`Table::append_packed`])
+//! instead of three writes and three log records a row.
+//!
+//! Only for a columnar table: its rows always go to the files' ends, so a
+//! batch is one run of bytes and one run of slots.
+
+use std::collections::HashSet;
+
+use super::*;
+use crate::core::row_checksums::{self, Entry};
+
+/// Rows encoded and ready to be appended together.
+#[derive(Default)]
+pub(crate) struct Packed {
+    /// The rows themselves, for what reads a row as it is written (an index,
+    /// a key's check, a change stream); empty when nothing does.
+    rows: Vec<RowWrite>,
+    /// Their stored bytes, one after another, and each one's length.
+    bytes: Vec<u8>,
+    lengths: Vec<u32>,
+    /// Each one's checksum; empty for a table that keeps none.
+    crcs: Vec<u32>,
+    /// The unique keys they hold (`Table::unique_hashes`).
+    keys: Vec<std::result::Result<u64, u64>>,
+}
+
+impl Packed {
+    pub(crate) fn len(&self) -> usize {
+        self.lengths.len()
+    }
+}
+
+/// What became of a batch.
+pub(crate) enum Appended {
+    Written,
+    /// Nothing is written: a row of it clashes, or may, with another of the
+    /// batch or of the table. Written one by one, the rows before it land
+    /// and it reports why.
+    Clash,
+}
+
+impl<S: StorageIO> Table<S> {
+    /// Whether [`Self::pack`] and [`Self::append_packed`] may be used.
+    pub(crate) fn takes_batches(&self) -> bool {
+        self.schema.special.is_columnar() && self.data().is_ok_and(|d| d.guard.is_none())
+    }
+
+    /// `rows` encoded as [`Self::insert_row_in_txn`] would store them;
+    /// `Err` when one cannot be. Writes nothing.
+    pub(crate) fn pack(&self, rows: Vec<RowWrite>) -> std::result::Result<Packed, String> {
+        let d = self.data().map_err(|e| e.to_string())?;
+        let sums = d.checksums.is_some();
+        let mut out = Packed { lengths: Vec::with_capacity(rows.len()), ..Packed::default() };
+        let mut rows = rows;
+        for row in &mut rows {
+            self.hold_text_lengths(row, |_| true, true)?;
+            if row.columns_writing_data.iter().any(crate::core::row::row_pointer::is_wide_numeric_write) {
+                crate::core::rql::wide_numeric::note_stored(d.io_rows.get_location()).map_err(|e| e.to_string())?;
+            }
+            let stored = RowPointer::encode_row(row, Some(&self.schema.compression)).map_err(|e| e.to_string())?;
+            let stored = stored.into_slice();
+            if out.bytes.is_empty() {
+                out.bytes.reserve(stored.len() * self.batch_room(out.lengths.capacity()));
+            }
+            out.bytes.extend_from_slice(stored);
+            out.lengths.push(u32::try_from(stored.len()).map_err(|_| "row is too long".to_string())?);
+            if sums {
+                out.crcs.push(row_checksums::crc(stored));
+            }
+            if self.has_unique {
+                out.keys.extend(self.unique_hashes(row));
+            }
+        }
+        if self.reads_written_rows(d) {
+            out.rows = rows;
+        }
+        Ok(out)
+    }
+
+    /// The rows room is made for at first: the batch's, a little over.
+    fn batch_room(&self, rows: usize) -> usize {
+        (rows + rows / 8).clamp(1, 1 << 16)
+    }
+
+    /// Whether anything reads a row's cells as it is written.
+    fn reads_written_rows(&self, d: &TableData<S>) -> bool {
+        #[cfg(feature = "sharding_raft")]
+        if crate::core::shard::capture::active() {
+            return true;
+        }
+        #[cfg(feature = "logical_replication")]
+        if crate::core::cdc::active() {
+            return true;
+        }
+        self.has_unique || d.filters.is_some() || d.indexes.is_some()
+    }
+
+    /// Writes the rows of `batch`, encoded by [`Self::pack`] of this same
+    /// instance, for `written_by`: what [`Self::insert_row_in_txn`] does for
+    /// one row, once for all of them.
+    pub(crate) async fn append_packed(&self, batch: &Packed, written_by: TxId) -> Result<Appended> {
+        let count = batch.len();
+        if count == 0 {
+            return Ok(Appended::Written);
+        }
+        let d = self.data()?;
+        crate::core::ledger_hooks::admit_io(&self.schema, crate::core::ledger_hooks::WriteKind::Insert)?;
+        // Something started to read written rows since they were packed.
+        if batch.rows.is_empty() && self.reads_written_rows(d) {
+            return Ok(Appended::Clash);
+        }
+        // The order `insert_row_in_txn` takes them in.
+        let _watch = self.enter_write().await?;
+        let ticket = gate::ticket(&self.gate, self.family()).await?;
+        let _gate = self.compaction_gate.read().await;
+        crate::core::shard_hooks::check_stamp(None, crate::core::shard_hooks::StampOp::Insert)?;
+        self.note_write(written_by);
+
+        let _write = if self.has_unique {
+            // Two rows of the batch with one key: the second has to see the
+            // first, so they are written in turn.
+            let mut seen = HashSet::with_capacity(batch.keys.len());
+            if !batch.keys.iter().all(|k| k.is_ok_and(|h| seen.insert(h))) {
+                return Ok(Appended::Clash);
+            }
+            let mut stripes: Vec<usize> =
+                seen.iter().map(|h| (*h as usize) % crate::core::row::key_locks::STRIPES).collect();
+            stripes.sort_unstable();
+            stripes.dedup();
+            let held = self.unique_lock.lock(&stripes).await;
+            let visibility = self.visibility_for(written_by);
+            for row in &batch.rows {
+                if self.check_unique(row, None, &visibility, written_by, None, None).await.is_err() {
+                    return Ok(Appended::Clash);
+                }
+            }
+            Some(held)
+        } else {
+            None
+        };
+
+        let first = {
+            let _ids = d.ids.reserve_insert_ids(count as u64).await;
+            RowPointer::append_rows(&*d.io_pointers, &*d.io_rows, &d.ids.last_row_id, &d.len, &batch.bytes, &batch.lengths, &batch.crcs, written_by)
+                .await
+                .map_err(|e| {
+                    error!("Failed to append {count} rows: {}", e);
+                    std::io::Error::from(e)
+                })?
+        };
+        d.vacuum_stats.note_inserted(written_by, count as u64);
+
+        #[cfg(feature = "sharding_raft")]
+        if crate::core::shard::capture::active()
+            && let Some(db) = crate::core::shard::capture::database_of_scope(&self.cache_scope)
+        {
+            for row in &batch.rows {
+                let row = crate::core::shard::capture::image_of_write(row);
+                crate::core::shard::capture::record(
+                    db,
+                    written_by,
+                    crate::core::shard::capture::Op::Insert { table: self.schema.name.clone(), row },
+                );
+            }
+        }
+        #[cfg(feature = "logical_replication")]
+        if crate::core::cdc::active()
+            && let Some(db) = crate::core::cdc::database_of_scope(&self.cache_scope)
+        {
+            for row in &batch.rows {
+                let new = crate::core::cdc::image_of_write(row);
+                crate::core::cdc::record(db, written_by, crate::core::cdc::Raw::Insert { table: self.schema.name.clone(), new });
+            }
+        }
+
+        if let Some(filters) = d.filters.as_ref() {
+            let rows: Vec<(u64, &RowWrite)> = batch.rows.iter().enumerate().map(|(i, r)| (first + i as u64, r)).collect();
+            filters.on_insert_batch(Proof::from(&ticket), &rows);
+        }
+        // Before this returns, as for one row: no snapshot sees a row its
+        // index does not know.
+        if let Some(indexes) = d.indexes.as_ref() {
+            for (i, row) in batch.rows.iter().enumerate() {
+                indexes.on_insert(Proof::from(&ticket), first + i as u64, row);
+            }
+        }
+        self.invalidate_query_caches();
+        Ok(Appended::Written)
+    }
+
+    /// The rows of a batch that clashed, one by one: a key another
+    /// transaction is still writing is waited for, and a row that cannot be
+    /// written ends it with its reason.
+    pub(crate) async fn insert_packed(&self, batch: Packed, written_by: TxId) -> std::result::Result<(), String> {
+        if batch.rows.is_empty() {
+            return Err(format!("the table \"{}\" changed while rows were loaded into it", self.schema.name));
+        }
+        for row in batch.rows {
+            let mut pause = std::time::Duration::from_millis(1);
+            let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+            loop {
+                let again = RowWrite {
+                    columns_writing_data: row
+                        .columns_writing_data
+                        .iter()
+                        .map(|c| ColumnWritePayload {
+                            data: c.data.clone(),
+                            write_order: c.write_order,
+                            column_type: c.column_type.clone(),
+                            size: c.size,
+                        })
+                        .collect(),
+                };
+                let Err(e) = self.insert_row_in_txn(again, written_by).await else { break };
+                let message = e.to_string();
+                let Some(reason) = message.strip_suffix(Self::CONFLICT_RETRYABLE) else { return Err(message) };
+                if std::time::Instant::now() >= until || crate::core::cancel::tripped().is_some() {
+                    return Err(reason.to_string());
+                }
+                tokio::time::sleep(pause).await;
+                pause = (pause * 2).min(std::time::Duration::from_millis(50));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<S: StorageIO> IdSource<S> {
+    /// [`Self::reserve_insert_id`] for `count` rows' ids.
+    async fn reserve_insert_ids(&self, count: u64) -> Ids<'_> {
+        let in_flight = self.in_flight.fetch_add(count, AtomicOrdering::AcqRel) + count;
+        let guard = Ids(&self.in_flight, count);
+        let next = self.last_row_id.load(AtomicOrdering::Acquire);
+        if next + in_flight > self.reserved_upto.load(AtomicOrdering::Acquire) {
+            // A load's batches follow one another: room for some more.
+            self.reserve(next + in_flight + ID_RESERVATION_CHUNK.max(8 * count)).await;
+        }
+        guard
+    }
+}
+
+struct Ids<'a>(&'a AtomicU64, u64);
+
+impl Drop for Ids<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, AtomicOrdering::AcqRel);
+    }
+}
+
+impl RowPointer {
+    /// Appends the rows whose stored bytes `bytes` holds one after another,
+    /// each as long as `lengths` says, and answers the slot of the first:
+    /// the bytes, then their pointers, then their checksums (`crcs`, when the
+    /// table keeps them), in one logged transaction, so a crash leaves all of
+    /// them or none.
+    #[allow(clippy::too_many_arguments)]
+    async fn append_rows<S: StorageIO>(
+        pointers_io: &S,
+        rows_io: &S,
+        last_id: &AtomicU64,
+        table_length: &AtomicU64,
+        bytes: &[u8],
+        lengths: &[u32],
+        crcs: &[u32],
+        written_by: TxId,
+    ) -> std::result::Result<u64, crate::core::row::error::RowError> {
+        let txn = rows_io.begin_txn();
+        let at = rows_io.append_data_txn(txn, bytes).await.0;
+        table_length.fetch_max(at.saturating_add(bytes.len() as u64), std::sync::atomic::Ordering::AcqRel);
+        let nothing = RowWrite { columns_writing_data: SmallVec::new() };
+        let mut pointers = Vec::with_capacity(lengths.len() * ROW_POINTER_RECORD_LEN);
+        let mut entries = Vec::with_capacity(crcs.len());
+        let mut position = at;
+        for (i, length) in lengths.iter().enumerate() {
+            let mut pointer = RowPointer::new(last_id, &nothing, None, written_by);
+            pointer.position = position;
+            pointer.length = *length;
+            pointers.extend_from_slice(pointer.into_memory_block().into_slice());
+            if let Some(crc) = crcs.get(i) {
+                entries.push(Entry { position, length: *length, crc: *crc });
+            }
+            position += u64::from(*length);
+        }
+        let (record, token) = pointers_io.append_data_txn(txn, &pointers).await;
+        let first = record / ROW_POINTER_RECORD_LEN as u64;
+        row_checksums::record_run(rows_io, txn, first, &entries).await;
+        if let Err(e) = pointers_io.commit_durable(token).await {
+            pointers_io.abort_txn(txn).await;
+            return Err(e.into());
+        }
+        Ok(first)
+    }
+}

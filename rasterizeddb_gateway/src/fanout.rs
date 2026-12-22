@@ -1105,6 +1105,38 @@ impl Session {
         Some(OneStatement { parse, bind, describe, text, types })
     }
 
+    /// COMMIT or ROLLBACK sent with the extended protocol, under two-phase
+    /// commit: the block ends on every shard it reached, as it does for a
+    /// simple query. Sent to a shard like any statement, it would end there
+    /// alone. `None` for any other batch, and while no shard is reached.
+    pub(crate) async fn end_prepared(&mut self, batch: &[u8]) -> Option<Outcome> {
+        // Nothing longer is one of them: not worth taking apart.
+        if self.txn.shards.is_empty() || batch.len() > 4096 {
+            return None;
+        }
+        // COMMIT AND CHAIN opens another block: the shard's to do.
+        let one = self.one_statement(batch).filter(|one| !one.text.to_ascii_lowercase().contains("chain"))?;
+        let crate::session::Local::End { commit } = crate::session::local_of(&one.text) else {
+            return None;
+        };
+        if let Some(p) = &one.parse
+            && let Some((name, text)) = pg::parse_parse(p)
+        {
+            self.generation += 1;
+            let generation = self.generation;
+            self.statements.insert(name.to_string(), crate::session::Stmt::new(text, p.clone(), generation));
+            self.out.extend_from_slice(&[b'1', 0, 0, 0, 4]);
+        }
+        self.out.extend_from_slice(&[b'2', 0, 0, 0, 4]);
+        match one.describe {
+            // A statement's description starts with its (no) parameters.
+            Some(b'S') => self.out.extend_from_slice(&[b't', 0, 0, 0, 6, 0, 0, b'n', 0, 0, 0, 4]),
+            Some(_) => self.out.extend_from_slice(&[b'n', 0, 0, 0, 4]),
+            None => {}
+        }
+        Some(self.end_two_phase_tagged(commit && self.txn.status == b'T', None).await)
+    }
+
     /// A statement without a route key sent with the extended protocol,
     /// fanned out like the simple Query of [`Self::fan_out`]: the batch made
     /// self-contained (Parse under the unnamed name, then Bind, Describe,

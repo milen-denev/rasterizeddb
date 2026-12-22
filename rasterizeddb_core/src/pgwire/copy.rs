@@ -18,13 +18,17 @@ use std::io;
 use rclite::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use super::trigger_exec::{Rows, query_in};
-use super::view_statements::run_internal;
+// (A COPY names its tables by their own names by now: `temp_tables::rewrite`.)
+use super::trigger_exec::{Rows, query_resolved_as_caller as query_as_caller};
+use super::view_statements::run_resolved as run_internal;
 use super::{
     SessionState, fail_statement, read_frame_body, send_command_complete, send_error_response,
     send_message, sqlstate_for,
 };
 use crate::core::database::Database;
+
+#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+mod bulk;
 
 /// A COPY's data format.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +55,9 @@ pub(crate) struct Copy {
     /// Columns `FORCE_QUOTE` names (`*` is every column).
     pub force_quote: Vec<String>,
     pub force_quote_all: bool,
+    /// `(FORMAT crdb)`: the table as one column file (docs/crdb-files.md),
+    /// not as rows.
+    pub crdb: bool,
 }
 
 /// `(sqlstate, message)`.
@@ -187,6 +194,7 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
         escape: b'"',
         force_quote: Vec::new(),
         force_quote_all: false,
+        crdb: false,
     };
     let rest = sql[4..].trim_start();
     // `COPY (query) TO …`.
@@ -276,6 +284,10 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
                         "text" => Format::Text,
                         "csv" => Format::Csv,
                         "binary" => Format::Binary,
+                        "crdb" => {
+                            copy.crdb = true;
+                            Format::Binary
+                        }
                         other => {
                             return Err(refuse(
                                 "22023",
@@ -415,6 +427,9 @@ fn parse(sql: &str) -> Result<Copy, Refusal> {
         ));
     }
     let _ = format_set;
+    if copy.crdb && (copy.query.is_some() || !copy.columns.is_empty()) {
+        return Err(refuse("0A000", "COPY (FORMAT crdb) takes a whole table: no query and no column list"));
+    }
     if copy.format == Format::Csv {
         if !delimiter_set {
             copy.delimiter = b',';
@@ -782,17 +797,22 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let table = copy.table.clone().unwrap_or_default();
-    // A temporary table by the name the session writes.
-    let real = state
-        .temp_tables
-        .iter()
-        .find(|t| t.name == table)
-        .map(|t| t.real.clone())
-        .unwrap_or_else(|| table.clone());
+    if copy.crdb {
+        return crdb_from(database, state, stream, &table).await;
+    }
+    let real = table.clone();
     let columns = match target_columns(database, &real, &copy.columns) {
         Ok(c) => c,
         Err(e) => return Ok(Err(e)),
     };
+    // The rows go to the table in batches of the engine's own, which no
+    // policy's WITH CHECK is asked of: refused, as PostgreSQL refuses it.
+    let probe = format!("INSERT INTO {} DEFAULT VALUES", crate::core::rql::views::quote_ident(&real));
+    if let Some(refusal) =
+        Box::pin(super::policy_paths::held_refusal(database, state, &[probe], "COPY FROM not supported with row-level security")).await
+    {
+        return Ok(Err(refusal));
+    }
     let binary = copy.format == Format::Binary;
     // CopyInResponse: the overall format and each column's.
     let mut response = vec![u8::from(binary)];
@@ -832,7 +852,7 @@ where
     // a later batch, and PostgreSQL checks the whole COPY at its end.
     // Read to the client's end even after a failure, as the protocol asks.
     // Only in a database with a key onto itself (`may_reference_itself`).
-    let rows = Box::pin(copy_rows(database, state, stream, copy, &columns, &insert_head, failure));
+    let rows = Box::pin(copy_rows(database, state, stream, copy, &columns, &insert_head, &real, failure));
     let (rows, deferred) = if database.may_reference_itself() {
         match crate::core::rql::executor::statement_foreign_keys_scope(rows).await {
             Ok((rows, deferred)) => (rows, Some(deferred)),
@@ -861,10 +881,266 @@ where
             failure = Some((sqlstate_for(&e), e));
         }
     }
+    // A columnar table's committed rows frozen into row groups now, so the
+    // load is read column by column at once (`core::columnar::store`).
+    if failure.is_none() && state.transaction.is_none() {
+        settle(database, &real).await;
+    }
     Ok(match failure {
         None => Ok(written),
         Some(e) => Err(e),
     })
+}
+
+/// What was loaded into `table`, if it is columnar, written into row groups.
+async fn settle(database: &Arc<Database>, table: &str) {
+    #[cfg(feature = "columnar")]
+    {
+        let mut names = vec![table.to_string()];
+        // A partitioned table's rows are in its partitions.
+        if database.declared_partitions.contains(table) {
+            names.extend(crate::core::rql::declared_partitions::partition_names(database, table, None).await.unwrap_or_default());
+        }
+        for name in names {
+            let column_only = matches!(
+                database.relation(&name),
+                Some(crate::core::database::relation::Relation::Plain(t)) if t.schema.special.is_column_only()
+            );
+            if column_only {
+                // Rows a load left in the row files (one that went statement
+                // by statement) are moved now, not by the next query.
+                if let Err((_, e)) = super::declared_partition_statements::analytics::move_waiting(database, &name).await {
+                    log::debug!("columnar: the rows loaded into {name} wait in its row files: {e}");
+                }
+            } else {
+                crate::core::columnar::freeze_after_load(database, &name).await;
+            }
+        }
+    }
+    #[cfg(not(feature = "columnar"))]
+    let _ = (database, table);
+}
+
+/// Whether a value of the type `from`, written out, is read by a column of
+/// the type `to` as the assignment of the value itself would store it.
+#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+fn reads_as(from: i64, to: i64) -> bool {
+    let whole = |t| matches!(t, 20 | 21 | 23);
+    // (A `character(n)` value is written out padded, and held to the
+    // column's length as an assignment holds it: `bulk::Shape::encode`.)
+    from == to
+        || whole(from) && (whole(to) || matches!(to, 700 | 701 | 1700))
+        || from == 1700 && matches!(to, 700 | 701)
+        || matches!(from, 25 | 1043) && matches!(to, 25 | 1042 | 1043)
+        || from == 1082 && matches!(to, 1114 | 1184)
+        || matches!((from, to), (1114, 1184) | (1184, 1114))
+}
+
+/// `INSERT INTO t [(…)] SELECT …` of a columnar table by the lane of a COPY:
+/// the query's rows are written as a COPY's are. `None` when the statement
+/// is not one, or says something a COPY cannot.
+#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+pub(super) async fn insert_select<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+) -> io::Result<Option<()>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    use crate::core::rql::lock_set::{self, Tok};
+    if !stmt.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("INSERT")) || !bulk::enabled() {
+        return Ok(None);
+    }
+    let (toks, spans) = lock_set::tokens_spanned(stmt);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    if !(kw(0, "INSERT") && kw(1, "INTO")) {
+        return Ok(None);
+    }
+    let Some((table, _, mut at)) = lock_set::relation_span_at(&toks, 2) else { return Ok(None) };
+    let mut named = Vec::new();
+    if toks.get(at) == Some(&Tok::Punct('(')) && !kw(at + 1, "SELECT") && !kw(at + 1, "WITH") {
+        let past = lock_set::past_parens(&toks, at);
+        for t in &toks[at + 1..past - 1] {
+            match t {
+                Tok::Word { text, quoted } => named.push(if *quoted { lock_set::word_text(text, true) } else { text.to_ascii_lowercase() }),
+                Tok::Punct(',') => {}
+                _ => return Ok(None),
+            }
+        }
+        at = past;
+    }
+    if !(kw(at, "SELECT") || kw(at, "WITH")) {
+        return Ok(None);
+    }
+    let mut depth = 0usize;
+    for (i, t) in toks.iter().enumerate().skip(at) {
+        match t {
+            Tok::Punct('(') => depth += 1,
+            Tok::Punct(')') => depth = depth.saturating_sub(1),
+            _ if depth == 0 && (kw(i, "RETURNING") || kw(i, "CONFLICT")) => return Ok(None),
+            _ => {}
+        }
+    }
+    let real = table.clone();
+    let parent = database.declared_partitions.contains(&real);
+    let Some(view) = database.schema_view(&real) else { return Ok(None) };
+    let fits = (parent || view.schema().special.is_columnar())
+        && view.schema().foreign_keys.is_empty()
+        && !view.schema().defaults.iter().any(|d| !d.is_deleted && d.identity.is_some());
+    drop(view);
+    if !fits || parent && !bulk::columnar_parent(database, &real).await || crate::core::rql::triggers::may_have_triggers(database, &real).await {
+        return Ok(None);
+    }
+    // Rows the role's policies must check go by the statement path.
+    let probe = format!("INSERT INTO {} DEFAULT VALUES", crate::core::rql::views::quote_ident(&real));
+    if Box::pin(super::policy_paths::held_refusal(database, state, &[probe], "")).await.is_some() {
+        return Ok(None);
+    }
+    let query = stmt[spans[at].start..].trim_end().trim_end_matches(';');
+    let Ok(mut columns) = target_columns(database, &real, &named) else { return Ok(None) };
+    let Ok(Some((given, _))) = Box::pin(super::describe_query(database, query)).await else { return Ok(None) };
+    // Fewer values than columns: the first ones are given.
+    if named.is_empty() && given.len() < columns.len() {
+        columns.truncate(given.len());
+    }
+    if given.is_empty() || given.len() != columns.len() {
+        return Ok(None);
+    }
+    if !given.iter().zip(&columns).all(|((_, from), (_, to))| reads_as(i64::from(from.pg_oid()), *to)) {
+        return Ok(None);
+    }
+    let Some(Ok(copy)) = parse_copy("COPY t FROM STDIN") else { return Ok(None) };
+    let head = format!(
+        "INSERT INTO {} ({}) VALUES ",
+        crate::core::rql::views::quote_ident(&table),
+        columns.iter().map(|(n, _)| crate::core::rql::views::quote_ident(n)).collect::<Vec<_>>().join(", ")
+    );
+    let own_block = state.transaction.is_none();
+    let mut result: Result<u64, Refusal> = Ok(0);
+    if own_block && let Err(e) = run_internal(database, state, "BEGIN").await? {
+        result = Err((sqlstate_for(&e), e));
+    }
+    if result.is_ok() {
+        result = Box::pin(select_into(database, state, query, &copy, &columns, &head, &real)).await?;
+    }
+    if own_block && state.transaction.is_some() {
+        let end = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
+        if let Err(e) = run_internal(database, state, end).await?
+            && result.is_ok()
+        {
+            result = Err((sqlstate_for(&e), e));
+        }
+    }
+    match result {
+        Ok(n) => {
+            if state.transaction.is_none() {
+                settle(database, &real).await;
+            }
+            send_command_complete(stream, &format!("INSERT 0 {n}")).await?;
+        }
+        Err((code, message)) => fail_statement(state, stream, code, &message).await?,
+    }
+    Ok(Some(()))
+}
+
+/// The rows of `query` written into `table`, in the session's transaction.
+#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+async fn select_into(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    query: &str,
+    copy: &Copy,
+    columns: &[(String, i64)],
+    head: &str,
+    table: &str,
+) -> io::Result<Result<u64, Refusal>> {
+    // The rows as the wire has them, every value as text.
+    let wire = match wire_of(database, state, query).await? {
+        Ok(wire) => wire,
+        Err(e) => return Ok(Err((failed_with(state, &e), e))),
+    };
+    let mut writer =
+        Writer { copy, columns, head, pending: Vec::new(), written: 0, header_skipped: true, binary_header: false, ended: false, noting: None };
+    let mut lane: Option<bulk::Lane> = None;
+    let mut asked = false;
+    let mut buf: Vec<u8> = Vec::new();
+    let mut at = 0;
+    loop {
+        // The first rows by statement; then as much as a COPY gathers.
+        let wanted = if lane.is_some() { bulk::GATHER } else { 64 << 10 };
+        while buf.len() < wanted && at + 5 <= wire.len() {
+            let size = u32::from_be_bytes([wire[at + 1], wire[at + 2], wire[at + 3], wire[at + 4]]) as usize;
+            let message = &wire[at..(at + 1 + size).min(wire.len())];
+            at += message.len();
+            if message[0] != b'D' {
+                continue;
+            }
+            for (i, value) in data_row_fields(message).into_iter().enumerate() {
+                if i > 0 {
+                    buf.push(b'\t');
+                }
+                match value {
+                    Some(plain) if !plain.iter().any(|b| *b < 32 || *b == b'\\') => buf.extend_from_slice(plain),
+                    value => text_field(value.map(|v| std::str::from_utf8(v).unwrap_or_default()), copy, &mut buf),
+                }
+            }
+            buf.push(b'\n');
+        }
+        let done = at + 5 > wire.len();
+        let ran = match &mut lane {
+            Some(lane) => lane_blocks(database, state, lane, &mut writer, &mut buf, done).await?,
+            None => writer.rows(database, state, &buf, done).await?.map(|taken| {
+                buf.drain(..taken.min(buf.len()));
+            }),
+        };
+        if let Err(e) = ran {
+            return Ok(Err(e));
+        }
+        if done {
+            break;
+        }
+        if !asked && writer.written > 0 {
+            asked = true;
+            lane = bulk::Lane::open(database, state, table, columns, copy).await;
+            if lane.is_some()
+                && let Err(e) = writer.flush(database, state).await?
+            {
+                return Ok(Err(e));
+            }
+        }
+    }
+    if let Some(lane) = &mut lane
+        && let Err(e) = lane.finish(database, state).await
+    {
+        return Ok(Err((sqlstate_for(&e), e)));
+    }
+    Ok(writer.flush(database, state).await?.map(|()| writer.written))
+}
+
+/// What a query's reply is on the wire.
+#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+async fn wire_of(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> io::Result<Result<Vec<u8>, String>> {
+    let mut sink = std::io::Cursor::new(Vec::<u8>::new());
+    // The client's query: held to its role.
+    let client_text = state.role_rights();
+    let was_internal = std::mem::replace(&mut state.view_internal, true);
+    let was_client = std::mem::replace(&mut state.client_text, client_text);
+    let was_capturing = std::mem::replace(&mut state.native_capture, false);
+    let kept_result = state.native_result.take();
+    state.names_resolved = true;
+    let ran = super::internal_run(Box::pin(super::execute_single_statement(database, state, &mut sink, sql, &[], false))).await;
+    state.names_resolved = false;
+    state.native_capture = was_capturing;
+    state.native_result = kept_result;
+    state.view_internal = was_internal;
+    state.client_text = was_client;
+    ran?;
+    if state.statement_failed {
+        return Ok(Err(state.statement_error.clone().unwrap_or_else(|| "statement failed".to_string())));
+    }
+    Ok(Ok(sink.into_inner()))
 }
 
 /// The rows of a `COPY … FROM STDIN`, read off the client to its CopyDone
@@ -877,18 +1153,30 @@ async fn copy_rows<S>(
     copy: &Copy,
     columns: &[(String, i64)],
     insert_head: &str,
+    #[cfg_attr(not(feature = "columnar"), allow(unused_variables))] table: &str,
     mut failure: Option<Refusal>,
 ) -> io::Result<(u64, Option<Refusal>)>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let binary = copy.format == Format::Binary;
     let mut buf: Vec<u8> = Vec::new();
-    let mut pending: Vec<String> = Vec::new();
-    let mut written = 0u64;
-    let mut header_skipped = !copy.header;
-    let mut binary_header = false;
-    let mut ended = false;
+    let mut writer = Writer {
+        copy,
+        columns,
+        head: insert_head,
+        pending: Vec::new(),
+        written: 0,
+        header_skipped: !copy.header,
+        binary_header: false,
+        ended: false,
+        noting: None,
+    };
+    // The lane of a large load into a columnar table, asked for once, when
+    // the first rows are in.
+    #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+    let mut lane: Option<bulk::Lane> = None;
+    #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+    let mut lane_asked = false;
     loop {
         // The client's messages, to its CopyDone or CopyFail.
         let mut tag = [0u8; 1];
@@ -896,7 +1184,7 @@ where
         let payload = read_frame_body(stream, tag[0]).await?;
         let done = match tag[0] {
             b'd' => {
-                if failure.is_none() && !ended {
+                if failure.is_none() && !writer.ended {
                     buf.extend_from_slice(&payload);
                 }
                 false
@@ -923,108 +1211,228 @@ where
                 true
             }
         };
-        if failure.is_none() && !ended {
-            let parsed = match copy.format {
-                Format::Text => text_rows(&buf, copy, done).map(|(r, n, e)| {
-                    (
-                        r.into_iter()
-                            .map(|row| row.into_iter().map(|f| f.map(String::into_bytes)).collect())
-                            .collect(),
-                        n,
-                        e,
-                    )
-                }),
-                Format::Csv => csv_rows(&buf, copy, done).map(|(r, n, e)| {
-                    (
-                        r.into_iter()
-                            .map(|row| row.into_iter().map(|f| f.map(String::into_bytes)).collect())
-                            .collect(),
-                        n,
-                        e,
-                    )
-                }),
-                Format::Binary => binary_rows(&buf, &mut binary_header),
-            };
-            match parsed {
-                Ok((rows, consumed, end)) => {
+        #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+        if let Some(lane) = &mut lane
+            && failure.is_none()
+            && !writer.ended
+        {
+            if buf.len() >= bulk::GATHER || (done && !buf.is_empty()) {
+                match lane_blocks(database, state, lane, &mut writer, &mut buf, done).await? {
+                    Ok(()) => {}
+                    Err(e) => failure = Some(e),
+                }
+            }
+            if done {
+                break;
+            }
+            continue;
+        }
+        if failure.is_none() && !writer.ended {
+            match writer.rows(database, state, &buf, done).await? {
+                Ok(consumed) => {
                     buf.drain(..consumed.min(buf.len()));
-                    ended |= end;
-                    for row in rows {
-                        if !header_skipped {
-                            header_skipped = true;
-                            continue;
-                        }
-                        let row: Vec<Option<Vec<u8>>> = row;
-                        if row.len() != columns.len() {
-                            failure = Some((
-                                "22P04",
-                                if row.len() < columns.len() {
-                                    format!("missing data for column \"{}\"", columns[row.len()].0)
-                                } else {
-                                    "extra data after last expected column".to_string()
-                                },
-                            ));
-                            break;
-                        }
-                        let mut values = Vec::with_capacity(row.len());
-                        for (field, (_, oid)) in row.into_iter().zip(columns.iter()) {
-                            let value = if binary {
-                                let param = crate::pg_params::BoundParam {
-                                    value: field,
-                                    format: 1,
-                                    oid: *oid as i32,
-                                };
-                                match crate::pg_params::param_to_literal(&param) {
-                                    Ok(v) => v,
-                                    Err(e) => {
-                                        failure = Some(("22P03", e));
-                                        break;
-                                    }
-                                }
-                            } else {
-                                literal(
-                                    field
-                                        .as_deref()
-                                        .map(|b| std::str::from_utf8(b).unwrap_or_default()),
-                                )
-                            };
-                            values.push(value);
-                        }
-                        if failure.is_some() {
-                            break;
-                        }
-                        pending.push(format!("({})", values.join(", ")));
-                        if pending.len() >= BATCH {
-                            match insert(database, state, insert_head, &mut pending).await? {
-                                Ok(n) => written += n,
-                                Err(e) => {
-                                    failure = Some(e);
-                                    break;
-                                }
-                            }
-                        }
-                    }
                 }
                 Err(e) => failure = Some(e),
+            }
+        }
+        #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+        if !lane_asked && failure.is_none() && !done && writer.written > 0 {
+            lane_asked = true;
+            lane = bulk::Lane::open(database, state, table, columns, copy).await;
+            if lane.is_some()
+                && let Err(e) = writer.flush(database, state).await?
+            {
+                failure = Some(e);
             }
         }
         if done {
             break;
         }
     }
-    if failure.is_none() && !pending.is_empty() {
-        match insert(database, state, insert_head, &mut pending).await? {
-            Ok(n) => written += n,
-            Err(e) => failure = Some(e),
-        }
+    if failure.is_none() && let Err(e) = writer.flush(database, state).await? {
+        failure = Some(e);
     }
-    if failure.is_none() && binary && !ended {
+    #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+    if failure.is_none()
+        && let Some(lane) = &mut lane
+        && let Err(e) = lane.finish(database, state).await
+    {
+        failure = Some((sqlstate_for(&e), e));
+    }
+    if failure.is_none() && copy.format == Format::Binary && !writer.ended {
         failure = Some((
             "22P04",
             "COPY binary data ended without its trailer".to_string(),
         ));
     }
-    Ok((written, failure))
+    Ok((writer.written, failure))
+}
+
+/// The whole rows of `buf` by the lane, those it hands back as statements.
+#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+async fn lane_blocks(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    lane: &mut bulk::Lane,
+    writer: &mut Writer<'_>,
+    buf: &mut Vec<u8>,
+    done: bool,
+) -> io::Result<Result<(), Refusal>> {
+    let ends = bulk::cuts(buf, writer.copy, done);
+    let Some(end) = ends.last().copied() else {
+        // A row longer than what is gathered: more of it is read, unless
+        // there is no more.
+        return match done {
+            true => Ok(writer.rows(database, state, buf, true).await?.map(|_| ())),
+            false => Ok(Ok(())),
+        };
+    };
+    let (loaded, ended) = Box::pin(lane.load(database, state, buf, &ends, done)).await?;
+    for block in loaded {
+        match block {
+            bulk::Loaded::Rows(n, span) => {
+                writer.written += n;
+                // To the peers of a replicating node as statements: read
+                // again as tuples, and kept for them instead of run.
+                if let Some(table) = lane.sent_on() {
+                    writer.noting = Some(table.to_string());
+                    let last = done && span.end == end;
+                    let read = writer.rows(database, state, &buf[span], last).await?;
+                    let kept = match read {
+                        Ok(_) => writer.flush(database, state).await?,
+                        Err(e) => Err(e),
+                    };
+                    writer.noting = None;
+                    if let Err(e) = kept {
+                        return Ok(Err(e));
+                    }
+                }
+            }
+            bulk::Loaded::Failed(e) => return Ok(Err((sqlstate_for(&e), e))),
+            bulk::Loaded::Statements(span) => {
+                if writer.ended {
+                    break;
+                }
+                // Read as the copy's end only where it is: whole rows else.
+                let last = done && span.end == end;
+                if let Err(e) = writer.rows(database, state, &buf[span], last).await? {
+                    return Ok(Err(e));
+                }
+                if let Err(e) = writer.flush(database, state).await? {
+                    return Ok(Err(e));
+                }
+            }
+        }
+    }
+    writer.ended |= ended;
+    buf.drain(..end);
+    Ok(Ok(()))
+}
+
+/// A COPY's rows written as INSERTs.
+struct Writer<'a> {
+    copy: &'a Copy,
+    columns: &'a [(String, i64)],
+    /// `INSERT INTO … VALUES `.
+    head: &'a str,
+    /// Tuples read and not written yet.
+    pending: Vec<String>,
+    written: u64,
+    header_skipped: bool,
+    binary_header: bool,
+    /// The data's end marker was read.
+    ended: bool,
+    /// The table whose tuples are kept for the peers as statements, their
+    /// rows being written already (`bulk::Lane::sent_on`).
+    noting: Option<String>,
+}
+
+impl Writer<'_> {
+    /// The complete rows at the start of `buf`, written [`BATCH`] at a time;
+    /// the bytes they took. `done`: nothing follows `buf`.
+    async fn rows(&mut self, database: &Arc<Database>, state: &mut SessionState, buf: &[u8], done: bool) -> io::Result<Result<usize, Refusal>> {
+        let (copy, columns) = (self.copy, self.columns);
+        let binary = copy.format == Format::Binary;
+        let bytes = |rows: Vec<Vec<Option<String>>>| -> Vec<Vec<Option<Vec<u8>>>> {
+            rows.into_iter().map(|row| row.into_iter().map(|f| f.map(String::into_bytes)).collect()).collect()
+        };
+        let parsed = match copy.format {
+            Format::Text => text_rows(buf, copy, done).map(|(r, n, e)| (bytes(r), n, e)),
+            Format::Csv => csv_rows(buf, copy, done).map(|(r, n, e)| (bytes(r), n, e)),
+            Format::Binary => binary_rows(buf, &mut self.binary_header),
+        };
+        let (rows, consumed, end) = match parsed {
+            Ok(parsed) => parsed,
+            Err(e) => return Ok(Err(e)),
+        };
+        self.ended |= end;
+        for row in rows {
+            if !self.header_skipped {
+                self.header_skipped = true;
+                continue;
+            }
+            if row.len() != columns.len() {
+                return Ok(Err((
+                    "22P04",
+                    if row.len() < columns.len() {
+                        format!("missing data for column \"{}\"", columns[row.len()].0)
+                    } else {
+                        "extra data after last expected column".to_string()
+                    },
+                )));
+            }
+            let mut values = Vec::with_capacity(row.len());
+            for (field, (_, oid)) in row.into_iter().zip(columns.iter()) {
+                values.push(if binary {
+                    let param = crate::pg_params::BoundParam {
+                        value: field,
+                        format: 1,
+                        oid: *oid as i32,
+                    };
+                    match crate::pg_params::param_to_literal(&param) {
+                        Ok(v) => v,
+                        Err(e) => return Ok(Err(("22P03", e))),
+                    }
+                } else {
+                    // `\000` in the text format, or the byte itself: no text
+                    // holds it.
+                    if field.as_ref().is_some_and(|b| memchr::memchr(0, b).is_some()) {
+                        return Ok(Err(refuse("22021", "invalid byte sequence for encoding \"UTF8\": 0x00")));
+                    }
+                    literal(field.as_deref().map(|b| std::str::from_utf8(b).unwrap_or_default()))
+                });
+            }
+            self.pending.push(format!("({})", values.join(", ")));
+            if self.pending.len() >= BATCH
+                && let Err(e) = self.flush(database, state).await?
+            {
+                return Ok(Err(e));
+            }
+        }
+        Ok(Ok(consumed))
+    }
+
+    /// Writes the tuples read so far.
+    async fn flush(&mut self, database: &Arc<Database>, state: &mut SessionState) -> io::Result<Result<(), Refusal>> {
+        if self.pending.is_empty() {
+            return Ok(Ok(()));
+        }
+        if let Some(table) = &self.noting {
+            let sql = format!("{}{}", self.head, self.pending.join(", "));
+            self.pending.clear();
+            if let Some(tx) = state.current_tx() {
+                crate::core::rql::executor::note_fill(database, tx, &sql, table);
+            }
+            return Ok(Ok(()));
+        }
+        Ok(match insert(database, state, self.head, &mut self.pending).await? {
+            Ok(n) => {
+                self.written += n;
+                Ok(())
+            }
+            Err(e) => Err(e),
+        })
+    }
 }
 
 async fn insert(
@@ -1038,8 +1446,25 @@ async fn insert(
     pending.clear();
     Ok(match run_internal(database, state, &sql).await? {
         Ok(_) => Ok(count),
-        Err(e) => Err((sqlstate_for(&e), e)),
+        Err(e) => Err((failed_with(state, &e), e)),
     })
+}
+
+/// The code the statement that failed with `message` was refused with; that
+/// of its message when it left none.
+fn failed_with(state: &SessionState, message: &str) -> &'static str {
+    // A few dozen codes at most, each kept once.
+    static CODES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let Some(code) = state.statement_sqlstate.as_deref().filter(|c| c.len() == 5 && *c != "XX000") else {
+        return sqlstate_for(message);
+    };
+    let mut codes = CODES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(known) = codes.iter().find(|c| **c == code) {
+        return known;
+    }
+    let kept: &'static str = Box::leak(code.to_string().into_boxed_str());
+    codes.push(kept);
+    kept
 }
 
 // ------------------------------------------------------------------ output
@@ -1121,6 +1546,9 @@ async fn copy_to<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    if copy.crdb {
+        return crdb_to(database, state, stream, copy.table.as_deref().unwrap_or_default()).await;
+    }
     let sql = match (&copy.query, &copy.table) {
         (Some(q), _) => q.clone(),
         (None, Some(t)) => {
@@ -1141,7 +1569,7 @@ where
         (None, None) => return Ok(Err(refuse("42601", "COPY names no table"))),
     };
     let binary = copy.format == Format::Binary;
-    let rows: Rows = match query_in(database, state, &sql, if binary { &[1] } else { &[] }).await? {
+    let rows: Rows = match query_as_caller(database, state, &sql, if binary { &[1] } else { &[] }).await? {
         Ok(rows) => rows,
         Err(e) => return Ok(Err((sqlstate_for(&e), e))),
     };
@@ -1226,6 +1654,159 @@ where
     }
     send_message(stream, b'c', &[]).await?;
     Ok(Ok(rows.rows.len() as u64))
+}
+
+/// A refusal's SQLSTATE as this file carries one. (They are few: each is
+/// kept once.)
+#[cfg(feature = "columnar")]
+fn kept_code(code: &str) -> &'static str {
+    static CODES: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+    let mut codes = CODES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(known) = codes.iter().find(|c| **c == code) {
+        return known;
+    }
+    if codes.len() >= 256 {
+        return "XX000";
+    }
+    let kept: &'static str = Box::leak(code.to_string().into_boxed_str());
+    codes.push(kept);
+    kept
+}
+
+#[cfg(not(feature = "columnar"))]
+async fn crdb_to<S>(_: &Arc<Database>, _: &mut SessionState, _: &mut S, _: &str) -> io::Result<Result<u64, Refusal>> {
+    Ok(Err(refuse("0A000", "COPY (FORMAT crdb): this build has no columnar tables")))
+}
+
+#[cfg(not(feature = "columnar"))]
+async fn crdb_from<S>(_: &Arc<Database>, _: &mut SessionState, _: &mut S, _: &str) -> io::Result<Result<u64, Refusal>> {
+    Ok(Err(refuse("0A000", "COPY (FORMAT crdb): this build has no columnar tables")))
+}
+
+/// `COPY table TO STDOUT (FORMAT crdb)`: the table as one column file.
+#[cfg(feature = "columnar")]
+async fn crdb_to<S>(database: &Arc<Database>, state: &mut SessionState, stream: &mut S, table: &str) -> io::Result<Result<u64, Refusal>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    use super::declared_partition_statements::crdb;
+    let refusal = |(code, message): (String, String)| (kept_code(&code), message);
+    let own = match crdb::copy_begin(database, state).await? {
+        Ok(own) => own,
+        Err(failure) => return Ok(Err(refusal(failure))),
+    };
+    let (pieces, rows) = match Box::pin(crdb::copy_out(database, state, table)).await? {
+        Ok(made) => made,
+        Err(failure) => {
+            let _ = crdb::copy_end(database, state, own, false).await?;
+            return Ok(Err(refusal(failure)));
+        }
+    };
+    // CopyOutResponse: binary, and no columns of its own.
+    send_message(stream, b'H', &[1, 0, 0]).await?;
+    let mut at = 0i64;
+    let mut failed = None;
+    loop {
+        match crdb::pieces_from(database, state, &pieces, at).await {
+            Ok(got) if got.is_empty() => break,
+            Ok(got) => {
+                at += got.len() as i64;
+                for piece in &got {
+                    send_message(stream, b'd', piece).await?;
+                }
+            }
+            Err(failure) => {
+                failed = Some(refusal(failure));
+                break;
+            }
+        }
+    }
+    Box::pin(crdb::drop_pieces(database, state, &pieces)).await?;
+    let ended = crdb::copy_end(database, state, own, failed.is_none()).await?;
+    if let Some(failure) = failed {
+        return Ok(Err(failure));
+    }
+    if let Err(failure) = ended {
+        return Ok(Err(refusal(failure)));
+    }
+    send_message(stream, b'c', &[]).await?;
+    Ok(Ok(rows))
+}
+
+/// `COPY table FROM STDIN (FORMAT crdb)`: a column file's rows into the
+/// table.
+#[cfg(feature = "columnar")]
+async fn crdb_from<S>(database: &Arc<Database>, state: &mut SessionState, stream: &mut S, table: &str) -> io::Result<Result<u64, Refusal>>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    use super::declared_partition_statements::crdb;
+    let refusal = |(code, message): (String, String)| (kept_code(&code), message);
+    let mut failure: Option<Refusal> = None;
+    let own = match crdb::copy_begin(database, state).await? {
+        Ok(own) => own,
+        Err(e) => {
+            failure = Some(refusal(e));
+            false
+        }
+    };
+    let mut file = if failure.is_some() {
+        None
+    } else {
+        match Box::pin(crdb::CopyIn::begin(database, state)).await? {
+            Ok(file) => Some(file),
+            Err(e) => {
+                failure = Some(refusal(e));
+                None
+            }
+        }
+    };
+    send_message(stream, b'G', &[1, 0, 0]).await?;
+    state.copy_in_ran = true;
+    let mut gave_up = false;
+    loop {
+        let mut tag = [0u8; 1];
+        tokio::io::AsyncReadExt::read_exact(stream, &mut tag).await?;
+        let payload = read_frame_body(stream, tag[0]).await?;
+        match tag[0] {
+            b'd' => {
+                if failure.is_none()
+                    && let Some(file) = file.as_mut()
+                    && let Err(e) = Box::pin(file.put(database, state, payload)).await?
+                {
+                    failure = Some(refusal(e));
+                }
+            }
+            b'c' => break,
+            b'f' => {
+                let message = String::from_utf8_lossy(&payload).trim_end_matches('\0').to_string();
+                failure.get_or_insert(("57014", format!("COPY from stdin failed: {message}")));
+                gave_up = true;
+                break;
+            }
+            b'H' | b'S' => {}
+            other => {
+                failure.get_or_insert(("08P01", format!("unexpected message type 0x{other:02X} during COPY from stdin")));
+                gave_up = true;
+                break;
+            }
+        }
+    }
+    let _ = gave_up;
+    let Some(file) = file else {
+        let _ = crdb::copy_end(database, state, own, false).await?;
+        return Ok(Err(failure.unwrap_or(("XX000", "COPY (FORMAT crdb) could not start".to_string()))));
+    };
+    if let Some(failure) = failure {
+        Box::pin(file.abandon(database, state)).await?;
+        let _ = crdb::copy_end(database, state, own, false).await?;
+        return Ok(Err(failure));
+    }
+    let done = Box::pin(file.finish(database, state, table)).await?.map_err(refusal);
+    match crdb::copy_end(database, state, own, done.is_ok()).await? {
+        Err(failure) if done.is_ok() => Ok(Err(refusal(failure))),
+        _ => Ok(done),
+    }
 }
 
 /// Runs a `COPY`, replying `COPY n` or the error.

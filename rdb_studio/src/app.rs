@@ -716,9 +716,54 @@ impl PartitionStrategy {
     }
 }
 
+/// How a new table's rows are kept. RasterizedDB only.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TableLayout {
+    /// Row files: keys, indexes, single-row reads and writes.
+    #[default]
+    Rows,
+    /// Row files and a column copy of the settled rows, read by analytics
+    /// queries (`USING columnar`).
+    Columnar,
+    /// Column files alone: loaded, read and deleted whole, a fraction of the
+    /// size (`USING column_only`).
+    ColumnOnly,
+}
+
+impl TableLayout {
+    pub const ALL: [TableLayout; 3] = [TableLayout::Rows, TableLayout::Columnar, TableLayout::ColumnOnly];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            TableLayout::Rows => "ROWS",
+            TableLayout::Columnar => "COLUMNAR",
+            TableLayout::ColumnOnly => "COLUMN ONLY",
+        }
+    }
+
+    pub fn hint(&self) -> &'static str {
+        match self {
+            TableLayout::Rows => "rows in row files: keys, indexes, updates",
+            TableLayout::Columnar => "row files plus a column copy that analytics queries read",
+            TableLayout::ColumnOnly => "columns alone, far smaller: loaded and read, never updated; no keys or indexes",
+        }
+    }
+
+    /// What follows the column list.
+    fn clause(&self) -> &'static str {
+        match self {
+            TableLayout::Rows => "",
+            TableLayout::Columnar => " USING columnar",
+            TableLayout::ColumnOnly => " USING column_only",
+        }
+    }
+}
+
 /// How a new table is spread over partitions. RasterizedDB only.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct Partitioning {
+    /// How the rows are kept.
+    pub layout: TableLayout,
     pub enabled: bool,
     pub strategy: PartitionStrategy,
     /// Positions in the dialog's column list, in key order. Positions rather
@@ -910,6 +955,7 @@ pub enum IndexEdit {
 /// One change to the partitioning half of the table dialog.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PartitionEdit {
+    Layout(TableLayout),
     Enabled(bool),
     Strategy(PartitionStrategy),
     /// Adds the column at this position to the key, or takes it out.
@@ -1336,6 +1382,14 @@ pub enum Message {
     CsvOpened(Result<Option<(std::path::PathBuf, String)>, String>),
     /// How many rows went in, and the failure that stopped the rest.
     CsvImported(u64, Option<String>, Duration),
+    /// Write the selected table to a `.crdb` file, or take one into it.
+    ExportCrdb,
+    ImportCrdb,
+    /// `None`: the dialog was dismissed. Else the file, rows and bytes.
+    CrdbExported(Option<Result<(std::path::PathBuf, u64, u64), String>>),
+    /// `None`: the dialog was dismissed. Else the rows, and whether the file
+    /// had been imported before.
+    CrdbImported(Option<Result<(u64, bool), String>>),
     FileSaved(Result<Option<std::path::PathBuf>, String>),
     Copied(String),
     LoadHistory(usize),
@@ -3842,6 +3896,54 @@ impl Studio {
                 Task::batch([self.load_page(), self.load_table_stats()])
             }
 
+            which @ (Message::ExportCrdb | Message::ImportCrdb) => {
+                let (Some(session), Some(table)) = (self.session.clone(), self.selected_table.clone()) else {
+                    self.status = Status::Failed("select a table first".into());
+                    return Task::none();
+                };
+                if matches!(which, Message::ExportCrdb) {
+                    Task::perform(
+                        async move {
+                            let spec = crate::files::SaveSpec::new(format!("{table}.crdb"), "CRDB", &["crdb"]);
+                            let path = crate::files::pick_save(spec).await?;
+                            Some(session.export_crdb(&table, &path).await.map(|(rows, bytes)| (path, rows, bytes)))
+                        },
+                        Message::CrdbExported,
+                    )
+                } else {
+                    Task::perform(
+                        async move {
+                            let path = crate::files::pick_open("CRDB", &["crdb"]).await?;
+                            Some(session.import_crdb(&table, &path).await)
+                        },
+                        Message::CrdbImported,
+                    )
+                }
+            }
+            Message::CrdbExported(None) | Message::CrdbImported(None) => Task::none(),
+            Message::CrdbExported(Some(result)) => {
+                self.status = match result {
+                    Ok((path, rows, bytes)) => Status::Done(format!(
+                        "{} row{} written to {} ({} bytes)",
+                        count(rows),
+                        if rows == 1 { "" } else { "s" },
+                        path.display(),
+                        count(bytes)
+                    )),
+                    Err(e) => Status::Failed(e),
+                };
+                Task::none()
+            }
+            Message::CrdbImported(Some(result)) => {
+                self.status = match result {
+                    Ok((_, true)) => Status::Done("that file was imported into this table before: nothing was taken".to_string()),
+                    Ok((rows, false)) => Status::Done(format!("{} row{} imported", count(rows), if rows == 1 { "" } else { "s" })),
+                    Err(e) => Status::Failed(e),
+                };
+                self.data_total = None;
+                Task::batch([self.load_page(), self.load_table_stats()])
+            }
+
             Message::OpenSqlFile => Task::perform(
                 crate::files::open("SQL", &["sql", "txt"]),
                 Message::SqlFileOpened,
@@ -4160,6 +4262,7 @@ impl Studio {
             Message::PartitionForm(edit) => {
                 if let Some(Modal::CreateTable { columns, partitioning, .. }) = &mut self.modal {
                     match edit {
+                        PartitionEdit::Layout(layout) => partitioning.layout = layout,
                         PartitionEdit::Enabled(v) => partitioning.enabled = v,
                         PartitionEdit::Strategy(strategy) => {
                             partitioning.strategy = strategy;
@@ -6071,6 +6174,15 @@ pub fn create_table_with(
         dialect::quote_ident(name),
         body.join(", ")
     );
+    if partitioning.layout != TableLayout::Rows {
+        if partitioning.enabled {
+            return Err("a columnar table is not partitioned here: CREATE ANALYTICS TABLE partitions one by time".to_string());
+        }
+        if partitioning.layout == TableLayout::ColumnOnly && usable.iter().any(|c| c.primary_key || c.unique) {
+            return Err("a column-only table has no primary key or unique column: its rows are loaded and read, never looked up one by one".to_string());
+        }
+        sql.push_str(partitioning.layout.clause());
+    }
     if partitioning.enabled {
         sql.push_str(&partition_clause(columns, partitioning)?);
     }
@@ -6909,6 +7021,7 @@ mod tests {
             strategy: PartitionStrategy::Range,
             key: vec![0, 1],
             count: "64".into(),
+            ..Partitioning::default()
         };
         let sql = create_table_with("sales", &columns, &range).unwrap();
         assert!(sql.ends_with(") PARTITION BY RANGE (\"y\", \"m\")"), "{sql}");
@@ -6998,6 +7111,14 @@ mod tests {
         // Switched off, a picked key is not written.
         let off = Partitioning { enabled: false, ..on(vec![0], "8") };
         assert!(!create_table_with("t", &fine, &off).unwrap().contains("PARTITION"));
+        // How the rows are kept follows the column list; column files take no keys and no partitions here.
+        let kept = |layout: TableLayout| Partitioning { layout, ..Partitioning::default() };
+        assert!(create_table_with("t", &nullable, &kept(TableLayout::Columnar)).unwrap().ends_with(") USING columnar"));
+        assert!(create_table_with("t", &nullable, &kept(TableLayout::ColumnOnly)).unwrap().ends_with(") USING column_only"));
+        let keyed = [NewColumn { primary_key: true, ..column("k", "BIGINT") }];
+        assert!(create_table_with("t", &keyed, &kept(TableLayout::ColumnOnly)).unwrap_err().contains("primary key"));
+        assert!(create_table_with("t", &keyed, &kept(TableLayout::Columnar)).is_ok());
+        assert!(create_table_with("t", &fine, &Partitioning { layout: TableLayout::Columnar, ..on(vec![0], "8") }).is_err());
     }
 
     #[test]

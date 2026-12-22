@@ -123,8 +123,9 @@ impl Database {
         self.save_prepared(&all)
     }
 
-    /// `COMMIT PREPARED 'gid'` (`commit`) or `ROLLBACK PREPARED 'gid'`.
-    pub fn finish_prepared(&self, gid: &str, commit: bool) -> Result<(), String> {
+    /// `COMMIT PREPARED 'gid'` (`commit`) or `ROLLBACK PREPARED 'gid'`: the
+    /// transaction it ended.
+    pub fn finish_prepared(&self, gid: &str, commit: bool) -> Result<TxId, String> {
         let missing = || format!("42704: prepared transaction with identifier \"{gid}\" does not exist");
         let _claim = Finishing::claim(format!("{}\0{gid}", self.prepared_path()?.display()))
             .ok_or_else(|| format!("55000: prepared transaction \"{gid}\" is being finished by another session"))?;
@@ -146,6 +147,7 @@ impl Database {
         let _file = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut all = self.prepared()?;
         all.remove(gid);
-        self.save_prepared(&all)
+        self.save_prepared(&all)?;
+        Ok(tx)
     }
 }

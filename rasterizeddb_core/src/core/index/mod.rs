@@ -72,6 +72,7 @@ use crate::core::filter::sarg::{MaskExpr, SargPredicate};
 use crate::core::index_store::gate::Proof;
 use crate::core::row::row::RowWrite;
 use crate::core::row::schema::SchemaField;
+use crate::core::text_search::Config;
 
 pub use decl::{IndexDecl, Method};
 pub use sorted::{Sorted, SortedLoad, SortedReject};
@@ -1638,8 +1639,7 @@ impl TableIndexes {
             Method::Hash => 2,
             Method::GinOps => 3,
             Method::GinPathOps => 4,
-            Method::GinTsvector { simple: false } => 5,
-            Method::GinTsvector { simple: true } => 6,
+            Method::GinTsvector { config } => config.method_code(),
             Method::GinTrgm => 7,
             Method::Ann { metric } => 8 + metric as u8,
         };
@@ -1734,7 +1734,7 @@ impl TableIndexes {
                 GinOpclass::Ops => 1,
                 GinOpclass::PathOps => 2,
             });
-            if let Some(gin::TextSource { simple, columns, trigram, ann, stored_vector, elements }) = text {
+            if let Some(gin::TextSource { config, columns, trigram, ann, stored_vector, elements }) = text {
                 // How a row became lexemes is part of what the entries are:
                 // a stemmer that moved one would leave a persisted index
                 // missing rows, so its version is in the shape. A trigram
@@ -1754,7 +1754,7 @@ impl TableIndexes {
                 } else {
                     3
                 });
-                h.u8(*simple as u8);
+                h.u8(config.number());
                 h.u64_le(if *elements {
                     crate::core::jsonb::ELEMENT_DERIVE_VERSION as u64
                 } else if *ann {
@@ -1762,7 +1762,7 @@ impl TableIndexes {
                 } else if *trigram {
                     crate::core::jsonb::TRIGRAM_DERIVE_VERSION as u64
                 } else {
-                    crate::core::text_search::INDEX_DERIVE_VERSION as u64
+                    config.derive_version() as u64
                 });
                 h.u64_le(columns.len() as u64);
                 for c in columns {
@@ -2670,7 +2670,7 @@ pub fn for_schema_in(schema: &crate::core::row::schema::TableSchema, placement: 
     };
     let mut gins: Vec<Arc<gin::GinIndex>> = Vec::new();
     for decl in &schema.secondary_indexes {
-        if let Method::GinTsvector { simple } = decl.method {
+        if let Method::GinTsvector { config } = decl.method {
             // Every column a live text column, or the index is not built: a
             // dropped or retyped column leaves a declaration this cannot key.
             // Or one `tsvector` column (`USING gin (v)`), keyed by the
@@ -2688,7 +2688,7 @@ pub fn for_schema_in(schema: &crate::core::row::schema::TableSchema, placement: 
             match columns.filter(|c| !c.is_empty()) {
                 Some(columns) => gins.push(Arc::new(gin::GinIndex::new_text_in(
                     decl.clone(),
-                    gin::TextSource { simple, columns, trigram: false, ann: false, stored_vector, elements: false },
+                    gin::TextSource { config, columns, trigram: false, ann: false, stored_vector, elements: false },
                     placement,
                 ))),
                 None => log::warn!(
@@ -2708,7 +2708,7 @@ pub fn for_schema_in(schema: &crate::core::row::schema::TableSchema, placement: 
             match column {
                 Some(column) => gins.push(Arc::new(gin::GinIndex::new_text_in(
                     decl.clone(),
-                    gin::TextSource { simple: false, columns: vec![column], trigram: false, ann: true, stored_vector: false, elements: false },
+                    gin::TextSource { config: Config::ENGLISH, columns: vec![column], trigram: false, ann: true, stored_vector: false, elements: false },
                     placement,
                 ))),
                 None => log::warn!("vector index {} on {} no longer names a vector column; not built", decl.name, schema.name),
@@ -2724,7 +2724,7 @@ pub fn for_schema_in(schema: &crate::core::row::schema::TableSchema, placement: 
             match column {
                 Some(column) => gins.push(Arc::new(gin::GinIndex::new_text_in(
                     decl.clone(),
-                    gin::TextSource { simple: false, columns: vec![column], trigram: true, ann: false, stored_vector: false, elements: false },
+                    gin::TextSource { config: Config::ENGLISH, columns: vec![column], trigram: true, ann: false, stored_vector: false, elements: false },
                     placement,
                 ))),
                 None => log::warn!("trigram index {} on {} no longer names a text column; not built", decl.name, schema.name),
@@ -2742,7 +2742,7 @@ pub fn for_schema_in(schema: &crate::core::row::schema::TableSchema, placement: 
                     gins.push(Arc::new(gin::GinIndex::new_text_in(
                         decl.clone(),
                         gin::TextSource {
-                            simple: false,
+                            config: Config::ENGLISH,
                             columns: vec![f.write_order as u32],
                             trigram: false,
                             ann: false,
@@ -2867,7 +2867,7 @@ pub fn choose_method(requested: Option<Method>, types: &[DbType]) -> Result<Meth
         },
         // `USING gin (v)` over a `tsvector` column: a full-text index keyed
         // by the lexemes it stores (`gin::TextSource::stored_vector`).
-        Some(Method::GinOps) if types == [DbType::TSVECTOR] => Ok(Method::GinTsvector { simple: false }),
+        Some(Method::GinOps) if types == [DbType::TSVECTOR] => Ok(Method::GinTsvector { config: Config::ENGLISH }),
         // `USING gin (tags)` over an array: PostgreSQL's `array_ops`, keyed
         // by its elements (`gin::TextSource::elements`).
         Some(Method::GinOps) if types == [DbType::ARRAY] => Ok(Method::GinOps),

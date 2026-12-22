@@ -231,6 +231,38 @@ pub fn flush_thread_free_lists() {
 // are forced onto the heap.
 const INLINE_CAPACITY: usize = 16;
 
+/// From this size on a block comes from the system's allocator and not from
+/// mimalloc, which keeps a freed block of any size for a while: after one
+/// write of a 100 MB value the server held 300 MB that nothing used, and the
+/// memory set apart for the next large statement (`core::large_memory`) was
+/// not there. The system's hands a buffer of 32 MB or more back as it is
+/// freed, and keeps little of a smaller one (`bound_allocator`).
+const SYSTEM_FROM: usize = 1 << 20;
+
+/// The layout of a block of `size` bytes from the system's allocator, aligned
+/// as mimalloc aligns one.
+fn system_layout(size: usize) -> std::alloc::Layout {
+    std::alloc::Layout::from_size_align(size, 16).expect("a block's size")
+}
+
+#[cold]
+fn acquire_system(size: usize) -> *mut u8 {
+    // SAFETY: the size is `SYSTEM_FROM` or more, so not zero.
+    let ptr = unsafe { std::alloc::alloc(system_layout(size)) };
+    if ptr.is_null() {
+        panic!("Allocation failed (likely OOM).");
+    }
+    ptr
+}
+
+/// Frees a block [`acquire_system`] gave for `size` bytes.
+#[cold]
+fn release_system(ptr: *mut u8, size: usize) {
+    // SAFETY: the caller passes a block of that function and its size, which
+    // is the block's length: nothing changes it.
+    unsafe { std::alloc::dealloc(ptr, system_layout(size)) }
+}
+
 pub struct MemoryPool;
 
 unsafe impl Send for MemoryPool {}
@@ -268,6 +300,13 @@ impl MemoryPool {
     /// branch, so this half is the rarer one at most call sites.
     #[inline(always)]
     fn acquire_heap(&self, size: usize) -> MemoryBlock {
+        if size >= SYSTEM_FROM {
+            return MemoryBlock {
+                data: MemoryBlockData { heap_ptr: acquire_system(size) },
+                len: size,
+            };
+        }
+
         // Allocate on the heap (optionally reusing an existing block of the same size class)
         #[cfg(feature = "memory_pool_reuse")]
         let alloc_size = if size <= MAX_REUSE_BYTES {
@@ -409,6 +448,10 @@ impl Drop for MemoryBlock {
     fn drop(&mut self) {
         if self.is_heap() {
             let ptr = unsafe { self.data.heap_ptr };
+            if self.len >= SYSTEM_FROM {
+                release_system(ptr, self.len);
+                return;
+            }
 
             #[cfg(feature = "memory_pool_reuse")]
             {
@@ -568,6 +611,21 @@ impl MemoryBlock {
 
 #[cfg(test)]
 mod tests {
+    /// Blocks on both sides of the size where the allocator changes hold
+    /// their bytes, and go back where they came from.
+    #[test]
+    fn a_large_block_is_the_systems() {
+        for len in [super::SYSTEM_FROM - 1, super::SYSTEM_FROM, super::SYSTEM_FROM + 1, 40 << 20] {
+            let mut block = super::MEMORY_POOL.acquire(len);
+            block.into_slice_mut().fill(7);
+            assert_eq!(block.as_ptr() as usize % 16, 0);
+            let copy = block.clone();
+            drop(block);
+            assert_eq!(copy.len(), len);
+            assert!(copy.into_slice().iter().all(|b| *b == 7));
+        }
+    }
+
     /// Switches `heap_size_class` back to powers of two, for the A/B bench.
     #[cfg(feature = "memory_pool_reuse")]
     pub(super) static POW2_CLASSES: std::sync::atomic::AtomicBool =

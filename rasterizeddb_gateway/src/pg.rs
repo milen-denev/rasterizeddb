@@ -20,11 +20,117 @@ pub struct MsgReader {
     start: usize,
     end: usize,
     max: usize,
+    /// The share of the gateway's large-message memory this reader's buffer
+    /// holds (none before the login: `max` is small until then).
+    held: Option<Held>,
+    /// A refused message being read past: its type, why, and how many of its
+    /// bytes are still to come. Kept here, so a cancelled read resumes.
+    skipping: Option<(u8, Refused, usize)>,
+    /// Until when a large message whose length was read waits for memory.
+    /// Kept here for the same reason.
+    waiting: Option<std::time::Instant>,
+}
+
+/// The largest message a client may send before it is logged in. A login
+/// message is a password or a SCRAM exchange; PostgreSQL bounds it alike.
+pub const MAX_LOGIN_MESSAGE: usize = 64 << 10;
+
+/// Messages up to this size are not counted against the gateway's memory for
+/// large ones: a statement of ordinary size costs no shared counter.
+pub const LARGE_MESSAGE: usize = 1 << 20;
+
+/// Why a message was read past instead of returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// It is this long, over `max_message_bytes`.
+    TooLong(usize),
+    /// It would fit, but the gateway's memory for large messages is taken.
+    NoMemory(usize),
+}
+
+/// What [`MsgReader::next_or_skip`] found.
+pub enum Next<'a> {
+    Message(u8, &'a [u8]),
+    /// A message that was not kept; the stream stands at the one after it.
+    Refused(u8, Refused),
+}
+
+/// Bytes of large messages held by the whole process, and the most it may.
+pub struct LargeMemory {
+    used: std::sync::atomic::AtomicUsize,
+    limit: usize,
+    /// How long a message waits for the others to be answered before it is
+    /// refused. Its client is not read from meanwhile, so it stops sending.
+    wait: std::time::Duration,
+    freed: tokio::sync::Notify,
+}
+
+impl LargeMemory {
+    pub fn new(limit: usize, wait: std::time::Duration) -> std::sync::Arc<LargeMemory> {
+        std::sync::Arc::new(LargeMemory { used: Default::default(), limit, wait, freed: Default::default() })
+    }
+
+    pub fn used(&self) -> usize {
+        self.used.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+/// One holder's part of a [`LargeMemory`], given back when dropped.
+pub struct Held {
+    of: std::sync::Arc<LargeMemory>,
+    bytes: usize,
+}
+
+impl Held {
+    pub fn new(of: &std::sync::Arc<LargeMemory>) -> Held {
+        Held { of: of.clone(), bytes: 0 }
+    }
+
+    /// Holds `bytes` from now on (nothing when that is an ordinary size);
+    /// `false`, and what was held before stays, when the limit forbids it.
+    pub fn hold(&mut self, bytes: usize) -> bool {
+        use std::sync::atomic::Ordering::Relaxed;
+        let bytes = if bytes > LARGE_MESSAGE { bytes } else { 0 };
+        if bytes > self.bytes {
+            let more = bytes - self.bytes;
+            let limit = self.of.limit;
+            if self.of.used.fetch_update(Relaxed, Relaxed, |u| u.checked_add(more).filter(|&n| n <= limit)).is_err() {
+                return false;
+            }
+        } else if bytes < self.bytes {
+            self.of.used.fetch_sub(self.bytes - bytes, Relaxed);
+            self.of.freed.notify_waiters();
+        }
+        self.bytes = bytes;
+        true
+    }
+
+    /// [`Self::hold`] of bytes another holder has counted already and is
+    /// about to give back.
+    pub fn take_over(&mut self, bytes: usize) {
+        if bytes > LARGE_MESSAGE && bytes > self.bytes {
+            self.of.used.fetch_add(bytes - self.bytes, std::sync::atomic::Ordering::Relaxed);
+            self.bytes = bytes;
+        }
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.hold(0);
+    }
 }
 
 impl MsgReader {
     pub fn new(capacity: usize, max: usize) -> MsgReader {
-        MsgReader { buf: vec![0; capacity.max(512)], start: 0, end: 0, max }
+        MsgReader { buf: vec![0; capacity.max(512)], start: 0, end: 0, max, held: None, skipping: None, waiting: None }
+    }
+
+    /// From the login on: messages up to `max`, the large ones counted in
+    /// `memory`.
+    pub fn logged_in(&mut self, max: usize, memory: &std::sync::Arc<LargeMemory>) {
+        self.max = max;
+        self.held = Some(Held::new(memory));
     }
 
     /// Bytes buffered but not yet taken.
@@ -41,6 +147,9 @@ impl MsgReader {
             if self.buf.len() > 64 << 10 {
                 self.buf.truncate(16 << 10);
                 self.buf.shrink_to(16 << 10);
+                if let Some(held) = &mut self.held {
+                    held.hold(0);
+                }
             }
         }
     }
@@ -57,7 +166,11 @@ impl MsgReader {
                 self.start = 0;
             }
             if self.buf.len() < need {
-                self.buf.resize(need.next_power_of_two(), 0);
+                // A large message gets what it needs and no more: the next
+                // power of two is up to twice the memory.
+                let len = if need > LARGE_MESSAGE { need } else { need.next_power_of_two() };
+                self.buf.reserve_exact(len - self.buf.len());
+                self.buf.resize(len, 0);
             }
             let n = s.read(&mut self.buf[self.end..]).await?;
             if n == 0 {
@@ -85,19 +198,86 @@ impl MsgReader {
     }
 
     /// The next message, whole: `(type, the message's bytes including type
-    /// and length)`. Valid until the next call.
+    /// and length)`. Valid until the next call. One that is too large is an
+    /// error: what a login wants.
     pub async fn next<S: AsyncRead + Unpin>(&mut self, s: &mut S) -> io::Result<(u8, &[u8])> {
-        self.fill(s, 5).await?;
-        let t = self.buf[self.start];
-        let len = i32::from_be_bytes(self.buf[self.start + 1..self.start + 5].try_into().unwrap());
-        if len < 4 || len as usize > self.max {
-            return Err(protocol(&format!("message of {len} bytes refused (max_message_bytes is {})", self.max)));
+        let max = self.max;
+        match self.next_or_skip(s).await? {
+            Next::Message(t, m) => Ok((t, m)),
+            Next::Refused(_, Refused::TooLong(len) | Refused::NoMemory(len)) => {
+                Err(protocol(&format!("message of {len} bytes refused (the largest here is {max})")))
+            }
         }
-        let total = 1 + len as usize;
-        self.fill(s, total).await?;
-        let at = self.start;
-        self.start += total;
-        Ok((t, &self.buf[at..at + total]))
+    }
+
+    /// [`Self::next`], except that a message too large to take is read past,
+    /// a buffer at a time, so the client can be answered with an error and
+    /// keep its connection. May be cancelled and called again.
+    pub async fn next_or_skip<S: AsyncRead + Unpin>(&mut self, s: &mut S) -> io::Result<Next<'_>> {
+        if self.skipping.is_none() {
+            self.fill(s, 5).await?;
+            let t = self.buf[self.start];
+            let len = i32::from_be_bytes(self.buf[self.start + 1..self.start + 5].try_into().unwrap());
+            if len < 4 {
+                return Err(protocol(&format!("invalid message length {len}")));
+            }
+            let len = len as usize;
+            let total = 1 + len;
+            let refused = if len > self.max {
+                Some(Refused::TooLong(len))
+            } else if total > LARGE_MESSAGE && !self.memory_for(total).await {
+                Some(Refused::NoMemory(len))
+            } else {
+                None
+            };
+            match refused {
+                None => {
+                    self.fill(s, total).await?;
+                    let at = self.start;
+                    self.start += total;
+                    return Ok(Next::Message(t, &self.buf[at..at + total]));
+                }
+                // Before the login there is nobody to keep a connection for.
+                Some(_) if self.held.is_none() => {
+                    return Err(protocol(&format!("message of {len} bytes refused (the largest here is {})", self.max)));
+                }
+                Some(why) => self.skipping = Some((t, why, total)),
+            }
+        }
+        loop {
+            let (t, why, left) = self.skipping.expect("set above, or by the call this one resumes");
+            let n = left.min(self.end - self.start);
+            self.start += n;
+            if n == left {
+                self.skipping = None;
+                return Ok(Next::Refused(t, why));
+            }
+            self.skipping = Some((t, why, left - n));
+            self.fill(s, 1).await?;
+        }
+    }
+
+    /// Waits for the memory of a message of `total` bytes: for itself, and
+    /// for the batch it is copied to before this one is given back. Asked for
+    /// at once, or messages that each hold their first half would wait for
+    /// one another.
+    async fn memory_for(&mut self, total: usize) -> bool {
+        let Some(held) = self.held.as_mut() else { return true };
+        let need = total.saturating_mul(2);
+        if need > held.of.limit {
+            return false;
+        }
+        let of = held.of.clone();
+        let until = *self.waiting.get_or_insert_with(|| std::time::Instant::now() + of.wait);
+        loop {
+            let freed = of.freed.notified();
+            let got = held.hold(need);
+            if got || std::time::Instant::now() >= until {
+                self.waiting = None;
+                return got;
+            }
+            let _ = tokio::time::timeout_at(until.into(), freed).await;
+        }
     }
 
     /// Takes the bytes the client sent after a startup packet that turned
@@ -494,4 +674,123 @@ pub fn tag_count(msg: &[u8]) -> Option<(String, u64)> {
 pub async fn write_all<S: AsyncWrite + Unpin>(s: &mut S, b: &[u8]) -> io::Result<()> {
     s.write_all(b).await?;
     s.flush().await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    fn msg(t: u8, len: usize) -> Vec<u8> {
+        let mut m = vec![t];
+        m.extend_from_slice(&((len + 4) as i32).to_be_bytes());
+        m.resize(5 + len, t);
+        m
+    }
+
+    /// Every message of `sent`, as `(type, bytes kept)`, `None` for one read
+    /// past, through a pipe far smaller than the messages.
+    async fn read(sent: Vec<Vec<u8>>, max: usize, memory: &std::sync::Arc<LargeMemory>) -> Vec<(u8, Result<usize, Refused>)> {
+        let (mut client, mut server) = tokio::io::duplex(4096);
+        let n = sent.len();
+        let writer = tokio::spawn(async move {
+            for m in sent {
+                client.write_all(&m).await.unwrap();
+            }
+            client
+        });
+        let mut r = MsgReader::new(512, MAX_LOGIN_MESSAGE);
+        r.logged_in(max, memory);
+        let mut out = Vec::new();
+        for _ in 0..n {
+            // Cancelled and resumed again and again: nothing is lost.
+            let got = loop {
+                tokio::select! {
+                    biased;
+                    _ = tokio::task::yield_now() => continue,
+                    m = r.next_or_skip(&mut server) => break match m.unwrap() {
+                        Next::Message(t, m) => {
+                            assert!(m[5..].iter().all(|&b| b == t), "the bytes of a message are its own");
+                            (t, Ok(m.len()))
+                        }
+                        Next::Refused(t, why) => (t, Err(why)),
+                    },
+                }
+            };
+            out.push(got);
+            r.trim();
+        }
+        writer.await.unwrap();
+        out
+    }
+
+    #[tokio::test]
+    async fn a_message_too_large_is_read_past_and_the_next_one_is_whole() {
+        let memory = LargeMemory::new(64 << 20, std::time::Duration::ZERO);
+        let sent = vec![msg(b'P', 20), msg(b'B', 3 << 20), msg(b'E', 5), msg(b'B', 2 << 20), msg(b'S', 0)];
+        let got = read(sent, (2 << 20) + 4, &memory).await;
+        assert_eq!(
+            got,
+            vec![
+                (b'P', Ok(25)),
+                (b'B', Err(Refused::TooLong((3 << 20) + 4))),
+                (b'E', Ok(10)),
+                (b'B', Ok((2 << 20) + 5)),
+                (b'S', Ok(5)),
+            ]
+        );
+        assert_eq!(memory.used(), 0, "what the reader held was given back");
+    }
+
+    #[tokio::test]
+    async fn large_messages_share_the_gateways_memory() {
+        let memory = LargeMemory::new(7 << 20, std::time::Duration::ZERO);
+        let mut other = Held::new(&memory);
+        assert!(other.hold(3 << 20));
+        // Twice 3 MiB no longer fits; twice 1.5 MiB does, and so does any
+        // small one.
+        let sent = vec![msg(b'B', 3 << 20), msg(b'B', 3 << 19), msg(b'B', 1000)];
+        let got = read(sent.clone(), 64 << 20, &memory).await;
+        assert_eq!(got, vec![(b'B', Err(Refused::NoMemory((3 << 20) + 4))), (b'B', Ok((3 << 19) + 5)), (b'B', Ok(1005))]);
+        drop(other);
+        assert_eq!(memory.used(), 0);
+        assert!(read(sent, 64 << 20, &memory).await.iter().all(|(_, r)| r.is_ok()));
+    }
+
+    #[tokio::test]
+    async fn a_large_message_waits_for_memory_unless_it_can_never_fit() {
+        let memory = LargeMemory::new(7 << 20, std::time::Duration::from_secs(30));
+        let mut other = Held::new(&memory);
+        assert!(other.hold(3 << 20));
+        let giving = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            drop(other);
+        });
+        let began = std::time::Instant::now();
+        let got = read(vec![msg(b'B', 3 << 20), msg(b'B', 4 << 20), msg(b'S', 0)], 64 << 20, &memory).await;
+        assert_eq!(got, vec![(b'B', Ok((3 << 20) + 5)), (b'B', Err(Refused::NoMemory((4 << 20) + 4))), (b'S', Ok(5))]);
+        let took = began.elapsed();
+        assert!(took >= std::time::Duration::from_millis(150) && took < std::time::Duration::from_secs(10), "{took:?}");
+        giving.await.unwrap();
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[test]
+    fn a_holder_counts_only_large_sizes_and_keeps_its_own_when_refused() {
+        let memory = LargeMemory::new(10 << 20, std::time::Duration::ZERO);
+        let (mut a, mut b) = (Held::new(&memory), Held::new(&memory));
+        assert!(a.hold(LARGE_MESSAGE) && memory.used() == 0);
+        assert!(a.hold(6 << 20) && b.hold(4 << 20));
+        assert!(!a.hold(7 << 20) && memory.used() == 10 << 20);
+        assert!(b.hold(2 << 20) && a.hold(7 << 20) && memory.used() == 9 << 20);
+        drop((a, b));
+        assert_eq!(memory.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn before_the_login_a_large_message_ends_the_connection() {
+        let (mut client, mut server) = tokio::io::duplex(1 << 20);
+        client.write_all(&msg(b'p', MAX_LOGIN_MESSAGE)).await.unwrap();
+        assert!(MsgReader::new(512, MAX_LOGIN_MESSAGE).next_or_skip(&mut server).await.is_err());
+    }
 }

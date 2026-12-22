@@ -3198,6 +3198,9 @@ pub async fn neutralize_aborted<S: StorageIO>(
     let report = neutralize_aborted_from(parts, manager, handle.horizon()).await?;
     // 5.
     if let Some(bound) = report.advanced_to {
+        // A column-only table's row groups carry ids too.
+        #[cfg(feature = "columnar")]
+        crate::core::columnar::store::sweep_before_forget(&parts.io_pointers.get_name(), bound, manager).await?;
         handle.advance(bound);
         manager.try_forget();
     }

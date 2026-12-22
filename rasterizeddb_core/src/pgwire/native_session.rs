@@ -263,6 +263,33 @@ pub(crate) fn split_cancelable(request: &[u8]) -> Option<Result<(&str, &[u8]), &
     })
 }
 
+/// The statement in a request, as the session list shows it
+/// (`rdb_sessions`, `pg_stat_activity`): without the header it was sent
+/// under. The header is not part of the statement, a cancel token in it is
+/// the client's own, and what hides a secret (`core::redact`) knows a `KV`
+/// or `VAULT` statement by its first word. A marked request with no
+/// statement in it is shown as its name.
+pub(crate) fn statement_shown(request: &[u8]) -> String {
+    let request = match split_cancelable(request) {
+        Some(Ok((_, inner))) => inner,
+        _ => request,
+    };
+    if let Some(Ok(exec)) = rastcp::exec::decode(request) {
+        return exec.sql.to_string();
+    }
+    let text = match parse_simple(request) {
+        Some(Ok((_, text))) => text,
+        _ => request.strip_prefix(DESCRIBE_PREFIX).unwrap_or(request),
+    };
+    match text.strip_prefix(&[MARK]) {
+        Some(marked) => {
+            let name = marked.iter().take_while(|b| b.is_ascii_uppercase()).count();
+            String::from_utf8_lossy(&marked[..name]).into_owned()
+        }
+        None => String::from_utf8_lossy(text).into_owned(),
+    }
+}
+
 /// A cancel token as a client may choose it: 1 to 64 of `[A-Za-z0-9_-]`.
 fn valid_token(token: &str) -> bool {
     (1..=64).contains(&token.len())
@@ -801,6 +828,10 @@ impl NativeSession {
     pub(crate) async fn learned_needs_session_path(&self, query: &str) -> bool {
         let database = &self.database;
         let stmt = query.trim();
+        #[cfg(feature = "columnar")]
+        if crate::core::columnar::exec::wants(database, stmt) {
+            return true;
+        }
         if crate::core::column_crypto::touches(database, stmt) {
             return true;
         }
@@ -975,6 +1006,12 @@ impl NativeSession {
         if super::certified_ddl(stmt) {
             return true;
         }
+        // A query over columnar tables: the session path hands it to the
+        // vectorised engine whole, before anything splits its subqueries.
+        #[cfg(feature = "columnar")]
+        if crate::core::columnar::exec::wants(database, stmt) {
+            return true;
+        }
         // Ledger and vault statements: the session path says who runs them
         // (`ledger_hooks::with_session`), which their privileges and a
         // vault's audit need.
@@ -1009,6 +1046,8 @@ impl NativeSession {
                 // `COMMENT ON TABLE | COLUMN …`: stored by pgwire's path
                 // (`rql::comments`); the engine has no statement of that name.
                 || crate::core::rql::comments::parse(stmt).is_some()
+                // Row-level security's statements (`rql::policies`).
+                || crate::core::rql::policies::parse_policy_statement(stmt).is_some()
         };
         // A correlated scalar subquery and a derived table are both written
         // in parentheses: a statement with none has neither, and is not
@@ -1041,6 +1080,13 @@ impl NativeSession {
             head_end -= 1;
         }
         let upper_head = stmt[..head_end].to_ascii_uppercase();
+        // A table's row-level security policies are dropped with it and
+        // follow its columns' names (`policies::rename_column`).
+        if (upper_head.starts_with("ALTER TABLE") || upper_head.starts_with("DROP TABLE"))
+            && database.has_table(crate::core::rql::policies::POLICY_TABLE)
+        {
+            return true;
+        }
         if upper_head.starts_with("CREATE TEMP")
             || upper_head.starts_with("CREATE LOCAL TEMP")
             || upper_head.starts_with("CREATE GLOBAL TEMP")
@@ -1067,6 +1113,12 @@ impl NativeSession {
         if (has(b"val") && (has(b"nextval") || has(b"currval") || has(b"setval") || has(b"lastval")))
             || has(b"pg_get_serial_sequence")
         {
+            return true;
+        }
+        // `set_config(…)` sets the session's: the engine has no such
+        // function. Outside a block what it set lasts for the statement
+        // (the module's notes on settings).
+        if has(b"set_config") {
             return true;
         }
         {
@@ -1216,6 +1268,15 @@ impl NativeSession {
             }
         }
         self.keep_temp_tables(&state);
+        // A role `set_config` took for the session goes with this statement's
+        // state, and the next statement would run with the login role's
+        // rights: refused, rather than answered as set.
+        if state.session_user.is_some()
+            && answer.first() != Some(&3)
+            && crate::core::sql_scan::starts_with_keyword(query.trim(), "SELECT")
+        {
+            answer = native_error("0A000", "a role set outside a transaction block is not kept over the native protocol: BEGIN one first");
+        }
         // Not reachable for a statement that is not transaction control, but
         // a block left open here would hold its locks with no client to end
         // it.
@@ -1224,6 +1285,7 @@ impl NativeSession {
             self.database.block_ddl_abort(t.id).await;
             t.abort_unless_aborted(&self.database);
             t.owner.release();
+            state.advisory.end_block();
         }
         answer
     }
@@ -1328,6 +1390,7 @@ impl NativeSession {
                 self.database.block_ddl_abort(t.id).await;
                 t.abort_unless_aborted(&self.database);
                 t.owner.release();
+                state.advisory.end_block();
                 answer.extend_from_slice(&simple_error(
                     "0A000",
                     "the transaction was rolled back: a multiplexed (rastcp/2) connection is shared by many \
@@ -1394,6 +1457,7 @@ impl NativeSession {
                     self.database.block_ddl_abort(t.id).await;
                     t.abort_unless_aborted(&self.database);
                     t.owner.release();
+                    state.advisory.end_block();
                     self.poisoned.store(true, Ordering::Release);
                 }
                 sink.out
@@ -1455,6 +1519,7 @@ impl NativeSession {
                     self.database.block_ddl_abort(t.id).await;
                     t.abort_unless_aborted(&self.database);
                     t.owner.release();
+                    state.advisory.end_block();
                     self.poisoned.store(true, Ordering::Release);
                 }
                 native_error("XX000", &e.to_string())

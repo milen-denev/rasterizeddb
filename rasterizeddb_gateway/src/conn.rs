@@ -59,7 +59,7 @@ pub async fn handle(core: Rc<Core>, stream: TcpStream, shutdown: tokio::sync::wa
 async fn startup(core: Rc<Core>, mut stream: TcpStream, shutdown: tokio::sync::watch::Receiver<bool>) -> io::Result<()> {
     let peer_addr = stream.peer_addr().ok();
     let peer = peer_addr.map(|a| a.to_string()).unwrap_or_default();
-    let mut reader = MsgReader::new(8 << 10, core.shared.cfg.max_message_bytes);
+    let mut reader = MsgReader::new(8 << 10, pg::MAX_LOGIN_MESSAGE);
     loop {
         let (code, rest) = reader.startup(&mut stream).await?;
         match code {
@@ -87,11 +87,7 @@ async fn startup(core: Rc<Core>, mut stream: TcpStream, shutdown: tokio::sync::w
             }
             pg::GSSENC_REQUEST => pg::write_all(&mut stream, b"N").await?,
             pg::CANCEL_REQUEST => {
-                if rest.len() >= 8 {
-                    let pid = i32::from_be_bytes(rest[0..4].try_into().unwrap());
-                    let secret = i32::from_be_bytes(rest[4..8].try_into().unwrap());
-                    cancel(&core, pid, secret).await;
-                }
+                cancel(&core, &rest).await;
                 return Ok(());
             }
             pg::PROTOCOL_3 => return login(core, &mut stream, reader, rest, None, shutdown, peer, peer_addr).await,
@@ -114,20 +110,27 @@ async fn after_tls<S: AsyncRead + AsyncWrite + Unpin>(
     peer: String,
     peer_addr: Option<std::net::SocketAddr>,
 ) -> io::Result<()> {
-    let mut reader = MsgReader::new(8 << 10, core.shared.cfg.max_message_bytes);
+    let mut reader = MsgReader::new(8 << 10, pg::MAX_LOGIN_MESSAGE);
     loop {
         let (code, rest) = reader.startup(s).await?;
         match code {
             pg::PROTOCOL_3 => return login(core, s, reader, rest, cbind, shutdown, peer.clone(), peer_addr).await,
             pg::GSSENC_REQUEST | pg::SSL_REQUEST => pg::write_all(s, b"N").await?,
+            // Encrypted as the session is: libpq since PostgreSQL 17, tokio-postgres.
+            pg::CANCEL_REQUEST => {
+                cancel(&core, &rest).await;
+                return Ok(());
+            }
             _ => return Err(pg::protocol("unexpected startup packet after TLS")),
         }
     }
 }
 
 /// A CancelRequest: every shard running a statement for that session is
-/// asked to cancel it (B1a.7).
-async fn cancel(core: &Core, pid: i32, secret: i32) {
+/// asked to cancel it (B1a.7). `rest` is the request after its code.
+async fn cancel(core: &Core, rest: &[u8]) {
+    let word = |at: usize| rest.get(at..at + 4).map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let (Some(pid), Some(secret)) = (word(0), word(4)) else { return };
     for (shard, key) in core.shared.cancels.targets((pid, secret)) {
         if let Ok(link) = core.link(shard) {
             let _ = link.call(core, &Request::Cancel { backend_key: key }.encode()).await;

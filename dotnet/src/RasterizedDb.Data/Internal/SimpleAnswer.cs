@@ -241,7 +241,8 @@ internal static class SimpleAnswer
 
         var verb = tag[..space];
         if (!(verb.SequenceEqual("INSERT"u8) || verb.SequenceEqual("UPDATE"u8) || verb.SequenceEqual("DELETE"u8)
-              || verb.SequenceEqual("MERGE"u8) || verb.SequenceEqual("COPY"u8)))
+              || verb.SequenceEqual("MERGE"u8) || verb.SequenceEqual("COPY"u8)
+              || verb.SequenceEqual("EXPORT"u8) || verb.SequenceEqual("IMPORT"u8)))
         {
             return false;
         }

@@ -51,6 +51,24 @@ pub(crate) fn names_any(sql: &str) -> bool {
     names_privilege_function(sql) || !matches!(rewrite(sql, &session), Ok(None))
 }
 
+/// `sql` with stand-ins of the right types for the session's values: to
+/// describe a view's query, which names them (`current_user`) and is put in
+/// where no session is at hand. `None` when it names none.
+pub(crate) fn stand_ins(sql: &str) -> Option<String> {
+    let empty = |_: &str| Some(String::new());
+    let session = Session {
+        user: "",
+        session_user: "",
+        superuser: true,
+        acl: Some(&[]),
+        database: "",
+        backend_pid: 0,
+        xact: 0,
+        setting: &empty,
+    };
+    rewrite(sql, &session).ok().flatten()
+}
+
 /// The functions that read privileges, which [`rewrite`] answers when the
 /// session's ACL is given.
 const PRIVILEGE_FUNCTIONS: &[&str] = &[
@@ -106,7 +124,10 @@ fn privilege_answer(function: &str, args: &str, session: &Session) -> Option<Str
     let base = if function == "has_column_privilege" { 3 } else { 2 };
     let (role, rest) = match raw.len() {
         n if n == base => (session.user.to_string(), &raw[..]),
-        n if n == base + 1 => (name_argument(raw[0], session)?, &raw[1..]),
+        n if n == base + 1 => match name_argument(raw[0], session) {
+            Some(role) => (role, &raw[1..]),
+            None => return privilege_over_role_column(function, raw[0], &raw[1..], session, acl),
+        },
         _ => return None,
     };
     let wanted: Vec<String> = name_argument(rest[rest.len() - 1], session)?
@@ -194,6 +215,78 @@ fn privilege_answer(function: &str, args: &str, session: &Session) -> Option<Str
     }
 }
 
+/// A privilege function whose role is an expression (a column:
+/// `has_table_privilege(r.rolname, c.oid, 'SELECT')`): the answer for each
+/// role the ACL names, and for any other role the answer of a role that
+/// holds nothing of its own, put together as one expression over the role.
+/// `None` when an answer for one role is not a plain one.
+fn privilege_over_role_column(
+    function: &str,
+    role_expr: &str,
+    rest: &[&str],
+    session: &Session,
+    acl: &[crate::core::rql::privileges::AclRow],
+) -> Option<String> {
+    if role_expr.is_empty() {
+        return None;
+    }
+    // `pg_has_role(role, 'name', …)`: a role is a member of itself, whatever
+    // the ACL says of it.
+    let itself = if function == "pg_has_role" {
+        Some(name_argument(rest.first()?, session)?)
+    } else {
+        None
+    };
+    let mut roles: Vec<String> = acl
+        .iter()
+        .flat_map(|r| [r.grantee.clone(), r.grantor.clone()])
+        .filter(|r| !r.is_empty() && r != "public" && !r.starts_with('@'))
+        .collect();
+    if session.superuser {
+        roles.push(session.user.to_string());
+    }
+    roles.sort();
+    roles.dedup();
+    let args_for = |role: &str| -> String {
+        let mut a = vec![literal(role)];
+        a.extend(rest.iter().map(|x| x.to_string()));
+        a.join(", ")
+    };
+    // A name no role has: what PUBLIC alone gives.
+    let other = privilege_answer(function, &args_for("\u{1}rdb no role"), session)?;
+    // `(role = 'r' AND answer) OR …`, an answer of TRUE or FALSE folded
+    // away, so the whole stays a condition the WHERE reader takes.
+    let arm = |test: String, answer: &str| -> Option<String> {
+        match answer {
+            "TRUE" => Some(test),
+            "FALSE" => None,
+            other => Some(format!("({test} AND {other})")),
+        }
+    };
+    let mut differing: Vec<String> = Vec::new();
+    // A superuser holds every privilege and is a member of every role.
+    let mut arms: Vec<String> = vec![format!("({role_expr}) IN (SELECT rolname FROM pg_catalog.pg_roles WHERE rolsuper)")];
+    if let Some(name) = &itself {
+        roles.push(name.clone());
+        roles.sort();
+        roles.dedup();
+    }
+    for role in &roles {
+        let answer = privilege_answer(function, &args_for(role), session)?;
+        if answer != other {
+            differing.push(literal(role));
+            arms.extend(arm(format!("({role_expr}) = {}", literal(role)), &answer));
+        }
+    }
+    let rest_test = if differing.is_empty() {
+        format!("({role_expr}) IS NOT NULL")
+    } else {
+        format!("({role_expr}) NOT IN ({})", differing.join(", "))
+    };
+    arms.extend(arm(rest_test, &other));
+    Some(format!("({})", arms.join(" OR ")))
+}
+
 /// `pg_has_role([role,] <expression>, 'privilege')` with a non-literal
 /// role (an oid column of a catalogue query: Debezium's
 /// `SELECT … FROM pg_roles WHERE pg_has_role('u', oid, 'member')`):
@@ -270,6 +363,7 @@ static SESSION_WORDS: std::sync::LazyLock<aho_corasick::AhoCorasick> = std::sync
             "pg_settings",
             "pg_get_keywords",
             "pg_stat_",
+            "pg_locks",
             "pg_control_system",
             "rdb_sessions",
             "sessions",
@@ -325,6 +419,7 @@ fn from_session_relations(sql: &str, session: &Session) -> Option<String> {
     if !(contains_ignore_ascii_case(sql, b"pg_settings")
         || contains_ignore_ascii_case(sql, b"pg_get_keywords")
         || contains_ignore_ascii_case(sql, b"pg_stat_")
+        || contains_ignore_ascii_case(sql, b"pg_locks")
         || contains_ignore_ascii_case(sql, b"pg_control_system")
         || contains_ignore_ascii_case(sql, b"rdb_sessions")
         || SCALAR_RELATIONS.iter().any(|f| contains_ignore_ascii_case(sql, f.as_bytes())))
@@ -537,7 +632,20 @@ fn typed_relation(columns: &[(&str, &str)], rows: Vec<Vec<String>>) -> String {
         format!("({})", cells.join(", "))
     };
     let (values, filter) = if rows.is_empty() {
-        (typed(&vec!["NULL".to_string(); columns.len()]), " WHERE false")
+        // A value of each column's type, never shown: a column of NULLs
+        // alone was compared as text (`WHERE objid = 5` on an empty
+        // relation: "operator does not exist: text = integer").
+        let stand_in: Vec<String> = columns
+            .iter()
+            .map(|(_, t)| match *t {
+                "text" => "''",
+                "integer" | "bigint" | "smallint" | "double precision" => "0",
+                "boolean" => "false",
+                _ => "NULL",
+            })
+            .map(str::to_string)
+            .collect();
+        (typed(&stand_in), " WHERE false")
     } else {
         (rows.iter().map(|r| typed(r)).collect::<Vec<_>>().join(", "), "")
     };
@@ -559,6 +667,11 @@ fn typed_relation(columns: &[(&str, &str)], rows: Vec<Vec<String>>) -> String {
 /// - `pg_stat_replication`: empty. No PostgreSQL standby streams from this
 ///   server; its own peers replicate through the engine (`SHOW REPLICATION`).
 /// - `pg_stat_archiver`: nothing archived, since `archive_mode` is off.
+/// - `pg_locks`: the advisory locks held and waited for (`advisory::listed`),
+///   with PostgreSQL's columns: `classid` and `objid` are the key's high
+///   and low halves, `objsubid` 1 for a `bigint` key and 2 for a pair. A
+///   role that is no superuser sees its own database's. Table and row
+///   locks are not listed.
 fn statistics_relation(name: &str, session: &Session) -> Option<String> {
     Some(match name {
         "rdb_sessions" => sessions_relation(session),
@@ -614,6 +727,43 @@ fn statistics_relation(name: &str, session: &Session) -> Option<String> {
                 .collect();
             typed_relation(&columns, rows)
         }
+        "pg_locks" => {
+            let columns = [
+                ("locktype", "text"), ("database", "bigint"), ("relation", "bigint"), ("page", "integer"),
+                ("tuple", "smallint"), ("virtualxid", "text"), ("transactionid", "bigint"), ("classid", "bigint"),
+                ("objid", "bigint"), ("objsubid", "smallint"), ("virtualtransaction", "text"), ("pid", "integer"),
+                ("mode", "text"), ("granted", "boolean"), ("fastpath", "boolean"), ("waitstart", "timestamptz"),
+            ];
+            // (No catalogue is served by an embedded engine: its one
+            // database's locks are the session's.)
+            let served = crate::core::database::catalog::served();
+            let databases = served.as_ref().map(|c| c.all()).unwrap_or_default();
+            let rows = crate::pgwire::advisory::listed()
+                .into_iter()
+                .filter_map(|l| {
+                    let name = match &served {
+                        Some(_) => databases.iter().find(|d| d.id == l.database).map(|d| d.name.clone())?,
+                        None => session.database.to_string(),
+                    };
+                    if !session.superuser && name != session.database {
+                        return None;
+                    }
+                    let mut row = vec!["NULL".to_string(); columns.len()];
+                    row[0] = literal("advisory");
+                    row[1] = crate::core::rql::catalog_model::oid_of(&name).to_string();
+                    row[7] = ((l.key as u64) >> 32).to_string();
+                    row[8] = ((l.key as u64) & 0xFFFF_FFFF).to_string();
+                    row[9] = if l.pair { "2" } else { "1" }.to_string();
+                    row[10] = literal(&format!("{}/0", l.pid));
+                    row[11] = l.pid.to_string();
+                    row[12] = literal("ExclusiveLock");
+                    row[13] = l.granted.to_string();
+                    row[14] = "false".to_string();
+                    Some(row)
+                })
+                .collect();
+            typed_relation(&columns, rows)
+        }
         "pg_stat_database" => {
             let columns = [
                 ("datid", "bigint"), ("datname", "text"), ("numbackends", "integer"), ("xact_commit", "bigint"),
@@ -642,6 +792,14 @@ fn statistics_relation(name: &str, session: &Session) -> Option<String> {
                 row[4] = db.transactions.aborted.load(Ordering::Relaxed).to_string();
             }
             row[12] = "0".to_string();
+            // Rows a statement wrote to a file of its own for want of memory.
+            #[cfg(feature = "columnar")]
+            if let Some(dir) = crate::core::database::catalog::served().and_then(|c| c.get(session.database)).and_then(|db| db.location.clone()) {
+                use std::sync::atomic::Ordering;
+                let spilled = crate::core::columnar::exec::room::spilled(std::path::Path::new(&dir));
+                row[13] = spilled.files.load(Ordering::Relaxed).to_string();
+                row[14] = spilled.bytes.load(Ordering::Relaxed).to_string();
+            }
             row[27] = timestamp_sql(crate::core::rql::pg_functions::server_started());
             typed_relation(&columns, vec![row])
         }

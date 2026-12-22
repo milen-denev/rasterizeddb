@@ -135,6 +135,8 @@ async fn the_statement_log_reports_what_ran_and_what_it_read() {
             "last_seen",
             "statement",
             "database",
+            "last_sqlstate",
+            "last_error",
         ],
     );
 
@@ -143,6 +145,13 @@ async fn the_statement_log_reports_what_ran_and_what_it_read() {
         .find(|r| r.get::<String, _>("statement") == "SELECT id FROM orders WHERE amount > $1")
         .expect("four executions with four literals are one shape");
     assert_eq!(shape.get::<i64, _>("calls"), 4);
+    assert_eq!(shape.get::<String, _>("last_sqlstate"), "", "a shape that never failed has no code");
+    let missing = stats
+        .iter()
+        .find(|r| r.get::<String, _>("statement").contains("no_such_table"))
+        .expect("the refused statement is a shape too");
+    assert_eq!(missing.get::<String, _>("last_sqlstate"), "42P01", "its own SQLSTATE, not a generic one");
+    assert!(!missing.get::<String, _>("last_error").is_empty());
     assert_eq!(
         shape.get::<i64, _>("rows_scanned"),
         200,

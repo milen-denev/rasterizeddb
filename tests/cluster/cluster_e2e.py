@@ -284,6 +284,50 @@ broadcast_max_bytes = 1
     procs["gateway2"] = subprocess.Popen([GATEWAY, "--config", conf], stdout=log, stderr=log)
 
 
+def failed_blocks(tls, cmap):
+    """A statement the gateway itself refuses inside a block fails the block
+    on its shards too; a prepared COMMIT ends it on every shard. Runs alone
+    (CLUSTER_ONLY=failed_blocks) or in the whole test."""
+    if "gateway2" not in procs:
+        start_gateway_plain(tls, cmap)
+        up(GW2, "the plain gateway")
+    keys = list(range(7000, 7012))                 # enough to reach every shard
+    insert = lambda k: f"INSERT INTO orders (id, store, v) VALUES ({k}, 1, 1);\n"
+    kept = lambda: psql(GW, "SELECT count(*) FROM orders WHERE id BETWEEN 7000 AND 7011 AND v > 0")[1]
+    clean = lambda: [psql(GW, f"DELETE FROM orders WHERE id = {k}") for k in keys]
+    refused = "LISTEN 1x;\n"                       # no shard ever sees it
+
+    def run(port, script):
+        out, _ = psql_script_bg(port, script, "failed_block").communicate(timeout=120)
+        return out
+
+    clean()
+    for port, name, ks in ((GW, "two-phase", keys), (GW2, "one shard", keys[:1])):
+        writes = "".join(insert(k) for k in ks)
+        for how, end in (("", ";\n"), (", prepared", " \\bind \\g\n")):
+            for word in ("COMMIT", "ROLLBACK"):
+                out = run(port, "BEGIN;\n" + writes + refused + word + end)
+                check(f"{name}: {word}{how} after the gateway's refusal rolls back",
+                      out.rstrip().endswith("ROLLBACK") and kept() == "0", f"kept {kept()}: {out}")
+                clean()
+        out = run(port, "BEGIN;\n" + writes + refused + insert(keys[-1]) + "SELECT count(*) FROM orders;\nCOMMIT;\n")
+        check(f"{name}: nothing runs after the refusal, on any shard", out.count("aborted") == 2 and kept() == "0", f"kept {kept()}: {out}")
+        clean()
+        out = run(port, "BEGIN;\n" + refused + insert(keys[0]) + "COMMIT;\n")
+        check(f"{name}: refused before any shard was reached", out.count("aborted") == 1 and kept() == "0", f"kept {kept()}: {out}")
+        clean()
+        out = run(port, "BEGIN;\n" + refused + "ROLLBACK;\n" + insert(keys[0]))
+        check(f"{name}: the session goes on after ROLLBACK", kept() == "1", f"kept {kept()}: {out}")
+        clean()
+        out = run(port, "BEGIN;\n" + writes + "COMMIT \\bind \\g\n")
+        check(f"{name}: a prepared COMMIT commits every shard", out.rstrip().endswith("COMMIT") and kept() == str(len(ks)), f"kept {kept()}: {out}")
+        clean()
+    out = run(GW2, "BEGIN;\n" + insert(keys[0]) + "SAVEPOINT s;\n" + refused + "ROLLBACK TO SAVEPOINT s;\n" + f"UPDATE orders SET v = 5 WHERE id = {keys[0]};\nCOMMIT;\n")
+    check("one shard: ROLLBACK TO SAVEPOINT takes the block up again",
+          psql(GW, f"SELECT v FROM orders WHERE id = {keys[0]}") == (0, "5"), out)
+    clean()
+
+
 def without_two_phase(tls, cmap):
     start_gateway_plain(tls, cmap)
     up(GW2, "the plain gateway")
@@ -1003,6 +1047,7 @@ def main():
 
     # 4k. The same cluster through a gateway without two-phase commit.
     without_two_phase(tls, cmap)
+    failed_blocks(tls, cmap)
 
     # 5. The DDL fence: a fenced table refuses with a retryable 40001.
     on_every_shard("SET CONFIG shard.ddl_fence = 'orders'")
@@ -1812,8 +1857,13 @@ def tenant_roles():
     check("  ...nor in the API's audit log", code == 200 and not any(pw in str(body) for pw in (OWNER_PW, APP_PW, APP_PW2)), code)
 
     # Dropped: what it made goes to the owner, its login ends.
+    # A new database's public schema lets no role create in it until granted.
     r = app("CREATE TABLE scratch (id INT PRIMARY KEY)", APP_PW2)
-    check("tenant roles: (the engine lets any role make a table of its own)", r[0] == 0, r)
+    check("tenant roles: a role not granted CREATE makes no table", r[0] != 0 and "permission denied for schema public" in r[1], r)
+    r = owner("GRANT CREATE ON SCHEMA public TO app")
+    check("  ...the owner grants it", r[0] == 0, r)
+    r = app("CREATE TABLE scratch (id INT PRIMARY KEY)", APP_PW2)
+    check("  ...and then it makes its own", r[0] == 0, r)
     code, body = api("DELETE", f"{R}/rolesco_owner")
     check("  ...DELETE refuses the owner", code == 403, (code, body))
     code, body = api("PUT", f"{R}/app", {"grants": grants(("orders", ["SELECT"]))})

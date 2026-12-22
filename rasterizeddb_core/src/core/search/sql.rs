@@ -45,6 +45,7 @@ use crate::core::index::decl::Method;
 use crate::core::rql::collation::ident;
 use crate::core::rql::lock_set::{self, Tok};
 use crate::core::sql_scan::contains_ignore_ascii_case;
+use crate::core::text_search::Config;
 
 pub const DEFAULT_START: &str = "<mark>";
 pub const DEFAULT_STOP: &str = "</mark>";
@@ -662,7 +663,7 @@ fn resolve(database: &Database, relations: &[String], column: &str) -> Option<(D
                 let field = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&decl.column)).map(|f| f.write_order as u32);
                 let index = schema.secondary_indexes.iter().find(|d| {
                     !d.is_deleted
-                        && d.method == (Method::GinTsvector { simple: decl.simple })
+                        && d.method == (Method::GinTsvector { config: Config::basic(decl.simple) })
                         && super::is_search_index(&d.name)
                         && field.is_some_and(|f| d.columns.as_slice() == [f])
                 });

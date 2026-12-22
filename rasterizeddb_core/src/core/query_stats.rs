@@ -234,6 +234,13 @@ pub struct Aggregate {
     pub materialised: u64,
     pub materialised_us: u64,
     pub last_seen_unix_us: i64,
+    /// The SQLSTATE of this shape's latest failure, empty when it never
+    /// failed. Tells "not supported" (0A000) and "syntax error" (42601)
+    /// apart from a statement that failed on its data.
+    pub last_sqlstate: String,
+    /// The message of this shape's latest failure, empty when it never
+    /// failed; cut as a statement's text is.
+    pub last_error: String,
 }
 
 impl Aggregate {
@@ -600,6 +607,28 @@ pub fn finish(
     username: &str,
     error: Option<&str>,
 ) {
+    finish_coded(recording, sql, database, username, error, error.and_then(sqlstate_in_message));
+}
+
+/// The SQLSTATE a native error message ends with (`… (SQLSTATE 0A000)`),
+/// which is how the native protocol carries it.
+pub fn sqlstate_in_message(message: &str) -> Option<&str> {
+    let rest = message.trim_end().strip_suffix(')')?;
+    let at = rest.rfind("(SQLSTATE ")?;
+    let code = &rest[at + "(SQLSTATE ".len()..];
+    (code.len() == 5 && code.bytes().all(|b| b.is_ascii_alphanumeric())).then_some(code)
+}
+
+/// [`finish`] with the failure's SQLSTATE given by the caller, as pgwire
+/// knows it apart from the message.
+pub fn finish_coded(
+    recording: Recording,
+    sql: &str,
+    database: &str,
+    username: &str,
+    error: Option<&str>,
+    sqlstate: Option<&str>,
+) {
     #[cfg(test)]
     if EXCLUSIVE_OWNER.lock().is_some_and(|owner| owner != std::thread::current().id()) {
         return;
@@ -721,9 +750,16 @@ pub fn finish(
         materialised: 0,
         materialised_us: 0,
         last_seen_unix_us: 0,
+        last_sqlstate: String::new(),
+        last_error: String::new(),
     });
     entry.calls += 1;
     entry.errors += u64::from(error.is_some());
+    if let Some(e) = error {
+        entry.last_sqlstate.clear();
+        entry.last_sqlstate.push_str(sqlstate.unwrap_or("XX000"));
+        entry.last_error = bounded(e);
+    }
     entry.total_us += duration_us;
     entry.min_us = entry.min_us.min(duration_us);
     entry.max_us = entry.max_us.max(duration_us);
@@ -1028,6 +1064,8 @@ fn settle() {
                 materialised: 0,
                 materialised_us: 0,
                 last_seen_unix_us: 0,
+                last_sqlstate: String::new(),
+                last_error: String::new(),
             });
             entry.calls += shape.calls;
             entry.total_us += shape.total_us;
@@ -2082,6 +2120,28 @@ mod tests {
         let recent = recent(1);
         assert_eq!(recent[0].error.as_deref(), Some("table not found"));
         assert_eq!(aggregated()[0].errors, 1);
+        assert_eq!(aggregated()[0].last_error, "table not found");
+        assert_eq!(aggregated()[0].last_sqlstate, "XX000", "a message without a code is an internal error");
+        reset();
+    }
+
+    #[test]
+    fn a_failure_keeps_its_sqlstate() {
+        let _serial = super::exclusive();
+        reset();
+        // Native: the code ends the message.
+        finish(begin().unwrap(), "MERGE INTO t USING s ON true", "db", "u", Some("MERGE is not supported (SQLSTATE 0A000)"));
+        // pgwire: the code given apart.
+        finish_coded(begin().unwrap(), "SELEC 1", "db", "u", Some("syntax error"), Some("42601"));
+        finish(begin().unwrap(), "SELECT 1", "db", "u", None);
+        let all = aggregated();
+        let code = |q: &str| all.iter().find(|a| a.query.split_whitespace().next() == Some(q)).map(|a| a.last_sqlstate.clone());
+        assert_eq!(code("MERGE").as_deref(), Some("0A000"));
+        assert_eq!(code("SELEC").as_deref(), Some("42601"));
+        assert_eq!(code("SELECT").as_deref(), Some(""), "a shape that never failed has no code");
+        assert_eq!(sqlstate_in_message("x (SQLSTATE 22P02)"), Some("22P02"));
+        assert_eq!(sqlstate_in_message("x (SQLSTATE bad)"), None);
+        assert_eq!(sqlstate_in_message("no code"), None);
         reset();
     }
 
@@ -2102,6 +2162,8 @@ mod tests {
             materialised: 0,
             materialised_us: 0,
             last_seen_unix_us: 0,
+            last_sqlstate: String::new(),
+            last_error: String::new(),
         };
         for d in [10u64, 20, 30] {
             agg.calls += 1;

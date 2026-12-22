@@ -107,7 +107,7 @@ async fn a_bad_array_cast_fails_as_postgresql_fails_it() {
         (
             "SELECT '{1234.5}'::numeric(5,2)[]",
             "22003",
-            "numeric field overflow: a field with precision 5, scale 2 must round to an absolute value less than 10^3",
+            "numeric field overflow",
         ),
     ];
     for (sql, code, message) in cases {

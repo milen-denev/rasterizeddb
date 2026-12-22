@@ -58,6 +58,9 @@ pub(crate) struct Txn {
     pub opening_queries: usize,
     /// Counted in `Shared::tagged_txns` (it was given a global id).
     pub tagged: bool,
+    /// The gateway itself failed the block: its shards do not know yet, and
+    /// would go on with it and commit it ([`Session::settle_refusal`]).
+    pub refused: bool,
 }
 
 /// A virtual session on one shard.
@@ -139,6 +142,33 @@ pub struct Login {
     /// The session's place in its database's count (limits.rs), and the
     /// database's statement cap.
     pub slot: crate::limits::SessionSlot,
+}
+
+/// What of a client's was too large to take.
+#[derive(Clone, Copy)]
+enum TooLarge {
+    /// One message, of this many bytes.
+    Message(usize),
+    /// The messages up to one Sync, together.
+    Batch,
+    /// Within both limits, but the gateway holds its fill of large messages.
+    Memory,
+}
+
+impl TooLarge {
+    fn error(self, cfg: &crate::config::Config) -> (&'static str, String) {
+        match self {
+            TooLarge::Message(len) => {
+                ("54000", format!("a message of {len} bytes exceeds the gateway's max_message_bytes ({})", cfg.max_message_bytes))
+            }
+            TooLarge::Batch => {
+                ("54000", format!("the messages before one Sync exceed the gateway's max_batch_bytes ({})", cfg.max_batch_bytes))
+            }
+            TooLarge::Memory => {
+                ("53200", "the gateway's memory for large messages is in use by other sessions; try again".to_string())
+            }
+        }
+    }
 }
 
 /// Messages the gateway strips from a reply, in order.
@@ -406,6 +436,7 @@ impl Session {
                 opening: Vec::new(),
                 opening_queries: 0,
                 tagged: false,
+                refused: false,
             },
             session_sets: Vec::new(),
             statements: HashMap::new(),
@@ -509,11 +540,88 @@ impl Session {
             self.vs.clear();
         }
         pg::error(&mut self.out, "ERROR", sqlstate, message);
-        let status = if self.txn.status == b'I' { b'I' } else { b'E' };
+        self.fail_block();
+        pg::ready(&mut self.out, self.txn.status);
+    }
+
+    /// An error the gateway answered itself fails the client's block, as any
+    /// error does. Its shards are told before the next statement.
+    fn fail_block(&mut self) {
         if self.txn.status != b'I' {
             self.txn.status = b'E';
+            self.txn.refused = true;
         }
-        pg::ready(&mut self.out, status);
+    }
+
+    /// Before the statement after one the gateway refused: the block fails on
+    /// its shards too, by a statement that cannot succeed. From there on they
+    /// answer as PostgreSQL does: every statement is refused, COMMIT rolls
+    /// back, and ROLLBACK TO a savepoint revives the block.
+    ///
+    /// `text` is the statement about to run, when it is a simple query.
+    /// `Ok(true)`: it ended the block, and is answered. `Err`: the block is
+    /// gone from a shard, and the session has to end.
+    async fn settle_refusal(&mut self, text: Option<&str>) -> Result<bool, String> {
+        if !std::mem::take(&mut self.txn.refused) || self.txn.status != b'E' {
+            return Ok(false);
+        }
+        let mut shards = self.txn.shards.clone();
+        shards.extend(self.txn.shard.filter(|s| !self.txn.shards.contains(s)));
+        let ends = text.is_some_and(|t| matches!(local_of(t), Local::End { .. }) && !t.to_ascii_lowercase().contains("chain"));
+        if ends {
+            let work: Vec<(u32, String)> = shards.iter().map(|s| (*s, "ROLLBACK".to_string())).collect();
+            for (s, r) in self.quiet_each(&work).await {
+                // A shard that did not answer may still hold its part: its
+                // session is closed, which rolls it back.
+                if r.is_err() {
+                    self.close_vs(s).await;
+                }
+            }
+            self.end_txn();
+            pg::command_complete(&mut self.out, "ROLLBACK");
+            pg::ready(&mut self.out, b'I');
+            return Ok(true);
+        }
+        if shards.is_empty() {
+            // Only the BEGIN was said, and no shard has it yet.
+            let shard = self.target_known().unwrap_or_else(|| self.core.shared.home(&self.core.map()));
+            self.join_txn(&[shard]).await.map_err(|(_, m)| m)?;
+            shards.push(shard);
+        }
+        let work: Vec<(u32, Vec<u8>)> = query_each(&shards.iter().map(|s| (*s, FAIL_BLOCK.to_string())).collect::<Vec<_>>());
+        for (s, r) in self.send_each_replies(&work).await {
+            let reply = r.map_err(|e| format!("shard {s}: {e}"))?;
+            let status = pg::messages(&reply).filter(|(t, _)| *t == b'Z').last().and_then(|(_, z)| pg::body(z).first().copied());
+            if status != Some(b'E') {
+                return Err(format!("the transaction is no longer open on shard {s}"));
+            }
+        }
+        Ok(false)
+    }
+
+    /// Closes this session's virtual session on `shard`.
+    async fn close_vs(&mut self, shard: u32) {
+        if let Some(vs) = self.vs.remove(&shard)
+            && let Ok(link) = self.core.link(shard)
+        {
+            let _ = link.call(&self.core, &Request::CloseSession { session: vs.id }.encode()).await;
+        }
+    }
+
+    /// [`Self::settle_refusal`] for the serve loop: `None` to go on and run
+    /// the statement, else what the loop does instead.
+    async fn settled(&mut self, text: Option<&str>) -> Option<Outcome> {
+        if !self.txn.refused {
+            return None;
+        }
+        match self.settle_refusal(text).await {
+            Ok(false) => None,
+            Ok(true) => Some(Outcome::Done { error: false }),
+            Err(e) => {
+                pg::error(&mut self.out, "FATAL", "08006", &format!("the failed transaction could not be kept open, and is rolled back: {e}"));
+                Some(Outcome::Close)
+            }
+        }
     }
 
     /// Serves the session until the client terminates it or the gateway
@@ -565,6 +673,11 @@ impl Session {
         shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> io::Result<()> {
         let mut batch: Vec<u8> = self.core.buffer();
+        reader.logged_in(self.core.shared.cfg.max_message_bytes, &self.core.shared.large);
+        let mut batch_held = pg::Held::new(&self.core.shared.large);
+        // Part of the batch being collected already went to a shard, for a
+        // Flush: it can no longer be refused whole.
+        let mut part_sent = false;
         let observer = self.core.shared.hooks.observer.clone();
         // When the batch being collected began, for its latency.
         let mut batch_started: Option<std::time::Instant> = None;
@@ -640,15 +753,48 @@ impl Session {
                 biased;
                 // A message of a batch goes straight into the batch: it is
                 // copied once, and nothing is allocated for it.
-                r = reader.next(conn) => r.map(|(t, m)| {
-                    if matches!(t, b'P' | b'B' | b'D' | b'E' | b'C' | b'S' | b'H') && !self.discard_until_sync {
+                r = reader.next_or_skip(conn) => r.map(|next| match next {
+                    pg::Next::Message(t, m) if matches!(t, b'P' | b'B' | b'D' | b'E' | b'C' | b'S' | b'H') => {
+                        if self.discard_until_sync {
+                            return (t, m.len(), Vec::new(), None);
+                        }
                         if batch.is_empty() {
                             batch_started = Some(std::time::Instant::now());
                         }
-                        batch.extend_from_slice(m);
-                        (t, m.len(), Vec::new())
-                    } else {
-                        (t, m.len(), m.to_vec())
+                        let len = batch.len() + m.len();
+                        // Sync and Flush end a batch; they are never what
+                        // passes a limit.
+                        let refused = if matches!(t, b'S' | b'H') {
+                            None
+                        } else if len > self.core.shared.cfg.max_batch_bytes {
+                            Some(TooLarge::Batch)
+                        } else if m.len() > pg::LARGE_MESSAGE {
+                            // The reader holds twice its size, and gives that
+                            // back once this copy is made.
+                            batch_held.take_over(len);
+                            None
+                        } else if len > pg::LARGE_MESSAGE && !batch_held.hold(len) {
+                            Some(TooLarge::Memory)
+                        } else {
+                            None
+                        };
+                        if refused.is_none() {
+                            // Not doubled, as growing it would: a large batch
+                            // is mostly one value.
+                            if len > pg::LARGE_MESSAGE && len > batch.capacity() {
+                                batch.reserve_exact(m.len() + 4096);
+                            }
+                            batch.extend_from_slice(m);
+                        }
+                        (t, m.len(), Vec::new(), refused)
+                    }
+                    pg::Next::Message(t, m) => (t, m.len(), m.to_vec(), None),
+                    pg::Next::Refused(t, why) => {
+                        let (len, why) = match why {
+                            pg::Refused::TooLong(len) => (len, TooLarge::Message(len)),
+                            pg::Refused::NoMemory(len) => (len, TooLarge::Memory),
+                        };
+                        (t, len, Vec::new(), Some(why))
                     }
                 }),
                 // A notification while the session waits (B4.3).
@@ -667,7 +813,7 @@ impl Session {
                 // Something the session watches changed: checked above.
                 _ = core.wake.notified() => continue,
             };
-            let (t, msg_len, msg) = match next {
+            let (t, msg_len, msg, refused) = match next {
                 Ok(v) => v,
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break Ok(()),
                 Err(e) => {
@@ -680,11 +826,48 @@ impl Session {
             if self.discard_until_sync {
                 if t == b'S' {
                     self.discard_until_sync = false;
+                    part_sent = false;
                     let status = self.txn.status;
                     pg::ready(&mut self.out, status);
                     self.flush(conn).await?;
                 }
                 continue;
+            }
+            // Too large: the statement fails, not the connection. Nothing of
+            // it reached a shard, unless a Flush sent the batch's start: that
+            // part could then be committed by the next Sync, so the session
+            // ends and its shard rolls back.
+            if let Some(why) = refused {
+                let (code, message) = why.error(&self.core.shared.cfg);
+                batch = self.core.buffer();
+                batch_held.hold(0);
+                batch_started = None;
+                match t {
+                    b'Q' | b'F' => self.error_ready(code, &message),
+                    b'P' | b'B' | b'D' | b'E' | b'C' if !part_sent => {
+                        pg::error(&mut self.out, "ERROR", code, &message);
+                        self.fail_block();
+                        self.discard_until_sync = true;
+                    }
+                    _ => {
+                        pg::error(&mut self.out, "FATAL", code, &message);
+                        let _ = self.flush(conn).await;
+                        break Ok(());
+                    }
+                }
+                self.flush(conn).await?;
+                continue;
+            }
+            // The gateway failed the block: its shards hear of it first.
+            if self.txn.refused && matches!(t, b'Q' | b'S' | b'H') {
+                let text = if t == b'Q' { pg::parse_query(&msg) } else { None };
+                if let Some(outcome) = self.settled(text).await {
+                    self.flush(conn).await?;
+                    if let Outcome::Close = outcome {
+                        break Ok(());
+                    }
+                    continue;
+                }
             }
             let flow = match t {
                 b'Q' => {
@@ -717,14 +900,7 @@ impl Session {
                     };
                     r?
                 }
-                b'P' | b'B' | b'D' | b'E' | b'C' => {
-                    if batch.len() > self.core.shared.cfg.max_batch_bytes {
-                        pg::error(&mut self.out, "FATAL", "54000", "pipelined batch without Sync exceeds max_batch_bytes");
-                        let _ = self.flush(conn).await;
-                        break Ok(());
-                    }
-                    Outcome::Done { error: false }
-                }
+                b'P' | b'B' | b'D' | b'E' | b'C' => Outcome::Done { error: false },
                 b'S' | b'H' => {
                     let _turn = match self.turn().await {
                         Ok(t) => t,
@@ -763,8 +939,16 @@ impl Session {
                             r
                         }
                     };
-                    batch = b;
-                    batch.clear();
+                    part_sent = t == b'H';
+                    // A large one is freed, not kept for the next batch.
+                    if b.capacity() > 256 << 10 {
+                        drop(b);
+                        batch = self.core.buffer();
+                        batch_held.hold(0);
+                    } else {
+                        batch = b;
+                        batch.clear();
+                    }
                     r?
                 }
                 b'd' | b'c' | b'f' => {
@@ -1154,6 +1338,7 @@ impl Session {
         self.txn.shards.clear();
         self.txn.opening.clear();
         self.txn.opening_queries = 0;
+        self.txn.refused = false;
         self.local_key = None;
         self.untag_txn();
     }
@@ -1316,7 +1501,8 @@ impl Session {
             return Ok(shard);
         }
         let Some(own) = self.txn.shard else { return Ok(shard) };
-        if shard == own || !names_a_table(text) {
+        // A failed block's shard refuses whatever comes (25P02).
+        if shard == own || self.txn.status == b'E' || !names_a_table(text) {
             return Ok(own);
         }
         if is_plain_read(text) {
@@ -1570,6 +1756,12 @@ impl Session {
         needs: Vec<(String, bool)>,
         tkey: Option<(Source, &str)>,
     ) -> io::Result<Outcome> {
+        // A failed block runs nothing on a shard it has not reached: that
+        // shard knows no failure, and would run it.
+        if self.txn.status == b'E' && self.txn.shard.is_some_and(|s| s != shard) && !self.txn.shards.contains(&shard) {
+            self.error_ready("25P02", "current transaction is aborted, commands ignored until end of transaction block");
+            return Ok(Outcome::Done { error: true });
+        }
         let vs_id = match self.ensure_vs(shard).await {
             Ok(id) => id,
             Err((code, msg)) => {
@@ -1783,7 +1975,7 @@ impl Session {
                     self.copy_shard = (last_type == b'G').then_some(shard);
                     if outside {
                         if error {
-                            self.txn.status = b'E';
+                            self.fail_block();
                         }
                         self.last_shard = Some(shard);
                         return Ok(Outcome::Done { error });
@@ -2060,6 +2252,13 @@ impl Session {
 
     /// One extended-protocol batch, ending in Sync (or Flush).
     async fn extended<S: AsyncWrite + Unpin>(&mut self, conn: &mut S, batch: &[u8], sync: bool) -> io::Result<Outcome> {
+        if sync
+            && self.core.shared.cfg.two_phase
+            && self.txn.status != b'I'
+            && let Some(outcome) = self.end_prepared(batch).await
+        {
+            return Ok(outcome);
+        }
         let retries = self.core.shared.cfg.retries;
         self.stale_retried = false;
         for attempt in 0..=retries {
@@ -2118,9 +2317,7 @@ impl Session {
                         self.core.counters.borrow_mut().refused_no_key += 1;
                     }
                     pg::error(&mut self.out, "ERROR", code, &msg);
-                    if self.txn.status != b'I' {
-                        self.txn.status = b'E';
-                    }
+                    self.fail_block();
                     if sync {
                         let s = self.txn.status;
                         pg::ready(&mut self.out, s);
@@ -2342,7 +2539,10 @@ impl Session {
     }
 }
 
-/// One simple Query message per `(shard, sql)`.
+/// What fails a block on a shard after the gateway refused a statement of it
+/// ([`Session::settle_refusal`]). The comment is for who reads the shard's log.
+const FAIL_BLOCK: &str = "SELECT 1/0 /* the gateway refused a statement of this transaction */";
+
 fn firewall_refusal(database: &str) -> String {
     #[cfg(feature = "firewall")]
     return crate::firewall::refusal(database);
@@ -2350,6 +2550,7 @@ fn firewall_refusal(database: &str) -> String {
     format!("no access to database \"{database}\"")
 }
 
+/// One simple Query message per `(shard, sql)`.
 fn query_each(work: &[(u32, String)]) -> Vec<(u32, Vec<u8>)> {
     work.iter()
         .map(|(s, sql)| {

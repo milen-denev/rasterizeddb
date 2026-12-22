@@ -290,7 +290,18 @@ pub enum Request {
     /// shard that does not know the request refuses it, and the link stays
     /// uncompressed.
     Compression { codec: u8, level: i32, min_bytes: u32 },
+    /// Room for a [`Request::Pg`] of `bytes` bytes that `session` is about to
+    /// be sent, asked for before it: answered `Done` once the shard has the
+    /// memory for it, so the sender holds the message until then, or refused
+    /// `53200` when it has none in time. Only for a large one
+    /// ([`RESERVE_FROM`]). A shard that does not know the request refuses it
+    /// ([`PROTOCOL`]), and the message is sent as it always was.
+    Reserve { session: u64, bytes: u64 },
 }
+
+/// A [`Request::Pg`] from this size on is announced by a
+/// [`Request::Reserve`].
+pub const RESERVE_FROM: usize = 1 << 20;
 
 /// The first bytes of a compressed frame (a request's or a response's).
 pub const ZMAGIC: [u8; 2] = *b"RZ";
@@ -664,6 +675,7 @@ impl Request {
             Request::ReleaseCommits => 0x12,
             Request::Coordinate { .. } => 0x13,
             Request::Compression { .. } => 0x14,
+            Request::Reserve { .. } => 0x19,
         }
     }
 
@@ -734,6 +746,9 @@ impl Request {
             }
             Request::Compression { codec, level, min_bytes } => {
                 w.u8(*codec).u32(*level as u32).u32(*min_bytes);
+            }
+            Request::Reserve { session, bytes } => {
+                w.u64(*session).u64(*bytes);
             }
         }
         w.buf
@@ -841,10 +856,39 @@ impl Request {
                 Request::Coordinate { session, map_epoch, partials, bytes: r.bytes()?.to_vec() }
             }
             0x14 => Request::Compression { codec: r.u8()?, level: r.u32()? as i32, min_bytes: r.u32()? },
+            0x19 => Request::Reserve { session: r.u64()?, bytes: r.u64()? },
             k => return Err(format!("rshard request kind {k:#04x} is unknown")),
         };
         r.end()?;
         Ok(req)
+    }
+
+    /// [`Self::decode`] of a request that is not needed after it: a
+    /// [`Request::Pg`]'s messages stay in the memory they arrived in, where
+    /// `decode` copies them.
+    pub fn decode_owned(mut bytes: Vec<u8>) -> Result<Request, String> {
+        let pg = bytes.len() >= PG_HEAD && bytes[..2] == MAGIC && bytes[2] == VERSION && matches!(bytes[3], 0x05 | 0x15);
+        if !pg {
+            return Self::decode(&bytes);
+        }
+        let mut r = Reader::new(&bytes[4..PG_HEAD]);
+        let (session, map_epoch, len) = (r.u64()?, r.u64()?, r.u32()? as usize);
+        if len > MAX_FIELD || bytes.len() - PG_HEAD != len {
+            return Self::decode(&bytes);
+        }
+        let routed = bytes[3] == 0x15;
+        bytes.drain(..PG_HEAD);
+        Ok(Request::Pg { session, map_epoch, bytes, routed })
+    }
+
+    /// The session and the size of the messages of an encoded
+    /// [`Request::Pg`] that is large enough to ask room for first.
+    pub fn to_reserve(encoded: &[u8]) -> Option<Request> {
+        if encoded.len() < RESERVE_FROM || !matches!(encoded.get(3), Some(0x05 | 0x15)) {
+            return None;
+        }
+        let session = u64::from_le_bytes(encoded.get(4..12)?.try_into().ok()?);
+        Some(Request::Reserve { session, bytes: (encoded.len() - PG_HEAD) as u64 })
     }
 }
 
@@ -1122,6 +1166,25 @@ mod compression_tests {
         let mut plain = Vec::new();
         Request::encode_pg(&mut plain, 1, 2, b"");
         assert_eq!(Request::decode(&plain).unwrap(), Request::Pg { session: 1, map_epoch: 2, bytes: Vec::new(), routed: false });
+    }
+
+    #[test]
+    fn a_request_read_in_its_own_memory_is_the_same_request() {
+        let pg = |routed| Request::Pg { session: 7, map_epoch: 3, bytes: b"Q\0\0\0\x05\0".to_vec(), routed };
+        for r in [pg(false), pg(true), Request::MapFetch, Request::Reserve { session: 9, bytes: 50 << 20 }] {
+            assert_eq!(Request::decode_owned(r.encode()).unwrap(), r);
+            assert_eq!(Request::decode(&r.encode()).unwrap(), r);
+        }
+        let mut cut = pg(false).encode();
+        cut.pop();
+        assert!(Request::decode_owned(cut).is_err());
+        let mut longer = pg(false).encode();
+        longer.push(0);
+        assert!(Request::decode_owned(longer).is_err());
+        let mut large = Vec::new();
+        Request::encode_pg_as(&mut large, true, 7, 3, &vec![0; RESERVE_FROM]);
+        assert_eq!(Request::to_reserve(&large), Some(Request::Reserve { session: 7, bytes: RESERVE_FROM as u64 }));
+        assert_eq!(Request::to_reserve(&pg(true).encode()), None);
     }
 
     #[test]

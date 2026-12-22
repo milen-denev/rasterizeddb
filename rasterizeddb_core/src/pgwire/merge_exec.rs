@@ -17,7 +17,9 @@
 //!    write. `RETURNING` reports each written row, `merge_action()` as its
 //!    action.
 
-use super::trigger_exec::{cast_of, cast_of_oid, failure, field, key_columns, key_match, literal, query, query_in, quote_ident, visible_fields, Failure, Values};
+use super::trigger_exec::{cast_of, cast_of_oid, failure, field, key_match, literal, quote_ident, visible_fields, Failure, Values};
+// Each statement below carries expressions of the client's.
+use super::trigger_exec::{query_as_caller as query_in, query_text_as_caller as query};
 use super::*;
 use crate::core::rql::merge::{Action, Merge, WhenKind};
 
@@ -78,6 +80,8 @@ fn substitute(text: &str, scope: &Scope<'_>) -> Result<String, Failure> {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len() + 32);
     let mut i = 0;
+    // For each open bracket, whether a query is in it.
+    let mut queries: Vec<bool> = Vec::new();
     let read_word = |at: usize| -> (String, usize, bool) {
         if bytes[at] == b'"' {
             let end = crate::core::sql_scan::quoted_end(bytes, at, b'"');
@@ -164,11 +168,27 @@ fn substitute(text: &str, scope: &Scope<'_>) -> Result<String, Failure> {
             if in_source && in_target {
                 return Err(("42702".into(), format!("column reference \"{word}\" is ambiguous")));
             }
+            // In a query the name may be a column of what it reads, which is
+            // not known here. Taken for the row's, `EXISTS (SELECT 1 FROM h
+            // WHERE id = t.id)` held of every row, and a DELETE took them all.
+            let in_query = || -> Result<(), Failure> {
+                if queries.contains(&true) {
+                    return Err((
+                        "0A000".into(),
+                        format!("column \"{word}\" in a subquery of MERGE needs the name of its table: write it as table.{word}"),
+                    ));
+                }
+                Ok(())
+            };
             if in_source {
+                in_query()?;
                 out.push_str(&scope.source_value(&word).unwrap_or_default());
             } else if in_target {
                 match scope.target_value(&word) {
-                    Some(Some(v)) => out.push_str(&v),
+                    Some(Some(v)) => {
+                        in_query()?;
+                        out.push_str(&v);
+                    }
                     _ => out.push_str(&text[i..end]),
                 }
             } else {
@@ -178,6 +198,16 @@ fn substitute(text: &str, scope: &Scope<'_>) -> Result<String, Failure> {
             continue;
         }
         let ch = text[i..].chars().next().expect("in bounds");
+        match ch {
+            '(' => {
+                let inner = text[i + 1..].trim_start_matches(|c: char| c == '(' || c.is_whitespace());
+                queries.push(["SELECT", "WITH"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(inner, w)));
+            }
+            ')' => {
+                queries.pop();
+            }
+            _ => {}
+        }
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -189,6 +219,28 @@ async fn holds(database: &Arc<Database>, state: &mut SessionState, condition: &s
         Ok(rows) => Ok(rows.rows.first().and_then(|r| r.first()).cloned().flatten().as_deref() == Some("t")),
         Err(e) => Err(failure(e)),
     })
+}
+
+/// What `merge` reads, each part in a query of its own that names its
+/// relations: the target and the source, then every expression.
+fn reads(merge: &Merge) -> Vec<String> {
+    let mut out = vec![format!("SELECT 1 FROM {}", quote_ident(&merge.target)), format!("SELECT 1 FROM {}", merge.source)];
+    let mut expression = |e: &str| out.push(format!("SELECT ({e})"));
+    expression(&merge.on);
+    for clause in &merge.clauses {
+        if let Some(condition) = &clause.condition {
+            expression(condition);
+        }
+        match &clause.action {
+            Action::Update(set) => set.iter().for_each(|(_, value)| expression(value)),
+            Action::Insert { values: Some(values), .. } => values.iter().for_each(|value| expression(value)),
+            Action::Insert { values: None, .. } | Action::Delete | Action::Nothing => {}
+        }
+    }
+    if let Some(returning) = &merge.returning {
+        expression(returning);
+    }
+    out
 }
 
 /// Runs `merge` and answers it.
@@ -207,12 +259,23 @@ where
     if read_only {
         return fail_statement(state, stream, "25006", &read_only_message("MERGE")).await;
     }
+    if policy_paths::held_role(state)
+        && let Some((code, message)) = Box::pin(policy_paths::held_refusal(
+            database,
+            state,
+            &reads(&merge),
+            "MERGE is not supported here when it reads or writes a table with row-level security",
+        ))
+        .await
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
     let Some(view) = database.schema_view(&merge.target) else {
         return fail_statement(state, stream, "42P01", &format!("relation \"{}\" does not exist", merge.target)).await;
     };
     let schema = view.schema().clone();
     drop(view);
-    if key_columns(&schema).is_none() && merge.clauses.iter().any(|c| matches!(c.action, Action::Update(_) | Action::Delete)) {
+    if !crate::core::rql::triggers::names_rows(&schema) && merge.clauses.iter().any(|c| matches!(c.action, Action::Update(_) | Action::Delete)) {
         return fail_statement(
             state,
             stream,

@@ -28,6 +28,10 @@ Leader mode (a shard's Raft group, only the leader serving):
 
   leader-replicates  writes on the leader reach every replica; followers
                  refuse writes and serve linearizable reads.
+  leader-columnar  a column-only table's loads, .crdb export and import,
+                 TRUNCATE and its change to a row table reach every
+                 replica, and survive a failover and a full restart; a
+                 drain and a DELETE are refused.
   leader-failover  the leader is killed, another takes over; a full restart
                  applies nothing twice.
   witness-failover  primary + standby + witness: the preferred primary
@@ -579,6 +583,75 @@ def leader_replicates(c):
         assert err.startswith("ERROR") and "25006" in err or "follower" in err, f"a follower took a write: {err!r}"
 
 
+def leader_columnar(c):
+    """Leader mode: a column-only table's loads, an added column, a .crdb
+    export and import, a TRUNCATE and its change to a row table reach every
+    replica; a drain and a DELETE are refused, there alone; after the leader
+    is killed the next one has the same rows, and after a full restart every
+    node does."""
+    lead = c.leader()
+    assert lead, "no leader"
+    check = "SELECT count(*), sum(n), min(v), max(v), count(z) FROM {};"
+    lead.sql("CREATE TABLE lc (id BIGINT NOT NULL, v TEXT, n INT) USING column_only;")
+    lead.sql("INSERT INTO lc SELECT g, CASE WHEN g % 7 = 0 THEN NULL ELSE 'v' || g END, g % 1000 FROM generate_series(1, 20000) g;")
+    lead.sql("ALTER TABLE lc ADD COLUMN z INT;")
+    lead.sql("INSERT INTO lc SELECT g, 'late' || g, g % 1000, g FROM generate_series(20001, 21000) g;")
+    lead.sql("CREATE TABLE lc2 (id BIGINT NOT NULL, v TEXT, n INT, z INT) USING column_only;")
+    lead.sql("CREATE TABLE lc3 (id BIGINT NOT NULL, v TEXT, n INT, z INT, tenant INT);")
+    lead.sql("EXPORT CRDB FROM lc INTO lcp;")
+    lead.sql("IMPORT CRDB INTO lc2 FROM lcp;")
+    lead.sql("IMPORT CRDB INTO lc3 FROM lcp SET (tenant = 4);")
+    lead.sql("CREATE TABLE lc4 (id BIGINT NOT NULL, v TEXT, n INT, z INT) USING column_only;")
+    lead.sql("INSERT INTO lc4 SELECT * FROM lc;")
+    refused = lead.sql("EXPORT CRDB FROM lc4 INTO lcq DRAIN;", check=False)
+    assert "0A000" in refused, f"a drain in a Raft group: {refused!r}"
+    lead.sql("CREATE TABLE lc5 (id BIGINT NOT NULL, v TEXT, n INT, z INT) USING column_only;")
+    lead.sql("INSERT INTO lc5 SELECT * FROM lc;")
+    refused = lead.sql("DELETE FROM lc5;", check=False)
+    assert "0A000" in refused, f"a DELETE of a column-only table in a Raft group: {refused!r}"
+    lead.sql("TRUNCATE lc5;")
+    lead.sql("CREATE TABLE lc6 (id BIGINT NOT NULL, v TEXT, n INT, z INT) USING column_only;")
+    lead.sql("INSERT INTO lc6 SELECT * FROM lc;")
+    lead.sql("ALTER TABLE lc6 SET ACCESS METHOD heap;")
+    lead.sql("UPDATE lc6 SET n = n + 1 WHERE id = 5;")
+    want = {t: lead.sql(check.format(t)) for t in ("lc", "lc2", "lc3", "lc4", "lc5", "lc6")}
+    assert want["lc"].startswith("21000|"), want
+    assert want["lc2"] == want["lc"] and want["lc3"] == want["lc"], want
+    assert want["lc4"] == want["lc"] and want["lc5"].startswith("0|"), want
+    assert want["lc6"].startswith("21000|") and want["lc6"] != want["lc"], want
+    stage = "SELECT count(*) FROM pg_class WHERE relname LIKE 'crdb_stage_%';"
+
+    def agree(nodes, why):
+        for n in nodes:
+            for t, w in want.items():
+                assert wait_for(lambda: n.sql(check.format(t), check=False) == w, 60), \
+                    f"{why}: node {n.nid} answers {n.sql(check.format(t), check=False)!r} for {t}, the leader {w!r}"
+            assert n.sql(stage, check=False).strip() == "0", f"{why}: node {n.nid} kept a statement's own table: {n.sql(stage, check=False)!r}"
+
+    agree(c.nodes, "after the writes")
+    lead.stop(signal.SIGKILL)
+    new = None
+    deadline = time.time() + 60
+    while time.time() < deadline and new is None:
+        for n in c.nodes:
+            if n is not lead and not n.sql("CREATE TABLE IF NOT EXISTS lc_new (id INT PRIMARY KEY);", check=False).startswith("ERROR"):
+                new = n
+                break
+        time.sleep(0.5)
+    assert new, "no new leader took a write after the leader was killed"
+    agree([new], "the new leader")
+    new.sql("INSERT INTO lc SELECT g, 'more' || g, g % 1000, g FROM generate_series(21001, 22000) g;")
+    want["lc"] = new.sql(check.format("lc"))
+    assert want["lc"].startswith("22000|"), want
+    lead.start()
+    for n in c.nodes:
+        n.stop(signal.SIGKILL)
+    for n in c.nodes:
+        n.start()
+    assert wait_for(lambda: c.leader() is not None, 60), "no leader after a full restart"
+    agree(c.nodes, "after a full restart")
+
+
 def leader_failover(c):
     """The leader is killed: another is elected and takes writes; the old
     one rejoins as a follower and catches up; a restart duplicates nothing
@@ -702,7 +775,7 @@ def snapshot_catch_up(c):
             f"node {n.nid} after a full restart: {n.sql('SELECT count(*), sum(n) FROM sc;', check=False)!r} vs {want!r}"
 
 
-LEADER_SCENARIOS = {"leader-replicates", "leader-failover", "witness-failover", "leader-snapshot"}
+LEADER_SCENARIOS = {"leader-replicates", "leader-columnar", "leader-failover", "witness-failover", "leader-snapshot"}
 CLUSTER_OPTIONS = {
     "witness-failover": {"witnesses": (3,), "preferred": 1},
     "leader-snapshot": {"extra": ("--raft-log-keep", "50")},
@@ -712,7 +785,8 @@ CLUSTER_OPTIONS = {
 SCENARIOS = [("converge", converge), ("overlap", overlap), ("no-lost-update", no_lost_update), ("doomed", doomed),
              ("parent-child", parent_child), ("serial", serial), ("restart", restart),
              ("crash-under-load", crash_under_load),
-             ("leader-replicates", leader_replicates), ("leader-failover", leader_failover),
+             ("leader-replicates", leader_replicates), ("leader-columnar", leader_columnar),
+             ("leader-failover", leader_failover),
              ("witness-failover", witness_failover),
              ("leader-snapshot", snapshot_catch_up), ("certified-snapshot", snapshot_catch_up)]
 

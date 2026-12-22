@@ -664,15 +664,8 @@ fn inner_join_equalities(from_text: &str) -> Vec<((String, String), (String, Str
             .min()
             .unwrap_or(from_text.len());
         let cond = &from_text[on + 2..end];
-        let cond_upper = cond.to_ascii_uppercase();
-        let mut pieces = Vec::new();
-        let mut from = 0;
-        while let Some(and) = find_keyword(&cond_upper, "AND", from) {
-            pieces.push(&cond[from..and]);
-            from = and + 3;
-        }
-        pieces.push(&cond[from..]);
-        for piece in pieces {
+        // One beside an `OR` is not true of every row the join makes.
+        for piece in crate::core::rql::join::split_conjuncts(cond) {
             let piece = piece.trim().trim_start_matches('(').trim_end_matches(')').trim();
             let Some((l, r)) = piece.split_once('=') else { continue };
             if l.ends_with(['<', '>', '!']) || r.starts_with('=') {
@@ -1210,7 +1203,7 @@ fn batched_body(body: &str, alias: &str, column: &str, constants: &[String], cap
     let mut sql = format!(
         "SELECT {list}, {qualifier}.{inner_column}::text AS __lat_bk {} WHERE {}",
         body[from..from_end].trim(),
-        terms.join(" AND ")
+        crate::core::rql::join::all_of(&terms)
     );
     if !order.is_empty() {
         sql.push(' ');
@@ -1350,7 +1343,7 @@ fn grouped_body(
     let mut sql = format!("SELECT {list}, {} {}", keys.join(", "), body[from..from_end].trim());
     if !keep.is_empty() {
         sql.push_str(" WHERE ");
-        sql.push_str(&keep.join(" AND "));
+        sql.push_str(&crate::core::rql::join::all_of(&keep));
     }
     sql.push_str(" GROUP BY ");
     sql.push_str(&group.join(", "));
@@ -1998,6 +1991,16 @@ pub(crate) async fn materialize(
                 #[cfg(test)]
                 test_hooks::record_runs(relation, tuples.len());
                 if let Some(grouped) = direct.as_deref().filter(|_| incomplete && item.form == Form::Left && item.on.is_some()) {
+                    // Only the groups of the keys the statement can keep
+                    // (`joined_outer_keys`), when it says which.
+                    let narrowed = joined_outer_keys(&current, &item, alias, &columns[0], database)
+                        .and_then(|keys| grouped_body(&item.body, alias, columns, Some(&[keys]), true))
+                        .map(|(sql, _)| sql);
+                    #[cfg(test)]
+                    if narrowed.is_some() {
+                        test_hooks::record_narrowed(alias);
+                    }
+                    let grouped = narrowed.as_deref().unwrap_or(grouped);
                     // A relation, as the join reads relations only here.
                     let built = crate::core::rql::cte::materialize_query(grouped, &item.alias, &current, database, tx).await?;
                     temps.push(built.clone());
@@ -2973,9 +2976,12 @@ fn copies_only(inner: &str, derived: &str, alias: &str) -> bool {
     {
         return false;
     }
-    // `<relation> [AS] <alias>`.
+    // `<relation> [AS] <alias>`, or the relation alone, its own alias
+    // (TPC-H Q2's `FROM part`: its 200,000 parts were copied whole, every
+    // column, where the statement keeps 826 and reads four).
     let words: Vec<&str> = tail.split_whitespace().collect();
     match words.as_slice() {
+        [relation] => same_name(relation.rsplit('.').next().unwrap_or(relation), alias),
         [_, a] => same_name(a, alias),
         [_, kw, a] => kw.eq_ignore_ascii_case("AS") && same_name(a, alias),
         _ => false,
@@ -3039,6 +3045,77 @@ fn outer_only_filter(sql: &str, item: &Item, alias: &str, bare: &[String]) -> Op
         .filter(|t| !t.is_empty() && (reads_only(t, alias) || exists_reads_only(t, alias)))
         .collect();
     (!terms.is_empty()).then(|| terms.join(" AND "))
+}
+
+/// The outer item's `column` over the `FROM` items before `item`, as the
+/// statement's `WHERE` keeps them: `SELECT l1.k FROM supplier, lineitem l1,
+/// orders WHERE <every conjunct reading only those items>`. Every row the
+/// statement keeps has its key among these, so a grouped query joined on
+/// that key (`grouped_join`) needs no other group. TPC-H Q21 grouped all
+/// 1.5 million orders and wrote them to a relation (12 s of its 15) to join
+/// the 72 thousand that one nation's late lineitems name.
+///
+/// `None` unless the statement is a `SELECT` whose `FROM` before the item is
+/// plain tables (no derived table, function, `LATERAL`, `RIGHT` or `FULL`
+/// join), the outer item among them, and something narrows: a second table
+/// or a conjunct. A conjunct is kept by [`reads_only_of`]'s rule over those
+/// tables' names, a bare name only when one of them has that column; the
+/// rest is left to the statement, which a superset of its rows cannot
+/// change. `RDB_GROUPED_NARROW=0` turns it off.
+fn joined_outer_keys(sql: &str, item: &Item, alias: &str, column: &str, database: &Arc<Database>) -> Option<String> {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if !*ON.get_or_init(|| std::env::var("RDB_GROUPED_NARROW").map_or(true, |v| v != "0")) {
+        return None;
+    }
+    let head = sql.trim_start();
+    if !word_at(head, 0, "SELECT") || !column.bytes().all(is_word) {
+        return None;
+    }
+    let from = find_keyword(&sql[..item.start], "FROM", 0)?;
+    let list = sql[from + "FROM".len()..item.start].trim();
+    if list.is_empty()
+        || list.contains(['(', '"', '$', ';'])
+        || ["LATERAL", "RIGHT", "FULL", "NATURAL", "USING"].iter().any(|w| find_keyword(list, w, 0).is_some())
+    {
+        return None;
+    }
+    let items = items_before(sql, item.start);
+    if !items.iter().any(|(name, _)| same_name(name, alias)) {
+        return None;
+    }
+    let mut tables = Vec::with_capacity(items.len());
+    for (_, relation) in &items {
+        tables.push(database.schema_view(relation.trim_matches('"'))?);
+    }
+    let qualifier = |q: &str| items.iter().any(|(name, _)| same_name(name, q));
+    let bare = |w: &str| {
+        tables.iter().any(|t| t.schema().fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(w)))
+    };
+    let terms: Vec<String> = match find_keyword(sql, "WHERE", item.end) {
+        None => Vec::new(),
+        Some(at) => {
+            let body = at + "WHERE".len();
+            let mut end = sql.len();
+            for word in ["GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "UNION", "INTERSECT", "EXCEPT", "WINDOW", "FETCH", "FOR", "RETURNING"] {
+                if let Some(found) = find_keyword(sql, word, body) {
+                    end = end.min(found);
+                }
+            }
+            conjuncts(sql[body..end].trim().trim_end_matches(';'))
+                .into_iter()
+                .filter(|t| !t.is_empty() && reads_only_of(t, &qualifier, &bare))
+                .collect()
+        }
+    };
+    if items.len() < 2 && terms.is_empty() {
+        return None;
+    }
+    let mut keys = format!("SELECT {alias}.{column} FROM {list}");
+    if !terms.is_empty() {
+        keys.push_str(" WHERE ");
+        keys.push_str(&terms.join(" AND "));
+    }
+    Some(keys)
 }
 
 /// The columns of the outer item `alias` (the relation `relation`) that a
@@ -3370,10 +3447,20 @@ pub(crate) fn is_immutable_function(name: &str) -> bool {
         "position", "repeat", "replace", "reverse", "right", "round", "rpad", "rtrim", "sign", "split_part",
         "starts_with", "strpos", "substr", "substring", "translate", "trim", "trunc", "upper",
     ];
-    IMMUTABLE.iter().any(|f| f.eq_ignore_ascii_case(name))
+    // A key set's test (`rql::key_set`) answers the same for a key while
+    // its statement holds the set: TPC-H Q20's inner query, read only for
+    // one nation's suppliers (`executor::outer_first_rows`), lost the filter
+    // its correlated subquery was narrowed by when this refused it.
+    IMMUTABLE.iter().any(|f| f.eq_ignore_ascii_case(name)) || name.eq_ignore_ascii_case(crate::core::rql::key_set::FUNCTION)
 }
 
 fn reads_only(term: &str, alias: &str) -> bool {
+    reads_only_of(term, &|q| same_name(q, alias), &|_| false)
+}
+
+/// [`reads_only`] over any qualifier `qualifier` accepts, and a bare name
+/// when `bare` accepts it as a column.
+fn reads_only_of(term: &str, qualifier: &dyn Fn(&str) -> bool, bare: &dyn Fn(&str) -> bool) -> bool {
     const WORDS: &[&str] =
         &["AND", "OR", "NOT", "IS", "NULL", "IN", "BETWEEN", "LIKE", "ILIKE", "TRUE", "FALSE", "DISTINCT", "FROM"];
     let bytes = term.as_bytes();
@@ -3425,7 +3512,7 @@ fn reads_only(term: &str, alias: &str) -> bool {
                 }
                 let word = &term[start..i];
                 if bytes.get(i) == Some(&b'.') {
-                    if !same_name(word, alias) {
+                    if !qualifier(word) {
                         return false;
                     }
                     i += 1;
@@ -3464,10 +3551,15 @@ fn reads_only(term: &str, alias: &str) -> bool {
                     }
                     continue;
                 }
-                if !WORDS.iter().any(|w| w.eq_ignore_ascii_case(word)) || (called && !word.eq_ignore_ascii_case("IN")) {
-                    return false;
+                let keyword = WORDS.iter().any(|w| w.eq_ignore_ascii_case(word));
+                if keyword && !(called && !word.eq_ignore_ascii_case("IN")) {
+                    continue;
                 }
-                continue;
+                if !keyword && !called && bare(word) {
+                    column = true;
+                    continue;
+                }
+                return false;
             }
             _ => {}
         }
@@ -3571,7 +3663,7 @@ mod tests {
         assert_eq!(q("lower(k) = 'x' AND CAST(id AS text) = $1"), "lower(t.k) = 'x' AND CAST(t.id AS text) = $1");
         // What may be pushed: columns of the item, constants, parameters,
         // casts and functions that answer the same every time.
-        for term in ["lower(t.k) = 'x'", "coalesce(t.id, 0) + 1 > $1", "CAST(t.id AS text) = '1'", "t.id::text LIKE '1%'", "length(btrim(t.k)) BETWEEN 1 AND 3"] {
+        for term in ["lower(t.k) = 'x'", "coalesce(t.id, 0) + 1 > $1", "CAST(t.id AS text) = '1'", "t.id::text LIKE '1%'", "length(btrim(t.k)) BETWEEN 1 AND 3", "__rdb_in_keys(t.id, 42) = true"] {
             assert!(reads_only(term, "t"), "{term}");
         }
         for term in ["random() < t.id", "t.id = nextval('s')", "now() > t.k", "my_function(t.id) = 1", "lower(u.k) = 'x'", "t.id = $", "lower('x') = 'x'"] {
@@ -3755,6 +3847,19 @@ pub(crate) mod test_hooks {
 
     pub(crate) fn record_grouped_join(alias: &str) {
         *GROUPED_JOINS.lock().unwrap().get_or_insert_with(HashMap::new).entry(alias.to_string()).or_default() += 1;
+    }
+
+    /// The grouped joins narrowed to the statement's keys
+    /// (`joined_outer_keys`), by outer alias.
+    static NARROWED_GROUPS: Mutex<Option<HashMap<String, usize>>> = Mutex::new(None);
+
+    pub(crate) fn record_narrowed(alias: &str) {
+        *NARROWED_GROUPS.lock().unwrap().get_or_insert_with(HashMap::new).entry(alias.to_string()).or_default() += 1;
+    }
+
+    /// The narrowed grouped joins recorded for `alias`, forgotten.
+    pub(crate) fn take_narrowed_groups(alias: &str) -> usize {
+        NARROWED_GROUPS.lock().unwrap().as_mut().and_then(|m| m.remove(alias)).unwrap_or(0)
     }
 
     /// The grouped joins recorded for `alias`, forgotten.

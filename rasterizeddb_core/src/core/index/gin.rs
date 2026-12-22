@@ -64,6 +64,7 @@ use crate::core::index::IndexDecl;
 use crate::core::index::sorted::{SORTED_BLOCK, Sorted, SortedLoad, SortedReject};
 use crate::core::index_store::gate::Proof;
 use crate::core::jsonb::{self, GinOpclass};
+use crate::core::text_search::Config;
 
 const SHARDS: usize = 64;
 
@@ -165,21 +166,20 @@ pub enum GinQuery {
 /// `to_tsvector(<configuration>, <column>)` for each of `columns`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextSource {
-    /// The `simple` configuration; `false` for every other, which is
-    /// `english` here (`text_search::same_configuration`).
-    pub simple: bool,
+    /// The text search configuration the lexemes are of.
+    pub config: Config,
     /// The text columns, by `write_order`.
     pub columns: Vec<u32>,
     /// A trigram index (`gin_trgm_ops`): the row is keyed by the three-byte
     /// sequences of its one column (`jsonb::gin_trigram_items`), not by
-    /// lexemes, and `simple` means nothing.
+    /// lexemes, and `config` means nothing.
     pub trigram: bool,
     /// An approximate vector index over one `real[]` column: the row is a
     /// node of the index's graph (`core::vector_graph`), not items.
     pub ann: bool,
     /// An index over one `tsvector` column (`USING gin (v)`): the row is
     /// keyed by the lexemes its stored vector holds, as written, with no
-    /// configuration applied; `simple` means nothing.
+    /// configuration applied; `config` means nothing.
     pub stored_vector: bool,
     /// An index over one array column (`USING gin (tags)`, PostgreSQL's
     /// `array_ops`): the row is keyed by its elements
@@ -188,10 +188,6 @@ pub struct TextSource {
 }
 
 impl TextSource {
-    fn configuration(&self) -> &'static str {
-        if self.simple { "simple" } else { "english" }
-    }
-
     /// The items of a row, or `None` when a column could not be read (or is
     /// not UTF-8), which makes the row a candidate for every lookup.
     pub fn items<'a>(&self, get: &dyn Fn(u32) -> Option<&'a [u8]>) -> Option<Vec<u64>> {
@@ -234,7 +230,7 @@ impl TextSource {
                 }
                 continue;
             }
-            for lexeme in crate::core::text_search::lexemes(self.configuration(), text) {
+            for lexeme in crate::core::text_search::lexemes_in(self.config, text) {
                 items.push(jsonb::gin_lexeme_item(&lexeme.text));
             }
         }
@@ -247,12 +243,12 @@ impl TextSource {
     /// A stored-vector index answers a match against its own column, under
     /// any configuration: the vector's lexemes are what it keys, and a
     /// stored-vector leaf (`text_leaf`) says so with `stored`.
-    pub fn covers(&self, simple: bool, columns: &[u32]) -> bool {
+    pub fn covers(&self, config: Config, columns: &[u32]) -> bool {
         !self.trigram
             && !self.ann
             && !self.stored_vector
             && !self.elements
-            && self.simple == simple
+            && self.config == config
             && columns.iter().all(|c| self.columns.contains(c))
     }
 
@@ -340,8 +336,8 @@ impl GinIndex {
         let graph_file = placement.filter(|_| source.ann && crate::core::vector::graph_cache()).map(|p| p.graph_file(&decl.name));
         let lexicon = (!source.ann && !source.trigram && source.columns.len() == 1 && crate::core::search::is_search_index(&decl.name)).then(|| {
             match placement {
-                Some(p) => crate::core::search::lexicon::Lexicon::open(&p.lexicon_file(&decl.name), source.simple),
-                None => crate::core::search::lexicon::Lexicon::in_memory(source.simple),
+                Some(p) => crate::core::search::lexicon::Lexicon::open(&p.lexicon_file(&decl.name), source.config == Config::SIMPLE),
+                None => crate::core::search::lexicon::Lexicon::in_memory(source.config == Config::SIMPLE),
             }
         });
         let mut index = Self::build(decl, column, GinOpclass::Ops, Some(source), budgets);
@@ -565,7 +561,7 @@ impl GinIndex {
                         ranks.insert(slot, 0, &[]);
                     }
                     let items = raw.and_then(|raw| std::str::from_utf8(raw).ok()).map(|text| {
-                        let lexemes = crate::core::text_search::lexemes(source.configuration(), text);
+                        let lexemes = crate::core::text_search::lexemes_in(source.config, text);
                         let seen: Vec<(&str, u64)> = lexemes.iter().map(|l| (l.text.as_str(), jsonb::gin_lexeme_item(&l.text))).collect();
                         if !seen.is_empty() {
                             lexicon.observe(&seen, lexemes.iter().map(|l| l.positions.len()).sum());
@@ -1329,12 +1325,12 @@ pub enum JsonOp {
     /// `?` (one key), `?&` (`all`) or `?|` (`!all`).
     Keys { keys: Vec<String>, all: bool },
     /// One lexeme a full-text match needs the document to have, where the
-    /// document is `to_tsvector(<simple or english>, <columns>)`
+    /// document is `to_tsvector(<configuration>, <columns>)`
     /// ([`text_leaf`]). Answered by a full-text index over those columns.
     /// `stored`: of a `tsvector` column's own lexemes, answered by an index
-    /// over that column (`TextSource::stored_vector`); `simple` then means
+    /// over that column (`TextSource::stored_vector`); `config` then means
     /// nothing.
-    Lexeme { simple: bool, stored: bool, columns: Vec<u32>, item: u64 },
+    Lexeme { config: Config, stored: bool, columns: Vec<u32>, item: u64 },
     /// The trigram items a `LIKE`/`ILIKE` pattern's literal runs need the
     /// column's value to have, all of them ([`trigram_leaf`]). Answered by
     /// a trigram index over the column.
@@ -1557,7 +1553,7 @@ fn search_leaf(expr: &crate::core::rql::expr::Expr) -> Option<JsonExpr> {
                             .into_iter()
                             .map(|(place, item)| JsonExpr::Leaf {
                                 column: columns[place].0,
-                                op: JsonOp::Lexeme { simple: decoded.columns[place].simple, stored: false, columns: vec![columns[place].0], item },
+                                op: JsonOp::Lexeme { config: Config::basic(decoded.columns[place].simple), stored: false, columns: vec![columns[place].0], item },
                             })
                             .collect(),
                     )
@@ -1932,16 +1928,17 @@ pub fn text_leaf(expr: &crate::core::rql::expr::Expr) -> JsonExpr {
         Expr::Column(f) if f.db_type == DbType::TSVECTOR => Some(f.write_order as u32),
         _ => None,
     };
-    let (simple, document) = match func {
-        _ if stored.is_some() => (false, left),
+    let (config, document) = match func {
+        _ if stored.is_some() => (Config::ENGLISH, left),
         TextFunc::TsMatchVq => match left {
-            Expr::Call(TextFunc::ToTsVector, a) if a.len() == 2 => match literal_text(&a[0]) {
-                Some(configuration) => (ts::is_simple(&configuration), &a[1]),
+            // A name that is no configuration is the evaluator's to refuse.
+            Expr::Call(TextFunc::ToTsVector, a) if a.len() == 2 => match literal_text(&a[0]).and_then(|n| Config::named(&n)) {
+                Some(config) => (config, &a[1]),
                 None => return JsonExpr::Opaque,
             },
             _ => return JsonExpr::Opaque,
         },
-        TextFunc::TsMatchTq | TextFunc::TsMatchTt => (false, left),
+        TextFunc::TsMatchTq | TextFunc::TsMatchTt => (Config::ENGLISH, left),
         _ => return JsonExpr::Opaque,
     };
     let mut columns = Vec::new();
@@ -1963,6 +1960,9 @@ pub fn text_leaf(expr: &crate::core::rql::expr::Expr) -> JsonExpr {
                 let (Some(configuration), Some(text)) = (literal_text(&a[0]), literal_text(&a[1])) else {
                     return JsonExpr::Opaque;
                 };
+                if configuration != ts::TSQUERY_INPUT && Config::named(&configuration).is_none() {
+                    return JsonExpr::Opaque;
+                }
                 match f {
                     TextFunc::ToTsQuery => match ts::to_tsquery(&configuration, &text) {
                         Ok(q) => q,
@@ -1981,23 +1981,23 @@ pub fn text_leaf(expr: &crate::core::rql::expr::Expr) -> JsonExpr {
             },
         }
     };
-    fn tree(terms: ts::IndexTerms, simple: bool, stored: bool, columns: &[u32]) -> JsonExpr {
+    fn tree(terms: ts::IndexTerms, config: Config, stored: bool, columns: &[u32]) -> JsonExpr {
         match terms {
             ts::IndexTerms::Lexeme(lexeme) => JsonExpr::Leaf {
                 column: columns[0],
                 op: JsonOp::Lexeme {
-                    simple,
+                    config,
                     stored,
                     columns: columns.to_vec(),
                     item: jsonb::gin_lexeme_item(&lexeme),
                 },
             },
-            ts::IndexTerms::All(c) => JsonExpr::And(c.into_iter().map(|t| tree(t, simple, stored, columns)).collect()),
-            ts::IndexTerms::Any(c) => JsonExpr::Or(c.into_iter().map(|t| tree(t, simple, stored, columns)).collect()),
+            ts::IndexTerms::All(c) => JsonExpr::And(c.into_iter().map(|t| tree(t, config, stored, columns)).collect()),
+            ts::IndexTerms::Any(c) => JsonExpr::Or(c.into_iter().map(|t| tree(t, config, stored, columns)).collect()),
             ts::IndexTerms::Opaque => JsonExpr::Opaque,
         }
     }
-    tree(ts::index_terms(&query), simple, stored.is_some(), &columns)
+    tree(ts::index_terms(&query), config, stored.is_some(), &columns)
 }
 
 /// A string literal's text, through a cast (`'english'::regconfig`).
@@ -2074,7 +2074,7 @@ impl GinIndex {
             (JsonOp::Lexeme { stored: true, columns, .. }, Some(source)) => {
                 matches!(columns.as_slice(), [c] if source.keys_vector(*c))
             }
-            (JsonOp::Lexeme { simple, columns, .. }, Some(source)) => source.covers(*simple, columns),
+            (JsonOp::Lexeme { config, columns, .. }, Some(source)) => source.covers(*config, columns),
             // The caller matched the column (`TableIndexes::ask_order`).
             (JsonOp::Trigrams(_), Some(source)) => source.trigram,
             (JsonOp::Elements { .. }, Some(source)) => source.elements,
@@ -2958,7 +2958,7 @@ mod text_planning {
     fn lexeme(simple: bool, columns: &[u32], word: &str) -> JsonExpr {
         JsonExpr::Leaf {
             column: columns[0],
-            op: JsonOp::Lexeme { simple, stored: false, columns: columns.to_vec(), item: jsonb::gin_lexeme_item(word) },
+            op: JsonOp::Lexeme { config: Config::basic(simple), stored: false, columns: columns.to_vec(), item: jsonb::gin_lexeme_item(word) },
         }
     }
 
@@ -3011,13 +3011,13 @@ mod text_planning {
     fn a_text_index_answers_only_its_configuration_and_columns() {
         let decl = IndexDecl {
             name: "ft".into(),
-            method: crate::core::index::Method::GinTsvector { simple: false },
+            method: crate::core::index::Method::GinTsvector { config: Config::ENGLISH },
             unique: false,
             columns: vec![1, 2],
             is_deleted: false,
         };
-        let g = GinIndex::new_text_in(decl, TextSource { simple: false, columns: vec![1, 2], trigram: false, ann: false, stored_vector: false, elements: false }, None);
-        let ask = |simple: bool, columns: &[u32]| JsonOp::Lexeme { simple, stored: false, columns: columns.to_vec(), item: 1 };
+        let g = GinIndex::new_text_in(decl, TextSource { config: Config::ENGLISH, columns: vec![1, 2], trigram: false, ann: false, stored_vector: false, elements: false }, None);
+        let ask = |simple: bool, columns: &[u32]| JsonOp::Lexeme { config: Config::basic(simple), stored: false, columns: columns.to_vec(), item: 1 };
         assert!(g.answers(&ask(false, &[2])));
         assert!(g.answers(&ask(false, &[1, 2])));
         assert!(!g.answers(&ask(true, &[2])), "another configuration's lexemes");

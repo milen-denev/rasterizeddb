@@ -1,0 +1,91 @@
+//! Columnar analytics tables (`.claude/plans/columnar.md`).
+//!
+//! A columnar table keeps its rows column by column in immutable, compressed
+//! row groups. Everything here is our own code: no Arrow, Parquet or encoding
+//! crates (the user's rule, 2026-12-15).
+//!
+//! - [`bits`]: bit-packing and validity bitmaps.
+//! - [`types`]: how each storage type is held in a chunk (number, fixed bytes,
+//!   variable bytes).
+//! - [`chunk`]: one column of one row group, encoded the smallest way.
+//! - [`group`]: row groups and the manifest records that find, prune and
+//!   version them.
+//! - [`store`]: a table's row-group files, and the freeze that fills them.
+//!
+//! Built under the `columnar` Cargo feature, which is in `default` and costs
+//! nothing until a columnar table exists.
+
+pub mod bits;
+pub mod chunk;
+pub mod exec;
+pub mod group;
+pub mod sql;
+pub mod store;
+pub mod crdb;
+pub mod symbols;
+pub mod types;
+
+use crate::core::ledger_hooks::WriteKind;
+
+/// Refuses the writes a columnar table does not take yet. Rows are changed
+/// in the table's row files as in any table, and a change to rows a row group
+/// holds is noted beside it ([`store::note_changes`]); compaction drops the
+/// groups ([`store::unfreeze`]), and a later freeze makes them again. An
+/// ALTER either rewrites every row into new files, which start without
+/// groups, or changes the schema alone: a group names its columns by write
+/// order, so one added reads as NULL in it and one dropped is not asked for.
+/// Partitioning a columnar table, and moving versions between file sets, are
+/// refused until the groups can follow them.
+///
+/// A column-only table (`only`) takes new rows and gives all of them up at
+/// once; the rest is refused: no row of it is in a place an UPDATE, or an
+/// ALTER that rewrites rows, would find it.
+pub fn admit(table: &str, only: bool, write: &WriteKind<'_>) -> Result<(), String> {
+    if only {
+        let what = match write {
+            WriteKind::Update => "UPDATE".to_string(),
+            WriteKind::InsertOnConflict => "INSERT … ON CONFLICT".to_string(),
+            // A column added with no value for the rows there are changes
+            // the schema alone: a row group without it reads NULL.
+            WriteKind::Alter(clause) if !(clause.starts_with("RENAME") || matches!(*clause, "NO-OP" | "ADD COLUMN NULL" | "SET ACCESS METHOD")) => {
+                format!("ALTER TABLE … {clause}")
+            }
+            _ => String::new(),
+        };
+        if !what.is_empty() {
+            return Err(format!(
+                "0A000: {what} is not supported on column-only table \"{table}\": its rows are loaded, read by queries, and deleted all at once"
+            ));
+        }
+    }
+    let what = match write {
+        WriteKind::Insert
+        | WriteKind::InsertOnConflict
+        | WriteKind::Update
+        | WriteKind::Delete
+        | WriteKind::Truncate
+        | WriteKind::Maintenance
+        | WriteKind::Drop
+        | WriteKind::Rewind
+        | WriteKind::Other(_) => return Ok(()),
+        WriteKind::Alter(clause) if !clause.eq_ignore_ascii_case("PARTITION BY") => return Ok(()),
+        WriteKind::Alter(clause) => format!("ALTER TABLE … {clause}"),
+        WriteKind::RawVersion | WriteKind::Move => "moving row versions".to_string(),
+    };
+    Err(format!("0A000: {what} is not supported on columnar table \"{table}\" yet"))
+}
+
+/// Freezes the settled rows of `name` after a load committed, when it is a
+/// columnar table. A failure is logged, never the load's: the rows are
+/// committed in the row files and the next freeze takes them.
+pub async fn freeze_after_load(database: &crate::core::database::Database, name: &str) {
+    let Some(crate::core::database::relation::Relation::Plain(table)) = database.relation(name) else {
+        return;
+    };
+    if !table.schema.special.is_columnar() {
+        return;
+    }
+    if let Err(e) = store::freeze(&table, false).await {
+        log::error!("columnar: freezing {name} failed: {e}");
+    }
+}

@@ -465,6 +465,8 @@ pub struct Shared {
     pub schema_epoch: AtomicU64,
     pub draining: AtomicBool,
     pub sessions: AtomicUsize,
+    /// Large client messages and batches in memory now (`large_message_memory`).
+    pub large: Arc<crate::pg::LargeMemory>,
     /// Transactions open under a global id (`rdb.global_txn`): the only
     /// ones the deadlock detector can follow, so it asks the shards
     /// nothing while there are none.

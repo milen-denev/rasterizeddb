@@ -309,6 +309,11 @@ where
                     return Err(format!("policy \"{name}\" for table \"{table}\" does not exist"));
                 };
                 if let Some(roles) = roles {
+                    for role in roles.iter().filter(|r| *r != "public") {
+                        if !role_exists(database, role, tx).await {
+                            return Err(format!("role \"{role}\" does not exist"));
+                        }
+                    }
                     policy.roles = roles;
                 }
                 if using.is_some() {
@@ -388,6 +393,9 @@ where
                     && !admin
                     && tables.iter().any(|(key, _)| privs.iter().any(|p| !privileges::may_grant(&rows, &me, key, p)))
                 {
+                    for (_, shown) in &tables {
+                        crate::core::notice::push("WARNING", "01007", format!("no privileges were granted for \"{shown}\""));
+                    }
                     return Ok("GRANT");
                 }
                 for (table, shown) in &tables {
@@ -455,6 +463,9 @@ where
                     && !admin
                     && tables.iter().any(|(key, _)| privs.iter().any(|p| !privileges::may_grant(&rows, &me, key, p)))
                 {
+                    for (_, shown) in &tables {
+                        crate::core::notice::push("WARNING", "01006", format!("no privileges could be revoked for \"{shown}\""));
+                    }
                     return Ok("REVOKE");
                 }
                 for (table, shown) in &tables {
@@ -633,18 +644,30 @@ where
                 }
                 Ok("ALTER DEFAULT PRIVILEGES")
             }
-            PrivilegeStatement::OwnerTo { relation, owner, tag } => {
+            PrivilegeStatement::OwnerTo { mut relation, owner, tag } => {
+                // A database keeps its owner in its own ACL.
+                let of_database = match relation.strip_prefix(privileges::DATABASE_KEY).and_then(|r| r.strip_prefix(':')) {
+                    Some(name) if name != database.name => {
+                        return Err(fail("0A000", format!("the owner of database \"{name}\" is changed connected to it")));
+                    }
+                    Some(_) => true,
+                    None => false,
+                };
+                if of_database {
+                    relation = privileges::DATABASE_KEY.to_string();
+                }
                 let broker_object = broker_object_exists(database, &relation);
                 // `topic orders`, `exchange events`, or `table t`.
                 let schema = relation == privileges::SCHEMA_KEY;
                 let shown = match relation.strip_prefix('@').and_then(|k| k.split_once(':')) {
                     Some((kind, name)) if broker_object.is_some() || schema => format!("{kind} {name}"),
+                    _ if of_database => format!("database {}", database.name),
                     _ => format!("table {relation}"),
                 };
                 if broker_object == Some(false) {
                     return Err(fail("42704", format!("{shown} does not exist")));
                 }
-                if broker_object.is_none() && !schema && !relation_exists(database, &relation, tx).await {
+                if broker_object.is_none() && !schema && !of_database && !relation_exists(database, &relation, tx).await {
                     return Err(fail("42P01", format!("relation \"{relation}\" does not exist")));
                 }
                 if !role_exists(database, &owner, tx).await || owner == "public" {
@@ -770,6 +793,8 @@ where
                         let defaults = format!("relation = {}", crate::auth::quote(&relation));
                         privileges::delete_where(database, &defaults, tx).await.map_err(|e| fail("XX000", e))?;
                     }
+                    // Out of the policies that name it, as PostgreSQL does.
+                    crate::core::rql::policies::forget_role(database, r, tx).await.map_err(|e| fail("XX000", e))?;
                 }
                 Ok("DROP OWNED")
             }
@@ -796,7 +821,10 @@ pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: 
     if state.principal.may_administer() {
         return None;
     }
-    check_role(database, state.principal.name.as_str(), state.current_tx(), stmt).await
+    // What this session made for itself is its own, though the catalogue has
+    // no owner for it.
+    let own: Vec<&str> = state.own_tables.iter().chain(state.temp_tables.iter().map(|t| &t.real)).map(String::as_str).collect();
+    check_reading(database, state.principal.name.as_str(), state.current_tx(), stmt, &state.policy_reads, &own).await
 }
 
 /// The refusal of a `CREATE` of a schema object by a role that may not
@@ -905,6 +933,28 @@ pub(crate) async fn check_role(
     tx: Option<crate::core::mvcc::transaction::TxId>,
     stmt: &str,
 ) -> Option<(&'static str, String)> {
+    let none = std::collections::HashSet::new();
+    check_reading(database, me, tx, stmt, &none, &[]).await
+}
+
+/// [`check_role`], but for the reads of the relations in `asked`: those a
+/// row security policy put in the statement, asked for when it did. `me`
+/// owns the tables `own` besides those the catalogue says it does.
+async fn check_reading(
+    database: &Arc<Database>,
+    me: &str,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
+    stmt: &str,
+    asked: &std::collections::HashSet<String>,
+    own: &[&str],
+) -> Option<(&'static str, String)> {
+    // A name the scan below reads otherwise than the parsers do (a space
+    // that is not ASCII) would be asked about as no relation at all.
+    if !stmt.is_ascii()
+        && let Some(problem) = crate::core::rql::lock_set::unclosed(stmt, false)
+    {
+        return Some(("42601", problem));
+    }
     // Its first words decide what is checked below, so a leading note must
     // not hide them.
     let stmt = crate::core::sql_scan::after_leading_comments(stmt);
@@ -919,6 +969,20 @@ pub(crate) async fn check_role(
     let rows = match privileges::load_shared(database, tx).await {
         Ok(rows) => rows,
         Err(e) => return Some(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
+    };
+    let with_own: Vec<AclRow>;
+    let rows: &[AclRow] = if own.is_empty() {
+        &rows
+    } else {
+        let owned = own.iter().map(|name| AclRow {
+            relation: name.to_string(),
+            grantee: me.to_string(),
+            privilege: "OWNER".into(),
+            grantor: me.to_string(),
+            grantable: false,
+        });
+        with_own = rows.iter().cloned().chain(owned).collect();
+        &with_own
     };
     // Indexes, triggers and the non-relation objects (roles plan R1).
     if let Some(refusal) = object_ddl_refusal(database, &rows, me, stmt, tx).await {
@@ -986,6 +1050,9 @@ pub(crate) async fn check_role(
         } else {
             written_as(stmt, r.span.start).unwrap_or(write)
         };
+        if privilege == "SELECT" && asked.contains(&r.name) {
+            continue;
+        }
         // A locking read needs UPDATE besides SELECT, as in PostgreSQL.
         if privilege == "SELECT" && locking && !privileges::allows(&rows, me, &r.name, "UPDATE") {
             return Some(("42501", format!("permission denied for table {}", r.name)));
@@ -1158,7 +1225,7 @@ pub(super) async fn object_ddl_gate(database: &Arc<Database>, state: &SessionSta
     let kind_at = if head.get(1).is_some_and(|w| w == "OR") { 3 } else { 1 };
     let names_one = matches!(head.first().map(String::as_str), Some("CREATE" | "ALTER" | "DROP"))
         && matches!(head.get(kind_at).map(String::as_str), Some("FUNCTION" | "PROCEDURE" | "TYPE" | "DOMAIN" | "TRIGGER"));
-    if !names_one || state.view_internal {
+    if !names_one || !state.role_rights() {
         return None;
     }
     let tx = state.current_tx();
@@ -1387,11 +1454,24 @@ fn view_owner_refusal<'a>(
 /// (`view_owner_refusal`). Run after the caller's check, which did not see
 /// these bodies (`functions::inline_calls` with `invokers_only`).
 pub(super) async fn definer_refusal(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(&'static str, String)> {
-    use crate::core::rql::functions;
-    if state.principal.may_administer() || !functions::may_call_a_routine(database, stmt).await {
+    if state.principal.may_administer() {
         return None;
     }
-    let tx = state.current_tx();
+    definer_refusal_of(database, state.principal.name.as_str(), state.current_tx(), stmt).await
+}
+
+/// [`definer_refusal`] for `me`, a role that does not administer: what a
+/// policy's expression is asked as well (`policies::context`).
+pub(crate) async fn definer_refusal_of(
+    database: &Arc<Database>,
+    me: &str,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
+    stmt: &str,
+) -> Option<(&'static str, String)> {
+    use crate::core::rql::functions;
+    if !functions::may_call_a_routine(database, stmt).await {
+        return None;
+    }
     let rows = match privileges::load_shared(database, tx).await {
         Ok(rows) => rows,
         Err(e) => return Some(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
@@ -1399,7 +1479,6 @@ pub(super) async fn definer_refusal(database: &Arc<Database>, state: &SessionSta
     if !rows.iter().any(|r| r.privilege == privileges::DEFINER) {
         return None;
     }
-    let me = state.principal.name.as_str();
     for name in functions::called_routines(database, stmt) {
         let key = format!("@function:{name}");
         if !privileges::is_definer(&rows, &key) {
@@ -1423,6 +1502,8 @@ pub(super) async fn definer_refusal(database: &Arc<Database>, state: &SessionSta
                 Ok(text) => text.unwrap_or(routine.body.clone()),
                 Err((code, message)) => return Some((code, message)),
             };
+            // (`TABLE t` as the SELECT it is, or it named no relation.)
+            let body = crate::core::sql_scan::statement_shorthands(&body);
             for r in crate::core::rql::lock_set::relation_references(&body) {
                 if r.name.starts_with("__") || !relation_exists(database, &r.name, tx).await {
                     continue;

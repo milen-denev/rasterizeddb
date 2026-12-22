@@ -39,7 +39,7 @@ session_pool = 8
 # for (0 = unlimited); each database's own come from the configuration API.
 database_max_sessions = 0
 database_max_in_flight = 0
-database_in_flight_wait_ms = 5000
+database_in_flight_wait_ms = 30000
 
 # The operator's endpoints. compose.yaml publishes them on the host's
 # loopback only.

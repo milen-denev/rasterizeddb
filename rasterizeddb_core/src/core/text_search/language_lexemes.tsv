@@ -1,0 +1,28 @@
+# configuration, document, to_tsvector: see languages.rs
+arabic	الكتب الجديدة في المكتبات	'جديد':2 'في':3 'كتب':1 'مكتب':4
+armenian	գրքերը նոր տներում	'գրքերը':1 'նոր':2 'տներ':3
+basque	etxeetan liburuak irakurtzen	'etxe':1 'irakur':3 'liburu':2
+catalan	els llibres nous de l'escola	'de':4 'el':1 'esc':6 'l':5 'llibr':2 'nous':3
+danish	husene og bøgerne blev solgt	'bøg':3 'hus':1 'solg':5
+dutch	de huizen en de boeken werden verkocht	'boek':5 'huiz':2 'verkocht':7 'werd':6
+finnish	talojen kirjat olivat myynnissä	'kirj':2 'myyn':4 'talo':1
+french	les maisons étaient vendues à l'école	'le':1 'maison':2 'vendu':4 'écol':7
+german	die Häuser und die Bücher wurden verkauft	'buch':5 'haus':2 'verkauft':7 'wurd':6
+greek	τα ΒΙΒΛΙΑ και τα σπίτια πωλήθηκαν	'βιβλ':2 'κα':3 'πωλ':6 'σπιτ':5 'τα':1,4
+hindi	स्कूल की किताबें और databases	'databas':5 'और':4 'क':2 'किताब':3 'स्कूल':1
+hungarian	a házak és a könyvek eladva	'eladv':6 'ház':2 'könyv':5
+indonesian	buku-buku dibacakan di perpustakaan	'baca':3 'buku':1,2 'di':4 'pustaka':5
+irish	na leabhair sna tithe nua	'leabhair':2 'na':1 'nua':5 'sna':3 'tithe':4
+italian	le case e i libri dell'amica	'amic':7 'cas':2 'libr':5
+lithuanian	namai ir knygos buvo parduoti	'buv':4 'ir':2 'knyg':3 'nam':1 'pard':5
+nepali	किताबहरू र घरहरू	'किताब':1 'घर':3
+norwegian	husene og bøkene ble solgt	'bøk':3 'hus':1 'solgt':5
+portuguese	as casas e os livros foram vendidos	'cas':2 'livr':5 'vend':7
+romanian	casele și cărțile au fost vândute	'au':4 'cas':1 'cărț':3 'fost':5 'vândut':6 'și':2
+russian	дома и книги были проданы running	'run':6 'дом':1 'книг':3 'прода':5
+serbian	куће и књиге су продате	'i':2 'knjig':3 'kuć':1 'proda':5 'su':4
+spanish	las casas y los libros fueron vendidos	'cas':2 'libr':5 'vend':7
+swedish	husen och böckerna såldes	'böck':3 'hus':1 'såld':4
+tamil	வீடுகள் மற்றும் புத்தகங்கள்	'புத்தகம்':3 'ம':2 'வீடு':1
+turkish	evler ve kitaplar İstanbul'da satıldı	'ev':1 'istanbul':4 'kitap':3 'satıl':6
+yiddish	די הײַזער און די ביכער	'אונ':3 'ביכ':5 'די':1,4 'הײז':2

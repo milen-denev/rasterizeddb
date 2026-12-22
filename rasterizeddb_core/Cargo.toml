@@ -1,6 +1,6 @@
 [package]
 name = "rasterizeddb_core"
-version = "1.2.8"
+version = "1.2.9"
 edition = "2024"
 repository = "https://github.com/milen-denev/rasterizeddb"
 license = "GPL-3.0-only"
@@ -57,6 +57,14 @@ aho-corasick = "1"
 # Collation keys (`core::rql::collation`): canonical decomposition and
 # combining marks. Already in the tree through `url`/`idna`.
 unicode-normalization = "0.1"
+# Snowball's generated stemmers for the text search languages other than
+# `english`. Exactly this version: another may stem a word otherwise, and a
+# persisted full-text index holds the stems (`text_search::languages`).
+frostem = { version = "=2.20261213.1", default-features = false, features = [
+  "arabic", "armenian", "basque", "catalan", "danish", "dutch_porter", "finnish", "french", "german", "greek",
+  "hindi", "hungarian", "indonesian", "irish", "italian", "lithuanian", "nepali", "norwegian", "portuguese",
+  "romanian", "russian", "serbian", "spanish", "swedish", "tamil", "turkish", "yiddish",
+] }
 # NUMERIC exp/ln/log/power (`rql::pg_numeric_math`): their working precision
 # runs past an i128 before the result is rounded back into one.
 num-bigint = "0.5.1"
@@ -77,7 +85,7 @@ dashmap = "6.2"
 # `--log-level trace` in a release build shows at most debug.
 log = { version = "0.4", features = ["release_max_level_debug"] }
 libmimalloc-sys = "0.1"
-rastcp = { path = "../rastcp", version = "1.0.5" }
+rastcp = { path = "../rastcp", version = "1.0.6" }
 env_logger = "0.11"
 crc = "3.4"
 # CRC-32/ISO-HDLC with PCLMULQDQ: the WAL, replication log, backup archives and
@@ -96,6 +104,7 @@ crossbeam-utils = "0.8"
 libc = "0.2"
 clap = { version = "4.6", features = ["derive"] }
 kanal = "0.1"
+async-channel = "2.5.0"
 rclite = "0.4.2"
 opool = "0.2.0"
 cacheguard = "0.1.0"
@@ -211,7 +220,7 @@ name = "kv_table_bench"
 required-features = ["kv_storage"]
 
 [features]
-default = ["memory_pool_reuse", "replication_compression", "s3_backup", "pg_import", "storage_pools", "kv_storage", "kv_storage_s3", "query_stats", "kv_cache", "persistent_indexes", "mysql_wire", "mssql_wire", "db_branching", "storage_compression", "tde", "sharding", "broker", "broker_kafka", "broker_amqp", "broker_mqtt", "ops_http", "replication_certified", "vector", "logical_replication", "search", "semantic", "js_functions"]
+default = ["memory_pool_reuse", "replication_compression", "s3_backup", "pg_import", "storage_pools", "kv_storage", "kv_storage_s3", "query_stats", "kv_cache", "persistent_indexes", "mysql_wire", "mssql_wire", "db_branching", "storage_compression", "tde", "sharding", "broker", "broker_kafka", "broker_amqp", "broker_mqtt", "ops_http", "replication_certified", "vector", "logical_replication", "search", "semantic", "js_functions", "columnar"]
 enable_long_row = []
 
 # PREVIEW. Scalar functions written in JavaScript (src/core/js): `CREATE
@@ -221,6 +230,12 @@ enable_long_row = []
 # while this is a preview) must be on to create or call one. Without the
 # feature the language is refused as before and the engine is not built.
 js_functions = ["dep:rquickjs"]
+# Columnar analytics tables (src/core/columnar, plan .claude/plans/columnar.md):
+# `CREATE TABLE … USING columnar`, rows kept column by column in compressed,
+# immutable row groups. All encodings are our own code. In the default list
+# and dormant: nothing runs until a columnar table exists. A build without
+# the feature refuses to open one. No crate of its own.
+columnar = ["dep:zstd"]
 
 # Vector search (src/core/vector.rs): pgvector's `vector` type, distance
 # operators and `USING hnsw` / `USING ivfflat` indexes, read by a rewrite of the

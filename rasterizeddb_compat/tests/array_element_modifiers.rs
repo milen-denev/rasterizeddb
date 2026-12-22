@@ -77,7 +77,7 @@ async fn each_element_is_held_to_the_columns_element_modifier() {
 #[tokio::test(flavor = "multi_thread")]
 async fn an_element_the_modifier_cannot_hold_is_refused() {
     let (_s, pool) = server().await;
-    let overflow = "numeric field overflow: a field with precision 5, scale 2 must round to an absolute value less than 10^3";
+    let overflow = "numeric field overflow";
     let cases: &[(&str, &str, &str)] = &[
         ("INSERT INTO v (id, a) VALUES (2, '{abcd}')", "22001", "value too long for type character varying(3)"),
         ("INSERT INTO v (id, c) VALUES (3, '{1234.5}')", "22003", overflow),

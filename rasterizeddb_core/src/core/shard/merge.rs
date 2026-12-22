@@ -41,6 +41,8 @@ const T_COLLECT: u8 = 9;
 const T_BOOLS: u8 = 10;
 const T_VECTOR_SUM: u8 = 11;
 const T_HELD: u8 = 12;
+const T_WIDE_SUM: u8 = 13;
+const T_WIDE_MOMENTS: u8 = 14;
 
 /// The refusal for a partial that does not fit the coordinator's plan.
 fn mismatch(what: &str) -> String {
@@ -64,6 +66,19 @@ pub(crate) fn encode_acc(acc: &Acc, out: &mut Vec<u8>) {
             put_u32(out, *dscale);
             out.push(*track_dscale as u8);
             out.push(*own_scale as u8);
+            put_u32(out, *base);
+        }
+        Acc::WideMoments { n, sum, sum_sq, declared } => {
+            out.push(T_WIDE_MOMENTS);
+            put_i64(out, *n);
+            put_bytes(out, &sum.to_cell());
+            put_bytes(out, &sum_sq.to_cell());
+            put_u32(out, declared.map_or(u32::MAX, |d| d));
+        }
+        Acc::WideSum { total, n, base } => {
+            out.push(T_WIDE_SUM);
+            put_bytes(out, &total.to_cell());
+            put_i64(out, *n);
             put_u32(out, *base);
         }
         Acc::FloatSum { total, n } => {
@@ -176,8 +191,30 @@ pub(crate) fn encode_acc(acc: &Acc, out: &mut Vec<u8>) {
 /// disagree with the template's.
 pub(crate) fn decode_acc(template: &Acc, r: &mut Reader<'_>) -> Result<Acc, String> {
     let tag = r.u8()?;
+    // A NUMERIC sum a shard took past 38 digits: wide whatever the plan's
+    // accumulator, which merges with it.
+    if tag == T_WIDE_SUM && matches!(template, Acc::ExactSum { .. } | Acc::WideSum { .. }) {
+        let cell = r.bytes()?;
+        let total = crate::core::rql::wide_numeric::WideNum::from_wide_cell(&cell)
+            .or_else(|| crate::core::rql::wide_numeric::read_cell(&cell, None).map(|v| v.wide()))
+            .ok_or_else(|| mismatch("a wide sum could not be read"))?;
+        let n = r.i64()?;
+        let base = r.u32()?;
+        return Ok(Acc::WideSum { total, n, base });
+    }
+    if tag == T_WIDE_MOMENTS && matches!(template, Acc::Moments { .. } | Acc::WideMoments { .. }) {
+        let n = r.i64()?;
+        let read = |cell: Vec<u8>| {
+            crate::core::rql::wide_numeric::read_cell(&cell, None).map(|v| v.wide()).ok_or_else(|| mismatch("wide moments could not be read"))
+        };
+        let sum = read(r.bytes()?)?;
+        let sum_sq = read(r.bytes()?)?;
+        let declared = Some(r.u32()?).filter(|d| *d != u32::MAX);
+        return Ok(Acc::WideMoments { n, sum, sum_sq, declared });
+    }
     let mut acc = template.clone();
     match &mut acc {
+        Acc::WideSum { .. } | Acc::WideMoments { .. } => return Err(mismatch("a wide accumulator where the plan has none")),
         Acc::Count(n) => {
             expect(tag, T_COUNT)?;
             *n = r.i64()?;
