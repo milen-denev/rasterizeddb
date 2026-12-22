@@ -197,3 +197,41 @@ async fn list_and_bucket_partitions_take_only_their_own_rows() {
     }
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM b").await, "23");
 }
+
+/// A generated column is no partition key, as in PostgreSQL: a row's
+/// partition is chosen before the value is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_generated_column_is_no_partition_key() {
+    use crate::core::rql::declared_partitions::{Strategy, store_parent};
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE q (a INT, b INT GENERATED ALWAYS AS (a * 2) STORED) PARTITION BY RANGE (b)",
+        "CREATE TABLE q (a INT, b INT GENERATED ALWAYS AS (a * 2) STORED) PARTITION BY LIST (b)",
+        "CREATE ANALYTICS TABLE q (ts TIMESTAMPTZ NOT NULL, a INT, b INT GENERATED ALWAYS AS (a * 2) STORED) WITH (partition_by = 'b')",
+    ] {
+        let e = failed(&db, &mut s, sql).await;
+        assert!(e.contains("42P17") && e.contains("cannot use generated column in partition key"), "{sql}: {e}");
+        assert_eq!(one(&db, &mut s, "SELECT count(*) FROM pg_class WHERE relname = 'q'").await, "0", "{sql}");
+    }
+    // Any other column may be one.
+    ok(&db, &mut s, "CREATE TABLE q (a INT, b INT GENERATED ALWAYS AS (a * 2) STORED) PARTITION BY RANGE (a)").await;
+    ok(&db, &mut s, "CREATE TABLE q_1 PARTITION OF q FOR VALUES FROM (0) TO (10)").await;
+    ok(&db, &mut s, "CREATE TABLE q_2 PARTITION OF q FOR VALUES FROM (10) TO (20)").await;
+    ok(&db, &mut s, "INSERT INTO q (a) VALUES (5), (15)").await;
+    assert_eq!(lines(&db, &mut s, "SELECT a, b FROM q WHERE a = 15").await, "15|30");
+    assert_eq!(lines(&db, &mut s, "SELECT a, b FROM q_1").await, "5|10");
+
+    // One made before that was refused, whose rows are in its default
+    // partition: read, not looked for where the key says.
+    let table = "CREATE TABLE old (a INT, b INT GENERATED ALWAYS AS (a * 2) STORED)";
+    ok(&db, &mut s, table).await;
+    store_parent(&db, "old", Strategy::Range, &["b".to_string()], &[table.to_string()], None, None).await.unwrap();
+    ok(&db, &mut s, "CREATE TABLE old_1 PARTITION OF old FOR VALUES FROM (0) TO (100)").await;
+    ok(&db, &mut s, "CREATE TABLE old_d PARTITION OF old DEFAULT").await;
+    ok(&db, &mut s, "INSERT INTO old (a) VALUES (5), (6), (70)").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM old").await, "3");
+    assert_eq!(lines(&db, &mut s, "SELECT a FROM old WHERE b = 10").await, "5");
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM old WHERE b < 100").await, "2");
+    assert_eq!(lines(&db, &mut s, "SELECT b FROM old ORDER BY b LIMIT 2").await, "10 12");
+}

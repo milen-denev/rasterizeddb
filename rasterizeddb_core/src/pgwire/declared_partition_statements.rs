@@ -63,6 +63,11 @@ impl Loaded {
         self.parent.partitions.iter().map(|p| p.name.clone()).collect()
     }
 
+    /// Whether `column` is a generated one, as no new table's key is.
+    fn generated_key(&self, column: &str) -> bool {
+        self.schema.generated.iter().any(|g| !g.is_deleted && g.column.eq_ignore_ascii_case(column))
+    }
+
     /// The key columns, quoted: what a condition over the partitions' own
     /// columns names.
     fn quoted_keys(&self) -> Vec<String> {
@@ -636,6 +641,10 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                 let Some(column) = field(&fields, key) else {
                     return Ok(Err(refuse("42703", format!("column \"{key}\" named in partition key does not exist"))));
                 };
+                // A row is placed before its generated values are computed.
+                if dp::generated_key(database, &name, std::slice::from_ref(key)).is_some() {
+                    return Ok(Err(refuse("42P17", format!("cannot use generated column in partition key: \"{key}\" is a generated column"))));
+                }
                 let Some(kind) = Kind::of(column) else {
                     return Ok(Err(refuse(
                         "0A000",
@@ -1493,6 +1502,11 @@ fn constraints(loaded: &Loaded, conjuncts: &[lock_set::KeyConjunct]) -> Vec<KeyC
         .filter_map(|c| {
             let at = loaded.parent.keys.iter().position(|k| c.column.eq_ignore_ascii_case(k))?;
             let kind = loaded.kinds[at];
+            // Its rows were placed without the value (a table made before
+            // such a key was refused): they may be in any partition.
+            if loaded.generated_key(c.column.as_str()) {
+                return None;
+            }
             if !(kind.ordered() || c.op == "=") {
                 return None;
             }
@@ -2142,7 +2156,7 @@ fn plan_into(
 /// nothing moved, for any other (a `DEFAULT` holds keys from anywhere).
 fn in_key_order<'a>(loaded: &'a Loaded, partitions: &mut [&Partition]) -> Option<&'a str> {
     let ([key], [kind]) = (loaded.parent.keys.as_slice(), loaded.kinds.as_slice()) else { return None };
-    if !kind.ordered() || !partitions.iter().all(|p| matches!(p.bound, Bound::Range { .. })) {
+    if !kind.ordered() || loaded.generated_key(key) || !partitions.iter().all(|p| matches!(p.bound, Bound::Range { .. })) {
         return None;
     }
     partitions.sort_by(|a, b| match (&a.bound, &b.bound) {

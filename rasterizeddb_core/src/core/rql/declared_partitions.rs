@@ -157,10 +157,27 @@ pub async fn may_name_a_parent(database: &Arc<Database>, sql: &str) -> bool {
             }
             if first {
                 registry.loaded_at.store(now, Ordering::Release);
+                warn_of_generated_keys(database).await;
             }
         }
     }
     registry.mentioned_in(sql)
+}
+
+/// Says which tables were made with a generated column as their key, before
+/// that was refused: a row is placed before the value is computed, so all of
+/// them are in the default partition and a query reads every partition.
+async fn warn_of_generated_keys(database: &Arc<Database>) {
+    let sql = format!("SELECT name, key_column FROM {PART_TABLE} WHERE parent = ''");
+    for row in rows(database, &sql, None).await.unwrap_or_default() {
+        let [name, keys] = row.as_slice() else { continue };
+        if let Some(key) = generated_key(database, name, &split_keys(keys)) {
+            log::warn!(
+                "the partitioned table \"{name}\" has the generated column \"{key}\" as its key: its rows are all in its \
+                 default partition, and every query reads all its partitions; make it again with a key that is not generated"
+            );
+        }
+    }
 }
 
 /// [`may_name_a_parent`] for a caller that cannot read the catalogue or
