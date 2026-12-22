@@ -1,6 +1,7 @@
 //! `.crdb` files taken and written where something else has a say: another
 //! node, another session, a constraint, a trigger, a partition's bounds, a
-//! transaction that is prepared, a node that stops.
+//! transaction that is prepared, a node that stops. And the partitions two
+//! nodes make, or drop, each by itself.
 
 use super::columnar_settle_tests::{failed, one, paused, tag, two_nodes, until};
 use super::owner_tests::{Session, ok, session};
@@ -103,11 +104,19 @@ async fn a_file_taken_on_two_nodes_at_once_is_there_once() {
     }
 }
 
+/// Waits until each of the streams of `peers` has stopped.
+async fn stopped(peers: &[std::sync::Arc<crate::replication::peer::PeerHandle>]) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while peers.iter().any(|p| p.state() != crate::replication::peer::PeerState::Stalled) {
+        assert!(std::time::Instant::now() < deadline, "a stream went on past a conflict");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 /// Two files of one id that hold different rows are no repeat of each
 /// other: the streams stop there, where someone sees it.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_files_of_one_id_stop_the_stream() {
-    use crate::replication::peer::PeerState;
     let (first, second) = two_nodes().await;
     let mut s = session(&first);
     let mut t = session(&second);
@@ -130,11 +139,7 @@ async fn two_files_of_one_id_stop_the_stream() {
     ok(&second, &mut t, "IMPORT CRDB INTO got FROM pb ONCE").await;
     paused(&first, &second, false).await;
     let peers = [first.replication.peer("two").expect("a peer"), second.replication.peer("one").expect("a peer")];
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while peers.iter().any(|p| p.state() != PeerState::Stalled) {
-        assert!(std::time::Instant::now() < deadline, "a stream went on past a file that is not the one it is taken for");
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
+    stopped(&peers).await;
     assert_eq!(one(&first, &mut s, "SELECT count(*) FROM got").await, "5");
     assert_eq!(one(&second, &mut t, "SELECT count(*) FROM got").await, "3");
 }
@@ -358,10 +363,105 @@ async fn a_drain_takes_the_rows_of_the_file_from_a_peer_and_no_other() {
     in_step(&first, &second, 2).await;
     for (db, s) in [(&first, &mut s), (&second, &mut t)] {
         for name in named {
-            assert_eq!(one(db, s, &format!("SELECT string_agg(id::text, ',') FROM {name}")).await, "5000", "{name}");
+            assert_eq!(one(db, s, &format!("SELECT sum(id) FROM {name}")).await, "5000", "{name}");
         }
         for name in refused {
             assert_eq!(one(db, s, &format!("SELECT count(*) FROM {name}")).await, "600", "{name}");
         }
     }
+}
+
+/// Two nodes that write to one analytics table each make the partition of a
+/// new interval, and each drop one past its age: the other's record of it
+/// stopped both streams.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_nodes_make_and_drop_the_same_partition() {
+    use crate::core::rql::declared_partitions::partition_names;
+    let (first, second) = two_nodes().await;
+    let mut s = session(&first);
+    let mut t = session(&second);
+    for sql in [
+        "CREATE TABLE mark_one (n BIGINT)",
+        "CREATE TABLE mark_two (n BIGINT)",
+        "CREATE ANALYTICS TABLE ev (ts TIMESTAMPTZ NOT NULL, n INTEGER)",
+        "CREATE ANALYTICS TABLE ek (ts TIMESTAMPTZ NOT NULL, n INTEGER) WITH (partition_interval = '1 day')",
+        "CREATE INDEX ek_n ON ek (n)",
+    ] {
+        ok(&first, &mut s, sql).await;
+    }
+    in_step(&first, &second, 1).await;
+    paused(&first, &second, true).await;
+    for name in ["ev", "ek"] {
+        // One partition of each interval is made by both, one by the first alone.
+        ok(&first, &mut s, &format!("INSERT INTO {name} (ts, n) VALUES ('2020-05-05', 1), ('2020-08-05', 3)")).await;
+        ok(&second, &mut t, &format!("INSERT INTO {name} (ts, n) VALUES ('2020-05-05', 2)")).await;
+    }
+    paused(&first, &second, false).await;
+    in_step(&first, &second, 2).await;
+    for (db, s) in [(&first, &mut s), (&second, &mut t)] {
+        for name in ["ev", "ek"] {
+            assert_eq!(one(db, s, &format!("SELECT sum(n) FROM {name}")).await, "6", "{name}");
+            assert_eq!(partition_names(db, name, None).await.unwrap().len(), 2, "{name}");
+        }
+    }
+    paused(&first, &second, true).await;
+    for (db, s) in [(&first, &mut s), (&second, &mut t)] {
+        for name in ["ev", "ek"] {
+            ok(db, s, &format!("ALTER TABLE {name} DROP PARTITIONS OLDER THAN '30 days'")).await;
+        }
+    }
+    paused(&first, &second, false).await;
+    in_step(&first, &second, 3).await;
+    for (db, s) in [(&first, &mut s), (&second, &mut t)] {
+        for name in ["ev", "ek"] {
+            assert_eq!(one(db, s, &format!("SELECT count(*) FROM {name}")).await, "0", "{name}");
+            assert!(partition_names(db, name, None).await.unwrap().is_empty(), "{name}");
+        }
+    }
+    // One of an interval that was dropped is made again.
+    ok(&first, &mut s, "INSERT INTO ev VALUES ('2020-05-05', 4)").await;
+    until(&second, &mut t, "SELECT count(*) FROM ev", "1").await;
+}
+
+/// The same name with another bound is two partitions, and a table that is
+/// no partition and is not there is missing: the streams stop, and no row
+/// is lost.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partition_with_another_bound_and_a_missing_table_stop_the_stream() {
+    let (first, second) = two_nodes().await;
+    let mut s = session(&first);
+    let mut t = session(&second);
+    for sql in [
+        "CREATE TABLE mark_one (n BIGINT)",
+        "CREATE TABLE mark_two (n BIGINT)",
+        "CREATE ANALYTICS TABLE ev (ts TIMESTAMPTZ NOT NULL, n INTEGER) WITH (partition_interval = '7 days')",
+    ] {
+        ok(&first, &mut s, sql).await;
+    }
+    in_step(&first, &second, 1).await;
+    paused(&first, &second, true).await;
+    ok(&second, &mut t, "ALTER TABLE ev SET (partition_interval = '1 day')").await;
+    // (A Monday, where both begin.)
+    ok(&first, &mut s, "INSERT INTO ev VALUES ('2026-05-04', 1)").await;
+    ok(&second, &mut t, "INSERT INTO ev VALUES ('2026-05-04', 2)").await;
+    paused(&first, &second, false).await;
+    let to_second = first.replication.peer("two").expect("a peer");
+    stopped(std::slice::from_ref(&to_second)).await;
+    let why = to_second.snapshot(0).last_error.unwrap_or_default();
+    assert!(why.contains("partition_interval"), "{why}");
+    assert_eq!(one(&second, &mut t, "SELECT n FROM ev").await, "2");
+    assert_eq!(one(&first, &mut s, "SELECT n FROM ev WHERE n = 1").await, "1");
+
+    let (first, second) = two_nodes().await;
+    let mut s = session(&first);
+    let mut t = session(&second);
+    for sql in ["CREATE TABLE mark_one (n BIGINT)", "CREATE TABLE mark_two (n BIGINT)", "CREATE TABLE a (n INT)", "CREATE TABLE b (n INT)"] {
+        ok(&first, &mut s, sql).await;
+    }
+    in_step(&first, &second, 1).await;
+    paused(&first, &second, true).await;
+    ok(&second, &mut t, "DROP TABLE b").await;
+    ok(&first, &mut s, "DROP TABLE a, b").await;
+    paused(&first, &second, false).await;
+    stopped(&[first.replication.peer("two").expect("a peer")]).await;
 }

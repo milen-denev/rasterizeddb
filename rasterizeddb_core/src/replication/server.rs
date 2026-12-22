@@ -1027,6 +1027,15 @@ async fn apply_one(
     // out, so the sender delivers it again.
     let mut tries = 0usize;
     let (tx, owner) = loop {
+        // Partitions it makes that this node has made for rows of its own.
+        // (Read again at each try: one of them may have been committed.)
+        let made_here = match super::partitions::made_here(database, &record.statements).await {
+            Ok(passed) => passed,
+            Err(e) => {
+                warn!("Could not read this node's partitions for transaction {}:{}: {}", record.origin, record.seq, e);
+                Default::default()
+            }
+        };
         let tx = database.transactions.begin();
         replication.enter_apply(tx, record.origin);
         // The apply's lock owner: a named internal owner, its transaction's
@@ -1039,7 +1048,10 @@ async fn apply_one(
         let mut transient = false;
         // The file being passed over: this node took the same one itself.
         let mut taken: Option<String> = None;
-        for statement in &record.statements {
+        for (at, statement) in record.statements.iter().enumerate() {
+            if made_here.has(at) {
+                continue;
+            }
             if let Some(id) = &taken {
                 match file_ends(database, id, statement).await {
                     Ok(true) => taken = None,
@@ -1124,6 +1136,16 @@ async fn apply_one(
                     taken = Some(id);
                     continue;
                 }
+                // A partition this node dropped too, by its own retention.
+                if crate::pgwire::sqlstate_for(&message) == "42P01"
+                    && let Some(name) = super::partitions::dropped_here(database, statement).await
+                {
+                    warn!(
+                        "Transaction {}:{} drops \"{}\", which is not here any more: taken as done",
+                        record.origin, record.seq, name
+                    );
+                    continue;
+                }
                 match policy {
                     ConflictPolicy::Skip | ConflictPolicy::LastWriterWins => {
                         warn!(
@@ -1135,7 +1157,7 @@ async fn apply_one(
                         );
                     }
                     ConflictPolicy::Abort => {
-                        failure = Some(format!("{} (`{}`)", message, truncate(statement)));
+                        failure = Some(format!("{} (`{}`){}", message, truncate(statement), made_here.hint));
                         break;
                     }
                 }
