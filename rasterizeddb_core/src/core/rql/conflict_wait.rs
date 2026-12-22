@@ -121,11 +121,19 @@ pub(crate) struct Pacing {
     blind: usize,
     /// The blocker that had already ended when the last blind replay met it.
     ended: Option<TxId>,
+    /// Races in a row lost to one finished writer after another.
+    lost: usize,
 }
+
+/// How many races in a row an autocommit write may lose before it is refused.
+/// Far more than chance gives a write that can win; but one that works its
+/// values out under a snapshot of its own never wins beside a writer that
+/// does not pause, and without a bound its statement never ended.
+const LOST_RACES: usize = 200;
 
 impl Pacing {
     pub(crate) fn new(site: Site) -> Pacing {
-        Pacing { site, since: None, blind: 0, ended: None }
+        Pacing { site, since: None, blind: 0, ended: None, lost: 0 }
     }
 
     /// After a conflict that `waiter` (an owner id: a block's root, an
@@ -180,7 +188,8 @@ impl Pacing {
                 // `ON CONFLICT DO UPDATE` answered on a loaded server). Not
                 // in a block, whose snapshot may be fixed: there every
                 // replay meets a newer winner and none can succeed.
-                if self.site == Site::Autocommit && known.is_some() && known != self.ended {
+                if self.site == Site::Autocommit && known.is_some() && known != self.ended && self.lost < LOST_RACES {
+                    self.lost += 1;
                     self.ended = known;
                     self.blind = 0;
                     self.since = None;

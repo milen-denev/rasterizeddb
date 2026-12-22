@@ -603,7 +603,7 @@ fn first_nested_with(sql: &str) -> Option<String> {
 
 /// `WITH a AS (…), b AS (…) SELECT …` as its SELECT with each definition it
 /// reads in the FROM list's place. `None` for one this leaves as written.
-fn with_over_derived_tables(query: &str) -> Option<String> {
+pub(crate) fn with_over_derived_tables(query: &str) -> Option<String> {
     use crate::core::rql::lock_set::relation_references;
     let (defs, rest) = crate::core::rql::cte::split_with(query).ok()??;
     let reads = |text: &str| {

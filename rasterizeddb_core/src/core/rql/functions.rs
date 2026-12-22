@@ -1351,7 +1351,9 @@ pub async fn inline_calls(
     role: Option<&str>,
     invokers_only: bool,
 ) -> Result<Option<String>, Refusal> {
-    if !may_call_a_routine(database, sql).await {
+    // `COMMENT ON FUNCTION f(numeric)` names the function and calls nothing:
+    // its body, with the type's name as an argument, was put there.
+    if crate::core::sql_scan::starts_with_keyword(sql.trim_start(), "COMMENT") || !may_call_a_routine(database, sql).await {
         return Ok(None);
     }
     let mut acl: Option<std::sync::Arc<Vec<crate::core::rql::privileges::AclRow>>> = None;

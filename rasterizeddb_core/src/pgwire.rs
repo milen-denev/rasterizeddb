@@ -2928,10 +2928,6 @@ where
     send_parameter_status(stream, "client_encoding", "UTF8").await?;
     send_parameter_status(stream, "DateStyle", "ISO, MDY").await?;
     send_parameter_status(stream, "standard_conforming_strings", "on").await?;
-    // The binary form of a timestamp is an integer of microseconds. A driver
-    // not told so may read it as a float: pgjdbc did, and every timestamp of
-    // a prepared SELECT was 2000-01-01 from its sixth run on.
-    send_parameter_status(stream, "integer_datetimes", "on").await?;
     send_parameter_status(stream, "TimeZone", "UTC").await?;
     // A driver reads the binary form of a date, a time or an interval as a
     // 64-bit integer only when it is told so here: without it pgjdbc read

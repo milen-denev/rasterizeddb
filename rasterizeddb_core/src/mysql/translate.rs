@@ -486,6 +486,13 @@ fn interval_expr(amount: Vec<Token>, unit: &Token) -> Result<Vec<Token>, MyError
     Ok(wrap(out))
 }
 
+/// Words that stand before a parenthesised operand and are no function's
+/// name: `SELECT (a + 1)` is not a call of `SELECT`.
+const BEFORE_AN_OPERAND: &[&str] = &[
+    "AND", "OR", "NOT", "XOR", "SELECT", "DISTINCT", "ALL", "WHERE", "HAVING", "ON", "BY", "SET", "CASE", "WHEN", "THEN",
+    "ELSE", "IN", "LIKE", "BETWEEN", "IS", "RETURNING", "LIMIT", "OFFSET", "AS", "FROM", "UNION", "EXCEPT", "INTERSECT",
+];
+
 /// Where the operand ending just before `i` starts.
 pub(crate) fn operand_start(tokens: &[Token], i: usize) -> Option<usize> {
     if i == 0 {
@@ -511,8 +518,7 @@ pub(crate) fn operand_start(tokens: &[Token], i: usize) -> Option<usize> {
         // A function call: its name is part of the operand.
         if j > 0
             && matches!(tokens[j - 1].tok, Tok::Word(_) | Tok::Raw(_))
-            && !tokens[j - 1].is_word("AND")
-            && !tokens[j - 1].is_word("OR")
+            && !BEFORE_AN_OPERAND.iter().any(|w| tokens[j - 1].is_word(w))
         {
             j -= 1;
         }

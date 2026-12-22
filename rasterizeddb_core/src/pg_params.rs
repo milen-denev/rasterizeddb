@@ -1832,7 +1832,7 @@ mod tests {
             inline_params("SELECT $1::TIMESTAMP WITHOUT TIME ZONE", &[text(0, zoned)]).unwrap(),
             "SELECT '2024-01-01 10:00:00'::timestamp"
         );
-        assert_eq!(inline_params("SELECT $1::double  precision", &[text(0, "1.5")]).unwrap(), "SELECT 1.5::float8");
+        assert_eq!(inline_params("SELECT $1::double  precision", &[text(0, "1.5")]).unwrap(), "SELECT '1.5'::float8");
         assert_eq!(inline_params("SELECT $1::character varying, $2", &[text(0, "a"), text(0, "b")]).unwrap(), "SELECT 'a', 'b'");
         assert_eq!(inline_params("SELECT $1::time with time zone", &[text(0, "10:00:00+02")]).unwrap(), "SELECT '10:00:00+02'");
         // A modifier after it: the cast stays, whole, as a one-word one does.

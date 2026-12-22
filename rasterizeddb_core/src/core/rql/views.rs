@@ -463,12 +463,17 @@ fn parse_create(
     // derived table holding a `WITH` is not): refused at CREATE rather than
     // made and then failing every read. A materialized view runs its query
     // once, which a `WITH` does.
-    if starts("WITH") && kind == ViewKind::View {
-        return Err(refusal(
-            "0A000",
-            "a view whose query begins with WITH is not supported yet; write the CTE as a derived table in the view's FROM",
-        ));
-    }
+    // One whose definitions can stand in the FROM list is kept in that form.
+    let over_derived = match starts("WITH") && kind == ViewKind::View {
+        true => Some(crate::core::sql_scan::with_over_derived_tables(query).ok_or_else(|| {
+            refusal(
+                "0A000",
+                "a view whose query begins with this WITH is not supported yet; write the CTE as a derived table in the view's FROM",
+            )
+        })?),
+        false => None,
+    };
+    let query = over_derived.as_deref().unwrap_or(query);
     let query = crate::core::rql::ctas::table_as_select(query).unwrap_or_else(|| query.to_string());
     Ok(ViewStatement::Create { name, columns, query, or_replace, kind, if_not_exists, with_data, every })
 }
@@ -894,7 +899,8 @@ pub async fn expand(
     tx: Option<TxId>,
     options: ExpandOptions<'_>,
 ) -> Result<Option<String>, Refusal> {
-    if !may_name_a_view(database, sql).await {
+    // `SHOW COLUMNS FROM v` describes the view: its query is not read.
+    if crate::core::sql_scan::starts_with_keyword(sql.trim_start(), "SHOW") || !may_name_a_view(database, sql).await {
         return Ok(None);
     }
     let mut text = sql.to_string();
