@@ -29024,43 +29024,26 @@ async fn execute_with_need_inner(
                     note_write(&database, tx, depth, &replicated.take().unwrap_or_else(|| query_sql(&query)), None);
                 }
                 if let Err(e) = &added {
-                    // The guards in `add_table` say why a name is refused; a
-                    // generic message would leave the client guessing.
-                    if matches!(
-                        e.kind(),
-                        std::io::ErrorKind::InvalidInput | std::io::ErrorKind::AlreadyExists
-                    ) {
-                        error!("Failed to add table: {}", e);
-                        return ddl_error(&e.to_string());
+                    // Why: a name that is refused, no file handles left, a
+                    // full disk. The last two were "Error occurred".
+                    error!("Failed to add table: {}", e);
+                    return ddl_error(&e.to_string());
+                }
+                info!("Table created successfully");
+                // No table name is attached to schema changes: the
+                // last-writer-wins comparison is about row data, and a
+                // `CREATE TABLE` dropped as "superseded" would leave every
+                // statement after it with nowhere to go.
+                note_write(&database, tx, depth, &replicated.take().unwrap_or_else(|| query_sql(&query)), None);
+                if !search_indexes.is_empty() {
+                    let indexed = Box::pin(run_search_statements(search_indexes, &database, tx)).await;
+                    if indexed.first() != Some(&0) {
+                        return indexed;
                     }
                 }
-                if added.is_ok() {
-                    info!("Table created successfully");
-                    // No table name is attached to schema changes: the
-                    // last-writer-wins comparison is about row data, and a
-                    // `CREATE TABLE` dropped as "superseded" would leave every
-                    // statement after it with nowhere to go.
-                    note_write(&database, tx, depth, &replicated.take().unwrap_or_else(|| query_sql(&query)), None);
-                    if !search_indexes.is_empty() {
-                        let indexed = Box::pin(run_search_statements(search_indexes, &database, tx)).await;
-                        if indexed.first() != Some(&0) {
-                            return indexed;
-                        }
-                    }
-                    let mut result: [u8; 1] = [0u8; 1];
-                    result[0] = 0;
-                    return result.to_vec();
-                } else {
-                    error!("Failed to add table");
-                    let mut result: [u8; 1] = [1u8; 1];
-                    result[0] = 3;
-                    let mut result = result.to_vec();
-                    let error_message = "Error occurred";
-                    let mut error_message_bytes = Vec::with_capacity(error_message.len());
-                    error_message_bytes.extend_from_slice(error_message.as_bytes());
-                    result.extend_from_slice(&mut error_message_bytes);
-                    return result.to_vec();
-                }
+                let mut result: [u8; 1] = [0u8; 1];
+                result[0] = 0;
+                return result.to_vec();
             } else {
                 // Reached only when the statement could not be read (an
                 // existing table is answered above, by `add_table`). It said
