@@ -11821,7 +11821,7 @@ where
     if let crate::core::rql::views::TableDdl::Drop { names, .. } = &ddl
         && let Err((code, message)) = declared_partition_statements::lock_dropped(database, state, names).await
     {
-        fail_statement(state, stream, code, &message).await?;
+        fail_statement(state, stream, &code, &message).await?;
         return Ok(true);
     }
     // A dropped relation's owner and grants go with it, in its transaction:
