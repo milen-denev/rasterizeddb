@@ -1002,17 +1002,28 @@ fn over_budget(out: &[u32]) -> bool {
 /// 4096 values of `n`, a loop's counter: a join that produced its rows from
 /// scans long finished ran to its end whatever `statement_timeout` said.
 #[inline]
-fn stop_if_cancelled(n: usize) -> Result<(), String> {
+pub(crate) fn stop_if_cancelled(n: usize) -> Result<(), String> {
     if n & 4095 == 4095 { cancel_reason() } else { Ok(()) }
 }
 
 #[cold]
 #[inline(never)]
-fn cancel_reason() -> Result<(), String> {
+pub(crate) fn cancel_reason() -> Result<(), String> {
     match crate::core::cancel::tripped() {
         Some(reason) => Err(reason.eval_error().as_str().to_string()),
         None => Ok(()),
     }
+}
+
+/// Asks the same by how much a join has made: 4096 probes of one common key
+/// make millions of pairs. `asked` is how much there was the last time.
+#[inline]
+fn stop_if_grown(out: &[u32], asked: &mut usize) -> Result<(), String> {
+    if out.len() - *asked < 1 << 20 {
+        return Ok(());
+    }
+    *asked = out.len();
+    cancel_reason()
 }
 
 /// A hash join's build side: each key's first row.
@@ -1153,8 +1164,10 @@ fn hash_step<'r, K: Eq, H: Heads<K>>(
             }
         }
         let mut out: Vec<u32> = Vec::new();
+        let mut asked = 0;
         for r in 0..right.len() {
             stop_if_cancelled(r)?;
+            stop_if_grown(&out, &mut asked)?;
             if H::LOOKS_AHEAD && r + PROBE_AHEAD < right.len() {
                 if let Some(key) = right_key((r + PROBE_AHEAD) as u32) {
                     heads.ahead(&key);
@@ -1204,8 +1217,10 @@ fn hash_step<'r, K: Eq, H: Heads<K>>(
 
     let mut out: Vec<u32> = Vec::with_capacity(combined.len());
     let tuples = combined.len() / width;
+    let mut asked = 0;
     for (t, tuple) in combined.chunks_exact(width).enumerate() {
         stop_if_cancelled(t)?;
+        stop_if_grown(&out, &mut asked)?;
         if H::LOOKS_AHEAD && t + PROBE_AHEAD < tuples {
             let left = combined[(t + PROBE_AHEAD) * width + left_rel];
             if left != NO_ROW {
@@ -2000,8 +2015,10 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
             };
             let mut next: Vec<u32> = Vec::new();
             next.try_reserve_exact(slots).map_err(|_| join_too_large(width))?;
+            let mut asked = 0;
             for (t, tuple) in combined.chunks_exact(width).enumerate() {
                 stop_if_cancelled(t)?;
+                stop_if_grown(&next, &mut asked)?;
                 for r in 0..right_n {
                     let at = next.len();
                     next.extend_from_slice(tuple);
@@ -2143,8 +2160,10 @@ pub fn combine<'a>(plan: &JoinPlan, scanned: &'a [RowSet]) -> Result<Joined<'a>,
             let candidates: Vec<u32> = if join.keys.is_empty() {
                 let right_n = scanned[idx].len();
                 let mut out = Vec::new();
+                let mut asked = 0;
                 for (t, tuple) in combined.chunks_exact(width).enumerate() {
                     stop_if_cancelled(t)?;
+                    stop_if_grown(&out, &mut asked)?;
                     if left_ok.as_deref().is_some_and(|ok| !ok[t]) {
                         continue;
                     }

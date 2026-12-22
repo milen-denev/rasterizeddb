@@ -1657,6 +1657,10 @@ async fn fill_keyed_relation(
         }
     }
     for (body, keys) in runs.iter().filter(|_| !batched) {
+        // Asked before each run: one over a small table is too short to ask
+        // for itself, and a grouped query or a batch that was stopped above
+        // is not one to run a value at a time.
+        crate::core::rql::join::cancel_reason()?;
         let nested = Box::pin(materialize_derived(body, database, tx)).await?;
         let text = match nested {
             Some(m) => {
@@ -1667,7 +1671,10 @@ async fn fill_keyed_relation(
         };
         let (mut got, got_scales) = crate::core::rql::executor::run_query_rows_scaled(&text, database, tx)
             .await
-            .map_err(|e| format!("{subject} failed: {e}"))?;
+            .map_err(|e| match crate::core::rql::join::cancel_reason() {
+                Err(stopped) => stopped,
+                Ok(()) => format!("{subject} failed: {e}"),
+            })?;
         if scales.is_none() {
             scales = got_scales;
         }

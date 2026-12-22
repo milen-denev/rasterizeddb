@@ -1960,6 +1960,7 @@ pub(crate) async fn materialize(
                         // Read as written it failed; every outer row is
                         // still a superset of what the statement keeps.
                         Err(e) => {
+                            crate::core::rql::join::cancel_reason()?;
                             // Worth a line: the statement then runs its item
                             // for every outer row.
                             log::debug!("LATERAL item {}: the narrowed probe failed ({e}); running for every outer value", item.alias);

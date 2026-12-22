@@ -1,70 +1,120 @@
-//! Window frames and FILTER, against PostgreSQL 17's answers: `GROUPS`,
-//! `RANGE` with an offset, `EXCLUDE`, and `FILTER (WHERE …)` on an aggregate
-//! window call. Each was refused before ("'groups' is not a sort direction",
-//! "a RANGE frame with an offset is not supported yet", "'EXCLUDE …' is not
-//! part of a window frame", "'__agg_0 over (…)' is neither a column nor a
-//! value").
+//! Window functions over every shape of frame, answered as PostgreSQL 18 does,
+//! and in time that grows with the rows: each row's frame was copied and
+//! folded whole, 27 seconds over 40,000 rows.
+//!
+//! `fixtures/window_frames.sql` holds one statement a line, and `.pg18` what
+//! `psql -XAtq` prints for them there.
 
 use rasterizeddb_compat::TestServer;
-use sqlx::{AssertSqlSafe, Row};
+use std::time::{Duration, Instant};
+use tokio_postgres::{Client, Config, NoTls, SimpleQueryMessage};
 
-async fn server() -> (TestServer, sqlx::PgPool) {
-    let server = TestServer::start().await.expect("server should start");
-    let pool = server.connect_sqlx().await.expect("should connect");
-    sqlx::raw_sql(
-        "CREATE TABLE w (id INT, g INT, v INT);
-         INSERT INTO w VALUES (1,1,10),(2,1,20),(3,1,20),(4,2,5),(5,2,NULL),(6,2,7);",
-    )
-    .execute(&pool)
-    .await
-    .expect("setup");
-    (server, pool)
+const SCRIPT: &str = include_str!("fixtures/window_frames.sql");
+const ANSWERS: &str = include_str!("fixtures/window_frames.pg18");
+
+async fn connect(server: &TestServer) -> Client {
+    let config: Config = server.url().parse().expect("a connection string");
+    let (client, conn) = config.connect(NoTls).await.expect("connect");
+    tokio::spawn(conn);
+    client
 }
 
-/// The second column of each row, in id order, NULL as `-`.
-async fn col(pool: &sqlx::PgPool, sql: &str) -> String {
-    let rows = sqlx::raw_sql(AssertSqlSafe(sql.to_string()))
-        .fetch_all(pool)
+async fn rows(client: &Client, sql: &str) -> Vec<String> {
+    match client.simple_query(sql).await {
+        Ok(messages) => messages
+            .iter()
+            .filter_map(|m| match m {
+                SimpleQueryMessage::Row(row) => {
+                    Some((0..row.len()).map(|i| row.get(i).unwrap_or("")).collect::<Vec<_>>().join("|"))
+                }
+                _ => None,
+            })
+            .collect(),
+        Err(e) => panic!("{sql}: {e:?}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn frames_hold_the_rows_postgresql_puts_in_them() {
+    let server = TestServer::start().await.expect("server");
+    let client = connect(&server).await;
+    let mut want = ANSWERS.lines();
+    let mut wrong = Vec::new();
+    for sql in SCRIPT.lines().filter(|l| !l.trim().is_empty()) {
+        let got = rows(&client, sql).await;
+        let differing: Vec<String> = got
+            .iter()
+            .map(|g| (g, want.next().unwrap_or("nothing")))
+            .filter(|(g, w)| g != w)
+            .map(|(g, w)| format!("  got {g}\n want {w}"))
+            .collect();
+        if let Some(first) = differing.first() {
+            let over = sql.split(" WINDOW ").nth(1).unwrap_or(sql);
+            wrong.push(format!("{} of {} rows, {over}\n{first}", differing.len(), got.len()));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    assert_eq!(want.next(), None, "PostgreSQL answered more rows");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_long_frame_does_not_cost_its_length_for_every_row() {
+    let server = TestServer::start().await.expect("server");
+    let client = connect(&server).await;
+    rows(&client, "CREATE TABLE f (id int PRIMARY KEY, n numeric)").await;
+    rows(&client, "INSERT INTO f SELECT i, i % 97 FROM generate_series(1, 40000) i").await;
+    for frame in [
+        "ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING",
+        "ROWS BETWEEN 15000 PRECEDING AND 15000 FOLLOWING",
+        "RANGE BETWEEN 15000 PRECEDING AND 15000 FOLLOWING",
+        "GROUPS BETWEEN 15000 PRECEDING AND 15000 FOLLOWING",
+    ] {
+        let started = Instant::now();
+        let got = rows(
+            &client,
+            &format!(
+                "SELECT count(*), sum(s), sum(m) FROM (SELECT sum(n) OVER w AS s, max(n) OVER w AS m FROM f \
+                 WINDOW w AS (ORDER BY id {frame})) x"
+            ),
+        )
+        .await;
+        assert!(got[0].starts_with("40000|"), "{got:?}");
+        // A debug build on a busy machine; folding each frame took minutes.
+        assert!(started.elapsed() < Duration::from_secs(20), "{frame}: {:?}", started.elapsed());
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_frame_folded_for_each_row_stops_at_the_timeout() {
+    let server = TestServer::start().await.expect("server");
+    let client = connect(&server).await;
+    rows(&client, "CREATE TABLE f (id int PRIMARY KEY, n numeric)").await;
+    rows(&client, "INSERT INTO f SELECT i, i % 97 FROM generate_series(1, 40000) i").await;
+    rows(&client, "SET statement_timeout = 1000").await;
+    let started = Instant::now();
+    let error = client
+        .simple_query(
+            "SELECT sum(n) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING \
+             EXCLUDE CURRENT ROW) FROM f",
+        )
         .await
-        .unwrap_or_else(|e| panic!("`{sql}` should succeed: {e}"));
-    rows.iter()
-        .map(|r| r.try_get_unchecked::<Option<String>, _>(1).expect("text").unwrap_or_else(|| "-".into()))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-async fn code_of(pool: &sqlx::PgPool, sql: &str) -> String {
-    let e = sqlx::raw_sql(AssertSqlSafe(sql.to_string())).execute(pool).await.expect_err(sql);
-    e.as_database_error().and_then(|d| d.code()).map(|c| c.to_string()).unwrap_or_default()
+        .expect_err("a second is not enough");
+    assert_eq!(error.code().map(|c| c.code()), Some("57014"), "{error:?}");
+    assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn frames_answer_as_postgresql_does() {
-    let (_s, pool) = server().await;
-    for (sql, want) in [
-        ("SELECT id, sum(v) OVER (ORDER BY id ROWS BETWEEN 1 PRECEDING AND 1 FOLLOWING EXCLUDE CURRENT ROW) FROM w ORDER BY id", "20 30 25 20 12 -"),
-        ("SELECT id, sum(v) OVER (ORDER BY v GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w ORDER BY id", "17 50 50 5 40 12"),
-        ("SELECT id, sum(v) OVER (ORDER BY v RANGE BETWEEN 5 PRECEDING AND 5 FOLLOWING) FROM w ORDER BY id", "22 40 40 22 - 22"),
-        ("SELECT id, sum(v) OVER (ORDER BY id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE TIES) FROM w ORDER BY id", "10 30 50 55 55 62"),
-        ("SELECT id, sum(v) OVER (ORDER BY v RANGE BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW EXCLUDE GROUP) FROM w ORDER BY id", "12 22 22 - 62 5"),
-        ("SELECT id, sum(v) OVER (ORDER BY v DESC RANGE BETWEEN 3 PRECEDING AND CURRENT ROW) FROM w ORDER BY id", "10 40 40 12 - 17"),
-        ("SELECT id, sum(id) OVER (ORDER BY id RANGE BETWEEN 1 PRECEDING AND 1 FOLLOWING) FROM w ORDER BY id", "3 6 9 12 15 11"),
-    ] {
-        assert_eq!(col(&pool, sql).await, want, "{sql}");
-    }
-    assert_eq!(code_of(&pool, "SELECT sum(v) OVER (GROUPS BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w").await, "42P20");
-    assert_eq!(code_of(&pool, "SELECT sum(v) OVER (ORDER BY g, id RANGE BETWEEN 1 PRECEDING AND CURRENT ROW) FROM w").await, "42P20");
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn filter_leaves_rows_out_of_a_window_aggregate() {
-    let (_s, pool) = server().await;
-    for (sql, want) in [
-        ("SELECT id, sum(v) FILTER (WHERE v > 5) OVER (PARTITION BY g ORDER BY id) FROM w ORDER BY id", "10 30 50 - - 7"),
-        ("SELECT id, count(*) FILTER (WHERE v IS NULL) OVER () FROM w ORDER BY id", "1 1 1 1 1 1"),
-        ("SELECT id, count(*) FILTER (WHERE v > 6) OVER () FROM w ORDER BY id", "4 4 4 4 4 4"),
-    ] {
-        assert_eq!(col(&pool, sql).await, want, "{sql}");
-    }
-    assert_eq!(code_of(&pool, "SELECT row_number() FILTER (WHERE v > 1) OVER (ORDER BY id) FROM w").await, "0A000");
+async fn a_subquery_run_for_every_outer_value_stops_at_the_timeout() {
+    let server = TestServer::start().await.expect("server");
+    let client = connect(&server).await;
+    rows(&client, "CREATE TABLE h (id int, m int)").await;
+    rows(&client, "INSERT INTO h SELECT i, i % 3 FROM generate_series(1, 6000) i").await;
+    rows(&client, "SET statement_timeout = 1000").await;
+    let started = Instant::now();
+    let error = client
+        .simple_query("SELECT count(*) FROM h a WHERE EXISTS (SELECT 1 FROM h b WHERE b.m = a.m AND b.id > a.id + 50000)")
+        .await
+        .expect_err("a second is not enough");
+    assert_eq!(error.code().map(|c| c.code()), Some("57014"), "{error:?}");
+    assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
 }

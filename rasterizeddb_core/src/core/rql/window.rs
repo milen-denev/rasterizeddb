@@ -1185,7 +1185,15 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
             None
         };
 
+        let ctx = FrameCtx::of(&ranks, &peer_end, keys.as_deref(), spec);
+        // Over frames in the partition's order. What `EXCLUDE` leaves of one
+        // is no run of rows, and is folded for each row.
+        let mut sliding = (spec.func.honours_frame() && spec.frame.exclude == Exclude::NoOthers)
+            .then(|| Sliding::new(rows, &members, passes.as_deref(), spec));
+        // Rows looked at since the statement was last asked whether to stop.
+        let mut looked = 0usize;
         for (position, index) in members.iter().enumerate() {
+            crate::core::rql::join::stop_if_cancelled(position)?;
             let (row_number, rank, dense) = ranks[position];
             if spec.first.is_some_and(|first| spec.func == WindowFunc::DenseRank && dense > first) {
                 break;
@@ -1233,8 +1241,11 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
                     }
                 }
                 _ => {
-                    let ctx = FrameCtx { ranks: &ranks, peer_end: &peer_end, keys: keys.as_deref() };
-                    let (lo, hi) = frame_range(spec, position, count, &peers_with_previous, &ctx)?;
+                    let (lo, hi) = frame_range(spec, position, count, &ctx)?;
+                    if let Some(sliding) = &mut sliding {
+                        out[*index] = if lo > hi { sliding.empty() } else { sliding.over(lo, hi)? };
+                        continue;
+                    }
                     // `EXCLUDE`: the current row, its peers, or both, taken
                     // back out of the frame.
                     let peer_lo = (ranks[position].1 - 1).max(0) as usize;
@@ -1245,10 +1256,13 @@ pub fn assign(rows: &[Row], spec: &WindowSpec) -> Result<Vec<WindowValue>, Strin
                         Exclude::Group => (peer_lo..=peer_hi).contains(&p),
                         Exclude::Ties => p != position && (peer_lo..=peer_hi).contains(&p),
                     };
+                    looked += (hi + 1).saturating_sub(lo);
+                    if looked > 1 << 16 {
+                        looked = 0;
+                        crate::core::rql::join::cancel_reason()?;
+                    }
                     let mut frame: Vec<usize> = if lo > hi {
                         Vec::new()
-                    } else if spec.frame.exclude == Exclude::NoOthers || !spec.func.honours_frame() {
-                        members[lo..=hi].to_vec()
                     } else {
                         (lo..=hi).filter(|p| !excluded(*p)).map(|p| members[p]).collect()
                     };
@@ -1391,6 +1405,228 @@ struct FrameCtx<'a> {
     ranks: &'a [(i64, i64, i64)],
     peer_end: &'a [usize],
     keys: Option<&'a [Option<RangeKey>]>,
+    /// Where the keys that are not NULL begin and end: the NULLs sort to one
+    /// end of the partition.
+    valued: (usize, usize),
+    /// `GROUPS`: the peer groups, each as its first and last position.
+    groups: Vec<(usize, usize)>,
+}
+
+impl<'a> FrameCtx<'a> {
+    fn of(
+        ranks: &'a [(i64, i64, i64)],
+        peer_end: &'a [usize],
+        keys: Option<&'a [Option<RangeKey>]>,
+        spec: &WindowSpec,
+    ) -> FrameCtx<'a> {
+        let valued = keys.map_or((0, 0), |keys| match keys.iter().position(Option::is_some) {
+            Some(first) => (first, first + keys[first..].iter().take_while(|k| k.is_some()).count()),
+            None => (0, 0),
+        });
+        let mut groups = Vec::new();
+        if spec.frame.mode == FrameMode::Groups {
+            let mut at = 0;
+            while at < peer_end.len() {
+                let end = peer_end[at].max(at + 1);
+                groups.push((at, end - 1));
+                at = end;
+            }
+        }
+        FrameCtx { ranks, peer_end, keys, valued, groups }
+    }
+}
+
+/// A window function over the frames of a partition's positions, asked for in
+/// the partition's order. The bounds of such frames only move forward, so what
+/// one frame computed is carried to the next: each row used to copy its frame
+/// and fold it whole, which made `ROWS BETWEEN CURRENT ROW AND UNBOUNDED
+/// FOLLOWING` over 40,000 rows take 27 seconds.
+///
+/// A frame that moves back is computed from its start.
+struct Sliding<'a> {
+    spec: &'a WindowSpec,
+    /// The argument of each row `FILTER` passes, `None` for a NULL.
+    cells: Vec<Option<&'a [u8]>>,
+    /// How many of those rows come before each position, and how many of them
+    /// hold a value; `None` without a `FILTER`, where a position is its own
+    /// number.
+    before: Option<Vec<usize>>,
+    values_before: Vec<usize>,
+    /// The last frame, as a range of `cells`.
+    from: usize,
+    to: usize,
+    /// `MIN`/`MAX`: the cells of the frame no later one is better than, best
+    /// first.
+    best: std::collections::VecDeque<usize>,
+    /// `SUM`/`AVG`: the fold of `cells[turn..to]`, and for an exact type the
+    /// folds of `cells[i..turn]` for each `i` from `tails_from` to `turn`. A
+    /// frame is the merge of one of each, which is exact whatever the order;
+    /// a float's sum depends on it, and is folded as written.
+    sum: Option<(crate::core::rql::aggregate::Acc, bool)>,
+    fresh: Option<crate::core::rql::aggregate::Acc>,
+    turn: usize,
+    tails: Vec<crate::core::rql::aggregate::Acc>,
+    tails_from: usize,
+}
+
+impl<'a> Sliding<'a> {
+    fn new(rows: &'a [Row], members: &[usize], passes: Option<&[bool]>, spec: &'a WindowSpec) -> Sliding<'a> {
+        use crate::core::rql::aggregate::Acc;
+        let passed = |m: &usize| passes.is_none_or(|p| p[*m]);
+        let cells: Vec<Option<&[u8]>> = members.iter().filter(|m| passed(m)).map(|m| argument_cell(rows, *m, spec)).collect();
+        let before = passes.is_some().then(|| {
+            let mut n = 0;
+            let mut before = Vec::with_capacity(members.len() + 1);
+            before.push(0);
+            for m in members {
+                n += usize::from(passed(m));
+                before.push(n);
+            }
+            before
+        });
+        let mut values_before = Vec::new();
+        if spec.func == WindowFunc::Count && spec.argument.is_some() {
+            values_before.reserve(cells.len() + 1);
+            values_before.push(0);
+            let mut n = 0;
+            for cell in &cells {
+                n += usize::from(cell.is_some());
+                values_before.push(n);
+            }
+        }
+        let fresh = sum_function(spec).map(|func| Acc::new(func, spec.argument.as_ref()));
+        let sum = fresh.clone().map(|acc| {
+            let exact = matches!(acc, Acc::ExactSum { .. } | Acc::IntervalSum { .. });
+            (acc, exact)
+        });
+        Sliding {
+            spec,
+            cells,
+            before,
+            values_before,
+            from: 0,
+            to: 0,
+            best: Default::default(),
+            sum,
+            fresh,
+            turn: 0,
+            tails: Vec::new(),
+            tails_from: 0,
+        }
+    }
+
+    /// The value over no rows: every aggregate but `COUNT` is NULL.
+    fn empty(&self) -> WindowValue {
+        (self.spec.func == WindowFunc::Count).then(|| 0i64.to_le_bytes().to_vec())
+    }
+
+    /// The value over the positions `lo..=hi`.
+    fn over(&mut self, lo: usize, hi: usize) -> Result<WindowValue, String> {
+        let (from, to) = match &self.before {
+            Some(before) => (before[lo], before[hi + 1]),
+            None => (lo, hi + 1),
+        };
+        if from >= to {
+            return Ok(self.empty());
+        }
+        let owned = |cell: Option<&[u8]>| cell.map(<[u8]>::to_vec);
+        Ok(match self.spec.func {
+            WindowFunc::Count => {
+                let n = if self.spec.argument.is_some() { self.values_before[to] - self.values_before[from] } else { to - from };
+                Some((n as i64).to_le_bytes().to_vec())
+            }
+            WindowFunc::FirstValue => owned(self.cells[from]),
+            WindowFunc::LastValue => owned(self.cells[to - 1]),
+            // One-based, as in PostgreSQL.
+            WindowFunc::NthValue => usize::try_from(self.spec.offset)
+                .ok()
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|n| self.cells[from..to].get(n))
+                .and_then(|cell| owned(*cell)),
+            WindowFunc::Min | WindowFunc::Max => self.extreme(from, to)?,
+            WindowFunc::Sum | WindowFunc::Avg => self.total(from, to)?,
+            _ => None,
+        })
+    }
+
+    fn extreme(&mut self, from: usize, to: usize) -> Result<WindowValue, String> {
+        let Some(field) = self.spec.argument.as_ref() else { return Ok(None) };
+        if from < self.from || to < self.to || from > self.to {
+            self.best.clear();
+            self.to = from;
+        }
+        let wanted = if self.spec.func == WindowFunc::Min { std::cmp::Ordering::Less } else { std::cmp::Ordering::Greater };
+        for at in self.to..to {
+            crate::core::rql::join::stop_if_cancelled(at)?;
+            let Some(new) = self.cells[at] else { continue };
+            // Of equal values the first stays ahead: they may be written
+            // differently (1.5, 1.50).
+            while let Some(old) = self.best.back().and_then(|b| self.cells[*b])
+                && crate::core::processor::concurrent_processor::compare_bytes_as_type(field.db_type.clone(), new, old) == wanted
+            {
+                self.best.pop_back();
+            }
+            self.best.push_back(at);
+        }
+        (self.from, self.to) = (from, to);
+        while self.best.front().is_some_and(|b| *b < from) {
+            self.best.pop_front();
+        }
+        Ok(self.best.front().and_then(|b| self.cells[*b]).map(<[u8]>::to_vec))
+    }
+
+    fn total(&mut self, from: usize, to: usize) -> Result<WindowValue, String> {
+        let (Some(field), Some(func), Some(fresh), Some((sum, exact))) =
+            (self.spec.argument.as_ref(), sum_function(self.spec), self.fresh.as_ref(), self.sum.as_mut())
+        else {
+            return Ok(None);
+        };
+        let ty = Some(&field.db_type);
+        if from < self.from || to < self.to || (!*exact && from != self.from) {
+            *sum = fresh.clone();
+            self.tails.clear();
+            (self.turn, self.to) = (from, from);
+        }
+        for at in self.to..to {
+            crate::core::rql::join::stop_if_cancelled(at)?;
+            if self.cells[at].is_some() {
+                sum.accumulate(self.cells[at], ty);
+            }
+        }
+        (self.from, self.to) = (from, to);
+        if from > self.turn {
+            // Past the rows the tails cover: tails of what the sum holds, and
+            // a new sum. Each row is turned over once.
+            self.tails.clear();
+            let mut tail = fresh.clone();
+            for at in (from..to).rev() {
+                crate::core::rql::join::stop_if_cancelled(at)?;
+                if self.cells[at].is_some() {
+                    tail.accumulate(self.cells[at], ty);
+                }
+                self.tails.push(tail.clone());
+            }
+            self.tails.reverse();
+            self.tails_from = from;
+            self.turn = to;
+            *sum = fresh.clone();
+        }
+        if from == self.turn {
+            return finish_sum(sum, func, self.spec);
+        }
+        let mut whole = self.tails[from - self.tails_from].clone();
+        whole.merge(sum);
+        finish_sum(&whole, func, self.spec)
+    }
+}
+
+/// The aggregate `SUM` and `AVG` fold as; `None` for any other function.
+fn sum_function(spec: &WindowSpec) -> Option<AggFunc> {
+    match spec.func {
+        WindowFunc::Sum => Some(AggFunc::Sum),
+        WindowFunc::Avg => Some(AggFunc::Avg),
+        _ => None,
+    }
 }
 
 /// An `ORDER BY` key's value, for a `RANGE` offset: exact for integers and
@@ -1413,7 +1649,8 @@ impl RangeKey {
     fn cmp(&self, other: &RangeKey) -> std::cmp::Ordering {
         match (self, other) {
             (RangeKey::Exact(a, _), RangeKey::Exact(b, _)) => a.cmp(b),
-            (RangeKey::Float(a), RangeKey::Float(b)) => a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal),
+            // NaN is above every number and equal to itself, as it sorts.
+            (RangeKey::Float(a), RangeKey::Float(b)) => a.partial_cmp(b).unwrap_or_else(|| a.is_nan().cmp(&b.is_nan())),
             _ => std::cmp::Ordering::Equal,
         }
     }
@@ -1476,7 +1713,6 @@ fn frame_range(
     spec: &WindowSpec,
     position: usize,
     count: usize,
-    peers_with_previous: &dyn Fn(usize) -> bool,
     ctx: &FrameCtx<'_>,
 ) -> Result<(usize, usize), String> {
     if !spec.func.honours_frame() {
@@ -1491,40 +1727,24 @@ fn frame_range(
     // of its peer group: the rows that tie with it on the ORDER BY key are
     // part of the same step. That is the difference between a running total
     // that jumps at each distinct value and one that jumps at each row.
-    let peer_start = |from: usize| -> usize {
-        let mut at = from;
-        while at > 0 && peers_with_previous(at) {
-            at -= 1;
-        }
-        at
-    };
+    let peer_start = |from: usize| -> usize { (ctx.ranks[from].1 - 1).max(0) as usize };
     let peer_finish = |from: usize| -> usize { ctx.peer_end[from].saturating_sub(1).max(from) };
 
-    // GROUPS: the peer groups, each as its first and last position.
     let group_of = |p: usize| (ctx.ranks[p].2 - 1).max(0) as usize;
-    let groups = (spec.frame.mode == FrameMode::Groups).then(|| {
-        let mut bounds: Vec<(usize, usize)> = Vec::new();
-        for p in 0..count {
-            let g = group_of(p);
-            if g == bounds.len() {
-                bounds.push((p, p));
-            } else if let Some(b) = bounds.get_mut(g) {
-                b.1 = p;
-            }
-        }
-        bounds
-    });
+    let groups = (spec.frame.mode == FrameMode::Groups).then_some(ctx.groups.as_slice());
 
     // RANGE with an offset: the first position at or past a value, and the
-    // last at or before one, in the key's sort direction, as `(lo, hi)`. A
+    // last at or before one, in the key's sort direction; `None` when no
+    // position is. The keys are sorted, so each is looked up by halves. NULLs
+    // lie before or after every value, and an unbounded end takes them in. A
     // NULL current key frames its NULL peers, as PostgreSQL's does: a start
     // bound takes the group's first position and an end bound its last
     // (taking the first for both framed a NULL row as itself alone).
     let descending = spec.order_by.first().is_some_and(|(_, d, _)| *d);
-    let range_bound = |offset: i128, is_start: bool| -> (usize, usize) {
+    let range_bound = |offset: i128, is_start: bool| -> Option<usize> {
         let keys = ctx.keys.expect("computed for an offset");
         let Some(current) = keys[position] else {
-            return (peer_start(position), peer_finish(position));
+            return Some(if is_start { peer_start(position) } else { peer_finish(position) });
         };
         // A value `offset` along the sort order from the current one.
         let target = current.shifted(if descending { -offset } else { offset });
@@ -1532,19 +1752,20 @@ fn frame_range(
             let o = k.cmp(&target);
             if descending { o.reverse() } else { o }
         };
+        let (first, end) = ctx.valued;
+        let past = |stop: std::cmp::Ordering| {
+            first
+                + keys[first..end].partition_point(|k| {
+                    k.as_ref().is_some_and(|k| {
+                        let o = after(k);
+                        o == std::cmp::Ordering::Less || o == std::cmp::Ordering::Equal && stop == std::cmp::Ordering::Greater
+                    })
+                })
+        };
         if is_start {
-            let lo = (0..count)
-                .find(|&p| keys[p].as_ref().is_some_and(|k| after(k) != std::cmp::Ordering::Less))
-                .unwrap_or(count);
-            (lo, lo)
+            Some(past(std::cmp::Ordering::Equal))
         } else {
-            let hi = (0..count)
-                .rev()
-                .find(|&p| keys[p].as_ref().is_some_and(|k| after(k) != std::cmp::Ordering::Greater));
-            match hi {
-                Some(h) => (h, h),
-                None => (1, 0),
-            }
+            past(std::cmp::Ordering::Greater).checked_sub(1)
         }
     };
 
@@ -1556,7 +1777,7 @@ fn frame_range(
         },
         FrameBound::Preceding(n) => match (spec.frame.mode, &groups) {
             (FrameMode::Groups, Some(g)) => g[group_of(position).saturating_sub(n as usize)].0,
-            (FrameMode::Range, _) => range_bound(-(n as i128), true).0,
+            (FrameMode::Range, _) => range_bound(-(n as i128), true).unwrap_or(count),
             _ => position.saturating_sub(n as usize),
         },
         FrameBound::Following(n) => match (spec.frame.mode, &groups) {
@@ -1564,7 +1785,7 @@ fn frame_range(
                 Some(b) => b.0,
                 None => count,
             },
-            (FrameMode::Range, _) => range_bound(n as i128, true).0,
+            (FrameMode::Range, _) => range_bound(n as i128, true).unwrap_or(count),
             _ => position.saturating_add(n as usize),
         },
         FrameBound::UnboundedFollowing => count,
@@ -1577,18 +1798,12 @@ fn frame_range(
         }),
         FrameBound::Preceding(n) => match (spec.frame.mode, &groups) {
             (FrameMode::Groups, Some(g)) => group_of(position).checked_sub(n as usize).map(|i| g[i].1),
-            (FrameMode::Range, _) => {
-                let (a, b) = range_bound(-(n as i128), false);
-                (a <= b).then_some(b)
-            }
+            (FrameMode::Range, _) => range_bound(-(n as i128), false),
             _ => position.checked_sub(n as usize),
         },
         FrameBound::Following(n) => match (spec.frame.mode, &groups) {
             (FrameMode::Groups, Some(g)) => Some(g[(group_of(position) + n as usize).min(g.len() - 1)].1),
-            (FrameMode::Range, _) => {
-                let (a, b) = range_bound(n as i128, false);
-                (a <= b).then_some(b)
-            }
+            (FrameMode::Range, _) => range_bound(n as i128, false),
             _ => Some((position + n as usize).min(last)),
         },
         FrameBound::UnboundedFollowing => Some(last),
@@ -1602,6 +1817,10 @@ fn frame_range(
 
 /// The argument column's bytes for one row, or `None` when it holds nothing.
 fn argument_bytes(rows: &[Row], index: usize, spec: &WindowSpec) -> Option<Vec<u8>> {
+    argument_cell(rows, index, spec).map(<[u8]>::to_vec)
+}
+
+fn argument_cell<'a>(rows: &'a [Row], index: usize, spec: &WindowSpec) -> Option<&'a [u8]> {
     let field = spec.argument.as_ref()?;
     let column = rows[index]
         .columns
@@ -1614,7 +1833,7 @@ fn argument_bytes(rows: &[Row], index: usize, spec: &WindowSpec) -> Option<Vec<u
     }
     // A text column's '' is a value, not a NULL: COUNT counts it and MIN
     // takes it, as PostgreSQL does.
-    Some(column.data.into_slice().to_vec())
+    Some(column.data.into_slice())
 }
 
 /// The aggregate and value functions, over the rows the frame selected.
@@ -1697,10 +1916,8 @@ fn numeric_fold(rows: &[Row], frame: &[usize], spec: &WindowSpec) -> Result<Wind
     let Some(field) = spec.argument.as_ref() else {
         return Ok(None);
     };
-    let func = match spec.func {
-        WindowFunc::Sum => AggFunc::Sum,
-        WindowFunc::Avg => AggFunc::Avg,
-        _ => return Ok(None),
+    let Some(func) = sum_function(spec) else {
+        return Ok(None);
     };
     let mut acc = crate::core::rql::aggregate::Acc::new(func, Some(field));
     for index in frame {
@@ -1709,6 +1926,11 @@ fn numeric_fold(rows: &[Row], frame: &[usize], spec: &WindowSpec) -> Result<Wind
         };
         acc.accumulate(Some(&bytes), Some(&field.db_type));
     }
+    finish_sum(&acc, func, spec)
+}
+
+/// The value of a frame's `SUM` or `AVG`.
+fn finish_sum(acc: &crate::core::rql::aggregate::Acc, func: AggFunc, spec: &WindowSpec) -> Result<WindowValue, String> {
     if func == AggFunc::Avg && exact_avg(spec) {
         if let crate::core::rql::aggregate::Acc::ExactSum { .. } = acc {
             return Ok(acc
