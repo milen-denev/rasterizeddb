@@ -518,6 +518,32 @@ async fn rls_joined_writes_and_locking_reads() {
     assert_eq!(ok(&db, &mut s, "SELECT id FROM docs").await, 2, "rb's row stays");
 }
 
+/// A settling table is made, filled, settled, changed and dropped by an
+/// ordinary role that may create tables, and by no other.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_role_has_a_settling_table_of_its_own() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "other"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO maker").await;
+    act_as(&mut s, Some("other"));
+    refused(&db, &mut s, "CREATE SETTLING TABLE carts (id INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN (done)").await;
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "CREATE SETTLING TABLE carts (id INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN (done)").await;
+    ok(&db, &mut s, "INSERT INTO carts VALUES (1, true), (2, false)").await;
+    ok(&db, &mut s, "SETTLE TABLE carts").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT count(*) FROM carts_settled").await.as_deref(), Some("1"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT count(*) FROM carts_all").await.as_deref(), Some("2"));
+    ok(&db, &mut s, "ALTER SETTLING TABLE carts SETTLE WHEN (id > 1)").await;
+    act_as(&mut s, Some("other"));
+    for sql in ["SETTLE TABLE carts", "ALTER SETTLING TABLE carts SETTLE WHEN (id > 0)", "DROP SETTLING TABLE carts", "SELECT * FROM carts_all"] {
+        refused(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "DROP SETTLING TABLE carts").await;
+}
+
 /// A `.crdb` file is taken and written with the rights the role has on the
 /// table it names, whatever kind of table that is: INSERT, SELECT, and
 /// DELETE to drain. Any but a plain column-only table was a superuser's
@@ -542,6 +568,8 @@ async fn a_file_is_carried_with_the_rights_on_the_table_it_names() {
         // The owner, both ways; the pieces are its own.
         ok(&db, &mut s, &format!("EXPORT CRDB FROM {t} INTO own_{t}")).await;
         assert_eq!(first_cell(&db, &mut s, &format!("SELECT count(*) > 0 FROM own_{t}")).await.as_deref(), Some("t"));
+        // As a file in one statement, a partitioned table's too.
+        ok(&db, &mut s, &format!("COPY {t} TO STDOUT (FORMAT crdb)")).await;
         ok(&db, &mut s, &format!("IMPORT CRDB INTO {t} FROM own_{t} ONCE")).await;
         ok(&db, &mut s, &format!("IMPORT CRDB INTO {t} FROM own_{t} ONCE")).await;
         assert_eq!(first_cell(&db, &mut s, &format!("SELECT count(*) FROM {t}")).await.as_deref(), Some("4"), "{t}");

@@ -1285,7 +1285,9 @@ pub(super) async fn copy_of_parent(
     let Some(loaded) = load(database, state, &table).await? else {
         return Ok(());
     };
-    if copy.from {
+    // A column file is written from the table by its name, its partitions one
+    // after another (`crdb::copy_out`).
+    if copy.from || copy.crdb {
         return Ok(());
     }
     let columns = if copy.columns.is_empty() {
