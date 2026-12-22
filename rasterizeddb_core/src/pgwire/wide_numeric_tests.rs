@@ -231,3 +231,31 @@ async fn a_declared_precision_past_38_digits_holds_its_values() {
     let e = send(&db, &mut s, "CREATE TABLE dz (x numeric(38,35))").await.expect_err("scale 35 of 38");
     assert!(e.contains("at most 30"), "{e}");
 }
+
+/// A join meets a value past 38 digits however many zeros either side wrote
+/// after it, and one that is short once they are gone meets the short one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_join_meets_values_past_38_digits() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE ja (id int, v numeric)").await;
+    ok(&db, &mut s, "CREATE TABLE jb (id int, v numeric)").await;
+    ok(&db, &mut s, "CREATE TABLE jd (id int, v numeric(60,10))").await;
+    ok(&db, &mut s, "CREATE TABLE jf (id int, v float8)").await;
+    let zeros = "0".repeat(45);
+    ok(&db, &mut s, &format!("INSERT INTO ja VALUES (1, {BIG}), (2, 5), (3, 1.50), (4, NULL), (5, 1e-50), (6, 1e50)")).await;
+    ok(&db, &mut s, &format!("INSERT INTO jb VALUES (10, {BIG}000), (20, 5.{zeros}), (30, 1.5), (40, NULL), (50, 1e-51), (60, -1e50)")).await;
+    ok(&db, &mut s, &format!("INSERT INTO jd VALUES (100, {BIG}), (200, 5)")).await;
+    ok(&db, &mut s, "INSERT INTO jf VALUES (1000, 1e50), (2000, 5)").await;
+    for (q, want) in [
+        ("SELECT a.id, b.id FROM ja a JOIN jb b ON a.v = b.v ORDER BY 1", &["1|10", "2|20", "3|30"][..]),
+        ("SELECT a.id, b.id FROM ja a, jb b WHERE a.v = b.v ORDER BY 1", &["1|10", "2|20", "3|30"]),
+        ("SELECT a.id, b.id FROM ja a LEFT JOIN jb b ON a.v = b.v ORDER BY 1", &["1|10", "2|20", "3|30", "4|NULL", "5|NULL", "6|NULL"]),
+        ("SELECT a.id, d.id FROM ja a JOIN jd d ON a.v = d.v ORDER BY 1", &["1|100", "2|200"]),
+        ("SELECT a.id, f.id FROM ja a JOIN jf f ON a.v = f.v ORDER BY 1", &["2|2000", "6|1000"]),
+        ("SELECT id FROM ja WHERE EXISTS (SELECT 1 FROM jb WHERE jb.v = ja.v) ORDER BY 1", &["1", "2", "3"]),
+        ("SELECT id FROM ja WHERE v NOT IN (SELECT v FROM jb WHERE v IS NOT NULL) ORDER BY 1", &["5", "6"]),
+    ] {
+        assert_eq!(texts(pg_rows(&db, &mut s, q).await), want, "{q}");
+    }
+}

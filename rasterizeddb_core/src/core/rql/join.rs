@@ -681,11 +681,42 @@ enum KeyNumber {
 enum KeyNumberValue {
     Exact(i128, u32),
     Float(u64),
+    /// A NUMERIC past what `Exact` holds: 192 bits of the SHA-256 of its one
+    /// canonical cell, so a key stays a small copied value.
+    Wide([u8; 24]),
 }
 
 impl KeyNumber {
+    /// The key of a NUMERIC past 38 digits (`wide_numeric`). Read as no
+    /// number at all it met nothing, itself included, and the join answered
+    /// without its rows.
+    #[cold]
+    fn read_wide(self, bytes: &[u8]) -> Option<KeyNumberValue> {
+        use crate::core::rql::wide_numeric::{canonical_wide_cell, read_cell};
+        match self {
+            KeyNumber::Instant => None,
+            KeyNumber::Exact { .. } => {
+                let cell = canonical_wide_cell(bytes)?;
+                // Short once the zeros at its end are gone: as a short one.
+                if let Some((m, Some(s))) = crate::core::value_codec::split_decimal_cell(&cell) {
+                    return Some(KeyNumberValue::Exact(m, s));
+                }
+                let mut key = [0u8; 24];
+                key.copy_from_slice(&crate::core::fips::sha256(&cell)[..24]);
+                Some(KeyNumberValue::Wide(key))
+            }
+            KeyNumber::Float { .. } => {
+                let f = read_cell(bytes, None)?.to_f64();
+                Some(KeyNumberValue::Float((if f == 0.0 { 0.0 } else { f }).to_bits()))
+            }
+        }
+    }
+
     fn read(self, bytes: &[u8], ty: &DbType) -> Option<KeyNumberValue> {
         use crate::core::rql::pg_numeric::PgNum;
+        if *ty == DbType::DECIMAL && crate::core::rql::wide_numeric::is_wide_cell(bytes) {
+            return self.read_wide(bytes);
+        }
         let exact = |scale: u32| -> Option<PgNum> {
             match ty {
                 DbType::DECIMAL => match crate::core::value_codec::split_decimal_cell(bytes)? {
