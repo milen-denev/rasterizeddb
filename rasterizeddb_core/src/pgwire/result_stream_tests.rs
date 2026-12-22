@@ -141,7 +141,7 @@ async fn computed_columns_are_streamed() {
     check(&ask(&db, &mut s, "SELECT id, note || '' AS note, pad FROM big WHERE kind = 1", NOW).await, (1..=ROWS).filter(|n| n % 2 == 1));
     // Slots before, between and after stored columns; the condition reads a
     // column that is not asked for.
-    let sql = "SELECT 'k' AS k, id, CASE WHEN note IS NULL THEN -1 ELSE id * 2 END AS c, note, 1.50 AS n FROM big WHERE kind = 0";
+    let sql = "SELECT 'k' AS k, id, CASE WHEN note IS NULL THEN -1 ELSE id * 2 END AS c, note, 1.50 AS n, pad FROM big WHERE kind = 0";
     let streamed = ask(&db, &mut s, sql, NOW).await;
     assert!(result_stream::RESULTS.load(Ordering::Relaxed) >= before + 3, "the results were not streamed");
     // A read with a limit is not streamed.
@@ -155,7 +155,7 @@ async fn computed_columns_are_streamed() {
     assert_eq!(rows.len() as i64, ROWS / 2);
     assert!(rows == sorted(whole.rows));
     let six = rows.iter().find(|r| r[1].as_deref() == Some("6")).unwrap();
-    assert_eq!(six.iter().map(Option::as_deref).collect::<Vec<_>>(), [Some("k"), Some("6"), Some("-1"), None, Some("1.50")]);
+    assert_eq!(six[..5].iter().map(Option::as_deref).collect::<Vec<_>>(), [Some("k"), Some("6"), Some("-1"), None, Some("1.50")]);
 }
 
 /// A value that cannot be computed is the statement's error, whether or not
