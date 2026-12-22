@@ -404,3 +404,50 @@ async fn a_snapshot_older_than_a_change_of_layout_is_refused() {
     assert_eq!(one(&db, &mut b, count).await, "3");
     store::restore_relaid(&key, None);
 }
+
+/// The tables an export, an import and a `COPY` make for themselves are
+/// known by their whole names, not by how these begin.
+#[test]
+fn a_statements_own_table_is_known_by_its_whole_name() {
+    use crate::core::columnar::store::is_stage;
+    for name in ["crdb_stage_0123456789abcdef", "crdb_stage_p_0123456789abcdef"] {
+        assert!(is_stage(name), "{name}");
+    }
+    for name in [
+        "crdb_stage_mine",
+        "crdb_stage_",
+        "crdb_stage_p_",
+        "crdb_stage_0123456789abcde",
+        "crdb_stage_0123456789abcdef0",
+        "crdb_stage_0123456789ABCDEF",
+        "crdb_stage_p_p_0123456789abcdef",
+        "crdb_stage_0123456789abcdef_old",
+        "xcrdb_stage_0123456789abcdef",
+        "crdb_stage_ä123456789abcde",
+    ] {
+        assert!(!is_stage(name), "{name}");
+    }
+}
+
+/// A table a user calls `crdb_stage_…` is in a change stream as any other.
+///
+/// Mutation: `cdc::internal` asks for the prefix alone.
+#[cfg(feature = "logical_replication")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_users_table_named_like_a_statements_own_is_streamed() {
+    use super::feature_round_tests::ok as rows;
+    crate::replication::test_support::init_globals();
+    let dir = tempfile::tempdir().unwrap();
+    let db = Arc::new(Database::new_named(&dir.path().to_string_lossy(), false, "stage_stream").await);
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE crdb_stage_mine (id INT PRIMARY KEY, t TEXT)").await;
+    rows(&db, &mut s, "SELECT pg_create_logical_replication_slot('stage_stream', 'test_decoding', true)").await;
+    ok(&db, &mut s, "INSERT INTO crdb_stage_mine VALUES (1, 'a')").await;
+    ok(&db, &mut s, "DELETE FROM crdb_stage_mine WHERE id = 1").await;
+    let changes = rows(&db, &mut s, "SELECT * FROM pg_logical_slot_get_changes('stage_stream', NULL, NULL)").await;
+    let data: Vec<String> = changes.iter().filter_map(|r| r.get(2).cloned().flatten()).collect();
+    for kind in ["INSERT", "DELETE"] {
+        assert_eq!(data.iter().filter(|d| d.contains(&format!("crdb_stage_mine: {kind}"))).count(), 1, "{data:?}");
+    }
+    rows(&db, &mut s, "SELECT pg_drop_replication_slot('stage_stream')").await;
+}

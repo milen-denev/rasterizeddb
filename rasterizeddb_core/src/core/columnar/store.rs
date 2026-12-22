@@ -1897,6 +1897,16 @@ pub async fn waiting<S: StorageIO>(table: &Table<S>) -> Option<u64> {
 /// itself starts with.
 pub const STAGE_PREFIX: &str = "crdb_stage_";
 
+/// Whether `name` is the name of such a table: the prefix, `p_` for one of a
+/// `COPY`, and sixteen lower-case hexadecimal digits. The prefix alone is
+/// not enough: a user's `crdb_stage_orders` was in no change stream and in
+/// no log of a Raft group.
+pub fn is_stage(name: &str) -> bool {
+    name.strip_prefix(STAGE_PREFIX).is_some_and(|rest| {
+        let digits = rest.strip_prefix("p_").unwrap_or(rest);
+        digits.len() == 16 && digits.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
 
 /// Moves the rows that wait in column-only `table`'s row files into row
 /// groups, as transaction `tx`: the rows `tx` sees are written as groups
@@ -1913,7 +1923,7 @@ pub async fn move_waiting<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result
     // rows stay where every replica has them. (The table an export or an
     // import makes for itself is this node's from start to end.)
     #[cfg(feature = "sharding_raft")]
-    if crate::core::shard::capture::active() && !table.schema.name.starts_with(STAGE_PREFIX) {
+    if crate::core::shard::capture::active() && !is_stage(&table.schema.name) {
         return Ok(0);
     }
     let lock = freeze_lock(&table.io_schema.get_name());

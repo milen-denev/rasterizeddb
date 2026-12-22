@@ -181,7 +181,7 @@ pub fn addressable(schema: &crate::core::row::schema::TableSchema) -> Result<(),
 /// before it ends: this node's from start to end.
 fn is_stage(table: &str) -> bool {
     #[cfg(feature = "columnar")]
-    return table.starts_with(crate::core::columnar::store::STAGE_PREFIX);
+    return crate::core::columnar::store::is_stage(table);
     #[cfg(not(feature = "columnar"))]
     {
         let _ = table;
