@@ -16,7 +16,7 @@ import {
   type ColumnInfo, type RowBuilder, type Statement,
 } from './protocol.js';
 import { Sql } from './sql.js';
-import { arrayElementOid, MissingScale, Oid, textParser, type DecodeOptions, type ElementParser } from './values.js';
+import { arrayElementOid, cidrText, MissingScale, Oid, textParser, type DecodeOptions, type ElementParser } from './values.js';
 import type { Transport } from '../transport/types.js';
 
 export interface QueryOptions {
@@ -104,6 +104,21 @@ const ISOLATION: Record<string, IsolationLevel> = {
 
 function toStatement(s: Statement | Sql): Statement {
   return s instanceof Sql ? s.toStatement() : s;
+}
+
+const START = String.raw`(?:^|;)(?:\s|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*`;
+/** Settings: made outside a block they last; made inside one they end with it. */
+const SETTING = new RegExp(START + String.raw`(?:set\s+(?!\s|local\b|transaction\b|constraints\b)|reset\s)|\bset_config\s*\(`, 'i');
+/** Prepared statements, temporary tables and session locks outlive the block too. */
+const KEPT = new RegExp(START + String.raw`(?:prepare\s+(?!\s|transaction\b)|create\s+(?:(?:local|global)\s+)?temp(?:orary)?\s)|\bpg_(?:try_)?advisory_lock(?:_shared)?\s*\(`, 'i');
+
+/**
+ * Whether `sql` leaves something in its connection's session. The server keeps
+ * a rastcp/1 connection's session, so the pool does not hand such a connection
+ * to the next caller. A false yes costs one new connection.
+ */
+export function leavesSessionState(sql: string, inBlock = false): boolean {
+  return KEPT.test(sql) || (!inBlock && SETTING.test(sql));
 }
 
 // ----------------------------------------------------------------- pool
@@ -238,7 +253,7 @@ class Pool {
   }
 
   release(c: Connection): void {
-    if (c.broken || c.inBlock || this.closed) {
+    if (c.broken || c.inBlock || c.touched || this.closed) {
       this.total--;
       c.close();
       this.wake();
@@ -492,6 +507,7 @@ export class Client implements Executor {
     const started = this.config.log ? performance.now() : 0;
     const params = statement.params ?? [];
     let describe: Promise<Description | null> | undefined;
+    if (!conn.tagged && !conn.touched) conn.touched = leavesSessionState(statement.sql, conn.inBlock);
     try {
       const exec = params.length > 0 ? await this.execSupported(conn) : false;
       const rowMode = options?.rowMode ?? 'object';
@@ -590,7 +606,8 @@ export class Client implements Executor {
             return inner === undefined ? undefined : textParser(inner, this.decode) ?? ((t: string) => t);
           });
           const scales = columns.map((c) => (c.oid === Oid.numeric && c.typmod >= 4 ? (c.typmod - 4) & 0xffff : undefined));
-          d = { columns, build: rowBuilder(columns.map((c) => c.name), undefined, element), scales };
+          const post = columns.map((c) => (c.oid === Oid.cidr ? cidrText : undefined));
+          d = { columns, build: rowBuilder(columns.map((c) => c.name), post, element), scales };
         }
       }
     } catch (e) {
@@ -604,6 +621,7 @@ export class Client implements Executor {
   /** The simple-query form: rendered text, names and types from the server. Several statements are fine. */
   async runSimple<R>(conn: Connection, statement: Statement, options?: QueryOptions): Promise<QueryResult<R>> {
     const text = renderStatement(statement);
+    if (!conn.touched) conn.touched = leavesSessionState(text, conn.inBlock);
     const { answer, stopped } = await this.send(
       conn,
       (w, token) => {

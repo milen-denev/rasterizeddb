@@ -72,6 +72,8 @@ export class Connection {
   lastUsed = Date.now();
   /** On rastcp/1: whether a transaction block is open, as far as answers have said. */
   inBlock = false;
+  /** On rastcp/1: whether a statement left something in its session that the next user must not find. */
+  touched = false;
   onBroken: ((c: Connection) => void) | undefined;
 
   private constructor(
