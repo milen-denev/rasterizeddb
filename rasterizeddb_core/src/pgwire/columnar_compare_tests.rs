@@ -90,3 +90,72 @@ async fn a_delete_by_a_range_takes_that_range_alone() {
         }
     }
 }
+
+const EQUALS: [&str; 6] = [
+    "(1, '1 day', '{1.0,2}', '{0,1}', '{\"{\\\"a\\\":1}\"}', '{1 day}', '[1.0,2)', '{a,b}', '{1,2}')",
+    "(2, '24 hours', '{1,2.00}', '{-0,1}', '{\"{\\\"a\\\":1.0}\"}', '{24:00:00}', '[1,2.00)', '{a,b}', '{1,2}')",
+    "(3, '1 mon', '{1,2.5}', '{0,2}', '{\"{\\\"a\\\":2}\"}', '{1 mon}', '(1,2)', '{ab}', '{2,1}')",
+    "(4, '30 days', '{}', '{}', '{}', '{30 days,NULL}', 'empty', '{}', '{}')",
+    "(5, '-1 day', '{1,2,3}', '{NULL}', '{NULL}', '{NULL}', '[1,2]', '{NULL}', '{NULL}')",
+    "(6, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+];
+
+/// Each column: how many rows each group has, by its first row, and how many
+/// values there are.
+const GROUPS: [(&str, &str, &str); 8] = [
+    ("iv", "1|2;3|2;5|1;6|1", "3"),
+    ("na", "1|2;3|1;4|1;5|1;6|1", "4"),
+    ("fa", "1|2;3|1;4|1;5|1;6|1", "4"),
+    ("ja", "1|2;3|1;4|1;5|1;6|1", "4"),
+    ("ia", "1|2;3|1;4|1;5|1;6|1", "4"),
+    ("r", "1|2;3|1;4|1;5|1;6|1", "4"),
+    ("ta", "1|2;3|1;4|1;5|1;6|1", "4"),
+    ("n", "1|2;3|1;4|1;5|1;6|1", "4"),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn equal_intervals_arrays_and_ranges_are_one_group() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let columns = "id INT, iv INTERVAL, na NUMERIC[], fa FLOAT8[], ja JSONB[], ia INTERVAL[], r NUMRANGE, ta TEXT[], n INT[]";
+    // (The column engine's own grouping is its own; these are read by the
+    // row executor, from any kind of table.)
+    ok(&db, &mut s, &format!("CREATE TABLE eq ({columns})")).await;
+    ok(&db, &mut s, &format!("INSERT INTO eq VALUES {}", EQUALS.join(", "))).await;
+    for (column, groups, values) in GROUPS {
+        let by_group = format!("SELECT min(id), count(*) FROM eq GROUP BY {column} ORDER BY 1");
+        assert_eq!(read(&db, &mut s, &by_group).await, groups, "GROUP BY {column}");
+        assert_eq!(read(&db, &mut s, &format!("SELECT count(DISTINCT {column}) FROM eq")).await, values, "count(DISTINCT {column})");
+        // NULL is one more row of a DISTINCT.
+        let all = pg_rows(&db, &mut s, &format!("SELECT DISTINCT {column} FROM eq")).await.len();
+        assert_eq!(all, groups.split(';').count(), "DISTINCT {column}");
+        let on = pg_rows(&db, &mut s, &format!("SELECT DISTINCT ON ({column}) {column}, id FROM eq ORDER BY {column}, id")).await.len();
+        assert_eq!(on, groups.split(';').count(), "DISTINCT ON ({column})");
+    }
+    // The group shows its first row's value.
+    assert_eq!(read(&db, &mut s, "SELECT iv, count(*) FROM eq WHERE id < 3 GROUP BY iv").await, "1 day|2");
+    assert_eq!(read(&db, &mut s, "SELECT na, count(*) FROM eq WHERE id < 3 GROUP BY na").await, "{1.0,2}|2");
+    assert_eq!(read(&db, &mut s, "SELECT iv * 2, count(*) FROM eq WHERE id < 3 GROUP BY iv * 2").await, "2 days|2");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn intervals_group_alike_on_every_kind_of_table() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let rows = ["(1, '1 day')", "(2, '24 hours')", "(3, '1 mon')", "(4, '30 days')", "(5, '-1 day')", "(6, NULL)"];
+    for t in five(&db, &mut s, "iv", "id INT, iv INTERVAL", &rows).await {
+        let by_group = read(&db, &mut s, &format!("SELECT min(id), count(*) FROM {t} GROUP BY iv ORDER BY 1")).await;
+        assert_eq!(by_group, "1|2;3|2;5|1;6|1", "{t}");
+        assert_eq!(read(&db, &mut s, &format!("SELECT count(DISTINCT iv) FROM {t}")).await, "3", "{t}");
+        assert_eq!(pg_rows(&db, &mut s, &format!("SELECT DISTINCT iv FROM {t}")).await.len(), 4, "{t}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn count_distinct_knows_a_document_by_its_value() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE dj (id INT, j JSONB)").await;
+    ok(&db, &mut s, "INSERT INTO dj VALUES (1, '{\"a\":1}'), (2, '{\"a\":1.0}'), (3, '{\"a\":2}'), (4, '[]'), (5, '{\"a\":1}'), (6, NULL)").await;
+    assert_eq!(read(&db, &mut s, "SELECT count(DISTINCT j) FROM dj").await, "3");
+}

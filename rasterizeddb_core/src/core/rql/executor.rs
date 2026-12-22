@@ -31498,6 +31498,13 @@ async fn execute_query_rows_body(
         .filter(|f| !f.is_deleted && f.db_type == crate::core::db_type::DbType::JSONB)
         .map(|f| f.write_order)
         .collect();
+    // And the stored arrays, intervals and ranges, for the same reason.
+    let value_keyed: Vec<(u64, &crate::core::db_type::DbType)> = schema
+        .fields
+        .iter()
+        .filter(|f| distinct && !f.is_deleted && crate::core::pg_types::has_group_key(&f.db_type))
+        .map(|f| (f.write_order, &f.db_type))
+        .collect();
 
     // Only NULL retyping and trimming to do to a plain table's rows: the
     // scan is told, and writes them so (`row::shaped`). Every other step
@@ -32057,6 +32064,20 @@ async fn execute_query_rows_body(
                                         );
                                         continue;
                                     }
+                                    // An interval, an array or a range
+                                    // by its value: `1 day` is `24:00:00`.
+                                    let computed = value_slots.iter().any(|(p, ..)| *p == position);
+                                    let declared = value_keyed
+                                        .iter()
+                                        .find(|(id, _)| !computed && *id == u64::from(c.schema_id))
+                                        .map_or(&c.column_type, |(_, t)| *t);
+                                    if !is_null && crate::core::pg_types::has_group_key(declared) {
+                                        let value = crate::core::pg_types::group_key(declared, c.data.into_slice());
+                                        key.push(u8::MAX - 2);
+                                        key.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                                        key.extend_from_slice(&value);
+                                        continue;
+                                    }
                                     // A legacy `CHAR` by its one stored
                                     // form: an older build's `'a '` and
                                     // `'a'` cells are one value, as
@@ -32153,6 +32174,15 @@ async fn execute_query_rows_body(
                                             &row,
                                             slot_schema,
                                         ) {
+                                            // (By its value where bytes do not say it.)
+                                            Ok(crate::core::rql::expr::Value::Data { bytes, db_type })
+                                                if crate::core::pg_types::has_group_key(&db_type) =>
+                                            {
+                                                let value = crate::core::pg_types::group_key(&db_type, &bytes);
+                                                key.push(1);
+                                                key.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                                                key.extend_from_slice(&value);
+                                            }
                                             Ok(value) => {
                                                 key.extend_from_slice(format!("{value:?}").as_bytes());
                                                 key.push(0);

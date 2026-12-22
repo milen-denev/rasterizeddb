@@ -1607,6 +1607,113 @@ pub fn range_sort_key(db_type: &DbType, bytes: &[u8]) -> Option<(bool, i128, boo
     ))
 }
 
+/// Whether equal values of `db_type` may be stored as different bytes in a
+/// way [`group_key`] tells: `1 day` and `24:00:00`, `{1.0}` and `{1}`,
+/// `[1.0,2)` and `[1,2)`.
+pub fn has_group_key(db_type: &DbType) -> bool {
+    matches!(db_type, DbType::INTERVAL | DbType::ARRAY | DbType::ARRAYOF(_)) || range_element(db_type).is_some()
+}
+
+/// What a value of `db_type` is grouped and made distinct by: the same bytes
+/// for two values exactly when `=` calls them equal. Borrowed where the
+/// stored bytes are that already, or are not a value of the type.
+///
+/// Only for the types [`has_group_key`] names. A document, a NUMERIC cell, a
+/// float and a legacy `CHAR` have keys of their own (`jsonb::push_group_key`,
+/// `value_codec::canonical_numeric_cell` and `canonical_float_cell`).
+pub fn group_key<'a>(db_type: &DbType, bytes: &'a [u8]) -> std::borrow::Cow<'a, [u8]> {
+    use std::borrow::Cow;
+    let key = match db_type {
+        DbType::INTERVAL => decode_interval(bytes).map(|iv| interval_sort_key(iv).to_be_bytes().to_vec()),
+        DbType::ARRAY | DbType::ARRAYOF(_) => array_group_key(bytes),
+        t if range_element(t).is_some() => range_sort_key(t, bytes).map(|(some, lower, open, upper, closed)| {
+            let mut out = Vec::with_capacity(35);
+            out.extend_from_slice(&[u8::from(some), u8::from(open), u8::from(closed)]);
+            out.extend_from_slice(&lower.to_be_bytes());
+            out.extend_from_slice(&upper.to_be_bytes());
+            out
+        }),
+        _ => None,
+    };
+    key.map_or(Cow::Borrowed(bytes), Cow::Owned)
+}
+
+/// [`group_key`] of an array: its dimensions and its elements' keys. `None`
+/// when its bytes are its key, as for elements whose text is one per value.
+fn array_group_key(bytes: &[u8]) -> Option<Vec<u8>> {
+    let (oid, dims, elements) = crate::core::value_codec::decode_array_dims(bytes)?;
+    // An empty array has several stored forms.
+    if elements.is_empty() {
+        return Some(Vec::new());
+    }
+    let element = match oid {
+        700 => DbType::F32,
+        701 => DbType::F64,
+        1186 => DbType::INTERVAL,
+        1700 => DbType::DECIMAL,
+        3802 => DbType::JSONB,
+        3904 => DbType::INT4RANGE,
+        3926 => DbType::INT8RANGE,
+        3906 => DbType::NUMRANGE,
+        3908 => DbType::TSRANGE,
+        3910 => DbType::TSTZRANGE,
+        3912 => DbType::DATERANGE,
+        _ => return None,
+    };
+    let mut out = Vec::with_capacity(bytes.len() + 16);
+    out.push(dims.len() as u8);
+    for d in &dims {
+        out.extend_from_slice(&(*d as u64).to_be_bytes());
+    }
+    for e in &elements {
+        let Some(e) = e else {
+            out.push(0);
+            continue;
+        };
+        out.push(1);
+        // An element is kept as its text.
+        let at = out.len();
+        out.extend_from_slice(&[0; 4]);
+        push_element_key(&element, e, &mut out);
+        let len = (out.len() - at - 4) as u32;
+        out[at..at + 4].copy_from_slice(&len.to_be_bytes());
+    }
+    Some(out)
+}
+
+fn push_element_key(element: &DbType, raw: &[u8], out: &mut Vec<u8>) {
+    let Ok(text) = std::str::from_utf8(raw) else {
+        return out.extend_from_slice(raw);
+    };
+    // A numeric's own digits: a cell of the engine's scale would round them.
+    if *element == DbType::DECIMAL {
+        let (negative, digits) = match text.strip_prefix('-') {
+            Some(rest) => (true, rest),
+            None => (false, text),
+        };
+        let plain = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit() || b == b'.');
+        if !plain {
+            return out.extend_from_slice(raw);
+        }
+        let digits = digits.trim_start_matches('0');
+        let digits = if digits.contains('.') { digits.trim_end_matches('0').trim_end_matches('.') } else { digits };
+        if negative && !digits.is_empty() {
+            out.push(b'-');
+        }
+        return out.extend_from_slice(digits.as_bytes());
+    }
+    let Some(cell) = crate::core::value_codec::encode_element(element, text) else {
+        return out.extend_from_slice(raw);
+    };
+    if *element == DbType::JSONB {
+        crate::core::jsonb::push_group_key(&cell, out);
+    } else if let Some(one) = crate::core::value_codec::canonical_float_cell(element, &cell) {
+        out.extend_from_slice(&one);
+    } else {
+        out.extend_from_slice(&group_key(element, &cell));
+    }
+}
+
 #[cfg(test)]
 mod interval_unit_tests {
     use super::parse_interval;
