@@ -2147,9 +2147,6 @@ impl Joining {
         }
         self.edges = keep;
         let kind = if lkeys.is_empty() { JoinKind::Cross } else { JoinKind::Inner };
-        if kind == JoinKind::Cross && cur.est > 100_000.0 && r.est > 100_000.0 {
-            return Err("cross join of two large relations".into());
-        }
         let base = cur.base.max(r.base);
         // The hash table is built over the right side: the smaller one.
         let (l, lkeys, r, rkeys) =

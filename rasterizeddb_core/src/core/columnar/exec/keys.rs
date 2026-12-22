@@ -526,13 +526,14 @@ fn parts_of<C: AsRef<Col>>(cols: &[C], rows: usize) -> Option<Vec<(i64, u64)>> {
         .collect()
 }
 
-/// The pairs of rows with equal keys, by probe row, and the probe rows
-/// with a NULL in their key.
+/// The pairs of rows with equal keys, by probe row.
 pub struct Pairs {
     pub probe: Vec<u32>,
     pub build: Vec<u32>,
-    pub nulls: Option<Vec<bool>>,
 }
+
+/// The most pairs handed on at a time.
+pub const PAIRS: usize = 1 << 16;
 
 fn int_key(keys: &[BE]) -> bool {
     matches!(keys, [BE { ty: Ty::Int | Ty::Date | Ty::Ts, .. }])
@@ -594,28 +595,74 @@ impl RowTable {
         }
     }
 
+    /// Whether the rows of a chain all have one key (not only one hash).
+    pub fn exact(&self) -> bool {
+        !matches!(self.found, Found::Hash(..))
+    }
+
     /// The rows of `probe` paired with those of `build` (the batch the
-    /// table was made over) that have the same key.
+    /// table was made over) that have the same key. For tables whose keys
+    /// repeat little: [`RowTable::each_pairs`] is for the others.
     pub fn pairs(&self, build: &Batch, probe: &Batch, keys: &[BE]) -> Result<Pairs, String> {
+        let mut out = Pairs { probe: Vec::new(), build: Vec::new() };
+        self.each_pairs(build, probe, keys, &|_| false, &mut |pi, bi, _| {
+            if out.probe.is_empty() {
+                out = Pairs { probe: pi, build: bi };
+            } else {
+                out.probe.extend(pi);
+                out.build.extend(bi);
+            }
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Hands on the pairs of `probe`'s rows with `build`'s of the same key,
+    /// by probe row, at most [`PAIRS`] at a time: a few keys with many rows on
+    /// both sides make more pairs than there is memory for. With each lot
+    /// comes the probe row before which every row has had all its pairs; the
+    /// last lot, which may be empty, comes with the number of rows. Rows whose
+    /// first candidate `skip` names are left out. The answer: the probe rows
+    /// with a NULL in their key.
+    pub fn each_pairs(
+        &self,
+        build: &Batch,
+        probe: &Batch,
+        keys: &[BE],
+        skip: &dyn Fn(u32) -> bool,
+        f: &mut dyn FnMut(Vec<u32>, Vec<u32>, usize) -> Result<(), String>,
+    ) -> Result<Option<Vec<bool>>, String> {
         let cols = eval_cols(probe, keys)?;
         let (heads, nulls) = self.heads(&cols, probe.rows);
+        let mut hand = |mut pi: Vec<u32>, mut bi: Vec<u32>, done: usize| {
+            if let Some(ok) = self.alike(build, &cols, &pi, &bi) {
+                keep(&ok, &mut pi, &mut bi);
+            }
+            f(pi, bi, done)
+        };
         let (mut pi, mut bi): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
         if self.unique {
             probe::hits(kernels(), &heads, &mut pi, &mut bi);
         } else {
             for (i, h) in heads.iter().enumerate() {
                 let mut j = *h;
+                if j == NONE || skip(j) {
+                    continue;
+                }
                 while j != NONE {
+                    if pi.len() == PAIRS {
+                        super::room::check()?;
+                        let next = || Vec::with_capacity(PAIRS);
+                        hand(std::mem::replace(&mut pi, next()), std::mem::replace(&mut bi, next()), i)?;
+                    }
                     pi.push(i as u32);
                     bi.push(j);
                     j = self.next[j as usize];
                 }
             }
         }
-        if let Some(ok) = self.alike(build, &cols, &pi, &bi) {
-            keep(&ok, &mut pi, &mut bi);
-        }
-        Ok(Pairs { probe: pi, build: bi, nulls })
+        hand(pi, bi, probe.rows)?;
+        Ok(nulls)
     }
 
     /// Which probe rows have a build row of their keys that passes `test`
@@ -631,14 +678,22 @@ impl RowTable {
         let cols = eval_cols(probe, keys)?;
         let (heads, nulls) = self.heads(&cols, probe.rows);
         let mut found = vec![false; probe.rows];
+        let mut passing = |pi: &[u32], bi: &[u32], found: &mut [bool]| -> Result<Vec<bool>, String> {
+            super::room::check()?;
+            let mut ok = test(pi, bi)?;
+            if let Some(alike) = self.alike(build, &cols, pi, bi) {
+                ok.iter_mut().zip(alike).for_each(|(o, a)| *o &= a);
+            }
+            pi.iter().zip(&ok).filter(|(_, ok)| **ok).for_each(|(i, _)| found[*i as usize] = true);
+            Ok(ok)
+        };
         let (mut pi, mut bi): (Vec<u32>, Vec<u32>) = (Vec::new(), Vec::new());
         probe::hits(kernels(), &heads, &mut pi, &mut bi);
         let mut round = 0;
         while !pi.is_empty() {
-            // A few rows with many candidates each: all of those at once.
+            // A few rows with many candidates each: many of those at once.
             round += 1;
-            let last = round == 8 && !self.unique;
-            if last {
+            if round == 8 && !self.unique {
                 let (mut p, mut b) = (Vec::new(), Vec::new());
                 for (i, h) in pi.iter().zip(&bi) {
                     let mut j = *h;
@@ -646,16 +701,21 @@ impl RowTable {
                         p.push(*i);
                         b.push(j);
                         j = self.next[j as usize];
+                        if p.len() == PAIRS {
+                            passing(&p, &b, &mut found)?;
+                            p.clear();
+                            b.clear();
+                            if found[*i as usize] {
+                                break;
+                            }
+                        }
                     }
                 }
-                (pi, bi) = (p, b);
+                passing(&p, &b, &mut found)?;
+                break;
             }
-            let mut ok = test(&pi, &bi)?;
-            if let Some(alike) = self.alike(build, &cols, &pi, &bi) {
-                ok.iter_mut().zip(alike).for_each(|(o, a)| *o &= a);
-            }
-            pi.iter().zip(&ok).filter(|(_, ok)| **ok).for_each(|(i, _)| found[*i as usize] = true);
-            if last || self.unique {
+            let ok = passing(&pi, &bi, &mut found)?;
+            if self.unique {
                 break;
             }
             let mut n = 0;

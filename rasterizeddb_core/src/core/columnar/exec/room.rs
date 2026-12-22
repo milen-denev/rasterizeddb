@@ -206,6 +206,28 @@ pub fn take(bytes: i64) {
     }
 }
 
+/// [`take`], for rows an operator gathers and cannot write to a file: ends
+/// the statement when it holds twice what it could alone, or a good part of
+/// that while the process has nothing left. (A join's or a cross join's rows
+/// may be many times those it reads: they took a machine's whole memory.)
+pub fn grown(bytes: usize) -> Result<(), String> {
+    take(bytes as i64);
+    with(|r| {
+        r.check()?;
+        let (held, most) = (r.held.load(Ordering::Relaxed).max(0) as u64, r.most());
+        if held >= most.saturating_mul(2) || held >= most / 16 && process_left() == 0 {
+            return Err(format!(
+                "out of memory: this statement held more than there is room for: {} MB of rows, with {} MB for \
+                 columnar queries (--columnar-memory)",
+                held >> 20,
+                most >> 20
+            ));
+        }
+        Ok(())
+    })
+    .unwrap_or(Ok(()))
+}
+
 /// Whether `bytes` more would be too much to hold.
 pub fn over(bytes: u64) -> bool {
     with(|r| r.left() < bytes).unwrap_or(false)

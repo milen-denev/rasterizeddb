@@ -138,6 +138,7 @@ fn run(f: &WinSpec, arg: Option<&Col>, p: Range<usize>, peers: &[bool], out: &mu
             // What the fold holds: rows `held`, and the value they gave.
             let mut held = p.start..p.start;
             let mut value: Option<Scalar> = None;
+            let mut steps = 0usize;
             for i in p.clone() {
                 let (peer, _) = step(i);
                 let start = match f.frame.start {
@@ -159,20 +160,37 @@ fn run(f: &WinSpec, arg: Option<&Col>, p: Range<usize>, peers: &[bool], out: &mu
                     }
                     continue;
                 }
+                // The rows that left the frame are taken out again; or, where
+                // that is not possible or fewer rows stay than left, the
+                // frame is added up anew.
                 if frame.start != held.start || frame.end < held.end {
-                    fold = Fold::new(f);
-                    held = frame.start..frame.start;
+                    let left = held.start..frame.start.min(held.end);
+                    let stay = frame.start >= held.start && frame.end >= held.end && frame.start < held.end;
                     value = None;
+                    if stay && fold.shrinks(arg) {
+                        for j in left {
+                            fold.remove(arg, j)?;
+                        }
+                        held.start = frame.start;
+                    } else {
+                        fold = Fold::new(f);
+                        held = frame.start..frame.start;
+                    }
                 }
                 if frame.end > held.end {
                     for j in held.end..frame.end {
+                        // (A frame added up anew for every row is slow work.)
+                        steps += 1;
+                        if steps % 4096 == 0 {
+                            super::room::check()?;
+                        }
                         fold.add(arg, j)?;
                     }
                     held.end = frame.end;
                     value = None;
                 }
                 if value.is_none() {
-                    value = Some(fold.value(f)?);
+                    value = Some(fold.value(f, arg)?);
                 }
                 out.push(value.as_ref().expect("just made"));
             }
@@ -187,8 +205,13 @@ struct Fold {
     n: i64,
     whole: i128,
     own: PgNum,
+    /// How many of `own`'s values have each number of places: the sum shows
+    /// the most of those still in it.
+    places: Vec<u32>,
     float: f64,
-    best: Scalar,
+    /// Of a minimum or a maximum, the rows that are it now or will be once
+    /// those before them have left the frame.
+    best: std::collections::VecDeque<usize>,
 }
 
 impl Fold {
@@ -198,7 +221,50 @@ impl Fold {
     }
 
     fn new_of(f: WinAgg) -> Fold {
-        Fold { f, n: 0, whole: 0, own: PgNum::int(0), float: 0.0, best: Scalar::Null }
+        Fold { f, n: 0, whole: 0, own: PgNum::int(0), places: Vec::new(), float: 0.0, best: Default::default() }
+    }
+
+    /// Whether [`Fold::remove`] can take a row out. A sum of doubles depends
+    /// on the order they are added in: it is made anew, as PostgreSQL does.
+    fn shrinks(&self, arg: Option<&Col>) -> bool {
+        !(matches!(self.f, WinAgg::Sum | WinAgg::Avg) && matches!(arg.map(|a| &a.data), Some(Data::F64(_))))
+    }
+
+    /// Takes out row `i`, the first of those added.
+    fn remove(&mut self, arg: Option<&Col>, i: usize) -> Result<(), String> {
+        let Some(arg) = arg else {
+            self.n -= 1;
+            return Ok(());
+        };
+        if arg.is_null(i) {
+            return Ok(());
+        }
+        self.n -= 1;
+        match self.f {
+            WinAgg::CountStar | WinAgg::Count => {}
+            WinAgg::Sum | WinAgg::Avg => match &arg.data {
+                Data::I64(v) => self.whole -= v[i] as i128,
+                Data::D64(v, s) => self.whole -= v[i] as i128 * dec_mul(*s),
+                Data::I128(v) => self.whole -= v[i],
+                Data::Num(v) => {
+                    let less = PgNum { m: v[i].m.checked_neg().ok_or(crate::core::rql::expr::PAST_38_DIGITS)?, s: v[i].s };
+                    self.own = self.own.add(less).ok_or(crate::core::rql::expr::PAST_38_DIGITS)?;
+                    self.places[v[i].s as usize] -= 1;
+                    // No value left has more places: the digits past are zeros.
+                    let most = self.places.iter().rposition(|n| *n > 0).unwrap_or(0) as u32;
+                    if most < self.own.s {
+                        self.own = self.own.round_to(most).ok_or(crate::core::rql::expr::PAST_38_DIGITS)?;
+                    }
+                }
+                _ => return Err("a sum of what is no number".into()),
+            },
+            WinAgg::Min | WinAgg::Max => {
+                if self.best.front() == Some(&i) {
+                    self.best.pop_front();
+                }
+            }
+        }
+        Ok(())
     }
 
     fn add(&mut self, arg: Option<&Col>, i: usize) -> Result<(), String> {
@@ -216,22 +282,32 @@ impl Fold {
                 Data::I64(v) => self.whole += v[i] as i128,
                 Data::D64(v, s) => self.whole += v[i] as i128 * dec_mul(*s),
                 Data::I128(v) => self.whole += v[i],
-                Data::Num(v) => self.own = self.own.add(v[i]).ok_or(crate::core::rql::expr::PAST_38_DIGITS)?,
+                Data::Num(v) => {
+                    self.own = self.own.add(v[i]).ok_or(crate::core::rql::expr::PAST_38_DIGITS)?;
+                    let s = v[i].s as usize;
+                    if self.places.len() <= s {
+                        self.places.resize(s + 1, 0);
+                    }
+                    self.places[s] += 1;
+                }
                 Data::F64(v) => self.float += v[i],
                 _ => return Err("a sum of what is no number".into()),
             },
             WinAgg::Min | WinAgg::Max => {
                 let x = arg.scalar(i);
                 let better = if self.f == WinAgg::Max { std::cmp::Ordering::Greater } else { std::cmp::Ordering::Less };
-                if self.best.is_null() || scalar_cmp(&x, &self.best, padded(&arg.db)) == Some(better) {
-                    self.best = x;
+                while let Some(last) = self.best.back()
+                    && scalar_cmp(&x, &arg.scalar(*last), padded(&arg.db)) == Some(better)
+                {
+                    self.best.pop_back();
                 }
+                self.best.push_back(i);
             }
         }
         Ok(())
     }
 
-    fn value(&self, f: &WinSpec) -> Result<Scalar, String> {
+    fn value(&self, f: &WinSpec, arg: Option<&Col>) -> Result<Scalar, String> {
         if matches!(self.f, WinAgg::CountStar | WinAgg::Count) {
             return Ok(Scalar::Int(self.n));
         }
@@ -240,7 +316,10 @@ impl Fold {
         }
         let of = f.arg.as_ref().map(|a| a.ty);
         Ok(match (self.f, of) {
-            (WinAgg::Min | WinAgg::Max, _) => self.best.clone(),
+            (WinAgg::Min | WinAgg::Max, _) => match (self.best.front(), arg) {
+                (Some(i), Some(arg)) => arg.scalar(*i),
+                _ => Scalar::Null,
+            },
             (WinAgg::Sum, Some(Ty::F64)) => Scalar::F64(self.float),
             (WinAgg::Avg, Some(Ty::F64)) => Scalar::F64(self.float / self.n as f64),
             (WinAgg::Sum, Some(Ty::Num)) => Scalar::Num(self.own),

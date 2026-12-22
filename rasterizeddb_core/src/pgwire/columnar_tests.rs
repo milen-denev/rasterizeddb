@@ -2247,3 +2247,131 @@ async fn column_only_after_is_refused_where_no_partition_could_become_one() {
     assert!(e.contains("42P16") && e.contains("USING columnar"), "{e}");
     assert!(!db.has_table("nt"));
 }
+
+/// Joins whose keys repeat on both sides make far more pairs than either side
+/// has rows, and hand them on a lot at a time (`keys::PAIRS`): no row is lost
+/// or made twice where a lot ends, of any kind of join. The tables have
+/// 180,000 and more pairs.
+#[tokio::test(flavor = "multi_thread")]
+async fn joins_with_many_pairs_answer_as_a_row_table() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE pr (id INT NOT NULL, a INT, v TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO pr SELECT g, CASE WHEN g % 50 = 0 THEN NULL ELSE g % 2 END, 'v' || g % 5 FROM generate_series(1, 600) g").await;
+    for (t, using) in [("pc", "columnar"), ("po", "column_only")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT NOT NULL, a INT, v TEXT) USING {using}")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} SELECT * FROM pr ORDER BY id")).await;
+    }
+    crate::core::columnar::exec::fallback::refused_for_tests().lock().unwrap().insert("po".into());
+    alike(
+        &db,
+        &mut s,
+        "pr",
+        &["pc", "po"],
+        &[
+            "SELECT count(*), sum(x.id), sum(y.id) FROM {t} x JOIN {t} y ON x.a = y.a",
+            "SELECT count(*), sum(x.id + y.id) FROM {t} x JOIN {t} y ON x.a = y.a AND x.id < y.id",
+            "SELECT count(*), sum(x.id), sum(y.id), count(y.id) FROM {t} x LEFT JOIN {t} y ON x.a = y.a AND x.id < y.id - 100",
+            "SELECT count(*), sum(x.id), sum(y.id), count(x.id), count(y.id) FROM {t} x FULL JOIN (SELECT * FROM {t} WHERE id < 500) y ON x.a = y.a",
+            "SELECT x.v, count(*), sum(y.id) FROM {t} x JOIN {t} y ON x.v = y.v GROUP BY x.v ORDER BY x.v",
+            "SELECT count(*), sum(id) FROM {t} x WHERE EXISTS (SELECT 1 FROM {t} y WHERE y.a = x.a AND y.id > x.id + 400)",
+            "SELECT count(*), sum(id) FROM {t} x WHERE NOT EXISTS (SELECT 1 FROM {t} y WHERE y.a = x.a AND y.id > x.id + 400)",
+            "SELECT count(*), sum(id) FROM {t} x WHERE EXISTS (SELECT 1 FROM {t} y WHERE y.a = x.a AND y.id < 20)",
+            "SELECT count(*) FROM {t} x WHERE a NOT IN (SELECT a FROM {t} y WHERE y.id % 2 = 1 AND y.a IS NOT NULL)",
+            "SELECT count(*), sum(x.id), min(y.id) FROM {t} x, {t} y WHERE x.id < y.id",
+            "SELECT count(*), sum(x.id), min(y.id) FROM {t} x JOIN {t} y ON x.id > y.id + 250",
+            "SELECT count(*), sum(x.id - y.m) FROM {t} x CROSS JOIN (SELECT max(id) AS m FROM {t}) y",
+            "SELECT x.id, y.id FROM {t} x JOIN {t} y ON x.a = y.a AND x.id < y.id ORDER BY 1 DESC, 2 LIMIT 30",
+        ],
+    )
+    .await;
+    // As many as asked for, of many more.
+    for t in ["pc", "po"] {
+        assert_eq!(pg_rows(&db, &mut s, &format!("SELECT x.id FROM {t} x, {t} y LIMIT 7 OFFSET 70000")).await.len(), 7);
+        assert_eq!(pg_rows(&db, &mut s, &format!("SELECT x.id FROM {t} x JOIN {t} y ON x.a = y.a LIMIT 5")).await.len(), 5);
+        assert_eq!(pg_rows(&db, &mut s, &format!("SELECT id FROM {t} LIMIT 10 OFFSET 595")).await.len(), 5);
+    }
+    // Two thousand rows to a key: six million pairs, of which one side is
+    // never whole in memory.
+    ok(&db, &mut s, "CREATE TABLE pm (id INT NOT NULL, a INT) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO pm SELECT g, g FROM generate_series(1, 6000) g").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM pm x JOIN pm y ON x.a % 3 = y.a % 3 AND x.id < y.id").await, "5997000");
+}
+
+/// A window whose frame's start moves takes the rows that leave it out of
+/// what it added up, and answers as a row table does: sums, averages, counts,
+/// the least and the greatest, of whole numbers, decimals of one and of many
+/// scales, and doubles, with NULLs among them.
+#[tokio::test(flavor = "multi_thread")]
+async fn moving_window_frames_answer_as_a_row_table() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let columns = "id INT NOT NULL, g INT NOT NULL, a INT, p NUMERIC(10,2), n NUMERIC, f DOUBLE PRECISION, t TEXT";
+    ok(&db, &mut s, &format!("CREATE TABLE wr ({columns})")).await;
+    let n = |i: i64| match i % 6 {
+        0 => "NULL".to_string(),
+        1 => format!("{i}"),
+        2 => format!("{i}.5"),
+        3 => format!("-{i}.1250"),
+        4 => format!("{i}.000001"),
+        _ => format!("0.{i}"),
+    };
+    let rows: Vec<String> = (1..=700i64)
+        .map(|i| {
+            let or_null = |k: i64, v: String| if i % k == 0 { "NULL".to_string() } else { v };
+            format!(
+                "({i}, {}, {}, {}, {}, {}, {})",
+                i % 3,
+                or_null(7, format!("{}", (i * 7919) % 1000 - 500)),
+                or_null(11, format!("{}.{:02}", (i * 31) % 97, i % 100)),
+                n(i),
+                or_null(13, format!("{}.1", (i * 17) % 83)),
+                or_null(5, format!("'t{}'", (i * 13) % 41)),
+            )
+        })
+        .collect();
+    ok(&db, &mut s, &format!("INSERT INTO wr VALUES {}", rows.join(", "))).await;
+    for (t, using) in [("wc", "columnar"), ("wo", "column_only")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {t} ({columns}) USING {using}")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} SELECT * FROM wr ORDER BY id")).await;
+    }
+    crate::core::columnar::exec::fallback::refused_for_tests().lock().unwrap().insert("wo".into());
+    for frame in [
+        "ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING",
+        "ROWS BETWEEN 5 PRECEDING AND CURRENT ROW",
+        "ROWS BETWEEN 2 PRECEDING AND 3 FOLLOWING",
+        "ROWS BETWEEN 4 FOLLOWING AND 9 FOLLOWING",
+        "ROWS BETWEEN 9 PRECEDING AND 4 PRECEDING",
+        "ROWS BETWEEN 1 FOLLOWING AND UNBOUNDED FOLLOWING",
+    ] {
+        for over in ["ORDER BY id", "PARTITION BY g ORDER BY id"] {
+            let w = format!("OVER ({over} {frame})");
+            let q = format!(
+                "SELECT id, count(*) {w}, count(a) {w}, sum(a) {w}, min(a) {w}, max(a) {w}, sum(p) {w}, max(p) {w}, sum(n) {w}, \
+                 min(n) {w}, sum(f) {w}, avg(f) {w}, min(t) {w}, max(t) {w} FROM {{t}} ORDER BY id"
+            );
+            let avg = format!("SELECT id, avg(a) {w}, avg(p) {w}, avg(n) {w}, first_value(a) {w}, last_value(a) {w} FROM {{t}} ORDER BY id");
+            alike(&db, &mut s, "wr", &["wc", "wo"], &[q.as_str(), avg.as_str()]).await;
+        }
+    }
+}
+
+/// In a block that failed, a query over columnar tables is refused as any
+/// other is, whichever engine would have answered it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_block_answers_no_columnar_query() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for (t, using) in [("bc", "columnar"), ("bo", "column_only")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (id INT NOT NULL, v INT) USING {using}")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {t} SELECT g, g FROM generate_series(1, 100) g")).await;
+        ok(&db, &mut s, "BEGIN").await;
+        failed(&db, &mut s, "SELECT 1 / 0").await;
+        for q in ["SELECT count(*) FROM {t}", "SELECT * FROM {t} WHERE id = 1", "WITH x AS (SELECT * FROM {t}) SELECT sum(v) FROM x"] {
+            let e = failed(&db, &mut s, &q.replace("{t}", t)).await;
+            assert!(e.contains("current transaction is aborted"), "{t}: {q}: {e}");
+        }
+        ok(&db, &mut s, "ROLLBACK").await;
+        assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM {t}")).await, "100");
+    }
+}

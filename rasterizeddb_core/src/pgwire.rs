@@ -13441,8 +13441,13 @@ where
     let copied;
     #[cfg(feature = "columnar")]
     let mut answer = None;
+    // (In a block that failed nothing is answered: the check below says so.)
     #[cfg(feature = "columnar")]
-    if catalog.is_none() && crate::core::columnar::exec::may_answer(stmt) {
+    let asked = catalog.is_none()
+        && !state.transaction.as_ref().is_some_and(|t| t.failed)
+        && crate::core::columnar::exec::may_answer(stmt);
+    #[cfg(feature = "columnar")]
+    if asked {
         answer = Box::pin(crate::core::columnar::exec::try_run_described(
             database,
             stmt,
@@ -13454,7 +13459,7 @@ where
     let refused = match &answer {
         Some(Err(e)) if e.starts_with(crate::core::columnar::exec::fallback::REFUSAL) => Some(e.clone()),
         // Not parsed: the row executor would refuse the table by itself.
-        None if catalog.is_none() && crate::core::columnar::exec::may_answer(stmt) => Some(String::new()),
+        None if asked => Some(String::new()),
         _ => None,
     };
     #[cfg(feature = "columnar")]
