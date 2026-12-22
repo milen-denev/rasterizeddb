@@ -7594,6 +7594,10 @@ fn is_literal_item(item: &str) -> bool {
 /// a `real` against `0.1`, a `character(n)` against a computed text — and
 /// for integers the two agree. Anything else is left as written, to the
 /// operand lifting that reads it.
+///
+/// Over an array column every list is written out, one of literals too: the
+/// scan reads an array's `=` through the evaluator and its `IN` not at all
+/// ("malformed array literal"), which is also what `IN (SELECT v …)` becomes.
 fn expand_expression_in_lists(clause: &str, schema: &SmallVec<[SchemaField; 20]>) -> String {
     use crate::core::db_type::DbType;
     let integer_column = |name: &str| {
@@ -7605,6 +7609,12 @@ fn expand_expression_in_lists(clause: &str, schema: &SmallVec<[SchemaField; 20]>
                     f.db_type,
                     DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::U8 | DbType::U16 | DbType::U32
                 )
+        })
+    };
+    let array_column = |name: &str| {
+        let column = name.rsplit('.').next().unwrap_or(name).trim_matches('"');
+        schema.iter().any(|f| {
+            !f.is_deleted && f.name.eq_ignore_ascii_case(column) && matches!(f.db_type, DbType::ARRAY | DbType::ARRAYOF(_))
         })
     };
     let integer_arithmetic = |item: &str| {
@@ -7649,10 +7659,7 @@ fn expand_expression_in_lists(clause: &str, schema: &SmallVec<[SchemaField; 20]>
                 // An empty list (`NOT IN ()`, an IN subquery that found no
                 // rows, substituted) or an empty item is the other paths'.
                 let items = split_row_items(inner);
-                if items.is_empty()
-                    || items.iter().any(|item| item.trim().is_empty())
-                    || items.iter().all(|item| is_literal_item(item))
-                {
+                if items.is_empty() || items.iter().any(|item| item.trim().is_empty()) {
                     i = close + 1;
                     continue;
                 }
@@ -7670,10 +7677,14 @@ fn expand_expression_in_lists(clause: &str, schema: &SmallVec<[SchemaField; 20]>
                     .rfind(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '.' || c == '"' || c == '$'))
                     .map_or(0, |at| past_char_at(head, at));
                 let name = &head[name_start..];
+                let of_arrays = is_lone_name(name) && array_column(name);
+                if !of_arrays && items.iter().all(|item| is_literal_item(item)) {
+                    i = close + 1;
+                    continue;
+                }
                 if !is_lone_name(name)
                     || name_start < copied
-                    || !integer_column(name)
-                    || !items.iter().all(|item| integer_arithmetic(item))
+                    || !of_arrays && !(integer_column(name) && items.iter().all(|item| integer_arithmetic(item)))
                 {
                     i += 1;
                     continue;

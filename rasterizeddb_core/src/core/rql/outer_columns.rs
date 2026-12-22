@@ -102,13 +102,20 @@ pub(crate) fn qualify(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>
     Some(out)
 }
 
+/// [`without_only`] over `database`'s partitioned tables, for the pass that
+/// writes a partitioned table's partitions in its place: run first, that
+/// pass left `ONLY` before them and their rows were read.
+pub(crate) fn only_of_a_parent(database: &crate::core::database::Database, sql: &str) -> Option<String> {
+    without_only(sql, &|name: &str| database.declared_partitions.contains(name))
+}
+
 /// [`qualify`] over `database`'s tables, after their alias column lists
 /// (`FROM t AS x(a, b)`, `rql::table_column_lists`) are written out: both
 /// need the schema, and the derived table a list becomes has the columns
 /// a subquery may name. `None` when neither changes `sql`.
 pub(crate) fn qualify_in(database: &crate::core::database::Database, sql: &str) -> Option<String> {
     // A partitioned table's own rows are none: `ONLY` of one reads no row.
-    let whole = without_only(sql, &|name: &str| database.declared_partitions.contains(name));
+    let whole = only_of_a_parent(database, sql);
     let sql = whole.as_deref().unwrap_or(sql);
     let listed = crate::core::rql::table_column_lists::rewrite_in(database, sql);
     let sql_now = listed.as_deref().unwrap_or(sql);

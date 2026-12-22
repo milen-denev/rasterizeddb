@@ -1503,7 +1503,7 @@ fn names_an_item(items: &[(String, std::ops::Range<usize>, bool)], name: &str, a
 }
 
 pub(super) async fn rewrite(database: &Arc<Database>, state: &mut SessionState, stmt: &str) -> io::Result<Result<Rewrite, Failure>> {
-    let mut text: Option<String> = None;
+    let mut text: Option<String> = crate::core::rql::outer_columns::only_of_a_parent(database, stmt);
     for _ in 0..3 {
         let planned = match rewrite_once(database, state, text.as_deref().unwrap_or(stmt)).await? {
             Ok(planned) => planned,

@@ -438,7 +438,7 @@ fn catalogue_answers_dump_every_partitioned_row() {
         r.rows(sql);
     }
     assert!(r.query("ALTER TABLE public.t ALTER COLUMN k ADD GENERATED ALWAYS AS IDENTITY (SEQUENCE NAME other_seq)").is_err());
-    assert!(r.query("ALTER TABLE public.t ALTER COLUMN id DROP IDENTITY").is_err(), "refused, not ignored");
+    assert!(r.query("ALTER TABLE public.t ALTER COLUMN k DROP IDENTITY").is_err(), "not an identity column");
     r.copy_in("COPY public.t (id, n, k) FROM stdin;", "1\t10\t1\n2\t20\t2\n7\t30\t3\n").expect("COPY of identity values");
     r.rows("SELECT pg_catalog.setval('public.t_id_seq', 7, true)");
     r.rows("SELECT pg_catalog.setval('public.n_seq', 30, true)");

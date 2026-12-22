@@ -1940,10 +1940,14 @@ pub(crate) fn hoist_nested_with(sql: &str) -> Option<String> {
     for mut def in defs {
         // A recursion's own working rows are not there before it.
         let own = recursed(&def).then(|| def.name.clone());
-        while let Some(inner) = take_nested_with(&mut def.body, own.as_deref(), &mut fresh) {
+        // In its parentheses, so that a body which is a `WITH` itself is
+        // found as one inside it is.
+        let mut body = format!("({})", def.body);
+        while let Some(inner) = take_nested_with(&mut body, own.as_deref(), &mut fresh) {
             all.extend(inner);
             moved = true;
         }
+        def.body = body[1..body.len() - 1].to_string();
         all.push(def);
     }
     while let Some(inner) = take_nested_with(&mut rest, None, &mut fresh) {
