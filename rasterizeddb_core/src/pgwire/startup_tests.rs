@@ -34,6 +34,7 @@ async fn a_session_is_told_how_to_read_values() {
 async fn a_cancel_request_inside_tls_stops_the_statement() {
     use super::*;
     use crate::core::cancel::{CancelReason, StatementCancel, register_session};
+    use crate::core::database::DEFAULT_DATABASE_NAME;
     let _ = crate::MAX_PERMITS_THREADS.set(4);
     let _ = crate::BATCH_SIZE.set(10_000);
     let catalog = DatabaseCatalog::open(None, DEFAULT_DATABASE_NAME).await.expect("in-memory catalogue");
