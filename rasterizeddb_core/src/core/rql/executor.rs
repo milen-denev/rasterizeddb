@@ -795,7 +795,9 @@ pub(crate) async fn items_with_values(sql: &str, database: &Arc<Database>, tx: T
     text
 }
 
-fn scalar_subquery_label(sql: &str, start: usize, end: usize, inner: &str) -> Option<String> {
+/// What a scalar subquery that is a whole select item is called: its own
+/// column's name. `None` for one that has an alias or is part of an item.
+pub(crate) fn scalar_subquery_label(sql: &str, start: usize, end: usize, inner: &str) -> Option<String> {
     use crate::core::rql::join::find_keyword;
     let trimmed = sql.trim_start();
     if !trimmed.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {

@@ -5393,13 +5393,11 @@ pub fn plan(
                         on_extra[i].push(term.clone());
                     }
                 }
-                [] => {
-                    return Err(format!(
-                        "ON term '{}' references no column of '{}'",
-                        term.trim(),
-                        r.label
-                    ));
-                }
+                // `ON a.id = b.id AND 5 = 6`: no column at all. It still
+                // decides what matches, so a LEFT join keeps its left rows
+                // when it is false. A name that is no column of either side
+                // is refused where the term is read.
+                [] => match_terms[i].push(term.clone()),
                 // A term spanning this relation and the one it joins to is a
                 // further *equality* of the join key, not a filter — every
                 // junction table is joined on both its columns. Matching on one
@@ -6011,7 +6009,7 @@ pub fn plan(
             let schema: Vec<SchemaField> = schemas[i].iter().cloned().collect();
             let cond = crate::core::rql::expr::parse_cond(&text, &schema).map_err(|e| {
                 format!(
-                    "ON term '{}' of the outer join on '{}' could not be read: {}",
+                    "ON term '{}' of the join on '{}' could not be read: {}",
                     written.trim(),
                     r.label,
                     e

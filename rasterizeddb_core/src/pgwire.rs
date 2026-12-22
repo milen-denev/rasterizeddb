@@ -7599,13 +7599,23 @@ async fn scalar_subqueries_as_typed_nulls(
         let ty = if counts {
             Some("BIGINT")
         } else {
-            match Box::pin(describe_resolved(database, &found.inner_sql, relations)).await? {
+            // Over a derived table too: a `WITH RECURSIVE` written inside the
+            // subquery is read as one (`nested_with_queries`).
+            let described = match Box::pin(describe_resolved(database, &found.inner_sql, relations)).await? {
+                Some(described) => Some(described),
+                None => Box::pin(describe_over_derived(database, &found.inner_sql, relations)).await?,
+            };
+            match described {
                 Some((fields, true)) if fields.len() == 1 => crate::core::rql::cte::sql_type_name(&fields[0].1),
                 _ => None,
             }
         };
         let Some(name) = ty else { break };
-        typed = format!("{}CAST(NULL AS {name}){}", &typed[..found.start], &typed[end..]);
+        // Named as it is when it runs: after the subquery's own column.
+        let label = crate::core::rql::executor::scalar_subquery_label(&typed, found.start, end, &found.inner_sql)
+            .map(|label| format!(" AS \"{}\"", label.replace('"', "\"\"")))
+            .unwrap_or_default();
+        typed = format!("{}CAST(NULL AS {name}){label}{}", &typed[..found.start], &typed[end..]);
         changed = true;
     }
     Ok(changed.then_some(typed))

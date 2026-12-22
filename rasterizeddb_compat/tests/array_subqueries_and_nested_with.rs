@@ -140,6 +140,37 @@ async fn a_with_inside_a_derived_table_or_a_with() {
     answers(&c, "SELECT sum(a) FROM counted", &["6"]).await;
 }
 
+/// Mutations caught: the term refused; read as a filter after the join, which
+/// loses the left rows; the described name taken from the cast.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_on_term_without_a_column_and_a_with_subquerys_name() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    sample(&c).await;
+    for (sql, right) in [
+        ("SELECT a.id, b.id FROM p a JOIN p b ON a.id = b.id AND 5 = 5 ORDER BY 1", &["1|1", "2|2"][..]),
+        ("SELECT a.id, b.id FROM p a JOIN p b ON a.id = b.id AND 5 = 6", &[]),
+        ("SELECT a.id, b.id FROM p a LEFT JOIN p b ON a.id = b.id AND 5 = 6 ORDER BY 1", &["1|NULL", "2|NULL"]),
+        ("SELECT a.id, b.id FROM p a RIGHT JOIN p b ON a.id = b.id AND 5 = 6 ORDER BY 2", &["NULL|1", "NULL|2"]),
+        ("SELECT a.id, b.id FROM p a FULL JOIN p b ON a.id = b.id AND 5 = 6 ORDER BY 1, 2", &["1|NULL", "2|NULL", "NULL|1", "NULL|2"]),
+        ("SELECT a.id, b.id FROM p a LEFT JOIN p b ON a.id = b.id AND NULL::int = 5 ORDER BY 1", &["1|NULL", "2|NULL"]),
+        ("SELECT a.id, b.id FROM p a LEFT JOIN p b ON a.id = b.id AND true ORDER BY 1", &["1|1", "2|2"]),
+        ("SELECT count(*) FROM p a JOIN p b ON a.id = b.id AND now() > '2000-01-01'", &["2"]),
+    ] {
+        answers(&c, sql, right).await;
+    }
+    for sql in ["SELECT a.id FROM p a JOIN p b ON a.id = b.id AND zz = 5", "SELECT a.id FROM p a LEFT JOIN p b ON a.id = b.id AND b.zz = 5"] {
+        assert!(c.simple_query(sql).await.is_err(), "{sql}");
+    }
+    for sql in [
+        "WITH r AS (SELECT 1 AS a) SELECT (SELECT max(a) FROM r)",
+        "SELECT (WITH RECURSIVE r AS (SELECT 1 AS a UNION ALL SELECT a + 1 FROM r WHERE a < 3) SELECT max(a) FROM r)",
+    ] {
+        let prepared = c.prepare(sql).await.expect(sql);
+        assert_eq!(prepared.columns().iter().map(|c| c.name()).collect::<Vec<_>>(), ["max"], "{sql}");
+    }
+}
+
 /// Mutation caught: `ONLY` dropped for a partitioned table, or read as a name.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_of_a_partitioned_table_reads_no_row() {
