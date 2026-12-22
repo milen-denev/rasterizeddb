@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use rastcp::client::TcpClient;
 
-use crate::simple::{SimpleAnswer, SimpleOptions, TransactionStatus, decode_with_notices, request};
+use crate::simple::{SimpleAnswer, SimpleOptions, TransactionStatus, changes_session, decode_with_notices, request};
 use crate::{Error, Result};
 
 /// A connection of its own for [simple queries](crate::simple), opened by
@@ -24,7 +24,10 @@ use crate::{Error, Result};
 /// server may be closing it) is replaced before the next call, which is safe
 /// because nothing is lost with it. Inside one it is not: the server rolls a
 /// block back with its connection, so the call fails with
-/// [`Error::TransactionLost`] and the session is back outside any block.
+/// [`Error::TransactionLost`] and the session is back outside any block. Nor
+/// is it when a call changed the session (`SET ROLE`, a prepared statement, an
+/// advisory lock): what it set is gone with the connection, so the next call
+/// fails with [`Error::Transport`], unsent, and the one after it starts afresh.
 ///
 /// The server also closes a connection that has been quiet for its request
 /// timeout (30 s by default, `--rdb-request-timeout`), and with it rolls back
@@ -46,6 +49,9 @@ struct Link {
     /// A call's future was dropped between its request and its answer, so
     /// the next answer on the connection is that call's.
     in_flight: bool,
+    /// A call left something in the connection's session, which a new
+    /// connection would not have.
+    changed: bool,
 }
 
 impl SimpleSession {
@@ -61,6 +67,7 @@ impl SimpleSession {
                 tcp: Some(tcp),
                 last_used: Instant::now(),
                 in_flight: false,
+                changed: false,
             }),
             status: std::sync::Mutex::new(TransactionStatus::Idle),
             failure_notices: std::sync::Mutex::new(Vec::new()),
@@ -92,18 +99,18 @@ impl SimpleSession {
     /// [`query`](Self::query), with a cancel token or a row cap.
     pub async fn query_with(&self, sql: &str, options: &SimpleOptions) -> Result<SimpleAnswer> {
         let request = request(sql, options)?;
-        self.exchange(&request).await
+        self.exchange(&request, sql).await
     }
 
     /// Sends nothing to run, which keeps the connection (and a block open on
     /// it) from being closed as idle by the server.
     pub async fn ping(&self) -> Result<()> {
-        self.exchange(&request("", &SimpleOptions::default())?)
+        self.exchange(&request("", &SimpleOptions::default())?, "")
             .await
             .map(|_| ())
     }
 
-    async fn exchange(&self, request: &[u8]) -> Result<SimpleAnswer> {
+    async fn exchange(&self, request: &[u8], sql: &str) -> Result<SimpleAnswer> {
         let mut link = self.link.lock().await;
         self.failure_notices.lock().unwrap_or_else(|e| e.into_inner()).clear();
         let status = self.transaction();
@@ -116,11 +123,26 @@ impl SimpleSession {
             let quiet = self
                 .idle_reconnect
                 .is_some_and(|limit| link.last_used.elapsed() >= limit);
+            if (!usable || quiet) && std::mem::take(&mut link.changed) {
+                // Run on a new connection, the statement would have the
+                // rights and the settings of before, unnoticed: a person who
+                // gave up a superuser's role would have it back.
+                link.tcp = None;
+                return Err(Error::Transport(
+                    std::io::Error::new(
+                        std::io::ErrorKind::ConnectionAborted,
+                        "the session's connection was idle too long or closed, and its settings, role, prepared \
+                         statements and locks went with it: nothing was sent; set them again on the new connection",
+                    )
+                    .into(),
+                ));
+            }
             if !usable || quiet {
                 link.tcp = Some(self.connections.open().await?);
             }
         } else if !usable {
             link.tcp = None;
+            link.changed = false;
             self.set_transaction(TransactionStatus::Idle);
             return Err(Error::TransactionLost {
                 commit_outcome_unknown: false,
@@ -130,6 +152,9 @@ impl SimpleSession {
             });
         }
 
+        if !link.changed {
+            link.changed = changes_session(sql, status != TransactionStatus::Idle);
+        }
         link.in_flight = true;
         let sent = link
             .tcp
@@ -153,6 +178,8 @@ impl SimpleSession {
                 if status == TransactionStatus::Idle {
                     return Err(e.into());
                 }
+                // This error says the connection is gone.
+                link.changed = false;
                 self.set_transaction(TransactionStatus::Idle);
                 Err(Error::TransactionLost {
                     // The request may have been a COMMIT the server carried

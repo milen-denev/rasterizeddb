@@ -108,9 +108,11 @@ function toStatement(s: Statement | Sql): Statement {
 
 const START = String.raw`(?:^|;)(?:\s|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*`;
 /** Settings: made outside a block they last; made inside one they end with it. */
-const SETTING = new RegExp(START + String.raw`(?:set\s+(?!\s|local\b|transaction\b|constraints\b)|reset\s)|\bset_config\s*\(`, 'i');
+const SETTING = new RegExp(START + String.raw`(?:set\s+(?!\s|local\b|transaction\b|constraints\b)|reset\s)|\bset_config"?\s*\(`, 'i');
+/** What ends the block, so that a setting after it in the same text lasts. */
+const BLOCK_END = new RegExp(START + String.raw`(?:commit|end|rollback|abort)\b`, 'i');
 /** Prepared statements, temporary tables and session locks outlive the block too. */
-const KEPT = new RegExp(START + String.raw`(?:prepare\s+(?!\s|transaction\b)|create\s+(?:(?:local|global)\s+)?temp(?:orary)?\s)|\bpg_(?:try_)?advisory_lock(?:_shared)?\s*\(`, 'i');
+const KEPT = new RegExp(START + String.raw`(?:prepare\s+(?!\s|transaction\b)|create\s+(?:(?:local|global)\s+)?temp(?:orary)?\s)|\bpg_(?:try_)?advisory_lock(?:_shared)?"?\s*\(`, 'i');
 
 /**
  * Whether `sql` leaves something in its connection's session. The server keeps
@@ -118,7 +120,7 @@ const KEPT = new RegExp(START + String.raw`(?:prepare\s+(?!\s|transaction\b)|cre
  * to the next caller. A false yes costs one new connection.
  */
 export function leavesSessionState(sql: string, inBlock = false): boolean {
-  return KEPT.test(sql) || (!inBlock && SETTING.test(sql));
+  return KEPT.test(sql) || (SETTING.test(sql) && (!inBlock || BLOCK_END.test(sql)));
 }
 
 // ----------------------------------------------------------------- pool

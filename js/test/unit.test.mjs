@@ -182,6 +182,8 @@ test('statements that leave something in the session are known', () => {
   }
   // A block's settings end with the block; its session lock does not.
   assert.equal(leavesSessionState('SET ROLE bob', true), false);
+  assert.equal(leavesSessionState('COMMIT; SET ROLE bob', true), true);
+  assert.equal(leavesSessionState(`SELECT "set_config"('a.b', 'c', false)`), true);
   assert.equal(leavesSessionState('SELECT pg_advisory_lock(1)', true), true);
 });
 
