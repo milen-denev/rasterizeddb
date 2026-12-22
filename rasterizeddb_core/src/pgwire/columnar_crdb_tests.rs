@@ -497,9 +497,7 @@ async fn a_drain_beside_the_groups_being_moved_together() {
             ok(&db, &mut s, &format!("INSERT INTO t VALUES ({id}, 'kept')")).await;
             move_waiting(&db, "t").await.unwrap();
         }
-        while let Err(e) = send(&db, &mut s, "DELETE FROM t WHERE id = 0").await {
-            assert!(e.contains("40001"), "{e}");
-        }
+        ok(&db, &mut s, "DELETE FROM t WHERE id = 0").await;
         // About when the room is taken, before it and after.
         tokio::time::sleep(std::time::Duration::from_millis(175 + 10 * pass)).await;
         assert_eq!(tag(&db, &mut s, &format!("EXPORT CRDB FROM t INTO file_{pass} DRAIN")).await, "EXPORT 3");
