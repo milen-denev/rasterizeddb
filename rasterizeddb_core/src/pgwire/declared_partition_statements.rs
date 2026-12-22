@@ -622,13 +622,6 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                 }
                 step!(run_plain(database, state, &dp::retarget(statement, &loaded.parent.name, &name), true).await?);
             }
-            // Column-only from the start: empty, it changes kind at no cost,
-            // and every row it is given is written into row groups.
-            #[cfg(feature = "columnar")]
-            if loaded.parent.analytics.as_ref().is_some_and(|o| o.column_only_at_once()) {
-                let sql = format!("ALTER TABLE {} SET ACCESS METHOD column_only", quote_ident(&name));
-                step!(run_plain(database, state, &sql, true).await?);
-            }
             // The parent's sequences number every partition's rows: a
             // partition made from the recipe has sequences of its own.
             for default in loaded.schema.defaults.iter().filter(|d| !d.is_deleted && d.identity.is_none()) {
@@ -641,6 +634,14 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                     quote_ident(&default.column),
                     default.expression
                 );
+                step!(run_plain(database, state, &sql, true).await?);
+            }
+            // Column-only from the start: empty, it changes kind at no cost,
+            // and every row it is given is written into row groups.
+            // Last: such a table takes no `SET DEFAULT`.
+            #[cfg(feature = "columnar")]
+            if loaded.parent.analytics.as_ref().is_some_and(|o| o.column_only_at_once()) {
+                let sql = format!("ALTER TABLE {} SET ACCESS METHOD column_only", quote_ident(&name));
                 step!(run_plain(database, state, &sql, true).await?);
             }
             step!(dp::store_partition(database, &loaded.parent, &name, &stored, state.current_tx()).await.map_err(engine));

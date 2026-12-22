@@ -199,3 +199,32 @@ async fn routines_and_triggers_survive_a_restart() {
     drop(server);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Under a row trigger: a key that is an enum, or a domain over one, and a
+/// column with a space in its name, read back by `RETURNING *` and by an
+/// `AFTER` trigger.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_trigger_takes_enum_keys_and_spaced_names() {
+    let server = TestServer::start().await.expect("server");
+    let c = client(&server).await;
+    let run = async |sql: &str| {
+        c.simple_query(sql).await.unwrap_or_else(|e| panic!("{sql}: {e} {:?}", e.as_db_error()));
+    };
+    run("CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$").await;
+    run("CREATE TYPE mood AS ENUM ('sad', 'ok'); CREATE DOMAIN feeling AS mood").await;
+    for (table, key) in [("e", "m mood PRIMARY KEY, a INT"), ("d", "m feeling PRIMARY KEY, a INT"), ("b", "a INT, m mood, PRIMARY KEY (a, m)")] {
+        run(&format!("CREATE TABLE {table} ({key}, n INT)")).await;
+        run(&format!("INSERT INTO {table} (m, a, n) VALUES ('ok', 1, 1), ('sad', 1, 2)")).await;
+        run(&format!("CREATE TRIGGER t BEFORE UPDATE ON {table} FOR EACH ROW EXECUTE FUNCTION f()")).await;
+        run(&format!("UPDATE {table} SET n = n + 1")).await;
+        assert_eq!(rows(&c, &format!("SELECT m, n FROM {table} ORDER BY m")).await, ["sad|3", "ok|2"], "{table}");
+    }
+    assert_eq!(rows(&c, "SELECT m FROM e ORDER BY m FOR UPDATE").await, ["sad", "ok"]);
+
+    run("CREATE TABLE seen (v TEXT); CREATE TABLE s (id INT PRIMARY KEY, \"s p\" TEXT)").await;
+    run("CREATE FUNCTION g() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO seen VALUES (NEW.\"s p\"); RETURN NULL; END $$").await;
+    run("CREATE TRIGGER t AFTER INSERT OR UPDATE ON s FOR EACH ROW EXECUTE FUNCTION g()").await;
+    assert_eq!(rows(&c, "INSERT INTO s VALUES (1, 'x') RETURNING *").await, ["1|x"]);
+    assert_eq!(rows(&c, "UPDATE s SET \"s p\" = 'y' RETURNING id, \"s p\"").await, ["1|y"]);
+    assert_eq!(rows(&c, "SELECT v FROM seen ORDER BY v").await, ["x", "y"]);
+}

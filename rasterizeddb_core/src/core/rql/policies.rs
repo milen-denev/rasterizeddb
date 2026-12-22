@@ -470,6 +470,17 @@ fn requalified(pred: String, from: &str, to: &str) -> String {
     out
 }
 
+/// `expr`, a condition on a relation read as `alias`, as one on the table
+/// `table` written to alone, by its own name.
+pub(crate) fn renamed_outside(expr: String, alias: &str, table: &str) -> String {
+    let bare = alias.trim_matches('"');
+    let to = crate::core::rql::views::quote_ident(table);
+    let renamed = requalified(expr, bare, &to);
+    // An alias written in capitals is folded by the names that use it.
+    let folded = bare.to_ascii_lowercase();
+    if folded == bare { renamed } else { requalified(renamed, &folded, &to) }
+}
+
 /// The queries inside the expression `pred` whose FROM gives a relation, a
 /// derived table or a function the name `name`, as tokens.
 fn names_bound(
@@ -498,6 +509,25 @@ fn names_bound(
         }
     }
     out
+}
+
+/// Whether the expression `expr` reads a column by the name `name` that is
+/// not the name of a relation in a subquery of its own: `s.x`, but not in
+/// `EXISTS (SELECT 1 FROM s WHERE s.x = 1)`.
+pub(crate) fn reads_from_outside(expr: &str, name: &str) -> bool {
+    use crate::core::rql::lock_set::{column_key, tokens_spanned, Tok};
+    let (toks, spans) = tokens_spanned(expr);
+    let folded = name.to_ascii_lowercase();
+    // By either spelling: which of them the caller has is not known here.
+    [name, folded.as_str()].iter().any(|name| {
+        let bound = names_bound(expr, &toks, &spans, name);
+        (0..toks.len()).any(|i| {
+            matches!(&toks[i], Tok::Word { text, quoted } if column_key(text, *quoted) == *name)
+                && matches!(toks.get(i + 1), Some(Tok::Punct('.')))
+                && !(i > 0 && matches!(toks[i - 1], Tok::Punct('.')))
+                && !bound.iter().any(|query| query.contains(&i))
+        })
+    })
 }
 
 /// The token that begins at byte `at`.

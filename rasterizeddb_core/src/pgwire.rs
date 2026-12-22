@@ -12737,7 +12737,7 @@ where
         let was_partition = state.partition_internal;
         state.partition_internal |= to_partition;
         let ran = trigger_exec::run_triggered_write_checked(
-            database, state, stream, stmt, event, &table, result_formats, omit_description, Some(check),
+            database, state, stream, stmt, event, &table, result_formats, omit_description, check,
         )
         .await;
         state.partition_internal = was_partition;
@@ -12747,13 +12747,13 @@ where
     }
     // A write to a table with triggers runs a row at a time
     // (`trigger_exec`).
-    if let Some((event, table)) = trigger_exec::triggered_write(database, state, stmt).await {
+    if let Some(firing) = trigger_exec::firing(database, state, stmt).await {
         let hidden = take_temporaries(state, &policy_names);
         let around = std::mem::replace(&mut state.policy_reads, policy_reads);
         let was_partition = state.partition_internal;
         state.partition_internal |= to_partition;
         let ran =
-            trigger_exec::run_triggered_write(database, state, stream, stmt, event, &table, result_formats, omit_description).await;
+            trigger_exec::run_triggered_write(database, state, stream, stmt, firing, result_formats, omit_description).await;
         state.partition_internal = was_partition;
         state.policy_reads = around;
         state.temp_tables.extend(hidden);

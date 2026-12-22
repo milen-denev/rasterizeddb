@@ -177,7 +177,8 @@ async fn ids_go_on_after_a_kill() {
 
 /// The first insert after a restart, in a transaction that has deleted the
 /// rows and is rolled back: they are there again, and their ids with them.
-/// And one that wrote ids of its own first.
+/// And one that wrote ids of its own first, which the counter passes over no
+/// more than an ordinary table's does.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_transaction_that_seeds_the_counter_sees_past_its_own_changes() {
     let mut site = Site::start("own_changes", false).await;
@@ -195,7 +196,7 @@ async fn a_transaction_that_seeds_the_counter_sees_past_its_own_changes() {
     site.distinct("undone", 22).await;
 
     let mut tx = site.pool().begin().await.expect("begin");
-    for sql in ["INSERT INTO chosen (id, v) VALUES (21, 0), (22, 0)", "INSERT INTO chosen (v) VALUES (1), (2)"] {
+    for sql in ["INSERT INTO chosen (id, v) VALUES (31, 0), (32, 0)", "INSERT INTO chosen (v) VALUES (1), (2)"] {
         tx.execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
     }
     tx.commit().await.expect("commit");

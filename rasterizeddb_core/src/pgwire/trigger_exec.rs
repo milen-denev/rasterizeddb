@@ -1600,22 +1600,46 @@ pub(super) async fn triggered_write(database: &Arc<Database>, state: &SessionSta
     triggers::may_have_triggers(database, &table).await.then_some((event, table))
 }
 
-/// Runs the write `stmt` to `table` with its triggers (see the module
+/// A write and the triggers it fires.
+pub(super) struct Firing {
+    event: Event,
+    table: String,
+    /// What reading them failed with is what the write fails with.
+    triggers: Result<Vec<(TriggerDef, PlBlock)>, Failure>,
+}
+
+/// [`triggered_write`], when the table has a trigger for what `stmt` does.
+/// One with triggers for other events only is written as any other table is:
+/// run again as a statement of its own, its text, which holds the role's
+/// policies by then, was held to them a second time.
+pub(super) async fn firing(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<Firing> {
+    let (event, table) = triggered_write(database, state, stmt).await?;
+    let triggers = triggers_for(database, state.current_tx(), &table, event).await;
+    if triggers.as_ref().is_ok_and(Vec::is_empty) {
+        return None;
+    }
+    Some(Firing { event, table, triggers })
+}
+
+/// Runs the write `stmt` with the triggers it fires (see the module
 /// comment), and answers it.
 pub(super) async fn run_triggered_write<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
     stream: &mut S,
     stmt: &str,
-    event: Event,
-    table: &str,
+    firing: Firing,
     result_formats: &[i16],
     omit_description: bool,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    run_triggered_write_checked(database, state, stream, stmt, event, table, result_formats, omit_description, None).await
+    let Firing { event, table, triggers } = firing;
+    match triggers {
+        Ok(all) => run_with(database, state, stream, stmt, event, &table, all, result_formats, omit_description, None).await,
+        Err((code, message)) => fail_statement(state, stream, &code, &message).await,
+    }
 }
 
 /// [`run_triggered_write`], each stored row also checked against `check`,
@@ -1631,7 +1655,7 @@ pub(super) async fn run_triggered_write_checked<S>(
     table: &str,
     result_formats: &[i16],
     omit_description: bool,
-    check: Option<String>,
+    check: String,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1645,15 +1669,27 @@ where
     } else {
         Vec::new()
     };
-    if all.is_empty() && check.is_none() {
-        // The registry said maybe; the catalogue says none for this event.
-        state.triggers_suppressed.push(table.to_string());
-        state.names_resolved = true;
-        let ran = Box::pin(execute_single_statement(database, state, stream, stmt, result_formats, omit_description)).await;
-        state.names_resolved = false;
-        state.triggers_suppressed.pop();
-        return ran;
-    }
+    run_with(database, state, stream, stmt, event, table, all, result_formats, omit_description, Some(check)).await
+}
+
+/// The write `stmt` to `table` with the triggers `all` and the policy check
+/// `check`, in one transaction.
+#[allow(clippy::too_many_arguments)]
+async fn run_with<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+    event: Event,
+    table: &str,
+    all: Vec<(TriggerDef, PlBlock)>,
+    result_formats: &[i16],
+    omit_description: bool,
+    check: Option<String>,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let Some(view) = database.schema_view(table) else {
         return fail_statement(state, stream, "42P01", &format!("relation \"{table}\" does not exist")).await;
     };
@@ -2046,7 +2082,16 @@ async fn fire_write(
         }
         for row in stored.rows {
             count += 1;
-            let after: Values = stored.names.iter().cloned().zip(row.into_iter()).collect();
+            // A column is told to a client with the space its name has; here
+            // it goes by the name the table keeps.
+            let kept = |name: &String| {
+                fields
+                    .iter()
+                    .find(|f| f.name == *name)
+                    .or_else(|| fields.iter().find(|f| crate::core::sql_scan::shown_spaces(&f.name) == name.as_str()))
+                    .map_or_else(|| name.clone(), |f| f.name.clone())
+            };
+            let after: Values = stored.names.iter().map(kept).zip(row.into_iter()).collect();
             // Row-level security: the row as stored, defaults filled.
             if let Some(check) = rls_check {
                 let columns = after.iter().map(|(c, _)| quote_ident(c)).collect::<Vec<_>>().join(", ");

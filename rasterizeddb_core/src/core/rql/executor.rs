@@ -9934,7 +9934,8 @@ async fn delete_using_join(
             .unwrap_or_default()
     };
     let target_columns: Vec<String> = target_fields.iter().map(|f| f.name.clone()).collect();
-    let recheck = recheck_terms(condition, target_alias, &target_columns)
+    let (terms, shared) = shared_terms(recheck_terms(condition, target_alias, &target_columns), table, target_alias, source_clause);
+    let recheck = terms
         .filter(|t| !t.is_empty())
         .map(|terms| pad_varying_beside_padded(terms, table, target_alias, source_clause, database));
     let recheck_text = recheck.as_ref().map(|terms| terms.join(" AND "));
@@ -10027,15 +10028,15 @@ async fn delete_using_join(
     for chunk in prepared.chunks(JOIN_WRITE_BATCH) {
         if !batching || chunk.len() < 2 {
             deleted +=
-                delete_each(table, chunk, &returning_text, returning.is_some(), &mut returned, database, depth, tx).await?;
+                delete_each(table, chunk, shared.as_deref(), &returning_text, returning.is_some(), &mut returned, database, depth, tx).await?;
             continue;
         }
-        let sql = format!("DELETE FROM {} WHERE {}", table, batch_key_filter(&key, chunk));
+        let sql = format!("DELETE FROM {} WHERE {}", table, batch_key_filter(&key, chunk, shared.as_deref()));
         let response = run_per_row_write(sql.clone(), sql, false, database, depth, tx).await?;
         if response.first() == Some(&3u8) {
             let failed = String::from_utf8_lossy(&response[1..]).to_string();
             let mut ignored = Vec::new();
-            delete_each(table, chunk, "", false, &mut ignored, database, depth, tx).await?;
+            delete_each(table, chunk, shared.as_deref(), "", false, &mut ignored, database, depth, tx).await?;
             return Err(failed);
         }
         // What the delete removed, not one per key: a row another transaction
@@ -10225,7 +10226,9 @@ async fn update_from_join(
     // written, with the source row it was joined to, as PostgreSQL does.
     let recheck_at = projection.len();
     let target_columns: Vec<String> = target_schema.iter().filter(|f| !f.is_deleted).map(|f| f.name.clone()).collect();
-    let recheck_text = recheck_terms(&join_condition, target_alias, &target_columns)
+    let (terms, shared) =
+        shared_terms(recheck_terms(&join_condition, target_alias, &target_columns), table, target_alias, source_clause);
+    let recheck_text = terms
         .filter(|t| !t.is_empty())
         .map(|terms| pad_varying_beside_padded(terms, table, target_alias, source_clause, database).join(" AND "));
     let recheck_refs = recheck_text
@@ -10458,13 +10461,13 @@ async fn update_from_join(
     let batching = returning.is_none() && !join_write_per_row_only(table);
     for chunk in prepared.chunks(JOIN_WRITE_BATCH) {
         let batch = if batching && chunk.len() > 1 {
-            batch_update_sql(table, &columns, chunk, &key, &target_schema, &target_modifiers)
+            batch_update_sql(table, &columns, chunk, shared.as_deref(), &key, &target_schema, &target_modifiers)
         } else {
             None
         };
         let Some(sql) = batch else {
             written += update_each(
-                table, &columns, chunk, &returning_text, returning.is_some(), &mut returned, as_joined, database, depth, tx,
+                table, &columns, chunk, shared.as_deref(), &returning_text, returning.is_some(), &mut returned, as_joined, database, depth, tx,
             )
             .await?;
             continue;
@@ -10475,7 +10478,7 @@ async fn update_from_join(
             // have; the statement fails either way.
             let failed = String::from_utf8_lossy(&response[1..]).to_string();
             let mut ignored = Vec::new();
-            update_each(table, &columns, chunk, "", false, &mut ignored, as_joined, database, depth, tx).await?;
+            update_each(table, &columns, chunk, shared.as_deref(), "", false, &mut ignored, as_joined, database, depth, tx).await?;
             return Err(failed);
         }
         written += affected_by(&response).unwrap_or(0);
@@ -10585,6 +10588,38 @@ struct JoinedWrite {
     /// This row's own ` RETURNING …`, when the list reads the source: each
     /// source column in it is this row's joined value ([`JoinedReturning`]).
     returning: Option<String>,
+}
+
+impl JoinedWrite {
+    /// The condition this row alone is written under, beside its key.
+    fn rechecked(&self, shared: Option<&str>) -> Option<String> {
+        match (&self.recheck, shared) {
+            (Some(own), Some(shared)) => Some(format!("({own}) AND ({shared})")),
+            (own, shared) => own.clone().or_else(|| shared.map(str::to_string)),
+        }
+    }
+}
+
+/// `terms`, the recheck of a joined write, without those that hold a subquery
+/// and read nothing of the source, and those as one condition on the target
+/// by its own name. They ask the same of every row, so a batch asks them
+/// once: written beside each row's key, a row security policy's subquery ran
+/// for every row, and a batch held more subqueries than a statement may.
+fn shared_terms(
+    terms: Option<Vec<String>>,
+    table: &str,
+    target_alias: &str,
+    source_clause: &str,
+) -> (Option<Vec<String>>, Option<String>) {
+    let Some(terms) = terms else { return (None, None) };
+    let sources = source_aliases(source_clause);
+    let (shared, own): (Vec<String>, Vec<String>) = terms.into_iter().partition(|term| {
+        crate::core::sql_scan::contains_ignore_ascii_case(term, b"SELECT")
+            && !sources.iter().any(|s| crate::core::rql::policies::reads_from_outside(term, s))
+    });
+    let shared: Vec<String> =
+        shared.into_iter().map(|term| crate::core::rql::policies::renamed_outside(term, target_alias, table)).collect();
+    (Some(own), (!shared.is_empty()).then(|| shared.join(" AND ")))
 }
 
 /// A `RETURNING` list that reads columns of the joined source (`DELETE FROM
@@ -10763,6 +10798,7 @@ async fn update_each(
     table: &str,
     columns: &[String],
     chunk: &[JoinedWrite],
+    shared: Option<&str>,
     returning_text: &str,
     collect: bool,
     returned: &mut Vec<u8>,
@@ -10777,7 +10813,7 @@ async fn update_each(
             columns.iter().zip(&write.values).map(|(column, value)| format!("{} = {}", column, value)).collect();
         let returning_text = write.returning.as_deref().unwrap_or(returning_text);
         let key_only = format!("UPDATE {} SET {} WHERE {}{}", table, sets.join(", "), write.named, returning_text);
-        let with_recheck = match &write.recheck {
+        let with_recheck = match write.rechecked(shared) {
             Some(recheck) => format!(
                 "UPDATE {} SET {} WHERE {} AND ({}){}",
                 table,
@@ -10810,6 +10846,7 @@ async fn update_each(
 async fn delete_each(
     table: &str,
     chunk: &[JoinedWrite],
+    shared: Option<&str>,
     returning_text: &str,
     collect: bool,
     returned: &mut Vec<u8>,
@@ -10821,7 +10858,7 @@ async fn delete_each(
     for write in chunk {
         let returning_text = write.returning.as_deref().unwrap_or(returning_text);
         let key_only = format!("DELETE FROM {} WHERE {}{}", table, write.named, returning_text);
-        let with_recheck = match &write.recheck {
+        let with_recheck = match write.rechecked(shared) {
             Some(recheck) => format!("DELETE FROM {} WHERE {} AND ({}){}", table, write.named, recheck, returning_text),
             None => key_only.clone(),
         };
@@ -10841,14 +10878,15 @@ async fn delete_each(
 /// its recheck: `id IN (…) AND ((id = 1 AND (…)) OR …)` for a one-column key,
 /// whose `IN` list the scan answers from the key's index, or
 /// `(a = 1 AND b = 2 AND (…)) OR …` for a composite one, each conjunction
-/// pinning its row (and, on a partitioned table, its partition).
-fn batch_key_filter(key: &IdentifyingKey, chunk: &[JoinedWrite]) -> String {
+/// pinning its row (and, on a partitioned table, its partition). `shared` is
+/// asked once, of all of them.
+fn batch_key_filter(key: &IdentifyingKey, chunk: &[JoinedWrite], shared: Option<&str>) -> String {
     let rechecked = chunk.iter().any(|w| w.recheck.is_some());
     let each = |w: &JoinedWrite| match &w.recheck {
         Some(recheck) => format!("({} AND ({}))", w.named, recheck),
         None => format!("({})", w.named),
     };
-    match key.fields.as_slice() {
+    let filter = match key.fields.as_slice() {
         [only] => {
             let listed: Vec<&str> = chunk.iter().filter_map(|w| w.key_literals.first().map(String::as_str)).collect();
             let mut filter = format!("{} IN ({})", only.name, listed.join(", "));
@@ -10862,6 +10900,10 @@ fn batch_key_filter(key: &IdentifyingKey, chunk: &[JoinedWrite]) -> String {
             let terms: Vec<String> = chunk.iter().map(each).collect();
             format!("({})", terms.join(" OR "))
         }
+    };
+    match shared {
+        Some(shared) => format!("{filter} AND ({shared})"),
+        None => filter,
     }
 }
 
@@ -10878,6 +10920,7 @@ fn batch_update_sql(
     table: &str,
     columns: &[String],
     chunk: &[JoinedWrite],
+    shared: Option<&str>,
     key: &IdentifyingKey,
     schema: &[crate::core::row::schema::SchemaField],
     modifiers: &[crate::core::rql::type_modifier::TypeModifier],
@@ -10901,7 +10944,7 @@ fn batch_update_sql(
         choice.push_str(" END");
         sets.push(format!("{} = {}", column, choice));
     }
-    Some(format!("UPDATE {} SET {} WHERE {}", table, sets.join(", "), batch_key_filter(key, chunk)))
+    Some(format!("UPDATE {} SET {} WHERE {}", table, sets.join(", "), batch_key_filter(key, chunk, shared)))
 }
 
 /// The type a batched `CASE` branch is cast to for `field`, so the value the

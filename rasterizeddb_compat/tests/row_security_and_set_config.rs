@@ -310,3 +310,65 @@ async fn rows_of_any_key_type_are_written_under_row_security() {
     let row = c.query_one("UPDATE k0 SET n = n + 1 WHERE id = ANY($1::uuid[]) RETURNING n", &[&list]).await.expect("a bound list");
     assert_eq!(row.get::<_, i32>(0), 2);
 }
+
+/// A joined write asks a policy once for a batch, not once for every row of
+/// it: more rows than a statement may hold subqueries, by a key of one
+/// column or two; and a policy that reads the relation joined to.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joined_write_of_many_rows_is_held_to_its_policy() {
+    let server = TestServer::start().await.expect("server");
+    let c = client(&server).await;
+    run(&c, "CREATE ROLE joiner LOGIN").await;
+    run(&c, "CREATE TABLE o (id INT PRIMARY KEY, j INT); INSERT INTO o VALUES (1, 7), (2, 8)").await;
+    for (table, key) in [("two", "a, b"), ("one", "a")] {
+        run(&c, &format!("CREATE TABLE {table} (a INT, b INT, oid INT, n INT, PRIMARY KEY ({key}))")).await;
+        run(&c, &format!("INSERT INTO {table} SELECT i, i, 1 + i % 2, 0 FROM generate_series(1, 400) AS i")).await;
+        run(&c, &format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")).await;
+        run(&c, &format!("CREATE POLICY p ON {table} USING (oid = 1)")).await;
+        run(&c, &format!("GRANT ALL ON {table}, o TO joiner")).await;
+        run(&c, "SET ROLE joiner").await;
+        run(&c, &format!("UPDATE {table} SET n = o.j FROM o WHERE o.id = {table}.oid")).await;
+        run(&c, &format!("DELETE FROM {table} AS x USING o WHERE o.id = x.oid AND x.a <= 300")).await;
+        run(&c, "RESET ROLE").await;
+        // The rows of the other owner are as they were.
+        assert_eq!(rows(&c, &format!("SELECT oid, n, count(*) FROM {table} GROUP BY 1, 2 ORDER BY 1")).await, "1|7|50 2|0|200", "{table}");
+    }
+
+    // The policy's `o` is its own, not the row of `o` joined to.
+    run(&c, "CREATE TABLE d (id INT PRIMARY KEY, g INT, j INT); INSERT INTO d VALUES (1, 1, 8), (2, 5, 8), (3, 2, 8)").await;
+    run(&c, "ALTER TABLE d ENABLE ROW LEVEL SECURITY; GRANT ALL ON d TO joiner").await;
+    run(&c, "CREATE POLICY p ON d USING (EXISTS (SELECT 1 FROM o WHERE o.id = g))").await;
+    run(&c, "SET ROLE joiner").await;
+    run(&c, "DELETE FROM d USING o WHERE o.j = d.j").await;
+    run(&c, "RESET ROLE").await;
+    assert_eq!(rows(&c, "SELECT id FROM d").await, "2");
+}
+
+/// A table with a trigger for another event is written under its policies as
+/// one with no trigger is: the statement was held to them twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trigger_for_another_event_changes_no_policy() {
+    let server = TestServer::start().await.expect("server");
+    let c = client(&server).await;
+    run(&c, "CREATE ROLE other LOGIN; CREATE TABLE ks (k INT); INSERT INTO ks VALUES (1)").await;
+    run(&c, "CREATE TABLE z (id INT PRIMARY KEY, g INT); INSERT INTO z VALUES (1, 1), (2, 2)").await;
+    run(&c, "GRANT ALL ON z, ks TO other; ALTER TABLE z ENABLE ROW LEVEL SECURITY").await;
+    run(&c, "CREATE POLICY s ON z FOR SELECT USING (true)").await;
+    run(&c, "CREATE POLICY d ON z FOR DELETE USING (EXISTS (SELECT 1 FROM ks WHERE ks.k = g))").await;
+    run(&c, "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN OLD; END $$").await;
+    let delete = "DELETE FROM z USING ks WHERE ks.k = z.g RETURNING z.id";
+    for step in ["CREATE TRIGGER t BEFORE UPDATE ON z FOR EACH ROW EXECUTE FUNCTION f()", "DROP TRIGGER t ON z"] {
+        run(&c, step).await;
+        run(&c, "BEGIN").await;
+        run(&c, "SET ROLE other").await;
+        assert_eq!(rows(&c, delete).await, "1", "{step}");
+        run(&c, "ROLLBACK").await;
+        run(&c, "RESET ROLE").await;
+    }
+    // And one that does fire.
+    run(&c, "CREATE TRIGGER t BEFORE DELETE ON z FOR EACH ROW EXECUTE FUNCTION f()").await;
+    run(&c, "SET ROLE other").await;
+    assert_eq!(rows(&c, delete).await, "1");
+    run(&c, "RESET ROLE").await;
+    assert_eq!(rows(&c, "SELECT id FROM z").await, "2");
+}

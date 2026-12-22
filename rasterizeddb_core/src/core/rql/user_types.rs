@@ -996,7 +996,14 @@ fn order_by(sql: &str, defs: &[EnumType], columns: &[(String, String, String)], 
     }
     let wraps = items.iter().any(|it| it.output.is_some_and(|k| output_enum(&outputs[k].1).is_some()));
     let unique = |k: usize| outputs.iter().filter(|(o, _)| *o == outputs[k].0).count() == 1;
-    if wraps && select_at < order && items.iter().all(|it| it.output.is_some_and(unique)) {
+    // Not under `FOR UPDATE`: the rows of a derived table are not locked. The
+    // column itself can be sorted by there, as the query is neither grouped
+    // nor DISTINCT.
+    let locking = find_keyword(sql, "FOR", by).is_some_and(|at| {
+        let next = sql[at + 3..].split_whitespace().next().unwrap_or_default();
+        ["UPDATE", "SHARE", "NO", "KEY"].iter().any(|k| next.trim_end_matches(';').eq_ignore_ascii_case(k))
+    });
+    if wraps && !locking && select_at < order && items.iter().all(|it| it.output.is_some_and(unique)) {
         let terms: Vec<String> = items
             .iter()
             .map(|it| {
