@@ -266,6 +266,120 @@ fn rows_most_of<S: StorageIO>(table: &Table<S>) -> usize {
     }
 }
 
+/// The transactions that changed how a table's row files are laid out, or
+/// moved the rows that waited there out of the way first, oldest first, by
+/// [`relaid_key`]. A snapshot that does not see the last of them would read
+/// the rows of before by the layout of after.
+static RELAID: LazyLock<parking_lot::Mutex<HashMap<String, Vec<u64>>>> = LazyLock::new(Default::default);
+
+/// What [`note_relaid`] and its like know `table` by: its database and its
+/// schema file. A file's name alone is not enough, two databases may have a
+/// table of the same name, and their transactions are counted apart.
+pub fn relaid_key<S: StorageIO>(table: &Table<S>) -> String {
+    format!("{}\0{}", crate::core::row::table::database_of(table), table.io_schema.get_name())
+}
+
+fn check_relaid_key(key: &str) {
+    if !key.contains('\0') {
+        debug_assert!(false, "{key:?} is not a relaid_key");
+        log::error!("columnar: {key:?} names no database, so no reader finds that its table was changed");
+    }
+}
+
+/// Notes that `tx` lays the row files of a column-only table out anew: a
+/// snapshot that does not see `tx` is refused from now on ([`view`],
+/// [`seen`]), until every snapshot does. Called under the table's exclusive
+/// lock. The mark before, for [`restore_relaid`] when `tx` is rolled back.
+pub fn note_relaid(key: &str, tx: u64) -> Option<u64> {
+    check_relaid_key(key);
+    let mut all = RELAID.lock();
+    let marks = all.entry(key.to_string()).or_default();
+    if marks.last() == Some(&tx) {
+        // Noted already: before it is what was before the first time.
+        return marks.len().checked_sub(2).map(|at| marks[at]);
+    }
+    let previous = marks.last().copied();
+    marks.push(tx);
+    previous
+}
+
+/// Puts back the mark [`note_relaid`] gave: `None` when there was none, or
+/// when the table is dropped.
+pub fn restore_relaid(key: &str, previous: Option<u64>) {
+    check_relaid_key(key);
+    let mut all = RELAID.lock();
+    let Some(previous) = previous else {
+        all.remove(key);
+        return;
+    };
+    let marks = all.entry(key.to_string()).or_default();
+    match marks.iter().position(|tx| *tx == previous) {
+        Some(at) => marks.truncate(at + 1),
+        None => *marks = vec![previous],
+    }
+}
+
+/// The table known by `from` is known by `to` now: it was renamed.
+pub fn move_relaid(from: &str, to: &str) {
+    check_relaid_key(from);
+    check_relaid_key(to);
+    if from == to {
+        return;
+    }
+    let mut all = RELAID.lock();
+    // (What `to` has is of a table that was called so before.)
+    match all.remove(from) {
+        Some(marks) => _ = all.insert(to.to_string(), marks),
+        None => _ = all.remove(to),
+    }
+}
+
+/// The transaction that laid `table`'s row files out anew and that
+/// `visibility` does not see, if there is one.
+fn relaid_unseen<S: StorageIO>(table: &Table<S>, visibility: &Visibility) -> Option<u64> {
+    let key = {
+        let all = RELAID.lock();
+        if all.is_empty() {
+            return None;
+        }
+        drop(all);
+        relaid_key(table)
+    };
+    let marks = RELAID.lock().get(&key).cloned()?;
+    let horizon = table.version_horizon();
+    let unseen = marks.iter().rev().copied().find(|tx| !horizon.aborted(*tx) && !visibility.visible(false, *tx, NO_TX));
+    if unseen.is_none() && marks.iter().all(|tx| horizon.aborted(*tx) || (horizon.committed(*tx) && *tx < horizon.oldest_active())) {
+        // Every snapshot there is sees them, and every one to come.
+        let mut all = RELAID.lock();
+        if all.get(&key) == Some(&marks) {
+            all.remove(&key);
+        }
+    }
+    unseen
+}
+
+/// What a snapshot older than a change of the table's layout is told.
+fn relaid_message(table: &str) -> String {
+    format!("could not serialize access: \"{table}\" was changed by ALTER TABLE after this transaction's snapshot; run it again")
+}
+
+/// Fails for a snapshot older than a change of `table`'s layout.
+fn refuse_relaid<S: StorageIO>(table: &Table<S>, visibility: &Visibility) -> io::Result<()> {
+    match relaid_unseen(table, visibility) {
+        Some(_) => Err(io::Error::other(relaid_message(&table.schema.name))),
+        None => Ok(()),
+    }
+}
+
+/// [`refuse_relaid`] for a `DELETE`, which is run again under a new snapshot
+/// where that can help.
+fn refuse_relaid_delete<S: StorageIO>(table: &Table<S>, visibility: &Visibility) -> io::Result<()> {
+    match relaid_unseen(table, visibility) {
+        Some(by) => Err(conflict::<S>(format!("40001: {}", relaid_message(&table.schema.name)), by)),
+        None => Ok(()),
+    }
+}
+
 #[derive(Default)]
 struct State {
     /// The live groups in slot order, once read.
@@ -470,6 +584,7 @@ pub async fn view<S: StorageIO>(table: &Table<S>, visibility: &Visibility, field
     let (groups, ask, frozen, freeze) = if !columnar {
         (Vec::new(), Vec::new(), 0, false)
     } else if table.schema.special.is_column_only() {
+        refuse_relaid(table, visibility)?;
         // The groups this snapshot sees added and not dropped; every row of
         // the row files is outside them.
         let mut state = table.columnar_changes.state.lock().await;
@@ -1089,6 +1204,7 @@ impl Encoded {
 /// one by one ([`read_group`]) while [`held`] is held: refused when one of
 /// them lacks the values of a column, which would be read as NULL.
 pub async fn seen<S: StorageIO>(table: &Table<S>, visibility: &Visibility) -> io::Result<Vec<std::sync::Arc<GroupMeta>>> {
+    refuse_relaid(table, visibility)?;
     let groups = groups_seen(table, visibility).await?;
     let live = group_fields(&table.schema.fields);
     match left_out(live.iter().map(|(f, _)| f), &groups) {
@@ -1097,7 +1213,7 @@ pub async fn seen<S: StorageIO>(table: &Table<S>, visibility: &Visibility) -> io
     }
 }
 
-/// [`seen`], whatever columns they have.
+/// [`seen`], whatever columns they have and whatever became of the table.
 async fn groups_seen<S: StorageIO>(table: &Table<S>, visibility: &Visibility) -> io::Result<Vec<std::sync::Arc<GroupMeta>>> {
     if !table.schema.special.is_column_only() {
         return Err(io::Error::other(format!("{} is not a column-only table", table.schema.name)));
@@ -1146,6 +1262,9 @@ pub async fn largest<S: StorageIO>(table: &Table<S>, field: &SchemaField, tx: u6
             }
         }
     }
+    // The rows that waited before the layout changed cannot be read by it.
+    // They were moved into the groups looked at above.
+    let readable: Vec<&Visibility> = snapshots.iter().filter(|v| relaid_unseen(table, v).is_none()).collect();
     let fetch = crate::core::rql::join::fetch_for(std::slice::from_ref(field), &table.schema.fields);
     let io_rows = table.io_rows()?.clone();
     let slots = table.io_pointers()?.get_len().await / ROW_POINTER_RECORD_LEN as u64;
@@ -1153,7 +1272,7 @@ pub async fn largest<S: StorageIO>(table: &Table<S>, field: &SchemaField, tx: u6
     while at < slots {
         let n = (slots - at).min(16 << 10);
         for p in pointers(table, at, n as usize).await? {
-            if snapshots.iter().any(|v| v.visible(p.deleted, p.xmin, p.xmax)) {
+            if readable.iter().any(|v| v.visible(p.deleted, p.xmin, p.xmax)) {
                 let row = p.fetch_row(io_rows.clone(), &fetch).await.map_err(io::Error::from)?;
                 most = most.max(sequence::max_of_column(std::slice::from_ref(&row), field.write_order, &field.db_type));
             }
@@ -1292,6 +1411,7 @@ pub async fn delete_where(
     // look at it and its drop: a group found and then moved was reported as
     // dropped by someone else (40001), in a session alone with its table.
     let _segment = held(&**table).await;
+    refuse_relaid_delete(&**table, visibility)?;
     {
         // Before anything is answered, with no row found too: the rows may
         // be in a group this snapshot does not see.
@@ -1557,6 +1677,7 @@ async fn drop_groups<S: StorageIO>(table: &Table<S>, visibility: &Visibility, tx
     let mut state = table.columnar_changes.state.lock().await;
     state.load(table).await?;
     if only.is_none() {
+        refuse_relaid_delete(table, visibility)?;
         refuse_moved(table, &state, visibility)?;
     }
     let mut ids = Vec::new();
@@ -1798,6 +1919,7 @@ pub async fn move_waiting<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result
     let lock = freeze_lock(&table.io_schema.get_name());
     let _held = lock.lock().await;
     let visibility = table.visibility_for(tx);
+    refuse_relaid(table, &visibility)?;
     let fields: Vec<SchemaField> = group_fields(&table.schema.fields).into_iter().map(|(f, _)| f).collect();
     if fields.is_empty() {
         return Ok(0);

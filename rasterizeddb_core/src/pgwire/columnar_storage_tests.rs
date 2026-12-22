@@ -329,3 +329,78 @@ async fn row_groups_that_lack_a_column_are_made_again() {
     assert!(manifest.live().all(|g| g.fields.contains(&order)), "a group without the column is left");
     assert_eq!(line(&db, &mut s, sql).await, "3001|1|7|4504501");
 }
+
+/// A snapshot older than a change of the table's layout cannot read the rows
+/// that wait in its row files: it is told to run again, by whatever name the
+/// table goes, until it ends. A change that was rolled back leaves the one
+/// before it in force, and a namesake in another database is not touched.
+///
+/// Mutation: `store::relaid_unseen` finds none; or `restore_relaid` forgets
+/// the table.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snapshot_older_than_a_change_of_layout_is_refused() {
+    use crate::core::columnar::store;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let (mut a, mut b) = (session(&db), session(&db));
+    ok(&db, &mut b, "CREATE TABLE rl (id INT, t TEXT) USING column_only").await;
+    ok(&db, &mut b, "INSERT INTO rl VALUES (1, 'a'), (2, 'b')").await;
+    move_now(&db, "rl").await;
+    ok(&db, &mut b, "INSERT INTO rl VALUES (3, 'c')").await;
+    let table = stored(&db, "rl");
+    let key = store::relaid_key(&*table);
+    let count = "SELECT count(*) FROM rl";
+
+    ok(&db, &mut a, "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
+    assert_eq!(one(&db, &mut a, count).await, "3");
+    let first = db.transactions.begin();
+    assert_eq!(store::note_relaid(&key, first), None);
+    db.transactions.commit(first);
+    let error = send(&db, &mut a, count).await.expect_err("an older snapshot");
+    assert!(error.contains("40001") && error.contains("changed by ALTER TABLE"), "{error}");
+    ok(&db, &mut a, "ROLLBACK").await;
+    // A snapshot taken since is not refused.
+    assert_eq!(one(&db, &mut a, count).await, "3");
+
+    // The next change is rolled back: an old snapshot is refused for the
+    // first still, one between the two is not.
+    let old = db.transactions.begin();
+    let before = table.visibility_for(old);
+    let second = db.transactions.begin();
+    let previous = store::note_relaid(&key, second);
+    db.transactions.commit(second);
+    let after = db.transactions.begin();
+    let between = table.visibility_for(after);
+    let third = db.transactions.begin();
+    assert_eq!(store::note_relaid(&key, third), Some(second), "{previous:?}");
+    assert!(store::seen(&*table, &between).await.is_err(), "one still running");
+    assert_eq!(store::note_relaid(&key, third), Some(second), "noted twice");
+    store::restore_relaid(&key, Some(second));
+    db.abort_transaction(third);
+    let refused = |r: std::io::Result<Vec<std::sync::Arc<crate::core::columnar::group::GroupMeta>>>| {
+        r.is_err_and(|e| e.to_string().contains("could not serialize access"))
+    };
+    assert!(refused(store::seen(&*table, &before).await));
+    assert!(!refused(store::seen(&*table, &between).await));
+    // A DELETE may run again under a snapshot that sees the change.
+    let error = store::delete_where(&table, "id = 1", None, &before, old).await.expect_err("an older snapshot").to_string();
+    assert!(error.starts_with("40001: ") && error.ends_with(" [retryable]"), "{error}");
+    assert!(store::drop_all(&*table, &before, old).await.is_err());
+
+    // Under another name, and back.
+    let moved = format!("{key}.renamed");
+    store::move_relaid(&key, &moved);
+    assert!(!refused(store::seen(&*table, &before).await));
+    store::move_relaid(&moved, &key);
+    assert!(refused(store::seen(&*table, &before).await));
+
+    let other = crate::replication::test_support::in_memory_database().await;
+    let mut o = session(&other);
+    ok(&other, &mut o, "CREATE TABLE rl (id INT, t TEXT) USING column_only").await;
+    assert_ne!(store::relaid_key(&*stored(&other, "rl")), key);
+
+    drop((before, between));
+    db.abort_transaction(old);
+    db.abort_transaction(after);
+    assert_eq!(one(&db, &mut b, count).await, "3");
+    store::restore_relaid(&key, None);
+}

@@ -673,6 +673,13 @@ pub async fn delete_rows_routed(
     Ok(n)
 }
 
+/// The database that owns `table`, as its cache scope names it: nothing for
+/// a table built outside one.
+#[cfg(feature = "columnar")]
+pub(crate) fn database_of<S: StorageIO>(table: &Table<S>) -> &str {
+    table.cache_scope.split_once('\0').map_or("", |(database, _)| database)
+}
+
 impl<S: StorageIO> Table<S> {
     /// The table's row storage, or an error on a partition shell.
     ///
