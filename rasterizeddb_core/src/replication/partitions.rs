@@ -71,6 +71,24 @@ fn put_on_list(statement: &str) -> Option<(String, String, String)> {
     (!parent.is_empty()).then_some((name, parent, bound))
 }
 
+/// Whether two bounds of the list (`declared_partitions::encode_bound`) are
+/// one. A `timestamptz` is written there in the time zone of the session that
+/// made the partition: the same instant may be spelled two ways.
+fn same_bound(ours: &str, theirs: &str) -> bool {
+    if ours == theirs {
+        return true;
+    }
+    if !(ours.starts_with("FOR VALUES FROM ") && theirs.starts_with("FOR VALUES FROM ")) {
+        return false;
+    }
+    // The values, one a line, after the bound as it is shown.
+    let (ours, theirs): (Vec<&str>, Vec<&str>) = (ours.split('\n').skip(1).collect(), theirs.split('\n').skip(1).collect());
+    let instant = |text: &str| text.contains(':').then(|| crate::core::value_codec::parse_timestamp_us(text)).flatten();
+    !ours.is_empty()
+        && ours.len() == theirs.len()
+        && ours.iter().zip(&theirs).all(|(a, b)| a == b || instant(a).is_some_and(|at| instant(b) == Some(at)))
+}
+
 /// The table `statement` creates, when it is a `CREATE TABLE`.
 fn created(statement: &str) -> Option<String> {
     // (A statement may carry megabytes of rows.)
@@ -119,7 +137,7 @@ pub(super) async fn made_here(database: &Arc<Database>, statements: &[String]) -
         }
         let sql = format!("SELECT parent, bound FROM {PART_TABLE} WHERE name = {}", crate::auth::quote(&name));
         let Some(ours) = dp::rows(database, &sql, None).await?.into_iter().next() else { continue };
-        if ours.first() != Some(&parent) || ours.get(1) != Some(&bound) {
+        if ours.first() != Some(&parent) || !ours.get(1).is_some_and(|ours| same_bound(ours, &bound)) {
             passed.hint = format!(
                 "; this node has \"{name}\" as a partition of \"{}\" with another bound ({} here, {bound} there): \
                  with a partition_interval set, every node cuts a table alike",
@@ -202,6 +220,17 @@ mod tests {
         assert_eq!(dropped("DROP TABLE IF EXISTS ev_p1"), Some(("ev_p1".to_string(), true)));
         assert_eq!(dropped("DROP TABLE a, b"), None);
         assert_eq!(dropped("DROP INDEX a"), None);
+    }
+
+    #[test]
+    fn a_bound_is_known_in_another_time_zone() {
+        let utc = "FOR VALUES FROM (3, '2026-05-04 00:00:00+00') TO (3, '2026-05-11 00:00:00+00')\n3\n2026-05-04 00:00:00+00\n3\n2026-05-11 00:00:00+00";
+        let sofia = "FOR VALUES FROM (3, '2026-05-04 03:00:00+03') TO (3, '2026-05-11 03:00:00+03')\n3\n2026-05-04 03:00:00+03\n3\n2026-05-11 03:00:00+03";
+        assert!(same_bound(utc, utc) && same_bound(utc, sofia));
+        assert!(!same_bound(utc, &sofia.replace("11 03", "11 04")), "another end");
+        assert!(!same_bound(utc, &sofia.replace("\n3\n", "\n4\n")), "another bucket");
+        assert!(!same_bound("FOR VALUES FROM (1) TO (2)", "FOR VALUES FROM (1) TO (3)"), "no values to compare");
+        assert!(!same_bound("DEFAULT", utc));
     }
 
     #[test]
