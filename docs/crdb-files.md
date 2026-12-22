@@ -35,6 +35,13 @@ the table as it was. If the commit's own answer is lost, the file exists and the
 too: import such files with `once`, so a second import of the same file takes nothing. The disk space
 of drained rows comes back later, in the background.
 
+**A drain does not replace a file.** The file may be the only copy of its rows, so with `drain` an export
+to a path that already has a file fails and deletes nothing. Give each file a name of its own, or allow
+it with `replace` (`Export::replace`, `Replace`, `{ replace: true }`). An export without `drain` replaces
+the file. Do not number the files from a `SERIAL` column of the table you drain: up to 1.2.9 its counter
+starts from the highest id still in the table after a restart, so an emptied table counts from 1 again.
+A sequence made with `CREATE SEQUENCE` keeps its place.
+
 The same calls work against the embedded engine (`rasterizeddb_embedded`), which is how a
 program writes `.crdb` files without a server: insert into a column-only table, then export
 with `drain`.
