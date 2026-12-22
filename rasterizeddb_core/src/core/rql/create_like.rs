@@ -58,8 +58,23 @@ pub(crate) fn expand(
         let Some((columns, indexes, constraints)) = table_parts(database, &stored) else {
             return Some(Err(("42P01", format!("relation \"{name}\" does not exist"))));
         };
+        // An enum's or a domain's column by its type's name, which the
+        // statement written out here is read again for: by its stored type
+        // it was a plain text, open to every value and in the order of its
+        // letters.
+        let named: Vec<(String, String)> = crate::core::rql::user_types::enum_columns(database)
+            .into_iter()
+            .chain(crate::core::rql::domains::domain_columns(database))
+            .filter(|(table, _, _)| *table == stored)
+            .map(|(_, column, ty)| (column, crate::core::rql::user_types::display_name(&ty)))
+            .collect();
         for column in &columns {
-            let Some(written) = format_type(column.type_oid, Some(column.typmod)) else {
+            let stored_type = format_type(column.type_oid, Some(column.typmod));
+            let own = named.iter().find(|(c, _)| c.eq_ignore_ascii_case(&column.name)).map(|(_, ty)| {
+                let array = stored_type.as_deref().is_some_and(|t| t.ends_with("[]"));
+                if array { format!("{ty}[]") } else { ty.clone() }
+            });
+            let Some(written) = own.or(stored_type) else {
                 return Some(Err(("0A000", format!("the type of column \"{}\" of \"{name}\" cannot be copied", column.name))));
             };
             let mut definition = format!("{} {written}", quote_ident(&column.name));
@@ -86,7 +101,7 @@ pub(crate) fn expand(
             out.push(definition);
         }
         if copied.constraints {
-            for check in constraints.iter().filter(|c| c.contype == "c") {
+            for check in constraints.iter().filter(|c| c.contype == "c" && !crate::core::rql::catalog_model::is_type_check(&c.name)) {
                 out.push(format!("CONSTRAINT {} {}", quote_ident(&check.name), check.definition));
             }
         }
