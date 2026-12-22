@@ -545,3 +545,105 @@ async fn a_repeat_says_so_outside_a_block_too() {
         assert_eq!(said, 1, "in a block: {block}");
     }
 }
+
+#[cfg(feature = "broker")]
+async fn on_disk(dir: &std::path::Path, name: &str) -> Arc<Database> {
+    crate::replication::test_support::init_globals();
+    Arc::new(Database::new_named(&dir.to_string_lossy(), false, name).await)
+}
+
+/// A table, a file to import into it, and a topic to say so to.
+#[cfg(feature = "broker")]
+async fn with_topic(db: &Arc<Database>, s: &mut Session) {
+    for sql in [
+        "CREATE TABLE src (id INT) USING column_only",
+        "INSERT INTO src VALUES (1), (2)",
+        "EXPORT CRDB FROM src INTO pieces",
+        "CREATE TABLE t (id INT) USING column_only",
+        "BROKER CREATE TOPIC imports",
+    ] {
+        ok(db, s, sql).await;
+    }
+}
+
+#[cfg(feature = "broker")]
+const MESSAGES: &str = "SELECT count(*) FROM broker_read('imports')";
+
+/// A server that stops between an import's commit and its message sends it
+/// when it starts, once.
+#[cfg(feature = "broker")]
+#[tokio::test(flavor = "multi_thread")]
+async fn an_imports_message_survives_a_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = on_disk(dir.path(), "crdb_outbox").await;
+    let mut s = session(&db);
+    with_topic(&db, &mut s).await;
+    ok(&db, &mut s, "BEGIN").await;
+    assert_eq!(tag(&db, &mut s, "IMPORT CRDB INTO t FROM pieces ONCE PUBLISH TO imports").await, "IMPORT 2");
+    // The session does not come to send it.
+    drop(std::mem::take(&mut s.state.transaction.as_mut().expect("a block").outbox));
+    ok(&db, &mut s, "COMMIT").await;
+    assert_eq!(one(&db, &mut s, MESSAGES).await, "0");
+    drop(s);
+    db.broker.shutdown();
+    drop(db);
+    crate::core::wal::remove_for(&dir.path().to_string_lossy());
+
+    let db = on_disk(dir.path(), "crdb_outbox").await;
+    let mut s = session(&db);
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM t").await, "2");
+    for _ in 0..2 {
+        broker_outbox::drain_at_start(&db).await;
+        assert_eq!(one(&db, &mut s, MESSAGES).await, "1");
+    }
+    // A repeat has nothing to say.
+    assert_eq!(tag(&db, &mut s, "IMPORT CRDB INTO t FROM pieces ONCE PUBLISH TO imports").await, "IMPORT 0");
+    assert_eq!(one(&db, &mut s, MESSAGES).await, "1");
+    drop(s);
+    db.broker.shutdown();
+    drop(db);
+    crate::core::wal::remove_for(&dir.path().to_string_lossy());
+}
+
+/// An import that is prepared is announced by its outcome.
+#[cfg(all(feature = "broker", feature = "sharding_2pc"))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prepared_import_is_announced_when_it_commits() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = on_disk(dir.path(), "crdb_prepared").await;
+    let mut s = session(&db);
+    with_topic(&db, &mut s).await;
+    for (outcome, rows) in [("ROLLBACK", "0"), ("COMMIT", "2")] {
+        ok(&db, &mut s, "BEGIN").await;
+        assert_eq!(tag(&db, &mut s, "IMPORT CRDB INTO t FROM pieces ONCE PUBLISH TO imports").await, "IMPORT 2", "{outcome}");
+        ok(&db, &mut s, "PREPARE TRANSACTION 'i'").await;
+        assert_eq!(one(&db, &mut s, MESSAGES).await, "0", "{outcome}");
+        ok(&db, &mut s, &format!("{outcome} PREPARED 'i'")).await;
+        assert_eq!(one(&db, &mut s, "SELECT count(*) FROM t").await, rows, "{outcome}");
+        assert_eq!(one(&db, &mut s, MESSAGES).await, if outcome == "COMMIT" { "1" } else { "0" }, "{outcome}");
+    }
+    drop(s);
+    db.broker.shutdown();
+    drop(db);
+    crate::core::wal::remove_for(&dir.path().to_string_lossy());
+}
+
+/// A role that may not write to the topic is told that, and not that there
+/// is none.
+#[cfg(feature = "broker")]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_topic_the_role_may_not_write_to_is_refused_as_that() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    with_topic(&db, &mut s).await;
+    for sql in ["CREATE ROLE loader LOGIN", "GRANT SELECT ON pieces TO loader", "GRANT INSERT ON t TO loader", "SET ROLE loader"] {
+        ok(&db, &mut s, sql).await;
+    }
+    let e = failed(&db, &mut s, "IMPORT CRDB INTO t FROM pieces PUBLISH TO imports").await;
+    assert!(e.contains("42501"), "{e}");
+    ok(&db, &mut s, "RESET ROLE").await;
+    let e = failed(&db, &mut s, "IMPORT CRDB INTO t FROM pieces PUBLISH TO nowhere").await;
+    assert!(e.contains("42704"), "{e}");
+    ok(&db, &mut s, "GRANT PRODUCE ON TOPIC imports TO loader").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM t").await, "0");
+}

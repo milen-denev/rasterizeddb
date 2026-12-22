@@ -1142,6 +1142,20 @@ async fn raw_rows(database: &Arc<Database>, sql: &str, tx: TxId) -> Result<Vec<V
     Ok(rows.into_iter().map(|row| row.columns.iter().map(|c| c.data.into_slice().to_vec()).collect()).collect())
 }
 
+/// Why nothing can be sent to `topic`: by the code the broker's words have
+/// (42501 for a right the role lacks), and else as a topic that is not
+/// there.
+#[cfg(feature = "broker")]
+fn not_published(topic: &str, why: &str) -> Failure {
+    let code = match sqlstate_for(why) {
+        "42501" => "42501",
+        "XX000" => "42704",
+        _ if why.contains("does not exist") => "42704",
+        code => code,
+    };
+    refuse(code, format!("PUBLISH TO {topic}: {why}"))
+}
+
 async fn import(
     database: &Arc<Database>,
     state: &mut SessionState,
@@ -1160,7 +1174,7 @@ async fn import(
             let probe = format!("BROKER SHOW PARTITIONS {}", crate::auth::quote(topic));
             let answer = privilege_statements::broker_statement(database, state, &probe).await;
             if answer.first() == Some(&3) {
-                return Ok(Err(refuse("42704", format!("PUBLISH TO {topic}: {}", String::from_utf8_lossy(&answer[1..])))));
+                return Ok(Err(not_published(topic, &String::from_utf8_lossy(&answer[1..]))));
             }
         }
         #[cfg(not(feature = "broker"))]
@@ -1280,7 +1294,7 @@ async fn import(
         .to_string();
         let send = format!("BROKER PUBLISH {} {} KEY {}", crate::auth::quote(topic), crate::auth::quote(&message), crate::auth::quote(table));
         if let Err(e) = crate::pgwire::broker_outbox::publish(database, state, &send).await {
-            return Ok(Err(refuse("42704", format!("PUBLISH TO {topic}: {e}"))));
+            return Ok(Err(not_published(topic, &e)));
         }
     }
     Ok(Ok(format!("IMPORT {rows}")))
