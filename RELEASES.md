@@ -1,5 +1,31 @@
 # Releases
 
+## 1.2.10 (not released)
+
+### Row security: read this if you use policies
+
+Several ways around a policy are closed. If a database relies on row-level security to keep tenants apart, update it.
+
+- **What a policy reads is held to policies too**, and to the querying role's privileges: a policy's subquery needs the role's `SELECT` on the tables in it, as in PostgreSQL. A database that worked without that grant answers 42501 until it is given.
+- **A partition is held to its parent's policies and its own**, under either name. PostgreSQL applies only those of the table named, so this is stricter.
+- **Functions, triggers, `DO` blocks, `EXPLAIN ANALYZE`, `REFRESH` and rollups keep the caller's policies**, and a `SECURITY DEFINER` body its owner's. Tables such a body drops or alters pass the same checks as a client's own statement.
+- **`UPDATE … FROM`, `DELETE … USING`, `SELECT … FOR UPDATE` and writes on tables with triggers** check each row under its lock, so a row changed in between is looked at again.
+- **`DROP ROLE` is refused while a policy names the role**, and so is `ALTER POLICY … TO` a role that does not exist.
+- **Refused for now, with 0A000, where a table's policies apply to the role**: `MERGE`; `WITH … UPDATE`; a joined write on a table with no primary key or `NOT NULL` unique key; and a policy that calls a PL/pgSQL function with more than a `RETURN`.
+
+### Settings and transactions
+
+- **`set_config` in a `SELECT` takes effect, and a setting is undone with its transaction**: `SET` and `set_config` inside a block that rolls back go back to what they were, as in PostgreSQL.
+- **`SET SESSION AUTHORIZATION` to another role is refused.** It was accepted and did nothing; a restore script that uses it now stops there.
+- `SET myapp.x` with no value is a syntax error (42601); it was acknowledged with nothing set. `DISCARD ALL` ends a `SET ROLE`.
+- Over the native protocol, a value set outside a transaction block is still not kept for the next statement: `BEGIN` first.
+
+### Advisory locks
+
+- **`pg_advisory_xact_lock` is held until the commit is seen by every session.** It was let go just before, so the next holder could read the rows as they were and write over the change. Outside a block it lasts to the end of the whole statement.
+- **A wait for an advisory lock ends**: with `lock_timeout`, `statement_timeout`, a cancel, a client that left, and with a deadlock error (40P01) when two sessions wait for each other, row locks included.
+- A key computed from a table's rows or by a function works (`SELECT pg_advisory_xact_lock(id) FROM …`). A lock call beside other select items is refused; the lock was not taken as asked. Two-integer keys out of `integer`'s range are refused; they were cut to another key.
+
 ## 1.2.9 (not released)
 
 ### Wrong answers and rows, now right
