@@ -85,8 +85,10 @@ with `y` 2026; `WHERE m = 3` reads them all.
 - Triggers, row-level security policies and `COPY … FROM` on the parent are
   refused; use them on the partitions. `COPY parent TO` works.
 - The catalogues show the parent and its partitions as plain tables
-  (`pg_inherits`, `pg_partitioned_table` do not list them), so `pg_dump`
-  writes them as independent tables.
+  (`pg_inherits`, `pg_partitioned_table` do not list them). `pg_dump` alone
+  is shown the partitioning: it writes the parent's `PARTITION BY`, each
+  partition as a table with its rows, then `ATTACH PARTITION`
+  ([postgres-import.md](postgres-import.md#11-the-other-way-pg_dump)).
 - Text keys compare by bytes.
 - The simple and extended PostgreSQL protocols, the MySQL and SQL Server
   front ends and the native protocol (and so the embedded server) go
