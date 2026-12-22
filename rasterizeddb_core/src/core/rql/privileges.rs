@@ -1281,8 +1281,9 @@ pub async fn rename_role(database: &Arc<Database>, from: &str, to: &str, tx: Opt
 }
 
 /// Every row of `relation`, renamed to `to` (a renamed table keeps its
-/// owner and grants).
+/// owner and grants, and its comments).
 pub async fn rename(database: &Arc<Database>, relation: &str, to: &str, tx: Option<TxId>) -> Result<(), String> {
+    crate::core::rql::comments::rename(database, relation, to, tx).await?;
     let rows: Vec<AclRow> = load(database, tx).await?.into_iter().filter(|r| r.relation == relation).collect();
     if rows.is_empty() {
         return Ok(());

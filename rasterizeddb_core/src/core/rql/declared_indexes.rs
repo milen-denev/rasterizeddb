@@ -149,19 +149,21 @@ fn stored_table(database: &Arc<Database>, name: &str) -> Option<String> {
 
 /// The declarations `tx` sees, of tables that still exist.
 pub async fn load(database: &Arc<Database>, tx: Option<TxId>) -> Vec<Declared> {
+    try_load(database, tx).await.unwrap_or_default()
+}
+
+/// [`load`], saying when they could not be read.
+pub(crate) async fn try_load(database: &Arc<Database>, tx: Option<TxId>) -> Result<Vec<Declared>, String> {
     if !database.has_table(DECL_TABLE) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Ok(response) = run(database, &format!("SELECT name, tbl, items, predicate FROM {DECL_TABLE}"), tx).await else {
-        return Vec::new();
-    };
+    let response = run(database, &format!("SELECT name, tbl, items, predicate FROM {DECL_TABLE}"), tx).await?;
     if response.first() != Some(&2) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Ok(rows) = crate::core::row::row::vec_into_rows(&response[1..]) else {
-        return Vec::new();
-    };
-    rows.into_iter()
+    let rows = crate::core::row::row::vec_into_rows(&response[1..]).map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
         .filter_map(|row| {
             let text = |i: usize| {
                 row.columns.get(i).and_then(|c| {
@@ -177,7 +179,7 @@ pub async fn load(database: &Arc<Database>, tx: Option<TxId>) -> Vec<Declared> {
                 if_not_exists: false,
             })
         })
-        .collect()
+        .collect())
 }
 
 /// Whether an index of that name exists: a declared one, or one the

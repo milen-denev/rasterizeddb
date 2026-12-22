@@ -447,30 +447,20 @@ fn pick(names: &[String], wanted: &str) -> Option<String> {
         .cloned()
 }
 
-/// The stored name of a table or view `name` spells, and its columns (none
-/// for a view, whose columns are not checked). `gone`: the tables this
-/// transaction has dropped, whose drop waits for its COMMIT.
-fn relation(database: &Arc<Database>, name: &str, gone: &[String]) -> Option<(String, Option<Vec<String>>)> {
-    let tables: Vec<String> =
-        database.table_names().into_iter().filter(|t| !gone.iter().any(|g| g.eq_ignore_ascii_case(t))).collect();
-    if let Some(table) = pick(&tables, name) {
-        let columns = database.schema_view(&table).map(|v| {
-            v.schema()
-                .fields
-                .iter()
-                .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name))
-                .map(|f| f.name.clone())
-                .collect()
-        });
-        return Some((table, columns));
-    }
-    database.views.contains(name).then(|| (name.to_string(), None))
+/// The code of a lookup whose catalogue could not be read.
+const UNREAD: &str = "XX000";
+
+fn unread(error: String) -> (&'static str, String) {
+    (UNREAD, error)
 }
 
 /// The objects comments are looked up in, each kind read at most once.
 #[derive(Default)]
 struct Objects {
     gone: Option<Vec<String>>,
+    /// Every table and view but those dropped, as a set and in order: a
+    /// stored name is found in the set, one a client wrote may differ by case.
+    relations: Option<(std::collections::HashSet<String>, Vec<String>)>,
     indexes: Option<Vec<(String, String)>>,
     sequences: Option<Vec<String>>,
     /// Each routine's name and argument types.
@@ -519,18 +509,53 @@ impl Objects {
             .clone()
     }
 
+    /// The stored name of a table or view `name` spells, and its columns
+    /// (`None` for a view, whose columns are not checked). The views are read
+    /// from their catalogue: the names a process keeps are read late.
+    async fn relation(
+        &mut self,
+        database: &Arc<Database>,
+        name: &str,
+        tx: Option<TxId>,
+    ) -> Result<(String, Option<Vec<String>>), (&'static str, String)> {
+        if self.relations.is_none() {
+            let gone = self.gone(database, tx);
+            let mut names: Vec<String> =
+                database.relation_names().into_iter().filter(|t| !gone.iter().any(|g| g.eq_ignore_ascii_case(t))).collect();
+            let views = Box::pin(crate::core::rql::views::load(database, None, tx)).await.map_err(unread)?;
+            names.extend(views.into_iter().map(|v| v.name));
+            self.relations = Some((names.iter().cloned().collect(), names));
+        }
+        let found = self
+            .relations
+            .as_ref()
+            .and_then(|(set, names)| if set.contains(name) { Some(name.to_string()) } else { pick(names, name) });
+        let Some(found) = found else {
+            return Err(("42P01", format!("relation \"{}\" does not exist", crate::core::sql_scan::shown_spaces(name))));
+        };
+        let columns = database.schema_view(&found).map(|v| {
+            v.schema()
+                .fields
+                .iter()
+                .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name))
+                .map(|f| f.name.clone())
+                .collect()
+        });
+        Ok((found, columns))
+    }
+
     /// `target` as the engine stores its names, or why there is no such
-    /// object: PostgreSQL's code and message.
+    /// object: PostgreSQL's code and message. [`UNREAD`] is the code when a
+    /// catalogue could not be read, which says nothing of the object.
     async fn resolve(&mut self, database: &Arc<Database>, target: &Target, tx: Option<TxId>) -> Result<Target, (&'static str, String)> {
         use crate::core::rql::{catalog_model, policies, sequence_catalog, triggers, user_types};
         use crate::core::sql_scan::shown_spaces;
         let gone = self.gone(database, tx);
         let missing_relation = |name: &str| ("42P01", format!("relation \"{}\" does not exist", shown_spaces(name)));
-        let table_of = |name: &str| relation(database, name, &gone).ok_or_else(|| missing_relation(name));
         Ok(match target {
-            Target::Relation(name) => Target::Relation(table_of(name)?.0),
+            Target::Relation(name) => Target::Relation(self.relation(database, name, tx).await?.0),
             Target::Column { table, column } => {
-                let (table, columns) = table_of(table)?;
+                let (table, columns) = self.relation(database, table, tx).await?;
                 let column = match &columns {
                     Some(columns) => pick(columns, column).ok_or_else(|| {
                         ("42703", format!("column \"{}\" of relation \"{}\" does not exist", shown_spaces(column), shown_spaces(&table)))
@@ -541,6 +566,8 @@ impl Objects {
             }
             Target::Index { table, name } => {
                 if self.indexes.is_none() {
+                    // The list leaves out declared ones it could not read.
+                    crate::core::rql::declared_indexes::try_load(database, tx).await.map_err(unread)?;
                     self.indexes = Some(Box::pin(catalog_model::table_index_names(database, tx)).await);
                 }
                 let found = self
@@ -562,7 +589,7 @@ impl Objects {
                 if self.sequences.is_none() {
                     let mut names: Vec<String> = sequence_catalog::load(database, None, tx)
                         .await
-                        .unwrap_or_default()
+                        .map_err(unread)?
                         .into_iter()
                         .map(|s| s.name)
                         .collect();
@@ -577,7 +604,7 @@ impl Objects {
                 Target::Sequence(self.sequences.as_deref().and_then(|s| pick(s, name)).ok_or_else(|| missing_relation(name))?)
             }
             Target::Constraint { table, name } => {
-                let (table, _) = table_of(table)?;
+                let (table, _) = self.relation(database, table, tx).await?;
                 let names: Vec<String> = catalog_model::table_parts(database, &table)
                     .map(|(_, _, constraints)| constraints.into_iter().map(|c| c.name).collect())
                     .unwrap_or_default();
@@ -588,7 +615,7 @@ impl Objects {
                 Target::Constraint { table, name }
             }
             Target::DomainConstraint { domain, name } => {
-                let held = self.domain(database, domain, tx).await;
+                let held = self.domain(database, domain, tx).await?;
                 let Some(held) = held else { return Err(("42704", format!("type \"{domain}\" does not exist"))) };
                 let checks: Vec<String> = held.checks.iter().map(|(n, _)| n.clone()).collect();
                 let name = pick(&checks, name)
@@ -596,9 +623,9 @@ impl Objects {
                 Target::DomainConstraint { domain: held.name, name }
             }
             Target::Trigger { table, name } => {
-                let (table, _) = table_of(table)?;
+                let (table, _) = self.relation(database, table, tx).await?;
                 if self.triggers.is_none() {
-                    let all = triggers::load(database, None, tx).await.unwrap_or_default();
+                    let all = triggers::load(database, None, tx).await.map_err(unread)?;
                     self.triggers = Some(all.into_iter().map(|t| (t.table, t.name)).collect());
                 }
                 let names: Vec<String> =
@@ -608,9 +635,9 @@ impl Objects {
                 Target::Trigger { table, name }
             }
             Target::Policy { table, name } => {
-                let (table, _) = table_of(table)?;
+                let (table, _) = self.relation(database, table, tx).await?;
                 if self.policies.is_none() {
-                    let all = Box::pin(policies::load(database, None, tx)).await.unwrap_or_default();
+                    let all = Box::pin(policies::load(database, None, tx)).await.map_err(unread)?;
                     self.policies = Some(all.into_iter().map(|p| (p.table, p.name)).collect());
                 }
                 let names: Vec<String> =
@@ -620,7 +647,7 @@ impl Objects {
                 Target::Policy { table, name }
             }
             Target::Routine { name, args } => {
-                self.load_routines(database, tx).await;
+                self.load_routines(database, tx).await?;
                 let named: Vec<&Vec<String>> = self
                     .routines
                     .iter()
@@ -641,11 +668,11 @@ impl Objects {
             }
             Target::Type(name) => {
                 if self.enums.is_none() {
-                    let all = user_types::load(database, None, tx).await.unwrap_or_default();
+                    let all = user_types::load(database, None, tx).await.map_err(unread)?;
                     self.enums = Some(all.into_iter().map(|e| e.name).collect());
                 }
                 let is_enum = self.enums.iter().flatten().any(|e| e == name);
-                let is_domain = !is_enum && self.domain(database, name, tx).await.is_some();
+                let is_domain = !is_enum && self.domain(database, name, tx).await?.is_some();
                 if is_enum || is_domain {
                     Target::Type(name.clone())
                 } else if catalog_model::type_oid_by_name(name) != 0 {
@@ -662,7 +689,13 @@ impl Objects {
             }
             Target::Role(name) => {
                 if self.roles.is_none() {
-                    self.roles = Some(crate::auth::all_roles(database).await.into_iter().map(|r| r.name).collect());
+                    let all = crate::auth::all_roles(database).await;
+                    // No role at all is a read that failed: the role table
+                    // is made with the first one in it.
+                    if all.is_empty() && database.has_table(crate::auth::ROLE_TABLE) {
+                        return Err(unread("the roles could not be read".to_string()));
+                    }
+                    self.roles = Some(all.into_iter().map(|r| r.name).collect());
                 }
                 if !self.roles.iter().flatten().any(|r| r == name) {
                     return Err(("42704", format!("role \"{name}\" does not exist")));
@@ -673,18 +706,24 @@ impl Objects {
         })
     }
 
-    async fn load_routines(&mut self, database: &Arc<Database>, tx: Option<TxId>) {
+    async fn load_routines(&mut self, database: &Arc<Database>, tx: Option<TxId>) -> Result<(), (&'static str, String)> {
         if self.routines.is_none() {
-            let all = crate::core::rql::functions::load(database, None, tx).await.unwrap_or_default();
+            let all = crate::core::rql::functions::load(database, None, tx).await.map_err(unread)?;
             self.routines = Some(all.into_iter().map(|r| (r.name, r.arg_types)).collect());
         }
+        Ok(())
     }
 
-    async fn domain(&mut self, database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Option<crate::core::rql::domains::Domain> {
+    async fn domain(
+        &mut self,
+        database: &Arc<Database>,
+        name: &str,
+        tx: Option<TxId>,
+    ) -> Result<Option<crate::core::rql::domains::Domain>, (&'static str, String)> {
         if self.domains.is_none() {
-            self.domains = Some(crate::core::rql::domains::load(database, None, tx).await.unwrap_or_default());
+            self.domains = Some(crate::core::rql::domains::load(database, None, tx).await.map_err(unread)?);
         }
-        self.domains.iter().flatten().find(|d| d.name == name).cloned()
+        Ok(self.domains.iter().flatten().find(|d| d.name == name).cloned())
     }
 }
 
@@ -763,7 +802,6 @@ async fn refused(database: &Arc<Database>, target: &Target, tx: Option<TxId>) ->
 /// column, 42704 for a constraint, trigger, policy, type or role, 42883 for
 /// a routine, 3D000 for a database, 42501 for another role's object.
 pub async fn store(database: &Arc<Database>, comment: &Comment, tx: Option<TxId>) -> Result<(), (&'static str, String)> {
-    use crate::auth::quote;
     let target = Objects::default().resolve(database, &comment.target, tx).await?;
     if let Some(refusal) = refused(database, &target, tx).await {
         return Err(refusal);
@@ -775,21 +813,30 @@ pub async fn store(database: &Arc<Database>, comment: &Comment, tx: Option<TxId>
         }
         run(database, COMMENT_TABLE_DDL, None).await.map_err(internal)?;
     }
-    let (tbl, col) = target.key();
-    run(database, &format!("DELETE FROM {COMMENT_TABLE} WHERE id = {}", quote(&row_id(&tbl, col.as_deref()))), tx)
-        .await
-        .map_err(internal)?;
+    delete_row(database, &target, tx).await.map_err(internal)?;
     if let Some(body) = &comment.body {
-        let sql = format!(
-            "INSERT INTO {COMMENT_TABLE} (id, tbl, col, body) VALUES ({}, {}, {}, {})",
-            quote(&row_id(&tbl, col.as_deref())),
-            quote(&tbl),
-            col.as_deref().map_or("NULL".to_string(), quote),
-            quote(body)
-        );
-        run(database, &sql, tx).await.map_err(internal)?;
+        insert_row(database, &target, body, tx).await.map_err(internal)?;
     }
     Ok(())
+}
+
+async fn delete_row(database: &Arc<Database>, target: &Target, tx: Option<TxId>) -> Result<(), String> {
+    let (tbl, col) = target.key();
+    let sql = format!("DELETE FROM {COMMENT_TABLE} WHERE id = {}", crate::auth::quote(&row_id(&tbl, col.as_deref())));
+    run(database, &sql, tx).await.map(|_| ())
+}
+
+async fn insert_row(database: &Arc<Database>, target: &Target, body: &str, tx: Option<TxId>) -> Result<(), String> {
+    use crate::auth::quote;
+    let (tbl, col) = target.key();
+    let sql = format!(
+        "INSERT INTO {COMMENT_TABLE} (id, tbl, col, body) VALUES ({}, {}, {}, {})",
+        quote(&row_id(&tbl, col.as_deref())),
+        quote(&tbl),
+        col.as_deref().map_or("NULL".to_string(), quote),
+        quote(body)
+    );
+    run(database, &sql, tx).await.map(|_| ())
 }
 
 fn row_id(tbl: &str, col: Option<&str>) -> String {
@@ -850,27 +897,123 @@ pub(crate) async fn sweep(database: &Arc<Database>, sql: &str, tx: Option<TxId>)
     if !["CREATE", "ALTER"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(head, w)) || !database.has_table(COMMENT_TABLE) {
         return;
     }
-    // Outside a transaction (a Describe is, whatever its session has open)
-    // an object another block has dropped may still come back.
-    if tx.is_none() && database.block_ddl_open() {
+    // An object another block has dropped may still come back, and outside a
+    // transaction (a Describe is, whatever its session has open) every
+    // block is another.
+    if database.other_block_ddl_open(tx.map(|tx| database.transactions.top_level(tx))) {
         return;
     }
-    delete_gone(database, tx).await;
+    delete_gone(database, sql, tx).await;
 }
 
-fn delete_gone(database: &Arc<Database>, tx: Option<TxId>) -> Boxed<'_, ()> {
+/// Whether `sql` may make an object `target` would then be on: it writes
+/// the object's name or that of what the object is on. A sequence may take
+/// its name from a table's (`t_id_seq`).
+fn may_make(sql: &str, target: &Target) -> bool {
+    let sql = sql.to_lowercase();
+    let has = |name: &str| {
+        name.contains('"') || sql.contains(&crate::core::sql_scan::shown_spaces(name).to_lowercase()) || sql.contains(&name.to_lowercase())
+    };
+    match target {
+        Target::Relation(name) | Target::Type(name) | Target::Database(name) | Target::Role(name) | Target::Schema(name) => has(name),
+        Target::Routine { name, .. } => has(name),
+        Target::Index { table, name } => has(table) || has(name),
+        Target::Column { table: on, .. }
+        | Target::Constraint { table: on, .. }
+        | Target::Trigger { table: on, .. }
+        | Target::Policy { table: on, .. }
+        | Target::DomainConstraint { domain: on, .. } => has(on),
+        Target::Sequence(name) => has(name) || name.match_indices('_').any(|(at, _)| at > 0 && has(&name[..at])),
+    }
+}
+
+/// Whether a lookup of `stored`'s object says it is gone. A catalogue that
+/// could not be read says nothing: a comment is not deleted for that.
+fn is_gone(stored: &Target, found: &Result<Target, (&'static str, String)>) -> bool {
+    match found {
+        Ok(found) => found != stored,
+        Err((code, _)) => *code != UNREAD,
+    }
+}
+
+fn delete_gone<'a>(database: &'a Arc<Database>, sql: &'a str, tx: Option<TxId>) -> Boxed<'a, ()> {
     Box::pin(async move {
+        // This runs before the statement's own checks. A follower of a Raft
+        // group refuses the statement, and a write made here alone would
+        // part it from its leader.
+        #[cfg(feature = "sharding_raft")]
+        if crate::core::shard::raft_apply::statement_barrier(sql).await.is_err() {
+            return;
+        }
         let mut objects = Objects::default();
         for stored in all(database, tx).await {
-            if objects.resolve(database, &stored.target, tx).await.is_ok_and(|found| found == stored.target) {
+            if !may_make(sql, &stored.target) || !is_gone(&stored.target, &objects.resolve(database, &stored.target, tx).await) {
                 continue;
             }
-            let (tbl, col) = stored.target.key();
-            let sql = format!("DELETE FROM {COMMENT_TABLE} WHERE id = {}", crate::auth::quote(&row_id(&tbl, col.as_deref())));
-            if let Err(e) = run(database, &sql, tx).await {
+            if let Err(e) = delete_row(database, &stored.target, tx).await {
                 log::debug!("a comment of an object that is gone was not deleted: {e}");
             }
         }
+    })
+}
+
+/// `target` once the relation `from` is called `to`; `None` when it is on
+/// something else.
+fn moved(target: &Target, from: &str, to: &str) -> Option<Target> {
+    let mut target = target.clone();
+    let name = match &mut target {
+        Target::Relation(name) | Target::Column { table: name, .. } => name,
+        Target::Index { table, .. } | Target::Constraint { table, .. } | Target::Trigger { table, .. } | Target::Policy { table, .. } => table,
+        _ => return None,
+    };
+    if name.as_str() != from {
+        return None;
+    }
+    *name = to.to_string();
+    Some(target)
+}
+
+/// The comments on the relation `from`, and on what is on it, once it is
+/// called `to`: a renamed table keeps them, as in PostgreSQL.
+pub(crate) fn rename<'a>(database: &'a Arc<Database>, from: &'a str, to: &'a str, tx: Option<TxId>) -> Boxed<'a, Result<(), String>> {
+    let to = to.to_string();
+    let from = from.to_string();
+    follow(database, tx, move |target| moved(target, &from, &to))
+}
+
+/// The comment on column `from` of `table`, once that is called `to`.
+pub(crate) fn rename_column<'a>(
+    database: &'a Arc<Database>,
+    table: &str,
+    from: &str,
+    to: &str,
+    tx: Option<TxId>,
+) -> Boxed<'a, Result<(), String>> {
+    let (table, from, to) = (table.to_string(), from.to_string(), to.to_string());
+    follow(database, tx, move |target| match target {
+        Target::Column { table: t, column } if t.eq_ignore_ascii_case(&table) && column.eq_ignore_ascii_case(&from) => {
+            Some(Target::Column { table: t.clone(), column: to.clone() })
+        }
+        _ => None,
+    })
+}
+
+/// Stores each comment `renamed` gives a new target under that one.
+fn follow<'a>(
+    database: &'a Arc<Database>,
+    tx: Option<TxId>,
+    renamed: impl Fn(&Target) -> Option<Target> + Send + 'a,
+) -> Boxed<'a, Result<(), String>> {
+    Box::pin(async move {
+        for stored in all(database, tx).await {
+            if let Some(target) = renamed(&stored.target) {
+                delete_row(database, &stored.target, tx).await?;
+                // One an earlier object of that name left behind.
+                delete_row(database, &target, tx).await?;
+                insert_row(database, &target, &stored.body, tx).await?;
+            }
+        }
+        Ok(())
     })
 }
 
@@ -935,14 +1078,22 @@ pub(crate) async fn rewrite(database: &Arc<Database>, sql: &str, tx: Option<TxId
     if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"_description") {
         return None;
     }
-    let comments = load(database, tx).await;
-    let shared = if comments.iter().any(|c| c.target.shared()) {
-        let roles = crate::core::rql::catalog_model::role_oids(database).await;
-        shared_description_rows(&comments, &roles)
-    } else {
-        Vec::new()
-    };
-    rewrite_over(sql, &description_rows(database, &comments), &shared)
+    rewrite_from_stored(database, sql, tx).await
+}
+
+/// Boxed: every statement's future holds [`rewrite`]'s, and the roles are
+/// read by a statement of their own.
+fn rewrite_from_stored<'a>(database: &'a Arc<Database>, sql: &'a str, tx: Option<TxId>) -> Boxed<'a, Option<String>> {
+    Box::pin(async move {
+        let comments = load(database, tx).await;
+        let shared = if comments.iter().any(|c| c.target.shared()) {
+            let roles = crate::core::rql::catalog_model::role_oids(database).await;
+            shared_description_rows(&comments, &roles)
+        } else {
+            Vec::new()
+        };
+        rewrite_over(sql, &description_rows(database, &comments), &shared)
+    })
 }
 
 /// `sql` with each `obj_description(…)`, `col_description(…)` and
@@ -1123,6 +1274,38 @@ mod tests {
         // A row written before kinds were kept.
         assert_eq!(Target::from_key("t".into(), None), Some(Target::Relation("t".into())));
         assert_eq!(Target::from_key("t".into(), Some("c".into())), Some(Target::Column { table: "t".into(), column: "c".into() }));
+    }
+
+    /// Catches a failed read of a catalogue taken for a dropped object,
+    /// which deleted the comment for good.
+    #[test]
+    fn a_catalogue_that_could_not_be_read_deletes_no_comment() {
+        let t = Target::Relation("t".into());
+        assert!(!is_gone(&t, &Err(unread("i/o error".into()))));
+        assert!(!is_gone(&t, &Ok(t.clone())));
+        assert!(is_gone(&t, &Err(("42P01", "relation \"t\" does not exist".into()))));
+        assert!(is_gone(&t, &Ok(Target::Relation("T".into()))));
+    }
+
+    /// Catches a statement that names nothing of an object's looking it up,
+    /// and an implicit sequence left with the last one's comment.
+    #[test]
+    fn a_statement_can_make_only_what_it_names() {
+        let seq = Target::Sequence("my_t_id_seq".into());
+        assert!(may_make("CREATE TABLE My_T (id serial)", &seq));
+        assert!(!may_make("CREATE TABLE other (id serial)", &seq));
+        let on = Target::Constraint { table: "Mixed_0x20_Case".into(), name: "c".into() };
+        assert!(may_make("ALTER TABLE \"Mixed Case\" ADD CHECK (a > 0)", &on));
+        assert!(!may_make("CREATE INDEX c ON other (a)", &on));
+    }
+
+    /// Catches a renamed table's comments left under its old name.
+    #[test]
+    fn a_renamed_relations_comments_follow_it() {
+        let column = |table: &str| Target::Column { table: table.into(), column: "c".into() };
+        assert_eq!(moved(&column("a"), "a", "b"), Some(column("b")));
+        assert_eq!(moved(&column("x"), "a", "b"), None);
+        assert_eq!(moved(&Target::Type("a".into()), "a", "b"), None);
     }
 
     #[test]

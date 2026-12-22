@@ -275,9 +275,63 @@ async fn a_comment_is_kept_with_its_object_and_goes_with_it() {
         rows(&c, make).await;
         assert_eq!(rows(&c, read).await, ["NULL"], "{object}: the new one has the old one's comment");
     }
+    // A renamed table keeps its comments, and its columns'.
+    rows(&c, "ALTER TABLE customers RENAME TO clients").await;
+    rows(&c, "ALTER TABLE clients RENAME COLUMN name TO full_name").await;
+    assert_eq!(
+        rows(&c, "SELECT obj_description('clients'::regclass), col_description('clients'::regclass, 2)").await,
+        ["People who buy|Full name"]
+    );
+    rows(&c, "ALTER TABLE clients RENAME TO customers").await;
     // `IS NULL` takes a comment away.
     rows(&c, "COMMENT ON TABLE customers IS NULL").await;
     assert_eq!(rows(&c, "SELECT obj_description('customers'::regclass)").await, ["NULL"]);
+}
+
+/// Catches: a view's or a partitioned table's comment taken for one whose
+/// object is gone and deleted by the next `CREATE` that names it: the view
+/// because its name is read late after a start, the table because the plain
+/// tables do not list it.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_next_create_leaves_a_live_comment() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    for sql in [
+        "CREATE TABLE hp (id int PRIMARY KEY, v text) PARTITION BY HASH (id) PARTITIONS 4",
+        "CREATE VIEW hv AS SELECT id FROM hp",
+        "COMMENT ON TABLE hp IS 'in four'",
+        "COMMENT ON COLUMN hp.v IS 'a value'",
+        "COMMENT ON VIEW hv IS 'the ids'",
+        "CREATE INDEX hp_v ON hp (v)",
+        "CREATE VIEW hv2 AS SELECT id FROM hv",
+        "ALTER TABLE hp ADD COLUMN w int",
+    ] {
+        rows(&c, sql).await;
+    }
+    assert_eq!(
+        rows(&c, "SELECT obj_description('hp'::regclass), col_description('hp'::regclass, 2), obj_description('hv'::regclass)").await,
+        ["in four|a value|the ids"]
+    );
+    // A block that is taken back brings the comment back with its object.
+    for sql in ["BEGIN", "DROP VIEW hv2", "DROP VIEW hv", "CREATE VIEW hv AS SELECT 1 AS one", "ROLLBACK"] {
+        rows(&c, sql).await;
+    }
+    assert_eq!(rows(&c, "SELECT obj_description('hv'::regclass)").await, ["the ids"]);
+}
+
+/// Catches: a NOT NULL domain's column listed as nullable; and a role that
+/// owns no domain shown the domains' checks.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_not_null_domains_column_is_not_nullable() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    for sql in ["CREATE DOMAIN code AS text NOT NULL", "CREATE DOMAIN nick AS text", "CREATE TABLE dn (id int PRIMARY KEY, a code, b nick, c nick NOT NULL)"] {
+        rows(&c, sql).await;
+    }
+    assert_eq!(
+        rows(&c, "SELECT column_name, is_nullable FROM information_schema.columns WHERE table_name = 'dn' ORDER BY ordinal_position").await,
+        ["id|NO", "a|NO", "b|YES", "c|NO"]
+    );
 }
 
 /// Catches: `SHOW` splitting a quoted name at its space or its dot, a name
