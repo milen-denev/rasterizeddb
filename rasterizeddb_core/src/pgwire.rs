@@ -131,6 +131,8 @@ mod derived_pushdown_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+mod columnar_settle_tests;
+#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod partition_concurrency_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod wide_numeric_tests;

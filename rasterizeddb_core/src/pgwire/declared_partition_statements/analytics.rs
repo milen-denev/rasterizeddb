@@ -911,12 +911,17 @@ pub(crate) async fn rows_of(
         }
         "pg_rdb_analytics_jobs" => {
             let every = JOB_SECS.load(Ordering::Relaxed);
-            for (name, job_secs) in rollups::listed(database, every, tx).await {
-                let ran = ran(database.id, &name, "rollup");
+            #[allow(unused_mut)]
+            let mut jobs: Vec<(String, u64, &'static str)> =
+                rollups::listed(database, every, tx).await.into_iter().map(|(name, secs)| (name, secs, "rollup")).collect();
+            #[cfg(feature = "columnar")]
+            jobs.extend(settling::listed(database, tx).await.into_iter().map(|name| (name, every, "settle")));
+            for (name, job_secs, job) in jobs {
+                let ran = ran(database.id, &name, job);
                 let shown = |at: i64| V::T(analytics::printed(Kind::TimestampTz, at / 1_000_000 * 1_000_000));
                 out.push(vec![
                     t(&name),
-                    t("rollup"),
+                    t(job),
                     n(job_secs),
                     ran.as_ref().map_or(V::N, |r| shown(r.at)),
                     ran.as_ref().map_or(V::N, |r| n(r.took_ms)),

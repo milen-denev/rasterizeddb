@@ -532,6 +532,14 @@ async fn move_in(
     if rows == 0 {
         return Ok(0);
     }
+    // The move ends in a DELETE, whose action would delete or blank the rows
+    // that reference those it moves.
+    if let Some((child, key)) = database.referencing_keys(name).into_iter().find(|(_, key)| !key.is_deleted && !key.on_delete.blocks()) {
+        return Err(refuse(
+            "0A000",
+            format!("the rows of \"{name}\" are not settled: \"{child}\" references it ON DELETE {}, and its rows would go with them", key.on_delete.sql()),
+        ));
+    }
     let before = format!("SELECT count(*)::text FROM {}", quote_ident(&found.settled));
     let had = counted(dp::rows(database, &before, Some(tx)).await.map_err(engine)?);
     // As the table's owner, no superuser unless it is one: these fire the
@@ -564,6 +572,15 @@ async fn move_in(
         ));
     }
     Ok(rows)
+}
+
+/// The settling tables, for the list of the background jobs.
+pub(super) async fn listed(database: &Arc<Database>, tx: Option<TxId>) -> Vec<String> {
+    if !database.has_table(TABLE) {
+        return Vec::new();
+    }
+    let rows = dp::rows(database, &format!("SELECT tbl FROM {TABLE} ORDER BY tbl"), tx).await.unwrap_or_default();
+    rows.into_iter().filter_map(|row| row.into_iter().next()).collect()
 }
 
 /// One pass over the database's settling tables: each one's rows moved.
