@@ -105,7 +105,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     if let Some(cell) = &studio.workbench.cell {
         page = page.push(super::cell::view(cell, None));
     } else {
-        match studio.workbench.side {
+        match studio.side_shown() {
             Side::History => page = page.push(history(studio)),
             Side::Snippets => page = page.push(snippets(studio)),
             Side::Hidden => {}
@@ -138,7 +138,7 @@ fn doc_tabs(studio: &Studio) -> Element<'_, Message> {
     }
     bar = bar.push(button(text("+").size(12).font(theme::MONO)).padding([3, 9]).style(theme::secondary).on_press(send(Msg::New)));
     let side = |label: &'static str, side: Side| {
-        super::chip(label, (work.side == side).then_some(0), Some(send(Msg::Side(side))))
+        super::chip(label, (studio.side_shown() == side).then_some(0), Some(send(Msg::Side(side))))
     };
     row![
         scrollable(bar)
@@ -239,6 +239,10 @@ fn key_binding(press: text_editor::KeyPress, suggesting: bool) -> Option<Binding
             Some(Binding::Custom(Message::SaveSqlFile))
         }
         _ if command && letter == Some('e') => Some(Binding::Custom(send(Msg::Explain(shift)))),
+        _ if command && !shift && letter == Some('z') => Some(Binding::Custom(send(Msg::Undo))),
+        _ if command && ((shift && letter == Some('z')) || (!shift && letter == Some('y'))) => {
+            Some(Binding::Custom(send(Msg::Redo)))
+        }
         _ if command && !shift && letter == Some('w') => Some(Binding::Custom(send(Msg::CloseThis))),
         // The window's own keys; bare arrows and Esc stay the editor's.
         _ if command || matches!(press.key, Key::Named(Named::F1 | Named::F5)) => {
@@ -322,34 +326,24 @@ fn toolbar(studio: &Studio) -> Element<'_, Message> {
     // would have no way to be cancelled.
     let idle = studio.query_cancel.is_none();
 
-    let mut templates = row![
-        text("insert a statement for")
-            .size(10)
-            .color(theme::TEXT_FAINT),
-        text(studio.selected_table.as_deref().unwrap_or("no table"))
-            .size(10)
-            .font(theme::MONO)
-            .color(if has_table { theme::RUST } else { theme::TEXT_FAINT }),
-    ]
-    .spacing(6)
-    .align_y(Center);
-
-    for template in Template::ALL {
-        templates = templates.push(small_button(
-            template.label(),
-            has_table.then_some(Message::InsertTemplate(template)),
-        ));
-    }
-    templates = templates
-        .push(Space::new().width(10))
-        .push(small_button("FORMAT", Some(Message::FormatSql)))
-        .push(small_button("COMMENT", Some(Message::ToggleComment)))
-        .push(small_button("CLEAR", Some(Message::ClearEditor)));
+    let table = studio.selected_table.as_deref().unwrap_or("no table");
+    let templates = if has_table {
+        Template::ALL.iter().map(|t| (t.label(), Message::InsertTemplate(*t))).collect()
+    } else {
+        Vec::new()
+    };
 
     container(
         column![
             row![
-                super::primary_button("RUN   CTRL+ENTER", idle.then_some(Message::RunQuery)),
+                super::primary_button(
+                    if crate::sqllex::statements(&studio.editor.text()).len() > 1 {
+                        "RUN ALL   CTRL+ENTER"
+                    } else {
+                        "RUN   CTRL+ENTER"
+                    },
+                    idle.then_some(Message::RunQuery),
+                ),
                 small_button("RUN STATEMENT", idle.then_some(Message::RunStatement)),
                 small_button("RUN SELECTION", idle.then_some(Message::RunSelection)),
                 small_button(
@@ -371,14 +365,23 @@ fn toolbar(studio: &Studio) -> Element<'_, Message> {
                     if studio.editor_tall { "SHORTER" } else { "TALLER" },
                     Some(Message::ToggleEditorSize),
                 ),
-                small_button("OPEN .SQL", Some(Message::OpenSqlFile)),
-                small_button("SAVE .SQL", Some(Message::SaveSqlFile)),
+                super::menu("STATEMENT FOR", templates),
+                text(table).size(10).font(theme::MONO).color(theme::TEXT_FAINT),
+                super::menu(
+                    "EDIT",
+                    vec![
+                        ("format", Message::FormatSql),
+                        ("comment out, or back in", Message::ToggleComment),
+                        ("open a .sql file", Message::OpenSqlFile),
+                        ("save as a .sql file", Message::SaveSqlFile),
+                    ],
+                ),
+                small_button("CLEAR", Some(Message::ClearEditor)),
             ]
             .spacing(6)
             .align_y(Center)
             .wrap()
             .vertical_spacing(6),
-            templates.wrap().vertical_spacing(6),
             session_settings(studio, idle),
         ]
         .spacing(6),
@@ -488,12 +491,26 @@ fn footer<'a>(studio: &'a Studio, diagnostics: &[Diagnostic]) -> Element<'a, Mes
                 .color(theme::TEXT_DIM),
         },
         Space::new().width(Fill),
+        small_link("UNDO", studio.workbench.can_undo().then(|| send(Msg::Undo))),
+        small_link("REOPEN TAB", (!studio.workbench.closed.is_empty()).then(|| send(Msg::Reopen))),
         super::toggle("suggest while typing", studio.workbench.suggest, |v| send(Msg::Suggest(v))),
     ]
     .spacing(8)
     .align_y(Center)
     .clip(true)
     .into()
+}
+
+/// A footer button; nothing at all while it has nothing to do.
+fn small_link<'a>(label: &'static str, press: Option<Message>) -> Element<'a, Message> {
+    match press {
+        None => Space::new().width(0).into(),
+        Some(press) => button(text(label).size(10).font(theme::MONO))
+            .padding([2, 6])
+            .style(theme::secondary)
+            .on_press(press)
+            .into(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -631,6 +648,7 @@ fn rows_view<'a>(studio: &'a Studio, index: usize, grid: &'a Grid) -> Element<'a
             crate::model::count(total),
         ))
         .color(theme::WARN),
+        None if plan.is_some() => text("plan".to_string()).color(theme::TEXT_DIM),
         None => text(format!(
             "{} row{}",
             crate::model::count(grid.rows.len() as u64),
@@ -788,7 +806,11 @@ fn history(studio: &Studio) -> Element<'_, Message> {
                 .size(10)
                 .font(theme::MONO)
                 .color(if failed { theme::BAD } else { theme::OK }),
-            text(super::elide(&entry.outcome.summary(), 90).into_owned())
+            text(if !failed && entry.sql.trim_start().get(..7).is_some_and(|w| w.eq_ignore_ascii_case("explain")) {
+                "plan".to_string()
+            } else {
+                super::elide(&entry.outcome.summary(), 90).into_owned()
+            })
                 .size(9)
                 .font(theme::MONO)
                 .color(if failed { theme::BAD } else { theme::TEXT_FAINT })
@@ -821,12 +843,15 @@ fn history(studio: &Studio) -> Element<'_, Message> {
             column![
                 body,
                 row![
-                    small_button("RUN", Some(Message::RunHistory(index))),
+                    small_button(
+                        if crate::workbench::safe_again(&entry.sql) { "RUN" } else { "OPEN" },
+                        Some(Message::RunHistory(index)),
+                    ),
                     small_button("COPY", Some(Message::CopyHistory(index))),
                     Space::new().width(Fill),
                     button(text("×").size(11).font(theme::MONO))
                         .padding([3, 8])
-                        .style(theme::destructive)
+                        .style(theme::secondary)
                         .on_press(Message::DeleteHistory(index)),
                 ]
                 .spacing(4)
@@ -854,12 +879,34 @@ fn history(studio: &Studio) -> Element<'_, Message> {
         Some(
             row![
                 small_button("EXPORT", some.then_some(Message::ExportHistory)),
-                small_button("CLEAR ALL", some.then_some(Message::ClearHistory)),
+                button(text("CLEAR ALL").size(11).font(theme::MONO))
+                    .padding([5, 10])
+                    .style(theme::destructive)
+                    .on_press_maybe((some && !work.clearing).then_some(Message::AskClearHistory(true))),
             ]
             .spacing(6)
             .into(),
         ),
         column![
+            if work.clearing {
+                let kept = if work.keep_history { ", also those kept between sessions" } else { "" };
+                Element::from(
+                    column![
+                        text(format!("Forget all {} statements{kept}?", studio.history.len())).size(12),
+                        row![
+                            button(text("FORGET THEM").size(11).font(theme::MONO))
+                                .padding([5, 10])
+                                .style(theme::destructive)
+                                .on_press(Message::ClearHistory),
+                            small_button("KEEP", Some(Message::AskClearHistory(false))),
+                        ]
+                        .spacing(6),
+                    ]
+                    .spacing(6),
+                )
+            } else {
+                Space::new().height(0).into()
+            },
             iced::widget::text_input("search", &work.history_filter)
                 .on_input(|v| send(Msg::HistoryFilter(v)))
                 .padding([5, 8])

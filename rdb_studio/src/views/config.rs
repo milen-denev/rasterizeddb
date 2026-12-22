@@ -75,6 +75,17 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     // section name, which is the first half of every key in the column beside
     // it, so nothing is actually hidden.
     let grouped = layout.sort.is_none();
+    if grouped {
+        // A section's settings together, the sections as they first come.
+        let order: Vec<&str> = matching.iter().map(|e| e.section.as_str()).collect();
+        let mut first: Vec<&str> = Vec::new();
+        for section in order {
+            if !first.contains(&section) {
+                first.push(section);
+            }
+        }
+        matching.sort_by_key(|e| first.iter().position(|s| *s == e.section));
+    }
     super::sort_rows(&layout, &mut matching, |entry, column| match column {
         "value" => super::SortKey::cell(Some(&entry.value)),
         "help" => super::SortKey::text(&entry.help),
@@ -136,7 +147,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         .font(theme::MONO)
         .color(theme::TEXT_FAINT),
         Space::new().width(Fill),
-        small_button("RELOAD", Some(Message::SelectTab(crate::app::Tab::Config))),
+        small_button("REFRESH   F5", Some(Message::SelectTab(crate::app::Tab::Config))),
     ]
     .spacing(10)
     .align_y(Center);
@@ -254,8 +265,18 @@ fn line<'a>(
             if entry.hot { "APPLY" } else { "SAVE" },
             dirty.then_some(Message::ApplyConfig(key.clone())),
         );
-        let mut cell = column![row![editor, button].spacing(6).align_y(Center)].spacing(3);
-        if !entry.hot {
+        let mut edit = row![editor, button].spacing(6).align_y(Center);
+        // Beside the field; a second line only when a save waits, or a flag
+        // decides.
+        let waits = entry.pending_restart || entry.held_by_flag();
+        if !entry.hot && !waits {
+            edit = edit.push(super::pill("RESTART", theme::TEXT_FAINT));
+        }
+        let mut cell = column![edit].spacing(3);
+        if let Some(size) = in_words(&entry.key, &value) {
+            cell = cell.push(text(size).size(10).font(theme::MONO).color(theme::TEXT_FAINT));
+        }
+        if !entry.hot && waits {
             cell = cell.push(restart_line(entry));
         }
         container(cell).padding([2, 6]).into()
@@ -267,7 +288,12 @@ fn line<'a>(
                     .font(theme::MONO)
                     .color(theme::TEXT_DIM)
                     .width(Fill),
-                super::pill("RESTART", theme::TEXT_FAINT),
+                super::pill(
+                    if !entry.built() {
+                        "NOT BUILT"
+                    } else if entry.set_with.trim_start().to_ascii_lowercase().starts_with("fixed") { "FIXED" } else { "RESTART" },
+                    theme::TEXT_FAINT,
+                ),
             ]
             .spacing(6)
             .align_y(Center),
@@ -280,7 +306,7 @@ fn line<'a>(
         widths,
         vec![
             container(
-                text(&entry.key)
+                text(entry.shown_name(studio.flavor()))
                     .size(12)
                     .font(theme::MONO)
                     .color(if entry.editable() { theme::TEXT } else { theme::TEXT_DIM })
@@ -301,6 +327,15 @@ fn line<'a>(
         ],
     )
     .into()
+}
+
+/// `= 64 MiB` for a size written as a bare number of the unit its name ends
+/// in.
+fn in_words(key: &str, value: &str) -> Option<String> {
+    let unit = [("_bytes", 1u64), ("_kb", 1 << 10), ("_mb", 1 << 20)].into_iter().find(|(end, _)| key.ends_with(end))?.1;
+    let bytes = value.trim().parse::<u64>().ok()?.checked_mul(unit)?;
+    let said = crate::model::bytes(bytes);
+    (bytes >= 1024 && said != format!("{value} B")).then(|| format!("= {said}"))
 }
 
 /// The edit for one value: a dropdown when the setting takes a fixed set,

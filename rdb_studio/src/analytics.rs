@@ -1028,7 +1028,9 @@ pub enum Msg {
     Settle(String),
     /// Write the picked table to a file; `true` deletes the rows it holds.
     Export(bool),
-    ExportTo(bool, Option<PathBuf>),
+    /// The table is the one the button was pressed for: another may be
+    /// picked while the save dialog is open.
+    ExportTo(String, bool, Option<PathBuf>),
     PickFile,
     FilePicked(Option<Result<PickedFile, String>>),
     Once(bool),
@@ -1141,7 +1143,7 @@ impl Studio {
             Msg::Open(table) => {
                 self.analytics.section = Section::Storage;
                 self.analytics.picked = Some(table);
-                self.update(Message::SelectTab(crate::app::Tab::Analytics))
+                self.step(Message::SelectTab(crate::app::Tab::Analytics))
             }
             Msg::Reload => self.load_analytics(),
             Msg::Loaded(snapshot) => {
@@ -1186,7 +1188,7 @@ impl Studio {
                 }
                 Task::none()
             }
-            Msg::Convert(table, to) => self.update(Message::Confirm {
+            Msg::Convert(table, to) => self.step(Message::Confirm {
                 title: format!("Keep {table} as {}", to.label().to_ascii_lowercase()),
                 body: format!("{} It rewrites the table, which takes a while on a large one.", to.consequence()),
                 statement: convert_sql(&table, to),
@@ -1205,7 +1207,7 @@ impl Studio {
                     // A shorter retention drops partitions: said first.
                     Ok(sql) if sql.contains("retention") => {
                         let table = self.analytics.picked.clone().unwrap_or_default();
-                        self.update(Message::Confirm {
+                        self.step(Message::Confirm {
                             title: format!("Change the options of {table}"),
                             body: format!(
                                 "Every partition wholly older than the retention is dropped with its rows at \
@@ -1291,7 +1293,7 @@ impl Studio {
                 let Some(table) = self.analytics.picked.clone() else { return Task::none() };
                 match alter_rule_sql(&table, &self.analytics.rule) {
                     Err(why) => self.fail(why),
-                    Ok(sql) => self.update(Message::Confirm {
+                    Ok(sql) => self.step(Message::Confirm {
                         title: format!("Change the rule of {table}"),
                         body: format!(
                             "The next move takes every row this holds for. A settled row is final: it cannot \
@@ -1308,18 +1310,21 @@ impl Studio {
                 if self.analytics.transfer.running.is_some() {
                     return self.fail("a transfer is already running".to_string());
                 }
+                let named = table.clone();
                 Task::perform(
                     async move {
                         let name = crate::files::suggested_name(&table, "crdb");
                         crate::files::pick_save(crate::files::SaveSpec::new(name, "CRDB", &["crdb"])).await
                     },
-                    move |path| send(Msg::ExportTo(drain, path)),
+                    move |path| send(Msg::ExportTo(named, drain, path)),
                 )
             }
-            Msg::ExportTo(_, None) => Task::none(),
-            Msg::ExportTo(drain, Some(path)) => {
-                let Some(table) = self.analytics.picked.clone() else { return Task::none() };
-                self.start_export(table, path, drain)
+            Msg::ExportTo(_, _, None) => Task::none(),
+            Msg::ExportTo(table, false, Some(path)) => self.start_export(table, path, false),
+            Msg::ExportTo(table, true, Some(path)) => {
+                self.modal = Some(crate::app::Modal::ConfirmDrain { table, path });
+                self.modal_pending = false;
+                Task::none()
             }
             Msg::PickFile => Task::perform(
                 async {

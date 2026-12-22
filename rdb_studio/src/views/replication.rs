@@ -39,7 +39,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     let Some(snapshot) = &studio.replication else {
         return framed(
             "REPLICATION",
-            Some(small_button("RELOAD", Some(Message::ReloadReplication))),
+            Some(small_button("REFRESH   F5", Some(Message::ReloadReplication))),
             container(text("Loading…").size(13).color(theme::TEXT_FAINT))
                 .center_x(Fill)
                 .center_y(Fill)
@@ -53,7 +53,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     if !snapshot.supported {
         return framed(
             "REPLICATION",
-            Some(small_button("RELOAD", Some(Message::ReloadReplication))),
+            Some(small_button("REFRESH   F5", Some(Message::ReloadReplication))),
             unsupported(),
         );
     }
@@ -72,7 +72,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
 
     framed(
         "REPLICATION",
-        Some(small_button("RELOAD", Some(Message::ReloadReplication))),
+        Some(small_button("REFRESH   F5", Some(Message::ReloadReplication))),
         scrollable(body).spacing(8).height(Fill).style(theme::scroller).into(),
     )
 }
@@ -111,7 +111,19 @@ fn health(snapshot: &ReplicationSnapshot, flavor: Flavor) -> Element<'static, Me
     let mut warnings = column![].spacing(6);
     let mut any = false;
 
-    if snapshot.active() == Some(false) {
+    let alone = snapshot.peers.is_empty() && snapshot.active() == Some(false);
+    if alone {
+        any = true;
+        warnings = warnings.push(
+            text(match flavor {
+                Flavor::Rasterized => "This server has no replicas. Every write is on this machine only.",
+                Flavor::Postgres => "No standby is streaming from this server, and it is not one itself.",
+            })
+            .size(12)
+            .color(theme::TEXT_DIM),
+        );
+    }
+    if snapshot.active() == Some(false) && !alone {
         any = true;
         warnings = warnings.push(banner(
             theme::WARN,
@@ -243,7 +255,11 @@ fn summary(snapshot: &ReplicationSnapshot, flavor: Flavor) -> Element<'static, M
                 format!("{} / {}", text_of("peers_connected"), text_of("peers")),
                 Some("connected of configured".to_string()),
             ),
-            super::tile("MAX LAG", lag_value, Some(lag_unit.to_string())),
+            if snapshot.peers.is_empty() {
+                super::tile("MAX LAG", "—".to_string(), Some("nobody to lag".to_string()))
+            } else {
+                super::tile("MAX LAG", lag_value, Some(lag_unit.to_string()))
+            },
             super::tile("MODE", text_of("mode"), Some("how long a commit waits".to_string())),
             super::tile("LOCAL SEQUENCE", text_of("local_sequence"), None),
         ]
@@ -297,7 +313,7 @@ fn controls<'a>(
     let active = snapshot.active().unwrap_or(false);
 
     container(
-        row![
+        column![row![
             if active {
                 iced::widget::button(text("DISABLE REPLICATION").size(11).font(theme::MONO))
                     .padding([5, 10])
@@ -323,17 +339,19 @@ fn controls<'a>(
                         .then_some(Message::RunReplicationCheck),
                 ),
             ],
-            Space::new().width(Fill),
-            text(
-                "A change here is not written to disk: it is gone after a restart unless the \
-                 matching --peer or --replication flag is added too.",
-            )
-            .size(10)
-            .color(theme::TEXT_FAINT)
-            .width(Length::Fixed(300.0)),
         ]
         .spacing(8)
         .align_y(iced::alignment::Vertical::Bottom),
+        row![
+            super::pill("NOT SAVED", theme::WARN),
+            text("A change here is gone after a restart unless the matching --peer or --replication flag is added too.")
+                .size(12)
+                .color(theme::TEXT_DIM),
+        ]
+        .spacing(8)
+        .align_y(iced::Center),
+        ]
+        .spacing(8),
     )
     .padding(8)
     .width(Fill)
@@ -635,12 +653,10 @@ fn publications(studio: &Studio, snapshot: &ReplicationSnapshot) -> Element<'sta
                 &studio.publication_tables,
                 Message::PublicationTables,
             ),
-            column![
-                Space::new().height(15),
-                small_button("CREATE PUBLICATION", named.then_some(Message::CreatePublication)),
-            ],
+            container(small_button("CREATE PUBLICATION", named.then_some(Message::CreatePublication))).padding([2, 0]),
         ]
-        .spacing(10),
+        .spacing(10)
+        .align_y(iced::alignment::Vertical::Bottom),
     )
     .into()
 }
@@ -661,12 +677,9 @@ fn counters(studio: &Studio, snapshot: &ReplicationSnapshot) -> Element<'static,
         .filter(|stat| !PROMOTED.contains(&stat.metric.as_str()))
         .cloned()
         .collect();
-    let height = 26.0 + rest.len() as f32 * 19.0;
-
     column![
         section_label("COUNTERS AND SETTINGS"),
-        container(super::metric_grid(studio, "replication:counters", &rest))
-            .height(Length::Fixed(height)),
+        super::metric_rows(studio, "replication:counters", &rest),
     ]
     .spacing(2)
     .into()

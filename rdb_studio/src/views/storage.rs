@@ -66,7 +66,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     let Some(snapshot) = &studio.storage else {
         return framed(
             "STORAGE",
-            Some(small_button("RELOAD", Some(Message::ReloadStorage))),
+            Some(small_button("REFRESH   F5", Some(Message::ReloadStorage))),
             container(text("Loading…").size(13).color(theme::TEXT_FAINT))
                 .center_x(Fill)
                 .center_y(Fill)
@@ -80,7 +80,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     if !snapshot.supported {
         return framed(
             "STORAGE",
-            Some(small_button("RELOAD", Some(Message::ReloadStorage))),
+            Some(small_button("REFRESH   F5", Some(Message::ReloadStorage))),
             unsupported(flavor),
         );
     }
@@ -105,7 +105,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
 
     framed(
         "STORAGE",
-        Some(small_button("RELOAD", Some(Message::ReloadStorage))),
+        Some(small_button("REFRESH   F5", Some(Message::ReloadStorage))),
         scrollable(body).spacing(8).height(Fill).style(theme::scroller).into(),
     )
 }
@@ -286,14 +286,12 @@ fn summary(snapshot: &StorageSnapshot, flavor: Flavor) -> Element<'static, Messa
             super::tile(
                 "TABLES",
                 count(tables),
-                Some(
-                    if snapshot.stores.is_empty() {
-                        "across every directory"
-                    } else {
-                        "across every directory and store"
-                    }
-                    .to_string(),
-                ),
+                Some({
+                    let own = snapshot.placements.iter().filter(|p| p.table.starts_with("__rdb_")).count();
+                    let across =
+                        if snapshot.stores.is_empty() { "across every directory" } else { "across every directory and store" };
+                    if own > 0 { format!("{own} of them the server's own; {across}") } else { across.to_string() }
+                }),
             ),
             super::tile(
                 "KV STORES",

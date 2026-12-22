@@ -26,9 +26,8 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     };
     if !snapshot.supported {
         return placeholder(
-            "This server keeps no columns",
-            "Columnar tables came with RasterizedDB 1.2.8, and a build may leave them out (the `columnar` feature). \
-             Nothing on this page works without them.",
+            "This server has no columnar tables",
+            "They came with RasterizedDB 1.2.9, as a preview. Nothing on this page works without them.",
         );
     }
     let mut sections = row![].spacing(6).align_y(Center);
@@ -47,12 +46,12 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     {
         sections = sections.push(text(running.what.clone()).size(11).font(theme::MONO).color(theme::WARN));
     }
-    let sections = sections
+    let does = row![super::preview_badge()].spacing(6).align_y(Center)
         .push(Space::new().width(Fill))
         .push(text(if page.loading { "reading…" } else { "" }).size(11).color(theme::TEXT_FAINT))
         .push(small_button("NEW ANALYTICS TABLE", Some(Message::OpenModal(ModalKind::CreateAnalyticsTable))))
         .push(small_button("NEW SETTLING TABLE", Some(Message::OpenModal(ModalKind::CreateSettlingTable))))
-        .push(small_button("REFRESH", Some(send(Msg::Reload))));
+        .push(small_button("REFRESH   F5", Some(send(Msg::Reload))));
     let body = match page.section {
         Section::Storage => storage(studio, snapshot),
         Section::Tables => tables(studio, snapshot),
@@ -60,7 +59,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         Section::Settling => settling(studio, snapshot),
         Section::Transfer => transfer(studio, snapshot),
     };
-    column![sections, body].spacing(10).into()
+    column![sections, does, body].spacing(8).into()
 }
 
 fn percent(share: f64) -> String {

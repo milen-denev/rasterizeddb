@@ -837,6 +837,7 @@ pub fn parse_statement_records(grid: &Grid) -> Vec<StatementRecord> {
             username: grid.value(row, "username").unwrap_or_default().to_string(),
             statement: grid.value(row, "statement").unwrap_or_default().to_string(),
             error: grid.value(row, "error").unwrap_or_default().to_string(),
+            own: false,
         })
         .collect()
 }
@@ -864,6 +865,7 @@ pub fn parse_statement_shapes(grid: &Grid) -> Vec<StatementShape> {
             last_sqlstate: kept(row, "last_sqlstate"),
             last_error: kept(row, "last_error"),
             last_seen: grid.value(row, "last_seen").unwrap_or_default().trim().to_string(),
+            own: false,
             statement: grid.value(row, "statement").unwrap_or_default().to_string(),
         })
         .collect()
@@ -3075,9 +3077,89 @@ LEFT JOIN pg_tablespace t ON t.oid = d.dattablespace
 WHERE NOT d.datistemplate
 ORDER BY d.datname";
 
+/// A statement with its values and layout taken out, so that one the console
+/// sent is known again in the server's lists, which write `$1` for a value
+/// and may cut a long text short.
+pub fn statement_key(sql: &str) -> String {
+    use crate::sqllex::{self, Kind};
+    const LONG: usize = 240;
+    let lexed = sqllex::lex(sql);
+    let mut key = String::new();
+    for token in &lexed.tokens {
+        let text = lexed.text(token);
+        let part = match token.token.kind {
+            Kind::Comment => continue,
+            Kind::Number | Kind::String | Kind::Param => "?".to_string(),
+            Kind::Word => text.to_ascii_uppercase(),
+            _ if text.trim().is_empty() || text == ";" => continue,
+            _ => text.to_string(),
+        };
+        key.push_str(&part);
+        key.push(' ');
+        if key.len() >= LONG {
+            break;
+        }
+    }
+    match key.char_indices().nth(LONG) {
+        Some((at, _)) => key[..at].to_string(),
+        None => key,
+    }
+}
+
+/// The name of the button that sends `sql`: what it does, in the statement's
+/// own words.
+pub fn statement_verb(sql: &str) -> String {
+    let upper = sql.trim_start().to_ascii_uppercase();
+    let words: Vec<&str> = upper.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).collect();
+    let word = |at: usize| words.get(at).copied().unwrap_or_default();
+    match word(0) {
+        "DROP" if word(1) == "MATERIALIZED" => "DROP VIEW".to_string(),
+        "DROP" | "TRUNCATE" if matches!(word(1), "TABLE" | "INDEX" | "VIEW" | "DATABASE" | "ROLE" | "USER" | "FUNCTION" | "TRIGGER" | "PUBLICATION" | "SUBSCRIPTION" | "TOPIC" | "BRANCH") => {
+            format!("{} {}", word(0), word(1))
+        }
+        "DROP" => "DROP".to_string(),
+        "TRUNCATE" => "TRUNCATE".to_string(),
+        "DELETE" => "DELETE ROW".to_string(),
+        "VACUUM" if word(1) == "FULL" => "VACUUM FULL".to_string(),
+        "VACUUM" => "VACUUM".to_string(),
+        "ALTER" => match words.iter().position(|w| *w == "DROP") {
+            Some(at) if matches!(word(at + 1), "COLUMN" | "CONSTRAINT" | "PARTITION") => format!("DROP {}", word(at + 1)),
+            Some(_) => "DROP".to_string(),
+            None => format!("ALTER {}", word(1)).trim_end().to_string(),
+        },
+        "SELECT" if word(1) == "PG_TERMINATE_BACKEND" => "END SESSION".to_string(),
+        "SELECT" | "" => "RUN".to_string(),
+        verb => verb.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn a_statement_is_known_by_its_shape() {
+        let sent = statement_key("SELECT * FROM \"t\" WHERE \"id\" > 5 ORDER BY \"id\" LIMIT 200;");
+        assert_eq!(sent, statement_key("select *\n FROM \"t\" where \"id\" > $1 order by \"id\" limit $2"));
+        assert_ne!(sent, statement_key("SELECT * FROM \"u\" WHERE \"id\" > 5 ORDER BY \"id\" LIMIT 200"));
+        assert_eq!(statement_key("SHOW TABLES"), statement_key("show tables -- mine"));
+    }
+
+    #[test]
+    fn a_dialogs_button_says_what_it_does() {
+        for (sql, verb) in [
+            ("DROP TABLE \"t\"", "DROP TABLE"),
+            ("DELETE FROM \"t\" WHERE \"id\" = '1'", "DELETE ROW"),
+            ("VACUUM FULL \"t\"", "VACUUM FULL"),
+            ("ALTER TABLE \"t\" DROP COLUMN \"c\"", "DROP COLUMN"),
+            ("ALTER TABLE \"t\" SET ACCESS METHOD columnar", "ALTER TABLE"),
+            ("SELECT pg_terminate_backend(7)", "END SESSION"),
+            ("REFRESH MATERIALIZED VIEW v", "REFRESH"),
+        ] {
+            assert_eq!(statement_verb(sql), verb, "{sql}");
+        }
+    }
 
     #[test]
     fn a_refusal_to_this_login_is_not_a_missing_feature() {
@@ -3691,6 +3773,14 @@ mod tests {
 
         let sql = columns_sql(Flavor::Postgres, "o'brien");
         assert!(sql.contains("'o''brien'::regclass"));
+    }
+
+    /// `js.enabled = not built` lists `on` and `off` and takes neither.
+    #[test]
+    fn a_setting_that_is_not_built_in_is_not_offered() {
+        let entry = ConfigEntry { value: "not built".into(), hot: true, options: "on|off".into(), ..ConfigEntry::default() };
+        assert!(!entry.editable());
+        assert!(ConfigEntry { value: "off".into(), ..entry }.editable());
     }
 
     #[test]

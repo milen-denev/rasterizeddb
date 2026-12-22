@@ -56,9 +56,62 @@ struct Parked {
     result: usize,
     plan: bool,
     ran: String,
+    undo: Undo,
 }
 
 /// What the right-hand panel of the QUERY page shows.
+/// The editor's text and cursor before a change.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Mark {
+    text: String,
+    line: usize,
+    column: usize,
+}
+
+/// What a tab's text was, to go back to.
+#[derive(Debug, Default)]
+pub(crate) struct Undo {
+    past: Vec<Mark>,
+    future: Vec<Mark>,
+    /// When the last letter was typed, while typing goes on: a run of letters
+    /// is taken back together.
+    typing: Option<Instant>,
+}
+
+/// Steps and bytes kept for one tab. The oldest go first.
+const UNDO_STEPS: usize = 300;
+const UNDO_BYTES: usize = 8 * 1024 * 1024;
+/// A pause this long ends a run of letters.
+const TYPING_PAUSE: Duration = Duration::from_millis(900);
+
+impl Undo {
+    fn keep(&mut self, before: Mark, letter: bool) {
+        let now = Instant::now();
+        let goes_on = letter && self.typing.is_some_and(|last| now - last < TYPING_PAUSE);
+        self.typing = letter.then_some(now);
+        self.future.clear();
+        if goes_on && !self.past.is_empty() {
+            return;
+        }
+        self.past.push(before);
+        let mut bytes: usize = self.past.iter().map(|m| m.text.len()).sum();
+        while self.past.len() > UNDO_STEPS || (bytes > UNDO_BYTES && self.past.len() > 1) {
+            bytes -= self.past.remove(0).text.len();
+        }
+    }
+}
+
+/// A tab that was closed with something in it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Closed {
+    pub name: String,
+    pub path: Option<PathBuf>,
+    pub text: String,
+}
+
+/// Closed tabs kept to be opened again.
+const CLOSED_KEPT: usize = 20;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum Side {
     #[default]
@@ -152,6 +205,13 @@ pub struct Workbench {
     /// Where the files are; `None` writes nothing.
     pub files: Option<PathBuf>,
     history_dirty: bool,
+    /// Asking whether the history is really to go.
+    pub clearing: bool,
+    /// Hidden in a small window until it is asked for.
+    pub side_asked: bool,
+    /// The tab on screen's.
+    pub(crate) undo: Undo,
+    pub closed: Vec<Closed>,
     /// What the results on screen answered.
     ran: String,
     /// The result on screen, worked out once rather than at every redraw.
@@ -201,6 +261,10 @@ impl Default for Workbench {
             keep_history: true,
             files: None,
             history_dirty: false,
+            clearing: false,
+            side_asked: false,
+            undo: Undo::default(),
+            closed: Vec::new(),
             ran: String::new(),
             shown: RefCell::new(None),
         }
@@ -217,6 +281,10 @@ impl Workbench {
     }
 
     /// The history changed: written out at the next tick.
+    pub fn can_undo(&self) -> bool {
+        !self.undo.past.is_empty()
+    }
+
     pub fn touch_history(&mut self) {
         self.history_dirty = true;
     }
@@ -313,6 +381,11 @@ pub enum Msg {
     Close(usize),
     /// The tab on screen.
     CloseThis,
+    /// Open the tab closed last again.
+    Reopen,
+    /// Take the last change of the text back, or put it in again.
+    Undo,
+    Redo,
     ShowResult(usize),
     Scrolled(iced::widget::scrollable::Viewport),
     Find(String),
@@ -477,6 +550,11 @@ pub fn locate(doc: &str, sent: &Sent, message: &str, info: ErrorInfo) -> Fault {
 /// Whether a statement only reads, which is what EXPLAIN ANALYZE may run
 /// without asking: it executes what it explains.
 pub fn reads_only(sql: &str) -> bool {
+    // Every statement of it, not only the first.
+    let parts = sqllex::statements(sql);
+    if parts.len() > 1 {
+        return parts.into_iter().all(|part| reads_only(&sql[part]));
+    }
     let lexed = sqllex::lex(sql);
     let words: Vec<String> = lexed
         .tokens
@@ -492,6 +570,13 @@ pub fn reads_only(sql: &str) -> bool {
         }
         _ => false,
     }
+}
+
+/// Whether an entry of the history may be run again without being read first:
+/// a read, or the EXPLAIN of one as the console sends it.
+pub fn safe_again(sql: &str) -> bool {
+    let explained = sql.trim_start().strip_prefix("EXPLAIN ").map(|rest| rest.strip_prefix("ANALYZE ").unwrap_or(rest));
+    reads_only(explained.unwrap_or(sql))
 }
 
 /// One line of a plan.
@@ -876,6 +961,7 @@ impl Studio {
         swap(&mut self.workbench.result, &mut parked.result);
         swap(&mut self.workbench.plan, &mut parked.plan);
         swap(&mut self.workbench.ran, &mut parked.ran);
+        swap(&mut self.workbench.undo, &mut parked.undo);
         self.workbench.shown.replace(None);
         self.workbench.viewports.clear();
         self.workbench.find.clear();
@@ -984,6 +1070,28 @@ impl Studio {
         }
     }
 
+    /// The panel beside the editor. A small window has no room for one that
+    /// nobody asked for.
+    pub fn side_shown(&self) -> Side {
+        if self.window_width < 1360.0 && !self.workbench.side_asked { Side::Hidden } else { self.workbench.side }
+    }
+
+    fn mark(&self) -> Mark {
+        let at = self.editor.cursor().position;
+        Mark { text: self.editor.text(), line: at.line, column: at.column }
+    }
+
+    /// Runs `change`, and keeps what the tab's text was if it was changed.
+    pub(crate) fn undoable(&mut self, letter: bool, change: impl FnOnce(&mut Self) -> Task<Message>) -> Task<Message> {
+        let (doc, before) = (self.workbench.doc().id, self.mark());
+        let task = change(self);
+        // Another tab has its own past.
+        if self.workbench.doc().id == doc && self.editor.text() != before.text {
+            self.workbench.undo.keep(before, letter);
+        }
+        task
+    }
+
     pub(crate) fn update_workbench(&mut self, msg: Msg) -> Task<Message> {
         match msg {
             Msg::New => {
@@ -995,6 +1103,7 @@ impl Studio {
                 iced::widget::operation::focus(crate::views::query::editor_id())
             }
             Msg::Switch(index) => {
+                self.settle_status();
                 self.show_doc(index);
                 iced::widget::operation::focus(crate::views::query::editor_id())
             }
@@ -1002,6 +1111,27 @@ impl Studio {
                 let count = self.workbench.docs.len();
                 let step = if forward { 1 } else { count - 1 };
                 self.show_doc((self.workbench.active + step) % count);
+                iced::widget::operation::focus(crate::views::query::editor_id())
+            }
+            Msg::Reopen => {
+                let Some(closed) = self.workbench.closed.pop() else { return Task::none() };
+                self.open_doc(Some(closed.name), closed.path, &closed.text);
+                self.tab = crate::app::Tab::Query;
+                iced::widget::operation::focus(crate::views::query::editor_id())
+            }
+            Msg::Undo | Msg::Redo => {
+                let now = self.mark();
+                let undo = &mut self.workbench.undo;
+                undo.typing = None;
+                let (from, to) = match msg {
+                    Msg::Undo => (&mut undo.past, &mut undo.future),
+                    _ => (&mut undo.future, &mut undo.past),
+                };
+                let Some(mark) = from.pop() else { return Task::none() };
+                to.push(now);
+                self.editor = text_editor::Content::with_text(&mark.text);
+                crate::sqledit::place_cursor(&mut self.editor, mark.line, mark.column);
+                self.completions.clear();
                 iced::widget::operation::focus(crate::views::query::editor_id())
             }
             Msg::CloseThis => self.update_workbench(Msg::Close(self.workbench.active)),
@@ -1013,6 +1143,18 @@ impl Studio {
                 if self.workbench.sent.as_ref().is_some_and(|s| s.doc == id) && self.query_cancel.is_some() {
                     self.status = Status::Failed("that tab's run is still in flight: cancel it first".into());
                     return Task::none();
+                }
+                let text = if index == self.workbench.active {
+                    self.editor.text()
+                } else {
+                    self.workbench.docs[index].parked.editor.text()
+                };
+                if !text.trim().is_empty() {
+                    let doc = &self.workbench.docs[index];
+                    self.workbench.closed.push(Closed { name: doc.name.clone(), path: doc.path.clone(), text });
+                    if self.workbench.closed.len() > CLOSED_KEPT {
+                        self.workbench.closed.remove(0);
+                    }
                 }
                 if self.workbench.docs.len() == 1 {
                     // The last one empties instead: there is always an editor.
@@ -1054,7 +1196,9 @@ impl Studio {
                 Task::none()
             }
             Msg::Side(side) => {
-                self.workbench.side = if self.workbench.side == side { Side::Hidden } else { side };
+                let shown = self.side_shown() == side;
+                self.workbench.side = if shown { Side::Hidden } else { side };
+                self.workbench.side_asked = !shown;
                 Task::none()
             }
             Msg::HistoryFilter(v) => {
@@ -1148,7 +1292,7 @@ impl Studio {
                 Task::none()
             }
             Msg::DataCell(row, column) => {
-                let first = self.data_page * self.page_size;
+                let first = self.data_shown.page * self.data_shown.size.unwrap_or(self.page_size);
                 let place = format!(
                     "{} · row {}",
                     self.selected_table.as_deref().unwrap_or_default(),
@@ -1199,7 +1343,7 @@ impl Studio {
                 Task::none()
             }
             Msg::Accept => match self.completions.get(self.workbench.suggestion).cloned() {
-                Some(choice) => self.update(Message::ApplyCompletion(choice)),
+                Some(choice) => self.step(Message::ApplyCompletion(choice)),
                 None => {
                     self.editor.perform(text_editor::Action::Edit(text_editor::Edit::Indent));
                     Task::none()
@@ -1209,7 +1353,7 @@ impl Studio {
                 if self.palette.is_some() {
                     self.palette = None;
                 } else if self.modal.is_some() {
-                    return self.update(Message::ModalCancel);
+                    return self.step(Message::ModalCancel);
                 } else if !self.completions.is_empty() {
                     self.completions.clear();
                 } else if self.editing.is_some() {
@@ -1226,6 +1370,39 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Clearing, formatting and typing can be taken back, tab by tab, and a
+    /// closed tab opened again.
+    #[test]
+    fn what_was_in_the_editor_can_be_had_back() {
+        use text_editor::{Action, Edit};
+        let (mut studio, _) = Studio::new(None);
+        studio.editor = text_editor::Content::with_text("select 1");
+        let go = |studio: &mut Studio, msg: Message| {
+            let _ = studio.update(msg);
+            studio.editor.text().trim_end().to_string()
+        };
+        assert_eq!(go(&mut studio, Message::ClearEditor), "");
+        assert_eq!(go(&mut studio, send(Msg::Undo)), "select 1");
+        assert_eq!(go(&mut studio, send(Msg::Redo)), "");
+        assert_eq!(go(&mut studio, send(Msg::Undo)), "select 1");
+
+        // Letters typed in one go are one step.
+        for c in ['a', 'b', 'c'] {
+            go(&mut studio, Message::EditorAction(Action::Edit(Edit::Insert(c))));
+        }
+        assert!(studio.editor.text().contains("abc"));
+        assert_eq!(go(&mut studio, send(Msg::Undo)), "select 1");
+
+        // Each tab has its own.
+        go(&mut studio, send(Msg::New));
+        assert!(!studio.workbench.can_undo());
+        go(&mut studio, send(Msg::Switch(0)));
+        assert_eq!(studio.editor.text().trim_end(), "select 1");
+
+        go(&mut studio, send(Msg::CloseThis));
+        assert_eq!(go(&mut studio, send(Msg::Reopen)), "select 1");
+    }
 
     fn plan(lines: &[&str]) -> Grid {
         Grid {
@@ -1275,6 +1452,8 @@ mod tests {
         ] {
             assert!(!reads_only(writes), "{writes}");
         }
+        assert!(safe_again("EXPLAIN ANALYZE SELECT 1") && safe_again("EXPLAIN SELECT 1") && safe_again("SELECT 1"));
+        assert!(!safe_again("EXPLAIN ANALYZE DELETE FROM t") && !safe_again("EXPLAIN SELECT 1; DROP TABLE t"));
     }
 
     #[test]

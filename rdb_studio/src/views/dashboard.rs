@@ -10,11 +10,10 @@
 //!
 //! # Where the samples come from
 //!
-//! One statement per tick — the same `SHOW DATABASE STATS` / `pg_stat_*` query
-//! the overview already runs — folded into a ring buffer per series. There is
-//! no separate metrics endpoint, no second connection, and no server-side
-//! state, so pointing the dashboard at a database costs exactly one query every
-//! couple of seconds.
+//! The `SHOW DATABASE STATS` / `pg_stat_*` query the overview already runs, the
+//! session list and, on RasterizedDB, the statement totals, folded into a ring
+//! buffer per series. There is no separate metrics endpoint, no second
+//! connection, and no server-side state.
 //!
 //! Counters are plotted as their slope rather than their value; see
 //! [`crate::model::SeriesKind::Rate`] for why.
@@ -25,7 +24,7 @@ use iced::widget::{Space, column, container, row, scrollable, text};
 use iced::{Center, Color, Element, Fill, Length, Point, Rectangle, Renderer, Size, Theme};
 
 use crate::app::{Message, Studio};
-use crate::model::{Metrics, SERIES, SeriesKind, SeriesSpec, bytes, count};
+use crate::model::{SERIES, SeriesKind, SeriesSpec, bytes, count};
 use crate::theme;
 
 /// Charts per row. Fixed rather than responsive: the cards carry a line each,
@@ -61,7 +60,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         for chunk in present.chunks(PER_ROW) {
             let mut line = row![].spacing(10);
             for spec in chunk {
-                line = line.push(card(spec, &studio.metrics));
+                line = line.push(card(spec, studio));
             }
             // The last row keeps its cards the same width as the rows above
             // rather than stretching two cards across three columns.
@@ -124,7 +123,7 @@ fn note(studio: &Studio) -> Element<'_, Message> {
 
     container(
         text(if studio.live {
-            "Sampling. One statement per tick — the same statistics query the overview runs."
+            "Sampling. Each tick reads the statistics, the sessions and the statement totals."
         } else {
             "Paused. Nothing is being sent to the server."
         })
@@ -150,7 +149,14 @@ fn waiting(studio: &Studio) -> Element<'_, Message> {
         .into()
 }
 
-fn card<'a>(spec: &'a SeriesSpec, metrics: &'a Metrics) -> Element<'a, Message> {
+fn card<'a>(spec: &'a SeriesSpec, studio: &'a Studio) -> Element<'a, Message> {
+    let metrics = &studio.metrics;
+    let help = match studio.oldest_transaction {
+        Some(ms) if spec.metric == crate::model::TRANSACTIONS_OPEN => {
+            format!("{}, the oldest for {}", spec.help, crate::views::sessions::span(ms))
+        }
+        _ => spec.help.to_string(),
+    };
     let points = metrics.points(spec.metric);
     let current = points.and_then(|p| p.back().copied()).unwrap_or(0.0);
     let (low, high) = extent(points.map(|p| p.iter().copied()));
@@ -173,7 +179,7 @@ fn card<'a>(spec: &'a SeriesSpec, metrics: &'a Metrics) -> Element<'a, Message> 
             row![
                 text(spec.label).size(10).font(theme::MONO).color(theme::TEXT_DIM),
                 Space::new().width(Fill),
-                text(spec.kind.format(current)).size(15).font(theme::MONO).color(colour),
+                text(spec.kind.format(current)).size(15).font(theme::MONO).color(theme::TEXT),
             ]
             .align_y(Center),
             chart,
@@ -188,7 +194,7 @@ fn card<'a>(spec: &'a SeriesSpec, metrics: &'a Metrics) -> Element<'a, Message> 
                     .font(theme::MONO)
                     .color(theme::TEXT_FAINT),
             ],
-            text(spec.help).size(9).color(theme::TEXT_FAINT),
+            text(help).size(9).color(theme::TEXT_FAINT),
         ]
         .spacing(5),
     )
@@ -217,6 +223,18 @@ impl Finite for (f64, f64) {
     fn into_finite(self) -> (f64, f64) {
         if self.0 > self.1 { (0.0, 0.0) } else { self }
     }
+}
+
+/// One colour of a chart, and what it means.
+fn swatch<'a>(colour: Color, said: &'a str) -> Element<'a, Message> {
+    row![
+        container(Space::new().width(10).height(10))
+            .style(move |_| container::Style { background: Some(colour.into()), ..container::Style::default() }),
+        text(said).size(10).color(theme::TEXT_DIM),
+    ]
+    .spacing(5)
+    .align_y(Center)
+    .into()
 }
 
 /// The tables taking the most space, as a bar each.
@@ -261,11 +279,11 @@ fn largest_tables(studio: &Studio) -> Element<'_, Message> {
                     .font(theme::MONO)
                     .width(Length::Fixed(80.0))
                     .align_x(iced::alignment::Horizontal::Right),
-                text(count(table.row_slots))
+                text(format!("{} slots", count(table.row_slots)))
                     .size(10)
                     .font(theme::MONO)
                     .color(theme::TEXT_FAINT)
-                    .width(Length::Fixed(80.0))
+                    .width(Length::Fixed(110.0))
                     .align_x(iced::alignment::Horizontal::Right),
             ]
             .spacing(8)
@@ -282,10 +300,11 @@ fn largest_tables(studio: &Studio) -> Element<'_, Message> {
             row![
                 text("LARGEST TABLES").size(10).font(theme::MONO).color(theme::TEXT_DIM),
                 Space::new().width(Fill),
-                text("the darker part of each bar is reclaimable")
-                    .size(9)
-                    .color(theme::TEXT_FAINT),
-            ],
+                swatch(theme::RUST_DIM, "in use"),
+                swatch(theme::WARN, "reclaimable by VACUUM"),
+            ]
+            .spacing(12)
+            .align_y(Center),
             bars,
         ]
         .spacing(6),
@@ -381,7 +400,7 @@ impl canvas::Program<Message> for Spark {
     }
 }
 
-/// One table's size, with the reclaimable part shaded darker.
+/// One table's size, with the reclaimable part at its end in amber.
 struct Bar {
     share: f32,
     dead: f32,
@@ -419,7 +438,7 @@ impl canvas::Program<Message> for Bar {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Stat;
+    use crate::model::{Metrics, Stat};
 
     fn stat(metric: &str, value: &str) -> Stat {
         Stat {

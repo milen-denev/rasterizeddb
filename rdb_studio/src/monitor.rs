@@ -53,6 +53,20 @@ pub fn terminate_sql(pid: &str) -> String {
     format!("SELECT pg_terminate_backend({})", digits(pid))
 }
 
+/// What became of a statement that asks another session to stop. The call
+/// succeeds either way: whether anyone was stopped is the boolean it returns.
+pub fn answered(sql: &str, result: Result<String, String>) -> Result<String, String> {
+    let ask = [("SELECT pg_cancel_backend(", "to stop its statement"), ("SELECT pg_terminate_backend(", "to end")]
+        .into_iter()
+        .find_map(|(call, what)| Some((sql.strip_prefix(call)?.trim_end_matches(')'), what)));
+    let (Some((pid, what)), Ok(said)) = (ask, &result) else { return result };
+    match said.trim().to_ascii_lowercase().as_str() {
+        "t" | "true" => Ok(format!("asked session {pid} {what}")),
+        "f" | "false" => Err(format!("session {pid} is gone, or was not stopped")),
+        _ => result,
+    }
+}
+
 fn digits(pid: &str) -> &str {
     if !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()) { pid } else { "0" }
 }
@@ -74,6 +88,28 @@ pub struct Client {
     /// PostgreSQL's wait event.
     pub waiting: String,
     pub statement: String,
+    /// One of the console's own connections, as far as can be told.
+    pub own: bool,
+}
+
+/// Not a series: the age, in milliseconds, for the card of the open ones.
+pub const OLDEST_TRANSACTION: &str = "studio_oldest_transaction_ms";
+
+/// The dashboard's figures about sessions, without the one that asked.
+pub fn session_figures(sessions: &[Client]) -> Vec<crate::model::Stat> {
+    let others = || sessions.iter().filter(|c| !(c.statement_ms.is_some() && c.statement.starts_with("SHOW SESSIONS")));
+    let stat = |metric: &str, value: f64| crate::model::Stat {
+        metric: metric.to_string(),
+        value: value.to_string(),
+        detail: String::new(),
+    };
+    let oldest = others().filter_map(|c| c.transaction_ms).fold(None, |a: Option<f64>, ms| Some(a.map_or(ms, |a| a.max(ms))));
+    let mut out = vec![
+        stat(crate::model::SESSIONS_WORKING, others().filter(|c| c.statement_ms.is_some()).count() as f64),
+        stat(crate::model::TRANSACTIONS_OPEN, others().filter(|c| c.transaction_ms.is_some()).count() as f64),
+    ];
+    out.extend(oldest.map(|ms| stat(OLDEST_TRANSACTION, ms)));
+    out
 }
 
 /// A transaction open this long with nothing running in it holds back vacuum
@@ -115,6 +151,7 @@ pub fn parse_sessions(grid: &Grid) -> Vec<Client> {
             idle_ms: grid.real(row, "idle_ms"),
             waiting: text(row, "waiting"),
             statement: said(grid.value(row, "statement").unwrap_or_default()).to_string(),
+            own: false,
         })
         .collect()
 }
@@ -296,7 +333,16 @@ impl Studio {
             async move {
                 let mut snapshot = Snapshot::default();
                 match session.query(sessions_sql(session.flavor)).await {
-                    Ok(grid) if grid.column_index("pid").is_some() => snapshot.sessions = parse_sessions(&grid),
+                    Ok(grid) if grid.column_index("pid").is_some() => {
+                        snapshot.sessions = parse_sessions(&grid);
+                        for client in &mut snapshot.sessions {
+                            // The wire connection says its name. The native
+                            // protocol carries none, so there it is a session
+                            // whose last statement the console sent.
+                            client.own = client.application == "rdb_studio"
+                                || (client.protocol.eq_ignore_ascii_case("native") && session.sent_itself(&client.statement));
+                        }
+                    }
                     Ok(_) => snapshot.sessions_error = Some("this server does not list its sessions".into()),
                     Err(e) => snapshot.sessions_error = Some(e),
                 }
@@ -341,7 +387,7 @@ impl Studio {
                 return self.statement(cancel_sql(&pid), Refresh::Sessions);
             }
             Msg::Terminate(pid, who) => {
-                return self.update(Message::Confirm {
+                return self.step(Message::Confirm {
                     title: format!("End session {pid}"),
                     body: format!("{who} is disconnected at once, and a transaction it has open is rolled back."),
                     statement: terminate_sql(&pid),
@@ -356,6 +402,34 @@ impl Studio {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_session_that_was_not_stopped_is_a_failure() {
+        let ask = cancel_sql("21");
+        assert_eq!(answered(&ask, Ok("t".into())), Ok("asked session 21 to stop its statement".into()));
+        assert_eq!(answered(&ask, Ok("f".into())), Err("session 21 is gone, or was not stopped".into()));
+        assert!(answered(&terminate_sql("7"), Ok("false".into())).is_err());
+        assert_eq!(answered("VACUUM", Ok("f".into())), Ok("f".into()));
+    }
+
+    #[test]
+    fn the_session_that_asks_is_not_counted() {
+        let one = |statement: &str, running: Option<f64>, open: Option<f64>| Client {
+            statement: statement.into(),
+            statement_ms: running,
+            transaction_ms: open,
+            ..Client::default()
+        };
+        let figures = session_figures(&[
+            one("SHOW SESSIONS", Some(1.0), Some(1.0)),
+            one("UPDATE t SET a = 1", None, Some(90_000.0)),
+            one("SELECT 1", Some(5.0), Some(5.0)),
+        ]);
+        let of = |metric: &str| figures.iter().find(|s| s.metric == metric).unwrap().value.clone();
+        assert_eq!(of(crate::model::TRANSACTIONS_OPEN), "2");
+        assert_eq!(of(crate::model::SESSIONS_WORKING), "1");
+        assert_eq!(of(OLDEST_TRANSACTION), "90000");
+    }
 
     fn grid(columns: &[&str], rows: &[&[&str]]) -> Grid {
         Grid {

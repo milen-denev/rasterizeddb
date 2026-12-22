@@ -96,6 +96,11 @@ fn titlebar(studio: &Studio) -> Element<'_, Message> {
                 text(&session.database).size(13).font(theme::MONO).color(theme::TEXT),
                 text("·").size(13).color(theme::TEXT_FAINT),
                 text(&session.server).size(13).font(theme::MONO).color(theme::TEXT_DIM),
+                if studio.form.user.trim().is_empty() {
+                    text("no role").size(13).font(theme::MONO).color(theme::WARN)
+                } else {
+                    text(format!("as {}", studio.form.user)).size(13).font(theme::MONO).color(theme::TEXT_DIM)
+                },
                 pill(
                     match session.transport {
                         crate::model::Transport::Native => "NATIVE",
@@ -116,11 +121,12 @@ fn titlebar(studio: &Studio) -> Element<'_, Message> {
             .align_y(Center),
         );
         bar = bar.push(Space::new().width(Fill));
+        let roomy = studio.window_width >= 1200.0;
         bar = bar.push(
             row![
-                small_button("FIND   CTRL+K", Some(Message::Palette(crate::palette::Msg::Open))),
-                small_button("KEYS   F1", Some(Message::OpenModal(ModalKind::Help))),
-                small_button("REFRESH", Some(Message::RefreshAll)),
+                small_button(if roomy { "FIND   CTRL+K" } else { "FIND" }, Some(Message::Palette(crate::palette::Msg::Open))),
+                small_button(if roomy { "SHORTCUTS   F1" } else { "KEYS" }, Some(Message::OpenModal(ModalKind::Help))),
+                small_button(if roomy { "REFRESH ALL" } else { "REFRESH" }, Some(Message::RefreshAll)),
                 small_button("DISCONNECT", Some(Message::Disconnect)),
             ]
             .spacing(6),
@@ -279,7 +285,13 @@ fn sidebar(studio: &Studio) -> Element<'_, Message> {
                 .font(theme::MONO)
                 .color(theme::RUST),
             text(&database.name).size(13).font(theme::MONO).width(Fill),
-            text(count(database.tables)).size(11),
+            // This one's tables are listed below: the same number.
+            text(count(if database.is_current && !studio.tables.is_empty() {
+                studio.tables.len() as u64
+            } else {
+                database.tables
+            }))
+            .size(11),
         ]
         .spacing(6)
         .align_y(Center);
@@ -358,7 +370,7 @@ fn sidebar(studio: &Studio) -> Element<'_, Message> {
                 .width(Fill)
                 .padding([4, 8])
                 .style(theme::tree_item(active))
-                .on_press(Message::SelectTable(table.name.clone())),
+                .on_press(Message::PickTable(table.name.clone())),
         );
     }
     tree = tree.push(scrollable(list).spacing(8).height(Fill).style(theme::scroller));
@@ -441,25 +453,68 @@ fn modal_view<'a>(modal: &'a Modal, studio: &'a Studio) -> Element<'a, Message> 
     let pending = studio.modal_pending;
     let body: Element<'_, Message> = match modal {
         Modal::Help => help_dialog(),
-        Modal::Confirm { title, body, .. } => column![
+        Modal::Confirm { title, body, statement, .. } => column![
             dialog_title(title),
             text(body).size(13).width(Fill),
-            Space::new().height(6),
-            row![
-                Space::new().width(Fill),
-                button(text("CANCEL").size(12).font(theme::MONO))
-                    .padding([7, 14])
-                    .style(theme::secondary)
-                    .on_press(Message::ModalCancel),
-                button(text("CONFIRM").size(12).font(theme::MONO))
-                    .padding([7, 14])
-                    .style(theme::destructive)
-                    .on_press(Message::ModalSubmit),
-            ]
-            .spacing(8),
+            statement_preview(Ok(crate::dialect::redact_passwords(statement))),
+            error_line(&studio.modal_error),
+            danger_actions(crate::dialect::statement_verb(statement), pending),
         ]
         .spacing(12)
-        .width(440)
+        .width(560)
+        .into(),
+
+        Modal::ConfirmRun { found, statements, forget, .. } => {
+            let mut list = column![].spacing(8);
+            for danger in found {
+                list = list.push(
+                    column![
+                        text(danger.what.clone()).size(12).color(theme::WARN),
+                        text(danger.statement.clone()).size(12).font(theme::MONO).color(theme::TEXT),
+                    ]
+                    .spacing(2),
+                );
+            }
+            let database = studio.session.as_ref().map_or("", |s| s.database.as_str());
+            let said = if *statements == 1 {
+                format!("This statement runs on the database {database}.")
+            } else {
+                format!(
+                    "{} of the {statements} statements to be run on the database {database} \
+                     drop something or write a whole table.",
+                    found.len()
+                )
+            };
+            column![
+                dialog_title(if *statements == 1 { "Run this statement?" } else { "Run these statements?" }),
+                text(said).size(13).width(Fill),
+                container(scrollable(list).spacing(8).style(theme::scroller))
+                    .max_height(220.0)
+                    .width(Fill)
+                    .padding(10)
+                    .style(theme::panel_flat),
+                toggle("do not ask again in this session", *forget, |v| {
+                    Message::ModalToggle(crate::app::ModalField::Forget, v)
+                }),
+                danger_actions(if *statements == 1 { "RUN".to_string() } else { format!("RUN ALL {statements}") }, false),
+            ]
+            .spacing(12)
+            .width(600)
+            .into()
+        }
+
+        Modal::ConfirmDrain { table, path } => column![
+            dialog_title(format!("Drain {table}")),
+            text(format!(
+                "Write the rows of {table} to {} and delete them from the table. The file will be the only copy.",
+                path.display()
+            ))
+            .size(13)
+            .width(Fill),
+            danger_actions("DRAIN AND DELETE".to_string(), false),
+        ]
+        .spacing(12)
+        .width(560)
         .into(),
 
         // A restore is destructive to its destination and, when the target
@@ -820,10 +875,18 @@ fn modal_view<'a>(modal: &'a Modal, studio: &'a Studio) -> Element<'a, Message> 
                         ]
                         .spacing(6)
                         .align_y(Center),
-                        text(col.choice.0.help)
-                            .size(10)
-                            .color(theme::TEXT_FAINT)
-                            .width(Fill),
+                        row![
+                            text_input("default, e.g.  now()", &col.default)
+                                .on_input(move |v| Message::ModalColumnField(index, crate::app::ModalField::Default, v))
+                                .padding([4, 7])
+                                .size(12)
+                                .font(theme::MONO)
+                                .style(theme::input)
+                                .width(Length::Fixed(190.0)),
+                            text(col.choice.0.help).size(10).color(theme::TEXT_FAINT).width(Fill),
+                        ]
+                        .spacing(6)
+                        .align_y(Center),
                     ]
                     .spacing(2),
                 );
@@ -845,10 +908,16 @@ fn modal_view<'a>(modal: &'a Modal, studio: &'a Studio) -> Element<'a, Message> 
                 ]
                 .spacing(10)
                 .align_y(Center),
-                partition_section(flavor, columns, partitioning),
+                partition_section(flavor, studio.columnar, columns, partitioning),
                 statement_preview(crate::app::create_table_with(name, columns, partitioning)),
                 error_line(error),
-                dialog_actions("CREATE TABLE", pending),
+                row![
+                    small_button("OPEN AS SQL", (!pending).then_some(Message::ModalAsSql)),
+                    text("for foreign keys, checks and the rest").size(10).color(theme::TEXT_FAINT),
+                    dialog_actions("CREATE TABLE", pending),
+                ]
+                .spacing(8)
+                .align_y(Center),
             ]
             .spacing(12)
             .width(900)
@@ -901,7 +970,7 @@ pub fn chip(label: &str, order: Option<usize>, on_press: Option<Message>) -> Ele
     };
     button(text(caption).size(11).font(theme::MONO))
         .padding([4, 9])
-        .style(if order.is_some() { theme::primary } else { theme::secondary })
+        .style(theme::choice(order.is_some()))
         .on_press_maybe(on_press)
         .into()
 }
@@ -914,6 +983,7 @@ pub fn chip(label: &str, order: Option<usize>, on_press: Option<Message>) -> Ele
 /// promise.
 fn partition_section<'a>(
     flavor: Flavor,
+    columnar: Option<bool>,
     columns: &'a [crate::app::NewColumn],
     partitioning: &'a crate::app::Partitioning,
 ) -> Element<'a, Message> {
@@ -927,10 +997,28 @@ fn partition_section<'a>(
         layouts = layouts.push(chip(
             layout.label(),
             (partitioning.layout == layout).then_some(0),
-            Some(Message::PartitionForm(PartitionEdit::Layout(layout))),
+            // Only plain rows on a server that has said it has nothing else.
+            (layout == TableLayout::Rows || columnar != Some(false))
+                .then_some(Message::PartitionForm(PartitionEdit::Layout(layout))),
         ));
     }
-    layouts = layouts.push(text(partitioning.layout.hint()).size(10).color(theme::TEXT_FAINT));
+    let layouts = layouts
+        .push(
+            text(if columnar == Some(false) {
+                "This server has no columnar tables: they came with RasterizedDB 1.2.9, as a preview."
+            } else {
+                partitioning.layout.hint()
+            })
+            .size(10)
+            .color(theme::TEXT_FAINT),
+        )
+        .wrap()
+        .vertical_spacing(6);
+    let layouts: Element<'a, Message> = if partitioning.layout == TableLayout::Rows {
+        layouts.into()
+    } else {
+        column![layouts, preview_badge()].spacing(6).into()
+    };
     let more: Element<'a, Message> = match partitioning.layout {
         TableLayout::Rows => partition_part(columns, partitioning),
         TableLayout::Columnar | TableLayout::ColumnOnly => Space::new().height(0).into(),
@@ -1351,6 +1439,49 @@ fn index_dialog<'a>(
 }
 
 /// The statement a form comes to, or what it still needs.
+/// Columnar tables are a preview, said wherever they are offered. What is
+/// known about them is in one place, which moves with the server.
+pub fn preview_badge<'a>() -> Element<'a, Message> {
+    row![
+        pill("PREVIEW", theme::WARN),
+        text("read docs/columnar-tables.md before keeping data in them").size(10).color(theme::TEXT_DIM),
+    ]
+    .spacing(6)
+    .align_y(Center)
+    .into()
+}
+
+/// One entry of a [`menu`].
+#[derive(Debug, Clone)]
+pub struct Entry {
+    label: String,
+    message: Message,
+}
+
+impl PartialEq for Entry {
+    fn eq(&self, other: &Self) -> bool {
+        self.label == other.label
+    }
+}
+
+impl std::fmt::Display for Entry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
+/// Several actions behind one button.
+pub fn menu<'a>(label: &'a str, entries: Vec<(&str, Message)>) -> Element<'a, Message> {
+    let entries: Vec<Entry> =
+        entries.into_iter().map(|(label, message)| Entry { label: label.to_string(), message }).collect();
+    iced::widget::pick_list(entries, None::<Entry>, |entry| entry.message)
+        .placeholder(label)
+        .text_size(11)
+        .font(theme::MONO)
+        .padding([5, 8])
+        .into()
+}
+
 pub fn statement_preview(sql: Result<String, String>) -> Element<'static, Message> {
     let (said, colour) = match sql {
         Ok(sql) => (sql, theme::TEXT_DIM),
@@ -1362,6 +1493,23 @@ pub fn statement_preview(sql: Result<String, String>) -> Element<'static, Messag
         .padding(8)
         .style(theme::panel_flat)
         .into()
+}
+
+/// CANCEL, and the button that does it, named for what it does.
+fn danger_actions(verb: String, pending: bool) -> Element<'static, Message> {
+    row![
+        Space::new().width(Fill),
+        button(text("CANCEL").size(12).font(theme::MONO))
+            .padding([7, 14])
+            .style(theme::secondary)
+            .on_press(Message::ModalCancel),
+        button(text(if pending { "RUNNING".to_string() } else { verb }).size(12).font(theme::MONO))
+            .padding([7, 14])
+            .style(theme::destructive)
+            .on_press_maybe((!pending).then_some(Message::ModalSubmit)),
+    ]
+    .spacing(8)
+    .into()
 }
 
 fn error_line(error: &Option<String>) -> Element<'_, Message> {
@@ -1428,9 +1576,8 @@ pub fn faint(message: impl Into<String>) -> Element<'static, Message> {
 }
 
 pub fn small_button(label: impl Into<String>, on_press: Option<Message>) -> Element<'static, Message> {
-    let mut widget = button(text(label.into()).size(11).font(theme::MONO))
-        .padding([5, 10])
-        .style(theme::secondary);
+    let label = text(label.into()).size(11).font(theme::MONO).wrapping(iced::widget::text::Wrapping::None);
+    let mut widget = button(label).padding([5, 10]).style(theme::secondary);
     if let Some(message) = on_press {
         widget = widget.on_press(message);
     }
@@ -1995,7 +2142,7 @@ pub fn grid_header<'a>(
             Some(_) => format!("{} ▲", column.header),
             None => column.header.clone(),
         })
-        .size(10)
+        .size(11)
         .font(theme::MONO)
         .align_x(if column.right {
             iced::alignment::Horizontal::Right
@@ -2006,7 +2153,7 @@ pub fn grid_header<'a>(
 
         let cell: Element<'a, Message> = if column.sortable && !column.header.is_empty() {
             iced::widget::button(label)
-                .padding([4, 6])
+                .padding([3, 6])
                 .width(Fill)
                 .style(theme::sort_header(sorted.is_some()))
                 .on_press(Message::SortColumn(
@@ -2015,10 +2162,20 @@ pub fn grid_header<'a>(
                 ))
                 .into()
         } else {
-            container(label.color(theme::RUST)).padding([4, 6]).into()
+            container(label.color(theme::TEXT_DIM)).padding([3, 6]).into()
         };
 
-        header = header.push(container(cell).width(Length::Fixed(width)));
+        header = header.push(
+            column![
+                container(cell).height(Fill),
+                container(Space::new().height(2)).width(Fill).style(if sorted.is_some() {
+                    theme::accent_underline
+                } else {
+                    theme::no_underline
+                }),
+            ]
+            .width(Length::Fixed(width)),
+        );
 
         let key = width_key(&layout.scope, &column.key);
         header = header.push(
@@ -2475,6 +2632,62 @@ pub fn metric_grid(
         grid_header(&layout, &specs, &widths),
         body.into(),
     )
+}
+
+/// [`metric_grid`] at its own height, for a page that scrolls: no bar inside
+/// the bar, no row cut in half, and what a metric means in full.
+pub fn metric_rows(studio: &Studio, scope: impl Into<String>, stats: &[Stat]) -> Element<'static, Message> {
+    let layout = GridLayout::new(studio, scope);
+    let specs = vec![GridColumn::new("metric", "METRIC", 270.0), GridColumn::new("value", "VALUE", 250.0)];
+    let widths = column_widths(&layout, &specs);
+    let mut stats: Vec<&Stat> = stats.iter().collect();
+    sort_rows(&layout, &mut stats, |stat, column| match column {
+        "value" => SortKey::cell(Some(&stat.value)),
+        _ => SortKey::text(&stat.metric),
+    });
+    let mut body = column![grid_header(&layout, &specs, &widths), rule::horizontal(1).style(theme::hairline)].width(Fill);
+    for (index, stat) in stats.into_iter().enumerate() {
+        let (value, colour) = match stat.value.trim() {
+            "" if names_a_failure(&stat.metric) => ("none".to_string(), theme::TEXT_FAINT),
+            _ if in_trouble(stat) => (format_metric(&stat.metric, &stat.value), theme::BAD),
+            "true" | "on" | "t" => (stat.value.clone(), theme::OK),
+            "false" | "off" | "f" => (stat.value.clone(), theme::TEXT_DIM),
+            _ => (format_metric(&stat.metric, &stat.value), theme::TEXT),
+        };
+        body = body.push(grid_stripe(
+            index,
+            row![
+                text(stat.metric.clone()).size(12).font(theme::MONO).color(theme::TEXT_DIM).width(Length::Fixed(widths[0])),
+                text(value).size(12).font(theme::MONO).color(colour).width(Length::Fixed(widths[1])),
+                text(stat.detail.clone()).size(11).color(theme::TEXT_FAINT).width(Fill),
+            ]
+            .spacing(6)
+            .padding([2, 6])
+            .into(),
+        ));
+    }
+    let body: Element<'static, Message> = body.into();
+    if !layout.resizing {
+        return body;
+    }
+    iced::widget::mouse_area(body)
+        .on_move(|point| Message::ColumnResizeMove(point.x))
+        .on_release(Message::EndColumnResize)
+        .on_exit(Message::EndColumnResize)
+        .into()
+}
+
+/// Whether a metric is blank, zero or false unless something went wrong.
+pub fn names_a_failure(metric: &str) -> bool {
+    ["fail", "panic", "poison", "error", "held_by"].iter().any(|word| metric.contains(word))
+}
+
+/// Whether it did.
+pub fn in_trouble(stat: &Stat) -> bool {
+    names_a_failure(&stat.metric)
+        && !matches!(stat.value.trim(), "" | "0" | "false" | "f" | "off" | "none" | "(none)" | "(never)")
+        // Counts since the start that a server retries by itself.
+        && !stat.metric.contains("replication")
 }
 
 /// A plain cell: the value, or a marked `NULL`.

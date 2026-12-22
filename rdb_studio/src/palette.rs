@@ -68,7 +68,7 @@ impl Studio {
         };
         action("new query tab", Message::Workbench(workbench::Msg::New));
         action("new table", Message::OpenModal(ModalKind::CreateTable));
-        if self.flavor() == Flavor::Rasterized {
+        if self.flavor() == Flavor::Rasterized && self.columnar != Some(false) {
             action("new analytics table", Message::OpenModal(ModalKind::CreateAnalyticsTable));
             action("new settling table", Message::OpenModal(ModalKind::CreateSettlingTable));
         }
@@ -134,8 +134,8 @@ impl Studio {
                 // already on screen.
                 let to_data = matches!(entry.message, Message::SelectTable(_))
                     && !matches!(self.tab, Tab::Tables | Tab::Data);
-                let task = self.update(entry.message);
-                if to_data { Task::batch([task, self.update(Message::SelectTab(Tab::Data))]) } else { task }
+                let task = self.step(entry.message);
+                if to_data { Task::batch([task, self.step(Message::SelectTab(Tab::Data))]) } else { task }
             }
         }
     }

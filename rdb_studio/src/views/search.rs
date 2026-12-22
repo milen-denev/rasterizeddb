@@ -63,7 +63,7 @@ fn columns(studio: &Studio) -> Element<'_, Message> {
         .collect();
     framed(
         "SEARCH COLUMNS",
-        Some(small_button("REFRESH", Some(Message::Search(Msg::Reload)))),
+        Some(small_button("REFRESH   F5", Some(Message::Search(Msg::Reload)))),
         list_grid(
             studio,
             "search:columns",

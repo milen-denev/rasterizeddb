@@ -29,6 +29,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         super::tile("ROW SLOTS", figure("row_slots"), Some("upper bound on live rows".into())),
         super::tile("TOTAL SIZE", figure("total_bytes"), None),
         super::tile("DATA", figure("data_bytes"), None),
+        super::tile("ROW POINTERS", figure("pointer_bytes"), Some("where each row version is".into())),
         super::tile("INDEX", figure("index_bytes"), None),
         super::tile(
             "RECLAIMABLE",
@@ -64,24 +65,17 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
             continue;
         }
 
-        // Sized to its own contents: a section of four metrics should not
-        // leave the height of a full grid behind it.
-        let height = 26.0 + metrics.len() as f32 * 19.0;
         sections = sections.push(
             column![
                 section_label(section.to_ascii_uppercase()),
-                container(super::metric_grid(
-                    studio,
-                    format!("overview:{}", section),
-                    &metrics,
-                ))
-                .height(iced::Length::Fixed(height)),
+                super::metric_rows(studio, format!("overview:{}", section), &metrics),
             ]
             .spacing(2),
         );
     }
 
     let body = column![
+        health(stats),
         headline,
         identity,
         scrollable(sections).spacing(8).height(Fill).style(theme::scroller),
@@ -90,7 +84,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
 
     framed(
         "DATABASE STATISTICS",
-        Some(small_button("REFRESH", Some(Message::RefreshAll))),
+        Some(small_button("REFRESH   F5", Some(Message::RefreshAll))),
         if stats.is_empty() {
             column![
                 text("No statistics loaded yet.").size(13).color(theme::TEXT_DIM),
@@ -103,12 +97,38 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     )
 }
 
+/// The few metrics that mean trouble, said first and in words.
+fn health(stats: &[Stat]) -> Element<'static, Message> {
+    let bad: Vec<&Stat> = stats.iter().filter(|s| super::in_trouble(s)).collect();
+    if bad.is_empty() {
+        // Only where the server has such figures to be well about.
+        let known = stats.iter().any(|s| super::names_a_failure(&s.metric));
+        return match known {
+            true => text("Healthy: no log, data file or background task has failed since the start.")
+                .size(12)
+                .color(theme::OK)
+                .into(),
+            false => Space::new().height(0).into(),
+        };
+    }
+    let mut list = column![text("SOMETHING FAILED").size(11).font(theme::MONO).color(theme::BAD)].spacing(4);
+    for stat in bad {
+        list = list.push(
+            text(format!("{}: {}{}{}", stat.metric, stat.value, if stat.detail.is_empty() { "" } else { " · " }, stat.detail))
+                .size(12)
+                .width(Fill),
+        );
+    }
+    container(list).padding(9).width(Fill).style(theme::error_box).into()
+}
+
 /// Metrics already shown as tiles, which the grouped list therefore skips.
 const HEADLINE: &[&str] = &[
     "tables",
     "row_slots",
     "total_bytes",
     "data_bytes",
+    "pointer_bytes",
     "index_bytes",
     "reclaimable_bytes",
     "name",

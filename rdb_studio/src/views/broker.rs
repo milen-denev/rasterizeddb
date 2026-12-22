@@ -63,7 +63,7 @@ pub enum BrokerField {
 }
 
 pub fn view(studio: &Studio) -> Element<'_, Message> {
-    let reload = Some(small_button("RELOAD", Some(Message::ReloadBroker)));
+    let reload = Some(small_button("REFRESH   F5", Some(Message::ReloadBroker)));
     let Some(snapshot) = &studio.broker else {
         return framed(
             "BROKER",
@@ -111,13 +111,26 @@ fn unsupported(refusal: &str) -> Element<'_, Message> {
 fn choice<'a>(label: &'static str, selected: bool, message: Message) -> Element<'a, Message> {
     button(text(label).size(11).font(theme::MONO))
         .padding([5, 10])
-        .style(if selected { theme::primary } else { theme::secondary })
+        .style(theme::choice(selected))
         .on_press(message)
         .into()
 }
 
 fn field<'a>(label: &'static str, value: &str, which: BrokerField) -> Element<'a, Message> {
-    container(super::field(label, value, move |v| Message::BrokerField(which, v))).width(Length::Fixed(150.0)).into()
+    // What a value looks like stands in the box, not beside the name.
+    let (label, example) = label.split_once(" (").map_or((label, ""), |(l, e)| (l, e.trim_end_matches(')')));
+    column![
+        text(label).size(11).font(theme::MONO).color(theme::TEXT_DIM),
+        iced::widget::text_input(example, value)
+            .on_input(move |v| Message::BrokerField(which, v))
+            .padding([7, 8])
+            .size(12)
+            .font(theme::MONO)
+            .style(theme::input),
+    ]
+    .spacing(4)
+    .width(Length::Fixed(150.0))
+    .into()
 }
 
 fn preview(statement: &Result<String, String>) -> Element<'static, Message> {
@@ -125,6 +138,25 @@ fn preview(statement: &Result<String, String>) -> Element<'static, Message> {
         Ok(sql) => text(sql.clone()).size(11).font(theme::MONO).color(theme::TEXT_DIM).into(),
         Err(why) => text(why.clone()).size(11).color(theme::TEXT_FAINT).into(),
     }
+}
+
+/// How a message is kept, of the three the server takes.
+fn durability(value: &str) -> Element<'static, Message> {
+    const DEFAULT: &str = "server default";
+    const ALL: [&str; 4] = [DEFAULT, "sync", "async", "memory"];
+    let chosen = ALL.into_iter().find(|v| *v == value).unwrap_or(DEFAULT);
+    column![
+        text("Durability").size(11).font(theme::MONO).color(theme::TEXT_DIM),
+        iced::widget::pick_list(ALL, Some(chosen), |v| {
+            Message::BrokerField(BrokerField::Durability, if v == DEFAULT { String::new() } else { v.to_string() })
+        })
+        .text_size(12)
+        .padding([7, 8])
+        .width(Fill),
+    ]
+    .spacing(4)
+    .width(Length::Fixed(150.0))
+    .into()
 }
 
 fn create_form(studio: &Studio) -> Element<'_, Message> {
@@ -138,7 +170,7 @@ fn create_form(studio: &Studio) -> Element<'_, Message> {
         BrokerCreateKind::Topic => row![
             field("Name", &form.name, BrokerField::Name),
             field("Partitions", &form.partitions, BrokerField::Partitions),
-            field("Durability (sync/async/memory)", &form.durability, BrokerField::Durability),
+            durability(&form.durability),
             field("Retention (7d)", &form.retention, BrokerField::Retention),
             field("Retention bytes (10GB)", &form.retention_bytes, BrokerField::RetentionBytes),
         ]
@@ -146,7 +178,7 @@ fn create_form(studio: &Studio) -> Element<'_, Message> {
         .into(),
         BrokerCreateKind::Queue => row![
             field("Name", &form.name, BrokerField::Name),
-            field("Durability", &form.durability, BrokerField::Durability),
+            durability(&form.durability),
             field("Ack timeout (30s)", &form.ack_timeout, BrokerField::AckTimeout),
             field("Max deliveries", &form.max_deliveries, BrokerField::MaxDeliveries),
             field("Dead letter", &form.dead_letter, BrokerField::DeadLetter),

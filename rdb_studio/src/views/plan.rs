@@ -27,7 +27,15 @@ fn own_ms(lines: &[PlanLine], at: usize) -> Option<f64> {
     Some((all - under).max(0.0))
 }
 
+/// What the figures take beside a step's name.
+const FIGURES: f32 = 680.0;
+
 pub fn view(lines: &[PlanLine]) -> Element<'static, Message> {
+    let lines = lines.to_vec();
+    iced::widget::responsive(move |size| steps(&lines, size.width)).into()
+}
+
+fn steps(lines: &[PlanLine], width: f32) -> Element<'static, Message> {
     let own: Vec<Option<f64>> = (0..lines.len()).map(|at| own_ms(lines, at)).collect();
     let total: f64 = own.iter().flatten().sum();
     let timed = total > 0.0;
@@ -47,14 +55,20 @@ pub fn view(lines: &[PlanLine]) -> Element<'static, Message> {
             text(line.text.clone()).size(12).font(theme::MONO).color(colour).width(Fill),
         ]
         .align_y(Center);
+        let name = indent + 28.0 + line.text.chars().count() as f32 * 7.4;
+        let figures = !line.estimate.is_empty() || !line.actual.is_empty();
+        let below = (figures && name + FIGURES > width).then(|| std::mem::replace(&mut cells, row![].align_y(Center)));
+        if below.is_some() {
+            cells = cells.push(Space::new().width(Length::Fixed(indent + 12.0)));
+        }
         if !line.estimate.is_empty() {
             cells = cells.push(
-                text(line.estimate.clone()).size(10).font(theme::MONO).color(theme::TEXT_FAINT).width(Length::Fixed(250.0)),
+                text(line.estimate.clone()).size(10).font(theme::MONO).color(theme::TEXT_FAINT).width(Length::Fixed(215.0)),
             );
         }
         if !line.actual.is_empty() {
             cells = cells.push(
-                text(line.actual.clone()).size(10).font(theme::MONO).color(theme::TEXT_DIM).width(Length::Fixed(260.0)),
+                text(line.actual.clone()).size(10).font(theme::MONO).color(theme::TEXT_DIM).width(Length::Fixed(255.0)),
             );
         }
         if let (Some(ms), Some(share)) = (own[index], share) {
@@ -66,13 +80,17 @@ pub fn view(lines: &[PlanLine]) -> Element<'static, Message> {
                             ..container::Style::default()
                         }
                     }),
-                    text(format!("{} ms", super::activity::millis(ms))).size(10).font(theme::MONO).color(colour),
+                    text(crate::model::timed(ms)).size(10).font(theme::MONO).color(colour),
                 ]
                 .spacing(6)
                 .align_y(Center)
                 .width(Length::Fixed(170.0)),
             );
         }
+        let cells: Element<'static, Message> = match below {
+            Some(name) => column![name, cells].spacing(2).into(),
+            None => cells.into(),
+        };
         list = list.push(super::grid_stripe(index, container(cells).padding([4, 8]).width(Fill).into()));
     }
     let mut body = column![].spacing(6);

@@ -28,7 +28,7 @@ use crate::theme;
 use super::{framed, section_label, small_button};
 
 pub fn view(studio: &Studio) -> Element<'_, Message> {
-    let reload = || Some(small_button("RELOAD", Some(Message::ReloadShards)));
+    let reload = || Some(small_button("REFRESH   F5", Some(Message::ReloadShards)));
     let Some(snapshot) = &studio.shards else {
         return framed(
             "SHARDS",
@@ -490,10 +490,9 @@ fn gateway(studio: &Studio, snapshot: &ShardsSnapshot) -> Element<'static, Messa
         .filter(|(k, _)| !GATEWAY_PROMOTED.contains(&k.as_str()))
         .map(|(k, v)| Stat { metric: k.clone(), value: v.clone(), detail: String::new() })
         .collect();
-    let height = 26.0 + rest.len() as f32 * 19.0;
     column![
         section_label(format!("GATEWAY {} · SETTINGS AND COUNTERS", snapshot.gateway_value("gateway").unwrap_or(""))),
-        container(super::metric_grid(studio, "shards:gateway", &rest)).height(Length::Fixed(height)),
+        super::metric_rows(studio, "shards:gateway", &rest),
     ]
     .spacing(2)
     .into()

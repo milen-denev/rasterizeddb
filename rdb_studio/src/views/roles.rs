@@ -27,7 +27,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
             .font(theme::MONO)
             .color(theme::TEXT_FAINT),
         small_button("NEW ROLE", Some(Message::OpenModal(ModalKind::CreateRole))),
-        small_button("RELOAD", Some(Message::SelectTab(crate::app::Tab::Roles))),
+        small_button("REFRESH   F5", Some(Message::SelectTab(crate::app::Tab::Roles))),
     ]
     .spacing(8)
     .align_y(Center);
@@ -153,7 +153,7 @@ fn widget<'a>(e: impl Into<Element<'a, Message>>) -> Element<'a, Message> {
 fn attribute_pills<'a>(role: &RoleInfo, current: &str) -> iced::widget::Row<'a, Message> {
     let mut flags = row![].spacing(4);
     if role.superuser {
-        flags = flags.push(pill("SUPERUSER", theme::RUST));
+        flags = flags.push(pill("SUPERUSER", theme::WARN));
     }
     flags = flags.push(if role.can_login { pill("LOGIN", theme::TEXT_DIM) } else { pill("NO LOGIN", theme::TEXT_FAINT) });
     if role.create_role && !role.superuser {
@@ -163,7 +163,7 @@ fn attribute_pills<'a>(role: &RoleInfo, current: &str) -> iced::widget::Row<'a, 
         flags = flags.push(pill("CREATEDB", theme::TEXT_DIM));
     }
     if role.bypass_rls && !role.superuser {
-        flags = flags.push(pill("BYPASSRLS", theme::RUST));
+        flags = flags.push(pill("BYPASSRLS", theme::WARN));
     }
     if role.name == current {
         flags = flags.push(pill("YOU", theme::OK));
@@ -246,13 +246,13 @@ fn detail<'a>(studio: &'a Studio, role: &'a RoleInfo) -> Element<'a, Message> {
     let mut col = column![].spacing(10);
     if role.superuser {
         col = col.push(
-            row![pill("SUPERUSER", theme::RUST), text("passes every privilege check: the grants and policies below do not limit it.").size(11).color(theme::TEXT_DIM)]
+            row![pill("SUPERUSER", theme::WARN), text("passes every privilege check: the grants and policies below do not limit it.").size(11).color(theme::TEXT_DIM)]
                 .spacing(8)
                 .align_y(Center),
         );
     } else if role.bypass_rls {
         col = col.push(
-            row![pill("BYPASSRLS", theme::RUST), text("row-level security policies do not apply to it; its table grants do.").size(11).color(theme::TEXT_DIM)]
+            row![pill("BYPASSRLS", theme::WARN), text("row-level security policies do not apply to it; its table grants do.").size(11).color(theme::TEXT_DIM)]
                 .spacing(8)
                 .align_y(Center),
         );

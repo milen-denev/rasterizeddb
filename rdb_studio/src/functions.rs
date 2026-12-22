@@ -441,7 +441,7 @@ impl Studio {
                 self.tab = crate::app::Tab::Query;
                 Task::none()
             }
-            Msg::EnableJs(on) => self.update(Message::Confirm {
+            Msg::EnableJs(on) => self.step(Message::Confirm {
                 title: if on { "Turn JavaScript functions on" } else { "Turn JavaScript functions off" }.to_string(),
                 body: if on {
                     "Anyone who may create a function can then write one in JavaScript, and calls run on the \

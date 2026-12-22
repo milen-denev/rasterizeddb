@@ -136,9 +136,9 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     if let Some(cell) = &studio.workbench.cell {
         middle = middle.push(super::cell::view(cell, editable.then_some(cell.at)));
     }
-    let mut body = column![key_note(&key, table), filter_bar(studio), insert_row(studio), middle].spacing(8);
+    let mut body = column![key_note(&key, studio.columns.is_empty()), filter_bar(studio), refusal(studio), insert_row(studio), middle].spacing(8);
     if studio.data.rows.is_empty() && !studio.data.columns.is_empty() {
-        body = body.push(super::faint(if studio.data_filter_applied.is_some() {
+        body = body.push(super::faint(if studio.data_shown.filter.is_some() {
             "no row matches the condition"
         } else {
             "the table is empty"
@@ -146,24 +146,34 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     }
     let body = body.push(footer(studio));
 
+    use crate::export::Format;
+    let mut imports = vec![("rows from a .csv file", Message::ImportCsv)];
+    // Labelled for what they are. Exporting page 3 and getting a file called
+    // `users.csv` invites someone to think they have the table.
+    let mut exports = vec![
+        ("this page as CSV", Message::ExportData(Format::Csv)),
+        ("this page as JSON", Message::ExportData(Format::Json)),
+        ("this page as INSERT statements", Message::ExportData(Format::Inserts)),
+    ];
+    if rasterized {
+        imports.push(("rows from a .crdb file", Message::ImportCrdb));
+        // The compressed column file the server writes.
+        exports.push(("the whole table as .crdb", Message::ExportCrdb));
+    }
+
     framed(
         format!("ROWS · {}", table),
         Some(
             row![
-                small_button("INSERT ROW", editable.then_some(Message::BeginInsert)),
+                // An INSERT names no row, so a table without a key takes one.
+                small_button(
+                    "INSERT ROW",
+                    (!studio.columns.is_empty() && !studio.row_writing).then_some(Message::BeginInsert),
+                ),
                 small_button("ADD COLUMN", Some(Message::OpenModal(ModalKind::AddColumn))),
-                small_button("IMPORT CSV", Some(Message::ImportCsv)),
-                // A whole table, as the compressed column file the server writes.
-                if rasterized { small_button("EXPORT .CRDB", Some(Message::ExportCrdb)) } else { nothing() },
-                if rasterized { small_button("IMPORT .CRDB", Some(Message::ImportCrdb)) } else { nothing() },
-                small_button("REFRESH", Some(Message::SelectTable(table.to_string()))),
-                // Labelled for what it is. Exporting page 3 and getting a file
-                // called `users.csv` invites someone to think they have the
-                // table; to export all of it, run a SELECT and export that.
-                text("export page").size(10).color(theme::TEXT_FAINT),
-                small_button("CSV", Some(Message::ExportData(crate::export::Format::Csv))),
-                small_button("JSON", Some(Message::ExportData(crate::export::Format::Json))),
-                small_button("SQL", Some(Message::ExportData(crate::export::Format::Inserts))),
+                small_button("REFRESH   F5", Some(Message::SelectTable(table.to_string()))),
+                super::menu("IMPORT", imports),
+                super::menu("EXPORT", exports),
             ]
             .spacing(6)
             .align_y(Center)
@@ -173,12 +183,8 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     )
 }
 
-fn nothing<'a>() -> Element<'a, Message> {
-    Space::new().width(0).into()
-}
-
 /// Says, once and plainly, whether this table can be edited.
-fn key_note<'a>(key: &Option<RowKey>, table: &str) -> Element<'a, Message> {
+fn key_note<'a>(key: &Option<RowKey>, unread: bool) -> Element<'a, Message> {
     match key {
         Some(key) => container(
             text(key.describe())
@@ -191,21 +197,26 @@ fn key_note<'a>(key: &Option<RowKey>, table: &str) -> Element<'a, Message> {
                 }),
         )
         .into(),
-        None => container(
-            text(format!(
-                "Nothing identifies a single row of `{}`: it declares no primary key and has no \
-                 UNIQUE NOT NULL column. This page is read-only, and its order is whatever the \
-                 server returned — so paging can repeat a row or skip one. Add a primary key or a \
-                 UNIQUE NOT NULL column to edit here.",
-                table
-            ))
-            .size(11),
-        )
-        .padding(8)
-        .width(Fill)
-        .style(theme::error_box)
-        .into(),
+        // Not known before the columns are.
+        None if unread => Space::new().height(0).into(),
+        // A property of the table, not a fault.
+        None => text("Read-only: no key, so pages may repeat or skip rows. New rows can still be added.")
+            .size(11)
+            .color(theme::WARN)
+            .into(),
     }
+}
+
+/// What the server refused last: a page, or the cell being edited. A new
+/// row's refusal is in its form.
+fn refusal(studio: &Studio) -> Element<'_, Message> {
+    let edit = studio.row_error.as_ref().filter(|_| studio.editing.is_some());
+    let said = match (&studio.data_error, edit) {
+        (_, Some(e)) => format!("Not written: {e}"),
+        (Some(e), None) => format!("Not read, so the rows below are the ones from before: {e}"),
+        (None, None) => return Space::new().height(0).into(),
+    };
+    container(text(said).size(12).font(theme::MONO)).padding(8).width(Fill).style(theme::error_box).into()
 }
 
 /// A condition the page is read under, as written after `WHERE`.
@@ -214,7 +225,7 @@ fn filter_bar(studio: &Studio) -> Element<'_, Message> {
     let stale = applied.map(|f| f.text()) != Some(studio.data_filter.trim())
         && !(applied.is_none() && studio.data_filter.trim().is_empty());
     row![
-        text("WHERE").size(11).font(theme::MONO).color(if applied.is_some() {
+        text("WHERE").size(11).font(theme::MONO).color(if studio.data_shown.filter.is_some() {
             theme::RUST
         } else {
             theme::TEXT_FAINT
@@ -268,15 +279,16 @@ fn insert_row(studio: &Studio) -> Element<'_, Message> {
                 .color(theme::TEXT_FAINT),
             iced::widget::scrollable(fields)
                 .direction(iced::widget::scrollable::Direction::Horizontal(
-                    iced::widget::scrollable::Scrollbar::default(),
+                    iced::widget::scrollable::Scrollbar::default().spacing(4),
                 ))
                 .style(theme::scroller),
+            super::error_line(&studio.row_error),
             // Both the same width, and CANCEL actually cancels: it used to
             // send `BeginInsert`, which re-opened the row it was supposed to
             // close — a button that looked like it did nothing.
             row![
                 iced::widget::button(
-                    text("INSERT")
+                    text(if studio.row_writing { "RUNNING" } else { "INSERT" })
                         .size(12)
                         .font(theme::MONO)
                         .align_x(iced::alignment::Horizontal::Center)
@@ -285,7 +297,7 @@ fn insert_row(studio: &Studio) -> Element<'_, Message> {
                 .padding([8, 0])
                 .width(Length::Fixed(120.0))
                 .style(theme::primary)
-                .on_press(Message::CommitInsert),
+                .on_press_maybe((!studio.row_writing).then_some(Message::CommitInsert)),
                 iced::widget::button(
                     text("CANCEL")
                         .size(12)
@@ -308,38 +320,41 @@ fn insert_row(studio: &Studio) -> Element<'_, Message> {
     .into()
 }
 
+/// Rows to a page.
+const PAGE_SIZES: [usize; 5] = [100, 200, 500, 1_000, 5_000];
+
 fn footer(studio: &Studio) -> Element<'_, Message> {
-    let first = studio.data_page * studio.page_size;
+    // What the rows were read with; the page asked for may be the next one.
+    let read = &studio.data_shown;
+    let size = read.size.unwrap_or(studio.page_size);
+    let first = read.page * size;
     let shown = studio.data.rows.len();
+    let idle = !studio.data_loading;
     let range = if shown == 0 {
         "no rows".to_string()
     } else {
         format!("rows {}–{}", count(first as u64 + 1), count((first + shown) as u64))
     };
 
-    let total = match (studio.data_total, studio.data_filter_applied.is_some()) {
+    let total = match (read.total, read.filter.is_some()) {
         (Some(total), false) => format!("of {}", count(total)),
         (Some(total), true) => format!("of {} matching", count(total)),
         (None, _) => String::new(),
     };
 
     row![
-        small_button("◀", (studio.data_page > 0).then_some(Message::PagePrev)),
+        small_button("◀", (idle && read.page > 0).then_some(Message::PagePrev)),
         small_button(
             "▶",
-            (shown == studio.page_size).then_some(Message::PageNext),
+            (idle && shown == size).then_some(Message::PageNext),
         ),
         text(range).size(11).font(theme::MONO).color(theme::TEXT_DIM),
         text(total).size(11).font(theme::MONO).color(theme::TEXT_FAINT),
         Space::new().width(Fill),
         text("page size").size(10).color(theme::TEXT_FAINT),
-        text_input("", &studio.page_size.to_string())
-            .on_input(Message::PageSize)
-            .padding([3, 6])
-            .size(11)
-            .font(theme::MONO)
-            .style(theme::input)
-            .width(Length::Fixed(70.0)),
+        iced::widget::pick_list(&PAGE_SIZES[..], Some(studio.page_size), Message::PageSize)
+            .text_size(11)
+            .padding([3, 6]),
     ]
     .spacing(8)
     .align_y(Center)

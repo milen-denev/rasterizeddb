@@ -16,8 +16,37 @@ use crate::theme;
 
 use super::{confirm, framed, section_label, small_button};
 
+/// Below this the two panes do not fit side by side. The sidebar picks the
+/// table as well as the list does, so the list is what goes.
+const BOTH_FIT: f32 = 1000.0;
+
 pub fn view(studio: &Studio) -> Element<'_, Message> {
-    row![list(studio), detail(studio)].spacing(10).height(Fill).into()
+    iced::widget::responsive(move |size| {
+        if size.width < BOTH_FIT {
+            detail(studio)
+        } else {
+            row![
+                container(list(studio)).width(Length::FillPortion(2)),
+                container(detail(studio)).width(Length::FillPortion(3)).max_width(DETAIL_WIDTH),
+            ]
+            .spacing(10)
+            .height(Fill)
+            .into()
+        }
+    })
+    .into()
+}
+
+/// Whether `index` is on `column`, alone or among others, or on a path or an
+/// expression of it.
+fn covers(index: &IndexInfo, column: &str) -> bool {
+    use crate::sqllex::{self, Kind};
+    let lexed = sqllex::lex(&index.columns);
+    lexed.tokens.iter().any(|token| {
+        let text = lexed.text(token);
+        matches!(token.token.kind, Kind::Word | Kind::Quoted)
+            && sqllex::identifier(token.token.kind, text).eq_ignore_ascii_case(column)
+    })
 }
 
 fn list(studio: &Studio) -> Element<'_, Message> {
@@ -45,17 +74,17 @@ fn list(studio: &Studio) -> Element<'_, Message> {
             &widths,
             vec![
                 super::grid_cell(table.name.clone(), false, theme::TEXT),
-                storage_cell(table),
-                super::grid_cell(count(table.row_slots), true, theme::TEXT),
-                super::grid_cell(count(table.columns), true, theme::TEXT_DIM),
-                super::grid_cell(bytes(table.data_bytes), true, theme::TEXT),
-                super::grid_cell(bytes(table.index_bytes), true, theme::TEXT_DIM),
                 super::grid_cell(bytes(table.total_bytes), true, theme::TEXT),
                 super::grid_cell(
                     bytes(table.reclaimable_bytes),
                     true,
                     if table.reclaimable_bytes > 0 { theme::WARN } else { theme::TEXT_FAINT },
                 ),
+                super::grid_cell(count(table.row_slots), true, theme::TEXT),
+                storage_cell(table),
+                super::grid_cell(count(table.columns), true, theme::TEXT_DIM),
+                super::grid_cell(bytes(table.data_bytes), true, theme::TEXT),
+                super::grid_cell(bytes(table.index_bytes), true, theme::TEXT_DIM),
                 super::grid_cell(
                     if table.primary_key.is_empty() {
                         "—".to_string()
@@ -103,14 +132,14 @@ fn list(studio: &Studio) -> Element<'_, Message> {
 /// is no longer the constraint.
 fn columns() -> Vec<super::GridColumn> {
     vec![
-        super::GridColumn::new("table", "TABLE", 200.0),
-        super::GridColumn::new("storage", "STORAGE", 116.0),
+        super::GridColumn::new("table", "TABLE", 150.0),
+        super::GridColumn::new("total", "TOTAL", 84.0).right(),
+        super::GridColumn::new("reclaimable", "RECLAIMABLE", 104.0).right(),
         super::GridColumn::new("row_slots", "ROW SLOTS", 96.0).right(),
+        super::GridColumn::new("storage", "STORAGE", 116.0),
         super::GridColumn::new("columns", "COLS", 60.0).right(),
         super::GridColumn::new("data", "DATA", 92.0).right(),
         super::GridColumn::new("index", "INDEX", 92.0).right(),
-        super::GridColumn::new("total", "TOTAL", 92.0).right(),
-        super::GridColumn::new("reclaimable", "RECLAIMABLE", 108.0).right(),
         super::GridColumn::new("primary_key", "PRIMARY KEY", 150.0),
     ]
 }
@@ -134,7 +163,7 @@ fn storage_cell(table: &TableInfo) -> Element<'_, Message> {
     .into()
 }
 
-/// The table pane's width. Wide enough that the index grid's drop buttons
+/// The table pane's width at most. Wide enough that the index grid's drop buttons
 /// are on screen without scrolling, which is where they are needed.
 const DETAIL_WIDTH: f32 = 700.0;
 
@@ -143,7 +172,6 @@ fn detail(studio: &Studio) -> Element<'_, Message> {
         return container(
             text("Select a table.").size(13).color(theme::TEXT_FAINT),
         )
-        .width(Length::Fixed(DETAIL_WIDTH))
         .center_y(Fill)
         .center_x(Fill)
         .style(theme::panel)
@@ -155,8 +183,8 @@ fn detail(studio: &Studio) -> Element<'_, Message> {
         super::GridColumn::new("column", "COLUMN", 170.0),
         super::GridColumn::new("type", "TYPE", 140.0),
         super::GridColumn::new("flags", "", 170.0).unsortable(),
-        super::GridColumn::new("default", "DEFAULT", 160.0),
         super::GridColumn::new("actions", "", 110.0).unsortable(),
+        super::GridColumn::new("default", "DEFAULT", 160.0),
         super::GridColumn::new("comment", "COMMENT", 240.0),
     ];
     let widths = super::column_widths(&layout, &specs);
@@ -187,7 +215,9 @@ fn detail(studio: &Studio) -> Element<'_, Message> {
         if !info.nullable {
             flags = flags.push(super::pill("NN", theme::TEXT_FAINT));
         }
-        if info.indexed {
+        // From the indexes themselves: RasterizedDB's `indexed` is whether the
+        // column is in the row filter, which every column is by default.
+        if studio.indexes.iter().any(|i| covers(i, &info.name)) {
             flags = flags.push(super::pill("IDX", theme::OK));
         }
         if !info.json_table.is_empty() {
@@ -206,10 +236,12 @@ fn detail(studio: &Studio) -> Element<'_, Message> {
                 super::grid_cell(info.name.clone(), false, theme::TEXT),
                 super::grid_cell(info.data_type.clone(), false, theme::TEXT_DIM),
                 container(flags).padding([3, 6]).into(),
-                super::grid_cell(info.default.clone(), false, theme::TEXT_FAINT),
                 container(
                     row![
-                        small_button("EDIT", Some(Message::EditColumn(info.name.clone()))),
+                        iced::widget::button(text("EDIT").size(10).font(theme::MONO))
+                            .padding([2, 6])
+                            .style(theme::secondary)
+                            .on_press(Message::EditColumn(info.name.clone())),
                         iced::widget::button(text("DROP").size(10).font(theme::MONO))
                             .padding([2, 6])
                             .style(theme::destructive)
@@ -232,6 +264,7 @@ fn detail(studio: &Studio) -> Element<'_, Message> {
                 )
                 .padding([2, 6])
                 .into(),
+                super::grid_cell(info.default.clone(), false, theme::TEXT_FAINT),
                 super::grid_cell(
                     studio.column_comments.get(&info.name).cloned().unwrap_or_default(),
                     false,
@@ -370,9 +403,7 @@ fn detail(studio: &Studio) -> Element<'_, Message> {
         .push(sections(studio, partitioned, &name))
         .push(container(lower(studio, &name)).height(Length::FillPortion(1)));
 
-    container(framed(name.to_uppercase(), None, body.into()))
-        .width(Length::Fixed(DETAIL_WIDTH))
-        .into()
+    framed(name.to_uppercase(), None, body.into())
 }
 
 /// The confirmation for `VACUUM`, which says what each form costs: the plain
@@ -835,6 +866,23 @@ fn partitions<'a>(studio: &'a Studio, table: &str) -> Element<'a, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_column_is_indexed_when_an_index_names_it() {
+        let on = |columns: &str| IndexInfo {
+            name: "i".into(),
+            method: "btree".into(),
+            columns: columns.into(),
+            unique: false,
+            owner: IndexOwner::Declared,
+            definition: String::new(),
+        };
+        assert!(covers(&on("status, created_at DESC"), "created_at"));
+        assert!(covers(&on("((doc->>'status'))"), "doc"));
+        assert!(covers(&on("\"Mixed Case\""), "Mixed Case"));
+        assert!(!covers(&on("((doc->>'status'))"), "status"), "a key inside a document is no column");
+        assert!(!covers(&on("created_at"), "created"));
+    }
     use crate::app::GridSort;
 
     fn table(name: &str, total: u64, storage: &str, key: &str) -> TableInfo {

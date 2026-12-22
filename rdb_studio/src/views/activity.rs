@@ -67,7 +67,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     let Some(snapshot) = &studio.activity else {
         return framed(
             "ACTIVITY",
-            Some(small_button("RELOAD", Some(Message::ReloadActivity))),
+            Some(small_button("REFRESH   F5", Some(Message::ReloadActivity))),
             container(text("Loading…").size(13).color(theme::TEXT_FAINT))
                 .center_x(Fill)
                 .center_y(Fill)
@@ -81,23 +81,90 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         return framed("ACTIVITY", Some(reload_button()), unsupported(flavor));
     }
 
+    let (records, statements) = snapshot.shown(studio.activity_own);
+    let hidden = snapshot.recent.len() - records.len();
+    let own = super::toggle(
+        &if hidden > 0 {
+            format!("show this console's statements ({hidden} hidden)")
+        } else {
+            "show this console's statements".to_string()
+        },
+        studio.activity_own,
+        Message::ShowOwnStatements,
+    );
     let body = column![
-        summary(snapshot, flavor),
-        recent(studio, snapshot, flavor),
-        shapes(studio, snapshot, flavor),
+        summary(&records, &statements, flavor),
+        recent(studio, snapshot.recent_supported, records, flavor),
+        shapes(studio, snapshot.shapes_supported, statements, flavor),
     ]
     .spacing(10);
 
+    let mut page = column![scrollable(body).spacing(8).height(Fill).style(theme::scroller)].spacing(8);
+    if let Some(statement) = &studio.activity_picked {
+        page = page.push(picked(statement));
+    }
     framed(
         "ACTIVITY",
-        Some(reload_button()),
-        scrollable(body).spacing(8).height(Fill).style(theme::scroller).into(),
+        Some(row![own, reload_button()].spacing(12).align_y(iced::Center).into()),
+        page.into(),
     )
+}
+
+/// One statement in full, and what can be done with it.
+fn picked(statement: &str) -> Element<'_, Message> {
+    // The totals are kept without values, and a plan needs them.
+    let whole = !crate::sqllex::lex(statement).tokens.iter().any(|t| t.token.kind == crate::sqllex::Kind::Param);
+    container(
+        column![
+            row![
+                text(if whole { "" } else { "$1 stands for a value: put one in its place to run or explain it" })
+                    .size(10)
+                    .color(theme::TEXT_FAINT),
+                Space::new().width(Fill),
+                small_button("COPY", Some(Message::Monitor(crate::monitor::Msg::Copy(statement.to_string())))),
+                small_button("OPEN IN EDITOR", Some(Message::OpenStatement(statement.to_string()))),
+                small_button("EXPLAIN", whole.then(|| Message::ExplainStatement(statement.to_string()))),
+                small_button("CLOSE", Some(Message::PickStatement(statement.to_string()))),
+            ]
+            .spacing(6)
+            .align_y(iced::Center),
+            scrollable(text(statement).size(12).font(theme::MONO).color(theme::TEXT_DIM).width(Fill))
+                .spacing(8)
+                .style(theme::scroller),
+        ]
+        .spacing(6),
+    )
+    .max_height(170.0)
+    .padding(8)
+    .width(Fill)
+    .style(theme::tile)
+    .into()
+}
+
+/// `2026-12-22 01:45:39.406123` as `01:45:39.406` when the list is of one
+/// day.
+fn clock(at: &str, day: Option<&str>) -> String {
+    match (at.split_once(' '), day) {
+        (Some((date, time)), Some(day)) if date == day => time.get(..12).unwrap_or(time).to_string(),
+        _ => at.to_string(),
+    }
+}
+
+/// Whether a column says something in some row: a value that differs from the
+/// others' and is not nothing.
+fn worth<T: PartialEq>(mut values: impl Iterator<Item = T>, nothing: impl Fn(&T) -> bool) -> bool {
+    let Some(first) = values.next() else { return false };
+    !nothing(&first) || values.any(|v| v != first)
+}
+
+/// Leaves out the columns that say nothing, in the headings and in each row.
+fn keep(columns: Vec<super::GridColumn>, wanted: &[bool]) -> Vec<super::GridColumn> {
+    columns.into_iter().zip(wanted).filter(|(_, w)| **w).map(|(c, _)| c).collect()
 }
 
 fn reload_button() -> Element<'static, Message> {
     row![
-        small_button("RELOAD", Some(Message::ReloadActivity)),
+        small_button("REFRESH   F5", Some(Message::ReloadActivity)),
         iced::widget::button(text("FORGET ALL").size(11).font(theme::MONO))
             .padding([5, 10])
             .style(theme::destructive)
@@ -131,20 +198,21 @@ fn unsupported(flavor: Flavor) -> Element<'static, Message> {
 // Summary
 // ---------------------------------------------------------------------------
 
-fn summary(snapshot: &ActivitySnapshot, flavor: Flavor) -> Element<'static, Message> {
-    let failures = snapshot.failures();
+fn summary(
+    recent: &[&StatementRecord],
+    shapes: &[&StatementShape],
+    flavor: Flavor,
+) -> Element<'static, Message> {
+    let failures = ActivitySnapshot::failures(recent);
 
-    let slowest = snapshot
-        .slowest()
-        .map(|record| {
-            (millis(record.duration_ms), Some(super::elide(&record.statement, 44).to_string()))
-        })
+    let slowest = ActivitySnapshot::slowest(recent, shapes)
+        .map(|(ms, statement)| (timed(ms), Some(super::elide(statement, 44).to_string())))
         .unwrap_or_else(|| ("—".to_string(), None));
 
     // Rows read against rows returned, over everything the ring holds. On a
     // healthy database this is a small multiple; a large one is a table being
     // read to answer a question about a few of its rows.
-    let (read, read_note) = match snapshot.scan_totals() {
+    let (read, read_note) = match ActivitySnapshot::scan_totals(recent) {
         Some((scanned, returned)) => (
             count(scanned),
             Some(format!("{} returned · {}", count(returned), ratio(scanned, returned))),
@@ -161,16 +229,16 @@ fn summary(snapshot: &ActivitySnapshot, flavor: Flavor) -> Element<'static, Mess
                 Flavor::Rasterized => "STATEMENTS",
                 Flavor::Postgres => "RUNNING",
             },
-            count(snapshot.recent.len() as u64),
+            count(recent.len() as u64),
             Some(
                 match flavor {
-                    Flavor::Rasterized => "kept by the server, newest first",
+                    Flavor::Rasterized => "in the list below; without superuser, only your own",
                     Flavor::Postgres => "backends executing something",
                 }
                 .to_string()
             ),
         ),
-        super::tile("SHAPES", count(snapshot.shapes.len() as u64), Some("distinct statements".to_string())),
+        super::tile("SHAPES", count(shapes.len() as u64), Some("distinct statements".to_string())),
         super::tile("SLOWEST", slowest.0, slowest.1),
         super::tile("ROWS SCANNED", read, read_note),
         super::tile(
@@ -178,9 +246,9 @@ fn summary(snapshot: &ActivitySnapshot, flavor: Flavor) -> Element<'static, Mess
             count(failures as u64),
             Some(
                 if failures == 0 {
-                    "nothing was refused".to_string()
+                    "of the statements below".to_string()
                 } else {
-                    "statements the server refused".to_string()
+                    "of the statements below, refused".to_string()
                 }
             ),
         ),
@@ -195,7 +263,8 @@ fn summary(snapshot: &ActivitySnapshot, flavor: Flavor) -> Element<'static, Mess
 
 fn recent<'a>(
     studio: &'a Studio,
-    snapshot: &'a ActivitySnapshot,
+    supported: bool,
+    records: Vec<&'a StatementRecord>,
     flavor: Flavor,
 ) -> Element<'a, Message> {
     let mut head = column![section_label(dialect::recent_statements_label(flavor))].spacing(2);
@@ -203,7 +272,7 @@ fn recent<'a>(
         head = head.push(text(caveat).size(10).color(theme::TEXT_FAINT).width(Length::Fixed(760.0)));
     }
 
-    if !snapshot.recent_supported {
+    if !supported {
         return container(
             column![
                 head,
@@ -217,7 +286,7 @@ fn recent<'a>(
         .into();
     }
 
-    if snapshot.recent.is_empty() {
+    if records.is_empty() {
         return container(
             column![
                 head,
@@ -240,25 +309,42 @@ fn recent<'a>(
     }
 
     let layout = super::GridLayout::new(studio, "activity:recent");
-    let columns = vec![
-        super::GridColumn::new("started", "STARTED", 176.0),
-        super::GridColumn::new("ms", "MS", 88.0).right(),
+    let zero = |v: &Option<u64>| v.unwrap_or(0) == 0;
+    let day = records.first().and_then(|r| r.started_at.split_once(' ')).map(|(day, _)| day.to_string());
+    let built = worth(records.iter().map(|r| r.materialised), zero);
+    // A column every row of which says the same nothing takes the statement's
+    // place.
+    let wanted = [
+        true,
+        true,
+        true,
+        true,
+        worth(records.iter().map(|r| r.rows), |_| false),
+        worth(records.iter().map(|r| r.rows_scanned), |_| false),
+        built,
+        built,
+        worth(records.iter().map(|r| r.database.as_str()), |_| true),
+        worth(records.iter().map(|r| r.username.as_str()), |_| true),
+    ];
+    let columns = keep(vec![
+        super::GridColumn::new("started", "STARTED", if day.is_some() { 118.0 } else { 176.0 }),
+        super::GridColumn::new("ms", "TIME", 92.0).right(),
+        super::GridColumn::new("statement", "STATEMENT", 620.0),
+        super::GridColumn::new("status", "STATUS", 74.0),
         super::GridColumn::new("rows", "ROWS", 84.0).right(),
         super::GridColumn::new("scanned", "SCANNED", 104.0).right(),
         super::GridColumn::new("built", "BUILT", 72.0).right(),
-        super::GridColumn::new("built_ms", "BUILT MS", 96.0).right(),
-        super::GridColumn::new("status", "STATUS", 74.0),
+        super::GridColumn::new("built_ms", "BUILT IN", 96.0).right(),
         super::GridColumn::new("database", "DATABASE", 110.0),
         super::GridColumn::new("user", "USER", 110.0),
-        super::GridColumn::new("statement", "STATEMENT", 520.0),
-    ];
+    ], &wanted);
     let widths = super::column_widths(&layout, &columns);
     let total = super::grid_total(&widths);
 
     // Newest first as it arrives, which is the order this list is *for*; a
     // header puts it in some other order for as long as somebody is asking a
     // different question — the slow ones, or everything one user ran.
-    let mut records: Vec<&StatementRecord> = snapshot.recent.iter().collect();
+    let mut records = records;
     super::sort_rows(&layout, &mut records, |record, column| match column {
         "ms" => super::SortKey::number(record.duration_ms),
         "rows" => optional(record.rows),
@@ -281,50 +367,40 @@ fn recent<'a>(
     for (index, record) in records.into_iter().enumerate() {
         let failed = record.failed();
 
-        let mut line = column![super::grid_row(
-            &widths,
-            vec![
-                super::grid_cell(record.started_at.clone(), false, theme::TEXT_DIM),
-                super::grid_cell(
-                    millis(record.duration_ms),
-                    true,
-                    if record.duration_ms >= SLOW_MS { theme::WARN } else { theme::TEXT_DIM },
-                ),
-                super::grid_cell(maybe_count(record.rows), true, theme::TEXT_DIM),
-                super::grid_cell(
-                    maybe_count(record.rows_scanned),
-                    true,
-                    if record.heavy() { theme::WARN } else { theme::TEXT_DIM },
-                ),
-                super::grid_cell(maybe_count(record.materialised), true, theme::TEXT_DIM),
-                // Amber once building the relations is most of the statement:
-                // that is the reading this column exists to make possible, and
-                // it is the one `SCANNED` cannot show.
-                super::grid_cell(
-                    maybe_millis(record.materialised_ms),
-                    true,
-                    if dominated(record.materialised_ms, record.duration_ms) {
-                        theme::WARN
-                    } else {
-                        theme::TEXT_DIM
-                    },
-                ),
-                container(super::pill(
-                    status_label(&record.status, failed),
-                    if failed { theme::BAD } else { theme::OK },
-                ))
-                .padding([3, 6])
-                .into(),
-                super::grid_cell(record.database.clone(), false, theme::TEXT_FAINT),
-                super::grid_cell(record.username.clone(), false, theme::TEXT_FAINT),
-                super::grid_cell(
-                    super::elide(&record.statement, 200).to_string(),
-                    false,
-                    theme::TEXT,
-                ),
-            ],
-        )]
-        .spacing(0);
+        let cells: Vec<Element<'_, Message>> = vec![
+            super::grid_cell(clock(&record.started_at, day.as_deref()), false, theme::TEXT_DIM),
+            super::grid_cell(
+                timed(record.duration_ms),
+                true,
+                if record.duration_ms >= SLOW_MS { theme::WARN } else { theme::TEXT_DIM },
+            ),
+            super::grid_cell(super::elide(&record.statement, 200).to_string(), false, theme::TEXT),
+            container(super::pill(
+                status_label(&record.status, failed),
+                if failed { theme::BAD } else { theme::OK },
+            ))
+            .padding([3, 6])
+            .into(),
+            super::grid_cell(maybe_count(record.rows), true, theme::TEXT_DIM),
+            super::grid_cell(
+                maybe_count(record.rows_scanned),
+                true,
+                if record.heavy() { theme::WARN } else { theme::TEXT_DIM },
+            ),
+            super::grid_cell(maybe_count(record.materialised), true, theme::TEXT_DIM),
+            // Amber once building the relations is most of the statement:
+            // that is the reading this column exists to make possible, and
+            // it is the one `SCANNED` cannot show.
+            super::grid_cell(
+                maybe_millis(record.materialised_ms),
+                true,
+                if dominated(record.materialised_ms, record.duration_ms) { theme::WARN } else { theme::TEXT_DIM },
+            ),
+            super::grid_cell(record.database.clone(), false, theme::TEXT_FAINT),
+            super::grid_cell(record.username.clone(), false, theme::TEXT_FAINT),
+        ];
+        let cells = cells.into_iter().zip(&wanted).filter(|(_, w)| **w).map(|(c, _)| c).collect();
+        let mut line = column![super::grid_row(&widths, cells)].spacing(0);
 
         // The reason a statement was refused is the whole content of the row,
         // and far too long to live in a column.
@@ -340,10 +416,7 @@ fn recent<'a>(
             );
         }
 
-        body = body.push(super::grid_stripe(
-            index,
-            container(line).width(Length::Fixed(total)).into(),
-        ));
+        body = body.push(pickable(studio, index, line.into(), total, &record.statement));
     }
 
     container(
@@ -363,13 +436,31 @@ fn recent<'a>(
     .into()
 }
 
+/// A row that shows its statement in full when it is clicked.
+fn pickable<'a>(
+    studio: &'a Studio,
+    index: usize,
+    line: Element<'a, Message>,
+    width: f32,
+    statement: &str,
+) -> Element<'a, Message> {
+    let active = studio.activity_picked.as_deref() == Some(statement);
+    let line = iced::widget::button(line)
+        .width(Length::Fixed(width))
+        .padding(0)
+        .style(theme::tree_item(active))
+        .on_press(Message::PickStatement(statement.to_string()));
+    if active { line.into() } else { super::grid_stripe(index, line.into()) }
+}
+
 // ---------------------------------------------------------------------------
 // Shapes
 // ---------------------------------------------------------------------------
 
 fn shapes<'a>(
     studio: &'a Studio,
-    snapshot: &'a ActivitySnapshot,
+    supported: bool,
+    mut shapes: Vec<&'a StatementShape>,
     flavor: Flavor,
 ) -> Element<'a, Message> {
     // The label says what the order actually is. "COSTLIEST FIRST" over a list
@@ -381,7 +472,7 @@ fn shapes<'a>(
         "BY SHAPE · COSTLIEST FIRST"
     });
 
-    if !snapshot.shapes_supported {
+    if !supported {
         return container(
             column![
                 head,
@@ -395,7 +486,7 @@ fn shapes<'a>(
         .into();
     }
 
-    if snapshot.shapes.is_empty() {
+    if shapes.is_empty() {
         return container(
             column![head, text("Nothing recorded yet.").size(12).color(theme::TEXT_FAINT)]
                 .spacing(6),
@@ -408,28 +499,39 @@ fn shapes<'a>(
 
     let layout = super::GridLayout::new(studio, "activity:shapes");
     // Columns the server does not have are left out, not drawn as dashes.
-    let says_why = snapshot.shapes.iter().any(|shape| shape.last_error.is_some());
-    let mut columns = vec![
+    let says_why = shapes.iter().any(|shape| shape.last_error.is_some());
+    let built = worth(shapes.iter().map(|s| s.materialised), |v| v.unwrap_or(0) == 0);
+    let wanted = [
+        true,
+        true,
+        true,
+        true,
+        true,
+        worth(shapes.iter().map(|s| s.rows), |_| false),
+        worth(shapes.iter().map(|s| s.rows_scanned), |_| false),
+        built,
+        built,
+        worth(shapes.iter().map(|s| s.errors), |v| v.is_none()),
+        says_why,
+        says_why,
+    ];
+    let columns = keep(vec![
         super::GridColumn::new("calls", "CALLS", 84.0).right(),
-        super::GridColumn::new("total", "TOTAL MS", 104.0).right(),
-        super::GridColumn::new("mean", "MEAN MS", 96.0).right(),
-        super::GridColumn::new("max", "MAX MS", 96.0).right(),
+        super::GridColumn::new("total", "TOTAL", 92.0).right(),
+        super::GridColumn::new("statement", "STATEMENT", 620.0),
+        super::GridColumn::new("mean", "MEAN", 92.0).right(),
+        super::GridColumn::new("max", "LONGEST", 92.0).right(),
         super::GridColumn::new("rows", "ROWS", 92.0).right(),
         super::GridColumn::new("scanned", "SCANNED", 104.0).right(),
         super::GridColumn::new("built", "BUILT", 72.0).right(),
-        super::GridColumn::new("built_ms", "BUILT MS", 96.0).right(),
+        super::GridColumn::new("built_ms", "BUILT IN", 96.0).right(),
         super::GridColumn::new("errors", "ERRORS", 84.0).right(),
-        super::GridColumn::new("statement", "STATEMENT", 560.0),
-    ];
-    if says_why {
-        let at = columns.len() - 1;
-        columns.insert(at, super::GridColumn::new("sqlstate", "SQLSTATE", 84.0));
-        columns.push(super::GridColumn::new("last_error", "LAST ERROR", 420.0));
-    }
+        super::GridColumn::new("sqlstate", "SQLSTATE", 84.0),
+        super::GridColumn::new("last_error", "LAST ERROR", 420.0),
+    ], &wanted);
     let widths = super::column_widths(&layout, &columns);
     let total = super::grid_total(&widths);
 
-    let mut shapes: Vec<&StatementShape> = snapshot.shapes.iter().collect();
     super::sort_rows(&layout, &mut shapes, |shape, column| match column {
         "calls" => super::SortKey::number(shape.calls as f64),
         "mean" => super::SortKey::number(shape.mean_ms),
@@ -454,13 +556,14 @@ fn shapes<'a>(
 
         let mut cells = vec![
                 super::grid_cell(count(shape.calls), true, theme::TEXT),
-                super::grid_cell(millis(shape.total_ms), true, theme::TEXT),
+                super::grid_cell(timed(shape.total_ms), true, theme::TEXT),
+                super::grid_cell(super::elide(&shape.statement, 220).to_string(), false, theme::TEXT),
                 super::grid_cell(
-                    millis(shape.mean_ms),
+                    timed(shape.mean_ms),
                     true,
                     if shape.mean_ms >= SLOW_MS { theme::WARN } else { theme::TEXT_DIM },
                 ),
-                super::grid_cell(millis(shape.max_ms), true, theme::TEXT_DIM),
+                super::grid_cell(timed(shape.max_ms), true, theme::TEXT_DIM),
                 super::grid_cell(maybe_count(shape.rows), true, theme::TEXT_DIM),
                 super::grid_cell(
                     maybe_count(shape.rows_scanned),
@@ -486,19 +589,12 @@ fn shapes<'a>(
         let said = |value: &Option<String>| {
             super::elide(value.as_deref().unwrap_or_default(), 220).to_string()
         };
-        if says_why {
-            cells.push(super::grid_cell(said(&shape.last_sqlstate), false, theme::BAD));
-        }
-        cells.push(super::grid_cell(super::elide(&shape.statement, 220).to_string(), false, theme::TEXT));
-        if says_why {
-            cells.push(super::grid_cell(said(&shape.last_error), false, theme::TEXT_DIM));
-        }
+        cells.push(super::grid_cell(said(&shape.last_sqlstate), false, theme::BAD));
+        cells.push(super::grid_cell(said(&shape.last_error), false, theme::TEXT_DIM));
+        let cells = cells.into_iter().zip(&wanted).filter(|(_, w)| **w).map(|(c, _)| c).collect();
         let line = super::grid_row(&widths, cells);
 
-        body = body.push(super::grid_stripe(
-            index,
-            container(line).width(Length::Fixed(total)).into(),
-        ));
+        body = body.push(pickable(studio, index, line.into(), total, &shape.statement));
     }
 
     container(
@@ -527,7 +623,7 @@ fn shapes<'a>(
 /// which is not the same as building them instantly.
 fn maybe_millis(value: Option<f64>) -> String {
     match value {
-        Some(ms) => millis(ms),
+        Some(ms) => timed(ms),
         None => "—".to_string(),
     }
 }
@@ -557,27 +653,6 @@ fn optional(value: Option<u64>) -> super::SortKey {
 /// Not a threshold anybody tuned: it is the point past which a statement is
 /// visible in a page load rather than lost in it.
 const SLOW_MS: f64 = 100.0;
-
-/// Milliseconds, at a precision that suits the magnitude.
-///
-/// A fixed number of decimals cannot serve both ends of this column: three
-/// would print a two-minute statement as `126431.000`, and none would print
-/// most statements as `0`.
-pub fn millis(value: f64) -> String {
-    if !value.is_finite() {
-        return "—".to_string();
-    }
-    if value >= 10_000.0 {
-        return format!("{:.1} s", value / 1_000.0);
-    }
-    if value >= 100.0 {
-        return format!("{:.0}", value);
-    }
-    if value >= 1.0 {
-        return format!("{:.2}", value);
-    }
-    format!("{:.3}", value)
-}
 
 /// A figure the server could not produce reads as a dash, never as a zero.
 fn maybe_count(value: Option<u64>) -> String {
@@ -617,15 +692,29 @@ fn status_label(status: &str, failed: bool) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_time_of_the_same_day_is_said_without_it() {
+        assert_eq!(clock("2026-12-22 01:45:39.406123", Some("2026-12-22")), "01:45:39.406");
+        assert_eq!(clock("2026-12-21 23:59:01.5", Some("2026-12-22")), "2026-12-21 23:59:01.5");
+    }
+
+    #[test]
+    fn a_column_that_says_nothing_is_left_out() {
+        assert!(!worth([Some(0u64), None, Some(0)].into_iter().map(|v| v.unwrap_or(0)), |v| *v == 0));
+        assert!(worth([Some(0u64), Some(3)].into_iter(), |v| v.unwrap_or(0) == 0));
+        assert!(!worth(["", ""].into_iter(), |_| true));
+        assert!(worth(["a", "b"].into_iter(), |_| true));
+    }
+
     /// Every statement here is sub-millisecond, and a column of zeroes would
     /// say the server is infinitely fast rather than that the format is wrong.
     #[test]
     fn a_fast_statement_is_not_rendered_as_zero() {
-        assert_eq!(millis(0.084), "0.084");
-        assert_eq!(millis(0.0), "0.000");
-        assert_eq!(millis(1.485), "1.49");
-        assert_eq!(millis(150.764), "151");
-        assert_eq!(millis(12_400.0), "12.4 s");
+        assert_eq!(timed(0.084), "0.084 ms");
+        assert_eq!(timed(0.0), "0.000 ms");
+        assert_eq!(timed(1.485), "1.49 ms");
+        assert_eq!(timed(150.764), "151 ms");
+        assert_eq!(timed(6_374.0), "6.4 s");
     }
 
     #[test]

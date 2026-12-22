@@ -19,10 +19,10 @@ fn time_of(ms: Option<f64>, warn: bool) -> (String, iced::Color, SortKey) {
 
 /// Milliseconds up to a minute as the activity page writes them, longer ones
 /// in the units people keep.
-fn span(ms: f64) -> String {
+pub fn span(ms: f64) -> String {
     let seconds = ms / 1000.0;
     if seconds < 60.0 {
-        format!("{} ms", super::activity::millis(ms)).replace(" s ms", " s")
+        crate::model::timed(ms)
     } else if seconds < 3600.0 {
         format!("{} min", (seconds / 60.0) as u64)
     } else if seconds < 86_400.0 {
@@ -31,6 +31,9 @@ fn span(ms: f64) -> String {
         format!("{} days", (seconds / 86_400.0) as u64)
     }
 }
+
+/// A login without a name, which the server lets in as nobody.
+pub const NO_ROLE: &str = "(no role)";
 
 pub fn view(studio: &Studio) -> Element<'_, Message> {
     let send = Message::Monitor;
@@ -70,7 +73,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
             .size(11)
             .font(theme::MONO)
             .color(theme::BAD),
-        small_button("REFRESH", Some(send(Msg::Reload))),
+        small_button("REFRESH   F5", Some(send(Msg::Reload))),
     ]
     .spacing(12)
     .align_y(Center);
@@ -97,10 +100,10 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         .map(|c| {
             let mut cells = vec![
                 count_text(&c.pid),
-                text_of(c.role.clone()),
+                if c.role.is_empty() { (NO_ROLE.to_string(), if c.database.is_empty() { theme::TEXT_FAINT } else { theme::WARN }, SortKey::text("")) } else { text_of(c.role.clone()) },
                 text_of(c.database.clone()),
                 text_of(c.client.clone()),
-                text_of(c.application.clone()),
+                text_of(if c.own { "this console".to_string() } else { c.application.clone() }),
                 text_of(c.protocol.clone()),
                 (
                     c.state.clone(),
@@ -131,15 +134,23 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
 
     let mut top = column![bar, container(sessions).height(Fill)].spacing(8);
     if let Some(client) = snapshot.sessions.iter().find(|c| picked == Some(c.pid.as_str())) {
-        let who = format!("{} from {}", client.role, client.client);
-        let stop = snapshot.can_stop;
+        let role = if client.role.is_empty() { NO_ROLE } else { &client.role };
+        let who = format!("{role} from {}", client.client);
+        // Ending one's own would only break the console.
+        let stop = snapshot.can_stop && !client.own;
         top = top.push(
             container(
                 column![
                     row![
                         text(format!("{} · {who}", client.pid)).size(12).font(theme::MONO).color(theme::TEXT),
                         Space::new().width(Fill),
-                        text(if stop { "" } else { "this server cannot stop another session's statement" })
+                        text(if client.own {
+                            "this console's own connection"
+                        } else if stop {
+                            ""
+                        } else {
+                            "this server cannot stop another session's statement"
+                        })
                             .size(10)
                             .color(theme::TEXT_FAINT),
                         small_button(
@@ -202,15 +213,23 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
             "no lock is held",
         ),
     };
-    let note = if studio.flavor() == Flavor::Rasterized {
-        "RasterizedDB lists the locks it takes by name; readers and writers of rows do not lock each other."
+    let rasterized = studio.flavor() == Flavor::Rasterized;
+    let listed = !snapshot.locks_absent && snapshot.locks_error.is_none();
+    let note = if rasterized && listed {
+        "Only advisory locks are listed. A statement that waits for a row or a table does not appear here."
     } else {
         ""
+    };
+    // No number where the server gave none.
+    let title = match (listed, rasterized) {
+        (false, _) => "LOCKS".to_string(),
+        (true, true) => format!("ADVISORY LOCKS · {}", count(snapshot.locks.len() as u64)),
+        (true, false) => format!("LOCKS · {}", count(snapshot.locks.len() as u64)),
     };
     column![
         container(framed("SESSIONS", None, top.into())).height(Length::FillPortion(3)),
         container(framed(
-            format!("LOCKS · {}", count(snapshot.locks.len() as u64)),
+            title,
             Some(text(note).size(10).color(theme::TEXT_FAINT).into()),
             locks
         ))

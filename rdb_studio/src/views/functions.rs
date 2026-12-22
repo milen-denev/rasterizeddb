@@ -90,7 +90,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
             Some(
                 row![
                     small_button("NEW FUNCTION", Some(send(Msg::OpenForm(true)))),
-                    small_button("REFRESH", Some(send(Msg::Reload))),
+                    small_button("REFRESH   F5", Some(send(Msg::Reload))),
                 ]
                 .spacing(6)
                 .into(),

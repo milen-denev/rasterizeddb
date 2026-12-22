@@ -109,6 +109,10 @@ pub struct Session {
     /// connection task heard them; drained by each run of the editor. Unused
     /// over native, whose notices come back with their answer.
     notices: Arc<std::sync::Mutex<Vec<String>>>,
+    /// The statements the console sent for its own pages, as
+    /// [`dialect::statement_key`] writes them, so the pages about the
+    /// server's load can leave them out.
+    own: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
     /// The editor's own native connection ([`Session::run_editor`]), opened by
     /// its first run.
     editor: Arc<tokio::sync::OnceCell<rasterizeddb_client::SimpleSession>>,
@@ -363,6 +367,7 @@ async fn connect_native(profile: Connection) -> Result<Session, String> {
         encrypted: !socket,
         verified,
         notices: Arc::default(),
+        own: Arc::default(),
         editor: Arc::default(),
     })
 }
@@ -431,6 +436,7 @@ async fn connect_wire(profile: Connection) -> Result<Session, String> {
             notices: notices.clone(),
         })),
         notices,
+        own: Arc::default(),
         editor: Arc::default(),
     })
 }
@@ -752,6 +758,7 @@ impl Session {
     /// Everything the console itself sends goes through here; a statement that
     /// returns no rows comes back as an empty grid carrying the server's tag.
     pub async fn query(&self, sql: &str) -> Result<Grid, String> {
+        self.remember(sql);
         let outcomes = self.run(sql).await?;
         Ok(outcomes
             .into_iter()
@@ -760,6 +767,25 @@ impl Session {
                 Outcome::Affected { .. } => None,
             })
             .unwrap_or_default())
+    }
+
+    fn remember(&self, sql: &str) {
+        /// Pages send a few dozen shapes; paging by key never adds one.
+        const KEPT: usize = 5_000;
+        let mut own = self.own.lock().unwrap_or_else(|e| e.into_inner());
+        if own.len() < KEPT {
+            for part in crate::sqllex::statements(sql) {
+                own.insert(crate::dialect::statement_key(&sql[part]));
+            }
+        }
+    }
+
+    /// Whether the console sent `statement` for one of its own pages.
+    pub fn sent_itself(&self, statement: &str) -> bool {
+        self.own
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&crate::dialect::statement_key(statement))
     }
 
     /// Runs whatever the user typed, which may be several statements.
