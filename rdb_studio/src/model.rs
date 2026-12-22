@@ -1225,7 +1225,73 @@ mod tests {
                 .collect(),
             status_supported: supported,
             catalogue,
+            marks: None,
         }
+    }
+
+    /// What only the detail says of a snapshot, in the server's words.
+    #[test]
+    fn a_snapshot_says_what_it_rests_on_and_whether_it_is_sealed() {
+        let of = |detail: &str| BackupEntry { detail: detail.into(), ..entry() };
+        let full = of("12 files, zstd level 3, s3://bucket/p/snapshots/snap-1.rdba.zst");
+        assert_eq!((full.reuses(), full.sealed_under()), (0, None));
+        let both = of(
+            "incremental, with objects of 3 earlier snapshot(s); 12 files, zstd level 3, \
+             s3://bucket/p/snapshots/snap-1.rdba.zst.k0123456789abcdef; 1 key/value table(s) copied at \
+             2026-12-22T10:00:00Z, restored as of then",
+        );
+        assert_eq!((both.reuses(), both.sealed_under()), (3, Some("0123456789abcdef")));
+        assert_eq!(of("1 segments, s3://bucket.k0123/p/wal/0001.wseg.zst").sealed_under(), None);
+        assert!(!snapshot(vec![("configured", "true")], true, Ok(Vec::new())).reports_sealing());
+        assert!(snapshot(vec![("encryption", "off")], true, Ok(Vec::new())).reports_sealing());
+    }
+
+    #[test]
+    fn a_quota_is_full_close_or_neither() {
+        let quota = |used, limit, state: &str| DatabaseQuota { used, limit, state: state.into(), ..Default::default() };
+        let full = quota(100, Some(100), "full");
+        assert!(full.is_full() && !full.is_close());
+        let close = quota(90, Some(100), "ok");
+        assert!(!close.is_full() && close.is_close());
+        assert!(!quota(89, Some(100), "ok").is_close());
+        let free = quota(1 << 40, None, "unlimited");
+        assert!(!free.is_full() && !free.is_close() && free.share().is_none());
+        assert_eq!(quota(0, Some(0), "full").share(), Some(1.0));
+    }
+
+    #[test]
+    fn a_members_state_is_what_the_answering_node_knows() {
+        let member = |own, matched| ShardMember { own, matched, last_index: 10, ..Default::default() };
+        assert_eq!(member(true, Some(10)).state(), "this node");
+        assert_eq!(member(false, Some(10)).state(), "in step");
+        assert_eq!(member(false, Some(9)).state(), "1 entry behind");
+        assert_eq!(member(false, Some(4)).state(), "6 entries behind");
+        // A member that has more than this node is not behind it.
+        assert_eq!(member(false, Some(12)).behind(), Some(0));
+        assert_eq!(member(false, None).behind(), None);
+
+        let led = |role: &str| ShardsSnapshot {
+            members: vec![ShardMember { role: role.into(), ..Default::default() }],
+            ..Default::default()
+        };
+        assert!(led("voter").is_leaderless());
+        assert!(!led("leader").is_leaderless());
+        assert!(!led("learner").is_leaderless(), "a node that joins");
+        assert!(!ShardsSnapshot::default().is_leaderless(), "no group is not a group without a leader");
+    }
+
+    /// The page reads itself again while a split runs, and stops: a clone
+    /// keeps the record of its split for good.
+    #[test]
+    fn a_split_that_is_over_does_not_keep_the_page_reading() {
+        let split = |state: &str| ShardsSnapshot {
+            split: vec![ShardSplit { state: state.into(), ..Default::default() }],
+            ..Default::default()
+        };
+        assert!(split("copying").is_moving());
+        assert!(split("split").is_moving());
+        assert!(!split("detached").is_moving());
+        assert!(!ShardsSnapshot::default().is_moving());
     }
 
     fn entry() -> BackupEntry {
@@ -1444,6 +1510,74 @@ impl BackupEntry {
         }
         self.uncompressed_bytes as f64 / self.compressed_bytes as f64
     }
+
+    /// How many earlier snapshots hold objects this one names instead of
+    /// storing them again; 0 for one that stands alone. The server says it
+    /// in `detail`, which has no column of its own.
+    pub fn reuses(&self) -> u64 {
+        let Some((_, rest)) = self.detail.split_once("incremental, with objects of ") else { return 0 };
+        rest.split(' ').next().and_then(|n| n.parse().ok()).unwrap_or(0)
+    }
+
+    /// The data key the object is sealed under, or `None` for one stored as
+    /// it is: a sealed object's name ends in `.k` and the key's id.
+    pub fn sealed_under(&self) -> Option<&str> {
+        let (_, location) = self.detail.split_once("s3://")?;
+        let key = location.split(';').next()?.trim_end();
+        let (_, id) = key.rsplit_once(".k")?;
+        (id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(id)
+    }
+}
+
+/// A named point in the archive that a restore stops at exactly
+/// (`SHOW CLUSTER MARKS`, RasterizedDB 1.2.10).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct BackupMark {
+    pub name: String,
+    pub taken_at: String,
+    /// The log is archived up to it; until then it is on the server only.
+    pub archived: bool,
+    /// A snapshot in the catalogue can be restored to it.
+    pub restorable: bool,
+    /// The shard whose part this is, and the map it served; `None` outside a
+    /// cluster.
+    pub shard: Option<u64>,
+    pub map_epoch: Option<u64>,
+    pub map_digest: Option<String>,
+    /// Transactions that were prepared and undecided at the mark.
+    pub prepared: u64,
+    /// Each database's commit sequence, as the server writes it.
+    pub points: String,
+}
+
+/// One row of `SHOW DATABASE QUOTA` (RasterizedDB 1.2.10): the session's own
+/// database, then, for an administrator, every other one with a limit.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct DatabaseQuota {
+    pub database: String,
+    pub used: u64,
+    pub limit: Option<u64>,
+    /// `ok`, `full` or `unlimited`.
+    pub state: String,
+    /// Statements refused for it since the server started.
+    pub refused: u64,
+}
+
+impl DatabaseQuota {
+    /// Its writes are refused.
+    pub fn is_full(&self) -> bool {
+        self.state.eq_ignore_ascii_case("full")
+    }
+
+    /// Used of the limit, 1.0 at the limit.
+    pub fn share(&self) -> Option<f64> {
+        self.limit.map(|limit| if limit == 0 { 1.0 } else { self.used as f64 / limit as f64 })
+    }
+
+    /// At 90% or more, and not there yet.
+    pub fn is_close(&self) -> bool {
+        !self.is_full() && self.share().is_some_and(|share| share >= 0.9)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1628,6 +1762,69 @@ pub struct TableLoad {
     pub bytes: u64,
 }
 
+/// One member of a shard's Raft group (`SHOW SHARD MEMBERS`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ShardMember {
+    pub id: u64,
+    /// `leader`, `voter`, `witness` or `learner`.
+    pub role: String,
+    /// The node that answered.
+    pub own: bool,
+    pub address: Option<String>,
+    /// How far its log matches the leader's. Only the leader knows the
+    /// others'; any node knows its own.
+    pub matched: Option<u64>,
+    pub last_index: u64,
+}
+
+impl ShardMember {
+    /// Entries of the answering node's log this member does not have yet.
+    pub fn behind(&self) -> Option<u64> {
+        self.matched.map(|matched| self.last_index.saturating_sub(matched))
+    }
+
+    /// Its state in words.
+    pub fn state(&self) -> String {
+        match self.behind() {
+            None => "not known here: the leader knows".to_string(),
+            Some(0) if self.own => "this node".to_string(),
+            Some(0) => "in step".to_string(),
+            Some(1) => "1 entry behind".to_string(),
+            Some(n) => format!("{} entries behind", count(n)),
+        }
+    }
+}
+
+/// One side of a clone split (`SHOW SHARD SPLIT`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ShardSplit {
+    /// `source` or `clone`.
+    pub side: String,
+    /// `copying`, `split` or `detached`.
+    pub state: String,
+    /// The new shard's id.
+    pub shard: u64,
+    pub lo: String,
+    pub hi: String,
+    pub id: String,
+}
+
+impl ShardSplit {
+    /// Still going on. `detached` stays in a clone's record for good.
+    pub fn running(&self) -> bool {
+        self.state != "detached"
+    }
+}
+
+/// A shard's commit clock (`SHOW SHARD CLOCK`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ShardClock {
+    pub stamping: String,
+    pub clock_ms: Option<u64>,
+    pub prepared: u64,
+    pub open_snapshots: u64,
+}
+
 /// Everything the shards page reads.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ShardsSnapshot {
@@ -1655,6 +1852,12 @@ pub struct ShardsSnapshot {
     /// Why the rebalance controls are not offered: the gateway refused the
     /// status (this role is not in its rebalance_roles, an older gateway).
     pub rebalance_refused: Option<String>,
+    /// The reached shard's Raft group; empty without one, and from a server
+    /// before 1.2.10.
+    pub members: Vec<ShardMember>,
+    /// The clone split the reached shard is a side of.
+    pub split: Vec<ShardSplit>,
+    pub clock: Option<ShardClock>,
 }
 
 /// One row of a gateway's `SHOW REBALANCE PLAN`: a `load` row per shard
@@ -1699,6 +1902,17 @@ impl ShardsSnapshot {
 
     pub fn rebalance_running(&self) -> bool {
         self.rebalance_state() == Some("running")
+    }
+
+    /// Whether the page is to be read again while it is looked at.
+    pub fn is_moving(&self) -> bool {
+        self.rebalance_running() || self.split.iter().any(ShardSplit::running)
+    }
+
+    /// The group's voters are known, and nobody leads them. A node that is
+    /// only joining knows of itself alone, which is not that.
+    pub fn is_leaderless(&self) -> bool {
+        self.members.iter().any(|m| m.role == "voter") && !self.members.iter().any(|m| m.role == "leader")
     }
 }
 
@@ -2203,9 +2417,21 @@ pub struct BackupSnapshot {
     /// exactly what an unconfigured server says, and is the fallback signal
     /// when the status statement is not available.
     pub catalogue: Result<Vec<BackupEntry>, String>,
+    /// The named points of the archive; `None` from a server without them.
+    pub marks: Option<Vec<BackupMark>>,
 }
 
 impl BackupSnapshot {
+    /// Whether the server says if objects are sealed before upload (1.2.10).
+    /// Without it, an object that is not proves nothing worth a column.
+    pub fn reports_sealing(&self) -> bool {
+        self.metric("encryption").is_some()
+    }
+
+    pub fn mark(&self, name: &str) -> Option<&BackupMark> {
+        self.marks.as_ref()?.iter().find(|m| m.name == name)
+    }
+
     fn metric(&self, name: &str) -> Option<&str> {
         self.status
             .iter()
@@ -2285,6 +2511,8 @@ pub enum RestoreTarget {
     /// An RFC 3339 instant, as typed. Parsed by the server, which owns the
     /// grammar and the error message for it.
     Time(String),
+    /// A backup mark, by name.
+    Mark(String),
 }
 
 impl RestoreTarget {
@@ -2293,12 +2521,13 @@ impl RestoreTarget {
         !matches!(self, RestoreTarget::Latest)
     }
 
-    pub fn label(&self) -> &'static str {
+    pub fn label(&self) -> String {
         match self {
-            RestoreTarget::Latest => "everything archived",
-            RestoreTarget::Snapshot(_) => "one snapshot, no log replay past it",
-            RestoreTarget::Lsn(_) => "through a commit sequence",
-            RestoreTarget::Time(_) => "through a point in time",
+            RestoreTarget::Latest => "everything archived".to_string(),
+            RestoreTarget::Snapshot(_) => "one snapshot, no log replay past it".to_string(),
+            RestoreTarget::Lsn(_) => "through a commit sequence".to_string(),
+            RestoreTarget::Time(_) => "through a point in time".to_string(),
+            RestoreTarget::Mark(name) => format!("the backup mark \"{}\"", name.trim()),
         }
     }
 }
@@ -2311,15 +2540,18 @@ pub enum RestoreKind {
     Snapshot,
     Lsn,
     Time,
+    Mark,
 }
 
 impl RestoreKind {
-    pub const ALL: [RestoreKind; 4] = [
-        RestoreKind::Latest,
-        RestoreKind::Snapshot,
-        RestoreKind::Lsn,
-        RestoreKind::Time,
-    ];
+    /// What a restore can be asked for; a mark, where the server has them.
+    pub fn offered(marks: bool) -> Vec<RestoreKind> {
+        let mut kinds = vec![RestoreKind::Latest, RestoreKind::Snapshot, RestoreKind::Lsn, RestoreKind::Time];
+        if marks {
+            kinds.push(RestoreKind::Mark);
+        }
+        kinds
+    }
 
     pub fn label(&self) -> &'static str {
         match self {
@@ -2327,6 +2559,7 @@ impl RestoreKind {
             RestoreKind::Snapshot => "Snapshot",
             RestoreKind::Lsn => "At commit (LSN)",
             RestoreKind::Time => "At time",
+            RestoreKind::Mark => "At a mark",
         }
     }
 }
@@ -2915,6 +3148,10 @@ pub struct BrokerSnapshot {
     pub bindings: Vec<BrokerBinding>,
     /// `BROKER SHOW GRANTS`; empty on a server without broker permissions.
     pub grants: Vec<BrokerGrant>,
+    /// Whether `SELECT … FROM broker_read(…)` answers, which came in 1.2.10
+    /// with publishing at a transaction's commit. `None` until there is a
+    /// topic to ask about.
+    pub selects: Option<bool>,
 }
 
 /// What the create form makes.

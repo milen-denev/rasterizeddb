@@ -30,8 +30,13 @@ fn draw(studio: &Studio, name: &str) {
 }
 
 fn draw_at(studio: &Studio, name: &str, size: (f32, f32)) {
+    draw_element(studio.view(), name, size);
+}
+
+/// One page without the window around it, which needs a connection.
+fn draw_element(page: iced::Element<'_, Message>, name: &str, size: (f32, f32)) {
     let settings = Settings { default_font: iced::Font::DEFAULT, ..Settings::default() };
-    let mut page: Simulator<'_, Message> = Simulator::with_size(settings, size, studio.view());
+    let mut page: Simulator<'_, Message> = Simulator::with_size(settings, size, page);
     let Some(directory) = std::env::var_os("RDB_STUDIO_SCREENS").map(PathBuf::from) else { return };
     std::fs::create_dir_all(&directory).expect("the directory for the pictures");
     // The picture is of now: a file already there would be compared instead.
@@ -68,6 +73,138 @@ fn the_first_screen_draws() {
     studio.form.save_password = true;
     studio.deleting_profile = Some(2);
     draw(&studio, "connect");
+}
+
+/// States that take a cluster or a licensed server to reach, from invented
+/// answers: a database at its limit, a shard's group while it is split, and
+/// the marks of a cluster.
+#[test]
+fn the_rarer_states_draw() {
+    use rdb_studio::model::*;
+    use rdb_studio::views;
+    const PAGE: (f32, f32) = (1180.0, 800.0);
+    let (mut studio, _) = Studio::new(None);
+    let stat = |metric: &str, value: &str, detail: &str| Stat { metric: metric.into(), value: value.into(), detail: detail.into() };
+
+    studio.db_stats = vec![
+        stat("name", "warehouse", ""),
+        stat("location", "/var/lib/rdb/warehouse", ""),
+        stat("server_version", "1.2.10", ""),
+        stat("tables", "14", ""),
+        stat("total_bytes", "21474836480", ""),
+        stat("data_bytes", "17179869184", ""),
+        stat("index_bytes", "3221225472", ""),
+        stat("reclaimable_bytes", "2147483648", ""),
+    ];
+    let quota = |database: &str, used: u64, limit: Option<u64>, state: &str, refused| DatabaseQuota {
+        database: database.into(),
+        used: used << 20,
+        limit: limit.map(|l| l << 20),
+        state: state.into(),
+        refused,
+    };
+    studio.quota = Some(vec![
+        quota("warehouse", 20480, Some(20480), "full", 37),
+        quota("reports", 9500, Some(10240), "ok", 0),
+        quota("shop", 700, Some(10240), "ok", 0),
+    ]);
+    draw_element(views::overview::view(&studio), "state-quota-overview", PAGE);
+    studio.storage = Some(StorageSnapshot { stats: vec![stat("policy", "primary", "")], supported: true, ..Default::default() });
+    draw_element(views::storage::view(&studio), "state-quota-storage", PAGE);
+
+    let half = ShardsSnapshot::BLOCKS / 2;
+    let shard = |id, this| ShardInfo { id, this, address: format!("10.0.0.{id}:7000"), standbys: Vec::new(), ranges: 1, blocks: half };
+    let member = |id, role: &str, own, matched| ShardMember {
+        id,
+        role: role.into(),
+        own,
+        address: (!own).then(|| format!("10.0.1.{id}:7100")),
+        matched,
+        last_index: 48_211,
+    };
+    let mut shards = ShardsSnapshot {
+        supported: true,
+        shards: vec![shard(1, true), shard(2, false)],
+        map_epoch: Some(12),
+        cluster_id: "0123456789abcdef0123456789abcdef".into(),
+        map_digest: "5f0e6a1c22d94b70".into(),
+        members: vec![
+            member(1, "leader", true, Some(48_211)),
+            member(2, "voter", false, Some(48_211)),
+            member(3, "witness", false, Some(48_210)),
+            member(4, "learner", false, Some(31_900)),
+        ],
+        split: vec![ShardSplit {
+            side: "source".into(),
+            state: "split".into(),
+            shard: 3,
+            lo: "0x400000000000".into(),
+            hi: "0x800000000000".into(),
+            id: "split-1-3".into(),
+        }],
+        clock: Some(ShardClock { stamping: "on".into(), clock_ms: Some(1_798_000_000_000), prepared: 0, open_snapshots: 1 }),
+        ..Default::default()
+    };
+    studio.shards = Some(shards.clone());
+    draw_element(views::shards::view(&studio), "state-shard-split", PAGE);
+    shards.split.clear();
+    for m in &mut shards.members {
+        m.role = m.role.replace("leader", "voter");
+        m.matched = m.own.then_some(48_211);
+    }
+    studio.shards = Some(shards);
+    draw_element(views::shards::view(&studio), "state-shard-leaderless", PAGE);
+
+    let entry = |id: &str, detail: &str| BackupEntry {
+        kind: "snapshot".into(),
+        id: id.into(),
+        created_at: "2026-12-22T02:00:00Z".into(),
+        start_lsn: 900,
+        end_lsn: 918,
+        uncompressed_bytes: 1 << 32,
+        compressed_bytes: 1 << 30,
+        detail: detail.into(),
+    };
+    let mark = |name: &str, archived, restorable| BackupMark {
+        name: name.into(),
+        taken_at: "2026-12-22T03:00:00Z".into(),
+        archived,
+        restorable,
+        shard: Some(1),
+        map_epoch: Some(12),
+        map_digest: Some("5f0e6a1c22d94b70".into()),
+        prepared: 0,
+        points: "postgres=918, warehouse=40211".into(),
+    };
+    studio.backup = Some(BackupSnapshot {
+        status: vec![
+            stat("feature_compiled", "true", ""),
+            stat("configured", "true", ""),
+            stat("bucket", "backups", ""),
+            stat("prefix", "shards/1/", ""),
+            stat("source_directory", "/var/lib/rdb", ""),
+            stat("newest_snapshot", "snap-20261222T020000Z-1", ""),
+            stat("encryption", "AES-256-GCM", ""),
+            stat("copy_destination", "s3://backups-copy/shards/1", ""),
+            stat("copy_is_behind", "true", ""),
+            stat("last_copy_outcome", "failed", "503 from the bucket"),
+        ],
+        status_supported: true,
+        catalogue: Ok(vec![
+            entry(
+                "snap-20261222T020000Z-1",
+                "incremental, with objects of 3 earlier snapshot(s); 212 files, zstd level 3, \
+                 s3://backups/shards/1/snapshots/snap-20261222T020000Z-1.rdba.zst.k0123456789abcdef",
+            ),
+            entry("snap-20261215T020000Z-1", "208 files, zstd level 3, s3://backups/shards/1/snapshots/snap-20261215T020000Z-1.rdba.zst"),
+        ]),
+        marks: Some(vec![mark("before the split", true, true), mark("tonight", false, false)]),
+    });
+    studio.restore_kind = RestoreKind::Mark;
+    studio.restore_mark = "before the split".into();
+    studio.restore_dir = "/var/lib/rdb-copy".into();
+    draw_element(views::backup::view(&studio), "state-marks-cluster", PAGE);
+    draw_element(views::backup::view(&studio), "state-marks-small", (790.0, 520.0));
 }
 
 /// A server of each kind, page after page.
@@ -110,6 +247,26 @@ async fn every_page_draws() {
         }
         dialogs(&mut studio, prefix, flavor).await;
         moments(&mut studio, prefix).await;
+    }
+}
+
+/// The pages 1.2.10 adds to, on a full database, a shard and an older server.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_servers_of_live_points_draw() {
+    for (variable, prefix) in [
+        ("RDB_STUDIO_TEST_FULL", "full"),
+        ("RDB_STUDIO_TEST_SHARD", "shard"),
+        ("RDB_STUDIO_TEST_OLD", "old"),
+    ] {
+        let Ok(url) = std::env::var(variable) else {
+            eprintln!("skipped: {variable} is not set");
+            continue;
+        };
+        let mut studio = connected(&url, Flavor::Rasterized).await;
+        for tab in [Tab::Overview, Tab::Storage, Tab::Shards, Tab::Backup, Tab::Broker] {
+            send(&mut studio, Message::SelectTab(tab)).await;
+            draw(&studio, &format!("{prefix}-{}", tab.label().to_lowercase()));
+        }
     }
 }
 

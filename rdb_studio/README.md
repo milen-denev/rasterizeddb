@@ -31,7 +31,7 @@ are not shown for a PostgreSQL profile.
 | Screen | What it answers |
 |---|---|
 | **Dashboard** | What is the database *doing*, as a live line per metric, plus where the space is going |
-| **Overview** | Every statistic the server reports, grouped, with the six that matter as tiles |
+| **Overview** | Every statistic the server reports, grouped, with the six that matter as tiles; and what the database holds of its storage limit, with a warning at 90% and an alarm once writes are refused |
 | **Tables** | Every table with its sizes and what is holding it — memory, files, S3 — and one table's columns, indexes, partitions and statistics, with VACUUM and VACUUM FULL |
 | **Schema** | The foreign keys as a layered map, each line anchored at the column it joins; a key checked at COMMIT (`DEFERRABLE`) is dashed |
 | **Analytics** | How each table is kept (rows, columns, or both), what its columns take and why, analytics tables and their options, summaries, settling tables, and `.crdb` files in and out; see [below](#analytics) |
@@ -42,9 +42,11 @@ are not shown for a PostgreSQL profile.
 | **Query** | Several statements at a time, each reporting separately, with timings, a row limit, cancel, notices, completion and a history you can prune; and `hnsw.ef_search` for the editor's session (over the PostgreSQL protocol: native keeps no session setting) |
 | **Activity** | What the *server* has been running, what each cost, how many rows it had to read to answer, and how much of the time went on relations it had to build first |
 | **Bench** | How fast one statement runs: queries per second and end-to-end latency (mean, median, p90/p95/p99/p99.9, min, max) over N connections of its own, with warm-up, simple or prepared protocol, and runs kept side by side to compare |
-| **Backup** | What is stored in S3, whether archiving is healthy, restoring from it, and `VERIFY BACKUP`: the same target restored into a scratch directory, every table read back, and the copy removed |
+| **Backup** | What is stored in S3, whether archiving is healthy, restoring from it, and `VERIFY BACKUP`: the same target restored into a scratch directory, every table read back, and the copy removed; the backup marks, which name a point a restore stops at exactly |
 | **Branches** | Each branch of a database, making one (now or at a past point), and per branch what a merge would do, then merge, reset, promote or drop |
-| **Storage** | Which directories the database writes into, how full each is, and which one holds each table |
+| **Storage** | Which directories the database writes into, how full each is, and which one holds each table; the databases with a storage limit |
+| **Shards** | The cluster map and who owns how much of it, the load of the shard reached, its Raft group and a split under way, undecided two-phase parts, and the gateway's rebalance |
+| **Broker** | Topics, queues, subscriptions, exchanges and grants; publishing, reading and popping messages |
 | **Replication** | Whether it is on, who it is talking to, how far behind they are, whether their data agrees (`REPLICATION CHECK`), and the change-data-capture slots reading the stream, with a drop for an idle one, and the publications its consumers subscribe to |
 | **Migrate** | Importing a live PostgreSQL database into this one |
 | **Keys** | RasterizedDB's key/value store: keys scanned a page at a time by pattern, each value read by its type, with its expiry |
@@ -167,8 +169,9 @@ whole of [`src/dialect.rs`](src/dialect.rs):
   `SHOW COLUMNS FROM <t>`, `SHOW SCHEMA MAP`, `SHOW DATABASES`,
   `SHOW CONFIG`, `SHOW CONFIG KEYS`, `SET CONFIG <key> = <value>`,
   `SHOW BACKUP STATUS`, `SHOW REPLICATION STATS`,
-  `SHOW REPLICATION PEER STATUS`, `SHOW QUERIES`, `SHOW QUERY STATS` and
-  `RESET QUERY STATS`. See
+  `SHOW REPLICATION PEER STATUS`, `SHOW QUERIES`, `SHOW QUERY STATS`,
+  `RESET QUERY STATS`, `SHOW DATABASE QUOTA`, `SHOW CLUSTER MARKS` and the
+  `SHOW SHARD …` family. See
   [docs/introspection.md](../docs/introspection.md).
 - **PostgreSQL** answers the equivalent `pg_catalog` / `pg_stat_*` queries.
 
@@ -374,6 +377,34 @@ feature, a build with no destination configured, and a configured one. A fourth
 — a server too old to answer `SHOW BACKUP STATUS` — falls back to the catalogue,
 because a catalogue that lists objects proves a destination exists whatever else
 the server will say.
+
+### Marks
+
+Where the server has them (1.2.10), the panel under the catalogue lists the
+marks: when each was taken, whether its log is archived, whether a snapshot can
+be restored to it, and on a cluster the shard and the map it belongs to. **TAKE
+MARK** (`CLUSTER BACKUP MARK`) and **DROP** ask first. A press on a mark aims
+the restore form, VERIFY BACKUP and the printed start-up command at it. On a
+cluster of several shards a mark is taken with `rdb-shard backup --mark`: the
+server refuses one shard on its own, and the page says so.
+
+The catalogue also says which snapshots reuse objects of earlier ones and which
+objects are encrypted, and the tiles whether there is a second copy and whether
+it is behind.
+
+## Shards
+
+Everything but the rebalance is read only. The Raft group and the split are the
+reached shard's own, through a gateway its home shard's. Only a leader knows how
+far each other member is; on any other member the page says it is not known.
+Members and splits are changed with `rdb-shard`.
+
+## Broker
+
+READ (`BROKER READ`) and SELECT (`broker_read`, 1.2.10) take nothing; POP takes
+and acknowledges. SELECT opens the query in the editor, to filter, join and
+export there. PUBLISH sends at once; IN A TRANSACTION opens the statement in the
+editor between `BEGIN` and `COMMIT`, and the message is sent at the commit.
 
 ## Replication
 

@@ -50,6 +50,10 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         ),
         labelled_in(theme::TEXT_FAINT, "DURABILITY", durability_text, durability_colour),
     ]
+    .push(studio.quota.as_ref().and_then(|q| q.first()).map(|quota| {
+        let (said, colour) = quota_text(quota);
+        labelled_in(theme::TEXT_FAINT, "STORAGE LIMIT", said, colour)
+    }))
     .spacing(24);
 
     let grouped = group_stats(stats);
@@ -76,6 +80,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     }
 
     let body = column![
+        super::storage::quota_warning(studio.quota.as_deref().unwrap_or_default(), true),
         health(stats),
         headline,
         identity,
@@ -136,6 +141,19 @@ const HEADLINE: &[&str] = &[
     "location",
     "server_version",
 ];
+
+/// The session's own database against its limit.
+fn quota_text(quota: &DatabaseQuota) -> (String, iced::Color) {
+    let Some(limit) = quota.limit else { return ("none".to_string(), theme::TEXT) };
+    let colour = if quota.is_full() {
+        theme::BAD
+    } else if quota.is_close() {
+        theme::WARN
+    } else {
+        theme::TEXT
+    };
+    (format!("{} of {}", bytes(quota.used), bytes(limit)), colour)
+}
 
 fn labelled(label: &'static str, value: String) -> Element<'static, Message> {
     labelled_in(theme::TEXT_FAINT, label, value, theme::TEXT)
@@ -229,6 +247,16 @@ mod tests {
             help: String::new(),
             ..ConfigEntry::default()
         }
+    }
+
+    #[test]
+    fn a_limit_is_shown_with_what_is_used_of_it() {
+        let quota = |used, limit, state: &str| DatabaseQuota { used, limit, state: state.into(), ..Default::default() };
+        assert_eq!(quota_text(&quota(5, None, "unlimited")).0, "none");
+        let (said, colour) = quota_text(&quota(1024, Some(2048), "ok"));
+        assert_eq!((said, colour), (format!("{} of {}", bytes(1024), bytes(2048)), theme::TEXT));
+        assert_eq!(quota_text(&quota(1900, Some(2048), "ok")).1, theme::WARN);
+        assert_eq!(quota_text(&quota(2048, Some(2048), "full")).1, theme::BAD);
     }
 
     /// The RasterizedDB shape: `wal.synchronous_commit` plus a bare millisecond

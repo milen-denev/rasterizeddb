@@ -24,14 +24,13 @@
 //! operator would want to be interrupted about: a primary below the free-space
 //! floor, and a table that is not reaching a backup the pool has.
 //!
-//! # To add with the server's support: disk quotas per tenant
+//! # Storage limits (1.2.10)
 //!
-//! A quota is a limit on a database, so it belongs under the locations as a
-//! list of databases with what each uses, its limit and what is left; near the
-//! limit is a warning like the free-space floor is. Read it in its own query
-//! whose failure hides the list, as the placements are, so that a server
-//! without quotas shows the page as it is now. Setting one is a statement with
-//! a form in a dialog (`Modal`), shown before it is sent.
+//! `SHOW DATABASE QUOTA` answers for the session's own database, and for an
+//! administrator also for every other one with a limit. The page lists them
+//! when any has one; the overview shows the session's own, which a tenant's
+//! login can read where this page is the operator's. A limit is set with its
+//! tenant (`CREATE TENANT … LIMITS`, enterprise), not here.
 
 use iced::widget::{Space, column, container, pick_list, row, scrollable, text};
 use iced::{Element, Fill, Length};
@@ -86,6 +85,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     }
 
     let mut body = column![
+        quota_warning(studio.quota.as_deref().unwrap_or_default(), false),
         health(snapshot, manageable),
         summary(snapshot, flavor),
         policy_controls(studio, snapshot, manageable),
@@ -93,6 +93,9 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         stores(studio, snapshot),
     ]
     .spacing(10);
+    if let Some(quotas) = studio.quota.as_ref().filter(|q| q.iter().any(|q| q.limit.is_some())) {
+        body = body.push(quota_list(studio, quotas));
+    }
 
     if manageable {
         body = body.push(add_location(studio));
@@ -234,6 +237,102 @@ fn banner(colour: iced::Color, heading: &'static str, body: String) -> Element<'
     .padding(9)
     .width(Fill)
     .style(style)
+    .into()
+}
+
+/// Which databases are at their storage limit, and which are close. `own`:
+/// only the session's own database, which is the first.
+pub fn quota_warning(quotas: &[DatabaseQuota], own: bool) -> Element<'static, Message> {
+    let quotas = if own { quotas.get(..1).unwrap_or_default() } else { quotas };
+    let named = |of: fn(&DatabaseQuota) -> bool| {
+        quotas
+            .iter()
+            .filter(|q| of(q))
+            .map(|q| format!("{} ({} of {})", q.database, bytes(q.used), bytes(q.limit.unwrap_or(0))))
+            .collect::<Vec<_>>()
+    };
+    let (full, close) = (named(DatabaseQuota::is_full), named(DatabaseQuota::is_close));
+    let mut warnings = column![].spacing(6);
+    if !full.is_empty() {
+        let refused: u64 = quotas.iter().filter(|q| q.is_full()).map(|q| q.refused).sum();
+        warnings = warnings.push(banner(
+            theme::BAD,
+            if full.len() == 1 { "A DATABASE IS AT ITS STORAGE LIMIT" } else { "DATABASES ARE AT THEIR STORAGE LIMIT" },
+            format!(
+                "{}. Its writes are refused with 53100, {} since the server started. Reads, DELETE, TRUNCATE, DROP and \
+                 VACUUM go on: DELETE and then VACUUM give space back, or the limit has to be raised.",
+                full.join(", "),
+                count(refused)
+            ),
+        ));
+    }
+    if !close.is_empty() {
+        warnings = warnings.push(banner(
+            theme::WARN,
+            "CLOSE TO THE STORAGE LIMIT",
+            format!("{}. At the limit, writes are refused.", close.join(", ")),
+        ));
+    }
+    if full.is_empty() && close.is_empty() { Space::new().into() } else { warnings.into() }
+}
+
+fn quota_list<'a>(studio: &'a Studio, quotas: &'a [DatabaseQuota]) -> Element<'a, Message> {
+    use super::{GridColumn, ListRow, SortKey};
+    let rows: Vec<ListRow> = quotas
+        .iter()
+        .map(|q| {
+            let colour = if q.is_full() {
+                theme::BAD
+            } else if q.is_close() {
+                theme::WARN
+            } else {
+                theme::TEXT_DIM
+            };
+            let share = q.share();
+            let state = if q.is_full() { "FULL: writes refused".to_string() } else { q.state.to_uppercase() };
+            let limit = q.limit.map_or_else(|| "none".to_string(), bytes);
+            ListRow {
+                cells: vec![
+                    (q.database.clone(), theme::TEXT, SortKey::text(&q.database)),
+                    (bytes(q.used), theme::TEXT, SortKey::number(q.used as f64)),
+                    (limit, theme::TEXT_DIM, q.limit.map_or(SortKey::Empty, |n| SortKey::number(n as f64))),
+                    (
+                        share.map_or_else(String::new, |s| format!("{:.0}%", s * 100.0)),
+                        colour,
+                        share.map_or(SortKey::Empty, SortKey::number),
+                    ),
+                    (state.clone(), colour, SortKey::text(&state)),
+                    (count(q.refused), if q.refused > 0 { theme::WARN } else { theme::TEXT_FAINT }, SortKey::number(q.refused as f64)),
+                ],
+                press: None,
+                active: false,
+            }
+        })
+        .collect();
+    let columns = vec![
+        GridColumn::new("database", "DATABASE", 240.0),
+        GridColumn::new("used", "USED", 110.0).right(),
+        GridColumn::new("limit", "LIMIT", 110.0).right(),
+        GridColumn::new("share", "OF LIMIT", 90.0).right(),
+        GridColumn::new("state", "STATE", 200.0),
+        GridColumn::new("refused", "REFUSED WRITES", 140.0).right(),
+    ];
+    let height = 26.0 + rows.len().min(10) as f32 * super::ROW_HEIGHT + super::BAR;
+    container(
+        column![
+            section_label("STORAGE LIMITS PER DATABASE"),
+            container(super::list_grid(studio, "storage:quotas", columns, rows, "")).height(Length::Fixed(height)),
+            container(
+                text("Tables, indexes and dead rows count; the write-ahead log does not. On a cluster the limit is for each shard.")
+                    .size(10)
+                    .color(theme::TEXT_FAINT)
+            )
+            .padding([4, 8]),
+        ]
+        .spacing(2),
+    )
+    .width(Fill)
+    .style(theme::panel)
     .into()
 }
 

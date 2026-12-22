@@ -509,7 +509,8 @@ fn shapes<'a>(
 
     let layout = super::GridLayout::new(studio, "activity:shapes");
     // Columns the server does not have are left out, not drawn as dashes.
-    let says_why = shapes.iter().any(|shape| shape.last_error.is_some());
+    // A server says "no error" with an empty text as well as with none.
+    let says_why = shapes.iter().any(|shape| shape.last_error.as_deref().is_some_and(|e| !e.is_empty()));
     let built = worth(shapes.iter().map(|s| s.materialised), |v| v.unwrap_or(0) == 0);
     let wanted = [
         true,
@@ -528,7 +529,7 @@ fn shapes<'a>(
     let columns = keep(vec![
         super::GridColumn::new("calls", "CALLS", 84.0).right(),
         super::GridColumn::new("total", "TOTAL", 92.0).right(),
-        super::GridColumn::new("statement", "STATEMENT", 620.0).flex(220.0),
+        super::GridColumn::new("statement", "STATEMENT", 620.0).flex(180.0),
         super::GridColumn::new("mean", "MEAN", 92.0).right(),
         super::GridColumn::new("max", "LONGEST", 92.0).right(),
         super::GridColumn::new("rows", "ROWS", 92.0).right(),
@@ -537,7 +538,7 @@ fn shapes<'a>(
         super::GridColumn::new("built_ms", "BUILT IN", 96.0).right(),
         super::GridColumn::new("errors", "ERRORS", 84.0).right(),
         super::GridColumn::new("sqlstate", "SQLSTATE", 84.0),
-        super::GridColumn::new("last_error", "LAST ERROR", 420.0).flex(160.0),
+        super::GridColumn::new("last_error", "LAST ERROR", 420.0).flex(120.0),
     ], &wanted);
     let widths = super::fitted_widths(&layout, &columns, room);
     let total = super::grid_total(&widths);

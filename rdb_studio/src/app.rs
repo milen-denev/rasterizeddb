@@ -218,6 +218,8 @@ pub struct Studio {
     // --- backups
     /// Everything the backup page reads, or `None` before the first load.
     pub backup: Option<BackupSnapshot>,
+    /// `SHOW DATABASE QUOTA`; `None` from a server without storage limits.
+    pub quota: Option<Vec<DatabaseQuota>>,
 
     // --- importing another database
     pub import: dialect::ImportRequest,
@@ -302,6 +304,9 @@ pub struct Studio {
     pub restore_snapshot: String,
     pub restore_lsn: String,
     pub restore_time: String,
+    pub restore_mark: String,
+    /// The name typed for a backup mark to take.
+    pub mark_name: String,
     pub restore_running: bool,
     pub restore_report: Option<RestoreReport>,
     /// Why the last restore failed; it stays on the page.
@@ -1380,6 +1385,13 @@ pub enum Message {
     RestoreSnapshot(String),
     RestoreLsn(String),
     RestoreTime(String),
+    RestoreMark(String),
+    MarkName(String),
+    TakeMark,
+    DropMark(String),
+    /// Aims the restore form at a mark.
+    UseMark(String),
+    QuotaLoaded(Option<Vec<DatabaseQuota>>),
     RunRestore,
     RestoreFinished(String, Duration, Result<Grid, String>),
     /// `VERIFY BACKUP` of the target the restore form describes.
@@ -1459,6 +1471,10 @@ pub enum Message {
     BrokerRead(String),
     /// POP a queue: takes and acknowledges what it shows.
     BrokerPop(String),
+    /// A topic's `SELECT`, into an editor tab.
+    BrokerSelect(String),
+    /// The publish form's statement in a transaction, into an editor tab.
+    BrokerInTransaction,
     BrokerPartitions(String),
     /// A READ, POP or SHOW PARTITIONS answered: its statement and rows.
     BrokerBrowseLoaded(String, Result<Grid, String>),
@@ -2088,6 +2104,9 @@ impl Studio {
             restore_snapshot: String::new(),
             restore_lsn: String::new(),
             restore_time: String::new(),
+            restore_mark: String::new(),
+            mark_name: String::new(),
+            quota: None,
             restore_running: false,
             restore_report: None,
             restore_error: None,
@@ -2133,8 +2152,8 @@ impl Studio {
     /// nobody is looking at.
     pub fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![iced::window::resize_events().map(|(_, size)| Message::Resized(size.width))];
-        // A rebalance running: its status every two seconds.
-        if self.session.is_some() && self.tab == Tab::Shards && self.shards.as_ref().is_some_and(ShardsSnapshot::rebalance_running) {
+        // A rebalance or a clone split running: its state every two seconds.
+        if self.session.is_some() && self.tab == Tab::Shards && self.shards.as_ref().is_some_and(ShardsSnapshot::is_moving) {
             subscriptions.push(iced::time::every(Duration::from_secs(2)).map(|_| Message::ReloadShards));
         }
         if self.session.is_some() && self.live && self.tab == Tab::Dashboard {
@@ -2604,6 +2623,8 @@ impl Studio {
                     // must not be, since the whole point of opening it is
                     // usually that something has gone wrong.
                     Tab::Backup => self.load_backups(),
+                    // What is left of a limit is worth a look each time.
+                    Tab::Overview => self.load_quota(),
                     // And again, most of all here: this page is a list of what
                     // the server has just done, so a cached one is a list of
                     // what it had done when the tab was last open.
@@ -2617,7 +2638,7 @@ impl Studio {
                     Tab::Ledger => self.load_ledger(),
                     // And again: free space is the figure this page exists to
                     // report, and a cached one is worse than useless.
-                    Tab::Storage => self.load_storage(),
+                    Tab::Storage => Task::batch([self.load_storage(), self.load_quota()]),
                     // A list of databases, which other consoles make and drop.
                     Tab::Branches => self.load_branches(),
                     // Depths and backlogs move all the time.
@@ -2990,6 +3011,10 @@ impl Studio {
                 // of the backup system that the page explains far better than a
                 // red status line would, and none of them is a reason to stop
                 // showing the rest of the console.
+                // Taken: the box is for the next one.
+                if snapshot.mark(self.mark_name.trim()).is_some() {
+                    self.mark_name.clear();
+                }
                 self.backup = Some(*snapshot);
                 Task::none()
             }
@@ -3025,6 +3050,64 @@ impl Studio {
                 Task::none()
             }
             Message::RestoreTime(v) => { self.restore_time = v; Task::none() }
+            Message::RestoreMark(v) => { self.restore_mark = v; Task::none() }
+            Message::MarkName(v) => { self.mark_name = v; Task::none() }
+            Message::UseMark(name) => {
+                self.restore_kind = RestoreKind::Mark;
+                self.restore_mark = name;
+                Task::none()
+            }
+            Message::TakeMark => {
+                let statement = match dialect::take_mark_sql(&self.mark_name) {
+                    Ok(sql) => sql,
+                    Err(e) => {
+                        self.status = Status::Failed(e);
+                        return Task::none();
+                    }
+                };
+                self.modal = Some(Modal::Confirm {
+                    title: "Take a backup mark".to_string(),
+                    body: format!(
+                        "This names the present point of every database on this server \"{}\", and archives the \
+                         log up to it. A restore can then stop there exactly.\n\nThe bucket keeps the snapshot and \
+                         the log bundles the mark needs until the mark is dropped, whatever the retention says.\n\n\
+                         A server older than 1.2.10 that archives to the same prefix removes the marks.",
+                        self.mark_name.trim()
+                    ),
+                    statement,
+                    refresh: Refresh::Backups,
+                });
+                Task::none()
+            }
+            Message::DropMark(name) => {
+                let statement = match dialect::drop_mark_sql(&name) {
+                    Ok(sql) => sql,
+                    Err(e) => {
+                        self.status = Status::Failed(e);
+                        return Task::none();
+                    }
+                };
+                let shard = self.backup.as_ref().and_then(|b| b.mark(&name)).and_then(|m| m.shard);
+                let mut body = format!(
+                    "Nothing can be restored to the mark \"{name}\" by name after this. The snapshot and log it \
+                     kept are deleted when the retention next runs, unless something else needs them. The \
+                     database itself is not touched."
+                );
+                if let Some(shard) = shard {
+                    body.push_str(&format!(
+                        "\n\nThis drops shard {shard}'s part only. The cluster can then no longer be restored to the \
+                         mark. `rdb-shard drop-mark` drops it on every shard."
+                    ));
+                }
+                self.modal = Some(Modal::Confirm {
+                    title: "Drop a backup mark".to_string(),
+                    body,
+                    statement,
+                    refresh: Refresh::Backups,
+                });
+                Task::none()
+            }
+            Message::QuotaLoaded(quota) => { self.quota = quota; Task::none() }
             Message::RunRestore => self.confirm_restore(),
             Message::RunVerifyBackup => {
                 let Some(session) = self.session.clone() else { return Task::none() };
@@ -3557,6 +3640,26 @@ impl Studio {
             },
             Message::BrokerPop(queue) => match dialect::broker_pop_sql(&queue, &self.broker_read.limit) {
                 Ok(sql) => self.broker_browse(format!("{} (POPPED: taken and acknowledged)", queue.to_uppercase()), sql),
+                Err(e) => {
+                    self.status = Status::Failed(e);
+                    Task::none()
+                }
+            },
+            Message::BrokerSelect(topic) => match dialect::broker_select_sql(&topic, &self.broker_read) {
+                Ok(sql) => {
+                    self.open_doc(Some(topic), None, &sql);
+                    self.step(Message::SelectTab(Tab::Query))
+                }
+                Err(e) => {
+                    self.status = Status::Failed(e);
+                    Task::none()
+                }
+            },
+            Message::BrokerInTransaction => match dialect::broker_transaction_sql(&self.broker_publish) {
+                Ok(sql) => {
+                    self.open_doc(None, None, &sql);
+                    self.step(Message::SelectTab(Tab::Query))
+                }
                 Err(e) => {
                     self.status = Status::Failed(e);
                     Task::none()
@@ -5200,7 +5303,19 @@ impl Studio {
             self.load_backups(),
             self.load_replication(),
             self.load_storage(),
+            self.load_quota(),
         ])
+    }
+
+    /// The database's storage limit. Not part of the storage page's own
+    /// answer: that one is refused to a tenant's login, whose limit it is.
+    fn load_quota(&self) -> Task<Message> {
+        let Some(session) = self.session.clone() else { return Task::none() };
+        let Some(sql) = dialect::database_quota_sql(session.flavor) else { return Task::none() };
+        Task::perform(
+            async move { session.query(sql).await.ok().and_then(|grid| dialect::parse_database_quota(&grid)) },
+            Message::QuotaLoaded,
+        )
     }
 
     /// Runs an import, or a preview of one.
@@ -5311,6 +5426,7 @@ impl Studio {
     /// bindings in one task. A server that refuses the first has no broker.
     fn load_broker(&self) -> Task<Message> {
         let Some(session) = self.session.clone() else { return Task::none() };
+        let known = self.broker.as_ref().and_then(|b| b.selects);
         Task::perform(
             async move {
                 let topics = match session.query(dialect::BROKER_TOPICS_SQL).await {
@@ -5324,10 +5440,21 @@ impl Studio {
                 let bindings = read(session.query(dialect::BROKER_BINDINGS_SQL).await);
                 // Refused by a server without broker permissions: no grants.
                 let grants = read(session.query(dialect::BROKER_GRANTS_SQL).await);
+                let topics = dialect::parse_broker_topics(&topics);
+                // Asked once, of a topic there is. A refusal for want of a
+                // grant comes from a server that has the function.
+                let selects = match (known, topics.first()) {
+                    (None, Some(topic)) => {
+                        let asked = session.query(&dialect::broker_select_probe_sql(&topic.name)).await;
+                        Some(asked.map_or_else(|e| dialect::refused_to_login(&e), |_| true))
+                    }
+                    (known, _) => known,
+                };
                 Box::new(BrokerSnapshot {
                     supported: true,
                     refusal: String::new(),
-                    topics: dialect::parse_broker_topics(&topics),
+                    topics,
+                    selects,
                     queues: dialect::parse_broker_queues(&queues),
                     subscriptions: dialect::parse_broker_subscriptions(&subscriptions),
                     exchanges: dialect::parse_broker_exchanges(&exchanges),
@@ -5430,6 +5557,15 @@ impl Studio {
                     }
                     if let Ok(grid) = session.query(dialect::SHOW_PREPARED_SQL).await {
                         snapshot.prepared = dialect::parse_prepared(&grid);
+                    }
+                    if let Ok(grid) = session.query(dialect::SHOW_SHARD_MEMBERS_SQL).await {
+                        snapshot.members = dialect::parse_shard_members(&grid);
+                    }
+                    if let Ok(grid) = session.query(dialect::SHOW_SHARD_SPLIT_SQL).await {
+                        snapshot.split = dialect::parse_shard_split(&grid);
+                    }
+                    if let Ok(grid) = session.query(dialect::SHOW_SHARD_CLOCK_SQL).await {
+                        snapshot.clock = dialect::parse_shard_clock(&grid);
                     }
                 }
                 Box::new(snapshot)
@@ -5598,8 +5734,14 @@ impl Studio {
                     Some(sql) => session.query(&sql).await.map(|g| dialect::parse_backups(&g)),
                     None => Ok(Vec::new()),
                 };
+                let marks = if flavor == Flavor::Rasterized && catalogue.is_ok() {
+                    let answer = session.query(dialect::BACKUP_MARKS_SQL).await;
+                    answer.ok().and_then(|grid| dialect::parse_backup_marks(&grid))
+                } else {
+                    None
+                };
 
-                Box::new(BackupSnapshot { status, status_supported, catalogue })
+                Box::new(BackupSnapshot { status, status_supported, catalogue, marks })
             },
             Message::BackupLoaded,
         )
@@ -5640,8 +5782,9 @@ impl Studio {
                     "This keeps the newest {retained} snapshots and permanently deletes the rest \
                      from the bucket, along with the log bundles only they needed.\n\n\
                      {older} snapshot{} would go. Objects deleted from S3 are not recoverable, and \
-                     any point-in-time target that depended on them stops being reachable.",
-                    if older == 1 { "" } else { "s" }
+                     any point-in-time target that depended on them stops being reachable.{}",
+                    if older == 1 { "" } else { "s" },
+                    self.marks_kept()
                 )
             };
 
@@ -5675,8 +5818,9 @@ impl Studio {
                      Nothing is deleted unless the new snapshot succeeds, so a rollover that \
                      fails leaves the current backup untouched. Afterwards the bucket holds \
                      one self-contained backup, and point-in-time targets before it stop \
-                     being reachable.",
-                    if segments == 1 { "" } else { "s" }
+                     being reachable.{}",
+                    if segments == 1 { "" } else { "s" },
+                    self.marks_kept()
                 ),
                 statement: action.sql().to_string(),
                 refresh: Refresh::Backups,
@@ -5709,7 +5853,39 @@ impl Studio {
             // from the dialog at the same moment.
             RestoreKind::Lsn => RestoreTarget::Lsn(self.restore_lsn.trim().parse().unwrap_or(0)),
             RestoreKind::Time => RestoreTarget::Time(self.restore_time.clone()),
+            RestoreKind::Mark => RestoreTarget::Mark(self.restore_mark.clone()),
         }
+    }
+
+    /// For what deletes backups: the marks hold on to theirs.
+    fn marks_kept(&self) -> String {
+        match self.backup.as_ref().and_then(|b| b.marks.as_ref()).map_or(0, Vec::len) {
+            0 => String::new(),
+            1 => "\n\nWhat the backup mark needs stays until the mark is dropped.".to_string(),
+            n => format!("\n\nWhat the {n} backup marks need stays until they are dropped."),
+        }
+    }
+
+    /// What a restore to a mark has to say beyond any other: whether it can
+    /// be done, and that one shard is not the cluster.
+    fn mark_warning(&self, name: &str) -> String {
+        let Some(mark) = self.backup.as_ref().and_then(|b| b.mark(name.trim())) else {
+            return format!("\n\nThe catalogue on this page lists no mark \"{}\".", name.trim());
+        };
+        let mut said = format!("\n\nThe mark was taken at {}.", mark.taken_at);
+        if !mark.restorable {
+            said.push_str(
+                " The server says no snapshot can be restored to it: there is none from before it, or its log is \
+                 not archived yet.",
+            );
+        }
+        if let Some(shard) = mark.shard {
+            said.push_str(&format!(
+                "\n\nIt is shard {shard}'s part of a cluster's mark. A copy of one shard is good for looking at; the \
+                 whole cluster is restored with `rdb-shard restore --mark`."
+            ));
+        }
+        said
     }
 
     fn confirm_restore(&mut self) -> Task<Message> {
@@ -5740,6 +5916,9 @@ impl Studio {
                  before that instant. An older one cuts at the end of the last log bundle \
                  archived by then, which can land earlier than you asked.",
             );
+        }
+        if let RestoreTarget::Mark(name) = &target {
+            body.push_str(&self.mark_warning(name));
         }
         body.push_str("\n\nThe running database is not touched.");
 
@@ -6027,6 +6206,9 @@ impl Studio {
         self.roles.clear();
         self.flavor_warning = None;
         self.backup = None;
+        self.quota = None;
+        self.mark_name.clear();
+        self.restore_mark.clear();
         self.activity = None;
         self.activity_picked = None;
         self.columnar = None;
