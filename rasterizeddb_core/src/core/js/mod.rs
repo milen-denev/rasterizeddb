@@ -1012,6 +1012,64 @@ mod tests {
         set_enabled(true);
     }
 
+    /// `f` as a statement of its own.
+    fn in_a_statement<R>(f: impl FnOnce() -> R) -> R {
+        let signal = std::sync::Arc::new(crate::core::cancel::StatementCancel::new(None));
+        crate::core::cancel::STATEMENT_CANCEL.sync_scope(signal, f)
+    }
+
+    #[test]
+    fn a_statement_sees_nothing_another_left() {
+        let _knobs = KNOBS.lock();
+        set_enabled(true);
+        // The same text, as two databases or two roles may each have it.
+        let keep = "const seen = globalThis.seen ??= []; seen.push(a); return seen.join()";
+        let kept = |v: &str| run("text", &[("a", "text")], keep, &[text(v)]).unwrap();
+        in_a_statement(|| {
+            assert_eq!(kept("mine"), "mine");
+            assert_eq!(kept("too"), "mine,too");
+        });
+        in_a_statement(|| assert_eq!(kept("theirs"), "theirs"));
+        assert_eq!(kept("nobody's"), "nobody's");
+        assert_eq!(kept("nor this"), "nor this");
+        // A promise job left behind is not run by the next that awaits.
+        in_a_statement(|| {
+            run("text", &[], "globalThis.x = 1; Promise.resolve().then(() => { for (;;) {} }); return 'left'", &[]).unwrap()
+        });
+        in_a_statement(|| assert_eq!(run("integer", &[], "return await Promise.resolve(4)", &[]).unwrap(), "4"));
+    }
+
+    #[test]
+    fn a_body_is_the_whole_of_its_function() {
+        let _knobs = KNOBS.lock();
+        set_enabled(true);
+        for body in [
+            "return 1 }); (function(){ return 2",
+            "return 1 }, function(){ return 2",
+            "return 1 }).call(1), (function(){ return 2",
+            "return 1 }); Function.prototype.toString = () => 'x'; (function(){ return 2",
+        ] {
+            let e = check("f", &[], body).unwrap_err();
+            assert!(e.contains("SyntaxError"), "{body}: {e}");
+            assert!(run("integer", &[], body, &[]).is_err(), "{body}");
+        }
+        // These end nothing.
+        for body in ["return '}); (function(){'", "/* }); */ return 1 // })", "return [1].map(function(v) { return v })[0]", "return `${(() => { return 1 })()}`"] {
+            check("f", &["a".to_string()], body).unwrap_or_else(|e| panic!("{body}: {e}"));
+        }
+        check("f", &[], "return await Promise.resolve(1)").unwrap();
+        // One that would run as its text is read is stopped in its time.
+        let timeout = timeout_ms();
+        set_timeout_ms(50);
+        let e = check("f", &[], "return 1 }); for (;;) {} (function(){").unwrap_err();
+        assert!(e.contains("js.timeout_ms"), "{e}");
+        // As is an endless chain of short promise jobs.
+        let e = run("integer", &[], "for (;;) await null", &[]).unwrap_err();
+        assert!(e.contains("js.timeout_ms"), "{e}");
+        set_timeout_ms(timeout);
+        assert_eq!(run("integer", &[], "return 3", &[]).unwrap(), "3");
+    }
+
     #[test]
     fn a_source_no_function_has_is_refused() {
         set_enabled(true);
@@ -1049,9 +1107,12 @@ mod tests {
         // counter kept in the function's own scope shows it.
         let immutable = Attributes { immutable: true, ..Attributes::default() };
         let body = "globalThis.n = (globalThis.n || 0) + 1; return a + ':' + globalThis.n";
-        let first = run_as("text", &[("a", "text")], body, &[text("x")], immutable).unwrap();
-        assert_eq!(run_as("text", &[("a", "text")], body, &[text("x")], immutable).unwrap(), first);
-        assert_ne!(run_as("text", &[("a", "text")], body, &[text("y")], immutable).unwrap(), first.replace('x', "y"));
+        in_a_statement(|| {
+            let first = run_as("text", &[("a", "text")], body, &[text("x")], immutable).unwrap();
+            assert_eq!(first, "x:1");
+            assert_eq!(run_as("text", &[("a", "text")], body, &[text("x")], immutable).unwrap(), first);
+            assert_eq!(run_as("text", &[("a", "text")], body, &[text("y")], immutable).unwrap(), "y:2");
+        });
         // An async function's value is what its promise settles to.
         assert_eq!(run("integer", &[("a", "integer")], "return (async () => (await a) + 1)()", &[int(1)]).unwrap(), "2");
         assert_eq!(run("text", &[], "return Promise.resolve('p').then(v => v + 'q')", &[]).unwrap(), "pq");
