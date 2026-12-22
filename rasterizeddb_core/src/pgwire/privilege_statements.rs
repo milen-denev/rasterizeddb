@@ -260,6 +260,16 @@ async fn set_companion(
     }
 }
 
+/// `role` as a statement names it, `CURRENT_USER`, `CURRENT_ROLE` and
+/// `SESSION_USER` as the roles they are.
+fn named_role(state: &SessionState, role: String) -> String {
+    match role.as_str() {
+        "current_user" | "current_role" => state.principal.name.clone(),
+        "session_user" => state.session_user.as_ref().unwrap_or(&state.principal).name.clone(),
+        _ => role,
+    }
+}
+
 async fn role_exists(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> bool {
     name == "public" || crate::auth::lookup_role_in(database, name, tx).await.is_some()
 }
@@ -653,6 +663,7 @@ where
                 Ok("ALTER DEFAULT PRIVILEGES")
             }
             PrivilegeStatement::OwnerTo { mut relation, owner, tag } => {
+                let owner = named_role(state, owner);
                 // A database keeps its owner in its own ACL.
                 let of_database = match relation.strip_prefix(privileges::DATABASE_KEY).and_then(|r| r.strip_prefix(':')) {
                     Some(name) if name != database.name => {
@@ -667,18 +678,22 @@ where
                 let broker_object = broker_object_exists(database, &relation);
                 // `topic orders`, `exchange events`, or `table t`.
                 let schema = relation == privileges::SCHEMA_KEY;
+                // Found by `alter_objects`, which sends it here.
+                let routine = matches!(tag, "ALTER FUNCTION" | "ALTER PROCEDURE" | "ALTER ROUTINE");
                 let shown = match relation.strip_prefix('@').and_then(|k| k.split_once(':')) {
-                    Some((kind, name)) if broker_object.is_some() || schema => format!("{kind} {name}"),
+                    Some((kind, name)) if broker_object.is_some() || schema || routine => format!("{kind} {name}"),
                     _ if of_database => format!("database {}", database.name),
                     _ => format!("table {relation}"),
                 };
                 if broker_object == Some(false) {
                     return Err(fail("42704", format!("{shown} does not exist")));
                 }
-                if broker_object.is_none() && !schema && !of_database && !relation_exists(database, &relation, tx).await {
+                if broker_object.is_none() && !schema && !of_database && !routine && !relation_exists(database, &relation, tx).await {
                     return Err(fail("42P01", format!("relation \"{relation}\" does not exist")));
                 }
-                if !role_exists(database, &owner, tx).await || owner == "public" {
+                // The session's own role is there, though the catalogue may
+                // not list it (a database without roles).
+                if (owner != me && !role_exists(database, &owner, tx).await) || owner == "public" {
                     return Err(fail("42704", format!("role \"{owner}\" does not exist")));
                 }
                 // The owner's, or a superuser's: a relation with no owner
@@ -747,6 +762,7 @@ where
                 })
             }
             PrivilegeStatement::ReassignOwned { from, to } => {
+                let (from, to) = (from.into_iter().map(|r| named_role(state, r)).collect::<Vec<_>>(), named_role(state, to));
                 if !role_exists(database, &to, tx).await {
                     return Err(fail("42704", format!("role \"{to}\" does not exist")));
                 }
@@ -844,7 +860,7 @@ pub(super) async fn schema_create_gate(database: &Arc<Database>, state: &Session
     }
     let rows = match privileges::load_shared(database, state.current_tx()).await {
         Ok(rows) => rows,
-        Err(e) => return Some(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
+        Err(e) => return Some(crate::core::rql::privileges::unreadable("privilege", &e.to_string())),
     };
     create_refusal(database, &rows, &state.principal.name, stmt)
 }
@@ -976,7 +992,7 @@ async fn check_reading(
     }
     let rows = match privileges::load_shared(database, tx).await {
         Ok(rows) => rows,
-        Err(e) => return Some(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
+        Err(e) => return Some(crate::core::rql::privileges::unreadable("privilege", &e.to_string())),
     };
     let with_own: Vec<AclRow>;
     let rows: &[AclRow] = if own.is_empty() {
@@ -1067,7 +1083,7 @@ async fn check_reading(
         }
         let view = match crate::core::rql::views::lookup(database, &r.name, tx).await {
             Ok(view) => view,
-            Err(e) => return Some(("42501", format!("permission denied: the view catalogue could not be read ({e})"))),
+            Err(e) => return Some(crate::core::rql::privileges::unreadable("view", &e.to_string())),
         };
         if !privileges::allows(&rows, me, &r.name, privilege)
             && (view.is_some() || !columns_suffice(database, &rows, me, &r.name, privilege, stmt, r.span.end))
@@ -1239,7 +1255,7 @@ pub(super) async fn object_ddl_gate(database: &Arc<Database>, state: &SessionSta
     let tx = state.current_tx();
     let rows = match privileges::load_shared(database, tx).await {
         Ok(rows) => rows,
-        Err(e) => return Some(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
+        Err(e) => return Some(crate::core::rql::privileges::unreadable("privilege", &e.to_string())),
     };
     let refusal = object_ddl_refusal(database, &rows, &state.principal.name, stmt, tx).await;
     if state.principal.may_administer() {
@@ -1448,7 +1464,7 @@ fn view_owner_refusal<'a>(
                     }
                 }
                 Ok(None) => {}
-                Err(e) => return Some(("42501", format!("permission denied: the view catalogue could not be read ({e})"))),
+                Err(e) => return Some(crate::core::rql::privileges::unreadable("view", &e.to_string())),
             }
         }
         None
@@ -1482,7 +1498,7 @@ pub(crate) async fn definer_refusal_of(
     }
     let rows = match privileges::load_shared(database, tx).await {
         Ok(rows) => rows,
-        Err(e) => return Some(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
+        Err(e) => return Some(crate::core::rql::privileges::unreadable("privilege", &e.to_string())),
     };
     if !rows.iter().any(|r| r.privilege == privileges::DEFINER) {
         return None;
@@ -1503,7 +1519,7 @@ pub(crate) async fn definer_refusal_of(
         }
         let routines = match functions::load(database, Some(&name), tx).await {
             Ok(r) => r,
-            Err(e) => return Some(("42501", format!("permission denied: the routine catalogue could not be read ({e})"))),
+            Err(e) => return Some(crate::core::rql::privileges::unreadable("routine", &e.to_string())),
         };
         for routine in routines {
             let body = match functions::inline_calls(database, &routine.body, tx, Some(owner), false).await {
@@ -1529,7 +1545,7 @@ pub(crate) async fn definer_refusal_of(
                         }
                     }
                     Ok(None) => {}
-                    Err(e) => return Some(("42501", format!("permission denied: the view catalogue could not be read ({e})"))),
+                    Err(e) => return Some(crate::core::rql::privileges::unreadable("view", &e.to_string())),
                 }
             }
         }
@@ -1547,7 +1563,7 @@ pub(super) async fn require_view_owner(database: &Arc<Database>, state: &Session
     let tx = state.current_tx();
     let rows = match privileges::load_shared(database, tx).await {
         Ok(rows) => rows,
-        Err(e) => return Some(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
+        Err(e) => return Some(crate::core::rql::privileges::unreadable("privilege", &e.to_string())),
     };
     for name in names {
         match crate::core::rql::views::lookup(database, name, tx).await {
@@ -1555,7 +1571,7 @@ pub(super) async fn require_view_owner(database: &Arc<Database>, state: &Session
                 return Some(("42501", format!("must be owner of view {name}")));
             }
             Ok(_) => {}
-            Err(e) => return Some(("42501", format!("permission denied: the view catalogue could not be read ({e})"))),
+            Err(e) => return Some(crate::core::rql::privileges::unreadable("view", &e.to_string())),
         }
     }
     None

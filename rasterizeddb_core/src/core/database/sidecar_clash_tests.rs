@@ -491,6 +491,9 @@ const NOT_TABLE_FILES: &[(&str, &str)] = &[
     ("core/mock_table.rs", "bench mock, never on disk"),
     // A test provider rooted in a `TempDir` of its own, under `TEMP.db`.
     ("core/storage_providers/mock_file_sync.rs", "test provider in its own TempDir"),
+    // MySQL's own table of grants, `db` in the schema `mysql`: answered from
+    // the roles, never a file.
+    ("mysql/conn/system_views.rs", "the name of a MySQL system table"),
 ];
 
 /// Whether `attrs` mark an item as test-only: `#[test]`, `#[tokio::test]`

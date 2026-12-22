@@ -311,3 +311,35 @@ async fn native_date_time_and_inet_types_bind() {
         assert_eq!(row.get::<_, std::net::IpAddr>(2), ip);
     }
 }
+
+/// A bound value keeps its fractional type in a division, as PostgreSQL's
+/// does: 7 sent as a numeric, or cast to one or to a float, over 2 is 3.5 in
+/// an item, in a condition and in what a write stores. Eight runs of each,
+/// so a statement answered from its kept parse is read too.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_whole_number_of_a_fractional_type_divides_as_one() {
+    let server = TestServer::start().await.expect("server");
+    let db = tp(&server).await;
+    db.batch_execute("CREATE TABLE fdiv (id int PRIMARY KEY, f float8, n numeric); INSERT INTO fdiv VALUES (1, 3.4, 3.4), (2, 3.5, 3.5), (3, 3.2, 3.2)")
+        .await
+        .unwrap();
+    // A numeric 7: one digit of weight 0, positive, no decimals.
+    let seven = Raw(vec![0, 1, 0, 0, 0, 0, 0, 0, 0, 7]);
+    let item = db.prepare("SELECT ($1::numeric / 2)::float8").await.unwrap();
+    let nested = db.prepare("SELECT ((coalesce($1::numeric, 0) + 0) / 2)::float8").await.unwrap();
+    let below = db.prepare("SELECT id FROM fdiv WHERE n < $1::numeric / 2 ORDER BY id").await.unwrap();
+    let float = db.prepare("SELECT $1::float8 / 2").await.unwrap();
+    let float_below = db.prepare("SELECT id FROM fdiv WHERE f < $1::float8 / 2 ORDER BY id").await.unwrap();
+    for run in 0..8 {
+        assert_eq!(db.query_one(&item, &[&seven]).await.unwrap().get::<_, f64>(0), 3.5, "run {run}");
+        assert_eq!(db.query_one(&nested, &[&seven]).await.unwrap().get::<_, f64>(0), 3.5, "run {run}");
+        assert_eq!(db.query_one(&float, &[&7f64]).await.unwrap().get::<_, f64>(0), 3.5, "run {run}");
+        for rows in [db.query(&below, &[&seven]).await.unwrap(), db.query(&float_below, &[&7f64]).await.unwrap()] {
+            assert_eq!(rows.iter().map(|r| r.get::<_, i32>(0)).collect::<Vec<_>>(), [1, 3], "run {run}");
+        }
+    }
+    let stored = db.query_one("UPDATE fdiv SET n = $1::numeric / 2 WHERE id = 3 RETURNING n::float8", &[&seven]).await.unwrap();
+    assert_eq!(stored.get::<_, f64>(0), 3.5);
+    let stored = db.query_one("INSERT INTO fdiv VALUES (4, 0, $1::numeric / 2) RETURNING n::float8", &[&seven]).await.unwrap();
+    assert_eq!(stored.get::<_, f64>(0), 3.5);
+}

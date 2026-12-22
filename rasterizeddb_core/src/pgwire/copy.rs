@@ -870,15 +870,10 @@ where
         failure = Some((sqlstate_for(&e), e));
     }
     if own_block && state.transaction.is_some() {
-        let end = if failure.is_none() {
-            "COMMIT"
-        } else {
-            "ROLLBACK"
-        };
-        if let Err(e) = run_internal(database, state, end).await?
+        if let Err(e) = Box::pin(super::end_own_block(database, state, failure.is_none())).await
             && failure.is_none()
         {
-            failure = Some((sqlstate_for(&e), e));
+            failure = Some(e);
         }
     }
     // A columnar table's committed rows frozen into row groups now, so the
@@ -1034,11 +1029,10 @@ where
         result = Box::pin(select_into(database, state, query, &copy, &columns, &head, &real)).await?;
     }
     if own_block && state.transaction.is_some() {
-        let end = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
-        if let Err(e) = run_internal(database, state, end).await?
+        if let Err(e) = Box::pin(super::end_own_block(database, state, result.is_ok())).await
             && result.is_ok()
         {
-            result = Err((sqlstate_for(&e), e));
+            result = Err(e);
         }
     }
     match result {

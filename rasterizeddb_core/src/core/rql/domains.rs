@@ -22,8 +22,8 @@
 //! constraints; a column that declared `NOT NULL` itself carries an
 //! [`OWN_NOT_NULL`] marker so the domain's `DROP NOT NULL` leaves it.
 //!
-//! Not done (docs/postgres-compatibility.md): `pg_type` lists no domain; a
-//! domain column's `NOT NULL` reports the column's 23502 message.
+//! Not done (docs/postgres-compatibility.md): a domain column's `NOT NULL`
+//! reports the column's 23502 message.
 
 use std::sync::atomic::Ordering;
 

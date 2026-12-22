@@ -56,6 +56,7 @@ pub(crate) fn lex(sql: &[u8], mode: Mode) -> Result<Vec<Token>, LexError> {
     let mut i = 0usize;
     let n = sql.len();
     let mut space = false;
+    let mut binary = false;
     let mut params = 0usize;
     // Inside `/*! … */`: its closing `*/` is skipped, not lexed.
     let mut exec_comment = 0usize;
@@ -313,6 +314,7 @@ pub(crate) fn lex(sql: &[u8], mode: Mode) -> Result<Vec<Token>, LexError> {
                     {
                         i = j;
                         space = true;
+                        binary = word.eq_ignore_ascii_case("_binary");
                         continue;
                     }
                 }
@@ -328,7 +330,9 @@ pub(crate) fn lex(sql: &[u8], mode: Mode) -> Result<Vec<Token>, LexError> {
             tok,
             space,
             span: (start, i),
-            national: false,
+            // Here: written `_binary '…'`, the string's bytes rather than
+            // its text (a dump's BIT values).
+            national: std::mem::take(&mut binary),
         });
         space = false;
     }

@@ -209,6 +209,14 @@ impl AlterAction {
             AlterAction::RenameColumn { .. } => "RENAME COLUMN",
             AlterAction::ConstraintClause { .. } => "CONSTRAINT",
             AlterAction::RenameTable { .. } => "RENAME",
+            // Which sequence numbers it, and nothing in a row.
+            AlterAction::AlterColumn { detail, .. }
+                if ["SET GENERATED", "DROP IDENTITY"]
+                    .iter()
+                    .any(|w| detail.trim_start().get(..w.len()).is_some_and(|d| d.eq_ignore_ascii_case(w))) =>
+            {
+                "ALTER COLUMN IDENTITY"
+            }
             AlterAction::AlterColumn { .. } => "ALTER COLUMN",
             AlterAction::SetDefault { .. } => "SET DEFAULT",
             AlterAction::ValidateConstraint { .. } => "VALIDATE CONSTRAINT",

@@ -117,6 +117,8 @@ pub enum TypeStatement {
     AddValue { name: String, label: String, if_not_exists: bool, place: Option<(bool, String)> },
     Rename { name: String, to: String },
     RenameValue { name: String, from: String, to: String },
+    /// `OWNER TO role`: a type has no owner here, so nothing changes.
+    Owner { name: String },
 }
 
 /// Words of `sql` as a type statement reads them: identifiers folded
@@ -294,7 +296,11 @@ fn parse_words(w: &[String]) -> Result<TypeStatement, Refusal> {
         let to = literal(&w[at + 4]).ok_or_else(|| syntax(&w[at + 4]))?;
         return Ok(TypeStatement::RenameValue { name, from, to });
     }
-    Err(refusal("0A000", "ALTER TYPE supports ADD VALUE, RENAME TO and RENAME VALUE"))
+    // What `pg_dump` writes after each type.
+    if kw(w.get(at), "OWNER") && kw(w.get(at + 1), "TO") && w.len() == at + 3 {
+        return Ok(TypeStatement::Owner { name });
+    }
+    Err(refusal("0A000", "ALTER TYPE supports ADD VALUE, RENAME TO, RENAME VALUE and OWNER TO"))
 }
 
 /// Where a new label goes among `labels`.
@@ -463,7 +469,7 @@ pub fn enum_columns(database: &Database) -> Vec<(String, String, String)> {
 
 /// The type and column an enum constraint stands for: its name is
 /// `__enum_<type>__<column>` and its expression `<column> IN (…)`.
-fn constraint_parts(name: &str, expression: &str) -> Option<(String, String)> {
+pub(crate) fn constraint_parts(name: &str, expression: &str) -> Option<(String, String)> {
     let rest = name.strip_prefix(CONSTRAINT_PREFIX)?;
     let expr = expression.trim();
     let expr = expr.strip_prefix('(').and_then(|e| e.strip_suffix(')')).map(str::trim).unwrap_or(expr);
@@ -514,10 +520,19 @@ pub fn column_constraint(def: &EnumType, column: &str, array: bool) -> String {
 /// stored form; `None` when it names none. `tx` is the statement's, so a
 /// type created earlier in the block is seen.
 pub async fn rewrite(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Option<String>, Refusal> {
+    // The comments of dropped objects, before this statement can make one of
+    // the same name; and the functions that read comments, on every path a
+    // statement takes (`rql::comments`).
+    crate::core::rql::comments::sweep(database, sql, tx).await;
+    // The names a `regclass` cast could not place (`rql::reg_casts`).
+    let named = crate::core::rql::reg_casts::resolve(database, sql, tx).await?;
+    let sql = named.as_deref().unwrap_or(sql);
+    let with_comments = crate::core::rql::comments::rewrite(database, sql, tx).await;
+    let sql = with_comments.as_deref().unwrap_or(sql);
     // Domains first (`domains`): a domain over an enum is then the enum.
     let with_domains = crate::core::rql::domains::rewrite(database, sql, tx).await?;
     let sql_now = with_domains.as_deref().unwrap_or(sql);
-    Ok(rewrite_enums(database, sql_now, tx).await?.or(with_domains))
+    Ok(rewrite_enums(database, sql_now, tx).await?.or(with_domains).or(with_comments).or(named))
 }
 
 async fn rewrite_enums(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Option<String>, Refusal> {

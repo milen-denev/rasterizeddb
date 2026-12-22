@@ -367,7 +367,7 @@ pub(super) fn encode_cell_text(
             vc::format_timestamp_us_into(i64::from_le_bytes(raw), out);
             // A `timestamp` (without time zone) has no offset to show.
             if *db_type == DbType::DATETIME {
-                out.extend_from_slice(b"+00");
+                vc::push_utc_offset(out);
             }
             true
         }

@@ -1271,6 +1271,22 @@ pub fn retarget(statement: &str, from: &str, to: &str) -> String {
     out
 }
 
+/// An `ALTER TABLE … ADD GENERATED … AS IDENTITY (…)` without its options,
+/// which name the parent's sequence: a partition is given that afterwards.
+/// Any other statement as it is.
+pub fn without_identity_options(statement: &str) -> std::borrow::Cow<'_, str> {
+    let (toks, spans) = lock_set::tokens_spanned(statement);
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    if !kw(0, "ALTER") {
+        return statement.into();
+    }
+    let Some(open) = (1..toks.len()).find(|&i| toks[i] == Tok::Punct('(') && kw(i - 1, "IDENTITY")) else {
+        return statement.into();
+    };
+    let past = lock_set::past_parens(&toks, open);
+    format!("{}{}", &statement[..spans[open].start], &statement[spans[past - 1].end..]).into()
+}
+
 /// The name a partition `to` gives what its parent `from` calls `name` (an
 /// index, a constraint): the parent's own name at its front replaced
 /// (`events_pkey` is `e1_pkey`, as each table names its own), or `to` put

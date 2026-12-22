@@ -414,6 +414,65 @@ pub fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe as i64 - 719_468
 }
 
+/// A day (since 1970-01-01) as PostgreSQL writes it: `2024-02-29`, and with
+/// its era before Christ, `0044-03-15 BC`. The year before 1 AD is 1 BC, so
+/// the calendar's year 0 is `0001 BC`.
+pub fn format_day(days: i64) -> String {
+    let (y, m, d) = civil_from_days(days);
+    if y > 0 { format!("{y:04}-{m:02}-{d:02}") } else { format!("{:04}-{m:02}-{d:02} BC", 1 - y) }
+}
+
+/// A date's or timestamp's text without its era, and whether that is `BC`.
+/// The era ends the text or stands before the zone (`… 12:00:00+00 BC`,
+/// `… 12:00:00 BC+00`), so only the last bytes are read.
+pub(crate) fn split_era(text: &str) -> (std::borrow::Cow<'_, str>, bool) {
+    use std::borrow::Cow;
+    let bytes = text.as_bytes();
+    let from = bytes.len().saturating_sub(12);
+    let at = (from..bytes.len().saturating_sub(1)).rev().find(|&i| {
+        matches!((bytes[i], bytes[i + 1]), (b'B' | b'b', b'C' | b'c') | (b'A' | b'a', b'D' | b'd'))
+            && i > 0
+            && (bytes[i - 1] == b' ' || bytes[i - 1].is_ascii_digit())
+            && bytes.get(i + 2).is_none_or(|b| matches!(b, b' ' | b'+' | b'-' | b'Z' | b'z'))
+    });
+    let Some(at) = at else {
+        return (Cow::Borrowed(text), false);
+    };
+    let bc = bytes[at].eq_ignore_ascii_case(&b'B');
+    let (head, tail) = (text[..at].trim_end(), text[at + 2..].trim());
+    (if tail.is_empty() { Cow::Borrowed(head) } else { Cow::Owned(format!("{head}{tail}")) }, bc)
+}
+
+/// The calendar's year for a written year and era: 44 BC is -43. `None` for
+/// a year 0 or a negative one under `BC`, which PostgreSQL refuses too.
+pub(crate) fn year_of_era(year: i64, bc: bool) -> Option<i64> {
+    match (bc, year) {
+        (false, y) => Some(y),
+        (true, y) if y > 0 => Some(1 - y),
+        _ => None,
+    }
+}
+
+/// Appends a `timestamptz`'s `+00` to its rendered text, before the era as
+/// PostgreSQL writes it (`0044-03-15 12:00:00+00 BC`).
+#[inline]
+pub fn push_utc_offset(out: &mut Vec<u8>) {
+    if out.ends_with(b" BC") {
+        out.truncate(out.len() - 3);
+        out.extend_from_slice(b"+00 BC");
+    } else {
+        out.extend_from_slice(b"+00");
+    }
+}
+
+/// [`format_timestamp_us`] of a `timestamptz`, with its offset.
+pub fn format_timestamptz_us(us: i64) -> String {
+    let mut out = Vec::with_capacity(29);
+    format_timestamp_us_into(us, &mut out);
+    push_utc_offset(&mut out);
+    String::from_utf8(out).expect("a timestamp renders as ASCII")
+}
+
 /// Parses a timestamp into microseconds since the Unix epoch.
 ///
 /// Accepts the shapes a Postgres client actually emits: `YYYY-MM-DD`,
@@ -459,6 +518,8 @@ fn parse_timestamp(text: &str, apply_zone: bool) -> Option<i64> {
         return s.parse::<i64>().ok();
     }
 
+    let (text, bc) = split_era(s);
+    let s: &str = &text;
     let bytes = s.as_bytes();
 
     // Trailing zone designator. Scanning from the right stops the `-` of a
@@ -468,8 +529,9 @@ fn parse_timestamp(text: &str, apply_zone: bool) -> Option<i64> {
     if bytes.last() == Some(&b'Z') || bytes.last() == Some(&b'z') {
         body = &s[..s.len() - 1];
     } else if let Some(pos) = s.rfind(['+', '-']) {
-        // Only a separator that comes after the time part can be a zone.
-        let looks_like_zone = pos > 10;
+        // Only a `-` that comes after the time part can be a zone; a date has
+        // no `+`, so one after it is (`2026-01-01+02`: midnight in that zone).
+        let looks_like_zone = pos > 10 || (pos > 0 && bytes[pos] == b'+');
         if looks_like_zone {
             let (head, tail) = s.split_at(pos);
             let sign = if tail.starts_with('-') { -1 } else { 1 };
@@ -488,6 +550,10 @@ fn parse_timestamp(text: &str, apply_zone: bool) -> Option<i64> {
                     _ => return None,
                 },
             };
+            // PostgreSQL's furthest zone is 15:59 from Greenwich.
+            if !(0..=15).contains(&hh) || !(0..=59).contains(&mm) {
+                return None;
+            }
             offset_minutes = sign * (hh * 60 + mm);
             body = head;
         }
@@ -500,7 +566,7 @@ fn parse_timestamp(text: &str, apply_zone: bool) -> Option<i64> {
     };
 
     let mut date_iter = date_part.split('-');
-    let year: i64 = date_iter.next()?.parse().ok()?;
+    let year = year_of_era(date_iter.next()?.parse().ok()?, bc)?;
     let month: u32 = date_iter.next()?.parse().ok()?;
     let day: u32 = date_iter.next()?.parse().ok()?;
     if date_iter.next().is_some() || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
@@ -561,7 +627,8 @@ fn parse_timestamp(text: &str, apply_zone: bool) -> Option<i64> {
     }
     let days = days_from_civil(year, month, day);
     let secs = days * 86_400 + hour * 3_600 + minute * 60 + second;
-    Some((secs - offset_minutes * 60) * 1_000_000 + micros)
+    let us = (secs - offset_minutes * 60).checked_mul(1_000_000)?.checked_add(micros)?;
+    if bc { crate::core::pg_types::timestamp_in_range(us) } else { Some(us) }
 }
 
 /// Renders microseconds since the Unix epoch as `YYYY-MM-DD HH:MM:SS[.ffffff]`.
@@ -582,13 +649,15 @@ pub fn format_timestamp_us_into(us: i64, out: &mut Vec<u8>) {
     let tod = secs.rem_euclid(86_400) as usize;
     let (y, m, d) = civil_from_days(days);
 
-    if (0..=9999).contains(&y) {
+    // Year 0 of the calendar is 1 BC, and the era ends the text.
+    let bc = y <= 0;
+    let y = if bc { 1 - y } else { y };
+    if y <= 9999 {
         let y = y as usize;
         push_two(out, y / 100);
         push_two(out, y % 100);
     } else {
-        // `{:04}` counts a sign in the width: year -5 prints as `-005`.
-        out.extend_from_slice(format!("{:04}", y).as_bytes());
+        out.extend_from_slice(y.to_string().as_bytes());
     }
     out.push(b'-');
     push_two(out, m as usize);
@@ -609,6 +678,9 @@ pub fn format_timestamp_us_into(us: i64, out: &mut Vec<u8>) {
             out.pop();
         }
     }
+    if bc {
+        out.extend_from_slice(b" BC");
+    }
 }
 
 #[cfg(test)]
@@ -618,6 +690,8 @@ fn format_timestamp_us_legacy(us: i64) -> String {
     let days = secs.div_euclid(86_400);
     let tod = secs.rem_euclid(86_400);
     let (y, m, d) = civil_from_days(days);
+    // Before Christ: the year of the era, and the era at the end.
+    let (y, era) = if y > 0 { (y, "") } else { (1 - y, " BC") };
 
     let base = format!(
         "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
@@ -630,13 +704,13 @@ fn format_timestamp_us_legacy(us: i64) -> String {
     );
 
     if frac == 0 {
-        base
+        base + era
     } else {
         let mut f = format!("{:06}", frac);
         while f.ends_with('0') {
             f.pop();
         }
-        format!("{}.{}", base, f)
+        format!("{}.{}{}", base, f, era)
     }
 }
 
@@ -3912,6 +3986,32 @@ mod tests {
         assert_eq!(parse_timestamp_us("2026-08-20 10:00:00-02").unwrap(), utc);
     }
 
+    /// A zone after a date alone: midnight there, as PostgreSQL reads it.
+    #[test]
+    fn a_date_with_a_zone_is_midnight_in_it() {
+        for (text, instant) in [
+            ("2026-01-01+00", "2026-01-01 00:00:00"),
+            ("2026-01-01+02", "2025-12-31 22:00:00"),
+            ("2026-01-01 +05:30", "2025-12-31 18:30:00"),
+            ("2026-01-01+0530", "2025-12-31 18:30:00"),
+            ("2026-01-01 -05", "2026-01-01 05:00:00"),
+            ("2026-1-1+15:59", "2025-12-31 08:01:00"),
+        ] {
+            assert_eq!(parse_timestamp_us(text), parse_timestamp_us(instant), "{text}");
+            assert!(parse_timestamp_us(text).is_some(), "{text}");
+        }
+        assert_eq!(parse_timestamp_local_us("2026-01-01+02"), parse_timestamp_us("2026-01-01"));
+        for text in ["2026-01-01-05:30", "2026-01-01-0530", "2026-01-01+16", "2026-01-01 10:00+16", "2026-01-01+15:60", "2026-01-01+"] {
+            assert_eq!(parse_timestamp_us(text), None, "{text}");
+        }
+        for text in ["2026-01-01+02", "2026-01-01+05:30", "2026-01-01Z"] {
+            assert_eq!(crate::core::pg_types::parse_date(text), crate::core::pg_types::parse_date("2026-01-01"), "{text}");
+        }
+        for text in ["2026-01-01+", "2026-01-01+zz", "2026-01-01ZZ"] {
+            assert_eq!(crate::core::pg_types::parse_date(text), None, "{text}");
+        }
+    }
+
     /// Each against PostgreSQL 17: `INSERT INTO t (v text) VALUES (<raw>)`
     /// then `SELECT v`.
     #[test]
@@ -4037,6 +4137,32 @@ mod tests {
         let us = parse_timestamp_us("1900-06-15 12:00:00").unwrap();
         assert!(us < 0);
         assert_eq!(format_timestamp_us(us), "1900-06-15 12:00:00");
+    }
+
+    /// PostgreSQL 17's texts. Mutation caught: ` BC` dropped by the reader
+    /// (4713 BC stored as the year 4713), left out by the writer, or written
+    /// before the offset.
+    #[test]
+    fn a_year_before_christ_keeps_its_era() {
+        use crate::core::pg_types::{format_date, parse_date};
+        for text in ["4714-11-24 BC", "4713-01-01 BC", "0044-03-15 BC", "0001-12-31 BC", "0001-01-01", "2024-02-29"] {
+            let days = parse_date(text).unwrap_or_else(|| panic!("{text}"));
+            assert_eq!(format_date(&days.to_be_bytes()).as_deref(), Some(text));
+        }
+        assert_eq!(parse_date("0001-01-01").unwrap() - parse_date("0001-12-31 BC").unwrap(), 1, "there is no year 0");
+        assert_eq!(parse_date("0044-03-15 12:00:00 bc"), parse_date("0044-03-15 BC"));
+        assert_eq!(parse_date("2024-02-29 AD"), parse_date("2024-02-29"));
+        assert_eq!(parse_date("0000-01-01 BC"), None);
+        assert_eq!(parse_date("4714-11-23 BC"), None, "PostgreSQL's first day is the 24th");
+        assert_eq!(parse_date("0001-02-29 BC").map(|_| ()), Some(()), "1 BC is a leap year");
+
+        let us = parse_timestamp_us("0044-03-15 12:30:00.5 BC").expect("a timestamp BC");
+        assert_eq!(format_timestamp_us(us), "0044-03-15 12:30:00.5 BC");
+        assert_eq!(format_timestamptz_us(us), "0044-03-15 12:30:00.5+00 BC");
+        for text in ["0044-03-15 12:30:00.5+00 BC", "0044-03-15 12:30:00.5 BC+00", "0044-03-15 14:30:00.5+02 BC"] {
+            assert_eq!(parse_timestamp_us(text), Some(us), "{text}");
+        }
+        assert_eq!(format_timestamptz_us(0), "1970-01-01 00:00:00+00");
     }
 
     #[test]

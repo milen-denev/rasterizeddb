@@ -492,7 +492,9 @@ pub(crate) const RENAMED_SUFFIXES: &[&str] = &[
     "_schema_COLMAN.db",
     // Derived: the filter rebuilds from the pointers and the sequence from
     // `load_id_sequence`, so a failure to copy either is recoverable. They are
-    // copied anyway because copying is cheaper than rebuilding.
+    // copied anyway because copying is cheaper than rebuilding, and because
+    // `_seq.db` also holds how far the table's `SERIAL` counters got
+    // (`row::table::serials`), which the rows left do not say.
     "_flt.db",
     "_seq.db",
     // Row checksums (`core::row_checksums`). Not derivable: a copy without
@@ -7160,9 +7162,10 @@ pub(crate) struct NativeConnection {
     activity: std::sync::OnceLock<crate::core::cancel::CancelRegistration>,
     /// Who is at the other end, for `client_addr`.
     peer: Option<std::net::SocketAddr>,
-    /// Whether its session holds a block, and its place among the listener's
+    /// Its session's mode, which says whether it holds a block
+    /// (`pgwire::native_block_open`), and its place among the listener's
     /// connections.
-    in_block: StdArc<std::sync::atomic::AtomicBool>,
+    mode: StdArc<std::sync::atomic::AtomicU8>,
     listed: Option<ListedConnection>,
 }
 
@@ -7269,7 +7272,7 @@ impl NativeConnection {
         }
         let database =
             resolve_native_database(self.context.catalog.as_deref(), &self.context.database, name)?;
-        let made = native_session_in(&self.context, database, self.principal(), self.multiplexed).with_block_flag(self.in_block.clone());
+        let made = native_session_in(&self.context, database, self.principal(), self.multiplexed).with_mode(self.mode.clone());
         let _ = self.session.set(made);
         Ok(self.session.get().expect("set just above"))
     }
@@ -7381,7 +7384,7 @@ pub(crate) fn gateway_native_connection(
         admission: tokio::sync::OnceCell::new(),
         activity: std::sync::OnceLock::new(),
         peer: None,
-        in_block: StdArc::default(),
+        mode: StdArc::default(),
         listed: None,
     });
     (context, connection)
@@ -7433,7 +7436,7 @@ impl DirectEndpoint {
             admission: tokio::sync::OnceCell::new(),
             activity: std::sync::OnceLock::new(),
             peer: None,
-            in_block: StdArc::default(),
+            mode: StdArc::default(),
             listed: None,
         });
         NativeDirect { context, connection }
@@ -7521,7 +7524,7 @@ fn open_native_session(
         admission: tokio::sync::OnceCell::new(),
         activity: std::sync::OnceLock::new(),
         peer: connection.peer.socket_addr(),
-        in_block: StdArc::default(),
+        mode: StdArc::default(),
         listed: None,
     }
 }
@@ -7536,7 +7539,7 @@ fn open_listed(
     closer: rastcp::server::ConnectionCloser,
 ) -> NativeConnection {
     let mut opened = open_native_session(context, principal, connection);
-    opened.listed = Some(open.add(opened.in_block.clone(), closer));
+    opened.listed = Some(open.add(opened.mode.clone(), closer));
     opened
 }
 
@@ -7545,21 +7548,21 @@ fn open_listed(
 #[derive(Default)]
 pub(crate) struct NativeConnections {
     next: std::sync::atomic::AtomicU64,
-    open: parking_lot::Mutex<std::collections::HashMap<u64, (StdArc<std::sync::atomic::AtomicBool>, rastcp::server::ConnectionCloser)>>,
+    open: parking_lot::Mutex<std::collections::HashMap<u64, (StdArc<std::sync::atomic::AtomicU8>, rastcp::server::ConnectionCloser)>>,
 }
 
 impl NativeConnections {
-    fn add(self: &StdArc<Self>, in_block: StdArc<std::sync::atomic::AtomicBool>, closer: rastcp::server::ConnectionCloser) -> ListedConnection {
+    fn add(self: &StdArc<Self>, mode: StdArc<std::sync::atomic::AtomicU8>, closer: rastcp::server::ConnectionCloser) -> ListedConnection {
         let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        self.open.lock().insert(id, (in_block, closer));
+        self.open.lock().insert(id, (mode, closer));
         ListedConnection { list: self.clone(), id }
     }
 
     /// Closes every connection outside a block: one running a statement
     /// after it has answered.
     fn close_idle(&self) {
-        for (in_block, closer) in self.open.lock().values() {
-            if !in_block.load(std::sync::atomic::Ordering::Acquire) {
+        for (mode, closer) in self.open.lock().values() {
+            if !crate::pgwire::native_block_open(mode) {
                 closer.close();
             }
         }

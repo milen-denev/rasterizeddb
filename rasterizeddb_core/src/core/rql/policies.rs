@@ -925,7 +925,7 @@ pub async fn context(database: &Arc<Database>, stmt: &str, actor: &Actor<'_>, tx
     if actor.superuser {
         return Ok(None);
     }
-    let rows = privileges::load_shared(database, tx).await.map_err(|e| ("42501", format!("permission denied: the privilege catalogue could not be read ({e})")))?;
+    let rows = privileges::load_shared(database, tx).await.map_err(|e| crate::core::rql::privileges::unreadable("privilege", &e.to_string()))?;
     if !rows.iter().any(|r| r.privilege == RLS) || bypasses(&rows, actor.role) {
         return Ok(None);
     }
@@ -1455,6 +1455,10 @@ pub async fn rename_column(
     tx: Option<TxId>,
     store_them: bool,
 ) -> Result<(), Refusal> {
+    if store_them {
+        // Its comment follows it too, whatever the policies say.
+        crate::core::rql::comments::rename_column(database, table, from, to, tx).await.map_err(|e| ("XX000", e))?;
+    }
     let has = |relation: &str| {
         relation.eq_ignore_ascii_case(table)
             || database

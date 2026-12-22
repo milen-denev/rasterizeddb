@@ -475,6 +475,8 @@ impl Database {
                 Vec::new()
             };
             let kept = (old.schema.special, policy);
+            // How far its `SERIAL` counters got, which its rows do not say.
+            let serials = old.carry_serials();
             let (mut create, plan) = read(old).await?;
             if kept.0.is_special() {
                 create.special = kept.0;
@@ -515,6 +517,10 @@ impl Database {
                     .await
                     .map_err(|e| format!("could not open the rewritten \"{table_name}\": {e}"))?;
                 opened = Some(table.clone());
+                table
+                    .adopt_serials(serials)
+                    .await
+                    .map_err(|e| format!("could not carry over the counters of \"{table_name}\": {e}"))?;
                 let out = fill(plan, table).await?;
                 point(self, "after_fill")?;
                 self.sync_durable()

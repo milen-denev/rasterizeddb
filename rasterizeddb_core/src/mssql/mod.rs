@@ -16,11 +16,14 @@
 
 pub(crate) mod accounts;
 pub(crate) mod applock;
+pub(crate) mod catalog;
+pub(crate) mod cursors;
 pub(crate) mod conn;
 pub(crate) mod fulltext;
 pub(crate) mod lex;
 pub(crate) mod merge;
 pub(crate) mod openjson;
+pub(crate) mod plan;
 pub(crate) mod routines;
 pub(crate) mod tds;
 pub(crate) mod translate;

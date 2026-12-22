@@ -796,7 +796,7 @@ pub(crate) fn cast_target(name: &str) -> Option<DbType> {
             "MACADDR8" => DbType::MACADDR8,
             "BIT" => DbType::BIT,
             "VARBIT" | "BIT VARYING" => DbType::VARBIT,
-            "TIME" => DbType::TIME,
+            "TIME" | "TIME WITHOUT TIME ZONE" => DbType::TIME,
             "TIMETZ" | "TIME WITH TIME ZONE" => DbType::TIMETZ,
             "POINT" => DbType::POINT,
             "LINE" => DbType::LINE,
@@ -1392,8 +1392,48 @@ pub(crate) fn typed_array_element(expr: &Expr) -> Option<u8> {
             }
             _ => None,
         },
+        Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::ArrayCtor), args) => constructed_element(args),
         _ => None,
     }
+}
+
+/// The element type of `ARRAY[args…]`: the type the elements share, the
+/// widest of a mix of numbers (a float over any integer or numeric), and an
+/// inner array's own. `None` for text, which `text[]` already is, and for a mix
+/// this cannot name: described as `text[]`, as every one was.
+fn constructed_element(args: &[Expr]) -> Option<u8> {
+    let mut common: Option<DbType> = None;
+    for arg in args.iter().filter(|a| !matches!(a, Expr::Null)) {
+        let ty = match static_type(arg) {
+            DbType::ARRAY => DbType::from_byte(typed_array_element(arg)?),
+            ty @ (DbType::I16
+            | DbType::I32
+            | DbType::I64
+            | DbType::F32
+            | DbType::F64
+            | DbType::DECIMAL
+            | DbType::BOOL
+            | DbType::UUID
+            | DbType::DATE) => ty,
+            _ => return None,
+        };
+        let rank = |t: &DbType| match t {
+            DbType::I16 => 1,
+            DbType::I32 => 2,
+            DbType::I64 => 3,
+            DbType::DECIMAL => 4,
+            DbType::F32 => 5,
+            DbType::F64 => 6,
+            _ => 0,
+        };
+        common = Some(match common {
+            None => ty,
+            Some(have) if have == ty => have,
+            Some(have) if rank(&have) > 0 && rank(&ty) > 0 => if rank(&have) > rank(&ty) { have } else { ty },
+            Some(_) => return None,
+        });
+    }
+    common.map(|t| t.to_byte())
 }
 
 /// The inside of `ARRAY[…]` when `text` is exactly one, else `None`.
@@ -3197,7 +3237,12 @@ fn quantified_condition(text: &str, schema: &[SchemaField]) -> Result<Option<Con
             split_top_level_commas(body).into_iter().map(|e| e.trim().to_string()).collect()
         }
     } else if inner.starts_with('\'') {
-        match crate::core::tokenizer::predicate_rewrite::pg_array_elements(inner) {
+        // Its array cast says what the elements are read as beside the left
+        // side already.
+        let end = crate::core::sql_scan::quoted_end(inner.as_bytes(), 0, b'\'');
+        let cast = inner[end..].trim();
+        let literal = if cast.starts_with("::") && cast.ends_with("[]") { &inner[..end] } else { inner };
+        match crate::core::tokenizer::predicate_rewrite::pg_array_elements(literal) {
             Some(elements) => elements,
             None => return Ok(None),
         }
@@ -3980,6 +4025,15 @@ fn common_timestamp<'a>(branches: impl Iterator<Item = &'a Expr>) -> bool {
         }
     }
     any
+}
+
+/// A timestamp's text with the `+00` a `timestamptz` shows, before the era of
+/// a year before Christ.
+fn with_utc_offset(text: String) -> String {
+    match text.strip_suffix(" BC") {
+        Some(ad) => format!("{ad}+00 BC"),
+        None => text + "+00",
+    }
 }
 
 /// A `timestamp` value as text: its wall-clock time, no offset.
@@ -8830,17 +8884,16 @@ fn date_field_value(field: &str, value: &Value) -> Result<Option<crate::core::rq
     let days = us.div_euclid(DAY_US);
     let tod = us.rem_euclid(DAY_US) as i128;
     let (y, m, d) = crate::core::value_codec::civil_from_days(days);
-    if y <= 0 && matches!(field, "YEAR" | "DECADE" | "CENTURY" | "MILLENNIUM" | "ISOYEAR") {
-        return Err(format!("EXTRACT({field}) of a year before 1 AD is not supported yet"));
-    }
     let dow = (days + 4).rem_euclid(7) as i128;
     let isodow = if dow == 0 { 7 } else { dow };
     // The ISO week is the one holding this week's Thursday.
     let thursday = days - (isodow as i64 - 1) + 3;
     let (iso_year, _, _) = crate::core::value_codec::civil_from_days(thursday);
     let minute_us = 60_000_000i128;
+    let era = |y: i64| if y <= 0 { y as i128 - 1 } else { y as i128 };
     Ok(Some(match field {
-        "YEAR" => PgNum::int(y as i128),
+        // There is no year 0: the one before 1 AD is 1 BC, -1.
+        "YEAR" => PgNum::int(era(y)),
         "MONTH" => PgNum::int(m as i128),
         "DAY" => PgNum::int(d as i128),
         "HOUR" => PgNum::int(tod / 3_600_000_000),
@@ -8852,9 +8905,11 @@ fn date_field_value(field: &str, value: &Value) -> Result<Option<crate::core::rq
         "DOY" => PgNum::int((days - crate::core::value_codec::days_from_civil(y, 1, 1) + 1) as i128),
         "QUARTER" => PgNum::int((m as i128 - 1) / 3 + 1),
         "WEEK" => PgNum::int(((thursday - crate::core::value_codec::days_from_civil(iso_year, 1, 1)) / 7 + 1) as i128),
-        "ISOYEAR" => PgNum::int(iso_year as i128),
-        "DECADE" => PgNum::int(y as i128 / 10),
+        "ISOYEAR" => PgNum::int(era(iso_year)),
+        "DECADE" => PgNum::int((y as i128).div_euclid(10)),
+        "CENTURY" if y <= 0 => PgNum::int(-((99 - era(y)) / 100)),
         "CENTURY" => PgNum::int((y as i128 + 99) / 100),
+        "MILLENNIUM" if y <= 0 => PgNum::int(-((999 - era(y)) / 1000)),
         "MILLENNIUM" => PgNum::int((y as i128 + 999) / 1000),
         "EPOCH" if *db_type == DbType::DATE => PgNum::int((us / 1_000_000) as i128),
         "EPOCH" => at(us as i128)?,
@@ -9555,9 +9610,9 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
                         }
                         return hex;
                     }
-                    let mut text = as_text(v);
+                    let text = as_text(v);
                     if matches!(v, Value::Data { db_type: DbType::DATETIME, .. }) && !yields_timestamp(e) {
-                        text.push_str("+00");
+                        return with_utc_offset(text);
                     }
                     text
                 };
@@ -10464,14 +10519,12 @@ pub fn cast(value: Value, target: &DbType) -> Result<Value, String> {
     if *target == DbType::STRING {
         let rendered = crate::core::rql::subquery::value_to_literal(&db_type, &bytes)
             .ok_or_else(|| format!("{:?} cannot be rendered as text", db_type))?;
-        let mut unquoted = crate::core::value_codec::unquote_sql(&rendered).to_string();
+        let unquoted = crate::core::value_codec::unquote_sql(&rendered).to_string();
         // A `DATETIME` is a `timestamptz`, whose text carries its offset, as
         // PostgreSQL shows it (`… 08:00:00+00`; the session is UTC). A
         // `timestamp` column's value is shown bare by the caller that knows
         // it is one ([`local_timestamp_text`]).
-        if db_type == DbType::DATETIME {
-            unquoted.push_str("+00");
-        }
+        let unquoted = if db_type == DbType::DATETIME { with_utc_offset(unquoted) } else { unquoted };
         return Ok(Value::Data {
             bytes: unquoted.into_bytes(),
             db_type: DbType::STRING,

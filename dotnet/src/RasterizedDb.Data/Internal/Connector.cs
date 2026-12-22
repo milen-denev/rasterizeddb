@@ -88,6 +88,9 @@ internal sealed class Connector : IDisposable
     /// <summary>Whether the block is in the failed state (25P02 until it is rolled back).</summary>
     public bool BlockFailed;
 
+    /// <summary>Whether a statement left something in the session that the pool's next caller must not find.</summary>
+    public bool SessionChanged;
+
     /// <summary><see cref="Environment.TickCount64"/> when the connection was last sent on or answered.</summary>
     public long LastUsed;
 

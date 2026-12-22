@@ -2115,7 +2115,7 @@ pub fn value_to_literal(db_type: &DbType, bytes: &[u8]) -> Option<String> {
 /// the value is the same; into a `timestamptz` one it is the same instant.
 pub fn zoned_timestamp_literal(bytes: &[u8]) -> Option<String> {
     let us = i64::from_le_bytes(bytes.try_into().ok()?);
-    Some(value_codec::quote_sql(&format!("{}+00", value_codec::format_timestamp_us(us))))
+    Some(value_codec::quote_sql(&value_codec::format_timestamptz_us(us)))
 }
 
 pub fn subquery_literal(db_type: &DbType, bytes: &[u8], exact_text: bool) -> Option<String> {

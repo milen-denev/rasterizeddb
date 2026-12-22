@@ -201,6 +201,8 @@ Values are never pasted into the SQL text. They travel as separate literals, and
 
 Outside a transaction, statements share a few multiplexed connections (`rastcp/2`), many in flight on each, so `Promise.all` over thousands of queries does not need a large pool. Transactions take a connection of their own from the pool.
 
+A session statement (`SET`, `SET ROLE`, `PREPARE`, `pg_advisory_lock`) needs a connection of its own, so the server refuses it on a multiplexed one: run it inside a transaction or in a `script`. Settings made in a transaction end with it. A connection whose session was changed is closed when it is given back, so the next caller never finds another's settings.
+
 `query` takes these options:
 
 - `rowMode: 'array'`;

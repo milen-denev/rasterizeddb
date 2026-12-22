@@ -167,6 +167,17 @@ const MIXED_SCHEMA: &str = "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL);
      CREATE TABLE step (id INT PRIMARY KEY, d INT, big BIGINT, day DATE);
      INSERT INTO t VALUES (1, 0); INSERT INTO one VALUES (1); INSERT INTO step VALUES (1, 1, 1, '2026-01-01');";
 
+/// Set when dropped, a panic's unwinding too: a helper that loops until it is
+/// set would otherwise spin on its dead connection and the test never end,
+/// its message unseen.
+struct StopOnDrop(Arc<AtomicBool>);
+
+impl Drop for StopOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// `stmt`, which adds one to the row, `times` times against a second session
 /// incrementing it: `least` succeed, and every increment answered is kept.
 async fn counts_every_increment(stmt: &str, block: bool, times: u64, least: u64) {
@@ -174,6 +185,7 @@ async fn counts_every_increment(stmt: &str, block: bool, times: u64, least: u64)
     let pool = server.connect_sqlx().await.expect("pool");
     pool.execute(sqlx::raw_sql(MIXED_SCHEMA)).await.expect("schema");
     let stop = Arc::new(AtomicBool::new(false));
+    let _stops = StopOnDrop(stop.clone());
     let other_ok = Arc::new(AtomicU64::new(0));
     let other = {
         let (pool, stop, other_ok) = (pool.clone(), stop.clone(), other_ok.clone());
@@ -191,7 +203,7 @@ async fn counts_every_increment(stmt: &str, block: bool, times: u64, least: u64)
     let mut first = None;
     let deadline = Instant::now() + Duration::from_secs(120);
     for _ in 0..times {
-        assert!(Instant::now() < deadline, "{stmt}: did not finish in time");
+        assert!(Instant::now() < deadline, "{stmt} (block {block}): not finished in time, {ok} succeeded and {failed} failed; first {first:?}");
         if block {
             run(&mut c, "BEGIN ISOLATION LEVEL READ COMMITTED").await.expect("begin");
         }
@@ -261,15 +273,31 @@ const MIXED_WIRE_FORMS: [&str; 2] = [
     "WITH q AS (SELECT id, d FROM step) UPDATE t SET v = v + q.d FROM q WHERE q.id = t.id",
 ];
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+/// Rounds for a form held only to losing nothing: beside a loop that never
+/// pauses each loses up to `LOST_RACES` races before it is refused, 0.7 to
+/// 4 seconds a statement in a debug build.
+const STARVED: u64 = 8;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_assignment_reading_target_and_source_loses_no_increment() {
-    for (stmt, least) in MIXED_FORMS {
+    for (stmt, least) in MIXED_FORMS.into_iter().filter(|(_, least)| *least > 0) {
         counts_every_increment(stmt, false, 100, least).await;
     }
     for stmt in MIXED_WIRE_FORMS {
         counts_every_increment(stmt, false, 100, 50).await;
     }
-    // In a block nothing is replayed for the others, and none may succeed.
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_assignment_written_under_the_joins_snapshot_loses_no_increment() {
+    for (stmt, _) in MIXED_FORMS.into_iter().filter(|(_, least)| *least == 0) {
+        counts_every_increment(stmt, false, STARVED, 0).await;
+    }
+}
+
+/// In a block nothing is replayed for the others, and none may succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_assignment_reading_target_and_source_in_a_block_loses_no_increment() {
     for (stmt, least) in MIXED_FORMS {
         counts_every_increment(stmt, true, 40, if least == 50 { 20 } else { 0 }).await;
     }

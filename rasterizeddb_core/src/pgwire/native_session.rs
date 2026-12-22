@@ -2,8 +2,8 @@
 //! session machinery.
 //!
 //! A native connection is one [`NativeSession`] (rastcp's
-//! `run_with_session`). Outside a block it is not consulted: a statement
-//! takes the native protocol's autocommit path exactly as before. `BEGIN` (and
+//! `run_with_session`). Outside a block a plain statement takes the native
+//! protocol's autocommit path. `BEGIN` (and
 //! the rest of transaction control), and every statement while a block is
 //! open, run here instead: through a [`SessionState`] and
 //! [`execute_recorded`], the path a PostgreSQL client's simple query takes.
@@ -27,16 +27,25 @@
 //! session's state is also only ever taken with `try_lock`: a second request
 //! finding it held is refused, never queued into the block.
 //!
-//! **Settings live as long as the block.** The session's state is made at
-//! `BEGIN` and let go when the block closes. Outside a block the native path
-//! reads no session setting, so a `SET` made inside one cannot outlive it and
-//! decide a later transaction on the same (pooled) connection.
+//! **What a session keeps, a `rastcp/1` connection keeps**: a `SET`, `SET
+//! ROLE`, `PREPARE` or session advisory lock made outside a block lasts until
+//! it is changed, `DISCARD ALL`, or the connection ends ([`Lasts`]). While
+//! one that a plain statement's answer depends on is set (a role, a timeout),
+//! every statement runs through the session; otherwise plain ones stay on
+//! the autocommit path. A `rastcp/2` connection is shared, so there a
+//! statement of its own whose effect would have to last is refused (0A000).
+//!
+//! **A setting made inside a block ends with the block**, committed or not:
+//! it cannot decide a later transaction on the same (pooled) connection.
+//!
+//! **`pg_terminate_backend`** rolls the session's block back and drops what
+//! it kept; every later request of the connection is answered 57P01.
 //!
 //! **The end of the connection rolls the block back**, as the end of a
 //! PostgreSQL session does: when the session is dropped, which rastcp does
 //! once the connection has ended and none of its requests is still running.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use super::*;
 
@@ -491,6 +500,72 @@ pub(crate) fn is_transaction_control(query: &str) -> bool {
     .any(|w| first.eq_ignore_ascii_case(w))
 }
 
+/// [`NativeSession`]'s `mode`: a block is open.
+const IN_BLOCK: u8 = 1;
+/// The session keeps something a plain statement's answer depends on.
+const HELD: u8 = 2;
+/// The connection's block was ended by the server, not by the client (an
+/// internal error): every later request is refused, so a client that still
+/// believes it is inside the block never has a statement autocommit.
+const POISONED: u8 = 4;
+/// `pg_terminate_backend` ended the session.
+const ENDED: u8 = 8;
+
+/// PostgreSQL's message for a session `pg_terminate_backend` ended.
+const ENDED_MESSAGE: &str = "terminating connection due to administrator command";
+
+/// The refusal of a statement whose effect a shared connection cannot keep.
+const NEEDS_ITS_OWN: &str = "what this statement sets must outlast it, which needs a connection of its own: a multiplexed \
+     (rastcp/2) connection is shared by many callers. Send it over a rastcp/1 connection, or in one \
+     request with the statements it is for";
+
+/// What a native connection is listed under in `pg_stat_activity` until it
+/// sets an `application_name` (`core::database::NativeConnection::activity`).
+const APPLICATION_NAME: &str = "rastcp";
+
+/// What of a session's state outlives the request that made it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lasts {
+    Nothing,
+    /// Something only statements that ask for it read (`application_name`, a
+    /// prepared statement, an advisory lock): the state is kept, and plain
+    /// statements stay on the native path.
+    Kept,
+    /// Something any statement's answer depends on (a role, a timeout):
+    /// every statement runs through the state.
+    Held,
+}
+
+/// Rolls back the block `state` has open, if any.
+async fn roll_back(database: &Arc<Database>, state: &mut SessionState) -> bool {
+    let Some(t) = state.transaction.take() else {
+        return false;
+    };
+    state.end_block_settings(&t);
+    database.block_ddl_abort(t.id).await;
+    t.abort_unless_aborted(database);
+    t.owner.release();
+    state.advisory.end_block();
+    true
+}
+
+/// `SET`, `RESET`, `DISCARD`, `PREPARE`, `EXECUTE`, `DEALLOCATE`, `LISTEN`,
+/// `UNLISTEN`, `NOTIFY`, `COPY`, `EXPLAIN`: statements of a session, which the
+/// engine has none of. `SET CONFIG` and the like are the engine's own.
+fn is_session_statement(stmt: &str) -> bool {
+    let first = stmt.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
+    ["set", "reset", "discard", "prepare", "execute", "deallocate", "listen", "unlisten", "notify", "copy", "explain"]
+        .iter()
+        .any(|w| first.eq_ignore_ascii_case(w))
+        && crate::core::rql::lexer_s1::recognize_query_purpose(stmt).is_none()
+}
+
+/// Whether a session with this mode ([`NativeSession::with_mode`]) has a
+/// transaction block open.
+pub(crate) fn block_open(mode: &AtomicU8) -> bool {
+    mode.load(Ordering::Acquire) & IN_BLOCK != 0
+}
+
 /// One native-protocol connection's session.
 pub(crate) struct NativeSession {
     database: Arc<Database>,
@@ -518,19 +593,16 @@ pub(crate) struct NativeSession {
     fast_path_taken: std::sync::atomic::AtomicU64,
     /// The connection is `rastcp/2`, which may not hold a block.
     multiplexed: bool,
-    /// Whether a block is open: read without the lock, so a statement
-    /// outside one pays an atomic load and nothing else.
-    /// Shared with the listener, which closes connections outside a block
-    /// first when it stops ([`Self::with_block_flag`]).
-    in_block: StdArc<AtomicBool>,
-    /// The connection's block was ended by the server, not by the client
-    /// (an internal error): every later request is refused, so a client
-    /// that still believes it is inside the block never has a statement
-    /// autocommit.
-    poisoned: AtomicBool,
-    /// The block's session, made at `BEGIN` and let go when the block
-    /// closes. Only ever taken with `try_lock`.
-    state: tokio::sync::Mutex<Option<SessionState>>,
+    /// [`IN_BLOCK`], [`HELD`], [`POISONED`], [`ENDED`]: read without the
+    /// lock, so a statement with none of them set pays an atomic load and
+    /// nothing else. Shared with what ends the session
+    /// (`SessionCancel::when_terminated`), as `state` is, and with the
+    /// listener, which closes connections outside a block first when it
+    /// stops ([`Self::with_mode`]).
+    mode: StdArc<AtomicU8>,
+    /// The session's state, made by the first statement that needs one and
+    /// let go once nothing of it lasts. A request takes it with `try_lock`.
+    state: StdArc<tokio::sync::Mutex<Option<SessionState>>>,
     /// The catalogue a block's statements resolve against: the server's,
     /// given by [`Self::attach`], or, on a listener serving a database of its
     /// own, a one-database catalogue made the first time a block opens.
@@ -622,9 +694,8 @@ impl NativeSession {
             role_settings: tokio::sync::OnceCell::new(),
             fast_path_taken: std::sync::atomic::AtomicU64::new(0),
             multiplexed,
-            in_block: StdArc::new(AtomicBool::new(false)),
-            poisoned: AtomicBool::new(false),
-            state: tokio::sync::Mutex::new(None),
+            mode: StdArc::new(AtomicU8::new(0)),
+            state: StdArc::default(),
             catalog: std::sync::OnceLock::new(),
             attached: None,
             sequence_values: StdArc::default(),
@@ -644,18 +715,23 @@ impl NativeSession {
         self
     }
 
-    /// Keeps whether a block is open in `flag`, for the listener to read.
-    pub(crate) fn with_block_flag(mut self, flag: StdArc<AtomicBool>) -> Self {
-        self.in_block = flag;
+    /// Keeps what holds the session in `mode`, for the listener to read
+    /// ([`block_open`]).
+    pub(crate) fn with_mode(mut self, mode: StdArc<AtomicU8>) -> Self {
+        self.mode = mode;
         self
     }
 
-    /// The database this session's statements run in.
     /// Whether a transaction block is open on the connection.
     pub(crate) fn in_block(&self) -> bool {
-        self.in_block.load(std::sync::atomic::Ordering::Acquire)
+        self.is(IN_BLOCK)
     }
 
+    fn is(&self, bit: u8) -> bool {
+        self.mode.load(Ordering::Acquire) & bit != 0
+    }
+
+    /// The database this session's statements run in.
     pub(crate) fn database(&self) -> &Arc<Database> {
         &self.database
     }
@@ -820,11 +896,11 @@ impl NativeSession {
         })
     }
 
-    /// No block is open and the session refuses nothing: an autocommit
-    /// statement is the native path's to run ([`Self::takes`], without the
-    /// look at the statement).
+    /// No block is open, the session holds nothing a plain statement reads
+    /// and refuses nothing: an autocommit statement is the native path's to
+    /// run ([`Self::takes`], without the look at the statement).
     pub(crate) fn idle(&self) -> bool {
-        !self.in_block.load(Ordering::Acquire) && !self.poisoned.load(Ordering::Acquire)
+        self.mode.load(Ordering::Acquire) == 0
     }
 
     /// [`Self::needs_session_path`] for a `SELECT` that runs from its learned
@@ -1064,7 +1140,8 @@ impl NativeSession {
         if (parenthesised && crate::core::rql::correlated::rewrite_select(stmt).is_some())
             || crate::core::rql::cte::has_with_clause(stmt)
             || (parenthesised && crate::core::rql::cte::next_derived_table(stmt).is_some())
-            || (!begins_with_data_verb(stmt) && schema_object())
+            || (!begins_with_data_verb(stmt)
+                && (is_session_statement(stmt) || schema_object() || super::alter_objects::parse(stmt).is_some()))
             // `current_database()`, `current_user`, `current_setting(…)`:
             // read from the session, which the native path has none of.
             || super::session_values::names_any(stmt)
@@ -1123,10 +1200,9 @@ impl NativeSession {
         {
             return true;
         }
-        // `set_config(…)` sets the session's: the engine has no such
-        // function. Outside a block what it set lasts for the statement
-        // (the module's notes on settings).
-        if has(b"set_config") {
+        // `set_config(…)`, an advisory lock, a signal to another session:
+        // the session's, which the engine has no function for.
+        if parenthesised && (has(b"set_config") || has(b"advisory_") || has(b"cancel_backend") || has(b"terminate_backend")) {
             return true;
         }
         {
@@ -1182,12 +1258,11 @@ impl NativeSession {
     }
 
     /// Whether `query` is this session's to run rather than the native
-    /// autocommit path's: a block is open, or the statement is transaction
-    /// control, or the session refuses everything.
+    /// autocommit path's: a block is open, the session holds a role or a
+    /// timeout, the statement is transaction control, or the session refuses
+    /// everything.
     pub(crate) fn takes(&self, query: &str) -> bool {
-        self.in_block.load(Ordering::Acquire)
-            || self.poisoned.load(Ordering::Acquire)
-            || is_transaction_control(query)
+        !self.idle() || is_transaction_control(query)
     }
 
     /// Whether this connection's user administers: a superuser who
@@ -1210,15 +1285,89 @@ impl NativeSession {
         if self.authenticated { self.superuser } else { self.trust_admin.get().copied().unwrap_or(false) }
     }
 
+    /// Why every request of this connection is refused, if it is.
+    fn refuses(&self) -> Option<(&'static str, &'static str)> {
+        let mode = self.mode.load(Ordering::Acquire);
+        if mode & ENDED != 0 {
+            return Some(("57P01", ENDED_MESSAGE));
+        }
+        (mode & POISONED != 0).then_some((
+            "08006",
+            "this connection's transaction was rolled back by the server after an internal error; \
+             open a new connection",
+        ))
+    }
+
+    /// What of `state` outlives the request it just ran.
+    fn lasts(&self, state: &SessionState) -> Lasts {
+        // What a session of this connection starts with (`new_state`).
+        let (timeout, lock_timeout, shape_change, memory) = state.startup_settings;
+        let has = |key: &str| state.settings.contains_key(key);
+        let held = state.session_user.is_some()
+            || state.principal.name != self.user
+            || state.statement_timeout_ms != timeout
+            || state.lock_timeout_ms != lock_timeout
+            || state.statement_memory != memory
+            || state.synchronous_commit.is_some()
+            || state.default_isolation != IsolationLevel::default()
+            || state.default_read_only
+            || state.partition_trace
+            || has("default_table_access_method")
+            || has("hnsw.ef_search")
+            || has(crate::core::rql::assignment::IMPLICIT_PARAMETER);
+        if held {
+            return Lasts::Held;
+        }
+        // A custom setting made for the statement alone (`set_config(…, true)`)
+        // leaves the key behind, empty, as in PostgreSQL. A shared connection
+        // has lost nothing with that, so it is no reason to refuse.
+        let set = |(key, value): (&String, &String)| !(self.multiplexed && value.is_empty() && key.contains('.'));
+        let kept = state.settings.iter().any(set)
+            || !state.sql_prepared.is_empty()
+            || state.advisory.holds_session_lock()
+            || state.shape_change != shape_change.unwrap_or_default()
+            || state.idle_session_timeout != state.limits.idle_session_timeout
+            || state.idle_in_transaction_timeout != state.limits.idle_in_transaction_session_timeout;
+        if kept { Lasts::Kept } else { Lasts::Nothing }
+    }
+
+    /// After a request: the state is let go unless a block is open in it or
+    /// something of it lasts, and the mode says which.
+    fn settle(&self, slot: &mut Option<SessionState>) {
+        let Some(state) = slot.as_ref() else {
+            return;
+        };
+        let lasts = self.lasts(state);
+        let mut now = 0;
+        if state.transaction.is_some() {
+            now |= IN_BLOCK;
+        }
+        if lasts == Lasts::Held {
+            now |= HELD;
+        }
+        if now == 0 && lasts == Lasts::Nothing {
+            *slot = None;
+        }
+        let _ = self
+            .mode
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |mode| Some((mode & (POISONED | ENDED)) | now));
+    }
+
+    /// A state of one request goes with it: an `application_name` it set is
+    /// not the connection's.
+    fn forget(&self, state: &SessionState) {
+        if state.settings.contains_key("application_name")
+            && let Some(connection) = super::current_session_cancel()
+        {
+            connection.set_application_name(APPLICATION_NAME);
+        }
+    }
+
     /// Runs one statement (already known to be one) of this connection.
     pub(crate) async fn run(&self, query: &str) -> Vec<u8> {
         self.resolve_admin().await;
-        if self.poisoned.load(Ordering::Acquire) {
-            return native_error(
-                "08006",
-                "this connection's transaction was rolled back by the server after an internal error; \
-                 open a new connection",
-            );
+        if let Some((code, message)) = self.refuses() {
+            return native_error(code, message);
         }
         if self.multiplexed {
             return native_error(
@@ -1237,81 +1386,95 @@ impl NativeSession {
         };
 
         let state = slot.get_or_insert_with(|| self.new_state());
-        let answer = self.run_in(state, query).await;
-        self.keep_temp_tables(state);
-
-        let open = state.transaction.is_some();
-        if !open {
-            // The block's settings end with it (see the module's notes).
-            *slot = None;
-        }
-        self.in_block.store(open, Ordering::Release);
+        let answer = self.run_whole(state, query).await;
+        self.settle(&mut slot);
         answer
     }
 
-    /// One autocommit statement through pgwire's whole path, in a session
-    /// made for it alone: for a statement that needs what the native path
-    /// does not have (a correlated subquery's `LATERAL` join, run in the
-    /// statement transaction pgwire opens around it). Nothing of the session
-    /// outlives the statement and no lock is shared with the connection's
-    /// block, so a multiplexed connection may use it too. Never called with
-    /// a block open (`takes` routes every statement of one to `run`).
-    pub(crate) async fn run_alone(&self, query: &str) -> Vec<u8> {
-        self.resolve_admin().await;
-        let mut state = self.new_state();
-        // Certified replication: a schema change in a block of its own, as
-        // pgwire runs one (`open_implicit_block`). Its commit is certified;
-        // one that fails (40001, or no leader) undoes the change, which an
-        // autocommitted one left on this node alone.
-        let block = super::certified_ddl(query.trim());
+    /// One statement in `state`, a schema change under certified replication
+    /// in a block of its own.
+    async fn run_whole(&self, state: &mut SessionState, query: &str) -> Vec<u8> {
+        // As pgwire runs one (`open_implicit_block`). Its commit is
+        // certified; one that fails (40001, or no leader) undoes the change,
+        // which an autocommitted one left on this node alone.
+        let block = state.transaction.is_none() && super::certified_ddl(query.trim());
         if block {
-            let _ = Box::pin(self.run_in(&mut state, "BEGIN")).await;
+            let _ = Box::pin(self.run_in(state, "BEGIN")).await;
         }
-        let mut answer = Box::pin(self.run_in(&mut state, query)).await;
+        let mut answer = Box::pin(self.run_in(state, query)).await;
         if block && state.transaction.is_some() {
             let failed = answer.first() == Some(&3) || state.transaction.as_ref().is_some_and(|t| t.failed);
-            let end = Box::pin(self.run_in(&mut state, if failed { "ROLLBACK" } else { "COMMIT" })).await;
+            let end = Box::pin(self.run_in(state, if failed { "ROLLBACK" } else { "COMMIT" })).await;
             if !failed && end.first() == Some(&3) {
                 answer = end;
             }
         }
-        self.keep_temp_tables(&state);
-        // A role `set_config` took for the session goes with this statement's
-        // state, and the next statement would run with the login role's
-        // rights: refused, rather than answered as set.
-        if state.session_user.is_some()
-            && answer.first() != Some(&3)
-            && crate::core::sql_scan::starts_with_keyword(query.trim(), "SELECT")
-        {
-            answer = native_error("0A000", "a role set outside a transaction block is not kept over the native protocol: BEGIN one first");
-        }
-        // Not reachable for a statement that is not transaction control, but
-        // a block left open here would hold its locks with no client to end
-        // it.
-        if let Some(t) = state.transaction.take() {
-            state.end_block_settings(&t);
-            self.database.block_ddl_abort(t.id).await;
-            t.abort_unless_aborted(&self.database);
-            t.owner.release();
-            state.advisory.end_block();
-        }
+        self.keep_temp_tables(state);
         answer
     }
 
-    /// [`SIMPLE_ANSWER`], for the native statement tests.
+    /// One statement outside a block through pgwire's whole path: for a
+    /// statement that needs what the native path does not have (a correlated
+    /// subquery's `LATERAL` join, run in the statement transaction pgwire
+    /// opens around it, a `SET`, an advisory lock). On `rastcp/1` it runs in
+    /// the connection's state, if it keeps one, and what it sets lasts. On
+    /// `rastcp/2` it has a state of its own, and one that would have to
+    /// outlive it is refused. Never called with a block open (`takes` routes
+    /// every statement of one to `run`).
+    pub(crate) async fn run_alone(&self, query: &str) -> Vec<u8> {
+        self.resolve_admin().await;
+        if let Some((code, message)) = self.refuses() {
+            return native_error(code, message);
+        }
+        let mut held = if self.multiplexed { None } else { self.state.try_lock().ok() };
+        let Some(slot) = held.as_deref_mut() else {
+            let mut state = self.new_state();
+            let answer = self.run_whole(&mut state, query).await;
+            roll_back(&self.database, &mut state).await;
+            self.forget(&state);
+            if answer.first() != Some(&3) && self.lasts(&state) != Lasts::Nothing {
+                return native_error("0A000", NEEDS_ITS_OWN);
+            }
+            return answer;
+        };
+        let state = slot.get_or_insert_with(|| self.new_state());
+        let answer = self.run_whole(state, query).await;
+        // Not reachable for a statement that is not transaction control, but
+        // a block left open here would hold its locks with no client to end
+        // it.
+        roll_back(&self.database, state).await;
+        self.settle(slot);
+        answer
+    }
+
     /// A [`DESCRIBE_PREFIX`] request: the columns `query` answers with, as
-    /// pgwire describes a prepared statement (`describe_for_wire`), and the
+    /// pgwire describes a prepared statement (`describe_in_session`), and the
     /// transaction status the connection is in. Nothing is run, and the
     /// connection's block, if one is open, is left exactly as it was.
     pub(crate) async fn describe(&self, query: &str) -> Vec<u8> {
-        let status = if self.poisoned.load(Ordering::Acquire) {
+        self.resolve_admin().await;
+        if self.is(ENDED) {
+            return simple_error("57P01", ENDED_MESSAGE, b'I');
+        }
+        let status = if self.is(POISONED) {
             b'E'
-        } else if self.in_block.load(Ordering::Acquire) {
+        } else if self.is(IN_BLOCK) {
             b'T'
         } else {
             b'I'
         };
-        match describe_for_wire(&self.database, query).await {
+        // The session's: its prepared statements, its temporary tables, what
+        // its role is called.
+        let held = if self.multiplexed { None } else { self.state.try_lock().ok() };
+        let made;
+        let state = match held.as_deref().and_then(Option::as_ref) {
+            Some(state) => state,
+            None => {
+                made = self.new_state();
+                &made
+            }
+        };
+        match describe_in_session(&self.database, state, query).await {
             // A statement that is no SELECT and still answers with rows (a write with RETURNING)
             // is described by the columns it names, where it names any.
             Ok(Some((fields, _))) if !fields.is_empty() => {
@@ -1339,6 +1502,7 @@ impl NativeSession {
         }
     }
 
+    /// [`SIMPLE_ANSWER`], for the native statement tests.
     #[cfg(test)]
     pub(crate) const SIMPLE_ANSWER_FOR_TESTS: u8 = SIMPLE_ANSWER;
 
@@ -1358,13 +1522,8 @@ impl NativeSession {
     /// rolled back and the answer ends with an error saying so.
     pub(crate) async fn run_simple(&self, query: &str, options: &SimpleOptions) -> Vec<u8> {
         self.resolve_admin().await;
-        if self.poisoned.load(Ordering::Acquire) {
-            return simple_error(
-                "08006",
-                "this connection's transaction was rolled back by the server after an internal error; \
-                 open a new connection",
-                b'I',
-            );
+        if let Some((code, message)) = self.refuses() {
+            return simple_error(code, message, b'I');
         }
         // Held to the end of the query, so a CANCEL finds it for exactly that
         // long.
@@ -1376,7 +1535,7 @@ impl NativeSession {
                         "08P01",
                         "another query of this user is still running under the same cancel token: \
                          choose a fresh token for each query",
-                        if self.in_block.load(Ordering::Acquire) { b'T' } else { b'I' },
+                        if self.is(IN_BLOCK) { b'T' } else { b'I' },
                     );
                 }
             },
@@ -1393,12 +1552,8 @@ impl NativeSession {
             // `run_alone` keeps them; without this one made by a simple
             // query was gone by the next ("Table not found").
             self.keep_temp_tables(&state);
-            if let Some(t) = state.transaction.take() {
-                state.end_block_settings(&t);
-                self.database.block_ddl_abort(t.id).await;
-                t.abort_unless_aborted(&self.database);
-                t.owner.release();
-                state.advisory.end_block();
+            self.forget(&state);
+            if roll_back(&self.database, &mut state).await {
                 answer.extend_from_slice(&simple_error(
                     "0A000",
                     "the transaction was rolled back: a multiplexed (rastcp/2) connection is shared by many \
@@ -1406,6 +1561,12 @@ impl NativeSession {
                      connection to keep one open between requests",
                     b'I',
                 )[1..]);
+            } else if self.lasts(&state) != Lasts::Nothing
+                && split_statements(query).len() <= 1
+                && read_messages(&answer[1..]).is_some_and(|said| said.error.is_none())
+            {
+                // Alone in its request, it was for the ones after it.
+                return simple_error("0A000", NEEDS_ITS_OWN, b'I');
             }
             return answer;
         }
@@ -1420,11 +1581,7 @@ impl NativeSession {
         let state = slot.get_or_insert_with(|| self.new_state());
         let answer = Box::pin(self.simple_in(state, query, &run)).await;
         self.keep_temp_tables(state);
-        let open = state.transaction.is_some();
-        if !open {
-            *slot = None;
-        }
-        self.in_block.store(open, Ordering::Release);
+        self.settle(&mut slot);
         answer
     }
 
@@ -1456,17 +1613,9 @@ impl NativeSession {
                 // What ends a pgwire session (see `run_in`) poisons this
                 // connection, with the messages so far kept and the failure
                 // after them.
-                if let Some(t) = state.transaction.take() {
-                    log::warn!(
-                        "a native simple query failed internally ({e}); rolling back transaction {}",
-                        t.id
-                    );
-                    state.end_block_settings(&t);
-                    self.database.block_ddl_abort(t.id).await;
-                    t.abort_unless_aborted(&self.database);
-                    t.owner.release();
-                    state.advisory.end_block();
-                    self.poisoned.store(true, Ordering::Release);
+                if roll_back(&self.database, state).await {
+                    log::warn!("a native simple query failed internally ({e}); its transaction is rolled back");
+                    self.mode.fetch_or(POISONED, Ordering::AcqRel);
                 }
                 sink.out
                     .extend_from_slice(&simple_error("XX000", &e.to_string(), b'I')[1..]);
@@ -1518,17 +1667,9 @@ impl NativeSession {
                 // stays, so it is poisoned instead: a client still inside
                 // what it thinks is its block must not have its next
                 // statement autocommit.
-                if let Some(t) = state.transaction.take() {
-                    log::warn!(
-                        "a native transaction's statement failed internally ({e}); rolling back transaction {}",
-                        t.id
-                    );
-                    state.end_block_settings(&t);
-                    self.database.block_ddl_abort(t.id).await;
-                    t.abort_unless_aborted(&self.database);
-                    t.owner.release();
-                    state.advisory.end_block();
-                    self.poisoned.store(true, Ordering::Release);
+                if roll_back(&self.database, state).await {
+                    log::warn!("a native transaction's statement failed internally ({e}); the transaction is rolled back");
+                    self.mode.fetch_or(POISONED, Ordering::AcqRel);
                 }
                 native_error("XX000", &e.to_string())
             }
@@ -1541,9 +1682,33 @@ impl NativeSession {
         *self
             .role_settings
             .get_or_init(|| async {
+                self.watch_for_the_end();
                 super::role_startup_settings(&crate::auth::role_settings(&self.database, &self.user).await)
             })
             .await
+    }
+
+    /// Has `pg_terminate_backend` end this session. Called once, by the
+    /// connection's first request, which runs in its `SESSION_CANCEL`.
+    fn watch_for_the_end(&self) {
+        let Some(connection) = super::current_session_cancel() else {
+            return;
+        };
+        let (mode, state, database) = (self.mode.clone(), self.state.clone(), self.database.clone());
+        connection.when_terminated(Box::new(move || {
+            mode.fetch_or(ENDED, Ordering::AcqRel);
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
+            runtime.spawn(async move {
+                // Behind the request running now, whose statement is
+                // cancelled.
+                let taken = state.lock().await.take();
+                if let Some(mut taken) = taken {
+                    roll_back(&database, &mut taken).await;
+                }
+            });
+        }));
     }
 
     /// The signal of a statement on the native autocommit path under this
@@ -1604,8 +1769,19 @@ impl NativeSession {
                 state.shape_change = mode;
             }
             state.statement_memory = memory;
-            state.startup_settings = (state.statement_timeout_ms, lock_timeout, shape_change, memory);
+            state.startup_settings.1 = lock_timeout;
+            state.startup_settings.2 = shape_change;
+            state.startup_settings.3 = memory;
         }
+        state.startup_settings.0 = state.statement_timeout_ms;
+        state.native = true;
+        // The connection's process id, which `pg_backend_pid()` answers and
+        // its advisory locks are listed under.
+        if let Some(connection) = super::current_session_cancel() {
+            state.backend_pid = connection.pid();
+            state.advisory.set_pid(connection.pid());
+        }
+        state.login_application_name = APPLICATION_NAME.to_string();
         // The connection's, not the statement's.
         state.sequence_values = self.sequence_values.clone();
         state.temp_tables = self
@@ -1661,7 +1837,8 @@ impl Drop for NativeSession {
                 }
             });
         }
-        let Some(mut state) = self.state.get_mut().take() else {
+        // Held by nothing but a termination, which ends the block itself.
+        let Some(mut state) = self.state.try_lock().ok().and_then(|mut slot| slot.take()) else {
             return;
         };
         let Some(t) = state.transaction.take() else {
@@ -2017,8 +2194,8 @@ fn text_rows(columns: &[i32], rows: &[Vec<Option<Vec<u8>>>]) -> Vec<u8> {
             };
             let text = String::from_utf8_lossy(value);
             let parsed = match oid {
-                // text, varchar, name, char, bpchar, unknown
-                25 | 1043 | 19 | 18 | 1042 | 705 => Some(cell(DbType::STRING, value)),
+                // text, varchar, name, char, bpchar, unknown, json
+                25 | 1043 | 19 | 18 | 1042 | 705 | 114 => Some(cell(DbType::STRING, value)),
                 16 => match text.as_ref() {
                     "t" | "true" => Some(cell(DbType::BOOL, &[1])),
                     "f" | "false" => Some(cell(DbType::BOOL, &[0])),

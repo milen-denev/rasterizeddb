@@ -10,9 +10,13 @@ fn new_hash() -> Value {
     Value::Hash(Box::new(HashVal::new()))
 }
 
-fn as_hash(v: &mut Value) -> Result<&mut HashVal, KvError> {
+/// The hash a write works on, without the fields whose lifetime is over.
+fn as_hash(v: &mut Value, now: u64) -> Result<&mut HashVal, KvError> {
     match v {
-        Value::Hash(h) => Ok(h),
+        Value::Hash(h) => {
+            h.purge(now);
+            Ok(h)
+        }
         _ => Err(KvError::WrongType),
     }
 }
@@ -37,7 +41,7 @@ pub fn hset<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O, reply: 
             return out.err(&e);
         }
         let result = modify(s, h, key, now, new_hash, |v| {
-            let map = as_hash(v)?;
+            let map = as_hash(v, now)?;
             Ok(pairs
                 .chunks(2)
                 .filter(|p| map.insert(p[0], p[1]))
@@ -60,7 +64,7 @@ pub fn hsetnx<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O) {
             return out.err(&e);
         }
         let result = modify(s, h, key, now, new_hash, |v| {
-            let map = as_hash(v)?;
+            let map = as_hash(v, now)?;
             if map.get(field).is_some() {
                 return Ok(0);
             }
@@ -76,9 +80,10 @@ pub fn hsetnx<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O) {
 
 pub fn hget<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O) {
     let field = args[2];
+    let now = a.now();
     read_key(a, args[1], out, |slot, out| match slot.map(|s| &s.value) {
         None => out.null(),
-        Some(Value::Hash(map)) => match map.get(field) {
+        Some(Value::Hash(map)) => match map.get_at(field, now) {
             Some(v) => out.bulk(v),
             None => out.null(),
         },
@@ -88,6 +93,7 @@ pub fn hget<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O) {
 
 pub fn hmget<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O) {
     let fields = &args[2..];
+    let now = a.now();
     read_key(a, args[1], out, |slot, out| match slot.map(|s| &s.value) {
         None => {
             out.array(fields.len());
@@ -98,7 +104,7 @@ pub fn hmget<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O) {
         Some(Value::Hash(map)) => {
             out.array(fields.len());
             for f in fields {
-                match map.get(f) {
+                match map.get_at(f, now) {
                     Some(v) => out.bulk(v),
                     None => out.null(),
                 }
@@ -109,6 +115,7 @@ pub fn hmget<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O) {
 }
 
 pub fn hgetall<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O, fields: bool, values: bool) {
+    let now = a.now();
     read_key(a, args[1], out, |slot, out| match slot.map(|s| &s.value) {
         None => {
             if fields && values {
@@ -119,14 +126,14 @@ pub fn hgetall<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O, fiel
         }
         Some(Value::Hash(map)) => {
             if fields && values {
-                out.map(map.len());
-                for (f, v) in map.iter() {
+                out.map(map.len_at(now));
+                for (f, v) in map.iter_at(now) {
                     out.bulk(f);
                     out.bulk(v);
                 }
             } else {
-                out.array(map.len());
-                for (f, v) in map.iter() {
+                out.array(map.len_at(now));
+                for (f, v) in map.iter_at(now) {
                     out.bulk(if fields { f } else { v });
                 }
             }
@@ -141,7 +148,7 @@ pub fn hdel<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O) {
     let h = a.hash(key);
     a.write(h, |s| {
         let result = modify_existing(s, h, key, now, |v| {
-            let map = as_hash(v)?;
+            let map = as_hash(v, now)?;
             Ok(fields.iter().filter(|f| map.remove(f)).count())
         });
         match result {
@@ -153,26 +160,29 @@ pub fn hdel<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O) {
 
 pub fn hexists<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O) {
     let field = args[2];
+    let now = a.now();
     read_key(a, args[1], out, |slot, out| match slot.map(|s| &s.value) {
         None => out.int(0),
-        Some(Value::Hash(map)) => out.int(i64::from(map.get(field).is_some())),
+        Some(Value::Hash(map)) => out.int(i64::from(map.get_at(field, now).is_some())),
         Some(_) => out.err(&KvError::WrongType),
     });
 }
 
 pub fn hlen<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O) {
+    let now = a.now();
     read_key(a, args[1], out, |slot, out| match slot.map(|s| &s.value) {
         None => out.int(0),
-        Some(Value::Hash(map)) => out.int(map.len() as i64),
+        Some(Value::Hash(map)) => out.int(map.len_at(now) as i64),
         Some(_) => out.err(&KvError::WrongType),
     });
 }
 
 pub fn hstrlen<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O) {
     let field = args[2];
+    let now = a.now();
     read_key(a, args[1], out, |slot, out| match slot.map(|s| &s.value) {
         None => out.int(0),
-        Some(Value::Hash(map)) => out.int(map.get(field).map_or(0, |v| v.len()) as i64),
+        Some(Value::Hash(map)) => out.int(map.get_at(field, now).map_or(0, |v| v.len()) as i64),
         Some(_) => out.err(&KvError::WrongType),
     });
 }
@@ -190,7 +200,7 @@ pub fn hincrby<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O) {
             return out.err(&e);
         }
         let result = modify(s, h, key, now, new_hash, |v| {
-            let map = as_hash(v)?;
+            let map = as_hash(v, now)?;
             let current = match map.get(field) {
                 Some(b) => parse_int(b).ok_or(KvError::Other("hash value is not an integer".into()))?,
                 None => 0,
@@ -198,7 +208,7 @@ pub fn hincrby<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O) {
             let next = current.checked_add(delta).ok_or(KvError::Overflow)?;
             let mut text = Vec::with_capacity(20);
             write_i64(&mut text, next);
-            map.insert(field, &text);
+            map.insert_keeping(field, &text);
             Ok(next)
         });
         match result {
@@ -221,7 +231,7 @@ pub fn hincrbyfloat<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O)
             return out.err(&e);
         }
         let result = modify(s, h, key, now, new_hash, |v| {
-            let map = as_hash(v)?;
+            let map = as_hash(v, now)?;
             let current = match map.get(field) {
                 Some(b) => super::parse_float(b).ok_or(KvError::Other("hash value is not a float".into()))?,
                 None => 0.0,
@@ -231,7 +241,7 @@ pub fn hincrbyfloat<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O)
                 return Err(KvError::Other("increment would produce NaN or Infinity".into()));
             }
             let text = double_string(next);
-            map.insert(field, &text);
+            map.insert_keeping(field, &text);
             Ok(text)
         });
         match result {
@@ -260,6 +270,7 @@ pub fn hrandfield<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O) {
         Some(o) if eq(o, b"WITHVALUES") && args.len() == 4 => true,
         Some(_) => return out.error(SYNTAX),
     };
+    let now = a.now();
     read_key(a, args[1], out, |slot, out| {
         let map = match slot.map(|s| &s.value) {
             None => {
@@ -268,7 +279,11 @@ pub fn hrandfield<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O) {
             Some(Value::Hash(map)) => map,
             Some(_) => return out.err(&KvError::WrongType),
         };
-        let entries: Vec<(&[u8], &[u8])> = map.iter().collect();
+        let entries: Vec<(&[u8], &[u8])> = map.iter_at(now).collect();
+        if entries.is_empty() {
+            // Every field's lifetime is over.
+            return if count.is_some() { out.array(0) } else { out.null() };
+        }
         let pick = |n: usize| -> Vec<usize> {
             // Positive: distinct fields; negative: may repeat.
             let mut idx: Vec<usize> = (0..entries.len()).collect();
@@ -320,6 +335,7 @@ pub fn hscan<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O) {
     if std::str::from_utf8(args[2]).ok().and_then(|s| s.parse::<u64>().ok()).is_none() {
         return out.error("ERR invalid cursor");
     }
+    let now = a.now();
     read_key(a, args[1], out, |slot, out| {
         let map = match slot.map(|s| &s.value) {
             None => {
@@ -331,7 +347,7 @@ pub fn hscan<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O) {
             Some(_) => return out.err(&KvError::WrongType),
         };
         let hits: Vec<(&[u8], &[u8])> = map
-            .iter()
+            .iter_at(now)
             .filter(|(f, _)| pattern.is_none_or(|p| crate::core::kv_cache::glob::matches(p, f)))
             .collect();
         out.array(2);
@@ -343,6 +359,175 @@ pub fn hscan<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O) {
                 out.bulk(v);
             }
         }
+    });
+}
+
+/// The fields after `FIELDS numfields` at `args[at..]`.
+fn named_fields<'a, 'b>(args: &'a [&'b [u8]], at: usize) -> Result<&'a [&'b [u8]], &'static str> {
+    if !args.get(at).is_some_and(|w| eq(w, b"FIELDS")) {
+        return Err("ERR Mandatory argument FIELDS is missing or not at the right position");
+    }
+    let n = args.get(at + 1).and_then(|n| parse_int(n)).filter(|n| *n > 0);
+    let Some(n) = n else {
+        return Err("ERR Parameter `numFields` should be greater than 0");
+    };
+    let fields = args.get(at + 2..).unwrap_or(&[]);
+    if fields.len() as i64 != n {
+        return Err("ERR The `numfields` parameter must match the number of arguments");
+    }
+    Ok(fields)
+}
+
+/// Sends a field command's codes, one per field; `-2` for each on a key that
+/// is not there.
+fn send_codes<O: Reply>(codes: Result<Option<Vec<i64>>, KvError>, fields: usize, out: &mut O) {
+    match codes {
+        Ok(codes) => {
+            let codes = codes.unwrap_or_else(|| vec![-2; fields]);
+            out.array(codes.len());
+            for c in codes {
+                out.int(c);
+            }
+        }
+        Err(e) => out.err(&e),
+    }
+}
+
+/// `HEXPIRE key seconds [NX | XX | GT | LT] FIELDS numfields field …` and its
+/// millisecond and absolute forms. Per field: 1 set, 0 the condition was not
+/// met, 2 removed since the time is past, -2 no such field.
+pub fn hexpire<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O, unit: i64, absolute: bool) {
+    let key = args[1];
+    let n = match int_arg(args[2]) {
+        Ok(n) => n,
+        Err(e) => return out.err(&e),
+    };
+    if n < 0 {
+        return out.error("ERR invalid expire time, must be >= 0");
+    }
+    let condition = if eq(args[3], b"FIELDS") { None } else { Some(args[3]) };
+    if condition.is_some_and(|c| ![&b"NX"[..], b"XX", b"GT", b"LT"].iter().any(|w| eq(c, w))) {
+        return out.error("ERR Mandatory argument FIELDS is missing or not at the right position");
+    }
+    let fields = match named_fields(args, if condition.is_some() { 4 } else { 3 }) {
+        Ok(f) => f,
+        Err(e) => return out.error(e),
+    };
+    let now = a.now();
+    let at = n
+        .checked_mul(unit)
+        .and_then(|ms| if absolute { Some(ms) } else { ms.checked_add(now as i64) })
+        // Redis's own bound on a field's time.
+        .filter(|at| *at < 1 << 46);
+    let Some(at) = at else {
+        return out.error(&format!(
+            "ERR invalid expire time in '{}' command",
+            String::from_utf8_lossy(args[0]).to_ascii_lowercase()
+        ));
+    };
+    let at = at as u64;
+    let need: usize = fields.iter().map(|f| f.len() + ELEMENT_OVERHEAD).sum();
+    let h = a.hash(key);
+    a.write(h, |s| {
+        if let Err(e) = room(s, need) {
+            return out.err(&e);
+        }
+        let mut any = false;
+        let codes = modify_existing(s, h, key, now, |v| {
+            let map = as_hash(v, now)?;
+            let mut codes = Vec::with_capacity(fields.len());
+            for field in fields {
+                if map.get(field).is_none() {
+                    codes.push(-2);
+                    continue;
+                }
+                let current = map.deadline(field);
+                // A field without a lifetime lasts longer than any time.
+                let met = match condition {
+                    None => true,
+                    Some(c) if eq(c, b"NX") => current.is_none(),
+                    Some(c) if eq(c, b"XX") => current.is_some(),
+                    Some(c) if eq(c, b"GT") => current.is_some_and(|c| at > c),
+                    Some(_) => current.is_none_or(|c| at < c),
+                };
+                codes.push(if !met {
+                    0
+                } else if at <= now {
+                    map.remove(field);
+                    2
+                } else {
+                    map.set_deadline(field, at);
+                    any = true;
+                    1
+                });
+            }
+            Ok(codes)
+        });
+        if any {
+            s.note_field_ttls();
+        }
+        send_codes(codes, fields.len(), out);
+    });
+}
+
+/// `HTTL key FIELDS numfields field …` and its kin: what is left of each
+/// field's lifetime, or (`absolute`) when it ends. -1 is a field without one,
+/// -2 no field.
+pub fn httl<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O, millis: bool, absolute: bool) {
+    let fields = match named_fields(args, 2) {
+        Ok(f) => f,
+        Err(e) => return out.error(e),
+    };
+    let now = a.now();
+    read_key(a, args[1], out, |slot, out| {
+        let codes = match slot.map(|s| &s.value) {
+            None => Ok(None),
+            Some(Value::Hash(map)) => Ok(Some(
+                fields
+                    .iter()
+                    .map(|f| match (map.get_at(f, now), map.deadline(f)) {
+                        (None, _) => -2,
+                        (Some(_), None) => -1,
+                        (Some(_), Some(at)) => {
+                            let ms = if absolute { at } else { at.saturating_sub(now) };
+                            (if millis { ms } else { ms.div_ceil(1000) }) as i64
+                        }
+                    })
+                    .collect(),
+            )),
+            Some(_) => Err(KvError::WrongType),
+        };
+        send_codes(codes, fields.len(), out);
+    });
+}
+
+/// `HPERSIST key FIELDS numfields field …`: 1 per field whose lifetime was
+/// taken away.
+pub fn hpersist<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O) {
+    let key = args[1];
+    let fields = match named_fields(args, 2) {
+        Ok(f) => f,
+        Err(e) => return out.error(e),
+    };
+    let now = a.now();
+    let h = a.hash(key);
+    a.write(h, |s| {
+        let codes = modify_existing(s, h, key, now, |v| {
+            let map = as_hash(v, now)?;
+            Ok(fields
+                .iter()
+                .map(|f| {
+                    if map.get(f).is_none() {
+                        -2
+                    } else if map.clear_deadline(f) {
+                        1
+                    } else {
+                        -1
+                    }
+                })
+                .collect::<Vec<i64>>())
+        });
+        send_codes(codes, fields.len(), out);
     });
 }
 

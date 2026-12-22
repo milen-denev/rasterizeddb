@@ -1,0 +1,652 @@
+//! What the catalogue knows past a table's stored schema: a column's enum or
+//! domain type, a view's columns with the types of the columns they show,
+//! routines and triggers with the statements that make them.
+//!
+//! An enum or a domain column is stored as its base type and a check named
+//! for the type (`user_types::CONSTRAINT_PREFIX`,
+//! `domains::CONSTRAINT_PREFIX`). [`UserTypes::apply`] reads the type back
+//! off that check, so `pg_attribute`, `information_schema.columns` and
+//! `pg_dump` say `mood`, not `text`. The checks themselves are no
+//! constraint a client made, and [`super::build_model`] lists none of them.
+
+use super::*;
+use crate::core::rql::domains::{self, Domain};
+use crate::core::rql::privileges::{self, AclRow};
+use crate::core::rql::triggers::{Event, Timing, TriggerDef};
+use crate::core::rql::user_types::{self, EnumType};
+use crate::core::rql::views::{ViewDef, ViewKind};
+
+/// `pg_language.oid` of PL/pgSQL, as `pg_proc.prolang` names it.
+pub(super) const PLPGSQL: i64 = 13_000;
+/// Of `LANGUAGE javascript` (`core::js`).
+pub(super) const JAVASCRIPT: i64 = 13_001;
+
+/// The enum types and domains of a database.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct UserTypes {
+    pub enums: Vec<EnumType>,
+    pub domains: Vec<Domain>,
+}
+
+/// A type as `information_schema` spells it out (`columns`, `domains`,
+/// `routines`, `parameters`). `None` is NULL: the type has no such figure.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Described {
+    pub data_type: String,
+    pub udt_schema: &'static str,
+    pub udt_name: String,
+    pub character_length: Option<i64>,
+    pub octet_length: Option<i64>,
+    pub precision: Option<i64>,
+    pub radix: Option<i64>,
+    pub scale: Option<i64>,
+    pub datetime: Option<i64>,
+    /// The domain it is, whose base type the rest describes.
+    pub domain: Option<String>,
+}
+
+/// Whether `oid` is an array type's: a built-in one, or a user type's (the
+/// odd oid after the type's own, `user_types::oid_of`).
+pub(crate) fn is_array_type(oid: i64) -> bool {
+    BUILTIN_TYPES.iter().any(|b| b.5 != 0 && b.5 == oid) || (900_000_000..1_000_000_000).contains(&oid) && oid % 2 == 1
+}
+
+fn same_name(a: &str, b: &str) -> bool {
+    a == b || crate::core::sql_scan::shown_spaces(a) == crate::core::sql_scan::shown_spaces(b)
+}
+
+/// A modifier written in a type's text: `varchar(80)`, `numeric(10,2)`,
+/// `timestamp(3) with time zone`; -1 for none.
+fn written_typmod(text: &str, oid: i64) -> i64 {
+    let (Some(open), Some(close)) = (text.find('('), text.rfind(')')) else { return -1 };
+    if close < open {
+        return -1;
+    }
+    let numbers: Vec<i64> = text[open + 1..close].split(',').filter_map(|n| n.trim().parse().ok()).collect();
+    match (oid, numbers.as_slice()) {
+        (1042 | 1043, [n]) => n + 4,
+        (1700, [p]) => (p << 16) + 4,
+        (1700, [p, s]) => ((p << 16) | (s & 0xffff)) + 4,
+        (1083 | 1114 | 1184 | 1186 | 1266 | 1560 | 1562, [n]) => *n,
+        _ => -1,
+    }
+}
+
+impl UserTypes {
+    pub(crate) async fn load(database: &Arc<Database>, tx: Option<crate::core::mvcc::transaction::TxId>) -> UserTypes {
+        UserTypes {
+            enums: Box::pin(user_types::load(database, None, tx)).await.unwrap_or_default(),
+            domains: Box::pin(domains::load(database, None, tx)).await.unwrap_or_default(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.enums.is_empty() && self.domains.is_empty()
+    }
+
+    fn domain(&self, oid: i64) -> Option<&Domain> {
+        self.domains.iter().find(|d| user_types::oid_of(&d.name) == oid)
+    }
+
+    /// The oid of the type `name` writes: a built-in one, an enum, a domain,
+    /// or an array of one; 0 for none.
+    pub(crate) fn oid_named(&self, name: &str) -> i64 {
+        let builtin = type_oid_by_name(name);
+        if builtin != 0 {
+            return builtin;
+        }
+        let name = name.trim();
+        let (name, array) = match name.strip_suffix("[]") {
+            Some(element) => (element.trim(), 1),
+            None => (name, 0),
+        };
+        let name = user_types::fold(crate::core::sql_scan::last_name_segment(name));
+        let known = self.enums.iter().map(|e| &e.name).chain(self.domains.iter().map(|d| &d.name)).any(|n| *n == name);
+        if known { user_types::oid_of(&name) + array } else { 0 }
+    }
+
+    /// The name of the user type `oid` is, as `format_type` writes it.
+    pub(crate) fn display(&self, oid: i64) -> Option<String> {
+        let names = self.enums.iter().map(|e| &e.name).chain(self.domains.iter().map(|d| &d.name));
+        names.into_iter().find_map(|name| match oid - user_types::oid_of(name) {
+            0 => Some(user_types::display_name(name)),
+            1 => Some(format!("{}[]", user_types::display_name(name))),
+            _ => None,
+        })
+    }
+
+    /// A type written in a routine's declaration, as `format_type` prints it
+    /// without its modifier, which a parameter does not keep.
+    fn printed(&self, written: &str) -> String {
+        let oid = self.oid_named(written);
+        format_type(oid, None).or_else(|| self.display(oid)).unwrap_or_else(|| written.trim().to_string())
+    }
+
+    /// A domain's base type and its modifier.
+    pub(crate) fn base_of(&self, domain: &Domain) -> (i64, i64) {
+        let oid = self.oid_named(&domain.base);
+        (oid, if is_array_type(oid) { -1 } else { written_typmod(&domain.base, oid) })
+    }
+
+    /// A type's storage length and collation, as `pg_attribute` copies them.
+    fn storage(&self, oid: i64) -> (i64, i64) {
+        if let Some(b) = BUILTIN_TYPES.iter().find(|b| b.0 == oid) {
+            return (b.2, collation_of(oid));
+        }
+        match self.domain(oid) {
+            // A domain over a domain cannot be made here, so this ends.
+            Some(d) => {
+                let base = self.base_of(d).0;
+                if base == oid || base == 0 { (-1, 0) } else { self.storage(base) }
+            }
+            None if is_array_type(oid) => (-1, 0),
+            None if self.enums.iter().any(|e| e.oid() == oid) => (4, 0),
+            None => (-1, 0),
+        }
+    }
+
+    /// Gives each of a table's columns that is of an enum or a domain that
+    /// type, off the check that keeps it to it.
+    pub(crate) fn apply(&self, schema: &TableSchema, columns: &mut [Column]) {
+        if self.is_empty() {
+            return;
+        }
+        for check in schema.checks.iter().filter(|c| !c.is_deleted && is_type_check(&c.name)) {
+            if let Some((ty, column)) = user_types::constraint_parts(&check.name, &check.expression) {
+                let Some(e) = self.enums.iter().find(|e| e.name == ty) else { continue };
+                let Some(c) = columns.iter_mut().find(|c| same_name(&c.name, &column)) else { continue };
+                let array = is_array_type(c.type_oid);
+                c.type_oid = e.oid() + i64::from(array);
+                c.typmod = -1;
+                (c.len, c.collation) = self.storage(c.type_oid);
+                continue;
+            }
+            let Some(rest) = check.name.strip_prefix(domains::CONSTRAINT_PREFIX) else { continue };
+            // `<domain>__<column>[__<check>]`. Either name may hold `__`:
+            // the longest pair that fits is the one that was written.
+            let mut found: Option<(usize, &Domain, usize)> = None;
+            for d in &self.domains {
+                let Some(rest) = rest.strip_prefix(d.name.as_str()).and_then(|r| r.strip_prefix("__")) else { continue };
+                for (i, c) in columns.iter().enumerate() {
+                    let fits = rest.strip_prefix(c.name.as_str()).is_some_and(|r| r.is_empty() || r.starts_with("__"));
+                    let length = d.name.len() + c.name.len();
+                    if fits && found.is_none_or(|(best, _, _)| length > best) {
+                        found = Some((length, d, i));
+                    }
+                }
+            }
+            let Some((_, domain, i)) = found else { continue };
+            let c = &mut columns[i];
+            c.type_oid = user_types::oid_of(&domain.name);
+            c.typmod = -1;
+            // The domain's own NOT NULL and default are the type's, not the
+            // column's, which `pg_attribute` lists apart.
+            if domain.not_null {
+                let marker = domains::own_not_null_marker(&domain.name, &c.name);
+                c.not_null = schema.checks.iter().any(|k| !k.is_deleted && k.name == marker);
+            }
+            if domain.default.is_some() && c.default == domain.default {
+                c.default = None;
+            }
+        }
+    }
+
+    /// `oid` with `typmod`, as `information_schema` describes a type.
+    pub(crate) fn described(&self, oid: i64, typmod: i64) -> Described {
+        if let Some(d) = self.domain(oid) {
+            let (base, base_typmod) = self.base_of(d);
+            if base != oid {
+                return Described { domain: Some(d.name.clone()), ..self.described(base, base_typmod) };
+            }
+        }
+        if let Some(e) = self.enums.iter().find(|e| e.oid() == oid || e.oid() + 1 == oid) {
+            let array = e.oid() != oid;
+            return Described {
+                data_type: if array { "ARRAY" } else { "USER-DEFINED" }.to_string(),
+                udt_schema: "public",
+                udt_name: if array { format!("_{}", e.name) } else { e.name.clone() },
+                ..Described::default()
+            };
+        }
+        if let Some(element) = BUILTIN_TYPES.iter().find(|b| b.5 != 0 && b.5 == oid) {
+            return Described {
+                data_type: "ARRAY".to_string(),
+                udt_schema: "pg_catalog",
+                udt_name: format!("_{}", element.1),
+                ..Described::default()
+            };
+        }
+        let Some(builtin) = BUILTIN_TYPES.iter().find(|b| b.0 == oid) else {
+            return Described { data_type: "text".to_string(), udt_schema: "pg_catalog", udt_name: "text".to_string(), ..Described::default() };
+        };
+        let modifier = (typmod >= 0).then_some(typmod);
+        let mut out = Described {
+            data_type: match builtin.1 {
+                "vector" | "halfvec" | "sparsevec" => "USER-DEFINED".to_string(),
+                _ => type_display(oid).unwrap_or_else(|| builtin.1.to_string()),
+            },
+            udt_schema: "pg_catalog",
+            udt_name: builtin.1.to_string(),
+            ..Described::default()
+        };
+        let binary = |bits: i64, scale: Option<i64>| (Some(bits), Some(2), scale);
+        match oid {
+            21 => (out.precision, out.radix, out.scale) = binary(16, Some(0)),
+            23 => (out.precision, out.radix, out.scale) = binary(32, Some(0)),
+            20 => (out.precision, out.radix, out.scale) = binary(64, Some(0)),
+            700 => (out.precision, out.radix, out.scale) = binary(24, None),
+            701 => (out.precision, out.radix, out.scale) = binary(53, None),
+            1700 => {
+                let declared = modifier.map(|m| m - 4);
+                out.precision = declared.map(|m| (m >> 16) & 0xffff);
+                out.radix = Some(10);
+                out.scale = declared.map(|m| m & 0xffff);
+            }
+            25 | 1042 | 1043 => {
+                out.character_length = modifier.map(|m| m - 4).filter(|n| *n > 0);
+                out.octet_length = Some(out.character_length.map_or(1_073_741_824, |n| n * 4));
+            }
+            1560 | 1562 => out.character_length = modifier,
+            1082 => out.datetime = Some(0),
+            1083 | 1114 | 1184 | 1186 | 1266 => out.datetime = Some(modifier.unwrap_or(6)),
+            _ => {}
+        }
+        out
+    }
+}
+
+/// A table's columns with their enum and domain types.
+pub(crate) fn typed_columns(schema: &TableSchema, types: &UserTypes) -> Vec<Column> {
+    let mut columns = table_columns(schema);
+    types.apply(schema, &mut columns);
+    columns
+}
+
+// ------------------------------------------------------------------- views
+
+/// Each view's columns (a materialized view's are its table's): what its
+/// query is described as, with the type, modifier, length and collation of
+/// the table column where an item is one, as PostgreSQL's view has them. A
+/// `varchar(80)` read through a view was `text`, a `numeric(10,2)` one
+/// `numeric`.
+pub(crate) async fn view_columns(database: &Arc<Database>, views: &[ViewDef], types: &UserTypes) -> Vec<(String, Vec<Column>)> {
+    let mut out: Vec<(String, Vec<Column>)> = Vec::new();
+    for view in views.iter().filter(|v| v.kind != ViewKind::Materialized) {
+        let select = format!("SELECT * FROM {}", quote_ident(&view.name));
+        let fields = match Box::pin(crate::pgwire::describe_query(database, &select)).await {
+            Ok(Some((fields, true))) => fields,
+            _ => Vec::new(),
+        };
+        let columns = fields
+            .iter()
+            .enumerate()
+            .map(|(i, (name, ty))| {
+                let oid = ty.pg_oid() as i64;
+                let (len, collation) = types.storage(oid);
+                Column {
+                    attnum: i as i64 + 1,
+                    name: name.clone(),
+                    type_oid: oid,
+                    typmod: ty.pg_typmod() as i64,
+                    len,
+                    not_null: false,
+                    default: None,
+                    identity: "",
+                    generated: "",
+                    collation,
+                    // A view stores nothing.
+                    compression: String::new(),
+                }
+            })
+            .collect();
+        out.push((view.name.clone(), columns));
+    }
+    settle_views(database, views, types, &mut out);
+    out
+}
+
+/// Gives the columns `done` holds of each view the types of the columns they
+/// show. A view over a view waits for that one's: again until nothing
+/// changes, once for each level at most.
+fn settle_views(database: &Database, views: &[ViewDef], types: &UserTypes, done: &mut [(String, Vec<Column>)]) {
+    for _ in 0..done.len().min(16) {
+        let mut changed = false;
+        for i in 0..done.len() {
+            let Some(view) = views.iter().find(|v| v.name == done[i].0) else { continue };
+            let sources = Sources { database, views, types, done: &*done };
+            let origins = origins_over(&view.definition, &|name| sources.columns(name, 0));
+            let mut columns = done[i].1.clone();
+            settle(&mut columns, origins.as_deref(), types, false);
+            let same = columns.iter().zip(&done[i].1).all(|(a, b)| (a.type_oid, a.typmod) == (b.type_oid, b.typmod));
+            if !same {
+                done[i].1 = columns;
+                changed = true;
+            }
+        }
+        if !changed {
+            return;
+        }
+    }
+}
+
+/// A materialized view's columns as PostgreSQL types them. Its table keeps
+/// a computed `sum(total)` as `numeric(38,2)`; the reference's `sum` is a
+/// plain `numeric`.
+pub(super) fn settle_materialized(
+    database: &Database,
+    view: &ViewDef,
+    views: &[ViewDef],
+    done: &[(String, Vec<Column>)],
+    types: &UserTypes,
+    columns: &mut [Column],
+) {
+    let sources = Sources { database, views, types, done };
+    let origins = origins_over(&view.definition, &|name| sources.columns(name, 0));
+    settle(columns, origins.as_deref(), types, true);
+}
+
+/// The columns a query's `FROM` list may show.
+struct Sources<'a> {
+    database: &'a Database,
+    views: &'a [ViewDef],
+    types: &'a UserTypes,
+    done: &'a [(String, Vec<Column>)],
+}
+
+impl Sources<'_> {
+    fn columns(&self, name: &str, depth: usize) -> Option<(i64, Vec<OriginColumn>)> {
+        let cut = |columns: &[Column]| {
+            columns
+                .iter()
+                .map(|c| OriginColumn { attnum: c.attnum, name: c.name.clone(), type_oid: c.type_oid, typmod: c.typmod })
+                .collect::<Vec<_>>()
+        };
+        if let Some((name, columns)) = self.done.iter().find(|(n, _)| n.eq_ignore_ascii_case(name)) {
+            return Some((oid_of(name), cut(columns)));
+        }
+        let relation = self.database.relation(name)?;
+        let schema = relation.schema();
+        let mut columns = typed_columns(&schema, self.types);
+        // A materialized view read through another view.
+        if depth < 8 && let Some(view) = self.views.iter().find(|v| v.kind == ViewKind::Materialized && v.name.eq_ignore_ascii_case(name)) {
+            let origins = origins_over(&view.definition, &|n| self.columns(n, depth + 1));
+            settle(&mut columns, origins.as_deref(), self.types, true);
+        }
+        Some((oid_of(name), cut(&columns)))
+    }
+}
+
+/// Writes the origins' types into `columns`, where the two line up.
+/// `stored`: the columns are a materialized view's table's.
+fn settle(columns: &mut [Column], origins: Option<&[Option<ColumnOrigin>]>, types: &UserTypes, stored: bool) {
+    let origins = origins.filter(|o| o.len() == columns.len());
+    for (i, column) in columns.iter_mut().enumerate() {
+        match origins.and_then(|o| o[i].as_ref()) {
+            Some(origin) => {
+                column.type_oid = i64::from(origin.type_oid);
+                column.typmod = i64::from(origin.typmod);
+                (column.len, column.collation) = types.storage(column.type_oid);
+            }
+            // 38 digits is what the engine keeps a computed NUMERIC in.
+            None if stored && column.type_oid == 1700 && column.typmod >= 4 && ((column.typmod - 4) >> 16) == 38 => {
+                column.typmod = -1;
+            }
+            None => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------- routines
+
+/// A user's function or procedure, as `pg_proc` lists it.
+#[derive(Debug, Clone)]
+pub(crate) struct ProcRow {
+    pub oid: i64,
+    pub name: String,
+    /// The key its privileges are kept under (`@function:f`).
+    pub key: String,
+    pub owner: i64,
+    /// `proacl`; empty, listed as NULL, for the default.
+    pub acl: Vec<String>,
+    /// `f` or `p`.
+    pub kind: &'static str,
+    /// `pg_get_function_result`: `integer`, `SETOF text`, `TABLE(a integer)`.
+    pub result: String,
+    pub result_oid: i64,
+    /// `pg_get_function_arguments`, which is the identity too: a parameter
+    /// has no default here.
+    pub arguments: String,
+    pub arg_oids: Vec<i64>,
+    pub arg_names: Vec<String>,
+    /// The columns of `RETURNS TABLE (…)`: name and type.
+    pub table_columns: Vec<(String, i64)>,
+    pub returns_set: bool,
+    pub language: String,
+    pub body: String,
+    pub strict: bool,
+    pub definer: bool,
+    pub volatility: char,
+}
+
+impl ProcRow {
+    pub(crate) fn language_oid(&self) -> i64 {
+        if self.language.eq_ignore_ascii_case("plpgsql") {
+            PLPGSQL
+        } else if self.language.eq_ignore_ascii_case(crate::core::js::LANGUAGE) {
+            JAVASCRIPT
+        } else {
+            14
+        }
+    }
+
+    /// `pg_get_functiondef`: the statement that makes the routine again.
+    pub(crate) fn definition(&self) -> String {
+        let (word, tag) = if self.kind == "p" { ("PROCEDURE", "$procedure") } else { ("FUNCTION", "$function") };
+        let mut out = format!("CREATE OR REPLACE {word} public.{}({})\n", quote_ident(&self.name), self.arguments);
+        if self.kind != "p" {
+            out.push_str(&format!(" RETURNS {}\n", self.result));
+        }
+        out.push_str(&format!(" LANGUAGE {}\n", self.language.to_ascii_lowercase()));
+        let attributes = self.attributes();
+        if !attributes.is_empty() {
+            out.push_str(&format!(" {attributes}\n"));
+        }
+        // A quote the body does not hold, as PostgreSQL makes one.
+        let mut quote = tag.to_string();
+        while self.body.contains(&quote) {
+            quote.push('x');
+        }
+        quote.push('$');
+        out.push_str(&format!("AS {quote}{}{quote}\n", self.body));
+        out
+    }
+
+    /// `IMMUTABLE STRICT SECURITY DEFINER`: what is not the default.
+    pub(crate) fn attributes(&self) -> String {
+        let mut words = Vec::new();
+        match self.volatility {
+            'i' => words.push("IMMUTABLE"),
+            's' => words.push("STABLE"),
+            _ => {}
+        }
+        if self.strict {
+            words.push("STRICT");
+        }
+        if self.definer {
+            words.push("SECURITY DEFINER");
+        }
+        words.join(" ")
+    }
+}
+
+/// `proacl` of the routine kept under `key`: PUBLIC's default EXECUTE and
+/// the owner's own, then each grant; empty while both stand alone.
+fn routine_acl(acl: &[AclRow], key: &str) -> Vec<String> {
+    let rows: Vec<&AclRow> = acl.iter().filter(|a| a.relation == key).collect();
+    let closed = rows.iter().any(|a| a.privilege == privileges::NOEXECUTE);
+    let grants: Vec<&&AclRow> = rows.iter().filter(|a| a.privilege == "EXECUTE" && a.grantee != "public").collect();
+    if !closed && grants.is_empty() {
+        return Vec::new();
+    }
+    let owner = acl_name(privileges::owner_of(acl, key).unwrap_or("postgres"));
+    let mut out = Vec::new();
+    if !closed {
+        out.push(format!("=X/{owner}"));
+    }
+    out.push(format!("{owner}=X/{owner}"));
+    for g in grants {
+        out.push(format!("{}=X{}/{}", acl_name(&g.grantee), if g.grantable { "*" } else { "" }, acl_name(&g.grantor)));
+    }
+    out
+}
+
+pub(super) async fn procs(
+    database: &Arc<Database>,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
+    types: &UserTypes,
+    acl: &[AclRow],
+    roles: &[RoleRow],
+) -> Vec<ProcRow> {
+    let routines = Box::pin(crate::core::rql::functions::load(database, None, tx)).await.unwrap_or_default();
+    routines
+        .into_iter()
+        .map(|r| {
+            let procedure = matches!(r.kind, crate::core::rql::functions::RoutineKind::Procedure);
+            let arguments = r
+                .arg_names
+                .iter()
+                .zip(r.arg_types.iter())
+                .map(|(name, ty)| {
+                    let ty = types.printed(ty);
+                    let mode = if procedure { "IN " } else { "" };
+                    if name.is_empty() { format!("{mode}{ty}") } else { format!("{mode}{} {ty}", quote_ident(name)) }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let lower = r.return_type.trim().to_ascii_lowercase();
+            let table: Option<Vec<(String, String)>> = lower.starts_with("table(").then(|| {
+                // The last `)` alone closes the list: `numeric(10,2)` keeps its own.
+                let list = &r.return_type.trim()["table(".len()..];
+                let list = list.strip_suffix(')').unwrap_or(list);
+                crate::core::sql_scan::split_top_level(list, b',')
+                    .into_iter()
+                    .filter_map(|c| {
+                        let c = c.trim();
+                        let end = if c.starts_with('"') {
+                            crate::core::sql_scan::quoted_end(c.as_bytes(), 0, b'"')
+                        } else {
+                            c.find(char::is_whitespace)?
+                        };
+                        Some((user_types::fold(&c[..end]), c.get(end..)?.trim().to_string()))
+                    })
+                    .collect()
+            });
+            let result = match &table {
+                Some(columns) => format!(
+                    "TABLE({})",
+                    columns.iter().map(|(n, ty)| format!("{} {}", quote_ident(n), types.printed(ty))).collect::<Vec<_>>().join(", ")
+                ),
+                None if r.returns_set => format!("SETOF {}", types.printed(&r.return_type)),
+                None => types.printed(&r.return_type),
+            };
+            let table_columns: Vec<(String, i64)> =
+                table.unwrap_or_default().into_iter().map(|(n, ty)| (n, types.oid_named(&ty))).collect();
+            let key = format!("@{}:{}", if procedure { "procedure" } else { "function" }, r.name);
+            ProcRow {
+                oid: routine_oid(&r.name, &r.arg_types),
+                owner: privileges::owner_of(acl, &key)
+                    .and_then(|o| roles.iter().find(|r| r.name == o).map(|r| r.oid))
+                    .unwrap_or(BOOTSTRAP_ROLE),
+                acl: routine_acl(acl, &key),
+                definer: privileges::is_definer(acl, &key),
+                key,
+                name: r.name.clone(),
+                kind: if procedure { "p" } else { "f" },
+                result,
+                result_oid: match table_columns.as_slice() {
+                    _ if procedure => 0,
+                    [] => types.oid_named(&r.return_type),
+                    [(_, only)] => *only,
+                    // `record`.
+                    _ => 2249,
+                },
+                arguments,
+                arg_oids: r.arg_types.iter().map(|t| types.oid_named(t)).collect(),
+                arg_names: r.arg_names.clone(),
+                table_columns,
+                returns_set: r.returns_set || lower.starts_with("table("),
+                language: r.language.clone(),
+                body: r.body.clone(),
+                strict: r.strict,
+                volatility: r.volatility,
+            }
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------- triggers
+
+/// `pg_trigger.tgtype`: PostgreSQL's bits for the level, the timing and the
+/// events.
+pub(super) fn trigger_type(t: &TriggerDef) -> i64 {
+    let mut bits = i64::from(t.row_level);
+    if t.timing == Timing::Before {
+        bits |= 2;
+    }
+    for event in &t.events {
+        bits |= match event {
+            Event::Insert => 4,
+            Event::Delete => 8,
+            Event::Update => 16,
+            Event::Truncate => 32,
+        };
+    }
+    bits
+}
+
+pub(super) fn timing_word(t: &TriggerDef) -> &'static str {
+    match t.timing {
+        Timing::Before => "BEFORE",
+        Timing::After => "AFTER",
+    }
+}
+
+/// `EXECUTE FUNCTION touch('a')`: what the trigger does.
+pub(super) fn trigger_action(t: &TriggerDef, qualified: bool) -> String {
+    format!(
+        "EXECUTE FUNCTION {}{}({})",
+        if qualified { "public." } else { "" },
+        quote_ident(&t.function),
+        t.args.iter().map(|a| crate::auth::quote(a)).collect::<Vec<_>>().join(", ")
+    )
+}
+
+/// `pg_get_triggerdef`: the `CREATE TRIGGER` that makes it again. `pretty`
+/// leaves the table's schema off, as PostgreSQL does; `qualified` names the
+/// function's too, as it does under the empty `search_path` of a dump.
+pub(crate) fn trigger_definition(t: &TriggerDef, pretty: bool, qualified: bool) -> String {
+    // PostgreSQL's order, whatever order they were written in.
+    let events: Vec<String> = [Event::Insert, Event::Delete, Event::Update, Event::Truncate]
+        .into_iter()
+        .filter(|e| t.events.contains(e))
+        .map(|e| {
+            if e == Event::Update && !t.update_columns.is_empty() {
+                let columns: Vec<String> = t.update_columns.iter().map(|c| quote_ident(c)).collect();
+                format!("UPDATE OF {}", columns.join(", "))
+            } else {
+                e.word().to_string()
+            }
+        })
+        .collect();
+    format!(
+        "CREATE TRIGGER {} {} {} ON {}{} FOR EACH {}{} {}",
+        quote_ident(&t.name),
+        timing_word(t),
+        events.join(" OR "),
+        if pretty { "" } else { "public." },
+        quote_ident(&t.table),
+        if t.row_level { "ROW" } else { "STATEMENT" },
+        if t.when.is_empty() { String::new() } else { format!(" WHEN (({}))", t.when) },
+        trigger_action(t, qualified)
+    )
+}

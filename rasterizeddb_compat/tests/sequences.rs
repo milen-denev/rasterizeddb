@@ -227,3 +227,28 @@ async fn a_sequence_reads_as_a_relation() {
         .expect("serial");
     assert_eq!(rows(&c, "SELECT last_value, is_called FROM ser_id_seq").await, ["2|t"]);
 }
+
+/// A read-only transaction advances no sequence: `nextval` and `setval` ran
+/// there, and a read-only connection used up ids.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_only_transaction_advances_no_sequence() {
+    let server = TestServer::start().await.expect("server");
+    let c = client(&server).await;
+    c.batch_execute("CREATE SEQUENCE s; CREATE TABLE t (id INT PRIMARY KEY, v TEXT)").await.expect("made");
+    assert_eq!(rows(&c, "SELECT nextval('s')").await, ["1"]);
+    for sql in ["SELECT nextval('s')", "/* q */ select setval('s', 50)", "WITH q AS (SELECT nextval('s') AS n) SELECT n FROM q"] {
+        c.batch_execute("BEGIN READ ONLY").await.expect("begin");
+        assert_eq!(code(&c, sql).await, "25006", "{sql}");
+        c.batch_execute("ROLLBACK").await.expect("rollback");
+    }
+    c.batch_execute("BEGIN READ ONLY").await.expect("begin");
+    // Reading one, and naming the function in a text, advance nothing.
+    assert_eq!(rows(&c, "SELECT currval('s'), 'nextval(''s'')'").await, ["1|nextval('s')"]);
+    assert_eq!(rows(&c, "SELECT last_value FROM s").await, ["1"]);
+    assert_eq!(code(&c, "SELECT nextval('no_such')").await, "42P01");
+    c.batch_execute("ROLLBACK").await.expect("rollback");
+    c.batch_execute("SET default_transaction_read_only = on").await.expect("set");
+    assert_eq!(code(&c, "SELECT nextval('s')").await, "25006");
+    c.batch_execute("SET default_transaction_read_only = off").await.expect("set");
+    assert_eq!(rows(&c, "SELECT nextval('s')").await, ["2"]);
+}
