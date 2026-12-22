@@ -6467,6 +6467,13 @@ where
     // guard, or, past it, re-file the table under a second name.
     let canonical = database.resolve_key(table_name);
     let table_name = canonical.as_deref().unwrap_or(table_name);
+    // A column-only table made again from its row files would be a row table,
+    // and without the rows in its row groups.
+    if database.schema_view(table_name).is_some_and(|v| v.schema().special.is_column_only()) {
+        return Err(format!(
+            "0A000: rewriting the rows of column-only table \"{table_name}\" is not supported: they are kept by column"
+        ));
+    }
     // A columnar table is rewritten as a plain one, whose files take raw
     // row versions, and is columnar again at the end.
     #[cfg(feature = "columnar")]
@@ -22580,8 +22587,8 @@ async fn execute_alter_table_action(
         // of its row files carries: a column is added to its schema alone
         // (a group without it reads NULL), after the few rows that wait in
         // the row files are moved into groups, as this transaction.
-        // (In a shard's Raft group its rows stay in the row files, which
-        // take the column as any table's do.)
+        // (In a shard's Raft group its rows stay in the row files, whose
+        // rewrite is refused while there are any: `rewrite_rows`.)
         #[cfg(all(feature = "columnar", feature = "sharding_raft"))]
         let in_groups = !crate::core::shard::capture::active();
         #[cfg(all(feature = "columnar", not(feature = "sharding_raft")))]
@@ -33006,6 +33013,29 @@ mod fold_parts_tests {
         }
         assert_eq!(total, 250_003);
         assert_eq!(fold_parts(&bytes[..1000]).len(), 1);
+    }
+}
+
+#[cfg(all(test, feature = "columnar"))]
+mod column_only_rewrite_tests {
+    use super::*;
+
+    /// The way an `ADD COLUMN` takes in a shard's Raft group: it made the
+    /// table a row table.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_column_only_tables_rows_are_not_rewritten() {
+        let db = crate::replication::test_support::in_memory_database().await;
+        for sql in ["CREATE TABLE co (id INT, v INT) USING column_only", "INSERT INTO co (id, v) VALUES (1, 10)"] {
+            let purpose = recognize_query_purpose(sql).expect("parses");
+            let out = execute_with_sync(purpose, db.clone(), true).await;
+            assert_ne!(out.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&out[1..]));
+        }
+        let tx = db.transactions.begin();
+        let refused = rewrite_rows(&db, "co", tx, |_, versions| Ok(versions)).await.expect_err("refused");
+        db.transactions.abort(tx);
+        assert!(refused.starts_with("0A000: "), "{refused}");
+        let kept = db.schema_view("co").is_some_and(|v| v.schema().special.is_column_only());
+        assert!(kept, "the table keeps its kind");
     }
 }
 
