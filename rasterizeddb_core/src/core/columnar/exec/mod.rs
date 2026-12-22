@@ -394,7 +394,7 @@ pub async fn describe(database: &Arc<Database>, sql: &str) -> Option<Vec<(String
         let relation = database.relation_for(&name, crate::core::mvcc::owner::ensure(), mode).await.ok()??;
         let crate::core::database::Relation::Plain(table) = relation else { return None };
         let segment = super::store::held(&table).await;
-        let (fields, _) = fields_of(&table.schema.fields, wanted.as_ref(), false)?;
+        let (fields, _) = fields_of(&table.schema, wanted.as_ref(), false)?;
         let meta = TableMeta { name: name.clone(), fields, groups: Vec::new(), rows: 0, segment, table };
         catalog.insert(name, std::sync::Arc::new(meta));
     }
@@ -610,14 +610,16 @@ fn plain_read(q: &Query) -> bool {
 
 /// A table's fields as the engine computes in them, and the stored ones of
 /// those that are wanted; `None` when all are and one is of a type it does
-/// not know.
+/// not know. A shredded JSON column is one of those: what the table holds is
+/// the `uuid` its document is found by, which is no answer to anybody.
 #[allow(clippy::type_complexity)]
 fn fields_of(
-    fields: &[SchemaField],
+    schema: &crate::core::row::schema::TableSchema,
     wanted: Option<&HashSet<String>>,
     raw: bool,
 ) -> Option<(Vec<FieldMeta>, Vec<(SchemaField, Class)>)> {
-    let all_fields = super::store::group_fields(fields);
+    let all_fields = super::store::group_fields(&schema.fields);
+    let shredded = |name: &str| schema.json_columns.iter().any(|j| !j.is_deleted && j.column.eq_ignore_ascii_case(name));
     let mut fields = Vec::new();
     let mut read: Vec<(SchemaField, Class)> = Vec::new();
     for (f, class) in &all_fields {
@@ -631,7 +633,7 @@ fn fields_of(
             _ => f.db_type.clone(),
         };
         let scale = f.scale.unwrap_or(crate::core::value_codec::DECIMAL_SCALE);
-        let ty = ty_of(&db).map(|ty| match (ty, class) {
+        let ty = ty_of(&db).filter(|_| !shredded(&f.name)).map(|ty| match (ty, class) {
             (Ty::Dec(_), Class::Int { .. }) if scale <= DEC_SCALE => Ty::Dec(scale as u8),
             // A plain read passes each value's cell through, past 38 digits
             // too ([`plain_read`]).
@@ -672,7 +674,7 @@ async fn load_meta(
     visibility: &Visibility,
     raw: bool,
 ) -> Result<Option<TableMeta>, String> {
-    let Some((fields, read)) = fields_of(&table.schema.fields, wanted, raw) else { return Ok(None) };
+    let Some((fields, read)) = fields_of(&table.schema, wanted, raw) else { return Ok(None) };
     if table.io_pointers().is_err() {
         return Ok(None);
     }
