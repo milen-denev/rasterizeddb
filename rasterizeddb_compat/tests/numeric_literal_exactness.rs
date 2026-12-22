@@ -155,8 +155,9 @@ async fn numeric_constants_are_exact_or_refused() {
     assert_eq!(row().await.len(), 1, "a refused DELETE removed the row");
 
     // Text computed and cast for a number column is read as a number; without
-    // the cast it is refused from its type, as PostgreSQL 18 refuses it.
-    let e = sqlx::query("UPDATE h SET b = '5' || '' WHERE id = 1").execute(&pool).await.unwrap_err();
+    // the cast it is refused from its type, as PostgreSQL 18 refuses it. (Of
+    // strings alone, `'5' || ''`, nothing is refused: they may be bound values.)
+    let e = sqlx::query("UPDATE h SET b = i::text || '' WHERE id = 1").execute(&pool).await.unwrap_err();
     assert_eq!(e.as_database_error().and_then(|d| d.code()).as_deref(), Some("42804"), "{e}");
     sqlx::query("UPDATE h SET b = ('5' || '')::bigint, h = ('7.25' || '')::numeric WHERE id = 1").execute(&pool).await.unwrap();
     let r = sqlx::query("SELECT b, h::text AS h FROM h WHERE id = 1").fetch_one(&pool).await.unwrap();
