@@ -3544,6 +3544,10 @@ struct SessionState {
     kept_ddl_locks: bool,
     /// This session's temporary tables (`temp_tables`).
     temp_tables: Vec<temp_tables::TempTable>,
+    /// While a write held to row security runs a row at a time: the
+    /// relations its policies read, on which the role's own privileges are
+    /// not asked again (`policies::Applied::reads`).
+    policy_reads: std::collections::HashSet<String>,
     /// What this session's temporary tables' real names are made unique by.
     temp_session: u64,
     /// A `COPY … FROM STDIN` ran: the `Sync` an extended-query client sent
@@ -4029,6 +4033,7 @@ impl SessionState {
             triggers_suppressed: Vec::new(),
             kept_ddl_locks: false,
             temp_tables: Vec::new(),
+            policy_reads: std::collections::HashSet::new(),
             temp_session: fastrand::u64(..),
             copy_in_ran: false,
             settings: HashMap::new(),
@@ -12613,6 +12618,7 @@ where
     let rls_text;
     let mut rls_check: Option<(String, String)> = None;
     let mut policy_names = std::collections::HashSet::new();
+    let mut policy_reads = std::collections::HashSet::new();
     let stmt = if role_scoped {
         // A write still naming a partitioned parent reaches no partition: it
         // is held as it stands, and changes no row.
@@ -12626,6 +12632,7 @@ where
             Ok(applied) => {
                 rls_check = applied.check.filter(|_| !of_no_partition);
                 policy_names = applied.names;
+                policy_reads = applied.reads;
                 match applied.text {
                     Some(text) => {
                         crate::core::rql::prepared::note_rewritten();
@@ -12647,10 +12654,12 @@ where
             crate::core::rql::triggers::Event::Update
         };
         let hidden = take_temporaries(state, &policy_names);
+        let around = std::mem::replace(&mut state.policy_reads, policy_reads);
         let ran = trigger_exec::run_triggered_write_checked(
             database, state, stream, stmt, event, &table, result_formats, omit_description, Some(check),
         )
         .await;
+        state.policy_reads = around;
         state.temp_tables.extend(hidden);
         return ran;
     }
@@ -12658,8 +12667,10 @@ where
     // (`trigger_exec`).
     if let Some((event, table)) = trigger_exec::triggered_write(database, state, stmt).await {
         let hidden = take_temporaries(state, &policy_names);
+        let around = std::mem::replace(&mut state.policy_reads, policy_reads);
         let ran =
             trigger_exec::run_triggered_write(database, state, stream, stmt, event, &table, result_formats, omit_description).await;
+        state.policy_reads = around;
         state.temp_tables.extend(hidden);
         return ran;
     }

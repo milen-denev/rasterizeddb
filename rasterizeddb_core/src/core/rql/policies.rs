@@ -578,6 +578,10 @@ pub struct Applied {
     /// Every name the policies' text writes, lowercased: what a later pass
     /// over that text must not read as the session's own.
     pub names: std::collections::HashSet<String>,
+    /// The relations the policies' text reads. The role's privileges were
+    /// asked on what the policies name, a view as the view: a write run a
+    /// row at a time is not to ask them again of the tables under it.
+    pub reads: std::collections::HashSet<String>,
 }
 
 /// What [`rewrite`] needs, read by [`context`]: the ACL and the policies.
@@ -907,6 +911,10 @@ fn rewrite_within(
     let (toks, spans) = tokens_spanned(stmt);
     let references = crate::core::rql::lock_set::relation_references(stmt);
     let items = cte_items(&toks);
+    if items.is_empty() && crate::core::rql::cte::has_with_clause(stmt) {
+        // Its items may be read as such later on, and stand in for a table.
+        return Err(("42601", "syntax error in the WITH clause".to_string()));
+    }
     let rows = &ctx.rows;
     // The policies of `command` on `governed`, `r` being the relation they
     // hold, with the session's values in them and their own reads held.
@@ -1057,13 +1065,22 @@ fn rewrite_within(
     if replaced.is_empty() && check.is_none() && shadowing.is_empty() {
         return Ok(Applied::default());
     }
-    let names: std::collections::HashSet<String> = replaced
+    let mut names: std::collections::HashSet<String> = replaced
         .iter()
         .map(|(_, text)| text.as_str())
         .chain(check.iter().map(|(_, text)| text.as_str()))
         .flat_map(crate::core::rql::lock_set::named_words)
         .map(|w| w.name.to_ascii_lowercase())
         .collect();
+    let reads = replaced
+        .iter()
+        .map(|(_, text)| text.as_str())
+        .chain(check.iter().map(|(_, text)| text.as_str()))
+        .flat_map(crate::core::rql::lock_set::relation_references)
+        .map(|r| r.name)
+        .collect();
+    // The table written is written again by its bare name.
+    names.extend(check.iter().map(|(table, _)| table.to_ascii_lowercase()));
     replaced.extend(renamed_items(stmt, &toks, &spans, &references, &items, &names, &shadowing));
     // Every edit at its place in the original text, applied from the last:
     // a replacement may stand after the WHERE (a subquery in it) as well as
@@ -1073,7 +1090,7 @@ fn rewrite_within(
     for (span, value) in replaced {
         text.replace_range(span, &value);
     }
-    Ok(Applied { text: Some(text.trim_end().to_string()), check, names })
+    Ok(Applied { text: Some(text.trim_end().to_string()), check, names, reads })
 }
 
 /// The edits that give another name to each `WITH` item of `stmt` named
@@ -1174,7 +1191,17 @@ fn reads_target(
     // Where a piece of `stmt` ends in it.
     let end_of = |piece: &str| (piece.as_ptr() as usize + piece.len()).checked_sub(stmt.as_ptr() as usize).filter(|&at| at <= stmt.len());
     let update = crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "UPDATE");
-    let Some(rest) = end_of(if update { target.set } else { target.text }).and_then(|at| stmt.get(at..)) else { return true };
+    let after = if update {
+        end_of(target.set)
+    } else {
+        // Past the target and its alias.
+        let (toks, spans) = tokens_spanned(stmt);
+        let next = toks.iter().zip(&spans).find(|(t, s)| {
+            s.start >= r.span.end && ["USING", "WHERE", "RETURNING"].iter().any(|kw| is_kw(t, kw))
+        });
+        Some(next.map_or(stmt.len(), |(_, s)| s.end))
+    };
+    let Some(rest) = after.and_then(|at| stmt.get(at..)) else { return true };
     if named_in(rest) {
         return true;
     }

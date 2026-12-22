@@ -309,6 +309,11 @@ where
                     return Err(format!("policy \"{name}\" for table \"{table}\" does not exist"));
                 };
                 if let Some(roles) = roles {
+                    for role in roles.iter().filter(|r| *r != "public") {
+                        if !role_exists(database, role, tx).await {
+                            return Err(format!("role \"{role}\" does not exist"));
+                        }
+                    }
                     policy.roles = roles;
                 }
                 if using.is_some() {
@@ -816,7 +821,7 @@ pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: 
     if state.principal.may_administer() {
         return None;
     }
-    check_role(database, state.principal.name.as_str(), state.current_tx(), stmt).await
+    check_reading(database, state.principal.name.as_str(), state.current_tx(), stmt, &state.policy_reads).await
 }
 
 /// The refusal of a `CREATE` of a schema object by a role that may not
@@ -925,6 +930,26 @@ pub(crate) async fn check_role(
     tx: Option<crate::core::mvcc::transaction::TxId>,
     stmt: &str,
 ) -> Option<(&'static str, String)> {
+    let none = std::collections::HashSet::new();
+    check_reading(database, me, tx, stmt, &none).await
+}
+
+/// [`check_role`], but for the reads of the relations in `asked`: those a
+/// row security policy put in the statement, asked for when it did.
+async fn check_reading(
+    database: &Arc<Database>,
+    me: &str,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
+    stmt: &str,
+    asked: &std::collections::HashSet<String>,
+) -> Option<(&'static str, String)> {
+    // A name the scan below reads otherwise than the parsers do (a space
+    // that is not ASCII) would be asked about as no relation at all.
+    if !stmt.is_ascii()
+        && let Some(problem) = crate::core::rql::lock_set::unclosed(stmt, false)
+    {
+        return Some(("42601", problem));
+    }
     // Its first words decide what is checked below, so a leading note must
     // not hide them.
     let stmt = crate::core::sql_scan::after_leading_comments(stmt);
@@ -1006,6 +1031,9 @@ pub(crate) async fn check_role(
         } else {
             written_as(stmt, r.span.start).unwrap_or(write)
         };
+        if privilege == "SELECT" && asked.contains(&r.name) {
+            continue;
+        }
         // A locking read needs UPDATE besides SELECT, as in PostgreSQL.
         if privilege == "SELECT" && locking && !privileges::allows(&rows, me, &r.name, "UPDATE") {
             return Some(("42501", format!("permission denied for table {}", r.name)));

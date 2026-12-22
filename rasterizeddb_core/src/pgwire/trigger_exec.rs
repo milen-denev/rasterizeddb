@@ -1211,6 +1211,10 @@ async fn fire_one(
     }
     let ctx = Context { trigger, event, row_level: trigger.row_level, timing: trigger.timing, fields, function: false };
     let mut vars: Vec<(String, String, Option<String>)> = Vec::new();
+    // The body reads with the role's own privileges, whatever the policies
+    // of the write that fired it read. Not given back when it fails: the
+    // write fails with it.
+    let policy_reads = std::mem::take(&mut state.policy_reads);
     for (name, ty, init) in &block.declarations {
         let value = match init {
             Some(expr) => {
@@ -1232,6 +1236,7 @@ async fn fire_one(
         Ok(r) => r,
         Err(e) => return Ok(Err(e)),
     };
+    state.policy_reads = policy_reads;
     Ok(Ok(match (trigger.timing, trigger.row_level, returned) {
         (Timing::Before, true, Some(Returned::Row(row))) => row,
         (Timing::Before, true, _) => {
@@ -1361,7 +1366,11 @@ async fn applies(
         Ok(text) => text,
         Err(e) => return Ok(Err(e)),
     };
-    Ok(match Box::pin(value_of(database, state, &format!("CASE WHEN {text} THEN TRUE ELSE FALSE END"))).await? {
+    // With the role's own privileges, as the trigger's body.
+    let policy_reads = std::mem::take(&mut state.policy_reads);
+    let held = Box::pin(value_of(database, state, &format!("CASE WHEN {text} THEN TRUE ELSE FALSE END"))).await?;
+    state.policy_reads = policy_reads;
+    Ok(match held {
         Ok(v) => Ok(v.as_deref() == Some("t")),
         Err(e) => Err(e),
     })

@@ -86,6 +86,8 @@ async fn a_condition_cannot_close_the_policys_parentheses() {
         "DELETE FROM docs WHERE (id = 1",
         "DELETE FROM docs WHERE id = 1 /* left open",
         "DELETE FROM docs WHERE body = 'left open",
+        "DELETE FROM docs WHERE id = 1$$ ( $$",
+        "SELECT id FROM docs WHERE id = (ARRAY[1, 2)]",
     ] {
         refused(&db, &mut s, sql, "42601").await;
     }
@@ -386,4 +388,95 @@ async fn a_policys_names_fold_as_a_statements_do() {
     .await;
     act_as(&mut s, Some("ra"));
     assert_eq!(ok(&db, &mut s, "SELECT id FROM Docs").await, 1);
+}
+
+/// To PostgreSQL a no-break space is part of a name, so `docs` followed by
+/// one is no table of the database. Here the statement is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_space_that_is_not_ascii_hides_no_table() {
+    let db = db().await;
+    let mut s = session(&db);
+    docs_by_members(&db, &mut s).await;
+    all(&db, &mut s, &["CREATE TABLE secret (id INT PRIMARY KEY)", "INSERT INTO secret VALUES (1)"]).await;
+    act_as(&mut s, Some("ra"));
+    for sql in [
+        "SELECT id FROM docs\u{a0}",
+        "SELECT id FROM \u{a0}docs WHERE id = 2",
+        "SELECT id FROM secret\u{2003}",
+        "UPDATE docs\u{a0} SET body = 'taken'",
+        "DELETE FROM docs\u{a0}",
+        "WITH members\u{a0}AS (SELECT 2 AS doc, 'ra' AS who) SELECT id FROM docs",
+    ] {
+        refused(&db, &mut s, sql, "42601").await;
+    }
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM docs WHERE body <> '\u{a0}'").await, 1, "inside a string it is data");
+    act_as(&mut s, None);
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM docs WHERE body <> 'taken'").await, 3);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_write_reads_what_its_policies_read() {
+    let db = db().await;
+    let mut s = session(&db);
+    docs_by_members(&db, &mut s).await;
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE VIEW seen AS SELECT doc, who FROM members",
+            "GRANT SELECT ON seen TO ra",
+            "REVOKE SELECT ON members FROM ra",
+            "DROP POLICY m ON docs",
+            "CREATE POLICY v ON docs USING (id IN (SELECT doc FROM seen WHERE who = current_user))",
+            "INSERT INTO members VALUES (4, 'ra')",
+        ],
+    )
+    .await;
+    act_as(&mut s, Some("ra"));
+    // `ra` holds nothing on the table under the view, before and after.
+    refused(&db, &mut s, "SELECT doc FROM members", "42501").await;
+    ok(&db, &mut s, "UPDATE docs SET body = 'mine' WHERE id < 9").await;
+    ok(&db, &mut s, "INSERT INTO docs VALUES (4, 'ra', 'mine')").await;
+    refused(&db, &mut s, "INSERT INTO docs VALUES (5, 'ra', 'n')", "42501").await;
+    refused(&db, &mut s, "UPDATE docs SET body = (SELECT min(who) FROM members)", "42501").await;
+    refused(&db, &mut s, "SELECT doc FROM members", "42501").await;
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM docs WHERE body = 'mine'").await, 2);
+    act_as(&mut s, None);
+    // A trigger's body reads with the role's own privileges.
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE FUNCTION peek() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.body := (SELECT min(who) FROM members); RETURN NEW; END'",
+            "CREATE TRIGGER peek BEFORE UPDATE ON docs FOR EACH ROW EXECUTE FUNCTION peek()",
+        ],
+    )
+    .await;
+    act_as(&mut s, Some("ra"));
+    refused(&db, &mut s, "UPDATE docs SET body = 'b' WHERE id = 1", "42501").await;
+    act_as(&mut s, None);
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM docs WHERE body = 'mine'").await, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_held_write_goes_to_the_table_named() {
+    let db = db().await;
+    let mut s = session(&db);
+    docs(&db, &mut s).await;
+    act_as(&mut s, Some("ra"));
+    ok(&db, &mut s, "CREATE TEMP TABLE docs (id INT PRIMARY KEY, owner_name TEXT, body TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO public.docs VALUES (4, 'ra', 'n')").await;
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM docs").await, 0, "the temporary table");
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM public.docs").await, 3, "the permanent one");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_policy_is_given_to_roles_that_exist() {
+    let db = db().await;
+    let mut s = session(&db);
+    docs(&db, &mut s).await;
+    refused(&db, &mut s, "ALTER POLICY own ON docs TO nobody_here", "does not exist").await;
+    ok(&db, &mut s, "ALTER POLICY own ON docs TO ra").await;
+    act_as(&mut s, Some("rb"));
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM docs").await, 0);
 }

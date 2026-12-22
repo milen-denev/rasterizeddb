@@ -69,7 +69,7 @@ pub(crate) fn tokens_spanned(sql: &str) -> (Vec<Tok<'_>>, Vec<std::ops::Range<us
         token_start = i;
         let c = b[i];
         match c {
-            b' ' | b'\t' | b'\n' | b'\r' => i += 1,
+            b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c => i += 1,
             b'-' if b.get(i + 1) == Some(&b'-') => {
                 while i < b.len() && b[i] != b'\n' {
                     i += 1;
@@ -117,7 +117,7 @@ pub(crate) fn tokens_spanned(sql: &str) -> (Vec<Tok<'_>>, Vec<std::ops::Range<us
             b'$' => {
                 // `$1` is a parameter; `$tag$ … $tag$` a dollar-quoted string.
                 let mut j = i + 1;
-                while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_') {
+                while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] >= 0x80) {
                     j += 1;
                 }
                 if j < b.len() && b[j] == b'$' && !b[i + 1..j].first().is_some_and(|d| d.is_ascii_digit()) {
@@ -1123,9 +1123,13 @@ pub(crate) fn cte_at(items: &[CteItem], name: &str, at: usize) -> Option<usize> 
 }
 
 /// What keeps `sql` from being one whole piece of text, in PostgreSQL's
-/// words: a parenthesis that closes nothing or stays open, a string, quoted
-/// name or comment left open. Text put inside other text must be whole, or
-/// it ends the parentheses around it and says something else after them.
+/// words: a parenthesis or bracket that closes nothing or stays open, a
+/// string, quoted name or comment left open. Text put inside other text must
+/// be whole, or it ends the parentheses around it and says something else
+/// after them. Refused too is what [`tokens_spanned`] and the parsers after
+/// it read apart, whose relations would be held to nothing: a space that is
+/// not ASCII (part of a name to the one, trimmed off by the others) and a
+/// `$` or a string written on to a number.
 /// `spliced` also refuses a `;` and a line comment that runs to the end.
 pub(crate) fn unclosed(sql: &str, spliced: bool) -> Option<String> {
     let b = sql.as_bytes();
@@ -1146,7 +1150,8 @@ pub(crate) fn unclosed(sql: &str, spliced: bool) -> Option<String> {
         None
     };
     let near = |i: usize| sql.get(i..).unwrap_or("").chars().take(40).collect::<String>();
-    let mut depth = 0usize;
+    // The closing characters still owed, the innermost last.
+    let mut owed: Vec<u8> = Vec::new();
     let mut i = 0;
     while i < b.len() {
         match b[i] {
@@ -1182,13 +1187,18 @@ pub(crate) fn unclosed(sql: &str, spliced: bool) -> Option<String> {
                     }
                 }
             }
-            b'$' if i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] >= 0x80) => {
+            b'$' => {
                 let mut j = i + 1;
                 while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] >= 0x80) {
                     j += 1;
                 }
-                if b.get(j) != Some(&b'$') || b[i + 1..j].first().is_some_and(u8::is_ascii_digit) {
-                    i = j;
+                let parameter = b[i + 1..j].first().is_some_and(u8::is_ascii_digit);
+                if parameter && b.get(j) == Some(&b'$') {
+                    return Some(format!("trailing junk after parameter at or near \"{}\"", near(i)));
+                }
+                if b.get(j) != Some(&b'$') {
+                    // Only the `$`: what follows it is read as a word.
+                    i += 1;
                     continue;
                 }
                 match memchr::memmem::find(&b[j + 1..], &b[i..=j]) {
@@ -1197,21 +1207,44 @@ pub(crate) fn unclosed(sql: &str, spliced: bool) -> Option<String> {
                 }
             }
             b'(' => {
-                depth += 1;
+                owed.push(b')');
                 i += 1;
             }
-            b')' => {
-                if depth == 0 {
-                    return Some("syntax error at or near \")\"".to_string());
+            b'[' => {
+                owed.push(b']');
+                i += 1;
+            }
+            c @ (b')' | b']') => {
+                if owed.pop() != Some(c) {
+                    return Some(format!("syntax error at or near \"{}\"", c as char));
                 }
-                depth -= 1;
                 i += 1;
             }
             b';' if spliced => return Some("syntax error at or near \";\"".to_string()),
+            c if c.is_ascii_alphanumeric() || c == b'_' || c >= 0x80 => {
+                // A whole word or number, as `tokens_spanned` cuts them.
+                let number = c.is_ascii_digit();
+                let from = i;
+                while let Some(ch) = sql.get(i..).and_then(|rest| rest.chars().next()) {
+                    if !ch.is_ascii() && ch.is_whitespace() {
+                        return Some(format!("syntax error at or near \"{}\"", near(from)));
+                    }
+                    let more = ch.is_ascii_alphanumeric()
+                        || ch == '_'
+                        || if number { ch == '.' } else { ch == '$' || !ch.is_ascii() };
+                    if !more {
+                        break;
+                    }
+                    i += ch.len_utf8();
+                }
+                if number && matches!(b.get(i), Some(b'$' | b'\'')) {
+                    return Some(format!("trailing junk after numeric literal at or near \"{}\"", near(from)));
+                }
+            }
             _ => i += 1,
         }
     }
-    (depth > 0).then(|| "syntax error at end of input".to_string())
+    (!owed.is_empty()).then(|| "syntax error at end of input".to_string())
 }
 
 /// An identifier a statement writes, outside its literals and comments.
@@ -1533,6 +1566,12 @@ mod tests {
             assert!(unclosed(open, true).is_some(), "{open}");
         }
         assert_eq!(unclosed("DELETE FROM t -- all", false), None);
+        for whole in ["a[1] = ANY (ARRAY[1, 2])", "caf\u{e9} = 1.5e3", "a = '\u{a0}'", "\"a\u{a0}\" = 1", "a$b = $1::int", "a = $\u{e9}$ ) $\u{e9}$"] {
+            assert_eq!(unclosed(whole, true), None, "{whole}");
+        }
+        for odd in ["d\u{a0}", "\u{2003}d", "1\u{a0}", "$1\u{a0}", "a = 1$$ ( $$", "a = $1$$ ( $$", "a = 1.E'\\' ( '", "a[1", "(a[1)]", "a]"] {
+            assert!(unclosed(odd, false).is_some(), "{odd}");
+        }
     }
 
     #[test]
