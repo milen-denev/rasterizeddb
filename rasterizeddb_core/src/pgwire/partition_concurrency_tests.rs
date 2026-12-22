@@ -323,7 +323,7 @@ async fn a_write_that_reads_its_own_parent_reads_it_as_it_was() {
         ("UPDATE ev SET v = (SELECT sum(o.v) FROM ev o WHERE o.id = ev.id)", "3 5"),
         ("UPDATE ev SET v = ev.v + o.v FROM ev o WHERE o.id = ev.id AND o.d = '2026-01-05'", "3 5"),
         // Its rows change partition: moved with the values just written.
-        ("UPDATE ev SET d = d + 31, v = v + (SELECT sum(v) FROM ev) WHERE d < '2026-02-01'", "3 6"),
+        ("UPDATE ev SET d = d + 32, v = v + (SELECT sum(v) FROM ev) WHERE d < '2026-02-01'", "3 6"),
         ("DELETE FROM ev WHERE (SELECT count(*) FROM ev) = 3", "0 0"),
         ("DELETE FROM ev WHERE id IN (SELECT id FROM ev GROUP BY id HAVING count(*) = 2)", "1 1"),
         ("DELETE FROM ev USING ev o WHERE o.id = ev.id AND o.d = '2026-01-05'", "1 1"),
