@@ -5063,7 +5063,9 @@ where
     }
 
     if let Some(info) = state.statements.get_mut(&stmt_name) {
-        info.undescribed = unknown && expects_rows(&sql);
+        // Not for a front end's bridge (MySQL, TDS): it reads rows that come
+        // undescribed, and answers its client with what it makes of them.
+        info.undescribed = unknown && expects_rows(&sql) && PROXIED_SESSION.try_with(|_| ()).is_err();
     }
     send_message(stream, b'n', &[]).await
 }
