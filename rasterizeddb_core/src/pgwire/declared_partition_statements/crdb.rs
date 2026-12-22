@@ -14,7 +14,9 @@
 //!
 //! `EXPORT … DRAIN` deletes what it wrote, in the same transaction: inside a
 //! block, a client reads the pieces, makes its file durable, and only then
-//! commits. `META` is the caller's block of the file's header, kept byte for
+//! commits. On a node with replication peers they are sent the keys of the
+//! rows that went, so it is refused for a table without one, or with
+//! `DELETE` triggers. `META` is the caller's block of the file's header, kept byte for
 //! byte. `FILE ID` names the file (16 bytes; a random one otherwise).
 //!
 //! `IMPORT` matches the file's columns to the table's by name: one the table
@@ -730,6 +732,79 @@ async fn hold_still(database: &Arc<Database>, state: &mut SessionState, table: &
     Ok(Ok(()))
 }
 
+/// The most rows one statement of a drain names to the peers.
+const DRAINED_AT_ONCE: usize = 500;
+
+/// What a drain on a node with peers takes the rows of: `table`, or each of
+/// its partitions, and the key its rows are named to the peers by. A
+/// `DELETE` of all there is took the rows a peer had been given meanwhile,
+/// which are in no file.
+async fn drained(database: &Arc<Database>, state: &SessionState, table: &str) -> Result<Vec<(String, TableSchema, Vec<settling::KeyColumn>)>, Failure> {
+    use crate::core::rql::triggers::{self, Event};
+    let tables = match load(database, state, table).await? {
+        Some(loaded) => loaded.partition_names(),
+        None => vec![table.to_string()],
+    };
+    let mut fired = tables.clone();
+    fired.push(table.to_string());
+    let deletes = triggers::load(database, None, state.current_tx()).await.map_err(engine)?;
+    if deletes.iter().any(|t| t.events.contains(&Event::Delete) && fired.iter().any(|name| name.eq_ignore_ascii_case(&t.table))) {
+        return Err(refuse(
+            "0A000",
+            format!("EXPORT CRDB with DRAIN: \"{table}\" has DELETE triggers, and this node has replication peers: \
+                     export it without DRAIN, and delete the rows of the file with a statement"),
+        ));
+    }
+    let mut each = Vec::with_capacity(tables.len());
+    for name in tables {
+        let Some(view) = database.schema_view(&name) else { return Err(no_table(&name)) };
+        let schema = view.schema().clone();
+        drop(view);
+        let key = settling::key_columns(&schema);
+        if key.is_empty() {
+            return Err(refuse(
+                "0A000",
+                format!("EXPORT CRDB with DRAIN: \"{name}\" has no key to name the rows of the file by, and this node has replication peers, \
+                         which would delete rows that are not in it: export it without DRAIN"),
+            ));
+        }
+        each.push((name, schema, key));
+    }
+    Ok(each)
+}
+
+/// The values of `key` of every row of `table`, as text.
+async fn keys_of(database: &Arc<Database>, tx: TxId, table: &str, schema: &TableSchema, key: &[settling::KeyColumn]) -> Result<Vec<Vec<Option<String>>>, Failure> {
+    let columns: Vec<&str> = key.iter().map(|c| c.quoted.as_str()).collect();
+    let sql = format!("SELECT {} FROM {}", columns.join(", "), quote_ident(table));
+    let response = dp::run(database, &sql, Some(tx)).await.map_err(engine)?;
+    if response.first() != Some(&2) {
+        return Ok(Vec::new());
+    }
+    let rows = crate::core::row::row::vec_into_rows(&response[1..]).map_err(|e| engine(e.to_string()))?;
+    let scales: Vec<Option<u32>> = key.iter().map(|c| field(&schema.fields, &c.name).and_then(|f| f.scale)).collect();
+    let mut keys = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let mut values = Vec::with_capacity(key.len());
+        for (at, column) in key.iter().enumerate() {
+            let text = match row.columns.get(at) {
+                Some(c) if c.column_type == DbType::BYTEA => Some(format!("\\x{}", hex(c.data.into_slice()))),
+                Some(c) if c.column_type != DbType::NULL => crate::pgwire::format_column_text_scaled(c.column_type.clone(), c.data.into_slice(), scales[at]),
+                _ => None,
+            };
+            if text.is_none() {
+                return Err(refuse(
+                    "0A000",
+                    format!("EXPORT CRDB with DRAIN: a row of \"{table}\" has no value in \"{}\", which its replication peers would find it by", column.name),
+                ));
+            }
+            values.push(text);
+        }
+        keys.push(values);
+    }
+    Ok(keys)
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn export(
     database: &Arc<Database>,
@@ -748,6 +823,13 @@ async fn export(
     // (Sent on, a drain is the `DELETE` the other nodes are sent; and it is
     // one where a trigger waits for it.)
     let direct = !parent && schema.special.is_column_only() && !(drain && (sent_on(database) || has_triggers(database, table).await));
+    let mut named = None;
+    if drain && !direct {
+        tri!(hold_still(database, state, table).await?);
+        if sent_by_statements(database) && database.replication.peer_count() > 0 {
+            named = Some(tri!(drained(database, state, table).await));
+        }
+    }
     let create = format!("CREATE TABLE {} (seq INTEGER PRIMARY KEY, piece BYTEA NOT NULL)", quote_ident(pieces));
     tri!(run_own(database, state, pieces, &create, true).await?);
     if !state.own_tables.iter().any(|t| t == pieces) {
@@ -757,9 +839,6 @@ async fn export(
     let source = if direct {
         table.to_string()
     } else {
-        if drain {
-            tri!(hold_still(database, state, table).await?);
-        }
         let fields = visible_fields(&schema);
         let staging = staging_name();
         // A JSON document travels as its text: a column file holds no
@@ -850,7 +929,21 @@ async fn export(
             tri!(dropped.map_err(io_failure));
             store::reclaim_soon(from.clone());
         } else {
-            let tag = tri!(run_internal(database, state, &format!("DELETE FROM {}", quote_ident(table))).await?.map_err(engine));
+            let mut gone = Vec::new();
+            for (name, schema, key) in named.iter().flatten() {
+                gone.push((name, key, tri!(keys_of(database, tx, name, schema, key).await)));
+            }
+            let sql = format!("DELETE FROM {}", quote_ident(table));
+            let delete = run_internal(database, state, &sql);
+            let done = if named.is_some() { crate::replication::Replication::local_only(delete).await? } else { delete.await? };
+            let tag = tri!(done.map_err(engine));
+            // The peers are told which rows went.
+            for (name, key, keys) in &gone {
+                for some in keys.chunks(DRAINED_AT_ONCE.min(settling::named_at_once(key))) {
+                    let sql = format!("DELETE FROM {} WHERE {}", quote_ident(name), settling::named(key, some));
+                    database.replication.note_statement(tx, &sql, Some(name));
+                }
+            }
             if tag_count(&tag) != rows {
                 return Ok(Err(refuse(
                     "40001",

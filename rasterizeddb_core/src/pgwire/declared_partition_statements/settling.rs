@@ -533,14 +533,65 @@ pub(crate) struct Moved {
 const NAMED_AT_ONCE: usize = 1_000;
 const NAMED_AT_ONCE_BY_SEVERAL: usize = 128;
 
+/// A column a table's rows are named by.
+pub(super) struct KeyColumn {
+    pub(super) name: String,
+    pub(super) quoted: String,
+    /// What a value of it is cast to.
+    cast: Option<&'static str>,
+    nullable: bool,
+}
+
+/// The columns that name a row of a table of `schema`; none when it has no
+/// key.
+pub(super) fn key_columns(schema: &TableSchema) -> Vec<KeyColumn> {
+    let Some(found) = crate::core::row::identifying_key::identifying_key(schema) else { return Vec::new() };
+    let mut key = Vec::with_capacity(found.fields.len());
+    for f in &found.fields {
+        // (A key over a column with a collation of its own is kept on a
+        // column beside it.)
+        let name = crate::core::rql::collation::base_of_key(&f.name);
+        key.push(KeyColumn {
+            quoted: quote_ident(&name),
+            cast: field(&schema.fields, &name).and_then(cast_of),
+            nullable: crate::core::rql::nullable::is_nullable(&name, &schema.fields),
+            name,
+        });
+    }
+    key
+}
+
+/// The condition that names `rows` of a table whose rows are named by
+/// `key`, each the values of it.
+pub(super) fn named(key: &[KeyColumn], rows: &[Vec<Option<String>>]) -> String {
+    let value = |at: usize, row: &Vec<Option<String>>| literal_in_list(row.get(at).and_then(Option::as_deref), key[at].cast);
+    if let [only] = key {
+        let values: Vec<String> = rows.iter().map(|row| value(0, row)).collect();
+        return format!("{} IN ({})", only.quoted, values.join(", "));
+    }
+    let each: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            let terms: Vec<String> = key.iter().enumerate().map(|(at, column)| format!("{} = {}", column.quoted, value(at, row))).collect();
+            format!("({})", terms.join(" AND "))
+        })
+        .collect();
+    format!("({})", each.join(" OR "))
+}
+
+/// How many rows one statement names.
+pub(super) fn named_at_once(key: &[KeyColumn]) -> usize {
+    if key.len() == 1 { NAMED_AT_ONCE } else { NAMED_AT_ONCE_BY_SEVERAL }
+}
+
 /// Which of the rows that meet the rule may go. One that a foreign key
 /// references stays: the move deletes it here, and that DELETE would be
 /// refused, or would delete or blank the rows that reference it. So does one
 /// with no value in its key, when rows are named by it.
 struct Choice {
-    /// The columns a row is named by, quoted, and what each one's values are
-    /// cast to. None: the table has no key to name a row by.
-    key: Vec<(String, Option<&'static str>)>,
+    /// The columns a row is named by. None: the table has no key to name a
+    /// row by.
+    key: Vec<KeyColumn>,
     /// The tables whose foreign keys point at the table, itself not among
     /// them, by name.
     children: Vec<String>,
@@ -563,21 +614,9 @@ impl Choice {
         let schema = view.schema().clone();
         drop(view);
         let table = quote_ident(name);
-        let mut key = Vec::new();
+        let key = key_columns(&schema);
         let mut free = String::new();
-        let mut set = String::new();
-        if let Some(found) = crate::core::row::identifying_key::identifying_key(&schema) {
-            for f in &found.fields {
-                // (A key over a column with a collation of its own is kept on
-                // a column beside it.)
-                let column = base_of_key(&f.name);
-                let quoted = quote_ident(&column);
-                if crate::core::rql::nullable::is_nullable(&column, &schema.fields) {
-                    set.push_str(&format!(" AND {quoted} IS NOT NULL"));
-                }
-                key.push((quoted, field(&schema.fields, &column).and_then(cast_of)));
-            }
-        }
+        let set: String = key.iter().filter(|c| c.nullable).map(|c| format!(" AND {} IS NOT NULL", c.quoted)).collect();
         let mut children = Vec::new();
         let mut itself = false;
         for (child, fk) in database.referencing_keys(name) {
@@ -634,27 +673,6 @@ impl Choice {
             free.insert_str(0, &set);
         }
         Ok(Choice { key, children, itself, free, by_key })
-    }
-
-    /// The condition that names `rows`, each the values of its key.
-    fn named(&self, rows: &[Vec<Option<String>>]) -> String {
-        let value = |at: usize, row: &Vec<Option<String>>| literal_in_list(row.get(at).and_then(Option::as_deref), self.key[at].1);
-        if let [(column, _)] = self.key.as_slice() {
-            let values: Vec<String> = rows.iter().map(|row| value(0, row)).collect();
-            return format!("{column} IN ({})", values.join(", "));
-        }
-        let each: Vec<String> = rows
-            .iter()
-            .map(|row| {
-                let terms: Vec<String> = self.key.iter().enumerate().map(|(at, (column, _))| format!("{column} = {}", value(at, row))).collect();
-                format!("({})", terms.join(" AND "))
-            })
-            .collect();
-        format!("({})", each.join(" OR "))
-    }
-
-    fn at_once(&self) -> usize {
-        if self.key.len() == 1 { NAMED_AT_ONCE } else { NAMED_AT_ONCE_BY_SEVERAL }
     }
 
     /// What is said of `n` rows of `name` that meet the rule and stay.
@@ -817,13 +835,13 @@ async fn move_in(database: &Arc<Database>, own: &mut Own, name: &str, found: &En
     let conditions: Vec<String> = match choice.by_key || may_go != meeting {
         false => vec![rule.clone()],
         true => {
-            let columns: Vec<&str> = choice.key.iter().map(|(column, _)| column.as_str()).collect();
+            let columns: Vec<&str> = choice.key.iter().map(|column| column.quoted.as_str()).collect();
             let sql = format!("SELECT {} FROM {table} WHERE {rule}{}", columns.join(", "), choice.free);
             let chosen = asked(database, own, &sql).await?;
             if chosen.len() as u64 != may_go {
                 return Err(refuse("40001", format!("could not serialize access: the rows of \"{name}\" that settle changed as they were chosen")));
             }
-            chosen.chunks(choice.at_once()).map(|rows| choice.named(rows)).collect()
+            chosen.chunks(named_at_once(&choice.key)).map(|rows| named(&choice.key, rows)).collect()
         }
     };
     let rows = may_go;

@@ -314,3 +314,54 @@ async fn a_file_stays_within_the_partition_it_goes_into() {
         assert_eq!(one(&db, &mut s, "SELECT count(*) FROM pb WHERE ts >= DATE '2026-03-01'").await, "1");
     }
 }
+
+/// A drain sent its peers a `DELETE` of all there is: they lost the rows
+/// they had been given meanwhile, which are in no file. It names the rows.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drain_takes_the_rows_of_the_file_from_a_peer_and_no_other() {
+    let (first, second) = two_nodes().await;
+    let mut s = session(&first);
+    let mut t = session(&second);
+    for sql in [
+        "CREATE TABLE mark_one (n BIGINT)",
+        "CREATE TABLE mark_two (n BIGINT)",
+        "CREATE TABLE by_id (id BIGINT PRIMARY KEY, d DATE)",
+        "CREATE TABLE by_id_too (id BIGINT PRIMARY KEY, d DATE) USING columnar",
+        "CREATE TABLE by_two (id BIGINT, d DATE, name TEXT DEFAULT 'it''s', PRIMARY KEY (name, id))",
+        "CREATE TABLE parted (id BIGINT, d DATE, PRIMARY KEY (d, id)) PARTITION BY RANGE (d)",
+        "CREATE TABLE parted_1 PARTITION OF parted FOR VALUES FROM ('2026-01-01') TO ('2026-02-01')",
+        "CREATE TABLE parted_2 PARTITION OF parted FOR VALUES FROM ('2026-02-01') TO ('2026-03-01')",
+        "CREATE TABLE loose (id BIGINT, d DATE)",
+        "CREATE TABLE loose_cols (id BIGINT, d DATE) USING column_only",
+        "CREATE TABLE watched (id BIGINT PRIMARY KEY, d DATE)",
+        "CREATE FUNCTION went() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN OLD; END $$",
+        "CREATE TRIGGER went BEFORE DELETE ON watched FOR EACH ROW EXECUTE FUNCTION went()",
+    ] {
+        ok(&first, &mut s, sql).await;
+    }
+    let (named, refused) = (["by_id", "by_id_too", "by_two", "parted"], ["loose", "loose_cols", "watched"]);
+    for name in named.iter().chain(&refused) {
+        // (More than one statement names.)
+        ok(&first, &mut s, &format!("INSERT INTO {name} (id, d) SELECT i, DATE '2026-01-20' + (i % 20)::int FROM generate_series(1, 600) i")).await;
+    }
+    in_step(&first, &second, 1).await;
+    paused(&first, &second, true).await;
+    for name in named {
+        ok(&second, &mut t, &format!("INSERT INTO {name} (id, d) VALUES (5000, '2026-01-31')")).await;
+        assert_eq!(tag(&first, &mut s, &format!("EXPORT CRDB FROM {name} INTO {name}_file DRAIN")).await, "EXPORT 600");
+        assert_eq!(one(&first, &mut s, &format!("SELECT count(*) FROM {name}")).await, "0");
+    }
+    for name in refused {
+        assert!(failed(&first, &mut s, &format!("EXPORT CRDB FROM {name} INTO {name}_file DRAIN")).await.contains("0A000"), "{name}");
+    }
+    paused(&first, &second, false).await;
+    in_step(&first, &second, 2).await;
+    for (db, s) in [(&first, &mut s), (&second, &mut t)] {
+        for name in named {
+            assert_eq!(one(db, s, &format!("SELECT string_agg(id::text, ',') FROM {name}")).await, "5000", "{name}");
+        }
+        for name in refused {
+            assert_eq!(one(db, s, &format!("SELECT count(*) FROM {name}")).await, "600", "{name}");
+        }
+    }
+}

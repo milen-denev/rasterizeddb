@@ -799,8 +799,8 @@ async fn replicating(node_id: u64, bound: (std::net::TcpListener, u16), peer: (&
 }
 
 /// On a replicating node a file's rows are sent on as the statements that
-/// write them, and a drain as the one that deletes them: the other node
-/// ends with the same rows.
+/// write them: the other node ends with the same rows. A drain is refused
+/// for a table with no key, by which the peers would find the rows that went.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_file_reaches_a_replica() {
     use crate::replication::test_support::listener;
@@ -817,10 +817,10 @@ async fn a_file_reaches_a_replica() {
     ok(&first, &mut s, &format!("CREATE TABLE ph ({COLUMNS}, tenant BIGINT)")).await;
     ok(&first, &mut s, "IMPORT CRDB INTO pi FROM pp").await;
     ok(&first, &mut s, "IMPORT CRDB INTO ph FROM pp SET (tenant = 4)").await;
-    ok(&first, &mut s, "EXPORT CRDB FROM po INTO pq DRAIN").await;
+    assert!(failed(&first, &mut s, "EXPORT CRDB FROM po INTO pq DRAIN").await.contains("0A000"));
     ok(&first, &mut s, "CREATE TABLE pdone (id BIGINT PRIMARY KEY)").await;
     alike(&first, &mut s, "pr", &["pi", "ph"], QUERIES).await;
-    assert_eq!(one(&first, &mut s, "SELECT count(*) FROM po").await, "0");
+    assert_eq!(one(&first, &mut s, "SELECT count(*) FROM po").await, "6000");
     // The last statement of the first node has arrived: so has all before it.
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while send(&second, &mut t, "SELECT count(*) FROM pdone").await.is_err() {
@@ -828,7 +828,7 @@ async fn a_file_reaches_a_replica() {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     alike(&second, &mut t, "pr", &["pi", "ph"], QUERIES).await;
-    assert_eq!(one(&second, &mut t, "SELECT count(*) FROM po").await, "0");
+    assert_eq!(one(&second, &mut t, "SELECT count(*) FROM po").await, "6000");
     assert_eq!(pg_rows(&second, &mut t, "SELECT count(*), min(tenant), max(tenant) FROM ph").await[0], ["6000", "4", "4"].map(|v| Some(v.to_string())));
     assert_eq!(one(&second, &mut t, "SELECT count(*) FROM pg_class WHERE relname LIKE 'crdb_stage_%'").await, "0");
 }
