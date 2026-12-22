@@ -1088,6 +1088,9 @@ pub async fn move_back<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result<u6
     }
     let lock = freeze_lock(&table.io_schema.get_name());
     let _held = lock.lock().await;
+    // The groups keep their ids and their place from here until they are
+    // dropped, as in [`delete_where`].
+    let _segment = held(table).await;
     let visibility = table.visibility_for(tx);
     let groups = seen(table, &visibility).await?;
     if groups.is_empty() {
@@ -1193,6 +1196,10 @@ pub async fn delete_where(
     // No freeze adds groups between the reading and the writing.
     let lock = freeze_lock(&table.io_schema.get_name());
     let _held = lock.lock().await;
+    // Nor does anything move a group, which gives it another id, between the
+    // look at it and its drop: a group found and then moved was reported as
+    // dropped by someone else (40001), in a session alone with its table.
+    let _segment = held(&**table).await;
     {
         // Before anything is answered, with no row found too: the rows may
         // be in a group this snapshot does not see.
@@ -1537,20 +1544,27 @@ async fn drop_groups<S: StorageIO>(table: &Table<S>, visibility: &Visibility, tx
 /// those were ([`crate::core::vacuum::neutralize_aborted`]): a group added by
 /// one is dropped for good, and one dropped by one is added again under a new
 /// id. Groups whose drop committed below `bound` are dropped for good too.
+///
+/// `false` when a group had to be given another id and someone reads the
+/// groups ([`held`]) who may name it by the one it has: nothing is done, and
+/// the status log must not forget. A drop that came to nothing would read as
+/// one that committed, and the group's rows would be gone.
 async fn sweep_only<S: StorageIO>(
     changes: &Changes,
     io_schema: &Arc<S>,
     bound: u64,
     manager: &crate::core::mvcc::TransactionManager,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     use crate::core::mvcc::TxOutcome;
     let mut state = changes.state.lock().await;
+    let alone = changes.segment.clone().try_write_owned().ok();
     state.load_only(io_schema).await?;
     let below = |tx: u64| tx != NO_TX && tx != FROZEN_TX && tx < bound;
     let committed = |tx: u64| manager.outcome(tx) == TxOutcome::Committed;
     let mut records = Vec::new();
     let mut next = state.next_id;
     let mut kept: Vec<std::sync::Arc<GroupMeta>> = Vec::with_capacity(state.live().len());
+    let mut moved = Vec::new();
     for g in state.live() {
         if below(g.created_tx) && !committed(g.created_tx) {
             records.extend(group::drop_record(g.id, NO_TX));
@@ -1561,34 +1575,41 @@ async fn sweep_only<S: StorageIO>(
                 records.extend(group::drop_record(g.id, NO_TX));
             }
             Some(by) if below(by) => {
+                if alone.is_none() {
+                    return Ok(false);
+                }
                 let again = GroupMeta { id: next, dropped_tx: None, first_slot: next, ..(**g).clone() };
                 next += 1;
                 records.extend(group::drop_record(g.id, NO_TX));
                 records.extend(group::add_record(&again).map_err(io::Error::other)?);
+                if state.moved.contains(&g.id) {
+                    moved.push(again.id);
+                }
                 kept.push(std::sync::Arc::new(again));
             }
             _ => kept.push(g.clone()),
         }
     }
     if records.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     state.write(io_schema, &records, &[]).await?;
     state.next_id = next;
     kept.sort_by_key(|g| g.id);
+    state.moved.extend(moved);
     state.moved.retain(|id| kept.iter().any(|g| g.id == *id));
     let empty = kept.is_empty();
     state.groups = Some(kept);
-    if empty && let Ok(_alone) = changes.segment.clone().try_write_owned() {
+    if empty && alone.is_some() {
         // Nothing is left to read: the file's room goes back.
         io_schema.create_new(sidecar_name(&**io_schema, SEG_SUFFIX)).await.truncate(0).await?;
         state.segment_end = 0;
     }
-    Ok(())
+    Ok(true)
 }
 
 type Sweep = std::sync::Arc<
-    dyn Fn(u64, std::sync::Arc<crate::core::mvcc::TransactionManager>) -> std::pin::Pin<Box<dyn Future<Output = io::Result<()>> + Send>>
+    dyn Fn(u64, std::sync::Arc<crate::core::mvcc::TransactionManager>) -> std::pin::Pin<Box<dyn Future<Output = io::Result<bool>> + Send>>
         + Send
         + Sync,
 >;
@@ -1613,16 +1634,16 @@ pub fn unregister_only(pointers: &str) {
 
 /// [`sweep_only`] for the table whose pointer file is `pointers`, when it is
 /// a column-only one: before the forget horizon of those files moves to
-/// `bound`.
+/// `bound`. `false`: it must stay where it is, for now.
 pub async fn sweep_before_forget(
     pointers: &str,
     bound: u64,
     manager: &std::sync::Arc<crate::core::mvcc::TransactionManager>,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let sweep = SWEEPS.lock().get(pointers).cloned();
     match sweep {
         Some(sweep) => sweep(bound, manager.clone()).await,
-        None => Ok(()),
+        None => Ok(true),
     }
 }
 

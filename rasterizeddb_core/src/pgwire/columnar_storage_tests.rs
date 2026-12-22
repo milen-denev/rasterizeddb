@@ -3,7 +3,8 @@
 //! that wait into row groups finds each row in one of the two.
 
 use super::columnar_tests::{one, tag};
-use super::owner_tests::{ok, session};
+use super::correlated_subquery_tests::pg_rows;
+use super::owner_tests::{Session, ok, session};
 use super::*;
 
 type Stored = Arc<crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>>;
@@ -11,6 +12,12 @@ type Stored = Arc<crate::core::row::table::Table<crate::core::storage_providers:
 fn stored(db: &Arc<Database>, name: &str) -> Stored {
     let Some(crate::core::database::relation::Relation::Plain(table)) = db.relation(name) else { panic!("{name}") };
     table
+}
+
+/// The first row of an answer, its cells joined by `|`.
+async fn line(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
+    let cells: Vec<String> = pg_rows(db, s, sql).await[0].iter().map(|c| c.clone().unwrap_or_else(|| "NULL".to_string())).collect();
+    cells.join("|")
 }
 
 /// The rows that wait in `name`'s row files, moved into its row groups now.
@@ -90,4 +97,89 @@ async fn a_delete_beside_the_background_move_takes_its_rows() {
         assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM {t}")).await, (all - gone).to_string(), "round {round}");
         ok(&db, &mut s, &format!("DROP TABLE {t}")).await;
     }
+}
+
+/// A session alone with its table deletes from it while the room its last
+/// deletes left is given back: that moves a group under a new id, and a
+/// `DELETE` that had found it by the old one failed with 40001.
+///
+/// Mutation: `store::delete_where` without its `held` fails some of them.
+#[tokio::test(flavor = "multi_thread")]
+async fn deletes_beside_the_room_given_back_meet_no_conflict() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE gb (id INT, t TEXT) USING column_only").await;
+    let table = stored(&db, "gb");
+    // Small groups, so that a delete is quick and leaves one group's room.
+    crate::core::columnar::store::set_rows_most(&*table, Some(1024));
+    let wide: Vec<String> = (1..=16).map(|k| format!("md5((i * 31 + {k})::text)")).collect();
+    ok(&db, &mut s, &format!("INSERT INTO gb SELECT i, {} FROM generate_series(1, 12288) i", wide.join(" || "))).await;
+    move_now(&db, "gb").await;
+    let before = crate::core::columnar::store::segment_end(&table).await;
+    let stop = std::sync::Arc::new(AtomicBool::new(false));
+    let giving = {
+        let (table, stop) = (table.clone(), stop.clone());
+        tokio::spawn(async move {
+            while !stop.load(Ordering::Relaxed) {
+                crate::core::columnar::store::freeze(&*table, false).await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+    };
+    for n in 0..60 {
+        let id = n * 197 + 1;
+        assert_eq!(tag(&db, &mut s, &format!("DELETE FROM gb WHERE id = {id}")).await, Ok("DELETE 1".to_string()), "{id}");
+    }
+    stop.store(true, Ordering::Relaxed);
+    giving.await.unwrap();
+    assert_eq!(line(&db, &mut s, "SELECT count(*), count(DISTINCT id), min(length(t)) FROM gb").await, "12228|12228|512");
+    // Room was given back: sixty groups were written anew over twelve.
+    let after = crate::core::columnar::store::segment_end(&table).await;
+    assert!(after < 4 * before, "{before} -> {after}");
+}
+
+/// A row group whose drop was rolled back is written down again before the
+/// status log forgets that it was, under another id. While someone reads the
+/// groups that waits, and so does the forgetting: read as a drop that
+/// committed, the group and every row in it would be gone. After a restart
+/// the rows are there too.
+///
+/// Mutation: `store::sweep_only` answers `true` where it does nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rolled_back_drop_is_not_forgotten_while_the_groups_are_read() {
+    use crate::core::columnar::store;
+    crate::replication::test_support::init_globals();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_string_lossy().to_string();
+    let db = Arc::new(Database::new_named(&root, false, "rolled_back_drop").await);
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE rs (id INT, t TEXT) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO rs SELECT i, 'row ' || i::text FROM generate_series(1, 3000) i").await;
+    move_now(&db, "rs").await;
+    let table = stored(&db, "rs");
+    let tx = db.transactions.begin();
+    let seen = table.visibility_for(tx);
+    assert_eq!(store::drop_all(&*table, &seen, tx).await.unwrap(), 3000);
+    drop(seen);
+    db.abort_transaction(tx);
+    let count = "SELECT count(*), sum(id) FROM rs";
+    assert_eq!(line(&db, &mut s, count).await, "3000|4501500");
+
+    let reader = store::held(&*table).await;
+    let horizon = table.forget_horizon();
+    assert_eq!(table.neutralize_aborted_now().await.unwrap().advanced_to, None, "forgotten under a reader");
+    assert_eq!(table.forget_horizon(), horizon);
+    assert_eq!(line(&db, &mut s, count).await, "3000|4501500");
+    drop(reader);
+    let swept = table.neutralize_aborted_now().await.unwrap().advanced_to;
+    assert!(swept.is_some_and(|bound| bound > tx), "{swept:?} is not past {tx}");
+    assert_eq!(line(&db, &mut s, count).await, "3000|4501500");
+
+    drop((table, s));
+    drop(db);
+    crate::core::wal::remove_for(&root);
+    let db = Arc::new(Database::new_named(&root, false, "rolled_back_drop").await);
+    let mut s = session(&db);
+    assert_eq!(line(&db, &mut s, count).await, "3000|4501500");
 }
