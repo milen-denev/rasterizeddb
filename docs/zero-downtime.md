@@ -1,6 +1,6 @@
 # Zero-downtime upgrades and restarts
 
-How to upgrade a deployment, change its configuration or restart part of it without refusing a connection or failing a statement: the gateway handed over to a new binary, a shard restarted under its clients, and a replicating cluster upgraded a node at a time. New in 1.2.7. For unplanned failures, see [High availability](high-availability.md).
+How to upgrade a deployment, change its configuration or restart part of it without refusing a connection or failing a statement: the gateway handed over to a new binary, a shard restarted under its clients, a replicating cluster upgraded a node at a time, and a single server replaced by a new one. New in 1.2.7; the single server since 1.2.10. For unplanned failures, see [High availability](high-availability.md).
 
 ## What is possible in each setup
 
@@ -9,7 +9,7 @@ How to upgrade a deployment, change its configuration or restart part of it with
 | A gateway | **No connection refused.** The running gateway hands its listening sockets to the new binary; sessions inside a transaction finish on the old process. |
 | A shard behind a gateway | **A pause.** Statements for the shard wait while it restarts, then run. With a hold, no open transaction is broken either. Unannounced, a transaction open on the shard is lost, and a request can still cross the close of an idle connection (`08007`). |
 | A replicating or certified cluster | **No downtime for the cluster.** One node restarts at a time while the others serve; clients of that node reconnect. |
-| One server, clients connected to it directly | **A few seconds offline.** A server process does not hand over to a new one. Put a gateway in front of it, or replicate, to remove the gap. |
+| One server, clients connected to it directly | **No connection refused, on Unix, since 1.2.10.** The running server hands its listening sockets to the new binary, ends its sessions and closes the data directory; connections made meanwhile wait until the new one has opened it. |
 
 ## Handing a gateway over to a new binary
 
@@ -81,16 +81,48 @@ Upgrade one node at a time. Before each restart, take the node out of the load b
 
 ## One server
 
-A server is upgraded by a clean restart. `SIGTERM` lets statements finish, writes the index snapshots and checkpoints the log, so the new process starts without a replay or an index rebuild: usually a few seconds. To make that invisible to an application, put a gateway in front of the server (a one-shard cluster) and use `shard_down_wait_secs`, or let the application's pool reconnect and retry.
+### Handing a server over to a new binary
+
+New in 1.2.10, on Unix. A running server given `SIGUSR2` starts the program it was started as, with its own arguments, and passes it every socket it listens on: PostgreSQL, native, MySQL, SQL Server, Redis, the broker's ports, replication, a shard's port, `--ops-listen`, TCP and unix sockets alike.
+
+```
+install -m 0755 rasterizeddb.new /usr/bin/rasterizeddb     # replace the file (a rename, not a write in place)
+kill -USR2 <server pid>
+# under systemd:
+systemctl kill -s SIGUSR2 --kill-whom=main rasterizeddb.service
+```
+
+A data directory never has two engines, so unlike two gateways the two servers do not serve side by side:
+
+1. The new process starts, reads its configuration and waits. Nothing has changed yet: if the program cannot do this, or rejects its flags, the old server logs why and serves on.
+2. The old server accepts nothing more. Idle sessions end (`57P01`), a session in a transaction ends when its transaction does, and what is still open after `--handover-drain-secs` (30) is closed. It then closes its databases as on `SIGTERM`: index snapshots, a checkpoint.
+3. The new process opens the data directory and serves.
+
+From step 2 to the end of step 3 a new connection is accepted by the system and waits in the socket's queue. It is not refused; it is answered late, by the time the old sessions took to end plus the time the directory takes to close and open. **A client's connect timeout must be longer than that.** The queue holds `net.core.somaxconn` connections (4096 on most systems) for each address.
+
+**When the new process fails after the old server has closed**, by ending or by not serving within `--handover-open-secs` (600), it is killed and the old server's binary, which is kept open whatever is at its path by now, starts again on the same sockets. The connections that were waiting are served by it. It says so on standard error: `handover: FAILED, the server before it is starting again`. A new version that has already changed the data directory's format may leave it unreadable to the old one, as after any upgrade; the release's upgrade notes say when that is so.
+
+- **Ask the new binary first.** `rasterizeddb --supports handover` exits 0 on a build that has it. **The running server must be 1.2.10 or later**: `SIGUSR2` ends an older one.
+- **Under systemd** the unit needs `NotifyAccess=main` (the packaged ones have it); without it the handover is refused. The main process id changes. Under another supervisor that watches the process it started, use a restart: it would take the old process's end for the service's. As the first process of a container, the old process stays to pass on signals until the server ends.
+- **`SIGTERM` during a handover** stops both processes.
+- **Refused for** an in-memory server, one started with a restore, and a Raft member (update those one at a time).
+- **Redis and broker connections** finish the commands they had sent and are closed; clients reconnect.
+- **The configuration is read twice**: once to check it before anything is closed, and again once the data directory is free, so a setting saved while the old server closed counts.
+
+The test in the tree (`rasterizeddb_core/tests/handover.rs`) hands a server under load over to a new process and counts refused connections and lost or repeated writes.
+
+### Restarting
+
+A plain restart takes a few seconds offline. `SIGTERM` lets statements finish, writes the index snapshots and checkpoints the log, so the new process starts without a replay or an index rebuild. To make that invisible to an application, put a gateway in front of the server (a one-shard cluster) and use `shard_down_wait_secs`, or let the application's pool reconnect and retry.
 
 ## Limits
 
-- A server process does not hand over to a new one: only the gateway does.
-- The handover is for Unix. On Windows a gateway is upgraded by a restart.
-- The handover passes the SQL listeners only; the gateway's other listeners refuse connections for a moment.
+- The handover is for Unix. On Windows a gateway or a server is upgraded by a restart: there is no `SIGUSR2`, and `--supports handover` exits 1.
+- A single server's handover is a pause for new connections, not two servers at once: it lasts as long as the old sessions take to end and the data directory to close and open.
+- The gateway's handover passes its SQL listeners only; its other listeners refuse connections for a moment.
 - A connection open on a forwarded port ends when its shard stops; only new connections wait.
 - Sessions open on the old gateway process still close at their next idle point, and their clients reconnect to the new one.
-- Under systemd the unit needs `NotifyAccess=main`. A host installed before 1.2.7 gets it when its unit file is installed again; until then its gateway update is a restart.
+- Under systemd the unit needs `NotifyAccess=main`. A host installed before 1.2.7 (a gateway) or 1.2.10 (a server) gets it when its unit file is installed again; until then its update is a restart.
 - A hold lasts 120 s at most, and is set on each gateway separately.
 - A transaction open on a shard is kept across its restart only with a hold placed before it; `shard_down_wait_secs` alone loses it.
 - Tables kept in memory are empty after their server restarts.

@@ -131,7 +131,7 @@ pub(crate) struct Shared {
     pub(crate) active: AtomicUsize,
     /// Set when the server is stopping: connections close at their next
     /// idle moment.
-    pub(crate) stopping: tokio::sync::watch::Sender<bool>,
+    pub(crate) stopping: tokio::sync::watch::Sender<u8>,
     pub(crate) started: Instant,
     pub(crate) questions: std::sync::atomic::AtomicU64,
 }
@@ -218,7 +218,7 @@ pub async fn bind(config: MyConfig) -> io::Result<MyListener> {
         ));
     }
     let tcp = match &config.tcp {
-        Some((addr, port)) => Some(tokio::net::TcpListener::bind(format!("{addr}:{port}")).await?),
+        Some((addr, port)) => Some(rastcp::bind::tcp(&format!("{addr}:{port}")).await?),
         None => None,
     };
     Ok(MyListener {
@@ -273,7 +273,7 @@ pub async fn serve(listener: MyListener, catalog: Arc<DatabaseCatalog>) -> io::R
             );
         }
     }
-    let (stopping, _) = tokio::sync::watch::channel(false);
+    let (stopping, _) = tokio::sync::watch::channel(GOING);
     let shared = StdArc::new(Shared {
         config,
         catalog,
@@ -284,7 +284,15 @@ pub async fn serve(listener: MyListener, catalog: Arc<DatabaseCatalog>) -> io::R
         questions: std::sync::atomic::AtomicU64::new(0),
     });
     let serving = shared.clone();
-    let task = tokio::spawn(async move { accept_loop(listener, serving).await });
+    // The accepting ends with the process's stop, not when `drain` is
+    // reached: a connection taken after that would only be cut.
+    let task = tokio::spawn(async move {
+        tokio::select! {
+            _ = crate::shutdown::stopping() => {}
+            _ = accept_loop(listener, serving.clone()) => {}
+        }
+        let _ = serving.stopping.send(CLOSING);
+    });
     if let Some(addr) = shared.config.tcp.as_ref() {
         log::info!("MySQL protocol listening on {}:{}", addr.0, addr.1);
     }
@@ -297,17 +305,27 @@ pub async fn serve(listener: MyListener, catalog: Arc<DatabaseCatalog>) -> io::R
     Ok(MyServer { shared, task })
 }
 
+/// `Shared::stopping`: serving; closing each connection outside a
+/// transaction; closing every one. Each at its next idle moment.
+pub(crate) const GOING: u8 = 0;
+pub(crate) const CLOSING: u8 = 1;
+pub(crate) const CLOSING_ALL: u8 = 2;
+
 impl MyServer {
     /// Stops accepting, asks every connection to close at its next idle
     /// moment, and waits up to `grace` for them to. Called before the
     /// databases are sealed at shutdown, so no statement of this listener is
     /// still running when they are.
     pub async fn drain(self, grace: Duration) {
-        let _ = self.shared.stopping.send(true);
         self.task.abort();
-        let deadline = Instant::now() + grace;
-        while self.shared.active.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        // Those in a transaction have until the deadline to end it; then
+        // each closes at its next idle moment, its transaction rolled back.
+        for (state, limit) in [(CLOSING, grace), (CLOSING_ALL, Duration::from_secs(5))] {
+            let _ = self.shared.stopping.send(state);
+            let deadline = Instant::now() + limit;
+            while self.shared.active.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
         }
         let left = self.shared.active.load(Ordering::Acquire);
         if left > 0 {

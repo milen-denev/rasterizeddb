@@ -32,11 +32,16 @@ use crate::core::database::catalog::DatabaseCatalog;
 /// the caller reports at start-up rather than running without the probes it
 /// was asked for.
 pub async fn spawn(addr: SocketAddr, catalog: Arc<DatabaseCatalog>) -> std::io::Result<()> {
-    let listener = tokio::net::TcpListener::bind(addr).await?;
+    let listener = rastcp::bind::tcp(&addr.to_string()).await?;
     let started = Instant::now();
     tokio::spawn(async move {
         loop {
-            let Ok((mut socket, _)) = listener.accept().await else {
+            let accepted = tokio::select! {
+                biased;
+                _ = crate::shutdown::stopping() => return,
+                a = listener.accept() => a,
+            };
+            let Ok((mut socket, _)) = accepted else {
                 continue;
             };
             let catalog = catalog.clone();

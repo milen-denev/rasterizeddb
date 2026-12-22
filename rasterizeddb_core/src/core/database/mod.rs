@@ -5363,7 +5363,9 @@ impl Database {
         auth: crate::native_auth::NativeAuthConfig,
         listen: NativeListen,
     ) -> io::Result<()> {
-        Self::bind_native(database, catalog, auth, listen, true).await?.run().await
+        let server = Self::bind_native(database, catalog, auth, listen, true).await?;
+        crate::handover::listener_ready();
+        server.run().await
     }
 
     /// Binds the native listener(s) `listen` describes for the catalogue's
@@ -5479,6 +5481,8 @@ impl Database {
             ));
         }
 
+        let open = StdArc::new(NativeConnections::default());
+
         // The unix socket, decided and bound before the TCP listener so that
         // a socket that cannot be served stops start-up before anything does.
         let socket_server = match listen.socket.as_ref() {
@@ -5513,8 +5517,7 @@ impl Database {
             // Ctrl+C and SIGTERM stop the accept loop and let in-flight queries
             // finish, rather than dropping every connection where it stands.
             if on_signals {
-                let shutdown = server.shutdown_handle();
-                crate::shutdown::on_termination(move || shutdown.shutdown());
+                drain_on_termination(server.shutdown_handle(), open.clone());
             }
             Some(server)
         } else {
@@ -5541,8 +5544,7 @@ impl Database {
         let socket = socket_server.map(|(socket_server, socket_requires_auth)| {
             let socket_server = Arc::new(socket_server);
             if on_signals {
-                let shutdown = socket_server.shutdown_handle();
-                crate::shutdown::on_termination(move || shutdown.shutdown());
+                drain_on_termination(socket_server.shutdown_handle(), open.clone());
             }
 
             let socket_context = NativeContext {
@@ -5559,6 +5561,7 @@ impl Database {
             socket,
             context,
             listen,
+            open,
         })
     }
 }
@@ -5570,6 +5573,7 @@ pub struct NativeServer {
     socket: Option<(Arc<TcpServer>, NativeContext)>,
     context: NativeContext,
     listen: NativeListen,
+    open: StdArc<NativeConnections>,
 }
 
 impl NativeServer {
@@ -5621,12 +5625,18 @@ impl NativeServer {
             socket,
             context,
             listen,
+            open,
         } = self;
+        let socket_open = open.clone();
         let socket_task = socket.map(|(socket_server, context)| {
             tokio::spawn(async move {
                 info!("Also listening on {}", socket_server.local_endpoint());
                 if let Err(e) = socket_server
-                    .run_with_session(context, open_native_session, serve_native_request)
+                    .run_with_closable_session(
+                        context,
+                        move |context, principal, connection, closer| open_listed(&socket_open, context, principal, connection, closer),
+                        serve_native_request,
+                    )
                     .await
                 {
                     error!("The unix socket listener stopped with an error: {}", e);
@@ -5638,7 +5648,11 @@ impl NativeServer {
             let fut = async move {
                 info!("Database started, listening on {}", listen);
                 if let Err(e) = server
-                    .run_with_session(context, open_native_session, serve_native_request)
+                    .run_with_closable_session(
+                        context,
+                        move |context, principal, connection, closer| open_listed(&open, context, principal, connection, closer),
+                        serve_native_request,
+                    )
                     .await
                 {
                     error!("Server stopped with an error: {}", e);
@@ -7141,6 +7155,10 @@ pub(crate) struct NativeConnection {
     activity: std::sync::OnceLock<crate::core::cancel::CancelRegistration>,
     /// Who is at the other end, for `client_addr`.
     peer: Option<std::net::SocketAddr>,
+    /// Whether its session holds a block, and its place among the listener's
+    /// connections.
+    in_block: StdArc<std::sync::atomic::AtomicBool>,
+    listed: Option<ListedConnection>,
 }
 
 impl NativeConnection {
@@ -7246,7 +7264,7 @@ impl NativeConnection {
         }
         let database =
             resolve_native_database(self.context.catalog.as_deref(), &self.context.database, name)?;
-        let made = native_session_in(&self.context, database, self.principal(), self.multiplexed);
+        let made = native_session_in(&self.context, database, self.principal(), self.multiplexed).with_block_flag(self.in_block.clone());
         let _ = self.session.set(made);
         Ok(self.session.get().expect("set just above"))
     }
@@ -7358,6 +7376,8 @@ pub(crate) fn gateway_native_connection(
         admission: tokio::sync::OnceCell::new(),
         activity: std::sync::OnceLock::new(),
         peer: None,
+        in_block: StdArc::default(),
+        listed: None,
     });
     (context, connection)
 }
@@ -7408,6 +7428,8 @@ impl DirectEndpoint {
             admission: tokio::sync::OnceCell::new(),
             activity: std::sync::OnceLock::new(),
             peer: None,
+            in_block: StdArc::default(),
+            listed: None,
         });
         NativeDirect { context, connection }
     }
@@ -7494,7 +7516,80 @@ fn open_native_session(
         admission: tokio::sync::OnceCell::new(),
         activity: std::sync::OnceLock::new(),
         peer: connection.peer.socket_addr(),
+        in_block: StdArc::default(),
+        listed: None,
     }
+}
+
+/// [`open_native_session`] on a listener that closes its connections one by
+/// one when it stops.
+fn open_listed(
+    open: &StdArc<NativeConnections>,
+    context: &NativeContext,
+    principal: &StdArc<rastcp::session::Principal>,
+    connection: &rastcp::server::ConnectionInfo,
+    closer: rastcp::server::ConnectionCloser,
+) -> NativeConnection {
+    let mut opened = open_native_session(context, principal, connection);
+    opened.listed = Some(open.add(opened.in_block.clone(), closer));
+    opened
+}
+
+/// The open connections of a native listener, each with whether it holds a
+/// transaction block and how to close it.
+#[derive(Default)]
+pub(crate) struct NativeConnections {
+    next: std::sync::atomic::AtomicU64,
+    open: parking_lot::Mutex<std::collections::HashMap<u64, (StdArc<std::sync::atomic::AtomicBool>, rastcp::server::ConnectionCloser)>>,
+}
+
+impl NativeConnections {
+    fn add(self: &StdArc<Self>, in_block: StdArc<std::sync::atomic::AtomicBool>, closer: rastcp::server::ConnectionCloser) -> ListedConnection {
+        let id = self.next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.open.lock().insert(id, (in_block, closer));
+        ListedConnection { list: self.clone(), id }
+    }
+
+    /// Closes every connection outside a block: one running a statement
+    /// after it has answered.
+    fn close_idle(&self) {
+        for (in_block, closer) in self.open.lock().values() {
+            if !in_block.load(std::sync::atomic::Ordering::Acquire) {
+                closer.close();
+            }
+        }
+    }
+}
+
+struct ListedConnection {
+    list: StdArc<NativeConnections>,
+    id: u64,
+}
+
+impl Drop for ListedConnection {
+    fn drop(&mut self) {
+        self.list.open.lock().remove(&self.id);
+    }
+}
+
+/// At the process's stop: the listener accepts nothing more and closes the
+/// connections outside a block; one in a block is closed when the block
+/// ends, or at the deadline, its block rolled back.
+fn drain_on_termination(shutdown: rastcp::server::ShutdownHandle, open: StdArc<NativeConnections>) {
+    crate::shutdown::on_termination(move || {
+        shutdown.stop_accepting();
+        tokio::spawn(async move {
+            let deadline = tokio::time::Instant::now() + crate::shutdown::drain_grace(std::time::Duration::from_secs(10));
+            loop {
+                open.close_idle();
+                if shutdown.active_connections() == 0 || tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            shutdown.shutdown();
+        });
+    });
 }
 
 /// A session in the listener's own database, for a connection that is

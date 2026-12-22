@@ -493,7 +493,9 @@ pub(crate) struct NativeSession {
     multiplexed: bool,
     /// Whether a block is open: read without the lock, so a statement
     /// outside one pays an atomic load and nothing else.
-    in_block: AtomicBool,
+    /// Shared with the listener, which closes connections outside a block
+    /// first when it stops ([`Self::with_block_flag`]).
+    in_block: StdArc<AtomicBool>,
     /// The connection's block was ended by the server, not by the client
     /// (an internal error): every later request is refused, so a client
     /// that still believes it is inside the block never has a statement
@@ -593,7 +595,7 @@ impl NativeSession {
             role_settings: tokio::sync::OnceCell::new(),
             fast_path_taken: std::sync::atomic::AtomicU64::new(0),
             multiplexed,
-            in_block: AtomicBool::new(false),
+            in_block: StdArc::new(AtomicBool::new(false)),
             poisoned: AtomicBool::new(false),
             state: tokio::sync::Mutex::new(None),
             catalog: std::sync::OnceLock::new(),
@@ -612,6 +614,12 @@ impl NativeSession {
     /// `None` is no bound.
     pub(crate) fn with_statement_timeout(mut self, timeout: Option<std::time::Duration>) -> Self {
         self.statement_timeout_ms = super::native_statement_limit(timeout).map(|t| (t.as_millis() as u64).max(1));
+        self
+    }
+
+    /// Keeps whether a block is open in `flag`, for the listener to read.
+    pub(crate) fn with_block_flag(mut self, flag: StdArc<AtomicBool>) -> Self {
+        self.in_block = flag;
         self
     }
 

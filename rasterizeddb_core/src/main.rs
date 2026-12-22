@@ -732,6 +732,20 @@ struct Args {
     )]
     idle_session_timeout: std::time::Duration,
 
+    // --- replacing a running server (SIGUSR2, docs/zero-downtime.md) -------
+    /// On SIGUSR2 the binary now at this server's path takes its place, and
+    /// no connection is refused meanwhile: how many seconds open
+    /// transactions and running statements have to end before they are
+    /// closed. New connections wait that long at most, plus the time the
+    /// data directory takes to close and open.
+    #[arg(long = "handover-drain-secs", value_name = "SECONDS", default_value_t = 30)]
+    handover_drain_secs: u64,
+
+    /// How long the new server has to open the data directory. Past it, it
+    /// is ended and this server's binary serves again.
+    #[arg(long = "handover-open-secs", value_name = "SECONDS", default_value_t = 600)]
+    handover_open_secs: u64,
+
     // --- native (rastcp) protocol authentication --------------------------
     /// How native connections authenticate: `scram-sha-256` (default) or
     /// `trust`.
@@ -1993,6 +2007,17 @@ fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
 }
 
 fn main() -> std::io::Result<()> {
+    // `--supports handover`: exit 0 when this build can take over from a
+    // running server (`rasterizeddb_core::handover`).
+    if std::env::args().nth(1).as_deref() == Some("--supports") {
+        std::process::exit(match std::env::args().nth(2).as_deref() {
+            Some("handover") if cfg!(unix) => 0,
+            _ => 1,
+        });
+    }
+    // Before anything else is open: the sockets of the server this one
+    // replaces, if it does.
+    rasterizeddb_core::handover::begin();
     // `pg_postmaster_start_time()` answers this moment.
     rasterizeddb_core::core::rql::pg_functions::server_started();
     // First, before anything compiled for x86-64-v3 has a chance to run: on a
@@ -2032,6 +2057,7 @@ fn main() -> std::io::Result<()> {
     // marker, the catalogue).
     #[cfg(feature = "sharding_raft")]
     if args.shard.raft_id.is_some()
+        && !rasterizeddb_core::handover::taking_over()
         && let Some(root) = args.location.as_deref()
     {
         match rasterizeddb_core::core::shard::raft_snapshot::finish_install(std::path::Path::new(root)) {
@@ -2593,6 +2619,9 @@ fn main() -> std::io::Result<()> {
             }));
         }
 
+        // SIGUSR2: this server's place taken by the binary now at its path.
+        rasterizeddb_core::handover::watch_signal(handover_options(&args));
+
         // Freed heap goes back to the kernel once the server has been quiet
         // for a few seconds (`idle_trim`); `RDB_IDLE_TRIM=0` turns it off.
         rasterizeddb_core::idle_trim::server_runtime();
@@ -2660,6 +2689,10 @@ fn main() -> std::io::Result<()> {
         };
         #[cfg(debug_assertions)]
         let _ = standalone_restore;
+
+        // Everything above only read. A server taking over from a running
+        // one waits here until that one has closed the data directory.
+        rasterizeddb_core::handover::take_data();
 
         // Before anything opens a table: a restore rewrites the files the
         // engine is about to memory-map, and the WAL recovery that
@@ -3647,6 +3680,7 @@ fn main() -> std::io::Result<()> {
             }
         };
 
+        rasterizeddb_core::handover::expect_listeners(native.is_some() as usize + pgwire.is_some() as usize);
         let sealing = catalog.clone();
         let native_catalog = catalog.clone();
         let native_side = async move {
@@ -3677,16 +3711,21 @@ fn main() -> std::io::Result<()> {
         }
         #[cfg(feature = "mysql_wire")]
         if let Some(server) = mysql_server {
-            server.drain(std::time::Duration::from_secs(10)).await;
+            server.drain(rasterizeddb_core::shutdown::drain_grace(std::time::Duration::from_secs(10))).await;
         }
         #[cfg(feature = "mssql_wire")]
         if let Some(server) = mssql_server {
-            server.drain(std::time::Duration::from_secs(10)).await;
+            server.drain(rasterizeddb_core::shutdown::drain_grace(std::time::Duration::from_secs(10))).await;
         }
         // The gateways' requests that were running answer, then their
         // connections close.
         #[cfg(feature = "sharding")]
-        rasterizeddb_core::core::shard::rshard::drain(std::time::Duration::from_secs(10)).await;
+        rasterizeddb_core::core::shard::rshard::drain(rasterizeddb_core::shutdown::drain_grace(std::time::Duration::from_secs(10))).await;
+        // The Redis and broker connections, which finish what they were sent.
+        let left = rasterizeddb_core::core::listen::drain(rasterizeddb_core::shutdown::drain_grace(std::time::Duration::from_secs(5))).await;
+        if left > 0 {
+            log::warn!("{left} Redis or broker connection(s) still open at the end; they are cut");
+        }
         // Every listener has drained and ended its sessions: the shutdown
         // clean point (docs/persistent-indexes.md §3).
         rasterizeddb_core::shutdown::seal_all(&sealing).await;
@@ -3705,7 +3744,30 @@ fn main() -> std::io::Result<()> {
         rasterizeddb_core::shutdown::finalize();
     });
 
+    // Replaced by another process: this one lets it have the directory and
+    // stands by until it serves.
+    rasterizeddb_core::handover::finish();
     Ok(())
+}
+
+/// How this server hands over on SIGUSR2, and what of its configuration
+/// cannot be: starting the same command line again must open the same
+/// server, beside this one until the directory is free.
+fn handover_options(args: &Args) -> rasterizeddb_core::handover::Options {
+    let mut refused = args.in_memory.then(|| "an in-memory server's data ends with it".to_string());
+    #[cfg(feature = "s3_backup")]
+    if args.backup.wants_restore() {
+        refused = Some("it was started with a restore, which starting it again would repeat; restart it without the restore's flags".into());
+    }
+    #[cfg(feature = "sharding_raft")]
+    if args.shard.raft_id.is_some() {
+        refused = Some("a Raft member is updated by restarting it, one member at a time: the others serve meanwhile".into());
+    }
+    rasterizeddb_core::handover::Options {
+        drain: std::time::Duration::from_secs(args.handover_drain_secs),
+        open: std::time::Duration::from_secs(args.handover_open_secs.max(1)),
+        refused,
+    }
 }
 
 #[cfg(all(test, feature = "storage_pools"))]
