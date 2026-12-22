@@ -2910,7 +2910,7 @@ impl<S: StorageIO> Table<S> {
             // nothing, saying so. Not a session's temporary table, which
             // outlives a statement and may be the one being written.
             if self.max_writer.load(AtomicOrdering::SeqCst) == tx
-                && tx != crate::core::mvcc::FROZEN_TX
+                && tx != crate::core::mvcc::transaction::FROZEN_TX
                 && !self.schema.name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX)
             {
                 return self.visibility_for(tx);
