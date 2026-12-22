@@ -294,7 +294,9 @@ async fn a_comment_is_kept_with_its_object_and_goes_with_it() {
 /// tables do not list it.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_next_create_leaves_a_live_comment() {
-    let server = TestServer::start().await.expect("server");
+    // A partitioned table needs files.
+    let dir = tempfile::tempdir().expect("a folder");
+    let server = TestServer::start_file_backed(dir.path().to_str().expect("UTF-8")).await.expect("server");
     let c = connect(&server).await;
     for sql in [
         "CREATE TABLE hp (id int PRIMARY KEY, v text) PARTITION BY HASH (id) PARTITIONS 4",
