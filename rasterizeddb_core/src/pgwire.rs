@@ -5569,10 +5569,11 @@ fn take_temporaries(state: &mut SessionState, names: &std::collections::HashSet<
 }
 
 /// The table, the old and the new name of an `ALTER TABLE … RENAME COLUMN`,
-/// in a database with row-level security policies, whose text names columns.
+/// in a database with row-level security policies, whose text names columns,
+/// or with comments, which are kept by the column's name.
 fn renamed_column(database: &Database, stmt: &str) -> Option<(String, String, String)> {
     use crate::core::rql::lexer_alter::{parse_alter_table, AlterAction};
-    if !database.has_table(crate::core::rql::policies::POLICY_TABLE)
+    if !(database.has_table(crate::core::rql::policies::POLICY_TABLE) || database.has_table(crate::core::rql::comments::COMMENT_TABLE))
         || !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"RENAME")
     {
         return None;
@@ -21505,6 +21506,9 @@ where
     }
     // A name stored with its spaces stood in for, as the client wrote it.
     let message = crate::core::sql_scan::shown_spaces(message);
+    // Each field ends at a NUL: one inside the text ended the message early
+    // and the client lost its place in the stream.
+    let message = if message.contains('\0') { std::borrow::Cow::Owned(message.replace('\0', "\\0")) } else { message };
     let message: &str = &message;
     // ErrorResponse fields: (type_byte, cstring)..., terminated by 0.
     // Minimal set: Severity (S), SQLSTATE (C), Message (M)

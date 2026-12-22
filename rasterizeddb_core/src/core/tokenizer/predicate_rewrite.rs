@@ -8846,6 +8846,15 @@ fn any_or_all_expansion(
         return Ok(None);
     };
 
+    // A NULL element compares to NULL: `= ANY` is never true by it, and
+    // `<> ALL` is never true with it. It was read as the text "NULL"
+    // ("invalid input syntax for type integer").
+    let with_null = values.iter().any(|v| v == "NULL");
+    let values: Vec<String> = values.into_iter().filter(|v| v != "NULL").collect();
+    if with_null && (negated || values.is_empty()) {
+        return Ok(Some((CONSTANT_FALSE.to_string(), col_at + 6)));
+    }
+
     // An empty array: `= ANY('{}')` holds for nothing, `<> ALL('{}')` for
     // everything — constants, which the column compared with itself is not for
     // a float holding NaN.
@@ -8872,7 +8881,7 @@ fn any_or_all_expansion(
 }
 
 /// The elements of a PostgreSQL array literal `'{a,"b c",…}'`, each rendered as
-/// a SQL literal.
+/// a SQL literal; an unquoted `NULL` is the bare word, not text.
 ///
 /// `None` when the text is not an array literal, so the caller leaves the
 /// statement alone rather than rewriting something it has misread.
@@ -8891,6 +8900,15 @@ pub(crate) fn pg_array_elements(literal: &str) -> Option<Vec<String>> {
     let mut current = String::new();
     let mut in_quotes = false;
     let mut escaped = false;
+    // Whether the element had quotes: `"NULL"` is text, `NULL` is not.
+    let mut quoted = false;
+    let element = |text: String, quoted: bool| -> String {
+        let trimmed = text.trim();
+        if !quoted && trimmed.eq_ignore_ascii_case("NULL") {
+            return "NULL".to_string();
+        }
+        format!("'{}'", trimmed.replace('\'', "''"))
+    };
     for c in inner.chars() {
         if escaped {
             current.push(c);
@@ -8899,9 +8917,13 @@ pub(crate) fn pg_array_elements(literal: &str) -> Option<Vec<String>> {
         }
         match c {
             '\\' if in_quotes => escaped = true,
-            '"' => in_quotes = !in_quotes,
+            '"' => {
+                in_quotes = !in_quotes;
+                quoted = true;
+            }
             ',' if !in_quotes => {
-                out.push(std::mem::take(&mut current));
+                out.push(element(std::mem::take(&mut current), quoted));
+                quoted = false;
             }
             _ => current.push(c),
         }
@@ -8909,16 +8931,8 @@ pub(crate) fn pg_array_elements(literal: &str) -> Option<Vec<String>> {
     if in_quotes {
         return None; // unterminated element
     }
-    out.push(current);
-
-    Some(
-        out.into_iter()
-            .map(|e| {
-                let trimmed = e.trim();
-                format!("'{}'", trimmed.replace('\'', "''"))
-            })
-            .collect(),
-    )
+    out.push(element(current, quoted));
+    Some(out)
 }
 
 fn parse_in_list(toks: &[Tok], start: usize) -> Result<(Vec<String>, usize), String> {

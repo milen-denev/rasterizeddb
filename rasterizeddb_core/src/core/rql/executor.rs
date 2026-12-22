@@ -714,6 +714,22 @@ fn select_list_typed_literal(
     format!("{literal}::{cast}")
 }
 
+/// The type a subquery's array, `bytea` or range value is written with in a
+/// select list, where its text alone would be text; `None` for any other.
+fn own_type_name(cell: &crate::core::row::row::Column) -> Option<String> {
+    use crate::core::db_type::DbType;
+    match &cell.column_type {
+        DbType::ARRAY => {
+            let element = crate::core::value_codec::array_element_type(cell.data.into_slice())?;
+            Some(format!("{}[]", crate::core::rql::table_functions::sql_type(&element, None, false)))
+        }
+        ty if *ty == DbType::BYTEA || crate::core::rql::pg_functions::is_range(ty) => {
+            crate::core::rql::cte::sql_type_name(ty).map(str::to_string)
+        }
+        _ => None,
+    }
+}
+
 /// `item`, a computed `FROM` item (`unnest(ARRAY[(SELECT …), …]) AS v`), with
 /// each scalar subquery among its arguments run and written as its value,
 /// cast to its type: the item's columns are typed by its arguments, and a
@@ -900,7 +916,40 @@ async fn run_subquery_for(
         SubqueryNeed::Membership => Box::pin(values_by_groups(sql, database)).await,
         _ => None,
     };
-    run_subquery_scaled(grouped.as_deref().unwrap_or(sql), database, tx, need, true).await.map(|(rows, _)| rows)
+    let (mut rows, _) = run_subquery_scaled(grouped.as_deref().unwrap_or(sql), database, tx, need, true).await?;
+    if need != SubqueryNeed::Existence {
+        cells_as_declared(&mut rows, sql, database).await;
+    }
+    Ok(rows)
+}
+
+/// The first column's cells under the type the subquery's item has, where a
+/// scan reports only how they are stored: an array, a `bytea` and a range are
+/// stored as strings, and `(SELECT v FROM t WHERE id = 1)` over an `int[]`
+/// was the array's stored bytes as text. The callers write a value by its
+/// cell's type. A document and a vector they tell apart themselves.
+async fn cells_as_declared(rows: &mut [crate::core::row::row::Row], sql: &str, database: &Arc<Database>) {
+    use crate::core::db_type::DbType;
+    if !rows.iter().any(|r| r.columns.first().is_some_and(|c| c.column_type == DbType::STRING)) {
+        return;
+    }
+    let declared = match crate::core::rql::cte::declared_item_types(sql, database).into_iter().next().flatten() {
+        Some(declared) => Some(declared),
+        None => Box::pin(crate::core::rql::cte::first_item_type(sql, rows, database)).await,
+    };
+    let Some(declared) = declared else { return };
+    let own = matches!(declared, DbType::ARRAY | DbType::BYTEA | DbType::BIT | DbType::VARBIT | DbType::PATH | DbType::POLYGON)
+        || crate::core::rql::pg_functions::is_range(&declared);
+    if !own || declared.physical() != DbType::STRING {
+        return;
+    }
+    for row in rows {
+        if let Some(cell) = row.columns.first_mut()
+            && cell.column_type == DbType::STRING
+        {
+            cell.column_type = declared.clone();
+        }
+    }
 }
 
 /// `SELECT c FROM t WHERE …`, asked only which values `c` has, as the same
@@ -3334,6 +3383,8 @@ pub async fn substitute_in_subqueries(
                 .first()
                 .cloned()
                 .flatten()
+                // `ARRAY` alone names no type to cast to.
+                .filter(|t| *t != crate::core::db_type::DbType::ARRAY)
                 .and_then(|t| crate::core::rql::cte::sql_type_name(&t))
                 .map_or(literal, |name| format!("CAST(NULL AS {name})"))
         } else {
@@ -3365,8 +3416,14 @@ pub async fn substitute_in_subqueries(
         // and was false, `(SELECT current_date) + 1` was refused, and a
         // boolean was the number 1 (`(SELECT true) AND true` failed).
         let literal = if in_select_list(&current, found.start) {
-            let column_type = rows.first().and_then(|r| r.columns.first()).map(|c| c.column_type.clone());
-            select_list_typed_literal(literal, column_type.as_ref(), zoned_item)
+            let cell = rows.first().and_then(|r| r.columns.first());
+            let own = cell.filter(|_| literal != "NULL").and_then(own_type_name);
+            match own {
+                // `(SELECT v …)[1]` reads an element of the value.
+                Some(name) if current[found.end..].trim_start().starts_with('[') => format!("({literal}::{name})"),
+                Some(name) => format!("{literal}::{name}"),
+                None => select_list_typed_literal(literal, cell.map(|c| &c.column_type), zoned_item),
+            }
         } else if crate::pg_params::compared_in_a_where(&current[..found.start])
             && rows.first().and_then(|r| r.columns.first()).is_some_and(|c| {
                 matches!(c.column_type, crate::core::db_type::DbType::DATETIME | crate::core::db_type::DbType::TIMESTAMP)
@@ -23811,6 +23868,38 @@ async fn execute_alter_table_action(
                         Err(failure) => reload_failed(failure, ""),
                     },
                     Err(e) => ddl_error(&e),
+                };
+            }
+            // `DROP IDENTITY [IF EXISTS]`: the column numbers itself no more,
+            // and stays NOT NULL, as in PostgreSQL.
+            let words: Vec<&str> = upper.split_whitespace().collect();
+            if let ["DROP", "IDENTITY", rest @ ..] = words.as_slice()
+                && (rest.is_empty() || rest == ["IF", "EXISTS"])
+            {
+                if crate::core::rql::column_default::identity_of(&name, &schema.defaults).is_none() {
+                    let message = format!("column \"{}\" of relation \"{}\" is not an identity column", name, plan.table_name);
+                    if rest.is_empty() {
+                        return ddl_error(&message);
+                    }
+                    crate::core::notice::push("NOTICE", "00000", format!("{message}, skipping"));
+                    return ddl_ok(0);
+                }
+                let entry = crate::core::rql::column_default::ColumnDefault {
+                    column: name,
+                    expression: String::new(),
+                    is_deleted: true,
+                    identity: None,
+                };
+                return match database
+                    .reload_with(&plan.table_name, |old| async move {
+                        crate::core::rql::column_default::append(old.io_schema.clone(), &entry)
+                            .await
+                            .map_err(|e| e.to_string())
+                    })
+                    .await
+                {
+                    Ok(()) => ddl_ok(0),
+                    Err(failure) => reload_failed(failure, ""),
                 };
             }
             // The other identity forms are not built: refused, where they

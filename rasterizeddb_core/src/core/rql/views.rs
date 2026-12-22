@@ -914,7 +914,8 @@ pub async fn expand(
             .filter(|r| database.views.names.contains_key(&r.name))
             .collect();
         if refs.is_empty() {
-            return Ok(changed.then_some(text));
+            // A view's query may hold a `WITH` in a derived table.
+            return Ok(changed.then(|| crate::core::rql::cte::hoist_nested_with(&text).unwrap_or(text)));
         }
         let missing: Vec<String> = refs.iter().map(|r| r.name.clone()).filter(|n| !cache.contains_key(n)).collect();
         if !missing.is_empty() {

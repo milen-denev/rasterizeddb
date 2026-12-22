@@ -275,6 +275,7 @@ pub fn catalog_syntax(sql: &str) -> Cow<'_, str> {
         spaced_select_lists,
         reg_type_casts,
         nested_with_queries,
+        crate::core::rql::cte::hoist_nested_with,
         schema_qualified_columns,
         scalar_functions_as_relations,
         whole_row_json,
@@ -5819,11 +5820,12 @@ pub(crate) fn quantified_array_operators(sql: &str) -> Option<String> {
 
 /// The array an argument of `ANY` hands on unchanged: a literal or a `$n`
 /// inside parentheses and `SELECT`s of nothing else, with its array casts in
-/// order (one given twice over is written once). `None` when there is no
-/// `SELECT` to take off, or when the argument holds anything more.
+/// order (one given twice over is written once). `None` when there is
+/// neither to take off, or when the argument holds anything more.
 fn handed_on_array(argument: &str) -> Option<String> {
     let mut rest = argument.trim();
     let mut selects = 0usize;
+    let mut grouped = false;
     // The casts read from the outside in.
     let mut casts: Vec<String> = Vec::new();
     loop {
@@ -5851,9 +5853,10 @@ fn handed_on_array(argument: &str) -> Option<String> {
         casts.extend(here.into_iter().rev());
         if bytes[0] == b'(' {
             rest = rest[1..end - 1].trim();
+            grouped = true;
             continue;
         }
-        if selects == 0 || end < 2 {
+        if selects == 0 && !grouped || end < 2 {
             return None;
         }
         casts.reverse();
@@ -7842,10 +7845,12 @@ mod spaced_identifier_tests {
             ("k = ANY(((SELECT '{a,\"b)\"}'::bytea[]))::bytea[]) ORDER BY k", "k = ANY('{a,\"b)\"}'::bytea[]) ORDER BY k"),
             ("k = any ((select $1::bytea[])::bytea[])", "k = any ($1::bytea[])"),
             ("k = ANY((SELECT '{1}'::text[])::int[])", "k = ANY('{1}'::int[])"),
+            ("k = ANY(('{1}')::int[])", "k = ANY('{1}'::int[])"),
+            ("k = ANY(('{1}'::int[]))", "k = ANY('{1}'::int[])"),
         ] {
             assert_eq!(quantified_array_operators(&format!("DELETE FROM t WHERE {from}")), Some(format!("DELETE FROM t WHERE {to}")));
         }
-        for kept in ["(SELECT '{1}'::int[] FROM u)", "((SELECT id FROM u))", "('{1}'::int[])", "(SELECT '{1}'::int[] || '{2}'::int[])"] {
+        for kept in ["(SELECT '{1}'::int[] FROM u)", "((SELECT id FROM u))", "(SELECT '{1}'::int[] || '{2}'::int[])"] {
             assert_eq!(quantified_array_operators(&format!("SELECT 1 FROM t WHERE id = ANY({kept}) AND a[] IS NULL")), None, "{kept}");
         }
         assert_eq!(quantified_array_operators("SELECT 'x <<= ANY(''{a}''::inet[])' FROM t WHERE a[] IS NULL"), None);
