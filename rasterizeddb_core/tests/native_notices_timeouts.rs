@@ -252,8 +252,8 @@ async fn a_client_that_does_not_ask_for_notices_gets_none() {
 }
 
 /// `SHOW` of a session parameter answers outside a block as pgwire answers
-/// a new session; a `SET` outside a block is still refused, since an
-/// autocommit native statement has no session to keep it in.
+/// a new session; a `SET` outside a block is refused, since the client sends
+/// it on a multiplexed connection, which has no session to keep it in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn show_answers_session_parameters_in_autocommit() {
     bounded(async {
