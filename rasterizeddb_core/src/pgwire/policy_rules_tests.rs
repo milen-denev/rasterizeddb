@@ -514,6 +514,21 @@ async fn a_triggered_write_goes_to_the_table_named() {
     assert_eq!(ok(&db, &mut s, "SELECT id FROM public.tk WHERE id > 10 AND v = 107").await, 3);
     assert_eq!(ok(&db, &mut s, "SELECT id FROM tk").await, 3);
     ok(&db, &mut s, "DELETE FROM public.tk WHERE id > 10").await;
+    // So is one that a function of the session's own reads.
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE TEMP TABLE cfg (v INT)",
+            "INSERT INTO cfg VALUES (40)",
+            "CREATE FUNCTION setting() RETURNS INT LANGUAGE sql AS 'SELECT v FROM cfg'",
+            "UPDATE public.tk SET v = setting() WHERE id = 4",
+            "INSERT INTO public.tk VALUES (5, setting())",
+        ],
+    )
+    .await;
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM public.tk WHERE id IN (4, 5) AND v = 140").await, 2);
+    ok(&db, &mut s, "DELETE FROM public.tk WHERE id = 5").await;
     // No trigger for the event: run again as an ordinary statement.
     all(&db, &mut s, &["DROP TRIGGER d ON tk", "DELETE FROM public.tk WHERE id = 4"]).await;
     assert_eq!(ok(&db, &mut s, "SELECT id FROM tk").await, 3);

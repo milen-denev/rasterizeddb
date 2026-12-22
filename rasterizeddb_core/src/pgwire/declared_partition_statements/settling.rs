@@ -335,6 +335,11 @@ async fn create(
     let quote = crate::auth::quote;
     let row = format!("INSERT INTO {TABLE} (tbl, rule, settled, whole) VALUES ({}, {}, {}, {})", quote(name), quote(rule), quote(&settled), quote(&whole));
     tri!(dp::run(database, &row, Some(tx)).await.map_err(engine));
+    // All three are the role's that made them, as a table of its `CREATE
+    // TABLE` is: with no owner, only a superuser could use any of them.
+    for made in [name, &settled, &whole] {
+        privilege_statements::record_owner(database, state, made).await;
+    }
     Ok(Ok("CREATE TABLE".to_string()))
 }
 
@@ -365,6 +370,16 @@ async fn drop_table(database: &Arc<Database>, state: &mut SessionState, name: &s
     tri!(run_plain(database, state, &format!("DROP TABLE IF EXISTS {}", quote_ident(name)), true).await?);
     let sql = format!("DELETE FROM {TABLE} WHERE tbl = {}", crate::auth::quote(name));
     tri!(dp::run(database, &sql, Some(tx)).await.map_err(engine));
+    // Their owner, grants and policies go with them (`catalog_guards` does
+    // it for a client's own `DROP TABLE`): a table made later under one of
+    // the names took them over.
+    for gone in [name, found.settled.as_str(), found.whole.as_str()] {
+        let filter = format!("relation = {}", crate::auth::quote(gone));
+        tri!(crate::core::rql::privileges::delete_where(database, &filter, Some(tx)).await.map_err(engine));
+        if database.has_table(crate::core::rql::policies::POLICY_TABLE) {
+            tri!(crate::core::rql::policies::remove(database, gone, None, Some(tx)).await.map_err(engine));
+        }
+    }
     Ok(Ok("DROP TABLE".to_string()))
 }
 
@@ -428,8 +443,20 @@ async fn align(database: &Arc<Database>, own: &mut Own, name: &str, found: &Entr
         // The view names the columns it was made over.
         let shown = database.schema_view(&found.whole).map(|v| visible_fields(v.schema()).iter().map(|f| quote_ident(&f.name)).collect::<Vec<_>>());
         if shown.as_ref() != Some(&names) {
+            // The same view still: its owner and its grants stay.
+            use crate::core::rql::privileges;
+            let tx = own.state.current_tx();
+            let mut kept = privileges::load(database, tx).await.map_err(engine)?;
+            kept.retain(|r| r.relation == found.whole);
             own.run(&format!("DROP VIEW IF EXISTS {}", quote_ident(&found.whole))).await?;
             own.run(&view_of(name, &found.settled, &found.whole, &names)).await?;
+            if !kept.is_empty() {
+                // (The job's, which has just made it.)
+                privileges::delete_where(database, &format!("relation = {}", crate::auth::quote(&found.whole)), tx).await.map_err(engine)?;
+                for row in &kept {
+                    privileges::put(database, row, tx).await.map_err(engine)?;
+                }
+            }
         }
     }
     Ok(names)

@@ -12463,6 +12463,13 @@ where
         Ok(None) => stmt,
         Ok(Some(text)) => {
             crate::core::rql::prepared::note_rewritten();
+            // A body may read a temporary table: its names are resolved as
+            // the statement's were. (Before the views are written out, whose
+            // names are the permanent tables'.)
+            let text = match if resolved { None } else { temp_tables::rewrite(&state.temp_tables, &text) } {
+                Some(named) => named,
+                None => text,
+            };
             match rewrite_statement_text(database, &text) {
                 Ok(again) => {
                     inlined_calls = again.into_owned();

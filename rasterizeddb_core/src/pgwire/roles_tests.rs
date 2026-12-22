@@ -535,6 +535,16 @@ async fn a_role_has_a_settling_table_of_its_own() {
     ok(&db, &mut s, "SETTLE TABLE carts").await;
     assert_eq!(first_cell(&db, &mut s, "SELECT count(*) FROM carts_settled").await.as_deref(), Some("1"));
     assert_eq!(first_cell(&db, &mut s, "SELECT count(*) FROM carts_all").await.as_deref(), Some("2"));
+    // The view made again over a new column is still its owner's.
+    ok(&db, &mut s, "ALTER TABLE carts ADD COLUMN note TEXT").await;
+    ok(&db, &mut s, "INSERT INTO carts VALUES (3, true, 'n')").await;
+    ok(&db, &mut s, "SETTLE TABLE carts").await;
+    assert_eq!(first_cell(&db, &mut s, "SELECT count(*) FROM carts_all WHERE note = 'n'").await.as_deref(), Some("1"));
+    ok(&db, &mut s, "GRANT SELECT ON carts, carts_settled, carts_all TO other").await;
+    act_as(&mut s, Some("other"));
+    ok(&db, &mut s, "SELECT * FROM carts_all").await;
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "REVOKE SELECT ON carts_all FROM other").await;
     ok(&db, &mut s, "ALTER SETTLING TABLE carts SETTLE WHEN (id > 1)").await;
     act_as(&mut s, Some("other"));
     for sql in ["SETTLE TABLE carts", "ALTER SETTLING TABLE carts SETTLE WHEN (id > 0)", "DROP SETTLING TABLE carts", "SELECT * FROM carts_all"] {
@@ -542,6 +552,12 @@ async fn a_role_has_a_settling_table_of_its_own() {
     }
     act_as(&mut s, Some("maker"));
     ok(&db, &mut s, "DROP SETTLING TABLE carts").await;
+    // Its grants went with it: a new table of the name has none of them.
+    ok(&db, &mut s, "CREATE SETTLING TABLE carts (id INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN (done)").await;
+    act_as(&mut s, Some("other"));
+    for sql in ["SELECT * FROM carts", "SELECT * FROM carts_settled", "SELECT * FROM carts_all"] {
+        refused(&db, &mut s, sql).await;
+    }
 }
 
 /// A `.crdb` file is taken and written with the rights the role has on the

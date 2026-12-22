@@ -8,12 +8,12 @@ Several ways around a policy are closed. If a database relies on row-level secur
 
 - **What a policy reads is held to policies too**, and to the querying role's privileges: a policy's subquery needs the role's `SELECT` on the tables in it, as in PostgreSQL. A database that worked without that grant answers 42501 until it is given.
 - **A partition is held to its parent's policies and its own**, under either name. PostgreSQL applies only those of the table named, so this is stricter.
-- **Functions, triggers, `DO` blocks, `EXPLAIN ANALYZE`, `REFRESH` and rollups keep the caller's policies**, and a `SECURITY DEFINER` body its owner's. Tables such a body drops or alters pass the same checks as a client's own statement.
-- **`UPDATE … FROM`, `DELETE … USING`, `SELECT … FOR UPDATE` and writes on tables with triggers** check each row under its lock, so a row changed in between is looked at again.
+- **Functions, triggers, `DO` blocks, `EXPLAIN ANALYZE` and `REFRESH` keep the caller's policies.** A `SECURITY DEFINER` function keeps its owner's when it returns one value and is called with constant arguments outside `FROM`; with a column as argument, in `FROM`, returning a set, or inside a policy, it is held to the caller's, and a policy whose function reads the policy's own table is refused (42P17). Tables a body drops or alters pass the same checks as a client's own statement.
+- **`UPDATE … FROM`, `DELETE … USING`, `SELECT … FOR UPDATE` and writes on tables with triggers** check each row under its lock, so a row changed in between is looked at again. On a table with no primary key or `NOT NULL` unique key rows cannot be locked: a write that meets a concurrent change fails with 40001, to be run again.
 - **`DROP ROLE` is refused while a policy names the role**, and so is `ALTER POLICY … TO` a role that does not exist.
 - **A `WITH` query run by a role that is not a superuser returns its rows** in a database that uses row security. Outside a transaction block it could return none.
 - **A view may use `current_user`, `session_user` and `current_setting`**, which are its reader's, as in PostgreSQL. Reading such a view was an error.
-- **Refused for now, with 0A000, where a table's policies apply to the role**: `MERGE`; `WITH … UPDATE`; a joined write on a table with no primary key or `NOT NULL` unique key; and a policy that calls a PL/pgSQL function with more than a `RETURN`.
+- **Refused for now, with 0A000, where a table's policies apply to the role**: `COPY … FROM` (new: 1.2.8 took the rows and asked no policy; use `INSERT`, or a role with `BYPASSRLS`); `INSERT … ON CONFLICT`; `MERGE`; `WITH … UPDATE`; `SETTLE TABLE`; a continuous materialized view; a joined write on a table with no primary key or `NOT NULL` unique key; and a policy that calls a PL/pgSQL function with more than a `RETURN`.
 
 ### Settings and transactions
 
@@ -164,6 +164,10 @@ Read [Columnar tables](docs/columnar-tables.md) before you use one. Three known 
 | 42702 | `ORDER BY x` or `GROUP BY x` where two different output columns are called `x` | Different names, or the position |
 | 42803 | A window over a column that is neither grouped nor in an aggregate | An aggregate of it, or group by it |
 | 42501 | A query under a policy that reads another table, when the role has no `SELECT` on that table | `GRANT SELECT` on it to the role |
+| 0A000 | `COPY … FROM` into a table whose policies apply to the role | `INSERT`, or a role with `BYPASSRLS` |
+| 0A000, 42501 | `SET SESSION AUTHORIZATION` to another role | `SET ROLE` |
+| 42601 | `SET myapp.x` with no value | `SET myapp.x = ''` |
+| 2BP01 | `DROP ROLE` of a role that a policy names | `DROP OWNED BY` it, or `DROP POLICY`, first |
 | 42704 | A text search configuration that does not exist | One that `pg_ts_config` lists |
 | 42704 | `CREATE TABLE … USING name` with an unknown name. 1.2.8 ignored `USING` and made an ordinary table, for `USING columnar` as well | `heap`, or no `USING` |
 
