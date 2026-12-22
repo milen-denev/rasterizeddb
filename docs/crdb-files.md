@@ -143,8 +143,8 @@ stored.
   `TEXT`. A column-only table writes it as it is stored. Either file goes into a `JSON`, `JSONB` or
   `TEXT` column of any kind of table.
 - A file with a `TIME`, `TIMETZ`, `INTERVAL`, `POINT`, `LINE`, `LSEG`, `BOX` or `CIRCLE` column cannot be
-  imported into a row table. Import it into a column-only table, then
-  `ALTER TABLE … SET ACCESS METHOD heap`.
+  imported into a row table or a columnar table. Import it into a column-only table with the same
+  columns and types, without `SET`, then `ALTER TABLE … SET ACCESS METHOD heap`.
 - Exports and imports need a superuser, also on a role's own tables (`42501`); only `COPY … TO` of a
   column-only table works for other roles. `DRAIN` of an analytics table with a primary key loses
   updates that commit while it runs. Both are to be fixed in 1.2.10.

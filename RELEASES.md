@@ -140,11 +140,12 @@ These did not work in 1.2.8 either, but it reported success: an `UPDATE` or upse
 
 **Going back to 1.2.8** works on the same data directory as long as none of these was used:
 
-- **A columnar, column-only, analytics or settling table.** 1.2.8 refuses the directory and the server does not start: `it uses on-disk features this binary does not support: columnar_v1`. One such table in one database stops the whole server, and dropping the table does not lift it. Nothing is changed by the attempt; 1.2.9 opens the directory again.
-- **A stored `NUMERIC` value past 38 digits or 38 decimal places.** The same refusal, with `numeric_wide_v1`. Declaring a column `numeric(50, 10)` does not cause it, storing such a value does.
+- **A columnar, column-only, analytics or settling table.** 1.2.8 refuses the directory and the server does not start: `it uses on-disk features this binary does not support: columnar_v1`. One such table in one database stops the whole server, and neither dropping the table nor rolling back the block that made it lifts it. Nothing is changed by the attempt; 1.2.9 opens the directory again.
+- **A stored `NUMERIC` value past 38 digits or 38 decimal places.** The same refusal, with `numeric_wide_v1`. Declaring a column `numeric(50, 10)` does not cause it, storing such a value does, also in a block that is rolled back.
 - **A value over 64 MiB.** 1.2.8 starts and gives no error, but a query that reads such a value **leaves the row out of its answer**, while `count(*)` still counts it. Delete these rows before you go back.
+- **A text search language other than `english` or `simple`.** 1.2.8 starts and gives no error, but reads every language as English. A search of a generated `tsvector` column written by 1.2.9 with `'german'` can miss rows. Write the column again after going back, `UPDATE t SET body = body`, and again when you return to 1.2.9.
 
-For the first two, move the data with `pg_dump` from 1.2.9 into a new 1.2.8 directory; columnar tables of every kind become ordinary ones there. A value past 38 digits cannot be stored in 1.2.8. If the tables are all in a database of their own, `DROP DATABASE` on 1.2.9 is enough.
+For the first two, move the data with `pg_dump` from 1.2.9 into a new 1.2.8 directory; columnar tables of every kind become ordinary ones there. An analytics table becomes a table partitioned by range that makes no new partitions by itself, and a continuous view is not made: its `CREATE` is refused (0A000). A value past 38 digits cannot be stored in 1.2.8. If the tables are all in a database of their own, `DROP DATABASE` on 1.2.9 is enough.
 
 ### Known issues
 
