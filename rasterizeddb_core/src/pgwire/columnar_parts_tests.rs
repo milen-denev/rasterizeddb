@@ -390,3 +390,35 @@ async fn a_dump_reads_the_default_statistics_target() {
     );
     assert_eq!(lines(&db, &mut s, &asked).await, format!("{oid}|1|a|-1 {oid}|2|b|-1"));
 }
+
+/// `count_if` in a continuous view needs no columnar engine: the view can be
+/// made in a serializable block, whose reads are the row executor's.
+#[tokio::test(flavor = "multi_thread")]
+async fn count_if_in_a_continuous_view_is_a_filtered_count() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE ANALYTICS TABLE cv (ts TIMESTAMPTZ NOT NULL, v INT) WITH (partition_interval = '1 month')").await;
+    ok(&db, &mut s, "INSERT INTO cv SELECT TIMESTAMPTZ '2026-10-20 00:00:00+00' + (i || ' hours')::interval, i FROM generate_series(1, 1000) i").await;
+    ok(&db, &mut s, "BEGIN ISOLATION LEVEL SERIALIZABLE").await;
+    ok(
+        &db,
+        &mut s,
+        "CREATE MATERIALIZED VIEW cv_d WITH (refresh = 'continuous') AS SELECT time_bucket('1 day', ts) AS d, count_if(v > 500), \
+         count_if(v % 2 = 0) FILTER (WHERE v > 100 OR v < 10) AS n, count(*) AS c FROM cv GROUP BY 1",
+    )
+    .await;
+    ok(&db, &mut s, "COMMIT").await;
+    let want = pg_rows(
+        &db,
+        &mut s,
+        "SELECT time_bucket('1 day', ts), count(*) FILTER (WHERE v > 500), count(*) FILTER (WHERE (v > 100 OR v < 10) AND v % 2 = 0), count(*) \
+         FROM cv GROUP BY 1 ORDER BY 1",
+    )
+    .await;
+    assert!(want.len() > 40, "{}", want.len());
+    let view = "SELECT d, count_if, n, c FROM cv_d ORDER BY 1";
+    assert_eq!(pg_rows(&db, &mut s, view).await, want);
+    ok(&db, &mut s, "REFRESH MATERIALIZED VIEW cv_d").await;
+    assert_eq!(pg_rows(&db, &mut s, view).await, want);
+    assert_eq!(lines(&db, &mut s, "SELECT sum(count_if), sum(n), sum(c) FROM cv_d").await, "500|454|1000");
+}
