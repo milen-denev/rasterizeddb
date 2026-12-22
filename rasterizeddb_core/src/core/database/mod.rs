@@ -4,6 +4,8 @@ pub mod incompat;
 pub mod index_checkpoint;
 #[cfg(feature = "sharding_2pc")]
 mod prepared;
+#[cfg(feature = "sharding_2pc")]
+pub(crate) use prepared::{prepared_gate, prepared_in};
 #[cfg(test)]
 mod catalogue_present_tests;
 #[cfg(all(test, feature = "storage_pools"))]
@@ -2744,6 +2746,9 @@ impl Database {
     }
 
     fn commit_family(&self, tx: crate::core::mvcc::TxId, family: TransactionFamily) -> TransactionFamily {
+        #[cfg(feature = "sharding")]
+        crate::core::shard::clock::commit(self.id, &self.transactions, tx, || self.transactions.commit(tx));
+        #[cfg(not(feature = "sharding"))]
         self.transactions.commit(tx);
         // After the commit, so "committed before another began" implies
         // "visible to its snapshot" (`mvcc::ssi`, Order with the snapshot).

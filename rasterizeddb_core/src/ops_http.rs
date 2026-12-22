@@ -315,6 +315,13 @@ fn metrics(catalog: &DatabaseCatalog, started: Instant) -> String {
         let _ = writeln!(out, "rdb_raft_snapshot_index {}", st.snapshot_index);
         family(&mut out, "rdb_raft_halted", "gauge", "1 when this node's replica halted");
         let _ = writeln!(out, "rdb_raft_halted {}", st.halted.is_some() as u8);
+        family(&mut out, "rdb_raft_lease_ms", "gauge", "what is left of this leader's read lease (0: none, reads ask a quorum)");
+        let _ = writeln!(out, "rdb_raft_lease_ms {}", st.lease_ms.unwrap_or(0));
+        let relaxed = std::sync::atomic::Ordering::Relaxed;
+        family(&mut out, "rdb_raft_lease_reads_total", "counter", "reads served under the lease, asking nobody");
+        let _ = writeln!(out, "rdb_raft_lease_reads_total {}", crate::core::shard::raft_apply::LEASE_READS.load(relaxed));
+        family(&mut out, "rdb_raft_quorum_reads_total", "counter", "reads that asked the group for a read point (ReadIndex)");
+        let _ = writeln!(out, "rdb_raft_quorum_reads_total {}", crate::core::shard::raft_apply::QUORUM_READS.load(relaxed));
     }
     if !crate::profiles::active().is_empty() {
         advisory_samples(&mut out, crate::profiles::advisories());
@@ -326,6 +333,21 @@ fn metrics(catalog: &DatabaseCatalog, started: Instant) -> String {
         let _ = writeln!(out, "rdb_memory_resident_bytes {rss}");
         family(&mut out, "rdb_memory_guard_cancels_total", "counter", "statements the memory guard ended");
         let _ = writeln!(out, "rdb_memory_guard_cancels_total {ended}");
+    }
+    let quotas = crate::core::tenant_quota::usage();
+    if !quotas.is_empty() {
+        family(&mut out, "rdb_database_quota_bytes", "gauge", "the database's storage limit");
+        for q in &quotas {
+            let _ = writeln!(out, "rdb_database_quota_bytes{{database=\"{}\"}} {}", label(&q.database), q.limit);
+        }
+        family(&mut out, "rdb_database_quota_used_bytes", "gauge", "what the limited database holds, as pg_database_size");
+        for q in &quotas {
+            let _ = writeln!(out, "rdb_database_quota_used_bytes{{database=\"{}\"}} {}", label(&q.database), q.used);
+        }
+        family(&mut out, "rdb_database_quota_refusals_total", "counter", "writes refused because the database is over its limit");
+        for q in &quotas {
+            let _ = writeln!(out, "rdb_database_quota_refusals_total{{database=\"{}\"}} {}", label(&q.database), q.refusals);
+        }
     }
     if let Some((floor, free, refused)) = crate::core::write_floor::stats() {
         family(&mut out, "rdb_write_floor_bytes", "gauge", "--write-min-free: writes stop below this much free space");

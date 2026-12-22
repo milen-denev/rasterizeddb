@@ -27608,6 +27608,20 @@ async fn execute_with_need_inner(
     {
         return ddl_error(&crate::core::write_floor::refusal());
     }
+    // The same for a database over its storage quota
+    // (`core::tenant_quota`): one atomic load while none is.
+    if depth == 0
+        && crate::core::tenant_quota::is_over(&database)
+        && match &query {
+            QueryPurpose::InsertRow(d) => !crate::core::tenant_quota::exempt_table(&d.table_name),
+            QueryPurpose::UpdateRow(d) => !crate::core::tenant_quota::exempt_table(&d.table_name),
+            QueryPurpose::CreateTable(_) | QueryPurpose::CreateIndex(_) | QueryPurpose::AddColumn(_) => true,
+            _ => false,
+        }
+        && !floor_exempt(&database, tx)
+    {
+        return ddl_error(&crate::core::tenant_quota::refusal(&database));
+    }
     if database.replication.is_active() {
         if let Replicated::Local(why) = replication_of(&query) {
             crate::core::notice::push("WARNING", "01000", format!("not replicated: {why}"));

@@ -30,6 +30,22 @@ pub fn result_fields(statement: &BackupStatement) -> Option<Vec<(String, DbType)
             ("compressed_bytes".to_string(), DbType::I64),
             ("detail".to_string(), DbType::STRING),
         ]),
+        BackupStatement::Mark { .. } | BackupStatement::ShowMarks => Some(vec![
+            ("name".to_string(), DbType::STRING),
+            ("taken_at".to_string(), DbType::STRING),
+            // `archived`, or `pending` until the next log flush.
+            ("state".to_string(), DbType::STRING),
+            // Whether a snapshot in the catalogue can be restored to it.
+            ("restorable".to_string(), DbType::STRING),
+            // NULL outside a cluster, as the epoch and digest are.
+            ("shard".to_string(), DbType::I64),
+            ("map_epoch".to_string(), DbType::I64),
+            ("map_digest".to_string(), DbType::STRING),
+            ("prepared".to_string(), DbType::I64),
+            ("points".to_string(), DbType::STRING),
+            // The cluster map the shard served, in text form.
+            ("map".to_string(), DbType::STRING),
+        ]),
         BackupStatement::Restore { .. } => Some(vec![
             ("snapshot_id".to_string(), DbType::STRING),
             ("target_dir".to_string(), DbType::STRING),
@@ -129,6 +145,31 @@ pub async fn execute(statement: BackupStatement) -> Vec<u8> {
                         backup::CatalogueState::Loaded => String::new(),
                     }
                 )),
+            },
+        },
+
+        BackupStatement::Mark { name, epoch, wait } => match require_service() {
+            Err(response) => response,
+            Ok(service) => match take_mark(&service, &name, epoch, wait).await {
+                Ok(row) => rows(vec![row]),
+                Err(e) => failure(&e),
+            },
+        },
+
+        BackupStatement::DropMark(name) => match require_service() {
+            Err(response) => response,
+            Ok(service) => match service.drop_mark(&name).await {
+                Ok(true) => count(1),
+                Ok(false) => failure(&format!("42704: there is no backup mark \"{name}\"")),
+                Err(e) => failure(&e.to_string()),
+            },
+        },
+
+        BackupStatement::ShowMarks => match require_service() {
+            Err(response) => response,
+            Ok(service) => match service.marks().await {
+                Ok(all) => rows(all.iter().map(|(m, archived, restorable)| mark_row(m, *archived, *restorable)).collect()),
+                Err(e) => failure(&format!("SHOW CLUSTER MARKS: {e}")),
             },
         },
 
@@ -315,6 +356,82 @@ async fn verify_backup(
             failure(&format!("VERIFY BACKUP failed: {e}"))
         }
     }
+}
+
+/// `CLUSTER BACKUP MARK`: this server's part. In a cluster of several
+/// shards one shard's part alone is no point of the cluster, so it is only
+/// taken with the map epoch `rdb-shard backup --mark` names to every shard.
+async fn take_mark(service: &Arc<BackupService>, name: &str, epoch: Option<u64>, wait: bool) -> Result<Row, String> {
+    #[cfg(feature = "sharding")]
+    let shard = match crate::core::shard::map_state::current() {
+        None => None,
+        Some(served) => {
+            let at = served.map.epoch();
+            match epoch {
+                None if served.map.shards().len() > 1 => {
+                    return Err("0A000: this shard is one of several, and a mark has to be taken on all of them at one point: run \
+                                `rdb-shard backup --mark <name>`"
+                        .to_string());
+                }
+                Some(e) if e != at => {
+                    return Err(format!("40001: this shard serves map epoch {at}, not {e}: a move changed the map; take the mark again"));
+                }
+                _ => {}
+            }
+            if crate::core::shard::ownership::current().is_some_and(|o| !o.fenced.is_empty()) {
+                return Err("55006: a range of this shard is fenced for a move; take the mark after it".to_string());
+            }
+            Some(backup::marks::ShardAt {
+                shard: served.shard_id,
+                map_epoch: at,
+                map_digest: format!("{:016x}", served.map.digest()),
+                map: served.map.to_text(),
+                signature: served.signature.as_ref().map(|s| s.iter().map(|b| format!("{b:02x}")).collect()),
+            })
+        }
+    };
+    #[cfg(not(feature = "sharding"))]
+    let shard = None;
+    if epoch.is_some() && shard.is_none() {
+        return Err("55000: this server is not a shard (--role shard), so it serves no map epoch".to_string());
+    }
+    #[cfg(feature = "sharding_raft")]
+    if !crate::core::shard::raft_apply::answers_for_shard() {
+        return Err("25006: a mark is taken on the leader of a shard's Raft group".to_string());
+    }
+    let mark = service.take_mark(name, shard).await.map_err(|e| e.to_string())?;
+    // The map may have moved on between the look above and the point.
+    #[cfg(feature = "sharding")]
+    if let Some(at) = &mark.shard
+        && (crate::core::shard::map_state::current().is_none_or(|s| s.map.epoch() != at.map_epoch)
+            || crate::core::shard::ownership::current().is_some_and(|o| !o.fenced.is_empty()))
+    {
+        let _ = service.drop_mark(name).await;
+        return Err("40001: a move changed the map while the mark was taken; take it again".to_string());
+    }
+    if wait {
+        service.archive_wal_barrier().await.map_err(|e| format!("the mark is taken but not archived yet: {e}"))?;
+    }
+    let all = service.marks().await.map_err(|e| e.to_string())?;
+    let (archived, restorable) = all.iter().find(|(m, _, _)| m.name == name).map_or((false, false), |(_, a, r)| (*a, *r));
+    Ok(mark_row(&mark, archived, restorable))
+}
+
+fn mark_row(m: &backup::marks::BackupMark, archived: bool, restorable: bool) -> Row {
+    let shard = m.shard.as_ref();
+    let number = |n: Option<u64>| n.map_or(Cell::Null, Cell::Number);
+    row(&[
+        Cell::Text(m.name.clone()),
+        Cell::Text(backup::timeutil::format_rfc3339(m.taken_at)),
+        Cell::Text(if archived { "archived" } else { "pending" }.to_string()),
+        Cell::Text(if restorable { "yes" } else { "no" }.to_string()),
+        number(shard.map(|s| s.shard as u64)),
+        number(shard.map(|s| s.map_epoch)),
+        shard.map_or(Cell::Null, |s| Cell::Text(s.map_digest.clone())),
+        Cell::Number(m.prepared.len() as u64),
+        Cell::Text(m.points()),
+        shard.map_or(Cell::Null, |s| Cell::Text(s.map.clone())),
+    ])
 }
 
 async fn show_rows(service: &Arc<BackupService>) -> Vec<Row> {

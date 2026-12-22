@@ -205,6 +205,17 @@ impl SnapshotRegistry {
     }
 }
 
+/// Keeps reclamation to the oldest snapshot's bound while it lives, the
+/// precise rule off ([`TransactionManager::hold_blind`]).
+#[derive(Debug)]
+pub struct BlindHold(Arc<SnapshotRegistry>);
+
+impl Drop for BlindHold {
+    fn drop(&mut self) {
+        self.0.blind.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 /// One snapshot's place in the [`SnapshotRegistry`], released on drop.
 #[derive(Debug)]
 pub struct SnapshotRegistration {
@@ -2128,6 +2139,30 @@ impl TransactionManager {
     pub fn pin_snapshot(&self, tx: TxId) {
         let snapshot = self.snapshot(tx);
         self.inner_write().pinned.insert(tx, snapshot);
+    }
+
+    /// Fixes `tx`'s snapshot anew, taken now, with the transactions `late`
+    /// left out as if they still ran (`shard::clock`, a snapshot at a
+    /// timestamp they committed after). The caller holds a snapshot older
+    /// than their commits, so what they replaced is still there, and this
+    /// one keeps it: its `xmin` is no higher than the lowest of them.
+    pub fn repin_without(&self, tx: TxId, late: &BTreeSet<TxId>) {
+        let mut inner = self.inner_write();
+        let family = Self::family_locked(&inner, tx);
+        let mut running: BTreeSet<TxId> = inner.running.iter().copied().filter(|id| !family.contains(id)).collect();
+        running.extend(late.iter().copied());
+        let mut snapshot = Snapshot::at_with_family(inner.next_id, running, tx, family);
+        snapshot.registration = Some(self.snapshots.register(&snapshot));
+        inner.pinned.insert(tx, snapshot);
+    }
+
+    /// Keeps every version the oldest live snapshot's bound keeps, while
+    /// the result lives: a snapshot about to be taken with committed
+    /// transactions left out ([`Self::repin_without`]) sees versions the
+    /// precise rule would find nobody to see.
+    pub fn hold_blind(&self) -> BlindHold {
+        self.snapshots.blind.fetch_add(1, Ordering::AcqRel);
+        BlindHold(Arc::clone(&self.snapshots))
     }
 
     /// Whether `tx` holds a pinned snapshot.

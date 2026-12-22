@@ -254,6 +254,11 @@ pub struct BackupArgs {
     #[arg(long = "restore-snapshot", value_name = "ID")]
     pub restore_snapshot: Option<String>,
 
+    /// Stop recovery at this mark (`CLUSTER BACKUP MARK`, or `rdb-shard
+    /// backup --mark` over a whole cluster). Exact, for every database.
+    #[arg(long = "restore-at-mark", value_name = "NAME")]
+    pub restore_at_mark: Option<String>,
+
     /// Allow an in-place restore over a --location that already holds data.
     ///
     /// The existing directory is renamed aside, never deleted: it may be the
@@ -365,6 +370,7 @@ impl BackupArgs {
             self.restore_at_lsn.is_some(),
             self.restore_at_time.is_some(),
             self.restore_snapshot.is_some(),
+            self.restore_at_mark.is_some(),
         ]
         .iter()
         .filter(|given| **given)
@@ -372,13 +378,16 @@ impl BackupArgs {
 
         if named > 1 {
             return Err(
-                "give at most one of --restore-at-lsn, --restore-at-time and --restore-snapshot"
+                "give at most one of --restore-at-lsn, --restore-at-time, --restore-at-mark and --restore-snapshot"
                     .to_string(),
             );
         }
 
         if let Some(lsn) = self.restore_at_lsn {
             return Ok(RecoveryTarget::Lsn(lsn));
+        }
+        if let Some(name) = &self.restore_at_mark {
+            return Ok(RecoveryTarget::Mark(name.clone()));
         }
         if let Some(id) = &self.restore_snapshot {
             return Ok(RecoveryTarget::Snapshot(id.clone()));

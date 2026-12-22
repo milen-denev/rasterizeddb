@@ -958,7 +958,7 @@ impl Lane {
             // taken: one that fails is the statement path's to report.
             for (table, rows) in &mut only {
                 if crate::core::ledger_hooks::admit(&table.schema, crate::core::ledger_hooks::WriteKind::Insert).is_err()
-                    || crate::core::shard_hooks::check_stamp(None, crate::core::shard_hooks::StampOp::Insert).is_err()
+                    || crate::core::shard_hooks::check_stamp(None, crate::core::shard_hooks::StampOp::Insert, &table.schema.name).is_err()
                     || rows.iter_mut().any(|row| table.hold_loaded(row).is_err())
                 {
                     return Ok(false);

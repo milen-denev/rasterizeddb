@@ -68,6 +68,7 @@ pub const PROFILES: &[Profile] = &[
             hard("synchronous-commit", "on", "an acknowledged commit survives a power loss"),
             hard("wal-truncate-damaged", "off", "a damaged log refuses to open instead of dropping committed history"),
             hard("raft-fsync", "on", "a replication entry is on this node's disk before it acknowledges it (Raft modes)"),
+            s("raft-reads", "lease", "a Raft leader serves a read only while a quorum has promised to elect nobody else"),
             s("replication-mode", "majority", "with peers, a commit waits for a majority of the cluster (quorum of half the peers, rounded up)"),
             s("replication-strict", "on", "a commit its peers miss fails (08007) and an isolated node refuses writes (25006)"),
             s("replication-ack-timeout-ms", "2000", "a commit gives up on a slow majority in 2 s and says so (08007)"),

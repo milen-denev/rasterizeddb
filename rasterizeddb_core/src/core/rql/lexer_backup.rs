@@ -23,6 +23,16 @@ pub enum BackupStatement {
     ArchiveWal,
     /// List what the catalogue holds.
     Show,
+    /// `CLUSTER BACKUP MARK '<name>' [EPOCH <n>] [NOWAIT]`: name this
+    /// instant as a point a restore can stop at (`core::backup::marks`).
+    /// `epoch`: the cluster map every shard must serve for it, given by
+    /// `rdb-shard backup --mark`, which sends this to each. `NOWAIT` leaves
+    /// archiving it to the next flush.
+    Mark { name: String, epoch: Option<u64>, wait: bool },
+    /// `CLUSTER BACKUP DROP MARK '<name>'`.
+    DropMark(String),
+    /// `SHOW CLUSTER MARKS`.
+    ShowMarks,
     /// Apply the retention policy now.
     Prune,
     /// Take a fresh full snapshot and delete every earlier generation.
@@ -72,6 +82,10 @@ pub fn parse(sql: &str) -> Result<Option<BackupStatement>, String> {
     match words[0].to_ascii_uppercase().as_str() {
         "BACKUP" => parse_backup(&words).map(Some),
         "RESTORE" => parse_restore(&words).map(Some),
+        "CLUSTER" if words.get(1).is_some_and(|w| w.eq_ignore_ascii_case("BACKUP")) => parse_mark(&words).map(Some),
+        "SHOW" if words.len() == 3 && words[1].eq_ignore_ascii_case("CLUSTER") && words[2].eq_ignore_ascii_case("MARKS") => {
+            Ok(Some(BackupStatement::ShowMarks))
+        }
         "VERIFY" if words.len() >= 2 && words[1].eq_ignore_ascii_case("BACKUP") => {
             parse_verify_backup(&words).map(Some)
         }
@@ -111,6 +125,34 @@ fn parse_backup(words: &[String]) -> Result<BackupStatement, String> {
              expected DATABASE, WAL, PRUNE or ROLLOVER"
         )),
     }
+}
+
+/// The marks' statements ([`BackupStatement::Mark`]).
+fn parse_mark(words: &[String]) -> Result<BackupStatement, String> {
+    const FORMS: &str = "CLUSTER BACKUP MARK '<name>' [EPOCH <n>] [NOWAIT] or CLUSTER BACKUP DROP MARK '<name>'";
+    let is = |at: usize, k: &str| words.get(at).is_some_and(|w| w.eq_ignore_ascii_case(k));
+    let quoted = |at: usize| words.get(at).filter(|w| w.starts_with('\'')).map(|w| unquote(w)).ok_or(format!("the statement is {FORMS}"));
+    if is(2, "DROP") && is(3, "MARK") && words.len() == 5 {
+        return Ok(BackupStatement::DropMark(quoted(4)?));
+    }
+    if !is(2, "MARK") {
+        return Err(format!("the statement is {FORMS}"));
+    }
+    let name = quoted(3)?;
+    let mut at = 4;
+    let mut epoch = None;
+    if is(at, "EPOCH") {
+        epoch = Some(words.get(at + 1).and_then(|w| w.parse().ok()).ok_or(format!("EPOCH takes a map epoch: {FORMS}"))?);
+        at += 2;
+    }
+    let wait = !is(at, "NOWAIT");
+    if !wait {
+        at += 1;
+    }
+    if at != words.len() {
+        return Err(format!("the statement is {FORMS}"));
+    }
+    Ok(BackupStatement::Mark { name, epoch, wait })
 }
 
 /// `STANDBY FOLLOW DATABASE <name> FROM S3 PREFIX '<prefix>'`, and
@@ -270,9 +312,10 @@ fn parse_restore_clauses(
                         )?;
                         set_once(&mut target, RecoveryTarget::Time(unix))?;
                     }
+                    "MARK" => set_once(&mut target, RecoveryTarget::Mark(unquote(value)))?,
                     other => {
                         return Err(format!(
-                            "AT {other} is not a recovery target; use LSN or TIME"
+                            "AT {other} is not a recovery target; use LSN, TIME or MARK"
                         ));
                     }
                 }
@@ -381,6 +424,20 @@ mod tests {
         assert_eq!(ok("BACKUP LOG"), BackupStatement::ArchiveWal);
         assert_eq!(ok("BACKUP PRUNE"), BackupStatement::Prune);
         assert_eq!(ok("SHOW BACKUPS"), BackupStatement::Show);
+        assert_eq!(
+            ok("cluster backup mark 'before the move' epoch 7 nowait;"),
+            BackupStatement::Mark { name: "before the move".into(), epoch: Some(7), wait: false }
+        );
+        assert_eq!(ok("CLUSTER BACKUP MARK 'm'"), BackupStatement::Mark { name: "m".into(), epoch: None, wait: true });
+        assert_eq!(ok("CLUSTER BACKUP DROP MARK 'm'"), BackupStatement::DropMark("m".into()));
+        assert_eq!(ok("SHOW CLUSTER MARKS"), BackupStatement::ShowMarks);
+        assert!(parse("CLUSTER BACKUP MARK m").is_err());
+        assert!(parse("CLUSTER BACKUP MARK 'm' EPOCH x").is_err());
+        assert!(parse("CLUSTER orders USING orders_pkey").unwrap().is_none());
+        assert_eq!(
+            ok("RESTORE DATABASE TO '/tmp/x' AT MARK 'm'"),
+            BackupStatement::Restore { target_dir: "/tmp/x".into(), target: RecoveryTarget::Mark("m".into()) }
+        );
     }
 
     #[test]

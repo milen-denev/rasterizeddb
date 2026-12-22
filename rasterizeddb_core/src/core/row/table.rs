@@ -5953,6 +5953,7 @@ impl<S: StorageIO> Table<S> {
         crate::core::shard_hooks::check_stamp(
             d.guard.as_ref().and_then(|g| g.stamped_range()),
             crate::core::shard_hooks::StampOp::Insert,
+            &self.schema.name,
         )?;
 
         self.note_write(written_by);
@@ -6142,6 +6143,7 @@ impl<S: StorageIO> Table<S> {
         crate::core::shard_hooks::check_stamp(
             d.guard.as_ref().and_then(|g| g.stamped_range()),
             crate::core::shard_hooks::StampOp::InsertVersion,
+            &self.schema.name,
         )?;
         // A rewrite's added column (its DEFAULT) is held to its declared
         // text length as any insert is; the copied columns already hold.
@@ -7676,6 +7678,7 @@ impl<S: StorageIO> Table<S> {
         crate::core::shard_hooks::check_stamp(
             d.guard.as_ref().and_then(|g| g.stamped_range()),
             crate::core::shard_hooks::StampOp::Delete,
+            &self.schema.name,
         )?;
 
         self.note_write(deleted_by);
@@ -8160,6 +8163,7 @@ impl<S: StorageIO> Table<S> {
         crate::core::shard_hooks::check_stamp(
             self.data()?.guard.as_ref().and_then(|g| g.stamped_range()),
             crate::core::shard_hooks::StampOp::Update,
+            &self.schema.name,
         )?;
 
         // A statement naming its row by a unique key tries the point path

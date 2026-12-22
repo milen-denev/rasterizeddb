@@ -2831,6 +2831,7 @@ pub(crate) fn privileged_statement(stmt: &str) -> Option<&'static str> {
         ("RESET", "QUERY") => Some("RESET QUERY STATS"),
         ("BACKUP", _) => Some("BACKUP"),
         ("RESTORE", _) => Some("RESTORE"),
+        ("CLUSTER", "BACKUP") => Some("CLUSTER BACKUP"),
         // Restores the archive and reads every value back: superuser's.
         ("VERIFY", "BACKUP") => Some("VERIFY BACKUP"),
         // A standby writes another server's database into this one's
@@ -3930,6 +3931,10 @@ struct SessionTransaction {
     aborted: bool,
     /// The database the block runs in, for the abort at the error.
     database: Arc<Database>,
+    /// The block asked for its shard's clock and waits for the timestamp of
+    /// its snapshot (`SHOW TRANSACTION CLOCK`, `core::shard::clock`).
+    #[cfg(feature = "sharding")]
+    clock: Option<crate::core::shard::clock::Reservation>,
     /// The block's lock owner (its root), released when the block ends: by
     /// each ending path after its last durability step and before it replies
     /// (finding L4), and by the drop on any path that forgets to.
@@ -10065,6 +10070,16 @@ where
         }
         other => other,
     };
+    // A learned read does not pass where the text path confirms that this
+    // replica may serve one (`statement_barrier`).
+    #[cfg(feature = "sharding_raft")]
+    if matches!(step, WatchStep::Run(_))
+        && !state.view_internal
+        && let Err(e) = crate::core::shard::raft_apply::statement_barrier(query).await
+    {
+        fail_statement(state, stream, "57P03", e.trim_start_matches("57P03: ")).await?;
+        return Ok(());
+    }
 
     // A prepared keyed write (`learned_write`): the text path makes a
     // statement of it for the executor, the same but for the values on
@@ -10098,6 +10113,7 @@ where
         let plain = !matches!(write, Write::Text)
             && !read_only
             && !crate::core::write_floor::is_low()
+            && !crate::core::tenant_quota::is_over(database)
             && state.transaction.as_ref().is_none_or(|t| database.block_drops_pending(t.id).is_empty())
             && privilege_statements::check(database, state, query).await.is_none()
             && (state.principal.may_administer()
@@ -13518,6 +13534,20 @@ where
         fail_statement(state, stream, "53100", refusal.trim_start_matches("53100: ")).await?;
         return Ok(());
     }
+    // A database over its storage quota (`core::tenant_quota`), by the same
+    // list; the server's own writes to its catalogue tables go on.
+    if crate::core::tenant_quota::is_over(database)
+        && match &purpose {
+            QueryPurpose::InsertRow(d) => !crate::core::tenant_quota::exempt_table(&d.table_name),
+            QueryPurpose::UpdateRow(d) => !crate::core::tenant_quota::exempt_table(&d.table_name),
+            QueryPurpose::AddColumn(_) | QueryPurpose::CreateTable(_) | QueryPurpose::CreateIndex(_) => true,
+            _ => false,
+        }
+    {
+        let refusal = crate::core::tenant_quota::refusal(database);
+        fail_statement(state, stream, "53100", refusal.trim_start_matches("53100: ")).await?;
+        return Ok(());
+    }
 
     if read_only {
         let verb = match purpose_kind {
@@ -15753,6 +15783,8 @@ fn open_block(
         // The message that opened the block, as PostgreSQL stamps it.
         started_us: state.message_us,
         aborted: false,
+        #[cfg(feature = "sharding")]
+        clock: None,
         database: database.clone(),
         owner: crate::core::mvcc::owner::OwnerRelease::for_root(&database.row_locks, id),
     });
@@ -16284,6 +16316,117 @@ where
     Ok(())
 }
 
+/// The string literal `t` holds first, and what follows it.
+#[cfg(feature = "sharding_2pc")]
+fn literal_and_rest(t: &str) -> Option<(String, &str)> {
+    let inner = &t[t.find('\'')? + 1..];
+    let mut at = 0;
+    loop {
+        let quote = at + inner[at..].find('\'')?;
+        if inner[quote + 1..].starts_with('\'') {
+            at = quote + 2;
+            continue;
+        }
+        return Some((inner[..quote].replace("''", "'"), &inner[quote + 1..]));
+    }
+}
+
+/// `SHOW TRANSACTION CLOCK` and `SET TRANSACTION SNAPSHOT 'hlc:<timestamp>'`
+/// (`core::shard::clock`): a gateway's snapshot across shards; `None` for
+/// any other statement.
+#[cfg(feature = "sharding")]
+async fn clock_snapshot<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+) -> io::Result<Option<bool>>
+where
+    S: AsyncWrite + Unpin,
+{
+    use crate::core::shard::clock;
+    let t = stmt.trim_start();
+    if !t.get(..4).is_some_and(|w| w.eq_ignore_ascii_case("show") || w.eq_ignore_ascii_case("set ")) {
+        return Ok(None);
+    }
+    let t = t.trim_end().trim_end_matches(';').trim_end();
+    let words: Vec<&str> = t.split_whitespace().take(5).collect();
+    let is = |any: &[&str]| words.len() == any.len() && words.iter().zip(any).all(|(w, k)| k.is_empty() || w.eq_ignore_ascii_case(k));
+    let asks = is(&["SHOW", "TRANSACTION", "CLOCK"]);
+    let at = is(&["SET", "TRANSACTION", "SNAPSHOT", ""])
+        .then(|| clock::parse_snapshot(words[3].trim_matches('\'')))
+        .flatten();
+    if !asks && at.is_none() {
+        return Ok(None);
+    }
+    if state.transaction.as_ref().is_some_and(|t| t.failed) {
+        // Refused as any statement of a failed block is.
+        return Ok(None);
+    }
+    if !clock::active() {
+        fail_statement(state, stream, "0A000", "commits are not stamped here (--commit-timestamps)").await?;
+        return Ok(Some(true));
+    }
+    let fits = state
+        .transaction
+        .as_ref()
+        .is_some_and(|t| !t.implicit && t.read_only && t.level == IsolationLevel::RepeatableRead && !t.queried && t.savepoints.is_empty());
+    if !fits {
+        fail_statement(
+            state,
+            stream,
+            "25001",
+            "a snapshot at a timestamp is taken as the first thing in a REPEATABLE READ READ ONLY block",
+        )
+        .await?;
+        return Ok(Some(true));
+    }
+    #[cfg(feature = "sharding_raft")]
+    if !crate::core::shard::raft_apply::takes_clock_snapshots() {
+        fail_statement(state, stream, "57P03", "only the leader of a shard's group takes a snapshot at a timestamp; retry").await?;
+        return Ok(Some(true));
+    }
+    let Some(block) = state.transaction.as_mut() else {
+        return Ok(None);
+    };
+    let Some(ts) = at else {
+        let held = clock::Reservation::open(&database.transactions);
+        let text = held.clock.to_string();
+        block.clock = Some(held);
+        send_row_description(stream, &[("transaction_clock", DbType::STRING)], &[]).await?;
+        send_data_row(stream, &[Some(text.as_bytes())]).await?;
+        send_command_complete(stream, "SHOW").await?;
+        return Ok(Some(true));
+    };
+    let Some(held) = block.clock.take() else {
+        fail_statement(state, stream, "55000", "SHOW TRANSACTION CLOCK comes before the snapshot at a timestamp").await?;
+        return Ok(Some(true));
+    };
+    let id = block.id;
+    let taken = clock::take_snapshot(database.id, &database.transactions, id, &held, ts).await;
+    drop(held);
+    // Asked after the clock moved past the timestamp: a replica that no
+    // longer leads would lack commits below it.
+    #[cfg(feature = "sharding_raft")]
+    let taken = match taken {
+        Ok(()) => match crate::core::shard::raft_apply::statement_barrier("SELECT").await {
+            Ok(()) if !crate::core::shard::raft_apply::takes_clock_snapshots() => {
+                Err("40001: this shard's leader changed while the snapshot was taken; retry".to_string())
+            }
+            confirmed => confirmed,
+        },
+        refused => refused,
+    };
+    match taken {
+        Ok(()) => send_command_complete(stream, "SET").await?,
+        Err(e) => {
+            let (code, message) = e.split_once(": ").unwrap_or(("XX000", e.as_str()));
+            fail_statement(state, stream, code, message).await?;
+        }
+    }
+    Ok(Some(true))
+}
+
 /// `PREPARE TRANSACTION 'gid'`, `COMMIT PREPARED 'gid'`, `ROLLBACK PREPARED
 /// 'gid'` (`core::database::prepared`); `None` for any other statement.
 #[cfg(feature = "sharding_2pc")]
@@ -16305,18 +16448,31 @@ where
         ["ROLLBACK", "PREPARED", ..] => 2,
         _ => return Ok(None),
     };
-    let gid = match (t.find('\''), t.rfind('\'')) {
-        (Some(a), Some(b)) if b > a => t[a + 1..b].replace("''", "'"),
-        _ => {
-            fail_statement(state, stream, "42601", "the transaction identifier is a string literal").await?;
-            return Ok(Some(true));
-        }
+    let Some((gid, rest)) = literal_and_rest(t) else {
+        fail_statement(state, stream, "42601", "the transaction identifier is a string literal").await?;
+        return Ok(Some(true));
     };
+    let options: Vec<String> = rest.split_whitespace().map(str::to_ascii_uppercase).collect();
+    let options: Vec<&str> = options.iter().map(String::as_str).collect();
+    // `PREPARE … WITH CLOCK` is answered with the shard's clock in the tag,
+    // and `COMMIT PREPARED 'gid' AT '<timestamp>'` brings the transaction's
+    // commit timestamp (`core::shard::clock`).
+    let (options, with_clock) = match options.as_slice() {
+        [head @ .., "WITH", "CLOCK"] if kind == 0 => (head, true),
+        all => (all, false),
+    };
+    let decided_at = match options {
+        ["AT", at] if kind == 1 => at.trim_matches('\'').parse::<u64>().ok().filter(|t| *t != 0),
+        _ => None,
+    };
+    if !(options.is_empty() || decided_at.is_some() || (kind == 0 && options == ["OR", "COMMIT", "READ", "ONLY"])) {
+        fail_statement(state, stream, "42601", &format!("syntax error at or near \"{}\"", options[0])).await?;
+        return Ok(Some(true));
+    }
     // `PREPARE TRANSACTION 'gid' OR COMMIT READ ONLY`, a gateway's: a part
     // that changed nothing and holds no row lock has nothing to prepare, so
     // it ends here and now, and is left out of the second phase.
-    let or_commit_read_only =
-        kind == 0 && t.rfind('\'').is_some_and(|q| t[q + 1..].split_whitespace().map(str::to_ascii_uppercase).eq(["OR", "COMMIT", "READ", "ONLY"]));
+    let or_commit_read_only = kind == 0 && !options.is_empty();
     let fail = |e: String| {
         let code = e.get(..5).filter(|c| c.bytes().all(|b| b.is_ascii_alphanumeric()) && e.as_bytes().get(5) == Some(&b':'));
         (code.map(str::to_string).unwrap_or_else(|| "XX000".to_string()), e.splitn(2, ": ").last().unwrap_or(&e).to_string())
@@ -16370,18 +16526,22 @@ where
             send_error_response(stream, "58030", &format!("the transaction's notifications could not be kept for its outcome: {e}")).await?;
             return Ok(Some(true));
         }
-        if let Err(e) = database.prepare_transaction(t.id, &gid) {
-            prepared_notes::take(database, &gid);
-            database.block_ddl_abort(t.id).await;
-            database.abort_transaction(t.id);
-            t.owner.release();
-            let (code, msg) = fail(e);
-            send_error_response(stream, &code, &msg).await?;
-            return Ok(Some(true));
-        }
+        let clock = match database.prepare_transaction(t.id, &gid) {
+            Ok(clock) => clock,
+            Err(e) => {
+                prepared_notes::take(database, &gid);
+                database.block_ddl_abort(t.id).await;
+                database.abort_transaction(t.id);
+                t.owner.release();
+                let (code, msg) = fail(e);
+                send_error_response(stream, &code, &msg).await?;
+                return Ok(Some(true));
+            }
+        };
         database.block_ddl_commit(t.id).await;
         t.owner.release();
-        send_command_complete(stream, "PREPARE TRANSACTION").await?;
+        let tag = if with_clock { format!("PREPARE TRANSACTION {clock}") } else { "PREPARE TRANSACTION".to_string() };
+        send_command_complete(stream, &tag).await?;
         return Ok(Some(true));
     }
     if state.transaction.is_some() {
@@ -16389,7 +16549,7 @@ where
         fail_statement(state, stream, "25001", &format!("{verb} cannot run inside a transaction block")).await?;
         return Ok(Some(true));
     }
-    match database.finish_prepared(&gid, kind == 1) {
+    match database.finish_prepared(&gid, kind == 1, decided_at) {
         Ok(()) => {
             let held = prepared_notes::take(database, &gid);
             if kind == 1
@@ -16525,6 +16685,10 @@ where
     // Two-phase commit, a shard's half (sharding-plan.md B5).
     #[cfg(feature = "sharding_2pc")]
     if let Some(answered) = two_phase(database, state, stream, stmt).await? {
+        return Ok(answered);
+    }
+    #[cfg(feature = "sharding")]
+    if let Some(answered) = clock_snapshot(database, state, stream, stmt).await? {
         return Ok(answered);
     }
     // Every form below opens with one of these words, so any other statement
