@@ -1760,6 +1760,10 @@ mod tests {
     #[test]
     fn a_greatest_label_is_the_one_at_the_greatest_position() {
         check("SELECT max(m) FROM t", "SELECT (@)[max(~m~)] AS max FROM t");
+        check(
+            "MERGE INTO t USING c ON t.id = c.id WHEN MATCHED AND t.m < c.k THEN UPDATE SET m = greatest(t.m, c.k)",
+            "MERGE INTO t USING c ON t.id = c.id WHEN MATCHED AND ~t.m~ < ~c.k~ THEN UPDATE SET m = (@)[greatest(~t.m~, ~c.k~)]",
+        );
         check("SELECT greatest(m, 'ok'::mood) AS g FROM t", "SELECT (@)[greatest(~m~, 2)] AS g FROM t");
         check(
             "SELECT g FROM t GROUP BY g HAVING max(m) > 'ok' ORDER BY max(m)",
@@ -1769,9 +1773,12 @@ mod tests {
             "SELECT id FROM t WHERE m = (SELECT max(m) FROM t)",
             "SELECT id FROM t WHERE m = (SELECT (@)[max(~m~)] AS max FROM t)",
         );
-        check(
-            "SELECT id FROM t WHERE m < (SELECT max(m) FROM t)",
-            "SELECT id FROM t WHERE ~m~ < ~(SELECT (@)[max(~m~)] AS max FROM t)~",
+        // One position inside another, which `check` cannot write.
+        assert_eq!(
+            rewrite("SELECT id FROM t WHERE m < (SELECT max(m) FROM t)", &defs(), &table).unwrap(),
+            Some(format!(
+                "SELECT id FROM t WHERE array_position({A}, m) < array_position({A}, (SELECT ({A})[max(array_position({A}, m))] AS max FROM t))"
+            ))
         );
         check(
             "SELECT percentile_disc(0.5) WITHIN GROUP (ORDER BY m) AS p FROM t",

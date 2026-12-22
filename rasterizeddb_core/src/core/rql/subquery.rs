@@ -236,8 +236,12 @@ pub(crate) fn after_comma_in_from_list(sql: &str, open: usize) -> bool {
                 let word = before[i..end].to_ascii_uppercase();
                 match word.as_str() {
                     "FROM" | "JOIN" => return true,
-                    "SELECT" | "WHERE" | "ON" | "SET" | "GROUP" | "ORDER" | "HAVING" | "VALUES" | "BY" | "WHEN" | "THEN"
-                    | "ELSE" | "AND" | "OR" | "RETURNING" | "WINDOW" | "LIMIT" => return false,
+                    // `ON`, `AND` and `OR` are read past: no comma of a
+                    // condition is at its own depth, so one after `JOIN c ON
+                    // …` is the list's. In a WHERE or a select list the word
+                    // that opens it comes next.
+                    "SELECT" | "WHERE" | "SET" | "GROUP" | "ORDER" | "HAVING" | "VALUES" | "BY" | "WHEN" | "THEN"
+                    | "ELSE" | "RETURNING" | "WINDOW" | "LIMIT" => return false,
                     _ => {}
                 }
             }
