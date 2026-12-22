@@ -103,6 +103,32 @@ async fn a_bound_text_or_a_variable_sorts_by_nothing() {
     run(&c, "DO $$ DECLARE o text := 'g'; r int; BEGIN SELECT id INTO r FROM t ORDER BY o, id LIMIT 1; IF r <> 1 THEN RAISE EXCEPTION 'got %', r; END IF; END $$").await;
 }
 
+/// A PL/pgSQL function that writes, called by a client that prepares: its
+/// column is described, and describing it writes nothing.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_function_that_writes_is_described_and_not_run() {
+    let server = TestServer::start().await.expect("server");
+    let c = client(&server).await;
+    run(
+        &c,
+        "CREATE TYPE mood AS ENUM ('sad', 'ok'); CREATE TABLE t (id int PRIMARY KEY, g text); \
+         CREATE FUNCTION put(i int, o text) RETURNS int LANGUAGE plpgsql AS $$ BEGIN INSERT INTO t VALUES (i, o); RETURN i * 10; END $$; \
+         CREATE FUNCTION wipe() RETURNS void LANGUAGE plpgsql AS $$ BEGIN DELETE FROM t; END $$; \
+         CREATE FUNCTION feel() RETURNS mood LANGUAGE plpgsql AS $$ BEGIN PERFORM id FROM t; RETURN 'ok'; END $$",
+    )
+    .await;
+    let prepared = c.prepare("SELECT put($1, $2)").await.expect("prepare");
+    let described: Vec<_> = prepared.columns().iter().map(|c| (c.name().to_string(), c.type_().name().to_string())).collect();
+    assert_eq!(described, [("put".to_string(), "int4".to_string())]);
+    assert!(ids(&c, "SELECT id FROM t").await.is_empty(), "describing wrote a row");
+    assert_eq!(ids(&c, "SELECT put(1, 'a')").await, [10]);
+    assert_eq!(ids(&c, "SELECT put(2, 'b') + 1 AS n").await, [21]);
+    assert_eq!(ids(&c, "SELECT id FROM t ORDER BY id").await, [1, 2]);
+    assert_eq!(c.prepare("SELECT feel() AS m").await.expect("feel").columns().len(), 1);
+    c.query("SELECT wipe()", &[]).await.expect("wipe");
+    assert!(ids(&c, "SELECT id FROM t").await.is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn one_column_in_two_spellings_is_not_ambiguous() {
     let server = TestServer::start().await.expect("server");

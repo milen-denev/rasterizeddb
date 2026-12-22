@@ -6900,6 +6900,10 @@ pub(crate) async fn describe_query(
     if let Ok(Some(text)) = crate::core::sql_scan::named_windows(&shorthands) {
         shorthands = text;
     }
+    // A PL/pgSQL function that is run before its statement, as its type.
+    if let Some(text) = crate::core::rql::functions::described_calls(database, &shorthands).await {
+        shorthands = text;
+    }
     // Enum types in their stored form, as the statement runs (`user_types`).
     if let Ok(Some(text)) = crate::core::rql::user_types::rewrite(database, &shorthands, None).await {
         shorthands = text;
