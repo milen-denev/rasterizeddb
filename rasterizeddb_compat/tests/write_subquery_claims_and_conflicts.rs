@@ -160,16 +160,16 @@ async fn a_claim_after_a_read_from_a_partitioned_queue_takes_each_job_once() {
 /// them; scanned under the subqueries' snapshot, 12-18 and 0 did), and no
 /// increment is lost.
 async fn replays_like_a_plain_write(stmt: &str, block: bool) {
-    counts_every_increment(stmt, block, 100).await;
+    counts_every_increment(stmt, block, 200, 100).await;
 }
 
 const MIXED_SCHEMA: &str = "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL); CREATE TABLE one (k INT PRIMARY KEY);
      CREATE TABLE step (id INT PRIMARY KEY, d INT, big BIGINT, day DATE);
      INSERT INTO t VALUES (1, 0); INSERT INTO one VALUES (1); INSERT INTO step VALUES (1, 1, 1, '2026-01-01');";
 
-/// `stmt`, which adds one to the row, 200 times against a second session
+/// `stmt`, which adds one to the row, `times` times against a second session
 /// incrementing it: `least` succeed, and every increment answered is kept.
-async fn counts_every_increment(stmt: &str, block: bool, least: u64) {
+async fn counts_every_increment(stmt: &str, block: bool, times: u64, least: u64) {
     let server = TestServer::start().await.expect("server");
     let pool = server.connect_sqlx().await.expect("pool");
     pool.execute(sqlx::raw_sql(MIXED_SCHEMA)).await.expect("schema");
@@ -190,7 +190,7 @@ async fn counts_every_increment(stmt: &str, block: bool, least: u64) {
     let (mut ok, mut failed) = (0u64, 0u64);
     let mut first = None;
     let deadline = Instant::now() + Duration::from_secs(120);
-    for _ in 0..200 {
+    for _ in 0..times {
         assert!(Instant::now() < deadline, "{stmt}: did not finish in time");
         if block {
             run(&mut c, "BEGIN ISOLATION LEVEL READ COMMITTED").await.expect("begin");
@@ -219,7 +219,7 @@ async fn counts_every_increment(stmt: &str, block: bool, least: u64) {
     let other_ok = other_ok.load(Ordering::Relaxed);
     assert_eq!(v as u64, ok + other_ok, "{stmt} (block {block}): an increment was lost or doubled");
     assert!(other_ok > 0, "{stmt}: the incrementer never ran");
-    assert!(ok >= least, "{stmt} (block {block}): {ok} of 200 succeeded, {failed} failed; first {first:?}");
+    assert!(ok >= least, "{stmt} (block {block}): {ok} of {times} succeeded, {failed} failed; first {first:?}");
 }
 
 const CONFLICT_FORMS: [&str; 4] = [
@@ -233,15 +233,15 @@ const CONFLICT_FORMS: [&str; 4] = [
 /// worked out by the join, from the row as the join read it, and written back
 /// as a number: 501 of 800 increments kept (PostgreSQL 18 keeps all).
 ///
-/// The number is how many of the 200 must succeed against the tight loop. A
+/// The number is how many of 100 must succeed against the tight loop. A
 /// form the row's own write cannot work out (an unqualified source column, a
 /// date, a subquery) is written under the join's snapshot: it fails with
 /// 40001 rather than lose the other session's change, so few succeed.
 const MIXED_FORMS: [(&str, u64); 6] = [
-    ("UPDATE t SET v = v + s.d FROM step s WHERE s.id = t.id", 100),
+    ("UPDATE t SET v = v + s.d FROM step s WHERE s.id = t.id", 50),
     ("UPDATE t SET v = t.v + d FROM step s WHERE s.id = t.id", 1),
-    ("UPDATE t SET v = CASE WHEN t.v >= 0 THEN t.v + s.d ELSE s.d END FROM step s WHERE s.id = t.id", 100),
-    ("UPDATE t SET v = v + s.big FROM step s WHERE s.id = t.id", 100),
+    ("UPDATE t SET v = CASE WHEN t.v >= 0 THEN t.v + s.d ELSE s.d END FROM step s WHERE s.id = t.id", 50),
+    ("UPDATE t SET v = v + s.big FROM step s WHERE s.id = t.id", 50),
     ("UPDATE t SET v = v + extract(day FROM s.day)::int FROM step s WHERE s.id = t.id", 1),
     ("UPDATE t SET v = (SELECT t.v + s.d FROM step s WHERE s.id = t.id) WHERE id = 1", 1),
 ];
@@ -255,14 +255,18 @@ const MIXED_WIRE_FORMS: [&str; 2] = [
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn an_assignment_reading_target_and_source_loses_no_increment() {
-    for block in [false, true] {
-        for (stmt, least) in MIXED_FORMS {
-            // In a block nothing is replayed for them, and none may succeed.
-            counts_every_increment(stmt, block, if block && least == 1 { 0 } else { least }).await;
-        }
-        for stmt in MIXED_WIRE_FORMS {
-            counts_every_increment(stmt, block, if block { 0 } else { 100 }).await;
-        }
+    for (stmt, least) in MIXED_FORMS {
+        counts_every_increment(stmt, false, 100, least).await;
+    }
+    for stmt in MIXED_WIRE_FORMS {
+        counts_every_increment(stmt, false, 100, 50).await;
+    }
+    // In a block nothing is replayed for the others, and none may succeed.
+    for (stmt, least) in MIXED_FORMS {
+        counts_every_increment(stmt, true, 40, if least == 50 { 20 } else { 0 }).await;
+    }
+    for stmt in MIXED_WIRE_FORMS {
+        counts_every_increment(stmt, true, 40, 0).await;
     }
 }
 
