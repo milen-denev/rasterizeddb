@@ -427,3 +427,102 @@ async fn a_delete_by_a_real_or_a_character_n_takes_postgresqls_rows() {
     )
     .await;
 }
+
+const EDGES: &str = "id int, i2 smallint, i4 int, i8 bigint, d float8, b bool, s text, dt date, ts timestamp";
+const EDGE_ROWS: [&str; 3] = [
+    "(1, -32768, -2147483648, -9223372036854775808, 0, true, 'abc', '2026-01-10', '2026-01-05 10:00')",
+    "(2, 5, 7, 9, 2.5, false, 'abcd', '2026-01-01', '2026-01-05 23:00')",
+    "(3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_result_past_its_types_range_is_an_error_and_not_a_number() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for lie in ALL {
+        placed(&db, &mut s, "t", EDGES, &rows_of(&EDGE_ROWS), lie).await;
+        for (sql, code, says) in [
+            ("SELECT -i4 FROM t", "22003", "integer out of range"),
+            ("SELECT -i2 FROM t", "22003", "smallint out of range"),
+            ("SELECT abs(i4) FROM t", "22003", "integer out of range"),
+            ("SELECT abs(i2) FROM t", "22003", "smallint out of range"),
+            ("SELECT -i8 FROM t", "22003", "bigint out of range"),
+            ("SELECT abs(i8) FROM t", "22003", "bigint out of range"),
+            ("SELECT i8 / -1 FROM t", "22003", "bigint out of range"),
+            ("SELECT i8 + (-1) FROM t", "22003", "bigint out of range"),
+            ("SELECT 1 / d FROM t", "22012", "division by zero"),
+            ("SELECT 0 / d FROM t", "22012", "division by zero"),
+            ("SELECT d * 1e308::float8 * 10 FROM t", "22003", "value out of range: overflow"),
+            ("SELECT exp(d * 1000) FROM t", "22003", "value out of range: overflow"),
+            ("SELECT exp(d * -1000) FROM t", "22003", "value out of range: underflow"),
+            ("SELECT substring(s, 1, -1) FROM t", "22011", "negative substring length not allowed"),
+        ] {
+            let e = send(&db, &mut s, sql).await.expect_err(sql);
+            assert!(e.contains(code) && e.contains(says), "{lie:?}: {sql}: {e}");
+        }
+        ok(&db, &mut s, "DROP TABLE t").await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_error_of_a_row_that_is_left_out_is_none() {
+    everywhere(
+        EDGES,
+        &EDGE_ROWS,
+        &[
+            ("SELECT id, -i4, -i2, -i8, abs(i4) FROM t WHERE id > 1 ORDER BY id", "2|-7|-5|-9|7 / 3||||"),
+            ("SELECT id, CASE WHEN id > 1 THEN -i4 END FROM t ORDER BY id", "1| / 2|-7 / 3|"),
+            ("SELECT id, CASE WHEN d <> 0 THEN 1 / d END FROM t ORDER BY id", "1| / 2|0.4 / 3|"),
+            ("SELECT id FROM t WHERE id > 1 AND 1 / d > 0", "2"),
+            ("SELECT id, i8 % -1, i4 % -1 FROM t ORDER BY id", "1|0|0 / 2|0|0 / 3||"),
+            ("SELECT sum((-i4::bigint)) FROM t WHERE id = 1", "2147483648"),
+            ("SELECT id, nullif(-d, 0), -d = 0, -d < 0, -d IN (0, 1) FROM t ORDER BY id", "1||t|f|t / 2|-2.5|f|t|f / 3||||"),
+            ("SELECT id, dt - ts::date, ts::date - dt FROM t ORDER BY id", "1|5|-5 / 2|-4|4 / 3||"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn infinity_and_nan_go_through_arithmetic_as_they_are() {
+    everywhere(
+        "id int, d float8, z float8",
+        &["(1, 'Infinity', 0)", "(2, '-Infinity', 1)", "(3, 'NaN', 0)", "(4, NULL, 0)"],
+        &[
+            ("SELECT id, 1.7e308::float8 + d, d * 10 FROM t ORDER BY id", "1|Infinity|Infinity / 2|-Infinity|-Infinity / 3|NaN|NaN / 4||"),
+            ("SELECT id, d / z FROM t WHERE id > 1 ORDER BY id", "2|-Infinity / 3|NaN / 4|"),
+            ("SELECT id, 1 / d FROM t WHERE id < 3 ORDER BY id", "1|0 / 2|-0"),
+            ("SELECT id FROM t WHERE d = 'NaN'", "3"),
+            ("SELECT id FROM t WHERE d > 1 ORDER BY id", "1 / 3"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bare_null_is_a_condition() {
+    everywhere(
+        EDGES,
+        &EDGE_ROWS,
+        &[
+            ("SELECT id FROM t WHERE b AND NULL", ""),
+            ("SELECT id FROM t WHERE NULL", ""),
+            ("SELECT id FROM t WHERE NOT NULL", ""),
+            ("SELECT id FROM t WHERE id = 1 OR NULL", "1"),
+            ("SELECT count(*) FROM t GROUP BY b HAVING NULL", ""),
+            ("SELECT count(*) FILTER (WHERE NULL) FROM t", "0"),
+            ("SELECT id, CASE WHEN NULL THEN 1 ELSE 2 END FROM t ORDER BY id", "1|2 / 2|2 / 3|2"),
+            ("SELECT x.id FROM t x JOIN t y ON x.id = y.id AND NULL", ""),
+            ("SELECT x.id FROM t x LEFT JOIN t y ON NULL ORDER BY 1", "1 / 2 / 3"),
+        ],
+    )
+    .await;
+    // A DELETE by one, where the engine looks for its rows.
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    placed(&db, &mut s, "t", EDGES, &rows_of(&EDGE_ROWS), Lie::Groups).await;
+    assert_eq!(tag(&db, &mut s, "DELETE FROM t WHERE NULL").await, Ok("DELETE 0".into()));
+    assert_eq!(tag(&db, &mut s, "DELETE FROM t WHERE b AND NULL").await, Ok("DELETE 0".into()));
+    assert_eq!(tag(&db, &mut s, "DELETE FROM t WHERE id = 1 OR NULL").await, Ok("DELETE 1".into()));
+    assert_eq!(shown(&db, &mut s, "SELECT id FROM t ORDER BY id").await, "2 / 3");
+}

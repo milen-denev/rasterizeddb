@@ -2552,6 +2552,7 @@ fn sides(c: &Expr, l: &Scope, r: &Scope) -> Result<(bool, bool), String> {
 }
 
 pub fn add_filter(plan: Plan, pred: BE) -> Plan {
+    let pred = expr::null_as_bool(pred);
     match plan {
         Plan::Scan { table, cols, filter } => {
             let filter = match filter {
@@ -2566,6 +2567,7 @@ pub fn add_filter(plan: Plan, pred: BE) -> Plan {
 }
 
 fn and_all(v: Vec<BE>) -> Option<BE> {
+    let v: Vec<BE> = v.into_iter().map(expr::null_as_bool).collect();
     match v.len() {
         0 => None,
         1 => v.into_iter().next(),

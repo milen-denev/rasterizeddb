@@ -1026,6 +1026,14 @@ pub async fn matching_rows(
         let planned = planner.query(&q, &[]).map_err(|e| refused(&e))?;
         let plan = finished(planned.plan, &ctx, false);
         plan::sound(&plan).map_err(|e| refused(&e))?;
+        // `WHERE false`, or NULL: no row.
+        let mut node = &plan;
+        while let plan::Plan::Project { input, .. } | plan::Plan::Filter { input, .. } = node {
+            node = input;
+        }
+        if matches!(node, plan::Plan::Empty(_)) {
+            return Ok(Vec::new());
+        }
         run::matching(&plan, &ctx).map_err(|e| {
             if e.contains(crate::core::rql::expr::PAST_38_DIGITS) || e.starts_with("its condition") {
                 refused(&e)

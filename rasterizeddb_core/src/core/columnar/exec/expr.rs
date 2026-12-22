@@ -616,8 +616,7 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
         Expr::Column { qualifier, name } => env.column(qualifier.as_ref(), name),
         Expr::Literal(l) => literal(l),
         Expr::Unary { op: UnOp::Not, expr } => {
-            let b = bind(expr, env)?;
-            want_bool(&b)?;
+            let b = condition(bind(expr, env)?)?;
             Ok(BE::new(K::Not(Box::new(b)), Ty::Bool))
         }
         Expr::Unary { op: UnOp::Neg, expr } => {
@@ -635,9 +634,7 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             flatten(e, if is_and { BinOp::And } else { BinOp::Or }, &mut parts);
             let mut bound = Vec::with_capacity(parts.len());
             for p in parts {
-                let b = bind(p, env)?;
-                want_bool(&b)?;
-                bound.push(b);
+                bound.push(condition(bind(p, env)?)?);
             }
             Ok(BE::new(if is_and { K::And(bound) } else { K::Or(bound) }, Ty::Bool))
         }
@@ -755,8 +752,7 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                     }
                     None => bind(w, env)?,
                 };
-                want_bool(&cond)?;
-                arms.push((cond, bind(t, env)?));
+                arms.push((condition(cond)?, bind(t, env)?));
             }
             let last = otherwise.as_ref().map(|o| bind(o, env)).transpose()?;
             let mut ty = None;
@@ -788,7 +784,20 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             let arms = conds.into_iter().zip(results).collect();
             Ok(BE { k: K::Case(arms, otherwise), ty, db })
         }
-        Expr::Cast { expr, ty } => cast_named(bind(expr, env)?, ty).map(|b| b.folded()),
+        Expr::Cast { expr, ty } => {
+            // `1e308::float8`: read as the double, which has more room than
+            // the engine's numerics.
+            if let Expr::Literal(Literal::Number(n)) = &**expr
+                && ty.modifiers.is_empty()
+                && matches!(ty.name.as_str(), "FLOAT" | "FLOAT8" | "DOUBLE PRECISION")
+                && let Ok(v) = n.parse::<f64>()
+                && v.is_finite()
+                && v != 0.0
+            {
+                return Ok(BE::lit(Scalar::F64(v), Ty::F64));
+            }
+            cast_named(bind(expr, env)?, ty).map(|b| b.folded())
+        }
         // `EXTRACT(EPOCH FROM a - b)` of two timestamps: the seconds between,
         // as the difference of their epochs (each exact to the microsecond).
         Expr::Extract { field, expr }
@@ -1184,8 +1193,15 @@ fn flatten<'a>(e: &'a Expr, op: BinOp, out: &mut Vec<&'a Expr>) {
     }
 }
 
-fn want_bool(b: &BE) -> Result<(), String> {
-    if b.ty == Ty::Bool || matches!(b.k, K::Lit(Scalar::Null)) { Ok(()) } else { Err("a condition is not boolean".into()) }
+/// `b` as a condition, which a boolean is, and a bare NULL.
+fn condition(b: BE) -> Result<BE, String> {
+    let b = null_as_bool(b);
+    if b.ty == Ty::Bool { Ok(b) } else { Err("a condition is not boolean".into()) }
+}
+
+/// A bare NULL (a string until something types it) as a boolean one.
+pub fn null_as_bool(b: BE) -> BE {
+    if matches!(b.k, K::Lit(Scalar::Null)) { BE::lit(Scalar::Null, Ty::Bool) } else { b }
 }
 
 pub fn literal(l: &Literal) -> Result<BE, String> {
@@ -1414,6 +1430,7 @@ fn check_width(v: &[i64], nulls: Option<&Vec<bool>>, db: &DbType) -> Result<(), 
     let (lo, hi, what) = match db {
         DbType::I16 => (i16::MIN as i64, i16::MAX as i64, "22003: smallint out of range"),
         DbType::I32 => (i32::MIN as i64, i32::MAX as i64, "22003: integer out of range"),
+        // (Of 64 bits: past them the computation itself fails.)
         _ => return Ok(()),
     };
     let (a, b) = vec64::min_max(kernels(), v);
@@ -1710,8 +1727,8 @@ fn binary(op: BinOp, l: BE, r: BE) -> Result<BE, String> {
     }
     // date - date: the days between, an integer.
     if l.ty == Ty::Date && r.ty == Ty::Date && a == Arith::Sub {
-        let days = |b: BE| BE { ty: Ty::Int, db: DbType::I32, ..b };
-        return arith(a, days(l), days(r));
+        // (The operands keep their type: one may be a cast to it.)
+        return Ok(BE { k: K::Arith(a, Box::new(l), Box::new(r)), ty: Ty::Int, db: DbType::I32 }.folded());
     }
     // date ± integer: a date that many days on.
     if l.ty == Ty::Date && matches!(a, Arith::Add | Arith::Sub) && r.ty == Ty::Int {
@@ -2073,7 +2090,10 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
                 _ => {
                     for i in 0..n {
                         let s = c.scalar(i);
-                        out[i] = list.iter().any(|t| scalar_cmp(&s, t, pad) == Some(std::cmp::Ordering::Equal));
+                        out[i] = list.iter().any(|t| match (&s, t) {
+                            (Scalar::F64(x), Scalar::F64(y)) => float_order(*x, *y).is_eq(),
+                            _ => scalar_cmp(&s, t, pad) == Some(std::cmp::Ordering::Equal),
+                        });
                     }
                 }
             }
@@ -2176,13 +2196,22 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
         K::Neg(x) => {
             let c = eval_col(x, b)?.wide().into_owned();
             let data = match c.data {
-                Data::I64(v) => Data::I64(v.into_iter().map(|x| -x).collect()),
+                Data::I64(v) => {
+                    let null = |i: usize| c.nulls.as_ref().is_some_and(|n| n[i]);
+                    let out: Vec<i64> = v.iter().map(|x| x.wrapping_neg()).collect();
+                    // (The least value alone has no negation.)
+                    if v.iter().enumerate().any(|(i, x)| *x == i64::MIN && !null(i)) {
+                        return Err(BIGINT.into());
+                    }
+                    check_width(&out, c.nulls.as_ref(), &e.db)?;
+                    Data::I64(out)
+                }
                 Data::I128(v) => Data::I128(v.into_iter().map(|x| -x).collect()),
                 Data::Num(v) => Data::Num(v.into_iter().map(|x| PgNum { m: -x.m, s: x.s }).collect()),
                 Data::F64(v) => Data::F64(v.into_iter().map(|x| -x).collect()),
                 _ => return Err("negation of a non-number".into()),
             };
-            V::Col(Col { ty: c.ty, db: c.db.clone(), data, nulls: c.nulls.clone() })
+            V::Col(Col { ty: c.ty, db: e.db.clone(), data, nulls: c.nulls })
         }
         K::Cast(x) => {
             let v = eval(x, b)?;
@@ -2261,6 +2290,9 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
                 };
                 let len = match len {
                     None => None,
+                    Some(Scalar::Int(x)) if x < 0 && !nulls[i] => {
+                        return Err("22011: negative substring length not allowed".into());
+                    }
                     Some(Scalar::Int(x)) => Some(x),
                     Some(_) => {
                         nulls[i] = true;
@@ -2394,6 +2426,7 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
             let mut bld = ColBuilder::new(e.ty, e.db.clone(), n);
             let mut values = Vec::with_capacity(args.len());
             use crate::core::rql::{expr::TextFunc, pg_functions::PgFunc};
+            let turned = matches!(rf, TextFunc::Pg(PgFunc::Degrees | PgFunc::Radians));
             let json = matches!(rf, TextFunc::Pg(PgFunc::JsonBuildObjectText | PgFunc::JsonBuildArrayText));
             for i in 0..n {
                 values.clear();
@@ -2403,8 +2436,13 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
                     let db = if json && a.ty == Ty::Ts { &DbType::DATETIME } else { &a.db };
                     values.push(row_value(&v.scalar(i), a.ty, db)?);
                 }
-                let out = crate::core::rql::expr::call_on_values(*rf, &values)?;
-                bld.push(&engine_value(out, e.ty)?);
+                let out = crate::core::rql::expr::call_on_values(*rf, &values)
+                    .map_err(|e| if e.starts_with("value out of range") { format!("22003: {e}") } else { e })?;
+                let out = engine_value(out, e.ty)?;
+                if turned && let (Scalar::F64(x), Scalar::F64(v)) = (vals[0].scalar(i), &out) {
+                    in_range(*v, x.is_finite(), x != 0.0)?;
+                }
+                bld.push(&out);
             }
             V::Col(bld.finish())
         }
@@ -2414,7 +2452,11 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
             for i in 0..n {
                 bld.push(&func1(*f, &vals, i)?);
             }
-            V::Col(bld.finish())
+            let c = bld.finish();
+            if let (Func::Abs, Data::I64(v)) = (f, &c.data) {
+                check_width(v, c.nulls.as_ref(), &e.db)?;
+            }
+            V::Col(c)
         }
     })
 }
@@ -2556,6 +2598,28 @@ fn blend(parts: &[(Vec<bool>, V)], ty: Ty, db: &DbType, n: usize) -> Col {
         }
     }
     bld.finish()
+}
+
+/// An integer past 64 bits.
+const BIGINT: &str = "22003: bigint out of range";
+
+/// Two doubles as PostgreSQL orders them: the two zeros are equal, and NaN
+/// is equal to itself and greater than any other.
+#[inline]
+fn float_order(x: f64, y: f64) -> std::cmp::Ordering {
+    x.partial_cmp(&y).unwrap_or_else(|| x.is_nan().cmp(&y.is_nan()))
+}
+
+/// Refuses a double's result `v` past the range: infinite of `finite`
+/// operands, or zero where `nonzero` ones do not make a zero.
+fn in_range(v: f64, finite: bool, nonzero: bool) -> Result<(), String> {
+    if v.is_infinite() && finite {
+        return Err("22003: value out of range: overflow".into());
+    }
+    if v == 0.0 && nonzero {
+        return Err("22003: value out of range: underflow".into());
+    }
+    Ok(())
 }
 
 /// Two values of one type, neither NULL.
@@ -2737,7 +2801,7 @@ fn func1(f: Func, vals: &[V], i: usize) -> Result<Scalar, String> {
         (Func::Lower, Scalar::Str(b)) => Scalar::Str(String::from_utf8_lossy(&b).to_lowercase().into_bytes()),
         (Func::Trim, Scalar::Str(b)) => Scalar::Str(String::from_utf8_lossy(&b).trim_matches(' ').as_bytes().to_vec()),
         (Func::Length, Scalar::Str(b)) => Scalar::Int(String::from_utf8_lossy(&b).chars().count() as i64),
-        (Func::Abs, Scalar::Int(x)) => Scalar::Int(x.abs()),
+        (Func::Abs, Scalar::Int(x)) => Scalar::Int(x.checked_abs().ok_or(BIGINT)?),
         (Func::Abs, Scalar::Dec(x)) => Scalar::Dec(x.abs()),
         (Func::Abs, Scalar::Num(x)) => Scalar::Num(x.abs().ok_or("22003: value overflows numeric format")?),
         (Func::Abs, Scalar::F64(x)) => Scalar::F64(x.abs()),
@@ -2893,7 +2957,7 @@ fn eval_cmp(c: Cmp, l: &BE, r: &BE, b: &Batch) -> Result<Col, String> {
                     v.iter().zip(out.iter_mut()).for_each(|(x, o)| *o = c.holds(x.cmp_value(*k)));
                 }
                 (Data::F64(v), Scalar::F64(k)) => {
-                    v.iter().zip(out.iter_mut()).for_each(|(x, o)| *o = c.holds(x.total_cmp(k)));
+                    v.iter().zip(out.iter_mut()).for_each(|(x, o)| *o = c.holds(float_order(*x, *k)));
                 }
                 (Data::Str(v), Scalar::Str(k)) => {
                     out = v.map_bool(|s| match c {
@@ -2940,6 +3004,11 @@ fn eval_cmp(c: Cmp, l: &BE, r: &BE, b: &Batch) -> Result<Col, String> {
                 (Data::I128(x), Data::I128(y)) => {
                     for i in 0..n {
                         out[i] = c.holds(x[i].cmp(&y[i]));
+                    }
+                }
+                (Data::F64(x), Data::F64(y)) => {
+                    for i in 0..n {
+                        out[i] = c.holds(float_order(x[i], y[i]));
                     }
                 }
                 _ => {
@@ -3110,23 +3179,21 @@ fn eval_arith<'a>(op: Arith, l: &BE, r: &BE, ty: Ty, b: &'a Batch) -> Result<V, 
         (Data::I64(x), Data::I64(y)) => {
             let mut out = vec![0i64; n];
             for i in 0..n {
-                out[i] = match op {
-                    Arith::Add => x[i].checked_add(y[i]).ok_or("integer out of range")?,
-                    Arith::Sub => x[i].checked_sub(y[i]).ok_or("integer out of range")?,
-                    Arith::Mul => x[i].checked_mul(y[i]).ok_or("integer out of range")?,
-                    Arith::Div | Arith::Mod => {
-                        if y[i] == 0 {
-                            if nulls.as_ref().is_some_and(|z| z[i]) {
-                                0
-                            } else {
-                                return Err("22012: division by zero".into());
-                            }
-                        } else if op == Arith::Div {
-                            x[i] / y[i]
-                        } else {
-                            x[i] % y[i]
-                        }
-                    }
+                let v = match op {
+                    Arith::Add => x[i].checked_add(y[i]),
+                    Arith::Sub => x[i].checked_sub(y[i]),
+                    Arith::Mul => x[i].checked_mul(y[i]),
+                    Arith::Div => x[i].checked_div(y[i]),
+                    // (By -1 it is 0, also of the least value.)
+                    Arith::Mod if y[i] == -1 => Some(0),
+                    Arith::Mod => x[i].checked_rem(y[i]),
+                };
+                out[i] = match v {
+                    Some(v) => v,
+                    // What a NULL row holds is no value.
+                    None if nulls.as_ref().is_some_and(|z| z[i]) => 0,
+                    None if y[i] == 0 && matches!(op, Arith::Div | Arith::Mod) => return Err("22012: division by zero".into()),
+                    None => return Err(BIGINT.into()),
                 };
             }
             Data::I64(out)
@@ -3185,6 +3252,26 @@ fn eval_arith<'a>(op: Arith, l: &BE, r: &BE, ty: Ty, b: &'a Batch) -> Result<V, 
                     Arith::Div => x[i] / y[i],
                     Arith::Mod => x[i] % y[i],
                 };
+            }
+            // Looked at again only where a value may be past the range.
+            let small = matches!(op, Arith::Mul | Arith::Div);
+            if out.iter().any(|v| !v.is_finite() || small && *v == 0.0) {
+                for i in 0..n {
+                    if nulls.as_ref().is_some_and(|z| z[i]) {
+                        continue;
+                    }
+                    let (x, y) = (x[i], y[i]);
+                    // (NaN by zero is NaN.)
+                    if op == Arith::Div && y == 0.0 && !x.is_nan() {
+                        return Err("22012: division by zero".into());
+                    }
+                    let nonzero = match op {
+                        Arith::Mul => x != 0.0 && y != 0.0,
+                        Arith::Div => x != 0.0 && y.is_finite(),
+                        _ => false,
+                    };
+                    in_range(out[i], x.is_finite() && y.is_finite(), nonzero)?;
+                }
             }
             Data::F64(out)
         }
