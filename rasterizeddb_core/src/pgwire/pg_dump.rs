@@ -1408,7 +1408,9 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                         ("attrelid", s(rel.oid)),
                         ("attnum", s(c.attnum)),
                         ("attname", s(&c.name)),
-                        ("attstattarget", None),
+                        // The default. `pg_dump` before 17 reads the number, and
+                        // of a NULL a 0: no statistics are to be kept.
+                        ("attstattarget", s(-1)),
                         ("attstorage", s(storage)),
                         ("typstorage", s(storage)),
                         ("atthasdef", flag(c.identity.is_empty() && c.default.is_some() && matches!(rel.kind, "r" | "p"))),

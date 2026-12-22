@@ -373,3 +373,20 @@ async fn a_relation_named_like_a_column_or_an_alias_is_not_taken_for_it() {
     ok(&db, &mut s, "IMPORT CRDB INTO h2 FROM pieces").await;
     assert_eq!(lines(&db, &mut s, "SELECT * FROM h2").await, "1|10|3");
 }
+
+/// A column's statistics target is the default in a dump: `pg_dump` before 17
+/// read none as 0 and wrote `SET STATISTICS 0` for every column.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dump_reads_the_default_statistics_target() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE st (a INT, b TEXT) USING column_only").await;
+    let oid = one(&db, &mut s, "SELECT oid FROM pg_class WHERE relname = 'st'").await;
+    ok(&db, &mut s, "SET synchronize_seqscans TO off").await;
+    let asked = format!(
+        "SELECT\na.attrelid,\na.attnum,\na.attname,\na.attstattarget\nFROM unnest('{{{oid}}}'::pg_catalog.oid[]) AS src(tbloid)\n\
+         JOIN pg_catalog.pg_attribute a ON (src.tbloid = a.attrelid) LEFT JOIN pg_catalog.pg_type t ON (a.atttypid = t.oid)\n\
+         WHERE a.attnum > 0::pg_catalog.int2\nORDER BY a.attrelid, a.attnum"
+    );
+    assert_eq!(lines(&db, &mut s, &asked).await, format!("{oid}|1|a|-1 {oid}|2|b|-1"));
+}
