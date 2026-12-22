@@ -262,6 +262,18 @@ fn slot_hash(table: &str, where_clause: &str, limit: Option<u64>) -> u64 {
     digest.finalize()
 }
 
+/// The clause as the cache keys it: with the session's zone when that is not
+/// UTC, since `t >= '2026-07-01'` names another instant, and so other rows,
+/// in each (`session_zone`).
+#[inline]
+fn zoned(where_clause: &str) -> std::borrow::Cow<'_, str> {
+    let zone = crate::core::session_zone::current();
+    if zone.is_utc() {
+        return std::borrow::Cow::Borrowed(where_clause);
+    }
+    std::borrow::Cow::Owned(format!("{where_clause}\u{1}{}", zone.name()))
+}
+
 /// Whether [`lookup`] would answer `(table, where_clause)` at `generation`
 /// right now, asked without counting a hit or a miss and without releasing a
 /// stranded entry.
@@ -276,6 +288,8 @@ pub fn holds(table: &str, where_clause: &str, generation: u64, limit: Option<u64
     if !enabled() {
         return false;
     }
+    let where_clause = zoned(where_clause);
+    let where_clause = where_clause.as_ref();
     let probe = |key_limit: Option<u64>| -> bool {
         let Some(cache) = QUERY_CACHE.get() else {
             return false;
@@ -310,6 +324,8 @@ pub fn lookup(
         return None;
     }
 
+    let where_clause = zoned(where_clause);
+    let where_clause = where_clause.as_ref();
     let probe = |key_limit: Option<u64>| {
         // Read in place: the slot's holder is borrowed, not cloned, so the
         // only shared count a hit writes is the entry's own, which it has to
@@ -367,7 +383,7 @@ pub fn store(
     let Some(cache) = QUERY_CACHE.get() else {
         return;
     };
-    store_into(cache, table, where_clause, generation, limit, pointers, byte_budget());
+    store_into(cache, table, &zoned(where_clause), generation, limit, pointers, byte_budget());
 }
 
 /// [`store`] into a given cache under a given budget.

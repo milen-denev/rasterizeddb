@@ -22,7 +22,6 @@ async fn a_session_is_told_how_to_read_values() {
         ("standard_conforming_strings", "on"),
         ("client_encoding", "UTF8"),
         ("DateStyle", "ISO, MDY"),
-        ("TimeZone", "UTC"),
     ] {
         assert!(told.contains(&(name.to_string(), value.to_string())), "{name}: {told:?}");
     }

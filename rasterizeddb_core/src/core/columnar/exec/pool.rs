@@ -12,6 +12,8 @@ use std::collections::VecDeque;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use crate::core::statement_clock::{self, StatementClock};
+
 type Work<'a> = dyn Fn() + Sync + 'a;
 
 /// An offer: the closure, and the workers inside it.
@@ -19,6 +21,8 @@ struct Job {
     work: *const Work<'static>,
     /// The statement the work is for.
     room: Option<Arc<super::room::Room>>,
+    /// Its instants and its time zone.
+    clock: Option<StatementClock>,
     state: Mutex<State>,
     done: Condvar,
 }
@@ -90,7 +94,9 @@ fn worker(pool: &'static Pool) {
         drop(offers);
         // SAFETY: counted in above, and `share` does not return before this
         // thread is counted out.
-        let ended = catch_unwind(AssertUnwindSafe(|| super::room::within(job.room.clone(), || unsafe { (*job.work)() })));
+        let ended = catch_unwind(AssertUnwindSafe(|| {
+            statement_clock::on_thread(job.clock, || super::room::within(job.room.clone(), || unsafe { (*job.work)() }))
+        }));
         {
             let mut state = lock(&job.state);
             state.running -= 1;
@@ -115,7 +121,13 @@ pub fn share(helpers: usize, work: &Work<'_>) {
     // SAFETY: only the lifetime changes. The job is withdrawn and empty
     // before this function ends, whichever way it does.
     let work_for_all = unsafe { std::mem::transmute::<*const Work<'_>, *const Work<'static>>(work) };
-    let job = Arc::new(Job { work: work_for_all, room: super::room::current(), state: Mutex::default(), done: Condvar::new() });
+    let job = Arc::new(Job {
+        work: work_for_all,
+        room: super::room::current(),
+        clock: statement_clock::current(),
+        state: Mutex::default(),
+        done: Condvar::new(),
+    });
     lock(&pool.offers).push_back((job.clone(), helpers));
     if helpers == 1 { pool.more.notify_one() } else { pool.more.notify_all() }
     let mine = catch_unwind(AssertUnwindSafe(work));

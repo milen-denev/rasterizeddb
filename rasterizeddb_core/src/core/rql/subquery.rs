@@ -609,8 +609,9 @@ pub fn outer_refs(inner_sql: &str) -> Vec<(String, String)> {
 /// a literal no document parses from.
 /// `zoned`: the value, when it is a timestamp, is a `timestamptz`
 /// (`cte::zoned_timestamp_items`), whose literal carries its `+00`, so a text
-/// column it is assigned to or compared with sees PostgreSQL's text.
-pub fn rows_to_scalar(rows: &[Row], document: bool, exact_text: bool, zoned: bool) -> Result<String, String> {
+/// column it is assigned to or compared with sees PostgreSQL's text; one said
+/// to be a `timestamp` is its wall clock, bare. `None`: not known.
+pub fn rows_to_scalar(rows: &[Row], document: bool, exact_text: bool, zoned: Option<bool>) -> Result<String, String> {
     match rows.len() {
         // No rows makes the expression NULL, and NULL is what it becomes.
         // It used to be an empty string, which is a *value*: `WHERE id = ''`
@@ -629,8 +630,8 @@ pub fn rows_to_scalar(rows: &[Row], document: bool, exact_text: bool, zoned: boo
             } else {
                 column.column_type.clone()
             };
-            let literal = if zoned && db_type == DbType::DATETIME {
-                zoned_timestamp_literal(column.data.into_slice())
+            let literal = if let (Some(zoned), DbType::DATETIME) = (zoned, &db_type) {
+                if zoned { zoned_timestamp_literal(column.data.into_slice()) } else { bare_timestamp_literal(column.data.into_slice()) }
             } else if matches!(db_type, DbType::F64 | DbType::F32) {
                 // A float stays a float: written back bare, `0.1` is a
                 // `numeric` constant, so `(SELECT max(f) …)` over a float8
@@ -1966,11 +1967,15 @@ pub fn value_to_literal(db_type: &DbType, bytes: &[u8]) -> Option<String> {
         // A `timestamp` (without time zone) has the same eight bytes and
         // text; it had no arm, and `(SELECT now()::timestamp)` was refused.
         DbType::DATETIME | DbType::TIMESTAMP => {
-            value_codec::quote_sql(&value_codec::format_timestamp_us(i64::from_le_bytes(le::<
-                8,
-            >(
-                bytes,
-            )?)))
+            // Its stored microseconds, which either type reads back as they
+            // are: with UTC's offset once a bare text would be read in the
+            // session's zone.
+            let us = i64::from_le_bytes(le::<8>(bytes)?);
+            value_codec::quote_sql(&if crate::core::session_zone::current().is_utc() {
+                value_codec::format_timestamp_us(us)
+            } else {
+                value_codec::format_timestamptz_us(us)
+            })
         }
         // A result value may carry its own display scale (an `AVG`); see
         // `value_codec::decimal_cell_with_scale`.
@@ -2110,12 +2115,20 @@ pub fn value_to_literal(db_type: &DbType, bytes: &[u8]) -> Option<String> {
 /// a substituted value by, and keeps exact inside an `IN` list over
 /// `character(n)` (`predicate_rewrite::spell_out_list_or_range`), where a
 /// computed item written in the statement is read blank-padded.
-/// A `timestamptz` value's literal, with the `+00` its text has (the session
-/// is UTC). Read back into a `timestamp` column the zone is discarded and
-/// the value is the same; into a `timestamptz` one it is the same instant.
+/// A `timestamptz` value's literal, with its offset in the session's zone.
+/// Read back into a `timestamp` column the zone is discarded and the value is
+/// its wall clock here, as PostgreSQL casts it; into a `timestamptz` one it is
+/// the same instant.
 pub fn zoned_timestamp_literal(bytes: &[u8]) -> Option<String> {
     let us = i64::from_le_bytes(bytes.try_into().ok()?);
-    Some(value_codec::quote_sql(&value_codec::format_timestamptz_us(us)))
+    Some(value_codec::quote_sql(&value_codec::show_timestamptz_us(us)))
+}
+
+/// A `timestamp` value's literal: its wall clock, bare. A `timestamptz` column
+/// reads it in the session's zone, as PostgreSQL's assignment cast does.
+pub fn bare_timestamp_literal(bytes: &[u8]) -> Option<String> {
+    let us = i64::from_le_bytes(bytes.try_into().ok()?);
+    Some(value_codec::quote_sql(&value_codec::format_timestamp_us(us)))
 }
 
 pub fn subquery_literal(db_type: &DbType, bytes: &[u8], exact_text: bool) -> Option<String> {

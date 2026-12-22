@@ -232,7 +232,12 @@ pub fn as_stored(literal: &str, field: &crate::core::row::schema::SchemaField) -
             .map(i64::from_le_bytes)
         {
             let name = if ty == DbType::TIMESTAMP { "timestamp" } else { "timestamptz" };
-            return format!("'{}'::{}", crate::core::value_codec::format_timestamp_us(us), name);
+            let shown = if ty == DbType::TIMESTAMP {
+                crate::core::value_codec::format_timestamp_us(us)
+            } else {
+                crate::core::value_codec::format_timestamptz_us(us)
+            };
+            return format!("'{shown}'::{name}");
         }
         return literal.to_string();
     }
