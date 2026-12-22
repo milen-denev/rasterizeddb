@@ -878,7 +878,10 @@ fn held_search(
     query.end = find_at_depth(toks, at..query.end, combines).unwrap_or(query.end);
     // The `WHERE` of the read's own `SELECT`: one past another query's
     // beginning (`UNION`) is not it.
-    let condition = find_at_depth(toks, next..query.end, |i| is_kw(&toks[i], "WHERE") || ENDS.iter().any(|kw| is_kw(&toks[i], kw)))
+    // What follows an `INSERT`'s query is not the query's: the `WHERE` of
+    // `ON CONFLICT … DO UPDATE` says nothing of the rows to insert.
+    let after = |i: usize| is_kw(&toks[i], "RETURNING") || (is_kw(&toks[i], "ON") && toks.get(i + 1).is_some_and(|t| is_kw(t, "CONFLICT")));
+    let condition = find_at_depth(toks, next..query.end, |i| is_kw(&toks[i], "WHERE") || after(i) || ENDS.iter().any(|kw| is_kw(&toks[i], kw)))
         .filter(|&i| is_kw(&toks[i], "WHERE"))?;
     // `INSERT … SELECT … RETURNING`, `… ON CONFLICT`: what follows makes the
     // last condition none of those read below, and the plain form is used.
@@ -887,7 +890,10 @@ fn held_search(
     let held = crate::core::search::sql::held_conditions(stmt, toks, spans, condition + 1..end, label, lone.is_some(), view.schema());
     let search = held.search?;
     // A subquery of the select list may be worked out ahead of the `WHERE`.
-    let one_query = toks[query].iter().filter(|t| is_kw(t, "SELECT")).count() == 1;
+    // And the query is a `SELECT`: an `UPDATE … FROM` reads its target too,
+    // whose columns may go by the names the policies write.
+    let selects = toks[query.clone()].iter().find(|t| !is_kw(t, "ALL") && !is_kw(t, "DISTINCT")).is_some_and(|t| is_kw(t, "SELECT"));
+    let one_query = selects && toks[query].iter().filter(|t| is_kw(t, "SELECT")).count() == 1;
     match lone {
         Some((alias, Some(from), to)) if inline && one_query && held.plain => Some(HeldSearch::Beside { alias, from, to }),
         _ => Some(HeldSearch::Within(search)),

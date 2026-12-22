@@ -217,6 +217,44 @@ async fn a_write_with_a_search_is_held_to_the_policy() {
     assert_eq!(found(&db, &mut s, "SELECT id || kind FROM docs").await, ["a1x", "a2y", "b19", "b24"]);
 }
 
+/// A held table read beside a write's target, with a column of the same
+/// name as the policy's, and the `WHERE` of an `ON CONFLICT`.
+///
+/// Mutation: `selects` left out; `after` left out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_search_beside_a_writes_target() {
+    let db = db().await;
+    let mut s = session(&db);
+    tenants(&db, &mut s).await;
+    act_as(&mut s, None);
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE TABLE notes (id int PRIMARY KEY, tenant_id int, body text, n int)",
+            "INSERT INTO notes VALUES (1, 1, '', 0)",
+            "GRANT SELECT, UPDATE ON notes TO app",
+            "CREATE TABLE arch (id text PRIMARY KEY, body search_text('simple'))",
+            "GRANT SELECT, INSERT, UPDATE ON arch TO app",
+        ],
+    )
+    .await;
+    act_as(&mut s, Some("app"));
+    let visible = found(&db, &mut s, "SELECT id FROM docs").await;
+    let matching = found(&db, &mut s, "SELECT id FROM docs WHERE search(body, 'password')").await;
+    assert!(matching.len() < visible.len() && !matching.is_empty());
+    ok(&db, &mut s, "UPDATE notes SET body = docs.id, n = (SELECT 1) FROM docs WHERE search(docs.body, 'password')").await;
+    let written = found(&db, &mut s, "SELECT body FROM notes").await;
+    assert!(matching.contains(&written[0]), "{written:?} of {matching:?}");
+    ok(
+        &db,
+        &mut s,
+        "INSERT INTO arch AS docs (id, body) SELECT id, body FROM docs ON CONFLICT (id) DO UPDATE SET body = 'x' WHERE search(docs.body, 'password')",
+    )
+    .await;
+    assert_eq!(found(&db, &mut s, "SELECT id FROM arch").await, visible);
+}
+
 /// Rows copied whole keep what a search reads: a view, a derived table. One
 /// that gives a column of another making under the name is refused, in words
 /// that say why.
@@ -397,6 +435,39 @@ async fn a_filtered_search_by_meaning_finds_every_row() {
             assert_eq!(found(&db, &mut s, &sql).await, ["9001", "9002"], "{sql}");
         }
     }
+}
+
+/// A NULL test is a condition like another, a policy's or the statement's.
+///
+/// Mutation: `has_other_conditions` passing over every NULL flag.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_null_test_beside_a_search_by_meaning_finds_every_row() {
+    let db = db().await;
+    let mut s = session(&db);
+    let text = "zz gone or not";
+    neighbours(&db, &mut s, text, 600).await;
+    all(
+        &db,
+        &mut s,
+        &[
+            "ALTER TABLE near ADD COLUMN gone int",
+            "UPDATE near SET gone = 1 WHERE tenant_id = 1",
+            "CREATE ROLE app LOGIN PASSWORD 'pw'",
+            "GRANT SELECT ON near TO app",
+        ],
+    )
+    .await;
+    let meaning = format!("search(body, '{text}', mode => 'semantic')");
+    for search in [meaning.clone(), format!("search(body, '{text}')")] {
+        let sql = format!("SELECT id FROM near WHERE {search} AND gone IS NULL");
+        assert_eq!(found(&db, &mut s, &sql).await, ["9001", "9002"], "{sql}");
+        let sql = format!("SELECT count(*) FROM near WHERE {search} AND gone IS NOT NULL");
+        assert_eq!(found(&db, &mut s, &sql).await, ["600"], "{sql}");
+    }
+    all(&db, &mut s, &["ALTER TABLE near ENABLE ROW LEVEL SECURITY", "CREATE POLICY g ON near USING (gone IS NULL)"]).await;
+    act_as(&mut s, Some("app"));
+    assert_eq!(found(&db, &mut s, &format!("SELECT id FROM near WHERE {meaning}")).await, ["9001", "9002"]);
+    assert_eq!(found(&db, &mut s, &format!("SELECT count(*) FROM near WHERE {meaning}")).await, ["2"]);
 }
 
 /// A page's few proposed rows are not kept as the clause's answer. The

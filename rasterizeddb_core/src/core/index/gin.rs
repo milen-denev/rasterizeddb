@@ -1335,7 +1335,7 @@ pub fn keys_query(keys: &[String], all: bool) -> GinQuery {
 // ---------------------------------------------------------------------------
 
 use crate::core::db_type::DbType;
-use crate::core::tokenizer::query_tokenizer::Token;
+use crate::core::tokenizer::query_tokenizer::{NumericValue, Token};
 
 /// A `WHERE` clause as far as an inverted index can read it: its JSON
 /// operators under the clause's `AND`/`OR` structure, everything else opaque.
@@ -1400,9 +1400,38 @@ pub fn few_rows(rows: usize) -> bool {
 }
 
 /// Whether the clause has a condition besides one search: anything joined
-/// to it but the NULL flags the rewriter guards a nullable column with.
+/// to it but the guard the rewriter puts beside a search of one nullable
+/// column, which drops no row the search finds. A NULL test of any other
+/// column, or of one of several searched, is a condition like another.
 fn has_other_conditions(tokens: &[Token]) -> bool {
-    let guard = |atom: &[Token]| matches!(atom, [Token::Ident((name, ..)), ..] if crate::core::rql::nullable::is_flag(name));
+    use crate::core::rql::nullable::is_flag;
+    let mut evaluated = tokens.iter().filter_map(|t| match t {
+        Token::Evaluated(operand) => Some(operand),
+        _ => None,
+    });
+    let searched = match (evaluated.next(), evaluated.next()) {
+        (Some(operand), None) => {
+            let mut flags = operand
+                .schema
+                .iter()
+                .filter(|f| is_flag(&f.name) && operand.reads.iter().any(|(order, _)| *order == f.write_order));
+            match (flags.next(), flags.next()) {
+                (Some(flag), None) => Some(flag.name.as_str()),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    let zero = |n: &NumericValue| {
+        matches!(
+            n,
+            NumericValue::I8(0) | NumericValue::I16(0) | NumericValue::I32(0) | NumericValue::I64(0) | NumericValue::U8(0) | NumericValue::U64(0)
+        )
+    };
+    let guard = |atom: &[Token]| {
+        matches!(atom, [Token::Ident((name, ..)), Token::Op(op), Token::Number(n), rest @ ..]
+            if Some(name.as_str()) == searched && op == "=" && zero(n) && rest.iter().all(|t| matches!(t, Token::RPar)))
+    };
     tokens
         .split(|t| matches!(t, Token::Next(_)))
         .map(|atom| {
@@ -1804,14 +1833,15 @@ pub fn search_top<'a>(
             return Some((rows.iter().zip(&best).filter(|(_, alike)| kept(**alike)).map(|(slot, _)| *slot).collect(), all));
         }
         let mut out: Vec<u64> = Vec::new();
-        // The walk is approximate: with another condition its word that
-        // nothing else is near enough is not taken.
+        // The walk is approximate. With another condition its word that
+        // nothing else is near enough is not taken; without one it is only
+        // when it reached every vector, or, walked wide, one too far to match.
         let mut all = alone;
         for graph in &graphs {
             let found = graph.lookup(&GinQuery::Nearest { query: bits.clone(), ef: near, width: near.saturating_mul(4).max(160) }, usize::MAX)?;
             all = all
-                && (found.len() < near
-                    || graph.graph.as_ref()?.similarities(vector, &found)?.into_iter().flatten().any(|alike| alike < least));
+                && (found.len() >= graph.graph.as_ref()?.len()
+                    || factor >= 48 && graph.graph.as_ref()?.similarities(vector, &found)?.into_iter().flatten().any(|alike| alike < least));
             match within {
                 Some(within) => out.extend(found.into_iter().filter(|s| within.binary_search(s).is_ok())),
                 None => out.extend(found),
