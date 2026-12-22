@@ -226,11 +226,18 @@ async fn advisory_keys_are_any_expression_and_come_from_rows() {
     let server = TestServer::start().await.expect("server");
     let (a, b) = (client(&server).await, client(&server).await);
     assert_eq!(rows(&a, "SELECT hashtextextended('x', 0), hashtext('abc'), hashtextextended(NULL, 0)").await, "-474845166489675639|-785388649|-");
+    // Both signs and every bit of the 64: PostgreSQL 18's own answers.
+    assert_eq!(
+        rows(&a, "SELECT hashtextextended('job', 0), hashtextextended('job', 7), hashtextextended('', 0), hashtext('x'), hashtext('job')").await,
+        "2037922322055876030|-2340715670963258817|-6939563903564495251|1074944137|-168112706"
+    );
     run(&a, "BEGIN").await;
     assert_eq!(rows(&a, "SELECT pg_advisory_xact_lock(k) FROM unnest(array[1,2]::bigint[]) AS v(k)").await, " ");
     a.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[&"job"]).await.expect("a bound name");
     assert_eq!(rows(&b, "SELECT pg_try_advisory_lock(k) AS ok FROM generate_series(1, 3) AS v(k) ORDER BY k").await, "f f t");
     assert_eq!(rows(&b, "SELECT pg_try_advisory_lock(hashtextextended('job', 0))").await, "f");
+    // The key itself is the name's whole hash, as a client that computed it holds it.
+    assert_eq!(rows(&b, "SELECT pg_try_advisory_lock(2037922322055876030)").await, "f");
     run(&a, "COMMIT").await;
     assert_eq!(rows(&b, "SELECT pg_try_advisory_lock(k) FROM generate_series(1, 2) AS v(k)").await, "t t");
     assert_eq!(rows(&b, "SELECT pg_try_advisory_lock(hashtextextended('job', 0))").await, "t");

@@ -5054,6 +5054,7 @@ dependencies = [
  "ahash",
  "aho-corasick",
  "arc-swap",
+ "async-channel",
  "async-lazy",
  "aws-lc-rs",
  "base64 0.23.1",
