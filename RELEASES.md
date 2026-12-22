@@ -149,6 +149,10 @@ These give a wrong result without an error. They are in 1.2.8 too, and are to be
 - **`UPDATE … FROM` and `DELETE … USING` can pass rows over** when one condition reads the joined table and also holds a subquery on the table being written, under that table's own name. Give the table in the subquery an alias.
 - **`DELETE … USING` with `a.id = (SELECT min(id) FROM t WHERE t.parent = a.parent)`**, a subquery on the table being deleted from, can delete too few rows. Give the table in the subquery an alias and use it for its columns.
 - **`random()` or another volatile call beside an `OR`** in the condition of an `UPDATE … FROM` or `DELETE … USING` is computed twice for a row, so fewer rows are written than should be.
+- **`UPDATE … FROM (SELECT …) x` or from a `WITH` query writes no row** when a subquery in its `WHERE` compares a column of its own with one of `x` by anything but `=`, such as `hold.v > x.m`. Move that comparison into the `FROM` subquery as a join.
+- **An enum in a query that joins tables** can be compared (`<`, `>`) and sorted by the spelling of its labels instead of their declared order. Filter on it in a subquery that reads its table alone.
+- **`MERGE … WHEN MATCHED AND t.k = s.vc`** with `k` a `CHAR(n)` and `vc` a `VARCHAR` or `TEXT` does not hold when `k` is padded with spaces, so a later clause runs instead, a `DELETE` too. Write `rtrim(t.k) = s.vc`.
+- **A table with two columns whose names differ only in capitals**, `id` and `"Id"`, reads one of them for both. Rename one.
 
 ### Preview: columnar tables
 
@@ -182,6 +186,7 @@ Read [Columnar tables](docs/columnar-tables.md) before you use one. Three known 
 | 42501 | A query under a policy that reads another table, when the role has no `SELECT` on that table | `GRANT SELECT` on it to the role |
 | 0A000 | `COPY … FROM` into a table whose policies apply to the role | `INSERT`, or a role with `BYPASSRLS` |
 | 0A000 | A `RIGHT` or `FULL JOIN` beside a comma in `FROM`, when a table in that `FROM` has policies that apply to the role | Write the comma as a `CROSS JOIN` after the outer join |
+| 0A000 | A column without its table's name in a subquery of a `MERGE`, when the target or the source has a column of that name. 1.2.8 read it as theirs, and could delete or update the wrong rows | `table.column` |
 | 0A000, 42501 | `SET SESSION AUTHORIZATION` to another role | `SET ROLE` |
 | 42601 | `SET myapp.x` with no value | `SET myapp.x = ''` |
 | 2BP01 | `DROP ROLE` of a role that a policy names | `DROP OWNED BY` it, or `DROP POLICY`, first |

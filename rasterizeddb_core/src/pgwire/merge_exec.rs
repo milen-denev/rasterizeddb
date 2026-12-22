@@ -80,6 +80,8 @@ fn substitute(text: &str, scope: &Scope<'_>) -> Result<String, Failure> {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len() + 32);
     let mut i = 0;
+    // For each open bracket, whether a query is in it.
+    let mut queries: Vec<bool> = Vec::new();
     let read_word = |at: usize| -> (String, usize, bool) {
         if bytes[at] == b'"' {
             let end = crate::core::sql_scan::quoted_end(bytes, at, b'"');
@@ -166,11 +168,27 @@ fn substitute(text: &str, scope: &Scope<'_>) -> Result<String, Failure> {
             if in_source && in_target {
                 return Err(("42702".into(), format!("column reference \"{word}\" is ambiguous")));
             }
+            // In a query the name may be a column of what it reads, which is
+            // not known here. Taken for the row's, `EXISTS (SELECT 1 FROM h
+            // WHERE id = t.id)` held of every row, and a DELETE took them all.
+            let in_query = || -> Result<(), Failure> {
+                if queries.contains(&true) {
+                    return Err((
+                        "0A000".into(),
+                        format!("column \"{word}\" in a subquery of MERGE needs the name of its table: write it as table.{word}"),
+                    ));
+                }
+                Ok(())
+            };
             if in_source {
+                in_query()?;
                 out.push_str(&scope.source_value(&word).unwrap_or_default());
             } else if in_target {
                 match scope.target_value(&word) {
-                    Some(Some(v)) => out.push_str(&v),
+                    Some(Some(v)) => {
+                        in_query()?;
+                        out.push_str(&v);
+                    }
                     _ => out.push_str(&text[i..end]),
                 }
             } else {
@@ -180,6 +198,16 @@ fn substitute(text: &str, scope: &Scope<'_>) -> Result<String, Failure> {
             continue;
         }
         let ch = text[i..].chars().next().expect("in bounds");
+        match ch {
+            '(' => {
+                let inner = text[i + 1..].trim_start_matches(|c: char| c == '(' || c.is_whitespace());
+                queries.push(["SELECT", "WITH"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(inner, w)));
+            }
+            ')' => {
+                queries.pop();
+            }
+            _ => {}
+        }
         out.push(ch);
         i += ch.len_utf8();
     }
