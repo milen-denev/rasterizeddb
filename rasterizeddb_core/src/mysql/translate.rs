@@ -5998,6 +5998,9 @@ mod tests {
             ("DELETE FROM ty WHERE 1", "WHERE (1 = 1)"),
             ("SELECT HEX(b) FROM ty", "upper(encode(b, 'hex')) AS \"HEX(b)\""),
             ("SELECT HEX(t.n) x FROM ty t", "upper(to_hex(t.n::bigint)) AS \"x\""),
+            // Mutation: the hexadecimal of a cut BLOB's text form.
+            ("SELECT HEX(LEFT(b, 2)) x FROM ty", "upper(encode( substr(b, 1,  2 ) , 'hex'))"),
+            ("SELECT HEX(LEFT(s, 2)) x FROM ty", "convert_to("),
             ("SELECT LEFT(b, 2) x FROM ty", "substr(b, 1,  2 )"),
             ("SELECT CONCAT(ok, 'x') y FROM ty", "CONCAT((ok::int), 'x')"),
             ("SELECT IFNULL(ok, 5) y FROM ty", "coalesce((ok::int), 5)"),

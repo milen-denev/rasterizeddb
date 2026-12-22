@@ -63,6 +63,24 @@ impl Scope<'_> {
         self.column(from).filter(|c| c.to == end)
     }
 
+    /// Whether the tokens `from..to` are bytes: `x'…'`, a part of a
+    /// BLOB, or text decoded to bytes.
+    fn is_bytes(&self, from: usize, to: usize) -> bool {
+        if from + 1 == to && matches!(self.tokens[from].tok, Tok::Hex(_)) {
+            return true;
+        }
+        let Some(name) = self.tokens.get(from).and_then(|t| t.upper()) else { return false };
+        if !self.tokens.get(from + 1).is_some_and(|p| p.is_op("(")) || matching_paren(self.tokens, from + 1) != Some(to.saturating_sub(1)) {
+            return false;
+        }
+        let blob = |c: Option<Column>| c.is_some_and(|c| c.ty == DbType::BYTEA && (self.tokens[c.to].is_op(",") || self.tokens[c.to].is_word("FROM")));
+        match name.as_str() {
+            "UNHEX" | "FROM_BASE64" => true,
+            "LEFT" | "RIGHT" | "SUBSTR" | "SUBSTRING" | "MID" => blob(self.column(from + 2)),
+            _ => false,
+        }
+    }
+
     fn text(&self, c: &Column) -> String {
         self.tokens[c.from..c.to].iter().filter_map(|t| t.ident()).map(ident_sql).collect::<Vec<_>>().join(".")
     }
@@ -222,6 +240,13 @@ pub(super) fn typed_expressions(tokens: Vec<Token>, env: &dyn Env) -> Vec<Token>
             }
             let Some(close) = matching_paren(&tokens, i + 1) else { continue };
             match upper.as_str() {
+                // Of bytes that are no column: the argument stays, for the
+                // rewrites of its own.
+                "HEX" | "TO_BASE64" if scope.is_bytes(i + 2, close) => {
+                    let (head, tail) = if upper == "HEX" { ("upper(encode(", ", 'hex'))") } else { ("encode(", ", 'base64')") };
+                    edits.push(replaced(i, i + 2, head.into()));
+                    edits.push(replaced(close, close + 1, tail.into()));
+                }
                 "HEX" => {
                     if let Some(c) = scope.column(i + 2).filter(|c| c.to == close) {
                         let name = scope.text(&c);

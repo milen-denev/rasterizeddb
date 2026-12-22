@@ -500,3 +500,42 @@ async fn mysql_tools_result_columns_name_their_origin() {
         assert_eq!(row.columns()[1].name(), "z");
     }
 }
+
+/// Mutations: a bare condition passed on (a syntax error), HEX and LEFT of a
+/// BLOB's text form, TINYINT(1) as `t` in an expression, LIKE over a date,
+/// a decimal or JSON without its text, a dump's BIT byte read as a digit,
+/// SET and UNSIGNED values kept unchecked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_tools_values_are_read_by_their_columns_type() {
+    let s = start();
+    let mut c = connect(&s, "rasterized", PASSWORD, "postgres").await;
+    run(
+        &mut c,
+        "CREATE TABLE d (id INT PRIMARY KEY, photo BLOB, tiny TINYINT(1), made DATETIME, bal DECIMAL(8,2), extra JSON, \
+         bits BIT(8), s SET('a','b','c'), u SMALLINT UNSIGNED)",
+    )
+    .await;
+    run(&mut c, "INSERT INTO d VALUES (1, x'DEADBEEF', 1, '2026-01-01 10:00:00', 1.50, '{\"n\": 1}', _binary '\u{5}', 'a,c', 65535)").await;
+    for (sql, answer) in [
+        ("SELECT count(*) FROM d WHERE TRUE", "1"),
+        ("SELECT count(*) FROM d WHERE 1", "1"),
+        ("SELECT count(*) FROM d WHERE 0", "0"),
+        ("SELECT HEX(photo) FROM d", "DEADBEEF"),
+        ("SELECT HEX(LEFT(photo, 2)) FROM d", "DEAD"),
+        ("SELECT HEX(x'4142')", "4142"),
+        ("SELECT HEX(UNHEX('4142'))", "4142"),
+        ("SELECT CONCAT(tiny) FROM d", "1"),
+        ("SELECT IFNULL(tiny, 5) FROM d", "1"),
+        ("SELECT count(*) FROM d WHERE made LIKE '2026-01-01%'", "1"),
+        ("SELECT count(*) FROM d WHERE bal LIKE '%1.%'", "1"),
+        ("SELECT count(*) FROM d WHERE extra LIKE '%n%'", "1"),
+        ("SELECT bits + 0 FROM d", "5"),
+        ("SELECT s FROM d", "a,c"),
+        ("SELECT u FROM d", "65535"),
+    ] {
+        assert_eq!(one(&mut c, sql).await, answer, "{sql}");
+    }
+    assert_eq!(refused(&mut c, "INSERT INTO d (id, s) VALUES (2, 'z')").await, 1265);
+    assert_eq!(refused(&mut c, "INSERT INTO d (id, u) VALUES (2, -5)").await, 1264);
+    assert_eq!(one(&mut c, "SELECT count(*) FROM d").await, "1");
+}
