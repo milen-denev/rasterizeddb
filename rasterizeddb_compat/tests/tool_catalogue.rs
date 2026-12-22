@@ -319,8 +319,8 @@ async fn the_next_create_leaves_a_live_comment() {
     assert_eq!(rows(&c, "SELECT obj_description('hv'::regclass)").await, ["the ids"]);
 }
 
-/// Catches: a NOT NULL domain's column listed as nullable; and a role that
-/// owns no domain shown the domains' checks.
+/// Catches: a NOT NULL domain's column listed as nullable, for having its NOT
+/// NULL from its type.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_not_null_domains_column_is_not_nullable() {
     let server = TestServer::start().await.expect("server");
