@@ -2900,7 +2900,11 @@ impl<S: StorageIO> Table<S> {
         let Some(manager) = versions.as_ref() else {
             return Visibility::All;
         };
-        if self.schema.name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX) {
+        // A session's temporary table is read as any table: it outlives the
+        // statement, and the transaction that last wrote it.
+        if self.schema.name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
+            && !self.schema.name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX)
+        {
             // It holds this statement's rows and no others, so it is read as
             // the transaction that filled it: the reader's id may be another
             // of the statement's (none at all for a subquery, a savepoint
