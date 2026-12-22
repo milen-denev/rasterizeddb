@@ -7,16 +7,16 @@ use super::declared_partition_statements::analytics::{move_waiting, pass_now};
 use super::owner_tests::{Session, ok, send, session};
 use super::*;
 
-async fn failed(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
+pub(super) async fn failed(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
     send(db, s, sql).await.expect_err(sql)
 }
 
-async fn one(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
+pub(super) async fn one(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
     pg_rows(db, s, sql).await[0][0].clone().unwrap_or_default()
 }
 
 /// The tag `sql` is answered with.
-async fn tag(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
+pub(super) async fn tag(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
     use tokio::io::AsyncReadExt;
     Box::pin(execute_recorded(db, &mut s.state, &mut s.server, sql, &[], false, None)).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
     loop {
@@ -33,7 +33,7 @@ async fn tag(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
 }
 
 /// The first column of `sql`'s rows.
-async fn column(db: &Arc<Database>, s: &mut Session, sql: &str) -> Vec<String> {
+pub(super) async fn column(db: &Arc<Database>, s: &mut Session, sql: &str) -> Vec<String> {
     pg_rows(db, s, sql).await.into_iter().map(|mut row| row.remove(0).unwrap_or_default()).collect()
 }
 

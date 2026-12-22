@@ -21,7 +21,10 @@
 //! does not have is refused, one the file does not have takes its default,
 //! or NULL. `SET` gives a column the same value in every row. `ONCE` takes a
 //! file id once per table, however its name is written and with its
-//! partitions as part of it: a repeat is answered `IMPORT 0`. `PUBLISH TO`
+//! partitions as part of it: a repeat is answered `IMPORT 0`, one of a file
+//! that was taken without `ONCE` too. Two nodes that replicate to each other
+//! and take the same file `ONCE` before either has heard of it each keep
+//! their own copy and pass over the other's (`replication::server`). `PUBLISH TO`
 //! sends one message to a broker topic when the import has committed, as
 //! the session's user: a JSON object of the table, the file's id, hash and
 //! caller's block, and its rows. The message commits with the import
@@ -50,7 +53,8 @@ const PIECE: usize = 512 << 10;
 /// The pieces an import reads at a time.
 const PIECES_AT_ONCE: i64 = 8;
 
-/// `(table, file id)` of every file an `IMPORT … ONCE` took.
+/// `(table, file id)` of every file an `IMPORT` took: under one key with
+/// `ONCE` ([`file_key`]), under another without ([`plain_key`]).
 pub(crate) const FILES_TABLE: &str = "__rdb_crdb_files";
 const FILES_TABLE_DDL: &str = "CREATE TABLE __rdb_crdb_files (id TEXT PRIMARY KEY, tbl TEXT NOT NULL, file_id TEXT NOT NULL, \
                                row_count BIGINT NOT NULL, sha256 TEXT NOT NULL, taken_at TIMESTAMPTZ NOT NULL)";
@@ -887,6 +891,87 @@ struct Plan {
     remembered: Option<String>,
 }
 
+/// Makes the list of files taken, by a statement of its own: an empty table
+/// outliving a rolled-back block holds nothing. Another session may be
+/// making it.
+async fn make_files_table(database: &Arc<Database>) -> Result<(), Failure> {
+    if database.has_table(FILES_TABLE) {
+        return Ok(());
+    }
+    match dp::run(database, FILES_TABLE_DDL, None).await {
+        Err(e) if !database.has_table(FILES_TABLE) => Err(engine(e)),
+        _ => Ok(()),
+    }
+}
+
+/// The statement that writes a file on the list as `id`, of table `memory`.
+fn list_file(id: &str, memory: &str, file: &[u8; 16], rows: u64, sha256: &str, or_nothing: bool) -> String {
+    use crate::auth::quote;
+    format!(
+        "INSERT INTO {FILES_TABLE} (id, tbl, file_id, row_count, sha256, taken_at) VALUES ({}, {}, {}, {rows}, {}, {}){}",
+        quote(id),
+        quote(memory),
+        quote(&hex(file)),
+        quote(sha256),
+        // One instant on every node.
+        quote(&settling::instant(crate::core::rql::analytics::now())),
+        if or_nothing { " ON CONFLICT (id) DO NOTHING" } else { "" }
+    )
+}
+
+/// The rows a write's answer counts.
+fn written(response: &[u8]) -> u64 {
+    match response {
+        [0, count @ ..] => count.get(..8).and_then(|c| c.try_into().ok()).map_or(0, u64::from_le_bytes),
+        _ => 0,
+    }
+}
+
+/// Whether this database's writes go to its peers as statements, noted as
+/// they run: a statement run as this node's alone and another noted in its
+/// place is then what they get. (A shard's Raft group takes a transaction's
+/// writes whole, and the first would drop them all.)
+fn sent_by_statements(database: &Arc<Database>) -> bool {
+    #[cfg(feature = "sharding_raft")]
+    if crate::core::shard::capture::active() {
+        return false;
+    }
+    database.replication.is_active()
+}
+
+/// The quoted literals of a statement on the list of files.
+fn quoted(statement: &str) -> Vec<String> {
+    let (tokens, spans) = lock_set::tokens_spanned(statement);
+    tokens.iter().zip(spans).filter(|(t, _)| **t == Tok::Other).filter_map(|(_, span)| string(&statement[span])).collect()
+}
+
+/// The id a peer's `IMPORT … ONCE` writes on the list as it begins. What it
+/// writes until [`told`] is the file's.
+pub(crate) fn begun(statement: &str) -> Option<String> {
+    let rest = statement.trim_start().strip_prefix("INSERT INTO ")?.strip_prefix(FILES_TABLE)?;
+    if !rest.starts_with(' ') || crate::core::sql_scan::contains_ignore_ascii_case(rest, b"ON CONFLICT") {
+        return None;
+    }
+    quoted(statement).into_iter().next()
+}
+
+/// The id and the hash a peer's `IMPORT … ONCE` writes when the file is in.
+pub(crate) fn told(statement: &str) -> Option<(String, String)> {
+    let rest = statement.trim_start().strip_prefix("UPDATE ")?.strip_prefix(FILES_TABLE)?;
+    if !rest.starts_with(" SET row_count = ") {
+        return None;
+    }
+    let mut literals = quoted(statement).into_iter();
+    let sha256 = literals.next()?;
+    Some((literals.next()?, sha256))
+}
+
+/// The hash of the file this node's list has under `id`.
+pub(crate) async fn hash_on_list(database: &Arc<Database>, id: &str) -> Result<Option<String>, String> {
+    let sql = format!("SELECT sha256 FROM {FILES_TABLE} WHERE id = {}", crate::auth::quote(id));
+    Ok(dp::rows(database, &sql, None).await?.into_iter().next().and_then(|r| r.into_iter().next()))
+}
+
 fn bad_file(e: String) -> Failure {
     refuse("22P04", format!("not a .crdb file this server takes: {e}"))
 }
@@ -1007,6 +1092,14 @@ async fn import(
             crate::auth::quote(&id)
         );
         tri!(dp::run(database, &sql, Some(tx)).await.map_err(engine));
+    } else if !table.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX) {
+        // For an `ONCE` that comes later. It keeps no one from taking the
+        // file: two of these are two copies, on every node. (A temporary
+        // table is gone with its session, and nothing would clear its rows.)
+        tri!(make_files_table(database).await);
+        let memory = tri!(memory_of(database, Some(tx), table).await.map_err(engine));
+        let sql = list_file(&plain_key(&memory, &header.file_id), &memory, &header.file_id, rows, &hex(&sha256), true);
+        tri!(dp::run(database, &sql, Some(tx)).await.map_err(engine));
     }
     #[cfg(feature = "broker")]
     if let Some(topic) = publish {
@@ -1024,7 +1117,6 @@ async fn import(
             return Ok(Err(refuse("42704", format!("PUBLISH TO {topic}: {e}"))));
         }
     }
-    let _ = sha256;
     Ok(Ok(format!("IMPORT {rows}")))
 }
 
@@ -1078,23 +1170,26 @@ async fn follow(database: &Arc<Database>, tx: Option<TxId>, from: &str, to: &str
         return Ok(());
     }
     let known = listed(&known);
-    let has = dp::rows(database, &format!("SELECT file_id FROM {FILES_TABLE} WHERE tbl = {}", quote(&to)), tx).await?;
-    let mut has: std::collections::HashSet<String> = has.into_iter().filter_map(|r| r.into_iter().next()).collect();
-    let moved = dp::rows(database, &format!("SELECT id, file_id FROM {FILES_TABLE} WHERE tbl IN ({known})"), tx).await?;
-    let twice: Vec<String> = moved
-        .into_iter()
-        .filter_map(|r| {
+    let pairs = |rows: Vec<Vec<String>>| {
+        rows.into_iter().filter_map(|r| {
             let mut r = r.into_iter();
             Some((r.next()?, r.next()?))
         })
-        .filter(|(_, file)| !has.insert(file.clone()))
-        .map(|(id, _)| id)
-        .collect();
+    };
+    let has = dp::rows(database, &format!("SELECT id, file_id FROM {FILES_TABLE} WHERE tbl = {}", quote(&to)), tx).await?;
+    // (One taken with `ONCE` and one without are two rows.)
+    let mut has: std::collections::HashSet<(bool, String)> = pairs(has).map(|(id, file)| (id.starts_with(PLAIN), file)).collect();
+    let moved = dp::rows(database, &format!("SELECT id, file_id FROM {FILES_TABLE} WHERE tbl IN ({known})"), tx).await?;
+    let twice: Vec<String> = pairs(moved).filter(|(id, file)| !has.insert((id.starts_with(PLAIN), file.clone()))).map(|(id, _)| id).collect();
     for some in twice.chunks(500) {
         dp::run(database, &format!("DELETE FROM {FILES_TABLE} WHERE id IN ({})", listed(some)), tx).await?;
     }
-    let sql = format!("UPDATE {FILES_TABLE} SET tbl = {}, id = file_id || {} WHERE tbl IN ({known})", quote(&to), quote(&format!("/{to}")));
-    dp::run(database, &sql, tx).await.map(|_| ())
+    let (table, key) = (quote(&to), quote(&format!("/{to}")));
+    for (form, only) in [("file_id", "NOT LIKE"), ("'plain:' || file_id", "LIKE")] {
+        let sql = format!("UPDATE {FILES_TABLE} SET tbl = {table}, id = {form} || {key} WHERE tbl IN ({known}) AND id {only} 'plain:%'");
+        dp::run(database, &sql, tx).await?;
+    }
+    Ok(())
 }
 
 /// [`follow`] for a table attached to a partitioned one.
@@ -1104,6 +1199,15 @@ pub(super) async fn after_attach(database: &Arc<Database>, tx: Option<TxId>, nam
 
 fn file_key(table: &str, id: &[u8; 16]) -> String {
     format!("{}/{}", hex(id), table)
+}
+
+/// What the key of a file taken without `ONCE` begins with.
+const PLAIN: &str = "plain:";
+
+/// The key of a file taken without `ONCE`: `ONCE` looks for it too, and it
+/// is never the one a peer's `ONCE` meets.
+fn plain_key(table: &str, id: &[u8; 16]) -> String {
+    format!("{PLAIN}{}", file_key(table, id))
 }
 
 /// The names an earlier version wrote into a database's list of files,
@@ -1200,27 +1304,29 @@ async fn plan_for(
     }
     let mut remembered = None;
     if once {
-        if !database.has_table(FILES_TABLE) {
-            // A statement of its own: an empty table outliving a
-            // rolled-back block holds nothing.
-            tri!(dp::run(database, FILES_TABLE_DDL, None).await.map_err(engine));
-        }
+        tri!(make_files_table(database).await);
         let keys = tri!(file_keys(database, tx, table, &header.file_id).await.map_err(engine));
         for key in &keys {
-            let sql = format!("SELECT id FROM {FILES_TABLE} WHERE id = {}", quote(key));
+            let sql = format!("SELECT id FROM {FILES_TABLE} WHERE id IN ({}, {})", quote(key), quote(&format!("{PLAIN}{key}")));
             if !tri!(dp::rows(database, &sql, Some(tx)).await.map_err(engine)).is_empty() {
                 return Ok(Ok(None));
             }
         }
         let id = &keys[0];
         let memory = id.split_once('/').map_or(table, |(_, name)| name);
-        let sql = format!(
-            "INSERT INTO {FILES_TABLE} (id, tbl, file_id, row_count, sha256, taken_at) VALUES ({}, {}, {}, 0, '', now())",
-            quote(id),
-            quote(memory),
-            quote(&hex(&header.file_id)),
-        );
-        tri!(dp::run(database, &sql, Some(tx)).await.map_err(engine));
+        // Another session may be taking it: this waits for its end, and has
+        // nothing to take when it committed.
+        let sql = list_file(id, memory, &header.file_id, 0, "", true);
+        let insert = dp::run(database, &sql, Some(tx));
+        let ran = if sent_by_statements(database) { crate::replication::Replication::local_only(insert).await } else { insert.await };
+        if written(&tri!(ran.map_err(engine))) == 0 {
+            return Ok(Ok(None));
+        }
+        if sent_by_statements(database) {
+            // A peer that took the file itself has to meet its own row here,
+            // and not pass over this one alone.
+            database.replication.note_statement(tx, &list_file(id, memory, &header.file_id, 0, "", false), Some(FILES_TABLE));
+        }
         remembered = Some(id.clone());
     }
     // As they are, when the table stores them as the file does and nothing
@@ -1312,6 +1418,19 @@ mod tests {
         ] {
             assert!(!is_type(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn a_peers_import_is_known_by_its_first_and_last_statement() {
+        let id = "00ff/it's";
+        assert_eq!(begun(&list_file(id, "it's", &[1; 16], 0, "", false)).as_deref(), Some(id));
+        assert_eq!(begun(&list_file(id, "it's", &[1; 16], 0, "", true)), None);
+        // As 1.2.9 writes it.
+        let old = "INSERT INTO __rdb_crdb_files (id, tbl, file_id, row_count, sha256, taken_at) VALUES ('ab/t', 't', 'ab', 0, '', now())";
+        assert_eq!(begun(old).as_deref(), Some("ab/t"));
+        assert_eq!(begun("INSERT INTO t VALUES ('ab/t')"), None);
+        assert_eq!(told("UPDATE __rdb_crdb_files SET row_count = 5, sha256 = 'c0de' WHERE id = '00ff/it''s'"), Some((id.to_string(), "c0de".to_string())));
+        assert_eq!(told("UPDATE __rdb_crdb_files SET tbl = 'a', id = file_id || '/a' WHERE tbl IN ('b')"), None);
     }
 
     #[test]

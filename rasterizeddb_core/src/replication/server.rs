@@ -1037,7 +1037,20 @@ async fn apply_one(
 
         let mut failure: Option<String> = None;
         let mut transient = false;
+        // The file being passed over: this node took the same one itself.
+        let mut taken: Option<String> = None;
         for statement in &record.statements {
+            if let Some(id) = &taken {
+                match file_ends(database, id, statement).await {
+                    Ok(true) => taken = None,
+                    Ok(false) => {}
+                    Err(e) => {
+                        failure = Some(e);
+                        break;
+                    }
+                }
+                continue;
+            }
             // A catalogue change, on the default stream: made in this node's
             // catalogue, not run as a statement (`CatalogOp`). A schema-only
             // record, so it is marked in flight before it runs, and applying
@@ -1099,6 +1112,18 @@ async fn apply_one(
                     );
                     continue;
                 }
+                // An `IMPORT … ONCE` of a file this node took before it heard
+                // of this one. Its rows are here: with the row on the list
+                // alone skipped, they would be here twice. Whatever the
+                // policy, for nothing is in conflict.
+                if let Some(id) = file_begins(statement).filter(|_| crate::pgwire::sqlstate_for(&message) == "23505") {
+                    info!(
+                        "Transaction {}:{} imports file {}, which this node imported itself: its rows are passed over",
+                        record.origin, record.seq, id
+                    );
+                    taken = Some(id);
+                    continue;
+                }
                 match policy {
                     ConflictPolicy::Skip | ConflictPolicy::LastWriterWins => {
                         warn!(
@@ -1117,6 +1142,9 @@ async fn apply_one(
             }
         }
 
+        if let Some(id) = taken.filter(|_| failure.is_none()) {
+            failure = Some(format!("the transaction ends inside its import of file {id}, which this node imported itself"));
+        }
         replication.leave_apply(tx);
 
         let Some(message) = failure else {
@@ -1341,6 +1369,39 @@ fn lost_a_lock(message: &str) -> bool {
         crate::pgwire::sqlstate_for(message),
         "40P01" | "55P03" | "57014" | "57P01"
     )
+}
+
+/// The file `statement` begins to import `ONCE`, as the list of files names
+/// it.
+fn file_begins(statement: &str) -> Option<String> {
+    #[cfg(feature = "columnar")]
+    return crate::pgwire::declared_partition_statements::crdb::begun(statement);
+    #[cfg(not(feature = "columnar"))]
+    {
+        let _ = statement;
+        None
+    }
+}
+
+/// Whether `statement` is the last of the import of file `id`, which is
+/// passed over. An error when the file this node took under that id held
+/// something else.
+async fn file_ends(database: &Arc<Database>, id: &str, statement: &str) -> Result<bool, String> {
+    #[cfg(feature = "columnar")]
+    {
+        use crate::pgwire::declared_partition_statements::crdb;
+        let Some((_, theirs)) = crdb::told(statement).filter(|(of, _)| of == id) else { return Ok(false) };
+        match crdb::hash_on_list(database, id).await? {
+            Some(ours) if ours == theirs => Ok(true),
+            Some(_) => Err(format!("this node imported another file under the id of {id}: the two hold different rows")),
+            None => Err(format!("file {id} was forgotten here while a peer's import of it was passed over")),
+        }
+    }
+    #[cfg(not(feature = "columnar"))]
+    {
+        let _ = (database, id, statement);
+        Ok(false)
+    }
 }
 
 /// Whether a schema change failed because what it makes is already there, or
