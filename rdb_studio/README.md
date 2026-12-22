@@ -74,7 +74,8 @@ the old name, then the rename — so a refused type change leaves the name alone
   whose PREVIEW counts the rows it would move before anything moves. The server
   does not give a rule back, so the one in force cannot be shown.
 - **Transfer**: `.crdb` export, drain (which deletes the rows it wrote, in the
-  same transaction) and import, with bytes and rate while it runs. A picked file
+  same transaction) and import, with bytes and rate while it runs. A drain is
+  confirmed first, naming the table and the file. A picked file
   is described from its header before it is imported. Over the native protocol
   only; a wire profile says so.
 
@@ -252,6 +253,11 @@ stray comma. **Warnings** are the ones the server will run happily:
 Every rule is written to stay quiet when unsure, and none of them ever stops a
 statement from running — the server is the authority.
 
+What does ask first is a statement that destroys: `DROP`, `TRUNCATE`, and an
+`UPDATE` or `DELETE` with no `WHERE`. The dialog shows the statements and can be
+told not to ask again until the connection changes. A statement opened from the history is run at once
+only if it reads; one that writes is put in the editor and left there.
+
 | Keys | Does |
 |---|---|
 | Ctrl+Enter | runs everything |
@@ -260,6 +266,8 @@ statement from running — the server is the authority.
 | Tab / Shift+Tab | take the marked suggestion, else indent / unindent — the selected lines, if any |
 | Ctrl+E / Ctrl+Shift+E | EXPLAIN / EXPLAIN ANALYZE the statement the cursor is in |
 | Ctrl+T / Ctrl+W / Ctrl+Tab | a new tab / close this one / the next one |
+| Ctrl+Z / Ctrl+Shift+Z or Ctrl+Y | undo / redo, each tab with its own history |
+| Ctrl+Shift+T | reopens the tab closed last |
 | Ctrl+/ | comments the lines out, or back in |
 | Ctrl+Space | completes the table, column or keyword before the cursor, then marks the next suggestion |
 | Ctrl+Shift+F | formats |
