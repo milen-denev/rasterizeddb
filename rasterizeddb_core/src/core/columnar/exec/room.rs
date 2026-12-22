@@ -8,6 +8,11 @@
 //! (`core::cancel`), so `statement_memory` and the memory guard see a
 //! columnar statement as they see any other.
 //!
+//! Some operators have no such way out: a window over one partition, the
+//! values a median is taken of, a join's rows where they are asked for
+//! whole. A statement whose operators hold far more than there is room for
+//! is ended ([`grown`], [`hold`], [`may_stay`]) before the server is.
+//!
 //! The room is the thread's own while it works for the statement: the pool
 //! hands it to the workers that take part ([`super::pool::share`]).
 
@@ -113,17 +118,25 @@ pub struct Room {
     pub spilled: Option<Arc<Spilled>>,
     /// Acts as if little were left: tests of what goes to files.
     forced: std::sync::atomic::AtomicBool,
+    /// A room of its own, in bytes (0: none): tests of what is refused.
+    given: AtomicU64,
 }
 
 impl Room {
     pub fn new(cancel: Option<Arc<StatementCancel>>, dir: Option<PathBuf>) -> Arc<Room> {
         let spilled = dir.as_deref().map(spilled);
-        Arc::new(Room { cancel, held: AtomicI64::new(0), kept: AtomicI64::new(0), dir, spilled, forced: Default::default() })
+        Arc::new(Room { cancel, held: AtomicI64::new(0), kept: AtomicI64::new(0), dir, spilled, forced: Default::default(), given: Default::default() })
     }
 
     /// From now on as if little were left.
     pub fn force(&self) {
         self.forced.store(true, Ordering::Relaxed);
+    }
+
+    /// Has no more than `bytes` from now on.
+    #[cfg(test)]
+    pub fn give(&self, bytes: u64) {
+        self.given.store(bytes, Ordering::Relaxed);
     }
 
     fn add(&self, bytes: i64) {
@@ -142,10 +155,35 @@ impl Room {
 
     /// What this statement could hold were it alone.
     fn most(&self) -> u64 {
-        match self.cancel.as_ref().map_or(0, |c| c.memory_budget()) {
+        let all = match self.given.load(Ordering::Relaxed) {
             0 => limit(),
-            budget => limit().min(budget / 4 * 3),
+            given => given,
+        };
+        match self.cancel.as_ref().map_or(0, |c| c.memory_budget()) {
+            0 => all,
+            budget => all.min(budget / 4 * 3),
         }
+    }
+
+    /// The error of a statement that is to stop, or that holds more than it
+    /// may: twice what it could alone, or, while the process has nothing
+    /// left, `own` bytes (`None`: all it holds) that are a sixteenth of that
+    /// or more. One that holds less is not what fills the memory.
+    fn may_stay(&self, own: Option<u64>) -> Result<(), String> {
+        self.check()?;
+        if !stops() {
+            return Ok(());
+        }
+        let (held, most) = (self.held.load(Ordering::Relaxed).max(0) as u64, self.most());
+        if held >= most.saturating_mul(2) || own.unwrap_or(held) >= (most / 16).max(1) && process_left() == 0 {
+            return Err(format!(
+                "out of memory: this statement held more than there is room for: {} MB of rows, with {} MB for \
+                 columnar queries (--columnar-memory)",
+                held >> 20,
+                most >> 20
+            ));
+        }
+        Ok(())
     }
 
     /// What this statement may still take before it is to write to a file.
@@ -156,7 +194,11 @@ impl Room {
             // Its own budget ends it: the files come before that.
             budget => (budget / 4 * 3) as i64 - self.held.load(Ordering::Relaxed) - self.kept.load(Ordering::Relaxed),
         };
-        (all.min(own).max(0) as u64).min(process_left())
+        let left = (all.min(own).max(0) as u64).min(process_left());
+        match self.given.load(Ordering::Relaxed) {
+            0 => left,
+            given => left.min(given.saturating_sub(self.held.load(Ordering::Relaxed).max(0) as u64)),
+        }
     }
 }
 
@@ -206,26 +248,54 @@ pub fn take(bytes: i64) {
     }
 }
 
+/// `RDB_COLUMNAR_MEMORY_STOP=0`: no statement is ended for what it holds.
+fn stops() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !std::env::var("RDB_COLUMNAR_MEMORY_STOP").is_ok_and(|v| v.trim() == "0"))
+}
+
 /// [`take`], for rows an operator gathers and cannot write to a file: ends
-/// the statement when it holds twice what it could alone, or a good part of
-/// that while the process has nothing left. (A join's or a cross join's rows
-/// may be many times those it reads: they took a machine's whole memory.)
+/// the statement when it holds too much ([`Room::may_stay`]). (A join's or a
+/// cross join's rows may be many times those it reads: they took a machine's
+/// whole memory.)
 pub fn grown(bytes: usize) -> Result<(), String> {
     take(bytes as i64);
-    with(|r| {
-        r.check()?;
-        let (held, most) = (r.held.load(Ordering::Relaxed).max(0) as u64, r.most());
-        if held >= most.saturating_mul(2) || held >= most / 16 && process_left() == 0 {
-            return Err(format!(
-                "out of memory: this statement held more than there is room for: {} MB of rows, with {} MB for \
-                 columnar queries (--columnar-memory)",
-                held >> 20,
-                most >> 20
-            ));
+    with(|r| r.may_stay(None)).unwrap_or(Ok(()))
+}
+
+/// [`grown`] for an operator that has said what it holds, `own` bytes, in a
+/// statement of which other parts have gone to files: with nothing left in
+/// the process, only what the operator itself holds is asked.
+pub fn may_stay(own: usize) -> Result<(), String> {
+    with(|r| r.may_stay(Some(own as u64))).unwrap_or(Ok(()))
+}
+
+/// Bytes an operator holds beside its rows, given back when this is dropped.
+/// (Not to be kept past the operator's end, where [`Frame`] settles what it
+/// holds.)
+pub struct Hold(Option<Arc<Room>>, i64);
+
+impl Drop for Hold {
+    fn drop(&mut self) {
+        if let Some(r) = &self.0 {
+            r.held.fetch_sub(self.1, Ordering::Relaxed);
+            r.add(-self.1);
         }
-        Ok(())
-    })
-    .unwrap_or(Ok(()))
+    }
+}
+
+/// Holds `bytes`, whatever there is room for.
+pub fn holding(bytes: usize) -> Hold {
+    take(bytes as i64);
+    Hold(current(), bytes as i64)
+}
+
+/// Holds `bytes`, or ends the statement as [`grown`] does. To be asked before
+/// they are allocated.
+pub fn hold(bytes: usize) -> Result<Hold, String> {
+    let held = holding(bytes);
+    grown(0)?;
+    Ok(held)
 }
 
 /// Whether `bytes` more would be too much to hold.
@@ -237,7 +307,17 @@ pub fn over(bytes: u64) -> bool {
 /// has a good part of what is taken: it is to go on from a file. (One that
 /// holds little would gain nothing by it.)
 pub fn tight(own: usize) -> bool {
-    with(|r| r.forced.load(Ordering::Relaxed) && own > 0 || r.left() <= r.most() / 4 && own as u64 >= r.most() / 16).unwrap_or(false)
+    tight_with(own, 0)
+}
+
+/// [`tight`] for an operator that will hold `soon` bytes more to go on in
+/// memory (the words rows are sorted by, a join's table).
+pub fn tight_with(own: usize, soon: usize) -> bool {
+    with(|r| {
+        r.forced.load(Ordering::Relaxed) && own > 0
+            || r.left().saturating_sub(soon as u64) <= r.most() / 4 && (own + soon) as u64 >= r.most() / 16
+    })
+    .unwrap_or(false)
 }
 
 /// Whether the statement acts as if little were left ([`Room::force`]).
@@ -251,6 +331,14 @@ pub fn forced() -> bool {
 #[cfg(test)]
 pub fn forced_for_tests() -> &'static std::sync::Mutex<std::collections::HashSet<String>> {
     static T: OnceLock<std::sync::Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    T.get_or_init(Default::default)
+}
+
+/// Tables whose statements have a room of so many bytes ([`Room::give`]), for
+/// tests of what is refused for want of it.
+#[cfg(test)]
+pub fn given_for_tests() -> &'static std::sync::Mutex<std::collections::HashMap<String, u64>> {
+    static T: OnceLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> = OnceLock::new();
     T.get_or_init(Default::default)
 }
 
@@ -290,4 +378,49 @@ pub fn keep(out: &[Batch]) {
         r.kept.fetch_add(bytes, Ordering::Relaxed);
         r.add(bytes);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn held(r: &Room) -> i64 {
+        r.held.load(Ordering::Relaxed) + r.kept.load(Ordering::Relaxed)
+    }
+
+    /// What was held is given back however its holder ends: done, refused,
+    /// stopped, or with a panic; and the statement's own count with it.
+    #[test]
+    fn what_was_held_is_given_back() {
+        let cancel = Arc::new(StatementCancel::new(None));
+        let room = Room::new(Some(cancel.clone()), None);
+        room.give(1 << 20);
+        within(Some(room.clone()), || {
+            {
+                let _a = hold(1 << 19).unwrap();
+                assert_eq!((held(&room), cancel.charged()), (1 << 19, 1 << 19));
+                let e = hold(2 << 20).err().expect("more than twice the room");
+                assert!(e.starts_with("out of memory: this statement held more than"), "{e}");
+                assert_eq!(held(&room), 1 << 19, "what was refused is not held");
+            }
+            assert_eq!(held(&room), 0);
+            let ended = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                super::super::run::par_map((0..64).collect(), |i: i32| {
+                    let _held = holding(4096);
+                    assert!(i != 40, "a worker that fails");
+                })
+            }));
+            assert!(ended.is_err());
+            assert_eq!(held(&room), 0, "a panic keeps what it held");
+        });
+        let stopped = Room::new(Some(Arc::new(StatementCancel::new(Some(std::time::Instant::now())))), None);
+        within(Some(stopped.clone()), || assert!(hold(4096).is_err()));
+        assert_eq!(held(&stopped), 0);
+        // And what no one gave back goes with the statement.
+        let room = Room::new(Some(cancel.clone()), None);
+        within(Some(room.clone()), || take(12_345));
+        assert_eq!(cancel.charged(), 12_345);
+        drop(room);
+        assert_eq!(cancel.charged(), 0);
+    }
 }

@@ -139,6 +139,8 @@ mod columnar_compare_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_types_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+mod columnar_memory_tests;
+#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod partition_concurrency_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod wide_numeric_tests;

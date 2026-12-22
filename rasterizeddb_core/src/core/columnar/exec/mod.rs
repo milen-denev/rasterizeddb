@@ -531,6 +531,10 @@ async fn answer_taken(
     if catalog.keys().any(|n| room::forced_for_tests().lock().unwrap().contains(n.as_str())) {
         room.force();
     }
+    #[cfg(test)]
+    if let Some(bytes) = catalog.keys().find_map(|n| room::given_for_tests().lock().unwrap().get(n.as_str()).copied()) {
+        room.give(bytes);
+    }
     let joined = on_blocking_thread(move || {
         crate::idle_trim::columnar_statement();
         room::within(Some(room), move || {

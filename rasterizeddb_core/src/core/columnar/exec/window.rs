@@ -7,7 +7,8 @@ use std::ops::Range;
 use super::expr::{BE, eval_col, scalar_cmp};
 use super::keys::eval_cols;
 use super::plan::{SortKey, WinAgg, WinF, WinSpec};
-use super::run::{par_map, quotient};
+use super::room;
+use super::run::{quotient, try_par};
 use super::sort;
 use super::value::*;
 use crate::core::columnar::sql::ast::Bound;
@@ -17,6 +18,9 @@ pub fn window(all: &Batch, parts: &[BE], order: &[SortKey], funcs: &[WinSpec]) -
     let n = all.rows;
     let mut keys: Vec<SortKey> = parts.iter().map(|e| SortKey { e: e.clone(), desc: false, nulls_first: false }).collect();
     keys.extend(order.iter().cloned());
+    // The rows once more, in order, and then a column to each function: held
+    // until all are made, and none of it can go to a file.
+    let mut held = vec![room::hold(all.bytes())?];
     let mut sorted = if keys.is_empty() { all.clone() } else { all.gather(&sort::order(all, &keys, None)?) };
     let by: Vec<BE> = order.iter().map(|k| k.e.clone()).collect();
     let starts = changes(&eval_cols(&sorted, parts)?, n, None);
@@ -32,16 +36,16 @@ pub fn window(all: &Batch, parts: &[BE], order: &[SortKey], funcs: &[WinSpec]) -
     }
     for f in funcs {
         let arg = f.arg.as_ref().map(|a| eval_col(a, &sorted)).transpose()?;
-        let made = par_map(work.clone(), |w| {
+        let made = try_par(work.clone(), |w| {
             let mut out = ColBuilder::new(f.ty, f.db.clone(), 0);
             for p in &partitions[w] {
                 run(f, arg.as_deref(), p.clone(), &peers, &mut out)?;
             }
-            Ok::<Col, String>(out.finish())
-        });
+            Ok(out.finish())
+        })?;
         let mut col: Option<Col> = None;
         for c in made {
-            let c = c?;
+            held.push(room::hold(c.data.bytes())?);
             match &mut col {
                 Some(all) => all.append(&c),
                 None => col = Some(c),
@@ -89,6 +93,8 @@ fn ranges(starts: &[bool]) -> Vec<Range<usize>> {
 /// rows equal in the window's order begin.
 fn run(f: &WinSpec, arg: Option<&Col>, p: Range<usize>, peers: &[bool], out: &mut ColBuilder) -> Result<(), String> {
     let n = p.len();
+    // (One partition may be the whole table.)
+    let stopping = |i: usize| if i % 4096 == 0 { room::check() } else { Ok(()) };
     // The group of equal rows around a row, found as the rows are walked.
     let mut peer = p.start..p.start;
     let mut step = |i: usize| -> (Range<usize>, bool) {
@@ -104,6 +110,7 @@ fn run(f: &WinSpec, arg: Option<&Col>, p: Range<usize>, peers: &[bool], out: &mu
         WinF::RowNumber => (1..=n as i64).for_each(|k| out.push(&Scalar::Int(k))),
         WinF::Rank | WinF::DenseRank | WinF::PercentRank | WinF::CumeDist => {
             for i in p.clone() {
+                stopping(i)?;
                 let (peer, new) = step(i);
                 dense += new as i64;
                 let before = (peer.start - p.start) as i64;
@@ -126,6 +133,7 @@ fn run(f: &WinSpec, arg: Option<&Col>, p: Range<usize>, peers: &[bool], out: &mu
         WinF::Offset(by) => {
             let arg = arg.ok_or("LAG()")?;
             for i in p.clone() {
+                stopping(i)?;
                 match (i as i64).checked_add(by).filter(|j| *j >= p.start as i64 && *j < p.end as i64) {
                     Some(j) => out.push_from(arg, j as usize),
                     None => out.push(&f.otherwise),
@@ -140,6 +148,7 @@ fn run(f: &WinSpec, arg: Option<&Col>, p: Range<usize>, peers: &[bool], out: &mu
             let mut value: Option<Scalar> = None;
             let mut steps = 0usize;
             for i in p.clone() {
+                stopping(i)?;
                 let (peer, _) = step(i);
                 let start = match f.frame.start {
                     Bound::All => p.start,
@@ -182,7 +191,7 @@ fn run(f: &WinSpec, arg: Option<&Col>, p: Range<usize>, peers: &[bool], out: &mu
                         // (A frame added up anew for every row is slow work.)
                         steps += 1;
                         if steps % 4096 == 0 {
-                            super::room::check()?;
+                            room::check()?;
                         }
                         fold.add(arg, j)?;
                     }
