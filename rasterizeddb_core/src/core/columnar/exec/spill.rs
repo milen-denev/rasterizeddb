@@ -265,7 +265,7 @@ fn read_at(f: &File, mut b: &mut [u8], mut at: u64) -> std::io::Result<()> {
 
 /// `b` with text of its own: what it was gathered from need not be kept
 /// until it is written.
-fn own(mut b: Batch) -> Batch {
+pub(super) fn own(mut b: Batch) -> Batch {
     for c in &mut b.cols {
         if let Data::Str(v) = &mut c.data
             && v.dict().is_none()

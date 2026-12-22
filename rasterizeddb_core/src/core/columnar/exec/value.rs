@@ -371,6 +371,27 @@ impl StrVec {
         }
     }
 
+    /// What it holds beside the texts in `seen`, to which its own are added:
+    /// rows gathered from one column share its text, and all of them
+    /// together hold it once.
+    pub fn bytes_beside(&self, seen: &mut std::collections::HashSet<usize>) -> usize {
+        match &self.form {
+            Form::Plain { .. } => self.bytes(),
+            Form::Coded(d, codes) => codes.len() * 4 + if seen.insert(Arc::as_ptr(d) as usize) { d.bytes() } else { 0 },
+            Form::Views(v, of) => {
+                let mut held = std::mem::size_of_val(&v[..]);
+                if seen.insert(Arc::as_ptr(of) as usize) {
+                    for o in of.iter() {
+                        if seen.insert(Arc::as_ptr(o) as usize) {
+                            held += o.bytes();
+                        }
+                    }
+                }
+                held
+            }
+        }
+    }
+
     /// `f` of every row, asked once per distinct value where that is less.
     pub fn map_bool(&self, f: impl Fn(&[u8]) -> bool) -> Vec<bool> {
         match self.dict() {
@@ -940,6 +961,18 @@ impl Batch {
     /// About what it holds.
     pub fn bytes(&self) -> usize {
         self.cols.iter().map(|c| c.data.bytes() + c.nulls.as_ref().map_or(0, Vec::len)).sum()
+    }
+
+    /// [`Batch::bytes`], what it shares with batches counted before left out
+    /// ([`StrVec::bytes_beside`]).
+    pub fn bytes_beside(&self, seen: &mut std::collections::HashSet<usize>) -> usize {
+        self.cols
+            .iter()
+            .map(|c| {
+                let data = if let Data::Str(v) = &c.data { v.bytes_beside(seen) } else { c.data.bytes() };
+                data + c.nulls.as_ref().map_or(0, Vec::len)
+            })
+            .sum()
     }
 
     /// This batch for rows to be gathered from again and again

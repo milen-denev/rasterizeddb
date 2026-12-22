@@ -221,6 +221,7 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
             let mut out = Vec::new();
             for p in inputs {
                 out.extend(run(p, ctx)?);
+                room::grown(0)?;
             }
             Ok(out)
         }
@@ -230,12 +231,38 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
             if let Some(out) = top_then_payload(sorted, keys, *limit as usize, *offset as usize, ctx)? {
                 return Ok(out);
             }
+            let (limit, offset) = (*limit as usize, *offset as usize);
+            if limit == 0 {
+                return Ok(Vec::new());
+            }
+            let top = offset.saturating_add(limit);
             let shape = sorted.shape();
-            let all = Batch::concat(run(sorted, ctx)?, &shape);
-            let top = (*offset as usize).saturating_add(*limit as usize);
-            let idx = sort::order(&all, keys, Some(top))?;
-            let idx: Vec<u32> = idx.into_iter().skip(*offset as usize).take(*limit as usize).collect();
-            Ok(vec![all.gather(&idx)])
+            if top <= TOP_ROWS && !RAW.load(Ordering::Relaxed) {
+                let s = if streams(sorted) { stream(sorted, ctx, Vec::new())? } else { pieces_of(run(sorted, ctx)?) };
+                return Ok(cut(best_rows(&s, keys, shape.len(), top)?, offset, limit));
+            }
+            let first = match to_sort(sorted, keys, ctx)? {
+                ToSort::Held(batches) => {
+                    let all = Batch::concat(batches, &shape);
+                    let idx = sort::order(&all, keys, Some(top))?;
+                    room::grown(0)?;
+                    vec![all.gather(&idx)]
+                }
+                ToSort::Runs(runs) => {
+                    let (mut out, mut rows) = (Vec::new(), 0);
+                    let done = runs.finish(&mut |b| {
+                        rows += b.rows;
+                        room::grown(b.bytes())?;
+                        out.push(b);
+                        if rows >= top { Err(ENOUGH.into()) } else { Ok(()) }
+                    });
+                    match done {
+                        Err(e) if e != ENOUGH => return Err(e),
+                        _ => out,
+                    }
+                }
+            };
+            Ok(cut(first, offset, limit))
         }
         Plan::Limit { input, limit, offset } => {
             let batches = match limit {
@@ -245,24 +272,7 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
                 }
                 _ => run(input, ctx)?,
             };
-            let mut skip = *offset as usize;
-            let mut left = limit.map_or(usize::MAX, |l| l as usize);
-            let mut out = Vec::new();
-            for b in batches {
-                if left == 0 {
-                    break;
-                }
-                if skip >= b.rows {
-                    skip -= b.rows;
-                    continue;
-                }
-                let take = (b.rows - skip).min(left);
-                let idx: Vec<u32> = (skip..skip + take).map(|i| i as u32).collect();
-                out.push(b.gather(&idx));
-                left -= take;
-                skip = 0;
-            }
-            Ok(out)
+            Ok(cut(batches, *offset as usize, limit.map_or(usize::MAX, |l| l as usize)))
         }
         Plan::Sort { input, keys } => match to_sort(input, keys, ctx)? {
             ToSort::Held(batches) => {
@@ -272,6 +282,7 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
             ToSort::Runs(runs) => {
                 let mut out = Vec::new();
                 runs.finish(&mut |b| {
+                    room::grown(b.bytes())?;
                     out.push(b);
                     Ok(())
                 })?;
@@ -282,7 +293,7 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
         // in parts by their partitions' keys (as a join's side is), and the
         // functions run over a part at a time, as many at once as there is
         // room for. A partition is never split between parts.
-        Plan::Window { input, parts, order, funcs } if !parts.is_empty() => match build_side(input, ctx, Vec::new(), parts)? {
+        Plan::Window { input, parts, order, funcs } if !parts.is_empty() => match build_side(input, ctx, Vec::new(), parts, 48)? {
             Side::Whole(batches) => {
                 let all = Batch::concat(batches, &input.shape());
                 Ok(vec![super::window::window(&all, parts, order, funcs)?])
@@ -296,11 +307,11 @@ fn run_node(plan: &Plan, ctx: &Ctx) -> Result<Vec<Batch>, String> {
                     if rows.rows == 0 {
                         return Ok(None);
                     }
-                    let held = (rows.bytes() * 3) as i64;
-                    room::take(held);
-                    let out = super::window::window(&rows, parts, order, funcs);
-                    room::take(-held);
-                    out.map(Some)
+                    let held = room::holding(rows.bytes());
+                    let out = super::window::window(&rows, parts, order, funcs)?;
+                    drop((rows, held));
+                    room::grown(out.bytes())?;
+                    Ok(Some(out))
                 })?;
                 Ok(made.into_iter().flatten().collect())
             }
@@ -393,10 +404,20 @@ fn exists(
         return Ok(Vec::new());
     }
     let table = RowTable::new(&left, lkeys)?;
+    let _held = room::hold(table.bytes() + left.rows * tests.len())?;
     let matched: Vec<Vec<AtomicBool>> =
         tests.iter().map(|_| (0..left.rows).map(|_| AtomicBool::new(false)).collect()).collect();
+    // Where only whether there is a match counts, a key's rows are matched
+    // all at once: the first tells of the others.
+    let plain = tests.iter().all(|(_, test)| test.is_none());
+    let at_once = plain && table.exact(&left);
+    let known = |l: u32| at_once && matched.iter().all(|m| m[l as usize].load(Ordering::Relaxed));
+    let left = if plain { left } else { left.shared() };
+    let lot = tests.iter().map(|(_, test)| lot_of(&[], test.as_ref())).min().unwrap_or(super::keys::PAIRS);
     let take = |b: Batch| -> Result<(), String> {
-        table.each_pairs(&left, &b, rkeys, &|_| false, &mut |probe, build, _| {
+        let from = Repeated::new(&b);
+        table.each_pairs(&left, &b, rkeys, lot, &known, &mut |probe, build, done| {
+            let b = from.rows(done < b.rows);
             for ((_, test), matched) in tests.iter().zip(&matched) {
                 let (mut li, mut ri) = (build.clone(), probe.clone());
                 // What has a match needs no second one.
@@ -405,7 +426,7 @@ fn exists(
                 if let Some(test) = test
                     && !li.is_empty()
                 {
-                    keep(&meets(test, &left, &li, &b, &ri)?, &mut li, &mut ri);
+                    keep(&meets(test, &left, &li, b, &ri)?, &mut li, &mut ri);
                 }
                 li.iter().for_each(|l| matched[*l as usize].store(true, Ordering::Relaxed));
             }
@@ -761,27 +782,30 @@ type Sink<'s> = dyn FnMut(Batch) -> Result<(), String> + 's;
 
 /// Every row of `s`, a batch for each piece that has some.
 fn collect(s: &Stream<'_>, shape: &[(Ty, crate::core::db_type::DbType)]) -> Result<Vec<Batch>, String> {
+    let kept = Kept::default();
     let mut made = try_par((0..s.pieces).collect(), |i| {
         let mut out = Vec::new();
-        (s.make)(i, &mut |b| hold(&mut out, b))?;
+        (s.make)(i, &mut |b| kept.add(&mut out, b))?;
         Ok(Batch::concat(out, shape))
     })?;
     if let Some(tail) = &s.tail {
-        tail(&mut |b| hold(&mut made, b))?;
+        tail(&mut |b| kept.add(&mut made, b))?;
     }
     Ok(made.into_iter().filter(|b| b.rows > 0).collect())
 }
 
+/// Ends what has made enough rows; no one but who asked for them sees it.
+const ENOUGH: &str = "enough rows";
+
 /// The first `most` rows of [`collect`], and no more of them made than the
 /// workers have begun by then.
 fn first_rows(s: &Stream<'_>, shape: &[(Ty, crate::core::db_type::DbType)], most: usize) -> Result<Vec<Batch>, String> {
-    /// Ends a piece that has made enough; no one else sees it.
-    const ENOUGH: &str = "enough rows";
+    let kept = Kept::default();
     let part = |make: &dyn Fn(&mut Sink<'_>) -> Result<(), String>, most: usize| -> Result<Batch, String> {
         let (mut out, mut rows) = (Vec::new(), 0);
         let made = make(&mut |b| {
             rows += b.rows;
-            hold(&mut out, b)?;
+            kept.add(&mut out, b)?;
             if rows >= most { Err(ENOUGH.into()) } else { Ok(()) }
         });
         match made {
@@ -807,11 +831,126 @@ fn first_rows(s: &Stream<'_>, shape: &[(Ty, crate::core::db_type::DbType)], most
     Ok(out)
 }
 
-/// Puts `b` with the rows held, if there is room for it.
-fn hold(out: &mut Vec<Batch>, b: Batch) -> Result<(), String> {
-    room::grown(b.bytes())?;
-    out.push(b);
-    Ok(())
+/// What the rows gathered whole for one operator hold, by all its workers:
+/// the text columns they were gathered from, which many of their batches
+/// share and which are counted once.
+#[derive(Default)]
+struct Kept(Mutex<std::collections::HashSet<usize>>);
+
+impl Kept {
+    /// Puts `b` with the rows held, if there is room for it.
+    fn add(&self, out: &mut Vec<Batch>, b: Batch) -> Result<(), String> {
+        let bytes = b.bytes_beside(&mut self.0.lock().unwrap_or_else(|e| e.into_inner()));
+        room::grown(bytes)?;
+        out.push(b);
+        Ok(())
+    }
+}
+
+/// `limit` rows of `batches`, after the first `offset`.
+fn cut(batches: Vec<Batch>, offset: usize, limit: usize) -> Vec<Batch> {
+    let (mut skip, mut left) = (offset, limit);
+    let mut out = Vec::new();
+    for b in batches {
+        if left == 0 {
+            break;
+        }
+        if skip >= b.rows {
+            skip -= b.rows;
+            continue;
+        }
+        let take = (b.rows - skip).min(left);
+        let idx: Vec<u32> = (skip..skip + take).map(|i| i as u32).collect();
+        out.push(b.gather(&idx));
+        left -= take;
+        skip = 0;
+    }
+    out
+}
+
+/// The most rows an ORDER BY … LIMIT may ask for (the skipped ones with
+/// them) for every worker to keep that many; for more, all are put in order,
+/// through files where there is not room.
+const TOP_ROWS: usize = 1 << 13;
+
+/// The first rows by an order, of those one worker has met.
+#[derive(Default)]
+struct Best {
+    batches: Vec<Batch>,
+    rows: usize,
+    /// What they hold, and the text counted in it ([`Kept`]).
+    bytes: usize,
+    seen: std::collections::HashSet<usize>,
+}
+
+impl Best {
+    fn add(&mut self, b: Batch, by: &[super::plan::SortKey], top: usize) -> Result<(), String> {
+        // Of a large batch, one made whole below, only its own first rows.
+        let b = if b.rows > top.max(1 << 14) { spill::own(b.gather(&sort::order(&b, by, Some(top))?)) } else { b };
+        let bytes = b.bytes_beside(&mut self.seen);
+        room::grown(bytes)?;
+        self.rows += b.rows;
+        self.bytes += bytes;
+        self.batches.push(b);
+        // (All workers' together a part of the room; and always with as many
+        // rows to drop as are kept.)
+        let most = (room::most() as usize / 4 / threads()).min(32 << 20);
+        if self.rows >= 2 * top && (self.rows >= 1 << 14 || self.bytes >= most) { self.settle(by, top) } else { Ok(()) }
+    }
+
+    /// Lets go of all but the first `top` rows, and of the text of the others.
+    fn settle(&mut self, by: &[super::plan::SortKey], top: usize) -> Result<(), String> {
+        if self.rows <= top {
+            return Ok(());
+        }
+        let all = Batch::concat(std::mem::take(&mut self.batches), &[]);
+        let first = spill::own(all.gather(&sort::order(&all, by, Some(top))?));
+        drop(all);
+        self.seen.clear();
+        let bytes = first.bytes_beside(&mut self.seen);
+        room::take(bytes as i64 - self.bytes as i64);
+        (self.rows, self.bytes) = (first.rows, bytes);
+        self.batches.push(first);
+        Ok(())
+    }
+}
+
+/// The first `top` rows of `s`, whose batches have `width` columns, in the
+/// order of `keys`: each worker keeps the first of those it makes, and never
+/// many more, so that nothing of the others is held. Rows alike stay in the
+/// order of the pieces.
+fn best_rows(s: &Stream<'_>, keys: &[super::plan::SortKey], width: usize, top: usize) -> Result<Vec<Batch>, String> {
+    // (The number of a row's piece, as the last key.)
+    let mut by = keys.to_vec();
+    by.push(super::plan::SortKey { e: BE::col(width, Ty::Int, Ty::Int.db()), desc: false, nulls_first: false });
+    let idle: Mutex<Vec<Best>> = Mutex::default();
+    let piece = |i: usize, make: &dyn Fn(&mut Sink<'_>) -> Result<(), String>| -> Result<(), String> {
+        let mut best = idle.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default();
+        make(&mut |mut b| {
+            if b.rows == 0 {
+                return Ok(());
+            }
+            b.cols.push(Col { ty: Ty::Int, db: Ty::Int.db(), data: Data::I64(vec![i as i64; b.rows]), nulls: None });
+            best.add(b, &by, top)
+        })?;
+        idle.lock().unwrap_or_else(|e| e.into_inner()).push(best);
+        Ok(())
+    };
+    try_par((0..s.pieces).collect(), |i| piece(i, &|sink| (s.make)(i, sink)))?;
+    if let Some(tail) = &s.tail {
+        piece(s.pieces, &|sink| tail(sink))?;
+    }
+    let found = try_par(idle.into_inner().unwrap_or_else(|e| e.into_inner()), |mut best| {
+        best.settle(&by, top)?;
+        Ok(best.batches)
+    })?;
+    let all = Batch::concat(found.into_iter().flatten().collect(), &[]);
+    if all.rows == 0 {
+        return Ok(Vec::new());
+    }
+    let mut out = all.gather(&sort::order(&all, &by, Some(top))?);
+    out.cols.pop();
+    Ok(vec![out])
 }
 
 /// `sink`, which gets no empty batch.
@@ -983,19 +1122,33 @@ fn stream_of<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>, emit: Em
         // held whole beside each batch of the other.
         Plan::Join { left, right, kind: JoinKind::Cross, .. } => {
             let (lshape, rshape) = (left.shape(), right.shape());
-            if streams(left) {
+            let none = || Stream::new(0, |_, _| Ok(()));
+            let by_right = streams(right);
+            // (The larger of two that come in pieces is the one not held.)
+            if streams(left) && (!by_right || stream_rows(left) >= stream_rows(right)) {
                 let right = Batch::concat(run(right, ctx)?, &rshape).shared();
+                if right.rows == 0 {
+                    return Ok(none());
+                }
                 tests.retain(|t| t.col < lshape.len());
-                return Ok(stream(left, ctx, tests)?.into_each(move |b, sink| crossed(&b, &right, &emit, 0..every(&b, &right), sink)));
+                return Ok(stream(left, ctx, tests)?.into_each(move |b, sink| {
+                    let b = if right.rows > 1 { b.shared() } else { b };
+                    crossed(&b, &right, &emit, 0..every(&b, &right), sink)
+                }));
             }
             let left = Batch::concat(run(left, ctx)?, &lshape).shared();
-            if left.rows == 1 && streams(right) {
+            if left.rows == 0 {
+                return Ok(none());
+            }
+            if by_right {
                 tests.retain(|t| t.col >= lshape.len());
                 tests.iter_mut().for_each(|t| t.col -= lshape.len());
-                return Ok(stream(right, ctx, tests)?.into_each(move |b, sink| crossed(&left, &b, &emit, 0..every(&left, &b), sink)));
+                return Ok(stream(right, ctx, tests)?.into_each(move |b, sink| {
+                    let b = if left.rows > 1 { b.shared() } else { b };
+                    crossed(&left, &b, &emit, 0..every(&left, &b), sink)
+                }));
             }
-            let right = Batch::concat(run(right, ctx)?, &rshape).shared();
-            crossing(left, right, emit)
+            crossing(left, Batch::concat(run(right, ctx)?, &rshape), emit)
         }
         // The left (probe) side in pieces: the table over the right side is
         // made first, and each piece probes it as it is made.
@@ -1008,7 +1161,7 @@ fn stream_of<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>, emit: Em
             } else {
                 Vec::new()
             };
-            let made = match build_side(right, ctx, asked, rkeys)? {
+            let made = match build_side(right, ctx, asked, rkeys, 16)? {
                 Side::Whole(made) => made,
                 Side::Parts(made) => {
                     tests.retain(|t| t.col < width);
@@ -1023,7 +1176,6 @@ fn stream_of<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>, emit: Em
                 }
             };
             let built = Built::new(Batch::concat(made, &right.shape()), rkeys)?;
-            room::take(built.table.bytes() as i64);
             if kind == JoinKind::AntiNullAware && built.table.nulls.is_some() {
                 return Ok(Stream::new(0, |_, _| Ok(())));
             }
@@ -1052,7 +1204,7 @@ fn stream_of<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>, emit: Em
             tests.retain(|t| kind == JoinKind::Inner && t.col >= width);
             tests.iter_mut().for_each(|t| t.col -= width);
             let held: usize = lb.iter().map(Batch::bytes).sum();
-            if left_rows > 0 && room::tight(held) {
+            if left_rows > 0 && room::tight_with(held, left_rows * 16) {
                 let made = in_parts(pieces_of(lb), lshape, lkeys, kind)?;
                 room::take(-(held as i64));
                 let right_side = if streams(right) { stream(right, ctx, tests)? } else { pieces_of(run(right, ctx)?) };
@@ -1071,7 +1223,6 @@ fn stream_of<'a>(plan: &'a Plan, ctx: &'a Ctx, mut tests: Vec<KeyTest>, emit: Em
                 }));
             }
             let table = Arc::new(LeftTable::new(Batch::concat(lb, &lshape), lkeys, kind)?);
-            room::take(table.table.bytes() as i64);
             // (A full join keeps the right rows without a match too.)
             if !full {
                 tests.extend(key_tests(&table.table, &table.left, lkeys, rkeys));
@@ -1165,67 +1316,92 @@ impl<'a> Putting<'a> {
 
 /// Rows gathered before they are split into parts.
 const GATHERED: usize = 1 << 16;
+/// And the bytes, of wide rows.
+const GATHERED_BYTES: usize = 16 << 20;
 
 /// Hands the batches of `make` on in larger ones.
 fn gathered(make: impl FnOnce(&mut Sink<'_>) -> Result<(), String>, sink: &mut Sink<'_>) -> Result<(), String> {
-    let (mut held, mut rows) = (Vec::new(), 0);
+    let (mut held, mut rows, mut bytes) = (Vec::new(), 0, 0);
+    let mut seen = Default::default();
     make(&mut |b| {
         rows += b.rows;
+        bytes += b.bytes_beside(&mut seen);
         held.push(b);
-        if rows < GATHERED {
+        if rows < GATHERED && bytes < GATHERED_BYTES {
             return Ok(());
         }
-        rows = 0;
+        (rows, bytes) = (0, 0);
+        seen.clear();
         sink(Batch::concat(std::mem::take(&mut held), &[]))
     })?;
     if rows > 0 { sink(Batch::concat(held, &[])) } else { Ok(()) }
 }
 
-/// The rows of `plan` a join's table is to be made over.
-fn build_side(plan: &Plan, ctx: &Ctx, asked: Vec<KeyTest>, keys: &[BE]) -> Result<Side, String> {
-    let shape = plan.shape();
-    if !streams(plan) || RAW.load(Ordering::Relaxed) {
-        let made = run(plan, ctx)?;
-        let held: usize = made.iter().map(Batch::bytes).sum();
-        if !room::tight(held) || made.iter().all(|b| b.rows == 0) {
-            return Ok(Side::Whole(made));
-        }
-        let out = in_parts(pieces_of(made), shape, keys, JoinKind::Inner)?;
-        room::take(-(held as i64));
-        return Ok(Side::Parts(out));
-    }
-    let s = stream(plan, ctx, asked)?;
-    let held: Mutex<Vec<Batch>> = Mutex::default();
-    let all_held = AtomicUsize::new(0);
-    let file: std::sync::OnceLock<Result<Putting<'_>, String>> = std::sync::OnceLock::new();
+/// Gathers the rows of `s`, held while there is room for them, and for
+/// `beside` bytes more a row that whoever asked will need to go on with them.
+/// `None` when there was not: every row then went to `put`, in batches of
+/// any size.
+fn held_or_put(
+    s: Stream<'_>,
+    shape: &[(Ty, crate::core::db_type::DbType)],
+    beside: usize,
+    put: &(dyn Fn(Batch) -> Result<(), String> + Sync),
+) -> Result<Option<Vec<Batch>>, String> {
+    // Batches and what was said of each; the rows and the bytes of all, those
+    // a worker has yet to put there with them.
+    let held: Mutex<Vec<(Batch, usize)>> = Mutex::default();
+    let (all_rows, all_bytes) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    let kept = Kept::default();
     let full = AtomicBool::new(false);
-    let put = |b: Batch| match file.get_or_init(|| Putting::new(keys, false, shape.clone())) {
-        Ok(f) => f.put(b),
-        Err(e) => Err(e.clone()),
+    let put_held = || -> Result<(), String> {
+        let was = std::mem::take(&mut *held.lock().unwrap_or_else(|e| e.into_inner()));
+        try_par(was, |(b, said)| {
+            put(b)?;
+            room::take(-(said as i64));
+            Ok(())
+        })?;
+        Ok(())
+    };
+    // Whoever finds there is no more room writes what is held, at once.
+    let say = |rows: usize, bytes: usize| -> Result<(), String> {
+        room::take(bytes as i64);
+        let rows = all_rows.fetch_add(rows, Ordering::Relaxed) + rows;
+        let bytes = all_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        if room::tight_with(bytes, rows * beside) && !full.swap(true, Ordering::Relaxed) { put_held() } else { Ok(()) }
     };
     let piece = |make: &dyn Fn(&mut Sink<'_>) -> Result<(), String>| -> Result<(), String> {
-        let (mut mine, mut rows) = (Vec::new(), 0);
+        let (mut mine, mut rows, mut said) = (Vec::new(), 0, 0);
+        // Not said yet: a piece of a join may make many times what it reads,
+        // and is not waited for.
+        let (mut new_rows, mut new) = (0, 0);
         make(&mut |b| {
             rows += b.rows;
+            new_rows += b.rows;
+            new += b.bytes_beside(&mut kept.0.lock().unwrap_or_else(|e| e.into_inner()));
             mine.push(b);
-            if rows >= GATHERED && full.load(Ordering::Relaxed) {
-                rows = 0;
-                return put(Batch::concat(std::mem::take(&mut mine), &shape));
+            if new >= 1 << 20 {
+                say(new_rows, new)?;
+                said += new;
+                (new_rows, new) = (0, 0);
+            }
+            if full.load(Ordering::Relaxed) && (rows >= GATHERED || said + new >= GATHERED_BYTES) {
+                put(Batch::concat(std::mem::take(&mut mine), shape))?;
+                room::take(-(said as i64));
+                (rows, said, new_rows, new) = (0, 0, 0, 0);
             }
             Ok(())
         })?;
-        let all = Batch::concat(mine, &shape);
-        if all.rows == 0 {
+        if rows == 0 {
             return Ok(());
         }
+        say(new_rows, new)?;
+        said += new;
+        let all = Batch::concat(mine, shape);
         if full.load(Ordering::Relaxed) {
-            return put(all);
-        }
-        let bytes = all.bytes();
-        room::take(bytes as i64);
-        held.lock().unwrap_or_else(|e| e.into_inner()).push(all);
-        if room::tight(all_held.fetch_add(bytes, Ordering::Relaxed) + bytes) {
-            full.store(true, Ordering::Relaxed);
+            put(all)?;
+            room::take(-(said as i64));
+        } else {
+            held.lock().unwrap_or_else(|e| e.into_inner()).push((all, said));
         }
         Ok(())
     };
@@ -1234,13 +1410,37 @@ fn build_side(plan: &Plan, ctx: &Ctx, asked: Vec<KeyTest>, keys: &[BE]) -> Resul
         piece(&|sink| tail(sink))?;
     }
     drop(s);
-    let held = held.into_inner().unwrap_or_else(|e| e.into_inner());
-    if !full.into_inner() {
+    if full.load(Ordering::Relaxed) {
+        // (Put there by a worker that did not know of it yet.)
+        put_held()?;
+        return Ok(None);
+    }
+    Ok(Some(held.into_inner().unwrap_or_else(|e| e.into_inner()).into_iter().map(|(b, _)| b).collect()))
+}
+
+/// The rows of `plan` a join's table is to be made over (or a window's
+/// partitions), for which `beside` bytes a row are needed beside them.
+fn build_side(plan: &Plan, ctx: &Ctx, asked: Vec<KeyTest>, keys: &[BE], beside: usize) -> Result<Side, String> {
+    let shape = plan.shape();
+    if !streams(plan) || RAW.load(Ordering::Relaxed) {
+        let made = run(plan, ctx)?;
+        let held: usize = made.iter().map(Batch::bytes).sum();
+        let rows: usize = made.iter().map(|b| b.rows).sum();
+        if rows == 0 || !room::tight_with(held, rows * beside) {
+            return Ok(Side::Whole(made));
+        }
+        let out = in_parts(pieces_of(made), shape, keys, JoinKind::Inner)?;
+        room::take(-(held as i64));
+        return Ok(Side::Parts(out));
+    }
+    let file: std::sync::OnceLock<Result<Putting<'_>, String>> = std::sync::OnceLock::new();
+    let put = |b: Batch| match file.get_or_init(|| Putting::new(keys, false, shape.clone())) {
+        Ok(f) => f.put(b),
+        Err(e) => Err(e.clone()),
+    };
+    if let Some(held) = held_or_put(stream(plan, ctx, asked)?, &shape, beside, &put)? {
         return Ok(Side::Whole(held));
     }
-    let bytes: usize = held.iter().map(Batch::bytes).sum();
-    try_par(held, put)?;
-    room::take(-(bytes as i64));
     match file.into_inner() {
         Some(f) => Ok(Side::Parts(f?.done()?)),
         None => Ok(Side::Whole(Vec::new())),
@@ -1262,7 +1462,8 @@ fn to_sort<'k>(plan: &Plan, keys: &'k [super::plan::SortKey], ctx: &Ctx) -> Resu
     if !streams(plan) || RAW.load(Ordering::Relaxed) {
         let made = run(plan, ctx)?;
         let held: usize = made.iter().map(Batch::bytes).sum();
-        if !room::tight(held) {
+        let rows: usize = made.iter().map(|b| b.rows).sum();
+        if !room::tight_with(held, rows * sort::WORDS) {
             return Ok(ToSort::Held(made));
         }
         let runs = super::runs::Runs::new(shape, keys);
@@ -1273,60 +1474,11 @@ fn to_sort<'k>(plan: &Plan, keys: &'k [super::plan::SortKey], ctx: &Ctx) -> Resu
         }
         return Ok(ToSort::Runs(runs));
     }
-    let s = stream(plan, ctx, Vec::new())?;
-    let held: Mutex<Vec<Batch>> = Mutex::default();
-    let all_held = AtomicUsize::new(0);
     let runs: std::sync::OnceLock<super::runs::Runs<'k>> = std::sync::OnceLock::new();
-    let full = AtomicBool::new(false);
     let put = |b: Batch| runs.get_or_init(|| super::runs::Runs::new(shape.clone(), keys)).put(b);
-    let piece = |make: &dyn Fn(&mut Sink<'_>) -> Result<(), String>| -> Result<(), String> {
-        let (mut mine, mut rows) = (Vec::new(), 0);
-        make(&mut |b| {
-            rows += b.rows;
-            mine.push(b);
-            if rows >= GATHERED && full.load(Ordering::Relaxed) {
-                rows = 0;
-                return put(Batch::concat(std::mem::take(&mut mine), &shape));
-            }
-            Ok(())
-        })?;
-        let all = Batch::concat(mine, &shape);
-        if all.rows == 0 {
-            return Ok(());
-        }
-        if full.load(Ordering::Relaxed) {
-            return put(all);
-        }
-        let bytes = all.bytes();
-        room::take(bytes as i64);
-        held.lock().unwrap_or_else(|e| e.into_inner()).push(all);
-        // Whoever finds there is no more room writes what is held, at once.
-        if room::tight(all_held.fetch_add(bytes, Ordering::Relaxed) + bytes) && !full.swap(true, Ordering::Relaxed) {
-            let was = std::mem::take(&mut *held.lock().unwrap_or_else(|e| e.into_inner()));
-            for b in was {
-                let bytes = b.bytes();
-                put(b)?;
-                room::take(-(bytes as i64));
-            }
-        }
-        Ok(())
-    };
-    try_par((0..s.pieces).collect(), |i| piece(&|sink| (s.make)(i, sink)))?;
-    if let Some(tail) = &s.tail {
-        piece(&|sink| tail(sink))?;
-    }
-    drop(s);
-    let held = held.into_inner().unwrap_or_else(|e| e.into_inner());
-    let bytes: usize = held.iter().map(Batch::bytes).sum();
-    if !full.into_inner() {
-        // Handed on as a result: no longer this operator's to count.
-        room::take(-(bytes as i64));
+    if let Some(held) = held_or_put(stream(plan, ctx, Vec::new())?, &shape, sort::WORDS, &put)? {
         return Ok(ToSort::Held(held));
     }
-    for b in held {
-        put(b)?;
-    }
-    room::take(-(bytes as i64));
     Ok(ToSort::Runs(runs.into_inner().unwrap_or_else(|| super::runs::Runs::new(shape, keys))))
 }
 
@@ -1381,11 +1533,8 @@ fn joined_parts<'a>(
             }
             Ok(())
         };
-        let held = (table.bytes() + table.rows * 16) as i64;
-        room::take(held);
-        let out = join(table, &rows, sink);
-        room::take(-held);
-        out
+        let _held = room::holding(table.bytes());
+        join(table, &rows, sink)
     })
 }
 
@@ -2550,11 +2699,12 @@ fn join(
     };
     let left_rows: usize = lb.iter().map(|b| b.rows).sum();
     let right_rows: usize = rb.iter().map(|b| b.rows).sum();
+    let kept = Kept::default();
     if kind == JoinKind::Full || !matches!(kind, JoinKind::Inner | JoinKind::Cross) && left_rows < right_rows {
         let table = LeftTable::new(Batch::concat(lb, lshape), lkeys, kind)?;
         let mut out = try_par(rb, |b| {
             let mut out = Vec::new();
-            table.take(b, rkeys, residual, &emit, &mut |b| hold(&mut out, b))?;
+            table.take(b, rkeys, residual, &emit, &mut |b| kept.add(&mut out, b))?;
             Ok(out)
         })?;
         out.push(vec![if matches!(kind, JoinKind::Left | JoinKind::Full) { table.alone(rshape, &emit) } else { table.kept(&emit) }]);
@@ -2571,7 +2721,7 @@ fn join(
     }
     let out = try_par(lb, |left| {
         let mut out = Vec::new();
-        built.probe(left, kind, lkeys, residual, &emit, &mut some(&mut |b| hold(&mut out, b)))?;
+        built.probe(left, kind, lkeys, residual, &emit, &mut some(&mut |b| kept.add(&mut out, b)))?;
         Ok(out)
     })?;
     Ok(out.into_iter().flatten().collect())
@@ -2592,9 +2742,10 @@ fn crossed(
     sink: &mut Sink<'_>,
 ) -> Result<(), String> {
     let mut at = of.start;
+    let lot = super::keys::lot(emit.len()) as u128;
     while at < of.end {
         room::check()?;
-        let n = (of.end - at).min(super::keys::PAIRS as u128) as usize;
+        let n = (of.end - at).min(lot) as usize;
         let (mut li, mut ri) = (Vec::with_capacity(n), Vec::with_capacity(n));
         let (mut l, mut r) = ((at / right.rows as u128) as u32, (at % right.rows as u128) as u32);
         for _ in 0..n {
@@ -2613,8 +2764,9 @@ fn crossed(
 
 /// A cross join of two batches, cut into pieces for the workers.
 fn crossing(left: Batch, right: Batch, emit: Emit) -> Stream<'static> {
+    let (left, right) = (left.shared(), right.shared());
     let all = every(&left, &right);
-    let lot = super::keys::PAIRS as u128;
+    let lot = super::keys::lot(emit.len()) as u128;
     let each = all.div_ceil(4096).max(1).next_multiple_of(lot);
     Stream::new(all.div_ceil(each) as usize, move |i, sink| {
         let from = i as u128 * each;
@@ -2691,16 +2843,46 @@ fn meets(residual: &BE, left: &Batch, li: &[u32], right: &Batch, ri: &[u32]) -> 
     mask_of(&*eval_col(residual, &pairs)?)
 }
 
+/// The pairs a join hands on at a time: columns `emit` of them are gathered,
+/// and those `residual` reads.
+fn lot_of(emit: &[(usize, crate::core::db_type::DbType)], residual: Option<&BE>) -> usize {
+    let mut used = Vec::new();
+    if let Some(res) = residual {
+        res.columns(&mut used);
+    }
+    super::keys::lot(emit.len() + used.len())
+}
+
+/// A batch each of whose rows may be gathered many times: once there is more
+/// than a lot of them, its text is no more copied for each.
+struct Repeated<'b> {
+    of: &'b Batch,
+    shared: std::cell::OnceCell<Batch>,
+}
+
+impl<'b> Repeated<'b> {
+    fn new(of: &'b Batch) -> Repeated<'b> {
+        Repeated { of, shared: Default::default() }
+    }
+
+    /// The batch to gather from; `more`: this lot is not the last.
+    fn rows(&self, more: bool) -> &Batch {
+        if more { self.shared.get_or_init(|| self.of.clone().shared()) } else { self.shared.get().unwrap_or(self.of) }
+    }
+}
+
 /// A hash join's table over its right (build) side.
 struct Built {
     right: Batch,
     table: RowTable,
+    _held: room::Hold,
 }
 
 impl Built {
     fn new(right: Batch, rkeys: &[BE]) -> Result<Built, String> {
         let table = RowTable::new(&right, rkeys)?;
-        Ok(Built { right: right.shared(), table })
+        let _held = room::hold(table.bytes())?;
+        Ok(Built { right: right.shared(), table, _held })
     }
 
     /// One left batch joined to the table, its rows handed on a lot at a
@@ -2715,11 +2897,11 @@ impl Built {
         sink: &mut Sink<'_>,
     ) -> Result<(), String> {
         let right = &self.right;
-        let meeting = |li: &mut Vec<u32>, ri: &mut Vec<u32>| -> Result<(), String> {
+        let meeting = |left: &Batch, li: &mut Vec<u32>, ri: &mut Vec<u32>| -> Result<(), String> {
             if let Some(res) = residual
                 && !li.is_empty()
             {
-                keep(&meets(res, &left, li, right, ri)?, li, ri);
+                keep(&meets(res, left, li, right, ri)?, li, ri);
             }
             Ok(())
         };
@@ -2745,7 +2927,7 @@ impl Built {
             }
             JoinKind::Inner if self.table.unique => {
                 let Pairs { probe: mut li, build: mut ri } = self.table.pairs(right, &left, lkeys)?;
-                meeting(&mut li, &mut ri)?;
+                meeting(&left, &mut li, &mut ri)?;
                 if li.len() != left.rows {
                     return sink(joined(&left, &li, right, &ri, emit));
                 }
@@ -2760,9 +2942,11 @@ impl Built {
                 sink(emitted(Batch { cols: all, rows }, emit))
             }
             JoinKind::Inner => {
-                self.table.each_pairs(right, &left, lkeys, &|_| false, &mut |mut li, mut ri, _| {
-                    meeting(&mut li, &mut ri)?;
-                    sink(joined(&left, &li, right, &ri, emit))
+                let from = Repeated::new(&left);
+                self.table.each_pairs(right, &left, lkeys, lot_of(emit, residual), &|_| false, &mut |mut li, mut ri, done| {
+                    let from = from.rows(done < left.rows);
+                    meeting(from, &mut li, &mut ri)?;
+                    sink(joined(from, &li, right, &ri, emit))
                 })?;
                 Ok(())
             }
@@ -2770,8 +2954,10 @@ impl Built {
                 // The row whose pairs come next, and whether it had one in
                 // an earlier lot.
                 let (mut at, mut had) = (0u32, false);
-                self.table.each_pairs(right, &left, lkeys, &|_| false, &mut |mut li, mut ri, done| {
-                    meeting(&mut li, &mut ri)?;
+                let from = Repeated::new(&left);
+                self.table.each_pairs(right, &left, lkeys, lot_of(emit, residual), &|_| false, &mut |mut li, mut ri, done| {
+                    let from = from.rows(done < left.rows);
+                    meeting(from, &mut li, &mut ri)?;
                     let done = done as u32;
                     let (mut l2, mut r2) = (Vec::with_capacity(li.len()), Vec::with_capacity(li.len()));
                     let mut k = 0;
@@ -2792,7 +2978,7 @@ impl Built {
                         }
                         (at, had) = (at + 1, false);
                     }
-                    sink(joined(&left, &l2, right, &r2, emit))
+                    sink(joined(from, &l2, right, &r2, emit))
                 })?;
                 Ok(())
             }
@@ -2818,6 +3004,10 @@ struct LeftTable {
     left: Batch,
     table: RowTable,
     kind: JoinKind,
+    /// Whether a key's first row tells of its others: only whether there is
+    /// a match is asked, and the rows found together have one key.
+    exact: bool,
+    _held: room::Hold,
     /// The left rows with a match, where the join asks for that.
     matched: Vec<AtomicBool>,
     /// Whether the right side had any row, and any with a NULL key.
@@ -2829,10 +3019,14 @@ impl LeftTable {
     fn new(left: Batch, lkeys: &[BE], kind: JoinKind) -> Result<LeftTable, String> {
         let table = RowTable::new(&left, lkeys)?;
         let matched = if kind == JoinKind::Inner { 0 } else { left.rows };
+        let _held = room::hold(table.bytes() + matched)?;
+        let exact = matches!(kind, JoinKind::Semi | JoinKind::Anti | JoinKind::AntiNullAware) && table.exact(&left);
         Ok(LeftTable {
             left: left.shared(),
             table,
             kind,
+            exact,
+            _held,
             matched: (0..matched).map(|_| AtomicBool::new(false)).collect(),
             right_rows: AtomicBool::new(false),
             right_null: AtomicBool::new(false),
@@ -2864,8 +3058,10 @@ impl LeftTable {
         let mut lone = vec![true; if self.kind == JoinKind::Full { b.rows } else { 0 }];
         // Where only whether there is a match counts, a key's rows are
         // matched all at once: the first tells of the others.
-        let known = |l: u32| !pairs && residual.is_none() && self.table.exact() && self.matched[l as usize].load(Ordering::Relaxed);
-        let nulls = self.table.each_pairs(left, &b, rkeys, &known, &mut |mut ri, mut li, _| {
+        let known = |l: u32| self.exact && residual.is_none() && self.matched[l as usize].load(Ordering::Relaxed);
+        let from = Repeated::new(&b);
+        let nulls = self.table.each_pairs(left, &b, rkeys, lot_of(if pairs { emit } else { &[] }, residual), &known, &mut |mut ri, mut li, done| {
+            let b = from.rows(done < b.rows);
             if let Some(res) = residual {
                 if !pairs {
                     // What has a match needs no second one.
@@ -2873,7 +3069,7 @@ impl LeftTable {
                     keep(&open, &mut li, &mut ri);
                 }
                 if !li.is_empty() {
-                    keep(&meets(res, left, &li, &b, &ri)?, &mut li, &mut ri);
+                    keep(&meets(res, left, &li, b, &ri)?, &mut li, &mut ri);
                 }
             }
             if !self.matched.is_empty() {
@@ -2882,7 +3078,7 @@ impl LeftTable {
             if self.kind == JoinKind::Full {
                 ri.iter().for_each(|r| lone[*r as usize] = false);
             }
-            if !pairs || li.is_empty() { Ok(()) } else { sink(joined(left, &li, &b, &ri, emit)) }
+            if !pairs || li.is_empty() { Ok(()) } else { sink(joined(left, &li, b, &ri, emit)) }
         })?;
         if nulls.is_some() {
             set(&self.right_null);
@@ -3818,14 +4014,14 @@ fn aggregate(batches: Vec<Batch>, keys: &[BE], aggs: Folds<'_>) -> Result<Vec<Ba
             let (b, start, len) = ranges[i];
             (0..len).step_by(MORSEL).try_for_each(|k| sink(whole[b].slice(start + k, MORSEL.min(len - k))))
         };
-        return aggregate_pieces(ranges.len(), &make, width, keys, aggs);
+        return aggregate_pieces(ranges.len(), &make, false, width, keys, aggs);
     }
     let n = batches.len();
     let slots: Vec<Mutex<Option<Batch>>> = batches.into_iter().map(|b| Mutex::new(Some(b))).collect();
     let make = |i: usize, sink: &mut Sink<'_>| -> Result<(), String> {
         sink(slots[i].lock().unwrap().take().ok_or_else(|| "batch taken twice".to_string())?)
     };
-    aggregate_pieces(n, &make, width, keys, aggs)
+    aggregate_pieces(n, &make, false, width, keys, aggs)
 }
 
 /// Rows an operator takes at a time from a larger batch, so that the
@@ -3877,35 +4073,14 @@ fn aggregate_stream(s: &Stream<'_>, width: usize, keys: &[BE], aggs: Folds<'_>) 
             };
             log::warn!("columnar trace: GROUP BY over {} pieces, {} {why}", s.pieces, if bounds.is_some() { "each finished as it is read" } else { "merged at the end:" });
         }
-        let Some(bounds) = bounds else { return aggregate_pieces(s.pieces, &*s.make, width, keys, aggs) };
+        let Some(bounds) = bounds else { return aggregate_pieces(s.pieces, &*s.make, false, width, keys, aggs) };
         let early = Mutex::new(Vec::new());
-        let mut out = aggregate_inner(s.pieces, &*s.make, width, keys, aggs, Some((&bounds, &early)))?;
+        let mut out = aggregate_inner(s.pieces, &*s.make, false, width, keys, aggs, Some((&bounds, &early)))?;
         out.extend(early.into_inner().unwrap_or_else(|e| e.into_inner()));
         return Ok(out);
     };
-    let left = (Mutex::new(s.pieces), std::sync::Condvar::new());
-    /// Counts a piece off, made or failed.
-    struct Off<'a>(&'a (Mutex<usize>, std::sync::Condvar));
-    impl Drop for Off<'_> {
-        fn drop(&mut self) {
-            *self.0.0.lock().unwrap_or_else(|e| e.into_inner()) -= 1;
-            self.0.1.notify_all();
-        }
-    }
-    let make = |i: usize, sink: &mut Sink<'_>| {
-        if i < s.pieces {
-            let _off = Off(&left);
-            return (s.make)(i, sink);
-        }
-        // Pieces are taken in order: every other one is done or in hand.
-        let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-        while *n > 0 {
-            n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
-        }
-        drop(n);
-        tail(sink)
-    };
-    aggregate_pieces(s.pieces + 1, &make, width, keys, aggs)
+    let make = |i: usize, sink: &mut Sink<'_>| -> Result<(), String> { if i < s.pieces { (s.make)(i, sink) } else { tail(sink) } };
+    aggregate_pieces(s.pieces, &make, true, width, keys, aggs)
 }
 
 /// The argument every one of `aggs` takes DISTINCT, when there is one.
@@ -3917,14 +4092,16 @@ fn distinct_arg(aggs: &[AggSpec]) -> Option<&BE> {
 
 /// GROUP BY over `pieces` pieces, piece `i`'s batches handed over by
 /// `make(i)` in the worker that folds them; `width` is their column count.
+/// With `tail`, `make(pieces)` is asked for too, once every piece is done.
 fn aggregate_pieces(
     pieces: usize,
     make: &(dyn Fn(usize, &mut Sink<'_>) -> Result<(), String> + Sync),
+    tail: bool,
     width: usize,
     keys: &[BE],
     aggs: Folds<'_>,
 ) -> Result<Vec<Batch>, String> {
-    aggregate_inner(pieces, make, width, keys, aggs, None)
+    aggregate_inner(pieces, make, tail, width, keys, aggs, None)
 }
 
 /// A piece's least and greatest key, and whether another piece's range
@@ -3965,6 +4142,7 @@ fn apart(ranges: &[(i64, i64)]) -> Option<Vec<Apart>> {
 fn aggregate_inner(
     pieces: usize,
     make: &(dyn Fn(usize, &mut Sink<'_>) -> Result<(), String> + Sync),
+    tail: bool,
     width: usize,
     keys: &[BE],
     aggs: Folds<'_>,
@@ -3975,7 +4153,7 @@ fn aggregate_inner(
     // leaves each once, then folded as if DISTINCT were not there.
     if let Some(arg) = distinct_arg(&aggs) {
         let wider: Vec<BE> = keys.iter().chain([arg]).cloned().collect();
-        let once = aggregate_pieces(pieces, make, width, &wider, Folds::all(&[]))?;
+        let once = aggregate_pieces(pieces, make, tail, width, &wider, Folds::all(&[]))?;
         let mut cols = wider.iter().enumerate().map(|(i, k)| BE::col(i, k.ty, k.db.clone()));
         let keys: Vec<BE> = cols.by_ref().take(keys.len()).collect();
         let arg = cols.next();
@@ -4003,7 +4181,11 @@ fn aggregate_inner(
     let shares = Shares::new(aggs_in, int_key);
     let wide_ok = !global && !floats;
     let idle: Mutex<(Vec<(Partial, Coded)>, bool)> = Mutex::new((Vec::new(), !int_key && !floats));
-    let own: Vec<Option<Partial>> = try_par((0..pieces).collect(), |i| {
+    // Aggregates that keep their values hold as much as their rows do: they
+    // are asked more often.
+    let keeps = |a: &AggSpec| a.distinct || matches!(a.f, AggF::Cont(_) | AggF::Disc(_) | AggF::Mode | AggF::StringAgg(_));
+    let every = if aggs_in.iter().any(keeps) { 1 << 13 } else { 1 << 16 };
+    let fold = |i: usize| -> Result<Option<Partial>, String> {
         let aggs = aggs_in;
         let on = {
             let mut idle = idle.lock().unwrap_or_else(|e| e.into_inner());
@@ -4017,9 +4199,9 @@ fn aggregate_inner(
         make(i, &mut |piece| {
           for mut b in morsels(piece) {
             rows += b.rows;
-            if rows >= 1 << 16 {
+            if rows >= every {
                 rows = 0;
-                shares.say(&mut p, global);
+                shares.say(&mut p, global)?;
                 room::check()?;
             }
             for e in &shared {
@@ -4102,7 +4284,7 @@ fn aggregate_inner(
           }
           Ok(())
         })?;
-        shares.say(&mut p, global);
+        shares.say(&mut p, global)?;
         if held.rows > 0 {
             shares.spare.lock().unwrap_or_else(|e| e.into_inner()).push(held);
         }
@@ -4175,7 +4357,11 @@ fn aggregate_inner(
         }
         idle.0.push((p, coded));
         Ok(None)
-    })?;
+    };
+    let mut own = try_par((0..pieces).collect(), &fold)?;
+    if tail {
+        own.push(fold(pieces)?);
+    }
     let mut partials: Vec<Partial> = own.into_iter().flatten().collect();
     partials.extend(idle.into_inner().unwrap_or_else(|e| e.into_inner()).0.into_iter().map(|(p, _)| p));
     // Merge. Each partial's groups go to one of `parts` partitions by their
@@ -4187,7 +4373,8 @@ fn aggregate_inner(
         for a in total.accs.iter_mut() {
             a.grow(1);
         }
-        for p in &partials {
+        // (Each let go of once it is in the total.)
+        for p in partials {
             if p.groups == 0 {
                 continue;
             }
@@ -4195,6 +4382,9 @@ fn aggregate_inner(
                 let pad = aggs[j].arg.as_ref().is_some_and(|x| padded(&x.db));
                 a.merge(0, b, 0, pad);
             }
+            total.say();
+            room::take(-(p.said as i64));
+            room::may_stay(total.said)?;
         }
         return Ok(vec![aggs.kept(finish_groups(total, keys, aggs)?)?]);
     }
@@ -4453,8 +4643,7 @@ impl<'a> Shares<'a> {
                 gid
             };
             self.add(p, &gid, &args);
-            self.say(p, false);
-            Ok(())
+            self.say(p, false)
         };
         // Each worker starts at another part, and comes back to those that
         // were another's at the time.
@@ -4474,15 +4663,20 @@ impl<'a> Shares<'a> {
     }
 
     /// Says what `p`, one of the sets of groups, holds now, and turns to a
-    /// file when they all hold too much.
-    fn say(&self, p: &mut Partial, global: bool) {
+    /// file when they all hold too much. (One group cannot, and ends the
+    /// statement.)
+    fn say(&self, p: &mut Partial, global: bool) -> Result<(), String> {
         let before = p.said as i64;
         p.say();
         let more = p.said as i64 - before;
         let all = self.held.fetch_add(more, Ordering::Relaxed) + more;
-        if !global && room::tight(all.max(0) as usize) {
+        if global {
+            return room::grown(0);
+        }
+        if room::tight(all.max(0) as usize) {
             self.full.store(true, Ordering::Relaxed);
         }
+        Ok(())
     }
 
     /// The arguments `args` of rows of the groups `gid` to `p`.
@@ -4539,6 +4733,7 @@ impl<'a> Shares<'a> {
                 };
                 self.add(&mut total, &gid, args);
                 total.say();
+                room::may_stay(total.said)?;
             }
             let held = total.said;
             let out = self.total(total, keys, aggs);
