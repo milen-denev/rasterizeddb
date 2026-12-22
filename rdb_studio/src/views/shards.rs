@@ -396,7 +396,6 @@ fn shard_grid<'a>(studio: &'a Studio, snapshot: &'a ShardsSnapshot) -> Element<'
     });
     // The biggest owner fills the bar: shares of an even map then read as
     // equal bars, not as thin slivers of 2^48.
-    let widest = snapshot.shards.iter().map(|s| s.blocks).max().unwrap_or(1).max(1);
     let bar_width = widths.get(4).copied().unwrap_or(150.0) - 12.0;
 
     let mut body = column![].spacing(0);
@@ -417,7 +416,7 @@ fn shard_grid<'a>(studio: &'a Studio, snapshot: &'a ShardsSnapshot) -> Element<'
                     true,
                     if s.blocks == 0 { theme::WARN } else { theme::TEXT },
                 ),
-                share_bar(s.blocks as f32 / widest as f32, bar_width.max(10.0)),
+                share_bar(s.blocks as f32 / ShardsSnapshot::BLOCKS as f32, bar_width.max(10.0)),
                 super::grid_cell(count(s.ranges), true, theme::TEXT_DIM),
                 super::grid_cell(
                     if s.standbys.is_empty() { "none".to_string() } else { s.standbys.join(", ") },

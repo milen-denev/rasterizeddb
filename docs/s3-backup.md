@@ -870,7 +870,8 @@ about four pieces, not 20 GiB.
   incremental snapshots is never replayed — each names all its objects — so
   this is not about restore time: it bounds how many snapshots one damaged
   object can spoil. The catalogue records each snapshot's distance from its
-  full one, and `SHOW BACKUPS` shows it. Off by default.
+  full one; `SHOW BACKUPS` says how many earlier snapshots it holds objects
+  of. Off by default.
 * **Cut short.** Only the catalogue makes a snapshot, and it is written last,
   so a restore never sees a partial one. The objects a failed snapshot had
   uploaded are deleted when it fails; those of a server that was stopped, at a
