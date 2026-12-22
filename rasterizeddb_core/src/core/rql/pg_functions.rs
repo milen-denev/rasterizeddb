@@ -73,8 +73,6 @@ pub enum PgFunc {
     SubstringIndex,
     Translate,
     Ascii,
-    HashText,
-    HashTextExtended,
     Chr,
     StartsWith,
     /// `pg_input_is_valid(text, type)`: whether the text reads as a value
@@ -431,7 +429,7 @@ pub const NAMES: &[&str] = &[
     "__RDB_SEARCH_MATCH", "__RDB_SEARCH_SCORE", "__RDB_SEARCH_HIGHLIGHT", "__RDB_SEARCH_SNIPPET",
     "__RDB_JS",
     "LEFT", "RIGHT", "SUBSTR", "SUBSTRING", "STRPOS", "POSITION", "REVERSE", "REPEAT", "CONCAT", "CONCAT_WS",
-    "SPLIT_PART", "SUBSTRING_INDEX", "TRANSLATE", "ASCII", "HASHTEXT", "HASHTEXTEXTENDED", "CHR", "STARTS_WITH", "INITCAP", "MD5", "TO_HEX", "RDB_ROUTE_BLOCK", "RDB_ROUTE_POINT", "RDB_SHARD_OF", "QUOTE_LITERAL",
+    "SPLIT_PART", "SUBSTRING_INDEX", "TRANSLATE", "ASCII", "CHR", "STARTS_WITH", "INITCAP", "MD5", "TO_HEX", "RDB_ROUTE_BLOCK", "RDB_ROUTE_POINT", "RDB_SHARD_OF", "QUOTE_LITERAL",
     "FORMAT", "REGEXP_REPLACE", "CEIL", "CEILING", "FLOOR", "SIGN", "POWER", "POW", "SQRT", "CBRT", "EXP", "LN",
     "LOG", "LOG10", "PI", "DEGREES", "RADIANS", "RANDOM", "DIV", "GCD", "LCM", "WIDTH_BUCKET", "FACTORIAL", "JUSTIFY_HOURS", "JUSTIFY_DAYS", "JUSTIFY_INTERVAL", "MAKE_DATE", "MAKE_TIMESTAMP", "HOST", "ABBREV", "TSVECTOR_TO_ARRAY", "SETWEIGHT",
     "TO_TIMESTAMP", "TO_DATE", "TO_CHAR", "AGE", "ENCODE", "DECODE", "JSON_BUILD_OBJECT", "JSONB_BUILD_OBJECT",
@@ -517,8 +515,6 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "SUBSTRING_INDEX" => (SubstringIndex, &[3]),
         "TRANSLATE" => (Translate, &[3]),
         "ASCII" => (Ascii, &[1]),
-        "HASHTEXT" => (HashText, &[1]),
-        "HASHTEXTEXTENDED" => (HashTextExtended, &[2]),
         "CHR" => (Chr, &[1]),
         "STARTS_WITH" => (StartsWith, &[2]),
         "PG_INPUT_IS_VALID" => (PgInputIsValid, &[2]),
@@ -779,7 +775,7 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
             let types: Vec<DbType> = args.iter().map(crate::core::rql::expr::static_type).collect();
             more::answers(index, &types)
         }
-        Strpos | Ascii | HashText | JsonbArrayLength | NumNonnulls | NumNulls | Cardinality | WidthBucket | VectorDims => DbType::I32,
+        Strpos | Ascii | JsonbArrayLength | NumNonnulls | NumNulls | Cardinality | WidthBucket | VectorDims => DbType::I32,
         L2Distance | CosineDistance | InnerProduct | NegativeInnerProduct | L1Distance | VectorNorm => DbType::F64,
         Knn | SearchMatch => DbType::BOOL,
         SearchScore => DbType::F64,
@@ -794,7 +790,7 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
         RdbRegtype => DbType::STRING,
         TickText => DbType::STRING,
         TickFloor => first(),
-        RdbRouteBlock | RdbShardOf | HashTextExtended => DbType::I64,
+        RdbRouteBlock | RdbShardOf => DbType::I64,
         Ceil | Floor | Sign | Sqrt => {
             if first() == DbType::DECIMAL {
                 DbType::DECIMAL
@@ -2105,8 +2101,6 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                     .collect(),
             )
         }
-        HashText => int_value(hash_bytes(s(0).as_bytes(), 0) as i32 as i64),
-        HashTextExtended => int_value(hash_bytes(s(0).as_bytes(), int_of(&args[1], "the seed")? as u64) as i64),
         Ascii => int_value(s(0).chars().next().map_or(0, |c| c as i64)),
         Chr => {
             let code = int_of(&args[0], "the code")?;
