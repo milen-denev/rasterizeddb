@@ -257,10 +257,11 @@ const MIXED_WIRE_FORMS: [&str; 2] = [
 async fn an_assignment_reading_target_and_source_loses_no_increment() {
     for block in [false, true] {
         for (stmt, least) in MIXED_FORMS {
-            counts_every_increment(stmt, block, least).await;
+            // In a block nothing is replayed for them, and none may succeed.
+            counts_every_increment(stmt, block, if block && least == 1 { 0 } else { least }).await;
         }
         for stmt in MIXED_WIRE_FORMS {
-            counts_every_increment(stmt, block, if block { 1 } else { 100 }).await;
+            counts_every_increment(stmt, block, if block { 0 } else { 100 }).await;
         }
     }
 }

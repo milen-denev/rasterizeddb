@@ -108,7 +108,7 @@ fn good(sql: &str, answer: &[u8]) {
 }
 
 async fn run(c: &mut TcpClient, sql: &str) {
-    let answer = tokio::time::timeout(ANSWER_LIMIT, c.send(sql.as_bytes()))
+    let answer = tokio::time::timeout(ANSWER_LIMIT, c.send_borrowed(sql.as_bytes()))
         .await
         .unwrap_or_else(|_| panic!("no answer: {}", &sql[..sql.len().min(80)]))
         .expect("an answer");
