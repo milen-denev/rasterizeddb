@@ -72,6 +72,8 @@ pub use learned_write::RUNS as LEARNED_WRITE_RUNS;
 mod owner_tests;
 #[cfg(test)]
 mod roles_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
+mod advisory_lock_tests;
 #[cfg(test)]
 mod schema_view_tests;
 #[cfg(test)]
@@ -3841,6 +3843,9 @@ struct Savepoint {
     /// How many DDL steps the block had registered when this was set
     /// (`database::block_ddl`): `ROLLBACK TO` undoes the ones after.
     ddl_steps: usize,
+    /// Where it stands among the block's advisory locks (`advisory`):
+    /// `ROLLBACK TO` lets go of the ones taken after.
+    advisory: usize,
 }
 
 /// An open `BEGIN` block.
@@ -8177,6 +8182,11 @@ where
             // time one moves. A statement that fails pays one allocation.
             Box::pin(database.block_ddl_abort(t.id)).await;
             t.abort_now();
+            state.advisory.end_block();
+        } else if let Some(savepoint) = t.savepoints.last() {
+            // The advisory locks taken since the savepoint are not kept that
+            // long: nothing is undone with them.
+            state.advisory.rollback_to(savepoint.advisory);
         }
     }
     // The planning paths report every failure as a syntax error; a pattern the
@@ -9158,6 +9168,7 @@ where
     let cancel = {
         let mut base = crate::core::cancel::StatementCancel::new(deadline)
             .with_lock_timeout(state.lock_timeout_ms.unwrap_or(0))
+            .with_owner_cell(state.advisory.begin_statement(database, state.transaction.as_ref().map(|t| t.id)))
             .with_reserved(state.text_room);
         if let Some(bytes) = state.statement_memory {
             base = base.with_memory_budget(bytes);
@@ -9376,6 +9387,9 @@ where
             }
         }))
         .await;
+    // The statement's commit is seen by everyone: the advisory locks it took
+    // for itself go, before its client hears.
+    state.advisory.end_statement(state.transaction.is_some());
     // O's scope has ended, so its locks are released: now the reply's end.
     if let Some(hold) = signal.held_reply() {
         let held = std::mem::take(&mut *hold.lock());
@@ -11735,11 +11749,11 @@ where
         None => {}
     }
     if let Some(call) = advisory::call(stmt) {
-        let value = match call {
-            Ok(call) => advisory::run(&state.advisory, database.id, call, state.transaction.is_some()).await,
-            Err(e) => Err(e),
+        let call = match call {
+            Ok(call) => call,
+            Err(message) => return fail_statement(state, stream, "42883", &message).await,
         };
-        return match value {
+        return match Box::pin(advisory::run(&state.advisory, database, call)).await {
             Ok(value) => {
                 let answer = advisory::shape(stmt)
                     .unwrap_or_default()
@@ -11748,7 +11762,8 @@ where
                     .replacen("SELECT 1 ", &format!("SELECT {value} "), 1);
                 Box::pin(execute_single_statement_unscoped(database, state, stream, &answer, result_formats, omit_description)).await
             }
-            Err(message) => fail_statement(state, stream, "42883", &message).await,
+            // The wait's own end: a deadlock, a timeout, a cancel.
+            Err(message) => fail_statement(state, stream, sqlstate_for(&message), &message).await,
         };
     }
     // A table this block has dropped is gone to the block (its drop runs at
@@ -15812,6 +15827,7 @@ fn open_block(
         database: database.clone(),
         owner: crate::core::mvcc::owner::OwnerRelease::for_root(&database.row_locks, id),
     });
+    state.advisory.block_opened(database, id);
 }
 
 /// Whether `sql` is a schema change that runs in an implicit block of its
@@ -16401,17 +16417,35 @@ where
         }
         // A part that only read: committed as a read-only block is, with no
         // disk write, and answered so (`or_commit_read_only`). One that
-        // holds a row lock (SELECT … FOR UPDATE) keeps it to the outcome,
-        // and one with notifications keeps those: both are prepared.
+        // holds a row lock (SELECT … FOR UPDATE) or an advisory lock keeps
+        // it to the outcome, and one with notifications keeps those: both are prepared.
         if or_commit_read_only
             && notifies.is_empty()
             && !database.transactions.wrote_family(t.id)
             && !database.row_locks.txn_holds_rows(t.id)
+            && !state.advisory.holds_xact()
         {
             match commit_block(database, state, t).await {
                 Ok(()) => send_command_complete(stream, "COMMIT READ ONLY").await?,
                 Err((code, message)) => send_error_response(stream, code, &message).await?,
             }
+            return Ok(Some(true));
+        }
+        // The block's advisory locks go to the prepared transaction, which
+        // holds them to its outcome (`advisory::prepared`). One the session
+        // holds too cannot be split between them: refused, as in PostgreSQL.
+        let kept = if state.advisory.holds_both_levels() {
+            Err(("55000", "cannot PREPARE while holding both session-level and transaction-level locks on the same object".to_string()))
+        } else {
+            advisory::prepared::keep(database, t.id, &state.advisory)
+                .map_err(|e| ("58030", format!("the transaction's advisory locks could not be kept for its outcome: {e}")))
+        };
+        if let Err((code, message)) = kept {
+            database.block_ddl_abort(t.id).await;
+            database.abort_transaction(t.id);
+            t.owner.release();
+            state.advisory.end_block();
+            send_error_response(stream, code, &message).await?;
             return Ok(Some(true));
         }
         // The block's notifications wait for its outcome: sent by COMMIT
@@ -16426,7 +16460,7 @@ where
             database.block_ddl_abort(t.id).await;
             database.abort_transaction(t.id);
             t.owner.release();
-            state.advisory.end_block();
+            advisory::prepared::release(database, t.id);
             send_error_response(stream, "58030", &format!("the transaction's notifications could not be kept for its outcome: {e}")).await?;
             return Ok(Some(true));
         }
@@ -16435,14 +16469,13 @@ where
             database.block_ddl_abort(t.id).await;
             database.abort_transaction(t.id);
             t.owner.release();
-            state.advisory.end_block();
+            advisory::prepared::release(database, t.id);
             let (code, msg) = fail(e);
             send_error_response(stream, &code, &msg).await?;
             return Ok(Some(true));
         }
         database.block_ddl_commit(t.id).await;
         t.owner.release();
-        state.advisory.end_block();
         send_command_complete(stream, "PREPARE TRANSACTION").await?;
         return Ok(Some(true));
     }
@@ -16452,7 +16485,8 @@ where
         return Ok(Some(true));
     }
     match database.finish_prepared(&gid, kind == 1) {
-        Ok(()) => {
+        Ok(tx) => {
+            advisory::prepared::release(database, tx);
             let held = prepared_notes::take(database, &gid);
             if kind == 1
                 && let Some((pid, notes)) = held
@@ -16727,6 +16761,11 @@ where
                 t.abort_unless_aborted(database);
                 t.owner.release();
                 state.advisory.end_block();
+                // `AND CHAIN` begins the next block after a failed one too:
+                // without it the client's next statements autocommitted.
+                if let Some((level, read_only)) = chain_into {
+                    open_block(database, state, level, read_only);
+                }
                 send_command_complete(stream, "ROLLBACK").await?;
             }
             Some(t) => {
@@ -16926,6 +16965,7 @@ where
                     id,
                     synchronous_commit: established_with,
                     ddl_steps: database.block_ddl_len(t.id),
+                    advisory: state.advisory.mark(),
                 });
                 send_command_complete(stream, "SAVEPOINT").await?;
             }
@@ -16983,6 +17023,8 @@ where
                         restore_sync = Some(t.savepoints[index].synchronous_commit);
                         let target = t.savepoints[index].id;
                         database.transactions.rollback_savepoint(target);
+                        let advisory = t.savepoints[index].advisory;
+                        state.advisory.rollback_to(advisory);
                         t.savepoints.truncate(index);
 
                         let parent = t.savepoints.last().map(|sp| sp.id).unwrap_or(t.id);
@@ -16993,6 +17035,7 @@ where
                             // Re-established at the value just restored.
                             synchronous_commit: restore_sync.flatten(),
                             ddl_steps,
+                            advisory,
                         });
 
                         // The block is usable again: rolling back to a savepoint
