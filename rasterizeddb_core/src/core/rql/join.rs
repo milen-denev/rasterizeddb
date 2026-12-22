@@ -3098,6 +3098,8 @@ pub fn parse_from_clause(from_clause: &str) -> Result<Vec<RelationRef>, String> 
                 return Err(format!("JOIN of '{}' is missing its ON condition", table));
             }
             (Some(kind), Some(on)) => {
+                // `(a.x, a.y) = (b.x, b.y)`: a condition for each pair.
+                let on = crate::core::tokenizer::predicate_rewrite::expand_row_value_comparisons(&on)?;
                 let (l, r, extra) = split_on_condition(&on)?;
                 Some(RawJoin {
                     kind,
