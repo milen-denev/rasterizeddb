@@ -2076,6 +2076,8 @@ async fn build(
                 for (position, field) in fields.into_iter().enumerate() {
                     // A column is nullable exactly when it has a companion
                     // recording that, which is the same test the writer uses.
+                    // A NOT NULL domain's column has none, and PostgreSQL
+                    // calls it not nullable too.
                     let flag = crate::core::rql::nullable::flag_column_name(&field.name);
                     let companion = schema.fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&flag));
                     let column = typed.iter().find(|c| c.name == field.name);
@@ -2085,7 +2087,7 @@ async fn build(
                         Some(c) => types.described(c.type_oid, c.typmod),
                         None => column_info(field, schema).described(),
                     };
-                    let nullable = companion || user_type.is_some_and(|c| !c.not_null);
+                    let nullable = companion;
                     let identity = crate::core::rql::column_default::identity_of(&field.name, &schema.defaults).map(|k| match k {
                         crate::core::rql::column_default::IdentityKind::Always => "ALWAYS",
                         _ => "BY DEFAULT",

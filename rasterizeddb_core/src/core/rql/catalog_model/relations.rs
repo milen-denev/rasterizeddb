@@ -632,7 +632,9 @@ pub(super) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     push(format!("{NS_PUBLIC}_{}_{}_not_null", rel.oid, c.attnum), format!("{} IS NOT NULL", c.name));
                 }
             }
-            for (_, _, name, expression) in model.domain_checks() {
+            // Shown to the domain's owner, whom no catalogue here records: to
+            // a superuser alone.
+            for (_, _, name, expression) in model.domain_checks().filter(|_| model.viewer.is_none()) {
                 push(name.to_string(), format!("(({}))", expression.trim()));
             }
             rows

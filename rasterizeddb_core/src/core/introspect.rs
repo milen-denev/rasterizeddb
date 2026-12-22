@@ -2377,7 +2377,19 @@ async fn columns(database: &Arc<Database>, name: &str) -> Result<Vec<Row>, Strin
 
 /// A view's columns, as its query describes them. What only a stored column
 /// has (a size, an offset, a key, a default) is zero, no or empty.
-async fn view_columns(database: &Arc<Database>, view: &crate::core::rql::views::ViewDef) -> Result<Vec<Row>, String> {
+///
+/// Boxed as `dyn … + Send`: describing the query reaches the executor, which
+/// answers this statement, so the future would contain itself and its `Send`
+/// could not be proven.
+fn view_columns(
+    database: &Arc<Database>,
+    view: &crate::core::rql::views::ViewDef,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<Row>, String>> + Send>> {
+    let (database, view) = (database.clone(), view.clone());
+    Box::pin(async move { described_columns(&database, &view).await })
+}
+
+async fn described_columns(database: &Arc<Database>, view: &crate::core::rql::views::ViewDef) -> Result<Vec<Row>, String> {
     use crate::core::rql::catalog_model;
     let types = catalog_model::UserTypes::load(database, None).await;
     let described = catalog_model::view_columns(database, std::slice::from_ref(view), &types).await;

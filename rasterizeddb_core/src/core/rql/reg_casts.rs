@@ -892,16 +892,21 @@ fn rewrite_literals(
                 crate::core::rql::catalog_model::regclass_oid(&name).to_string()
             }
         } else if kind.starts_with("regproc") {
-            if text.trim().parse::<i64>().is_ok() {
+            let cast_on = next.strip_prefix("::").map(str::trim_start).is_some_and(|t| crate::core::sql_scan::starts_with_keyword(t, "oid"));
+            let wants_oid = cast_on || compared_with_an_oid(sql, span_start, end);
+            // No function, which is oid 0 and prints as `-`.
+            let none = matches!(text.trim(), "-" | "0");
+            if !none && text.trim().parse::<i64>().is_ok() {
                 // An oid; what it names is `pg_proc`'s to say.
                 continue;
             }
-            let Some(name) = function_name(&text).filter(|n| pg_catalog_function(n) || user_function(n)) else {
+            let name = function_name(&text).unwrap_or_default();
+            if !none && !pg_catalog_function(&name) && !user_function(&name) {
                 return Err(("42883", format!("function \"{}\" does not exist", text.trim())));
-            };
-            let cast_on = next.strip_prefix("::").map(str::trim_start).is_some_and(|t| crate::core::sql_scan::starts_with_keyword(t, "oid"));
-            let wants_oid = cast_on || compared_with_an_oid(sql, span_start, end);
-            if wants_oid && !cast_on && !user_function(&name) {
+            }
+            if none {
+                if wants_oid { "0".to_string() } else { "'-'".to_string() }
+            } else if wants_oid && !cast_on && !user_function(&name) {
                 // `aggfnoid = 'sum'::regproc`: no row here holds the oid of
                 // a built-in function.
                 "NULL".to_string()
@@ -1039,13 +1044,13 @@ async fn relation_oid(
     tx: Option<TxId>,
     indexes: &mut Option<Vec<(String, String)>>,
 ) -> Option<i64> {
-    use crate::core::rql::{catalog_model, catalog_views, sequence_catalog};
+    use crate::core::rql::{catalog_model, catalog_views, sequence_catalog, views};
     if name.is_empty() {
         return None;
     }
     let named = database.schema_view(name).is_some()
         || database.is_partitioned(name)
-        || database.views.contains(name)
+        || matches!(Box::pin(views::lookup(database, name, tx)).await, Ok(Some(_)))
         || database.declared_partitions.contains(name)
         || catalog_views::is_catalog_view(&format!("information_schema.{name}"))
         || Box::pin(sequence_catalog::exists(database, name, tx)).await;
@@ -1445,6 +1450,9 @@ mod tests {
         assert_eq!(ok("SELECT 1 WHERE typinput = 'array_in'::regproc"), "SELECT 1 WHERE typinput = 'array_in'");
         assert_eq!(ok("SELECT 1 WHERE p.oid = 'add_vat'::regproc"), "SELECT 1 WHERE p.oid = __pg_reg_routine_oid('add_vat')");
         assert_eq!(run("SELECT 'nosuch'::regproc").unwrap_err().0, "42883");
+        // No function, which was refused as one called `-`.
+        assert_eq!(ok("SELECT 1 WHERE oprcode <> '-'::regproc"), "SELECT 1 WHERE oprcode <> '-'");
+        assert_eq!(ok("SELECT '-'::regproc::oid"), "SELECT 0 AS oid");
     }
 
     #[test]

@@ -438,7 +438,8 @@ fn type_display(oid: i64) -> Option<String> {
         );
     }
     rows.iter()
-        .find(|b| b.5 == oid)
+        // A type with no array type has 0 there, which is no type.
+        .find(|b| b.5 != 0 && b.5 == oid)
         .and_then(|b| type_display(b.0))
         .map(|e| format!("{e}[]"))
 }
@@ -946,7 +947,6 @@ impl Model {
     }
 }
 
-/// The oid a name has, as every catalogue view gives it.
 /// A publication's oid.
 pub fn publication_oid(name: &str) -> i64 {
     oid_of(&format!("publication:{name}"))
@@ -1163,7 +1163,6 @@ fn collation_of(type_oid: i64) -> i64 {
     }
 }
 
-/// A table's live columns in order, numbered from one.
 /// What [`column_origins`] reads of a column: its number, name and declared
 /// type, as [`table_columns`] gives them.
 #[derive(Debug, Clone, PartialEq)]
@@ -4131,6 +4130,8 @@ mod tests {
 
     #[test]
     fn format_type_writes_modifiers_as_postgresql_does() {
+        // Oid 0 is no type; it was `vector[]`, a type with no array type.
+        assert_eq!(format_type(0, None), None);
         assert_eq!(
             format_type(1043, Some(24)).as_deref(),
             Some("character varying(20)")
