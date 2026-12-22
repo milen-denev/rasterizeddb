@@ -1313,6 +1313,36 @@ Accepted sockets get TCP keepalive (on Linux: first probe after 60 s idle,
 then every 15 s, dead after 4 unanswered), so a peer that vanished without
 closing its socket stops holding a slot.
 
+## Large results are sent while they are read
+
+A plain `SELECT` over the PostgreSQL protocol starts sending rows once its scan
+has gathered 4 MiB of them. The first rows arrive sooner, and the server holds
+a few chunks of the result instead of all of it. A smaller result is sent
+after the scan, as before.
+
+A read is sent this way only when nothing is left to do to its rows after the
+scan:
+
+- it reads one table, and that table has no partitions;
+- it has no `ORDER BY`, `LIMIT`, `DISTINCT`, aggregate, window function,
+  computed column or row lock.
+
+Every other result, and every result over the native, MySQL and SQL Server
+protocols, is gathered whole before it is sent.
+
+Things to know:
+
+- **An error can follow rows.** A fault met late in the scan is reported after
+  some rows were sent, as PostgreSQL does. A client must treat the rows of a
+  statement that ended in an error as incomplete.
+- **A slow client does not hold the table.** When a chunk waits a second for
+  the client, or a writer waits for the table, the scan stops sending and
+  gathers the rest in memory. A client that reads slowly can therefore still
+  make the server hold most of a large result; read it with `LIMIT` and a key
+  range if that matters.
+- **To turn it off,** start the server with `RDB_RESULT_STREAMING=0` in its
+  environment.
+
 ## Authentication and encrypted transport
 
 ```
