@@ -24,6 +24,9 @@
 //! referenced: its DELETE here would take or blank the rows that reference
 //! it. The job's row in `pg_rdb_analytics_jobs` says how many stay.
 //!
+//! With replication one node's job settles, the one that is told to
+//! ([`SETTLE_HERE`]); its rows travel as any others.
+//!
 //! What is not carried to the settled side: keys (a settled row's id may be
 //! given to a new row) and JSON columns (a table with one is refused). A
 //! column added to the table is added to the settled side by the next move.
@@ -572,8 +575,17 @@ impl Choice {
         }
         children.sort();
         children.dedup();
-        let by_key = !key.is_empty() && reads_more && set.is_empty();
-        if !free.is_empty() {
+        // A peer runs the DELETE against its own rows: by the rule, it took
+        // one that had come to meet it there and was never settled here.
+        let replicating = database.replication.is_active();
+        if replicating && key.is_empty() {
+            return Err(refuse(
+                "0A000",
+                format!("the rows of \"{name}\" are not settled: with replication a move names its rows by a key, and it has none"),
+            ));
+        }
+        let by_key = !key.is_empty() && (replicating || reads_more && set.is_empty());
+        if replicating || !free.is_empty() {
             free.insert_str(0, &set);
         }
         Ok(Choice { key, children, itself, free, by_key })
@@ -825,6 +837,11 @@ pub(super) async fn listed(database: &Arc<Database>, tx: Option<TxId>) -> Vec<St
     rows.into_iter().filter_map(|row| row.into_iter().next()).collect()
 }
 
+/// Whether this node's background job settles rows while the database
+/// replicates (`analytics.settle_here`). Two nodes that settle the same row
+/// each send it to the other: it was on the settled side twice.
+pub(crate) static SETTLE_HERE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// One pass over the database's settling tables: each one's rows moved.
 pub(super) async fn pass(database: &Arc<Database>) {
     if !database.has_table(TABLE) {
@@ -833,6 +850,11 @@ pub(super) async fn pass(database: &Arc<Database>) {
     let Ok(tables) = dp::rows(database, &format!("SELECT tbl FROM {TABLE} ORDER BY tbl"), None).await else { return };
     for name in tables.into_iter().filter_map(|row| row.into_iter().next()) {
         let started = std::time::Instant::now();
+        if database.replication.is_active() && !SETTLE_HERE.load(std::sync::atomic::Ordering::Relaxed) {
+            let said = "nothing is settled on this node: with replication one node settles, the one where SET CONFIG analytics.settle_here = on is given";
+            analytics::said(database.id, &name, "settle", started, 0, Some(said.to_string()));
+            continue;
+        }
         let moved = move_rows(database, &name).await;
         match moved {
             Ok(Moved { rows, staying }) => {

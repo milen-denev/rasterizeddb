@@ -1,5 +1,6 @@
 //! Settling tables beside other tables: a row that another table's rows
-//! reference, whatever its foreign key does on a DELETE.
+//! reference, whatever its foreign key does on a DELETE; and on two nodes
+//! that replicate to each other.
 
 use super::correlated_subquery_tests::pg_rows;
 use super::declared_partition_statements::analytics::{move_waiting, pass_now};
@@ -146,4 +147,100 @@ async fn a_move_reads_what_the_tables_owner_may_not() {
     assert!(failed(&db, &mut s, "SELECT * FROM hidden").await.contains("42501"));
     assert_eq!(tag(&db, &mut s, "SETTLE TABLE o").await, "SETTLE 1");
     assert_eq!(column(&db, &mut s, "SELECT id FROM o ORDER BY id").await, ["2", "3"]);
+}
+
+/// A node whose replication has one peer.
+pub(super) async fn replicating(node_id: u64, bound: (std::net::TcpListener, u16), peer: (&str, u16)) -> Arc<Database> {
+    use crate::replication::config::{PeerConfig, ReplicationConfig};
+    use std::time::Duration;
+    let (socket, port) = bound;
+    let database = crate::replication::test_support::in_memory_database().await;
+    let config = ReplicationConfig {
+        node_id,
+        listen_port: port,
+        peers: vec![PeerConfig::new(peer.0, format!("127.0.0.1:{}", peer.1))],
+        listen_addr: "127.0.0.1".to_string(),
+        batch_linger: Duration::from_micros(200),
+        reconnect_base: Duration::from_millis(25),
+        reconnect_max: Duration::from_millis(200),
+        connect_timeout: Duration::from_secs(2),
+        request_timeout: Duration::from_secs(5),
+        ack_timeout: Duration::from_secs(5),
+        ..Default::default()
+    };
+    database.replication.set_config(config).expect("a valid configuration");
+    database.replication.serve_on(socket);
+    Database::start_replication(database.clone()).expect("replication should start");
+    database
+}
+
+/// Two nodes, each the other's peer: `one` and `two`.
+pub(super) async fn two_nodes() -> (Arc<Database>, Arc<Database>) {
+    use crate::replication::test_support::listener;
+    let (bound_one, bound_two) = (listener(), listener());
+    let (port_one, port_two) = (bound_one.1, bound_two.1);
+    (replicating(1, bound_one, ("two", port_two)).await, replicating(2, bound_two, ("one", port_one)).await)
+}
+
+/// Stops or starts what `first` and `second` send each other.
+pub(super) async fn paused(first: &Arc<Database>, second: &Arc<Database>, on: bool) {
+    first.replication.peer("two").expect("the first node's peer").set_paused(on);
+    second.replication.peer("one").expect("the second node's peer").set_paused(on);
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+}
+
+/// Waits until `sql` answers `want` in its first cell.
+pub(super) async fn until(db: &Arc<Database>, s: &mut Session, sql: &str, want: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        if send(db, s, sql).await.is_ok() {
+            let got = one(db, s, sql).await;
+            if got == want {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "{sql}: {got}, and not {want}");
+        }
+        assert!(std::time::Instant::now() < deadline, "{sql}: never answered");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
+/// Two nodes that settle the same rows doubled them. One settles, and its
+/// moves name the rows: a peer ran the rule against its own, and lost one
+/// that had come to meet it there.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_node_settles_for_its_peers() {
+    let (first, second) = two_nodes().await;
+    let mut s = session(&first);
+    let mut t = session(&second);
+    ok(&first, &mut s, "CREATE SETTLING TABLE carts (id BIGINT PRIMARY KEY, done BOOLEAN NOT NULL) SETTLE WHEN (done)").await;
+    ok(&first, &mut s, "INSERT INTO carts VALUES (1, true), (2, true), (3, true)").await;
+    until(&second, &mut t, "SELECT count(*) FROM carts_all", "3").await;
+    paused(&first, &second, true).await;
+    // Neither node's job was told to.
+    for (db, s) in [(&first, &mut s), (&second, &mut t)] {
+        pass_now(db).await;
+        assert!(job_error(db, s, "carts").await.contains("analytics.settle_here"));
+        assert_eq!(one(db, s, "SELECT count(*) FROM carts").await, "3");
+    }
+    ok(&second, &mut t, "INSERT INTO carts VALUES (4, true)").await;
+    assert_eq!(tag(&first, &mut s, "SETTLE TABLE carts").await, "SETTLE 3");
+    ok(&first, &mut s, "INSERT INTO carts VALUES (5, true)").await;
+    // (The setting is the process's, here both nodes'.)
+    ok(&first, &mut s, "SET CONFIG analytics.settle_here = on").await;
+    pass_now(&first).await;
+    ok(&first, &mut s, "SET CONFIG analytics.settle_here = off").await;
+    assert_eq!(job_error(&first, &mut s, "carts").await, "");
+    paused(&first, &second, false).await;
+    for (db, s) in [(&first, &mut s), (&second, &mut t)] {
+        until(db, s, "SELECT count(*) FROM carts_settled", "4").await;
+        until(db, s, "SELECT count(*) FROM carts_all", "5").await;
+        assert_eq!(column(db, s, "SELECT id FROM carts_settled ORDER BY id").await, ["1", "2", "3", "5"]);
+        assert_eq!(column(db, s, "SELECT id FROM carts").await, ["4"]);
+    }
+    // Rows with no key to be named by are not settled beside a peer.
+    ok(&first, &mut s, "CREATE SETTLING TABLE loose (v INT, done BOOLEAN) SETTLE WHEN (done)").await;
+    ok(&first, &mut s, "INSERT INTO loose VALUES (1, true)").await;
+    assert!(failed(&first, &mut s, "SETTLE TABLE loose").await.contains("0A000"));
+    assert_eq!(one(&first, &mut s, "SELECT count(*) FROM loose").await, "1");
 }

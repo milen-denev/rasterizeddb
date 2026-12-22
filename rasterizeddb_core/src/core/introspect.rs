@@ -3777,6 +3777,14 @@ const CONFIG_KEYS: &[ConfigKey] = &[
     },
     ConfigKey {
         section: "analytics",
+        key: "settle_here",
+        hot: true,
+        set_with: "SET CONFIG analytics.settle_here = on",
+        options: "on, off",
+        help: "whether this node's job moves the rows of settling tables while the database replicates: on one node only, whose moves the others receive (without replication the job always does)",
+    },
+    ConfigKey {
+        section: "analytics",
         key: "memory_mb",
         hot: true,
         set_with: "SET CONFIG analytics.memory_mb = 4096",
@@ -4137,6 +4145,10 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
             ("js", "timeout_ms") => crate::core::js::timeout_ms().to_string(),
             ("data_checksums", "verify") => if crate::core::row_checksums::verify_on() { "on" } else { "off" }.to_string(),
             ("analytics", "job_secs") => crate::pgwire::declared_partition_statements::analytics::JOB_SECS.load(Ordering::Relaxed).to_string(),
+            #[cfg(feature = "columnar")]
+            ("analytics", "settle_here") => if crate::pgwire::declared_partition_statements::settling::SETTLE_HERE.load(Ordering::Relaxed) { "on" } else { "off" }.to_string(),
+            #[cfg(not(feature = "columnar"))]
+            ("analytics", "settle_here") => "not built".to_string(),
             #[cfg(feature = "columnar")]
             ("analytics", "memory_mb") => (crate::core::columnar::exec::room::limit() >> 20).to_string(),
             #[cfg(not(feature = "columnar"))]
@@ -4728,6 +4740,12 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                     let n: u64 = v.parse().map_err(|_| format!("`{}` is not a whole number for {}", value, key))?;
                     crate::pgwire::declared_partition_statements::analytics::JOB_SECS.store(n, Ordering::Relaxed);
                     Ok(format!("{key} is now {n}"))
+                }
+                #[cfg(feature = "columnar")]
+                "settle_here" => {
+                    let on = parse_bool(v)?;
+                    crate::pgwire::declared_partition_statements::settling::SETTLE_HERE.store(on, Ordering::Relaxed);
+                    Ok(format!("{key} is now {}", if on { "on" } else { "off" }))
                 }
                 #[cfg(feature = "columnar")]
                 "memory_mb" => {
