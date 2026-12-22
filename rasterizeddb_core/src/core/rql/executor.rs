@@ -11445,11 +11445,15 @@ pub static EXTREMUM_ROWS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 ///
 /// Not an `async fn`, and boxed once: the retry loops box every attempt, and
 /// an `async fn` wrapper boxed the statement's future a second time.
+///
+/// The box hides the future's type: spelled out, the statement path nests so
+/// deep that a program that spawns a statement on an embedded database passes
+/// the compiler's default recursion limit when it proves the future `Send`.
 fn execute_attempt(
     query: QueryPurpose,
     database: Arc<Database>,
     tx: TxId,
-) -> std::pin::Pin<Box<impl std::future::Future<Output = Vec<u8>>>> {
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send>> {
     let scoped = write_reads_first(&query) && !crate::core::rql::statement_snapshot::in_write_scope();
     let attempt = execute_with_context(query, database, 0, tx);
     Box::pin(if scoped {
