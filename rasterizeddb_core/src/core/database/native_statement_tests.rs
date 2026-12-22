@@ -667,6 +667,40 @@ async fn marked(
 
 /// The header's options, and a header this server cannot read refused before
 /// anything runs, so an option a client relies on is never dropped.
+/// The session list shows a native request as its statement: no header, no
+/// cancel token, and no secret of a `KV` or `VAULT` statement, which is
+/// recognised by its first word.
+#[test]
+fn the_session_list_shows_the_statement_of_a_native_request() {
+    use crate::pgwire::native_statement_shown as shown;
+    let exec = rastcp::exec::encode("SELECT $1", &["7"], &[]).unwrap();
+    let mut wrapped = b"\x01CANCELABLE:tok-1;".to_vec();
+    wrapped.extend_from_slice(&exec);
+    for (request, text) in [
+        (&b"SELECT 1"[..], "SELECT 1"),
+        (b"\x01SIMPLE;SELECT 1; SELECT 2", "SELECT 1; SELECT 2"),
+        (b"\x01SIMPLE:cancel=tok-1,rows=10;SELECT 1", "SELECT 1"),
+        (b"\x01CANCELABLE:tok-1;SELECT 1", "SELECT 1"),
+        (b"\x01DESCRIBE;SELECT 1", "SELECT 1"),
+        (&exec, "SELECT $1"),
+        (&wrapped, "SELECT $1"),
+        (b"\x01CANCEL;tok-1", "CANCEL"),
+        (b"\x01SIMPLE:cancel=tok 1;SELECT 1", "SIMPLE"),
+        (b"\x01EXEC;broken", "EXEC"),
+    ] {
+        assert_eq!(shown(request), text, "{}", String::from_utf8_lossy(request));
+    }
+    for header in ["", "\x01SIMPLE;", "\x01SIMPLE:cancel=tok-1;", "\x01CANCELABLE:tok-1;"] {
+        for (statement, kept) in [
+            ("KV SET card 4111", "KV SET <redacted>"),
+            ("VAULT app SET pin 4111", "VAULT app SET <redacted>"),
+        ] {
+            let request = format!("{header}{statement}");
+            assert_eq!(crate::core::redact::statement(&shown(request.as_bytes())), kept, "{header:?}");
+        }
+    }
+}
+
 #[test]
 fn a_simple_query_header_is_read_or_refused() {
     use crate::pgwire::{

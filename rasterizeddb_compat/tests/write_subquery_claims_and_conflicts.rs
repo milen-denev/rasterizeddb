@@ -220,6 +220,11 @@ async fn counts_every_increment(stmt: &str, block: bool, times: u64, least: u64)
     assert_eq!(v as u64, ok + other_ok, "{stmt} (block {block}): an increment was lost or doubled");
     assert!(other_ok > 0, "{stmt}: the incrementer never ran");
     assert!(ok >= least, "{stmt} (block {block}): {ok} of {times} succeeded, {failed} failed; first {first:?}");
+    // With nobody else writing it succeeds at the first try, whatever the
+    // contended tries did.
+    assert_eq!(run(&mut c, stmt).await.expect("uncontended"), 1, "{stmt}: uncontended");
+    let after: i32 = pool.fetch_one("SELECT v FROM t WHERE id = 1").await.expect("v").get(0);
+    assert_eq!(after, v + 1, "{stmt}: uncontended");
 }
 
 const CONFLICT_FORMS: [&str; 4] = [
@@ -236,14 +241,17 @@ const CONFLICT_FORMS: [&str; 4] = [
 /// The number is how many of 100 must succeed against the tight loop. A
 /// form the row's own write cannot work out (an unqualified source column, a
 /// date, a subquery) is written under the join's snapshot: it fails with
-/// 40001 rather than lose the other session's change, so few succeed.
+/// 40001 rather than lose the other session's change. How many of those get
+/// through a loop that never pauses is chance (0 of 100 was seen on a loaded
+/// machine), so they are held to losing nothing and to succeeding once the
+/// other session stops.
 const MIXED_FORMS: [(&str, u64); 6] = [
     ("UPDATE t SET v = v + s.d FROM step s WHERE s.id = t.id", 50),
-    ("UPDATE t SET v = t.v + d FROM step s WHERE s.id = t.id", 1),
+    ("UPDATE t SET v = t.v + d FROM step s WHERE s.id = t.id", 0),
     ("UPDATE t SET v = CASE WHEN t.v >= 0 THEN t.v + s.d ELSE s.d END FROM step s WHERE s.id = t.id", 50),
     ("UPDATE t SET v = v + s.big FROM step s WHERE s.id = t.id", 50),
-    ("UPDATE t SET v = v + extract(day FROM s.day)::int FROM step s WHERE s.id = t.id", 1),
-    ("UPDATE t SET v = (SELECT t.v + s.d FROM step s WHERE s.id = t.id) WHERE id = 1", 1),
+    ("UPDATE t SET v = v + extract(day FROM s.day)::int FROM step s WHERE s.id = t.id", 0),
+    ("UPDATE t SET v = (SELECT t.v + s.d FROM step s WHERE s.id = t.id) WHERE id = 1", 0),
 ];
 
 /// The same through a source read before the write runs. In a block such a

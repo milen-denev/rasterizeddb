@@ -381,7 +381,7 @@ pub(super) async fn as_drop(database: &Arc<Database>, state: &SessionState, stmt
     }
     let loaded = load(database, state, &table).await.ok()??;
     let names: Vec<String> =
-        before(&loaded.parent, analytics::older_than(analytics::now(), &age)?).iter().map(|p| quote_ident(&p.name)).collect();
+        before(&loaded.parent, analytics::older_than(analytics::now(), &age)?).iter().map(|p| permanent(state, &p.name)).collect();
     (!names.is_empty()).then(|| format!("DROP TABLE {}", names.join(", ")))
 }
 
@@ -440,7 +440,11 @@ async fn store(database: &Arc<Database>, state: &SessionState, loaded: &Loaded, 
     for (name, value) in &pairs {
         options.set(name, value.as_deref()).map_err(|(code, m)| refuse(code, m))?;
     }
-    if let Some(e) = super::at_once_refusal(&options, &loaded.schema, &loaded.parent.name) {
+    // (Only when this statement sets it: any other setting of a table that
+    // has it already may still be changed.)
+    if pairs.iter().any(|(name, value)| name == "column_only_after" && value.is_some())
+        && let Some(e) = super::column_only_refusal(&options, &loaded.schema, &loaded.parent.name)
+    {
         return Err(e);
     }
     // Refused now, not at the next row that needs a partition.

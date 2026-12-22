@@ -448,18 +448,13 @@ fn expand_tokens(sql: &str, toks: &[Tok<'_>], spans: &[std::ops::Range<usize>]) 
         Some(named) => named,
         None => match time_columns(list).into_iter().next() {
             Some(first) => first,
-            None if settings.is_empty() => {
-                crate::core::notice::push(
-                    "NOTICE",
-                    "00000",
-                    "the table has no timestamptz, timestamp or date column: it is a columnar table that is not partitioned by time",
-                );
-                return Ok(format!("{head} USING columnar"));
-            }
+            // Made without one it was a table with no partitions, whose
+            // retention could never be set, and a notice said so.
             None => {
                 return Err(refusal(
                     "42P16",
-                    format!("parameter \"{}\" needs a timestamptz, timestamp or date column to go by, and the table has none", settings[0].0),
+                    "an analytics table is partitioned by time, and this one has no timestamptz, timestamp or date column: \
+                     declare its time as one of those, or use CREATE TABLE … USING columnar for a table with no partitions",
                 ));
             }
         },
@@ -901,10 +896,11 @@ mod tests {
             ok("create analytics table if not exists m (id int, d date, t timestamp) with (time_column = 't')"),
             "CREATE table if not exists m (id int, d date, t timestamp) PARTITION BY RANGE (\"t\") USING columnar WITH (analytics = true)"
         );
-        assert_eq!(ok("CREATE ANALYTICS TABLE m (a int, d date[])"), "CREATE TABLE m (a int, d date[]) USING columnar");
         assert!(expand("CREATE TABLE analytics (a int)").is_none());
         for (bad, code) in [
             ("CREATE ANALYTICS TABLE m (a int) WITH (retention = '1 day')", "42P16"),
+            ("CREATE ANALYTICS TABLE m (ts bigint, v int)", "42P16"),
+            ("CREATE ANALYTICS TABLE m (a int, d date[])", "42P16"),
             ("CREATE ANALYTICS TABLE m (t date) WITH (retention = 'soon')", "22007"),
             ("CREATE ANALYTICS TABLE m (t date) WITH (retention = '-1 day')", "22023"),
             ("CREATE ANALYTICS TABLE m (t date) WITH (compression = 'zstd')", "0A000"),

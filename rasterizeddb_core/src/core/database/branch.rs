@@ -1887,6 +1887,11 @@ pub fn is_recorded_ddl(stmt: &str) -> bool {
     if stmt.contains(crate::pgwire::KEYMAP_TABLE_NAME) {
         return false;
     }
+    // Nor is a change of a session's temporary table, which has its real
+    // name here (`temp_tables::rewrite_ddl`).
+    if stmt.contains(crate::core::rql::cte::TEMP_TABLE_PREFIX) {
+        return false;
+    }
     !matches!(
         second.as_str(),
         "DATABASE" | "BRANCH" | "ROLE" | "USER" | "TEMP" | "TEMPORARY" | "GROUP"

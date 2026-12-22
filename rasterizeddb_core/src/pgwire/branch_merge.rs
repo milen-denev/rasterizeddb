@@ -121,13 +121,10 @@ impl Internal {
         Self { database, state }
     }
 
-    /// Boxed: a client's statement can be a merge, whose statements run here,
-    /// so as an `async fn` the future would hold itself and its `Send` could
-    /// not be proven.
-    fn run<'a>(
-        &'a mut self,
-        sql: &'a str,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Said, String>> + Send + 'a>> {
+    /// Named by its type: a statement may end in a merge, which runs
+    /// statements, and written as an `async fn` the compiler walked that
+    /// circle in the connection's type until its limit (E0275).
+    fn run<'a>(&'a mut self, sql: &'a str) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Said, String>> + Send + 'a>> {
         Box::pin(async move {
             let state = &mut self.state;
             state.message_us = crate::core::statement_clock::wall_us();

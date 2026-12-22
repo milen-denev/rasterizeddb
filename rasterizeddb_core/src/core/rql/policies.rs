@@ -545,16 +545,23 @@ fn aliased_rows(ctx: &Context, r: &crate::core::rql::lock_set::RelationRef, alia
 /// The rows of the table `r` names that `pred` admits, by their key, as a
 /// condition on the relation `qualifier`.
 fn key_in_policy(ctx: &Context, r: &crate::core::rql::lock_set::RelationRef, qualifier: &str, pred: &str) -> Result<String, Refusal> {
-    let key = ctx
-        .database
-        .schema_view(&r.name)
-        .and_then(|view| crate::core::rql::triggers::key_columns(view.schema()))
-        .ok_or_else(|| {
-            ("0A000", format!("table \"{}\" needs a primary key for this statement under row-level security", r.name))
-        })?;
+    let view = ctx.database.schema_view(&r.name);
+    let key = view.as_ref().and_then(|view| crate::core::rql::triggers::key_columns(view.schema())).ok_or_else(|| {
+        ("0A000", format!("table \"{}\" needs a primary key for this statement under row-level security", r.name))
+    })?;
     let quote = crate::core::rql::views::quote_ident;
-    let own: Vec<String> = key.iter().map(|k| format!("{qualifier}.{}", quote(k))).collect();
-    let read: Vec<String> = key.iter().map(|k| quote(k)).collect();
+    // The values a subquery answers are not compared with these types'
+    // columns ("subquery returned a STRING value that cannot be compared"):
+    // both sides are read as text, which is one text for each value.
+    let as_text = |k: &str| {
+        use crate::core::db_type::DbType as D;
+        view.as_ref().and_then(|view| view.schema().fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(k))).is_some_and(|f| {
+            matches!(f.db_type, D::BYTEA | D::BIT | D::VARBIT | D::ARRAY | D::ARRAYOF(_)) || crate::core::rql::pg_functions::is_range(&f.db_type)
+        })
+    };
+    let named = |k: &str, column: String| if as_text(k) { format!("CAST({column} AS text)") } else { column };
+    let own: Vec<String> = key.iter().map(|k| named(k, format!("{qualifier}.{}", quote(k)))).collect();
+    let read: Vec<String> = key.iter().map(|k| named(k, quote(k))).collect();
     let own = if own.len() == 1 { own[0].clone() } else { format!("({})", own.join(", ")) };
     Ok(format!("{own} IN (SELECT {} FROM {} WHERE {pred})", read.join(", "), quote(&r.name)))
 }
@@ -654,7 +661,7 @@ pub async fn governed(database: &Arc<Database>, rows: &[AclRow], table: &str, tx
     if !rows.iter().any(|r| r.privilege == RLS) {
         return false;
     }
-    match partition_parents(database, tx).await {
+    match parents_of(database, tx, [table]).await {
         Ok(parents) => !governing(rows, &parents, table).is_empty(),
         Err(_) => true,
     }
@@ -757,6 +764,29 @@ async fn partition_parents(database: &Arc<Database>, tx: Option<TxId>) -> Result
     Ok(out)
 }
 
+/// [`partition_parents`] as transaction `tx` reads them and, when one of
+/// `names` is a table that is no partition there, as committed too. A block
+/// that keeps one snapshot does not see a partition made since, by another
+/// session or beside itself (an analytics table's, for a new week), and yet
+/// writes to it: its rows were held to no policy.
+async fn parents_of<'a>(
+    database: &Arc<Database>,
+    tx: Option<TxId>,
+    names: impl IntoIterator<Item = &'a str>,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let mut parents = partition_parents(database, tx).await?;
+    let unknown = |name: &str| {
+        let name = name.to_ascii_lowercase();
+        !parents.contains_key(&name) && database.has_table(&name)
+    };
+    if tx.is_some() && names.into_iter().any(unknown) {
+        for (name, parent) in partition_parents(database, None).await? {
+            parents.entry(name).or_insert(parent);
+        }
+    }
+    Ok(parents)
+}
+
 /// Reads what holding `stmt` to its tables' policies takes; `None` when
 /// none of them holds `actor` (no table has RLS on, or none it names, or it
 /// is exempt), the usual case, which costs one read of the cached ACL.
@@ -775,7 +805,7 @@ pub async fn context(database: &Arc<Database>, stmt: &str, actor: &Actor<'_>, tx
     if references.is_empty() {
         return Ok(None);
     }
-    let parents = partition_parents(database, tx).await.map_err(|e| ("XX000", e))?;
+    let parents = parents_of(database, tx, references.iter().map(|r| r.name.as_str())).await.map_err(|e| ("XX000", e))?;
     let mut ctx = Context {
         rows,
         policies: Vec::new(),
