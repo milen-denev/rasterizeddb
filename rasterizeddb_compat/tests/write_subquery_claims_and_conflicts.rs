@@ -232,13 +232,18 @@ const CONFLICT_FORMS: [&str; 4] = [
 /// Assignments that read the target beside their source. Their value was
 /// worked out by the join, from the row as the join read it, and written back
 /// as a number: 501 of 800 increments kept (PostgreSQL 18 keeps all).
-const MIXED_FORMS: [&str; 6] = [
-    "UPDATE t SET v = v + s.d FROM step s WHERE s.id = t.id",
-    "UPDATE t SET v = t.v + d FROM step s WHERE s.id = t.id",
-    "UPDATE t SET v = CASE WHEN t.v >= 0 THEN t.v + s.d ELSE s.d END FROM step s WHERE s.id = t.id",
-    "UPDATE t SET v = v + s.big FROM step s WHERE s.id = t.id",
-    "UPDATE t SET v = v + extract(day FROM s.day)::int FROM step s WHERE s.id = t.id",
-    "UPDATE t SET v = (SELECT t.v + s.d FROM step s WHERE s.id = t.id) WHERE id = 1",
+///
+/// The number is how many of the 200 must succeed against the tight loop. A
+/// form the row's own write cannot work out (an unqualified source column, a
+/// date, a subquery) is written under the join's snapshot: it fails with
+/// 40001 rather than lose the other session's change, so few succeed.
+const MIXED_FORMS: [(&str, u64); 6] = [
+    ("UPDATE t SET v = v + s.d FROM step s WHERE s.id = t.id", 100),
+    ("UPDATE t SET v = t.v + d FROM step s WHERE s.id = t.id", 1),
+    ("UPDATE t SET v = CASE WHEN t.v >= 0 THEN t.v + s.d ELSE s.d END FROM step s WHERE s.id = t.id", 100),
+    ("UPDATE t SET v = v + s.big FROM step s WHERE s.id = t.id", 100),
+    ("UPDATE t SET v = v + extract(day FROM s.day)::int FROM step s WHERE s.id = t.id", 1),
+    ("UPDATE t SET v = (SELECT t.v + s.d FROM step s WHERE s.id = t.id) WHERE id = 1", 1),
 ];
 
 /// The same through a source read before the write runs. In a block such a
@@ -251,8 +256,8 @@ const MIXED_WIRE_FORMS: [&str; 2] = [
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn an_assignment_reading_target_and_source_loses_no_increment() {
     for block in [false, true] {
-        for stmt in MIXED_FORMS {
-            counts_every_increment(stmt, block, 100).await;
+        for (stmt, least) in MIXED_FORMS {
+            counts_every_increment(stmt, block, least).await;
         }
         for stmt in MIXED_WIRE_FORMS {
             counts_every_increment(stmt, block, if block { 1 } else { 100 }).await;
