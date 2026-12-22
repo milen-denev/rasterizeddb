@@ -79,6 +79,10 @@
 - **`rdb-shard move-tenant --online` and `split --online` no longer stop on an updated row.** A row changed during the copy could be put on the destination before its old version was taken off: `duplicate key value violates unique constraint`, and the move was undone. Nothing was lost; it had to be run again.
 - **A computed `bytea` can be compared in a `WHERE`**: `k = decode('01', 'hex')`, `substring(k from 1 for 4) = $1`. It was refused.
 
+### Preview: columnar tables
+
+- **`CREATE TABLE … USING columnar` and `USING column_only`, `CREATE ANALYTICS TABLE`, and `.crdb` files** (`EXPORT CRDB`, `IMPORT CRDB`, `COPY … (FORMAT crdb)`): rows stored a column at a time and compressed, for reports over many rows. New in this release and a preview: behaviour may change, and they should not hold the only copy of important data yet. **Read the known faults at the top of [Columnar tables](docs/columnar-tables.md) before you use an analytics table**; two of them lose rows without an error. Fixes are planned for 1.2.10. Ordinary tables are not affected.
+
 ## 1.2.8 (2026-12-16)
 
 A release that ends six silent wrong answers, one of them in every server release since 1.0.0: `ROLLBACK TO SAVEPOINT` could discard another session's rows. It also brings what the Stalwart mail server's search and message storage need, aggregates and rankings that no longer read more than they must, writes that wait for fewer disk syncs, and most of the functions PostgreSQL has and this engine did not.

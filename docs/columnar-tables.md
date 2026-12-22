@@ -1,4 +1,22 @@
-# Columnar tables
+# Columnar tables (preview)
+
+> **Preview.** Columnar, column-only and analytics tables are new in 1.2.9, and their behaviour may
+> change between releases. Do not keep the only copy of important data in them yet. Known faults in
+> 1.2.9, to be fixed in 1.2.10:
+>
+> - **Never create a temporary table with the name of an analytics table.** Dropping the temporary
+>   table as a superuser drops the permanent table's partitions, with no error.
+> - **`EXPORT CRDB … DRAIN` of an analytics table with a primary key** loses updates that commit while
+>   it runs. Stop the writers first, or export without `DRAIN`.
+> - **A read during a load that creates partitions** can count only part of the load's rows. Have the
+>   partitions made before the load.
+> - **Upserts of several rows into an analytics table with a primary key** can hang when the rows span
+>   two partitions and one is being created. Keep each statement to one partition, and set a
+>   `statement_timeout`.
+> - **`IMPORT CRDB` into and `EXPORT CRDB` from an analytics table** need a superuser.
+> - **`IMPORT CRDB … ONCE` goes by the table's name as written**: `"Bill"` and `bill` count as two
+>   tables, and so do a table and its partition. Always write the parent's name the same way.
+> - **`LOCK TABLE` on an analytics table** does not stop writers.
 
 A columnar table stores its rows a column at a time, compressed, in groups of up to 122,880
 rows. Queries that read a few columns of many rows (sums, counts, `GROUP BY`, time ranges,

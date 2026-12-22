@@ -193,7 +193,7 @@ foreach (var change in await admin.SlotChangesAsync("search_index", consume: tru
 Every call has a synchronous twin without the `Async` (`admin.Tables()`, `kv.Set(…)`,
 `sessions.TryGet(id)`), which sends with blocking I/O on the calling thread.
 
-### `.crdb` files
+### `.crdb` files (preview)
 
 `connection.Admin.ExportCrdbAsync(table, path, new RasterizedDbCrdbExport { Drain = true })` writes a
 table's rows to a compressed columnar file, and `ImportCrdbAsync(table, path, new
