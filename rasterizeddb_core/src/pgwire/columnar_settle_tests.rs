@@ -1,6 +1,6 @@
 //! Settling tables beside other tables: a row that another table's rows
-//! reference, whatever its foreign key does on a DELETE; and on two nodes
-//! that replicate to each other.
+//! reference, whatever its foreign key does on a DELETE; on two nodes that
+//! replicate to each other; and altered.
 
 use super::correlated_subquery_tests::pg_rows;
 use super::declared_partition_statements::analytics::{move_waiting, pass_now};
@@ -243,4 +243,91 @@ async fn one_node_settles_for_its_peers() {
     ok(&first, &mut s, "INSERT INTO loose VALUES (1, true)").await;
     assert!(failed(&first, &mut s, "SETTLE TABLE loose").await.contains("0A000"));
     assert_eq!(one(&first, &mut s, "SELECT count(*) FROM loose").await, "1");
+}
+
+/// What an ALTER does to a view's column, and to a settling table's. A view
+/// went on over whatever had the name next, and settled rows read NULL.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_column_a_view_or_a_settled_row_has_is_not_changed_under_it() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE vt (id INT PRIMARY KEY, a INT, b INT, c TEXT, d INT)",
+        "INSERT INTO vt VALUES (1, 10, 20, 'x', 5)",
+        "CREATE VIEW v1 AS SELECT id, sum(a) AS total FROM vt GROUP BY id",
+        "CREATE MATERIALIZED VIEW m1 AS SELECT x.b FROM vt x",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, code, says) in [
+        ("ALTER TABLE vt RENAME COLUMN a TO aa", "0A000", "v1"),
+        ("ALTER TABLE vt RENAME a TO aa", "0A000", "v1"),
+        ("ALTER TABLE vt ALTER COLUMN a TYPE BIGINT", "0A000", "cannot alter type of a column used by a view or rule"),
+        ("ALTER TABLE vt ALTER a SET DATA TYPE BIGINT", "0A000", "cannot alter type of a column used by a view or rule"),
+        ("ALTER TABLE vt DROP COLUMN a", "2BP01", "cannot drop column a of table vt because other objects depend on it"),
+        ("ALTER TABLE vt DROP COLUMN d, DROP COLUMN b", "2BP01", "materialized view m1 depends on column b of table vt"),
+        ("ALTER TABLE vt DROP COLUMN a CASCADE", "0A000", "v1"),
+    ] {
+        let e = failed(&db, &mut s, sql).await;
+        assert!(e.contains(code) && e.contains(says), "{sql}: {e}");
+    }
+    // A column no view names, and one that is not there.
+    ok(&db, &mut s, "ALTER TABLE vt RENAME COLUMN c TO label").await;
+    ok(&db, &mut s, "ALTER TABLE vt ALTER COLUMN d TYPE BIGINT").await;
+    ok(&db, &mut s, "ALTER TABLE vt DROP COLUMN d, DROP COLUMN IF EXISTS nope").await;
+    assert!(failed(&db, &mut s, "ALTER TABLE vt DROP COLUMN nope").await.contains("42703"));
+    assert_eq!(one(&db, &mut s, "SELECT total FROM v1").await, "10");
+    ok(&db, &mut s, "DROP VIEW v1").await;
+    ok(&db, &mut s, "ALTER TABLE vt RENAME COLUMN a TO aa").await;
+
+    for sql in [
+        "CREATE SETTLING TABLE carts (id INT PRIMARY KEY, done BOOLEAN NOT NULL, v INT) SETTLE WHEN (done)",
+        "INSERT INTO carts VALUES (1, true, 1), (2, false, 2)",
+        "SETTLE TABLE carts",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for sql in [
+        "ALTER TABLE carts RENAME COLUMN v TO w",
+        "ALTER TABLE carts DROP COLUMN v",
+        "ALTER TABLE carts ALTER COLUMN v TYPE BIGINT",
+        "ALTER TABLE carts ADD COLUMN n INT DEFAULT 7",
+        "ALTER TABLE carts ADD COLUMN n INT GENERATED ALWAYS AS (v + 1) STORED",
+        "ALTER TABLE carts ADD COLUMN doc JSONB",
+        "ALTER TABLE carts ADD COLUMN n INT, DROP COLUMN v",
+    ] {
+        let e = failed(&db, &mut s, sql).await;
+        assert!(e.contains("0A000") && e.contains("settling table"), "{sql}: {e}");
+    }
+    // What the settled side follows, and what does not concern it.
+    for sql in [
+        "ALTER TABLE carts ADD COLUMN n INT",
+        "ALTER TABLE carts ALTER COLUMN v SET DEFAULT 3",
+        "ALTER TABLE carts ADD CONSTRAINT v_up CHECK (v > 0)",
+        "INSERT INTO carts VALUES (3, true, 3, 33)",
+        "SETTLE TABLE carts",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(column(&db, &mut s, "SELECT v FROM carts_all ORDER BY id").await, ["1", "2", "3"]);
+    assert_eq!(column(&db, &mut s, "SELECT n FROM carts_all WHERE n IS NOT NULL").await, ["33"]);
+}
+
+/// The same of a partitioned table, whose ALTER is carried to its
+/// partitions before the tables' own guards are asked.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partitioned_tables_column_is_not_changed_under_a_view() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE ANALYTICS TABLE hits (ts TIMESTAMPTZ NOT NULL, n INT, m INT) WITH (partition_interval = '1 month')",
+        "INSERT INTO hits VALUES ('2026-01-05 10:00:00+00', 1, 2), ('2026-02-05 10:00:00+00', 3, 4)",
+        "CREATE VIEW per AS SELECT sum(n) AS total FROM hits",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, code) in [("ALTER TABLE hits RENAME COLUMN n TO k", "0A000"), ("ALTER TABLE hits DROP COLUMN n", "2BP01")] {
+        assert!(failed(&db, &mut s, sql).await.contains(code), "{sql}");
+    }
+    assert_eq!(one(&db, &mut s, "SELECT total FROM per").await, "4");
 }

@@ -142,7 +142,12 @@ pub(in crate::pgwire) async fn statement<S>(database: &Arc<Database>, state: &mu
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let Some(parsed) = parse(stmt) else { return Ok(None) };
+    let Some(parsed) = parse(stmt) else {
+        return match alter_refusal(database, state, stmt).await {
+            Some((code, message)) => fail_statement(state, stream, &code, &message).await.map(Some),
+            None => Ok(None),
+        };
+    };
     match work(database, state, parsed).await? {
         Ok(tag) => send_command_complete(stream, &tag).await,
         Err((code, message)) if state.transaction.is_some() => fail_statement(state, stream, &code, &message).await,
@@ -395,6 +400,46 @@ async fn drop_table(database: &Arc<Database>, state: &mut SessionState, name: &s
         }
     }
     Ok(Ok("DROP TABLE".to_string()))
+}
+
+/// Why `stmt` may not run: an `ALTER TABLE` of a settling table that its
+/// settled side does not follow. A move adds a column there and does nothing
+/// else: over a renamed column, a dropped or a retyped one, or a new one with
+/// a value of its own, the settled rows read NULL.
+async fn alter_refusal(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<Failure> {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
+    use crate::core::rql::views::TableDdl;
+    if !crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "ALTER") || !database.has_table(TABLE) {
+        return None;
+    }
+    let Some(TableDdl::Alter { name, rename_to: None }) = crate::core::rql::views::table_ddl(stmt) else { return None };
+    let name = name.to_ascii_lowercase();
+    let text = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
+    let actions = parse_alter_table_actions(&crate::core::sql_scan::fold_core_statement(&text)).ok()?;
+    let found = entry(database, &name, state.current_tx()).await.ok()??;
+    // (Whoever may not change the table is told that.)
+    if state.role_rights() && privilege_statements::check(database, state, stmt).await.is_some() {
+        return None;
+    }
+    let what = actions.iter().find_map(|a| match &a.action {
+        AlterAction::RenameColumn { .. } => Some("RENAME COLUMN"),
+        AlterAction::DropColumn { .. } => Some("DROP COLUMN"),
+        AlterAction::AlterColumn { detail, .. } if detail.trim_start().get(..4).is_some_and(|d| d.eq_ignore_ascii_case("TYPE")) => {
+            Some("ALTER COLUMN TYPE")
+        }
+        AlterAction::AddColumn { default: Some(value), .. } if !value.trim().eq_ignore_ascii_case("NULL") => Some("ADD COLUMN with a DEFAULT"),
+        AlterAction::AddColumn { generated: Some(_), .. } => Some("ADD COLUMN of a generated column"),
+        AlterAction::AddColumn { nullable: false, .. } => Some("ADD COLUMN of a NOT NULL column"),
+        AlterAction::AddColumn { json: true, .. } | AlterAction::AddColumn { db_type: DbType::JSONB | DbType::JSONTEXT, .. } => {
+            Some("ADD COLUMN of a JSON column")
+        }
+        _ => None,
+    })?;
+    Some(refuse(
+        "0A000",
+        format!("{what} on settling table \"{name}\" is not supported yet: its settled rows, in \"{}\", would not follow it", found.settled),
+    ))
 }
 
 /// `rule` with every `now()` (and what else names the current time) as the
