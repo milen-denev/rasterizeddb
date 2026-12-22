@@ -463,6 +463,32 @@ fn own_rows(ctx: &Context, r: &crate::core::rql::lock_set::RelationRef, alias: &
     Ok(requalified(pred, &r.name, alias))
 }
 
+/// `pred`, the policies of the table `r` names, as a condition on the rows of
+/// a write to it alone under `alias`: the policy itself, tested on each row.
+/// Where a subquery of it uses the alias as a name of its own, the row's
+/// columns written under that alias would be read there (`m.team = m.team`),
+/// so its rows are named by key instead.
+fn aliased_rows(ctx: &Context, r: &crate::core::rql::lock_set::RelationRef, alias: &str, pred: String) -> Result<String, Refusal> {
+    use crate::core::rql::lock_set::{tokens_spanned, word_text, Tok};
+    let names = |text: &str| -> Vec<String> {
+        tokens_spanned(text)
+            .0
+            .iter()
+            .filter_map(|t| match t {
+                Tok::Word { text, quoted } => Some(word_text(text, *quoted)),
+                _ => None,
+            })
+            .collect()
+    };
+    if crate::core::sql_scan::contains_ignore_ascii_case(&pred, b"SELECT") {
+        let own = names(alias);
+        if names(&pred).iter().any(|n| own.iter().any(|a| a.eq_ignore_ascii_case(n))) {
+            return key_in_policy(ctx, r, alias, &pred);
+        }
+    }
+    Ok(requalified(pred, &r.name, alias))
+}
+
 /// The rows of the table `r` names that `pred` admits, by their key, as a
 /// condition on the relation `qualifier`.
 fn key_in_policy(ctx: &Context, r: &crate::core::rql::lock_set::RelationRef, qualifier: &str, pred: &str) -> Result<String, Refusal> {
@@ -537,10 +563,11 @@ pub async fn governed(database: &Arc<Database>, rows: &[AclRow], table: &str, tx
 }
 
 /// What an `UPDATE` or a `DELETE` (without its `RETURNING`) writes: the
-/// target as written, alias included, the name its columns go by, the
-/// `FROM` or `USING` list it is joined to, and its `SET` list.
+/// target as a `FROM` item, alias included, without `ONLY` and `*`, the name
+/// its columns go by, the `FROM` or `USING` list it is joined to, and its
+/// `SET` list.
 pub(crate) struct WriteTarget<'a> {
-    pub text: &'a str,
+    pub text: String,
     pub qualifier: String,
     pub joined: Option<&'a str>,
     pub set: &'a str,
@@ -571,14 +598,19 @@ pub(crate) fn write_target(head: &str) -> Option<WriteTarget<'_>> {
     } else {
         return None;
     };
-    let joined = joined.map(|at| {
-        let list = &head[at..condition];
-        list[list.find(char::is_whitespace).unwrap_or(list.len())..].trim()
-    });
+    // Past the keyword by its length: `FROM(SELECT …) s` has no space.
+    let keyword = if verb.eq_ignore_ascii_case("UPDATE") { "FROM".len() } else { "USING".len() };
+    let joined = joined.map(|at| head[at + keyword..condition].trim());
     let text = text.trim();
     let (toks, spans) = crate::core::rql::lock_set::tokens_spanned(text);
     let last = toks.iter().rposition(|t| matches!(t, crate::core::rql::lock_set::Tok::Word { .. }))?;
-    Some(WriteTarget { text, qualifier: text[spans[last].clone()].to_string(), joined, set })
+    let only = matches!(toks.as_slice(), [first, crate::core::rql::lock_set::Tok::Word { .. }, ..] if crate::core::rql::lock_set::is_kw(first, "ONLY"));
+    let start = if only { spans[1].start } else { 0 };
+    let item = match toks.iter().position(|t| matches!(t, crate::core::rql::lock_set::Tok::Punct('*'))) {
+        Some(star) => format!("{}{}", &text[start..spans[star].start], &text[spans[star].end..]),
+        None => text[start..].to_string(),
+    };
+    Some(WriteTarget { text: item, qualifier: text[spans[last].clone()].to_string(), joined, set })
 }
 
 /// The table whose row-level security governs `table`: its own when it has
@@ -768,13 +800,13 @@ fn rewrite_within(
                 let select = predicate(&policies, rows, actor, "SELECT", false);
                 pred = format!("{pred} AND {select}");
                 let pred = hold(&governed_by, pred)?;
-                // Beside another relation, or under an alias, the policy's
-                // own column names would be ambiguous or unknown: its rows
-                // are named by their key instead.
+                // Beside another relation the policy's own column names
+                // would be ambiguous: its rows are named by their key
+                // instead. Under an alias they are written by it.
                 let written = crate::core::rql::lexer_ir::returning_split(stmt).map(|(h, _)| h).unwrap_or(stmt);
                 append = Some(match write_target(written) {
                     Some(target) if target.joined.is_some() => key_in_policy(ctx, r, &target.qualifier, &pred)?,
-                    Some(target) if r.aliased => own_rows(ctx, r, &target.qualifier, pred)?,
+                    Some(target) if r.aliased => aliased_rows(ctx, r, &target.qualifier, pred)?,
                     _ => pred,
                 });
                 if head == "UPDATE" {
