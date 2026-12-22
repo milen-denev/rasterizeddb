@@ -8,7 +8,8 @@
 //! ```
 //!
 //! It makes and drops the database `studio_live_other` and the table
-//! `studio_live_shared` in both.
+//! `studio_live_shared` in both, and on a native trust login the role
+//! `studio_live_role` and the table `studio_live_role_table`.
 
 mod common;
 
@@ -46,6 +47,38 @@ fn servers() -> Vec<(&'static str, String, Flavor)> {
             }
         })
         .collect()
+}
+
+/// A native trust login runs as the profile's user. One that names nobody is
+/// refused most pages as soon as the database has a role.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_native_trust_login_is_the_profiles_user() {
+    use rdb_studio::model::NativeLogin;
+    let Ok(url) = std::env::var("RDB_STUDIO_TEST_RDB") else { return eprintln!("skipped: no server") };
+    let profile = common::profile(&url, Flavor::Rasterized);
+    if profile.login != NativeLogin::Trust || profile.user.is_empty() {
+        return eprintln!("skipped: not a native trust login");
+    }
+    let first = connected(&url, Flavor::Rasterized).await;
+    let _ = first.session.as_ref().unwrap().query("DROP ROLE studio_live_role").await;
+    sql(&first, "CREATE ROLE studio_live_role LOGIN PASSWORD 'not used'").await;
+    let table = "studio_live_role_table";
+    sql(&first, &format!("DROP TABLE IF EXISTS {table}")).await;
+    sql(&first, &format!("CREATE TABLE {table} (id BIGINT PRIMARY KEY, label TEXT)")).await;
+    sql(&first, &format!("INSERT INTO {table} VALUES (1, 'a'), (2, 'b'), (3, 'c')")).await;
+
+    let mut studio = connected(&url, Flavor::Rasterized).await;
+    let who = sql(&studio, "SELECT current_user AS who").await;
+    assert_eq!(who.value(0, "who"), Some(profile.user.as_str()));
+    send(&mut studio, Message::SelectTable(table.into())).await;
+    assert_eq!(studio.columns_error, None);
+    assert_eq!((studio.columns.len(), studio.data.rows.len()), (2, 3), "{:?}", studio.status);
+    send(&mut studio, Message::SelectTab(Tab::Sessions)).await;
+    let own = studio.monitor.snapshot.as_ref().unwrap().sessions.iter().find(|s| s.own).cloned();
+    assert_eq!(own.map(|s| s.role).as_deref(), Some(profile.user.as_str()));
+
+    sql(&studio, &format!("DROP TABLE {table}")).await;
+    sql(&studio, "DROP ROLE studio_live_role").await;
 }
 
 /// Two databases with a table of the same name: after the switch nothing of

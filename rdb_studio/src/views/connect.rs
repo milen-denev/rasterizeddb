@@ -236,9 +236,14 @@ fn note(studio: &Studio, native: bool) -> Element<'static, Message> {
                 lines.push((theme::TEXT_DIM, "Logs in as the system user this console runs as."))
             }
             NativeLogin::Peer => lines.push((theme::WARN, "Peer login needs a unix socket as the host.")),
-            NativeLogin::Trust => {
-                lines.push((theme::TEXT_DIM, "No login: only for a server that asks for none."))
-            }
+            NativeLogin::Trust if form.user.trim().is_empty() => lines.push((
+                theme::WARN,
+                "No role named: once the database has roles, such a login sees only what everybody may.",
+            )),
+            NativeLogin::Trust => lines.push((
+                theme::TEXT_DIM,
+                "The server takes the user's name without a password: only for one that asks for none.",
+            )),
         }
     }
     if lines.is_empty() {

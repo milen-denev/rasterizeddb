@@ -263,21 +263,24 @@ async fn connect_native(profile: Connection) -> Result<Session, String> {
         ..Options::default()
     };
 
-    let connected = tokio::time::timeout(
-        NATIVE_CONNECT_TIMEOUT,
-        rasterizeddb_client::Client::connect(&address, options(wanted)),
-    )
-    .await;
+    // Under trust nobody proves who they are, but the role still has to be
+    // named: a trust login that names none is no administrator once the
+    // database has roles, and most of the console's pages are refused to it.
+    let user = profile.user.trim();
+    let open = async |options: Options| {
+        if profile.login == NativeLogin::Trust && !user.is_empty() {
+            rasterizeddb_client::Client::connect_as_role(&address, options, user).await
+        } else {
+            rasterizeddb_client::Client::connect(&address, options).await
+        }
+    };
+    let connected = tokio::time::timeout(NATIVE_CONNECT_TIMEOUT, open(options(wanted))).await;
     // A server from before database selection over native refuses a login
     // naming one. It serves its default database there, which will do when
     // that is the profile's: checked against what it says it serves below.
     let (connected, unselected) = match connected {
         Ok(Err(e)) if wanted.is_some() && e.may_predate_database_selection() => (
-            tokio::time::timeout(
-                NATIVE_CONNECT_TIMEOUT,
-                rasterizeddb_client::Client::connect(&address, options(None)),
-            )
-            .await,
+            tokio::time::timeout(NATIVE_CONNECT_TIMEOUT, open(options(None))).await,
             true,
         ),
         other => (other, false),
