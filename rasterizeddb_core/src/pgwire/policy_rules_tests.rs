@@ -509,6 +509,11 @@ async fn a_triggered_write_goes_to_the_table_named() {
     assert_eq!(ok(&db, &mut s, "SELECT id FROM tk").await, 3);
     assert_eq!(ok(&db, &mut s, "SELECT id FROM public.tk").await, 2);
     assert_eq!(ok(&db, &mut s, "SELECT id FROM public.tk WHERE (id = 1 AND v = 102) OR (id = 4 AND v = 104)").await, 2);
+    // The temporary table is still what its bare name reads.
+    ok(&db, &mut s, "INSERT INTO public.tk SELECT id + 10, v FROM tk").await;
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM public.tk WHERE id > 10 AND v = 107").await, 3);
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM tk").await, 3);
+    ok(&db, &mut s, "DELETE FROM public.tk WHERE id > 10").await;
     // No trigger for the event: run again as an ordinary statement.
     all(&db, &mut s, &["DROP TRIGGER d ON tk", "DELETE FROM public.tk WHERE id = 4"]).await;
     assert_eq!(ok(&db, &mut s, "SELECT id FROM tk").await, 3);
