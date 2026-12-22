@@ -134,6 +134,10 @@ pub(super) async fn query_as_caller(
     sql: &str,
     result_formats: &[i16],
 ) -> io::Result<Result<Rows, String>> {
+    // DDL where a query stands (`COPY (…)`, `EXECUTE … INTO`).
+    if let Some((_, message)) = Box::pin(policy_paths::ddl_refusal(database, state, sql)).await {
+        return Ok(Err(message));
+    }
     let client_text = state.role_rights();
     query_held(database, state, sql, result_formats, client_text).await
 }
@@ -1449,7 +1453,11 @@ async fn applies(
         Ok(text) => text,
         Err(e) => return Ok(Err(e)),
     };
-    Ok(match Box::pin(value_of(database, state, &format!("CASE WHEN {text} THEN TRUE ELSE FALSE END"))).await? {
+    // Its author's text, as the body is, whatever wrote the row.
+    let around = policy_paths::enter_body(state);
+    let asked = Box::pin(value_of(database, state, &format!("CASE WHEN {text} THEN TRUE ELSE FALSE END"))).await;
+    policy_paths::leave_body(state, around);
+    Ok(match asked? {
         Ok(v) => Ok(v.as_deref() == Some("t")),
         Err(e) => Err(e),
     })

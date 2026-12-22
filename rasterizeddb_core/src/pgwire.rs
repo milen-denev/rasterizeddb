@@ -12185,8 +12185,8 @@ where
         };
     }
     // Table DDL checked against views, sequences and triggers
-    // (`catalog_guards`).
-    if !state.view_internal && catalog_guards(database, state, stream, stmt).await? {
+    // (`catalog_guards`), a routine body's as the client's own.
+    if (!state.view_internal || policy_paths::body_table_ddl(state, stmt)) && catalog_guards(database, state, stream, stmt).await? {
         return Ok(());
     }
     // A PL/pgSQL function with more to its body than a RETURN, called with

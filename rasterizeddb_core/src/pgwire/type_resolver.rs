@@ -99,15 +99,18 @@ fn data_rows(bytes: &[u8]) -> Vec<Vec<Option<String>>> {
 
 /// `sql`'s rows as text, run through this session's own statement path (as
 /// `view_statements::run_internal` runs one): the catalogue views sqlx
-/// reads are the session's, not the executor's.
+/// reads are the session's, not the executor's. The query is known by a few
+/// of its words only, so a client may have written the rest: held to its
+/// role.
 async fn session_rows(
     database: &Arc<Database>,
     state: &mut SessionState,
     sql: &str,
 ) -> io::Result<Result<Vec<Vec<Option<String>>>, String>> {
     let mut sink = std::io::Cursor::new(Vec::<u8>::new());
+    let client_text = state.role_rights();
     let was_internal = std::mem::replace(&mut state.view_internal, true);
-    let was_client = std::mem::replace(&mut state.client_text, false);
+    let was_client = std::mem::replace(&mut state.client_text, client_text);
     let was_capturing = std::mem::replace(&mut state.native_capture, false);
     let kept_result = state.native_result.take();
     let ran = internal_run(Box::pin(execute_single_statement(database, state, &mut sink, sql, &[], true))).await;

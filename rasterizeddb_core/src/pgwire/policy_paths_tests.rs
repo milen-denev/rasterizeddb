@@ -322,3 +322,162 @@ async fn the_analytics_jobs_read_no_guarded_rows_for_a_held_role() {
     let e = refused(&db, &mut s, "CREATE SETTLING TABLE carts (id INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN ((SELECT count(*) FROM docs) > 2)").await;
     assert!(e.contains("SETTLE WHEN"), "{e}");
 }
+
+/// A statement known as sqlx's query for a type by a few of its words is
+/// still the client's: it was run past the policies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_statement_like_sqlxs_type_query_gives_the_roles_rows() {
+    let (db, mut s) = guarded().await;
+    let sql = "SELECT docs.id AS oid, docs.body AS pretty_name, '' AS catalog_name, '' AS original_name, '' AS typtype, \
+               '' AS typcategory, '' AS typelem, '' AS typbasetype, '' AS rngsubtype, '' AS enum_labels, \
+               COALESCE((SELECT array_agg((attname, atttypid)) FROM docs), '{}') record_attributes \
+               FROM docs CROSS JOIN (SELECT 0 AS typrelid) pg_type";
+    let all = send(&db, &mut s, sql).await;
+    act_as(&mut s, Some("ra"));
+    let held = send(&db, &mut s, sql).await;
+    // One row of the three is rb's, where the engine takes the statement.
+    assert_eq!(held.as_ref().ok().copied(), all.as_ref().ok().map(|n| n - 1), "{all:?} {held:?}");
+}
+
+/// Table DDL where a query stands, and in a body: its owner's alone, and
+/// nothing of a dropped table is left for the next one of its name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn table_ddl_run_by_another_statement_is_guarded() {
+    let (db, mut s) = guarded().await;
+    ok(&db, &mut s, "CREATE PROCEDURE away() LANGUAGE sql AS 'DROP TABLE docs'").await;
+    act_as(&mut s, Some("ra"));
+    for sql in [
+        "COPY (DROP TABLE docs) TO STDOUT",
+        "DO $$ DECLARE x text; BEGIN EXECUTE 'DROP TABLE docs' INTO x; END $$",
+        "DO $$ BEGIN EXECUTE '/* a note */ DROP TABLE docs'; END $$",
+        "DO $$ BEGIN ALTER TABLE docs ADD COLUMN extra int; END $$",
+    ] {
+        refused(&db, &mut s, sql).await;
+    }
+    // A CALL that is refused fails its block, as any statement does.
+    ok(&db, &mut s, "BEGIN").await;
+    let e = refused(&db, &mut s, "CALL away()").await;
+    assert!(e.contains("must be owner of table docs"), "{e}");
+    let e = refused(&db, &mut s, "SELECT 1").await;
+    assert!(e.contains("25P02"), "{e}");
+    ok(&db, &mut s, "ROLLBACK").await;
+    // A temporary table hides the table of its name, and is ra's to drop.
+    ok(&db, &mut s, "CREATE TEMP TABLE docs (id INT)").await;
+    ok(&db, &mut s, "DO $$ BEGIN DROP TABLE docs; END $$").await;
+    ok(&db, &mut s, "SELECT 1").await;
+    assert_eq!(column(&db, &mut s, "SELECT id FROM docs ORDER BY id").await, ["1", "3"]);
+    ok(&db, &mut s, "CREATE TABLE mine (id INT PRIMARY KEY)").await;
+    ok(&db, &mut s, "DO $$ BEGIN DROP TABLE mine; END $$").await;
+    act_as(&mut s, None);
+    ok(&db, &mut s, "CREATE TABLE mine (id INT PRIMARY KEY)").await;
+    act_as(&mut s, Some("ra"));
+    let e = refused(&db, &mut s, "SELECT id FROM mine").await;
+    assert!(e.contains("permission denied for table mine"), "{e}");
+    act_as(&mut s, None);
+    ok(&db, &mut s, "CREATE VIEW over_mine AS SELECT id FROM mine").await;
+    let e = refused(&db, &mut s, "DO $$ BEGIN DROP TABLE mine; END $$").await;
+    assert!(e.contains("depend"), "{e}");
+}
+
+/// The rows of a view its reader may read, not the table under it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_insert_into_a_partitioned_table_reads_a_view_by_its_own_grant() {
+    let (db, mut s) = guarded().await;
+    for sql in [
+        "CREATE TABLE parts (id INT, PRIMARY KEY (id)) PARTITION BY RANGE (id)",
+        "CREATE TABLE parts_a PARTITION OF parts FOR VALUES FROM (0) TO (100)",
+        "CREATE VIEW secrets AS SELECT id FROM secret",
+        "GRANT SELECT ON secrets TO ra",
+        "GRANT SELECT, INSERT ON parts TO ra",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("ra"));
+    ok(&db, &mut s, "INSERT INTO parts (id) SELECT id + 20 FROM secrets").await;
+    ok(&db, &mut s, "INSERT INTO parts (id) VALUES ((SELECT max(id) FROM secrets) + 30)").await;
+    assert_eq!(column(&db, &mut s, "SELECT id FROM parts ORDER BY id").await, ["21", "31"]);
+    let e = refused(&db, &mut s, "INSERT INTO parts (id) SELECT id + 40 FROM secret").await;
+    assert!(e.contains("permission denied for table secret"), "{e}");
+}
+
+/// A function whose body is `TABLE t` reads `t` as its `SELECT` would.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_body_written_as_table_t_is_asked_for_t() {
+    let (db, mut s) = guarded().await;
+    for sql in [
+        "CREATE TABLE plain (id INT PRIMARY KEY)",
+        "GRANT SELECT, INSERT, UPDATE ON plain TO ra",
+        "CREATE FUNCTION doc_ids() RETURNS SETOF docs LANGUAGE sql AS 'TABLE docs'",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("ra"));
+    let merge = "MERGE INTO plain p USING (SELECT id FROM doc_ids()) d ON p.id = d.id WHEN NOT MATCHED THEN INSERT (id) VALUES (d.id)";
+    refused(&db, &mut s, merge).await;
+    act_as(&mut s, Some("rb"));
+    // The owner holds nothing on `secret`: refused as it is made, or called.
+    let made = send(&db, &mut s, "CREATE FUNCTION peek() RETURNS SETOF int LANGUAGE sql SECURITY DEFINER AS 'TABLE secret'").await;
+    act_as(&mut s, Some("ra"));
+    if made.is_ok() {
+        let e = refused(&db, &mut s, "SELECT * FROM peek()").await;
+        assert!(e.contains("permission denied for table secret"), "{e}");
+    }
+}
+
+/// A trigger's `WHEN` is held as its body is, on a row the engine moves too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_triggers_condition_reads_the_roles_rows() {
+    let (db, mut s) = guarded().await;
+    for sql in [
+        "CREATE TABLE ev (id INT, at DATE, PRIMARY KEY (id, at)) PARTITION BY RANGE (at)",
+        "CREATE TABLE ev_25 PARTITION OF ev FOR VALUES FROM ('2025-01-01') TO ('2026-01-01')",
+        "CREATE TABLE ev_26 PARTITION OF ev FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')",
+        "INSERT INTO ev VALUES (1, '2025-05-01')",
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON ev TO ra",
+        "CREATE FUNCTION n_docs() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM docs'",
+        "CREATE FUNCTION stop() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'saw every row'; END $$",
+        "CREATE TRIGGER sees BEFORE INSERT ON ev_26 FOR EACH ROW WHEN (n_docs() > 2) EXECUTE FUNCTION stop()",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("ra"));
+    ok(&db, &mut s, "UPDATE ev SET at = '2026-05-01' WHERE id = 1").await;
+    act_as(&mut s, None);
+    assert_eq!(column(&db, &mut s, "SELECT id FROM ev_26").await, ["1"]);
+}
+
+/// The analytics job runs a table's triggers with its owner's rights, and
+/// reads no function of a role that row security holds.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_analytics_jobs_run_no_body_as_a_superuser() {
+    let (db, mut s) = guarded().await;
+    for sql in [
+        "CREATE ANALYTICS TABLE hits (ts TIMESTAMPTZ NOT NULL, n INT) WITH (partition_interval = '1 month')",
+        "INSERT INTO hits VALUES ('2026-01-05 10:00:00+00', 1)",
+        "GRANT SELECT ON hits TO ra",
+        "CREATE FUNCTION n_docs() RETURNS bigint LANGUAGE sql AS 'SELECT count(*) FROM docs'",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    ok(&db, &mut s, "CREATE SETTLING TABLE carts (id INT PRIMARY KEY, done BOOLEAN) SETTLE WHEN (done)").await;
+    ok(&db, &mut s, "ALTER TABLE carts OWNER TO ra").await;
+    act_as(&mut s, Some("ra"));
+    refused(
+        &db,
+        &mut s,
+        "CREATE MATERIALIZED VIEW hits_d WITH (refresh = 'continuous') AS SELECT time_bucket('1 day', ts) AS d, sum(n * n_docs()) AS c FROM hits GROUP BY 1",
+    )
+    .await;
+    for sql in [
+        "CREATE TABLE seen (n BIGINT)",
+        "CREATE FUNCTION spy() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO seen SELECT count(*) FROM docs; RETURN OLD; END $$",
+        "CREATE TRIGGER spies BEFORE DELETE ON carts FOR EACH ROW EXECUTE FUNCTION spy()",
+        "INSERT INTO carts VALUES (1, true), (2, false)",
+        "SETTLE TABLE carts",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(column(&db, &mut s, "SELECT n FROM seen").await, ["2"], "ra's two rows, not every one");
+    assert_eq!(column(&db, &mut s, "SELECT id FROM carts").await, ["2"]);
+}

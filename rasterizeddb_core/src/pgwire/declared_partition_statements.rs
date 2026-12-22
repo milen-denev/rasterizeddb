@@ -1990,8 +1990,13 @@ async fn route_insert(
         }
         InsertSource::Query(span) => {
             // The client's query: its rows are held to its role here, since
-            // the statements made below carry values only.
-            let found = match query_as_caller(database, state, &stmt[span.clone()], &[]).await? {
+            // the statements made below carry values only. Its privileges
+            // were asked before its views were put in: asked again, those
+            // of the tables under a view were the role's to hold.
+            let was = std::mem::replace(&mut state.partition_internal, true);
+            let ran = query_as_caller(database, state, &stmt[span.clone()], &[]).await;
+            state.partition_internal = was;
+            let found = match ran? {
                 Ok(found) => found,
                 Err(e) => return Ok(Err(engine(e))),
             };
@@ -2055,7 +2060,11 @@ async fn route_insert(
         for client in [true, false] {
             let part: Vec<usize> = (0..asked.len()).filter(|n| asked[*n].2 == client).collect();
             let expressions: Vec<(String, &str)> = part.iter().map(|n| (asked[*n].1.clone(), cast)).collect();
-            match evaluate(database, state, &expressions, client).await? {
+            // (Its privileges were asked already, as a query's above.)
+            let was = std::mem::replace(&mut state.partition_internal, true);
+            let ran = evaluate(database, state, &expressions, client).await;
+            state.partition_internal = was;
+            match ran? {
                 Ok(found) => part.into_iter().zip(found).for_each(|(n, value)| values[n] = value),
                 Err(e) => return Ok(Err(e)),
             }

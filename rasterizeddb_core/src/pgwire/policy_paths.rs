@@ -46,6 +46,8 @@ pub(super) async fn held_refusal(database: &Arc<Database>, state: &SessionState,
             }
             Err(refusal) => return Some(refusal),
         }
+        // A body's `TABLE t` as the SELECT it is.
+        text = crate::core::sql_scan::statement_shorthands(&text).into_owned();
         match policies::context(database, &text, &actor, tx).await {
             Ok(None) => {}
             Ok(Some(_)) => return Some(("0A000", message.to_string())),
@@ -61,9 +63,15 @@ pub(super) fn holds_a_query(expr: &str) -> bool {
     lock_set::tokens_spanned(expr).0.iter().any(|t| ["SELECT", "TABLE", "WITH"].iter().any(|w| lock_set::is_kw(t, w)))
 }
 
-/// Whether the owner of `relation` is a role the policies of what `read`
-/// names hold: for work the engine does for that owner as a superuser.
-/// Nothing is asked in a database without row security.
+/// Whether `text` calls a `CREATE FUNCTION` function (the names are read
+/// first, when nothing has yet).
+pub(super) async fn calls_a_routine(database: &Arc<Database>, text: &str) -> bool {
+    functions::may_call_a_routine(database, text).await && !functions::called_routines(database, text).is_empty()
+}
+
+/// Whether the owner of `relation` is a role held on what `read` reads
+/// ([`role_is_held`]): for work the engine does for that owner as a
+/// superuser. Nothing is asked in a database without row security.
 #[cfg_attr(not(feature = "columnar"), allow(dead_code))]
 pub(super) async fn owner_is_held(database: &Arc<Database>, relation: &str, read: &str) -> Result<bool, Refusal> {
     let rows = privileges::load_shared(database, None)
@@ -76,15 +84,65 @@ pub(super) async fn owner_is_held(database: &Arc<Database>, relation: &str, read
     if crate::auth::lookup_role_in(database, owner, None).await.is_some_and(|r| r.is_superuser) {
         return Ok(false);
     }
-    let actor = policies::Actor { role: owner, superuser: false };
-    Ok(policies::context(database, read, &actor, None).await?.is_some())
+    role_is_held(database, owner, read, None).await
+}
+
+/// Whether the policies of what `read` names hold `role`, no superuser; and,
+/// in a database with row security, whether `read` calls a `CREATE FUNCTION`
+/// function: its body can be replaced after this was asked.
+pub(super) async fn role_is_held(
+    database: &Arc<Database>,
+    role: &str,
+    read: &str,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
+) -> Result<bool, Refusal> {
+    let rows = privileges::load_shared(database, tx)
+        .await
+        .map_err(|e| ("42501", format!("permission denied: the privilege catalogue could not be read ({e})")))?;
+    if !rows.iter().any(|r| r.privilege == policies::RLS) {
+        return Ok(false);
+    }
+    if calls_a_routine(database, read).await {
+        return Ok(true);
+    }
+    let actor = policies::Actor { role, superuser: false };
+    Ok(policies::context(database, read, &actor, tx).await?.is_some())
+}
+
+/// Whether `sql` is a `DROP TABLE` or an `ALTER TABLE` in text a client
+/// wrote that another statement runs: guarded as the client's own is, or
+/// the table's owner, grants and policies outlived it for the next table of
+/// its name. Not of the session's own temporary tables, which have none.
+pub(super) fn body_table_ddl(state: &SessionState, sql: &str) -> bool {
+    state.view_internal
+        && state.client_text
+        && matches!(views::table_ddl(sql), Some(views::TableDdl::Drop { .. } | views::TableDdl::Alter { .. }))
+        && !of_own_temporaries(state, sql)
+}
+
+/// Whether the table DDL `sql` names only the session's temporary tables,
+/// by their real names.
+fn of_own_temporaries(state: &SessionState, sql: &str) -> bool {
+    let names = match views::table_ddl(sql) {
+        Some(views::TableDdl::Drop { names, .. }) => names,
+        Some(views::TableDdl::Alter { name, .. }) => vec![name],
+        _ => return false,
+    };
+    !names.is_empty() && names.iter().all(|n| state.temp_tables.iter().any(|t| t.real == *n))
 }
 
 /// The refusal of a statement another one runs for the client (a routine's
 /// body, `CALL`, `EXPLAIN ANALYZE`) when it is DDL the role may not run: the
 /// statement path asks this of a client's own statement only.
 pub(super) async fn ddl_refusal(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> Option<Refusal> {
-    if !held_role(state) {
+    let sql = crate::core::sql_scan::after_leading_comments(sql);
+    if !held_role(state) || !["CREATE", "DROP", "ALTER"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(sql, w)) {
+        return None;
+    }
+    // A temporary table is not the table whose name it hides.
+    let renamed = temp_tables::rewrite(&state.temp_tables, sql);
+    let sql = renamed.as_deref().unwrap_or(sql);
+    if of_own_temporaries(state, sql) {
         return None;
     }
     // Asked as of the client's own statement.

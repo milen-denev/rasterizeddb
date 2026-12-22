@@ -287,7 +287,7 @@ async fn check_rule(database: &Arc<Database>, state: &mut SessionState, name: &s
     // The moves ask it as a superuser: over another table, or through a
     // function, it told its author what the author may not read.
     if policy_paths::held_role(state)
-        && (policy_paths::holds_a_query(rule) || !crate::core::rql::functions::called_routines(database, rule).is_empty())
+        && (policy_paths::holds_a_query(rule) || policy_paths::calls_a_routine(database, rule).await)
     {
         return Ok(Err(refuse("0A000", "a SETTLE WHEN condition with a query or a CREATE FUNCTION function in it is a superuser's to write")));
     }
@@ -505,8 +505,26 @@ async fn move_in(
     }
     let before = format!("SELECT count(*)::text FROM {}", quote_ident(&found.settled));
     let had = counted(dp::rows(database, &before, Some(tx)).await.map_err(engine)?);
-    own.run(&format!("INSERT INTO {} ({names}) SELECT {names} FROM {} WHERE ({rule})", quote_ident(&found.settled), quote_ident(name))).await?;
-    own.run(&format!("DELETE FROM {} WHERE ({rule})", quote_ident(name))).await?;
+    // As the table's owner, no superuser unless it is one: these fire the
+    // triggers of either side, whose bodies are a client's.
+    let acl = crate::core::rql::privileges::load_shared(database, None).await.map_err(engine)?;
+    let mut job = None;
+    if let Some(owner) = crate::core::rql::privileges::owner_of(&acl, name) {
+        let superuser = crate::auth::lookup_role_in(database, owner, None).await.is_some_and(|r| r.is_superuser);
+        let as_owner = Principal { name: owner.to_string(), superuser, authenticated: true };
+        job = Some(std::mem::replace(&mut own.state.principal, as_owner));
+    }
+    own.state.system_catalog = false;
+    let mut moved =
+        own.run(&format!("INSERT INTO {} ({names}) SELECT {names} FROM {} WHERE ({rule})", quote_ident(&found.settled), quote_ident(name))).await;
+    if moved.is_ok() {
+        moved = own.run(&format!("DELETE FROM {} WHERE ({rule})", quote_ident(name))).await;
+    }
+    own.state.system_catalog = true;
+    if let Some(job) = job {
+        own.state.principal = job;
+    }
+    moved?;
     // Each row on one side: as many came as were asked for, and none is left.
     let left = counted(dp::rows(database, &count(&rule), Some(tx)).await.map_err(engine)?);
     let has = counted(dp::rows(database, &before, Some(tx)).await.map_err(engine)?);

@@ -211,8 +211,9 @@ where
             }
             policy_paths::leave_body(state, around);
             policy_paths::leave_definer(state, before);
+            // (A refusal made before a statement ran has failed no block yet.)
             if let Err(e) = ran? {
-                return send_error_response(stream, sqlstate_for(&e), &e).await;
+                return fail_statement(state, stream, sqlstate_for(&e), &e).await;
             }
             send_command_complete(stream, "CALL").await
         }

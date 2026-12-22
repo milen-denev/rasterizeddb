@@ -1441,6 +1441,8 @@ pub(super) async fn definer_refusal(database: &Arc<Database>, state: &SessionSta
                 Ok(text) => text.unwrap_or(routine.body.clone()),
                 Err((code, message)) => return Some((code, message)),
             };
+            // (`TABLE t` as the SELECT it is, or it named no relation.)
+            let body = crate::core::sql_scan::statement_shorthands(&body);
             for r in crate::core::rql::lock_set::relation_references(&body) {
                 if r.name.starts_with("__") || !relation_exists(database, &r.name, tx).await {
                     continue;

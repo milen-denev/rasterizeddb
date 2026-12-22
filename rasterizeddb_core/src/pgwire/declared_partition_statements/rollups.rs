@@ -68,6 +68,19 @@ pub(in crate::pgwire) async fn create(
     if let Some((code, message)) = Box::pin(policy_paths::held_refusal(database, state, &[query.to_string()], message)).await {
         return Ok(Err(refuse(code, message)));
     }
+    // Nor through a function, which may be given another body later.
+    if policy_paths::held_role(state) {
+        match Box::pin(policy_paths::role_is_held(database, &state.principal.name, query, state.current_tx())).await {
+            Ok(false) => {}
+            Ok(true) => {
+                return Ok(Err(refuse(
+                    "0A000",
+                    "a continuous materialized view of this role may not call a CREATE FUNCTION function in a database with row-level security",
+                )));
+            }
+            Err((code, message)) => return Ok(Err(refuse(code, message))),
+        }
+    }
     let types = match &draft.asks() {
         Some(ask) => match types_of(database, ask).await? {
             Ok(types) => types,
@@ -119,10 +132,21 @@ async fn types_of(database: &Arc<Database>, query: &str) -> io::Result<Result<Ve
     Ok(Ok(out))
 }
 
-/// The rollups over `table`.
-pub(super) async fn of(database: &Arc<Database>, table: &str) -> Result<Vec<Rollup>, Failure> {
-    let all = views::load(database, None, None).await.map_err(engine)?;
-    Ok(all.into_iter().filter_map(|v| v.rollup).filter(|r| r.source.eq_ignore_ascii_case(table)).map(|r| *r).collect())
+/// What the job reads for `rollup`, for whom it may be read.
+fn asked_of(rollup: &Rollup) -> String {
+    rollup.partial(&rollup.source, (None, None))
+}
+
+/// The rollups over `table`, and whether row-level security holds the view's
+/// owner on what each reads.
+pub(super) async fn of(database: &Arc<Database>, table: &str) -> Result<Vec<(Rollup, bool)>, Failure> {
+    let mut found = Vec::new();
+    for view in views::load(database, None, None).await.map_err(engine)? {
+        let Some(rollup) = view.rollup.filter(|r| r.source.eq_ignore_ascii_case(table)) else { continue };
+        let held = Box::pin(policy_paths::owner_is_held(database, &view.name, &asked_of(&rollup))).await.unwrap_or(true);
+        found.push((*rollup, held));
+    }
+    Ok(found)
 }
 
 /// The statement that aggregates partition `name` into the store.
@@ -147,7 +171,7 @@ fn forget(rollup: &Rollup, from: i64) -> String {
 pub(super) async fn keep(
     database: &Arc<Database>,
     own: &mut Own,
-    rollups: &[Rollup],
+    rollups: &[(Rollup, bool)],
     table: &str,
     name: &str,
 ) -> Result<(), Failure> {
@@ -158,12 +182,19 @@ pub(super) async fn keep(
     let partitions = parent.as_ref().and_then(rollups::partitions_of).unwrap_or_default();
     let Some((_, from, _)) = partitions.into_iter().find(|p| p.0 == name) else { return Ok(()) };
     let mut turns = Vec::new();
-    for r in rollups {
+    for (r, _) in rollups {
         turns.push(making(database.id, &r.store).lock_owned().await);
     }
     own.run("BEGIN").await?;
     own.run(&format!("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE", quote_ident(name))).await?;
-    for r in rollups {
+    for (r, held) in rollups {
+        // Not read again for an owner its policies hold (`refresh`): what
+        // the store has of it stays as it is.
+        if *held {
+            log::warn!("analytics: a view of {name} was not brought up to date before its retention: row-level security holds its owner");
+            own.run(&format!("UPDATE {} SET kept = true WHERE part = {from} AND NOT kept", quote_ident(&r.store))).await?;
+            continue;
+        }
         own.run(&forget(r, from)).await?;
         own.run(&insert(r, name, from, true)).await?;
     }
@@ -180,11 +211,13 @@ pub(in crate::pgwire) async fn refresh(database: &Arc<Database>, view: &ViewDef,
     let Some(rollup) = &view.rollup else { return Ok(0) };
     // Row-level security put on the source since the view was made: the job
     // reads past it, for an owner it holds.
-    let read = format!("SELECT 1 FROM {}", quote_ident(&rollup.source));
-    if Box::pin(policy_paths::owner_is_held(database, &view.name, &read)).await.map_err(|(code, message)| refuse(code, message))? {
+    if Box::pin(policy_paths::owner_is_held(database, &view.name, &asked_of(rollup))).await.map_err(|(code, message)| refuse(code, message))? {
         return Err(refuse(
             "0A000",
-            format!("\"{}\" is not refreshed: row-level security on \"{}\" holds the view's owner", view.name, rollup.source),
+            format!(
+                "\"{}\" is not refreshed: row-level security holds the view's owner on \"{}\", or may on what a function it calls reads",
+                view.name, rollup.source
+            ),
         ));
     }
     let Some(schema) = database.schema_view(&rollup.source) else { return Ok(0) };
