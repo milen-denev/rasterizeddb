@@ -465,6 +465,11 @@ fn stays_here(name: &str) -> bool {
 /// [`run_plain`], as this node's alone when `name` is a table of the
 /// statement's own ([`stays_here`]).
 async fn run_own(database: &Arc<Database>, state: &mut SessionState, name: &str, sql: &str, ddl: bool) -> io::Result<Result<String, Failure>> {
+    // A name nobody else may take (`cte::reserved_name_refusal`).
+    if ddl && state.own_tables.iter().any(|t| t == name) {
+        let ran = crate::core::rql::cte::allowing_temporaries(run_plain(database, state, sql, ddl));
+        return if stays_here(name) { crate::replication::Replication::local_only(ran).await } else { ran.await };
+    }
     if stays_here(name) {
         crate::replication::Replication::local_only(run_plain(database, state, sql, ddl)).await
     } else {
@@ -670,9 +675,9 @@ impl CopyIn {
     pub(in crate::pgwire) async fn begin(database: &Arc<Database>, state: &mut SessionState) -> io::Result<Result<CopyIn, Failure>> {
         let table = own_pieces();
         let create = format!("CREATE TABLE {} (seq INTEGER PRIMARY KEY, piece BYTEA NOT NULL)", quote_ident(&table));
-        tri!(run_own(database, state, &table, &create, true).await?);
         // The session's until it is dropped (`drop_pieces`).
         state.own_tables.push(table.clone());
+        tri!(run_own(database, state, &table, &create, true).await?);
         Ok(Ok(CopyIn { pieces: Pieces { table, next: 0, pending: Vec::new() } }))
     }
 

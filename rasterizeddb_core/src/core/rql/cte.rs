@@ -1269,6 +1269,17 @@ pub(crate) async fn allowing_temporaries<F: std::future::Future>(work: F) -> F::
     CREATING_TEMPORARY.scope((), work).await
 }
 
+/// Whether `name` is the kind a statement that reads or writes a `.crdb` file
+/// gives a table of its own: `crdb_stage_`, perhaps `p_`, and 16 hexadecimal
+/// digits. What is written to such a table is sent to no replica and no
+/// change stream, so nobody else's may be called that; any other name that
+/// begins so is a user's.
+fn is_file_stage(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("crdb_stage_") else { return false };
+    let digits = rest.strip_prefix("p_").unwrap_or(rest);
+    digits.len() == 16 && digits.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 /// Why a table may not be created under, or renamed to, `name`: the
 /// [`TEMP_TABLE_PREFIX`] is the statement temporaries', and a user table
 /// taking it was treated as one. Memory-backed storage (its rows lost at
@@ -1278,6 +1289,8 @@ pub(crate) async fn allowing_temporaries<F: std::future::Future>(work: F) -> F::
 /// for every other name, and inside [`create_temporary`] or
 /// [`allowing_temporaries`].
 ///
+/// The names of [`is_file_stage`] are refused alike.
+///
 /// The message is the one `pgwire::sqlstate_for` maps to 42939
 /// (`reserved_name`), PostgreSQL's code for a name a reserved prefix keeps
 /// out (`pg_` for schemas and roles), rather than 42602 (`invalid_name`),
@@ -1286,8 +1299,16 @@ pub fn reserved_name_refusal(name: &str) -> Option<String> {
     let reserved = name
         .get(..TEMP_TABLE_PREFIX.len())
         .is_some_and(|head| head.eq_ignore_ascii_case(TEMP_TABLE_PREFIX));
-    if !reserved || CREATING_TEMPORARY.try_with(|_| ()).is_ok() {
+    let of_a_file = is_file_stage(name);
+    if !(reserved || of_a_file) || CREATING_TEMPORARY.try_with(|_| ()).is_ok() {
         return None;
+    }
+    if of_a_file {
+        return Some(format!(
+            "table name {} is reserved: \"crdb_stage_\" with 16 hexadecimal digits after it is reserved for the \
+             temporary tables a statement materialises",
+            crate::core::value_codec::double_quoted(name)
+        ));
     }
     Some(format!(
         "table name {} is reserved: the prefix {} is reserved for the temporary tables a statement \
@@ -1783,6 +1804,71 @@ fn temp_name(cte: &str, statement: &str, index: usize) -> String {
     format!("{}{}_{}_{:x}", TEMP_TABLE_PREFIX, safe, index, hash)
 }
 
+/// What [`replace_relation_references`] expects of the next name.
+#[derive(Clone, Copy)]
+enum Reading {
+    /// Nothing: a column, a function, a keyword.
+    Other,
+    /// A relation. `target`: the table a statement writes, which is a table
+    /// whatever its `WITH` defines.
+    Relation { target: bool },
+    /// The alias of the relation just read, if it has one.
+    Alias(Named),
+}
+
+/// The relation just read, as the name looked for sees it.
+#[derive(Clone, Copy)]
+enum Named {
+    /// It is the one replaced.
+    Replaced,
+    /// Another one of that name: a table of a named schema, a function, the
+    /// table written.
+    Kept,
+    Other,
+}
+
+/// One `SELECT` of a statement: what its `FROM` calls by the name looked for.
+#[derive(Clone, Copy, Default)]
+struct NameScope {
+    /// The query around it.
+    outer: Option<usize>,
+    replaced: bool,
+    hidden: bool,
+}
+
+/// One bracket, or the statement around them all.
+struct NameLevel {
+    scope: usize,
+    outer: Option<usize>,
+    /// A query is in it, so that its `FROM` is a clause and not a word of
+    /// `EXTRACT(… FROM …)`.
+    query: bool,
+    /// In a `FROM` list, where a comma separates relations.
+    in_from: bool,
+    reading: Reading,
+}
+
+impl NameLevel {
+    /// The relation read last has no alias: it goes by its own name.
+    fn settle(&mut self, scopes: &mut [NameScope]) {
+        if let Reading::Alias(named) = self.reading {
+            match named {
+                Named::Replaced => scopes[self.scope].replaced = true,
+                Named::Kept => scopes[self.scope].hidden = true,
+                Named::Other => {}
+            }
+            self.reading = Reading::Other;
+        }
+    }
+}
+
+/// The words that end an item of a `FROM` list: none is its alias.
+const ENDS_ITEM: &[&str] = &[
+    "JOIN", "INNER", "LEFT", "RIGHT", "FULL", "OUTER", "CROSS", "NATURAL", "ON", "USING", "WHERE", "GROUP", "HAVING", "ORDER",
+    "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT", "WINDOW", "QUALIFY", "RETURNING", "SET", "VALUES", "DEFAULT",
+    "OVERRIDING", "SELECT", "WITH", "TABLESAMPLE", "WHEN", "FROM",
+];
+
 /// Replaces references to a CTE *as a relation*, leaving same-named columns
 /// alone.
 ///
@@ -1792,91 +1878,215 @@ fn temp_name(cte: &str, statement: &str, index: usize) -> String {
 /// shifting the insert's columns and surfacing as "column 'Zapier Integration'
 /// not found in schema" — the select list read against the wrong columns.
 ///
-/// A name is a relation reference when it follows `FROM`/`JOIN`, or when it
-/// qualifies something (`domain_id.id`). A name *preceded* by a dot is a column
-/// of something else and is left as it is.
+/// A name is a relation where a `FROM` list or a `JOIN` names one, and where it
+/// qualifies a column (`domain_id.id`) of that relation. Each bracket has its
+/// own `FROM` list: in `FROM (SELECT id, k, d FROM t) x` the commas are the
+/// select list's, and `k` its column. A qualifier is another relation's when
+/// the nearest `FROM` that has one of the name says so: in `SELECT k.id FROM t
+/// k` it is `t`'s alias, before the alias is read. A name *preceded* by a dot
+/// is a column of something else and is left as it is.
 pub(crate) fn replace_relation_references(sql: &str, from: &str, to: &str) -> String {
-    // Bytes, not `char`s: pushing a byte of a multi-byte character as a
-    // `char` re-encoded it on its own, so `t = 'é'` in a statement over a CTE
-    // compared against `'Ã©'` and matched nothing.
-    let mut out: Vec<u8> = Vec::with_capacity(sql.len());
+    use crate::core::sql_scan::{contains_ignore_ascii_case, is_identifier_byte, skip_comment, skip_quoted, starts_with_keyword};
+    if from.is_empty() || !contains_ignore_ascii_case(sql, from.as_bytes()) {
+        return sql.to_string();
+    }
     let bytes = sql.as_bytes();
     let upper = sql.to_ascii_uppercase();
+    let lower = from.to_ascii_lowercase();
+    // Whether the bracket at `open` holds a query.
+    let holds_a_query = |open: usize| {
+        let inside = crate::core::sql_scan::after_leading_comments(&sql[open + 1..]);
+        ["SELECT", "WITH", "VALUES", "TABLE", "INSERT", "UPDATE", "DELETE", "MERGE"].iter().any(|w| starts_with_keyword(inside, w))
+    };
+    // The next byte that is no blank, and where.
+    let next = |at: usize| bytes[at..].iter().position(|b| !b.is_ascii_whitespace()).map(|n| (bytes[at + n], at + n));
+
+    let mut scopes = vec![NameScope::default()];
+    let mut levels = vec![NameLevel { scope: 0, outer: None, query: true, in_from: false, reading: Reading::Other }];
+    // Where the name is: a relation, or a qualifier read in a scope, which is
+    // asked once all of them are known.
+    let mut found: Vec<(usize, Option<usize>)> = Vec::new();
+    // The two words before, and the first byte of what was read last.
+    let (mut last, mut before) = ("", "");
+    let mut token = 0u8;
     let mut i = 0usize;
-    let mut quote: Option<u8> = None;
-    // The last word seen outside quotes, to spot `FROM x` / `JOIN x`.
-    let mut previous_word = String::new();
-    // Whether we are inside a `FROM` clause, where a comma separates relations.
-    //
-    // `FROM a, b` is an implicit cross join, so `b` is a relation position just
-    // as `a` is — but a comma alone cannot mean that, or an unqualified select
-    // item sharing a CTE's name would be rewritten too. The clause keywords
-    // below are what end the list.
-    let mut in_from = false;
-    let mut relation_position = false;
-
     while i < bytes.len() {
-        let c = bytes[i];
-        if let Some(q) = quote {
-            out.push(c);
-            if c == q {
-                quote = None;
-            }
+        if let Some(end) = skip_comment(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
             i += 1;
             continue;
         }
-        if c == b'\'' || c == b'"' {
-            quote = Some(c);
-            out.push(c);
+        let top = levels.len() - 1;
+        let level = &mut levels[top];
+        if let Some(end) = skip_quoted(bytes, i) {
+            let end = end.max(i + 1);
+            if b == b'"' {
+                match level.reading {
+                    Reading::Relation { .. } => {
+                        if bytes.get(end) != Some(&b'.') {
+                            level.reading = Reading::Alias(Named::Other);
+                        }
+                    }
+                    Reading::Alias(_) => {
+                        if sql.get(i + 1..end - 1) == Some(lower.as_str()) {
+                            scopes[level.scope].hidden = true;
+                        }
+                        level.reading = Reading::Other;
+                    }
+                    Reading::Other => {}
+                }
+            }
+            (before, last, token) = (last, "", b);
+            i = end;
+            continue;
+        }
+        if !is_identifier_byte(b) {
+            match b {
+                b'(' => {
+                    let query = holds_a_query(i);
+                    let relation = matches!(level.reading, Reading::Relation { .. });
+                    if relation {
+                        level.reading = Reading::Alias(Named::Other);
+                    }
+                    // `FROM (a JOIN b ON …)`: relations of the list around it.
+                    let in_from = relation && !query;
+                    let outer = Some(level.scope);
+                    let scope = if query {
+                        scopes.push(NameScope { outer, ..NameScope::default() });
+                        scopes.len() - 1
+                    } else {
+                        level.scope
+                    };
+                    let reading = if in_from { Reading::Relation { target: false } } else { Reading::Other };
+                    levels.push(NameLevel { scope, outer, query, in_from, reading });
+                }
+                b')' => {
+                    level.settle(&mut scopes);
+                    if top > 0 {
+                        levels.pop();
+                    }
+                }
+                b',' => {
+                    level.settle(&mut scopes);
+                    if level.in_from {
+                        level.reading = Reading::Relation { target: false };
+                    }
+                }
+                b'.' => {}
+                _ => level.settle(&mut scopes),
+            }
+            (before, last, token) = (last, "", b);
             i += 1;
             continue;
         }
 
-        if c.is_ascii_alphanumeric() || c == b'_' {
-            let start = i;
-            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
+        let start = i;
+        while i < bytes.len() && is_identifier_byte(bytes[i]) {
+            i += 1;
+        }
+        let word = &upper[start..i];
+        let is_name = word.eq_ignore_ascii_case(&lower);
+        let after_dot = start > 0 && bytes[start - 1] == b'.';
+        let qualifies = bytes.get(i) == Some(&b'.');
+        // Beside a dot it is a name, whatever it spells.
+        let keyword = if after_dot || qualifies { "" } else { word };
+        let (previous, one_before, read_before) = (last, before, token);
+        (before, last, token) = (last, word, b'a');
+        match level.reading {
+            Reading::Relation { .. } if matches!(keyword, "ONLY" | "LATERAL") => continue,
+            Reading::Relation { target } if !ENDS_ITEM.contains(&keyword) => {
+                if !qualifies {
+                    let called = next(i).is_some_and(|(b, _)| b == b'(');
+                    level.reading = Reading::Alias(if !is_name {
+                        Named::Other
+                    } else if after_dot || called || target {
+                        Named::Kept
+                    } else {
+                        found.push((start, None));
+                        Named::Replaced
+                    });
+                }
+                continue;
             }
-            let word = &sql[start..i];
-            let preceded_by_dot = start > 0 && bytes[start - 1] == b'.';
-            let qualifies = bytes.get(i) == Some(&b'.');
+            Reading::Relation { .. } => level.reading = Reading::Other,
+            Reading::Alias(_) if keyword == "AS" => continue,
+            Reading::Alias(_) if ENDS_ITEM.contains(&keyword) => level.settle(&mut scopes),
+            Reading::Alias(_) => {
+                if is_name {
+                    scopes[level.scope].hidden = true;
+                }
+                level.reading = Reading::Other;
+                continue;
+            }
+            Reading::Other => {}
+        }
+        if is_name && qualifies && !after_dot {
+            found.push((start, Some(level.scope)));
+            continue;
+        }
+        match keyword {
+            // Each branch of a UNION has names of its own.
+            "SELECT" => {
+                scopes.push(NameScope { outer: level.outer, ..NameScope::default() });
+                level.scope = scopes.len() - 1;
+                level.query = true;
+                level.in_from = false;
+            }
+            "FROM" if level.query && !(previous == "DISTINCT" && matches!(one_before, "IS" | "NOT")) => {
+                level.in_from = true;
+                level.reading = Reading::Relation { target: previous == "DELETE" };
+            }
+            "JOIN" => {
+                level.in_from = true;
+                level.reading = Reading::Relation { target: false };
+            }
             // `USING` names relations too — `DELETE … USING victims v` — but
-            // only outside parentheses: in `JOIN b USING (id)` the word after
-            // it is a column, and the paren is what tells the two apart.
-            let preceded_by_paren = start > 0 && bytes[start - 1] == b'(';
-            let after_relation_keyword = matches!(previous_word.as_str(), "FROM" | "JOIN")
-                || (previous_word.as_str() == "USING" && !preceded_by_paren);
-
-            if word.eq_ignore_ascii_case(from)
-                && !preceded_by_dot
-                && (qualifies || after_relation_keyword || relation_position)
-            {
-                out.extend_from_slice(to.as_bytes());
-            } else {
-                out.extend_from_slice(word.as_bytes());
+            // in `JOIN b USING (id)` the bracket holds columns.
+            "USING" if next(i).is_some_and(|(b, at)| b != b'(' || holds_a_query(at)) => {
+                level.in_from = true;
+                level.reading = Reading::Relation { target: false };
             }
-            previous_word = upper[start..i].to_string();
-
-            // A word consumes the relation position a comma opened.
-            relation_position = false;
-            match previous_word.as_str() {
-                "FROM" | "USING" => in_from = true,
-                "WHERE" | "GROUP" | "HAVING" | "ORDER" | "LIMIT" | "OFFSET" | "UNION"
-                | "INTERSECT" | "EXCEPT" | "RETURNING" | "SET" | "VALUES" => in_from = false,
-                _ => {}
+            "INTO" => level.reading = Reading::Relation { target: true },
+            // The statement's own word: not `FOR UPDATE`, `DO UPDATE SET`.
+            "UPDATE" if matches!(read_before, 0 | b'(' | b')' | b';') || matches!(previous, "EXPLAIN" | "ANALYZE" | "VERBOSE") => {
+                level.in_from = false;
+                level.reading = Reading::Relation { target: true };
             }
-            continue;
+            "ORDINALITY" if previous == "WITH" => level.reading = Reading::Alias(Named::Other),
+            "WHERE" | "GROUP" | "HAVING" | "ORDER" | "LIMIT" | "OFFSET" | "FETCH" | "FOR" | "UNION" | "INTERSECT" | "EXCEPT" | "WINDOW"
+            | "QUALIFY" | "RETURNING" | "SET" | "VALUES" => level.in_from = false,
+            _ => {}
         }
-
-        if c == b',' && in_from {
-            relation_position = true;
-        }
-        out.push(c);
-        i += 1;
     }
-    // Every byte is copied in order and only whole ASCII words are replaced,
-    // by text, so the result is the input's characters.
-    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    for level in &mut levels {
+        level.settle(&mut scopes);
+    }
+
+    // A qualifier no `FROM` here accounts for is the relation's.
+    let means_it = |mut scope: Option<usize>| {
+        while let Some(at) = scope {
+            if scopes[at].replaced || scopes[at].hidden {
+                return scopes[at].replaced;
+            }
+            scope = scopes[at].outer;
+        }
+        true
+    };
+    let mut out = String::with_capacity(sql.len() + found.len() * to.len());
+    let mut copied = 0usize;
+    for (start, scope) in found {
+        if means_it(scope) {
+            out.push_str(&sql[copied..start]);
+            out.push_str(to);
+            copied = start + from.len();
+        }
+    }
+    out.push_str(&sql[copied..]);
+    out
 }
 
 /// Runs each CTE, stores it in a temporary table, and rewrites the statement to
@@ -3730,6 +3940,70 @@ mod tests {
         assert!(out.contains("FROM __cte_d"), "{}", out);
     }
 
+    /// Each bracket has a `FROM` list of its own, and an alias hides the
+    /// name where it is given.
+    #[test]
+    fn a_name_is_replaced_where_it_is_the_relation_and_nowhere_else() {
+        let same = |sql: &str| assert_eq!(replace_relation_references(sql, "k", "__t"), sql);
+        // A column in the select list of a derived table, a function's
+        // argument, the FROM of a function.
+        same("SELECT * FROM (SELECT id, k, d FROM h) x");
+        same("SELECT * FROM a, f(x, k) g WHERE g.k = 1");
+        same("SELECT extract(year FROM k), substring(s FROM k), trim(BOTH FROM k) FROM h");
+        same("SELECT 1 FROM h WHERE a IS DISTINCT FROM k AND b IS NOT DISTINCT FROM k");
+        same("SELECT * FROM a JOIN b USING (k, id) ORDER BY id, k");
+        same("SELECT * FROM a JOIN b ON (a.x = b.x), c WHERE c.i IN (1, k)");
+        same("SELECT x -- FROM k, k\n FROM h /* , k */, i");
+        // An alias, before and after it is read, and in a query inside.
+        same("SELECT k.id FROM h k");
+        same("SELECT k.id FROM h AS k WHERE EXISTS (SELECT 1 FROM i WHERE i.id = k.id)");
+        same("SELECT k.id FROM (SELECT 1 AS id) k");
+        same("SELECT k.id FROM f(1) AS k(id)");
+        same("SELECT k.v FROM h, unnest(h.a) WITH ORDINALITY k(v, n)");
+        same("SELECT k.id FROM h \"k\"");
+        same("SELECT k.id FROM public.k");
+        // The table a statement writes is no WITH item.
+        same("UPDATE k SET a = k.a + 1 WHERE k.id = 1");
+        same("UPDATE h k SET a = k.a + 1");
+        same("DELETE FROM k WHERE k.id = 1");
+        same("INSERT INTO k (a, k) VALUES (1, 2) RETURNING k.a");
+
+        for (sql, out) in [
+            ("SELECT * FROM a, k", "SELECT * FROM a, __t"),
+            ("SELECT * FROM a x, k y", "SELECT * FROM a x, __t y"),
+            ("SELECT * FROM (SELECT id, k FROM h) x, k", "SELECT * FROM (SELECT id, k FROM h) x, __t"),
+            ("SELECT * FROM (SELECT id, k FROM k) x", "SELECT * FROM (SELECT id, k FROM __t) x"),
+            ("SELECT * FROM (a JOIN k ON a.i = k.i)", "SELECT * FROM (a JOIN __t ON a.i = __t.i)"),
+            ("SELECT * FROM (k JOIN a ON a.i = k.i) JOIN b ON b.i = k.i", "SELECT * FROM (__t JOIN a ON a.i = __t.i) JOIN b ON b.i = __t.i"),
+            ("SELECT * FROM a JOIN b ON (a.x = b.x), k", "SELECT * FROM a JOIN b ON (a.x = b.x), __t"),
+            ("SELECT * FROM a LEFT JOIN b USING (id), k", "SELECT * FROM a LEFT JOIN b USING (id), __t"),
+            ("SELECT K.a FROM K WHERE K.a = 'k'", "SELECT __t.a FROM __t WHERE __t.a = 'k'"),
+            ("SELECT k.a FROM k k", "SELECT k.a FROM __t k"),
+            ("SELECT x.a FROM k AS x", "SELECT x.a FROM __t AS x"),
+            ("SELECT count(k.*) FROM h, k", "SELECT count(__t.*) FROM h, __t"),
+            ("SELECT extract(year FROM k.d) FROM k", "SELECT extract(year FROM __t.d) FROM __t"),
+            ("SELECT 1 FROM h WHERE EXISTS (SELECT 1 FROM i WHERE i.a = k.a)", "SELECT 1 FROM h WHERE EXISTS (SELECT 1 FROM i WHERE i.a = __t.a)"),
+            ("SELECT k.a FROM k UNION SELECT k.a FROM h k", "SELECT __t.a FROM __t UNION SELECT k.a FROM h k"),
+            (
+                "SELECT k.a FROM h k WHERE k.a IN (SELECT k.a FROM k)",
+                "SELECT k.a FROM h k WHERE k.a IN (SELECT __t.a FROM __t)",
+            ),
+            ("SELECT (SELECT max(k.a) FROM k), k FROM h", "SELECT (SELECT max(__t.a) FROM __t), k FROM h"),
+            ("DELETE FROM h USING k WHERE h.a = k.a", "DELETE FROM h USING __t WHERE h.a = __t.a"),
+            ("DELETE FROM k WHERE a IN (SELECT a FROM k)", "DELETE FROM k WHERE a IN (SELECT a FROM __t)"),
+            ("UPDATE h SET a = k.a FROM k WHERE h.i = k.i", "UPDATE h SET a = __t.a FROM __t WHERE h.i = __t.i"),
+            ("INSERT INTO h (i, k) SELECT i, k FROM k", "INSERT INTO h (i, k) SELECT i, k FROM __t"),
+            ("INSERT INTO k SELECT k.i FROM k", "INSERT INTO k SELECT __t.i FROM __t"),
+            (
+                "MERGE INTO h USING k ON h.i = k.i WHEN MATCHED THEN UPDATE SET a = k.a",
+                "MERGE INTO h USING __t ON h.i = __t.i WHEN MATCHED THEN UPDATE SET a = __t.a",
+            ),
+            ("SELECT * FROM h CROSS JOIN LATERAL (SELECT k.a FROM k) x", "SELECT * FROM h CROSS JOIN LATERAL (SELECT __t.a FROM __t) x"),
+        ] {
+            assert_eq!(replace_relation_references(sql, "k", "__t"), out, "{sql}");
+        }
+    }
+
     /// The statement temporaries' prefix is refused for any other table,
     /// whatever its case, and open only inside this module's own creates
     /// and a replica's apply.
@@ -3738,7 +4012,8 @@ mod tests {
     /// scoped calls are refused too).
     #[tokio::test]
     async fn the_temporary_prefix_is_reserved_outside_this_module() {
-        for name in ["__cte_orders", "__CTE_x", "__Cte_", &temp_name("c", "WITH c AS (SELECT 1) SELECT 1", 0)] {
+        let own = temp_name("c", "WITH c AS (SELECT 1) SELECT 1", 0);
+        for name in ["__cte_orders", "__CTE_x", "__Cte_", own.as_str(), "crdb_stage_0123456789abcdef", "crdb_stage_p_0123456789abcdef"] {
             let refused = reserved_name_refusal(name).unwrap_or_else(|| panic!("{name} was accepted"));
             assert_eq!(crate::pgwire::sqlstate_for(&refused), "42939", "{refused}");
             assert_eq!(
@@ -3747,7 +4022,7 @@ mod tests {
             );
             assert_eq!(allowing_temporaries(async { reserved_name_refusal(name) }).await, None, "{name}");
         }
-        for name in ["orders", "_cte_x", "__ct", "my__cte_x", "__cat_tables_1f"] {
+        for name in ["orders", "_cte_x", "__ct", "my__cte_x", "__cat_tables_1f", "crdb_stage_loads", "crdb_stage_0123456789", "crdb_stage_0123456789ABCDEF"] {
             assert_eq!(reserved_name_refusal(name), None, "{name}");
         }
     }

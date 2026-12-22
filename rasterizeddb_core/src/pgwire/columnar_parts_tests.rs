@@ -313,3 +313,63 @@ async fn a_partition_of_a_bucketed_table_is_attached_with_its_rows() {
         ok(&db, &mut s, &format!("DROP TABLE {kind}_loose")).await;
     }
 }
+
+/// A column-only table, or a `WITH` item, named like a column or an alias of
+/// a statement that does not read it changes nothing there; where it is
+/// read, it is found.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_relation_named_like_a_column_or_an_alias_is_not_taken_for_it() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE h (id INT, k INT, d INT)").await;
+    ok(&db, &mut s, "INSERT INTO h VALUES (1, 10, 3)").await;
+    ok(&db, &mut s, "CREATE TABLE hh (id INT)").await;
+    ok(&db, &mut s, "INSERT INTO hh VALUES (5)").await;
+    ok(&db, &mut s, "CREATE TABLE ph (id INT, k INT) PARTITION BY RANGE (id)").await;
+    ok(&db, &mut s, "CREATE TABLE ph_1 PARTITION OF ph FOR VALUES FROM (0) TO (10)").await;
+    ok(&db, &mut s, "CREATE TABLE ph_2 PARTITION OF ph FOR VALUES FROM (10) TO (20)").await;
+    ok(&db, &mut s, "INSERT INTO ph VALUES (1, 4), (11, 6)").await;
+    ok(&db, &mut s, "CREATE TABLE k (a INT, b INT) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO k VALUES (7, 8)").await;
+    for grouped in [false, true] {
+        if grouped {
+            group(&db, "k").await;
+        }
+        for (sql, expected) in [
+            ("SELECT * FROM (SELECT id, k, d FROM h) x", "1|10|3"),
+            ("WITH k AS (SELECT 5 a) SELECT x.k FROM (SELECT id, k FROM h) x, k", "10"),
+            ("WITH k AS (SELECT 5 a) SELECT k.a, x.id FROM (SELECT id, k FROM h) x, k", "5|1"),
+            ("SELECT k.id FROM hh k", "5"),
+            ("WITH k AS (SELECT 5 a) SELECT k.id FROM hh k", "5"),
+            ("SELECT * FROM ph ORDER BY id", "1|4 11|6"),
+            ("SELECT k FROM ph WHERE id > 5", "6"),
+            // And read where it is meant.
+            ("SELECT x.id, k.a FROM (SELECT id, k FROM h) x, k", "1|7"),
+            ("SELECT h.id, k.b FROM h JOIN k ON k.a < h.k", "1|8"),
+            ("SELECT k.id FROM hh k WHERE EXISTS (SELECT 1 FROM k WHERE k.a = 7)", "5"),
+        ] {
+            assert_eq!(lines(&db, &mut s, sql).await, expected, "{sql}, in row groups: {grouped}");
+        }
+    }
+    // The table a statement deletes from is the table.
+    ok(&db, &mut s, "WITH k AS (SELECT 1 id) UPDATE hh SET id = k.id + 1 FROM k").await;
+    assert_eq!(one(&db, &mut s, "SELECT id FROM hh").await, "2");
+    ok(&db, &mut s, "WITH hh AS (SELECT 2 id) DELETE FROM hh WHERE id IN (SELECT id FROM hh)").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM hh").await, "0");
+
+    // The names of the tables a file's statements make for themselves.
+    for sql in [
+        "CREATE TABLE crdb_stage_0123456789abcdef (a INT)",
+        "CREATE TABLE crdb_stage_p_0123456789abcdef AS SELECT 1 AS a",
+        "ALTER TABLE hh RENAME TO crdb_stage_0123456789abcdef",
+        "EXPORT CRDB FROM k INTO crdb_stage_0123456789abcdef",
+    ] {
+        let e = failed(&db, &mut s, sql).await;
+        assert!(e.contains("42939"), "{sql}: {e}");
+    }
+    ok(&db, &mut s, "CREATE TABLE crdb_stage_loads (a INT)").await;
+    ok(&db, &mut s, "EXPORT CRDB FROM h INTO pieces").await;
+    ok(&db, &mut s, "CREATE TABLE h2 (id INT, k INT, d INT)").await;
+    ok(&db, &mut s, "IMPORT CRDB INTO h2 FROM pieces").await;
+    assert_eq!(lines(&db, &mut s, "SELECT * FROM h2").await, "1|10|3");
+}
