@@ -1,6 +1,8 @@
-//! Writes that answered nothing, without an error: `UPDATE … FROM (SELECT …)
-//! x` with an `EXISTS` comparing by anything but `=`. Every expectation is
-//! PostgreSQL 18's (`docker run --rm postgres:18`).
+//! Writes that answered nothing, or did another thing, without an error:
+//! `UPDATE … FROM (SELECT …) x` with an `EXISTS` comparing by anything but
+//! `=`, and a `character(n)` value read by a MERGE's condition or a trigger
+//! function. Every expectation is PostgreSQL 18's (`docker run --rm
+//! postgres:18`).
 
 use rasterizeddb_compat::TestServer;
 use tokio_postgres::{Client, SimpleQueryMessage};
@@ -68,4 +70,40 @@ async fn a_derived_source_and_an_exists_that_compares_otherwise() {
             rows(&c, "ROLLBACK").await;
         }
     }
+}
+
+/// `ab  ` compared with `ab` as text, the first clause held of no row and the
+/// second deleted them all.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_merge_compares_a_char_column_without_its_padding() {
+    let (_server, c) = started(TABLES).await;
+    rows(&c, "MERGE INTO t a USING c ON a.id = c.id WHEN MATCHED AND a.k = c.vc THEN UPDATE SET v = 1 WHEN MATCHED THEN DELETE").await;
+    assert_eq!(rows(&c, "SELECT id, v FROM t ORDER BY id").await, "1|1 2|1");
+    // A column alone is returned as it is stored, one in an expression read
+    // as the text it means.
+    let returned = rows(
+        &c,
+        "MERGE INTO c USING t ON c.id = t.id WHEN MATCHED THEN UPDATE SET vc = t.k RETURNING t.k, '[' || t.k || ']', length(t.k), c.vc",
+    )
+    .await;
+    assert_eq!(returned, "ab  |[ab]|2|ab cd  |[cd]|2|cd");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trigger_reads_a_char_column_without_its_padding() {
+    let (_server, c) = started(&[
+        "CREATE TABLE t (id INT PRIMARY KEY, k CHAR(4), vc VARCHAR(6), r text)",
+        "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+           IF NEW.k = NEW.vc THEN NEW.r := 'same'; ELSE NEW.r := 'differs'; END IF;
+           NEW.r := NEW.r || ',' || length(NEW.k) || ',[' || NEW.k || ']';
+           RETURN NEW; END $$",
+        "CREATE TRIGGER tr BEFORE INSERT OR UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f()",
+        "INSERT INTO t (id, k, vc) VALUES (1,'ab','ab'),(2,'cd','x')",
+    ])
+    .await;
+    rows(&c, "UPDATE t SET vc = 'cd' WHERE id = 2").await;
+    assert_eq!(rows(&c, "SELECT k, r FROM t ORDER BY id").await, "ab  |same,2,[ab] cd  |same,2,[cd]");
+    // What the row's write returns.
+    let returned = rows(&c, "UPDATE t SET vc = 'q' WHERE id = 1 RETURNING k, k AS other, '[' || k || ']'").await;
+    assert_eq!(returned, "ab  |ab  |[ab]");
 }
