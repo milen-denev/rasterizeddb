@@ -129,7 +129,7 @@ fn rewrite_select(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -
         }
         let mut terms = Vec::new();
         let mut changed = false;
-        for term in split_conjuncts(condition) {
+        for term in split_conjuncts(condition).into_iter().flat_map(row_equality_as_pairs) {
             let term = term.trim();
             let Some(eq) = top_level_equals(term) else {
                 terms.push(term.to_string());
@@ -258,6 +258,24 @@ fn rewrite_select(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -
     ))
 }
 
+/// `(a.x, a.y) = (b.x, b.y)` as an equality for each pair, as a row is no
+/// operand to compute; any other condition as it is.
+fn row_equality_as_pairs(term: String) -> Vec<String> {
+    let Ok(expanded) = crate::core::tokenizer::predicate_rewrite::expand_row_value_comparisons(&term) else {
+        return vec![term];
+    };
+    if expanded == term {
+        return vec![term];
+    }
+    if expanded.starts_with('(') && matching_paren(&expanded, 0) == Some(expanded.len() - 1) {
+        let pairs = split_conjuncts(&expanded[1..expanded.len() - 1]);
+        if pairs.len() > 1 {
+            return pairs;
+        }
+    }
+    vec![expanded]
+}
+
 fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
@@ -380,6 +398,10 @@ mod tests {
 
     #[test]
     fn an_expression_operand_is_a_derived_table_column() {
+        // Two rows: each pair an equality, computed only where it needs it.
+        assert_eq!(rewrite_statement("SELECT a.id FROM t a JOIN u b ON (a.id, a.g) = (b.id, b.v)", &columns), None);
+        let rows = rewrite_statement("SELECT a.id FROM t a JOIN u b ON (a.id, a.g) = (b.id, lower(b.v))", &columns).unwrap();
+        assert!(rows.contains("lower(b.v) AS __j0") && rows.contains("a.g = b.__j0") && rows.contains("a.id = b.id"), "{rows}");
         assert_eq!(
             rewrite_statement("SELECT a.id, b.id FROM t a JOIN u b ON a.g = b.id::text ORDER BY 1, 2", &columns).unwrap(),
             "SELECT a.id, b.id FROM t a JOIN (SELECT \"id\", \"v\", b.id::text AS __j0 FROM u b) b ON a.g = b.__j0 ORDER BY 1, 2"

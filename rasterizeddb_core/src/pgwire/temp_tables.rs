@@ -166,7 +166,7 @@ where
         }
         return Ok(true);
     }
-    let real = format!("{}tmp_{:016x}_{}", crate::core::rql::cte::TEMP_TABLE_PREFIX, state.temp_session, create.name);
+    let real = format!("{}{:016x}_{}", crate::core::rql::cte::SESSION_TABLE_PREFIX, state.temp_session, create.name);
     let sql = create.template.replacen("{}", &crate::core::rql::views::quote_ident(&real), 1);
     // A `… AS` reads its query's relations: with the role's privileges, asked
     // here since the statement path asks no internal DDL for them.

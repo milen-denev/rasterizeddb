@@ -236,8 +236,12 @@ pub(crate) fn after_comma_in_from_list(sql: &str, open: usize) -> bool {
                 let word = before[i..end].to_ascii_uppercase();
                 match word.as_str() {
                     "FROM" | "JOIN" => return true,
-                    "SELECT" | "WHERE" | "ON" | "SET" | "GROUP" | "ORDER" | "HAVING" | "VALUES" | "BY" | "WHEN" | "THEN"
-                    | "ELSE" | "AND" | "OR" | "RETURNING" | "WINDOW" | "LIMIT" => return false,
+                    // `ON`, `AND` and `OR` are read past: no comma of a
+                    // condition is at its own depth, so one after `JOIN c ON
+                    // …` is the list's. In a WHERE or a select list the word
+                    // that opens it comes next.
+                    "SELECT" | "WHERE" | "SET" | "GROUP" | "ORDER" | "HAVING" | "VALUES" | "BY" | "WHEN" | "THEN"
+                    | "ELSE" | "RETURNING" | "WINDOW" | "LIMIT" => return false,
                     _ => {}
                 }
             }
@@ -245,6 +249,49 @@ pub(crate) fn after_comma_in_from_list(sql: &str, open: usize) -> bool {
         }
     }
     false
+}
+
+/// Whether the `FROM` item that `text` begins with, up to its comma or the
+/// clause's end, holds a `RIGHT` or `FULL` join. Its comma is not a `CROSS
+/// JOIN` then, which would take what is before it into that join
+/// (`join::planning_order`).
+fn begins_outer_joined_item(text: &str) -> bool {
+    use crate::core::rql::join::find_keyword;
+    let bytes = text.as_bytes();
+    let (mut depth, mut i) = (0usize, 0usize);
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' if depth == 0 => break,
+            b')' | b']' => depth -= 1,
+            b',' | b';' if depth == 0 => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    let item = &text[..i];
+    let end = ["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT"]
+        .iter()
+        .filter_map(|w| find_keyword(item, w, 0))
+        .min()
+        .unwrap_or(item.len());
+    let item = &item[..end];
+    ["RIGHT", "FULL"].iter().any(|kind| {
+        let mut from = 0;
+        while let Some(at) = find_keyword(item, kind, from) {
+            from = at + kind.len();
+            let next = item[from..].trim_start();
+            // `RIGHT(name, 2)` is a call.
+            if ["JOIN", "OUTER"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(next, w)) {
+                return true;
+            }
+        }
+        false
+    })
 }
 
 /// `FROM t, (SELECT …) AS x` as `FROM t CROSS JOIN (SELECT …) AS x`: the
@@ -270,7 +317,7 @@ pub(crate) fn comma_derived_tables(sql: &str) -> Option<String> {
                 while k < bytes.len() && bytes[k].is_ascii_whitespace() {
                     k += 1;
                 }
-                if crate::core::sql_scan::starts_with_keyword(&sql[k..], "SELECT") && after_comma_in_from_list(sql, i) {
+                if crate::core::sql_scan::starts_with_keyword(&sql[k..], "SELECT") && after_comma_in_from_list(sql, i) && !begins_outer_joined_item(&sql[i..]) {
                     commas.push(sql[..i].trim_end().len() - 1);
                 }
             }

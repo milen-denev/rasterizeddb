@@ -9393,8 +9393,114 @@ struct CorrelatedTerm {
     op: String,
     /// The constant the subquery's result is compared against.
     literal: String,
-    /// Outer references the subquery reads, as written (`fwd.user_table_id`).
+    /// Outer references the term reads, as written (`fwd.user_table_id`).
     outer_refs: Vec<String>,
+    /// The term cut at its subqueries, each piece with the outer aliases it
+    /// names again for a relation of its own: those references are its own.
+    pieces: Vec<(String, Vec<String>)>,
+}
+
+impl CorrelatedTerm {
+    /// Whether the term is decided as a whole, by a statement of its own,
+    /// rather than by comparing its subquery's value with `literal`.
+    fn whole(&self) -> bool {
+        self.op.is_empty()
+    }
+
+    /// The text to run for a joined row whose outer values are `bindings`.
+    fn resolved(&self, bindings: &[(String, String)]) -> String {
+        self.pieces
+            .iter()
+            .map(|(text, own)| {
+                if own.is_empty() {
+                    return substitute_outer_refs(text, bindings);
+                }
+                let seen: Vec<(String, String)> = bindings
+                    .iter()
+                    .filter(|(name, _)| {
+                        !qualified_ref_spans(name).first().is_some_and(|r| own.iter().any(|o| o.eq_ignore_ascii_case(&r.qualifier)))
+                    })
+                    .cloned()
+                    .collect();
+                substitute_outer_refs(text, &seen)
+            })
+            .collect()
+    }
+}
+
+/// The `aliases` a subquery gives relations of its own (`FROM b`, `JOIN t
+/// b`): inside it, `b.x` is not the outer row's.
+fn redeclared(sql: &str, aliases: &[String]) -> Vec<String> {
+    use crate::core::rql::lock_set::{tokens_spanned, Tok};
+    let (tokens, _) = tokens_spanned(sql);
+    let mut out: Vec<String> = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        let Tok::Word { text, .. } = token else { continue };
+        let Some(alias) = aliases.iter().find(|a| a.eq_ignore_ascii_case(text)) else { continue };
+        if tokens.get(i + 1) == Some(&Tok::Punct('.')) || i == 0 || out.contains(alias) {
+            continue;
+        }
+        let declares = match &tokens[i - 1] {
+            Tok::Punct(c) => matches!(c, ')' | ','),
+            Tok::Other => false,
+            Tok::Word { quoted: true, .. } => true,
+            Tok::Word { text, quoted: false } => !["select", "where", "and", "or", "not", "by", "on", "distinct", "when", "then", "else", "in", "is"]
+                .iter()
+                .any(|k| text.eq_ignore_ascii_case(k)),
+        };
+        if declares {
+            out.push(alias.clone());
+        }
+    }
+    out
+}
+
+/// `term` cut at each of its subqueries (see [`CorrelatedTerm::pieces`]),
+/// and whether one of them reads the outer row.
+fn correlated_pieces(term: &str, aliases: &[String]) -> Result<(Vec<(String, Vec<String>)>, Vec<String>, bool), String> {
+    let mut pieces = Vec::new();
+    let mut refs: Vec<String> = Vec::new();
+    let mut correlated = false;
+    let note = |found: Vec<String>, refs: &mut Vec<String>| {
+        for name in found {
+            if !refs.contains(&name) {
+                refs.push(name);
+            }
+        }
+    };
+    let bytes = term.as_bytes();
+    let (mut from, mut i) = (0, 0);
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        let query = bytes[i] == b'('
+            && ["SELECT", "WITH"].iter().any(|k| crate::core::sql_scan::starts_with_keyword(term[i + 1..].trim_start(), k));
+        if !query {
+            i += 1;
+            continue;
+        }
+        let Some(close) = matching_paren_in(term, i) else {
+            return Err(format!("unterminated subquery in '{term}'"));
+        };
+        let outside = &term[from..i];
+        note(outer_references(outside, aliases), &mut refs);
+        pieces.push((outside.to_string(), Vec::new()));
+        let inner = &term[i..=close];
+        let own = redeclared(inner, aliases);
+        let seen: Vec<String> = aliases.iter().filter(|a| !own.contains(a)).cloned().collect();
+        let found = outer_references(inner, &seen);
+        correlated |= !found.is_empty();
+        note(found, &mut refs);
+        pieces.push((inner.to_string(), own));
+        i = close + 1;
+        from = i;
+    }
+    let rest = &term[from..];
+    note(outer_references(rest, aliases), &mut refs);
+    pieces.push((rest.to_string(), Vec::new()));
+    Ok((pieces, refs, correlated))
 }
 
 /// Splits a condition into the terms a join can evaluate and the correlated
@@ -9416,60 +9522,49 @@ fn split_correlated_terms(
         if trimmed.is_empty() {
             continue;
         }
-        let Some(open) = trimmed.find('(') else {
-            plain.push(trimmed.to_string());
-            continue;
-        };
-        let after = trimmed[open + 1..].trim_start();
-        if !crate::core::sql_scan::starts_with_keyword(after, "SELECT") {
-            plain.push(trimmed.to_string());
-            continue;
-        }
-        let Some(close) = matching_paren_in(trimmed, open) else {
-            return Err(format!("unterminated subquery in '{}'", trimmed));
-        };
-        let inner_sql = trimmed[open + 1..close].trim().to_string();
-        let outer_refs = outer_references(&inner_sql, aliases);
-        if outer_refs.is_empty() {
-            // Uncorrelated: someone else's job.
+        // The join answers a condition whose first parenthesis opens no query
+        // of its own: an `OR` group, a call, and the counted form an `EXISTS`
+        // or `NOT IN` was given, whose text no statement of its own runs.
+        let opens_query = trimmed
+            .find('(')
+            .is_some_and(|open| crate::core::sql_scan::starts_with_keyword(trimmed[open + 1..].trim_start(), "SELECT"));
+        if !opens_query {
             plain.push(trimmed.to_string());
             continue;
         }
-
-        // Only `(SELECT …) <op> <literal>` is handled. Anything else is
-        // refused rather than approximated.
-        if open != 0 || crate::core::rql::join::is_disjunction(trimmed) {
-            return Err(format!(
-                "a correlated subquery must be a condition of its own beside the others, joined by AND, as in \
-                 `(SELECT COUNT(*) …) = 1`; got '{}'",
-                trimmed
-            ));
+        let (pieces, outer_refs, reads_outer) = correlated_pieces(trimmed, aliases)?;
+        if !reads_outer {
+            // Uncorrelated, or no subquery: someone else's job.
+            plain.push(trimmed.to_string());
+            continue;
         }
-        let rest = trimmed[close + 1..].trim();
-        let mut op_len = 0usize;
-        for candidate in ["<=", ">=", "<>", "!=", "=", "<", ">"] {
-            if rest.starts_with(candidate) {
-                op_len = candidate.len();
-                break;
+        // `(SELECT …) <op> <literal>`: the subquery's value is compared here.
+        // Any other shape (`b.m = (SELECT max(m) …)`, one beside an `OR`, `IS
+        // NULL`) is decided whole, for each joined row.
+        let simple = pieces.len() == 3 && pieces[0].0.trim().is_empty() && !crate::core::rql::join::is_disjunction(trimmed);
+        let rest = pieces[pieces.len() - 1].0.trim().to_string();
+        let op = ["<=", ">=", "<>", "!=", "=", "<", ">"].into_iter().find(|op| rest.starts_with(op));
+        let literal = op.map(|op| rest[op.len()..].trim().to_string()).unwrap_or_default();
+        match op {
+            Some(op) if simple && !literal.is_empty() && outer_references(&literal, aliases).is_empty() => {
+                let (inner, own) = pieces[1].clone();
+                let inner_sql = inner[1..inner.len() - 1].trim().to_string();
+                correlated.push(CorrelatedTerm {
+                    pieces: vec![(inner_sql.clone(), own)],
+                    inner_sql,
+                    op: op.to_string(),
+                    literal,
+                    outer_refs,
+                });
             }
+            _ => correlated.push(CorrelatedTerm {
+                inner_sql: trimmed.to_string(),
+                op: String::new(),
+                literal: String::new(),
+                outer_refs,
+                pieces,
+            }),
         }
-        if op_len == 0 {
-            return Err(format!(
-                "a correlated subquery must be compared against a constant, as in \
-                 `(SELECT COUNT(*) …) = 1`; got '{}'",
-                trimmed
-            ));
-        }
-        let literal = rest[op_len..].trim().to_string();
-        if literal.is_empty() {
-            return Err(format!("'{}' compares against nothing", trimmed));
-        }
-        correlated.push(CorrelatedTerm {
-            inner_sql,
-            op: rest[..op_len].to_string(),
-            literal,
-            outer_refs,
-        });
     }
 
     Ok((plain.join(" AND "), correlated))
@@ -10135,16 +10230,18 @@ async fn update_from_join(
         .unwrap_or(source_clause)
         .trim_matches('"')
         .to_string();
-    let aliases = vec![target_alias.to_string(), source_alias];
+    let mut aliases = vec![target_alias.to_string(), source_alias];
+    for alias in source_aliases(source_clause) {
+        if !aliases.iter().any(|a| a.eq_ignore_ascii_case(&alias)) {
+            aliases.push(alias);
+        }
+    }
     let condition = evenly_spaced(condition);
     let condition = condition.as_str();
-    let (join_condition, correlated) = split_correlated_terms(condition, &aliases)?;
+    let (mut join_condition, correlated) = split_correlated_terms(condition, &aliases)?;
     if join_condition.trim().is_empty() {
-        return Err(
-            "UPDATE … FROM needs a join condition besides its correlated subquery; \
-             without one every row would be paired with every other"
-                .to_string(),
-        );
+        // Every pair of rows, each decided by the correlated condition.
+        join_condition = "1 = 1".to_string();
     }
 
     // Each correlated term reads outer columns, so the join has to carry them
@@ -10188,6 +10285,13 @@ async fn update_from_join(
         let beside_key: Vec<_> =
             target_schema.iter().filter(|f| !key.names().any(|k| k.eq_ignore_ascii_case(&f.name))).cloned().collect();
         reads_target(query, &beside_key, &[])
+    });
+
+    // And so are the rows a correlated condition chose by more of them.
+    as_joined |= carried.iter().any(|reference| {
+        qualified_ref_spans(reference)
+            .first()
+            .is_some_and(|r| r.qualifier.eq_ignore_ascii_case(target_alias) && !key.names().any(|k| k.eq_ignore_ascii_case(&r.column)))
     });
 
     for (_, value) in &assignments {
@@ -10314,7 +10418,7 @@ async fn update_from_join(
         let documents: Vec<bool> = correlated
             .iter()
             .map(|term| {
-                crate::core::rql::cte::document_columns(&term.inner_sql, database)
+                !term.whole() && crate::core::rql::cte::document_columns(&term.inner_sql, database)
                     .first()
                     .copied()
                     .unwrap_or(false)
@@ -10331,7 +10435,23 @@ async fn update_from_join(
                 bindings.push((reference.clone(), literal));
             }
             for (term, declared_document) in correlated.iter().zip(&documents) {
-                let resolved = substitute_outer_refs(&term.inner_sql, &bindings);
+                let resolved = term.resolved(&bindings);
+                if term.whole() {
+                    let holds = match answers.get(&resolved) {
+                        Some((_, holds)) => *holds,
+                        None => {
+                            let decide = format!("SELECT 1 WHERE ({resolved})");
+                            let holds = !run_subquery(&decide, database, tx).await?.is_empty();
+                            answers.insert(resolved, (String::new(), holds));
+                            holds
+                        }
+                    };
+                    if !holds {
+                        keep_row[i] = false;
+                        break;
+                    }
+                    continue;
+                }
                 let (value, document) = match answers.get(&resolved) {
                     Some(answer) => answer.clone(),
                     None => {
@@ -15951,11 +16071,31 @@ fn resolve_default_referenced_columns(
 /// (42701). It was accepted: the schema held two fields of one name and every
 /// statement resolved the name to the first, so the second could never be
 /// read or written.
+///
+/// Two that differ only in case are two columns in PostgreSQL. A name is
+/// looked up here without regard to case, so `"Id"` and `id` read one column
+/// and `UPDATE t SET id = 5` wrote both: refused, as `ADD COLUMN` and
+/// `RENAME COLUMN` refuse the second. A statement's own relation keeps them
+/// (`SELECT 1 AS x, 2 AS "X"` in a FROM), whose columns nobody writes.
 fn validate_column_names(create_table: &crate::core::rql::lexer_ct::CreateTable) -> Result<(), String> {
     let mut seen = std::collections::HashSet::with_capacity(create_table.columns.len());
     for column in &create_table.columns {
         if !seen.insert(column.name.as_str()) {
             return Err(format!("column \"{}\" specified more than once", column.name));
+        }
+    }
+    if create_table.table_name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
+        && !create_table.table_name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX)
+    {
+        return Ok(());
+    }
+    let mut folded = std::collections::HashMap::with_capacity(create_table.columns.len());
+    for column in &create_table.columns {
+        if let Some(other) = folded.insert(column.name.to_ascii_lowercase(), column.name.as_str()) {
+            return Err(format!(
+                "columns \"{other}\" and \"{}\" of one table differ only in case, which is not supported: name one of them differently",
+                column.name
+            ));
         }
     }
     Ok(())
@@ -32446,13 +32586,38 @@ mod update_from_tests {
     }
 
     #[test]
-    fn a_correlated_subquery_not_compared_against_a_constant_is_refused() {
-        // Refusing is the point: a shape this cannot evaluate must not be
-        // quietly dropped from the predicate, which would widen the UPDATE.
-        let condition =
-            "fwd.id = bl.id AND (SELECT id FROM t WHERE t.x = fwd.user_table_id) IS NULL";
-        let err = split_correlated_terms(condition, &aliases()).unwrap_err();
-        assert!(err.contains("compared against a constant"), "got: {}", err);
+    fn a_correlated_subquery_of_another_shape_is_decided_whole() {
+        for term in [
+            "(SELECT id FROM t WHERE t.x = fwd.user_table_id) IS NULL",
+            "bl.m = (SELECT max(m) FROM t WHERE t.x = fwd.user_table_id)",
+            "bl.m = 1 OR (SELECT count(*) FROM t WHERE t.x = fwd.user_table_id) = 2",
+        ] {
+            // The last is a disjunction only as the whole condition.
+            if term.contains(" OR ") {
+                let (join, correlated) = split_correlated_terms(term, &aliases()).unwrap();
+                assert!(join.is_empty() && correlated.len() == 1 && correlated[0].whole(), "{term}");
+                // In a group of its own the join answers it.
+                let (join, correlated) = split_correlated_terms(&format!("({term})"), &aliases()).unwrap();
+                assert!(!join.is_empty() && correlated.is_empty(), "{term}");
+                continue;
+            }
+            let (join, correlated) = split_correlated_terms(&format!("fwd.id = bl.id AND {term}"), &aliases()).unwrap();
+            assert_eq!(join, "fwd.id = bl.id");
+            assert!(correlated.len() == 1 && correlated[0].whole(), "{term}");
+            assert_eq!(correlated[0].resolved(&[]), term);
+        }
+    }
+
+    #[test]
+    fn a_subquerys_own_relation_hides_the_outer_rows() {
+        let condition = "bl.m = (SELECT max(m) FROM bl WHERE bl.x = fwd.id)";
+        let (join, correlated) = split_correlated_terms(condition, &aliases()).unwrap();
+        assert!(join.is_empty());
+        let bindings = [("bl.m".to_string(), "7".to_string()), ("fwd.id".to_string(), "3".to_string()), ("bl.x".to_string(), "9".to_string())];
+        assert_eq!(correlated[0].resolved(&bindings), "7 = (SELECT max(m) FROM bl WHERE bl.x = 3)");
+        // All of its references are its own: nothing correlated.
+        let (join, correlated) = split_correlated_terms("fwd.id = (SELECT max(bl.x) FROM bl)", &aliases()).unwrap();
+        assert!(correlated.is_empty() && !join.is_empty());
     }
 
     /// A negative value is rendered to read as one value wherever it lands

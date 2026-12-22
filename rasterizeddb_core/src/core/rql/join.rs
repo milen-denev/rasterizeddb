@@ -2902,6 +2902,9 @@ pub struct RelationRef {
     pub table: String,
     pub label: String,
     pub join: Option<RawJoin>,
+    /// Its place in the `FROM` clause as written, which `*` follows
+    /// ([`planning_order`] may join the relations in another).
+    pub written: usize,
 }
 
 /// The relation that `name` before a column's dot means: the one called so,
@@ -3007,6 +3010,7 @@ pub fn parse_from_clause(from_clause: &str) -> Result<Vec<RelationRef>, String> 
             }
             out.extend(refs);
         }
+        number_as_written(&mut out);
         return Ok(out);
     }
 
@@ -3094,6 +3098,8 @@ pub fn parse_from_clause(from_clause: &str) -> Result<Vec<RelationRef>, String> 
                 return Err(format!("JOIN of '{}' is missing its ON condition", table));
             }
             (Some(kind), Some(on)) => {
+                // `(a.x, a.y) = (b.x, b.y)`: a condition for each pair.
+                let on = crate::core::tokenizer::predicate_rewrite::expand_row_value_comparisons(&on)?;
                 let (l, r, extra) = split_on_condition(&on)?;
                 Some(RawJoin {
                     kind,
@@ -3104,11 +3110,79 @@ pub fn parse_from_clause(from_clause: &str) -> Result<Vec<RelationRef>, String> 
             }
         };
 
-        out.push(RelationRef { table, label, join });
+        let written = out.len();
+        out.push(RelationRef { table, label, join, written });
     }
 
     if out.is_empty() {
         return Err("FROM clause names no relation".to_string());
+    }
+    Ok(out)
+}
+
+fn number_as_written(relations: &mut [RelationRef]) {
+    for (at, relation) in relations.iter_mut().enumerate() {
+        relation.written = at;
+    }
+}
+
+fn cross_join() -> RawJoin {
+    RawJoin { kind: JoinKind::Cross, extra: Vec::new(), left_qualified: String::new(), right_qualified: String::new() }
+}
+
+/// The relations of a `FROM` clause in an order that joining them one after
+/// the other answers as SQL reads it.
+///
+/// A comma binds more loosely than JOIN: `a, b RIGHT JOIN c ON …` is `a`
+/// with every row of `(b RIGHT JOIN c)`. Joined left to right it was `(a, b)
+/// RIGHT JOIN c`, and a row of `c` with no match came out once, without `a`,
+/// not once for each row of `a`. A comma's sides may change places, so an
+/// item holding a `RIGHT` or `FULL` join goes first. One place is first: of
+/// several such items the others are turned round (`x RIGHT JOIN y` is `y
+/// LEFT JOIN x`), and refused where that cannot be done.
+pub(crate) fn planning_order(from_clause: &str) -> Result<Vec<RelationRef>, String> {
+    let relations = parse_from_clause(from_clause)?;
+    let nulls_earlier = |r: &RelationRef| r.join.as_ref().is_some_and(|j| j.kind.nulls_earlier());
+    if !relations.iter().any(nulls_earlier) || find_top_level_comma(from_clause).is_none() {
+        return Ok(relations);
+    }
+    let mut items: Vec<Vec<RelationRef>> = Vec::new();
+    let mut written = 0;
+    for part in split_top_level_commas(from_clause) {
+        let mut item = parse_from_clause(&part)?;
+        for relation in &mut item {
+            relation.written = written;
+            written += 1;
+        }
+        items.push(item);
+    }
+    let outer: Vec<usize> = (0..items.len()).filter(|&i| items[i].iter().any(nulls_earlier)).collect();
+    if outer == [0] {
+        return Ok(relations);
+    }
+    // `x RIGHT JOIN y …` with no other RIGHT or FULL join after it.
+    let turns = |item: &[RelationRef]| {
+        item.get(1).is_some_and(|r| r.join.as_ref().is_some_and(|j| j.kind == JoinKind::Right))
+            && !item[2..].iter().any(nulls_earlier)
+    };
+    let first = outer.iter().copied().find(|&i| !turns(&items[i])).unwrap_or(outer[0]);
+    for &i in outer.iter().filter(|&&i| i != first) {
+        let item = &mut items[i];
+        if !turns(item) {
+            return Err("more than one comma-separated FROM item with a FULL JOIN, or a RIGHT JOIN after another \
+                        join, is not supported: write one of them as a subquery"
+                .to_string());
+        }
+        item.swap(0, 1);
+        item[1].join = item[0].join.take().map(|j| RawJoin { kind: JoinKind::Left, ..j });
+    }
+    let head = items.remove(first);
+    let mut out = head;
+    for mut item in items {
+        if let Some(relation) = item.first_mut() {
+            relation.join = Some(cross_join());
+        }
+        out.append(&mut item);
     }
     Ok(out)
 }
@@ -5073,10 +5147,12 @@ pub fn plan(
     // declared columns only (`visible_fields`): never a `__null_` companion,
     // never a dropped column. Each used to come out as a column of its own,
     // ten for six, and a client reading by position read the wrong values.
+    let mut as_written: Vec<usize> = (0..relations.len()).collect();
+    as_written.sort_by_key(|&rel| relations[rel].written);
     let star_relations = |item: &str| -> Option<Result<Vec<usize>, String>> {
         let item = item.trim();
         if item == "*" {
-            return Some(Ok((0..relations.len()).collect()));
+            return Some(Ok(as_written.clone()));
         }
         let qualifier = item.strip_suffix(".*")?.trim().trim_matches('"');
         Some(
@@ -5086,8 +5162,8 @@ pub fn plan(
         )
     };
     if select_list.trim() == "*" {
-        for (i, s) in schemas.iter().enumerate() {
-            for f in crate::core::rql::nullable::visible_fields(s) {
+        for &i in &as_written {
+            for f in crate::core::rql::nullable::visible_fields(&schemas[i]) {
                 items.push(JoinSelectItem {
                     rel: i,
                     field: f.clone(),
@@ -8097,7 +8173,7 @@ fn plan_statement_now(
             return Err(format!("{clause} is not supported"));
         }
     }
-    let relations = parse_from_clause(after_from[..from_end].trim())?;
+    let relations = planning_order(after_from[..from_end].trim())?;
     // Every qualifier names a relation of the FROM clause, an aliased one by
     // its alias alone (PostgreSQL's 42P01). An unknown one was refused with
     // the wrong words, or — `FROM t a JOIN u b ON b.tid = t.id` — read as the
@@ -8897,6 +8973,52 @@ mod quoted_join_keys {
 }
 
 #[cfg(test)]
+mod planning_order_tests {
+    use super::*;
+
+    fn order(from: &str) -> Vec<(String, usize, Option<JoinKind>)> {
+        planning_order(from).unwrap().into_iter().map(|r| (r.label, r.written, r.join.map(|j| j.kind))).collect()
+    }
+
+    fn expected(rows: &[(&str, usize, Option<JoinKind>)]) -> Vec<(String, usize, Option<JoinKind>)> {
+        rows.iter().map(|(l, w, k)| (l.to_string(), *w, *k)).collect()
+    }
+
+    #[test]
+    fn an_item_with_an_outer_join_is_joined_before_its_comma_siblings() {
+        use JoinKind::*;
+        assert_eq!(
+            order("a, b RIGHT JOIN c ON c.id = b.id"),
+            expected(&[("b", 1, None), ("c", 2, Some(Right)), ("a", 0, Some(Cross))])
+        );
+        // Where the order as written is right, it stays.
+        assert_eq!(
+            order("b FULL JOIN c ON c.id = b.id, a"),
+            expected(&[("b", 0, None), ("c", 1, Some(Full)), ("a", 2, Some(Cross))])
+        );
+        assert_eq!(
+            order("a, b LEFT JOIN c ON c.id = b.id"),
+            expected(&[("a", 0, None), ("b", 1, Some(Cross)), ("c", 2, Some(Left))])
+        );
+    }
+
+    #[test]
+    fn a_second_such_item_is_turned_round_or_refused() {
+        use JoinKind::*;
+        assert_eq!(
+            order("a RIGHT JOIN b ON a.id = b.id, c RIGHT JOIN d ON c.id = d.id"),
+            expected(&[("a", 0, None), ("b", 1, Some(Right)), ("d", 3, Some(Cross)), ("c", 2, Some(Left))])
+        );
+        assert_eq!(
+            order("a RIGHT JOIN b ON a.id = b.id, c FULL JOIN d ON c.id = d.id"),
+            expected(&[("c", 2, None), ("d", 3, Some(Full)), ("b", 1, Some(Cross)), ("a", 0, Some(Left))])
+        );
+        let e = planning_order("a FULL JOIN b ON a.id = b.id, c FULL JOIN d ON c.id = d.id").unwrap_err();
+        assert!(e.contains("is not supported"), "{e}");
+    }
+}
+
+#[cfg(test)]
 mod relation_size_tests {
     use super::*;
 
@@ -8910,6 +9032,7 @@ mod relation_size_tests {
             table: "case".to_string(),
             label: "c".to_string(),
             join: None,
+            written: 0,
         }];
         let schemas = vec![smallvec::smallvec![field("id", 4, 0), field("n", 8, 1)]];
         assert_eq!(

@@ -59,8 +59,15 @@ async fn a_column_named_twice_is_refused() {
     for t in ["dup1", "dup2", "dup3"] {
         assert!(!exists(&pool, t).await, "{t} must not have been created");
     }
-    // A quoted capital is another name, as in PostgreSQL.
-    ok(&pool, "CREATE TABLE dup4 (\"A\" INT, a INT)").await;
+    // A quoted capital is another name in PostgreSQL. Here the two were read
+    // and written as one column (`UPDATE dup4 SET a = 5` wrote both), so the
+    // second is refused by what it is, as ADD COLUMN and RENAME refuse it.
+    refused(&pool, "CREATE TABLE dup4 (\"A\" INT, a INT)", "0A000", "differ only in case").await;
+    assert!(!exists(&pool, "dup4").await);
+    ok(&pool, "CREATE TABLE dup5 (\"A\" INT, b INT)").await;
+    // A statement's own relation may have them: its columns go by position.
+    let both: (i32, i32) = sqlx::query_as("SELECT * FROM (SELECT 1 AS x, 2 AS \"X\") d").fetch_one(&pool).await.expect("both");
+    assert_eq!(both, (1, 2));
 }
 
 #[tokio::test(flavor = "multi_thread")]
