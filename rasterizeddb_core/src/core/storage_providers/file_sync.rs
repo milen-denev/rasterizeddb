@@ -16,7 +16,6 @@ use arc_swap::ArcSwap;
 use log::error;
 use opool::{Pool, PoolAllocator};
 use parking_lot::{Mutex, RwLock};
-use rclite::Arc as RcArc;
 use std::sync::OnceLock;
 use tokio::task::yield_now;
 
