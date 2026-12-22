@@ -87,12 +87,60 @@ switched to this one.
 | `SQL_CALC_FOUND_ROWS` + `FOUND_ROWS()` | a count of the query without its `LIMIT` |
 | `SHOW DATABASES/TABLES/COLUMNS/INDEX/CREATE TABLE/VARIABLES/…`, `DESCRIBE` | answered from the catalogue |
 | `information_schema … TABLE_SCHEMA = 'db'` | the database name, as MySQL tools expect |
+| `db.t` of another database | the statement runs in that database |
+| NULL or 0 for an `AUTO_INCREMENT` column | the next id, as without `NO_AUTO_VALUE_ON_ZERO` |
+| `EXPLAIN`, `FORMAT=JSON`, `FORMAT=TREE`, `ANALYZE` | the engine's plan in MySQL's form |
+| `ANALYZE/CHECK/OPTIMIZE/REPAIR TABLE` | rows; `ANALYZE` and `OPTIMIZE` read the statistics again, the engine has no `CHECK` or `REPAIR` and says so |
+| `ALTER DATABASE … CHARACTER SET/COLLATE` | checked, and changes nothing: a collation is a column's here |
 
 `SET autocommit = 0` holds work in a transaction until `COMMIT`; DDL commits
 what is open first, as in MySQL. `SET FOREIGN_KEY_CHECKS = 0` holds back
 foreign keys a `CREATE TABLE` declares and adds them when it is switched back
 on, which is how a `mysqldump` loads; `LOCK TABLES` is accepted and does
 nothing. Comment-only queries answer OK.
+
+**Databases.** A session belongs to one database. A statement that names
+another one (`other.t`, `SHOW TABLES FROM other`, `information_schema` with
+`TABLE_SCHEMA = 'other'`) runs there, as a transaction of its own:
+
+- tables of two databases in one statement are refused (1235);
+- inside a transaction, or with `autocommit = 0`, a write to another database
+  is refused; a plain `SELECT` at `READ COMMITTED` is not. DDL commits first,
+  as in MySQL;
+- `USE` of another database inside a transaction is refused, `USE` of the open
+  one is not; `USE information_schema` is 1049 (its views are read by their
+  full name);
+- a `TEMPORARY` table can only be in the open database;
+- `CREATE DATABASE` and `DROP DATABASE` are run from `postgres` only;
+- a read of `information_schema` with no database in its `WHERE` shows the
+  open database. `SCHEMATA` and `SHOW DATABASES` show all of them.
+
+**Definitions.** What a column is declared as (`INT UNSIGNED`, `ENUM`, `SET`,
+`BIT(n)`, `TINYINT(1)`, a time's precision), its comment, its `ON UPDATE` and
+its `CHECK`s are kept and shown by `SHOW COLUMNS`, `SHOW CREATE TABLE` and
+`information_schema`, so a `mysqldump` loads again. A value outside an
+`UNSIGNED` range or a `SET` is refused. A column made over PostgreSQL is shown
+as the nearest MySQL type, and a time without a declared precision as
+`(6)`, which it holds. What MySQL has no words for is named in a comment at
+the end of `SHOW CREATE TABLE`; a view whose query it cannot say is shown in
+the engine's SQL after a comment.
+
+**System views.** `information_schema` has `TABLES`, `COLUMNS`, `VIEWS`,
+`SCHEMATA`, `STATISTICS`, `KEY_COLUMN_USAGE`, `TABLE_CONSTRAINTS`,
+`REFERENTIAL_CONSTRAINTS`, `CHECK_CONSTRAINTS`, `ROUTINES`, `TRIGGERS`,
+`EVENTS`, `PARTITIONS`, `ENGINES`, `PLUGINS`, `CHARACTER_SETS`, `COLLATIONS`,
+`PROCESSLIST`, the four `…_PRIVILEGES`, `FILES` and `COLUMN_STATISTICS`; `mysql`
+has `user` and `db`. One about something this server has not (events, files,
+histograms) is empty. A plain account sees its own connections and grants, the
+definition of a view it may read, and not `mysql.user` (1142). A trigger made
+over PostgreSQL is not in `TRIGGERS`. The row counts of `TABLES` and
+`SHOW TABLE STATUS` are the last `ANALYZE`'s; the next `AUTO_INCREMENT` of a
+large table is NULL after a restart until a row is inserted.
+
+A result's columns name the table and column they are of, with the key flags,
+which a grid that edits rows needs. `EXPLAIN` leaves the key columns NULL: the
+engine chooses an index as the scan runs. `SLEEP` is an item of a `SELECT`
+without `FROM`, or `DO SLEEP(n)`; elsewhere it is refused.
 
 **Kept by the front end** (the engine has none of these):
 
@@ -144,14 +192,16 @@ Tables whose names start with `__` are not listed by `SHOW TABLES`; a
 PostgreSQL client sees them.
 
 **Refused** (an error, never a different answer): stored functions, triggers
-and events (they would run inside the engine's queries), `SPATIAL` indexes,
+and events (they would run inside the engine's queries), generated columns,
+`UPDATE`/`DELETE … LIMIT` on a table without a primary key, `SPATIAL` indexes,
 full-text `WITH QUERY EXPANSION` and `WITH PARSER`, `PARTITION BY`, `CREATE TABLE … LIKE/SELECT`,
 `XOR`, `LOAD DATA … SET`, a `REPLACE` that leaves columns out (MySQL resets
 them to their defaults), `SELECT @v = @v + …` over more than one row (MySQL
-folds it row by row; use `GROUP_CONCAT` or `SUM`), `sql_select_limit`, and
+folds it row by row; use `GROUP_CONCAT` or `SUM`), and
 character sets other than `utf8mb4`/`utf8`/`ascii`/`binary`.
 
-`BIGINT UNSIGNED` is a `bigint` (values past 2^63 are refused).
+`BIGINT UNSIGNED` is a `bigint` (values past 2^63 are refused). A `BIT(n)` is
+read as a number. A `SET`'s members are kept in the order they were written.
 
 ## SQL Server
 
