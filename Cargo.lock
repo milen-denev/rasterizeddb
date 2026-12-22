@@ -4978,7 +4978,7 @@ dependencies = [
 
 [[package]]
 name = "rasterizeddb_asm"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "fastrand",
 ]
@@ -5248,7 +5248,7 @@ version = "2.0.0"
 
 [[package]]
 name = "rasterizeddb_router"
-version = "2.0.1"
+version = "3.0.0"
 
 [[package]]
 name = "rasterizeddb_server"
