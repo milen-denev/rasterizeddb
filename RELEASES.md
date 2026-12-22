@@ -82,7 +82,7 @@ Several ways around a policy are closed. If a database relies on row-level secur
 
 ### Native protocol
 
-- **A large scan over a native connection no longer hangs for ever.** When a second statement arrived on the same connection, or the client went away, while a table of more than about 320,000 rows was being read, the statement could sleep until the server was restarted and keep its table lock, so `ALTER TABLE` and `DROP TABLE` waited for it too. Servers from 1.2.5 to 1.2.8 have this fault, and none before was checked. Over the PostgreSQL protocol it was not seen.
+- **A large scan over a native connection no longer hangs for ever.** When a second statement arrived on the same multiplexed connection, or the client went away, while a scan was reading more than about 320,000 row versions (deleted and replaced rows count until they are vacuumed), the statement could sleep until the server was restarted and keep its table lock, so `ALTER TABLE` and `DROP TABLE` waited for it too. It was reproduced on 1.2.8; every release since 1.0.0 has the same code. It did not happen in the same test over the PostgreSQL protocol, with clients killed during a scan.
 - **A statement ending in `;` could fail over the native protocol and no other**, with `operand size does not match the column type being evaluated`: TPC-H Q19, and others whose last condition is in brackets and computes a constant (`… OR (n >= 10 AND n <= 10 + 10);`).
 
 - **The session list shows a native client's statement as it was written.** `SHOW SESSIONS` and `pg_stat_activity` showed the request's header and cancel token before it, and a superuser could read the value of a `KV SET` or `VAULT … SET` there.
