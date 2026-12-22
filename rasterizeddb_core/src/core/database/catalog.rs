@@ -877,6 +877,16 @@ impl DatabaseCatalog {
     /// discarded rather than resurrected, but the space is not reclaimed until
     /// then.
     pub async fn drop_database(&self, name: &str, current: &str) -> Result<(), String> {
+        self.drop_recorded(name, current, false).await
+    }
+
+    /// `DROP DATABASE … WITH (FORCE)`: the sessions in it are ended
+    /// (57P01), and so is each that connects before the database is gone.
+    pub async fn drop_database_force(&self, name: &str, current: &str) -> Result<(), String> {
+        self.drop_recorded(name, current, true).await
+    }
+
+    async fn drop_recorded(&self, name: &str, current: &str, force: bool) -> Result<(), String> {
         // Each ledger table and vault in it must admit its own DROP.
         if let Some(database) = self.get(name) {
             database.admit_every_special(crate::core::ledger_hooks::WriteKind::Drop)?;
@@ -890,7 +900,7 @@ impl DatabaseCatalog {
         if let Some(tombstone) = &tombstone {
             write_marker(tombstone).map_err(|e| format!("could not drop database \"{}\": {}", name, e))?;
         }
-        if let Err(e) = self.drop_unrecorded(name, current).await {
+        if let Err(e) = self.drop_held(name, current, force).await {
             if let Some(tombstone) = &tombstone {
                 let _ = std::fs::remove_file(tombstone);
             }
@@ -910,6 +920,10 @@ impl DatabaseCatalog {
     /// [`DatabaseCatalog::drop_database`] without recording it for the
     /// peers: what applying a peer's `DROP DATABASE` record does.
     pub(crate) async fn drop_unrecorded(&self, name: &str, current: &str) -> Result<(), String> {
+        self.drop_held(name, current, false).await
+    }
+
+    async fn drop_held(&self, name: &str, current: &str, force: bool) -> Result<(), String> {
         if name == self.default_name {
             return Err(format!(
                 "cannot drop the default database \"{}\"; it is the catalogue root",
@@ -923,12 +937,23 @@ impl DatabaseCatalog {
         // A client that has just closed its connections is still being
         // detached for a moment: as PostgreSQL does, the DROP waits up to
         // five seconds for the other sessions to leave before it refuses.
-        for _ in 0..50 {
+        for _ in 0..if force { 250 } else { 50 } {
             let attached = self.databases.get(name).map(|e| e.sessions.load(Ordering::Acquire)).unwrap_or(0);
             if attached == 0 {
                 break;
             }
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            // Each time round: a pool connects again as soon as it is cut.
+            if force {
+                for (pid, activity) in crate::core::cancel::activities() {
+                    if activity.database == name
+                        && let Some(session) = crate::core::cancel::session_by_pid(pid)
+                    {
+                        log::info!("session {pid} ({}@{name}) ended by DROP DATABASE … WITH (FORCE)", activity.user);
+                        session.terminate();
+                    }
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(if force { 20 } else { 100 })).await;
         }
 
         let Some(entry) = self.databases.get(name) else {
@@ -1562,6 +1587,8 @@ pub enum DatabaseStatement {
     Drop {
         name: String,
         if_exists: bool,
+        /// `[WITH] (FORCE)`: the sessions in it are ended first.
+        force: bool,
     },
     /// Lists what the catalogue holds. It belongs here rather than with the
     /// rest of the introspection surface because the executor is handed one
@@ -1865,7 +1892,21 @@ pub fn parse_database_statement(sql: &str) -> Option<Result<DatabaseStatement, S
             let Some(name) = tokens.get(index).map(|t| fold(t)) else {
                 return Some(Err("DROP DATABASE names no database".to_string()));
             };
-            Some(Ok(DatabaseStatement::Drop { name, if_exists }))
+            // `[WITH] (FORCE)`, PostgreSQL's one option. Anything else after
+            // the name is refused: it was passed over, FORCE with it.
+            let rest: String = tokens.get(index + 1..).unwrap_or_default().concat().to_ascii_uppercase();
+            let options = rest.strip_prefix("WITH").unwrap_or(&rest);
+            let force = match options.strip_prefix('(').and_then(|o| o.strip_suffix(')')) {
+                None if rest.is_empty() => false,
+                Some(list) if !list.is_empty() => match list.split(',').find(|o| *o != "FORCE") {
+                    None => true,
+                    Some(other) => {
+                        return Some(Err(format!("unrecognized DROP DATABASE option \"{}\"", other.to_ascii_lowercase())));
+                    }
+                },
+                _ => return Some(Err("DROP DATABASE takes a name and WITH (FORCE)".to_string())),
+            };
+            Some(Ok(DatabaseStatement::Drop { name, if_exists, force }))
         }
         _ => None,
     }
@@ -1936,9 +1977,27 @@ mod tests {
                 .unwrap(),
             DatabaseStatement::Drop {
                 name: "staging".to_string(),
-                if_exists: true
+                if_exists: true,
+                force: false,
             }
         );
+        for (sql, want) in [
+            ("DROP DATABASE staging", Some(false)),
+            ("DROP DATABASE staging WITH (FORCE)", Some(true)),
+            ("drop database staging with(force);", Some(true)),
+            ("DROP DATABASE IF EXISTS staging ( force )", Some(true)),
+            ("DROP DATABASE staging WITH", None),
+            ("DROP DATABASE staging WITH ()", None),
+            ("DROP DATABASE staging WITH (QUICK)", None),
+            ("DROP DATABASE staging CASCADE", None),
+        ] {
+            let got = match parse_database_statement(sql) {
+                Some(Ok(DatabaseStatement::Drop { name, force, .. })) if name == "staging" => Some(force),
+                Some(Err(_)) => None,
+                other => panic!("{sql}: {other:?}"),
+            };
+            assert_eq!(got, want, "{sql}");
+        }
         assert_eq!(
             parse_database_statement("CREATE DATABASE IF NOT EXISTS staging")
                 .unwrap()

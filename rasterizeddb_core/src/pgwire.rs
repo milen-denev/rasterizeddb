@@ -9222,12 +9222,16 @@ where
             let tag = format!("SELECT {}", rows.len());
             send_query_result(stream, Some(&fields), None, &rows, &[], &tag, omit_description).await
         }
-        DatabaseStatement::Drop { name, if_exists } => {
+        DatabaseStatement::Drop { name, if_exists, force } => {
             if if_exists && state.catalog.get(&name).is_none() {
                 return send_command_complete(stream, "DROP DATABASE").await;
             }
             let current = state.database_name.clone();
-            match state.catalog.drop_database(&name, &current).await {
+            let dropped = match force {
+                true => state.catalog.drop_database_force(&name, &current).await,
+                false => state.catalog.drop_database(&name, &current).await,
+            };
+            match dropped {
                 Ok(()) => send_command_complete(stream, "DROP DATABASE").await,
                 Err(e) => fail_statement(state, stream, "55006", &e).await,
             }
@@ -12706,6 +12710,15 @@ where
     // Checked as the session's role, unless it administers or this is the
     // engine's own statement (a view's or a routine's expansion).
     let sequence_role = (!state.principal.may_administer() && state.role_rights()).then_some(state.principal.name.as_str());
+    // A read-only transaction advances no sequence (25006). A write's own
+    // verb is refused further on, and EXPLAIN runs nothing.
+    let advances = state.transaction.as_ref().map(|t| t.read_only).unwrap_or(state.default_read_only)
+        && crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"val")
+        && {
+            let head = crate::core::sql_scan::after_leading_comments(stmt).trim_start().trim_start_matches('(').trim_start();
+            ["SELECT", "WITH", "VALUES"].iter().any(|verb| crate::core::sql_scan::starts_with_keyword(head, verb))
+        };
+    let advances = advances.then(|| crate::core::rql::sequence_catalog::calls_in(stmt).into_iter().find(|(f, _)| *f != "currval")).flatten();
     let stmt = match sequence_statements::prepare_statement(database, state.current_tx(), stmt, sequence_role).await {
         Ok(None) => stmt,
         Ok(Some(text)) => {
@@ -12718,6 +12731,9 @@ where
             return Ok(());
         }
     };
+    if let Some((function, _)) = advances {
+        return fail_statement(state, stream, "25006", &read_only_message(&format!("{function}()"))).await;
+    }
     // A call of a `CREATE FUNCTION` function, as its body
     // (`rql::functions`), before views are expanded: a body may read one.
     let inlined_calls;
