@@ -529,8 +529,9 @@ fn parse_timestamp(text: &str, apply_zone: bool) -> Option<i64> {
     if bytes.last() == Some(&b'Z') || bytes.last() == Some(&b'z') {
         body = &s[..s.len() - 1];
     } else if let Some(pos) = s.rfind(['+', '-']) {
-        // Only a separator that comes after the time part can be a zone.
-        let looks_like_zone = pos > 10;
+        // Only a `-` that comes after the time part can be a zone; a date has
+        // no `+`, so one after it is (`2026-01-01+02`: midnight in that zone).
+        let looks_like_zone = pos > 10 || (pos > 0 && bytes[pos] == b'+');
         if looks_like_zone {
             let (head, tail) = s.split_at(pos);
             let sign = if tail.starts_with('-') { -1 } else { 1 };
@@ -549,6 +550,10 @@ fn parse_timestamp(text: &str, apply_zone: bool) -> Option<i64> {
                     _ => return None,
                 },
             };
+            // PostgreSQL's furthest zone is 15:59 from Greenwich.
+            if !(0..=15).contains(&hh) || !(0..=59).contains(&mm) {
+                return None;
+            }
             offset_minutes = sign * (hh * 60 + mm);
             body = head;
         }
@@ -3967,6 +3972,32 @@ mod tests {
         );
         assert_eq!(parse_timestamp_us("2026-08-20 14:00:00+0200").unwrap(), utc);
         assert_eq!(parse_timestamp_us("2026-08-20 10:00:00-02").unwrap(), utc);
+    }
+
+    /// A zone after a date alone: midnight there, as PostgreSQL reads it.
+    #[test]
+    fn a_date_with_a_zone_is_midnight_in_it() {
+        for (text, instant) in [
+            ("2026-01-01+00", "2026-01-01 00:00:00"),
+            ("2026-01-01+02", "2025-12-31 22:00:00"),
+            ("2026-01-01 +05:30", "2025-12-31 18:30:00"),
+            ("2026-01-01+0530", "2025-12-31 18:30:00"),
+            ("2026-01-01 -05", "2026-01-01 05:00:00"),
+            ("2026-1-1+15:59", "2025-12-31 08:01:00"),
+        ] {
+            assert_eq!(parse_timestamp_us(text), parse_timestamp_us(instant), "{text}");
+            assert!(parse_timestamp_us(text).is_some(), "{text}");
+        }
+        assert_eq!(parse_timestamp_local_us("2026-01-01+02"), parse_timestamp_us("2026-01-01"));
+        for text in ["2026-01-01-05:30", "2026-01-01-0530", "2026-01-01+16", "2026-01-01 10:00+16", "2026-01-01+15:60", "2026-01-01+"] {
+            assert_eq!(parse_timestamp_us(text), None, "{text}");
+        }
+        for text in ["2026-01-01+02", "2026-01-01+05:30", "2026-01-01Z"] {
+            assert_eq!(crate::core::pg_types::parse_date(text), crate::core::pg_types::parse_date("2026-01-01"), "{text}");
+        }
+        for text in ["2026-01-01+", "2026-01-01+zz", "2026-01-01ZZ"] {
+            assert_eq!(crate::core::pg_types::parse_date(text), None, "{text}");
+        }
     }
 
     /// Each against PostgreSQL 17: `INSERT INTO t (v text) VALUES (<raw>)`
