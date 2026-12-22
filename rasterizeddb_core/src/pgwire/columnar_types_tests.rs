@@ -30,12 +30,16 @@ async fn placed(db: &Arc<Database>, s: &mut Session, name: &str, columns: &str, 
         Lie::Both => rows.len().div_ceil(2),
         _ => rows.len(),
     };
-    ok(db, s, &format!("CREATE TABLE {name} ({columns})")).await;
+    // (Made so, not altered: that moves the rows behind the statement, at a
+    // time of its own.)
+    let method = if lie == Lie::Columnar { "columnar" } else { "column_only" };
+    ok(db, s, &format!("CREATE TABLE {name} ({columns}) USING {method}")).await;
     for some in rows[..first].chunks(1500) {
         ok(db, s, &format!("INSERT INTO {name} VALUES {}", some.join(", "))).await;
     }
-    let method = if lie == Lie::Columnar { "columnar" } else { "column_only" };
-    ok(db, s, &format!("ALTER TABLE {name} SET ACCESS METHOD {method}")).await;
+    if first > 0 && lie != Lie::Columnar {
+        declared_partition_statements::analytics::move_waiting(db, name).await.map_err(|e| e.1).unwrap();
+    }
     for some in rows[first..].chunks(1500) {
         ok(db, s, &format!("INSERT INTO {name} VALUES {}", some.join(", "))).await;
     }
@@ -241,6 +245,15 @@ async fn one_column_only_partition_answers_as_the_others() {
     )
     .await;
     ok(&db, &mut s, "ALTER TABLE pp2 SET ACCESS METHOD column_only").await;
+    // (Its rows are moved into row groups behind the statement.)
+    let Some(crate::core::database::relation::Relation::Plain(table)) = db.relation("pp2") else { panic!("pp2") };
+    for _ in 0..500 {
+        if crate::core::columnar::store::figures(&table).await.unwrap().rows == 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    drop(table);
     for (sql, want) in [
         ("SELECT id FROM pp WHERE a = '{1,2,3}' ORDER BY id", "1 / 2"),
         ("SELECT id FROM pp2 WHERE a = '{1,2,3}' ORDER BY id", "2"),
@@ -253,6 +266,32 @@ async fn one_column_only_partition_answers_as_the_others() {
     let e = tag(&db, &mut s, "DELETE FROM pp WHERE a <> '{1,2,3}'").await.expect_err("a condition its row groups are not tested for");
     assert!(e.contains("0A000"), "{e}");
     assert_eq!(shown(&db, &mut s, "SELECT count(*) FROM pp").await, "4");
+}
+
+/// A `cidr` is compared with an `inet`, and joined by one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cidr_is_compared_with_an_inet() {
+    let columns = "id int, k cidr, i inet";
+    let rows = [
+        "(1, '10.0.0.0/8', '10.0.0.0/8')",
+        "(2, '10.1.0.0/16', '10.1.2.3')",
+        "(3, '192.168.1.5/32', '192.168.1.5')",
+        "(4, NULL, NULL)",
+    ];
+    everywhere(
+        columns,
+        &rows,
+        &[
+            ("SELECT id, k, i FROM t ORDER BY id", "1|10.0.0.0/8|10.0.0.0/8 / 2|10.1.0.0/16|10.1.2.3 / 3|192.168.1.5/32|192.168.1.5 / 4||"),
+            ("SELECT id FROM t WHERE k = inet '10.0.0.0/8' ORDER BY id", "1"),
+            ("SELECT id FROM t WHERE k = i ORDER BY id", "1 / 3"),
+            ("SELECT id FROM t WHERE k <> i ORDER BY id", "2"),
+            ("SELECT x.id, y.id FROM t x JOIN t y ON x.k = y.i ORDER BY 1, 2", "1|1 / 3|3"),
+            ("SELECT id, k::inet FROM t ORDER BY id", "1|10.0.0.0/8 / 2|10.1.0.0/16 / 3|192.168.1.5 / 4|"),
+        ],
+    )
+    .await;
+    deletes(columns, &rows, &[("k = '10.0.0.0/8'::inet", 1, false), ("k = i", 2, false), ("k <> i", 1, false)]).await;
 }
 
 const CLOCK: &str = "id int, tm time, tz timetz, iv interval, p point, l line, s lseg, b box, c circle";
