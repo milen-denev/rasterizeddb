@@ -235,3 +235,81 @@ async fn a_generated_column_is_no_partition_key() {
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM old WHERE b < 100").await, "2");
     assert_eq!(lines(&db, &mut s, "SELECT b FROM old ORDER BY b LIMIT 2").await, "10 12");
 }
+
+/// A partition of an analytics table with `partition_by` can be taken off
+/// and attached again, which is what the restore of a dump does: each row is
+/// looked at for the bucket its tenant falls in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partition_of_a_bucketed_table_is_attached_with_its_rows() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let kinds = [
+        ("bi", "BIGINT", "i % 9", "3"),
+        ("te", "TEXT", "'t' || (i % 9)", "'t3'"),
+        ("uu", "UUID", "('00000000-0000-4000-8000-00000000000' || (i % 9))::uuid", "'00000000-0000-4000-8000-000000000003'"),
+    ];
+    for (n, (kind, ty, tenant, third)) in kinds.into_iter().enumerate() {
+        // Rows in row groups and in row files, or in row files alone.
+        let column_only = n != 1;
+        let more = if column_only { ", column_only_after = '0'" } else { "" };
+        let (from, to) = (format!("{kind}_from"), format!("{kind}_to"));
+        let columns = format!("ts TIMESTAMPTZ NOT NULL, tenant {ty}, v INT");
+        for t in [&from, &to] {
+            ok(
+                &db,
+                &mut s,
+                &format!("CREATE ANALYTICS TABLE {t} ({columns}) WITH (partition_by = 'tenant', partitions = 4, partition_interval = '1 month'{more})"),
+            )
+            .await;
+        }
+        for (low, high) in [(1, 1500), (1501, 2000)] {
+            ok(
+                &db,
+                &mut s,
+                &format!(
+                    "INSERT INTO {from} SELECT TIMESTAMPTZ '2026-01-02 00:00:00+00' + (i || ' minutes')::interval, \
+                     CASE WHEN i % 13 = 0 THEN NULL ELSE {tenant} END, i FROM generate_series({low}, {high}) i"
+                ),
+            )
+            .await;
+            if column_only && low == 1 {
+                let parts = pg_rows(&db, &mut s, &format!("SELECT relname FROM pg_class WHERE relname LIKE '{from}\\_p%' AND relkind = 'r'")).await;
+                for part in parts {
+                    group(&db, part[0].as_deref().unwrap()).await;
+                }
+            }
+        }
+        let listed = crate::core::rql::declared_partitions::listing(&db).await.unwrap();
+        let parts: Vec<(String, String)> =
+            listed.into_iter().filter(|r| r[0] == from && !r[1].is_empty()).map(|[_, name, _, _, bound]| (name, bound)).collect();
+        assert_eq!(parts.len(), 4, "{kind}: {parts:?}");
+        let asked = |t: &str| format!("SELECT count(*), sum(v), count(tenant) FROM {t}");
+        let of_one = |t: &str| format!("SELECT count(*), sum(v) FROM {t} WHERE tenant = {third}");
+        let (all, one_tenant) = (lines(&db, &mut s, &asked(&from)).await, lines(&db, &mut s, &of_one(&from)).await);
+        assert_eq!(all, "2000|2001000|1847", "{kind}");
+
+        for (name, _) in &parts {
+            ok(&db, &mut s, &format!("ALTER TABLE {from} DETACH PARTITION {name}")).await;
+        }
+        // One row of another bucket.
+        ok(&db, &mut s, &format!("CREATE TABLE {kind}_loose ({columns})")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {kind}_loose SELECT * FROM {} LIMIT 5", parts[0].0)).await;
+        ok(&db, &mut s, &format!("INSERT INTO {kind}_loose SELECT * FROM {} LIMIT 1", parts[1].0)).await;
+        let e = failed(&db, &mut s, &format!("ALTER TABLE {to} ATTACH PARTITION {kind}_loose {}", parts[0].1)).await;
+        assert!(e.contains("23514") && e.contains("is violated by some row"), "{kind}: {e}");
+
+        for (name, bound) in &parts {
+            ok(&db, &mut s, &format!("ALTER TABLE {to} ATTACH PARTITION {name} {bound}")).await;
+        }
+        assert_eq!(lines(&db, &mut s, &asked(&to)).await, all, "{kind}");
+        assert_eq!(lines(&db, &mut s, &of_one(&to)).await, one_tenant, "{kind}");
+        // A tenant's next row goes where its others are.
+        ok(&db, &mut s, &format!("INSERT INTO {to} VALUES ('2026-01-20 00:00:00+00', {third}, 0), ('2026-01-20 00:00:00+00', NULL, 0)")).await;
+        let listed = crate::core::rql::declared_partitions::listing(&db).await.unwrap();
+        assert_eq!(listed.iter().filter(|r| r[0] == to && !r[1].is_empty()).count(), 4, "{kind}");
+        let by_bucket = lines(&db, &mut s, &format!("SELECT count(*) FROM {} WHERE __rdb_bucket(tenant, 4) = 0", parts[0].0)).await;
+        let bucket_zero = lines(&db, &mut s, &format!("SELECT count(*) FROM {to} WHERE __rdb_bucket(tenant, 4) = 0")).await;
+        assert_eq!(by_bucket, bucket_zero, "{kind}");
+        ok(&db, &mut s, &format!("DROP TABLE {kind}_loose")).await;
+    }
+}

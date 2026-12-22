@@ -809,9 +809,16 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             let partition = Partition { name: name.clone(), bound, written: text };
             let condition = loaded.condition(&partition);
             let table = quote_ident(&name);
-            let all = step!(count(database, state, &format!("SELECT count(*) FROM {table}")).await?);
-            let within = step!(count(database, state, &format!("SELECT count(*) FROM {table} WHERE {condition}")).await?);
-            if all != within {
+            let fits = if loaded.parent.buckets().is_some() {
+                // A row's bucket is computed from its key: no statistics tell
+                // it, so the rows are read, and once.
+                let strays = format!("SELECT count(*) FROM {table} WHERE NOT COALESCE({condition}, FALSE)");
+                step!(count(database, state, &strays).await?) == "0"
+            } else {
+                let all = step!(count(database, state, &format!("SELECT count(*) FROM {table}")).await?);
+                all == "0" || all == step!(count(database, state, &format!("SELECT count(*) FROM {table} WHERE {condition}")).await?)
+            };
+            if !fits {
                 return Ok(Err(refuse("23514", format!("partition constraint of relation \"{name}\" is violated by some row"))));
             }
             // Its identity columns are the parent's from now on, as in
