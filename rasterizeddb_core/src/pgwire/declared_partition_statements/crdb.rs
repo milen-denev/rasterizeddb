@@ -694,6 +694,31 @@ impl CopyIn {
     }
 }
 
+/// Locks `table` against every write until the transaction ends: no row
+/// comes, goes or changes between what is written and what is deleted.
+/// A partitioned table's rows are written under its partitions' locks and
+/// not its own, so each of them is locked too: with the parent alone, an
+/// upsert that committed in between was deleted and in no file. The parent
+/// first, which a partition being made needs.
+async fn hold_still(database: &Arc<Database>, state: &mut SessionState, table: &str) -> io::Result<Result<(), Failure>> {
+    let lock = |name: &str| format!("LOCK TABLE {} IN EXCLUSIVE MODE", quote_ident(name));
+    tri!(run_plain(database, state, &lock(table), false).await?);
+    if !database.declared_partitions.contains(table) {
+        return Ok(Ok(()));
+    }
+    // Those committed by now, and this transaction's own.
+    let mut names = tri!(dp::partition_names(database, table, None).await.map_err(engine));
+    if let Some(loaded) = tri!(load(database, state, table).await) {
+        names.extend(loaded.parent.partitions.into_iter().map(|p| p.name));
+    }
+    names.sort_unstable();
+    names.dedup();
+    for name in names.iter().filter(|n| database.has_table(n)) {
+        tri!(run_plain(database, state, &lock(name), false).await?);
+    }
+    Ok(Ok(()))
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn export(
     database: &Arc<Database>,
@@ -721,9 +746,7 @@ async fn export(
         table.to_string()
     } else {
         if drain {
-            // No row comes or goes between what is written and what is
-            // deleted.
-            tri!(run_internal(database, state, &format!("LOCK TABLE {} IN EXCLUSIVE MODE", quote_ident(table))).await?.map_err(engine));
+            tri!(hold_still(database, state, table).await?);
         }
         let fields = visible_fields(&schema);
         let staging = staging_name();
