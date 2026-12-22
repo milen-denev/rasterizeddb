@@ -120,6 +120,7 @@ Several ways around a policy are closed. If a database relies on row-level secur
 
 ### Also
 
+- **A statement can be cancelled over TLS.** A cancel request sent inside an encrypted connection stopped nothing, on the server and on the gateway: tokio-postgres, and libpq's own encrypted cancel (PostgreSQL 17 and newer), send it that way. `Ctrl+C` in `psql` sends it unencrypted, and worked.
 - **A transaction in which the gateway refused a statement can no longer commit.** When the gateway itself answered an error inside a `BEGIN` (a write that belongs on another shard, a statement without a shard key), the shard was not told: the next statement ran, and `COMMIT` kept what came before the error. The block is failed on its shards now, as PostgreSQL's is: `25P02` until `ROLLBACK`, and `COMMIT` rolls back. `ROLLBACK TO SAVEPOINT` still takes it up again.
 - **`COMMIT` and `ROLLBACK` sent as prepared statements end the transaction on every shard** with `two_phase = on`. They reached one shard only.
 - **`rdb-shard move-tenant --online` and `split --online` no longer stop on an updated row.** A row changed during the copy could be put on the destination before its old version was taken off: `duplicate key value violates unique constraint`, and the move was undone. Nothing was lost; it had to be run again.

@@ -2145,11 +2145,7 @@ async fn handle_connection_inner(
         // key a session was given in BackendKeyData. Answered with nothing —
         // PostgreSQL never says whether a cancel matched anything — and the
         // connection, which exists only to carry it, is closed.
-        if first_len == 16 && first_code == CANCEL_REQUEST_CODE {
-            let pid = i32::from_be_bytes(first_buf[4..8].try_into().unwrap());
-            let key = i32::from_be_bytes(first_buf[8..12].try_into().unwrap());
-            let stopped = crate::core::cancel::cancel_request(pid, key);
-            log::debug!("pgwire CancelRequest for session {}: {}", pid, stopped);
+        if answer_cancel_request(first_len, &first_buf) {
             return Ok(());
         }
 
@@ -2254,6 +2250,17 @@ async fn handle_connection_inner(
     }
 }
 
+/// Carries out a `CancelRequest`, which `payload` is when this returns true.
+fn answer_cancel_request(length: i32, payload: &[u8]) -> bool {
+    let word = |at: usize| payload.get(at..at + 4).map(|b| i32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+    let (16, Some(CANCEL_REQUEST_CODE), Some(pid), Some(key)) = (length, word(0), word(4), word(8)) else {
+        return false;
+    };
+    let stopped = crate::core::cancel::cancel_request(pid, key);
+    log::debug!("pgwire CancelRequest for session {}: {}", pid, stopped);
+    true
+}
+
 async fn run_session_after_ssl<S>(
     catalog: Arc<DatabaseCatalog>,
     stream: &mut S,
@@ -2263,8 +2270,14 @@ async fn run_session_after_ssl<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    // After SSL negotiation (either accepted or denied), the client sends StartupMessage.
-    let (_, payload) = read_startup_packet_or_refuse(stream).await?;
+    // After SSL negotiation (either accepted or denied), the client sends
+    // StartupMessage, or a CancelRequest: libpq since PostgreSQL 17 and
+    // tokio-postgres send theirs encrypted as the session is. Read as a
+    // StartupMessage, it stopped nothing.
+    let (length, payload) = read_startup_packet_or_refuse(stream).await?;
+    if answer_cancel_request(length, &payload) {
+        return Ok(());
+    }
     let parameters = parse_startup_parameters(&payload);
     finish_startup(catalog, stream, &parameters, auth, context).await
 }
