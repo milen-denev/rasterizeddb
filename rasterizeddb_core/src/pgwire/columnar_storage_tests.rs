@@ -183,3 +183,37 @@ async fn a_rolled_back_drop_is_not_forgotten_while_the_groups_are_read() {
     let mut s = session(&db);
     assert_eq!(line(&db, &mut s, count).await, "3000|4501500");
 }
+
+/// Tables of one name in two databases are swept each for itself. Known by
+/// the name of their pointer file, the one opened last was swept for both,
+/// and the other's rolled-back drop was forgotten with nothing written down.
+///
+/// Mutation: `store::handle_of` answers the same for every file.
+#[tokio::test(flavor = "multi_thread")]
+async fn tables_of_one_name_in_two_databases_are_swept_apart() {
+    use crate::core::columnar::store;
+    crate::replication::test_support::init_globals();
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let mut dropped = Vec::new();
+    for (n, dir) in dirs.iter().enumerate() {
+        let db = Arc::new(Database::new_named(&dir.path().to_string_lossy(), false, &format!("swept_apart_{n}")).await);
+        let mut s = session(&db);
+        ok(&db, &mut s, "CREATE TABLE sa (id INT) USING column_only").await;
+        ok(&db, &mut s, "INSERT INTO sa SELECT i FROM generate_series(1, 100) i").await;
+        move_now(&db, "sa").await;
+        let table = stored(&db, "sa");
+        let tx = db.transactions.begin();
+        let seen = table.visibility_for(tx);
+        assert_eq!(store::drop_all(&*table, &seen, tx).await.unwrap(), 100);
+        drop(seen);
+        db.abort_transaction(tx);
+        dropped.push((db, s, table, tx));
+    }
+    for (db, s, table, tx) in &mut dropped {
+        let still = |m: crate::core::columnar::group::Manifest, tx: u64| m.groups.iter().any(|g| g.dropped_tx == Some(tx));
+        assert!(still(store::manifest(&table.io_schema).await.unwrap(), *tx));
+        assert!(table.neutralize_aborted_now().await.unwrap().advanced_to.is_some_and(|bound| bound > *tx));
+        assert!(!still(store::manifest(&table.io_schema).await.unwrap(), *tx), "forgotten and still written down");
+        assert_eq!(one(db, s, "SELECT count(*) FROM sa").await, "100");
+    }
+}
