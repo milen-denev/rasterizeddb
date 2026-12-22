@@ -6906,7 +6906,7 @@ pub(crate) async fn describe_query(
         }
         _ => stmt,
     };
-    let expanded_views;
+    let mut expanded_views;
     let stmt = match crate::core::rql::views::expand(database, stmt, None, Default::default()).await {
         Ok(Some(text)) => {
             // A function a view's query calls, as the execute path puts it in.
@@ -6914,6 +6914,8 @@ pub(crate) async fn describe_query(
                 Ok(Some(inlined)) => inlined,
                 _ => text,
             };
+            // The session's values its query names, as their types.
+            expanded_views = session_values::stand_ins(&expanded_views).unwrap_or(expanded_views);
             expanded_views.as_str()
         }
         _ => stmt,
@@ -12560,6 +12562,17 @@ where
                         fail_statement(state, stream, code, &message).await?;
                         return Ok(());
                     }
+                };
+                // `current_user` and the session's other values in a view's
+                // query, which are its reader's, as in PostgreSQL: the
+                // statement's own were put in before the view's text came.
+                let acl = match session_values::names_privilege_function(&text) {
+                    true => crate::core::rql::privileges::load_shared(database, state.current_tx()).await.ok(),
+                    false => None,
+                };
+                let text = match session_rewrite(state, &text, acl.as_deref().map(Vec::as_slice), database) {
+                    Ok(with_values) => with_values.unwrap_or(text),
+                    Err((code, message)) => return fail_statement(state, stream, code, &message).await,
                 };
                 stores_read = stores(&text) > 0;
                 // Through the rewrites again: the derived tables are new text.

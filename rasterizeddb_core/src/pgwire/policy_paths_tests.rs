@@ -199,6 +199,8 @@ async fn a_table_made_of_a_query_holds_the_roles_rows() {
         "CREATE TABLE x3 AS TABLE secret",
         "TABLE secret",
         "SELECT * FROM (TABLE secret) s",
+        "SELECT * INTO TEMP x4 FROM secret",
+        "SELECT * INTO x5 FROM secret",
     ] {
         let e = refused(&db, &mut s, sql).await;
         assert!(e.contains("permission denied for table secret"), "{sql}: {e}");
@@ -480,4 +482,108 @@ async fn the_analytics_jobs_run_no_body_as_a_superuser() {
     }
     assert_eq!(column(&db, &mut s, "SELECT n FROM seen").await, ["2"], "ra's two rows, not every one");
     assert_eq!(column(&db, &mut s, "SELECT id FROM carts").await, ["2"]);
+}
+
+/// A `WITH` over a guarded table, outside a block: every one returned
+/// nothing, the engine's read of the policies having taken the statement's
+/// snapshot before the `WITH` wrote its rows (`statement_snapshot::apart`).
+///
+/// Mutation: `executor::execute_as` running an `Auth` read inside the
+/// statement's snapshot.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_with_query_reads_the_roles_rows() {
+    let (db, mut s) = guarded().await;
+    for sql in [
+        "CREATE TABLE plain (id INT PRIMARY KEY, owner_name TEXT)",
+        "INSERT INTO plain VALUES (1, 'ra'), (2, 'rb'), (3, 'ra')",
+        "CREATE VIEW ras AS SELECT * FROM plain WHERE owner_name = 'ra'",
+        "GRANT SELECT ON ras TO ra",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("ra"));
+    for (sql, rows) in [
+        ("WITH w AS (SELECT * FROM docs) SELECT id FROM w ORDER BY id", vec!["1", "3"]),
+        ("WITH w AS (SELECT id FROM docs) SELECT count(*) FROM w", vec!["2"]),
+        ("WITH w AS (SELECT id FROM docs) SELECT sum(id) FROM w", vec!["4"]),
+        ("WITH w AS (SELECT id FROM docs), v AS (SELECT id FROM w) SELECT id FROM v ORDER BY id", vec!["1", "3"]),
+        ("SELECT count(*) FROM (SELECT * FROM docs) w", vec!["2"]),
+        // No policy on what this one reads: the database having any is enough.
+        ("WITH w AS (SELECT * FROM ras) SELECT id FROM w ORDER BY id", vec!["1", "3"]),
+    ] {
+        assert_eq!(column(&db, &mut s, sql).await, rows, "{sql}");
+        ok(&db, &mut s, "BEGIN").await;
+        assert_eq!(column(&db, &mut s, sql).await, rows, "in a block: {sql}");
+        ok(&db, &mut s, "COMMIT").await;
+    }
+    act_as(&mut s, None);
+    assert_eq!(column(&db, &mut s, "WITH w AS (SELECT * FROM docs) SELECT count(*) FROM w").await, ["3"]);
+}
+
+/// A view's `current_user` is its reader's, and `session_user` the login's,
+/// as in PostgreSQL. Reading one was "column current_user does not exist",
+/// for a superuser too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_view_reads_its_readers_name() {
+    let (db, mut s) = guarded().await;
+    for sql in [
+        "CREATE TABLE plain (id INT PRIMARY KEY, owner_name TEXT)",
+        "INSERT INTO plain VALUES (1, 'ra'), (2, 'rb'), (3, 'ra')",
+        "CREATE VIEW mine AS SELECT id FROM plain WHERE owner_name = current_user",
+        "CREATE VIEW me AS SELECT current_user AS who, session_user AS login",
+        "CREATE VIEW over_mine AS SELECT id FROM mine",
+        "GRANT SELECT ON mine TO ra, rb",
+        "GRANT SELECT ON me TO ra, rb",
+        "GRANT SELECT ON over_mine TO ra, rb",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(column(&db, &mut s, "SELECT who FROM me").await, ["rasterized"]);
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM mine").await, 0);
+    for (role, rows) in [("ra", vec!["1", "3"]), ("rb", vec!["2"]), ("ra", vec!["1", "3"])] {
+        act_as(&mut s, Some(role));
+        assert_eq!(column(&db, &mut s, "SELECT who FROM me").await, [role]);
+        for sql in [
+            "SELECT id FROM mine ORDER BY id",
+            "SELECT id FROM over_mine ORDER BY id",
+            "WITH w AS (SELECT * FROM mine) SELECT id FROM w ORDER BY id",
+        ] {
+            assert_eq!(column(&db, &mut s, sql).await, rows, "{role}: {sql}");
+        }
+    }
+    let (fields, returns) = describe_query(&db, "SELECT * FROM me").await.unwrap().expect("described");
+    assert!(returns);
+    assert_eq!(fields.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["who", "login"]);
+}
+
+/// The `.crdb` ways out and in go past the scan that applies a policy, so a
+/// role held to one is refused them and nothing is drained.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn crdb_files_are_refused_where_a_policy_holds_the_role() {
+    let (db, mut s) = guarded().await;
+    for sql in [
+        "CREATE TABLE col (id INT, owner_name TEXT) USING columnar",
+        "INSERT INTO col VALUES (1, 'ra'), (2, 'rb')",
+        "GRANT SELECT, INSERT, DELETE ON col TO ra",
+        "EXPORT CRDB FROM col INTO pieces",
+        "GRANT SELECT ON pieces TO ra",
+        "ALTER TABLE col ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY own ON col USING (owner_name = current_user)",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("ra"));
+    for sql in [
+        "EXPORT CRDB FROM col INTO out1",
+        "EXPORT CRDB FROM col INTO out2 DRAIN",
+        "COPY col TO STDOUT (FORMAT crdb)",
+        "IMPORT CRDB INTO col FROM pieces",
+    ] {
+        let e = refused(&db, &mut s, sql).await;
+        assert!(e.contains("0A000"), "{sql}: {e}");
+    }
+    assert_eq!(column(&db, &mut s, "SELECT id FROM col").await, ["1"]);
+    act_as(&mut s, None);
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM col").await, 2);
 }

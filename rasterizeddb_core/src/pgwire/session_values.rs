@@ -51,6 +51,24 @@ pub(crate) fn names_any(sql: &str) -> bool {
     names_privilege_function(sql) || !matches!(rewrite(sql, &session), Ok(None))
 }
 
+/// `sql` with stand-ins of the right types for the session's values: to
+/// describe a view's query, which names them (`current_user`) and is put in
+/// where no session is at hand. `None` when it names none.
+pub(crate) fn stand_ins(sql: &str) -> Option<String> {
+    let empty = |_: &str| Some(String::new());
+    let session = Session {
+        user: "",
+        session_user: "",
+        superuser: true,
+        acl: Some(&[]),
+        database: "",
+        backend_pid: 0,
+        xact: 0,
+        setting: &empty,
+    };
+    rewrite(sql, &session).ok().flatten()
+}
+
 /// The functions that read privileges, which [`rewrite`] answers when the
 /// session's ACL is given.
 const PRIVILEGE_FUNCTIONS: &[&str] = &[

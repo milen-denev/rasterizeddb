@@ -95,6 +95,18 @@ pub fn write_scope<F: std::future::Future>(f: F) -> impl std::future::Future<Out
     READ.scope(fresh_reads(), WRITE.scope((), f))
 }
 
+/// Runs `f`, a read the engine makes for itself while it prepares a
+/// statement (the policies, the roles), under snapshots of its own.
+///
+/// Inside the statement's [`scope`] such a read came first and its snapshot
+/// became the statement's. It was taken before the statement's `WITH` wrote
+/// its temporary relation under the autocommit id, so the outer query did
+/// not see that relation's rows: for a role held to a policy, every `WITH`
+/// outside a block returned nothing.
+pub fn apart<F: std::future::Future>(f: F) -> impl std::future::Future<Output = F::Output> {
+    READ.scope(fresh_reads(), f)
+}
+
 /// Whether the caller runs inside [`write_scope`].
 pub(crate) fn in_write_scope() -> bool {
     WRITE.try_with(|_| ()).is_ok()
@@ -441,6 +453,31 @@ mod tests {
             assert_eq!(kept_by(&other), Arc::as_ptr(&there), "read another database under this one's snapshot");
             let again = get_or_take(&here, || panic!("the statement's snapshot was replaced"));
             assert_eq!(kept_by(&again), Arc::as_ptr(&here));
+        })
+        .await;
+    }
+
+    /// The engine's own read inside a statement leaves the statement no
+    /// snapshot, and is not given the statement's.
+    ///
+    /// Mutation: `apart` running `f` as it is.
+    #[tokio::test]
+    async fn a_read_apart_is_not_the_statements() {
+        let m = Arc::new(TransactionManager::in_memory());
+        let take = |m: &Arc<TransactionManager>| {
+            let m = m.clone();
+            move || Visibility::for_snapshot(m.snapshot(crate::core::mvcc::transaction::FROZEN_TX), m)
+        };
+        scope(async {
+            apart(async {
+                let _ = get_or_take(&m, take(&m));
+                assert_eq!(mark(), 1);
+            })
+            .await;
+            assert_eq!(mark(), 0, "the statement was left the engine's own snapshot");
+            let _ = get_or_take(&m, take(&m));
+            apart(async { assert_eq!(mark(), 0, "handed the statement's snapshot") }).await;
+            assert_eq!(mark(), 1);
         })
         .await;
     }
