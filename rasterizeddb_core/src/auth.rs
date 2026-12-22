@@ -2097,7 +2097,9 @@ pub async fn execute_role_statement_in(
                 tx,
             )
             .await?;
-            crate::core::rql::privileges::rename_role(database, &name, &to, tx).await
+            crate::core::rql::privileges::rename_role(database, &name, &to, tx).await?;
+            // The row-level security policies that name it, too.
+            crate::core::rql::policies::rename_role(database, &name, &to, tx).await
         }
         RoleStatement::AlterPassword { name, password } => {
             if lookup_role_in(database, &name, tx).await.is_none() {
@@ -2126,6 +2128,14 @@ pub async fn execute_role_statement_in(
                 } else {
                     Err(format!("role \"{}\" does not exist", name))
                 };
+            }
+            // A policy that names it holds it back, as in PostgreSQL: left
+            // naming nobody, it would hold whoever is given the name next.
+            if let Some(policy) = crate::core::rql::policies::naming_role(database, &name, tx).await? {
+                return Err(format!(
+                    "role \"{name}\" cannot be dropped because some objects depend on it: target of {policy}; \
+                     DROP OWNED BY it, or DROP POLICY, first"
+                ));
             }
             // Its rows in the ACL go with it, in the same transaction: kept,
             // a role created later under the name was given every grant,

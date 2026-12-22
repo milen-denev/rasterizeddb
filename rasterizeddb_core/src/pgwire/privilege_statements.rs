@@ -788,6 +788,8 @@ where
                         let defaults = format!("relation = {}", crate::auth::quote(&relation));
                         privileges::delete_where(database, &defaults, tx).await.map_err(|e| fail("XX000", e))?;
                     }
+                    // Out of the policies that name it, as PostgreSQL does.
+                    crate::core::rql::policies::forget_role(database, r, tx).await.map_err(|e| fail("XX000", e))?;
                 }
                 Ok("DROP OWNED")
             }
@@ -1405,11 +1407,24 @@ fn view_owner_refusal<'a>(
 /// (`view_owner_refusal`). Run after the caller's check, which did not see
 /// these bodies (`functions::inline_calls` with `invokers_only`).
 pub(super) async fn definer_refusal(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(&'static str, String)> {
-    use crate::core::rql::functions;
-    if state.principal.may_administer() || !functions::may_call_a_routine(database, stmt).await {
+    if state.principal.may_administer() {
         return None;
     }
-    let tx = state.current_tx();
+    definer_refusal_of(database, state.principal.name.as_str(), state.current_tx(), stmt).await
+}
+
+/// [`definer_refusal`] for `me`, a role that does not administer: what a
+/// policy's expression is asked as well (`policies::context`).
+pub(crate) async fn definer_refusal_of(
+    database: &Arc<Database>,
+    me: &str,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
+    stmt: &str,
+) -> Option<(&'static str, String)> {
+    use crate::core::rql::functions;
+    if !functions::may_call_a_routine(database, stmt).await {
+        return None;
+    }
     let rows = match privileges::load_shared(database, tx).await {
         Ok(rows) => rows,
         Err(e) => return Some(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
@@ -1417,7 +1432,6 @@ pub(super) async fn definer_refusal(database: &Arc<Database>, state: &SessionSta
     if !rows.iter().any(|r| r.privilege == privileges::DEFINER) {
         return None;
     }
-    let me = state.principal.name.as_str();
     for name in functions::called_routines(database, stmt) {
         let key = format!("@function:{name}");
         if !privileges::is_definer(&rows, &key) {

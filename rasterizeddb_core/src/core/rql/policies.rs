@@ -18,6 +18,13 @@
 //! DELETE's own WHERE gains the predicate, so the prefilter and the indexes
 //! still serve it. New rows are checked as they are stored, by the
 //! row-at-a-time write path (`trigger_exec`), so a default is seen filled.
+//!
+//! A policy names relations of the database, never what the statement it is
+//! put into calls by the same name: a `WITH` item of such a name is given
+//! another (`renamed_items`), and the session's temporary tables of one are
+//! out of the way while the rows are written (`Applied::names`). What it
+//! calls and reads is resolved, and the querying role's privileges on it
+//! asked, by [`context`].
 
 use super::privileges::{self, AclRow};
 use crate::core::database::Database;
@@ -400,56 +407,102 @@ fn bypasses(rows: &[AclRow], role: &str) -> bool {
 }
 
 /// Whether `actor` is held to `table`'s policies.
-fn held(rows: &[AclRow], actor: &Actor, bypass: bool, table: &str) -> bool {
+fn held(rows: &[AclRow], actor: &Actor, table: &str) -> bool {
     let (on, forced) = rls_state(rows, table);
-    if !on || actor.superuser || bypass {
+    if !on || actor.superuser {
         return false;
     }
     forced || !privileges::owns(rows, actor.role, table)
 }
 
+/// Whether `policy` is one of `command`'s for a role acting as `acting`.
+fn applies(policy: &Policy, acting: &[String], command: &str) -> bool {
+    (policy.command == "ALL" || policy.command == command) && policy.roles.iter().any(|r| r == "public" || acting.contains(r))
+}
+
 /// The predicate the policies of `command` give `actor` on its table, from
-/// `pick` (the USING or the WITH CHECK of each, a policy's USING standing
-/// in for a missing WITH CHECK). `FALSE` when no permissive one applies.
+/// the USING or (`check`) the WITH CHECK of each, a policy's USING standing
+/// in for a missing WITH CHECK. `FALSE` when no permissive one applies: one
+/// without the expression asked for (only a WITH CHECK, for a read) admits
+/// nothing, and a restrictive one without it takes nothing away.
 fn predicate(policies: &[Policy], rows: &[AclRow], actor: &Actor, command: &str, check: bool) -> String {
     let acting = privileges::roles_of(rows, actor.role);
-    let applies = |p: &&Policy| {
-        (p.command == "ALL" || p.command == command) && p.roles.iter().any(|r| r == "public" || acting.contains(r))
+    let expr = |p: &Policy| -> Option<String> {
+        let e = if check { p.check.as_ref().or(p.using.as_ref()) } else { p.using.as_ref() };
+        e.map(|e| format!("({e})"))
     };
-    let expr = |p: &Policy| -> String {
-        let e = if check { p.check.clone().or_else(|| p.using.clone()) } else { p.using.clone() };
-        e.map_or("TRUE".to_string(), |e| format!("({e})"))
+    let of = |permissive: bool| -> Vec<String> {
+        policies.iter().filter(|p| p.permissive == permissive && applies(p, &acting, command)).filter_map(expr).collect()
     };
-    let permissive: Vec<String> = policies.iter().filter(applies).filter(|p| p.permissive).map(expr).collect();
+    let permissive = of(true);
     if permissive.is_empty() {
         return "FALSE".to_string();
     }
     let mut out = format!("({})", permissive.join(" OR "));
-    for r in policies.iter().filter(applies).filter(|p| !p.permissive) {
-        out.push_str(&format!(" AND {}", expr(r)));
+    for r in of(false) {
+        out.push_str(&format!(" AND {r}"));
     }
     out
 }
 
 /// `pred`, a policy of `from`, with its `from.column`s naming `to`, a
 /// partition of it or the alias it is read under, as SQL writes the name.
+/// Not in a subquery that reads a relation under the name `from` itself:
+/// there the name is that relation's.
 fn requalified(pred: String, from: &str, to: &str) -> String {
-    use crate::core::rql::lock_set::{tokens_spanned, word_text, Tok};
-    if crate::core::rql::views::quote_ident(from) == to {
+    use crate::core::rql::lock_set::{column_key, tokens_spanned, Tok};
+    if crate::core::rql::views::quote_ident(from) == to || !pred.contains('.') {
         return pred;
     }
     let (toks, spans) = tokens_spanned(&pred);
+    let bound = names_bound(&pred, &toks, &spans, from);
     let mut out = pred.clone();
     for i in (0..toks.len()).rev() {
         if let Tok::Word { text, quoted } = &toks[i]
             && matches!(toks.get(i + 1), Some(Tok::Punct('.')))
             && !(i > 0 && matches!(toks[i - 1], Tok::Punct('.')))
-            && word_text(text, *quoted) == from
+            && column_key(text, *quoted) == from
+            && !bound.iter().any(|query| query.contains(&i))
         {
             out.replace_range(spans[i].clone(), to);
         }
     }
     out
+}
+
+/// The queries inside the expression `pred` whose FROM gives a relation, a
+/// derived table or a function the name `name`, as tokens.
+fn names_bound(
+    pred: &str,
+    toks: &[crate::core::rql::lock_set::Tok<'_>],
+    spans: &[std::ops::Range<usize>],
+    name: &str,
+) -> Vec<std::ops::Range<usize>> {
+    use crate::core::rql::lock_set::{column_key, function_references, is_kw, label_of, query_around, relation_references, Tok};
+    let mut out: Vec<std::ops::Range<usize>> = Vec::new();
+    for r in relation_references(pred).iter().chain(&function_references(pred)) {
+        let Some(at) = token_at(spans, r.span.start) else { continue };
+        let next = spans.partition_point(|s| s.start < r.span.end);
+        if label_of(toks, next, &r.name) == name {
+            out.push(query_around(toks, at));
+        }
+    }
+    // A derived table's: `(SELECT …) [AS] name`.
+    for i in 1..toks.len() {
+        let after_paren = toks[i - 1] == Tok::Punct(')') || (is_kw(&toks[i - 1], "AS") && i > 1 && toks[i - 2] == Tok::Punct(')'));
+        if after_paren
+            && let Tok::Word { text, quoted } = &toks[i]
+            && column_key(text, *quoted) == name
+        {
+            out.push(query_around(toks, i));
+        }
+    }
+    out
+}
+
+/// The token that begins at byte `at`.
+fn token_at(spans: &[std::ops::Range<usize>], at: usize) -> Option<usize> {
+    spans.binary_search_by_key(&at, |s| s.start).ok()
 }
 
 /// `pred`, the policies of the table `r` names, as a condition on its rows
@@ -480,32 +533,41 @@ fn key_in_policy(ctx: &Context, r: &crate::core::rql::lock_set::RelationRef, qua
     Ok(format!("{own} IN (SELECT {} FROM {} WHERE {pred})", read.join(", "), quote(&r.name)))
 }
 
-/// For a `SELECT … FROM t [alias] … FOR UPDATE` whose relation is `r`: the
+/// For a query `SELECT … FROM t [alias] … FOR UPDATE`, the tokens `query`
+/// of `stmt`, that reads the relation `r` (at token `at`) and no other: the
 /// name its columns go by, where its `WHERE`'s condition begins, and where
-/// the `WHERE` ends or would. `None` when `r` is not read at its top level.
-fn lone_locked_relation(stmt: &str, r: &crate::core::rql::lock_set::RelationRef) -> Option<(String, Option<usize>, usize)> {
-    use crate::core::rql::join::find_keyword;
-    use crate::core::rql::lock_set::Tok;
-    let from = find_keyword(stmt, "FROM", 0)?;
-    if !stmt[from + "FROM".len()..r.span.start].trim().is_empty() {
+/// the `WHERE` ends or would. `None` when it reads another beside it.
+fn lone_locked_relation(
+    stmt: &str,
+    toks: &[crate::core::rql::lock_set::Tok<'_>],
+    spans: &[std::ops::Range<usize>],
+    query: std::ops::Range<usize>,
+    at: usize,
+    r: &crate::core::rql::lock_set::RelationRef,
+) -> Option<(String, Option<usize>, usize)> {
+    use crate::core::rql::lock_set::{find_at_depth, is_kw, Tok};
+    const ENDS: [&str; 11] =
+        ["GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT"];
+    let from = find_at_depth(toks, query.clone(), |i| {
+        is_kw(&toks[i], "FROM") && !(i > 0 && is_kw(&toks[i - 1], "DISTINCT"))
+    })?;
+    if from + 1 != at && !(from + 2 == at && is_kw(&toks[from + 1], "ONLY")) {
         return None;
     }
-    let end = ["GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT"]
-        .iter()
-        .filter_map(|k| find_keyword(stmt, k, r.span.end))
-        .min()?;
-    let condition = find_keyword(stmt, "WHERE", r.span.end).filter(|&w| w < end);
-    let named = &stmt[r.span.end..condition.unwrap_or(end)];
-    let (toks, spans) = crate::core::rql::lock_set::tokens_spanned(named);
-    let alias = match toks.iter().rposition(|t| matches!(t, Tok::Word { .. })) {
-        Some(at) if toks.len() <= 2 => named[spans[at].clone()].to_string(),
-        None if toks.is_empty() => crate::core::rql::views::quote_ident(&r.name),
+    let next = spans.partition_point(|s| s.start < r.span.end);
+    let end = find_at_depth(toks, next..query.end, |i| ENDS.iter().any(|kw| is_kw(&toks[i], kw)))?;
+    let condition = find_at_depth(toks, next..end, |i| is_kw(&toks[i], "WHERE"));
+    let alias = match &toks[next..condition.unwrap_or(end)] {
+        [] => crate::core::rql::views::quote_ident(&r.name),
+        [Tok::Word { .. }] => stmt[spans[next].clone()].to_string(),
+        [as_kw, Tok::Word { .. }] if is_kw(as_kw, "AS") => stmt[spans[next + 1].clone()].to_string(),
         _ => return None,
     };
-    Some((alias, condition.map(|w| w + "WHERE".len()), end))
+    Some((alias, condition.map(|w| spans[w].end), spans[end].start))
 }
 
-/// What [`apply`] made of a statement.
+/// What [`rewrite`] made of a statement.
+#[derive(Default)]
 pub struct Applied {
     /// The statement with the read and write predicates in it; `None` when
     /// it needed none.
@@ -513,25 +575,57 @@ pub struct Applied {
     /// The table a write stores new rows into and the check they must
     /// pass: the row-at-a-time path stores them.
     pub check: Option<(String, String)>,
+    /// Every name the policies' text writes, lowercased: what a later pass
+    /// over that text must not read as the session's own.
+    pub names: std::collections::HashSet<String>,
 }
 
 /// What [`rewrite`] needs, read by [`context`]: the ACL and the policies.
 pub struct Context {
     rows: std::sync::Arc<Vec<AclRow>>,
     policies: Vec<Policy>,
-    bypass: bool,
-    /// Each partition of a parent with row-level security on, by its
-    /// lowercase name, to that parent (see [`governing`]).
+    /// The policies (by table and name) this role's statements cannot be
+    /// held to, and why: one reads a table it may not, or calls a function
+    /// that cannot be put into the statement.
+    refused: std::collections::HashMap<(String, String), Refusal>,
+    /// Each partition, by its lowercase name, to its parent (see
+    /// [`governing`]).
     parents: std::collections::HashMap<String, String>,
     database: Arc<Database>,
+}
+
+impl Context {
+    /// The policies of `table` for `command`, or why the role cannot be held
+    /// to one of them.
+    fn policies_for(&self, table: &str, actor: &Actor<'_>, command: &str) -> Result<Vec<Policy>, Refusal> {
+        let acting = privileges::roles_of(&self.rows, actor.role);
+        let mut out = Vec::new();
+        for p in self.policies.iter().filter(|p| p.table == table && applies(p, &acting, command)) {
+            if let Some(refusal) = self.refused.get(&(p.table.clone(), p.name.clone())) {
+                return Err(refusal.clone());
+            }
+            out.push(p.clone());
+        }
+        Ok(out)
+    }
+
+    /// The tables whose policies hold `actor` on `table`.
+    fn holding(&self, actor: &Actor<'_>, table: &str) -> Vec<String> {
+        let mut out = governing(&self.rows, &self.parents, table);
+        out.retain(|g| held(&self.rows, actor, g));
+        out
+    }
 }
 
 /// Whether row-level security is on for `table`, its own or its parent's.
 /// For a path that takes rows past the statement's own scan and store (a
 /// bulk load), whoever runs it. An unreadable catalogue says yes.
 pub async fn governed(database: &Arc<Database>, rows: &[AclRow], table: &str, tx: Option<TxId>) -> bool {
-    match partition_parents(database, rows, tx).await {
-        Ok(parents) => rls_state(rows, &governing(rows, &parents, table)).0,
+    if !rows.iter().any(|r| r.privilege == RLS) {
+        return false;
+    }
+    match partition_parents(database, tx).await {
+        Ok(parents) => !governing(rows, &parents, table).is_empty(),
         Err(_) => true,
     }
 }
@@ -581,46 +675,46 @@ pub(crate) fn write_target(head: &str) -> Option<WriteTarget<'_>> {
     Some(WriteTarget { text, qualifier: text[spans[last].clone()].to_string(), joined, set })
 }
 
-/// The table whose row-level security governs `table`: its own when it has
-/// any, else its parent's when it is a partition of a parent with it on.
-/// A parent's statements run on its partitions (`declared_partitions`), and
-/// new partitions come by themselves, so the parent's policies are read for
+/// The tables whose row-level security governs `table`: its own when it has
+/// any, and that of every parent above it that has it on. A parent's
+/// statements run on its partitions (`declared_partitions`), and new
+/// partitions come by themselves, so the parent's policies are read for
 /// every partition, now and later, and for a partition read on its own too.
-fn governing(rows: &[AclRow], parents: &std::collections::HashMap<String, String>, table: &str) -> String {
+/// A row has to pass them all: by the time a statement is held, a partition
+/// read through its parent and one read by name are written alike.
+fn governing(rows: &[AclRow], parents: &std::collections::HashMap<String, String>, table: &str) -> Vec<String> {
+    let mut out = Vec::new();
     if rls_state(rows, table).0 {
-        return table.to_string();
+        out.push(table.to_string());
     }
-    parents.get(&table.to_ascii_lowercase()).cloned().unwrap_or_else(|| table.to_string())
+    let mut at = table.to_ascii_lowercase();
+    // As deep as partitions of partitions go, and no cycle followed for ever.
+    for _ in 0..32 {
+        let Some(parent) = parents.get(&at) else { break };
+        if let Some(r) = rows.iter().find(|r| r.privilege == RLS && r.relation.eq_ignore_ascii_case(parent))
+            && !out.contains(&r.relation)
+        {
+            out.push(r.relation.clone());
+        }
+        at = parent.to_ascii_lowercase();
+    }
+    out
 }
 
-/// The partitions of the parents that have row-level security on, to their
-/// parents: empty, with no read, when no table with it on is a parent.
-async fn partition_parents(
-    database: &Arc<Database>,
-    rows: &[AclRow],
-    tx: Option<TxId>,
-) -> Result<std::collections::HashMap<String, String>, String> {
+/// Every partition's parent, by the partition's lowercase name. Read from
+/// the catalogue, never judged by the registry of parents' names: that one
+/// may not know a parent yet (a replica's, or one whose first read failed),
+/// and a parent missing here leaves its partitions unheld. Asked only in a
+/// database where some table has row-level security on.
+async fn partition_parents(database: &Arc<Database>, tx: Option<TxId>) -> Result<std::collections::HashMap<String, String>, String> {
     use crate::core::rql::declared_partitions as dp;
     let mut out = std::collections::HashMap::new();
     if !database.has_table(dp::PART_TABLE) {
         return Ok(out);
     }
-    // Loads the registry when nothing has yet: a parent missing from it here
-    // would leave its partitions unheld.
-    dp::may_name_a_parent(database, "").await;
-    let on: std::collections::HashMap<String, String> = rows
-        .iter()
-        .filter(|r| r.privilege == RLS && database.declared_partitions.contains(&r.relation))
-        .map(|r| (r.relation.to_ascii_lowercase(), r.relation.clone()))
-        .collect();
-    if on.is_empty() {
-        return Ok(out);
-    }
     let sql = format!("SELECT name, parent FROM {} WHERE parent <> ''", dp::PART_TABLE);
     for row in dp::rows(database, &sql, tx).await? {
-        if let [name, parent] = row.as_slice()
-            && let Some(parent) = on.get(&parent.to_ascii_lowercase())
-        {
+        if let [name, parent] = row.as_slice() {
             out.insert(name.to_ascii_lowercase(), parent.clone());
         }
     }
@@ -630,105 +724,258 @@ async fn partition_parents(
 /// Reads what holding `stmt` to its tables' policies takes; `None` when
 /// none of them holds `actor` (no table has RLS on, or none it names, or it
 /// is exempt), the usual case, which costs one read of the cached ACL.
+///
+/// Said of every relation named, a `WITH` item's of a held table's name
+/// too: which of the two a reference reads is [`rewrite`]'s to tell.
 pub async fn context(database: &Arc<Database>, stmt: &str, actor: &Actor<'_>, tx: Option<TxId>) -> Result<Option<Context>, Refusal> {
     if actor.superuser {
         return Ok(None);
     }
     let rows = privileges::load_shared(database, tx).await.map_err(|e| ("42501", format!("permission denied: the privilege catalogue could not be read ({e})")))?;
-    if !rows.iter().any(|r| r.privilege == RLS) {
+    if !rows.iter().any(|r| r.privilege == RLS) || bypasses(&rows, actor.role) {
         return Ok(None);
     }
-    let bypass = bypasses(&rows, actor.role);
-    let parents = partition_parents(database, &rows, tx).await.map_err(|e| ("XX000", e))?;
-    if !crate::core::rql::lock_set::relation_references(stmt)
-        .iter()
-        .any(|r| held(&rows, actor, bypass, &governing(&rows, &parents, &r.name)))
+    let references = crate::core::rql::lock_set::relation_references(stmt);
+    if references.is_empty() {
+        return Ok(None);
+    }
+    let parents = partition_parents(database, tx).await.map_err(|e| ("XX000", e))?;
+    let mut ctx = Context {
+        rows,
+        policies: Vec::new(),
+        refused: std::collections::HashMap::new(),
+        parents,
+        database: database.clone(),
+    };
+    let mut tables: Vec<String> = Vec::new();
+    for r in &references {
+        // Some callers ask before the statement's names are folded.
+        for name in [r.name.clone(), r.name.to_ascii_lowercase()] {
+            for g in ctx.holding(actor, &name) {
+                if !tables.contains(&g) {
+                    tables.push(g);
+                }
+            }
+        }
+    }
+    if tables.is_empty() {
+        return Ok(None);
+    }
+    ctx.policies = load(database, None, tx).await.map_err(|e| ("XX000", e))?;
+    // Each policy that may apply, and those of what it reads in turn.
+    let acting = privileges::roles_of(&ctx.rows, actor.role);
+    let mut at = 0;
+    while at < tables.len() {
+        let table = tables[at].clone();
+        at += 1;
+        for n in 0..ctx.policies.len() {
+            let policy = ctx.policies[n].clone();
+            if policy.table != table || !policy.roles.iter().any(|r| r == "public" || acting.contains(r)) {
+                continue;
+            }
+            for (check, expr) in [(false, policy.using.clone()), (true, policy.check.clone())] {
+                let Some(expr) = expr else { continue };
+                match Box::pin(resolved(database, actor, tx, &table, &expr)).await {
+                    Ok(expr) => {
+                        for r in crate::core::rql::lock_set::relation_references(&expr) {
+                            for g in ctx.holding(actor, &r.name) {
+                                if !tables.contains(&g) {
+                                    tables.push(g);
+                                }
+                            }
+                        }
+                        if check {
+                            ctx.policies[n].check = Some(expr);
+                        } else {
+                            ctx.policies[n].using = Some(expr);
+                        }
+                    }
+                    // Said only when a statement needs this policy.
+                    Err(refusal) => {
+                        ctx.refused.insert((policy.table.clone(), policy.name.clone()), refusal);
+                    }
+                }
+            }
+        }
+    }
+    Ok(Some(ctx))
+}
+
+/// `expr`, a policy's expression on `table`, as a statement can hold it:
+/// its names folded, the functions it calls and the views it reads written
+/// out, which the statement's own passes did before the policy was put in.
+/// The querying role's privileges are asked on what it calls and reads, as
+/// PostgreSQL asks them: a `SECURITY DEFINER` function and a view read with
+/// their owners'.
+async fn resolved(database: &Arc<Database>, actor: &Actor<'_>, tx: Option<TxId>, table: &str, expr: &str) -> Result<String, Refusal> {
+    use crate::core::rql::{functions, views};
+    use crate::pgwire::privilege_statements;
+    let whole = |text: &str| match crate::core::rql::lock_set::unclosed(text, true) {
+        Some(problem) => Err(("42601", format!("{problem} in a policy for table \"{table}\""))),
+        None => Ok(()),
+    };
+    whole(expr)?;
+    let head = format!("SELECT 1 FROM {}", views::quote_ident(table));
+    // The condition of `head WHERE …`, which every pass below leaves so.
+    let condition = |text: &str| -> Result<String, Refusal> {
+        let plain = |s: &str| s.chars().filter(|c| !c.is_whitespace() && *c != '"').collect::<String>().to_ascii_lowercase();
+        crate::core::rql::join::find_keyword(text, "WHERE", 0)
+            .filter(|&at| plain(&text[..at]) == plain(&head))
+            .map(|at| text[at + "WHERE".len()..].trim().to_string())
+            .ok_or_else(|| ("0A000", format!("a policy for table \"{table}\" cannot be put into a statement: {expr}")))
+    };
+    let mut text = crate::core::sql_scan::fold_core_statement(&format!("{head} WHERE {expr}")).into_owned();
+    if !expr.contains('(') {
+        return condition(&text);
+    }
+    let mut changed = false;
+    if let Some(inlined) = functions::inline_calls(database, &text, tx, Some(actor.role), true).await? {
+        text = inlined;
+        changed = true;
+    }
+    // Asked with the views still named.
+    let read = format!("SELECT 1 WHERE {}", condition(&text)?);
+    if !crate::core::rql::lock_set::relation_references(&read).is_empty()
+        && let Some(refusal) = privilege_statements::check_role(database, actor.role, tx, &read).await
     {
-        return Ok(None);
+        return Err(refusal);
     }
-    let policies = load(database, None, tx).await.map_err(|e| ("XX000", e))?;
-    Ok(Some(Context { rows, policies, bypass, parents, database: database.clone() }))
+    if let Some(refusal) = privilege_statements::definer_refusal_of(database, actor.role, tx, &text).await {
+        return Err(refusal);
+    }
+    if let Some(inlined) = functions::inline_calls(database, &text, tx, None, false).await? {
+        text = inlined;
+        changed = true;
+    }
+    if let Some(expanded) = views::expand(database, &text, tx, views::ExpandOptions::default()).await? {
+        // A function a view's query calls, as the view's.
+        text = functions::inline_calls(database, &expanded, tx, None, false).await?.unwrap_or(expanded);
+        changed = true;
+    }
+    if changed {
+        // New text: the rewrites every statement's text gets.
+        text = crate::pgwire::rewrite_statement_text(database, &text)?.into_owned();
+    }
+    let out = condition(&text)?;
+    whole(&out)?;
+    Ok(out)
 }
 
 /// The statement `stmt` held to the policies of the tables it names
 /// (module comment). `substitute` puts the session's values in a policy's
 /// expression (`current_user`), which runs as part of the statement.
 pub fn rewrite(ctx: &Context, stmt: &str, actor: &Actor<'_>, substitute: &dyn Fn(&str) -> String) -> Result<Applied, Refusal> {
-    rewrite_within(ctx, stmt, actor, substitute, &mut Vec::new())
+    rewrite_locked(ctx, stmt, actor, substitute, &[])
 }
 
-/// [`rewrite`] inside the policies of the tables in `within`: a policy's
-/// expression is run with the querying role's rights, as in PostgreSQL, so
-/// a table it reads is held to that table's own policies, and a policy
-/// that comes back to a table it is already inside is refused (42P17).
+/// [`rewrite`], for a query whose locking clause was run ahead of it and
+/// taken out: `locked` are the relations it locked, each with the name its
+/// columns go by. PostgreSQL reads those rows under the UPDATE policies too.
+pub fn rewrite_locked(
+    ctx: &Context,
+    stmt: &str,
+    actor: &Actor<'_>,
+    substitute: &dyn Fn(&str) -> String,
+    locked: &[(String, String)],
+) -> Result<Applied, Refusal> {
+    rewrite_within(ctx, stmt, actor, substitute, locked, &mut Vec::new())
+}
+
+/// [`rewrite_locked`] inside the policies of the tables in `within`: a
+/// policy's expression is run with the querying role's rights, as in
+/// PostgreSQL, so a table it reads is held to that table's own policies, and
+/// a policy that comes back to a table it is already inside is refused
+/// (42P17).
 fn rewrite_within(
     ctx: &Context,
     stmt: &str,
     actor: &Actor<'_>,
     substitute: &dyn Fn(&str) -> String,
+    locked: &[(String, String)],
     within: &mut Vec<String>,
 ) -> Result<Applied, Refusal> {
-    use crate::core::mvcc::table_locks::TableMode;
-    let rows = &ctx.rows;
-    let bypass = ctx.bypass;
+    use crate::core::rql::lock_set::{cte_at, cte_items, find_at_depth, is_kw, label_of, locks_relation, query_around, tokens_spanned};
+    use crate::core::rql::views::quote_ident;
     // What is added at the end stands before an extended statement's `;`.
     let stmt = stmt.trim_end().trim_end_matches(';').trim_end();
+    // The predicates go beside the statement's own conditions, in
+    // parentheses: a `)` that closes nothing would end those, and what
+    // follows it would be held to nothing.
+    if let Some(problem) = crate::core::rql::lock_set::unclosed(stmt, true) {
+        return Err(("42601", problem));
+    }
+    let (toks, spans) = tokens_spanned(stmt);
     let references = crate::core::rql::lock_set::relation_references(stmt);
-    let held_refs: Vec<_> = references
-        .iter()
-        .map(|r| (r, governing(rows, &ctx.parents, &r.name)))
-        .filter(|(_, g)| held(rows, actor, bypass, g))
-        .collect();
-    let all = &ctx.policies;
-    let of = |t: &str| -> Vec<Policy> { all.iter().filter(|p| p.table == t).cloned().collect() };
-    // A predicate with the session's values in it, its own reads held.
-    let mut hold = |table: &str, pred: String| -> Result<String, Refusal> {
-        let pred = substitute(&pred);
-        if !crate::core::sql_scan::contains_ignore_ascii_case(&pred, b"SELECT") {
-            return Ok(pred);
+    let items = cte_items(&toks);
+    let rows = &ctx.rows;
+    // The policies of `command` on `governed`, `r` being the relation they
+    // hold, with the session's values in them and their own reads held.
+    let mut policy = |governed: &[String], relation: &str, command: &str, check: bool| -> Result<String, Refusal> {
+        let mut all = Vec::with_capacity(governed.len());
+        for table in governed {
+            let pred = predicate(&ctx.policies_for(table, actor, command)?, rows, actor, command, check);
+            let pred = substitute(&requalified(pred, table, &quote_ident(relation)));
+            if !crate::core::sql_scan::contains_ignore_ascii_case(&pred, b"SELECT") {
+                all.push(pred);
+                continue;
+            }
+            let key = table.to_ascii_lowercase();
+            if within.contains(&key) {
+                return Err(("42P17", format!("infinite recursion detected in policy for relation \"{table}\"")));
+            }
+            within.push(key);
+            let probe = format!("SELECT 1 WHERE {pred}");
+            let inner = rewrite_within(ctx, &probe, actor, substitute, &[], within);
+            within.pop();
+            all.push(match inner?.text {
+                Some(text) => text
+                    .strip_prefix("SELECT 1 WHERE ")
+                    .map(str::to_string)
+                    .ok_or_else(|| ("0A000", format!("the policies of table \"{table}\" cannot be held to those of what they read")))?,
+                None => pred,
+            });
         }
-        let key = table.to_ascii_lowercase();
-        if within.contains(&key) {
-            return Err(("42P17", format!("infinite recursion detected in policy for relation \"{table}\"")));
-        }
-        within.push(key);
-        let probe = format!("SELECT 1 WHERE {pred}");
-        let inner = rewrite_within(ctx, &probe, actor, substitute, within);
-        within.pop();
-        Ok(match inner?.text {
-            Some(text) => text.strip_prefix("SELECT 1 WHERE ").map(str::to_string).unwrap_or(pred),
-            None => pred,
-        })
+        Ok(all.join(" AND "))
     };
     let head = stmt.trim_start().split(|c: char| c.is_whitespace()).next().unwrap_or("").to_ascii_uppercase();
     let mut replaced: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-    let mut append: Option<String> = None;
     let mut check = None;
-    for (r, governed_by) in held_refs {
-        let policies = of(&governed_by);
-        let predicate = |policies: &[Policy], rows: &[AclRow], actor: &Actor, command: &str, check: bool| {
-            requalified(predicate(policies, rows, actor, command, check), &governed_by, &crate::core::rql::views::quote_ident(&r.name))
+    // The items a reference to a held table's name reads.
+    let mut shadowing: Vec<usize> = Vec::new();
+    for r in &references {
+        let governed = ctx.holding(actor, &r.name);
+        if governed.is_empty() {
+            continue;
+        }
+        let Some(at) = token_at(&spans, r.span.start) else {
+            return Err(("0A000", format!("table {} with row-level security is read in a way that cannot be held to its policies", r.name)));
         };
+        let one_word = spans[at] == r.span;
+        if one_word
+            && !r.is_written()
+            && let Some(item) = cte_at(&items, &r.name, at)
+        {
+            shadowing.push(item);
+            continue;
+        }
+        let next = spans.partition_point(|s| s.start < r.span.end);
+        let label = label_of(&toks, next, &r.name);
         // A query's locking clause (`FOR UPDATE`, `FOR SHARE`) takes a row
         // lock, not a write: the rows are those it may read and, as in
         // PostgreSQL, those its UPDATE policies let it change.
-        let locking = head == "SELECT" && r.mode != TableMode::AccessShare;
-        if locking {
-            // In the statement's own WHERE: the rows of a derived table are
+        let query = query_around(&toks, at);
+        if r.locking && locks_relation(&toks, &query, &label) {
+            // In the query's own WHERE: the rows of a derived table are
             // not locked, and a lock that takes nothing hands every session
             // the same rows.
-            let pred = format!(
-                "{} AND {}",
-                predicate(&policies, rows, actor, "SELECT", false),
-                predicate(&policies, rows, actor, "UPDATE", false)
-            );
-            let Some((alias, condition, end)) = lone_locked_relation(stmt, r).filter(|_| references.len() == 1) else {
+            let Some((alias, condition, end)) = lone_locked_relation(stmt, &toks, &spans, query, at, r) else {
                 return Err((
                     "0A000",
                     format!("a locking clause on table {} with row-level security is supported only in a query that reads it alone", r.name),
                 ));
             };
-            let pred = own_rows(ctx, r, &alias, hold(&governed_by, pred)?)?;
+            let pred = format!("{} AND {}", policy(&governed, &r.name, "SELECT", false)?, policy(&governed, &r.name, "UPDATE", false)?);
+            let pred = own_rows(ctx, r, &alias, pred)?;
             match condition {
                 Some(at) => {
                     replaced.push((at..at, format!(" {pred} AND (")));
@@ -738,9 +985,18 @@ fn rewrite_within(
             }
             continue;
         }
-        if r.mode == TableMode::AccessShare {
-            let pred = hold(&governed_by, predicate(&policies, rows, actor, "SELECT", false))?;
-            let quoted = crate::core::rql::views::quote_ident(&r.name);
+        if !r.is_written() {
+            let mut pred = policy(&governed, &r.name, "SELECT", false)?;
+            // By its label where the table is read more than once; a
+            // partition by its parent's name, whose label it lost.
+            let alone = references.iter().filter(|x| x.name == r.name).count() == 1;
+            let was_locked = locked.iter().any(|(name, of)| {
+                (*name == r.name && (alone || *of == label)) || governed.iter().any(|g| g == name && *g != r.name)
+            });
+            if was_locked {
+                pred = format!("{pred} AND {}", policy(&governed, &r.name, "UPDATE", false)?);
+            }
+            let quoted = quote_ident(&r.name);
             let derived = format!("(SELECT * FROM {quoted} WHERE {pred})");
             replaced.push((r.span.clone(), if r.aliased { derived } else { format!("{derived} AS {quoted}") }));
             continue;
@@ -748,62 +1004,350 @@ fn rewrite_within(
         // The statement's own target, at its top level: anything else (a
         // data-modifying CTE, MERGE) is refused rather than half held.
         let top_level = matches!(head.as_str(), "INSERT" | "UPDATE" | "DELETE")
-            && crate::core::rql::lock_set::relation_references(stmt)
-                .iter()
-                .find(|x| x.mode != TableMode::AccessShare)
-                .is_some_and(|x| x.span == r.span);
+            && references.iter().find(|x| x.is_written()).is_some_and(|x| x.span == r.span);
         if !top_level {
             return Err((
                 "0A000",
                 format!("a write to table {} with row-level security here is supported only as the statement itself, not in a CTE or MERGE", r.name),
             ));
         }
-        match head.as_str() {
-            "INSERT" => {
-                check = Some((r.name.clone(), hold(&governed_by, predicate(&policies, rows, actor, "INSERT", true))?));
+        let returning = find_at_depth(&toks, 0..toks.len(), |i| is_kw(&toks[i], "RETURNING"));
+        let end = returning.map_or(stmt.len(), |i| spans[i].start);
+        let target = write_target(&stmt[..end]);
+        // The SELECT policies hold the rows a statement reads, and a new row
+        // it could read back, as in PostgreSQL: one that reads no column of
+        // the table needs no right to read it.
+        let reads = reads_target(ctx, r, target.as_ref(), stmt, returning.map(|i| spans[i].end));
+        let mut new_rows = |command: &str| -> Result<(String, String), Refusal> {
+            let mut pred = policy(&governed, &r.name, command, true)?;
+            if reads {
+                pred = format!("{pred} AND {}", policy(&governed, &r.name, "SELECT", false)?);
             }
-            "UPDATE" | "DELETE" => {
-                let mut pred = predicate(&policies, rows, actor, &head, false);
-                // The rows it changes are rows it can see.
-                let select = predicate(&policies, rows, actor, "SELECT", false);
-                pred = format!("{pred} AND {select}");
-                let pred = hold(&governed_by, pred)?;
-                // Beside another relation, or under an alias, the policy's
-                // own column names would be ambiguous or unknown: its rows
-                // are named by their key instead.
-                let written = crate::core::rql::lexer_ir::returning_split(stmt).map(|(h, _)| h).unwrap_or(stmt);
-                append = Some(match write_target(written) {
-                    Some(target) if target.joined.is_some() => key_in_policy(ctx, r, &target.qualifier, &pred)?,
-                    Some(target) if r.aliased => own_rows(ctx, r, &target.qualifier, pred)?,
-                    _ => pred,
-                });
-                if head == "UPDATE" {
-                    check = Some((r.name.clone(), hold(&governed_by, predicate(&policies, rows, actor, "UPDATE", true))?));
-                }
+            Ok((r.name.clone(), pred))
+        };
+        if head == "INSERT" {
+            check = Some(new_rows("INSERT")?);
+            continue;
+        }
+        if head == "UPDATE" {
+            check = Some(new_rows("UPDATE")?);
+        }
+        let mut pred = policy(&governed, &r.name, &head, false)?;
+        if reads {
+            // The rows it changes are rows it can see.
+            pred = format!("{pred} AND {}", policy(&governed, &r.name, "SELECT", false)?);
+        }
+        // Beside another relation, or under an alias, the policy's own
+        // column names would be ambiguous or unknown: its rows are named by
+        // their key instead.
+        let pred = match target {
+            Some(target) if target.joined.is_some() => key_in_policy(ctx, r, &target.qualifier, &pred)?,
+            Some(target) if r.aliased => own_rows(ctx, r, &target.qualifier, pred)?,
+            _ => pred,
+        };
+        match find_at_depth(&toks, 0..returning.unwrap_or(toks.len()), |i| is_kw(&toks[i], "WHERE")) {
+            Some(at) => {
+                let after = spans[at].end;
+                replaced.push((after..after, format!(" {pred} AND (")));
+                replaced.push((end..end, ") ".to_string()));
             }
-            _ => unreachable!("checked above"),
+            None => replaced.push((end..end, format!(" WHERE {pred} "))),
         }
     }
+    if replaced.is_empty() && check.is_none() && shadowing.is_empty() {
+        return Ok(Applied::default());
+    }
+    let names: std::collections::HashSet<String> = replaced
+        .iter()
+        .map(|(_, text)| text.as_str())
+        .chain(check.iter().map(|(_, text)| text.as_str()))
+        .flat_map(crate::core::rql::lock_set::named_words)
+        .map(|w| w.name.to_ascii_lowercase())
+        .collect();
+    replaced.extend(renamed_items(stmt, &toks, &spans, &references, &items, &names, &shadowing));
     // Every edit at its place in the original text, applied from the last:
     // a replacement may stand after the WHERE (a subquery in it) as well as
     // before it (a FROM or USING list).
-    if let Some(pred) = append {
-        let returning = crate::core::rql::lexer_ir::returning_split(stmt).map(|(h, _)| h.len()).unwrap_or(stmt.len());
-        match crate::core::rql::join::find_keyword(&stmt[..returning], "WHERE", 0) {
-            Some(at) => {
-                let after = at + "WHERE".len();
-                replaced.push((after..after, format!(" {pred} AND (")));
-                replaced.push((returning..returning, ")".to_string()));
-            }
-            None => replaced.push((returning..returning, format!(" WHERE {pred}"))),
-        }
-    }
     let mut text = stmt.to_string();
     replaced.sort_by(|(a, _), (b, _)| b.start.cmp(&a.start).then(b.end.cmp(&a.end)));
     for (span, value) in replaced {
         text.replace_range(span, &value);
     }
-    Ok(Applied { text: Some(text), check })
+    Ok(Applied { text: Some(text.trim_end().to_string()), check, names })
+}
+
+/// The edits that give another name to each `WITH` item of `stmt` named
+/// like something the policies' text writes (`names`), and to those in
+/// `shadowing`. A `WITH` item is put in by name, over the whole text, so one
+/// named like a table a policy reads was read in its place, and the client
+/// chose which rows the policy admits. A reference keeps the old name as its
+/// alias, so the statement's columns still read.
+fn renamed_items(
+    stmt: &str,
+    toks: &[crate::core::rql::lock_set::Tok<'_>],
+    spans: &[std::ops::Range<usize>],
+    references: &[crate::core::rql::lock_set::RelationRef],
+    items: &[crate::core::rql::lock_set::CteItem],
+    names: &std::collections::HashSet<String>,
+    shadowing: &[usize],
+) -> Vec<(std::ops::Range<usize>, String)> {
+    use crate::core::rql::lock_set::{column_key, cte_at, Tok};
+    let mut out = Vec::new();
+    let mut n = 0usize;
+    let renamed: Vec<Option<String>> = items
+        .iter()
+        .enumerate()
+        .map(|(i, item)| {
+            if !shadowing.contains(&i) && !names.contains(&item.name.to_ascii_lowercase()) {
+                return None;
+            }
+            loop {
+                n += 1;
+                let name = format!("__with_item_{n}");
+                if !stmt.contains(&name) && !names.contains(&name) {
+                    return Some(name);
+                }
+            }
+        })
+        .collect();
+    for (item, name) in items.iter().zip(&renamed) {
+        if let Some(name) = name {
+            out.push((spans[item.name_at].clone(), name.clone()));
+        }
+    }
+    for r in references {
+        let Some(at) = token_at(spans, r.span.start).filter(|&at| spans[at] == r.span && !r.is_written()) else { continue };
+        let Tok::Word { text, quoted } = &toks[at] else { continue };
+        if let Some(name) = cte_at(items, &column_key(text, *quoted), at).and_then(|i| renamed[i].as_ref()) {
+            let alias = if r.aliased { String::new() } else { format!(" AS {}", &stmt[r.span.clone()]) };
+            out.push((r.span.clone(), format!("{name}{alias}")));
+        }
+    }
+    out
+}
+
+/// Whether the write `stmt` of the table `r` names reads a column of it: in
+/// a `SET` value, a `FROM` or `USING` list, its `WHERE` or its `RETURNING`
+/// (whose list begins at byte `returning`). What PostgreSQL asks SELECT for.
+/// Said yes when it cannot be told.
+fn reads_target(
+    ctx: &Context,
+    r: &crate::core::rql::lock_set::RelationRef,
+    target: Option<&WriteTarget<'_>>,
+    stmt: &str,
+    returning: Option<usize>,
+) -> bool {
+    use crate::core::rql::lock_set::{column_key, is_kw, tokens_spanned, Tok};
+    let Some(view) = ctx.database.schema_view(&r.name) else { return true };
+    let columns: Vec<String> = view
+        .schema()
+        .fields
+        .iter()
+        .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name))
+        .map(|f| f.name.to_ascii_lowercase())
+        .collect();
+    drop(view);
+    let qualifier = target.map(|t| t.qualifier.trim_matches('"').to_ascii_lowercase());
+    const SYSTEM: [&str; 6] = ["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid"];
+    let named_in = |text: &str| {
+        let (toks, _) = tokens_spanned(text);
+        toks.iter().enumerate().any(|(i, t)| match t {
+            // `*` as a column list; not a product, nor `count(*)`'s.
+            Tok::Punct('*') => i == 0 || matches!(toks[i - 1], Tok::Punct(',' | '.')),
+            Tok::Word { text, quoted } if i == 0 || !is_kw(&toks[i - 1], "AS") => {
+                let word = column_key(text, *quoted).to_ascii_lowercase();
+                columns.contains(&word)
+                    || SYSTEM.contains(&word.as_str())
+                    || word.eq_ignore_ascii_case(&r.name)
+                    || qualifier.as_deref() == Some(word.as_str())
+            }
+            _ => false,
+        })
+    };
+    if returning.is_some_and(|at| named_in(&stmt[at..])) {
+        return true;
+    }
+    if crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "INSERT") {
+        return false;
+    }
+    let Some(target) = target else { return true };
+    // Where a piece of `stmt` ends in it.
+    let end_of = |piece: &str| (piece.as_ptr() as usize + piece.len()).checked_sub(stmt.as_ptr() as usize).filter(|&at| at <= stmt.len());
+    let update = crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "UPDATE");
+    let Some(rest) = end_of(if update { target.set } else { target.text }).and_then(|at| stmt.get(at..)) else { return true };
+    if named_in(rest) {
+        return true;
+    }
+    update
+        && crate::core::sql_scan::split_top_level(target.set, b',').iter().any(|item| match item.split_once('=') {
+            // The engine's own count of a row's versions is no read of it.
+            Some((column, _)) if column.trim().trim_matches('"') == crate::core::rql::row_version::COLUMN => false,
+            Some((column, value)) => column.matches('"').count() % 2 == 1 || named_in(value),
+            None => true,
+        })
+}
+
+/// `ALTER ROLE from RENAME TO to`, for the policies that name the role:
+/// kept under the old name, a restrictive policy stopped holding it.
+pub async fn rename_role(database: &Arc<Database>, from: &str, to: &str, tx: Option<TxId>) -> Result<(), String> {
+    for mut policy in load(database, None, tx).await? {
+        if policy.roles.iter().any(|r| r == from) {
+            for r in &mut policy.roles {
+                if r.as_str() == from {
+                    *r = to.to_string();
+                }
+            }
+            store(database, &policy, tx).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The first policy that names `role`, as `policy p on table t`.
+pub async fn naming_role(database: &Arc<Database>, role: &str, tx: Option<TxId>) -> Result<Option<String>, String> {
+    let all = load(database, None, tx).await?;
+    Ok(all.iter().find(|p| p.roles.iter().any(|r| r == role)).map(|p| format!("policy {} on table {}", p.name, p.table)))
+}
+
+/// `DROP OWNED BY role`: the role taken out of the policies that name it,
+/// and a policy that names no other dropped, as PostgreSQL does.
+pub async fn forget_role(database: &Arc<Database>, role: &str, tx: Option<TxId>) -> Result<(), String> {
+    for mut policy in load(database, None, tx).await? {
+        if !policy.roles.iter().any(|r| r == role) {
+            continue;
+        }
+        policy.roles.retain(|r| r != role);
+        if policy.roles.is_empty() {
+            remove(database, &policy.table, Some(&policy.name), tx).await?;
+        } else {
+            store(database, &policy, tx).await?;
+        }
+    }
+    Ok(())
+}
+
+/// `ALTER TABLE table RENAME COLUMN from TO to`, for the policies that name
+/// the column, `table`'s and those that read it: PostgreSQL's know a column
+/// by number and follow it. Refused (0A000) where a policy names it in a way
+/// the text does not tell apart. `store_them` false only asks.
+pub async fn rename_column(
+    database: &Arc<Database>,
+    table: &str,
+    from: &str,
+    to: &str,
+    tx: Option<TxId>,
+    store_them: bool,
+) -> Result<(), Refusal> {
+    let has = |relation: &str| {
+        relation.eq_ignore_ascii_case(table)
+            || database
+                .schema_view(relation)
+                .is_some_and(|v| v.schema().fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(from)))
+    };
+    for mut policy in load(database, None, tx).await.map_err(|e| ("XX000", e))? {
+        let mut changed = false;
+        for expr in [&mut policy.using, &mut policy.check].into_iter().flatten() {
+            match with_column_renamed(expr, &policy.table, table, from, to, &has) {
+                Ok(None) => {}
+                Ok(Some(text)) => {
+                    *expr = text;
+                    changed = true;
+                }
+                Err(()) => {
+                    return Err((
+                        "0A000",
+                        format!(
+                            "cannot rename column \"{from}\" of table \"{table}\": policy {} on table {} names it in a \
+                             subquery this cannot follow; drop the policy first and create it again",
+                            policy.name, policy.table
+                        ),
+                    ));
+                }
+            }
+        }
+        if changed && store_them {
+            store(database, &policy, tx).await.map_err(|e| ("XX000", e))?;
+        }
+    }
+    Ok(())
+}
+
+/// `expr`, a policy's expression on `base`, with the column `from` of
+/// `table` named `to`; `None` when it names no such column, `Err` when it
+/// cannot be told whose a name is. `has` says whether a relation has a
+/// column of the old name.
+fn with_column_renamed(
+    expr: &str,
+    base: &str,
+    table: &str,
+    from: &str,
+    to: &str,
+    has: &dyn Fn(&str) -> bool,
+) -> Result<Option<String>, ()> {
+    use crate::core::rql::lock_set::{column_key, cte_items, is_kw, label_of, query_around, relation_references, tokens_spanned, Tok};
+    let (toks, spans) = tokens_spanned(expr);
+    let is_from = |t: &Tok<'_>| matches!(t, Tok::Word { text, quoted } if column_key(text, *quoted).eq_ignore_ascii_case(from));
+    if !toks.iter().any(is_from) {
+        return Ok(None);
+    }
+    // Each relation read: the query it is read in, its label, its name.
+    let mut read: Vec<(std::ops::Range<usize>, String, String)> = Vec::new();
+    let mut names: Vec<usize> = Vec::new();
+    for r in relation_references(expr) {
+        let at = token_at(&spans, r.span.start).ok_or(())?;
+        let next = spans.partition_point(|s| s.start < r.span.end);
+        names.extend(at..next);
+        read.push((query_around(&toks, at), label_of(&toks, next, &r.name).to_ascii_lowercase(), r.name));
+    }
+    let concerned = base.eq_ignore_ascii_case(table) || read.iter().any(|(_, _, name)| name.eq_ignore_ascii_case(table));
+    if !concerned {
+        return Ok(None);
+    }
+    // A derived table's or a WITH item's columns are named by its query.
+    let derived = (1..toks.len().saturating_sub(1)).any(|i| {
+        toks[i] == Tok::Punct('(')
+            && ["SELECT", "WITH", "VALUES"].iter().any(|kw| is_kw(&toks[i + 1], kw))
+            && (toks[i - 1] == Tok::Punct(',') || ["FROM", "JOIN", "LATERAL"].iter().any(|kw| is_kw(&toks[i - 1], kw)))
+    });
+    if derived || !cte_items(&toks).is_empty() {
+        return Err(());
+    }
+    // The innermost query first.
+    read.sort_by_key(|(query, _, _)| query.len());
+    let mut edits: Vec<std::ops::Range<usize>> = Vec::new();
+    for (i, t) in toks.iter().enumerate() {
+        let before = i.checked_sub(1).map(|p| &toks[p]);
+        if !is_from(t)
+            || names.contains(&i)
+            || matches!(toks.get(i + 1), Some(Tok::Punct('(' | '.')))
+            || before == Some(&Tok::Punct(':'))
+            || before.is_some_and(|b| is_kw(b, "AS"))
+        {
+            continue;
+        }
+        let owner = if before == Some(&Tok::Punct('.')) {
+            let Some(Tok::Word { text, quoted }) = i.checked_sub(2).map(|p| &toks[p]) else { return Err(()) };
+            let qualifier = column_key(text, *quoted).to_ascii_lowercase();
+            match read.iter().find(|(query, label, _)| query.contains(&i) && *label == qualifier) {
+                Some((_, _, name)) => name.as_str(),
+                None if qualifier.eq_ignore_ascii_case(base) => base,
+                None => return Err(()),
+            }
+        } else {
+            read.iter().find(|(query, _, name)| query.contains(&i) && has(name)).map_or(base, |(_, _, name)| name.as_str())
+        };
+        if owner.eq_ignore_ascii_case(table) {
+            edits.push(spans[i].clone());
+        }
+    }
+    if edits.is_empty() {
+        return Ok(None);
+    }
+    let mut out = expr.to_string();
+    for span in edits.into_iter().rev() {
+        out.replace_range(span, &crate::core::rql::views::quote_ident(to));
+    }
+    Ok(Some(out))
 }
 
 #[cfg(test)]

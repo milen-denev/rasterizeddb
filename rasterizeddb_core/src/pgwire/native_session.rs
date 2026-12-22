@@ -1019,6 +1019,8 @@ impl NativeSession {
                 // `COMMENT ON TABLE | COLUMN …`: stored by pgwire's path
                 // (`rql::comments`); the engine has no statement of that name.
                 || crate::core::rql::comments::parse(stmt).is_some()
+                // Row-level security's statements (`rql::policies`).
+                || crate::core::rql::policies::parse_policy_statement(stmt).is_some()
         };
         // A correlated scalar subquery and a derived table are both written
         // in parentheses: a statement with none has neither, and is not
@@ -1051,6 +1053,13 @@ impl NativeSession {
             head_end -= 1;
         }
         let upper_head = stmt[..head_end].to_ascii_uppercase();
+        // A table's row-level security policies are dropped with it and
+        // follow its columns' names (`policies::rename_column`).
+        if (upper_head.starts_with("ALTER TABLE") || upper_head.starts_with("DROP TABLE"))
+            && database.has_table(crate::core::rql::policies::POLICY_TABLE)
+        {
+            return true;
+        }
         if upper_head.starts_with("CREATE TEMP")
             || upper_head.starts_with("CREATE LOCAL TEMP")
             || upper_head.starts_with("CREATE GLOBAL TEMP")

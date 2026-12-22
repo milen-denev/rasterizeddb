@@ -120,6 +120,8 @@ mod columnar_tests;
 mod wide_numeric_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod triggered_write_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
+mod policy_rules_tests;
 #[cfg(test)]
 mod plpgsql_foreach_tests;
 #[cfg(test)]
@@ -5217,6 +5219,155 @@ fn with_locked_keys(plain: &str, keys: &[Option<Vec<String>>]) -> String {
         n += 1;
     }
     out
+}
+
+/// The lock statements of a split query (`join_lock_split`) as the session's
+/// role may run them: they run ahead of the query, so ahead of its checks,
+/// and past the policies its tables are held to. The role's privileges on
+/// `plain`, the query without its clause, are asked first, then UPDATE on
+/// each table locked, and each statement in `locks` is held to its policies.
+/// Returned are the relations locked, whose rows the query then reads under
+/// the UPDATE policies too.
+async fn hold_locks(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stmt: &str,
+    plain: &str,
+    locks: &mut [String],
+) -> io::Result<Result<Vec<(String, String)>, (String, String)>> {
+    use crate::core::rql::{lock_set, privileges};
+    use crate::core::sql_scan::fold_core_statement;
+    let locked = lock_set::locked_relations(&fold_core_statement(stmt));
+    let read = fold_core_statement(plain).into_owned();
+    let read = temp_tables::rewrite(&state.temp_tables, &read).unwrap_or(read);
+    if let Some((code, message)) = privilege_statements::check(database, state, &read).await {
+        return Ok(Err((code.to_string(), message)));
+    }
+    let rows = match privileges::load_shared(database, state.current_tx()).await {
+        Ok(rows) => rows,
+        Err(e) => return Ok(Err(("42501".to_string(), format!("permission denied: the privilege catalogue could not be read ({e})")))),
+    };
+    let me = state.principal.name.as_str();
+    for (name, _) in &locked {
+        if state.temp_tables.iter().any(|t| t.name == *name) || !database.has_table(name) {
+            continue;
+        }
+        // On one column is enough, as PostgreSQL asks of a row lock.
+        if !privileges::allows(&rows, me, name, "UPDATE") && privileges::granted_columns(&rows, me, name, "UPDATE").is_empty() {
+            return Ok(Err(("42501".to_string(), format!("permission denied for table {name}"))));
+        }
+    }
+    drop(rows);
+    for lock in locks.iter_mut() {
+        let text = fold_core_statement(lock).into_owned();
+        let text = temp_tables::rewrite(&state.temp_tables, &text).unwrap_or(text);
+        // A partitioned parent holds no rows to lock.
+        let of_parent = lock_set::relation_references(&text).first().is_some_and(|r| database.declared_partitions.contains(&r.name));
+        let held = match Box::pin(held_to_policies(database, state, &text, &[], !of_parent)).await? {
+            Ok(applied) => applied.text,
+            Err(e) => return Ok(Err(e)),
+        };
+        *lock = match held {
+            Some(held) => {
+                // New text, run as it is: the rewrites every statement gets.
+                let again = match rewrite_statement_text(database, &held) {
+                    Ok(again) => again.into_owned(),
+                    Err((code, message)) => return Ok(Err((code.to_string(), message))),
+                };
+                match crate::core::rql::executor::fold_where_constants_checked(&again) {
+                    Ok(folded) => folded,
+                    Err(e) => return Ok(Err((sqlstate_for(&e).to_string(), e))),
+                }
+            }
+            None => text,
+        };
+    }
+    Ok(Ok(locked))
+}
+
+/// `stmt` held to the row-level security policies (R3) of the tables it
+/// names, for the session's role. `locked` are the relations whose rows were
+/// locked ahead of it ([`hold_locks`]). A policy may read a partitioned
+/// parent, which holds no rows of its own: with `expand` such a parent
+/// becomes its partitions.
+async fn held_to_policies(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stmt: &str,
+    locked: &[(String, String)],
+    expand: bool,
+) -> io::Result<Result<crate::core::rql::policies::Applied, (String, String)>> {
+    use crate::core::rql::policies;
+    let role = state.principal.name.clone();
+    let actor = policies::Actor { role: &role, superuser: false };
+    let context = match policies::context(database, stmt, &actor, state.current_tx()).await {
+        Ok(Some(context)) => context,
+        Ok(None) => return Ok(Ok(policies::Applied::default())),
+        Err((code, message)) => return Ok(Err((code.to_string(), message))),
+    };
+    let applied = {
+        let session: &SessionState = state;
+        let substitute = |pred: &str| -> String {
+            let probe = format!("SELECT {pred}");
+            match session_rewrite(session, &probe, None, database) {
+                Ok(Some(text)) => text.strip_prefix("SELECT ").map(str::to_string).unwrap_or(text),
+                _ => pred.to_string(),
+            }
+        };
+        policies::rewrite_locked(&context, stmt, &actor, &substitute, locked)
+    };
+    let mut applied = match applied {
+        Ok(applied) => applied,
+        Err((code, message)) => return Ok(Err((code.to_string(), message))),
+    };
+    let Some(text) = applied.text.take() else { return Ok(Ok(applied)) };
+    let text = if expand && crate::core::rql::declared_partitions::may_name_a_parent(database, &text).await {
+        use declared_partition_statements::Rewrite;
+        match Box::pin(declared_partition_statements::rewrite(database, state, &text)).await? {
+            Ok(Rewrite::Unchanged) => text,
+            Ok(Rewrite::Text(again)) => again,
+            Ok(Rewrite::Many { .. }) => {
+                let message = "this write cannot be held to its row-level security policies";
+                return Ok(Err(("0A000".to_string(), message.to_string())));
+            }
+            Err(e) => return Ok(Err(e)),
+        }
+    } else {
+        text
+    };
+    applied.text = Some(text);
+    Ok(Ok(applied))
+}
+
+/// The session's temporary tables that have one of `names`, taken out of
+/// it: the names a policy writes are permanent tables', and a write run a row
+/// at a time reads its text again. For the caller to put back.
+fn take_temporaries(state: &mut SessionState, names: &std::collections::HashSet<String>) -> Vec<temp_tables::TempTable> {
+    if names.is_empty() || state.temp_tables.is_empty() {
+        return Vec::new();
+    }
+    let (taken, kept) = std::mem::take(&mut state.temp_tables)
+        .into_iter()
+        .partition(|t| names.contains(&t.name.to_ascii_lowercase()));
+    state.temp_tables = kept;
+    taken
+}
+
+/// The table, the old and the new name of an `ALTER TABLE … RENAME COLUMN`,
+/// in a database with row-level security policies, whose text names columns.
+fn renamed_column(database: &Database, stmt: &str) -> Option<(String, String, String)> {
+    use crate::core::rql::lexer_alter::{parse_alter_table, AlterAction};
+    if !database.has_table(crate::core::rql::policies::POLICY_TABLE)
+        || !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"RENAME")
+    {
+        return None;
+    }
+    let text = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
+    let parsed = parse_alter_table(&crate::core::sql_scan::fold_core_statement(&text)).ok()?;
+    match parsed.action {
+        AlterAction::RenameColumn { from, to } => Some((parsed.table_name, from, to)),
+        _ => None,
+    }
 }
 
 fn top_level_join_lock_split(database: &Database, stmt: &str) -> Option<(Vec<String>, String)> {
@@ -11586,6 +11737,14 @@ where
     if ran.is_ok() && !state.statement_failed && let Some(ddl) = crate::core::rql::views::table_ddl(stmt) {
         trigger_exec::after_table_ddl(database, state.current_tx(), &ddl).await;
         declared_partition_statements::after_table_ddl(database, state.current_tx(), &ddl).await;
+        // The policies that name a renamed column follow it. A temporary
+        // table has none, and hides the table of its name.
+        if let Some((table, from, to)) = renamed_column(database, stmt)
+            && !state.temp_tables.iter().any(|t| t.name == table)
+            && let Err((_, e)) = crate::core::rql::policies::rename_column(database, &table, &from, &to, state.current_tx(), true).await
+        {
+            log::error!("the policies that name column {from} of {table}, now {to}, were not changed: {e}");
+        }
     }
     ran
 }
@@ -11833,6 +11992,24 @@ where
         };
     }
 
+    // Row-level security (R3): a condition that closes a parenthesis it did
+    // not open ends the one the passes below put it in, and what follows it
+    // is held to nothing. Refused before the first of them, as PostgreSQL
+    // refuses it; the text of a role exempt from policies is not read.
+    if !state.principal.may_administer()
+        && database.has_table(crate::core::rql::privileges::ACL_TABLE)
+        && {
+            let head = crate::core::sql_scan::after_leading_comments(stmt).trim_start();
+            head.starts_with('(')
+                || ["SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "WITH", "COPY", "EXPLAIN", "CREATE", "VALUES", "TABLE"]
+                    .iter()
+                    .any(|verb| crate::core::sql_scan::starts_with_keyword(head, verb))
+        }
+        && let Some(problem) = crate::core::rql::lock_set::unclosed(stmt, false)
+    {
+        return fail_statement(state, stream, "42601", &problem).await;
+    }
+
     // `SELECT i.indkey`: printed as an int2vector (`sql_scan::vector_outputs`).
     // The client's statement only: the engine's own reruns of a statement
     // (a lateral's outer rows) read the column as the array it is.
@@ -11860,6 +12037,17 @@ where
     // table's rows are locked by key first, in the session's transaction,
     // and the join runs without the clause (`join_lock_split`).
     let mut join_locked = join_lock_split(database, stmt);
+    // The relations it locked, for a role held to policies.
+    let mut locked: Vec<(String, String)> = Vec::new();
+    if let Some((locks, plain)) = &mut join_locked
+        && !state.principal.may_administer()
+        && !state.view_internal
+    {
+        match Box::pin(hold_locks(database, state, stmt, plain, locks)).await? {
+            Ok(relations) => locked = relations,
+            Err((code, message)) => return fail_statement(state, stream, &code, &message).await,
+        }
+    }
     if let Some((locks, plain)) = &mut join_locked {
         // A `SKIP LOCKED` split reads its keys from its lock statement, so
         // that one runs outside a block too (it takes and frees its locks
@@ -12068,6 +12256,16 @@ where
         && let Some(parsed) = crate::core::rql::policies::parse_policy_statement(stmt)
     {
         return privilege_statements::handle_policy_statement(database, state, stream, parsed).await;
+    }
+    // A column a policy names in a way its text does not tell apart cannot be
+    // renamed under it: refused before any part of the table is changed.
+    if !state.view_internal
+        && let Some((table, from, to)) = renamed_column(database, stmt)
+        && privilege_statements::check(database, state, stmt).await.is_none()
+        && let Err((code, message)) =
+            crate::core::rql::policies::rename_column(database, &table, &from, &to, state.current_tx(), false).await
+    {
+        return fail_statement(state, stream, code, &message).await;
     }
     if !state.partition_internal
         && database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
@@ -12414,52 +12612,30 @@ where
     // row at a time.
     let rls_text;
     let mut rls_check: Option<(String, String)> = None;
+    let mut policy_names = std::collections::HashSet::new();
     let stmt = if role_scoped {
-        let role = state.principal.name.clone();
-        let actor = crate::core::rql::policies::Actor { role: &role, superuser: false };
-        let substitute = |pred: &str| -> String {
-            let probe = format!("SELECT {pred}");
-            match session_rewrite(state, &probe, None, database) {
-                Ok(Some(text)) => text.strip_prefix("SELECT ").map(str::to_string).unwrap_or(text),
-                _ => pred.to_string(),
-            }
-        };
-        let context = match crate::core::rql::policies::context(database, stmt, &actor, state.current_tx()).await {
-            Ok(context) => context,
-            Err((code, message)) => return fail_statement(state, stream, code, &message).await,
-        };
-        let applied = match &context {
-            Some(context) => crate::core::rql::policies::rewrite(context, stmt, &actor, &substitute),
-            None => Ok(crate::core::rql::policies::Applied { text: None, check: None }),
-        };
-        match applied {
+        // A write still naming a partitioned parent reaches no partition: it
+        // is held as it stands, and changes no row.
+        let of_no_partition = database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
+            && ["UPDATE", "DELETE"].iter().any(|verb| crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), verb))
+            && crate::core::rql::lock_set::relation_references(stmt)
+                .iter()
+                .find(|r| r.is_written())
+                .is_some_and(|r| database.declared_partitions.contains(&r.name));
+        match Box::pin(held_to_policies(database, state, stmt, &locked, !of_no_partition)).await? {
             Ok(applied) => {
-                rls_check = applied.check;
+                rls_check = applied.check.filter(|_| !of_no_partition);
+                policy_names = applied.names;
                 match applied.text {
                     Some(text) => {
                         crate::core::rql::prepared::note_rewritten();
-                        // A policy may read a partitioned parent, which holds
-                        // no rows of its own: its partitions, as above.
-                        rls_text = if crate::core::rql::declared_partitions::may_name_a_parent(database, &text).await {
-                            use declared_partition_statements::Rewrite;
-                            match Box::pin(declared_partition_statements::rewrite(database, state, &text)).await? {
-                                Ok(Rewrite::Unchanged) => text,
-                                Ok(Rewrite::Text(again)) => again,
-                                Ok(Rewrite::Many { .. }) => {
-                                    let message = "this write cannot be held to its row-level security policies";
-                                    return fail_statement(state, stream, "0A000", message).await;
-                                }
-                                Err((code, message)) => return fail_statement(state, stream, &code, &message).await,
-                            }
-                        } else {
-                            text
-                        };
+                        rls_text = text;
                         rls_text.as_str()
                     }
                     None => stmt,
                 }
             }
-            Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+            Err((code, message)) => return fail_statement(state, stream, &code, &message).await,
         }
     } else {
         stmt
@@ -12470,14 +12646,22 @@ where
         } else {
             crate::core::rql::triggers::Event::Update
         };
-        return trigger_exec::run_triggered_write_checked(database, state, stream, stmt, event, &table, result_formats, omit_description, Some(check))
-            .await;
+        let hidden = take_temporaries(state, &policy_names);
+        let ran = trigger_exec::run_triggered_write_checked(
+            database, state, stream, stmt, event, &table, result_formats, omit_description, Some(check),
+        )
+        .await;
+        state.temp_tables.extend(hidden);
+        return ran;
     }
     // A write to a table with triggers runs a row at a time
     // (`trigger_exec`).
     if let Some((event, table)) = trigger_exec::triggered_write(database, state, stmt).await {
-        return trigger_exec::run_triggered_write(database, state, stream, stmt, event, &table, result_formats, omit_description)
-            .await;
+        let hidden = take_temporaries(state, &policy_names);
+        let ran =
+            trigger_exec::run_triggered_write(database, state, stream, stmt, event, &table, result_formats, omit_description).await;
+        state.temp_tables.extend(hidden);
+        return ran;
     }
 
     // A data-modifying CTE and the statement it feeds are one statement, so

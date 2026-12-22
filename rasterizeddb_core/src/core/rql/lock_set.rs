@@ -476,7 +476,7 @@ pub fn ssi_shape(sql: &str) -> Option<SsiShape> {
 }
 
 /// A column's name as [`SsiShape::point`] spells it.
-fn column_key(text: &str, quoted: bool) -> String {
+pub(crate) fn column_key(text: &str, quoted: bool) -> String {
     if quoted { word_text(text, true) } else { text.to_ascii_lowercase() }
 }
 
@@ -868,6 +868,8 @@ struct Found {
     next: usize,
     /// A function in a `FROM` list (`FROM f(x)`): `next` is past its `)`.
     function: bool,
+    /// A read whose mode a locking clause somewhere in the statement raised.
+    locking: bool,
 }
 
 /// A relation a statement reads or writes, where it is written: the byte
@@ -878,6 +880,18 @@ pub struct RelationRef {
     pub mode: TableMode,
     pub span: std::ops::Range<usize>,
     pub aliased: bool,
+    /// A read, for all its ROW EXCLUSIVE mode: a locking clause somewhere in
+    /// the statement raised it ([`locks_relation`] says whether its own rows
+    /// are the ones locked).
+    pub locking: bool,
+}
+
+impl RelationRef {
+    /// Whether the statement writes this relation (`INSERT INTO`, `UPDATE`,
+    /// `DELETE FROM`).
+    pub fn is_written(&self) -> bool {
+        self.mode != TableMode::AccessShare && !self.locking
+    }
 }
 
 /// Every relation `sql` names where a relation is read or written (`FROM`,
@@ -899,7 +913,7 @@ pub fn relation_references(sql: &str) -> Vec<RelationRef> {
             let first = spans.get(f.start)?;
             let last = spans.get(f.next.checked_sub(1)?)?;
             let aliased = skip_alias(&toks, f.next) != f.next;
-            Some(RelationRef { name: f.name, mode: f.mode, span: first.start..last.end, aliased })
+            Some(RelationRef { name: f.name, mode: f.mode, span: first.start..last.end, aliased, locking: f.locking })
         })
         .collect()
 }
@@ -919,9 +933,285 @@ pub fn function_references(sql: &str) -> Vec<RelationRef> {
             let first = spans.get(f.start)?;
             let last = spans.get(f.next.checked_sub(1)?)?;
             let aliased = skip_alias(&toks, f.next) != f.next;
-            Some(RelationRef { name: f.name, mode: f.mode, span: first.start..last.end, aliased })
+            Some(RelationRef { name: f.name, mode: f.mode, span: first.start..last.end, aliased, locking: f.locking })
         })
         .collect()
+}
+
+/// The tokens of the query or write `toks[at]` stands in: what the innermost
+/// parentheses around it that open one hold, or the whole statement.
+pub(crate) fn query_around(toks: &[Tok<'_>], at: usize) -> std::ops::Range<usize> {
+    let mut open: Vec<usize> = Vec::new();
+    for (i, t) in toks.iter().enumerate().take(at) {
+        match t {
+            Tok::Punct('(') => open.push(i),
+            Tok::Punct(')') => {
+                open.pop();
+            }
+            _ => {}
+        }
+    }
+    for &i in open.iter().rev() {
+        let writes = |t: &Tok<'_>| ["INSERT", "UPDATE", "DELETE"].iter().any(|kw| is_kw(t, kw));
+        if opens_a_query(toks.get(i + 1)) || toks.get(i + 1).is_some_and(writes) {
+            let past = past_parens(toks, i);
+            let end = if toks.get(past - 1) == Some(&Tok::Punct(')')) { past - 1 } else { past };
+            return i + 1..end;
+        }
+    }
+    0..toks.len()
+}
+
+/// The first token of `range` outside its own parentheses that `wanted`
+/// takes.
+pub(crate) fn find_at_depth(
+    toks: &[Tok<'_>],
+    range: std::ops::Range<usize>,
+    wanted: impl Fn(usize) -> bool,
+) -> Option<usize> {
+    let mut depth = 0usize;
+    for i in range {
+        match toks.get(i)? {
+            Tok::Punct('(') => depth += 1,
+            Tok::Punct(')') => depth = depth.saturating_sub(1),
+            _ if depth == 0 && wanted(i) => return Some(i),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Whether a locking clause of the query `query` locks the rows of its
+/// relation `label`: one with no `OF` list, or one that names it.
+pub(crate) fn locks_relation(toks: &[Tok<'_>], query: &std::ops::Range<usize>, label: &str) -> bool {
+    let mut from = query.start;
+    let clause = |i: usize| {
+        is_kw(&toks[i], "FOR")
+            && toks.get(i + 1).is_some_and(|n| ["UPDATE", "SHARE", "NO", "KEY"].iter().any(|kw| is_kw(n, kw)))
+    };
+    while let Some(at) = find_at_depth(toks, from..query.end, clause) {
+        let mut i = at + 1;
+        while i < query.end && ["NO", "KEY", "UPDATE", "SHARE"].iter().any(|kw| is_kw(&toks[i], kw)) {
+            i += 1;
+        }
+        if i >= query.end || !is_kw(&toks[i], "OF") {
+            return true;
+        }
+        while i + 1 < query.end {
+            i += 1;
+            match &toks[i] {
+                t if ["NOWAIT", "SKIP", "FOR"].iter().any(|kw| is_kw(t, kw)) => break,
+                Tok::Word { text, quoted } if column_key(text, *quoted) == label => return true,
+                _ => {}
+            }
+        }
+        from = i.max(at + 1);
+    }
+    false
+}
+
+/// The name a relation's columns go by: its alias, or `name` itself.
+/// `next` is the token just past its name.
+pub(crate) fn label_of(toks: &[Tok<'_>], next: usize, name: &str) -> String {
+    let at = if toks.get(next).is_some_and(|t| is_kw(t, "AS")) { next + 1 } else { next };
+    match toks.get(at) {
+        Some(t @ Tok::Word { text, quoted }) if *quoted || !reserved(t) => column_key(text, *quoted),
+        _ => name.to_string(),
+    }
+}
+
+/// The relations whose rows a locking clause of `sql` locks, each with the
+/// name its columns go by.
+pub(crate) fn locked_relations(sql: &str) -> Vec<(String, String)> {
+    let toks = tokens(sql);
+    if ddl_targets(&toks).is_some() {
+        return Vec::new();
+    }
+    scan(&toks)
+        .into_iter()
+        .filter(|f| f.locking && !f.function)
+        .filter_map(|f| {
+            let label = label_of(&toks, f.next, &f.name);
+            locks_relation(&toks, &query_around(&toks, f.start), &label).then_some((f.name, label))
+        })
+        .collect()
+}
+
+/// One item of a `WITH` clause: its name, the token that writes it, and the
+/// tokens a reference to it can stand in.
+#[derive(Debug)]
+pub(crate) struct CteItem {
+    pub name: String,
+    pub name_at: usize,
+    pub scopes: Vec<std::ops::Range<usize>>,
+}
+
+/// Every `WITH` item of a statement, at every depth, with PostgreSQL's
+/// scope for each: the later items' bodies and the query the clause belongs
+/// to, and every body, its own among them, under `RECURSIVE`.
+pub(crate) fn cte_items(toks: &[Tok<'_>]) -> Vec<CteItem> {
+    let mut out = Vec::new();
+    for with in 0..toks.len() {
+        if !is_kw(&toks[with], "WITH") {
+            continue;
+        }
+        let mut at = with + 1;
+        let recursive = toks.get(at).is_some_and(|t| is_kw(t, "RECURSIVE"));
+        if recursive {
+            at += 1;
+        }
+        // Each item's name and body.
+        let mut items: Vec<(String, usize, std::ops::Range<usize>)> = Vec::new();
+        while let Some(Tok::Word { text, quoted }) = toks.get(at) {
+            let mut i = at + 1;
+            if toks.get(i) == Some(&Tok::Punct('(')) {
+                i = past_parens(toks, i);
+            }
+            if !toks.get(i).is_some_and(|t| is_kw(t, "AS")) {
+                break;
+            }
+            i += 1;
+            while toks.get(i).is_some_and(|t| is_kw(t, "NOT") || is_kw(t, "MATERIALIZED")) {
+                i += 1;
+            }
+            if toks.get(i) != Some(&Tok::Punct('(')) {
+                break;
+            }
+            let past = past_parens(toks, i);
+            items.push((column_key(text, *quoted), at, i + 1..past));
+            at = past;
+            if toks.get(at) != Some(&Tok::Punct(',')) {
+                break;
+            }
+            at += 1;
+        }
+        if items.is_empty() {
+            continue;
+        }
+        // The query it belongs to: to the end of the parentheses around it.
+        let mut depth = 0usize;
+        let mut end = toks.len();
+        for (i, t) in toks.iter().enumerate().skip(at) {
+            match t {
+                Tok::Punct('(') => depth += 1,
+                Tok::Punct(')') if depth == 0 => {
+                    end = i;
+                    break;
+                }
+                Tok::Punct(')') => depth -= 1,
+                _ => {}
+            }
+        }
+        for (n, (name, name_at, _)) in items.iter().enumerate() {
+            let bodies = items.iter().enumerate().filter(|(m, _)| recursive || *m > n).map(|(_, (_, _, body))| body.clone());
+            let scopes = bodies.chain(std::iter::once(at..end)).collect();
+            out.push(CteItem { name: name.clone(), name_at: *name_at, scopes });
+        }
+    }
+    out
+}
+
+/// The item of `items` that `name` written at token `at` reads: the
+/// innermost one in scope there.
+pub(crate) fn cte_at(items: &[CteItem], name: &str, at: usize) -> Option<usize> {
+    items
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| c.name == name && c.scopes.iter().any(|s| s.contains(&at)))
+        .max_by_key(|(_, c)| c.name_at)
+        .map(|(i, _)| i)
+}
+
+/// What keeps `sql` from being one whole piece of text, in PostgreSQL's
+/// words: a parenthesis that closes nothing or stays open, a string, quoted
+/// name or comment left open. Text put inside other text must be whole, or
+/// it ends the parentheses around it and says something else after them.
+/// `spliced` also refuses a `;` and a line comment that runs to the end.
+pub(crate) fn unclosed(sql: &str, spliced: bool) -> Option<String> {
+    let b = sql.as_bytes();
+    // Past the closing quote; `None` when there is none.
+    let close = |i: usize, q: u8, escapes: bool| -> Option<usize> {
+        let mut j = i + 1;
+        while j < b.len() {
+            if escapes && b[j] == b'\\' {
+                j += 2;
+            } else if b[j] != q {
+                j += 1;
+            } else if b.get(j + 1) == Some(&q) {
+                j += 2;
+            } else {
+                return Some(j + 1);
+            }
+        }
+        None
+    };
+    let near = |i: usize| sql.get(i..).unwrap_or("").chars().take(40).collect::<String>();
+    let mut depth = 0usize;
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\'' => match close(i, b'\'', crate::core::sql_scan::is_escape_string_quote(b, i)) {
+                Some(end) => i = end,
+                None => return Some(format!("unterminated quoted string at or near \"{}\"", near(i))),
+            },
+            b'"' => match close(i, b'"', false) {
+                Some(end) => i = end,
+                None => return Some(format!("unterminated quoted identifier at or near \"{}\"", near(i))),
+            },
+            b'-' if b.get(i + 1) == Some(&b'-') => match memchr::memchr(b'\n', &b[i..]) {
+                Some(n) => i += n,
+                None if spliced => return Some("syntax error at end of input: a comment is left open".to_string()),
+                None => i = b.len(),
+            },
+            b'/' if b.get(i + 1) == Some(&b'*') => {
+                let mut open = 1usize;
+                let from = i;
+                i += 2;
+                while open > 0 {
+                    match b.get(i..i + 2) {
+                        Some(b"/*") => {
+                            open += 1;
+                            i += 2;
+                        }
+                        Some(b"*/") => {
+                            open -= 1;
+                            i += 2;
+                        }
+                        Some(_) => i += 1,
+                        None => return Some(format!("unterminated /* comment at or near \"{}\"", near(from))),
+                    }
+                }
+            }
+            b'$' if i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_' || b[i - 1] >= 0x80) => {
+                let mut j = i + 1;
+                while j < b.len() && (b[j].is_ascii_alphanumeric() || b[j] == b'_' || b[j] >= 0x80) {
+                    j += 1;
+                }
+                if b.get(j) != Some(&b'$') || b[i + 1..j].first().is_some_and(u8::is_ascii_digit) {
+                    i = j;
+                    continue;
+                }
+                match memchr::memmem::find(&b[j + 1..], &b[i..=j]) {
+                    Some(at) => i = j + 1 + at + (j + 1 - i),
+                    None => return Some(format!("unterminated dollar-quoted string at or near \"{}\"", near(i))),
+                }
+            }
+            b'(' => {
+                depth += 1;
+                i += 1;
+            }
+            b')' => {
+                if depth == 0 {
+                    return Some("syntax error at or near \")\"".to_string());
+                }
+                depth -= 1;
+                i += 1;
+            }
+            b';' if spliced => return Some("syntax error at or near \";\"".to_string()),
+            _ => i += 1,
+        }
+    }
+    (depth > 0).then(|| "syntax error at end of input".to_string())
 }
 
 /// An identifier a statement writes, outside its literals and comments.
@@ -1044,12 +1334,12 @@ fn scan(toks: &[Tok<'_>]) -> Vec<Found> {
             if let Some((name, start, next)) = relation_span_at(toks, i + 1) {
                 if toks.get(next) == Some(&Tok::Punct('(')) {
                     // `JOIN f(x)`: a function, not a relation.
-                    out.push(Found { name, mode: TableMode::AccessShare, start, next: past_parens(toks, next), function: true });
+                    out.push(Found { name, mode: TableMode::AccessShare, start, next: past_parens(toks, next), function: true, locking: false });
                     item_paren = Some(next);
                     i = next;
                     continue;
                 }
-                out.push(Found { name, mode: TableMode::AccessShare, start, next, function: false });
+                out.push(Found { name, mode: TableMode::AccessShare, start, next, function: false, locking: false });
                 i = next;
                 continue;
             }
@@ -1066,7 +1356,7 @@ fn scan(toks: &[Tok<'_>]) -> Vec<Found> {
         }
         if is_kw(t, "INTO") && prev.is_some_and(|p| is_kw(p, "INSERT")) {
             if let Some((name, start, next)) = relation_span_at(toks, i + 1) {
-                out.push(Found { name, mode: TableMode::RowExclusive, start, next, function: false });
+                out.push(Found { name, mode: TableMode::RowExclusive, start, next, function: false, locking: false });
                 i = next;
                 continue;
             }
@@ -1075,7 +1365,7 @@ fn scan(toks: &[Tok<'_>]) -> Vec<Found> {
             && !prev.is_some_and(|p| is_kw(p, "FOR") || is_kw(p, "KEY") || is_kw(p, "DO") || is_kw(p, "ON"))
         {
             if let Some((name, start, next)) = relation_span_at(toks, i + 1) {
-                out.push(Found { name, mode: TableMode::RowExclusive, start, next, function: false });
+                out.push(Found { name, mode: TableMode::RowExclusive, start, next, function: false, locking: false });
                 i = next;
                 continue;
             }
@@ -1093,6 +1383,7 @@ fn scan(toks: &[Tok<'_>]) -> Vec<Found> {
         for found in out.iter_mut() {
             if found.mode == TableMode::AccessShare {
                 found.mode = TableMode::RowExclusive;
+                found.locking = true;
             }
         }
     }
@@ -1133,10 +1424,10 @@ fn relation_list(toks: &[Tok<'_>], mut i: usize, mode: TableMode, out: &mut Vec<
         };
         // `FROM f(x)`: a set-returning function, not a relation.
         if toks.get(next) == Some(&Tok::Punct('(')) {
-            out.push(Found { name, mode, start, next: past_parens(toks, next), function: true });
+            out.push(Found { name, mode, start, next: past_parens(toks, next), function: true, locking: false });
             return next;
         }
-        out.push(Found { name, mode, start, next, function: false });
+        out.push(Found { name, mode, start, next, function: false, locking: false });
         i = skip_alias(toks, next);
         if toks.get(i) == Some(&Tok::Punct(',')) {
             i += 1;
@@ -1219,6 +1510,30 @@ fn is_create_table_as(toks: &[Tok<'_>]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn row_locks_ctes_and_whole_text_are_read() {
+        // A write's locking subquery is a read; its own query's rows are locked.
+        let refs = relation_references("UPDATE jobs SET a = 1 WHERE id = (SELECT id FROM jobs j ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)");
+        assert_eq!(refs.iter().map(|r| r.is_written()).collect::<Vec<_>>(), [true, false]);
+        let pair = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(locked_relations("SELECT 1 FROM d x JOIN t ON t.i = x.i FOR UPDATE OF x"), [pair("d", "x")]);
+        assert_eq!(locked_relations("SELECT 1 FROM (SELECT * FROM d FOR UPDATE) s, t"), [pair("d", "d")]);
+        assert_eq!(locked_relations("SELECT 1 FROM d WHERE i IN (SELECT i FROM t) FOR SHARE"), [pair("d", "d")]);
+        // `d` in its own body is the table, after it the item.
+        let (toks, _) = tokens_spanned("WITH d AS (SELECT * FROM d) SELECT * FROM d");
+        let items = cte_items(&toks);
+        let named: Vec<usize> = (0..toks.len()).filter(|i| is_kw(&toks[*i], "d")).collect();
+        assert_eq!(cte_at(&items, "d", named[1]), None);
+        assert_eq!(cte_at(&items, "d", named[2]), Some(0));
+        for whole in ["a = (1)", "a = ')'", "a = 'it''s'", "a = $x$ ) $x$", "a = $1", "\")\" = 1", "a /* ( */ = 1"] {
+            assert_eq!(unclosed(whole, true), None, "{whole}");
+        }
+        for open in ["a) OR (b", "(a", "a = 'x", "a = 'x''", "a /* b", "a -- b", "a = $x$ b", "\"a = 1", "a; b", "a = E'\\'"] {
+            assert!(unclosed(open, true).is_some(), "{open}");
+        }
+        assert_eq!(unclosed("DELETE FROM t -- all", false), None);
+    }
 
     #[test]
     fn a_reference_carries_where_it_is_written() {
