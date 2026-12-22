@@ -489,7 +489,9 @@ pub(crate) fn renamed_outside(expr: String, alias: &str, table: &str) -> String 
 ///
 /// `Err` for such a list with a `RIGHT` or `FULL JOIN` in it: a comma binds
 /// looser than a join, so `a, b RIGHT JOIN c` is not `(a x b) RIGHT JOIN c`.
-pub(crate) fn comma_joins(sql: &str) -> Result<Option<String>, String> {
+/// Not one before the first comma. A list that is in `written`, the
+/// statement before the policies, is left as it is.
+pub(crate) fn comma_joins(sql: &str, written: &str) -> Result<Option<String>, String> {
     use crate::core::rql::lock_set::{is_kw, tokens_spanned, Tok};
     const ENDS: [&str; 14] = [
         "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "WINDOW", "UNION", "INTERSECT", "EXCEPT",
@@ -529,12 +531,14 @@ pub(crate) fn comma_joins(sql: &str) -> Result<Option<String>, String> {
                         Tok::Punct(';') => break,
                         Tok::Punct(',') => here.push(i),
                         t if ENDS.iter().any(|w| is_kw(t, w)) || (is_kw(t, "ON") && is(i + 1, "CONFLICT")) => break,
-                        t if is_kw(t, "RIGHT") || is_kw(t, "FULL") => outer |= is(i + 1, "JOIN") || is(i + 1, "OUTER"),
+                        t if is_kw(t, "RIGHT") || is_kw(t, "FULL") => {
+                            outer |= !here.is_empty() && (is(i + 1, "JOIN") || is(i + 1, "OUTER"));
+                        }
                         _ => {}
                     }
                     i += 1;
                 }
-                if !derived || here.is_empty() {
+                if !derived || here.is_empty() || written.contains(&sql[spans[at].end..spans[i - 1].end]) {
                     continue;
                 }
                 if outer {
@@ -573,15 +577,6 @@ pub(crate) fn comma_joins(sql: &str) -> Result<Option<String>, String> {
     }
     out.push_str(&sql[copied..]);
     Ok(Some(out))
-}
-
-/// Whether a query inside the expression `expr` gives a relation, a derived
-/// table or a function the name of the table `table`.
-pub(crate) fn binds(expr: &str, table: &str) -> bool {
-    let (toks, spans) = crate::core::rql::lock_set::tokens_spanned(expr);
-    let bare = table.trim_matches('"');
-    let folded = bare.to_ascii_lowercase();
-    [bare, folded.as_str()].iter().any(|name| !names_bound(expr, &toks, &spans, name).is_empty())
 }
 
 /// The queries inside the expression `pred` whose FROM gives a relation, a

@@ -402,6 +402,10 @@ async fn a_comma_join_and_a_null_boolean_under_policies() {
         ("SELECT f.id * 10 + b.id FROM free f LEFT JOIN ta a ON a.id = f.id, tb b ORDER BY 1", "11 13 21 23"),
         ("WITH q AS (SELECT a.id * 10 + b.id AS n FROM ta a, tb b) SELECT n FROM q ORDER BY 1", "11 13 31 33"),
         ("SELECT f.id * 10 + a.id FROM free f, ta a JOIN tb b ON a.id = b.id ORDER BY 1", "11 13 21 23"),
+        // An outer join before the first comma, and a list no policy is in.
+        ("SELECT coalesce(g.id, 0) * 100 + a.id * 10 + f.id FROM free g RIGHT JOIN ta a ON a.id = g.id, free f ORDER BY 1", "31 32 111 112"),
+        ("SELECT coalesce(g.id, 0) * 100 + coalesce(a.id, 0) * 10 + f.id FROM free g FULL JOIN ta a ON a.id = g.id, free f ORDER BY 1", "31 32 111 112 201 202"),
+        ("SELECT q.id * 100 + g.id * 10 + h.id FROM (SELECT id FROM free) q, free g FULL JOIN free h ON h.id = g.id WHERE EXISTS (SELECT 1 FROM ta WHERE ta.id = q.id) ORDER BY 1", "111 122"),
         ("UPDATE r2 SET x = 1 WHERE id = 1 RETURNING id", "1"),
         ("INSERT INTO r2 VALUES (9, 1, NULL) RETURNING id", "9"),
         ("SELECT id FROM r2 ORDER BY 1", "1 9"),

@@ -9947,11 +9947,12 @@ async fn delete_using_join(
             .unwrap_or_default()
     };
     let target_columns: Vec<String> = target_fields.iter().map(|f| f.name.clone()).collect();
-    let (terms, shared) = shared_terms(recheck_terms(condition, target_alias, &target_columns), table, target_alias, source_clause);
+    let (terms, shared, as_joined) =
+        shared_terms(recheck_terms(condition, target_alias, &target_columns), table, target_alias, source_clause);
     let recheck = terms
         .filter(|t| !t.is_empty())
         .map(|terms| pad_varying_beside_padded(terms, table, target_alias, source_clause, database));
-    let (recheck_text, recheck_refs) = recheck_of(recheck, table, target_alias, &target_columns, source_clause, database);
+    let (recheck_text, recheck_refs) = recheck_of(recheck, target_alias, &target_columns, source_clause, database);
     let mut projection: Vec<String> = key.names().map(|k| format!("{}.{}", target_alias, k)).collect();
     projection.extend(recheck_refs.iter().map(|r| r.value.clone()));
     let joined_returning = returning.and_then(|r| JoinedReturning::of(r.trim(), source_clause, database));
@@ -10015,7 +10016,7 @@ async fn delete_using_join(
                         .ok_or_else(|| "a joined value cannot be written back".to_string())?;
                     bindings.push((reference.written.clone(), reference.typed(literal, &carried.column_type)));
                 }
-                Some(substitute_outer_refs(text, &bindings))
+                Some(substitute_outer_refs(&strip_qualifier(text, target_alias), &bindings))
             }
             None => None,
         };
@@ -10034,18 +10035,18 @@ async fn delete_using_join(
     // A batch of rows to a statement, as `UPDATE … FROM` writes them and for
     // the same reason: a statement per row paid a log sync per row.
     let batching = returning.is_none() && !join_write_per_row_only(table);
-    for chunk in prepared.chunks(rows_to_a_batch(recheck_text.as_deref())) {
+    for chunk in prepared.chunks(JOIN_WRITE_BATCH) {
         if !batching || chunk.len() < 2 {
             deleted +=
-                delete_each(table, chunk, shared.as_deref(), &returning_text, returning.is_some(), &mut returned, database, depth, tx).await?;
+                delete_each(table, chunk, shared.as_deref(), &returning_text, returning.is_some(), &mut returned, as_joined, database, depth, tx).await?;
             continue;
         }
         let sql = format!("DELETE FROM {} WHERE {}", table, batch_key_filter(&key, chunk, shared.as_deref()));
-        let response = run_per_row_write(sql.clone(), sql, false, database, depth, tx).await?;
+        let response = run_per_row_write(sql.clone(), sql, as_joined, database, depth, tx).await?;
         if response.first() == Some(&3u8) {
             let failed = String::from_utf8_lossy(&response[1..]).to_string();
             let mut ignored = Vec::new();
-            delete_each(table, chunk, shared.as_deref(), "", false, &mut ignored, database, depth, tx).await?;
+            delete_each(table, chunk, shared.as_deref(), "", false, &mut ignored, as_joined, database, depth, tx).await?;
             return Err(failed);
         }
         // What the delete removed, not one per key: a row another transaction
@@ -10237,12 +10238,13 @@ async fn update_from_join(
     // written, with the source row it was joined to, as PostgreSQL does.
     let recheck_at = projection.len();
     let target_columns: Vec<String> = target_schema.iter().filter(|f| !f.is_deleted).map(|f| f.name.clone()).collect();
-    let (terms, shared) =
+    let (terms, shared, unchecked) =
         shared_terms(recheck_terms(&join_condition, target_alias, &target_columns), table, target_alias, source_clause);
+    as_joined |= unchecked;
     let recheck = terms
         .filter(|t| !t.is_empty())
         .map(|terms| pad_varying_beside_padded(terms, table, target_alias, source_clause, database));
-    let (recheck_text, recheck_refs) = recheck_of(recheck, table, target_alias, &target_columns, source_clause, database);
+    let (recheck_text, recheck_refs) = recheck_of(recheck, target_alias, &target_columns, source_clause, database);
     projection.extend(recheck_refs.iter().map(|r| r.value.clone()));
     let joined_returning = returning.and_then(|r| JoinedReturning::of(r.trim(), source_clause, database));
     let returning_at = projection.len();
@@ -10430,7 +10432,7 @@ async fn update_from_join(
                     let at = recheck_at + offset;
                     bindings.push((reference.written.clone(), reference.typed(literal_at(at)?, &row.columns[at].column_type)));
                 }
-                Some(substitute_outer_refs(text, &bindings))
+                Some(substitute_outer_refs(&strip_qualifier(text, target_alias), &bindings))
             }
             None => None,
         };
@@ -10468,7 +10470,7 @@ async fn update_from_join(
     // join's order as they always have. So does any batch with a column
     // `batch_update_sql` cannot type (`batch_cast_type`).
     let batching = returning.is_none() && !join_write_per_row_only(table);
-    for chunk in prepared.chunks(rows_to_a_batch(recheck_text.as_deref())) {
+    for chunk in prepared.chunks(JOIN_WRITE_BATCH) {
         let batch = if batching && chunk.len() > 1 {
             batch_update_sql(table, &columns, chunk, shared.as_deref(), &key, &target_schema, &target_modifiers)
         } else {
@@ -10614,21 +10616,42 @@ impl JoinedWrite {
 /// by its own name. They ask the same of every row, so a batch asks them
 /// once: written beside each row's key, a row security policy's subquery ran
 /// for every row, and a batch held more subqueries than a statement may.
+///
+/// `true` when a term was left out: its subquery reads the source, or the
+/// target's own table. The rows are then written under the join's snapshot,
+/// where one changed since is a conflict and the statement runs again, so
+/// nothing of it is to be rechecked. Asked again of a row being written, the
+/// first read `hold.id = a.id` as `hold`'s own column, held of no row under a
+/// `NOT EXISTS`, and the write passed them all over; the second saw what the
+/// batches before it wrote, and passed over the rows after the first 128.
+/// Both without an error.
 fn shared_terms(
     terms: Option<Vec<String>>,
     table: &str,
     target_alias: &str,
     source_clause: &str,
-) -> (Option<Vec<String>>, Option<String>) {
-    let Some(terms) = terms else { return (None, None) };
+) -> (Option<Vec<String>>, Option<String>, bool) {
+    let Some(terms) = terms else { return (None, None, false) };
     let sources = source_aliases(source_clause);
-    let (shared, own): (Vec<String>, Vec<String>) = terms.into_iter().partition(|term| {
-        holds_query(term)
-            && !sources.iter().any(|s| crate::core::rql::policies::reads_from_outside(term, s))
+    let (queries, own): (Vec<String>, Vec<String>) = terms.into_iter().partition(|term| holds_query(term));
+    let (unchecked, shared): (Vec<String>, Vec<String>) = queries.into_iter().partition(|term| {
+        names_relation(term, table) || sources.iter().any(|s| crate::core::rql::policies::reads_from_outside(term, s))
     });
     let shared: Vec<String> =
         shared.into_iter().map(|term| crate::core::rql::policies::renamed_outside(term, target_alias, table)).collect();
-    (Some(own), (!shared.is_empty()).then(|| shared.join(" AND ")))
+    (Some(own), (!shared.is_empty()).then(|| shared.join(" AND ")), !unchecked.is_empty())
+}
+
+/// Whether `condition` has the name of `table` anywhere but before a `.`,
+/// where it only qualifies a column: as a relation a subquery reads, or as an
+/// alias or a column, which are told apart from one by nothing here.
+fn names_relation(condition: &str, table: &str) -> bool {
+    use crate::core::rql::lock_set::{tokens_spanned, Tok};
+    let bare = table.rsplit('.').next().unwrap_or(table).trim_matches('"');
+    let tokens = tokens_spanned(condition).0;
+    tokens.iter().enumerate().any(|(i, t)| {
+        matches!(t, Tok::Word { text, .. } if text.eq_ignore_ascii_case(bare)) && !matches!(tokens.get(i + 1), Some(Tok::Punct('.')))
+    })
 }
 
 /// Whether `condition` holds a query, at any depth of brackets: the word
@@ -10637,20 +10660,6 @@ fn holds_query(condition: &str) -> bool {
     use crate::core::rql::lock_set::{is_kw, tokens_spanned};
     crate::core::rql::statement_snapshot::mentions_select(condition)
         && tokens_spanned(condition).0.iter().any(|t| is_kw(t, "SELECT"))
-}
-
-/// `term`, a condition of a joined write's recheck, as one on the target
-/// alone. Its alias goes, but not where the term holds a query: bare, the
-/// target's `a.id` in `a.id NOT IN (SELECT id FROM h WHERE h.t = a.t)` is
-/// a column of the query's own table where that has one of the name, and the
-/// recheck held of no row. There it is read by the table's name, unless a
-/// query in the term reads a relation of that name itself.
-fn on_the_target(term: String, table: &str, target_alias: &str) -> String {
-    if holds_query(&term) && !crate::core::rql::policies::binds(&term, table) {
-        crate::core::rql::policies::renamed_outside(term, target_alias, table)
-    } else {
-        strip_qualifier(&term, target_alias)
-    }
 }
 
 /// A `RETURNING` list that reads columns of the joined source (`DELETE FROM
@@ -10798,18 +10807,6 @@ pub(crate) fn joined_returning_types(
 /// with the batch.
 const JOIN_WRITE_BATCH: usize = 128;
 
-/// The rows one statement of a joined write takes, given the condition each
-/// is rechecked by: [`JOIN_WRITE_BATCH`], or fewer when it holds queries. A
-/// batch holds them once for every row, and a write takes 32 correlated ones
-/// (`correlated::rewrite_write_where`).
-fn rows_to_a_batch(recheck: Option<&str>) -> usize {
-    use crate::core::rql::lock_set::{is_kw, tokens_spanned};
-    match recheck.filter(|r| holds_query(r)) {
-        Some(r) => (32 / tokens_spanned(r).0.iter().filter(|t| is_kw(t, "SELECT")).count().max(1)).max(1),
-        None => JOIN_WRITE_BATCH,
-    }
-}
-
 #[cfg(test)]
 pub(crate) mod join_write_hooks {
     use std::collections::HashSet;
@@ -10893,6 +10890,7 @@ async fn delete_each(
     returning_text: &str,
     collect: bool,
     returned: &mut Vec<u8>,
+    as_joined: bool,
     database: &Arc<Database>,
     depth: usize,
     tx: TxId,
@@ -10905,7 +10903,7 @@ async fn delete_each(
             Some(recheck) => format!("DELETE FROM {} WHERE {} AND ({}){}", table, write.named, recheck, returning_text),
             None => key_only.clone(),
         };
-        let response = run_per_row_write(with_recheck, key_only, false, database, depth, tx).await?;
+        let response = run_per_row_write(with_recheck, key_only, as_joined, database, depth, tx).await?;
         if response.first() == Some(&3u8) {
             return Err(String::from_utf8_lossy(&response[1..]).to_string());
         }
@@ -11289,11 +11287,6 @@ fn recheck_terms(
 /// The relation the parts [`source_parts`] takes out are written as columns of.
 const SOURCE_PARTS: &str = "__rdb_part";
 
-/// The relation the source's columns are written as columns of, in the
-/// recheck: a source may have the name of the target's own table
-/// (`UPDATE t a … FROM t`), by which a query there reads the target.
-const SOURCE_COLUMNS: &str = "__rdb_source";
-
 /// A reference in the recheck of a joined write to a value of the source.
 struct RecheckRef {
     /// As the recheck writes it.
@@ -11335,7 +11328,6 @@ impl RecheckRef {
 /// in it stands for: a value the join carries out for each row.
 fn recheck_of(
     terms: Option<Vec<String>>,
-    table: &str,
     target_alias: &str,
     target_columns: &[String],
     source_clause: &str,
@@ -11344,20 +11336,12 @@ fn recheck_of(
     let Some(terms) = terms else { return (None, Vec::new()) };
     let mut parts: Vec<String> = Vec::new();
     let terms: Vec<String> = terms.iter().map(|t| source_parts(t, target_alias, target_columns, &mut parts)).collect();
-    let columns: Vec<(String, String)> = qualified_refs(&crate::core::rql::join::all_of(&terms), &source_aliases(source_clause))
-        .into_iter()
-        .enumerate()
-        .map(|(n, r)| (r, format!("{SOURCE_COLUMNS}.s{n}")))
-        .collect();
-    let terms: Vec<String> =
-        terms.iter().map(|t| on_the_target(substitute_outer_refs(t, &columns), table, target_alias)).collect();
     let text = crate::core::rql::join::all_of(&terms);
-    let mut refs: Vec<RecheckRef> = columns
+    let mut refs: Vec<RecheckRef> = qualified_refs(&text, &source_aliases(source_clause))
         .into_iter()
-        .map(|(value, written)| {
-            let sql_type =
-                joined_returning_types(&value, source_clause, database).and_then(|t| t.into_iter().next()).map(|(_, t)| t);
-            RecheckRef { written, value, sql_type }
+        .map(|r| {
+            let sql_type = joined_returning_types(&r, source_clause, database).and_then(|t| t.into_iter().next()).map(|(_, t)| t);
+            RecheckRef { value: r.clone(), written: r, sql_type }
         })
         .collect();
     refs.extend(parts.into_iter().enumerate().map(|(n, part)| RecheckRef {
@@ -19894,7 +19878,7 @@ async fn seed_sequences(
 ) -> Result<(), String> {
     let Some(target) = target else { return Ok(()) };
     let names: Vec<String> = crate::core::rql::sequence::named_by(&target.schema().defaults).collect();
-    raise_sequences(database, &names, Some((table_name, target)), tx).await
+    raise_sequences(database, &names, Some((table_name, target)), tx).await.map(drop)
 }
 
 /// Raises the counters `names` above the rows of every table that reads one
@@ -19905,13 +19889,20 @@ async fn seed_sequences(
 /// partition the first insert after a restart went to, it handed out ids the
 /// others hold, silently. The marks are made when all are read: another
 /// insert that finds its table marked takes a value at once.
+///
+/// An insert waits for none of the others: PostgreSQL's locks its target
+/// alone, and two sessions that each refill a partition they truncated
+/// waited for each other. One under another's ACCESS EXCLUSIVE is passed
+/// over, nothing is marked (`false`), and the next insert reads again. A
+/// `nextval` (`own` is `None`) waits, as the insert its value is for does.
 async fn raise_sequences(
     database: &Arc<Database>,
     names: &[String],
     own: Option<(&str, &crate::core::database::Relation)>,
     tx: TxId,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     use crate::core::rql::sequence;
+    let mut complete = true;
     let mut done = Vec::new();
     let mut read = std::collections::HashSet::new();
     for (name, table, _) in crate::core::rql::sequence_catalog::implicit_sequences(database) {
@@ -19932,6 +19923,11 @@ async fn raise_sequences(
         let locks = database.row_locks.table_locks();
         let key = database.lock_key(&table);
         let kept = owner.is_none_or(|o| locks.holds(o.owner, &key).contains(TableMode::AccessShare));
+        if own.is_some() && owner.is_some_and(|o| !locks.try_acquire(o.owner, &key, TableMode::AccessShare)) {
+            log::warn!("the ids of \"{table}\" were not read for the sequence \"{name}\": the table is locked");
+            complete = false;
+            continue;
+        }
         let relation = database.relation_for_check(&table, owner, TableMode::AccessShare).await?;
         let read = Box::pin(seed_from(database, &table, relation.as_ref(), names, tx)).await;
         if let Some(o) = owner.filter(|_| !kept) {
@@ -19942,10 +19938,12 @@ async fn raise_sequences(
     if let Some((table, target)) = own {
         done.extend(Box::pin(seed_from(database, table, Some(target), names, tx)).await?);
     }
-    for (name, table) in done {
-        sequence::mark_floored(database.id, &name, &table);
+    if complete {
+        for (name, table) in done {
+            sequence::mark_floored(database.id, &name, &table);
+        }
     }
-    Ok(())
+    Ok(complete)
 }
 
 /// Before a `nextval` or `setval` of the implicit sequence `name` (a

@@ -5361,7 +5361,7 @@ async fn held_to_policies(
         text
     };
     // A relation of a comma join is a derived table now.
-    let joined = match policies::comma_joins(&text) {
+    let joined = match policies::comma_joins(&text, stmt) {
         Ok(joined) => joined,
         Err(message) => return Ok(Err(("0A000".to_string(), message))),
     };

@@ -357,7 +357,18 @@ async fn a_joined_write_with_a_correlated_subquery() {
         ("t", "a.id = t.id + 1 AND EXISTS (SELECT 1 FROM hold WHERE hold.id = a.id AND hold.id <> t.id)", 2),
         ("t", "a.id = t.id + 1 AND NOT EXISTS (SELECT 1 FROM hold WHERE hold.id = a.id AND hold.tenant <> t.tenant)", 297),
         ("c", "a.id = c.id AND EXISTS (SELECT 1 FROM t x WHERE x.id = a.id AND x.v <> c.m)", 300),
+        // Batches of every size around what one write takes, with a condition
+        // all rows share beside each row's own.
+        ("c", "a.id = c.id AND a.id <= 11 AND EXISTS (SELECT 1 FROM t x WHERE x.id = a.id AND x.v <> c.m) AND EXISTS (SELECT 1 FROM m WHERE m.v = a.v AND m.id <> a.id + 900)", 11),
+        ("c", "a.id = c.id AND a.id <= 32 AND EXISTS (SELECT 1 FROM t x WHERE x.id = a.id AND x.v <> c.m) AND EXISTS (SELECT 1 FROM m WHERE m.v = a.v AND m.id <> a.id + 900)", 32),
+        ("c", "a.id = c.id AND a.id <= 33 AND EXISTS (SELECT 1 FROM t x WHERE x.id = a.id AND x.v <> c.m) AND NOT EXISTS (SELECT 1 FROM m WHERE m.v = a.v AND m.id > a.id + 900)", 33),
         ("t b", "a.id = b.id AND EXISTS (SELECT 1 FROM hold WHERE hold.id = a.id AND hold.tenant <= b.tenant)", 2),
+        ("t", "a.id = t.id + 1 AND NOT EXISTS (SELECT 1 FROM hold WHERE hold.id = a.id AND hold.tenant = t.tenant)", 299),
+        ("t b", "a.id = b.id + 1 AND NOT EXISTS (SELECT 1 FROM hold WHERE hold.id = a.id AND hold.tenant <> b.tenant)", 297),
+        // A query over the target reads none of what the statement wrote.
+        ("c", "a.id = c.id AND EXISTS (SELECT 1 FROM t x WHERE x.id = 1 AND x.v < c.m)", 300),
+        ("c", "a.id = c.id AND EXISTS (SELECT 1 FROM t x WHERE x.id = 1 AND x.v = 0 AND x.tenant <> a.tenant + 5)", 300),
+        ("c", "a.id = c.id AND (SELECT count(*) FROM t x WHERE x.tenant = a.tenant AND x.v < c.m) = 100", 300),
         ("c", "a.id = c.id AND EXISTS (SELECT 1 FROM m t WHERE t.v = a.v AND t.id = c.id)", 1),
     ] {
         for sql in [

@@ -269,8 +269,21 @@ async fn partitions_count_on(clean: bool) {
         site.run("INSERT INTO plain (v) VALUES (1)").await;
         assert_eq!(site.number("SELECT max(id) FROM plain").await, 50 + 2 * round);
     }
+    // Two sessions that each refill a partition they emptied wait for neither
+    // of the other's, and what follows them counts on.
+    site.restart().await;
+    let mut one = site.pool().begin().await.expect("begin");
+    let mut two = site.pool().begin().await.expect("begin");
+    one.execute("SET LOCAL lock_timeout = '5s'; TRUNCATE p1a").await.expect("truncate");
+    two.execute("SET LOCAL lock_timeout = '5s'; TRUNCATE p1b").await.expect("truncate");
+    one.execute("INSERT INTO p1a (k, v) VALUES (1, 1)").await.expect("the first refill");
+    two.execute("INSERT INTO p1b (k, v) VALUES (50, 1)").await.expect("the second refill");
+    one.commit().await.expect("commit");
+    two.commit().await.expect("commit");
+    site.run("INSERT INTO p1 (k, v) VALUES (1, 1), (50, 1)").await;
+    site.distinct("p1", 4).await;
     // The first insert after a restart keeps no lock on the partitions it
-    // only read, and one that waits for such a lock counts on after it.
+    // only read.
     site.restart().await;
     let mut tx = site.pool().begin().await.expect("begin");
     tx.execute("INSERT INTO p0a (k, v) VALUES (1, 1)").await.expect("insert");
