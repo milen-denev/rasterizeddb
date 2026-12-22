@@ -79,14 +79,16 @@ What it refuses (SQLSTATE `0A000` unless given):
 - `UPDATE`, and `MERGE` that updates.
 - Primary keys, unique constraints, foreign keys and indexes. `ON CONFLICT` with a target
   (`42P10`): there is no key to conflict on.
-- `DELETE … RETURNING`, `DELETE … USING` (`XX000`), and a `DELETE` whose condition holds a correlated
-  subquery or something the columnar engine does not compute, such as `random()` or a value
-  inside a JSON document. `DELETE … WHERE id IN (SELECT …)` works.
+- `DELETE … RETURNING`, and a `DELETE` whose condition holds a correlated subquery (`XX000`) or
+  something the columnar engine does not compute, such as `random()` or a value inside a JSON
+  document. `DELETE … WHERE id IN (SELECT …)` works.
+- `DELETE … USING` (`XX000`) when the table has a column of a floating-point, JSON or array type.
+  With only integers, `NUMERIC`, text, booleans, dates, timestamps and UUIDs it works.
 - `ALTER TABLE` with `ADD COLUMN` that has a default, is `NOT NULL` or is of type `JSONB`, with
   `DROP COLUMN`, `ALTER COLUMN` or `ADD CONSTRAINT`. Change the table to `heap` first.
 - Row triggers on `UPDATE` or `DELETE`.
-- `SELECT … FOR UPDATE` or `FOR SHARE`, the columns `ctid` and `xmin`, and any read in a
-  `SERIALIZABLE` transaction.
+- `SELECT … FOR UPDATE` or `FOR SHARE` (`XX000`), the columns `ctid` (`42703`) and `xmin` (`XX000`),
+  and any read in a `SERIALIZABLE` transaction.
 
 > **Do not use columns of type `TIME`, `TIMETZ`, `INTERVAL`, `POINT`, `LINE`, `LSEG`, `BOX` or
 > `CIRCLE` in a column-only table.** The table can be created and rows can be inserted, but no
@@ -142,8 +144,8 @@ of the columns the query names, with the row executor's answers and errors.
   million). Over that, the query is refused with `0A000`, and the message says why. The rows of
   the **whole table** count, all partitions together, also when the query's `WHERE` names a few.
 - The copy is made only for a plain `SELECT`. `INSERT … SELECT` and `CREATE TABLE … AS` from a
-  column-only table are refused when the engine does not run the query, and so is
-  `WITH RECURSIVE`.
+  column-only table are refused when the engine does not run the query, and so is a query that joins
+  such a table with a `WITH RECURSIVE` item, inside the item or outside it.
 - `array_agg` without an `ORDER BY` inside it gives the values in no fixed order. Write
   `array_agg(x ORDER BY y)`.
 
@@ -343,6 +345,7 @@ Some have a setting that works without a restart and is kept over one. A superus
 - A column-only table has no keys, so nothing stops the same row being inserted twice.
   `IMPORT CRDB … ONCE` refuses a file it has already taken.
 - `GROUP BY`, `DISTINCT`, joins, `ORDER BY` and window functions write to disk when they outgrow
-  their memory. The files are in the database's directory and are gone when the statement ends.
+  their memory. The files are in the database's directory and are gone when the statement ends;
+  `temp_files` and `temp_bytes` in `pg_stat_database` count them.
   Three things stay in memory: a window function without `PARTITION BY`, the rows of one single
   window partition, and the answer itself.
