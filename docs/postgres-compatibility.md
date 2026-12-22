@@ -369,8 +369,8 @@ statement starts. A bare `user` is left as a column name: a table here may
 have a column created as `user`, and reading the session's user in its place
 would be a wrong answer. Statements that store an expression for later
 (`DEFAULT current_user`, a view's or a function's body) keep it unevaluated.
-A native-protocol statement that names one runs through the same path, in a
-session made for it, so `SELECT current_database()` answers there too.
+A native-protocol statement that names one runs through the same path, in its
+connection's session, so `SELECT current_database()` answers there too.
 
 `SET` of a parameter nothing here acts on (`application_name`,
 `search_path`, a custom `myapp.x`) is kept per session, so `SHOW`,
@@ -380,7 +380,16 @@ set; `SET LOCAL` lasts its block, and `RESET` and `DISCARD ALL` clear it.
 as it always does. A parameter whose value decides how values are read and
 written (`TimeZone`, `DateStyle`, `IntervalStyle`, `client_encoding`,
 `extra_float_digits`, `bytea_output`) reports what this server does, whatever
-a `SET` asked for.
+a `SET` asked for. `SHOW ALL` lists every setting. At login a client is told
+`integer_datetimes`, `server_encoding`, `IntervalStyle`, `is_superuser`,
+`session_authorization` and `application_name` besides the parameters it was
+told before, and the last three again when they change; `pg_stat_activity`
+shows the `application_name` a session has now.
+
+`set_config` may stand over a relation when its arguments are constants
+(`SELECT set_config('search_path', 'a', false) FROM pg_namespace WHERE …`):
+the setting is made once, and only if a row matches. With an argument read
+from the rows it is refused (0A000).
 
 Rewritten to the statements they stand for before anything else reads them:
 `TABLE t`; a CTE's `AS [NOT] MATERIALIZED`; `INSERT … DEFAULT VALUES`;
@@ -1752,20 +1761,58 @@ statements that administer the server (`BACKUP`, `RESTORE`, `STORAGE`,
 `REPLICATION`, `SET CONFIG`, `KV FLUSHALL`, databases, roles) need a
 superuser when the listener requires authentication, as on pgwire.
 
-A transaction block (`BEGIN` … `COMMIT`, `SAVEPOINT`, `LOCK TABLE`) runs on a
-`rastcp/1` connection, which holds one session, as a pgwire connection does;
-the client gives each transaction a connection of its own. A multiplexed
-`rastcp/2` connection carries requests from unrelated callers at once, so it
-refuses transaction control (0A000).
+A `rastcp/1` connection holds one session, as a pgwire connection does. What
+a request leaves in it, the next one finds: `SET`, `SET ROLE`, `set_config`,
+`PREPARE`, `pg_advisory_lock` and temporary tables last until they are undone
+or the connection closes (they used to last one request). A transaction block
+(`BEGIN` … `COMMIT`, `SAVEPOINT`, `LOCK TABLE`) runs there too; the client
+gives each transaction a connection of its own. One difference: a `SET` made
+inside a block ends with the block, committed or not, where PostgreSQL's
+lasts. A client's pool hands such connections from caller to caller, and one's
+settings must not become another's. A client that makes a setting outside a
+block on a pooled connection sends `DISCARD ALL`, or closes it, before another
+caller has it.
+
+A multiplexed `rastcp/2` connection carries requests from unrelated callers at
+once, so it refuses (0A000) transaction control and a request whose one
+statement is only of use to the next: a `SET`, a `PREPARE`, a session's
+advisory lock. In one simple-query request with the statements they are for,
+they work.
 
 Refused by name rather than run in part:
 
 - **One statement per request.** `INSERT …; INSERT …` is refused whole. Before
   2026-11-16 the first statement ran and the second was dropped with a success
   reply.
+- **`LISTEN`** and **`COPY … FROM STDIN`** (0A000): the protocol has no way to
+  carry a notification, or rows after a statement. The connection goes on.
 
 ## Added surfaces
 
+- **Another session's statement or session**: `pg_cancel_backend(pid)` and
+  `pg_terminate_backend(pid [, timeout])`, alone or over `pg_stat_activity`,
+  for sessions of every protocol. A role may signal its own sessions and those
+  of a role it is a member of, a member of `pg_signal_backend` any session but
+  a superuser's, and only the server's administrator a session of another
+  database (42501 otherwise). An unknown pid answers `f` with a warning. An
+  ended native session answers 57P01 from then on; its socket closes when the
+  client leaves, or by the idle limit. The calls are refused (0A000) inside
+  another expression or in a `WHERE`.
+- **`EXPLAIN (FORMAT JSON)` and `(FORMAT XML)`**: the steps the text form
+  prints, as a tree of `Plan` objects with `Node Type`, `Relation Name`,
+  `Filter` and the like. A step is named by what this engine does (`Scan`), not
+  as PostgreSQL's planner would name it, there are no costs, and `Plan Rows`
+  is the table's row count, on scans only and only for a role that may read the
+  table. JSON is of type `json`, XML of type `text`; `YAML` is refused (0A000).
+- **Rename and owner**: `ALTER FUNCTION | PROCEDURE | ROUTINE … RENAME TO |
+  OWNER TO | SET SCHEMA public` and `ALTER TRIGGER … RENAME TO`, in a block
+  too. An owner may be `CURRENT_USER`, `CURRENT_ROLE` or `SESSION_USER`. The
+  owner and the grants of a function are kept by its name, for all its
+  overloads. A function that a view or a policy calls is not renamed (0A000):
+  they keep their query as text. `ALTER SCHEMA … RENAME TO` is refused, as
+  there is one schema.
+- **`REINDEX TABLE | INDEX | SCHEMA | DATABASE`** checks each index against
+  its table's rows and rebuilds what does not agree, as `rdb_index_check` does.
 - **Text search languages (1.2.9)**: `pg_ts_config` lists PostgreSQL 17's 29
   configurations, and each can be named wherever `english` can: in
   `to_tsvector`, the `to_tsquery` family, `ts_headline`, a generated column

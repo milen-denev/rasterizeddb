@@ -433,11 +433,16 @@ async fn the_native_protocol_answers_set_config() {
         // 3 begins an error.
         assert_ne!(answer.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&answer));
     }
-    // PostgreSQL keeps the role for the next statement; an autocommit native
-    // statement leaves nothing behind, so it is not answered as set.
+    // The connection's next statement finds the role, as over pgwire.
     let mut s = session(&db);
     ok(&db, &mut s, "CREATE ROLE bob LOGIN PASSWORD 'pw'").await;
     let answer = native.run_alone("SELECT set_config('role', 'bob', false)").await;
+    assert_ne!(answer.first(), Some(&3), "{}", String::from_utf8_lossy(&answer));
+    let answer = native.run_alone("SELECT current_user").await;
+    assert!(String::from_utf8_lossy(&answer).contains("bob"), "{}", String::from_utf8_lossy(&answer));
+    // A connection many callers share keeps nothing, and says so.
+    let shared = NativeSession::new(db.clone(), "rasterized", true, true, true);
+    let answer = shared.run_alone("SELECT set_config('role', 'bob', false)").await;
     assert_eq!(answer.first(), Some(&3));
     assert!(String::from_utf8_lossy(&answer).contains("0A000"));
 }
