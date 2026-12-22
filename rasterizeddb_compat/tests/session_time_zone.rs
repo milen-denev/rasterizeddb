@@ -1,0 +1,174 @@
+//! `SET TIME ZONE`: what a session of another zone reads, writes and is told.
+//! Every zone was accepted and none acted on, so a `timestamptz` written
+//! without an offset was stored as another instant.
+//!
+//! `fixtures/session_time_zone.sql` is a psql script, and `.pg18` what
+//! PostgreSQL 18 answers to it.
+
+use rasterizeddb_compat::TestServer;
+use tokio_postgres::{Client, Config, NoTls, SimpleQueryMessage};
+
+const SCRIPT: &str = include_str!("fixtures/session_time_zone.sql");
+const ANSWERS: &str = include_str!("fixtures/session_time_zone.pg18");
+
+async fn connect(config: &Config) -> Client {
+    let (client, conn) = config.connect(NoTls).await.expect("connect");
+    tokio::spawn(conn);
+    client
+}
+
+fn config(server: &TestServer) -> Config {
+    server.url().parse().expect("a connection string")
+}
+
+async fn psql(client: &Client, sql: &str) -> Vec<String> {
+    match client.simple_query(sql).await {
+        Ok(messages) => messages
+            .iter()
+            .filter_map(|m| match m {
+                SimpleQueryMessage::Row(row) => {
+                    Some((0..row.len()).map(|i| row.get(i).unwrap_or("")).collect::<Vec<_>>().join("|"))
+                }
+                _ => None,
+            })
+            .collect(),
+        Err(e) => vec![format!("ERROR:  {}", e.as_db_error().map_or(e.to_string(), |d| d.message().to_string()))],
+    }
+}
+
+fn statements() -> Vec<&'static str> {
+    SCRIPT.lines().map(str::trim).filter(|l| !l.is_empty()).collect()
+}
+
+fn differences(got: &[String], want: &[&str]) -> String {
+    let missing = want.iter().filter(|w| !got.iter().any(|g| g == *w)).map(|w| format!("- {w}"));
+    let extra = got.iter().filter(|g| !want.contains(&g.as_str())).map(|g| format!("+ {g}"));
+    missing.chain(extra).collect::<Vec<_>>().join("\n")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_reads_and_writes_in_its_zone_as_postgresql_does() {
+    let server = TestServer::start().await.expect("server");
+    let client = connect(&config(&server)).await;
+    let mut got = Vec::new();
+    for sql in statements() {
+        got.extend(psql(&client, sql).await);
+    }
+    let want: Vec<&str> = ANSWERS.lines().collect();
+    assert!(got == want, "{}", differences(&got, &want));
+}
+
+/// The same reads of a columnar table, which another engine answers.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_columnar_table_is_read_in_the_sessions_zone() {
+    let server = TestServer::start().await.expect("server");
+    let client = connect(&config(&server)).await;
+    let mut got = Vec::new();
+    for sql in statements() {
+        let sql = match sql.strip_prefix("CREATE TABLE z (") {
+            Some(rest) => format!("CREATE TABLE z ({} USING columnar", rest.trim_end_matches(';')),
+            None => sql.to_string(),
+        };
+        got.extend(psql(&client, &sql).await);
+    }
+    let want: Vec<&str> = ANSWERS.lines().collect();
+    assert!(got == want, "{}", differences(&got, &want));
+}
+
+/// Two sessions of two zones ask the same text of the same table: neither
+/// takes the other's rows from a cache or a remembered plan.
+#[tokio::test(flavor = "multi_thread")]
+async fn sessions_of_two_zones_do_not_share_answers() {
+    let server = TestServer::start().await.expect("server");
+    let (sofia, tokyo, utc) =
+        (connect(&config(&server)).await, connect(&config(&server)).await, connect(&config(&server)).await);
+    utc.batch_execute(
+        "CREATE TABLE t (id INT PRIMARY KEY, w TIMESTAMPTZ); \
+         INSERT INTO t VALUES (1, '2026-07-01 12:00+00'), (2, '2026-07-01 12:00+03'), (3, '2026-07-01 12:00+09')",
+    )
+    .await
+    .expect("rows");
+    sofia.batch_execute("SET TIME ZONE 'Europe/Sofia'").await.expect("zone");
+    tokyo.batch_execute("SET TIME ZONE 'Asia/Tokyo'").await.expect("zone");
+    let at = "SELECT id FROM t WHERE w = '2026-07-01 12:00'";
+    let bound = "SELECT id FROM t WHERE w = $1::text::timestamptz";
+    let shown = "SELECT w::text FROM t WHERE id = $1";
+    for _ in 0..8 {
+        for (client, id, text) in
+            [(&utc, 1, "2026-07-01 12:00:00+00"), (&sofia, 2, "2026-07-01 15:00:00+03"), (&tokyo, 3, "2026-07-01 21:00:00+09")]
+        {
+            assert_eq!(psql(client, at).await, [id.to_string()]);
+            let rows = client.query(bound, &[&"2026-07-01 12:00"]).await.expect("bound");
+            assert_eq!(rows.iter().map(|r| r.get::<_, i32>(0)).collect::<Vec<_>>(), [id]);
+            let row = client.query_one(shown, &[&1i32]).await.expect("a point read");
+            assert_eq!(row.get::<_, String>(0), text);
+            assert_eq!(psql(client, "SELECT w FROM t WHERE id = 1").await, [text]);
+        }
+    }
+}
+
+/// A binary parameter is an instant whatever the zone, and into a `timestamp`
+/// column it is the session's wall clock.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_binary_parameter_keeps_its_instant() {
+    use chrono::{DateTime, NaiveDateTime, Utc};
+    let server = TestServer::start().await.expect("server");
+    let client = connect(&config(&server)).await;
+    client
+        .batch_execute("SET TIME ZONE 'Europe/Sofia'; CREATE TABLE t (id INT PRIMARY KEY, w TIMESTAMPTZ, p TIMESTAMP)")
+        .await
+        .expect("table");
+    let at: DateTime<Utc> = "2026-07-01T10:00:00Z".parse().unwrap();
+    let wall: NaiveDateTime = "2026-07-01T10:00:00".parse().unwrap();
+    client.execute("INSERT INTO t VALUES (1, $1, $2)", &[&at, &wall]).await.expect("insert");
+    let row = client.query_one("SELECT w, p FROM t WHERE w = $1 AND p = $2", &[&at, &wall]).await.expect("found by both");
+    assert_eq!((row.get::<_, DateTime<Utc>>(0), row.get::<_, NaiveDateTime>(1)), (at, wall));
+    assert_eq!(psql(&client, "SELECT w, p FROM t").await, ["2026-07-01 13:00:00+03|2026-07-01 10:00:00"]);
+}
+
+/// The zone of the login: the session's default, which `RESET` goes back to,
+/// and the one place an unknown zone ends the connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_login_names_its_zone() {
+    let server = TestServer::start().await.expect("server");
+    let mut asked = config(&server);
+    asked.options("-c timezone=Asia/Tokyo");
+    let client = connect(&asked).await;
+    assert_eq!(psql(&client, "SHOW TimeZone").await, ["Asia/Tokyo"]);
+    client.batch_execute("SET TIME ZONE 'Europe/Sofia'").await.expect("set");
+    assert_eq!(psql(&client, "SHOW TIME ZONE").await, ["Europe/Sofia"]);
+    client.batch_execute("RESET TimeZone").await.expect("reset");
+    assert_eq!(psql(&client, "SELECT current_setting('timezone')").await, ["Asia/Tokyo"]);
+    client.batch_execute("SET TIME ZONE 'UTC'; DISCARD ALL").await.expect("discard");
+    assert_eq!(psql(&client, "SELECT '2026-07-01 00:00'::timestamptz").await, ["2026-07-01 00:00:00+09"]);
+
+    let mut unknown = config(&server);
+    unknown.options("-c timezone=Nowhere/None");
+    let refused = unknown.connect(NoTls).await.err().expect("refused");
+    assert_eq!(refused.code().map(|c| c.code()), Some("22023"), "{refused}");
+}
+
+/// What is kept with a table is the same whoever writes: a default, a CHECK
+/// and a generated column read a bare timestamp as UTC.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tables_own_values_do_not_follow_the_writers_zone() {
+    let server = TestServer::start().await.expect("server");
+    let client = connect(&config(&server)).await;
+    client
+        .batch_execute(
+            "CREATE TABLE t (id INT PRIMARY KEY, w TIMESTAMPTZ DEFAULT '2026-07-01 00:00:00', p TIMESTAMP DEFAULT now(), \
+             at TIMESTAMPTZ DEFAULT now(), CHECK (w >= '2026-07-01 00:00:00'))",
+        )
+        .await
+        .expect("table");
+    for (id, zone) in [(1, "UTC"), (2, "Europe/Sofia"), (3, "America/New_York")] {
+        client.batch_execute(&format!("SET TIME ZONE '{zone}'; INSERT INTO t (id) VALUES ({id})")).await.expect("a row");
+    }
+    client.batch_execute("SET TIME ZONE 'UTC'").await.expect("utc");
+    assert_eq!(psql(&client, "SELECT DISTINCT w FROM t").await, ["2026-07-01 00:00:00+00"]);
+    // `DEFAULT now()` of a `timestamp` column is the writer's wall clock.
+    assert_eq!(
+        psql(&client, "SELECT id, p = at AT TIME ZONE 'UTC', p = at AT TIME ZONE 'Europe/Sofia' FROM t WHERE id < 3 ORDER BY id").await,
+        ["1|t|f", "2|f|t"]
+    );
+}

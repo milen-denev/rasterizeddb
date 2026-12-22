@@ -16033,10 +16033,13 @@ fn supply_generated_values(
         // and refuses for an unconstrained one what it cannot hold: through
         // the engine's nine places `y NUMERIC GENERATED ALWAYS AS (x / 3)`
         // stored 0.333333333 in silence.
-        let literal = match crate::core::rql::generated::parse_expression(&substituted, &[])
-            .and_then(|expr| {
+        // Under UTC: a kept value is the same whichever session writes it.
+        let folded = crate::core::session_zone::in_utc(|| {
+            crate::core::rql::generated::parse_expression(&substituted, &[]).and_then(|expr| {
                 crate::core::rql::expr::eval_output(&expr, &crate::core::row::row::Row::default(), &[])
-            }) {
+            })
+        });
+        let literal = match folded {
             Ok(crate::core::rql::expr::Value::Null) => "NULL".to_string(),
             Ok(crate::core::rql::expr::Value::Data { bytes, db_type }) => {
                 // Rendered at the *column's* type, not the arithmetic's: a sum
@@ -19382,7 +19385,8 @@ impl CompiledCheck {
         name: &str,
     ) -> Result<bool, String> {
         let _ = crate::core::rql::expr::take_check_uncertainty();
-        let verdict = self.violated_as_written(row, fields)?;
+        // Under UTC: a row one session may write, every session may.
+        let verdict = crate::core::session_zone::in_utc(|| self.violated_as_written(row, fields))?;
         if let Some(why) = crate::core::rql::expr::take_check_uncertainty() {
             if verdict && matches!(self, CompiledCheck::Monotone(_)) {
                 return Ok(true);
@@ -19507,7 +19511,7 @@ fn compile_check_cached(
     }) {
         return Ok(hit);
     }
-    let compiled = std::sync::Arc::new(compile_check(expression, fields)?);
+    let compiled = std::sync::Arc::new(crate::core::session_zone::in_utc(|| compile_check(expression, fields))?);
     CACHE.with(|c| {
         let mut cache = c.borrow_mut();
         // Bounded: a long-lived worker sees many tables.

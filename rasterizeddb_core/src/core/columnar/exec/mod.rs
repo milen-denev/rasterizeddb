@@ -941,6 +941,13 @@ fn to_literal(s: &Scalar, ty: Ty, db: &DbType) -> Expr {
         };
         return Expr::Cast { expr: Box::new(l), ty: TypeName { name: name.into(), modifiers: Vec::new() } };
     }
+    // An instant stays one: a bare timestamp is a wall clock.
+    if let (Scalar::Int(v), Ty::Ts, DbType::DATETIME) = (s, ty, db)
+        && !crate::core::session_zone::current().is_utc()
+    {
+        let text = Expr::Literal(Literal::Str(crate::core::value_codec::format_timestamptz_us(*v)));
+        return Expr::Cast { expr: Box::new(text), ty: TypeName { name: "TIMESTAMPTZ".into(), modifiers: Vec::new() } };
+    }
     // A bigint stays one however small it is.
     if matches!((s, db), (Scalar::Int(_), DbType::I64 | DbType::U32)) && ty == Ty::Int {
         return Expr::Cast { expr: Box::new(l), ty: TypeName { name: "BIGINT".into(), modifiers: Vec::new() } };

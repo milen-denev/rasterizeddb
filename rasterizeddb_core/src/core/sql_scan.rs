@@ -6543,17 +6543,25 @@ pub fn has_zoned_timestamp_literal(text: &str) -> bool {
 /// `body` with its zone resolved away, or `None` when it has none to resolve
 /// (or is not a timestamp, or would not read back as the same instant).
 fn zone_free(body: &str, with_zone: bool) -> Option<String> {
-    use crate::core::value_codec::{format_timestamp_us, parse_timestamp_local_us, parse_timestamp_us};
+    use crate::core::value_codec::{format_timestamp_us, parse_timestamp_local_us, parse_timestamp_us, show_timestamptz_us};
     let (utc, wall) = (parse_timestamp_us(body)?, parse_timestamp_local_us(body)?);
     if utc == wall {
         return None;
     }
     let us = if with_zone { utc } else { wall };
-    // A `timestamptz` keeps an explicit `+00`, which every reader takes as
+    // A `timestamptz` keeps an explicit offset, which every reader takes as
     // the same instant and which is how PostgreSQL shows it as text: written
     // into a text column, `'… 10:00+02'::timestamptz` is `… 08:00:00+00`.
-    let text = if with_zone { crate::core::value_codec::format_timestamptz_us(us) } else { format_timestamp_us(us) };
-    (parse_timestamp_us(&text) == Some(us)).then_some(text)
+    let (text, back) = if with_zone {
+        let text = show_timestamptz_us(us);
+        let back = parse_timestamp_us(&text);
+        (text, back)
+    } else {
+        let text = format_timestamp_us(us);
+        let back = parse_timestamp_local_us(&text);
+        (text, back)
+    };
+    (text != body && back == Some(us)).then_some(text)
 }
 
 /// Whether the literal at `start..end` is typed `timestamptz` (`Some(true)`)

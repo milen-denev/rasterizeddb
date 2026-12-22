@@ -918,7 +918,7 @@ impl ScalarFunc {
             ScalarFunc::ClockTimestamp => crate::core::statement_clock::wall_us().to_le_bytes().to_vec(),
             // The transaction's date, as `now()` is the transaction's instant.
             ScalarFunc::CurrentDate => {
-                let micros = crate::core::statement_clock::transaction_us();
+                let micros = crate::core::session_zone::current().to_local(crate::core::statement_clock::transaction_us());
                 const DAY: i64 = 86_400_000_000;
                 // `rem_euclid` rather than `%`: a pre-epoch instant has a
                 // negative remainder, which would round the day *up* and put

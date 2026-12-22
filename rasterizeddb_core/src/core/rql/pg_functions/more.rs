@@ -363,6 +363,11 @@ pub fn answers(index: u16, types: &[DbType]) -> DbType {
     (MORE[index as usize].answers)(types)
 }
 
+/// The function's name, in capitals.
+pub fn name(index: u16) -> &'static str {
+    MORE[index as usize].name
+}
+
 /// Whether a call answers a timestamp when its second argument is one.
 pub fn is_of_its_second(index: u16) -> bool {
     matches!(MORE[index as usize].name, "DATE_BIN" | "TIME_BUCKET")

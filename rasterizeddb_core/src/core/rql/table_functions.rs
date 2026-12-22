@@ -536,11 +536,13 @@ fn generate_series(args: &[String], alias: &str) -> Result<Computed, String> {
             return Err("step size cannot equal zero".to_string());
         }
         let forward = iv.months > 0 || (iv.months == 0 && (iv.days > 0 || (iv.days == 0 && iv.micros > 0)));
+        let zone = crate::core::session_zone::current();
         let midnight = |v: &Value| -> Result<Value, String> {
             match v {
                 Value::Data { bytes, db_type: DbType::DATE } => {
                     let days = i32::from_be_bytes(bytes.as_slice().try_into().map_err(|_| "a date could not be read")?);
                     let us = (days as i64 + crate::core::pg_types::PG_EPOCH_DAYS as i64) * 86_400_000_000;
+                    let us = zone.to_utc(us);
                     Ok(Value::Data { bytes: us.to_le_bytes().to_vec(), db_type: DbType::DATETIME })
                 }
                 other => Ok(other.clone()),
@@ -564,10 +566,15 @@ fn generate_series(args: &[String], alias: &str) -> Result<Computed, String> {
             let text = if without_zone {
                 crate::core::value_codec::format_timestamp_us(us)
             } else {
-                crate::core::value_codec::format_timestamptz_us(us)
+                crate::core::value_codec::show_timestamptz_us(us)
             };
             rows.push(vec![format!("'{text}'")]);
-            v = crate::core::rql::expr::arith(&v, ArithOp::Add, step)?;
+            v = if without_zone || zone.is_utc() {
+                crate::core::rql::expr::arith(&v, ArithOp::Add, step)?
+            } else {
+                let us = crate::core::rql::zoned::add_interval(us, iv, zone)?;
+                Value::Data { bytes: us.to_le_bytes().to_vec(), db_type: DbType::DATETIME }
+            };
         }
         let (t, s) = if without_zone { (DbType::DATETIME, "TIMESTAMP") } else { (DbType::DATETIME, "TIMESTAMPTZ") };
         return Ok(Computed { columns: vec![(alias.to_string(), t, s.into())], rows });

@@ -4027,15 +4027,6 @@ fn common_timestamp<'a>(branches: impl Iterator<Item = &'a Expr>) -> bool {
     any
 }
 
-/// A timestamp's text with the `+00` a `timestamptz` shows, before the era of
-/// a year before Christ.
-fn with_utc_offset(text: String) -> String {
-    match text.strip_suffix(" BC") {
-        Some(ad) => format!("{ad}+00 BC"),
-        None => text + "+00",
-    }
-}
-
 /// A `timestamp` value as text: its wall-clock time, no offset.
 fn local_timestamp_text(value: Value) -> Result<Value, String> {
     match value {
@@ -5231,7 +5222,7 @@ pub(crate) fn call_on_values(func: TextFunc, args: &[Value]) -> Result<Value, St
     call(func, args, &Row::default())
 }
 
-fn call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, String> {
+pub(crate) fn call(func: TextFunc, args: &[Value], row: &Row) -> Result<Value, String> {
     if let TextFunc::Pg(func) = func {
         return crate::core::rql::pg_functions::call(func, args);
     }
@@ -6699,6 +6690,14 @@ pub(crate) fn eval_into(expr: &Expr, row: &Row, schema: &[SchemaField], target: 
     // text with no offset (`from_engine_scale` renders a `timestamptz`'s).
     if matches!(target.db_type, DbType::STRING | DbType::CHAR) && yields_timestamp(expr) {
         return local_timestamp_text(eval(expr, row, schema)?);
+    }
+    // One kind of timestamp, or a date, into a column of the other: the cast
+    // its assignment is, in the session's zone.
+    let zone = crate::core::session_zone::current();
+    if !zone.is_utc() && matches!(target.db_type, DbType::DATETIME | DbType::DATE | DbType::TIME) {
+        let value = eval(expr, row, schema)?;
+        let value = crate::core::rql::zoned::before_cast(value, expr, &target.literal_type(), zone)?;
+        return from_engine_scale(value, target);
     }
     // A NUMERIC written into a text column is its text at the display scale
     // PostgreSQL gives it: `SET v = nu` over a NUMERIC(10,3) 2.500 stores
@@ -9610,11 +9609,13 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
                         }
                         return hex;
                     }
-                    let text = as_text(v);
-                    if matches!(v, Value::Data { db_type: DbType::DATETIME, .. }) && !yields_timestamp(e) {
-                        return with_utc_offset(text);
+                    if let Value::Data { bytes, db_type: DbType::DATETIME } = v
+                        && !yields_timestamp(e)
+                        && let Ok(raw) = <[u8; 8]>::try_from(bytes.as_slice())
+                    {
+                        return crate::core::value_codec::show_timestamptz_us(i64::from_le_bytes(raw));
                     }
-                    text
+                    as_text(v)
                 };
                 let mut text = text_of(lhs, &a);
                 text.push_str(&text_of(rhs, &b));
@@ -9665,6 +9666,19 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
                     }
                 }
             }
+            let zone = crate::core::session_zone::current();
+            if *func == TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::ToChar)
+                && let [value, Value::Data { bytes, .. }] = values.as_mut_slice()
+                && matches!(value.db_type(), Some(DbType::DATETIME | DbType::DATE))
+                && let Some(template) = crate::core::rql::zoned::zone_patterns(&String::from_utf8_lossy(bytes), value, &args[0], zone)
+            {
+                *bytes = template.into_bytes();
+            }
+            if !zone.is_utc()
+                && let Some(value) = crate::core::rql::zoned::call(*func, args, &values, row, zone)?
+            {
+                return Ok(value);
+            }
             call(*func, &values, row)?
         }
         Expr::Arith(lhs, op, rhs) => {
@@ -9677,6 +9691,12 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
             if a.is_null() || b.is_null() {
                 Value::Null
             } else {
+                let zone = crate::core::session_zone::current();
+                if !zone.is_utc()
+                    && let Some(value) = crate::core::rql::zoned::arith(&a, lhs, *op, &b, rhs, zone)?
+                {
+                    return Ok(value);
+                }
                 let got = arith(&a, *op, &b)?;
                 numeric_literal_arith(lhs, &a, *op, rhs, &b, got)?
             }
@@ -9701,7 +9721,7 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
             for arg in args {
                 let value = eval(arg, row, schema)?;
                 if !value.is_null() {
-                    return to_common_type(expr, value);
+                    return to_common_type(expr, in_zone_of(expr, arg, value)?);
                 }
             }
             Value::Null
@@ -9724,6 +9744,7 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
                 if value.is_null() {
                     continue;
                 }
+                let value = in_zone_of(expr, arg, value)?;
                 best = Some(match best {
                     None => value,
                     Some(current) => match compare(&value, &current) {
@@ -9759,11 +9780,11 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
         Expr::Case { whens, otherwise } => {
             for (condition, result) in whens {
                 if eval_cond(condition, row, schema)? {
-                    return to_common_type(expr, eval(result, row, schema)?);
+                    return to_common_type(expr, in_zone_of(expr, result, eval(result, row, schema)?)?);
                 }
             }
             match otherwise {
-                Some(e) => return to_common_type(expr, eval(e, row, schema)?),
+                Some(e) => return to_common_type(expr, in_zone_of(expr, e, eval(e, row, schema)?)?),
                 None => Value::Null,
             }
         }
@@ -9835,6 +9856,8 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
                 }
             }
             let value = eval(inner, row, schema)?;
+            let zone = crate::core::session_zone::current();
+            let value = if zone.is_utc() { value } else { crate::core::rql::zoned::before_cast(value, inner, target, zone)? };
             // A NUMERIC rendered as text keeps the places PostgreSQL displays
             // it with: a NUMERIC(5,2) 2.50 is '2.50'. The value is at the
             // engine scale here, and the plain rendering trims its zeros, so
@@ -10078,6 +10101,13 @@ pub fn check_branch_types<'a>(
 /// all-number resolution, where the conversion is a widening (or a literal
 /// read as a number); a value that cannot be converted fails the statement
 /// rather than going out under the wrong type.
+/// A branch's value as the common type's: a `timestamp` among `timestamptz`
+/// branches is the instant it names in the session's zone.
+fn in_zone_of(whole: &Expr, branch: &Expr, value: Value) -> Result<Value, String> {
+    let zone = crate::core::session_zone::current();
+    if zone.is_utc() { Ok(value) } else { crate::core::rql::zoned::branch(value, branch, whole, zone) }
+}
+
 fn to_common_type(expr: &Expr, value: Value) -> Result<Value, String> {
     if value.is_null() {
         return Ok(value);
@@ -10248,6 +10278,11 @@ pub fn eval_condition_3vl(
     if left.is_null() || right.is_null() {
         return Ok(None);
     }
+    let zone = crate::core::session_zone::current();
+    let (left, right) = match &condition.right {
+        Some(e) if !zone.is_utc() => crate::core::rql::zoned::align(left, &condition.left, right, e, zone)?,
+        _ => (left, right),
+    };
     // Read both sides as the same type before ordering them.
     //
     // `compare` reads the right-hand bytes *as the left-hand type*, which is
@@ -10521,10 +10556,13 @@ pub fn cast(value: Value, target: &DbType) -> Result<Value, String> {
             .ok_or_else(|| format!("{:?} cannot be rendered as text", db_type))?;
         let unquoted = crate::core::value_codec::unquote_sql(&rendered).to_string();
         // A `DATETIME` is a `timestamptz`, whose text carries its offset, as
-        // PostgreSQL shows it (`… 08:00:00+00`; the session is UTC). A
+        // PostgreSQL shows it (`… 08:00:00+00`), in the session's zone. A
         // `timestamp` column's value is shown bare by the caller that knows
         // it is one ([`local_timestamp_text`]).
-        let unquoted = if db_type == DbType::DATETIME { with_utc_offset(unquoted) } else { unquoted };
+        let unquoted = match <[u8; 8]>::try_from(bytes.as_slice()) {
+            Ok(raw) if db_type == DbType::DATETIME => crate::core::value_codec::show_timestamptz_us(i64::from_le_bytes(raw)),
+            _ => unquoted,
+        };
         return Ok(Value::Data {
             bytes: unquoted.into_bytes(),
             db_type: DbType::STRING,

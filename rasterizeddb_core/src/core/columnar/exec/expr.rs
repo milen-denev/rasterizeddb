@@ -12,6 +12,7 @@ use rasterizeddb_asm::vec64;
 use crate::simds::cpu::kernels;
 
 use super::value::*;
+use crate::core::session_zone::SessionZone;
 use crate::core::columnar::sql::ast::{BinOp, Expr, Ident, Literal, TypeName, UnOp};
 use crate::core::db_type::DbType;
 
@@ -112,6 +113,13 @@ pub enum Func {
     Least,
     /// `date_trunc` of a timestamp.
     Trunc(Unit),
+    /// An instant (`timestamptz`) as the session's wall clock (`timestamp`).
+    ToWall(SessionZone),
+    /// A wall clock as the instant it names in the session's zone.
+    ToInstant(SessionZone),
+    /// `date_trunc` of an instant to an hour or less, on the session's wall
+    /// clock: the offset stays the instant's own.
+    TruncOnWall(i64, SessionZone),
     /// `to_timestamp(seconds)`: the instant so many seconds after 1970.
     ToTimestamp,
     /// inet containment: `a <<= b` (`strict`: `<<`); `reversed`: `>>=`/`>>`.
@@ -119,6 +127,55 @@ pub enum Func {
     /// A function the row executor computes, on each row's values
     /// ([`row_function`]): its answers and errors are that executor's.
     Row(crate::core::rql::expr::TextFunc),
+}
+
+/// An instant as the session's wall clock; any other value as it is. Under
+/// UTC, where the two are one number, the value itself, so that a session of
+/// that zone prunes and folds as it did.
+fn to_wall(b: BE) -> BE {
+    let zone = crate::core::session_zone::current();
+    if zone.is_utc() || b.ty != Ty::Ts || b.db != DbType::DATETIME {
+        return b;
+    }
+    BE { k: K::Func(Func::ToWall(zone), vec![b]), ty: Ty::Ts, db: DbType::TIMESTAMP }.folded()
+}
+
+/// A `timestamp` or a date as the instant it names in the session's zone.
+fn to_instant(b: BE) -> Result<BE, String> {
+    let zone = crate::core::session_zone::current();
+    if zone.is_utc() || !(b.ty == Ty::Date || b.ty == Ty::Ts && b.db != DbType::DATETIME) {
+        return Ok(b);
+    }
+    let b = cast(b, Ty::Ts)?;
+    Ok(BE { k: K::Func(Func::ToInstant(zone), vec![b]), ty: Ty::Ts, db: DbType::DATETIME }.folded())
+}
+
+/// Two dated operands in one kind: beside an instant, a `timestamp` or a date
+/// is an instant and a text is read as one.
+fn in_one_zone(l: BE, r: BE) -> Result<(BE, BE), String> {
+    if crate::core::session_zone::current().is_utc() {
+        return Ok((l, r));
+    }
+    let instant = |b: &BE| b.ty == Ty::Ts && b.db == DbType::DATETIME;
+    let wall = |b: &BE| b.ty == Ty::Ts && b.db != DbType::DATETIME;
+    let read = |b: BE, zoned: bool| -> Result<BE, String> {
+        let K::Lit(Scalar::Str(text)) = &b.k else { return if zoned { to_instant(b) } else { Ok(b) } };
+        let text = std::str::from_utf8(text).map_err(|_| "literal is not UTF-8")?;
+        use crate::core::value_codec::{parse_timestamp_local_us, parse_timestamp_us};
+        let us = if zoned { parse_timestamp_us(text) } else { parse_timestamp_local_us(text) }.ok_or_else(|| format!("bad timestamp {text:?}"))?;
+        Ok(BE { k: K::Lit(Scalar::Int(us)), ty: Ty::Ts, db: if zoned { DbType::DATETIME } else { DbType::TIMESTAMP } })
+    };
+    Ok(if instant(&l) {
+        (l, read(r, true)?)
+    } else if instant(&r) {
+        (read(l, true)?, r)
+    } else if wall(&l) {
+        (l, read(r, false)?)
+    } else if wall(&r) {
+        (read(l, false)?, r)
+    } else {
+        (l, r)
+    })
 }
 
 /// The row executor's function `name` of `n` arguments the engine calls
@@ -491,6 +548,10 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             }
             let ty = ty.unwrap_or(Ty::Str);
             let db = common_db(ty, arms.iter().map(|(_, t)| t).chain(otherwise.iter()));
+            // Among instants a `timestamp` branch is the instant it names.
+            let zoned = ty == Ty::Ts && db == DbType::DATETIME;
+            let arms = arms.into_iter().map(|(c, t)| Ok((c, if zoned { to_instant(t)? } else { t }))).collect::<Result<Vec<_>, String>>()?;
+            let otherwise = otherwise.map(|o| if zoned { to_instant(o) } else { Ok(o) }).transpose()?;
             let arms = arms.into_iter().map(|(c, t)| Ok((c, cast(t, ty)?))).collect::<Result<Vec<_>, String>>()?;
             let otherwise = otherwise.map(|o| cast(o, ty)).transpose()?.map(Box::new);
             Ok(BE { k: K::Case(arms, otherwise), ty, db })
@@ -512,6 +573,7 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                 }
                 return Ok(epoch(BE { ty: Ty::Ts, db: DbType::TIMESTAMP, ..x }));
             }
+            let (l, r) = in_one_zone(l, r)?;
             arith(Arith::Sub, epoch(l), epoch(r))
         }
         Expr::Extract { field, expr } => {
@@ -538,6 +600,8 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                 "EPOCH" => Field::Epoch,
                 f => return Err(format!("EXTRACT {f}")),
             };
+            // An instant's fields are its wall clock's; its epoch its own.
+            let x = if f == Field::Epoch { x } else { to_wall(x) };
             // PostgreSQL's EXTRACT is numeric.
             let micros = x.ty == Ty::Ts && matches!(f, Field::Second | Field::Epoch);
             Ok(BE::new(K::Extract(f, Box::new(x)), Ty::Dec(if micros { 6 } else { 0 })))
@@ -582,11 +646,13 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                     "NOW" | "TRANSACTION_TIMESTAMP" | "CURRENT_TIMESTAMP" => Some(statement_clock::transaction_us()),
                     "STATEMENT_TIMESTAMP" => Some(statement_clock::statement_us()),
                     "LOCALTIMESTAMP" => {
-                        return Ok(BE { k: K::Lit(Scalar::Int(statement_clock::transaction_us())), ty: Ty::Ts, db: DbType::TIMESTAMP });
+                        let us = crate::core::session_zone::current().to_local(statement_clock::transaction_us());
+                        return Ok(BE { k: K::Lit(Scalar::Int(us)), ty: Ty::Ts, db: DbType::TIMESTAMP });
                     }
-                    // The day in the session's zone, UTC.
+                    // The day in the session's zone.
                     "CURRENT_DATE" => {
-                        let day = statement_clock::transaction_us().div_euclid(DAY_US) - PG_EPOCH_DAYS;
+                        let us = crate::core::session_zone::current().to_local(statement_clock::transaction_us());
+                        let day = us.div_euclid(DAY_US) - PG_EPOCH_DAYS;
                         return Ok(BE { k: K::Lit(Scalar::Int(day)), ty: Ty::Date, db: DbType::DATE });
                     }
                     _ => None,
@@ -631,6 +697,16 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                             return Err(format!("{n} of a non-double"));
                         }
                         bound = bound.into_iter().map(|b| cast(b, Ty::F64)).collect::<Result<_, _>>()?;
+                    }
+                    if n == "TO_CHAR" {
+                        // The zone's name and offset are the row executor's.
+                        if let Some(BE { k: K::Lit(Scalar::Str(template)), .. }) = bound.get(1) {
+                            let upper = template.to_ascii_uppercase();
+                            if upper.windows(2).any(|w| w == b"TZ" || w == b"OF") {
+                                return Err("TO_CHAR of a time zone".into());
+                            }
+                        }
+                        bound = bound.into_iter().map(to_wall).collect();
                     }
                     // A document shows a number with the places it has: each
                     // decimal as one that says them.
@@ -683,8 +759,6 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                     let (K::Lit(Scalar::Str(unit)), [x]) = (bound.first().map(|b| b.k.clone()).ok_or("DATE_TRUNC()")?, &bound[1..]) else {
                         return Err("DATE_TRUNC arguments".into());
                     };
-                    // (Of a timestamptz it cuts in the session's zone, which
-                    // is UTC for every session.)
                     if x.ty != Ty::Ts {
                         return Err("DATE_TRUNC of this type".into());
                     }
@@ -702,6 +776,18 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                         _ => return Err("DATE_TRUNC to this unit".into()),
                     });
                     bound.remove(0);
+                    // Of a timestamptz it cuts in the session's zone.
+                    let zone = crate::core::session_zone::current();
+                    if !zone.is_utc() && bound[0].db == DbType::DATETIME {
+                        match f {
+                            Func::Trunc(Unit::Micros(u)) if u < DAY_US => f = Func::TruncOnWall(u, zone),
+                            _ => {
+                                let x = to_wall(bound.remove(0));
+                                let cut = BE { k: K::Func(f, vec![x]), ty: Ty::Ts, db: DbType::TIMESTAMP };
+                                return to_instant(cut.folded());
+                            }
+                        }
+                    }
                     db = Some(bound[0].db.clone());
                     Ty::Ts
                 }
@@ -765,8 +851,13 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                         }
                     }
                     let ty = ty.unwrap_or(Ty::Str);
-                    db = Some(common_db(ty, bound.iter()));
-                    bound = bound.into_iter().map(|b| cast(b, ty)).collect::<Result<_, _>>()?;
+                    let common = common_db(ty, bound.iter());
+                    let zoned = ty == Ty::Ts && common == DbType::DATETIME;
+                    db = Some(common);
+                    bound = bound
+                        .into_iter()
+                        .map(|b| cast(if zoned { to_instant(b)? } else { b }, ty))
+                        .collect::<Result<_, String>>()?;
                     ty
                 }
             };
@@ -905,7 +996,6 @@ fn cast_named(b: BE, t: &TypeName) -> Result<BE, String> {
         }
         "FLOAT" | "FLOAT8" | "DOUBLE PRECISION" => (Ty::F64, DbType::F64),
         "DATE" => (Ty::Date, DbType::DATE),
-        // (Every session's time zone is UTC: the two are one value.)
         "TIMESTAMP" => (Ty::Ts, DbType::TIMESTAMP),
         "TIMESTAMPTZ" => {
             if let K::Lit(Scalar::Str(s)) = &b.k {
@@ -928,6 +1018,11 @@ fn cast_named(b: BE, t: &TypeName) -> Result<BE, String> {
     if !t.modifiers.is_empty() {
         return Err(format!("cast to {} of a length", t.name));
     }
+    let b = match (ty, &db) {
+        (Ty::Ts, DbType::DATETIME) => to_instant(b)?,
+        (Ty::Date, _) | (Ty::Ts, _) => to_wall(b),
+        _ => b,
+    };
     cast_to(b, ty, db)
 }
 
@@ -1193,7 +1288,7 @@ fn scalar_text(s: &Scalar, ty: Ty, db: DbType) -> String {
             crate::core::pg_types::format_interval(&crate::core::pg_types::encode_interval(iv)).unwrap_or_default()
         }
         (Scalar::Int(v), Ty::Ts) => {
-            if db == DbType::DATETIME { vc::format_timestamptz_us(*v) } else { vc::format_timestamp_us(*v) }
+            if db == DbType::DATETIME { vc::show_timestamptz_us(*v) } else { vc::format_timestamp_us(*v) }
         }
         (Scalar::Int(v), Ty::Date) => vc::format_day(*v + PG_EPOCH_DAYS),
         (Scalar::Dec(v), _) => num_of(*v, places(ty)).to_text(),
@@ -1325,6 +1420,7 @@ pub fn arith(op: Arith, l: BE, r: BE) -> Result<BE, String> {
 
 /// `l - r` of two timestamps (or a date and a timestamp), an interval.
 fn between(l: BE, r: BE) -> Result<BE, String> {
+    let (l, r) = in_one_zone(l, r)?;
     // Both as timestamps (a cast takes the type it is bound with, so the
     // operands keep theirs): the subtraction is of their microseconds.
     let (l, r) = (cast(l, Ty::Ts)?, cast(r, Ty::Ts)?);
@@ -1351,6 +1447,14 @@ pub fn shift(e: BE, sign: i64, months: i64, days: i64, micros: i64) -> Result<BE
     // PostgreSQL: date ± interval is a timestamp.
     let e = cast(e, Ty::Ts)?;
     let db = e.db.clone();
+    let zone = crate::core::session_zone::current();
+    if !zone.is_utc() && db == DbType::DATETIME && (months != 0 || days != 0) {
+        // Months and days on the session's calendar, the rest on the instant.
+        let k = K::Shift { e: Box::new(to_wall(e)), months: sign * months, days: sign * days, micros: 0 };
+        let e = to_instant(BE { k, ty: Ty::Ts, db: DbType::TIMESTAMP }.folded())?;
+        let k = K::Shift { e: Box::new(e), months: 0, days: 0, micros: sign * micros };
+        return Ok(BE { k, ty: Ty::Ts, db }.folded());
+    }
     let k = K::Shift { e: Box::new(e), months: sign * months, days: sign * days, micros: sign * micros };
     Ok(BE { k, ty: Ty::Ts, db }.folded())
 }
@@ -1379,6 +1483,7 @@ pub fn compare(c: Cmp, l: BE, r: BE) -> Result<BE, String> {
     if matches!(l.k, K::Lit(Scalar::Null)) || matches!(r.k, K::Lit(Scalar::Null)) {
         return Ok(BE::lit(Scalar::Null, Ty::Bool));
     }
+    let (l, r) = in_one_zone(l, r)?;
     // A date compared with a timestamp constant: compared as dates, the
     // bound moved to the day that keeps the answer (the column stays a date,
     // so its statistics prune and nothing is converted per row).
@@ -1881,6 +1986,24 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
                 }
             }
             V::Col(blend(&parts, e.ty, &e.db, n))
+        }
+        K::Func(f @ (Func::ToWall(_) | Func::ToInstant(_) | Func::TruncOnWall(..)), args) => {
+            let c = eval_col(&args[0], b)?.into_owned();
+            let Data::I64(v) = &c.data else { return Err("the time zone of a non-timestamp".into()) };
+            let out: Vec<i64> = match *f {
+                Func::ToWall(zone) => v.iter().map(|t| zone.to_local(*t)).collect(),
+                Func::ToInstant(zone) => v.iter().map(|t| zone.to_utc(*t)).collect(),
+                Func::TruncOnWall(unit, zone) => v
+                    .iter()
+                    .map(|t| {
+                        let east = i64::from(zone.east_at(*t)) * 1_000_000;
+                        let wall = t.saturating_add(east);
+                        wall - wall.rem_euclid(unit) - east
+                    })
+                    .collect(),
+                _ => unreachable!("matched above"),
+            };
+            V::Col(Col { ty: Ty::Ts, db: e.db.clone(), data: Data::I64(out), nulls: c.nulls })
         }
         K::Func(Func::Trunc(unit), args) => {
             let c = eval_col(&args[0], b)?.into_owned();

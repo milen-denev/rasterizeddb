@@ -82,6 +82,7 @@ pub mod rql;
 pub mod similar_to;
 /// The transaction's and the statement's start, which `now()` and
 /// `statement_timestamp()` read.
+pub mod session_zone;
 pub mod statement_clock;
 /// A counter many threads add to without sharing a cache line.
 pub mod striped;

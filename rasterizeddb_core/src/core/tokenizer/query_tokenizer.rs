@@ -1080,7 +1080,14 @@ fn local_timestamp_literals(out: &mut SmallVec<[Token; 36]>, schema: &SmallVec<[
             if let Some(us) = crate::core::value_codec::parse_timestamp_local_us(text) {
                 // Only a form that reads back as the same instant; anything
                 // else (a year past 9999) is left as written.
-                let local = crate::core::value_codec::format_timestamp_us(us);
+                // With UTC's offset in a session of another zone, where a
+                // bare text would be moved by the reader, which does not
+                // know the column's type.
+                let local = if crate::core::session_zone::current().is_utc() {
+                    crate::core::value_codec::format_timestamp_us(us)
+                } else {
+                    crate::core::value_codec::format_timestamptz_us(us)
+                };
                 if crate::core::value_codec::parse_timestamp_us(&local) == Some(us) {
                     *text = local;
                 }

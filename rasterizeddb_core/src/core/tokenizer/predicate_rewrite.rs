@@ -7245,7 +7245,17 @@ fn date_columns_against_stamp_constants<'a>(
                 !bytes.get(at).is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'(' | b'[' | b':'))
             });
             let off_midnight = cast.and_then(|_| {
-                let us = crate::core::value_codec::parse_timestamp_us(&crate::core::value_codec::unquote_sql(&clause[i..end]))?;
+                // The wall clock a date is compared with: a `timestamptz`'s
+                // is the session's.
+                let text = crate::core::value_codec::unquote_sql(&clause[i..end]);
+                let zoned = cast.is_some_and(|at| clause[..at].ends_with(['z', 'Z']));
+                let us = if zoned {
+                    crate::core::session_zone::current().to_local(crate::core::value_codec::parse_timestamp_us(&text)?)
+                } else if crate::core::session_zone::current().is_utc() {
+                    crate::core::value_codec::parse_timestamp_us(&text)?
+                } else {
+                    crate::core::value_codec::parse_timestamp_local_us(&text)?
+                };
                 (us.rem_euclid(86_400_000_000) != 0).then(|| us.div_euclid(86_400_000_000))
             });
             match (cast, off_midnight) {
