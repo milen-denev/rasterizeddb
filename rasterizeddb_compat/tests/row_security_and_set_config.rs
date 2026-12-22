@@ -243,3 +243,64 @@ async fn advisory_keys_are_any_expression_and_come_from_rows() {
     assert_eq!(rows(&b, "SELECT pg_try_advisory_lock(hashtextextended('job', 0))").await, "t");
     assert_eq!(rows(&b, "SELECT pg_try_advisory_lock(k) FROM generate_series(1, 0) AS v(k)").await, "");
 }
+
+/// A write under row security, or of a table with a row trigger, locks its
+/// rows by their key first, whatever the key's type: several rows keyed by a
+/// uuid, a time, an interval, a jsonb or an array were refused ("yields a
+/// UUID value, which a WHERE clause cannot compare yet").
+#[tokio::test(flavor = "multi_thread")]
+async fn rows_of_any_key_type_are_written_under_row_security() {
+    let server = TestServer::start().await.expect("server");
+    let c = client(&server).await;
+    let keys = [
+        ("uuid", "'01a29cb2-2774-7d82-bb9a-6c64601f34fe'", "'01a29cb2-2774-7d82-bb9a-6c64601f34ff'"),
+        ("time", "'10:00:01'", "'11:00'"),
+        ("interval", "'1 day'", "'2 hours'"),
+        ("bytea", r"'\x01ff'", r"'\x02'"),
+        ("text", "'x''1'", "'y '"),
+        ("numeric(10,2)", "1.50", "2"),
+        ("float8", "0.1", "1.5"),
+        ("date", "'2026-01-01'", "'2026-01-02'"),
+        ("timestamp", "'2026-01-01 10:00:00.5'", "'2026-01-02'"),
+        ("timestamptz", "'2026-01-01 10:00:00.5+02'", "'2026-01-02 00:00+00'"),
+        ("boolean", "true", "false"),
+        ("inet", "'10.0.0.1'", "'10.0.0.2'"),
+        ("char(5)", "'p'", "'q'"),
+        ("jsonb", "'{\"a\": 1}'", "'[2]'"),
+        ("text[]", "'{a,b}'", "'{c}'"),
+        ("int4range", "'[1,3)'", "'[5,6)'"),
+        ("bit(3)", "'101'", "'111'"),
+    ];
+    run(&c, "CREATE ROLE rk LOGIN; CREATE FUNCTION nothing() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$").await;
+    for (i, (ty, a, b)) in keys.iter().enumerate() {
+        for (t, key) in [("k", "id"), ("m", "id, z"), ("g", "id")] {
+            run(&c, &format!("CREATE TABLE {t}{i} (id {ty}, z int DEFAULT 1, s text, n int, PRIMARY KEY ({key}))")).await;
+            run(&c, &format!("INSERT INTO {t}{i} (id, s, n) VALUES ({a}, 'a', 1), ({b}, 'a', 1); GRANT SELECT, UPDATE, DELETE ON {t}{i} TO rk")).await;
+            if t == "g" {
+                run(&c, &format!("CREATE TRIGGER gt AFTER UPDATE OR DELETE ON g{i} FOR EACH ROW EXECUTE FUNCTION nothing()")).await;
+            } else {
+                run(&c, &format!("ALTER TABLE {t}{i} ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON {t}{i} USING (s = 'a') WITH CHECK (s = 'a')")).await;
+            }
+        }
+    }
+    run(&c, "SET ROLE rk").await;
+    for (i, (ty, ..)) in keys.iter().enumerate() {
+        assert_eq!(rows(&c, &format!("UPDATE k{i} SET n = n + 1 RETURNING n")).await, "2 2", "{ty}");
+        assert_eq!(rows(&c, &format!("UPDATE k{i} SET n = n + o.one FROM (SELECT 1 AS one) o WHERE o.one = 1 RETURNING n")).await, "3 3", "{ty}");
+        // Beside a second key column, and by a DELETE that joins.
+        assert_eq!(rows(&c, &format!("UPDATE m{i} SET n = n + o.one FROM (SELECT 1 AS one) o WHERE o.one = 1 RETURNING n")).await, "2 2", "{ty}");
+        for t in ["k", "m"] {
+            assert_eq!(rows(&c, &format!("DELETE FROM {t}{i} USING (SELECT 1 AS one) o WHERE o.one = 1 RETURNING s")).await, "a a", "{ty}");
+            assert_eq!(rows(&c, &format!("SELECT count(*) FROM {t}{i}")).await, "0", "{ty}");
+        }
+        // The same path serves a row trigger, for any login.
+        assert_eq!(rows(&c, &format!("UPDATE g{i} SET n = n + 1 RETURNING n")).await, "2 2", "{ty}");
+        assert_eq!(rows(&c, &format!("DELETE FROM g{i} RETURNING s")).await, "a a", "{ty}");
+    }
+    let id = "01a29cb2-2774-7d82-bb9a-6c64601f34fe";
+    run(&c, "RESET ROLE").await;
+    run(&c, &format!("INSERT INTO k0 (id, s, n) VALUES ('{id}', 'a', 1); SET ROLE rk")).await;
+    let list = vec![id.parse::<uuid::Uuid>().unwrap()];
+    let row = c.query_one("UPDATE k0 SET n = n + 1 WHERE id = ANY($1::uuid[]) RETURNING n", &[&list]).await.expect("a bound list");
+    assert_eq!(row.get::<_, i32>(0), 2);
+}

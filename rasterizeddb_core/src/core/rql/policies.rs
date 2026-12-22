@@ -545,16 +545,23 @@ fn aliased_rows(ctx: &Context, r: &crate::core::rql::lock_set::RelationRef, alia
 /// The rows of the table `r` names that `pred` admits, by their key, as a
 /// condition on the relation `qualifier`.
 fn key_in_policy(ctx: &Context, r: &crate::core::rql::lock_set::RelationRef, qualifier: &str, pred: &str) -> Result<String, Refusal> {
-    let key = ctx
-        .database
-        .schema_view(&r.name)
-        .and_then(|view| crate::core::rql::triggers::key_columns(view.schema()))
-        .ok_or_else(|| {
-            ("0A000", format!("table \"{}\" needs a primary key for this statement under row-level security", r.name))
-        })?;
+    let view = ctx.database.schema_view(&r.name);
+    let key = view.as_ref().and_then(|view| crate::core::rql::triggers::key_columns(view.schema())).ok_or_else(|| {
+        ("0A000", format!("table \"{}\" needs a primary key for this statement under row-level security", r.name))
+    })?;
     let quote = crate::core::rql::views::quote_ident;
-    let own: Vec<String> = key.iter().map(|k| format!("{qualifier}.{}", quote(k))).collect();
-    let read: Vec<String> = key.iter().map(|k| quote(k)).collect();
+    // The values a subquery answers are not compared with these types'
+    // columns ("subquery returned a STRING value that cannot be compared"):
+    // both sides are read as text, which is one text for each value.
+    let as_text = |k: &str| {
+        use crate::core::db_type::DbType as D;
+        view.as_ref().and_then(|view| view.schema().fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(k))).is_some_and(|f| {
+            matches!(f.db_type, D::BYTEA | D::BIT | D::VARBIT | D::ARRAY | D::ARRAYOF(_)) || crate::core::rql::pg_functions::is_range(&f.db_type)
+        })
+    };
+    let named = |k: &str, column: String| if as_text(k) { format!("CAST({column} AS text)") } else { column };
+    let own: Vec<String> = key.iter().map(|k| named(k, format!("{qualifier}.{}", quote(k)))).collect();
+    let read: Vec<String> = key.iter().map(|k| named(k, quote(k))).collect();
     let own = if own.len() == 1 { own[0].clone() } else { format!("({})", own.join(", ")) };
     Ok(format!("{own} IN (SELECT {} FROM {} WHERE {pred})", read.join(", "), quote(&r.name)))
 }

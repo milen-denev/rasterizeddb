@@ -2439,8 +2439,19 @@ async fn finds_the_same(database: &Arc<Database>, state: &SessionState, text: &s
 fn keyed(fields: &[crate::core::row::schema::SchemaField], key: &[String], q: &str, rows: &[Vec<Option<String>>]) -> String {
     let value = |c: &str, v: &Option<String>| literal(v, field(fields, c).and_then(cast_of));
     if let [only] = key {
-        let values: Vec<String> = rows.iter().map(|r| value(only, &r[0])).collect();
-        return format!("{q}.{} IN ({})", quote_ident(only), values.join(", "));
+        let f = field(fields, only);
+        // An `IN` list holds no array: read as one of its elements, it is
+        // a malformed literal. `=` reads it.
+        use crate::core::db_type::DbType as D;
+        if f.is_none_or(|f| !matches!(f.db_type, D::ARRAY | D::ARRAYOF(_))) {
+            // The scan reads no cast to these types in an `IN` list ("yields
+            // a UUID value, which a WHERE clause cannot compare yet"); it
+            // reads a plain literal there as the column's type.
+            let in_list = |cast: &&str| !matches!(*cast, "uuid" | "time" | "interval" | "jsonb");
+            let cast = f.and_then(cast_of).filter(in_list);
+            let values: Vec<String> = rows.iter().map(|r| literal(&r[0], cast)).collect();
+            return format!("{q}.{} IN ({})", quote_ident(only), values.join(", "));
+        }
     }
     let one = |r: &Vec<Option<String>>| {
         let parts: Vec<String> = key.iter().zip(r).map(|(c, v)| format!("{q}.{} = {}", quote_ident(c), value(c, v))).collect();
