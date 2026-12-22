@@ -295,8 +295,9 @@ async fn a_comment_is_kept_with_its_object_and_goes_with_it() {
 #[tokio::test(flavor = "multi_thread")]
 async fn the_next_create_leaves_a_live_comment() {
     // A partitioned table needs files.
-    let dir = tempfile::tempdir().expect("a folder");
-    let server = TestServer::start_file_backed(dir.path().to_str().expect("UTF-8")).await.expect("server");
+    let root = std::env::temp_dir().join(format!("rdb_tool_comments_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let server = TestServer::start_file_backed(&root.to_string_lossy()).await.expect("server");
     let c = connect(&server).await;
     for sql in [
         "CREATE TABLE hp (id int PRIMARY KEY, v text) PARTITION BY HASH (id) PARTITIONS 4",
@@ -319,6 +320,8 @@ async fn the_next_create_leaves_a_live_comment() {
         rows(&c, sql).await;
     }
     assert_eq!(rows(&c, "SELECT obj_description('hv'::regclass)").await, ["the ids"]);
+    drop(server);
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// Catches: a NOT NULL domain's column listed as nullable, for having its NOT
