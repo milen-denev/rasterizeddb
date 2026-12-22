@@ -50,6 +50,7 @@ pub fn result_fields(statement: &BackupStatement) -> Option<Vec<(String, DbType)
         BackupStatement::StandbyStatus
         | BackupStatement::StandbyFollow { .. }
         | BackupStatement::StandbyReseed(_) => Some(standby_fields()),
+        BackupStatement::RotateKey => Some(vec![("key_id".to_string(), DbType::STRING)]),
         BackupStatement::StandbyPromote(_) => Some(vec![("promoted".to_string(), DbType::STRING)]),
         _ => None,
     }
@@ -57,9 +58,13 @@ pub fn result_fields(statement: &BackupStatement) -> Option<Vec<(String, DbType)
 
 pub async fn execute(statement: BackupStatement) -> Vec<u8> {
     match statement {
-        BackupStatement::Snapshot => match require_service() {
+        BackupStatement::Snapshot | BackupStatement::SnapshotFull => match require_service() {
             Err(response) => response,
-            Ok(service) => match service.snapshot_now().await {
+            Ok(service) => match if statement == BackupStatement::SnapshotFull {
+                service.snapshot_full().await
+            } else {
+                service.snapshot_now().await
+            } {
                 Ok(report) => {
                     info!(
                         "BACKUP DATABASE produced {} ({} bytes compressed)",
@@ -70,6 +75,28 @@ pub async fn execute(statement: BackupStatement) -> Vec<u8> {
                 Err(e) => {
                     error!("BACKUP DATABASE failed: {e}");
                     failure(&format!("BACKUP DATABASE failed: {e}"))
+                }
+            },
+        },
+
+        BackupStatement::Copy => match require_service() {
+            Err(response) => response,
+            Ok(service) => match service.copy_now().await {
+                Ok(report) => count(report.copied),
+                Err(e) => {
+                    error!("BACKUP COPY failed: {e}");
+                    failure(&format!("BACKUP COPY failed: {e}"))
+                }
+            },
+        },
+
+        BackupStatement::RotateKey => match require_service() {
+            Err(response) => response,
+            Ok(service) => match service.rotate_encryption_key().await {
+                Ok(id) => rows(vec![row(&[Cell::Text(id)])]),
+                Err(e) => {
+                    error!("BACKUP ROTATE KEY failed: {e}");
+                    failure(&format!("BACKUP ROTATE KEY failed: {e}"))
                 }
             },
         },
@@ -132,14 +159,14 @@ pub async fn execute(statement: BackupStatement) -> Vec<u8> {
             },
         },
 
-        BackupStatement::Restore { target_dir, target } => match require_service() {
+        BackupStatement::Restore { target_dir, target, origin } => match require_service() {
             Err(response) => response,
-            Ok(service) => restore(&service, &target_dir, target).await,
+            Ok(service) => restore(&service, &target_dir, target, origin).await,
         },
 
-        BackupStatement::VerifyBackup { scratch_dir, target } => match require_service() {
+        BackupStatement::VerifyBackup { scratch_dir, target, origin } => match require_service() {
             Err(response) => response,
-            Ok(service) => verify_backup(&service, scratch_dir, target).await,
+            Ok(service) => verify_backup(&service, scratch_dir, target, origin).await,
         },
 
         BackupStatement::StandbyFollow { name, prefix } => match require_standby() {
@@ -232,6 +259,7 @@ async fn restore(
     service: &Arc<BackupService>,
     target_dir: &str,
     target: RecoveryTarget,
+    origin: backup::Origin,
 ) -> Vec<u8> {
     let path = std::path::Path::new(target_dir);
 
@@ -246,7 +274,11 @@ async fn restore(
         );
     }
 
-    match backup::restore_from(service.config(), path, target).await {
+    let config = match service.config_of(origin) {
+        Ok(config) => config,
+        Err(e) => return failure(&format!("RESTORE failed: {e}")),
+    };
+    match backup::restore_from(&config, path, target).await {
         Ok(report) => {
             info!(
                 "RESTORE rebuilt {} from snapshot {}",
@@ -283,8 +315,9 @@ async fn verify_backup(
     service: &Arc<BackupService>,
     scratch_dir: Option<String>,
     target: RecoveryTarget,
+    origin: backup::Origin,
 ) -> Vec<u8> {
-    match service.verify_now(scratch_dir.map(std::path::PathBuf::from), target).await {
+    match service.verify_from(scratch_dir.map(std::path::PathBuf::from), target, origin).await {
         Ok(v) => {
             info!(
                 "VERIFY BACKUP: snapshot {} restored ({} files, {} log records applied) and {} table(s) verified",
@@ -331,8 +364,9 @@ async fn show_rows(service: &Arc<BackupService>) -> Vec<Row> {
             Cell::Number(snapshot.uncompressed_bytes),
             Cell::Number(snapshot.compressed_bytes),
             Cell::Text(format!(
-                "{}{} files, zstd level {}, s3://{}/{}{}",
+                "{}{}{} files, zstd level {}, s3://{}/{}{}",
                 coverage_warning(snapshot),
+                reuse_note(snapshot),
                 snapshot.file_count,
                 snapshot.compression_level,
                 service.config().bucket,
@@ -380,6 +414,14 @@ pub fn coverage_warning(snapshot: &backup::manifest::SnapshotEntry) -> String {
             .collect::<Vec<_>>()
             .join("; ")
     )
+}
+
+/// Says of an incremental snapshot what it rests on.
+fn reuse_note(snapshot: &backup::manifest::SnapshotEntry) -> String {
+    match snapshot.reuses().len() {
+        0 => String::new(),
+        n => format!("incremental, with objects of {n} earlier snapshot(s); "),
+    }
 }
 
 /// What a snapshot holds of tables on a key/value store, which come back as

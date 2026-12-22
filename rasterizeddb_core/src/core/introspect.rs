@@ -2678,6 +2678,52 @@ async fn backup_status(database: &Arc<Database>) -> Vec<Row> {
             );
         }
 
+        // Off, one row each says so: an operator asks "is it encrypted" of a
+        // server where it is not, too.
+        match service.encryption_header() {
+            Some(header) => {
+                let current = header.keys.iter().find(|k| k.id == header.current);
+                push(
+                    "encryption",
+                    header.algorithm.clone(),
+                    &format!(
+                        "sealed before upload under key {}, wrapped by {}; {} key(s) in the catalogue",
+                        header.current,
+                        current.map_or("nothing", |k| k.provider.as_str()),
+                        header.keys.len()
+                    ),
+                );
+            }
+            None => push(
+                "encryption",
+                "off".to_string(),
+                "objects are stored as the bucket stores them; --s3-encryption-key seals them before upload",
+            ),
+        }
+        match &config.options.copy {
+            Some(copy) => {
+                push(
+                    "copy_destination",
+                    format!("s3://{}/{}", copy.bucket, copy.prefix.trim_matches('/')),
+                    if copy.automatic { "after every change to the backup" } else { "only on BACKUP COPY" },
+                );
+                match service.copy_status() {
+                    Some(last) => push(
+                        "copy_last_at",
+                        crate::core::backup::timeutil::format_rfc3339(last.copied_at),
+                        &format!("{} object(s)", last.objects),
+                    ),
+                    None => push("copy_last_at", "none".to_string(), "no copy finished since this server started"),
+                }
+                push(
+                    "copy_is_behind",
+                    service.copy_is_behind().await.to_string(),
+                    "whether the backup changed since its last copy",
+                );
+            }
+            None => push("copy_destination", "none".to_string(), "--s3-copy-bucket keeps a second copy"),
+        }
+
         // What was last tried and how it went. The rows above come from the
         // catalogue, which only records what succeeded: a bucket refusing
         // every upload left them reading like a quiet database.
@@ -2710,11 +2756,15 @@ pub(crate) fn backup_activity_rows(
         Operation::WalFlush,
         Operation::Rollover,
         Operation::Catalogue,
+        Operation::Copy,
     ] {
         let name = operation.name();
         // Only a start that could not reach the bucket reads the catalogue
         // again; every other server would carry two rows reading "none".
         if operation == Operation::Catalogue && activity.attempt(operation).is_none() {
+            continue;
+        }
+        if operation == Operation::Copy && config.options.copy.is_none() {
             continue;
         }
         match activity.attempt(operation) {

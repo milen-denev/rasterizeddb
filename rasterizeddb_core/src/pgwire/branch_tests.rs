@@ -679,6 +679,7 @@ async fn a_branch_at_a_past_point_is_restored_from_the_backup() {
         staging_max_bytes: 0,
         incremental_min_bytes: 0,
         incremental_chunk_bytes: 0,
+        options: Default::default(),
     };
     let service = crate::core::backup::BackupService::connect(config.clone(), &root)
         .await

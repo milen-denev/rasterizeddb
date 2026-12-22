@@ -29,6 +29,8 @@ pub enum Operation {
     /// Reading the catalogue from the bucket, retried in the background when
     /// the server started without reaching it (`--s3-start-offline`).
     Catalogue,
+    /// Bringing the second copy up to date ([`super::copy`]).
+    Copy,
 }
 
 impl Operation {
@@ -38,6 +40,7 @@ impl Operation {
             Operation::WalFlush => "wal_flush",
             Operation::Rollover => "rollover",
             Operation::Catalogue => "catalogue_load",
+            Operation::Copy => "copy",
         }
     }
 }
@@ -78,11 +81,13 @@ pub struct Activity {
     pub wal_flush: Option<Attempt>,
     pub rollover: Option<Attempt>,
     pub catalogue: Option<Attempt>,
+    pub copy: Option<Attempt>,
     pub last_error: Option<Failure>,
     pub next_snapshot: Next,
     pub next_wal_flush: Next,
     pub next_rollover: Next,
     pub next_catalogue: Next,
+    pub next_copy: Next,
     /// Why the next snapshot is when it is, when that is not the interval:
     /// the base snapshot is being retried after a failure.
     pub next_snapshot_reason: Option<String>,
@@ -95,6 +100,7 @@ impl Activity {
             Operation::WalFlush => self.wal_flush.as_ref(),
             Operation::Rollover => self.rollover.as_ref(),
             Operation::Catalogue => self.catalogue.as_ref(),
+            Operation::Copy => self.copy.as_ref(),
         }
     }
 
@@ -104,6 +110,7 @@ impl Activity {
             Operation::WalFlush => &mut self.wal_flush,
             Operation::Rollover => &mut self.rollover,
             Operation::Catalogue => &mut self.catalogue,
+            Operation::Copy => &mut self.copy,
         }
     }
 
@@ -113,6 +120,7 @@ impl Activity {
             Operation::WalFlush => self.next_wal_flush,
             Operation::Rollover => self.next_rollover,
             Operation::Catalogue => self.next_catalogue,
+            Operation::Copy => self.next_copy,
         }
     }
 
@@ -122,6 +130,7 @@ impl Activity {
             Operation::WalFlush => &mut self.next_wal_flush,
             Operation::Rollover => &mut self.next_rollover,
             Operation::Catalogue => &mut self.next_catalogue,
+            Operation::Copy => &mut self.next_copy,
         }
     }
 }

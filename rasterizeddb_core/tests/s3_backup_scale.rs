@@ -54,6 +54,7 @@ fn config(prefix: &str) -> Option<BackupConfig> {
         staging_max_bytes: 0,
         incremental_min_bytes: 0,
         incremental_chunk_bytes: 0,
+        options: Default::default(),
     })
 }
 

@@ -115,6 +115,11 @@ fn config(prefix: &str) -> Option<BackupConfig> {
         staging_max_bytes: 0,
         incremental_min_bytes: 0,
         incremental_chunk_bytes: 0,
+        // `RDB_S3_TEST_ENCRYPTION_KEY=file:/path` runs the whole suite sealed.
+        options: rasterizeddb_core::core::backup::BackupOptions {
+            encryption_key: std::env::var("RDB_S3_TEST_ENCRYPTION_KEY").ok(),
+            ..Default::default()
+        },
     })
 }
 
@@ -1669,7 +1674,8 @@ async fn read_manifest(config: &BackupConfig) -> (Vec<u8>, rasterizeddb_core::co
         .get_object(&manifest_key(config))
         .await
         .expect("manifest");
-    let manifest = rasterizeddb_core::core::backup::manifest::Manifest::decode(&bytes).expect("decode");
+    let client = rasterizeddb_core::core::backup::crypt::BackupClient::new(config).expect("client");
+    let manifest = client.open_catalogue(&bytes).await.expect("decode");
     (bytes, manifest)
 }
 

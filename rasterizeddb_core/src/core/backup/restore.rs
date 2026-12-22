@@ -34,7 +34,7 @@ use std::path::{Path, PathBuf};
 use log::{info, warn};
 
 use super::manifest::{Manifest, RecoveryTarget, SnapshotEntry};
-use super::s3::S3Client;
+use super::crypt::BackupClient;
 use super::{BackupConfig, archive, manifest, timeutil};
 
 /// Written into a restored directory, so an operator can tell what it is.
@@ -64,7 +64,7 @@ pub struct RestoreReport {
 /// swapped underneath it, so the in-place path is the CLI's, taken before
 /// anything is opened.
 pub async fn run(
-    client: &S3Client,
+    client: &BackupClient,
     config: &BackupConfig,
     target_dir: &Path,
     target: RecoveryTarget,
@@ -322,7 +322,7 @@ fn restored_location_dir(key: &str) -> String {
 /// Returns, with the report, the storage locations an in-place restore still
 /// has to copy into place: `(staged directory, destination)`.
 async fn build(
-    client: &S3Client,
+    client: &BackupClient,
     config: &BackupConfig,
     target_dir: &Path,
     target: RecoveryTarget,
@@ -331,7 +331,7 @@ async fn build(
     // One GET decides the whole plan: which snapshot, which segments, where to
     // stop. This is what the manifest exists for.
     let manifest_key = config.key(manifest::MANIFEST_KEY);
-    let manifest = Manifest::decode(&client.get_object(&manifest_key).await.map_err(|e| {
+    let stored = client.get_object(&manifest_key).await.map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             io::Error::new(
                 io::ErrorKind::NotFound,
@@ -344,7 +344,8 @@ async fn build(
         } else {
             e
         }
-    })?)?;
+    })?;
+    let manifest = client.open_catalogue(&stored).await?;
 
     let snapshot = manifest.snapshot_for(&target).ok_or_else(|| {
         io::Error::new(
@@ -1005,7 +1006,7 @@ fn describe_no_snapshot(manifest: &Manifest, target: &RecoveryTarget) -> String 
 /// by a bounded channel — the same split the upload path uses, for the same
 /// reason: neither side has to buffer an object that may be larger than memory.
 async fn download_snapshot(
-    client: &S3Client,
+    client: &BackupClient,
     snapshot: &SnapshotEntry,
     target_dir: &Path,
 ) -> io::Result<u64> {
@@ -1015,7 +1016,7 @@ async fn download_snapshot(
 /// [`download_snapshot`], keeping only the entries `select` names a place for
 /// (see [`archive::unpack_selected`]).
 pub(super) async fn download_snapshot_selected(
-    client: &S3Client,
+    client: &BackupClient,
     snapshot: &SnapshotEntry,
     target_dir: &Path,
     select: impl FnMut(&str) -> Option<String> + Send + 'static,
@@ -1052,7 +1053,7 @@ pub(super) async fn download_snapshot_selected(
 
 /// Fetches one file object into `target_dir`, verifying its length and hash.
 async fn download_object(
-    client: &S3Client,
+    client: &BackupClient,
     object: &manifest::FileObject,
     target_dir: &Path,
 ) -> io::Result<u64> {
@@ -1062,7 +1063,7 @@ async fn download_object(
 /// [`download_object`], written under `name` rather than the name the
 /// catalogue gives it.
 pub(super) async fn download_object_as(
-    client: &S3Client,
+    client: &BackupClient,
     object: &manifest::FileObject,
     target_dir: &Path,
     name: &str,
@@ -1127,7 +1128,7 @@ pub(super) async fn download_object_as(
 /// Writes a file stored in pieces to `path`: each piece fetched in order,
 /// appended, and checked against the length and hash the catalogue gives it,
 /// and the whole against the file's length.
-async fn download_pieces(client: &S3Client, object: &manifest::FileObject, path: &Path) -> io::Result<u64> {
+async fn download_pieces(client: &BackupClient, object: &manifest::FileObject, path: &Path) -> io::Result<u64> {
     let out = std::sync::Arc::new(parking_lot::Mutex::new(io::BufWriter::with_capacity(
         256 * 1024,
         std::fs::File::create(path)?,
@@ -1191,7 +1192,7 @@ async fn download_pieces(client: &S3Client, object: &manifest::FileObject, path:
 ///
 /// Returns the number of bundles and the path of the file to replay.
 async fn download_segments(
-    client: &S3Client,
+    client: &BackupClient,
     manifest: &Manifest,
     snapshot: &SnapshotEntry,
     database: &str,
@@ -1258,7 +1259,7 @@ pub(super) fn sidecar_destination(building: &Path, final_store: &Path) -> PathBu
 /// be applied whole is reported, not fatal: the rows are restored either
 /// way, and the report says which ledger or vault file is behind.
 pub(super) async fn restore_sidecars(
-    client: &S3Client,
+    client: &BackupClient,
     manifest: &Manifest,
     snapshot: &SnapshotEntry,
     database: &str,
@@ -1311,7 +1312,7 @@ pub(super) async fn restore_sidecars(
 /// One sidecar shipment's bytes, opened under the database's key when it is
 /// customer-controlled, as [`fetch_bundle`] does a bundle.
 async fn fetch_sidecars(
-    client: &S3Client,
+    client: &BackupClient,
     shipment: &manifest::SidecarShipment,
     #[allow(unused_variables)] records_root: &Path,
 ) -> io::Result<Vec<u8>> {
@@ -1344,7 +1345,7 @@ async fn fetch_sidecars(
 /// database's bundle that is not sealed is refused, not replayed: it is not
 /// one this database's backup wrote.
 pub(super) async fn fetch_bundle(
-    client: &S3Client,
+    client: &BackupClient,
     segment: &manifest::SegmentEntry,
     #[allow(unused_variables)] records_root: &Path,
 ) -> io::Result<Vec<u8>> {
@@ -1372,7 +1373,7 @@ pub(super) async fn fetch_bundle(
 }
 
 /// One segment bundle's log records, decompressed.
-pub(super) async fn fetch_segment(client: &S3Client, key: &str) -> io::Result<Vec<u8>> {
+pub(super) async fn fetch_segment(client: &BackupClient, key: &str) -> io::Result<Vec<u8>> {
     let (tx, rx) = kanal::bounded::<Vec<u8>>(4);
     let decompressed = tokio::task::spawn_blocking(move || -> io::Result<Vec<u8>> {
         let mut decoder = zstd::stream::read::Decoder::new(ChannelReader::new(rx))?;
@@ -1530,14 +1531,14 @@ fn write_marker(target_dir: &Path, report: &RestoreReport) -> io::Result<()> {
 ///
 /// Lets the synchronous zstd decoder consume an asynchronous download without
 /// either side buffering the whole object.
-struct ChannelReader {
+pub(super) struct ChannelReader {
     rx: kanal::Receiver<Vec<u8>>,
     current: Vec<u8>,
     cursor: usize,
 }
 
 impl ChannelReader {
-    fn new(rx: kanal::Receiver<Vec<u8>>) -> Self {
+    pub(super) fn new(rx: kanal::Receiver<Vec<u8>>) -> Self {
         Self {
             rx,
             current: Vec::new(),
@@ -1586,6 +1587,8 @@ mod tests {
 
     fn entry(start_lsn: u64, end_lsn: u64) -> SnapshotEntry {
         SnapshotEntry {
+            incremental_depth: 0,
+            full_at: 0,
             id: "snap-test".to_string(),
             sequence: 0,
             key: "snapshots/snap-test.rdba.zst".to_string(),

@@ -35,6 +35,12 @@ pub struct Store {
     pub refuse_writes_containing: Option<String>,
     /// Answer every request, reads included, with 503: an outage.
     pub unavailable: bool,
+    /// Take this many more writes of objects or parts, then refuse the rest:
+    /// an upload cut short partway.
+    pub writes_left: Option<u64>,
+    /// Flip a bit of what a write brings before comparing its `Content-MD5`:
+    /// a network that damages bodies.
+    pub damage_writes: bool,
 }
 
 pub struct FakeS3 {
@@ -65,6 +71,13 @@ impl FakeS3 {
 pub fn shared() -> &'static FakeS3 {
     static SERVER: OnceLock<FakeS3> = OnceLock::new();
     SERVER.get_or_init(start)
+}
+
+/// An ETag that changes with the content, as every S3 has.
+fn etag(body: &[u8]) -> String {
+    let digest = crate::core::fips::sha256(body);
+    let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    format!("\"{hex}\"")
 }
 
 /// Starts a fresh server on its own thread.
@@ -216,7 +229,12 @@ async fn connection(mut socket: tokio::net::TcpStream, store: Arc<Mutex<Store>>)
         let mut parts = request_line.split(' ');
         let method = parts.next().unwrap_or_default().to_string();
         let target = parts.next().unwrap_or_default().to_string();
-        let reply = handle(&store, &method, &target, header("range"), body);
+        let conditions = Conditions {
+            if_match: header("if-match"),
+            if_none_match: header("if-none-match"),
+            content_md5: header("content-md5"),
+        };
+        let reply = handle(&store, &method, &target, header("range"), conditions, body);
 
         let mut out = format!("HTTP/1.1 {} X\r\ncontent-length: {}\r\n", reply.status, reply.body.len());
         for (k, v) in &reply.headers {
@@ -229,12 +247,20 @@ async fn connection(mut socket: tokio::net::TcpStream, store: Arc<Mutex<Store>>)
     }
 }
 
+/// What a write asks to have checked before it is made.
+struct Conditions {
+    if_match: Option<String>,
+    if_none_match: Option<String>,
+    content_md5: Option<String>,
+}
+
 fn handle(
     store: &Mutex<Store>,
     method: &str,
     target: &str,
     range: Option<String>,
-    body: Vec<u8>,
+    conditions: Conditions,
+    mut body: Vec<u8>,
 ) -> Reply {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
     let query: BTreeMap<String, String> = query
@@ -260,6 +286,36 @@ fn handle(
         .is_some_and(|needle| key.contains(needle));
     if (store.refuse_writes || refused_key) && method != "GET" && method != "HEAD" {
         return Reply::new(403, "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>");
+    }
+
+    if method == "PUT" {
+        if let Some(left) = store.writes_left.as_mut() {
+            if *left == 0 {
+                return Reply::new(403, "<Error><Code>AccessDenied</Code><Message>Access Denied</Message></Error>");
+            }
+            *left -= 1;
+        }
+        if store.damage_writes && !body.is_empty() {
+            let at = body.len() / 2;
+            body[at] ^= 1;
+        }
+        if conditions.content_md5.as_ref().is_some_and(|sent| *sent != super::s3::base64_md5(&body)) {
+            return Reply::new(400, "<Error><Code>BadDigest</Code><Message>The Content-MD5 did not match</Message></Error>");
+        }
+        let held = store.objects.get(&full).map(|object| etag(object));
+        if conditions.if_none_match.as_deref() == Some("*") && held.is_some() {
+            return Reply::new(412, "<Error><Code>PreconditionFailed</Code></Error>");
+        }
+        if let Some(wanted) = &conditions.if_match {
+            match &held {
+                // As AWS answers it.
+                None => return Reply::not_found(key),
+                Some(held) if held.trim_matches('"') != wanted.trim_matches('"') => {
+                    return Reply::new(412, "<Error><Code>PreconditionFailed</Code></Error>");
+                }
+                Some(_) => {}
+            }
+        }
     }
 
     match (method, key.is_empty()) {
@@ -374,9 +430,9 @@ fn handle(
             }
         }
         ("PUT", false) => {
-            store.objects.insert(full, body);
             let mut reply = Reply::new(200, Vec::new());
-            reply.headers.push(("etag".to_string(), "\"fake\"".to_string()));
+            reply.headers.push(("etag".to_string(), etag(&body)));
+            store.objects.insert(full, body);
             reply
         }
         ("GET", false) => {
@@ -384,7 +440,11 @@ fn handle(
                 return Reply::not_found(key);
             };
             match range.as_deref().and_then(|r| r.strip_prefix("bytes=")) {
-                None => Reply::new(200, object.clone()),
+                None => {
+                    let mut reply = Reply::new(200, object.clone());
+                    reply.headers.push(("etag".to_string(), etag(object)));
+                    reply
+                }
                 Some(spec) => {
                     let (a, b) = spec.split_once('-').unwrap_or((spec, ""));
                     let start: usize = a.parse().unwrap_or(0);
