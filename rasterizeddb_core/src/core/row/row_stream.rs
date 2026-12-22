@@ -3,8 +3,10 @@
 //! A result was gathered whole, joined into one buffer, and only then
 //! encoded and sent: a client reading a 2 GB table waited for all of it, and
 //! the server held it (twice, as it was joined). A scan whose rows need
-//! nothing more done to them (no sort, limit, `DISTINCT`, window, computed
-//! column or lock) hands them over a chunk at a time instead.
+//! nothing more done to them than each by itself (no sort, limit,
+//! `DISTINCT`, window or lock) hands them over a chunk at a time instead. A
+//! computed column is each row's own: the chunk's rows are finished
+//! ([`Finish`]) by the worker that hands it over.
 //!
 //! The front end makes a [`RowStream`] for one statement, puts it in scope
 //! around the executor's call, and sends what arrives. The executor claims
@@ -73,8 +75,11 @@ pub(crate) enum Offered {
     Gone,
 }
 
+/// Makes a chunk of rows as scanned into the client's: computed columns in,
+/// columns only the scan read out.
+pub(crate) type Finish = Box<dyn Fn(&[u8]) -> Result<Vec<u8>, String> + Send + Sync>;
+
 /// See the module docs.
-#[derive(Debug)]
 pub struct RowStream {
     statement: Statement,
     claimed: AtomicBool,
@@ -84,6 +89,9 @@ pub struct RowStream {
     needs_shape: AtomicBool,
     /// The compaction gate the scan holds.
     gate: OnceLock<Arc<RwLock<()>>>,
+    /// What is left to do to each row. The rows a chunk is kept with, and
+    /// those of the answer, are as scanned: the executor finishes them.
+    finish: OnceLock<Finish>,
     /// Bytes of rows the scan's workers have made.
     gathered: AtomicU64,
     /// The rest is gathered in memory.
@@ -102,6 +110,7 @@ impl RowStream {
             armed: AtomicBool::new(false),
             needs_shape: AtomicBool::new(false),
             gate: OnceLock::new(),
+            finish: OnceLock::new(),
             gathered: AtomicU64::new(0),
             gathering: AtomicBool::new(false),
             out: Mutex::new(Some(tx)),
@@ -120,6 +129,11 @@ impl RowStream {
     pub(crate) fn arm(&self, needs_shape: bool) {
         self.needs_shape.store(needs_shape, Ordering::Relaxed);
         self.armed.store(true, Ordering::Relaxed);
+    }
+
+    /// Before [`Self::arm`]: what each chunk goes through on its way out.
+    pub(crate) fn finish_with(&self, finish: Finish) {
+        let _ = self.finish.set(finish);
     }
 
     pub(crate) fn disarm(&self) {
@@ -155,6 +169,16 @@ impl RowStream {
         while !self.holds_up_a_compaction() && started.elapsed() < STALL && !self.gathering.load(Ordering::Relaxed) {
             match tokio::time::timeout(LOOK, out.reserve()).await {
                 Ok(Ok(room)) => {
+                    let chunk = match self.finish.get().map(|finish| finish(&chunk)) {
+                        None => chunk,
+                        Some(Ok(finished)) => finished,
+                        // The executor meets the same error in the rows it
+                        // is given back, and reports it.
+                        Some(Err(_)) => {
+                            self.gathering.store(true, Ordering::Relaxed);
+                            return Offered::Kept(chunk);
+                        }
+                    };
                     room.send(chunk);
                     STREAMED.fetch_add(1, Ordering::Relaxed);
                     return Offered::Sent;

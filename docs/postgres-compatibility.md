@@ -1321,12 +1321,11 @@ has gathered 4 MiB of them. The first rows arrive sooner, and the server holds
 a few chunks of the result instead of all of it. A smaller result is sent
 after the scan, as before.
 
-A read is sent this way only when nothing is left to do to its rows after the
-scan:
+A read is sent this way only when each of its rows can be finished by itself:
 
 - it reads one table, and that table has no partitions;
-- it has no `ORDER BY`, `LIMIT`, `DISTINCT`, aggregate, window function,
-  computed column or row lock.
+- it has no `ORDER BY`, `LIMIT`, `DISTINCT`, aggregate, window function or row
+  lock. Computed columns are fine.
 
 Every other result, and every result over the native, MySQL and SQL Server
 protocols, is gathered whole before it is sent.

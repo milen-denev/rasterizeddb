@@ -131,6 +131,43 @@ async fn an_error_after_rows_ends_the_result() {
     check(&ask(&db, &mut s, "SELECT id, note, pad FROM big", NOW).await, 1..=ROWS);
 }
 
+/// Computed columns, constants and the NULLs in them are worked out for each
+/// row as it goes out.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn computed_columns_are_streamed() {
+    let (db, mut s) = filled().await;
+    let before = result_stream::RESULTS.load(Ordering::Relaxed);
+    check(&ask(&db, &mut s, "SELECT id + 0 AS id, lower(upper(note)) AS note, repeat('x', 100) AS pad FROM big", NOW).await, 1..=ROWS);
+    check(&ask(&db, &mut s, "SELECT id, note || '' AS note, pad FROM big WHERE kind = 1", NOW).await, (1..=ROWS).filter(|n| n % 2 == 1));
+    // Slots before, between and after stored columns; the condition reads a
+    // column that is not asked for.
+    let sql = "SELECT 'k' AS k, id, CASE WHEN note IS NULL THEN -1 ELSE id * 2 END AS c, note, 1.50 AS n FROM big WHERE kind = 0";
+    let streamed = ask(&db, &mut s, sql, NOW).await;
+    assert!(result_stream::RESULTS.load(Ordering::Relaxed) >= before + 3, "the results were not streamed");
+    // A read with a limit is not streamed.
+    let whole = ask(&db, &mut s, &format!("{sql} LIMIT 1000000"), NOW).await;
+    assert_eq!((streamed.error, streamed.described, streamed.tag), (None, 1, whole.tag));
+    let sorted = |mut rows: Vec<Vec<Option<String>>>| {
+        rows.sort();
+        rows
+    };
+    let rows = sorted(streamed.rows);
+    assert_eq!(rows.len() as i64, ROWS / 2);
+    assert!(rows == sorted(whole.rows));
+    let six = rows.iter().find(|r| r[1].as_deref() == Some("6")).unwrap();
+    assert_eq!(six.iter().map(Option::as_deref).collect::<Vec<_>>(), [Some("k"), Some("6"), Some("-1"), None, Some("1.50")]);
+}
+
+/// A value that cannot be computed is the statement's error, whether or not
+/// rows went out before it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_error_in_a_computed_column_ends_the_result() {
+    let (db, mut s) = filled().await;
+    let reply = ask(&db, &mut s, "SELECT id, 10 / (id - 29999) AS q, pad FROM big", NOW).await;
+    assert!(reply.error.as_deref().is_some_and(|e| e.contains("22012")), "{:?} {:?}", reply.error, reply.tag);
+    check(&ask(&db, &mut s, "SELECT id, note, pad FROM big", NOW).await, 1..=ROWS);
+}
+
 /// What has to be worked out over all the rows is not streamed, and is
 /// answered as it was.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

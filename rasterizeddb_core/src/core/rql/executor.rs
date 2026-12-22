@@ -6759,6 +6759,7 @@ fn rewrite_payload(
 }
 
 /// What fills an output slot no fetched column occupies.
+#[derive(Clone)]
 enum SlotValue {
     /// A written constant, the same in every row.
     Constant(Vec<u8>),
@@ -6770,6 +6771,102 @@ enum SlotValue {
 }
 
 type DbTypeRef = crate::core::db_type::DbType;
+
+/// Retypes as `NULL` each column of `row` whose companion (at the position
+/// `null_flags` holds for it) says it is one.
+fn retype_flagged(row: &mut crate::core::row::row::Row, null_flags: &[Option<usize>]) {
+    for (i, flag_pos) in null_flags.iter().enumerate() {
+        let Some(p) = flag_pos else { continue };
+        let is_null = row
+            .columns
+            .get(*p)
+            .is_some_and(|c| crate::core::rql::nullable::flag_is_set(c.data.into_slice()));
+        if is_null && let Some(c) = row.columns.get_mut(i) {
+            c.column_type = DbTypeRef::NULL;
+        }
+    }
+}
+
+/// What `slots` hold for `row`, by output position, in ascending order.
+///
+/// Every slot's value is computed before any is spliced in
+/// ([`splice_values`]): a row expression reads its columns by write order,
+/// and inserting a slot column shifts what those lookups find.
+fn slot_values(
+    row: &crate::core::row::row::Row,
+    slots: &[(usize, SlotValue, DbTypeRef)],
+    schema: &[crate::core::row::schema::SchemaField],
+) -> Result<Vec<(usize, Vec<u8>, DbTypeRef)>, String> {
+    use crate::core::rql::expr::{self, Value};
+    let mut computed = Vec::with_capacity(slots.len());
+    for (position, slot, db_type) in slots {
+        let (value, ty) = match slot {
+            // Evaluated for each row: `gen_random_uuid()` has to differ in
+            // every one.
+            SlotValue::Scalar(func) => (func.evaluate(), db_type.clone()),
+            SlotValue::Constant(bytes) => (bytes.clone(), db_type.clone()),
+            // Same rule as `RETURNING`: the value is re-encoded as the type
+            // the row description already announced for this slot, and a
+            // NUMERIC at the scale `query_output_scales` announces for it.
+            // A NULL is typed as such so the wire layer sends one rather
+            // than an empty value.
+            SlotValue::RowExpression(of, scale, wide) => match expr::eval_output_planned(of, *wide, row, schema)
+                .map(|v| expr::coerce_to(v, db_type))
+                .and_then(|v| expr::at_display_scale(v, *scale))?
+            {
+                Value::Data { bytes, db_type: ty } => (bytes, ty),
+                Value::Null => (Vec::new(), DbTypeRef::NULL),
+            },
+        };
+        computed.push((*position, value, ty));
+    }
+    Ok(computed)
+}
+
+/// Puts `computed` ([`slot_values`]) in `row` at its output positions, in
+/// ascending order: the later ones stay right as earlier ones shift.
+fn splice_values(row: &mut crate::core::row::row::Row, computed: &[(usize, Vec<u8>, DbTypeRef)]) {
+    for (position, value, db_type) in computed {
+        let mut mb = crate::memory_pool::MEMORY_POOL.acquire(value.len());
+        if !value.is_empty() {
+            mb.into_slice_mut().copy_from_slice(value);
+        }
+        let column = crate::core::row::row::Column {
+            schema_id: crate::core::row::row::schema_id_of(*position as u64),
+            data: mb,
+            column_type: db_type.clone(),
+        };
+        let at = (*position).min(row.columns.len());
+        row.columns.insert(at, column);
+    }
+}
+
+/// What the executor does to each row of a select with computed columns and
+/// nothing else to do, for the chunks of a result sent while it is scanned
+/// (`row::row_stream`): the row loop of [`execute_query_rows_body`] with
+/// neither `DISTINCT`, a lock, a window nor a page.
+struct ComputedColumns {
+    slots: Vec<(usize, SlotValue, DbTypeRef)>,
+    schema: Vec<crate::core::row::schema::SchemaField>,
+    null_flags: Vec<Option<usize>>,
+    visible_columns: usize,
+    output_columns: usize,
+}
+
+impl ComputedColumns {
+    fn finish(&self, rows: &[u8]) -> Result<Vec<u8>, String> {
+        let mut out = Vec::with_capacity(rows.len());
+        for span in crate::core::row::row::serialized_rows(rows) {
+            let mut row = span.and_then(crate::core::row::row::Row::decode).map_err(|e| e.to_string())?;
+            retype_flagged(&mut row, &self.null_flags);
+            row.columns.truncate(self.visible_columns);
+            splice_values(&mut row, &slot_values(&row, &self.slots, &self.schema)?);
+            row.columns.truncate(self.output_columns);
+            row.extend_serialized(&mut out);
+        }
+        Ok(out)
+    }
+}
 
 /// Replaces each JSON document in an `INSERT` with the reference to the row it
 /// was stored as, or `None` when the statement has no JSON column to map.
@@ -31132,18 +31229,25 @@ async fn execute_query_rows_body(
             && query_row.order_by.is_none()
             && offset == 0
             && (scan_shape.is_some()
-                || !(trim_sort_key
-                    || distinct
+                || !(distinct
                     || has_distinct_on
-                    || has_nullable
-                    || has_literals
                     || has_json
-                    || predicate_needs_extra_columns
                     || row_lock.is_some()
                     || lock_fetch.is_some()
                     || has_windows
-                    || has_order_exprs))
+                    || has_order_exprs
+                    || !has_literals && (trim_sort_key || has_nullable || predicate_needs_extra_columns)))
     });
+    if let Some(stream) = stream.as_ref().filter(|_| has_literals) {
+        let computed = ComputedColumns {
+            slots: value_slots.clone(),
+            schema: slot_schema.to_vec(),
+            null_flags: null_flags.clone(),
+            visible_columns,
+            output_columns: query_row.select_items.len().max(value_slots.len()),
+        };
+        stream.finish_with(Box::new(move |rows| computed.finish(rows)));
+    }
 
     // `ORDER BY v <-> '[…]' LIMIT k` over one table: the scan is told the
     // key and how many rows the statement can use, and its workers leave
@@ -31727,24 +31831,7 @@ async fn execute_query_rows_body(
                                 // type. It must happen before the
                                 // companions are trimmed away.
                                 if has_nullable {
-                                    for (i, flag_pos) in null_flags.iter().enumerate() {
-                                        let Some(p) = flag_pos else { continue };
-                                        let is_null = row
-                                            .columns
-                                            .get(*p)
-                                            .map(|c| {
-                                                crate::core::rql::nullable::flag_is_set(
-                                                    c.data.into_slice(),
-                                                )
-                                            })
-                                            .unwrap_or(false);
-                                        if is_null {
-                                            if let Some(c) = row.columns.get_mut(i) {
-                                                c.column_type =
-                                                    crate::core::db_type::DbType::NULL;
-                                            }
-                                        }
-                                    }
+                                    retype_flagged(&mut row, &null_flags);
                                 }
 
                                 // `DISTINCT ON (k, …)`: the first row of each
@@ -31874,85 +31961,15 @@ async fn execute_query_rows_body(
                                 // positions correct as earlier ones
                                 // shift.
                                 if has_literals {
-                                    // Every slot's value is computed
-                                    // before any is spliced in: a row
-                                    // expression reads its columns by
-                                    // write order, and inserting a slot
-                                    // column shifts what those lookups
-                                    // find.
-                                    let mut computed: Vec<(
-                                        usize,
-                                        Vec<u8>,
-                                        crate::core::db_type::DbType,
-                                    )> = Vec::with_capacity(value_slots.len());
-                                    for (position, slot, db_type) in &value_slots {
-                                        // A scalar is evaluated *here*,
-                                        // inside the per-row loop:
-                                        // `gen_random_uuid()` has to
-                                        // differ in every row, and
-                                        // hoisting it would write one
-                                        // value into all of them.
-                                        let (value, ty) = match slot {
-                                            SlotValue::Scalar(func) => {
-                                                (func.evaluate(), db_type.clone())
-                                            }
-                                            SlotValue::Constant(bytes) => {
-                                                (bytes.clone(), db_type.clone())
-                                            }
-                                            SlotValue::RowExpression(expr, scale, wide) => {
-                                                // Same rule as
-                                                // `RETURNING`: the
-                                                // value is re-encoded
-                                                // as the type the row
-                                                // description already
-                                                // announced for this
-                                                // slot — and a NUMERIC
-                                                // at the scale
-                                                // `query_output_scales`
-                                                // announces for it.
-                                                match crate::core::rql::expr::eval_output_planned(
-                                                    expr,
-                                                    *wide,
-                                                    &row,
-                                                    &slot_schema,
-                                                )
-                                                .map(|v| {
-                                                    crate::core::rql::expr::coerce_to(
-                                                        v, db_type,
-                                                    )
-                                                })
-                                                .and_then(|v| {
-                                                    crate::core::rql::expr::at_display_scale(
-                                                        v, *scale,
-                                                    )
-                                                }) {
-                                                    Ok(crate::core::rql::expr::Value::Data {
-                                                        bytes,
-                                                        db_type: ty,
-                                                    }) => (bytes, ty),
-                                                    // A NULL is typed as
-                                                    // such so the wire
-                                                    // layer sends one
-                                                    // rather than an
-                                                    // empty value.
-                                                    Ok(crate::core::rql::expr::Value::Null) => (
-                                                        Vec::new(),
-                                                        crate::core::db_type::DbType::NULL,
-                                                    ),
-                                                    Err(e) => {
-                                                        error!(
-                                                            "Cannot evaluate select expression: {}",
-                                                            e
-                                                        );
-                                                        let mut result = vec![3u8];
-                                                        result.extend_from_slice(e.as_bytes());
-                                                        return result;
-                                                    }
-                                                }
-                                            }
-                                        };
-                                        computed.push((*position, value, ty));
-                                    }
+                                    let mut computed = match slot_values(&row, &value_slots, slot_schema) {
+                                        Ok(values) => values,
+                                        Err(e) => {
+                                            error!("Cannot evaluate select expression: {}", e);
+                                            let mut result = vec![3u8];
+                                            result.extend_from_slice(e.as_bytes());
+                                            return result;
+                                        }
+                                    };
                                     // A window reads its columns by write
                                     // order, and a spliced constant carries
                                     // its select position as its column id:
@@ -31965,20 +31982,7 @@ async fn execute_query_rows_body(
                                         row_literals = computed;
                                         computed = Vec::new();
                                     }
-                                    for (position, value, db_type) in &computed {
-                                        let mut mb = crate::memory_pool::MEMORY_POOL
-                                            .acquire(value.len());
-                                        if !value.is_empty() {
-                                            mb.into_slice_mut().copy_from_slice(value);
-                                        }
-                                        let column = crate::core::row::row::Column {
-                                            schema_id: crate::core::row::row::schema_id_of(*position as u64),
-                                            data: mb,
-                                            column_type: db_type.clone(),
-                                        };
-                                        let at = (*position).min(row.columns.len());
-                                        row.columns.insert(at, column);
-                                    }
+                                    splice_values(&mut row, &computed);
                                     // One output column per select
                                     // item. `visible_columns` counts
                                     // only *fetched* columns, so
