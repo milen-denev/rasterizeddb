@@ -67,6 +67,8 @@ use std::sync::Arc;
 use log::{error, info, warn};
 use parking_lot::{Mutex, RwLock};
 
+use crate::core::storage_providers::kv::disk_cache::{CACHE_DIR, DiskCache, DiskCacheStats, DiskCacheStore};
+use crate::core::storage_providers::kv::leased::{LeaseStatus, LeaseView, LeasedStore};
 use crate::core::storage_providers::kv::store::{KvStore, LocalDirStore};
 use crate::core::storage_providers::kv::{KvConfig, KvFamily};
 
@@ -143,6 +145,16 @@ pub const TUNABLES: &[Tunable] = &[
         name: "spill_bytes",
         is_size: true,
         help: "unstored records held before they are written out early",
+    },
+    Tunable {
+        name: "lease_secs",
+        is_size: false,
+        help: "writer lease: seconds a dead server keeps the store before another may take it; 0 for none",
+    },
+    Tunable {
+        name: "disk_cache_bytes",
+        is_size: true,
+        help: "objects kept on local disk, across restarts; 0 for none, needs lease_secs",
     },
 ];
 
@@ -261,6 +273,15 @@ pub struct StoreInfo {
     /// `store` when it carries its own, `environment` when it falls back to the
     /// process's. Never the credentials themselves.
     pub credentials: &'static str,
+    /// The writer lease: empty without one, `held (epoch n)` once opened here,
+    /// or why this server may no longer write.
+    pub lease: String,
+}
+
+/// What stands between a family and its store.
+struct Front {
+    lease: std::sync::Weak<LeasedStore>,
+    cache: Option<Arc<DiskCache>>,
 }
 
 /// The stores of one database.
@@ -284,6 +305,11 @@ pub struct KvRegistry {
     /// Built families, one per name. An async lock because building one is I/O
     /// and two tables opening at once must not each build their own.
     open: tokio::sync::Mutex<HashMap<String, Arc<KvFamily>>>,
+    /// The lease and the disk cache of each open family that has them.
+    fronts: Mutex<HashMap<String, Front>>,
+    /// Stores another server was found writing, until when not to ask again:
+    /// every table on one asks, and each would wait to be told the same.
+    busy: Mutex<HashMap<String, (std::time::Instant, String)>>,
     /// Held across render-write-rename, for the reason
     /// [`crate::core::storage::StorageManager::persist`] spells out.
     writing: Mutex<()>,
@@ -312,6 +338,8 @@ impl KvRegistry {
             entries: RwLock::new(HashMap::new()),
             secrets: RwLock::new(HashMap::new()),
             open: tokio::sync::Mutex::new(HashMap::new()),
+            fronts: Mutex::new(HashMap::new()),
+            busy: Mutex::new(HashMap::new()),
             writing: Mutex::new(()),
             pending: std::sync::OnceLock::new(),
         }
@@ -498,6 +526,7 @@ impl KvRegistry {
         };
         let entries = self.entries.read();
         let secrets = self.secrets.read();
+        let fronts = self.fronts.lock();
         let mut out: Vec<StoreInfo> = entries
             .iter()
             .map(|(name, entry)| {
@@ -522,6 +551,11 @@ impl KvRegistry {
                         "store"
                     } else {
                         "environment"
+                    },
+                    lease: match fronts.get(name).and_then(|front| front.lease.upgrade()).map(|lease| lease.status()) {
+                        Some(LeaseStatus { lost: Some(why), .. }) => format!("lost: {why}"),
+                        Some(LeaseStatus { epoch, .. }) => format!("held (epoch {epoch})"),
+                        None => String::new(),
                     },
                 };
                 match &entry.spec {
@@ -589,7 +623,8 @@ impl KvRegistry {
         if let Some(existing) = open.get(name) {
             return Ok(existing.clone());
         }
-        let (store, config) = self.connect(name)?;
+        let (store, config) = self.client(name)?;
+        let store = self.front(name, store, &config).await?;
         let family = KvFamily::open(store, config).await?;
         info!(
             "key/value store '{name}' opened ({})",
@@ -650,10 +685,92 @@ impl KvRegistry {
         })
     }
 
-    /// A client for store `name` and the configuration its family opens
+    /// Takes the writer lease of store `name` and puts its disk cache in front
+    /// of it, as `config` asks. Waits while a lease nobody renews runs out.
+    async fn front(&self, name: &str, store: Arc<dyn KvStore>, config: &KvConfig) -> io::Result<Arc<dyn KvStore>> {
+        self.fronts.lock().remove(name);
+        let cache = match self.cache_dir(name) {
+            Some(dir) if config.disk_cache_bytes > 0 => {
+                let max = config.disk_cache_bytes;
+                match tokio::task::spawn_blocking(move || DiskCache::open(dir, max)).await.map_err(io::Error::other)? {
+                    Ok(cache) => Some(Arc::new(cache)),
+                    // Slower without it, and right all the same.
+                    Err(e) => {
+                        warn!("key/value store '{name}' runs without its disk cache: {e}");
+                        None
+                    }
+                }
+            }
+            // Turned off since: what it held is of no more use.
+            Some(dir) => {
+                let _ = std::fs::remove_dir_all(dir);
+                None
+            }
+            None => None,
+        };
+        if config.lease_secs == 0 {
+            return Ok(store);
+        }
+        let ttl = std::time::Duration::from_secs(config.lease_secs);
+        if let Some((until, why)) = self.busy.lock().get(name)
+            && std::time::Instant::now() < *until
+        {
+            return Err(io::Error::new(io::ErrorKind::ResourceBusy, why.clone()));
+        }
+        let (root, behind) = (config.root.clone(), cache.clone());
+        let leased = LeasedStore::acquire_through(store, &config.root, ttl, move |store, identity| match behind {
+            Some(cache) => Arc::new(DiskCacheStore::new(store, cache, identity, &root)),
+            None => store,
+        })
+        .await
+        .map_err(|e| {
+            let why = format!("key/value store '{name}': {e}");
+            if e.kind() == io::ErrorKind::ResourceBusy {
+                self.busy.lock().insert(name.to_string(), (std::time::Instant::now() + ttl, why.clone()));
+            }
+            io::Error::new(e.kind(), why)
+        })?;
+        let leased = Arc::new(leased);
+        self.fronts.lock().insert(name.to_string(), Front { lease: Arc::downgrade(&leased), cache });
+        Ok(leased)
+    }
+
+    /// Where store `name` caches objects. The name may hold anything but
+    /// white space, so what is not plain is written in hex.
+    fn cache_dir(&self, name: &str) -> Option<PathBuf> {
+        let mut plain = String::new();
+        for byte in name.bytes() {
+            match byte {
+                b'a'..=b'z' | b'A'..=b'Z' | b'0'..=b'9' | b'_' | b'-' => plain.push(byte as char),
+                other => plain.push_str(&format!("%{other:02x}")),
+            }
+        }
+        Some(Path::new(self.root.as_deref()?).join(CACHE_DIR).join(plain))
+    }
+
+    /// The disk caches in use, by store name.
+    pub fn disk_caches(&self) -> Vec<(String, DiskCacheStats)> {
+        let fronts = self.fronts.lock();
+        let mut out: Vec<_> = fronts
+            .iter()
+            .filter_map(|(name, front)| Some((name.clone(), front.cache.as_ref()?.stats())))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// A client for reading store `name` and the configuration its family opens
     /// with, without opening it. A backup opens its own read-only family from
-    /// these.
+    /// these. Of a leased store, what the lease says is there; it is not taken.
     pub fn connect(&self, name: &str) -> io::Result<(Arc<dyn KvStore>, KvConfig)> {
+        let (store, config) = self.client(name)?;
+        if config.lease_secs == 0 {
+            return Ok((store, config));
+        }
+        Ok((Arc::new(LeaseView::new(store, &config.root)), config))
+    }
+
+    fn client(&self, name: &str) -> io::Result<(Arc<dyn KvStore>, KvConfig)> {
         let entry = self.entries.read().get(name).cloned().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::NotFound,
@@ -845,6 +962,17 @@ impl KvRegistry {
             let key = key.to_ascii_lowercase();
             if let Some(field) = tunable(&key) {
                 let parsed = parse_setting(field, value)?;
+                // The objects of a leased store have the lease in their names,
+                // so without it the store would not open again.
+                if key == "lease_secs"
+                    && parsed == 0
+                    && previous.tuning.iter().any(|(k, v)| k == "lease_secs" && *v > 0)
+                    && let Some(reason) = address_block
+                {
+                    return Err(format!(
+                        "store '{name}' is written under a writer lease and cannot be read without one. {reason}"
+                    ));
+                }
                 entry.tuning.retain(|(existing, _)| *existing != key);
                 entry.tuning.push((key.clone(), parsed));
                 applied.push(key);
@@ -917,6 +1045,10 @@ impl KvRegistry {
         // still holding a table on it keeps working until it is closed; taking
         // the store away underneath a live read would turn a configuration
         // change into an I/O error in an unrelated statement.
+        // Its cache is only a copy, and nothing would look at it again.
+        if let Some(dir) = self.cache_dir(name) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
         info!("key/value store '{}' removed from {}", name, KV_FILE);
         Ok(())
     }
@@ -1292,6 +1424,8 @@ fn apply_tuning(config: &mut KvConfig, key: &str, value: u64) {
         "compact_chunk_bytes" => config.compact_chunk_bytes = value,
         "flush_interval_ms" => config.flush_interval_ms = value,
         "spill_bytes" => config.spill_bytes = value,
+        "lease_secs" => config.lease_secs = value,
+        "disk_cache_bytes" => config.disk_cache_bytes = value,
         other => error!("{}: ignoring unknown store setting {:?}", KV_FILE, other),
     }
 }
