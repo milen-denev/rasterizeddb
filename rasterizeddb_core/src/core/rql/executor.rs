@@ -10643,9 +10643,10 @@ fn holds_query(condition: &str) -> bool {
 /// alone. Its alias goes, but not where the term holds a query: bare, the
 /// target's `a.id` in `a.id NOT IN (SELECT id FROM h WHERE h.t = a.t)` is
 /// a column of the query's own table where that has one of the name, and the
-/// recheck held of no row. There it is read by the table's name.
+/// recheck held of no row. There it is read by the table's name, unless a
+/// query in the term reads a relation of that name itself.
 fn on_the_target(term: String, table: &str, target_alias: &str) -> String {
-    if holds_query(&term) {
+    if holds_query(&term) && !crate::core::rql::policies::binds(&term, table) {
         crate::core::rql::policies::renamed_outside(term, target_alias, table)
     } else {
         strip_qualifier(&term, target_alias)
@@ -11276,6 +11277,11 @@ fn recheck_terms(
 /// The relation the parts [`source_parts`] takes out are written as columns of.
 const SOURCE_PARTS: &str = "__rdb_part";
 
+/// The relation the source's columns are written as columns of, in the
+/// recheck: a source may have the name of the target's own table
+/// (`UPDATE t a … FROM t`), by which a query there reads the target.
+const SOURCE_COLUMNS: &str = "__rdb_source";
+
 /// A reference in the recheck of a joined write to a value of the source.
 struct RecheckRef {
     /// As the recheck writes it.
@@ -11325,16 +11331,21 @@ fn recheck_of(
 ) -> (Option<String>, Vec<RecheckRef>) {
     let Some(terms) = terms else { return (None, Vec::new()) };
     let mut parts: Vec<String> = Vec::new();
-    let terms: Vec<String> = terms
-        .iter()
-        .map(|t| on_the_target(source_parts(t, target_alias, target_columns, &mut parts), table, target_alias))
-        .collect();
-    let text = crate::core::rql::join::all_of(&terms);
-    let mut refs: Vec<RecheckRef> = qualified_refs(&text, &source_aliases(source_clause))
+    let terms: Vec<String> = terms.iter().map(|t| source_parts(t, target_alias, target_columns, &mut parts)).collect();
+    let columns: Vec<(String, String)> = qualified_refs(&crate::core::rql::join::all_of(&terms), &source_aliases(source_clause))
         .into_iter()
-        .map(|r| {
-            let sql_type = joined_returning_types(&r, source_clause, database).and_then(|t| t.into_iter().next()).map(|(_, t)| t);
-            RecheckRef { value: r.clone(), written: r, sql_type }
+        .enumerate()
+        .map(|(n, r)| (r, format!("{SOURCE_COLUMNS}.s{n}")))
+        .collect();
+    let terms: Vec<String> =
+        terms.iter().map(|t| on_the_target(substitute_outer_refs(t, &columns), table, target_alias)).collect();
+    let text = crate::core::rql::join::all_of(&terms);
+    let mut refs: Vec<RecheckRef> = columns
+        .into_iter()
+        .map(|(value, written)| {
+            let sql_type =
+                joined_returning_types(&value, source_clause, database).and_then(|t| t.into_iter().next()).map(|(_, t)| t);
+            RecheckRef { written, value, sql_type }
         })
         .collect();
     refs.extend(parts.into_iter().enumerate().map(|(n, part)| RecheckRef {

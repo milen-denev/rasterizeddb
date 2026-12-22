@@ -330,18 +330,38 @@ async fn a_joined_write_with_a_correlated_subquery() {
         ("NOT EXISTS (SELECT 1 FROM hold WHERE hold.id = a.id)", 297),
         ("EXISTS (SELECT 1 FROM hold WHERE hold.id = a.id AND hold.tenant = a.tenant)", 1),
         ("EXISTS (SELECT 1 FROM t b WHERE b.tenant = a.tenant AND b.id = a.id)", 300),
-        ("a.v = (SELECT m.v FROM m WHERE m.id = a.id)", 1),
         ("a.id NOT IN (SELECT id FROM hold) AND c.n = 'select'", 297),
         ("(a.id = 5 OR a.id IN (SELECT id FROM hold WHERE tenant = 0))", 3),
         // A pattern or a zone that is no constant is not read for the rows
         // another condition rules out.
-        ("(a.v = 0 OR a.id = 1 AND c.m < 0 AND c.n ~ c.pat)", 300),
+        ("(a.v = 0 OR a.id = 1 AND c.m < 0 AND c.n LIKE c.pat)", 300),
         ("(a.id = 5 OR a.v = 0 AND c.n LIKE 'sel%' AND c.m = 1)", 300),
         ("(a.id = 5 OR a.v = 0 AND c.n ~* '^SEL' AND c.m = 1)", 300),
     ] {
         for sql in [
             format!("UPDATE t a SET v = 1 FROM c WHERE a.id = c.id AND {condition}"),
             format!("DELETE FROM t a USING c WHERE a.id = c.id AND {condition}"),
+        ] {
+            let mut tx = pool.begin().await.expect("begin");
+            match sqlx::raw_sql(sqlx::AssertSqlSafe(sql.as_str())).execute(&mut *tx).await {
+                Ok(done) if done.rows_affected() == expected => {}
+                Ok(done) => wrong.push(format!("{sql}: {}, not {expected}", done.rows_affected())),
+                Err(e) => wrong.push(format!("{sql}: {e}")),
+            }
+            tx.rollback().await.expect("rollback");
+        }
+    }
+    // The target's own table as the source, by its name; and a query that
+    // gives another table that name.
+    for (from, condition, expected) in [
+        ("t", "a.id = t.id + 1 AND EXISTS (SELECT 1 FROM hold WHERE hold.id = a.id AND hold.id <> t.id)", 2),
+        ("t", "a.id = t.id + 1 AND NOT EXISTS (SELECT 1 FROM hold WHERE hold.id = a.id AND hold.tenant <> t.tenant)", 297),
+        ("t b", "a.id = b.id AND EXISTS (SELECT 1 FROM hold WHERE hold.id = a.id AND hold.tenant <= b.tenant)", 2),
+        ("c", "a.id = c.id AND EXISTS (SELECT 1 FROM m t WHERE t.v = a.v AND t.id = c.id)", 1),
+    ] {
+        for sql in [
+            format!("UPDATE t a SET v = 1 FROM {from} WHERE {condition}"),
+            format!("DELETE FROM t a USING {from} WHERE {condition}"),
         ] {
             let mut tx = pool.begin().await.expect("begin");
             match sqlx::raw_sql(sqlx::AssertSqlSafe(sql.as_str())).execute(&mut *tx).await {

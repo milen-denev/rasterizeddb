@@ -575,6 +575,15 @@ pub(crate) fn comma_joins(sql: &str) -> Result<Option<String>, String> {
     Ok(Some(out))
 }
 
+/// Whether a query inside the expression `expr` gives a relation, a derived
+/// table or a function the name of the table `table`.
+pub(crate) fn binds(expr: &str, table: &str) -> bool {
+    let (toks, spans) = crate::core::rql::lock_set::tokens_spanned(expr);
+    let bare = table.trim_matches('"');
+    let folded = bare.to_ascii_lowercase();
+    [bare, folded.as_str()].iter().any(|name| !names_bound(expr, &toks, &spans, name).is_empty())
+}
+
 /// The queries inside the expression `pred` whose FROM gives a relation, a
 /// derived table or a function the name `name`, as tokens.
 fn names_bound(
