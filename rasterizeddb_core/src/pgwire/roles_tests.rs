@@ -516,6 +516,7 @@ async fn rls_joined_writes_and_locking_reads() {
     ok(&db, &mut s, "DELETE FROM docs d USING edits e WHERE e.id = d.id").await;
     act_as(&mut s, None);
     assert_eq!(ok(&db, &mut s, "SELECT id FROM docs").await, 2, "rb's row stays");
+}
 
 /// A `.crdb` file is taken and written with the rights the role has on the
 /// table it names, whatever kind of table that is: INSERT, SELECT, and
