@@ -13,8 +13,13 @@
 //! Each call is run in the order written, as the `SET` it is, and the
 //! statement goes on with the value it answered in its place. The arguments
 //! are computed by the session's own statement path, with its rights. A call
-//! that PostgreSQL might not evaluate (in a `CASE`, per row, …) is refused
-//! before anything is set.
+//! that PostgreSQL might not evaluate (in a `CASE`, …) is refused before
+//! anything is set.
+//!
+//! Over a relation a call runs once per row. With constant arguments every
+//! row sets the same value, so it is run once when there is a row at all, and
+//! every row answers it ([`Over`]): how pgAdmin sets `bytea_output` and
+//! Adminer the `search_path`. With any other argument it is refused.
 
 use super::*;
 use crate::core::rql::lock_set::{self, Tok};
@@ -172,6 +177,7 @@ impl SessionState {
         self.shape_change = to.shape_change;
         self.principal = to.principal;
         self.session_user = to.session_user;
+        self.settings_changed();
     }
 
     /// The settings after `t`, which is over: undone when it failed, else
@@ -542,6 +548,119 @@ fn read(stmt: &str, found: &[Call]) -> Result<Select, Failure> {
     Ok(Select { head, items, condition: condition_at.map(|at| at..end) })
 }
 
+/// A `SELECT` of calls with constant arguments over a relation: what is
+/// selected, and where its `FROM` begins and its rows end being decided (its
+/// `ORDER BY`, or the end).
+struct Over {
+    select: Select,
+    from: usize,
+    until: usize,
+}
+
+impl Over {
+    /// The statement with `values` in place of its calls, one for each.
+    fn with(&self, stmt: &str, value: impl Fn(usize) -> String) -> String {
+        let mut n = 0;
+        let items: Vec<String> = self
+            .select
+            .items
+            .iter()
+            .map(|item| {
+                let values: Vec<String> = (n..n + item.calls.len()).map(&value).collect();
+                n += item.calls.len();
+                item.with(stmt, &values)
+            })
+            .collect();
+        format!("{}{} {}", self.select.head, items.join(", "), &stmt[self.from..])
+    }
+}
+
+/// `stmt` read as [`Over`]; `None` when it has no `FROM` of its own.
+fn over(stmt: &str, found: &[Call]) -> Option<Result<Over, Failure>> {
+    let (toks, spans) = lock_set::tokens_spanned(stmt);
+    let is = |i: usize, kw: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, kw));
+    if !is(0, "SELECT") || found.is_empty() {
+        return None;
+    }
+    let from = lock_set::find_at_depth(&toks, 1..toks.len(), |i| is(i, "FROM") && !is(i - 1, "DISTINCT"))?;
+    let at = spans[from].start;
+    let refused = |why: &str| {
+        Some(Err(("0A000".to_string(), format!("set_config over a relation is not supported {why}: give it constant arguments, in a select item of its own"))))
+    };
+    if found.iter().any(|(whole, _)| whole.start > at) {
+        return refused("in a FROM or WHERE");
+    }
+    let mut until = stmt.trim_end().trim_end_matches(';').len();
+    if let Some(i) = lock_set::find_at_depth(&toks, from + 1..toks.len(), |i| {
+        CLAUSES.iter().any(|w| is(i, w)) && !(is(i, "FROM") && is(i - 1, "DISTINCT"))
+    }) {
+        if !is(i, "ORDER") || lock_set::find_at_depth(&toks, i + 1..toks.len(), |i| CLAUSES.iter().any(|w| is(i, w))).is_some() {
+            return refused("beside another clause of its SELECT");
+        }
+        until = spans[i].start;
+    }
+    let select = match read(&stmt[..at], found) {
+        Ok(select) => select,
+        Err(e) => return Some(Err(e)),
+    };
+    for item in &select.items {
+        if item.calls.is_empty() {
+            // What it reads of the session is another value before the call
+            // than after it.
+            if session_values::names_any(&format!("SELECT {}", &stmt[item.text.clone()])) {
+                return refused("beside what reads the session");
+            }
+            continue;
+        }
+        let as_called = replaced(stmt, &item.text, &item.calls, |_| "set_config()".to_string());
+        let (expr, _) = crate::core::rql::lexer_query::split_alias(as_called.trim());
+        if crate::core::rql::join::pg_column_name(expr) != "set_config" {
+            return refused("inside another expression");
+        }
+        for (_, args) in &item.calls {
+            let (toks, _) = lock_set::tokens_spanned(&stmt[args.clone()]);
+            let constant = toks.iter().all(|t| match t {
+                Tok::Other => true,
+                Tok::Punct(c) => matches!(c, ',' | ':'),
+                Tok::Word { .. } => ["TRUE", "FALSE", "NULL", "text", "varchar", "bool", "boolean"].iter().any(|w| lock_set::is_kw(t, w)),
+            });
+            if !constant {
+                return refused("with an argument each row may change");
+            }
+        }
+    }
+    Some(Ok(Over { select, from: at, until }))
+}
+
+/// Runs `stmt`'s calls once if it has a row; the statement with their values
+/// in it. What else it reads of the session is read before them.
+async fn run_over(database: &Arc<Database>, state: &mut SessionState, stmt: &str, over: &Over) -> io::Result<Result<Option<String>, Failure>> {
+    let probe = format!("SELECT 1 {} LIMIT 1", &stmt[over.from..over.until]);
+    match trigger_exec::query_as_session(database, state, &probe).await? {
+        Ok(rows) if rows.rows.is_empty() => return Ok(Ok(Some(over.with(stmt, |_| "NULL::text".to_string())))),
+        Ok(_) => {}
+        Err(e) => return Ok(Err((sqlstate_for(&e).to_string(), e))),
+    }
+    let mark = |n: usize| format!("'\u{1}set_config {n}'::text");
+    let marked = over.with(stmt, mark);
+    let acl = match session_values::names_privilege_function(&marked) {
+        true => crate::core::rql::privileges::load_shared(database, state.current_tx()).await.ok(),
+        false => None,
+    };
+    let mut text = match session_rewrite(state, &marked, acl.as_deref().map(Vec::as_slice), database) {
+        Ok(Some(text)) => text,
+        Ok(None) => marked,
+        Err((code, message)) => return Ok(Err((code.to_string(), message))),
+    };
+    for (n, (_, args)) in over.select.items.iter().flat_map(|item| &item.calls).enumerate() {
+        match run_call(database, state, &stmt[args.clone()]).await? {
+            Ok(value) => text = text.replace(&mark(n), &value),
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+    Ok(Ok(Some(text)))
+}
+
 /// `stmt` without its comments: an item is put before other text, which a
 /// `--` in it would take in.
 fn uncommented(stmt: &str) -> std::borrow::Cow<'_, str> {
@@ -560,8 +679,14 @@ pub(super) fn described(stmt: &str) -> Option<String> {
     }
     let plain = uncommented(stmt);
     let stmt = plain.as_ref();
-    let found = answered(stmt)?;
     let null = || "NULL::text".to_string();
+    let found = calls(stmt);
+    match over(stmt, &found) {
+        Some(Ok(over)) => return Some(over.with(stmt, |_| null())),
+        Some(Err(_)) => return Some(replaced(stmt, &(0..stmt.len()), &found, |_| null())),
+        None => {}
+    }
+    let found = answered(stmt)?;
     // One that is refused is described all the same: running it says why.
     let Ok(select) = read(stmt, &found) else {
         return Some(replaced(stmt, &(0..stmt.len()), &found, |_| null()));
@@ -652,6 +777,11 @@ pub(super) async fn run(database: &Arc<Database>, state: &mut SessionState, stmt
     }
     let plain = uncommented(stmt);
     let stmt = plain.as_ref();
+    match over(stmt, &calls(stmt)) {
+        Some(Ok(over)) => return run_over(database, state, stmt, &over).await,
+        Some(Err(e)) => return Ok(Err(e)),
+        None => {}
+    }
     let Some(found) = answered(stmt) else { return Ok(Ok(None)) };
     let select = match read(stmt, &found) {
         Ok(select) => select,
@@ -712,9 +842,42 @@ mod tests {
             described("SELECT set_config('a.b', (SELECT o FROM u WHERE id = $1), true)").as_deref(),
             Some("SELECT NULL::text AS set_config")
         );
-        // Not a call, and one a relation's rows would each run.
+        // Not a call.
         assert!(described("SELECT 'set_config(1,2,3)'").is_none());
-        assert!(described("SELECT set_config('a.b', name, true) FROM t").is_none());
+        // Refused when it runs, which says why; it is described.
+        assert_eq!(described("SELECT set_config('a.b', name, true) FROM t").as_deref(), Some("SELECT NULL::text FROM t"));
+    }
+
+    /// Catches a call over a relation that is refused whole, and one taken
+    /// though its rows would each set another value.
+    #[test]
+    fn constant_calls_over_a_relation_are_read() {
+        let read = |sql: &str| over(sql, &calls(sql)).expect(sql);
+        for sql in [
+            "SELECT set_config('bytea_output','hex',false) FROM pg_show_all_settings() WHERE name = 'bytea_output'",
+            "SELECT set_config('search_path', '\"public\"', false) FROM pg_namespace WHERE nspname = 'public';",
+            "SELECT nspname, pg_catalog.set_config('a.b', 'x'::text, true) AS s FROM pg_namespace ORDER BY 1",
+            "SELECT set_config('a.b','2',false) FROM generate_series(1, 3)",
+        ] {
+            assert!(read(sql).is_ok(), "{sql}");
+        }
+        for sql in [
+            "SELECT set_config('a.b', name, true) FROM t",
+            "SELECT set_config('a.b', 'x', true) || name FROM t",
+            "SELECT count(set_config('a.b', 'x', true)) FROM t",
+            "SELECT set_config('a.b', 'x', true), current_setting('a.b') FROM t",
+            "SELECT set_config('a.b', 'x', true) FROM t LIMIT 0",
+            "SELECT set_config('a.b', 'x', true) FROM t ORDER BY 1 OFFSET 5",
+            "SELECT set_config('a.b', 'x', true) FROM t UNION SELECT 'y'",
+            "SELECT 1 FROM t WHERE set_config('a.b', 'x', true) = 'x'",
+        ] {
+            assert!(read(sql).is_err(), "{sql}");
+        }
+        assert!(over("SELECT set_config('a.b', 'x', true)", &calls("SELECT set_config('a.b', 'x', true)")).is_none());
+        let sql = "SELECT id, set_config('a.b', 'x', true), set_config('c.d', 'y', true) AS d FROM t WHERE id > 1";
+        let Some(Ok(o)) = over(sql, &calls(sql)) else { panic!("{sql}") };
+        assert_eq!(o.with(sql, |n| format!("v{n}")), "SELECT id, v0 AS set_config, v1 AS d FROM t WHERE id > 1");
+        assert_eq!(&sql[o.from..o.until], "FROM t WHERE id > 1");
     }
 
     #[test]
@@ -764,7 +927,6 @@ mod tests {
             "SELECT 1 WHERE set_config('a.b','2',false) = '2'",
             "SELECT set_config('a.b','2',false) LIMIT 0",
             "SELECT set_config('a.b','2',false) UNION SELECT 'x'",
-            "SELECT set_config('a.b','2',false) FROM generate_series(1, 3)",
             "SELECT (SELECT set_config('a.b','2',false))",
         ] {
             assert!(refused(sql), "{sql}");
