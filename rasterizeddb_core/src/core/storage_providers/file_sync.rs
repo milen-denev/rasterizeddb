@@ -4525,7 +4525,7 @@ mod test {
             for name in ["first.db", "second.db"] {
                 let io = LocalStorageProvider::new(&root, Some(name)).await;
                 assert!(
-                    seen.insert(io.mmap_key),
+                    seen.insert(io.mapped.mmap_key),
                     "{name} was given a cache key a dropped provider already used, so a \
                      read through it can be answered from that provider's mapping"
                 );
@@ -4534,7 +4534,7 @@ mod test {
                 // containers that can be remapped independently must not share
                 // one cache entry.
                 assert!(
-                    seen.insert(io.clone().mmap_key),
+                    seen.insert(io.clone().mapped.mmap_key),
                     "a clone reused a key, but it holds a mapping of its own"
                 );
             }
