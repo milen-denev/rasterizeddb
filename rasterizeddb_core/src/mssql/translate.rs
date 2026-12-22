@@ -1747,11 +1747,54 @@ fn series(args: &[Vec<Token>], cx: &mut Cx) -> Result<String, TsqlError> {
     ))
 }
 
+/// The number a binary literal's bytes write.
+fn hex_number(bytes: &[u8]) -> Token {
+    Token::new(Tok::Num(bytes.iter().fold(0u64, |n, b| (n << 8) | u64::from(*b)).to_string()))
+}
+
+/// Whether `t` is an operator of numbers.
+fn arithmetic(t: Option<&Token>) -> bool {
+    t.is_some_and(|t| ["+", "-", "*", "/", "%", "&", "|", "^"].iter().any(|o| t.is_op(o)))
+}
+
+/// Whether the CASE that `at` gives a result of (it stands after its THEN or
+/// ELSE) answers a number: another result of it is one, or the CASE is a
+/// term of arithmetic.
+fn numeric_case(tokens: &[Token], at: usize) -> bool {
+    let mut depth = 0i32;
+    let start = tokens[..at].iter().rposition(|t| {
+        if t.is_word("END") {
+            depth += 1;
+        } else if t.is_word("CASE") {
+            depth -= 1;
+        }
+        depth < 0
+    });
+    let Some(start) = start else { return false };
+    let mut depth = 0i32;
+    let mut number = false;
+    for k in start..tokens.len() {
+        let t = &tokens[k];
+        if t.is_word("CASE") {
+            depth += 1;
+        } else if t.is_word("END") {
+            depth -= 1;
+            if depth == 0 {
+                return number || arithmetic(start.checked_sub(1).and_then(|p| tokens.get(p))) || arithmetic(tokens.get(k + 1));
+            }
+        } else if depth == 1 && (t.is_word("THEN") || t.is_word("ELSE")) {
+            number |= tokens.get(k + 1).is_some_and(|r| matches!(r.tok, Tok::Num(_)));
+        }
+    }
+    false
+}
+
 /// The bits of the catalogue's views read as numbers, which the engine's
 /// booleans are not: `i.is_primary_key + 2*i.is_unique_constraint`,
-/// `~t.is_disabled`.
+/// `~t.is_disabled`, `1 = d.is_in_standby`, `CASE … THEN 1 ELSE
+/// d.is_distributor END`; and a binary that is such a CASE's number
+/// (`CASE d.state WHEN 1 THEN 0x2 ELSE 1 END`).
 fn catalog_bits(tokens: Vec<Token>) -> Vec<Token> {
-    let arithmetic = |t: Option<&Token>| t.is_some_and(|t| ["+", "-", "*", "/", "%", "&", "|", "^"].iter().any(|o| t.is_op(o)));
     let mut out: Vec<Token> = Vec::with_capacity(tokens.len());
     let mut i = 0;
     while i < tokens.len() {
@@ -1761,6 +1804,18 @@ fn catalog_bits(tokens: Vec<Token>) -> Vec<Token> {
             let w = w.to_ascii_lowercase();
             w.starts_with("is_") || w.starts_with("has_")
         });
+        let result = i > 0 && (tokens[i - 1].is_word("THEN") || tokens[i - 1].is_word("ELSE"));
+        if result
+            && let Tok::Hex(b) = &tokens[i].tok
+            && b.len() <= 7
+            && numeric_case(&tokens, i)
+        {
+            let mut v = hex_number(b);
+            v.space = tokens[i].space;
+            out.push(v);
+            i += 1;
+            continue;
+        }
         let whole = flag
             && !out.last().is_some_and(|p| p.is_op("."))
             && !tokens.get(at + 1).is_some_and(|t| t.is_op("(") || t.is_op("."));
@@ -1769,7 +1824,12 @@ fn catalog_bits(tokens: Vec<Token>) -> Vec<Token> {
             out.push(Token::raw("(NOT"));
             out.extend(tokens[i..=at].iter().cloned());
             out.push(Token::raw(")"));
-        } else if whole && (arithmetic(out.last()) || arithmetic(tokens.get(at + 1))) {
+        } else if whole
+            && (arithmetic(out.last())
+                || arithmetic(tokens.get(at + 1))
+                || (i > 1 && ["=", "<>", "!="].iter().any(|o| tokens[i - 1].is_op(o)) && matches!(tokens[i - 2].tok, Tok::Num(_)))
+                || (result && numeric_case(&tokens, i)))
+        {
             out.push(Token::raw("CAST("));
             out.extend(tokens[i..=at].iter().cloned());
             out.push(Token::raw("AS integer)"));
@@ -2212,8 +2272,7 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                         ["&", "|", "^", "/", "*", "%"].iter().any(|o| n.is_op(o))
                     }) =>
             {
-                let n = b.iter().fold(0u64, |n, x| (n << 8) | u64::from(*x));
-                let mut v = Token::new(Tok::Num(n.to_string()));
+                let mut v = hex_number(b);
                 v.space = t.space;
                 out.push(v);
             }
@@ -10871,5 +10930,189 @@ mod tests {
         }
         assert_eq!(fails("SELECT t.a FROM t WHERE 'x' NOT IN (SELECT o.value FROM OPENJSON(t.j) WITH (value int '$') AS o)"), 40000);
     }
-}
 
+    /// Without the spaces, in lower case: what a rewrite says, not how it is
+    /// spaced.
+    fn squashed(sql: &str) -> String {
+        sql.split_whitespace().collect::<String>().to_lowercase()
+    }
+
+    /// Mutation: dropping the GRANT, `OR ALTER` or `WITH PASSWORD` arms of
+    /// `statement_end` cuts these in two, and the second half runs alone.
+    #[test]
+    fn grants_logins_and_views_are_one_statement() {
+        for sql in [
+            "CREATE LOGIN x WITH PASSWORD = 'Pw_12345678'",
+            "CREATE USER x WITH PASSWORD = 'Pw_12345678'",
+            "GRANT SELECT ON dbo.Customers TO public",
+            "GRANT SELECT, INSERT, UPDATE, DELETE ON dbo.Customers TO app WITH GRANT OPTION",
+            "REVOKE GRANT OPTION FOR UPDATE ON dbo.Customers FROM app CASCADE",
+            "CREATE OR ALTER VIEW dbo.v AS SELECT 7 AS a",
+            "CREATE VIEW dbo.v WITH SCHEMABINDING AS SELECT a FROM dbo.t",
+        ] {
+            assert_eq!(parse_batch(&lex(sql).unwrap()).unwrap().len(), 1, "{sql}");
+        }
+        for sql in ["GRANT SELECT ON t TO app SELECT 1", "CREATE LOGIN x WITH PASSWORD = 'p' SELECT 1"] {
+            assert_eq!(parse_batch(&lex(sql).unwrap()).unwrap().len(), 2, "{sql}");
+        }
+    }
+
+    /// Mutation: rendering the name as written makes `"CkVw"`, which every
+    /// later statement folds to `ckvw` and does not find.
+    #[test]
+    fn a_views_name_is_folded_and_recorded() {
+        let e = env();
+        for (sql, start) in [
+            ("CREATE VIEW dbo.CkVw AS SELECT Id FROM dbo.Customers", "CREATE VIEW ckvw AS SELECT"),
+            ("CREATE OR ALTER VIEW dbo.CkVw AS SELECT Id FROM dbo.Customers", "CREATE OR REPLACE VIEW ckvw AS SELECT"),
+        ] {
+            let all = tr(&e, sql);
+            assert!(all.starts_with(start), "{all}");
+            assert!(all.contains("('ckvw', '', 'CkVw')"), "{all}");
+            // Its text is kept, always as the CREATE VIEW it is.
+            assert!(all.contains("'!definition', 'CREATE VIEW dbo.CkVw AS SELECT Id FROM dbo.Customers'"), "{all}");
+        }
+        assert_eq!(tr(&e, "DROP VIEW IF EXISTS dbo.CkVw"), "DROP VIEW IF EXISTS ckvw");
+        let sql = "ALTER VIEW dbo.NoSuch AS SELECT 1 AS a";
+        assert_eq!(translate(sql, lex(sql).unwrap(), &e).unwrap_err().number, 208);
+    }
+
+    /// SQL Server: `'ab'`, `(ab)`, NULL. Mutation: ignoring the second
+    /// argument answers `[ab]`.
+    #[test]
+    fn quotename_takes_its_quote() {
+        let e = env();
+        let sql = squashed(&tr(&e, "SELECT QUOTENAME(a, '''') FROM t"));
+        assert!(sql.contains("(''''||replace(a,'''','''''')||'''')"), "{sql}");
+        assert!(squashed(&tr(&e, "SELECT QUOTENAME(a, '(') FROM t")).contains("('('||replace(a,')','))')||')')"));
+        assert!(squashed(&tr(&e, "SELECT QUOTENAME(a) FROM t")).contains("('['||replace(a,']',']]')||']')"));
+        assert!(tr(&e, "SELECT QUOTENAME(a, 'x') FROM t").contains("CAST(NULL AS text)"));
+    }
+
+    /// SQL Server: 1990-01-06. Mutation: without the cast the engine is
+    /// asked for text + interval.
+    #[test]
+    fn dateadd_reads_a_string_as_a_time() {
+        let e = env();
+        let sql = squashed(&tr(&e, "SELECT DATEADD(day, 5, '1990-01-01')"));
+        assert!(sql.contains("('1990-01-01')::timestamp+"), "{sql}");
+    }
+
+    /// Mutation: no step for a start above the stop answers no rows where
+    /// SQL Server counts down.
+    #[test]
+    fn generate_series_is_a_from_item() {
+        let e = env();
+        let sql = tr(&e, "SELECT value FROM GENERATE_SERIES(1, 3)");
+        assert!(sql.contains("generate_series(1, 3) AS g(n)") && sql.ends_with(r#""generate_series""#), "{sql}");
+        assert!(tr(&e, "SELECT s.value FROM GENERATE_SERIES(5, 1) AS s").contains("generate_series(5, 1, -1)"));
+        let sql = "SELECT value FROM GENERATE_SERIES(1)";
+        assert_eq!(translate(sql, lex(sql).unwrap(), &e).unwrap_err().number, 174);
+    }
+
+    /// Flags in arithmetic, negated, compared from the right and as a CASE's
+    /// number, as SMO and Azure Data Studio write them. Mutation: leaving any
+    /// of them a boolean is "operator does not exist: integer + boolean".
+    #[test]
+    fn the_catalogues_bits_are_numbers_where_one_is_asked() {
+        let bits = |sql: &str| squashed(&render_text(&catalog_bits(lex(sql).unwrap())));
+        for (sql, want) in [
+            ("a + i.is_unique", "a+cast(i.is_uniqueasinteger)"),
+            ("i.is_primary_key + 2*i.is_unique_constraint", "cast(i.is_primary_keyasinteger)+2*cast(i.is_unique_constraintasinteger)"),
+            ("~t.is_disabled", "(nott.is_disabled)"),
+            ("1 = d.is_in_standby", "1=cast(d.is_in_standbyasinteger)"),
+            ("CASE WHEN x = 1 THEN 1 ELSE d.is_distributor END", "casewhenx=1then1elsecast(d.is_distributorasinteger)end"),
+            ("CASE d.state WHEN 1 THEN 0x2 ELSE 1 END", "cased.statewhen1then2else1end"),
+            ("CASE WHEN n IS NULL THEN 0x200 ELSE 0 END | 1", "casewhennisnullthen512else0end|1"),
+            // Bits alone stay bits.
+            ("CASE WHEN x = 1 THEN i.is_unique ELSE i.is_primary_key END", "casewhenx=1theni.is_uniqueelsei.is_primary_keyend"),
+            ("i.is_unique = 1 AND i.name = 'a'", "i.is_unique=1andi.name='a'"),
+        ] {
+            assert_eq!(bits(sql), want, "{sql}");
+        }
+    }
+
+    /// `@@MICROSOFTVERSION / 0x10000 & 0xff`. Mutation: a bytea operand.
+    #[test]
+    fn a_binary_beside_an_operator_is_a_number() {
+        let e = env();
+        let sql = squashed(&tr(&e, "SELECT a / 0x10000 & 0xff FROM t"));
+        assert!(sql.contains("65536") && sql.contains("255") && !sql.contains("bytea"), "{sql}");
+        // Alone it is a binary.
+        assert!(tr(&e, "SELECT 0x0aff").contains("bytea"));
+    }
+
+    /// Small integers are sent for a SELECT over `sys` views alone. Mutation:
+    /// answering true with a user's table in the join narrows its columns.
+    #[test]
+    fn only_the_catalogues_own_selects_are_narrowed() {
+        let only = |sql: &str| only_catalog(&lex(sql).unwrap());
+        assert!(only("FROM sys.columns c JOIN sys.types AS t ON t.user_type_id = c.user_type_id WHERE c.name = 'a'"));
+        assert!(only("FROM master.sys.databases"));
+        assert!(!only("FROM sys.columns c JOIN mine m ON m.id = c.column_id"));
+        assert!(!only("FROM mine, sys.columns"));
+        assert!(!only("FROM sys.columns UNION SELECT scale FROM mine"));
+        assert!(!only("FROM sys.rdb_columns"));
+        assert!(!only("WHERE 1 = 1"));
+        let e = env();
+        let ticks = |sql: &str| translate(sql, lex(sql).unwrap(), &e).unwrap().ticks;
+        assert!(ticks("SELECT c.precision, c.max_length FROM sys.columns c").contains(&("max_length".to_string(), "smallint")));
+        assert!(ticks("SELECT precision FROM mine").is_empty());
+    }
+
+    /// [`TestEnv`] with what a login sees of the catalogue.
+    struct Seen(TestEnv, Extras);
+
+    impl Env for Seen {
+        fn database(&self) -> &Arc<Database> {
+            self.0.database()
+        }
+        fn database_name(&self) -> &str {
+            self.0.database_name()
+        }
+        fn user(&self) -> &str {
+            self.0.user()
+        }
+        fn variable(&self, name: &str) -> Option<Value> {
+            self.0.variable(name)
+        }
+        fn param(&self, name: &str) -> Option<ParamSlot> {
+            self.0.param(name)
+        }
+        fn system(&self, name: &str) -> Option<Value> {
+            self.0.system(name)
+        }
+        fn function(&self, name: &str) -> Option<Value> {
+            self.0.function(name)
+        }
+        fn extras(&self) -> std::borrow::Cow<'_, Extras> {
+            std::borrow::Cow::Borrowed(&self.1)
+        }
+    }
+
+    /// Mutation: showing a view's text without asking whether the login may
+    /// read it (`ViewInfo::definition` is `None`).
+    #[test]
+    fn views_are_listed_as_the_login_sees_them() {
+        let view = |definition: Option<&str>| catalog::ViewInfo {
+            name: "v".into(),
+            columns: vec![("a".into(), 23, -1)],
+            definition: definition.map(str::to_string),
+        };
+        let texts = |e: &Seen| -> Vec<String> {
+            ["SELECT name, type_desc FROM sys.views", "SELECT definition FROM sys.sql_modules"]
+                .iter()
+                .map(|q| translate(q, lex(q).unwrap(), e).unwrap().statements.join("; "))
+                .collect()
+        };
+        let owner = Seen(env(), Extras { views: vec![view(Some("CREATE VIEW v AS SELECT 1 AS a"))], ..Extras::default() });
+        let t = texts(&owner);
+        assert!(t[0].contains("'VIEW'") && t[1].contains("CREATE VIEW v AS SELECT 1 AS a"), "{t:?}");
+        let reader = Seen(env(), Extras { views: vec![view(None)], ..Extras::default() });
+        let t = texts(&reader);
+        assert!(t[0].contains("'VIEW'") && !t[1].contains("CREATE VIEW") && !t[1].contains("WHERE 1 = 0"), "{t:?}");
+        // None to see: the views are empty, with their columns.
+        let t = texts(&Seen(env(), Extras::default()));
+        assert!(t.iter().all(|q| q.contains("WHERE 1 = 0")), "{t:?}");
+    }
+}

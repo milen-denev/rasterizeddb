@@ -6967,3 +6967,55 @@ mod inline_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod tool_tests {
+    use super::*;
+
+    /// Mutation: a word dropped from the first test leaves a tool's read
+    /// without the views; one too many makes every statement pay for them.
+    #[test]
+    fn only_the_catalogues_readers_read_the_catalogue() {
+        assert_eq!(Wants::of("select id, name from orders where id = 1"), Wants::default());
+        assert_eq!(Wants::of("insert into orders values (1, 'x')"), Wants::default());
+        assert!(Wants::of("select * from information_schema.views").views);
+        assert!(!Wants::of("select * from sys.views").columns);
+        assert!(Wants::of("select * from sys.columns").columns);
+        assert!(Wants::of("exec sp_who2").sessions);
+        assert!(Wants::of("select * from sys.database_principals").roles);
+    }
+
+    /// Mutation: a leap day off by one.
+    #[test]
+    fn a_time_is_written_in_utc() {
+        let at = |ms: u64| utc_text(std::time::UNIX_EPOCH + std::time::Duration::from_millis(ms));
+        assert_eq!(at(0), "1970-01-01 00:00:00.000");
+        assert_eq!(at(951_782_400_005), "2000-02-29 00:00:00.005");
+        assert_eq!(at(1_735_689_599_999), "2024-12-31 23:59:59.999");
+        assert_eq!(at(1_709_251_200_000), "2024-03-01 00:00:00.000");
+    }
+
+    /// The statement `sp_describe_first_result_set` describes. Mutation:
+    /// taking the first statement describes a DECLARE.
+    #[test]
+    fn the_first_query_of_a_batch_is_found() {
+        let first = |sql: &str| {
+            let tokens = lex::lex(sql).unwrap_or_else(|e| panic!("{}", e.0));
+            let stmts = translate::parse_batch(&tokens).unwrap_or_else(|e| panic!("{}", e.message));
+            first_query(&stmts).map(crate::sqlcompat::render_text)
+        };
+        assert_eq!(first("DECLARE @a int; SET @a = 1; SELECT 1 AS a").as_deref(), Some("SELECT 1 AS a"));
+        assert_eq!(first("IF 1 = 1 SELECT 2 AS b ELSE SELECT 3 AS c").as_deref(), Some("SELECT 2 AS b"));
+        assert_eq!(first("DECLARE @a int; SELECT @a = 1"), None);
+        assert_eq!(first("DELETE FROM t WHERE a = 1"), None);
+    }
+
+    /// Mutation: counting from 0, or to the end of the text.
+    #[test]
+    fn a_statements_line_counts_from_one() {
+        let text = "SELECT 1\nSELECT 1/0\n";
+        assert_eq!(line_at(text, 0), 1);
+        assert_eq!(line_at(text, 9), 2);
+        assert_eq!(line_at(text, 999), 3);
+    }
+}

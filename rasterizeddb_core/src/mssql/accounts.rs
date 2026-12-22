@@ -277,6 +277,9 @@ mod tests {
         assert_eq!(ok("ALTER ROLE readers ADD MEMBER app"), vec!["GRANT \"readers\" TO \"app\"".to_string()]);
         assert_eq!(ok("GRANT SELECT ON OBJECT::dbo.orders TO app"), vec!["GRANT SELECT ON TABLE \"orders\" TO \"app\"".to_string()]);
         assert_eq!(ok("REVOKE SELECT ON dbo.orders FROM app CASCADE"), vec!["REVOKE SELECT ON TABLE \"orders\" FROM \"app\" CASCADE".to_string()]);
+        // Everyone, and a table's name folded as CREATE TABLE stores it: a
+        // role `public` and a table `Customers` were not there.
+        assert_eq!(ok("GRANT SELECT ON dbo.Customers TO public"), vec!["GRANT SELECT ON TABLE \"customers\" TO PUBLIC".to_string()]);
         assert!(matches!(t("DENY SELECT ON orders TO app"), Some(Err(_))));
         assert!(matches!(t("ALTER ROLE db_datareader ADD MEMBER app"), Some(Err(_))));
         assert!(t("CREATE TABLE x (a int)").is_none());
