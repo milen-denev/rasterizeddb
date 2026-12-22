@@ -350,3 +350,80 @@ async fn a_quoted_name_in_mixed_case_is_the_column_it_names() {
     .await;
     deletes(columns, &rows, &[(r#""Name" = 'A'"#, 2, false), ("name = 'x'", 2, false), (r#""Order No" > 15 AND "Name" IS NOT NULL"#, 1, false)]).await;
 }
+
+const NARROW: &str = "id int, c char(4), c2 char(2), vc varchar(5), tx text, f4 real, f8 float8, ts timestamp, i int";
+const NARROW_ROWS: [&str; 5] = [
+    "(1, 'ab', 'ab', 'ab', 'ab', 0.1, 0.1, '2026-01-05', 1)",
+    "(2, 'ab', 'cd', 'ab ', 'ab ', 0.5, 0.5, '2026-01-05 10:00:00.5', 2)",
+    "(3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+    "(4, 'x', 'x', 'y', 'x', -2.25, 7, '1999-12-31', 0)",
+    "(5, '', '', ' ', ' ', 1e30, 1e30, '2026-01-05', 4)",
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_real_is_shown_and_compared_as_a_real() {
+    everywhere(
+        NARROW,
+        &NARROW_ROWS,
+        &[
+            ("SELECT id, f4::text, f4::float8, coalesce(f4, 0), CASE WHEN id > 0 THEN f4 END FROM t WHERE id < 4 ORDER BY id", "1|0.1|0.10000000149011612|0.1|0.1 / 2|0.5|0.5|0.5|0.5 / 3|||0|"),
+            ("SELECT id, concat(f4, 'x'), f4 || 'y', -f4, abs(f4) FROM t WHERE id IN (1, 4) ORDER BY id", "1|0.1x|0.1y|-0.1|0.1 / 4|-2.25x|-2.25y|2.25|2.25"),
+            ("SELECT coalesce(f4, f8), coalesce(f4, 0.5) FROM t WHERE id = 1", "0.10000000149011612|0.1"),
+            ("SELECT f4::numeric FROM t WHERE id = 1", "0.1"),
+            ("SELECT f4 * 2, f4 + i FROM t WHERE id = 1", "0.20000000298023224|1.1000000014901161"),
+            ("SELECT sum(f4), avg(f4), min(f4), max(f4) FROM t WHERE id < 5", "-1.65|-0.5499999995032946|-2.25|0.5"),
+            ("SELECT id, sum(f4) OVER (ORDER BY id) FROM t WHERE id < 3 ORDER BY id", "1|0.1 / 2|0.6"),
+            ("SELECT count(*) FROM t WHERE f4 = 0.1", "0"),
+            ("SELECT id FROM t WHERE f4 = '0.1'", "1"),
+            ("SELECT id FROM t WHERE f4 = 0.1::real", "1"),
+            ("SELECT id FROM t WHERE f4 IN (0.1, 0.5) ORDER BY id", "1 / 2"),
+            ("SELECT count(*) FROM t WHERE f4 IN (0.1)", "0"),
+            ("SELECT id FROM t WHERE f4 IN (0.1::float8, 0.5) ORDER BY id", "2"),
+            ("SELECT id FROM t WHERE f4 = (SELECT min(f4) FROM t WHERE f4 > 0)", "1"),
+            ("SELECT f4 FROM t WHERE id = 1 UNION ALL SELECT f8 FROM t WHERE id = 1", "0.10000000149011612 / 0.1"),
+            ("SELECT json_build_object('f', f4, 't', ts) FROM t WHERE id = 2", r#"{"f" : 0.5, "t" : "2026-01-05T10:00:00.5"}"#),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_character_n_is_compared_and_shown_with_its_blanks_where_they_count() {
+    everywhere(
+        NARROW,
+        &NARROW_ROWS,
+        &[
+            ("SELECT id FROM t WHERE c = vc ORDER BY id", "1 / 2 / 5"),
+            ("SELECT id FROM t WHERE c <> vc ORDER BY id", "4"),
+            ("SELECT id FROM t WHERE c = tx ORDER BY id", "1 / 4"),
+            ("SELECT id FROM t WHERE c <> tx ORDER BY id", "2 / 5"),
+            ("SELECT id FROM t WHERE c = c2 ORDER BY id", "1 / 4 / 5"),
+            ("SELECT id FROM t WHERE c = 'ab  ' ORDER BY id", "1 / 2"),
+            ("SELECT count(*) FROM t WHERE c = 'ab '::text", "0"),
+            ("SELECT id FROM t WHERE c IN ('ab ', 'q') ORDER BY id", "1 / 2"),
+            ("SELECT id FROM t WHERE vc IN ('ab ', 'q') ORDER BY id", "2"),
+            ("SELECT a.id, b.id FROM t a JOIN t b ON a.c = b.vc ORDER BY 1, 2", "1|1 / 1|2 / 2|1 / 2|2 / 5|5"),
+            ("SELECT a.id, b.id FROM t a JOIN t b ON a.c = b.tx ORDER BY 1, 2", "1|1 / 2|1 / 4|4"),
+            ("SELECT id FROM t WHERE c IN (SELECT vc FROM t) ORDER BY id", "1 / 2 / 5"),
+            ("SELECT id FROM t WHERE c IN (SELECT tx FROM t) ORDER BY id", "1 / 2 / 4"),
+            ("SELECT id, '[' || c::text || ']', '[' || c || ']', length(c) FROM t WHERE id < 5 ORDER BY id", "1|[ab]|[ab]|2 / 2|[ab]|[ab]|2 / 3||| / 4|[x]|[x]|1"),
+            ("SELECT id, coalesce(c, '-') FROM t WHERE id < 5 ORDER BY id", "1|ab   / 2|ab   / 3|- / 4|x   "),
+            ("SELECT id, CASE WHEN id > 0 THEN c END FROM t WHERE id < 5 ORDER BY id", "1|ab   / 2|ab   / 3| / 4|x   "),
+            ("SELECT id FROM t WHERE coalesce(c, 'zz') = 'ab' ORDER BY id", "1 / 2"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_by_a_real_or_a_character_n_takes_postgresqls_rows() {
+    // Rows beside these, for a delete that takes one too many.
+    deletes("id int, c char(4), vc varchar(5)", &["(1, 'ab', 'ab')", "(2, 'ab', 'ab ')", "(3, NULL, 'q')"], &[("c <> vc", 0, false), ("c = vc", 2, false)]).await;
+    deletes("id int, a char(4)", &["(1, 'x')", "(2, 'y')"], &[("a = 'x '::text", 0, false), ("a = 'x '", 1, false), ("a <> 'x'", 1, false)]).await;
+    deletes(
+        "id int, f4 real",
+        &["(1, 0.1)", "(2, 0.5)", "(3, 1)", "(4, 2)", "(5, -0.25)", "(6, NULL)"],
+        &[("f4 NOT IN (0.1, 0.5)", 3, false), ("f4 IN (0.1, 0.5)", 2, false), ("f4::text = '0.1'", 1, false), ("f4 = 0.5", 1, false)],
+    )
+    .await;
+}

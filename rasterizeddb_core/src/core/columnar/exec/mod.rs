@@ -658,6 +658,7 @@ fn fields_of(
             class: *class,
             write_order: f.write_order,
             scale,
+            varchar: matches!(f.text_typmod(), Some(crate::core::rql::type_modifier::TextTypmod::Varchar(_))),
         });
     }
     Some((fields, read))
@@ -955,12 +956,23 @@ fn to_literal(s: &Scalar, ty: Ty, db: &DbType) -> Expr {
             DbType::I64 => "BIGINT",
             DbType::DECIMAL => "NUMERIC",
             DbType::F64 => "DOUBLE PRECISION",
+            DbType::F32 => "REAL",
             DbType::BOOL => "BOOLEAN",
             DbType::DATE => "DATE",
             DbType::TIMESTAMP => "TIMESTAMP",
             _ => return l,
         };
         return Expr::Cast { expr: Box::new(l), ty: TypeName { name: name.into(), modifiers: Vec::new() } };
+    }
+    let cast = |e: Expr, name: &str, modifiers| Expr::Cast { expr: Box::new(e), ty: TypeName { name: name.into(), modifiers } };
+    match (s, db) {
+        (Scalar::F64(_), DbType::F32) => return cast(l, "REAL", Vec::new()),
+        (Scalar::Str(_), DbType::BPCHAR(0)) => return cast(l, "BPCHAR", Vec::new()),
+        (Scalar::Str(_), DbType::BPCHAR(n)) => return cast(l, "BPCHAR", vec![i64::from(*n)]),
+        // With a blank at its end it matters beside a `character(n)` whether
+        // it is a text or a varchar, which is not known here.
+        (Scalar::Str(b), DbType::STRING) if b.last() == Some(&b' ') => return cast(l, expr::SOME_STRING, Vec::new()),
+        _ => {}
     }
     // An instant stays one: a bare timestamp is a wall clock.
     if let (Scalar::Int(v), Ty::Ts, DbType::DATETIME) = (s, ty, db)

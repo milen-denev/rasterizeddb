@@ -213,6 +213,7 @@ fn row_value(s: &Scalar, ty: Ty, db: &DbType) -> Result<crate::core::rql::expr::
     Ok(match (s, ty) {
         (Scalar::Null, _) => Value::Null,
         (Scalar::Bool(b), _) => data(vec![*b as u8], DbType::BOOL),
+        (Scalar::F64(v), _) if *db == DbType::F32 => data((*v as f32).to_le_bytes().to_vec(), DbType::F32),
         (Scalar::F64(v), _) => data(v.to_le_bytes().to_vec(), DbType::F64),
         (Scalar::Str(b), Ty::Raw(_)) => data(b.clone(), db.clone()),
         // A `json` argument is written into a document as it is.
@@ -437,6 +438,174 @@ impl BE {
 pub trait Env {
     fn column(&mut self, qualifier: Option<&Ident>, name: &Ident) -> Result<BE, String>;
     fn special(&mut self, e: &Expr) -> Result<Option<BE>, String>;
+    /// Which string type the column is declared as, where that is known.
+    fn text_kind(&mut self, _qualifier: Option<&Ident>, _name: &Ident) -> Option<TextKind> {
+        None
+    }
+}
+
+/// What a string beside a `character(n)` is: it tells how the two are
+/// compared. (All three are [`Ty::Str`], stored and shown alike.)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextKind {
+    /// A literal without a type: it takes the other side's.
+    Untyped,
+    Text,
+    Varchar,
+}
+
+/// The string type of `e`, `column` telling a column's; `None` when it is
+/// not known.
+pub fn text_kind(e: &Expr, column: &mut dyn FnMut(Option<&Ident>, &Ident) -> Option<TextKind>) -> Option<TextKind> {
+    match e {
+        Expr::Literal(_) => Some(TextKind::Untyped),
+        Expr::Column { qualifier, name } => column(qualifier.as_ref(), name),
+        Expr::Cast { ty, .. } => match ty.name.as_str() {
+            "TEXT" => Some(TextKind::Text),
+            "VARCHAR" | "CHARACTER VARYING" => Some(TextKind::Varchar),
+            _ => None,
+        },
+        Expr::Binary { op: BinOp::Concat, .. } | Expr::Substring { .. } => Some(TextKind::Text),
+        Expr::Function { name, .. } => matches!(
+            name.as_str(),
+            "UPPER" | "LOWER" | "TRIM" | "BTRIM" | "LTRIM" | "RTRIM" | "LEFT" | "RIGHT" | "REPLACE" | "SPLIT_PART" | "REVERSE"
+                | "INITCAP" | "REPEAT" | "LPAD" | "RPAD" | "TRANSLATE" | "MD5" | "TO_CHAR" | "CONCAT" | "CONCAT_WS" | "FORMAT"
+                | "MIN" | "MAX" | "STRING_AGG"
+        )
+        .then_some(TextKind::Text),
+        _ => None,
+    }
+}
+
+/// Whether values of the type are `character(n)`.
+fn blank_padded(db: &DbType) -> bool {
+    matches!(db, DbType::BPCHAR(_))
+}
+
+/// Whether `b` is a `real`: computed in double, each value one that a real
+/// holds.
+pub fn is_real(b: &BE) -> bool {
+    b.ty == Ty::F64 && b.db == DbType::F32
+}
+
+fn trimmed(b: BE) -> BE {
+    BE::new(K::Func(Func::Rtrim, vec![b]), Ty::Str).folded()
+}
+
+/// A `character(n)` as `text`, without its blanks; another string as it is.
+pub fn as_text(b: BE) -> BE {
+    if blank_padded(&b.db) { trimmed(b) } else { b }
+}
+
+/// A `character(n)` with the blanks it is shown with, as the value of a
+/// `character` of no length.
+fn filled(b: BE) -> BE {
+    let DbType::BPCHAR(n @ 1..) = b.db else { return b };
+    let width = BE { k: K::Lit(Scalar::Int(i64::from(n))), ty: Ty::Int, db: DbType::I32 };
+    BE { k: K::Func(Func::Row(crate::core::rql::expr::TextFunc::Rpad), vec![b, width]), ty: Ty::Str, db: DbType::BPCHAR(0) }.folded()
+}
+
+/// Two operands of a comparison, where one is a `character(n)` and the other
+/// a string that is not: with a `varchar` neither's trailing blanks count,
+/// with a `text` only the `character`'s do not. `other` tells which string
+/// type the other is (`true` when it is the right one).
+pub fn beside_char(l: BE, r: BE, other: &mut dyn FnMut(bool) -> Option<TextKind>) -> Result<(BE, BE), String> {
+    let right = match (blank_padded(&l.db), blank_padded(&r.db)) {
+        (true, false) => true,
+        (false, true) => false,
+        _ => return Ok((l, r)),
+    };
+    let (own, beside) = if right { (&l, &r) } else { (&r, &l) };
+    if beside.ty != Ty::Str || matches!(beside.k, K::Lit(Scalar::Null)) {
+        return Ok((l, r));
+    }
+    Ok(match other(right) {
+        Some(TextKind::Untyped) => (l, r),
+        Some(TextKind::Varchar) => (trimmed(l), trimmed(r)),
+        // (A stored one has no blanks: compared as it is.)
+        Some(TextKind::Text) if matches!(own.k, K::Col(_)) && !beside.is_const() => (l, r),
+        Some(TextKind::Text) => (as_text(l), as_text(r)),
+        None => return Err("a character(n) beside a string that may be text or varchar".into()),
+    })
+}
+
+/// `l` of `le` and `r` of `re`, to be compared: [`beside_char`].
+fn to_compare(l: BE, le: &Expr, r: BE, re: &Expr, env: &mut dyn Env) -> Result<(BE, BE), String> {
+    beside_char(l, r, &mut |right| text_kind(if right { re } else { le }, &mut |q, n| env.text_kind(q, n)))
+}
+
+/// `b` as a `real`: a constant is read as one, a double is rounded to one.
+fn to_real(b: BE) -> Result<BE, String> {
+    if is_real(&b) {
+        return Ok(b);
+    }
+    let constant = match &b.k {
+        K::Lit(Scalar::Null) => return Ok(BE::null(Ty::F64, DbType::F32)),
+        K::Lit(s) if b.ty != Ty::F64 => Some(scalar_text(s, b.ty, b.db.clone())),
+        _ => None,
+    };
+    if let Some(text) = constant {
+        let text = text.trim();
+        let v: f32 = text.parse().map_err(|_| format!("bad real {text:?}"))?;
+        // (Past what a real holds: PostgreSQL's error is the row executor's.)
+        let zero = !text.split(['e', 'E']).next().unwrap_or("").contains(|c: char| ('1'..='9').contains(&c));
+        if v.is_infinite() && text.contains(|c: char| c.is_ascii_digit()) || v == 0.0 && !zero {
+            return Err(format!("{text:?} is out of range for a real"));
+        }
+        return Ok(BE { k: K::Lit(Scalar::F64(f64::from(v))), ty: Ty::F64, db: DbType::F32 });
+    }
+    if b.ty != Ty::F64 {
+        return Err(format!("{:?} as a real", b.ty));
+    }
+    Ok(BE { k: K::Cast(Box::new(b)), ty: Ty::F64, db: DbType::F32 }.folded())
+}
+
+/// The nearest real, as a double.
+fn real_of(v: f64) -> Result<f64, String> {
+    let r = v as f32;
+    if r.is_infinite() && v.is_finite() {
+        return Err("22003: value out of range: overflow".into());
+    }
+    if r == 0.0 && v != 0.0 {
+        return Err("22003: value out of range: underflow".into());
+    }
+    Ok(f64::from(r))
+}
+
+/// The results of a CASE or a COALESCE (with each, whether it is written as
+/// a bare literal), of the type `ty` they have in common, and its storage.
+fn in_one_type(ty: Ty, items: Vec<(BE, bool)>) -> Result<(Vec<BE>, DbType), String> {
+    let null = |b: &BE| matches!(b.k, K::Lit(Scalar::Null));
+    // A real beside integers and decimals stays one; beside a double it is
+    // a double.
+    if ty == Ty::F64
+        && items.iter().any(|(b, _)| is_real(b))
+        && items.iter().all(|(b, _)| b.ty != Ty::F64 || is_real(b) || null(b))
+    {
+        let items = items.into_iter().map(|(b, _)| to_real(b)).collect::<Result<_, _>>()?;
+        return Ok((items, DbType::F32));
+    }
+    if ty == Ty::Str && items.iter().any(|(b, _)| blank_padded(&b.db)) {
+        let first = items.iter().find(|(b, _)| !null(b)).map(|(b, _)| b.db.clone());
+        if let Some(db) = first
+            && items.iter().all(|(b, _)| null(b) || b.db == db)
+        {
+            return Ok((items.into_iter().map(|(b, _)| b).collect(), db));
+        }
+        // Of the first that has a type: each `character(n)` with the blanks
+        // of its own length, or without any.
+        let typed = items.iter().find(|(b, bare)| !null(b) && !bare);
+        let (to, db): (fn(BE) -> BE, DbType) = match typed {
+            Some((b, _)) if blank_padded(&b.db) => (filled, DbType::BPCHAR(0)),
+            _ => (as_text, DbType::STRING),
+        };
+        return Ok((items.into_iter().map(|(b, _)| to(b)).collect(), db));
+    }
+    let db = common_db(ty, items.iter().map(|(b, _)| b));
+    // Among instants a `timestamp` is the instant it names.
+    let zoned = ty == Ty::Ts && db == DbType::DATETIME;
+    let items = items.into_iter().map(|(b, _)| cast(if zoned { to_instant(b)? } else { b }, ty)).collect::<Result<_, String>>()?;
+    Ok((items, db))
 }
 
 pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
@@ -503,19 +672,40 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
         Expr::Binary { op, left, right } => {
             let l = bind(left, env)?;
             let r = bind(right, env)?;
+            let compared = matches!(op, BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge);
+            let (l, r) = if compared { to_compare(l, left, r, right, env)? } else { (l, r) };
             binary(*op, l, r)
         }
         Expr::Between { expr, low, high, negated } => {
             let x = bind(expr, env)?;
-            let lo = compare(Cmp::Ge, x.clone(), bind(low, env)?)?;
-            let hi = compare(Cmp::Le, x, bind(high, env)?)?;
+            let (lo, hi) = (bind(low, env)?, bind(high, env)?);
+            let (a, lo) = to_compare(x.clone(), expr, lo, low, env)?;
+            let (b, hi) = to_compare(x, expr, hi, high, env)?;
+            let (lo, hi) = (compare(Cmp::Ge, a, lo)?, compare(Cmp::Le, b, hi)?);
             let both = BE::new(K::And(vec![lo, hi]), Ty::Bool);
             Ok(if *negated { BE::new(K::Not(Box::new(both)), Ty::Bool) } else { both })
         }
         Expr::InList { expr, list, negated } => {
             let mut x = bind(expr, env)?;
-            let list = list.iter().map(|item| bind(item, env)).collect::<Result<Vec<_>, _>>()?;
+            let items = list;
+            let list = items.iter().map(|item| bind(item, env)).collect::<Result<Vec<_>, _>>()?;
             not_opaque(&x, "IN")?;
+            // One item is a plain comparison, in the type `=` compares the
+            // two in; several are of the one type they all have in common.
+            if let ([item], [b]) = (&items[..], &list[..])
+                && (is_real(&x) || blank_padded(&x.db))
+            {
+                let (l, r) = to_compare(x, expr, b.clone(), item, env)?;
+                return compare(if *negated { Cmp::Ne } else { Cmp::Eq }, l, r);
+            }
+            if is_real(&x) && list.iter().all(|b| b.ty != Ty::F64 || is_real(b)) {
+                let values = list.into_iter().map(|b| match to_real(b)?.k {
+                    K::Lit(s) => Ok(s),
+                    _ => Err("IN list of non-constants".to_string()),
+                });
+                let values = values.collect::<Result<Vec<_>, String>>()?;
+                return Ok(BE::new(K::InList(Box::new(x), values, *negated), Ty::Bool));
+            }
             // Compared in a type that holds them all: `i IN (0.5)` is not
             // `i IN (1)`.
             for b in &list {
@@ -525,6 +715,7 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             }
             let mut values = Vec::with_capacity(list.len());
             for b in &list {
+                let b = if blank_padded(&x.db) { b.clone() } else { as_text(b.clone()) };
                 let K::Lit(s) = &b.k else { return Err("IN list of non-constants".into()) };
                 values.push(coerce_scalar(s, b.ty, if alike(b.ty, x.ty) { b.ty } else { x.ty })?);
             }
@@ -545,26 +736,31 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             if *case_insensitive {
                 // ILIKE: both sides lowered.
                 let lowered = String::from_utf8_lossy(p).to_lowercase().into_bytes();
-                let x = BE::new(K::Func(Func::Lower, vec![x]), Ty::Str);
+                // (A `character(n)` with its blanks, as LIKE matches it.)
+                let x = BE::new(K::Func(Func::Lower, vec![filled(x)]), Ty::Str);
                 return Ok(BE::new(K::Like(Box::new(x), Like::compile(&lowered), *negated), Ty::Bool));
             }
             Ok(BE::new(K::Like(Box::new(x), Like::compile(p), *negated), Ty::Bool))
         }
         Expr::IsNull { expr, negated } => Ok(BE::new(K::IsNull(Box::new(bind(expr, env)?), *negated), Ty::Bool)),
         Expr::Case { operand, whens, otherwise } => {
-            let operand = operand.as_ref().map(|o| bind(o, env)).transpose()?;
+            let operand = operand.as_ref().map(|o| bind(o, env).map(|b| (b, &**o))).transpose()?;
             let mut arms = Vec::new();
             for (w, t) in whens {
                 let cond = match &operand {
-                    Some(o) => compare(Cmp::Eq, o.clone(), bind(w, env)?)?,
+                    Some((o, oe)) => {
+                        let v = bind(w, env)?;
+                        let (l, r) = to_compare(o.clone(), oe, v, w, env)?;
+                        compare(Cmp::Eq, l, r)?
+                    }
                     None => bind(w, env)?,
                 };
                 want_bool(&cond)?;
                 arms.push((cond, bind(t, env)?));
             }
-            let otherwise = otherwise.as_ref().map(|o| bind(o, env)).transpose()?;
+            let last = otherwise.as_ref().map(|o| bind(o, env)).transpose()?;
             let mut ty = None;
-            for t in arms.iter().map(|(_, t)| t).chain(otherwise.iter()) {
+            for t in arms.iter().map(|(_, t)| t).chain(last.iter()) {
                 if matches!(t.k, K::Lit(Scalar::Null)) {
                     continue;
                 }
@@ -577,13 +773,19 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             if ty == Ty::Opaque {
                 return Err("a CASE of this type".into());
             }
-            let db = common_db(ty, arms.iter().map(|(_, t)| t).chain(otherwise.iter()));
-            // Among instants a `timestamp` branch is the instant it names.
-            let zoned = ty == Ty::Ts && db == DbType::DATETIME;
-            let arms = arms.into_iter().map(|(c, t)| Ok((c, if zoned { to_instant(t)? } else { t }))).collect::<Result<Vec<_>, String>>()?;
-            let otherwise = otherwise.map(|o| if zoned { to_instant(o) } else { Ok(o) }).transpose()?;
-            let arms = arms.into_iter().map(|(c, t)| Ok((c, cast(t, ty)?))).collect::<Result<Vec<_>, String>>()?;
-            let otherwise = otherwise.map(|o| cast(o, ty)).transpose()?.map(Box::new);
+            // (The ELSE first, as PostgreSQL looks for their type.)
+            let bare = |e: &Expr| matches!(e, Expr::Literal(_));
+            let has_else = last.is_some();
+            let mut results: Vec<(BE, bool)> = last.into_iter().zip(otherwise).map(|(b, e)| (b, bare(e))).collect();
+            let mut conds = Vec::with_capacity(arms.len());
+            for ((c, t), (_, e)) in arms.into_iter().zip(whens) {
+                conds.push(c);
+                results.push((t, bare(e)));
+            }
+            let (results, db) = in_one_type(ty, results)?;
+            let mut results = results.into_iter();
+            let otherwise = if has_else { results.next().map(Box::new) } else { None };
+            let arms = conds.into_iter().zip(results).collect();
             Ok(BE { k: K::Case(arms, otherwise), ty, db })
         }
         Expr::Cast { expr, ty } => cast_named(bind(expr, env)?, ty).map(|b| b.folded()),
@@ -641,6 +843,7 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             if x.ty != Ty::Str {
                 return Err("SUBSTRING of a non-string".into());
             }
+            let x = as_text(x);
             let from = match from {
                 Some(f) => cast(bind(f, env)?, Ty::Int)?,
                 None => BE::lit(Scalar::Int(1), Ty::Int),
@@ -727,7 +930,15 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                         if bound.iter().any(|b| !matches!(b.ty, Ty::Int | Ty::F64) && !matches!(b.k, K::Lit(Scalar::Null))) {
                             return Err(format!("{n} of a non-double"));
                         }
-                        bound = bound.into_iter().map(|b| cast(b, Ty::F64)).collect::<Result<_, _>>()?;
+                        bound = bound.into_iter().map(|b| cast_to(b, Ty::F64, DbType::F64)).collect::<Result<_, _>>()?;
+                    }
+                    // These show each argument as it is, a `character(n)`
+                    // with its blanks; to the rest it is a text.
+                    let shows = matches!(n, "CONCAT_WS" | "FORMAT" | "JSON_BUILD_OBJECT" | "JSON_BUILD_ARRAY");
+                    bound = bound.into_iter().map(if shows { filled } else { as_text }).collect();
+                    if !shows && n != "TO_CHAR" {
+                        let double = |b: BE| if is_real(&b) { cast_to(b, Ty::F64, DbType::F64) } else { Ok(b) };
+                        bound = bound.into_iter().map(double).collect::<Result<_, _>>()?;
                     }
                     if n == "TO_CHAR" {
                         // The zone's name and offset are the row executor's.
@@ -763,6 +974,9 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                 }
             };
             let mut bound = args.iter().map(|a| bind(a, env)).collect::<Result<Vec<_>, String>>()?;
+            if !matches!(f, Func::Coalesce | Func::Greatest | Func::Least) {
+                bound = bound.into_iter().map(as_text).collect();
+            }
             let mut db = None;
             let mut f = f;
             // The arguments' types, for the calls that take just those.
@@ -891,13 +1105,10 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                         }
                     }
                     let ty = ty.unwrap_or(Ty::Str);
-                    let common = common_db(ty, bound.iter());
-                    let zoned = ty == Ty::Ts && common == DbType::DATETIME;
+                    let bare = args.iter().map(|a| matches!(a, Expr::Literal(_)));
+                    let (values, common) = in_one_type(ty, bound.into_iter().zip(bare).collect())?;
+                    bound = values;
                     db = Some(common);
-                    bound = bound
-                        .into_iter()
-                        .map(|b| cast(if zoned { to_instant(b)? } else { b }, ty))
-                        .collect::<Result<_, String>>()?;
                     ty
                 }
             };
@@ -931,10 +1142,20 @@ fn means(name: &str, args: &[Expr], env: &mut dyn Env) -> Result<Option<Expr>, S
         ("CONCAT", [_, ..]) => {
             let mut all: Option<Expr> = None;
             for a in args {
-                if bind(a, env)?.ty == Ty::Bool {
+                let b = bind(a, env)?;
+                if b.ty == Ty::Bool {
                     return Err("CONCAT of a boolean".into());
                 }
                 let text = Expr::Cast { expr: a.clone().boxed(), ty: TypeName { name: "TEXT".into(), modifiers: Vec::new() } };
+                // (Unlike `||`, it shows a `character(n)`'s blanks.)
+                let text = match b.db {
+                    DbType::BPCHAR(0) => return Err("CONCAT of a character of no length".into()),
+                    DbType::BPCHAR(n) => {
+                        let args = vec![text, Expr::Literal(Literal::Int(i128::from(n)))];
+                        Expr::Function { name: "RPAD".into(), args, distinct: false, star: false }
+                    }
+                    _ => text,
+                };
                 let none = Expr::Literal(Literal::Str(String::new()));
                 let text = Expr::Function { name: "COALESCE".into(), args: vec![text, none], distinct: false, star: false };
                 all = Some(match all {
@@ -1009,6 +1230,10 @@ fn number(x: PgNum) -> BE {
     BE::lit(Scalar::Num(x), Ty::Num)
 }
 
+/// The type a constant is given when it is a `text` or a `varchar` and it is
+/// not known which ([`text_kind`]).
+pub const SOME_STRING: &str = "__SOME_STRING";
+
 /// `b::t`.
 fn cast_named(b: BE, t: &TypeName) -> Result<BE, String> {
     let (ty, db) = match t.name.as_str() {
@@ -1035,6 +1260,21 @@ fn cast_named(b: BE, t: &TypeName) -> Result<BE, String> {
             return Ok(BE::new(K::Fit { e: Box::new(b), digits: digits as u32, places: places as u32 }, ty));
         }
         "FLOAT" | "FLOAT8" | "DOUBLE PRECISION" => (Ty::F64, DbType::F64),
+        "REAL" | "FLOAT4" if t.modifiers.is_empty() => return to_real(b),
+        // Of a constant only (a subquery's answer, put in its place).
+        "BPCHAR" => {
+            let K::Lit(Scalar::Str(s)) = &b.k else { return Err("cast to BPCHAR".into()) };
+            let n = match t.modifiers[..] {
+                [] => 0,
+                [n] => u16::try_from(n).map_err(|_| "cast to BPCHAR of this length")?,
+                _ => return Err("cast to BPCHAR".into()),
+            };
+            let s = if n > 0 { trim_pad(s) } else { &s[..] };
+            if n > 0 && s.iter().filter(|b| **b & 0xC0 != 0x80).count() > n as usize {
+                return Err("cast to BPCHAR of a longer string".into());
+            }
+            return Ok(BE { k: K::Lit(Scalar::Str(s.to_vec())), ty: Ty::Str, db: DbType::BPCHAR(n) });
+        }
         "DATE" => (Ty::Date, DbType::DATE),
         "TIMESTAMP" => (Ty::Ts, DbType::TIMESTAMP),
         "TIMESTAMPTZ" => {
@@ -1045,7 +1285,7 @@ fn cast_named(b: BE, t: &TypeName) -> Result<BE, String> {
             }
             (Ty::Ts, DbType::DATETIME)
         }
-        "TEXT" | "VARCHAR" | "CHARACTER VARYING" => (Ty::Str, DbType::STRING),
+        "TEXT" | "VARCHAR" | "CHARACTER VARYING" | SOME_STRING => (Ty::Str, DbType::STRING),
         "BOOLEAN" | "BOOL" => (Ty::Bool, DbType::BOOL),
         "UUID" => (Ty::Raw(Raw::Uuid), DbType::UUID),
         "INET" => (Ty::Raw(Raw::Inet), DbType::INET),
@@ -1072,10 +1312,20 @@ fn not_opaque(b: &BE, what: &str) -> Result<(), String> {
     if b.ty == Ty::Opaque { Err(format!("{what} of a {}", b.db)) } else { Ok(()) }
 }
 
-/// `b` as `ty`, kept as `db`: integers of another width are checked.
+/// `b` as `ty`, kept as `db`: integers of another width are checked, a
+/// double is rounded to a real, a `character(n)` loses its blanks as text.
 pub fn cast_to(b: BE, ty: Ty, db: DbType) -> Result<BE, String> {
+    if db == DbType::F32 {
+        return to_real(b);
+    }
     let b = cast(b, ty)?;
-    if !matches!(ty, Ty::Int | Ty::Ts) || b.db == db {
+    if b.db == db {
+        return Ok(b);
+    }
+    if ty == Ty::Str {
+        return Ok(if blank_padded(&db) { b } else { as_text(b) });
+    }
+    if !matches!(ty, Ty::Int | Ty::Ts | Ty::F64) {
         return Ok(b);
     }
     Ok(BE { k: K::Cast(Box::new(b)), ty, db })
@@ -1107,6 +1357,17 @@ pub fn union_type(a: &(Ty, DbType), b: &(Ty, DbType)) -> Result<(Ty, DbType), St
     let ty = unify(a.0, b.0)?;
     Ok(match ty {
         Ty::Int => (ty, int_db(int_width(&a.1).max(int_width(&b.1)))),
+        // One of a pair whose values are kept alike and shown apart.
+        Ty::Str if a.1 != b.1 && (blank_padded(&a.1) || blank_padded(&b.1)) => {
+            return Err(format!("a UNION of {} and {}", a.1, b.1));
+        }
+        Ty::F64 if a.1 != b.1 => {
+            // (A real and a decimal are a real, a real and a double a double.)
+            if [a, b].iter().any(|x| x.1 == DbType::F32) && [a, b].iter().any(|x| x.0 != Ty::F64) {
+                return Err("a UNION of a real and another number".into());
+            }
+            (ty, ty.db())
+        }
         _ if a.0 == b.0 => a.clone(),
         _ => (ty, ty.db()),
     })
@@ -1228,6 +1489,10 @@ pub fn cast(b: BE, ty: Ty) -> Result<BE, String> {
         return Err(format!("cast from {:?} to a type the engine only shows", b.ty));
     }
     not_opaque(&b, "a cast")?;
+    // (A real's own digits, not those of the double it is computed in.)
+    if is_real(&b) && matches!(ty, Ty::Dec(_) | Ty::Num) {
+        return Err("a real as a decimal".into());
+    }
     if let K::Lit(s) = &b.k {
         if ty == Ty::Str && !s.is_null() {
             return Ok(BE::lit(Scalar::Str(scalar_text(s, b.ty, b.db).into_bytes()), ty));
@@ -1351,6 +1616,7 @@ fn scalar_text(s: &Scalar, ty: Ty, db: DbType) -> String {
         (Scalar::Int(v), Ty::Date) => vc::format_day(*v + PG_EPOCH_DAYS),
         (Scalar::Dec(v), _) => num_of(*v, places(ty)).to_text(),
         (Scalar::Num(v), _) => v.to_text(),
+        (Scalar::F64(v), _) if db == DbType::F32 => vc::pg_float4_text(*v as f32),
         (Scalar::F64(v), _) => vc::pg_float8_text(*v),
         (Scalar::Bool(b), _) => if *b { "true" } else { "false" }.into(),
         (Scalar::Str(b), Ty::Raw(raw)) => match raw {
@@ -1426,8 +1692,8 @@ fn binary(op: BinOp, l: BE, r: BE) -> Result<BE, String> {
         if [&l, &r].iter().any(|b| b.ty == Ty::Raw(Raw::Bytea)) {
             return Err("|| of a bytea".into());
         }
-        let l = cast(l, Ty::Str)?;
-        let r = cast(r, Ty::Str)?;
+        let l = cast(as_text(l), Ty::Str)?;
+        let r = cast(as_text(r), Ty::Str)?;
         return Ok(BE::new(K::Concat(Box::new(l), Box::new(r)), Ty::Str));
     }
     let a = match op {
@@ -1461,6 +1727,10 @@ fn binary(op: BinOp, l: BE, r: BE) -> Result<BE, String> {
 /// more of the two for `+`, `-` and `%`, their sum for `*`; a quotient's
 /// depend on its value.
 pub fn arith(op: Arith, l: BE, r: BE) -> Result<BE, String> {
+    // (Of two reals: rounded to a real, and past its range an error.)
+    if is_real(&l) && is_real(&r) {
+        return Err("arithmetic on two reals".into());
+    }
     let (l, r) = coerce_pair(l, r)?;
     if !l.ty.numeric() {
         return Err(format!("arithmetic on {:?}", l.ty));
@@ -1529,6 +1799,13 @@ pub fn coerce_pair(l: BE, r: BE) -> Result<(BE, BE), String> {
         return Ok((l, r));
     }
     // An untyped string literal takes the other side's type.
+    if is_real(&r) && l.ty == Ty::Str && matches!(l.k, K::Lit(_)) {
+        return Ok((to_real(l)?, r));
+    }
+    if is_real(&l) && r.ty == Ty::Str && matches!(r.k, K::Lit(_)) {
+        let r = to_real(r)?;
+        return Ok((l, r));
+    }
     if l.ty == Ty::Str && matches!(l.k, K::Lit(_)) {
         let ty = r.ty;
         return Ok((cast(l, ty)?, r));
@@ -1832,7 +2109,8 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
                 _ => 0,
             };
             let out: Vec<bool> = v.map_bool(|s| {
-                if !pad {
+                // (One of no length has the blanks it is shown with.)
+                if !pad || c.db == DbType::BPCHAR(0) {
                     return pat.matches(s) != *neg;
                 }
                 let s = trim_pad(s);
@@ -1918,16 +2196,30 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
                     if let (Scalar::Int(v), Ty::Int) = (&s, e.ty) {
                         check_width(&[*v], None, &e.db)?;
                     }
+                    let s = match s {
+                        Scalar::F64(v) if e.db == DbType::F32 => Scalar::F64(real_of(v)?),
+                        s => s,
+                    };
                     V::Const(s, e.ty, e.db.clone())
                 }
                 V::Col(mut c) => {
                     // A timestamp's text follows the type it was bound as:
                     // `ts AT TIME ZONE 'UTC'` reads a timestamptz column as a
                     // timestamp, shown with no zone.
-                    if x.ty == Ty::Ts && c.ty == Ty::Ts {
+                    // And a real's is not a double's.
+                    if matches!(x.ty, Ty::Ts | Ty::F64) && c.ty == x.ty {
                         c.db = x.db.clone();
                     }
                     let mut c = cast_col(c, e.ty)?;
+                    if let Data::F64(v) = &mut c.data
+                        && e.db == DbType::F32
+                    {
+                        for (i, x) in v.iter_mut().enumerate() {
+                            if !c.nulls.as_ref().is_some_and(|n| n[i]) {
+                                *x = real_of(*x)?;
+                            }
+                        }
+                    }
                     if let Data::I64(v) = &c.data
                         && e.ty == Ty::Int
                         && int_width(&e.db) < int_width(if x.ty == Ty::Int { &x.db } else { &DbType::I64 })
@@ -2101,10 +2393,15 @@ pub fn eval(e: &BE, b: &Batch) -> Result<V, String> {
             let vals = args.iter().map(|a| eval(a, b)).collect::<Result<Vec<_>, String>>()?;
             let mut bld = ColBuilder::new(e.ty, e.db.clone(), n);
             let mut values = Vec::with_capacity(args.len());
+            use crate::core::rql::{expr::TextFunc, pg_functions::PgFunc};
+            let json = matches!(rf, TextFunc::Pg(PgFunc::JsonBuildObjectText | PgFunc::JsonBuildArrayText));
             for i in 0..n {
                 values.clear();
                 for (v, a) in vals.iter().zip(args) {
-                    values.push(row_value(&v.scalar(i), a.ty, &a.db)?);
+                    // A document's writer knows a timestamp by this type,
+                    // with which it shows no zone.
+                    let db = if json && a.ty == Ty::Ts { &DbType::DATETIME } else { &a.db };
+                    values.push(row_value(&v.scalar(i), a.ty, db)?);
                 }
                 let out = crate::core::rql::expr::call_on_values(*rf, &values)?;
                 bld.push(&engine_value(out, e.ty)?);

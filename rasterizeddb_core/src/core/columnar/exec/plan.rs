@@ -16,7 +16,7 @@ use std::collections::HashSet;
 
 use rclite::Arc;
 
-use super::expr::{self, bind, Env, BE, K};
+use super::expr::{self, bind, Env, TextKind, BE, K};
 use super::value::*;
 use crate::core::columnar::group::GroupMeta;
 use crate::core::columnar::sql::ast::*;
@@ -116,6 +116,15 @@ pub struct FieldMeta {
     /// A DECIMAL column's stored decimal places (`SchemaField::scale`);
     /// the scan brings its values to the engine's scale.
     pub scale: u32,
+    /// Declared `character varying`, which a `character(n)` is compared with
+    /// in another way than with a `text`.
+    pub varchar: bool,
+}
+
+impl FieldMeta {
+    fn kind(&self) -> TextKind {
+        if self.varchar { TextKind::Varchar } else { TextKind::Text }
+    }
 }
 
 pub type Catalog = std::collections::HashMap<String, std::sync::Arc<TableMeta>>;
@@ -385,6 +394,9 @@ pub struct ScopeCol {
     pub from_pos: u32,
     /// Distinct values it is estimated to hold (0: unknown), for join sizes.
     pub ndv: f64,
+    /// Which string type it is; `None` where that is not known (a derived
+    /// table's column).
+    pub kind: Option<TextKind>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -424,6 +436,11 @@ impl Scope {
         Ok(found)
     }
 
+    /// Which string type the column of the name is.
+    fn kind(&self, qualifier: Option<&Ident>, name: &Ident) -> Option<TextKind> {
+        self.cols[self.resolve(qualifier, name).ok()??].kind
+    }
+
     fn concat(&self, other: &Scope) -> Scope {
         Scope { cols: self.cols.iter().chain(other.cols.iter()).cloned().collect() }
     }
@@ -448,6 +465,10 @@ impl Env for RowEnv<'_> {
             }
         }
         Ok(None)
+    }
+
+    fn text_kind(&mut self, q: Option<&Ident>, n: &Ident) -> Option<TextKind> {
+        self.scope.kind(q, n)
     }
 }
 
@@ -507,6 +528,10 @@ impl Env for SubstEnv<'_> {
             }
         }
         RowEnv { scope: self.scope }.special(e)
+    }
+
+    fn text_kind(&mut self, q: Option<&Ident>, n: &Ident) -> Option<TextKind> {
+        self.scope.kind(q, n)
     }
 }
 
@@ -792,7 +817,7 @@ impl<'a> Planner<'a> {
                     .names
                     .iter()
                     .zip(planned.plan.shape())
-                    .map(|(n, (ty, db))| ScopeCol { qual: None, name: n.clone(), ty, db, from_pos: 0, ndv: 0.0 })
+                    .map(|(n, (ty, db))| ScopeCol { qual: None, name: n.clone(), ty, db, from_pos: 0, ndv: 0.0, kind: None })
                     .collect(),
             };
             let mut keys = Vec::new();
@@ -829,7 +854,7 @@ impl<'a> Planner<'a> {
                 let to = ls.iter().zip(&rs).map(|(a, b)| expr::union_type(a, b)).collect::<Result<Vec<_>, String>>()?;
                 let mut inputs = Vec::with_capacity(2);
                 for (plan, is) in [(l.plan, ls), (r.plan, rs)] {
-                    if is.iter().zip(&to).all(|(a, b)| a.0 == b.0 && (a.0 != Ty::Int || a.1 == b.1)) {
+                    if is.iter().zip(&to).all(|(a, b)| a.0 == b.0 && (!matches!(a.0, Ty::Int | Ty::F64) || a.1 == b.1)) {
                         inputs.push(plan);
                         continue;
                     }
@@ -895,6 +920,7 @@ impl<'a> Planner<'a> {
                             db: meta.fields[c].db.clone(),
                             from_pos: 0,
                             ndv: meta.ndv(c),
+                            kind: Some(meta.fields[c].kind()),
                         })
                         .collect(),
                 };
@@ -1514,7 +1540,8 @@ impl<'a> Planner<'a> {
             for c in now {
                 let Expr::Window { func, frame, .. } = &c else { unreachable!() };
                 let f = win_spec(func, *frame, env)?;
-                out.push((c, BE::col(width + funcs.len(), f.ty, f.db.clone())));
+                let col = BE::col(width + funcs.len(), f.ty, f.db.clone());
+                out.push((c, sum_shown(col, matches!(f.f, WinF::Agg(WinAgg::Sum)), f.arg.as_ref())?));
                 funcs.push(f);
             }
             plan = Plan::Window { input: Box::new(plan), parts, order: keys, funcs };
@@ -1562,7 +1589,7 @@ impl<'a> Planner<'a> {
                 }
                 let l = bind(expr, &mut RowEnv { scope: &rel.scope })?;
                 let (rty, rdb) = sub.plan.shape()[0].clone();
-                let (l2, r) = coerce_keys(l, BE::col(0, rty, rdb))?;
+                let (l2, r) = self.key_beside(l, expr, &rel.scope, BE::col(0, rty, rdb), query, ctes)?;
                 Ok(Rel {
                     plan: Plan::Join {
                         left: Box::new(rel.plan),
@@ -1601,7 +1628,7 @@ impl<'a> Planner<'a> {
                     let val = inner_shape.len() - 1;
                     for (i, (ty, db)) in inner_shape.iter().enumerate() {
                         let name = format!("\u{0}{}", at + i);
-                        scope.cols.push(ScopeCol { qual: Some("\u{0}sub".into()), name, ty: *ty, db: db.clone(), from_pos: u32::MAX, ndv: 0.0 });
+                        scope.cols.push(ScopeCol { qual: Some("\u{0}sub".into()), name, ty: *ty, db: db.clone(), from_pos: u32::MAX, ndv: 0.0, kind: None });
                     }
                     plan = Plan::Join {
                         left: Box::new(plan),
@@ -1677,7 +1704,7 @@ impl<'a> Planner<'a> {
                     let shape = inner.shape();
                     let [(ty, db)] = &shape[..] else { return Err("IN subquery of several columns".into()) };
                     let l = bind(expr, &mut RowEnv { scope: &outer })?;
-                    let (l, r) = coerce_keys(l, BE::col(0, *ty, db.clone()))?;
+                    let (l, r) = self.key_beside(l, expr, &outer, BE::col(0, *ty, db.clone()), query, ctes)?;
                     (inner, vec![l], vec![r], false)
                 }
                 _ => unreachable!(),
@@ -1704,6 +1731,52 @@ impl<'a> Planner<'a> {
         rel.plan = Plan::Project { input: Box::new(add_filter(rel.plan, pred)), exprs: keep };
         rel.est *= 0.5;
         Ok(rel)
+    }
+
+    /// The keys of `l IN (q)`: `l` as `e` is written over `scope`, and `r`,
+    /// the column `q` gives.
+    fn key_beside(&self, l: BE, e: &Expr, scope: &Scope, r: BE, q: &Query, ctes: &[Cte]) -> Result<(BE, BE), String> {
+        let (l, r) = expr::beside_char(l, r, &mut |right| {
+            if right { self.first_kind(q, ctes) } else { expr::text_kind(e, &mut |q, n| scope.kind(q, n)) }
+        })?;
+        coerce_keys(l, r)
+    }
+
+    /// Which string type the one column of `q` is, where `q` reads tables
+    /// alone and they say it.
+    fn first_kind(&self, q: &Query, ctes: &[Cte]) -> Option<TextKind> {
+        fn tables<'t>(t: &'t TableRef, out: &mut Vec<&'t Ident>) -> bool {
+            match t {
+                TableRef::Table { name, .. } => {
+                    out.push(name);
+                    true
+                }
+                TableRef::Derived { .. } => false,
+                TableRef::Join { left, right, .. } => tables(left, out) && tables(right, out),
+            }
+        }
+        let SetExpr::Select(s) = &q.body else { return None };
+        let [SelectItem::Expr { expr, .. }] = &s.items[..] else { return None };
+        let mut names = Vec::new();
+        if !q.with.is_empty() || !s.from.iter().all(|t| tables(t, &mut names)) {
+            return None;
+        }
+        let mut fields: Vec<&FieldMeta> = Vec::new();
+        for name in names {
+            let name = name.folded();
+            if ctes.iter().any(|c| c.name.folded() == name) {
+                return None;
+            }
+            fields.extend(&self.catalog.get(&name)?.fields);
+        }
+        let kind = expr::text_kind(expr, &mut |_, n| {
+            let n = n.folded();
+            let mut kinds = fields.iter().filter(|f| f.name == n).map(|f| f.kind());
+            let first = kinds.next()?;
+            kinds.all(|k| k == first).then_some(first)
+        });
+        // (A bare literal a subquery gives is a text.)
+        kind.map(|k| if k == TextKind::Untyped { TextKind::Text } else { k })
     }
 
     /// Plans a correlated subquery against `outer`. Returns the inner plan,
@@ -1778,7 +1851,7 @@ impl<'a> Planner<'a> {
         for (o, i) in &keys_ast {
             let ob = bind(o, &mut RowEnv { scope: outer })?;
             let ib = bind(i, &mut RowEnv { scope: &rel.scope })?;
-            keys.push(coerce_keys(ob, ib)?);
+            keys.push(join_keys((ob, o, outer), (ib, i, &rel.scope))?);
         }
         if scalar {
             if !rest.is_empty() {
@@ -1859,7 +1932,7 @@ fn derived_rel(plan: Plan, names: &[String], qual: &str, est: f64, ndv: &[f64]) 
             .iter()
             .zip(shape)
             .zip(ndv)
-            .map(|((n, (ty, db)), ndv)| ScopeCol { qual: Some(qual.to_string()), name: n.clone(), ty, db, from_pos: 0, ndv })
+            .map(|((n, (ty, db)), ndv)| ScopeCol { qual: Some(qual.to_string()), name: n.clone(), ty, db, from_pos: 0, ndv, kind: None })
             .collect(),
     };
     Rel { plan, scope, est, base: est }
@@ -1871,6 +1944,17 @@ fn side_by_side(l: &Scope, r: &Scope) -> Scope {
     let after = l.cols.iter().map(|c| c.from_pos + 1).max().unwrap_or(0);
     both.cols[l.cols.len()..].iter_mut().for_each(|c| c.from_pos += after);
     both
+}
+
+/// The keys `a = b` joins by: each side bound, as it is written, and the
+/// scope its names are of.
+fn join_keys(a: (BE, &Expr, &Scope), b: (BE, &Expr, &Scope)) -> Result<(BE, BE), String> {
+    let ((x, xe, xs), (y, ye, ys)) = (a, b);
+    let (x, y) = expr::beside_char(x, y, &mut |right| {
+        let (e, scope) = if right { (ye, ys) } else { (xe, xs) };
+        expr::text_kind(e, &mut |q, n| scope.kind(q, n))
+    })?;
+    coerce_keys(x, y)
 }
 
 fn coerce_keys(a: BE, b: BE) -> Result<(BE, BE), String> {
@@ -2448,9 +2532,8 @@ fn equi(c: &Expr, l: &Scope, r: &Scope) -> Result<Option<(BE, BE)>, String> {
     } else {
         return Ok(None);
     };
-    let a = bind(a, &mut RowEnv { scope: l })?;
-    let b = bind(b, &mut RowEnv { scope: r })?;
-    coerce_keys(a, b).map(Some)
+    let (x, y) = (bind(a, &mut RowEnv { scope: l })?, bind(b, &mut RowEnv { scope: r })?);
+    join_keys((x, &**a, l), (y, &**b, r)).map(Some)
 }
 
 fn sides(c: &Expr, l: &Scope, r: &Scope) -> Result<(bool, bool), String> {
@@ -2504,6 +2587,10 @@ fn output_name(e: &Expr) -> (String, u8) {
         Expr::Extract { .. } => ("extract".into(), 2),
         Expr::Substring { .. } => ("substring".into(), 2),
         Expr::Exists { negated: false, .. } => ("exists".into(), 2),
+        // A subquery's answer in its place, of a type of ours.
+        Expr::Cast { expr, ty } if ty.name == expr::SOME_STRING || matches!(**expr, Expr::Literal(Literal::Float(_))) => {
+            ("?column?".into(), 0)
+        }
         Expr::Cast { expr, ty } => inner(expr, &|| ty.name.to_ascii_lowercase()),
         Expr::Case { otherwise: Some(e), .. } => inner(e, &|| "case".into()),
         Expr::Case { .. } => ("case".into(), 1),
@@ -2586,6 +2673,10 @@ impl Env for WinEnv<'_> {
             Some((_, b)) => Ok(Some(b.clone())),
             None => self.under.special(e),
         }
+    }
+
+    fn text_kind(&mut self, q: Option<&Ident>, n: &Ident) -> Option<TextKind> {
+        self.under.text_kind(q, n)
     }
 }
 
@@ -2805,7 +2896,7 @@ fn agg_spec_in(call: &Expr, env: &mut dyn Env) -> Result<AggSpec, String> {
             K::Lit(Scalar::Str(d)) => d.clone(),
             _ => return Err("STRING_AGG with a delimiter that is not a constant string".into()),
         };
-        let arg = bind(&args[0], env)?;
+        let arg = expr::as_text(bind(&args[0], env)?);
         if arg.ty != Ty::Str {
             return Err(format!("STRING_AGG of {:?}", arg.ty));
         }
@@ -2899,6 +2990,13 @@ fn agg_spec_in(call: &Expr, env: &mut dyn Env) -> Result<AggSpec, String> {
     Ok(AggSpec { f, arg: Some(arg), by, distinct: *distinct, ty, db })
 }
 
+/// An aggregate's or window's answer as it is shown: a sum of reals is a
+/// real. It is added up in double, which is the closer sum; PostgreSQL adds
+/// in real, in the rows' order, and its last digit may be another.
+fn sum_shown(col: BE, is_sum: bool, arg: Option<&BE>) -> Result<BE, String> {
+    if is_sum && arg.is_some_and(expr::is_real) { expr::cast_to(col, Ty::F64, DbType::F32) } else { Ok(col) }
+}
+
 /// Binds above an aggregation: group keys and aggregate calls are columns of
 /// the aggregate's output; a bare column must be a key.
 struct AggEnv<'a> {
@@ -2938,12 +3036,16 @@ impl Env for AggEnv<'_> {
         }
         if let Some(a) = self.calls.iter().position(|c| c == e) {
             let s = &self.aggs[a];
-            return Ok(Some(BE::col(self.nk + a, s.ty, s.db.clone())));
+            return Ok(Some(sum_shown(BE::col(self.nk + a, s.ty, s.db.clone()), matches!(s.f, AggF::Sum), s.arg.as_ref())?));
         }
         if matches!(e, Expr::Exists { .. } | Expr::Subquery(_) | Expr::InSubquery { .. }) {
             return Err("subquery above an aggregate".into());
         }
         Ok(None)
+    }
+
+    fn text_kind(&mut self, q: Option<&Ident>, n: &Ident) -> Option<TextKind> {
+        self.input.kind(q, n)
     }
 }
 
