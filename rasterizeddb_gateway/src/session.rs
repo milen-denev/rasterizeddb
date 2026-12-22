@@ -13,6 +13,7 @@ use rasterizeddb_router::rshard::{self, Merge, Refusal, Request, Response, Route
 use rasterizeddb_router::shard_map::ShardMap;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+use crate::config::Consistent;
 use crate::config::{Unrouted, UnroutedWrites};
 use crate::core::{CallError, Core};
 use crate::pg::{self, MsgReader};
@@ -243,7 +244,7 @@ pub struct Session {
     pub(crate) unrouted: Unrouted,
     pub(crate) unrouted_writes: UnroutedWrites,
     /// Fan-out reads take one snapshot across shards (B6.1).
-    pub(crate) consistent_fanout: bool,
+    pub(crate) consistent_fanout: Consistent,
     /// `SET rdb.split_bulk_writes = on`: without two-phase commit, a COPY
     /// into a sharded table is split by shard, each shard's part committed
     /// alone (§8.5).
@@ -302,7 +303,7 @@ pub(crate) enum Local {
     SetRouteKey { local: bool, value: Option<String> },
     SetUnrouted(String),
     SetUnroutedWrites(String),
-    /// `SET rdb.consistent_fanout = on|off` (B6.1).
+    /// `SET rdb.consistent_fanout = on|off|barrier|hlc` (B6.1).
     SetConsistentFanout(String),
     SetSplitBulkWrites(String),
     Begin,
@@ -423,7 +424,7 @@ impl Session {
             local_key: None,
             unrouted,
             unrouted_writes: UnroutedWrites::Refuse,
-            consistent_fanout: false,
+            consistent_fanout: Consistent::Off,
             split_bulk_writes: false,
             copy_split: None,
             vs: HashMap::default(),
@@ -1209,10 +1210,12 @@ impl Session {
             }
             Local::SetConsistentFanout(v) => {
                 self.consistent_fanout = match v.trim_matches('\'').to_ascii_lowercase().as_str() {
-                    "on" | "true" | "1" => true,
-                    "off" | "false" | "0" | "default" | "" => false,
+                    "on" | "true" | "1" => self.core.shared.cfg.consistent_fanout_mode,
+                    "barrier" => Consistent::Barrier,
+                    "hlc" => Consistent::Hlc,
+                    "off" | "false" | "0" | "default" | "" => Consistent::Off,
                     _ => {
-                        self.error_ready("22023", "rdb.consistent_fanout is on or off");
+                        self.error_ready("22023", "rdb.consistent_fanout is on, off, barrier or hlc");
                         return Ok(Outcome::Done { error: true });
                     }
                 };
@@ -1413,6 +1416,10 @@ impl Session {
             && let Some(outcome) = self.copy_split_start(conn, text).await?
         {
             return Ok(outcome);
+        }
+        if let Err((code, m)) = self.open_clock_block().await {
+            self.error_ready(&code, &m);
+            return Ok(Outcome::Done { error: true });
         }
         self.stale_retried = false;
         for attempt in 0..=retries {
@@ -2126,8 +2133,21 @@ impl Session {
         let mut prepared = Vec::new();
         let mut ended = Vec::new();
         let mut failure: Option<(String, String)> = None;
-        let work: Vec<(u32, String)> = shards.iter().map(|s| (*s, format!("PREPARE TRANSACTION '{gid}' OR COMMIT READ ONLY"))).collect();
+        // Each part answers with its shard's clock, and the highest is the
+        // transaction's commit timestamp on all of them (B6.1). One that
+        // gives none (an older shard, or one that stamps nothing) leaves
+        // the transaction without.
+        let clocked = self.core.shared.cfg.commit_clock;
+        let mut commit_at = Some(0u64);
+        let with_clock = if clocked { " WITH CLOCK" } else { "" };
+        let work: Vec<(u32, String)> =
+            shards.iter().map(|s| (*s, format!("PREPARE TRANSACTION '{gid}' OR COMMIT READ ONLY{with_clock}"))).collect();
         for (s, r) in self.send_each_replies(&query_each(&work)).await {
+            if let Ok(reply) = &r
+                && !has_tag(reply, "COMMIT READ ONLY")
+            {
+                commit_at = commit_at.zip(prepared_clock(reply)).map(|(a, b)| a.max(b));
+            }
             match r.map(|reply| (first_error(&reply), has_tag(&reply, "COMMIT READ ONLY"))) {
                 Ok((None, true)) => ended.push(s),
                 Ok((None, false)) => prepared.push(s),
@@ -2183,7 +2203,8 @@ impl Session {
             return Outcome::Done { error: true };
         }
         // The decision is recorded: every prepared part commits at once.
-        let work: Vec<(u32, String)> = prepared.iter().map(|s| (*s, format!("COMMIT PREPARED '{gid}'"))).collect();
+        let at = commit_at.map_or(String::new(), |at| format!(" AT '{at}'"));
+        let work: Vec<(u32, String)> = prepared.iter().map(|s| (*s, format!("COMMIT PREPARED '{gid}'{at}"))).collect();
         let mut finished = true;
         for (s, r) in self.quiet_each(&work).await {
             if !matches!(r, Ok(None)) {
@@ -2260,6 +2281,10 @@ impl Session {
             return Ok(outcome);
         }
         let retries = self.core.shared.cfg.retries;
+        if sync && let Err((code, m)) = self.open_clock_block().await {
+            self.error_ready(&code, &m);
+            return Ok(Outcome::Done { error: true });
+        }
         self.stale_retried = false;
         for attempt in 0..=retries {
             self.core.refresh_if_stale().await;
@@ -2568,6 +2593,13 @@ fn first_error(reply: &[u8]) -> Option<(String, String)> {
     pg::messages(reply)
         .find(|(t, _)| *t == b'E')
         .map(|(_, m)| (pg::error_sqlstate(m).unwrap_or("XX000").to_string(), pg::error_message(m).unwrap_or_default()))
+}
+
+/// The clock in a `PREPARE TRANSACTION <clock>` answer; `None` without one.
+fn prepared_clock(reply: &[u8]) -> Option<u64> {
+    let (_, m) = pg::messages(reply).find(|(t, _)| *t == b'C')?;
+    let (tag, _) = pg::cstr(pg::body(m))?;
+    tag.strip_prefix("PREPARE TRANSACTION ")?.parse().ok().filter(|t| *t != 0)
 }
 
 /// Whether a reply carries a CommandComplete with exactly `tag`.
