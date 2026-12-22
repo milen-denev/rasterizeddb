@@ -160,6 +160,8 @@ async fn keys_checks_indexes_and_a_restart() {
         );
         if pass == "before" {
             drop(c);
+            // A clean stop: a kill may skip ids, as a sequence's cache does.
+            let _ = server.database().seal_for_shutdown(std::time::Duration::from_secs(10)).await;
             drop(server);
             server = TestServer::start_file_backed(&root_text).await.expect("restart");
         }
