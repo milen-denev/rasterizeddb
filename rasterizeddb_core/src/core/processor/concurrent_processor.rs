@@ -1244,6 +1244,8 @@ impl ConcurrentProcessor {
         // What becomes of each emitted row in bytes mode (`row::shaped`):
         // with one, every row a worker writes is written shaped.
         shape: Option<std::sync::Arc<crate::core::row::shaped::RowShape>>,
+        // Where the bytes go as the scan runs, once there are enough of them.
+        stream: Option<StdArc<crate::core::row::row_stream::RowStream>>,
         // Bytes mode, when the rows go to an `ORDER BY distance LIMIT k`
         // sort (`vector::NearestKeep`): a worker takes back a row it knows
         // is not among the `k` nearest.
@@ -1353,6 +1355,7 @@ impl ConcurrentProcessor {
             let bytes_mode = tx_bytes_clone.is_some();
             let direct_rows = direct_rows_on();
             let shape_ref = shape.clone();
+            let stream_ref = stream.clone().filter(|_| bytes_mode);
             let nearest_ref = nearest.clone();
             let tx_rp_clone = tx_rp.as_ref().map(|s| s.clone());
             let schema_ref = Arc::clone(&schema_arc);
@@ -1438,6 +1441,8 @@ impl ConcurrentProcessor {
                 // What this worker has charged to the statement's memory
                 // account so far: the high-water mark of what it holds.
                 let mut charged_held: u64 = 0;
+                // How much of `acc_bytes` the stream has been told of.
+                let mut told_stream = 0usize;
 
                 // How this scan's rows are written from the file's bytes,
                 // made for the fetch a row is first written with.
@@ -2050,6 +2055,23 @@ impl ConcurrentProcessor {
 
                     let elapsed_ns = batch_read_start.elapsed().as_nanos() as u64;
                     reading_time_ref.fetch_add(elapsed_ns, std::sync::atomic::Ordering::Relaxed);
+
+                    // Rows the client can have now (`row::row_stream`).
+                    if let Some(stream) = stream_ref.as_ref() {
+                        use crate::core::row::row_stream::{CHUNK, Offered};
+                        let enough = stream.gathered((acc_bytes.len() - told_stream) as u64);
+                        told_stream = acc_bytes.len();
+                        if enough && acc_bytes.len() >= CHUNK {
+                            match stream.offer(std::mem::take(&mut acc_bytes)).await {
+                                Offered::Sent => told_stream = 0,
+                                Offered::Kept(rows) => acc_bytes = rows,
+                                Offered::Gone => {
+                                    stop_ref.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    break;
+                                }
+                            }
+                        }
+                    }
 
                     // A batch is thousands of rows of work with no point at
                     // which tokio could run anything else: the channel hands
@@ -2777,6 +2799,7 @@ impl ConcurrentProcessor {
             None,
             None,
             None,
+            None,
         )
         .await;
 
@@ -2904,6 +2927,7 @@ impl ConcurrentProcessor {
             None,
             None,
             Some(sink.clone()),
+            None,
             None,
             None,
         )
@@ -3089,6 +3113,7 @@ impl ConcurrentProcessor {
             // not set `stopped_early`, and caches a complete match set.
             Self::top_n_spec(&schema_arc, &order_by, limit),
             // Rows are the answer here.
+            None,
             None,
             None,
             None,
@@ -3300,6 +3325,11 @@ impl ConcurrentProcessor {
             && shared_tuple.0.columns_fetching_data.len()
                 > shared_tuple.1.columns_fetching_data.len();
 
+        // Only rows that are the client's as they leave a worker, all of
+        // them: a limit's are counted once the scan is over.
+        let stream = crate::core::row::row_stream::armed(shape.is_some())
+            .filter(|_| limit.is_none() && (shape.is_some() || !overfetched));
+
         log::info!(
             "Preperation for bytes-mode query completed in {:.2?}",
             prep_stopwatch.elapsed()
@@ -3335,6 +3365,7 @@ impl ConcurrentProcessor {
             None,
             None,
             shape.clone(),
+            stream,
             crate::core::vector::nearest_for(where_query),
         )
         .await;

@@ -6823,6 +6823,7 @@ impl<S: StorageIO> Table<S> {
         info!("Querying row (bytes mode)");
 
         let _gate = self.compaction_gate.read().await;
+        crate::core::row::row_stream::scan_holds(&self.compaction_gate);
         let _read = d.read_guard();
 
         // The SNAPSHOT is taken first, then the generation — that order is

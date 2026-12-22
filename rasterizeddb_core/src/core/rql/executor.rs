@@ -27494,6 +27494,9 @@ async fn execute_prepared_rows(
         return ddl_error("Table not found");
     };
     let mut query_row = prepared.query_row;
+    if need == SubqueryNeed::All {
+        crate::core::row::row_stream::claim(|of| *of == crate::core::row::row_stream::Statement::Learned);
+    }
     apply_subquery_need(&mut query_row, need);
     let run = execute_query_rows(query_row, crate::core::rql::row_source::RowSource::Single(table), &database, tx);
     // The key reaches the scan's candidate lookup through a scope, which
@@ -29856,6 +29859,11 @@ async fn execute_with_need_inner(
                 database.slot_shape_epoch(table_name).unwrap_or(0),
             );
             let source = crate::core::rql::row_source::RowSource::Single(table.clone());
+            if depth == 0 && need == SubqueryNeed::All {
+                crate::core::row::row_stream::claim(|of| {
+                    matches!((of, &query), (crate::core::row::row_stream::Statement::Text(text), QueryPurpose::QueryRows(q)) if *text == q.query)
+                });
+            }
             Box::pin(execute_query_rows(query_row, source, &database, tx)).await
         }
     }
@@ -30527,6 +30535,9 @@ async fn execute_query_rows_body(
     tx: TxId,
     since: Option<&crate::core::mvcc::Visibility>,
 ) -> Vec<u8> {
+    // Taken whether or not it can be used: a read made on the way to this
+    // one's rows is not the statement's.
+    let stream = crate::core::row::row_stream::take_claimed();
     let schema = source.schema();
     // A locking read keys each row by the table's identifying key, which the
     // select list need not name: its columns (and a nullable one's NULL
@@ -30966,6 +30977,27 @@ async fn execute_query_rows_body(
             ))
         });
     let shaped_by_scan = scan_shape.clone();
+    // Nothing below is left to do to a row but what the scan was told to:
+    // its rows are the client's as it makes them.
+    let stream = stream.filter(|_| {
+        source.is_single()
+            && query_row.limit.is_none()
+            && written_limit.is_none()
+            && query_row.order_by.is_none()
+            && offset == 0
+            && (scan_shape.is_some()
+                || !(trim_sort_key
+                    || distinct
+                    || has_distinct_on
+                    || has_nullable
+                    || has_literals
+                    || has_json
+                    || predicate_needs_extra_columns
+                    || row_lock.is_some()
+                    || lock_fetch.is_some()
+                    || has_windows
+                    || has_order_exprs))
+    });
 
     // `ORDER BY v <-> '[…]' LIMIT k` over one table: the scan is told the
     // key and how many rows the statement can use, and its workers leave
@@ -31049,6 +31081,11 @@ async fn execute_query_rows_body(
             nearest_keep.clone(),
         )
     });
+    // Neither with a scan that may be made again.
+    let stream = stream.filter(|_| knn_retry.is_none() && nearest_keep.is_none());
+    if let Some(stream) = &stream {
+        stream.arm(scan_shape.is_some());
+    }
     {
         let mut scanned = crate::core::vector::nearest_scope(nearest_keep, crate::core::row::shaped::scope(scan_shape, source
             .query_bytes_reporting(
@@ -31070,6 +31107,9 @@ async fn execute_query_rows_body(
                 tx,
             )))
             .await;
+        if let Some(stream) = &stream {
+            stream.disarm();
+        }
         if let Some((query_fetch, requested_fetch, order_by, keep)) = knn_retry {
             let short = |cap: usize| matches!(&scanned, Ok((rows, _)) if crate::core::row::row::serialized_rows(rows).take(cap).count() < cap);
             if let Some((exact_where, cap)) = &knn_exact {

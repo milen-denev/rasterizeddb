@@ -106,6 +106,8 @@ mod vector_arith_tests;
 #[cfg(test)]
 mod engine_bug_tests;
 #[cfg(test)]
+mod result_stream_tests;
+#[cfg(test)]
 mod correlated_subquery_tests;
 #[cfg(test)]
 mod direct_fill_tests;
@@ -167,6 +169,7 @@ pub(crate) mod proxied;
 pub fn set_frontend_upstream(gateway: String) -> Result<(), String> {
     proxied::set_upstream(gateway)
 }
+mod result_stream;
 mod wire_out;
 
 pub(crate) use native_session::{NativeSession, NativeTemplate, NativeTextStep, begins_with_data_verb as native_begins_with_data_verb};
@@ -11192,7 +11195,22 @@ where
     let resp = match state.current_tx() {
         Some(tx) => {
             let purpose = QueryPurpose::PreparedRows(run.rows);
-            crate::core::rql::executor::execute_in_txn(purpose, database.clone(), tx).await
+            let rows = result_stream::stream_for(state, &purpose);
+            let read = crate::core::rql::executor::execute_in_txn(purpose, database.clone(), tx);
+            match rows {
+                None => read.await,
+                Some(rows) => {
+                    let under = result_stream::Description {
+                        fields: run.fields.as_deref().map(std::borrow::Cow::Borrowed),
+                        scales: run.scales.as_deref().map(std::borrow::Cow::Borrowed),
+                        of: None,
+                    };
+                    match Box::pin(result_stream::run(database, state, stream, stmt, rows, read, under, result_formats, omit_description)).await? {
+                        result_stream::Ended::Unsent(answer) => answer,
+                        result_stream::Ended::Answered => return Ok(()),
+                    }
+                }
+            }
         }
         // Inside an autocommit transaction even though it writes nothing: the
         // in-place overwrite gate sees readers only in `running`, so a read
@@ -11213,8 +11231,23 @@ where
                 }
                 None => {
                     let purpose = QueryPurpose::PreparedRows(run.rows);
-                    crate::core::rql::executor::execute_with_sync(purpose, database.clone(), state.synchronous_commit())
-                        .await
+                    let rows = result_stream::stream_for(state, &purpose);
+                    let read =
+                        crate::core::rql::executor::execute_with_sync(purpose, database.clone(), state.synchronous_commit());
+                    match rows {
+                        None => read.await,
+                        Some(rows) => {
+                            let under = result_stream::Description {
+                                fields: run.fields.as_deref().map(std::borrow::Cow::Borrowed),
+                                scales: run.scales.as_deref().map(std::borrow::Cow::Borrowed),
+                                of: None,
+                            };
+                            match Box::pin(result_stream::run(database, state, stream, stmt, rows, read, under, result_formats, omit_description)).await? {
+                                result_stream::Ended::Unsent(answer) => answer,
+                                result_stream::Ended::Answered => return Ok(()),
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -14069,16 +14102,35 @@ where
                 None => privilege_statements::broker_statement(database, state, sql).await,
             }
         }
-        Some(tx) => {
-            crate::core::rql::executor::execute_in_txn(purpose_exec, database.clone(), tx).await
-        }
-        None => {
-            crate::core::rql::executor::execute_with_sync(
-                purpose_exec,
-                database.clone(),
-                state.synchronous_commit(),
-            )
-            .await
+        tx => {
+            let rows = result_stream::stream_for(state, &purpose_exec);
+            let wait = state.synchronous_commit();
+            let read = async {
+                match tx {
+                    Some(tx) => crate::core::rql::executor::execute_in_txn(purpose_exec, database.clone(), tx).await,
+                    None => crate::core::rql::executor::execute_with_sync(purpose_exec, database.clone(), wait).await,
+                }
+            };
+            match rows {
+                None => read.await,
+                Some(rows) => {
+                    let under = result_stream::Description {
+                        fields: select_fields.as_deref().map(std::borrow::Cow::Borrowed),
+                        scales: select_scales.as_deref().map(std::borrow::Cow::Borrowed),
+                        of: Some((&purpose, shape_epoch_before)),
+                    };
+                    match Box::pin(result_stream::run(database, state, stream, stmt, rows, read, under, result_formats, omit_description)).await? {
+                        result_stream::Ended::Unsent(answer) => answer,
+                        // Learned only from a description still good.
+                        result_stream::Ended::Answered => {
+                            if database.shape_epoch() == shape_epoch_before {
+                                crate::core::rql::prepared::note_description(&select_fields, &select_scales);
+                            }
+                            return Ok(());
+                        }
+                    }
+                }
+            }
         }
     };
     // The result is built and the statement holds its locks: a table that
@@ -20017,6 +20069,23 @@ where
         send_row_description(stream, col_meta, result_formats).await?;
     }
 
+    send_serialized_rows(stream, col_meta, scales, rows_bytes, result_formats).await?;
+    send_command_complete(stream, command_tag).await?;
+    Ok(())
+}
+
+/// The DataRows of [`send_serialized_query_result`], under `col_meta`.
+async fn send_serialized_rows<S>(
+    stream: &mut S,
+    col_meta: &[(String, DbType)],
+    scales: Option<&[u32]>,
+    rows_bytes: &[u8],
+    result_formats: &[i16],
+) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    let invalid = |e: io::Error| io::Error::new(io::ErrorKind::InvalidData, e.to_string());
     // Planned from the first row; every row is still checked against it.
     let fixed_shape = crate::core::row::row::serialized_rows(rows_bytes)
         .next()
@@ -20080,8 +20149,6 @@ where
     if !frame.is_empty() {
         stream.write_all(&frame).await?;
     }
-
-    send_command_complete(stream, command_tag).await?;
     Ok(())
 }
 
