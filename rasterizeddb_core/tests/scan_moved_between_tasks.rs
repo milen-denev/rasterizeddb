@@ -21,8 +21,9 @@ use rclite::Arc;
 
 const ROWS: usize = 40_000;
 const ROUNDS: u64 = 12;
-/// Far past what a scan of [`ROWS`] takes on a busy machine.
-const ANSWER_LIMIT: Duration = Duration::from_secs(20);
+/// Far past what a scan of [`ROWS`], or the rewrite an `ADD COLUMN` is,
+/// takes on a busy machine (9 s for the rewrite in a debug build).
+const ANSWER_LIMIT: Duration = Duration::from_secs(60);
 const SCAN: &str = "SELECT id FROM t WHERE upper(s) LIKE '%ZZ%'";
 
 struct Server {
