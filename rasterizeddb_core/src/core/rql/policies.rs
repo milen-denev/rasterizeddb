@@ -481,6 +481,100 @@ pub(crate) fn renamed_outside(expr: String, alias: &str, table: &str) -> String 
     if folded == bare { renamed } else { requalified(renamed, &folded, &to) }
 }
 
+/// `sql`, a statement held to policies, with the commas of each `FROM` list
+/// that holds a derived table as `CROSS JOIN`s, `None` when it has none: a
+/// relation under a policy is a derived table now. One before a comma kept
+/// that comma, and `EXISTS (SELECT 1 FROM tb, free WHERE …)` held of every
+/// row; one after it was refused.
+///
+/// `Err` for such a list with a `RIGHT` or `FULL JOIN` in it: a comma binds
+/// looser than a join, so `a, b RIGHT JOIN c` is not `(a x b) RIGHT JOIN c`.
+pub(crate) fn comma_joins(sql: &str) -> Result<Option<String>, String> {
+    use crate::core::rql::lock_set::{is_kw, tokens_spanned, Tok};
+    const ENDS: [&str; 14] = [
+        "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "WINDOW", "UNION", "INTERSECT", "EXCEPT",
+        "RETURNING", "SELECT",
+    ];
+    if !sql.contains(',') {
+        return Ok(None);
+    }
+    let (toks, spans) = tokens_spanned(sql);
+    let is = |i: usize, word: &str| toks.get(i).is_some_and(|t| is_kw(t, word));
+    let open = |i: usize| toks.get(i) == Some(&Tok::Punct('('));
+    let mut commas: Vec<usize> = Vec::new();
+    // For each open bracket, whether a SELECT there still waits for its FROM.
+    let mut waiting = vec![false];
+    for at in 0..toks.len() {
+        match &toks[at] {
+            Tok::Punct('(') => waiting.push(false),
+            Tok::Punct(')') if waiting.len() > 1 => {
+                waiting.pop();
+            }
+            Tok::Punct(';') => waiting = vec![false],
+            t if is_kw(t, "SELECT") => *waiting.last_mut().expect("never empty") = true,
+            t if is_kw(t, "FROM") && *waiting.last().expect("never empty") && !(at > 0 && is(at - 1, "DISTINCT")) => {
+                *waiting.last_mut().expect("never empty") = false;
+                let (mut depth, mut derived, mut outer) = (0usize, false, false);
+                let mut here: Vec<usize> = Vec::new();
+                let mut i = at + 1;
+                while i < toks.len() {
+                    match &toks[i] {
+                        Tok::Punct('(') => {
+                            derived |= depth == 0 && is(i + 1, "SELECT") && (i == at + 1 || toks[i - 1] == Tok::Punct(',') || is(i - 1, "JOIN"));
+                            depth += 1;
+                        }
+                        Tok::Punct(')') if depth == 0 => break,
+                        Tok::Punct(')') => depth -= 1,
+                        _ if depth > 0 => {}
+                        Tok::Punct(';') => break,
+                        Tok::Punct(',') => here.push(i),
+                        t if ENDS.iter().any(|w| is_kw(t, w)) || (is_kw(t, "ON") && is(i + 1, "CONFLICT")) => break,
+                        t if is_kw(t, "RIGHT") || is_kw(t, "FULL") => outer |= is(i + 1, "JOIN") || is(i + 1, "OUTER"),
+                        _ => {}
+                    }
+                    i += 1;
+                }
+                if !derived || here.is_empty() {
+                    continue;
+                }
+                if outer {
+                    return Err("a RIGHT or FULL JOIN beside a comma in FROM is not supported over a table with row-level \
+                                security policies: write the comma as a CROSS JOIN after it"
+                        .to_string());
+                }
+                // Not before a function's rows, a LATERAL or a bracketed join.
+                commas.extend(here.into_iter().filter(|c| {
+                    let mut next = c + 1;
+                    if open(next) {
+                        return is(next + 1, "SELECT");
+                    }
+                    if is(next, "LATERAL") || is(next, "ROWS") && is(next + 1, "FROM") {
+                        return false;
+                    }
+                    while toks.get(next + 1) == Some(&Tok::Punct('.')) {
+                        next += 2;
+                    }
+                    !open(next + 1)
+                }));
+            }
+            _ => {}
+        }
+    }
+    if commas.is_empty() {
+        return Ok(None);
+    }
+    commas.sort_unstable();
+    let mut out = String::with_capacity(sql.len() + commas.len() * 12);
+    let mut copied = 0;
+    for c in commas {
+        out.push_str(&sql[copied..spans[c].start]);
+        out.push_str(" CROSS JOIN ");
+        copied = spans[c].end;
+    }
+    out.push_str(&sql[copied..]);
+    Ok(Some(out))
+}
+
 /// The queries inside the expression `pred` whose FROM gives a relation, a
 /// derived table or a function the name `name`, as tokens.
 fn names_bound(

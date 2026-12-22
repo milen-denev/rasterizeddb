@@ -5360,12 +5360,10 @@ async fn held_to_policies(
     } else {
         text
     };
-    // A relation of a comma join, now a derived table: `FROM a, (SELECT …) b`
-    // is read as a client's is, joined to those before it.
-    let joined = if crate::core::sql_scan::starts_with_keyword(&text, "SELECT") {
-        crate::core::rql::subquery::comma_derived_tables(&text)
-    } else {
-        None
+    // A relation of a comma join is a derived table now.
+    let joined = match policies::comma_joins(&text) {
+        Ok(joined) => joined,
+        Err(message) => return Ok(Err(("0A000".to_string(), message))),
     };
     applied.text = Some(joined.unwrap_or(text));
     Ok(Ok(applied))

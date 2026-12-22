@@ -624,21 +624,8 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             }
             // The parent's sequences number every partition's rows: a
             // partition made from the recipe has sequences of its own.
-            for default in loaded.schema.defaults.iter().filter(|d| !d.is_deleted) {
+            for default in loaded.schema.defaults.iter().filter(|d| !d.is_deleted && d.identity.is_none()) {
                 if !crate::core::sql_scan::contains_ignore_ascii_case(&default.expression, b"nextval") {
-                    continue;
-                }
-                if let Some(kind) = default.identity {
-                    use crate::core::rql::column_default::IdentityKind;
-                    let Some(sequence) = crate::core::rql::sequence::parse_nextval(&default.expression) else { continue };
-                    let column = format!("ALTER TABLE {} ALTER COLUMN {}", quote_ident(&name), quote_ident(&default.column));
-                    let kind = match kind {
-                        IdentityKind::Always => "ALWAYS",
-                        IdentityKind::ByDefault => "BY DEFAULT",
-                    };
-                    step!(run_plain(database, state, &format!("{column} DROP IDENTITY"), true).await?);
-                    let sql = format!("{column} ADD GENERATED {kind} AS IDENTITY (SEQUENCE NAME {})", quote_ident(&sequence));
-                    step!(run_plain(database, state, &sql, true).await?);
                     continue;
                 }
                 let sql = format!(

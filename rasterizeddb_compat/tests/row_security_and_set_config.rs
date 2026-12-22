@@ -397,10 +397,18 @@ async fn a_comma_join_and_a_null_boolean_under_policies() {
         ("SELECT f.id * 10 + b.id FROM free f, tb b WHERE f.id = 2 ORDER BY 1", "21 23"),
         ("SELECT count(*) FROM ta, tb", "4"),
         ("SELECT count(*) FROM ta WHERE EXISTS (SELECT 1 FROM tb, free WHERE tb.id = free.id AND tb.id = ta.id)", "1"),
+        ("SELECT count(*) FROM ta WHERE NOT EXISTS (SELECT 1 FROM tb, free WHERE tb.id = free.id AND tb.id = ta.id)", "1"),
+        ("SELECT id FROM ta WHERE id IN (SELECT tb.id FROM tb, free WHERE tb.id = free.id)", "1"),
+        ("SELECT f.id * 10 + b.id FROM free f LEFT JOIN ta a ON a.id = f.id, tb b ORDER BY 1", "11 13 21 23"),
+        ("WITH q AS (SELECT a.id * 10 + b.id AS n FROM ta a, tb b) SELECT n FROM q ORDER BY 1", "11 13 31 33"),
+        ("SELECT f.id * 10 + a.id FROM free f, ta a JOIN tb b ON a.id = b.id ORDER BY 1", "11 13 21 23"),
         ("UPDATE r2 SET x = 1 WHERE id = 1 RETURNING id", "1"),
         ("INSERT INTO r2 VALUES (9, 1, NULL) RETURNING id", "9"),
         ("SELECT id FROM r2 ORDER BY 1", "1 9"),
     ] {
         assert_eq!(rows(&c, sql).await, expected, "{sql}");
     }
+    // Not `(ta x tb) RIGHT JOIN free`, as it would be read.
+    let refused = c.simple_query("SELECT a.id FROM ta a, tb b RIGHT JOIN free f ON f.id = b.id").await.expect_err("RIGHT JOIN");
+    assert_eq!(refused.code().map(|code| code.code()), Some("0A000"));
 }

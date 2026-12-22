@@ -275,7 +275,7 @@ async fn conditions_beside_an_or_and_inside_a_case() {
         ("delete from d using o where d.s = 'q' and (o.g or d.b = 1) and o.id = d.a", "select id, b from d order by 1", &["2|1", "3|0", "4|1"]),
         // A condition that another one guards from an error is not computed
         // for the rows that one rules out.
-        ("update d set b = 7 from o where d.a = o.id or d.b = 1 and o.t = 'q' and o.note::int > 5 and o.id = 9", "select id, b from d order by 1", &["1|7", "2|7", "3|7", "4|1"]),
+        ("update d set b = 7 from o where d.a = o.id or d.b = 1 and o.id = 9 and o.note::int > 5", "select id, b from d order by 1", &["1|7", "2|7", "3|7", "4|1"]),
         ("update d set b = 7 from o where d.a = o.id or d.b = 1\n and\n o.g", "select id, b from d order by 1", &["1|7", "2|7", "3|7", "4|7"]),
         ("update d set b = 7 from o where (d.a = o.id)or(d.b = 1 and(o.g))", "select id, b from d order by 1", &["1|7", "2|7", "3|7", "4|7"]),
         ("merge into d using o on case when d.a = o.id then true else false end when matched and case when o.x = 1 then true else false end then update set b = 7 when matched then delete", "select id, b from d order by 1", &["1|7", "3|7", "4|1"]),
@@ -299,6 +299,58 @@ async fn conditions_beside_an_or_and_inside_a_case() {
             }
         }
         tx.rollback().await.expect("rollback");
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A joined write with a subquery over a table that has columns of the
+/// target's names: its recheck read the target's as that table's, held of no
+/// row, and the write passed them all over without an error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joined_write_with_a_correlated_subquery() {
+    let server = TestServer::start().await.expect("server should start");
+    let pool = server.connect_sqlx().await.expect("should connect");
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT, tenant INT)",
+        "INSERT INTO t SELECT g::int, 0, (g % 3)::int FROM generate_series(1, 300) AS g",
+        "CREATE TABLE c (id INT PRIMARY KEY, pat TEXT, n TEXT, m INT)",
+        "INSERT INTO c SELECT id, '(', 'select', 1 FROM t",
+        "CREATE TABLE hold (id INT PRIMARY KEY, tenant INT, v INT)",
+        "INSERT INTO hold VALUES (1, 0, 7), (2, 5, 7), (3, 0, 1)",
+        "CREATE TABLE m (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO m VALUES (1, 0), (2, 7)",
+    ] {
+        sqlx::raw_sql(sql).execute(&pool).await.expect(sql);
+    }
+    let mut wrong = Vec::new();
+    // As PostgreSQL 18 answers.
+    for (condition, expected) in [
+        ("a.id NOT IN (SELECT id FROM hold WHERE tenant = a.tenant)", 299),
+        ("a.id IN (SELECT id FROM hold WHERE tenant = a.tenant)", 1),
+        ("NOT EXISTS (SELECT 1 FROM hold WHERE hold.id = a.id)", 297),
+        ("EXISTS (SELECT 1 FROM hold WHERE hold.id = a.id AND hold.tenant = a.tenant)", 1),
+        ("EXISTS (SELECT 1 FROM t b WHERE b.tenant = a.tenant AND b.id = a.id)", 300),
+        ("a.v = (SELECT m.v FROM m WHERE m.id = a.id)", 1),
+        ("a.id NOT IN (SELECT id FROM hold) AND c.n = 'select'", 297),
+        ("(a.id = 5 OR a.id IN (SELECT id FROM hold WHERE tenant = 0))", 3),
+        // A pattern or a zone that is no constant is not read for the rows
+        // another condition rules out.
+        ("(a.v = 0 OR a.id = 1 AND c.m < 0 AND c.n ~ c.pat)", 300),
+        ("(a.id = 5 OR a.v = 0 AND c.n LIKE 'sel%' AND c.m = 1)", 300),
+        ("(a.id = 5 OR a.v = 0 AND c.n ~* '^SEL' AND c.m = 1)", 300),
+    ] {
+        for sql in [
+            format!("UPDATE t a SET v = 1 FROM c WHERE a.id = c.id AND {condition}"),
+            format!("DELETE FROM t a USING c WHERE a.id = c.id AND {condition}"),
+        ] {
+            let mut tx = pool.begin().await.expect("begin");
+            match sqlx::raw_sql(sqlx::AssertSqlSafe(sql.as_str())).execute(&mut *tx).await {
+                Ok(done) if done.rows_affected() == expected => {}
+                Ok(done) => wrong.push(format!("{sql}: {}, not {expected}", done.rows_affected())),
+                Err(e) => wrong.push(format!("{sql}: {e}")),
+            }
+            tx.rollback().await.expect("rollback");
+        }
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

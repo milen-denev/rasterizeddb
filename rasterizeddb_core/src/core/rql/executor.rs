@@ -9951,7 +9951,7 @@ async fn delete_using_join(
     let recheck = terms
         .filter(|t| !t.is_empty())
         .map(|terms| pad_varying_beside_padded(terms, table, target_alias, source_clause, database));
-    let (recheck_text, recheck_refs) = recheck_of(recheck, target_alias, &target_columns, source_clause, database);
+    let (recheck_text, recheck_refs) = recheck_of(recheck, table, target_alias, &target_columns, source_clause, database);
     let mut projection: Vec<String> = key.names().map(|k| format!("{}.{}", target_alias, k)).collect();
     projection.extend(recheck_refs.iter().map(|r| r.value.clone()));
     let joined_returning = returning.and_then(|r| JoinedReturning::of(r.trim(), source_clause, database));
@@ -10015,7 +10015,7 @@ async fn delete_using_join(
                         .ok_or_else(|| "a joined value cannot be written back".to_string())?;
                     bindings.push((reference.written.clone(), reference.typed(literal, &carried.column_type)));
                 }
-                Some(substitute_outer_refs(&strip_qualifier(text, target_alias), &bindings))
+                Some(substitute_outer_refs(text, &bindings))
             }
             None => None,
         };
@@ -10242,7 +10242,7 @@ async fn update_from_join(
     let recheck = terms
         .filter(|t| !t.is_empty())
         .map(|terms| pad_varying_beside_padded(terms, table, target_alias, source_clause, database));
-    let (recheck_text, recheck_refs) = recheck_of(recheck, target_alias, &target_columns, source_clause, database);
+    let (recheck_text, recheck_refs) = recheck_of(recheck, table, target_alias, &target_columns, source_clause, database);
     projection.extend(recheck_refs.iter().map(|r| r.value.clone()));
     let joined_returning = returning.and_then(|r| JoinedReturning::of(r.trim(), source_clause, database));
     let returning_at = projection.len();
@@ -10430,7 +10430,7 @@ async fn update_from_join(
                     let at = recheck_at + offset;
                     bindings.push((reference.written.clone(), reference.typed(literal_at(at)?, &row.columns[at].column_type)));
                 }
-                Some(substitute_outer_refs(&strip_qualifier(text, target_alias), &bindings))
+                Some(substitute_outer_refs(text, &bindings))
             }
             None => None,
         };
@@ -10623,12 +10623,33 @@ fn shared_terms(
     let Some(terms) = terms else { return (None, None) };
     let sources = source_aliases(source_clause);
     let (shared, own): (Vec<String>, Vec<String>) = terms.into_iter().partition(|term| {
-        crate::core::rql::join::find_keyword(term, "SELECT", 0).is_some()
+        holds_query(term)
             && !sources.iter().any(|s| crate::core::rql::policies::reads_from_outside(term, s))
     });
     let shared: Vec<String> =
         shared.into_iter().map(|term| crate::core::rql::policies::renamed_outside(term, target_alias, table)).collect();
     (Some(own), (!shared.is_empty()).then(|| shared.join(" AND ")))
+}
+
+/// Whether `condition` holds a query, at any depth of brackets: the word
+/// `SELECT` outside quotes.
+fn holds_query(condition: &str) -> bool {
+    use crate::core::rql::lock_set::{is_kw, tokens_spanned};
+    crate::core::rql::statement_snapshot::mentions_select(condition)
+        && tokens_spanned(condition).0.iter().any(|t| is_kw(t, "SELECT"))
+}
+
+/// `term`, a condition of a joined write's recheck, as one on the target
+/// alone. Its alias goes, but not where the term holds a query: bare, the
+/// target's `a.id` in `a.id NOT IN (SELECT id FROM h WHERE h.t = a.t)` is
+/// a column of the query's own table where that has one of the name, and the
+/// recheck held of no row. There it is read by the table's name.
+fn on_the_target(term: String, table: &str, target_alias: &str) -> String {
+    if holds_query(&term) {
+        crate::core::rql::policies::renamed_outside(term, target_alias, table)
+    } else {
+        strip_qualifier(&term, target_alias)
+    }
 }
 
 /// A `RETURNING` list that reads columns of the joined source (`DELETE FROM
@@ -11296,6 +11317,7 @@ impl RecheckRef {
 /// in it stands for: a value the join carries out for each row.
 fn recheck_of(
     terms: Option<Vec<String>>,
+    table: &str,
     target_alias: &str,
     target_columns: &[String],
     source_clause: &str,
@@ -11303,7 +11325,10 @@ fn recheck_of(
 ) -> (Option<String>, Vec<RecheckRef>) {
     let Some(terms) = terms else { return (None, Vec::new()) };
     let mut parts: Vec<String> = Vec::new();
-    let terms: Vec<String> = terms.iter().map(|t| source_parts(t, target_alias, target_columns, &mut parts)).collect();
+    let terms: Vec<String> = terms
+        .iter()
+        .map(|t| on_the_target(source_parts(t, target_alias, target_columns, &mut parts), table, target_alias))
+        .collect();
     let text = crate::core::rql::join::all_of(&terms);
     let mut refs: Vec<RecheckRef> = qualified_refs(&text, &source_aliases(source_clause))
         .into_iter()
@@ -11338,7 +11363,7 @@ fn source_parts(term: &str, target_alias: &str, target_columns: &[String], parts
                     return source_parts(part, target_alias, target_columns, parts);
                 }
                 if reads_the_target(alone, target_alias, target_columns)
-                    || crate::core::rql::join::find_keyword(alone, "SELECT", 0).is_some()
+                    || holds_query(alone)
                 {
                     return part.clone();
                 }
@@ -11365,8 +11390,12 @@ fn source_parts(term: &str, target_alias: &str, target_columns: &[String], parts
 }
 
 /// Whether computing `condition` can raise an error, or answers anew each
-/// time: anything with a cast, arithmetic or a call in it, by its text.
+/// time: anything with a cast, arithmetic, a call or a pattern that is no
+/// constant in it, by its text.
 fn may_fail(condition: &str) -> bool {
+    // A constant pattern or zone is wrong for every row or none.
+    const PATTERNS: [&str; 5] = ["LIKE", "ILIKE", "TO", "ZONE", "ESCAPE"];
+    let constant = |after: usize| condition[after..].trim_start().starts_with('\'');
     const NO_CALL: [&str; 8] = ["NOW", "ANY", "ALL", "SOME", "IN", "AND", "OR", "NOT"];
     let bytes = condition.as_bytes();
     let mut i = 0usize;
@@ -11377,6 +11406,16 @@ fn may_fail(condition: &str) -> bool {
                 while i < bytes.len() && bytes[i] != quote {
                     i += 1;
                 }
+            }
+            b'~' if !constant(if bytes.get(i + 1) == Some(&b'*') { i + 2 } else { i + 1 }) => return true,
+            b'~' if bytes.get(i + 1) == Some(&b'*') => i += 1,
+            c if c.is_ascii_alphabetic() && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'.') || !bytes[i - 1].is_ascii())) => {
+                let end = bytes[i..].iter().position(|b| !(b.is_ascii_alphanumeric() || *b == b'_')).map_or(bytes.len(), |n| i + n);
+                if PATTERNS.iter().any(|w| w.eq_ignore_ascii_case(&condition[i..end])) && !constant(end) {
+                    return true;
+                }
+                i = end;
+                continue;
             }
             b'/' | b'%' | b'+' | b'*' | b'^' => return true,
             b'-' if bytes.get(i + 1) != Some(&b'>') => return true,
@@ -19863,11 +19902,22 @@ async fn raise_sequences(
         {
             continue;
         }
-        let relation = database.relation_for(&table, owner(), TableMode::AccessShare).await?;
-        done.extend(Box::pin(seed_from(database, &table, relation.as_ref(), tx)).await?);
+        // Locked only while it is read: kept to the end of the transaction,
+        // the lock held up every DDL on the other partitions. A lock the
+        // statement has already stays its own.
+        let owner = owner();
+        let locks = database.row_locks.table_locks();
+        let key = database.lock_key(&table);
+        let kept = owner.is_none_or(|o| locks.holds(o.owner, &key).contains(TableMode::AccessShare));
+        let relation = database.relation_for_check(&table, owner, TableMode::AccessShare).await?;
+        let read = Box::pin(seed_from(database, &table, relation.as_ref(), names, tx)).await;
+        if let Some(o) = owner.filter(|_| !kept) {
+            locks.release_mode(o.owner, &key, TableMode::AccessShare);
+        }
+        done.extend(read?);
     }
     if let Some((table, target)) = own {
-        done.extend(Box::pin(seed_from(database, table, Some(target), tx)).await?);
+        done.extend(Box::pin(seed_from(database, table, Some(target), names, tx)).await?);
     }
     for (name, table) in done {
         sequence::mark_floored(database.id, &name, &table);
@@ -19896,13 +19946,15 @@ pub(crate) async fn ready_sequence(database: &Arc<Database>, name: &str, tx: Opt
     Ok(())
 }
 
-/// [`seed_sequences`] for the rows of one table: the counters it raised, each
+/// [`seed_sequences`] for the rows of one table and the counters `names`,
+/// whose every reader is read with it: the counters it raised, each
 /// with the table's name, for the caller to mark
 /// ([`crate::core::rql::sequence::mark_floored`]).
 async fn seed_from(
     database: &Arc<Database>,
     table_name: &str,
     target: Option<&crate::core::database::Relation>,
+    names: &[String],
     tx: TxId,
 ) -> Result<Vec<(String, String)>, String> {
     let (table, partitioned) = match target {
@@ -19924,7 +19976,8 @@ async fn seed_from(
         let Some(name) = crate::core::rql::sequence::parse_nextval(expression) else {
             continue;
         };
-        if !crate::core::rql::sequence::is_floored(database.id, &name, table_name)
+        if names.iter().any(|n| n.eq_ignore_ascii_case(&name))
+            && !crate::core::rql::sequence::is_floored(database.id, &name, table_name)
             && !crate::core::rql::sequence::restarted_by(database.id, &name, tx)
         {
             wanted.push((name, field.clone()));
@@ -23696,7 +23749,7 @@ async fn execute_alter_table_action(
             // arm, reported done and doing nothing, so a restored identity
             // column had no default and every insert failed NOT NULL.
             if first == "ADD" {
-                return match add_identity(&plan.table_name, &schema, &field, detail[3..].trim(), &sequences_named_elsewhere(&database, &plan.table_name)) {
+                return match add_identity(&plan.table_name, &schema, &field, detail[3..].trim()) {
                     Ok(entry) => match database
                         .reload_with(&plan.table_name, |old| async move {
                             crate::core::rql::column_default::append(old.io_schema.clone(), &entry)
@@ -23858,43 +23911,28 @@ async fn execute_alter_table_action(
 /// its kind, after PostgreSQL's checks in its words. The sequence options
 /// are those `CREATE TABLE` accepts, plus `SEQUENCE NAME` when it names that
 /// sequence (`pg_dump` always writes it): this engine names an identity
-/// column's sequence itself. Or one in `elsewhere`, those other tables'
-/// columns count on, which it then shares.
+/// column's sequence itself.
 fn add_identity(
     table: &str,
     schema: &crate::core::row::schema::TableSchema,
     field: &crate::core::row::schema::SchemaField,
     clause: &str,
-    elsewhere: &std::collections::HashSet<String>,
 ) -> Result<crate::core::rql::column_default::ColumnDefault, String> {
     use crate::core::rql::{column_default, sequence};
-    let mut expected = sequence::sequence_name(table, &field.name);
+    let expected = sequence::sequence_name(table, &field.name);
     // `SEQUENCE NAME n` out of the options, checked against the name here.
     let mut clause = clause.to_string();
     if let Some(open) = clause.find('(')
         && let Some(close) = crate::core::sql_scan::matching_close(&clause, open)
     {
-        // A quoted name is one word, whatever is in it.
-        let mut quoted = false;
-        let options: String = clause[open + 1..close]
-            .chars()
-            .map(|c| {
-                quoted ^= c == '"';
-                if quoted && c == ' ' { '\u{1}' } else { c }
-            })
-            .collect();
+        let options = clause[open + 1..close].to_string();
         let words: Vec<&str> = options.split_whitespace().collect();
         if let Some(at) = words
             .windows(2)
             .position(|w| w[0].eq_ignore_ascii_case("SEQUENCE") && w[1].eq_ignore_ascii_case("NAME"))
         {
             let named = words.get(at + 2).ok_or("SEQUENCE NAME names no sequence")?;
-            let of = sequence::sequence_name_of(&named.replace('\u{1}', " "));
-            // Another table's column counts on it: a partition's identity
-            // column shares its parent's sequence.
-            if elsewhere.contains(&of) {
-                expected = of;
-            } else if of != expected {
+            if sequence::sequence_name_of(named) != expected {
                 return Err(format!(
                     "identity option SEQUENCE NAME {named} is not supported: the sequence of identity column \
                      \"{}\" of table \"{table}\" is named {expected}",
