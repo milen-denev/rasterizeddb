@@ -39,7 +39,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     if studio.schema.tables.is_empty() {
         return super::framed(
             "SCHEMA MAP",
-            Some(super::small_button("RELOAD", Some(Message::SchemaRelayout))),
+            Some(super::small_button("REFRESH   F5", Some(Message::SchemaRelayout))),
             container(
                 text("Nothing to draw — this database has no tables.")
                     .size(13)
@@ -76,9 +76,11 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         text("dashed: DEFERRABLE, checked at COMMIT").size(11).color(theme::TEXT_FAINT),
         Space::new().width(Fill),
         text(format!(
-            "{} tables · {} relationships",
+            "{} table{} · {} relationship{}",
             studio.schema.tables.len(),
-            studio.schema.edges.len()
+            if studio.schema.tables.len() == 1 { "" } else { "s" },
+            studio.schema.edges.len(),
+            if studio.schema.edges.len() == 1 { "" } else { "s" }
         ))
         .size(11)
         .font(theme::MONO)
@@ -125,7 +127,8 @@ pub fn layout(graph: &mut SchemaGraph) {
     // Group by depth, then stack each column, tallest column centred against
     // the others so the picture does not sit against the top edge.
     let mut columns: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (index, node) in graph.tables.iter().enumerate() {
+    let alone = unrelated(graph);
+    for (index, node) in graph.tables.iter().enumerate().filter(|(index, _)| !alone.contains(index)) {
         columns.entry(*depths.get(&node.name).unwrap_or(&0)).or_default().push(index);
     }
 
@@ -153,6 +156,34 @@ pub fn layout(graph: &mut SchemaGraph) {
             y += node.height() + ROW_GAP;
         }
     }
+
+    // Side by side under the rest, each in the column that is shortest so far.
+    let top = if tallest > 0.0 { MARGIN + tallest } else { MARGIN };
+    let mut ends = [top; ALONE_ACROSS];
+    for index in alone {
+        let column = (0..ALONE_ACROSS).fold(0, |least, c| if ends[c] < ends[least] { c } else { least });
+        let node = &mut graph.tables[index];
+        node.x = MARGIN + column as f32 * COLUMN_GAP;
+        node.y = ends[column];
+        ends[column] += node.height() + ROW_GAP;
+    }
+}
+
+/// Columns the tables without a relationship are spread over.
+const ALONE_ACROSS: usize = 4;
+
+/// The tables no relationship names, by name; empty while they are few enough
+/// to stand in the first column.
+fn unrelated(graph: &SchemaGraph) -> Vec<usize> {
+    let related: HashSet<&str> =
+        graph.edges.iter().flat_map(|e| [e.from_table.as_str(), e.to_table.as_str()]).collect();
+    let mut alone: Vec<usize> =
+        (0..graph.tables.len()).filter(|i| !related.contains(graph.tables[*i].name.as_str())).collect();
+    if alone.len() <= 4 {
+        return Vec::new();
+    }
+    alone.sort_by(|a, b| graph.tables[*a].name.cmp(&graph.tables[*b].name));
+    alone
 }
 
 /// How many references deep each table is.
@@ -289,6 +320,10 @@ impl canvas::Program<Message> for Map<'_> {
             frame.translate(self.pan);
             frame.scale(self.zoom);
 
+            let seen = Rectangle::new(
+                Point::new(-self.pan.x / self.zoom, -self.pan.y / self.zoom),
+                Size::new(bounds.width / self.zoom, bounds.height / self.zoom),
+            );
             let positions: HashMap<&str, &TableNode> = self
                 .graph
                 .tables
@@ -300,7 +335,7 @@ impl canvas::Program<Message> for Map<'_> {
                 draw_edge(frame, edge, &positions);
             }
             for node in &self.graph.tables {
-                draw_node(frame, node);
+                draw_node(frame, node, seen);
             }
         });
 
@@ -328,7 +363,17 @@ pub struct Interaction {
     dragging: Option<Point>,
 }
 
-fn draw_node(frame: &mut Frame, node: &TableNode) {
+/// Draws one table. `seen` is what of the map is on screen: the software
+/// renderer clips shapes to the canvas but not text, which came out over the
+/// status bar and the sidebar.
+fn draw_node(frame: &mut Frame, node: &TableNode, seen: Rectangle) {
+    let write = |frame: &mut Frame, words: Text| {
+        let at = words.position;
+        let whole = at.y >= seen.y && at.y + f32::from(words.size) * 1.3 <= seen.y + seen.height;
+        if whole && at.x >= seen.x && at.x <= seen.x + seen.width {
+            frame.fill_text(words);
+        }
+    };
     let origin = Point::new(node.x, node.y);
     let size = Size::new(TableNode::WIDTH, node.height());
 
@@ -342,7 +387,7 @@ fn draw_node(frame: &mut Frame, node: &TableNode) {
     frame.fill_rectangle(origin, Size::new(TableNode::WIDTH, TableNode::HEADER), theme::RUST_DIM);
     frame.fill_rectangle(origin, Size::new(3.0, TableNode::HEADER), theme::RUST);
 
-    frame.fill_text(Text {
+    write(frame, Text {
         content: node.name.clone(),
         position: Point::new(node.x + 10.0, node.y + 7.0),
         color: theme::TEXT,
@@ -350,7 +395,7 @@ fn draw_node(frame: &mut Frame, node: &TableNode) {
         font: theme::MONO,
         ..Text::default()
     });
-    frame.fill_text(Text {
+    write(frame, Text {
         content: crate::model::count(node.rows),
         position: Point::new(node.x + TableNode::WIDTH - 8.0, node.y + 8.0),
         color: theme::TEXT_DIM,
@@ -369,7 +414,7 @@ fn draw_node(frame: &mut Frame, node: &TableNode) {
         } else {
             theme::TEXT_DIM
         };
-        frame.fill_text(Text {
+        write(frame, Text {
             content: format!(
                 "{}{}",
                 if column.primary_key { "◆ " } else { "  " },
@@ -381,7 +426,7 @@ fn draw_node(frame: &mut Frame, node: &TableNode) {
             font: theme::MONO,
             ..Text::default()
         });
-        frame.fill_text(Text {
+        write(frame, Text {
             content: short_type(&column.data_type),
             position: Point::new(node.x + TableNode::WIDTH - 8.0, y),
             color: theme::TEXT_FAINT,
@@ -394,7 +439,7 @@ fn draw_node(frame: &mut Frame, node: &TableNode) {
     }
 
     if node.columns.len() > TableNode::MAX_COLUMNS {
-        frame.fill_text(Text {
+        write(frame, Text {
             content: format!("  +{} more", node.columns.len() - TableNode::MAX_COLUMNS),
             position: Point::new(node.x + 8.0, y),
             color: theme::TEXT_FAINT,
@@ -468,14 +513,17 @@ fn short_type(data_type: &str) -> String {
     let head = upper.split(['(', ' ']).next().unwrap_or(&upper);
     let short = match head {
         "CHARACTER" | "TEXT" | "VARCHAR" => "text",
-        "BIGINT" | "INT8" => "i64",
-        "INTEGER" | "INT" | "INT4" => "i32",
-        "SMALLINT" | "INT2" => "i16",
-        "UBIGINT" => "u64",
+        "BIGINT" | "INT8" => "bigint",
+        "INTEGER" | "INT" | "INT4" => "int",
+        "SMALLINT" | "INT2" => "smallint",
+        "UBIGINT" => "ubigint",
         "BOOLEAN" | "BOOL" => "bool",
-        "TIMESTAMPTZ" | "TIMESTAMP" => "time",
-        "NUMERIC" | "DECIMAL" => "num",
-        "DOUBLE" | "REAL" | "FLOAT8" => "f64",
+        "TIMESTAMP" if upper.contains("WITH TIME ZONE") => "timestamptz",
+        "TIMESTAMPTZ" => "timestamptz",
+        "TIMESTAMP" => "timestamp",
+        "NUMERIC" | "DECIMAL" => "numeric",
+        "DOUBLE" | "FLOAT8" => "float8",
+        "REAL" | "FLOAT4" => "real",
         "UUID" => "uuid",
         "JSONB" | "JSON" => "json",
         other => return other.to_ascii_lowercase(),
@@ -546,6 +594,23 @@ mod tests {
         let x = |name: &str| graph.tables.iter().find(|n| n.name == name).unwrap().x;
         assert!(x("users") < x("orders"));
         assert!(x("orders") < x("order_lines"));
+    }
+
+    /// Twenty tables that reference nothing are not one column twenty deep.
+    #[test]
+    fn unrelated_tables_stand_side_by_side() {
+        let mut tables: Vec<TableNode> = (0..20).map(|n| node(&format!("t{n:02}"))).collect();
+        tables.extend([node("users"), node("orders")]);
+        let mut graph = SchemaGraph { tables, edges: vec![edge("orders", "users")] };
+        layout(&mut graph);
+        let at = |name: &str| graph.tables.iter().find(|n| n.name == name).map(|n| (n.x, n.y)).unwrap();
+        assert_eq!(at("t00").1, at("t03").1);
+        assert!(at("t00").0 < at("t01").0 && at("t04").1 > at("t00").1);
+        assert!(at("t00").1 > at("users").1, "below what is related");
+        let mut places: Vec<_> = graph.tables.iter().map(|n| (n.x as i64, n.y as i64)).collect();
+        places.sort();
+        places.dedup();
+        assert_eq!(places.len(), 22, "no two in one place");
     }
 
     /// The same schema must draw the same picture twice, or a refresh

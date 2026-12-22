@@ -23,20 +23,29 @@ install -Dm755 rdb-studio ~/.local/bin/rdb-studio      # the desktop file runs `
 
 ## What it does
 
+The pages are in five groups across the top (DATA, QUERY, MONITOR, OPERATE,
+ADMIN; Ctrl+1 to Ctrl+5), and **Ctrl+K** goes to any page, table or action by a
+part of its name. F1 lists every key. Pages for features only RasterizedDB has
+are not shown for a PostgreSQL profile.
+
 | Screen | What it answers |
 |---|---|
 | **Dashboard** | What is the database *doing*, as a live line per metric, plus where the space is going |
 | **Overview** | Every statistic the server reports, grouped, with the six that matter as tiles |
-| **Tables** | Every table with its sizes and what is holding it — memory, files, S3 — and one table's columns, indexes, partitions and statistics |
+| **Tables** | Every table with its sizes and what is holding it — memory, files, S3 — and one table's columns, indexes, partitions and statistics, with VACUUM and VACUUM FULL |
 | **Schema** | The foreign keys as a layered map, each line anchored at the column it joins; a key checked at COMMIT (`DEFERRABLE`) is dashed |
-| **Data** | A page of rows, editable in place, with insert and delete, a `WHERE` filter, and CSV import |
+| **Analytics** | How each table is kept (rows, columns, or both), what its columns take and why, analytics tables and their options, summaries, settling tables, and `.crdb` files in and out; see [below](#analytics) |
+| **Search** | The `search_text` columns, declaring one, and trying a search over them |
+| **Functions** | The functions, procedures and triggers of the database, their source, and a form for a new one in SQL, PL/pgSQL or JavaScript |
+| **Sessions** | Who is connected, what each is running and for how long, transactions left idle, the locks held and who waits for whom |
+| **Rows** | A page of rows, editable in place, with insert and delete, a `WHERE` filter, and CSV import |
 | **Query** | Several statements at a time, each reporting separately, with timings, a row limit, cancel, notices, completion and a history you can prune; and `hnsw.ef_search` for the editor's session (over the PostgreSQL protocol: native keeps no session setting) |
 | **Activity** | What the *server* has been running, what each cost, how many rows it had to read to answer, and how much of the time went on relations it had to build first |
 | **Bench** | How fast one statement runs: queries per second and end-to-end latency (mean, median, p90/p95/p99/p99.9, min, max) over N connections of its own, with warm-up, simple or prepared protocol, and runs kept side by side to compare |
 | **Backup** | What is stored in S3, whether archiving is healthy, restoring from it, and `VERIFY BACKUP`: the same target restored into a scratch directory, every table read back, and the copy removed |
 | **Branches** | Each branch of a database, making one (now or at a past point), and per branch what a merge would do, then merge, reset, promote or drop |
 | **Storage** | Which directories the database writes into, how full each is, and which one holds each table |
-| **Replication** | Whether it is on, who it is talking to, how far behind they are, whether their data agrees (`REPLICATION CHECK`), and the change-data-capture slots reading the stream, with a drop for an idle one |
+| **Replication** | Whether it is on, who it is talking to, how far behind they are, whether their data agrees (`REPLICATION CHECK`), and the change-data-capture slots reading the stream, with a drop for an idle one, and the publications its consumers subscribe to |
 | **Migrate** | Importing a live PostgreSQL database into this one |
 | **Keys** | RasterizedDB's key/value store: keys scanned a page at a time by pattern, each value read by its type, with its expiry |
 | **Roles** | Who may log in: create a role, set its password, drop it (password hashes are never read) |
@@ -46,6 +55,29 @@ Databases and tables are created and dropped from the sidebar; columns are
 added, renamed, retyped, made (non-)nullable and dropped from the table detail
 pane. A column change is sent as one script — the type and nullability under
 the old name, then the rename — so a refused type change leaves the name alone.
+
+## Analytics
+
+- **Storage** lists every table with its access method, row groups, rows in
+  columns and not yet in columns, column and row file sizes, and bytes per row.
+  Picking one shows each column's size, NULLs and the encodings its chunks
+  chose, and each partition. **KEEP AS** converts it (`ALTER TABLE … SET ACCESS
+  METHOD`), after saying what that means for its keys and updates.
+- **Analytics tables**: `CREATE ANALYTICS TABLE` in the new-table dialog, with
+  every option and the statement as it will be sent; afterwards the options that
+  can change (`retention`, `columnar_after`, `column_only_after`, …), sent as
+  `SET` and `RESET` of what differs, and the background jobs with their last run
+  and last error. A change of the retention is confirmed first: it drops rows.
+- **Summaries**: a form for a continuous materialized view (the bucket, what to
+  group by, the aggregates the server keeps partials of), refresh and drop.
+- **Settling tables**: a new one with its rule, `SETTLE NOW`, and a changed rule,
+  whose PREVIEW counts the rows it would move before anything moves. The server
+  does not give a rule back, so the one in force cannot be shown.
+- **Transfer**: `.crdb` export, drain (which deletes the rows it wrote, in the
+  same transaction) and import, with bytes and rate while it runs. A drain is
+  confirmed first, naming the table and the file. A picked file
+  is described from its header before it is imported. Over the native protocol
+  only; a wire profile says so.
 
 ## Indexes and partitions
 
@@ -164,6 +196,18 @@ rendering an empty table.
 
 Beyond running SQL:
 
+- **Tabs**, each with its own text, results and error. A run that ends after you
+  switched away is filed with the tab it came from.
+- **EXPLAIN** and **ANALYZE** of the statement under the cursor, shown as steps
+  with their figures and a bar for the time each took itself. ANALYZE runs what
+  it explains, so it is refused for a statement that writes.
+- **An error says where.** The SQLSTATE, detail and hint are listed, and GO TO
+  puts the cursor on the place the server named. Where it names none, the
+  console looks for the name in the message and says that it did.
+- **One cell in full**: click it for JSON indented, `bytea` as a hex dump, long
+  text wrapped, or the whole row name by name.
+- **Find** within a result, and a result per statement on its own tab.
+- **Snippets**: statements kept under a name, between sessions.
 - **Run selection** for working through a scratch buffer of several statements.
 - **Format** — clauses onto their own lines, keywords upper-cased. It only ever
   touches bare words: string literals, quoted identifiers and comments are
@@ -173,7 +217,7 @@ Beyond running SQL:
   a `WHERE`, because a skeleton `UPDATE` without one is a whole-table write
   waiting for somebody to press run before finishing the thought.
 - **Open and save `.sql` files** through the desktop's own file chooser, and
-  **copy or export results** as CSV, JSON, Markdown or `INSERT` statements.
+  **copy or export results** as CSV, TSV, JSON, Markdown or `INSERT` statements.
 - **Export the session history** as a runnable script.
 - **A row limit** (1,000 / 10,000 / 100,000 / none; 10,000 by default) on each
   result. Rows past it are counted, not kept — the server drops them over
@@ -209,20 +253,37 @@ stray comma. **Warnings** are the ones the server will run happily:
 Every rule is written to stay quiet when unsure, and none of them ever stops a
 statement from running — the server is the authority.
 
+What does ask first is a statement that destroys: `DROP`, `TRUNCATE`, and an
+`UPDATE` or `DELETE` with no `WHERE`. The dialog shows the statements and can be
+told not to ask again until the connection changes. A statement opened from the history is run at once
+only if it reads; one that writes is put in the editor and left there.
+
 | Keys | Does |
 |---|---|
 | Ctrl+Enter | runs everything |
 | Ctrl+Shift+Enter | runs only the statement the cursor is in |
 | Enter | a new line at the same indentation, one deeper after `(` |
-| Tab / Shift+Tab | indent / unindent — the selected lines, if any |
+| Tab / Shift+Tab | take the marked suggestion, else indent / unindent — the selected lines, if any |
+| Ctrl+E / Ctrl+Shift+E | EXPLAIN / EXPLAIN ANALYZE the statement the cursor is in |
+| Ctrl+T / Ctrl+W / Ctrl+Tab | a new tab / close this one / the next one |
+| Ctrl+Z / Ctrl+Shift+Z or Ctrl+Y | undo / redo, each tab with its own history |
+| Ctrl+Shift+T | reopens the tab closed last |
 | Ctrl+/ | comments the lines out, or back in |
-| Ctrl+Space | completes the table, column or keyword before the cursor; several candidates are listed under the editor |
+| Ctrl+Space | completes the table, column or keyword before the cursor, then marks the next suggestion |
 | Ctrl+Shift+F | formats |
 | Ctrl+S | saves to a `.sql` file |
 
+Suggestions also appear while you type, on the line under the editor: after
+`FROM` the tables, after `alias.` that table's columns, and elsewhere the
+columns of the tables the statement names, then keywords. The arrows move the
+mark, Esc closes the list, and the switch beside it turns this off.
+
 ### Copying and exporting
 
-Every result set can go to the clipboard or to a file, in four shapes. CSV keeps
+Every result set can go to the clipboard or to a file, in five shapes, in the
+order it is on screen and only the rows FIND left there. `INSERT`s name the
+table the statement read, or `table_name` after a join. TSV pastes into a
+spreadsheet's cells. CSV keeps
 the `NULL`/empty-string distinction the way the format allows — an unquoted
 empty field is `NULL`, a quoted one is the empty string — JSON says it properly,
 and Markdown marks it `∅` because it cannot. `INSERT` output is one statement
@@ -254,7 +315,10 @@ one exchange and get one figure between them rather than a fabricated split.
 Everything the session sent — typed, or issued by a dialog, a backup action or a
 config change — with its duration, its outcome and how long ago. A string after
 `PASSWORD` is kept as `'********'`, so a `CREATE ROLE` or `ALTER ROLE` never
-leaves its password in the history or its export. Clicking an
+leaves its password in the history or its export. It is kept between sessions
+(the last 500 statements, in `history.json` beside the profiles and readable by
+its owner only); **keep between sessions** turns that off and empties the file.
+Search narrows it, and so does **failed only**. Clicking an
 entry **loads it into the editor and does not run it**: the list holds the
 session's `DROP` and `DELETE` statements as readily as its `SELECT`s. Running is
 a separate button. Entries can be copied, deleted one at a time, or cleared.
@@ -524,6 +588,11 @@ RDB_STUDIO_TEST_RDB=postgresql://user@host:5432/postgres?sslmode=disable \
   cargo test -p rdb_studio --test live_dialect
 ```
 
+`tests/screens.rs` draws every page without a window, from made-up state, and
+fails if one does not lay out. With `RDB_STUDIO_SCREENS=<directory>` it also
+writes a picture of each there, and with `RDB_STUDIO_TEST_RDB` it reads that
+server first.
+
 The live test is what catches the failures unit tests cannot: a `pg_catalog`
 column removed in a newer PostgreSQL, a cast that needs quoting, an engine that
 refuses a string literal against an integer key. It writes only to a table it
@@ -551,6 +620,11 @@ owner only:
 | Linux, BSD | `~/.config/rdb_studio/connections.json` | the Secret Service (GNOME Keyring, KWallet) |
 | Windows | `%APPDATA%\rdb_studio\connections.json` | Credential Manager |
 | macOS | `~/Library/Application Support/rdb_studio/connections.json` | Keychain |
+
+`history.json` and `snippets.json` are written in the same directory with the
+same permissions. Passwords are masked in both, and so is a string given to a
+name that says it is a secret or a token, and the password in a connection
+string or URL.
 
 A password is kept only when **Save password** is on, and then where **Keep it
 in** says: the **OS keyring** (the default; the file holds no password), or the

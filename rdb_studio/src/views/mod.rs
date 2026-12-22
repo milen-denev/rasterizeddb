@@ -7,23 +7,30 @@
 //! the left, pick a lens across the top, read it in the middle.
 
 pub mod activity;
+pub mod analytics;
 pub mod backup;
 pub mod bench;
 pub mod branches;
 pub mod broker;
+pub mod cell;
 pub mod config;
 pub mod dashboard;
 pub mod connect;
 pub mod data;
+pub mod functions;
 pub mod keys;
 #[cfg(feature = "enterprise")]
 pub mod ledger_kit;
 pub mod overview;
 pub mod migrate;
+pub mod palette;
+pub mod plan;
 pub mod query;
 pub mod replication;
 pub mod roles;
 pub mod schema;
+pub mod search;
+pub mod sessions;
 pub mod shards;
 pub mod storage;
 pub mod tables;
@@ -33,7 +40,7 @@ use iced::widget::{
 };
 use iced::{Center, Element, Fill, Length};
 
-use crate::app::{GridSort, Message, Modal, ModalKind, Refresh, Status, Studio, Tab};
+use crate::app::{GridSort, Message, Modal, ModalKind, Refresh, Status, Studio, Tab, TabGroup};
 use crate::model::*;
 use crate::theme;
 
@@ -61,6 +68,10 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         ]
         .into(),
     };
+    let screen = match studio.palette {
+        None => screen,
+        Some(_) => stack![screen, palette::view(studio)].into(),
+    };
 
     container(screen).style(theme::root).width(Fill).height(Fill).into()
 }
@@ -85,6 +96,11 @@ fn titlebar(studio: &Studio) -> Element<'_, Message> {
                 text(&session.database).size(13).font(theme::MONO).color(theme::TEXT),
                 text("·").size(13).color(theme::TEXT_FAINT),
                 text(&session.server).size(13).font(theme::MONO).color(theme::TEXT_DIM),
+                if studio.form.user.trim().is_empty() {
+                    text("no role").size(13).font(theme::MONO).color(theme::WARN)
+                } else {
+                    text(format!("as {}", studio.form.user)).size(13).font(theme::MONO).color(theme::TEXT_DIM)
+                },
                 pill(
                     match session.transport {
                         crate::model::Transport::Native => "NATIVE",
@@ -105,9 +121,12 @@ fn titlebar(studio: &Studio) -> Element<'_, Message> {
             .align_y(Center),
         );
         bar = bar.push(Space::new().width(Fill));
+        let roomy = studio.window_width >= 1200.0;
         bar = bar.push(
             row![
-                small_button("REFRESH", Some(Message::RefreshAll)),
+                small_button(if roomy { "FIND   CTRL+K" } else { "FIND" }, Some(Message::Palette(crate::palette::Msg::Open))),
+                small_button(if roomy { "SHORTCUTS   F1" } else { "KEYS" }, Some(Message::OpenModal(ModalKind::Help))),
+                small_button(if roomy { "REFRESH ALL" } else { "REFRESH" }, Some(Message::RefreshAll)),
                 small_button("DISCONNECT", Some(Message::Disconnect)),
             ]
             .spacing(6),
@@ -146,72 +165,67 @@ fn workspace(studio: &Studio) -> Element<'_, Message> {
     .into()
 }
 
+/// The pages in two levels: what kind of work, then which page of it. One
+/// strip of all of them is wider than the window it is in, and a page off its
+/// end is a page nobody finds.
 fn tabs(studio: &Studio) -> Element<'_, Message> {
-    let mut bar = row![].spacing(0);
-    for tab in Tab::ALL {
+    let flavor = studio.flavor();
+    let here = studio.tab.group();
+    let mut groups = row![].spacing(0).align_y(Center);
+    for group in TabGroup::ALL {
+        if !Tab::shown(flavor).any(|tab| tab.group() == group) {
+            continue;
+        }
+        let active = group == here;
+        groups = groups.push(
+            button(text(group.label()).size(11).font(theme::MONO))
+                .padding([7, 16])
+                .style(theme::tree_item(active))
+                .on_press_maybe((!active).then_some(Message::SelectGroup(group))),
+        );
+    }
+    let mut pages = row![].spacing(0);
+    for tab in Tab::shown(flavor).filter(|tab| tab.group() == here) {
         let active = studio.tab == tab;
+        // The accent underline, rather than a filled tab: it marks the active
+        // lens without turning the strip into six coloured blocks.
         let label = column![
             text(tab.label()).size(11).font(theme::MONO),
-            // The accent underline, rather than a filled tab: it marks the
-            // active lens without turning the strip into six coloured blocks.
             container(Space::new().height(2))
                 .width(Fill)
                 .style(if active { theme::accent_underline } else { theme::no_underline }),
         ]
-        .spacing(6)
+        .spacing(5)
         .align_x(Center);
-
-        bar = bar.push(
-            button(label)
-                .padding([9, 18])
-                .style(theme::tab(active))
-                .on_press(Message::SelectTab(tab)),
+        pages = pages.push(
+            button(label).padding([8, 16]).style(theme::tab(active)).on_press(Message::SelectTab(tab)),
         );
     }
-
-    // Sixteen tabs do not fit a laptop's window beside the sidebar, so the
-    // strip scrolls, with a thin scrollbar under it and `<` `>` at its ends.
-    //
-    // A wheel turned over it moves it too. A horizontal scrollable moves
-    // only for a sideways or shift+wheel scroll, and it takes the first
-    // wheel event of all as its own whatever its direction, so the wheel is
-    // read inside it, by the tabs, which see each event before it does.
+    // A wheel turned over a narrow window's strip moves it: a horizontal
+    // scrollable answers only a sideways wheel.
     let along = |x: f32, y: f32| if y != 0.0 { y } else { x };
-    let tabs = iced::widget::mouse_area(bar).on_scroll(move |delta| {
+    let strip = scrollable(iced::widget::mouse_area(pages).on_scroll(move |delta| {
         Message::ScrollTabs(match delta {
             iced::mouse::ScrollDelta::Lines { x, y } => -along(x, y) * 60.0,
             iced::mouse::ScrollDelta::Pixels { x, y } => -along(x, y),
         })
-    });
-    let strip = scrollable(tabs)
-        .id(tab_strip_id())
-        .direction(scrollable::Direction::Horizontal(
-            scrollable::Scrollbar::new().width(6).scroller_width(6).spacing(2),
-        ))
-        .style(theme::scroller)
-        .width(Fill);
-
-    let arrow = |label: &'static str, by: f32| {
-        button(text(label).size(12).font(theme::MONO))
-            .padding([9, 10])
-            .style(theme::tab(false))
-            .on_press(Message::ScrollTabs(by))
-    };
-    container(
-        row![arrow("<", -TAB_STEP), strip, arrow(">", TAB_STEP)].align_y(Center),
-    )
-    .width(Fill)
-    .style(theme::panel_flat)
-    .into()
+    }))
+    .id(tab_strip_id())
+    .direction(scrollable::Direction::Horizontal(
+        scrollable::Scrollbar::new().width(4).scroller_width(4).spacing(1),
+    ))
+    .style(theme::scroller)
+    .width(Fill);
+    container(column![container(groups).width(Fill).style(theme::header), strip])
+        .width(Fill)
+        .style(theme::panel_flat)
+        .into()
 }
 
-/// The tab strip, for the `<` and `>` buttons and the wheel to scroll.
+/// The page strip, for the wheel to scroll.
 pub fn tab_strip_id() -> iced::widget::Id {
     iced::widget::Id::new("tab-strip")
 }
-
-/// How far one press of `<` or `>` moves the tab strip: about two tabs.
-pub const TAB_STEP: f32 = 240.0;
 
 fn pane(studio: &Studio) -> Element<'_, Message> {
     let inner = match studio.tab {
@@ -233,6 +247,10 @@ fn pane(studio: &Studio) -> Element<'_, Message> {
         Tab::Keys => keys::view(studio),
         Tab::Roles => roles::view(studio),
         Tab::Config => config::view(studio),
+        Tab::Analytics => analytics::view(studio),
+        Tab::Search => search::view(studio),
+        Tab::Functions => functions::view(studio),
+        Tab::Sessions => sessions::view(studio),
         #[cfg(feature = "enterprise")]
         Tab::Ledger => rdb_studio_enterprise::view(
             studio.ledger.as_ref(),
@@ -267,7 +285,13 @@ fn sidebar(studio: &Studio) -> Element<'_, Message> {
                 .font(theme::MONO)
                 .color(theme::RUST),
             text(&database.name).size(13).font(theme::MONO).width(Fill),
-            text(count(database.tables)).size(11).color(theme::TEXT_FAINT),
+            // This one's tables are listed below: the same number.
+            text(count(if database.is_current && !studio.tables.is_empty() {
+                studio.tables.len() as u64
+            } else {
+                database.tables
+            }))
+            .size(11),
         ]
         .spacing(6)
         .align_y(Center);
@@ -289,7 +313,7 @@ fn sidebar(studio: &Studio) -> Element<'_, Message> {
             small_button("+", Some(Message::OpenModal(ModalKind::CreateTable))),
         ]
         .align_y(Center)
-        .padding([0, 8]),
+        .padding(iced::Padding { right: 8.0, ..iced::Padding::ZERO }),
     );
     tree = tree.push(
         container(
@@ -336,7 +360,7 @@ fn sidebar(studio: &Studio) -> Element<'_, Message> {
         let active = studio.selected_table.as_deref() == Some(table.name.as_str());
         let label = row![
             text(&table.name).size(13).font(theme::MONO).width(Fill),
-            text(count(table.row_slots)).size(11).color(theme::TEXT_FAINT),
+            text(count(table.row_slots)).size(11),
         ]
         .spacing(6)
         .align_y(Center);
@@ -346,10 +370,10 @@ fn sidebar(studio: &Studio) -> Element<'_, Message> {
                 .width(Fill)
                 .padding([4, 8])
                 .style(theme::tree_item(active))
-                .on_press(Message::SelectTable(table.name.clone())),
+                .on_press(Message::PickTable(table.name.clone())),
         );
     }
-    tree = tree.push(scrollable(list).height(Fill).style(theme::scroller));
+    tree = tree.push(scrollable(list).spacing(8).height(Fill).style(theme::scroller));
 
     tree = tree.push(rule::horizontal(1).style(theme::hairline));
     tree = tree.push(
@@ -399,29 +423,98 @@ fn statusbar(studio: &Studio) -> Element<'_, Message> {
 // Modals
 // ---------------------------------------------------------------------------
 
+fn help_dialog<'a>() -> Element<'a, Message> {
+    let mut list = column![].spacing(14);
+    for (place, keys) in crate::shortcuts::LIST {
+        let mut group = column![section_label(*place)].spacing(3);
+        for (key, does) in *keys {
+            group = group.push(
+                row![
+                    text(*key).size(12).font(theme::MONO).color(theme::RUST).width(Length::Fixed(220.0)),
+                    text(*does).size(12).color(theme::TEXT).width(Fill),
+                ]
+                .padding([0, 8]),
+            );
+        }
+        list = list.push(group);
+    }
+    column![
+        dialog_title("Keyboard"),
+        container(scrollable(list).spacing(8).style(theme::scroller)).max_height(520.0),
+        row![Space::new().width(Fill), small_button("CLOSE", Some(Message::ModalCancel))],
+    ]
+    .spacing(12)
+    .width(680)
+    .into()
+}
+
 fn modal_view<'a>(modal: &'a Modal, studio: &'a Studio) -> Element<'a, Message> {
     let flavor = studio.flavor();
     let pending = studio.modal_pending;
     let body: Element<'_, Message> = match modal {
-        Modal::Confirm { title, body, .. } => column![
+        Modal::Help => help_dialog(),
+        Modal::Confirm { title, body, statement, .. } => column![
             dialog_title(title),
             text(body).size(13).width(Fill),
-            Space::new().height(6),
-            row![
-                Space::new().width(Fill),
-                button(text("CANCEL").size(12).font(theme::MONO))
-                    .padding([7, 14])
-                    .style(theme::secondary)
-                    .on_press(Message::ModalCancel),
-                button(text("CONFIRM").size(12).font(theme::MONO))
-                    .padding([7, 14])
-                    .style(theme::destructive)
-                    .on_press(Message::ModalSubmit),
-            ]
-            .spacing(8),
+            statement_preview(Ok(crate::dialect::redact_passwords(statement))),
+            error_line(&studio.modal_error),
+            danger_actions(crate::dialect::statement_verb(statement), pending),
         ]
         .spacing(12)
-        .width(440)
+        .width(560)
+        .into(),
+
+        Modal::ConfirmRun { found, statements, forget, .. } => {
+            let mut list = column![].spacing(8);
+            for danger in found {
+                list = list.push(
+                    column![
+                        text(danger.what.clone()).size(12).color(theme::WARN),
+                        text(danger.statement.clone()).size(12).font(theme::MONO).color(theme::TEXT),
+                    ]
+                    .spacing(2),
+                );
+            }
+            let database = studio.session.as_ref().map_or("", |s| s.database.as_str());
+            let said = if *statements == 1 {
+                format!("This statement runs on the database {database}.")
+            } else {
+                format!(
+                    "{} of the {statements} statements to be run on the database {database} \
+                     drop something or write a whole table.",
+                    found.len()
+                )
+            };
+            column![
+                dialog_title(if *statements == 1 { "Run this statement?" } else { "Run these statements?" }),
+                text(said).size(13).width(Fill),
+                container(scrollable(list).spacing(8).style(theme::scroller))
+                    .max_height(220.0)
+                    .width(Fill)
+                    .padding(10)
+                    .style(theme::panel_flat),
+                toggle("do not ask again in this session", *forget, |v| {
+                    Message::ModalToggle(crate::app::ModalField::Forget, v)
+                }),
+                danger_actions(if *statements == 1 { "RUN".to_string() } else { format!("RUN ALL {statements}") }, false),
+            ]
+            .spacing(12)
+            .width(600)
+            .into()
+        }
+
+        Modal::ConfirmDrain { table, path } => column![
+            dialog_title(format!("Drain {table}")),
+            text(format!(
+                "Write the rows of {table} to {} and delete them from the table. The file will be the only copy.",
+                path.display()
+            ))
+            .size(13)
+            .width(Fill),
+            danger_actions("DRAIN AND DELETE".to_string(), false),
+        ]
+        .spacing(12)
+        .width(560)
         .into(),
 
         // A restore is destructive to its destination and, when the target
@@ -782,10 +875,18 @@ fn modal_view<'a>(modal: &'a Modal, studio: &'a Studio) -> Element<'a, Message> 
                         ]
                         .spacing(6)
                         .align_y(Center),
-                        text(col.choice.0.help)
-                            .size(10)
-                            .color(theme::TEXT_FAINT)
-                            .width(Fill),
+                        row![
+                            text_input("default, e.g.  now()", &col.default)
+                                .on_input(move |v| Message::ModalColumnField(index, crate::app::ModalField::Default, v))
+                                .padding([4, 7])
+                                .size(12)
+                                .font(theme::MONO)
+                                .style(theme::input)
+                                .width(Length::Fixed(190.0)),
+                            text(col.choice.0.help).size(10).color(theme::TEXT_FAINT).width(Fill),
+                        ]
+                        .spacing(6)
+                        .align_y(Center),
                     ]
                     .spacing(2),
                 );
@@ -798,7 +899,7 @@ fn modal_view<'a>(modal: &'a Modal, studio: &'a Studio) -> Element<'a, Message> 
                     v
                 )),
                 section_label("COLUMNS"),
-                scrollable(list).height(Length::Fixed(260.0)).style(theme::scroller),
+                container(scrollable(list).spacing(8).style(theme::scroller)).max_height(260.0),
                 row![
                     small_button("+ COLUMN", Some(Message::ModalAddColumn)),
                     text("Mark several columns PK for a composite primary key.")
@@ -807,9 +908,16 @@ fn modal_view<'a>(modal: &'a Modal, studio: &'a Studio) -> Element<'a, Message> 
                 ]
                 .spacing(10)
                 .align_y(Center),
-                partition_section(flavor, columns, partitioning),
+                partition_section(flavor, studio.columnar, columns, partitioning),
+                statement_preview(crate::app::create_table_with(name, columns, partitioning)),
                 error_line(error),
-                dialog_actions("CREATE TABLE", pending),
+                row![
+                    small_button("OPEN AS SQL", (!pending).then_some(Message::ModalAsSql)),
+                    text("for foreign keys, checks and the rest").size(10).color(theme::TEXT_FAINT),
+                    dialog_actions("CREATE TABLE", pending),
+                ]
+                .spacing(8)
+                .align_y(Center),
             ]
             .spacing(12)
             .width(900)
@@ -855,14 +963,14 @@ fn dialog_actions(confirm: &'static str, pending: bool) -> Element<'static, Mess
 /// of the index and partition key forms, where a pick list would hide what is
 /// already chosen. `order` is `Some` while chosen; a place in a key, from 1,
 /// is written in front of the label, and 0 lights it without a number.
-fn chip(label: &str, order: Option<usize>, on_press: Option<Message>) -> Element<'static, Message> {
+pub fn chip(label: &str, order: Option<usize>, on_press: Option<Message>) -> Element<'static, Message> {
     let caption = match order {
         Some(n) if n > 0 => format!("{} · {}", n, label),
         _ => label.to_string(),
     };
     button(text(caption).size(11).font(theme::MONO))
         .padding([4, 9])
-        .style(if order.is_some() { theme::primary } else { theme::secondary })
+        .style(theme::choice(order.is_some()))
         .on_press_maybe(on_press)
         .into()
 }
@@ -875,6 +983,7 @@ fn chip(label: &str, order: Option<usize>, on_press: Option<Message>) -> Element
 /// promise.
 fn partition_section<'a>(
     flavor: Flavor,
+    columnar: Option<bool>,
     columns: &'a [crate::app::NewColumn],
     partitioning: &'a crate::app::Partitioning,
 ) -> Element<'a, Message> {
@@ -888,11 +997,94 @@ fn partition_section<'a>(
         layouts = layouts.push(chip(
             layout.label(),
             (partitioning.layout == layout).then_some(0),
-            Some(Message::PartitionForm(PartitionEdit::Layout(layout))),
+            // Only plain rows on a server that has said it has nothing else.
+            (layout == TableLayout::Rows || columnar != Some(false))
+                .then_some(Message::PartitionForm(PartitionEdit::Layout(layout))),
         ));
     }
-    layouts = layouts.push(text(partitioning.layout.hint()).size(10).color(theme::TEXT_FAINT));
-    column![layouts, partition_part(columns, partitioning)].spacing(8).into()
+    let layouts = layouts
+        .push(
+            text(if columnar == Some(false) {
+                "This server has no columnar tables: they came with RasterizedDB 1.2.9, as a preview."
+            } else {
+                partitioning.layout.hint()
+            })
+            .size(10)
+            .color(theme::TEXT_FAINT),
+        )
+        .wrap()
+        .vertical_spacing(6);
+    let layouts: Element<'a, Message> = if partitioning.layout == TableLayout::Rows {
+        layouts.into()
+    } else {
+        column![layouts, preview_badge()].spacing(6).into()
+    };
+    let more: Element<'a, Message> = match partitioning.layout {
+        TableLayout::Rows => partition_part(columns, partitioning),
+        TableLayout::Columnar | TableLayout::ColumnOnly => Space::new().height(0).into(),
+        TableLayout::Analytics => column![
+            options_form(&partitioning.options, &crate::analytics::OptionKey::ALL, |key, v| {
+                Message::PartitionForm(PartitionEdit::Option(key, v))
+            }),
+            text("Partitioned by its first TIMESTAMPTZ column that is not null. A blank option is left out.")
+                .size(10)
+                .color(theme::TEXT_FAINT),
+        ]
+        .spacing(6)
+        .into(),
+        TableLayout::Settling => column![
+            text("Settle when").size(11).font(theme::MONO).color(theme::TEXT_DIM),
+            text_input("status = 'paid' AND updated_at < now() - interval '1 day'", &partitioning.rule)
+                .on_input(|v| Message::PartitionForm(PartitionEdit::Rule(v)))
+                .padding([6, 8])
+                .size(12)
+                .font(theme::MONO)
+                .style(theme::input),
+            text(
+                "Rows for which this holds move into <name>_settled, columns alone and final; \
+                 <name>_all reads both. The condition may use any column and now()."
+            )
+            .size(10)
+            .color(theme::TEXT_FAINT),
+        ]
+        .spacing(4)
+        .into(),
+    };
+    column![layouts, more].spacing(8).into()
+}
+
+/// An analytics table's options, three to a line, each with what it means.
+pub fn options_form<'a>(
+    options: &'a crate::analytics::Options,
+    keys: &[crate::analytics::OptionKey],
+    on_input: impl Fn(crate::analytics::OptionKey, String) -> Message + Copy + 'a,
+) -> Element<'a, Message> {
+    let mut form = column![].spacing(8);
+    for chunk in keys.chunks(3) {
+        let mut line = row![].spacing(10);
+        for key in chunk {
+            let key = *key;
+            line = line.push(
+                column![
+                    text(key.name()).size(11).font(theme::MONO).color(theme::TEXT_DIM),
+                    text_input(key.placeholder(), options.get(key))
+                        .on_input(move |v| on_input(key, v))
+                        .padding([5, 7])
+                        .size(12)
+                        .font(theme::MONO)
+                        .style(theme::input),
+                    text(key.help()).size(10).color(theme::TEXT_FAINT),
+                ]
+                .spacing(3)
+                .width(Fill),
+            );
+        }
+        for _ in chunk.len()..3 {
+            line = line.push(Space::new().width(Fill));
+        }
+        form = form.push(line);
+    }
+    form.into()
 }
 
 /// The partitioning itself.
@@ -1246,6 +1438,80 @@ fn index_dialog<'a>(
         .into()
 }
 
+/// The statement a form comes to, or what it still needs.
+/// Columnar tables are a preview, said wherever they are offered. What is
+/// known about them is in one place, which moves with the server.
+pub fn preview_badge<'a>() -> Element<'a, Message> {
+    row![
+        pill("PREVIEW", theme::WARN),
+        text("read docs/columnar-tables.md before keeping data in them").size(10).color(theme::TEXT_DIM),
+    ]
+    .spacing(6)
+    .align_y(Center)
+    .into()
+}
+
+/// One entry of a [`menu`].
+#[derive(Debug, Clone)]
+pub struct Entry {
+    label: String,
+    message: Message,
+}
+
+impl PartialEq for Entry {
+    fn eq(&self, other: &Self) -> bool {
+        self.label == other.label
+    }
+}
+
+impl std::fmt::Display for Entry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.label)
+    }
+}
+
+/// Several actions behind one button.
+pub fn menu<'a>(label: &'a str, entries: Vec<(&str, Message)>) -> Element<'a, Message> {
+    let entries: Vec<Entry> =
+        entries.into_iter().map(|(label, message)| Entry { label: label.to_string(), message }).collect();
+    iced::widget::pick_list(entries, None::<Entry>, |entry| entry.message)
+        .placeholder(label)
+        .text_size(11)
+        .font(theme::MONO)
+        .padding([5, 8])
+        .into()
+}
+
+pub fn statement_preview(sql: Result<String, String>) -> Element<'static, Message> {
+    let (said, colour) = match sql {
+        Ok(sql) => (sql, theme::TEXT_DIM),
+        Err(why) => (format!("Not ready: {why}"), theme::TEXT_FAINT),
+    };
+    container(scrollable(text(said).size(11).font(theme::MONO).color(colour).width(Fill)).style(theme::scroller))
+        .max_height(120.0)
+        .width(Fill)
+        .padding(8)
+        .style(theme::panel_flat)
+        .into()
+}
+
+/// CANCEL, and the button that does it, named for what it does.
+fn danger_actions(verb: String, pending: bool) -> Element<'static, Message> {
+    row![
+        Space::new().width(Fill),
+        button(text("CANCEL").size(12).font(theme::MONO))
+            .padding([7, 14])
+            .style(theme::secondary)
+            .on_press(Message::ModalCancel),
+        button(text(if pending { "RUNNING".to_string() } else { verb }).size(12).font(theme::MONO))
+            .padding([7, 14])
+            .style(theme::destructive)
+            .on_press_maybe((!pending).then_some(Message::ModalSubmit)),
+    ]
+    .spacing(8)
+    .into()
+}
+
 fn error_line(error: &Option<String>) -> Element<'_, Message> {
     match error {
         None => Space::new().height(0).into(),
@@ -1310,9 +1576,8 @@ pub fn faint(message: impl Into<String>) -> Element<'static, Message> {
 }
 
 pub fn small_button(label: impl Into<String>, on_press: Option<Message>) -> Element<'static, Message> {
-    let mut widget = button(text(label.into()).size(11).font(theme::MONO))
-        .padding([5, 10])
-        .style(theme::secondary);
+    let label = text(label.into()).size(11).font(theme::MONO).wrapping(iced::widget::text::Wrapping::None);
+    let mut widget = button(label).padding([5, 10]).style(theme::secondary);
     if let Some(message) = on_press {
         widget = widget.on_press(message);
     }
@@ -1485,6 +1750,7 @@ pub fn framed<'a>(
         text(title.into()).size(11).font(theme::MONO).color(theme::TEXT_DIM),
         Space::new().width(Fill),
     ]
+    .spacing(6)
     .align_y(Center);
     if let Some(trailing) = trailing {
         strip = strip.push(trailing);
@@ -1505,18 +1771,27 @@ pub fn framed<'a>(
 
 /// One figure with its name under it, and the accent rule that ties the row of
 /// them together.
-pub fn tile(
+pub fn tile(label: impl Into<String>, value: String, note: Option<String>) -> Element<'static, Message> {
+    tile_of(label, value, note, Length::Shrink)
+}
+
+/// [`tile`], with its note in a space of `note_height`: the tiles of a row are
+/// as tall as each other whichever of their notes wrap.
+pub fn tile_of(
     label: impl Into<String>,
     value: String,
     note: Option<String>,
+    note_height: impl Into<Length>,
 ) -> Element<'static, Message> {
     let mut inner = column![
         text(value).size(21).font(theme::MONO).color(theme::TEXT),
         text(label.into()).size(10).font(theme::MONO).color(theme::TEXT_DIM),
     ]
     .spacing(3);
-    if let Some(note) = note {
-        inner = inner.push(text(note).size(10).color(theme::TEXT_FAINT));
+    let note_height = note_height.into();
+    if note.is_some() || note_height != Length::Shrink {
+        let note = text(note.unwrap_or_default()).size(10).color(theme::TEXT_FAINT);
+        inner = inner.push(container(note).height(note_height).clip(true));
     }
 
     container(
@@ -1592,6 +1867,9 @@ pub struct GridColumn {
     /// order to put `RESTORE…` in, and a header that responds to a click by
     /// doing nothing is worse than one that does not respond.
     pub sortable: bool,
+    /// How narrow [`fitted_widths`] may make it so that the grid fits its
+    /// pane. `None` for a column that is as wide as its figures.
+    pub least: Option<f32>,
 }
 
 impl GridColumn {
@@ -1600,7 +1878,7 @@ impl GridColumn {
         header: impl Into<String>,
         width: f32,
     ) -> Self {
-        Self { key: key.into(), header: header.into(), width, right: false, sortable: true }
+        Self { key: key.into(), header: header.into(), width, right: false, sortable: true, least: None }
     }
 
     /// A column of figures, which reads down the page only when right-aligned.
@@ -1613,6 +1891,13 @@ impl GridColumn {
     /// nothing can meaningfully be ordered by.
     pub fn unsortable(mut self) -> Self {
         self.sortable = false;
+        self
+    }
+
+    /// A column that gives way when the pane is narrow, down to `least`, and
+    /// takes what is left when it is wide.
+    pub fn flex(mut self, least: f32) -> Self {
+        self.least = Some(least);
         self
     }
 }
@@ -1644,6 +1929,9 @@ pub struct GridLayout<'a> {
     /// the whole table. The header still shows the arrow; the rows are simply
     /// left in the order they came in.
     pub sorted_by_server: bool,
+    /// The order, widths and kinds of a result set, worked out beforehand and
+    /// kept: a walk over every row is too much for every redraw.
+    pub shown: Option<std::rc::Rc<crate::workbench::Shown>>,
 }
 
 impl<'a> GridLayout<'a> {
@@ -1657,7 +1945,14 @@ impl<'a> GridLayout<'a> {
             viewport: None,
             on_scroll: None,
             sorted_by_server: false,
+            shown: None,
         }
+    }
+
+    /// Lays the grid out as `shown` says rather than working it out again.
+    pub fn shown(mut self, shown: std::rc::Rc<crate::workbench::Shown>) -> Self {
+        self.shown = Some(shown);
+        self
     }
 
     /// The rows already arrived in the sorted order; the grid should show the
@@ -1721,6 +2016,54 @@ pub fn column_widths(layout: &GridLayout<'_>, columns: &[GridColumn]) -> Vec<f32
                 .unwrap_or(column.width)
         })
         .collect()
+}
+
+/// What [`grid_frame`]'s bar covers of the last column, or of the last row.
+pub const BAR: f32 = 10.0;
+
+/// The width a grid of `rows` has for its columns in a pane of `size`.
+pub fn grid_room(size: iced::Size, rows: usize) -> f32 {
+    let scrolls = rows as f32 * ROW_HEIGHT + 25.0 > size.height;
+    size.width - if scrolls { BAR } else { 0.0 }
+}
+
+/// [`column_widths`], fitted to `room`: the flexible columns shrink until the
+/// grid fits, and the widest of them takes what is left over.
+///
+/// When not all of them fit, as many as do fill the pane and the rest start
+/// past its edge, so that no column is cut in half. A width somebody dragged
+/// is theirs and is kept.
+pub fn fitted_widths(layout: &GridLayout<'_>, columns: &[GridColumn], room: f32) -> Vec<f32> {
+    let mut widths = column_widths(layout, columns);
+    let least: Vec<f32> = columns
+        .iter()
+        .zip(&widths)
+        .map(|(column, width)| {
+            let dragged = layout.widths.contains_key(&width_key(&layout.scope, &column.key));
+            column.least.filter(|_| !dragged).map_or(*width, |least| least.min(*width))
+        })
+        .collect();
+    let mut needed = 0.0;
+    let shown = least
+        .iter()
+        .take_while(|width| {
+            needed += **width + GRIP;
+            needed <= room
+        })
+        .count();
+    let flexible = |at: &usize| {
+        columns[*at].least.is_some() && !layout.widths.contains_key(&width_key(&layout.scope, &columns[*at].key))
+    };
+    let spare = room - grid_total(&widths[..shown]);
+    if spare < 0.0 {
+        let give: f32 = (0..shown).map(|at| widths[at] - least[at]).sum();
+        for at in 0..shown {
+            widths[at] += spare * (widths[at] - least[at]) / give;
+        }
+    } else if let Some(widest) = (0..shown).filter(flexible).max_by(|a, b| widths[*a].total_cmp(&widths[*b])) {
+        widths[widest] += spare;
+    }
+    widths
 }
 
 /// How wide the whole grid is, handles included.
@@ -1833,30 +2176,7 @@ pub fn sorted_order(layout: &GridLayout<'_>, grid: &Grid) -> Option<Vec<usize>> 
     order_by(layout.client_sort(), grid)
 }
 
-/// A copy of the result in the order it is on screen.
-///
-/// What is exported and what is copied has to be what was looked at. Someone
-/// sorts a result by cost, exports it, and opens a file in the order the server
-/// happened to return — a file that is not wrong so much as not the thing they
-/// asked for, and nothing in it says so.
-///
-/// Borrows when the grid is unsorted, which is the ordinary case.
-pub fn in_sorted_order<'a>(
-    sort: Option<&GridSort>,
-    grid: &'a Grid,
-) -> std::borrow::Cow<'a, Grid> {
-    match order_by(sort, grid) {
-        None => std::borrow::Cow::Borrowed(grid),
-        Some(order) => std::borrow::Cow::Owned(Grid {
-            total: None,
-            columns: grid.columns.clone(),
-            rows: order.into_iter().map(|index| grid.rows[index].clone()).collect(),
-            tag: grid.tag.clone(),
-        }),
-    }
-}
-
-fn order_by(sort: Option<&GridSort>, grid: &Grid) -> Option<Vec<usize>> {
+pub(crate) fn order_by(sort: Option<&GridSort>, grid: &Grid) -> Option<Vec<usize>> {
     let sort = sort?;
     let column = grid.columns.iter().position(|name| *name == sort.column)?;
 
@@ -1890,7 +2210,7 @@ pub fn grid_header<'a>(
             Some(_) => format!("{} ▲", column.header),
             None => column.header.clone(),
         })
-        .size(10)
+        .size(11)
         .font(theme::MONO)
         .align_x(if column.right {
             iced::alignment::Horizontal::Right
@@ -1901,7 +2221,7 @@ pub fn grid_header<'a>(
 
         let cell: Element<'a, Message> = if column.sortable && !column.header.is_empty() {
             iced::widget::button(label)
-                .padding([4, 6])
+                .padding([3, 6])
                 .width(Fill)
                 .style(theme::sort_header(sorted.is_some()))
                 .on_press(Message::SortColumn(
@@ -1910,10 +2230,20 @@ pub fn grid_header<'a>(
                 ))
                 .into()
         } else {
-            container(label.color(theme::RUST)).padding([4, 6]).into()
+            container(label.color(theme::TEXT_DIM)).padding([3, 6]).into()
         };
 
-        header = header.push(container(cell).width(Length::Fixed(width)));
+        header = header.push(
+            column![
+                container(cell).height(Fill),
+                container(Space::new().height(2)).width(Fill).style(if sorted.is_some() {
+                    theme::accent_underline
+                } else {
+                    theme::no_underline
+                }),
+            ]
+            .width(Length::Fixed(width)),
+        );
 
         let key = width_key(&layout.scope, &column.key);
         header = header.push(
@@ -1921,7 +2251,17 @@ pub fn grid_header<'a>(
                 container(Space::new().width(GRIP).height(Length::Fill)).style(theme::grip),
             )
             .interaction(iced::mouse::Interaction::ResizingHorizontally)
-            .on_press(Message::BeginColumnResize(key.clone(), width))
+            .on_press(Message::BeginColumnResize(
+                key.clone(),
+                width,
+                // The others stay where they are while this one is dragged.
+                columns
+                    .iter()
+                    .zip(widths)
+                    .filter(|(other, _)| other.least.is_some() && other.key != column.key)
+                    .map(|(other, width)| (width_key(&layout.scope, &other.key), *width))
+                    .collect(),
+            ))
             .on_double_click(Message::ResetColumnWidth(key)),
         );
     }
@@ -2011,6 +2351,134 @@ pub fn grid_frame<'a>(
         .into()
 }
 
+/// [`grid_frame`] at its own height, for a page that scrolls by itself: the bar
+/// under it has its own room instead of the last row's.
+pub fn grid_in_page<'a>(
+    layout: &GridLayout<'_>,
+    widths: &[f32],
+    header: Element<'a, Message>,
+    body: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let table = scrollable(
+        column![header, rule::horizontal(1).style(theme::hairline), body]
+            .width(Length::Fixed(grid_total(widths))),
+    )
+    .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::default().spacing(2)))
+    .width(Fill)
+    .style(theme::scroller);
+    if !layout.resizing {
+        return table.into();
+    }
+    iced::widget::mouse_area(table)
+        .on_move(|point| Message::ColumnResizeMove(point.x))
+        .on_release(Message::EndColumnResize)
+        .on_exit(Message::EndColumnResize)
+        .interaction(iced::mouse::Interaction::ResizingHorizontally)
+        .into()
+}
+
+/// A row of a [`list_grid`].
+pub struct ListRow {
+    /// Each cell's text, its colour, and what it sorts by.
+    pub cells: Vec<(String, iced::Color, SortKey)>,
+    pub press: Option<Message>,
+    pub active: bool,
+}
+
+/// A text cell that sorts as it reads.
+pub fn text_of(value: impl Into<String>) -> (String, iced::Color, SortKey) {
+    let value = value.into();
+    let key = SortKey::text(&value);
+    (value, theme::TEXT, key)
+}
+
+/// A count, sorted by its size.
+pub fn count_of(value: u64) -> (String, iced::Color, SortKey) {
+    let colour = if value == 0 { theme::TEXT_FAINT } else { theme::TEXT };
+    (count(value), colour, SortKey::number(value as f64))
+}
+
+/// A size, sorted by its bytes.
+pub fn bytes_of(value: u64) -> (String, iced::Color, SortKey) {
+    let colour = if value == 0 { theme::TEXT_FAINT } else { theme::TEXT };
+    (bytes(value), colour, SortKey::number(value as f64))
+}
+
+/// A grid of plain cells whose rows may be picked: sorted, resized and
+/// scrolled like every other. `empty` is said in place of no rows.
+pub fn list_grid<'a>(
+    studio: &'a Studio,
+    scope: &'static str,
+    columns: Vec<GridColumn>,
+    mut rows: Vec<ListRow>,
+    empty: &str,
+) -> Element<'a, Message> {
+    if rows.is_empty() {
+        return faint(empty.to_string());
+    }
+    let layout = GridLayout::new(studio, scope);
+    sort_rows(&layout, &mut rows, |row, key| {
+        columns
+            .iter()
+            .position(|c| c.key == key)
+            .and_then(|at| row.cells.get(at))
+            .map_or(SortKey::Empty, |(_, _, key)| key.clone())
+    });
+    if !columns.iter().any(|c| c.least.is_some()) {
+        return list_body(&layout, &columns, &column_widths(&layout, &columns), &rows);
+    }
+    iced::widget::responsive(move |size| {
+        let layout = GridLayout::new(studio, scope);
+        list_body(&layout, &columns, &fitted_widths(&layout, &columns, grid_room(size, rows.len())), &rows)
+    })
+    .into()
+}
+
+fn list_body<'a>(
+    layout: &GridLayout<'_>,
+    columns: &[GridColumn],
+    widths: &[f32],
+    rows: &[ListRow],
+) -> Element<'a, Message> {
+    let total = grid_total(widths);
+    let mut body = column![].spacing(0);
+    for (index, row) in rows.iter().enumerate() {
+        let cells = row
+            .cells
+            .iter()
+            .enumerate()
+            .map(|(at, (value, colour, _))| {
+                grid_cell(elide(value, 220).into_owned(), columns.get(at).is_some_and(|c| c.right), *colour)
+            })
+            .collect();
+        let line = container(grid_row(widths, cells)).width(Length::Fixed(total)).height(Length::Fixed(ROW_HEIGHT));
+        let line: Element<'a, Message> = match row.press.clone() {
+            Some(message) => {
+                button(line).padding(0).style(theme::tree_item(row.active)).on_press(message).into()
+            }
+            None => line.into(),
+        };
+        body = body.push(grid_stripe(index, line));
+    }
+    grid_frame(layout, widths, grid_header(layout, columns, widths), body.into())
+}
+
+/// A page before its first answer, or without a server that has it.
+pub fn placeholder<'a>(title: &str, body: &str) -> Element<'a, Message> {
+    container(
+        column![
+            text(title.to_string()).size(15).color(theme::TEXT),
+            container(Space::new().height(2)).width(72).style(theme::accent_underline),
+            text(body.to_string()).size(12).color(theme::TEXT_DIM),
+        ]
+        .spacing(10)
+        .max_width(640),
+    )
+    .center_x(Fill)
+    .center_y(Fill)
+    .into()
+}
+
 /// Alternating row background, so a long line stays readable across.
 pub fn grid_stripe<'a>(index: usize, line: Element<'a, Message>) -> Element<'a, Message> {
     if index % 2 == 1 {
@@ -2086,6 +2554,12 @@ pub fn result_grid<'a>(
         .iter()
         .enumerate()
         .map(|(index, name)| {
+            if let Some(shown) = &layout.shown {
+                let width = shown.widths.get(index).copied().unwrap_or(120.0);
+                let mut column = GridColumn::new(name.clone(), name.clone(), width);
+                column.right = shown.numeric.get(index).copied().unwrap_or(false);
+                return column;
+            }
             let widest = grid
                 .rows
                 .iter()
@@ -2113,8 +2587,17 @@ pub fn result_grid<'a>(
     // Display position to source row. `None` — no sort, or a sort the server
     // already applied — means the two are the same, and a five-thousand-entry
     // identity vector is not built to say so.
-    let order = sorted_order(&layout, grid);
-    let source = |display: usize| order.as_ref().map_or(display, |order| order[display]);
+    let sorted;
+    let order: Option<&[usize]> = match &layout.shown {
+        Some(shown) => shown.order.as_deref(),
+        None => {
+            sorted = sorted_order(&layout, grid);
+            sorted.as_deref()
+        }
+    };
+    // Fewer than the result holds, while something is searched for in it.
+    let rows = order.map_or(grid.rows.len(), <[usize]>::len);
+    let source = |display: usize| order.map_or(display, |order| order[display]);
 
     if trailing.is_some() {
         total += 70.0;
@@ -2128,12 +2611,12 @@ pub fn result_grid<'a>(
     // Only the rows that can be seen. A five-thousand-row page is twelve
     // thousand cells a frame otherwise, which measured at 20.7 ms — past the
     // frame budget before anything is drawn.
-    let virtualise = should_virtualise(grid.rows.len());
+    let virtualise = should_virtualise(rows);
     let (window, above, below) = if virtualise {
         let (offset, height) = layout.viewport.unwrap_or((0.0, 900.0));
-        visible_rows(grid.rows.len(), offset, height)
+        visible_rows(rows, offset, height)
     } else {
-        (0..grid.rows.len(), 0.0, 0.0)
+        (0..rows, 0.0, 0.0)
     };
 
     let mut body = column![].spacing(0);
@@ -2212,21 +2695,18 @@ pub fn grid_frame_with_total<'a>(
 /// had the same fixed 200-to-280px metric column, which truncates a data
 /// directory path and a long setting name alike. One implementation, and the
 /// columns move.
-/// Returns an element that borrows nothing: every cell owns its text, so a
-/// caller may build the slice on the spot rather than having to keep one alive
-/// for as long as the screen is drawn.
-pub fn metric_grid(
-    studio: &Studio,
-    scope: impl Into<String>,
-    stats: &[Stat],
-) -> Element<'static, Message> {
+pub fn metric_grid<'a>(studio: &'a Studio, scope: String, stats: &'a [Stat]) -> Element<'a, Message> {
+    iced::widget::responsive(move |size| metric_body(studio, &scope, stats, grid_room(size, stats.len()))).into()
+}
+
+fn metric_body<'a>(studio: &'a Studio, scope: &str, stats: &'a [Stat], room: f32) -> Element<'a, Message> {
     let layout = GridLayout::new(studio, scope);
     let specs = vec![
-        GridColumn::new("metric", "METRIC", 250.0),
-        GridColumn::new("value", "VALUE", 220.0),
-        GridColumn::new("detail", "", 460.0),
+        GridColumn::new("metric", "METRIC", 250.0).flex(180.0),
+        GridColumn::new("value", "VALUE", 220.0).flex(150.0),
+        GridColumn::new("detail", "WHAT IT IS", 460.0).flex(200.0),
     ];
-    let widths = column_widths(&layout, &specs);
+    let widths = fitted_widths(&layout, &specs, room);
     let total = grid_total(&widths);
 
     // By name to find one, or by value to see which of forty figures is the
@@ -2270,6 +2750,62 @@ pub fn metric_grid(
     )
 }
 
+/// [`metric_grid`] at its own height, for a page that scrolls: no bar inside
+/// the bar, no row cut in half, and what a metric means in full.
+pub fn metric_rows(studio: &Studio, scope: impl Into<String>, stats: &[Stat]) -> Element<'static, Message> {
+    let layout = GridLayout::new(studio, scope);
+    let specs = vec![GridColumn::new("metric", "METRIC", 270.0), GridColumn::new("value", "VALUE", 250.0)];
+    let widths = column_widths(&layout, &specs);
+    let mut stats: Vec<&Stat> = stats.iter().collect();
+    sort_rows(&layout, &mut stats, |stat, column| match column {
+        "value" => SortKey::cell(Some(&stat.value)),
+        _ => SortKey::text(&stat.metric),
+    });
+    let mut body = column![grid_header(&layout, &specs, &widths), rule::horizontal(1).style(theme::hairline)].width(Fill);
+    for (index, stat) in stats.into_iter().enumerate() {
+        let (value, colour) = match stat.value.trim() {
+            "" if names_a_failure(&stat.metric) => ("none".to_string(), theme::TEXT_FAINT),
+            _ if in_trouble(stat) => (format_metric(&stat.metric, &stat.value), theme::BAD),
+            "true" | "on" | "t" => (stat.value.clone(), theme::OK),
+            "false" | "off" | "f" => (stat.value.clone(), theme::TEXT_DIM),
+            _ => (format_metric(&stat.metric, &stat.value), theme::TEXT),
+        };
+        body = body.push(grid_stripe(
+            index,
+            row![
+                text(stat.metric.clone()).size(12).font(theme::MONO).color(theme::TEXT_DIM).width(Length::Fixed(widths[0])),
+                text(value).size(12).font(theme::MONO).color(colour).width(Length::Fixed(widths[1])),
+                text(stat.detail.clone()).size(11).color(theme::TEXT_FAINT).width(Fill),
+            ]
+            .spacing(6)
+            .padding([2, 6])
+            .into(),
+        ));
+    }
+    let body: Element<'static, Message> = body.into();
+    if !layout.resizing {
+        return body;
+    }
+    iced::widget::mouse_area(body)
+        .on_move(|point| Message::ColumnResizeMove(point.x))
+        .on_release(Message::EndColumnResize)
+        .on_exit(Message::EndColumnResize)
+        .into()
+}
+
+/// Whether a metric is blank, zero or false unless something went wrong.
+pub fn names_a_failure(metric: &str) -> bool {
+    ["fail", "panic", "poison", "error", "held_by"].iter().any(|word| metric.contains(word))
+}
+
+/// Whether it did.
+pub fn in_trouble(stat: &Stat) -> bool {
+    names_a_failure(&stat.metric)
+        && !matches!(stat.value.trim(), "" | "0" | "false" | "f" | "off" | "none" | "(none)" | "(never)")
+        // Counts since the start that a server retries by itself.
+        && !stat.metric.contains("replication")
+}
+
 /// A plain cell: the value, or a marked `NULL`.
 ///
 /// The marker is dim and italic-adjacent rather than the literal text `NULL`,
@@ -2280,12 +2816,14 @@ pub fn plain_cell(value: Option<&str>, numeric: bool) -> Element<'_, Message> {
         None => text("∅").size(12).font(theme::MONO).color(theme::TEXT_FAINT).into(),
         // An encrypted column's value, read by a role without its vault's
         // SELECT (RasterizedDB enterprise): what it is, not base64 noise.
-        Some(v) if v.starts_with("rdbenc1:") => text("🔒 encrypted (no access to its vault)")
+        Some(v) if v.starts_with("rdbenc1:") => text("encrypted: no access to its vault")
             .size(12)
             .font(theme::MONO)
             .color(theme::TEXT_FAINT)
             .wrapping(iced::widget::text::Wrapping::None)
             .into(),
+        // Not the same as NULL, and nothing to see otherwise.
+        Some("") => text("(empty)").size(11).font(theme::MONO).color(theme::TEXT_FAINT).into(),
         // One line, cut at the cell's edge rather than wrapped onto the
         // rows below; a narrow column is widened by dragging its edge.
         Some(text_value) => text(elide(text_value, 220))
@@ -2373,6 +2911,7 @@ mod tests {
             on_scroll: None,
             sort: None,
             sorted_by_server: false,
+            shown: None,
         }
     }
 
@@ -2399,6 +2938,31 @@ mod tests {
         let mut widths = HashMap::new();
         widths.insert(width_key("tables", "name"), 340.0);
         assert_eq!(column_widths(&layout(&widths, "tables"), &columns()), vec![340.0, 90.0]);
+    }
+
+    #[test]
+    fn flexible_columns_make_a_grid_fit() {
+        let columns = vec![
+            GridColumn::new("statement", "STATEMENT", 600.0).flex(200.0),
+            GridColumn::new("rows", "ROWS", 100.0).right(),
+            GridColumn::new("user", "USER", 100.0).flex(50.0),
+        ];
+        let none = HashMap::new();
+        let fitted = |room: f32| fitted_widths(&layout(&none, "g"), &columns, room);
+        for room in [365.0 + GRIP, 500.0, 900.0, 1600.0] {
+            let widths = fitted(room);
+            assert!((grid_total(&widths) - room).abs() < 0.01, "{room}: {widths:?}");
+            assert!(widths[0] >= 200.0 && widths[1] == 100.0 && widths[2] >= 50.0, "{room}: {widths:?}");
+        }
+        // Too narrow for all three: two fill it, and none is cut in half.
+        let widths = fitted(340.0);
+        assert!((grid_total(&widths[..2]) - 340.0).abs() < 0.01, "{widths:?}");
+        // No room at all is a pane not laid out yet.
+        assert_eq!(fitted(0.0), vec![600.0, 100.0, 100.0]);
+
+        let mut dragged = HashMap::new();
+        dragged.insert(width_key("g", "statement"), 640.0);
+        assert_eq!(fitted_widths(&layout(&dragged, "g"), &columns, 500.0)[0], 640.0);
     }
 
     /// Two grids both have a `name` column, and they are not the same column.

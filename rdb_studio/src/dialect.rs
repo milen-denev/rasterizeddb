@@ -37,7 +37,7 @@ use crate::model::{
     BrokerSubscription, BrokerTopic,
     BackupEntry, BranchDiffRow, BranchForm, BranchInfo, BranchPointKind, ColumnInfo,
     ConfigEntry, DatabaseInfo, Flavor, KvStore, Grid, IndexInfo, IndexOwner, MergePolicy, PartitionInfo,
-    PeerStatus, Relationship, RestoreReport, RebalanceStep, RestoreTarget, ReplicationSlot, StartupProfile, VerifyRow, DeclaredPartition, RoleInfo, ShardInfo, ShardsSnapshot, Stat,
+    PeerStatus, Relationship, RestoreReport, RebalanceStep, RestoreTarget, ReplicationSlot, Publication, StartupProfile, VerifyRow, DeclaredPartition, RoleInfo, ShardInfo, ShardsSnapshot, Stat,
     StatementRecord, StatementShape, StorageLocation, TableInfo, TableLoad, TablePlacement,
 };
 
@@ -647,6 +647,69 @@ pub fn redact_passwords(sql: &str) -> String {
     lines.join("\n")
 }
 
+/// [`redact_passwords`], and every other secret a statement is likely to
+/// hold: for what is written to a file and stays there.
+///
+/// A string given to a name that says it is one (`s3.secret_key = '…'`), a
+/// `password=…` within a connection string, and the password of a URL.
+pub fn redact_secrets(sql: &str) -> String {
+    const NAMES: [&str; 7] =
+        ["secret", "password", "passphrase", "token", "private_key", "access_key", "api_key"];
+    let sql = redact_passwords(sql);
+    let lexed = crate::sqllex::lex(&sql);
+    let mut cuts: Vec<(usize, usize, usize, String)> = Vec::new();
+    let mut named = false;
+    for token in &lexed.tokens {
+        let text = lexed.text(token);
+        match token.token.kind {
+            crate::sqllex::Kind::Comment => continue,
+            crate::sqllex::Kind::String => {
+                let masked = if named { "'********'".to_string() } else { mask_within(text) };
+                if masked != text {
+                    cuts.push((token.line, token.token.start, token.token.end, masked));
+                }
+                // The next line of a literal is a string of its own.
+                continue;
+            }
+            crate::sqllex::Kind::Word if text.eq_ignore_ascii_case("to") => continue,
+            crate::sqllex::Kind::Operator => continue,
+            crate::sqllex::Kind::Word | crate::sqllex::Kind::Quoted => {
+                let name = text.to_ascii_lowercase();
+                named = NAMES.iter().any(|secret| name.contains(secret));
+            }
+            _ => named = false,
+        }
+    }
+    if cuts.is_empty() {
+        return sql;
+    }
+    let mut lines: Vec<String> = crate::sqllex::lines(&sql).iter().map(|l| l.to_string()).collect();
+    for (line, start, end, masked) in cuts.into_iter().rev() {
+        lines[line].replace_range(start..end, &masked);
+    }
+    lines.join("\n")
+}
+
+/// A string literal without the password of a connection string or URL in it.
+fn mask_within(literal: &str) -> String {
+    let mut out = literal.to_string();
+    if let Some(at) = out.to_ascii_lowercase().find("password=") {
+        let from = at + "password=".len();
+        let to = out[from..].find([' ', '\'', '&', ';']).map_or(out.len(), |n| from + n);
+        out.replace_range(from..to, "********");
+    }
+    if let Some(scheme) = out.find("://") {
+        let from = scheme + 3;
+        let host = out[from..].find(['/', '?', ' ']).map_or(out.len(), |n| from + n);
+        if let Some(at) = out[from..host].rfind('@')
+            && let Some(colon) = out[from..from + at].find(':')
+        {
+            out.replace_range(from + colon + 1..from + at, "********");
+        }
+    }
+    out
+}
+
 /// What to send for the runtime configuration.
 pub fn config_sql(flavor: Flavor) -> &'static str {
     match flavor {
@@ -774,11 +837,17 @@ pub fn parse_statement_records(grid: &Grid) -> Vec<StatementRecord> {
             username: grid.value(row, "username").unwrap_or_default().to_string(),
             statement: grid.value(row, "statement").unwrap_or_default().to_string(),
             error: grid.value(row, "error").unwrap_or_default().to_string(),
+            own: false,
         })
         .collect()
 }
 
 pub fn parse_statement_shapes(grid: &Grid) -> Vec<StatementShape> {
+    // A server from before 1.2.10 has neither column.
+    let kept = |row, column: &str| {
+        grid.column_index(column)?;
+        Some(grid.value(row, column).unwrap_or_default().trim().to_string())
+    };
     (0..grid.rows.len())
         .map(|row| StatementShape {
             queryid: grid.value(row, "queryid").unwrap_or_default().trim().to_string(),
@@ -793,7 +862,10 @@ pub fn parse_statement_shapes(grid: &Grid) -> Vec<StatementShape> {
             materialised: grid.number(row, "materialised"),
             materialised_ms: grid.real(row, "materialised_ms"),
             errors: grid.number(row, "errors"),
+            last_sqlstate: kept(row, "last_sqlstate"),
+            last_error: kept(row, "last_error"),
             last_seen: grid.value(row, "last_seen").unwrap_or_default().trim().to_string(),
+            own: false,
             statement: grid.value(row, "statement").unwrap_or_default().to_string(),
         })
         .collect()
@@ -1491,6 +1563,51 @@ pub fn parse_replication_slots(grid: &Grid) -> Vec<ReplicationSlot> {
 /// Drops a slot. Refused by both servers while a consumer is attached.
 pub fn drop_replication_slot_sql(name: &str) -> String {
     format!("SELECT pg_drop_replication_slot({})", quote_literal(name))
+}
+
+/// Every publication. The columns both servers have.
+pub fn publications_sql() -> &'static str {
+    "SELECT pubname, puballtables FROM pg_publication ORDER BY pubname"
+}
+
+/// The tables of every publication, one row each.
+pub fn publication_tables_sql() -> &'static str {
+    "SELECT pubname, tablename FROM pg_publication_tables ORDER BY pubname, tablename"
+}
+
+pub fn parse_publications(publications: &Grid, tables: &Grid) -> Vec<Publication> {
+    (0..publications.rows.len())
+        .filter_map(|row| {
+            let name = publications.value(row, "pubname")?.to_string();
+            let all_tables = matches!(publications.value(row, "puballtables"), Some("t" | "true"));
+            let tables = (0..tables.rows.len())
+                .filter(|_| !all_tables)
+                .filter(|r| tables.value(*r, "pubname") == Some(name.as_str()))
+                .filter_map(|r| tables.value(r, "tablename").map(str::to_string))
+                .collect();
+            Some(Publication { name, all_tables, tables })
+        })
+        .collect()
+}
+
+/// `CREATE PUBLICATION` over a comma-separated list of tables, or over every
+/// table when the list is empty.
+pub fn create_publication_sql(name: &str, tables: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("a publication needs a name".to_string());
+    }
+    let tables: Vec<String> =
+        tables.split(',').map(str::trim).filter(|t| !t.is_empty()).map(quote_ident).collect();
+    Ok(if tables.is_empty() {
+        format!("CREATE PUBLICATION {} FOR ALL TABLES", quote_ident(name))
+    } else {
+        format!("CREATE PUBLICATION {} FOR TABLE {}", quote_ident(name), tables.join(", "))
+    })
+}
+
+pub fn drop_publication_sql(name: &str) -> String {
+    format!("DROP PUBLICATION {}", quote_ident(name))
 }
 
 pub fn parse_restore_report(grid: &Grid) -> Option<RestoreReport> {
@@ -2960,9 +3077,89 @@ LEFT JOIN pg_tablespace t ON t.oid = d.dattablespace
 WHERE NOT d.datistemplate
 ORDER BY d.datname";
 
+/// A statement with its values and layout taken out, so that one the console
+/// sent is known again in the server's lists, which write `$1` for a value
+/// and may cut a long text short.
+pub fn statement_key(sql: &str) -> String {
+    use crate::sqllex::{self, Kind};
+    const LONG: usize = 240;
+    let lexed = sqllex::lex(sql);
+    let mut key = String::new();
+    for token in &lexed.tokens {
+        let text = lexed.text(token);
+        let part = match token.token.kind {
+            Kind::Comment => continue,
+            Kind::Number | Kind::String | Kind::Param => "?".to_string(),
+            Kind::Word => text.to_ascii_uppercase(),
+            _ if text.trim().is_empty() || text == ";" => continue,
+            _ => text.to_string(),
+        };
+        key.push_str(&part);
+        key.push(' ');
+        if key.len() >= LONG {
+            break;
+        }
+    }
+    match key.char_indices().nth(LONG) {
+        Some((at, _)) => key[..at].to_string(),
+        None => key,
+    }
+}
+
+/// The name of the button that sends `sql`: what it does, in the statement's
+/// own words.
+pub fn statement_verb(sql: &str) -> String {
+    let upper = sql.trim_start().to_ascii_uppercase();
+    let words: Vec<&str> = upper.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')).filter(|w| !w.is_empty()).collect();
+    let word = |at: usize| words.get(at).copied().unwrap_or_default();
+    match word(0) {
+        "DROP" if word(1) == "MATERIALIZED" => "DROP VIEW".to_string(),
+        "DROP" | "TRUNCATE" if matches!(word(1), "TABLE" | "INDEX" | "VIEW" | "DATABASE" | "ROLE" | "USER" | "FUNCTION" | "TRIGGER" | "PUBLICATION" | "SUBSCRIPTION" | "TOPIC" | "BRANCH") => {
+            format!("{} {}", word(0), word(1))
+        }
+        "DROP" => "DROP".to_string(),
+        "TRUNCATE" => "TRUNCATE".to_string(),
+        "DELETE" => "DELETE ROW".to_string(),
+        "VACUUM" if word(1) == "FULL" => "VACUUM FULL".to_string(),
+        "VACUUM" => "VACUUM".to_string(),
+        "ALTER" => match words.iter().position(|w| *w == "DROP") {
+            Some(at) if matches!(word(at + 1), "COLUMN" | "CONSTRAINT" | "PARTITION") => format!("DROP {}", word(at + 1)),
+            Some(_) => "DROP".to_string(),
+            None => format!("ALTER {}", word(1)).trim_end().to_string(),
+        },
+        "SELECT" if word(1) == "PG_TERMINATE_BACKEND" => "END SESSION".to_string(),
+        "SELECT" | "" => "RUN".to_string(),
+        verb => verb.to_string(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+
+    #[test]
+    fn a_statement_is_known_by_its_shape() {
+        let sent = statement_key("SELECT * FROM \"t\" WHERE \"id\" > 5 ORDER BY \"id\" LIMIT 200;");
+        assert_eq!(sent, statement_key("select *\n FROM \"t\" where \"id\" > $1 order by \"id\" limit $2"));
+        assert_ne!(sent, statement_key("SELECT * FROM \"u\" WHERE \"id\" > 5 ORDER BY \"id\" LIMIT 200"));
+        assert_eq!(statement_key("SHOW TABLES"), statement_key("show tables -- mine"));
+    }
+
+    #[test]
+    fn a_dialogs_button_says_what_it_does() {
+        for (sql, verb) in [
+            ("DROP TABLE \"t\"", "DROP TABLE"),
+            ("DELETE FROM \"t\" WHERE \"id\" = '1'", "DELETE ROW"),
+            ("VACUUM FULL \"t\"", "VACUUM FULL"),
+            ("ALTER TABLE \"t\" DROP COLUMN \"c\"", "DROP COLUMN"),
+            ("ALTER TABLE \"t\" SET ACCESS METHOD columnar", "ALTER TABLE"),
+            ("SELECT pg_terminate_backend(7)", "END SESSION"),
+            ("REFRESH MATERIALIZED VIEW v", "REFRESH"),
+        ] {
+            assert_eq!(statement_verb(sql), verb, "{sql}");
+        }
+    }
 
     #[test]
     fn a_refusal_to_this_login_is_not_a_missing_feature() {
@@ -3330,6 +3527,46 @@ mod tests {
         assert_eq!(theirs.rows_scanned, None);
         assert_eq!(theirs.errors, None);
         assert!(theirs.last_seen.is_empty());
+        assert_eq!((theirs.last_sqlstate.clone(), theirs.last_error.clone()), (None, None));
+    }
+
+    #[test]
+    fn what_goes_to_a_file_holds_no_secret() {
+        for (sql, kept) in [
+            ("SET CONFIG s3.secret_key = 'abc'", "SET CONFIG s3.secret_key = '********'"),
+            ("ALTER SYSTEM SET x.api_key TO 'abc'", "ALTER SYSTEM SET x.api_key TO '********'"),
+            (
+                "CREATE SUBSCRIPTION s CONNECTION 'host=h password=pw user=u' PUBLICATION p",
+                "CREATE SUBSCRIPTION s CONNECTION 'host=h password=******** user=u' PUBLICATION p",
+            ),
+            (
+                "IMPORT DATABASE FROM 'postgresql://u:p@ss@h:5432/db'",
+                "IMPORT DATABASE FROM 'postgresql://u:********@h:5432/db'",
+            ),
+            ("CREATE ROLE a PASSWORD 'x'", "CREATE ROLE a PASSWORD '********'"),
+        ] {
+            assert_eq!(redact_secrets(sql), kept);
+        }
+        for plain in ["SELECT 'https://example.com/a:b@c'", "SELECT token FROM t WHERE name = 'x'", "SELECT 'a'"] {
+            assert_eq!(redact_secrets(plain), plain);
+        }
+    }
+
+    /// A server that keeps the last failure says so per shape; one without
+    /// the columns must not read as "never failed".
+    #[test]
+    fn a_shape_s_last_failure_is_read_where_the_server_keeps_it() {
+        let row = |state: Option<&str>, error: Option<&str>| {
+            vec![Some("1".to_string()), state.map(str::to_string), error.map(str::to_string)]
+        };
+        let grid = Grid {
+            columns: ["queryid", "last_sqlstate", "last_error"].map(str::to_string).to_vec(),
+            rows: vec![row(Some("42P01"), Some("relation \"x\" does not exist")), row(None, None)],
+            ..Grid::default()
+        };
+        let shapes = parse_statement_shapes(&grid);
+        assert_eq!(shapes[0].last_sqlstate.as_deref(), Some("42P01"));
+        assert_eq!(shapes[1].last_error.as_deref(), Some(""));
     }
 
     /// The console sends each server its own spelling, even though
@@ -3538,6 +3775,14 @@ mod tests {
         assert!(sql.contains("'o''brien'::regclass"));
     }
 
+    /// `js.enabled = not built` lists `on` and `off` and takes neither.
+    #[test]
+    fn a_setting_that_is_not_built_in_is_not_offered() {
+        let entry = ConfigEntry { value: "not built".into(), hot: true, options: "on|off".into(), ..ConfigEntry::default() };
+        assert!(!entry.editable());
+        assert!(ConfigEntry { value: "off".into(), ..entry }.editable());
+    }
+
     #[test]
     fn a_cold_setting_is_refused_rather_than_sent() {
         let entry = ConfigEntry {
@@ -3643,6 +3888,15 @@ mod tests {
         // The server's own list wins over every fallback.
         let reported = entry("mode", "async", "async|all");
         assert_eq!(reported.choices().len(), 2);
+        // RasterizedDB lists some with commas.
+        let commas = entry("key_reads_by_index", "on", "on, off");
+        assert_eq!(commas.choices().iter().map(|c| c.to_string()).collect::<Vec<_>>(), ["on", "off"]);
+        assert_eq!(choice_of(&commas.choices(), "off"), Some((1, String::new())));
+        // A range is not a choice of one.
+        let bounded = entry("row_group_rows", "122880", "1024 to 122880");
+        assert!(bounded.choices().is_empty());
+        assert_eq!(bounded.range(), Some("1024 to 122880"));
+        assert_eq!(mode.range(), None);
         // A number is a text box.
         assert!(entry("ack_timeout_ms", "5000", "").choices().is_empty());
         // PostgreSQL lists an empty value among an enum's choices.
@@ -3798,6 +4052,22 @@ mod tests {
         assert_eq!(slots.len(), 1);
         assert!(!slots[0].temporary && slots[0].active);
         assert_eq!(drop_replication_slot_sql("dbz"), "SELECT pg_drop_replication_slot('dbz')");
+    }
+
+    #[test]
+    fn a_publication_lists_its_tables_or_all_of_them() {
+        let publications = index_grid(&["pubname", "puballtables"], &[&["every", "t"], &["some", "false"]]);
+        let tables = index_grid(
+            &["pubname", "tablename"],
+            &[&["every", "a"], &["some", "a"], &["some", "b"]],
+        );
+        let read = parse_publications(&publications, &tables);
+        assert!(read[0].all_tables && read[0].tables.is_empty());
+        assert_eq!((read[1].all_tables, read[1].tables.as_slice()), (false, &["a".to_string(), "b".into()][..]));
+
+        assert_eq!(create_publication_sql("p", " ").unwrap(), "CREATE PUBLICATION \"p\" FOR ALL TABLES");
+        assert_eq!(create_publication_sql("p", "a, B,").unwrap(), "CREATE PUBLICATION \"p\" FOR TABLE \"a\", \"B\"");
+        assert!(create_publication_sql(" ", "a").is_err());
     }
 
     /// Only `Latest` replays everything; the warning hangs off this.

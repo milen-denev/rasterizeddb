@@ -43,6 +43,11 @@ dirs = "7"
 keyring = "4.2.0"
 rfd = { version = "0.18.0", default-features = false, features = ["xdg-portal"] }
 
+[dev-dependencies]
+# Draws the pages without a window, for tests/screens.rs.
+iced_test = "0.14.0"
+futures-util = "0.3"
+
 [features]
 default = []
 # The enterprise pages: ledger tables and secret vaults.

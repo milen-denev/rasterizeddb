@@ -25,7 +25,7 @@ fn main() -> iced::Result {
 
     let opening = std::env::args().nth(1);
 
-    iced::application(move || app::Studio::new(opening.clone()), app::Studio::update, app::Studio::view)
+    iced::application(move || app::Studio::launch(opening.clone()), app::Studio::update, app::Studio::view)
         .title(app::Studio::title)
         .subscription(app::Studio::subscription)
         // The parameter is annotated so the closure is inferred as

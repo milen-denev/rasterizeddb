@@ -1,4 +1,7 @@
-//! The SQL editor, its tools, and what came back.
+//! The SQL editor, its tabs and tools, and what came back.
+//!
+//! What surrounds the text (tabs, snippets, the kept history, the plan, one
+//! cell in full) is [`crate::workbench`]'s; this draws it.
 //!
 //! Several statements can be sent at once and each reports separately. That is
 //! not a convenience: a migration whose fourth statement failed needs to say
@@ -32,7 +35,9 @@
 //! | Ctrl+Enter | runs everything |
 //! | Ctrl+Shift+Enter | runs the statement the cursor is in |
 //! | Enter | a new line at the same indentation, one deeper after `(` |
-//! | Tab / Shift+Tab | indent / unindent — the selected lines, if any |
+//! | Tab / Shift+Tab | the marked suggestion, else indent / unindent — the selected lines, if any |
+//! | Ctrl+E / Ctrl+Shift+E | EXPLAIN / EXPLAIN ANALYZE the statement the cursor is in |
+//! | Ctrl+T / Ctrl+W | a new tab / closes this one |
 //! | Ctrl+/ | comments the lines out, or back in |
 //! | Ctrl+Space | completes the table, column or keyword being typed |
 //! | Ctrl+Shift+F | formats |
@@ -49,10 +54,11 @@ use iced::{Center, Element, Fill, Length};
 
 use crate::app::{Message, RowLimit, Studio, Template};
 use crate::export::Format;
-use crate::model::{Flavor, Outcome, age, duration};
+use crate::model::{Flavor, Grid, Outcome, age, duration};
 use crate::sqlhl;
 use crate::sqllint::{self, Diagnostic, Severity};
 use crate::theme;
+use crate::workbench::{Msg, Side};
 
 use super::{framed, plain_cell, result_grid, small_button};
 
@@ -63,6 +69,7 @@ pub fn editor_id() -> iced::widget::Id {
 
 pub fn view(studio: &Studio) -> Element<'_, Message> {
     let (settings, diagnostics) = analyse(studio);
+    let suggesting = !studio.completions.is_empty();
 
     let editor = text_editor(&studio.editor)
         .id(editor_id())
@@ -71,31 +78,78 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         .font(theme::MONO)
         .size(13)
         .padding(10)
-        .height(Length::Fixed(if studio.editor_tall { 560.0 } else { 260.0 }))
+        .height(Fill)
         .style(theme::editor)
         .highlight_with::<sqlhl::Sql>(settings, sqlhl::format)
-        .key_binding(key_binding);
+        .key_binding(move |press| key_binding(press, suggesting));
 
     let mut panel = column![
+        doc_tabs(studio),
         toolbar(studio),
-        container(editor).width(Fill),
+        container(editor).width(Fill).height(Length::FillPortion(if studio.editor_tall { 3 } else { 2 })),
+        // One line of one height, whichever it is, so the page does not jump
+        // as suggestions come and go.
+        container(if suggesting { completion_list(studio) } else { footer(studio, &diagnostics) })
+            .height(Length::Fixed(26.0))
+            .center_y(Length::Fixed(26.0)),
     ]
-    .spacing(8);
-    if !studio.completions.is_empty() {
-        panel = panel.push(completion_list(studio));
-    }
+    .spacing(6);
     if !diagnostics.is_empty() {
         panel = panel.push(problems(&diagnostics));
     }
-    let panel = panel.push(footer(studio, &diagnostics))
+    let panel = panel
         .push(rule::horizontal(1).style(theme::hairline))
-        .push(results(studio));
+        .push(container(results(studio)).height(Length::FillPortion(if studio.editor_tall { 1 } else { 3 })));
 
+    let mut page = row![container(panel).padding(10).width(Fill).height(Fill).style(theme::panel)].spacing(10);
+    if let Some(cell) = &studio.workbench.cell {
+        page = page.push(super::cell::view(cell, None));
+    } else {
+        match studio.side_shown() {
+            Side::History => page = page.push(history(studio)),
+            Side::Snippets => page = page.push(snippets(studio)),
+            Side::Hidden => {}
+        }
+    }
+    page.into()
+}
+
+/// The open tabs, each with what closes it.
+fn doc_tabs(studio: &Studio) -> Element<'_, Message> {
+    let work = &studio.workbench;
+    let mut bar = row![].spacing(2).align_y(Center);
+    for (index, doc) in work.docs.iter().enumerate() {
+        let active = index == work.active;
+        let running = studio.query_cancel.is_some() && work.sent.as_ref().is_some_and(|s| s.doc == doc.id);
+        let name = if running { format!("{} (running)", doc.name) } else { doc.name.clone() };
+        bar = bar.push(
+            row![
+                button(text(super::elide(&name, 32).into_owned()).size(11).font(theme::MONO))
+                    .padding([4, 10])
+                    .style(theme::tree_item(active))
+                    .on_press_maybe((!active).then_some(send(Msg::Switch(index)))),
+                button(text("×").size(11).font(theme::MONO))
+                    .padding([4, 7])
+                    .style(theme::tree_item(active))
+                    .on_press(send(Msg::Close(index))),
+            ]
+            .align_y(Center),
+        );
+    }
+    bar = bar.push(button(text("+").size(12).font(theme::MONO)).padding([3, 9]).style(theme::secondary).on_press(send(Msg::New)));
+    let side = |label: &'static str, side: Side| {
+        super::chip(label, (studio.side_shown() == side).then_some(0), Some(send(Msg::Side(side))))
+    };
     row![
-        container(framed("SQL", None, panel.into())).width(Fill),
-        history(studio),
+        scrollable(bar)
+            .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(3).scroller_width(3)))
+            .style(theme::scroller)
+            .width(Fill),
+        side("HISTORY", Side::History),
+        side("SNIPPETS", Side::Snippets),
     ]
-    .spacing(10)
+    .spacing(6)
+    .align_y(Center)
     .into()
 }
 
@@ -127,7 +181,11 @@ fn analyse(studio: &Studio) -> (sqlhl::Settings, Vec<Diagnostic>) {
     (settings, diagnostics)
 }
 
-fn key_binding(press: text_editor::KeyPress) -> Option<Binding<Message>> {
+fn send(msg: Msg) -> Message {
+    Message::Workbench(msg)
+}
+
+fn key_binding(press: text_editor::KeyPress, suggesting: bool) -> Option<Binding<Message>> {
     use iced::keyboard::Key;
     use iced::keyboard::key::Named;
 
@@ -165,34 +223,58 @@ fn key_binding(press: text_editor::KeyPress) -> Option<Binding<Message>> {
             Some(Binding::Custom(Message::EditorNewline))
         }
         Key::Named(Named::Tab) if shift => edit(Edit::Unindent),
-        Key::Named(Named::Tab) if !command => edit(Edit::Indent),
+        // Taken and nothing done here: the window's listener sees it and
+        // closes the list, and the editor keeps the focus.
+        Key::Named(Named::Escape) if suggesting => Some(Binding::Sequence(Vec::new())),
+        Key::Named(Named::ArrowDown) if suggesting && !command && !shift => {
+            Some(Binding::Custom(send(Msg::MoveSuggestion(1))))
+        }
+        Key::Named(Named::ArrowUp) if suggesting && !command && !shift => {
+            Some(Binding::Custom(send(Msg::MoveSuggestion(-1))))
+        }
+        Key::Named(Named::Tab) if !command => Some(Binding::Custom(send(Msg::Accept))),
         Key::Character("/") if command => Some(Binding::Custom(Message::ToggleComment)),
         _ if command && shift && letter == Some('f') => Some(Binding::Custom(Message::FormatSql)),
         _ if command && !shift && letter == Some('s') => {
             Some(Binding::Custom(Message::SaveSqlFile))
         }
+        _ if command && letter == Some('e') => Some(Binding::Custom(send(Msg::Explain(shift)))),
+        _ if command && !shift && letter == Some('z') => Some(Binding::Custom(send(Msg::Undo))),
+        _ if command && ((shift && letter == Some('z')) || (!shift && letter == Some('y'))) => {
+            Some(Binding::Custom(send(Msg::Redo)))
+        }
+        _ if command && !shift && letter == Some('w') => Some(Binding::Custom(send(Msg::CloseThis))),
+        // The window's own keys; bare arrows and Esc stay the editor's.
+        _ if command || matches!(press.key, Key::Named(Named::F1 | Named::F5)) => {
+            match crate::shortcuts::global(&press.key, press.physical_key, press.modifiers) {
+                Some(message) => Some(Binding::Custom(message)),
+                None => Binding::from_key_press(press),
+            }
+        }
         _ => Binding::from_key_press(press),
     }
 }
 
-/// What Ctrl+Space found for the word before the cursor, one click each.
+/// What the word before the cursor may become. Tab takes the marked one.
 fn completion_list(studio: &Studio) -> Element<'_, Message> {
     const SHOWN: usize = 40;
-    let mut list = row![text("complete").size(10).color(theme::TEXT_FAINT)]
-        .spacing(4)
-        .align_y(Center);
-    for choice in studio.completions.iter().take(SHOWN) {
-        list = list.push(small_button(choice.clone(), Some(Message::ApplyCompletion(choice.clone()))));
+    let mut list = row![].spacing(4).align_y(Center);
+    // From the marked one on, so that it is never scrolled out of sight.
+    let first = studio.workbench.suggestion.saturating_sub(3);
+    for (index, choice) in studio.completions.iter().enumerate().skip(first).take(SHOWN) {
+        list = list.push(super::chip(
+            choice,
+            (index == studio.workbench.suggestion).then_some(0),
+            Some(Message::ApplyCompletion(choice.clone())),
+        ));
     }
-    if studio.completions.len() > SHOWN {
-        list = list.push(
-            text(format!("+{} more — type more of the name", studio.completions.len() - SHOWN))
-                .size(10)
-                .color(theme::TEXT_FAINT),
-        );
-    }
+    list = list.push(
+        text(format!("{} · Tab takes the marked one, arrows move, Esc closes", studio.completions.len()))
+            .size(10)
+            .color(theme::TEXT_FAINT),
+    );
     scrollable(list)
-        .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::default()))
+        .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(2).scroller_width(2)))
         .style(theme::scroller)
         .into()
 }
@@ -226,7 +308,7 @@ fn problems<'a>(diagnostics: &[Diagnostic]) -> Element<'a, Message> {
         );
     }
 
-    container(scrollable(list).style(theme::scroller))
+    container(scrollable(list).spacing(8).style(theme::scroller))
         .max_height(92.0)
         .width(Fill)
         .padding(2)
@@ -244,55 +326,63 @@ fn toolbar(studio: &Studio) -> Element<'_, Message> {
     // would have no way to be cancelled.
     let idle = studio.query_cancel.is_none();
 
-    let mut templates = row![
-        text("insert a statement for")
-            .size(10)
-            .color(theme::TEXT_FAINT),
-        text(studio.selected_table.as_deref().unwrap_or("no table"))
-            .size(10)
-            .font(theme::MONO)
-            .color(if has_table { theme::RUST } else { theme::TEXT_FAINT }),
-    ]
-    .spacing(6)
-    .align_y(Center);
-
-    for template in Template::ALL {
-        templates = templates.push(small_button(
-            template.label(),
-            has_table.then_some(Message::InsertTemplate(template)),
-        ));
-    }
-    templates = templates.push(Space::new().width(Fill)).push(ef_search(studio, idle));
+    let table = studio.selected_table.as_deref().unwrap_or("no table");
+    let templates = if has_table {
+        Template::ALL.iter().map(|t| (t.label(), Message::InsertTemplate(*t))).collect()
+    } else {
+        Vec::new()
+    };
 
     container(
         column![
             row![
-                super::primary_button("RUN   CTRL+ENTER", idle.then_some(Message::RunQuery)),
+                super::primary_button(
+                    if crate::sqllex::statements(&studio.editor.text()).len() > 1 {
+                        "RUN ALL   CTRL+ENTER"
+                    } else {
+                        "RUN   CTRL+ENTER"
+                    },
+                    idle.then_some(Message::RunQuery),
+                ),
                 small_button("RUN STATEMENT", idle.then_some(Message::RunStatement)),
                 small_button("RUN SELECTION", idle.then_some(Message::RunSelection)),
                 small_button(
                     if studio.cancel_sent { "CANCELLING…" } else { "CANCEL" },
                     (!idle && !studio.cancel_sent).then_some(Message::CancelQuery),
                 ),
-                small_button("FORMAT", Some(Message::FormatSql)),
-                small_button("COMMENT", Some(Message::ToggleComment)),
-                small_button("CLEAR", Some(Message::ClearEditor)),
+                small_button("EXPLAIN", idle.then_some(send(Msg::Explain(false)))),
+                small_button("ANALYZE", idle.then_some(send(Msg::Explain(true)))),
                 transaction_pill(studio),
-                Space::new().width(Fill),
-                text("keep").size(10).color(theme::TEXT_FAINT),
-                pick_list(&RowLimit::ALL[..], Some(studio.row_limit), Message::SetRowLimit)
-                    .text_size(11)
-                    .padding([2, 6]),
+                row![
+                    text("keep").size(10).color(theme::TEXT_FAINT),
+                    pick_list(&RowLimit::ALL[..], Some(studio.row_limit), Message::SetRowLimit)
+                        .text_size(11)
+                        .padding([4, 6]),
+                ]
+                .spacing(6)
+                .align_y(Center),
                 small_button(
                     if studio.editor_tall { "SHORTER" } else { "TALLER" },
                     Some(Message::ToggleEditorSize),
                 ),
-                small_button("OPEN .SQL", Some(Message::OpenSqlFile)),
-                small_button("SAVE .SQL", Some(Message::SaveSqlFile)),
+                super::menu("STATEMENT FOR", templates),
+                text(table).size(10).font(theme::MONO).color(theme::TEXT_FAINT),
+                super::menu(
+                    "EDIT",
+                    vec![
+                        ("format", Message::FormatSql),
+                        ("comment out, or back in", Message::ToggleComment),
+                        ("open a .sql file", Message::OpenSqlFile),
+                        ("save as a .sql file", Message::SaveSqlFile),
+                    ],
+                ),
+                small_button("CLEAR", Some(Message::ClearEditor)),
             ]
             .spacing(6)
-            .align_y(Center),
-            templates,
+            .align_y(Center)
+            .wrap()
+            .vertical_spacing(6),
+            session_settings(studio, idle),
         ]
         .spacing(6),
     )
@@ -300,6 +390,17 @@ fn toolbar(studio: &Studio) -> Element<'_, Message> {
     .width(Fill)
     .style(theme::header)
     .into()
+}
+
+/// The box for `hnsw.ef_search`, on a database that has a vector to search.
+fn session_settings<'a>(studio: &'a Studio, idle: bool) -> Element<'a, Message> {
+    let vectors = !studio.vector_columns().is_empty()
+        || studio
+            .schema
+            .tables
+            .iter()
+            .any(|t| t.columns.iter().any(|c| c.data_type.to_ascii_lowercase().contains("vector")));
+    if vectors { ef_search(studio, idle) } else { Space::new().height(0).into() }
 }
 
 /// `hnsw.ef_search`: how wide a vector index's graph is walked, so how many
@@ -365,38 +466,56 @@ fn footer<'a>(studio: &'a Studio, diagnostics: &[Diagnostic]) -> Element<'a, Mes
     let warnings = diagnostics.len() - errors;
     let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
 
-    row![
+    let place = row![
         text(format!("Ln {}, Col {}", cursor.line + 1, column + 1))
-            .size(10)
+            .size(10).wrapping(iced::widget::text::Wrapping::None)
             .font(theme::MONO)
             .color(theme::TEXT_DIM),
-        text(format!("· {} lines", studio.editor.line_count()))
-            .size(10)
+        text(format!("· {}", plural(studio.editor.line_count(), "line")))
+            .size(10).wrapping(iced::widget::text::Wrapping::None)
             .font(theme::MONO)
             .color(theme::TEXT_FAINT),
         if diagnostics.is_empty() {
-            text("· no problems").size(10).font(theme::MONO).color(theme::TEXT_FAINT)
+            text("· no problems").size(10).wrapping(iced::widget::text::Wrapping::None).font(theme::MONO).color(theme::TEXT_FAINT)
         } else {
             text(format!("· {} · {}", plural(errors, "error"), plural(warnings, "warning")))
-                .size(10)
+                .size(10).wrapping(iced::widget::text::Wrapping::None)
                 .font(theme::MONO)
                 .color(if errors > 0 { theme::BAD } else { theme::WARN })
         },
-        Space::new().width(Fill),
-        text("Ctrl+Space complete · Ctrl+/ comment · Tab indent · Ctrl+Shift+F format")
-            .size(10)
-            .color(theme::TEXT_FAINT),
         match studio.last_elapsed {
-            None => text(String::new()).size(10),
-            Some(elapsed) => text(format!("last run: {} round trip", duration(elapsed)))
-                .size(10)
+            None => text(String::new()).size(10).wrapping(iced::widget::text::Wrapping::None),
+            Some(elapsed) => text(format!("· ran in {}", duration(elapsed)))
+                .size(10).wrapping(iced::widget::text::Wrapping::None)
                 .font(theme::MONO)
                 .color(theme::TEXT_DIM),
         },
     ]
+    .spacing(8);
+    // Where the two do not fit beside each other, the place is cut: it is one
+    // line, and the status bar says how long the run took too.
+    row![
+        container(place).width(Fill).clip(true),
+        small_link("UNDO", studio.workbench.can_undo().then(|| send(Msg::Undo))),
+        small_link("REOPEN TAB", (!studio.workbench.closed.is_empty()).then(|| send(Msg::Reopen))),
+        super::toggle("suggest while typing", studio.workbench.suggest, |v| send(Msg::Suggest(v))),
+    ]
     .spacing(8)
     .align_y(Center)
+    .clip(true)
     .into()
+}
+
+/// A footer button; nothing at all while it has nothing to do.
+fn small_link<'a>(label: &'static str, press: Option<Message>) -> Element<'a, Message> {
+    match press {
+        None => Space::new().width(0).into(),
+        Some(press) => button(text(label).size(10).font(theme::MONO).wrapping(iced::widget::text::Wrapping::None))
+            .padding([2, 6])
+            .style(theme::secondary)
+            .on_press(press)
+            .into(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -419,7 +538,7 @@ fn notices(studio: &Studio) -> Option<Element<'_, Message>> {
         );
     }
     Some(
-        container(scrollable(list).style(theme::scroller))
+        container(scrollable(list).spacing(8).style(theme::scroller))
             .max_height(110.0)
             .width(Fill)
             .padding(6)
@@ -436,171 +555,272 @@ fn results(studio: &Studio) -> Element<'_, Message> {
     }
 }
 
+/// A failed run: what the server said, all of it, and the way to the place.
+fn failure<'a>(studio: &'a Studio, error: &'a str) -> Element<'a, Message> {
+    let mut panel = column![text(error.to_string()).size(12).font(theme::MONO)].spacing(5);
+    let mut foot = row![].spacing(10).align_y(Center);
+    if let Some(fault) = &studio.workbench.fault {
+        for (label, said) in [("DETAIL", &fault.info.detail), ("HINT", &fault.info.hint)] {
+            // The message may hold them already, as one server writes them.
+            if let Some(said) = said.as_ref().filter(|said| !error.contains(said.as_str())) {
+                panel = panel.push(
+                    row![
+                        text(label).size(10).font(theme::MONO).color(theme::TEXT_DIM),
+                        text(said.clone()).size(12).font(theme::MONO).color(theme::TEXT_DIM),
+                    ]
+                    .spacing(8),
+                );
+            }
+        }
+        if let Some(sqlstate) = &fault.info.sqlstate {
+            foot = foot.push(super::pill(format!("SQLSTATE {sqlstate}"), theme::BAD));
+        }
+        if let Some((line, column)) = fault.at {
+            let shown = studio
+                .editor
+                .line(line)
+                .map_or(column, |l| l.text.get(..column).map_or(column, |s| s.chars().count()));
+            foot = foot.push(small_button(
+                format!("GO TO {}:{}", line + 1, shown + 1),
+                Some(Message::JumpTo(line, column)),
+            ));
+            if fault.guessed {
+                foot = foot.push(
+                    text("where the name first stands: the server gave no position").size(10).color(theme::TEXT_DIM),
+                );
+            }
+        }
+    }
+    if let Some(elapsed) = studio.last_elapsed {
+        foot = foot.push(text(format!("failed after {}", duration(elapsed))).size(10).color(theme::TEXT_DIM));
+    }
+    container(panel.push(foot)).padding(10).width(Fill).style(theme::error_box).into()
+}
+
 fn results_body(studio: &Studio) -> Element<'_, Message> {
     if let Some(error) = &studio.query_error {
-        let mut panel = column![text(error.clone()).size(12).font(theme::MONO)].spacing(4);
-        if let Some(elapsed) = studio.last_elapsed {
-            panel = panel.push(
-                text(format!("failed after {}", duration(elapsed)))
-                    .size(10)
-                    .color(theme::TEXT_DIM),
-            );
-        }
-        return container(panel)
-            .padding(10)
-            .width(Fill)
-            .style(theme::error_box)
-            .into();
+        return failure(studio, error);
     }
-
     if studio.results.is_empty() {
-        return container(text("Nothing run yet.").size(12).color(theme::TEXT_FAINT))
-            .padding(10)
-            .into();
+        return super::faint(if studio.query_cancel.is_some() { "running…" } else { "Nothing run yet." });
     }
+    let work = &studio.workbench;
+    let index = work.result.min(studio.results.len() - 1);
 
-    let total_rows: usize = studio
-        .results
-        .iter()
-        .map(|outcome| match outcome {
-            Outcome::Rows(grid) => grid.rows.len(),
-            Outcome::Affected { .. } => 0,
-        })
-        .sum();
+    // One result at a time, at the height there is: grids stacked down a page
+    // scroll inside a page that scrolls.
+    let mut tabs = row![].spacing(4).align_y(Center);
+    if studio.results.len() > 1 {
+        for (at, outcome) in studio.results.iter().enumerate() {
+            let label = match outcome {
+                Outcome::Rows(grid) => format!(
+                    "{} · {} row{}",
+                    at + 1,
+                    crate::model::count(grid.rows.len() as u64),
+                    if grid.rows.len() == 1 { "" } else { "s" }
+                ),
+                Outcome::Affected { tag, .. } => format!("{} · {}", at + 1, tag),
+            };
+            tabs = tabs.push(super::chip(&label, (at == index).then_some(0), Some(send(Msg::ShowResult(at)))));
+        }
+    }
+    let shown: Element<'_, Message> = match &studio.results[index] {
+        Outcome::Affected { tag, .. } => {
+            container(text(tag.clone()).size(12).font(theme::MONO)).padding(8).width(Fill).style(theme::ok_box).into()
+        }
+        Outcome::Rows(grid) => rows_view(studio, index, grid),
+    };
+    let mut body = column![].spacing(6);
+    if studio.results.len() > 1 {
+        body = body.push(
+            scrollable(tabs)
+                .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(3).scroller_width(3)))
+                .style(theme::scroller),
+        );
+    }
+    body.push(shown).into()
+}
 
-    let mut panes = column![].spacing(10);
-
-    panes = panes.push(
-        row![
-            text(format!(
-                "{} statement{} · {} row{}",
-                studio.results.len(),
-                if studio.results.len() == 1 { "" } else { "s" },
-                crate::model::count(total_rows as u64),
-                if total_rows == 1 { "" } else { "s" },
-            ))
+fn rows_view<'a>(studio: &'a Studio, index: usize, grid: &'a Grid) -> Element<'a, Message> {
+    let work = &studio.workbench;
+    let plan = crate::workbench::parse_plan(grid);
+    let heading = match grid.total {
+        // The row limit kept the first ones; saying only "1,000 rows" would
+        // read as the whole answer.
+        Some(total) => text(format!(
+            "the first {} of {} rows (the row limit); copies and exports hold these only",
+            crate::model::count(grid.rows.len() as u64),
+            crate::model::count(total),
+        ))
+        .color(theme::WARN),
+        None if plan.is_some() => text("plan".to_string()).color(theme::TEXT_DIM),
+        None => text(format!(
+            "{} row{}",
+            crate::model::count(grid.rows.len() as u64),
+            if grid.rows.len() == 1 { "" } else { "s" }
+        ))
+        .color(theme::TEXT_DIM),
+    };
+    let mut head = row![heading.size(11).font(theme::MONO)].spacing(8).align_y(Center);
+    if let Some(lines) = &plan {
+        head = head
+            .push(super::chip("PLAN", work.plan.then_some(0), Some(send(Msg::ShowPlan(true)))))
+            .push(super::chip("TEXT", (!work.plan).then_some(0), Some(send(Msg::ShowPlan(false)))))
+            .push(Space::new().width(Fill));
+        if work.plan {
+            let copy = small_button("COPY", Some(Message::CopyResult(index, Format::Tsv)));
+            return column![head.push(copy), super::plan::view(lines)].spacing(6).height(Fill).into();
+        }
+    }
+    let shown = work.shown(index, grid, studio.sort.get(super::QUERY_SCOPE));
+    head = head.push(
+        iced::widget::text_input("find in these rows", &work.find)
+            .on_input(|v| send(Msg::Find(v)))
+            .padding([3, 8])
             .size(11)
             .font(theme::MONO)
-            .color(theme::TEXT_DIM),
-            Space::new().width(Fill),
-            match studio.last_elapsed {
-                None => text(String::new()).size(11),
-                Some(elapsed) => text(format!("{} round trip", duration(elapsed)))
-                    .size(11)
-                    .font(theme::MONO)
-                    .color(theme::RUST),
-            },
-        ]
-        .align_y(Center),
+            .style(theme::input)
+            .width(Length::Fixed(190.0)),
     );
-
-    for (index, outcome) in studio.results.iter().enumerate() {
-        panes = panes.push(match outcome {
-            Outcome::Affected { tag, .. } => {
-                let element: Element<'_, Message> = container(
-                    text(format!("statement {} — {}", index + 1, tag))
-                        .size(12)
-                        .font(theme::MONO),
-                )
-                .padding(8)
-                .width(Fill)
-                .style(theme::ok_box)
-                .into();
-                element
-            }
-            Outcome::Rows(grid) => {
-                let usable = !grid.rows.is_empty();
-                let mut copies = row![
-                    text("copy").size(10).color(theme::TEXT_FAINT),
-                ]
-                .spacing(4)
-                .align_y(Center);
-                for format in Format::ALL {
-                    copies = copies.push(small_button(
-                        format.label(),
-                        usable.then_some(Message::CopyResult(index, format)),
-                    ));
-                }
-                copies = copies.push(
-                    text("export").size(10).color(theme::TEXT_FAINT),
-                );
-                for format in Format::ALL {
-                    copies = copies.push(small_button(
-                        format.label(),
-                        usable.then_some(Message::ExportResult(index, format)),
-                    ));
-                }
-
-                let grid_view = result_grid(
-                    grid,
-                    super::GridLayout::new(studio, super::QUERY_SCOPE),
-                    |_| false,
-                    |_, _, value| plain_cell(value, false),
-                    None,
-                );
-
-                let heading = match grid.total {
-                    // The row limit kept the first ones; saying only "1,000
-                    // rows" would read as the whole answer.
-                    Some(total) => text(format!(
-                        "statement {} — the first {} of {} rows (the row limit); copies and \
-                         exports hold these only",
-                        index + 1,
-                        crate::model::count(grid.rows.len() as u64),
-                        crate::model::count(total),
-                    ))
-                    .color(theme::WARN),
-                    None => text(format!("statement {} — {}", index + 1, grid.tag))
-                        .color(theme::TEXT_FAINT),
-                };
-                column![
-                    row![
-                        heading.size(11).font(theme::MONO),
-                        Space::new().width(Fill),
-                        copies,
-                    ]
-                    .align_y(Center),
-                    container(grid_view)
-                        .height(Length::Fixed(320.0))
-                        .width(Fill)
-                        .style(theme::panel),
-                ]
-                .spacing(4)
-                .into()
-            }
-        });
+    if let (false, Some(order)) = (work.find.trim().is_empty(), &shown.order) {
+        head = head.push(
+            text(format!("{} found", crate::model::count(order.len() as u64))).size(11).font(theme::MONO).color(theme::RUST),
+        );
+    }
+    let usable = !grid.rows.is_empty();
+    for (what, act) in
+        [("copy", Message::CopyResult as fn(usize, Format) -> Message), ("save", Message::ExportResult)]
+    {
+        let mut group = row![text(what).size(10).color(theme::TEXT_FAINT)].spacing(4).align_y(Center);
+        for format in Format::ALL {
+            group = group.push(small_button(format.label(), usable.then(|| act(index, format))));
+        }
+        head = head.push(group);
     }
 
-    scrollable(panes).height(Fill).style(theme::scroller).into()
+    let marked = work.cell.as_ref().map(|c| c.at);
+    let numeric = shown.numeric.clone();
+    let layout = super::GridLayout::new(studio, super::QUERY_SCOPE)
+        .shown(shown)
+        .virtualised(work.viewports.get(&index).copied(), |v| send(Msg::Scrolled(v)));
+    let grid_view = result_grid(
+        grid,
+        layout,
+        |_| false,
+        move |row, column, value| {
+            let right = numeric.get(column).copied().unwrap_or(false);
+            iced::widget::mouse_area(
+                container(plain_cell(value, right)).width(Fill).style(super::cell::mark(marked == Some((row, column)))),
+            )
+            .interaction(iced::mouse::Interaction::Pointer)
+            .on_press(send(Msg::QueryCell(index, row, column)))
+            .into()
+        },
+        None,
+    );
+    column![
+        head.wrap().vertical_spacing(4),
+        container(grid_view).height(Fill).width(Fill),
+    ]
+    .spacing(6)
+    .height(Fill)
+    .into()
 }
 
 // ---------------------------------------------------------------------------
-// History
+// The panel at the side
 // ---------------------------------------------------------------------------
 
+/// The statements kept by name.
+fn snippets(studio: &Studio) -> Element<'_, Message> {
+    let work = &studio.workbench;
+    let mut list = column![].spacing(4);
+    for (index, snippet) in work.snippets.iter().enumerate() {
+        list = list.push(
+            row![
+                button(
+                    column![
+                        text(snippet.name.clone()).size(12).font(theme::MONO),
+                        text(super::elide(&snippet.sql, 90).into_owned()).size(10).font(theme::MONO).color(theme::TEXT_FAINT),
+                    ]
+                    .spacing(2),
+                )
+                .width(Fill)
+                .padding([5, 8])
+                .style(theme::tree_item(false))
+                .on_press(send(Msg::InsertSnippet(index))),
+                button(text("×").size(11).font(theme::MONO))
+                    .padding([3, 8])
+                    .style(theme::destructive)
+                    .on_press(send(Msg::DeleteSnippet(index))),
+            ]
+            .spacing(4)
+            .align_y(Center),
+        );
+    }
+    if work.snippets.is_empty() {
+        list = list.push(super::faint("Keep a statement under a name; a click puts it at the cursor. They stay between sessions."));
+    }
+    container(framed(
+        "SNIPPETS",
+        None,
+        column![
+            row![
+                iced::widget::text_input("name", &work.snippet_name)
+                    .on_input(|v| send(Msg::SnippetName(v)))
+                    .on_submit(send(Msg::SaveSnippet))
+                    .padding([5, 8])
+                    .size(12)
+                    .font(theme::MONO)
+                    .style(theme::input),
+                small_button("KEEP", Some(send(Msg::SaveSnippet))),
+            ]
+            .spacing(6)
+            .align_y(Center),
+            text("the selection, or everything in the editor").size(10).color(theme::TEXT_FAINT),
+            scrollable(list).spacing(8).height(Fill).style(theme::scroller),
+        ]
+        .spacing(8)
+        .into(),
+    ))
+    .width(Length::Fixed(330.0))
+    .into()
+}
+
 fn history(studio: &Studio) -> Element<'_, Message> {
+    /// More are kept than are drawn: this is rebuilt at every redraw.
+    const DRAWN: usize = 80;
+    let work = &studio.workbench;
+    let needle = work.history_filter.trim().to_lowercase();
     let mut list = column![].spacing(3);
-
-    // Newest first: the statement someone wants back is almost always the last
-    // one they ran.
-    for (index, entry) in studio.history.iter().enumerate().rev() {
+    // Newest first: the statement someone wants back is almost always the
+    // last one they ran.
+    let mut found = studio
+        .history
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, e)| !work.failed_only || e.outcome.failed())
+        .filter(|(_, e)| needle.is_empty() || e.sql.to_lowercase().contains(&needle));
+    let mut drawn = 0;
+    for (index, entry) in found.by_ref().take(DRAWN) {
+        drawn += 1;
         let failed = entry.outcome.failed();
-
         let summary = row![
             text(if failed { "✗" } else { "✓" })
                 .size(10)
                 .font(theme::MONO)
                 .color(if failed { theme::BAD } else { theme::OK }),
-            text(entry.outcome.summary())
+            text(if !failed && entry.sql.trim_start().get(..7).is_some_and(|w| w.eq_ignore_ascii_case("explain")) {
+                "plan".to_string()
+            } else {
+                super::elide(&entry.outcome.summary(), 90).into_owned()
+            })
                 .size(9)
                 .font(theme::MONO)
-                .color(if failed { theme::BAD } else { theme::TEXT_FAINT }),
-            text("·").size(9).color(theme::TEXT_FAINT),
-            text(duration(entry.elapsed))
-                .size(9)
-                .font(theme::MONO)
-                .color(theme::TEXT_FAINT),
-            Space::new().width(Fill),
+                .color(if failed { theme::BAD } else { theme::TEXT_FAINT })
+                .width(Fill),
+            text(duration(entry.elapsed)).size(9).font(theme::MONO).color(theme::TEXT_FAINT),
             text(age(entry.at)).size(9).color(theme::TEXT_FAINT),
         ]
         .spacing(5)
@@ -609,7 +829,7 @@ fn history(studio: &Studio) -> Element<'_, Message> {
         // Clicking loads; it deliberately does not run. This list holds the
         // session's DROP and DELETE statements as readily as its SELECTs, and
         // a click that re-ran one would be a loaded gun.
-        let body = iced::widget::button(
+        let body = button(
             column![
                 text(super::elide(&entry.sql, 160))
                     .size(11)
@@ -628,12 +848,15 @@ fn history(studio: &Studio) -> Element<'_, Message> {
             column![
                 body,
                 row![
-                    small_button("RUN", Some(Message::RunHistory(index))),
+                    small_button(
+                        if crate::workbench::safe_again(&entry.sql) { "RUN" } else { "OPEN" },
+                        Some(Message::RunHistory(index)),
+                    ),
                     small_button("COPY", Some(Message::CopyHistory(index))),
                     Space::new().width(Fill),
-                    iced::widget::button(text("×").size(11).font(theme::MONO))
+                    button(text("×").size(11).font(theme::MONO))
                         .padding([3, 8])
-                        .style(theme::destructive)
+                        .style(theme::secondary)
                         .on_press(Message::DeleteHistory(index)),
                 ]
                 .spacing(4)
@@ -643,47 +866,68 @@ fn history(studio: &Studio) -> Element<'_, Message> {
             .spacing(3),
         );
     }
-
+    let more = found.count();
+    if more > 0 {
+        list = list.push(super::faint(format!("{more} older: type a part of the statement above")));
+    }
     if studio.history.is_empty() {
         list = list.push(super::faint(
-            "Every statement this session — typed or issued by a dialog — appears here with how \
-             long it took.",
+            "Every statement — typed or issued by a dialog — appears here with how long it took.",
         ));
+    } else if drawn == 0 {
+        list = list.push(super::faint("no statement matches"));
     }
 
-    let failures = studio
-        .history
-        .iter()
-        .filter(|entry| entry.outcome.failed())
-        .count();
-
-    let heading = row![
-        text(format!("{}", studio.history.len()))
-            .size(10)
-            .font(theme::MONO)
-            .color(theme::TEXT_DIM),
-        text(if failures > 0 { format!("· {} failed", failures) } else { String::new() })
-            .size(10)
-            .font(theme::MONO)
-            .color(theme::BAD),
-        Space::new().width(Fill),
-        small_button(
-            "EXPORT",
-            (!studio.history.is_empty()).then_some(Message::ExportHistory),
-        ),
-        small_button(
-            "CLEAR ALL",
-            (!studio.history.is_empty()).then_some(Message::ClearHistory),
-        ),
-    ]
-    .spacing(6)
-    .align_y(Center);
-
+    let some = !studio.history.is_empty();
     container(framed(
-        "HISTORY",
-        Some(heading.into()),
-        scrollable(list).height(Fill).style(theme::scroller).into(),
+        format!("HISTORY · {}", studio.history.len()),
+        Some(
+            row![
+                small_button("EXPORT", some.then_some(Message::ExportHistory)),
+                button(text("CLEAR ALL").size(11).font(theme::MONO))
+                    .padding([5, 10])
+                    .style(theme::destructive)
+                    .on_press_maybe((some && !work.clearing).then_some(Message::AskClearHistory(true))),
+            ]
+            .spacing(6)
+            .into(),
+        ),
+        column![
+            if work.clearing {
+                let kept = if work.keep_history { ", also those kept between sessions" } else { "" };
+                Element::from(
+                    column![
+                        text(format!("Forget all {} statements{kept}?", studio.history.len())).size(12),
+                        row![
+                            button(text("FORGET THEM").size(11).font(theme::MONO))
+                                .padding([5, 10])
+                                .style(theme::destructive)
+                                .on_press(Message::ClearHistory),
+                            small_button("KEEP", Some(Message::AskClearHistory(false))),
+                        ]
+                        .spacing(6),
+                    ]
+                    .spacing(6),
+                )
+            } else {
+                Space::new().height(0).into()
+            },
+            iced::widget::text_input("search", &work.history_filter)
+                .on_input(|v| send(Msg::HistoryFilter(v)))
+                .padding([5, 8])
+                .size(12)
+                .font(theme::MONO)
+                .style(theme::input),
+            row![
+                super::toggle("failed only", work.failed_only, |v| send(Msg::FailedOnly(v))),
+                super::toggle("keep between sessions", work.keep_history, |v| send(Msg::KeepHistory(v))),
+            ]
+            .spacing(12),
+            scrollable(list).spacing(8).height(Fill).style(theme::scroller),
+        ]
+        .spacing(8)
+        .into(),
     ))
-    .width(Length::Fixed(360.0))
+    .width(Length::Fixed(330.0))
     .into()
 }

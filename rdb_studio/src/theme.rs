@@ -21,7 +21,9 @@ use iced::{Background, Border, Color, Font, Theme, border, color};
 pub const RUST: Color = color!(0xCE422B);
 /// The brighter orange of the logo's gear, for hover and focus.
 pub const RUST_BRIGHT: Color = color!(0xF74C00);
-/// A muted rust, for a selected row that must not shout.
+/// The fill of a selected row or cell: neutral enough to read on.
+pub const PICKED: Color = color!(0x3A2520);
+/// A muted rust, for bars and selections in text.
 pub const RUST_DIM: Color = color!(0x7A2A1D);
 
 pub const BG: Color = color!(0x141110);
@@ -31,12 +33,14 @@ pub const LINE: Color = color!(0x322C28);
 pub const LINE_BRIGHT: Color = color!(0x4A423C);
 
 pub const TEXT: Color = color!(0xE8E2DC);
-pub const TEXT_DIM: Color = color!(0x9A8F86);
-pub const TEXT_FAINT: Color = color!(0x6B625B);
+pub const TEXT_DIM: Color = color!(0xADA298);
+pub const TEXT_FAINT: Color = color!(0x8F847B);
 
 pub const OK: Color = color!(0x7FA65C);
 pub const WARN: Color = color!(0xD9A441);
-pub const BAD: Color = color!(0xCF4B3F);
+/// Towards crimson: the accent is a red too, and a failure must not read as
+/// a heading.
+pub const BAD: Color = color!(0xF0567A);
 
 // --- SQL syntax -------------------------------------------------------------
 //
@@ -154,9 +158,9 @@ pub fn zebra(_: &Theme) -> container::Style {
 /// glow.
 pub fn error_box(_: &Theme) -> container::Style {
     container::Style {
-        background: Some(Background::Color(color!(0x2A1513))),
+        background: Some(Background::Color(color!(0x2B131B))),
         border: Border { color: BAD, width: 1.0, radius: border::radius(0) },
-        text_color: Some(color!(0xF0B4AE)),
+        text_color: Some(color!(0xF7BCCB)),
         ..container::Style::default()
     }
 }
@@ -221,6 +225,20 @@ pub fn secondary(_: &Theme, status: button::Status) -> button::Style {
     }
 }
 
+/// One of several options: the chosen one is outlined, so that it does not
+/// read as the page's main button.
+pub fn choice(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |theme, status| {
+        let mut style = secondary(theme, status);
+        if selected {
+            style.background = Some(Background::Color(PICKED));
+            style.text_color = TEXT;
+            style.border.color = RUST;
+        }
+        style
+    }
+}
+
 /// A destructive action, which has to look like one before it is pressed.
 pub fn destructive(_: &Theme, status: button::Status) -> button::Style {
     let (bg, text) = match status {
@@ -247,7 +265,7 @@ pub fn tab(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
             } else if hovered {
                 RAISED
             } else {
-                BG
+                Color::TRANSPARENT
             })),
             text_color: if active { TEXT } else { TEXT_DIM },
             border: Border {
@@ -266,14 +284,18 @@ pub fn tree_item(active: bool) -> impl Fn(&Theme, button::Status) -> button::Sty
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
             background: Some(Background::Color(if active {
-                RUST_DIM
+                PICKED
             } else if hovered {
                 RAISED
             } else {
                 Color::TRANSPARENT
             })),
             text_color: if active { TEXT } else { TEXT_DIM },
-            border: Border { color: Color::TRANSPARENT, width: 0.0, radius: border::radius(0) },
+            border: Border {
+                color: if active { RUST } else { Color::TRANSPARENT },
+                width: if active { 1.0 } else { 0.0 },
+                radius: border::radius(0),
+            },
             ..button::Style::default()
         }
     }
@@ -286,7 +308,7 @@ pub fn cell(selected_cell: bool) -> impl Fn(&Theme, button::Status) -> button::S
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
             background: Some(Background::Color(if selected_cell {
-                RUST_DIM
+                PICKED
             } else if hovered {
                 RAISED
             } else {
@@ -314,7 +336,7 @@ pub fn sort_header(active: bool) -> impl Fn(&Theme, button::Status) -> button::S
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
         button::Style {
             background: Some(Background::Color(if hovered { LINE } else { Color::TRANSPARENT })),
-            text_color: if active { RUST_BRIGHT } else { RUST },
+            text_color: if active || hovered { TEXT } else { TEXT_DIM },
             border: Border { color: Color::TRANSPARENT, width: 0.0, radius: border::radius(0) },
             ..button::Style::default()
         }

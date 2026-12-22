@@ -28,7 +28,7 @@ use crate::theme;
 use super::{framed, section_label, small_button};
 
 pub fn view(studio: &Studio) -> Element<'_, Message> {
-    let reload = || Some(small_button("RELOAD", Some(Message::ReloadShards)));
+    let reload = || Some(small_button("REFRESH   F5", Some(Message::ReloadShards)));
     let Some(snapshot) = &studio.shards else {
         return framed(
             "SHARDS",
@@ -55,7 +55,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         body = body.push(rebalance(studio, snapshot));
         body = body.push(gateway(studio, snapshot));
     }
-    framed("SHARDS", reload(), scrollable(body).height(Fill).style(theme::scroller).into())
+    framed("SHARDS", reload(), scrollable(body).spacing(8).height(Fill).style(theme::scroller).into())
 }
 
 const UNSUPPORTED_TITLE: &str = "This server does not report a cluster map";
@@ -221,9 +221,9 @@ fn shard_grid<'a>(studio: &'a Studio, snapshot: &'a ShardsSnapshot) -> Element<'
     let columns = vec![
         super::GridColumn::new("id", "SHARD", 70.0).right(),
         super::GridColumn::new("address", "ADDRESS", 180.0),
-        super::GridColumn::new("this", "", 90.0),
+        super::GridColumn::new("this", "HERE", 90.0),
         super::GridColumn::new("share", "SHARE", 80.0).right(),
-        super::GridColumn::new("bar", "", 130.0).unsortable(),
+        super::GridColumn::new("bar", "OF ALL", 130.0).unsortable(),
         super::GridColumn::new("ranges", "RANGES", 80.0).right(),
         super::GridColumn::new("standbys", "STANDBYS", 200.0),
     ];
@@ -490,10 +490,9 @@ fn gateway(studio: &Studio, snapshot: &ShardsSnapshot) -> Element<'static, Messa
         .filter(|(k, _)| !GATEWAY_PROMOTED.contains(&k.as_str()))
         .map(|(k, v)| Stat { metric: k.clone(), value: v.clone(), detail: String::new() })
         .collect();
-    let height = 26.0 + rest.len() as f32 * 19.0;
     column![
         section_label(format!("GATEWAY {} · SETTINGS AND COUNTERS", snapshot.gateway_value("gateway").unwrap_or(""))),
-        container(super::metric_grid(studio, "shards:gateway", &rest)).height(Length::Fixed(height)),
+        super::metric_rows(studio, "shards:gateway", &rest),
     ]
     .spacing(2)
     .into()

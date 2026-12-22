@@ -109,30 +109,29 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         .spacing(16)
         .align_y(iced::alignment::Vertical::Bottom),
         row![
-            column![
-                Space::new().height(16),
-                toggle("Save password", studio.form.save_password, Message::FormSavePassword),
-            ],
+            // As tall as the list beside it, so the two share a line.
+            container(toggle("Save password", studio.form.save_password, Message::FormSavePassword))
+                .center_y(Length::Fixed(29.0)),
             password_store(studio),
             Space::new().width(Fill),
         ]
         .spacing(16)
         .align_y(iced::alignment::Vertical::Bottom),
         verification(studio),
-        if native {
-            native_note(studio.form.login, &studio.form.host)
-        } else {
-            tls_note(studio.form.tls)
-        },
+        note(studio, native),
         row![
             primary_button(
                 if studio.connecting { "CONNECTING…" } else { "CONNECT" },
                 (!studio.connecting).then_some(Message::Connect),
             ),
-            small_button("SAVE PROFILE", Some(Message::SaveProfile)),
+            iced::widget::button(text("SAVE PROFILE").size(12).font(theme::MONO))
+                .padding([8, 16])
+                .style(theme::secondary)
+                .on_press(Message::SaveProfile),
             Space::new().width(Fill),
         ]
-        .spacing(8),
+        .spacing(8)
+        .align_y(Center),
         error(studio),
     ]
     .spacing(16)
@@ -143,7 +142,9 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         saved(studio),
     ]
     .spacing(20)
-    .padding(28);
+    .padding(28)
+    // The saved list fills this, and so ends where the form does.
+    .height(Length::Shrink);
 
     container(screen).center_x(Fill).center_y(Fill).into()
 }
@@ -206,39 +207,54 @@ fn labelled<'a>(label: &'a str, control: Element<'a, Message>) -> Element<'a, Me
     .into()
 }
 
-/// What the chosen TLS mode actually does.
-///
-/// This is here because the honest answer is surprising: `require` encrypts but
-/// does not authenticate the server, since RasterizedDB's default certificate
-/// is self-signed and verifying it would refuse the server the user just
-/// started. A console that said "require" and left the user believing it had
-/// verified anything would be the misleading option.
-fn tls_note(mode: TlsMode) -> Element<'static, Message> {
-    let (colour, note) = match mode {
-        TlsMode::Disable => (
-            theme::WARN,
-            "Cleartext. Everything, the password included, crosses the network readable.",
-        ),
-        TlsMode::Prefer => (
-            theme::TEXT_DIM,
-            "Encrypts if the server offers it, otherwise connects in cleartext. \
-             The certificate is not verified.",
-        ),
-        TlsMode::Require => (
-            theme::TEXT_DIM,
-            "Refuses to connect without encryption. The certificate is still not verified, \
-             so this protects against reading the traffic, not against a server \
-             impersonating the real one.",
-        ),
-    };
-    container(text(note).size(11).color(colour))
-        .padding([6, 8])
-        .width(Fill)
-        .style(theme::panel_flat)
+/// What the chosen protection and login leave open, in one line each, and
+/// nothing when they leave nothing: `require` encrypts and does not
+/// authenticate the server, since RasterizedDB's own certificate is
+/// self-signed, and a console that let anybody believe otherwise would
+/// mislead them.
+fn note(studio: &Studio, native: bool) -> Element<'static, Message> {
+    let form = &studio.form;
+    let socket = crate::conn::is_socket_dir(&form.host);
+    let mut lines: Vec<(iced::Color, &'static str)> = Vec::new();
+    if !socket && !form.verify_server {
+        lines.push(match (native, form.tls) {
+            (true, _) | (false, TlsMode::Require) => {
+                (theme::TEXT_DIM, "Encrypted, but the server does not have to prove who it is.")
+            }
+            (false, TlsMode::Prefer) => {
+                (theme::TEXT_DIM, "Encrypted if the server offers it, in cleartext otherwise.")
+            }
+            (false, TlsMode::Disable) => {
+                (theme::WARN, "Cleartext: everything crosses the network readable, the password included.")
+            }
+        });
+    }
+    if native {
+        match form.login {
+            NativeLogin::Password => {}
+            NativeLogin::Peer if socket => {
+                lines.push((theme::TEXT_DIM, "Logs in as the system user this console runs as."))
+            }
+            NativeLogin::Peer => lines.push((theme::WARN, "Peer login needs a unix socket as the host.")),
+            NativeLogin::Trust if form.user.trim().is_empty() => lines.push((
+                theme::WARN,
+                "No role named: once the database has roles, such a login sees only what everybody may.",
+            )),
+            NativeLogin::Trust => lines.push((
+                theme::TEXT_DIM,
+                "The server takes the user's name without a password: only for one that asks for none.",
+            )),
+        }
+    }
+    if lines.is_empty() {
+        return Space::new().height(0).into();
+    }
+    lines
+        .into_iter()
+        .fold(column![].spacing(4), |list, (colour, line)| list.push(text(line).size(12).color(colour)))
         .into()
 }
 
-/// What a native connection's link and login will do.
 /// Whether the server must prove who it is, and against which authority.
 /// Nothing to verify over a unix socket, which carries no TLS.
 fn verification(studio: &Studio) -> Element<'_, Message> {
@@ -273,50 +289,6 @@ fn verification(studio: &Studio) -> Element<'_, Message> {
     line.into()
 }
 
-fn native_note(login: NativeLogin, host: &str) -> Element<'static, Message> {
-    let socket = crate::conn::is_socket_dir(host);
-    let link = if socket {
-        "A unix socket: no TLS, and none needed — only root can watch it."
-    } else {
-        "TLS, always. The certificate is not verified, so this protects against reading the \
-         traffic, not against a server impersonating the real one."
-    };
-    let how = match login {
-        NativeLogin::Password => {
-            "Password: SCRAM-SHA-256 bound to the connection; the server has to prove it holds the \
-             password's verifier."
-        }
-        NativeLogin::Peer => {
-            "Peer: the operating-system user this console runs as, on a socket under \
-             --rdb-socket-auth peer. User, if set, must be that name."
-        }
-        NativeLogin::Trust => {
-            "Trust: no login, for a listener under trust authentication. Against one that asks for a \
-             password the connection opens and the first statement is refused."
-        }
-    };
-    let warn = !socket && login == NativeLogin::Peer;
-    container(
-        column![
-            text(link).size(11).color(theme::TEXT_DIM),
-            text(how)
-                .size(11)
-                .color(if warn { theme::WARN } else { theme::TEXT_DIM }),
-            text(
-                "Database is the one opened; a server older than database selection over \
-                 native serves only its default one there."
-            )
-            .size(11)
-            .color(theme::TEXT_DIM),
-        ]
-        .spacing(4),
-    )
-    .padding([6, 8])
-    .width(Fill)
-    .style(theme::panel_flat)
-    .into()
-}
-
 fn error(studio: &Studio) -> Element<'_, Message> {
     match &studio.connect_error {
         None => Space::new().height(0).into(),
@@ -341,47 +313,66 @@ fn saved(studio: &Studio) -> Element<'_, Message> {
 
     for (index, profile) in studio.profiles.iter().enumerate() {
         let active = profile.name == studio.form.name;
+        // Cut to the panel rather than run out of it; the form shows it whole.
+        let line = |said: String| {
+            let line = text(super::elide(&said, 44).into_owned()).size(11).wrapping(text::Wrapping::None);
+            if active { line } else { line.color(theme::TEXT_FAINT) }
+        };
         let summary = column![
-            text(&profile.name).size(13).font(theme::MONO),
-            text(format!(
-                "{}@{}:{}/{} · {} · {}",
-                profile.user,
-                profile.host,
-                profile.port,
-                profile.database,
-                profile.flavor,
-                profile.effective_transport()
-            ))
-            .size(10)
-            .color(theme::TEXT_FAINT),
+            text(super::elide(&profile.name, 32).into_owned())
+                .size(13)
+                .font(theme::MONO)
+                .wrapping(text::Wrapping::None),
+            line(format!("{}@{}:{}", profile.user, profile.host, profile.port)),
+            line(format!("{} · {} · {}", profile.database, profile.flavor, profile.effective_transport())),
         ]
-        .spacing(2);
+        .spacing(2)
+        .clip(true);
 
-        list = list.push(
-            row![
-                iced::widget::button(summary)
-                    .width(Fill)
-                    .padding([6, 8])
-                    .style(theme::tree_item(active))
-                    .on_press(Message::LoadProfile(index)),
-                small_button("×", Some(Message::DeleteProfile(index))),
+        let open = iced::widget::button(summary)
+            .width(Fill)
+            .padding([6, 8])
+            .style(theme::tree_item(active))
+            .on_press(Message::LoadProfile(index));
+        // Asked in its place: a cross beside every name is easy to hit.
+        let entry: Element<'_, Message> = if studio.deleting_profile == Some(index) {
+            column![
+                open,
+                row![
+                    text("Delete this profile?").size(12).color(theme::WARN),
+                    Space::new().width(Fill),
+                    iced::widget::button(text("DELETE").size(11).font(theme::MONO))
+                        .padding([5, 10])
+                        .style(theme::destructive)
+                        .on_press(Message::DeleteProfile(index)),
+                    small_button("KEEP", Some(Message::AskDeleteProfile(None))),
+                ]
+                .spacing(6)
+                .padding([0, 8])
+                .align_y(Center),
             ]
             .spacing(4)
-            .align_y(Center),
-        );
+            .into()
+        } else {
+            row![open, small_button("×", Some(Message::AskDeleteProfile(Some(index))))]
+                .spacing(4)
+                .align_y(Center)
+                .into()
+        };
+        list = list.push(entry);
     }
 
     container(
         column![
             text("SAVED").size(10).font(theme::MONO).color(theme::TEXT_FAINT),
             rule::horizontal(1).style(theme::hairline),
-            scrollable(list).height(Fill).style(theme::scroller),
+            scrollable(list).spacing(8).height(Fill).style(theme::scroller),
         ]
         .spacing(8)
         .padding(14),
     )
-    .width(Length::Fixed(300.0))
-    .height(Length::Fixed(420.0))
+    .width(Length::Fixed(340.0))
+    .height(Fill)
     .style(theme::panel)
     .into()
 }

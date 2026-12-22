@@ -749,7 +749,22 @@ impl ConfigEntry {
 
     /// Whether the screen offers an edit at all.
     pub fn editable(&self) -> bool {
-        self.hot || self.restart_settable
+        self.built() && (self.hot || self.restart_settable)
+    }
+
+    /// `js.enabled` reads `not built` where the server was built without it,
+    /// and takes neither of the values it lists.
+    pub fn built(&self) -> bool {
+        self.value.trim() != "not built"
+    }
+
+    /// What the screen calls it. PostgreSQL's sections are headings, not part
+    /// of the name `SET` takes.
+    pub fn shown_name(&self, flavor: Flavor) -> String {
+        match flavor {
+            Flavor::Rasterized => self.qualified(),
+            Flavor::Postgres => self.key.clone(),
+        }
     }
 
     /// A restart-only setting the server was started with a flag for. Both
@@ -765,6 +780,13 @@ impl ConfigEntry {
     /// gives `--batch-size`), when that names one.
     pub fn flag(&self) -> Option<&str> {
         self.set_with.split_whitespace().next().filter(|w| w.starts_with("--"))
+    }
+
+    /// `1024 to 122880`, for a number the server bounds.
+    pub fn range(&self) -> Option<&str> {
+        let number = |text: &str| text.trim().parse::<f64>().is_ok();
+        let (low, high) = self.options.split_once(" to ")?;
+        (number(low) && number(high)).then_some(self.options.trim())
     }
 
     /// The values this setting takes, when it takes a fixed set.
@@ -787,12 +809,17 @@ impl ConfigEntry {
                 _ => return Vec::new(),
             }
         };
+        if self.range().is_some() {
+            return Vec::new();
+        }
         // An empty entry is a value, not a gap: PostgreSQL's
         // `ssl_max_protocol_version` takes `''`, meaning no maximum, and lists
         // it among its `enumvals`. Only repeats are dropped.
         let mut seen = std::collections::HashSet::new();
+        // Some of RasterizedDB's settings list theirs as `on, off`.
+        let between = if options.contains('|') { '|' } else { ',' };
         options
-            .split('|')
+            .split(between)
             .map(str::trim)
             .filter(|o| seen.insert(o.to_string()))
             .map(|o| match o.strip_suffix('N') {
@@ -1690,6 +1717,17 @@ pub struct ReplicationSnapshot {
     pub restricted: bool,
     /// Logical replication (CDC) slots, from `pg_replication_slots`.
     pub slots: Vec<ReplicationSlot>,
+    /// What those slots' consumers can subscribe to, from `pg_publication`.
+    pub publications: Vec<Publication>,
+}
+
+/// A named set of tables a logical replication consumer subscribes to.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Publication {
+    pub name: String,
+    /// `FOR ALL TABLES`: `tables` stays empty, because the set is not a list.
+    pub all_tables: bool,
+    pub tables: Vec<String>,
 }
 
 /// A logical replication slot: a change-data-capture consumer's place in the
@@ -2004,6 +2042,8 @@ pub struct StatementRecord {
     pub username: String,
     pub statement: String,
     pub error: String,
+    /// The console sent it, for one of its own pages.
+    pub own: bool,
 }
 
 impl StatementRecord {
@@ -2035,8 +2075,14 @@ pub struct StatementShape {
     pub materialised: Option<u64>,
     pub materialised_ms: Option<f64>,
     pub errors: Option<u64>,
+    /// The last failure's SQLSTATE and message; `None` from a server that
+    /// does not keep them, blank for a shape that never failed.
+    pub last_sqlstate: Option<String>,
+    pub last_error: Option<String>,
     pub last_seen: String,
     pub statement: String,
+    /// As in [`StatementRecord`].
+    pub own: bool,
 }
 
 impl StatementShape {
@@ -2091,27 +2137,39 @@ pub struct ActivitySnapshot {
 }
 
 impl ActivitySnapshot {
-    pub fn failures(&self) -> usize {
-        self.recent.iter().filter(|r| r.failed()).count()
+    /// The part of it that is looked at: all of it, or without what this
+    /// console sent for its own pages.
+    pub fn shown(&self, own: bool) -> (Vec<&StatementRecord>, Vec<&StatementShape>) {
+        (
+            self.recent.iter().filter(|r| own || !r.own).collect(),
+            self.shapes.iter().filter(|s| own || !s.own).collect(),
+        )
     }
 
-    /// The slowest statement in the ring, which is the one an operator opened
-    /// this page to find.
-    pub fn slowest(&self) -> Option<&StatementRecord> {
-        self.recent
+    pub fn failures(recent: &[&StatementRecord]) -> usize {
+        recent.iter().filter(|r| r.failed()).count()
+    }
+
+    /// The slowest statement known, which is the one an operator opened this
+    /// page to find. The recent list holds only the last few; the longest run
+    /// of each shape is remembered for longer.
+    pub fn slowest<'a>(recent: &[&'a StatementRecord], shapes: &[&'a StatementShape]) -> Option<(f64, &'a str)> {
+        recent
             .iter()
-            .max_by(|a, b| a.duration_ms.total_cmp(&b.duration_ms))
+            .map(|r| (r.duration_ms, r.statement.as_str()))
+            .chain(shapes.iter().map(|s| (s.max_ms, s.statement.as_str())))
+            .max_by(|a, b| a.0.total_cmp(&b.0))
     }
 
     /// Rows read and rows returned across everything the ring holds.
     ///
     /// `None` when the server cannot answer either, rather than a ratio of
     /// zeroes.
-    pub fn scan_totals(&self) -> Option<(u64, u64)> {
+    pub fn scan_totals(recent: &[&StatementRecord]) -> Option<(u64, u64)> {
         let mut any = false;
         let mut scanned = 0u64;
         let mut returned = 0u64;
-        for record in &self.recent {
+        for record in recent {
             if let (Some(r), Some(s)) = (record.rows, record.rows_scanned) {
                 any = true;
                 returned += r;
@@ -2351,6 +2409,22 @@ pub struct VerifyBackupReport {
 // Live metrics
 // ---------------------------------------------------------------------------
 
+/// Milliseconds with the unit that suits them, for a figure that stands
+/// alone.
+pub fn timed(ms: f64) -> String {
+    if !ms.is_finite() {
+        "—".to_string()
+    } else if ms >= 1_000.0 {
+        format!("{:.1} s", ms / 1_000.0)
+    } else if ms >= 100.0 {
+        format!("{ms:.0} ms")
+    } else if ms >= 1.0 {
+        format!("{ms:.2} ms")
+    } else {
+        format!("{ms:.3} ms")
+    }
+}
+
 /// How a series' numbers should be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SeriesKind {
@@ -2363,6 +2437,8 @@ pub enum SeriesKind {
     Rate,
     /// Already a percentage.
     Percent,
+    /// A time.
+    Millis,
 }
 
 impl SeriesKind {
@@ -2380,8 +2456,31 @@ impl SeriesKind {
                 }
             }
             SeriesKind::Percent => format!("{:.1}%", value),
+            SeriesKind::Millis => timed(value),
         }
     }
+}
+
+/// What a sample adds to the server's statistics.
+pub const STATEMENTS: &str = "studio_statements";
+pub const STATEMENT_MS: &str = "studio_statement_ms";
+pub const STATEMENT_MEAN_MS: &str = "studio_statement_mean_ms";
+pub const STATEMENT_ERRORS: &str = "studio_statement_errors";
+pub const SESSIONS_WORKING: &str = "studio_sessions_working";
+pub const TRANSACTIONS_OPEN: &str = "studio_transactions_open";
+
+/// The statement counters of a sample, out of every shape's totals.
+pub fn statement_counters(shapes: &[&StatementShape]) -> Vec<Stat> {
+    let stat = |metric: &str, value: f64| Stat {
+        metric: metric.to_string(),
+        value: value.to_string(),
+        detail: String::new(),
+    };
+    vec![
+        stat(STATEMENTS, shapes.iter().map(|s| s.calls as f64).sum()),
+        stat(STATEMENT_MS, shapes.iter().map(|s| s.total_ms).sum()),
+        stat(STATEMENT_ERRORS, shapes.iter().map(|s| s.errors.unwrap_or(0) as f64).sum()),
+    ]
 }
 
 /// One chart on the dashboard.
@@ -2403,6 +2502,38 @@ pub struct SeriesSpec {
 /// flat lines is worse than six moving ones. Each entry here is something that
 /// actually changes while a database is being used.
 pub const SERIES: &[SeriesSpec] = &[
+    // Whether the server is busy, and whether it is failing: from SHOW QUERY
+    // STATS and the session list, read with each sample.
+    SeriesSpec {
+        label: "STATEMENTS",
+        metric: STATEMENTS,
+        kind: SeriesKind::Rate,
+        help: "answered per second, without this console's own",
+    },
+    SeriesSpec {
+        label: "MEAN TIME",
+        metric: STATEMENT_MEAN_MS,
+        kind: SeriesKind::Millis,
+        help: "of a statement, over the last sample",
+    },
+    SeriesSpec {
+        label: "ERRORS",
+        metric: STATEMENT_ERRORS,
+        kind: SeriesKind::Rate,
+        help: "statements refused per second",
+    },
+    SeriesSpec {
+        label: "WORKING SESSIONS",
+        metric: SESSIONS_WORKING,
+        kind: SeriesKind::Count,
+        help: "running a statement now",
+    },
+    SeriesSpec {
+        label: "OPEN TRANSACTIONS",
+        metric: TRANSACTIONS_OPEN,
+        kind: SeriesKind::Count,
+        help: "sessions inside a transaction",
+    },
     SeriesSpec {
         label: "TOTAL SIZE",
         metric: "total_bytes",
@@ -2440,12 +2571,6 @@ pub const SERIES: &[SeriesSpec] = &[
         metric: "next_transaction_id",
         kind: SeriesKind::Rate,
         help: "transactions started per second",
-    },
-    SeriesSpec {
-        label: "OPEN TRANSACTIONS",
-        metric: "transaction_bookkeeping",
-        kind: SeriesKind::Count,
-        help: "outcomes still being tracked",
     },
     SeriesSpec {
         label: "CACHE HITS",
@@ -2519,6 +2644,20 @@ impl Metrics {
     /// the measured one would report a spike every time a slow query delayed a
     /// tick.
     pub fn sample(&mut self, stats: &[Stat], interval: f64) {
+        let counter = |name: &str| stats.iter().find(|s| s.metric == name)?.value.trim().parse::<f64>().ok();
+        let spent = counter(STATEMENT_MS).map(|now| (now, self.previous.insert(STATEMENT_MS.to_string(), now)));
+        let calls = counter(STATEMENTS).map(|now| (now, self.previous.get(STATEMENTS).copied()));
+        // A second in which nothing ran has no mean time.
+        if let (Some((ms, Some(ms_before))), Some((calls, Some(calls_before)))) = (spent, calls)
+            && calls > calls_before
+            && ms >= ms_before
+        {
+            let points = self.series.entry(STATEMENT_MEAN_MS.to_string()).or_default();
+            points.push_back((ms - ms_before) / (calls - calls_before));
+            while points.len() > HISTORY {
+                points.pop_front();
+            }
+        }
         for spec in SERIES {
             let Some(stat) = stats.iter().find(|s| s.metric == spec.metric) else {
                 continue;

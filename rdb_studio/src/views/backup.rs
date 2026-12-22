@@ -25,6 +25,15 @@
 //! supported", the page prints the start-up command that does it, filled in
 //! from the destination and the recovery target already chosen — because the
 //! moment someone needs that is the worst moment to be reading documentation.
+//!
+//! # To add with the server's support: incremental backups
+//!
+//! The catalogue is parsed by name (`dialect::parse_backups`), so a column that
+//! says which backup an increment builds on becomes one more `Option` field
+//! there, a column in the grid when a server has it, and a line in the restore
+//! warning about the chain it needs. The statement that takes one goes beside
+//! `BACKUP DATABASE` in `dialect.rs`, and its button beside BACKUP NOW, offered
+//! only when the status query reports the feature.
 
 use iced::widget::{Space, column, container, pick_list, row, rule, scrollable, text};
 use iced::{Center, Element, Fill, Length};
@@ -43,7 +52,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     let Some(snapshot) = &studio.backup else {
         return framed(
             "BACKUPS",
-            Some(small_button("RELOAD", Some(Message::ReloadBackups))),
+            Some(small_button("REFRESH   F5", Some(Message::ReloadBackups))),
             container(text("Loading…").size(13).color(theme::TEXT_FAINT))
                 .center_x(Fill)
                 .center_y(Fill)
@@ -83,7 +92,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
 
     framed(
         "BACKUPS",
-        Some(small_button("RELOAD", Some(Message::ReloadBackups))),
+        Some(small_button("REFRESH   F5", Some(Message::ReloadBackups))),
         body,
     )
 }
@@ -181,12 +190,11 @@ fn unreadable<'a>(
         panel = panel.push(rule::horizontal(1).style(theme::hairline));
         panel = panel.push(section_label("WHAT THE SERVER DID SAY"));
         panel = panel.push(
-            container(super::metric_grid(studio, "backup:status", &snapshot.status))
-                .height(Length::Fixed(26.0 + snapshot.status.len() as f32 * 19.0)),
+            super::metric_rows(studio, "backup:status", &snapshot.status),
         );
     }
 
-    container(scrollable(panel).height(Fill).style(theme::scroller))
+    container(scrollable(panel).spacing(8).height(Fill).style(theme::scroller))
         .padding(10)
         .into()
 }
@@ -241,12 +249,11 @@ fn unavailable<'a>(
         panel = panel.push(rule::horizontal(1).style(theme::hairline));
         panel = panel.push(section_label("WHAT THE SERVER REPORTS"));
         panel = panel.push(
-            container(super::metric_grid(studio, "backup:status", &snapshot.status))
-                .height(Length::Fixed(26.0 + snapshot.status.len() as f32 * 19.0)),
+            super::metric_rows(studio, "backup:status", &snapshot.status),
         );
     }
 
-    container(scrollable(panel).height(Fill).style(theme::scroller))
+    container(scrollable(panel).spacing(8).height(Fill).style(theme::scroller))
         .padding(10)
         .into()
 }
@@ -518,7 +525,7 @@ fn catalogue<'a>(studio: &'a Studio, entries: &'a [BackupEntry]) -> Element<'a, 
         super::GridColumn::new("stored", "STORED", 90.0).right(),
         super::GridColumn::new("original", "ORIGINAL", 90.0).right(),
         super::GridColumn::new("ratio", "RATIO", 70.0).right(),
-        super::GridColumn::new("action", "", 104.0).unsortable(),
+        super::GridColumn::new("action", "RESTORE", 104.0).unsortable(),
         super::GridColumn::new("detail", "WHERE", 420.0),
     ];
     let widths = super::column_widths(&layout, &columns);
@@ -745,6 +752,13 @@ fn restore_panel<'a>(
     form = form.push(rule::horizontal(1).style(theme::hairline));
     form = form.push(in_place(&snapshot.status, &target));
 
+    if let Some(why) = &studio.restore_error {
+        form = form.push(rule::horizontal(1).style(theme::hairline));
+        form = form.push(text("LAST RESTORE FAILED").size(10).font(theme::MONO).color(theme::BAD));
+        form = form.push(
+            container(text(why).size(11).font(theme::MONO)).padding(8).width(Fill).style(theme::error_box),
+        );
+    }
     if let Some(report) = &studio.restore_report {
         form = form.push(rule::horizontal(1).style(theme::hairline));
         form = form.push(report_panel(report));
@@ -753,7 +767,7 @@ fn restore_panel<'a>(
     framed(
         "RESTORE",
         None,
-        scrollable(form).height(Fill).style(theme::scroller).into(),
+        scrollable(form).spacing(8).height(Fill).style(theme::scroller).into(),
     )
 }
 
@@ -820,10 +834,7 @@ fn in_place<'a>(status: &'a [Stat], target: &RestoreTarget) -> Element<'a, Messa
         )
         .size(10)
         .color(theme::TEXT_FAINT),
-        container(text(command).size(10).font(theme::MONO).color(theme::TEXT))
-            .padding(8)
-            .width(Fill)
-            .style(theme::tile),
+        command_box(command),
     ]
     .spacing(5)
     .into()
@@ -867,7 +878,37 @@ fn report_panel(report: &RestoreReport) -> Element<'_, Message> {
         );
     }
 
-    lines.into()
+    let command = format!("rasterizeddb_server --location {}", shell_word(&report.target_dir));
+    lines
+        .push(Space::new().height(4))
+        .push(text("To look at the copy, start a server on it, with a port of its own:").size(11).color(theme::TEXT_DIM))
+        .push(command_box(command))
+        .into()
+}
+
+/// A path as one word of a shell command.
+fn shell_word(path: &str) -> String {
+    if !path.is_empty() && path.chars().all(|c| c.is_ascii_alphanumeric() || "/._-+:@".contains(c)) {
+        path.to_string()
+    } else {
+        format!("'{}'", path.replace('\'', "'\\''"))
+    }
+}
+
+/// A command to run elsewhere, and what copies it.
+fn command_box<'a>(command: String) -> Element<'a, Message> {
+    container(
+        row![
+            text(command.clone()).size(10).font(theme::MONO).color(theme::TEXT).width(Fill),
+            small_button("COPY", Some(Message::CopyText(command, "command copied"))),
+        ]
+        .spacing(8)
+        .align_y(iced::Center),
+    )
+    .padding(8)
+    .width(Fill)
+    .style(theme::tile)
+    .into()
 }
 
 fn pair(label: &'static str, v: String) -> Element<'static, Message> {

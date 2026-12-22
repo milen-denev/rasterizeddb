@@ -23,6 +23,15 @@
 //! attention gets a warning colour. The two banners are for the conditions an
 //! operator would want to be interrupted about: a primary below the free-space
 //! floor, and a table that is not reaching a backup the pool has.
+//!
+//! # To add with the server's support: disk quotas per tenant
+//!
+//! A quota is a limit on a database, so it belongs under the locations as a
+//! list of databases with what each uses, its limit and what is left; near the
+//! limit is a warning like the free-space floor is. Read it in its own query
+//! whose failure hides the list, as the placements are, so that a server
+//! without quotas shows the page as it is now. Setting one is a statement with
+//! a form in a dialog (`Modal`), shown before it is sent.
 
 use iced::widget::{Space, column, container, pick_list, row, scrollable, text};
 use iced::{Element, Fill, Length};
@@ -57,7 +66,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     let Some(snapshot) = &studio.storage else {
         return framed(
             "STORAGE",
-            Some(small_button("RELOAD", Some(Message::ReloadStorage))),
+            Some(small_button("REFRESH   F5", Some(Message::ReloadStorage))),
             container(text("Loading…").size(13).color(theme::TEXT_FAINT))
                 .center_x(Fill)
                 .center_y(Fill)
@@ -71,7 +80,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     if !snapshot.supported {
         return framed(
             "STORAGE",
-            Some(small_button("RELOAD", Some(Message::ReloadStorage))),
+            Some(small_button("REFRESH   F5", Some(Message::ReloadStorage))),
             unsupported(flavor),
         );
     }
@@ -96,8 +105,8 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
 
     framed(
         "STORAGE",
-        Some(small_button("RELOAD", Some(Message::ReloadStorage))),
-        scrollable(body).height(Fill).style(theme::scroller).into(),
+        Some(small_button("REFRESH   F5", Some(Message::ReloadStorage))),
+        scrollable(body).spacing(8).height(Fill).style(theme::scroller).into(),
     )
 }
 
@@ -245,9 +254,10 @@ fn summary(snapshot: &StorageSnapshot, flavor: Flavor) -> Element<'static, Messa
         .number("tables")
         .unwrap_or_else(|| snapshot.placements.len() as u64);
 
+    let tile = |label, value, note| super::tile_of(label, value, note, 26.0);
     column![
         row![
-            super::tile(
+            tile(
                 "POLICY",
                 snapshot.policy().to_string(),
                 Some(
@@ -258,12 +268,12 @@ fn summary(snapshot: &StorageSnapshot, flavor: Flavor) -> Element<'static, Messa
                     .to_string()
                 ),
             ),
-            super::tile(
+            tile(
                 "DIRECTORIES",
                 format!("{} / {}", snapshot.primaries().filter(|l| l.enabled).count(), snapshot.locations.len()),
                 Some("taking tables, of all".to_string()),
             ),
-            super::tile(
+            tile(
                 "BACKUP COPIES",
                 if backups == 0 { "none".to_string() } else { count(backups as u64) },
                 Some(
@@ -274,19 +284,17 @@ fn summary(snapshot: &StorageSnapshot, flavor: Flavor) -> Element<'static, Messa
                     .to_string(),
                 ),
             ),
-            super::tile(
+            tile(
                 "TABLES",
                 count(tables),
-                Some(
-                    if snapshot.stores.is_empty() {
-                        "across every directory"
-                    } else {
-                        "across every directory and store"
-                    }
-                    .to_string(),
-                ),
+                Some({
+                    let own = snapshot.placements.iter().filter(|p| p.table.starts_with("__rdb_")).count();
+                    let across =
+                        if snapshot.stores.is_empty() { "across every directory" } else { "across every directory and store" };
+                    if own > 0 { format!("{own} of them the server's own; {across}") } else { across.to_string() }
+                }),
             ),
-            super::tile(
+            tile(
                 "KV STORES",
                 if snapshot.stores.is_empty() {
                     "none".to_string()
@@ -299,7 +307,7 @@ fn summary(snapshot: &StorageSnapshot, flavor: Flavor) -> Element<'static, Messa
                     format!("holding {} tables", count(snapshot.tables_on_stores()))
                 }),
             ),
-            super::tile(
+            tile(
                 "FREE",
                 if known { bytes(free.unwrap_or(0)) } else { "—".to_string() },
                 Some(
@@ -461,7 +469,7 @@ fn locations<'a>(
         super::GridColumn::new("used", "USED", 68.0).right(),
     ];
     if manageable {
-        columns.push(super::GridColumn::new("actions", "", 330.0).unsortable());
+        columns.push(super::GridColumn::new("actions", "CHANGE", 330.0).unsortable());
     }
     let widths = super::column_widths(&layout, &columns);
     let total = super::grid_total(&widths);
@@ -878,7 +886,7 @@ fn report(studio: &Studio) -> Element<'_, Message> {
                 small_button("DISMISS", Some(Message::DismissStorageReport)),
             ]
             .align_y(iced::alignment::Vertical::Center),
-            container(scrollable(lines).style(theme::scroller))
+            container(scrollable(lines).spacing(8).style(theme::scroller))
                 .max_height(200.0)
                 .padding([4, 10]),
         ]
