@@ -3636,6 +3636,10 @@ struct SessionState {
     /// that statement, so what it runs in turn (a trigger's body) is read as
     /// ever.
     names_resolved: bool,
+    /// The values of a statement's PL/pgSQL calls, run in the transaction that
+    /// is open for them, and the statement's text: taken by that statement as
+    /// it runs (`trigger_exec::rest_in_own_block`).
+    plpgsql_values: Option<(String, Vec<Option<String>>)>,
     /// The tables the statement running now made for itself
     /// (`declared_partition_statements::crdb`): the session's role may do
     /// anything with them, though no catalogue says they are its own.
@@ -4153,6 +4157,7 @@ impl SessionState {
             client_text: false,
             partition_internal: false,
             names_resolved: false,
+            plpgsql_values: None,
             own_tables: Vec::new(),
             analytics_made: Default::default(),
             system_catalog: false,
@@ -12049,6 +12054,7 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let resolved = std::mem::take(&mut state.names_resolved);
+    let given = stmt;
     // A statement run for another (a trigger's body, a view's query, a
     // `PREPARE`d text) is a client's text too, and meets the guard here.
     if let Some((code, message)) = catalogue_guard(state, stmt) {
@@ -12698,8 +12704,12 @@ where
     // constant arguments: run first, its value in the call's place.
     let plpgsql_ran;
     let stmt = match trigger_exec::run_plpgsql_calls(database, state, stmt).await? {
-        Ok(None) => stmt,
-        Ok(Some(text)) => {
+        Ok(trigger_exec::RanCalls::None) => stmt,
+        Ok(trigger_exec::RanCalls::Wrote) => {
+            state.names_resolved = resolved;
+            return Box::pin(trigger_exec::rest_in_own_block(database, state, stream, given, result_formats, omit_description)).await;
+        }
+        Ok(trigger_exec::RanCalls::Text(text)) => {
             crate::core::rql::prepared::note_rewritten();
             plpgsql_ran = text;
             plpgsql_ran.as_str()

@@ -785,72 +785,9 @@ async fn run_statements(
                 crate::core::notice::push(severity, code, message);
             }
             PlStmt::Block { body, handlers } => {
-                // A block with handlers is PostgreSQL's subtransaction: in a
-                // transaction block, a savepoint its failure rolls back to.
-                // Outside one each statement commits on its own, so there
-                // is nothing to take back; in an implicit block (a batch)
-                // no savepoint can be had, and the error is the batch's.
-                static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let in_block = state.transaction.is_some();
-                let mut savepoint: Option<String> = None;
-                if !handlers.is_empty() && state.transaction.as_ref().is_some_and(|t| !t.implicit) {
-                    let name = format!("rdb_plpgsql_{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-                    if Box::pin(super::view_statements::run_internal(database, state, &format!("SAVEPOINT {name}"))).await?.is_ok() {
-                        savepoint = Some(name);
-                    }
-                }
-                // With no savepoint, the settings its failure takes back.
-                let settings = (!handlers.is_empty() && !in_block).then(|| state.settings_mark());
-                let batch_error = state.error_in_batch;
-                match Box::pin(run_statements(database, state, ctx, body, new, old, vars)).await? {
-                    Ok(result) => {
-                        if let Some(name) = &savepoint {
-                            let _ = Box::pin(super::view_statements::run_internal(database, state, &format!("RELEASE SAVEPOINT {name}"))).await?;
-                        }
-                        if result.is_some() {
-                            return Ok(Ok(result));
-                        }
-                    }
-                    Err((code, message)) => {
-                        let handler = handlers
-                            .iter()
-                            .find(|(conditions, _)| conditions.iter().any(|c| condition_takes(c, &code)))
-                            .filter(|_| savepoint.is_some() || !in_block);
-                        let Some((_, stmts)) = handler else {
-                            return Ok(Err((code, message)));
-                        };
-                        // The error was handled: it is not the statement's.
-                        // Cleared before the savepoint is rolled back to,
-                        // which would otherwise be reported as failing with
-                        // it.
-                        state.statement_failed = false;
-                        state.statement_error = None;
-                        if let Some(name) = &savepoint {
-                            for sql in [format!("ROLLBACK TO SAVEPOINT {name}"), format!("RELEASE SAVEPOINT {name}")] {
-                                if let Err(e) = Box::pin(super::view_statements::run_internal(database, state, &sql)).await? {
-                                    return Ok(Err(failure(e)));
-                                }
-                            }
-                        }
-                        if let Some(mark) = settings {
-                            state.settings_back_to(mark);
-                        }
-                        state.statement_failed = false;
-                        state.statement_error = None;
-                        state.error_in_batch = batch_error;
-                        vars.push(("sqlstate".to_string(), "text".to_string(), Some(code)));
-                        vars.push(("sqlerrm".to_string(), "text".to_string(), Some(message)));
-                        let ran = Box::pin(run_statements(database, state, ctx, stmts, new, old, vars)).await?;
-                        for name in ["sqlerrm", "sqlstate"] {
-                            if let Some(at) = vars.iter().rposition(|(n, _, _)| n == name) {
-                                vars.remove(at);
-                            }
-                        }
-                        match ran {
-                            Ok(None) => {}
-                            other => return Ok(other),
-                        }
-                    }
+                match Box::pin(run_block(database, state, ctx, body, handlers, new, old, vars)).await? {
+                    Ok(None) => {}
+                    other => return Ok(other),
                 }
             }
             PlStmt::ForQuery { targets, query: source, dynamic, body } => {
@@ -1037,6 +974,12 @@ async fn run_statements(
                         Err(e) => return Ok(Err(e)),
                     }
                 }
+                if state.transaction.is_some() && let Some(commit) = transaction_end(&text) {
+                    if let Err(e) = end_in_body(database, state, commit).await? {
+                        return Ok(Err(e));
+                    }
+                    continue;
+                }
                 if let Some((code, message)) = Box::pin(policy_paths::ddl_refusal(database, state, &text)).await {
                     return Ok(Err((code.to_string(), message)));
                 }
@@ -1064,6 +1007,151 @@ async fn run_statements(
         }
     }
     Ok(Ok(None))
+}
+
+/// A nested block. One with handlers is PostgreSQL's subtransaction: a
+/// savepoint its failure rolls back to, whether the transaction is a `BEGIN`'s,
+/// a batch's or the body's own.
+#[allow(clippy::too_many_arguments)]
+async fn run_block(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    ctx: &Context<'_>,
+    body: &[PlStmt],
+    handlers: &[(Vec<String>, Vec<PlStmt>)],
+    new: &mut Option<Values>,
+    old: &Option<Values>,
+    vars: &mut Vec<(String, String, Option<String>)>,
+) -> io::Result<Result<Option<Returned>, Failure>> {
+    if handlers.is_empty() {
+        return Box::pin(run_statements(database, state, ctx, body, new, old, vars)).await;
+    }
+    // A batch's implicit transaction takes no savepoint of its client's; this
+    // one is the body's.
+    let implicit = state.transaction.as_mut().is_some_and(|t| std::mem::take(&mut t.implicit));
+    let ran = run_handled_block(database, state, ctx, body, handlers, new, old, vars).await;
+    if implicit && let Some(t) = state.transaction.as_mut() {
+        t.implicit = true;
+    }
+    ran
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_handled_block(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    ctx: &Context<'_>,
+    body: &[PlStmt],
+    handlers: &[(Vec<String>, Vec<PlStmt>)],
+    new: &mut Option<Values>,
+    old: &Option<Values>,
+    vars: &mut Vec<(String, String, Option<String>)>,
+) -> io::Result<Result<Option<Returned>, Failure>> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // No transaction only for a body that cannot run in one
+    // ([`fits_a_block`]): each of its statements commits on its own, and there
+    // is nothing to take back but the settings.
+    let in_block = state.transaction.is_some();
+    let mut savepoint: Option<String> = None;
+    if in_block {
+        let name = format!("rdb_plpgsql_{}", NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        if let Err(e) = Box::pin(super::view_statements::run_internal(database, state, &format!("SAVEPOINT {name}"))).await? {
+            return Ok(Err(failure(e)));
+        }
+        savepoint = Some(name);
+    }
+    let settings = (!in_block).then(|| state.settings_mark());
+    let batch_error = state.error_in_batch;
+    let (code, message) = match Box::pin(run_statements(database, state, ctx, body, new, old, vars)).await? {
+        Ok(result) => {
+            if let Some(name) = &savepoint {
+                let _ = Box::pin(super::view_statements::run_internal(database, state, &format!("RELEASE SAVEPOINT {name}"))).await?;
+            }
+            return Ok(Ok(result));
+        }
+        Err(e) => e,
+    };
+    let handler = handlers.iter().find(|(conditions, _)| conditions.iter().any(|c| condition_takes(c, &code)));
+    let Some((_, stmts)) = handler else {
+        return Ok(Err((code, message)));
+    };
+    // The error was handled: it is not the statement's. Cleared before the
+    // savepoint is rolled back to, which would otherwise be reported as
+    // failing with it.
+    state.statement_failed = false;
+    state.statement_error = None;
+    if let Some(name) = &savepoint {
+        for sql in [format!("ROLLBACK TO SAVEPOINT {name}"), format!("RELEASE SAVEPOINT {name}")] {
+            if let Err(e) = Box::pin(super::view_statements::run_internal(database, state, &sql)).await? {
+                return Ok(Err(failure(e)));
+            }
+        }
+    }
+    if let Some(mark) = settings {
+        state.settings_back_to(mark);
+    }
+    state.statement_failed = false;
+    state.statement_error = None;
+    state.error_in_batch = batch_error;
+    vars.push(("sqlstate".to_string(), "text".to_string(), Some(code)));
+    vars.push(("sqlerrm".to_string(), "text".to_string(), Some(message)));
+    let ran = Box::pin(run_statements(database, state, ctx, stmts, new, old, vars)).await?;
+    for name in ["sqlerrm", "sqlstate"] {
+        if let Some(at) = vars.iter().rposition(|(n, _, _)| n == name) {
+            vars.remove(at);
+        }
+    }
+    Ok(ran)
+}
+
+/// Whether `text` is `COMMIT` (true) or `ROLLBACK` (false) of the whole
+/// transaction, as a PL/pgSQL body may write them.
+fn transaction_end(text: &str) -> Option<bool> {
+    let mut words = text.trim().trim_end_matches(';').split_whitespace();
+    let commit = match words.next()? {
+        w if w.eq_ignore_ascii_case("COMMIT") => true,
+        w if w.eq_ignore_ascii_case("ROLLBACK") => false,
+        _ => return None,
+    };
+    words.all(|w| ["WORK", "TRANSACTION", "AND", "NO", "CHAIN"].iter().any(|k| w.eq_ignore_ascii_case(k))).then_some(commit)
+}
+
+/// `COMMIT` or `ROLLBACK` in a body: a `DO` block's own transaction ends and
+/// the next begins; anywhere else the transaction is not the body's to end.
+async fn end_in_body(database: &Arc<Database>, state: &mut SessionState, commit: bool) -> io::Result<Result<(), Failure>> {
+    if !OWNS_BLOCK.try_with(|own| *own).unwrap_or(false) {
+        return Ok(Err(("2D000".into(), "invalid transaction termination".into())));
+    }
+    if state.transaction.as_ref().is_some_and(|t| !t.savepoints.is_empty()) {
+        let verb = if commit { "commit" } else { "roll back" };
+        return Ok(Err(("2D000".into(), format!("cannot {verb} while a subtransaction is active"))));
+    }
+    if let Err((code, message)) = Box::pin(super::end_own_block(database, state, commit)).await {
+        return Ok(Err((code.to_string(), message)));
+    }
+    Ok(Box::pin(super::view_statements::run_internal(database, state, "BEGIN")).await?.map(|_| ()).map_err(failure))
+}
+
+/// Whether every statement of a body may run inside a transaction block. One
+/// that a block refuses (25001: a partition restructure, a change of access
+/// method, `VACUUM`) runs its statements each on its own, as before.
+fn fits_a_block(stmts: &[PlStmt]) -> bool {
+    let fits = |text: &str| match dynamic_execute(text) {
+        // Its text is not known yet: told by the words it is made of.
+        Some(expr) => {
+            let has = |w: &str| crate::core::sql_scan::contains_ignore_ascii_case(expr, w.as_bytes());
+            let plain = ["PARTITION OF", "ATTACH PARTITION", "DETACH PARTITION"].iter().any(|w| has(w));
+            !(has("PARTITION") && !plain || has("ISOLATE") || has("ACCESS METHOD") || has("VACUUM") || has("CHECKPOINT") || has("IMPORT "))
+        }
+        None => transaction_end(text).is_some() || super::opens_an_implicit_block(text),
+    };
+    stmts.iter().all(|stmt| match stmt {
+        PlStmt::Sql(text) => fits(text),
+        PlStmt::If { branches, otherwise } => branches.iter().all(|(_, b)| fits_a_block(b)) && fits_a_block(otherwise),
+        PlStmt::Block { body, handlers } => fits_a_block(body) && handlers.iter().all(|(_, b)| fits_a_block(b)),
+        PlStmt::ForQuery { body, .. } | PlStmt::ForRange { body, .. } | PlStmt::While { body, .. } => fits_a_block(body),
+        _ => true,
+    })
 }
 
 /// The expression of PL/pgSQL's `EXECUTE expr`, `None` for any other
@@ -1125,19 +1213,31 @@ pub(super) fn parse_do(stmt: &str) -> Option<Result<String, Failure>> {
 
 /// Runs a `DO` block's PL/pgSQL, as an anonymous function with no
 /// arguments: its `DECLARE`d variables, then its statements. The client
-/// wrote them, whatever runs the block.
+/// wrote them, whatever runs the block. Outside a transaction it is one of
+/// its own: a block that failed kept what it had written before the error.
 pub(super) async fn run_do(database: &Arc<Database>, state: &mut SessionState, body: &str) -> io::Result<Result<(), Failure>> {
-    let around = policy_paths::enter_body(state);
-    let ran = run_do_body(database, state, body).await;
-    policy_paths::leave_body(state, around);
-    ran
-}
-
-async fn run_do_body(database: &Arc<Database>, state: &mut SessionState, body: &str) -> io::Result<Result<(), Failure>> {
     let block = match triggers::parse_plpgsql(body) {
         Ok(block) => block,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
+    let own_block = state.transaction.is_none() && fits_a_block(&block.body);
+    if own_block && let Err(e) = Box::pin(super::view_statements::run_internal(database, state, "BEGIN")).await? {
+        return Ok(Err(failure(e)));
+    }
+    let around = policy_paths::enter_body(state);
+    let ran = OWNS_BLOCK.scope(own_block, Box::pin(run_do_body(database, state, &block))).await;
+    policy_paths::leave_body(state, around);
+    if own_block {
+        let done = matches!(ran, Ok(Ok(())));
+        let ended = Box::pin(super::end_own_block(database, state, done)).await;
+        if done && let Err((code, message)) = ended {
+            return Ok(Err((code.to_string(), message)));
+        }
+    }
+    ran
+}
+
+async fn run_do_body(database: &Arc<Database>, state: &mut SessionState, block: &PlBlock) -> io::Result<Result<(), Failure>> {
     // No trigger: nothing reads these but the `TG_` variables, which a
     // `DO` block has no use for.
     let anonymous = TriggerDef {
@@ -1184,6 +1284,10 @@ async fn run_do_body(database: &Arc<Database>, state: &mut SessionState, body: &
 tokio::task_local! {
     /// How many PL/pgSQL function calls the statement running is inside.
     static FUNCTION_DEPTH: u32;
+    /// Whether the body running is a `DO` block's in a transaction of its
+    /// own, which its `COMMIT` and `ROLLBACK` end; a function's or a
+    /// trigger's never is.
+    static OWNS_BLOCK: bool;
 }
 
 /// The deepest PL/pgSQL calls go (PostgreSQL stops at its stack depth).
@@ -1274,7 +1378,7 @@ async fn run_function_body(
     }
     let mut new_row = None;
     let ran = FUNCTION_DEPTH
-        .scope(depth + 1, Box::pin(run_statements(database, state, ctx, &block.body, &mut new_row, &None, &mut vars)))
+        .scope(depth + 1, OWNS_BLOCK.scope(false, Box::pin(run_statements(database, state, ctx, &block.body, &mut new_row, &None, &mut vars))))
         .await?;
     let void = routine.return_type.eq_ignore_ascii_case("void");
     match ran {
@@ -1295,28 +1399,66 @@ async fn run_function_body(
 /// `stmt` with each call of a PL/pgSQL function whose body is more than
 /// one `RETURN` and whose arguments are constants replaced by the value it
 /// returns, the function run here first; `None` when it calls none.
+///
+/// Outside a transaction the calls run in one of their own, so that a function
+/// that fails leaves nothing it wrote. When they wrote, the statement around
+/// them belongs to it too: [`RanCalls::Wrote`], the transaction open and the
+/// values kept in `state.plpgsql_values` for [`rest_in_own_block`].
 pub(super) async fn run_plpgsql_calls(
     database: &Arc<Database>,
     state: &mut SessionState,
     stmt: &str,
-) -> io::Result<Result<Option<String>, Failure>> {
+) -> io::Result<Result<RanCalls, Failure>> {
     use crate::core::rql::functions;
     let role = (!state.principal.may_administer() && state.role_rights()).then(|| state.principal.name.clone());
     let calls = match functions::plpgsql_calls_to_run(database, stmt, state.current_tx(), role.as_deref()).await {
-        Ok(calls) if calls.is_empty() => return Ok(Ok(None)),
+        Ok(calls) if calls.is_empty() => return Ok(Ok(RanCalls::None)),
         Ok(calls) => calls,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
     };
     // Run in the order they are written, as PostgreSQL evaluates a select
     // list left to right; replaced from the last, so the earlier spans stay
     // where they are.
-    let mut values = Vec::with_capacity(calls.len());
-    for call in &calls {
-        match Box::pin(run_function(database, state, &call.routine, &call.args)).await? {
-            Ok(v) => values.push(v),
-            Err(e) => return Ok(Err(e)),
+    let values = match state.plpgsql_values.take() {
+        // Run already, in the transaction this statement now ends.
+        Some((of, values)) if of == stmt && values.len() == calls.len() => values,
+        Some(_) => return Ok(Err(("XX000".into(), "the functions of a statement were run for another text of it".into()))),
+        None => {
+            let own_block = state.transaction.is_none()
+                && calls.iter().all(|c| triggers::parse_plpgsql(&c.routine.body).is_ok_and(|b| fits_a_block(&b.body)));
+            if own_block && let Err(e) = Box::pin(super::view_statements::run_internal(database, state, "BEGIN")).await? {
+                return Ok(Err(failure(e)));
+            }
+            let mut values = Vec::with_capacity(calls.len());
+            for call in &calls {
+                match Box::pin(run_function(database, state, &call.routine, &call.args)).await? {
+                    Ok(v) => values.push(v),
+                    Err(e) => {
+                        if own_block {
+                            let _ = Box::pin(super::end_own_block(database, state, false)).await;
+                        }
+                        return Ok(Err(e));
+                    }
+                }
+            }
+            if own_block {
+                let wrote = state.transaction.as_ref().is_some_and(|t| {
+                    database.transactions.wrote_family(t.id)
+                        || database.block_ddl_len(t.id) > 0
+                        || !t.notifies.is_empty()
+                        || t.settings.is_some()
+                });
+                if wrote {
+                    state.plpgsql_values = Some((stmt.to_string(), values));
+                    return Ok(Ok(RanCalls::Wrote));
+                }
+                if let Err((code, message)) = Box::pin(super::end_own_block(database, state, true)).await {
+                    return Ok(Err((code.to_string(), message)));
+                }
+            }
+            values
         }
-    }
+    };
     let mut text = stmt.to_string();
     for (call, value) in calls.into_iter().zip(values).rev() {
         let replacement = if call.routine.return_type.eq_ignore_ascii_case("void") {
@@ -1331,7 +1473,44 @@ pub(super) async fn run_plpgsql_calls(
         };
         text.replace_range(call.span, &replacement);
     }
-    Ok(Ok(Some(text)))
+    Ok(Ok(RanCalls::Text(text)))
+}
+
+/// What [`run_plpgsql_calls`] did.
+pub(super) enum RanCalls {
+    /// The statement calls no such function.
+    None,
+    /// The statement with the values in the calls' places.
+    Text(String),
+    /// The calls wrote, in a transaction opened for them and still open.
+    Wrote,
+}
+
+/// Runs `stmt`, whose function calls have run ([`RanCalls::Wrote`]), in the
+/// transaction open for them, and ends it. The answer waits for the commit:
+/// a client told of a result whose transaction then failed would keep it.
+pub(super) async fn rest_in_own_block<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+    result_formats: &[i16],
+    omit_description: bool,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let mut sink = std::io::Cursor::new(Vec::<u8>::new());
+    let ran = Box::pin(super::execute_single_statement_unscoped(database, state, &mut sink, stmt, result_formats, omit_description)).await;
+    // Not taken when the statement was refused before its calls.
+    state.plpgsql_values = None;
+    let done = ran.is_ok() && !state.statement_failed && super::view_statements::error_in(sink.get_ref()).is_none();
+    let ended = Box::pin(super::end_own_block(database, state, done)).await;
+    ran?;
+    if done && let Err((code, message)) = ended {
+        return fail_statement(state, stream, code, &message).await;
+    }
+    stream.write_all(sink.get_ref()).await
 }
 
 /// Runs `trigger`'s function over a row: the `NEW` it returns (`None` to
@@ -1394,7 +1573,7 @@ async fn fire_body(
         vars.push((name.clone(), ty.clone(), value));
     }
     let mut new_row = new;
-    let returned = match Box::pin(run_statements(database, state, &ctx, &block.body, &mut new_row, &old, &mut vars)).await? {
+    let returned = match OWNS_BLOCK.scope(false, Box::pin(run_statements(database, state, &ctx, &block.body, &mut new_row, &old, &mut vars))).await? {
         Ok(r) => r,
         Err(e) => return Ok(Err(e)),
     };
