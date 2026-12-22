@@ -324,6 +324,11 @@ pub struct Shard {
     pub evicted: u64,
     pub expired: u64,
     pub sweep_cursor: usize,
+    /// Some hash here may hold fields with a lifetime of their own: the
+    /// sweeper has work even without `ttl_keys`.
+    field_ttls: bool,
+    /// Whether the sweep pass in progress has met one.
+    field_ttls_met: bool,
     rng: u64,
     /// The bucket count this shard's hint was published for.
     hinted_buckets: usize,
@@ -344,6 +349,8 @@ impl Shard {
             evicted: 0,
             expired: 0,
             sweep_cursor: 0,
+            field_ttls: false,
+            field_ttls_met: false,
             rng: seed | 1,
             hinted_buckets: 0,
             hints,
@@ -408,6 +415,9 @@ impl Shard {
         if slot.expires_at != 0 {
             self.ttl_keys += 1;
         }
+        if matches!(&slot.value, Value::Hash(h) if h.has_deadlines()) {
+            self.note_field_ttls();
+        }
         let hasher = &self.hasher;
         let entry = self
             .table
@@ -420,6 +430,17 @@ impl Shard {
             self.hinted_buckets = buckets;
             self.hints[self.index].set(at + (index + 1) * std::mem::size_of::<Slot>(), buckets - 1);
         }
+    }
+
+    /// A hash of this shard has a field with a lifetime now.
+    pub fn note_field_ttls(&mut self) {
+        self.field_ttls = true;
+        self.field_ttls_met = true;
+    }
+
+    /// Whether a sweep of this shard can find anything.
+    fn has_lifetimes(&self) -> bool {
+        self.ttl_keys != 0 || self.field_ttls
     }
 
     /// Removes `key`, live or expired.
@@ -569,7 +590,7 @@ impl Shard {
     /// Returns (removed, examined).
     pub fn sweep(&mut self, now: u64, buckets: usize) -> (usize, usize) {
         let total = self.table.num_buckets();
-        if total == 0 || self.ttl_keys == 0 {
+        if total == 0 || !self.has_lifetimes() {
             return (0, 0);
         }
         let start = self.sweep_cursor % total;
@@ -589,10 +610,47 @@ impl Shard {
                     self.version += 1;
                     removed += 1;
                 }
+            } else if self.field_ttls {
+                removed += self.sweep_fields(index, now);
             }
         }
-        self.sweep_cursor = if end >= total { 0 } else { end };
+        if end >= total {
+            self.sweep_cursor = 0;
+            // A whole pass without a field that expires: stop looking until
+            // the next one is made.
+            self.field_ttls = self.field_ttls_met;
+            self.field_ttls_met = false;
+        } else {
+            self.sweep_cursor = end;
+        }
         (removed, end - start)
+    }
+
+    /// Removes the hash fields in bucket `index` whose lifetime has run out,
+    /// and the key with its last field.
+    fn sweep_fields(&mut self, index: usize, now: u64) -> usize {
+        let Ok(mut entry) = self.table.get_bucket_entry(index) else { return 0 };
+        let slot = entry.get_mut();
+        let before = slot.cost();
+        let (removed, empty, more) = match &mut slot.value {
+            Value::Hash(h) if h.has_deadlines() => (h.purge(now), h.is_empty(), h.has_deadlines()),
+            _ => return 0,
+        };
+        self.field_ttls_met |= more;
+        if removed == 0 {
+            return 0;
+        }
+        self.version += 1;
+        slot.version = self.version;
+        self.used = self.used + slot.cost() - before;
+        if empty {
+            let (slot, _) = entry.remove();
+            self.used -= slot.cost();
+            if slot.expires_at != 0 {
+                self.ttl_keys -= 1;
+            }
+        }
+        removed
     }
 
     pub fn clear(&mut self) -> usize {
@@ -840,7 +898,7 @@ impl KvCache {
             visited += 1;
             // A read to see if there is anything to do, so a shard without
             // lifetimes never takes the write lock.
-            if cell.lock.read().ttl_keys == 0 {
+            if !cell.lock.read().has_lifetimes() {
                 continue;
             }
             let mut shard = cell.lock.write();
@@ -1100,6 +1158,25 @@ impl<'s> Pinned<'s> {
         let h = self.store.hash(key);
         let now = self.now;
         self.guard(h).live(h, key, now).map(|s| s.expires_at)
+    }
+
+    /// When hash field `field`'s own lifetime ends, under the held locks.
+    pub fn live_field_expiry(&mut self, key: &[u8], field: &[u8]) -> Option<u64> {
+        let h = self.store.hash(key);
+        let now = self.now;
+        match &self.guard(h).live(h, key, now)?.value {
+            Value::Hash(map) => map.deadline(field),
+            _ => None,
+        }
+    }
+
+    /// What [`super::repl::effects`] asks: a key's lifetime, or with a field
+    /// that hash field's.
+    pub fn lifetime(&mut self, key: &[u8], field: Option<&[u8]>) -> Option<u64> {
+        match field {
+            None => self.live_expiry(key),
+            Some(field) => self.live_field_expiry(key, field),
+        }
     }
 }
 

@@ -198,6 +198,15 @@ commands! {
     HStrLen = "hstrlen", 3, RF, 1, 1, 1;
     HRandField = "hrandfield", -2, R, 1, 1, 1;
     HScan = "hscan", -3, R, 1, 1, 1;
+    HExpire = "hexpire", -6, WDF, 1, 1, 1;
+    HPExpire = "hpexpire", -6, WDF, 1, 1, 1;
+    HExpireAt = "hexpireat", -6, WDF, 1, 1, 1;
+    HPExpireAt = "hpexpireat", -6, WDF, 1, 1, 1;
+    HTtl = "httl", -5, RF, 1, 1, 1;
+    HPTtl = "hpttl", -5, RF, 1, 1, 1;
+    HExpireTime = "hexpiretime", -5, RF, 1, 1, 1;
+    HPExpireTime = "hpexpiretime", -5, RF, 1, 1, 1;
+    HPersist = "hpersist", -5, WF, 1, 1, 1;
     // Lists
     LPush = "lpush", -3, WDF, 1, 1, 1;
     RPush = "rpush", -3, WDF, 1, 1, 1;
@@ -295,6 +304,7 @@ commands! {
     Save = "save", 1, SERVER | ADMIN | NO_MULTI, 0, 0, 0;
     BgSave = "bgsave", -1, SERVER | ADMIN, 0, 0, 0;
     LastSave = "lastsave", 1, SERVER | FAST, 0, 0, 0;
+    SlowLog = "slowlog", -2, SERVER | ADMIN, 0, 0, 0;
     FlushDb = "flushdb", -1, WRITE | ALL, 0, 0, 0;
     FlushAll = "flushall", -1, WRITE | SERVER | ALL, 0, 0, 0;
     Time = "time", 1, FAST, 0, 0, 0;
@@ -412,6 +422,15 @@ pub fn run<A: Access, O: Reply>(spec: &Spec, a: &mut A, args: &[&[u8]], out: &mu
         HStrLen => hashes::hstrlen(a, args, out),
         HRandField => hashes::hrandfield(a, args, out),
         HScan => hashes::hscan(a, args, out),
+        HExpire => hashes::hexpire(a, args, out, 1000, false),
+        HPExpire => hashes::hexpire(a, args, out, 1, false),
+        HExpireAt => hashes::hexpire(a, args, out, 1000, true),
+        HPExpireAt => hashes::hexpire(a, args, out, 1, true),
+        HTtl => hashes::httl(a, args, out, false, false),
+        HPTtl => hashes::httl(a, args, out, true, false),
+        HExpireTime => hashes::httl(a, args, out, false, true),
+        HPExpireTime => hashes::httl(a, args, out, true, true),
+        HPersist => hashes::hpersist(a, args, out),
 
         LPush => lists::push(a, args, out, true, false),
         RPush => lists::push(a, args, out, false, false),
