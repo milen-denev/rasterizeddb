@@ -183,7 +183,9 @@ impl Held {
         self.release(false);
     }
 
-    /// The block ended (COMMIT or ROLLBACK): its xact locks go.
+    /// The block ended: its xact locks go. Called once its commit is seen by
+    /// every session, never before: whoever takes the lock next reads what
+    /// this block wrote.
     pub(crate) fn end_block(&self) {
         self.release(true);
     }
@@ -262,11 +264,95 @@ fn parts(stmt: &str) -> Option<(String, Vec<String>, String)> {
     Some((name, args, label))
 }
 
+/// `stmt` up to its `FROM`, and from it on: a call over a relation's rows
+/// (`SELECT pg_advisory_xact_lock(k) FROM unnest(…) v(k)`).
+fn before_from(stmt: &str) -> (&str, &str) {
+    let stmt = stmt.trim().trim_end_matches(';').trim_end();
+    if !crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"advisory_") {
+        return (stmt, "");
+    }
+    match crate::core::rql::join::find_keyword(stmt, "FROM", 0) {
+        Some(at) => (stmt[..at].trim_end(), &stmt[at..]),
+        None => (stmt, ""),
+    }
+}
+
+/// Runs a call whose keys are read from a relation's rows or are more than
+/// constant arithmetic (`hashtextextended('job', 0)`): the keys are computed
+/// by the session's own statement path, and the lock taken for each row in
+/// order. The statement that gives the answer; `None` for any other
+/// statement.
+pub(super) async fn computed(
+    database: &std::sync::Arc<crate::core::database::Database>,
+    state: &mut super::SessionState,
+    stmt: &str,
+) -> std::io::Result<Option<Result<String, String>>> {
+    let (head, rest) = before_from(stmt);
+    let Some((name, args, label)) = parts(head) else { return Ok(None) };
+    if !name.starts_with("pg_") || args.is_empty() || (rest.is_empty() && !matches!(call(stmt), Some(Err(_)))) {
+        return Ok(None);
+    }
+    let keys = match args.as_slice() {
+        [key] => format!("({key})::bigint"),
+        [a, b] => format!("({a})::integer, ({b})::integer"),
+        _ => return Ok(None),
+    };
+    // A function this module does not have, before anything is computed.
+    if named(&name, (false, 0)).is_none() {
+        return Ok(None);
+    }
+    let rows = match super::trigger_exec::query_as_session(database, state, &format!("SELECT {keys} {rest}")).await? {
+        Ok(rows) => rows.rows,
+        Err(e) => return Ok(Some(Err(e))),
+    };
+    let void = !(name.contains("try_") || name.contains("unlock"));
+    let mut answers = Vec::with_capacity(rows.len());
+    for row in rows {
+        let read: Option<Vec<i64>> = row.iter().map(|cell| cell.as_deref().and_then(|v| v.parse().ok())).collect();
+        let key = match read.as_deref() {
+            Some([key]) => (false, *key),
+            Some([a, b]) => (true, (a << 32) | (*b as u32 as i64)),
+            // A strict function: a NULL key takes nothing and answers NULL.
+            _ => {
+                answers.push(if void { "NULL::text" } else { "NULL::boolean" });
+                continue;
+            }
+        };
+        let Some(asked) = named(&name, key) else { return Ok(None) };
+        match run(&state.advisory, database.id, asked, state.transaction.is_some()).await {
+            Ok(answer) => answers.push(answer),
+            Err(e) => return Ok(Some(Err(e))),
+        }
+    }
+    let label = label.replace('"', "\"\"");
+    Ok(Some(Ok(match answers.as_slice() {
+        [one] => format!("SELECT {one} AS \"{label}\""),
+        [] => format!("SELECT {} AS \"{label}\" WHERE FALSE", if void { "''" } else { "TRUE" }),
+        many => {
+            let tuples: Vec<String> = many.iter().enumerate().map(|(n, v)| format!("({n}, {v})")).collect();
+            format!("SELECT v.answer AS \"{label}\" FROM (VALUES {}) AS v(n, answer) ORDER BY v.n", tuples.join(", "))
+        }
+    })))
+}
+
+/// The call the PostgreSQL function `name` makes on `key`; `None` for a name
+/// that is none of them.
+fn named(name: &str, key: (bool, i64)) -> Option<Call> {
+    Some(match name.trim_end_matches("_shared") {
+        "pg_advisory_unlock" => Call::Unlock(key),
+        "pg_advisory_lock" => Call::Lock { key, xact: false, wait: true },
+        "pg_advisory_xact_lock" => Call::Lock { key, xact: true, wait: true },
+        "pg_try_advisory_lock" => Call::Lock { key, xact: false, wait: false },
+        "pg_try_advisory_xact_lock" => Call::Lock { key, xact: true, wait: false },
+        _ => return None,
+    })
+}
+
 /// The answer's shape, for a describe and for the reply: a statement that
 /// returns the constant the call would (`TRUE`, or the void PostgreSQL's
 /// `pg_advisory_lock` returns, an empty text), under the call's label.
 pub(crate) fn shape(stmt: &str) -> Option<String> {
-    let (name, _, label) = parts(stmt)?;
+    let (name, _, label) = parts(before_from(stmt).0)?;
     // MySQL's answer 1 or 0 (NULL for a lock no one holds).
     if matches!(name.as_str(), "get_lock" | "release_lock" | "is_free_lock" | "release_all_locks") {
         return Some(format!("SELECT 1 AS \"{}\"", label.replace('"', "\"\"")));
@@ -290,48 +376,9 @@ fn number(text: &str) -> Option<i64> {
     at.rest.is_empty().then_some(value)
 }
 
-/// PostgreSQL's `hashtext`: its `hash_bytes` (Bob Jenkins' lookup3) over the
-/// text's bytes, so a key made from a name is the key PostgreSQL makes.
+/// PostgreSQL's `hashtext`.
 fn hashtext(key: &[u8]) -> i32 {
-    let rot = |x: u32, k: u32| x.rotate_left(k);
-    let word = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-    let mut a = 0x9e37_79b9u32.wrapping_add(key.len() as u32).wrapping_add(3_923_095);
-    let (mut b, mut c) = (a, a);
-    let mut blocks = key.chunks_exact(12);
-    for k in &mut blocks {
-        a = a.wrapping_add(word(&k[0..4]));
-        b = b.wrapping_add(word(&k[4..8]));
-        c = c.wrapping_add(word(&k[8..12]));
-        a = a.wrapping_sub(c) ^ rot(c, 4);
-        c = c.wrapping_add(b);
-        b = b.wrapping_sub(a) ^ rot(a, 6);
-        a = a.wrapping_add(c);
-        c = c.wrapping_sub(b) ^ rot(b, 8);
-        b = b.wrapping_add(a);
-        a = a.wrapping_sub(c) ^ rot(c, 16);
-        c = c.wrapping_add(b);
-        b = b.wrapping_sub(a) ^ rot(a, 19);
-        a = a.wrapping_add(c);
-        c = c.wrapping_sub(b) ^ rot(b, 4);
-        b = b.wrapping_add(a);
-    }
-    // (The lowest byte of `c` is the length's.)
-    for (i, byte) in blocks.remainder().iter().enumerate() {
-        let byte = *byte as u32;
-        match i {
-            0..4 => a = a.wrapping_add(byte << (8 * i)),
-            4..8 => b = b.wrapping_add(byte << (8 * (i - 4))),
-            _ => c = c.wrapping_add(byte << (8 * (i - 7))),
-        }
-    }
-    c = (c ^ b).wrapping_sub(rot(b, 14));
-    a = (a ^ c).wrapping_sub(rot(c, 11));
-    b = (b ^ a).wrapping_sub(rot(a, 25));
-    c = (c ^ b).wrapping_sub(rot(b, 16));
-    a = (a ^ c).wrapping_sub(rot(c, 4));
-    b = (b ^ a).wrapping_sub(rot(a, 14));
-    c = (c ^ b).wrapping_sub(rot(b, 24));
-    c as i32
+    crate::core::rql::pg_functions::hash_bytes(key, 0) as i32
 }
 
 struct Arithmetic<'a> {
@@ -496,16 +543,11 @@ pub(crate) fn call(stmt: &str) -> Option<Result<Call, String>> {
         "release_all_locks" => return Some(Ok(Call::ReleaseAllNamed)),
         _ => {}
     }
-    let base = name.trim_end_matches("_shared");
-    Some(match base {
-        "pg_advisory_unlock_all" => Ok(Call::UnlockAll),
-        "pg_advisory_unlock" => key().map(Call::Unlock),
-        "pg_advisory_lock" => key().map(|key| Call::Lock { key, xact: false, wait: true }),
-        "pg_advisory_xact_lock" => key().map(|key| Call::Lock { key, xact: true, wait: true }),
-        "pg_try_advisory_lock" => key().map(|key| Call::Lock { key, xact: false, wait: false }),
-        "pg_try_advisory_xact_lock" => key().map(|key| Call::Lock { key, xact: true, wait: false }),
-        _ => return None,
-    })
+    if name == "pg_advisory_unlock_all" {
+        return Some(Ok(Call::UnlockAll));
+    }
+    named(&name, (false, 0))?;
+    Some(key().map(|key| named(&name, key).expect("a name checked above")))
 }
 
 /// Runs `call` for the session in database `database`: the value the
@@ -662,6 +704,25 @@ mod tests {
         );
         assert_eq!(shape("SELECT pg_try_advisory_lock($1)").as_deref(), Some("SELECT TRUE AS \"pg_try_advisory_lock\""));
         assert_eq!(shape("SELECT pg_advisory_lock(1) AS l").as_deref(), Some("SELECT '' AS \"l\""));
+        assert_eq!(
+            shape("select pg_try_advisory_xact_lock(k) as ok from unnest(array[1,2]::bigint[]) as v(k)").as_deref(),
+            Some("SELECT TRUE AS \"ok\"")
+        );
+        // PostgreSQL 18's `hashtextextended`.
+        use crate::core::rql::pg_functions::hash_bytes;
+        for (text, seed, hash) in [
+            ("", 0, -6939563903564495251i64),
+            ("", 8589934597, 1814713441143525911),
+            ("x", 0, -474845166489675639),
+            ("x", 1, -504344683840945215),
+            ("x", -5, 8755650322980372983),
+            ("abcdefghijkl", 0, -7556637188122330412),
+            ("abcdefghijkl", -5, -4048106374316729991),
+            ("hello world, this is a longer string!", 1, 3820174191426116858),
+            ("süß", 8589934597, -6930793824500691956),
+        ] {
+            assert_eq!(hash_bytes(text.as_bytes(), seed as u64) as i64, hash, "{text} {seed}");
+        }
     }
 
     #[tokio::test]

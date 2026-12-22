@@ -1234,6 +1234,7 @@ impl NativeSession {
             self.database.block_ddl_abort(t.id).await;
             t.abort_unless_aborted(&self.database);
             t.owner.release();
+            state.advisory.end_block();
         }
         answer
     }
@@ -1338,6 +1339,7 @@ impl NativeSession {
                 self.database.block_ddl_abort(t.id).await;
                 t.abort_unless_aborted(&self.database);
                 t.owner.release();
+                state.advisory.end_block();
                 answer.extend_from_slice(&simple_error(
                     "0A000",
                     "the transaction was rolled back: a multiplexed (rastcp/2) connection is shared by many \
@@ -1404,6 +1406,7 @@ impl NativeSession {
                     self.database.block_ddl_abort(t.id).await;
                     t.abort_unless_aborted(&self.database);
                     t.owner.release();
+                    state.advisory.end_block();
                     self.poisoned.store(true, Ordering::Release);
                 }
                 sink.out
@@ -1465,6 +1468,7 @@ impl NativeSession {
                     self.database.block_ddl_abort(t.id).await;
                     t.abort_unless_aborted(&self.database);
                     t.owner.release();
+                    state.advisory.end_block();
                     self.poisoned.store(true, Ordering::Release);
                 }
                 native_error("XX000", &e.to_string())

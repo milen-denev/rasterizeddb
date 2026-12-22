@@ -1027,6 +1027,18 @@ fn raise(item: &str) -> Result<PlStmt, Refusal> {
     Ok(PlStmt::Raise { level, format, args, errcode })
 }
 
+/// The columns that name one row of a table: its primary key, else its
+/// first unique key.
+pub(crate) fn key_columns(schema: &crate::core::row::schema::TableSchema) -> Option<Vec<String>> {
+    if let Some(pk) = &schema.primary_key {
+        let columns: Vec<String> = pk.split(',').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect();
+        if !columns.is_empty() {
+            return Some(columns);
+        }
+    }
+    schema.unique_keys.first().map(|k| k.columns.clone())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

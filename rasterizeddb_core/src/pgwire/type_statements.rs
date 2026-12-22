@@ -216,6 +216,7 @@ where
             database.block_ddl_abort(t.id).await;
             t.abort_unless_aborted(database);
             t.owner.release();
+            state.advisory.end_block();
         } else if let Err((code, message)) = commit_block(database, state, t).await {
             return fail_statement(state, stream, code, &message).await;
         }
@@ -374,6 +375,7 @@ where
                     database.block_ddl_abort(t.id).await;
                     t.abort_unless_aborted(database);
                     t.owner.release();
+                    state.advisory.end_block();
                 } else if let Err((code, message)) = commit_block(database, state, t).await {
                     return fail_statement(state, stream, code, &message).await;
                 }

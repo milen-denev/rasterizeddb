@@ -55,6 +55,7 @@ pub(crate) mod notify;
 mod explain;
 mod temp_tables;
 mod session_values;
+mod set_config;
 mod advisory;
 mod pg_dump;
 mod sql_prepare;
@@ -117,6 +118,8 @@ mod derived_pushdown_tests;
 mod columnar_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod wide_numeric_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
+mod triggered_write_tests;
 #[cfg(test)]
 mod plpgsql_foreach_tests;
 #[cfg(test)]
@@ -2956,6 +2959,7 @@ where
         database.block_ddl_abort(t.id).await;
         t.abort_unless_aborted(database);
         t.owner.release();
+        state.advisory.end_block();
     }
     // The session's temporary tables go with it.
     temp_tables::drop_all(database, &mut state).await;
@@ -3355,6 +3359,7 @@ where
         database.block_ddl_abort(t.id).await;
         t.abort_unless_aborted(database);
         t.owner.release();
+        state.advisory.end_block();
     } else {
         log::info!("{}", message);
     }
@@ -3441,6 +3446,9 @@ struct SessionState {
     /// last few milliseconds of durability without every other connection
     /// having to.
     synchronous_commit: Option<bool>,
+    /// Whether the block being committed waits for its sync, a `SET LOCAL`
+    /// inside it included (`end_block_settings`).
+    committing_sync: bool,
     /// A transaction owned by the statement currently running, rather than by a
     /// block.
     ///
@@ -3999,6 +4007,7 @@ impl SessionState {
             statement_memory: None,
             partition_trace: false,
             synchronous_commit: None,
+            committing_sync: true,
             statement_tx: None,
             statement_failed: false,
             defer_conflict: false,
@@ -4087,9 +4096,15 @@ impl SessionState {
     /// ROLLBACK — because a setting that outlived its block would be the
     /// opposite of what `LOCAL` asked for, and for `synchronous_commit` that
     /// means silently running later transactions at a durability nobody chose.
+    ///
+    /// Before the commit itself, which is still to be made as the block asked:
+    /// `committing_sync` keeps that for `commit_block`. The block's
+    /// `pg_advisory_xact_lock`s are not let go here but once it has ended
+    /// (`commit_block`, or after the abort): let go first, the next holder
+    /// read the rows as they were before this block's commit, and wrote over
+    /// it.
     fn end_block_settings(&mut self, t: &SessionTransaction) {
-        // The block's `pg_advisory_xact_lock`s go with it.
-        self.advisory.end_block();
+        self.committing_sync = self.synchronous_commit();
         if let Some(previous) = t.local_synchronous_commit {
             self.synchronous_commit = previous;
         }
@@ -6600,6 +6615,9 @@ pub(crate) async fn describe_query(
     let stmt = query.trim();
     if stmt.is_empty() {
         return Ok(None);
+    }
+    if let Some(text) = set_config::described(stmt) {
+        return Box::pin(describe_query(database, &text)).await;
     }
     // `SUMMARIZE t`, `SHOW PARTITIONS FROM t`: the queries that run.
     if let Some(Ok(text)) = crate::core::rql::analytics::as_query(database, stmt) {
@@ -11692,8 +11710,30 @@ where
             }
         };
     }
+    // `set_config(…)` in a `SELECT` that reads no relation (`set_config`).
+    let configured = if set_config_call(stmt).is_some() {
+        None
+    } else {
+        match Box::pin(set_config::run(database, state, stmt)).await? {
+            Ok(text) => text,
+            Err((code, message)) => return fail_statement(state, stream, &code, &message).await,
+        }
+    };
+    if configured.is_some() {
+        // The text holds this run's values.
+        crate::core::rql::prepared::note_rewritten();
+    }
+    let stmt = configured.as_deref().unwrap_or(stmt);
     // `pg_advisory_lock` and its family (`advisory`): taken here, as the
     // statement runs, and answered as the constant it returns.
+    match Box::pin(advisory::computed(database, state, stmt)).await? {
+        Some(Ok(answer)) => {
+            crate::core::rql::prepared::note_rewritten();
+            return Box::pin(execute_single_statement_unscoped(database, state, stream, &answer, result_formats, omit_description)).await;
+        }
+        Some(Err(message)) => return fail_statement(state, stream, sqlstate_for(&message), &message).await,
+        None => {}
+    }
     if let Some(call) = advisory::call(stmt) {
         let value = match call {
             Ok(call) => advisory::run(&state.advisory, database.id, call, state.transaction.is_some()).await,
@@ -12021,6 +12061,14 @@ where
             Err((code, message)) => fail_statement(state, stream, code, &message).await,
         };
     }
+    // Row-level security (R3): policies, and switching it on a table, a
+    // partitioned parent's too: its partitions follow it (`policies::governing`).
+    if (crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"POLICY")
+        || crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"ROW LEVEL SECURITY"))
+        && let Some(parsed) = crate::core::rql::policies::parse_policy_statement(stmt)
+    {
+        return privilege_statements::handle_policy_statement(database, state, stream, parsed).await;
+    }
     if !state.partition_internal
         && database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
         && crate::core::rql::declared_partitions::may_name_a_parent(database, stmt).await
@@ -12036,13 +12084,6 @@ where
         && Box::pin(declared_partition_statements::drop_parent_index(database, state, stream, stmt)).await?
     {
         return Ok(());
-    }
-    // Row-level security (R3): policies, and switching it on a table.
-    if (crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"POLICY")
-        || crate::core::sql_scan::contains_ignore_ascii_case(stmt, b"ROW LEVEL SECURITY"))
-        && let Some(parsed) = crate::core::rql::policies::parse_policy_statement(stmt)
-    {
-        return privilege_statements::handle_policy_statement(database, state, stream, parsed).await;
     }
     if crate::core::sql_scan::contains_ignore_ascii_case(stmt, b" OWNER TO ")
         && {
@@ -12397,7 +12438,22 @@ where
                 match applied.text {
                     Some(text) => {
                         crate::core::rql::prepared::note_rewritten();
-                        rls_text = text;
+                        // A policy may read a partitioned parent, which holds
+                        // no rows of its own: its partitions, as above.
+                        rls_text = if crate::core::rql::declared_partitions::may_name_a_parent(database, &text).await {
+                            use declared_partition_statements::Rewrite;
+                            match Box::pin(declared_partition_statements::rewrite(database, state, &text)).await? {
+                                Ok(Rewrite::Unchanged) => text,
+                                Ok(Rewrite::Text(again)) => again,
+                                Ok(Rewrite::Many { .. }) => {
+                                    let message = "this write cannot be held to its row-level security policies";
+                                    return fail_statement(state, stream, "0A000", message).await;
+                                }
+                                Err((code, message)) => return fail_statement(state, stream, &code, &message).await,
+                            }
+                        } else {
+                            text
+                        };
                         rls_text.as_str()
                     }
                     None => stmt,
@@ -15842,6 +15898,7 @@ async fn commit_block(
     #[cfg(feature = "columnar")]
     let compact_after = std::mem::take(&mut t.compact_after);
     let committed = Box::pin(commit_block_inner(database, state, t)).await;
+    state.advisory.end_block();
     #[cfg(feature = "columnar")]
     if committed.is_ok() && !compact_after.is_empty() {
         // Not the commit's to wait for: the rows are dead either way.
@@ -15993,7 +16050,7 @@ async fn commit_block_inner(
     // Unless this session set `synchronous_commit = off`, in which case the
     // promise was never made: the records are in the log and the log writer
     // syncs them within `wal_writer_delay_ms`.
-    if state.synchronous_commit() {
+    if state.committing_sync {
         if let Err(e) = database.sync_own_location() {
             log::error!("Could not make the block's rows durable: {}", e);
             database.block_ddl_abort(t.id).await;
@@ -16275,6 +16332,7 @@ where
         database.block_ddl_abort(t.id).await;
         t.abort_unless_aborted(database);
         t.owner.release();
+        state.advisory.end_block();
         return send_rolled_back_notice(stream, t.ran).await;
     }
     if let Err((code, message)) = commit_block(database, state, t).await {
@@ -16337,6 +16395,7 @@ where
             database.block_ddl_abort(t.id).await;
             t.abort_unless_aborted(database);
             t.owner.release();
+            state.advisory.end_block();
             send_command_complete(stream, "ROLLBACK").await?;
             return Ok(Some(true));
         }
@@ -16367,6 +16426,7 @@ where
             database.block_ddl_abort(t.id).await;
             database.abort_transaction(t.id);
             t.owner.release();
+            state.advisory.end_block();
             send_error_response(stream, "58030", &format!("the transaction's notifications could not be kept for its outcome: {e}")).await?;
             return Ok(Some(true));
         }
@@ -16375,12 +16435,14 @@ where
             database.block_ddl_abort(t.id).await;
             database.abort_transaction(t.id);
             t.owner.release();
+            state.advisory.end_block();
             let (code, msg) = fail(e);
             send_error_response(stream, &code, &msg).await?;
             return Ok(Some(true));
         }
         database.block_ddl_commit(t.id).await;
         t.owner.release();
+        state.advisory.end_block();
         send_command_complete(stream, "PREPARE TRANSACTION").await?;
         return Ok(Some(true));
     }
@@ -16664,6 +16726,7 @@ where
                 database.block_ddl_abort(t.id).await;
                 t.abort_unless_aborted(database);
                 t.owner.release();
+                state.advisory.end_block();
                 send_command_complete(stream, "ROLLBACK").await?;
             }
             Some(t) => {
@@ -17014,6 +17077,7 @@ where
                 database.block_ddl_abort(t.id).await;
                 t.abort_unless_aborted(database);
                 t.owner.release();
+                state.advisory.end_block();
             }
         }
         if let Some((level, read_only)) = chain_into {

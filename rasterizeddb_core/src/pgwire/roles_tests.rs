@@ -410,3 +410,110 @@ async fn a_continuous_view_is_read_with_its_own_grant() {
     assert!(e.contains("42501"), "{e}");
     assert_eq!(first_cell(&db, &mut s, "SELECT count(*) FROM ev").await.as_deref(), Some("2000"));
 }
+
+/// A policy's subquery is run with the querying role's rights: the table it
+/// reads is held to its own policies.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rls_a_policys_subquery_is_held_to_the_policies_of_what_it_reads() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["cy"]).await;
+    for sql in [
+        "CREATE TABLE a (id INT PRIMARY KEY, kind TEXT)",
+        "CREATE TABLE b (id INT PRIMARY KEY)",
+        "INSERT INTO a VALUES (1, 'risk'), (2, 'audit')",
+        "INSERT INTO b VALUES (1), (2)",
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON a, b TO cy",
+        "ALTER TABLE a ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON a FOR ALL TO cy USING (kind <> 'audit')",
+        "ALTER TABLE b ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON b FOR ALL TO cy USING (EXISTS (SELECT 1 FROM a WHERE a.id = b.id))",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("cy"));
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM a").await, 1);
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM b").await, 1);
+    refused(&db, &mut s, "INSERT INTO b VALUES (3)").await;
+    ok(&db, &mut s, "DELETE FROM b AS x WHERE x.id > 0").await;
+    act_as(&mut s, None);
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM b").await, 1, "the hidden row stays");
+    // One that comes back to its own table is refused, as in PostgreSQL.
+    ok(&db, &mut s, "CREATE POLICY q ON a FOR SELECT TO cy USING (EXISTS (SELECT 1 FROM b WHERE b.id = a.id))").await;
+    act_as(&mut s, Some("cy"));
+    let e = refused(&db, &mut s, "SELECT id FROM a").await;
+    assert!(e.contains("infinite recursion detected in policy"), "{e}");
+}
+
+/// A parent's policies hold its partitions, those made later too, for reads
+/// and writes, by the parent's name or the partition's own.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rls_on_a_partitioned_parent_holds_every_partition() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["cy"]).await;
+    for sql in [
+        "CREATE TABLE ev (id INT, org INT, at DATE, PRIMARY KEY (id, at)) PARTITION BY RANGE (at)",
+        "CREATE TABLE ev_25 PARTITION OF ev FOR VALUES FROM ('2025-01-01') TO ('2026-01-01')",
+        "INSERT INTO ev VALUES (1, 1, '2025-05-01'), (2, 2, '2025-05-01')",
+        "ALTER TABLE ev ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON ev TO cy USING (ev.org = 1)",
+        "CREATE TABLE ev_26 PARTITION OF ev FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')",
+        "INSERT INTO ev VALUES (3, 1, '2026-05-01'), (4, 2, '2026-05-01')",
+        "CREATE TABLE src (id INT PRIMARY KEY, org INT, at DATE)",
+        "INSERT INTO src VALUES (7, 1, '2025-06-01'), (8, 1, '2026-06-01')",
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON ev, ev_25, ev_26, src TO cy",
+        // A policy that reads a partitioned parent.
+        "CREATE TABLE notes (id INT PRIMARY KEY)",
+        "INSERT INTO notes VALUES (1), (2)",
+        "GRANT SELECT ON notes TO cy",
+        "ALTER TABLE notes ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY n ON notes TO cy USING (EXISTS (SELECT 1 FROM ev WHERE ev.id = notes.id))",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("cy"));
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM ev").await, 2);
+    assert_eq!(ok(&db, &mut s, "SELECT e.id FROM ev e WHERE e.at >= '2026-01-01'").await, 1);
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM ev_26").await, 1, "the partition by its own name");
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM notes").await, 1, "a policy reading a parent");
+    ok(&db, &mut s, "INSERT INTO ev SELECT id, org, at FROM src").await;
+    let e = refused(&db, &mut s, "INSERT INTO ev SELECT id + 10, id - 6, at FROM src").await;
+    assert!(e.contains("violates row-level security"), "{e}");
+    ok(&db, &mut s, "UPDATE ev SET id = id + 100").await;
+    let e = refused(&db, &mut s, "UPDATE ev SET org = 2").await;
+    assert!(e.contains("violates row-level security"), "{e}");
+    ok(&db, &mut s, "DELETE FROM ev WHERE id > 0").await;
+    act_as(&mut s, None);
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM ev WHERE org = 2").await, 2, "the other organisation's rows stay");
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM ev").await, 2);
+}
+
+/// `UPDATE … FROM`, `DELETE … USING` and a locking read under row security.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rls_joined_writes_and_locking_reads() {
+    let db = db().await;
+    let mut s = session(&db);
+    rls_table(&db, &mut s).await;
+    for sql in [
+        "ALTER TABLE docs ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY own ON docs USING (owner_name = current_user)",
+        // The same column names as the target, and two rows for one of it.
+        "CREATE TABLE edits (n INT PRIMARY KEY, id INT, owner_name TEXT, body TEXT)",
+        "INSERT INTO edits VALUES (1, 1, 'ra', 'new'), (2, 2, 'ra', 'new'), (3, 1, 'ra', 'new')",
+        "GRANT SELECT ON edits TO ra",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("ra"));
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM docs WHERE id > 0 ORDER BY id FOR UPDATE").await, 2);
+    ok(&db, &mut s, "UPDATE docs SET body = e.body FROM edits e WHERE e.id = docs.id").await;
+    act_as(&mut s, None);
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM docs WHERE body = 'new'").await, 1, "ra's row only");
+    act_as(&mut s, Some("ra"));
+    let e = refused(&db, &mut s, "UPDATE docs d SET owner_name = 'rb' FROM edits e WHERE e.id = d.id").await;
+    assert!(e.contains("violates row-level security"), "{e}");
+    ok(&db, &mut s, "DELETE FROM docs d USING edits e WHERE e.id = d.id").await;
+    act_as(&mut s, None);
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM docs").await, 2, "rb's row stays");
+}

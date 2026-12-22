@@ -94,6 +94,21 @@ pub(super) async fn query(database: &Arc<Database>, state: &mut SessionState, sq
     query_in(database, state, sql, &[]).await
 }
 
+/// [`query`] with the session's own rights: an argument the client wrote.
+pub(super) async fn query_as_session(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> io::Result<Result<Rows, String>> {
+    let mut sink = std::io::Cursor::new(Vec::<u8>::new());
+    let was_capturing = std::mem::replace(&mut state.native_capture, false);
+    let kept_result = state.native_result.take();
+    let ran = internal_run(Box::pin(execute_single_statement(database, state, &mut sink, sql, &[], false))).await;
+    state.native_capture = was_capturing;
+    state.native_result = kept_result;
+    ran?;
+    if state.statement_failed {
+        return Ok(Err(state.statement_error.clone().unwrap_or_else(|| "statement failed".to_string())));
+    }
+    Ok(Ok(decode(sink.get_ref())))
+}
+
 /// [`query`], its rows in `result_formats` (a `RETURNING` passed on to an
 /// extended-protocol client is in the formats it bound).
 pub(super) async fn query_in(
@@ -1384,17 +1399,7 @@ async fn triggers_for(
     Ok(out)
 }
 
-/// The columns that address one row: the primary key, or the first unique
-/// key.
-pub(super) fn key_columns(schema: &crate::core::row::schema::TableSchema) -> Option<Vec<String>> {
-    if let Some(pk) = &schema.primary_key {
-        let columns: Vec<String> = pk.split(',').map(|c| c.trim().to_string()).filter(|c| !c.is_empty()).collect();
-        if !columns.is_empty() {
-            return Some(columns);
-        }
-    }
-    schema.unique_keys.first().map(|k| k.columns.clone())
-}
+pub(super) use crate::core::rql::triggers::key_columns;
 
 /// A table's visible columns, in order.
 pub(super) fn visible_fields(schema: &crate::core::row::schema::TableSchema) -> Vec<crate::core::row::schema::SchemaField> {
@@ -1566,11 +1571,13 @@ async fn fire_write(
         }
     }
     let quoted = quote_ident(table);
+    let stmt = stmt.trim().trim_end_matches(';').trim_end();
     let returning_list = crate::core::rql::lexer_ir::returning_split(stmt).map(|(_, tail)| tail.trim().to_string());
     let head = crate::core::rql::lexer_ir::returning_split(stmt).map(|(h, _)| h).unwrap_or(stmt).trim();
 
     // What the statement does to which rows: (OLD, NEW, assigned columns).
     let mut work: Vec<(Option<Values>, Option<Values>, Vec<String>)> = Vec::new();
+    let mut lockable = true;
     match event {
         Event::Truncate => {
             state.triggers_suppressed.push(table.to_string());
@@ -1606,36 +1613,75 @@ async fn fire_write(
             }
         }
         Event::Update | Event::Delete => {
-            if (event == Event::Update && crate::core::rql::join::find_keyword(head, "FROM", 0).is_some())
-                || (event == Event::Delete && crate::core::rql::join::find_keyword(head, "USING", 0).is_some())
+            let Some(target) = crate::core::rql::policies::write_target(head) else {
+                return Ok(Err(("42601".into(), "this write's target could not be read".into())));
+            };
+            if let Some(list) = returning_list.as_deref().filter(|_| target.joined.is_some())
+                && returns_another_relation(list, &target.qualifier)
             {
-                return Ok(Err(("0A000".into(), "UPDATE … FROM and DELETE … USING on a table with triggers are not supported yet".into())));
-            }
-            if key_columns(schema).is_none() {
                 return Ok(Err((
                     "0A000".into(),
-                    format!("table \"{table}\" needs a primary key for its UPDATE and DELETE triggers to address each row"),
+                    format!(
+                        "RETURNING * or a joined relation's column is not supported for UPDATE … FROM and DELETE … USING on table \"{table}\", \
+                         which has triggers or row-level security: name the table's own columns"
+                    ),
                 )));
             }
+            let Some(key) = key_columns(schema) else {
+                return Ok(Err((
+                    "0A000".into(),
+                    format!("table \"{table}\" needs a primary key for its triggers or row-level security to address each row an UPDATE or DELETE writes"),
+                )));
+            };
             let assignments = if event == Event::Update {
-                crate::core::rql::lexer_ur::assignments_of_update(head).unwrap_or_default()
+                crate::core::rql::lexer_ur::assignments_of_update(&format!("UPDATE t SET {}", target.set)).unwrap_or_default()
             } else {
                 Vec::new()
             };
             let where_clause = crate::core::rql::join::find_keyword(head, "WHERE", 0).map(|at| head[at..].to_string()).unwrap_or_default();
             let mut select = String::from("SELECT ");
-            select.push_str(&fields.iter().map(|f| quote_ident(&f.name)).collect::<Vec<_>>().join(", "));
+            select.push_str(&fields.iter().map(|f| format!("{}.{}", target.qualifier, quote_ident(&f.name))).collect::<Vec<_>>().join(", "));
             for (i, (_, expr)) in assignments.iter().enumerate() {
                 select.push_str(&format!(", ({}) AS __new_{i}", expr));
             }
-            select.push_str(&format!(" FROM {quoted} {where_clause}"));
-            let rows = match query(database, state, &select).await? {
+            let from = match target.joined {
+                Some(list) => format!("{}, {list}", target.text),
+                None => target.text.to_string(),
+            };
+            let nested = target.joined.is_some()
+                || crate::core::sql_scan::contains_ignore_ascii_case(&select[6..], b"select")
+                || crate::core::sql_scan::contains_ignore_ascii_case(&where_clause, b"select");
+            select.push_str(&format!(" FROM {from}"));
+            // Locked: the values computed here are written below by key. Read
+            // without the lock, two sessions running `n = n + 1` both wrote
+            // the same `n`, and one increment was lost. Rows no key names one
+            // by one cannot be locked; what is written to them asks that they
+            // still hold what was read (`unchanged`).
+            lockable = crate::core::row::identifying_key::identifying_key(schema).is_some();
+            let gathered = if lockable && nested {
+                Box::pin(locked_then_read(database, state, &quoted, schema, fields, &target.qualifier, &from, &select, &where_clause)).await?
+            } else {
+                let lock = if lockable { " FOR UPDATE" } else { "" };
+                query(database, state, &format!("{select} {where_clause}{lock}")).await?.map(|rows| rows.rows)
+            };
+            let rows = match gathered {
                 Ok(rows) => rows,
                 Err(e) => return Ok(Err(failure(e))),
             };
             let assigned: Vec<String> = assignments.iter().map(|(c, _)| c.trim_matches('"').to_string()).collect();
-            for row in rows.rows {
+            // A row joined to several is written once, as in PostgreSQL.
+            let mut seen = std::collections::HashSet::new();
+            for row in rows {
                 let old: Values = fields.iter().zip(row.iter()).map(|(f, v)| (f.name.clone(), v.clone())).collect();
+                if target.joined.is_some() {
+                    let named: Vec<Option<String>> = key
+                        .iter()
+                        .map(|k| old.iter().find(|(c, _)| c.eq_ignore_ascii_case(k)).and_then(|(_, v)| v.clone()))
+                        .collect();
+                    if !seen.insert(named) {
+                        continue;
+                    }
+                }
                 let new = (event == Event::Update).then(|| {
                     let mut new = old.clone();
                     for (i, column) in assigned.iter().enumerate() {
@@ -1707,7 +1753,8 @@ async fn fire_write(
                 if changed.is_empty() {
                     format!("SELECT * FROM {quoted} WHERE {}", key_match(schema, fields, old))
                 } else {
-                    format!("UPDATE {quoted} SET {} WHERE {} RETURNING *", changed.join(", "), key_match(schema, fields, old))
+                    let guard = if lockable { String::new() } else { unchanged(fields, old, new, &assigned) };
+                    format!("UPDATE {quoted} SET {} WHERE {}{guard} RETURNING *", changed.join(", "), key_match(schema, fields, old))
                 }
             }
             (Event::Delete, Some(old), _) => format!("DELETE FROM {quoted} WHERE {} RETURNING *", key_match(schema, fields, old)),
@@ -1720,6 +1767,9 @@ async fn fire_write(
             Ok(rows) => rows,
             Err(e) => return Ok(Err(failure(e))),
         };
+        if stored.rows.is_empty() && !lockable && event == Event::Update {
+            return Ok(Err(("40001".into(), "could not serialize access due to concurrent update".into())));
+        }
         for row in stored.rows {
             count += 1;
             let after: Values = stored.names.iter().cloned().zip(row.into_iter()).collect();
@@ -1795,6 +1845,96 @@ async fn fire_write(
         Event::Delete => format!("DELETE {count}"),
         Event::Truncate => "TRUNCATE TABLE".to_string(),
     }))
+}
+
+/// Whether a `RETURNING` list may report another relation than the target
+/// `qualifier`: a star, or a column under any other name.
+fn returns_another_relation(list: &str, qualifier: &str) -> bool {
+    use crate::core::rql::lock_set::Tok;
+    let (toks, spans) = crate::core::rql::lock_set::tokens_spanned(list);
+    crate::core::sql_scan::split_top_level(list, b',').iter().any(|item| item.trim().ends_with('*'))
+        || toks.windows(2).zip(&spans).any(|(pair, span)| {
+            matches!(pair, [Tok::Word { .. }, Tok::Punct('.')]) && !list[span.clone()].eq_ignore_ascii_case(qualifier)
+        })
+}
+
+/// The rows of `select` (`SELECT … FROM t`, no `WHERE` yet) under
+/// `where_clause`, locked, for a statement with a subquery or a joined
+/// relation: a subquery that names the row becomes a join
+/// (`rql::correlated`), and a join's rows are not locked. So the rows are
+/// found, locked by key, and read again at a snapshot that sees what the lock
+/// waited for; one that no longer meets the condition is left alone, as
+/// PostgreSQL leaves it.
+#[allow(clippy::too_many_arguments)]
+async fn locked_then_read(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    quoted: &str,
+    schema: &crate::core::row::schema::TableSchema,
+    fields: &[crate::core::row::schema::SchemaField],
+    qualifier: &str,
+    from: &str,
+    select: &str,
+    where_clause: &str,
+) -> io::Result<Result<Vec<Vec<Option<String>>>, String>> {
+    let columns = key_columns(schema).unwrap_or_default();
+    let list = columns.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ");
+    let named = columns.iter().map(|c| format!("{qualifier}.{}", quote_ident(c))).collect::<Vec<_>>().join(", ");
+    // In key order, so two statements over the same rows lock them alike.
+    let mut found = match query(database, state, &format!("SELECT {named} FROM {from} {where_clause}")).await? {
+        Ok(rows) => rows.rows,
+        Err(e) => return Ok(Err(e)),
+    };
+    // Joined to several rows, a row is found once for each.
+    found.sort_unstable();
+    found.dedup();
+    let condition = where_clause.get(5..).map(str::trim).filter(|c| !c.is_empty());
+    let mut out = Vec::with_capacity(found.len());
+    for some in found.chunks(200) {
+        let value = |c: &str, v: &Option<String>| literal(v, field(fields, c).and_then(cast_of));
+        let keys = |q: &str| if let [only] = columns.as_slice() {
+            let values: Vec<String> = some.iter().map(|r| value(only, &r[0])).collect();
+            format!("{q}.{} IN ({})", quote_ident(only), values.join(", "))
+        } else {
+            let one = |r: &Vec<Option<String>>| {
+                let parts: Vec<String> =
+                    columns.iter().zip(r).map(|(c, v)| format!("{q}.{} = {}", quote_ident(c), value(c, v))).collect();
+                format!("({})", parts.join(" AND "))
+            };
+            some.iter().map(one).collect::<Vec<_>>().join(" OR ")
+        };
+        if let Err(e) = query(database, state, &format!("SELECT {list} FROM {quoted} WHERE {} FOR UPDATE", keys(quoted))).await? {
+            return Ok(Err(e));
+        }
+        let both = condition.map_or_else(|| keys(qualifier), |c| format!("({c}) AND ({})", keys(qualifier)));
+        match query(database, state, &format!("{select} WHERE {both}")).await? {
+            Ok(rows) => out.extend(rows.rows),
+            Err(e) => return Ok(Err(e)),
+        }
+    }
+    Ok(Ok(out))
+}
+
+/// ` AND column = value …` over the columns an UPDATE writes, at the values
+/// it read: what stands in for the lock on a row no key names. A column
+/// whose text does not compare exactly (a float, a document, an array) is
+/// left out.
+fn unchanged(fields: &[crate::core::row::schema::SchemaField], old: &Values, new: &Values, assigned: &[String]) -> String {
+    use crate::core::db_type::DbType as D;
+    let mut out = String::new();
+    for ((c, was), (_, now)) in old.iter().zip(new) {
+        let Some(f) = field(fields, c) else { continue };
+        if (was == now && !assigned.iter().any(|a| a.eq_ignore_ascii_case(c)))
+            || matches!(f.db_type, D::F32 | D::F64 | D::JSON | D::JSONB | D::JSONTEXT | D::ARRAY)
+        {
+            continue;
+        }
+        out.push_str(&match was {
+            None => format!(" AND {} IS NULL", quote_ident(c)),
+            Some(_) => format!(" AND {} = {}", quote_ident(c), literal(was, cast_of(f))),
+        });
+    }
+    out
 }
 
 /// `key = literal AND …` for the row `old`.

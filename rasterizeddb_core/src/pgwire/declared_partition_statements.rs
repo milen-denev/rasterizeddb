@@ -865,11 +865,6 @@ fn object_table(stmt: &str) -> Option<(&'static str, String)> {
         return None;
     } else if toks.iter().take(4).any(|t| lock_set::is_kw(t, "TRIGGER")) {
         "a trigger"
-    } else if kw(1, "POLICY") {
-        "a row-level security policy"
-    } else if kw(1, "TABLE") && toks.iter().any(|t| lock_set::is_kw(t, "SECURITY")) && toks.iter().any(|t| lock_set::is_kw(t, "LEVEL")) {
-        let (name, _, _) = lock_set::relation_span_at(&toks, if kw(2, "IF") { 4 } else { 2 })?;
-        return Some(("row-level security", name));
     } else {
         return None;
     };

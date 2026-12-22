@@ -692,7 +692,7 @@ fn infer_placed(database: &Database, sql: &str, declared: &[i32], scratch: &Scra
         // them. n8n's outbox drain binds `make_interval(secs => $1)`; told
         // `text`, a client that types its binds (tokio-postgres, JDBC,
         // Npgsql) refused to send a number.
-        if let Some(oid) = make_interval_arg(&toks, &encl, i) {
+        if let Some(oid) = make_interval_arg(&toks, &encl, i).or_else(|| set_config_arg(&toks, &encl, i)) {
             set(n, Some(oid), &mut oids);
             continue;
         }
@@ -849,6 +849,23 @@ fn make_interval_arg(toks: &[Tok], encl: &[(usize, usize)], at: usize) -> Option
         }
         _ => None,
     }
+}
+
+/// The type of the parameter at `at` when it is a whole argument of
+/// `set_config`: `bool` for the third, text for the others.
+fn set_config_arg(toks: &[Tok], encl: &[(usize, usize)], at: usize) -> Option<i32> {
+    let (open, close) = *encl.get(at)?;
+    if close >= toks.len() || open == 0 || toks.get(open) != Some(&Tok::Open) {
+        return None;
+    }
+    let (Tok::Ident(_, name), Tok::Comma | Tok::Close, Tok::Open | Tok::Comma) = (toks.get(open - 1)?, toks.get(at + 1)?, toks.get(at - 1)?) else {
+        return None;
+    };
+    if !name.eq_ignore_ascii_case("set_config") {
+        return None;
+    }
+    let position = (open + 1..at).filter(|&j| toks[j] == Tok::Comma && encl.get(j) == Some(&(open, close))).count();
+    Some(if position == 2 { 16 } else { TEXT })
 }
 
 /// Whether the `)` at `close` ends a call of a function returning text.

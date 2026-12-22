@@ -297,6 +297,22 @@ async fn run(database: &Arc<Database>, state: &mut SessionState, parsed: Result<
                 refusal = Some((code.to_string(), message));
                 break;
             }
+            // The rows go past the scan and the store that hold a role to
+            // its row-level security.
+            if !state.principal.may_administer() {
+                let actor = crate::core::rql::policies::Actor { role: &state.principal.name, superuser: false };
+                match crate::core::rql::policies::context(database, &probe, &actor, state.current_tx()).await {
+                    Ok(None) => {}
+                    Ok(Some(_)) => {
+                        refusal = Some(refuse("0A000", format!("{word} is not supported on a table with row-level security for this role")));
+                        break;
+                    }
+                    Err((code, message)) => {
+                        refusal = Some((code.to_string(), message));
+                        break;
+                    }
+                }
+            }
         }
     }
     if let Some(refusal) = refusal {

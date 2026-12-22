@@ -12294,12 +12294,8 @@ async fn lock_selected_rows(
                     ));
                 }
                 LockWait::Wait => {
-                    return Err(format!(
-                        "timed out waiting {}s for a lock on a row of '{}' held by transaction {}",
-                        LOCK_WAIT_TIMEOUT.as_secs(),
-                        table_name,
-                        owner
-                    ));
+                    log::debug!("lock_timeout passed waiting for a row of '{table_name}' held by transaction {owner}");
+                    return Err(crate::core::mvcc::table_locks::LockError::Timeout.to_string());
                 }
             },
         }
@@ -12364,12 +12360,14 @@ async fn changed_since_pinned(
 
 /// Asks for `strength` on the row `key` ([`IdentifyingKey::row_key`]) of
 /// `table_name`, a partitioned table's logical name, and, when `wait`, waits
-/// for its holder: `Held` comes back only without `wait`, or once
-/// [`LOCK_WAIT_TIMEOUT`] has passed.
+/// for its holder: `Held` comes back only without `wait`, or once the
+/// session's `lock_timeout` has passed.
 ///
-/// One attempt, then act on the answer. Waiting is a loop with a bound rather
-/// than an unbounded park: a lock whose holder never finishes would otherwise
-/// hang the connection with nothing to report. Past `deadlock_timeout` the
+/// One attempt, then act on the answer. The wait has no bound under
+/// `lock_timeout = 0`, as a table lock's has none; it ends with the
+/// statement (`statement_timeout`, a cancel, a client that left). A bound of
+/// ten seconds failed an UPDATE of a table with triggers behind a longer
+/// block, where PostgreSQL waits. Past `deadlock_timeout` the
 /// wait is an edge of the wait-for graph that table locks share, keyed as the
 /// lock is, so a cycle through it and a table lock ends in one 40P01.
 async fn acquire_row_lock(
@@ -12427,7 +12425,7 @@ async fn acquire_row_lock(
         return Ok(outcome);
     }
     let started = std::time::Instant::now();
-    let deadline = started + LOCK_WAIT_TIMEOUT;
+    let limit = crate::core::cancel::lock_timeout().limit();
     let _waiting = database.row_locks.waiting_guard(tx);
     let mut log = crate::core::mvcc::row_locks::WaitLog::new(&database.row_locks, tx, table_name, "row lock");
     while let Acquired::Held(holder) = outcome {
@@ -12462,7 +12460,7 @@ async fn acquire_row_lock(
         ) {
             return Err(deadlock);
         }
-        if std::time::Instant::now() >= deadline {
+        if limit.is_some_and(|limit| started.elapsed() >= limit) {
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
