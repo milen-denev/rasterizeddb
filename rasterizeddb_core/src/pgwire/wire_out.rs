@@ -364,10 +364,11 @@ pub(super) fn encode_cell_text(
             let Ok(raw) = <[u8; 8]>::try_from(bytes) else {
                 return false;
             };
-            vc::format_timestamp_us_into(i64::from_le_bytes(raw), out);
             // A `timestamp` (without time zone) has no offset to show.
             if *db_type == DbType::DATETIME {
-                vc::push_utc_offset(out);
+                vc::show_timestamptz_into(i64::from_le_bytes(raw), out);
+            } else {
+                vc::format_timestamp_us_into(i64::from_le_bytes(raw), out);
             }
             true
         }

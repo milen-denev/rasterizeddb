@@ -1301,7 +1301,7 @@ impl NativeSession {
     /// What of `state` outlives the request it just ran.
     fn lasts(&self, state: &SessionState) -> Lasts {
         // What a session of this connection starts with (`new_state`).
-        let (timeout, lock_timeout, shape_change, memory) = state.startup_settings;
+        let (timeout, lock_timeout, shape_change, memory, _) = state.startup_settings;
         let has = |key: &str| state.settings.contains_key(key);
         let held = state.session_user.is_some()
             || state.principal.name != self.user
@@ -1719,7 +1719,7 @@ impl NativeSession {
         &self,
         listener: Option<std::time::Duration>,
     ) -> crate::core::cancel::StatementCancel {
-        let (timeout, lock_timeout, _, memory) = self.role_settings.get().copied().unwrap_or_default();
+        let (timeout, lock_timeout, _, memory, _) = self.role_settings.get().copied().unwrap_or_default();
         let timeout = match timeout {
             Some(0) => None,
             Some(ms) => Some(std::time::Duration::from_millis(ms)),
@@ -1760,7 +1760,7 @@ impl NativeSession {
         // The role's own settings over the listener's, as a PostgreSQL
         // session starts with them; `RESET ALL` comes back to them.
         if let Some(settings) = self.role_settings.get().copied() {
-            let (timeout, lock_timeout, shape_change, memory) = settings;
+            let (timeout, lock_timeout, shape_change, memory, zone) = settings;
             if timeout.is_some() {
                 state.statement_timeout_ms = timeout;
             }
@@ -1772,6 +1772,8 @@ impl NativeSession {
             state.startup_settings.1 = lock_timeout;
             state.startup_settings.2 = shape_change;
             state.startup_settings.3 = memory;
+            state.startup_settings.4 = zone;
+            state.read_zone();
         }
         state.startup_settings.0 = state.statement_timeout_ms;
         state.native = true;

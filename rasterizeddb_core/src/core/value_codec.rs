@@ -465,7 +465,9 @@ pub fn push_utc_offset(out: &mut Vec<u8>) {
     }
 }
 
-/// [`format_timestamp_us`] of a `timestamptz`, with its offset.
+/// [`format_timestamp_us`] of a `timestamptz`, with UTC's offset whatever the
+/// session's zone: for text the engine keeps, sends to a peer or reads back.
+/// What a client is shown is [`show_timestamptz_us`].
 pub fn format_timestamptz_us(us: i64) -> String {
     let mut out = Vec::with_capacity(29);
     format_timestamp_us_into(us, &mut out);
@@ -473,7 +475,41 @@ pub fn format_timestamptz_us(us: i64) -> String {
     String::from_utf8(out).expect("a timestamp renders as ASCII")
 }
 
+/// A `timestamptz` as the session sees it: its wall clock in the session's
+/// `TimeZone`, with the offset in force then (`session_zone`). The text names
+/// the instant wherever it is read back.
+#[inline]
+pub fn show_timestamptz_into(us: i64, out: &mut Vec<u8>) {
+    let zone = crate::core::session_zone::current();
+    if zone.is_utc() {
+        format_timestamp_us_into(us, out);
+        push_utc_offset(out);
+        return;
+    }
+    let east = zone.east_at(us);
+    format_timestamp_us_into(us.saturating_add(i64::from(east) * 1_000_000), out);
+    let bc = out.ends_with(b" BC");
+    if bc {
+        out.truncate(out.len() - 3);
+    }
+    crate::core::session_zone::push_offset(east, out);
+    if bc {
+        out.extend_from_slice(b" BC");
+    }
+}
+
+/// [`show_timestamptz_into`] as a string.
+pub fn show_timestamptz_us(us: i64) -> String {
+    let mut out = Vec::with_capacity(32);
+    show_timestamptz_into(us, &mut out);
+    String::from_utf8(out).expect("a timestamp renders as ASCII")
+}
+
 /// Parses a timestamp into microseconds since the Unix epoch.
+///
+/// A text with no offset is a wall clock of the session's `TimeZone`
+/// (`session_zone`; UTC outside a session). So text the engine writes to read
+/// back itself carries one ([`format_timestamptz_us`]).
 ///
 /// Accepts the shapes a Postgres client actually emits: `YYYY-MM-DD`,
 /// `YYYY-MM-DD HH:MM[:SS[.ffffff]]`, the same with `T` instead of a space, and
@@ -524,7 +560,8 @@ fn parse_timestamp(text: &str, apply_zone: bool) -> Option<i64> {
 
     // Trailing zone designator. Scanning from the right stops the `-` of a
     // negative offset from being confused with a date separator.
-    let mut offset_minutes = 0i64;
+    let mut offset_secs = 0i64;
+    let mut zoned = true;
     let mut body = s;
     if bytes.last() == Some(&b'Z') || bytes.last() == Some(&b'z') {
         body = &s[..s.len() - 1];
@@ -536,8 +573,14 @@ fn parse_timestamp(text: &str, apply_zone: bool) -> Option<i64> {
             let (head, tail) = s.split_at(pos);
             let sign = if tail.starts_with('-') { -1 } else { 1 };
             let digits = &tail[1..];
+            let mut ss = 0i64;
             let (hh, mm) = match digits.split_once(':') {
-                Some((h, m)) => (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?),
+                Some((h, m)) => {
+                    // A historical offset has seconds: `-00:44:30`.
+                    let (m, s) = m.split_once(':').unwrap_or((m, "0"));
+                    ss = s.parse::<i64>().ok().filter(|s| (0..=59).contains(s))?;
+                    (h.parse::<i64>().ok()?, m.parse::<i64>().ok()?)
+                }
                 None => match digits.len() {
                     // `+02`
                     1 | 2 => (digits.parse::<i64>().ok()?, 0),
@@ -554,9 +597,13 @@ fn parse_timestamp(text: &str, apply_zone: bool) -> Option<i64> {
             if !(0..=15).contains(&hh) || !(0..=59).contains(&mm) {
                 return None;
             }
-            offset_minutes = sign * (hh * 60 + mm);
+            offset_secs = sign * (hh * 3_600 + mm * 60 + ss);
             body = head;
+        } else {
+            zoned = false;
         }
+    } else {
+        zoned = false;
     }
 
     let body = body.trim();
@@ -623,11 +670,12 @@ fn parse_timestamp(text: &str, apply_zone: bool) -> Option<i64> {
     }
 
     if !apply_zone {
-        offset_minutes = 0;
+        offset_secs = 0;
     }
     let days = days_from_civil(year, month, day);
     let secs = days * 86_400 + hour * 3_600 + minute * 60 + second;
-    let us = (secs - offset_minutes * 60).checked_mul(1_000_000)?.checked_add(micros)?;
+    let us = (secs - offset_secs).checked_mul(1_000_000)?.checked_add(micros)?;
+    let us = if apply_zone && !zoned { crate::core::session_zone::current().to_utc(us) } else { us };
     if bc { crate::core::pg_types::timestamp_in_range(us) } else { Some(us) }
 }
 

@@ -232,6 +232,7 @@ where
         startup_lock_timeout(&parameters),
         startup_shape_change(&parameters),
         startup_statement_memory(&parameters),
+        startup_zone(&parameters).ok().flatten(),
     );
     let principal = Principal {
         name: login.user,
@@ -247,7 +248,7 @@ where
             (),
             SESSION_CANCEL.scope(
             registration.session.clone(),
-            run_message_loop(
+            crate::core::session_zone::connection(run_message_loop(
                 catalog,
                 &database,
                 AuthConfig::default(),
@@ -256,7 +257,7 @@ where
                 &mut conn,
                 startup,
                 registration.pid,
-            ),
+            )),
             ),
         ))
         .await;

@@ -394,17 +394,18 @@ pub async fn describe(database: &Arc<Database>, sql: &str) -> Option<Vec<(String
         let relation = database.relation_for(&name, crate::core::mvcc::owner::ensure(), mode).await.ok()??;
         let crate::core::database::Relation::Plain(table) = relation else { return None };
         let segment = super::store::held(&table).await;
-        let (fields, _) = fields_of(&table.schema.fields, wanted.as_ref(), false)?;
+        let (fields, _) = fields_of(&table.schema, wanted.as_ref(), false)?;
         let meta = TableMeta { name: name.clone(), fields, groups: Vec::new(), rows: 0, segment, table };
         catalog.insert(name, std::sync::Arc::new(meta));
     }
     let handle = tokio::runtime::Handle::current();
-    let planned = tokio::task::spawn_blocking(move || {
+    let planned = on_blocking_thread(move || {
         let ctx = run::Ctx::new(handle);
         let mut q = q;
         let planner = Planner { catalog: &catalog, wanted };
         prepare(&mut q, &[], &planner, &ctx).ok()?;
         let planned = planner.query(&q, &[]).ok()?;
+        plan::sound(&planned.plan).ok()?;
         let shape = planned.plan.shape();
         Some(planned.names.into_iter().zip(shape.into_iter().map(|(_, db)| db)).collect())
     });
@@ -416,6 +417,13 @@ pub async fn describe(database: &Arc<Database>, sql: &str) -> Option<Vec<(String
 /// would split the statement): scales as [`plan::output_scales`] gives them.
 pub async fn try_run_described(database: &Arc<Database>, sql: &str, tx: TxId) -> Option<Result<Described, String>> {
     answer(database, sql, tx, None).await
+}
+
+/// `f` on a thread that may block, under this statement's clock: its `now()`
+/// and its time zone, which a task-local does not take there.
+fn on_blocking_thread<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> tokio::task::JoinHandle<R> {
+    let clock = crate::core::statement_clock::current();
+    tokio::task::spawn_blocking(move || crate::core::statement_clock::on_thread(clock, f))
 }
 
 async fn answer(database: &Arc<Database>, sql: &str, tx: TxId, given: Option<Scales>) -> Option<Result<Described, String>> {
@@ -523,7 +531,7 @@ async fn answer_taken(
     if catalog.keys().any(|n| room::forced_for_tests().lock().unwrap().contains(n.as_str())) {
         room.force();
     }
-    let joined = tokio::task::spawn_blocking(move || {
+    let joined = on_blocking_thread(move || {
         crate::idle_trim::columnar_statement();
         room::within(Some(room), move || {
         let ctx = run::Ctx::new(handle);
@@ -537,6 +545,9 @@ async fn answer_taken(
             Err(e) => return declined(only, &sql_owned, &e),
         };
         planned.plan = finished(planned.plan, &ctx, false);
+        if let Err(e) = plan::sound(&planned.plan) {
+            return declined(only, &sql_owned, &e);
+        }
         let shape = planned.plan.shape();
         let scales = match given {
             Some(Scales::Given(s)) => s,
@@ -599,18 +610,19 @@ fn plain_read(q: &Query) -> bool {
 
 /// A table's fields as the engine computes in them, and the stored ones of
 /// those that are wanted; `None` when all are and one is of a type it does
-/// not know.
+/// not know. A shredded JSON column is one of those: what the table holds is
+/// the `uuid` its document is found by, which is no answer to anybody.
 #[allow(clippy::type_complexity)]
 fn fields_of(
-    fields: &[SchemaField],
+    schema: &crate::core::row::schema::TableSchema,
     wanted: Option<&HashSet<String>>,
     raw: bool,
 ) -> Option<(Vec<FieldMeta>, Vec<(SchemaField, Class)>)> {
-    let all_fields = super::store::group_fields(fields);
+    let all_fields = super::store::group_fields(&schema.fields);
+    let shredded = |name: &str| schema.json_columns.iter().any(|j| !j.is_deleted && j.column.eq_ignore_ascii_case(name));
     let mut fields = Vec::new();
     let mut read: Vec<(SchemaField, Class)> = Vec::new();
     for (f, class) in &all_fields {
-        let lower = f.name.to_ascii_lowercase();
         // `timestamp` and `timestamptz` are stored alike and shown apart.
         // And a `character(n)` is stored as text and compared, and shown,
         // blank-padded.
@@ -620,7 +632,7 @@ fn fields_of(
             _ => f.db_type.clone(),
         };
         let scale = f.scale.unwrap_or(crate::core::value_codec::DECIMAL_SCALE);
-        let ty = ty_of(&db.physical()).or_else(|| ty_of(&db)).map(|ty| match (ty, class) {
+        let ty = ty_of(&db).filter(|_| !shredded(&f.name)).map(|ty| match (ty, class) {
             (Ty::Dec(_), Class::Int { .. }) if scale <= DEC_SCALE => Ty::Dec(scale as u8),
             // A plain read passes each value's cell through, past 38 digits
             // too ([`plain_read`]).
@@ -635,16 +647,18 @@ fn fields_of(
             }
             continue;
         };
-        if wanted.is_none_or(|w| w.contains(&lower) || w.contains(&f.name)) {
+        if wanted.is_none_or(|w| plan::wants(w, &f.name)) {
             read.push((f.clone(), *class));
         }
         fields.push(FieldMeta {
-            name: lower,
+            // (As it is spelled: `"Name"` and `name` are two columns.)
+            name: f.name.clone(),
             ty,
             db,
             class: *class,
             write_order: f.write_order,
             scale,
+            varchar: matches!(f.text_typmod(), Some(crate::core::rql::type_modifier::TextTypmod::Varchar(_))),
         });
     }
     Some((fields, read))
@@ -661,7 +675,7 @@ async fn load_meta(
     visibility: &Visibility,
     raw: bool,
 ) -> Result<Option<TableMeta>, String> {
-    let Some((fields, read)) = fields_of(&table.schema.fields, wanted, raw) else { return Ok(None) };
+    let Some((fields, read)) = fields_of(&table.schema, wanted, raw) else { return Ok(None) };
     if table.io_pointers().is_err() {
         return Ok(None);
     }
@@ -848,6 +862,12 @@ fn prepare_expr(e: &mut Expr, ctes: &[Cte], planner: &Planner, ctx: &run::Ctx) -
                     return Err("42601: subquery must return only one column".into());
                 }
                 let plan = finished(planned.plan, ctx, true);
+                // Left as it is, which the planner then refuses: a value the
+                // engine only shows is no constant, and what looks inside
+                // one is the row executor's to run.
+                if shape[0].0 == Ty::Opaque || plan::sound(&plan).is_err() {
+                    return Ok(());
+                }
                 let batches = run::run(&plan, ctx)?;
                 let all = Batch::concat(batches, &shape);
                 if all.rows > 1 {
@@ -884,6 +904,7 @@ fn to_literal(s: &Scalar, ty: Ty, db: &DbType) -> Expr {
                 value::Raw::Cidr => crate::core::value_codec::format_cidr(b).unwrap_or_default(),
                 value::Raw::Mac | value::Raw::Mac8 => crate::core::pg_types::format_macaddr(b),
                 value::Raw::Bytea => crate::core::value_codec::format_bytea(b),
+                value::Raw::Time => crate::core::pg_types::format_time(b).unwrap_or_default(),
                 value::Raw::Numeric => {
                     crate::core::rql::wide_numeric::read_cell(b, None).map(|v| v.to_text()).unwrap_or_default()
                 }
@@ -897,6 +918,7 @@ fn to_literal(s: &Scalar, ty: Ty, db: &DbType) -> Expr {
             value::Raw::Mac => "MACADDR",
             value::Raw::Mac8 => "MACADDR8",
             value::Raw::Bytea => "BYTEA",
+            value::Raw::Time => "TIME",
             value::Raw::Numeric => "NUMERIC",
         };
         return Expr::Cast { expr: Box::new(Expr::Literal(l)), ty: TypeName { name: name.into(), modifiers: Vec::new() } };
@@ -934,12 +956,30 @@ fn to_literal(s: &Scalar, ty: Ty, db: &DbType) -> Expr {
             DbType::I64 => "BIGINT",
             DbType::DECIMAL => "NUMERIC",
             DbType::F64 => "DOUBLE PRECISION",
+            DbType::F32 => "REAL",
             DbType::BOOL => "BOOLEAN",
             DbType::DATE => "DATE",
             DbType::TIMESTAMP => "TIMESTAMP",
             _ => return l,
         };
         return Expr::Cast { expr: Box::new(l), ty: TypeName { name: name.into(), modifiers: Vec::new() } };
+    }
+    let cast = |e: Expr, name: &str, modifiers| Expr::Cast { expr: Box::new(e), ty: TypeName { name: name.into(), modifiers } };
+    match (s, db) {
+        (Scalar::F64(_), DbType::F32) => return cast(l, "REAL", Vec::new()),
+        (Scalar::Str(_), DbType::BPCHAR(0)) => return cast(l, "BPCHAR", Vec::new()),
+        (Scalar::Str(_), DbType::BPCHAR(n)) => return cast(l, "BPCHAR", vec![i64::from(*n)]),
+        // With a blank at its end it matters beside a `character(n)` whether
+        // it is a text or a varchar, which is not known here.
+        (Scalar::Str(b), DbType::STRING) if b.last() == Some(&b' ') => return cast(l, expr::SOME_STRING, Vec::new()),
+        _ => {}
+    }
+    // An instant stays one: a bare timestamp is a wall clock.
+    if let (Scalar::Int(v), Ty::Ts, DbType::DATETIME) = (s, ty, db)
+        && !crate::core::session_zone::current().is_utc()
+    {
+        let text = Expr::Literal(Literal::Str(crate::core::value_codec::format_timestamptz_us(*v)));
+        return Expr::Cast { expr: Box::new(text), ty: TypeName { name: "TIMESTAMPTZ".into(), modifiers: Vec::new() } };
     }
     // A bigint stays one however small it is.
     if matches!((s, db), (Scalar::Int(_), DbType::I64 | DbType::U32)) && ty == Ty::Int {
@@ -961,6 +1001,11 @@ pub async fn matching_rows(
     visibility: &Visibility,
 ) -> Result<Vec<(std::sync::Arc<crate::core::columnar::group::GroupMeta>, Vec<bool>)>, String> {
     let name = table.schema.name.clone();
+    // No row group: every row is the row files', whose DELETE the row
+    // executor runs, whatever the condition.
+    if super::store::seen(&table, visibility).await.map_err(|e| format!("{name}: {e}"))?.is_empty() {
+        return Ok(Vec::new());
+    }
     let alias = alias.map(|a| format!(" AS {a}")).unwrap_or_default();
     let sql = format!("SELECT 1 FROM {}{alias} WHERE {where_sql}", crate::core::rql::views::quote_ident(&name));
     let of = name.clone();
@@ -973,13 +1018,22 @@ pub async fn matching_rows(
     let mut catalog = Catalog::new();
     catalog.insert(name.clone(), std::sync::Arc::new(meta));
     let handle = tokio::runtime::Handle::current();
-    let joined = tokio::task::spawn_blocking(move || {
+    let joined = on_blocking_thread(move || {
         let ctx = run::Ctx::new(handle);
         let mut q = q;
         let planner = Planner { catalog: &catalog, wanted };
         prepare(&mut q, &[], &planner, &ctx).map_err(|e| refused(&e))?;
         let planned = planner.query(&q, &[]).map_err(|e| refused(&e))?;
         let plan = finished(planned.plan, &ctx, false);
+        plan::sound(&plan).map_err(|e| refused(&e))?;
+        // `WHERE false`, or NULL: no row.
+        let mut node = &plan;
+        while let plan::Plan::Project { input, .. } | plan::Plan::Filter { input, .. } = node {
+            node = input;
+        }
+        if matches!(node, plan::Plan::Empty(_)) {
+            return Ok(Vec::new());
+        }
         run::matching(&plan, &ctx).map_err(|e| {
             if e.contains(crate::core::rql::expr::PAST_38_DIGITS) || e.starts_with("its condition") {
                 refused(&e)

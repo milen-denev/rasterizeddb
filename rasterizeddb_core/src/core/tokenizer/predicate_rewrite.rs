@@ -7121,7 +7121,13 @@ fn date_columns_against_timestamp_columns(toks: Vec<Tok>, schema: &SmallVec<[Sch
     // one of them beside a computed operand that may be the other.
     let live = || schema.iter().filter(|f| !f.is_deleted);
     let (dates, stamps) = (live().any(|f| f.db_type == DbType::DATE), live().any(|f| stamp(&f.db_type)));
-    if !(dates || stamps) || (!(dates && stamps) && !toks.iter().any(|t| matches!(t, Tok::Lifted(_)))) {
+    // In a zone other than UTC a `timestamp` beside a `timestamptz` is a
+    // number to be moved as well.
+    let moved = !crate::core::session_zone::current().is_utc();
+    let both_stamps = moved
+        && live().any(|f| f.literal_type() == DbType::TIMESTAMP)
+        && live().any(|f| f.literal_type() == DbType::DATETIME);
+    if !(dates || stamps) || (!(dates && stamps) && !both_stamps && !toks.iter().any(|t| matches!(t, Tok::Lifted(_)))) {
         return toks;
     }
     let kind = |i: usize| -> Option<(String, DbType)> {
@@ -7138,7 +7144,12 @@ fn date_columns_against_timestamp_columns(toks: Vec<Tok>, schema: &SmallVec<[Sch
     let operand_kind = |i: usize| -> Option<(String, DbType)> {
         let Some(Tok::Lifted(text)) = toks.get(i) else { return kind(i) };
         let (expression, _) = read_lifted(text, 0)?;
-        let t = crate::core::processor::transformer::EvaluatedOperand::new(&expression, schema).ok()?.db_type;
+        let operand = crate::core::processor::transformer::EvaluatedOperand::new(&expression, schema).ok()?;
+        let t = if moved && operand.db_type == DbType::DATETIME && crate::core::rql::expr::yields_timestamp(&operand.expr) {
+            DbType::TIMESTAMP
+        } else {
+            operand.db_type
+        };
         (t == DbType::DATE || stamp(&t)).then(|| (format!("({expression})"), t))
     };
     let comparison = |t: Option<&Tok>| {
@@ -7153,13 +7164,15 @@ fn date_columns_against_timestamp_columns(toks: Vec<Tok>, schema: &SmallVec<[Sch
     // is.
     let target = |other: &DbType| if *other == DbType::TIMESTAMP { "timestamp" } else { "timestamptz" };
     let side = |at: usize, name: &str, t: &DbType, other: &DbType| -> Option<Tok> {
-        if *t == DbType::DATE {
+        if *t == DbType::DATE || moved && *t == DbType::TIMESTAMP && *other == DbType::DATETIME {
             lift_operand_typed(&format!("{name}::{}", target(other)), schema).ok().map(|(text, _)| Tok::Lifted(text))
         } else {
             toks.get(at).cloned()
         }
     };
-    let mixed = |ta: &DbType, tb: &DbType| (*ta == DbType::DATE) != (*tb == DbType::DATE);
+    let mixed = |ta: &DbType, tb: &DbType| {
+        (*ta == DbType::DATE) != (*tb == DbType::DATE) || moved && (*ta == DbType::DATETIME) != (*tb == DbType::DATETIME)
+    };
     // `x op y` for one bound of a BETWEEN: lifted when the two are a date and
     // a timestamp column, as written otherwise.
     let bound = |x: usize, op: &str, y: usize| -> Option<[Tok; 3]> {
@@ -7297,7 +7310,17 @@ fn date_columns_against_stamp_constants<'a>(
                 !bytes.get(at).is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'(' | b'[' | b':'))
             });
             let off_midnight = cast.and_then(|_| {
-                let us = crate::core::value_codec::parse_timestamp_us(&crate::core::value_codec::unquote_sql(&clause[i..end]))?;
+                // The wall clock a date is compared with: a `timestamptz`'s
+                // is the session's.
+                let text = crate::core::value_codec::unquote_sql(&clause[i..end]);
+                let zoned = cast.is_some_and(|at| clause[..at].ends_with(['z', 'Z']));
+                let us = if zoned {
+                    crate::core::session_zone::current().to_local(crate::core::value_codec::parse_timestamp_us(&text)?)
+                } else if crate::core::session_zone::current().is_utc() {
+                    crate::core::value_codec::parse_timestamp_us(&text)?
+                } else {
+                    crate::core::value_codec::parse_timestamp_local_us(&text)?
+                };
                 (us.rem_euclid(86_400_000_000) != 0).then(|| us.div_euclid(86_400_000_000))
             });
             match (cast, off_midnight) {

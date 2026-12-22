@@ -137,6 +137,8 @@ mod columnar_alter_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_compare_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+mod columnar_types_tests;
+#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod partition_concurrency_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod wide_numeric_tests;
@@ -2504,6 +2506,13 @@ where
     // The role's ALTER ROLE … SET values, under the client's own (R2).
     let parameters = with_role_settings(database, &principal.name, parameters).await;
     let parameters = parameters.as_ref();
+    let zone = match startup_zone(parameters) {
+        Ok(zone) => zone,
+        Err(e) => {
+            send_fatal_error_response(stream, "22023", &e).await?;
+            return Ok(());
+        }
+    };
     // This session's cancel target: a process id unique among live sessions
     // and a secret key from the cryptographic generator, removed from the
     // registry when the session ends (the guard is dropped).
@@ -2523,6 +2532,7 @@ where
         application_name: parameters.get("application_name").cloned().unwrap_or_default(),
         superuser: principal.may_administer(),
         session_authorization: principal.name.clone(),
+        time_zone: zone.unwrap_or_default().name(),
     }
     .send(stream, None)
     .await?;
@@ -2539,12 +2549,13 @@ where
         startup_lock_timeout(parameters),
         startup_shape_change(parameters),
         startup_statement_memory(parameters),
+        zone,
     );
     let viewer = crate::core::cancel::Viewer { user: principal.name.clone(), superuser: principal.superuser };
     crate::core::cancel::VIEWER.scope(viewer, SESSION_CANCEL
         .scope(
             registration.session.clone(),
-            run_message_loop(
+            crate::core::session_zone::connection(run_message_loop(
                 catalog,
                 database,
                 auth.clone(),
@@ -2553,7 +2564,7 @@ where
                 stream,
                 startup_timeout,
                 registration.pid,
-            ),
+            )),
         ))
         .await
 }
@@ -2720,7 +2731,8 @@ async fn with_role_settings<'a>(
 /// (`statement_timeout`, `lock_timeout`, `rdb.shape_change`,
 /// `statement_memory`), read as a StartupMessage carrying them is read: for
 /// a native connection, which has no StartupMessage to merge them into.
-pub(crate) type StartupSettings = (Option<u64>, Option<u64>, Option<ShapeChangeMode>, Option<u64>);
+pub(crate) type StartupSettings =
+    (Option<u64>, Option<u64>, Option<ShapeChangeMode>, Option<u64>, Option<crate::core::session_zone::SessionZone>);
 
 pub(crate) fn role_startup_settings(settings: &[(String, String)]) -> StartupSettings {
     let parameters: HashMap<String, String> = settings.iter().cloned().collect();
@@ -2729,7 +2741,19 @@ pub(crate) fn role_startup_settings(settings: &[(String, String)]) -> StartupSet
         startup_lock_timeout(&parameters),
         startup_shape_change(&parameters),
         startup_statement_memory(&parameters),
+        startup_zone(&parameters).ok().flatten(),
     )
+}
+
+/// `TimeZone` as the StartupMessage (or the role) asked for it, in any case
+/// as drivers spell it. A zone nobody knows is refused, as PostgreSQL
+/// refuses the login: under UTC every value would be off, unsaid.
+fn startup_zone(parameters: &HashMap<String, String>) -> Result<Option<crate::core::session_zone::SessionZone>, String> {
+    let direct = parameters.iter().find(|(name, _)| name.eq_ignore_ascii_case("timezone")).map(|(_, v)| v.clone());
+    match direct.or_else(|| startup_setting(parameters, "timezone", |v| Some(v.to_string()))) {
+        Some(value) => crate::core::session_zone::parse(&value).map(|(zone, _)| Some(zone)),
+        None => Ok(None),
+    }
 }
 
 /// A time setting (`name`, milliseconds) from the StartupMessage: the
@@ -2944,7 +2968,6 @@ where
     send_parameter_status(stream, "client_encoding", "UTF8").await?;
     send_parameter_status(stream, "DateStyle", "ISO, MDY").await?;
     send_parameter_status(stream, "standard_conforming_strings", "on").await?;
-    send_parameter_status(stream, "TimeZone", "UTC").await?;
     // A driver reads the binary form of a date, a time or an interval as a
     // 64-bit integer only when it is told so here: without it pgjdbc read
     // the eight bytes as a float, and every timestamp was 2000-01-01 from
@@ -2964,6 +2987,7 @@ struct Reported {
     application_name: String,
     superuser: bool,
     session_authorization: String,
+    time_zone: String,
 }
 
 impl Reported {
@@ -2972,6 +2996,7 @@ impl Reported {
             application_name: show_parameter(state, "application_name").unwrap_or_default(),
             superuser: state.principal.may_administer(),
             session_authorization: state.session_user.as_ref().unwrap_or(&state.principal).name.clone(),
+            time_zone: show_parameter(state, "timezone").unwrap_or_default(),
         }
     }
 
@@ -2989,6 +3014,9 @@ impl Reported {
         }
         if before.is_none_or(|b| b.application_name != self.application_name) {
             send_parameter_status(stream, "application_name", &self.application_name).await?;
+        }
+        if before.is_none_or(|b| b.time_zone != self.time_zone) {
+            send_parameter_status(stream, "TimeZone", &self.time_zone).await?;
         }
         Ok(())
     }
@@ -3021,7 +3049,7 @@ async fn run_message_loop<S>(
     // `statement_timeout` and `lock_timeout` from the StartupMessage.
     // And `rdb.shape_change` (Q2), when the StartupMessage named one.
     // And `statement_memory`, in bytes, when it named one.
-    startup_timeouts: (Option<u64>, Option<u64>, Option<ShapeChangeMode>, Option<u64>),
+    startup_timeouts: StartupSettings,
     // The process id `BackendKeyData` gave the session.
     backend_pid: i32,
 ) -> io::Result<()>
@@ -3048,6 +3076,7 @@ where
     }
     state.statement_memory = startup_timeouts.3;
     state.startup_settings = startup_timeouts;
+    state.read_zone();
     // A connection that drops mid-transaction must not leave it running: it
     // would hold back reclamation forever and its versions would never resolve.
     // The loop returns from several places, so the cleanup is a guard rather
@@ -3755,6 +3784,8 @@ struct SessionState {
     /// One of those may have changed since: looked at before the next
     /// `ReadyForQuery`.
     report_due: bool,
+    /// `TimeZone`, read from `settings` (or the login) as they change.
+    zone: crate::core::session_zone::SessionZone,
     /// The session serves a native-protocol connection, whose messages are
     /// one answer to one request: nothing can be read from the client while
     /// a statement runs, and nothing sent to it between requests.
@@ -3799,7 +3830,7 @@ struct SessionState {
     /// What the StartupMessage set (`statement_timeout`, `lock_timeout`,
     /// `rdb.shape_change`): the values `RESET ALL` returns them to, as in
     /// PostgreSQL, where a connection option is the session's default.
-    startup_settings: (Option<u64>, Option<u64>, Option<ShapeChangeMode>, Option<u64>),
+    startup_settings: StartupSettings,
     /// The session serves a native-protocol connection's transaction block
     /// (`native_session`), not a PostgreSQL client: a statement's engine
     /// answer is kept whole in `native_result` instead of being encoded as
@@ -4218,6 +4249,7 @@ impl SessionState {
             login_application_name: String::new(),
             reported: None,
             report_due: false,
+            zone: Default::default(),
             native: false,
             error_text: String::new(),
             error_base: Some(0),
@@ -4228,7 +4260,7 @@ impl SessionState {
             stale_plan: false,
             learned_write: None,
             write_capture: None,
-            startup_settings: (None, None, None, None),
+            startup_settings: (None, None, None, None, None),
             native_capture: false,
             native_result: None,
         }
@@ -4251,7 +4283,7 @@ impl SessionState {
     /// made earlier in the block no longer puts its old value back at the
     /// block's end, as in PostgreSQL.
     fn reset_all(&mut self) {
-        let (statement_timeout, lock_timeout, shape_change, statement_memory) = self.startup_settings;
+        let (statement_timeout, lock_timeout, shape_change, statement_memory, _) = self.startup_settings;
         self.statement_memory = statement_memory;
         self.default_isolation = IsolationLevel::default();
         self.default_read_only = false;
@@ -4273,6 +4305,26 @@ impl SessionState {
             session.set_application_name(self.settings.get("application_name").unwrap_or(&self.login_application_name));
         }
         self.report_due = self.reported.is_some();
+        self.read_zone();
+    }
+
+    /// Takes the session's zone from its settings, or from its login.
+    fn read_zone(&mut self) {
+        let login = self.startup_settings.4.unwrap_or_default();
+        let was = self.zone;
+        self.zone = match self.settings.get("timezone") {
+            Some(name) => crate::core::session_zone::parse(name).map_or(login, |(zone, _)| zone),
+            None => login,
+        };
+        if was != self.zone {
+            // A learned parse may hold a constant as the old zone read it.
+            self.text_shapes.clear();
+            for statement in self.statements.values_mut() {
+                statement.prepared = PreparedSelect::Unknown;
+                statement.write = learned_write::Learned::default();
+            }
+        }
+        crate::core::session_zone::set_session(self.zone);
     }
 
     /// Whether a commit in this session waits for its `fdatasync`.
@@ -9688,6 +9740,7 @@ where
     let clock = crate::core::statement_clock::StatementClock {
         transaction_us: state.transaction.as_ref().map_or(state.message_us, |t| t.started_us),
         statement_us: state.message_us,
+        zone: state.zone,
     };
     let result = crate::core::statement_clock::scope(clock, crate::core::cancel::STATEMENT_CANCEL
         .scope(cancel, async {
@@ -18522,9 +18575,10 @@ fn session_rewrite(
 /// list (`search_path = "$user", public`) is kept as written.
 ///
 /// `None` for one whose value decides how this server reads and writes
-/// values (`TimeZone`, `DateStyle`, …): `SHOW` reports those as they are,
+/// values (`DateStyle`, …): `SHOW` reports those as they are,
 /// whatever a `SET` asked for, rather than claim a behaviour nothing here
-/// has. And for what is not this shape (`SET TIME ZONE …`, `SET ROLE …`).
+/// has. And for what is not this shape (`SET ROLE …`), or is read elsewhere
+/// (`TimeZone`).
 fn plain_setting(stmt: &str) -> Option<(bool, String, Option<String>)> {
     let s = stmt.trim().trim_end_matches(';').trim();
     let lower = s.to_ascii_lowercase();
@@ -19417,6 +19471,23 @@ where
     // whose value decides how this server behaves is acknowledged and
     // reported as the server has it, as before.
     if s_lower.starts_with("set ") || s_lower.starts_with("reset ") {
+        if set_config::change_of(s).is_some_and(|(_, k)| k == "timezone") {
+            match crate::core::session_zone::read_set(s) {
+                Ok(Some((_, name))) => {
+                    state.settings.insert("timezone".to_string(), name);
+                }
+                Ok(None) => {
+                    state.settings.remove("timezone");
+                }
+                Err(e) => {
+                    let code = if e.starts_with("syntax") { "42601" } else { "22023" };
+                    fail_statement(state, stream, code, &e).await?;
+                    return Ok(true);
+                }
+            }
+            send_command_complete(stream, if s_lower.starts_with("reset ") { "RESET" } else { "SET" }).await?;
+            return Ok(true);
+        }
         let Some((_, key, value)) = plain_setting(s) else {
             // A role change this did not read is never acknowledged: the
             // client would take the rows of the wrong role for that one's.
@@ -19430,7 +19501,7 @@ where
                 fail_statement(state, stream, "42601", "syntax error in SET or RESET of a parameter").await?;
                 return Ok(true);
             }
-            // `RESET TimeZone` and the like: back to what it always is here.
+            // `RESET DateStyle` and the like: back to what it always is here.
             if let Some(key) = s_lower.trim().trim_end_matches(';').strip_prefix("reset ") {
                 if !is_plain_setting_name(key.trim()) {
                     return Ok(false);
@@ -20031,7 +20102,8 @@ fn show_parameter(state: &SessionState, key: &str) -> Option<String> {
         "datestyle" => "ISO, MDY".to_string(),
         "intervalstyle" => "postgres".to_string(),
         "standard_conforming_strings" | "integer_datetimes" => "on".to_string(),
-        "timezone" | "log_timezone" => "UTC".to_string(),
+        "timezone" => state.startup_settings.4.unwrap_or_default().name(),
+        "log_timezone" => "UTC".to_string(),
         "search_path" => "\"$user\", public".to_string(),
         "application_name" => state.login_application_name.clone(),
         // What this server does, whatever a `SET` asked for: `bytea` is
@@ -21324,16 +21396,15 @@ fn format_column_text_inner(db_type: DbType, bytes: &[u8]) -> Option<String> {
         }
 
         DbType::DATETIME | DbType::TIMESTAMP => {
-            // 8-byte LE microseconds since the Unix epoch. The server reports
-            // TimeZone=UTC at startup, so a `timestamptz`'s offset is always
-            // +00; a `timestamp` has none, and PostgreSQL shows it bare.
+            // 8-byte LE microseconds since the Unix epoch: a `timestamptz` in
+            // the session's zone, with its offset; a `timestamp` has none,
+            // and PostgreSQL shows it bare.
             let Some(us) = le_i64(bytes) else { return None };
-            let mut out = Vec::with_capacity(29);
-            crate::core::value_codec::format_timestamp_us_into(us, &mut out);
             if db_type == DbType::DATETIME {
-                crate::core::value_codec::push_utc_offset(&mut out);
+                crate::core::value_codec::show_timestamptz_us(us)
+            } else {
+                crate::core::value_codec::format_timestamp_us(us)
             }
-            String::from_utf8(out).ok()?
         }
 
         DbType::UUID => {

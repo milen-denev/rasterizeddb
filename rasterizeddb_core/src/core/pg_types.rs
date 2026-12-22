@@ -1204,7 +1204,9 @@ pub(crate) fn encode_range_element(element: &DbType, text: &str) -> Option<Vec<u
             Some(crate::core::value_codec::encode_pg_numeric(unscaled))
         }
         DbType::DATETIME => {
-            let us = crate::core::value_codec::parse_timestamp_us(text)?;
+            // (A range's element type does not say whether it has a zone: a
+            // bare text is UTC's in every session, as it is shown.)
+            let us = crate::core::session_zone::in_utc(|| crate::core::value_codec::parse_timestamp_us(text))?;
             Some(
                 (us - crate::core::value_codec::PG_EPOCH_OFFSET_US)
                     .to_be_bytes()

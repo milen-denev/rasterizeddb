@@ -26,6 +26,8 @@ pub struct StatementClock {
     pub transaction_us: i64,
     /// When the statement began: `statement_timestamp()`.
     pub statement_us: i64,
+    /// The session's `TimeZone` (`session_zone`).
+    pub zone: crate::core::session_zone::SessionZone,
 }
 
 impl StatementClock {
@@ -36,6 +38,7 @@ impl StatementClock {
         StatementClock {
             transaction_us: transaction_us.unwrap_or(statement_us),
             statement_us,
+            zone: Default::default(),
         }
     }
 }
@@ -96,7 +99,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_statement_reads_its_own_instants_and_a_spawned_worker_inherits_them() {
-        let clock = StatementClock { transaction_us: 1_000, statement_us: 2_000 };
+        let clock = StatementClock { transaction_us: 1_000, statement_us: 2_000, zone: Default::default() };
         scope(clock, async {
             assert_eq!((transaction_us(), statement_us()), (1_000, 2_000));
             let worker = tokio::spawn(inherit(async { (transaction_us(), statement_us()) }));

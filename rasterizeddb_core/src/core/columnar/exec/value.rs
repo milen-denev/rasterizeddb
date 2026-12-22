@@ -1,6 +1,6 @@
 //! Values and vectors of the columnar engine.
 //!
-//! Every value is computed in one of seven types ([`Ty`]); each column also
+//! Every value is computed in one of a few types ([`Ty`]); each column also
 //! keeps the storage type ([`DbType`]) its cells go out as, so an answer's
 //! cells are what the row executor would have sent for the same column.
 //! A DECIMAL is the engine's fixed-point `i128` at scale 9
@@ -63,6 +63,12 @@ pub enum Ty {
     /// inside ([`Raw`]): read, compared, grouped, joined and sorted by them,
     /// which order as the values do (`value_codec`).
     Raw(Raw),
+    /// A stored value whose bytes do not tell which of two is the greater,
+    /// nor always whether they are equal (an array, `jsonb`, a range, an
+    /// `interval`: the same value may be written in several ways). The engine shows it,
+    /// carries it and tells whether it is NULL; what would look inside it is
+    /// refused ([`super::plan::sound`]), and the row executor's.
+    Opaque,
 }
 
 /// The types of [`Ty::Raw`].
@@ -73,10 +79,13 @@ pub enum Raw {
     Cidr,
     Mac,
     Mac8,
-    /// `bytea`, of a computed value only (a digest, `decode`, a cast): its
-    /// bytes order as PostgreSQL's `byteacmp` does, byte by byte and then
-    /// the shorter first.
+    /// `bytea`, stored or computed (a digest, `decode`, a cast): its bytes
+    /// order as PostgreSQL's `byteacmp` does, byte by byte and then the
+    /// shorter first.
     Bytea,
+    /// `time`: the microseconds since midnight, eight bytes with the highest
+    /// first, and never negative, so that their bytes order as they do.
+    Time,
     /// A stored NUMERIC cell passed through as it is, past 38 digits too
     /// (`wide_numeric`): only a plain read of a table's columns plans it
     /// (`mod::plain_read`), as its bytes do not order as its values do.
@@ -92,6 +101,7 @@ impl Raw {
             Raw::Mac => DbType::MACADDR,
             Raw::Mac8 => DbType::MACADDR8,
             Raw::Bytea => DbType::BYTEA,
+            Raw::Time => DbType::TIME,
             Raw::Numeric => DbType::DECIMAL,
         }
     }
@@ -107,6 +117,7 @@ impl Raw {
             Raw::Mac8 => crate::core::pg_types::parse_macaddr::<8>(text).map(|b| b.to_vec()),
             // (Not trimmed: `' ab '` is four bytes.)
             Raw::Bytea => None,
+            Raw::Time => crate::core::pg_types::parse_time(text).map(|t| t.to_be_bytes().to_vec()),
             Raw::Numeric => crate::core::value_codec::own_scale_cell_any(text),
         }
     }
@@ -129,12 +140,16 @@ impl Ty {
             Ty::Str => DbType::STRING,
             Ty::Iv => DbType::INTERVAL,
             Ty::Raw(raw) => raw.db(),
+            // (Which one is the column's to say: its cells are these bytes.)
+            Ty::Opaque => DbType::STRING,
         }
     }
 }
 
 /// The engine type a stored column is computed in, or `None` for a type the
-/// engine leaves to the row executor.
+/// engine leaves to the row executor. Every type is named, so that a new one
+/// is not compared as its stored bytes before somebody has looked whether
+/// they order as its values do.
 pub fn ty_of(db: &DbType) -> Option<Ty> {
     Some(match db {
         DbType::BOOL => Ty::Bool,
@@ -143,13 +158,46 @@ pub fn ty_of(db: &DbType) -> Option<Ty> {
         DbType::F32 | DbType::F64 => Ty::F64,
         DbType::DATE => Ty::Date,
         DbType::TIMESTAMP | DbType::DATETIME => Ty::Ts,
-        DbType::STRING | DbType::CHAR | DbType::BPCHAR(_) => Ty::Str,
+        DbType::STRING | DbType::CHAR | DbType::BPCHAR(_) | DbType::JSONTEXT => Ty::Str,
         DbType::UUID => Ty::Raw(Raw::Uuid),
         DbType::INET => Ty::Raw(Raw::Inet),
         DbType::CIDR => Ty::Raw(Raw::Cidr),
         DbType::MACADDR => Ty::Raw(Raw::Mac),
         DbType::MACADDR8 => Ty::Raw(Raw::Mac8),
-        _ => return None,
+        DbType::BYTEA => Ty::Raw(Raw::Bytea),
+        DbType::TIME => Ty::Raw(Raw::Time),
+        DbType::ARRAY
+        | DbType::ARRAYOF(_)
+        | DbType::JSONB
+        | DbType::BIT
+        | DbType::VARBIT
+        | DbType::PATH
+        | DbType::POLYGON
+        | DbType::VECTOR
+        | DbType::HALFVEC
+        | DbType::SPARSEVEC
+        | DbType::TSVECTOR
+        | DbType::INT4RANGE
+        | DbType::INT8RANGE
+        | DbType::NUMRANGE
+        | DbType::TSRANGE
+        | DbType::TSTZRANGE
+        | DbType::DATERANGE
+        | DbType::INTERVAL
+        | DbType::TIMETZ
+        | DbType::POINT
+        | DbType::LINE
+        | DbType::LSEG
+        | DbType::BOX
+        | DbType::CIRCLE => Ty::Opaque,
+        DbType::I128
+        | DbType::U64
+        | DbType::U128
+        | DbType::JSON
+        | DbType::UNKNOWN
+        | DbType::NULL
+        | DbType::START
+        | DbType::END => return None,
     })
 }
 
@@ -600,7 +648,7 @@ impl Data {
             Ty::Dec(_) => Data::I128(Vec::with_capacity(cap)),
             Ty::Num => Data::Num(Vec::with_capacity(cap)),
             Ty::F64 => Data::F64(Vec::with_capacity(cap)),
-            Ty::Str | Ty::Raw(_) => Data::Str(StrVec::with_capacity(cap)),
+            Ty::Str | Ty::Raw(_) | Ty::Opaque => Data::Str(StrVec::with_capacity(cap)),
         }
     }
 
@@ -1039,6 +1087,12 @@ pub fn from_chunk(col: &crate::core::columnar::chunk::Column, class: Class, ty: 
                 })
                 .collect(),
         ),
+        // A time is stored as a number: as the bytes of its cell.
+        (CData::Int(v), Ty::Raw(Raw::Time)) => {
+            let mut bytes = Vec::with_capacity(n * 8);
+            v.iter().for_each(|x| types::from_int(*x, 8, true, &mut bytes));
+            Data::Str(StrVec::plain((0..=n as u32).map(|i| i * 8).collect(), bytes))
+        }
         (CData::Fixed { width, bytes }, Ty::F64) => {
             let w = *width as usize;
             Data::F64(
@@ -1074,9 +1128,9 @@ pub fn from_chunk(col: &crate::core::columnar::chunk::Column, class: Class, ty: 
                 })
                 .collect::<Result<Vec<_>, String>>()?,
         ),
-        (CData::Var { offsets, bytes }, Ty::Raw(_)) => Data::Str(StrVec::plain(offsets.clone(), bytes.clone())),
+        (CData::Var { offsets, bytes }, Ty::Raw(_) | Ty::Opaque) => Data::Str(StrVec::plain(offsets.clone(), bytes.clone())),
         // Each cell as its stored bytes.
-        (CData::Fixed { width, bytes }, Ty::Raw(_)) => {
+        (CData::Fixed { width, bytes }, Ty::Raw(_) | Ty::Opaque) => {
             Data::Str(StrVec::plain((0..=n as u32).map(|i| i * *width as u32).collect(), bytes.clone()))
         }
         (_, ty) => return Err(format!("a {class:?} chunk read as {ty:?}")),
@@ -1148,6 +1202,8 @@ pub fn put_cell(out: &mut Vec<u8>, id: u64, col: &Col, i: usize) {
                 v.get(i),
                 match col.ty {
                     Ty::Raw(raw) => raw.db(),
+                    // As the row executor tags a stored cell of the type.
+                    Ty::Opaque => col.db.physical(),
                     _ if col.db == DbType::CHAR => DbType::CHAR,
                     _ => DbType::STRING,
                 },
@@ -1269,7 +1325,7 @@ pub fn from_chunk_owned(col: crate::core::columnar::chunk::Column, class: Class,
             let nulls = col.validity.as_ref().map(|vv| (0..n).map(|i| !vv.is_valid(i)).collect::<Vec<bool>>());
             Ok(Col { ty, db: db.clone(), data: Data::I64(v.into_iter().map(|x| x as i64).collect()), nulls })
         }
-        (CData::Var { offsets, bytes }, Ty::Str) => {
+        (CData::Var { offsets, bytes }, Ty::Str | Ty::Raw(Raw::Bytea) | Ty::Opaque) => {
             let nulls = col.validity.as_ref().map(|vv| (0..n).map(|i| !vv.is_valid(i)).collect::<Vec<bool>>());
             Ok(Col { ty, db: db.clone(), data: Data::Str(StrVec::plain(offsets, bytes)), nulls: nulls.filter(|n| n.iter().any(|x| *x)) })
         }
