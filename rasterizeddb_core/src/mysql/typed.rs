@@ -112,6 +112,27 @@ fn after_condition(t: Option<&Token>, pipes: bool) -> bool {
         .any(|w| t.is_word(w))
 }
 
+/// Whether the tokens `from..to`, which start a condition, are all of it:
+/// what follows is looked at past the parentheses around them alone, as
+/// `WHERE (a) = 1` is a comparison.
+fn whole_condition(tokens: &[Token], mut from: usize, mut to: usize, pipes: bool) -> bool {
+    while from > 0 && tokens[from - 1].is_op("(") && tokens.get(to).is_some_and(|t| t.is_op(")")) {
+        from -= 1;
+        to += 1;
+    }
+    after_condition(tokens.get(to), pipes)
+}
+
+/// Whether the operand that starts at `from` is all that LIKE compares: in
+/// `a + b LIKE …` it is the sum.
+fn lone_operand(tokens: &[Token], from: usize, pipes: bool) -> bool {
+    match from.checked_sub(1).map(|k| &tokens[k]) {
+        Some(t) if matches!(t.tok, Tok::Op(_)) => t.is_op("(") || t.is_op(",") || t.is_op("&&") || (t.is_op("||") && !pipes),
+        Some(t) => !["DIV", "MOD", "INTERVAL"].iter().any(|w| t.is_word(w)),
+        None => true,
+    }
+}
+
 /// For each token, whether a condition may start there.
 fn condition_starts(tokens: &[Token], pipes: bool) -> Vec<bool> {
     let mut out = vec![false; tokens.len()];
@@ -199,14 +220,14 @@ pub(super) fn typed_expressions(tokens: Vec<Token>, env: &dyn Env) -> Vec<Token>
                 _ => None,
             };
             if let Some(holds) = literal {
-                if after_condition(tokens.get(i + 1), pipes) {
+                if whole_condition(&tokens, i, i + 1, pipes) {
                     edits.push(replaced(i, i + 1, if holds { "(1 = 1)".into() } else { "(1 = 0)".into() }));
                 }
                 continue;
             }
             // A column alone: whether its number is not 0.
             let end = if tokens.get(i + 1).is_some_and(|d| d.is_op(".")) { i + 3 } else { i + 1 };
-            if tokens[i].ident().is_none() || !after_condition(tokens.get(end), pipes) {
+            if tokens[i].ident().is_none() || !whole_condition(&tokens, i, end, pipes) {
                 continue;
             }
             if let Some(c) = scope.column(i) {
@@ -229,6 +250,7 @@ pub(super) fn typed_expressions(tokens: Vec<Token>, env: &dyn Env) -> Vec<Token>
             if matches!(upper.as_str(), "LIKE" | "REGEXP" | "RLIKE") {
                 let end = if i > 0 && tokens[i - 1].is_word("NOT") { i - 1 } else { i };
                 if let Some(c) = scope.column_ending(end)
+                    && lone_operand(&tokens, c.from, pipes)
                     && let Some(text) = text_form(&c, &scope.text(&c))
                 {
                     edits.push(replaced(c.from, c.to, text));
@@ -356,4 +378,58 @@ fn text_form(c: &Column, name: &str) -> Option<String> {
         DbType::DATETIME | DbType::TIMESTAMP if !c.plain_time => format!("to_char({name}, 'YYYY-MM-DD HH24:MI:SS')"),
         _ => format!("({name}::text)"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tokens(sql: &str) -> Vec<Token> {
+        super::super::lex::lex(sql.as_bytes(), Default::default()).unwrap()
+    }
+
+    /// Mutation: the token after `a` looked at alone, which made `(a) = 1`
+    /// a boolean compared with a number.
+    #[test]
+    fn a_condition_in_parentheses_ends_past_them() {
+        for (sql, whole) in [
+            ("a", true),
+            ("(a)", true),
+            ("((a)) AND b = 1", true),
+            ("(a AND b = 1)", true),
+            ("(a) = 1", false),
+            ("((a)) IN (1, 2)", false),
+            ("(a) + 1 > 2", false),
+        ] {
+            let tokens = tokens(&format!("WHERE {sql}"));
+            let at = tokens.iter().position(|t| t.is_word("a")).unwrap();
+            assert_eq!(whole_condition(&tokens, at, at + 1, false), whole, "{sql}");
+        }
+    }
+
+    /// Mutation: the last column of a sum given a text form of its own.
+    #[test]
+    fn like_compares_the_whole_operand() {
+        for (sql, lone) in [
+            ("WHERE a LIKE '1%'", true),
+            ("WHERE (a LIKE '1%')", true),
+            ("WHERE NOT a LIKE '1%'", true),
+            ("WHERE b + a LIKE '1%'", false),
+            ("WHERE b DIV a LIKE '1%'", false),
+        ] {
+            let tokens = tokens(sql);
+            let at = tokens.iter().position(|t| t.is_word("a")).unwrap();
+            assert_eq!(lone_operand(&tokens, at, false), lone, "{sql}");
+        }
+    }
+
+    /// Mutation: BETWEEN's AND read as the one between two conditions.
+    #[test]
+    fn conditions_start_where_one_may_stand() {
+        let tokens = tokens("SELECT x FROM t WHERE x BETWEEN 1 AND 2 AND (3) AND y IS NOT TRUE");
+        let starts = condition_starts(&tokens, false);
+        let at = |n: &str| tokens.iter().position(|t| matches!(&t.tok, Tok::Num(v) if v == n)).unwrap();
+        assert!(!starts[at("2")] && starts[at("3")]);
+        assert!(!starts[tokens.len() - 1]);
+    }
 }
