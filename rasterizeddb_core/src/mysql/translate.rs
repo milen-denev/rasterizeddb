@@ -154,6 +154,10 @@ pub(crate) enum MetaOp {
     /// A column's declared spelling (table, engine name, as declared), or
     /// `None`: none other than the engine's.
     Name(String, String, Option<String>),
+    /// A column's declared type and the engine type's MySQL name (table,
+    /// column, both), or `None`: the engine's says it all
+    /// ([`super::declared`]).
+    Type(String, String, Option<(String, String)>),
 }
 
 /// The statements that keep [`ON_UPDATE_TABLE`] in step with a DDL
@@ -161,11 +165,13 @@ pub(crate) enum MetaOp {
 fn meta_statements(cx: &Cx) -> Vec<String> {
     let mut out = on_update_statements(cx);
     out.extend(name_statements(cx));
+    out.extend(super::declared::type_statements(cx));
+    out.extend(cx.counters.iter().cloned());
     out
 }
 
 fn on_update_statements(cx: &Cx) -> Vec<String> {
-    let ops: Vec<&MetaOp> = cx.meta.iter().filter(|m| !matches!(m, MetaOp::Name(..))).collect();
+    let ops: Vec<&MetaOp> = cx.meta.iter().filter(|m| !matches!(m, MetaOp::Name(..) | MetaOp::Type(..))).collect();
     if ops.is_empty() {
         return Vec::new();
     }
@@ -202,7 +208,7 @@ fn on_update_statements(cx: &Cx) -> Vec<String> {
                 key(t, b),
                 key(t, a)
             ),
-            MetaOp::Name(..) => unreachable!("filtered out"),
+            MetaOp::Name(..) | MetaOp::Type(..) => unreachable!("filtered out"),
         });
     }
     out
@@ -375,7 +381,11 @@ pub(crate) struct Cx<'a> {
     /// The table a CREATE / ALTER TABLE is defining.
     table: Option<String>,
     /// What the DDL changes in the ON UPDATE record.
-    meta: Vec<MetaOp>,
+    pub(crate) meta: Vec<MetaOp>,
+    /// `COMMENT ON` statements for the comments the DDL gives.
+    comments: Vec<String>,
+    /// `AUTO_INCREMENT = n` ([`super::declared::counter_statement`]).
+    counters: Vec<String>,
     /// A `MATCH … AGAINST` here is read as its relevance score: a select-list
     /// item, an `ORDER BY` term, a function's argument.
     relevance: bool,
@@ -393,6 +403,8 @@ impl<'a> Cx<'a> {
             aliases: Vec::new(),
             table: None,
             meta: Vec::new(),
+            comments: Vec::new(),
+            counters: Vec::new(),
             relevance: false,
             collations: false,
         }
@@ -2114,56 +2126,200 @@ fn table_name_at(tokens: &[Token], i: usize) -> Option<(String, usize)> {
     Some((first.to_lowercase(), i + 1))
 }
 
-/// A string literal in a VALUES row bound for a BLOB column (`bytea`) as its
-/// bytes, in bytea's hex form: MySQL stores a string's bytes there as they
-/// are, where the engine reads text into bytea as PostgreSQL's escape format,
-/// so a backslash (`'a\\b'`, an ICS or vCard body) was "invalid input
-/// syntax for type bytea" (Nextcloud's calendars).
-fn blob_literals(rows: Vec<Token>, table: &str, columns: Option<&[String]>, cx: &Cx) -> Vec<Token> {
-    if !rows.iter().any(|t| matches!(&t.tok, Tok::Str(b) if b.contains(&b'\\'))) {
-        return rows;
-    }
-    let Some(view) = cx.env.database().schema_view(&table.to_lowercase()) else { return rows };
+/// Whether `sql_mode` keeps a 0 given to an AUTO_INCREMENT column.
+fn keeps_zero(env: &dyn Env) -> bool {
+    env.system_variable("sql_mode")
+        .and_then(|v| v.text())
+        .is_some_and(|m| m.to_ascii_uppercase().contains("NO_AUTO_VALUE_ON_ZERO"))
+}
+
+/// Bytes as the number MySQL reads a binary string as where a number is
+/// wanted: big-endian. `None` past eight bytes, and for a number's digits,
+/// which stay the text they are.
+pub(crate) fn number_of_bytes(bytes: &[u8]) -> Option<u64> {
+    let digits = bytes.iter().all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'+' | b'.' | b' '));
+    if digits { None } else { big_endian(bytes) }
+}
+
+fn big_endian(bytes: &[u8]) -> Option<u64> {
+    (1..=8).contains(&bytes.len()).then(|| bytes.iter().fold(0u64, |acc, b| acc << 8 | u64::from(*b)))
+}
+
+/// The values of an INSERT's rows (`(a, b), (c, d)`) that their column reads
+/// another way than the engine would:
+///
+/// - NULL, 0 or '' for the AUTO_INCREMENT column is the next id (a 0 stays
+///   one under NO_AUTO_VALUE_ON_ZERO), as every GUI and ORM sends for a new
+///   row: the NULL was refused and the 0 was stored;
+/// - a binary string for a number (`_binary '\x05'`, `0x05`: a dump's BIT
+///   values) is that number;
+/// - a string for a BLOB column (`bytea`) is its bytes, in bytea's hex form:
+///   the engine reads text into bytea as PostgreSQL's escape format, so a
+///   backslash (`'a\\b'`, an ICS or vCard body) was "invalid input syntax for
+///   type bytea" (Nextcloud's calendars).
+///
+/// Returns the rows and whether every one leaves the id to the counter.
+fn insert_values(rows: Vec<Token>, table: &str, columns: Option<&[String]>, cx: &Cx) -> (Vec<Token>, bool) {
+    use crate::core::db_type::DbType;
+    let Some(view) = cx.env.database().schema_view(&table.to_lowercase()) else { return (rows, false) };
     let schema = view.schema();
-    let visible: Vec<&crate::core::row::schema::SchemaField> = schema
-        .fields
+    let auto = schema
+        .defaults
         .iter()
-        .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name) && crate::core::rql::collation::companion_of(&f.name).is_none())
-        .collect();
-    let is_blob = |k: usize| -> bool {
-        let field = match columns {
-            Some(cols) => cols.get(k).and_then(|c| visible.iter().find(|f| f.name.eq_ignore_ascii_case(c))).copied(),
-            None => visible.get(k).copied(),
+        .find(|d| !d.is_deleted && d.expression.trim_start().get(..8).is_some_and(|s| s.eq_ignore_ascii_case("nextval(")))
+        .map(|d| d.column.as_str());
+    let bytes = rows.iter().any(|t| match &t.tok {
+        Tok::Hex(_) => true,
+        Tok::Str(b) => t.national || b.iter().any(|c| *c == b'\\' || *c < 0x20),
+        _ => false,
+    });
+    if auto.is_none() && !bytes {
+        return (rows, false);
+    }
+    // Each value's column: its type, whether it is the counter's, and
+    // whether it is a BIT(n), whose value a string's bytes are, digits too.
+    let fields: Vec<Option<(&DbType, bool, bool)>> = {
+        let visible = || {
+            schema.fields.iter().filter(|f| {
+                !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name) && crate::core::rql::collation::companion_of(&f.name).is_none()
+            })
         };
-        field.is_some_and(|f| f.db_type == crate::core::db_type::DbType::BYTEA)
+        let of = |f: &crate::core::row::schema::SchemaField| auto.is_some_and(|a| a.eq_ignore_ascii_case(&f.name));
+        let bit = |f: &crate::core::row::schema::SchemaField| {
+            bytes && {
+                let name = super::declared::check_name("mysql_bit__", &f.name);
+                schema.checks.iter().any(|c| !c.is_deleted && c.name == name)
+            }
+        };
+        match columns {
+            Some(names) => names
+                .iter()
+                .map(|c| visible().find(|f| f.name.eq_ignore_ascii_case(c)).map(|f| (&f.db_type, of(f), bit(f))))
+                .collect(),
+            None => visible().map(|f| Some((&f.db_type, of(f), bit(f)))).collect(),
+        }
     };
+    let zero_kept = auto.is_some() && keeps_zero(cx.env);
+    let (mut rows_seen, mut drawn) = (0usize, 0usize);
     let mut out = Vec::with_capacity(rows.len());
     let mut depth = 0i32;
     let mut item = 0usize;
-    let mut i = 0;
-    while i < rows.len() {
+    for i in 0..rows.len() {
         let t = &rows[i];
         if t.is_op("(") {
             depth += 1;
             if depth == 1 {
                 item = 0;
+                rows_seen += 1;
             }
         } else if t.is_op(")") {
             depth -= 1;
         } else if depth == 1 && t.is_op(",") {
             item += 1;
         } else if depth == 1
-            && let Tok::Str(bytes) = &t.tok
-            && rows.get(i.wrapping_sub(1)).is_some_and(|p| p.is_op("(") || p.is_op(","))
+            && i > 0
+            && (rows[i - 1].is_op("(") || rows[i - 1].is_op(","))
             && rows.get(i + 1).is_some_and(|n| n.is_op(")") || n.is_op(","))
-            && is_blob(item)
+            && let Some(Some((ty, counter, bit))) = fields.get(item)
         {
-            out.push(Token { tok: Tok::Raw(crate::sqlcompat::bytea_sql(bytes)), ..t.clone() });
-            i += 1;
-            continue;
+            let written = |tok: Tok| Token { tok, ..t.clone() };
+            if *counter {
+                let next = match &t.tok {
+                    Tok::Word(w) => {
+                        if w.eq_ignore_ascii_case("DEFAULT") {
+                            drawn += 1;
+                        }
+                        w.eq_ignore_ascii_case("NULL")
+                    }
+                    Tok::Num(n) => !zero_kept && n.parse::<f64>() == Ok(0.0),
+                    Tok::Str(s) => !zero_kept && (s.is_empty() || s.as_slice() == b"0"),
+                    _ => false,
+                };
+                if next {
+                    drawn += 1;
+                    out.push(written(Tok::Word("DEFAULT".into())));
+                    continue;
+                }
+            }
+            let number = matches!(ty, DbType::I8 | DbType::I16 | DbType::I32 | DbType::I64 | DbType::BOOL | DbType::F32 | DbType::F64 | DbType::DECIMAL);
+            match &t.tok {
+                Tok::Str(b) if **ty == DbType::BYTEA && b.contains(&b'\\') => {
+                    out.push(written(Tok::Raw(crate::sqlcompat::bytea_sql(b))));
+                    continue;
+                }
+                Tok::Str(b) | Tok::Hex(b)
+                    if number && (t.national || matches!(t.tok, Tok::Hex(_)) || b.iter().any(|c| *c < 0x20)) =>
+                {
+                    let value = if *bit || matches!(t.tok, Tok::Hex(_)) { big_endian(b) } else { number_of_bytes(b) };
+                    if let Some(n) = value {
+                        let n = if **ty == DbType::BOOL { u64::from(n != 0) } else { n };
+                        out.push(written(Tok::Num(n.to_string())));
+                        continue;
+                    }
+                }
+                _ => {}
+            }
         }
         out.push(t.clone());
+    }
+    (out, rows_seen > 0 && drawn == rows_seen)
+}
+
+/// The `?`s of an INSERT that give its AUTO_INCREMENT column a value: bound
+/// to NULL or 0, the statement asks for the next id, which the statement
+/// prepared on the engine cannot say.
+pub(crate) fn auto_increment_parameters(tokens: &[Token], env: &dyn Env) -> Vec<usize> {
+    if !(kw(tokens, 0, "INSERT") || kw(tokens, 0, "REPLACE")) {
+        return Vec::new();
+    }
+    let mut i = 1;
+    while ["LOW_PRIORITY", "DELAYED", "HIGH_PRIORITY", "IGNORE", "INTO"].iter().any(|w| kw(tokens, i, w)) {
         i += 1;
+    }
+    let Some((table, after)) = table_name_at(tokens, i) else { return Vec::new() };
+    let Some(auto) = auto_increment_column(env.database(), &table) else { return Vec::new() };
+    let named = |part: &[Token]| part.last().and_then(|t| t.ident()).is_some_and(|n| n.eq_ignore_ascii_case(&auto));
+    if kw(tokens, after, "SET") {
+        let end = find_top(tokens, after, &["ON"]).unwrap_or(tokens.len());
+        return split_commas(&tokens[after + 1..end])
+            .iter()
+            .filter_map(|part| match part.iter().position(|t| t.is_op("=")) {
+                Some(eq) if named(&part[..eq]) => match part.get(eq + 1).map(|t| &t.tok) {
+                    Some(Tok::Param(k)) => Some(*k),
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+    }
+    let mut at = after;
+    let slot = if tokens.get(at).is_some_and(|t| t.is_op("(")) {
+        let Some(close) = matching_paren(tokens, at) else { return Vec::new() };
+        let slot = split_commas(&tokens[at + 1..close]).iter().position(|part| named(part));
+        at = close + 1;
+        slot
+    } else {
+        table_columns(env.database(), &table).and_then(|all| all.iter().position(|c| *c == auto))
+    };
+    let Some(slot) = slot else { return Vec::new() };
+    if !(kw(tokens, at, "VALUES") || kw(tokens, at, "VALUE")) {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut k = at + 1;
+    while let Some(t) = tokens.get(k) {
+        if t.is_word("ROW") || t.is_op(",") {
+            k += 1;
+            continue;
+        }
+        if !t.is_op("(") {
+            break;
+        }
+        let Some(close) = matching_paren(tokens, k) else { break };
+        if let Some([Token { tok: Tok::Param(p), .. }]) = split_commas(&tokens[k + 1..close]).get(slot).map(Vec::as_slice) {
+            out.push(*p);
+        }
+        k = close + 1;
     }
     out
 }
@@ -2197,6 +2353,8 @@ fn rewrite_insert(
     }
     let database = cx.env.database().clone();
     let mut columns: Option<Vec<String>> = None;
+    // Every row's id comes from the counter: the id collides with nothing.
+    let mut id_drawn = false;
     if tokens.get(j).is_some_and(|t| t.is_op("(")) {
         let close =
             matching_paren(&tokens, j).ok_or_else(|| MyError::syntax("unbalanced column list"))?;
@@ -2256,7 +2414,7 @@ fn rewrite_insert(
                 .and_then(|t| t.ident())
                 .ok_or_else(|| MyError::syntax("a column name was expected"))?;
             names.push(name.to_lowercase());
-            values.push(rewrite_expr(part[eq + 1..].to_vec(), cx)?);
+            values.push(part[eq + 1..].to_vec());
         }
         out.push(Token::raw(format!(
             "({})",
@@ -2274,7 +2432,9 @@ fn rewrite_insert(
             }
             row.extend(v);
         }
-        out.extend(wrap(row));
+        let (row, drawn) = insert_values(wrap(row), &table, Some(&names), cx);
+        id_drawn = drawn;
+        out.extend(rewrite_expr(row, cx)?);
         columns = Some(names);
     } else {
         if let Some(cols) = &columns {
@@ -2297,7 +2457,8 @@ fn rewrite_insert(
                 .filter(|t| !t.is_word("ROW"))
                 .cloned()
                 .collect();
-            let rows = blob_literals(rows, &table, columns.as_deref(), cx);
+            let (rows, drawn) = insert_values(rows, &table, columns.as_deref(), cx);
+            id_drawn = drawn;
             out.extend(rewrite_expr(rows, cx)?);
         } else {
             let mut found = false;
@@ -2305,6 +2466,15 @@ fn rewrite_insert(
         }
     }
 
+    // What an upsert's conflict can be on: a drawn id is no value given.
+    let auto_name = id_drawn.then(|| auto_increment_column(&database, &table)).flatten();
+    let colliding: Option<Vec<String>> = match &auto_name {
+        Some(auto) => columns
+            .clone()
+            .or_else(|| table_columns(&database, &table))
+            .map(|c| c.into_iter().filter(|n| n != auto).collect()),
+        None => columns.clone(),
+    };
     if replace {
         // REPLACE: the row that collides is replaced. Every column the
         // statement gives is overwritten; one it does not give would keep
@@ -2321,7 +2491,7 @@ fn rewrite_insert(
         }
         out.push(Token::raw(format!(
             "ON CONFLICT{} DO UPDATE SET {}",
-            conflict_target(&database, &table, Some(&given)),
+            conflict_target(&database, &table, Some(colliding.as_ref().unwrap_or(&given))),
             given
                 .iter()
                 .map(|c| format!("{0} = excluded.{0}", ident_sql(c)))
@@ -2388,7 +2558,7 @@ fn rewrite_insert(
         }
         out.push(Token::raw(format!(
             "ON CONFLICT{} DO UPDATE SET",
-            conflict_target(&database, &table, columns.as_deref())
+            conflict_target(&database, &table, colliding.as_deref())
         )));
         for (n, p) in parts.into_iter().enumerate() {
             if n > 0 {
@@ -2411,7 +2581,7 @@ fn rewrite_insert(
     // counter stayed at 1 and the next category collided with it.
     let supplied = auto
         .as_ref()
-        .is_some_and(|a| columns.as_ref().is_none_or(|c| c.iter().any(|x| x == a)))
+        .is_some_and(|a| !id_drawn && columns.as_ref().is_none_or(|c| c.iter().any(|x| x == a)))
         .then(|| table.clone());
     Ok(Forward {
         statements: vec![render(&out)?],
@@ -3115,14 +3285,10 @@ fn column_definition(def: &[Token], cx: &mut Cx) -> Result<(String, Vec<String>)
         .first()
         .and_then(|t| t.upper())
         .unwrap_or_default();
-    let mut checks = Vec::new();
+    let checks = super::declared::type_checks(type_tokens, name);
     let mut pg_type = map_type(type_tokens, false)?;
     if type_name == "ENUM" {
         if let Some(close) = matching_paren(type_tokens, 1) {
-            let values: Vec<String> = split_commas(&type_tokens[2..close])
-                .iter()
-                .map(|v| render(v))
-                .collect::<Result<_, _>>()?;
             let longest = split_commas(&type_tokens[2..close])
                 .iter()
                 .filter_map(|v| str_of(v))
@@ -3130,7 +3296,6 @@ fn column_definition(def: &[Token], cx: &mut Cx) -> Result<(String, Vec<String>)
                 .max()
                 .unwrap_or(1);
             pg_type = format!("varchar({})", longest.max(1));
-            checks.push(format!("CHECK ({column} IN ({}))", values.join(", ")));
         }
     }
     let mut attrs: Vec<String> = Vec::new();
@@ -3205,7 +3370,13 @@ fn column_definition(def: &[Token], cx: &mut Cx) -> Result<(String, Vec<String>)
                 attrs.push("PRIMARY KEY".into());
                 k += 1;
             }
-            "COMMENT" | "COLUMN_FORMAT" | "STORAGE" | "SRID" => k += 2,
+            "COMMENT" => {
+                if let (Some(text), Some(table)) = (def.get(k + 1..k + 2).and_then(str_of), &cx.table) {
+                    cx.comments.push(super::declared::comment_statement(&format!("COLUMN {}.{column}", ident_sql(table)), &text));
+                }
+                k += 2;
+            }
+            "COLUMN_FORMAT" | "STORAGE" | "SRID" => k += 2,
             "CHARACTER" => k += 3,
             "COLLATE" => {
                 // A case-insensitive collation is the engine's own (the
@@ -3272,6 +3443,10 @@ fn column_definition(def: &[Token], cx: &mut Cx) -> Result<(String, Vec<String>)
             }
         };
         attrs.retain(|a| !a.starts_with("DEFAULT"));
+    }
+    // A temporary table's record would outlive it.
+    if let Some(table) = cx.table.clone().filter(|t| !t.starts_with(crate::sqlcompat::TEMP_PREFIX)) {
+        super::declared::record(cx, &table, &engine_column(name), type_tokens, &pg_type);
     }
     let mut out = format!("{column} {pg_type}");
     for a in attrs {
@@ -3510,8 +3685,20 @@ fn rewrite_create_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyEr
         defs.join(", ")
     )];
     statements.extend(after_statements);
+    let options = &tokens[close + 1..];
+    if let Some(text) = super::declared::comment_option(options) {
+        cx.comments.push(super::declared::comment_statement(&format!("TABLE {}", ident_sql(&table)), &text));
+    }
+    if let Some(next) = super::declared::counter_option(options).filter(|n| *n > 1) {
+        cx.counters.push(super::declared::counter_statement(&table, next));
+    }
     if !records {
         cx.meta.clear();
+        cx.comments.clear();
+        cx.counters.clear();
+    }
+    if !table.starts_with(crate::sqlcompat::TEMP_PREFIX) {
+        statements.append(&mut cx.comments);
     }
     Ok(Forward {
         statements,
@@ -3753,6 +3940,25 @@ fn rewrite_alter_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyErr
                 // unless the new one says it again, and so does a declared
                 // spelling (the definition records its own).
                 cx.meta.push(MetaOp::Unset(table.clone(), old.clone()));
+                // The old type's own checks go with it.
+                let own: Vec<String> = super::declared::type_checks_of(&old).collect();
+                if let Some(view) = database.schema_view(&table) {
+                    // An ENUM's check had the engine's name before.
+                    let unnamed = format!("{table}_{old}_check");
+                    let retyped_enum = def.get(1).is_some_and(|t| t.is_word("ENUM"));
+                    for check in view.schema().checks.iter().filter(|c| !c.is_deleted) {
+                        let enum_check = retyped_enum
+                            && check.name == unnamed
+                            && check.expression.to_ascii_uppercase().contains(" IN (");
+                        if own.contains(&check.name) || enum_check {
+                            statements.push(format!("ALTER TABLE {t} DROP CONSTRAINT {}", ident_sql(&check.name)));
+                        }
+                    }
+                }
+                // No COMMENT in the new definition: the column has none.
+                if !def.iter().any(|t| t.is_word("COMMENT")) && database.has_table(crate::core::rql::comments::COMMENT_TABLE) {
+                    cx.comments.push(super::declared::comment_statement(&format!("COLUMN {t}.{}", ident_sql(&new)), ""));
+                }
                 let (column, checks) = column_definition(&def, cx)?;
                 // `name type attrs…` → TYPE, then NULL-ness and default.
                 let without_name = column.splitn(2, ' ').nth(1).unwrap_or("").to_string();
@@ -3836,6 +4042,19 @@ fn rewrite_alter_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyErr
                         ident_sql(a),
                         ident_sql(b)
                     ));
+                    // The type checks follow, as their names carry the
+                    // column's.
+                    if let Some(view) = database.schema_view(&table) {
+                        for (from, to) in super::declared::type_checks_of(a).zip(super::declared::type_checks_of(b)) {
+                            if view.schema().checks.iter().any(|c| !c.is_deleted && c.name == from) {
+                                statements.push(format!(
+                                    "ALTER TABLE {t} RENAME CONSTRAINT {} TO {}",
+                                    ident_sql(&from),
+                                    ident_sql(&to)
+                                ));
+                            }
+                        }
+                    }
                     cx.meta.push(MetaOp::RenameColumn(
                         table.clone(),
                         a.to_lowercase(),
@@ -3846,7 +4065,22 @@ fn rewrite_alter_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyErr
                         cx.meta.push(MetaOp::Name(table.clone(), engine_column(b), Some(b.to_string())));
                     }
                 } else if kw(&spec, 1, "INDEX") || kw(&spec, 1, "KEY") {
-                    return Err(MyError::unsupported("RENAME INDEX"));
+                    let name_at = |i: usize| spec.get(i).and_then(|t| t.ident()).map(str::to_string);
+                    let (Some(a), Some(b), true) = (name_at(2), name_at(4), kw(&spec, 3, "TO")) else {
+                        return Err(MyError::syntax("RENAME INDEX takes a name, TO and a name"));
+                    };
+                    let from = existing_index(&database, &table, &a.to_lowercase())
+                        .ok_or_else(|| MyError::new(1176, "42000", format!("Key '{a}' doesn't exist in table '{table}'")))?;
+                    let lower = b.to_lowercase();
+                    statements.push(format!(
+                        "ALTER TABLE {t} RENAME INDEX {} TO {}",
+                        ident_sql(&from),
+                        ident_sql(&index_name(&table, &lower))
+                    ));
+                    cx.meta.push(MetaOp::Name(table.clone(), index_name_key(&a), None));
+                    if b != lower {
+                        cx.meta.push(MetaOp::Name(table.clone(), index_name_key(&b), Some(b)));
+                    }
                 } else {
                     let mut k = 1;
                     if kw(&spec, k, "TO") || kw(&spec, k, "AS") {
@@ -3862,12 +4096,21 @@ fn rewrite_alter_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyErr
             // Storage options: the engine chooses its own. DISABLE/ENABLE
             // KEYS (mysqldump) defers index maintenance in MySQL; indexes
             // here are always maintained.
+            // They may stand in one list with the two that do count.
             "DISABLE" | "ENABLE" | "ENGINE" | "DEFAULT" | "CHARACTER" | "CHARSET" | "COLLATE"
             | "CONVERT" | "AUTO_INCREMENT" | "COMMENT" | "ROW_FORMAT" | "ALGORITHM" | "LOCK"
-            | "FORCE" | "KEY_BLOCK_SIZE" | "STATS_PERSISTENT" => {}
+            | "FORCE" | "KEY_BLOCK_SIZE" | "STATS_PERSISTENT" => {
+                if let Some(text) = super::declared::comment_option(&spec) {
+                    cx.comments.push(super::declared::comment_statement(&format!("TABLE {t}"), &text));
+                }
+                if let Some(next) = super::declared::counter_option(&spec) {
+                    cx.counters.push(super::declared::counter_statement(&table, next));
+                }
+            }
             other => return Err(MyError::unsupported(format!("ALTER TABLE … {other}"))),
         }
     }
+    statements.append(&mut cx.comments);
     if statements.is_empty() {
         // Only storage options: nothing to change.
         statements.push(String::new());
@@ -3956,6 +4199,17 @@ fn drop_index_statement(database: &Database, table: &str, name: &str) -> String 
         }
     }
     format!("DROP INDEX {}", ident_sql(name))
+}
+
+/// The engine's name of `table`'s index called `name` in MySQL.
+fn existing_index(database: &Database, table: &str, name: &str) -> Option<String> {
+    let mangled = index_name(table, name);
+    let view = database.schema_view(table)?;
+    let schema = view.schema();
+    let keys = schema.unique_keys.iter().filter(|k| !k.is_deleted).map(|k| &k.name);
+    let indexes = schema.secondary_indexes.iter().filter(|x| !x.is_deleted).map(|x| &x.name);
+    let names: Vec<&String> = keys.chain(indexes).collect();
+    names.iter().find(|n| ***n == mangled).or_else(|| names.iter().find(|n| **n == name)).map(|n| n.to_string())
 }
 
 /// The key an index's declared name is recorded under in [`NAMES_TABLE`],
@@ -5555,6 +5809,37 @@ mod tests {
         );
     }
 
+    /// The next id for NULL and 0 in the AUTO_INCREMENT column, a dump's BIT
+    /// bytes as their number. Mutations: comparing the slot with the wrong
+    /// item, reading `_binary '5'` in a BIT column as the digit.
+    #[test]
+    fn insert_values_are_read_as_their_column_reads_them() {
+        let e = env();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        for sql in [
+            "CREATE TABLE iv_a (id SERIAL PRIMARY KEY, v INT)",
+            "CREATE TABLE iv_b (id INT PRIMARY KEY, bits BIGINT, ok BOOLEAN, CONSTRAINT mysql_bit__bits CHECK (bits >= 0 AND bits <= 255))",
+        ] {
+            let purpose = crate::core::rql::lexer_s1::recognize_query_purpose(sql).unwrap();
+            let reply = rt.block_on(crate::core::rql::executor::execute(purpose, e.database.clone()));
+            assert_ne!(reply.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&reply));
+        }
+        let got = tr(&e, "INSERT INTO iv_a (id, v) VALUES (NULL, 0), (0, NULL), (7, 1)");
+        assert!(got.contains("(DEFAULT, 0), (DEFAULT, NULL), (7, 1)"), "{got}");
+        let got = tr(&e, "INSERT INTO iv_a VALUES (NULL, 1)");
+        assert!(got.contains("(DEFAULT, 1)"), "{got}");
+        let got = tr(&e, "INSERT INTO iv_a SET v = 0, id = 0");
+        assert!(got.contains("(0, DEFAULT)"), "{got}");
+        let got = tr(&e, "INSERT INTO iv_b VALUES (1, _binary '5', _binary '\\0'), (2, 0x0102, 1)");
+        assert!(got.contains("(1, 53, 0), (2, 258, 1)"), "{got}");
+        let slots = |sql: &str| auto_increment_parameters(&lex(sql.as_bytes(), Mode::default()).unwrap(), &e);
+        assert_eq!(slots("INSERT INTO iv_a (v, id) VALUES (?, ?), (?, ?)"), [1, 3]);
+        assert_eq!(slots("INSERT INTO iv_a VALUES (?, ?)"), [0]);
+        assert_eq!(slots("INSERT INTO iv_a (v) VALUES (?)"), Vec::<usize>::new());
+        assert_eq!(slots("INSERT INTO iv_a SET v = ?, id = ?"), [1]);
+        assert_eq!(slots("SELECT ?"), Vec::<usize>::new());
+    }
+
     #[test]
     fn create_table() {
         let e = env();
@@ -5575,14 +5860,22 @@ mod tests {
         let out = tr(&e, sql);
         assert_eq!(
             out,
-            "CREATE TABLE IF NOT EXISTS users (id bigserial NOT NULL, email varchar(255) NOT NULL, \
-             active boolean NOT NULL DEFAULT 1, role varchar(5) DEFAULT 'user', CHECK (role IN ('admin', 'user')), \
+            "CREATE TABLE IF NOT EXISTS users (id bigserial NOT NULL, CONSTRAINT mysql_range__id CHECK (id >= 0), email varchar(255) NOT NULL, \
+             active boolean NOT NULL DEFAULT 1, role varchar(5) DEFAULT 'user', CONSTRAINT mysql_enum__role CHECK (role IN ('admin', 'user')), \
              created_at timestamptz NULL DEFAULT CURRENT_TIMESTAMP, bio text COLLATE rdb_ci_ai, PRIMARY KEY (id), \
              CONSTRAINT users__users_email_unique UNIQUE (email)); \
              CREATE INDEX IF NOT EXISTS users__idx_created ON users (created_at); \
+             COMMENT ON COLUMN users.email IS 'login'; \
              CREATE TABLE IF NOT EXISTS __rdb_mysql_names (id text PRIMARY KEY, tbl text NOT NULL, col text NOT NULL, shown text NOT NULL); \
              INSERT INTO __rdb_mysql_names (id, tbl, col, shown) VALUES ('users.email', 'users', 'email', 'Email') \
-             ON CONFLICT (id) DO UPDATE SET shown = excluded.shown",
+             ON CONFLICT (id) DO UPDATE SET shown = excluded.shown; \
+             CREATE TABLE IF NOT EXISTS __rdb_mysql_types (id text PRIMARY KEY, tbl text NOT NULL, col text NOT NULL, decl text NOT NULL, engine text NOT NULL); \
+             INSERT INTO __rdb_mysql_types (id, tbl, col, decl, engine) VALUES ('users.id', 'users', 'id', 'bigint unsigned', 'bigint') \
+             ON CONFLICT (id) DO UPDATE SET decl = excluded.decl, engine = excluded.engine; \
+             INSERT INTO __rdb_mysql_types (id, tbl, col, decl, engine) VALUES ('users.role', 'users', 'role', 'enum(''admin'',''user'')', 'varchar(5)') \
+             ON CONFLICT (id) DO UPDATE SET decl = excluded.decl, engine = excluded.engine; \
+             INSERT INTO __rdb_mysql_types (id, tbl, col, decl, engine) VALUES ('users.bio', 'users', 'bio', 'longtext', 'text') \
+             ON CONFLICT (id) DO UPDATE SET decl = excluded.decl, engine = excluded.engine",
             "`Email`'s spelling is recorded for SELECT *"
         );
         // A FULLTEXT key is the engine's full-text index (`fulltext`); a

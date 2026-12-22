@@ -532,6 +532,12 @@ pub(crate) fn write_err(io: &mut Packets, error: &MyError) {
 /// An engine error, in MySQL's numbering. The PostgreSQL code is kept at the
 /// end of the message, so nothing it said is lost.
 pub(crate) fn error_from_engine(notice: &PgNotice) -> MyError {
+    // A value its column's MySQL type does not hold (`declared`).
+    if notice.code == "23514"
+        && let Some(error) = super::declared::value_error(&notice.message)
+    {
+        return error;
+    }
     let (code, state): (u16, &'static str) = match notice.code.as_str() {
         "23505" => (1062, "23000"),
         "23502" => (1048, "23000"),

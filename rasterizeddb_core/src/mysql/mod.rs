@@ -24,6 +24,7 @@ pub(crate) mod accounts;
 pub(crate) mod admin;
 pub(crate) mod conn;
 pub(crate) mod databases;
+pub(crate) mod declared;
 pub(crate) mod fulltext;
 pub(crate) mod lex;
 pub(crate) mod load;

@@ -1,0 +1,437 @@
+//! What a column was declared as in MySQL's terms, where the engine's type
+//! says less: `ENUM('a','b')` is a varchar here, `INT UNSIGNED` a bigint,
+//! `BIT(8)` a bigint. The declared text is kept ([`TYPES_TABLE`]) for SHOW
+//! CREATE TABLE and `information_schema`, so a dump loads as the table it
+//! was made from; what the type refuses is kept by a CHECK of a name of its
+//! own ([`check_name`]), which those listings leave out and whose violation
+//! is reported as MySQL's error for the value.
+
+use super::lex::{Tok, Token, matching_paren, split_commas};
+use super::translate::{Cx, MetaOp};
+use crate::sqlcompat::{ident_sql, string_sql};
+
+/// One row per column whose declared type says more than the engine's.
+/// `engine` is the engine type's MySQL name when it was recorded: a column
+/// retyped since by another front end is described by its own type again.
+pub(crate) const TYPES_TABLE: &str = "__rdb_mysql_types";
+
+/// The kinds of value checks, as their constraints' prefixes.
+const CHECKS: [&str; 4] = ["mysql_enum__", "mysql_set__", "mysql_range__", "mysql_bit__"];
+
+/// The name of the CHECK of `kind` (one of [`CHECKS`]) on a column.
+pub(crate) fn check_name(kind: &str, column: &str) -> String {
+    crate::sqlcompat::fit_name(format!("{kind}{}", column.to_lowercase()))
+}
+
+/// Whether a CHECK is one made for a column's type.
+pub(crate) fn is_type_check(name: &str) -> bool {
+    CHECKS.iter().any(|kind| name.starts_with(kind))
+}
+
+/// The names a column's type checks can have.
+pub(crate) fn type_checks_of(column: &str) -> impl Iterator<Item = String> + '_ {
+    CHECKS.iter().map(move |kind| check_name(kind, column))
+}
+
+/// MySQL's error for a value a type check refused, from the engine's
+/// message: `… violates check constraint "mysql_range__qty"`.
+pub(crate) fn value_error(message: &str) -> Option<super::translate::MyError> {
+    use super::translate::MyError;
+    let (_, name) = message.split_once("check constraint \"")?;
+    let name = name.split('"').next()?;
+    let kind = CHECKS.iter().find(|k| name.starts_with(**k))?;
+    let column = &name[kind.len()..];
+    Some(match *kind {
+        "mysql_range__" => MyError::new(1264, "22003", format!("Out of range value for column '{column}' at row 1")),
+        "mysql_bit__" => MyError::new(1406, "22001", format!("Data too long for column '{column}' at row 1")),
+        _ => MyError::new(1265, "01000", format!("Data truncated for column '{column}' at row 1")),
+    })
+}
+
+/// The engine type `pg_type` (as `map_type` writes it) in the words SHOW
+/// COLUMNS has for it.
+fn engine_shown(pg_type: &str) -> String {
+    let t = pg_type.trim();
+    if let Some(args) = t.strip_prefix("numeric") {
+        return format!("decimal{args}");
+    }
+    match t {
+        "smallserial" => "smallint",
+        "integer" | "serial" => "int",
+        "bigserial" => "bigint",
+        "boolean" => "tinyint(1)",
+        "real" => "float",
+        "double precision" => "double",
+        "timestamp" => "datetime(6)",
+        "timestamptz" => "timestamp(6)",
+        "time" => "time(6)",
+        "bytea" => "longblob",
+        "jsonb" => "json",
+        "uuid" => "char(36)",
+        other => other,
+    }
+    .to_string()
+}
+
+/// A column type as MySQL prints it: lower case, no display width, the
+/// arguments written out. `None` for a time type without a precision, whose
+/// column keeps microseconds here and is shown as it is.
+fn mysql_text(tokens: &[Token]) -> Option<String> {
+    let name = tokens.first()?.ident()?.to_ascii_lowercase();
+    let mut args: Vec<String> = Vec::new();
+    let mut after = 1;
+    if tokens.get(1).is_some_and(|t| t.is_op("(")) {
+        let close = matching_paren(tokens, 1)?;
+        for part in split_commas(&tokens[2..close]) {
+            args.push(match part.as_slice() {
+                [Token { tok: Tok::Str(s), .. }] => format!("'{}'", String::from_utf8_lossy(s).replace('\'', "''")),
+                [Token { tok: Tok::Num(n), .. }] => n.clone(),
+                _ => return None,
+            });
+        }
+        after = close + 1;
+    }
+    let has = |word: &str| tokens[after..].iter().any(|t| t.is_word(word));
+    let with = |name: &str, default: Option<&str>| match (args.is_empty(), default) {
+        (false, _) => format!("{name}({})", args.join(",")),
+        (true, Some(d)) => format!("{name}({d})"),
+        (true, None) => name.to_string(),
+    };
+    let (unsigned, zerofill) = (has("UNSIGNED") || has("ZEROFILL"), has("ZEROFILL"));
+    let mut text = match name.as_str() {
+        "tinyint" if args.first().is_some_and(|a| a == "1") && !unsigned => "tinyint(1)".to_string(),
+        "bool" | "boolean" => "tinyint(1)".into(),
+        "tinyint" | "smallint" | "mediumint" | "bigint" => name.clone(),
+        "int" | "integer" | "int4" => "int".into(),
+        "int8" => "bigint".into(),
+        "serial" => "bigint unsigned".into(),
+        "decimal" | "numeric" | "dec" | "fixed" => match args.as_slice() {
+            [p] => format!("decimal({p},0)"),
+            _ => with("decimal", Some("10,0")),
+        },
+        "float" | "float4" => "float".into(),
+        "double" | "real" | "float8" => "double".into(),
+        "bit" => with("bit", Some("1")),
+        "char" | "nchar" | "character" => with("char", Some("1")),
+        "varchar" | "nvarchar" | "varcharacter" => with("varchar", None),
+        "binary" => with("binary", Some("1")),
+        "varbinary" => with("varbinary", None),
+        "text" | "blob" | "json" | "date" | "year" | "tinytext" | "mediumtext" | "longtext" | "tinyblob" | "mediumblob"
+        | "longblob" => name.clone(),
+        "enum" | "set" => with(&name, None),
+        "datetime" | "timestamp" | "time" if !args.is_empty() => with(&name, None),
+        _ => return None,
+    };
+    if unsigned && name != "serial" {
+        text.push_str(" unsigned");
+    }
+    if zerofill {
+        text.push_str(" zerofill");
+    }
+    Some(text)
+}
+
+/// The range a number type holds in MySQL where the engine's holds more.
+fn range(tokens: &[Token], unsigned: bool) -> Option<(&'static str, Option<&'static str>)> {
+    let name = tokens.first()?.upper()?;
+    Some(match (name.as_str(), unsigned) {
+        ("TINYINT", true) => ("0", Some("255")),
+        ("SMALLINT", true) => ("0", Some("65535")),
+        ("MEDIUMINT", true) => ("0", Some("16777215")),
+        ("INT" | "INTEGER" | "INT4", true) => ("0", Some("4294967295")),
+        // Past 2^63 the engine's bigint refuses the value itself.
+        ("BIGINT" | "INT8" | "DECIMAL" | "NUMERIC" | "DEC" | "FIXED" | "FLOAT" | "FLOAT4" | "DOUBLE" | "REAL" | "FLOAT8", true) => ("0", None),
+        ("TINYINT", false) if !tokens.get(2).is_some_and(|t| matches!(&t.tok, Tok::Num(n) if n == "1")) => {
+            ("-128", Some("127"))
+        }
+        ("MEDIUMINT", false) => ("-8388608", Some("8388607")),
+        _ => return None,
+    })
+}
+
+/// The CHECKs that keep a column to its type's values, each as `CONSTRAINT
+/// name CHECK (…)`.
+pub(crate) fn type_checks(tokens: &[Token], column: &str) -> Vec<String> {
+    let c = ident_sql(column);
+    let Some(name) = tokens.first().and_then(|t| t.upper()) else { return Vec::new() };
+    let check = |kind: &str, condition: String| vec![format!("CONSTRAINT {} CHECK ({condition})", ident_sql(&check_name(kind, column)))];
+    let members = || -> Vec<Vec<u8>> {
+        let Some(close) = matching_paren(tokens, 1) else { return Vec::new() };
+        split_commas(&tokens[2..close])
+            .iter()
+            .filter_map(|p| match p.as_slice() {
+                [Token { tok: Tok::Str(s), .. }] => Some(s.clone()),
+                _ => None,
+            })
+            .collect()
+    };
+    match name.as_str() {
+        "ENUM" => {
+            let list: Vec<String> = members().iter().map(|m| string_sql(m)).collect();
+            if list.is_empty() { Vec::new() } else { check("mysql_enum__", format!("{c} IN ({})", list.join(", "))) }
+        }
+        "SET" => {
+            // Any of the members, a comma between them, or none at all.
+            let one: Vec<String> = members().iter().map(|m| regex_text(&String::from_utf8_lossy(m))).collect();
+            if one.is_empty() {
+                return Vec::new();
+            }
+            let one = one.join("|");
+            let condition = format!("{c} = '' OR {c} ~ {}", string_sql(format!("^({one})(,({one}))*$").as_bytes()));
+            // Past what a CHECK holds, the column is left unchecked.
+            if condition.len() > crate::core::rql::check::MAX_EXPRESSION_LEN - 16 { Vec::new() } else { check("mysql_set__", condition) }
+        }
+        "BIT" => {
+            let bits = match tokens.get(2).map(|t| &t.tok) {
+                Some(Tok::Num(n)) => n.parse::<u32>().unwrap_or(1),
+                _ => 1,
+            };
+            match bits {
+                0 | 1 => Vec::new(),
+                2..=62 => check("mysql_bit__", format!("{c} >= 0 AND {c} <= {}", (1u64 << bits) - 1)),
+                _ => check("mysql_bit__", format!("{c} >= 0")),
+            }
+        }
+        _ => {
+            let unsigned = tokens.iter().any(|t| t.is_word("UNSIGNED") || t.is_word("ZEROFILL"));
+            match range(tokens, unsigned) {
+                Some((low, Some(high))) => check("mysql_range__", format!("{c} >= {low} AND {c} <= {high}")),
+                Some((low, None)) => check("mysql_range__", format!("{c} >= {low}")),
+                None => Vec::new(),
+            }
+        }
+    }
+}
+
+/// A SET member as a regular expression that matches it alone.
+fn regex_text(member: &str) -> String {
+    let mut out = String::with_capacity(member.len());
+    for ch in member.chars() {
+        if "\\.^$|()[]{}*+?".contains(ch) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Records what a column is declared as, or that the engine's type says it.
+pub(crate) fn record(cx: &mut Cx, table: &str, column: &str, type_tokens: &[Token], pg_type: &str) {
+    let engine = engine_shown(pg_type);
+    let text = mysql_text(type_tokens).filter(|t| *t != engine).map(|t| (t, engine));
+    cx.meta.push(MetaOp::Type(table.to_string(), column.to_lowercase(), text));
+}
+
+/// The statements keeping [`TYPES_TABLE`] in step with a DDL statement.
+pub(crate) fn type_statements(cx: &Cx) -> Vec<String> {
+    let exists = cx.env.database().has_table(TYPES_TABLE);
+    if !exists && !cx.meta.iter().any(|m| matches!(m, MetaOp::Type(_, _, Some(_)))) {
+        return Vec::new();
+    }
+    let lit = |s: &str| string_sql(s.as_bytes());
+    let key = |t: &str, c: &str| lit(&format!("{t}.{c}"));
+    let mut out = Vec::new();
+    if !exists {
+        out.push(format!(
+            "CREATE TABLE IF NOT EXISTS {TYPES_TABLE} (id text PRIMARY KEY, tbl text NOT NULL, col text NOT NULL, decl text NOT NULL, engine text NOT NULL)"
+        ));
+    }
+    for op in &cx.meta {
+        match op {
+            MetaOp::Type(t, c, Some((decl, engine))) => out.push(format!(
+                "INSERT INTO {TYPES_TABLE} (id, tbl, col, decl, engine) VALUES ({}, {}, {}, {}, {}) ON CONFLICT (id) DO UPDATE SET decl = excluded.decl, engine = excluded.engine",
+                key(t, c),
+                lit(t),
+                lit(c),
+                lit(decl),
+                lit(engine)
+            )),
+            // A new column of the name: a table dropped by another front end
+            // may have left its record.
+            MetaOp::Type(t, c, None) | MetaOp::Unset(t, c) if exists => out.push(format!("DELETE FROM {TYPES_TABLE} WHERE id = {}", key(t, c))),
+            MetaOp::DropTable(t) if exists => out.push(format!("DELETE FROM {TYPES_TABLE} WHERE tbl = {}", lit(t))),
+            MetaOp::RenameTable(a, b) if exists => out.push(format!(
+                "UPDATE {TYPES_TABLE} SET tbl = {b}, id = {b} || '.' || col WHERE tbl = {a}",
+                a = lit(a),
+                b = lit(b)
+            )),
+            MetaOp::RenameColumn(t, a, b) if exists => out.push(format!(
+                "UPDATE {TYPES_TABLE} SET col = {}, id = {} WHERE id = {}",
+                lit(b),
+                key(t, b),
+                key(t, a)
+            )),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// `AUTO_INCREMENT = n` of a CREATE or ALTER TABLE, carried among the DDL's
+/// own statements: it needs the column's largest value, which the
+/// connection reads (`Session::set_auto_increment`).
+const COUNTER: &str = "\u{1}auto_increment\u{1}";
+
+pub(crate) fn counter_statement(table: &str, next: u64) -> String {
+    format!("{COUNTER}{next}\u{1}{table}")
+}
+
+pub(crate) fn counter_of(statement: &str) -> Option<(&str, u64)> {
+    let (next, table) = statement.strip_prefix(COUNTER)?.split_once('\u{1}')?;
+    Some((table, next.parse().ok()?))
+}
+
+/// The value of `AUTO_INCREMENT [=] n` among a table's options.
+pub(crate) fn counter_option(options: &[Token]) -> Option<u64> {
+    option_value(options, "AUTO_INCREMENT").and_then(|t| match &t.tok {
+        Tok::Num(n) => n.parse().ok(),
+        _ => None,
+    })
+}
+
+/// The text of `COMMENT [=] '…'` among a table's options.
+pub(crate) fn comment_option(options: &[Token]) -> Option<String> {
+    option_value(options, "COMMENT").and_then(|t| match &t.tok {
+        Tok::Str(s) => Some(String::from_utf8_lossy(s).into_owned()),
+        _ => None,
+    })
+}
+
+fn option_value<'a>(options: &'a [Token], name: &str) -> Option<&'a Token> {
+    let at = options.iter().position(|t| t.is_word(name))? + 1;
+    if options.get(at).is_some_and(|t| t.is_op("=")) { options.get(at + 1) } else { options.get(at) }
+}
+
+/// `COMMENT ON …`, an empty one removing it, as MySQL has no comment and an
+/// empty one alike.
+pub(crate) fn comment_statement(target: &str, text: &str) -> String {
+    if text.is_empty() {
+        format!("COMMENT ON {target} IS NULL")
+    } else {
+        format!("COMMENT ON {target} IS {}", string_sql(text.as_bytes()))
+    }
+}
+
+/// An expression the engine stores (a CHECK, a DEFAULT) in MySQL's words, or
+/// `None` when it has something MySQL has no form of (a `::` cast, a regular
+/// expression, a function of the engine's own).
+pub(crate) fn mysql_expression(text: &str) -> Option<String> {
+    let mode = super::lex::Mode { ansi_quotes: true, pipes_as_concat: false, no_backslash_escapes: true };
+    let tokens = super::lex::lex(text.as_bytes(), mode).ok()?;
+    let mut out = String::new();
+    let mut k = 0;
+    while k < tokens.len() {
+        let t = &tokens[k];
+        if t.space && !out.is_empty() {
+            out.push(' ');
+        }
+        match &t.tok {
+            Tok::Quoted(name) => out.push_str(&format!("`{}`", name.replace('`', "``"))),
+            Tok::Str(s) => out.push_str(&mysql_string(&String::from_utf8_lossy(s))),
+            Tok::Num(n) => out.push_str(n),
+            Tok::Op(o) if ["(", ")", ",", ".", "=", "<", ">", "<=", ">=", "<>", "!=", "+", "-", "*", "/", "%"].contains(&o.as_str()) => {
+                out.push_str(o)
+            }
+            Tok::Word(w) => {
+                let call = tokens.get(k + 1).is_some_and(|p| p.is_op("("));
+                let upper = w.to_ascii_uppercase();
+                if call {
+                    match upper.as_str() {
+                        "GEN_RANDOM_UUID" => out.push_str("uuid"),
+                        "IN" | "AND" | "OR" | "NOT" | "COALESCE" | "UPPER" | "LOWER" | "CHAR_LENGTH" | "LENGTH" | "ABS" | "ROUND"
+                        | "FLOOR" | "CEIL" | "MOD" | "NULLIF" | "TRIM" | "CONCAT" | "NOW" | "WHEN" | "THEN" | "ELSE" | "CASE"
+                        | "LIKE" | "BETWEEN" => out.push_str(w),
+                        _ => return None,
+                    }
+                } else if matches!(upper.as_str(), "ANY" | "ALL" | "ARRAY" | "SIMILAR" | "ILIKE" | "DISTINCT" | "COLLATE" | "OPERATOR") {
+                    return None;
+                } else {
+                    out.push_str(w);
+                }
+            }
+            _ => return None,
+        }
+        k += 1;
+    }
+    Some(out)
+}
+
+/// A string literal as MySQL reads it back.
+pub(crate) fn mysql_string(text: &str) -> String {
+    format!("'{}'", text.replace('\\', "\\\\").replace('\'', "''"))
+}
+
+/// A name between backticks.
+pub(crate) fn mysql_name(name: &str) -> String {
+    format!("`{}`", name.replace('`', "``"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tokens(text: &str) -> Vec<Token> {
+        super::super::lex::lex(text.as_bytes(), Default::default()).unwrap()
+    }
+
+    /// Mutation: dropping an arm of `mysql_text`, which prints the engine's
+    /// type for the declared one.
+    #[test]
+    fn types_print_as_mysql_prints_them() {
+        for (written, shown) in [
+            ("INT(11) UNSIGNED", Some("int unsigned")),
+            ("ENUM('a','it''s')", Some("enum('a','it''s')")),
+            ("SET('x', 'y')", Some("set('x','y')")),
+            ("BIT(8)", Some("bit(8)")),
+            ("BIT", Some("bit(1)")),
+            ("TINYINT(1)", Some("tinyint(1)")),
+            ("TINYINT(4)", Some("tinyint")),
+            ("DATETIME(3)", Some("datetime(3)")),
+            ("DATETIME", None),
+            ("DECIMAL(8)", Some("decimal(8,0)")),
+            ("CHAR(2)", Some("char(2)")),
+        ] {
+            assert_eq!(mysql_text(&tokens(written)).as_deref(), shown, "{written}");
+        }
+    }
+
+    /// Mutations: a range one off, a SET member's metacharacter left bare.
+    #[test]
+    fn types_refuse_what_mysql_refuses() {
+        let checks = |text: &str| type_checks(&tokens(text), "c").join("; ");
+        assert_eq!(checks("INT UNSIGNED"), "CONSTRAINT mysql_range__c CHECK (c >= 0 AND c <= 4294967295)");
+        assert_eq!(checks("TINYINT"), "CONSTRAINT mysql_range__c CHECK (c >= -128 AND c <= 127)");
+        assert_eq!(checks("TINYINT(1)"), "");
+        assert_eq!(checks("INT"), "");
+        assert_eq!(checks("BIT(8)"), "CONSTRAINT mysql_bit__c CHECK (c >= 0 AND c <= 255)");
+        assert_eq!(checks("SET('a.b','c')"), r"CONSTRAINT mysql_set__c CHECK (c = '' OR c ~ '^(a\.b|c)(,(a\.b|c))*$')");
+        assert_eq!(checks("ENUM('a','b')"), "CONSTRAINT mysql_enum__c CHECK (c IN ('a', 'b'))");
+    }
+
+    #[test]
+    fn a_refused_value_has_mysqls_error() {
+        let e = value_error("new row for relation \"t\" violates check constraint \"mysql_range__qty\"").unwrap();
+        assert_eq!((e.code, e.message.as_str()), (1264, "Out of range value for column 'qty' at row 1"));
+        assert_eq!(value_error("… check constraint \"mysql_set__s\"").unwrap().code, 1265);
+        assert!(value_error("… check constraint \"x_pos\"").is_none());
+    }
+
+    /// Mutation: passing a `::` cast through, which no MySQL loads.
+    #[test]
+    fn expressions_are_mysqls_or_left_out() {
+        assert_eq!(mysql_expression("\"Qty\" > 0 AND s <> 'a''b'").as_deref(), Some("`Qty` > 0 AND s <> 'a''b'"));
+        assert_eq!(mysql_expression("gen_random_uuid()").as_deref(), Some("uuid()"));
+        assert_eq!(mysql_expression("(a)::text = 'x'"), None);
+        assert_eq!(mysql_expression("a ~ '^x'"), None);
+        assert_eq!(mysql_expression("my_function(a)"), None);
+    }
+
+    #[test]
+    fn table_options_are_read() {
+        let options = tokens("ENGINE=InnoDB AUTO_INCREMENT=41 COMMENT='the users'");
+        assert_eq!(counter_option(&options), Some(41));
+        assert_eq!(comment_option(&options).as_deref(), Some("the users"));
+        assert_eq!(counter_of(&counter_statement("t", 41)), Some(("t", 41)));
+        assert_eq!(counter_of("SELECT 1"), None);
+    }
+}

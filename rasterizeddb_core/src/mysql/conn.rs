@@ -124,6 +124,9 @@ struct Prepared {
     /// The original text, for statements run as text.
     sql: Vec<u8>,
     params: usize,
+    /// The `?`s of an INSERT's AUTO_INCREMENT column
+    /// (`translate::auto_increment_parameters`).
+    id_params: Vec<usize>,
     param_oids: Vec<u32>,
     /// The engine statement's text, to prepare it again with the types the
     /// client's values carry (`retype_for_numbers`).
@@ -1322,6 +1325,29 @@ impl Session {
         }
     }
 
+    /// `AUTO_INCREMENT = n` of a CREATE or ALTER TABLE: the next id is `n`,
+    /// or one past the largest there is when that is more, as in InnoDB.
+    async fn set_auto_increment(&mut self, table: &str, next: u64) -> Result<(), PgNotice> {
+        let database = self.bridge().database.clone();
+        let Some(column) = translate::auto_increment_column(&database, table) else { return Ok(()) };
+        let lit = |s: &str| crate::sqlcompat::string_sql(s.as_bytes());
+        // `pg_get_serial_sequence` reads its first argument as a name is
+        // written, a quoted one in its quotes.
+        let named = crate::sqlcompat::ident_sql(table);
+        let (_, rows) = self.fetch(&format!("SELECT pg_get_serial_sequence({}, {})", lit(&named), lit(&column))).await?;
+        let Some(Some(sequence)) = rows.first().and_then(|r| r.first()).cloned() else { return Ok(()) };
+        let (_, rows) = self.fetch(&format!("SELECT max({}) FROM {named}", crate::sqlcompat::ident_sql(&column))).await?;
+        let largest = rows
+            .first()
+            .and_then(|r| r.first())
+            .cloned()
+            .flatten()
+            .and_then(|m| m.parse::<i64>().ok())
+            .unwrap_or(0);
+        let next = i64::try_from(next).unwrap_or(i64::MAX).max(largest.saturating_add(1)).max(1);
+        self.silent(&format!("SELECT setval({}, {next}, false)", lit(&sequence))).await.map(|_| ())
+    }
+
         /// Moves `table`'s AUTO_INCREMENT counter past the column's largest
     /// value, after an insert that gave the column values itself: MySQL's
     /// counter does; the engine's sequence would hand out a taken one next.
@@ -1674,6 +1700,13 @@ impl Session {
         // run: the front end's own statements, past the session's guard.
         if !forward.system.is_empty() && !matches!(last, Some(Outcome::Failed(_))) {
             for sql in &forward.system {
+                if let Some((table, next)) = super::declared::counter_of(sql) {
+                    if let Err(notice) = self.set_auto_increment(table, next).await {
+                        last = Some(Outcome::Failed(notice));
+                        break;
+                    }
+                    continue;
+                }
                 if let Err(notice) = self.silent_system(sql).await {
                     last = Some(Outcome::Failed(notice));
                     break;
@@ -3674,6 +3707,7 @@ impl Session {
             kind: Kind::Other,
             sql: sql.to_vec(),
             params,
+            id_params: Vec::new(),
             param_oids: Vec::new(),
             engine_sql: None,
             retyped: 0,
@@ -3711,6 +3745,7 @@ impl Session {
             // translated again at each execute, as MySQL re-prepares.
             let respelled = tokens.iter().any(|t| t.is_op("*"))
                 && tokens.iter().any(|t| t.ident().is_some_and(|i| self.names.contains_key(&i.to_lowercase())));
+            let id_params = if params > 0 { translate::auto_increment_parameters(&tokens, self) } else { Vec::new() };
             let forward = match translate::translate(sql, tokens, self, true) {
                 Ok(f) => f,
                 Err(e) => {
@@ -3719,6 +3754,7 @@ impl Session {
                 }
             };
             prepared.kind = forward.kind.clone();
+            prepared.id_params = id_params;
             if forward.statements.len() == 1
                 && forward.found_rows.is_none()
                 && forward.kind != Kind::Ddl
@@ -3842,8 +3878,17 @@ impl Session {
             }
             return Ok(());
         }
+        // NULL or 0 for the AUTO_INCREMENT column asks for the next id,
+        // which the statement prepared with a value there cannot say.
+        let next_id = prepared.id_params.iter().any(|k| {
+            values.get(*k).is_some_and(|v| match v {
+                None => true,
+                Some(ParamValue::Text(t) | ParamValue::Num(t)) => t.is_empty() || t == "0",
+                Some(ParamValue::Bytes(b)) => b.is_empty() || b == b"0",
+            })
+        });
         match &prepared.engine_name {
-            Some(name) => {
+            Some(name) if !next_id => {
                 let name = name.clone();
                 let params: Vec<(i16, Option<Vec<u8>>)> = values
                     .into_iter()
@@ -3853,6 +3898,12 @@ impl Session {
                         match v {
                             None => (0, None),
                             Some(ParamValue::Bytes(b)) if oid == 17 => (1, Some(b)),
+                            // A binary string for a number: a BIT value.
+                            Some(ParamValue::Bytes(b)) if matches!(oid, 16 | 20 | 21 | 23) => {
+                                let n = translate::number_of_bytes(&b);
+                                let n = n.map(|n| if oid == 16 { u64::from(n != 0) } else { n });
+                                (0, Some(n.map_or(b, |n| n.to_string().into_bytes())))
+                            }
                             Some(ParamValue::Bytes(b)) => (0, Some(b)),
                             Some(ParamValue::Text(t) | ParamValue::Num(t)) => (0, Some(t.into_bytes())),
                         }
@@ -3869,7 +3920,7 @@ impl Session {
                 self.forward(forward, false, Rows::Binary, Some((&name, params)))
                     .await?;
             }
-            None => {
+            _ => {
                 // Run as text with the values in place of the `?`s.
                 let tokens = match lex::lex(&prepared.sql, self.mode()) {
                     Ok(t) => t,
@@ -4252,6 +4303,12 @@ impl Session {
                         match v {
                             None => (0, None),
                             Some(ParamValue::Bytes(b)) if oid == 17 => (1, Some(b)),
+                            // A binary string for a number: a BIT value.
+                            Some(ParamValue::Bytes(b)) if matches!(oid, 16 | 20 | 21 | 23) => {
+                                let n = translate::number_of_bytes(&b);
+                                let n = n.map(|n| if oid == 16 { u64::from(n != 0) } else { n });
+                                (0, Some(n.map_or(b, |n| n.to_string().into_bytes())))
+                            }
                             Some(ParamValue::Bytes(b)) => (0, Some(b)),
                             Some(ParamValue::Text(t) | ParamValue::Num(t)) => (0, Some(t.into_bytes())),
                         }
