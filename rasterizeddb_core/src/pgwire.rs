@@ -133,6 +133,10 @@ mod columnar_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_storage_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+mod columnar_alter_tests;
+#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+mod columnar_compare_tests;
+#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod partition_concurrency_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod wide_numeric_tests;
@@ -13305,6 +13309,17 @@ where
         return Ok(());
     }
 
+    // Another ALTER of one, outside a block, runs in a block of its own: the
+    // rows that wait in its row files are moved into row groups before the
+    // schema changes, and a statement that then failed left the schema
+    // changed and the rows, given back by its rollback, in the old layout,
+    // where their bytes read as made-up values. (In a read-only session it
+    // is refused below as any other.)
+    #[cfg(feature = "columnar")]
+    if state.transaction.is_none() && !state.default_read_only && !unique_index && alters_column_only(database, stmt) {
+        return Box::pin(alter_in_own_block(database, state, stream, stmt)).await;
+    }
+
     // DDL `database::block_ddl` does not cover does not participate in
     // rollback here: what is left of it applied inside this block persists
     // even if the block later aborts. Every
@@ -15566,6 +15581,25 @@ fn insert_arity_refusal_of(database: &Database, sql: &str) -> Option<&'static st
     crate::core::rql::executor::insert_arity_refusal(view.schema(), sql)
 }
 
+/// `message` without the code it leads with (`22012: division by zero`),
+/// when that is `sqlstate`, which the client is given in a field of its own.
+///
+/// Only for text that leaves the server: inside it a message travels alone,
+/// and its code is read back from it ([`sqlstate_for`]). A sharding refusal
+/// (`RDB02`) keeps its code, which the gateway looks for in the message.
+pub(crate) fn without_code<'m>(message: &'m str, sqlstate: &str) -> &'m str {
+    if sqlstate.len() != 5 || sqlstate.starts_with("RDB") {
+        return message;
+    }
+    match message.get(..5) {
+        Some(head) if head.eq_ignore_ascii_case(sqlstate) => match message[5..].strip_prefix(": ") {
+            Some(rest) if !rest.trim().is_empty() => rest,
+            _ => message,
+        },
+        _ => message,
+    }
+}
+
 pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     let raw = message.to_ascii_lowercase();
     // Matched outside quoted text: a message quotes the value or statement
@@ -15599,7 +15633,9 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     for code in [
         "RDB02", "RDB03", "57P03", "0A000", "22003", "42501", "XX000", "55000", "XX001", "42601", "42704", "42P01",
         "42710", "22023", "22021", "42809", "42602", "58030", "22007", "22001", "25001", "08007", "25006",
-        "53100", "3D000",
+        "53100", "3D000", "08P01", "21000", "22008", "22012", "22014", "22P02", "23502", "23503", "23505", "23514",
+        "25P01", "28000", "2BP01", "40001", "42702", "42703", "42803", "42804", "42883", "42939", "42P10", "42P17",
+        "42P20", "53200", "53400", "54000", "54001", "55006", "57014",
     ] {
         if message.get(..code.len()).is_some_and(|head| head.eq_ignore_ascii_case(code))
             && message[code.len()..].starts_with(':')
@@ -16924,6 +16960,84 @@ fn leaves_column_only(database: &Arc<Database>, sql: &str) -> bool {
         matches!(&a.action, crate::core::rql::lexer_alter::AlterAction::SetAccessMethod { kind } if !kind.is_column_only())
             && matches!(database.relation(&a.table_name), Some(crate::core::database::relation::Relation::Plain(t)) if t.schema.special.is_column_only())
     })
+}
+
+/// Whether `sql` is an `ALTER TABLE` that may change the layout of a
+/// column-only table's rows, or makes a table one and then does more to it.
+/// Not one that takes the table off its columns ([`leaves_column_only`]),
+/// which commits a move of its own and is refused in a block; and not one
+/// that only renames.
+#[cfg(feature = "columnar")]
+fn alters_column_only(database: &Arc<Database>, sql: &str) -> bool {
+    use crate::core::rql::lexer_alter::AlterAction;
+    if !crate::core::sql_scan::starts_with_keyword(sql.trim_start(), "ALTER") {
+        return false;
+    }
+    let Ok(actions) = crate::core::rql::lexer_alter::parse_alter_table_actions(sql) else { return false };
+    let Some(first) = actions.first() else { return false };
+    let Some(crate::core::database::relation::Relation::Plain(table)) = database.relation(&first.table_name) else { return false };
+    let only = table.schema.special.is_column_only();
+    drop(table);
+    let becomes = actions.iter().any(|a| matches!(&a.action, AlterAction::SetAccessMethod { kind } if kind.is_column_only()));
+    let leaves = actions.iter().any(|a| matches!(&a.action, AlterAction::SetAccessMethod { kind } if !kind.is_column_only()));
+    let plain = |a: &AlterAction| {
+        matches!(
+            a,
+            AlterAction::RenameTable { .. }
+                | AlterAction::RenameColumn { .. }
+                | AlterAction::RenameConstraint { .. }
+                | AlterAction::RenameIndex { .. }
+                | AlterAction::SetAccessMethod { .. }
+                | AlterAction::NoOp { .. }
+        )
+    };
+    (only || becomes) && !leaves && !actions.iter().all(|a| plain(&a.action))
+}
+
+/// Runs `stmt`, an `ALTER TABLE` of a column-only table, in a block of its
+/// own: its schema and its row files are kept aside (`database::block_ddl`),
+/// so a failure or a crash puts both back as they were.
+#[cfg(feature = "columnar")]
+async fn alter_in_own_block<S>(database: &Arc<Database>, state: &mut SessionState, stream: &mut S, stmt: &str) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    // What it says on its way is said with its own completion.
+    let notices = crate::core::notice::hold();
+    if let Err(e) = view_statements::open_own_block(database, state).await? {
+        drop(notices);
+        return fail_statement(state, stream, sqlstate_for(&e), &e).await;
+    }
+    // (Its names are the tables' own by now: a temporary table's is written.)
+    let ran = Box::pin(view_statements::run_resolved_ddl(database, state, stmt)).await;
+    // The locks it kept go with the block.
+    state.kept_ddl_locks = false;
+    let failure = match &ran {
+        Ok(Ok(_)) => None,
+        Ok(Err(message)) => {
+            let code = state.statement_sqlstate.take().filter(|c| state.statement_failed && c != "XX000");
+            Some((code.unwrap_or_else(|| sqlstate_for(message).to_string()), message.clone()))
+        }
+        Err(e) => Some(("XX000".to_string(), e.to_string())),
+    };
+    let ended = Box::pin(end_own_block(database, state, failure.is_none())).await;
+    let _ = ran?;
+    drop(notices);
+    let failure = failure.or_else(|| ended.err().map(|(code, message)| (code.to_string(), message)));
+    // The caller runs the statement again whole, under the owner it has,
+    // which this block's aborted transaction may be.
+    if state.defer_conflict && matches!(&failure, Some((code, _)) if code == "40001") {
+        if let Some(owner) = crate::core::mvcc::owner::ensure() {
+            crate::core::mvcc::owner::outlive_adopted(owner.owner.id());
+        }
+        state.deferred_conflict = true;
+        state.statement_failed = true;
+        return Ok(());
+    }
+    match failure {
+        None => send_command_complete(stream, "ALTER TABLE").await,
+        Some((code, message)) => fail_statement(state, stream, &code, &message).await,
+    }
 }
 
 /// A committed block's writes go to the other instances, and after them
@@ -21961,6 +22075,9 @@ where
     for notice in crate::core::notice::drain() {
         send_engine_notice(stream, &notice).await?;
     }
+    // A reply another statement reads (`internal_run`) keeps the code in the
+    // message: that statement may pass the message on without its field.
+    let message = if INTERNAL_RUN.try_with(|_| ()).is_ok() { message } else { without_code(message, sqlstate) };
     // A name stored with its spaces stood in for, as the client wrote it.
     let message = crate::core::sql_scan::shown_spaces(message);
     // Each field ends at a NUL: one inside the text ended the message early

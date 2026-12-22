@@ -586,6 +586,12 @@ pub fn value_key(row: &[u8], document: impl Fn(usize) -> bool) -> Option<Vec<u8>
             // (`value_codec::legacy_char_canonical`).
             out.push(DbType::CHAR.to_byte());
             out.extend_from_slice(&crate::core::value_codec::legacy_char_canonical(cell.data));
+        } else if crate::core::pg_types::has_group_key(&cell.column_type) {
+            // `1 day` is `24:00:00`, and `{1.0}` is `{1}`.
+            let key = crate::core::pg_types::group_key(&cell.column_type, cell.data);
+            out.push(cell.column_type.to_byte());
+            out.extend_from_slice(&(key.len() as u32).to_le_bytes());
+            out.extend_from_slice(&key);
         } else {
             out.push(cell.column_type.to_byte());
             out.extend_from_slice(&(cell.data.len() as u32).to_le_bytes());

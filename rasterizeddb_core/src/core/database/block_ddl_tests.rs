@@ -833,3 +833,58 @@ async fn a_blocks_commit_does_not_sync_per_copied_file() {
     assert!(block_leftovers(dir.path()).is_empty(), "left behind: {:?}", block_leftovers(dir.path()));
     shut(db, dir.path());
 }
+
+/// A crash after a column-only table's schema was reloaded with one more
+/// column, before the commit, and a statement that failed there: the rows
+/// that waited in its row files were moved into row groups for it, and come
+/// back in the layout they were written in.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_undone_add_column_gives_a_column_only_tables_rows_back() {
+    for crash in [false, true] {
+        let dir = tempfile::tempdir().expect("dir");
+        let db = Arc::new(open(dir.path()).await);
+        exec(&db, "CREATE TABLE only (id INT, v INT) USING column_only").await.expect("create");
+        for i in 1..=4 {
+            exec(&db, &format!("INSERT INTO only (id, v) VALUES ({i}, {i}0)")).await.expect("insert");
+        }
+        let root = db.transactions.begin();
+        block_ddl(&db, root, &["ALTER TABLE only ADD COLUMN u BIGINT"]).await;
+        assert!(columns(&db, "only").contains(&"u".to_string()));
+        let db = if crash {
+            shut(db, dir.path());
+            Arc::new(open(dir.path()).await)
+        } else {
+            db.block_ddl_abort(root).await;
+            db.abort_transaction(root);
+            db
+        };
+        assert_eq!(columns(&db, "only"), vec!["id".to_string(), "v".to_string()], "crash: {crash}");
+        assert_eq!(ids(&db, "only").await, 4, "crash: {crash}");
+        exec(&db, "ALTER TABLE only ADD COLUMN u BIGINT").await.expect("alter");
+        assert_eq!(count(&db, "SELECT id FROM only WHERE u IS NOT NULL").await, 0, "a made-up value, crash: {crash}");
+        assert_eq!(count(&db, "SELECT id FROM only WHERE v = id * 10").await, 4, "crash: {crash}");
+        shut(db, dir.path());
+    }
+}
+
+/// An `ALTER` no block holds the table for, as a replication peer applies
+/// one: the rows are moved in a transaction of their own first, so its
+/// failure has none to give back in the old layout.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_add_column_outside_a_block_moves_the_waiting_rows_first() {
+    let dir = tempfile::tempdir().expect("dir");
+    let db = Arc::new(open(dir.path()).await);
+    exec(&db, "CREATE TABLE only (id INT, v INT) USING column_only").await.expect("create");
+    for i in 1..=4 {
+        exec(&db, &format!("INSERT INTO only (id, v) VALUES ({i}, {i}0)")).await.expect("insert");
+    }
+    let root = db.transactions.begin();
+    let out = in_block(&db, root, "ALTER TABLE only ADD COLUMN u BIGINT").await;
+    out.expect("alter");
+    db.abort_transaction(root);
+    assert_eq!(count(&db, "SELECT id FROM only").await, 4);
+    assert_eq!(count(&db, "SELECT id FROM only WHERE u IS NOT NULL").await, 0, "a made-up value");
+    shut(db, dir.path());
+}

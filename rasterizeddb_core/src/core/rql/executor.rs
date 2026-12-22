@@ -6467,6 +6467,13 @@ where
     // guard, or, past it, re-file the table under a second name.
     let canonical = database.resolve_key(table_name);
     let table_name = canonical.as_deref().unwrap_or(table_name);
+    // A column-only table made again from its row files would be a row table,
+    // and without the rows in its row groups.
+    if database.schema_view(table_name).is_some_and(|v| v.schema().special.is_column_only()) {
+        return Err(format!(
+            "0A000: rewriting the rows of column-only table \"{table_name}\" is not supported: they are kept by column"
+        ));
+    }
     // A columnar table is rewritten as a plain one, whose files take raw
     // row versions, and is columnar again at the end.
     #[cfg(feature = "columnar")]
@@ -15783,19 +15790,18 @@ async fn insert_from_select(
         return Some(result);
     }
 
-    // A scanned row reports a document, a byte string and an array by their
-    // physical type, which is text, so their stored bytes were written back as
-    // a text literal: copying a JSONB column failed with 22P02. The query's
-    // declared output types say what each value really is.
+    // A scanned row reports every type of varying length (a document, an
+    // array, a range, a bit string, a path, a vector) by its physical type,
+    // which is text, so its stored bytes were written back as a text literal:
+    // copying a JSONB column failed with 22P02, and a range's with a NUL in
+    // the message. The query's declared output types say what each value
+    // really is.
     let declared = {
         let declared = crate::core::rql::cte::declared_item_types(select_sql, database);
         if declared.is_empty() { star_output_types(select_sql, database) } else { declared }
     };
     let erased = |t: &crate::core::db_type::DbType| {
-        matches!(
-            t,
-            crate::core::db_type::DbType::JSONB | crate::core::db_type::DbType::BYTEA | crate::core::db_type::DbType::ARRAY
-        )
+        t.physical() == crate::core::db_type::DbType::STRING && *t != crate::core::db_type::DbType::STRING
     };
     // A `timestamptz` item's literal carries its `+00`, so a text column
     // takes PostgreSQL's text; a `timestamp` column reading it discards the
@@ -15806,6 +15812,10 @@ async fn insert_from_select(
         let mut parts: Vec<String> = Vec::with_capacity(row.columns.len());
         for (at, column) in row.columns.iter().enumerate() {
             let column_type = match declared.get(at).cloned().flatten() {
+                // (Its elements' type is not in its text.)
+                Some(crate::core::db_type::DbType::ARRAYOF(_)) if column.column_type != crate::core::db_type::DbType::NULL => {
+                    crate::core::db_type::DbType::ARRAY
+                }
                 Some(t) if erased(&t) && column.column_type != crate::core::db_type::DbType::NULL => t,
                 _ => column.column_type.clone(),
             };
@@ -15836,6 +15846,8 @@ async fn insert_from_select(
             } else {
                 crate::core::rql::subquery::value_to_literal(&column_type, column.data.into_slice())
             };
+            // (No value of a range, a shape or a vector is without bytes.)
+            let literal = literal.or_else(|| column.data.into_slice().is_empty().then(|| "NULL".to_string()));
             let Some(literal) = literal else {
                 return Some(ddl_error(&format!(
                     "INSERT … SELECT returned a {} value that cannot be written",
@@ -22503,6 +22515,51 @@ async fn set_access_method(
     }
 }
 
+/// Moves the rows that wait in the row files of column-only `table` into its
+/// row groups, before its schema alone is given another column: a row
+/// written before is misread under the longer layout.
+///
+/// The move belongs to `tx` while a block holds the table's files aside
+/// (`database::block_ddl`), since a failure puts rows and schema back
+/// together. Where nothing holds them (a statement a replication peer sent,
+/// which runs in no block), the schema would stay changed while the moved
+/// rows came back to life in the old layout: there the move commits first,
+/// by itself, and a failure afterwards has no row to misread.
+///
+/// The table is then marked: a snapshot taken before this would find the
+/// moved rows in the row files, dead to every later one but not to it, and
+/// read them under the new layout. It is refused with 40001 instead
+/// (`store::note_relaid`).
+#[cfg(feature = "columnar")]
+async fn move_ahead_of_layout(
+    database: &Arc<Database>,
+    name: &str,
+    table: &crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>,
+    tx: TxId,
+) -> Result<(), String> {
+    let held = database.block_holds_rows(name);
+    if !held {
+        Box::pin(crate::pgwire::declared_partition_statements::analytics::move_waiting(database, name))
+            .await
+            .map_err(|(_, e)| e)?;
+    }
+    // (After such a move, what is left is what `tx` itself wrote.)
+    crate::core::columnar::store::move_waiting(table, tx).await.map_err(|e| e.to_string())?;
+    // Also when no row was moved now: the row files keep the rows moved
+    // before until they are compacted.
+    let key = crate::core::columnar::store::relaid_key(table);
+    if held {
+        database.block_relaid(name, &key, tx);
+    } else {
+        // Nothing takes the new layout back here, whatever becomes of `tx`:
+        // marked with a transaction that has committed.
+        let marked = database.transactions.begin();
+        database.transactions.commit(marked);
+        crate::core::columnar::store::note_relaid(&key, marked);
+    }
+    Ok(())
+}
+
 async fn execute_alter_table_action(
     plan: crate::core::rql::lexer_alter::AlterTable,
     database: &Arc<Database>,
@@ -22535,8 +22592,8 @@ async fn execute_alter_table_action(
         // of its row files carries: a column is added to its schema alone
         // (a group without it reads NULL), after the few rows that wait in
         // the row files are moved into groups, as this transaction.
-        // (In a shard's Raft group its rows stay in the row files, which
-        // take the column as any table's do.)
+        // (In a shard's Raft group its rows stay in the row files, whose
+        // rewrite is refused while there are any: `rewrite_rows`.)
         #[cfg(all(feature = "columnar", feature = "sharding_raft"))]
         let in_groups = !crate::core::shard::capture::active();
         #[cfg(all(feature = "columnar", not(feature = "sharding_raft")))]
@@ -22548,7 +22605,14 @@ async fn execute_alter_table_action(
             {
                 return ddl_error("0A000: a JSON column is not supported on a column-only table");
             }
-            if let Err(e) = crate::core::columnar::store::move_waiting(&table, tx).await {
+            // A column that is there already changes nothing below.
+            let new = match &plan.action {
+                AlterAction::AddColumn { name, .. } => {
+                    !table.schema.fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name))
+                }
+                _ => true,
+            };
+            if new && let Err(e) = Box::pin(move_ahead_of_layout(database, &plan.table_name, &table, tx)).await {
                 return ddl_error(&format!("the rows waiting in \"{}\" could not be moved into its row groups: {e}", plan.table_name));
             }
             0
@@ -30128,10 +30192,13 @@ async fn execute_with_need_inner(
             // keys whose referencing rows are dealt with and the rows the scan
             // deletes must be the same rows. See `keys_about_to_be_deleted`.
             // Or the one its reads took, when it read first (a subquery).
+            // (Never put off to the write lock for a column-only table: its
+            // row groups and its row files are read one after the other.)
             let referenced = !referencing_keys(&database, &table_name).is_empty();
+            let put_off = !referenced && !table.schema.special.is_column_only();
             let self_references: Vec<SelfReference>;
             let statement_visibility = statement_snapshot_for(depth, || {
-                if referenced { table.statement_visibility(tx) } else { table.statement_visibility_deferred(tx) }
+                if put_off { table.statement_visibility_deferred(tx) } else { table.statement_visibility(tx) }
             })
             .or_else(|| referenced.then(|| table.visibility_for(tx)));
             match match statement_visibility.as_ref().filter(|_| referenced) {
@@ -31431,6 +31498,13 @@ async fn execute_query_rows_body(
         .filter(|f| !f.is_deleted && f.db_type == crate::core::db_type::DbType::JSONB)
         .map(|f| f.write_order)
         .collect();
+    // And the stored arrays, intervals and ranges, for the same reason.
+    let value_keyed: Vec<(u64, &crate::core::db_type::DbType)> = schema
+        .fields
+        .iter()
+        .filter(|f| distinct && !f.is_deleted && crate::core::pg_types::has_group_key(&f.db_type))
+        .map(|f| (f.write_order, &f.db_type))
+        .collect();
 
     // Only NULL retyping and trimming to do to a plain table's rows: the
     // scan is told, and writes them so (`row::shaped`). Every other step
@@ -31990,6 +32064,20 @@ async fn execute_query_rows_body(
                                         );
                                         continue;
                                     }
+                                    // An interval, an array or a range
+                                    // by its value: `1 day` is `24:00:00`.
+                                    let computed = value_slots.iter().any(|(p, ..)| *p == position);
+                                    let declared = value_keyed
+                                        .iter()
+                                        .find(|(id, _)| !computed && *id == u64::from(c.schema_id))
+                                        .map_or(&c.column_type, |(_, t)| *t);
+                                    if !is_null && crate::core::pg_types::has_group_key(declared) {
+                                        let value = crate::core::pg_types::group_key(declared, c.data.into_slice());
+                                        key.push(u8::MAX - 2);
+                                        key.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                                        key.extend_from_slice(&value);
+                                        continue;
+                                    }
                                     // A legacy `CHAR` by its one stored
                                     // form: an older build's `'a '` and
                                     // `'a'` cells are one value, as
@@ -32086,6 +32174,15 @@ async fn execute_query_rows_body(
                                             &row,
                                             slot_schema,
                                         ) {
+                                            // (By its value where bytes do not say it.)
+                                            Ok(crate::core::rql::expr::Value::Data { bytes, db_type })
+                                                if crate::core::pg_types::has_group_key(&db_type) =>
+                                            {
+                                                let value = crate::core::pg_types::group_key(&db_type, &bytes);
+                                                key.push(1);
+                                                key.extend_from_slice(&(value.len() as u32).to_le_bytes());
+                                                key.extend_from_slice(&value);
+                                            }
                                             Ok(value) => {
                                                 key.extend_from_slice(format!("{value:?}").as_bytes());
                                                 key.push(0);
@@ -32954,6 +33051,29 @@ mod fold_parts_tests {
         }
         assert_eq!(total, 250_003);
         assert_eq!(fold_parts(&bytes[..1000]).len(), 1);
+    }
+}
+
+#[cfg(all(test, feature = "columnar"))]
+mod column_only_rewrite_tests {
+    use super::*;
+
+    /// The way an `ADD COLUMN` takes in a shard's Raft group: it made the
+    /// table a row table.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_column_only_tables_rows_are_not_rewritten() {
+        let db = crate::replication::test_support::in_memory_database().await;
+        for sql in ["CREATE TABLE co (id INT, v INT) USING column_only", "INSERT INTO co (id, v) VALUES (1, 10)"] {
+            let purpose = recognize_query_purpose(sql).expect("parses");
+            let out = execute_with_sync(purpose, db.clone(), true).await;
+            assert_ne!(out.first(), Some(&3), "{sql}: {}", String::from_utf8_lossy(&out[1..]));
+        }
+        let tx = db.transactions.begin();
+        let refused = rewrite_rows(&db, "co", tx, |_, versions| Ok(versions)).await.expect_err("refused");
+        db.transactions.abort(tx);
+        assert!(refused.starts_with("0A000: "), "{refused}");
+        let kept = db.schema_view("co").is_some_and(|v| v.schema().special.is_column_only());
+        assert!(kept, "the table keeps its kind");
     }
 }
 

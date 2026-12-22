@@ -3470,6 +3470,9 @@ impl Database {
         if let Some(relation) = self.relation(old_name) {
             crate::core::ledger_hooks::admit_io(relation.schema(), crate::core::ledger_hooks::WriteKind::Alter("RENAME"))?;
         }
+        // The name a column-only table's changed layout is marked under.
+        #[cfg(feature = "columnar")]
+        let marked_as = self.relaid_key(old_name);
         // §7: under ACCESS EXCLUSIVE on both names, taken in name order by
         // the statement before anything here ran.
         debug_assert!(
@@ -3731,11 +3734,27 @@ impl Database {
         drop(table);
         self.take_table(old_name);
         self.open_renamed_table(new_name).await;
+        // The mark goes with the table: a snapshot older than its last
+        // `ADD COLUMN` is refused under the new name too.
+        #[cfg(feature = "columnar")]
+        if let (Some(from), Some(to)) = (marked_as, self.relaid_key(new_name)) {
+            crate::core::columnar::store::move_relaid(&from, &to);
+        }
 
         info!("Renamed table {} to {}", old_name, new_name);
         Ok(())
         })
         .await
+    }
+
+    /// What a plain table's changed layout is marked under
+    /// (`columnar::store::note_relaid`).
+    #[cfg(feature = "columnar")]
+    fn relaid_key(&self, table: &str) -> Option<String> {
+        match self.relation(table)? {
+            relation::Relation::Plain(table) => Some(crate::core::columnar::store::relaid_key(&table)),
+            relation::Relation::Partitioned(_) => None,
+        }
     }
 
     /// A rename's test points: the power-loss failpoint `test.rename.<label>`,
@@ -7904,6 +7923,9 @@ fn with_sqlstate(mut answer: Vec<u8>) -> Vec<u8> {
         return answer;
     }
     let code = crate::pgwire::sqlstate_of_message(message);
+    // Said once, at the end: not in front of the message too.
+    let led = message.len() - crate::pgwire::without_code(message, code).len();
+    answer.drain(at + 1..at + 1 + led);
     answer.extend_from_slice(format!(" (SQLSTATE {code})").as_bytes());
     answer
 }
