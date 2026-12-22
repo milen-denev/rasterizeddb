@@ -1297,7 +1297,13 @@ impl ConcurrentProcessor {
         // Bounded MPMC channel for batch dispatch. Capacity = n_workers gives
         // natural backpressure: the iterator stops reading ahead when every
         // worker has a batch in-hand.
-        let (work_tx, work_rx) = kanal::bounded_async::<Vec<RowPointer>>(n_workers);
+        //
+        // `async_channel`, not `kanal`, whose waiting send keeps the waker of
+        // its first poll (0.1.1): a scan polled again from another task or
+        // another branch of a `select!` (a multiplexed native connection
+        // when a second statement arrives, or its client leaves) was never
+        // woken again, and held its table's lock for good.
+        let (work_tx, work_rx) = async_channel::bounded::<Vec<RowPointer>>(n_workers);
 
         // Deferring the payload only makes sense when rows are being produced
         // and something is throwing most of them away. Bytes mode never sorts,
