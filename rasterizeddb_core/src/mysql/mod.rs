@@ -32,6 +32,7 @@ pub(crate) mod packet;
 pub(crate) mod results;
 pub(crate) mod routine;
 pub(crate) mod translate;
+pub(crate) mod typed;
 
 use std::collections::HashMap;
 use std::io;

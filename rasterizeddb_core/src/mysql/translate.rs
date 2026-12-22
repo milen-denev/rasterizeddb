@@ -2012,6 +2012,7 @@ fn split_alias(item: &[Token]) -> (Vec<Token>, Option<String>) {
                 | Tok::Str(_)
                 | Tok::SysVar(_)
                 | Tok::UserVar(_)
+                | Tok::Raw(_)
         ) || before.is_op(")");
         let implicit = match &last.tok {
             Tok::Quoted(_) | Tok::Str(_) => true,
@@ -4466,6 +4467,62 @@ fn having_as_filter(tokens: Vec<Token>) -> Vec<Token> {
     out
 }
 
+/// The tables a statement names (`FROM`, `JOIN`, `UPDATE`), each under the
+/// label its columns are qualified with.
+pub(super) fn statement_relations(tokens: &[Token], env: &dyn Env) -> Vec<(String, String)> {
+    // label -> table, from every FROM / JOIN / UPDATE item.
+    //
+    // A comma starts a relation only inside a FROM (or UPDATE) list, tracked
+    // per parenthesis depth. Every name looked up that is not a table costs
+    // a case-folding scan of the whole table map (`Database::folded_key`),
+    // and the select list's commas (`SELECT id, name, qty FROM t`) made that
+    // three scans a statement: +35% server instructions on a text-protocol
+    // point SELECT.
+    let mut relations: Vec<(String, String)> = Vec::new();
+    let mut in_list: Vec<bool> = vec![false];
+    for (i, t) in tokens.iter().enumerate() {
+        if t.is_op("(") {
+            in_list.push(false);
+            continue;
+        }
+        if t.is_op(")") {
+            if in_list.len() > 1 {
+                in_list.pop();
+            }
+            continue;
+        }
+        let starts = t.is_word("FROM") || t.is_word("JOIN") || t.is_word("UPDATE");
+        if starts {
+            *in_list.last_mut().expect("never empty") = true;
+        } else if ["SELECT", "WHERE", "ON", "USING", "SET", "GROUP", "ORDER", "HAVING", "LIMIT", "UNION", "FOR", "WINDOW", "INTO", "VALUES"]
+            .iter()
+            .any(|k| t.is_word(k))
+        {
+            *in_list.last_mut().expect("never empty") = false;
+        }
+        let comma = t.is_op(",") && *in_list.last().expect("never empty");
+        if !(starts || comma) {
+            continue;
+        }
+        let Some((table, after)) = table_name_at(tokens, i + 1) else { continue };
+        if env.database().schema_view(&table).is_none() {
+            continue;
+        }
+        let mut a = after;
+        if tokens.get(a).is_some_and(|t| t.is_word("AS")) {
+            a += 1;
+        }
+        let label = tokens
+            .get(a)
+            .and_then(|t| t.ident())
+            .filter(|w| !["WHERE", "ON", "JOIN", "LEFT", "RIGHT", "INNER", "CROSS", "SET", "GROUP", "ORDER", "LIMIT", "USING", "STRAIGHT_JOIN", "NATURAL", "HAVING", "UNION", "FOR"].iter().any(|k| w.eq_ignore_ascii_case(k)))
+            .map(str::to_lowercase)
+            .unwrap_or_else(|| table.clone());
+        relations.push((label, table));
+    }
+    relations
+}
+
 /// A string column compared with a number, or with a numeric column, as
 /// MySQL compares them: as numbers, the string read as its leading number
 /// (`rdb_mysql_number`). Nextcloud's systemtag cleanup joins
@@ -4503,56 +4560,7 @@ fn string_number_comparisons(tokens: Vec<Token>, env: &dyn Env) -> Vec<Token> {
     if !tokens.iter().enumerate().any(|(k, t)| COMPARE.iter().any(|c| t.is_op(c)) || arithmetic_at(k) || aggregate_at(k)) {
         return tokens;
     }
-    // label -> table, from every FROM / JOIN / UPDATE item.
-    //
-    // A comma starts a relation only inside a FROM (or UPDATE) list, tracked
-    // per parenthesis depth. Every name looked up that is not a table costs
-    // a case-folding scan of the whole table map (`Database::folded_key`),
-    // and the select list's commas (`SELECT id, name, qty FROM t`) made that
-    // three scans a statement: +35% server instructions on a text-protocol
-    // point SELECT.
-    let mut relations: Vec<(String, String)> = Vec::new();
-    let mut in_list: Vec<bool> = vec![false];
-    for (i, t) in tokens.iter().enumerate() {
-        if t.is_op("(") {
-            in_list.push(false);
-            continue;
-        }
-        if t.is_op(")") {
-            if in_list.len() > 1 {
-                in_list.pop();
-            }
-            continue;
-        }
-        let starts = t.is_word("FROM") || t.is_word("JOIN") || t.is_word("UPDATE");
-        if starts {
-            *in_list.last_mut().expect("never empty") = true;
-        } else if ["SELECT", "WHERE", "ON", "USING", "SET", "GROUP", "ORDER", "HAVING", "LIMIT", "UNION", "FOR", "WINDOW", "INTO", "VALUES"]
-            .iter()
-            .any(|k| t.is_word(k))
-        {
-            *in_list.last_mut().expect("never empty") = false;
-        }
-        let comma = t.is_op(",") && *in_list.last().expect("never empty");
-        if !(starts || comma) {
-            continue;
-        }
-        let Some((table, after)) = table_name_at(&tokens, i + 1) else { continue };
-        if env.database().schema_view(&table).is_none() {
-            continue;
-        }
-        let mut a = after;
-        if tokens.get(a).is_some_and(|t| t.is_word("AS")) {
-            a += 1;
-        }
-        let label = tokens
-            .get(a)
-            .and_then(|t| t.ident())
-            .filter(|w| !["WHERE", "ON", "JOIN", "LEFT", "RIGHT", "INNER", "CROSS", "SET", "GROUP", "ORDER", "LIMIT", "USING", "STRAIGHT_JOIN", "NATURAL", "HAVING", "UNION", "FOR"].iter().any(|k| w.eq_ignore_ascii_case(k)))
-            .map(str::to_lowercase)
-            .unwrap_or_else(|| table.clone());
-        relations.push((label, table));
-    }
+    let relations = statement_relations(&tokens, env);
     if relations.is_empty() {
         return tokens;
     }
@@ -5279,6 +5287,7 @@ pub(crate) fn translate(
     let tokens = aggregate_order_dropped(tokens);
     let tokens = with_mysql_table_columns(tokens);
     let tokens = with_mysql_catalog_views(tokens, env);
+    let tokens = super::typed::typed_expressions(tokens, env);
     let tokens = string_number_comparisons(tokens, env);
     let tokens = signed_numbers(tokens);
     let tokens = mysql_null_order(tokens);
@@ -5807,6 +5816,46 @@ mod tests {
             tr(&e, "DELETE a FROM a JOIN b ON a.id = b.id WHERE b.z = 1"),
             "DELETE FROM a USING b WHERE (a.id = b.id) AND (b.z = 1)"
         );
+    }
+
+    /// Expressions read by their column's type (`typed`). Mutations: BETWEEN's
+    /// AND taken for a condition's, the function's text kept over a BLOB, a
+    /// TINYINT(1) left a boolean among values.
+    #[test]
+    fn expressions_follow_their_columns_types() {
+        let e = env();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let sql = "CREATE TABLE ty (id INT PRIMARY KEY, n INT, b BYTEA, ok BOOLEAN, s TEXT, d DATE, dt TIMESTAMP, tz TIMESTAMPTZ, amt NUMERIC(8,2))";
+        let purpose = crate::core::rql::lexer_s1::recognize_query_purpose(sql).unwrap();
+        let reply = rt.block_on(crate::core::rql::executor::execute(purpose, e.database.clone()));
+        assert_ne!(reply.first(), Some(&3), "{}", String::from_utf8_lossy(&reply));
+        for (sql, part) in [
+            ("SELECT id FROM ty WHERE TRUE", "WHERE (1 = 1)"),
+            ("SELECT id FROM ty WHERE 1", "WHERE (1 = 1)"),
+            ("SELECT id FROM ty WHERE (0) OR id = 1", "WHERE ((1 = 0)) OR id = 1"),
+            ("SELECT id FROM ty WHERE id BETWEEN 1 AND 5", "BETWEEN 1 AND 5"),
+            ("SELECT id FROM ty WHERE id BETWEEN 1 AND 5 AND 1", "BETWEEN 1 AND 5 AND (1 = 1)"),
+            ("SELECT id FROM ty WHERE id IN (1)", "id IN (1)"),
+            ("SELECT id FROM ty WHERE n AND ok", "WHERE (n <> 0) AND ok"),
+            ("SELECT id FROM ty WHERE ok = TRUE", "WHERE ok = 1"),
+            ("SELECT id FROM ty WHERE ok IS NOT TRUE", "ok IS NOT TRUE"),
+            ("SELECT CASE n WHEN 1 THEN 'a' END x FROM ty", "WHEN 1 THEN"),
+            ("DELETE FROM ty WHERE 1", "WHERE (1 = 1)"),
+            ("SELECT HEX(b) FROM ty", "upper(encode(b, 'hex')) AS \"HEX(b)\""),
+            ("SELECT HEX(t.n) x FROM ty t", "upper(to_hex(t.n::bigint)) AS \"x\""),
+            ("SELECT LEFT(b, 2) x FROM ty", "substr(b, 1,  2 )"),
+            ("SELECT CONCAT(ok, 'x') y FROM ty", "CONCAT((ok::int), 'x')"),
+            ("SELECT IFNULL(ok, 5) y FROM ty", "coalesce((ok::int), 5)"),
+            ("SELECT IF(ok, 1, 2) y FROM ty", "WHEN ok THEN 1"),
+            ("SELECT id FROM ty WHERE d LIKE '2026%'", "(d::text) LIKE"),
+            ("SELECT id FROM ty WHERE ty.amt NOT LIKE '1%'", "(ty.amt::text) NOT LIKE"),
+            ("SELECT id FROM ty WHERE dt LIKE '2026%'", "(dt::text) LIKE"),
+            ("SELECT id FROM ty WHERE tz LIKE '2026%'", "to_char(tz, 'YYYY-MM-DD HH24:MI:SS') LIKE"),
+            ("SELECT id FROM ty WHERE s LIKE 'a%'", "WHERE s LIKE 'a%'"),
+        ] {
+            let got = tr(&e, sql);
+            assert!(got.contains(part), "{sql}: {got}");
+        }
     }
 
     /// The next id for NULL and 0 in the AUTO_INCREMENT column, a dump's BIT
