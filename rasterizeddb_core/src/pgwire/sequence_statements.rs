@@ -363,6 +363,10 @@ fn fold_serial_sequence(database: &Database, explicit: &[SequenceDef], stmt: &st
             Some(seq) => out.push_str(&format!("'public.{}'", seq.replace('\'', "''"))),
             None => out.push_str("NULL"),
         }
+        // The column is named for the function, as PostgreSQL's is.
+        if crate::core::sql_scan::whole_select_item(stmt, at, close + 1) {
+            out.push_str(" AS pg_get_serial_sequence");
+        }
         cursor = close + 1;
         from = cursor;
     }

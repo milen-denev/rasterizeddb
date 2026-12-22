@@ -184,7 +184,9 @@ impl SessionState {
     /// without its `SET LOCAL`s.
     pub(super) fn settle_block_settings(&mut self, t: &SessionTransaction) {
         let Some(undo) = t.settings.as_deref() else { return };
-        if t.failed {
+        // Over the native protocol a setting ends with the block that made it
+        // (`native_session`): its connections are pooled by the block.
+        if t.failed || (self.native && !t.implicit && !self.settings_scope) {
             self.put_back_settings(undo.before.clone());
         } else if self.settings_scope {
             // The block a statement opened for itself: a `SET LOCAL` lasts

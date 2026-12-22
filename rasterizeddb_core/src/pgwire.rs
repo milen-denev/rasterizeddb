@@ -58,6 +58,7 @@ mod session_values;
 mod set_config;
 mod advisory;
 mod signal;
+mod called_values;
 mod pg_dump;
 mod sql_prepare;
 mod policy_paths;
@@ -4414,6 +4415,10 @@ struct StatementInfo {
     /// stale use answers with a `RowDescription` (slice B8b; see
     /// [`ShapeChangeMode::Auto`]).
     shape_refused: bool,
+    /// The last `Describe` answered `NoData` for a statement that gives rows,
+    /// because it could not be described: its rows are not sent
+    /// ([`run_undescribed`]).
+    undescribed: bool,
     /// Remembered `Describe` answers, at most one per kind. See
     /// [`DescribeCacheEntry`].
     describe_cache: Vec<DescribeCacheEntry>,
@@ -4704,6 +4709,7 @@ where
         StatementInfo {
             described: None,
             shape_refused: false,
+            undescribed: false,
             // Shared with every other session that prepared the same text.
             sql: statement_intern::sql(&query),
             param_oids,
@@ -5038,6 +5044,7 @@ where
     let description = description_now(database, state, &stmt_name, kind, &sql, &bound, generation).await?;
 
     // Try to produce RowDescription for SELECT; otherwise NoData.
+    let unknown = description.is_none();
     if let Some((fields, true)) = description {
         if let Some(info) = state.statements.get_mut(&stmt_name) {
             // Remembered so a later `Execute` can tell whether the shape the
@@ -5048,12 +5055,65 @@ where
                 fields: fields.clone(),
             });
             info.shape_refused = false;
+            info.undescribed = false;
         }
         describing(database, &sql, send_row_description(stream, &fields, &result_formats)).await?;
         return Ok(());
     }
 
+    if let Some(info) = state.statements.get_mut(&stmt_name) {
+        info.undescribed = unknown && expects_rows(&sql);
+    }
     send_message(stream, b'n', &[]).await
+}
+
+/// Whether `query` answers with rows, by what it is: a query, or a write
+/// with a `RETURNING`. A `WITH` says nothing of it, so what follows its CTEs
+/// is asked.
+fn expects_rows(query: &str) -> bool {
+    let effective = match crate::core::rql::cte::split_with(query.trim()) {
+        Ok(Some((_, outer))) => outer,
+        _ => query.trim().to_string(),
+    };
+    let first = crate::core::sql_scan::after_leading_comments(effective.trim_start());
+    ["SELECT", "WITH", "VALUES"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(first, w))
+        || crate::core::rql::lexer_ir::returning_split(&effective).is_some()
+}
+
+/// Runs a statement its `Describe` could not describe. Rows without a
+/// description break the client that reads them (node-pg, pgjdbc), so one
+/// that has any is an error, and undone; one that fails says why, and one
+/// without rows is answered as described.
+async fn run_undescribed<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    query: &str,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if state.transaction.is_none() && opens_an_implicit_block(query) {
+        open_implicit_block(database, state);
+    }
+    let mut capture = CaptureWrites { inner: &mut *stream, out: Vec::new() };
+    execute_recorded(database, state, &mut capture, query, &[], true, None).await?;
+    let out = capture.out;
+    let mut at = 0;
+    while let Some(&[a, b, c, d]) = out.get(at + 1..at + 5) {
+        if out[at] == b'D' {
+            return fail_statement(
+                state,
+                stream,
+                "0A000",
+                "the result columns of this statement could not be described before it ran, so its rows cannot be \
+                 sent: send it as a simple query, or give its columns a cast",
+            )
+            .await;
+        }
+        at += 1 + (u32::from_be_bytes([a, b, c, d]) as usize).max(4);
+    }
+    stream.write_all(&out).await
 }
 
 /// What a `Describe` of `kind` answers for `stmt_name` at schema generation
@@ -5145,26 +5205,7 @@ async fn description_with(
         // Nothing to describe: the reply is `NoData` whatever the tables hold.
         None if value_free == Some(ValueFreeShape::NoRows) => None,
         None => {
-            // The session's values as it runs them (`session_values`); one
-            // that fails is left for `Execute` to report.
-            let acl = match session_values::names_privilege_function(query) {
-                true => crate::core::rql::privileges::load_shared(database, state.current_tx()).await.ok(),
-                false => None,
-            };
-            let with_session = session_rewrite(state, query, acl.as_deref().map(Vec::as_slice), database).ok().flatten();
-            let query = with_session.as_deref().unwrap_or(query);
-            // `EXECUTE p(…)` is described as the statement it runs.
-            let bound = match sql_prepare::parse(query) {
-                Some(Ok(sql_prepare::SqlPrepare::Execute { name, args })) => state
-                    .sql_prepared
-                    .get(&name)
-                    .and_then(|p| sql_prepare::bind(&name, p, &args).ok()),
-                _ => None,
-            };
-            let query = bound.as_deref().unwrap_or(query);
-            // A temporary table is described under its real name, as it runs.
-            let temp_rewritten = temp_tables::rewrite(&state.temp_tables, query);
-            describe_for_wire(database, temp_rewritten.as_deref().unwrap_or(query))
+            describe_in_session(database, state, query)
                 .await?
                 .map(|(fields, is_select)| (statement_intern::fields(&fields), is_select))
         }
@@ -5189,6 +5230,35 @@ async fn description_with(
         }
     }
     Ok(description)
+}
+
+/// [`describe_for_wire`] of `query` as `state`'s session runs it: its
+/// values, its prepared statements and its temporary tables.
+async fn describe_in_session(
+    database: &Arc<Database>,
+    state: &SessionState,
+    query: &str,
+) -> io::Result<Option<(Vec<(String, DbType)>, bool)>> {
+    // The session's values as it runs them (`session_values`); one that
+    // fails is left for `Execute` to report.
+    let acl = match session_values::names_privilege_function(query) {
+        true => crate::core::rql::privileges::load_shared(database, state.current_tx()).await.ok(),
+        false => None,
+    };
+    let with_session = session_rewrite(state, query, acl.as_deref().map(Vec::as_slice), database).ok().flatten();
+    let query = with_session.as_deref().unwrap_or(query);
+    // `EXECUTE p(…)` is described as the statement it runs.
+    let bound = match sql_prepare::parse(query) {
+        Some(Ok(sql_prepare::SqlPrepare::Execute { name, args })) => state
+            .sql_prepared
+            .get(&name)
+            .and_then(|p| sql_prepare::bind(&name, p, &args).ok()),
+        _ => None,
+    };
+    let query = bound.as_deref().unwrap_or(query);
+    // A temporary table is described under its real name, as it runs.
+    let temp_rewritten = temp_tables::rewrite(&state.temp_tables, query);
+    describe_for_wire(database, temp_rewritten.as_deref().unwrap_or(query)).await
 }
 
 /// A `SELECT` over a join ending in `FOR UPDATE | FOR NO KEY UPDATE | FOR
@@ -5951,22 +6021,8 @@ async fn describe_for_wire(
         // A statement that returns no rows is *correctly* described as
         // returning none — an `UPDATE` or `DELETE` without `RETURNING` is not a
         // fault, and warning about those buried the real cases in noise.
-        // A `WITH` prefix says nothing about whether rows come back: the CTEs
-        // feed a statement that may equally be a `DELETE … USING`, which
-        // returns none without a `RETURNING`. Judged on what the CTEs
-        // introduce, so a data-modifying statement wrapped in a `WITH` is not
-        // reported as an undescribable query once a second by a poller that is
-        // working correctly. Noise here is not free — it is what buries the
-        // cases that are real faults.
-        let effective = match crate::core::rql::cte::split_with(query.trim()) {
-            Ok(Some((_, outer))) => outer,
-            _ => query.trim().to_string(),
-        };
-        let upper = effective.trim_start().to_ascii_uppercase();
-        let expects_rows = upper.starts_with("SELECT")
-            || upper.starts_with("WITH")
-            || crate::core::rql::lexer_ir::returning_split(&effective).is_some();
-        if expects_rows {
+        // Noise here is not free: it is what buries the real cases.
+        if expects_rows(query) {
             // Named rather than silently answered with `NoData`: a driver that
             // caches a statement's column list caches *no columns*, and every
             // later read of it comes back with the right values under no
@@ -5974,7 +6030,7 @@ async fn describe_for_wire(
             // every field is null, naming nothing.
             log::warn!(
                 "Could not describe the columns of a prepared statement; \
-                 the client will see it as returning none: {}",
+                 its rows, if any, will be refused: {}",
                 crate::core::redact::for_log(query.trim())
             );
         }
@@ -6153,6 +6209,10 @@ where
         .trim_start()
         .get(..4)
         .is_some_and(|w| w.eq_ignore_ascii_case("COPY"));
+    if !is_copy && state.statements.get(&stmt_name).is_some_and(|info| info.undescribed) {
+        let untyped = crate::pg_params::untyped_number_texts(&params);
+        return crate::core::value_codec::with_untyped_params(untyped, Box::pin(run_undescribed(database, state, stream, &query))).await;
+    }
     if max_rows <= 0 || is_copy {
         // A prepared `SELECT` may run from its cached parse, a fresh
         // description included: a client that never describes again gets one
@@ -6890,6 +6950,10 @@ pub(crate) async fn describe_query(
     }
     // `pg_cancel_backend(…)`: a boolean, and nothing is signalled.
     if let Some(answer) = signal::described(stmt) {
+        return Box::pin(describe_query(database, &answer)).await;
+    }
+    // `pg_get_viewdef(…)`, `pg_relation_size(…)`: what they answer with.
+    if let Some(answer) = called_values::described(stmt) {
         return Box::pin(describe_query(database, &answer)).await;
     }
     // The text-only passes `rewrite_statement_text` opens with, so what is
@@ -7965,9 +8029,9 @@ async fn describe_resolved(
         )));
     }
 
-    // `EXPLAIN` answers one text column; `pg_notify`'s void is one too.
-    if let Some(Ok(_)) = explain::parse_explain(stmt) {
-        return Ok(Some((vec![("QUERY PLAN".to_string(), DbType::STRING)], true)));
+    // `EXPLAIN` answers one column; `pg_notify`'s void is one too.
+    if let Some(Ok(explain)) = explain::parse_explain(stmt) {
+        return Ok(Some((vec![("QUERY PLAN".to_string(), explain.format.column_type())], true)));
     }
     if stmt.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT"))
         && let Some(Ok(_)) = notify::parse_notify_statement(stmt)

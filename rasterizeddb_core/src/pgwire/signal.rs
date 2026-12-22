@@ -139,11 +139,7 @@ fn counted(toks: &[Tok<'_>], at: usize) -> bool {
 /// Whether the call is a whole select item without a name of its own, which
 /// then has the function's.
 fn unnamed_item(stmt: &str, call: &Call) -> bool {
-    let before = stmt[..call.whole.start].trim_end();
-    let after = &stmt[call.whole.end..];
-    crate::core::sql_scan::whole_select_item(stmt, call.whole.start, call.whole.end)
-        || ((before.ends_with(',') || before.len() == "SELECT".len())
-            && ["WHERE", "ORDER", "LIMIT", "OFFSET"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(after.trim_start(), w)))
+    called_values::unnamed_item(stmt, call.whole.start, call.whole.end)
 }
 
 /// `stmt` with each of its calls replaced by what `with` gives, under the
