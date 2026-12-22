@@ -1003,7 +1003,7 @@ pub async fn matching_rows(
     let name = table.schema.name.clone();
     // No row group: every row is the row files', whose DELETE the row
     // executor runs, whatever the condition.
-    if super::store::seen(&table, visibility).await.map_err(|e| format!("{name}: {e}"))?.is_empty() {
+    if super::store::groups_seen(&table, visibility).await.map_err(|e| format!("{name}: {e}"))?.is_empty() {
         return Ok(Vec::new());
     }
     let alias = alias.map(|a| format!(" AS {a}")).unwrap_or_default();
