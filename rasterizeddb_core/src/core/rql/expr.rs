@@ -8952,7 +8952,7 @@ pub(crate) fn decimal_value_as_any(bytes: &[u8]) -> Result<crate::core::rql::wid
 
 /// An exact value as a NUMERIC cell: at the engine's nine places when it is
 /// exact there, otherwise in a cell carrying its own scale.
-fn pgnum_as_decimal_value(v: crate::core::rql::pg_numeric::PgNum) -> Value {
+pub(crate) fn pgnum_as_decimal_value(v: crate::core::rql::pg_numeric::PgNum) -> Value {
     use crate::core::value_codec::DECIMAL_SCALE;
     let bytes = match (v.s <= DECIMAL_SCALE).then(|| v.units_at(DECIMAL_SCALE)).flatten() {
         Some(units) => units.to_le_bytes().to_vec(),
