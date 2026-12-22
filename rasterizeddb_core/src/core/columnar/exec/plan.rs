@@ -1962,7 +1962,7 @@ fn coerce_keys(a: BE, b: BE) -> Result<(BE, BE), String> {
     if a.ty == Ty::Opaque || b.ty == Ty::Opaque {
         return Err("a join by values the engine only shows".into());
     }
-    if expr::alike(a.ty, b.ty) {
+    if expr::compared_alike(a.ty, b.ty) {
         return Ok((a, b));
     }
     match (a.ty, b.ty) {

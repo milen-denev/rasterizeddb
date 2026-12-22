@@ -714,7 +714,7 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
             for b in &list {
                 let b = if blank_padded(&x.db) { b.clone() } else { as_text(b.clone()) };
                 let K::Lit(s) = &b.k else { return Err("IN list of non-constants".into()) };
-                values.push(coerce_scalar(s, b.ty, if alike(b.ty, x.ty) { b.ty } else { x.ty })?);
+                values.push(coerce_scalar(s, b.ty, if compared_alike(b.ty, x.ty) { b.ty } else { x.ty })?);
             }
             Ok(BE::new(K::InList(Box::new(x), values, *negated), Ty::Bool))
         }
@@ -1353,6 +1353,13 @@ pub fn alike(a: Ty, b: Ty) -> bool {
     a == b || matches!((a, b), (Ty::Dec(_), Ty::Dec(_)))
 }
 
+/// Whether values of the two types are compared as they are kept: a `cidr`
+/// is beside an `inet`, as in PostgreSQL. (Not [`alike`] in the rest: each
+/// is shown its own way.)
+pub fn compared_alike(a: Ty, b: Ty) -> bool {
+    alike(a, b) || matches!((a, b), (Ty::Raw(Raw::Inet), Ty::Raw(Raw::Cidr)) | (Ty::Raw(Raw::Cidr), Ty::Raw(Raw::Inet)))
+}
+
 /// The type two numbers are compared and computed in.
 pub fn common(a: Ty, b: Ty) -> Result<Ty, String> {
     Ok(match (a, b) {
@@ -1525,6 +1532,7 @@ pub fn cast(b: BE, ty: Ty) -> Result<BE, String> {
             | (Ty::Ts, Ty::Date)
             | (Ty::Int | Ty::Dec(_) | Ty::Num | Ty::Raw(_) | Ty::Bool | Ty::F64 | Ty::Ts | Ty::Date | Ty::Iv, Ty::Str)
             | (Ty::Str, Ty::Raw(Raw::Bytea))
+            | (Ty::Raw(Raw::Cidr), Ty::Raw(Raw::Inet))
     );
     if !ok {
         return Err(format!("cast from {:?} to {ty:?}", b.ty));
@@ -1539,6 +1547,7 @@ pub fn coerce_scalar(s: &Scalar, from: Ty, to: Ty) -> Result<Scalar, String> {
         return Ok(s.clone());
     }
     Ok(match (s, to) {
+        (Scalar::Str(_), Ty::Raw(Raw::Inet)) if from == Ty::Raw(Raw::Cidr) => s.clone(),
         // (Not trimmed.)
         (Scalar::Str(t), Ty::Raw(Raw::Bytea)) => {
             let t = std::str::from_utf8(t).map_err(|_| "literal is not UTF-8")?;
@@ -1812,7 +1821,7 @@ pub fn shift(e: BE, sign: i64, months: i64, days: i64, micros: i64) -> Result<BE
 pub fn coerce_pair(l: BE, r: BE) -> Result<(BE, BE), String> {
     not_opaque(&l, "a comparison")?;
     not_opaque(&r, "a comparison")?;
-    if alike(l.ty, r.ty) {
+    if compared_alike(l.ty, r.ty) {
         return Ok((l, r));
     }
     // An untyped string literal takes the other side's type.
@@ -3327,6 +3336,8 @@ pub fn cast_col(c: Col, to: Ty) -> Result<Col, String> {
         }
         (Data::I64(v), Ty::Date, Ty::Ts) => Data::I64(v.iter().map(|d| (d + PG_EPOCH_DAYS) * DAY_US).collect()),
         (Data::I64(v), Ty::Ts, Ty::Date) => Data::I64(v.iter().map(|t| t.div_euclid(DAY_US) - PG_EPOCH_DAYS).collect()),
+        // The same bytes, shown another way.
+        (Data::Str(v), Ty::Raw(Raw::Cidr), Ty::Raw(Raw::Inet)) => Data::Str(v.clone()),
         // PostgreSQL's `byteain`: `\x` and hex pairs, or escapes.
         (Data::Str(v), Ty::Str, Ty::Raw(Raw::Bytea)) => {
             let mut s = StrVec::with_capacity(c.len());
