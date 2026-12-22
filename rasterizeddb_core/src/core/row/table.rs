@@ -653,9 +653,12 @@ pub async fn delete_rows_routed(
     {
         table.data()?;
         crate::core::ledger_hooks::admit_io(&table.schema, crate::core::ledger_hooks::WriteKind::Delete)?;
-        let seen = visibility.clone().unwrap_or_else(|| table.visibility_for(deleted_by));
+        // One snapshot for both halves. A snapshot of its own for the row
+        // files let rows moved into groups between the two be found in
+        // neither: `DELETE 0`, and every row still there.
+        let seen = visibility.unwrap_or_else(|| table.target_visibility_under_lock(deleted_by));
         let groups = crate::core::columnar::store::delete_where(table, condition, alias.as_deref(), &seen, deleted_by).await?;
-        let rows = table.delete_rows_stamping(where_clause, query_row_fetch, limit, deleted_by, visibility, None).await?;
+        let rows = table.delete_rows_stamping(where_clause, query_row_fetch, limit, deleted_by, Some(seen), None).await?;
         if groups > 0 {
             crate::core::columnar::store::reclaim_soon(table.clone());
         }
@@ -7635,9 +7638,10 @@ impl<S: StorageIO> Table<S> {
             if !where_clause.trim().is_empty() || limit.is_some() || collect.is_some() {
                 return Err(column_only_refusal(&self.schema.name, "DELETE with RETURNING or a LIMIT,").into());
             }
-            let seen = visibility.clone().unwrap_or_else(|| self.visibility_for(deleted_by));
+            // (One snapshot for both, as in `delete_rows_routed`.)
+            let seen = visibility.unwrap_or_else(|| self.target_visibility_under_lock(deleted_by));
             let groups = crate::core::columnar::store::drop_all(self, &seen, deleted_by).await?;
-            let rows = self.delete_rows_stamping(where_clause, query_row_fetch, limit, deleted_by, visibility, collect).await?;
+            let rows = self.delete_rows_stamping(where_clause, query_row_fetch, limit, deleted_by, Some(seen), collect).await?;
             return Ok(groups + rows);
         }
         self.delete_rows_stamping(where_clause, query_row_fetch, limit, deleted_by, visibility, collect).await

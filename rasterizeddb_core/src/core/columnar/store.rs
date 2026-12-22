@@ -1193,6 +1193,13 @@ pub async fn delete_where(
     // No freeze adds groups between the reading and the writing.
     let lock = freeze_lock(&table.io_schema.get_name());
     let _held = lock.lock().await;
+    {
+        // Before anything is answered, with no row found too: the rows may
+        // be in a group this snapshot does not see.
+        let mut state = table.columnar_changes.state.lock().await;
+        state.load(&**table).await?;
+        refuse_moved(&**table, &state, visibility)?;
+    }
     let hits = super::exec::matching_rows(table.clone(), where_sql, alias, visibility).await.map_err(|e| {
         if e.starts_with("0A000") {
             io::Error::new(io::ErrorKind::Unsupported, e)
@@ -1404,6 +1411,39 @@ pub async fn drop_these<S: StorageIO>(table: &Table<S>, visibility: &Visibility,
     drop_groups(table, visibility, tx, Some(only)).await
 }
 
+/// A conflict a `DELETE` met before it wrote anything: `message`, marked so
+/// that the statement is run again once transaction `by` has ended, under a
+/// snapshot that sees it. What cannot be run again (a `REPEATABLE READ`
+/// block keeps its snapshot) is told the message without the mark.
+fn conflict<S: StorageIO>(message: String, by: u64) -> io::Error {
+    crate::core::rql::conflict_wait::note_blocker(by);
+    io::Error::new(io::ErrorKind::WouldBlock, format!("{message}{}", Table::<S>::CONFLICT_RETRYABLE))
+}
+
+/// Fails when rows were moved into a group of column-only `table` that
+/// `visibility` does not see: it sees them in the row files, where they are
+/// deleted already, so a `DELETE` under it would take them from neither.
+fn refuse_moved<S: StorageIO>(table: &Table<S>, state: &State, visibility: &Visibility) -> io::Result<()> {
+    if state.moved.is_empty() {
+        return Ok(());
+    }
+    let horizon = table.version_horizon();
+    let unseen = state
+        .live()
+        .iter()
+        .find(|g| state.moved.contains(&g.id) && !visibility.visible(false, g.created_tx, NO_TX) && !horizon.aborted(g.created_tx));
+    match unseen {
+        Some(g) => Err(conflict::<S>(
+            format!(
+                "40001: could not serialize access: rows of \"{}\" were moved into its row groups while this statement ran; retry",
+                table.schema.name
+            ),
+            g.created_tx,
+        )),
+        None => Ok(()),
+    }
+}
+
 async fn drop_groups<S: StorageIO>(table: &Table<S>, visibility: &Visibility, tx: u64, only: Option<&[u64]>) -> io::Result<u64> {
     if !table.schema.special.is_column_only() {
         return Ok(0);
@@ -1412,6 +1452,9 @@ async fn drop_groups<S: StorageIO>(table: &Table<S>, visibility: &Visibility, tx
     let horizon = table.version_horizon();
     let mut state = table.columnar_changes.state.lock().await;
     state.load(table).await?;
+    if only.is_none() {
+        refuse_moved(table, &state, visibility)?;
+    }
     let mut ids = Vec::new();
     let mut rows = 0u64;
     for g in state.live() {
@@ -1419,14 +1462,6 @@ async fn drop_groups<S: StorageIO>(table: &Table<S>, visibility: &Visibility, tx
             continue;
         }
         if !visibility.visible(false, g.created_tx, NO_TX) {
-            // Rows this snapshot sees in the row files, on their way into a
-            // group it does not see: deleted there, they would stay here.
-            if state.moved.contains(&g.id) && !horizon.aborted(g.created_tx) {
-                return Err(io::Error::other(format!(
-                    "40001: could not serialize access: rows of \"{}\" were moved into its row groups while this statement ran; retry",
-                    table.schema.name
-                )));
-            }
             continue;
         }
         if let Some(by) = g.dropped_tx {

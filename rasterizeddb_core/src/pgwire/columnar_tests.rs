@@ -75,7 +75,7 @@ async fn failed(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
     send(db, s, sql).await.expect_err(sql)
 }
 
-async fn one(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
+pub(super) async fn one(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
     pg_rows(db, s, sql).await[0][0].clone().unwrap_or_default()
 }
 
@@ -1857,7 +1857,7 @@ async fn sorts_and_windows_past_the_room_answer_as_a_row_table() {
 }
 
 /// Runs `sql` and gives its CommandComplete tag, or the error.
-async fn tag(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<String, String> {
+pub(super) async fn tag(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<String, String> {
     use tokio::io::AsyncReadExt;
     Box::pin(execute_recorded(db, &mut s.state, &mut s.server, sql, &[], false, None)).await.unwrap();
     loop {
