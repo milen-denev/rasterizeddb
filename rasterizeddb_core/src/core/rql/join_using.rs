@@ -434,7 +434,7 @@ struct Hidden {
 
 /// What a derived table's select list, or the first branch of its set
 /// operation, names its columns.
-fn derived_columns(inner: &str) -> Option<Vec<String>> {
+pub(crate) fn derived_columns(inner: &str) -> Option<Vec<String>> {
     let inner = inner.trim();
     let list = inner.get(6..).filter(|_| crate::core::sql_scan::starts_with_keyword(inner, "SELECT"))?;
     let end = std::iter::once("FROM")

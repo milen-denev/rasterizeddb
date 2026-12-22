@@ -1193,17 +1193,9 @@ fn scalar_text(s: &Scalar, ty: Ty, db: DbType) -> String {
             crate::core::pg_types::format_interval(&crate::core::pg_types::encode_interval(iv)).unwrap_or_default()
         }
         (Scalar::Int(v), Ty::Ts) => {
-            let mut t = vc::format_timestamp_us(*v);
-            if db == DbType::DATETIME {
-                t.push_str("+00");
-            }
-            t
+            if db == DbType::DATETIME { vc::format_timestamptz_us(*v) } else { vc::format_timestamp_us(*v) }
         }
-        (Scalar::Int(v), Ty::Date) => {
-            let mut t = vc::format_timestamp_us((*v + PG_EPOCH_DAYS) * DAY_US);
-            t.truncate(t.find(' ').unwrap_or(t.len()));
-            t
-        }
+        (Scalar::Int(v), Ty::Date) => vc::format_day(*v + PG_EPOCH_DAYS),
         (Scalar::Dec(v), _) => num_of(*v, places(ty)).to_text(),
         (Scalar::Num(v), _) => v.to_text(),
         (Scalar::F64(v), _) => vc::pg_float8_text(*v),
@@ -2806,6 +2798,8 @@ fn extract(f: Field, t: i64, is_ts: bool) -> i128 {
     let (day, rem) = if is_ts { (t.div_euclid(DAY_US) - PG_EPOCH_DAYS, t.rem_euclid(DAY_US)) } else { (t, 0) };
     let (y, m, d) = crate::core::value_codec::civil_from_days(day + PG_EPOCH_DAYS);
     (match f {
+        // The year before 1 AD is 1 BC, -1.
+        Field::Year if y <= 0 => y - 1,
         Field::Year => y,
         Field::Month => m as i64,
         Field::Day => d as i64,

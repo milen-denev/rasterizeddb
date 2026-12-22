@@ -277,6 +277,7 @@ pub fn catalog_syntax(sql: &str) -> Cow<'_, str> {
         nested_with_queries,
         schema_qualified_columns,
         scalar_functions_as_relations,
+        whole_row_json,
     ] {
         if let Some(rewritten) = pass(&text) {
             text = Cow::Owned(rewritten);
@@ -780,6 +781,103 @@ fn scalar_functions_as_relations(sql: &str) -> Option<String> {
             (alias.clone(), alias_end)
         };
         edits.push((f.span.start, end, format!("(SELECT {call} AS {column}) {alias}")));
+    }
+    if edits.is_empty() { None } else { with_edits(sql, edits) }
+}
+
+/// `SELECT row_to_json(t) FROM (SELECT a, b FROM …) t`: the row of a derived
+/// table, as its columns by name (`__rdb_record_json('a', t.a, 'b', t.b)`,
+/// what `row_to_json(row(…))` is written as too).
+///
+/// Only where the derived table is all its query reads: beside an outer join
+/// a missing row is NULL and not an object of NULLs. And only where its list
+/// names every column: `*` and a table's own row stay refused, since the
+/// columns a role may read are not known here.
+fn whole_row_json(sql: &str) -> Option<String> {
+    use crate::core::rql::join::find_keyword;
+    const CALL: &str = "row_to_json";
+    if !contains_ignore_ascii_case(sql, CALL.as_bytes()) {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let mut opens: Vec<usize> = Vec::new();
+    let mut edits = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        match bytes[i] {
+            b'(' => opens.push(i),
+            b')' => {
+                opens.pop();
+            }
+            _ => {}
+        }
+        let word = is_identifier_byte(bytes[i]) && (i == 0 || !(is_identifier_byte(bytes[i - 1]) || bytes[i - 1] == b'.'));
+        if !word || !starts_with_keyword(&sql[i..], CALL) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        i += CALL.len();
+        let open = i + sql[i..].len() - sql[i..].trim_start().len();
+        if bytes.get(open) != Some(&b'(') {
+            continue;
+        }
+        let Some(close) = matching_close(sql, open) else { return None };
+        let row = sql[open + 1..close].trim();
+        if row.is_empty() || row.as_bytes()[0].is_ascii_digit() || !row.bytes().all(is_identifier_byte) {
+            continue;
+        }
+        // The query the call stands in.
+        let (from, to) = opens
+            .iter()
+            .rev()
+            .find(|&&o| starts_with_keyword(sql[o + 1..].trim_start(), "SELECT"))
+            .map_or(Some((0, sql.len())), |&o| matching_close(sql, o).map(|c| (o + 1, c)))?;
+        let query = &sql[from..to];
+        let Some(list_at) = find_keyword(query, "FROM", 0).map(|f| f + 4) else { continue };
+        let list_end = ["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT"]
+            .iter()
+            .filter_map(|k| find_keyword(query, k, list_at))
+            .min()
+            .unwrap_or(query.len());
+        let list = query[list_at..list_end].trim().trim_end_matches(';').trim_end();
+        if !list.starts_with('(') {
+            continue;
+        }
+        let Some(end) = matching_close(list, 0) else { continue };
+        let alias = list[end + 1..].trim();
+        let alias = if starts_with_keyword(alias, "AS") { alias[2..].trim_start() } else { alias };
+        if !alias.eq_ignore_ascii_case(row) {
+            continue;
+        }
+        let Some(columns) = crate::core::rql::join_using::derived_columns(&list[1..end]) else { continue };
+        // A column by the row's name is that column, not the row.
+        if columns.iter().any(|c| c == "?column?" || c.eq_ignore_ascii_case(row)) {
+            continue;
+        }
+        let fields: Vec<String> = columns
+            .iter()
+            .map(|c| {
+                let bare = c.bytes().all(|b| is_identifier_byte(b) && !b.is_ascii_uppercase()) && !c.as_bytes()[0].is_ascii_digit();
+                let name = if bare { c.clone() } else { crate::core::rql::views::quote_ident(c) };
+                format!("'{}', {row}.{name}", c.replace('\'', "''"))
+            })
+            .collect();
+        // A whole select item keeps the function's name.
+        let before = sql[from..start].trim_end();
+        let after = sql[close + 1..to].trim_start();
+        let in_list = start < from + list_at && opens.last().map_or(from == 0, |&o| o + 1 == from);
+        let last_word = &before[before.bytes().rposition(|b| !is_identifier_byte(b)).map_or(0, |p| p + 1)..];
+        let item = in_list
+            && (before.ends_with(',') || last_word.eq_ignore_ascii_case("SELECT"))
+            && (after.starts_with(',') || starts_with_keyword(after, "FROM"));
+        let label = if item { " AS row_to_json" } else { "" };
+        edits.push((start, close + 1, format!("__rdb_record_json({}){label}", fields.join(", "))));
+        i = close + 1;
     }
     if edits.is_empty() { None } else { with_edits(sql, edits) }
 }
@@ -1322,7 +1420,7 @@ fn expand_window_spec(spec: &str, windows: &[(String, String)]) -> Result<String
 /// `ANY`/`ALL`/`SOME` over a string literal or an `ARRAY[…]` with an array
 /// cast (`'{1,2}'::int[]`, `ARRAY[1,2]::bigint[]`), without the cast. `None`
 /// when there is none.
-fn quantified_array_casts(sql: &str) -> Option<String> {
+pub(crate) fn quantified_array_casts(sql: &str) -> Option<String> {
     if !(contains_ignore_ascii_case(sql, b"any") || contains_ignore_ascii_case(sql, b"all") || contains_ignore_ascii_case(sql, b"some"))
         || !sql.contains("[]")
     {
@@ -1371,6 +1469,11 @@ fn quantified_array_casts(sql: &str) -> Option<String> {
                         })
                         .flatten()
                 };
+                // A NULL array (`ANY((SELECT conkey …)::int2[])` with no row)
+                // compares to NULL, as one NULL element does.
+                let null_at = open + 1 + (inner.len() - inner.trim_start().len());
+                let is_null = inner.trim_start().get(..6).is_some_and(|h| h.eq_ignore_ascii_case("NULL::"));
+                let value_end = if is_null { Some(null_at + 4) } else { value_end };
                 if let Some(value_end) = value_end {
                     let cast = sql[value_end..close].trim();
                     let is_array_cast = cast.starts_with("::")
@@ -1379,7 +1482,12 @@ fn quantified_array_casts(sql: &str) -> Option<String> {
                             .bytes()
                             .all(|b| is_identifier_byte(b) || b == b' ' || b == b'(' || b == b')' || b == b',' || b == b'"' || b == b'.');
                     if is_array_cast {
-                        out.push_str(&sql[copied..value_end]);
+                        if is_null {
+                            out.push_str(&sql[copied..null_at]);
+                            out.push_str("'{NULL}'");
+                        } else {
+                            out.push_str(&sql[copied..value_end]);
+                        }
                         copied = close;
                     }
                 }
@@ -6216,10 +6324,7 @@ fn zone_free(body: &str, with_zone: bool) -> Option<String> {
     // A `timestamptz` keeps an explicit `+00`, which every reader takes as
     // the same instant and which is how PostgreSQL shows it as text: written
     // into a text column, `'… 10:00+02'::timestamptz` is `… 08:00:00+00`.
-    let mut text = format_timestamp_us(us);
-    if with_zone {
-        text.push_str("+00");
-    }
+    let text = if with_zone { crate::core::value_codec::format_timestamptz_us(us) } else { format_timestamp_us(us) };
     (parse_timestamp_us(&text) == Some(us)).then_some(text)
 }
 
@@ -7718,6 +7823,40 @@ mod tool_spelling_tests {
         ] {
             assert_eq!(seen(kept), kept);
         }
+    }
+
+    /// Mutation caught: the row of a table or of an outer join read by its
+    /// columns, an implicit alias (`1 a`) not seen, the item losing its name.
+    #[test]
+    fn a_derived_tables_row_is_its_columns_by_name() {
+        assert_eq!(
+            seen("SELECT row_to_json(t) FROM (SELECT 1 a, b AS \"B c\" FROM u) t"),
+            "SELECT __rdb_record_json('a', t.a, 'B c', t.\"B c\") AS row_to_json FROM (SELECT 1 a, b AS \"B c\" FROM u) t"
+        );
+        assert_eq!(
+            seen("SELECT a, (SELECT row_to_json(x)::text FROM (SELECT c FROM v) AS x) FROM u"),
+            "SELECT a, (SELECT __rdb_record_json('c', x.c)::text FROM (SELECT c FROM v) AS x) FROM u"
+        );
+        for kept in [
+            "SELECT row_to_json(t) FROM t",
+            "SELECT row_to_json(t) FROM (SELECT * FROM u) t",
+            "SELECT row_to_json(t) FROM u LEFT JOIN (SELECT a FROM v) t ON true",
+            "SELECT row_to_json(t) FROM (SELECT 1 AS t) t",
+            "SELECT 'row_to_json(t)' FROM (SELECT 1 AS a) t",
+            "SELECT row_to_json(row(1, 2))",
+        ] {
+            assert_eq!(seen(kept), kept);
+        }
+    }
+
+    /// Mutation caught: the cast kept once a subquery's value stands in its
+    /// place, or a NULL array read as an empty one.
+    #[test]
+    fn a_quantified_array_loses_its_cast() {
+        let read = |sql: &str| quantified_array_casts(sql).unwrap_or_else(|| sql.to_string());
+        assert_eq!(read("n = ANY('{1,2}'::int2[])"), "n = ANY('{1,2}')");
+        assert_eq!(read("n = ANY(NULL::int2[]) AND m <> ALL ( null::int[] )"), "n = ANY('{NULL}') AND m <> ALL ( '{NULL}')");
+        assert_eq!(read("n = ANY(nulls::int2[])"), "n = ANY(nulls::int2[])");
     }
 
     /// Mutation caught: a definition's own select list read as the
