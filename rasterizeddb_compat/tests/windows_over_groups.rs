@@ -234,10 +234,6 @@ async fn an_update_or_insert_of_a_value_of_another_type_is_refused_before_it_run
     }
     assert_eq!(rows(&c, "SELECT k, s FROM rb ORDER BY k, s").await, "1|1 1|- 4|w 30|z 120|y -|4x");
     assert_eq!(rows(&c, "SELECT n, r FROM ra ORDER BY r").await, "3|4 3|-");
-    // A sort by a string sorts by nothing: refused, in an INSERT's source too.
-    for sql in ["SELECT k FROM rb ORDER BY 'o'", "INSERT INTO rb (s) SELECT 'n' ORDER BY 'o'"] {
-        assert_eq!(refused(&c, sql).await, ("42601".to_string(), "non-integer constant in ORDER BY".to_string()), "{sql}");
-    }
     assert_eq!(
         refused(&c, "SELECT g, sum(v) FROM rb GROUP BY ROLLUP (g) ORDER BY 3").await,
         ("42P10".to_string(), "ORDER BY position 3 is not in select list".to_string())

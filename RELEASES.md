@@ -10,6 +10,7 @@ Several ways around a policy are closed. If a database relies on row-level secur
 - **A partition is held to its parent's policies and its own**, under either name. PostgreSQL applies only those of the table named, so this is stricter.
 - **Functions, triggers, `DO` blocks, `EXPLAIN ANALYZE` and `REFRESH` keep the caller's policies.** A `SECURITY DEFINER` function keeps its owner's when it returns one value and is called with constant arguments outside `FROM`; with a column as argument, in `FROM`, returning a set, or inside a policy, it is held to the caller's, and a policy whose function reads the policy's own table is refused (42P17). Tables a body drops or alters pass the same checks as a client's own statement.
 - **`UPDATE … FROM`, `DELETE … USING`, `SELECT … FOR UPDATE` and writes on tables with triggers** check each row under its lock, so a row changed in between is looked at again. On a table with no primary key or `NOT NULL` unique key rows cannot be locked: a write that meets a concurrent change fails with 40001, to be run again.
+- **Describing a statement takes no row locks.** A driver that prepares its statements waited 10 seconds when a `SELECT` had a subquery with `FOR UPDATE` or `FOR SHARE` (`WHERE id IN (SELECT … FOR UPDATE)`) on a row its own transaction had already locked. It now answers at once.
 - **`DROP ROLE` is refused while a policy names the role**, and so is `ALTER POLICY … TO` a role that does not exist.
 - **A `WITH` query run by a role that is not a superuser returns its rows** in a database that uses row security. Outside a transaction block it could return none.
 - **A view may use `current_user`, `session_user` and `current_setting`**, which are its reader's, as in PostgreSQL. Reading such a view was an error.
@@ -55,7 +56,7 @@ Several ways around a policy are closed. If a database relies on row-level secur
 - **`count(DISTINCT (a, b))`** counts the different pairs. It was a syntax error.
 - **`ORDER BY x` with two different output columns called `x` is refused** (42702), as in PostgreSQL. It sorted by the first. `GROUP BY x` the same, where no input column is called so.
 - **An `INSERT … SELECT` or `UPDATE` that assigns a value of a type its column does not take is refused before it runs** (42804): a text column or a text expression (`s || 'x'`, `lower(s)`, `v::text`, a `CASE` or subquery of text columns) into an integer column, a numeric column or expression into a boolean or a date. It failed only on the first value that did not convert (22P02), and otherwise stored the rows. Write the cast (`SELECT s::int`, `SET k = s::int`). A plain string or NULL is still read as the column's type, and a plain number in `SET b = 1` still sets a boolean. MySQL and SQL Server clients keep their implicit conversion.
-- **`ORDER BY 'text'` is refused** (42601, "non-integer constant in ORDER BY"); it sorted by nothing. An `ORDER BY` position outside the select list of a grouping-sets query is reported in PostgreSQL's words.
+- **An `ORDER BY` position outside the select list of a grouping-sets query** is reported in PostgreSQL's words.
 - **After a kill during an INSERT, the next start no longer warns "could not read … rows (likely misread header)" at every open.** The row belongs to a transaction that never committed; it was never visible, but it kept that table's filter from pruning until a vacuum. It is now skipped.
 
 ### New
@@ -162,7 +163,6 @@ Read [Columnar tables](docs/columnar-tables.md) before you use one. Three known 
 | Code | What is refused | What to write |
 |---|---|---|
 | 42804 | `INSERT … SELECT` or `UPDATE` of a value whose type the column does not take, such as text into an integer | A cast: `SET k = s::int` |
-| 42601 | `ORDER BY 'text'` | The column's name or position |
 | 42702 | `ORDER BY x` or `GROUP BY x` where two different output columns are called `x` | Different names, or the position |
 | 42803 | A window over a column that is neither grouped nor in an aggregate | An aggregate of it, or group by it |
 | 42501 | A query under a policy that reads another table, when the role has no `SELECT` on that table | `GRANT SELECT` on it to the role |

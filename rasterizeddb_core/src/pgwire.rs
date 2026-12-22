@@ -6954,6 +6954,10 @@ pub(crate) async fn describe_query(
         }
         _ => stmt,
     };
+    // The passes below answer subqueries to learn their types: without their
+    // row locks, which only the statement itself takes.
+    let unlocked = crate::core::rql::row_lock::without_subquery_locks(stmt);
+    let stmt = unlocked.as_deref().unwrap_or(stmt);
     // A query the columnar engine answers whole is described by it, before
     // the passes below run its subqueries to split it.
     #[cfg(feature = "columnar")]
@@ -11549,13 +11553,9 @@ pub(crate) fn rewrite_statement_text<'a>(
         Some(Err(refusal)) => return Err(refusal),
         None => {}
     }
-    // `ORDER BY 'o'`, which sorts by nothing: PostgreSQL's 42601. The MySQL
-    // and SQL Server front ends sort by a constant as those servers do.
-    if !crate::core::rql::assignment::IMPLICIT_ASSIGNMENT.try_with(|on| *on).unwrap_or(false)
-        && let Some(message) = crate::core::rql::output_names::constant_sort(&stmt)
-    {
-        return Err(("42601", message));
-    }
+    // `ORDER BY 'o'` is not refused as PostgreSQL refuses it: a bound value
+    // and a function's variable are written into the text as such a string,
+    // and by one of those PostgreSQL sorts, by nothing, as this does.
     // `ORDER BY x` with two output columns called `x` (`rql::output_names`).
     if let Some(message) = crate::core::rql::output_names::ambiguous(&stmt, &|name| relation_column_names(database, name)) {
         return Err(("42702", message));

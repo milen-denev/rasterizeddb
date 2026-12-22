@@ -159,9 +159,79 @@ pub fn split_locking_clause(sql: &str) -> Result<(String, Option<RowLock>), Stri
     Ok((statement, Some(lock)))
 }
 
+/// `sql` with the locking clause of every query in parentheses taken off, at
+/// any depth, or `None` when there is none.
+///
+/// For describing a statement, which answers some subqueries to learn their
+/// types: a describe takes no locks. It has no transaction of its own, so a
+/// `FOR UPDATE` in one waited for a row the client's own block held, and a
+/// block that waits for itself waits for ever.
+pub(crate) fn without_subquery_locks(sql: &str) -> Option<String> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"for") {
+        return None;
+    }
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len());
+    let (mut copied, mut i) = (0usize, 0usize);
+    while i < bytes.len() {
+        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if bytes[i] != b'(' {
+            i += 1;
+            continue;
+        }
+        let Some(close) = crate::core::rql::expr::matching_paren(sql, i) else { break };
+        let written = &sql[i + 1..close];
+        let deeper = without_subquery_locks(written);
+        let body = deeper.as_deref().unwrap_or(written);
+        let query = ["SELECT", "WITH"].iter().any(|k| crate::core::sql_scan::starts_with_keyword(body.trim_start(), k));
+        // A clause it cannot read is left for the statement to refuse.
+        let plain = match query.then(|| split_locking_clause(body)) {
+            Some(Ok((plain, Some(_)))) => Some(plain),
+            _ => deeper,
+        };
+        if let Some(plain) = plain {
+            out.push_str(&sql[copied..=i]);
+            out.push_str(&plain);
+            copied = close;
+        }
+        i = close + 1;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&sql[copied..]);
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_describe_reads_no_subquery_with_its_lock() {
+        for (sql, plain) in [
+            ("SELECT id FROM t WHERE id IN (SELECT id FROM t LIMIT 1 FOR UPDATE)", "SELECT id FROM t WHERE id IN (SELECT id FROM t LIMIT 1)"),
+            (
+                "select (select max(v) from (select v from t for no key update) q), (select 1 from u where s = ')for update' for share skip locked limit 1)",
+                "select (select max(v) from (select v from t) q), (select 1 from u where s = ')for update' limit 1)",
+            ),
+            ("WITH a AS (SELECT id FROM t FOR UPDATE OF t NOWAIT) SELECT * FROM a FOR UPDATE", "WITH a AS (SELECT id FROM t) SELECT * FROM a FOR UPDATE"),
+            ("SELECT 'é' WHERE EXISTS ((SELECT 1 FROM t FOR KEY SHARE))", "SELECT 'é' WHERE EXISTS ((SELECT 1 FROM t))"),
+        ] {
+            assert_eq!(without_subquery_locks(sql).as_deref(), Some(plain));
+        }
+        for sql in [
+            "SELECT id FROM t FOR UPDATE",
+            "SELECT substring(s FROM 1 FOR 2), (SELECT substring(s for 2) FROM t) FROM t",
+            "SELECT '(SELECT 1 FROM t FOR UPDATE)', \"(select x for update)\" FROM t",
+            "SELECT id FROM t WHERE id IN (SELECT id FROM t FOR UPDATE OF t WAIT 5)",
+        ] {
+            assert_eq!(without_subquery_locks(sql), None, "{sql}");
+        }
+    }
 
     fn lock(sql: &str) -> (String, Option<RowLock>) {
         split_locking_clause(sql).expect("parses")

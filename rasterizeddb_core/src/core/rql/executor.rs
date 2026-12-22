@@ -12852,7 +12852,12 @@ async fn acquire_row_lock(
         return Ok(outcome);
     }
     let started = std::time::Instant::now();
-    let limit = crate::core::cancel::lock_timeout().limit();
+    // Outside a statement there is no `lock_timeout`, no cancel and no client
+    // that can leave: nothing but a bound of its own would end the wait.
+    let limit = match crate::core::cancel::current() {
+        Some(_) => crate::core::cancel::lock_timeout().limit(),
+        None => Some(LOCK_WAIT_TIMEOUT),
+    };
     let _waiting = database.row_locks.waiting_guard(tx);
     let mut log = crate::core::mvcc::row_locks::WaitLog::new(&database.row_locks, tx, table_name, "row lock");
     while let Acquired::Held(holder) = outcome {
@@ -13522,7 +13527,8 @@ async fn refuse_write_to_locked_rows(
     Ok(())
 }
 
-/// How long `FOR UPDATE` waits before giving up.
+/// How long a referenced key is waited for, and a row lock outside a
+/// statement (inside one `lock_timeout` decides), before giving up.
 ///
 /// A bound rather than an indefinite wait: two transactions each holding what
 /// the other wants would otherwise hang both connections with nothing said.
