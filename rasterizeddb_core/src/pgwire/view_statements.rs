@@ -73,6 +73,24 @@ pub(super) async fn run_internal(database: &Arc<Database>, state: &mut SessionSt
     Ok(Ok(last_command_tag(sink.get_ref())))
 }
 
+/// [`run_internal`] of a statement the engine wrote for tables by their own
+/// names: one that is also the name of a temporary table of this session
+/// still means the permanent table.
+pub(super) async fn run_resolved(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> io::Result<Result<String, String>> {
+    state.names_resolved = true;
+    let ran = run_internal(database, state, sql).await;
+    state.names_resolved = false;
+    ran
+}
+
+/// [`run_internal_ddl`], as [`run_resolved`] runs a statement.
+pub(super) async fn run_resolved_ddl(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> io::Result<Result<String, String>> {
+    state.names_resolved = true;
+    let ran = run_internal_ddl(database, state, sql).await;
+    state.names_resolved = false;
+    ran
+}
+
 /// [`run_internal`] for table DDL: inside a block, made undoable as the
 /// block's own DDL is (`execute_recorded`): a `DROP TABLE` deferred to the
 /// block's commit, and any other kept aside by `block_ddl_prepare`, so a
@@ -83,6 +101,9 @@ pub(super) async fn run_internal_ddl(database: &Arc<Database>, state: &mut Sessi
     let Some(root) = state.transaction.as_ref().map(|t| t.id) else {
         return run_internal(database, state, sql).await;
     };
+    // A temporary table by its real name, before it is looked up.
+    let temp_named = if state.names_resolved { None } else { temp_tables::rewrite_ddl(&state.temp_tables, sql) };
+    let sql = temp_named.as_deref().unwrap_or(sql);
     // The statement's ACCESS EXCLUSIVE, taken as the block path takes it:
     // kept to the block's end when the DDL is the block's to undo (a
     // ROLLBACK drops or restores the table under it).

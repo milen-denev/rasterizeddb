@@ -379,7 +379,7 @@ pub(super) async fn as_drop(database: &Arc<Database>, state: &SessionState, stmt
     }
     let loaded = load(database, state, &table).await.ok()??;
     let names: Vec<String> =
-        before(&loaded.parent, analytics::older_than(analytics::now(), &age)?).iter().map(|p| quote_ident(&p.name)).collect();
+        before(&loaded.parent, analytics::older_than(analytics::now(), &age)?).iter().map(|p| permanent(state, &p.name)).collect();
     (!names.is_empty()).then(|| format!("DROP TABLE {}", names.join(", ")))
 }
 

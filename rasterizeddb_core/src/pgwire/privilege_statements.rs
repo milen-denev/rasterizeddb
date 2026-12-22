@@ -814,7 +814,10 @@ pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: 
     if state.principal.may_administer() {
         return None;
     }
-    check_role(database, state.principal.name.as_str(), state.current_tx(), stmt).await
+    // What this session made for itself is its own, though the catalogue has
+    // no owner for it.
+    let own: Vec<&str> = state.own_tables.iter().chain(state.temp_tables.iter().map(|t| &t.real)).map(String::as_str).collect();
+    check_role_with(database, state.principal.name.as_str(), state.current_tx(), stmt, &own).await
 }
 
 /// The refusal of a `CREATE` of a schema object by a role that may not
@@ -923,6 +926,18 @@ pub(crate) async fn check_role(
     tx: Option<crate::core::mvcc::transaction::TxId>,
     stmt: &str,
 ) -> Option<(&'static str, String)> {
+    check_role_with(database, me, tx, stmt, &[]).await
+}
+
+/// [`check_role`], where `me` owns the tables `own` besides those the
+/// catalogue says it does.
+async fn check_role_with(
+    database: &Arc<Database>,
+    me: &str,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
+    stmt: &str,
+    own: &[&str],
+) -> Option<(&'static str, String)> {
     // Its first words decide what is checked below, so a leading note must
     // not hide them.
     let stmt = crate::core::sql_scan::after_leading_comments(stmt);
@@ -937,6 +952,20 @@ pub(crate) async fn check_role(
     let rows = match privileges::load_shared(database, tx).await {
         Ok(rows) => rows,
         Err(e) => return Some(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
+    };
+    let with_own: Vec<AclRow>;
+    let rows: &[AclRow] = if own.is_empty() {
+        &rows
+    } else {
+        let owned = own.iter().map(|name| AclRow {
+            relation: name.to_string(),
+            grantee: me.to_string(),
+            privilege: "OWNER".into(),
+            grantor: me.to_string(),
+            grantable: false,
+        });
+        with_own = rows.iter().cloned().chain(owned).collect();
+        &with_own
     };
     // Indexes, triggers and the non-relation objects (roles plan R1).
     if let Some(refusal) = object_ddl_refusal(database, &rows, me, stmt, tx).await {

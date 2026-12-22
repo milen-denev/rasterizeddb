@@ -8,8 +8,10 @@
 //! (`declared_partitions::may_name_a_parent`), so a database with none pays
 //! one catalogue-bit test per statement.
 
-use super::trigger_exec::{cast_of, field, literal, query, quote_ident, visible_fields};
-use super::view_statements::{run_internal, run_internal_ddl};
+// What is run here names tables by their own names: a temporary table of the
+// session that has a partition's name, or the parent's, is not it.
+use super::trigger_exec::{cast_of, field, literal, query_resolved as query, quote_ident, visible_fields};
+use super::view_statements::{run_resolved as run_internal, run_resolved_ddl as run_internal_ddl};
 use super::*;
 use crate::core::mvcc::table_locks::TableMode;
 use crate::core::row::schema::{SchemaField, TableSchema};
@@ -639,6 +641,13 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             if let Some(e) = owner_refusal(database, state, &loaded.parent.name).await {
                 return Ok(Err(e));
             }
+            let temporary = |n: &str| n.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX);
+            if temporary(&name) && !temporary(&loaded.parent.name) {
+                return Ok(Err(refuse(
+                    "42P16",
+                    format!("cannot attach a temporary relation as partition of permanent relation \"{}\"", loaded.parent.name),
+                )));
+            }
             if let Some(e) = owner_refusal(database, state, &name).await {
                 return Ok(Err(e));
             }
@@ -1159,9 +1168,17 @@ async fn carry_ddl(
     Ok(Ok(tag))
 }
 
+/// The permanent table `name`, as a statement that is still to be read for
+/// the session's temporary tables writes it.
+fn permanent(state: &SessionState, name: &str) -> String {
+    let shadowed = state.temp_tables.iter().any(|t| t.name.eq_ignore_ascii_case(name));
+    format!("{}{}", if shadowed { "public." } else { "" }, quote_ident(name))
+}
+
 /// `DROP TABLE` naming a parent, as the `DROP TABLE` of its partitions and
 /// then itself: PostgreSQL drops a parent's partitions with it. `None` for
-/// any other statement.
+/// any other statement. A temporary table is under its real name in `stmt`,
+/// and names no parent.
 pub(super) async fn widen_drop(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<String> {
     let head = stmt.trim_start().as_bytes();
     if !(head.len() > 4 && head[..4].eq_ignore_ascii_case(b"DROP")) || !database.has_table(dp::PART_TABLE) {
@@ -1190,7 +1207,7 @@ pub(super) async fn widen_drop(database: &Arc<Database>, state: &SessionState, s
         format!(
             "DROP TABLE {}{}{}",
             if if_exists { "IF EXISTS " } else { "" },
-            all.iter().map(|n| quote_ident(n)).collect::<Vec<_>>().join(", "),
+            all.iter().map(|n| permanent(state, n)).collect::<Vec<_>>().join(", "),
             if cascade { " CASCADE" } else { "" }
         )
     })
@@ -2222,7 +2239,9 @@ where
         let was = std::mem::replace(&mut state.partition_internal, true);
         let was_capturing = std::mem::replace(&mut state.native_capture, false);
         let kept_result = state.native_result.take();
+        state.names_resolved = true;
         let ran = internal_run(Box::pin(execute_single_statement(database, state, &mut sink, sql, result_formats, omit_description))).await;
+        state.names_resolved = false;
         state.native_capture = was_capturing;
         state.native_result = kept_result;
         state.partition_internal = was;

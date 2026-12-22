@@ -18,8 +18,9 @@ use std::io;
 use rclite::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use super::trigger_exec::{Rows, query_in};
-use super::view_statements::run_internal;
+// (A COPY names its tables by their own names by now: `temp_tables::rewrite`.)
+use super::trigger_exec::{Rows, query_resolved_in as query_in};
+use super::view_statements::run_resolved as run_internal;
 use super::{
     SessionState, fail_statement, read_frame_body, send_command_complete, send_error_response,
     send_message, sqlstate_for,
@@ -799,13 +800,7 @@ where
     if copy.crdb {
         return crdb_from(database, state, stream, &table).await;
     }
-    // A temporary table by the name the session writes.
-    let real = state
-        .temp_tables
-        .iter()
-        .find(|t| t.name == table)
-        .map(|t| t.real.clone())
-        .unwrap_or_else(|| table.clone());
+    let real = table.clone();
     let columns = match target_columns(database, &real, &copy.columns) {
         Ok(c) => c,
         Err(e) => return Ok(Err(e)),
@@ -980,7 +975,7 @@ where
             _ => {}
         }
     }
-    let real = state.temp_tables.iter().find(|t| t.name == table).map_or_else(|| table.clone(), |t| t.real.clone());
+    let real = table.clone();
     let parent = database.declared_partitions.contains(&real);
     let Some(view) = database.schema_view(&real) else { return Ok(None) };
     let fits = (parent || view.schema().special.is_columnar())
@@ -1118,7 +1113,9 @@ async fn wire_of(database: &Arc<Database>, state: &mut SessionState, sql: &str) 
     let was_internal = std::mem::replace(&mut state.view_internal, true);
     let was_capturing = std::mem::replace(&mut state.native_capture, false);
     let kept_result = state.native_result.take();
+    state.names_resolved = true;
     let ran = super::internal_run(Box::pin(super::execute_single_statement(database, state, &mut sink, sql, &[], false))).await;
+    state.names_resolved = false;
     state.native_capture = was_capturing;
     state.native_result = kept_result;
     state.view_internal = was_internal;

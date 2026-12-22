@@ -12,6 +12,7 @@
 //! `DISCARD ALL` drop them all.
 
 use super::*;
+use crate::core::rql::lock_set::{self, Tok};
 
 /// What happens to a temporary table at the end of each transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +183,66 @@ where
     Ok(true)
 }
 
+/// The place among the tokens of `sql` of each relation the statements that
+/// name theirs by position name: `COPY t`, `EXPORT CRDB FROM t INTO p`,
+/// `IMPORT CRDB INTO t FROM p`, `ALTER TABLE t`, `CREATE INDEX … ON t`, and
+/// what a foreign key of those two `REFERENCES` or an `ALTER` attaches.
+/// `None` for any other.
+fn placed(toks: &[Tok<'_>]) -> Option<Vec<usize>> {
+    let kw = |i: usize, w: &str| toks.get(i).is_some_and(|t| lock_set::is_kw(t, w));
+    let after = |w: &str, from: usize| (from..toks.len()).find(|&i| kw(i, w)).map(|i| i + 1);
+    let first = if kw(0, "COPY") {
+        // `COPY (query) TO` reads its relations as any query does.
+        return (toks.get(1) != Some(&Tok::Punct('('))).then(|| vec![1]);
+    } else if (kw(0, "EXPORT") || kw(0, "IMPORT")) && kw(1, "CRDB") {
+        let (from, to) = if kw(0, "EXPORT") { ("FROM", "INTO") } else { ("INTO", "FROM") };
+        let target = kw(2, from).then_some(3)?;
+        let (_, _, next) = lock_set::relation_span_at(toks, target)?;
+        return Some(if kw(next, to) { vec![target, next + 1] } else { vec![target] });
+    } else if kw(0, "ALTER") && kw(1, "TABLE") {
+        if kw(2, "IF") && kw(3, "EXISTS") { 4 } else { 2 }
+    } else if kw(0, "CREATE") && (kw(1, "INDEX") || (kw(1, "UNIQUE") && kw(2, "INDEX"))) {
+        after("ON", 2)?
+    } else {
+        return None;
+    };
+    let mut out = vec![first];
+    let mut from = first;
+    while let Some(at) = after("REFERENCES", from) {
+        out.push(at);
+        from = at;
+    }
+    // `ATTACH PARTITION t`, `DETACH PARTITION t`.
+    if let Some((_, _, next)) = lock_set::relation_span_at(toks, first)
+        && (kw(next, "ATTACH") || kw(next, "DETACH"))
+        && kw(next + 1, "PARTITION")
+    {
+        out.push(next + 2);
+    }
+    Some(out)
+}
+
+/// [`rewrite`] of a statement that changes or drops a table; `None` for any
+/// other. What a table's DDL is read by before the statement path reaches
+/// [`rewrite`]: the catalogues a `DROP` takes along with the table, a
+/// block's undo.
+pub(super) fn rewrite_ddl(temps: &[TempTable], sql: &str) -> Option<String> {
+    if temps.is_empty() {
+        return None;
+    }
+    let sql_words = crate::core::sql_scan::after_leading_comments(sql);
+    let mut words = sql_words.split_whitespace();
+    let first = words.next()?.to_ascii_uppercase();
+    let second = words.next().unwrap_or_default().to_ascii_uppercase();
+    let ddl = match first.as_str() {
+        "DROP" | "ALTER" => second == "TABLE",
+        "CREATE" => matches!(second.as_str(), "INDEX" | "UNIQUE"),
+        "TRUNCATE" => true,
+        _ => false,
+    };
+    if ddl { rewrite(temps, sql) } else { None }
+}
+
 /// `sql` with each reference to one of the session's temporary tables
 /// written as its real name; `None` when it names none.
 pub(super) fn rewrite(temps: &[TempTable], sql: &str) -> Option<String> {
@@ -190,6 +251,22 @@ pub(super) fn rewrite(temps: &[TempTable], sql: &str) -> Option<String> {
     }
     let real_of = |name: &str| temps.iter().find(|t| t.name == name).map(|t| t.real.as_str());
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+    // Names by position, none with an alias: read as a query's these had
+    // one written after them, or were missed and the permanent table taken.
+    let (toks, spans) = lock_set::tokens_spanned(sql);
+    if let Some(places) = placed(&toks) {
+        for at in places {
+            let Some((name, start, next)) = lock_set::relation_span_at(&toks, at) else { continue };
+            let (Some(first), Some(last), Some(real)) = (spans.get(start), spans.get(next - 1), real_of(&name)) else { continue };
+            let span = first.start..last.end;
+            let written = &sql[span.clone()];
+            if next - start > 1 && !written.to_ascii_lowercase().starts_with("pg_temp.") {
+                continue;
+            }
+            edits.push((span, crate::core::rql::views::quote_ident(real)));
+        }
+        return written_with(sql, edits);
+    }
     let words = std::cell::OnceCell::new();
     let qualified = |name: &str| {
         words
@@ -233,8 +310,7 @@ pub(super) fn rewrite(temps: &[TempTable], sql: &str) -> Option<String> {
         // COPY; ANALYZE` was refused at its last step ("does not exist"),
         // and `VACUUM` of a temporary table said "Table t not found".
         let ddl = [
-            "DROP TABLE", "ALTER TABLE", "TRUNCATE", "CREATE INDEX", "CREATE UNIQUE INDEX", "LOCK TABLE", "LOCK ",
-            "ANALYZE", "ANALYSE", "VACUUM",
+            "DROP TABLE", "TRUNCATE", "LOCK TABLE", "LOCK ", "ANALYZE", "ANALYSE", "VACUUM",
         ]
         .iter()
         .any(|p| upper.starts_with(p));
@@ -276,6 +352,11 @@ pub(super) fn rewrite(temps: &[TempTable], sql: &str) -> Option<String> {
             }
         }
     }
+    written_with(sql, edits)
+}
+
+/// `sql` with `edits` made in it; `None` when there is none.
+fn written_with(sql: &str, mut edits: Vec<(std::ops::Range<usize>, String)>) -> Option<String> {
     if edits.is_empty() {
         return None;
     }
@@ -413,5 +494,26 @@ mod tests {
         assert_eq!(rewrite(&temps, "DROP TABLE pg_temp.t").as_deref(), Some("DROP TABLE \"__cte_tmp_1_t\""));
         assert_eq!(rewrite(&temps, "TRUNCATE t").as_deref(), Some("TRUNCATE \"__cte_tmp_1_t\""));
         assert_eq!(rewrite(&temps, "SELECT 't' FROM x"), None);
+        // Statements that name a table by position, with no alias, and a
+        // column of the table's name left alone.
+        let real = "\"__cte_tmp_1_t\"";
+        for (sql, expected) in [
+            ("COPY t (a) FROM STDIN", format!("COPY {real} (a) FROM STDIN")),
+            ("copy t to stdout", format!("copy {real} to stdout")),
+            ("COPY (SELECT a FROM t) TO STDOUT", format!("COPY (SELECT a FROM {real} AS t) TO STDOUT")),
+            ("EXPORT CRDB FROM t INTO p DRAIN", format!("EXPORT CRDB FROM {real} INTO p DRAIN")),
+            ("IMPORT CRDB INTO p FROM t ONCE", format!("IMPORT CRDB INTO p FROM {real} ONCE")),
+            ("IMPORT CRDB INTO t FROM p SET (t = 1)", format!("IMPORT CRDB INTO {real} FROM p SET (t = 1)")),
+            ("ALTER TABLE IF EXISTS t ADD COLUMN t INT", format!("ALTER TABLE IF EXISTS {real} ADD COLUMN t INT")),
+            ("ALTER TABLE u ADD FOREIGN KEY (t) REFERENCES t (a)", format!("ALTER TABLE u ADD FOREIGN KEY (t) REFERENCES {real} (a)")),
+            ("CREATE INDEX t ON t (t)", format!("CREATE INDEX t ON {real} (t)")),
+        ] {
+            assert_eq!(rewrite(&temps, sql).as_deref(), Some(expected.as_str()), "{sql}");
+        }
+        for sql in ["COPY public.t FROM STDIN", "IMPORT CRDB INTO public.t FROM p", "ALTER TABLE u ADD COLUMN t INT", "DROP TABLE public.t"] {
+            assert_eq!(rewrite(&temps, sql), None, "{sql}");
+        }
+        assert_eq!(rewrite_ddl(&temps, "DROP TABLE u, t"), Some(format!("DROP TABLE u, {real}")));
+        assert_eq!(rewrite_ddl(&temps, "SELECT a FROM t"), None);
     }
 }
