@@ -1398,8 +1398,8 @@ pub(crate) fn typed_array_element(expr: &Expr) -> Option<u8> {
 }
 
 /// The element type of `ARRAY[args…]`: the type the elements share, the
-/// widest of integers, `numeric` over integers and numerics, and an inner
-/// array's own. `None` for text, which `text[]` already is, and for a mix
+/// widest of a mix of numbers (a float over any integer or numeric), and an
+/// inner array's own. `None` for text, which `text[]` already is, and for a mix
 /// this cannot name: described as `text[]`, as every one was.
 fn constructed_element(args: &[Expr]) -> Option<u8> {
     let mut common: Option<DbType> = None;
@@ -1422,6 +1422,8 @@ fn constructed_element(args: &[Expr]) -> Option<u8> {
             DbType::I32 => 2,
             DbType::I64 => 3,
             DbType::DECIMAL => 4,
+            DbType::F32 => 5,
+            DbType::F64 => 6,
             _ => 0,
         };
         common = Some(match common {

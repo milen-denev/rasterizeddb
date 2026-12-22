@@ -134,7 +134,19 @@ fn nested(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option
         return None;
     }
     let trimmed = sql.trim().trim_end_matches(';').trim_end();
-    if crate::core::rql::cte::has_with_clause(trimmed) || !starts_with_word(trimmed, "SELECT") {
+    // The query a WITH introduces, read as one without it (pgAdmin's column
+    // query: "missing FROM-clause entry for table cs"). Its own names hide
+    // the relations of the same name, and their columns are not known yet.
+    if crate::core::rql::cte::has_with_clause(trimmed) {
+        let (defs, rest) = crate::core::rql::cte::split_with(trimmed).ok()??;
+        let rest = rest.trim();
+        let prefix = trimmed.strip_suffix(rest)?;
+        let seen = |name: &str| {
+            if defs.iter().any(|d| d.name.eq_ignore_ascii_case(name)) { None } else { columns_of(name) }
+        };
+        return nested(rest, &seen).map(|text| format!("{prefix}{text}"));
+    }
+    if !starts_with_word(trimmed, "SELECT") {
         return None;
     }
     let select_at = trimmed.len() - trimmed.trim_start().len() + "SELECT".len();
@@ -510,6 +522,21 @@ mod tests {
         )
         .unwrap();
         assert_eq!(parenthesised, got);
+    }
+
+    /// Mutation caught: a statement with a WITH left as written, or a group
+    /// over a CTE read with the columns of the table it hides.
+    #[test]
+    fn a_nested_join_after_a_with_is_read_too() {
+        let query = "SELECT d.id, pdv.pub FROM d LEFT JOIN (cv pcv JOIN dv pdv ON pcv.id = pdv.id) ON d.id = pcv.nid \
+                     LEFT JOIN w ON w.a = pdv.id";
+        let alone = rewrite_statement(query, &columns).unwrap();
+        assert!(alone.ends_with("LEFT JOIN w ON w.a = __nj0.\"pdv__id\""), "{alone}");
+        assert_eq!(
+            rewrite_statement(&format!("WITH w AS (SELECT 1 AS a) {query}"), &columns),
+            Some(format!("WITH w AS (SELECT 1 AS a) {alone}"))
+        );
+        assert_eq!(rewrite_statement(&format!("WITH cv AS (SELECT 1 AS id) {query}"), &columns), None);
     }
 
     #[test]

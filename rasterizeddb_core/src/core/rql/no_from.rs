@@ -444,6 +444,7 @@ mod tests {
             ("SELECT ARRAY[1,2]", Some(DbType::I32)),
             ("SELECT ARRAY[1,NULL,3000000000]", Some(DbType::I64)),
             ("SELECT ARRAY[1,2.5]", Some(DbType::DECIMAL)),
+            ("SELECT ARRAY[1,2.5,3::float8]", Some(DbType::F64)),
             ("SELECT ARRAY[ARRAY[true],ARRAY[false]]", Some(DbType::BOOL)),
             ("SELECT ARRAY['a','b']", None),
             ("SELECT ARRAY[NULL]", None),

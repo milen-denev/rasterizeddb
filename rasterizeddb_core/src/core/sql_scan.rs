@@ -315,32 +315,63 @@ fn with_edits(sql: &str, mut edits: Vec<(usize, usize, String)>) -> Option<Strin
 /// and not a reserved word, which is a name only in quotes.
 fn call_names_unquoted(sql: &str) -> Option<String> {
     let bytes = sql.as_bytes();
-    let before_paren = |quote: usize| bytes[quote + 1..].iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'(');
-    if !memchr::memchr_iter(b'"', bytes).any(before_paren) {
-        return None;
-    }
     // Words a relation's (or another object's) name follows.
     const NAMES_AN_OBJECT: &[&str] = &[
         "INTO", "TABLE", "EXISTS", "REFERENCES", "COPY", "ONLY", "AS", "WITH", "RECURSIVE", "UPDATE", "TRUNCATE",
         "ANALYZE", "ANALYSE", "VACUUM", "INDEX", "ADD", "COLUMN", "CONSTRAINT", "KEY", "TYPE", "VIEW",
     ];
     let ddl = starts_with_keyword(sql.trim_start(), "CREATE");
+    let names_a_function = |name: &str, before: &str| {
+        name.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
+            && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            && name != "char"
+            && !RESERVED_WORDS.iter().any(|w| w.eq_ignore_ascii_case(name))
+            && !NAMES_AN_OBJECT.iter().any(|w| before.eq_ignore_ascii_case(w))
+            && !(ddl && before.eq_ignore_ascii_case("ON"))
+    };
+    // Looked for from each quote before a `(`, so that the `INSERT INTO "t"
+    // ("a")` an ORM writes for every row is not read word by word.
+    let candidate = memchr::memchr_iter(b'"', bytes).any(|close| {
+        if bytes[close + 1..].iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'(') {
+            return false;
+        }
+        let Some(open) = memchr::memrchr(b'"', &bytes[..close]) else { return false };
+        // Back over the name's qualifiers to the word before it.
+        let mut at = open;
+        while at > 0 && bytes[at - 1] == b'.' {
+            let part = at - 1;
+            at = if part > 0 && bytes[part - 1] == b'"' {
+                memchr::memrchr(b'"', &bytes[..part - 1]).unwrap_or(0)
+            } else {
+                bytes[..part].iter().rposition(|b| !is_identifier_byte(*b)).map_or(0, |p| p + 1)
+            };
+        }
+        let head = sql[..at].trim_end();
+        let word = head.bytes().rposition(|b| !is_identifier_byte(b)).map_or(0, |p| p + 1);
+        names_a_function(&sql[open + 1..close], &head[word..])
+    });
+    if !candidate {
+        return None;
+    }
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     // The word before the name being read, a qualified name counted as one.
-    let mut before = String::new();
-    let mut last = String::new();
+    let mut before = "";
+    let mut last = "";
+    // Where `"pg_catalog".` stands, once read: the bare form is dropped before
+    // this pass, and the quoted one goes with the call it qualifies.
+    let mut catalog: Option<(usize, usize)> = None;
     let mut i = 0usize;
     while i < bytes.len() {
         let quoted = bytes[i] == b'"';
         if !quoted {
             if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
-                last.clear();
+                last = "";
                 i = end.max(i + 1);
                 continue;
             }
             if !is_identifier_byte(bytes[i]) {
                 if !bytes[i].is_ascii_whitespace() && bytes[i] != b'.' {
-                    last.clear();
+                    last = "";
                 }
                 i += 1;
                 continue;
@@ -360,22 +391,17 @@ fn call_names_unquoted(sql: &str) -> Option<String> {
             before = std::mem::take(&mut last);
         }
         if quoted {
-            last.clear();
+            last = "";
             let name = sql.get(start + 1..end.saturating_sub(1)).unwrap_or("");
-            let plain = name.bytes().next().is_some_and(|b| b.is_ascii_lowercase() || b == b'_')
-                && name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
             let called = bytes[end..].iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'(');
-            if plain
-                && called
-                && name != "char"
-                && !RESERVED_WORDS.iter().any(|w| w.eq_ignore_ascii_case(name))
-                && !NAMES_AN_OBJECT.iter().any(|w| before.eq_ignore_ascii_case(w))
-                && !(ddl && before.eq_ignore_ascii_case("ON"))
-            {
-                edits.push((start, end, name.to_string()));
+            if called && names_a_function(name, before) {
+                let from = catalog.filter(|(_, dot)| dot + 1 == start).map_or(start, |(from, _)| from);
+                edits.push((from, end, name.to_string()));
             }
+            let qualifies = name == "pg_catalog" && bytes.get(end) == Some(&b'.') && (start == 0 || bytes[start - 1] != b'.');
+            catalog = qualifies.then_some((start, end));
         } else {
-            last = sql[start..end].to_string();
+            last = &sql[start..end];
         }
         i = end;
     }
@@ -656,11 +682,15 @@ fn schema_qualified_columns(sql: &str) -> Option<String> {
     use crate::core::rql::lock_set::{relation_references, tokens_spanned, word_text, Tok};
     let bytes = sql.as_bytes();
     // Two dots with one name between them, before any tokenizing.
-    let name_byte = |b: u8| is_identifier_byte(b) || b == b'"' || b >= 0x80;
     let mut previous: Option<usize> = None;
-    let candidate = memchr::memchr_iter(b'.', bytes)
-        .any(|at| previous.replace(at).is_some_and(|p| at > p + 1 && bytes[p + 1..at].iter().all(|b| name_byte(*b))));
-    if !candidate {
+    let candidate = memchr::memchr_iter(b'.', bytes).any(|at| {
+        previous.replace(at).is_some_and(|p| {
+            at > p + 1
+                && !bytes[p + 1].is_ascii_digit()
+                && bytes[p + 1..at].iter().all(|b| is_identifier_byte(*b) || *b == b'"')
+        })
+    });
+    if !candidate || !three_part_name(bytes) {
         return None;
     }
     let first = sql.trim_start().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
@@ -710,6 +740,35 @@ fn schema_qualified_columns(sql: &str) -> Option<String> {
         i += 5;
     }
     if edits.is_empty() { None } else { with_edits(sql, edits) }
+}
+
+/// Whether a name of three parts stands in `bytes` outside its strings: a
+/// value such as `'www.example.com'` in an INSERT is none.
+fn three_part_name(bytes: &[u8]) -> bool {
+    // The dot a name has followed without a break since.
+    let mut dot: Option<usize> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i = quoted_end(bytes, i, b'"').max(i + 1);
+            continue;
+        }
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            dot = None;
+            i = end.max(i + 1);
+            continue;
+        }
+        if bytes[i] == b'.' {
+            if dot.is_some_and(|p| i > p + 1) {
+                return true;
+            }
+            dot = bytes.get(i + 1).is_some_and(|b| !b.is_ascii_digit()).then_some(i);
+        } else if !is_identifier_byte(bytes[i]) {
+            dot = None;
+        }
+        i += 1;
+    }
+    false
 }
 
 /// `FROM string_to_array('a,b', ',') s`: a function of one value read as a
@@ -838,8 +897,13 @@ fn whole_row_json(sql: &str) -> Option<String> {
             .find(|&&o| starts_with_keyword(sql[o + 1..].trim_start(), "SELECT"))
             .map_or(Some((0, sql.len())), |&o| matching_close(sql, o).map(|c| (o + 1, c)))?;
         let query = &sql[from..to];
+        // Each branch of a set operation has a FROM of its own, and the first
+        // is not the one a later branch's call reads.
+        if ["UNION", "INTERSECT", "EXCEPT"].iter().any(|k| find_keyword(query, k, 0).is_some()) {
+            continue;
+        }
         let Some(list_at) = find_keyword(query, "FROM", 0).map(|f| f + 4) else { continue };
-        let list_end = ["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR", "UNION", "INTERSECT", "EXCEPT"]
+        let list_end = ["WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "LIMIT", "OFFSET", "FETCH", "FOR"]
             .iter()
             .filter_map(|k| find_keyword(query, k, list_at))
             .min()
@@ -7812,6 +7876,7 @@ mod tool_spelling_tests {
     fn a_quoted_call_loses_its_quotes_and_a_relation_keeps_them() {
         assert_eq!(seen("SELECT \"substring\"('abcdef', 3), \"count\" (*) FROM t"), "SELECT substring('abcdef', 3), count (*) FROM t");
         assert_eq!(seen("SELECT 1 FROM t WHERE pg_catalog.\"lower\"(a) = 'x'"), "SELECT 1 FROM t WHERE lower(a) = 'x'");
+        assert_eq!(seen("SELECT \"pg_catalog\".\"lower\"(\"a\") FROM t"), "SELECT lower(\"a\") FROM t");
         for kept in [
             "INSERT INTO \"left\"(a) VALUES (1)",
             "INSERT INTO \"public\".\"index\" (a) VALUES (1)",
@@ -7842,6 +7907,8 @@ mod tool_spelling_tests {
             "SELECT row_to_json(t) FROM (SELECT * FROM u) t",
             "SELECT row_to_json(t) FROM u LEFT JOIN (SELECT a FROM v) t ON true",
             "SELECT row_to_json(t) FROM (SELECT 1 AS t) t",
+            // The second branch would be given the first one's columns.
+            "SELECT row_to_json(t) FROM (SELECT 1 AS a, 2 AS b) t UNION ALL SELECT row_to_json(t) FROM (SELECT 3 AS b, 4 AS a) t",
             "SELECT 'row_to_json(t)' FROM (SELECT 1 AS a) t",
             "SELECT row_to_json(row(1, 2))",
         ] {
@@ -7905,6 +7972,7 @@ mod tool_spelling_tests {
             "SELECT 1 FROM db.public.t",
             "SELECT other.c.id FROM public.c",
             "SELECT \"a.b.c\", '1.2.3' FROM t",
+            "INSERT INTO t (a) VALUES ('public.t.a')",
             "SELECT a.t.x, b.t.x FROM a.t, b.t",
         ] {
             assert_eq!(seen(kept), kept);

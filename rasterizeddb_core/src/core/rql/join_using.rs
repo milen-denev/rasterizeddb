@@ -395,6 +395,11 @@ fn qualified_using(sql: &str, from_start: usize, from_end: usize) -> Option<Stri
     // Each side's label: the alias after a derived table, or the table's.
     let label = |side: &str| -> Option<String> {
         let side = side.trim();
+        // `(SELECT …)` without an alias, or a column list after one: the last
+        // word is not the label.
+        if side.ends_with(')') {
+            return None;
+        }
         let words: Vec<&str> = side.rsplit(|c: char| c.is_whitespace() || c == ')').filter(|w| !w.is_empty()).collect();
         let last = *words.first()?;
         if !last.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'"' || b == b'.') {
@@ -422,7 +427,7 @@ fn qualified_using(sql: &str, from_start: usize, from_end: usize) -> Option<Stri
     Some(format!("{} {} {}", &sql[..from_start], new_from, &sql[from_end..]))
 }
 
-/// [`rewrite_statement`] for the statement's own FROM./// A derived table that [`hide_derived`] put a name in place of.
+/// A derived table that [`hide_derived`] put a name in place of.
 struct Hidden {
     name: String,
     /// `quote(label)`, as the rewritten FROM writes it.
@@ -489,7 +494,10 @@ fn hide_derived(from: &str) -> Option<(String, Vec<Hidden>)> {
         } else {
             rest.find(|c: char| !(c.is_alphanumeric() || c == '_' || c == '$')).unwrap_or(rest.len())
         };
-        if length == 0 {
+        // No alias: the word is the next join's or the condition's.
+        const NO_ALIAS: &[&str] =
+            &["JOIN", "LEFT", "RIGHT", "FULL", "INNER", "OUTER", "CROSS", "NATURAL", "USING", "ON"];
+        if length == 0 || NO_ALIAS.iter().any(|w| rest[..length].eq_ignore_ascii_case(w)) {
             return None;
         }
         let label = unquote(&rest[..length]);
@@ -550,14 +558,15 @@ fn rewrite_top(
             Some(h) => h.columns.clone(),
             None => columns_of(name),
         };
-        return rewrite_top(&text, &named).map(|done| {
-            done.map(|mut sql| {
-                for h in &hidden {
-                    sql = sql.replacen(&format!("{} {}", h.name, h.label), &h.text, 1);
-                }
-                sql
-            })
-        });
+        // Names read off a text can miss what the relation has (a front end's
+        // spelling of a column). A refusal over them is not PostgreSQL's: the
+        // join is left for the pass that sees the built relation, which
+        // refuses it if the column is really missing.
+        let mut done = rewrite_top(&text, &named)?.ok()?;
+        for h in &hidden {
+            done = done.replacen(&format!("{} {}", h.name, h.label), &h.text, 1);
+        }
+        return Some(Ok(done));
     }
     let Some(relations) = split_from(from_text) else {
         return qualified_using(trimmed, from + 4, from + 4 + end).map(Ok);
@@ -826,6 +835,14 @@ mod tests {
         // Its columns not known: the form that needs none.
         let unknown = rw("SELECT sa.v FROM sa JOIN (SELECT * FROM nope) d USING (id)");
         assert!(unknown.contains("(SELECT * FROM nope) d ON sa.id = d.id"), "{unknown}");
+        // A column the text does not show is asked of the built relation, and
+        // a derived table without an alias has no label to join by.
+        for left in [
+            "SELECT sa.v FROM sa JOIN (SELECT 1 AS other) d USING (id)",
+            "SELECT sa.v FROM (SELECT 1 AS id) JOIN sa USING (id)",
+        ] {
+            assert!(rewrite_statement(left, &cols).is_none(), "{left}");
+        }
     }
 
     #[test]
