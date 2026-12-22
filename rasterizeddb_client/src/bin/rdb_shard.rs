@@ -16,9 +16,14 @@
 //!                       (no --table: every partitioned table, by its key)
 //! rdb-shard split       --map MAP --shard HOT --new-id N --new-addr HOST:PORT [--at BLOCK]
 //!                       --fenced|--online --out NEW_MAP --state-dir DIR --table TABLE:COLUMN:TYPE [--table …]
+//! rdb-shard split       … --clone --new-raft HOST:PORT [--wait SECS]   (in place of --fenced|--online and --table)
 //! rdb-shard exec        --map MAP --sql SQL
 //! rdb-shard backup      --map MAP --out MANIFEST [--snapshot] [--home SHARD]
 //! rdb-shard restore     --manifest MANIFEST [--map MAP]
+//! rdb-shard backup      --map MAP --mark NAME [--snapshot] [--home SHARD]
+//! rdb-shard marks       --map MAP
+//! rdb-shard restore     --map MAP --mark NAME --out MARK_MAP
+//! rdb-shard drop-mark   --map MAP --mark NAME
 //! rdb-shard resolve     --map MAP [--home SHARD] [--grace SECS]
 //! rdb-shard keygen      --key FILE [--algorithm mldsa65|ed25519]
 //! rdb-shard sign        --map MAP --key FILE
@@ -64,6 +69,39 @@
 //! restored database is a new timeline, and its old prefix also holds what
 //! came after the point, so the server refuses to archive there); then
 //! `rdb-shard resolve`. It cannot stop the processes itself.
+//!
+//! `backup --mark NAME` names the cut instead, in every shard's archive, and
+//! stops the restore at each log's own commit sequence rather than at a
+//! second. With decisions held and settled as above, every shard is sent
+//! `CLUSTER BACKUP MARK 'NAME' EPOCH n NOWAIT`, which reads its logs'
+//! sequences and its prepared transactions and makes them durable, a few
+//! milliseconds each; the hold is released, and only then are the logs
+//! archived. A shard that serves another map epoch, or has a range fenced for
+//! a move, refuses, and a mark not taken on every shard is dropped again.
+//! `marks` lists them. `restore --mark NAME` checks that every shard's
+//! archive holds the mark under one map, writes that map to MARK_MAP (the
+//! ranges the restored rows lie in; a shard restored at a mark refuses to
+//! start with others) and prints what to run, with `--restore-at-mark` in
+//! place of `--restore-at-time`.
+//!
+//! `split --clone` copies the hot shard as a replica instead of row by row:
+//! the new node, started empty with `--shard-id N --raft-id R --raft-join
+//! <the hot shard's Raft members> --raft-clone`, joins the hot shard's Raft
+//! group as a learner, takes a snapshot of its files, indexes included, and
+//! follows its log. Writes are not held meanwhile. Once it has caught up,
+//! the moved blocks and the reference tables are fenced on the hot shard,
+//! the transactions older than the fence end, and a Split entry goes into
+//! the log: at that entry the learner leaves the group and starts again as
+//! a group of its own, holding everything the hot shard did. The moved rows
+//! are counted on both sides, the map with the new shard in it is handed
+//! off as a move's is, and each side gives up the blocks that are now the
+//! other's, whose files go at its next restart. The pause for the moved
+//! blocks is the new node's restart and election, a few seconds, whatever
+//! the size. A failure before the hand-off unfences the hot shard, and the
+//! clone, which then lacks what is written after, is refused from then on:
+//! empty its directory and start over. A failure after it is finished by
+//! running the same command again. The hot shard must run a Raft group (one
+//! member will do), and every member must know the Split entry (1.2.10).
 //!
 //! Every command that writes a map signs it with `--sign-key FILE` (the
 //! authority's key, `keygen`), writing `MAP.sig` beside it; shards started
@@ -128,7 +166,7 @@ impl Args {
             let Some(name) = a.strip_prefix("--") else {
                 return Err(format!("unexpected argument {a:?}\n{}", usage()));
             };
-            if matches!(name, "fenced" | "online" | "force" | "accept-any" | "apply" | "frontend-only" | "snapshot") {
+            if matches!(name, "fenced" | "online" | "force" | "accept-any" | "apply" | "frontend-only" | "snapshot" | "clone") {
                 switches.push(name.to_string());
             } else {
                 let v = it.next().ok_or_else(|| format!("--{name} needs a value"))?;
@@ -209,6 +247,8 @@ async fn run(args: &Args) -> std::result::Result<(), String> {
         "resolve" => resolve(args, &options).await,
         "backup" => cluster_backup(args, &options).await,
         "restore" => cluster_restore(args, &options).await,
+        "marks" => list_marks(args, &options).await,
+        "drop-mark" => drop_mark(args, &options).await,
         "exec" => exec_each(args, &options).await,
         "sign" => {
             let path = args.one("map")?;
@@ -1001,6 +1041,18 @@ async fn split(args: &Args, options: &Options) -> std::result::Result<(), String
     let hot: ShardId = args.one("shard")?.parse().map_err(|_| "--shard takes the hot shard's id".to_string())?;
     let new_id: ShardId = args.one("new-id")?.parse().map_err(|_| "--new-id takes a shard id".to_string())?;
     let new_addr = args.one("new-addr")?.to_string();
+    // A clone split stopped in its hand-off: the map may name the shard.
+    if args.has("clone")
+        && let Some(path) = args.opt("state-dir").map(|d| clone_state(d, new_id))
+        && MoveState::read(&path).is_ok_and(|s| s.fields.get("status").map(String::as_str) == Some(HANDING_OFF))
+    {
+        let new_native = args.opt("new-native").map(str::to_string).unwrap_or_else(|| native_addr(new_id, &new_addr));
+        NATIVE.lock().unwrap_or_else(|e| e.into_inner()).insert(new_id, new_native);
+        let next = resume_hand_off(&path, options).await?;
+        write_map(args.one("out")?, &next)?;
+        println!("the split's hand-off is finished: map epoch {} written to {}", next.epoch(), args.one("out")?);
+        return Ok(());
+    }
     if map.shard(new_id).is_some() {
         return Err(format!("shard {new_id} is in the map already"));
     }
@@ -1027,6 +1079,9 @@ async fn split(args: &Args, options: &Options) -> std::result::Result<(), String
     if !is_shard(&dst).await {
         return Err(format!("{new_addr} is not running as a shard (start it with --role shard)"));
     }
+    if args.has("clone") {
+        return split_by_clone(args, options, &map, &grown, (hot, new_id), (at, hi), &new_native).await;
+    }
     Identity::of(&grown, new_id).write(&dst).await.map_err(|e| format!("shard {new_id}: {e}"))?;
     // Every shard learns of the new one before any range moves to it.
     let text = grown.to_text().replace('\'', "''");
@@ -1039,6 +1094,312 @@ async fn split(args: &Args, options: &Options) -> std::result::Result<(), String
     println!("shard {new_id} ({new_addr}) joined at map epoch {}; moving [{at:#x}, {hi:#x}) to it", grown.epoch());
     let mv = rasterizeddb_router::balance::Move { lo: at, hi, from: hot, to: new_id, bytes: 0 };
     apply_moves(args, options, &grown, &[mv]).await
+}
+
+/// Where a clone split's hand-off is recorded.
+fn clone_state(dir: &str, new_id: ShardId) -> String {
+    format!("{dir}/clone-{new_id}.state")
+}
+
+/// `SHOW SHARD SPLIT`: side, state, shard, lo, hi, id.
+type SplitRow = (String, String, i64, Option<String>, Option<String>, Option<String>);
+/// `SHOW SHARD MEMBERS`: id, role, self, address, matched, last index.
+type MemberRow = (i64, String, bool, Option<String>, Option<i64>, i64);
+
+async fn split_side(c: &Client, side: &str) -> std::result::Result<Option<SplitRow>, String> {
+    let rows: Vec<SplitRow> = c.fetch_all("SHOW SHARD SPLIT", &[]).await.map_err(|e| format!("SHOW SHARD SPLIT: {e}"))?;
+    Ok(rows.into_iter().find(|r| r.0 == side))
+}
+
+/// A connection to shard `id` of `map` in each of its databases: spans are
+/// given up a database at a time.
+async fn each_database(map: &ShardMap, id: ShardId, options: &Options) -> std::result::Result<Vec<(String, Client)>, String> {
+    let c = connect(map, id, options).await?;
+    let rows = c.run("SHOW DATABASES").await.map_err(|e| format!("shard {id}: SHOW DATABASES: {e}"))?;
+    let mut out = Vec::new();
+    for r in rows.iter() {
+        let name: String = r.get(0).map_err(|e| e.to_string())?;
+        let mut o = options.clone();
+        o.database = Some(name.clone());
+        out.push((name, connect(map, id, &o).await?));
+    }
+    Ok(out)
+}
+
+/// `split --clone` (sharding.md §18; module docs).
+async fn split_by_clone(
+    args: &Args,
+    options: &Options,
+    map: &ShardMap,
+    grown: &ShardMap,
+    (hot, new_id): (ShardId, ShardId),
+    (lo, hi): (u64, u64),
+    new_native: &str,
+) -> std::result::Result<(), String> {
+    let out = args.one("out")?;
+    let dir = args.one("state-dir")?;
+    let wait: u64 = args.opt("wait").unwrap_or("3600").parse().map_err(|_| "--wait takes seconds".to_string())?;
+    std::fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
+    let src = connect(map, hot, options).await?;
+    let dst = Client::connect(new_native, options.clone()).await.map_err(|e| format!("the new shard {new_native}: {e}"))?;
+    let me: Vec<MemberRow> = dst.fetch_all("SHOW SHARD MEMBERS", &[]).await.map_err(|e| format!("shard {new_id}: {e}"))?;
+    let member = me.iter().find(|m| m.2).map(|m| m.0).ok_or_else(|| {
+        format!("shard {new_id} runs no Raft group: start it with --raft-id, --raft-join <shard {hot}'s members> and --raft-clone")
+    })?;
+    if src.fetch_all::<MemberRow>("SHOW SHARD MEMBERS", &[]).await.map_err(|e| format!("shard {hot}: {e}"))?.is_empty() {
+        return Err(format!("shard {hot} runs no Raft group (--raft-id), which a clone is taken through; split it with --online"));
+    }
+    // What the last step refuses, before the first: a partition across an
+    // edge of the blocks, in any database.
+    for (database, c) in each_database(map, hot, options).await? {
+        for table in partitioned_names(&c).await.map_err(|e| format!("database {database}: {e}"))? {
+            straddles(&c, &table, (lo, hi)).await.map_err(|e| format!("database {database}: {e}"))?;
+        }
+    }
+    let state = split_side(&dst, "clone").await?.ok_or_else(|| {
+        format!("shard {new_id} is no clone (start it, on an empty directory, with --raft-join and --raft-clone)")
+    })?;
+    if state.2 != new_id as i64 {
+        return Err(format!("the new node is to become shard {}, not {new_id}", state.2));
+    }
+    let undo = async |e: String| -> String {
+        let mut left = Vec::new();
+        for sql in [format!("SHARD UNFENCE RANGE {lo:#x} {hi:#x}"), "SHARD UNFENCE REFERENCE TABLES".to_string()] {
+            if let Err(e) = src.run(&sql).await {
+                left.push(format!("shard {hot} may still refuse writes there: {sql} on its leader ({e})"));
+            }
+        }
+        if left.is_empty() {
+            format!("{e}. Shard {hot} takes writes again and nothing moved. If the clone split off already it cannot be used: empty its directory and start over")
+        } else {
+            format!("{e}. The split was undone only in part: {}", left.join("; "))
+        }
+    };
+    let fenced_at;
+    if state.1 == "copying" {
+        let raft = args.one("new-raft")?;
+        src.run(&format!("SHARD MEMBER ADD {member} AT '{}'", raft.replace('\'', "''")))
+            .await
+            .map_err(|e| format!("shard {hot}: adding the clone to its Raft group: {e}"))?;
+        println!("shard {hot}: member {member} ({raft}) copies it");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait);
+        let mut said = None;
+        loop {
+            let members: Vec<MemberRow> = src.fetch_all("SHOW SHARD MEMBERS", &[]).await.map_err(|e| format!("shard {hot}: {e}"))?;
+            let at = members.iter().find(|m| m.0 == member).ok_or_else(|| format!("shard {hot}: member {member} is gone from its group"))?;
+            let Some(matched) = at.4 else {
+                return Err(format!("shard {hot}: the node connected to no longer leads its group; run this again with the leader's address"));
+            };
+            // Close enough that what is left passes under the fence at once.
+            if matched > 0 && matched + 64 >= at.5 {
+                break;
+            }
+            if said != Some(matched) {
+                println!("the clone holds {matched} of {} entries", at.5);
+                said = Some(matched);
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "the clone had not caught up after {wait}s; it goes on copying, so run this again, or \
+                     `SHARD MEMBER REMOVE {member}` on shard {hot} and stop it"
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        }
+        fenced_at = std::time::Instant::now();
+        let id = format!("{:x}-{:x}", now_secs(), std::process::id());
+        let fence = async {
+            for sql in [format!("SHARD FENCE RANGE {lo:#x} {hi:#x}"), "SHARD FENCE REFERENCE TABLES".to_string()] {
+                src.run(&sql).await.map_err(|e| format!("fencing shard {hot}: {e}"))?;
+            }
+            drain_writers(&src).await?;
+            src.run(&format!("SHARD SPLIT RANGE {lo:#x} {hi:#x} TO {new_id} AS '{id}'"))
+                .await
+                .map_err(|e| format!("the Split entry on shard {hot}: {e}"))?;
+            fail_point("after-split", "source")?;
+            // It restarts at the entry, and then elects itself.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+            loop {
+                if let Ok(c) = Client::connect(new_native, options.clone()).await
+                    && let Ok(Some(s)) = split_side(&c, "clone").await
+                    && s.1 == "detached"
+                {
+                    break;
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!("shard {new_id} did not come back from the Split entry within 120s; see its log"));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+            Ok::<_, String>(())
+        };
+        if let Err(e) = fence.await {
+            return Err(undo(e).await);
+        }
+    } else {
+        fenced_at = std::time::Instant::now();
+    }
+    // From here on both sides say which split they are of, whoever made it.
+    let ready = async {
+        let c = Client::connect(new_native, options.clone()).await.map_err(|e| format!("shard {new_id}: {e}"))?;
+        let there = split_side(&c, "clone").await?;
+        let here = split_side(&src, "source").await?;
+        let same = |a: &SplitRow, b: &SplitRow| (a.2, &a.3, &a.4, &a.5) == (b.2, &b.3, &b.4, &b.5);
+        if !matches!((&here, &there), (Some(a), Some(b)) if same(a, b)) {
+            return Err(format!(
+                "shard {new_id} split off from shard {hot} by another split than the one shard {hot} holds its fence for: shard \
+                 {hot} has taken writes since, which the clone lacks"
+            ));
+        }
+        let (a, b) = (here.as_ref().and_then(|s| s.3.clone()), here.as_ref().and_then(|s| s.4.clone()));
+        if (a.as_deref(), b.as_deref()) != (Some(format!("{lo:#x}").as_str()), Some(format!("{hi:#x}").as_str())) {
+            return Err(format!("the split under way is of blocks [{}, {}): pass --at to match", a.unwrap_or_default(), b.unwrap_or_default()));
+        }
+        // It leads once it has elected itself; a write says so.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while let Err(e) = Identity::of(grown, new_id).write(&c).await {
+            if std::time::Instant::now() >= deadline {
+                return Err(format!("shard {new_id} takes no writes: {e}"));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        src.run(&format!("SHARD MEMBER REMOVE {member}")).await.map_err(|e| format!("shard {hot}: removing the clone from its group: {e}"))?;
+        same_rows(map, grown, (hot, new_id), (lo, hi), options).await
+    };
+    if let Err(e) = ready.await {
+        return Err(undo(e).await);
+    }
+    let next = grown.reassign(lo, hi, new_id)?;
+    let path = clone_state(dir, new_id);
+    let mut state = MoveState {
+        fields: BTreeMap::from([
+            ("kind".to_string(), "range".to_string()),
+            ("clone".to_string(), member.to_string()),
+            ("lo".to_string(), format!("{lo:#x}")),
+            ("hi".to_string(), format!("{hi:#x}")),
+            ("from".to_string(), hot.to_string()),
+            ("to".to_string(), new_id.to_string()),
+            ("epoch".to_string(), next.epoch().to_string()),
+            ("moved_at".to_string(), now_secs().to_string()),
+            ("status".to_string(), HANDING_OFF.to_string()),
+        ]),
+        tables: Vec::new(),
+    };
+    let sig = write_signed(args, &handoff_map(&path), &next)?;
+    state.write(&path)?;
+    fail_point("after-state", "clone")?;
+    hand_off(&next, sig.as_deref(), options, (hot, new_id), lo, hi).await.map_err(|e| unfinished(&e, &path))?;
+    println!("blocks [{lo:#x}, {hi:#x}) were fenced for {} ms", fenced_at.elapsed().as_millis());
+    finish_clone(&next, options, (hot, new_id), (lo, hi)).await.map_err(|e| unfinished(&e, &path))?;
+    write_signed(args, out, &next)?;
+    state.fields.insert("status".to_string(), "moved".to_string());
+    state.write(&path)?;
+    println!("shard {new_id} split off from shard {hot}; map epoch {} written to {out}. Reload every router.", next.epoch());
+    println!("Each side's files of the other's blocks go at its next restart. Give shard {new_id} its own --s3-prefix before its first backup.");
+    Ok(())
+}
+
+/// Refuses a partition of `table` that crosses an edge of `[lo, hi)`.
+async fn straddles(c: &Client, table: &str, (lo, hi): (u64, u64)) -> std::result::Result<(), String> {
+    let quoted = rasterizeddb_client::quote_ident(table).map_err(|e| e.to_string())?;
+    let parts = c.run(&format!("SHOW PARTITIONS {quoted}")).await.map_err(|e| format!("{table}: {e}"))?;
+    for p in parts.iter() {
+        let point = |i: usize| -> std::result::Result<u128, String> {
+            let v: String = p.get(i).map_err(|e| e.to_string())?;
+            u128::from_str_radix(v.trim_start_matches("0x"), 16).map_err(|_| format!("{table}: partition bound {v:?}"))
+        };
+        let (plo, phi) = (point(1)?, point(2)?);
+        if [(lo as u128) << 16, (hi as u128) << 16].iter().any(|&e| plo < e && e < phi) {
+            let pid: i64 = p.get(0).map_err(|e| e.to_string())?;
+            return Err(format!(
+                "{table}'s partition {pid} covers [{plo:#x}, {phi:#x}), across an edge of blocks [{lo:#x}, {hi:#x}): split it first \
+                 (ALTER TABLE {table} SPLIT PARTITION …); nothing was moved"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Both sides of a clone split hold the moved blocks' rows: the same
+/// schema and the same number of them, in every database.
+async fn same_rows(
+    map: &ShardMap,
+    grown: &ShardMap,
+    (hot, new_id): (ShardId, ShardId),
+    (lo, hi): (u64, u64),
+    options: &Options,
+) -> std::result::Result<(), String> {
+    let here = each_database(map, hot, options).await?;
+    let there = each_database(grown, new_id, options).await?;
+    for (database, a) in &here {
+        let Some((_, b)) = there.iter().find(|(n, _)| n == database) else {
+            return Err(format!("shard {new_id} has no database {database}"));
+        };
+        for table in partitioned_names(a).await? {
+            let quoted = rasterizeddb_client::quote_ident(&table).map_err(|e| e.to_string())?;
+            let (x, y) = (fingerprint(a, hot, &table, &quoted).await?, fingerprint(b, new_id, &table, &quoted).await?);
+            if x != y {
+                return Err(format!("{database}.{table} has another schema on shard {new_id} than on shard {hot}"));
+            }
+        }
+        let keyed = match sharded_tables(a).await {
+            Ok(t) => t,
+            Err(e) => {
+                println!("{database}: the moved rows are not counted ({e})");
+                continue;
+            }
+        };
+        for (table, column, family) in keyed {
+            let filter = Selection::Blocks { lo, hi }.filter(&column, &family)?;
+            let quoted = rasterizeddb_client::quote_ident(&table).map_err(|e| e.to_string())?;
+            let sql = format!("SELECT COUNT(*) FROM {quoted} WHERE {filter}");
+            let count = async |c: &Client, id: ShardId| -> std::result::Result<i64, String> {
+                let r: Vec<(i64,)> = c.fetch_all(&sql, &[]).await.map_err(|e| format!("{database}.{table} on shard {id}: {e}"))?;
+                r.first().map(|r| r.0).ok_or_else(|| format!("{database}.{table} on shard {id}: no count"))
+            };
+            let (x, y) = (count(a, hot).await?, count(b, new_id).await?);
+            if x != y {
+                return Err(format!("{database}.{table}: shard {hot} holds {x} of the moved rows and shard {new_id} {y}"));
+            }
+            println!("{database}.{table}: {x} rows on both sides");
+        }
+    }
+    Ok(())
+}
+
+/// After a clone split's hand-off: each side gives up, in every database,
+/// the blocks that are the other's, and the source takes writes to its
+/// reference tables again. Every step may be run again.
+async fn finish_clone(
+    next: &ShardMap,
+    options: &Options,
+    (hot, new_id): (ShardId, ShardId),
+    (lo, hi): (u64, u64),
+) -> std::result::Result<(), String> {
+    let src = each_database(next, hot, options).await?;
+    // The map names the new shard on every other one by now: a write to a
+    // reference table under an older map is refused, and one under it
+    // reaches the new shard too.
+    if let Some((_, c)) = src.first() {
+        c.run("SHARD UNFENCE REFERENCE TABLES").await.map_err(|e| format!("shard {hot}: {e}"))?;
+    }
+    for (database, c) in &src {
+        c.run(&format!("SHARD GIVE RANGE {lo:#x} {hi:#x}")).await.map_err(|e| format!("shard {hot}, database {database}: {e}"))?;
+    }
+    for id in [hot, new_id] {
+        let c = connect(next, id, options).await?;
+        Identity::of(next, id).write(&c).await.map_err(|e| format!("shard {id}: {e}"))?;
+    }
+    for (database, c) in each_database(next, new_id, options).await? {
+        for (a, b) in [(0, lo), (hi, rasterizeddb_router::shard_map::BLOCKS)] {
+            if a < b {
+                c.run(&format!("SHARD GIVE RANGE {a:#x} {b:#x}"))
+                    .await
+                    .map_err(|e| format!("shard {new_id}, database {database}: {e}"))?;
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Runs `moves` from `map` (rebalance --apply, split): each copied,
@@ -1875,6 +2236,9 @@ async fn resume_hand_off(state_path: &str, options: &Options) -> std::result::Re
     let (from, to) = (state.shard("from")?, state.shard("to")?);
     println!("finishing the hand-off in {state_path}: blocks [{lo:#x}, {hi:#x}) from shard {from} to shard {to}, map epoch {}", next.epoch());
     hand_off(&next, signature.as_deref(), options, (from, to), lo, hi).await.map_err(|e| unfinished(&e, state_path))?;
+    if state.fields.contains_key("clone") {
+        finish_clone(&next, options, (from, to), (lo, hi)).await.map_err(|e| unfinished(&e, state_path))?;
+    }
     state.fields.insert("status".to_string(), "moved".to_string());
     state.write(state_path)?;
     Ok(next)
@@ -1987,7 +2351,10 @@ async fn newest_flush(c: &Client, id: ShardId) -> std::result::Result<Option<(St
 }
 
 async fn cluster_backup(args: &Args, options: &Options) -> std::result::Result<(), String> {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+    if let Some(name) = args.opt("mark") {
+        return backup_mark(name, args, options).await;
+    }
     let map_path = args.one("map")?;
     let map = read_map(map_path)?;
     let out = args.one("out")?;
@@ -2012,67 +2379,27 @@ async fn cluster_backup(args: &Args, options: &Options) -> std::result::Result<(
     for (id, c) in &shards {
         c.run("BACKUP WAL").await.map_err(|e| format!("shard {id}: BACKUP WAL: {e}"))?;
     }
-    const HOLD_MS: u64 = 5_000;
-    anchor.run(&format!("SHARD HOLD COMMITS {HOLD_MS}")).await.map_err(|e| format!("anchor shard {home}: {e}"))?;
-    let mut held_at = Instant::now();
+    let mut hold = Hold::take(anchor, home).await?;
     let cut = async {
-        // Renewed well before it lapses; a lapse means a decision may have
-        // landed between two shards' points, and the cut is refused.
-        let renew = async |held_at: &mut Instant| -> std::result::Result<(), String> {
-            if held_at.elapsed() >= Duration::from_millis(HOLD_MS) {
-                return Err("the commit hold lapsed while the shards were flushed; run the backup again".to_string());
-            }
-            if held_at.elapsed() >= Duration::from_millis(1_500) {
-                anchor.run(&format!("SHARD HOLD COMMITS {HOLD_MS}")).await.map_err(|e| format!("anchor shard {home}: {e}"))?;
-                *held_at = Instant::now();
-            }
-            Ok(())
-        };
-        // Every commit already decided, finished on every shard.
-        let deadline = Instant::now() + Duration::from_secs(4);
-        loop {
-            let mut in_flight = Vec::new();
-            for (id, c) in &shards {
-                let prepared: Vec<(String, i64)> =
-                    c.fetch_all("SHOW PREPARED TRANSACTIONS", &[]).await.map_err(|e| format!("shard {id}: {e}"))?;
-                for (gid, _) in prepared {
-                    let quoted = gid.replace('\'', "''");
-                    let decided: Vec<(String,)> = anchor
-                        .fetch_all(&format!("SHOW SHARD DECISION '{quoted}'"), &[])
-                        .await
-                        .map_err(|e| format!("anchor shard {home}: {e}"))?;
-                    if decided.first().is_some_and(|(d,)| d == "commit") {
-                        in_flight.push(format!("{gid} on shard {id}"));
-                    }
-                }
-            }
-            if in_flight.is_empty() {
-                break;
-            }
-            if Instant::now() >= deadline {
-                return Err(format!("decided commits did not finish on every shard: {}; run the backup again", in_flight.join(", ")));
-            }
-            renew(&mut held_at).await?;
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+        hold.settle(&shards).await?;
         let mut points = Vec::new();
         for (id, c) in &shards {
-            renew(&mut held_at).await?;
+            hold.renew().await?;
             c.run("BACKUP WAL").await.map_err(|e| format!("shard {id}: BACKUP WAL: {e}"))?;
             let Some(point) = newest_flush(c, *id).await? else {
                 return Err(format!("shard {id}'s archive holds no log flush: is it started with --s3-bucket?"));
             };
             points.push((*id, point));
         }
-        renew(&mut held_at).await?;
+        hold.renew().await?;
         // Out of the second of every point before letting decisions go: a
         // restore to a time takes every flush at or before it.
         tokio::time::sleep(Duration::from_millis(1_100)).await;
-        renew(&mut held_at).await?;
+        hold.renew().await?;
         Ok::<_, String>(points)
     }
     .await;
-    let _ = anchor.run("SHARD RELEASE COMMITS").await;
+    hold.release().await;
     let points = cut?;
     let map_copy = format!("{out}.map");
     std::fs::write(&map_copy, map.to_text()).map_err(|e| format!("{map_copy}: {e}"))?;
@@ -2090,6 +2417,288 @@ async fn cluster_backup(args: &Args, options: &Options) -> std::result::Result<(
     std::fs::write(&tmp, &text).map_err(|e| format!("{tmp}: {e}"))?;
     std::fs::rename(&tmp, out).map_err(|e| format!("{out}: {e}"))?;
     println!("cluster backup written to {out}");
+    Ok(())
+}
+
+/// Commit decisions held on the anchor shard (`SHARD HOLD COMMITS`), over a
+/// connection of its own, and renewed while the shards take their points.
+struct Hold {
+    anchor: Client,
+    home: ShardId,
+    began: std::time::Instant,
+    since: std::time::Instant,
+}
+
+impl Hold {
+    const MS: u64 = 5_000;
+
+    async fn take(anchor: Client, home: ShardId) -> std::result::Result<Hold, String> {
+        // Counted from before the request: the anchor's own count starts later.
+        let since = std::time::Instant::now();
+        anchor.run(&format!("SHARD HOLD COMMITS {}", Self::MS)).await.map_err(|e| format!("anchor shard {home}: {e}"))?;
+        Ok(Hold { anchor, home, began: since, since })
+    }
+
+    /// Whether the hold still stood, and it renewed well before it lapses. A
+    /// lapse means a decision may have landed between two shards' points,
+    /// and the cut is refused.
+    async fn renew(&mut self) -> std::result::Result<(), String> {
+        const LAPSED: &str = "the commit hold lapsed before every shard had its point; run the backup again";
+        if self.since.elapsed() >= std::time::Duration::from_millis(1_500) {
+            let since = std::time::Instant::now();
+            self.anchor
+                .run(&format!("SHARD HOLD COMMITS {}", Self::MS))
+                .await
+                .map_err(|e| format!("anchor shard {}: {e}", self.home))?;
+            // The answer says the hold stands from now on; the old one must
+            // have stood until the request arrived, which is before now.
+            if self.since.elapsed() >= std::time::Duration::from_millis(Self::MS) {
+                return Err(LAPSED.to_string());
+            }
+            self.since = since;
+        }
+        Ok(())
+    }
+
+    /// Waits until every commit already decided is finished on every shard.
+    async fn settle(&mut self, shards: &[(ShardId, Client)]) -> std::result::Result<(), String> {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(4);
+        loop {
+            let mut in_flight = Vec::new();
+            for (id, c) in shards {
+                let prepared: Vec<(String, i64)> =
+                    c.fetch_all("SHOW PREPARED TRANSACTIONS", &[]).await.map_err(|e| format!("shard {id}: {e}"))?;
+                for (gid, _) in prepared {
+                    let quoted = gid.replace('\'', "''");
+                    let decided: Vec<(String,)> = self
+                        .anchor
+                        .fetch_all(&format!("SHOW SHARD DECISION '{quoted}'"), &[])
+                        .await
+                        .map_err(|e| format!("anchor shard {}: {e}", self.home))?;
+                    if decided.first().is_some_and(|(d,)| d == "commit") {
+                        in_flight.push(format!("{gid} on shard {id}"));
+                    }
+                }
+            }
+            if in_flight.is_empty() {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(format!("decided commits did not finish on every shard: {}; run the backup again", in_flight.join(", ")));
+            }
+            self.renew().await?;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// As [`Hold::renew`], whatever the age: the last look after the last point.
+    async fn renew_now(&mut self) -> std::result::Result<(), String> {
+        if self.since.elapsed() >= std::time::Duration::from_millis(Self::MS) {
+            return Err("the commit hold lapsed before every shard had its point; run the backup again".to_string());
+        }
+        Ok(())
+    }
+
+    async fn release(self) {
+        let _ = self.anchor.run("SHARD RELEASE COMMITS").await;
+    }
+}
+
+/// `SHOW CLUSTER MARKS`' rows, and `CLUSTER BACKUP MARK`'s: name, taken at,
+/// state, restorable, shard, map epoch, map digest, prepared, points, map.
+type MarkRow = (String, String, String, String, Option<i64>, Option<i64>, Option<String>, i64, String, Option<String>);
+
+async fn marks_of(c: &Client, id: ShardId) -> std::result::Result<Vec<MarkRow>, String> {
+    c.fetch_all("SHOW CLUSTER MARKS", &[]).await.map_err(|e| format!("shard {id}: SHOW CLUSTER MARKS: {e}"))
+}
+
+/// The mark's row of every shard of `rows`, if together they are one point
+/// of the cluster: every shard has it archived and restorable, taken as the
+/// shard the map says, under one map.
+fn one_point<'a>(name: &str, rows: &'a [(ShardId, Vec<MarkRow>)]) -> std::result::Result<Vec<(ShardId, &'a MarkRow)>, String> {
+    let mut out: Vec<(ShardId, &MarkRow)> = Vec::new();
+    let mut wrong = Vec::new();
+    for (id, marks) in rows {
+        match marks.iter().find(|m| m.0 == name) {
+            None => wrong.push(format!("shard {id} has no such mark")),
+            Some(m) if m.4 != Some(*id as i64) => wrong.push(format!("shard {id}'s was taken by {}", m.4.map_or("no shard".to_string(), |s| format!("shard {s}")))),
+            Some(m) if m.2 != "archived" => wrong.push(format!("shard {id}'s is not archived yet")),
+            Some(m) if m.3 != "yes" => wrong.push(format!("shard {id} keeps no snapshot from before it")),
+            Some(m) => out.push((*id, m)),
+        }
+    }
+    if let Some((first, a)) = out.first()
+        && let Some((other, b)) = out.iter().find(|(_, m)| (m.5, &m.6) != (a.5, &a.6))
+    {
+        wrong.push(format!("shard {first} took it at map epoch {} and shard {other} at {}", a.5.unwrap_or(0), b.5.unwrap_or(0)));
+    }
+    if wrong.is_empty() { Ok(out) } else { Err(format!("the mark {name:?} is not a point of the whole cluster: {}", wrong.join("; "))) }
+}
+
+/// `backup --mark NAME`: every shard's logs marked while commit decisions
+/// are held, then archived without holding anything.
+async fn backup_mark(name: &str, args: &Args, options: &Options) -> std::result::Result<(), String> {
+    let map = read_map(args.one("map")?)?;
+    let home: ShardId = match args.opt("home") {
+        Some(h) => h.parse().map_err(|_| "--home takes a shard id".to_string())?,
+        None => map.shards().first().map(|s| s.id).ok_or("the map has no shards")?,
+    };
+    let quoted = name.replace('\'', "''");
+    let mut shards = Vec::new();
+    for info in map.shards() {
+        shards.push((info.id, connect(&map, info.id, options).await?));
+    }
+    // Refused before anything is taken, so that undoing a failure below
+    // never drops a mark an earlier run made.
+    for (id, c) in &shards {
+        if marks_of(c, *id).await?.iter().any(|m| m.0 == name) {
+            return Err(format!("shard {id} already has a mark {name:?}; drop it (`rdb-shard drop-mark`) or take another name"));
+        }
+    }
+    if args.has("snapshot") {
+        for (id, c) in &shards {
+            c.run("BACKUP DATABASE").await.map_err(|e| format!("shard {id}: BACKUP DATABASE: {e}"))?;
+            println!("shard {id}: snapshot taken");
+        }
+    }
+    let mut hold = Hold::take(connect(&map, home, options).await?, home).await?;
+    let taken = async {
+        hold.settle(&shards).await?;
+        for (id, c) in &shards {
+            hold.renew().await?;
+            c.run(&format!("CLUSTER BACKUP MARK '{quoted}' EPOCH {} NOWAIT", map.epoch()))
+                .await
+                .map_err(|e| format!("shard {id}: {e}"))?;
+        }
+        // Held to the last point.
+        hold.renew_now().await
+    }
+    .await;
+    let held = hold.began.elapsed();
+    hold.release().await;
+    let archived = async {
+        taken?;
+        println!("every shard marked; commit decisions were held for {} ms", held.as_millis());
+        let mut rows = Vec::new();
+        for (id, c) in &shards {
+            c.run("BACKUP WAL").await.map_err(|e| format!("shard {id}: BACKUP WAL: {e}"))?;
+            rows.push((*id, marks_of(c, *id).await?));
+        }
+        for (id, m) in one_point(name, &rows)? {
+            println!("shard {id}: {} (map epoch {}, {} prepared)", m.8, m.5.unwrap_or(0), m.7);
+        }
+        Ok::<_, String>(())
+    }
+    .await;
+    if let Err(e) = archived {
+        // Part of a mark is no point of the cluster.
+        let left = drop_everywhere(&quoted, &shards).await;
+        return Err(if left.is_empty() {
+            format!("{e}; the mark was dropped again")
+        } else {
+            format!("{e}; the mark could not be dropped again: {} (`rdb-shard drop-mark`)", left.join("; "))
+        });
+    }
+    println!("mark {name:?} archived on every shard; restore with `rdb-shard restore --mark`");
+    Ok(())
+}
+
+/// Drops the mark on every shard that has it; what failed.
+async fn drop_everywhere(quoted: &str, shards: &[(ShardId, Client)]) -> Vec<String> {
+    let mut left = Vec::new();
+    for (id, c) in shards {
+        match c.run(&format!("CLUSTER BACKUP DROP MARK '{quoted}'")).await {
+            Ok(_) => {}
+            Err(e) if e.to_string().contains("there is no backup mark") => {}
+            Err(e) => left.push(format!("shard {id}: {e}")),
+        }
+    }
+    left
+}
+
+/// `marks --map MAP`: the cluster's marks, and what keeps one from being
+/// restored.
+async fn list_marks(args: &Args, options: &Options) -> std::result::Result<(), String> {
+    let rows = marks_everywhere(&read_map(args.one("map")?)?, options).await?;
+    let mut names: Vec<(&str, &str)> = rows.iter().flat_map(|(_, m)| m).map(|m| (m.1.as_str(), m.0.as_str())).collect();
+    names.sort();
+    let mut seen = std::collections::BTreeSet::new();
+    for (at, name) in names {
+        if seen.insert(name) {
+            match one_point(name, &rows) {
+                Ok(points) => println!("{name}  {at}  restorable, map epoch {}", points.first().and_then(|(_, m)| m.5).unwrap_or(0)),
+                Err(e) => println!("{name}  {at}  NOT restorable: {e}"),
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn marks_everywhere(map: &ShardMap, options: &Options) -> std::result::Result<Vec<(ShardId, Vec<MarkRow>)>, String> {
+    let mut rows = Vec::new();
+    for info in map.shards() {
+        let c = connect(map, info.id, options).await?;
+        rows.push((info.id, marks_of(&c, info.id).await?));
+    }
+    Ok(rows)
+}
+
+/// `drop-mark --map MAP --mark NAME`.
+async fn drop_mark(args: &Args, options: &Options) -> std::result::Result<(), String> {
+    let map = read_map(args.one("map")?)?;
+    let name = args.one("mark")?;
+    let mut shards = Vec::new();
+    for info in map.shards() {
+        shards.push((info.id, connect(&map, info.id, options).await?));
+    }
+    let left = drop_everywhere(&name.replace('\'', "''"), &shards).await;
+    if left.is_empty() { Ok(()) } else { Err(left.join("; ")) }
+}
+
+/// `restore --mark NAME`: checks the mark is one point of every shard, writes
+/// the map it was taken under, and prints what to run.
+async fn restore_mark(name: &str, args: &Args, options: &Options) -> std::result::Result<(), String> {
+    let out = args.one("out")?;
+    let now = read_map(args.one("map")?)?;
+    // A shard the cluster has gained since has no part in the mark; the
+    // mark's own map says which must have it.
+    let mut rows = marks_everywhere(&now, options).await?;
+    let text = rows
+        .iter()
+        .flat_map(|(_, m)| m)
+        .find(|m| m.0 == name)
+        .and_then(|m| m.9.clone())
+        .ok_or_else(|| format!("no shard has a mark {name:?} (`rdb-shard marks` lists them)"))?;
+    let then = ShardMap::from_text(&text).map_err(|e| format!("the mark's map: {e}"))?;
+    if then.cluster_id() != now.cluster_id() {
+        return Err(format!("the mark is of cluster {:032x}, not {:032x}", then.cluster_id(), now.cluster_id()));
+    }
+    if let Some(gone) = then.shards().iter().find(|s| now.shard(s.id).is_none()) {
+        return Err(format!(
+            "shard {} was in the cluster at the mark and is not in the map given, so its archive cannot be checked; add it to the map",
+            gone.id
+        ));
+    }
+    rows.retain(|(id, _)| then.shard(*id).is_some());
+    let points = one_point(name, &rows)?;
+    write_signed(args, out, &then)?;
+    let q = name.replace('\'', "'\\''");
+    println!("Every shard's archive holds the mark {name:?}. To restore the cluster to it:");
+    println!("  1. Stop every gateway, then every shard.");
+    println!("  2. Restore each shard into a new directory, with its usual --s3-* flags (its current prefix) and:");
+    for (id, _) in &points {
+        println!("       shard {id}: --restore-to <new dir> --restore-at-mark '{q}'");
+    }
+    println!("  3. Start each shard on its new directory (--location) with the map of the mark, {out}, and a NEW");
+    println!("     --s3-prefix: the restore is a new timeline, and the old prefix also holds what came after the mark.");
+    println!("     Where an address changed since, edit it there and raise the map's epoch by one.");
+    println!("     A shard that is a Raft group: copy the restored directory to every member before starting any, and");
+    println!("     start them all as a new group.");
+    if then.shards().len() < now.shards().len() {
+        println!("     Shards added since the mark have no rows in it: leave them stopped, and out of the gateways' map.");
+    }
+    println!("  4. Roll back what was prepared and undecided at the mark: rdb-shard resolve --map {out} --home <anchor> --grace 0");
+    println!("  5. Start the gateways, with the same map.");
     Ok(())
 }
 
@@ -2119,6 +2728,9 @@ fn read_manifest(path: &str) -> std::result::Result<(String, Vec<(ShardId, Strin
 }
 
 async fn cluster_restore(args: &Args, options: &Options) -> std::result::Result<(), String> {
+    if let Some(name) = args.opt("mark") {
+        return restore_mark(name, args, options).await;
+    }
     let manifest = args.one("manifest")?;
     let (map_path, points) = read_manifest(manifest)?;
     let map_path = args.opt("map").map(str::to_string).unwrap_or(map_path);

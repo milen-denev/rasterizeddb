@@ -272,6 +272,7 @@ Restore:
 | `--restore-to <DIR>` | Restore into `DIR` and exit |
 | `--restore-at-lsn <N>` | Exact cut on the commit sequence |
 | `--restore-at-time <TS>` | Cut at the last flush at or before `TS` |
+| `--restore-at-mark <NAME>` | Exact cut of every database at a mark (`CLUSTER BACKUP MARK`, §8.1) |
 | `--restore-snapshot <ID>` | That snapshot, and only enough log to make it consistent |
 | `--restore-from-copy` | Read the second copy instead of the backup (§10.19) |
 | `--restore-replace` | Allow in-place restore over a non-empty `--location` |
@@ -303,6 +304,9 @@ BACKUP DATABASE;                  -- snapshot, then archive, so it is restorable
 BACKUP DATABASE TO S3;            -- same; naming the destination reads better
 BACKUP DATABASE FULL;             -- reuses nothing an earlier snapshot stored
 BACKUP WAL;                       -- point-in-time barrier: archive everything so far
+CLUSTER BACKUP MARK 'name';       -- name this point, and archive up to it (§8.1)
+CLUSTER BACKUP DROP MARK 'name';  -- forget it; retention may then remove what it needed
+SHOW CLUSTER MARKS;               -- one row per mark
 BACKUP PRUNE;                     -- apply the retention policy now
 BACKUP COPY;                      -- bring the second copy up to date now (§10.19)
 BACKUP ROTATE KEY;                -- seal under a new data key from now on (§10.18)
@@ -322,6 +326,29 @@ the same statement recogniser.
 swapped the files underneath the server executing it would leave every open
 table reading storage that no longer describes what it thinks it does. In-place
 restore is `--restore-from-s3`, which runs before any table is opened.
+
+### 8.1 Marks
+
+A mark is a named point a restore stops at exactly. It records the commit
+sequence of every database's log at one moment, where `AT LSN` names only one
+log's, and the transactions prepared then. It works on any server with
+backups; `rdb-shard backup --mark` takes the same mark on every shard of a
+cluster (sharding.md §12).
+
+- `CLUSTER BACKUP MARK 'name'` returns once the logs are archived up to it.
+  With `NOWAIT` it returns once the mark is durable on the server, and the next
+  log flush archives it. `EPOCH n` refuses on a shard that serves another map
+  epoch.
+- `SHOW CLUSTER MARKS` answers `name`, `taken_at`, `state` (`pending` or
+  `archived`), `restorable`, `shard`, `map_epoch`, `map_digest`, `prepared`,
+  `points` and `map`.
+- Retention (`BACKUP PRUNE`, `--s3-retain-snapshots`, `--s3-rollover-hours`)
+  keeps the snapshot and the bundles a mark needs. A mark is kept until it is
+  dropped, and so is its storage.
+- Marks are a list in the catalogue. A catalogue without marks is written as
+  before. A server older than 1.2.10 reads one with marks, but drops them when
+  it writes it, and its pruning does not know them: do not let an older server
+  archive to a prefix whose marks you need.
 
 ## 9. What it costs in requests
 

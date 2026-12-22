@@ -81,9 +81,20 @@ pub enum Introspect {
     /// '<map>'`: a shard's side of a move (sharding-plan.md B2). Admin only
     /// (`pgwire::privileged_statement`).
     ShardAdmin(ShardAdmin),
+    /// `SHOW DATABASE QUOTA`: this database's storage limit and what it
+    /// holds; to the server's administrator, every limited database's
+    /// (`core::tenant_quota`).
+    DatabaseQuota,
     /// `SHOW PREPARED TRANSACTIONS`: this database's prepared transactions
     /// (sharding-plan.md B5).
     PreparedTransactions,
+    /// `SHOW SHARD CLOCK`: the commit timestamps' clock
+    /// (`core::shard::clock`).
+    ShardClock,
+    /// `SHOW SHARD MEMBERS`: this shard's Raft group.
+    ShardMembers,
+    /// `SHOW SHARD SPLIT`: the clone split this node is a side of.
+    ShardSplit,
     /// `SHOW SHARD DECISION 'gid'`: `commit`, `abort` or no row.
     Decision(String),
     /// A table's 128-bit schema fingerprint, as cluster DDL compares them
@@ -138,6 +149,22 @@ pub enum ShardAdmin {
     /// `SHARD HOST ROLE 'db' 'role'` / `SHARD UNHOST ROLE 'db' 'role'`: the
     /// placement hook's list of per-user-shard roles this shard admits.
     HostRole { database: String, role: String, on: bool },
+    /// `SHARD FENCE REFERENCE TABLES` / `SHARD UNFENCE REFERENCE TABLES`:
+    /// their writes on this shard held, as a range's are.
+    FenceReference { on: bool },
+    /// `SHARD SPLIT RANGE <lo> <hi> TO <shard> AS '<id>'`: the entry at which
+    /// the clone that becomes `<shard>` leaves this shard's Raft group with
+    /// those blocks (sharding.md §18). They must be fenced.
+    Split { lo: u64, hi: u64, to: u32, id: String },
+    /// `SHARD MEMBER ADD <id> AT '<addr:port>'`: a new member of this
+    /// shard's Raft group, as a learner; `PROMOTE <id>` makes it a voter,
+    /// `REMOVE <id>` takes it out. On the leader.
+    MemberAdd { id: u64, address: String },
+    MemberPromote { id: u64 },
+    MemberRemove { id: u64 },
+    /// `SHARD MEMBER ADDRESS <id> AT '<addr:port>'`: where a member is
+    /// reached, for every member to keep.
+    MemberAddress { id: u64, address: String },
 }
 
 // ---------------------------------------------------------------------------
@@ -163,6 +190,43 @@ fn parse_shard_admin(trimmed: &str, words: &[&str], original: &[&str]) -> Result
         Ok((lo, hi))
     };
     let admin = match words.get(1).copied() {
+        Some(kind @ ("FENCE" | "UNFENCE")) if words[2..] == ["REFERENCE", "TABLES"] => ShardAdmin::FenceReference { on: kind == "FENCE" },
+        Some("SPLIT") => {
+            let usage = || "the statement is `SHARD SPLIT RANGE <lo> <hi> TO <shard> AS '<id>'`".to_string();
+            if words.len() != 9 || words[2] != "RANGE" || words[5] != "TO" || words[7] != "AS" {
+                return Err(usage());
+            }
+            let (lo, hi) = (block(original[3])?, block(original[4])?);
+            if lo >= hi || hi > rasterizeddb_router::shard_map::BLOCKS {
+                return Err(format!("[{lo:#x}, {hi:#x}) is not a range of level-0 blocks"));
+            }
+            let id = original[8].trim_end_matches(';').strip_prefix('\'').and_then(|s| s.strip_suffix('\'')).ok_or_else(usage)?;
+            if id.is_empty() || id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                return Err("a split's id is 1 to 64 letters, digits and dashes".to_string());
+            }
+            ShardAdmin::Split { lo, hi, to: original[6].parse().map_err(|_| usage())?, id: id.to_string() }
+        }
+        Some("MEMBER") => {
+            let usage = || "the statement is `SHARD MEMBER ADD|ADDRESS <id> AT '<addr:port>'` or `SHARD MEMBER PROMOTE|REMOVE <id>`".to_string();
+            let id = original.get(3).and_then(|s| s.trim_end_matches(';').parse::<u64>().ok()).filter(|id| *id > 0).ok_or_else(usage)?;
+            let address = || -> Result<String, String> {
+                if words.len() != 6 || words[4] != "AT" {
+                    return Err(usage());
+                }
+                let a = original[5].trim_end_matches(';').strip_prefix('\'').and_then(|s| s.strip_suffix('\'')).ok_or_else(usage)?;
+                if a.rsplit_once(':').is_none_or(|(h, p)| h.is_empty() || p.parse::<u16>().is_err()) {
+                    return Err(format!("{a:?} is not ADDR:PORT"));
+                }
+                Ok(a.to_string())
+            };
+            match words[2] {
+                "ADD" => ShardAdmin::MemberAdd { id, address: address()? },
+                "ADDRESS" => ShardAdmin::MemberAddress { id, address: address()? },
+                "PROMOTE" if words.len() == 4 => ShardAdmin::MemberPromote { id },
+                "REMOVE" if words.len() == 4 => ShardAdmin::MemberRemove { id },
+                _ => return Err(usage()),
+            }
+        }
         Some("TAKE") => range().map(|(lo, hi)| ShardAdmin::Take { lo, hi })?,
         Some("GIVE") => range().map(|(lo, hi)| ShardAdmin::Give { lo, hi })?,
         Some("FENCE") => range().map(|(lo, hi)| ShardAdmin::Fence { lo, hi })?,
@@ -242,7 +306,7 @@ fn parse_shard_admin(trimmed: &str, words: &[&str], original: &[&str]) -> Result
             }
             ShardAdmin::HostRole { database: names[0].clone(), role: names[1].clone(), on: kind == "HOST" }
         }
-        _ => return Err("SHARD takes TAKE, GIVE, FENCE or UNFENCE RANGE, MAP INSTALL, DECIDE, HOLD COMMITS or RELEASE COMMITS".to_string()),
+        _ => return Err("SHARD takes TAKE, GIVE, FENCE or UNFENCE RANGE, FENCE or UNFENCE REFERENCE TABLES, SPLIT, MEMBER, MAP INSTALL, DECIDE, HOLD COMMITS or RELEASE COMMITS".to_string()),
     };
     Ok(Introspect::ShardAdmin(admin))
 }
@@ -341,6 +405,7 @@ pub fn parse(sql: &str) -> Option<Result<Introspect, String>> {
             }
             Some(Ok(Introspect::DatabaseStats))
         }
+        Some("DATABASE") if words.get(2).copied() == Some("QUOTA") && words.len() == 3 => Some(Ok(Introspect::DatabaseQuota)),
         Some("TABLE") if words.get(2).copied() == Some("STATS") => match original.get(3) {
             Some(name) if original.len() == 4 => {
                 Some(Ok(Introspect::TableStats(normalize_name(name))))
@@ -361,6 +426,9 @@ pub fn parse(sql: &str) -> Option<Result<Introspect, String>> {
         Some("PREPARED") if words.get(2).copied() == Some("TRANSACTIONS") && words.len() == 3 => {
             Some(Ok(Introspect::PreparedTransactions))
         }
+        Some("SHARD") if words.get(2).copied() == Some("CLOCK") && words.len() == 3 => Some(Ok(Introspect::ShardClock)),
+        Some("SHARD") if words.get(2).copied() == Some("MEMBERS") && words.len() == 3 => Some(Ok(Introspect::ShardMembers)),
+        Some("SHARD") if words.get(2).copied() == Some("SPLIT") && words.len() == 3 => Some(Ok(Introspect::ShardSplit)),
         Some("SHARD") if words.get(2).copied() == Some("LOAD") => {
             if words.len() > 3 {
                 return Some(Err("SHOW SHARD LOAD takes no arguments".to_string()));
@@ -535,8 +603,45 @@ pub fn result_fields(statement: &Introspect) -> Option<Vec<(String, DbType)>> {
         // partition's `hi` does not fit a BIGINT, and a `lo` past 2^63 would
         // read as negative. Hex, as the map log and the design write them.
         Introspect::ShardAdmin(_) => vec![text("result")],
+        // `limit_bytes` is NULL for a database without a limit; `state` is
+        // `ok`, `full` (writes refused) or `unlimited`.
+        Introspect::DatabaseQuota => {
+            vec![text("database"), number("used_bytes"), number("limit_bytes"), text("state"), number("refused_writes")]
+        }
         Introspect::PreparedTransactions => vec![text("gid"), number("transaction")],
         Introspect::Decision(_) => vec![text("decision")],
+        Introspect::ShardMembers => vec![
+            ("id".to_string(), DbType::I64),
+            // `leader`, `voter`, `witness` or `learner`.
+            ("role".to_string(), DbType::STRING),
+            ("self".to_string(), DbType::BOOL),
+            // NULL: this node was not told (its own, or a member's its flags
+            // do not name).
+            ("address".to_string(), DbType::STRING),
+            // How far its log matches, on the leader; its own on any node.
+            ("matched".to_string(), DbType::I64),
+            ("last_index".to_string(), DbType::I64),
+        ],
+        Introspect::ShardSplit => vec![
+            // `source` or `clone`.
+            ("side".to_string(), DbType::STRING),
+            // `copying` (a clone not split off), `split` (the source, its
+            // blocks fenced) or `detached` (a clone on its own).
+            ("state".to_string(), DbType::STRING),
+            ("shard".to_string(), DbType::I64),
+            ("lo".to_string(), DbType::STRING),
+            ("hi".to_string(), DbType::STRING),
+            ("id".to_string(), DbType::STRING),
+        ],
+        // `clock` and `last_commit` are NULL while `stamping` is `off`.
+        Introspect::ShardClock => vec![
+            text("stamping"),
+            number("clock"),
+            number("clock_ms"),
+            number("last_commit"),
+            number("prepared"),
+            number("open_snapshots"),
+        ],
         Introspect::SchemaFingerprint(_) => vec![text("table_name"), text("fingerprint"), number("schema_epoch")],
         Introspect::ShardLoad => vec![
             text("table_name"),
@@ -701,6 +806,13 @@ pub async fn execute(statement: &Introspect, database: &Arc<Database>) -> Vec<u8
         },
         Introspect::Shards => rows(shards()),
         Introspect::Decision(gid) => match decision_rows(gid) {
+            Ok(r) => rows(r),
+            Err(e) => failure(&e),
+        },
+        Introspect::DatabaseQuota => rows(database_quota(database).await),
+        Introspect::ShardClock => rows(shard_clock()),
+        Introspect::ShardMembers => rows(shard_members()),
+        Introspect::ShardSplit => match shard_split() {
             Ok(r) => rows(r),
             Err(e) => failure(&e),
         },
@@ -1056,6 +1168,48 @@ async fn tables(database: &Arc<Database>) -> Result<Vec<Row>, String> {
         ]));
     }
     Ok(out)
+}
+
+/// `SHOW DATABASE QUOTA`. The session's own database is measured now, so
+/// space just given back shows (and its writes go on) at once.
+async fn database_quota(database: &Arc<Database>) -> Vec<Row> {
+    use crate::core::tenant_quota;
+    let line = |name: &str, used: u64, limit: Option<u64>, refused: u64| {
+        let state = match limit {
+            Some(limit) if used >= limit => "full",
+            Some(_) => "ok",
+            None => "unlimited",
+        };
+        row(&[
+            Cell::Text(name.to_string()),
+            Cell::Number(used),
+            limit.map_or(Cell::Null, Cell::Number),
+            Cell::Text(state.to_string()),
+            Cell::Number(refused),
+        ])
+    };
+    let policy = crate::core::policy_hooks::tenancy();
+    let limit = tenant_quota::enabled().then(|| policy.limits(&database.name).max_bytes).flatten();
+    let used = crate::core::rql::catalog_views::database_bytes(database).await;
+    if let Some(limit) = limit {
+        tenant_quota::record(&database.name, used, limit);
+    }
+    let refused = tenant_quota::usage_of(&database.name).map_or(0, |u| u.refusals);
+    let mut out = vec![line(&database.name, used, limit, refused)];
+    let admin = crate::core::cancel::viewer().is_some_and(|v| {
+        policy.is_process_admin(&crate::core::policy_hooks::SessionContext {
+            role: &v.user,
+            database: &database.name,
+            protocol: "",
+            superuser: v.superuser,
+        })
+    });
+    if admin {
+        for u in tenant_quota::usage().iter().filter(|u| u.database != database.name) {
+            out.push(line(&u.database, u.used, Some(u.limit), u.refusals));
+        }
+    }
+    out
 }
 
 /// The whole database, as one metric per row.
@@ -1998,6 +2152,100 @@ fn decision_rows(_gid: &str) -> Result<Vec<Row>, String> {
     Ok(Vec::new())
 }
 
+#[cfg(feature = "sharding")]
+fn shard_clock() -> Vec<Row> {
+    let c = crate::core::shard::clock::shown();
+    let stamp = |t: u64| if t == 0 { Cell::Null } else { Cell::Number(t) };
+    vec![row(&[
+        Cell::Text(if c.active { "on" } else { "off" }.to_string()),
+        stamp(c.clock),
+        stamp(crate::replication::hlc::physical_ms(c.clock)),
+        stamp(c.last_commit),
+        Cell::Number(c.prepared as u64),
+        Cell::Number(c.open_snapshots as u64),
+    ])]
+}
+
+#[cfg(not(feature = "sharding"))]
+fn shard_clock() -> Vec<Row> {
+    Vec::new()
+}
+
+/// `SHOW SHARD MEMBERS`: nothing where no Raft group runs.
+#[cfg(feature = "sharding_raft")]
+fn shard_members() -> Vec<Row> {
+    let Some((group, node)) = crate::core::shard::raft_apply::group() else {
+        return Vec::new();
+    };
+    let s = group.status();
+    let transport = crate::core::shard::raft_net::transport();
+    let mut ids: Vec<(u64, bool)> = s.voters.iter().map(|v| (*v, true)).chain(s.learners.iter().map(|l| (*l, false))).collect();
+    if !ids.iter().any(|(id, _)| *id == node) {
+        // A node that joins and has no snapshot yet.
+        ids.push((node, false));
+    }
+    ids.sort_unstable();
+    let witnesses = group.witnesses();
+    ids.into_iter()
+        .map(|(id, voter)| {
+            let role = match voter {
+                _ if s.leader == Some(id) => "leader",
+                true if witnesses.contains(&id) => "witness",
+                true => "voter",
+                false => "learner",
+            };
+            let matched = if id == node { Some(s.last_index) } else { s.matched.get(&id).copied() };
+            row(&[
+                Cell::Number(id),
+                Cell::Text(role.to_string()),
+                Cell::Flag(id == node),
+                transport.and_then(|t| t.address(id)).map_or(Cell::Null, Cell::Text),
+                matched.map_or(Cell::Null, Cell::Number),
+                Cell::Number(s.last_index),
+            ])
+        })
+        .collect()
+}
+
+#[cfg(not(feature = "sharding_raft"))]
+fn shard_members() -> Vec<Row> {
+    Vec::new()
+}
+
+/// `SHOW SHARD SPLIT`.
+#[cfg(feature = "sharding_raft")]
+fn shard_split() -> Result<Vec<Row>, String> {
+    use crate::core::shard::{ownership, raft_apply, raft_snapshot};
+    let line = |side: &str, state: &str, to: u32, at: Option<&ownership::Split>| {
+        let text = |t: Option<String>| t.map_or(Cell::Null, Cell::Text);
+        row(&[
+            Cell::Text(side.to_string()),
+            Cell::Text(state.to_string()),
+            Cell::Number(to as u64),
+            text(at.map(|s| format!("{:#x}", s.lo))),
+            text(at.map(|s| format!("{:#x}", s.hi))),
+            text(at.map(|s| s.id.clone())),
+        ])
+    };
+    let mut out = Vec::new();
+    if let Some(to) = raft_apply::clone_of_another() {
+        out.push(line("clone", "copying", to, None));
+    } else if let Some(dir) = ownership::data_dir()
+        && let Some(off) = raft_snapshot::SplitOff::load(dir)?
+    {
+        out.push(line("clone", "detached", off.split.to, Some(&off.split)));
+    }
+    if let Some(split) = ownership::current().and_then(|o| o.split.clone()) {
+        out.push(line("source", "split", split.to, Some(&split)));
+    }
+    Ok(out)
+}
+
+#[cfg(not(feature = "sharding_raft"))]
+fn shard_split() -> Result<Vec<Row>, String> {
+    Ok(Vec::new())
+}
+
 #[cfg(feature = "sharding_2pc")]
 fn prepared_transactions(database: &Arc<Database>) -> Result<Vec<Row>, String> {
     Ok(database
@@ -2012,11 +2260,135 @@ fn prepared_transactions(_database: &Arc<Database>) -> Result<Vec<Row>, String> 
     Ok(Vec::new())
 }
 
-/// Runs a `SHARD …` statement (sharding-plan.md B2).
+/// The statement again, where every member of a shard's Raft group has to
+/// run it: what decides which rows a shard takes and serves.
+#[cfg(feature = "sharding_raft")]
+fn shared_text(admin: &ShardAdmin) -> Option<String> {
+    let q = |s: &str| s.replace('\'', "''");
+    Some(match admin {
+        ShardAdmin::Take { lo, hi } => format!("SHARD TAKE RANGE {lo:#x} {hi:#x}"),
+        ShardAdmin::Give { lo, hi } => format!("SHARD GIVE RANGE {lo:#x} {hi:#x}"),
+        ShardAdmin::Fence { lo, hi } => format!("SHARD FENCE RANGE {lo:#x} {hi:#x}"),
+        ShardAdmin::Unfence { lo, hi } => format!("SHARD UNFENCE RANGE {lo:#x} {hi:#x}"),
+        ShardAdmin::FenceReference { on } => format!("SHARD {} REFERENCE TABLES", if *on { "FENCE" } else { "UNFENCE" }),
+        ShardAdmin::Split { lo, hi, to, id } => format!("SHARD SPLIT RANGE {lo:#x} {hi:#x} TO {to} AS '{id}'"),
+        ShardAdmin::MemberAddress { id, address } => format!("SHARD MEMBER ADDRESS {id} AT '{address}'"),
+        ShardAdmin::MapInstall { text, signature } => format!(
+            "SHARD MAP INSTALL '{}'{}",
+            q(text),
+            signature.as_ref().map_or(String::new(), |s| format!(" SIGNATURE '{}'", q(s)))
+        ),
+        ShardAdmin::Reference { table, on } => {
+            format!("SHARD {} TABLE \"{}\"", if *on { "REFERENCE" } else { "UNREFERENCE" }, table.replace('"', "\"\""))
+        }
+        ShardAdmin::MemberAdd { .. }
+        | ShardAdmin::MemberPromote { .. }
+        | ShardAdmin::MemberRemove { .. }
+        | ShardAdmin::Decide { .. }
+        | ShardAdmin::HoldCommits { .. }
+        | ShardAdmin::ReleaseCommits
+        | ShardAdmin::HostRole { .. } => return None,
+    })
+}
+
+/// Whether a statement carried by a Raft entry is one of these.
+#[cfg(feature = "sharding_raft")]
+pub(crate) fn is_shard_statement(sql: &str) -> bool {
+    sql.starts_with("SHARD ")
+}
+
+#[cfg(feature = "sharding_raft")]
+fn admin_of(sql: &str) -> Result<ShardAdmin, String> {
+    match parse(sql) {
+        Some(Ok(Introspect::ShardAdmin(admin))) => Ok(admin),
+        Some(Err(e)) => Err(format!("{sql}: {e}")),
+        _ => Err(format!("not a SHARD statement: {sql}")),
+    }
+}
+
+/// The split `sql` makes, if that is what it does.
+#[cfg(feature = "sharding_raft")]
+pub(crate) fn split_statement(sql: &str) -> Option<crate::core::shard::ownership::Split> {
+    if !sql.starts_with("SHARD SPLIT ") {
+        return None;
+    }
+    match admin_of(sql) {
+        Ok(ShardAdmin::Split { lo, hi, to, id }) => Some(crate::core::shard::ownership::Split { lo, hi, to, id }),
+        _ => None,
+    }
+}
+
+/// A `SHARD` statement of the group's leader, on another member. A failure
+/// halts it: a follower that missed a fence or a span would, leading later,
+/// take writes to rows that are moving.
+#[cfg(feature = "sharding_raft")]
+pub(crate) async fn replay_shard_statement(database: &Arc<Database>, sql: &str) -> Result<(), String> {
+    use crate::core::shard::{map_state, ownership, raft_apply};
+    let admin = admin_of(sql)?;
+    let clone = raft_apply::clone_of_another().is_some();
+    match &admin {
+        // Which blocks the source serves is not the clone's affair, only
+        // which its tables hold.
+        ShardAdmin::Take { lo, hi } if clone => change_spans(database, *lo, *hi, true).await.map(drop),
+        ShardAdmin::Give { lo, hi } if clone => change_spans(database, *lo, *hi, false).await.map(drop),
+        ShardAdmin::Fence { .. }
+        | ShardAdmin::Unfence { .. }
+        | ShardAdmin::FenceReference { .. }
+        | ShardAdmin::Split { .. }
+        | ShardAdmin::MapInstall { .. }
+            if clone =>
+        {
+            Ok(())
+        }
+        ShardAdmin::Split { lo, hi, to, id } => {
+            ownership::replay_split(ownership::Split { lo: *lo, hi: *hi, to: *to, id: id.clone() }).map(drop)
+        }
+        ShardAdmin::MapInstall { text, .. } => {
+            let map = rasterizeddb_router::ShardMap::from_text(text)?;
+            // One installed here directly may be newer already.
+            if map_state::current().is_some_and(|s| s.map.epoch() >= map.epoch()) {
+                return Ok(());
+            }
+            // Behind its map a member is refused by the gateways, not wrong.
+            if let Err(e) = shard_admin_here(database, &admin).await {
+                log::error!("the cluster map the Raft leader installed was refused here: {e}");
+            }
+            Ok(())
+        }
+        _ => shard_admin_here(database, &admin).await.map(drop),
+    }
+}
+
+/// Runs a `SHARD …` statement (sharding-plan.md B2), on every member of the
+/// shard's Raft group where they must agree on it.
 #[cfg(feature = "sharding")]
 async fn shard_admin(database: &Arc<Database>, admin: &ShardAdmin) -> Result<String, String> {
-    use crate::core::shard::{map_state, ownership, start};
-    let spans = |lo: u64, hi: u64, take: bool| async move {
+    #[cfg(feature = "sharding_raft")]
+    {
+        use crate::core::shard::raft_apply;
+        let shared = shared_text(admin);
+        // A map or a reference table may still be given to one member alone.
+        if shared.is_some()
+            && !raft_apply::answers_for_shard()
+            && !matches!(admin, ShardAdmin::MapInstall { .. } | ShardAdmin::Reference { .. })
+        {
+            return Err("25006: this node follows its shard's Raft group; run it on the leader".to_string());
+        }
+        // Not the leader's to replicate: a clone's own map, before its split.
+        let done = shard_admin_here(database, admin).await?;
+        if let Some(sql) = shared {
+            raft_apply::replicate_statement(database, &sql)?;
+        }
+        return Ok(done);
+    }
+    #[cfg(not(feature = "sharding_raft"))]
+    shard_admin_here(database, admin).await
+}
+
+/// Makes blocks `[lo, hi)` of every partitioned table of `database` this
+/// shard's (`take`) or another's; how many tables.
+#[cfg(feature = "sharding")]
+async fn change_spans(database: &Arc<Database>, lo: u64, hi: u64, take: bool) -> Result<usize, String> {
         let mut names: Vec<String> = table_names(database).into_iter().filter(|n| !n.starts_with("__")).collect();
         names.sort();
         let mut tables = 0;
@@ -2039,9 +2411,68 @@ async fn shard_admin(database: &Arc<Database>, admin: &ShardAdmin) -> Result<Str
             changed?;
             tables += 1;
         }
-        Ok::<usize, String>(tables)
-    };
+        Ok(tables)
+}
+
+#[cfg(feature = "sharding")]
+async fn shard_admin_here(database: &Arc<Database>, admin: &ShardAdmin) -> Result<String, String> {
+    use crate::core::shard::{map_state, ownership, start};
     match *admin {
+        ShardAdmin::FenceReference { on } => {
+            ownership::fence_reference(on)?;
+            Ok(format!("writes to reference tables are {}", if on { "refused here until UNFENCE REFERENCE TABLES" } else { "taken again" }))
+        }
+        #[cfg(feature = "sharding_raft")]
+        ShardAdmin::Split { lo, hi, to, ref id } => {
+            if crate::core::shard::raft_apply::group().is_none() {
+                return Err("55000: a clone split needs the shard to run a Raft group (--raft-id), of one member at least".to_string());
+            }
+            if map_state::current().is_some_and(|s| s.shard_id == to) {
+                return Err(format!("55000: shard {to} is this shard"));
+            }
+            ownership::record_split(ownership::Split { lo, hi, to, id: id.clone() })?;
+            Ok(format!("blocks [{lo:#x}, {hi:#x}) split off to shard {to}; they stay fenced here"))
+        }
+        #[cfg(feature = "sharding_raft")]
+        ShardAdmin::MemberAddress { id, ref address } => {
+            let transport = crate::core::shard::raft_net::transport().ok_or("55000: this node runs no Raft group (--raft-id)")?;
+            transport.learn(id, address)?;
+            Ok(format!("member {id} is reached at {address}"))
+        }
+        #[cfg(feature = "sharding_raft")]
+        ShardAdmin::MemberAdd { id, ref address } => {
+            use crate::core::shard::raft_apply;
+            // Checked whole before anything is told to anyone.
+            raft_apply::change_members(|_, node| {
+                if id == node { Err(format!("55000: {id} is this node's own id")) } else { Ok(false) }
+            })
+            .await?;
+            Box::pin(shard_admin(database, &ShardAdmin::MemberAddress { id, address: address.clone() })).await?;
+            raft_apply::change_members(|c, _| Ok(!c.voters.contains(&id) && c.learners.insert(id))).await?;
+            Ok(format!("member {id} at {address} follows the group as a learner; SHOW SHARD MEMBERS says how far"))
+        }
+        #[cfg(feature = "sharding_raft")]
+        ShardAdmin::MemberPromote { id } => {
+            crate::core::shard::raft_apply::promote(id).await?;
+            Ok(format!("member {id} is a voter"))
+        }
+        #[cfg(feature = "sharding_raft")]
+        ShardAdmin::MemberRemove { id } => {
+            crate::core::shard::raft_apply::change_members(|c, node| {
+                if id == node {
+                    return Err("55000: a leader does not remove itself: move the leadership first".to_string());
+                }
+                Ok(c.learners.remove(&id) || c.voters.remove(&id))
+            })
+            .await?;
+            Ok(format!("member {id} is out of the group"))
+        }
+        #[cfg(not(feature = "sharding_raft"))]
+        ShardAdmin::Split { .. }
+        | ShardAdmin::MemberAddress { .. }
+        | ShardAdmin::MemberAdd { .. }
+        | ShardAdmin::MemberPromote { .. }
+        | ShardAdmin::MemberRemove { .. } => Err("0A000: this server was built without Raft groups (sharding_raft)".to_string()),
         ShardAdmin::Reference { ref table, on } => {
             match database.relation(table) {
                 Some(Relation::Plain(_)) => {}
@@ -2093,14 +2524,14 @@ async fn shard_admin(database: &Arc<Database>, admin: &ShardAdmin) -> Result<Str
             // Incoming first, so the copy's stamps pass the guard as soon
             // as the spans open.
             ownership::add_incoming(lo, hi)?;
-            let n = spans(lo, hi, true).await?;
+            let n = change_spans(database, lo, hi, true).await?;
             Ok(format!("blocks [{lo:#x}, {hi:#x}) taken in {n} partitioned tables; incoming until the map gives them here"))
         }
         ShardAdmin::Give { lo, hi } => {
             // Ownership first: nothing stamps there from now on, and only
             // then do the spans close.
             ownership::give_up(lo, hi)?;
-            let n = spans(lo, hi, false).await?;
+            let n = change_spans(database, lo, hi, false).await?;
             Ok(format!("blocks [{lo:#x}, {hi:#x}) given up in {n} partitioned tables; their rows stay until retired"))
         }
         ShardAdmin::MapInstall { ref text, ref signature } => {
@@ -2144,6 +2575,8 @@ async fn shard_admin(database: &Arc<Database>, admin: &ShardAdmin) -> Result<Str
             // then refuse.
             start::keep_installed(dir, &map, signature.as_deref())?;
             start::record_epoch(dir, map.epoch(), map.digest())?;
+            #[cfg(feature = "s3_backup")]
+            crate::core::backup::marks::map_changed(dir)?;
             ownership::adopt_map(map.ranges_of(served.shard_id), map.epoch())?;
             let epoch = map.epoch();
             map_state::install(map, served.shard_id, signature);
@@ -4742,6 +5175,7 @@ mod tests {
         assert_eq!(ok("show tables;"), Introspect::Tables);
         assert_eq!(ok("SHOW STATS"), Introspect::DatabaseStats);
         assert_eq!(ok("SHOW DATABASE STATS"), Introspect::DatabaseStats);
+        assert_eq!(ok("show database quota;"), Introspect::DatabaseQuota);
         assert_eq!(ok("SHOW SCHEMA MAP"), Introspect::SchemaMap);
         assert_eq!(ok("SHOW CHECKS"), Introspect::Checks);
         assert_eq!(ok("SHOW CONFIG"), Introspect::Config);
@@ -5358,6 +5792,8 @@ mod tests {
     fn every_statement_describes_its_own_columns() {
         for statement in [
             Introspect::DatabaseStats,
+            Introspect::DatabaseQuota,
+            Introspect::ShardClock,
             Introspect::Tables,
             Introspect::TableStats("t".into()),
             Introspect::Columns("t".into()),
@@ -5390,6 +5826,52 @@ mod shard_hold_tests {
             Ok(other) => panic!("{sql}: {other:?}"),
             Err(e) => Err(e),
         }
+    }
+
+    #[test]
+    fn splits_and_members_are_read() {
+        assert_eq!(
+            admin("SHARD SPLIT RANGE 0x10 0x20 TO 7 AS '65a-1f'"),
+            Ok(ShardAdmin::Split { lo: 16, hi: 32, to: 7, id: "65a-1f".into() })
+        );
+        assert!(admin("SHARD SPLIT RANGE 0x20 0x10 TO 7 AS 'x'").is_err());
+        assert!(admin("SHARD SPLIT RANGE 0x10 0x20 TO 7 AS 'x y'").is_err());
+        assert!(admin("SHARD SPLIT RANGE 0x10 0x20 TO 7").is_err());
+        assert_eq!(admin("SHARD FENCE REFERENCE TABLES"), Ok(ShardAdmin::FenceReference { on: true }));
+        assert_eq!(admin("shard unfence reference tables"), Ok(ShardAdmin::FenceReference { on: false }));
+        assert_eq!(
+            admin("SHARD MEMBER ADD 4 AT 'db4.Example:7000'"),
+            Ok(ShardAdmin::MemberAdd { id: 4, address: "db4.Example:7000".into() })
+        );
+        assert_eq!(admin("SHARD MEMBER PROMOTE 4"), Ok(ShardAdmin::MemberPromote { id: 4 }));
+        assert_eq!(admin("SHARD MEMBER REMOVE 4"), Ok(ShardAdmin::MemberRemove { id: 4 }));
+        for bad in ["SHARD MEMBER", "SHARD MEMBER ADD 4", "SHARD MEMBER ADD 0 AT 'a:1'", "SHARD MEMBER ADD 4 AT 'a'"] {
+            assert!(admin(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// What the leader puts in the log is what it ran, and nothing that is
+    /// one node's own goes there.
+    #[cfg(feature = "sharding_raft")]
+    #[test]
+    fn a_shared_statement_reads_back_as_itself() {
+        for a in [
+            ShardAdmin::Take { lo: 1, hi: 9 },
+            ShardAdmin::Give { lo: 1, hi: 9 },
+            ShardAdmin::Fence { lo: 1, hi: 9 },
+            ShardAdmin::Unfence { lo: 1, hi: 9 },
+            ShardAdmin::FenceReference { on: true },
+            ShardAdmin::FenceReference { on: false },
+            ShardAdmin::Split { lo: 1, hi: 9, to: 3, id: "a-1".into() },
+            ShardAdmin::MemberAddress { id: 4, address: "h:1".into() },
+            ShardAdmin::Reference { table: "Odd\"name".into(), on: true },
+            ShardAdmin::MapInstall { text: "it's\na map".into(), signature: Some("ab".into()) },
+        ] {
+            let sql = shared_text(&a).unwrap();
+            assert!(is_shard_statement(&sql));
+            assert_eq!(admin_of(&sql), Ok(a), "{sql}");
+        }
+        assert_eq!(shared_text(&ShardAdmin::HoldCommits { ms: 5 }), None);
     }
 
     #[test]

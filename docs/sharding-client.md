@@ -194,6 +194,38 @@ A move takes these steps:
 5. **Retire.** It deletes the source rows after the retention (24 h). Until
    then, `rollback` puts the tenant back and removes the copied rows.
 
+## Backing up a cluster at one point
+
+```text
+rdb-shard backup    --map MAP --mark NAME [--snapshot] [--home SHARD]
+rdb-shard marks     --map MAP
+rdb-shard restore   --map MAP --mark NAME --out MARK_MAP
+rdb-shard drop-mark --map MAP --mark NAME
+rdb-shard resolve   --map MAP [--home SHARD] [--grace SECS]
+```
+
+Every shard runs with its own `--s3-*` flags. `backup --mark` names one point
+of the whole cluster in every shard's archive; no transaction over several
+shards is in it on one shard and missing on another. Commit decisions wait
+while the shards are marked, some milliseconds each, and the tool prints for
+how long. `--snapshot` takes a full snapshot of every shard first.
+
+`restore --mark` changes nothing. It checks every archive, writes the map the
+mark was taken under and prints the steps: stop everything, restore each shard
+into a new directory with `--restore-at-mark NAME`, start each with that map
+and a new `--s3-prefix`, run `resolve`, start the gateways.
+
+A mark keeps the snapshot and logs it needs in the archive until `drop-mark`.
+The design is in [sharding.md](sharding.md) §12.
+
+## Splitting a shard
+
+`rdb-shard split` gives the upper half of a shard's largest range (or the
+blocks from `--at`) to a new shard. `--online` copies the rows to an empty
+shard while writes go on. `--clone` copies the shard's files as a Raft replica
+instead, which does not depend on the number of rows, and needs the hot shard
+to run a Raft group. Both are in [sharding.md](sharding.md) §10.2 and §10.2b.
+
 ## sqlx and tokio-postgres applications
 
 An application that does not use the native client keeps a pool per shard

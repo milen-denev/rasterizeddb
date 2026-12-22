@@ -6,6 +6,7 @@
 //! `--role shard`.
 
 pub mod classify;
+pub mod clock;
 pub mod ddl;
 pub mod deadlock;
 pub mod map_state;

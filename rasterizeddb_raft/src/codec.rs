@@ -258,6 +258,20 @@ pub fn encode_message(m: &Message) -> Vec<u8> {
             w.u64(*index);
             w.u64(*entry_term);
         }
+        Message::LeaseRequest { term, from, sent_ms, hold_ms } => {
+            w.u8(12);
+            w.u64(*term);
+            w.u64(*from);
+            w.u64(*sent_ms);
+            w.u64(*hold_ms);
+        }
+        Message::LeaseGrant { term, from, sent_ms, hold_ms } => {
+            w.u8(13);
+            w.u64(*term);
+            w.u64(*from);
+            w.u64(*sent_ms);
+            w.u64(*hold_ms);
+        }
     }
     w.0
 }
@@ -298,6 +312,8 @@ pub fn decode_message(b: &[u8]) -> Result<Message, String> {
         9 => Message::ReadIndexResp { term: r.u64()?, from: r.u64()?, ctx: r.u64()?, index: r.u64()? },
         10 => Message::Propose { term: r.u64()?, from: r.u64()?, ctx: r.u64()?, data: r.bytes()? },
         11 => Message::ProposeResp { term: r.u64()?, from: r.u64()?, ctx: r.u64()?, index: r.u64()?, entry_term: r.u64()? },
+        12 => Message::LeaseRequest { term: r.u64()?, from: r.u64()?, sent_ms: r.u64()?, hold_ms: r.u64()? },
+        13 => Message::LeaseGrant { term: r.u64()?, from: r.u64()?, sent_ms: r.u64()?, hold_ms: r.u64()? },
         t => return Err(format!("raft: message tag {t}")),
     };
     r.done()?;

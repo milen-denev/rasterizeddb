@@ -1002,6 +1002,13 @@ struct Args {
     #[arg(long = "storage-min-free", value_name = "SIZE")]
     storage_min_free: Option<String>,
 
+    /// Whether a database over the storage limit its tenancy policy gives it
+    /// (`CREATE TENANT … LIMITS (storage = '20GB')`, enterprise builds) has
+    /// its writes refused with 53100 (default on). Off, the limits only
+    /// reserve room at `CREATE TENANT`.
+    #[arg(long = "tenant-quotas", value_name = "on|off", default_value = "on")]
+    tenant_quotas: String,
+
     /// Refuse writes (53100) while the data disk has less free space than
     /// this, keeping the rest for the log, checkpoints and the statements that
     /// free space. Reads continue. `512MB`, `2GiB` or bytes; `0` is off
@@ -1922,8 +1929,10 @@ fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
             "raft-mode" => (args.shard.raft_mode != "leader").then(|| args.shard.raft_mode.clone()),
             #[cfg(feature = "sharding_raft")]
             "raft-fsync" => (!args.shard.raft_fsync.eq_ignore_ascii_case("on")).then(|| args.shard.raft_fsync.clone()),
+            #[cfg(feature = "sharding_raft")]
+            "raft-reads" => (!args.shard.raft_reads.eq_ignore_ascii_case("lease")).then(|| args.shard.raft_reads.clone()),
             #[cfg(not(feature = "sharding_raft"))]
-            "raft-mode" | "raft-fsync" => continue,
+            "raft-mode" | "raft-fsync" | "raft-reads" => continue,
             #[cfg(feature = "ops_http")]
             "ops-listen" => args.ops_listen.map(|a| a.to_string()),
             #[cfg(not(feature = "ops_http"))]
@@ -1985,6 +1994,8 @@ fn apply_profile(args: &mut Args) -> Result<Option<String>, String> {
             "raft-mode" => args.shard.raft_mode = value.to_string(),
             #[cfg(feature = "sharding_raft")]
             "raft-fsync" => args.shard.raft_fsync = value.to_string(),
+            #[cfg(feature = "sharding_raft")]
+            "raft-reads" => args.shard.raft_reads = value.to_string(),
             #[cfg(feature = "ops_http")]
             "ops-listen" => args.ops_listen = value.parse().ok(),
             #[cfg(feature = "s3_backup")]
@@ -2052,6 +2063,9 @@ fn main() -> std::io::Result<()> {
         }
         return Ok(());
     }
+    // The clone split this shard came from, if it came from one.
+    #[cfg(feature = "sharding_raft")]
+    let mut raft_split_off = None;
     // A Raft snapshot fetched before the last restart: swapped in now,
     // before anything reads the data directory (saved settings, the shard
     // marker, the catalogue).
@@ -2060,7 +2074,16 @@ fn main() -> std::io::Result<()> {
         && !rasterizeddb_core::handover::taking_over()
         && let Some(root) = args.location.as_deref()
     {
-        match rasterizeddb_core::core::shard::raft_snapshot::finish_install(std::path::Path::new(root)) {
+        use rasterizeddb_core::core::shard::raft_snapshot;
+        // Or the group of the shard this node was cloned from, left.
+        match raft_snapshot::finish_detach(std::path::Path::new(root)) {
+            Ok(off) => raft_split_off = off,
+            Err(e) => {
+                eprintln!("leaving the source shard's raft group: {e}");
+                std::process::exit(2);
+            }
+        }
+        match raft_snapshot::finish_install(std::path::Path::new(root), args.shard.raft_clone && raft_split_off.is_none()) {
             Ok(true) => println!("Installed the raft snapshot fetched before the restart"),
             Ok(false) => {}
             Err(e) => {
@@ -2886,11 +2909,29 @@ fn main() -> std::io::Result<()> {
             println!("Ops endpoints (/livez, /readyz, /metrics) on http://{addr}");
         }
 
+        // Commit timestamps (`core::shard::clock`), before the first commit
+        // or replicated entry of this run.
+        #[cfg(feature = "sharding")]
+        match args.shard.stamps_commits() {
+            Ok(false) => {}
+            Ok(true) => {
+                let root = catalog.root_path().ok_or_else(|| "the shard has no data directory".to_string());
+                if let Err(e) = root.and_then(|r| rasterizeddb_core::core::shard::clock::activate(&r, &catalog)) {
+                    eprintln!("--commit-timestamps: {e}");
+                    std::process::exit(2);
+                }
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                std::process::exit(2);
+            }
+        }
+
         // The shard's Raft group (sharding-plan.md B3): its store, its
         // runtime, the apply into the catalogue, and the peers' listener.
         #[cfg(feature = "sharding_raft")]
         match args.shard.raft() {
-            Ok(Some((id, net))) => {
+            Ok(Some((id, mut net))) => {
                 use rasterizeddb_core::core::shard::{raft_apply, raft_group, raft_net, raft_store};
                 match args.shard.raft_fsync.to_ascii_lowercase().as_str() {
                     "on" | "true" | "1" => raft_store::set_sync(true),
@@ -2900,6 +2941,18 @@ fn main() -> std::io::Result<()> {
                         std::process::exit(2);
                     }
                 }
+                let lease = match args.shard.raft_reads() {
+                    Ok((mode, lease)) => {
+                        raft_apply::set_read_mode(mode);
+                        // Certified members serve reads at their own
+                        // snapshots: no lease to keep.
+                        lease.filter(|_| args.shard.raft_mode != "certified")
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        std::process::exit(2);
+                    }
+                };
                 let dir = std::path::Path::new(args.location.as_deref().unwrap_or(".")).join("raft");
                 let (store, restored) = match raft_store::RaftStore::open(&dir) {
                     Ok(s) => s,
@@ -2908,6 +2961,21 @@ fn main() -> std::io::Result<()> {
                         std::process::exit(2);
                     }
                 };
+                // A clone that split off begins a group of its own, alone;
+                // `--raft-join` still names the source's, which may go on
+                // sending to it.
+                let split_off = args.shard.raft_clone && raft_split_off.is_some();
+                let mut refused: Vec<u64> = raft_split_off.iter().flat_map(|o| o.source.iter().copied()).collect();
+                if split_off {
+                    refused.extend(net.peers.keys().copied());
+                    net.peers.clear();
+                }
+                let joining = !args.shard.raft_join.is_empty() && !split_off;
+                if joining && args.shard.raft_clone {
+                    let shard = args.shard.shard_id.unwrap_or(0);
+                    raft_apply::set_clone(shard);
+                    println!("Raft learner {id}: copying the shard of {:?} to become shard {shard}", args.shard.raft_join);
+                }
                 let peer_ids: Vec<u64> = net.peers.keys().copied().collect();
                 let leadership = match args.shard.raft_leadership(id, &peer_ids) {
                     Ok(l) => l,
@@ -2925,6 +2993,15 @@ fn main() -> std::io::Result<()> {
                     eprintln!("the raft snapshot just installed: {e}");
                     std::process::exit(2);
                 }
+                if restored.snapshot.is_some()
+                    && let Err(e) = rasterizeddb_core::core::shard::raft_snapshot::drop_prepared_once(
+                        std::path::Path::new(args.location.as_deref().unwrap_or(".")),
+                        &catalog,
+                    )
+                {
+                    eprintln!("the raft snapshot just installed: {e}");
+                    std::process::exit(2);
+                }
                 let machine: Box<dyn raft_group::StateMachine> = if witness {
                     println!("Raft witness {id}: votes and keeps the log, holds no data and serves no sessions");
                     Box::new(raft_apply::WitnessMachine::default())
@@ -2937,7 +3014,13 @@ fn main() -> std::io::Result<()> {
                         }
                     }
                 };
-                let transport = raft_net::RastcpTransport::new(net.clone());
+                let transport = match raft_net::RastcpTransport::new(net.clone(), &dir) {
+                    Ok(t) => t,
+                    Err(e) => {
+                        eprintln!("the raft group's members: {e}");
+                        std::process::exit(2);
+                    }
+                };
                 let ask: rasterizeddb_core::core::shard::raft_snapshot::ChunkFetcher = {
                     let transport = transport.clone();
                     std::sync::Arc::new(move |to, bytes| {
@@ -2947,16 +3030,20 @@ fn main() -> std::io::Result<()> {
                 };
                 let snapshots: std::sync::Arc<dyn raft_group::Snapshots> =
                     std::sync::Arc::new(rasterizeddb_core::core::shard::raft_snapshot::NodeSnapshots { catalog: catalog.clone(), node: id, ask });
-                let voters = std::iter::once(id).chain(net.peers.keys().copied());
+                let initial = if joining {
+                    rasterizeddb_raft::Config { voters: net.peers.keys().copied().collect(), learners: [id].into() }
+                } else {
+                    rasterizeddb_raft::Config::new(std::iter::once(id).chain(net.peers.keys().copied()))
+                };
                 let group = raft_group::Group::start(
                     id,
                     store,
                     restored,
-                    rasterizeddb_raft::Config::new(voters),
+                    initial,
                     rasterizeddb_raft::Timing::default(),
                     machine,
                     std::sync::Arc::new(raft_net::Sender(transport)),
-                    raft_group::Options { leadership, log_keep: args.shard.raft_log_keep, snapshots: Some(snapshots) },
+                    raft_group::Options { leadership, log_keep: args.shard.raft_log_keep, snapshots: Some(snapshots), lease, joining, refused },
                 );
                 raft_apply::install(group.clone(), id, catalog.clone());
                 // Certified multi-primary: every member takes writes, and
@@ -3034,6 +3121,18 @@ fn main() -> std::io::Result<()> {
         // switched on or not: see `Database::open_replication_storage`. Before
         // the configuration below, which does not change what they hold.
         rasterizeddb_core::core::database::catalog::register_served(catalog.clone());
+        match args.tenant_quotas.to_ascii_lowercase().as_str() {
+            "on" | "true" | "1" => {
+                if rasterizeddb_core::core::policy_hooks::installed() {
+                    tokio::spawn(rasterizeddb_core::core::tenant_quota::run(std::sync::Arc::downgrade(&catalog)));
+                }
+            }
+            "off" | "false" | "0" => rasterizeddb_core::core::tenant_quota::set_enabled(false),
+            other => {
+                eprintln!("--tenant-quotas {other}: write on or off");
+                std::process::exit(2);
+            }
+        }
         // Every database's, each in its own directory: they all replicate.
         for database in catalog.all() {
             if database.has_replication_files() {

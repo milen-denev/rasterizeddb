@@ -1287,6 +1287,11 @@ async fn lane_blocks(
             false => Ok(Ok(())),
         };
     };
+    // The other batches are INSERT statements, checked as such.
+    if crate::core::tenant_quota::is_over(database) {
+        let refusal = crate::core::tenant_quota::refusal(database);
+        return Ok(Err(("53100", refusal.trim_start_matches("53100: ").to_string())));
+    }
     let (loaded, ended) = Box::pin(lane.load(database, state, buf, &ends, done)).await?;
     for block in loaded {
         match block {

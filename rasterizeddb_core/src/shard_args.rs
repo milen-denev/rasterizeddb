@@ -71,6 +71,21 @@ pub struct ShardArgs {
     #[arg(long = "raft-peer", value_name = "ID=ADDR")]
     pub raft_peer: Vec<String>,
 
+    /// Join a running group as a learner: its members, `ID=ADDR:PORT`,
+    /// repeatable, in place of `--raft-peer`. The data directory starts
+    /// empty and takes the group's data by a snapshot once the leader was
+    /// told `SHARD MEMBER ADD`; `SHARD MEMBER PROMOTE` then makes this
+    /// replica a voter. Keep the flag at later starts.
+    #[arg(long = "raft-join", value_name = "ID=ADDR")]
+    pub raft_join: Vec<String>,
+
+    /// With `--raft-join`: the group is another shard's, which this node
+    /// copies in order to become the new shard `--shard-id`. At the source's
+    /// `SHARD SPLIT` it leaves the group and starts again as a group of its
+    /// own (`rdb-shard split --clone`).
+    #[arg(long = "raft-clone")]
+    pub raft_clone: bool,
+
     /// What the Raft group is for: `leader` (a shard's group: only the
     /// leader serves; the default) or `certified` (multi-primary: every
     /// member takes writes, and overlapping concurrent ones fail with 40001;
@@ -89,6 +104,30 @@ pub struct ShardArgs {
     /// then lost only if a majority of the nodes lose power at once.
     #[arg(long = "raft-fsync", value_name = "on|off", default_value = "on")]
     pub raft_fsync: String,
+
+    /// How the group's leader makes sure it still leads before it serves a
+    /// read: `lease` (the default: a quorum has promised to elect nobody
+    /// else for the moment, so nothing is asked per read; without a lease,
+    /// as `quorum`), `quorum` (every read asks a quorum, one round trip) or
+    /// `leader` (not at all: a leader cut off from its group may serve
+    /// reads that miss newer commits for about a second).
+    #[arg(long = "raft-reads", value_name = "lease|quorum|leader", default_value = "lease")]
+    pub raft_reads: String,
+
+    /// How far any member's clock may run fast or slow, in percent, for
+    /// `--raft-reads lease` to be safe. A larger bound shortens the lease.
+    /// Every member must be given the same.
+    #[arg(long = "raft-clock-drift", value_name = "PERCENT", default_value_t = 5)]
+    pub raft_clock_drift: u64,
+
+    /// Whether every commit is stamped with a hybrid logical clock, which a
+    /// gateway needs for reads across shards at one timestamp
+    /// (`consistent_fanout_mode = "hlc"`). `auto` (the default): on for a
+    /// shard without a Raft group. In a group it is turned on by hand, once
+    /// every member runs a build that knows it: the stamps travel in log
+    /// entries an older build halts on.
+    #[arg(long = "commit-timestamps", value_name = "auto|on|off", default_value = "auto")]
+    pub commit_timestamps: String,
 
     /// Raft log entries kept behind a compaction point; the log is cut once
     /// it holds twice this many. A follower further behind than what is
@@ -118,6 +157,41 @@ pub struct ShardArgs {
 }
 
 impl ShardArgs {
+    /// `--commit-timestamps`, checked: whether commits are stamped here.
+    #[cfg(feature = "sharding")]
+    pub fn stamps_commits(&self) -> Result<bool, String> {
+        let shard = self.role.as_deref() == Some("shard");
+        match self.commit_timestamps.to_ascii_lowercase().as_str() {
+            "auto" => Ok(shard && self.raft_id.is_none()),
+            "on" if !shard => Err("--commit-timestamps on needs --role shard".to_string()),
+            "on" if self.raft_mode == "certified" => Err("--commit-timestamps on: certified members have no one clock to stamp by".to_string()),
+            "on" => Ok(true),
+            "off" => Ok(false),
+            other => Err(format!("--commit-timestamps {other}: write auto, on or off")),
+        }
+    }
+
+    /// `--raft-reads` and `--raft-clock-drift`, checked: the read mode and,
+    /// for a lease, its timing.
+    #[cfg(feature = "sharding_raft")]
+    pub fn raft_reads(
+        &self,
+    ) -> Result<(rasterizeddb_core::core::shard::raft_apply::ReadMode, Option<rasterizeddb_raft::LeaseTiming>), String> {
+        use rasterizeddb_core::core::shard::raft_apply::ReadMode;
+        if self.raft_clock_drift > 40 {
+            return Err(format!("--raft-clock-drift {}: write a percentage up to 40", self.raft_clock_drift));
+        }
+        match self.raft_reads.to_ascii_lowercase().as_str() {
+            "lease" => Ok((
+                ReadMode::Lease,
+                Some(rasterizeddb_raft::LeaseTiming { drift_permille: self.raft_clock_drift * 10, ..Default::default() }),
+            )),
+            "quorum" => Ok((ReadMode::Quorum, None)),
+            "leader" => Ok((ReadMode::Leader, None)),
+            other => Err(format!("--raft-reads {other}: write lease, quorum or leader")),
+        }
+    }
+
     /// True when any shard flag was given.
     fn given(&self) -> bool {
         self.role.is_some()
@@ -200,8 +274,8 @@ impl ShardArgs {
     #[cfg(feature = "sharding_raft")]
     pub fn raft(&self) -> Result<Option<(u64, rasterizeddb_core::core::shard::raft_net::RaftNet)>, String> {
         let Some(id) = self.raft_id else {
-            if self.raft_listen.is_some() || !self.raft_peer.is_empty() {
-                return Err("--raft-listen and --raft-peer need --raft-id".to_string());
+            if self.raft_listen.is_some() || !self.raft_peer.is_empty() || !self.raft_join.is_empty() {
+                return Err("--raft-listen, --raft-peer and --raft-join need --raft-id".to_string());
             }
             return Ok(None);
         };
@@ -213,6 +287,16 @@ impl ShardArgs {
             "certified" => true,
             other => return Err(format!("--raft-mode {other}: write leader or certified")),
         };
+        if !self.raft_join.is_empty() {
+            if certified {
+                return Err("--raft-join: a certified group's members are those it was started with".to_string());
+            }
+            if !self.raft_peer.is_empty() || !self.raft_witness.is_empty() {
+                return Err("--raft-join names the running group's members itself: leave out --raft-peer and --raft-witness".to_string());
+            }
+        } else if self.raft_clone {
+            return Err("--raft-clone needs --raft-join, the group of the shard to copy".to_string());
+        }
         if !certified && self.role.as_deref() != Some("shard") {
             return Err("--raft-id needs --role shard (or --raft-mode certified)".to_string());
         }
@@ -229,11 +313,12 @@ impl ShardArgs {
             .and_then(|(a, p)| p.parse::<u16>().ok().map(|p| (a.trim_matches(['[', ']']).to_string(), p)))
             .ok_or_else(|| format!("--raft-listen {listen}: write ADDR:PORT"))?;
         let mut peers = std::collections::BTreeMap::new();
-        for p in &self.raft_peer {
-            let (pid, paddr) = p.split_once('=').ok_or_else(|| format!("--raft-peer {p}: write ID=ADDR:PORT"))?;
-            let pid: u64 = pid.parse().map_err(|_| format!("--raft-peer {p}: {pid:?} is not an id"))?;
+        let flag = if self.raft_join.is_empty() { "--raft-peer" } else { "--raft-join" };
+        for p in self.raft_peer.iter().chain(&self.raft_join) {
+            let (pid, paddr) = p.split_once('=').ok_or_else(|| format!("{flag} {p}: write ID=ADDR:PORT"))?;
+            let pid: u64 = pid.parse().map_err(|_| format!("{flag} {p}: {pid:?} is not an id"))?;
             if pid == id || pid == 0 || peers.insert(pid, paddr.to_string()).is_some() {
-                return Err(format!("--raft-peer {p}: ids are unique, non-zero and not this replica's"));
+                return Err(format!("{flag} {p}: ids are unique, non-zero and not this replica's"));
             }
         }
         Ok(Some((

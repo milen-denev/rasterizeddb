@@ -21,6 +21,40 @@
 //! at most one leader per term; logs that share an index and term are equal
 //! up to it; a committed entry is in every later leader's log; no two nodes
 //! apply different entries at one index.
+//!
+//! # Leases
+//!
+//! A leader with a lease answers a linearizable read without asking a
+//! quorum. The lease is a set of promises: a voter that answers
+//! [`Message::LeaseRequest`] helps elect nobody for `hold_ms` by its own
+//! clock: it grants no vote and no pre-vote and does not campaign. Every
+//! quorum that could elect another leader shares a voter with the quorum
+//! that promised, so until the first promise that matters runs out nobody
+//! else leads, and what this node has committed is all there is.
+//!
+//! The leader counts a promise from the moment it *asked*, which is before
+//! the voter made it, and for `hold × (1 - d) / (1 + d)` of its own clock,
+//! `d` being the drift bound ([`LeaseTiming::drift_permille`]): a voter's
+//! clock running fast by `d` ends its promise after `hold / (1 + d)` of
+//! real time, and by then a leader's clock running slow by `d` has passed
+//! `hold × (1 - d) / (1 + d)`.
+//!
+//! What else it rests on:
+//! - **A restart forgets promises**, so a node that starts makes none's
+//!   successor: it withholds its vote, and does not campaign, for
+//!   [`MAX_LEASE_HOLD_MS`] after [`RaftNode::set_clock`] is first called,
+//!   whatever its own setting. A caller that never calls it takes no part:
+//!   it promises nothing and leads without a lease.
+//! - **A leadership transfer** must not wait for promises, so its votes
+//!   ignore them. The leader therefore gives its lease up for the rest of
+//!   its term the moment it sends `TimeoutNow`: the message may arrive at
+//!   any later time.
+//! - **The caller's clock** is monotonic, counts time the machine was
+//!   suspended, and is read *after* an event was received and before it is
+//!   handed in. Ticks are not time: a caller that was held up delivers
+//!   them in a burst.
+//!
+//! ReadIndex needs none of this and stays the fallback.
 
 use std::collections::{BTreeMap, VecDeque};
 
@@ -45,6 +79,49 @@ impl Default for Timing {
     fn default() -> Self {
         Timing { election: 10, heartbeat: 2, max_append: 256, max_inflight: 4096 }
     }
+}
+
+/// The longest promise a voter makes, and how long one that starts
+/// withholds its vote for promises it may have made before. The same on
+/// every node: a constant, not a setting.
+pub const MAX_LEASE_HOLD_MS: u64 = 1_000;
+
+/// How a leader leases (module docs, "Leases").
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LeaseTiming {
+    /// How long a voter is asked to promise for, at most
+    /// [`MAX_LEASE_HOLD_MS`]; 0: this node, leading, takes no lease (it
+    /// still makes promises to other leaders).
+    pub hold_ms: u64,
+    /// How far any member's clock may run from true time, in thousandths.
+    pub drift_permille: u64,
+}
+
+impl Default for LeaseTiming {
+    fn default() -> Self {
+        LeaseTiming { hold_ms: 900, drift_permille: 50 }
+    }
+}
+
+impl LeaseTiming {
+    /// How long, by the leader's clock, a promise of `hold_ms` is worth
+    /// from the moment it was asked for. Two milliseconds less than the
+    /// drift alone takes: each side's clock is read in whole ones.
+    fn usable(&self, hold_ms: u64) -> u64 {
+        let d = self.drift_permille.min(1_000);
+        (hold_ms * (1_000 - d) / (1_000 + d)).saturating_sub(2)
+    }
+}
+
+/// A lease this node holds ([`RaftNode::lease`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lease {
+    /// Good while this node's clock reads less than this.
+    pub until_ms: u64,
+    /// The first entry of this leader's term: a read is served from the
+    /// state machine only once it has applied through it (everything
+    /// committed under earlier leaders is before it).
+    pub from_index: Index,
 }
 
 /// What the caller must do now (module docs).
@@ -98,6 +175,16 @@ struct Progress {
     snapshotting: bool,
     /// Highest read-index round it acknowledged.
     read_ack: u64,
+    /// Its newest promise is worth this long, by this node's clock.
+    lease_until: u64,
+    /// Lease requests sent since it last answered one.
+    lease_asked: u32,
+}
+
+impl Progress {
+    fn new(next: Index) -> Progress {
+        Progress { matched: 0, next, active: true, snapshotting: false, read_ack: 0, lease_until: 0, lease_asked: 0 }
+    }
 }
 
 /// A read waiting for a quorum's acknowledgement.
@@ -149,6 +236,15 @@ pub struct RaftNode {
     preferred: Option<NodeId>,
     /// Consecutive ticks the preferred voter has been caught up (leader only).
     preferred_ready: u32,
+    lease_timing: LeaseTiming,
+    /// The caller's clock as last told; `None`: never, so no leases.
+    now_ms: Option<u64>,
+    /// This node helps elect nobody before its clock reads this.
+    promised_until: u64,
+    /// `TimeoutNow` was sent in this term: no lease in it any more.
+    lease_spent: bool,
+    /// The index of the entry this leader began its term with.
+    term_start: Index,
     rng: u64,
 }
 
@@ -187,6 +283,11 @@ impl RaftNode {
             witnesses: std::collections::BTreeSet::new(),
             preferred: None,
             preferred_ready: 0,
+            lease_timing: LeaseTiming { hold_ms: 0, ..Default::default() },
+            now_ms: None,
+            promised_until: 0,
+            lease_spent: false,
+            term_start: 0,
             rng: seed | 1,
         };
         // Config entries in the restored log take effect again.
@@ -241,6 +342,94 @@ impl RaftNode {
         self.preferred_ready = 0;
     }
 
+    /// How this node leases when it leads. Without it, it takes no lease.
+    pub fn set_lease_timing(&mut self, timing: LeaseTiming) {
+        self.lease_timing = LeaseTiming { hold_ms: timing.hold_ms.min(MAX_LEASE_HOLD_MS), ..timing };
+    }
+
+    /// Tells the node the time (module docs, "Leases"): a monotonic clock
+    /// in milliseconds, read after the event about to be handed in was
+    /// received. The first call begins the time a started node withholds
+    /// its vote. A clock that went back is taken as standing still.
+    pub fn set_clock(&mut self, now_ms: u64) {
+        match self.now_ms {
+            None => {
+                self.promised_until = now_ms.saturating_add(MAX_LEASE_HOLD_MS);
+                self.now_ms = Some(now_ms);
+            }
+            Some(before) => self.now_ms = Some(before.max(now_ms)),
+        }
+    }
+
+    /// Whether a promise keeps this node from helping elect anyone.
+    fn withholds_votes(&self) -> bool {
+        self.now_ms.is_some_and(|now| now < self.promised_until)
+    }
+
+    /// The lease this node holds as leader, if any: a linearizable read
+    /// may be served here while this node's clock reads less than its
+    /// `until_ms`, by whoever reads the clock *before* reading a copy of
+    /// this. The caller takes the copy back (publishes that there is none)
+    /// before it sends the messages of a ready taken after it went.
+    pub fn lease(&self) -> Option<Lease> {
+        let now = self.now_ms?;
+        if !self.serves()
+            || self.lease_spent
+            || self.lease_timing.hold_ms == 0
+            || !self.config.voters.contains(&self.id)
+            || self.log.term(self.log.committed()) != Some(self.hard.term)
+        {
+            return None;
+        }
+        // This node's own promise is that it leads: it holds while asked.
+        let own = now.saturating_add(self.lease_timing.usable(self.lease_timing.hold_ms));
+        let mut until: Vec<u64> = self
+            .config
+            .voters
+            .iter()
+            .map(|v| if *v == self.id { own } else { self.progress.get(v).map_or(0, |p| p.lease_until) })
+            .collect();
+        until.sort_unstable_by(|a, b| b.cmp(a));
+        let until_ms = until.get(self.config.quorum() - 1).copied()?;
+        (now < until_ms).then_some(Lease { until_ms, from_index: self.term_start })
+    }
+
+    /// Asks every other voter for a promise. One that never answers (a
+    /// node from before leases logs each request) is asked rarely.
+    fn request_leases(&mut self) {
+        let Some(now) = self.now_ms else { return };
+        if self.lease_timing.hold_ms == 0 || self.lease_spent || !self.serves() {
+            return;
+        }
+        let request = Message::LeaseRequest {
+            term: self.hard.term,
+            from: self.id,
+            sent_ms: now,
+            hold_ms: self.lease_timing.hold_ms,
+        };
+        let voters: Vec<NodeId> = self.config.voters.iter().copied().filter(|v| *v != self.id).collect();
+        for v in voters {
+            let Some(p) = self.progress.get_mut(&v) else { continue };
+            p.lease_asked = p.lease_asked.saturating_add(1);
+            if p.lease_asked <= 10 || p.lease_asked % 50 == 0 {
+                self.send(v, request.clone());
+            }
+        }
+    }
+
+    /// Tells `to` to take over now. Its voters ignore their promises, so
+    /// this node's lease is over for the rest of its term.
+    fn send_timeout_now(&mut self, to: NodeId) {
+        self.lease_spent = true;
+        self.send(to, Message::TimeoutNow { term: self.hard.term, from: self.id });
+    }
+
+    /// The configuration in force at `index`: what a snapshot there
+    /// carries (the newest may be a later entry's).
+    pub fn config_at(&self, index: Index) -> &Config {
+        self.config_history.iter().rev().find(|(i, _)| *i <= index).map_or(&self.config, |(_, c)| c)
+    }
+
     /// The leader's view of how far each other member's log matches its
     /// own (empty on any other node): what a compaction must keep.
     pub fn followers_matched(&self) -> Vec<(NodeId, Index)> {
@@ -253,6 +442,12 @@ impl RaftNode {
     /// Whether this node is a witness (holds no state machine).
     pub fn is_witness(&self) -> bool {
         self.witnesses.contains(&self.id)
+    }
+
+    /// As leader: the first entry of this term. Every entry committed under
+    /// an earlier leader is before it.
+    pub fn term_start(&self) -> Index {
+        self.term_start
     }
 
     /// Whether this node leads and may take proposals and serve reads: a
@@ -313,7 +508,7 @@ impl RaftNode {
     }
 
     fn campaign_as(&mut self, pre: bool, transfer: bool) {
-        if !self.promotable() {
+        if !self.promotable() || (!transfer && self.withholds_votes()) {
             return;
         }
         self.votes.clear();
@@ -359,19 +554,22 @@ impl RaftNode {
         self.leader = Some(self.id);
         self.transferee = None;
         self.preferred_ready = 0;
+        self.lease_spent = false;
         self.progress.clear();
         let next = self.log.last_index() + 1;
         let members: Vec<NodeId> = self.config.members().collect();
         for m in members {
-            self.progress.insert(m, Progress { matched: 0, next, active: true, snapshotting: false, read_ack: 0 });
+            self.progress.insert(m, Progress::new(next));
         }
         if let Some(p) = self.progress.get_mut(&self.id) {
             p.matched = self.log.persisted();
         }
         // The term's first entry: committing it commits every earlier one.
         let e = Entry { term: self.hard.term, index: next, data: EntryData::Noop };
+        self.term_start = next;
         self.log.append(e);
         self.broadcast_append();
+        self.request_leases();
         self.elapsed = 0;
     }
 
@@ -382,6 +580,7 @@ impl RaftNode {
             Role::Leader => {
                 if self.elapsed % self.timing.heartbeat.max(1) == 0 {
                     self.broadcast_heartbeat();
+                    self.request_leases();
                 }
                 if self.elapsed >= self.timing.election {
                     self.elapsed = 0;
@@ -494,14 +693,17 @@ impl RaftNode {
                 // the minimum election timeout ignores a real vote request,
                 // unless the leader itself asked it to campaign (TimeoutNow
                 // is from the leader, and its candidate's request follows).
+                // So does one that promised a leader's lease, whatever it
+                // has heard since.
                 if let Message::RequestVote { pre: false, transfer: false, .. } = m
-                    && self.leader.is_some()
-                    && self.elapsed < self.timing.election
-                    && self.role != Role::Candidate
+                    && (self.withholds_votes()
+                        || (self.leader.is_some()
+                            && self.elapsed < self.timing.election
+                            && self.role != Role::Candidate))
                 {
                     return Ok(());
                 }
-                let leader = matches!(m, Message::Append { .. } | Message::Snapshot { .. }).then_some(from);
+                let leader = matches!(m, Message::Append { .. } | Message::Snapshot { .. } | Message::LeaseRequest { .. }).then_some(from);
                 self.become_follower(term, leader);
             }
             _ if term < self.hard.term => {
@@ -522,8 +724,8 @@ impl RaftNode {
             _ => {}
         }
         match m {
-            Message::RequestVote { term, from, last_index, last_term, pre, .. } => {
-                self.on_vote_request(term, from, last_index, last_term, pre);
+            Message::RequestVote { term, from, last_index, last_term, pre, transfer } => {
+                self.on_vote_request(term, from, last_index, last_term, pre, transfer);
             }
             Message::VoteResponse { from, granted, pre, term } => self.on_vote_response(from, granted, pre, term),
             Message::Append { from, prev_index, prev_term, entries, commit, read, .. } => {
@@ -572,13 +774,37 @@ impl RaftNode {
                     self.campaign_as(false, true);
                 }
             }
+            Message::LeaseRequest { from, sent_ms, hold_ms, .. } => {
+                // Only this term's leader sends it. A learner's promise
+                // would count for nothing.
+                if let Some(now) = self.now_ms
+                    && hold_ms <= MAX_LEASE_HOLD_MS
+                    && self.role != Role::Leader
+                    && self.promotable()
+                {
+                    self.promised_until = self.promised_until.max(now.saturating_add(hold_ms));
+                    let term = self.hard.term;
+                    self.send(from, Message::LeaseGrant { term, from: self.id, sent_ms, hold_ms });
+                }
+            }
+            Message::LeaseGrant { from, sent_ms, hold_ms, .. } => {
+                let usable = self.lease_timing.usable(hold_ms);
+                if self.role == Role::Leader
+                    && let Some(p) = self.progress.get_mut(&from)
+                {
+                    p.lease_asked = 0;
+                    p.lease_until = p.lease_until.max(sent_ms.saturating_add(usable));
+                }
+            }
         }
         Ok(())
     }
 
-    fn on_vote_request(&mut self, term: Term, from: NodeId, last_index: Index, last_term: Term, pre: bool) {
+    fn on_vote_request(&mut self, term: Term, from: NodeId, last_index: Index, last_term: Term, pre: bool, transfer: bool) {
         let up_to_date = self.log.is_up_to_date(last_index, last_term);
-        let granted = if pre {
+        let granted = if !transfer && self.withholds_votes() {
+            false
+        } else if pre {
             // Would vote: its log is current, and it has no leader it heard
             // from lately (or the request is for a later term than ours).
             up_to_date && term > self.hard.term && (self.leader.is_none() || self.elapsed >= self.timing.election)
@@ -689,8 +915,7 @@ impl RaftNode {
             let caught_up_transferee = self.transferee.map(|(t, _)| t) == Some(from) && p.matched == self.log.last_index();
             self.maybe_commit();
             if caught_up_transferee {
-                let t = self.hard.term;
-                self.send(from, Message::TimeoutNow { term: t, from: self.id });
+                self.send_timeout_now(from);
             }
             if self.progress.get(&from).is_some_and(|p| p.next <= self.log.last_index()) {
                 self.send_append(from);
@@ -736,7 +961,7 @@ impl RaftNode {
             let next = self.log.last_index() + 1;
             let members: Vec<NodeId> = self.config.members().collect();
             for m in &members {
-                self.progress.entry(*m).or_insert(Progress { matched: 0, next, active: true, snapshotting: false, read_ack: 0 });
+                self.progress.entry(*m).or_insert(Progress::new(next));
             }
             self.progress.retain(|id, _| members.contains(id));
             if !self.config.voters.contains(&self.id) {
@@ -909,7 +1134,10 @@ impl RaftNode {
         if self.role != Role::Leader {
             return Err(ProposeError::NotLeader { leader: self.leader });
         }
-        if self.config_index > self.log.committed() {
+        // Nor before this term has committed an entry: an earlier leader's
+        // change this node never saw could still commit beside it, and two
+        // configurations two servers apart need not share a voter.
+        if self.config_index > self.log.committed() || self.log.term(self.log.committed()) != Some(self.hard.term) {
             return Err(ProposeError::ConfigInFlight);
         }
         if next.voters.is_empty() {
@@ -938,8 +1166,7 @@ impl RaftNode {
         }
         self.transferee = Some((to, 0));
         if self.progress.get(&to).is_some_and(|p| p.matched == self.log.last_index()) {
-            let t = self.hard.term;
-            self.send(to, Message::TimeoutNow { term: t, from: self.id });
+            self.send_timeout_now(to);
         } else {
             self.send_append(to);
         }
@@ -976,8 +1203,19 @@ impl RaftNode {
         if self.log.term(self.log.committed()) != Some(self.hard.term) {
             return Err(ProposeError::NotLeader { leader: Some(self.id) });
         }
-        self.read_round += 1;
         let index = self.log.committed();
+        // Under a lease the leader is confirmed already.
+        if self.lease().is_some() {
+            match origin {
+                Some(to) => {
+                    let term = self.hard.term;
+                    self.send(to, Message::ReadIndexResp { term, from: self.id, ctx, index });
+                }
+                None => self.reads_ready.push(ReadState { ctx, index }),
+            }
+            return Ok(());
+        }
+        self.read_round += 1;
         self.reads_pending.push_back(PendingRead { ctx, index, round: self.read_round, origin });
         if self.config.voters.len() == 1 {
             self.confirm_reads();

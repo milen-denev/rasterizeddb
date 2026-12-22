@@ -46,6 +46,10 @@ pub struct Command {
     /// Certified replication's snapshot and write set
     /// (docs/certified-replication.md); `None` in the leader-only group.
     pub cert: Option<super::certify::Cert>,
+    /// The leader's commit clock at the proposal (`shard::clock`), which
+    /// every member moves its own past; 0 where commits are not stamped,
+    /// and always 0 with `cert`.
+    pub clock: u64,
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
@@ -259,9 +263,16 @@ fn put_image(b: &mut Vec<u8>, img: &Image) {
 
 /// The command's bytes: `version ‖ origin_node ‖ origin_tx ‖ database ‖
 /// n ‖ n × (tag ‖ table ‖ images)`, then for version 2 the certification.
-/// Version 1 (no certification) is what the leader-only group writes.
+/// Version 1 (no certification) is what the leader-only group writes, and
+/// version 3, the same followed by the clock, once commits are stamped: a
+/// build that does not know it halts on it, so stamping is turned on when
+/// every member has it.
 pub fn encode(c: &Command) -> Vec<u8> {
-    let mut b = vec![if c.cert.is_some() { 2u8 } else { 1u8 }];
+    let mut b = vec![match (&c.cert, c.clock) {
+        (Some(_), _) => 2u8,
+        (None, 0) => 1,
+        (None, _) => 3,
+    }];
     put_u64(&mut b, c.origin_node);
     put_u64(&mut b, c.origin_tx);
     put_bytes(&mut b, c.database.as_bytes());
@@ -292,6 +303,8 @@ pub fn encode(c: &Command) -> Vec<u8> {
     }
     if let Some(cert) = &c.cert {
         cert.encode(&mut b);
+    } else if c.clock != 0 {
+        put_u64(&mut b, c.clock);
     }
     b
 }
@@ -337,7 +350,7 @@ impl<'a> R<'a> {
 pub fn decode(bytes: &[u8]) -> Result<Command, String> {
     let mut r = R { b: bytes, at: 0 };
     let version = r.u8()?;
-    if version != 1 && version != 2 {
+    if !(1..=3).contains(&version) {
         return Err("a raft command of a version this build does not know".to_string());
     }
     let origin_node = r.u64()?;
@@ -362,10 +375,11 @@ pub fn decode(bytes: &[u8]) -> Result<Command, String> {
     } else {
         None
     };
+    let clock = if version == 3 { r.u64()? } else { 0 };
     if r.at != bytes.len() {
         return Err("a raft command has trailing bytes".to_string());
     }
-    Ok(Command { origin_node, origin_tx, database, ops, cert })
+    Ok(Command { origin_node, origin_tx, database, ops, cert, clock })
 }
 
 /// Whether `sql` changes the schema (it travels as an [`Op::Ddl`]).

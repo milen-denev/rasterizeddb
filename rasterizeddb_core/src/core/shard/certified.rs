@@ -307,7 +307,7 @@ pub fn propose_commit(
     // safely, never "now", which passed a write against entries its reads
     // had not seen.
     let cert = Cert { snapshot: snapshot.unwrap_or(0), keys };
-    let command = super::capture::Command { origin_node: node, origin_tx: tx, database: database.name.clone(), ops, cert: Some(cert) };
+    let command = super::capture::Command { origin_node: node, origin_tx: tx, database: database.name.clone(), ops, cert: Some(cert), clock: 0 };
     let key = (database.name.clone(), tx);
     ORIGINS.insert(
         key.clone(),

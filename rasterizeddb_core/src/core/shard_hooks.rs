@@ -26,15 +26,16 @@ pub enum StampOp {
     ReshapeAppend,
 }
 
-/// `Err` when this node may not stamp rows in `range` (module docs).
+/// `Err` when this node may not stamp rows of `table` in `range` (module
+/// docs).
 #[cfg(not(feature = "sharding"))]
 #[inline(always)]
-pub fn check_stamp(_range: Option<PointRange>, _op: StampOp) -> std::io::Result<()> {
+pub fn check_stamp(_range: Option<PointRange>, _op: StampOp, _table: &str) -> std::io::Result<()> {
     Ok(())
 }
 
 #[cfg(feature = "sharding")]
 #[inline]
-pub fn check_stamp(range: Option<PointRange>, op: StampOp) -> std::io::Result<()> {
-    crate::core::shard::ownership::check_stamp(range, op)
+pub fn check_stamp(range: Option<PointRange>, op: StampOp, table: &str) -> std::io::Result<()> {
+    crate::core::shard::ownership::check_stamp(range, op, table)
 }

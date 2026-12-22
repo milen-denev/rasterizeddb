@@ -692,6 +692,13 @@ async fn build(
         }
     }
 
+    // The state no log carries, as it was at a mark.
+    if let RecoveryTarget::Mark(name) = &target
+        && let Some(mark) = manifest.mark(name)
+    {
+        super::marks::apply(target_dir, mark, &databases_to_replay(&manifest, snapshot))?;
+    }
+
     let _ = std::fs::remove_dir_all(target_dir.join(super::STAGING_DIR));
     // The restored copy is a distinct database; letting it inherit the source's
     // identity would let it write into the source's backup prefix.
@@ -997,6 +1004,16 @@ fn describe_no_snapshot(manifest: &Manifest, target: &RecoveryTarget) -> String 
             timeutil::format_rfc3339(*unix)
         ),
         RecoveryTarget::Latest => "the backup catalogue holds no usable snapshot".to_string(),
+        RecoveryTarget::Mark(name) if manifest.mark(name).is_none() => {
+            let known: Vec<&str> = manifest.marks.iter().map(|m| m.name.as_str()).collect();
+            format!(
+                "no backup mark named \"{name}\" in the catalogue{}",
+                if known.is_empty() { String::new() } else { format!("; it holds {}", known.join(", ")) }
+            )
+        }
+        RecoveryTarget::Mark(name) => {
+            format!("no snapshot was finished before the backup mark \"{name}\", so there is nothing to replay onto; {oldest}")
+        }
     }
 }
 

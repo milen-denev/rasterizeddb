@@ -215,6 +215,10 @@ pub struct Manifest {
     /// the list and restores without them, as it always did.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sidecars: Vec<SidecarShipment>,
+    /// Named points a restore can stop at ([`super::marks`]). An older build
+    /// ignores the list, and drops it when it next writes the catalogue.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<super::marks::BackupMark>,
     /// Where this catalogue was copied from, in a second bucket or prefix
     /// (`backup::copy`), and when. `None` for one its own server writes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -346,6 +350,7 @@ impl Manifest {
             copied_from: None,
             encryption: None,
             sealed: None,
+            marks: Vec::new(),
         }
     }
 
@@ -574,6 +579,7 @@ impl Manifest {
             RecoveryTarget::Lsn(lsn) => s.end_lsn <= *lsn,
             RecoveryTarget::Time(unix) => s.finished_at <= *unix,
             RecoveryTarget::Snapshot(id) => &s.id == id,
+            RecoveryTarget::Mark(name) => self.mark(name).is_some_and(|m| m.cut().serves(s)),
         };
         self.snapshots_newest_first()
             .into_iter()
@@ -1256,6 +1262,8 @@ pub enum RecoveryTarget {
     Time(u64),
     /// This snapshot exactly, with no log replay beyond making it consistent.
     Snapshot(String),
+    /// Through a named mark, every log at its own sequence there. Exact.
+    Mark(String),
 }
 
 impl RecoveryTarget {
@@ -1291,6 +1299,8 @@ impl RecoveryTarget {
         match self {
             RecoveryTarget::Latest => None,
             RecoveryTarget::Snapshot(_) => Some(window_end),
+            // A restore at a mark takes its cut (`resolve_cut`) instead.
+            RecoveryTarget::Mark(name) => manifest.mark(name).and_then(|m| m.cut().ceiling_for(database)),
             RecoveryTarget::Time(unix) => {
                 let ceiling = manifest
                     .segments_for(database)
@@ -1341,13 +1351,16 @@ impl RecoveryTarget {
         manifest: &Manifest,
         snapshot: &SnapshotEntry,
     ) -> std::io::Result<Option<LogCut>> {
+        if let RecoveryTarget::Mark(name) = self {
+            return Ok(manifest.mark(name).map(|m| m.cut()));
+        }
         if snapshot.locations.is_empty() {
             return Ok(None);
         }
         let own = LogCut::from_windows(snapshot);
         let serving = manifest.cuts.iter().filter(|cut| cut.serves(snapshot));
         let chosen = match self {
-            RecoveryTarget::Snapshot(_) => own,
+            RecoveryTarget::Snapshot(_) | RecoveryTarget::Mark(_) => own,
             RecoveryTarget::Latest => serving.last().cloned().unwrap_or(own),
             RecoveryTarget::Time(unix) => serving
                 .filter(|cut| cut.archived_at <= *unix)

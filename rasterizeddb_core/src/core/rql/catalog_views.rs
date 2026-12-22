@@ -2497,21 +2497,27 @@ async fn measure_databases(
     }
     let mut sizes = Vec::with_capacity(databases.len());
     for db in &databases {
-        let mut bytes = 0u64;
-        for name in db.relation_names() {
-            // Not a statement's own relation (a CTE's, a derived table's):
-            // it is in memory and gone when its statement ends. Counted, a
-            // database's size swung by whatever other sessions were reading
-            // at that moment (130 MB second to second under a rollup).
-            if name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX) || name.starts_with(TEMP_PREFIX) {
-                continue;
-            }
-            bytes += totals_of(db, &name).await.map(|t| t.bytes).unwrap_or(0);
-        }
-        sizes.push((db.name.clone(), bytes as i64));
+        sizes.push((db.name.clone(), database_bytes(db).await as i64));
     }
     crate::core::rql::catalog_model::set_database_sizes(sizes);
     Ok(())
+}
+
+/// The files of every relation `db` has, its internal catalogue tables too:
+/// what `pg_database_size` reports and a storage quota is held against.
+pub(crate) async fn database_bytes(db: &Arc<Database>) -> u64 {
+    let mut bytes = 0u64;
+    for name in db.relation_names() {
+        // Not a statement's own relation (a CTE's, a derived table's):
+        // it is in memory and gone when its statement ends. Counted, a
+        // database's size swung by whatever other sessions were reading
+        // at that moment (130 MB second to second under a rollup).
+        if name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX) || name.starts_with(TEMP_PREFIX) {
+            continue;
+        }
+        bytes += totals_of(db, &name).await.map(|t| t.bytes).unwrap_or(0);
+    }
+    bytes
 }
 
 pub(crate) async fn relation_size(database: &Arc<Database>, name: &str) -> Result<(u64, i64, u64), String> {

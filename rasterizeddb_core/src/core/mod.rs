@@ -116,6 +116,7 @@ pub mod scrub;
 /// `--storage-check`: what the data directories are mounted on, at start.
 pub mod storage_check;
 /// `--write-min-free`: refuse writes before the data disk fills.
+pub mod tenant_quota;
 pub mod write_floor;
 /// `rdb_verify_table` / `rdb_verify_database`: read back and cross-check.
 pub mod verify;

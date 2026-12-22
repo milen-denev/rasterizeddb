@@ -171,6 +171,7 @@ async fn append(target: &mut CopyTarget, versions: Vec<RawVersion>) -> io::Resul
     crate::core::shard_hooks::check_stamp(
         d.guard.as_ref().and_then(|g| g.stamped_range()),
         crate::core::shard_hooks::StampOp::ReshapeAppend,
+        &target.table.schema.name,
     )?;
     let mut txn = d.io_rows.begin_txn();
     for mut v in versions {

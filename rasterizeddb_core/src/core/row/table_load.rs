@@ -115,7 +115,7 @@ impl<S: StorageIO> Table<S> {
         let _watch = self.enter_write().await?;
         let ticket = gate::ticket(&self.gate, self.family()).await?;
         let _gate = self.compaction_gate.read().await;
-        crate::core::shard_hooks::check_stamp(None, crate::core::shard_hooks::StampOp::Insert)?;
+        crate::core::shard_hooks::check_stamp(None, crate::core::shard_hooks::StampOp::Insert, &self.schema.name)?;
         self.note_write(written_by);
 
         let _write = if self.has_unique {

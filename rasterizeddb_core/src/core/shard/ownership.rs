@@ -23,6 +23,28 @@ pub struct Ownership {
     /// Owned ranges whose writes are held for a move's copy and hand-off
     /// (B2 step 2): read as usual, stamped never (`57P03`, before effect).
     pub fenced: Vec<(u64, u64)>,
+    /// Writes to reference tables are held too: a clone split's hand-off,
+    /// between the split and the map that names the new shard, would leave
+    /// them out of its copy.
+    pub reference_fenced: bool,
+    /// The clone split this shard is the source of, from its Split entry
+    /// until the fence it stands on is lifted.
+    pub split: Option<Split>,
+}
+
+/// `SHARD SPLIT`: the blocks another shard's clone took over, and the id
+/// the hand-off checks on both sides.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Split {
+    pub lo: u64,
+    pub hi: u64,
+    pub to: u32,
+    pub id: String,
+}
+
+/// Whether `s` can name a split: it is written into state files.
+pub fn is_split_id(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 64 && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
 impl Ownership {
@@ -90,15 +112,39 @@ pub fn current() -> Option<std::sync::Arc<Ownership>> {
 
 /// [`crate::core::shard_hooks::check_stamp`] with the feature built in.
 #[inline]
-pub fn check_stamp(range: Option<PointRange>, op: StampOp) -> std::io::Result<()> {
+pub fn check_stamp(range: Option<PointRange>, op: StampOp, table: &str) -> std::io::Result<()> {
     if !ACTIVE.load(Ordering::Relaxed) {
         return Ok(());
     }
-    check_slow(range, op)
+    match check_slow(range, op, table) {
+        Err(e) if !is_replica() => Err(e),
+        _ => Ok(()),
+    }
+}
+
+#[cfg(feature = "sharding_raft")]
+tokio::task_local! {
+    static REPLICA: ();
+}
+
+/// Runs `work`, the application of an entry of this shard's Raft log: its
+/// rows passed the check where they were first written. A transaction that
+/// wrote before a fence may commit after it, and a clone of another shard
+/// owns nothing yet.
+#[cfg(feature = "sharding_raft")]
+pub async fn as_replica<F: std::future::Future>(work: F) -> F::Output {
+    REPLICA.scope((), work).await
+}
+
+fn is_replica() -> bool {
+    #[cfg(feature = "sharding_raft")]
+    return REPLICA.try_with(|_| ()).is_ok();
+    #[cfg(not(feature = "sharding_raft"))]
+    false
 }
 
 #[cold]
-fn check_slow(range: Option<PointRange>, op: StampOp) -> std::io::Result<()> {
+fn check_slow(range: Option<PointRange>, op: StampOp, table: &str) -> std::io::Result<()> {
     let Some(o) = OWNERSHIP.load_full() else {
         return Ok(());
     };
@@ -106,6 +152,12 @@ fn check_slow(range: Option<PointRange>, op: StampOp) -> std::io::Result<()> {
     // are written by the home shard's statements (B1a.8); B1a decides who may
     // write it, so the hook passes it here.
     let Some(range) = range else {
+        if o.reference_fenced && super::reference::is_any(table) {
+            return Err(std::io::Error::other(format!(
+                "57P03: writes to reference table \"{table}\" are fenced on shard {} for a split; retry after it",
+                o.shard_id
+            )));
+        }
         return Ok(());
     };
     if o.may_stamp(range) {
@@ -141,27 +193,33 @@ pub fn set_data_dir(dir: std::path::PathBuf) {
     let _ = DATA_DIR.set(dir);
 }
 
-/// Reads the in-flight ranges `dir` recorded: `(incoming, fenced)`.
-pub fn read_state(dir: &std::path::Path) -> Result<(Vec<(u64, u64)>, Vec<(u64, u64)>), String> {
+/// Reads the in-flight state `dir` recorded: an [`Ownership`] with nothing
+/// else in it.
+pub fn read_state(dir: &std::path::Path) -> Result<Ownership, String> {
     let path = dir.join(STATE_FILE);
     let text = match std::fs::read_to_string(&path) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Ownership::default()),
         Err(e) => return Err(format!("cannot read {}: {e}", path.display())),
     };
-    let (mut incoming, mut fenced) = (Vec::new(), Vec::new());
+    let mut o = Ownership::default();
     for line in text.lines().filter(|l| !l.trim().is_empty()) {
         let mut w = line.split_whitespace();
         let kind = w.next();
         let lo = w.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
         let hi = w.next().and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok());
         match (kind, lo, hi) {
-            (Some("incoming"), Some(lo), Some(hi)) => incoming.push((lo, hi)),
-            (Some("fenced"), Some(lo), Some(hi)) => fenced.push((lo, hi)),
+            (Some("incoming"), Some(lo), Some(hi)) => o.incoming.push((lo, hi)),
+            (Some("fenced"), Some(lo), Some(hi)) => o.fenced.push((lo, hi)),
+            (Some("reference"), None, None) => o.reference_fenced = true,
+            (Some("split"), Some(lo), Some(hi)) => match (w.next().and_then(|v| v.parse().ok()), w.next()) {
+                (Some(to), Some(id)) => o.split = Some(Split { lo, hi, to, id: id.to_string() }),
+                _ => return Err(format!("{} has a malformed line {line:?}", path.display())),
+            },
             _ => return Err(format!("{} has a malformed line {line:?}", path.display())),
         }
     }
-    Ok((incoming, fenced))
+    Ok(o)
 }
 
 fn write_state(o: &Ownership) -> Result<(), String> {
@@ -175,6 +233,12 @@ fn write_state(o: &Ownership) -> Result<(), String> {
     }
     for (lo, hi) in &o.fenced {
         text.push_str(&format!("fenced {lo:#x} {hi:#x}\n"));
+    }
+    if o.reference_fenced {
+        text.push_str("reference\n");
+    }
+    if let Some(s) = &o.split {
+        text.push_str(&format!("split {:#x} {:#x} {} {}\n", s.lo, s.hi, s.to, s.id));
     }
     let path = dir.join(STATE_FILE);
     let tmp = dir.join(format!("{STATE_FILE}.tmp"));
@@ -228,7 +292,50 @@ pub fn fence(lo: u64, hi: u64) -> Result<Ownership, String> {
 }
 
 pub fn unfence(lo: u64, hi: u64) -> Result<Ownership, String> {
-    update(|o| subtract(&mut o.fenced, lo, hi))
+    update(|o| {
+        subtract(&mut o.fenced, lo, hi);
+        // Writes land there again: the clone no longer has every row.
+        if o.split.as_ref().is_some_and(|s| s.lo < hi && lo < s.hi) {
+            o.split = None;
+        }
+    })
+}
+
+/// Holds (`on`) or lets go writes to reference tables.
+pub fn fence_reference(on: bool) -> Result<Ownership, String> {
+    update(|o| {
+        o.reference_fenced = on;
+        if !on {
+            // The rows are the clone's too only while they stand still. Once
+            // the map names it, the split has done its work.
+            o.split = None;
+        }
+    })
+}
+
+/// Records a split of `[lo, hi)`, which must be fenced, and the reference
+/// tables with it.
+pub fn record_split(split: Split) -> Result<Ownership, String> {
+    let Some(cur) = current() else {
+        return Err("this node is not a shard (--role shard)".to_string());
+    };
+    if !covers(&cur.owned, &[], split.lo, split.hi) {
+        return Err(format!("55000: this shard does not own all of blocks [{:#x}, {:#x})", split.lo, split.hi));
+    }
+    if !covers(&cur.fenced, &[], split.lo, split.hi) || !cur.reference_fenced {
+        return Err(format!(
+            "55000: a split needs its blocks and the reference tables fenced first: SHARD FENCE RANGE {:#x} {:#x} and \
+             SHARD FENCE REFERENCE TABLES, and every transaction older than the fences ended",
+            split.lo, split.hi
+        ));
+    }
+    update(|o| o.split = Some(split))
+}
+
+/// [`record_split`] from the log, where the leader checked it.
+#[cfg(feature = "sharding_raft")]
+pub fn replay_split(split: Split) -> Result<Ownership, String> {
+    update(|o| o.split = Some(split))
 }
 
 /// Marks `[lo, hi)` as coming in by this shard's own move: it may stamp
@@ -287,5 +394,19 @@ mod tests {
         let all = Ownership { owned: vec![(0, 1 << 48)], ..Default::default() };
         assert!(!all.owns_none_of(top));
         assert!(!o.owns_none_of(PointRange { lo: 5, hi: 5 }), "an empty range is no partition");
+    }
+
+    /// Every line a shard's state file holds is read back.
+    #[test]
+    fn the_state_file_carries_a_split() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(read_state(dir.path()).unwrap(), Ownership::default());
+        std::fs::write(dir.path().join(STATE_FILE), "incoming 0x1 0x2\nfenced 0x10 0x20\nreference\nsplit 0x10 0x20 7 a-1\n").unwrap();
+        let o = read_state(dir.path()).unwrap();
+        assert_eq!((o.incoming, o.fenced, o.reference_fenced), (vec![(1, 2)], vec![(0x10, 0x20)], true));
+        assert_eq!(o.split, Some(Split { lo: 0x10, hi: 0x20, to: 7, id: "a-1".into() }));
+        std::fs::write(dir.path().join(STATE_FILE), "split 0x10 0x20\n").unwrap();
+        assert!(read_state(dir.path()).is_err());
+        assert!(is_split_id("65a-1f") && !is_split_id("a b") && !is_split_id(""));
     }
 }

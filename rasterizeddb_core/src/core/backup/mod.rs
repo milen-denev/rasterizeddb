@@ -93,6 +93,7 @@ pub mod cold;
 pub mod copy;
 pub mod crypt;
 pub mod manifest;
+pub mod marks;
 
 #[cfg(test)]
 mod pitr_tests;
@@ -200,6 +201,8 @@ const EXCLUDED: &[&str] = &[
     // holds them, and until a promotion makes one a database here it is not
     // this one's data. Every walk that skips this list skips them.
     standby::STANDBY_DIR,
+    // Marks not archived yet: the live server's to archive.
+    marks::PENDING_FILE,
     // The change stream's durable slots and spool (`core::cdc_spool`): this
     // server's consumers' places, not the data. A copy restored elsewhere
     // would open slots its consumers never made there.
@@ -2996,6 +2999,11 @@ impl BackupService {
         let cut = self.cut_together().await;
         let staged = self.staged_by_stream()?;
         if cut.is_none() && staged.iter().all(|(_, paths)| paths.is_empty()) {
+            // A mark whose logs had nothing left to stage is reached already.
+            if self.record_marks().await {
+                self.publish_manifest().await?;
+                self.forget_recorded_marks().await;
+            }
             return Ok(ArchiveReport::default());
         }
         let staged_names: Vec<String> = staged.iter().map(|(name, _)| name.clone()).collect();
@@ -3179,8 +3187,13 @@ impl BackupService {
             None => false,
         };
 
-        if report.bundles > 0 || recorded || shipped > 0 {
+        let marked = self.record_marks().await;
+
+        if report.bundles > 0 || recorded || shipped > 0 || marked {
             self.publish_manifest().await?;
+            if marked {
+                self.forget_recorded_marks().await;
+            }
             info!(
                 "Archived {} log segments in {} bundle(s), {} -> {} bytes, through LSN {}",
                 report.segments,
@@ -3428,6 +3441,10 @@ impl BackupService {
             // survivor replays is behind every snapshot kept.
             let kept: std::collections::HashSet<u64> = manifest.segments.iter().map(|s| s.sequence).collect();
             manifest.fences.retain(|f| kept.contains(&f.segment_sequence));
+            // A mark no snapshot kept can be restored to goes with them.
+            let served: Vec<String> =
+                manifest.marks.iter().filter(|m| manifest.snapshot_for_mark(m).is_some()).map(|m| m.name.clone()).collect();
+            manifest.marks.retain(|m| served.contains(&m.name));
             // A sidecar shipment below every kept snapshot's first sequence
             // is applied by no restore: each starts from its snapshot's
             // full shipment, which is at or above it.

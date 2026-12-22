@@ -20,8 +20,9 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use rasterizeddb_raft::{Config, Entry, EntryData, Index, Message, NodeId, RaftNode, Ready, Role, SnapshotMeta, Term, Timing};
+use rasterizeddb_raft::{Config, Entry, EntryData, Index, LeaseTiming, Message, NodeId, RaftNode, Ready, Role, SnapshotMeta, Term, Timing};
 use tokio::sync::{mpsc, oneshot};
 
 use super::raft_store::RaftStore;
@@ -83,6 +84,91 @@ pub struct Options {
     /// In-band snapshots; without, a follower the log no longer covers is
     /// relocated by hand.
     pub snapshots: Option<Arc<dyn Snapshots>>,
+    /// How this node leases when it leads (`--raft-reads lease`); `None`:
+    /// it takes no lease. It promises to other leaders either way.
+    pub lease: Option<LeaseTiming>,
+    /// This node joins a running group (`--raft-join`): it takes nothing
+    /// but a snapshot first. The group's log may begin at 1 and still not
+    /// say how its data came to be (a member may have started on a copy).
+    pub joining: bool,
+    /// Nodes of the group this one split off from: they may go on sending
+    /// to it, and what they send is of another log.
+    pub refused: Vec<NodeId>,
+}
+
+/// The clock leases are measured by, in milliseconds: monotonic, and
+/// counting the time the machine was suspended (`Instant` does not on
+/// Linux, and a leader that woke up would believe its old lease). A virtual
+/// machine whose clock is stopped with it and not moved on when it resumes
+/// is beyond this and beyond the drift bound: `--raft-reads quorum` there.
+pub fn clock_ms() -> u64 {
+    #[cfg(unix)]
+    {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        const CLOCK: libc::clockid_t = libc::CLOCK_BOOTTIME;
+        // Counts sleep where `CLOCK_BOOTTIME` is not known (macOS).
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        const CLOCK: libc::clockid_t = libc::CLOCK_MONOTONIC;
+        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: `t` is a valid timespec for the call to fill.
+        if unsafe { libc::clock_gettime(CLOCK, &mut t) } == 0 {
+            return t.tv_sec as u64 * 1_000 + t.tv_nsec as u64 / 1_000_000;
+        }
+    }
+    static START: std::sync::LazyLock<std::time::Instant> = std::sync::LazyLock::new(std::time::Instant::now);
+    START.elapsed().as_millis() as u64 + 1
+}
+
+/// What the group's loop publishes for reads that do not go through it.
+///
+/// The loop writes it before it sends any message of the turn that changed
+/// it, so once another node could have learned that this one stepped down,
+/// no reader finds the old lease here.
+#[derive(Default)]
+pub struct ReadView {
+    /// The lease's end by [`clock_ms`]; 0: none.
+    until: AtomicU64,
+    /// This node leads and serves.
+    serves: AtomicBool,
+    committed: AtomicU64,
+    applied: AtomicU64,
+    /// This node leads and has applied everything earlier leaders
+    /// committed: what a write reads here is current.
+    caught_up: AtomicBool,
+    /// A follower has asked this node for a read point, so followers serve
+    /// reads: one may have shown an entry this node's own commit has not
+    /// finished yet, and a read here must then wait for it.
+    follower_reads: AtomicBool,
+}
+
+impl ReadView {
+    /// Whether this node holds its lease now. The clock is read before the
+    /// lease: a reader held up in between finds a lease that was good when
+    /// it was read, which is all a read needs (it began before that).
+    pub fn leased(&self) -> bool {
+        let now = clock_ms();
+        std::sync::atomic::fence(Ordering::SeqCst);
+        now < self.until.load(Ordering::SeqCst)
+    }
+
+    pub fn serves(&self) -> bool {
+        self.serves.load(Ordering::SeqCst)
+    }
+
+    /// Whether this node leads and has applied what earlier leaders
+    /// committed.
+    pub fn caught_up(&self) -> bool {
+        self.caught_up.load(Ordering::SeqCst)
+    }
+
+    /// Whether everything a follower may have shown is visible here too.
+    pub fn settled(&self) -> bool {
+        if !self.follower_reads.load(Ordering::SeqCst) {
+            return true;
+        }
+        let committed = self.committed.load(Ordering::SeqCst);
+        self.applied.load(Ordering::SeqCst) >= committed && super::raft_apply::settled_through(committed)
+    }
 }
 
 /// Delivers messages to peers; best effort (Raft retries).
@@ -115,12 +201,16 @@ pub struct Status {
     pub last_index: Index,
     pub voters: Vec<NodeId>,
     pub learners: Vec<NodeId>,
+    /// On the leader: how far each other member's log is known to match.
+    pub matched: BTreeMap<NodeId, Index>,
     pub halted: Option<String>,
     /// This node is a witness: it votes and keeps the log, holds no data.
     pub witness: bool,
     /// This node leads and takes proposals and reads (a witness leading
     /// only to hand over does not).
     pub serves: bool,
+    /// Milliseconds left of this leader's lease; `None`: it holds none.
+    pub lease_ms: Option<u64>,
 }
 
 /// Who may keep leadership (`RaftNode::set_leadership`): every member must
@@ -160,6 +250,8 @@ enum Event {
 pub struct Group {
     events: mpsc::Sender<Event>,
     status: Arc<std::sync::Mutex<Status>>,
+    reads: Arc<ReadView>,
+    witnesses: Arc<Vec<NodeId>>,
 }
 
 /// How many queued events one turn of the loop takes in before driving.
@@ -196,6 +288,12 @@ impl Group {
         let seed = id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ std::process::id() as u64;
         let mut node = RaftNode::new(id, restored.hard, restored.log, config, timing, seed);
         node.set_leadership(leadership.witnesses.iter().copied(), leadership.preferred);
+        if let Some(timing) = options.lease {
+            node.set_lease_timing(timing);
+        }
+        // From here this node withholds its vote for a while: it may have
+        // promised a leader before it stopped.
+        node.set_clock(clock_ms());
         let (tx, rx) = mpsc::channel(4096);
         // Committed entries are applied on a task of their own, in order, so
         // a slow apply (a schema change, a large entry, one waiting for this
@@ -229,7 +327,10 @@ impl Group {
             });
         }
         let status = Arc::new(std::sync::Mutex::new(Status { id, ..Default::default() }));
+        let view = Arc::new(ReadView::default());
         let runner = Runner {
+            view: view.clone(),
+            settled_term: 0,
             node,
             store: Some(store),
             machine,
@@ -261,7 +362,7 @@ impl Group {
             leadership.preferred.map_or(String::new(), |p| format!(", preferred leader {p}"))
         );
         tokio::spawn(runner.run(rx, tx.clone()));
-        Group { events: tx, status }
+        Group { events: tx, status, reads: view, witnesses: Arc::new(leadership.witnesses) }
     }
 
     /// A peer's message.
@@ -306,12 +407,25 @@ impl Group {
         rx.await.map_err(|_| GroupError::Lost)?
     }
 
+    /// The voters that hold no data, as this node was told.
+    pub fn witnesses(&self) -> &[NodeId] {
+        &self.witnesses
+    }
+
+    /// What this node may serve without a turn of the group's loop.
+    pub fn reads(&self) -> &ReadView {
+        &self.reads
+    }
+
     pub fn status(&self) -> Status {
         self.status.lock().unwrap().clone()
     }
 }
 
 struct Runner {
+    view: Arc<ReadView>,
+    /// The last term whose earlier entries were all found settled here.
+    settled_term: Term,
     node: RaftNode,
     store: Option<RaftStore>,
     machine: Arc<std::sync::Mutex<Box<dyn StateMachine>>>,
@@ -401,6 +515,7 @@ impl Runner {
                     let _ = w.send(Err(GroupError::Halted(e.clone())));
                 }
             }
+            self.publish_view();
             self.publish_status();
         }
     }
@@ -419,11 +534,18 @@ impl Runner {
     }
 
     fn on_event(&mut self, event: Event) {
+        // Read after the event was received: a promise made to a request in
+        // it begins no earlier than the request was sent.
+        self.node.set_clock(clock_ms());
+        if let Event::Message(Message::ReadIndex { .. }) = &event {
+            self.view.follower_reads.store(true, Ordering::SeqCst);
+        }
         match event {
             Event::Applied(index, term) => self.applied(index, term),
             Event::ApplyFailed(e) => {
                 log::error!("raft group {} halted: {e}", self.node.id());
                 self.halted = Some(e.clone());
+                self.publish_view();
                 for (_, (_, w)) in std::mem::take(&mut self.waiting) {
                     let _ = w.send(Err(GroupError::Halted(e.clone())));
                 }
@@ -455,6 +577,7 @@ impl Runner {
                     }
                 }
                 if self.ticks % 50 == 0 {
+                    self.offer_to_joining();
                     self.maybe_compact();
                 }
             }
@@ -466,7 +589,7 @@ impl Runner {
                         let term = if index == log.snapshot_index() { Some(log.snapshot_term()) } else { log.term(index) };
                         match term {
                             Some(term) => {
-                                let meta = SnapshotMeta { index, term, config: self.node.config().clone() };
+                                let meta = SnapshotMeta { index, term, config: self.node.config_at(index).clone() };
                                 self.built = Some((meta, data));
                                 self.offer_snapshots();
                             }
@@ -499,6 +622,8 @@ impl Runner {
                     self.halted = Some(e);
                 }
             }
+            Event::Message(m) if self.options.refused.contains(&m.from()) && !self.node.config().contains(m.from()) => {}
+            Event::Message(Message::Append { .. }) if self.options.joining && self.node.log().snapshot_index() == 0 => {}
             Event::Message(Message::Snapshot { term, from, meta, data })
                 if !data.is_empty() && !self.node.is_witness() && meta.index > self.node.log().committed() =>
             {
@@ -578,6 +703,7 @@ impl Runner {
     async fn drive(&mut self) -> Result<(), String> {
         loop {
             let ready = self.node.ready();
+            self.publish_view();
             if ready.is_empty() {
                 return Ok(());
             }
@@ -659,7 +785,7 @@ impl Runner {
             if self.witnesses.contains(to) {
                 let index = self.machine_applied;
                 let term = self.node.log().term(index).unwrap_or(self.node.log().snapshot_term());
-                let meta = SnapshotMeta { index, term, config: self.node.config().clone() };
+                let meta = SnapshotMeta { index, term, config: self.node.config_at(index).clone() };
                 self.node.send_snapshot(*to, meta, Vec::new());
                 continue;
             }
@@ -676,6 +802,24 @@ impl Runner {
         }
         self.answer_reads();
         Ok(())
+    }
+
+    /// A learner nothing is known to match yet (it joins, `Options::joining`,
+    /// or a snapshot sent to it was lost) is offered a snapshot, whatever
+    /// the log still holds.
+    fn offer_to_joining(&mut self) {
+        if !self.node.serves() {
+            return;
+        }
+        for id in self.behind_from_the_start() {
+            self.snapshot_peers.insert(id);
+        }
+        self.offer_snapshots();
+    }
+
+    fn behind_from_the_start(&self) -> Vec<NodeId> {
+        let learners = &self.node.config().learners;
+        self.node.followers_matched().into_iter().filter(|(id, m)| *m == 0 && learners.contains(id)).map(|(id, _)| id).collect()
     }
 
     /// Sends the built snapshot to every follower waiting for one, or
@@ -747,7 +891,7 @@ impl Runner {
             }
         }
         if let Some((meta, _)) = &self.built
-            && !self.snapshot_peers.is_empty()
+            && (!self.snapshot_peers.is_empty() || !self.behind_from_the_start().is_empty())
         {
             target = target.min(meta.index);
         }
@@ -790,7 +934,7 @@ impl Runner {
             return Ok(());
         }
         let term = log.term(index).ok_or_else(|| format!("entry {index} is not in the log"))?;
-        let meta = SnapshotMeta { index, term, config: self.node.config().clone() };
+        let meta = SnapshotMeta { index, term, config: self.node.config_at(index).clone() };
         let kept = log.slice(index + 1, log.persisted(), usize::MAX);
         let data = super::raft_snapshot::SnapData::Point { point }.encode();
         let store = self.store.as_mut().ok_or("internal: the raft store is gone")?;
@@ -832,6 +976,28 @@ impl Runner {
         self.answer_reads();
     }
 
+    /// Publishes what reads outside this loop go by ([`ReadView`]). Called
+    /// before a ready's messages are sent.
+    fn publish_view(&mut self) {
+        let lease = if self.halted.is_some() { None } else { self.node.lease() };
+        // Everything committed under earlier leaders must be visible here
+        // first: applied, and this node's own commits of it finished.
+        if self.settled_term != self.node.term()
+            && self.node.serves()
+            && self.machine_applied >= self.node.term_start()
+            && super::raft_apply::settled_through(self.node.term_start())
+        {
+            self.settled_term = self.node.term();
+        }
+        let caught_up = self.settled_term == self.node.term();
+        let lease = lease.filter(|_| caught_up);
+        self.view.caught_up.store(caught_up && self.halted.is_none() && self.node.serves(), Ordering::SeqCst);
+        self.view.until.store(lease.map_or(0, |l| l.until_ms), Ordering::SeqCst);
+        self.view.serves.store(self.halted.is_none() && self.node.serves(), Ordering::SeqCst);
+        self.view.committed.store(self.node.log().committed(), Ordering::SeqCst);
+        self.view.applied.store(self.machine_applied, Ordering::SeqCst);
+    }
+
     fn publish_status(&self) {
         let mut s = self.status.lock().unwrap();
         s.role = Some(self.node.role());
@@ -843,8 +1009,10 @@ impl Runner {
         s.last_index = self.node.log().last_index();
         s.voters = self.node.config().voters.iter().copied().collect();
         s.learners = self.node.config().learners.iter().copied().collect();
+        s.matched = self.node.followers_matched().into_iter().collect();
         s.halted = self.halted.clone();
         s.witness = self.node.is_witness();
         s.serves = self.node.serves();
+        s.lease_ms = self.view.until.load(Ordering::SeqCst).checked_sub(clock_ms()).filter(|ms| *ms > 0);
     }
 }
