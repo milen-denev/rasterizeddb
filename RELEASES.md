@@ -31,6 +31,7 @@ Several ways around a policy are closed. If a database relies on row-level secur
 ### Wrong answers and rows, now right
 
 - **Java applications read timestamps as 2000-01-01.** With pgjdbc, a prepared `SELECT` of a `timestamp` or `timestamptz` column was right for its first runs and wrong from the sixth on, with no error: the server did not say that it sends timestamps as integers (`integer_datetimes`), so the driver read them as floats. What was stored is right, unless an application wrote back what it had read. Connections through the gateway were not affected.
+- **Concurrent `UPDATE`s of one row could lose one of them**, and both reported `UPDATE 1`: on a table with an `UPDATE` trigger, for a role that a row-level security policy applies to, and in `UPDATE … FROM`. Of 800 increments made by 8 sessions, 105 to 487 remained; all of them do now. A condition (`… WHERE id = 1 AND status = 'open'`) is judged on the row as it is under its lock, so only one session takes it. 1.2.8 and older have this fault. A plain `UPDATE` never did.
 - **`INSERT … SELECT` of constants stored its own SQL as a value.** With no `FROM`, everything after the first item was taken for it: `INSERT INTO t (name) SELECT 'a' UNION ALL SELECT 'b'` stored the one row `a' UNION ALL SELECT 'b`, `SELECT 'a' AS name` stored `'a' AS name`, and `SELECT 'a' LIMIT 0` stored a row. If you have used such a statement, look for rows holding the words of it.
 - **`numeric` values read through a `UNION` in a derived table or a `WITH` could be wrong by a power of ten**, with no error: `SELECT * FROM (SELECT sum(price) … WHERE id > (SELECT min(id) …) UNION ALL …) q` gave 34.00 as 0.0000034. It needed a computed `numeric` column (an aggregate, an expression) and a subquery used as a value in a branch's `WHERE`; a `ROLLUP`, `CUBE` or `GROUPING SETS` in a derived table counts as such a `UNION`.
 - **`SELECT DISTINCT` with `ROLLUP`, `CUBE` or `GROUPING SETS` kept duplicates**: each set was made distinct by itself. A select list with no key and no aggregate (`SELECT GROUPING(g) … GROUP BY ROLLUP (g)`) had a row for each row of the table in the set that groups by nothing.
@@ -136,7 +137,7 @@ Several ways around a policy are closed. If a database relies on row-level secur
 
 Tables that store rows a column at a time, compressed, for reports over many rows. They are new in this release and a **preview**: behaviour may change, and they should not hold the only copy of important data yet. Ordinary tables are not affected.
 
-**Read the known faults at the top of [Columnar tables](docs/columnar-tables.md) before you use one.** Two of them lose rows without an error: dropping a temporary table that has an analytics table's name can drop that table's partitions, and `EXPORT CRDB … DRAIN` of an analytics table with a primary key loses updates made while it runs. All of them are to be fixed in 1.2.10.
+Read [Columnar tables](docs/columnar-tables.md) before you use one.
 
 - **Columnar tables**, `CREATE TABLE … USING columnar`: an ordinary table with a compressed column copy beside it. Keys, indexes, `UPDATE` and `DELETE` work as before. A lookup by key uses the rows, a report uses the columns.
 - **Column-only tables**, `USING column_only`: the columns are all there is. They take `INSERT`, `COPY`, `DELETE`, `TRUNCATE` and a new nullable column, and refuse `UPDATE`, keys, unique constraints and indexes (0A000). For rows that are written once: events, logs, measurements.
@@ -144,7 +145,7 @@ Tables that store rows a column at a time, compressed, for reports over many row
 - **Analytics tables**, `CREATE ANALYTICS TABLE`: partitioned by time, with partitions made as rows arrive. Options turn older partitions into columnar or column-only ones, move them to a store, and drop them after a retention time.
 - **[Settling tables](docs/settling-tables.md)**, `CREATE SETTLING TABLE … SETTLE WHEN (condition)`: for rows that change for a while and then never again. A row table `t` holds the rows still in use, a column-only table `t_settled` takes the rows the condition names, and a view `t_all` shows both. The server moves the rows in the background, or at once with `SETTLE TABLE t`.
 - **Continuous views**, `CREATE MATERIALIZED VIEW … WITH (refresh = 'continuous')` over an analytics table: totals are kept for each partition, and partitions changed since then are read from their rows, so a read is not stale.
-- **[`.crdb` files](docs/crdb-files.md)** hold a table's rows as compressed columns with checksums, to move them between databases or keep them outside one: `EXPORT CRDB` and `IMPORT CRDB` in SQL, `COPY … (FORMAT crdb)` in `psql`, calls in the Rust, C# and TypeScript clients, and export and import in Studio. In this release they need a superuser.
+- **[`.crdb` files](docs/crdb-files.md)** hold a table's rows as compressed columns with checksums, to move them between databases or keep them outside one: `EXPORT CRDB` and `IMPORT CRDB` in SQL, `COPY … (FORMAT crdb)` in `psql`, calls in the Rust, C# and TypeScript clients, and export and import in Studio. They need the role's ordinary rights on the table: `SELECT` to export, `INSERT` to import, `DELETE` as well to drain. A role that a policy holds on the table is refused.
 
 ### Upgrading and going back
 
@@ -162,6 +163,7 @@ Tables that store rows a column at a time, compressed, for reports over many row
 | 42601 | `ORDER BY 'text'` | The column's name or position |
 | 42702 | `ORDER BY x` or `GROUP BY x` where two different output columns are called `x` | Different names, or the position |
 | 42803 | A window over a column that is neither grouped nor in an aggregate | An aggregate of it, or group by it |
+| 42501 | A query under a policy that reads another table, when the role has no `SELECT` on that table | `GRANT SELECT` on it to the role |
 | 42704 | A text search configuration that does not exist | One that `pg_ts_config` lists |
 | 42704 | `CREATE TABLE … USING name` with an unknown name. 1.2.8 ignored `USING` and made an ordinary table, for `USING columnar` as well | `heap`, or no `USING` |
 
@@ -175,14 +177,6 @@ These did not work in 1.2.8 either, but it reported success: an `UPDATE` or upse
 - **A text search language other than `english` or `simple`.** 1.2.8 starts and gives no error, but reads every language as English. A search of a generated `tsvector` column written by 1.2.9 with `'german'` can miss rows. Write the column again after going back, `UPDATE t SET body = body`, and again when you return to 1.2.9.
 
 For the first two, move the data with `pg_dump` from 1.2.9 into a new 1.2.8 directory; columnar tables of every kind become ordinary ones there. An analytics table becomes a table partitioned by range that makes no new partitions by itself, and a continuous view is not made: its `CREATE` is refused (0A000). A value past 38 digits cannot be stored in 1.2.8. If the tables are all in a database of their own, `DROP DATABASE` on 1.2.9 is enough.
-
-### Known issues
-
-- **Concurrent `UPDATE`s of one row can lose an update on a table with an `UPDATE` trigger, or under row-level security.** Two sessions that run `UPDATE t SET n = n + 1 WHERE id = 1` at the same moment can both read the same `n`; both report `UPDATE 1`, and one change is gone. A condition is read early in the same way: `… SET status = 'taken' WHERE id = 1 AND status = 'open'` can succeed in two sessions. In a test, 8 sessions made 480 such increments and about 110 remained.
-  - **Which tables:** those with any trigger on `UPDATE`, for each row or for each statement, `BEFORE` or `AFTER`, also when its `UPDATE OF` columns are not the ones being set; and those with row-level security, for the roles its policies apply to. Tables with only `INSERT` triggers, and tables with foreign keys and no trigger, are not affected.
-  - It is older than this release: 1.2.8 does the same. It will be fixed in 1.2.10.
-  - **On a table with a trigger, lock the row first**, in the same transaction: `BEGIN; SELECT 1 FROM t WHERE id = 1 FOR UPDATE; UPDATE t SET n = n + 1 WHERE id = 1; COMMIT;`. No update was lost in the same test.
-  - **Under row-level security** `SELECT … FOR UPDATE` is refused, so use `BEGIN ISOLATION LEVEL REPEATABLE READ` and run the transaction again when it fails with 40001. No update was lost this way, and it works for tables with triggers too. `pg_advisory_xact_lock` is not enough: updates were still lost with it.
 
 ## 1.2.8 (2026-12-16)
 
