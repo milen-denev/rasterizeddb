@@ -57,6 +57,9 @@ mod temp_tables;
 mod session_values;
 mod set_config;
 mod advisory;
+mod signal;
+mod called_values;
+mod alter_objects;
 mod pg_dump;
 mod sql_prepare;
 mod policy_paths;
@@ -1948,6 +1951,8 @@ fn watch_socket(stream: &PgSock) -> io::Result<WatchSocket> {
 /// of the session goes through this, so each ends the same way.
 struct EndsWithServer<'a, S> {
     inner: &'a mut S,
+    /// The session, whose reads `pg_terminate_backend` ends the same way.
+    session: Option<StdArc<crate::core::cancel::SessionCancel>>,
     /// The server's sessions, and a wait on their end, polled only when a
     /// read is about to wait: a read with bytes to hand pays one load.
     server: Option<(StdArc<ServerSessions>, std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>)>,
@@ -1962,7 +1967,7 @@ impl<'a, S> EndsWithServer<'a, S> {
             }) as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
             (server, ended)
         });
-        EndsWithServer { inner, server }
+        EndsWithServer { inner, session: current_session_cancel(), server }
     }
 }
 
@@ -1979,8 +1984,17 @@ impl<S: AsyncRead + Unpin> AsyncRead for EndsWithServer<'_, S> {
         {
             return std::task::Poll::Ready(Ok(()));
         }
+        if this.session.as_ref().is_some_and(|s| s.is_terminated()) {
+            return std::task::Poll::Ready(Ok(()));
+        }
         match std::pin::Pin::new(&mut *this.inner).poll_read(cx, buf) {
             std::task::Poll::Pending => {
+                if let Some(session) = &this.session {
+                    session.reading(cx.waker());
+                    if session.is_terminated() {
+                        return std::task::Poll::Ready(Ok(()));
+                    }
+                }
                 // Woken by the end as well as by bytes.
                 let over = this.server.as_mut().is_some_and(|(_, ended)| ended.as_mut().poll(cx).is_ready());
                 if over { std::task::Poll::Ready(Ok(())) } else { std::task::Poll::Pending }
@@ -2474,6 +2488,13 @@ where
         a.client_port = context.peer_addr.map(|p| p.port());
         a.state = "idle";
     }
+    Reported {
+        application_name: parameters.get("application_name").cloned().unwrap_or_default(),
+        superuser: principal.may_administer(),
+        session_authorization: principal.name.clone(),
+    }
+    .send(stream, None)
+    .await?;
     send_startup_responses(stream, registration.pid, registration.key).await?;
     // The session is established; from here a quiet client is an idle
     // session, bounded (if at all) by the idle timeouts instead.
@@ -2892,9 +2913,70 @@ where
     send_parameter_status(stream, "DateStyle", "ISO, MDY").await?;
     send_parameter_status(stream, "standard_conforming_strings", "on").await?;
     send_parameter_status(stream, "TimeZone", "UTC").await?;
+    // A driver reads the binary form of a date, a time or an interval as a
+    // 64-bit integer only when it is told so here: without it pgjdbc read
+    // the eight bytes as a float, and every timestamp was 2000-01-01 from
+    // the sixth run of a prepared statement on, with no error.
+    send_parameter_status(stream, "integer_datetimes", "on").await?;
+    send_parameter_status(stream, "server_encoding", "UTF8").await?;
+    send_parameter_status(stream, "IntervalStyle", "postgres").await?;
     send_backend_key_data(stream, pid, key).await?;
     send_ready_for_query(stream, b'I').await?;
     Ok(())
+}
+
+/// The parameters PostgreSQL reports to its client at login and again
+/// whenever they change, as they stand for one session.
+#[derive(Clone, Default, PartialEq)]
+struct Reported {
+    application_name: String,
+    superuser: bool,
+    session_authorization: String,
+}
+
+impl Reported {
+    fn of(state: &SessionState) -> Self {
+        Reported {
+            application_name: show_parameter(state, "application_name").unwrap_or_default(),
+            superuser: state.principal.may_administer(),
+            session_authorization: state.session_user.as_ref().unwrap_or(&state.principal).name.clone(),
+        }
+    }
+
+    /// Sends the ones that differ from `before`; every one when that is
+    /// `None`.
+    async fn send<S>(&self, stream: &mut S, before: Option<&Reported>) -> io::Result<()>
+    where
+        S: AsyncWrite + Unpin,
+    {
+        if before.is_none_or(|b| b.superuser != self.superuser) {
+            send_parameter_status(stream, "is_superuser", if self.superuser { "on" } else { "off" }).await?;
+        }
+        if before.is_none_or(|b| b.session_authorization != self.session_authorization) {
+            send_parameter_status(stream, "session_authorization", &self.session_authorization).await?;
+        }
+        if before.is_none_or(|b| b.application_name != self.application_name) {
+            send_parameter_status(stream, "application_name", &self.application_name).await?;
+        }
+        Ok(())
+    }
+}
+
+/// The `ReadyForQuery` that ends a query or a batch, after the parameters
+/// it changed.
+async fn answer_ready<S>(state: &mut SessionState, stream: &mut S) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    if std::mem::take(&mut state.report_due) {
+        let now = Reported::of(state);
+        if state.reported.as_ref() != Some(&now) {
+            now.send(stream, state.reported.as_ref()).await?;
+            state.reported = Some(now);
+        }
+    }
+    let status = state.ready_status();
+    send_ready_for_query(stream, status).await
 }
 
 async fn run_message_loop<S>(
@@ -2917,6 +2999,13 @@ where
     let mut state = SessionState::new(catalog, database.name.clone(), auth, principal, limits);
     state.backend_pid = backend_pid;
     state.advisory.set_pid(backend_pid);
+    state.login_application_name = current_session_cancel()
+        .map(|s| s.activity.lock().unwrap_or_else(|e| e.into_inner()).application_name.clone())
+        .unwrap_or_default();
+    // A front end's bridge reads no parameter reported after its login.
+    if PROXIED_SESSION.try_with(|_| ()).is_err() {
+        state.reported = Some(Reported::of(&state));
+    }
     // Applied before the first statement, so a driver that set it at connection
     // time is protected by it from the very first query rather than from
     // whenever it happens to issue a `SET`.
@@ -3115,7 +3204,10 @@ where
                 // the server is ending its sessions (`SessionsEnd`): the
                 // block is rolled back and the client told 57P01, on the
                 // write half the shutdown left open.
-                if read.is_err() && SessionsEnd::ending_for(&state.catalog) {
+                // So it is when `pg_terminate_backend` named this session.
+                if read.is_err()
+                    && (SessionsEnd::ending_for(&state.catalog) || current_session_cancel().is_some_and(|s| s.is_terminated()))
+                {
                     return terminate_session(
                         database,
                         state,
@@ -3286,8 +3378,7 @@ where
                         info.suspended = None;
                     }
                 }
-                let status = state.ready_status();
-                send_ready_for_query(stream, status).await?;
+                answer_ready(state, stream).await?;
             }
             b'H' => {
                 // Flush: send everything buffered so far (see `wire_out`).
@@ -3590,6 +3681,19 @@ struct SessionState {
     /// (`branch::note_ddl`): the client statement itself (`DO …`, `EXECUTE
     /// q`) is no DDL to the log. Drained at the end of `execute_recorded`.
     branch_ddl: Vec<String>,
+    /// `application_name` as the login gave it: what `SHOW` reads until a
+    /// `SET`, and what a `RESET` goes back to.
+    login_application_name: String,
+    /// What the client was last told of the parameters it is told of
+    /// ([`Reported`]); `None` for a session that reports none.
+    reported: Option<Reported>,
+    /// One of those may have changed since: looked at before the next
+    /// `ReadyForQuery`.
+    report_due: bool,
+    /// The session serves a native-protocol connection, whose messages are
+    /// one answer to one request: nothing can be read from the client while
+    /// a statement runs, and nothing sent to it between requests.
+    native: bool,
     /// The client statement running, and how many characters precede it in
     /// the text the client sent (`None`: its positions cannot be told, as
     /// for a string rewritten before it was split). An error's position
@@ -4040,6 +4144,10 @@ impl SessionState {
             sql_prepared: HashMap::new(),
             dump_model: None,
             branch_ddl: Vec::new(),
+            login_application_name: String::new(),
+            reported: None,
+            report_due: false,
+            native: false,
             error_text: String::new(),
             error_base: Some(0),
             listener: None,
@@ -4084,6 +4192,16 @@ impl SessionState {
         self.idle_session_timeout = self.limits.idle_session_timeout;
         self.shape_change = shape_change.unwrap_or_default();
         self.settings.clear();
+    }
+
+    /// A setting or the role changed, or went back: `pg_stat_activity`
+    /// shows the `application_name` there is now, and the client is told of
+    /// the parameters PostgreSQL reports.
+    fn settings_changed(&mut self) {
+        if let Some(session) = current_session_cancel() {
+            session.set_application_name(self.settings.get("application_name").unwrap_or(&self.login_application_name));
+        }
+        self.report_due = self.reported.is_some();
     }
 
     /// Whether a commit in this session waits for its `fdatasync`.
@@ -4298,6 +4416,10 @@ struct StatementInfo {
     /// stale use answers with a `RowDescription` (slice B8b; see
     /// [`ShapeChangeMode::Auto`]).
     shape_refused: bool,
+    /// The last `Describe` answered `NoData` for a statement that gives rows,
+    /// because it could not be described: its rows are not sent
+    /// ([`run_undescribed`]).
+    undescribed: bool,
     /// Remembered `Describe` answers, at most one per kind. See
     /// [`DescribeCacheEntry`].
     describe_cache: Vec<DescribeCacheEntry>,
@@ -4588,6 +4710,7 @@ where
         StatementInfo {
             described: None,
             shape_refused: false,
+            undescribed: false,
             // Shared with every other session that prepared the same text.
             sql: statement_intern::sql(&query),
             param_oids,
@@ -4922,6 +5045,7 @@ where
     let description = description_now(database, state, &stmt_name, kind, &sql, &bound, generation).await?;
 
     // Try to produce RowDescription for SELECT; otherwise NoData.
+    let unknown = description.is_none();
     if let Some((fields, true)) = description {
         if let Some(info) = state.statements.get_mut(&stmt_name) {
             // Remembered so a later `Execute` can tell whether the shape the
@@ -4932,12 +5056,67 @@ where
                 fields: fields.clone(),
             });
             info.shape_refused = false;
+            info.undescribed = false;
         }
         describing(database, &sql, send_row_description(stream, &fields, &result_formats)).await?;
         return Ok(());
     }
 
+    if let Some(info) = state.statements.get_mut(&stmt_name) {
+        // Not for a front end's bridge (MySQL, TDS): it reads rows that come
+        // undescribed, and answers its client with what it makes of them.
+        info.undescribed = unknown && expects_rows(&sql) && PROXIED_SESSION.try_with(|_| ()).is_err();
+    }
     send_message(stream, b'n', &[]).await
+}
+
+/// Whether `query` answers with rows, by what it is: a query, or a write
+/// with a `RETURNING`. A `WITH` says nothing of it, so what follows its CTEs
+/// is asked.
+fn expects_rows(query: &str) -> bool {
+    let effective = match crate::core::rql::cte::split_with(query.trim()) {
+        Ok(Some((_, outer))) => outer,
+        _ => query.trim().to_string(),
+    };
+    let first = crate::core::sql_scan::after_leading_comments(effective.trim_start());
+    ["SELECT", "WITH", "VALUES"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(first, w))
+        || crate::core::rql::lexer_ir::returning_split(&effective).is_some()
+}
+
+/// Runs a statement its `Describe` could not describe. Rows without a
+/// description break the client that reads them (node-pg, pgjdbc), so one
+/// that has any is an error, and undone; one that fails says why, and one
+/// without rows is answered as described.
+async fn run_undescribed<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    query: &str,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if state.transaction.is_none() && opens_an_implicit_block(query) {
+        open_implicit_block(database, state);
+    }
+    let mut capture = CaptureWrites { inner: &mut *stream, out: Vec::new() };
+    execute_recorded(database, state, &mut capture, query, &[], true, None).await?;
+    let out = capture.out;
+    let mut at = 0;
+    while let Some(&[a, b, c, d]) = out.get(at + 1..at + 5) {
+        if out[at] == b'D' {
+            return fail_statement(
+                state,
+                stream,
+                "0A000",
+                "the result columns of this statement could not be described before it ran, so its rows cannot be \
+                 sent: send it as a simple query, or give its columns a cast",
+            )
+            .await;
+        }
+        at += 1 + (u32::from_be_bytes([a, b, c, d]) as usize).max(4);
+    }
+    stream.write_all(&out).await
 }
 
 /// What a `Describe` of `kind` answers for `stmt_name` at schema generation
@@ -5029,26 +5208,7 @@ async fn description_with(
         // Nothing to describe: the reply is `NoData` whatever the tables hold.
         None if value_free == Some(ValueFreeShape::NoRows) => None,
         None => {
-            // The session's values as it runs them (`session_values`); one
-            // that fails is left for `Execute` to report.
-            let acl = match session_values::names_privilege_function(query) {
-                true => crate::core::rql::privileges::load_shared(database, state.current_tx()).await.ok(),
-                false => None,
-            };
-            let with_session = session_rewrite(state, query, acl.as_deref().map(Vec::as_slice), database).ok().flatten();
-            let query = with_session.as_deref().unwrap_or(query);
-            // `EXECUTE p(…)` is described as the statement it runs.
-            let bound = match sql_prepare::parse(query) {
-                Some(Ok(sql_prepare::SqlPrepare::Execute { name, args })) => state
-                    .sql_prepared
-                    .get(&name)
-                    .and_then(|p| sql_prepare::bind(&name, p, &args).ok()),
-                _ => None,
-            };
-            let query = bound.as_deref().unwrap_or(query);
-            // A temporary table is described under its real name, as it runs.
-            let temp_rewritten = temp_tables::rewrite(&state.temp_tables, query);
-            describe_for_wire(database, temp_rewritten.as_deref().unwrap_or(query))
+            describe_in_session(database, state, query)
                 .await?
                 .map(|(fields, is_select)| (statement_intern::fields(&fields), is_select))
         }
@@ -5073,6 +5233,35 @@ async fn description_with(
         }
     }
     Ok(description)
+}
+
+/// [`describe_for_wire`] of `query` as `state`'s session runs it: its
+/// values, its prepared statements and its temporary tables.
+async fn describe_in_session(
+    database: &Arc<Database>,
+    state: &SessionState,
+    query: &str,
+) -> io::Result<Option<(Vec<(String, DbType)>, bool)>> {
+    // The session's values as it runs them (`session_values`); one that
+    // fails is left for `Execute` to report.
+    let acl = match session_values::names_privilege_function(query) {
+        true => crate::core::rql::privileges::load_shared(database, state.current_tx()).await.ok(),
+        false => None,
+    };
+    let with_session = session_rewrite(state, query, acl.as_deref().map(Vec::as_slice), database).ok().flatten();
+    let query = with_session.as_deref().unwrap_or(query);
+    // `EXECUTE p(…)` is described as the statement it runs.
+    let bound = match sql_prepare::parse(query) {
+        Some(Ok(sql_prepare::SqlPrepare::Execute { name, args })) => state
+            .sql_prepared
+            .get(&name)
+            .and_then(|p| sql_prepare::bind(&name, p, &args).ok()),
+        _ => None,
+    };
+    let query = bound.as_deref().unwrap_or(query);
+    // A temporary table is described under its real name, as it runs.
+    let temp_rewritten = temp_tables::rewrite(&state.temp_tables, query);
+    describe_for_wire(database, temp_rewritten.as_deref().unwrap_or(query)).await
 }
 
 /// A `SELECT` over a join ending in `FOR UPDATE | FOR NO KEY UPDATE | FOR
@@ -5835,22 +6024,8 @@ async fn describe_for_wire(
         // A statement that returns no rows is *correctly* described as
         // returning none — an `UPDATE` or `DELETE` without `RETURNING` is not a
         // fault, and warning about those buried the real cases in noise.
-        // A `WITH` prefix says nothing about whether rows come back: the CTEs
-        // feed a statement that may equally be a `DELETE … USING`, which
-        // returns none without a `RETURNING`. Judged on what the CTEs
-        // introduce, so a data-modifying statement wrapped in a `WITH` is not
-        // reported as an undescribable query once a second by a poller that is
-        // working correctly. Noise here is not free — it is what buries the
-        // cases that are real faults.
-        let effective = match crate::core::rql::cte::split_with(query.trim()) {
-            Ok(Some((_, outer))) => outer,
-            _ => query.trim().to_string(),
-        };
-        let upper = effective.trim_start().to_ascii_uppercase();
-        let expects_rows = upper.starts_with("SELECT")
-            || upper.starts_with("WITH")
-            || crate::core::rql::lexer_ir::returning_split(&effective).is_some();
-        if expects_rows {
+        // Noise here is not free: it is what buries the real cases.
+        if expects_rows(query) {
             // Named rather than silently answered with `NoData`: a driver that
             // caches a statement's column list caches *no columns*, and every
             // later read of it comes back with the right values under no
@@ -5858,7 +6033,7 @@ async fn describe_for_wire(
             // every field is null, naming nothing.
             log::warn!(
                 "Could not describe the columns of a prepared statement; \
-                 the client will see it as returning none: {}",
+                 its rows, if any, will be refused: {}",
                 crate::core::redact::for_log(query.trim())
             );
         }
@@ -6037,6 +6212,10 @@ where
         .trim_start()
         .get(..4)
         .is_some_and(|w| w.eq_ignore_ascii_case("COPY"));
+    if !is_copy && state.statements.get(&stmt_name).is_some_and(|info| info.undescribed) {
+        let untyped = crate::pg_params::untyped_number_texts(&params);
+        return crate::core::value_codec::with_untyped_params(untyped, Box::pin(run_undescribed(database, state, stream, &query))).await;
+    }
     if max_rows <= 0 || is_copy {
         // A prepared `SELECT` may run from its cached parse, a fresh
         // description included: a client that never describes again gets one
@@ -6770,6 +6949,14 @@ pub(crate) async fn describe_query(
     // An advisory lock call, as the constant it answers (`advisory::shape`):
     // described, it takes nothing.
     if let Some(answer) = advisory::shape(stmt) {
+        return Box::pin(describe_query(database, &answer)).await;
+    }
+    // `pg_cancel_backend(…)`: a boolean, and nothing is signalled.
+    if let Some(answer) = signal::described(stmt) {
+        return Box::pin(describe_query(database, &answer)).await;
+    }
+    // `pg_get_viewdef(…)`, `pg_relation_size(…)`: what they answer with.
+    if let Some(answer) = called_values::described(stmt) {
         return Box::pin(describe_query(database, &answer)).await;
     }
     // The text-only passes `rewrite_statement_text` opens with, so what is
@@ -7801,9 +7988,11 @@ async fn describe_resolved(
             if lower == "select version()" {
                 return Ok(Some((vec![("version".to_string(), DbType::STRING)], true)));
             }
-            if let Some(key) = lower.strip_prefix("show ") {
-                let label: String = key.trim().to_string();
-                return Ok(Some((vec![(label, DbType::STRING)], true)));
+            if let Some(key) = lower.strip_prefix("show ").map(shown_parameter) {
+                if key == "all" {
+                    return Ok(Some((SHOW_ALL_COLUMNS.map(|name| (name.to_string(), DbType::STRING)).to_vec(), true)));
+                }
+                return Ok(Some((vec![(key.to_string(), DbType::STRING)], true)));
             }
         }
     }
@@ -7843,9 +8032,9 @@ async fn describe_resolved(
         )));
     }
 
-    // `EXPLAIN` answers one text column; `pg_notify`'s void is one too.
-    if let Some(Ok(_)) = explain::parse_explain(stmt) {
-        return Ok(Some((vec![("QUERY PLAN".to_string(), DbType::STRING)], true)));
+    // `EXPLAIN` answers one column; `pg_notify`'s void is one too.
+    if let Some(Ok(explain)) = explain::parse_explain(stmt) {
+        return Ok(Some((vec![("QUERY PLAN".to_string(), explain.format.column_type())], true)));
     }
     if stmt.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT"))
         && let Some(Ok(_)) = notify::parse_notify_statement(stmt)
@@ -11893,6 +12082,15 @@ where
         crate::core::rql::prepared::note_rewritten();
     }
     let stmt = configured.as_deref().unwrap_or(stmt);
+    // `pg_cancel_backend` and `pg_terminate_backend` (`signal`).
+    match Box::pin(signal::run(database, state, stmt)).await? {
+        Some(Ok(answer)) => {
+            crate::core::rql::prepared::note_rewritten();
+            return Box::pin(execute_single_statement_unscoped(database, state, stream, &answer, result_formats, omit_description)).await;
+        }
+        Some(Err((code, message))) => return fail_statement(state, stream, &code, &message).await,
+        None => {}
+    }
     // `pg_advisory_lock` and its family (`advisory`): taken here, as the
     // statement runs, and answered as the constant it returns.
     match Box::pin(advisory::computed(database, state, stmt)).await? {
@@ -12222,6 +12420,11 @@ where
     {
         return fail_statement(state, stream, "42804", &message).await;
     }
+    // A function's or a trigger's rename and owner, `REINDEX`
+    // (`alter_objects`): before the `OWNER TO` of a relation is read.
+    if let Some(parsed) = alter_objects::parse(stmt) {
+        return Box::pin(alter_objects::run(database, state, stream, parsed)).await;
+    }
     // `ALTER VIEW v OWNER TO r` and `ALTER SEQUENCE s OWNER TO r`, which
     // `pg_dump` writes after each: the privilege statement they are, before
     // the view and sequence statements, which read only their own `ALTER`
@@ -12359,6 +12562,12 @@ where
     if let Some(parsed) = notify::parse_notify_statement(stmt) {
         let function_form = stmt.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT"));
         return match parsed {
+            // Said, rather than accepted and never answered.
+            Ok(notify::NotifyStatement::Listen(_)) if state.native => {
+                let message = "LISTEN is not supported over the native protocol, which has no way to send a notification: \
+                               use a PostgreSQL connection";
+                fail_statement(state, stream, "0A000", message).await
+            }
             Ok(statement) => notify::run(database, state, stream, statement, function_form, omit_description).await,
             Err((code, message)) => fail_statement(state, stream, code, &message).await,
         };
@@ -12366,6 +12575,20 @@ where
     // `COPY … FROM STDIN` / `TO STDOUT` (`copy`).
     if let Some(parsed) = copy::parse_copy(stmt) {
         return match parsed {
+            // A native request is answered whole: no rows can follow it. The
+            // copy read an end of input that the client never sent, and the
+            // connection was lost with it.
+            Ok(statement) if state.native && statement.from => {
+                let message = "COPY FROM STDIN is not supported over the native protocol, which has no way to send the rows \
+                               after the statement: use INSERT, or a PostgreSQL connection";
+                fail_statement(state, stream, "0A000", message).await
+            }
+            // Its rows are PostgreSQL's copy messages, which an answer in
+            // native rows has no place for: they were dropped.
+            Ok(_) if state.native_capture => {
+                let message = "COPY TO STDOUT is answered over the native protocol only in the simple-query form";
+                fail_statement(state, stream, "0A000", message).await
+            }
             Ok(mut statement) => {
                 if database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
                     && let Err((code, message)) =
@@ -15863,10 +16086,7 @@ where
         note_ran_in_implicit_block(state);
     }
     close_implicit_block(database, state, stream).await?;
-
-    let status = state.ready_status();
-    send_ready_for_query(stream, status).await?;
-    Ok(())
+    answer_ready(state, stream).await
 }
 
 /// Splits a simple-query payload into statements on top-level semicolons.
@@ -18166,6 +18386,9 @@ where
     if changed && !local {
         state.note_session_setting(key);
     }
+    if changed {
+        state.settings_changed();
+    }
     handled
 }
 
@@ -18824,16 +19047,22 @@ where
     }
 
     if s_lower.starts_with("show ") {
-        let key = s_lower[5..].trim();
-        // The grammar's multi-word forms, each another name for a parameter
-        // (and labelled by it): pgjdbc's getTransactionIsolation() sends the
-        // first, and Keycloak could not open a connection without it.
-        let key = match key.split_whitespace().collect::<Vec<_>>().join(" ").as_str() {
-            "transaction isolation level" => "transaction_isolation",
-            "time zone" => "timezone",
-            "session authorization" => "session_authorization",
-            _ => key,
-        };
+        let key = shown_parameter(&s_lower[5..]);
+        // `SHOW ALL`: the parameters `pg_settings` lists, by name. No
+        // description: this server keeps none.
+        if key == "all" {
+            if !omit_description {
+                send_row_description(stream, &SHOW_ALL_COLUMNS.map(|name| (name, DbType::STRING)), &[]).await?;
+            }
+            let mut names = session_values::SETTINGS.to_vec();
+            names.sort_unstable();
+            for name in names {
+                let Some(value) = show_parameter(state, name) else { continue };
+                send_data_row(stream, &[Some(name.as_bytes()), Some(value.as_bytes()), Some(b"")]).await?;
+            }
+            send_command_complete(stream, "SHOW").await?;
+            return Ok(true);
+        }
         // A parameter this server does not have is an error, as it is in
         // PostgreSQL. It used to be answered with an empty string under a
         // success tag, so `SHOW transaction_isolation` — which JDBC and psql
@@ -19128,6 +19357,23 @@ where
     send_command_complete(stream, "SELECT 1").await
 }
 
+/// The columns of `SHOW ALL`.
+const SHOW_ALL_COLUMNS: [&str; 3] = ["name", "setting", "description"];
+
+/// The parameter a `SHOW` names (`said` is what follows the word), which is
+/// its column's name too. The grammar's multi-word forms are each another
+/// name for one: pgjdbc's getTransactionIsolation() sends the first, and
+/// Keycloak could not open a connection without it.
+fn shown_parameter(said: &str) -> &str {
+    let key = said.trim().trim_end_matches(';').trim_end();
+    match key.split_whitespace().collect::<Vec<_>>().join(" ").as_str() {
+        "transaction isolation level" => "transaction_isolation",
+        "time zone" => "timezone",
+        "session authorization" => "session_authorization",
+        _ => key,
+    }
+}
+
 /// The TCP port this server's pgwire listener took (`SHOW port`); 5432
 /// until one is bound, as PostgreSQL's default.
 static LISTEN_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(5432);
@@ -19159,7 +19405,11 @@ fn show_parameter(state: &SessionState, key: &str) -> Option<String> {
         "standard_conforming_strings" | "integer_datetimes" => "on".to_string(),
         "timezone" | "log_timezone" => "UTC".to_string(),
         "search_path" => "\"$user\", public".to_string(),
-        "application_name" => String::new(),
+        "application_name" => state.login_application_name.clone(),
+        // What this server does, whatever a `SET` asked for: `bytea` is
+        // printed in hex, and a float with the digits that read back as it.
+        "bytea_output" => "hex".to_string(),
+        "extra_float_digits" => "1".to_string(),
         "max_identifier_length" => "63".to_string(),
         // The read-only presets drivers ask for: pgjdbc's getImportedKeys
         // reads max_index_keys and fails without it (Liquibase's foreign key

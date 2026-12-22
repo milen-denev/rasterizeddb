@@ -115,13 +115,13 @@ fn ident(word: &str) -> String {
     }
 }
 
-fn name_of(word: &str) -> String {
+pub(crate) fn name_of(word: &str) -> String {
     ident(crate::core::sql_scan::last_name_segment(word.trim()))
 }
 
 /// Splits a statement head into words, keeping quoted names, `( … )` groups
 /// and string literals whole.
-fn words(sql: &str) -> Vec<String> {
+pub(crate) fn words(sql: &str) -> Vec<String> {
     let bytes = sql.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;

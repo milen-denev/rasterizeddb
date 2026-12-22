@@ -58,6 +58,21 @@ public class SqlParserTests
     [InlineData("ENDPOINT", TransactionVerb.None)]
     public void Transaction_control_is_recognised_by_its_first_words(string sql, object verb) => Assert.Equal((TransactionVerb)verb, ParsedSql.Parse(sql).Verb);
 
+    /// <summary>Without this a pool's next caller has the last one's role and holds its lock.</summary>
+    [Theory]
+    [InlineData("SET ROLE bob", false, true)]
+    [InlineData("-- x\nset search_path = a", false, true)]
+    [InlineData("SELECT set_config('a.b', $1, false)", false, true)]
+    [InlineData("SET ROLE bob", true, false)]
+    [InlineData("COMMIT; SET ROLE bob", true, true)]
+    [InlineData("SELECT pg_advisory_lock(1)", true, true)]
+    [InlineData("PREPARE p AS SELECT 1", true, true)]
+    [InlineData("SELECT pg_advisory_xact_lock(1)", false, false)]
+    [InlineData("SET LOCAL ROLE bob", false, false)]
+    [InlineData("UPDATE t\nSET x = 1", false, false)]
+    public void What_a_statement_leaves_in_the_session_is_known(string sql, bool inBlock, bool changes) =>
+        Assert.Equal(changes, ParsedSql.Parse(sql).ChangesSession(inBlock));
+
     [Fact]
     public void Mixed_placeholder_forms_are_refused() => Assert.Throws<ArgumentException>(() => ParsedSql.Parse("SELECT $1, @a"));
 

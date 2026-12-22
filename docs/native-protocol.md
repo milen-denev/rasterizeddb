@@ -123,6 +123,22 @@ On `rastcp/1` a block opened here, or by a native `BEGIN`, lasts until it is end
 and simple queries on the connection all run inside it. On `rastcp/2` a block must end in the request
 that began it.
 
+### The session
+
+A `rastcp/1` connection is one session: settings, a role taken with `SET ROLE`, prepared statements,
+advisory locks and temporary tables last from one request to the next, in either form of request. They
+end with `RESET`, `DISCARD ALL` or the connection. A `SET` made inside a block ends with the block, even
+on `COMMIT`; a prepared statement, a temporary table and a session's advisory lock do not. So a pool
+sends `DISCARD ALL`, or closes the connection, when a statement changed the session, before it lends the
+connection to another caller. The Rust, JavaScript and .NET clients close it.
+
+A `rastcp/2` connection keeps nothing but its temporary tables between requests. A request whose one
+statement would only matter to the next (`SET`, `PREPARE`, `pg_advisory_lock`) is refused with `0A000`,
+and nothing is kept of it. `EXPLAIN` answers on both.
+
+`LISTEN` and `COPY … FROM STDIN` are refused with `0A000` on both. A session ended by
+`pg_terminate_backend` answers `57P01` to every request; the client opens a new connection.
+
 ### `\x01CANCELABLE:` — a native statement that can be stopped
 
 ```

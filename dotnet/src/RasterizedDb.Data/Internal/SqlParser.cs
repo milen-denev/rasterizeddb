@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Collections.Concurrent;
 using System.Runtime.CompilerServices;
 using System.Text;
+using System.Text.RegularExpressions;
 
 namespace RasterizedDb.Data.Internal;
 
@@ -34,6 +35,23 @@ internal enum TransactionVerb : byte
 /// </remarks>
 internal sealed class ParsedSql
 {
+    // The statements after which a connection must not go back to its pool: the server keeps a
+    // connection's session. The JavaScript client's rules (js/src/core/client.ts).
+    private const string Start = @"(?:^|;)(?:\s|--[^\n]*(?:\n|$)|/\*[\s\S]*?\*/)*";
+    private const RegexOptions Options = RegexOptions.IgnoreCase | RegexOptions.CultureInvariant;
+    private static readonly Regex Setting = new(Start + @"(?:set\s+(?!\s|local\b|transaction\b|constraints\b)|reset\s)|\bset_config""?\s*\(", Options);
+    private static readonly Regex Kept = new(Start + @"(?:prepare\s+(?!\s|transaction\b)|create\s+(?:(?:local|global)\s+)?temp(?:orary)?\s)|\bpg_(?:try_)?advisory_lock(?:_shared)?""?\s*\(", Options);
+
+    private bool _setting;
+    private bool _kept;
+
+    /// <summary>
+    /// Whether the statement leaves something in its connection's session. A setting made inside a block
+    /// ends with it; a prepared statement, a temporary table and a session's advisory lock do not. A text of
+    /// several statements may end the block first, so its settings count.
+    /// </summary>
+    public bool ChangesSession(bool inBlock) => _kept || (_setting && (!inBlock || MultipleStatements));
+
     public readonly byte[] Utf8;
     public readonly PlaceholderSpan[] Spans;
     /// <summary>For <c>@name</c> placeholders, the name of parameter <c>i</c>; null when the text uses <c>$n</c>.</summary>
@@ -113,7 +131,10 @@ internal sealed class ParsedSql
         try
         {
             var length = Encoding.UTF8.GetBytes(sql, rented);
-            return Parse(rented.AsSpan(0, length));
+            var parsed = Parse(rented.AsSpan(0, length));
+            parsed._setting = Setting.IsMatch(sql);
+            parsed._kept = Kept.IsMatch(sql);
+            return parsed;
         }
         finally
         {

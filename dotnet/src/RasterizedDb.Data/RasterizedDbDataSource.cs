@@ -363,7 +363,7 @@ public sealed class RasterizedDbDataSource : DbDataSource
             return;
         }
 
-        var keep = !_disposed && Usable(connector);
+        var keep = !_disposed && !connector.SessionChanged && Usable(connector);
         if (keep)
         {
             connector.Returned = Environment.TickCount64;

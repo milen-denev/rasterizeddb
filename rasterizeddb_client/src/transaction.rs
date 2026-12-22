@@ -260,6 +260,10 @@ struct State {
     /// A statement was sent and its answer not read: its future was dropped
     /// part-way. The connection's next answer would be that one's.
     in_flight: bool,
+    /// A statement left something in the connection's session that outlives
+    /// the block (a session's advisory lock, a prepared statement, a
+    /// temporary table): the next transaction must not find it.
+    changed: bool,
 }
 
 /// A transaction: statements that commit together or not at all.
@@ -322,6 +326,7 @@ impl Transaction {
                 lost: None,
                 last_used: Instant::now(),
                 in_flight: false,
+                changed: false,
             }),
             connections,
             #[cfg(feature = "sharding")]
@@ -381,6 +386,9 @@ impl Transaction {
             return Err(lost(why));
         }
 
+        if step == Step::Statement && !state.changed {
+            state.changed = crate::simple::changes_session(sql, true);
+        }
         state.in_flight = true;
         let sent = state
             .tcp
@@ -414,12 +422,15 @@ impl Transaction {
     }
 
     /// Ends the transaction with `sql`; on a clean answer its connection is
-    /// kept for the next transaction.
+    /// kept for the next transaction, unless its session was changed.
     async fn end(self, sql: &str, step: Step) -> Result<()> {
         let result = self.exchange(sql, step).await;
-        let tcp = self.state.lock().await.tcp.take();
+        let (tcp, changed) = {
+            let mut state = self.state.lock().await;
+            (state.tcp.take(), state.changed)
+        };
         match (&result, tcp) {
-            (Ok(_), Some(tcp)) => self.connections.keep(tcp),
+            (Ok(_), Some(tcp)) if !changed => self.connections.keep(tcp),
             // A server error ends the block too, but the connection is not
             // worth keeping on a path that rare.
             _ => {}

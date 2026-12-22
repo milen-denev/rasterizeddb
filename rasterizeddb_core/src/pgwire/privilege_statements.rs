@@ -252,6 +252,16 @@ async fn set_companion(
     }
 }
 
+/// `role` as a statement names it, `CURRENT_USER`, `CURRENT_ROLE` and
+/// `SESSION_USER` as the roles they are.
+fn named_role(state: &SessionState, role: String) -> String {
+    match role.as_str() {
+        "current_user" | "current_role" => state.principal.name.clone(),
+        "session_user" => state.session_user.as_ref().unwrap_or(&state.principal).name.clone(),
+        _ => role,
+    }
+}
+
 async fn role_exists(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> bool {
     name == "public" || crate::auth::lookup_role_in(database, name, tx).await.is_some()
 }
@@ -645,6 +655,7 @@ where
                 Ok("ALTER DEFAULT PRIVILEGES")
             }
             PrivilegeStatement::OwnerTo { mut relation, owner, tag } => {
+                let owner = named_role(state, owner);
                 // A database keeps its owner in its own ACL.
                 let of_database = match relation.strip_prefix(privileges::DATABASE_KEY).and_then(|r| r.strip_prefix(':')) {
                     Some(name) if name != database.name => {
@@ -659,18 +670,22 @@ where
                 let broker_object = broker_object_exists(database, &relation);
                 // `topic orders`, `exchange events`, or `table t`.
                 let schema = relation == privileges::SCHEMA_KEY;
+                // Found by `alter_objects`, which sends it here.
+                let routine = matches!(tag, "ALTER FUNCTION" | "ALTER PROCEDURE" | "ALTER ROUTINE");
                 let shown = match relation.strip_prefix('@').and_then(|k| k.split_once(':')) {
-                    Some((kind, name)) if broker_object.is_some() || schema => format!("{kind} {name}"),
+                    Some((kind, name)) if broker_object.is_some() || schema || routine => format!("{kind} {name}"),
                     _ if of_database => format!("database {}", database.name),
                     _ => format!("table {relation}"),
                 };
                 if broker_object == Some(false) {
                     return Err(fail("42704", format!("{shown} does not exist")));
                 }
-                if broker_object.is_none() && !schema && !of_database && !relation_exists(database, &relation, tx).await {
+                if broker_object.is_none() && !schema && !of_database && !routine && !relation_exists(database, &relation, tx).await {
                     return Err(fail("42P01", format!("relation \"{relation}\" does not exist")));
                 }
-                if !role_exists(database, &owner, tx).await || owner == "public" {
+                // The session's own role is there, though the catalogue may
+                // not list it (a database without roles).
+                if (owner != me && !role_exists(database, &owner, tx).await) || owner == "public" {
                     return Err(fail("42704", format!("role \"{owner}\" does not exist")));
                 }
                 // The owner's, or a superuser's: a relation with no owner
@@ -739,6 +754,7 @@ where
                 })
             }
             PrivilegeStatement::ReassignOwned { from, to } => {
+                let (from, to) = (from.into_iter().map(|r| named_role(state, r)).collect::<Vec<_>>(), named_role(state, to));
                 if !role_exists(database, &to, tx).await {
                     return Err(fail("42704", format!("role \"{to}\" does not exist")));
                 }

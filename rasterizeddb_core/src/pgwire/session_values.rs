@@ -361,6 +361,7 @@ static SESSION_WORDS: std::sync::LazyLock<aho_corasick::AhoCorasick> = std::sync
             // from_session_relations: pg_settings, pg_get_keywords, SCALAR_RELATIONS
             // (the current_* ones are covered by `current_`).
             "pg_settings",
+            "pg_show_all_settings",
             "pg_get_keywords",
             "pg_stat_",
             "pg_locks",
@@ -389,8 +390,9 @@ const VALUE_WORDS: &[&str] = &[
 ];
 
 /// The run-time parameters `pg_settings` lists: the ones `SHOW` answers.
-const SETTINGS: &[&str] = &[
-    "application_name", "authentication_timeout", "block_size", "client_encoding", "data_checksums", "datestyle",
+pub(super) const SETTINGS: &[&str] = &[
+    "application_name", "authentication_timeout", "block_size", "bytea_output", "client_encoding", "data_checksums", "datestyle",
+    "extra_float_digits",
     "default_transaction_isolation", "max_function_args", "max_index_keys", "segment_size", "wal_block_size",
     "default_transaction_read_only", "idle_in_transaction_session_timeout", "idle_session_timeout",
     "integer_datetimes", "intervalstyle", "is_superuser", "lc_collate", "lc_ctype", "lock_timeout", "log_timezone",
@@ -410,13 +412,38 @@ const SCALAR_RELATIONS: &[&str] = &[
     "pg_backend_pid", "current_setting",
 ];
 
+/// The relation named at `at`: where its name ends, and the name. A
+/// `pg_catalog` schema in front is left out, and either word may be quoted
+/// (`"pg_catalog"."pg_settings"`, as DbGate and pgAdmin write every name): a
+/// quoted word is taken as written, a bare one lowercased. `None` for a
+/// text that names nothing there.
+fn relation_name(sql: &str, at: usize) -> Option<(usize, String)> {
+    let bytes = sql.as_bytes();
+    let word = |from: usize| -> Option<(usize, String)> {
+        if bytes.get(from) == Some(&b'"') {
+            let end = from + 1 + sql[from + 1..].find('"')?;
+            // A doubled quote is part of a name no relation here has.
+            return (bytes.get(end + 1) != Some(&b'"')).then(|| (end + 1, sql[from + 1..end].to_string()));
+        }
+        let end = from + bytes[from..].iter().take_while(|b| is_identifier_byte(**b)).count();
+        (end > from).then(|| (end, sql[from..end].to_ascii_lowercase()))
+    };
+    let (end, name) = word(at)?;
+    if name == "pg_catalog" && bytes.get(end) == Some(&b'.') {
+        return word(end + 1);
+    }
+    Some((end, name))
+}
+
 /// Relations that read the session, in a FROM or JOIN: `pg_settings`
 /// (Hibernate and Liquibase read it, and a failing read aborted Keycloak's
-/// validation transaction), `pg_get_keywords()` (pgjdbc's getSQLKeywords)
+/// validation transaction) and the function under it,
+/// `pg_show_all_settings()` (pgAdmin's first statement), `pg_get_keywords()` (pgjdbc's getSQLKeywords)
 /// and a scalar function used as a relation. Each is made a derived table
 /// with PostgreSQL's columns; `None` when the statement names none.
 fn from_session_relations(sql: &str, session: &Session) -> Option<String> {
     if !(contains_ignore_ascii_case(sql, b"pg_settings")
+        || contains_ignore_ascii_case(sql, b"pg_show_all_settings")
         || contains_ignore_ascii_case(sql, b"pg_get_keywords")
         || contains_ignore_ascii_case(sql, b"pg_stat_")
         || contains_ignore_ascii_case(sql, b"pg_locks")
@@ -434,12 +461,18 @@ fn from_session_relations(sql: &str, session: &Session) -> Option<String> {
     let mut changed = false;
     let mut opens: Vec<String> = Vec::new();
     while i < bytes.len() {
-        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
-            previous = Some(String::new());
+        // A quoted name where a relation is named is read as one, below.
+        let names_a_relation = previous.as_deref().is_some_and(|p| p == "from" || p == "join");
+        let quoted = bytes[i] == b'"' && names_a_relation;
+        if !quoted && let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            // A comment between `FROM` and the name says nothing.
+            if bytes[i] == b'\'' || bytes[i] == b'"' || bytes[i] == b'$' {
+                previous = Some(String::new());
+            }
             i = end.max(i + 1);
             continue;
         }
-        if !is_identifier_byte(bytes[i]) || bytes[i].is_ascii_digit() {
+        if !quoted && (!is_identifier_byte(bytes[i]) || bytes[i].is_ascii_digit()) {
             // The call each open parenthesis belongs to: a FROM inside
             // `extract(epoch FROM now() - ts)` is the function's own word.
             if bytes[i] == b'(' {
@@ -457,26 +490,22 @@ fn from_session_relations(sql: &str, session: &Session) -> Option<String> {
         while j < bytes.len() && is_identifier_byte(bytes[j]) {
             j += 1;
         }
-        let word = sql[i..j].to_ascii_lowercase();
+        // Where the scan goes on when this names none of the relations, and
+        // the word it leaves behind it.
+        let (j, word) = match quoted {
+            true => (skip_quoted(bytes, i).unwrap_or(i + 1).max(i + 1), String::new()),
+            false => (j, sql[i..j].to_ascii_lowercase()),
+        };
         let in_call = opens
             .last()
             .is_some_and(|f| matches!(f.as_str(), "extract" | "substring" | "trim" | "overlay" | "position" | "date_part"));
-        let in_from = !in_call && previous.as_deref().is_some_and(|p| p == "from" || p == "join");
-        if !in_from {
+        let named = if names_a_relation && !in_call { relation_name(sql, i) } else { None };
+        let Some((mut name_end, name)) = named else {
             previous = Some(word);
             i = j;
             continue;
-        }
-        // `pg_catalog.` in front.
-        let (name_start, mut name_end, name) = if word == "pg_catalog" && bytes.get(j) == Some(&b'.') {
-            let mut k = j + 1;
-            while k < bytes.len() && is_identifier_byte(bytes[k]) {
-                k += 1;
-            }
-            (i, k, sql[j + 1..k].to_ascii_lowercase())
-        } else {
-            (i, j, word.clone())
         };
+        let name_start = i;
         let rest = &sql[name_end..];
         let call = rest.trim_start().starts_with('(');
         let derived = if let Some(derived) = (!call).then(|| statistics_relation(&name, session)).flatten() {
@@ -486,7 +515,11 @@ fn from_session_relations(sql: &str, session: &Session) -> Option<String> {
             let close = matching_close(sql, open)?;
             name_end = close + 1;
             Some(control_system())
-        } else if name == "pg_settings" && !call {
+        } else if (name == "pg_settings" && !call) || (name == "pg_show_all_settings" && call) {
+            if call {
+                let open = name_end + (rest.len() - rest.trim_start().len());
+                name_end = matching_close(sql, open)? + 1;
+            }
             let rows: Vec<String> = SETTINGS
                 .iter()
                 .filter_map(|n| (session.setting)(n).map(|v| (n, v)))
@@ -631,23 +664,38 @@ fn typed_relation(columns: &[(&str, &str)], rows: Vec<Vec<String>>) -> String {
         let cells: Vec<String> = row.iter().zip(columns).map(|(v, (_, t))| format!("CAST({v} AS {t})")).collect();
         format!("({})", cells.join(", "))
     };
+    // A value of each column's type, never shown: a column of NULLs alone
+    // was compared as text (`WHERE objid = 5` on an empty relation:
+    // "operator does not exist: text = integer"; `sum(blks_read)` of
+    // counters that are not kept: "function sum(text) does not exist").
+    let stand_in = |t: &str| match t {
+        "text" => "''",
+        "integer" | "bigint" | "smallint" | "double precision" => "0",
+        "boolean" => "false",
+        "timestamptz" => "to_timestamp(0)",
+        "inet" => "'0.0.0.0'",
+        _ => "NULL",
+    };
+    let untyped = |c: usize| columns[c].1 != "text" && rows.iter().all(|r| r[c] == "NULL");
+    // What the stand-in row is told by among real ones: a first column no
+    // row has (an oid, a process id or a kind).
+    let apart = match columns[0].1 {
+        "integer" | "bigint" => "-1",
+        _ => "'rdb no row'",
+    };
     let (values, filter) = if rows.is_empty() {
-        // A value of each column's type, never shown: a column of NULLs
-        // alone was compared as text (`WHERE objid = 5` on an empty
-        // relation: "operator does not exist: text = integer").
-        let stand_in: Vec<String> = columns
-            .iter()
-            .map(|(_, t)| match *t {
-                "text" => "''",
-                "integer" | "bigint" | "smallint" | "double precision" => "0",
-                "boolean" => "false",
-                _ => "NULL",
-            })
-            .map(str::to_string)
-            .collect();
-        (typed(&stand_in), " WHERE false")
+        let row: Vec<String> = columns.iter().map(|(_, t)| stand_in(t).to_string()).collect();
+        (typed(&row), " WHERE false".to_string())
     } else {
-        (rows.iter().map(|r| typed(r)).collect::<Vec<_>>().join(", "), "")
+        let mut all: Vec<String> = rows.iter().map(|r| typed(r)).collect();
+        let mut filter = String::new();
+        if rows.iter().all(|r| r[0] != "NULL") && (1..columns.len()).any(untyped) {
+            let mut row: Vec<String> = columns.iter().map(|(_, t)| stand_in(t).to_string()).collect();
+            row[0] = apart.to_string();
+            all.push(typed(&row));
+            filter = format!(" WHERE {} <> {apart}", columns[0].0);
+        }
+        (all.join(", "), filter)
     };
     format!("(SELECT * FROM (VALUES {values}) AS v({}){filter})", names.join(", "))
 }
@@ -664,6 +712,8 @@ fn typed_relation(columns: &[(&str, &str)], rows: Vec<Vec<String>>) -> String {
 /// - `pg_stat_database`: the current database, with the counters this
 ///   engine does not keep (block reads, tuple counts) NULL rather than a
 ///   zero that reads as a measurement.
+/// - `pg_stat_gssapi`: one row per live session, none of them signed in or
+///   encrypted by GSSAPI, which this server does not have.
 /// - `pg_stat_replication`: empty. No PostgreSQL standby streams from this
 ///   server; its own peers replicate through the engine (`SHOW REPLICATION`).
 /// - `pg_stat_archiver`: nothing archived, since `archive_mode` is off.
@@ -726,6 +776,25 @@ fn statistics_relation(name: &str, session: &Session) -> Option<String> {
                 })
                 .collect();
             typed_relation(&columns, rows)
+        }
+        "pg_stat_gssapi" => {
+            let rows = crate::core::cancel::activities()
+                .into_iter()
+                .filter(|(_, a)| a.state != "starting")
+                .filter(|(_, a)| session.superuser || a.database == session.database)
+                .map(|(pid, a)| {
+                    let shown = session.superuser || a.user == session.user || a.user == session.session_user;
+                    let no = if shown { "false" } else { "NULL" }.to_string();
+                    vec![pid.to_string(), no.clone(), "NULL".to_string(), no.clone(), no]
+                })
+                .collect();
+            typed_relation(
+                &[
+                    ("pid", "integer"), ("gss_authenticated", "boolean"), ("principal", "text"), ("encrypted", "boolean"),
+                    ("credentials_delegated", "boolean"),
+                ],
+                rows,
+            )
         }
         "pg_locks" => {
             let columns = [
@@ -1124,7 +1193,7 @@ mod tests {
     /// through unrewritten.
     #[test]
     fn the_prefilter_finds_every_word_the_rewrites_look_for() {
-        let words = ["pg_settings", "pg_get_keywords"]
+        let words = ["pg_settings", "pg_show_all_settings", "pg_get_keywords"]
             .iter()
             .chain(SCALAR_RELATIONS)
             .chain(VALUE_WORDS);
@@ -1167,6 +1236,44 @@ mod tests {
             run("SELECT current_schemas(true)").unwrap().as_deref(),
             Some("SELECT '{pg_catalog,public}'::text[] AS \"current_schemas\"")
         );
+    }
+
+    /// Catches a scan that skips a quoted name, or a function form that is
+    /// not read.
+    #[test]
+    fn a_relation_is_found_quoted_and_under_its_schema() {
+        for from in [
+            "\"pg_settings\"",
+            "\"pg_catalog\".\"pg_settings\"",
+            "pg_catalog.\"pg_settings\"",
+            "/* all */ pg_settings",
+        ] {
+            let sql = run(&format!("SELECT count(*) FROM {from} s WHERE name = 'port'")).unwrap().expect(from);
+            assert!(sql.starts_with("SELECT count(*) FROM ") && sql.contains("(SELECT * FROM (VALUES"), "{sql}");
+            assert!(sql.ends_with(") s WHERE name = 'port'") && !sql.contains("pg_settings"), "{sql}");
+        }
+        let sql = run("SELECT 1 FROM pg_show_all_settings() WHERE name = 'x'").unwrap().expect("rewritten");
+        assert!(sql.ends_with(" AS \"pg_show_all_settings\" WHERE name = 'x'"), "{sql}");
+        // A name with capitals in quotes is another relation, and so is one
+        // that is no relation's.
+        for sql in ["SELECT 1 FROM \"PG_SETTINGS\"", "SELECT \"pg_settings\" FROM t", "SELECT 1 FROM \"now\"", "SELECT 1 FROM \"a"] {
+            assert_eq!(run(sql).unwrap(), None, "{sql}");
+        }
+    }
+
+    /// Catches a column of NULLs alone that lost its type: the VALUES list
+    /// takes a column's type from its values.
+    #[test]
+    fn a_column_of_nulls_keeps_its_type() {
+        let columns = [("datid", "bigint"), ("name", "text"), ("blks_read", "bigint")];
+        let row = |n: &str| vec!["5".to_string(), "'a'".to_string(), n.to_string()];
+        assert_eq!(
+            typed_relation(&columns, vec![row("NULL")]),
+            "(SELECT * FROM (VALUES (CAST(5 AS bigint), CAST('a' AS text), CAST(NULL AS bigint)), \
+             (CAST(-1 AS bigint), CAST('' AS text), CAST(0 AS bigint))) AS v(datid, name, blks_read) WHERE datid <> -1)"
+        );
+        assert!(!typed_relation(&columns, vec![row("NULL"), row("7")]).contains("WHERE"));
+        assert!(typed_relation(&columns, Vec::new()).ends_with(" WHERE false)"));
     }
 
     #[test]

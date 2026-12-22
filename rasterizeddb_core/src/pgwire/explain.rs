@@ -9,6 +9,11 @@
 //! naming one it might not use. `ANALYZE` runs the statement (a write too, as
 //! PostgreSQL's does) and adds its rows and time. It was "syntax error or
 //! unsupported query"; tools ask it before running a slow query.
+//!
+//! `FORMAT JSON` and `FORMAT XML` give the same plan as one value, in
+//! PostgreSQL's shape and under its names, for the tools that draw it. A
+//! node says only what is known: there are no costs, and `Plan Rows` is on a
+//! scan alone, the rows of its table before its filter.
 
 use std::io;
 
@@ -19,14 +24,37 @@ use super::policy_paths::run_client_statement;
 use super::trigger_exec::query_as_caller;
 use super::{SessionState, fail_statement, send_command_complete, send_message, sqlstate_for};
 use crate::core::database::Database;
+use crate::core::db_type::DbType;
 use crate::core::rql::join::find_keyword;
 
 /// `EXPLAIN`'s options and the statement it explains.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Explain {
+    pub format: Format,
     pub analyze: bool,
     pub verbose: bool,
     pub statement: String,
+}
+
+/// What `EXPLAIN` answers in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Format {
+    /// A row per line.
+    Text,
+    /// One `json` value.
+    Json,
+    /// One value of text, where PostgreSQL's is of its type `xml`.
+    Xml,
+}
+
+impl Format {
+    /// The type of the `QUERY PLAN` column.
+    pub(crate) fn column_type(self) -> DbType {
+        match self {
+            Format::Json => DbType::JSONTEXT,
+            Format::Text | Format::Xml => DbType::STRING,
+        }
+    }
 }
 
 /// `EXPLAIN …`, or `None` for a statement that is not one.
@@ -40,6 +68,7 @@ pub(crate) fn parse_explain(sql: &str) -> Option<Result<Explain, (&'static str, 
     }
     let mut rest = t[7..].trim_start();
     let mut explain = Explain {
+        format: Format::Text,
         analyze: false,
         verbose: false,
         statement: String::new(),
@@ -61,13 +90,21 @@ pub(crate) fn parse_explain(sql: &str) -> Option<Result<Explain, (&'static str, 
             match name.as_str() {
                 "ANALYZE" | "ANALYSE" => explain.analyze = on,
                 "VERBOSE" => explain.verbose = on,
-                "FORMAT" if value.as_deref() != Some("TEXT") => {
-                    return Some(Err((
-                        "0A000",
-                        "EXPLAIN formats other than TEXT are not supported here".to_string(),
-                    )));
+                "FORMAT" => {
+                    explain.format = match value.as_deref() {
+                        Some("TEXT") => Format::Text,
+                        Some("JSON") => Format::Json,
+                        Some("XML") => Format::Xml,
+                        Some("YAML") => {
+                            return Some(Err(("0A000", "EXPLAIN (FORMAT YAML) is not supported".to_string())));
+                        }
+                        other => {
+                            let other = other.unwrap_or("").to_ascii_lowercase();
+                            return Some(Err(("22023", format!("unrecognized value for EXPLAIN option \"format\": \"{other}\""))));
+                        }
+                    };
                 }
-                "FORMAT" | "COSTS" | "BUFFERS" | "TIMING" | "SUMMARY" | "SETTINGS" | "WAL"
+                "COSTS" | "BUFFERS" | "TIMING" | "SUMMARY" | "SETTINGS" | "WAL"
                 | "SERIALIZE" | "MEMORY" | "GENERIC_PLAN" => {}
                 "" => {}
                 other => {
@@ -401,6 +438,249 @@ fn plan_lines_with(statement: &str, planned: Option<&crate::core::rql::join::Joi
     lines
 }
 
+/// A plan's step, for the formats a program reads.
+#[derive(Debug, Default, PartialEq)]
+struct Node {
+    /// Its properties, in PostgreSQL's names, `Node Type` first.
+    about: Vec<(&'static str, Value)>,
+    inputs: Vec<Node>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Value {
+    Text(String),
+    Number(u64),
+    /// A list of texts.
+    List(Vec<String>),
+}
+
+impl Node {
+    fn new(kind: &str) -> Node {
+        Node { about: vec![("Node Type", Value::Text(kind.to_string()))], inputs: Vec::new() }
+    }
+
+    fn with(mut self, name: &'static str, value: &str) -> Node {
+        self.about.push((name, Value::Text(value.to_string())));
+        self
+    }
+
+    /// Adds `text` to the list `name`.
+    fn list(&mut self, name: &'static str, text: &str) {
+        match self.about.iter_mut().find(|(n, _)| *n == name) {
+            Some((_, Value::List(items))) => items.push(text.to_string()),
+            _ => self.about.push((name, Value::List(vec![text.to_string()]))),
+        }
+    }
+
+    /// A relation as a plan's line writes it, `table[ label]`.
+    fn relation(self, text: &str) -> Node {
+        let (table, label) = text.rsplit_once(' ').unwrap_or((text, text));
+        self.with("Relation Name", table).with("Alias", label)
+    }
+}
+
+/// What a line of the plan's text is.
+enum Line {
+    Node(Node),
+    /// Said of the step it stands under.
+    About(&'static str, String),
+    /// Said of the step after it.
+    Note,
+}
+
+fn read_line(line: &str) -> Line {
+    for (start, kind) in [("Insert on ", "Insert"), ("Update on ", "Update"), ("Delete on ", "Delete"), ("Merge on ", "Merge")] {
+        if let Some(target) = line.strip_prefix(start) {
+            return Line::Node(Node::new("ModifyTable").with("Operation", kind).relation(target));
+        }
+    }
+    for (start, name) in [
+        ("Sort Key: ", "Sort Key"),
+        ("Group Key: ", "Group Key"),
+        ("Join Filter: ", "Join Filter"),
+        ("Scan Filter: ", "Filter"),
+        ("Filter: ", "Filter"),
+        ("Index use: ", "Index Use"),
+        ("Search: ", "Search"),
+    ] {
+        if let Some(value) = line.strip_prefix(start) {
+            return Line::About(name, value.to_string());
+        }
+    }
+    if let Some(count) = line.strip_prefix("Limit: ") {
+        return Line::Node(Node::new("Limit").with("Limit", count));
+    }
+    if let Some(relation) = line.strip_prefix("Scan on ") {
+        return Line::Node(Node::new("Scan").relation(relation));
+    }
+    if let Some(from) = line.strip_prefix("Scan: ") {
+        return Line::Node(Node::new("Scan").with("From", from));
+    }
+    if let Some(verb) = line.strip_prefix("Utility statement: ") {
+        return Line::Node(Node::new("Utility Statement").with("Statement", verb));
+    }
+    match line {
+        "HashAggregate" => Line::Node(Node::new("Aggregate").with("Strategy", "Hashed")),
+        "Aggregate" => Line::Node(Node::new("Aggregate").with("Strategy", "Plain")),
+        "Sort" | "Hash Join" | "Result" | "Values" => Line::Node(Node::new(line)),
+        _ if line.contains(" join ") => Line::About("Joins", line.to_string()),
+        _ => Line::Note,
+    }
+}
+
+/// The steps the plan's `lines` tell, as the tree their indents make.
+fn plan_tree(lines: &[String]) -> Node {
+    /// Puts every open step deeper than `depth` under the one above it.
+    fn close(open: &mut Vec<(usize, Node)>, depth: usize) {
+        while open.len() > 1 && open.last().is_some_and(|(d, _)| *d >= depth) {
+            if let Some((_, done)) = open.pop()
+                && let Some((_, above)) = open.last_mut()
+            {
+                above.inputs.push(done);
+            }
+        }
+    }
+    let mut open: Vec<(usize, Node)> = Vec::new();
+    let mut notes: Vec<String> = Vec::new();
+    for line in lines {
+        let text = line.trim_start();
+        let depth = (line.len() - text.len()) / 2;
+        match read_line(text) {
+            Line::Node(mut node) => {
+                for note in notes.drain(..) {
+                    node.list("Notes", &note);
+                }
+                close(&mut open, depth);
+                open.push((depth, node));
+            }
+            Line::About(name, value) => {
+                close(&mut open, depth);
+                if let Some((_, node)) = open.last_mut() {
+                    node.list(name, &value);
+                }
+            }
+            Line::Note => notes.push(text.to_string()),
+        }
+    }
+    close(&mut open, 0);
+    let mut root = open.into_iter().next().map_or_else(|| Node::new("Result"), |(_, node)| node);
+    settle(&mut root);
+    root
+}
+
+/// A list PostgreSQL gives as one text, as one.
+fn settle(node: &mut Node) {
+    for (name, value) in &mut node.about {
+        if matches!(*name, "Sort Key" | "Group Key" | "Joins" | "Notes") {
+            continue;
+        }
+        if let Value::List(items) = value {
+            *value = Value::Text(items.join(" AND "));
+        }
+    }
+    node.inputs.iter_mut().for_each(settle);
+}
+
+/// Puts the rows of each scan's table on it.
+async fn count_rows(database: &Arc<Database>, root: &mut Node) {
+    let mut left = vec![root];
+    while let Some(node) = left.pop() {
+        let table = node.about.iter().find_map(|(name, value)| match value {
+            Value::Text(table) if *name == "Relation Name" => Some(table.clone()),
+            _ => None,
+        });
+        if node.about.first().is_some_and(|(_, kind)| *kind == Value::Text("Scan".to_string()))
+            && let Some(table) = table
+            && let Some(view) = database.schema_view(&table)
+            && let Ok(totals) = view.stats().totals().await
+        {
+            // As `pg_class.reltuples` counts them.
+            let rows = totals
+                .swept_live
+                .unwrap_or_else(|| totals.ids_handed_out.saturating_sub(totals.deleted_since_open).min(totals.slots));
+            node.about.push(("Plan Rows", Value::Number(rows)));
+        }
+        left.extend(node.inputs.iter_mut());
+    }
+}
+
+fn json_text(text: &str) -> String {
+    serde_json::Value::from(text).to_string()
+}
+
+/// `node` as a JSON object, its lines after the first indented by `at`.
+fn json_node(node: &Node, at: usize) -> String {
+    let pad = " ".repeat(at + 2);
+    let mut parts: Vec<String> = node
+        .about
+        .iter()
+        .map(|(name, value)| {
+            let value = match value {
+                Value::Text(text) => json_text(text),
+                Value::Number(n) => n.to_string(),
+                Value::List(items) => format!("[{}]", items.iter().map(|i| json_text(i)).collect::<Vec<_>>().join(", ")),
+            };
+            format!("{pad}{}: {value}", json_text(name))
+        })
+        .collect();
+    if !node.inputs.is_empty() {
+        let inputs: Vec<String> = node.inputs.iter().map(|n| format!("{pad}  {}", json_node(n, at + 4))).collect();
+        parts.push(format!("{pad}\"Plans\": [\n{}\n{pad}]", inputs.join(",\n")));
+    }
+    format!("{{\n{}\n{}}}", parts.join(",\n"), " ".repeat(at))
+}
+
+fn xml_text(text: &str) -> String {
+    text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;")
+}
+
+fn xml_node(node: &Node, at: usize, out: &mut String) {
+    let pad = " ".repeat(at);
+    out.push_str(&format!("{pad}<Plan>\n"));
+    for (name, value) in &node.about {
+        let tag = name.replace(' ', "-");
+        match value {
+            Value::Text(text) => out.push_str(&format!("{pad}  <{tag}>{}</{tag}>\n", xml_text(text))),
+            Value::Number(n) => out.push_str(&format!("{pad}  <{tag}>{n}</{tag}>\n")),
+            Value::List(items) => {
+                out.push_str(&format!("{pad}  <{tag}>\n"));
+                for item in items {
+                    out.push_str(&format!("{pad}    <Item>{}</Item>\n", xml_text(item)));
+                }
+                out.push_str(&format!("{pad}  </{tag}>\n"));
+            }
+        }
+    }
+    if !node.inputs.is_empty() {
+        out.push_str(&format!("{pad}  <Plans>\n"));
+        for input in &node.inputs {
+            xml_node(input, at + 4, out);
+        }
+        out.push_str(&format!("{pad}  </Plans>\n"));
+    }
+    out.push_str(&format!("{pad}</Plan>\n"));
+}
+
+/// The plan as one value in `format`; `took` is how long it ran, in
+/// milliseconds, when it was run.
+fn plan_value(format: Format, plan: &Node, took: Option<f64>) -> String {
+    match format {
+        Format::Xml => {
+            let mut out = "<explain xmlns=\"http://www.postgresql.org/2009/explain\">\n  <Query>\n".to_string();
+            xml_node(plan, 4, &mut out);
+            if let Some(ms) = took {
+                out.push_str(&format!("    <Execution-Time>{ms:.3}</Execution-Time>\n"));
+            }
+            out.push_str("  </Query>\n</explain>");
+            out
+        }
+        _ => {
+            let took = took.map(|ms| format!(",\n    \"Execution Time\": {ms:.3}")).unwrap_or_default();
+            format!("[\n  {{\n    \"Plan\": {}{took}\n  }}\n]", json_node(plan, 4))
+        }
+    }
+}
+
 /// Runs `EXPLAIN`.
 pub(super) async fn run_explain<S>(
     database: &Arc<Database>,
@@ -436,19 +716,39 @@ where
         None
     };
     let mut lines = plan_lines_with(&explain.statement, planned.as_ref());
+    let mut plan = None;
+    if explain.format != Format::Text {
+        let mut root = plan_tree(&lines);
+        // How many rows a table has is for whoever may read it.
+        if state.principal.may_administer()
+            || super::privilege_statements::check_role(database, &state.principal.name, state.current_tx(), &explain.statement)
+                .await
+                .is_none()
+        {
+            count_rows(database, &mut root).await;
+        }
+        plan = Some(root);
+    }
+    let mut took = None;
     if explain.analyze {
         let started = std::time::Instant::now();
         // The client's own statement: with its rights and row security.
         let outcome = if is_select {
             query_as_caller(database, state, &explain.statement, &[])
                 .await?
-                .map(|rows| format!("{} rows", rows.rows.len()))
+                .map(|rows| {
+                    if let Some(root) = &mut plan {
+                        root.about.push(("Actual Rows", Value::Number(rows.rows.len() as u64)));
+                    }
+                    format!("{} rows", rows.rows.len())
+                })
         } else {
             Box::pin(run_client_statement(database, state, &explain.statement)).await?
         };
         let elapsed = started.elapsed();
         match outcome {
             Ok(result) => {
+                took = Some(elapsed.as_secs_f64() * 1000.0);
                 lines.push(format!("Actual: {result}"));
                 lines.push(format!(
                     "Execution Time: {:.3} ms",
@@ -458,12 +758,15 @@ where
             Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await,
         }
     }
+    if let Some(plan) = &plan {
+        lines = vec![plan_value(explain.format, plan, took)];
+    }
     let mut description = Vec::new();
     description.extend_from_slice(&1i16.to_be_bytes());
     description.extend_from_slice(b"QUERY PLAN\0");
     description.extend_from_slice(&0i32.to_be_bytes());
     description.extend_from_slice(&0i16.to_be_bytes());
-    description.extend_from_slice(&25i32.to_be_bytes());
+    description.extend_from_slice(&explain.format.column_type().pg_oid().to_be_bytes());
     description.extend_from_slice(&(-1i16).to_be_bytes());
     description.extend_from_slice(&(-1i32).to_be_bytes());
     description.extend_from_slice(&0i16.to_be_bytes());
@@ -496,14 +799,43 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(!e.analyze);
-        assert_eq!(
-            parse_explain("EXPLAIN (FORMAT JSON) SELECT 1")
-                .unwrap()
-                .unwrap_err()
-                .0,
-            "0A000"
-        );
+        let format = |sql: &str| parse_explain(sql).unwrap().map(|e| e.format).map_err(|e| e.0);
+        assert_eq!(format("EXPLAIN SELECT 1"), Ok(Format::Text));
+        assert_eq!(format("EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1"), Ok(Format::Json));
+        assert_eq!(format("explain (format 'xml') select 1"), Ok(Format::Xml));
+        assert_eq!(format("EXPLAIN (FORMAT YAML) SELECT 1"), Err("0A000"));
+        assert_eq!(format("EXPLAIN (FORMAT csv) SELECT 1"), Err("22023"));
         assert!(parse_explain("EXPLAINX").is_none());
+    }
+
+    /// Catches a step lost from the tree or put under the wrong one, and a
+    /// value written without its escapes.
+    #[test]
+    fn a_plan_in_json_is_the_text_as_a_tree() {
+        let lines = plan_lines(
+            "SELECT a.x, count(*) FROM a JOIN b c ON a.id = c.aid WHERE c.n > 1 AND a.x <> 'q\"&' GROUP BY a.x ORDER BY 2 LIMIT 5",
+        );
+        let tree = plan_tree(&lines);
+        let json: serde_json::Value = serde_json::from_str(&plan_value(Format::Json, &tree, Some(1.5))).unwrap();
+        assert_eq!(json.as_array().map(Vec::len), Some(1));
+        assert_eq!(json[0]["Execution Time"], 1.5);
+        let mut node = &json[0]["Plan"];
+        for kind in ["Limit", "Sort", "Aggregate", "Hash Join"] {
+            assert_eq!(node["Node Type"], kind);
+            if kind != "Hash Join" {
+                assert_eq!(node["Plans"].as_array().map(Vec::len), Some(1), "{kind}");
+                node = &node["Plans"][0];
+            }
+        }
+        assert_eq!(node["Filter"], "(c.n > 1 AND a.x <> 'q\"&')");
+        assert_eq!(node["Plans"][0]["Relation Name"], "a");
+        assert_eq!((&node["Plans"][1]["Relation Name"], &node["Plans"][1]["Alias"]), (&"b".into(), &"c".into()));
+        let xml = plan_value(Format::Xml, &tree, None);
+        assert!(xml.contains("<Relation-Name>b</Relation-Name>") && xml.contains("&lt;&gt; 'q\"&amp;'"), "{xml}");
+        assert_eq!(xml.matches("<Plan>").count(), xml.matches("</Plan>").count());
+        let update = plan_tree(&plan_lines("UPDATE t SET v = 1 WHERE id = 3"));
+        assert_eq!(update.about[1], ("Operation", Value::Text("Update".to_string())));
+        assert_eq!(update.inputs.len(), 1);
     }
 
     #[test]
