@@ -587,3 +587,49 @@ async fn crdb_files_are_refused_where_a_policy_holds_the_role() {
     act_as(&mut s, None);
     assert_eq!(ok(&db, &mut s, "SELECT id FROM col").await, 2);
 }
+
+/// A row that goes to one partition needs its privilege on the parent alone,
+/// written a row at a time for a policy or a trigger as otherwise; the
+/// trigger's body is still asked for its own.
+///
+/// Mutation: `to_partition` left false.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_checked_write_to_one_partition_asks_the_parents_privilege() {
+    let (db, mut s) = guarded().await;
+    for sql in [
+        "CREATE FUNCTION peek() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM count(*) FROM secret; RETURN COALESCE(NEW, OLD); END $$",
+        "CREATE FUNCTION pass() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN coalesce( new , old ); END $$",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (t, guard) in [("pol", true), ("trg", false)] {
+        for sql in [
+            format!("CREATE TABLE {t} (id INT, org INT, at DATE, PRIMARY KEY (id, at)) PARTITION BY RANGE (at)"),
+            format!("CREATE TABLE {t}_25 PARTITION OF {t} FOR VALUES FROM ('2025-01-01') TO ('2026-01-01')"),
+            format!("CREATE TABLE {t}_26 PARTITION OF {t} FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')"),
+            format!("GRANT SELECT, INSERT, UPDATE, DELETE ON {t} TO ra"),
+        ] {
+            ok(&db, &mut s, &sql).await;
+        }
+        if guard {
+            ok(&db, &mut s, &format!("ALTER TABLE {t} ENABLE ROW LEVEL SECURITY")).await;
+            ok(&db, &mut s, &format!("CREATE POLICY own ON {t} USING (org = 1)")).await;
+        } else {
+            ok(&db, &mut s, &format!("CREATE TRIGGER g BEFORE INSERT OR UPDATE OR DELETE ON {t}_26 FOR EACH ROW EXECUTE FUNCTION pass()")).await;
+        }
+        act_as(&mut s, Some("ra"));
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (1, 1, '2026-05-01')")).await;
+        ok(&db, &mut s, &format!("UPDATE {t} SET id = 2 WHERE id = 1 AND at = '2026-05-01'")).await;
+        assert_eq!(column(&db, &mut s, &format!("SELECT id FROM {t}")).await, ["2"]);
+        ok(&db, &mut s, &format!("DELETE FROM {t} WHERE id = 2 AND at = '2026-05-01'")).await;
+        assert_eq!(ok(&db, &mut s, &format!("SELECT id FROM {t}")).await, 0);
+        let e = refused(&db, &mut s, &format!("INSERT INTO {t}_26 VALUES (3, 1, '2026-05-01')")).await;
+        assert!(e.contains("permission denied for table"), "the partition by its own name: {e}");
+        act_as(&mut s, None);
+    }
+    ok(&db, &mut s, "DROP TRIGGER g ON trg_26").await;
+    ok(&db, &mut s, "CREATE TRIGGER g BEFORE INSERT ON trg_26 FOR EACH ROW EXECUTE FUNCTION peek()").await;
+    act_as(&mut s, Some("ra"));
+    let e = refused(&db, &mut s, "INSERT INTO trg VALUES (1, 1, '2026-05-01')").await;
+    assert!(e.contains("permission denied for table secret"), "{e}");
+}

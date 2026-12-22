@@ -327,7 +327,15 @@ async fn run(database: &Arc<Database>, state: &mut SessionState, parsed: Result<
         Err(failure) => return Ok((false, Err(failure))),
     };
     let result = match statement {
-        Statement::Export { table, pieces, drain, meta, file_id } => Box::pin(export(database, state, &table, &pieces, drain, meta, file_id)).await?,
+        Statement::Export { table, pieces, drain, meta, file_id } => {
+            let done = Box::pin(export(database, state, &table, &pieces, drain, meta, file_id)).await?;
+            // Owned by who made it, as a table of `CREATE TABLE` is: with no
+            // owner, no grant on it counts and only a superuser reads it.
+            if done.is_ok() {
+                privilege_statements::record_owner(database, state, &pieces).await;
+            }
+            done
+        }
         Statement::Import { table, pieces, once, set, publish } => {
             Box::pin(import(database, state, &table, &pieces, once, &set, publish.as_deref())).await?
         }

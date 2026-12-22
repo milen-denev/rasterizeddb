@@ -12603,6 +12603,7 @@ where
     // view may read one. A read becomes the partitions its WHERE can reach,
     // a write is routed to them.
     let partition_text;
+    let mut to_partition = false;
     let stmt = if database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
         && crate::core::rql::declared_partitions::may_name_a_parent(database, stmt).await
     {
@@ -12617,6 +12618,7 @@ where
                     *capture = learned_write::Capture::Spoiled;
                 }
                 partition_text = text;
+                to_partition = true;
                 partition_text.as_str()
             }
             Ok(Rewrite::Many { statements, verb, counted }) => {
@@ -12708,10 +12710,15 @@ where
         };
         let hidden = take_temporaries(state, &policy_names);
         let around = std::mem::replace(&mut state.policy_reads, policy_reads);
+        // Its privileges were asked of the parent it names: a role needs none
+        // on the partition its rows go to.
+        let was_partition = state.partition_internal;
+        state.partition_internal |= to_partition;
         let ran = trigger_exec::run_triggered_write_checked(
             database, state, stream, stmt, event, &table, result_formats, omit_description, Some(check),
         )
         .await;
+        state.partition_internal = was_partition;
         state.policy_reads = around;
         state.temp_tables.extend(hidden);
         return ran;
@@ -12721,8 +12728,11 @@ where
     if let Some((event, table)) = trigger_exec::triggered_write(database, state, stmt).await {
         let hidden = take_temporaries(state, &policy_names);
         let around = std::mem::replace(&mut state.policy_reads, policy_reads);
+        let was_partition = state.partition_internal;
+        state.partition_internal |= to_partition;
         let ran =
             trigger_exec::run_triggered_write(database, state, stream, stmt, event, &table, result_formats, omit_description).await;
+        state.partition_internal = was_partition;
         state.policy_reads = around;
         state.temp_tables.extend(hidden);
         return ran;
