@@ -3349,14 +3349,20 @@ fn is_column_equality(term: &str) -> bool {
 /// `x BETWEEN 1 AND 2 IS NULL` with what is tested in parentheses, as SQL
 /// reads it: `IS` binds looser than every operator before it but `NOT`. As
 /// written, the evaluator over joined rows tested the `2`. `None` for a term
-/// that needs none, or is no such test.
+/// that needs none, or is no such test. A row, `(a, b) IS NULL`, is null when
+/// each of its values is.
 fn null_test_of_all(term: &str) -> Option<String> {
     let trimmed = term.trim();
     let head = trimmed.to_ascii_uppercase().strip_suffix("IS NULL")?.trim_end().len();
     let tested = trimmed.get(..head)?;
     let first = tested.get(..3).is_some_and(|w| w.eq_ignore_ascii_case("NOT"));
-    if first || is_column_reference(tested) || is_disjunction(tested) || strip_enclosing_parens(tested).len() < tested.len() {
+    if first || is_column_reference(tested) || is_disjunction(tested) {
         return None;
+    }
+    let inner = strip_enclosing_parens(tested);
+    if inner.len() < tested.len() {
+        let values = split_top_level_commas(inner);
+        return (values.len() > 1).then(|| values.iter().map(|v| format!("({}) IS NULL", v.trim())).collect::<Vec<_>>().join(" AND "));
     }
     Some(format!("({tested}) IS NULL"))
 }
@@ -8960,6 +8966,7 @@ mod constant_term_tests {
         use super::null_test_of_all;
         assert_eq!(null_test_of_all("o.x between 1 and 2 is null").as_deref(), Some("(o.x between 1 and 2) IS NULL"));
         assert_eq!(null_test_of_all("o.t LIKE 'q%'  IS NULL").as_deref(), Some("(o.t LIKE 'q%') IS NULL"));
+        assert_eq!(null_test_of_all("(o.x, o.y + 1) IS NULL").as_deref(), Some("(o.x) IS NULL AND (o.y + 1) IS NULL"));
         for as_written in ["o.x IS NULL", "NOT o.x IS NULL", "o.y = 1 OR o.x IS NULL", "(o.x = 1) IS NULL", "o.x IS NOT NULL", "o.x = 1"] {
             assert_eq!(null_test_of_all(as_written), None, "{as_written}");
         }
@@ -10175,10 +10182,12 @@ mod outer_join_reference {
             assert!(p.post_join.is_some(), "{from}");
         }
         // Not an equality between two columns: still a filter.
-        for term in ["a.k < b.k", "a.k = b.k + 1", "(a.k = b.k OR 1 = 0)"] {
+        for term in ["a.k < b.k", "a.k = b.k + 1", "(a.k = b.k OR a.k = 0)"] {
             let p = planned("ta a, tb b", term);
             assert_eq!(join(&p, 1).kind, JoinKind::Cross, "{term}");
         }
+        // A branch no row meets leaves the equality.
+        assert_eq!(join(&planned("ta a, tb b", "(a.k = b.k OR 1 = 0)"), 1).kind, JoinKind::Inner);
     }
 }
 

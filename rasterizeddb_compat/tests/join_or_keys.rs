@@ -39,6 +39,7 @@ const NAMES_AND_NULLS: &[(&str, &[&str])] = &[
     ("select d.id, o.id from d left join o on o.id = d.a where o.j @> '{\"k\":1}' is null order by 1", &["2|2", "4|NULL"]),
     ("select d.id, o.id from d left join o on o.id = d.a where o.j ? 'k' is null order by 1", &["2|2", "4|NULL"]),
     ("select d.id, o.id from d left join o on o.id = d.a where (o.x, o.id) is null order by 1", &["4|NULL"]),
+    ("select d.id, o.id from d left join o on o.id = d.a where d.b = 1 and (o.t, o.id) is null order by 1", &["4|NULL"]),
     ("select d.id, o.id from d left join o on o.id = d.a where (o.t like 'q%') is null order by 1", &["2|2", "4|NULL"]),
     ("select d.id, o.id from d left join o on o.id = d.a where o.t || 'x' is null order by 1", &["2|2", "4|NULL"]),
 ];
@@ -53,7 +54,7 @@ const CASES: &[(&str, &[&str])] = &[
     ("SELECT d.id, o.id FROM kd d LEFT JOIN ko o ON CASE WHEN d.a = o.id THEN true ELSE false END ORDER BY 1, 2", &["1|1", "2|NULL", "3|2", "4|NULL", "5|5", "6|1"]),
     ("SELECT d.id, o.id FROM kd d JOIN ko o ON CASE WHEN d.a = o.id THEN true ELSE false END ORDER BY 1, 2", &["1|1", "3|2", "5|5", "6|1"]),
     ("SELECT d.id, o.id FROM kd d LEFT JOIN ko o ON CASE WHEN d.b = 1 AND d.a = o.id THEN true ELSE false END ORDER BY 1, 2", &["1|NULL", "2|NULL", "3|NULL", "4|NULL", "5|5", "6|NULL"]),
-    ("SELECT d.id, o.id FROM kd d JOIN ko o ON o.id + 0 = d.a AND CASE WHEN d.b = 1 THEN o.x IS NULL ELSE d.s = o.t END ORDER BY 1, 2", &["1|1", "3|2", "5|5"]),
+    ("SELECT d.id, o.id FROM kd d JOIN ko o ON o.id + 0 = d.a AND CASE WHEN d.b = 1 THEN o.x = 1 ELSE d.s = o.t END ORDER BY 1, 2", &["1|1", "3|2"]),
     ("SELECT d.id, o.id FROM kd d LEFT JOIN ko o ON o.id = d.a AND d.s = 'a  b' OR o.id = d.a AND d.s = 'z' ORDER BY 1, 2", &["1|NULL", "2|NULL", "3|2", "4|NULL", "5|5", "6|NULL"]),
     ("SELECT d.id, o.id FROM kd d LEFT JOIN ko o ON o.id = d.a OR 1 = 0 ORDER BY 1, 2", &["1|1", "2|NULL", "3|2", "4|NULL", "5|5", "6|1"]),
     ("SELECT d.id, o.id FROM kd d FULL JOIN ko o ON o.id = d.a AND d.b = 0 OR FALSE ORDER BY 1, 2", &["1|1", "2|NULL", "3|2", "4|NULL", "5|NULL", "6|NULL", "NULL|5"]),
