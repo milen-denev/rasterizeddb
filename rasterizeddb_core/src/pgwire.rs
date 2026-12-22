@@ -3523,6 +3523,16 @@ struct SessionState {
     /// for the parent itself: not carried to the partitions again, and not
     /// asked for the privilege the statement it stands for was asked for.
     partition_internal: bool,
+    /// The next statement this session runs was written by the engine for
+    /// tables by their own names (`view_statements::run_resolved`): none in
+    /// it is a temporary table's by the name the session writes. Taken by
+    /// that statement, so what it runs in turn (a trigger's body) is read as
+    /// ever.
+    names_resolved: bool,
+    /// The tables the statement running now made for itself
+    /// (`declared_partition_statements::crdb`): the session's role may do
+    /// anything with them, though no catalogue says they are its own.
+    own_tables: Vec<String>,
     /// Partitions made beside this session's transaction for its rows
     /// (`declared_partition_statements::analytics`).
     analytics_made: declared_partition_statements::analytics::Made,
@@ -4022,6 +4032,8 @@ impl SessionState {
             view_internal: false,
             client_text: false,
             partition_internal: false,
+            names_resolved: false,
+            own_tables: Vec::new(),
             analytics_made: Default::default(),
             system_catalog: false,
             system_statement: false,
@@ -9265,6 +9277,16 @@ where
     // A partitioned parent is dropped with its partitions
     // (`declared_partition_statements::widen_drop`): here, before the
     // block path defers the drop.
+    //
+    // A temporary table's DDL is its own from here on: under the name the
+    // session writes, every step below that looks a table up by name (the
+    // widening, a block's deferred DROP and its undo, the grants, policies
+    // and partition rows a DROP takes along) found the permanent table of
+    // that name, and `DROP TABLE t` of a temporary `t` dropped the
+    // partitions of the permanent one.
+    let written = stmt;
+    let temp_named = temp_tables::rewrite_ddl(&state.temp_tables, stmt);
+    let stmt = temp_named.as_deref().unwrap_or(stmt);
     let widened_drop = if state.partition_internal {
         None
     } else {
@@ -9274,7 +9296,7 @@ where
         }
     };
     let stmt = widened_drop.as_deref().unwrap_or(stmt);
-    state.error_text.push_str(stmt);
+    state.error_text.push_str(if temp_named.is_some() { written } else { stmt });
     // No client statement reaches the engine's catalogues, on any path a
     // statement takes from here (a block's deferred DROP included).
     if let Some((code, message)) = catalogue_guard(state, stmt) {
@@ -9402,13 +9424,9 @@ where
                                 }
                             }
                             if ddl.is_some() && !read_only {
-                                // A temporary table under its real name
-                                // (`temp_tables::rewrite`): checked as the
-                                // session's name, it was 42P01, so no block
-                                // could drop one (MySQL's multi-table DELETE
-                                // keeps its keys in one).
-                                let temp_named = temp_tables::rewrite(&state.temp_tables, stmt);
-                                match deferred_drops(database, root, temp_named.as_deref().unwrap_or(stmt)) {
+                                // (A temporary table is under its real name
+                                // here: `temp_tables::rewrite_ddl`, above.)
+                                match deferred_drops(database, root, stmt) {
                                     Some(Err((code, message))) => return fail_statement(state, stream, code, &message).await,
                                     Some(Ok(drops)) => {
                                         if let Err(e) = database.block_drop_defer(root, drops).await {
@@ -11706,6 +11724,14 @@ async fn execute_single_statement<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    // Whether its names are tables' own already, for this statement alone:
+    // one it runs is written by someone else.
+    let resolved = std::mem::take(&mut state.names_resolved);
+    // What it does to a temporary table is done to no permanent one of the
+    // same name (`after_table_ddl`, below). Read now: a dropped one is
+    // forgotten by then.
+    let temp_named = if resolved { None } else { temp_tables::rewrite_ddl(&state.temp_tables, stmt) };
+    state.names_resolved = resolved;
     // A relation this statement creates is owned by its creator.
     let creating = if state.view_internal {
         None
@@ -11742,7 +11768,10 @@ where
     {
         privilege_statements::record_owner(database, state, &name).await;
     }
-    if ran.is_ok() && !state.statement_failed && let Some(ddl) = crate::core::rql::views::table_ddl(stmt) {
+    if ran.is_ok()
+        && !state.statement_failed
+        && let Some(ddl) = crate::core::rql::views::table_ddl(temp_named.as_deref().unwrap_or(stmt))
+    {
         trigger_exec::after_table_ddl(database, state.current_tx(), &ddl).await;
         declared_partition_statements::after_table_ddl(database, state.current_tx(), &ddl).await;
         // The policies that name a renamed column follow it. A temporary
@@ -11771,6 +11800,7 @@ async fn execute_single_statement_unscoped<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let resolved = std::mem::take(&mut state.names_resolved);
     // A statement run for another (a trigger's body, a view's query, a
     // `PREPARE`d text) is a client's text too, and meets the guard here.
     if let Some((code, message)) = catalogue_guard(state, stmt) {
@@ -12166,12 +12196,15 @@ where
     // (`rql::create_like`).
     let like = {
         let temps = &state.temp_tables;
-        let source = |name: &str| temps.iter().find(|t| t.name == name).map_or_else(|| name.to_string(), |t| t.real.clone());
+        let source = |name: &str| {
+            temps.iter().find(|t| !resolved && t.name == name).map_or_else(|| name.to_string(), |t| t.real.clone())
+        };
         crate::core::rql::create_like::expand(database, stmt, &source)
     };
     match like {
         Some(Err((code, message))) => return fail_statement(state, stream, code, &message).await,
         Some(Ok((text, after))) => {
+            state.names_resolved = resolved;
             Box::pin(execute_single_statement_unscoped(database, state, stream, &text, result_formats, omit_description)).await?;
             if !state.statement_failed {
                 for sql in after {
@@ -12204,7 +12237,9 @@ where
         }
     }
     let temp_rewritten;
-    let stmt = match temp_tables::rewrite(&state.temp_tables, stmt) {
+    // (Not of a statement written for tables by their own names: a
+    // partition's, or the permanent table's a temporary one shadows.)
+    let stmt = match if resolved { None } else { temp_tables::rewrite(&state.temp_tables, stmt) } {
         Some(text) => {
             crate::core::rql::prepared::note_rewritten();
             temp_rewritten = text;

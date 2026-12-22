@@ -114,6 +114,43 @@ pub(super) async fn query_as_session(database: &Arc<Database>, state: &mut Sessi
     Ok(Ok(decode(sink.get_ref())))
 }
 
+/// [`query`] of a statement written for tables by their own names
+/// (`view_statements::run_resolved`).
+pub(super) async fn query_resolved(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> io::Result<Result<Rows, String>> {
+    query_resolved_in(database, state, sql, &[]).await
+}
+
+/// [`query_as_caller`] of a statement whose tables are named by their own
+/// names, as [`query_resolved`] runs a query.
+pub(super) async fn query_resolved_as_caller(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    sql: &str,
+    result_formats: &[i16],
+) -> io::Result<Result<Rows, String>> {
+    if let Some((_, message)) = Box::pin(policy_paths::ddl_refusal(database, state, sql)).await {
+        return Ok(Err(message));
+    }
+    let client_text = state.role_rights();
+    state.names_resolved = true;
+    let ran = query_held(database, state, sql, result_formats, client_text).await;
+    state.names_resolved = false;
+    ran
+}
+
+/// [`query_in`], as [`query_resolved`] runs a query.
+pub(super) async fn query_resolved_in(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    sql: &str,
+    result_formats: &[i16],
+) -> io::Result<Result<Rows, String>> {
+    state.names_resolved = true;
+    let ran = query_in(database, state, sql, result_formats).await;
+    state.names_resolved = false;
+    ran
+}
+
 /// [`query`], its rows in `result_formats` (a `RETURNING` passed on to an
 /// extended-protocol client is in the formats it bound). For the engine's
 /// own text only: row security does not hold it.
