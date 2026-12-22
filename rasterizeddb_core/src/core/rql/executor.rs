@@ -15914,11 +15914,31 @@ fn resolve_default_referenced_columns(
 /// (42701). It was accepted: the schema held two fields of one name and every
 /// statement resolved the name to the first, so the second could never be
 /// read or written.
+///
+/// Two that differ only in case are two columns in PostgreSQL. A name is
+/// looked up here without regard to case, so `"Id"` and `id` read one column
+/// and `UPDATE t SET id = 5` wrote both: refused, as `ADD COLUMN` and
+/// `RENAME COLUMN` refuse the second. A statement's own relation keeps them
+/// (`SELECT 1 AS x, 2 AS "X"` in a FROM), whose columns nobody writes.
 fn validate_column_names(create_table: &crate::core::rql::lexer_ct::CreateTable) -> Result<(), String> {
     let mut seen = std::collections::HashSet::with_capacity(create_table.columns.len());
     for column in &create_table.columns {
         if !seen.insert(column.name.as_str()) {
             return Err(format!("column \"{}\" specified more than once", column.name));
+        }
+    }
+    if create_table.table_name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
+        && !create_table.table_name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX)
+    {
+        return Ok(());
+    }
+    let mut folded = std::collections::HashMap::with_capacity(create_table.columns.len());
+    for column in &create_table.columns {
+        if let Some(other) = folded.insert(column.name.to_ascii_lowercase(), column.name.as_str()) {
+            return Err(format!(
+                "columns \"{other}\" and \"{}\" of one table differ only in case, which is not supported: name one of them differently",
+                column.name
+            ));
         }
     }
     Ok(())
