@@ -1,0 +1,199 @@
+//! Declared partitions and analytics tables whose rows are in row groups, in
+//! row files, or in both: which rows a partition takes, by whatever statement
+//! they come. The answers are PostgreSQL's.
+
+use super::correlated_subquery_tests::pg_rows;
+use super::owner_tests::{Session, ok, send, session};
+use super::*;
+
+async fn failed(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
+    send(db, s, sql).await.expect_err(sql)
+}
+
+async fn one(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
+    pg_rows(db, s, sql).await[0][0].clone().unwrap_or_default()
+}
+
+/// The rows of `sql`, their columns joined by `|`, NULL as nothing.
+async fn lines(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
+    let rows = pg_rows(db, s, sql).await;
+    let row = |r: Vec<Option<String>>| r.into_iter().map(Option::unwrap_or_default).collect::<Vec<_>>().join("|");
+    rows.into_iter().map(row).collect::<Vec<_>>().join(" ")
+}
+
+/// Moves the rows of `table` that are still in row files into row groups.
+async fn group(db: &Arc<Database>, table: &str) {
+    super::declared_partition_statements::analytics::move_waiting(db, table).await.unwrap();
+}
+
+/// `COPY table FROM STDIN` of `data`: the tag, or the error.
+async fn copy_in(db: &Arc<Database>, s: &mut Session, table: &str, data: &str) -> Result<String, String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut frames = vec![b'd'];
+    frames.extend_from_slice(&((data.len() + 4) as i32).to_be_bytes());
+    frames.extend_from_slice(data.as_bytes());
+    frames.push(b'c');
+    frames.extend_from_slice(&4i32.to_be_bytes());
+    s.client.write_all(&frames).await.unwrap();
+    let sql = format!("COPY {table} FROM STDIN");
+    Box::pin(execute_recorded(db, &mut s.state, &mut s.server, &sql, &[], false, None)).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    loop {
+        let kind = s.client.read_u8().await.unwrap();
+        let len = s.client.read_i32().await.unwrap() as usize;
+        let mut body = vec![0u8; len - 4];
+        s.client.read_exact(&mut body).await.unwrap();
+        match kind {
+            b'C' => return Ok(String::from_utf8_lossy(&body).trim_end_matches('\0').to_string()),
+            b'E' => return Err(String::from_utf8_lossy(&body).to_string()),
+            _ => {}
+        }
+    }
+}
+
+fn misplaced(table: &str, e: &str) {
+    assert!(e.contains("23514"), "{table}: {e}");
+    assert!(e.contains(&format!("new row for relation \"{table}\" violates partition constraint")), "{table}: {e}");
+}
+
+/// A partition named by itself takes the rows of its bound and no other, by
+/// each statement that writes rows and in each kind of table: one it took
+/// against its bound was in `count(*)` of the parent and in no query
+/// narrowed by the key.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partition_takes_only_its_own_rows() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE src (id INT, d DATE, v INT)").await;
+    ok(&db, &mut s, "INSERT INTO src VALUES (7, '2026-01-07', 7), (8, '2026-03-08', 8)").await;
+    for (name, using) in [("ph", ""), ("pc", "columnar"), ("po", "column_only")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {name} (id INT, d DATE, v INT) PARTITION BY RANGE (d)")).await;
+        ok(&db, &mut s, &format!("CREATE TABLE {name}_1 PARTITION OF {name} FOR VALUES FROM ('2026-01-01') TO ('2026-02-01')")).await;
+        ok(&db, &mut s, &format!("CREATE TABLE {name}_2 PARTITION OF {name} FOR VALUES FROM ('2026-02-01') TO ('2026-03-01')")).await;
+        ok(&db, &mut s, &format!("CREATE TABLE {name}_d PARTITION OF {name} DEFAULT")).await;
+        let p1 = format!("{name}_1");
+        if !using.is_empty() {
+            for p in ["1", "2", "d"] {
+                ok(&db, &mut s, &format!("ALTER TABLE {name}_{p} SET ACCESS METHOD {using}")).await;
+            }
+        }
+        // Its own rows, at both ends of the bound.
+        ok(&db, &mut s, &format!("INSERT INTO {p1} VALUES (1, '2026-01-01', 1), (2, '2026-01-31', 2)")).await;
+        if !using.is_empty() {
+            group(&db, &p1).await;
+        }
+        ok(&db, &mut s, &format!("INSERT INTO {p1} VALUES (3, '2026-01-15', 3)")).await;
+        assert_eq!(copy_in(&db, &mut s, &p1, "4\t2026-01-04\t4\n").await.unwrap(), "COPY 1");
+        ok(&db, &mut s, &format!("INSERT INTO {p1} SELECT * FROM src WHERE id = 7")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {name}_d VALUES (5, '2027-01-01', 5), (6, NULL, 6)")).await;
+
+        for sql in [
+            format!("INSERT INTO {p1} VALUES (90, '2026-02-01', 0)"),
+            format!("INSERT INTO {p1} (id, d) VALUES (90, '2025-12-31')"),
+            format!("INSERT INTO {p1} VALUES (90, NULL, 0)"),
+            format!("INSERT INTO {p1} (id) VALUES (90)"),
+            format!("INSERT INTO {p1} VALUES (90, '2026-01-02', 0), (91, '2026-02-02', 0)"),
+            format!("INSERT INTO {p1} SELECT * FROM src"),
+        ] {
+            misplaced(&p1, &failed(&db, &mut s, &sql).await);
+        }
+        misplaced(&p1, &copy_in(&db, &mut s, &p1, "90\t2026-01-04\t4\n91\t2026-04-04\t4\n").await.unwrap_err());
+        // The default partition takes what no other one does.
+        misplaced(&format!("{name}_d"), &failed(&db, &mut s, &format!("INSERT INTO {name}_d VALUES (90, '2026-01-05', 0)")).await);
+
+        assert_eq!(lines(&db, &mut s, &format!("SELECT id FROM {name} ORDER BY id")).await, "1 2 3 4 5 6 7", "{name}");
+        assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM {name} WHERE d >= '2026-01-01' AND d < '2026-02-01'")).await, "5", "{name}");
+        if using == "column_only" {
+            continue;
+        }
+        // An UPDATE of the partition itself moves no row.
+        misplaced(&p1, &failed(&db, &mut s, &format!("UPDATE {p1} SET d = '2026-02-03' WHERE id = 1")).await);
+        misplaced(&p1, &failed(&db, &mut s, &format!("UPDATE {p1} SET d = d + 31 WHERE id = 1")).await);
+        misplaced(&p1, &failed(&db, &mut s, &format!("UPDATE {p1} SET d = NULL WHERE id = 1")).await);
+        ok(&db, &mut s, &format!("UPDATE {p1} SET d = '2026-01-20', v = 10 WHERE id = 1")).await;
+        // One of the parent does.
+        ok(&db, &mut s, &format!("UPDATE {name} SET d = '2026-02-03' WHERE id = 1")).await;
+        assert_eq!(lines(&db, &mut s, &format!("SELECT id, d, v FROM {name}_2")).await, "1|2026-02-03|10", "{name}");
+        assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM {name} WHERE d = '2026-02-03'")).await, "1", "{name}");
+        assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM {name}")).await, "7", "{name}");
+    }
+}
+
+/// The bound follows the catalogue: a table attached, detached, renamed, or
+/// made a partition and written to in one block; and a default partition
+/// takes fewer rows once another one is made.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_partitions_bound_is_the_catalogues() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let mut other = session(&db);
+    ok(&db, &mut s, "CREATE TABLE p (k INT, r TEXT) PARTITION BY RANGE (k)").await;
+    ok(&db, &mut s, "CREATE TABLE p_d PARTITION OF p DEFAULT").await;
+    ok(&db, &mut s, "CREATE TABLE t (k INT, r TEXT)").await;
+    ok(&db, &mut s, "INSERT INTO t VALUES (500, 'x')").await;
+    let e = failed(&db, &mut s, "ALTER TABLE p ATTACH PARTITION t FOR VALUES FROM (0) TO (100)").await;
+    assert!(e.contains("23514") && e.contains("is violated by some row"), "{e}");
+    ok(&db, &mut s, "INSERT INTO t VALUES (501, 'x')").await;
+    ok(&db, &mut s, "DELETE FROM t").await;
+
+    // Seen by the block that attaches it, and by others when it commits.
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "ALTER TABLE p ATTACH PARTITION t FOR VALUES FROM (0) TO (100)").await;
+    ok(&db, &mut s, "INSERT INTO t VALUES (1, 'x')").await;
+    misplaced("t", &failed(&db, &mut s, "INSERT INTO t VALUES (100, 'x')").await);
+    ok(&db, &mut s, "ROLLBACK").await;
+    ok(&db, &mut other, "INSERT INTO t VALUES (500, 'x')").await;
+    ok(&db, &mut other, "DELETE FROM t").await;
+    ok(&db, &mut s, "ALTER TABLE p ATTACH PARTITION t FOR VALUES FROM (0) TO (100)").await;
+    misplaced("t", &failed(&db, &mut other, "INSERT INTO t VALUES (100, 'x')").await);
+    misplaced("p_d", &failed(&db, &mut other, "INSERT INTO p_d VALUES (99, 'x')").await);
+    ok(&db, &mut other, "INSERT INTO p_d VALUES (100, 'x')").await;
+
+    ok(&db, &mut s, "ALTER TABLE t RENAME TO p_1").await;
+    misplaced("p_1", &failed(&db, &mut other, "INSERT INTO p_1 VALUES (100, 'x')").await);
+    ok(&db, &mut s, "ALTER TABLE p DETACH PARTITION p_1").await;
+    ok(&db, &mut other, "INSERT INTO p_1 VALUES (100, 'x')").await;
+    ok(&db, &mut other, "INSERT INTO p_d VALUES (99, 'x')").await;
+    // A new table of a dropped partition's name is bound to nothing.
+    ok(&db, &mut s, "DROP TABLE p").await;
+    ok(&db, &mut s, "CREATE TABLE p_d (k INT, r TEXT)").await;
+    ok(&db, &mut other, "INSERT INTO p_d VALUES (5, 'x')").await;
+}
+
+/// LIST partitions, and an analytics table's buckets.
+#[tokio::test(flavor = "multi_thread")]
+async fn list_and_bucket_partitions_take_only_their_own_rows() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE l (r TEXT, v INT) PARTITION BY LIST (r)").await;
+    ok(&db, &mut s, "CREATE TABLE l_a PARTITION OF l FOR VALUES IN ('a', NULL)").await;
+    ok(&db, &mut s, "CREATE TABLE l_b PARTITION OF l FOR VALUES IN ('b', 'c')").await;
+    ok(&db, &mut s, "INSERT INTO l_a VALUES ('a', 1), (NULL, 2)").await;
+    ok(&db, &mut s, "INSERT INTO l_b VALUES ('c', 3)").await;
+    misplaced("l_b", &failed(&db, &mut s, "INSERT INTO l_b VALUES (NULL, 9)").await);
+    misplaced("l_a", &failed(&db, &mut s, "INSERT INTO l_a VALUES ('A', 9)").await);
+    misplaced("l_a", &failed(&db, &mut s, "UPDATE l_a SET r = 'b' WHERE v = 2").await);
+    ok(&db, &mut s, "UPDATE l SET r = 'b' WHERE v = 2").await;
+    assert_eq!(lines(&db, &mut s, "SELECT v FROM l_b ORDER BY v").await, "2 3");
+
+    ok(
+        &db,
+        &mut s,
+        "CREATE ANALYTICS TABLE b (ts TIMESTAMPTZ NOT NULL, tenant BIGINT, v INT) \
+         WITH (partition_interval = '1 month', partition_by = 'tenant', partitions = 2, column_only_after = '0')",
+    )
+    .await;
+    let values: Vec<String> = (0..20).map(|i| format!("('2026-01-10 00:00:00+00', {i}, {i})")).collect();
+    ok(&db, &mut s, &format!("INSERT INTO b VALUES {}, ('2026-01-10 00:00:00+00', NULL, 20)", values.join(", "))).await;
+    let parts = pg_rows(&db, &mut s, "SELECT relname FROM pg_class WHERE relname LIKE 'b\\_p%' AND relkind = 'r' ORDER BY 1").await;
+    let parts: Vec<String> = parts.into_iter().map(|mut r| r.remove(0).unwrap_or_default()).collect();
+    assert_eq!(parts.len(), 2, "{parts:?}");
+    group(&db, &parts[0]).await;
+    for (own, not_own) in [(&parts[0], &parts[1]), (&parts[1], &parts[0])] {
+        let tenant = one(&db, &mut s, &format!("SELECT min(tenant) FROM {own}")).await;
+        ok(&db, &mut s, &format!("INSERT INTO {own} VALUES ('2026-01-11 00:00:00+00', {tenant}, 1000)")).await;
+        misplaced(not_own, &failed(&db, &mut s, &format!("INSERT INTO {not_own} VALUES ('2026-01-11 00:00:00+00', {tenant}, 1000)")).await);
+        misplaced(own, &failed(&db, &mut s, &format!("INSERT INTO {own} VALUES ('2026-02-11 00:00:00+00', {tenant}, 1000)")).await);
+        assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM b WHERE tenant = {tenant}")).await, "2");
+    }
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM b").await, "23");
+}

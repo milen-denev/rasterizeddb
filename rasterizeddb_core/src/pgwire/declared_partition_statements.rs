@@ -157,7 +157,7 @@ pub(super) async fn writes_a_parent_and_reads(database: &Arc<Database>, stmt: &s
     refs.len() > 1 && refs.iter().any(|r| r.mode != TableMode::AccessShare && database.declared_partitions.contains(&r.name))
 }
 
-/// Takes `mode` on the parent `name` for the statement, as every statement
+/// Takes `mode` on `name`, a parent, for the statement, as every statement
 /// on it does before it reads which partitions there are: a `LOCK TABLE` of
 /// the parent holds it off, and in one order (the parent, then partitions).
 async fn lock_parent(database: &Arc<Database>, name: &str, mode: TableMode) -> Result<(), Failure> {
@@ -760,6 +760,10 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             if let Some(e) = owner_refusal(database, state, &name).await {
                 return Ok(Err(e));
             }
+            // No row goes in between the count of its rows and the bound.
+            if database.has_table(&name) {
+                step!(lock_parent(database, &name, TableMode::AccessExclusive).await);
+            }
             let Some(view) = database.schema_view(&name) else {
                 return Ok(Err(refuse("42P01", format!("relation \"{name}\" does not exist"))));
             };
@@ -968,6 +972,11 @@ async fn admit(
     }
     if let Some(default) = parent.partitions.iter().find(|p| p.bound == Bound::Default) {
         let new = Partition { name: name.to_string(), bound: bound.clone(), written: text.to_string() };
+        // It takes fewer rows from now on: none goes in that is counted
+        // neither here nor by whoever writes it.
+        if let Err(e) = lock_parent(database, &default.name, TableMode::AccessExclusive).await {
+            return Ok(Err(e));
+        }
         let condition = loaded.condition(&new);
         let sql = format!("SELECT count(*) FROM {} WHERE {condition}", quote_ident(&default.name));
         match count(database, state, &sql).await? {
@@ -2689,8 +2698,15 @@ where
         let kept_result = state.native_result.take();
         state.names_resolved = true;
         let one = internal_run(Box::pin(execute_single_statement(database, state, &mut sink, sql, result_formats, omit_description)));
-        // Rows are moved as the statement left them, not as it read them.
-        let ran = if own_count { one.await } else { crate::core::rql::statement_snapshot::apart(one).await };
+        let ran = if !own_count {
+            // Rows are moved as the statement left them, not as it read them.
+            crate::core::rql::statement_snapshot::apart(one).await
+        } else if verb == "UPDATE" {
+            // And until then one may stand where its new key does not belong.
+            dp::rows_may_move(one).await
+        } else {
+            one.await
+        };
         state.names_resolved = false;
         state.native_capture = was_capturing;
         state.native_result = kept_result;

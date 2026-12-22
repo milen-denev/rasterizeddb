@@ -84,6 +84,8 @@ struct Shape {
     /// Their types, for a binary COPY.
     oids: Vec<i64>,
     format: Copy,
+    /// What the rows are held to when the table is a partition itself.
+    bound: Option<Arc<crate::core::rql::declared_partitions::RowBound>>,
 }
 
 /// The rows of one block, by the partition they go to.
@@ -198,6 +200,7 @@ impl Shape {
             columns: taken,
             oids: columns.iter().map(|(_, oid)| *oid).collect(),
             format: copy.clone(),
+            bound: None,
         })
     }
 
@@ -294,6 +297,9 @@ impl Shape {
             });
         }
         executor::check_constraints_hold(&self.schema.name, &self.schema, &row.columns_writing_data).ok()?;
+        if let Some(bound) = &self.bound {
+            bound.hold(&row.columns_writing_data).ok()?;
+        }
         Some(row)
     }
 }
@@ -808,7 +814,8 @@ impl Lane {
         if sent_on && !schema.special.is_column_only() {
             return None;
         }
-        let shape = Shape::of(schema, columns, copy)?;
+        let mut shape = Shape::of(schema, columns, copy)?;
+        shape.bound = crate::core::rql::declared_partitions::row_bound(database, schema, tx).await.ok()?;
         let routes = if database.declared_partitions.contains(table) {
             let routes = Routes::load(database, state, table).await?;
             let places = routes

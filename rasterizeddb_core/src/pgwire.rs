@@ -131,6 +131,8 @@ mod derived_pushdown_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+mod columnar_parts_tests;
+#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod partition_concurrency_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod wide_numeric_tests;
@@ -15332,6 +15334,7 @@ fn engine_integrity_phrase(message: &str, statement: &str) -> Option<&'static st
         ("violates foreign key constraint", "23503"),
         ("violates not-null constraint", "23502"),
         ("violates check constraint", "23514"),
+        ("violates partition constraint", "23514"),
     ];
     let lower = message.to_lowercase();
     let spans: Vec<(usize, usize)> = client_forms(statement)
@@ -16076,7 +16079,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     } else if has("cannot affect row a second time") {
         // cardinality_violation.
         "21000"
-    } else if has("violates check constraint") || (has("check constraint") && has("is violated by some row")) {
+    } else if has("violates check constraint") || has("violates partition constraint") || (has("check constraint") && has("is violated by some row")) {
         "23514"
     } else if has("permission denied") || has("is not a superuser") {
         "42501"
