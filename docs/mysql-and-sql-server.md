@@ -111,6 +111,11 @@ another one (`other.t`, `SHOW TABLES FROM other`, `information_schema` with
   one is not; `USE information_schema` is 1049 (its views are read by their
   full name);
 - a `TEMPORARY` table can only be in the open database;
+- a cursor, `SELECT … INTO` and a value in a procedure read the open database
+  only (1235);
+- `information_schema`, `mysql`, `performance_schema` and `sys` hold views
+  only: a write to a name in one is 1044, a read of a view that is not there
+  1146 (1109 for `information_schema`);
 - `CREATE DATABASE` and `DROP DATABASE` are run from `postgres` only;
 - a read of `information_schema` with no database in its `WHERE` shows the
   open database. `SCHEMATA` and `SHOW DATABASES` show all of them.
@@ -123,7 +128,9 @@ its `CHECK`s are kept and shown by `SHOW COLUMNS`, `SHOW CREATE TABLE` and
 as the nearest MySQL type, and a time without a declared precision as
 `(6)`, which it holds. What MySQL has no words for is named in a comment at
 the end of `SHOW CREATE TABLE`; a view whose query it cannot say is shown in
-the engine's SQL after a comment.
+the engine's SQL after a comment. `MODIFY` and `CHANGE` replace the whole
+definition: a default, a comment or an `ON UPDATE` that is not said again
+goes, and `AUTO_INCREMENT` numbers from past the largest id there is.
 
 **System views.** `information_schema` has `TABLES`, `COLUMNS`, `VIEWS`,
 `SCHEMATA`, `STATISTICS`, `KEY_COLUMN_USAGE`, `TABLE_CONSTRAINTS`,
@@ -132,7 +139,8 @@ the engine's SQL after a comment.
 `PROCESSLIST`, the four `…_PRIVILEGES`, `FILES` and `COLUMN_STATISTICS`; `mysql`
 has `user` and `db`. One about something this server has not (events, files,
 histograms) is empty. A plain account sees its own connections and grants, the
-definition of a view it may read, and not `mysql.user` (1142). A trigger made
+definition of a view it may read, the tables it holds a privilege on (`SHOW
+TABLES` lists every name), and not `mysql.user` (1142). A trigger made
 over PostgreSQL is not in `TRIGGERS`. The row counts of `TABLES` and
 `SHOW TABLE STATUS` are the last `ANALYZE`'s; the next `AUTO_INCREMENT` of a
 large table is NULL after a restart until a row is inserted.

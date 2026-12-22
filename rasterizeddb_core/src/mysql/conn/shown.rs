@@ -75,6 +75,10 @@ pub(super) fn facts(mysql_type: &str) -> Facts {
                         chars.next();
                         *lengths.last_mut().expect("never empty") += 1;
                     }
+                    '\\' if inside => {
+                        chars.next();
+                        *lengths.last_mut().expect("never empty") += 1;
+                    }
                     '\'' => inside = !inside,
                     ',' if !inside => lengths.push(0),
                     _ if inside => *lengths.last_mut().expect("never empty") += 1,
@@ -309,8 +313,10 @@ impl Session {
             if self.view_named(&name).await?.is_none() {
                 return Err(no_table(self.database_name(), table));
             }
+            self.may_see(&name).await?;
             return self.query_columns(&format!("SELECT * FROM {}", crate::sqlcompat::ident_sql(&name))).await;
         };
+        self.may_see(&name).await?;
         // The engine's view shows a name's spaces as spaces.
         let mut spellings = vec![translate::string_sql(name.as_bytes())];
         let spaced = shown_spaces(&name).into_owned();
@@ -362,6 +368,40 @@ impl Session {
             self.read_guarded(&format!("SELECT has_table_privilege({name}, 'SELECT')"), false).await,
             Ok(rows) if rows.first().and_then(|r| r.first()).and_then(|v| v.as_deref()).is_some_and(|v| v.starts_with('t'))
         )
+    }
+
+    /// Those of `names` the session's role holds some privilege on, a
+    /// column's among them: MySQL shows a plain account no other table.
+    /// `None`: all of them, for a superuser. A temporary table is the
+    /// session's own.
+    pub(super) async fn visible(&mut self, names: &[String]) -> Result<Option<HashSet<String>>, PgNotice> {
+        if self.login.superuser {
+            return Ok(None);
+        }
+        let (own, asked): (Vec<&String>, Vec<&String>) = names.iter().partition(|n| n.starts_with(crate::sqlcompat::TEMP_PREFIX));
+        let mut held: HashSet<String> = own.into_iter().cloned().collect();
+        for part in asked.chunks(200) {
+            let calls: Vec<String> = part
+                .iter()
+                .map(|n| {
+                    let name = translate::string_sql(crate::sqlcompat::ident_sql(n).as_bytes());
+                    format!("has_any_column_privilege({name}, 'SELECT, INSERT, UPDATE, DELETE, REFERENCES, TRIGGER, TRUNCATE')")
+                })
+                .collect();
+            let rows = self.read_guarded(&format!("SELECT {}", calls.join(", ")), false).await?;
+            let answers = rows.into_iter().next().unwrap_or_default();
+            held.extend(part.iter().zip(answers).filter(|(_, a)| a.as_deref().is_some_and(|a| a.starts_with('t'))).map(|(n, _)| n.to_string()));
+        }
+        Ok(Some(held))
+    }
+
+    /// Refuses a relation the role holds nothing on ([`Self::visible`]).
+    async fn may_see(&mut self, name: &str) -> Result<(), MyError> {
+        let held = self.visible(&[name.to_string()]).await.map_err(|e| results::error_from_engine(&e))?;
+        if held.is_none_or(|held| held.contains(name)) {
+            return Ok(());
+        }
+        Err(MyError::new(1142, "42000", format!("SELECT command denied to user '{}'@'%' for table '{}'", self.user, shown_spaces(name))))
     }
 
     /// Each view's owner, as `role@host`; one without a recorded owner is
@@ -684,6 +724,7 @@ mod tests {
     fn type_facts() {
         assert_eq!(base_type("int unsigned"), "int");
         assert_eq!(facts("enum('a','it''s')").length, Some(4));
+        assert_eq!(facts(r"enum('a\\b')").length, Some(3));
         assert_eq!(facts("set('x','yz')").length, Some(4));
         assert_eq!(facts("bigint unsigned").precision, Some(20));
         assert_eq!((facts("decimal(10,2)").precision, facts("decimal(10,2)").scale), (Some(10), Some(2)));

@@ -181,6 +181,19 @@ async fn mysql_tools_a_qualified_name_is_its_databases() {
     run(&mut c, "DROP TABLE shop_b.t").await;
     assert_eq!(one(&mut c, "SELECT v FROM t").await, "shop_a");
     assert_eq!(refused(&mut c, "SELECT * FROM no_such_db.t").await, 1049);
+    // MySQL's own databases hold views only: a name in one is not this
+    // database's table.
+    assert_eq!(refused(&mut c, "DROP TABLE mysql.t").await, 1044);
+    assert_eq!(refused(&mut c, "SELECT * FROM performance_schema.t").await, 1146);
+    assert_eq!(refused(&mut c, "SHOW COLUMNS FROM mysql.t").await, 1146);
+    // A procedure's own reads. Mutation: `own_database` left out, which reads
+    // `shop_a`'s table.
+    run(&mut c, "CREATE PROCEDURE reads() BEGIN DECLARE x VARCHAR(20); SELECT v INTO x FROM shop_b.renamed; SELECT x; END").await;
+    assert_eq!(refused(&mut c, "CALL reads()").await, 1235);
+    // An alias as a DELETE's target is no table of this database.
+    run(&mut c, "INSERT INTO shop_b.renamed VALUES (1)").await;
+    run(&mut c, "DELETE a FROM shop_b.renamed a WHERE a.id = 1").await;
+    assert_eq!(one(&mut c, "SELECT count(*) FROM shop_b.renamed").await, "0");
     // Two databases at once: refused, never read as one.
     assert_eq!(refused(&mut c, "SELECT * FROM t, shop_b.renamed").await, 1235);
 }
@@ -221,6 +234,26 @@ async fn mysql_tools_null_zero_and_default_draw_an_id() {
     assert_eq!(one(&mut c, "SELECT max(id) FROM a").await, "100");
     let status = rows(&mut c, "SHOW TABLE STATUS LIKE 'a'").await;
     assert_eq!(status[0][10].as_deref(), Some("101"), "the next id: {status:?}");
+}
+
+/// How phpMyAdmin's dumps end: the key and the counter come after the rows.
+/// Mutations: `TYPE serial` alone, which numbers nothing; the counter not
+/// moved past the rows there are; a MODIFY that keeps the old default.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mysql_tools_modify_makes_a_column_auto_increment() {
+    let s = start();
+    let mut c = connect(&s, "rasterized", PASSWORD, "postgres").await;
+    run(&mut c, "CREATE TABLE p (id INT(11) NOT NULL, v INT DEFAULT 7)").await;
+    run(&mut c, "INSERT INTO p VALUES (4, 1), (9, 2)").await;
+    run(&mut c, "ALTER TABLE p ADD PRIMARY KEY (id)").await;
+    run(&mut c, "ALTER TABLE p MODIFY id INT(11) NOT NULL AUTO_INCREMENT, AUTO_INCREMENT = 20").await;
+    run(&mut c, "INSERT INTO p (v) VALUES (3)").await;
+    assert_eq!(one(&mut c, "SELECT max(id) FROM p").await, "20");
+    assert!(rows(&mut c, "SHOW CREATE TABLE p").await[0][1].as_deref().is_some_and(|t| t.contains("AUTO_INCREMENT,")));
+    // Said again, the counter goes on.
+    run(&mut c, "ALTER TABLE p MODIFY id BIGINT NOT NULL AUTO_INCREMENT, MODIFY v INT").await;
+    run(&mut c, "INSERT INTO p (id) VALUES (NULL)").await;
+    assert_eq!(rows(&mut c, "SELECT id, v FROM p WHERE id > 20").await, [[Some("21".to_string()), None]]);
 }
 
 /// Mutation: USE read as the whole text's statement, or refused inside a
@@ -411,6 +444,15 @@ async fn mysql_tools_a_plain_account_sees_its_own() {
     assert!(shown.iter().all(|r| r[1].as_deref() == Some("clerk")), "{shown:?}");
     assert_eq!(rows(&mut plain, "SELECT DISTINCT grantee FROM information_schema.user_privileges").await, [[Some("'clerk'@'%'".to_string())]]);
     assert_eq!(refused(&mut plain, "SHOW CREATE VIEW hidden_view").await, 1142);
+    // Mutation: a table it holds nothing on described or listed.
+    for sql in ["SHOW CREATE TABLE hidden", "SHOW COLUMNS FROM hidden", "SHOW COLUMNS FROM hidden_view"] {
+        assert_eq!(refused(&mut plain, sql).await, 1142, "{sql}");
+    }
+    assert!(rows(&mut plain, "SHOW CREATE TABLE seen").await[0][1].as_deref().is_some_and(|t| t.contains("`id`")));
+    for view in ["tables", "columns"] {
+        let sql = format!("SELECT DISTINCT table_name FROM information_schema.{view}");
+        assert_eq!(rows(&mut plain, &sql).await, [[Some("seen".to_string())]], "{view}");
+    }
     drop(plain);
     run(&mut c, "REVOKE SELECT, INSERT ON seen FROM 'clerk'@'%'").await;
     run(&mut c, "DROP USER IF EXISTS clerk").await;
@@ -520,6 +562,8 @@ async fn mysql_tools_values_are_read_by_their_columns_type() {
         ("SELECT count(*) FROM d WHERE TRUE", "1"),
         ("SELECT count(*) FROM d WHERE 1", "1"),
         ("SELECT count(*) FROM d WHERE 0", "0"),
+        ("SELECT count(*) FROM d WHERE (id) = 1", "1"),
+        ("SELECT count(*) FROM d WHERE (id) IN (1, 2) AND (id)", "1"),
         ("SELECT HEX(photo) FROM d", "DEADBEEF"),
         ("SELECT HEX(LEFT(photo, 2)) FROM d", "DEAD"),
         ("SELECT HEX(x'4142')", "4142"),

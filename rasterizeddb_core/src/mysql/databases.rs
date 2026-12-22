@@ -107,6 +107,7 @@ fn relations(tokens: &[Token]) -> Vec<Named> {
         }
     }
     let explained = matches!(head.as_str(), "DESCRIBE" | "DESC" | "EXPLAIN");
+    let deletes = explained || head == "DELETE";
     while i < tokens.len() {
         let t = &tokens[i];
         if t.is_op("(") {
@@ -156,6 +157,11 @@ fn relations(tokens: &[Token]) -> Vec<Named> {
                 expects = word == "DELETE" && explained && upper(tokens, i + 1) != "FROM";
             }
             "FROM" if level.query => {
+                // `DELETE a FROM db.t a`: what stands before is a name of the
+                // list, often an alias, not a relation of its own.
+                if depth == 1 && deletes && !selected {
+                    out.retain(|n| n.database.is_some());
+                }
                 level.list = true;
                 expects = true;
             }
@@ -164,7 +170,12 @@ fn relations(tokens: &[Token]) -> Vec<Named> {
                 expects = true;
             }
             // `DELETE FROM t USING other.t`; a join's `USING (…)` is columns.
-            "USING" if head == "DELETE" && !tokens.get(i + 1).is_some_and(|p| p.is_op("(")) => expects = true,
+            "USING" if head == "DELETE" && !tokens.get(i + 1).is_some_and(|p| p.is_op("(")) => {
+                if depth == 1 {
+                    out.retain(|n| n.database.is_some());
+                }
+                expects = true;
+            }
             "INTO" if !tokens.get(i + 1).is_some_and(|n| n.is_word("OUTFILE") || n.is_word("DUMPFILE") || n.is_word("TABLE")) => {
                 expects = tokens.get(i + 1).is_some_and(|n| n.ident().is_some());
             }
@@ -317,6 +328,55 @@ fn shown(tokens: &[Token]) -> (Option<String>, Option<Named>) {
     }
 }
 
+/// The databases of the functions a statement calls by a qualified name
+/// (`other.f(1)`). A routine's body is not looked into.
+fn functions<'a>(tokens: &'a [Token]) -> impl Iterator<Item = &'a str> + 'a {
+    let routine = matches!(upper(tokens, 0).as_str(), "CREATE" | "DROP" | "ALTER")
+        && (1..tokens.len().min(12)).any(|k| matches!(upper(tokens, k).as_str(), "PROCEDURE" | "FUNCTION" | "TRIGGER" | "EVENT"));
+    let end = if routine { 0 } else { tokens.len().saturating_sub(3) };
+    (0..end).filter_map(move |k| {
+        let call = tokens[k + 1].is_op(".") && tokens[k + 3].is_op("(") && tokens[k + 2].ident().is_some();
+        let bare = k == 0 || !tokens[k - 1].is_op(".");
+        tokens[k].ident().filter(|_| call && bare)
+    })
+}
+
+/// Refuses what a statement does with a name in one of MySQL's own
+/// databases (`system`): nothing is written there (1044), and only the views
+/// this front end has are read (1146, 1109). The name alone would reach the
+/// session's own table: `DROP TABLE mysql.orders` dropped `orders`.
+fn system_refusal(head: &str, first: bool, system: &str, name: &str) -> Option<MyError> {
+    let written = match head {
+        "DROP" | "ALTER" | "TRUNCATE" | "RENAME" => true,
+        "CREATE" | "INSERT" | "REPLACE" | "UPDATE" | "DELETE" | "LOAD" => first,
+        _ => false,
+    };
+    if written {
+        return Some(MyError::new(1044, "42000", format!("Access denied to database '{system}': it holds this server's views only")));
+    }
+    if head == "CALL" {
+        return Some(MyError::new(1305, "42000", format!("PROCEDURE {system}.{name} does not exist")));
+    }
+    // Their answers are rows about each table, a missing one among them.
+    if name.is_empty() || matches!(head, "ANALYZE" | "CHECK" | "CHECKSUM" | "OPTIMIZE" | "REPAIR") || super::conn::system_views::known(system, name) {
+        return None;
+    }
+    Some(if system.eq_ignore_ascii_case("information_schema") {
+        MyError::new(1109, "42S02", format!("Unknown table '{}' in information_schema", name.to_uppercase()))
+    } else {
+        MyError::new(1146, "42S02", format!("Table '{system}.{name}' doesn't exist"))
+    })
+}
+
+/// The catalogue's name of a database, as written or in lower case: MySQL's
+/// names do not fold here, but a lower-cased one is what `USE` opens.
+fn existing(name: &str, exists: &dyn Fn(&str) -> bool) -> Option<String> {
+    if exists(name) {
+        return Some(name.to_string());
+    }
+    Some(name.to_lowercase()).filter(|lower| exists(lower))
+}
+
 pub(crate) fn unknown(database: &str) -> MyError {
     MyError::new(1049, "42000", format!("Unknown database '{database}'"))
 }
@@ -338,7 +398,7 @@ pub(crate) fn home(tokens: &[Token], current: &str, exists: &dyn Fn(&str) -> boo
     if head == "SHOW" {
         let (database, relation) = shown(tokens);
         match database {
-            Some(d) => named.push(Named { database: Some(d), name: String::new() }),
+            Some(d) => named.push(Named { database: Some(d), name: relation.map(|r| r.name).unwrap_or_default() }),
             None => named.extend(relation),
         }
     } else {
@@ -347,27 +407,24 @@ pub(crate) fn home(tokens: &[Token], current: &str, exists: &dyn Fn(&str) -> boo
     let ctes = if tokens.iter().any(|t| t.is_word("WITH")) { defined(tokens) } else { Vec::new() };
     let mut other: Option<String> = None;
     let mut own = false;
-    for n in &named {
+    for (k, n) in named.iter().enumerate() {
         match &n.database {
-            Some(d) if is_system(d) => {}
             Some(d) if d.eq_ignore_ascii_case(current) => own = true,
-            Some(d) => {
-                // The name as the catalogue has it: MySQL's names do not
-                // fold here, but a lower-cased one is what `USE` opens.
-                let database = if exists(d) {
-                    d.clone()
-                } else if exists(&d.to_lowercase()) {
-                    d.to_lowercase()
-                } else {
-                    return Err(unknown(d));
-                };
-                if other.as_ref().is_some_and(|o| *o != database) {
-                    return Err(two_databases(other.as_deref().unwrap_or(""), &database));
+            Some(d) if is_system(d) => {
+                if let Some(e) = system_refusal(&head, k == 0, d, &n.name) {
+                    return Err(e);
                 }
-                other = Some(database);
             }
+            Some(d) => join(&mut other, existing(d, exists).ok_or_else(|| unknown(d))?)?,
             None if n.name.eq_ignore_ascii_case("dual") || ctes.contains(&n.name.to_lowercase()) => {}
             None => own = true,
+        }
+    }
+    // `other.f(1)` runs that database's function; a qualifier that is no
+    // database is left to the engine.
+    for d in functions(tokens).filter(|d| !is_system(d) && !d.eq_ignore_ascii_case(current)) {
+        if let Some(database) = existing(d, exists) {
+            join(&mut other, database)?;
         }
     }
     if let Some(other) = other {
@@ -384,6 +441,17 @@ pub(crate) fn home(tokens: &[Token], current: &str, exists: &dyn Fn(&str) -> boo
         return Ok(None);
     }
     Ok(filters.into_iter().find(|f| exists(f)))
+}
+
+/// Adds a database to the one a statement is about.
+fn join(other: &mut Option<String>, database: String) -> Result<(), MyError> {
+    match other {
+        Some(o) if *o != database => Err(two_databases(o, &database)),
+        _ => {
+            *other = Some(database);
+            Ok(())
+        }
+    }
 }
 
 fn two_databases(a: &str, b: &str) -> MyError {
@@ -424,6 +492,11 @@ mod tests {
             "DELETE FROM tri_b.t WHERE id = 1",
             "DELETE FROM tri_b.t",
             "DELETE tri_b.t FROM tri_b.t JOIN tri_b.u ON t.id = u.id",
+            "DELETE a FROM tri_b.t a JOIN tri_b.u b ON a.id = b.id",
+            "DELETE a, b FROM tri_b.t a JOIN tri_b.u b USING (id)",
+            "DELETE FROM a USING tri_b.t a JOIN tri_b.u b ON a.id = b.id",
+            "SELECT tri_b.f(1)",
+            "SELECT x.id, tri_b.f(x.id) FROM tri_b.t x",
             "ALTER TABLE tri_b.t ADD COLUMN z INT",
             "ALTER TABLE tri_b.t RENAME TO tri_b.t2",
             "TRUNCATE TABLE tri_b.t",
@@ -503,8 +576,50 @@ mod tests {
             "SELECT * FROM tri_b.t, tri_c.t",
             "ALTER TABLE t RENAME tri_b.t",
             "CREATE TABLE x LIKE tri_b.t",
+            "SELECT tri_b.f(id) FROM u",
+            "DELETE a FROM t a JOIN tri_b.u b ON a.id = b.id",
+            "DELETE FROM t WHERE id IN (SELECT id FROM tri_b.u)",
         ] {
             assert_eq!(at(sql), Err(1235), "{sql}");
+        }
+    }
+
+    /// A name in one of MySQL's own databases is never the session's table
+    /// of that name. Mutation: the qualifier skipped, which made `DROP TABLE
+    /// mysql.t` drop `t`.
+    #[test]
+    fn mysqls_own_databases_are_not_the_sessions() {
+        for sql in [
+            "DROP TABLE mysql.t",
+            "DROP TABLE t, sys.u",
+            "TRUNCATE sys.t",
+            "DELETE FROM performance_schema.t",
+            "INSERT INTO mysql.user VALUES (1)",
+            "UPDATE mysql.user SET plugin = ''",
+            "CREATE TABLE information_schema.t (id INT)",
+            "ALTER TABLE mysql.t ADD COLUMN x INT",
+            "RENAME TABLE t TO mysql.t",
+        ] {
+            assert_eq!(at(sql), Err(1044), "{sql}");
+        }
+        for sql in [
+            "SELECT * FROM performance_schema.t",
+            "SELECT * FROM t JOIN mysql.func USING (id)",
+            "SHOW COLUMNS FROM mysql.t",
+            "SHOW COLUMNS FROM t FROM sys",
+            "INSERT INTO t SELECT * FROM sys.t",
+        ] {
+            assert_eq!(at(sql), Err(1146), "{sql}");
+        }
+        assert_eq!(at("SELECT * FROM information_schema.t"), Err(1109));
+        assert_eq!(at("CALL sys.p()"), Err(1305));
+        for sql in [
+            "SELECT User FROM mysql.user",
+            "CREATE TABLE x AS SELECT * FROM information_schema.TABLES",
+            "SHOW TABLES FROM mysql",
+            "SHOW COLUMNS FROM information_schema.columns",
+        ] {
+            assert_eq!(at(sql), Ok(None), "{sql}");
         }
     }
 

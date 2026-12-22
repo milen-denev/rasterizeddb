@@ -176,6 +176,22 @@ const TRANSLATED: &[&str] = &[
     "TABLE_CONSTRAINTS",
 ];
 
+/// Views of the engine's `information_schema` that MySQL has not, read as
+/// they are.
+const ENGINE_OWN: &[&str] = &["sequences", "role_table_grants", "role_column_grants", "usage_privileges", "routine_privileges"];
+
+/// Whether `view` is one of the system database's here.
+pub(crate) fn known(database: &str, view: &str) -> bool {
+    let view = view.to_ascii_lowercase();
+    if database.eq_ignore_ascii_case("mysql") {
+        return VIEWS.iter().any(|(name, _)| name.strip_prefix("mysql.") == Some(view.as_str()));
+    }
+    database.eq_ignore_ascii_case("information_schema")
+        && (VIEWS.iter().any(|(name, _)| *name == view)
+            || TRANSLATED.iter().any(|name| name.eq_ignore_ascii_case(&view))
+            || ENGINE_OWN.contains(&view.as_str()))
+}
+
 /// The tables SHOW TABLES lists for one of MySQL's own databases.
 pub(super) fn system_tables(database: &str) -> Option<Vec<String>> {
     if database.eq_ignore_ascii_case("mysql") {
@@ -639,7 +655,7 @@ impl Session {
         rows
     }
 
-    /// The database's tables and views; with `figures`, each table's rows,
+    /// The database's tables and views the role may see; with `figures`, each table's rows,
     /// size and next AUTO_INCREMENT id.
     pub(super) async fn listed(&mut self, figures: bool) -> Result<Vec<Listed>, PgNotice> {
         let rows = self
@@ -649,6 +665,8 @@ impl Session {
                 false,
             )
             .await?;
+        let names: Vec<String> = rows.iter().filter_map(|r| r.first()?.as_deref().map(translate::stored_name)).collect();
+        let held = self.visible(&names).await?;
         let notes = self.load_notes().await;
         let mut counts: HashMap<String, u64> = HashMap::new();
         if figures {
@@ -660,6 +678,9 @@ impl Session {
             let kind = r.get(1).cloned().flatten().unwrap_or_default();
             let view = kind == "VIEW";
             let name = translate::stored_name(&name);
+            if held.as_ref().is_some_and(|held| !held.contains(&name)) {
+                continue;
+            }
             let shown = shown_spaces(&name).into_owned();
             let mut listed = Listed {
                 comment: notes.table_comment(&name).cloned().unwrap_or_default(),

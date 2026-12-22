@@ -1913,6 +1913,16 @@ impl Session {
         super::databases::home(tokens, self.database_name(), &|name| self.shared.catalog.get(name).is_some())
     }
 
+    /// Refuses a query that is read here (a cursor's, `SELECT … INTO`'s, a
+    /// condition's or a SET's value) when it names another database: it
+    /// would read this one's table of the name.
+    fn own_database(&self, tokens: &[Token]) -> Result<(), MyError> {
+        match self.other_database(tokens)? {
+            None => Ok(()),
+            Some(other) => Err(MyError::unsupported(format!("a value read from another database (`{other}`) here"))),
+        }
+    }
+
     /// One statement of a query; whether it succeeded. One that names another
     /// database's tables runs in that database.
     async fn statement(
@@ -2394,6 +2404,7 @@ impl Session {
         select.extend(tokens.iter().cloned());
         select.push(Token::word("AS"));
         select.push(Token::raw("v"));
+        self.own_database(&select)?;
         let forward = translate::translate(b"", select, self, false)?;
         let sql = forward.statements.first().cloned().unwrap_or_default();
         match self.fetch(&sql).await {
@@ -3252,6 +3263,10 @@ impl Session {
         let Ok((_, rows)) = read else { return };
         let database = self.database().clone();
         let notes = self.load_notes().await;
+        let mut names: Vec<String> = rows.iter().filter_map(|r| r.first()?.as_deref().map(translate::stored_name)).collect();
+        names.dedup();
+        // What cannot be asked is not shown.
+        let held = self.visible(&names).await.unwrap_or_else(|_| Some(Default::default()));
         // Each relation's columns: the tables', then the views'.
         let mut relations: Vec<(String, Vec<Described>)> = Vec::new();
         let mut at = 0;
@@ -3267,6 +3282,9 @@ impl Session {
                 continue;
             }
             let name = translate::stored_name(&table);
+            if held.as_ref().is_some_and(|held| !held.contains(&name)) {
+                continue;
+            }
             let Some(view) = database.schema_view(&name) else { continue };
             relations.push((shown_spaces(&name).into_owned(), described_from(view.schema(), group, &name, &notes)));
         }
@@ -4289,7 +4307,7 @@ impl Session {
         prepared: &Prepared,
         values: Vec<Option<ParamValue>>,
     ) -> Result<(), MyError> {
-        let (fields, rows) = match &prepared.engine_name {
+        let (columns, rows) = match &prepared.engine_name {
             Some(name) => {
                 let params: Vec<(i16, Option<Vec<u8>>)> = values
                     .into_iter()
@@ -4345,7 +4363,7 @@ impl Session {
                 if let Some(e) = error {
                     return Err(results::error_from_engine(&e));
                 }
-                (fields, rows)
+                (self.describe_fields(&fields), rows)
             }
             None => {
                 let tokens =
@@ -4364,19 +4382,19 @@ impl Session {
                         _ => t,
                     })
                     .collect();
-                let tokens = self.rename_temp_references(tokens);
-                self.load_columns_view(&tokens).await;
-                self.load_system_views(&tokens).await?;
-                let forward = translate::translate(&prepared.sql, tokens, self, false)?;
-                let sql = forward.statements.last().cloned().unwrap_or_default();
-                let (fields, rows) = self
-                    .fetch(&sql)
-                    .await
-                    .map_err(|e| results::error_from_engine(&e))?;
-                (fields, rows.into_iter().collect())
+                // In the database it is about, as `Self::statement` runs it.
+                match self.other_database(&tokens)? {
+                    None => self.cursor_rows(&prepared.sql, tokens).await?,
+                    Some(database) => {
+                        self.may_leave(&database, &tokens).await?;
+                        let home = self.enter_database(&database).await?;
+                        let read = self.cursor_rows(&prepared.sql, tokens).await;
+                        self.leave_database(home).await;
+                        read?
+                    }
+                }
             }
         };
-        let columns: Vec<MyColumn> = self.describe_fields(&fields);
         let schema = self.database_name().to_string();
         let at = self.io.begin();
         put_lenenc_int(self.io.buf(), columns.len() as u64);
@@ -4393,6 +4411,21 @@ impl Session {
         }
         self.cursors.insert(id, (columns, rows));
         Ok(())
+    }
+
+    /// The columns and rows of a cursor's query that is run as text.
+    async fn cursor_rows(
+        &mut self,
+        sql: &[u8],
+        tokens: Vec<Token>,
+    ) -> Result<(Vec<MyColumn>, std::collections::VecDeque<Vec<Option<String>>>), MyError> {
+        let tokens = self.rename_temp_references(tokens);
+        self.load_columns_view(&tokens).await;
+        self.load_system_views(&tokens).await?;
+        let forward = translate::translate(sql, tokens, self, false)?;
+        let sql = forward.statements.last().cloned().unwrap_or_default();
+        let (fields, rows) = self.fetch(&sql).await.map_err(|e| results::error_from_engine(&e))?;
+        Ok((self.describe_fields(&fields), rows.into_iter().collect()))
     }
 
     fn com_fetch(&mut self, body: &[u8]) {
@@ -5103,6 +5136,7 @@ impl Session {
         tokens: &[Token],
     ) -> Result<Vec<Vec<Value>>, MyError> {
         let t = self.rename_temp_references(Self::subst(ctx, tokens));
+        self.own_database(&t)?;
         let forward = translate::translate(&ctx.text, t, self, false)?;
         let sql = forward.statements.last().cloned().unwrap_or_default();
         let (fields, rows) = self
