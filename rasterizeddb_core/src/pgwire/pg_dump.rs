@@ -39,6 +39,10 @@
 //! partition a table with its rows, then `ATTACH PARTITION`. An index a
 //! partition has from its parent is left to the parent's.
 //!
+//! **Functions, procedures, triggers, domains, row-level security and
+//! comments** are dumped as PostgreSQL dumps them. What is left out is said
+//! in a notice (`DumpModel::not_dumped`): grants.
+//!
 //! **Names.** A dump sets `search_path` to `''` before it creates anything,
 //! so every relation an expression names must be schema-qualified as
 //! PostgreSQL's own deparser qualifies it then: a sequence default is
@@ -71,6 +75,12 @@ const PG_NAMESPACE: i64 = 2615;
 const PG_TYPE: i64 = 1247;
 /// `pg_enum`'s.
 const PG_ENUM: i64 = 3501;
+/// `pg_proc`'s.
+const PG_PROC: i64 = 1255;
+/// `pg_trigger`'s.
+const PG_TRIGGER: i64 = 2620;
+/// `pg_policy`'s.
+const PG_POLICY: i64 = 3256;
 
 /// Whether this session is `pg_dump`'s: it turned `synchronize_seqscans`
 /// off, which `pg_dump` does as it connects (`setup_connection`) and before
@@ -86,13 +96,13 @@ pub(super) fn is_dump_session(state: &SessionState) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Kind {
     /// A catalogue that holds nothing here: extensions, operators, casts,
-    /// text-search objects, policies, publications, comments, …
+    /// text-search objects, publications, …
     Empty,
     Roles,
     Namespaces,
     /// `getTables`: every relation `pg_dump` may dump.
     Tables,
-    /// `getTypes`: the enum types.
+    /// `getTypes`: the enum types and the domains.
     Types,
     /// `getTableAttrs`: the columns of the listed tables.
     Attributes,
@@ -124,7 +134,21 @@ pub(super) enum Kind {
     Inherits,
     /// An enum type's labels.
     EnumLabels(i64),
-    /// Comments: only `public`'s, the one `initdb` gives it.
+    /// `getDomainConstraints`: one domain's checks.
+    DomainChecks(i64),
+    /// `dumpDomain`: one domain's base type, NOT NULL and default.
+    Domain(i64),
+    /// `getFuncs`: every function and procedure.
+    Functions,
+    /// `dumpFunc`: what one of them is made of.
+    Function(i64),
+    /// `getTriggers`: the triggers of the listed tables.
+    Triggers,
+    /// `getPolicies`: the row-level security policies of the listed tables.
+    Policies,
+    /// `format_type(<oid>, NULL)`: an argument's type in a routine's tag.
+    TypeName(i64),
+    /// `collectComments`: every comment.
     Descriptions,
     /// `dumpDatabase`: the database's own row of `pg_database`.
     Database,
@@ -201,6 +225,28 @@ pub(super) fn recognize(sql: &str) -> Option<Kind> {
     if has("from pg_type") && has("typrelkind") {
         return Some(Kind::Types);
     }
+    if f.starts_with("select format_type('") && f.ends_with(", null)") {
+        return quoted_number_after(f, "format_type(").map(Kind::TypeName);
+    }
+    if has("from pg_type t left join pg_type u") && has("typbasetype") {
+        return quoted_number_after(f, "where t.oid =").map(Kind::Domain);
+    }
+    if has("from pg_constraint where contypid =") {
+        return quoted_number_after(f, "contypid =").map(Kind::DomainChecks);
+    }
+    if has("from pg_proc p, pg_language l") {
+        return quoted_number_after(f, "where p.oid =").map(Kind::Function);
+    }
+    // `getAggregates` asks for the name as `aggname`: none exists here.
+    if has("from pg_proc p") && has("proname") && !has("aggname") {
+        return Some(Kind::Functions);
+    }
+    if has("join pg_trigger t on (src.tbloid = t.tgrelid)") {
+        return Some(Kind::Triggers);
+    }
+    if has("join pg_policy pol on (src.tbloid = pol.polrelid)") {
+        return Some(Kind::Policies);
+    }
     if has("join pg_attribute a on (src.tbloid = a.attrelid)") {
         return Some(Kind::Attributes);
     }
@@ -258,9 +304,7 @@ pub(super) fn recognize(sql: &str) -> Option<Kind> {
         "from pg_event_trigger",
         "from pg_partitioned_table",
         "from pg_statistic_ext",
-        "join pg_trigger t",
         "from pg_rewrite",
-        "join pg_policy pol",
         "from pg_publication",
         "from pg_publication_rel",
         "from pg_publication_namespace",
@@ -456,8 +500,7 @@ pub(super) struct DumpModel {
     /// The database's name.
     database: String,
     /// What this database holds that a dump from here leaves out: its
-    /// routines, triggers, domains and grants, which no catalogue query here
-    /// answers yet.
+    /// grants, which no catalogue query here answers yet.
     not_dumped: Vec<String>,
 }
 
@@ -474,23 +517,39 @@ impl DumpModel {
             .or_else(|| self.model.rels.iter().find(|r| r.name.eq_ignore_ascii_case(name)))
     }
 
-    fn enum_name(&self, oid: i64) -> Option<(&str, bool)> {
-        self.model.enums.iter().find_map(|e| {
-            if e.oid() == oid {
-                Some((e.name.as_str(), false))
-            } else if e.oid() + 1 == oid {
-                Some((e.name.as_str(), true))
-            } else {
-                None
-            }
+    /// The enum type or domain `oid` is, or is the array of.
+    fn user_type(&self, oid: i64) -> Option<(&str, bool)> {
+        let types = &self.model.types;
+        let names = types.enums.iter().map(|e| e.name.as_str()).chain(types.domains.iter().map(|d| d.name.as_str()));
+        names.into_iter().find_map(|name| match oid - oid_of_type(name) {
+            0 => Some((name, false)),
+            1 => Some((name, true)),
+            _ => None,
         })
     }
+
+    fn domain(&self, oid: i64) -> Option<&crate::core::rql::domains::Domain> {
+        self.model.types.domains.iter().find(|d| oid_of_type(&d.name) == oid)
+    }
+}
+
+fn oid_of_type(name: &str) -> i64 {
+    crate::core::rql::user_types::oid_of(name)
 }
 
 async fn build(database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxId) -> Result<DumpModel, String> {
     use crate::core::rql::{catalog_views, sequence_catalog, views};
-    let model = catalog_views::model_for(database, tx).await?;
     let view_tx = (tx != crate::core::mvcc::transaction::FROZEN_TX).then_some(tx);
+    // The model lists nothing for a catalogue it could not read, and a dump
+    // must not leave out what is there: each is read here first, and the
+    // dump fails where one cannot be.
+    Box::pin(crate::core::rql::user_types::load(database, None, view_tx)).await?;
+    Box::pin(crate::core::rql::domains::load(database, None, view_tx)).await?;
+    Box::pin(crate::core::rql::functions::load(database, None, view_tx)).await?;
+    Box::pin(crate::core::rql::triggers::load(database, None, view_tx)).await?;
+    Box::pin(crate::core::rql::policies::load(database, None, view_tx)).await?;
+    let acl = Box::pin(crate::core::rql::privileges::load(database, view_tx)).await?;
+    let model = catalog_views::model_for(database, tx).await?;
     let defs = views::load(database, None, view_tx).await?;
     let explicit = sequence_catalog::load(database, None, view_tx).await?;
     let implicit = sequence_catalog::implicit_sequences(database);
@@ -528,6 +587,7 @@ async fn build(database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxI
         });
     }
     let names: Vec<String> = model.rels.iter().map(|r| r.name.clone()).collect();
+    let functions = function_names(&model);
     let mut view_map = HashMap::new();
     for def in &defs {
         let deps = def
@@ -535,7 +595,7 @@ async fn build(database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxI
             .iter()
             .filter_map(|d| model.rels.iter().find(|r| r.name.eq_ignore_ascii_case(d)).map(|r| r.oid))
             .collect();
-        view_map.insert(catalog_model::oid_of(&def.name), (qualify_relations(&def.definition, &names), deps));
+        view_map.insert(catalog_model::oid_of(&def.name), (qualify_routines(&qualify_relations(&def.definition, &names), &functions), deps));
     }
     let mut partitions = HashMap::new();
     for rel in model.rels.iter().filter(|r| r.kind == "p") {
@@ -564,20 +624,16 @@ async fn build(database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxI
         }
     }
     let mut not_dumped: Vec<String> = Vec::new();
-    for p in &model.procs {
-        not_dumped.push(format!("{} {}", if p.kind == "p" { "procedure" } else { "function" }, p.name));
-    }
-    for t in crate::core::rql::triggers::load(database, None, view_tx).await.unwrap_or_default() {
-        not_dumped.push(format!("trigger {} on {}", t.name, t.table));
-    }
-    for d in crate::core::rql::domains::load(database, None, view_tx).await.unwrap_or_default() {
-        not_dumped.push(format!("domain {}", d.name));
-    }
-    if database.has_table(crate::core::rql::privileges::ACL_TABLE) {
-        for a in crate::core::rql::privileges::load(database, view_tx).await.unwrap_or_default() {
-            if a.privilege != "OWNER" && a.relation != crate::auth::ROLE_ATTR_RELATION {
-                not_dumped.push(format!("GRANT {} ON {} TO {}", a.privilege, a.relation, a.grantee));
-            }
+    for a in acl {
+        // `DEFINER` marks a function's SECURITY DEFINER, and the last two a
+        // table's row-level security, which are dumped.
+        if a.privilege != "OWNER"
+            && a.privilege != crate::core::rql::privileges::DEFINER
+            && a.privilege != crate::core::rql::policies::RLS
+            && a.privilege != crate::core::rql::policies::RLS_FORCE
+            && a.relation != crate::auth::ROLE_ATTR_RELATION
+        {
+            not_dumped.push(format!("GRANT {} ON {} TO {}", a.privilege, a.relation, a.grantee));
         }
     }
     Ok(DumpModel { model, sequences, views: view_map, partitions, parents, attached, database: database.name.clone(), not_dumped })
@@ -839,10 +895,115 @@ fn qualify_relations(sql: &str, relations: &[String]) -> String {
 
 /// A column's type as `format_type` writes it with an empty `search_path`.
 fn type_name(dm: &DumpModel, type_oid: i64, typmod: i64) -> String {
-    if let Some((name, array)) = dm.enum_name(type_oid) {
-        return format!("{}{}", qualified(name), if array { "[]" } else { "" });
+    known_type(dm, type_oid, Some(typmod)).unwrap_or_else(|| "text".to_string())
+}
+
+/// [`type_name`]; `None` for an oid that is no type's.
+fn known_type(dm: &DumpModel, type_oid: i64, typmod: Option<i64>) -> Option<String> {
+    if let Some((name, array)) = dm.user_type(type_oid) {
+        return Some(format!("{}{}", qualified(name), if array { "[]" } else { "" }));
     }
-    catalog_model::format_type(type_oid, Some(typmod)).unwrap_or_else(|| "text".to_string())
+    catalog_model::format_type(type_oid, typmod)
+}
+
+/// A routine's parameters as `pg_get_function_arguments` writes them with an
+/// empty `search_path`: a type of the database's own is `public.mood`.
+fn routine_arguments(dm: &DumpModel, p: &catalog_model::ProcRow) -> String {
+    let mut out = Vec::with_capacity(p.arg_oids.len());
+    for (i, oid) in p.arg_oids.iter().enumerate() {
+        let Some(ty) = known_type(dm, *oid, None) else {
+            return p.arguments.clone();
+        };
+        let mode = if p.kind == "p" { "IN " } else { "" };
+        out.push(match p.arg_names.get(i).filter(|n| !n.is_empty()) {
+            Some(name) => format!("{mode}{} {ty}", ident(name)),
+            None => format!("{mode}{ty}"),
+        });
+    }
+    out.join(", ")
+}
+
+/// Whether `expression` calls `name`: the word with a `(` after it. A
+/// string that looks like a call counts too, which only orders the dump.
+fn names_call(expression: &str, name: &str) -> bool {
+    let bytes = expression.as_bytes();
+    crate::core::sql_scan::contains_ignore_ascii_case(expression, name.as_bytes())
+        && (0..bytes.len()).any(|at| {
+            let end = at + name.len();
+            bytes.get(at..end).is_some_and(|w| w.eq_ignore_ascii_case(name.as_bytes()))
+                && (at == 0 || !crate::core::sql_scan::is_identifier_byte(bytes[at - 1]))
+                && bytes[end..].iter().find(|b| !b.is_ascii_whitespace() && **b != b'"') == Some(&b'(')
+        })
+}
+
+/// What a function returns, written the same way.
+fn routine_result(dm: &DumpModel, p: &catalog_model::ProcRow) -> String {
+    if !p.table_columns.is_empty() {
+        let columns: Option<Vec<String>> =
+            p.table_columns.iter().map(|(name, oid)| Some(format!("{} {}", ident(name), known_type(dm, *oid, None)?))).collect();
+        return columns.map_or_else(|| p.result.clone(), |c| format!("TABLE({})", c.join(", ")));
+    }
+    // Only a type of the database's own is written otherwise here.
+    match dm.user_type(p.result_oid) {
+        Some(_) => {
+            let ty = type_name(dm, p.result_oid, -1);
+            if p.returns_set { format!("SETOF {ty}") } else { ty }
+        }
+        None => p.result.clone(),
+    }
+}
+
+/// The functions an expression may call.
+fn function_names(model: &catalog_model::Model) -> Vec<String> {
+    model.procs.iter().filter(|p| p.kind == "f").map(|p| p.name.clone()).collect()
+}
+
+/// `sql` with each call of one of `functions` schema-qualified: a restore
+/// runs under an empty `search_path`, where PostgreSQL finds no other.
+fn qualify_routines(sql: &str, functions: &[String]) -> String {
+    use crate::core::sql_scan::{is_identifier_byte, quoted_end, skip_comment, skip_quoted};
+    if functions.is_empty() {
+        return sql.to_string();
+    }
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 16);
+    let (mut copied, mut i) = (0usize, 0usize);
+    // `AS f(a, b)` names an alias.
+    let mut after_as = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let quoted = b == b'"';
+        if !quoted && !is_identifier_byte(b) {
+            let end = skip_comment(bytes, i).or_else(|| skip_quoted(bytes, i)).unwrap_or(i + 1);
+            i = end.max(i + 1);
+            after_as = false;
+            continue;
+        }
+        let start = i;
+        i = if quoted {
+            quoted_end(bytes, i, b'"').min(bytes.len())
+        } else {
+            i + bytes[i..].iter().take_while(|b| is_identifier_byte(**b)).count()
+        };
+        let word = &sql[start..i];
+        let name = match word.strip_prefix('"').and_then(|w| w.strip_suffix('"')) {
+            Some(inner) => inner.replace("\"\"", "\""),
+            None => word.to_ascii_lowercase(),
+        };
+        let called = bytes[i..].iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'(');
+        if called && !after_as && (start == 0 || bytes[start - 1] != b'.') && functions.contains(&name) {
+            out.push_str(&sql[copied..start]);
+            out.push_str(&qualified(&name));
+            copied = i;
+        }
+        after_as = !quoted && name == "as";
+    }
+    out.push_str(&sql[copied..]);
+    out
 }
 
 /// The partition key index `pg_dump` is shown on a partitioned table: its
@@ -988,7 +1149,8 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                 // A foreign key's triggers sit on both its tables, and
                 // `pg_dump` before 18 reads foreign keys only off a table
                 // that has triggers (`getConstraints`).
-                let has_triggers = rel.constraints.iter().any(|c| c.contype == "f")
+                let has_triggers = dm.model.triggers.iter().any(|t| t.table.eq_ignore_ascii_case(&rel.name))
+                    || rel.constraints.iter().any(|c| c.contype == "f")
                     || dm.model.rels.iter().any(|r| r.constraints.iter().any(|c| c.contype == "f" && c.foreign_table == rel.oid));
                 // A partitioned table is the table its rows are read from
                 // (the module's comment says why).
@@ -1040,8 +1202,8 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                     ("relhasoids", flag(false)),
                     ("relispopulated", flag(true)),
                     ("relreplident", s("d")),
-                    ("relrowsecurity", flag(false)),
-                    ("relforcerowsecurity", flag(false)),
+                    ("relrowsecurity", flag(rel.rls.0)),
+                    ("relforcerowsecurity", flag(rel.rls.1)),
                     ("relminmxid", s(0)),
                     ("tminmxid", s(0)),
                     ("reloptions", options),
@@ -1059,29 +1221,173 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
             }
         }
         Kind::Types => {
-            let mut enums: Vec<_> = dm.model.enums.iter().collect();
-            enums.sort_by_key(|e| e.oid());
-            for e in enums {
+            let types = &dm.model.types;
+            let mut listed: Vec<(i64, &str, &str)> = types
+                .enums
+                .iter()
+                .map(|e| (oid_of_type(&e.name), e.name.as_str(), "e"))
+                .chain(types.domains.iter().map(|d| (oid_of_type(&d.name), d.name.as_str(), "d")))
+                .collect();
+            listed.sort_unstable();
+            for (oid, name, typtype) in listed {
                 rows.push(vec![
                     ("tableoid", s(PG_TYPE)),
-                    ("oid", s(e.oid())),
-                    ("typname", s(&e.name)),
+                    ("oid", s(oid)),
+                    ("typname", s(name)),
                     ("typnamespace", s(catalog_model::NS_PUBLIC)),
                     ("typacl", None),
                     ("acldefault", None),
                     ("typowner", s(catalog_model::BOOTSTRAP_ROLE)),
                     ("typelem", s(0)),
                     ("typrelid", s(0)),
-                    ("typarray", s(e.oid() + 1)),
+                    ("typarray", s(oid + 1)),
                     ("typrelkind", s(" ")),
-                    ("typtype", s("e")),
+                    ("typtype", s(typtype)),
                     ("typisdefined", flag(true)),
                     ("isarray", flag(false)),
                 ]);
             }
         }
+        Kind::Domain(oid) => {
+            if let Some(d) = dm.domain(*oid) {
+                let (base, typmod) = dm.model.types.base_of(d);
+                let default = d.default.as_deref().map(|e| qualify_routines(&pg_default(e), &function_names(&dm.model)));
+                rows.push(vec![
+                    ("typnotnull", flag(d.not_null)),
+                    ("typdefn", s(known_type(dm, base, Some(typmod)).unwrap_or_else(|| d.base.clone()))),
+                    ("typdefaultbin", default.clone()),
+                    ("typdefault", default),
+                    ("typcollation", s(0)),
+                ]);
+            }
+        }
+        Kind::DomainChecks(oid) => {
+            if let Some(d) = dm.domain(*oid) {
+                let mut checks: Vec<&(String, String)> = d.checks.iter().collect();
+                checks.sort();
+                let functions = function_names(&dm.model);
+                for (name, expression) in checks {
+                    rows.push(vec![
+                        ("tableoid", s(PG_CONSTRAINT)),
+                        ("oid", s(catalog_model::domain_constraint_oid(&d.name, name))),
+                        ("conname", s(name)),
+                        // One pair of parentheses: a second would be kept
+                        // as part of the check, one more at each restore.
+                        ("consrc", s(format!("CHECK ({})", qualify_routines(expression.trim(), &functions)))),
+                        ("convalidated", flag(true)),
+                        ("contype", s("c")),
+                    ]);
+                }
+            }
+        }
+        Kind::TypeName(oid) => {
+            rows.push(vec![("format_type", known_type(dm, *oid, None).or_else(|| s("???")))]);
+        }
+        Kind::Functions => {
+            let mut procs: Vec<_> = dm.model.procs.iter().collect();
+            procs.sort_by_key(|p| p.oid);
+            for p in procs {
+                rows.push(vec![
+                    ("tableoid", s(PG_PROC)),
+                    ("oid", s(p.oid)),
+                    ("proname", s(&p.name)),
+                    ("prolang", s(p.language_oid())),
+                    ("pronargs", s(p.arg_oids.len())),
+                    ("proargtypes", s(p.arg_oids.iter().map(i64::to_string).collect::<Vec<_>>().join(" "))),
+                    ("prorettype", s(p.result_oid)),
+                    // Its grants are among `not_dumped`, with every other.
+                    ("proacl", None),
+                    ("acldefault", None),
+                    ("pronamespace", s(catalog_model::NS_PUBLIC)),
+                    ("proowner", s(p.owner)),
+                ]);
+            }
+        }
+        Kind::Function(oid) => {
+            if let Some(p) = dm.model.procs.iter().find(|p| p.oid == *oid) {
+                let arguments = s(routine_arguments(dm, p));
+                rows.push(vec![
+                    ("proretset", flag(p.returns_set)),
+                    ("prosrc", s(&p.body)),
+                    ("probin", None),
+                    ("provolatile", s(p.volatility)),
+                    ("proisstrict", flag(p.strict)),
+                    ("prosecdef", flag(p.definer)),
+                    ("lanname", s(p.language.to_ascii_lowercase())),
+                    ("proconfig", None),
+                    ("procost", s(100)),
+                    ("prorows", s(if p.returns_set { 1000 } else { 0 })),
+                    ("funcargs", arguments.clone()),
+                    ("funciargs", arguments),
+                    ("funcresult", if p.kind == "p" { None } else { s(routine_result(dm, p)) }),
+                    ("proleakproof", flag(false)),
+                    ("protrftypes", None),
+                    ("proparallel", s("u")),
+                    ("prokind", s(p.kind)),
+                    ("prosupport", s("-")),
+                    // NULL: the body is `prosrc`, a string.
+                    ("prosqlbody", None),
+                ]);
+            }
+        }
+        Kind::Triggers => {
+            for rel in listed(dm, &listed_oids(sql)) {
+                let mut triggers: Vec<_> = dm.model.triggers.iter().filter(|t| t.table.eq_ignore_ascii_case(&rel.name)).collect();
+                triggers.sort_by(|a, b| a.name.cmp(&b.name));
+                for t in triggers {
+                    rows.push(vec![
+                        ("tgrelid", s(rel.oid)),
+                        ("tgname", s(&t.name)),
+                        ("tgdef", s(catalog_model::trigger_definition(t, false, true))),
+                        ("tgenabled", s("O")),
+                        ("tableoid", s(PG_TRIGGER)),
+                        ("oid", s(catalog_model::trigger_oid(&t.table, &t.name))),
+                        ("tgispartition", flag(false)),
+                    ]);
+                }
+            }
+        }
+        Kind::Policies => {
+            let names: Vec<String> = dm.model.rels.iter().map(|r| r.name.clone()).collect();
+            let functions = function_names(&dm.model);
+            let written = |e: &String| qualify_routines(&qualify_relations(e, &names), &functions);
+            for rel in listed(dm, &listed_oids(sql)) {
+                let mut policies: Vec<_> = dm.model.policies.iter().filter(|p| p.table.eq_ignore_ascii_case(&rel.name)).collect();
+                policies.sort_by(|a, b| a.name.cmp(&b.name));
+                for p in policies {
+                    // NULL for PUBLIC, which `pg_dump` then leaves out.
+                    let to_all = p.roles.is_empty() || p.roles.iter().any(|r| r.eq_ignore_ascii_case("public"));
+                    let roles: Vec<String> = p
+                        .roles
+                        .iter()
+                        .map(|r| match r.to_ascii_lowercase().as_str() {
+                            "current_user" | "current_role" | "session_user" => r.clone(),
+                            _ => ident(r),
+                        })
+                        .collect();
+                    let command = match p.command.as_str() {
+                        "SELECT" => "r",
+                        "INSERT" => "a",
+                        "UPDATE" => "w",
+                        "DELETE" => "d",
+                        _ => "*",
+                    };
+                    rows.push(vec![
+                        ("oid", s(catalog_model::policy_oid(&p.table, &p.name))),
+                        ("tableoid", s(PG_POLICY)),
+                        ("polrelid", s(rel.oid)),
+                        ("polname", s(&p.name)),
+                        ("polcmd", s(command)),
+                        ("polpermissive", flag(p.permissive)),
+                        ("polroles", if to_all { None } else { s(roles.join(", ")) }),
+                        ("polqual", p.using.as_ref().and_then(|e| s(written(e)))),
+                        ("polwithcheck", p.check.as_ref().and_then(|e| s(written(e)))),
+                    ]);
+                }
+            }
+        }
         Kind::EnumLabels(oid) => {
-            if let Some(e) = dm.model.enums.iter().find(|e| e.oid() == *oid) {
+            if let Some(e) = dm.model.types.enums.iter().find(|e| e.oid() == *oid) {
                 for label in &e.labels {
                     rows.push(vec![
                         ("oid", s(catalog_model::oid_of(&format!("{}.{label}", e.name)))),
@@ -1237,6 +1543,31 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                     }
                 }
             }
+            // A type or a function another needs made first: a domain over an
+            // enum, a check that calls a function, a function's own types.
+            let own_type = |oid: i64| dm.user_type(oid).map(|(name, _)| oid_of_type(name));
+            for d in &dm.model.types.domains {
+                let oid = oid_of_type(&d.name);
+                if let Some(base) = own_type(dm.model.types.base_of(d).0) {
+                    deps.push((PG_TYPE, oid, PG_TYPE, base, "n"));
+                }
+                for expression in d.checks.iter().map(|(_, e)| e).chain(&d.default) {
+                    for p in dm.model.procs.iter().filter(|p| names_call(expression, &p.name)) {
+                        deps.push((PG_TYPE, oid, PG_PROC, p.oid, "n"));
+                    }
+                }
+            }
+            for p in &dm.model.procs {
+                let columns = p.table_columns.iter().map(|(_, oid)| *oid);
+                for ty in p.arg_oids.iter().copied().chain([p.result_oid]).chain(columns).filter_map(own_type) {
+                    deps.push((PG_PROC, p.oid, PG_TYPE, ty, "n"));
+                }
+            }
+            for rel in &dm.model.rels {
+                for ty in rel.columns.iter().filter_map(|c| own_type(c.type_oid)) {
+                    deps.push((PG_CLASS, rel.oid, PG_TYPE, ty, "n"));
+                }
+            }
             for seq in &dm.sequences {
                 if let Some((table, _, identity)) = seq.owner {
                     deps.push((PG_CLASS, seq.oid, PG_CLASS, table, if identity { "i" } else { "a" }));
@@ -1324,15 +1655,20 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
             ]);
         }
         Kind::Descriptions => {
-            // `public`'s comment as `initdb` sets it, which `pg_dump` leaves
-            // out of a dump; with none, it writes `COMMENT ON SCHEMA public
-            // IS ''` to clear the target's.
-            rows.push(vec![
-                ("description", s("standard public schema")),
-                ("classoid", s(PG_NAMESPACE)),
-                ("objoid", s(catalog_model::NS_PUBLIC)),
-                ("objsubid", s(0)),
-            ]);
+            // Sorted, as `pg_dump` searches them: by class, then object.
+            // `public`'s is among them as `initdb` sets it, which `pg_dump`
+            // leaves out of a dump; with none, it would write `COMMENT ON
+            // SCHEMA public IS ''` to clear the target's.
+            let mut comments: Vec<&(i64, i64, i32, String)> = dm.model.descriptions.iter().collect();
+            comments.sort_by_key(|c| (c.1, c.0, c.2));
+            for (object, class, column, text) in comments {
+                rows.push(vec![
+                    ("description", Some(text.clone())),
+                    ("classoid", s(class)),
+                    ("objoid", s(object)),
+                    ("objsubid", s(column)),
+                ]);
+            }
         }
         Kind::Inherits => {
             let mut pairs: Vec<(i64, i64)> = dm.attached.iter().map(|(child, (parent, _))| (*child, *parent)).collect();
@@ -1533,6 +1869,30 @@ mod tests {
         );
     }
 
+    /// Catches an expression PostgreSQL cannot restore, with no schema in
+    /// its `search_path` to find the function in.
+    #[test]
+    fn calls_of_the_databases_functions_are_qualified() {
+        let functions = ["is_mail".to_string(), "Is Mail".to_string()];
+        let q = |sql: &str| qualify_routines(sql, &functions);
+        assert_eq!(q("is_mail(VALUE) AND length(VALUE) > 3"), "public.is_mail(VALUE) AND length(VALUE) > 3");
+        assert_eq!(q("NOT \"Is Mail\" (x)"), "NOT public.\"Is Mail\" (x)");
+        for same in ["public.is_mail(VALUE)", "x = 'is_mail(1)'", "is_mail > 1", "SELECT 1 FROM t AS is_mail(a)"] {
+            assert_eq!(q(same), same);
+        }
+    }
+
+    #[test]
+    fn a_domain_waits_for_the_functions_its_check_calls() {
+        assert!(names_call("is_mail(VALUE)", "is_mail"));
+        assert!(names_call("NOT public.\"Is Mail\" (VALUE)", "Is Mail"));
+        assert!(!names_call("VALUE > 1", "is_mail"));
+        // A longer name, and a word that is no call.
+        assert!(!names_call("not_is_mail(VALUE)", "is_mail"));
+        assert!(!names_call("is_mail2(VALUE)", "is_mail"));
+        assert!(!names_call("VALUE = is_mail", "is_mail"));
+    }
+
     #[test]
     fn foreign_keys_reference_qualified_tables() {
         assert_eq!(
@@ -1565,7 +1925,13 @@ mod tests {
             ("SELECT classid, objid, refobjid FROM pg_depend WHERE refclassid = 'pg_extension'::regclass AND deptype = 'e' ORDER BY 3", Kind::Empty),
             ("SELECT n.tableoid, n.oid, n.nspname, n.nspowner, n.nspacl, acldefault('n', n.nspowner) AS acldefault FROM pg_namespace n", Kind::Namespaces),
             ("SELECT c.tableoid, c.oid, c.relname, c.relnamespace, c.relkind, c.relpersistence FROM pg_class c\nLEFT JOIN pg_depend d ON (c.relkind = 'S')\nWHERE c.relkind IN ('r', 'S', 'v', 'c', 'm', 'f', 'p')\nORDER BY c.oid", Kind::Tables),
-            ("SELECT p.tableoid, p.oid, p.proname FROM pg_proc p LEFT JOIN pg_init_privs pip ON (p.oid = pip.objoid) WHERE p.prokind <> 'a'", Kind::Empty),
+            ("SELECT p.tableoid, p.oid, p.proname FROM pg_proc p LEFT JOIN pg_init_privs pip ON (p.oid = pip.objoid) WHERE p.prokind <> 'a'", Kind::Functions),
+            ("SELECT p.tableoid, p.oid, p.proname AS aggname, p.pronamespace AS aggnamespace FROM pg_proc p LEFT JOIN pg_init_privs pip ON (p.oid = pip.objoid) WHERE p.prokind = 'a'", Kind::Empty),
+            // `EXECUTE dumpFunc`, `getDomainConstraints` and `dumpDomain`.
+            ("SELECT\nproretset,\nprosrc,\nlanname\nFROM pg_catalog.pg_proc p, pg_catalog.pg_language l\nWHERE p.oid = CAST('17100' AS pg_catalog.oid) AND l.oid = p.prolang", Kind::Function(17100)),
+            ("SELECT tableoid, oid, conname, pg_catalog.pg_get_constraintdef(oid) AS consrc, convalidated, contype FROM pg_catalog.pg_constraint WHERE contypid = CAST('17200' AS pg_catalog.oid) AND contype IN ('c') ORDER BY conname", Kind::DomainChecks(17200)),
+            ("SELECT t.typnotnull, pg_catalog.format_type(t.typbasetype, t.typtypmod) AS typdefn, t.typdefault FROM pg_catalog.pg_type t LEFT JOIN pg_catalog.pg_type u ON (t.typbasetype = u.oid) WHERE t.oid = CAST('17200' AS pg_catalog.oid)", Kind::Domain(17200)),
+            ("SELECT pg_catalog.format_type('1700'::pg_catalog.oid, NULL)", Kind::TypeName(1700)),
             ("SELECT tableoid, oid, typname, typnamespace, typacl, CASE WHEN typrelid = 0 THEN ' '::\"char\" ELSE (SELECT relkind FROM pg_class WHERE oid = typrelid) END AS typrelkind, typtype FROM pg_type", Kind::Types),
             ("SELECT tableoid, oid, amname, amtype, amhandler::pg_catalog.regproc AS amhandler FROM pg_am", Kind::Empty),
             ("SELECT inhrelid, inhparent FROM pg_inherits", Kind::Inherits),
@@ -1577,7 +1943,9 @@ mod tests {
             ("SELECT partrelid FROM pg_partitioned_table WHERE\n(SELECT c.oid FROM pg_opclass c JOIN pg_am a ON c.opcmethod = a.oid\nWHERE opcname = 'enum_ops') = ANY(partclass)", Kind::Empty),
             ("SELECT t.tableoid, t.oid, i.indrelid FROM unnest('{16391}'::pg_catalog.oid[]) AS src(tbloid)\nJOIN pg_catalog.pg_index i ON (src.tbloid = i.indrelid) JOIN pg_catalog.pg_class t ON (t.oid = i.indexrelid)", Kind::Indexes),
             ("SELECT c.tableoid, c.oid, conrelid, conname, confrelid, conindid, pg_catalog.pg_get_constraintdef(c.oid) AS condef\nFROM unnest('{16389}'::pg_catalog.oid[]) AS src(tbloid)\nJOIN pg_catalog.pg_constraint c ON (src.tbloid = c.conrelid)\nWHERE contype = 'f' AND conparentid = 0 ORDER BY conrelid, conname", Kind::ForeignKeys),
-            ("SELECT t.tgrelid, t.tgname FROM unnest('{16391}'::pg_catalog.oid[]) AS src(tbloid)\nJOIN pg_catalog.pg_trigger t ON (src.tbloid = t.tgrelid)", Kind::Empty),
+            ("SELECT t.tgrelid, t.tgname FROM unnest('{16391}'::pg_catalog.oid[]) AS src(tbloid)\nJOIN pg_catalog.pg_trigger t ON (src.tbloid = t.tgrelid)", Kind::Triggers),
+            // `getPolicies`.
+            ("SELECT pol.oid, pol.tableoid, pol.polrelid, pol.polname, pol.polcmd, pol.polpermissive, CASE WHEN pol.polroles = '{0}' THEN NULL ELSE    pg_catalog.array_to_string(ARRAY(SELECT pg_catalog.quote_ident(rolname) from pg_catalog.pg_roles WHERE oid = ANY(pol.polroles)), ', ') END AS polroles FROM unnest('{16391}'::pg_catalog.oid[]) AS src(tbloid)\nJOIN pg_catalog.pg_policy pol ON (src.tbloid = pol.polrelid)", Kind::Policies),
             ("SELECT classid, objid, refclassid, refobjid, deptype FROM pg_depend WHERE deptype != 'p' AND deptype != 'e'\nUNION ALL\nSELECT 'pg_opfamily'::regclass AS classid FROM pg_depend d, pg_amop o", Kind::Dependencies),
             ("SELECT DISTINCT attrelid FROM pg_attribute WHERE attacl IS NOT NULL", Kind::Empty),
             ("SELECT description, classoid, objoid, objsubid FROM pg_catalog.pg_description ORDER BY classoid, objoid, objsubid", Kind::Descriptions),

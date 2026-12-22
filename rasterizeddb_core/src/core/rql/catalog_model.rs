@@ -27,6 +27,12 @@ use crate::core::database::relation::Relation;
 use crate::core::db_type::DbType;
 use crate::core::row::schema::{SchemaField, TableSchema};
 
+mod objects;
+mod relations;
+
+pub(crate) use objects::{Described, ProcRow, UserTypes, trigger_definition, typed_columns, view_columns};
+pub(crate) use relations::{information_schema_names, names as tool_relations};
+
 /// `pg_catalog`'s oid.
 pub const NS_CATALOG: i64 = 11;
 /// `public`'s oid.
@@ -53,6 +59,12 @@ pub(crate) enum V {
     /// An array of text (`text[]`): `pg_class.reloptions`.
     TA(Vec<String>),
     N,
+}
+
+/// `values` as an array, NULL for none of them, as PostgreSQL lists an ACL
+/// or an option list that was never set.
+fn array_or_null(values: Vec<String>) -> V {
+    if values.is_empty() { V::N } else { V::TA(values) }
 }
 
 fn t(s: impl Into<String>) -> V {
@@ -95,6 +107,8 @@ fn sql_type(ty: &DbType) -> &'static str {
         DbType::I16 => "SMALLINT",
         DbType::BOOL => "BOOLEAN",
         DbType::F64 => "DOUBLE PRECISION",
+        // An `oid[]`: an oid is a BIGINT here (`DbType::I64`'s code).
+        DbType::ARRAYOF(4) => "BIGINT[]",
         DbType::ARRAYOF(_) => "SMALLINT[]",
         DbType::ARRAY => "TEXT[]",
         DbType::DATETIME => "TIMESTAMPTZ",
@@ -243,6 +257,8 @@ const RANGES: &[(i64, i64, i64)] = &[
 const RECEIVE_FUNCTIONS: &[(i64, &str)] = &[
     (2400, "array_recv"),
     (2402, "record_recv"),
+    (2598, "domain_recv"),
+    (3532, "enum_recv"),
     (3836, "range_recv"),
     (4231, "multirange_recv"),
 ];
@@ -258,6 +274,53 @@ struct TypeRow {
     receive: i64,
     collation: i64,
     namespace: i64,
+    /// A domain's base type, its modifier, `NOT NULL` and default.
+    base: i64,
+    base_typmod: i64,
+    not_null: bool,
+    default: Option<String>,
+}
+
+impl Default for TypeRow {
+    fn default() -> Self {
+        TypeRow {
+            oid: 0,
+            name: String::new(),
+            len: -1,
+            typtype: 'b',
+            category: 'A',
+            elem: 0,
+            array: 0,
+            receive: 2400,
+            collation: 0,
+            namespace: NS_CATALOG,
+            base: 0,
+            base_typmod: -1,
+            not_null: false,
+            default: None,
+        }
+    }
+}
+
+/// A type's `typalign`, and a column's `attalign`, by its length.
+fn alignment(len: i64) -> &'static str {
+    match len {
+        8 => "d",
+        2 => "s",
+        1 => "c",
+        _ => "i",
+    }
+}
+
+/// The functions `pg_type.typmodin` and `typmodout` name for a type that
+/// takes a modifier; `-` for one that takes none.
+fn typmod_functions(name: &str) -> (String, String) {
+    match name {
+        "varchar" | "bpchar" | "numeric" | "bit" | "varbit" | "timestamp" | "timestamptz" | "time" | "timetz" | "interval" => {
+            (format!("{name}typmodin"), format!("{name}typmodout"))
+        }
+        _ => ("-".to_string(), "-".to_string()),
+    }
 }
 
 fn type_rows() -> Vec<TypeRow> {
@@ -279,31 +342,26 @@ fn type_rows() -> Vec<TypeRow> {
             array: b.5,
             receive,
             collation: b.6,
-            namespace: NS_CATALOG,
+            ..TypeRow::default()
         });
         if b.5 != 0 {
             out.push(TypeRow {
                 oid: b.5,
                 name: format!("_{}", b.1),
-                len: -1,
-                typtype: 'b',
-                category: 'A',
                 elem: b.0,
-                array: 0,
-                receive: 2400,
                 collation: b.6,
-                namespace: NS_CATALOG,
+                ..TypeRow::default()
             });
         }
     }
     out
 }
 
-/// [`type_rows`] and an enum type's two (itself and its array) for each of
-/// `enums`, in `public`.
-fn type_rows_with(enums: &[crate::core::rql::user_types::EnumType]) -> Vec<TypeRow> {
+/// [`type_rows`] and the two of each enum type and domain (itself and its
+/// array), in `public`.
+fn type_rows_with(types: &UserTypes) -> Vec<TypeRow> {
     let mut out = type_rows();
-    for e in enums {
+    for e in &types.enums {
         let oid = e.oid();
         out.push(TypeRow {
             oid,
@@ -311,23 +369,44 @@ fn type_rows_with(enums: &[crate::core::rql::user_types::EnumType]) -> Vec<TypeR
             len: 4,
             typtype: 'e',
             category: 'E',
-            elem: 0,
             array: oid + 1,
             receive: 3532,
-            collation: 0,
             namespace: NS_PUBLIC,
+            ..TypeRow::default()
+        });
+        out.push(TypeRow { oid: oid + 1, name: format!("_{}", e.name), elem: oid, namespace: NS_PUBLIC, ..TypeRow::default() });
+    }
+    for d in &types.domains {
+        let oid = crate::core::rql::user_types::oid_of(&d.name);
+        let (base, base_typmod) = types.base_of(d);
+        // A domain's length, category and collation are its base type's.
+        let (len, category, collation) = out
+            .iter()
+            .find(|r| r.oid == base)
+            .map_or((-1, 'U', 0), |r| (r.len, r.category, r.collation));
+        out.push(TypeRow {
+            oid,
+            name: d.name.clone(),
+            len,
+            typtype: 'd',
+            category,
+            array: oid + 1,
+            receive: 2598,
+            collation,
+            namespace: NS_PUBLIC,
+            base,
+            base_typmod,
+            not_null: d.not_null,
+            default: d.default.clone(),
+            ..TypeRow::default()
         });
         out.push(TypeRow {
             oid: oid + 1,
-            name: format!("_{}", e.name),
-            len: -1,
-            typtype: 'b',
-            category: 'A',
+            name: format!("_{}", d.name),
             elem: oid,
-            array: 0,
-            receive: 2400,
-            collation: 0,
+            collation,
             namespace: NS_PUBLIC,
+            ..TypeRow::default()
         });
     }
     out
@@ -359,9 +438,20 @@ fn type_display(oid: i64) -> Option<String> {
         );
     }
     rows.iter()
-        .find(|b| b.5 == oid)
+        // A type with no array type has 0 there, which is no type.
+        .find(|b| b.5 != 0 && b.5 == oid)
         .and_then(|b| type_display(b.0))
         .map(|e| format!("{e}[]"))
+}
+
+/// The name of the enum or domain `oid` is, off the statement's model.
+/// Asked only for an oid in the range user types have, so naming a built-in
+/// type reads no model.
+fn user_type_display(oid: i64) -> Option<String> {
+    if !(900_000_000..1_000_000_000).contains(&oid) {
+        return None;
+    }
+    lookup()?.types.display(oid)
 }
 
 /// `format_type(oid, typmod)`: the type's SQL name with its modifier, as
@@ -369,7 +459,7 @@ fn type_display(oid: i64) -> Option<String> {
 /// `timestamp(3) without time zone`, `integer[]`). `None` for an oid that
 /// names no type, which PostgreSQL shows as `???`.
 pub fn format_type(oid: i64, typmod: Option<i64>) -> Option<String> {
-    let base = type_display(oid)?;
+    let base = type_display(oid).or_else(|| user_type_display(oid))?;
     let typmod = typmod.filter(|m| *m >= 0);
     let Some(m) = typmod else {
         return Some(base);
@@ -449,6 +539,12 @@ pub(crate) struct Constraint {
     /// parent's attnums into `foreign_keys` once the model is complete.
     pub foreign_columns: Vec<String>,
     pub definition: String,
+    /// A CHECK's expression in its own parentheses, which `conbin` holds and
+    /// `pg_get_expr` prints. It held the whole `CHECK (…)`, and the SQL a
+    /// tool built from it was no SQL.
+    pub expression: Option<String>,
+    /// `ON DELETE SET NULL (a)`: the columns it names.
+    pub delete_columns: Vec<i64>,
     /// A foreign key's `DEFERRABLE` / `INITIALLY DEFERRED`.
     pub deferral: crate::core::rql::foreign_key::Deferral,
 }
@@ -458,6 +554,8 @@ pub(crate) struct Constraint {
 pub(crate) const COLUMNAR_AM: i64 = 16_390;
 /// `pg_am.oid` of the `column_only` access method.
 pub(crate) const COLUMN_ONLY_AM: i64 = 16_391;
+/// `pg_am.oid` of the `hnsw` index method, a vector index's.
+const HNSW_AM: i64 = 16_392;
 
 /// A relation: a table (`r`), view (`v`), materialized view (`m`) or
 /// sequence (`S`).
@@ -688,8 +786,6 @@ fn default_acls(acl: &[crate::core::rql::privileges::AclRow], roles: &[RoleRow])
 /// Where `pg_auth_members` row oids start: above the fixed catalogue oids,
 /// below the hashed oids of user objects' usual range.
 const AUTH_MEMBERS_OID_BASE: i64 = 60_000;
-/// Where `pg_policy` row oids start.
-const POLICY_OID_BASE: i64 = 64_000;
 /// Where `pg_default_acl` row oids start.
 const DEFAULT_ACL_OID_BASE: i64 = 62_000;
 
@@ -702,21 +798,6 @@ pub(crate) struct MemberRow {
     pub admin: bool,
     pub inherit: bool,
     pub set: bool,
-}
-
-/// A user's function or procedure, as `pg_proc` lists it.
-#[derive(Debug, Clone)]
-pub(crate) struct ProcRow {
-    pub oid: i64,
-    pub name: String,
-    pub kind: &'static str,
-    pub result: String,
-    pub result_oid: i64,
-    pub arguments: String,
-    pub arg_oids: Vec<i64>,
-    pub returns_set: bool,
-    pub language: String,
-    pub body: String,
 }
 
 /// The PRIMARY KEY or UNIQUE constraint of `fk`'s referenced table whose
@@ -754,10 +835,23 @@ pub(crate) struct Model {
     /// object type letter, aclitems).
     pub default_acls: Vec<(i64, &'static str, Vec<String>)>,
     pub procs: Vec<ProcRow>,
-    /// The enum types (`user_types`).
-    pub enums: Vec<crate::core::rql::user_types::EnumType>,
+    /// The enum types and the domains.
+    pub types: UserTypes,
+    pub triggers: Vec<crate::core::rql::triggers::TriggerDef>,
+    pub sequences: Vec<crate::core::rql::catalog_views::SequenceRow>,
+    /// Each view with the relations its query reads
+    /// (`information_schema.view_table_usage`), lowercased.
+    pub view_reads: Vec<(String, Vec<String>)>,
     /// `pg_description`: (objoid, classoid, objsubid, description).
     pub descriptions: Vec<(i64, i64, i32, String)>,
+    /// `pg_shdescription`: (objoid, classoid, description).
+    pub shared_descriptions: Vec<(i64, i64, String)>,
+    /// The privileges the model was read with, for what a view of
+    /// `information_schema` shows only to some.
+    pub acl: Vec<crate::core::rql::privileges::AclRow>,
+    /// The role it was built for; `None` for a superuser and for the engine
+    /// itself, who see everything.
+    pub viewer: Option<String>,
     /// Publications, as `pg_publication` lists them.
     pub publications: Vec<crate::core::rql::publications::Publication>,
     /// `public`'s owner (an oid) and `nspacl`
@@ -781,6 +875,61 @@ impl Model {
             .find_map(|r| r.constraints.iter().find(|c| c.oid == oid))
     }
 
+    /// Each domain's checks: the domain's name and oid, the check's name and
+    /// its expression over `VALUE`.
+    pub(crate) fn domain_checks(&self) -> impl Iterator<Item = (&str, i64, &str, &str)> {
+        self.types.domains.iter().flat_map(|d| {
+            let oid = crate::core::rql::user_types::oid_of(&d.name);
+            d.checks.iter().map(move |(name, expression)| (d.name.as_str(), oid, name.as_str(), expression.as_str()))
+        })
+    }
+
+    /// Whether `information_schema` shows the viewer what only the owner of
+    /// the object kept under `key` sees.
+    fn owned_by_viewer(&self, key: &str) -> bool {
+        self.viewer.as_deref().is_none_or(|who| crate::core::rql::privileges::owns(&self.acl, who, key))
+    }
+
+    /// Whether the viewer may call the routine, which is what lists it.
+    fn callable_by_viewer(&self, key: &str) -> bool {
+        self.viewer.as_deref().is_none_or(|who| crate::core::rql::privileges::may_execute(&self.acl, who, key))
+    }
+
+    /// Whether the viewer owns `table` or holds a privilege on it past
+    /// SELECT: who `information_schema.triggers` lists its triggers to.
+    fn writable_by_viewer(&self, table: &str) -> bool {
+        self.viewer.as_deref().is_none_or(|who| {
+            crate::core::rql::privileges::owns(&self.acl, who, table)
+                || ["INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"]
+                    .iter()
+                    .any(|p| crate::core::rql::privileges::allows(&self.acl, who, table, p))
+        })
+    }
+
+    /// `pg_attribute.attacl`: the grants on one column, as aclitems.
+    fn column_acl(&self, table: &str, column: &str) -> Vec<String> {
+        let mut out: Vec<((&str, &str), String)> = Vec::new();
+        for a in self.acl.iter().filter(|a| a.relation == table) {
+            let Some((privilege, on)) = a.privilege.split_once(':') else { continue };
+            let Some(letter) = acl_letter(privilege).filter(|_| on == column) else { continue };
+            let who = (a.grantee.as_str(), a.grantor.as_str());
+            let at = out.iter().position(|(k, _)| *k == who).unwrap_or_else(|| {
+                out.push((who, String::new()));
+                out.len() - 1
+            });
+            out[at].1.push(letter);
+            if a.grantable {
+                out[at].1.push('*');
+            }
+        }
+        out.into_iter()
+            .map(|((grantee, grantor), letters)| {
+                let grantee = if grantee == "public" { String::new() } else { acl_name(grantee) };
+                format!("{grantee}={letters}/{}", acl_name(grantor))
+            })
+            .collect()
+    }
+
     /// The relation an oid names, a table's or an index's.
     pub fn relation_name(&self, oid: i64) -> Option<String> {
         self.rels
@@ -798,7 +947,6 @@ impl Model {
     }
 }
 
-/// The oid a name has, as every catalogue view gives it.
 /// A publication's oid.
 pub fn publication_oid(name: &str) -> i64 {
     oid_of(&format!("publication:{name}"))
@@ -838,6 +986,19 @@ pub fn catalogue_relation_oid(name: &str) -> Option<i64> {
         "pg_init_privs" => 3394,
         "pg_foreign_table" => 3118,
         "pg_event_trigger" => 3466,
+        "pg_shdescription" => 2396,
+        "pg_opclass" => 2616,
+        "pg_opfamily" => 2753,
+        "pg_conversion" => 2607,
+        "pg_ts_parser" => 3601,
+        "pg_ts_dict" => 3600,
+        "pg_ts_template" => 3764,
+        "pg_foreign_data_wrapper" => 2328,
+        "pg_foreign_server" => 1417,
+        "pg_statistic_ext" => 3381,
+        "pg_transform" => 3576,
+        "pg_subscription" => 6100,
+        "pg_largeobject" => 2613,
         _ => return None,
     })
 }
@@ -867,6 +1028,73 @@ pub(crate) async fn index_names(database: &Arc<Database>, tx: Option<crate::core
 /// The oid of an index of `table`.
 pub fn index_oid(table: &str, index: &str) -> i64 {
     oid_of(&format!("{table}.{index}"))
+}
+
+/// The oid of a constraint of `table` in `pg_constraint`.
+pub(crate) fn constraint_oid(table: &str, name: &str) -> i64 {
+    oid_of(&format!("{table}.{name}.con"))
+}
+
+/// The oid of a domain's check there. A domain may have a table's name.
+pub(crate) fn domain_constraint_oid(domain: &str, name: &str) -> i64 {
+    oid_of(&format!("{domain}.{name}.domcon"))
+}
+
+/// The oid of a trigger of `table` in `pg_trigger`.
+pub(crate) fn trigger_oid(table: &str, name: &str) -> i64 {
+    oid_of(&format!("{table}.{name}.trg"))
+}
+
+/// The oid of a policy of `table` in `pg_policy`: its own while it exists.
+/// It was its place in the list, and another policy's CREATE moved it.
+pub(crate) fn policy_oid(table: &str, name: &str) -> i64 {
+    oid_of(&format!("{table}.{name}.pol"))
+}
+
+/// The oid of a routine in `pg_proc`, by its name and argument types.
+pub(crate) fn routine_oid(name: &str, args: &[String]) -> i64 {
+    oid_of(&format!("{name}({})", args.join(",")))
+}
+
+/// Whether a check is the one that keeps a column to its enum or domain
+/// type: part of the column's type, which no catalogue lists.
+pub(crate) fn is_type_check(name: &str) -> bool {
+    name.starts_with(crate::core::rql::user_types::CONSTRAINT_PREFIX) || name.starts_with(crate::core::rql::domains::CONSTRAINT_PREFIX)
+}
+
+/// Every index a client can name, with its table, as `pg_class` lists them:
+/// what `'i'::regclass` and `COMMENT ON INDEX i` look a name up in. Reads
+/// schemas alone, no table's size.
+pub(crate) async fn table_index_names(
+    database: &Arc<Database>,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
+) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for table in database.relation_names() {
+        if crate::core::rql::catalog_views::is_internal(&table) {
+            continue;
+        }
+        let listed = table_parts(database, &table).map(|(_, indexes, _)| indexes).unwrap_or_default().into_iter().map(|i| i.name);
+        let defined = database
+            .relation(&table)
+            .and_then(|r| crate::core::rql::catalog_views::index_definitions(&table, &r).ok())
+            .unwrap_or_default();
+        for index in listed.chain(defined.into_iter().map(|(name, _)| name)) {
+            if !out.iter().any(|(t, i)| *t == table && *i == index) {
+                out.push((table.clone(), index));
+            }
+        }
+    }
+    for d in Box::pin(crate::core::rql::declared_indexes::load(database, tx)).await {
+        out.push((d.table, d.name));
+    }
+    out
+}
+
+/// Each role's oid in `pg_roles` with its name.
+pub(crate) async fn role_oids(database: &Arc<Database>) -> Vec<(i64, String)> {
+    let acl = Box::pin(crate::core::rql::privileges::load_shared(database, None)).await.unwrap_or_default();
+    roles(database, &acl).await.into_iter().map(|r| (r.oid, r.name)).collect()
 }
 
 /// A column's type oid, modifier and storage length.
@@ -935,7 +1163,6 @@ fn collation_of(type_oid: i64) -> i64 {
     }
 }
 
-/// A table's live columns in order, numbered from one.
 /// What [`column_origins`] reads of a column: its number, name and declared
 /// type, as [`table_columns`] gives them.
 #[derive(Debug, Clone, PartialEq)]
@@ -1079,7 +1306,33 @@ pub(crate) fn column_types(database: &Database, name: &str) -> Option<Vec<(Strin
 /// overall for a statement whose items cannot be read so (a UNION, a derived
 /// table, a view or a relation this database has not).
 pub(crate) fn column_origins(database: &Database, sql: &str) -> Option<Vec<Option<ColumnOrigin>>> {
+    origins_over(sql, &|name| {
+        let relation = database.relation(name)?;
+        Some((oid_of(name), origin_columns(&relation.schema())))
+    })
+}
+
+/// [`column_origins`] over the relations `columns_of` knows: a name's oid and
+/// its columns.
+///
+/// The text may come as the client wrote it. A quoted name's spaces are
+/// stood in for first, as the stored names have them (`sql_scan::
+/// spaced_identifiers`): `"Mixed Case"` was read as a table `Mixed` with the
+/// alias `Case`, and a grid over it was marked read-only. A leading `WITH`
+/// is passed over when the statement after it names none of its relations.
+fn origins_over(sql: &str, columns_of: &dyn Fn(&str) -> Option<(i64, Vec<OriginColumn>)>) -> Option<Vec<Option<ColumnOrigin>>> {
     use crate::core::rql::join::find_keyword;
+    let spaced = crate::core::sql_scan::spaced_identifiers(sql);
+    let sql = spaced.as_deref().unwrap_or(sql);
+    let with = if sql.trim_start().get(..4).is_some_and(|w| w.eq_ignore_ascii_case("WITH")) {
+        crate::core::rql::cte::split_with(sql).ok().flatten()
+    } else {
+        None
+    };
+    let (defined, sql) = match &with {
+        Some((defs, body)) => (defs.as_slice(), body.as_str()),
+        None => (&[][..], sql),
+    };
     let sql = sql.trim().trim_end_matches(';').trim_end();
     if !sql.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) || find_keyword(sql, "UNION", 0).is_some() {
         return None;
@@ -1101,9 +1354,11 @@ pub(crate) fn column_origins(database: &Database, sql: &str) -> Option<Vec<Optio
     // Each relation's columns, numbered as `pg_attribute` numbers them.
     let mut tables: Vec<(String, i64, Vec<OriginColumn>)> = Vec::with_capacity(relations.len());
     for r in &relations {
-        let relation = database.relation(&r.table)?;
-        let schema = relation.schema();
-        tables.push((r.label.clone(), oid_of(&r.table), origin_columns(&schema)));
+        if defined.iter().any(|d| d.name.eq_ignore_ascii_case(&r.table)) {
+            return None;
+        }
+        let (oid, columns) = columns_of(&r.table)?;
+        tables.push((r.label.clone(), oid, columns));
     }
     let origin = |oid: i64, c: &OriginColumn| ColumnOrigin {
         table_oid: oid as i32,
@@ -1308,7 +1563,7 @@ fn table_indexes(
             .any(|k| !k.is_deleted && k.from_index && k.name.eq_ignore_ascii_case(&index_name));
         if unique && predicate.is_none() && !made_as_index {
             constraints.push(Constraint {
-                oid: oid_of(&format!("{name}.{index_name}.con")),
+                oid: constraint_oid(name, &index_name),
                 name: index_name.clone(),
                 contype: if primary { "p" } else { "u" },
                 index: oid,
@@ -1324,6 +1579,8 @@ fn table_indexes(
                     if primary { "PRIMARY KEY" } else { "UNIQUE" },
                     column_list
                 ),
+                expression: None,
+                delete_columns: Vec::new(),
                 deferral: Default::default(),
             });
         }
@@ -1355,11 +1612,12 @@ fn table_indexes(
             primary: false,
             ready,
             keys: resolved.iter().map(|(a, _)| *a).collect(),
-            method: "gin",
+            method: decl.method.name(),
             definition: format!(
-                "CREATE INDEX {} ON public.{} USING gin ({}{})",
+                "CREATE INDEX {} ON public.{} USING {} ({}{})",
                 quote_ident(&decl.name),
                 quote_ident(name),
+                decl.method.name(),
                 resolved
                     .iter()
                     .map(|(_, n)| quote_ident(n))
@@ -1396,7 +1654,7 @@ fn table_indexes(
         }
         definition.push_str(fk.deferral.sql());
         constraints.push(Constraint {
-            oid: oid_of(&format!("{name}.{}.con", fk.name)),
+            oid: constraint_oid(name, &fk.name),
             name: fk.name.clone(),
             contype: "f",
             index: 0,
@@ -1411,16 +1669,18 @@ fn table_indexes(
             match_type: if fk.match_full { "f" } else { "s" },
             foreign_columns: fk.parent_columns.clone(),
             definition,
+            expression: None,
+            delete_columns: fk.on_delete_columns.iter().filter_map(|c| attnum_of(c)).collect(),
             deferral: fk.deferral,
         });
     }
     for check in schema.checks.iter().filter(|c| !c.is_deleted) {
         constraints.push(Constraint {
-            oid: oid_of(&format!("{name}.{}.con", check.name)),
+            oid: constraint_oid(name, &check.name),
             name: check.name.clone(),
             contype: "c",
             index: 0,
-            keys: Vec::new(),
+            keys: columns_read(&check.expression, columns),
             foreign_table: 0,
             foreign_keys: Vec::new(),
             on_update: "a",
@@ -1428,10 +1688,44 @@ fn table_indexes(
             match_type: " ",
             foreign_columns: Vec::new(),
             definition: format!("CHECK (({}))", check.expression.trim()),
+            expression: Some(format!("({})", check.expression.trim())),
+            delete_columns: Vec::new(),
             deferral: Default::default(),
         });
     }
     (indexes, constraints)
+}
+
+/// The columns a check's expression names, by number: its `conkey`.
+fn columns_read(expression: &str, columns: &[Column]) -> Vec<i64> {
+    use crate::core::sql_scan::{is_identifier_byte, quoted_end, skip_quoted};
+    let bytes = expression.as_bytes();
+    let mut out: Vec<i64> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let start = i;
+        let word = if bytes[i] == b'"' {
+            i = quoted_end(bytes, i, b'"').max(i + 1).min(bytes.len());
+            crate::core::rql::user_types::fold(&expression[start..i])
+        } else if let Some(end) = skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            continue;
+        } else if is_identifier_byte(bytes[i]) {
+            while i < bytes.len() && is_identifier_byte(bytes[i]) {
+                i += 1;
+            }
+            expression[start..i].to_ascii_lowercase()
+        } else {
+            i += 1;
+            continue;
+        };
+        if let Some(c) = columns.iter().find(|c| c.name.eq_ignore_ascii_case(&word))
+            && !out.contains(&c.attnum)
+        {
+            out.push(c.attnum);
+        }
+    }
+    out
 }
 
 /// The input a model is built from: what `catalog_views::build` has already
@@ -1439,7 +1733,7 @@ fn table_indexes(
 pub(crate) struct Gathered {
     pub tables: Vec<String>,
     pub views: Vec<crate::core::rql::views::ViewDef>,
-    pub sequences: Vec<String>,
+    pub sequences: Vec<crate::core::rql::catalog_views::SequenceRow>,
 }
 
 /// Builds the model of `database` as `tx` sees it.
@@ -1464,6 +1758,8 @@ pub(crate) async fn build_model(
             .and_then(|o| roles.iter().find(|r| r.name == o).map(|r| r.oid))
             .unwrap_or(BOOTSTRAP_ROLE)
     };
+    let types = UserTypes::load(database, tx).await;
+    let view_columns = Box::pin(view_columns(database, &gathered.views, &types)).await;
     let mut rels: Vec<Rel> = Vec::new();
     let materialized: Vec<&str> = gathered
         .views
@@ -1486,14 +1782,32 @@ pub(crate) async fn build_model(
             continue;
         };
         let schema = relation.schema();
-        let columns = table_columns(&schema);
-        let (indexes, constraints) = table_indexes(
-            name,
-            &schema,
-            &columns,
-            shared(&schema),
-            ready_of(&relation),
-        );
+        let mut columns = typed_columns(&schema, &types);
+        if let Some(view) = gathered.views.iter().find(|v| materialized.contains(&name) && v.name == name) {
+            objects::settle_materialized(database, view, &gathered.views, &view_columns, &types, &mut columns);
+        }
+        let ready = ready_of(&relation);
+        let (mut indexes, mut constraints) = table_indexes(name, &schema, &columns, shared(&schema), ready);
+        constraints.retain(|c| c.contype != "c" || !is_type_check(&c.name));
+        // Those keyed by no column of the table, a text search's document or
+        // a path of a JSON one: `pg_indexes` listed them and `pg_class` not.
+        for (index_name, definition) in crate::core::rql::catalog_views::index_definitions(name, &relation).unwrap_or_default() {
+            if indexes.iter().any(|i| i.name.eq_ignore_ascii_case(&index_name)) {
+                continue;
+            }
+            let method = ["hash", "gin", "hnsw"].into_iter().find(|m| definition.contains(&format!(" USING {m} (")));
+            indexes.push(Index {
+                oid: index_oid(name, &index_name),
+                name: index_name,
+                unique: false,
+                primary: false,
+                ready,
+                keys: vec![0],
+                method: method.unwrap_or("btree"),
+                definition,
+                predicate: None,
+            });
+        }
         let (bytes, tuples, index_bytes) = sizes.get(name).copied().unwrap_or((0, 0, 0));
         // A partitioned table is PostgreSQL's partitioned parent, relkind
         // 'p' with its `pg_partitioned_table` row. Its partitions are not
@@ -1607,32 +1921,7 @@ pub(crate) async fn build_model(
         .iter()
         .filter(|v| v.kind != crate::core::rql::views::ViewKind::Materialized)
     {
-        let select = format!("SELECT * FROM {}", quote_ident(&view.name));
-        let fields = match Box::pin(crate::pgwire::describe_query(database, &select)).await {
-            Ok(Some((fields, true))) => fields,
-            _ => Vec::new(),
-        };
-        let columns = fields
-            .iter()
-            .enumerate()
-            .map(|(i, (name, ty))| Column {
-                attnum: i as i64 + 1,
-                name: name.clone(),
-                type_oid: ty.pg_oid() as i64,
-                typmod: ty.pg_typmod() as i64,
-                len: BUILTIN_TYPES
-                    .iter()
-                    .find(|b| b.0 == ty.pg_oid() as i64)
-                    .map_or(-1, |b| b.2),
-                not_null: false,
-                default: None,
-                identity: "",
-                generated: "",
-                collation: collation_of(ty.pg_oid() as i64),
-                // A view stores nothing.
-                compression: String::new(),
-            })
-            .collect();
+        let columns = view_columns.iter().find(|(n, _)| *n == view.name).map(|(_, c)| c.clone()).unwrap_or_default();
         rels.push(Rel {
             acl: Vec::new(),
             rls: (false, false),
@@ -1658,7 +1947,7 @@ pub(crate) async fn build_model(
             tuples: 0,
         });
     }
-    for name in &gathered.sequences {
+    for name in gathered.sequences.iter().map(|s| &s.name) {
         rels.push(Rel {
             search: Vec::new(),
             columnar: false,
@@ -1679,11 +1968,11 @@ pub(crate) async fn build_model(
             tuples: 1,
         });
     }
-    let procs = procs(database, tx).await;
+    let procs = Box::pin(objects::procs(database, tx, &types, &acl, &roles)).await;
+    let triggers = Box::pin(crate::core::rql::triggers::load(database, None, tx)).await.unwrap_or_default();
     // Boxed: inline, the model future grew past what the Send check of a
     // caller that spawns it can follow.
     let policies = Box::pin(crate::core::rql::policies::load(database, None, tx)).await.unwrap_or_default();
-    let enums = crate::core::rql::user_types::load(database, None, tx).await.unwrap_or_default();
     // Grouped once, so each relation reads its own rows and not the whole
     // ACL (`aclitems` needs only those: the owner's row has the same key).
     let mut by_relation: HashMap<&str, Vec<crate::core::rql::privileges::AclRow>> = HashMap::new();
@@ -1767,6 +2056,8 @@ pub(crate) async fn build_model(
     };
     let comments = Box::pin(crate::core::rql::comments::load(database, tx)).await;
     let descriptions = crate::core::rql::comments::description_rows(database, &comments);
+    let role_names: Vec<(i64, String)> = roles.iter().map(|r| (r.oid, r.name.clone())).collect();
+    let shared_descriptions = crate::core::rql::comments::shared_description_rows(&comments, &role_names);
     let publications = Box::pin(crate::core::rql::publications::load(database, tx)).await.unwrap_or_default();
     let public_schema = {
         let (owner, items) = crate::core::rql::privileges::public_schema_acl(&acl);
@@ -1783,8 +2074,14 @@ pub(crate) async fn build_model(
         default_acls,
         policies,
         procs,
-        enums,
+        types,
+        triggers,
+        view_reads: gathered.views.iter().map(|v| (v.name.clone(), v.deps.clone())).collect(),
+        sequences: gathered.sequences,
         descriptions,
+        shared_descriptions,
+        viewer: crate::core::cancel::viewer().filter(|v| !v.superuser).map(|v| v.user),
+        acl,
         publications,
         public_schema,
         owned_sequences,
@@ -2005,55 +2302,6 @@ pub(crate) fn type_oid_by_name(name: &str) -> i64 {
         .map_or(0, |b| if array { b.5 } else { b.0 })
 }
 
-async fn procs(
-    database: &Arc<Database>,
-    tx: Option<crate::core::mvcc::transaction::TxId>,
-) -> Vec<ProcRow> {
-    let routines = crate::core::rql::functions::load(database, None, tx)
-        .await
-        .unwrap_or_default();
-    routines
-        .into_iter()
-        .map(|r| {
-            let arguments = r
-                .arg_names
-                .iter()
-                .zip(r.arg_types.iter())
-                .map(|(n, ty)| {
-                    if n.is_empty() {
-                        ty.clone()
-                    } else {
-                        format!("{n} {ty}")
-                    }
-                })
-                .collect::<Vec<_>>()
-                .join(", ");
-            let identity = r.arg_types.join(",");
-            let procedure = matches!(r.kind, crate::core::rql::functions::RoutineKind::Procedure);
-            ProcRow {
-                oid: oid_of(&format!("{}({identity})", r.name)),
-                name: r.name.clone(),
-                kind: if procedure { "p" } else { "f" },
-                result: if r.returns_set {
-                    format!("SETOF {}", r.return_type)
-                } else {
-                    r.return_type.clone()
-                },
-                result_oid: if procedure {
-                    0
-                } else {
-                    type_oid_by_name(&r.return_type)
-                },
-                arguments,
-                arg_oids: r.arg_types.iter().map(|t| type_oid_by_name(t)).collect(),
-                returns_set: r.returns_set,
-                language: r.language.clone(),
-                body: r.body.clone(),
-            }
-        })
-        .collect()
-}
-
 // ------------------------------------------------------------------ lookup
 
 /// The model each database's last catalogue statement built, for the
@@ -2090,11 +2338,30 @@ pub fn relation_bytes(oid: Option<i64>, name: Option<&str>) -> Option<i64> {
 /// A relation's (every file, its indexes' files), by oid or name.
 pub fn relation_sizes(oid: Option<i64>, name: Option<&str>) -> Option<(i64, i64)> {
     let model = lookup()?;
+    let name = name.map(relation_argument);
     model
         .rels
         .iter()
-        .find(|r| oid.is_some_and(|o| r.oid == o) || name.is_some_and(|n| r.name.eq_ignore_ascii_case(n)))
+        .find(|r| oid.is_some_and(|o| r.oid == o) || name.as_ref().is_some_and(|n| r.name.eq_ignore_ascii_case(n)))
         .map(|r| (r.bytes, r.index_bytes))
+}
+
+/// The relation a function's text argument names, read as `regclass` reads
+/// it (`public.t`, `"Mixed Case"`). The callers trim the outer quotes, which
+/// leaves `public"."Mixed Case`: read again with them back.
+fn relation_argument(text: &str) -> String {
+    [text.to_string(), format!("{text}\""), format!("\"{text}\"")]
+        .iter()
+        .find_map(|t| crate::core::rql::reg_casts::relation_name(t))
+        .unwrap_or_else(|| text.to_string())
+}
+
+/// The oid a name has in the statement's model, a table's or an index's.
+/// `None` when it names neither, or no model has been built.
+pub fn named_oid(name: &str) -> Option<i64> {
+    let model = lookup()?;
+    let relation = model.rels.iter().find(|r| r.name == name).map(|r| r.oid);
+    relation.or_else(|| model.rels.iter().find_map(|r| r.indexes.iter().find(|i| i.name == name).map(|i| i.oid)))
 }
 
 /// `pg_database_size(db)`: the files of every relation of the current
@@ -2126,6 +2393,31 @@ pub fn database_bytes(oid: Option<i64>, name: Option<&str>) -> Result<Option<i64
             None => format!("database with OID {} does not exist", oid.unwrap_or_default()),
         }),
     }
+}
+
+/// `pg_tablespace_size(tablespace)`, by oid or name. Every database is in
+/// `pg_default`, and nothing is in `pg_global`: this engine shares no
+/// catalogue between databases. All of them for a superuser; for anyone
+/// else the current one, the only one they may measure.
+pub fn tablespace_bytes(tablespace: &str) -> Result<Option<i64>, String> {
+    match tablespace.trim() {
+        "1664" | "pg_global" => Ok(Some(0)),
+        "1663" | "pg_default" => {
+            if !crate::core::cancel::viewer().is_some_and(|v| v.superuser) {
+                let Some(model) = lookup() else { return Ok(None) };
+                return database_bytes(None, Some(&model.database));
+            }
+            let sizes = DATABASE_SIZES.lock().unwrap_or_else(|e| e.into_inner());
+            Ok(Some(sizes.iter().map(|(_, bytes)| *bytes).sum()))
+        }
+        other if other.parse::<i64>().is_ok() => Ok(None),
+        other => Err(format!("tablespace \"{other}\" does not exist")),
+    }
+}
+
+/// `pg_stat_get_live_tuples(oid)`: 0 for an oid that names no table.
+pub fn live_tuples(oid: i64) -> i64 {
+    lookup().and_then(|m| m.rels.iter().find(|r| r.oid == oid).map(|r| r.tuples.max(0))).unwrap_or(0)
 }
 
 /// What the statement's `pg_database_size` reads: each database's bytes, as
@@ -2176,7 +2468,26 @@ pub fn index_definition(oid: i64, column: i64) -> Option<String> {
 
 /// `pg_get_constraintdef(oid)`.
 pub fn constraint_definition(oid: i64) -> Option<String> {
-    lookup()?.constraint(oid).map(|c| c.definition.clone())
+    let model = lookup()?;
+    if let Some(c) = model.constraint(oid) {
+        return Some(c.definition.clone());
+    }
+    model
+        .domain_checks()
+        .find(|(domain, _, name, _)| domain_constraint_oid(domain, name) == oid)
+        .map(|(_, _, _, expression)| format!("CHECK (({}))", expression.trim()))
+}
+
+/// `pg_get_triggerdef(oid[, pretty])`.
+pub fn trigger_definition_of(oid: i64, pretty: bool) -> Option<String> {
+    let model = lookup()?;
+    let trigger = model.triggers.iter().find(|t| trigger_oid(&t.table, &t.name) == oid)?;
+    Some(trigger_definition(trigger, pretty, false))
+}
+
+/// `pg_get_functiondef(oid)`; `None` for an oid that names no routine.
+pub fn function_definition(oid: i64) -> Option<String> {
+    lookup()?.procs.iter().find(|p| p.oid == oid).map(ProcRow::definition)
 }
 
 /// `pg_get_function_result(oid)`, `pg_get_function_arguments(oid)` and
@@ -2278,10 +2589,17 @@ pub(crate) const NEW_VIEWS: &[&str] = &[
     "referential_constraints",
 ];
 
+/// Whether [`rows_of`] builds `view`.
+pub(crate) fn is_new_view(view: &str) -> bool {
+    NEW_VIEWS.contains(&view) || relations::is_relation(view)
+}
+
 /// The columns of the relations this module builds, and of those
 /// `catalog_views` builds from the model.
 pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]> {
-    use DbType::{ARRAY, BOOL, DATETIME, I16, I32, I64, STRING};
+    use DbType::{ARRAY, BOOL, DATETIME, F64, I16, I32, I64, STRING};
+    // `oid[]`: `DbType::I64` is element code 4.
+    const OID_ARRAY: DbType = DbType::ARRAYOF(4);
     // `int2[]`: `DbType::I16` is element code 2.
     const INT2_ARRAY: DbType = DbType::ARRAYOF(2);
     Some(match view {
@@ -2325,6 +2643,12 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
             ("typndims", I32),
             ("typcollation", I64),
             ("typdefault", STRING),
+            ("typsubscript", STRING),
+            ("typmodin", STRING),
+            ("typmodout", STRING),
+            ("typanalyze", STRING),
+            ("typdefaultbin", STRING),
+            ("typacl", ARRAY),
         ],
         "pg_proc" => &[
             ("oid", I64),
@@ -2341,6 +2665,22 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
             ("prosrc", STRING),
             ("prosecdef", BOOL),
             ("proisstrict", BOOL),
+            ("procost", F64),
+            ("prorows", F64),
+            ("provariadic", I64),
+            ("prosupport", STRING),
+            ("proleakproof", BOOL),
+            ("proparallel", STRING),
+            ("pronargdefaults", I16),
+            ("proallargtypes", OID_ARRAY),
+            ("proargmodes", ARRAY),
+            ("proargnames", ARRAY),
+            ("proargdefaults", STRING),
+            ("protrftypes", OID_ARRAY),
+            ("probin", STRING),
+            ("prosqlbody", STRING),
+            ("proconfig", ARRAY),
+            ("proacl", ARRAY),
         ],
         "pg_range" => &[
             ("rngtypid", I64),
@@ -2381,6 +2721,12 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
             // compresses with (`zstd(9)`), empty for none.
             ("attstorage", STRING),
             ("attcompression", STRING),
+            ("attbyval", BOOL),
+            ("attalign", STRING),
+            ("attacl", ARRAY),
+            ("attoptions", ARRAY),
+            ("attfdwoptions", ARRAY),
+            ("attmissingval", STRING),
         ],
         "pg_attrdef" => &[
             ("oid", I64),
@@ -2505,6 +2851,11 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
             ("conkey", INT2_ARRAY),
             ("confkey", INT2_ARRAY),
             ("conbin", STRING),
+            ("conpfeqop", OID_ARRAY),
+            ("conppeqop", OID_ARRAY),
+            ("conffeqop", OID_ARRAY),
+            ("confdelsetcols", INT2_ARRAY),
+            ("conexclop", OID_ARRAY),
         ],
         "pg_am" => &[
             ("oid", I64),
@@ -2588,6 +2939,9 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
             ("collencoding", I32),
             ("collcollate", STRING),
             ("collctype", STRING),
+            ("colliculocale", STRING),
+            ("collicurules", STRING),
+            ("collversion", STRING),
         ],
         "pg_description" => &[
             ("objoid", I64),
@@ -2600,6 +2954,7 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
             ("spcname", STRING),
             ("spcowner", I64),
             ("spcacl", ARRAY),
+            ("spcoptions", ARRAY),
         ],
         "pg_policy" => &[
             ("oid", I64),
@@ -2619,6 +2974,8 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
             ("stxowner", I64),
             ("stxkind", ARRAY),
             ("stxstattarget", I32),
+            ("stxkeys", INT2_ARRAY),
+            ("stxexprs", STRING),
         ],
         "pg_publication" => &[
             ("oid", I64),
@@ -2656,12 +3013,26 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
             ("tgenabled", STRING),
             ("tgisinternal", BOOL),
             ("tgconstraint", I64),
+            ("tgconstrrelid", I64),
+            ("tgconstrindid", I64),
+            ("tgdeferrable", BOOL),
+            ("tginitdeferred", BOOL),
+            ("tgnargs", I16),
+            ("tgattr", INT2_ARRAY),
+            ("tgargs", STRING),
+            ("tgqual", STRING),
+            ("tgoldtable", STRING),
+            ("tgnewtable", STRING),
         ],
         "pg_rewrite" => &[
             ("oid", I64),
             ("rulename", STRING),
             ("ev_class", I64),
             ("ev_type", STRING),
+            ("ev_enabled", STRING),
+            ("is_instead", BOOL),
+            ("ev_qual", STRING),
+            ("ev_action", STRING),
         ],
         "pg_depend" => &[
             ("classid", I64),
@@ -2679,6 +3050,8 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
             ("extnamespace", I64),
             ("extrelocatable", BOOL),
             ("extversion", STRING),
+            ("extconfig", OID_ARRAY),
+            ("extcondition", ARRAY),
         ],
         "pg_class" => &[
             ("oid", I64),
@@ -2711,6 +3084,10 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
             ("relacl", ARRAY),
             ("reloptions", ARRAY),
             ("relpartbound", STRING),
+            ("relfilenode", I64),
+            ("relrewrite", I64),
+            ("relfrozenxid", I64),
+            ("relminmxid", I64),
         ],
         "pg_index" => &[
             ("indexrelid", I64),
@@ -2758,7 +3135,7 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, DbType)]
             ("nspowner", I64),
             ("nspacl", ARRAY),
         ],
-        _ => return None,
+        _ => return relations::columns_of(view),
     })
 }
 
@@ -2768,6 +3145,7 @@ fn am_oid(method: &str) -> i64 {
         "gin" => 2742,
         "gist" => 783,
         "brin" => 3580,
+        "hnsw" => HNSW_AM,
         _ => 403,
     }
 }
@@ -2775,9 +3153,11 @@ fn am_oid(method: &str) -> i64 {
 /// The rows of a relation this module builds, `None` for one it does not.
 pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
     Some(match view {
-        "pg_type" => type_rows_with(&model.enums)
+        "pg_type" => type_rows_with(&model.types)
             .into_iter()
             .map(|r| {
+                let array = r.elem != 0 && r.name.starts_with('_');
+                let (modifier_in, modifier_out) = typmod_functions(&r.name);
                 vec![
                     V::I(r.oid),
                     t(&r.name),
@@ -2796,25 +3176,33 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     // An array type's are `array_in` / `array_out`, as in
                     // PostgreSQL: pgjdbc's type cache tells arrays by
                     // `typinput = 'array_in'::regproc`.
-                    t(if r.elem != 0 && r.name.starts_with('_') { "array_in".to_string() } else { format!("{}in", r.name) }),
-                    t(if r.elem != 0 && r.name.starts_with('_') { "array_out".to_string() } else { format!("{}out", r.name) }),
+                    t(match r.typtype {
+                        _ if array => "array_in".to_string(),
+                        'e' => "enum_in".to_string(),
+                        'd' => "domain_in".to_string(),
+                        _ => format!("{}in", r.name),
+                    }),
+                    t(match r.typtype {
+                        _ if array => "array_out".to_string(),
+                        'e' => "enum_out".to_string(),
+                        'd' => "domain_out".to_string(),
+                        _ => format!("{}out", r.name),
+                    }),
                     V::I(r.receive),
                     V::I(0),
-                    t(if r.len == 8 {
-                        "d"
-                    } else if r.len == 2 {
-                        "s"
-                    } else if r.len == 1 {
-                        "c"
-                    } else {
-                        "i"
-                    }),
+                    t(alignment(r.len)),
                     t(if r.len == -1 { "x" } else { "p" }),
-                    V::B(false),
-                    V::I(0),
-                    V::I(-1),
+                    V::B(r.not_null),
+                    V::I(r.base),
+                    V::I(r.base_typmod),
                     V::I(0),
                     V::I(r.collation),
+                    r.default.as_ref().map_or(V::N, t),
+                    t(if array { "array_subscript_handler" } else { "-" }),
+                    t(modifier_in),
+                    t(modifier_out),
+                    t(if array { "array_typanalyze" } else { "-" }),
+                    r.default.as_ref().map_or(V::N, t),
                     V::N,
                 ]
             })
@@ -2838,20 +3226,44 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         t(*name),
                         V::B(false),
                         V::B(true),
+                        V::I(1),
+                        V::I(0),
+                        V::I(0),
+                        t("-"),
+                        V::B(false),
+                        t("s"),
+                        V::I(0),
+                        V::N,
+                        V::N,
+                        V::N,
+                        V::N,
+                        V::N,
+                        V::N,
+                        V::N,
+                        V::N,
+                        V::N,
                     ]
                 })
                 .collect();
             for p in &model.procs {
+                // `proargnames` holds every parameter's name, or is NULL
+                // when none has one; `RETURNS TABLE` adds its columns, mode
+                // `t`, after the parameters.
+                let names: Vec<String> =
+                    p.arg_names.iter().cloned().chain(p.table_columns.iter().map(|(name, _)| name.clone())).collect();
+                let (types, modes) = if p.table_columns.is_empty() {
+                    (V::N, V::N)
+                } else {
+                    let types = p.arg_oids.iter().copied().chain(p.table_columns.iter().map(|(_, oid)| *oid)).collect();
+                    let modes = p.arg_oids.iter().map(|_| "i").chain(p.table_columns.iter().map(|_| "t"));
+                    (V::A(types), V::TA(modes.map(str::to_string).collect()))
+                };
                 rows.push(vec![
                     V::I(p.oid),
                     t(&p.name),
                     V::I(NS_PUBLIC),
-                    V::I(BOOTSTRAP_ROLE),
-                    V::I(if p.language.eq_ignore_ascii_case("plpgsql") {
-                        13_000
-                    } else {
-                        14
-                    }),
+                    V::I(p.owner),
+                    V::I(p.language_oid()),
                     t(p.kind),
                     V::I(p.result_oid),
                     V::B(p.returns_set),
@@ -2861,10 +3273,27 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         .map(i64::to_string)
                         .collect::<Vec<_>>()
                         .join(" ")),
-                    t("v"),
+                    t(p.volatility.to_string()),
                     t(&p.body),
+                    V::B(p.definer),
+                    V::B(p.strict),
+                    // PostgreSQL's defaults for a routine that names neither.
+                    V::I(100),
+                    V::I(if p.returns_set { 1000 } else { 0 }),
+                    V::I(0),
+                    t("-"),
                     V::B(false),
-                    V::B(false),
+                    t("u"),
+                    V::I(0),
+                    types,
+                    modes,
+                    if names.iter().all(String::is_empty) { V::N } else { V::TA(names) },
+                    V::N,
+                    V::N,
+                    V::N,
+                    V::N,
+                    V::N,
+                    array_or_null(p.acl.clone()),
                 ]);
             }
             rows
@@ -2884,6 +3313,8 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             })
             .collect(),
         "pg_attribute" => {
+            // Most databases have none, and each column would read the ACL.
+            let column_grants = model.acl.iter().any(|a| a.privilege.contains(':'));
             let mut rows = Vec::new();
             for rel in &model.rels {
                 for c in &rel.columns {
@@ -2894,7 +3325,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         V::I(c.len),
                         V::I(c.attnum),
                         V::I(c.typmod),
-                        V::I(i64::from(BUILTIN_TYPES.iter().any(|b| b.5 == c.type_oid))),
+                        V::I(i64::from(objects::is_array_type(c.type_oid))),
                         V::B(c.not_null),
                         V::B(c.default.is_some()),
                         V::B(false),
@@ -2907,6 +3338,12 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         V::I(-1),
                         t(if c.len > 0 { "p" } else { "x" }),
                         t(&c.compression),
+                        V::B(c.len > 0 && c.len <= 8),
+                        t(alignment(c.len)),
+                        if column_grants { array_or_null(model.column_acl(&rel.name, &c.name)) } else { V::N },
+                        V::N,
+                        V::N,
+                        V::N,
                     ]);
                 }
             }
@@ -3148,14 +3585,46 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         } else {
                             V::A(c.foreign_keys.clone())
                         },
-                        if c.contype == "c" {
-                            t(&c.definition)
-                        } else {
-                            V::N
-                        },
+                        c.expression.as_ref().map_or(V::N, t),
+                        V::N,
+                        V::N,
+                        V::N,
+                        if c.delete_columns.is_empty() { V::N } else { V::A(c.delete_columns.clone()) },
+                        V::N,
                     ]
                 })
             })
+            // A domain's checks: `contypid` names it, and no table.
+            .chain(model.domain_checks().map(|(domain, oid, name, expression)| {
+                vec![
+                    V::I(domain_constraint_oid(domain, name)),
+                    t(name),
+                    V::I(NS_PUBLIC),
+                    t("c"),
+                    V::B(false),
+                    V::B(false),
+                    V::B(true),
+                    V::I(0),
+                    V::I(oid),
+                    V::I(0),
+                    V::I(0),
+                    V::I(0),
+                    t(" "),
+                    t(" "),
+                    t(" "),
+                    V::B(true),
+                    V::I(0),
+                    V::B(false),
+                    V::N,
+                    V::N,
+                    t(format!("({})", expression.trim())),
+                    V::N,
+                    V::N,
+                    V::N,
+                    V::N,
+                    V::N,
+                ]
+            }))
             .collect(),
         "pg_am" => [
             (2, "heap", "heap_tableam_handler", "t"),
@@ -3165,6 +3634,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             (2742, "gin", "ginhandler", "i"),
             (4000, "spgist", "spghandler", "i"),
             (3580, "brin", "brinhandler", "i"),
+            (HNSW_AM, "hnsw", "hnswhandler", "i"),
             #[cfg(feature = "columnar")]
             (COLUMNAR_AM, "columnar", "columnar_tableam_handler", "t"),
             (COLUMN_ONLY_AM, "column_only", "column_only_tableam_handler", "t"),
@@ -3274,12 +3744,15 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     V::I(-1),
                     locale.clone(),
                     locale,
+                    V::N,
+                    V::N,
+                    V::N,
                 ]
             })
             .collect(),
         "pg_tablespace" => vec![
-            vec![V::I(1663), t("pg_default"), V::I(BOOTSTRAP_ROLE), V::N],
-            vec![V::I(1664), t("pg_global"), V::I(BOOTSTRAP_ROLE), V::N],
+            vec![V::I(1663), t("pg_default"), V::I(BOOTSTRAP_ROLE), V::N, V::N],
+            vec![V::I(1664), t("pg_global"), V::I(BOOTSTRAP_ROLE), V::N, V::N],
         ],
         "pg_namespace" => vec![
             vec![
@@ -3316,7 +3789,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     V::N,
                     V::B(!rel.indexes.is_empty()),
                     V::B(false),
-                    V::B(false),
+                    V::B(model.triggers.iter().any(|t| t.table == rel.name)),
                     V::B(rel.rls.0),
                 ]
             })
@@ -3345,7 +3818,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     V::I(rel.columns.len() as i64),
                     V::I(rel.constraints.iter().filter(|c| c.contype == "c").count() as i64),
                     V::B(false),
-                    V::B(false),
+                    V::B(model.triggers.iter().any(|t| t.table == rel.name)),
                     V::B(false),
                     V::B(rel.rls.0),
                     V::B(rel.rls.1),
@@ -3355,6 +3828,13 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     if rel.acl.is_empty() { V::N } else { V::TA(rel.acl.clone()) },
                     if rel.options.is_empty() { V::N } else { V::TA(rel.options.clone()) },
                     V::N,
+                    // A relation is named by its oid here, and keeps it; a
+                    // view has no file. No row is frozen, so there is no
+                    // frozen transaction: 0, PostgreSQL's invalid one.
+                    V::I(if rel.kind == "v" { 0 } else { rel.oid }),
+                    V::I(0),
+                    V::I(0),
+                    V::I(0),
                 ]);
                 for index in &rel.indexes {
                     rows.push(vec![
@@ -3388,6 +3868,10 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                         V::N,
                         V::N,
                         V::N,
+                        V::I(index.oid),
+                        V::I(0),
+                        V::I(0),
+                        V::I(0),
                     ]);
                 }
             }
@@ -3445,6 +3929,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
             })
             .collect(),
         "pg_enum" => model
+            .types
             .enums
             .iter()
             .flat_map(|e| {
@@ -3454,17 +3939,12 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                 })
             })
             .collect(),
-        // Nothing of these exists here: no comments, row-security policies,
-        // extended statistics, publications, rewrite rules, dependencies or
-        // extensions. Present so a query that joins them gets its answer
-        // rather than an error.
         // `polroles` as PostgreSQL prints the array of role oids, here
         // the names (`{public}` for PUBLIC); `polcmd` its letter.
         "pg_policy" => model
             .policies
             .iter()
-            .enumerate()
-            .map(|(i, p)| {
+            .map(|p| {
                 let relid = model.rels.iter().find(|r| r.name == p.table).map_or(0, |r| r.oid);
                 let cmd = match p.command.as_str() {
                     "SELECT" => "r",
@@ -3474,7 +3954,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                     _ => "*",
                 };
                 vec![
-                    V::I(POLICY_OID_BASE + i as i64),
+                    V::I(policy_oid(&p.table, &p.name)),
                     t(&p.name),
                     V::I(relid),
                     t(cmd),
@@ -3534,9 +4014,50 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                 tables.into_iter().map(move |table| vec![t(&p.name), t("public"), t(table), V::N, V::N])
             })
             .collect(),
+        // Each trigger a client made. A foreign key's own are not listed: the
+        // engine keeps it without any.
+        "pg_trigger" => model
+            .triggers
+            .iter()
+            .filter_map(|trigger| {
+                let rel = model.rels.iter().find(|r| r.name == trigger.table)?;
+                let columns = trigger
+                    .update_columns
+                    .iter()
+                    .filter_map(|n| rel.columns.iter().find(|c| c.name.eq_ignore_ascii_case(n)).map(|c| c.attnum))
+                    .collect();
+                // Each argument followed by a zero byte, as a `bytea` prints.
+                let mut args = String::from("\\x");
+                for arg in &trigger.args {
+                    for byte in arg.bytes().chain([0]) {
+                        args.push_str(&format!("{byte:02x}"));
+                    }
+                }
+                Some(vec![
+                    V::I(trigger_oid(&trigger.table, &trigger.name)),
+                    V::I(rel.oid),
+                    V::I(0),
+                    t(&trigger.name),
+                    V::I(routine_oid(&trigger.function, &[])),
+                    V::I(objects::trigger_type(trigger)),
+                    t("O"),
+                    V::B(false),
+                    V::I(0),
+                    V::I(0),
+                    V::I(0),
+                    V::B(false),
+                    V::B(false),
+                    V::I(trigger.args.len() as i64),
+                    V::A(columns),
+                    t(args),
+                    if trigger.when.is_empty() { V::N } else { t(format!("({})", trigger.when)) },
+                    V::N,
+                    V::N,
+                ])
+            })
+            .collect(),
         "pg_statistic_ext"
         | "pg_publication_namespace"
-        | "pg_trigger"
         | "pg_rewrite"
         | "pg_extension" => Vec::new(),
         // A column's sequence depends on its column: `a` for a SERIAL's
@@ -3556,7 +4077,7 @@ pub(crate) fn rows_of(view: &str, model: &Model) -> Option<Vec<Vec<V>>> {
                 ]
             })
             .collect(),
-        _ => return None,
+        _ => return relations::rows_of(view, model),
     })
 }
 
@@ -3595,8 +4116,22 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Catches a size function that looks its argument up as written.
+    #[test]
+    fn a_size_function_reads_a_qualified_or_quoted_name() {
+        assert_eq!(relation_argument("customers"), "customers");
+        assert_eq!(relation_argument("public.Customers"), "customers");
+        assert_eq!(relation_argument("a.b"), "a.b");
+        let stored = "Mixed Case".replace(' ', crate::core::sql_scan::SPACE_IN_NAME);
+        for text in ["Mixed Case", "public.\"Mixed Case", "public\".\"Mixed Case", "\"Mixed Case\""] {
+            assert_eq!(relation_argument(text), stored, "{text}");
+        }
+    }
+
     #[test]
     fn format_type_writes_modifiers_as_postgresql_does() {
+        // Oid 0 is no type; it was `vector[]`, a type with no array type.
+        assert_eq!(format_type(0, None), None);
         assert_eq!(
             format_type(1043, Some(24)).as_deref(),
             Some("character varying(20)")
@@ -3619,17 +4154,218 @@ mod tests {
         assert_eq!(format_type(424242, None), None);
     }
 
+    /// A model holding one of each object.
+    fn full_model() -> Model {
+        use crate::core::rql::{domains::Domain, triggers, user_types::EnumType};
+        let column = |attnum: i64, name: &str| Column {
+            attnum,
+            name: name.to_string(),
+            type_oid: 23,
+            typmod: -1,
+            len: 4,
+            not_null: true,
+            default: Some("0".to_string()),
+            identity: "",
+            generated: "",
+            collation: 0,
+            compression: String::new(),
+        };
+        let rel = |name: &str, kind: &'static str| Rel {
+            oid: oid_of(name),
+            name: name.to_string(),
+            kind,
+            owner: BOOTSTRAP_ROLE,
+            columns: vec![column(1, "id"), column(2, "note")],
+            indexes: Vec::new(),
+            constraints: Vec::new(),
+            bytes: 8192,
+            index_bytes: 0,
+            tuples: 1,
+            partition_key: Vec::new(),
+            options: Vec::new(),
+            acl: Vec::new(),
+            rls: (false, false),
+            search: Vec::new(),
+            columnar: false,
+            column_only: false,
+        };
+        let mut table = rel("orders", "r");
+        table.indexes.push(Index {
+            oid: index_oid("orders", "orders_pkey"),
+            name: "orders_pkey".to_string(),
+            unique: true,
+            primary: true,
+            ready: true,
+            keys: vec![1],
+            method: "btree",
+            definition: "CREATE UNIQUE INDEX orders_pkey ON public.orders USING btree (id)".to_string(),
+            predicate: None,
+        });
+        table.constraints.push(Constraint {
+            oid: constraint_oid("orders", "orders_note_check"),
+            name: "orders_note_check".to_string(),
+            contype: "c",
+            index: 0,
+            keys: vec![2],
+            foreign_table: 0,
+            foreign_keys: Vec::new(),
+            on_update: "a",
+            on_delete: "a",
+            match_type: " ",
+            foreign_columns: Vec::new(),
+            definition: "CHECK ((note >= 0))".to_string(),
+            expression: Some("(note >= 0)".to_string()),
+            delete_columns: Vec::new(),
+            deferral: Default::default(),
+        });
+        Model {
+            database: "shop".to_string(),
+            rels: vec![table, rel("big_orders", "v"), rel("ticket_no", "S")],
+            roles: vec![RoleRow {
+                oid: BOOTSTRAP_ROLE,
+                name: "postgres".to_string(),
+                superuser: true,
+                login: true,
+                create_role: true,
+                create_db: true,
+                conn_limit: -1,
+                valid_until_us: None,
+                config: vec!["work_mem=1MB".to_string()],
+                bypass_rls: true,
+            }],
+            types: UserTypes {
+                enums: vec![EnumType { name: "mood".to_string(), labels: vec!["sad".to_string(), "ok".to_string()] }],
+                domains: vec![Domain {
+                    name: "email".to_string(),
+                    base: "varchar(80)".to_string(),
+                    not_null: false,
+                    default: None,
+                    checks: vec![("email_check".to_string(), "VALUE LIKE '%@%'".to_string())],
+                }],
+            },
+            procs: vec![ProcRow {
+                oid: routine_oid("add_vat", &["numeric".to_string()]),
+                name: "add_vat".to_string(),
+                key: "@function:add_vat".to_string(),
+                owner: BOOTSTRAP_ROLE,
+                acl: Vec::new(),
+                kind: "f",
+                result: "TABLE(total numeric)".to_string(),
+                result_oid: 1700,
+                arguments: "x numeric".to_string(),
+                arg_oids: vec![1700],
+                arg_names: vec!["x".to_string()],
+                table_columns: vec![("total".to_string(), 1700)],
+                returns_set: true,
+                language: "sql".to_string(),
+                body: "SELECT x * 1.2".to_string(),
+                strict: true,
+                definer: false,
+                volatility: 'i',
+            }],
+            triggers: vec![triggers::TriggerDef {
+                name: "orders_touch".to_string(),
+                table: "orders".to_string(),
+                timing: triggers::Timing::Before,
+                events: vec![triggers::Event::Update, triggers::Event::Insert],
+                update_columns: vec!["note".to_string()],
+                row_level: true,
+                when: "NEW.note > 0".to_string(),
+                function: "touch".to_string(),
+                args: vec!["it's".to_string()],
+            }],
+            policies: vec![crate::core::rql::policies::Policy {
+                table: "orders".to_string(),
+                name: "own".to_string(),
+                command: "ALL".to_string(),
+                permissive: true,
+                roles: vec!["public".to_string()],
+                using: Some("id > 0".to_string()),
+                check: None,
+            }],
+            sequences: vec![crate::core::rql::catalog_views::SequenceRow {
+                name: "ticket_no".to_string(),
+                data_type: "bigint".to_string(),
+                start: 100,
+                min: 1,
+                max: i64::MAX,
+                increment: 5,
+                cycle: false,
+                cache: 1,
+                last: None,
+            }],
+            view_reads: vec![("big_orders".to_string(), vec!["orders".to_string()])],
+            shared_descriptions: vec![(oid_of("shop"), 1262, "the shop".to_string())],
+            ..Model::default()
+        }
+    }
+
+    /// The statements a tool rebuilds an object from, as PostgreSQL 16
+    /// prints them. Catches events printed in the order they were written,
+    /// an argument whose quote is not doubled, a missing attribute line.
+    #[test]
+    fn definitions_are_printed_as_postgresql_does() {
+        let model = full_model();
+        assert_eq!(
+            trigger_definition(&model.triggers[0], false, false),
+            "CREATE TRIGGER orders_touch BEFORE INSERT OR UPDATE OF note ON public.orders FOR EACH ROW \
+             WHEN ((NEW.note > 0)) EXECUTE FUNCTION touch('it''s')"
+        );
+        assert!(trigger_definition(&model.triggers[0], true, true).contains(" ON orders FOR EACH ROW "));
+        assert!(trigger_definition(&model.triggers[0], true, true).ends_with("EXECUTE FUNCTION public.touch('it''s')"));
+        // ROW 1, BEFORE 2, INSERT 4, UPDATE 16.
+        assert_eq!(objects::trigger_type(&model.triggers[0]), 23);
+        let mut routine = model.procs[0].clone();
+        assert_eq!(
+            routine.definition(),
+            "CREATE OR REPLACE FUNCTION public.add_vat(x numeric)\n RETURNS TABLE(total numeric)\n LANGUAGE sql\n \
+             IMMUTABLE STRICT\nAS $function$SELECT x * 1.2$function$\n"
+        );
+        routine.body = "SELECT '$function$'".to_string();
+        assert!(routine.definition().ends_with("AS $functionx$SELECT '$function$'$functionx$\n"));
+    }
+
+    /// A domain is its base type with its name beside it, an enum its own
+    /// type. Catches a domain described as a user type, or without the base
+    /// type's length.
+    #[test]
+    fn user_types_are_described_as_information_schema_has_them() {
+        let types = full_model().types;
+        let email = types.described(types.oid_named("email"), -1);
+        assert_eq!(
+            (email.data_type.as_str(), email.udt_name.as_str(), email.character_length, email.domain.as_deref()),
+            ("character varying", "varchar", Some(80), Some("email"))
+        );
+        let mood = types.described(types.oid_named("public.mood"), -1);
+        assert_eq!((mood.data_type.as_str(), mood.udt_schema, mood.udt_name.as_str()), ("USER-DEFINED", "public", "mood"));
+        assert_eq!(types.described(types.oid_named("mood[]"), -1).udt_name, "_mood");
+        assert_eq!(types.display(types.oid_named("mood[]")).as_deref(), Some("mood[]"));
+        let price = types.described(1700, ((10 << 16) | 2) + 4);
+        assert_eq!((price.precision, price.radix, price.scale), (Some(10), Some(10), Some(2)));
+        assert_eq!(types.oid_named("nosuch"), 0);
+    }
+
     #[test]
     fn every_column_list_matches_its_rows() {
-        let model = Model::default();
-        for view in NEW_VIEWS
-            .iter()
-            .chain(["pg_class", "pg_index", "pg_namespace"].iter())
-        {
+        let model = full_model();
+        for view in NEW_VIEWS.iter().copied().chain(relations::names()).chain(["pg_class", "pg_index", "pg_namespace"]) {
             let columns = columns_of(view).unwrap_or_else(|| panic!("{view} has no columns"));
+            let mut names: Vec<&str> = columns.iter().map(|(n, _)| *n).collect();
+            names.sort_unstable();
+            names.dedup();
+            assert_eq!(names.len(), columns.len(), "{view} names a column twice");
             for row in rows_of(view, &model).unwrap_or_else(|| panic!("{view} has no rows")) {
                 assert_eq!(row.len(), columns.len(), "{view}");
             }
+        }
+        // The model has one of everything, or the rows above were never made.
+        for view in [
+            "pg_proc", "pg_trigger", "pg_policies", "pg_sequence", "pg_language", "pg_shdescription", "pg_db_role_setting",
+            "pg_stat_user_indexes", "pg_statio_user_tables", "pg_statio_user_sequences", "check_constraints",
+            "constraint_column_usage", "domains", "domain_constraints", "routines", "parameters", "triggers",
+            "triggered_update_columns", "view_table_usage", "pg_constraint", "pg_attribute", "pg_class", "pg_index",
+        ] {
+            assert!(!rows_of(view, &model).unwrap().is_empty(), "{view} lists nothing");
         }
     }
 

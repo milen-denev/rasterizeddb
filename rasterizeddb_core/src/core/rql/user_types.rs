@@ -465,7 +465,7 @@ pub fn enum_columns(database: &Database) -> Vec<(String, String, String)> {
 
 /// The type and column an enum constraint stands for: its name is
 /// `__enum_<type>__<column>` and its expression `<column> IN (…)`.
-fn constraint_parts(name: &str, expression: &str) -> Option<(String, String)> {
+pub(crate) fn constraint_parts(name: &str, expression: &str) -> Option<(String, String)> {
     let rest = name.strip_prefix(CONSTRAINT_PREFIX)?;
     let expr = expression.trim();
     let expr = expr.strip_prefix('(').and_then(|e| e.strip_suffix(')')).map(str::trim).unwrap_or(expr);
@@ -516,10 +516,19 @@ pub fn column_constraint(def: &EnumType, column: &str, array: bool) -> String {
 /// stored form; `None` when it names none. `tx` is the statement's, so a
 /// type created earlier in the block is seen.
 pub async fn rewrite(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Option<String>, Refusal> {
+    // The comments of dropped objects, before this statement can make one of
+    // the same name; and the functions that read comments, on every path a
+    // statement takes (`rql::comments`).
+    crate::core::rql::comments::sweep(database, sql, tx).await;
+    // The names a `regclass` cast could not place (`rql::reg_casts`).
+    let named = crate::core::rql::reg_casts::resolve(database, sql, tx).await?;
+    let sql = named.as_deref().unwrap_or(sql);
+    let with_comments = crate::core::rql::comments::rewrite(database, sql, tx).await;
+    let sql = with_comments.as_deref().unwrap_or(sql);
     // Domains first (`domains`): a domain over an enum is then the enum.
     let with_domains = crate::core::rql::domains::rewrite(database, sql, tx).await?;
     let sql_now = with_domains.as_deref().unwrap_or(sql);
-    Ok(rewrite_enums(database, sql_now, tx).await?.or(with_domains))
+    Ok(rewrite_enums(database, sql_now, tx).await?.or(with_domains).or(with_comments).or(named))
 }
 
 async fn rewrite_enums(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Option<String>, Refusal> {

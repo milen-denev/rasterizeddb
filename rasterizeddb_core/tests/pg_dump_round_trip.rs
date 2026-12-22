@@ -573,6 +573,121 @@ fn real_pg_dump_round_trips_plain_and_partitioned_tables() {
     }
 }
 
+/// Functions, a procedure, a trigger, domains (one whose check calls a
+/// function), row-level security and comments.
+const ROUTINES: &[&str] = &[
+    "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')",
+    "CREATE FUNCTION is_mail(t text) RETURNS boolean LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT t LIKE '%@%' $$",
+    "CREATE DOMAIN email AS text NOT NULL CHECK (VALUE LIKE '%@%')",
+    "CREATE DOMAIN work_mail AS text CONSTRAINT mail_shape CHECK (is_mail(VALUE))",
+    "CREATE FUNCTION add_vat(x numeric) RETURNS numeric LANGUAGE sql IMMUTABLE AS $$ SELECT x * 1.2 $$",
+    "CREATE FUNCTION feeling(m mood) RETURNS text LANGUAGE sql AS $$ SELECT m::text $$",
+    "CREATE FUNCTION touch() RETURNS trigger LANGUAGE plpgsql AS \
+     $$ BEGIN NEW.note := coalesce(NEW.note, 'it''s new'); RETURN NEW; END $$",
+    "CREATE TABLE notes (id INT PRIMARY KEY, mail email, work work_mail, state mood, note TEXT)",
+    "CREATE PROCEDURE add_note(n int) LANGUAGE sql AS $$ INSERT INTO notes (id, mail) VALUES (n, 'p@x.org') $$",
+    "CREATE TRIGGER notes_touch BEFORE INSERT ON notes FOR EACH ROW EXECUTE FUNCTION touch()",
+    "CREATE POLICY seen ON notes FOR SELECT USING (id > 0)",
+    "ALTER TABLE notes ENABLE ROW LEVEL SECURITY",
+    "ALTER TABLE notes FORCE ROW LEVEL SECURITY",
+    "COMMENT ON POLICY seen ON notes IS 'all of them'",
+    "COMMENT ON FUNCTION add_vat(numeric) IS 'with tax'",
+    "COMMENT ON TABLE notes IS 'What was said'",
+    "COMMENT ON COLUMN notes.mail IS 'Who said it'",
+    "INSERT INTO notes (id, mail, work, state) VALUES (1, 'a@x.org', NULL, 'ok'), (2, 'b@x.org', 'c@x.org', NULL)",
+];
+
+/// What the catalogues say of [`ROUTINES`]: the same before and after.
+const ROUTINE_READS: &[&str] = &[
+    "SELECT proname, prokind, provolatile, proisstrict, pg_get_function_arguments(oid) FROM pg_proc \
+     WHERE pronamespace = (SELECT oid FROM pg_namespace WHERE nspname = 'public') ORDER BY proname",
+    "SELECT tgname, pg_get_triggerdef(oid) FROM pg_trigger WHERE NOT tgisinternal ORDER BY tgname",
+    "SELECT typname, typtype, typnotnull FROM pg_type WHERE typname IN ('mood', 'email', 'work_mail') ORDER BY typname",
+    "SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'notes'::regclass AND attnum > 0 ORDER BY attnum",
+    "SELECT obj_description('notes'::regclass), col_description('notes'::regclass, 2)",
+    "SELECT obj_description(oid, 'pg_proc') FROM pg_proc WHERE proname = 'add_vat'",
+    "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = 'notes'",
+    "SELECT polname, polcmd, polpermissive, polqual FROM pg_policy ORDER BY polname",
+    "SELECT obj_description(oid, 'pg_policy') FROM pg_policy WHERE polname = 'seen'",
+    // The check's own text: a dump that wraps it adds a pair of parentheses
+    // at each round.
+    "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'email_check'",
+    "SELECT * FROM notes ORDER BY id",
+];
+
+/// A dump carries the functions, the procedure, the trigger, the domains, the
+/// row-level security (lost, the restored table showed every row to
+/// everyone) and the comments, and they work after a restore. Catches: any of `pg_dump`'s
+/// queries for them answered with no rows, which leaves them out with exit
+/// status 0 and nothing said.
+#[test]
+fn real_pg_dump_round_trips_routines_triggers_domains_and_comments() {
+    let Some(bin) = pg_bin() else {
+        eprintln!("skipped: no pg_dump, pg_restore and psql on PATH or in RDB_PG_BIN");
+        return;
+    };
+    let (_server, port, cleanup) = start("pg_dump_routines");
+    let mut pg = Pg::connect(port, "postgres");
+    for sql in ROUTINES {
+        pg.query(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let source: Vec<Rows> = ROUTINE_READS.iter().map(|sql| pg.rows(sql)).collect();
+    let tool = |name: &str| {
+        let mut c = Command::new(bin.join(name));
+        c.args(["-h", "127.0.0.1", "-p", &port.to_string(), "-U", "rasterized", "-w"]).env("PGCONNECT_TIMEOUT", "30");
+        c
+    };
+    let plain = cleanup.0.join("routines.sql");
+    let custom = cleanup.0.join("routines.custom");
+    for (format, file) in [("-Fp", &plain), ("-Fc", &custom)] {
+        let mut c = tool("pg_dump");
+        c.args([format, "--no-owner", "-d", "postgres", "-f"]).arg(file);
+        run(c, Duration::from_secs(300)).unwrap_or_else(|e| panic!("pg_dump {format}: {e}"));
+    }
+    let text = std::fs::read_to_string(&plain).unwrap();
+    let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("the dump lacks `{needle}`:\n{text}"));
+    at("CREATE FUNCTION public.add_vat(x numeric) RETURNS numeric");
+    at("CREATE FUNCTION public.feeling(m public.mood) RETURNS text");
+    at("CREATE FUNCTION public.touch() RETURNS trigger");
+    at("CREATE PROCEDURE public.add_note(IN n integer)");
+    at("CREATE DOMAIN public.email AS text NOT NULL");
+    at("CREATE TRIGGER notes_touch BEFORE INSERT ON public.notes FOR EACH ROW EXECUTE FUNCTION public.touch();");
+    at("COMMENT ON FUNCTION public.add_vat(x numeric) IS 'with tax';");
+    at("COMMENT ON COLUMN public.notes.mail IS 'Who said it';");
+    at("CREATE POLICY seen ON public.notes FOR SELECT USING (id > 0);");
+    at("ALTER TABLE public.notes ENABLE ROW LEVEL SECURITY;");
+    at("ALTER TABLE ONLY public.notes FORCE ROW LEVEL SECURITY;");
+    // Found by PostgreSQL only by its schema, as a dump empties `search_path`.
+    at("CHECK (public.is_mail(VALUE))");
+    // The function its check calls comes first, or the restore stops there.
+    assert!(at("CREATE FUNCTION public.is_mail(") < at("CREATE DOMAIN public.work_mail"), "{text}");
+    assert!(!text.contains("__domain_") && !text.contains("__enum_"), "an internal check is in the dump:\n{text}");
+
+    for (database, restore) in [("routines_plain", "plain"), ("routines_custom", "custom")] {
+        pg.rows(&format!("CREATE DATABASE {database}"));
+        let mut c = if restore == "plain" {
+            let mut c = tool("psql");
+            c.args(["-X", "-q", "-v", "ON_ERROR_STOP=1", "-d", database, "-f"]).arg(&plain);
+            c
+        } else {
+            let mut c = tool("pg_restore");
+            c.args(["--no-owner", "--exit-on-error", "-d", database]).arg(&custom);
+            c
+        };
+        c.env("PGOPTIONS", "");
+        run(c, Duration::from_secs(300)).unwrap_or_else(|e| panic!("restore {restore}: {e}"));
+        let mut r = Pg::connect(port, database);
+        for (sql, want) in ROUTINE_READS.iter().zip(&source) {
+            assert_eq!(&r.rows(sql), want, "{restore}: {sql}");
+        }
+        assert_eq!(cell(&r.rows("SELECT add_vat(10) = 12"), 0, 0), "t", "{restore}");
+        assert_eq!(cell(&r.rows("INSERT INTO notes (id, mail) VALUES (3, 'd@x.org') RETURNING note"), 0, 0), "it's new");
+        assert!(r.query("INSERT INTO notes (id, mail) VALUES (4, 'nobody')").is_err(), "{restore}: the domain's check");
+        r.rows("CALL add_note(5)");
+        assert_eq!(cell(&r.rows("SELECT count(*) FROM notes"), 0, 0), "4", "{restore}");
+    }
+}
+
 /// The `pms` layout: composite keys on and onto hash-partitioned tables.
 const PMS: &[&str] = &[
     "CREATE TABLE \"case\" (domain_id BIGINT NOT NULL, id BIGINT NOT NULL, PRIMARY KEY (domain_id, id))",

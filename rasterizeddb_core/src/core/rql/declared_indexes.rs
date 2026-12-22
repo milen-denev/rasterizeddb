@@ -27,6 +27,7 @@ const DECL_TABLE_DDL: &str = "CREATE TABLE __rdb_index_decl (\
 /// One declared index.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Declared {
+    /// Empty as parsed for an index written without one ([`default_name`]).
     pub name: String,
     pub table: String,
     /// The key list as written, without its parentheses.
@@ -67,14 +68,14 @@ pub fn parse_create(sql: &str) -> Option<Declared> {
         if_not_exists = true;
         i += 3;
     }
-    if is(i, "ON") {
-        return None; // unnamed
-    }
-    let name = folded(words.get(i)?);
-    if !is(i + 1, "ON") {
+    // `CREATE INDEX ON t (…)`: PostgreSQL makes the name up, and so does
+    // [`store`]. Not read, it was accepted and listed nowhere.
+    let unnamed = is(i, "ON");
+    let name = if unnamed { String::new() } else { folded(words.get(i)?) };
+    if !unnamed && !is(i + 1, "ON") {
         return None;
     }
-    let mut t = i + 2;
+    let mut t = if unnamed { i + 1 } else { i + 2 };
     if is(t, "ONLY") {
         t += 1;
     }
@@ -148,19 +149,21 @@ fn stored_table(database: &Arc<Database>, name: &str) -> Option<String> {
 
 /// The declarations `tx` sees, of tables that still exist.
 pub async fn load(database: &Arc<Database>, tx: Option<TxId>) -> Vec<Declared> {
+    try_load(database, tx).await.unwrap_or_default()
+}
+
+/// [`load`], saying when they could not be read.
+pub(crate) async fn try_load(database: &Arc<Database>, tx: Option<TxId>) -> Result<Vec<Declared>, String> {
     if !database.has_table(DECL_TABLE) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Ok(response) = run(database, &format!("SELECT name, tbl, items, predicate FROM {DECL_TABLE}"), tx).await else {
-        return Vec::new();
-    };
+    let response = run(database, &format!("SELECT name, tbl, items, predicate FROM {DECL_TABLE}"), tx).await?;
     if response.first() != Some(&2) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Ok(rows) = crate::core::row::row::vec_into_rows(&response[1..]) else {
-        return Vec::new();
-    };
-    rows.into_iter()
+    let rows = crate::core::row::row::vec_into_rows(&response[1..]).map_err(|e| e.to_string())?;
+    Ok(rows
+        .into_iter()
         .filter_map(|row| {
             let text = |i: usize| {
                 row.columns.get(i).and_then(|c| {
@@ -176,7 +179,7 @@ pub async fn load(database: &Arc<Database>, tx: Option<TxId>) -> Vec<Declared> {
                 if_not_exists: false,
             })
         })
-        .collect()
+        .collect())
 }
 
 /// Whether an index of that name exists: a declared one, or one the
@@ -191,6 +194,29 @@ async fn name_taken(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> b
     }
 }
 
+/// The name PostgreSQL gives an index written without one: the table, each
+/// key's column, function or `expr`, and `idx` (`ji_expr_idx`,
+/// `t_lower_b_idx`), a second key of one name numbered (`t_expr_expr1_idx`).
+fn default_name(table: &str, items: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for item in crate::core::sql_scan::split_top_level(items, b',') {
+        let item = item.trim();
+        let word: String = match item.strip_prefix('"').and_then(|q| q.split_once('"')) {
+            Some((quoted, _)) => quoted.to_string(),
+            None => item.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect::<String>().to_lowercase(),
+        };
+        let word = if word.is_empty() || word == "cast" { "expr".to_string() } else { word };
+        let mut unique = word.clone();
+        let mut n = 0;
+        while parts.contains(&unique) {
+            n += 1;
+            unique = format!("{word}{n}");
+        }
+        parts.push(unique);
+    }
+    crate::core::rql::unique_key::name_with_label(&format!("{table}_{}", parts.join("_")), "_idx")
+}
+
 /// Records `declared`. `Ok(false)` for `IF NOT EXISTS` over a name taken;
 /// `Err((code, message))`: 42P01 for a table that is not there, 42P07 for a
 /// name taken.
@@ -199,11 +225,21 @@ pub async fn store(database: &Arc<Database>, declared: &Declared, tx: Option<TxI
     let Some(table) = stored_table(database, &declared.table) else {
         return Err(("42P01", format!("relation \"{}\" does not exist", declared.table)));
     };
-    if name_taken(database, &declared.name, tx).await {
+    let mut name = declared.name.clone();
+    if name.is_empty() {
+        // `…_idx1`, `…_idx2` past a name taken, as PostgreSQL counts.
+        let base = default_name(&table, &declared.items);
+        name = base.clone();
+        let mut n = 0;
+        while name_taken(database, &name, tx).await {
+            n += 1;
+            name = format!("{base}{n}");
+        }
+    } else if name_taken(database, &name, tx).await {
         if declared.if_not_exists {
             return Ok(false);
         }
-        return Err(("42P07", format!("relation \"{}\" already exists", declared.name)));
+        return Err(("42P07", format!("relation \"{name}\" already exists")));
     }
     let internal = |e: String| ("XX000", e);
     if !database.has_table(DECL_TABLE) {
@@ -211,7 +247,7 @@ pub async fn store(database: &Arc<Database>, declared: &Declared, tx: Option<TxI
     }
     let sql = format!(
         "INSERT INTO {DECL_TABLE} (name, tbl, items, predicate) VALUES ({}, {}, {}, {})",
-        quote(&declared.name),
+        quote(&name),
         quote(&table),
         quote(&declared.items),
         declared.predicate.as_deref().map_or("NULL".to_string(), quote)
@@ -250,6 +286,19 @@ pub async fn drop(database: &Arc<Database>, names: &[String], tx: Option<TxId>) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An index written without a name is read, and named as PostgreSQL
+    /// names it. Passed over, it was accepted and listed nowhere.
+    #[test]
+    fn an_index_without_a_name_is_read_and_named() {
+        let d = parse_create("CREATE INDEX ON ji ((doc->>'n'))").unwrap();
+        assert_eq!((d.name.as_str(), d.table.as_str(), d.items.as_str()), ("", "ji", "(doc->>'n')"));
+        assert_eq!(default_name("ji", "(doc->>'n')"), "ji_expr_idx");
+        assert_eq!(default_name("t", "lower(b), a, (a + 1), (b || 'x')"), "t_lower_a_expr_expr1_idx");
+        assert_eq!(default_name("t", "\"Big\""), "t_Big_idx");
+        assert_eq!(parse_create("CREATE INDEX ON ONLY t (a) WHERE b > 0").unwrap().table, "t");
+        assert_eq!(parse_create("CREATE INDEX ON t (a, b)"), None);
+    }
 
     #[test]
     fn what_is_declared_and_what_is_built() {
