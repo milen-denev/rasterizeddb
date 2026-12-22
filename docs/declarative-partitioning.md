@@ -57,6 +57,16 @@ Above the engine, as views are (`rql::declared_partitions`,
   made on the parent drops each partition's copy too, and a partition made
   afterwards does not get it.
 
+- Every statement on the parent takes its table lock on the parent first
+  (`ACCESS SHARE` to read, `ROW EXCLUSIVE` to write or to make, attach or
+  detach a partition), then lists the partitions, then locks those it uses.
+  `LOCK TABLE parent` locks the parent and all its partitions, as in
+  PostgreSQL.
+- A read takes its snapshot after those locks and then looks at the list of
+  partitions again, so a row it can see is in a partition it reads. An
+  `UPDATE` or `DELETE` over several partitions reads each of them as of its
+  own turn.
+
 A `RANGE` key is one or more (up to 32) integer, `date`, `timestamp` or
 `timestamptz` columns; a `LIST` key is one column, which may also be `text`
 or `uuid` (PostgreSQL's rule: 42P16 for a list of several). `MINVALUE` and

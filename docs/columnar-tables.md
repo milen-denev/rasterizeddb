@@ -217,6 +217,19 @@ loading. A `GENERATED` column does not work as the time column.
 
 For rows that change for a while and then stop, see [settling-tables.md](settling-tables.md).
 
+### Several sessions at once
+
+- **Reads.** A query, `EXPORT CRDB`, or the `SELECT` of an `INSERT … SELECT` or `CREATE TABLE … AS`
+  has all rows of another statement or none, also when that statement makes partitions as it goes.
+- **New partitions.** A partition a row needs is made and committed on its own, beside the statement,
+  and stays when the statement fails. Other sessions can write to it at once. When several statements
+  need new partitions of one table, they make them in turn. That wait ends by `lock_timeout`,
+  `statement_timeout`, a cancel or the deadlock check (40P01), as any lock wait does.
+- **`LOCK TABLE`.** A lock on the table is a lock on every partition too. In `SHARE` mode and above it
+  holds off every write, by `INSERT`, `COPY` or `IMPORT CRDB`, and every new partition. `ACCESS EXCLUSIVE`
+  holds off reads as well. While one is held, the background job drops no partition and turns none into
+  a column-only one: it gives up after three seconds and tries again on its next run.
+
 ## Seeing what is stored
 
 | View | What it shows |

@@ -148,6 +148,9 @@ attached), an import sends its rows on as `INSERT` statements of their values, a
 as a `DELETE`, so every node and consumer gets them. That path holds the file's rows in
 memory as text while it runs and is several times slower.
 
+An export has all rows of another session's statement or none, also from an analytics table that
+is being loaded. An export with `DRAIN`, and an import, wait for a `LOCK TABLE` on the table.
+
 An import is all or nothing. A damaged, cut or extended file is refused and nothing of it is
 stored.
 

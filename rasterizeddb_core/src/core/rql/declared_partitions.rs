@@ -97,6 +97,10 @@ impl Registry {
         self.names.contains_key(name) || self.names.contains_key(&name.to_ascii_lowercase())
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.names.is_empty()
+    }
+
     fn note(&self, name: &str) {
         self.names.insert(name.to_ascii_lowercase(), ());
     }
@@ -1510,6 +1514,34 @@ fn decode_bound(strategy: Strategy, kinds: &[Kind], stored: &str) -> Option<(Bou
         }
     };
     Some((bound, written))
+}
+
+/// Whether the catalogue of partitions stayed as it was read: a mark taken
+/// before the reading.
+pub struct Settled(Option<TxId>);
+
+impl Settled {
+    /// Now, before the catalogue is read.
+    pub fn mark(database: &Arc<Database>) -> Settled {
+        // The writer first: one that ends in between is below the `xmin`.
+        let last = Self::last_writer(database);
+        let xmin = database.transactions.snapshot_now(crate::core::mvcc::transaction::FROZEN_TX).xmin;
+        Settled(last.filter(|last| *last < xmin))
+    }
+
+    /// Nothing was being written at the mark, and nothing has been since:
+    /// whatever has read the catalogue in between, or reads it now, reads
+    /// the same.
+    pub fn still(&self, database: &Arc<Database>) -> bool {
+        self.0.is_some() && Self::last_writer(database) == self.0
+    }
+
+    fn last_writer(database: &Arc<Database>) -> Option<TxId> {
+        match database.relation(PART_TABLE) {
+            Some(crate::core::database::relation::Relation::Plain(table)) => Some(table.last_writer()),
+            _ => None,
+        }
+    }
 }
 
 /// The parent `name` and its partitions, as `tx` sees them; `Ok(None)` when

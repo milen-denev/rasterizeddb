@@ -132,6 +132,9 @@ pub struct StatementCancel {
     /// large rows (`large_memory::room_to_read`).
     large_results: AtomicU64,
     large_room: AtomicU64,
+    /// The statement this one runs in, when the server runs it for that one
+    /// ([`Self::within`]).
+    within: Option<Arc<StatementCancel>>,
 }
 
 /// What a statement over its `statement_memory` budget fails with.
@@ -196,7 +199,15 @@ impl StatementCancel {
             held: parking_lot::Mutex::new(Vec::new()),
             large_results: AtomicU64::new(0),
             large_room: AtomicU64::new(0),
+            within: None,
         }
+    }
+
+    /// Stops when `outer` does, by its timeout, its client or a cancel: for
+    /// a statement of the server's own that `outer` waits for.
+    pub fn within(mut self, outer: Option<Arc<StatementCancel>>) -> Self {
+        self.within = outer;
+        self
     }
 
     /// Keeps `value` until the statement ends: a subquery's keys its scan
@@ -392,7 +403,7 @@ impl StatementCancel {
             Some(check) if self.ask_gone_from.is_none_or(|from| Instant::now() >= from) && check() => {
                 Some(CancelReason::ClientWentAway)
             }
-            _ => None,
+            _ => self.within.as_ref().and_then(|outer| outer.tripped()),
         }
     }
 }

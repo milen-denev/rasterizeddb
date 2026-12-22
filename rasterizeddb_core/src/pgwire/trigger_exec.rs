@@ -198,7 +198,7 @@ async fn query_held(
     let was_capturing = std::mem::replace(&mut state.native_capture, false);
     let kept_result = state.native_result.take();
     let ran =
-        internal_run(Box::pin(execute_single_statement(database, state, &mut sink, sql, result_formats, false))).await;
+        internal_run(Box::pin(execute_inner_statement(database, state, &mut sink, sql, result_formats, false))).await;
     state.native_capture = was_capturing;
     state.native_result = kept_result;
     state.view_internal = was_internal;
@@ -1640,13 +1640,14 @@ pub(super) async fn run_triggered_write<S>(
     firing: Firing,
     result_formats: &[i16],
     omit_description: bool,
+    source: Option<crate::core::mvcc::Visibility>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let Firing { event, table, triggers } = firing;
     match triggers {
-        Ok(all) => run_with(database, state, stream, stmt, event, &table, all, result_formats, omit_description, None).await,
+        Ok(all) => run_with(database, state, stream, stmt, event, &table, all, result_formats, omit_description, None, source).await,
         Err((code, message)) => fail_statement(state, stream, &code, &message).await,
     }
 }
@@ -1665,6 +1666,7 @@ pub(super) async fn run_triggered_write_checked<S>(
     result_formats: &[i16],
     omit_description: bool,
     check: String,
+    source: Option<crate::core::mvcc::Visibility>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1678,11 +1680,12 @@ where
     } else {
         Vec::new()
     };
-    run_with(database, state, stream, stmt, event, table, all, result_formats, omit_description, Some(check)).await
+    run_with(database, state, stream, stmt, event, table, all, result_formats, omit_description, Some(check), source).await
 }
 
 /// The write `stmt` to `table` with the triggers `all` and the policy check
-/// `check`, in one transaction.
+/// `check`, in one transaction. `source` is the snapshot the partitions an
+/// `INSERT … SELECT` reads were listed for.
 #[allow(clippy::too_many_arguments)]
 async fn run_with<S>(
     database: &Arc<Database>,
@@ -1695,6 +1698,7 @@ async fn run_with<S>(
     result_formats: &[i16],
     omit_description: bool,
     check: Option<String>,
+    source: Option<crate::core::mvcc::Visibility>,
 ) -> io::Result<()>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -1709,13 +1713,13 @@ where
     // One transaction for all of it.
     let own_block = state.transaction.is_none();
     if own_block {
-        if let Err(e) = super::view_statements::run_internal(database, state, "BEGIN").await? {
+        if let Err(e) = super::view_statements::open_own_block(database, state).await? {
             return send_error_response(stream, sqlstate_for(&e), &e).await;
         }
     }
     let mut out = Vec::<u8>::new();
     let result =
-        Box::pin(fire_write(database, state, &mut out, stmt, event, table, &schema, &fields, &all, result_formats, omit_description, check.as_deref()))
+        Box::pin(fire_write(database, state, &mut out, stmt, event, table, &schema, &fields, &all, result_formats, omit_description, check.as_deref(), source))
             .await?;
     if own_block {
         let end = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
@@ -1770,6 +1774,7 @@ async fn fire_write(
     result_formats: &[i16],
     omit_description: bool,
     rls_check: Option<&str>,
+    source: Option<crate::core::mvcc::Visibility>,
 ) -> io::Result<Result<String, Failure>> {
     let statement_triggers = |timing: Timing| -> Vec<&(TriggerDef, PlBlock)> {
         all.iter().filter(|(t, _)| !t.row_level && t.timing == timing).collect()
@@ -1813,7 +1818,7 @@ async fn fire_write(
             if crate::core::rql::join::find_keyword(head, "CONFLICT", 0).is_some() {
                 return Ok(Err(("0A000".into(), "INSERT … ON CONFLICT on a table with triggers is not supported yet".into())));
             }
-            let tuples: Vec<Values> = match Box::pin(insert_rows(database, state, head, fields)).await? {
+            let tuples: Vec<Values> = match Box::pin(insert_rows(database, state, head, fields, source)).await? {
                 Ok(tuples) => tuples,
                 Err(e) => return Ok(Err(e)),
             };
@@ -2717,6 +2722,7 @@ async fn insert_rows(
     state: &mut SessionState,
     head: &str,
     fields: &[crate::core::row::schema::SchemaField],
+    read_under: Option<crate::core::mvcc::Visibility>,
 ) -> io::Result<Result<Vec<Values>, Failure>> {
     let all_columns: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
     // The column list, if any, and what follows it.
@@ -2799,7 +2805,8 @@ async fn insert_rows(
     } else {
         source.to_string()
     };
-    let rows = match query_resolved(database, state, &query_text).await? {
+    let read = Box::pin(query_resolved(database, state, &query_text));
+    let rows = match crate::core::rql::statement_snapshot::under(read_under, read).await? {
         Ok(rows) => rows,
         Err(e) => return Ok(Err(failure(e))),
     };

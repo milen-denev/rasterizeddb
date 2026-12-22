@@ -844,7 +844,7 @@ where
     );
     let own_block = state.transaction.is_none();
     let mut failure: Option<Refusal> = None;
-    if own_block && let Err(e) = run_internal(database, state, "BEGIN").await? {
+    if own_block && let Err(e) = super::view_statements::open_own_block(database, state).await? {
         failure = Some((sqlstate_for(&e), e));
     }
     // The rows, every batch one statement of the block, under one scope of
@@ -1019,7 +1019,15 @@ where
     );
     let own_block = state.transaction.is_none();
     let mut result: Result<u64, Refusal> = Ok(0);
-    if own_block && let Err(e) = run_internal(database, state, "BEGIN").await? {
+    if own_block && let Err(e) = super::view_statements::open_own_block(database, state).await? {
+        result = Err((sqlstate_for(&e), e));
+    }
+    // A LOCK TABLE of the target holds it off before its query runs.
+    if result.is_ok()
+        && let Err(e) = database
+            .lock_table(&real, crate::core::mvcc::owner::ensure(), crate::core::mvcc::table_locks::TableMode::RowExclusive)
+            .await
+    {
         result = Err((sqlstate_for(&e), e));
     }
     if result.is_ok() {
@@ -1130,7 +1138,7 @@ async fn wire_of(database: &Arc<Database>, state: &mut SessionState, sql: &str) 
     let was_capturing = std::mem::replace(&mut state.native_capture, false);
     let kept_result = state.native_result.take();
     state.names_resolved = true;
-    let ran = super::internal_run(Box::pin(super::execute_single_statement(database, state, &mut sink, sql, &[], false))).await;
+    let ran = super::internal_run(Box::pin(super::execute_inner_statement(database, state, &mut sink, sql, &[], false))).await;
     state.names_resolved = false;
     state.native_capture = was_capturing;
     state.native_result = kept_result;

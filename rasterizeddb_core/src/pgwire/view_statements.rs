@@ -74,7 +74,7 @@ async fn run_held(database: &Arc<Database>, state: &mut SessionState, sql: &str,
     // Its rows to this buffer, never a native session's answer.
     let was_capturing = std::mem::replace(&mut state.native_capture, false);
     let kept_result = state.native_result.take();
-    let ran = internal_run(Box::pin(execute_single_statement(database, state, &mut sink, sql, &[], true))).await;
+    let ran = internal_run(Box::pin(execute_inner_statement(database, state, &mut sink, sql, &[], true))).await;
     state.native_capture = was_capturing;
     state.native_result = kept_result;
     state.view_internal = was_internal;
@@ -105,6 +105,18 @@ pub(super) async fn run_resolved_ddl(database: &Arc<Database>, state: &mut Sessi
     let ran = run_internal_ddl(database, state, sql).await;
     state.names_resolved = false;
     ran
+}
+
+/// Opens the block of a statement that runs as several, outside a client's
+/// block: its waits are the statement's (`owner::adopt_block`).
+pub(super) async fn open_own_block(database: &Arc<Database>, state: &mut SessionState) -> io::Result<Result<(), String>> {
+    if let Err(e) = run_internal(database, state, "BEGIN").await? {
+        return Ok(Err(e));
+    }
+    if let Some(t) = &state.transaction {
+        crate::core::mvcc::owner::adopt_block(&database.row_locks, t.id);
+    }
+    Ok(Ok(()))
 }
 
 /// [`run_internal`] for table DDL: inside a block, made undoable as the
@@ -175,7 +187,7 @@ async fn run_for_view_described(
     // Its rows to this buffer, never a native session's answer.
     let was_capturing = std::mem::replace(&mut state.native_capture, false);
     let kept_result = state.native_result.take();
-    let ran = internal_run(Box::pin(execute_single_statement(database, state, &mut sink, sql, &[], false))).await;
+    let ran = internal_run(Box::pin(execute_inner_statement(database, state, &mut sink, sql, &[], false))).await;
     state.native_capture = was_capturing;
     state.native_result = kept_result;
     state.view_internal = was_internal;
@@ -683,7 +695,7 @@ where
     // reader sees the view emptied between them.
     let own_block = state.transaction.is_none();
     if own_block {
-        if let Err(e) = run_internal(database, state, "BEGIN").await? {
+        if let Err(e) = open_own_block(database, state).await? {
             return report_run_failure(stream, &e).await;
         }
     }
