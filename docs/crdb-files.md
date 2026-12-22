@@ -88,12 +88,26 @@ pieces table is the client's.
 
 | Clause | Meaning |
 |---|---|
-| `DRAIN` | Deletes the exported rows in the same transaction. Inside `BEGIN … COMMIT`, read the pieces and make the file durable before `COMMIT`. |
+| `DRAIN` | Deletes the exported rows in the same transaction. Inside `BEGIN … COMMIT`, read the pieces and make the file durable before `COMMIT`. Any table but a plain column-only one is locked against writes (each partition too) until the transaction ends, so writers wait and no change is lost; the drain itself waits for writes already under way, and fails with `40001` if its snapshot is older than one of them. |
 | `META '<hex>'` | A block of your own in the file's header, at most 1 MiB, kept byte for byte and never read by the server. |
 | `FILE ID '<hex>'` | The file's 16-byte id (a UUID works). A random one otherwise. |
-| `ONCE` | A file id is taken once per table. A repeat is answered `IMPORT 0` with a notice. The memory of it goes with the table when it is dropped. |
+| `ONCE` | A file id is taken once per table. A repeat is answered `IMPORT 0` with a notice. See [What `ONCE` remembers](#what-once-remembers). |
 | `SET (…)` | Gives a column one value in every imported row: a number, a quoted string, `TRUE`, `FALSE`, `NULL` (each perhaps with a `::type`), or `now()`. |
 | `PUBLISH TO topic` | Sends one broker message to `topic` when the import has committed: a JSON object with `table`, `file_id`, `sha256`, `rows`, `made_at` and `meta`. |
+
+### What `ONCE` remembers
+
+The file's id, for the table, and nothing about the rows: the same rows in a file with
+another id are taken again, and other rows under a known id are not taken.
+
+- A table is one table however its name is written (`bill`, `BILL`, `"Bill"`, `public.bill`).
+  A rename keeps the memory.
+- A partition shares its parent's memory: a file imported into the table by name is not taken
+  again into one of its partitions, nor the other way round. A table brings its memory along
+  when it is attached as a partition. A detached partition starts with none: a file whose
+  rows it already holds would be taken again.
+- Dropping the table drops the memory. Dropping a partition (by hand or by `retention`) and
+  `TRUNCATE` do not: the files whose rows went are still known, and are not taken again.
 
 ## With COPY
 
@@ -142,5 +156,9 @@ stored.
 - A `PUBLISH TO` message is sent after the commit. If the server stops between the two, the
   import stands and the message is missing. A transaction ended with `PREPARE TRANSACTION`
   sends none.
-- Needs the right to read the table (and to delete from it, for `DRAIN`), to insert into the
-  target, and to create the pieces table.
+- The role that runs the statement needs `SELECT` on the whole table to export it (and
+  `DELETE`, for `DRAIN`), `INSERT` on the whole table to import into it, `SELECT` on the pieces
+  table it imports from, and `CREATE` on the schema for the pieces table an export makes, which
+  the role then owns. Rights on some columns only are not enough.
+- A role that a row-level security policy holds on the table is refused (`0A000`): a file
+  carries rows whole, past the policies.

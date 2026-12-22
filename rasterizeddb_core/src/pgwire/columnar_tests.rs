@@ -1979,3 +1979,269 @@ async fn deleted_rows_give_their_room_back() {
     assert_eq!(end().await, 0);
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM rg").await, "0");
 }
+
+async fn partitions_of(db: &Arc<Database>, parent: &str) -> Vec<String> {
+    crate::core::rql::declared_partitions::partition_names(db, parent, None).await.unwrap()
+}
+
+/// What a session does to its temporary table is done to no permanent table
+/// of the same name. `DROP TABLE` of one dropped every partition of the
+/// analytics table it shadowed, and forgot the files a column-only one had
+/// taken; an `IMPORT` went into the permanent one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_temporary_table_leaves_the_permanent_one_of_its_name_alone() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let columns = "ts TIMESTAMPTZ NOT NULL, v INT";
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE tn ({columns}) WITH (partition_interval = '1 day')")).await;
+    ok(&db, &mut s, "INSERT INTO tn VALUES ('2026-01-01', 1), ('2026-01-02', 2), ('2026-01-03', 3)").await;
+    ok(&db, &mut s, &format!("CREATE TABLE tc ({columns}) USING column_only")).await;
+    ok(&db, &mut s, "INSERT INTO tc VALUES ('2026-01-01', 1)").await;
+    ok(&db, &mut s, "EXPORT CRDB FROM tc INTO tcp").await;
+    ok(&db, &mut s, "IMPORT CRDB INTO tc FROM tcp ONCE").await;
+    ok(&db, &mut s, "CREATE ROLE reader LOGIN").await;
+    ok(&db, &mut s, "GRANT SELECT ON tn TO reader").await;
+    let partitions = partitions_of(&db, "tn").await;
+    assert_eq!(partitions.len(), 3);
+
+    let mine = "CREATE TEMP TABLE tn (a INT, v INT)";
+    let scripts: &[&[&str]] = &[
+        &[mine, "INSERT INTO tn VALUES (1, 1)", "ALTER TABLE tn ADD COLUMN y INT", "CREATE INDEX tnx ON tn (v)", "TRUNCATE tn", "DROP TABLE tn"],
+        &[mine, "DROP TABLE IF EXISTS tn CASCADE"],
+        &["BEGIN", mine, "ALTER TABLE tn ADD COLUMN y INT", "DROP TABLE tn", "COMMIT"],
+        &[mine, "BEGIN", "DROP TABLE tn", "COMMIT"],
+        &[mine, "BEGIN", "DROP TABLE tn", "ROLLBACK", "DROP TABLE tn"],
+        &[mine, "DO $$ BEGIN DROP TABLE tn; END $$"],
+        &["CREATE TEMP TABLE tc (a INT)", "DROP TABLE tc"],
+        &["CREATE TEMP TABLE tc (a INT)", "BEGIN", "DROP TABLE tc", "COMMIT"],
+        &[mine, "ALTER TABLE tn RENAME TO elsewhere", "DROP TABLE elsewhere"],
+    ];
+    for script in scripts {
+        for sql in *script {
+            ok(&db, &mut s, sql).await;
+        }
+        assert_eq!(one(&db, &mut s, "SELECT sum(v) FROM tn").await, "6", "{script:?}");
+        assert_eq!(partitions_of(&db, "tn").await, partitions, "{script:?}");
+        let rights = crate::core::rql::privileges::load(&db, None).await.unwrap();
+        assert!(rights.iter().any(|r| r.relation == "tn" && r.grantee == "reader"), "{script:?}: the grants went");
+        ok(&db, &mut s, "IMPORT CRDB INTO tc FROM tcp ONCE").await;
+        assert_eq!(one(&db, &mut s, "SELECT count(*) FROM tc").await, "2", "{script:?}: the file was taken again");
+    }
+
+    // A file goes into, and comes out of, the temporary table; `public.` is
+    // the permanent one.
+    ok(&db, &mut s, &format!("CREATE TEMP TABLE tc ({columns})")).await;
+    ok(&db, &mut s, "CREATE TEMP TABLE pieces (seq INTEGER PRIMARY KEY, piece BYTEA NOT NULL)").await;
+    ok(&db, &mut s, "INSERT INTO pieces SELECT seq, piece FROM tcp").await;
+    for _ in 0..2 {
+        ok(&db, &mut s, "IMPORT CRDB INTO tc FROM pieces").await;
+    }
+    ok(&db, &mut s, "IMPORT CRDB INTO public.tc FROM pieces").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM tc").await, "2");
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM public.tc").await, "3");
+    ok(&db, &mut s, "EXPORT CRDB FROM tc INTO tcp2 DRAIN").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM tc").await, "0");
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM public.tc").await, "3");
+    ok(&db, &mut s, "EXPORT CRDB FROM public.tc INTO tcp3 DRAIN").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM public.tc").await, "0");
+
+    // A partition's name is one too: what is routed to it goes to it.
+    ok(&db, &mut s, &format!("CREATE TEMP TABLE {} ({columns})", partitions[0])).await;
+    ok(&db, &mut s, "INSERT INTO tn VALUES ('2026-01-01', 10), ('2026-01-02', 20)").await;
+    assert_eq!(one(&db, &mut s, "SELECT sum(v) FROM tn").await, "36");
+    ok(&db, &mut s, "UPDATE tn SET v = v + 1").await;
+    ok(&db, &mut s, "ALTER TABLE tn ADD COLUMN w INT").await;
+    assert_eq!(one(&db, &mut s, "SELECT sum(v) FROM tn").await, "41");
+    assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM {}", partitions[0])).await, "0");
+    ok(&db, &mut s, "TRUNCATE tn").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM tn").await, "0");
+
+    // The permanent table, named as such, goes with its partitions alone.
+    ok(&db, &mut s, mine).await;
+    ok(&db, &mut s, "INSERT INTO tn VALUES (7, 7)").await;
+    ok(&db, &mut s, "DROP TABLE public.tn").await;
+    assert_eq!(one(&db, &mut s, "SELECT v FROM tn").await, "7");
+    assert!(!db.has_table("tn") && partitions.iter().all(|p| !db.has_table(p)));
+    assert_eq!(one(&db, &mut s, &format!("SELECT count(*) FROM {}", partitions[0])).await, "0");
+}
+
+/// `ONCE` knows a table by one name, however it is written, renamed or
+/// named by a partition; and the names earlier versions wrote are read.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_is_taken_once_whatever_the_table_is_called() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let columns = "ts TIMESTAMPTZ NOT NULL, v INT";
+    ok(&db, &mut s, &format!("CREATE TABLE src ({columns}) USING column_only")).await;
+    ok(&db, &mut s, "INSERT INTO src VALUES ('2026-01-01', 1)").await;
+    for pieces in ["p1", "p2", "p3", "p4"] {
+        ok(&db, &mut s, &format!("EXPORT CRDB FROM src INTO {pieces}")).await;
+    }
+    let count = |t: &str| format!("SELECT count(*) FROM {t}");
+
+    ok(&db, &mut s, &format!("CREATE TABLE bill ({columns}) USING column_only")).await;
+    for name in ["bill", "\"BILL\"", "public.\"Bill\"", "BILL"] {
+        ok(&db, &mut s, &format!("IMPORT CRDB INTO {name} FROM p1 ONCE")).await;
+        assert_eq!(one(&db, &mut s, &count("bill")).await, "1", "{name}");
+    }
+    // As an earlier version kept it: under the name one statement wrote.
+    // (The names are read once: as after a restart.)
+    let as_written = |name: &str, was: &str| format!("UPDATE __rdb_crdb_files SET tbl = '{name}', id = file_id || '/{name}' WHERE tbl = '{was}'");
+    crate::core::rql::declared_partitions::rows(&db, &as_written("BILL", "bill"), None).await.unwrap();
+    super::declared_partition_statements::crdb::forget_old_names(&db);
+    ok(&db, &mut s, "IMPORT CRDB INTO bill FROM p1 ONCE").await;
+    assert_eq!(one(&db, &mut s, &count("bill")).await, "1");
+    ok(&db, &mut s, "ALTER TABLE bill RENAME TO \"Ledger\"").await;
+    for name in ["\"Ledger\"", "\"LEDGER\""] {
+        ok(&db, &mut s, &format!("IMPORT CRDB INTO {name} FROM p1 ONCE")).await;
+        assert_eq!(one(&db, &mut s, &count("\"Ledger\"")).await, "1", "{name}");
+    }
+
+    // A partition's memory is the whole table's.
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE ev ({columns}) WITH (partition_interval = '1 day')")).await;
+    ok(&db, &mut s, "IMPORT CRDB INTO ev FROM p1 ONCE").await;
+    let part = partitions_of(&db, "ev").await.remove(0);
+    ok(&db, &mut s, &format!("IMPORT CRDB INTO {part} FROM p1 ONCE")).await;
+    assert_eq!(one(&db, &mut s, &count("ev")).await, "1");
+    ok(&db, &mut s, &format!("IMPORT CRDB INTO {part} FROM p2 ONCE")).await;
+    ok(&db, &mut s, "IMPORT CRDB INTO ev FROM p2 ONCE").await;
+    assert_eq!(one(&db, &mut s, &count("ev")).await, "2");
+    // One an earlier version kept under the partition.
+    crate::core::rql::declared_partitions::rows(&db, &as_written(&part, "ev"), None).await.unwrap();
+    super::declared_partition_statements::crdb::forget_old_names(&db);
+    ok(&db, &mut s, "IMPORT CRDB INTO ev FROM p2 ONCE").await;
+    assert_eq!(one(&db, &mut s, &count("ev")).await, "2");
+    // A table brings the files it took when it is attached.
+    ok(&db, &mut s, &format!("CREATE TABLE apart ({columns}) USING columnar")).await;
+    ok(&db, &mut s, "IMPORT CRDB INTO apart FROM p3 ONCE").await;
+    ok(&db, &mut s, "UPDATE apart SET ts = '2026-02-01'").await;
+    ok(&db, &mut s, "ALTER TABLE ev ATTACH PARTITION apart FOR VALUES FROM ('2026-02-01') TO ('2026-02-02')").await;
+    for name in ["ev", "apart", part.as_str()] {
+        ok(&db, &mut s, &format!("IMPORT CRDB INTO {name} FROM p3 ONCE")).await;
+        assert_eq!(one(&db, &mut s, &count("ev")).await, "3", "{name}");
+    }
+    // Gone with the table.
+    ok(&db, &mut s, "IMPORT CRDB INTO ev FROM p4 ONCE").await;
+    ok(&db, &mut s, "DROP TABLE ev").await;
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE ev ({columns}) WITH (partition_interval = '1 day')")).await;
+    ok(&db, &mut s, "IMPORT CRDB INTO ev FROM p4 ONCE").await;
+    assert_eq!(one(&db, &mut s, &count("ev")).await, "1");
+}
+
+/// A drain takes out exactly the rows it wrote: a write that is under way
+/// when it starts is waited for, and is in the file. It locked the
+/// partitioned table and not its partitions, wrote the value a row had and
+/// deleted the one it was given since.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drain_of_a_keyed_analytics_table_loses_no_upsert() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE ANALYTICS TABLE ch (ts TIMESTAMPTZ NOT NULL, k INT NOT NULL, n BIGINT NOT NULL, PRIMARY KEY (k, ts)) WITH (partition_interval = '1 day')").await;
+    ok(&db, &mut s, "CREATE TABLE got (ts TIMESTAMPTZ, k INT, n BIGINT)").await;
+    let upsert = |k: i64| {
+        format!("INSERT INTO ch AS c VALUES ('2026-01-0{}', {k}, 1) ON CONFLICT (k, ts) DO UPDATE SET n = c.n + excluded.n", k % 3 + 1)
+    };
+    for k in 0..9 {
+        ok(&db, &mut s, &upsert(k)).await;
+    }
+    // One write left open while the drain starts.
+    let mut writer = session(&db);
+    ok(&db, &mut writer, "BEGIN").await;
+    ok(&db, &mut writer, &upsert(4)).await;
+    let (db2, started) = (db.clone(), std::time::Instant::now());
+    let drain = tokio::spawn(async move {
+        let mut d = session(&db2);
+        ok(&db2, &mut d, "EXPORT CRDB FROM ch INTO d0 DRAIN").await;
+        started.elapsed()
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+    ok(&db, &mut writer, "COMMIT").await;
+    let took = tokio::time::timeout(std::time::Duration::from_secs(60), drain).await.expect("the drain ended").unwrap();
+    assert!(took.as_millis() >= 600, "the drain did not wait: {took:?}");
+    ok(&db, &mut s, "IMPORT CRDB INTO got FROM d0").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) || ' ' || sum(n) FROM got").await, "9 10");
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM ch").await, "0");
+
+    // Many at once: what the files hold and what is left is what was written.
+    let writers: Vec<_> = (0..3i64)
+        .map(|w| {
+            let db = db.clone();
+            tokio::spawn(async move {
+                let mut s = session(&db);
+                let mut done = 0i64;
+                for i in 0..150 {
+                    let k = (i * 7 + w) % 9;
+                    let sql = format!(
+                        "INSERT INTO ch AS c VALUES ('2026-01-0{}', {k}, 1) ON CONFLICT (k, ts) DO UPDATE SET n = c.n + excluded.n", k % 3 + 1);
+                    done += send(&db, &mut s, &sql).await.is_ok() as i64;
+                }
+                done
+            })
+        })
+        .collect();
+    let mut drains = 0;
+    while !writers.iter().all(|w| w.is_finished()) || drains == 0 {
+        drains += 1;
+        if let Err(e) = send(&db, &mut s, &format!("EXPORT CRDB FROM ch INTO e{drains} DRAIN")).await {
+            assert!(e.contains("40001") || e.contains("40P01"), "{e}");
+            continue;
+        }
+        ok(&db, &mut s, &format!("IMPORT CRDB INTO got FROM e{drains}")).await;
+        ok(&db, &mut s, &format!("DROP TABLE e{drains}")).await;
+    }
+    let mut wrote = 10;
+    for w in writers {
+        wrote += w.await.unwrap();
+    }
+    let total = one(&db, &mut s, "SELECT (SELECT coalesce(sum(n), 0) FROM ch) + (SELECT sum(n) FROM got)").await;
+    assert_eq!(total, wrote.to_string(), "after {drains} drains");
+
+    // Under a snapshot older than a write: refused, and nothing is gone.
+    ok(&db, &mut s, &upsert(4)).await;
+    let before = one(&db, &mut s, "SELECT sum(n) FROM ch").await.parse::<i64>().unwrap();
+    ok(&db, &mut s, "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
+    one(&db, &mut s, "SELECT count(*) FROM ch").await;
+    ok(&db, &mut writer, &upsert(4)).await;
+    let e = failed(&db, &mut s, "EXPORT CRDB FROM ch INTO late DRAIN").await;
+    assert!(e.contains("40001"), "{e}");
+    ok(&db, &mut s, "ROLLBACK").await;
+    assert_eq!(one(&db, &mut s, "SELECT sum(n) FROM ch").await, (before + 1).to_string());
+}
+
+/// `column_only_after` with an age is refused where `'0'` is: no partition
+/// of such a table could ever change kind, and only the job's log said so.
+#[tokio::test(flavor = "multi_thread")]
+async fn column_only_after_is_refused_where_no_partition_could_become_one() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let columns = "id BIGINT NOT NULL, ts TIMESTAMPTZ NOT NULL";
+    for (body, with) in [
+        (format!("{columns}, PRIMARY KEY (id, ts)"), "'2 days'"),
+        (format!("{columns}, UNIQUE (id, ts)"), "'2 days'"),
+        (format!("{columns}, j JSONB"), "'1 month'"),
+    ] {
+        let e = failed(&db, &mut s, &format!("CREATE ANALYTICS TABLE bad ({body}) WITH (column_only_after = {with})")).await;
+        assert!(e.contains("0A000") && e.contains("column_only_after"), "{body}: {e}");
+        assert!(!db.has_table("bad"), "{body}");
+    }
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE kd ({columns}, PRIMARY KEY (id, ts)) WITH (columnar_after = '1 day')")).await;
+    let e = failed(&db, &mut s, "ALTER TABLE kd SET (column_only_after = '2 days')").await;
+    assert!(e.contains("0A000") && e.contains("column_only_after"), "{e}");
+    ok(&db, &mut s, "ALTER TABLE kd SET (retention = '1 year')").await;
+    ok(&db, &mut s, "ALTER TABLE kd RESET (column_only_after)").await;
+    // The other way round: the setting first, then the key, or the index.
+    ok(&db, &mut s, &format!("CREATE ANALYTICS TABLE ag ({columns}, v INT) WITH (partition_interval = '1 day', column_only_after = '2 days')")).await;
+    ok(&db, &mut s, "INSERT INTO ag VALUES (1, now(), 1)").await;
+    for sql in ["ALTER TABLE ag ADD PRIMARY KEY (id, ts)", "CREATE INDEX agv ON ag (v)", "ALTER TABLE ag ADD COLUMN j JSONB"] {
+        let e = failed(&db, &mut s, sql).await;
+        assert!(e.contains("0A000") && e.contains("column_only_after"), "{sql}: {e}");
+    }
+    ok(&db, &mut s, "ALTER TABLE ag ADD COLUMN w INT").await;
+    ok(&db, &mut s, "ALTER TABLE ag RESET (column_only_after)").await;
+    ok(&db, &mut s, "ALTER TABLE ag ADD PRIMARY KEY (id, ts)").await;
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM ag").await, "1");
+    // A table by time needs a time.
+    let e = failed(&db, &mut s, "CREATE ANALYTICS TABLE nt (ts BIGINT NOT NULL, v INT)").await;
+    assert!(e.contains("42P16") && e.contains("USING columnar"), "{e}");
+    assert!(!db.has_table("nt"));
+}
