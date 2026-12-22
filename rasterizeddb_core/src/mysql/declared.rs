@@ -84,7 +84,7 @@ fn mysql_text(tokens: &[Token]) -> Option<String> {
         let close = matching_paren(tokens, 1)?;
         for part in split_commas(&tokens[2..close]) {
             args.push(match part.as_slice() {
-                [Token { tok: Tok::Str(s), .. }] => format!("'{}'", String::from_utf8_lossy(s).replace('\'', "''")),
+                [Token { tok: Tok::Str(s), .. }] => mysql_string(&String::from_utf8_lossy(s)),
                 [Token { tok: Tok::Num(n), .. }] => n.clone(),
                 _ => return None,
             });
@@ -231,24 +231,47 @@ pub(crate) fn type_statements(cx: &Cx) -> Vec<String> {
     let lit = |s: &str| string_sql(s.as_bytes());
     let key = |t: &str, c: &str| lit(&format!("{t}.{c}"));
     let mut out = Vec::new();
+    // The records written, by id, the last of an id counting: one statement
+    // for all of them, not one a column.
+    let mut pending: Vec<(String, Option<String>)> = Vec::new();
+    let flush = |pending: &mut Vec<(String, Option<String>)>, out: &mut Vec<String>| {
+        let (kept, gone): (Vec<_>, Vec<_>) = pending.drain(..).partition(|(_, row)| row.is_some());
+        if exists && !gone.is_empty() {
+            let ids: Vec<String> = gone.into_iter().map(|(id, _)| id).collect();
+            out.push(format!("DELETE FROM {TYPES_TABLE} WHERE id IN ({})", ids.join(", ")));
+        }
+        if !kept.is_empty() {
+            let rows: Vec<String> = kept.into_iter().filter_map(|(_, row)| row).collect();
+            out.push(format!(
+                "INSERT INTO {TYPES_TABLE} (id, tbl, col, decl, engine) VALUES {} ON CONFLICT (id) DO UPDATE SET decl = excluded.decl, engine = excluded.engine",
+                rows.join(", ")
+            ));
+        }
+    };
     if !exists {
         out.push(format!(
             "CREATE TABLE IF NOT EXISTS {TYPES_TABLE} (id text PRIMARY KEY, tbl text NOT NULL, col text NOT NULL, decl text NOT NULL, engine text NOT NULL)"
         ));
     }
     for op in &cx.meta {
-        match op {
-            MetaOp::Type(t, c, Some((decl, engine))) => out.push(format!(
-                "INSERT INTO {TYPES_TABLE} (id, tbl, col, decl, engine) VALUES ({}, {}, {}, {}, {}) ON CONFLICT (id) DO UPDATE SET decl = excluded.decl, engine = excluded.engine",
-                key(t, c),
-                lit(t),
-                lit(c),
-                lit(decl),
-                lit(engine)
-            )),
+        let record = match op {
+            MetaOp::Type(t, c, Some((decl, engine))) => {
+                Some((key(t, c), Some(format!("({}, {}, {}, {}, {})", key(t, c), lit(t), lit(c), lit(decl), lit(engine)))))
+            }
             // A new column of the name: a table dropped by another front end
             // may have left its record.
-            MetaOp::Type(t, c, None) | MetaOp::Unset(t, c) if exists => out.push(format!("DELETE FROM {TYPES_TABLE} WHERE id = {}", key(t, c))),
+            MetaOp::Type(t, c, None) | MetaOp::Unset(t, c) => Some((key(t, c), None)),
+            _ => None,
+        };
+        if let Some((id, row)) = record {
+            pending.retain(|(p, _)| *p != id);
+            pending.push((id, row));
+            continue;
+        }
+        if matches!(op, MetaOp::DropTable(_) | MetaOp::RenameTable(..) | MetaOp::RenameColumn(..)) {
+            flush(&mut pending, &mut out);
+        }
+        match op {
             MetaOp::DropTable(t) if exists => out.push(format!("DELETE FROM {TYPES_TABLE} WHERE tbl = {}", lit(t))),
             MetaOp::RenameTable(a, b) if exists => out.push(format!(
                 "UPDATE {TYPES_TABLE} SET tbl = {b}, id = {b} || '.' || col WHERE tbl = {a}",
@@ -264,6 +287,7 @@ pub(crate) fn type_statements(cx: &Cx) -> Vec<String> {
             _ => {}
         }
     }
+    flush(&mut pending, &mut out);
     out
 }
 
@@ -342,7 +366,9 @@ pub(crate) fn mysql_expression(text: &str) -> Option<String> {
                 if call {
                     match upper.as_str() {
                         "GEN_RANDOM_UUID" => out.push_str("uuid"),
-                        "IN" | "AND" | "OR" | "NOT" | "COALESCE" | "UPPER" | "LOWER" | "CHAR_LENGTH" | "LENGTH" | "ABS" | "ROUND"
+                        // Characters here, bytes in MySQL.
+                        "LENGTH" => out.push_str("CHAR_LENGTH"),
+                        "IN" | "AND" | "OR" | "NOT" | "COALESCE" | "UPPER" | "LOWER" | "CHAR_LENGTH" | "OCTET_LENGTH" | "ABS" | "ROUND"
                         | "FLOOR" | "CEIL" | "MOD" | "NULLIF" | "TRIM" | "CONCAT" | "NOW" | "WHEN" | "THEN" | "ELSE" | "CASE"
                         | "LIKE" | "BETWEEN" => out.push_str(w),
                         _ => return None,
@@ -520,7 +546,9 @@ fn query_words(tokens: &[Token]) -> Option<Vec<Token>> {
                 if foreign || (call && ENGINE_FUNCTIONS.iter().any(|f| w.eq_ignore_ascii_case(f))) {
                     return None;
                 }
-                out.push(t.clone());
+                // Characters here, bytes in MySQL.
+                let length = call && w.eq_ignore_ascii_case("LENGTH");
+                out.push(if length { Token { space: t.space, ..Token::word("CHAR_LENGTH") } } else { t.clone() });
             }
             Tok::Quoted(_) | Tok::Str(_) | Tok::Num(_) => out.push(t.clone()),
             _ => return None,
@@ -556,6 +584,9 @@ mod tests {
             ("INT(11) UNSIGNED", Some("int unsigned")),
             ("ENUM('a','it''s')", Some("enum('a','it''s')")),
             ("SET('x', 'y')", Some("set('x','y')")),
+            // Mutation: a member's backslash printed bare, which MySQL reads
+            // as an escape.
+            (r"ENUM('a\\b')", Some(r"enum('a\\b')")),
             ("BIT(8)", Some("bit(8)")),
             ("BIT", Some("bit(1)")),
             ("TINYINT(1)", Some("tinyint(1)")),
@@ -595,6 +626,8 @@ mod tests {
     fn expressions_are_mysqls_or_left_out() {
         assert_eq!(mysql_expression("\"Qty\" > 0 AND s <> 'a''b'").as_deref(), Some("`Qty` > 0 AND s <> 'a''b'"));
         assert_eq!(mysql_expression("gen_random_uuid()").as_deref(), Some("uuid()"));
+        // Mutation: `length` kept, which counts bytes in MySQL.
+        assert_eq!(mysql_expression("length(a) > 2 AND octet_length(b) < 9").as_deref(), Some("CHAR_LENGTH(a) > 2 AND octet_length(b) < 9"));
         assert_eq!(mysql_expression("(a)::text = 'x'"), None);
         assert_eq!(mysql_expression("a ~ '^x'"), None);
         assert_eq!(mysql_expression("my_function(a)"), None);
@@ -609,6 +642,7 @@ mod tests {
             ("SELECT a || 'x' || b AS s FROM t", Some("SELECT CONCAT(CONCAT(a, 'x'), b) AS s FROM t")),
             ("SELECT (a + 1)::text FROM t", Some("SELECT CAST((a + 1) AS CHAR) FROM t")),
             ("SELECT t.a::bigint FROM t ORDER BY a NULLS FIRST", Some("SELECT CAST(t.a AS SIGNED) FROM t ORDER BY a")),
+            ("SELECT length(a) FROM t", Some("SELECT CHAR_LENGTH(a) FROM t")),
             ("SELECT string_agg(a, ',') FROM t", None),
             ("SELECT a FROM t ORDER BY a NULLS LAST", None),
             ("SELECT a::int[] FROM t", None),

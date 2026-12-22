@@ -4085,6 +4085,29 @@ fn rewrite_alter_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyErr
                 // `name type attrs…` → TYPE, then NULL-ness and default.
                 let without_name = column.splitn(2, ' ').nth(1).unwrap_or("").to_string();
                 let (pg_type, attrs) = split_type_attrs(&without_name);
+                // `MODIFY id INT NOT NULL AUTO_INCREMENT`, as phpMyAdmin ends
+                // a dump: the integer type, and a sequence as its default.
+                let counted = crate::core::rql::sequence::serial_type(&pg_type).is_some();
+                let pg_type = match pg_type.as_str() {
+                    "smallserial" => "smallint".to_string(),
+                    "serial" => "integer".into(),
+                    "bigserial" => "bigint".into(),
+                    _ => pg_type,
+                };
+                // Outside a default's quotes.
+                let says = |words: &str| attrs.split('\'').step_by(2).any(|part| part.contains(words));
+                // The default there is; an identity column's is left alone.
+                let had = database.schema_view(&stored_key(&table)).and_then(|v| {
+                    let defaults = &v.schema().defaults;
+                    crate::core::rql::column_default::expression_for(&old, defaults)
+                        .filter(|e| !e.is_empty())
+                        .map(|e| (e.to_string(), crate::core::rql::column_default::identity_of(&old, defaults).is_some()))
+                });
+                let numbered = had.as_ref().is_some_and(|(e, identity)| *identity || crate::core::rql::sequence::parse_nextval(e).is_some());
+                // The new definition replaces the old one's default too.
+                if had.is_some_and(|(_, identity)| !identity) && !says("DEFAULT ") && !(counted && numbered) {
+                    statements.push(format!("ALTER TABLE {t} ALTER COLUMN {} DROP DEFAULT", ident_sql(&new)));
+                }
                 // MySQL converts the stored values implicitly; across text
                 // and a non-text type the engine wants the cast written
                 // (Keycloak 21.1.0: `MODIFY DECISION_STRATEGY TINYINT` over
@@ -4105,7 +4128,7 @@ fn rewrite_alter_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyErr
                     "ALTER TABLE {t} ALTER COLUMN {} TYPE {pg_type}{using}",
                     ident_sql(&new)
                 ));
-                if attrs.contains("NOT NULL") {
+                if says("NOT NULL") || counted {
                     statements.push(format!(
                         "ALTER TABLE {t} ALTER COLUMN {} SET NOT NULL",
                         ident_sql(&new)
@@ -4116,14 +4139,7 @@ fn rewrite_alter_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyErr
                         ident_sql(&new)
                     ));
                 }
-                if let Some(at) = attrs.find("DEFAULT ") {
-                    let value = attrs[at + 8..]
-                        .split(" NOT NULL")
-                        .next()
-                        .unwrap_or("")
-                        .split(" NULL")
-                        .next()
-                        .unwrap_or("");
+                if let Some(value) = default_value(&attrs) {
                     statements.push(format!(
                         "ALTER TABLE {t} ALTER COLUMN {} SET DEFAULT {}",
                         ident_sql(&new),
@@ -4132,6 +4148,22 @@ fn rewrite_alter_table(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, MyErr
                 }
                 for c in checks {
                     statements.push(format!("ALTER TABLE {t} ADD {c}"));
+                }
+                for key in ["PRIMARY KEY", "UNIQUE"] {
+                    if says(key) {
+                        statements.push(format!("ALTER TABLE {t} ADD {key} ({})", ident_sql(&new)));
+                    }
+                }
+                if counted && !numbered {
+                    let sequence = crate::core::rql::sequence::sequence_name(&stored_name(&table), &engine_column(&new));
+                    statements.push(format!(
+                        "ALTER TABLE {t} ALTER COLUMN {} SET DEFAULT nextval({})",
+                        ident_sql(&new),
+                        string_sql(sequence.as_bytes())
+                    ));
+                    // Past the largest id there is; an `AUTO_INCREMENT = n`
+                    // beside it comes after.
+                    cx.counters.insert(0, super::declared::counter_statement(&table, 1));
                 }
             }
             "ALTER" => {
@@ -4255,6 +4287,18 @@ fn strip_position(def: &mut Vec<Token>) {
     } else if def.len() >= 2 && def[def.len() - 2].is_word("AFTER") {
         def.truncate(def.len() - 2);
     }
+}
+
+/// The value after `DEFAULT` in a column's attributes: to the next attribute
+/// outside its quotes.
+fn default_value(attrs: &str) -> Option<&str> {
+    let value = &attrs[attrs.find("DEFAULT ")? + "DEFAULT ".len()..];
+    let mut quoted = false;
+    let end = value.char_indices().find(|&(at, ch)| {
+        quoted ^= ch == '\'';
+        !quoted && [" NOT NULL", " NULL", " PRIMARY KEY", " UNIQUE", " CHECK", " REFERENCES", " CONSTRAINT"].iter().any(|a| value[at..].starts_with(a))
+    });
+    Some(value[..end.map_or(value.len(), |(at, _)| at)].trim())
 }
 
 fn split_type_attrs(text: &str) -> (String, String) {
@@ -6090,11 +6134,9 @@ mod tests {
              INSERT INTO __rdb_mysql_names (id, tbl, col, shown) VALUES ('users.email', 'users', 'email', 'Email') \
              ON CONFLICT (id) DO UPDATE SET shown = excluded.shown; \
              CREATE TABLE IF NOT EXISTS __rdb_mysql_types (id text PRIMARY KEY, tbl text NOT NULL, col text NOT NULL, decl text NOT NULL, engine text NOT NULL); \
-             INSERT INTO __rdb_mysql_types (id, tbl, col, decl, engine) VALUES ('users.id', 'users', 'id', 'bigint unsigned', 'bigint') \
-             ON CONFLICT (id) DO UPDATE SET decl = excluded.decl, engine = excluded.engine; \
-             INSERT INTO __rdb_mysql_types (id, tbl, col, decl, engine) VALUES ('users.role', 'users', 'role', 'enum(''admin'',''user'')', 'varchar(5)') \
-             ON CONFLICT (id) DO UPDATE SET decl = excluded.decl, engine = excluded.engine; \
-             INSERT INTO __rdb_mysql_types (id, tbl, col, decl, engine) VALUES ('users.bio', 'users', 'bio', 'longtext', 'text') \
+             INSERT INTO __rdb_mysql_types (id, tbl, col, decl, engine) VALUES ('users.id', 'users', 'id', 'bigint unsigned', 'bigint'), \
+             ('users.role', 'users', 'role', 'enum(''admin'',''user'')', 'varchar(5)'), \
+             ('users.bio', 'users', 'bio', 'longtext', 'text') \
              ON CONFLICT (id) DO UPDATE SET decl = excluded.decl, engine = excluded.engine",
             "`Email`'s spelling is recorded for SELECT *"
         );
@@ -6144,6 +6186,26 @@ mod tests {
             tr(&e, "ALTER TABLE t MODIFY c BIGINT NULL"),
             "ALTER TABLE t ALTER COLUMN c TYPE bigint; ALTER TABLE t ALTER COLUMN c DROP NOT NULL"
         );
+        // The end of a phpMyAdmin dump. Mutation: `TYPE serial`, which makes
+        // the column no sequence.
+        let numbered = tr(&e, "ALTER TABLE t MODIFY id INT NOT NULL AUTO_INCREMENT");
+        assert!(
+            numbered.starts_with(
+                "ALTER TABLE t ALTER COLUMN id TYPE integer; ALTER TABLE t ALTER COLUMN id SET NOT NULL; \
+                 ALTER TABLE t ALTER COLUMN id SET DEFAULT nextval('t_id_seq')"
+            ),
+            "{numbered}"
+        );
+        // A key in the definition is made; a default's text is no key.
+        assert_eq!(
+            tr(&e, "ALTER TABLE t MODIFY c INT NOT NULL UNIQUE"),
+            "ALTER TABLE t ALTER COLUMN c TYPE integer; ALTER TABLE t ALTER COLUMN c SET NOT NULL; ALTER TABLE t ADD UNIQUE (c)"
+        );
+        assert!(!tr(&e, "ALTER TABLE t MODIFY c VARCHAR(20) DEFAULT 'a UNIQUE b'").contains("ADD UNIQUE"));
+        // Mutation: a default cut at a word inside its quotes.
+        assert_eq!(default_value(" DEFAULT 'it''s NOT NULL' NOT NULL"), Some("'it''s NOT NULL'"));
+        assert_eq!(default_value(" NOT NULL DEFAULT 5 UNIQUE"), Some("5"));
+        assert_eq!(default_value(" NOT NULL"), None);
         assert_eq!(tr(&e, "RENAME TABLE a TO b"), "ALTER TABLE a RENAME TO b");
         assert_eq!(
             tr(&e, "DROP TABLE IF EXISTS a, `b`"),
