@@ -4266,10 +4266,19 @@ impl SessionState {
     /// Takes the session's zone from its settings, or from its login.
     fn read_zone(&mut self) {
         let login = self.startup_settings.4.unwrap_or_default();
+        let was = self.zone;
         self.zone = match self.settings.get("timezone") {
             Some(name) => crate::core::session_zone::parse(name).map_or(login, |(zone, _)| zone),
             None => login,
         };
+        if was != self.zone {
+            // A learned parse may hold a constant as the old zone read it.
+            self.text_shapes.clear();
+            for statement in self.statements.values_mut() {
+                statement.prepared = PreparedSelect::Unknown;
+                statement.write = learned_write::Learned::default();
+            }
+        }
         crate::core::session_zone::set_session(self.zone);
     }
 

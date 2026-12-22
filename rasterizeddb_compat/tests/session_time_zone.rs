@@ -148,8 +148,8 @@ async fn a_login_names_its_zone() {
     assert_eq!(refused.code().map(|c| c.code()), Some("22023"), "{refused}");
 }
 
-/// What is kept with a table is the same whoever writes: a default, a CHECK
-/// and a generated column read a bare timestamp as UTC.
+/// What is kept with a table is the same whoever writes: a default and a CHECK
+/// read a bare timestamp as UTC.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tables_own_values_do_not_follow_the_writers_zone() {
     let server = TestServer::start().await.expect("server");
@@ -171,4 +171,83 @@ async fn a_tables_own_values_do_not_follow_the_writers_zone() {
         psql(&client, "SELECT id, p = at AT TIME ZONE 'UTC', p = at AT TIME ZONE 'Europe/Sofia' FROM t WHERE id < 3 ORDER BY id").await,
         ["1|t|f", "2|f|t"]
     );
+}
+
+/// A generated column is computed from the instant its row stores, whether
+/// the bare timestamp came by `INSERT` or by `UPDATE`.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_generated_column_reads_the_stored_instant() {
+    let server = TestServer::start().await.expect("server");
+    let client = connect(&config(&server)).await;
+    client
+        .batch_execute(
+            "SET TIME ZONE 'Europe/Sofia'; \
+             CREATE TABLE t (id INT PRIMARY KEY, w TIMESTAMPTZ, u TIMESTAMP GENERATED ALWAYS AS (w AT TIME ZONE 'UTC') STORED); \
+             INSERT INTO t (id, w) VALUES (1, '2026-07-01 12:00'), (2, NULL); \
+             UPDATE t SET w = '2026-07-01 12:00' WHERE id = 2",
+        )
+        .await
+        .expect("rows");
+    let want = "2026-07-01 12:00:00+03|2026-07-01 09:00:00";
+    assert_eq!(psql(&client, "SELECT w, u FROM t ORDER BY id").await, [want, want]);
+}
+
+/// A statement prepared under one zone and run under another reads its
+/// constant in the zone it runs in, also once its plan was learned.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_prepared_statement_follows_a_change_of_zone() {
+    let server = TestServer::start().await.expect("server");
+    let client = connect(&config(&server)).await;
+    client
+        .batch_execute(
+            "CREATE TABLE t (id INT PRIMARY KEY, w TIMESTAMPTZ, n INT); \
+             INSERT INTO t VALUES (1, '2026-07-01 12:00+00', 0), (2, '2026-07-01 12:00+03', 0), (3, '2026-07-01 12:00+09', 0)",
+        )
+        .await
+        .expect("rows");
+    let read = client.prepare("SELECT id FROM t WHERE w = '2026-07-01 12:00' AND id > $1").await.expect("read");
+    let write = client.prepare("UPDATE t SET w = '2026-07-01 12:00' WHERE id = $1").await.expect("write");
+    client.batch_execute("INSERT INTO t VALUES (9, NULL, 0)").await.expect("a row to write");
+    for (zone, id) in [("UTC", 1), ("Europe/Sofia", 2), ("Asia/Tokyo", 3), ("UTC", 1)] {
+        client.batch_execute(&format!("SET TIME ZONE '{zone}'")).await.expect("zone");
+        for floor in [0i32, -1, -2, -3] {
+            let rows = client.query(&read, &[&floor]).await.expect("read");
+            let ids: Vec<i32> = rows.iter().map(|r| r.get(0)).filter(|id| *id != 9).collect();
+            assert_eq!(ids, [id], "{zone}");
+            assert_eq!(client.execute(&write, &[&9i32]).await.expect("write"), 1);
+        }
+        let same = format!("SELECT count(*) FROM t a JOIN t b ON a.w = b.w WHERE a.id = 9 AND b.id = {id}");
+        assert_eq!(psql(&client, &same).await, ["1"], "{zone}");
+    }
+}
+
+/// A foreign key on timestamps holds in a session of another zone.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_foreign_key_on_a_timestamp_holds_in_any_zone() {
+    let server = TestServer::start().await.expect("server");
+    let client = connect(&config(&server)).await;
+    for (table, ty) in [("p", "TIMESTAMP"), ("w", "TIMESTAMPTZ")] {
+        client
+            .batch_execute(&format!(
+                "SET TIME ZONE 'UTC'; CREATE TABLE {table} (k {ty} PRIMARY KEY); \
+                 CREATE TABLE {table}_child (id INT PRIMARY KEY, k {ty} REFERENCES {table} (k) ON UPDATE CASCADE); \
+                 SET TIME ZONE 'Europe/Sofia'; INSERT INTO {table} VALUES ('2026-07-01 12:00'), ('2026-07-02 12:00'); \
+                 INSERT INTO {table}_child VALUES (1, '2026-07-01 12:00')"
+            ))
+            .await
+            .unwrap_or_else(|e| panic!("{ty}: {e:?}"));
+        for refused in [
+            format!("INSERT INTO {table}_child VALUES (2, '2026-07-01 09:00')"),
+            format!("DELETE FROM {table} WHERE k = '2026-07-01 12:00'"),
+        ] {
+            let e = client.batch_execute(&refused).await.expect_err(&refused);
+            assert_eq!(e.code().map(|c| c.code()), Some("23503"), "{refused}: {e}");
+        }
+        client
+            .batch_execute(&format!("UPDATE {table} SET k = '2026-07-03 12:00' WHERE k = '2026-07-01 12:00'"))
+            .await
+            .unwrap_or_else(|e| panic!("{ty}: {e:?}"));
+        let same = format!("SELECT count(*) FROM {table}_child c WHERE c.k = '2026-07-03 12:00'");
+        assert_eq!(psql(&client, &same).await, ["1"], "{ty}");
+    }
 }
