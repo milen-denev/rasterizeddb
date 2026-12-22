@@ -1286,6 +1286,11 @@ impl DatabaseCatalog {
         let space_factor = if options.with_base { 2 } else { 1 };
         let (lsn, method, bytes) = match &options.point {
             BranchPoint::Now => {
+                // Its counters as they are, not the block each reserves
+                // ahead: the branch goes on at the next id, with no gap.
+                if let Some(source) = self.get(source) {
+                    source.record_clean_shutdown().await;
+                }
                 let (lsn, stats) = copy_live(&source_dir, staging, final_dir, space_factor).await?;
                 (lsn, stats.method().to_string(), stats.bytes)
             }

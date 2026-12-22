@@ -624,8 +624,9 @@ impl Database {
     /// A clean shutdown's record of every table's `SERIAL` counters, exactly
     /// (§10; a plain table's, `row::table::serials`): after the sessions have
     /// ended, so a clean restart resumes with no gap. Called by
-    /// `seal_for_shutdown`; errors are logged, never fatal: a table left as
-    /// it was resumes past its reservation, a gap.
+    /// `seal_for_shutdown`, and before a branch is copied, which statements
+    /// may run beside; errors are logged, never fatal: a table left as it
+    /// was resumes past its reservation, a gap.
     pub async fn record_clean_shutdown(&self) {
         use futures::StreamExt;
         // A rolled back RESTART IDENTITY no insert has come after: its
@@ -641,7 +642,7 @@ impl Database {
                     None => Ok(()),
                 };
                 if let Err(e) = recorded {
-                    warn!("shutdown: the SERIAL high-water of \"{name}\" was not recorded: {e}");
+                    warn!("the exact SERIAL high-water of \"{name}\" was not recorded: {e}");
                 }
             })
             .await;

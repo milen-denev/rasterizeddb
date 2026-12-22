@@ -9555,9 +9555,12 @@ where
     let _running = crate::idle_trim::statement();
     // Zero means no limit, as it does in PostgreSQL, so it produces no
     // deadline rather than one that has already passed.
+    // None in a failed block either, whose statements are refused (25P02) and
+    // whose ROLLBACK must not be: a short limit answered 57014 for both.
+    let block_failed = state.transaction.as_ref().is_some_and(|t| t.failed);
     let deadline = state
         .statement_timeout_ms
-        .filter(|ms| *ms > 0)
+        .filter(|ms| *ms > 0 && !block_failed)
         .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
     // The scan asks this per batch, in the same place it checks the deadline.
     // An autocommit statement's reply ends after its owner has released its

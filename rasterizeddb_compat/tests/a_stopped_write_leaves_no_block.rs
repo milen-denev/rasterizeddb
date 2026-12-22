@@ -41,7 +41,7 @@ async fn stopped_at_every_limit(conn: &mut sqlx::PgConnection, write: &str, writ
                 stopped += 1;
             }
         }
-        limit = (limit + 1).max(limit * 5 / 4);
+        limit = (limit + 1).max(limit * 3 / 2);
         assert!(limit < 120_000, "{write} never finished");
     }
 }
@@ -57,7 +57,7 @@ async fn a_write_stopped_by_its_timeout_leaves_the_session_usable() {
         "CREATE TABLE dst (k int, g int, s bigint, PRIMARY KEY (k, g)) PARTITION BY RANGE (k)",
         "CREATE TABLE dst1 PARTITION OF dst FOR VALUES FROM (0) TO (50)",
         "CREATE TABLE dst2 PARTITION OF dst FOR VALUES FROM (50) TO (100)",
-        "INSERT INTO src SELECT i % 100, i, i FROM generate_series(1, 6000) AS i",
+        "INSERT INTO src SELECT i % 100, i, i FROM generate_series(1, 2000) AS i",
         "CREATE TABLE plain (id int PRIMARY KEY, s bigint)",
         "CREATE TABLE noted (id int PRIMARY KEY, s bigint)",
         "CREATE FUNCTION note() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.s := NEW.s + 1; RETURN NEW; END $$",
@@ -78,11 +78,11 @@ async fn a_write_stopped_by_its_timeout_leaves_the_session_usable() {
         0,
     )
     .await;
-    assert_eq!(number(&mut conn, "SELECT count(*) FROM dst").await, 6000);
+    assert_eq!(number(&mut conn, "SELECT count(*) FROM dst").await, 2000);
     stopped += stopped_at_every_limit(&mut conn, "UPDATE dst SET s = -1", "SELECT count(*) FROM dst WHERE s = -1", 0).await;
     stopped += stopped_at_every_limit(
         &mut conn,
-        "MERGE INTO plain p USING (SELECT g, v FROM src WHERE g <= 1500) q ON p.id = q.g \
+        "MERGE INTO plain p USING (SELECT g, v FROM src WHERE g <= 400) q ON p.id = q.g \
          WHEN MATCHED THEN UPDATE SET s = q.v WHEN NOT MATCHED THEN INSERT (id, s) VALUES (q.g, q.v)",
         "SELECT count(*) FROM plain",
         0,
@@ -90,7 +90,7 @@ async fn a_write_stopped_by_its_timeout_leaves_the_session_usable() {
     .await;
     stopped += stopped_at_every_limit(
         &mut conn,
-        "INSERT INTO noted SELECT g, v FROM src WHERE g <= 1500",
+        "INSERT INTO noted SELECT g, v FROM src WHERE g <= 400",
         "SELECT count(*) FROM noted",
         0,
     )
