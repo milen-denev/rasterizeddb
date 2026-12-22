@@ -199,7 +199,8 @@ Every call has a synchronous twin without the `Async` (`admin.Tables()`, `kv.Set
 table's rows to a compressed columnar file, and `ImportCrdbAsync(table, path, new
 RasterizedDbCrdbImport { Once = true })` takes one into a table, each in one transaction on the
 connection. `RasterizedDbCrdbFile.Info(path)` reads a file's header and `Verify(path)` checks it
-against its hash. See `docs/crdb-files.md`.
+against its hash. The table can be any kind; in 1.2.9 the role must be a superuser. The known
+faults of the preview are at the top of `docs/columnar-tables.md`. See `docs/crdb-files.md`.
 
 ## Entity Framework Core
 

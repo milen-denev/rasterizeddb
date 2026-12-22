@@ -233,7 +233,8 @@ for await (const row of db.stream(sql`SELECT * FROM events ORDER BY id`, { pageS
 `exportCrdb(db, table, path, { drain })` writes a table's rows to a compressed columnar file and
 `importCrdb(db, table, path, { once, set, setNow, publishTo })` takes one into a table, each in one
 transaction; `crdbInfo(path)` reads a file's header and `crdbVerify(path)` checks it against its
-hash. Node.js, Bun and Deno only. See `docs/crdb-files.md`.
+hash. Node.js, Bun and Deno only. In 1.2.9 the role must be a superuser. The known faults of the
+preview are at the top of `docs/columnar-tables.md`. See `docs/crdb-files.md`.
 
 ### Replicas and several hosts
 

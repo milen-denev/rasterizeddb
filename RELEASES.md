@@ -1,6 +1,6 @@
 # Releases
 
-## 1.2.9 (not released)
+## 1.2.9 (2026-12-22)
 
 ### Wrong answers and rows, now right
 
@@ -8,6 +8,9 @@
 - **`numeric` values read through a `UNION` in a derived table or a `WITH` could be wrong by a power of ten**, with no error: `SELECT * FROM (SELECT sum(price) … WHERE id > (SELECT min(id) …) UNION ALL …) q` gave 34.00 as 0.0000034. It needed a computed `numeric` column (an aggregate, an expression) and a subquery used as a value in a branch's `WHERE`; a `ROLLUP`, `CUBE` or `GROUPING SETS` in a derived table counts as such a `UNION`.
 - **`SELECT DISTINCT` with `ROLLUP`, `CUBE` or `GROUPING SETS` kept duplicates**: each set was made distinct by itself. A select list with no key and no aggregate (`SELECT GROUPING(g) … GROUP BY ROLLUP (g)`) had a row for each row of the table in the set that groups by nothing.
 - **A window over a column that is neither grouped nor in an aggregate answered NULL** (`rank() OVER (PARTITION BY v) … GROUP BY g`). It is refused (42803), as in PostgreSQL.
+- **`ORDER BY` a position sorted by another item when two items had the same name.** `SELECT to_char(d, …), to_char(ts, …) … GROUP BY 1, 2 ORDER BY 1, 2` read position 2 as the name `to_char`, which is the first item's. With a `LIMIT` the wrong rows were kept.
+- **A write reported success when its own commit failed.** A statement on a table with a trigger, or a `MERGE`, outside a block commits by itself. If that commit was refused, for example by a `DEFERRABLE INITIALLY DEFERRED` foreign key, the client was told `INSERT 0 1` or `MERGE 1` and nothing was stored. It gets the error now (23503 in that example).
+- **A `DROP TABLE` inside a block did not reach the other nodes of a replicating cluster.** The table stayed on every peer. The drop is now sent after the block's writes. A table dropped this way before the upgrade is still on the peers: drop it there.
 
 ### A wrong answer, now an error
 
@@ -19,14 +22,26 @@
 
 - **A window function takes aggregates and expressions over groups**: `rank() OVER (PARTITION BY length(g) ORDER BY sum(v))`, `100 * sum(v) / sum(sum(v)) OVER ()`, `lag(count(*)) OVER (ORDER BY g)`, also over the groups of a `ROLLUP`. It was `Column 'sum(v)' not found in schema`.
 - **A query with grouping sets may be sorted by any expression** (`ORDER BY GROUPING(g), g`), may compute with its keys (`coalesce(g, 'all')`), and may name them by position or output name.
+- **`HAVING` may use a grouping expression**: `GROUP BY id % 3 HAVING id % 3 > 0`, also with `GROUP BY 1`. It was refused (42803).
+- **A join may be grouped by an expression**: `GROUP BY coalesce(b.name, '?')`. It was refused (0A000).
+- **`count(DISTINCT (a, b))`** counts the different pairs. It was a syntax error.
 - **`ORDER BY x` with two different output columns called `x` is refused** (42702), as in PostgreSQL. It sorted by the first. `GROUP BY x` the same, where no input column is called so.
-- **An `INSERT … SELECT` or `UPDATE` that assigns a value of a type its column does not take is refused before it runs** (42804): a text column or a text expression (`s || 'x'`, `lower(s)`, `v::text`, a `CASE` or subquery of strings, a string through `DISTINCT` or `UNION`) into an integer column, a number into a boolean or a date. It failed only on the first value that did not convert (22P02), and otherwise stored the rows. Write the cast (`SELECT s::int`, `SET k = s::int`). A plain string or NULL is still read as the column's type. MySQL and SQL Server clients keep their implicit conversion.
+- **An `INSERT … SELECT` or `UPDATE` that assigns a value of a type its column does not take is refused before it runs** (42804): a text column or a text expression (`s || 'x'`, `lower(s)`, `v::text`, a `CASE` or subquery of strings, a string through `DISTINCT` or `UNION`) into an integer column, a numeric column or expression into a boolean or a date. It failed only on the first value that did not convert (22P02), and otherwise stored the rows. Write the cast (`SELECT s::int`, `SET k = s::int`). A plain string or NULL is still read as the column's type, and a plain number in `SET b = 1` still sets a boolean. MySQL and SQL Server clients keep their implicit conversion.
 - **`ORDER BY 'text'` is refused** (42601, "non-integer constant in ORDER BY"); it sorted by nothing. An `ORDER BY` position outside the select list of a grouping-sets query is reported in PostgreSQL's words.
 - **After a kill during an INSERT, the next start no longer warns "could not read … rows (likely misread header)" at every open.** The row belongs to a transaction that never committed; it was never visible, but it kept that table's filter from pruning until a vacuum. It is now skipped.
 
 ### New
 
-- **`CREATE TABLE t (LIKE s …)`** copies another table's columns and NOT NULLs, with `INCLUDING DEFAULTS | GENERATED | IDENTITY | CONSTRAINTS | INDEXES | ALL` (and `EXCLUDING …`) as in PostgreSQL, beside columns of its own; a temporary table may be the source or the copy. It was a syntax error. Over the native protocol too.
+- **`CREATE TABLE t (LIKE s …)`** copies another table's columns and NOT NULLs, with `INCLUDING DEFAULTS | GENERATED | IDENTITY | CONSTRAINTS | INDEXES | ALL` (and `EXCLUDING …`) as in PostgreSQL, beside columns of its own; a temporary table may be the source or the copy. It was refused. Over the native protocol too.
+- **`NUMERIC` past 38 digits.** Results of more than 38 digits are computed as PostgreSQL computes them: `+`, `*`, `/`, `sum`, `avg`, `round`, `power`, `exp`, `sqrt`, in windows, sorting, grouping, keys and joins. A `numeric` column with no precision stores them whole, and so does one declared `numeric(p, s)` with `p` over 38, rounded to `s` places. They were refused (0A000 or 22003). `factorial` still stops at 38 digits. Storing the first such value has a consequence for going back to 1.2.8, see [Upgrading and going back](#upgrading-and-going-back).
+- **`pg_dump` writes a partitioned table as one**: `PARTITION BY RANGE` or `LIST`, its partitions and their bounds, and each row once. Dumps taken from 1.2.8 have the parent as a plain table holding every row, and each partition as a separate table holding its rows again. Take such a dump again. A table partitioned by hash is dumped as a plain table.
+- **`pg_locks` lists advisory locks**, held and waited for, with PostgreSQL's columns. The view did not exist. No other kind of lock is listed.
+- **An advisory lock's key may be `hashtext('name')` or integer arithmetic** (`pg_try_advisory_lock(923456+1)`). Both were refused.
+- **`SHOW QUERY STATS` has two more columns at the end, `last_sqlstate` and `last_error`**: the code and the message of the last failure of each statement shape.
+- **PL/pgSQL `FOREACH x IN ARRAY …`.**
+- **`generate_series` in a select list beside other columns**: `SELECT id, generate_series(1, 3) FROM t` repeats the row, as in PostgreSQL. One such call per query, with no aggregate or `GROUP BY`.
+- **`has_table_privilege` and the other privilege functions take the role from a column**: `SELECT has_table_privilege(rolname, 't', 'SELECT') FROM pg_roles`; `pg_has_role` too.
+- **`to_char(x, '9.99EEEE')`** writes scientific notation.
 
 ### Faster
 
@@ -78,10 +93,66 @@
 - **`COMMIT` and `ROLLBACK` sent as prepared statements end the transaction on every shard** with `two_phase = on`. They reached one shard only.
 - **`rdb-shard move-tenant --online` and `split --online` no longer stop on an updated row.** A row changed during the copy could be put on the destination before its old version was taken off: `duplicate key value violates unique constraint`, and the move was undone. Nothing was lost; it had to be run again.
 - **A computed `bytea` can be compared in a `WHERE`**: `k = decode('01', 'hex')`, `substring(k from 1 for 4) = $1`. It was refused.
+- **`now() - ts < interval '5 days'` in a `WHERE`** works. It was refused.
+- **`SIMILAR TO … ESCAPE '#'` works, and `SIMILAR TO` in a `FILTER`, a `CASE` or a join's condition.** Both were refused.
+- **`unnest(a)` in a select list beside a column called `n`** failed with "column 'n' is ambiguous".
+- **A `CASE` whose arm joins text to another `CASE`** (`THEN 'A' || CASE WHEN … END`) was refused.
+- **`DISCARD ALL` releases the session's advisory locks**, as in PostgreSQL. A pool that resets its connections with it kept a lock its last client had left, and the next `pg_advisory_lock` of that key waited for ever.
+- **A table on a key/value store could become unreadable**: a read that began past the end of a short chunk stopped with a panic. Nothing stored was damaged, and the table reads again.
+- **Ledger tables: an anchor place set on a running service is given the current head at the next start.** `RDB_LEDGER_ANCHORS` anchored nothing there until the next entry was written. An anchor file that is already in place no longer counts as a failure, which could end in ledger writes being refused.
+- **A shard's Raft group (a preview) no longer stops** when a block reads a temporary relation (`generate_series`, a `WITH`, a temporary table) and then writes, or when a row of a table with no key is updated or deleted. Either one halted every member. The row is found by all its columns now. A table with no key that has a float, JSON, array or bytes column refuses `UPDATE` and `DELETE` (0A000): give it a key.
+- **Cloud kit: `public-cert.sh` makes a gateway's certificate** where no public CA issues one, and `install.sh` refuses a CA's own certificate, an expired one, or one that does not match its key, before it installs anything. A certificate made with `openssl req -x509` alone is a CA's, and strict clients refuse it.
 
 ### Preview: columnar tables
 
-- **`CREATE TABLE … USING columnar` and `USING column_only`, `CREATE ANALYTICS TABLE`, and `.crdb` files** (`EXPORT CRDB`, `IMPORT CRDB`, `COPY … (FORMAT crdb)`): rows stored a column at a time and compressed, for reports over many rows. New in this release and a preview: behaviour may change, and they should not hold the only copy of important data yet. **Read the known faults at the top of [Columnar tables](docs/columnar-tables.md) before you use an analytics table**; two of them lose rows without an error. Fixes are planned for 1.2.10. Ordinary tables are not affected.
+Tables that store rows a column at a time, compressed, for reports over many rows. They are new in this release and a **preview**: behaviour may change, and they should not hold the only copy of important data yet. Ordinary tables are not affected.
+
+**Read the known faults at the top of [Columnar tables](docs/columnar-tables.md) before you use one.** Two of them lose rows without an error: dropping a temporary table that has an analytics table's name can drop that table's partitions, and `EXPORT CRDB … DRAIN` of an analytics table with a primary key loses updates made while it runs. All of them are to be fixed in 1.2.10.
+
+- **Columnar tables**, `CREATE TABLE … USING columnar`: an ordinary table with a compressed column copy beside it. Keys, indexes, `UPDATE` and `DELETE` work as before. A lookup by key uses the rows, a report uses the columns.
+- **Column-only tables**, `USING column_only`: the columns are all there is. They take `INSERT`, `COPY`, `DELETE`, `TRUNCATE` and a new nullable column, and refuse `UPDATE`, keys, unique constraints and indexes (0A000). For rows that are written once: events, logs, measurements.
+- **`ALTER TABLE … SET ACCESS METHOD columnar`**, `column_only` or `heap` changes a table from one kind to another.
+- **Analytics tables**, `CREATE ANALYTICS TABLE`: partitioned by time, with partitions made as rows arrive. Options turn older partitions into columnar or column-only ones, move them to a store, and drop them after a retention time.
+- **[Settling tables](docs/settling-tables.md)**, `CREATE SETTLING TABLE … SETTLE WHEN (condition)`: for rows that change for a while and then never again. A row table `t` holds the rows still in use, a column-only table `t_settled` takes the rows the condition names, and a view `t_all` shows both. The server moves the rows in the background, or at once with `SETTLE TABLE t`.
+- **Continuous views**, `CREATE MATERIALIZED VIEW … WITH (refresh = 'continuous')` over an analytics table: totals are kept for each partition, and partitions changed since then are read from their rows, so a read is not stale.
+- **[`.crdb` files](docs/crdb-files.md)** hold a table's rows as compressed columns with checksums, to move them between databases or keep them outside one: `EXPORT CRDB` and `IMPORT CRDB` in SQL, `COPY … (FORMAT crdb)` in `psql`, calls in the Rust, C# and TypeScript clients, and export and import in Studio. In this release they need a superuser.
+
+### Upgrading and going back
+
+**Upgrading needs no step.** This release opens the data directory of 1.2.8 as it is. Afterwards, where it applies to you:
+
+- Run `ALTER DATABASE name OWNER TO role` for a database whose owner should grant `CREATE` (see Privileges).
+- Make indexes and generated columns again that named a text search language other than `english` or `simple` (see Full-text search).
+- Take dumps of partitioned tables again (see New).
+
+**Statements that 1.2.8 accepted and this release refuses:**
+
+| Code | What is refused | What to write |
+|---|---|---|
+| 42804 | `INSERT … SELECT` or `UPDATE` of a value whose type the column does not take, such as text into an integer | A cast: `SET k = s::int` |
+| 42601 | `ORDER BY 'text'` | The column's name or position |
+| 42702 | `ORDER BY x` or `GROUP BY x` where two different output columns are called `x` | Different names, or the position |
+| 42803 | A window over a column that is neither grouped nor in an aggregate | An aggregate of it, or group by it |
+| 42704 | A text search configuration that does not exist | One that `pg_ts_config` lists |
+| 42704 | `CREATE TABLE … USING name` with an unknown name. 1.2.8 ignored `USING` and made an ordinary table, for `USING columnar` as well | `heap`, or no `USING` |
+
+These did not work in 1.2.8 either, but it reported success: an `UPDATE` or upsert to a value over the size limit (54000), a trigger's or `MERGE`'s write whose commit is refused (the commit's own error), a query over a row that cannot be read, and `COMMIT` after the gateway refused a statement of the block (it rolls back). A large statement can now fail with 53200 when the server has no memory for it.
+
+**Going back to 1.2.8** works on the same data directory as long as none of these was used:
+
+- **A columnar, column-only, analytics or settling table.** 1.2.8 refuses the directory and the server does not start: `it uses on-disk features this binary does not support: columnar_v1`. One such table in one database stops the whole server, and dropping the table does not lift it. Nothing is changed by the attempt; 1.2.9 opens the directory again.
+- **A stored `NUMERIC` value past 38 digits or 38 decimal places.** The same refusal, with `numeric_wide_v1`. Declaring a column `numeric(50, 10)` does not cause it, storing such a value does.
+- **A value over 64 MiB.** 1.2.8 starts and gives no error, but a query that reads such a value **leaves the row out of its answer**, while `count(*)` still counts it. Delete these rows before you go back.
+
+For the first two, move the data with `pg_dump` from 1.2.9 into a new 1.2.8 directory; columnar tables of every kind become ordinary ones there. A value past 38 digits cannot be stored in 1.2.8. If the tables are all in a database of their own, `DROP DATABASE` on 1.2.9 is enough.
+
+### Known issues
+
+- **Concurrent `UPDATE`s of one row can lose an update on a table with an `UPDATE` trigger, or under row-level security.** Two sessions that run `UPDATE t SET n = n + 1 WHERE id = 1` at the same moment can both read the same `n`; both report `UPDATE 1`, and one change is gone. A condition is read early in the same way: `… SET status = 'taken' WHERE id = 1 AND status = 'open'` can succeed in two sessions. In a test, 8 sessions made 480 such increments and about 110 remained.
+  - **Which tables:** those with any trigger on `UPDATE`, for each row or for each statement, `BEFORE` or `AFTER`, also when its `UPDATE OF` columns are not the ones being set; and those with row-level security, for the roles its policies apply to. Tables with only `INSERT` triggers, and tables with foreign keys and no trigger, are not affected.
+  - It is older than this release: 1.2.8 does the same. It will be fixed in 1.2.10.
+  - **On a table with a trigger, lock the row first**, in the same transaction: `BEGIN; SELECT 1 FROM t WHERE id = 1 FOR UPDATE; UPDATE t SET n = n + 1 WHERE id = 1; COMMIT;`. No update was lost in the same test.
+  - **Under row-level security** `SELECT … FOR UPDATE` is refused, so use `BEGIN ISOLATION LEVEL REPEATABLE READ` and run the transaction again when it fails with 40001. No update was lost this way, and it works for tables with triggers too. `pg_advisory_xact_lock` is not enough: updates were still lost with it.
 
 ## 1.2.8 (2026-12-16)
 
