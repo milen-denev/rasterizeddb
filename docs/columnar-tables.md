@@ -1,23 +1,7 @@
 # Columnar tables (preview)
 
 > **Preview.** Columnar, column-only and analytics tables are new in 1.2.9, and their behaviour may
-> change between releases. Do not keep the only copy of important data in them yet. Known faults in
-> 1.2.9, to be fixed in 1.2.10:
->
-> - **Never create a temporary table with the name of an analytics table.** Dropping the temporary
->   table as a superuser drops the permanent table's partitions, with no error.
-> - **`EXPORT CRDB … DRAIN` of an analytics table with a primary key** loses updates that commit while
->   it runs. Stop the writers first, or export without `DRAIN`.
-> - **A read during a load that creates partitions** can count only part of the load's rows. Have the
->   partitions made before the load.
-> - **Upserts of several rows into an analytics table with a primary key** can hang when the rows span
->   two partitions and one is being created. Keep each statement to one partition, and set a
->   `statement_timeout`.
-> - **`IMPORT CRDB`, `EXPORT CRDB` and `COPY … (FORMAT crdb)`** need a superuser, also on a role's own
->   tables (`42501`). Only `COPY … TO` of a column-only table works for other roles.
-> - **`IMPORT CRDB … ONCE` goes by the table's name as written**: `"Bill"` and `bill` count as two
->   tables, and so do a table and its partition. Always write the parent's name the same way.
-> - **`LOCK TABLE` on an analytics table** does not stop writers.
+> change between releases. Do not keep the only copy of important data in them yet.
 
 A columnar table stores its rows a column at a time, compressed, in groups of up to 122,880
 rows. Queries that read a few columns of many rows (sums, counts, `GROUP BY`, time ranges,
@@ -153,7 +137,8 @@ of the columns the query names, with the row executor's answers and errors.
 
 `CREATE ANALYTICS TABLE` makes a table partitioned by time whose partitions become columnar
 as they age. The first `TIMESTAMPTZ`, `TIMESTAMP` or `DATE` column is the time;
-`time_column = 'name'` picks another. A row whose time is NULL is refused (`23514`).
+`time_column = 'name'` picks another. A table with none is refused (`42P16`). A row whose time is
+NULL is refused (`23514`).
 
 ```sql
 CREATE ANALYTICS TABLE events (
@@ -197,41 +182,29 @@ Once one partition is column-only, the limits of a column-only table hold for th
 `ALTER TABLE` and `CREATE INDEX`, and an `UPDATE` that reaches such a partition is refused.
 `DELETE` works.
 
-### A primary key keeps partitions from becoming column-only
+### A table with a primary key cannot become column-only
 
 An analytics table may have a primary key; the key must include the time column, and the
-`partition_by` column if there is one. But a column-only table has no keys. So with a primary
-key, a unique constraint or an index:
-
-- `column_only_after = '0'` is refused (`0A000`).
-- **Any other `column_only_after` is accepted, and no partition ever becomes column-only.** The
-  partitions stay columnar, with their row files. Every pass of the job fails for them, which
-  shows as `last_error` of the job `column_only` in `pg_rdb_analytics_jobs`.
+`partition_by` column if there is one. But a column-only table has no keys. So `column_only_after`
+is refused (`0A000`) on a table with a primary key, a unique constraint, an index, a foreign key or
+a JSON column, and adding one of these to a table that has `column_only_after` set is refused too.
+`columnar_after` works with all of them.
 
 Leave the key out if the table is to become column-only.
 
 ### The time column cannot be a BIGINT
 
-A table whose time is a `BIGINT` (epoch seconds or milliseconds) and that sets no options is made
-**without partitions, and psql shows no message**. It is a plain columnar table: `retention` and
-the other options do not apply to it, and it is not listed in `pg_rdb_analytics_tables`. With any
-option set, the statement is refused instead (`42P16`).
+A table whose time is a `BIGINT` (epoch seconds or milliseconds) is refused (`42P16`). Use a
+`TIMESTAMPTZ` and convert the value as it is loaded:
 
 ```sql
--- Makes an unpartitioned table:
-CREATE ANALYTICS TABLE hits (ts BIGINT NOT NULL, n INTEGER);
-
--- Write this instead, and convert the value as it is loaded:
 CREATE ANALYTICS TABLE hits (ts TIMESTAMPTZ NOT NULL, n INTEGER);
 INSERT INTO hits VALUES (to_timestamp(1767225600), 1);              -- from seconds
 INSERT INTO hits VALUES (to_timestamp(1767225600123 / 1000.0), 1);  -- from milliseconds
 ```
 
 To keep the number too, store it in a second column beside the `TIMESTAMPTZ` and fill both when
-loading. A `GENERATED` column does not work as the time column. `CREATE ANALYTICS TABLE x (LIKE t)`
-also makes an unpartitioned table: write the columns out. To check a table, run
-`SHOW PARTITIONS FROM hits` after the first rows are in: an unpartitioned table shows one line with
-the table's own name and no range.
+loading. A `GENERATED` column does not work as the time column.
 
 For rows that change for a while and then stop, see [settling-tables.md](settling-tables.md).
 

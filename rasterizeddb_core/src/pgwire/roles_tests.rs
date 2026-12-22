@@ -516,4 +516,87 @@ async fn rls_joined_writes_and_locking_reads() {
     ok(&db, &mut s, "DELETE FROM docs d USING edits e WHERE e.id = d.id").await;
     act_as(&mut s, None);
     assert_eq!(ok(&db, &mut s, "SELECT id FROM docs").await, 2, "rb's row stays");
+
+/// A `.crdb` file is taken and written with the rights the role has on the
+/// table it names, whatever kind of table that is: INSERT, SELECT, and
+/// DELETE to drain. Any but a plain column-only table was a superuser's
+/// alone (42501 on the statement's own table), and so were the pieces.
+#[cfg(feature = "columnar")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_file_is_carried_with_the_rights_on_the_table_it_names() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["maker", "loader", "reader", "drainer", "nobody"]).await;
+    for r in ["maker", "loader", "reader", "drainer", "nobody"] {
+        ok(&db, &mut s, &format!("GRANT CREATE ON SCHEMA public TO {r}")).await;
+    }
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "CREATE TABLE rt (ts TIMESTAMPTZ NOT NULL, v INT)").await;
+    ok(&db, &mut s, "CREATE TABLE ct (ts TIMESTAMPTZ NOT NULL, v INT) USING column_only").await;
+    ok(&db, &mut s, "CREATE ANALYTICS TABLE at (ts TIMESTAMPTZ NOT NULL, v INT) WITH (partition_interval = '1 day')").await;
+    ok(&db, &mut s, "CREATE TABLE secret (ts TIMESTAMPTZ NOT NULL, v INT) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO secret VALUES ('2026-01-01', 42)").await;
+    for t in ["rt", "ct", "at"] {
+        ok(&db, &mut s, &format!("INSERT INTO {t} VALUES ('2026-01-01', 1), ('2026-01-02', 2)")).await;
+        // The owner, both ways; the pieces are its own.
+        ok(&db, &mut s, &format!("EXPORT CRDB FROM {t} INTO own_{t}")).await;
+        assert_eq!(first_cell(&db, &mut s, &format!("SELECT count(*) > 0 FROM own_{t}")).await.as_deref(), Some("t"));
+        ok(&db, &mut s, &format!("IMPORT CRDB INTO {t} FROM own_{t} ONCE")).await;
+        ok(&db, &mut s, &format!("IMPORT CRDB INTO {t} FROM own_{t} ONCE")).await;
+        assert_eq!(first_cell(&db, &mut s, &format!("SELECT count(*) FROM {t}")).await.as_deref(), Some("4"), "{t}");
+        ok(&db, &mut s, &format!("GRANT INSERT ON {t} TO loader")).await;
+        ok(&db, &mut s, &format!("GRANT SELECT ON {t} TO reader")).await;
+        ok(&db, &mut s, &format!("GRANT SELECT, DELETE ON {t} TO drainer")).await;
+        ok(&db, &mut s, &format!("GRANT SELECT ON own_{t} TO loader, reader, nobody")).await;
+    }
+    for t in ["rt", "ct", "at"] {
+        let import = format!("IMPORT CRDB INTO {t} FROM own_{t}");
+        act_as(&mut s, Some("loader"));
+        ok(&db, &mut s, &import).await;
+        let e = refused(&db, &mut s, &format!("EXPORT CRDB FROM {t} INTO no_{t}")).await;
+        assert!(e.contains("42501") && e.contains(&format!("for table {t}")), "{e}");
+        act_as(&mut s, Some("reader"));
+        ok(&db, &mut s, &format!("EXPORT CRDB FROM {t} INTO by_reader_{t}")).await;
+        ok(&db, &mut s, &format!("DROP TABLE by_reader_{t}")).await;
+        for sql in [import.clone(), format!("{import} ONCE"), format!("EXPORT CRDB FROM {t} INTO no_{t} DRAIN")] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("42501") && e.contains(&format!("for table {t}")), "{sql}: {e}");
+        }
+        act_as(&mut s, Some("nobody"));
+        for sql in [
+            import.clone(),
+            format!("EXPORT CRDB FROM {t} INTO no_{t}"),
+            // Not through a body run for the role either.
+            format!("DO $$ BEGIN EXPORT CRDB FROM {t} INTO no_{t}; END $$"),
+            format!("DO $$ BEGIN IMPORT CRDB INTO {t} FROM own_{t}; END $$"),
+        ] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("permission denied for table"), "{sql}: {e}");
+        }
+        act_as(&mut s, Some("drainer"));
+        ok(&db, &mut s, &format!("EXPORT CRDB FROM {t} INTO drained_{t} DRAIN")).await;
+        assert_eq!(first_cell(&db, &mut s, &format!("SELECT count(*) FROM {t}")).await.as_deref(), Some("0"), "{t}");
+        // Pieces another role may not read.
+        act_as(&mut s, Some("loader"));
+        let e = refused(&db, &mut s, &format!("IMPORT CRDB INTO {t} FROM drained_{t}")).await;
+        assert!(e.contains("42501") && e.contains("drained_"), "{e}");
+    }
+    // What the statement made is nobody's afterwards.
+    assert!(s.state.own_tables.is_empty());
+    // A policy holds the rows a role may see: a file is not a way past it.
+    act_as(&mut s, Some("maker"));
+    ok(&db, &mut s, "ALTER TABLE ct ENABLE ROW LEVEL SECURITY").await;
+    ok(&db, &mut s, "INSERT INTO ct VALUES ('2026-01-01', 1)").await;
+    ok(&db, &mut s, "EXPORT CRDB FROM ct INTO own_again").await;
+    act_as(&mut s, Some("reader"));
+    let e = refused(&db, &mut s, "EXPORT CRDB FROM ct INTO no_ct").await;
+    assert!(e.contains("0A000") && e.contains("row-level security"), "{e}");
+    // A session's temporary table is its role's to change and drop.
+    ok(&db, &mut s, "CREATE TEMP TABLE tmp (a INT)").await;
+    ok(&db, &mut s, "CREATE INDEX tmpa ON tmp (a)").await;
+    ok(&db, &mut s, "ALTER TABLE tmp ADD COLUMN b INT").await;
+    ok(&db, &mut s, "TRUNCATE tmp").await;
+    ok(&db, &mut s, "DROP TABLE tmp").await;
+    let e = refused(&db, &mut s, "SELECT * FROM secret").await;
+    assert!(e.contains("42501"), "{e}");
 }

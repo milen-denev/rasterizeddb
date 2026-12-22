@@ -1113,6 +1113,12 @@ fn file_key(table: &str, id: &[u8; 16]) -> String {
 type OldNames = std::collections::HashMap<u64, StdArc<Vec<(String, String)>>>;
 static OLD_NAMES: std::sync::LazyLock<std::sync::Mutex<OldNames>> = std::sync::LazyLock::new(Default::default);
 
+/// Has them read again, as a restart does.
+#[cfg(test)]
+pub(crate) fn forget_old_names(database: &Database) {
+    OLD_NAMES.lock().unwrap_or_else(|e| e.into_inner()).remove(&database.id);
+}
+
 /// The table whose memory of files `table`'s is: itself, by one name however
 /// it is written, or the partitioned table it is a partition of. A file goes
 /// into a table once, whether by the table's name or by a partition's.

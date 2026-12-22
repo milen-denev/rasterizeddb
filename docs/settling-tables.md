@@ -1,8 +1,7 @@
 # Settling tables (preview)
 
-> **Preview**, like the [columnar tables](columnar-tables.md) its settled side is made of: read the
-> known faults there first, to be fixed in 1.2.10. Do not keep the only copy of important data in a
-> settling table yet.
+> **Preview**, like the [columnar tables](columnar-tables.md) its settled side is made of. Do not keep
+> the only copy of important data in a settling table yet.
 
 A settling table is for rows that change for a while and then never again: a shopping cart
 that is created, updated and at last submitted; a case that is analysed and then closed. One
