@@ -1261,8 +1261,9 @@ pub async fn seen<S: StorageIO>(table: &Table<S>, visibility: &Visibility) -> io
     }
 }
 
-/// [`seen`], whatever columns they have and whatever became of the table.
-async fn groups_seen<S: StorageIO>(table: &Table<S>, visibility: &Visibility) -> io::Result<Vec<std::sync::Arc<GroupMeta>>> {
+/// [`seen`], whatever columns they have and whatever became of the table: for
+/// who asks which groups there are, and not for their values.
+pub(crate) async fn groups_seen<S: StorageIO>(table: &Table<S>, visibility: &Visibility) -> io::Result<Vec<std::sync::Arc<GroupMeta>>> {
     if !table.schema.special.is_column_only() {
         return Err(io::Error::other(format!("{} is not a column-only table", table.schema.name)));
     }
