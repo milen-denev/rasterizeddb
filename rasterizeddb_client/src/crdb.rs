@@ -49,12 +49,46 @@ const PIECES_AT_ONCE: u64 = 4;
 /// What every `.crdb` file begins with.
 pub const MAGIC: &[u8; 8] = b"CRDB\x01\r\n\0";
 
+/// How far a transfer has come: the file's bytes written or sent so far.
+///
+/// Clones share one count, so a caller keeps one and gives the other to
+/// [`Export::progress`] or [`Import::progress`], and reads it while the call
+/// runs.
+#[derive(Debug, Clone, Default)]
+pub struct Progress(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl Progress {
+    /// A count at nothing.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The bytes so far.
+    pub fn bytes(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn set(&self, bytes: u64) {
+        self.0.store(bytes, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl PartialEq for Progress {
+    /// The same count, not merely one that stands at the same number.
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for Progress {}
+
 /// How [`Client::export_crdb`] writes a file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Export {
     drain: bool,
     meta: Vec<u8>,
     file_id: Option<[u8; 16]>,
+    progress: Option<Progress>,
 }
 
 impl Export {
@@ -83,6 +117,12 @@ impl Export {
         self.file_id = Some(id);
         self
     }
+
+    /// Counts the bytes written to the file here as they are written.
+    pub fn progress(mut self, progress: Progress) -> Self {
+        self.progress = Some(progress);
+        self
+    }
 }
 
 /// What [`Client::export_crdb`] wrote.
@@ -104,6 +144,7 @@ pub struct Import {
     once: bool,
     set: Vec<(String, String)>,
     publish_to: Option<String>,
+    progress: Option<Progress>,
 }
 
 impl Import {
@@ -137,6 +178,13 @@ impl Import {
     /// a JSON object with the table, the file's id and hash, and its rows.
     pub fn publish_to(mut self, topic: &str) -> Self {
         self.publish_to = Some(topic.to_string());
+        self
+    }
+
+    /// Counts the file's bytes sent to the server here as they are sent. The
+    /// server still has the import itself to do once they all are.
+    pub fn progress(mut self, progress: Progress) -> Self {
+        self.progress = Some(progress);
         self
     }
 }
@@ -355,7 +403,7 @@ impl Client {
         let session = self.simple_session().await?;
         session.query("BEGIN").await?;
         let tmp = tmp_of(path);
-        let written = self.export_in(&session, &sql, &pieces, path, &tmp).await;
+        let written = self.export_in(&session, &sql, &pieces, path, &tmp, options.progress.as_ref()).await;
         if written.is_err() {
             give_up(&session).await;
             let _ = std::fs::remove_file(&tmp);
@@ -363,7 +411,7 @@ impl Client {
         written
     }
 
-    async fn export_in(&self, session: &SimpleSession, sql: &str, pieces: &str, path: &Path, tmp: &Path) -> Result<Exported> {
+    async fn export_in(&self, session: &SimpleSession, sql: &str, pieces: &str, path: &Path, tmp: &Path, progress: Option<&Progress>) -> Result<Exported> {
         let rows = counted(one(session, sql).await?.tag());
         let mut file = std::fs::File::create(tmp).map_err(|e| file_error(tmp, "could not be created", e))?;
         let mut hash = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
@@ -384,6 +432,9 @@ impl Client {
                 };
                 file.write_all(&piece).map_err(|e| file_error(tmp, "could not be written", e))?;
                 bytes += piece.len() as u64;
+                if let Some(progress) = progress {
+                    progress.set(bytes);
+                }
                 tail.extend_from_slice(&piece);
                 if tail.len() > 32 {
                     let keep = tail.len() - 32;
@@ -441,6 +492,7 @@ impl Client {
             session.query(&format!("CREATE TABLE {pieces} (seq INTEGER PRIMARY KEY, piece BYTEA NOT NULL)")).await?;
             let mut buf = vec![0u8; PIECE];
             let mut seq = 0u64;
+            let mut sent = 0u64;
             loop {
                 let mut n = 0;
                 while n < buf.len() {
@@ -454,6 +506,10 @@ impl Client {
                 }
                 session.query(&format!("INSERT INTO {pieces} (seq, piece) VALUES ({seq}, {})", quote_bytes(&buf[..n]))).await?;
                 seq += 1;
+                sent += n as u64;
+                if let Some(progress) = &options.progress {
+                    progress.set(sent);
+                }
                 if n < buf.len() {
                     break;
                 }
