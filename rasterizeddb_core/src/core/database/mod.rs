@@ -490,7 +490,9 @@ pub(crate) const RENAMED_SUFFIXES: &[&str] = &[
     "_schema_COLMAN.db",
     // Derived: the filter rebuilds from the pointers and the sequence from
     // `load_id_sequence`, so a failure to copy either is recoverable. They are
-    // copied anyway because copying is cheaper than rebuilding.
+    // copied anyway because copying is cheaper than rebuilding, and because
+    // `_seq.db` also holds how far the table's `SERIAL` counters got
+    // (`row::table::serials`), which the rows left do not say.
     "_flt.db",
     "_seq.db",
     // Row checksums (`core::row_checksums`). Not derivable: a copy without

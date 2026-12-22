@@ -1784,8 +1784,9 @@ a TO b` the counter runs on as `b_id_seq`, and an `a_id_seq` entry kept
 for a later `RENAME b TO a` would resume below values handed out
 meanwhile, a silent duplicate (review round 2's repro, now pinned). As in
 PostgreSQL, **an explicit value in a `SERIAL` column does not advance the
-counter**, so a later default can repeat it (a plain table, which reseeds
-from its maximum after a restart, differs there). **A sequence a second
+counter**, so a later default can repeat it (a plain table, which seeds
+after a restart from its own reservation or its maximum, whichever is
+larger, differs there). **A sequence a second
 table shares** through a hand-written `nextval` default is reserved only by
 the table whose defaults this file serves; the other table seeds it by its
 own rules. Whichever table seeds the shared counter in a process, the
@@ -4531,8 +4532,9 @@ show in `partitions_touched` (`pg_stat_statements` and the statement ring), a
   ([as built](#phase-3-p5a-as-built)): steps of 1024, the exact value
   recorded at a clean shutdown (no gap then), entries a `RENAME` leaves
   unread forgotten. As in PostgreSQL an explicit value written into the
-  column does not advance the counter (a plain table, reseeding from its
-  maximum after a restart, differs there), and a sequence a second table
+  column does not advance the counter (a plain table, seeding after a restart
+  from its own reservation or its maximum, whichever is larger, differs
+  there), and a sequence a second table
   shares through a hand-written `nextval` default is reserved only for the
   table whose `SERIAL` made it.
 - **CHECK, DEFAULT and generated columns** live on the shared sidecars and run

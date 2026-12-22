@@ -1326,6 +1326,9 @@ impl Loading {
 /// Adds `groups` to column-only `table` as written by `tx`: one write, there
 /// whole or not at all, and seen by the snapshots that see `tx` committed.
 pub async fn append<S: StorageIO>(table: &Table<S>, groups: Vec<Encoded>, tx: u64) -> io::Result<u64> {
+    // These rows pass no write path of the row files, where a `SERIAL` value
+    // is covered on disk before the row that took it.
+    table.cover_serials().await?;
     add(table, groups, tx, false).await
 }
 

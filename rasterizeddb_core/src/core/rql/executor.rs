@@ -13452,6 +13452,7 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
         }
     }
     if statement.restart_identity {
+        settle_restarts(database);
         for table in &tables {
             let Some(view) = database.schema_view(table) else { continue };
             for default in view.schema().defaults.iter().filter(|d| !d.is_deleted) {
@@ -13462,7 +13463,37 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
                 // those its columns own: one shared with another table would
                 // hand that table values it already holds.
                 let name = name.to_ascii_lowercase();
-                if name == crate::core::rql::sequence::sequence_name(table, &default.column) {
+                // A `PARTITION BY` table's numbers its partitions' rows too,
+                // which went before it (`declared_partition_statements`).
+                let parent = database.declared_partitions.contains(table)
+                    && crate::core::rql::sequence::explicit(database.id, &name).is_none();
+                if parent || name == crate::core::rql::sequence::sequence_name(table, &default.column) {
+                    // On disk first, to take effect with `tx`: the counter
+                    // restarted alone went back to the old record at a
+                    // restart of the server.
+                    // The lock is held since the rows went.
+                    let mut readers = vec![table.clone()];
+                    if parent {
+                        readers.extend(
+                            crate::core::rql::sequence_catalog::implicit_sequences(&database)
+                                .into_iter()
+                                .filter(|(s, reader, _)| *s == name && !reader.eq_ignore_ascii_case(table))
+                                .map(|(_, reader, _)| reader),
+                        );
+                    }
+                    for reader in &readers {
+                        let relation = Box::pin(database.relation_for(reader, owner(), TableMode::AccessExclusive)).await;
+                        let recorded = match relation {
+                            Ok(Some(crate::core::database::Relation::Plain(plain))) => {
+                                Box::pin(plain.restart_serial(&name, tx)).await.map_err(|e| e.to_string())
+                            }
+                            Ok(_) => Ok(()),
+                            Err(e) => Err(e),
+                        };
+                        if let Err(e) = recorded {
+                            return ddl_error(&e);
+                        }
+                    }
                     crate::core::rql::sequence::restart(database.id, &name, tx);
                 }
             }
@@ -20075,6 +20106,8 @@ fn collect_condition_columns(
 /// [`crate::core::rql::sequence`]), so a reopened database has to learn what is
 /// already stored before it hands out a value — otherwise the first insert
 /// after a restart reissues key 1 and collides with the row that has it.
+/// A plain table's own record of its counters counts as well as its rows
+/// (`row::table::serials`): what a deleted row held is only there.
 ///
 /// Costs one scan of the table, and only on the first insert into it in this
 /// process, and only for a table that actually declares a serial column. A
@@ -20188,7 +20221,7 @@ pub(crate) async fn ready_sequence(database: &Arc<Database>, name: &str, tx: Opt
     // Under no table's name: of all of them.
     const ALL: &str = "";
     let tx = tx.unwrap_or(crate::core::mvcc::transaction::FROZEN_TX);
-    sequence::settle_restarts(database.id, |tx| !database.transactions.unfinished(tx));
+    settle_restarts(database);
     if sequence::is_floored(database.id, name, ALL)
         || sequence::explicit(database.id, name).is_some()
         || sequence::restarted_by(database.id, name, tx)
@@ -20252,7 +20285,8 @@ async fn seed_from(
             let last = crate::core::columnar::store::largest(&table, &field, tx)
                 .await
                 .map_err(|e| format!("could not read '{}' to seed its sequences: {}", table_name, e))?
-                .unwrap_or(0);
+                .unwrap_or(0)
+                .max(table.serial_floor(&name).unwrap_or(0));
             crate::core::rql::sequence::seed(database.id, &name, last);
             done.push((name, table_name.to_string()));
         }
@@ -20339,6 +20373,12 @@ async fn seed_from(
                 table_name,
                 e
             );
+            // What the table's record says holds all the same.
+            for (name, _) in &wanted {
+                if let Some(floor) = table.serial_floor(name) {
+                    crate::core::rql::sequence::seed(database.id, name, floor);
+                }
+            }
             return Ok(done);
         }
     };
@@ -20346,11 +20386,39 @@ async fn seed_from(
     for (name, field) in wanted {
         let last =
             crate::core::rql::sequence::max_of_column(&rows, field.write_order, &field.db_type)
-                .unwrap_or(0);
+                .unwrap_or(0)
+                .max(table.serial_floor(&name).unwrap_or(0));
         crate::core::rql::sequence::seed(database.id, &name, last);
         done.push((name, table_name.to_string()));
     }
     Ok(done)
+}
+
+/// Seeds the counters of a table an older build wrote before a statement
+/// deletes its rows or changes them: it has no record, so its rows alone say
+/// how far they got. Once in the table's life: the write that follows
+/// records what is found.
+async fn seed_before_rows_go(
+    database: &Arc<Database>,
+    table_name: &str,
+    table: &Arc<crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>>,
+    tx: TxId,
+) -> Result<(), String> {
+    if !table.serials_unknown() {
+        return Ok(());
+    }
+    let target = crate::core::database::Relation::Plain(table.clone());
+    Box::pin(seed_sequences(database, table_name, Some(&target), tx)).await
+}
+
+/// Ends the `TRUNCATE … RESTART IDENTITY`s whose transaction has ended, so
+/// their sequences can be marked again (`sequence::restart`) and a rolled
+/// back one's counter is where it was.
+pub(crate) fn settle_restarts(database: &Database) {
+    crate::core::rql::sequence::settle_restarts(database.id, |tx| {
+        (!database.transactions.unfinished(tx))
+            .then(|| database.transactions.outcome(tx) == crate::core::mvcc::TxOutcome::Committed)
+    });
 }
 
 /// Whether `schema` (table `table_name`'s) declares a serial column whose
@@ -20367,9 +20435,7 @@ fn has_unseeded_sequence(
     if schema.defaults.is_empty() {
         return false;
     }
-    // A `TRUNCATE … RESTART IDENTITY` that has ended, either way, lets its
-    // sequences be marked again (`sequence::restart`).
-    crate::core::rql::sequence::settle_restarts(database.id, |tx| !database.transactions.unfinished(tx));
+    settle_restarts(database);
     schema.fields.iter().filter(|f| !f.is_deleted).any(|field| {
         crate::core::rql::column_default::expression_for(&field.name, &schema.defaults)
             .and_then(crate::core::rql::sequence::parse_nextval)
@@ -24050,9 +24116,29 @@ async fn execute_alter_table_action(
                     Err(failure) => reload_failed(failure, ""),
                 };
             }
+            // `SET GENERATED { ALWAYS | BY DEFAULT }`: the other kind, on the
+            // same sequence. With `SEQUENCE NAME n`, which a partition of a
+            // `PARTITION BY` table is given (`share_counters`), the column is
+            // an identity one numbered from `n`, whatever it was.
+            if upper.starts_with("SET GENERATED") {
+                return match set_generated(&plan.table_name, &schema, &field, detail["SET GENERATED".len()..].trim()) {
+                    Ok(entry) => match database
+                        .reload_with(&plan.table_name, |old| async move {
+                            crate::core::rql::column_default::append(old.io_schema.clone(), &entry)
+                                .await
+                                .map_err(|e| e.to_string())
+                        })
+                        .await
+                    {
+                        Ok(()) => ddl_ok(0),
+                        Err(failure) => reload_failed(failure, ""),
+                    },
+                    Err(e) => ddl_error(&e),
+                };
+            }
             // The other identity forms are not built: refused, where they
             // were ignored as above.
-            if upper.contains("IDENTITY") || upper.starts_with("SET GENERATED") || first == "RESTART" {
+            if upper.contains("IDENTITY") || first == "RESTART" {
                 return ddl_error(&format!("ALTER COLUMN … {detail} is not supported yet"));
             }
 
@@ -24189,6 +24275,49 @@ async fn execute_alter_table_action(
             }
         }
     }
+}
+
+/// `ALTER COLUMN c SET GENERATED { ALWAYS | BY DEFAULT }`, or with `SEQUENCE
+/// NAME n` after it: the default that makes `c` that identity column.
+fn set_generated(
+    table: &str,
+    schema: &crate::core::row::schema::TableSchema,
+    field: &crate::core::row::schema::SchemaField,
+    clause: &str,
+) -> Result<crate::core::rql::column_default::ColumnDefault, String> {
+    use crate::core::rql::column_default::{self, IdentityKind};
+    /// `text` past `words`, each a word of its own.
+    fn past<'t>(mut text: &'t str, words: &[&str]) -> Option<&'t str> {
+        for word in words {
+            text = text.trim_start();
+            if !crate::core::sql_scan::starts_with_keyword(text, word) {
+                return None;
+            }
+            text = &text[word.len()..];
+        }
+        Some(text.trim())
+    }
+    let unsupported = || format!("ALTER COLUMN … SET GENERATED {clause} is not supported yet");
+    let (kind, rest) = past(clause, &["ALWAYS"])
+        .map(|rest| (IdentityKind::Always, rest))
+        .or_else(|| past(clause, &["BY", "DEFAULT"]).map(|rest| (IdentityKind::ByDefault, rest)))
+        .ok_or_else(unsupported)?;
+    let expression = if rest.is_empty() {
+        if column_default::identity_of(&field.name, &schema.defaults).is_none() {
+            return Err(format!("column \"{}\" of relation \"{table}\" is not an identity column", field.name));
+        }
+        column_default::expression_for(&field.name, &schema.defaults).unwrap_or_default().to_string()
+    } else {
+        let name = past(rest, &["SEQUENCE", "NAME"]).filter(|name| !name.is_empty()).ok_or_else(unsupported)?;
+        format!("nextval('{}')", crate::core::rql::sequence::sequence_name_of(name))
+    };
+    if !crate::core::rql::sequence::identity_type_ok(&field.db_type) {
+        return Err("identity column type must be smallint, integer, or bigint".to_string());
+    }
+    if expression.len() > column_default::MAX_IDENTITY_EXPRESSION_LEN {
+        return Err(format!("the identity column \"{}\" of table \"{table}\" has a name too long for its sequence", field.name));
+    }
+    Ok(column_default::ColumnDefault { column: field.name.clone(), expression, is_deleted: false, identity: Some(kind) })
 }
 
 /// The default record `ALTER COLUMN c ADD GENERATED … AS IDENTITY [ ( … ) ]`
@@ -29327,6 +29456,10 @@ async fn execute_with_need_inner(
                 .await;
             }
 
+            if let Err(e) = seed_before_rows_go(&database, &table_name, &table, tx).await {
+                return ddl_error(&e);
+            }
+
             // One snapshot for the statement when its foreign keys need to know
             // which rows it changes: the rows judged and the rows written must
             // be the same rows. The one its reads took when it read first (a
@@ -29847,6 +29980,10 @@ async fn execute_with_need_inner(
                     tx,
                 ))
                 .await;
+            }
+
+            if let Err(e) = seed_before_rows_go(&database, &table_name, &table, tx).await {
+                return ddl_error(&e);
             }
 
             // Referencing rows are dealt with before the parent goes, so a

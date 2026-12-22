@@ -1737,16 +1737,17 @@ async fn an_update_waits_for_a_row_lock() {
     rows(&a, "ROLLBACK").await;
 }
 
-/// A view whose query has its own WITH is refused at CREATE (0A000), as
-/// it could not be read back: it was made, and every read of it failed.
+/// A view whose query has its own WITH is made and read back.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_view_over_a_cte() {
     let server = TestServer::start().await.expect("server");
     let c = connect(&server).await;
     rows(&c, "create table vt (id int primary key, g text, n int); insert into vt values (1,'a',5)").await;
-    let e = c.simple_query("CREATE VIEW vtv AS WITH s AS (SELECT g FROM vt) SELECT g FROM s").await.expect_err("refused");
-    assert_eq!(e.code().map(|c| c.code()), Some("0A000"), "{e:?}");
-    assert_eq!(rows(&c, "select count(*) from pg_views where viewname = 'vtv'").await, ["0"]);
+    rows(&c, "CREATE VIEW vtv AS WITH s AS (SELECT g FROM vt) SELECT g FROM s").await;
+    assert_eq!(rows(&c, "select count(*) from pg_views where viewname = 'vtv'").await, ["1"]);
+    assert_eq!(rows(&c, "select g from vtv").await, ["a"]);
+    rows(&c, "insert into vt values (2,'b',6)").await;
+    assert_eq!(rows(&c, "select v.g, vt.n from vtv v join vt on vt.g = v.g order by 1").await, ["a|5", "b|6"]);
 }
 
 /// pg_indexes.indexdef and pg_get_indexdef quote a name as PostgreSQL's

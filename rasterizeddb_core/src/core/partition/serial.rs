@@ -1,8 +1,9 @@
 //! A partitioned table's `SERIAL` high-water marks (docs/partitioning.md
 //! §10, §3.5): reserved durably in `__pt_<uid>_seq.db`, in steps, as row ids
 //! are, so the first `SERIAL` insert after a restart resumes from the file
-//! and opens or scans no partition. A plain table still seeds its counter
-//! from the column's maximum, once per process (`rql::sequence`).
+//! and opens or scans no partition. A plain table seeds its counter once per
+//! process from the column's maximum and a record of its own, written ahead
+//! in the same way (`row::table::serials`).
 //!
 //! The counters themselves stay `rql::sequence`'s, in memory, keyed by
 //! database and sequence name; this keeps, per sequence the table's defaults
@@ -222,6 +223,29 @@ impl SerialSource {
         let entry = entries.entry(name.to_string()).or_insert(Entry { reserved: last, seeded_here: false });
         entry.seeded_here |= seeded;
         self.tracked.store(true, Ordering::Release);
+    }
+
+    /// Reserves each of `highs`, durably: the counters of the plain table
+    /// this one is made from, which no partition's rows say.
+    pub(crate) async fn carry(&self, highs: Vec<(String, i64)>) -> io::Result<()> {
+        let _one = self.raising.lock().await;
+        let Some(io) = self.io.as_ref().filter(|_| !highs.is_empty()) else {
+            return Ok(());
+        };
+        let next = {
+            let mut entries = self.entries.lock().clone();
+            for (name, high) in highs {
+                let live = crate::core::rql::sequence::current(self.db_id, &name).is_some_and(|c| c >= high);
+                let entry = entries.entry(name).or_insert(Entry { reserved: high, seeded_here: false });
+                entry.reserved = entry.reserved.max(high);
+                entry.seeded_here |= live;
+            }
+            entries
+        };
+        Self::write(io, &next, "carried over").await?;
+        *self.entries.lock() = next;
+        self.tracked.store(true, Ordering::Release);
+        Ok(())
     }
 
     /// The counters past their reservations, with the value each must reach.

@@ -139,6 +139,10 @@ mutating method fails the test until it declares its ledger behaviour.
 
 ### 4.2 SQL surface: functions, so sqlx, ORMs and every front end work
 
+The functions below were the plan. What was built are statements: `VAULT v SET SECRET 'name' = 'value'`,
+`VAULT v GET SECRET 'name'`, `VAULT v LIST` and the others listed in `rasterizeddb_enterprise/src/vault/mod.rs`.
+No `vault_set`, `vault_get` or `vault_list` function exists.
+
 ```sql
 CREATE VAULT app_secrets
   KEY PROVIDER 'pkcs11:module=/usr/lib/x86_64-linux-gnu/libtpm2_pkcs11.so;token=rdb;key=vault-kek'
