@@ -2891,6 +2891,14 @@ impl<S: StorageIO> Table<S> {
         }
     }
 
+    /// Whether this is a relation a statement made for itself (a CTE's or a
+    /// derived table's), read by that statement alone. Not a session's
+    /// temporary table, which shares the prefix and outlives the statement.
+    pub(crate) fn is_statement_relation(&self) -> bool {
+        self.schema.name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
+            && !self.schema.name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX)
+    }
+
     /// [`Table::visibility_for`] for a query: inside a read-only statement,
     /// the snapshot every read of that statement shares
     /// ([`crate::core::rql::statement_snapshot`]). An unversioned table reads

@@ -231,6 +231,12 @@ const CONSTANTS: &[(&str, &str)] = &[
     (r#"SELECT 'ng', i FROM one WHERE '1.50' = i + 0.5;"#, "ng|1"),
     (r#"SELECT 'nh' WHERE 1.5 BETWEEN '1.45' AND '1.55';"#, "nh"),
     (r#"SELECT 'ni' WHERE '-2.0' < 1.5 AND '100e-2' = 1.0;"#, "ni"),
+    (r#"SELECT 'oa' WHERE '1.50' IN (2, 1.5);"#, "oa"),
+    (r#"SELECT 'ob' WHERE '3000000000' IN (1, 3000000000);"#, "ob"),
+    (r#"SELECT 'oc' WHERE '1.5' IN (1, 1.5::float8);"#, "oc"),
+    (r#"SELECT 'od' WHERE '1.50' NOT IN (1.5, 2);"#, ""),
+    (r#"SELECT 'oe' WHERE '2.0' IN (2, 1.5, NULL);"#, "oe"),
+    (r#"SELECT 'of', '1.50' IN (1.5, 2);"#, "of|t"),
 ];
 
 const ROWS_AND_SUBQUERIES: &[(&str, &str)] = &[
