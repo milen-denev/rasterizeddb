@@ -10013,7 +10013,7 @@ async fn delete_using_join(
                         .ok_or_else(|| "the join returned fewer values than the delete needs".to_string())?;
                     let literal = joined_literal(carried, scales.as_deref(), width + offset)
                         .ok_or_else(|| "a joined value cannot be written back".to_string())?;
-                    bindings.push((reference.written.clone(), reference.typed(literal)));
+                    bindings.push((reference.written.clone(), reference.typed(literal, &carried.column_type)));
                 }
                 Some(substitute_outer_refs(&strip_qualifier(text, target_alias), &bindings))
             }
@@ -10427,7 +10427,8 @@ async fn update_from_join(
             Some(text) => {
                 let mut bindings: Vec<(String, String)> = Vec::with_capacity(recheck_refs.len());
                 for (offset, reference) in recheck_refs.iter().enumerate() {
-                    bindings.push((reference.written.clone(), reference.typed(literal_at(recheck_at + offset)?)));
+                    let at = recheck_at + offset;
+                    bindings.push((reference.written.clone(), reference.typed(literal_at(at)?, &row.columns[at].column_type)));
                 }
                 Some(substitute_outer_refs(&strip_qualifier(text, target_alias), &bindings))
             }
@@ -11269,9 +11270,16 @@ impl RecheckRef {
     /// written in quotes and compared as something else. Beside a constant
     /// or in arithmetic it was a text: `c.d = '2026-02-28'::date` in an `OR`
     /// held of no row, and the write passed them all over, silently.
-    fn typed(&self, literal: String) -> String {
+    ///
+    /// `carried` is the type the join's row holds it as: what is known of a
+    /// column of a derived table or of a joined source, which no schema names.
+    fn typed(&self, literal: String, carried: &crate::core::db_type::DbType) -> String {
         const QUOTED: [&str; 5] = ["DATE", "TIME", "TIMESTAMP", "INTERVAL", "UUID"];
-        match &self.sql_type {
+        let sql_type = self.sql_type.clone().or_else(|| {
+            let named = crate::core::rql::table_functions::sql_type(carried, None, false);
+            (named != "TEXT").then_some(named)
+        });
+        match &sql_type {
             // (`1` is no condition by itself, and no boolean beside one.)
             Some(t) if t.to_ascii_uppercase().starts_with("BOOL") && matches!(literal.as_str(), "0" | "1") => {
                 if literal == "1" { "TRUE" } else { "FALSE" }.to_string()
@@ -19875,7 +19883,7 @@ pub(crate) async fn ready_sequence(database: &Arc<Database>, name: &str, tx: Opt
     use crate::core::rql::sequence;
     // Under no table's name: of all of them.
     const ALL: &str = "";
-    let tx = tx.unwrap_or(crate::core::mvcc::FROZEN_TX);
+    let tx = tx.unwrap_or(crate::core::mvcc::transaction::FROZEN_TX);
     sequence::settle_restarts(database.id, |tx| !database.transactions.unfinished(tx));
     if sequence::is_floored(database.id, name, ALL)
         || sequence::explicit(database.id, name).is_some()
@@ -19900,7 +19908,7 @@ async fn seed_from(
     let (table, partitioned) = match target {
         Some(crate::core::database::Relation::Plain(table)) => (table.clone(), None),
         Some(crate::core::database::Relation::Partitioned(pt)) => (pt.shell().clone(), Some(pt.clone())),
-        None => return Ok(()),
+        None => return Ok(Vec::new()),
     };
 
     let mut done: Vec<(String, String)> = Vec::new();

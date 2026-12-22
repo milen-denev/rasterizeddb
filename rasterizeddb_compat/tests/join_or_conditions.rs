@@ -321,6 +321,9 @@ async fn a_joined_write_rechecks_the_source_values_with_their_types() {
     ] {
         sqlx::raw_sql(sql).execute(&pool).await.expect(sql);
     }
+    for sql in ["CREATE TABLE e (id INT PRIMARY KEY)", "INSERT INTO e VALUES (1), (2), (3)"] {
+        sqlx::raw_sql(sql).execute(&pool).await.expect(sql);
+    }
     let mut wrong = Vec::new();
     for condition in [
         "c.d = '2024-02-29'::date",
@@ -344,6 +347,11 @@ async fn a_joined_write_rechecks_the_source_values_with_their_types() {
             format!("UPDATE t a SET v = 1 FROM c WHERE a.id = c.id AND (a.v = 5 OR {condition})"),
             format!("DELETE FROM t a USING c WHERE a.id = c.id AND (a.v = 5 OR {condition})"),
             format!("UPDATE t a SET v = 1 FROM c WHERE a.id = c.id AND (a.v = 0 AND {condition})"),
+            // Sources no schema gives the types of.
+            format!("UPDATE t a SET v = 1 FROM (SELECT * FROM c) c WHERE a.id = c.id AND (a.v = 5 OR {condition})"),
+            format!("DELETE FROM t a USING (SELECT * FROM c) c WHERE a.id = c.id AND (a.v = 5 OR {condition})"),
+            format!("WITH c AS (SELECT * FROM c) UPDATE t a SET v = 1 FROM c WHERE a.id = c.id AND (a.v = 5 OR {condition})"),
+            format!("UPDATE t a SET v = 1 FROM c JOIN e ON e.id = c.id WHERE a.id = c.id AND (a.v = 5 OR {condition})"),
         ] {
             let mut tx = pool.begin().await.expect("begin");
             match sqlx::raw_sql(AssertSqlSafe(write.clone())).execute(&mut *tx).await {
