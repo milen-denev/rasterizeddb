@@ -119,11 +119,13 @@ pub(crate) struct Pacing {
     since: Option<Instant>,
     /// Replays not preceded by a wait on a live blocker.
     blind: usize,
+    /// The blocker that had already ended when the last blind replay met it.
+    ended: Option<TxId>,
 }
 
 impl Pacing {
     pub(crate) fn new(site: Site) -> Pacing {
-        Pacing { site, since: None, blind: 0 }
+        Pacing { site, since: None, blind: 0, ended: None }
     }
 
     /// After a conflict that `waiter` (an owner id: a block's root, an
@@ -171,6 +173,23 @@ impl Pacing {
                 pause
             }
             known => {
+                // Another writer than last time took the row and finished: a
+                // new race lost, not the old conflict still standing. Counted
+                // together, twelve lost in a row refused an autocommit write
+                // to a contended row that PostgreSQL makes (734 of 800
+                // `ON CONFLICT DO UPDATE` answered on a loaded server). Not
+                // in a block, whose snapshot may be fixed: there every
+                // replay meets a newer winner and none can succeed.
+                if self.site == Site::Autocommit && known.is_some() && known != self.ended {
+                    self.ended = known;
+                    self.blind = 0;
+                    self.since = None;
+                    if let Some(reason) = crate::core::cancel::tripped() {
+                        return Pause::Fail(reason.eval_error().as_str().to_string());
+                    }
+                    tokio::task::yield_now().await;
+                    return Pause::Retry;
+                }
                 self.blind += 1;
                 if self.blind > max_blind || since.elapsed() >= CONFLICT_WAIT_BUDGET {
                     return Pause::GiveUp;
