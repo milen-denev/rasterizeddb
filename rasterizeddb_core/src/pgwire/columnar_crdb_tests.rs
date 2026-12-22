@@ -506,3 +506,42 @@ async fn a_drain_beside_the_groups_being_moved_together() {
         assert_eq!(one(&db, &mut s, "SELECT count(*) FROM t").await, "0");
     }
 }
+
+/// Outside a block the notice of a repeat went with the `COMMIT` the
+/// statement ran for itself.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repeat_says_so_outside_a_block_too() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE src (id INT) USING column_only",
+        "INSERT INTO src VALUES (1)",
+        "EXPORT CRDB FROM src INTO pieces",
+        "CREATE TABLE t (id INT)",
+        "IMPORT CRDB INTO t FROM pieces ONCE",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for block in [false, true] {
+        if block {
+            ok(&db, &mut s, "BEGIN").await;
+        }
+        let sql = "IMPORT CRDB INTO t FROM pieces ONCE";
+        Box::pin(execute_recorded(&db, &mut s.state, &mut s.server, sql, &[], false, None)).await.unwrap();
+        let mut said = 0;
+        loop {
+            let kind = s.client.read_u8().await.unwrap();
+            let len = s.client.read_i32().await.unwrap() as usize;
+            let mut body = vec![0u8; len - 4];
+            s.client.read_exact(&mut body).await.unwrap();
+            let body = String::from_utf8_lossy(&body);
+            match kind {
+                b'N' => said += body.contains("was imported into \"t\" before") as u32,
+                b'C' => break assert!(body.starts_with("IMPORT 0"), "{body}"),
+                b'E' => panic!("{body}"),
+                _ => {}
+            }
+        }
+        assert_eq!(said, 1, "in a block: {block}");
+    }
+}

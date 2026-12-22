@@ -267,6 +267,9 @@ fn work<'a>(
     parsed: Result<Statement, Failure>,
 ) -> analytics::Boxed<'a, io::Result<Result<String, Failure>>> {
     Box::pin(async move {
+        // What it says is said with its answer: each statement it runs
+        // inside itself, its own COMMIT too, would drop it (`notice::hold`).
+        let _notices = crate::core::notice::hold();
         // What the statement makes for itself is its own until here.
         let had = state.own_tables.len();
         let ran = run(database, state, parsed).await;
