@@ -3075,6 +3075,10 @@ fn in_or_between(text: &str, schema: &[SchemaField]) -> Result<Option<Cond>, Str
                 let constant = if negated { "1 = 1" } else { "1 = 0" };
                 return Ok(Some(Cond::Cmp(parse_condition(constant, schema)?)));
             }
+            let left = match literal_in_mixed_numbers(&left, &items, schema) {
+                Some(cast) => format!("{left}::{cast}"),
+                None => left,
+            };
             let mut parts = Vec::with_capacity(items.len());
             for item in items {
                 parts.push(Cond::Cmp(parse_condition(&format!("{} = {}", left, item.trim()), schema)?));
@@ -3107,6 +3111,40 @@ fn in_or_between(text: &str, schema: &[SchemaField]) -> Result<Option<Cond>, Str
         return Ok(Some(wrap(both, negated)));
     }
     Ok(None)
+}
+
+/// The type a quoted literal is read as before `IN` a list of numbers of
+/// more than one type: the widest of them, which PostgreSQL gives the whole
+/// list. Read as each item's own type, `'1.50' IN (1.5, 2)` was refused for
+/// the 2: `invalid input syntax for type integer`. `None` when the list has
+/// one type (each comparison then gives it), or anything whose type is not
+/// certain.
+fn literal_in_mixed_numbers(left: &str, items: &[String], schema: &[SchemaField]) -> Option<&'static str> {
+    if items.len() < 2 || !matches!(parse(left, schema), Ok(Expr::Literal { db_type: DbType::STRING, .. })) {
+        return None;
+    }
+    let (mut narrowest, mut widest) = (u8::MAX, 0);
+    for item in items {
+        let item = parse(item.trim(), schema).ok()?;
+        // An untyped item takes the list's type too.
+        if matches!(item, Expr::Null | Expr::Literal { db_type: DbType::STRING, .. }) {
+            continue;
+        }
+        let rank = match static_type(&item) {
+            _ if !certain_type(&item) => return None,
+            DbType::I8 | DbType::I16 | DbType::I32 => 1,
+            DbType::I64 => 2,
+            DbType::DECIMAL => 3,
+            DbType::F32 | DbType::F64 => 4,
+            _ => return None,
+        };
+        (narrowest, widest) = (narrowest.min(rank), widest.max(rank));
+    }
+    (narrowest < widest).then(|| match widest {
+        2 => "bigint",
+        3 => "numeric",
+        _ => "float8",
+    })
 }
 
 /// A boolean value standing alone where a condition is expected — `CASE WHEN
