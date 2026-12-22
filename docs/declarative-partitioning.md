@@ -82,11 +82,10 @@ with `y` 2026; `WHERE m = 3` reads them all.
   engine's own, see `docs/partitioning.md`).
 - A unique or primary key must include every partition key column, as in
   PostgreSQL; uniqueness is per partition.
-- Triggers, row-level security policies and `COPY … FROM` on the parent are
-  refused; use them on the partitions. `COPY parent TO` works.
-- The catalogues show the parent and its partitions as plain tables
-  (`pg_inherits`, `pg_partitioned_table` do not list them), so `pg_dump`
-  writes them as independent tables.
+- A trigger on the parent is refused; create it on each partition. A
+  policy on the parent holds its partitions too, under either name.
+- `pg_dump` writes the parent with its `PARTITION BY`, its partitions with
+  their bounds, and each row once.
 - Text keys compare by bytes.
 - The simple and extended PostgreSQL protocols, the MySQL and SQL Server
   front ends and the native protocol (and so the embedded server) go
