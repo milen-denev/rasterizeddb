@@ -17,7 +17,7 @@
 //!    write. `RETURNING` reports each written row, `merge_action()` as its
 //!    action.
 
-use super::trigger_exec::{cast_of, cast_of_oid, failure, field, key_columns, key_match, literal, query, query_in, quote_ident, visible_fields, Failure, Values};
+use super::trigger_exec::{cast_of, cast_of_oid, failure, field, key_match, literal, query, query_in, quote_ident, visible_fields, Failure, Values};
 use super::*;
 use crate::core::rql::merge::{Action, Merge, WhenKind};
 
@@ -212,7 +212,7 @@ where
     };
     let schema = view.schema().clone();
     drop(view);
-    if key_columns(&schema).is_none() && merge.clauses.iter().any(|c| matches!(c.action, Action::Update(_) | Action::Delete)) {
+    if !crate::core::rql::triggers::names_rows(&schema) && merge.clauses.iter().any(|c| matches!(c.action, Action::Update(_) | Action::Delete)) {
         return fail_statement(
             state,
             stream,

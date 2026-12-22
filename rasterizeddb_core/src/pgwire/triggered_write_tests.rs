@@ -467,3 +467,49 @@ async fn a_write_as_it_may_be_spelled() {
     }
     assert_eq!(cells(&db, &mut s, "SELECT id, v FROM t").await, ["2|7"]);
 }
+
+/// A role that may delete and not update deletes through a trigger: the row
+/// lock is the write's own, not a client's `FOR UPDATE`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_delete_does_not_need_the_update_privilege() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE t (id int PRIMARY KEY, n int)").await;
+    ok(&db, &mut s, "INSERT INTO t VALUES (1, 1), (2, 2), (3, 3)").await;
+    passing_trigger(&db, &mut s, "t").await;
+    ok(&db, &mut s, "CREATE ROLE u LOGIN PASSWORD 'pw'").await;
+    ok(&db, &mut s, "GRANT SELECT, DELETE ON t TO u").await;
+    act_as(&mut s, Some("u"));
+    ok(&db, &mut s, "DELETE FROM t WHERE id = 1").await;
+    ok(&db, &mut s, "DELETE FROM t WHERE n IN (SELECT 2)").await;
+    for sql in ["UPDATE t SET n = 0", "SELECT * FROM t FOR UPDATE"] {
+        let e = send(&db, &mut s, sql).await.expect_err(sql);
+        assert!(e.contains("42501"), "{sql}: {e}");
+    }
+    act_as(&mut s, None);
+    assert_eq!(cells(&db, &mut s, "SELECT id, n FROM t").await, ["3|3"]);
+}
+
+/// A key on an expression names no row by a column that can be read, and a
+/// MERGE still writes a table whose one key may hold NULL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_that_is_no_plain_column_is_not_written_by() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE x (name text NOT NULL, n int)").await;
+    ok(&db, &mut s, "CREATE UNIQUE INDEX x_name ON x (lower(name))").await;
+    ok(&db, &mut s, "INSERT INTO x VALUES ('A', 1), ('b', 2)").await;
+    passing_trigger(&db, &mut s, "x").await;
+    ok(&db, &mut s, "UPDATE x SET n = n + 1").await;
+    assert_eq!(cells(&db, &mut s, "SELECT name, n FROM x ORDER BY n").await, ["A|2", "b|3"]);
+
+    ok(&db, &mut s, "CREATE TABLE m (email text, n int, UNIQUE (email))").await;
+    ok(&db, &mut s, "INSERT INTO m VALUES ('a', 1), ('b', 2)").await;
+    ok(
+        &db,
+        &mut s,
+        "MERGE INTO m USING (SELECT 'a' AS email, 5 AS n) s ON m.email = s.email WHEN MATCHED THEN UPDATE SET n = s.n",
+    )
+    .await;
+    assert_eq!(cells(&db, &mut s, "SELECT email, n FROM m ORDER BY email").await, ["a|5", "b|2"]);
+}

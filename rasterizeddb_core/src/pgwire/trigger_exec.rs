@@ -1400,7 +1400,7 @@ async fn triggers_for(
     Ok(out)
 }
 
-pub(super) use crate::core::rql::triggers::key_columns;
+use crate::core::rql::triggers::key_columns;
 
 /// A table's visible columns, in order.
 pub(super) fn visible_fields(schema: &crate::core::row::schema::TableSchema) -> Vec<crate::core::row::schema::SchemaField> {
@@ -1635,7 +1635,7 @@ async fn fire_write(
                 return Ok(Err(("42601".into(), "this write's target could not be read".into())));
             };
             if let Some(list) = returning_list.as_deref().filter(|_| target.joined.is_some())
-                && returns_another_relation(list, &known_as)
+                && returns_another_relation(list, &known_as, target.joined.unwrap_or(""))
             {
                 return Ok(Err((
                     "0A000".into(),
@@ -1708,7 +1708,10 @@ async fn fire_write(
             let mut rows: Vec<(Vec<Option<String>>, Option<usize>)> = Vec::new();
             match key {
                 Some(key) => {
-                    let gathered = if !nested && names_one_row(where_clause.get("WHERE".len()..).unwrap_or(""), &key) {
+                    // A locking read asks for UPDATE, which a role that may
+                    // only delete has not (`locked_then_read` locks for it).
+                    let may_lock = event == Event::Update || state.principal.may_administer();
+                    let gathered = if may_lock && !nested && names_one_row(where_clause.get("WHERE".len()..).unwrap_or(""), &key) {
                         // One row by its key: read as it is locked.
                         read_fresh(database, state, &format!("{select} {where_clause} FOR UPDATE")).await?.map(|rows| rows.rows)
                     } else {
@@ -1834,7 +1837,7 @@ async fn fire_write(
             }
             put_off = 0;
         }
-        let named = |old: &Values| if lockable { key_match(schema, fields, old) } else { row_match(fields, old) };
+        let named = |old: &Values| key_match(schema, fields, old);
         // The write, with this table's triggers held off.
         let write = match (event, &old, &new) {
             (Event::Insert, _, Some(new)) => {
@@ -2108,12 +2111,16 @@ fn known_as(head: &str, table: &str) -> String {
 
 /// Whether a `RETURNING` list may report another relation than the target,
 /// known as `target`: a bare star, or a column under another name than its,
-/// `old` or `new`.
-fn returns_another_relation(list: &str, target: &str) -> bool {
+/// `old` or `new`; those two are a relation's own where the list `joined`
+/// may name one so.
+fn returns_another_relation(list: &str, target: &str, joined: &str) -> bool {
     use crate::core::rql::lock_set::{Tok, tokens_spanned, word_text};
+    let there = tokens_spanned(joined).0;
+    let taken = |n: &str| there.iter().any(|t| matches!(t, Tok::Word { text, .. } if text.eq_ignore_ascii_case(n)));
     let own = |text: &str, quoted: bool| {
         let name = word_text(text, quoted);
-        [target, "old", "new"].iter().any(|n| if quoted { name == *n } else { name.eq_ignore_ascii_case(n) })
+        let is = |n: &str| if quoted { name == n } else { name.eq_ignore_ascii_case(n) };
+        is(target) || ["old", "new"].iter().any(|n| is(n) && !taken(n))
     };
     let toks = tokens_spanned(list).0;
     crate::core::sql_scan::split_top_level(list, b',').iter().any(|item| item.trim() == "*")
@@ -2214,7 +2221,12 @@ async fn locked_then_read(
         let mut latest: std::collections::HashMap<Vec<Option<String>>, Vec<Option<String>>> = std::collections::HashMap::new();
         for some in keys.chunks(200) {
             let lock = format!("SELECT {columns} FROM {quoted} WHERE {} ORDER BY {order} FOR UPDATE", keyed(fields, key, quoted, some));
-            match read_fresh(database, state, &lock).await? {
+            // The lock is part of the write the role was already asked about: a
+            // DELETE does not need the UPDATE a client's `FOR UPDATE` does.
+            let was_internal = std::mem::replace(&mut state.partition_internal, true);
+            let locked = read_fresh(database, state, &lock).await;
+            state.partition_internal = was_internal;
+            match locked? {
                 Ok(rows) => latest.extend(rows.rows.into_iter().map(|row| (key_of(&row), row))),
                 Err(e) => return Ok(Err(e)),
             }
@@ -2317,11 +2329,13 @@ fn row_match(fields: &[crate::core::row::schema::SchemaField], old: &Values) -> 
         .join(" AND ")
 }
 
-/// `key = literal AND …` for the row `old`.
+/// `key = literal AND …` for the row `old`; every column where no key names
+/// each row (`row_match`), as a MERGE writes one.
 pub(super) fn key_match(schema: &crate::core::row::schema::TableSchema, fields: &[crate::core::row::schema::SchemaField], old: &Values) -> String {
-    key_columns(schema)
-        .unwrap_or_default()
-        .iter()
+    let Some(key) = key_columns(schema) else {
+        return row_match(fields, old);
+    };
+    key.iter()
         .map(|k| {
             let value = old.iter().find(|(c, _)| c.eq_ignore_ascii_case(k)).and_then(|(_, v)| v.clone());
             let f = field(fields, k);

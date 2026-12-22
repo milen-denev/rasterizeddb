@@ -1031,14 +1031,17 @@ fn raise(item: &str) -> Result<PlStmt, Refusal> {
 /// by (`identifying_key`): its primary key, else a live unique key over the
 /// whole table whose columns are all NOT NULL. A partial or a dropped key
 /// names rows outside it too, one of them perhaps hidden by a policy, and a
-/// NULL in a key names none.
+/// NULL in a key names none. Nor does the hidden column of a key on an
+/// expression, which no row read here holds.
 pub(crate) fn key_columns(schema: &crate::core::row::schema::TableSchema) -> Option<Vec<String>> {
     let columns: Vec<String> =
         crate::core::row::identifying_key::identifying_key(schema)?.fields.into_iter().map(|f| f.name).collect();
     let primary = crate::core::rql::unique_key::primary_key_of(schema).is_some_and(|key| {
         key.columns.len() == columns.len() && key.columns.iter().zip(&columns).all(|(a, b)| a.eq_ignore_ascii_case(b))
     });
-    (primary || !columns.iter().any(|c| crate::core::rql::nullable::is_nullable(c, &schema.fields))).then_some(columns)
+    use crate::core::rql::nullable::{is_hidden, is_nullable};
+    let names = primary || !columns.iter().any(|c| is_hidden(c) || is_nullable(c, &schema.fields));
+    names.then_some(columns)
 }
 
 /// Whether the rows of a table can be written one at a time: by
