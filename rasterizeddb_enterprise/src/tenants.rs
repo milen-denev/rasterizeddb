@@ -653,7 +653,8 @@ impl Directory {
         if tenants.is_empty() {
             return "SELECT CAST(NULL AS TEXT) AS tenant, CAST(NULL AS TEXT) AS owner, CAST(NULL AS BIGINT) AS connections, \
                     CAST(NULL AS BIGINT) AS max_bytes, CAST(NULL AS BIGINT) AS statement_timeout_ms, \
-                    CAST(NULL AS TEXT) AS features, CAST(NULL AS TEXT) AS mode, CAST(NULL AS TEXT) AS key_provider WHERE 1 = 0"
+                    CAST(NULL AS TEXT) AS features, CAST(NULL AS TEXT) AS mode, CAST(NULL AS TEXT) AS key_provider, \
+                    CAST(NULL AS BIGINT) AS used_bytes, CAST(NULL AS BOOLEAN) AS over_quota WHERE 1 = 0"
                 .to_string();
         }
         let n = |v: Option<u64>| v.map_or("CAST(NULL AS BIGINT)".to_string(), |v| v.to_string());
@@ -661,9 +662,10 @@ impl Directory {
         tenants
             .iter()
             .map(|(name, t)| {
+                let usage = rasterizeddb_core::core::tenant_quota::usage_of(name);
                 format!(
                     "SELECT '{}' AS tenant, '{}' AS owner, {} AS connections, {} AS max_bytes, {} AS statement_timeout_ms, '{}' AS features, \
-                     '{}' AS mode, '{}' AS key_provider",
+                     '{}' AS mode, '{}' AS key_provider, {} AS used_bytes, {} AS over_quota",
                     name.replace('\'', "''"),
                     t.owner.replace('\'', "''"),
                     n(t.limits.max_connections.map(u64::from)),
@@ -671,7 +673,10 @@ impl Directory {
                     n(t.limits.statement_timeout_ms),
                     crate::gate::names(t.features.apply(defaults)),
                     t.privacy.name(),
-                    t.privacy.shown_provider().replace('\'', "''")
+                    t.privacy.shown_provider().replace('\'', "''"),
+                    // As the server last measured it; NULL without a limit.
+                    n(usage.as_ref().map(|u| u.used)),
+                    usage.as_ref().map_or("CAST(NULL AS BOOLEAN)", |u| if u.over() { "TRUE" } else { "FALSE" })
                 )
             })
             .collect::<Vec<_>>()
