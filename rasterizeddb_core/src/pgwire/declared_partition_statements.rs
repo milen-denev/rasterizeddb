@@ -58,6 +58,10 @@ struct Loaded {
 }
 
 impl Loaded {
+    fn partition_names(&self) -> Vec<String> {
+        self.parent.partitions.iter().map(|p| p.name.clone()).collect()
+    }
+
     /// The key columns, quoted: what a condition over the partitions' own
     /// columns names.
     fn quoted_keys(&self) -> Vec<String> {
@@ -461,6 +465,71 @@ async fn owner_refusal(database: &Arc<Database>, state: &SessionState, table: &s
     privilege_statements::check(database, state, &probe).await.map(|(code, message)| (code.to_string(), message))
 }
 
+/// Has each table of `partitions` number its rows from `parent`'s sequences:
+/// every identity column, and the `SERIAL` ones among the columns `serials`
+/// that still read the sequence the partition was made with. Each partition
+/// counted by itself, and `INSERT INTO parent` gave the same id once per
+/// partition.
+async fn share_counters(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    parent: &str,
+    partitions: &[String],
+    serials: &[String],
+) -> io::Result<Result<(), Failure>> {
+    use crate::core::rql::column_default::{expression_for, identity_of, IdentityKind};
+    use crate::core::rql::sequence;
+    let Some(defaults) = database.schema_view(parent).map(|view| view.schema().defaults.clone()) else {
+        return Ok(Ok(()));
+    };
+    for default in defaults.iter().filter(|d| !d.is_deleted) {
+        let Some(name) = sequence::parse_nextval(&default.expression) else {
+            continue;
+        };
+        for partition in partitions {
+            let Some(view) = database.schema_view(partition) else { continue };
+            let theirs = &view.schema().defaults;
+            let read = expression_for(&default.column, theirs).and_then(sequence::parse_nextval);
+            let numbered = read.as_deref() == Some(name.as_str());
+            let own = read.is_some_and(|read| read.eq_ignore_ascii_case(&sequence::sequence_name(partition, &default.column)));
+            let kind = identity_of(&default.column, theirs);
+            drop(view);
+            let change = match default.identity {
+                Some(_) if numbered && kind == default.identity => continue,
+                Some(identity) => format!(
+                    "SET GENERATED {} SEQUENCE NAME {}",
+                    if identity == IdentityKind::Always { "ALWAYS" } else { "BY DEFAULT" },
+                    quote_ident(&name)
+                ),
+                None if own && !numbered && serials.iter().any(|c| c.eq_ignore_ascii_case(&default.column)) => {
+                    format!("SET DEFAULT {}", default.expression)
+                }
+                None => continue,
+            };
+            let sql = format!("ALTER TABLE {} ALTER COLUMN {} {change}", quote_ident(partition), quote_ident(&default.column));
+            if let Err(e) = run_plain(database, state, &sql, true).await? {
+                return Ok(Err(e));
+            }
+        }
+    }
+    Ok(Ok(()))
+}
+
+/// The identity columns of `table` that `parent` numbers.
+fn identities_from(database: &Database, table: &str, parent: &TableSchema) -> Vec<String> {
+    use crate::core::rql::column_default::expression_for;
+    let Some(view) = database.schema_view(table) else {
+        return Vec::new();
+    };
+    view.schema()
+        .defaults
+        .iter()
+        .filter(|d| !d.is_deleted && d.identity.is_some())
+        .filter(|d| expression_for(&d.column, &parent.defaults) == Some(d.expression.as_str()))
+        .map(|d| d.column.clone())
+        .collect()
+}
+
 /// Whether a parent's statement is `ALTER TABLE … OWNER TO …`.
 fn changes_owner(statement: &str) -> bool {
     matches!(
@@ -620,22 +689,16 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                 if changes_owner(statement) {
                     continue;
                 }
-                step!(run_plain(database, state, &dp::retarget(statement, &loaded.parent.name, &name), true).await?);
+                let own = dp::retarget(&dp::without_identity_options(statement), &loaded.parent.name, &name);
+                step!(run_plain(database, state, &own, true).await?);
             }
             // The parent's sequences number every partition's rows: a
             // partition made from the recipe has sequences of its own.
-            for default in loaded.schema.defaults.iter().filter(|d| !d.is_deleted && d.identity.is_none()) {
-                if !crate::core::sql_scan::contains_ignore_ascii_case(&default.expression, b"nextval") {
-                    continue;
-                }
-                let sql = format!(
-                    "ALTER TABLE {} ALTER COLUMN {} SET DEFAULT {}",
-                    quote_ident(&name),
-                    quote_ident(&default.column),
-                    default.expression
-                );
-                step!(run_plain(database, state, &sql, true).await?);
-            }
+            let serials: Vec<String> = loaded.schema.defaults.iter().map(|d| d.column.clone()).collect();
+            step!(share_counters(database, state, &loaded.parent.name, std::slice::from_ref(&name), &serials).await?);
+            // And a partition made before 1.2.10, when each identity column
+            // counted alone.
+            step!(share_counters(database, state, &loaded.parent.name, &loaded.partition_names(), &[]).await?);
             // Column-only from the start: empty, it changes kind at no cost,
             // and every row it is given is written into row groups.
             // Last: such a table takes no `SET DEFAULT`.
@@ -705,6 +768,9 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             if all != within {
                 return Ok(Err(refuse("23514", format!("partition constraint of relation \"{name}\" is violated by some row"))));
             }
+            // Its identity columns are the parent's from now on, as in
+            // PostgreSQL; a SERIAL's own default stays.
+            step!(share_counters(database, state, &loaded.parent.name, std::slice::from_ref(&name), &[]).await?);
             step!(dp::store_partition(database, &loaded.parent, &name, &stored, tx).await.map_err(engine));
             // The files it took are in the parent now.
             #[cfg(feature = "columnar")]
@@ -725,6 +791,12 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                     "42P01",
                     format!("relation \"{name}\" is not a partition of relation \"{}\"", loaded.parent.name),
                 )));
+            }
+            // A column numbered by the parent is no identity of a table that
+            // is no longer part of it (PostgreSQL's rule).
+            for column in identities_from(database, &name, &loaded.schema) {
+                let sql = format!("ALTER TABLE {} ALTER COLUMN {} DROP IDENTITY", quote_ident(&name), quote_ident(&column));
+                step!(run_plain(database, state, &sql, true).await?);
             }
             step!(dp::detach(database, &name, state.current_tx()).await.map_err(engine));
             Ok(Ok(()))
@@ -1141,24 +1213,50 @@ async fn carry_ddl(
     let parent = &loaded.parent;
     let stmt = stmt.trim().trim_end_matches(';').trim_end();
     let truncate = matches!(ddl, ParentDdl::Truncate { .. });
+    let alters = matches!(ddl, ParentDdl::Alter { .. });
+    let partitions = loaded.partition_names();
+    // Before it, so each partition has the identity a `DROP IDENTITY` drops.
+    if alters && let Err(e) = share_counters(database, state, &parent.name, &partitions, &[]).await? {
+        return Ok(Err(e));
+    }
     for partition in &parent.partitions {
         let theirs = if truncate {
             format!("TRUNCATE TABLE {}", quote_ident(&partition.name))
         } else {
-            dp::retarget(stmt, &parent.name, &partition.name)
+            dp::retarget(&dp::without_identity_options(stmt), &parent.name, &partition.name)
         };
         if let Err(e) = run_plain(database, state, &theirs, !truncate).await? {
             return Ok(Err(e));
         }
     }
     if truncate {
+        // The counters are the parent's, which holds no rows: restarted once
+        // every partition is empty.
+        if matches!(crate::core::rql::truncate::parse(stmt), Some(Ok(t)) if t.restart_identity) {
+            let sql = format!("TRUNCATE TABLE {} RESTART IDENTITY", quote_ident(&parent.name));
+            if let Err(e) = run_plain(database, state, &sql, false).await? {
+                return Ok(Err(e));
+            }
+        }
         return Ok(Ok("TRUNCATE TABLE".to_string()));
     }
     let tag = match run_plain(database, state, stmt, true).await? {
         Ok(tag) => tag,
         Err(e) => return Ok(Err(e)),
     };
-    if matches!(ddl, ParentDdl::Alter { .. })
+    if alters {
+        // A column this statement made count, counting for all of them.
+        let made: Vec<String> = match database.schema_view(&parent.name) {
+            Some(view) => {
+                view.schema().defaults.iter().filter(|d| !loaded.schema.defaults.contains(d)).map(|d| d.column.clone()).collect()
+            }
+            None => Vec::new(),
+        };
+        if let Err(e) = share_counters(database, state, &parent.name, &partitions, &made).await? {
+            return Ok(Err(e));
+        }
+    }
+    if alters
         && let Some(view) = database.schema_view(&parent.name)
     {
         let found = unique_without_key(view.schema(), &parent.keys);

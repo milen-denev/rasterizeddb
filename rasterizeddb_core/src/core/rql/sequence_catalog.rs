@@ -603,7 +603,9 @@ pub async fn flush(database: &Arc<Database>) {
 }
 
 /// The implicit sequences (`SERIAL`, identity, a `DEFAULT nextval`) the
-/// tables of `database` read, as `(sequence, table, column)`.
+/// tables of `database` read, as `(sequence, table, column)`: by sequence,
+/// the column it is of before any other that reads it (the partitions of a
+/// `PARTITION BY` table number their rows from the parent's).
 pub fn implicit_sequences(database: &Database) -> Vec<(String, String, String)> {
     let mut out = Vec::new();
     for table in database.relation_names() {
@@ -619,7 +621,20 @@ pub fn implicit_sequences(database: &Database) -> Vec<(String, String, String)> 
             }
         }
     }
+    // A parent's stays its own when the parent is renamed: its partitions
+    // read it too, so it keeps its name.
+    out.sort_by_cached_key(|(name, table, column)| {
+        let owns = database.declared_partitions.contains(table) || *name == sequence::sequence_name(table, column);
+        (name.clone(), !owns, table.clone(), column.clone())
+    });
     out
+}
+
+/// [`implicit_sequences`], each once, with the column it is of.
+pub fn owned_sequences(database: &Database) -> Vec<(String, String, String)> {
+    let mut all = implicit_sequences(database);
+    all.dedup_by(|next, first| next.0 == first.0);
+    all
 }
 
 /// How far plain table `table` recorded its implicit sequence `name` to have

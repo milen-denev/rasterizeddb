@@ -95,3 +95,24 @@ with `y` 2026; `WHERE m = 3` reads them all.
   on the PostgreSQL protocol's path, in a session of its own.
 - A statement naming a parent reads the partition catalogue each time; a
   statement naming none pays a few substring checks.
+
+## Ids across partitions
+
+A `SERIAL` or `GENERATED … AS IDENTITY` column of the parent numbers the rows
+of every partition from one sequence, the parent's (`<table>_<column>_seq`),
+whether a row is written through the parent or into the partition itself. A
+table that is attached takes the parent's identity columns; one that is
+detached keeps its values and has an identity column no more. `TRUNCATE parent
+RESTART IDENTITY` starts the count again, `TRUNCATE partition RESTART IDENTITY`
+does not, as the sequence is not the partition's.
+
+Before 1.2.10 each partition counted its identity column by itself, so
+`INSERT INTO parent` gave the same id once per partition. Partitions made then
+join the parent's count with the next partition that is created, or with any
+`ALTER TABLE` of the parent; `ALTER TABLE parent ALTER COLUMN id SET GENERATED
+ALWAYS` changes nothing else. The count goes on above the largest id in any
+partition. Ids given out twice before that stay as they are:
+
+```sql
+SELECT id, count(*) FROM parent GROUP BY id HAVING count(*) > 1;
+```

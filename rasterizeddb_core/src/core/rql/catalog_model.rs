@@ -2042,7 +2042,7 @@ pub(crate) async fn build_model(
                 out.push((oid_of(&def.name), rel, attnum, identity));
             }
         }
-        for (sequence, table, column) in sequence_catalog::implicit_sequences(database) {
+        for (sequence, table, column) in sequence_catalog::owned_sequences(database) {
             if explicit.iter().any(|d| d.name == sequence) {
                 continue;
             }

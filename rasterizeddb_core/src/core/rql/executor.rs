@@ -13335,21 +13335,36 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
                 // those its columns own: one shared with another table would
                 // hand that table values it already holds.
                 let name = name.to_ascii_lowercase();
-                if name == crate::core::rql::sequence::sequence_name(table, &default.column) {
+                // A `PARTITION BY` table's numbers its partitions' rows too,
+                // which went before it (`declared_partition_statements`).
+                let parent = database.declared_partitions.contains(table)
+                    && crate::core::rql::sequence::explicit(database.id, &name).is_none();
+                if parent || name == crate::core::rql::sequence::sequence_name(table, &default.column) {
                     // On disk first, to take effect with `tx`: the counter
                     // restarted alone went back to the old record at a
                     // restart of the server.
                     // The lock is held since the rows went.
-                    let relation = Box::pin(database.relation_for(table, owner(), TableMode::AccessExclusive)).await;
-                    let recorded = match relation {
-                        Ok(Some(crate::core::database::Relation::Plain(plain))) => {
-                            Box::pin(plain.restart_serial(&name, tx)).await.map_err(|e| e.to_string())
+                    let mut readers = vec![table.clone()];
+                    if parent {
+                        readers.extend(
+                            crate::core::rql::sequence_catalog::implicit_sequences(&database)
+                                .into_iter()
+                                .filter(|(s, reader, _)| *s == name && !reader.eq_ignore_ascii_case(table))
+                                .map(|(_, reader, _)| reader),
+                        );
+                    }
+                    for reader in &readers {
+                        let relation = Box::pin(database.relation_for(reader, owner(), TableMode::AccessExclusive)).await;
+                        let recorded = match relation {
+                            Ok(Some(crate::core::database::Relation::Plain(plain))) => {
+                                Box::pin(plain.restart_serial(&name, tx)).await.map_err(|e| e.to_string())
+                            }
+                            Ok(_) => Ok(()),
+                            Err(e) => Err(e),
+                        };
+                        if let Err(e) = recorded {
+                            return ddl_error(&e);
                         }
-                        Ok(_) => Ok(()),
-                        Err(e) => Err(e),
-                    };
-                    if let Err(e) = recorded {
-                        return ddl_error(&e);
                     }
                     crate::core::rql::sequence::restart(database.id, &name, tx);
                 }
@@ -23953,9 +23968,29 @@ async fn execute_alter_table_action(
                     Err(failure) => reload_failed(failure, ""),
                 };
             }
+            // `SET GENERATED { ALWAYS | BY DEFAULT }`: the other kind, on the
+            // same sequence. With `SEQUENCE NAME n`, which a partition of a
+            // `PARTITION BY` table is given (`share_counters`), the column is
+            // an identity one numbered from `n`, whatever it was.
+            if upper.starts_with("SET GENERATED") {
+                return match set_generated(&plan.table_name, &schema, &field, detail["SET GENERATED".len()..].trim()) {
+                    Ok(entry) => match database
+                        .reload_with(&plan.table_name, |old| async move {
+                            crate::core::rql::column_default::append(old.io_schema.clone(), &entry)
+                                .await
+                                .map_err(|e| e.to_string())
+                        })
+                        .await
+                    {
+                        Ok(()) => ddl_ok(0),
+                        Err(failure) => reload_failed(failure, ""),
+                    },
+                    Err(e) => ddl_error(&e),
+                };
+            }
             // The other identity forms are not built: refused, where they
             // were ignored as above.
-            if upper.contains("IDENTITY") || upper.starts_with("SET GENERATED") || first == "RESTART" {
+            if upper.contains("IDENTITY") || first == "RESTART" {
                 return ddl_error(&format!("ALTER COLUMN … {detail} is not supported yet"));
             }
 
@@ -24092,6 +24127,49 @@ async fn execute_alter_table_action(
             }
         }
     }
+}
+
+/// `ALTER COLUMN c SET GENERATED { ALWAYS | BY DEFAULT }`, or with `SEQUENCE
+/// NAME n` after it: the default that makes `c` that identity column.
+fn set_generated(
+    table: &str,
+    schema: &crate::core::row::schema::TableSchema,
+    field: &crate::core::row::schema::SchemaField,
+    clause: &str,
+) -> Result<crate::core::rql::column_default::ColumnDefault, String> {
+    use crate::core::rql::column_default::{self, IdentityKind};
+    /// `text` past `words`, each a word of its own.
+    fn past<'t>(mut text: &'t str, words: &[&str]) -> Option<&'t str> {
+        for word in words {
+            text = text.trim_start();
+            if !crate::core::sql_scan::starts_with_keyword(text, word) {
+                return None;
+            }
+            text = &text[word.len()..];
+        }
+        Some(text.trim())
+    }
+    let unsupported = || format!("ALTER COLUMN … SET GENERATED {clause} is not supported yet");
+    let (kind, rest) = past(clause, &["ALWAYS"])
+        .map(|rest| (IdentityKind::Always, rest))
+        .or_else(|| past(clause, &["BY", "DEFAULT"]).map(|rest| (IdentityKind::ByDefault, rest)))
+        .ok_or_else(unsupported)?;
+    let expression = if rest.is_empty() {
+        if column_default::identity_of(&field.name, &schema.defaults).is_none() {
+            return Err(format!("column \"{}\" of relation \"{table}\" is not an identity column", field.name));
+        }
+        column_default::expression_for(&field.name, &schema.defaults).unwrap_or_default().to_string()
+    } else {
+        let name = past(rest, &["SEQUENCE", "NAME"]).filter(|name| !name.is_empty()).ok_or_else(unsupported)?;
+        format!("nextval('{}')", crate::core::rql::sequence::sequence_name_of(name))
+    };
+    if !crate::core::rql::sequence::identity_type_ok(&field.db_type) {
+        return Err("identity column type must be smallint, integer, or bigint".to_string());
+    }
+    if expression.len() > column_default::MAX_IDENTITY_EXPRESSION_LEN {
+        return Err(format!("the identity column \"{}\" of table \"{table}\" has a name too long for its sequence", field.name));
+    }
+    Ok(column_default::ColumnDefault { column: field.name.clone(), expression, is_deleted: false, identity: Some(kind) })
 }
 
 /// The default record `ALTER COLUMN c ADD GENERATED … AS IDENTITY [ ( … ) ]`
