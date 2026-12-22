@@ -18546,13 +18546,14 @@ where
                 let Some(database) = state.catalog.get(&state.database_name) else {
                     return Ok(false);
                 };
-                let Some(r) = crate::auth::lookup_role(&database, &role).await else {
+                // As this block sees the roles: one it created itself is one.
+                let Some(r) = crate::auth::lookup_role_in(&database, &role, state.current_tx()).await else {
                     // Fails the block: what follows was meant for that role.
                     fail_statement(state, stream, "22023", &format!("role \"{role}\" does not exist")).await?;
                     return Ok(true);
                 };
                 let member = base.superuser
-                    || match crate::core::rql::privileges::load_shared(&database, None).await {
+                    || match crate::core::rql::privileges::load_shared(&database, state.current_tx()).await {
                         Ok(rows) => crate::core::rql::privileges::settable_roles(&rows, &base.name).iter().any(|g| g == &r.name),
                         Err(_) => false,
                     };

@@ -412,21 +412,22 @@ transaction block as well (a type and a table using it in one migration).
 A column of the type, or of an array of it, takes only its labels (22P02
 otherwise, as a cast of a non-label does); `pg_type` and `pg_enum` list the
 type and its labels. Enum values order by the labels' declared order, as
-PostgreSQL orders them: `ORDER BY` the column, its output name or position
-(in a `DISTINCT` or grouped query too), `<`, `<=`, `>` and `>=` against a
-label, a parameter or another column of the type, `[NOT] BETWEEN` two
-labels, and `min`/`max`. `enum_first`, `enum_last` and `enum_range` (one
+PostgreSQL orders them, wherever a statement orders them: `ORDER BY` at any
+depth, in a window and in an aggregate; `<`, `<=`, `>`, `>=` and `[NOT]
+BETWEEN` against a label, a parameter or another value of the type; `min`,
+`max`, `greatest`, `least`, `percentile_disc` and `mode`. A value keeps its
+type through a derived table, a `WITH` query, a view, `coalesce`, `CASE` and
+the like. `enum_first`, `enum_last` and `enum_range` (one
 or two arguments) answer from the labels. A parameter that is no label matches nothing,
 where PostgreSQL refuses it (22P02). A column holds the label as `text`, kept to the labels by a hidden
 constraint the type's `ALTER`s replace.
 
 Where it differs from PostgreSQL:
 
-- The declared order applies where the column is certain from the text: a
-  comparison with a text expression (`m > note`, `m > $1::text`) compares
-  the labels' text, and so does an enum value inside an
-  expression (`ORDER BY coalesce(m, 'ok')`), a CTE's or a subquery's
-  output, or a column two of the statement's tables have.
+- The labels' text is compared, not their order, beside a text expression
+  (`m > note`, `m > $1::text`), inside an array (`m < ANY(array)`) or a row
+  (`(m, a) < (n, b)`), and by an aggregate with both `DISTINCT` and
+  `ORDER BY`. A column that `CREATE TABLE … AS` makes from an enum is `text`.
 - The 22P02 a column reports does not name the value (`invalid input value
   for enum "Status"`); a cast's does.
 - A row's column is typed `text` on the wire and in `information_schema`.

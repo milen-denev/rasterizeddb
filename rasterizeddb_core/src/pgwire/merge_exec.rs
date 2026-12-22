@@ -17,7 +17,7 @@
 //!    write. `RETURNING` reports each written row, `merge_action()` as its
 //!    action.
 
-use super::trigger_exec::{cast_of, cast_of_oid, failure, field, key_match, literal, quote_ident, visible_fields, Failure, Values};
+use super::trigger_exec::{cast_of, cast_of_oid, ends_item, failure, field, key_match, literal, quote_ident, read_cast_of, visible_fields, Failure, Values};
 // Each statement below carries expressions of the client's.
 use super::trigger_exec::{query_as_caller as query_in, query_text_as_caller as query};
 use super::*;
@@ -42,21 +42,28 @@ struct Scope<'a> {
     /// Source references left as written (a description, read against the
     /// source itself).
     keep_source: bool,
+    /// Whether the text is the `RETURNING` list, where a column alone is
+    /// shown as stored, a `character(n)` with its padding. An expression
+    /// reads one as the type it is: written as text, `t.k = s.vc` compared
+    /// `ab  ` with `ab`, and `WHEN MATCHED AND t.k = s.vc THEN UPDATE … WHEN
+    /// MATCHED THEN DELETE` deleted the rows it was to update.
+    returning: bool,
 }
 
 impl Scope<'_> {
-    fn source_value(&self, column: &str) -> Option<String> {
+    fn source_value(&self, column: &str, shown: bool) -> Option<String> {
         if self.keep_source {
             return Some(format!("{}.{}", self.merge.source_alias, quote_ident(column)));
         }
         let at = self.source_names.iter().position(|n| n.eq_ignore_ascii_case(column))?;
-        let cast = self.source_types.get(at).copied().and_then(cast_of_oid);
+        let cast = self.source_types.get(at).copied().and_then(cast_of_oid).map(|c| if shown && c == "bpchar" { "text" } else { c });
         let value = self.source.and_then(|row| row.get(at).cloned()).flatten();
         Some(literal(&value, cast))
     }
 
-    fn target_value(&self, column: &str) -> Option<Option<String>> {
+    fn target_value(&self, column: &str, shown: bool) -> Option<Option<String>> {
         let f = field(self.fields, column)?;
+        let cast_of = if shown { cast_of } else { read_cast_of };
         if self.target_null {
             return Some(Some(literal(&None, cast_of(f))));
         }
@@ -94,6 +101,12 @@ fn substitute(text: &str, scope: &Scope<'_>) -> Result<String, Failure> {
             (text[at..j].to_ascii_lowercase(), j, false)
         }
     };
+    // Whether the reference written after `out` and ending at `end` is an
+    // output of its own.
+    let shown = |out: &str, end: usize, brackets: &[bool]| {
+        let before = out.trim_end();
+        scope.returning && brackets.is_empty() && (before.is_empty() || before.ends_with(',')) && ends_item(&text[end..])
+    };
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'\'' {
@@ -115,9 +128,9 @@ fn substitute(text: &str, scope: &Scope<'_>) -> Result<String, Failure> {
                 let qualifier = word.clone();
                 if bytes[end + 1] == b'*' {
                     let expanded = if qualifier == scope.merge.source_alias {
-                        Some(scope.source_names.iter().map(|n| format!("{} AS {}", scope.source_value(n).unwrap_or_default(), quote_ident(n))).collect::<Vec<_>>().join(", "))
+                        Some(scope.source_names.iter().map(|n| format!("{} AS {}", scope.source_value(n, true).unwrap_or_default(), quote_ident(n))).collect::<Vec<_>>().join(", "))
                     } else if scope.is_target(&qualifier) && (scope.target.is_some() || scope.target_null) {
-                        Some(scope.fields.iter().map(|f| format!("{} AS {}", scope.target_value(&f.name).flatten().unwrap_or_default(), quote_ident(&f.name))).collect::<Vec<_>>().join(", "))
+                        Some(scope.fields.iter().map(|f| format!("{} AS {}", scope.target_value(&f.name, true).flatten().unwrap_or_default(), quote_ident(&f.name))).collect::<Vec<_>>().join(", "))
                     } else {
                         None
                     };
@@ -130,7 +143,7 @@ fn substitute(text: &str, scope: &Scope<'_>) -> Result<String, Failure> {
                 if bytes[end + 1] == b'"' || bytes[end + 1].is_ascii_alphabetic() || bytes[end + 1] == b'_' {
                     let (column, column_end, _) = read_word(end + 1);
                     if qualifier == scope.merge.source_alias {
-                        match scope.source_value(&column) {
+                        match scope.source_value(&column, shown(&out, column_end, &queries)) {
                             Some(v) => out.push_str(&v),
                             None => return Err(("42703".into(), format!("column {qualifier}.{column} does not exist"))),
                         }
@@ -138,7 +151,7 @@ fn substitute(text: &str, scope: &Scope<'_>) -> Result<String, Failure> {
                         continue;
                     }
                     if scope.is_target(&qualifier) {
-                        match scope.target_value(&column) {
+                        match scope.target_value(&column, shown(&out, column_end, &queries)) {
                             Some(Some(v)) => out.push_str(&v),
                             Some(None) => out.push_str(&text[i..column_end]),
                             None => return Err(("42703".into(), format!("column {qualifier}.{column} does not exist"))),
@@ -182,9 +195,9 @@ fn substitute(text: &str, scope: &Scope<'_>) -> Result<String, Failure> {
             };
             if in_source {
                 in_query()?;
-                out.push_str(&scope.source_value(&word).unwrap_or_default());
+                out.push_str(&scope.source_value(&word, shown(&out, end, &queries)).unwrap_or_default());
             } else if in_target {
-                match scope.target_value(&word) {
+                match scope.target_value(&word, shown(&out, end, &queries)) {
                     Some(Some(v)) => {
                         in_query()?;
                         out.push_str(&v);
@@ -372,6 +385,7 @@ async fn merge_rows(
             target_null: false,
             action: "",
             keep_source: false,
+            returning: false,
         };
         let on = match substitute(&merge.on, &scope) {
             Ok(on) => on,
@@ -444,6 +458,7 @@ async fn merge_rows(
                 target_null: target_row.is_none(),
                 action: clause.action.word(),
                 keep_source: false,
+                returning: false,
             };
             let applies = match &clause.condition {
                 None => true,
@@ -474,6 +489,7 @@ async fn merge_rows(
             target_null: target_row.is_none(),
             action: clause.action.word(),
             keep_source: false,
+            returning: false,
         };
         let write = match &clause.action {
             Action::Nothing => continue,
@@ -532,6 +548,7 @@ async fn merge_rows(
                 target_null: false,
                 action: clause.action.word(),
                 keep_source: false,
+                returning: true,
             };
             let projected = match substitute(list, &returned) {
                 Ok(p) => p,
@@ -573,6 +590,7 @@ pub(super) fn describe_text(database: &Database, merge: &Merge) -> Option<String
         target_null: true,
         action: "UPDATE",
         keep_source: true,
+        returning: true,
     };
     let projected = substitute(list, &scope).ok()?;
     Some(format!("SELECT {projected} FROM {} LIMIT 0", merge.source))

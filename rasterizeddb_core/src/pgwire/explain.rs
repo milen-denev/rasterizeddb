@@ -341,7 +341,7 @@ fn plan_lines_with(statement: &str, planned: Option<&crate::core::rql::join::Joi
             "Materialize each derived table first, as a relation".to_string(),
         );
     }
-    match crate::core::rql::join::parse_from_clause(from) {
+    match crate::core::rql::join::planning_order(from) {
         Ok(relations) if relations.len() > 1 => {
             push(depth, "Hash Join".to_string());
             let planned = planned.filter(|p| p.relations.len() == relations.len());

@@ -2750,6 +2750,35 @@ fn row_in_list(
     Ok(Some((format!("({joined})"), close + 1)))
 }
 
+/// `(a, b) IS [NOT] NULL` starting at `at`, just past the row: each of its
+/// values tested (a row is null when all of them are, and not null when none
+/// is), and the offset just past the test. It was a syntax error at `IS`.
+fn row_null_test(clause: &str, at: usize, items: &[&str]) -> Option<(String, usize)> {
+    let mut end = at;
+    let mut word = |word: &str| {
+        let rest = &clause[end..];
+        let from = end + (rest.len() - rest.trim_start().len());
+        let found = clause.get(from..from + word.len()).is_some_and(|w| w.eq_ignore_ascii_case(word))
+            && !clause[from + word.len()..].starts_with(|c: char| c.is_alphanumeric() || c == '_');
+        if found {
+            end = from + word.len();
+        }
+        found
+    };
+    if !word("IS") {
+        return None;
+    }
+    let negated = word("NOT");
+    if !word("NULL") {
+        return None;
+    }
+    let test = if negated { "IS NOT NULL" } else { "IS NULL" };
+    let plain = |item: &str| item.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'"') || b >= 0x80);
+    let tests: Vec<String> =
+        items.iter().map(|item| if plain(item) { format!("{item} {test}") } else { format!("({item}) {test}") }).collect();
+    Some((format!("({})", tests.join(" AND ")), end))
+}
+
 /// Rewrites SQL's row-value comparisons into the boolean form the planner can
 /// evaluate: `(a, b) > (c, d)` becomes `(a > c OR (a = c AND b > d))`.
 ///
@@ -2800,6 +2829,8 @@ pub(crate) fn expand_row_value_comparisons(clause: &str) -> Result<String, Strin
                             if let Some((text, end)) =
                                 row_in_list(clause, close + 1 + lead, &left_items)?
                             {
+                                replacement = Some((i, end, text));
+                            } else if let Some((text, end)) = row_null_test(clause, close + 1 + lead, &left_items) {
                                 replacement = Some((i, end, text));
                             } else if let Some(op) =
                                 OPS.iter().find(|op| rest.starts_with(**op))

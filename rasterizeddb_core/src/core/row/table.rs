@@ -2891,6 +2891,14 @@ impl<S: StorageIO> Table<S> {
         }
     }
 
+    /// Whether this is a relation a statement made for itself (a CTE's or a
+    /// derived table's), read by that statement alone. Not a session's
+    /// temporary table, which shares the prefix and outlives the statement.
+    pub(crate) fn is_statement_relation(&self) -> bool {
+        self.schema.name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
+            && !self.schema.name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX)
+    }
+
     /// [`Table::visibility_for`] for a query: inside a read-only statement,
     /// the snapshot every read of that statement shares
     /// ([`crate::core::rql::statement_snapshot`]). An unversioned table reads
@@ -2901,6 +2909,20 @@ impl<S: StorageIO> Table<S> {
             return Visibility::All;
         };
         let noting = if self.schema.name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX) {
+            // A relation the reading transaction made for its statement is
+            // read as that transaction sees it. The statement's snapshot may
+            // be another's: the wire materialises `UPDATE … FROM (SELECT …)
+            // x` and takes it there, and the update then runs under an id of
+            // its own. What it materialised in turn (an EXISTS counted for
+            // each joined row) came back empty, and the update changed
+            // nothing, saying so. Not a session's temporary table, which
+            // outlives a statement and may be the one being written.
+            if self.max_writer.load(AtomicOrdering::SeqCst) == tx
+                && tx != crate::core::mvcc::transaction::FROZEN_TX
+                && !self.schema.name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX)
+            {
+                return self.visibility_for(tx);
+            }
             crate::core::rql::statement_snapshot::Noting::Derived
         } else {
             crate::core::rql::statement_snapshot::Noting::Table(&self.max_writer)

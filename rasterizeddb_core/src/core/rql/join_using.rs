@@ -124,7 +124,7 @@ struct Joined {
 }
 
 /// The `FROM` list split into its relations, or `None` for one this does
-/// not read (parentheses other than a USING list, a comma join).
+/// not read (parentheses other than a USING list).
 fn split_from(from: &str) -> Option<Vec<Joined>> {
     let mut out: Vec<Joined> = Vec::new();
     let upper = from.to_ascii_uppercase();
@@ -527,55 +527,20 @@ fn hide_derived(from: &str) -> Option<(String, Vec<Hidden>)> {
     Some((out, hidden))
 }
 
-/// [`rewrite_statement`] for the statement's own FROM.
-fn rewrite_top(
-    sql: &str,
-    columns_of: &dyn Fn(&str) -> Option<Vec<String>>,
-) -> Option<Result<String, Refusal>> {
-    let trimmed = sql.trim().trim_end_matches(';').trim_end();
-    if !trimmed
-        .get(..6)
-        .is_some_and(|w| w.eq_ignore_ascii_case("SELECT"))
-    {
-        return None;
-    }
-    let from = find_keyword(trimmed, "FROM", 0)?;
-    let after = &trimmed[from + 4..];
-    let end = CLAUSE_ENDS
-        .iter()
-        .filter_map(|k| find_keyword(after, k, 0))
-        .min()
-        .unwrap_or(after.len());
-    let from_text = &after[..end];
-    if find_keyword(from_text, "USING", 0).is_none()
-        && find_keyword(from_text, "NATURAL", 0).is_none()
-    {
-        return None;
-    }
-    if let Some((plain, hidden)) = hide_derived(from_text) {
-        let text = format!("{}{}{}", &trimmed[..from + 4], plain, &after[end..]);
-        let named = |name: &str| match hidden.iter().find(|h| h.name == name) {
-            Some(h) => h.columns.clone(),
-            None => columns_of(name),
-        };
-        // Names read off a text can miss what the relation has (a front end's
-        // spelling of a column). A refusal over them is not PostgreSQL's: the
-        // join is left for the pass that sees the built relation, which
-        // refuses it if the column is really missing.
-        let mut done = rewrite_top(&text, &named)?.ok()?;
-        for h in &hidden {
-            done = done.replacen(&format!("{} {}", h.name, h.label), &h.text, 1);
-        }
-        return Some(Ok(done));
-    }
-    let Some(relations) = split_from(from_text) else {
-        return qualified_using(trimmed, from + 4, from + 4 + end).map(Ok);
-    };
+/// One comma-separated item of a FROM: its text with each USING an ON, its
+/// output columns (each name and what it reads), and those USING merged.
+struct Item {
+    text: String,
+    columns: Vec<(String, String)>,
+    merged: Vec<(String, String)>,
+}
+
+/// `None` for an item this does not read, or of unknown columns.
+fn join_item(item: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<Result<Item, Refusal>> {
+    let relations = split_from(item)?;
     // The output columns so far: each name and what it reads.
     let first = &relations[0];
-    let Some(first_columns) = columns_of(&first.table) else {
-        return qualified_using(trimmed, from + 4, from + 4 + end).map(Ok);
-    };
+    let first_columns = columns_of(&first.table)?;
     let mut columns: Vec<(String, String)> = first_columns
         .into_iter()
         .map(|c| (c.clone(), format!("{}.{}", quote(&first.label), quote(&c))))
@@ -583,9 +548,7 @@ fn rewrite_top(
     let mut merged: Vec<(String, String)> = Vec::new();
     let mut from_out = format!("{} {}", quote(&first.table), quote(&first.label));
     for r in relations.iter().skip(1) {
-        let Some(right) = columns_of(&r.table) else {
-            return qualified_using(trimmed, from + 4, from + 4 + end).map(Ok);
-        };
+        let right: Vec<String> = columns_of(&r.table)?;
         let right_ref = |c: &str| format!("{}.{}", quote(&r.label), quote(c));
         let using: Option<Vec<String>> = if r.natural {
             Some(
@@ -699,6 +662,72 @@ fn rewrite_top(
             }
         }
     }
+    Some(Ok(Item { text: from_out, columns, merged }))
+}
+
+/// [`rewrite_statement`] for the statement's own FROM.
+fn rewrite_top(
+    sql: &str,
+    columns_of: &dyn Fn(&str) -> Option<Vec<String>>,
+) -> Option<Result<String, Refusal>> {
+    let trimmed = sql.trim().trim_end_matches(';').trim_end();
+    if !trimmed
+        .get(..6)
+        .is_some_and(|w| w.eq_ignore_ascii_case("SELECT"))
+    {
+        return None;
+    }
+    let from = find_keyword(trimmed, "FROM", 0)?;
+    let after = &trimmed[from + 4..];
+    let end = CLAUSE_ENDS
+        .iter()
+        .filter_map(|k| find_keyword(after, k, 0))
+        .min()
+        .unwrap_or(after.len());
+    let from_text = &after[..end];
+    if find_keyword(from_text, "USING", 0).is_none()
+        && find_keyword(from_text, "NATURAL", 0).is_none()
+    {
+        return None;
+    }
+    if let Some((plain, hidden)) = hide_derived(from_text) {
+        let text = format!("{}{}{}", &trimmed[..from + 4], plain, &after[end..]);
+        let named = |name: &str| match hidden.iter().find(|h| h.name == name) {
+            Some(h) => h.columns.clone(),
+            None => columns_of(name),
+        };
+        // Names read off a text can miss what the relation has (a front end's
+        // spelling of a column). A refusal over them is not PostgreSQL's: the
+        // join is left for the pass that sees the built relation, which
+        // refuses it if the column is really missing.
+        let mut done = rewrite_top(&text, &named)?.ok()?;
+        for h in &hidden {
+            done = done.replacen(&format!("{} {}", h.name, h.label), &h.text, 1);
+        }
+        return Some(Ok(done));
+    }
+    // Each comma-separated item is joined on its own, its merged columns
+    // its own: `a, c RIGHT JOIN b USING (id)` was "JOIN of 'b' is missing its
+    // ON condition".
+    let mut read = Vec::new();
+    for item in crate::core::sql_scan::split_top_level(from_text, b',') {
+        match join_item(item, columns_of) {
+            Some(Ok(item)) => read.push(item),
+            Some(Err(refusal)) => return Some(Err(refusal)),
+            None => return qualified_using(trimmed, from + 4, from + 4 + end).map(Ok),
+        }
+    }
+    let from_out = read.iter().map(|r| r.text.as_str()).collect::<Vec<_>>().join(", ");
+    // A name merged in one item that another item has too is ambiguous read
+    // bare: left as written, it is refused so.
+    let merged: Vec<(String, String)> = read
+        .iter()
+        .enumerate()
+        .flat_map(|(k, r)| r.merged.iter().map(move |m| (k, m)))
+        .filter(|(k, (name, _))| !read.iter().enumerate().any(|(o, r)| o != *k && r.columns.iter().any(|(n, _)| n == name)))
+        .map(|(_, m)| m.clone())
+        .collect();
+    let columns: Vec<(String, String)> = read.into_iter().flat_map(|r| r.columns).collect();
     // The select list: `*` as the merged list; a bare merged column under its
     // own name.
     let list_start = {
@@ -792,6 +821,17 @@ mod tests {
         assert!(full.contains("FULL JOIN sb sb ON sa.id = sb.id"), "{full}");
         let right = rw("SELECT id FROM sa RIGHT JOIN sb USING (id)");
         assert!(right.starts_with("SELECT sb.id AS id"), "{right}");
+    }
+
+    #[test]
+    fn each_comma_separated_item_is_joined_on_its_own() {
+        let c = rw("SELECT v, z FROM sc, sa RIGHT JOIN sb USING (id)");
+        assert_eq!(c, "SELECT v, z FROM sc sc, sa sa RIGHT JOIN sb sb ON sa.id = sb.id");
+        let star = rw("SELECT * FROM sc, sa JOIN sb USING (id, k)");
+        assert!(star.starts_with("SELECT sc.k AS k, sc.z AS z, sa.id AS id, sa.k AS k, sa.v AS v, sb.w AS w FROM"), "{star}");
+        // `k` is `sc`'s too: ambiguous, so not read as the merged one.
+        let bare = rw("SELECT k FROM sc, sa JOIN sb USING (id, k)");
+        assert!(bare.starts_with("SELECT k FROM"), "{bare}");
     }
 
     #[test]
