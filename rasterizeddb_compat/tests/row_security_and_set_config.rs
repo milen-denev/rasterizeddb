@@ -57,7 +57,14 @@ async fn set_config_takes_parameters_and_expressions() {
         t.commit().await.expect("commit");
         assert_eq!(rows(&c, "SELECT current_setting('app.org')").await, "o'1");
     }
+    // Outside a block, one that is kept and one that is not (`TimeZone`)
+    // both answer what was set.
+    assert_eq!(rows(&c, "SELECT set_config('timezone', 'Europe/Sofia', true)").await, "Europe/Sofia");
+    assert_eq!(one(c.query_one("SELECT set_config('timezone', $1, true)", &[&"Europe/Sofia"]).await.expect("zone")).as_deref(), Some("Europe/Sofia"));
+    assert_eq!(rows(&c, "SELECT set_config('app.org', '9', true), current_setting('app.org')").await, "9|9");
+    assert_eq!(rows(&c, "SELECT set_config('statement_timeout', '5000', true)").await, "5s");
     assert_eq!(rows(&c, "SELECT set_config('app.org', NULL, false)").await, "");
+    assert_eq!(rows(&c, "SELECT set_config('timezone', NULL, true)").await, "UTC");
     assert_eq!(refused(&c, "SELECT set_config(NULL, 'x', false)").await, "22004");
 }
 
@@ -303,4 +310,109 @@ async fn rows_of_any_key_type_are_written_under_row_security() {
     let list = vec![id.parse::<uuid::Uuid>().unwrap()];
     let row = c.query_one("UPDATE k0 SET n = n + 1 WHERE id = ANY($1::uuid[]) RETURNING n", &[&list]).await.expect("a bound list");
     assert_eq!(row.get::<_, i32>(0), 2);
+}
+
+/// A joined write asks a policy once for a batch, not once for every row of
+/// it: more rows than a statement may hold subqueries, by a key of one
+/// column or two; and a policy that reads the relation joined to.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joined_write_of_many_rows_is_held_to_its_policy() {
+    let server = TestServer::start().await.expect("server");
+    let c = client(&server).await;
+    run(&c, "CREATE ROLE joiner LOGIN").await;
+    run(&c, "CREATE TABLE o (id INT PRIMARY KEY, j INT); INSERT INTO o VALUES (1, 7), (2, 8)").await;
+    for (table, key) in [("two", "a, b"), ("one", "a")] {
+        run(&c, &format!("CREATE TABLE {table} (a INT, b INT, oid INT, n INT, PRIMARY KEY ({key}))")).await;
+        run(&c, &format!("INSERT INTO {table} SELECT i, i, 1 + i % 2, 0 FROM generate_series(1, 400) AS i")).await;
+        run(&c, &format!("ALTER TABLE {table} ENABLE ROW LEVEL SECURITY")).await;
+        run(&c, &format!("CREATE POLICY p ON {table} USING (oid = 1)")).await;
+        run(&c, &format!("GRANT ALL ON {table}, o TO joiner")).await;
+        run(&c, "SET ROLE joiner").await;
+        run(&c, &format!("UPDATE {table} SET n = o.j FROM o WHERE o.id = {table}.oid")).await;
+        run(&c, &format!("DELETE FROM {table} AS x USING o WHERE o.id = x.oid AND x.a <= 300")).await;
+        run(&c, "RESET ROLE").await;
+        // The rows of the other owner are as they were.
+        assert_eq!(rows(&c, &format!("SELECT oid, n, count(*) FROM {table} GROUP BY 1, 2 ORDER BY 1")).await, "1|7|50 2|0|200", "{table}");
+    }
+
+    // The policy's `o` is its own, not the row of `o` joined to.
+    run(&c, "CREATE TABLE d (id INT PRIMARY KEY, g INT, j INT); INSERT INTO d VALUES (1, 1, 8), (2, 5, 8), (3, 2, 8)").await;
+    run(&c, "ALTER TABLE d ENABLE ROW LEVEL SECURITY; GRANT ALL ON d TO joiner").await;
+    run(&c, "CREATE POLICY p ON d USING (EXISTS (SELECT 1 FROM o WHERE o.id = g))").await;
+    run(&c, "SET ROLE joiner").await;
+    run(&c, "DELETE FROM d USING o WHERE o.j = d.j").await;
+    run(&c, "RESET ROLE").await;
+    assert_eq!(rows(&c, "SELECT id FROM d").await, "2");
+}
+
+/// A table with a trigger for another event is written under its policies as
+/// one with no trigger is: the statement was held to them twice.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_trigger_for_another_event_changes_no_policy() {
+    let server = TestServer::start().await.expect("server");
+    let c = client(&server).await;
+    run(&c, "CREATE ROLE other LOGIN; CREATE TABLE ks (k INT); INSERT INTO ks VALUES (1)").await;
+    run(&c, "CREATE TABLE z (id INT PRIMARY KEY, g INT); INSERT INTO z VALUES (1, 1), (2, 2)").await;
+    run(&c, "GRANT ALL ON z, ks TO other; ALTER TABLE z ENABLE ROW LEVEL SECURITY").await;
+    run(&c, "CREATE POLICY s ON z FOR SELECT USING (true)").await;
+    run(&c, "CREATE POLICY d ON z FOR DELETE USING (EXISTS (SELECT 1 FROM ks WHERE ks.k = g))").await;
+    run(&c, "CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN OLD; END $$").await;
+    let delete = "DELETE FROM z USING ks WHERE ks.k = z.g RETURNING z.id";
+    for step in ["CREATE TRIGGER t BEFORE UPDATE ON z FOR EACH ROW EXECUTE FUNCTION f()", "DROP TRIGGER t ON z"] {
+        run(&c, step).await;
+        run(&c, "BEGIN").await;
+        run(&c, "SET ROLE other").await;
+        assert_eq!(rows(&c, delete).await, "1", "{step}");
+        run(&c, "ROLLBACK").await;
+        run(&c, "RESET ROLE").await;
+    }
+    // And one that does fire.
+    run(&c, "CREATE TRIGGER t BEFORE DELETE ON z FOR EACH ROW EXECUTE FUNCTION f()").await;
+    run(&c, "SET ROLE other").await;
+    assert_eq!(rows(&c, delete).await, "1");
+    run(&c, "RESET ROLE").await;
+    assert_eq!(rows(&c, "SELECT id FROM z").await, "2");
+}
+
+/// Two relations under policies in a comma join, which was refused (42P01),
+/// and a boolean column a policy reads that the new row leaves NULL.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_comma_join_and_a_null_boolean_under_policies() {
+    let server = TestServer::start().await.expect("server");
+    let c = client(&server).await;
+    run(&c, "CREATE ROLE comma LOGIN; CREATE TABLE free (id INT PRIMARY KEY); INSERT INTO free VALUES (1), (2)").await;
+    for t in ["ta", "tb"] {
+        run(&c, &format!("CREATE TABLE {t} (id INT PRIMARY KEY, x INT); INSERT INTO {t} VALUES (1, 1), (2, 2), (3, 1)")).await;
+        run(&c, &format!("ALTER TABLE {t} ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON {t} USING (x = 1)")).await;
+    }
+    run(&c, "CREATE TABLE r2 (id INT PRIMARY KEY, x INT, b BOOLEAN); INSERT INTO r2 VALUES (1, 1, NULL), (2, 2, NULL)").await;
+    run(&c, "ALTER TABLE r2 ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON r2 USING (x = 1 OR b) WITH CHECK (true)").await;
+    run(&c, "GRANT ALL ON ta, tb, free, r2 TO comma; SET ROLE comma").await;
+    for (sql, expected) in [
+        ("SELECT a.id * 10 + b.id FROM ta a, tb b ORDER BY 1", "11 13 31 33"),
+        ("SELECT a.id * 10 + b.id FROM ta a, tb b WHERE a.id = b.id ORDER BY 1", "11 33"),
+        ("SELECT a.id * 10 + b.id FROM ta a, tb b WHERE b.id > 1 OR a.id = 1 ORDER BY 1", "11 13 33"),
+        ("SELECT a.id * 10 + b.id FROM ta a, ta b WHERE b.id > 1 ORDER BY 1", "13 33"),
+        ("SELECT a.id * 100 + b.id * 10 + f.id FROM ta a, tb b, free f WHERE f.id = a.id ORDER BY 1", "111 131"),
+        ("SELECT f.id * 10 + b.id FROM free f, tb b WHERE f.id = 2 ORDER BY 1", "21 23"),
+        ("SELECT count(*) FROM ta, tb", "4"),
+        ("SELECT count(*) FROM ta WHERE EXISTS (SELECT 1 FROM tb, free WHERE tb.id = free.id AND tb.id = ta.id)", "1"),
+        ("SELECT count(*) FROM ta WHERE NOT EXISTS (SELECT 1 FROM tb, free WHERE tb.id = free.id AND tb.id = ta.id)", "1"),
+        ("SELECT id FROM ta WHERE id IN (SELECT tb.id FROM tb, free WHERE tb.id = free.id)", "1"),
+        ("SELECT f.id * 10 + b.id FROM free f LEFT JOIN ta a ON a.id = f.id, tb b ORDER BY 1", "11 13 21 23"),
+        ("WITH q AS (SELECT a.id * 10 + b.id AS n FROM ta a, tb b) SELECT n FROM q ORDER BY 1", "11 13 31 33"),
+        ("SELECT f.id * 10 + a.id FROM free f, ta a JOIN tb b ON a.id = b.id ORDER BY 1", "11 13 21 23"),
+        // An outer join before the first comma, and a list no policy is in.
+        ("SELECT coalesce(g.id, 0) * 100 + a.id * 10 + f.id FROM free g RIGHT JOIN ta a ON a.id = g.id, free f ORDER BY 1", "31 32 111 112"),
+        ("SELECT coalesce(g.id, 0) * 100 + coalesce(a.id, 0) * 10 + f.id FROM free g FULL JOIN ta a ON a.id = g.id, free f ORDER BY 1", "31 32 111 112 201 202"),
+        ("SELECT q.id * 100 + g.id * 10 + h.id FROM (SELECT id FROM free) q, free g FULL JOIN free h ON h.id = g.id WHERE EXISTS (SELECT 1 FROM ta WHERE ta.id = q.id) ORDER BY 1", "111 122"),
+        ("UPDATE r2 SET x = 1 WHERE id = 1 RETURNING id", "1"),
+        ("INSERT INTO r2 VALUES (9, 1, NULL) RETURNING id", "9"),
+        ("SELECT id FROM r2 ORDER BY 1", "1 9"),
+    ] {
+        assert_eq!(rows(&c, sql).await, expected, "{sql}");
+    }
+    // Not `(ta x tb) RIGHT JOIN free`, as it would be read.
+    let refused = c.simple_query("SELECT a.id FROM ta a, tb b RIGHT JOIN free f ON f.id = b.id").await.expect_err("RIGHT JOIN");
+    assert_eq!(refused.code().map(|code| code.code()), Some("0A000"));
 }

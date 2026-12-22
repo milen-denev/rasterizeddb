@@ -5549,7 +5549,12 @@ async fn held_to_policies(
     } else {
         text
     };
-    applied.text = Some(text);
+    // A relation of a comma join is a derived table now.
+    let joined = match policies::comma_joins(&text, stmt) {
+        Ok(joined) => joined,
+        Err(message) => return Ok(Err(("0A000".to_string(), message))),
+    };
+    applied.text = Some(joined.unwrap_or(text));
     Ok(Ok(applied))
 }
 
@@ -7082,6 +7087,10 @@ pub(crate) async fn describe_query(
     if let Ok(Some(text)) = crate::core::sql_scan::named_windows(&shorthands) {
         shorthands = text;
     }
+    // A PL/pgSQL function that is run before its statement, as its type.
+    if let Some(text) = crate::core::rql::functions::described_calls(database, &shorthands).await {
+        shorthands = text;
+    }
     // Enum types in their stored form, as the statement runs (`user_types`).
     if let Ok(Some(text)) = crate::core::rql::user_types::rewrite(database, &shorthands, None).await {
         shorthands = text;
@@ -7136,6 +7145,10 @@ pub(crate) async fn describe_query(
         }
         _ => stmt,
     };
+    // The passes below answer subqueries to learn their types: without their
+    // row locks, which only the statement itself takes.
+    let unlocked = crate::core::rql::row_lock::without_subquery_locks(stmt);
+    let stmt = unlocked.as_deref().unwrap_or(stmt);
     // A query the columnar engine answers whole is described by it, before
     // the passes below run its subqueries to split it.
     #[cfg(feature = "columnar")]
@@ -11733,13 +11746,9 @@ pub(crate) fn rewrite_statement_text<'a>(
         Some(Err(refusal)) => return Err(refusal),
         None => {}
     }
-    // `ORDER BY 'o'`, which sorts by nothing: PostgreSQL's 42601. The MySQL
-    // and SQL Server front ends sort by a constant as those servers do.
-    if !crate::core::rql::assignment::IMPLICIT_ASSIGNMENT.try_with(|on| *on).unwrap_or(false)
-        && let Some(message) = crate::core::rql::output_names::constant_sort(&stmt)
-    {
-        return Err(("42601", message));
-    }
+    // `ORDER BY 'o'` is not refused as PostgreSQL refuses it: a bound value
+    // and a function's variable are written into the text as such a string,
+    // and by one of those PostgreSQL sorts, by nothing, as this does.
     // `ORDER BY x` with two output columns called `x` (`rql::output_names`).
     if let Some(message) = crate::core::rql::output_names::ambiguous(&stmt, &|name| relation_column_names(database, name)) {
         return Err(("42702", message));
@@ -12158,11 +12167,7 @@ where
         };
         return match Box::pin(advisory::run(&state.advisory, database, call)).await {
             Ok(value) => {
-                let answer = advisory::shape(stmt)
-                    .unwrap_or_default()
-                    .replacen("SELECT TRUE ", &format!("SELECT {value} "), 1)
-                    .replacen("SELECT '' ", &format!("SELECT {value} "), 1)
-                    .replacen("SELECT 1 ", &format!("SELECT {value} "), 1);
+                let answer = advisory::answer(stmt, value).unwrap_or_default();
                 Box::pin(execute_single_statement_unscoped(database, state, stream, &answer, result_formats, omit_description)).await
             }
             // The wait's own end: a deadlock, a timeout, a cancel.
@@ -12964,7 +12969,7 @@ where
         let was_partition = state.partition_internal;
         state.partition_internal |= to_partition;
         let ran = trigger_exec::run_triggered_write_checked(
-            database, state, stream, stmt, event, &table, result_formats, omit_description, Some(check),
+            database, state, stream, stmt, event, &table, result_formats, omit_description, check,
         )
         .await;
         state.partition_internal = was_partition;
@@ -12974,13 +12979,13 @@ where
     }
     // A write to a table with triggers runs a row at a time
     // (`trigger_exec`).
-    if let Some((event, table)) = trigger_exec::triggered_write(database, state, stmt).await {
+    if let Some(firing) = trigger_exec::firing(database, state, stmt).await {
         let hidden = take_temporaries(state, &policy_names);
         let around = std::mem::replace(&mut state.policy_reads, policy_reads);
         let was_partition = state.partition_internal;
         state.partition_internal |= to_partition;
         let ran =
-            trigger_exec::run_triggered_write(database, state, stream, stmt, event, &table, result_formats, omit_description).await;
+            trigger_exec::run_triggered_write(database, state, stream, stmt, firing, result_formats, omit_description).await;
         state.partition_internal = was_partition;
         state.policy_reads = around;
         state.temp_tables.extend(hidden);
@@ -15370,6 +15375,14 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     }
     if has("08007: transaction ") {
         return "08007";
+    }
+    // `cannot_coerce`: a lock call's answer cast to a type it has no cast to
+    // (`advisory`).
+    if m.starts_with("cannot cast type void to ")
+        || m.starts_with("cannot cast type boolean to ")
+        || (m.starts_with("cannot cast type ") && m.ends_with(" to boolean"))
+    {
+        return "42846";
     }
     // Wrapped by a caller that names the table or partition first.
     if has("rdb02: ") {
@@ -19086,7 +19099,7 @@ where
         }
         // The value it set, a local one outside a block included, which
         // lasts to the end of this statement as PostgreSQL's does.
-        let now = if local && state.transaction.is_none() && !state.settings_scope {
+        let now = if local && !state.keeps_local(&name.to_ascii_lowercase()) {
             value
         } else {
             show_parameter(state, &name.to_ascii_lowercase()).unwrap_or(value)

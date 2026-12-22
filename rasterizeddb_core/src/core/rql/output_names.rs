@@ -41,26 +41,6 @@ pub(crate) fn ambiguous(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<Strin
     of_query(&sql[find_keyword(sql, "SELECT", 0)?..], columns_of)
 }
 
-/// PostgreSQL's 42601 for a statement sorted by a string: `ORDER BY 'o'`
-/// names no column and is no position ("non-integer constant in ORDER BY").
-/// It sorted nothing here, and the statement was answered.
-pub(crate) fn constant_sort(sql: &str) -> Option<String> {
-    if !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"order") {
-        return None;
-    }
-    let words = ["ORDER", "BY"];
-    let at = find_phrase(sql, &words, 0)?;
-    let start = phrase_end(sql, at, &words);
-    let end = ["LIMIT", "OFFSET", "FETCH", "FOR", "RETURNING", "ON"].iter().filter_map(|w| find_keyword(sql, w, start)).min().unwrap_or(sql.len());
-    split_definitions(sql[start..end].trim_end().trim_end_matches(';')).iter().find_map(|raw| {
-        let term = sort_term(raw)?.0.trim();
-        let inner = term.strip_prefix(QUOTE)?.strip_suffix(QUOTE)?;
-        (!inner.replace("''", "").contains(QUOTE)).then(|| "non-integer constant in ORDER BY".to_string())
-    })
-}
-
-const QUOTE: char = 0x27 as char;
-
 fn of_query(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
     let mut list_text = strip_word(sql, "SELECT")?;
     if let Some(rest) = strip_word(list_text, "DISTINCT") {
@@ -134,78 +114,89 @@ fn folded(name: &str, quoted: bool) -> String {
 
 /// Whether two select items are certainly not the same expression. `k` and
 /// `t.k` may be; so may two that differ by a cast, which is nothing where
-/// the column has that type.
+/// the column has that type, or by parentheses.
 fn differ(a: &str, b: &str) -> bool {
     let (a, b) = (norm(a), norm(b));
     if a == b {
         return false;
     }
-    let (ca, cb) = (column(&a), column(&b));
-    match (ca, cb) {
+    match (column(&a), column(&b)) {
         (Some((qa, na)), Some((qb, nb))) => na != nb || matches!((qa, qb), (Some(x), Some(y)) if x != y),
         _ => {
             let cast = |t: &str| t.contains("::") || t.contains("cast(") || t.contains("cast (");
-            !cast(&a) && !cast(&b) && unqualified(&a) != unqualified(&b)
+            !cast(&a) && !cast(&b) && bare(&a) != bare(&b)
         }
     }
 }
 
-/// `t.k` or `k` as its qualifier and column.
+/// `k`, `t.k` or `s.t.k`, quoted or not, as its relation and column.
 fn column(text: &str) -> Option<(Option<&str>, &str)> {
-    match text.split_once('.') {
-        Some((q, c)) => Some((Some(as_identifier(q)?.0), as_identifier(c)?.0)),
-        None => Some((None, as_identifier(text)?.0)),
+    let bytes = text.as_bytes();
+    let (mut parts, mut start, mut i) = (Vec::new(), 0usize, 0usize);
+    while i < bytes.len() {
+        if bytes[i] == b'"' {
+            i = crate::core::sql_scan::skip_quoted(bytes, i)?.max(i + 1);
+            continue;
+        }
+        if bytes[i] == b'.' {
+            parts.push(as_identifier(&text[start..i])?.0);
+            start = i + 1;
+        }
+        i += 1;
     }
+    let name = as_identifier(&text[start..])?.0;
+    Some((parts.last().copied(), name))
 }
 
-/// `text` without the qualifiers of its columns.
-fn unqualified(text: &str) -> String {
+/// `text` without the qualifiers of its columns, the quotes a name does not
+/// need, and its parentheses. Two expressions may become one by that, which
+/// only leaves an ambiguity unsaid.
+fn bare(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut i = 0usize;
     while i < bytes.len() {
-        if let Some(end) = crate::core::sql_scan::skip_quoted(bytes, i) {
-            out.push_str(&text[i..end]);
-            i = end;
-            continue;
-        }
         let mut end = i;
-        while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] >= 0x80) {
-            end += 1;
+        let mut name = &text[i..i];
+        if let Some(close) = crate::core::sql_scan::skip_quoted(bytes, i) {
+            end = close.max(i + 1);
+            name = &text[i..end];
+            if bytes[i] == b'"' {
+                name = as_identifier(name).map(|(n, _)| n).filter(|n| plain(n)).unwrap_or(name);
+            }
+        } else {
+            while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] >= 0x80) {
+                end += 1;
+            }
+            if end > i {
+                name = &text[i..end];
+            }
         }
         if end == i {
-            end += 1;
-        } else if bytes.get(end) == Some(&b'.') && !bytes[i].is_ascii_digit() {
+            if !matches!(bytes[i], b'(' | b')') {
+                out.push(bytes[i] as char);
+            }
+            i += 1;
+            continue;
+        }
+        if bytes.get(end) == Some(&b'.') && !bytes[i].is_ascii_digit() && bytes[i] != b'\'' {
             i = end + 1;
             continue;
         }
-        out.push_str(&text[i..end]);
+        out.push_str(name);
         i = end;
     }
     out
 }
 
+/// Whether `name` means the same with and without quotes.
+fn plain(name: &str) -> bool {
+    name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_sort_by_a_string_is_refused() {
-        for sql in ["SELECT 'n' ORDER BY 'o'", "select k from t order by k, 'it''s' desc limit 1", "INSERT INTO t SELECT 1 ORDER BY 'a' RETURNING k"] {
-            assert_eq!(constant_sort(sql).as_deref(), Some("non-integer constant in ORDER BY"), "{sql}");
-        }
-        for sql in [
-            "SELECT k FROM t ORDER BY k",
-            "SELECT k FROM t ORDER BY 1",
-            "SELECT k FROM t ORDER BY s || 'a'",
-            "SELECT string_agg(s, ',' ORDER BY 'a') FROM t",
-            "SELECT rank() OVER (ORDER BY 'a') FROM t",
-            "SELECT k FROM t ORDER BY 'a' || s, 'b'::text",
-            "SELECT 'order by ''x'''",
-        ] {
-            assert_eq!(constant_sort(sql), None, "{sql}");
-        }
-    }
 
     fn says(sql: &str) -> Option<String> {
         ambiguous(sql, &|t| (t == "rb").then(|| ["k", "g", "v", "s"].map(str::to_string).to_vec()))
@@ -219,6 +210,9 @@ mod tests {
         assert_eq!(says("SELECT g AS x, sum(v) AS x FROM rb GROUP BY g ORDER BY x"), x);
         assert_eq!(says("SELECT 1 FROM (SELECT k AS x, v AS x FROM rb ORDER BY x) q"), x);
         assert_eq!(says("INSERT INTO u SELECT k AS x, v AS x FROM rb ORDER BY x"), x);
+        assert_eq!(says("SELECT \"k\" AS x, \"public\".\"rb\".\"v\" AS x FROM rb ORDER BY x"), x);
+        assert_eq!(says("SELECT (v) + 1 AS x, v + 2 AS x FROM rb ORDER BY x"), x);
+        assert_eq!(says("SELECT s || 'a' AS x, s || 'A' AS x FROM rb ORDER BY x"), x);
         assert_eq!(says("SELECT a.k, b.k FROM rb a JOIN rb b ON a.k = b.k ORDER BY k"), Some("ORDER BY \"k\" is ambiguous".into()));
     }
 
@@ -235,6 +229,10 @@ mod tests {
             "SELECT k, rb.* FROM rb ORDER BY k",
             "SELECT k AS x, v AS x FROM rb",
             "SELECT 'é' AS é, 'é' AS é FROM rb ORDER BY é",
+            "SELECT \"public\".\"rb\".\"k\", \"rb\".\"k\" FROM \"public\".\"rb\" ORDER BY \"k\"",
+            "SELECT \"public\".\"rb\".\"k\", \"k\" FROM \"public\".\"rb\" ORDER BY \"k\"",
+            "SELECT v+1 AS x, (v)+1 AS x FROM rb ORDER BY x",
+            "SELECT rb.v + 1 AS x, \"public\".\"rb\".\"v\" + (1) AS x FROM rb ORDER BY x",
         ] {
             assert_eq!(says(sql), None, "{sql}");
         }

@@ -10,6 +10,7 @@ Several ways around a policy are closed. If a database relies on row-level secur
 - **A partition is held to its parent's policies and its own**, under either name. PostgreSQL applies only those of the table named, so this is stricter.
 - **Functions, triggers, `DO` blocks, `EXPLAIN ANALYZE` and `REFRESH` keep the caller's policies.** A `SECURITY DEFINER` function keeps its owner's when it returns one value and is called with constant arguments outside `FROM`; with a column as argument, in `FROM`, returning a set, or inside a policy, it is held to the caller's, and a policy whose function reads the policy's own table is refused (42P17). Tables a body drops or alters pass the same checks as a client's own statement.
 - **`UPDATE … FROM`, `DELETE … USING`, `SELECT … FOR UPDATE` and writes on tables with triggers** check each row under its lock, so a row changed in between is looked at again. On a table with no primary key or `NOT NULL` unique key rows cannot be locked: a write that meets a concurrent change fails with 40001, to be run again.
+- **Describing a statement takes no row locks.** A driver that prepares its statements waited 10 seconds when a `SELECT` had a subquery with `FOR UPDATE` or `FOR SHARE` (`WHERE id IN (SELECT … FOR UPDATE)`) on a row its own transaction had already locked. It now answers at once.
 - **`DROP ROLE` is refused while a policy names the role**, and so is `ALTER POLICY … TO` a role that does not exist.
 - **A `WITH` query run by a role that is not a superuser returns its rows** in a database that uses row security. Outside a transaction block it could return none.
 - **A view may use `current_user`, `session_user` and `current_setting`**, which are its reader's, as in PostgreSQL. Reading such a view was an error.
@@ -32,6 +33,13 @@ Several ways around a policy are closed. If a database relies on row-level secur
 
 - **Java applications read timestamps as 2000-01-01.** With pgjdbc, a prepared `SELECT` of a `timestamp` or `timestamptz` column was right for its first runs and wrong from the sixth on, with no error: the server did not say that it sends timestamps as integers (`integer_datetimes`), so the driver read them as floats. What was stored is right, unless an application wrote back what it had read. Connections through the gateway were not affected.
 - **Concurrent `UPDATE`s of one row could lose one of them**, and both reported `UPDATE 1`: on a table with an `UPDATE` trigger, for a role that a row-level security policy applies to, and in `UPDATE … FROM`. Of 800 increments made by 8 sessions, 105 to 487 remained; all of them do now. A condition (`… WHERE id = 1 AND status = 'open'`) is judged on the row as it is under its lock, so only one session takes it. 1.2.8 and older have this fault. A plain `UPDATE` never did. When many sessions write one row at once, an `UPDATE` whose `SET` holds a correlated subquery, or one with a subquery that reads the row being updated, can fail with "could not serialize access" or "row is locked by transaction" where PostgreSQL waits: run it again.
+- **Joins that mix `OR` and `AND` without parentheses** read `a OR b AND c` as `(a OR b) AND c`, so rows were missing: `FROM d, o WHERE o.id = d.a OR d.b = 1 AND d.s = 'z'`. `ON a OR b` beside a `WHERE c` was read as `a OR (b AND c)`, which returned rows it must not. A joined `UPDATE` or `DELETE` wrote the wrong rows. There was no error. Conditions with the parentheses written out were right, and so were queries on one table. Look for joined statements with an `OR` and no parentheses: their results change.
+- **`LEFT JOIN … WHERE x OR b.id IS NULL`** left out every matched row, and `WHERE NOT b.id IS NULL` gave the opposite rows.
+- **`UPDATE … FROM` and `DELETE … USING` wrote no row, without an error**, when their condition held a `NOT EXISTS` whose subquery reads both tables. They also passed rows over when the condition compared a date, time or uuid of the joined table with a constant.
+- **A joined `UPDATE` or `DELETE` with an `EXISTS` inside another `EXISTS`** could stop the server. It no longer does.
+- **After a restart, `SERIAL` and `BIGSERIAL` ids repeated across the partitions** of a table made with `PARTITION BY`, and `nextval` on such a column's sequence started again at 1. Both go on after the ids stored. One case is left: when another session holds a partition locked exclusively during the first insert after the restart, an id can still repeat, and the server's log says so.
+- **A self join by the table's own name beside an alias** (`FROM d x JOIN d ON x.a = d.id`) took `d` for `x`: wrong rows with a comma join, an error with `JOIN`.
+- **A string with two spaces, a tab or a line break in a row** was compared as if it had one space, in an `OR` whose branches repeat a condition and in two correlated subqueries over one table.
 - **`INSERT … SELECT` of constants stored its own SQL as a value.** With no `FROM`, everything after the first item was taken for it: `INSERT INTO t (name) SELECT 'a' UNION ALL SELECT 'b'` stored the one row `a' UNION ALL SELECT 'b`, `SELECT 'a' AS name` stored `'a' AS name`, and `SELECT 'a' LIMIT 0` stored a row. If you have used such a statement, look for rows holding the words of it.
 - **`numeric` values read through a `UNION` in a derived table or a `WITH` could be wrong by a power of ten**, with no error: `SELECT * FROM (SELECT sum(price) … WHERE id > (SELECT min(id) …) UNION ALL …) q` gave 34.00 as 0.0000034. It needed a computed `numeric` column (an aggregate, an expression) and a subquery used as a value in a branch's `WHERE`; a `ROLLUP`, `CUBE` or `GROUPING SETS` in a derived table counts as such a `UNION`.
 - **`SELECT DISTINCT` with `ROLLUP`, `CUBE` or `GROUPING SETS` kept duplicates**: each set was made distinct by itself. A select list with no key and no aggregate (`SELECT GROUPING(g) … GROUP BY ROLLUP (g)`) had a row for each row of the table in the set that groups by nothing.
@@ -54,14 +62,14 @@ Several ways around a policy are closed. If a database relies on row-level secur
 - **A join may be grouped by an expression**: `GROUP BY coalesce(b.name, '?')`. It was refused (0A000).
 - **`count(DISTINCT (a, b))`** counts the different pairs. It was a syntax error.
 - **`ORDER BY x` with two different output columns called `x` is refused** (42702), as in PostgreSQL. It sorted by the first. `GROUP BY x` the same, where no input column is called so.
-- **An `INSERT … SELECT` or `UPDATE` that assigns a value of a type its column does not take is refused before it runs** (42804): a text column or a text expression (`s || 'x'`, `lower(s)`, `v::text`, a `CASE` or subquery of strings, a string through `DISTINCT` or `UNION`) into an integer column, a numeric column or expression into a boolean or a date. It failed only on the first value that did not convert (22P02), and otherwise stored the rows. Write the cast (`SELECT s::int`, `SET k = s::int`). A plain string or NULL is still read as the column's type, and a plain number in `SET b = 1` still sets a boolean. MySQL and SQL Server clients keep their implicit conversion.
-- **`ORDER BY 'text'` is refused** (42601, "non-integer constant in ORDER BY"); it sorted by nothing. An `ORDER BY` position outside the select list of a grouping-sets query is reported in PostgreSQL's words.
+- **An `INSERT … SELECT` or `UPDATE` that assigns a value of a type its column does not take is refused before it runs** (42804): a text column or a text expression (`s || 'x'`, `lower(s)`, `v::text`, a `CASE` or subquery of text columns) into an integer column, a numeric column or expression into a boolean or a date. It failed only on the first value that did not convert (22P02), and otherwise stored the rows. Write the cast (`SELECT s::int`, `SET k = s::int`). A plain string or NULL is still read as the column's type, and a plain number in `SET b = 1` still sets a boolean. MySQL and SQL Server clients keep their implicit conversion.
+- **An `ORDER BY` position outside the select list of a grouping-sets query** is reported in PostgreSQL's words.
 - **After a kill during an INSERT, the next start no longer warns "could not read … rows (likely misread header)" at every open.** The row belongs to a transaction that never committed; it was never visible, but it kept that table's filter from pruning until a vacuum. It is now skipped.
 
 ### New
 
 - **`CREATE TABLE t (LIKE s …)`** copies another table's columns and NOT NULLs, with `INCLUDING DEFAULTS | GENERATED | IDENTITY | CONSTRAINTS | INDEXES | ALL` (and `EXCLUDING …`) as in PostgreSQL, beside columns of its own; a temporary table may be the source or the copy. It was refused. Over the native protocol too.
-- **`NUMERIC` past 38 digits.** Results of more than 38 digits are computed as PostgreSQL computes them: `+`, `*`, `/`, `sum`, `avg`, `round`, `power`, `exp`, `sqrt`, in windows, sorting, grouping, keys and joins. A `numeric` column with no precision stores them whole, and so does one declared `numeric(p, s)` with `p` over 38, rounded to `s` places. They were refused (0A000 or 22003). `factorial` still stops at 38 digits. Storing the first such value has a consequence for going back to 1.2.8, see [Upgrading and going back](#upgrading-and-going-back).
+- **`NUMERIC` past 38 digits.** Results of more than 38 digits are computed as PostgreSQL computes them: `+`, `*`, `/`, `sum`, `avg`, `round`, `power`, `exp`, `sqrt`, in windows, sorting, grouping, keys and joins. A `numeric` column with no precision stores them whole, and so does one declared `numeric(p, s)` with `p` over 38, rounded to `s` places. They were refused (0A000 or 22003). `factorial` still stops at 38 digits. In a `WHERE`, write such a number bare or bind it: in quotes (`v = '123…'`) it is refused (22003). A primary key that holds one refuses an `UPDATE` of several rows on a table with a row trigger or a policy. Storing the first such value has a consequence for going back to 1.2.8, see [Upgrading and going back](#upgrading-and-going-back).
 - **`pg_dump` writes a partitioned table as one**: `PARTITION BY RANGE` or `LIST`, its partitions and their bounds, and each row once. Dumps taken from 1.2.8 have the parent as a plain table holding every row, and each partition as a separate table holding its rows again. Take such a dump again. A table partitioned by hash is dumped as a plain table.
 - **`pg_locks` lists advisory locks**, held and waited for, with PostgreSQL's columns. The view did not exist. No other kind of lock is listed.
 - **An advisory lock's key may be `hashtext('name')` or integer arithmetic** (`pg_try_advisory_lock(923456+1)`). Both were refused.
@@ -120,6 +128,7 @@ Several ways around a policy are closed. If a database relies on row-level secur
 
 ### Also
 
+- **A PL/pgSQL function that writes or uses `PERFORM` can be called by a client that prepares its statements.** `SELECT save_order($1)` was described as having no columns, so the driver failed on the row the function returned, after the function had run.
 - **A statement can be cancelled over TLS.** A cancel request sent inside an encrypted connection stopped nothing, on the server and on the gateway: tokio-postgres, and libpq's own encrypted cancel (PostgreSQL 17 and newer), send it that way. `Ctrl+C` in `psql` sends it unencrypted, and worked.
 - **A transaction in which the gateway refused a statement can no longer commit.** When the gateway itself answered an error inside a `BEGIN` (a write that belongs on another shard, a statement without a shard key), the shard was not told: the next statement ran, and `COMMIT` kept what came before the error. The block is failed on its shards now, as PostgreSQL's is: `25P02` until `ROLLBACK`, and `COMMIT` rolls back. `ROLLBACK TO SAVEPOINT` still takes it up again.
 - **`COMMIT` and `ROLLBACK` sent as prepared statements end the transaction on every shard** with `two_phase = on`. They reached one shard only.
@@ -134,6 +143,18 @@ Several ways around a policy are closed. If a database relies on row-level secur
 - **Ledger tables: an anchor place set on a running service is given the current head at the next start.** `RDB_LEDGER_ANCHORS` anchored nothing there until the next entry was written. An anchor file that is already in place no longer counts as a failure, which could end in ledger writes being refused.
 - **A shard's Raft group (a preview) no longer stops** when a block reads a temporary relation (`generate_series`, a `WITH`, a temporary table) and then writes, or when a row of a table with no key is updated or deleted. Either one halted every member. The row is found by all its columns now. A table with no key that has a float, JSON, array or bytes column refuses `UPDATE` and `DELETE` (0A000): give it a key.
 - **Cloud kit: `public-cert.sh` makes a gateway's certificate** where no public CA issues one, and `install.sh` refuses a CA's own certificate, an expired one, or one that does not match its key, before it installs anything. A certificate made with `openssl req -x509` alone is a CA's, and strict clients refuse it.
+
+### Known faults
+
+These give a wrong result without an error. They are in 1.2.8 too, and are to be fixed in 1.2.10.
+
+- **A comma before a `RIGHT` or `FULL JOIN`**: `FROM a, b RIGHT JOIN c ON …` is read as `(a, b) RIGHT JOIN c`, so rows of `c` without a match come back once, with `a` empty, instead of once for every row of `a`. Write the outer join first: `FROM b RIGHT JOIN c ON … CROSS JOIN a`.
+- **An identity column of a table made with `PARTITION BY`** counts in each partition on its own, so ids repeat across partitions.
+- **`random()` or another volatile call beside an `OR`** in the condition of an `UPDATE … FROM` or `DELETE … USING` is computed twice for a row, so fewer rows are written than should be.
+- **`UPDATE … FROM (SELECT …) x` or from a `WITH` query writes no row** when a subquery in its `WHERE` compares a column of its own with one of `x` by anything but `=`, such as `hold.v > x.m`. Move that comparison into the `FROM` subquery as a join.
+- **An enum in a query that joins tables** can be compared (`<`, `>`) and sorted by the spelling of its labels instead of their declared order. Filter on it in a subquery that reads its table alone.
+- **`MERGE … WHEN MATCHED AND t.k = s.vc`** with `k` a `CHAR(n)` and `vc` a `VARCHAR` or `TEXT` does not hold when `k` is padded with spaces, so a later clause runs instead, a `DELETE` too. Write `rtrim(t.k) = s.vc`.
+- **A table with two columns whose names differ only in capitals**, `id` and `"Id"`, reads one of them for both. Rename one.
 
 ### Preview: columnar tables
 
@@ -162,14 +183,16 @@ Read [Columnar tables](docs/columnar-tables.md) before you use one. Three known 
 | Code | What is refused | What to write |
 |---|---|---|
 | 42804 | `INSERT … SELECT` or `UPDATE` of a value whose type the column does not take, such as text into an integer | A cast: `SET k = s::int` |
-| 42601 | `ORDER BY 'text'` | The column's name or position |
 | 42702 | `ORDER BY x` or `GROUP BY x` where two different output columns are called `x` | Different names, or the position |
 | 42803 | A window over a column that is neither grouped nor in an aggregate | An aggregate of it, or group by it |
 | 42501 | A query under a policy that reads another table, when the role has no `SELECT` on that table | `GRANT SELECT` on it to the role |
 | 0A000 | `COPY … FROM` into a table whose policies apply to the role | `INSERT`, or a role with `BYPASSRLS` |
+| 0A000 | A `RIGHT` or `FULL JOIN` beside a comma in `FROM`, when a table in that `FROM` has policies that apply to the role | Write the comma as a `CROSS JOIN` after the outer join |
+| 0A000 | A column without its table's name in a subquery of a `MERGE`, when the target or the source has a column of that name. 1.2.8 read it as theirs, and could delete or update the wrong rows | `table.column` |
 | 0A000, 42501 | `SET SESSION AUTHORIZATION` to another role | `SET ROLE` |
 | 42601 | `SET myapp.x` with no value | `SET myapp.x = ''` |
 | 2BP01 | `DROP ROLE` of a role that a policy names | `DROP OWNED BY` it, or `DROP POLICY`, first |
+| 42501 | An `UPDATE` whose new row the role's `SELECT` policy hides, such as a soft delete that sets `deleted_at`, and an `INSERT ... RETURNING` of such a row. PostgreSQL refuses them too | Let the `SELECT` policy show the row to the role that writes it, or do the write in a `SECURITY DEFINER` function |
 | 42704 | A text search configuration that does not exist | One that `pg_ts_config` lists |
 | 42704 | `CREATE TABLE … USING name` with an unknown name. 1.2.8 ignored `USING` and made an ordinary table, for `USING columnar` as well | `heap`, or no `USING` |
 
