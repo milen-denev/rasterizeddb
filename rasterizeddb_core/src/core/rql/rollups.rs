@@ -705,7 +705,7 @@ impl Draft {
     /// A query whose columns are the aggregates, for their types; `None`
     /// when there is none.
     pub fn asks(&self) -> Option<String> {
-        let calls: Vec<String> = self.calls.iter().enumerate().map(|(i, c)| format!("{} AS a{i}", c.text)).collect();
+        let calls: Vec<String> = self.calls.iter().enumerate().map(|(i, c)| format!("{} AS a{i}", counted(&c.text))).collect();
         (!calls.is_empty()).then(|| {
             format!("SELECT {} FROM {} AS {}", calls.join(", "), quote_ident(&self.source), quote_ident(&self.alias))
         })
@@ -784,6 +784,72 @@ impl Draft {
     }
 }
 
+/// `sql` with each `count_if(x)` as `count(*) FILTER (WHERE (x))`, which is
+/// what the rollup keeps of it: only the columnar engine has the function,
+/// and a view was refused where that engine does not answer (in a
+/// serializable block, with it switched off, before the first columnar
+/// table of a restore). A filter the call has holds as well, and an item of
+/// the select list that is the call alone keeps its name.
+pub fn counted(sql: &str) -> String {
+    let (toks, spans) = lock_set::tokens_spanned(sql);
+    let is = |at: usize, word: &str| toks.get(at).is_some_and(|t| lock_set::is_kw(t, word));
+    let punct = |at: usize, c: char| toks.get(at) == Some(&Tok::Punct(c));
+    // Past the bracket that opens at `open`; `None` when it never closes.
+    let past = |open: usize| {
+        let mut depth = 0usize;
+        for (at, tok) in toks.iter().enumerate().skip(open) {
+            match tok {
+                Tok::Punct('(') => depth += 1,
+                Tok::Punct(')') => {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        return Some(at + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+        None
+    };
+    let mut out = String::with_capacity(sql.len() + 32);
+    let mut copied = 0usize;
+    let (mut depth, mut listed) = (0usize, true);
+    let mut at = 0usize;
+    while at < toks.len() {
+        match toks[at] {
+            Tok::Punct('(') => depth += 1,
+            Tok::Punct(')') => depth = depth.saturating_sub(1),
+            _ if depth == 0 && is(at, "FROM") => listed = false,
+            _ => {}
+        }
+        let call = is(at, "COUNT_IF") && punct(at + 1, '(') && !punct(at + 2, ')') && !is(at + 2, "DISTINCT");
+        let Some(mut end) = call.then(|| past(at + 1)).flatten() else {
+            at += 1;
+            continue;
+        };
+        let mut tests = format!("({})", &sql[spans[at + 2].start..spans[end - 2].end]);
+        if is(end, "FILTER")
+            && punct(end + 1, '(')
+            && is(end + 2, "WHERE")
+            && let Some(close) = past(end + 1)
+            && close > end + 4
+        {
+            tests = format!("({}) AND {tests}", &sql[spans[end + 3].start..spans[close - 2].end]);
+            end = close;
+        }
+        out.push_str(&sql[copied..spans[at].start]);
+        out.push_str(&format!("count(*) FILTER (WHERE {tests})"));
+        let alone = at > 0 && (is(at - 1, "SELECT") || punct(at - 1, ',')) && (punct(end, ',') || is(end, "FROM"));
+        if listed && depth == 0 && alone {
+            out.push_str(" AS count_if");
+        }
+        copied = spans[end - 1].end;
+        at = end;
+    }
+    out.push_str(&sql[copied..]);
+    out
+}
+
 /// The SQL type a store's column of `ty` is declared with.
 pub fn sql_type(ty: &crate::core::db_type::DbType) -> Option<&'static str> {
     use crate::core::db_type::DbType as T;
@@ -833,6 +899,19 @@ mod tests {
              min(v) AS p3, count(*) AS p4 FROM \"m\" AS \"x\" WHERE (v > 0) AND \"x\".\"ts\" >= '1970-01-01 00:00:00+00' \
              GROUP BY 1, 2) AS __r GROUP BY k0, k1 HAVING coalesce(sum(p4), 0)::bigint > 1"
         );
+    }
+
+    #[test]
+    fn count_if_is_asked_as_a_filtered_count() {
+        assert_eq!(
+            counted("SELECT k, count_if(v > 1), COUNT_IF(v IN (1, 2)) FILTER (WHERE k = 2 OR k = 3) AS n FROM m GROUP BY k HAVING count_if(v = 1) > 0"),
+            "SELECT k, count(*) FILTER (WHERE (v > 1)) AS count_if, count(*) FILTER (WHERE (k = 2 OR k = 3) AND (v IN (1, 2))) AS n \
+             FROM m GROUP BY k HAVING count(*) FILTER (WHERE (v = 1)) > 0"
+        );
+        let same = "SELECT count_if, 'count_if(v)', count_if() FROM m";
+        assert_eq!(counted(same), same);
+        let d = read("SELECT k, count_if(v > 1) FILTER (WHERE k > 2) AS n, sum(v) AS t FROM m GROUP BY k").unwrap();
+        assert_eq!(d.asks().unwrap(), "SELECT count(*) FILTER (WHERE (k > 2) AND (v > 1)) AS a0, sum(v) AS a1 FROM \"m\" AS \"m\"");
     }
 
     #[test]

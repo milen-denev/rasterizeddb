@@ -1951,10 +1951,7 @@ pub const STAGE_PREFIX: &str = "crdb_stage_";
 /// not enough: a user's `crdb_stage_orders` was in no change stream and in
 /// no log of a Raft group.
 pub fn is_stage(name: &str) -> bool {
-    name.strip_prefix(STAGE_PREFIX).is_some_and(|rest| {
-        let digits = rest.strip_prefix("p_").unwrap_or(rest);
-        digits.len() == 16 && digits.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-    })
+    crate::core::rql::cte::is_file_stage(name)
 }
 
 /// Moves the rows that wait in column-only `table`'s row files into row

@@ -17120,6 +17120,10 @@ async fn insert_values_tuples(
         Ok(target) => target,
         Err(e) => return Some(ddl_error(&e)),
     };
+    let bound = match partition_bound(database, target.as_ref(), tx).await {
+        Ok(bound) => bound,
+        Err(e) => return Some(ddl_error(&e)),
+    };
 
     let mut inserted = 0u64;
     let mut returned: Vec<u8> = Vec::new();
@@ -17184,6 +17188,7 @@ async fn insert_values_tuples(
                 &purpose,
                 tuple,
                 target.clone(),
+                bound.as_deref(),
                 depth,
                 tx,
             )))
@@ -20202,6 +20207,9 @@ pub(crate) struct UpdateRowChecks {
     /// Set once a row has passed every check: the constant ones need no
     /// second look.
     constants_hold: std::sync::atomic::AtomicBool,
+    /// What the rows of a partition written by its own name are held to,
+    /// when the statement assigns its key (`declared_partitions::held_to`).
+    bound: Option<Arc<crate::core::rql::declared_partitions::RowBound>>,
 }
 
 impl UpdateRowChecks {
@@ -20212,7 +20220,11 @@ impl UpdateRowChecks {
         updates: &[crate::core::row::row::ColumnWritePayload],
         expressions: &[(u32, crate::core::rql::expr::Expr)],
     ) -> Self {
-        let mut out = UpdateRowChecks { checks: Vec::new(), constants_hold: std::sync::atomic::AtomicBool::new(false) };
+        let mut out = UpdateRowChecks {
+            checks: Vec::new(),
+            constants_hold: std::sync::atomic::AtomicBool::new(false),
+            bound: crate::core::rql::declared_partitions::updated_bound(&schema.name),
+        };
         if schema.checks.is_empty() {
             return out;
         }
@@ -20238,7 +20250,7 @@ impl UpdateRowChecks {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.checks.is_empty()
+        self.checks.is_empty() && self.bound.is_none()
     }
 
     /// Refuses a row, given as the payloads about to be written, that one of
@@ -20250,6 +20262,10 @@ impl UpdateRowChecks {
         fields: &smallvec::SmallVec<[crate::core::row::schema::SchemaField; 20]>,
         payloads: &[crate::core::row::row::ColumnWritePayload],
     ) -> Result<(), String> {
+        // First, as in PostgreSQL.
+        if let Some(bound) = &self.bound {
+            bound.hold(payloads)?;
+        }
         if self.checks.is_empty() {
             return Ok(());
         }
@@ -27471,6 +27487,11 @@ pub(crate) async fn insert_loaded_row(
         database.id,
     )?;
     check_constraints_hold(table_name, schema, &insert_row.columns_writing_data).ok()?;
+    if !crate::core::rql::declared_partitions::is_no_partition(database, &schema.name)
+        && let Some(bound) = Box::pin(crate::core::rql::declared_partitions::row_bound(database, schema, tx)).await.ok()?
+    {
+        bound.hold(&insert_row.columns_writing_data).ok()?;
+    }
     table.insert_row_in_txn(insert_row, tx).await.ok()?;
     note_write(database, tx, 0, sql, Some(table_name));
     Some(())
@@ -28135,6 +28156,27 @@ async fn execute_prepared_rows(
     }
 }
 
+/// What the rows an `INSERT` writes into `target` are held to when that is
+/// a partition named by itself (`declared_partitions::row_bound`). Any other
+/// table is told apart without waiting, and without a future for it here.
+fn partition_bound<'a>(
+    database: &'a Arc<Database>,
+    target: Option<&'a crate::core::database::Relation>,
+    tx: TxId,
+) -> futures::future::Either<
+    std::future::Ready<Result<Option<Arc<crate::core::rql::declared_partitions::RowBound>>, String>>,
+    std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<Option<Arc<crate::core::rql::declared_partitions::RowBound>>, String>> + Send + 'a>,
+    >,
+> {
+    use crate::core::rql::declared_partitions as dp;
+    use futures::future::Either;
+    match target.map(|t| t.schema()) {
+        Some(schema) if !dp::is_no_partition(database, &schema.name) => Either::Right(Box::pin(dp::row_bound(database, schema, tx))),
+        _ => Either::Left(std::future::ready(Ok(None))),
+    }
+}
+
 /// The half of an `INSERT` that writes its one row: generated columns,
 /// RETURNING, NOT NULL, the JSON mapping, foreign keys, the write and its
 /// conflict handling. Everything before it is the statement's, done once:
@@ -28153,6 +28195,7 @@ async fn insert_row_resolved(
     query: &QueryPurpose,
     row_data: &crate::core::rql::lexer_s1::InsertRowData,
     target: Option<crate::core::database::Relation>,
+    bound: Option<&crate::core::rql::declared_partitions::RowBound>,
     depth: usize,
     tx: TxId,
 ) -> Vec<u8> {
@@ -28400,6 +28443,11 @@ async fn insert_row_resolved(
             &table.schema,
             &insert_row.columns_writing_data,
         ) {
+            error!("{}", e);
+            return ddl_error(&e);
+        }
+        // And, in a partition, that it is the one the row belongs to.
+        if let Some(Err(e)) = bound.map(|b| b.hold(&insert_row.columns_writing_data)) {
             error!("{}", e);
             return ddl_error(&e);
         }
@@ -29397,7 +29445,11 @@ async fn execute_with_need_inner(
             // The statement-level work is done; the row is written by the
             // half `insert_values_tuples` also calls, once per tuple, with
             // the target resolved here.
-            Box::pin(insert_row_resolved(&database, &query, row_data, target, depth, tx)).await
+            let bound = match partition_bound(&database, target.as_ref(), tx).await {
+                Ok(bound) => bound,
+                Err(e) => return ddl_error(&e),
+            };
+            Box::pin(insert_row_resolved(&database, &query, row_data, target, bound.as_deref(), depth, tx)).await
         }
         QueryPurpose::UpdateRow(_) => {
             if let QueryPurpose::UpdateRow(sql) = &query
@@ -29835,6 +29887,16 @@ async fn execute_with_need_inner(
                 return ddl_error(e);
             }
 
+            // A partition's own rows, given a key of another's.
+            let bound = if crate::core::rql::declared_partitions::is_no_partition(&database, &table.schema.name) {
+                None
+            } else {
+                match Box::pin(crate::core::rql::declared_partitions::update_bound(&database, &table.schema, &update_plan.updates, tx)).await {
+                    Ok(bound) => bound,
+                    Err(e) => return ddl_error(&e),
+                }
+            };
+
             // Nothing after the write can fail this statement: its outcome
             // may be logged ahead of the write's sync (`mvcc::commit_ahead`).
             let _ahead = (depth == 0
@@ -29844,8 +29906,9 @@ async fn execute_with_need_inner(
                 && key_changes.is_none())
             .then(|| crate::core::mvcc::commit_ahead::arm(tx))
             .flatten();
-            match table
-                .update_rows_as_of(
+            match crate::core::rql::declared_partitions::held_to(
+                bound,
+                table.update_rows_as_of(
                     &update_plan.where_clause,
                     update_plan.query_row_fetch,
                     update_plan.updates,
@@ -29854,8 +29917,9 @@ async fn execute_with_need_inner(
                     tx,
                     statement_visibility,
                     (returning_wanted || !keys_after_write.is_empty()).then_some(&mut before),
-                )
-                .await
+                ),
+            )
+            .await
             {
                 Ok(n) => {
                     info!("Updated {} rows", n);

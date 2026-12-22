@@ -120,13 +120,7 @@ fn internal(table: &str) -> bool {
 /// The table an `EXPORT CRDB` or `IMPORT CRDB` makes for itself and drops
 /// before it ends. A server without such statements has none.
 fn is_stage(table: &str) -> bool {
-    #[cfg(feature = "columnar")]
-    return crate::core::columnar::store::is_stage(table);
-    #[cfg(not(feature = "columnar"))]
-    {
-        let _ = table;
-        false
-    }
+    crate::core::rql::cte::is_file_stage(table)
 }
 
 tokio::task_local! {

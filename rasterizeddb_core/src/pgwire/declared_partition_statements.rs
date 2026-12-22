@@ -63,6 +63,11 @@ impl Loaded {
         self.parent.partitions.iter().map(|p| p.name.clone()).collect()
     }
 
+    /// Whether `column` is a generated one, as no new table's key is.
+    fn generated_key(&self, column: &str) -> bool {
+        self.schema.generated.iter().any(|g| !g.is_deleted && g.column.eq_ignore_ascii_case(column))
+    }
+
     /// The key columns, quoted: what a condition over the partitions' own
     /// columns names.
     fn quoted_keys(&self) -> Vec<String> {
@@ -157,7 +162,7 @@ pub(super) async fn writes_a_parent_and_reads(database: &Arc<Database>, stmt: &s
     refs.len() > 1 && refs.iter().any(|r| r.mode != TableMode::AccessShare && database.declared_partitions.contains(&r.name))
 }
 
-/// Takes `mode` on the parent `name` for the statement, as every statement
+/// Takes `mode` on `name`, a parent, for the statement, as every statement
 /// on it does before it reads which partitions there are: a `LOCK TABLE` of
 /// the parent holds it off, and in one order (the parent, then partitions).
 async fn lock_parent(database: &Arc<Database>, name: &str, mode: TableMode) -> Result<(), Failure> {
@@ -268,18 +273,28 @@ fn read_plain(kind: Kind, inner: &str) -> Option<Scalar> {
 
 /// The instant a condition compares a `timestamp` or `timestamptz` key with,
 /// for a literal read as `literal`'s type (its cast's, or the key's own).
-/// Every session's time zone is UTC (`SHOW timezone`; a `SET` changes
-/// nothing), so a literal with no zone is that instant in UTC, as the engine
-/// reads it. `None` where the text's zone or time of day would be dropped by
-/// the type: the engine's to read.
-fn compared_instant(literal: Kind, inner: &str) -> Option<Scalar> {
+/// A `timestamptz` key's literal with no zone is a wall clock of the
+/// session's zone, as the engine reads it. `None` where the text's zone or
+/// time of day would be dropped by the type, and where the key's own values
+/// would be moved by the session's zone: the engine's to read.
+fn compared_instant(key: Kind, literal: Kind, inner: &str) -> Option<Scalar> {
     match literal {
         Kind::TimestampTz => {}
         Kind::Timestamp if !names_a_zone(inner) => {}
         Kind::Date if inner.trim().len() <= 10 => {}
         _ => return None,
     }
-    Scalar::parse(literal, inner)
+    let read = Scalar::parse(literal, inner)?;
+    let zone = crate::core::session_zone::current();
+    if zone.is_utc() {
+        return Some(read);
+    }
+    match (key, literal, read) {
+        (Kind::TimestampTz, Kind::TimestampTz, read) if names_a_zone(inner) => Some(read),
+        (Kind::TimestampTz, _, Scalar::Instant(wall)) => Some(Scalar::Instant(zone.to_utc(wall))),
+        (Kind::Timestamp, Kind::TimestampTz, _) => None,
+        (_, _, read) => Some(read),
+    }
 }
 
 /// `expressions`, each cast to the type beside it, as the engine prints
@@ -636,6 +651,10 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
                 let Some(column) = field(&fields, key) else {
                     return Ok(Err(refuse("42703", format!("column \"{key}\" named in partition key does not exist"))));
                 };
+                // A row is placed before its generated values are computed.
+                if dp::generated_key(database, &name, std::slice::from_ref(key)).is_some() {
+                    return Ok(Err(refuse("42P17", format!("cannot use generated column in partition key: \"{key}\" is a generated column"))));
+                }
                 let Some(kind) = Kind::of(column) else {
                     return Ok(Err(refuse(
                         "0A000",
@@ -760,6 +779,10 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             if let Some(e) = owner_refusal(database, state, &name).await {
                 return Ok(Err(e));
             }
+            // No row goes in between the count of its rows and the bound.
+            if database.has_table(&name) {
+                step!(lock_parent(database, &name, TableMode::AccessExclusive).await);
+            }
             let Some(view) = database.schema_view(&name) else {
                 return Ok(Err(refuse("42P01", format!("relation \"{name}\" does not exist"))));
             };
@@ -796,9 +819,16 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             let partition = Partition { name: name.clone(), bound, written: text };
             let condition = loaded.condition(&partition);
             let table = quote_ident(&name);
-            let all = step!(count(database, state, &format!("SELECT count(*) FROM {table}")).await?);
-            let within = step!(count(database, state, &format!("SELECT count(*) FROM {table} WHERE {condition}")).await?);
-            if all != within {
+            let fits = if loaded.parent.buckets().is_some() {
+                // A row's bucket is computed from its key: no statistics tell
+                // it, so the rows are read, and once.
+                let strays = format!("SELECT count(*) FROM {table} WHERE NOT COALESCE({condition}, FALSE)");
+                step!(count(database, state, &strays).await?) == "0"
+            } else {
+                let all = step!(count(database, state, &format!("SELECT count(*) FROM {table}")).await?);
+                all == "0" || all == step!(count(database, state, &format!("SELECT count(*) FROM {table} WHERE {condition}")).await?)
+            };
+            if !fits {
                 return Ok(Err(refuse("23514", format!("partition constraint of relation \"{name}\" is violated by some row"))));
             }
             // Its identity columns are the parent's from now on, as in
@@ -968,6 +998,11 @@ async fn admit(
     }
     if let Some(default) = parent.partitions.iter().find(|p| p.bound == Bound::Default) {
         let new = Partition { name: name.to_string(), bound: bound.clone(), written: text.to_string() };
+        // It takes fewer rows from now on: none goes in that is counted
+        // neither here nor by whoever writes it.
+        if let Err(e) = lock_parent(database, &default.name, TableMode::AccessExclusive).await {
+            return Ok(Err(e));
+        }
         let condition = loaded.condition(&new);
         let sql = format!("SELECT count(*) FROM {} WHERE {condition}", quote_ident(&default.name));
         match count(database, state, &sql).await? {
@@ -1484,13 +1519,18 @@ fn constraints(loaded: &Loaded, conjuncts: &[lock_set::KeyConjunct]) -> Vec<KeyC
         .filter_map(|c| {
             let at = loaded.parent.keys.iter().position(|k| c.column.eq_ignore_ascii_case(k))?;
             let kind = loaded.kinds[at];
+            // Its rows were placed without the value (a table made before
+            // such a key was refused): they may be in any partition.
+            if loaded.generated_key(c.column.as_str()) {
+                return None;
+            }
             if !(kind.ordered() || c.op == "=") {
                 return None;
             }
             let text = if c.negative { format!("-{}", c.literal) } else { c.literal.clone() };
             let inner = dp::plain_literal(&text)??;
             let value = match &c.wrapper {
-                lock_set::Wrapper::None if matches!(kind, Kind::TimestampTz | Kind::Timestamp) => compared_instant(kind, &inner),
+                lock_set::Wrapper::None if matches!(kind, Kind::TimestampTz | Kind::Timestamp) => compared_instant(kind, kind, &inner),
                 lock_set::Wrapper::None => read_plain(kind, &inner),
                 // An instant whatever the session: seconds since the epoch.
                 // Only against a `timestamptz` key, which compares instants
@@ -1500,9 +1540,9 @@ fn constraints(loaded: &Loaded, conjuncts: &[lock_set::KeyConjunct]) -> Vec<KeyC
                 // A literal cast to the key's own type is the literal, read
                 // as the key reads it.
                 lock_set::Wrapper::Cast(to) if matches!(kind, Kind::TimestampTz | Kind::Timestamp) => match to.as_str() {
-                    "timestamptz" => compared_instant(Kind::TimestampTz, &inner),
-                    "timestamp" => compared_instant(Kind::Timestamp, &inner),
-                    "date" => compared_instant(Kind::Date, &inner),
+                    "timestamptz" => compared_instant(kind, Kind::TimestampTz, &inner),
+                    "timestamp" => compared_instant(kind, Kind::Timestamp, &inner),
+                    "date" => compared_instant(kind, Kind::Date, &inner),
                     _ => None,
                 },
                 lock_set::Wrapper::Cast(to) => {
@@ -2133,7 +2173,7 @@ fn plan_into(
 /// nothing moved, for any other (a `DEFAULT` holds keys from anywhere).
 fn in_key_order<'a>(loaded: &'a Loaded, partitions: &mut [&Partition]) -> Option<&'a str> {
     let ([key], [kind]) = (loaded.parent.keys.as_slice(), loaded.kinds.as_slice()) else { return None };
-    if !kind.ordered() || !partitions.iter().all(|p| matches!(p.bound, Bound::Range { .. })) {
+    if !kind.ordered() || loaded.generated_key(key) || !partitions.iter().all(|p| matches!(p.bound, Bound::Range { .. })) {
         return None;
     }
     partitions.sort_by(|a, b| match (&a.bound, &b.bound) {
@@ -2360,11 +2400,11 @@ impl Routes {
     }
 }
 
-/// A key column's value in a row's own text: an instant with no zone is UTC,
-/// every session's zone.
+/// A key column's value in a row's own text: an instant with no zone is the
+/// session's wall clock.
 fn compared_instant_or_plain(kind: Kind, text: &str) -> Option<Scalar> {
     match kind {
-        Kind::TimestampTz | Kind::Timestamp | Kind::Date => compared_instant(kind, text),
+        Kind::TimestampTz | Kind::Timestamp | Kind::Date => compared_instant(kind, kind, text),
         _ => read_plain(kind, text),
     }
 }
@@ -2689,8 +2729,15 @@ where
         let kept_result = state.native_result.take();
         state.names_resolved = true;
         let one = internal_run(Box::pin(execute_single_statement(database, state, &mut sink, sql, result_formats, omit_description)));
-        // Rows are moved as the statement left them, not as it read them.
-        let ran = if own_count { one.await } else { crate::core::rql::statement_snapshot::apart(one).await };
+        let ran = if !own_count {
+            // Rows are moved as the statement left them, not as it read them.
+            crate::core::rql::statement_snapshot::apart(one).await
+        } else if verb == "UPDATE" {
+            // And until then one may stand where its new key does not belong.
+            dp::rows_may_move(one).await
+        } else {
+            one.await
+        };
         state.names_resolved = false;
         state.native_capture = was_capturing;
         state.native_result = kept_result;

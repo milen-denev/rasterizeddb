@@ -372,6 +372,7 @@ where
         Ok(text) => text.unwrap_or_else(|| query.clone()),
         Err((code, message)) => return fail_statement(state, stream, code, &message).await,
     };
+    let expanded = if kind == ViewKind::Rollup { crate::core::rql::rollups::counted(&expanded) } else { expanded };
     let described: Vec<String> = match Box::pin(describe_query(database, &expanded)).await {
         Ok(Some((fields, true))) if !fields.is_empty() => fields.into_iter().map(|(n, _)| n).collect(),
         Ok(_) => {

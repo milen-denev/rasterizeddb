@@ -180,13 +180,7 @@ pub fn addressable(schema: &crate::core::row::schema::TableSchema) -> Result<(),
 /// The table an `EXPORT CRDB` or `IMPORT CRDB` makes for itself and drops
 /// before it ends: this node's from start to end.
 fn is_stage(table: &str) -> bool {
-    #[cfg(feature = "columnar")]
-    return crate::core::columnar::store::is_stage(table);
-    #[cfg(not(feature = "columnar"))]
-    {
-        let _ = table;
-        false
-    }
+    crate::core::rql::cte::is_file_stage(table)
 }
 
 /// Whether a schema change is of a relation a statement materialises for
