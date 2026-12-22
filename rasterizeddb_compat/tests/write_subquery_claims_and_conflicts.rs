@@ -273,15 +273,31 @@ const MIXED_WIRE_FORMS: [&str; 2] = [
     "WITH q AS (SELECT id, d FROM step) UPDATE t SET v = v + q.d FROM q WHERE q.id = t.id",
 ];
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+/// Rounds for a form held only to losing nothing: beside a loop that never
+/// pauses each loses up to `LOST_RACES` races before it is refused, 0.7 to
+/// 4 seconds a statement in a debug build.
+const STARVED: u64 = 8;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_assignment_reading_target_and_source_loses_no_increment() {
-    for (stmt, least) in MIXED_FORMS {
+    for (stmt, least) in MIXED_FORMS.into_iter().filter(|(_, least)| *least > 0) {
         counts_every_increment(stmt, false, 100, least).await;
     }
     for stmt in MIXED_WIRE_FORMS {
         counts_every_increment(stmt, false, 100, 50).await;
     }
-    // In a block nothing is replayed for the others, and none may succeed.
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_assignment_written_under_the_joins_snapshot_loses_no_increment() {
+    for (stmt, _) in MIXED_FORMS.into_iter().filter(|(_, least)| *least == 0) {
+        counts_every_increment(stmt, false, STARVED, 0).await;
+    }
+}
+
+/// In a block nothing is replayed for the others, and none may succeed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_assignment_reading_target_and_source_in_a_block_loses_no_increment() {
     for (stmt, least) in MIXED_FORMS {
         counts_every_increment(stmt, true, 40, if least == 50 { 20 } else { 0 }).await;
     }
