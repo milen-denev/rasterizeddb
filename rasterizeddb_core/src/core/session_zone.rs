@@ -229,6 +229,28 @@ pub fn in_utc<R>(f: impl FnOnce() -> R) -> R {
     SESSION.sync_scope(std::cell::Cell::new(SessionZone::Utc), || crate::core::statement_clock::on_thread(clock, f))
 }
 
+const MARK: &str = " /*rdb:zone=";
+
+/// A statement's text as a peer is sent it: with the zone it ran in after
+/// it, when that is not UTC. The peer runs the text again, and a timestamp
+/// without an offset would be another instant there. A comment, which a peer
+/// of an older release passes over.
+pub fn marked(sql: &str) -> std::borrow::Cow<'_, str> {
+    let zone = current();
+    if zone.is_utc() {
+        return std::borrow::Cow::Borrowed(sql);
+    }
+    std::borrow::Cow::Owned(format!("{}{MARK}{}*/", sql.trim_end().trim_end_matches(';'), zone.name()))
+}
+
+/// What [`marked`] made, taken apart: the statement and its zone.
+pub fn unmarked(text: &str) -> (&str, SessionZone) {
+    text.strip_suffix("*/")
+        .and_then(|t| t.rsplit_once(MARK))
+        .and_then(|(sql, name)| Some((sql, parse(name).ok()?.0)))
+        .unwrap_or((text, SessionZone::Utc))
+}
+
 impl SessionZone {
     /// The name `SHOW TimeZone` gives a zone no `SET` has spelled.
     pub fn name(self) -> String {
@@ -388,6 +410,25 @@ mod tests {
         for sql in ["SET TIME ZONE", "SET TIME ZONE 'Nowhere/None'", "SET timezone"] {
             assert!(read_set(sql).is_err(), "{sql}");
         }
+    }
+
+    #[tokio::test]
+    async fn a_replicated_statement_carries_its_zone() {
+        let sql = "INSERT INTO t VALUES ('2026-07-01 10:00')";
+        assert_eq!(marked(sql), sql);
+        assert_eq!(unmarked(sql), (sql, SessionZone::Utc));
+        for name in ["Europe/Sofia", "5.5", "-3"] {
+            let zone = parse(name).unwrap().0;
+            let sent = connection(async {
+                set_session(zone);
+                marked(&format!("{sql};")).into_owned()
+            })
+            .await;
+            assert!(sent.starts_with("INSERT"), "{sent}");
+            assert_eq!(unmarked(&sent), (sql, zone), "{sent}");
+        }
+        let commented = "SELECT 1 /* a note */";
+        assert_eq!(unmarked(commented), (commented, SessionZone::Utc));
     }
 
     #[test]

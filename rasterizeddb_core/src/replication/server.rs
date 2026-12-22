@@ -1038,6 +1038,7 @@ async fn apply_one(
         let mut failure: Option<String> = None;
         let mut transient = false;
         for statement in &record.statements {
+            let (statement, zone) = crate::core::session_zone::unmarked(statement);
             // A catalogue change, on the default stream: made in this node's
             // catalogue, not run as a statement (`CatalogOp`). A schema-only
             // record, so it is marked in flight before it runs, and applying
@@ -1074,13 +1075,19 @@ async fn apply_one(
 
             // The peer's statement temporaries arrive as its `CREATE TABLE
             // __cte_…`, which only the peer's own CTE could have issued.
-            let response = crate::core::rql::cte::allowing_temporaries(crate::core::mvcc::owner::under(
+            let run = crate::core::rql::cte::allowing_temporaries(crate::core::mvcc::owner::under(
                 &database.transactions,
                 tx,
                 crate::core::mvcc::owner::OwnerKind::Replication,
                 execute_in_txn(purpose, database.clone(), tx),
-            ))
-            .await;
+            ));
+            // In the zone of the session that ran it, for the whole of it.
+            let response = if zone.is_utc() {
+                run.await
+            } else {
+                let clock = crate::core::statement_clock::StatementClock { zone, ..crate::core::statement_clock::StatementClock::starting(None) };
+                crate::core::statement_clock::scope(clock, run).await
+            };
             if response.first() == Some(&3) {
                 let message = String::from_utf8_lossy(&response[1..]).to_string();
                 if lost_a_lock(&message) {
