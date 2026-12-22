@@ -160,14 +160,19 @@ async fn a_claim_after_a_read_from_a_partitioned_queue_takes_each_job_once() {
 /// them; scanned under the subqueries' snapshot, 12-18 and 0 did), and no
 /// increment is lost.
 async fn replays_like_a_plain_write(stmt: &str, block: bool) {
+    counts_every_increment(stmt, block, 100).await;
+}
+
+const MIXED_SCHEMA: &str = "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL); CREATE TABLE one (k INT PRIMARY KEY);
+     CREATE TABLE step (id INT PRIMARY KEY, d INT, big BIGINT, day DATE);
+     INSERT INTO t VALUES (1, 0); INSERT INTO one VALUES (1); INSERT INTO step VALUES (1, 1, 1, '2026-01-01');";
+
+/// `stmt`, which adds one to the row, 200 times against a second session
+/// incrementing it: `least` succeed, and every increment answered is kept.
+async fn counts_every_increment(stmt: &str, block: bool, least: u64) {
     let server = TestServer::start().await.expect("server");
     let pool = server.connect_sqlx().await.expect("pool");
-    pool.execute(sqlx::raw_sql(
-        "CREATE TABLE t (id INT PRIMARY KEY, v INT NOT NULL); CREATE TABLE one (k INT PRIMARY KEY);
-         INSERT INTO t VALUES (1, 0); INSERT INTO one VALUES (1);",
-    ))
-    .await
-    .expect("schema");
+    pool.execute(sqlx::raw_sql(MIXED_SCHEMA)).await.expect("schema");
     let stop = Arc::new(AtomicBool::new(false));
     let other_ok = Arc::new(AtomicU64::new(0));
     let other = {
@@ -214,7 +219,7 @@ async fn replays_like_a_plain_write(stmt: &str, block: bool) {
     let other_ok = other_ok.load(Ordering::Relaxed);
     assert_eq!(v as u64, ok + other_ok, "{stmt} (block {block}): an increment was lost or doubled");
     assert!(other_ok > 0, "{stmt}: the incrementer never ran");
-    assert!(ok >= 100, "{stmt} (block {block}): {ok} of 200 succeeded, {failed} failed; first {first:?}");
+    assert!(ok >= least, "{stmt} (block {block}): {ok} of 200 succeeded, {failed} failed; first {first:?}");
 }
 
 const CONFLICT_FORMS: [&str; 4] = [
@@ -223,6 +228,65 @@ const CONFLICT_FORMS: [&str; 4] = [
     "WITH c AS (SELECT k FROM one) UPDATE t SET v = v + 1 WHERE id IN (SELECT k FROM c)",
     "UPDATE t SET v = t.v + 1 FROM (SELECT k FROM one) d WHERE t.id = d.k",
 ];
+
+/// Assignments that read the target beside their source. Their value was
+/// worked out by the join, from the row as the join read it, and written back
+/// as a number: 501 of 800 increments kept (PostgreSQL 18 keeps all).
+const MIXED_FORMS: [&str; 6] = [
+    "UPDATE t SET v = v + s.d FROM step s WHERE s.id = t.id",
+    "UPDATE t SET v = t.v + d FROM step s WHERE s.id = t.id",
+    "UPDATE t SET v = CASE WHEN t.v >= 0 THEN t.v + s.d ELSE s.d END FROM step s WHERE s.id = t.id",
+    "UPDATE t SET v = v + s.big FROM step s WHERE s.id = t.id",
+    "UPDATE t SET v = v + extract(day FROM s.day)::int FROM step s WHERE s.id = t.id",
+    "UPDATE t SET v = (SELECT t.v + s.d FROM step s WHERE s.id = t.id) WHERE id = 1",
+];
+
+/// The same through a source read before the write runs. In a block such a
+/// statement cannot be replayed, so these are held to losing nothing only.
+const MIXED_WIRE_FORMS: [&str; 2] = [
+    "UPDATE t SET v = v + q.d FROM (SELECT id, d FROM step) q WHERE q.id = t.id",
+    "WITH q AS (SELECT id, d FROM step) UPDATE t SET v = v + q.d FROM q WHERE q.id = t.id",
+];
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn an_assignment_reading_target_and_source_loses_no_increment() {
+    for block in [false, true] {
+        for stmt in MIXED_FORMS {
+            counts_every_increment(stmt, block, 100).await;
+        }
+        for stmt in MIXED_WIRE_FORMS {
+            counts_every_increment(stmt, block, if block { 1 } else { 100 }).await;
+        }
+    }
+}
+
+/// The values a correlated subquery of the SET list gives are looked up by
+/// the row's own columns: read under another snapshot than the rows, a row
+/// changed between the two found none and was set to NULL.
+#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+async fn a_correlated_assignment_never_finds_its_own_row_missing() {
+    let server = TestServer::start().await.expect("server");
+    let pool = server.connect_sqlx().await.expect("pool");
+    pool.execute(sqlx::raw_sql(MIXED_SCHEMA)).await.expect("schema");
+    pool.execute(sqlx::raw_sql("CREATE TABLE seen (id INT PRIMARY KEY, n INT); INSERT INTO seen VALUES (1, 0)"))
+        .await
+        .expect("nullable");
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let pool = pool.clone();
+        handles.push(tokio::spawn(async move {
+            let mut c = pool.acquire().await.expect("connection");
+            for _ in 0..60 {
+                let _ = run(&mut c, "UPDATE seen SET n = (SELECT seen.n + s.d FROM step s WHERE s.id = seen.id) WHERE id = 1").await;
+                let n: Option<i32> = c.fetch_one("SELECT n FROM seen WHERE id = 1").await.expect("n").get(0);
+                assert!(n.is_some(), "a value no subquery gave was written");
+            }
+        }));
+    }
+    for h in handles {
+        h.await.expect("writer");
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn target_contention_replays_like_a_plain_write_autocommit() {

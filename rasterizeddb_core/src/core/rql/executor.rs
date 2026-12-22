@@ -9317,6 +9317,9 @@ async fn execute_update_from(
 
     // A derived table is materialised first, so the join reads a real relation.
     let mut temps: Vec<String> = Vec::new();
+    // The query a correlated subquery of the SET list became
+    // (`correlated::rewrite_update`), which reads the target itself.
+    let mut correlated_values: Option<&str> = None;
     let source_clause = if source_text.trim_start().starts_with('(') {
         let Some(close) = source_text.rfind(')') else {
             return ddl_error("unterminated subquery in the FROM clause");
@@ -9330,6 +9333,9 @@ async fn execute_update_from(
             .trim_matches('"');
         if alias.is_empty() {
             return ddl_error("a subquery in FROM must be given an alias");
+        }
+        if alias == "__cu" {
+            correlated_values = Some(inner);
         }
         match crate::core::rql::cte::materialize_query(inner, alias, sql, database, tx).await {
             Ok(temp) => {
@@ -9347,6 +9353,7 @@ async fn execute_update_from(
         &target_alias,
         assignments_text,
         &source_clause,
+        correlated_values,
         condition,
         returning.as_deref(),
         database,
@@ -10024,7 +10031,7 @@ async fn delete_using_join(
             continue;
         }
         let sql = format!("DELETE FROM {} WHERE {}", table, batch_key_filter(&key, chunk));
-        let response = run_per_row_write(sql.clone(), sql, database, depth, tx).await?;
+        let response = run_per_row_write(sql.clone(), sql, false, database, depth, tx).await?;
         if response.first() == Some(&3u8) {
             let failed = String::from_utf8_lossy(&response[1..]).to_string();
             let mut ignored = Vec::new();
@@ -10052,6 +10059,9 @@ async fn update_from_join(
     target_alias: &str,
     assignments_text: &str,
     source_clause: &str,
+    // The query `source_clause` was read from when it computes a correlated
+    // subquery's value for each row of the target.
+    correlated_values: Option<&str>,
     condition: &str,
     // The statement's `RETURNING` list, if it has one. Each row is written back
     // individually, so the clause is carried onto each write and the results
@@ -10152,16 +10162,31 @@ async fn update_from_join(
     // expression to evaluate and the slots its columns landed in.
     let mut sources: Vec<AssignedValue> = Vec::with_capacity(assignments.len());
     let from_aliases = source_aliases(source_clause);
+    // Whether the rows are written under the join's snapshot, where one
+    // changed since is a conflict and the statement runs again. So are the
+    // rows of a correlated subquery that read more of them than their key.
+    let mut as_joined = correlated_values.is_some_and(|query| {
+        let beside_key: Vec<_> =
+            target_schema.iter().filter(|f| !key.names().any(|k| k.eq_ignore_ascii_case(&f.name))).cloned().collect();
+        reads_target(query, &beside_key, &[])
+    });
 
     for (_, value) in &assignments {
         let stripped = strip_qualifier(value, target_alias);
         let computed = if crate::core::rql::expr::needs_evaluation(&stripped)
             || crate::core::rql::lexer_query::looks_like_row_expression(&stripped)
         {
-            crate::core::rql::expr::parse(&stripped, &target_schema).ok()
+            crate::core::rql::expr::parse(&stripped, &target_schema)
+                .ok()
+                .or_else(|| computed_beside_source(&stripped, &target_schema, source_clause, &from_aliases, database))
         } else {
             None
         };
+        // Worked out by the join, from the target's columns as the join read
+        // them: the write must not land on a row changed since.
+        if computed.is_none() && reads_target(&stripped, &target_schema, &from_aliases) {
+            as_joined = true;
+        }
 
         match computed {
             Some(expr) => {
@@ -10438,17 +10463,19 @@ async fn update_from_join(
             None
         };
         let Some(sql) = batch else {
-            written += update_each(table, &columns, chunk, &returning_text, returning.is_some(), &mut returned, database, depth, tx)
-                .await?;
+            written += update_each(
+                table, &columns, chunk, &returning_text, returning.is_some(), &mut returned, as_joined, database, depth, tx,
+            )
+            .await?;
             continue;
         };
-        let response = run_per_row_write(sql.clone(), sql, database, depth, tx).await?;
+        let response = run_per_row_write(sql.clone(), sql, as_joined, database, depth, tx).await?;
         if response.first() == Some(&3u8) {
             // The rows one by one say which failed and why, as they always
             // have; the statement fails either way.
             let failed = String::from_utf8_lossy(&response[1..]).to_string();
             let mut ignored = Vec::new();
-            update_each(table, &columns, chunk, "", false, &mut ignored, database, depth, tx).await?;
+            update_each(table, &columns, chunk, "", false, &mut ignored, as_joined, database, depth, tx).await?;
             return Err(failed);
         }
         written += affected_by(&response).unwrap_or(0);
@@ -10739,6 +10766,7 @@ async fn update_each(
     returning_text: &str,
     collect: bool,
     returned: &mut Vec<u8>,
+    as_joined: bool,
     database: &Arc<Database>,
     depth: usize,
     tx: TxId,
@@ -10760,7 +10788,7 @@ async fn update_each(
             ),
             None => key_only.clone(),
         };
-        let response = run_per_row_write(with_recheck, key_only, database, depth, tx).await?;
+        let response = run_per_row_write(with_recheck, key_only, as_joined, database, depth, tx).await?;
         if response.first() == Some(&3u8) {
             return Err(String::from_utf8_lossy(&response[1..]).to_string());
         }
@@ -10797,7 +10825,7 @@ async fn delete_each(
             Some(recheck) => format!("DELETE FROM {} WHERE {} AND ({}){}", table, write.named, recheck, returning_text),
             None => key_only.clone(),
         };
-        let response = run_per_row_write(with_recheck, key_only, database, depth, tx).await?;
+        let response = run_per_row_write(with_recheck, key_only, false, database, depth, tx).await?;
         if response.first() == Some(&3u8) {
             return Err(String::from_utf8_lossy(&response[1..]).to_string());
         }
@@ -10961,6 +10989,89 @@ fn refuse_unknown_qualifier(texts: &[&str], allowed: &[String]) -> Option<Vec<u8
         .iter()
         .find_map(|t| crate::core::sql_scan::unknown_qualifier(t, &allowed))
         .map(|q| ddl_error(&crate::core::sql_scan::missing_from_entry(&q)))
+}
+
+/// An assignment that reads the target beside its source, `n = n + s.d`,
+/// parsed over the target alone, each source column standing as a value: the
+/// row's own write then works it out from the row as it is, with the joined
+/// row's values. Worked out by the join and written as a number it undid
+/// what another session had committed to the row since (501 of 800
+/// increments kept).
+///
+/// `None` when it reads no column of the target, whose value the join has
+/// right, and when a source column is of a type whose literal may not mean
+/// in an expression what the column does (a date, a document): those are
+/// written under the join's snapshot.
+fn computed_beside_source(
+    text: &str,
+    target: &[crate::core::row::schema::SchemaField],
+    source_clause: &str,
+    aliases: &[String],
+    database: &Arc<Database>,
+) -> Option<crate::core::rql::expr::Expr> {
+    use crate::core::db_type::DbType;
+    let refs = qualified_refs(text, aliases);
+    if refs.is_empty() {
+        return None;
+    }
+    let sources = crate::core::rql::lexer_ct::split_definitions(source_clause);
+    for reference in &refs {
+        let span = qualified_ref_spans(reference).into_iter().next()?;
+        let item = sources.iter().find(|item| {
+            item.split_whitespace().next_back().is_some_and(|a| a.trim_matches('"').eq_ignore_ascii_case(&span.qualifier))
+        })?;
+        let relation = item.split_whitespace().next()?.trim_matches('"').to_string();
+        let view = database.schema_view(&relation)?;
+        let plain = view.schema().fields.iter().any(|f| {
+            !f.is_deleted
+                && f.name.eq_ignore_ascii_case(&span.column)
+                && matches!(f.db_type, DbType::I16 | DbType::I32 | DbType::I64 | DbType::F32 | DbType::F64 | DbType::DECIMAL | DbType::STRING)
+        });
+        if !plain {
+            return None;
+        }
+    }
+    let values: Vec<(String, String)> = refs.into_iter().map(|r| (r, "NULL".to_string())).collect();
+    let expr = crate::core::rql::expr::parse(&substitute_outer_refs(text, &values), target).ok()?;
+    (!crate::core::rql::expr::columns_of(&expr).is_empty()).then_some(expr)
+}
+
+/// Whether an assignment's text may read a column of the target: a word of
+/// it, outside string literals and the source's qualified names, is one's
+/// name. A word that is something else (a function of that name) only makes
+/// the write stricter.
+fn reads_target(text: &str, target: &[crate::core::row::schema::SchemaField], aliases: &[String]) -> bool {
+    let sourced: Vec<(String, String)> = qualified_refs(text, aliases).into_iter().map(|r| (r, "0".to_string())).collect();
+    let text = substitute_outer_refs(text, &sourced);
+    let named = |word: &str| !word.is_empty() && target.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(word));
+    let mut word = String::new();
+    let mut quote: Option<char> = None;
+    for c in text.chars().chain([' ']) {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                }
+            }
+            Some(_) if c != '"' => word.push(c),
+            Some(_) => {
+                quote = None;
+                if named(&std::mem::take(&mut word)) {
+                    return true;
+                }
+            }
+            None if c.is_alphanumeric() || c == '_' || c == '$' => word.push(c),
+            None => {
+                if named(&std::mem::take(&mut word)) {
+                    return true;
+                }
+                if c == '\'' || c == '"' {
+                    quote = Some(c);
+                }
+            }
+        }
+    }
+    false
 }
 
 fn source_aliases(source_clause: &str) -> Vec<String> {
@@ -11222,13 +11333,21 @@ async fn execute_flattened(sql: &str, verb: &str, database: Arc<Database>, depth
 /// needs one snapshot for both (`statement_snapshot`): a subquery to fold, or
 /// a `FROM`/`USING` source to join (a derived one materialised first). A
 /// plain one reads nothing first and takes its snapshot under its lock.
+///
+/// The word SELECT is enough: a correlated subquery is rewritten into such a
+/// source later (`rql::correlated`), and [`has_subquery`], which leaves it
+/// alone, answered that nothing was read. The rows and the values looked up
+/// for them were then read under two snapshots, and a row changed between
+/// them found no value: `SET n = (SELECT c.n + s.d …)` wrote NULL.
 fn write_reads_first(query: &QueryPurpose) -> bool {
     match query {
         QueryPurpose::UpdateRow(sql) => {
-            has_subquery(sql) || crate::core::rql::join::find_keyword(sql, "FROM", 0).is_some()
+            crate::core::rql::statement_snapshot::mentions_select(sql)
+                || crate::core::rql::join::find_keyword(sql, "FROM", 0).is_some()
         }
         QueryPurpose::DeleteRow(sql) => {
-            has_subquery(sql) || crate::core::rql::join::find_keyword(sql, "USING", 0).is_some()
+            crate::core::rql::statement_snapshot::mentions_select(sql)
+                || crate::core::rql::join::find_keyword(sql, "USING", 0).is_some()
         }
         _ => false,
     }
@@ -11341,6 +11460,7 @@ fn statement_snapshot_for(depth: usize, kept: impl FnOnce() -> Option<crate::cor
 async fn run_per_row_write(
     with_recheck: String,
     key_only: String,
+    as_joined: bool,
     database: &Arc<Database>,
     depth: usize,
     tx: TxId,
@@ -11353,16 +11473,21 @@ async fn run_per_row_write(
     // Each write by key reads its row as it is now and rechecks the
     // condition against it, PostgreSQL's recheck of a row changed since the
     // join read it: in a scope of its own, so it is not scanned under the
-    // join's snapshot, which the statement's scope holds.
+    // join's snapshot, which the statement's scope holds. `as_joined`: it is
+    // scanned under it, since what is written was worked out from the row as
+    // the join read it; a row changed since is a conflict, and the statement
+    // runs again.
+    let run = |purpose: QueryPurpose| {
+        let write = Box::pin(execute_with_context(purpose, database.clone(), depth, tx));
+        if as_joined {
+            futures::future::Either::Left(write)
+        } else {
+            futures::future::Either::Right(crate::core::rql::statement_snapshot::scope(write))
+        }
+    };
     let response = match recognize_query_purpose(&with_recheck) {
         Some(purpose) => {
-            crate::core::rql::statement_snapshot::scope(Box::pin(execute_with_context(
-                purpose,
-                database.clone(),
-                depth,
-                tx,
-            )))
-            .await
+            run(purpose).await
         }
         None => {
             let mut refused = vec![3u8];
@@ -11385,13 +11510,7 @@ async fn run_per_row_write(
     // overwrites in place, `forbid_in_place`).
     let keyed = match recognize_query_purpose(&key_only) {
         Some(purpose) => {
-            crate::core::rql::statement_snapshot::scope(Box::pin(execute_with_context(
-                purpose,
-                database.clone(),
-                depth,
-                tx,
-            )))
-            .await
+            run(purpose).await
         }
         None => return Ok(response),
     };
@@ -11551,14 +11670,14 @@ mod per_row_error_tests {
         let tx = db.transactions.begin();
         let broken = "UPDATE rr SET v = 7 WHERE id = 1 AND (nosuch_column < 3)".to_string();
         let keyed = "UPDATE rr SET v = 7 WHERE id = 1".to_string();
-        let got = super::run_per_row_write(broken.clone(), keyed, &db, 0, tx).await;
+        let got = super::run_per_row_write(broken.clone(), keyed, false, &db, 0, tx).await;
         let e = got.expect_err("an unrunnable recheck wrote by key");
         assert!(e.contains("could not be rechecked"), "{e}");
         db.abort_transaction(tx);
         // The write's own failure is reported as itself.
         let tx = db.transactions.begin();
         let failing = "UPDATE rr SET v = 500 WHERE id = 1".to_string();
-        let got = super::run_per_row_write(broken.replace("v = 7", "v = 500"), failing, &db, 0, tx).await;
+        let got = super::run_per_row_write(broken.replace("v = 7", "v = 500"), failing, false, &db, 0, tx).await;
         let response = got.expect("the write's own error is a response, not the recheck's");
         assert_eq!(response.first(), Some(&3u8));
         assert!(String::from_utf8_lossy(&response[1..]).to_lowercase().contains("check"), "{:?}", String::from_utf8_lossy(&response));
