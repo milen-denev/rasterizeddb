@@ -21,6 +21,12 @@ SHOW QUERIES [n]             -- the last n statements, newest first
 SHOW QUERY STATS             -- a row per statement shape, with its totals
 RESET QUERY STATS            -- forget both
 
+SHOW DATABASE QUOTA          -- what the database holds, and its limit if it has one
+SHOW CLUSTER MARKS           -- named points in the backup archive
+SHOW SHARD CLOCK             -- a shard's commit timestamps
+SHOW SHARD MEMBERS           -- a shard's Raft group
+SHOW SHARD SPLIT             -- a clone split under way
+
 SHOW BACKUP STATUS           -- can this server back up, where to, and is it working
 SHOW REPLICATION STATS       -- node state and counters, as rows
 SHOW REPLICATION PEER STATUS -- a row per peer
@@ -280,6 +286,29 @@ fails.
 All of it describes this process. After a restart every attempt reads `none`
 until the first one runs. The catalogue rows above still say what was last
 achieved.
+
+## `SHOW DATABASE QUOTA` (1.2.10)
+
+One row for the session's database, measured when asked: `database`,
+`used_bytes`, `limit_bytes` (NULL without a limit), `state` (`ok`, `full` or
+`unlimited`) and `refused_writes`, counted since the server started. A
+process administrator also gets a row for every other limited database, as last
+measured.
+
+The limit is the tenant's: `CREATE TENANT … LIMITS (storage = '20GB')`, or
+`limit <database> max_bytes <n>` in the enterprise configuration. What counts
+is what `pg_database_size` reports, indexes and dead rows included, and not the
+write-ahead log. At the limit, INSERT, UPDATE, COPY FROM, CREATE TABLE, CREATE
+INDEX and ADD COLUMN fail with `53100`; reads, DELETE, TRUNCATE, DROP and
+VACUUM go on. Sizes are measured about once a second, so a tenant can pass its
+limit by what it writes in that time, or in one statement. On a sharded cluster
+the limit holds on each shard. Tables on a key/value store and the broker's own
+storage are not counted.
+
+`--tenant-quotas off` turns measuring and refusing off. `/metrics` has
+`rdb_database_quota_bytes`, `rdb_database_quota_used_bytes` and
+`rdb_database_quota_refusals_total` per limited database, and `SHOW TENANTS`
+has `used_bytes` and `over_quota`.
 
 ## `SHOW REPLICATION STATS` and `SHOW REPLICATION PEER STATUS`
 

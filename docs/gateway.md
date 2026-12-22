@@ -47,6 +47,8 @@ the file. A dash in a key means the same as an underscore.
 | `large_message_wait_secs` | 30 | How long a large message waits for `large_message_memory` before it fails. Its client is not read from meanwhile. 0 refuses at once. |
 | `shard_compression` | `off` | `zstd` or `zstd:LEVEL` (-7 to 22): after Hello each link to a shard asks it to compress (rshard `Compression`, 0x14), and from then on frames of at least `shard_compression_min_bytes` go compressed both ways, each only when that makes it smaller. A shard too old to know the request leaves that link uncompressed (logged). Worth it on links between machines: fan-out rows, partials and RETURNING rows compress well; on one host it costs CPU for nothing. `SHOW GATEWAY` reports it, with `shard_frames_compressed_in`/`_out` and `shard_compression_saved_bytes`. Built with the default `shard_compression` feature. The enterprise gateway's API sets a shard's own level over this one (`PUT /v1/shards/{id}/compression`, 1 to 19 or off): each link asks its shard again at its next call, on the live connection. |
 | `shard_compression_min_bytes` | 1024 | Frames shorter than this are sent as they are. |
+| `consistent_fanout_mode` | `barrier` | What `SET rdb.consistent_fanout = on` means: `barrier` or `hlc` (below). |
+| `commit_clock` | `on` | A two-phase commit gets one timestamp on all its shards. With a shard older than 1.2.10 in it, the transaction commits without one; while many such commits run, `off` spares that shard the prepare of parts that only read. |
 | `gather_max_bytes` | 256 MiB | A fan-out's gathered result. Past it the statement fails with `54000`; it is never truncated. |
 | `template_cache_per_core`, `template_cache_shared` | 4096, 65536 | Sizes of the route-template caches. |
 | `auth_cache_secs` | `60` | How long role keys fetched from the home shard are cached. |
@@ -274,11 +276,32 @@ parts are combined depends on the merge the shard asked for:
 | TopN | A k-way merge by sort keys the shards computed, then `OFFSET`/`LIMIT` applied. |
 | Coordinator | Sent to the home shard, which gathers the parts and merges them with the engine's own aggregation code. |
 
-Each shard reads at its own snapshot, so one fan-out does not see a single
-consistent cut of the cluster:
+Each shard reads at its own snapshot by default, so one fan-out does not see a
+single consistent cut of the cluster:
 - Transactions that commit at the same time on different shards may appear
   in any combination.
-- Every transaction is still seen whole, because none spans shards.
+- A transaction over several shards (`two_phase = on`) can be seen on one of
+  them and not yet on another.
+
+`SET rdb.consistent_fanout` makes a session's fan-outs read the cluster at one
+point:
+
+| Value | How |
+|---|---|
+| `off` (default) | Each shard at its own snapshot. |
+| `barrier` | Commit decisions wait on the anchor shard while the snapshots are taken. |
+| `hlc` | Every shard reads at one timestamp of the shards' clocks. No commit waits; the read costs one more round to the shards, and waits up to 2 s for a transaction prepared there. Needs 1.2.10 shards with `--commit-timestamps` on (the default for a shard without a Raft group). |
+| `on` | The gateway's `consistent_fanout_mode`. |
+
+- A read that cannot get its point fails with `40001` and can be tried again.
+- `hlc` also covers a block opened with the simple query
+  `BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY`: all its statements read
+  at the same timestamp. A block opened by a prepared `BEGIN`, or made
+  read-only by a later `SET TRANSACTION`, is not covered.
+- A gathered or broadcast join in autocommit still reads each shard at its own
+  snapshot; run it in such a block.
+- Two transactions that each touched one shard only are not ordered by either
+  mode while the snapshot is being taken (sharding.md §9.7).
 
 Other rules:
 - Fan-out is refused inside a transaction block, and for pinned roles.

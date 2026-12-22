@@ -1,5 +1,22 @@
 # Releases
 
+## 1.2.10 (not released)
+
+### Sharded clusters
+
+- **A whole cluster is backed up and restored at one point.** `rdb-shard backup --mark NAME` names one point in every shard's S3 archive, and `rdb-shard restore --mark NAME` checks the archives and prints how to restore every shard to it (`--restore-at-mark`). A transaction over several shards is in the restore on all of them or on none. On any server with backups: `CLUSTER BACKUP MARK 'name'`, `CLUSTER BACKUP DROP MARK 'name'`, `SHOW CLUSTER MARKS`. A mark keeps what it needs in the archive until it is dropped. Do not let an older server archive to a prefix with marks: it drops them ([docs/s3-backup.md](docs/s3-backup.md) §8.1).
+- **Commits have timestamps from a hybrid logical clock**, and a transaction over several shards has one on all of them. `SET rdb.consistent_fanout = hlc` reads every shard at one timestamp without holding up commits; the commit barrier stays the default (`= on`, `= barrier`, gateway key `consistent_fanout_mode`). Switches: `--commit-timestamps auto|on|off` on a shard (`auto`: on unless it runs a Raft group), `commit_clock` in the gateway.
+- **The leader of a replicated shard answers reads under a lease**, without asking the other members each time. `--raft-reads lease|quorum|leader`, `--raft-clock-drift PERCENT` (default 5). A leader checked nothing before (`leader`), so one cut off from its group could answer from an old state for a moment. Use `quorum` on virtual machines that are paused or moved with their clock stopped.
+- **A shard can be split by cloning it**: `rdb-shard split --clone` copies the hot shard as a Raft replica that becomes the new shard at one entry of the log. The moved half takes no writes for a few seconds, whatever the size. Every member must run 1.2.10. New statements: `SHOW SHARD MEMBERS`, `SHOW SHARD SPLIT`, `SHARD MEMBER ADD|PROMOTE|REMOVE|ADDRESS`; new flags `--raft-join`, `--raft-clone`.
+
+### Tenants
+
+- **A tenant's storage limit is enforced.** A database at its limit (`CREATE TENANT … LIMITS (storage = '20GB')`, enterprise) has its writes refused with `53100`; reads, `DELETE`, `TRUNCATE`, `DROP` and `VACUUM` go on. **Limits that were set before were not enforced until now: check `SHOW TENANTS` (`used_bytes`, `over_quota`) before updating.** `SHOW DATABASE QUOTA` answers for one database. `--tenant-quotas off` turns it off.
+
+### Updating a replicated shard
+
+- Members of 1.2.9 and 1.2.10 work in one group. Three things need every member on 1.2.10 first, because an older member halts at their log entries: `--commit-timestamps on`, `rdb-shard split --clone`, and any `SHARD` statement that changes a shard's state (`MAP INSTALL`, `FENCE`, `TAKE`, `GIVE`, `REFERENCE TABLE`), which moves use and which now reaches every member through the log.
+
 ## 1.2.9 (not released)
 
 ### Wrong answers and rows, now right
