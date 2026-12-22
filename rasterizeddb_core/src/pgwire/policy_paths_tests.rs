@@ -632,4 +632,7 @@ async fn a_checked_write_to_one_partition_asks_the_parents_privilege() {
     act_as(&mut s, Some("ra"));
     let e = refused(&db, &mut s, "INSERT INTO trg VALUES (1, 1, '2026-05-01')").await;
     assert!(e.contains("permission denied for table secret"), "{e}");
+    // Nor does the parent's privilege cover what the statement itself reads.
+    let e = refused(&db, &mut s, "UPDATE trg SET org = (SELECT id FROM secret) WHERE id = 1 AND at = '2026-05-01'").await;
+    assert!(e.contains("permission denied for table secret"), "{e}");
 }
