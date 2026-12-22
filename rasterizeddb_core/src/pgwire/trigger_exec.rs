@@ -285,6 +285,14 @@ pub(super) fn literal(value: &Option<String>, cast: Option<&str>) -> String {
     }
 }
 
+/// Whether a row's column `kept` is the one a trigger function writes as
+/// `written`: the table keeps a space in a name its own way
+/// (`sql_scan::SPACE_IN_NAME`), and a body is read as its author wrote it.
+fn same_column(kept: &str, written: &str) -> bool {
+    use crate::core::sql_scan::shown_spaces;
+    kept.eq_ignore_ascii_case(written) || shown_spaces(kept).eq_ignore_ascii_case(&shown_spaces(written))
+}
+
 /// What a trigger function sees, besides its variables.
 struct Context<'a> {
     trigger: &'a TriggerDef,
@@ -317,14 +325,14 @@ fn substitute(
         // `OLD` in an INSERT trigger and `NEW` in a DELETE one are NULL
         // records (PostgreSQL 11 on): a field of one reads NULL.
         let Some(row) = row else {
-            return Ok(literal(&None, field(ctx.fields, column).and_then(cast_of)));
+            let f = ctx.fields.iter().find(|f| !f.is_deleted && same_column(&f.name, column));
+            return Ok(literal(&None, f.and_then(cast_of)));
         };
-        let _ = which;
-        let (_, value) = row
+        let (name, value) = row
             .iter()
-            .find(|(name, _)| name.eq_ignore_ascii_case(column))
+            .find(|(name, _)| same_column(name, column))
             .ok_or_else(|| ("42703".to_string(), format!("record \"{which}\" has no field \"{column}\"")))?;
-        Ok(literal(value, field(ctx.fields, column).and_then(cast_of)))
+        Ok(literal(value, field(ctx.fields, name).and_then(cast_of)))
     };
     while i < bytes.len() {
         let b = bytes[i];
@@ -656,7 +664,7 @@ async fn run_statements(
                     let Some(row) = new.as_mut() else {
                         return Ok(Err(failure(format!("record \"NEW\" is not assigned in a {} trigger", ctx.event.word()))));
                     };
-                    match row.iter_mut().find(|(name, _)| name.eq_ignore_ascii_case(column)) {
+                    match row.iter_mut().find(|(name, _)| same_column(name, column)) {
                         Some(cell) => cell.1 = value,
                         None => return Ok(Err(("42703".into(), format!("record \"NEW\" has no field \"{column}\"")))),
                     }
@@ -1399,8 +1407,9 @@ fn javascript_row(row: &Values, fields: &[crate::core::row::schema::SchemaField]
     use serde_json::Value as J;
     let mut object = serde_json::Map::with_capacity(row.len());
     for (name, value) in row {
+        let member = crate::core::sql_scan::shown_spaces(name).into_owned();
         let Some(text) = value else {
-            object.insert(name.clone(), J::Null);
+            object.insert(member, J::Null);
             continue;
         };
         let string = || J::String(text.clone());
@@ -1421,7 +1430,7 @@ fn javascript_row(row: &Values, fields: &[crate::core::row::schema::SchemaField]
             Some((DbType::JSONB, _)) | Some((DbType::STRING, true)) => serde_json::from_str(text).unwrap_or_else(|_| string()),
             _ => string(),
         };
-        object.insert(name.clone(), json);
+        object.insert(member, json);
     }
     J::Object(object).to_string()
 }
@@ -1469,7 +1478,7 @@ fn fire_javascript(
         ));
     };
     for (name, value) in &mut row {
-        let Some(member) = object.get(name.as_str()) else {
+        let Some(member) = object.get(crate::core::sql_scan::shown_spaces(name).as_ref()) else {
             continue;
         };
         *value = match member {

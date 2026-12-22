@@ -648,7 +648,8 @@ async fn run_call(database: &Arc<Database>, state: &mut SessionState, args: &str
     // With no block and no statement for a local one to last in, it is
     // still what the call answers.
     let lasts = !local || state.keeps_local(&key);
-    let now = if lasts { show_parameter(state, &key).or(value) } else { value };
+    // (A NULL is the setting's default, which is what is shown.)
+    let now = if lasts || value.is_none() { show_parameter(state, &key).or(value) } else { value };
     Ok(Ok(format!("'{}'::text", now.unwrap_or_default().replace('\'', "''"))))
 }
 

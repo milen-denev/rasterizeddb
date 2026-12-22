@@ -64,6 +64,7 @@ async fn set_config_takes_parameters_and_expressions() {
     assert_eq!(rows(&c, "SELECT set_config('app.org', '9', true), current_setting('app.org')").await, "9|9");
     assert_eq!(rows(&c, "SELECT set_config('statement_timeout', '5000', true)").await, "5s");
     assert_eq!(rows(&c, "SELECT set_config('app.org', NULL, false)").await, "");
+    assert_eq!(rows(&c, "SELECT set_config('timezone', NULL, true)").await, "UTC");
     assert_eq!(refused(&c, "SELECT set_config(NULL, 'x', false)").await, "22004");
 }
 

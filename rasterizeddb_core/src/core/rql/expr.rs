@@ -3461,6 +3461,11 @@ fn split_on_keyword(text: &str, keyword: &str) -> Option<Vec<String>> {
     // split there, `x BETWEEN 1 AND 5` became `x BETWEEN 1` and `5`.
     let mut owed = 0usize;
     while let Some(at) = find_keyword(text, keyword, search) {
+        // Nor is one inside a `CASE … END`.
+        if crate::core::rql::join::in_a_case(text, at) {
+            search = at + keyword.len();
+            continue;
+        }
         if keyword == "AND" && count_keyword(&text[start..at], "BETWEEN") > owed {
             owed += 1;
             search = at + keyword.len();

@@ -1210,7 +1210,7 @@ fn batched_body(body: &str, alias: &str, column: &str, constants: &[String], cap
     let mut sql = format!(
         "SELECT {list}, {qualifier}.{inner_column}::text AS __lat_bk {} WHERE {}",
         body[from..from_end].trim(),
-        terms.join(" AND ")
+        crate::core::rql::join::all_of(&terms)
     );
     if !order.is_empty() {
         sql.push(' ');
@@ -1350,7 +1350,7 @@ fn grouped_body(
     let mut sql = format!("SELECT {list}, {} {}", keys.join(", "), body[from..from_end].trim());
     if !keep.is_empty() {
         sql.push_str(" WHERE ");
-        sql.push_str(&keep.join(" AND "));
+        sql.push_str(&crate::core::rql::join::all_of(&keep));
     }
     sql.push_str(" GROUP BY ");
     sql.push_str(&group.join(", "));

@@ -1051,7 +1051,7 @@ pub fn exists_to_in_pinned(
             relation_text,
             inner_column,
             pin_term,
-            rest.join(" AND "),
+            crate::core::rql::join::all_of(&rest),
             one_row
         )
     };
@@ -1323,7 +1323,7 @@ fn exists_parts(
             "SELECT {} FROM {} WHERE {}",
             projection,
             relation_text,
-            rest.join(" AND ")
+            crate::core::rql::join::all_of(&rest)
         )
     };
 
@@ -1698,7 +1698,7 @@ pub(crate) fn hoist_outer_on_terms(inner: &str) -> String {
         if moved.is_empty() {
             continue;
         }
-        let new_cond = if kept.is_empty() { "TRUE".to_string() } else { kept.join(" AND ") };
+        let new_cond = if kept.is_empty() { "TRUE".to_string() } else { crate::core::rql::join::all_of(&kept) };
         edits.push((cond_start, cond_end, format!(" {} ", new_cond)));
         hoisted.extend(moved);
     }
@@ -1710,7 +1710,7 @@ pub(crate) fn hoist_outer_on_terms(inner: &str) -> String {
         relation.replace_range(start..end, &replacement);
     }
     let rest = &after_from[rel_len..];
-    let moved = hoisted.join(" AND ");
+    let moved = hoisted.iter().map(|t| crate::core::rql::join::bracketed(t)).collect::<Vec<_>>().join(" AND ");
     let tail = match find_keyword(rest, "WHERE", 0) {
         Some(0) => {
             let body = &rest["WHERE".len()..];

@@ -9428,6 +9428,13 @@ fn split_correlated_terms(
 
         // Only `(SELECT …) <op> <literal>` is handled. Anything else is
         // refused rather than approximated.
+        if open != 0 || crate::core::rql::join::is_disjunction(trimmed) {
+            return Err(format!(
+                "a correlated subquery must be a condition of its own beside the others, joined by AND, as in \
+                 `(SELECT COUNT(*) …) = 1`; got '{}'",
+                trimmed
+            ));
+        }
         let rest = trimmed[close + 1..].trim();
         let mut op_len = 0usize;
         for candidate in ["<=", ">=", "<>", "!=", "=", "<", ">"] {

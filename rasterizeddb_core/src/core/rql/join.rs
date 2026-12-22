@@ -4306,6 +4306,7 @@ fn split_top_level_or(text: &str) -> Vec<String> {
     let bytes = text.as_bytes();
     let mut out = Vec::new();
     let (mut start, mut depth, mut i) = (0usize, 0usize, 0usize);
+    let mut cases = 0usize;
     let mut quote: Option<u8> = None;
     while i < bytes.len() {
         let c = bytes[i];
@@ -4320,7 +4321,10 @@ fn split_top_level_or(text: &str) -> Vec<String> {
             b'\'' | b'"' => quote = Some(c),
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
+            b'c' | b'C' if word_at(bytes, i, b"CASE") => cases += 1,
+            b'e' | b'E' if cases > 0 && word_at(bytes, i, b"END") => cases -= 1,
             _ if depth == 0
+                && cases == 0
                 && c.is_ascii_whitespace()
                 && bytes.get(i + 1..i + 3).is_some_and(|w| w.eq_ignore_ascii_case(b"OR"))
                 && bytes.get(i + 3).is_some_and(|b| b.is_ascii_whitespace()) =>
@@ -4465,9 +4469,89 @@ fn implied_by_disjuncts(
     out
 }
 
-/// Splits a `WHERE` clause into top-level `AND` conjuncts, respecting quotes and
-/// parentheses.
+/// Whether the word at byte `i` of `bytes`, where one may begin, is `word`:
+/// a word of its own, not a part of a name nor a column of that name
+/// (`t.or`).
+fn word_at(bytes: &[u8], i: usize, word: &[u8]) -> bool {
+    let of_a_name = |b: &u8| b.is_ascii_alphanumeric() || *b == b'_' || !b.is_ascii();
+    bytes.get(i..i + word.len()).is_some_and(|w| w.eq_ignore_ascii_case(word))
+        && !(i > 0 && (of_a_name(&bytes[i - 1]) || bytes[i - 1] == b'.'))
+        && !bytes.get(i + word.len()).is_some_and(of_a_name)
+}
+
+/// Whether `condition` is an `OR` as a whole: it has one outside quotes,
+/// parentheses and `CASE … END`.
+pub(crate) fn is_disjunction(condition: &str) -> bool {
+    let bytes = condition.as_bytes();
+    let (mut depth, mut cases) = (0usize, 0usize);
+    let mut quote: Option<u8> = None;
+    for (i, &c) in bytes.iter().enumerate() {
+        match (quote, c) {
+            (Some(q), _) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            (None, b'\'' | b'"') => quote = Some(c),
+            (None, b'(') => depth += 1,
+            (None, b')') => depth = depth.saturating_sub(1),
+            (None, b'c' | b'C') if word_at(bytes, i, b"CASE") => cases += 1,
+            (None, b'e' | b'E') if cases > 0 && word_at(bytes, i, b"END") => cases -= 1,
+            (None, b'o' | b'O') if depth == 0 && cases == 0 && word_at(bytes, i, b"OR") => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether byte `at` of `text` is inside a `CASE … END`.
+pub(crate) fn in_a_case(text: &str, at: usize) -> bool {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(text, b"CASE") {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let mut cases = 0usize;
+    let mut quote: Option<u8> = None;
+    for (i, &c) in bytes.iter().enumerate().take(at) {
+        match (quote, c) {
+            (Some(q), _) => {
+                if c == q {
+                    quote = None;
+                }
+            }
+            (None, b'\'' | b'"') => quote = Some(c),
+            (None, b'c' | b'C') if word_at(bytes, i, b"CASE") => cases += 1,
+            (None, b'e' | b'E') if cases > 0 && word_at(bytes, i, b"END") => cases -= 1,
+            _ => {}
+        }
+    }
+    cases > 0
+}
+
+/// `term` as it stands beside an `AND`: an `OR` in parentheses.
+pub(crate) fn bracketed(term: &str) -> String {
+    if is_disjunction(term) { format!("({term})") } else { term.to_string() }
+}
+
+/// `terms`, all of them required, as one condition. Written with a bare
+/// `AND` between them, `ON a OR b` beside `WHERE c` was `a OR (b AND c)`.
+pub(crate) fn all_of(terms: &[String]) -> String {
+    match terms {
+        [only] => only.clone(),
+        _ => terms.iter().map(|t| bracketed(t)).collect::<Vec<_>>().join(" AND "),
+    }
+}
+
+/// Splits a `WHERE` clause into top-level `AND` conjuncts, respecting quotes,
+/// parentheses and `CASE … END`.
+///
+/// A top-level `OR` makes the whole clause one conjunct: `AND` binds tighter,
+/// so `a OR b AND c` is `a OR (b AND c)`. Cut at the `AND`, it was read as
+/// `(a OR b) AND c`, and a join lost the rows `a` alone lets in.
 pub fn split_conjuncts(where_clause: &str) -> Vec<String> {
+    if is_disjunction(where_clause) {
+        return vec![where_clause.trim().to_string()];
+    }
     let bytes = where_clause.as_bytes();
     let upper = where_clause.to_ascii_uppercase();
     let mut out = Vec::new();
@@ -4477,6 +4561,8 @@ pub fn split_conjuncts(where_clause: &str) -> Vec<String> {
     let mut quote: Option<u8> = None;
     // A `BETWEEN` at the top level is waiting for the `AND` of its bounds.
     let mut between = false;
+    // How many `CASE`s are open: an `AND` in one is its own.
+    let mut cases = 0usize;
 
     while i < bytes.len() {
         let c = bytes[i];
@@ -4500,6 +4586,15 @@ pub fn split_conjuncts(where_clause: &str) -> Vec<String> {
                     depth = depth.saturating_sub(1);
                     i += 1;
                 }
+                b'c' | b'C' if word_at(bytes, i, b"CASE") => {
+                    cases += 1;
+                    i += 4;
+                }
+                b'e' | b'E' if cases > 0 && word_at(bytes, i, b"END") => {
+                    cases -= 1;
+                    i += 3;
+                }
+                _ if cases > 0 => i += 1,
                 // `x BETWEEN a AND b`: the `AND` after a `BETWEEN` joins its
                 // bounds, not two conjuncts. Split there, `p.qty BETWEEN 1 AND
                 // 2` over a join was two terms, `p.qty BETWEEN 1` and `2`, and
@@ -5693,7 +5788,7 @@ pub fn plan(
         let predicate = if predicates[i].is_empty() {
             String::new()
         } else {
-            let joined = predicates[i].join(" AND ");
+            let joined = all_of(&predicates[i]);
             // The relation's scan reads this, as a single table's scan reads
             // its `WHERE`, so it gets the scan's rewrite: the operands only
             // the evaluator computes are lifted. Without it a cast on a
@@ -5708,7 +5803,7 @@ pub fn plan(
         let match_condition = if match_terms[i].is_empty() {
             None
         } else {
-            let written = match_terms[i].join(" AND ");
+            let written = all_of(&match_terms[i]);
             let mut text = written.clone();
             let mut fields: Vec<&SchemaField> = schemas[i].iter().collect();
             // Longest first, so `b.ab` is not partly rewritten by `b.a`.
@@ -6413,7 +6508,7 @@ fn build_post_join_filter(
         }
     }
 
-    let where_clause = tokenizer_terms.join(" AND ");
+    let where_clause = all_of(&tokenizer_terms);
     Ok(PostJoinFilter {
         schema,
         where_clause,
@@ -8712,6 +8807,26 @@ mod constant_term_tests {
         assert_eq!(split("t.between = 1 AND b = 2"), vec!["t.between = 1", "b = 2"]);
         assert_eq!(split("s = 'between' AND b = 2"), vec!["s = 'between'", "b = 2"]);
         assert_eq!(split("(a BETWEEN 1 AND 2) AND b = 2"), vec!["(a BETWEEN 1 AND 2)", "b = 2"]);
+    }
+
+    /// `AND` binds tighter than `OR`, a `CASE` keeps its own of both, and an
+    /// `OR` put beside another condition is in parentheses.
+    #[test]
+    fn a_top_level_or_is_one_conjunct() {
+        use crate::core::rql::join::{all_of, is_disjunction};
+        let split = |text: &str| crate::core::rql::join::split_conjuncts(text);
+        for whole in ["a = 1 OR b = 2 AND c = 3", "a = 1 and b = 2\nor c = 3", "(a = 1) OR(b = 2) AND c = 3", "a BETWEEN 1 AND 2 OR b = 1 AND c = 2"] {
+            assert_eq!(split(whole), vec![whole]);
+            assert!(is_disjunction(whole));
+        }
+        assert_eq!(split("(a = 1 OR b = 2) AND c = 3"), vec!["(a = 1 OR b = 2)", "c = 3"]);
+        assert_eq!(split("s = 'x or y' AND t.or = 1 AND \"or\" = 2 AND major = 3"), vec!["s = 'x or y'", "t.or = 1", "\"or\" = 2", "major = 3"]);
+        let case = "CASE WHEN a = 1 AND b = 2 OR c = 3 THEN CASE WHEN d AND e THEN 1 END ELSE 0 END = 1";
+        assert_eq!(split(&format!("{case} AND x.end = 2 AND f = 3")), vec![case, "x.end = 2", "f = 3"]);
+        assert_eq!(split("é = 'ü' AND b = 2"), vec!["é = 'ü'", "b = 2"]);
+        let terms = ["a OR b".to_string(), "c".to_string(), format!("{case}")];
+        assert_eq!(all_of(&terms), format!("(a OR b) AND c AND {case}"));
+        assert_eq!(all_of(&terms[..1]), "a OR b");
     }
 
     /// A term of pure literals is constant even when the operator joining them

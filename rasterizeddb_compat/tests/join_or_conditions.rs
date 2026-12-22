@@ -109,3 +109,113 @@ async fn a_full_join_on_an_or_condition_keeps_both_sides() {
         vec!["1|1", "1|2", "2|1", "3|5", "4|NULL", "NULL|6"]
     );
 }
+
+/// `AND` binds tighter than `OR` in a join as anywhere. `WHERE a OR b AND c`
+/// over a join was read as `(a OR b) AND c`, `ON a OR b WHERE c` as `a OR
+/// (b AND c)`, and an `AND` inside a `CASE` cut it in two: rows were missing,
+/// or too many. The answers are PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread")]
+async fn and_binds_tighter_than_or_in_a_join() {
+    let server = TestServer::start().await.expect("server should start");
+    let pool = server.connect_sqlx().await.expect("should connect");
+    let setup = [
+        "CREATE TABLE o (id INT PRIMARY KEY, x INT, t TEXT)",
+        "INSERT INTO o VALUES (1, 1, 'q'), (2, 2, 'z')",
+        "CREATE TABLE d (id INT PRIMARY KEY, a INT, b INT, s TEXT)",
+        "INSERT INTO d VALUES (1, 1, 0, 'q'), (2, 9, 1, 'z'), (3, 2, 0, 'z'), (4, 9, 1, 'q')",
+        "CREATE TABLE e (id INT PRIMARY KEY, d INT)",
+        "INSERT INTO e VALUES (1, 1), (2, 2), (3, 3), (4, 4)",
+    ];
+    for sql in setup {
+        sqlx::raw_sql(sql).execute(&pool).await.expect(sql);
+    }
+    let cases: &[(&str, &[&str])] = &[
+        ("select d.id, o.id from d, o where d.b = 1 or d.a = 1 and d.s = 'q' order by 1,2", &["1|1", "1|2", "2|1", "2|2", "4|1", "4|2"]),
+        ("select d.id, o.id from d join o on o.id = 1 where d.b = 1 or d.a = 1 and d.s = 'q' order by 1,2", &["1|1", "2|1", "4|1"]),
+        ("select d.id, o.id from d join o on d.b = 1 or d.a = 1 where d.s = 'z' order by 1,2", &["2|1", "2|2"]),
+        ("select d.id, o.id from d left join o on o.id = d.a and (o.x = 1 or o.x = 2 and d.s = 'z') order by 1,2", &["1|1", "2|NULL", "3|2", "4|NULL"]),
+        ("select d.id, o.id from d left join o on o.id = d.a and o.x = 1 or o.x = 2 and d.s = 'z' order by 1,2", &["1|1", "2|2", "3|2", "4|NULL"]),
+        ("select d.id from d, o where d.a = o.id and d.s = 'q' or d.b = 1 and o.id = 1 order by 1", &["1", "2", "4"]),
+        ("select d.id from d, o where d.s = 'q' and d.b = 1 or d.a = o.id order by 1", &["1", "3", "4", "4"]),
+        ("select d.id from d, o where not d.b = 1 and o.id = d.a or d.b between 1 and 1 and o.id = 2 order by 1", &["1", "2", "3", "4"]),
+        ("select id from d where a in (select id from o) or b = 1 and s = 'z' order by 1", &["1", "2", "3"]),
+        ("select id from d where b = 1 and s = 'z' or a in (select id from o) order by 1", &["1", "2", "3"]),
+        ("select id from d where exists (select 1 from o where o.id = d.a or d.b = 1 and d.s = 'z') order by 1", &["1", "2", "3"]),
+        ("select id from d where exists (select 1 from o where o.id = d.a and o.x = 1 or o.x = 2 and d.s = 'z') order by 1", &["1", "2", "3"]),
+        ("select id from d where exists (select 1 from o where o.id = d.a) or b = 1 and s = 'z' order by 1", &["1", "2", "3"]),
+        ("select id from d where s = 'q' and b = 1 or not exists (select 1 from o where o.id = d.a) and s = 'z' order by 1", &["2", "4"]),
+        ("select id, (select max(x) from o where o.id = d.a or o.id = 2 and d.b = 1) from d order by 1", &["1|1", "2|2", "3|2", "4|2"]),
+        ("select id from d where a = (select max(id) from o where o.id = d.a or o.id = 2 and d.b = 1) order by 1", &["1", "3"]),
+        ("select id from (select id, a, b, s from d) q where a = 1 or b = 1 and s = 'z' order by 1", &["1", "2"]),
+        ("select q.id from (select id, a, b, s from d) q join o on true where q.a = o.id or q.b = 1 and q.s = 'z' order by 1", &["1", "2", "2", "3"]),
+        ("select q.id, n from (select a id, count(*) n from d group by a) q where id = 1 or id = 9 and n = 2 order by 1", &["1|1", "9|2"]),
+        ("select d.id, l.x from d, lateral (select x from o where o.id = d.a or d.b = 1 and o.x = 2) l order by 1,2", &["1|1", "2|2", "3|2", "4|2"]),
+        ("select d.id from d, o where case when d.b = 1 or d.a = 1 and d.s = 'q' then o.id else 0 end = 1 order by 1", &["1", "2", "4"]),
+        ("select d.id from d, o where case when d.b = 1 and d.s = 'z' then o.id else 0 end = 1 and o.x = 1 order by 1", &["2"]),
+        ("select d.s, count(*) from d, o where d.a = o.id or d.b = 1 and d.s = 'z' group by d.s order by 1", &["q|1", "z|3"]),
+        ("select d.s, count(*) from d join o on o.id = d.a or d.b = 1 and o.id = 2 group by d.s order by 1", &["q|2", "z|2"]),
+        ("select d.id, row_number() over (order by d.id) from d, o where o.id = d.a or d.b = 1 and d.s = 'z' order by 1", &["1|1", "2|2", "2|3", "3|4"]),
+        ("select d.id, o.id from d join o on o.id = d.a or d.b = 1 where d.s = 'z' order by 1,2", &["2|1", "2|2", "3|2"]),
+        ("select d.id, o.id from d join o on d.a = 1 or d.b = 1 where d.s = 'z' or o.x = 2 order by 1,2", &["1|2", "2|1", "2|2", "4|2"]),
+        ("select d.id, o.id from d join o on o.x = 1 or o.x = 5 where o.t = 'z' or d.b = 1 order by 1,2", &["2|1", "4|1"]),
+        ("select d.id, o.id, e.id from d join e on e.d = d.id join o on o.x = 1 or d.b = 1 where e.id = 1 or e.id = 2 order by 1,2,3", &["1|1|1", "2|1|2", "2|2|2"]),
+        ("select d.id, o.id from d left join o on o.x = 1 or o.x = 2 where d.b = 1 or d.a = 1 order by 1,2", &["1|1", "1|2", "2|1", "2|2", "4|1", "4|2"]),
+        ("select d.id, o.id from d left join o on o.id = d.a or o.x = 2 and d.b = 1 where d.s = 'z' order by 1,2", &["2|2", "3|2"]),
+        ("select d.id, o.id from d right join o on o.id = d.a or d.b = 1 and o.x = 2 order by 2,1", &["1|1", "2|2", "3|2", "4|2"]),
+        ("select d.id, o.id from d full join o on o.id = d.a where d.b = 1 or o.x = 1 and d.s = 'q' order by 1,2", &["1|1", "2|NULL", "4|NULL"]),
+        ("select id from d where exists (select 1 from o where o.id = d.a or o.x = 9) order by 1", &["1", "3"]),
+        ("select id from d where exists (select 1 from o join e on e.id = o.id or e.id = 4 where o.id = d.a) order by 1", &["1", "3"]),
+        ("select id from d where exists (select 1 from o join e on e.d = d.id or e.id = 9 where o.id = d.a or o.x = 2) order by 1", &["1", "2", "3", "4"]),
+        ("select id from d where not exists (select 1 from o join e on e.d = d.id or e.id = 9 where o.id = d.a and o.x = 1) order by 1", &["2", "3", "4"]),
+        ("select id from d where not exists (select 1 from o where o.id = d.a and o.x = 1 or o.x = 2 and d.s = 'z') order by 1", &["4"]),
+        ("select id from d where a in (select o.id from o join e on e.id = 1 or e.id = d.id where o.x = 1 or o.x = 2) order by 1", &["1", "3"]),
+        ("select id from d where a not in (select o.id from o where o.x = d.b or o.t = d.s and o.x = 1) order by 1", &["2", "3", "4"]),
+        ("select id, (select count(*) from o where o.t = d.s or d.b = 1) from d order by 1", &["1|1", "2|2", "3|1", "4|2"]),
+        ("select id, (select count(*) from o where o.t = d.s and o.x = 1 or d.b = 1 and o.x = 2) from d order by 1", &["1|1", "2|1", "3|0", "4|2"]),
+        ("select d.id, l.n from d, lateral (select count(*) n from o where o.id = d.a or d.b = 1) l order by 1", &["1|1", "2|2", "3|1", "4|2"]),
+        ("select d.id, l.n from d left join lateral (select count(*) n from o where o.id = d.a and o.x = 1 or d.b = 1 and o.x = 2) l on true order by 1", &["1|1", "2|1", "3|0", "4|1"]),
+        ("select d.id, l.id from d cross join lateral (select o.id from o where o.t = d.s or d.b = 1 and o.x = 1 order by o.id limit 1) l where d.b = 1 or d.a = 1 and d.s = 'q' order by 1", &["1|1", "2|1", "4|1"]),
+        ("select * from (select a, count(*) n from d group by a) q join o on o.id = q.a or q.n = 2 and o.x = 1 order by 1,3", &["1|1|1|1|q", "2|1|2|2|z", "9|2|1|1|q"]),
+        ("select * from (select a, count(*) n from d group by a) q, o where q.a = o.id or q.a = 9 and o.x = 1 order by 1,3", &["1|1|1|1|q", "2|1|2|2|z", "9|2|1|1|q"]),
+        ("select q.id from (select d.id, o.x from d join o on o.id = d.a or d.b = 1) q where q.x = 1 or q.x = 2 and q.id > 2 order by 1", &["1", "2", "3", "4", "4"]),
+        ("select id from (select id from d union select id + 10 from d) q where id = 1 or id > 11 and id < 13 order by 1", &["1", "12"]),
+        ("select d.id from d, o where not (d.a = o.id or d.b = 1) and o.x = 1 or d.id = 4 and o.x = 2 order by 1", &["3", "4"]),
+        ("select d.id from d, o where d.a = o.id or d.id between 2 and 4 and o.x between 2 and 9 order by 1", &["1", "2", "3", "4"]),
+        ("select d.id from d, o where d.a = o.id or d.b = 1 and d.s = 'q' order by 1", &["1", "3", "4", "4"]),
+        ("select d.id from d, o where d.s = 'a or b' or d.a = o.id and o.t = ' and ' or d.id = 4 order by 1", &["4", "4"]),
+        ("select d.id from d, o where (d.a = o.id or d.b = 1) and (o.x = 1 or o.x = 2 and d.s = 'z') order by 1", &["1", "2", "2", "3", "4"]),
+        ("select d.id from d, o where ((d.a = o.id and o.x = 1) or (d.a = o.id and o.x = 2)) and d.s = 'z' or d.id = 1 order by 1", &["1", "1", "3"]),
+        ("select d.id from d, o, e where d.a = o.id and e.d = d.id or d.b = 1 and e.id = 1 and o.id = 1 order by 1", &["1", "2", "3", "4"]),
+        ("select d.id from d join e using (id) where d.b = 1 or e.d = 1 and d.s = 'q' order by 1", &["1", "2", "4"]),
+        ("select case when d.b = 1 and o.x = 1 then 'y' else 'n' end from d join o on o.id = 1 where case when d.a = 1 and d.b = 0 then true else d.b = 1 and d.s = 'z' end order by 1", &["n", "y"]),
+        ("select d.id from d join o on case when d.a = 1 or d.b = 1 and d.s = 'z' then 1 else 2 end = o.id order by 1", &["1", "2", "3", "4"]),
+    ];
+    let mut wrong = Vec::new();
+    for (sql, expected) in cases {
+        let answer = sqlx::raw_sql(AssertSqlSafe(sql.to_string())).fetch_all(&pool).await;
+        match answer {
+            Err(e) => wrong.push(format!("{sql}: {e}")),
+            Ok(_) => {
+                let got = rows(&pool, sql).await;
+                if got != *expected {
+                    wrong.push(format!("{sql}: {got:?}, not {expected:?}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+
+    let writes: &[(&str, &[&str])] = &[
+        ("UPDATE d SET b = 5 FROM o WHERE o.id = d.a AND d.s = 'q' OR d.b = 1 AND o.id = 1", &["1|5", "2|5", "3|0", "4|5"]),
+        ("DELETE FROM d USING o WHERE o.id = d.a AND d.s = 'q' OR d.b = 1 AND o.id = 1", &["3|0"]),
+        ("DELETE FROM d WHERE NOT EXISTS (SELECT 1 FROM o WHERE o.id = d.a AND o.x = 1 OR o.x = 2 AND d.s = 'z')", &["1|0", "2|1", "3|0"]),
+    ];
+    for (sql, expected) in writes {
+        sqlx::raw_sql("CREATE TABLE kept AS SELECT * FROM d").execute(&pool).await.expect("kept");
+        sqlx::raw_sql(*sql).execute(&pool).await.expect(sql);
+        assert_eq!(rows(&pool, "SELECT id, b FROM d ORDER BY 1").await, *expected, "{sql}");
+        for undo in ["DELETE FROM d", "INSERT INTO d SELECT * FROM kept", "DROP TABLE kept"] {
+            sqlx::raw_sql(undo).execute(&pool).await.expect(undo);
+        }
+    }
+}

@@ -15146,7 +15146,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     }
     // `cannot_coerce`: a lock call's answer cast to a type it has no cast to
     // (`advisory`).
-    if m.starts_with("cannot cast type void to ") || m.starts_with("cannot cast type boolean to ") {
+    if m.starts_with("cannot cast type void to ")
+        || m.starts_with("cannot cast type boolean to ")
+        || (m.starts_with("cannot cast type ") && m.ends_with(" to boolean"))
+    {
         return "42846";
     }
     // Wrapped by a caller that names the table or partition first.

@@ -234,4 +234,8 @@ async fn a_row_trigger_takes_enum_keys_and_spaced_names() {
     assert_eq!(rows(&c, "INSERT INTO s VALUES (1, 'x') RETURNING *").await, ["1|x"]);
     assert_eq!(rows(&c, "UPDATE s SET \"s p\" = 'y' RETURNING id, \"s p\"").await, ["1|y"]);
     assert_eq!(rows(&c, "SELECT v FROM seen ORDER BY v").await, ["x", "y"]);
+    // And read and assigned before the row is stored.
+    run("CREATE FUNCTION h() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.\"s p\" := NEW.\"s p\" || '!'; RETURN NEW; END $$").await;
+    run("CREATE TRIGGER u BEFORE INSERT OR UPDATE ON s FOR EACH ROW EXECUTE FUNCTION h()").await;
+    assert_eq!(rows(&c, "INSERT INTO s VALUES (2, 'z') RETURNING *").await, ["2|z!"]);
 }

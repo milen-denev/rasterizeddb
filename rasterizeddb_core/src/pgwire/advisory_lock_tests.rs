@@ -340,6 +340,7 @@ async fn a_calls_answer_may_be_cast() {
     for (sql, why) in [
         ("SELECT pg_advisory_lock(7310231)::int", "cannot cast type void to integer"),
         ("SELECT pg_try_advisory_lock(7310231)::bigint", "cannot cast type boolean to bigint"),
+        ("SELECT pg_try_advisory_lock(7310231)::int::bigint::bool", "cannot cast type bigint to boolean"),
         ("SELECT pg_try_advisory_lock(7310231), pg_advisory_lock(7310232)::boolean", "cannot cast type void to boolean"),
     ] {
         let e = send(&db, &mut a, sql).await.expect_err(sql);
