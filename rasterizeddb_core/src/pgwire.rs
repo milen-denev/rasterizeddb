@@ -70,6 +70,8 @@ mod learned_write;
 /// How many prepared writes ran from a learned template (tests read it).
 pub use learned_write::RUNS as LEARNED_WRITE_RUNS;
 #[cfg(test)]
+mod startup_tests;
+#[cfg(test)]
 mod owner_tests;
 #[cfg(test)]
 mod roles_tests;
@@ -2892,6 +2894,10 @@ where
     send_parameter_status(stream, "client_encoding", "UTF8").await?;
     send_parameter_status(stream, "DateStyle", "ISO, MDY").await?;
     send_parameter_status(stream, "standard_conforming_strings", "on").await?;
+    // The binary form of a timestamp is an integer of microseconds. A driver
+    // not told so may read it as a float: pgjdbc did, and every timestamp of
+    // a prepared SELECT was 2000-01-01 from its sixth run on.
+    send_parameter_status(stream, "integer_datetimes", "on").await?;
     send_parameter_status(stream, "TimeZone", "UTC").await?;
     send_backend_key_data(stream, pid, key).await?;
     send_ready_for_query(stream, b'I').await?;
