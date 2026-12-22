@@ -55,6 +55,8 @@ pub const VERSIONS: &[(i16, i16, i16)] = &[
     (HEARTBEAT, 0, 3),
     (LEAVE_GROUP, 0, 3),
     (SYNC_GROUP, 0, 3),
+    (DESCRIBE_GROUPS, 0, 4),
+    (LIST_GROUPS, 0, 2),
     (SASL_HANDSHAKE, 0, 1),
     (API_VERSIONS, 0, 2),
     (CREATE_TOPICS, 2, 4),
@@ -62,6 +64,8 @@ pub const VERSIONS: &[(i16, i16, i16)] = &[
     (INIT_PRODUCER_ID, 0, 1),
     (DESCRIBE_CONFIGS, 0, 2),
     (SASL_AUTHENTICATE, 0, 1),
+    (DELETE_GROUPS, 0, 1),
+    (OFFSET_DELETE, 0, 0),
 ];
 
 /// The versions table, for docs and tests.
@@ -80,6 +84,8 @@ const JOIN_GROUP: i16 = 11;
 const HEARTBEAT: i16 = 12;
 const LEAVE_GROUP: i16 = 13;
 const SYNC_GROUP: i16 = 14;
+const DESCRIBE_GROUPS: i16 = 15;
+const LIST_GROUPS: i16 = 16;
 const SASL_HANDSHAKE: i16 = 17;
 const API_VERSIONS: i16 = 18;
 const CREATE_TOPICS: i16 = 19;
@@ -87,6 +93,8 @@ const DELETE_TOPICS: i16 = 20;
 const INIT_PRODUCER_ID: i16 = 22;
 const DESCRIBE_CONFIGS: i16 = 32;
 const SASL_AUTHENTICATE: i16 = 36;
+const DELETE_GROUPS: i16 = 42;
+const OFFSET_DELETE: i16 = 47;
 
 // Error codes.
 const E_NONE: i16 = 0;
@@ -94,6 +102,7 @@ const E_OFFSET_OUT_OF_RANGE: i16 = 1;
 const E_CORRUPT: i16 = 2;
 const E_UNKNOWN_TOPIC: i16 = 3;
 const E_TOPIC_AUTH: i16 = 29;
+const E_GROUP_AUTH: i16 = 30;
 const E_MESSAGE_TOO_LARGE: i16 = 10;
 const E_INVALID_TOPIC: i16 = 17;
 const E_UNSUPPORTED_SASL: i16 = 33;
@@ -101,12 +110,15 @@ const E_ILLEGAL_SASL_STATE: i16 = 34;
 const E_UNSUPPORTED_VERSION: i16 = 35;
 const E_TOPIC_EXISTS: i16 = 36;
 const E_INVALID_PARTITIONS: i16 = 37;
+const E_INVALID_CONFIG: i16 = 40;
 const E_INVALID_REQUEST: i16 = 42;
 const E_OUT_OF_ORDER_SEQUENCE: i16 = 45;
 const E_INVALID_PRODUCER_EPOCH: i16 = 47;
 const E_TRANSACTIONAL_ID_AUTH: i16 = 53;
 const E_SASL_FAILED: i16 = 58;
 const E_KAFKA_STORAGE: i16 = 56;
+const E_NON_EMPTY_GROUP: i16 = 68;
+const E_GROUP_ID_NOT_FOUND: i16 = 69;
 const E_INVALID_RECORD: i16 = 87;
 const E_UNKNOWN: i16 = -1;
 
@@ -245,7 +257,7 @@ pub async fn serve(listeners: Listeners, served: impl Into<listen::Served>, conf
             let Some(socket) = listen::tls_accept(socket, shared.config.tls.as_ref(), &peer, "kafka").await else {
                 return;
             };
-            if let Err(e) = connection(socket, shared).await {
+            if let Err(e) = connection(socket, shared, client_host(&peer)).await {
                 if !matches!(e.kind(), io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::UnexpectedEof) {
                     log::warn!("kafka: connection from {peer} ended: {e}");
                 }
@@ -260,8 +272,19 @@ const MAX_REQUEST: usize = 100 << 20;
 /// A request before SASL may be at most this big.
 const UNAUTH_REQUEST: usize = 64 << 10;
 
+/// The host part of a peer's address, written as Kafka writes a member's
+/// (`/10.0.0.7`).
+fn client_host(peer: &str) -> String {
+    match peer.parse::<std::net::SocketAddr>() {
+        Ok(a) => format!("/{}", a.ip()),
+        Err(_) => peer.to_string(),
+    }
+}
+
 struct Conn {
     shared: Arc<Shared>,
+    /// Where the client connects from, for DescribeGroups.
+    host: String,
     /// The database the connection works on: the default one's until a
     /// SASL login names another.
     t: Arc<Tenant>,
@@ -277,7 +300,7 @@ struct Conn {
     mechanism_ok: bool,
 }
 
-async fn connection(mut sock: Sock, shared: Arc<Shared>) -> io::Result<()> {
+async fn connection(mut sock: Sock, shared: Arc<Shared>, host: String) -> io::Result<()> {
     let trust = matches!(shared.config.auth, KafkaAuth::Trust);
     let mut conn = Conn {
         authed: trust,
@@ -286,6 +309,7 @@ async fn connection(mut sock: Sock, shared: Arc<Shared>) -> io::Result<()> {
         t: shared.default.clone(),
         _session: None,
         shared,
+        host,
         raw_sasl: false,
         mechanism_ok: false,
     };
@@ -446,6 +470,10 @@ impl Conn {
             HEARTBEAT => self.heartbeat(version, body, out),
             LEAVE_GROUP => self.leave_group(version, body, out),
             SYNC_GROUP => self.sync_group(version, body, out).await,
+            DESCRIBE_GROUPS => self.describe_groups(version, body, out),
+            LIST_GROUPS => self.list_groups(version, out),
+            DELETE_GROUPS => self.delete_groups(body, out),
+            OFFSET_DELETE => self.offset_delete(body, out),
             SASL_HANDSHAKE => self.sasl_handshake(version, body, out),
             SASL_AUTHENTICATE => self.sasl_authenticate(version, body, out).await,
             CREATE_TOPICS => self.create_topics(version, body, out),
@@ -655,11 +683,14 @@ impl Conn {
                 explicit += 1;
             }
             let mut config = TopicConfig::default();
+            let mut refused = None;
             let configs = r.array()?;
             for _ in 0..configs {
                 let k = r.str()?.to_string();
                 let val = r.nstr()?.map(str::to_string);
-                apply_config(&mut config, &k, val.as_deref());
+                if let Err(e) = apply_config(&mut config, &k, val.as_deref()) {
+                    refused.get_or_insert(e);
+                }
             }
             config.partitions = if partitions > 0 {
                 partitions as u32
@@ -668,7 +699,7 @@ impl Conn {
             } else {
                 self.shared.config.default_partitions.max(1)
             };
-            asked.push((name, config));
+            asked.push((name, config, refused));
         }
         let _timeout = r.i32()?;
         let validate_only = r.bool()?;
@@ -677,13 +708,15 @@ impl Conn {
             w.i32(0);
         }
         w.array(asked.len());
-        for (name, config) in asked {
+        for (name, config, refused) in asked {
             let (code, message) = if !self.may_create() {
                 (E_TOPIC_AUTH, Some("creating topics needs a superuser here".to_string()))
             } else if config.partitions == 0 || config.partitions > super::engine::MAX_PARTITIONS {
                 (E_INVALID_PARTITIONS, Some(format!("partitions must be 1 to {}", super::engine::MAX_PARTITIONS)))
             } else if self.t.broker.topic(&name).is_some() {
                 (E_TOPIC_EXISTS, Some(format!("topic \"{name}\" already exists")))
+            } else if let Some(why) = refused {
+                (E_INVALID_CONFIG, Some(why))
             } else if validate_only {
                 (E_NONE, None)
             } else {
@@ -784,7 +817,8 @@ impl Conn {
             for (k, val) in configs {
                 w.str(k);
                 w.nstr(Some(&val));
-                w.bool(false);
+                // Read only: AlterConfigs is not served.
+                w.bool(true);
                 if v == 0 {
                     w.bool(false);
                 } else {
@@ -1097,15 +1131,19 @@ impl Conn {
                 w.i32(p);
                 let part = topic.as_ref().and_then(|t| t.partition(p as u32).ok());
                 let found = part.map(|part| match at {
-                    -1 => Ok(part.next_offset()),
-                    -2 => Ok(part.log_start()),
-                    t => part.offset_for_time(t.saturating_mul(1000)),
+                    -1 => Ok((part.next_offset(), -1)),
+                    -2 => Ok((part.log_start(), -1)),
+                    // The record's own time comes with its offset, and -1
+                    // for both says that no record is that late.
+                    t => part
+                        .offset_for_time(t.saturating_mul(1000))
+                        .map(|found| found.map_or((-1, -1), |(offset, time_us)| (offset as i64, time_us.div_euclid(1000)))),
                 });
                 match found {
-                    Some(Ok(off)) => {
+                    Some(Ok((offset, time_ms))) => {
                         w.i16(E_NONE);
-                        w.i64(-1);
-                        w.i64(off as i64);
+                        w.i64(time_ms);
+                        w.i64(offset);
                     }
                     Some(Err(e)) => {
                         w.i16(code_of(&e));
@@ -1169,7 +1207,7 @@ impl Conn {
         let joined = g
             .join(
                 &member,
-                client,
+                group::Client { id: client, host: &self.host, user: self.access.user() },
                 Duration::from_millis(session.max(0) as u64),
                 Duration::from_millis(rebalance.max(0) as u64),
                 &protocol_type,
@@ -1420,6 +1458,202 @@ impl Conn {
     }
 
     // -----------------------------------------------------------------------
+    // Listing and deleting groups
+    // -----------------------------------------------------------------------
+
+    /// The topics `group` has offsets on.
+    fn topics_of_group(&self, group: &str) -> Vec<Arc<super::Topic>> {
+        self.t
+            .broker
+            .topics()
+            .into_iter()
+            .filter(|t| t.subscription(group).is_some_and(|s| s.config.mode == SubMode::Ordered))
+            .collect()
+    }
+
+    /// The group, when it exists and this role may see it: one it is a member
+    /// of, or one with offsets on a topic it may consume. A group it may not
+    /// see reads as one that does not exist.
+    fn seen_group(&mut self, group: &str) -> Option<group::Description> {
+        let live = self.t.groups.existing(group).map(|g| g.describe());
+        let topics = self.topics_of_group(group);
+        if topics.is_empty() && live.as_ref().is_none_or(|d| d.members.is_empty()) {
+            return None;
+        }
+        let member = live.as_ref().is_some_and(|d| d.members.iter().any(|m| m.user == self.access.user()));
+        let seen = self.access.is_superuser()
+            || member
+            || topics.iter().any(|t| self.access.topic(&t.name, Need::Consume).is_ok());
+        seen.then(|| live.unwrap_or(group::Description { state: "Empty", ..Default::default() }))
+    }
+
+    fn list_groups(&mut self, v: i16, out: &mut Vec<u8>) -> codec::R<Reply> {
+        let mut names: std::collections::BTreeSet<String> =
+            self.t.groups.active().into_iter().map(|g| g.id.clone()).collect();
+        for t in self.t.broker.topics() {
+            names.extend(t.subscriptions().iter().filter(|s| s.config.mode == SubMode::Ordered).map(|s| s.name.clone()));
+        }
+        let groups: Vec<(String, String)> =
+            names.into_iter().filter_map(|n| self.seen_group(&n).map(|d| (n, d.protocol_type))).collect();
+        let mut w = Out(out);
+        if v >= 1 {
+            w.i32(0);
+        }
+        w.i16(E_NONE);
+        w.array(groups.len());
+        for (name, protocol_type) in groups {
+            w.str(&name);
+            w.str(&protocol_type);
+        }
+        Ok(Reply::Send)
+    }
+
+    fn describe_groups(&mut self, v: i16, mut r: In<'_>, out: &mut Vec<u8>) -> codec::R<Reply> {
+        let n = r.array()?;
+        let mut asked = Vec::with_capacity(n.min(1024));
+        for _ in 0..n {
+            asked.push(r.str()?.to_string());
+        }
+        let mut w = Out(out);
+        if v >= 1 {
+            w.i32(0);
+        }
+        w.array(asked.len());
+        for name in asked {
+            // Kafka's answer for a group that is not there.
+            let d = self
+                .seen_group(&name)
+                .unwrap_or(group::Description { state: "Dead", ..Default::default() });
+            w.i16(E_NONE);
+            w.str(&name);
+            w.str(d.state);
+            w.str(&d.protocol_type);
+            w.str(&d.protocol);
+            w.array(d.members.len());
+            for m in &d.members {
+                w.str(&m.id);
+                if v >= 4 {
+                    w.nstr(None);
+                }
+                w.str(&m.client_id);
+                w.str(&m.host);
+                w.bytes(&m.metadata);
+                w.bytes(&m.assignment);
+            }
+            if v >= 3 {
+                // Authorized operations: not told.
+                w.i32(i32::MIN);
+            }
+        }
+        Ok(Reply::Send)
+    }
+
+    /// Deletes groups without members: their offsets on every topic.
+    fn delete_groups(&mut self, mut r: In<'_>, out: &mut Vec<u8>) -> codec::R<Reply> {
+        let n = r.array()?;
+        let mut asked = Vec::with_capacity(n.min(1024));
+        for _ in 0..n {
+            asked.push(r.str()?.to_string());
+        }
+        let mut w = Out(out);
+        w.i32(0);
+        w.array(asked.len());
+        for name in asked {
+            let code = self.delete_group(&name);
+            w.str(&name);
+            w.i16(code);
+        }
+        Ok(Reply::Send)
+    }
+
+    fn delete_group(&mut self, name: &str) -> i16 {
+        let Some(found) = self.seen_group(name) else { return E_GROUP_ID_NOT_FOUND };
+        let topics = self.topics_of_group(name);
+        // What committing an offset needs, on every topic it has offsets on.
+        if topics.iter().any(|t| self.access.topic(&t.name, Need::Consume).is_err()) {
+            return E_GROUP_AUTH;
+        }
+        // The native protocol's members of the same subscription count too.
+        if !found.members.is_empty() || topics.iter().any(|t| t.subscription(name).is_some_and(|s| s.member_count() > 0)) {
+            return E_NON_EMPTY_GROUP;
+        }
+        if !self.t.groups.forget(name) {
+            return E_NON_EMPTY_GROUP;
+        }
+        for t in topics {
+            if let Err(e) = self.t.broker.delete_subscription(&t, name, true) {
+                return code_of(&e);
+            }
+        }
+        E_NONE
+    }
+
+    /// Forgets a group's offsets on whole topics. A topic's offsets are kept
+    /// together here, so a request that names only some of its partitions is
+    /// refused for that topic.
+    fn offset_delete(&mut self, mut r: In<'_>, out: &mut Vec<u8>) -> codec::R<Reply> {
+        let name = r.str()?.to_string();
+        let n = r.array()?;
+        let mut asked: Vec<(String, Vec<i32>)> = Vec::with_capacity(n.min(1024));
+        for _ in 0..n {
+            let topic = r.str()?.to_string();
+            let pn = r.array()?;
+            let mut parts = Vec::with_capacity(pn.min(1024));
+            for _ in 0..pn {
+                parts.push(r.i32()?);
+            }
+            asked.push((topic, parts));
+        }
+        let gate = match self.seen_group(&name) {
+            None => E_GROUP_ID_NOT_FOUND,
+            // Kafka asks whether a member reads the topic; the members'
+            // subscriptions are not read here, so any member is enough.
+            Some(d) if !d.members.is_empty() => E_NON_EMPTY_GROUP,
+            Some(_) => E_NONE,
+        };
+        let mut w = Out(out);
+        w.i16(gate);
+        w.i32(0);
+        if gate != E_NONE {
+            w.array(0);
+            return Ok(Reply::Send);
+        }
+        w.array(asked.len());
+        for (topic_name, parts) in asked {
+            let code = if self.access.topic(&topic_name, Need::Consume).is_err() {
+                E_TOPIC_AUTH
+            } else {
+                match self.t.broker.topic(&topic_name) {
+                    None => E_UNKNOWN_TOPIC,
+                    Some(t) => {
+                        let sub = t.subscription(&name).filter(|s| s.config.mode == SubMode::Ordered);
+                        let whole = (0..t.partition_count() as i32)
+                            .filter(|p| sub.as_ref().is_some_and(|s| s.committed(*p as u32).is_some()))
+                            .all(|p| parts.contains(&p));
+                        match sub {
+                            // Nothing to forget is what was asked for.
+                            None => E_NONE,
+                            Some(s) if s.member_count() > 0 => E_NON_EMPTY_GROUP,
+                            Some(_) if !whole => E_INVALID_REQUEST,
+                            Some(_) => match self.t.broker.delete_subscription(&t, &name, true) {
+                                Ok(_) => E_NONE,
+                                Err(e) => code_of(&e),
+                            },
+                        }
+                    }
+                }
+            };
+            w.str(&topic_name);
+            w.array(parts.len());
+            for p in parts {
+                w.i32(p);
+                w.i16(code);
+            }
+        }
+        Ok(Reply::Send)
+    }
+
+    // -----------------------------------------------------------------------
     // SASL
     // -----------------------------------------------------------------------
 
@@ -1502,21 +1736,60 @@ enum Reply {
     Close,
 }
 
-/// A Kafka topic config, where the broker has a matching setting.
-fn apply_config(c: &mut TopicConfig, key: &str, value: Option<&str>) {
-    let Some(v) = value else { return };
-    let num = || v.trim().parse::<i64>().ok();
+/// A Kafka topic config, where the broker has a matching setting. One it
+/// cannot keep is refused (`INVALID_CONFIG`): a topic made with a setting
+/// that is dropped without a word loses data later, as a `compact` topic did
+/// when its records were deleted by age.
+fn apply_config(c: &mut TopicConfig, key: &str, value: Option<&str>) -> Result<(), String> {
+    let Some(v) = value.map(str::trim) else {
+        return Err(format!("null value for topic config {key}"));
+    };
+    let bad = || format!("invalid value {v} for configuration {key}");
+    let num = |least: i64| v.parse::<i64>().ok().filter(|n| *n >= least).ok_or_else(bad);
+    let one_of = |values: &[&str]| if values.contains(&v) { Ok(()) } else { Err(bad()) };
+    let fixed = |only: &str| {
+        if v.eq_ignore_ascii_case(only) { Ok(()) } else { Err(format!("{key}={v} is not supported here, only {only}")) }
+    };
     match key {
-        "retention.ms" => c.retention_ms = num().unwrap_or(c.retention_ms),
-        "retention.bytes" => c.retention_bytes = num().unwrap_or(c.retention_bytes),
-        "segment.bytes" => c.segment_bytes = num().map_or(c.segment_bytes, |n| n.max(1 << 20) as u64),
-        "max.message.bytes" => c.max_batch_bytes = num().map_or(c.max_batch_bytes, |n| n.clamp(1024, u32::MAX as i64) as u32),
-        // Not Kafka's own: how the topic is synced (sync, async, memory).
-        "rasterizeddb.durability" => {
-            if let Some(d) = Durability::parse(v) {
-                c.durability = d;
+        "retention.ms" => c.retention_ms = num(-1)?,
+        "retention.bytes" => c.retention_bytes = num(-1)?,
+        "segment.bytes" => c.segment_bytes = num(14)?.max(1 << 20) as u64,
+        "max.message.bytes" => {
+            let n = num(0)?;
+            let most = rasterizeddb_mq::batch::MAX_BATCH as i64;
+            if n > most {
+                return Err(format!("{key}={v} is more than the largest batch, {most} bytes"));
             }
+            c.max_batch_bytes = n.max(1024) as u32;
         }
-        _ => {}
+        // Not Kafka's own: how the topic is synced (sync, async, memory).
+        "rasterizeddb.durability" => c.durability = Durability::parse(v).ok_or_else(bad)?,
+        // Settings with one behaviour here: that one is taken.
+        "cleanup.policy" => fixed("delete")?,
+        "message.timestamp.type" => fixed("CreateTime")?,
+        "min.insync.replicas" => fixed("1")?,
+        "remote.storage.enable" => fixed("false")?,
+        // Settings that change no record a consumer reads: how a segment is
+        // rolled, indexed, flushed and stored, and what only a compacted
+        // topic uses. Checked, and then not needed.
+        "compression.type" => one_of(&["producer", "uncompressed", "gzip", "snappy", "lz4", "zstd"])?,
+        "preallocate" | "unclean.leader.election.enable" | "message.downconversion.enable" => one_of(&["true", "false"])?,
+        "min.cleanable.dirty.ratio" => {
+            v.parse::<f64>().ok().filter(|r| (0.0..=1.0).contains(r)).ok_or_else(bad)?;
+        }
+        "segment.ms"
+        | "segment.jitter.ms"
+        | "segment.index.bytes"
+        | "index.interval.bytes"
+        | "flush.messages"
+        | "flush.ms"
+        | "file.delete.delay.ms"
+        | "delete.retention.ms"
+        | "min.compaction.lag.ms"
+        | "max.compaction.lag.ms" => {
+            num(0)?;
+        }
+        _ => return Err(format!("unknown or unsupported topic config {key}")),
     }
+    Ok(())
 }

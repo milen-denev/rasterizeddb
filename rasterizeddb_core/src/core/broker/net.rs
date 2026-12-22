@@ -505,7 +505,7 @@ impl Conn {
                 let offset = match at {
                     wire::LATEST => part.next_offset(),
                     wire::EARLIEST => part.log_start(),
-                    t => part.offset_for_time(t)?,
+                    t => part.offset_for_time(t)?.map_or_else(|| part.next_offset(), |(offset, _)| offset),
                 };
                 wire::frame(out, op::LIST_OFFSETS, F_REPLY, corr, |w| {
                     w.u64(offset);

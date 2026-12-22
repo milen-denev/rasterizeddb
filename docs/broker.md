@@ -294,16 +294,28 @@ Other members of the group have the rest.
   (v3+), Fetch (v4+), ListOffsets, FindCoordinator,
   JoinGroup/SyncGroup/Heartbeat/LeaveGroup, OffsetCommit/OffsetFetch,
   InitProducerId (idempotent producers, which clients enable by default),
-  CreateTopics, DeleteTopics, DescribeConfigs and SASL PLAIN. Kafka
+  CreateTopics, DeleteTopics, DescribeConfigs, ListGroups, DescribeGroups,
+  DeleteGroups, DeleteConsumerGroupOffsets and SASL PLAIN. Kafka
   RecordBatch v2 is converted to and from §2.1 at the adapter. Compressed
   Kafka batches are decoded: zstd with the zstd crate already in the tree,
   gzip, snappy and lz4 with small crates behind `broker_kafka`. A Kafka topic
   is a topic, and a consumer group is an `ordered` subscription.
+  - A topic setting that cannot be kept is refused with `INVALID_CONFIG`:
+    `cleanup.policy=compact` (there is no compaction), an unknown key, a value
+    that does not parse. Settings that only say how segments are rolled,
+    flushed or compressed are taken and have no effect.
+  - AlterConfigs, CreatePartitions and DeleteRecords are not served, and
+    DescribeConfigs marks every setting read only. Use `ALTER TOPIC` for the
+    retention.
+  - A role sees the groups it is a member of and those with offsets on a topic
+    it may consume. Deleting a group needs `CONSUME` on every topic it has
+    offsets on, and no members. Offsets can be deleted for whole topics only.
 - **AMQP 0-9-1** (`broker_amqp`) supports exchanges, queues (topic plus
   `shared` sub), bindings, `basic.qos` (credits), ack/nack/reject, publisher
   confirms (sent at the durable watermark), mandatory/return, TTL,
   dead-letter exchanges and max-length. A durable queue is `sync`; a
   transient one is `memory`.
+  A binding from an exchange to an exchange is refused.
 - **MQTT** (`broker_mqtt`) supports 3.1.1 and 5.0, QoS 0/1/2, retained
   messages, persistent sessions (a per-session queue), wills, keep-alive and
   shared subscriptions (`$share/g/filter` as a `shared` sub). QoS 0 to online

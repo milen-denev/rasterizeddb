@@ -547,9 +547,9 @@ impl Partition {
         Ok((next, start))
     }
 
-    /// The first offset whose batch is at or after `time_us`, or `next` when
-    /// none is.
-    pub fn offset_for_time(&self, time_us: i64) -> Result<u64, BrokerError> {
+    /// The first record at or after `time_us`: its offset and its own time.
+    /// `None` when no record is that late.
+    pub fn offset_for_time(&self, time_us: i64) -> Result<Option<(u64, i64)>, BrokerError> {
         let start = self.log_start();
         // Find a segment whose max time reaches it, then read forward.
         let from = {
@@ -559,7 +559,7 @@ impl Partition {
             } else {
                 let i = st.segments.iter().position(|s| s.max_time >= time_us);
                 match i {
-                    None => return Ok(self.next_offset()),
+                    None => return Ok(None),
                     Some(i) => {
                         let s = &st.segments[i];
                         let pos = s.position_for_time(time_us);
@@ -572,18 +572,20 @@ impl Partition {
         loop {
             let r = self.read(at, 1 << 20)?;
             if r.bytes.is_empty() {
-                return Ok(r.next_offset);
+                return Ok(None);
             }
             for b in batch::Batches::trusted(&r.bytes) {
                 let Ok(v) = b else { break };
                 if v.max_time() >= time_us {
                     for rec in v.records() {
                         if rec.time_us >= time_us && rec.offset >= at {
-                            return Ok(rec.offset);
+                            return Ok(Some((rec.offset, rec.time_us)));
                         }
                     }
+                    // The records of a compressed batch are not read here:
+                    // the batch answers as one, with its latest time.
                     if v.codec() != batch::CODEC_NONE {
-                        return Ok(v.base_offset().max(at));
+                        return Ok(Some((v.base_offset().max(at), v.max_time())));
                     }
                 }
                 at = v.next_offset();
