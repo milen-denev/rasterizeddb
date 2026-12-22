@@ -1,7 +1,15 @@
 # Columnar tables (preview)
 
 > **Preview.** Columnar, column-only and analytics tables are new in 1.2.9, and their behaviour may
-> change between releases. Do not keep the only copy of important data in them yet.
+> change between releases. Do not keep the only copy of important data in them yet. Known faults of
+> analytics tables in 1.2.9, to be fixed in 1.2.10:
+>
+> - **A read during a load that creates partitions** can count only part of the load's rows. Have the
+>   partitions made before the load.
+> - **Upserts of several rows into an analytics table with a primary key** can hang when the rows span
+>   two partitions and one is being created. Keep each statement to one partition, and set a
+>   `statement_timeout`.
+> - **`LOCK TABLE` on an analytics table** does not stop writers.
 
 A columnar table stores its rows a column at a time, compressed, in groups of up to 122,880
 rows. Queries that read a few columns of many rows (sums, counts, `GROUP BY`, time ranges,

@@ -1648,7 +1648,9 @@ where
     if all.is_empty() && check.is_none() {
         // The registry said maybe; the catalogue says none for this event.
         state.triggers_suppressed.push(table.to_string());
+        state.names_resolved = true;
         let ran = Box::pin(execute_single_statement(database, state, stream, stmt, result_formats, omit_description)).await;
+        state.names_resolved = false;
         state.triggers_suppressed.pop();
         return ran;
     }
@@ -1707,7 +1709,8 @@ struct RowWrite {
 
 /// The rows of a write and what each trigger makes of them; the command
 /// tag, or the failure that ends it. Rows a `RETURNING` reports are put in
-/// `out`.
+/// `out`. The names in `stmt` are the tables' own by now, and so are those
+/// written here: a temporary table of the target's name takes none of it.
 #[allow(clippy::too_many_arguments)]
 async fn fire_write(
     database: &Arc<Database>,
@@ -1749,7 +1752,7 @@ async fn fire_write(
     match event {
         Event::Truncate => {
             state.triggers_suppressed.push(table.to_string());
-            let ran = super::view_statements::run_internal(database, state, stmt).await?;
+            let ran = super::view_statements::run_resolved(database, state, stmt).await?;
             state.triggers_suppressed.pop();
             if let Err(e) = ran {
                 return Ok(Err(failure(e)));
@@ -2030,7 +2033,7 @@ async fn fire_write(
             _ => continue,
         };
         state.triggers_suppressed.push(table.to_string());
-        let written = fresh(Box::pin(query(database, state, &write))).await?;
+        let written = fresh(Box::pin(query_resolved(database, state, &write))).await?;
         state.triggers_suppressed.pop();
         let stored = match written {
             Ok(rows) => rows,
@@ -2049,7 +2052,7 @@ async fn fire_write(
                 let columns = after.iter().map(|(c, _)| quote_ident(c)).collect::<Vec<_>>().join(", ");
                 let values = after.iter().map(|(c, v)| literal(v, field(fields, c).and_then(cast_of))).collect::<Vec<_>>().join(", ");
                 let probe = format!("SELECT ({check}) IS TRUE FROM (VALUES ({values})) AS {quoted}({columns})");
-                let passed = match query(database, state, &probe).await? {
+                let passed = match fresh(Box::pin(query_resolved(database, state, &probe))).await? {
                     Ok(rows) => rows.rows.first().and_then(|r| r.first()).cloned().flatten().is_some_and(|v| matches!(v.as_str(), "t" | "true" | "TRUE")),
                     Err(e) => return Ok(Err(failure(e))),
                 };
@@ -2079,7 +2082,7 @@ async fn fire_write(
                     Ok(text) => text,
                     Err(e) => return Ok(Err(e)),
                 };
-                let rows = match query_in(database, state, &format!("SELECT {projected}"), result_formats).await? {
+                let rows = match query_resolved_in(database, state, &format!("SELECT {projected}"), result_formats).await? {
                     Ok(rows) => rows,
                     Err(e) => return Ok(Err(failure(e))),
                 };
@@ -2105,7 +2108,7 @@ async fn fire_write(
             Err(e) => return Ok(Err(e)),
         };
         if !omit_description {
-            if let Ok(rows) = query_in(database, state, &format!("SELECT {projected} WHERE FALSE"), result_formats).await? {
+            if let Ok(rows) = query_resolved_in(database, state, &format!("SELECT {projected} WHERE FALSE"), result_formats).await? {
                 if let Some(description) = rows.description {
                     out.extend_from_slice(&description);
                 }
@@ -2141,11 +2144,11 @@ async fn fresh<F: std::future::Future>(fut: F) -> F::Output {
 async fn read_fresh(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> io::Result<Result<Rows, String>> {
     use crate::core::rql::statement_snapshot as snapshot;
     if snapshot::is_read_only(sql) {
-        snapshot::scope(Box::pin(query(database, state, sql))).await
+        snapshot::scope(Box::pin(query_resolved(database, state, sql))).await
     } else if snapshot::in_scope() {
-        snapshot::write_scope(Box::pin(query(database, state, sql))).await
+        snapshot::write_scope(Box::pin(query_resolved(database, state, sql))).await
     } else {
-        query(database, state, sql).await
+        query_resolved(database, state, sql).await
     }
 }
 
@@ -2703,7 +2706,7 @@ async fn insert_rows(
         }
         let mut out = Vec::new();
         for (select, defaulted) in selects.iter().zip(defaults) {
-            let rows = match query(database, state, select).await? {
+            let rows = match query_resolved(database, state, select).await? {
                 Ok(rows) => rows,
                 Err(e) => return Ok(Err(failure(e))),
             };
@@ -2722,7 +2725,7 @@ async fn insert_rows(
     } else {
         source.to_string()
     };
-    let rows = match query(database, state, &query_text).await? {
+    let rows = match query_resolved(database, state, &query_text).await? {
         Ok(rows) => rows,
         Err(e) => return Ok(Err(failure(e))),
     };

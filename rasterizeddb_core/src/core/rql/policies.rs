@@ -654,7 +654,7 @@ pub async fn governed(database: &Arc<Database>, rows: &[AclRow], table: &str, tx
     if !rows.iter().any(|r| r.privilege == RLS) {
         return false;
     }
-    match partition_parents(database, tx).await {
+    match parents_of(database, tx, [table]).await {
         Ok(parents) => !governing(rows, &parents, table).is_empty(),
         Err(_) => true,
     }
@@ -757,6 +757,29 @@ async fn partition_parents(database: &Arc<Database>, tx: Option<TxId>) -> Result
     Ok(out)
 }
 
+/// [`partition_parents`] as transaction `tx` reads them and, when one of
+/// `names` is a table that is no partition there, as committed too. A block
+/// that keeps one snapshot does not see a partition made since, by another
+/// session or beside itself (an analytics table's, for a new week), and yet
+/// writes to it: its rows were held to no policy.
+async fn parents_of<'a>(
+    database: &Arc<Database>,
+    tx: Option<TxId>,
+    names: impl IntoIterator<Item = &'a str>,
+) -> Result<std::collections::HashMap<String, String>, String> {
+    let mut parents = partition_parents(database, tx).await?;
+    let unknown = |name: &str| {
+        let name = name.to_ascii_lowercase();
+        !parents.contains_key(&name) && database.has_table(&name)
+    };
+    if tx.is_some() && names.into_iter().any(unknown) {
+        for (name, parent) in partition_parents(database, None).await? {
+            parents.entry(name).or_insert(parent);
+        }
+    }
+    Ok(parents)
+}
+
 /// Reads what holding `stmt` to its tables' policies takes; `None` when
 /// none of them holds `actor` (no table has RLS on, or none it names, or it
 /// is exempt), the usual case, which costs one read of the cached ACL.
@@ -775,7 +798,7 @@ pub async fn context(database: &Arc<Database>, stmt: &str, actor: &Actor<'_>, tx
     if references.is_empty() {
         return Ok(None);
     }
-    let parents = partition_parents(database, tx).await.map_err(|e| ("XX000", e))?;
+    let parents = parents_of(database, tx, references.iter().map(|r| r.name.as_str())).await.map_err(|e| ("XX000", e))?;
     let mut ctx = Context {
         rows,
         policies: Vec::new(),

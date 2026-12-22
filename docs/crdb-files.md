@@ -1,7 +1,7 @@
 # `.crdb` files (preview)
 
-> **Preview**, like the [columnar tables](columnar-tables.md) they come from. Keep a file until you
-> have checked that its rows arrived.
+> **Preview**, like the [columnar tables](columnar-tables.md) they come from: read the known
+> faults there first. Keep a file until you have checked that its rows arrived.
 
 A `.crdb` file holds a table's rows column by column, encoded as the server's columnar tables
 hold them and compressed once more. It carries rows from one database to another, or out of a

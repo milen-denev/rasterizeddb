@@ -480,3 +480,80 @@ async fn a_policy_is_given_to_roles_that_exist() {
     act_as(&mut s, Some("rb"));
     assert_eq!(ok(&db, &mut s, "SELECT id FROM docs").await, 0);
 }
+
+/// A write that fires triggers goes to the table it names, also when the
+/// session has a temporary table of the same name: the rows went there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_triggered_write_goes_to_the_table_named() {
+    let db = db().await;
+    let mut s = session(&db);
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE TABLE tk (id INT PRIMARY KEY, v INT)",
+            "INSERT INTO tk VALUES (1, 1), (2, 2)",
+            "CREATE FUNCTION up() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN NEW.v := NEW.v + 100; RETURN NEW; END $$",
+            "CREATE FUNCTION same() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN OLD; END $$",
+            "CREATE TRIGGER w BEFORE INSERT OR UPDATE ON tk FOR EACH ROW EXECUTE FUNCTION up()",
+            "CREATE TRIGGER d BEFORE DELETE ON tk FOR EACH ROW EXECUTE FUNCTION same()",
+            "CREATE TEMP TABLE tk (id INT PRIMARY KEY, v INT)",
+            "INSERT INTO tk VALUES (1, 7), (2, 7), (3, 7)",
+            "INSERT INTO public.tk VALUES (4, 4)",
+            "UPDATE public.tk SET v = v + 1 WHERE id = 1",
+            "DELETE FROM public.tk WHERE id = 2",
+        ],
+    )
+    .await;
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM tk WHERE v = 7").await, 3, "the temporary table is as it was");
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM tk").await, 3);
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM public.tk").await, 2);
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM public.tk WHERE (id = 1 AND v = 102) OR (id = 4 AND v = 104)").await, 2);
+    // No trigger for the event: run again as an ordinary statement.
+    all(&db, &mut s, &["DROP TRIGGER d ON tk", "DELETE FROM public.tk WHERE id = 4"]).await;
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM tk").await, 3);
+    assert_eq!(ok(&db, &mut s, "SELECT id FROM public.tk").await, 1);
+}
+
+/// A block that keeps one snapshot does not see the partition made beside
+/// it for a new week, and wrote and read it held to no policy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_partition_made_beside_a_block_is_held_to_its_parents_policies() {
+    let db = db().await;
+    let mut s = session(&db);
+    all(
+        &db,
+        &mut s,
+        &[
+            "CREATE ROLE ra LOGIN PASSWORD 'pw'",
+            "CREATE ANALYTICS TABLE ev (ts TIMESTAMPTZ NOT NULL, tenant TEXT, v INT) WITH (partition_interval = '1 day')",
+            "INSERT INTO ev VALUES ('2030-01-01', 'ra', 1), ('2030-01-01', 'rb', 2)",
+            "GRANT SELECT, INSERT ON ev TO ra",
+            "ALTER TABLE ev ENABLE ROW LEVEL SECURITY",
+            "CREATE POLICY own ON ev USING (tenant = current_user)",
+        ],
+    )
+    .await;
+    let mut other = session(&db);
+    for level in ["READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"] {
+        let day = match level {
+            "READ COMMITTED" => "2031-01-01",
+            "REPEATABLE READ" => "2031-02-01",
+            _ => "2031-03-01",
+        };
+        act_as(&mut s, Some("ra"));
+        ok(&db, &mut s, &format!("BEGIN ISOLATION LEVEL {level}")).await;
+        assert_eq!(ok(&db, &mut s, "SELECT v FROM ev").await, 1, "{level}");
+        refused(&db, &mut s, &format!("INSERT INTO ev VALUES ('{day}', 'rb', 3)"), "row-level security").await;
+        ok(&db, &mut s, "ROLLBACK").await;
+        // Its own row is stored, and only its own is read back.
+        let day = day.replace("2031", "2032");
+        ok(&db, &mut s, &format!("BEGIN ISOLATION LEVEL {level}")).await;
+        assert_eq!(ok(&db, &mut s, "SELECT v FROM ev").await, 1, "{level}");
+        ok(&db, &mut s, &format!("INSERT INTO ev VALUES ('{day}', 'ra', 4)")).await;
+        assert_eq!(ok(&db, &mut s, "SELECT v FROM ev WHERE v = 4").await, 1, "{level}");
+        refused(&db, &mut s, &format!("INSERT INTO ev VALUES ('{day}', 'rb', 5)"), "row-level security").await;
+        ok(&db, &mut s, "ROLLBACK").await;
+    }
+    assert_eq!(ok(&db, &mut other, "SELECT v FROM ev").await, 2, "nothing of another tenant was stored");
+}

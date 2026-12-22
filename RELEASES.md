@@ -137,7 +137,7 @@ Several ways around a policy are closed. If a database relies on row-level secur
 
 Tables that store rows a column at a time, compressed, for reports over many rows. They are new in this release and a **preview**: behaviour may change, and they should not hold the only copy of important data yet. Ordinary tables are not affected.
 
-Read [Columnar tables](docs/columnar-tables.md) before you use one.
+Read [Columnar tables](docs/columnar-tables.md) before you use one. Three known faults of analytics tables are at its top: a read during a load that creates partitions can count part of the load, an upsert that spans a partition being created can hang, and `LOCK TABLE` does not stop writers. They are to be fixed in 1.2.10.
 
 - **Columnar tables**, `CREATE TABLE … USING columnar`: an ordinary table with a compressed column copy beside it. Keys, indexes, `UPDATE` and `DELETE` work as before. A lookup by key uses the rows, a report uses the columns.
 - **Column-only tables**, `USING column_only`: the columns are all there is. They take `INSERT`, `COPY`, `DELETE`, `TRUNCATE` and a new nullable column, and refuse `UPDATE`, keys, unique constraints and indexes (0A000). For rows that are written once: events, logs, measurements.
