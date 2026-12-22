@@ -877,6 +877,10 @@ async fn export(
     let from = tri!(plain(database, tx, &source, TableMode::RowExclusive).await);
     let moved = owner::under(&database.transactions, tx, OwnerKind::Block, store::move_waiting(&from, tx)).await;
     let moved = tri!(moved.map_err(io_failure));
+    // The groups' bytes stay where they are while they are read, and the
+    // groups keep the ids they are dropped by: room that earlier drops left
+    // is taken up by groups moved into it, under new ones.
+    let held = store::held(&from).await;
     let visibility = from.visibility_for(tx);
     let groups = tri!(store::seen(&from, &visibility).await.map_err(io_failure));
     let rows: u64 = groups.iter().map(|g| g.rows as u64).sum();
@@ -899,26 +903,22 @@ async fn export(
     };
     let mut writer = tri!(crdb::Writer::new(&header).map_err(engine));
     let mut out = Pieces { table: quote_ident(pieces), next: 0, pending: Vec::new() };
-    {
-        // The groups' bytes stay where they are while they are read.
-        let _held = store::held(&from).await;
-        for g in &groups {
-            let bytes = tri!(store::read_group(&from.io_schema, g).await.map_err(io_failure));
-            let mut chunks = Vec::with_capacity(g.fields.len());
-            for (order, meta) in g.fields.iter().zip(&g.columns) {
-                // A column dropped since the group was written is not the
-                // file's.
-                let Some(at) = columns.iter().position(|(f, _)| f.write_order == *order) else { continue };
-                let chunk = bytes.get(meta.offset as usize..meta.offset as usize + meta.len as usize);
-                let class = chunk.and_then(|c| chunk::header(c).ok()).map(|h| h.class);
-                let Some(chunk) = chunk.filter(|_| class.is_some_and(|c| chunk::class_holds(columns[at].1, c))) else {
-                    return Ok(Err(engine(format!("a row group of \"{table}\" does not hold column \"{}\" as the table declares it", columns[at].0.name))));
-                };
-                chunks.push(crdb::FileChunk { column: at as u16, encoding: meta.encoding, stats: meta.stats.clone(), bytes: chunk.to_vec() });
-            }
-            tri!(writer.group(&crdb::FileGroup { rows: g.rows, chunks }).map_err(engine));
-            tri!(out.put(database, state, writer.take(), false).await?);
+    for g in &groups {
+        let bytes = tri!(store::read_group(&from.io_schema, g).await.map_err(io_failure));
+        let mut chunks = Vec::with_capacity(g.fields.len());
+        for (order, meta) in g.fields.iter().zip(&g.columns) {
+            // A column dropped since the group was written is not the
+            // file's.
+            let Some(at) = columns.iter().position(|(f, _)| f.write_order == *order) else { continue };
+            let chunk = bytes.get(meta.offset as usize..meta.offset as usize + meta.len as usize);
+            let class = chunk.and_then(|c| chunk::header(c).ok()).map(|h| h.class);
+            let Some(chunk) = chunk.filter(|_| class.is_some_and(|c| chunk::class_holds(columns[at].1, c))) else {
+                return Ok(Err(engine(format!("a row group of \"{table}\" does not hold column \"{}\" as the table declares it", columns[at].0.name))));
+            };
+            chunks.push(crdb::FileChunk { column: at as u16, encoding: meta.encoding, stats: meta.stats.clone(), bytes: chunk.to_vec() });
         }
+        tri!(writer.group(&crdb::FileGroup { rows: g.rows, chunks }).map_err(engine));
+        tri!(out.put(database, state, writer.take(), false).await?);
     }
     let end = tri!(writer.finish().map_err(engine));
     tri!(out.put(database, state, end, true).await?);
@@ -952,6 +952,7 @@ async fn export(
             }
         }
     }
+    drop(held);
     if direct
         && moved > 0
         && let Some(block) = state.transaction.as_mut()

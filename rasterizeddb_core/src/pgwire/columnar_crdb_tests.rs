@@ -4,7 +4,7 @@
 //! nodes make, or drop, each by itself.
 
 use super::columnar_settle_tests::{failed, one, paused, tag, two_nodes, until};
-use super::owner_tests::{Session, ok, session};
+use super::owner_tests::{Session, ok, send, session};
 use super::*;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -464,4 +464,45 @@ async fn a_partition_with_another_bound_and_a_missing_table_stop_the_stream() {
     ok(&first, &mut s, "DROP TABLE a, b").await;
     paused(&first, &second, false).await;
     stopped(&[first.replication.peer("two").expect("a peer")]).await;
+}
+
+/// Groups are moved into the room dropped ones left, under new ids, some
+/// time after a drop: a drain that had read the old ones ended in an error,
+/// though its session was alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drain_beside_the_groups_being_moved_together() {
+    use super::declared_partition_statements::analytics::move_waiting;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE t (id INT NOT NULL, note TEXT) USING column_only").await;
+    // Text that does not pack: enough of it that its room is worth taking.
+    let mut x = 88_172_645_463_325_252u64;
+    let long: String = (0..4_600_000)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            match char::from(b'0' + (x % 75) as u8) {
+                '\\' => '~',
+                c => c,
+            }
+        })
+        .collect();
+    ok(&db, &mut s, "CREATE TABLE long (note TEXT)").await;
+    ok(&db, &mut s, &format!("INSERT INTO long VALUES ('{long}')")).await;
+    for pass in 0..6u64 {
+        ok(&db, &mut s, "INSERT INTO t SELECT 0, note FROM long").await;
+        move_waiting(&db, "t").await.unwrap();
+        for id in 1..=3 {
+            ok(&db, &mut s, &format!("INSERT INTO t VALUES ({id}, 'kept')")).await;
+            move_waiting(&db, "t").await.unwrap();
+        }
+        while let Err(e) = send(&db, &mut s, "DELETE FROM t WHERE id = 0").await {
+            assert!(e.contains("40001"), "{e}");
+        }
+        // About when the room is taken, before it and after.
+        tokio::time::sleep(std::time::Duration::from_millis(175 + 10 * pass)).await;
+        assert_eq!(tag(&db, &mut s, &format!("EXPORT CRDB FROM t INTO file_{pass} DRAIN")).await, "EXPORT 3");
+        assert_eq!(one(&db, &mut s, "SELECT count(*) FROM t").await, "0");
+    }
 }
