@@ -30,6 +30,7 @@ Several ways around a policy are closed. If a database relies on row-level secur
 
 ### Wrong answers and rows, now right
 
+- **Java applications read timestamps as 2000-01-01.** With pgjdbc, a prepared `SELECT` of a `timestamp` or `timestamptz` column was right for its first runs and wrong from the sixth on, with no error: the server did not say that it sends timestamps as integers (`integer_datetimes`), so the driver read them as floats. What was stored is right, unless an application wrote back what it had read. Connections through the gateway were not affected.
 - **`INSERT … SELECT` of constants stored its own SQL as a value.** With no `FROM`, everything after the first item was taken for it: `INSERT INTO t (name) SELECT 'a' UNION ALL SELECT 'b'` stored the one row `a' UNION ALL SELECT 'b`, `SELECT 'a' AS name` stored `'a' AS name`, and `SELECT 'a' LIMIT 0` stored a row. If you have used such a statement, look for rows holding the words of it.
 - **`numeric` values read through a `UNION` in a derived table or a `WITH` could be wrong by a power of ten**, with no error: `SELECT * FROM (SELECT sum(price) … WHERE id > (SELECT min(id) …) UNION ALL …) q` gave 34.00 as 0.0000034. It needed a computed `numeric` column (an aggregate, an expression) and a subquery used as a value in a branch's `WHERE`; a `ROLLUP`, `CUBE` or `GROUPING SETS` in a derived table counts as such a `UNION`.
 - **`SELECT DISTINCT` with `ROLLUP`, `CUBE` or `GROUPING SETS` kept duplicates**: each set was made distinct by itself. A select list with no key and no aggregate (`SELECT GROUPING(g) … GROUP BY ROLLUP (g)`) had a row for each row of the table in the set that groups by nothing.
@@ -81,6 +82,8 @@ Several ways around a policy are closed. If a database relies on row-level secur
 ### Native protocol
 
 - **A statement ending in `;` could fail over the native protocol and no other**, with `operand size does not match the column type being evaluated`: TPC-H Q19, and others whose last condition is in brackets and computes a constant (`… OR (n >= 10 AND n <= 10 + 10);`).
+
+- **The session list shows a native client's statement as it was written.** `SHOW SESSIONS` and `pg_stat_activity` showed the request's header and cancel token before it, and a superuser could read the value of a `KV SET` or `VAULT … SET` there.
 
 ### Privileges
 
