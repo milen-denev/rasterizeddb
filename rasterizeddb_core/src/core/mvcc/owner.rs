@@ -183,8 +183,11 @@ impl OwnerScope {
 
     fn mint(&self) -> LockOwner {
         *self.minted.get_or_init(|| {
-            LockOwner::autocommit(self.transactions.begin_autocommit())
-                .expect("a begun id is a real transaction")
+            let owner = LockOwner::autocommit(self.transactions.begin_autocommit())
+                .expect("a begun id is a real transaction");
+            // For a wait on an advisory lock the session holds.
+            crate::core::cancel::note_owner(owner.id());
+            owner
         })
     }
 

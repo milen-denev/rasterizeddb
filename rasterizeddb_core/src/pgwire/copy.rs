@@ -18,7 +18,7 @@ use std::io;
 use rclite::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use super::trigger_exec::{Rows, query_in};
+use super::trigger_exec::{Rows, query_as_caller};
 use super::view_statements::run_internal;
 use super::{
     SessionState, fail_statement, read_frame_body, send_command_complete, send_error_response,
@@ -810,6 +810,14 @@ where
         Ok(c) => c,
         Err(e) => return Ok(Err(e)),
     };
+    // The rows go to the table in batches of the engine's own, which no
+    // policy's WITH CHECK is asked of: refused, as PostgreSQL refuses it.
+    let probe = format!("INSERT INTO {} DEFAULT VALUES", crate::core::rql::views::quote_ident(&real));
+    if let Some(refusal) =
+        Box::pin(super::policy_paths::held_refusal(database, state, &[probe], "COPY FROM not supported with row-level security")).await
+    {
+        return Ok(Err(refusal));
+    }
     let binary = copy.format == Format::Binary;
     // CopyInResponse: the overall format and each column's.
     let mut response = vec![u8::from(binary)];
@@ -990,6 +998,11 @@ where
     if !fits || parent && !bulk::columnar_parent(database, &real).await || crate::core::rql::triggers::may_have_triggers(database, &real).await {
         return Ok(None);
     }
+    // Rows the role's policies must check go by the statement path.
+    let probe = format!("INSERT INTO {} DEFAULT VALUES", crate::core::rql::views::quote_ident(&real));
+    if Box::pin(super::policy_paths::held_refusal(database, state, &[probe], "")).await.is_some() {
+        return Ok(None);
+    }
     let query = stmt[spans[at].start..].trim_end().trim_end_matches(';');
     let Ok(mut columns) = target_columns(database, &real, &named) else { return Ok(None) };
     let Ok(Some((given, _))) = Box::pin(super::describe_query(database, query)).await else { return Ok(None) };
@@ -1115,13 +1128,17 @@ async fn select_into(
 #[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
 async fn wire_of(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> io::Result<Result<Vec<u8>, String>> {
     let mut sink = std::io::Cursor::new(Vec::<u8>::new());
+    // The client's query: held to its role.
+    let client_text = state.role_rights();
     let was_internal = std::mem::replace(&mut state.view_internal, true);
+    let was_client = std::mem::replace(&mut state.client_text, client_text);
     let was_capturing = std::mem::replace(&mut state.native_capture, false);
     let kept_result = state.native_result.take();
     let ran = super::internal_run(Box::pin(super::execute_single_statement(database, state, &mut sink, sql, &[], false))).await;
     state.native_capture = was_capturing;
     state.native_result = kept_result;
     state.view_internal = was_internal;
+    state.client_text = was_client;
     ran?;
     if state.statement_failed {
         return Ok(Err(state.statement_error.clone().unwrap_or_else(|| "statement failed".to_string())));
@@ -1555,7 +1572,7 @@ where
         (None, None) => return Ok(Err(refuse("42601", "COPY names no table"))),
     };
     let binary = copy.format == Format::Binary;
-    let rows: Rows = match query_in(database, state, &sql, if binary { &[1] } else { &[] }).await? {
+    let rows: Rows = match query_as_caller(database, state, &sql, if binary { &[1] } else { &[] }).await? {
         Ok(rows) => rows,
         Err(e) => return Ok(Err((sqlstate_for(&e), e))),
     };

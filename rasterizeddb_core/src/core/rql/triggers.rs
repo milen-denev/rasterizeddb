@@ -1027,6 +1027,32 @@ fn raise(item: &str) -> Result<PlStmt, Refusal> {
     Ok(PlStmt::Raise { level, format, args, errcode })
 }
 
+/// The columns that name one row of a table, and that `FOR UPDATE` locks it
+/// by (`identifying_key`): its primary key, else a live unique key over the
+/// whole table whose columns are all NOT NULL. A partial or a dropped key
+/// names rows outside it too, one of them perhaps hidden by a policy, and a
+/// NULL in a key names none. Nor does the hidden column of a key on an
+/// expression, which no row read here holds.
+pub(crate) fn key_columns(schema: &crate::core::row::schema::TableSchema) -> Option<Vec<String>> {
+    let columns: Vec<String> =
+        crate::core::row::identifying_key::identifying_key(schema)?.fields.into_iter().map(|f| f.name).collect();
+    let primary = crate::core::rql::unique_key::primary_key_of(schema).is_some_and(|key| {
+        key.columns.len() == columns.len() && key.columns.iter().zip(&columns).all(|(a, b)| a.eq_ignore_ascii_case(b))
+    });
+    use crate::core::rql::nullable::{is_hidden, is_nullable};
+    let names = primary || !columns.iter().any(|c| is_hidden(c) || is_nullable(c, &schema.fields));
+    names.then_some(columns)
+}
+
+/// Whether the rows of a table can be written one at a time: by
+/// [`key_columns`], or, with a unique key that may hold NULL or covers part
+/// of the table, by all their values.
+pub(crate) fn names_rows(schema: &crate::core::row::schema::TableSchema) -> bool {
+    key_columns(schema).is_some()
+        || schema.unique_keys.iter().any(|k| !k.is_deleted)
+        || schema.fields.iter().any(|f| f.is_unique && !f.is_deleted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -160,7 +160,7 @@ fn work<'a>(
             return Ok(Err(refuse("25006", "cannot execute a settling table statement in a read-only transaction")));
         }
         // What the statement does, asked as a statement that needs as much.
-        if !state.view_internal {
+        if state.role_rights() {
             let probe = match &statement {
                 Statement::Create { name, body, .. } => format!("CREATE TABLE {} {body}", quote_ident(name)),
                 Statement::Alter { name, .. } | Statement::Drop { name, .. } => format!("DROP TABLE {}", quote_ident(name)),
@@ -172,6 +172,14 @@ fn work<'a>(
             };
             if known && let Some((code, message)) = privilege_statements::check(database, state, &probe).await {
                 return Ok(Err((code.to_string(), message)));
+            }
+            // The move is the engine's, over every row of the table.
+            if matches!(statement, Statement::Settle { .. })
+                && known
+                && let Some((code, message)) =
+                    policy_paths::held_refusal(database, state, &[probe], "SETTLE TABLE is not supported on a table with row-level security for this role").await
+            {
+                return Ok(Err(refuse(code, message)));
             }
         }
         if let Statement::Settle { name } = &statement {
@@ -276,6 +284,13 @@ fn view_of(name: &str, settled: &str, whole: &str, names: &[String]) -> String {
 /// The rule, checked against the table it is over: one the table cannot
 /// evaluate is refused with what the engine said of it.
 async fn check_rule(database: &Arc<Database>, state: &mut SessionState, name: &str, rule: &str) -> io::Result<Result<(), Failure>> {
+    // The moves ask it as a superuser: over another table, or through a
+    // function, it told its author what the author may not read.
+    if policy_paths::held_role(state)
+        && (policy_paths::holds_a_query(rule) || policy_paths::calls_a_routine(database, rule).await)
+    {
+        return Ok(Err(refuse("0A000", "a SETTLE WHEN condition with a query or a CREATE FUNCTION function in it is a superuser's to write")));
+    }
     let probe = format!("SELECT count(*) FROM {} WHERE ({rule})", quote_ident(name));
     Ok(match run_plain(database, state, &probe, false).await? {
         Ok(_) => Ok(()),
@@ -427,6 +442,15 @@ pub(crate) async fn move_rows(database: &Arc<Database>, name: &str) -> Result<u6
     if !database.has_table(name) || !database.has_table(&found.settled) {
         return Ok(0);
     }
+    // Rows its policies guard are not moved to where none does.
+    let acl = crate::core::rql::privileges::load_shared(database, None).await.map_err(engine)?;
+    let guarded = |table: &str| crate::core::rql::policies::rls_state(&acl, table).0;
+    if guarded(name) && !guarded(&found.settled) {
+        return Err(refuse(
+            "0A000",
+            format!("the rows of \"{name}\" are not settled: it has row-level security and \"{}\" does not", found.settled),
+        ));
+    }
     let table = quote_ident(name);
     let count = |rule: &str| format!("SELECT count(*)::text FROM {table} WHERE ({rule})");
     let counted = |rows: Vec<Vec<String>>| rows.first().and_then(|r| r.first()).and_then(|n| n.parse::<u64>().ok()).unwrap_or(0);
@@ -481,8 +505,26 @@ async fn move_in(
     }
     let before = format!("SELECT count(*)::text FROM {}", quote_ident(&found.settled));
     let had = counted(dp::rows(database, &before, Some(tx)).await.map_err(engine)?);
-    own.run(&format!("INSERT INTO {} ({names}) SELECT {names} FROM {} WHERE ({rule})", quote_ident(&found.settled), quote_ident(name))).await?;
-    own.run(&format!("DELETE FROM {} WHERE ({rule})", quote_ident(name))).await?;
+    // As the table's owner, no superuser unless it is one: these fire the
+    // triggers of either side, whose bodies are a client's.
+    let acl = crate::core::rql::privileges::load_shared(database, None).await.map_err(engine)?;
+    let mut job = None;
+    if let Some(owner) = crate::core::rql::privileges::owner_of(&acl, name) {
+        let superuser = crate::auth::lookup_role_in(database, owner, None).await.is_some_and(|r| r.is_superuser);
+        let as_owner = Principal { name: owner.to_string(), superuser, authenticated: true };
+        job = Some(std::mem::replace(&mut own.state.principal, as_owner));
+    }
+    own.state.system_catalog = false;
+    let mut moved =
+        own.run(&format!("INSERT INTO {} ({names}) SELECT {names} FROM {} WHERE ({rule})", quote_ident(&found.settled), quote_ident(name))).await;
+    if moved.is_ok() {
+        moved = own.run(&format!("DELETE FROM {} WHERE ({rule})", quote_ident(name))).await;
+    }
+    own.state.system_catalog = true;
+    if let Some(job) = job {
+        own.state.principal = job;
+    }
+    moved?;
     // Each row on one side: as many came as were asked for, and none is left.
     let left = counted(dp::rows(database, &count(&rule), Some(tx)).await.map_err(engine)?);
     let has = counted(dp::rows(database, &before, Some(tx)).await.map_err(engine)?);

@@ -288,8 +288,10 @@ async fn make_them(
         };
         // The role may write the table without owning it.
         let was = std::mem::replace(&mut state.view_internal, true);
+        let was_client = std::mem::replace(&mut state.client_text, false);
         let ran = Box::pin(run_statement_steps(database, state, statement)).await;
         state.view_internal = was;
+        state.client_text = was_client;
         if let Err(e) = ran? {
             return Ok(Err(e));
         }

@@ -17,7 +17,9 @@
 //!    write. `RETURNING` reports each written row, `merge_action()` as its
 //!    action.
 
-use super::trigger_exec::{cast_of, cast_of_oid, failure, field, key_columns, key_match, literal, query, query_in, quote_ident, visible_fields, Failure, Values};
+use super::trigger_exec::{cast_of, cast_of_oid, failure, field, key_match, literal, quote_ident, visible_fields, Failure, Values};
+// Each statement below carries expressions of the client's.
+use super::trigger_exec::{query_as_caller as query_in, query_text_as_caller as query};
 use super::*;
 use crate::core::rql::merge::{Action, Merge, WhenKind};
 
@@ -191,6 +193,28 @@ async fn holds(database: &Arc<Database>, state: &mut SessionState, condition: &s
     })
 }
 
+/// What `merge` reads, each part in a query of its own that names its
+/// relations: the target and the source, then every expression.
+fn reads(merge: &Merge) -> Vec<String> {
+    let mut out = vec![format!("SELECT 1 FROM {}", quote_ident(&merge.target)), format!("SELECT 1 FROM {}", merge.source)];
+    let mut expression = |e: &str| out.push(format!("SELECT ({e})"));
+    expression(&merge.on);
+    for clause in &merge.clauses {
+        if let Some(condition) = &clause.condition {
+            expression(condition);
+        }
+        match &clause.action {
+            Action::Update(set) => set.iter().for_each(|(_, value)| expression(value)),
+            Action::Insert { values: Some(values), .. } => values.iter().for_each(|value| expression(value)),
+            Action::Insert { values: None, .. } | Action::Delete | Action::Nothing => {}
+        }
+    }
+    if let Some(returning) = &merge.returning {
+        expression(returning);
+    }
+    out
+}
+
 /// Runs `merge` and answers it.
 pub(super) async fn run_merge<S>(
     database: &Arc<Database>,
@@ -207,12 +231,23 @@ where
     if read_only {
         return fail_statement(state, stream, "25006", &read_only_message("MERGE")).await;
     }
+    if policy_paths::held_role(state)
+        && let Some((code, message)) = Box::pin(policy_paths::held_refusal(
+            database,
+            state,
+            &reads(&merge),
+            "MERGE is not supported here when it reads or writes a table with row-level security",
+        ))
+        .await
+    {
+        return fail_statement(state, stream, code, &message).await;
+    }
     let Some(view) = database.schema_view(&merge.target) else {
         return fail_statement(state, stream, "42P01", &format!("relation \"{}\" does not exist", merge.target)).await;
     };
     let schema = view.schema().clone();
     drop(view);
-    if key_columns(&schema).is_none() && merge.clauses.iter().any(|c| matches!(c.action, Action::Update(_) | Action::Delete)) {
+    if !crate::core::rql::triggers::names_rows(&schema) && merge.clauses.iter().any(|c| matches!(c.action, Action::Update(_) | Action::Delete)) {
         return fail_statement(
             state,
             stream,

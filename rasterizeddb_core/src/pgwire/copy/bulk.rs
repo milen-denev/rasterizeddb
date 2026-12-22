@@ -793,7 +793,7 @@ impl Lane {
             return None;
         }
         let rights = crate::core::rql::privileges::load_shared(database, Some(tx)).await.ok()?;
-        if crate::core::rql::policies::rls_state(&rights, table).0 {
+        if crate::core::rql::policies::governed(database, &rights, table, Some(tx)).await {
             return None;
         }
         let Relation::Plain(target) = database.relation(table)? else { return None };

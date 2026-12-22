@@ -309,6 +309,11 @@ where
                     return Err(format!("policy \"{name}\" for table \"{table}\" does not exist"));
                 };
                 if let Some(roles) = roles {
+                    for role in roles.iter().filter(|r| *r != "public") {
+                        if !role_exists(database, role, tx).await {
+                            return Err(format!("role \"{role}\" does not exist"));
+                        }
+                    }
                     policy.roles = roles;
                 }
                 if using.is_some() {
@@ -788,6 +793,8 @@ where
                         let defaults = format!("relation = {}", crate::auth::quote(&relation));
                         privileges::delete_where(database, &defaults, tx).await.map_err(|e| fail("XX000", e))?;
                     }
+                    // Out of the policies that name it, as PostgreSQL does.
+                    crate::core::rql::policies::forget_role(database, r, tx).await.map_err(|e| fail("XX000", e))?;
                 }
                 Ok("DROP OWNED")
             }
@@ -814,7 +821,7 @@ pub(super) async fn check(database: &Arc<Database>, state: &SessionState, stmt: 
     if state.principal.may_administer() {
         return None;
     }
-    check_role(database, state.principal.name.as_str(), state.current_tx(), stmt).await
+    check_reading(database, state.principal.name.as_str(), state.current_tx(), stmt, &state.policy_reads).await
 }
 
 /// The refusal of a `CREATE` of a schema object by a role that may not
@@ -923,6 +930,26 @@ pub(crate) async fn check_role(
     tx: Option<crate::core::mvcc::transaction::TxId>,
     stmt: &str,
 ) -> Option<(&'static str, String)> {
+    let none = std::collections::HashSet::new();
+    check_reading(database, me, tx, stmt, &none).await
+}
+
+/// [`check_role`], but for the reads of the relations in `asked`: those a
+/// row security policy put in the statement, asked for when it did.
+async fn check_reading(
+    database: &Arc<Database>,
+    me: &str,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
+    stmt: &str,
+    asked: &std::collections::HashSet<String>,
+) -> Option<(&'static str, String)> {
+    // A name the scan below reads otherwise than the parsers do (a space
+    // that is not ASCII) would be asked about as no relation at all.
+    if !stmt.is_ascii()
+        && let Some(problem) = crate::core::rql::lock_set::unclosed(stmt, false)
+    {
+        return Some(("42601", problem));
+    }
     // Its first words decide what is checked below, so a leading note must
     // not hide them.
     let stmt = crate::core::sql_scan::after_leading_comments(stmt);
@@ -1004,6 +1031,9 @@ pub(crate) async fn check_role(
         } else {
             written_as(stmt, r.span.start).unwrap_or(write)
         };
+        if privilege == "SELECT" && asked.contains(&r.name) {
+            continue;
+        }
         // A locking read needs UPDATE besides SELECT, as in PostgreSQL.
         if privilege == "SELECT" && locking && !privileges::allows(&rows, me, &r.name, "UPDATE") {
             return Some(("42501", format!("permission denied for table {}", r.name)));
@@ -1176,7 +1206,7 @@ pub(super) async fn object_ddl_gate(database: &Arc<Database>, state: &SessionSta
     let kind_at = if head.get(1).is_some_and(|w| w == "OR") { 3 } else { 1 };
     let names_one = matches!(head.first().map(String::as_str), Some("CREATE" | "ALTER" | "DROP"))
         && matches!(head.get(kind_at).map(String::as_str), Some("FUNCTION" | "PROCEDURE" | "TYPE" | "DOMAIN" | "TRIGGER"));
-    if !names_one || state.view_internal {
+    if !names_one || !state.role_rights() {
         return None;
     }
     let tx = state.current_tx();
@@ -1405,11 +1435,24 @@ fn view_owner_refusal<'a>(
 /// (`view_owner_refusal`). Run after the caller's check, which did not see
 /// these bodies (`functions::inline_calls` with `invokers_only`).
 pub(super) async fn definer_refusal(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<(&'static str, String)> {
-    use crate::core::rql::functions;
-    if state.principal.may_administer() || !functions::may_call_a_routine(database, stmt).await {
+    if state.principal.may_administer() {
         return None;
     }
-    let tx = state.current_tx();
+    definer_refusal_of(database, state.principal.name.as_str(), state.current_tx(), stmt).await
+}
+
+/// [`definer_refusal`] for `me`, a role that does not administer: what a
+/// policy's expression is asked as well (`policies::context`).
+pub(crate) async fn definer_refusal_of(
+    database: &Arc<Database>,
+    me: &str,
+    tx: Option<crate::core::mvcc::transaction::TxId>,
+    stmt: &str,
+) -> Option<(&'static str, String)> {
+    use crate::core::rql::functions;
+    if !functions::may_call_a_routine(database, stmt).await {
+        return None;
+    }
     let rows = match privileges::load_shared(database, tx).await {
         Ok(rows) => rows,
         Err(e) => return Some(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
@@ -1417,7 +1460,6 @@ pub(super) async fn definer_refusal(database: &Arc<Database>, state: &SessionSta
     if !rows.iter().any(|r| r.privilege == privileges::DEFINER) {
         return None;
     }
-    let me = state.principal.name.as_str();
     for name in functions::called_routines(database, stmt) {
         let key = format!("@function:{name}");
         if !privileges::is_definer(&rows, &key) {
@@ -1441,6 +1483,8 @@ pub(super) async fn definer_refusal(database: &Arc<Database>, state: &SessionSta
                 Ok(text) => text.unwrap_or(routine.body.clone()),
                 Err((code, message)) => return Some((code, message)),
             };
+            // (`TABLE t` as the SELECT it is, or it named no relation.)
+            let body = crate::core::sql_scan::statement_shorthands(&body);
             for r in crate::core::rql::lock_set::relation_references(&body) {
                 if r.name.starts_with("__") || !relation_exists(database, &r.name, tx).await {
                     continue;

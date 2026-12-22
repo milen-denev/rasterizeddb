@@ -275,7 +275,7 @@ async fn run(database: &Arc<Database>, state: &mut SessionState, parsed: Result<
     };
     let word = if matches!(statement, Statement::Export { .. }) { "EXPORT CRDB" } else { "IMPORT CRDB" };
     let mut refusal = read_only(state).then(|| refuse("25006", read_only_message(word)));
-    if refusal.is_none() && !state.view_internal {
+    if refusal.is_none() && state.role_rights() {
         // What the statement does, asked as the statements that do it.
         let probes: Vec<String> = match &statement {
             Statement::Export { table, pieces, drain, .. } => {
@@ -296,6 +296,22 @@ async fn run(database: &Arc<Database>, state: &mut SessionState, parsed: Result<
             if let Some((code, message)) = privilege_statements::check(database, state, &probe).await {
                 refusal = Some((code.to_string(), message));
                 break;
+            }
+            // The rows go past the scan and the store that hold a role to
+            // its row-level security.
+            if !state.principal.may_administer() {
+                let actor = crate::core::rql::policies::Actor { role: &state.principal.name, superuser: false };
+                match crate::core::rql::policies::context(database, &probe, &actor, state.current_tx()).await {
+                    Ok(None) => {}
+                    Ok(Some(_)) => {
+                        refusal = Some(refuse("0A000", format!("{word} is not supported on a table with row-level security for this role")));
+                        break;
+                    }
+                    Err((code, message)) => {
+                        refusal = Some((code.to_string(), message));
+                        break;
+                    }
+                }
             }
         }
     }

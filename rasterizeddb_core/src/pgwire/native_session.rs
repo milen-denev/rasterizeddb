@@ -1019,6 +1019,8 @@ impl NativeSession {
                 // `COMMENT ON TABLE | COLUMN …`: stored by pgwire's path
                 // (`rql::comments`); the engine has no statement of that name.
                 || crate::core::rql::comments::parse(stmt).is_some()
+                // Row-level security's statements (`rql::policies`).
+                || crate::core::rql::policies::parse_policy_statement(stmt).is_some()
         };
         // A correlated scalar subquery and a derived table are both written
         // in parentheses: a statement with none has neither, and is not
@@ -1051,6 +1053,13 @@ impl NativeSession {
             head_end -= 1;
         }
         let upper_head = stmt[..head_end].to_ascii_uppercase();
+        // A table's row-level security policies are dropped with it and
+        // follow its columns' names (`policies::rename_column`).
+        if (upper_head.starts_with("ALTER TABLE") || upper_head.starts_with("DROP TABLE"))
+            && database.has_table(crate::core::rql::policies::POLICY_TABLE)
+        {
+            return true;
+        }
         if upper_head.starts_with("CREATE TEMP")
             || upper_head.starts_with("CREATE LOCAL TEMP")
             || upper_head.starts_with("CREATE GLOBAL TEMP")
@@ -1077,6 +1086,12 @@ impl NativeSession {
         if (has(b"val") && (has(b"nextval") || has(b"currval") || has(b"setval") || has(b"lastval")))
             || has(b"pg_get_serial_sequence")
         {
+            return true;
+        }
+        // `set_config(…)` sets the session's: the engine has no such
+        // function. Outside a block what it set lasts for the statement
+        // (the module's notes on settings).
+        if has(b"set_config") {
             return true;
         }
         {
@@ -1226,6 +1241,15 @@ impl NativeSession {
             }
         }
         self.keep_temp_tables(&state);
+        // A role `set_config` took for the session goes with this statement's
+        // state, and the next statement would run with the login role's
+        // rights: refused, rather than answered as set.
+        if state.session_user.is_some()
+            && answer.first() != Some(&3)
+            && crate::core::sql_scan::starts_with_keyword(query.trim(), "SELECT")
+        {
+            answer = native_error("0A000", "a role set outside a transaction block is not kept over the native protocol: BEGIN one first");
+        }
         // Not reachable for a statement that is not transaction control, but
         // a block left open here would hold its locks with no client to end
         // it.
@@ -1234,6 +1258,7 @@ impl NativeSession {
             self.database.block_ddl_abort(t.id).await;
             t.abort_unless_aborted(&self.database);
             t.owner.release();
+            state.advisory.end_block();
         }
         answer
     }
@@ -1338,6 +1363,7 @@ impl NativeSession {
                 self.database.block_ddl_abort(t.id).await;
                 t.abort_unless_aborted(&self.database);
                 t.owner.release();
+                state.advisory.end_block();
                 answer.extend_from_slice(&simple_error(
                     "0A000",
                     "the transaction was rolled back: a multiplexed (rastcp/2) connection is shared by many \
@@ -1404,6 +1430,7 @@ impl NativeSession {
                     self.database.block_ddl_abort(t.id).await;
                     t.abort_unless_aborted(&self.database);
                     t.owner.release();
+                    state.advisory.end_block();
                     self.poisoned.store(true, Ordering::Release);
                 }
                 sink.out
@@ -1465,6 +1492,7 @@ impl NativeSession {
                     self.database.block_ddl_abort(t.id).await;
                     t.abort_unless_aborted(&self.database);
                     t.owner.release();
+                    state.advisory.end_block();
                     self.poisoned.store(true, Ordering::Release);
                 }
                 native_error("XX000", &e.to_string())

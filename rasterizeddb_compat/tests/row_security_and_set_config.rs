@@ -1,0 +1,238 @@
+//! Row-level security over a real connection: a parent's policies on its
+//! partitions, a policy reading `current_setting`, writes from several
+//! sessions at once; `set_config` with bound parameters; and a table
+//! function's column aliases inside a counted derived table. The expected
+//! values are PostgreSQL 18's.
+
+use rasterizeddb_compat::TestServer;
+use tokio_postgres::{Client, SimpleQueryMessage};
+
+async fn client(server: &TestServer) -> Client {
+    let (client, conn) = tokio_postgres::connect(&server.url(), tokio_postgres::NoTls).await.expect("connect");
+    tokio::spawn(conn);
+    client
+}
+
+async fn run(c: &Client, sql: &str) {
+    c.simple_query(sql).await.unwrap_or_else(|e| panic!("{sql}: {e} {:?}", e.as_db_error()));
+}
+
+async fn rows(c: &Client, sql: &str) -> String {
+    let rows: Vec<String> = c
+        .simple_query(sql)
+        .await
+        .unwrap_or_else(|e| panic!("{sql}: {e} {:?}", e.as_db_error()))
+        .into_iter()
+        .filter_map(|m| match m {
+            SimpleQueryMessage::Row(r) => {
+                Some((0..r.len()).map(|i| r.get(i).unwrap_or("-").to_string()).collect::<Vec<_>>().join("|"))
+            }
+            _ => None,
+        })
+        .collect();
+    rows.join(" ")
+}
+
+async fn refused(c: &Client, sql: &str) -> String {
+    let e = c.simple_query(sql).await.expect_err(sql);
+    e.as_db_error().unwrap_or_else(|| panic!("{sql}: not a server error: {e}")).code().code().to_string()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn set_config_takes_parameters_and_expressions() {
+    let server = TestServer::start().await.expect("server");
+    let mut c = client(&server).await;
+    let one = |r: tokio_postgres::Row| r.get::<_, Option<String>>(0);
+    assert_eq!(one(c.query_one("SELECT set_config('app.org', $1, false)", &[&"o'1"]).await.expect("bound")).as_deref(), Some("o'1"));
+    assert_eq!(rows(&c, "SELECT current_setting('app.org')").await, "o'1");
+    let r = c.query_one("SELECT set_config($1, $2, $3)", &[&"app.b", &"2", &false]).await.expect("all bound");
+    assert_eq!((r.columns()[0].name(), one(r.clone()).as_deref()), ("set_config", Some("2")));
+    assert_eq!(rows(&c, "SELECT set_config('app.c', (1 + 2)::text, false) AS x, current_setting('app.c'), 7").await, "3|3|7");
+    // Local to the transaction, by a prepared statement run twice.
+    let prepared = c.prepare("SELECT set_config('app.org', $1, true)").await.expect("prepare");
+    for org in ["4", "5"] {
+        let t = c.transaction().await.expect("begin");
+        t.query_one(&prepared, &[&org]).await.expect("local");
+        assert_eq!(one(t.query_one("SELECT current_setting('app.org', true)", &[]).await.unwrap()).as_deref(), Some(org));
+        t.commit().await.expect("commit");
+        assert_eq!(rows(&c, "SELECT current_setting('app.org')").await, "o'1");
+    }
+    assert_eq!(rows(&c, "SELECT set_config('app.org', NULL, false)").await, "");
+    assert_eq!(refused(&c, "SELECT set_config(NULL, 'x', false)").await, "22004");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parents_policies_hold_its_partitions() {
+    let server = TestServer::start().await.expect("server");
+    let c = client(&server).await;
+    for sql in [
+        "CREATE ROLE portal",
+        "CREATE TABLE hist (id int, org int, at timestamptz NOT NULL, note text) PARTITION BY RANGE (at)",
+        "CREATE TABLE hist_25 PARTITION OF hist FOR VALUES FROM ('2025-01-01') TO ('2026-01-01')",
+        "INSERT INTO hist VALUES (1, 1, '2025-03-01', 'a'), (2, 2, '2025-03-02', 'b')",
+        "ALTER TABLE hist ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY org ON hist TO portal USING (org = current_setting('app.org', true)::int)",
+        "CREATE TABLE hist_26 PARTITION OF hist FOR VALUES FROM ('2026-01-01') TO ('2027-01-01')",
+        "INSERT INTO hist VALUES (3, 1, '2026-03-01', 'c'), (4, 2, '2026-03-02', 'd')",
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON hist TO portal",
+        "SET ROLE portal",
+    ] {
+        run(&c, sql).await;
+    }
+    assert_eq!(rows(&c, "SELECT count(*) FROM hist").await, "0", "no organisation set");
+    c.query_one("SELECT set_config('app.org', $1, false)", &[&"1"]).await.expect("set");
+    for (sql, expected) in [
+        ("SELECT id FROM hist ORDER BY id", "1 3"),
+        ("SELECT count(*) FROM hist", "2"),
+        ("SELECT count(*), min(id), max(id), max(at) < '2026-03-02' FROM hist", "2|1|3|t"),
+        ("SELECT org, count(*) FROM hist GROUP BY org ORDER BY org", "1|2"),
+        ("SELECT id FROM hist ORDER BY at DESC LIMIT 1", "3"),
+        ("SELECT id FROM hist WHERE at >= '2026-01-01'", "3"),
+        ("WITH h AS (SELECT * FROM hist) SELECT count(*) FROM h", "2"),
+    ] {
+        assert_eq!(rows(&c, sql).await, expected, "{sql}");
+    }
+    // A prepared read sees the setting of each run.
+    let prepared = c.prepare("SELECT count(*) FROM hist WHERE id > $1").await.expect("prepare");
+    for (org, expected) in [("1", 2i64), ("2", 2), ("3", 0), ("1", 2)] {
+        c.query_one("SELECT set_config('app.org', $1, false)", &[&org]).await.expect("set");
+        assert_eq!(c.query_one(&prepared, &[&0i32]).await.expect("read").get::<_, i64>(0), expected, "org {org}");
+    }
+    run(&c, "INSERT INTO hist SELECT 5, 1, '2026-04-01', 'e'").await;
+    assert_eq!(refused(&c, "INSERT INTO hist SELECT 6, 2, '2026-04-01', 'f'").await, "42501");
+    assert_eq!(refused(&c, "INSERT INTO hist VALUES (7, 1, '2026-04-01', 'g'), (8, 2, '2025-04-01', 'h')").await, "42501");
+    assert_eq!(rows(&c, "SELECT id FROM hist ORDER BY id").await, "1 3 5");
+    run(&c, "RESET ROLE").await;
+    assert_eq!(rows(&c, "SELECT id FROM hist ORDER BY id").await, "1 2 3 4 5");
+    run(&c, "DROP POLICY org ON hist").await;
+    run(&c, "ALTER TABLE hist DISABLE ROW LEVEL SECURITY").await;
+    run(&c, "SET ROLE portal").await;
+    assert_eq!(rows(&c, "SELECT count(*) FROM hist").await, "5", "off again");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_updates_under_row_security_lose_nothing() {
+    let server = TestServer::start().await.expect("server");
+    let c = client(&server).await;
+    for sql in [
+        "CREATE ROLE w",
+        "CREATE TABLE n (id int PRIMARY KEY, v int, w int)",
+        "INSERT INTO n VALUES (1, 0, 0)",
+        "CREATE TABLE step (id int PRIMARY KEY, by_ int)",
+        "INSERT INTO step VALUES (1, 1)",
+        "ALTER TABLE n ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY p ON n TO w USING (id > 0)",
+        "GRANT SELECT, UPDATE ON n, step TO w",
+    ] {
+        run(&c, sql).await;
+    }
+    let mut tasks = Vec::new();
+    for _ in 0..6 {
+        let c = client(&server).await;
+        tasks.push(tokio::spawn(async move {
+            run(&c, "SET ROLE w").await;
+            for _ in 0..25 {
+                run(&c, "UPDATE n SET v = v + 1 WHERE id = 1").await;
+                run(&c, "UPDATE n SET w = n.w + s.by_ FROM step s WHERE s.id = n.id").await;
+            }
+        }));
+    }
+    for t in tasks {
+        t.await.expect("writer");
+    }
+    assert_eq!(rows(&c, "SELECT v, w FROM n").await, "150|150");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_table_functions_aliases_reach_a_counted_derived_table() {
+    let server = TestServer::start().await.expect("server");
+    let c = client(&server).await;
+    run(&c, "CREATE TABLE q1 (id int PRIMARY KEY, a int)").await;
+    run(&c, "INSERT INTO q1 VALUES (1, 10), (2, 20)").await;
+    for (sql, expected) in [
+        ("SELECT count(*) FROM (SELECT q1.id, v.n FROM q1 JOIN unnest(array[1,2], array[5,6]) AS v(id, n) ON v.id = q1.id) x", "2"),
+        ("SELECT sum(x.n) FROM (SELECT q1.id, v.n FROM q1 JOIN unnest(array[1,2], array[5,6]) AS v(id, n) ON v.id = q1.id) x", "11"),
+        ("SELECT count(*) FROM (SELECT q1.id FROM q1 JOIN (VALUES (1, 5)) AS v(id, n) ON v.id = q1.id) x", "1"),
+        ("SELECT count(*) FROM (SELECT q1.id FROM q1 JOIN generate_series(2, 3) AS g(k) ON g.k = q1.id) x", "1"),
+        ("SELECT count(*) FROM (SELECT * FROM generate_series(1, 5) AS g(k) WHERE k > 2) x", "3"),
+    ] {
+        assert_eq!(rows(&c, sql).await, expected, "{sql}");
+    }
+}
+
+/// A read, then a guarded write, in one transaction: a write reported as
+/// done is one the counter shows, for a role under row security and for one
+/// exempt from it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_version_guard_counts_only_writes_that_stand() {
+    guarded("BEGIN", true).await;
+}
+
+/// A transaction's advisory lock is held until its commit is seen by all:
+/// the next holder reads what this one wrote.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_transactions_advisory_lock_outlives_its_commit() {
+    guarded("BEGIN; SELECT pg_advisory_xact_lock(7712)", false).await;
+    guarded("BEGIN; SELECT pg_advisory_xact_lock(hashtextextended('lu', 0))", false).await;
+}
+
+/// `won` writes counted by the sessions against the counter they raised.
+/// Without the guard every write must win.
+async fn guarded(open: &str, guard: bool) {
+    let server = TestServer::start().await.expect("server");
+    let c = client(&server).await;
+    for sql in [
+        "CREATE ROLE cmp_x",
+        "CREATE TABLE lu (id int PRIMARY KEY, n bigint)",
+        "INSERT INTO lu VALUES (1, 0)",
+        "ALTER TABLE lu ENABLE ROW LEVEL SECURITY",
+        "CREATE POLICY lu_all ON lu USING (true) WITH CHECK (true)",
+        "GRANT SELECT, UPDATE ON lu TO cmp_x",
+    ] {
+        run(&c, sql).await;
+    }
+    for role in ["SET ROLE cmp_x", "RESET ROLE"] {
+        run(&c, "UPDATE lu SET n = 0").await;
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            let c = client(&server).await;
+            let open = open.to_string();
+            tasks.push(tokio::spawn(async move {
+                run(&c, role).await;
+                let mut won = 0;
+                for _ in 0..20 {
+                    run(&c, &open).await;
+                    let v = rows(&c, "SELECT n FROM lu WHERE id = 1").await;
+                    let v: i64 = v.parse().expect("a count");
+                    let also = if guard { format!(" AND n = {v}") } else { String::new() };
+                    let got = rows(&c, &format!("UPDATE lu SET n = {v} + 1 WHERE id = 1{also} RETURNING id")).await;
+                    run(&c, "COMMIT").await;
+                    won += i64::from(got == "1");
+                }
+                won
+            }));
+        }
+        let mut won = 0;
+        for t in tasks {
+            won += t.await.expect("writer");
+        }
+        assert_eq!(rows(&c, "SELECT n FROM lu").await, won.to_string(), "{role}: {open}");
+        assert!(if guard { won > 0 } else { won == 160 }, "{role}: {won}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn advisory_keys_are_any_expression_and_come_from_rows() {
+    let server = TestServer::start().await.expect("server");
+    let (a, b) = (client(&server).await, client(&server).await);
+    assert_eq!(rows(&a, "SELECT hashtextextended('x', 0), hashtext('abc'), hashtextextended(NULL, 0)").await, "-474845166489675639|-785388649|-");
+    run(&a, "BEGIN").await;
+    assert_eq!(rows(&a, "SELECT pg_advisory_xact_lock(k) FROM unnest(array[1,2]::bigint[]) AS v(k)").await, " ");
+    a.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", &[&"job"]).await.expect("a bound name");
+    assert_eq!(rows(&b, "SELECT pg_try_advisory_lock(k) AS ok FROM generate_series(1, 3) AS v(k) ORDER BY k").await, "f f t");
+    assert_eq!(rows(&b, "SELECT pg_try_advisory_lock(hashtextextended('job', 0))").await, "f");
+    run(&a, "COMMIT").await;
+    assert_eq!(rows(&b, "SELECT pg_try_advisory_lock(k) FROM generate_series(1, 2) AS v(k)").await, "t t");
+    assert_eq!(rows(&b, "SELECT pg_try_advisory_lock(hashtextextended('job', 0))").await, "t");
+    assert_eq!(rows(&b, "SELECT pg_try_advisory_lock(k) FROM generate_series(1, 0) AS v(k)").await, "");
+}

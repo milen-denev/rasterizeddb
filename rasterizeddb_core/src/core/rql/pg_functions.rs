@@ -73,6 +73,8 @@ pub enum PgFunc {
     SubstringIndex,
     Translate,
     Ascii,
+    HashText,
+    HashTextExtended,
     Chr,
     StartsWith,
     /// `pg_input_is_valid(text, type)`: whether the text reads as a value
@@ -369,6 +371,57 @@ fn range_bound_type(range: &DbType) -> DbType {
     }
 }
 
+/// PostgreSQL's `hash_bytes_extended` (Bob Jenkins' lookup3) over `key`:
+/// `hashtextextended`'s value, whose low half with a zero seed is
+/// `hashtext`'s, so a key made from a name is the key PostgreSQL makes.
+pub(crate) fn hash_bytes(key: &[u8], seed: u64) -> u64 {
+    let rot = |x: u32, k: u32| x.rotate_left(k);
+    let word = |b: &[u8]| u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+    let mix = |mut a: u32, mut b: u32, mut c: u32| {
+        a = a.wrapping_sub(c) ^ rot(c, 4);
+        c = c.wrapping_add(b);
+        b = b.wrapping_sub(a) ^ rot(a, 6);
+        a = a.wrapping_add(c);
+        c = c.wrapping_sub(b) ^ rot(b, 8);
+        b = b.wrapping_add(a);
+        a = a.wrapping_sub(c) ^ rot(c, 16);
+        c = c.wrapping_add(b);
+        b = b.wrapping_sub(a) ^ rot(a, 19);
+        a = a.wrapping_add(c);
+        c = c.wrapping_sub(b) ^ rot(b, 4);
+        b = b.wrapping_add(a);
+        (a, b, c)
+    };
+    let mut a = 0x9e37_79b9u32.wrapping_add(key.len() as u32).wrapping_add(3_923_095);
+    let (mut b, mut c) = (a, a);
+    if seed != 0 {
+        a = a.wrapping_add((seed >> 32) as u32);
+        b = b.wrapping_add(seed as u32);
+        (a, b, c) = mix(a, b, c);
+    }
+    let mut blocks = key.chunks_exact(12);
+    for k in &mut blocks {
+        (a, b, c) = mix(a.wrapping_add(word(&k[0..4])), b.wrapping_add(word(&k[4..8])), c.wrapping_add(word(&k[8..12])));
+    }
+    // (The lowest byte of `c` is the length's.)
+    for (i, byte) in blocks.remainder().iter().enumerate() {
+        let byte = *byte as u32;
+        match i {
+            0..4 => a = a.wrapping_add(byte << (8 * i)),
+            4..8 => b = b.wrapping_add(byte << (8 * (i - 4))),
+            _ => c = c.wrapping_add(byte << (8 * (i - 7))),
+        }
+    }
+    c = (c ^ b).wrapping_sub(rot(b, 14));
+    a = (a ^ c).wrapping_sub(rot(c, 11));
+    b = (b ^ a).wrapping_sub(rot(a, 25));
+    c = (c ^ b).wrapping_sub(rot(b, 16));
+    a = (a ^ c).wrapping_sub(rot(c, 4));
+    b = (b ^ a).wrapping_sub(rot(a, 14));
+    c = (c ^ b).wrapping_sub(rot(b, 24));
+    ((b as u64) << 32) | c as u64
+}
+
 /// Every name [`lookup`] answers, upper case: what routes a call to the
 /// evaluator from a select list or a `WHERE` (`expr::is_function`).
 pub const NAMES: &[&str] = &[
@@ -378,7 +431,7 @@ pub const NAMES: &[&str] = &[
     "__RDB_SEARCH_MATCH", "__RDB_SEARCH_SCORE", "__RDB_SEARCH_HIGHLIGHT", "__RDB_SEARCH_SNIPPET",
     "__RDB_JS",
     "LEFT", "RIGHT", "SUBSTR", "SUBSTRING", "STRPOS", "POSITION", "REVERSE", "REPEAT", "CONCAT", "CONCAT_WS",
-    "SPLIT_PART", "SUBSTRING_INDEX", "TRANSLATE", "ASCII", "CHR", "STARTS_WITH", "INITCAP", "MD5", "TO_HEX", "RDB_ROUTE_BLOCK", "RDB_ROUTE_POINT", "RDB_SHARD_OF", "QUOTE_LITERAL",
+    "SPLIT_PART", "SUBSTRING_INDEX", "TRANSLATE", "ASCII", "HASHTEXT", "HASHTEXTEXTENDED", "CHR", "STARTS_WITH", "INITCAP", "MD5", "TO_HEX", "RDB_ROUTE_BLOCK", "RDB_ROUTE_POINT", "RDB_SHARD_OF", "QUOTE_LITERAL",
     "FORMAT", "REGEXP_REPLACE", "CEIL", "CEILING", "FLOOR", "SIGN", "POWER", "POW", "SQRT", "CBRT", "EXP", "LN",
     "LOG", "LOG10", "PI", "DEGREES", "RADIANS", "RANDOM", "DIV", "GCD", "LCM", "WIDTH_BUCKET", "FACTORIAL", "JUSTIFY_HOURS", "JUSTIFY_DAYS", "JUSTIFY_INTERVAL", "MAKE_DATE", "MAKE_TIMESTAMP", "HOST", "ABBREV", "TSVECTOR_TO_ARRAY", "SETWEIGHT",
     "TO_TIMESTAMP", "TO_DATE", "TO_CHAR", "AGE", "ENCODE", "DECODE", "JSON_BUILD_OBJECT", "JSONB_BUILD_OBJECT",
@@ -464,6 +517,8 @@ pub fn lookup(upper: &str, n: usize) -> Option<Result<PgFunc, String>> {
         "SUBSTRING_INDEX" => (SubstringIndex, &[3]),
         "TRANSLATE" => (Translate, &[3]),
         "ASCII" => (Ascii, &[1]),
+        "HASHTEXT" => (HashText, &[1]),
+        "HASHTEXTEXTENDED" => (HashTextExtended, &[2]),
         "CHR" => (Chr, &[1]),
         "STARTS_WITH" => (StartsWith, &[2]),
         "PG_INPUT_IS_VALID" => (PgInputIsValid, &[2]),
@@ -724,7 +779,7 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
             let types: Vec<DbType> = args.iter().map(crate::core::rql::expr::static_type).collect();
             more::answers(index, &types)
         }
-        Strpos | Ascii | JsonbArrayLength | NumNonnulls | NumNulls | Cardinality | WidthBucket | VectorDims => DbType::I32,
+        Strpos | Ascii | HashText | JsonbArrayLength | NumNonnulls | NumNulls | Cardinality | WidthBucket | VectorDims => DbType::I32,
         L2Distance | CosineDistance | InnerProduct | NegativeInnerProduct | L1Distance | VectorNorm => DbType::F64,
         Knn | SearchMatch => DbType::BOOL,
         SearchScore => DbType::F64,
@@ -739,7 +794,7 @@ pub fn result_type(func: PgFunc, args: &[Expr]) -> DbType {
         RdbRegtype => DbType::STRING,
         TickText => DbType::STRING,
         TickFloor => first(),
-        RdbRouteBlock | RdbShardOf => DbType::I64,
+        RdbRouteBlock | RdbShardOf | HashTextExtended => DbType::I64,
         Ceil | Floor | Sign | Sqrt => {
             if first() == DbType::DECIMAL {
                 DbType::DECIMAL
@@ -2050,6 +2105,8 @@ pub fn call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                     .collect(),
             )
         }
+        HashText => int_value(hash_bytes(s(0).as_bytes(), 0) as i32 as i64),
+        HashTextExtended => int_value(hash_bytes(s(0).as_bytes(), int_of(&args[1], "the seed")? as u64) as i64),
         Ascii => int_value(s(0).chars().next().map_or(0, |c| c as i64)),
         Chr => {
             let code = int_of(&args[0], "the code")?;

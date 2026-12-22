@@ -8,7 +8,7 @@
 //! (`declared_partitions::may_name_a_parent`), so a database with none pays
 //! one catalogue-bit test per statement.
 
-use super::trigger_exec::{cast_of, field, literal, query, quote_ident, visible_fields};
+use super::trigger_exec::{cast_of, field, literal, query, query_as_caller, quote_ident, visible_fields};
 use super::view_statements::{run_internal, run_internal_ddl};
 use super::*;
 use crate::core::mvcc::table_locks::TableMode;
@@ -241,16 +241,21 @@ fn compared_instant(literal: Kind, inner: &str) -> Option<Scalar> {
     Scalar::parse(literal, inner)
 }
 
-/// `expressions`, each cast to the type beside it, as the engine prints them.
+/// `expressions`, each cast to the type beside it, as the engine prints
+/// them; `client` when a client wrote them (a value of its `INSERT`, a
+/// bound), which holds them to its role, and not a column's own default.
 async fn evaluate(
     database: &Arc<Database>,
     state: &mut SessionState,
     expressions: &[(String, &str)],
+    client: bool,
 ) -> io::Result<Result<Vec<Option<String>>, Failure>> {
     let mut out = Vec::with_capacity(expressions.len());
     for chunk in expressions.chunks(VALUES_PER_QUERY) {
         let items: Vec<String> = chunk.iter().map(|(e, cast)| format!("CAST(({e}) AS {cast})")).collect();
-        match query(database, state, &format!("SELECT {}", items.join(", "))).await? {
+        let sql = format!("SELECT {}", items.join(", "));
+        let ran = if client { query_as_caller(database, state, &sql, &[]).await? } else { query(database, state, &sql).await? };
+        match ran {
             Ok(rows) => {
                 let mut row = rows.rows.into_iter().next().unwrap_or_default();
                 row.resize(chunk.len(), None);
@@ -316,7 +321,7 @@ async fn bound_of(
                 .filter(|(_, e)| **e == 0)
                 .map(|((at, text), _)| (text.to_string(), bound_casts[*at]))
                 .collect();
-            let mut computed = match evaluate(database, state, &expressions).await? {
+            let mut computed = match evaluate(database, state, &expressions, true).await? {
                 Ok(values) => values.into_iter(),
                 Err(e) => return Ok(Err(e)),
             };
@@ -365,7 +370,7 @@ async fn bound_of(
             let is_null = |text: &str| text.trim().eq_ignore_ascii_case("NULL");
             let kind = loaded.kinds[0];
             let expressions: Vec<(String, &str)> = items.iter().filter(|i| !is_null(i)).map(|i| (i.clone(), loaded.casts[0])).collect();
-            let computed = match evaluate(database, state, &expressions).await? {
+            let computed = match evaluate(database, state, &expressions, true).await? {
                 Ok(values) => values,
                 Err(e) => return Ok(Err(e)),
             };
@@ -440,7 +445,7 @@ fn unique_refusal(what: &str, keys: &[String]) -> Failure {
 
 /// The owner's alone, as `ALTER TABLE` of the parent is.
 async fn owner_refusal(database: &Arc<Database>, state: &SessionState, table: &str) -> Option<Failure> {
-    if state.view_internal {
+    if !state.role_rights() {
         return None;
     }
     let probe = format!("ALTER TABLE {} RENAME COLUMN a TO b", quote_ident(table));
@@ -865,11 +870,6 @@ fn object_table(stmt: &str) -> Option<(&'static str, String)> {
         return None;
     } else if toks.iter().take(4).any(|t| lock_set::is_kw(t, "TRIGGER")) {
         "a trigger"
-    } else if kw(1, "POLICY") {
-        "a row-level security policy"
-    } else if kw(1, "TABLE") && toks.iter().any(|t| lock_set::is_kw(t, "SECURITY")) && toks.iter().any(|t| lock_set::is_kw(t, "LEVEL")) {
-        let (name, _, _) = lock_set::relation_span_at(&toks, if kw(2, "IF") { 4 } else { 2 })?;
-        return Some(("row-level security", name));
     } else {
         return None;
     };
@@ -990,7 +990,7 @@ where
     let refusal = match refusal {
         Some(r) => Some(r),
         // Before the catalogue guards, which hold the owner's check.
-        None if !state.view_internal => {
+        None if state.role_rights() => {
             privilege_statements::check(database, state, stmt).await.map(|(code, message)| (code.to_string(), message))
         }
         None => None,
@@ -1054,7 +1054,7 @@ where
         fail_statement(state, stream, "25006", &read_only_message("this statement")).await?;
         return Ok(true);
     }
-    if !state.view_internal
+    if state.role_rights()
         && let Some((code, message)) = privilege_statements::check(database, state, stmt).await
     {
         fail_statement(state, stream, code, &message).await?;
@@ -1989,7 +1989,14 @@ async fn route_insert(
             rows.push(Vec::new());
         }
         InsertSource::Query(span) => {
-            let found = match query(database, state, &stmt[span.clone()]).await? {
+            // The client's query: its rows are held to its role here, since
+            // the statements made below carry values only. Its privileges
+            // were asked before its views were put in: asked again, those
+            // of the tables under a view were the role's to hold.
+            let was = std::mem::replace(&mut state.partition_internal, true);
+            let ran = query_as_caller(database, state, &stmt[span.clone()], &[]).await;
+            state.partition_internal = was;
+            let found = match ran? {
                 Ok(found) => found,
                 Err(e) => return Ok(Err(engine(e))),
             };
@@ -2021,9 +2028,12 @@ async fn route_insert(
     let mut appended: Vec<usize> = Vec::new();
     for column in 0..key_count {
         let kind = loaded.kinds[column];
-        let mut asked: Vec<(usize, String)> = Vec::new();
+        // The row, the expression, and whether the client wrote it (the
+        // column's default otherwise).
+        let mut asked: Vec<(usize, String, bool)> = Vec::new();
         for (i, row) in rows.iter().enumerate() {
             let written = carried[column].and_then(|at| row.get(at)).filter(|e| !e.eq_ignore_ascii_case("DEFAULT"));
+            let client = written.is_some();
             let expression = match written {
                 Some(e) => e.clone(),
                 None => defaults[column].clone().unwrap_or_else(|| "NULL".to_string()),
@@ -2037,22 +2047,30 @@ async fn route_insert(
                         keys[i][column] = Some(scalar);
                         texts[i][column] = Some(inner);
                     }
-                    None => asked.push((i, expression)),
+                    None => asked.push((i, expression, client)),
                 },
-                None => asked.push((i, expression)),
+                None => asked.push((i, expression, client)),
             }
         }
         if asked.is_empty() {
             continue;
         }
         let cast = loaded.casts[column];
-        let expressions: Vec<(String, &str)> = asked.iter().map(|(_, e)| (e.clone(), cast)).collect();
-        let values = match evaluate(database, state, &expressions).await? {
-            Ok(values) => values,
-            Err(e) => return Ok(Err(e)),
-        };
+        let mut values: Vec<Option<String>> = vec![None; asked.len()];
+        for client in [true, false] {
+            let part: Vec<usize> = (0..asked.len()).filter(|n| asked[*n].2 == client).collect();
+            let expressions: Vec<(String, &str)> = part.iter().map(|n| (asked[*n].1.clone(), cast)).collect();
+            // (Its privileges were asked already, as a query's above.)
+            let was = std::mem::replace(&mut state.partition_internal, true);
+            let ran = evaluate(database, state, &expressions, client).await;
+            state.partition_internal = was;
+            match ran? {
+                Ok(found) => part.into_iter().zip(found).for_each(|(n, value)| values[n] = value),
+                Err(e) => return Ok(Err(e)),
+            }
+        }
         let mut pushed = false;
-        for ((i, _), value) in asked.iter().zip(values) {
+        for ((i, _, _), value) in asked.iter().zip(values) {
             keys[*i][column] = match &value {
                 None => None,
                 Some(text) => match Scalar::parse(kind, text) {
@@ -2220,12 +2238,21 @@ where
         // triggers apply to the partition), only not planned here again and
         // not asked for the parent's privilege twice.
         let was = std::mem::replace(&mut state.partition_internal, true);
+        // Moving the rows a key's UPDATE sent elsewhere is the engine's own
+        // work: held to the role, a row its UPDATE put past its SELECT
+        // policy was not found, and stayed in a partition that must not
+        // have it.
+        let was_view = (state.view_internal, state.client_text);
+        if verb == "UPDATE" && !own_count {
+            (state.view_internal, state.client_text) = (true, false);
+        }
         let was_capturing = std::mem::replace(&mut state.native_capture, false);
         let kept_result = state.native_result.take();
         let ran = internal_run(Box::pin(execute_single_statement(database, state, &mut sink, sql, result_formats, omit_description))).await;
         state.native_capture = was_capturing;
         state.native_result = kept_result;
         state.partition_internal = was;
+        (state.view_internal, state.client_text) = was_view;
         ran?;
         if state.statement_failed {
             let message = state.statement_error.clone().unwrap_or_else(|| "statement failed".to_string());
