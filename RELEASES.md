@@ -2,9 +2,12 @@
 
 ## 1.2.10 (not released)
 
+### Changed behaviour: check before you update
+
+- **An export that drains a table no longer replaces a file** (Rust, C# and JavaScript clients). A program that drains to one fixed path now gets an error when the file from the last time is still there, and no rows are deleted. That file may be the only copy of the rows drained into it. Give each file a new name, or set `replace` (`Export::replace`, `Replace`, `{ replace: true }`) to overwrite as before. An export without `drain` still replaces the file.
+
 ### Queries
 
-- **An export that drains a table no longer replaces a file.** The `.crdb` file at the path may be the only copy of rows drained before, and `drain` in the Rust, C# and JavaScript clients wrote over it. It now fails and deletes nothing, unless `replace` is set. An export without `drain` replaces the file as before.
 - **A large result is sent while it is read.** A plain `SELECT` from one table over the PostgreSQL protocol starts sending once 4 MiB of rows are gathered, instead of after the last one: the first rows come sooner and the server does not hold the whole result. It applies to a read with nothing left to do to its rows (no `ORDER BY`, `LIMIT`, `DISTINCT`, window or computed column) from a table without partitions. When a client reads slowly, or a writer waits for the table, the rest is gathered in memory as before. **An error found late in the scan now comes after rows were sent**, as in PostgreSQL. `RDB_RESULT_STREAMING=0` in the server's environment turns it off.
 - **`NUMERIC` is computed as exactly in `WHERE`, `GROUP BY` and `HAVING` as in a select list.** Products, quotients and literals with more than nine decimal places were cut or refused in a `WHERE`, and a computed `GROUP BY` key merged values that differ after the ninth place. `HAVING` reads arithmetic, casts and calls over aggregates.
 - `ALTER COLUMN … TYPE` whose rounding breaks a `CHECK` fails with `23514`.
