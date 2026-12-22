@@ -673,6 +673,14 @@ async fn run_statements(
                     Some(e) if e == "NEW" => Returned::Row(new.clone()),
                     Some(e) if e == "OLD" => Returned::Row(old.clone()),
                     Some(e) if e == "NULL" => Returned::Row(None),
+                    // The one form that serves every event: `NEW` is NULL in
+                    // a DELETE, `OLD` in an INSERT.
+                    Some(e) if e.split_whitespace().collect::<String>() == "COALESCE(NEW,OLD)" => {
+                        Returned::Row(new.clone().or_else(|| old.clone()))
+                    }
+                    Some(e) if e.split_whitespace().collect::<String>() == "COALESCE(OLD,NEW)" => {
+                        Returned::Row(old.clone().or_else(|| new.clone()))
+                    }
                     Some(other) => {
                         return Ok(Err(("0A000".into(), format!("a trigger function returns NEW, OLD or NULL, not {other}"))));
                     }

@@ -263,6 +263,25 @@ async fn a_call_is_read_whole() {
     }
 }
 
+/// Several calls in one select list, and a key bound by `EXECUTE`: each
+/// takes its lock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn every_call_of_a_select_list_is_made() {
+    let db = db().await;
+    let mut a = session(&db);
+    let row = pg_rows(&db, &mut a, "SELECT pg_advisory_lock(7310091), pg_try_advisory_lock(7310092) AS got, pg_try_advisory_lock(7310000 + 93)").await;
+    assert_eq!(row, vec![vec![Some(String::new()), Some("t".to_string()), Some("t".to_string())]]);
+    for key in [7_310_091, 7_310_092, 7_310_093] {
+        assert!(!free(&db, key).await, "{key}");
+    }
+    let row = pg_rows(&db, &mut a, "SELECT pg_advisory_unlock(7310091), pg_advisory_unlock(7310092), pg_advisory_unlock(7310093)").await;
+    assert_eq!(row, vec![vec![Some("t".to_string()); 3]]);
+    assert!(free(&db, 7_310_091).await && free(&db, 7_310_092).await && free(&db, 7_310_093).await);
+    ok(&db, &mut a, "PREPARE k(bigint) AS SELECT pg_advisory_lock($1)").await;
+    ok(&db, &mut a, "EXECUTE k(7310094)").await;
+    assert!(!free(&db, 7_310_094).await);
+}
+
 /// A prepared transaction holds its locks until its outcome, whoever gives
 /// it, and across a restart.
 #[cfg(feature = "sharding_2pc")]

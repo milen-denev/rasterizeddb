@@ -512,6 +512,28 @@ fn before_from(stmt: &str) -> (&str, &str) {
     }
 }
 
+/// The calls of a select list that is nothing but two or more of them
+/// (`SELECT pg_advisory_lock(1), pg_advisory_lock(2)`), each as a statement
+/// of its own, in the order PostgreSQL makes them; `None` for any other.
+fn several(stmt: &str) -> Option<Vec<String>> {
+    let (head, rest) = before_from(stmt);
+    if !rest.is_empty() || !head.get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
+        return None;
+    }
+    let items = crate::core::sql_scan::split_top_level(&head[6..], b',');
+    if items.len() < 2 {
+        return None;
+    }
+    items
+        .into_iter()
+        .map(|item| {
+            let one = format!("SELECT {}", item.trim());
+            let (name, ..) = parts(&one)?;
+            (name == "pg_advisory_unlock_all" || named(&name, (false, 0)).is_some()).then_some(one)
+        })
+        .collect()
+}
+
 /// Runs a call whose keys are read from a relation's rows or are more than
 /// constant arithmetic (`hashtextextended('job', 0)`): the keys are computed
 /// by the session's own statement path, and the lock taken for each row in
@@ -523,6 +545,26 @@ pub(super) async fn computed(
     stmt: &str,
 ) -> std::io::Result<Option<Result<String, String>>> {
     let stmt = &*uncommented(stmt);
+    if let Some(calls) = several(stmt) {
+        let mut answers = Vec::with_capacity(calls.len());
+        for one in &calls {
+            let answer = match call(one) {
+                Some(Ok(asked)) => {
+                    let label = parts(one).map(|(_, _, label)| label).unwrap_or_default().replace('"', "\"\"");
+                    run(&state.advisory, database, asked).await.map(|value| format!("SELECT {value} AS \"{label}\""))
+                }
+                _ => match Box::pin(computed(database, state, one)).await? {
+                    Some(answer) => answer,
+                    None => return Ok(None),
+                },
+            };
+            match answer {
+                Ok(answer) => answers.push(answer["SELECT ".len()..].to_string()),
+                Err(e) => return Ok(Some(Err(e))),
+            }
+        }
+        return Ok(Some(Ok(format!("SELECT {}", answers.join(", ")))));
+    }
     let (head, rest) = before_from(stmt);
     let Some((name, args, label)) = parts(head) else { return Ok(None) };
     if !name.starts_with("pg_") || args.is_empty() || (rest.is_empty() && !matches!(call(stmt), Some(Err(_)))) {
@@ -593,6 +635,10 @@ fn named(name: &str, key: (bool, i64)) -> Option<Call> {
 /// `pg_advisory_lock` returns, an empty text), under the call's label.
 pub(crate) fn shape(stmt: &str) -> Option<String> {
     let stmt = &*uncommented(stmt);
+    if let Some(calls) = several(stmt) {
+        let answers = calls.iter().map(|one| Some(shape(one)?["SELECT ".len()..].to_string())).collect::<Option<Vec<_>>>()?;
+        return Some(format!("SELECT {}", answers.join(", ")));
+    }
     let (name, _, label) = parts(before_from(stmt).0)?;
     // MySQL's answer 1 or 0 (NULL for a lock no one holds).
     if matches!(name.as_str(), "get_lock" | "release_lock" | "is_free_lock" | "release_all_locks") {
@@ -1092,6 +1138,13 @@ mod tests {
             shape("select pg_try_advisory_xact_lock(k) as ok from unnest(array[1,2]::bigint[]) as v(k)").as_deref(),
             Some("SELECT TRUE AS \"ok\"")
         );
+        assert_eq!(
+            shape("SELECT pg_advisory_lock(11), pg_try_advisory_lock(12, 3) AS b;").as_deref(),
+            Some("SELECT '' AS \"pg_advisory_lock\", TRUE AS \"b\"")
+        );
+        for other in ["SELECT pg_advisory_lock(1), 2", "SELECT pg_advisory_lock(1), id FROM t"] {
+            assert!(shape(other).is_none(), "{other}");
+        }
         // PostgreSQL 18's `hashtextextended`.
         use crate::core::rql::pg_functions::hash_bytes;
         for (text, seed, hash) in [
