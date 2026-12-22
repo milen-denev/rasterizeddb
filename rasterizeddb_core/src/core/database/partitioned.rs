@@ -621,25 +621,30 @@ impl Database {
         }
     }
 
-    /// A clean shutdown's record of every partitioned table's `SERIAL`
-    /// high-water marks, exactly (§10): after the sessions have ended, so a
-    /// clean restart resumes with no gap. Called by `seal_for_shutdown`;
-    /// errors are logged, never fatal: a table left as it was resumes past
-    /// its reservation, a gap.
+    /// A clean shutdown's record of every table's `SERIAL` counters, exactly
+    /// (§10; a plain table's, `row::table::serials`): after the sessions have
+    /// ended, so a clean restart resumes with no gap. Called by
+    /// `seal_for_shutdown`; errors are logged, never fatal: a table left as
+    /// it was resumes past its reservation, a gap.
     pub async fn record_clean_shutdown(&self) {
-        let tables: Vec<Arc<PartitionedTable>> = self
-            .relation_names()
-            .into_iter()
-            .filter_map(|name| match self.relation(&name) {
-                Some(super::Relation::Partitioned(t)) => Some(t),
-                _ => None,
+        use futures::StreamExt;
+        // A rolled back RESTART IDENTITY no insert has come after: its
+        // counter goes back first, or its low value would be recorded.
+        crate::core::rql::executor::settle_restarts(self);
+        // Several at a time: each that has something to write waits for a
+        // sync, and one sync serves them all.
+        futures::stream::iter(self.relation_names())
+            .for_each_concurrent(16, |name| async move {
+                let recorded = match self.relation(&name) {
+                    Some(super::Relation::Partitioned(t)) => t.record_serial_exact().await,
+                    Some(super::Relation::Plain(t)) => t.record_serials_exact().await,
+                    None => Ok(()),
+                };
+                if let Err(e) = recorded {
+                    warn!("shutdown: the SERIAL high-water of \"{name}\" was not recorded: {e}");
+                }
             })
-            .collect();
-        for t in tables {
-            if let Err(e) = t.record_serial_exact().await {
-                warn!("shutdown: the SERIAL high-water of \"{}\" was not recorded: {e}", t.name());
-            }
-        }
+            .await;
     }
 
     /// The scheduler this database's partitions are maintained by (§7.3).

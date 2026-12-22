@@ -611,17 +611,20 @@ impl Session {
             .filter(|d| !d.is_deleted && d.column == column)
             .map(|d| d.expression.clone())
             .next_back()?;
-        if let Some(last) = sequence::parse_nextval(&expression).and_then(|name| sequence::current(database.id, &name)) {
+        let name = sequence::parse_nextval(&expression);
+        if let Some(last) = name.as_deref().and_then(|name| sequence::current(database.id, name)) {
             return Some(last.saturating_add(1));
         }
-        // Not drawn from since the server started: past the largest id.
+        // Not drawn from since the server started: past the largest id, and
+        // past the table's record of the counter.
         if !scan {
             return None;
         }
         let ident = crate::sqlcompat::ident_sql;
         let rows = self.read_guarded(&format!("SELECT max({}) FROM {}", ident(&column), ident(table)), false).await.ok()?;
         let largest = rows.first().and_then(|r| r.first()).cloned().flatten().and_then(|n| n.parse::<i64>().ok()).unwrap_or(0);
-        Some(largest.max(0).saturating_add(1))
+        let floor = name.and_then(|name| crate::core::rql::sequence_catalog::implicit_floor(&database, table, &name));
+        Some(largest.max(floor.unwrap_or(0)).max(0).saturating_add(1))
     }
 }
 

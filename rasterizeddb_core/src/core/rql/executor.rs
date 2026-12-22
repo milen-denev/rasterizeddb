@@ -12954,6 +12954,7 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
         }
     }
     if statement.restart_identity {
+        settle_restarts(database);
         for table in &tables {
             let Some(view) = database.schema_view(table) else { continue };
             for default in view.schema().defaults.iter().filter(|d| !d.is_deleted) {
@@ -12965,6 +12966,21 @@ async fn execute_truncate(database: &Arc<Database>, sql: &str, depth: usize, tx:
                 // hand that table values it already holds.
                 let name = name.to_ascii_lowercase();
                 if name == crate::core::rql::sequence::sequence_name(table, &default.column) {
+                    // On disk first, to take effect with `tx`: the counter
+                    // restarted alone went back to the old record at a
+                    // restart of the server.
+                    // The lock is held since the rows went.
+                    let relation = Box::pin(database.relation_for(table, owner(), TableMode::AccessExclusive)).await;
+                    let recorded = match relation {
+                        Ok(Some(crate::core::database::Relation::Plain(plain))) => {
+                            Box::pin(plain.restart_serial(&name, tx)).await.map_err(|e| e.to_string())
+                        }
+                        Ok(_) => Ok(()),
+                        Err(e) => Err(e),
+                    };
+                    if let Err(e) = recorded {
+                        return ddl_error(&e);
+                    }
                     crate::core::rql::sequence::restart(database.id, &name, tx);
                 }
             }
@@ -19556,6 +19572,8 @@ fn collect_condition_columns(
 /// [`crate::core::rql::sequence`]), so a reopened database has to learn what is
 /// already stored before it hands out a value — otherwise the first insert
 /// after a restart reissues key 1 and collides with the row that has it.
+/// A plain table's own record of its counters counts as well as its rows
+/// (`row::table::serials`): what a deleted row held is only there.
 ///
 /// Costs one scan of the table, and only on the first insert into it in this
 /// process, and only for a table that actually declares a serial column. A
@@ -19694,11 +19712,40 @@ async fn seed_sequences(
     for (name, field) in wanted {
         let last =
             crate::core::rql::sequence::max_of_column(&rows, field.write_order, &field.db_type)
-                .unwrap_or(0);
+                .unwrap_or(0)
+                .max(table.serial_floor(&name).unwrap_or(0));
         crate::core::rql::sequence::seed(database.id, &name, last);
         crate::core::rql::sequence::mark_floored(database.id, &name, table_name);
     }
     Ok(())
+}
+
+/// Seeds the implicit counter `sequence` from the tables that read it, when
+/// nothing has yet: for a bare `nextval('t_id_seq')`, which no insert came
+/// before. Unseeded, it started again at 1 under rows that held it.
+pub(crate) async fn seed_implicit_sequence(database: &Arc<Database>, sequence: &str, tx: TxId) -> Result<(), String> {
+    use crate::core::rql::{sequence as counters, sequence_catalog};
+    settle_restarts(database);
+    if counters::is_seeded(database.id, sequence) || counters::explicit(database.id, sequence).is_some() {
+        return Ok(());
+    }
+    for (name, table, _) in sequence_catalog::implicit_sequences(database) {
+        if name == sequence {
+            let target = Box::pin(database.relation_for(&table, owner(), TableMode::AccessShare)).await?;
+            Box::pin(seed_sequences(database, &table, target.as_ref(), tx)).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Ends the `TRUNCATE … RESTART IDENTITY`s whose transaction has ended, so
+/// their sequences can be marked again (`sequence::restart`) and a rolled
+/// back one's counter is where it was.
+pub(crate) fn settle_restarts(database: &Database) {
+    crate::core::rql::sequence::settle_restarts(database.id, |tx| {
+        (!database.transactions.unfinished(tx))
+            .then(|| database.transactions.outcome(tx) == crate::core::mvcc::TxOutcome::Committed)
+    });
 }
 
 /// Whether `schema` (table `table_name`'s) declares a serial column whose
@@ -19715,9 +19762,7 @@ fn has_unseeded_sequence(
     if schema.defaults.is_empty() {
         return false;
     }
-    // A `TRUNCATE … RESTART IDENTITY` that has ended, either way, lets its
-    // sequences be marked again (`sequence::restart`).
-    crate::core::rql::sequence::settle_restarts(database.id, |tx| !database.transactions.unfinished(tx));
+    settle_restarts(database);
     schema.fields.iter().filter(|f| !f.is_deleted).any(|field| {
         crate::core::rql::column_default::expression_for(&field.name, &schema.defaults)
             .and_then(crate::core::rql::sequence::parse_nextval)
@@ -29159,6 +29204,16 @@ async fn execute_with_need_inner(
                     tx,
                 ))
                 .await;
+            }
+
+            // A table an older build wrote says nothing of its counters but
+            // through its rows: read before they go, once in its life (the
+            // write below records what is found).
+            if table.serials_unknown() {
+                let target = crate::core::database::Relation::Plain(table.clone());
+                if let Err(e) = Box::pin(seed_sequences(&database, &table_name, Some(&target), tx)).await {
+                    return ddl_error(&e);
+                }
             }
 
             // Referencing rows are dealt with before the parent goes, so a

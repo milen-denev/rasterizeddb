@@ -7,14 +7,21 @@
 //! a `DEFAULT nextval('t_c_seq')` in the same sidecar as every other default,
 //! and [`crate::core::rql::column_default::evaluate`] resolves it.
 //!
-//! # Why the counter is seeded rather than persisted
+//! # Why the counter is seeded, and what is recorded beside it
 //!
-//! The obvious design writes the counter back on every allocation. That is a
-//! sidecar write per inserted row, on the latency path, to persist a number
-//! that the table's own contents already imply. Instead the counter lives in
-//! memory and is seeded, once per process, from the largest value the column
-//! already holds — [`seed_from_rows`]. A restart therefore resumes above every
-//! stored key, which is the property that actually matters.
+//! The obvious design writes the counter back on every allocation: a write per
+//! inserted row, on the latency path. Instead the counter lives in memory and
+//! is seeded, once per process, from two things: the largest value the column
+//! holds ([`max_of_column`]), and the table's own record of how far the
+//! counter may have got ([`crate::core::row::table::serials`]).
+//!
+//! The rows alone were not enough. They say nothing of a row that was deleted,
+//! so 2000 inserts, a delete of the last ten and a restart gave 1991 again: an
+//! id some other system may still hold. The record is written ahead, a block
+//! of values at a time, before the first row that takes one of them: most
+//! inserts find their value covered and write nothing more. After a crash the
+//! counter resumes past the block, a gap as PostgreSQL's sequences leave one;
+//! a clean stop records the exact value and leaves none.
 //!
 //! A sequence several tables read (a hand-written `DEFAULT nextval('…')` on a
 //! second table) is seeded by whichever inserts first, and every other table
@@ -24,10 +31,11 @@
 //! inserter's drew values it already held, silently, on a column with no
 //! unique key.
 //!
-//! The difference from PostgreSQL is visible in one place: values consumed by a
-//! transaction that then rolled back are handed out again after a restart,
-//! where PostgreSQL would leave the gap. A gap is not a guarantee `SERIAL`
-//! makes, and no key is ever duplicated, which is the guarantee it does make.
+//! Two differences from PostgreSQL are left. The rows still count: a value
+//! written explicitly above the counter is passed over after a restart, where
+//! PostgreSQL's sequence would run into it. And a `setval` reaches the disk
+//! with the next write to the table or the clean stop, whichever is first, so
+//! a crash straight after one forgets it.
 
 use std::sync::atomic::{AtomicI64, Ordering};
 
@@ -144,6 +152,37 @@ pub fn is_seeded(database: u64, name: &str) -> bool {
     SEQUENCES.contains_key(&key(database, name))
 }
 
+/// A sequence's place in the counters, for [`current_at`]: a write path that
+/// asks at every statement keeps it instead of building it each time.
+pub(crate) fn counter_key(database: u64, name: &str) -> String {
+    key(database, name)
+}
+
+/// [`current`], by a [`counter_key`].
+pub(crate) fn current_at(key: &str) -> Option<i64> {
+    SEQUENCES.get(key).map(|v| v.value().load(Ordering::SeqCst))
+}
+
+/// Whether `CREATE SEQUENCE` made the sequence at a [`counter_key`]: its
+/// values are kept in its own row.
+pub(crate) fn is_explicit_at(key: &str) -> bool {
+    EXPLICIT.contains_key(key)
+}
+
+/// How many times each implicit counter was put somewhere by `setval`, by
+/// [`key`]: what tells a table that its record of the counter, which only
+/// ever rises otherwise, is to follow it down.
+static PLACED: std::sync::LazyLock<DashMap<String, u64>> = std::sync::LazyLock::new(DashMap::new);
+
+/// See [`PLACED`]: 0 for a counter no `setval` has touched. By
+/// [`counter_key`].
+pub(crate) fn times_placed(key: &str) -> u64 {
+    if PLACED.is_empty() {
+        return 0;
+    }
+    PLACED.get(key).map_or(0, |n| *n)
+}
+
 /// Records where a sequence resumes: never below `last`.
 ///
 /// `last` is the largest value a table already stores (its floor), so the next
@@ -243,10 +282,17 @@ pub fn current(database: u64, name: &str) -> Option<i64> {
         .map(|v| v.value().load(Ordering::SeqCst))
 }
 
+/// A restart whose transaction has not been found ended.
+struct Restarted {
+    tx: u64,
+    /// The counter before it, which a rollback puts back.
+    before: i64,
+}
+
 /// Sequences a `TRUNCATE … RESTART IDENTITY` restarted, by [`key`], and the
 /// transaction that did, until an insert finds it ended
 /// ([`settle_restarts`]). Meanwhile no floor is marked on them.
-static RESTARTED: std::sync::LazyLock<DashMap<String, u64>> = std::sync::LazyLock::new(DashMap::new);
+static RESTARTED: std::sync::LazyLock<DashMap<String, Restarted>> = std::sync::LazyLock::new(DashMap::new);
 
 /// Starts `database`'s sequence `name` again for transaction `tx`: the next
 /// value is 1, as after `TRUNCATE … RESTART IDENTITY`.
@@ -257,12 +303,16 @@ static RESTARTED: std::sync::LazyLock<DashMap<String, u64>> = std::sync::LazyLoc
 /// After `tx` ends, the next insert seeds it once more and marks it as
 /// usual: a TRUNCATE that committed left no rows, so the counter stays where
 /// `tx`'s own inserts took it; one that rolled back left the rows, and the
-/// counter is raised above them. A mark made by `tx`'s own insert would have
-/// outlived the rollback and handed out a value a restored row holds.
+/// counter goes back to where it was, which is above them and above any that
+/// were deleted before. A mark made by `tx`'s own insert would have outlived
+/// the rollback and handed out a value a restored row holds.
 pub fn restart(database: u64, name: &str, tx: u64) {
-    SEQUENCES.insert(key(database, name), AtomicI64::new(0));
+    let at = key(database, name);
+    let before = SEQUENCES.insert(at.clone(), AtomicI64::new(0)).map_or(0, AtomicI64::into_inner);
     forget_floors(database, name);
-    RESTARTED.insert(key(database, name), tx);
+    // A second restart of the same block: a rollback undoes both.
+    let before = RESTARTED.get(&at).map_or(before, |earlier| earlier.before.max(before));
+    RESTARTED.insert(at, Restarted { tx, before });
 }
 
 /// Whether `tx` restarted `database`'s sequence `name` and has not been
@@ -272,18 +322,30 @@ pub fn restart(database: u64, name: &str, tx: u64) {
 /// the TRUNCATE removed). No other transaction inserts meanwhile: the
 /// TRUNCATE holds ACCESS EXCLUSIVE on the table to `tx`'s end.
 pub fn restarted_by(database: u64, name: &str, tx: u64) -> bool {
-    !RESTARTED.is_empty() && RESTARTED.get(&key(database, name)).is_some_and(|by| *by == tx)
+    !RESTARTED.is_empty() && RESTARTED.get(&key(database, name)).is_some_and(|by| by.tx == tx)
 }
 
-/// Ends the restarts of `database` whose transaction has `finished`, so
-/// their sequences take floor marks again (see [`restart`]). Free when
+/// Ends the restarts of `database` whose transaction has `ended`
+/// (`Some(committed)`), so their sequences take floor marks again (see
+/// [`restart`]); one that rolled back has its counter put back. Free when
 /// nothing was restarted.
-pub fn settle_restarts(database: u64, finished: impl Fn(u64) -> bool) {
+pub fn settle_restarts(database: u64, ended: impl Fn(u64) -> Option<bool>) {
     if RESTARTED.is_empty() {
         return;
     }
     let prefix = key(database, "");
-    RESTARTED.retain(|k, tx| !(k.starts_with(&prefix) && finished(*tx)));
+    RESTARTED.retain(|k, restarted| {
+        if !k.starts_with(&prefix) {
+            return true;
+        }
+        let Some(committed) = ended(restarted.tx) else {
+            return true;
+        };
+        if !committed && let Some(counter) = SEQUENCES.get(k) {
+            counter.fetch_max(restarted.before, Ordering::SeqCst);
+        }
+        false
+    });
 }
 
 /// Forgets `database`'s sequences `names`, for a table that has been dropped.
@@ -299,6 +361,7 @@ pub fn settle_restarts(database: u64, finished: impl Fn(u64) -> bool) {
 pub fn forget(database: u64, names: &[String]) {
     for name in names {
         SEQUENCES.remove(&key(database, name));
+        PLACED.remove(&key(database, name));
         forget_floors(database, name);
     }
 }
@@ -311,6 +374,7 @@ pub fn forget_database(database: u64) {
     let prefix = key(database, "");
     SEQUENCES.retain(|name, _| !name.starts_with(&prefix));
     FLOORED.retain(|name, _| !name.starts_with(&prefix));
+    PLACED.retain(|name, _| !name.starts_with(&prefix));
 }
 
 /// The sequences a table owns, which go when it does.
@@ -463,6 +527,9 @@ pub fn rename(database: u64, from: &str, to: &str) {
         return;
     };
     let last = counter.into_inner();
+    if let Some((_, times)) = PLACED.remove(&key(database, from)) {
+        PLACED.insert(key(database, to), times);
+    }
     SEQUENCES
         .entry(key(database, to))
         .or_insert_with(|| AtomicI64::new(last))
@@ -776,6 +843,9 @@ pub fn set_value(database: u64, name: &str, value: i64, is_called: bool) -> Resu
         None => {
             let last = if is_called { value } else { value - 1 };
             SEQUENCES.insert(key(database, name), AtomicI64::new(last));
+            // After the counter: a write that sees the mark records what it
+            // finds there.
+            *PLACED.entry(key(database, name)).or_insert(0) += 1;
         }
     }
     if is_called {
@@ -1113,12 +1183,45 @@ mod tests {
         assert!(restarted_by(DB, name, 7) && !restarted_by(DB, name, 8));
         mark_floored(DB, name, "rt");
         assert!(!is_floored(DB, name, "rt"), "a floor was marked while the restart could still roll back");
-        settle_restarts(DB, |tx| tx != 7);
+        settle_restarts(DB, |tx| (tx != 7).then_some(true));
         assert!(restarted_by(DB, name, 7), "settled while its transaction was still running");
-        settle_restarts(DB, |tx| tx == 7);
+        settle_restarts(DB, |tx| (tx == 7).then_some(true));
         assert!(!restarted_by(DB, name, 7));
+        assert_eq!(current(DB, name), Some(1), "a committed restart was undone");
         mark_floored(DB, name, "rt");
         assert!(is_floored(DB, name, "rt"), "no floor is marked after the restart ended");
+    }
+
+    /// A restart that rolled back puts the counter where it was, not only
+    /// above the rows that came back: the rows above them may have been
+    /// deleted long before. Two restarts of one block are both undone.
+    ///
+    /// Mutations: `settle_restarts` leaving the counter; `restart` keeping
+    /// the second restart's `before`.
+    #[test]
+    fn a_rolled_back_restart_puts_the_counter_back() {
+        let name = "restart_undone_seq";
+        seed(DB, name, 40);
+        restart(DB, name, 9);
+        assert_eq!(next(DB, name), 1);
+        restart(DB, name, 9);
+        assert_eq!(next(DB, name), 1);
+        settle_restarts(DB, |tx| (tx == 9).then_some(false));
+        assert_eq!(next(DB, name), 41);
+    }
+
+    /// `setval` leaves word for the tables' records; nothing else does.
+    #[test]
+    fn a_setval_is_counted_until_its_sequence_goes() {
+        let name = "placed_seq";
+        seed(DB, name, 5);
+        assert_eq!(times_placed(&counter_key(DB, name)), 0);
+        set_value(DB, name, 3, true).unwrap();
+        set_value(DB, name, 2, false).unwrap();
+        assert_eq!(times_placed(&counter_key(DB, name)), 2);
+        assert_eq!(next(DB, name), 2);
+        forget(DB, &[name.to_string()]);
+        assert_eq!(times_placed(&counter_key(DB, name)), 0);
     }
 
     #[test]

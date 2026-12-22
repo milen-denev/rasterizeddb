@@ -235,6 +235,18 @@ async fn prepare_calls(
     {
         return Err(refusal);
     }
+    // A `SERIAL`'s counter before the first insert since the server started.
+    for (func, name) in sequence_catalog::calls_in(stmt) {
+        if func == "nextval" {
+            crate::core::rql::executor::seed_implicit_sequence(
+                database,
+                &name,
+                tx.unwrap_or(crate::core::mvcc::transaction::FROZEN_TX),
+            )
+            .await
+            .map_err(|e| ("XX000", e))?;
+        }
+    }
     // `'s'::regclass`, as pg_dump and ORMs write a sequence argument: the
     // name it reads is the text's (`sequence::sequence_name_of`).
     let without_regclass = strip_regclass_casts(stmt);

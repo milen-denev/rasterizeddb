@@ -622,6 +622,15 @@ pub fn implicit_sequences(database: &Database) -> Vec<(String, String, String)> 
     out
 }
 
+/// How far plain table `table` recorded its implicit sequence `name` to have
+/// got, when the counter itself is not seeded yet and that is past the start.
+pub fn implicit_floor(database: &Database, table: &str, name: &str) -> Option<i64> {
+    match database.relation(table)? {
+        crate::core::database::Relation::Plain(table) => table.serial_floor(name).filter(|floor| *floor > 0),
+        crate::core::database::Relation::Partitioned(_) => None,
+    }
+}
+
 /// Whether `name` is a sequence `tx` can see: an explicit one, or one a
 /// column default reads.
 pub async fn exists(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> bool {
@@ -636,9 +645,10 @@ pub async fn exists(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> b
 ///
 /// An explicit sequence is read off its counter (`sequence::explicit`). An
 /// implicit one (a `SERIAL` or identity column's, a name ending `_seq`) off
-/// its counter once seeded, else off its column, which is what the counter
-/// would be seeded from: its largest value, or the start (1) and not called
-/// for an empty table. A write to one is PostgreSQL's 42809.
+/// its counter once seeded, else off what the counter would be seeded from:
+/// the column's largest value or the table's record of it
+/// ([`implicit_floor`]), or the start (1) and not called for a table with
+/// neither. A write to one is PostgreSQL's 42809.
 pub fn relations_as_rows(database: &Database, sql: &str) -> Result<Option<String>, Refusal> {
     use crate::core::sql_scan::contains_ignore_ascii_case;
     // Every statement passes here: a statement naming no sequence pays one
@@ -695,12 +705,19 @@ pub fn relations_as_rows(database: &Database, sql: &str) -> Result<Option<String
                 ),
                 Some(_) => "SELECT 1::bigint AS last_value, 0::bigint AS log_cnt, false AS is_called".to_string(),
                 None => {
+                    let floor = implicit_floor(database, table, &r.name);
                     let (table, column) =
                         (crate::core::rql::views::quote_ident(table), crate::core::rql::views::quote_ident(column));
-                    format!(
-                        "SELECT coalesce(max({column}), 1)::bigint AS last_value, 0::bigint AS log_cnt, \
-                         max({column}) IS NOT NULL AS is_called FROM {table}"
-                    )
+                    match floor {
+                        Some(floor) => format!(
+                            "SELECT greatest(coalesce(max({column}), 1), {floor})::bigint AS last_value, \
+                             0::bigint AS log_cnt, true AS is_called FROM {table}"
+                        ),
+                        None => format!(
+                            "SELECT coalesce(max({column}), 1)::bigint AS last_value, 0::bigint AS log_cnt, \
+                             max({column}) IS NOT NULL AS is_called FROM {table}"
+                        ),
+                    }
                 }
             }
         };

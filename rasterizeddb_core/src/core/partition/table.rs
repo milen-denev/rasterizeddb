@@ -2319,6 +2319,12 @@ impl PartitionedTable {
         Ok(())
     }
 
+    /// Reserves each sequence of `highs` at its value: for a table made from
+    /// a plain one, whose counters got that far.
+    pub(crate) async fn carry_serials(&self, highs: Vec<(String, i64)>) -> io::Result<()> {
+        self.live()?.parts.board.serials.carry(highs).await
+    }
+
     /// Sequences this instance's table has seeded from the partitions'
     /// maximum rather than its reservations file.
     pub fn serial_max_scans(&self) -> u64 {

@@ -651,10 +651,11 @@ async fn dump_model(database: &Arc<Database>, state: &mut SessionState) -> Resul
     }
     let mut model = build(database, tx.unwrap_or(crate::core::mvcc::transaction::FROZEN_TX)).await?;
     // A `SERIAL`'s counter after a restart is seeded by the table's first
-    // insert, from the column's largest value; until then the catalogue
-    // reports no value. Dumped as such, the restored sequence would start
-    // again at its first value, under rows that already hold it. So the
-    // value is the one the next insert would seed from.
+    // insert, from the column's largest value or the table's record of the
+    // counter, whichever is larger; until then the catalogue reports no value.
+    // Dumped as such, the restored sequence would start again at its first
+    // value, under rows that already hold it. So the value is the one the next
+    // insert would seed from.
     for i in 0..model.sequences.len() {
         let q = &model.sequences[i];
         let (true, None, Some((table, attnum, _))) = (q.implicit, q.last, q.owner) else {
@@ -663,8 +664,10 @@ async fn dump_model(database: &Arc<Database>, state: &mut SessionState) -> Resul
         let Some(rel) = model.rel(table) else { continue };
         let Some(column) = rel.columns.iter().find(|c| c.attnum == attnum) else { continue };
         let sql = format!("SELECT max({}) FROM {}", ident(&column.name), ident(&rel.name));
-        if let Some(max) = scalar(database, state, &sql).await?.and_then(|v| v.parse::<i64>().ok()) {
-            model.sequences[i].last = Some(max);
+        let max = scalar(database, state, &sql).await?.and_then(|v| v.parse::<i64>().ok());
+        let floor = crate::core::rql::sequence_catalog::implicit_floor(database, &rel.name, &q.name);
+        if let Some(last) = max.max(floor) {
+            model.sequences[i].last = Some(last);
         }
     }
     let model = StdArc::new(model);
