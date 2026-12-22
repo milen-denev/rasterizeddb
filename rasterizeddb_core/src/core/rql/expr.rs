@@ -8943,7 +8943,7 @@ pub(crate) fn compare(a: &Value, b: &Value) -> Option<std::cmp::Ordering> {
             let textual =
                 |t: &DbType| matches!(t, DbType::STRING | DbType::CHAR | DbType::BPCHAR(_) | DbType::UNKNOWN | DbType::NULL);
             let read_as = |literal: &Value, target: &DbType| match coerce_to(literal.clone(), target) {
-                value if value.db_type().is_some_and(|t| t != DbType::STRING) => Some(value),
+                value if value.db_type().is_some_and(|t| *t != DbType::STRING) => Some(value),
                 _ => None,
             };
             if *at == DbType::STRING && !textual(bt) {
