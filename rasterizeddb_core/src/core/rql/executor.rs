@@ -10034,7 +10034,7 @@ async fn delete_using_join(
     // A batch of rows to a statement, as `UPDATE … FROM` writes them and for
     // the same reason: a statement per row paid a log sync per row.
     let batching = returning.is_none() && !join_write_per_row_only(table);
-    for chunk in prepared.chunks(JOIN_WRITE_BATCH) {
+    for chunk in prepared.chunks(rows_to_a_batch(recheck_text.as_deref())) {
         if !batching || chunk.len() < 2 {
             deleted +=
                 delete_each(table, chunk, shared.as_deref(), &returning_text, returning.is_some(), &mut returned, database, depth, tx).await?;
@@ -10468,7 +10468,7 @@ async fn update_from_join(
     // join's order as they always have. So does any batch with a column
     // `batch_update_sql` cannot type (`batch_cast_type`).
     let batching = returning.is_none() && !join_write_per_row_only(table);
-    for chunk in prepared.chunks(JOIN_WRITE_BATCH) {
+    for chunk in prepared.chunks(rows_to_a_batch(recheck_text.as_deref())) {
         let batch = if batching && chunk.len() > 1 {
             batch_update_sql(table, &columns, chunk, shared.as_deref(), &key, &target_schema, &target_modifiers)
         } else {
@@ -10797,6 +10797,18 @@ pub(crate) fn joined_returning_types(
 /// the statement's own cost, and the `CASE` each value is chosen by grows
 /// with the batch.
 const JOIN_WRITE_BATCH: usize = 128;
+
+/// The rows one statement of a joined write takes, given the condition each
+/// is rechecked by: [`JOIN_WRITE_BATCH`], or fewer when it holds queries. A
+/// batch holds them once for every row, and a write takes 32 correlated ones
+/// (`correlated::rewrite_write_where`).
+fn rows_to_a_batch(recheck: Option<&str>) -> usize {
+    use crate::core::rql::lock_set::{is_kw, tokens_spanned};
+    match recheck.filter(|r| holds_query(r)) {
+        Some(r) => (32 / tokens_spanned(r).0.iter().filter(|t| is_kw(t, "SELECT")).count().max(1)).max(1),
+        None => JOIN_WRITE_BATCH,
+    }
+}
 
 #[cfg(test)]
 pub(crate) mod join_write_hooks {

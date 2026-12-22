@@ -356,6 +356,7 @@ async fn a_joined_write_with_a_correlated_subquery() {
     for (from, condition, expected) in [
         ("t", "a.id = t.id + 1 AND EXISTS (SELECT 1 FROM hold WHERE hold.id = a.id AND hold.id <> t.id)", 2),
         ("t", "a.id = t.id + 1 AND NOT EXISTS (SELECT 1 FROM hold WHERE hold.id = a.id AND hold.tenant <> t.tenant)", 297),
+        ("c", "a.id = c.id AND EXISTS (SELECT 1 FROM t x WHERE x.id = a.id AND x.v <> c.m)", 300),
         ("t b", "a.id = b.id AND EXISTS (SELECT 1 FROM hold WHERE hold.id = a.id AND hold.tenant <= b.tenant)", 2),
         ("c", "a.id = c.id AND EXISTS (SELECT 1 FROM m t WHERE t.v = a.v AND t.id = c.id)", 1),
     ] {
