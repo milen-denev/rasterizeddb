@@ -3470,6 +3470,9 @@ impl Database {
         if let Some(relation) = self.relation(old_name) {
             crate::core::ledger_hooks::admit_io(relation.schema(), crate::core::ledger_hooks::WriteKind::Alter("RENAME"))?;
         }
+        // The name a column-only table's changed layout is marked under.
+        #[cfg(feature = "columnar")]
+        let marked_as = self.schema_file_name(old_name);
         // §7: under ACCESS EXCLUSIVE on both names, taken in name order by
         // the statement before anything here ran.
         debug_assert!(
@@ -3731,11 +3734,26 @@ impl Database {
         drop(table);
         self.take_table(old_name);
         self.open_renamed_table(new_name).await;
+        // The mark goes with the table: a snapshot older than its last
+        // `ADD COLUMN` is refused under the new name too.
+        #[cfg(feature = "columnar")]
+        if let (Some(from), Some(to)) = (marked_as, self.schema_file_name(new_name)) {
+            crate::core::columnar::store::move_relaid(&from, &to);
+        }
 
         info!("Renamed table {} to {}", old_name, new_name);
         Ok(())
         })
         .await
+    }
+
+    /// The name of a plain table's schema file.
+    #[cfg(feature = "columnar")]
+    fn schema_file_name(&self, table: &str) -> Option<String> {
+        match self.relation(table)? {
+            relation::Relation::Plain(table) => Some(table.io_schema.get_name()),
+            relation::Relation::Partitioned(_) => None,
+        }
     }
 
     /// A rename's test points: the power-loss failpoint `test.rename.<label>`,

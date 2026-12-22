@@ -180,6 +180,11 @@ pub(crate) struct Step {
     /// (`Replication::local_only`): a deferred drop then runs as one too,
     /// its table being on no peer.
     local: bool,
+    /// The mark a column-only table's layout had before a statement under
+    /// this step changed it (`columnar::store::note_relaid`), under the name
+    /// of its schema file: put back when the step is undone.
+    #[cfg(feature = "columnar")]
+    relaid: Option<(String, Option<TxId>)>,
 }
 
 pub(super) fn intent_path(root: &str, tx: TxId, seq: u32) -> PathBuf {
@@ -614,7 +619,15 @@ impl Database {
             }
             None => None,
         };
-        self.block_ddl.entry(root).or_default().push(Step { undo, intent, seq, hold, local: crate::replication::Replication::is_local_only() });
+        self.block_ddl.entry(root).or_default().push(Step {
+            undo,
+            intent,
+            seq,
+            hold,
+            local: crate::replication::Replication::is_local_only(),
+            #[cfg(feature = "columnar")]
+            relaid: None,
+        });
         Ok(seq)
     }
 
@@ -644,6 +657,25 @@ impl Database {
                 matches!(&s.undo, Undo::Restore { table: t, set: FileSet::Whole, .. } if t.eq_ignore_ascii_case(table))
             })
         })
+    }
+
+    /// Marks the layout of column-only `table`, whose files a block holds
+    /// aside ([`Self::block_holds_rows`]), as changed by `tx`. The mark it
+    /// had is kept with the block's newest copy of the table and comes back
+    /// with it: a rolled-back `ALTER` must not hide one that committed before.
+    #[cfg(feature = "columnar")]
+    pub(crate) fn block_relaid(&self, table: &str, key: &str, tx: TxId) {
+        let previous = crate::core::columnar::store::note_relaid(key, tx);
+        for mut entry in self.block_ddl.iter_mut() {
+            let held = entry.value_mut().iter_mut().rev().find(|s| {
+                matches!(&s.undo, Undo::Restore { table: t, set: FileSet::Whole, .. } if t.eq_ignore_ascii_case(table))
+            });
+            if let Some(step) = held {
+                // (The first under this copy is what it goes back to.)
+                step.relaid.get_or_insert_with(|| (key.to_string(), previous));
+                return;
+            }
+        }
     }
 
     /// Before block `root`'s rewrite of partitioned table `table` moves its
@@ -1051,6 +1083,10 @@ impl Database {
         let mut failed = Vec::new();
         for (index, step) in steps.into_iter().enumerate().rev() {
             if superseded[index] {
+                #[cfg(feature = "columnar")]
+                if let Some((key, previous)) = &step.relaid {
+                    crate::core::columnar::store::restore_relaid(key, *previous);
+                }
                 if let Undo::Restore { copy, .. } = &step.undo {
                     let seed = self.seed_of(copy).await;
                     if discard_files_in(&seed, &self.storage, self.location.as_deref(), copy, RENAMED_SUFFIXES).await {
@@ -1115,6 +1151,10 @@ impl Database {
                 },
             };
             if done {
+                #[cfg(feature = "columnar")]
+                if let Some((key, previous)) = &step.relaid {
+                    crate::core::columnar::store::restore_relaid(key, *previous);
+                }
                 if let Some(path) = &step.intent {
                     let _ = super::rewrite::remove_intent(path);
                 }
@@ -1436,7 +1476,15 @@ pub(super) async fn recover_files(
                 later.push(Recovered::Undo(tx, Vec::new()));
             }
             // Newest first here; reversed below, as `undo_steps` takes them.
-            group.push(Step { undo, intent: Some(path), seq: 0, hold: None, local: false });
+            group.push(Step {
+                undo,
+                intent: Some(path),
+                seq: 0,
+                hold: None,
+                local: false,
+                #[cfg(feature = "columnar")]
+                relaid: None,
+            });
             continue;
         }
         let done = match (&undo, committed(tx)) {

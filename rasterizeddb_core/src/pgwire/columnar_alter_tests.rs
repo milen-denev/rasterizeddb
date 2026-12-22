@@ -121,3 +121,58 @@ async fn an_alter_of_a_column_only_table_answers_as_a_single_statement() {
     ok(&db, &mut other, "ALTER TABLE two SET ACCESS METHOD heap").await;
     assert_eq!(read(&db, &mut s, "SELECT id, v, u, y, x FROM two ORDER BY id").await, "1|10|||;2|20|2|2|x");
 }
+
+/// A transaction that began before the column was added would read the moved
+/// rows in the row files, under a layout they were not written in.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_snapshot_older_than_an_added_column_is_refused() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let (mut a, mut b) = (session(&db), session(&db));
+    for (n, how) in ["plain", "renamed", "undone after", "undone alone", "to a savepoint"].into_iter().enumerate() {
+        let t = format!("old{n}");
+        ok(&db, &mut b, &format!("CREATE TABLE {t} (id INT, v INT) USING column_only")).await;
+        put(&db, &mut b, &t, &ROWS, Lie::Waiting).await;
+        ok(&db, &mut a, "BEGIN ISOLATION LEVEL REPEATABLE READ").await;
+        ok(&db, &mut a, "SELECT 1").await;
+        let mut now = t.clone();
+        if how != "undone alone" {
+            ok(&db, &mut b, &format!("ALTER TABLE {t} ADD COLUMN u BIGINT")).await;
+            ok(&db, &mut b, &format!("INSERT INTO {t} VALUES (5, 50, NULL)")).await;
+            ok(&db, &mut b, &format!("INSERT INTO {t} VALUES (6, 60, 6)")).await;
+        }
+        match how {
+            "renamed" => {
+                now = format!("{t}_new");
+                ok(&db, &mut b, &format!("ALTER TABLE {t} RENAME TO {now}")).await;
+            }
+            "undone after" | "undone alone" => {
+                ok(&db, &mut b, "BEGIN").await;
+                ok(&db, &mut b, &format!("ALTER TABLE {t} ADD COLUMN w INT")).await;
+                ok(&db, &mut b, &format!("ALTER TABLE {t} ADD COLUMN x INT")).await;
+                ok(&db, &mut b, "ROLLBACK").await;
+            }
+            "to a savepoint" => {
+                ok(&db, &mut b, "BEGIN").await;
+                ok(&db, &mut b, "SAVEPOINT sp").await;
+                ok(&db, &mut b, &format!("ALTER TABLE {t} ADD COLUMN w INT")).await;
+                ok(&db, &mut b, "ROLLBACK TO sp").await;
+                ok(&db, &mut b, "COMMIT").await;
+            }
+            _ => {}
+        }
+        if how == "undone alone" {
+            // The layout is the one it was: the old snapshot reads on.
+            assert_eq!(read(&db, &mut a, &format!("SELECT id, v FROM {now} ORDER BY id")).await, "1|10;2|20;3|30;4|40", "{how}");
+            ok(&db, &mut a, "COMMIT").await;
+            continue;
+        }
+        let e = failed(&db, &mut a, &format!("SELECT id, v FROM {now} ORDER BY id")).await;
+        assert!(e.contains("C40001"), "{how}: {e}");
+        ok(&db, &mut a, "ROLLBACK").await;
+        assert_eq!(
+            read(&db, &mut a, &format!("SELECT id, v, u FROM {now} ORDER BY id")).await,
+            "1|10|;2|20|;3|30|;4|40|;5|50|;6|60|6",
+            "{how}: a new transaction reads it"
+        );
+    }
+}

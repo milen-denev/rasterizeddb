@@ -22513,6 +22513,11 @@ async fn set_access_method(
 /// which runs in no block), the schema would stay changed while the moved
 /// rows came back to life in the old layout: there the move commits first,
 /// by itself, and a failure afterwards has no row to misread.
+///
+/// The table is then marked: a snapshot taken before this would find the
+/// moved rows in the row files, dead to every later one but not to it, and
+/// read them under the new layout. It is refused with 40001 instead
+/// (`store::note_relaid`).
 #[cfg(feature = "columnar")]
 async fn move_ahead_of_layout(
     database: &Arc<Database>,
@@ -22520,13 +22525,26 @@ async fn move_ahead_of_layout(
     table: &crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>,
     tx: TxId,
 ) -> Result<(), String> {
-    if !database.block_holds_rows(name) {
+    let held = database.block_holds_rows(name);
+    if !held {
         Box::pin(crate::pgwire::declared_partition_statements::analytics::move_waiting(database, name))
             .await
             .map_err(|(_, e)| e)?;
     }
     // (After such a move, what is left is what `tx` itself wrote.)
     crate::core::columnar::store::move_waiting(table, tx).await.map_err(|e| e.to_string())?;
+    // Also when no row was moved now: the row files keep the rows moved
+    // before until they are compacted.
+    let key = crate::core::storage_providers::traits::StorageIO::get_name(&*table.io_schema);
+    if held {
+        database.block_relaid(name, &key, tx);
+    } else {
+        // Nothing takes the new layout back here, whatever becomes of `tx`:
+        // marked with a transaction that has committed.
+        let marked = database.transactions.begin();
+        database.transactions.commit(marked);
+        crate::core::columnar::store::note_relaid(&key, marked);
+    }
     Ok(())
 }
 
