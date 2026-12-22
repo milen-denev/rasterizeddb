@@ -1217,6 +1217,11 @@ pub fn statement_shorthands(sql: &str) -> Cow<'_, str> {
         let rest = trimmed[6..].trim_start();
         text = Cow::Owned(format!("SELECT * FROM {rest}"));
     }
+    if contains_ignore_ascii_case(&text, b"table")
+        && let Some(t) = table_queries(&text)
+    {
+        text = Cow::Owned(t);
+    }
     if contains_ignore_ascii_case(&text, b"materialized") {
         let bytes = text.as_bytes();
         let mut out = String::with_capacity(text.len());
@@ -1264,6 +1269,80 @@ pub fn statement_shorthands(sql: &str) -> Cow<'_, str> {
         }
     }
     text
+}
+
+/// `TABLE t` where a query stands inside a statement (`CREATE TABLE … AS
+/// TABLE t`, `INSERT INTO a TABLE t`, `(TABLE t)`, `UNION TABLE t`) as the
+/// `SELECT * FROM t` it is; `None` when there is none. What reads a
+/// statement's relations knows only `FROM`, so `t` was held to neither its
+/// privileges nor its row-level security.
+fn table_queries(sql: &str) -> Option<String> {
+    let bytes = sql.as_bytes();
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut depth = 0usize;
+    // The word or the parenthesis before, and the statement's first word.
+    // `AS` is one only where a `CREATE` or `PREPARE` takes its query after
+    // it: elsewhere the word that follows is a label (`SELECT 1 AS table`).
+    let mut before: &str = "";
+    let mut first: Option<&str> = None;
+    let mut query_after_as = true;
+    let mut i = 0;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i) {
+            i = end.max(i + 1);
+            before = "";
+            continue;
+        }
+        if !is_identifier_byte(bytes[i]) {
+            match bytes[i] {
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            if !bytes[i].is_ascii_whitespace() {
+                before = match bytes[i] {
+                    b'(' => "(",
+                    b')' => ")",
+                    _ => "",
+                };
+            }
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_identifier_byte(bytes[i]) {
+            i += 1;
+        }
+        let word = &sql[start..i];
+        let named = sql[i..].trim_start();
+        let leads = |words: &[&str]| first.is_some_and(|f| words.iter().any(|w| f.eq_ignore_ascii_case(w)));
+        if word.eq_ignore_ascii_case("TABLE")
+            && named.len() < sql.len() - i
+            && named.bytes().next().is_some_and(|b| b == b'"' || is_identifier_byte(b))
+            && !starts_with_keyword(named, "FROM")
+            && (["(", "AS", "UNION", "INTERSECT", "EXCEPT", "ALL", "DISTINCT"].iter().any(|w| before.eq_ignore_ascii_case(w))
+                || (depth == 0 && before != "label" && leads(&["INSERT", "WITH"]))
+                || (depth == 0 && before == ")" && leads(&["CREATE"])))
+        {
+            out.push_str(&sql[copied..start]);
+            out.push_str("SELECT * FROM");
+            copied = i;
+        }
+        before = word;
+        if word.eq_ignore_ascii_case("AS") {
+            if !(depth == 0 && query_after_as && leads(&["CREATE", "PREPARE"])) {
+                before = "label";
+            }
+            query_after_as = query_after_as && depth > 0;
+        }
+        first.get_or_insert(word);
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&sql[copied..]);
+    Some(out)
 }
 
 /// `sql` with every tab, line break, vertical tab and form feed outside
@@ -6639,6 +6718,13 @@ mod statement_shorthand_tests {
     #[test]
     fn shorthands_are_the_statements_they_stand_for() {
         assert_eq!(statement_shorthands("TABLE t2 ORDER BY id LIMIT 2"), "SELECT * FROM t2 ORDER BY id LIMIT 2");
+        assert_eq!(statement_shorthands("CREATE TEMP TABLE c AS TABLE t WITH NO DATA"), "CREATE TEMP TABLE c AS SELECT * FROM t WITH NO DATA");
+        assert_eq!(statement_shorthands("INSERT INTO a (x, y) TABLE \"T\""), "INSERT INTO a (x, y) SELECT * FROM \"T\"");
+        assert_eq!(statement_shorthands("SELECT 1 UNION ALL TABLE t"), "SELECT 1 UNION ALL SELECT * FROM t");
+        assert_eq!(statement_shorthands("SELECT id FROM (TABLE t) s"), "SELECT id FROM (SELECT * FROM t) s");
+        for sql in ["SELECT 1 AS table FROM t", "INSERT INTO a SELECT 1 AS table FROM t", "CREATE TABLE t (a int)", "GRANT SELECT ON TABLE t TO r", "SELECT 'AS TABLE t'", "ALTER TABLE t ADD b int"] {
+            assert_eq!(statement_shorthands(sql), sql);
+        }
         assert_eq!(
             statement_shorthands("SELECT id FROM t WHERE id = ANY('{1,2}'::int[]) AND s <> ALL (ARRAY['a', 'b']::varchar(3)[])"),
             "SELECT id FROM t WHERE id = ANY('{1,2}') AND s <> ALL (ARRAY['a', 'b'])"

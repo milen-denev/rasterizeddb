@@ -1132,6 +1132,14 @@ pub async fn load_shared(database: &Arc<Database>, tx: Option<TxId>) -> Result<s
     Ok(std::sync::Arc::new(rows))
 }
 
+/// [`load_shared`] for what is asked again and again in one transaction (a
+/// trigger's function, for each row): while no transaction is writing the
+/// rows, the committed ones, cached, are what `tx` sees too.
+pub async fn load_settled(database: &Arc<Database>, tx: Option<TxId>) -> Result<std::sync::Arc<Vec<AclRow>>, String> {
+    let tx = if cache::settled(database).is_some() { None } else { tx };
+    load_shared(database, tx).await
+}
+
 /// Every row `tx` sees.
 pub async fn load(database: &Arc<Database>, tx: Option<TxId>) -> Result<Vec<AclRow>, String> {
     if !database.has_table(ACL_TABLE) {

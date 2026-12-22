@@ -53,9 +53,24 @@ pub(super) fn error_in(bytes: &[u8]) -> Option<(String, String)> {
 /// statement: its output goes nowhere, and a failure comes back as its
 /// message, already recorded on the session (a block already failed by it)
 /// as any statement's is. The view guards let it through.
+///
+/// For the engine's own text only: neither the role's rights nor row
+/// security hold it. Text a client wrote runs through [`run_as_caller`].
 pub(super) async fn run_internal(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> io::Result<Result<String, String>> {
+    run_held(database, state, sql, false).await
+}
+
+/// [`run_internal`] for text a client wrote: held to the session's role, as
+/// the statement it is run for is.
+pub(super) async fn run_as_caller(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> io::Result<Result<String, String>> {
+    let client_text = state.role_rights();
+    run_held(database, state, sql, client_text).await
+}
+
+async fn run_held(database: &Arc<Database>, state: &mut SessionState, sql: &str, client_text: bool) -> io::Result<Result<String, String>> {
     let mut sink = std::io::Cursor::new(Vec::<u8>::new());
     let was_internal = std::mem::replace(&mut state.view_internal, true);
+    let was_client = std::mem::replace(&mut state.client_text, client_text);
     // Its rows to this buffer, never a native session's answer.
     let was_capturing = std::mem::replace(&mut state.native_capture, false);
     let kept_result = state.native_result.take();
@@ -63,6 +78,7 @@ pub(super) async fn run_internal(database: &Arc<Database>, state: &mut SessionSt
     state.native_capture = was_capturing;
     state.native_result = kept_result;
     state.view_internal = was_internal;
+    state.client_text = was_client;
     ran?;
     if state.statement_failed {
         return Ok(Err(state.statement_error.clone().unwrap_or_else(|| "statement failed".to_string())));
@@ -80,8 +96,19 @@ pub(super) async fn run_internal(database: &Arc<Database>, state: &mut SessionSt
 /// materialized view's table, a temporary table or a rename survived the
 /// block's ROLLBACK.
 pub(super) async fn run_internal_ddl(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> io::Result<Result<String, String>> {
+    run_ddl_held(database, state, sql, false).await
+}
+
+/// [`run_internal_ddl`] for DDL that carries a query a client wrote (a
+/// `CREATE TABLE … AS`): the query is held to the session's role.
+pub(super) async fn run_ddl_as_caller(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> io::Result<Result<String, String>> {
+    let client_text = state.role_rights();
+    run_ddl_held(database, state, sql, client_text).await
+}
+
+async fn run_ddl_held(database: &Arc<Database>, state: &mut SessionState, sql: &str, client_text: bool) -> io::Result<Result<String, String>> {
     let Some(root) = state.transaction.as_ref().map(|t| t.id) else {
-        return run_internal(database, state, sql).await;
+        return run_held(database, state, sql, client_text).await;
     };
     // The statement's ACCESS EXCLUSIVE, taken as the block path takes it:
     // kept to the block's end when the DDL is the block's to undo (a
@@ -98,7 +125,7 @@ pub(super) async fn run_internal_ddl(database: &Arc<Database>, state: &mut Sessi
         match database.block_ddl_prepare(root, sql).await {
             Ok(t) => {
                 transactional = t;
-                run_internal(database, state, sql).await
+                run_held(database, state, sql, client_text).await
             }
             Err(e) => Ok(Err(e)),
         }
@@ -114,14 +141,16 @@ pub(super) async fn run_internal_ddl(database: &Arc<Database>, state: &mut Sessi
     result
 }
 
-/// [`run_internal`] for a query: the column names its `RowDescription` gave.
+/// [`run_as_caller`] for a query: the column names its `RowDescription` gave.
 async fn run_for_view_described(
     database: &Arc<Database>,
     state: &mut SessionState,
     sql: &str,
 ) -> io::Result<Result<Vec<String>, String>> {
     let mut sink = std::io::Cursor::new(Vec::<u8>::new());
+    let client_text = state.role_rights();
     let was_internal = std::mem::replace(&mut state.view_internal, true);
+    let was_client = std::mem::replace(&mut state.client_text, client_text);
     // Its rows to this buffer, never a native session's answer.
     let was_capturing = std::mem::replace(&mut state.native_capture, false);
     let kept_result = state.native_result.take();
@@ -129,6 +158,7 @@ async fn run_for_view_described(
     state.native_capture = was_capturing;
     state.native_result = kept_result;
     state.view_internal = was_internal;
+    state.client_text = was_client;
     ran?;
     if state.statement_failed {
         return Ok(Err(state.statement_error.clone().unwrap_or_else(|| "statement failed".to_string())));
@@ -436,7 +466,9 @@ where
             expanded,
             if with_data { "" } else { " WITH NO DATA" }
         );
-        match run_internal_ddl(database, state, &ctas).await? {
+        // The client's query, held to its role: its rows are what the view
+        // keeps, for everyone who may read it.
+        match run_ddl_as_caller(database, state, &ctas).await? {
             Ok(tag) => tag,
             Err(e) => return report_run_failure(stream, &e).await,
         }
@@ -620,15 +652,11 @@ where
         }
         Err(e) => return fail_statement(state, stream, "XX000", &e).await,
     };
-    let expanded = match views::expand(database, &view.definition, tx, Default::default()).await {
-        Ok(text) => text.unwrap_or_else(|| view.definition.clone()),
-        Err((code, message)) => return fail_statement(state, stream, code, &message).await,
-    };
     let quoted = views::quote_ident(&name);
     let mut statements = vec![format!("DELETE FROM {quoted}")];
     if with_data {
         let columns = view.columns.iter().map(|n| views::quote_ident(n)).collect::<Vec<_>>().join(", ");
-        statements.push(format!("INSERT INTO {quoted} ({columns}) SELECT * FROM ({expanded}) AS __refresh"));
+        statements.push(format!("INSERT INTO {quoted} ({columns}) SELECT * FROM ({}) AS __refresh", view.definition));
     }
     // Outside a block the two run as one transaction of their own, so no
     // reader sees the view emptied between them.
@@ -639,14 +667,25 @@ where
         }
     }
     let previous = state.refreshing_materialized.replace(name.clone());
-    let mut failure = None;
-    for sql in &statements {
-        if let Err(e) = run_internal(database, state, sql).await? {
-            failure = Some(e);
+    // As the view's owner, whoever refreshes it: the rows are read with its
+    // rights and policies, or a superuser's REFRESH showed the view's
+    // readers what its owner may not see.
+    let (mut failure, before) = match super::policy_paths::enter_owner(database, state, &name).await {
+        Ok(before) => (None, before),
+        Err((_, message)) => (Some(message), None),
+    };
+    let mut ran = Ok(Ok(String::new()));
+    for sql in statements.iter().filter(|_| failure.is_none()) {
+        ran = run_as_caller(database, state, sql).await;
+        if !matches!(ran, Ok(Ok(_))) {
             break;
         }
     }
+    super::policy_paths::leave_definer(state, before);
     state.refreshing_materialized = previous;
+    if let Err(e) = ran? {
+        failure = Some(e);
+    }
     if own_block {
         let end = if failure.is_some() { "ROLLBACK" } else { "COMMIT" };
         let ended = run_internal(database, state, end).await?;

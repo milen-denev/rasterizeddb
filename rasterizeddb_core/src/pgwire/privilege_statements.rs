@@ -1206,7 +1206,7 @@ pub(super) async fn object_ddl_gate(database: &Arc<Database>, state: &SessionSta
     let kind_at = if head.get(1).is_some_and(|w| w == "OR") { 3 } else { 1 };
     let names_one = matches!(head.first().map(String::as_str), Some("CREATE" | "ALTER" | "DROP"))
         && matches!(head.get(kind_at).map(String::as_str), Some("FUNCTION" | "PROCEDURE" | "TYPE" | "DOMAIN" | "TRIGGER"));
-    if !names_one || state.view_internal {
+    if !names_one || !state.role_rights() {
         return None;
     }
     let tx = state.current_tx();
@@ -1483,6 +1483,8 @@ pub(crate) async fn definer_refusal_of(
                 Ok(text) => text.unwrap_or(routine.body.clone()),
                 Err((code, message)) => return Some((code, message)),
             };
+            // (`TABLE t` as the SELECT it is, or it named no relation.)
+            let body = crate::core::sql_scan::statement_shorthands(&body);
             for r in crate::core::rql::lock_set::relation_references(&body) {
                 if r.name.starts_with("__") || !relation_exists(database, &r.name, tx).await {
                     continue;

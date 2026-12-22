@@ -275,7 +275,7 @@ async fn run(database: &Arc<Database>, state: &mut SessionState, parsed: Result<
     };
     let word = if matches!(statement, Statement::Export { .. }) { "EXPORT CRDB" } else { "IMPORT CRDB" };
     let mut refusal = read_only(state).then(|| refuse("25006", read_only_message(word)));
-    if refusal.is_none() && !state.view_internal {
+    if refusal.is_none() && state.role_rights() {
         // What the statement does, asked as the statements that do it.
         let probes: Vec<String> = match &statement {
             Statement::Export { table, pieces, drain, .. } => {

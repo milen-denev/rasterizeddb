@@ -167,7 +167,18 @@ where
     }
     let real = format!("{}tmp_{:016x}_{}", crate::core::rql::cte::TEMP_TABLE_PREFIX, state.temp_session, create.name);
     let sql = create.template.replacen("{}", &crate::core::rql::views::quote_ident(&real), 1);
-    let ran = crate::core::rql::cte::allowing_temporaries(super::view_statements::run_internal_ddl(database, state, &sql)).await?;
+    // A `… AS` reads its query's relations: with the role's privileges, asked
+    // here since the statement path asks no internal DDL for them.
+    if super::policy_paths::held_role(state)
+        && let Some(ctas) = crate::core::rql::ctas::parse(&sql)
+    {
+        let query = rewrite(&state.temp_tables, &ctas.query).unwrap_or(ctas.query);
+        if let Some((code, message)) = super::privilege_statements::check(database, state, &query).await {
+            fail_statement(state, stream, code, &message).await?;
+            return Ok(true);
+        }
+    }
+    let ran = crate::core::rql::cte::allowing_temporaries(super::view_statements::run_ddl_as_caller(database, state, &sql)).await?;
     match ran {
         Ok(tag) => {
             state.temp_tables.push(TempTable { name: create.name, real, on_commit: create.on_commit });

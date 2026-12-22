@@ -434,6 +434,16 @@ async fn alter_domain(
             if has_check(&domain, &check) {
                 return Ok(Err(("42710", format!("constraint \"{check}\" for domain \"{name}\" already exists"))));
             }
+            // The rows are tested by the engine's own statement, which must
+            // see them all: nothing in the check may read a table through it.
+            if policy_paths::holds_a_query(expr) {
+                return Ok(Err(("0A000", "cannot use subquery in check constraint".to_string())));
+            }
+            let read = format!("SELECT ({expr})");
+            let message = "a check constraint that reads a table with row-level security is not supported";
+            if let Some(refusal) = Box::pin(policy_paths::held_refusal(database, state, &[read], message)).await {
+                return Ok(Err(refusal));
+            }
             for (table, column) in &columns {
                 let test = domains::value_as(expr, &quote_ident(column));
                 let probe = format!("SELECT 1 FROM {} WHERE NOT ({test}) LIMIT 1", quote_ident(table));
