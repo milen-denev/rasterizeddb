@@ -59,6 +59,7 @@ mod set_config;
 mod advisory;
 mod pg_dump;
 mod sql_prepare;
+mod policy_paths;
 pub(crate) mod privilege_statements;
 mod ssi_hint;
 #[cfg(test)]
@@ -120,6 +121,8 @@ mod columnar_tests;
 mod wide_numeric_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod triggered_write_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
+mod policy_paths_tests;
 #[cfg(test)]
 mod plpgsql_foreach_tests;
 #[cfg(test)]
@@ -3506,6 +3509,10 @@ struct SessionState {
     /// materialized view's table DDL, a rename's): the view guards on table
     /// DDL let it through (`rql::views`).
     view_internal: bool,
+    /// Under `view_internal`, the statement running is text a client wrote
+    /// (a `COPY`'s query, a routine's body): the session's role's rights and
+    /// row security hold it. Read through [`Self::role_rights`].
+    client_text: bool,
     /// A statement `declared_partition_statements` wrote for a partition or
     /// for the parent itself: not carried to the partitions again, and not
     /// asked for the privilege the statement it stands for was asked for.
@@ -4017,6 +4024,7 @@ impl SessionState {
             statement_error: None,
             statement_sqlstate: None,
             view_internal: false,
+            client_text: false,
             partition_internal: false,
             analytics_made: Default::default(),
             system_catalog: false,
@@ -4046,6 +4054,13 @@ impl SessionState {
             native_capture: false,
             native_result: None,
         }
+    }
+
+    /// Whether the statement running is held to the session's role: a
+    /// client's own, or one run for it whose text a client wrote. Only the
+    /// engine's own text is not.
+    fn role_rights(&self) -> bool {
+        !self.view_internal || self.client_text
     }
 
     /// `RESET ALL`: every setting a `SET` stores back to its session
@@ -12050,7 +12065,7 @@ where
     }
     if let Some(parsed) = crate::core::rql::declared_partitions::parse_statement(stmt) {
         let parsed = match parsed {
-            Ok(statement) if !state.view_internal => match privilege_statements::check(database, state, stmt).await {
+            Ok(statement) if state.role_rights() => match privilege_statements::check(database, state, stmt).await {
                 Some((code, message)) => Err((code, message)),
                 None => Ok(statement),
             },
@@ -12192,7 +12207,7 @@ where
     let prepared_sequences;
     // Checked as the session's role, unless it administers or this is the
     // engine's own statement (a view's or a routine's expansion).
-    let sequence_role = (!state.principal.may_administer() && !state.view_internal).then_some(state.principal.name.as_str());
+    let sequence_role = (!state.principal.may_administer() && state.role_rights()).then_some(state.principal.name.as_str());
     let stmt = match sequence_statements::prepare_statement(database, state.current_tx(), stmt, sequence_role).await {
         Ok(None) => stmt,
         Ok(Some(text)) => {
@@ -15308,6 +15323,14 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         "23514"
     } else if has("permission denied") || has("is not a superuser") {
         "42501"
+    } else if has("row-level security") {
+        // A policy's refusals, read back from a statement run for another
+        // (a routine's body, a COPY's query).
+        if has("violates row-level security policy") { "42501" } else { "0A000" }
+    } else if has("must be owner of table") {
+        "42501"
+    } else if has("infinite recursion detected in policy") {
+        "42P17"
     } else if has("missing from-clause entry for table") {
         "42P01"
     } else if (has("unknown type") && has("in a cast")) || (has_raw("type \"") && has("\" does not exist")) {

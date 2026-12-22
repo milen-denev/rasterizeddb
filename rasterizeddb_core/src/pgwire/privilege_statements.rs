@@ -1176,7 +1176,7 @@ pub(super) async fn object_ddl_gate(database: &Arc<Database>, state: &SessionSta
     let kind_at = if head.get(1).is_some_and(|w| w == "OR") { 3 } else { 1 };
     let names_one = matches!(head.first().map(String::as_str), Some("CREATE" | "ALTER" | "DROP"))
         && matches!(head.get(kind_at).map(String::as_str), Some("FUNCTION" | "PROCEDURE" | "TYPE" | "DOMAIN" | "TRIGGER"));
-    if !names_one || state.view_internal {
+    if !names_one || !state.role_rights() {
         return None;
     }
     let tx = state.current_tx();

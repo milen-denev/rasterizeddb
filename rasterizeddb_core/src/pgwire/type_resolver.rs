@@ -107,12 +107,14 @@ async fn session_rows(
 ) -> io::Result<Result<Vec<Vec<Option<String>>>, String>> {
     let mut sink = std::io::Cursor::new(Vec::<u8>::new());
     let was_internal = std::mem::replace(&mut state.view_internal, true);
+    let was_client = std::mem::replace(&mut state.client_text, false);
     let was_capturing = std::mem::replace(&mut state.native_capture, false);
     let kept_result = state.native_result.take();
     let ran = internal_run(Box::pin(execute_single_statement(database, state, &mut sink, sql, &[], true))).await;
     state.native_capture = was_capturing;
     state.native_result = kept_result;
     state.view_internal = was_internal;
+    state.client_text = was_client;
     ran?;
     if state.statement_failed {
         return Ok(Err(state.statement_error.clone().unwrap_or_else(|| "statement failed".to_string())));

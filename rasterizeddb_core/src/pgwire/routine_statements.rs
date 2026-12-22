@@ -164,7 +164,7 @@ where
             else {
                 return fail_statement(state, stream, "42883", &format!("procedure {name}() does not exist")).await;
             };
-            if !state.principal.may_administer() && !state.view_internal {
+            if !state.principal.may_administer() && state.role_rights() {
                 // Unreadable, refused: no checks are skipped (R0).
                 let allowed = crate::core::rql::privileges::load_shared(database, tx).await.is_ok_and(|rows| {
                     crate::core::rql::privileges::may_execute(&rows, &state.principal.name, &format!("@procedure:{}", routine.name))
@@ -173,16 +173,46 @@ where
                     return fail_statement(state, stream, "42501", &format!("permission denied for procedure {}", routine.name)).await;
                 }
             }
+            // A SECURITY DEFINER procedure's body runs as its owner, but its
+            // arguments are the caller's: computed first, or a query written
+            // as one would read with the owner's rights.
+            let key = format!("@procedure:{}", routine.name);
+            let definer = match crate::core::rql::privileges::load_settled(database, tx).await {
+                Ok(rows) => crate::core::rql::privileges::is_definer(&rows, &key),
+                Err(e) => return fail_statement(state, stream, sqlstate_for(&e), &e).await,
+            };
+            let mut args = args;
+            if definer {
+                for (n, arg) in args.iter_mut().enumerate() {
+                    let ty = routine.arg_types.get(n).map(String::as_str).filter(|t| !t.is_empty()).unwrap_or("text");
+                    match Box::pin(super::trigger_exec::value_of(database, state, &format!("CAST(({arg}) AS {ty})"))).await? {
+                        Ok(value) => *arg = super::trigger_exec::literal(&value, None),
+                        Err((code, message)) => return fail_statement(state, stream, &code, &message).await,
+                    }
+                }
+            }
             let statements = match functions::procedure_statements(&routine, &args) {
                 Ok(statements) => statements,
                 Err((code, message)) => return fail_statement(state, stream, code, &message).await,
             };
+            let before = match policy_paths::enter_definer(database, state, &key).await {
+                Ok(before) => before,
+                Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+            };
             // In the caller's transaction, one statement after another; the
-            // first failure is the CALL's.
+            // first failure is the CALL's. The body is a client's text.
+            let around = policy_paths::enter_body(state);
+            let mut ran = Ok(Ok(String::new()));
             for sql in statements {
-                if let Err(e) = super::view_statements::run_internal(database, state, &sql).await? {
-                    return send_error_response(stream, sqlstate_for(&e), &e).await;
+                ran = Box::pin(policy_paths::run_client_statement(database, state, &sql)).await;
+                if !matches!(ran, Ok(Ok(_))) {
+                    break;
                 }
+            }
+            policy_paths::leave_body(state, around);
+            policy_paths::leave_definer(state, before);
+            if let Err(e) = ran? {
+                return send_error_response(stream, sqlstate_for(&e), &e).await;
             }
             send_command_complete(stream, "CALL").await
         }

@@ -62,6 +62,12 @@ pub(in crate::pgwire) async fn create(
     if !loaded.parent.partitions.is_empty() && rollups::partitions_of(&loaded.parent).is_none() {
         return Ok(Err(refuse("0A000", format!("\"{}\" has a partition without two ends in time", draft.source))));
     }
+    // Its rows are read by the analytics job, a superuser, and kept for
+    // everyone who may read the view.
+    let message = "a continuous materialized view is not supported over a table with row-level security for this role";
+    if let Some((code, message)) = Box::pin(policy_paths::held_refusal(database, state, &[query.to_string()], message)).await {
+        return Ok(Err(refuse(code, message)));
+    }
     let types = match &draft.asks() {
         Some(ask) => match types_of(database, ask).await? {
             Ok(types) => types,
@@ -172,6 +178,15 @@ pub(in crate::pgwire) async fn refresh(database: &Arc<Database>, view: &ViewDef,
     /// The marks of the partitions at the last look, by store and name.
     static SEEN: LazyLock<std::sync::Mutex<HashMap<(String, String), u64>>> = LazyLock::new(Default::default);
     let Some(rollup) = &view.rollup else { return Ok(0) };
+    // Row-level security put on the source since the view was made: the job
+    // reads past it, for an owner it holds.
+    let read = format!("SELECT 1 FROM {}", quote_ident(&rollup.source));
+    if Box::pin(policy_paths::owner_is_held(database, &view.name, &read)).await.map_err(|(code, message)| refuse(code, message))? {
+        return Err(refuse(
+            "0A000",
+            format!("\"{}\" is not refreshed: row-level security on \"{}\" holds the view's owner", view.name, rollup.source),
+        ));
+    }
     let Some(schema) = database.schema_view(&rollup.source) else { return Ok(0) };
     let fields = visible_fields(schema.schema());
     drop(schema);

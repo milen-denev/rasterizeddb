@@ -110,15 +110,44 @@ pub(super) async fn query_as_session(database: &Arc<Database>, state: &mut Sessi
 }
 
 /// [`query`], its rows in `result_formats` (a `RETURNING` passed on to an
-/// extended-protocol client is in the formats it bound).
+/// extended-protocol client is in the formats it bound). For the engine's
+/// own text only: row security does not hold it.
 pub(super) async fn query_in(
     database: &Arc<Database>,
     state: &mut SessionState,
     sql: &str,
     result_formats: &[i16],
 ) -> io::Result<Result<Rows, String>> {
+    query_held(database, state, sql, result_formats, false).await
+}
+
+/// [`query_as_caller`], its rows as text.
+pub(super) async fn query_text_as_caller(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> io::Result<Result<Rows, String>> {
+    query_as_caller(database, state, sql, &[]).await
+}
+
+/// [`query_in`] for text a client wrote: held to the session's role, as the
+/// statement it is run for is.
+pub(super) async fn query_as_caller(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    sql: &str,
+    result_formats: &[i16],
+) -> io::Result<Result<Rows, String>> {
+    let client_text = state.role_rights();
+    query_held(database, state, sql, result_formats, client_text).await
+}
+
+async fn query_held(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    sql: &str,
+    result_formats: &[i16],
+    client_text: bool,
+) -> io::Result<Result<Rows, String>> {
     let mut sink = std::io::Cursor::new(Vec::<u8>::new());
     let was_internal = std::mem::replace(&mut state.view_internal, true);
+    let was_client = std::mem::replace(&mut state.client_text, client_text);
     // Its rows to this buffer, never a native session's answer.
     let was_capturing = std::mem::replace(&mut state.native_capture, false);
     let kept_result = state.native_result.take();
@@ -127,6 +156,7 @@ pub(super) async fn query_in(
     state.native_capture = was_capturing;
     state.native_result = kept_result;
     state.view_internal = was_internal;
+    state.client_text = was_client;
     ran?;
     if state.statement_failed {
         return Ok(Err(state.statement_error.clone().unwrap_or_else(|| "statement failed".to_string())));
@@ -533,13 +563,13 @@ async fn is_true(database: &Arc<Database>, state: &mut SessionState, expr: &str)
         .map(|v| v.is_some_and(|v| v == "t" || v == "true")))
 }
 
-/// One expression's value.
-async fn value_of(
+/// The value of one expression a client wrote.
+pub(super) async fn value_of(
     database: &Arc<Database>,
     state: &mut SessionState,
     expr: &str,
 ) -> io::Result<Result<Option<String>, Failure>> {
-    Ok(match query(database, state, &format!("SELECT {expr}")).await? {
+    Ok(match query_as_caller(database, state, &format!("SELECT {expr}"), &[]).await? {
         Ok(rows) => Ok(rows.rows.into_iter().next().and_then(|r| r.into_iter().next()).flatten()),
         Err(e) => Err(failure(e)),
     })
@@ -761,7 +791,7 @@ async fn run_statements(
                 };
                 // Read whole before the first iteration, so the body may
                 // change what the query read.
-                let found = match Box::pin(query(database, state, &sql)).await? {
+                let found = match Box::pin(query_as_caller(database, state, &sql, &[])).await? {
                     Ok(found) => found,
                     Err(e) => return Ok(Err(failure(e))),
                 };
@@ -866,7 +896,7 @@ async fn run_statements(
                     Ok(text) => text,
                     Err(e) => return Ok(Err(e)),
                 };
-                let found = match Box::pin(query(database, state, &text)).await? {
+                let found = match Box::pin(query_as_caller(database, state, &text, &[])).await? {
                     Ok(found) => found,
                     Err(e) => return Ok(Err(failure(e))),
                 };
@@ -902,7 +932,7 @@ async fn run_statements(
                     Ok(None) => return Ok(Err(("22004".into(), "query string argument of EXECUTE is null".into()))),
                     Err(e) => return Ok(Err(e)),
                 };
-                let found = match Box::pin(query(database, state, &dynamic)).await? {
+                let found = match Box::pin(query_as_caller(database, state, &dynamic, &[])).await? {
                     Ok(found) => found,
                     Err(e) => return Ok(Err(failure(e))),
                 };
@@ -929,6 +959,9 @@ async fn run_statements(
                         Err(e) => return Ok(Err(e)),
                     }
                 }
+                if let Some((code, message)) = Box::pin(policy_paths::ddl_refusal(database, state, &text)).await {
+                    return Ok(Err((code.to_string(), message)));
+                }
                 // A hash partition made one by one, as a `DO` loop over
                 // `EXECUTE format('CREATE TABLE … PARTITION OF … FOR VALUES
                 // WITH (MODULUS …)')` makes them: checked and taken as said,
@@ -941,7 +974,7 @@ async fn run_statements(
                     }
                     continue;
                 }
-                if let Err(e) = Box::pin(super::view_statements::run_internal(database, state, &text)).await? {
+                if let Err(e) = Box::pin(policy_paths::run_client_statement(database, state, &text)).await? {
                     return Ok(Err(failure(e)));
                 }
                 // A `DO` block's schema changes, for a branch's DDL log
@@ -1013,8 +1046,16 @@ pub(super) fn parse_do(stmt: &str) -> Option<Result<String, Failure>> {
 }
 
 /// Runs a `DO` block's PL/pgSQL, as an anonymous function with no
-/// arguments: its `DECLARE`d variables, then its statements.
+/// arguments: its `DECLARE`d variables, then its statements. The client
+/// wrote them, whatever runs the block.
 pub(super) async fn run_do(database: &Arc<Database>, state: &mut SessionState, body: &str) -> io::Result<Result<(), Failure>> {
+    let around = policy_paths::enter_body(state);
+    let ran = run_do_body(database, state, body).await;
+    policy_paths::leave_body(state, around);
+    ran
+}
+
+async fn run_do_body(database: &Arc<Database>, state: &mut SessionState, body: &str) -> io::Result<Result<(), Failure>> {
     let block = match triggers::parse_plpgsql(body) {
         Ok(block) => block,
         Err((code, message)) => return Ok(Err((code.to_string(), message))),
@@ -1115,10 +1156,32 @@ pub(super) async fn run_function(
         }
         vars.push((format!("${}", n + 1), ty, value));
     }
+    // The body from here on, its arguments the caller's: with the caller's
+    // rights and policies, or a SECURITY DEFINER function's owner's.
+    let before = match policy_paths::enter_definer(database, state, &format!("@function:{}", routine.name)).await {
+        Ok(before) => before,
+        Err((code, message)) => return Ok(Err((code.to_string(), message))),
+    };
+    let around = policy_paths::enter_body(state);
+    let ran = run_function_body(database, state, routine, &ctx, &block, vars, depth).await;
+    policy_paths::leave_body(state, around);
+    policy_paths::leave_definer(state, before);
+    ran
+}
+
+async fn run_function_body(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    routine: &crate::core::rql::functions::Routine,
+    ctx: &Context<'_>,
+    block: &PlBlock,
+    mut vars: Vec<(String, String, Option<String>)>,
+    depth: u32,
+) -> io::Result<Result<Option<String>, Failure>> {
     for (name, ty, init) in &block.declarations {
         let value = match init {
             Some(expr) => {
-                let text = match substitute(expr, &ctx, None, None, &vars) {
+                let text = match substitute(expr, ctx, None, None, &vars) {
                     Ok(text) => text,
                     Err(e) => return Ok(Err(e)),
                 };
@@ -1133,7 +1196,7 @@ pub(super) async fn run_function(
     }
     let mut new_row = None;
     let ran = FUNCTION_DEPTH
-        .scope(depth + 1, Box::pin(run_statements(database, state, &ctx, &block.body, &mut new_row, &None, &mut vars)))
+        .scope(depth + 1, Box::pin(run_statements(database, state, ctx, &block.body, &mut new_row, &None, &mut vars)))
         .await?;
     let void = routine.return_type.eq_ignore_ascii_case("void");
     match ran {
@@ -1160,7 +1223,7 @@ pub(super) async fn run_plpgsql_calls(
     stmt: &str,
 ) -> io::Result<Result<Option<String>, Failure>> {
     use crate::core::rql::functions;
-    let role = (!state.principal.may_administer() && !state.view_internal).then(|| state.principal.name.clone());
+    let role = (!state.principal.may_administer() && state.role_rights()).then(|| state.principal.name.clone());
     let calls = match functions::plpgsql_calls_to_run(database, stmt, state.current_tx(), role.as_deref()).await {
         Ok(calls) if calls.is_empty() => return Ok(Ok(None)),
         Ok(calls) => calls,
@@ -1209,6 +1272,31 @@ async fn fire_one(
     if let [PlStmt::JavaScript { function, body }] = block.body.as_slice() {
         return Ok(fire_javascript(trigger, function, body, event, fields, new, old));
     }
+    // The body is a client's text, also when the write that fired it is the
+    // engine's: with the rights and policies of who wrote the row, or a
+    // SECURITY DEFINER function's owner's.
+    let before = match policy_paths::enter_definer(database, state, &format!("@function:{}", trigger.function)).await {
+        Ok(before) => before,
+        Err((code, message)) => return Ok(Err((code.to_string(), message))),
+    };
+    let around = policy_paths::enter_body(state);
+    let ran = fire_body(database, state, trigger, block, event, fields, new, old).await;
+    policy_paths::leave_body(state, around);
+    policy_paths::leave_definer(state, before);
+    ran
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fire_body(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    trigger: &TriggerDef,
+    block: &PlBlock,
+    event: Event,
+    fields: &[crate::core::row::schema::SchemaField],
+    new: Option<Values>,
+    old: Option<Values>,
+) -> io::Result<Result<Option<Values>, Failure>> {
     let ctx = Context { trigger, event, row_level: trigger.row_level, timing: trigger.timing, fields, function: false };
     let mut vars: Vec<(String, String, Option<String>)> = Vec::new();
     for (name, ty, init) in &block.declarations {

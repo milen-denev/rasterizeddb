@@ -621,12 +621,14 @@ async fn dump_model(database: &Arc<Database>, state: &mut SessionState) -> Resul
 async fn scalar(database: &Arc<Database>, state: &mut SessionState, sql: &str) -> Result<Option<String>, String> {
     let mut sink = std::io::Cursor::new(Vec::<u8>::new());
     let was_internal = std::mem::replace(&mut state.view_internal, true);
+    let was_client = std::mem::replace(&mut state.client_text, false);
     let was_capturing = std::mem::replace(&mut state.native_capture, false);
     let kept_result = state.native_result.take();
     let ran = super::internal_run(Box::pin(super::execute_single_statement(database, state, &mut sink, sql, &[], true))).await;
     state.native_capture = was_capturing;
     state.native_result = kept_result;
     state.view_internal = was_internal;
+    state.client_text = was_client;
     ran.map_err(|e| e.to_string())?;
     if state.statement_failed {
         return Err(state.statement_error.clone().unwrap_or_else(|| format!("{sql} failed")));

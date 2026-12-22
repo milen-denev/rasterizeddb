@@ -160,7 +160,7 @@ fn work<'a>(
             return Ok(Err(refuse("25006", "cannot execute a settling table statement in a read-only transaction")));
         }
         // What the statement does, asked as a statement that needs as much.
-        if !state.view_internal {
+        if state.role_rights() {
             let probe = match &statement {
                 Statement::Create { name, body, .. } => format!("CREATE TABLE {} {body}", quote_ident(name)),
                 Statement::Alter { name, .. } | Statement::Drop { name, .. } => format!("DROP TABLE {}", quote_ident(name)),
@@ -172,6 +172,14 @@ fn work<'a>(
             };
             if known && let Some((code, message)) = privilege_statements::check(database, state, &probe).await {
                 return Ok(Err((code.to_string(), message)));
+            }
+            // The move is the engine's, over every row of the table.
+            if matches!(statement, Statement::Settle { .. })
+                && known
+                && let Some((code, message)) =
+                    policy_paths::held_refusal(database, state, &[probe], "SETTLE TABLE is not supported on a table with row-level security for this role").await
+            {
+                return Ok(Err(refuse(code, message)));
             }
         }
         if let Statement::Settle { name } = &statement {
@@ -276,6 +284,13 @@ fn view_of(name: &str, settled: &str, whole: &str, names: &[String]) -> String {
 /// The rule, checked against the table it is over: one the table cannot
 /// evaluate is refused with what the engine said of it.
 async fn check_rule(database: &Arc<Database>, state: &mut SessionState, name: &str, rule: &str) -> io::Result<Result<(), Failure>> {
+    // The moves ask it as a superuser: over another table, or through a
+    // function, it told its author what the author may not read.
+    if policy_paths::held_role(state)
+        && (policy_paths::holds_a_query(rule) || !crate::core::rql::functions::called_routines(database, rule).is_empty())
+    {
+        return Ok(Err(refuse("0A000", "a SETTLE WHEN condition with a query or a CREATE FUNCTION function in it is a superuser's to write")));
+    }
     let probe = format!("SELECT count(*) FROM {} WHERE ({rule})", quote_ident(name));
     Ok(match run_plain(database, state, &probe, false).await? {
         Ok(_) => Ok(()),
@@ -426,6 +441,15 @@ pub(crate) async fn move_rows(database: &Arc<Database>, name: &str) -> Result<u6
     let Some(found) = entry(database, name, None).await? else { return Ok(0) };
     if !database.has_table(name) || !database.has_table(&found.settled) {
         return Ok(0);
+    }
+    // Rows its policies guard are not moved to where none does.
+    let acl = crate::core::rql::privileges::load_shared(database, None).await.map_err(engine)?;
+    let guarded = |table: &str| crate::core::rql::policies::rls_state(&acl, table).0;
+    if guarded(name) && !guarded(&found.settled) {
+        return Err(refuse(
+            "0A000",
+            format!("the rows of \"{name}\" are not settled: it has row-level security and \"{}\" does not", found.settled),
+        ));
     }
     let table = quote_ident(name);
     let count = |rule: &str| format!("SELECT count(*)::text FROM {table} WHERE ({rule})");

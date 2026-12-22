@@ -15,8 +15,8 @@ use std::io;
 use rclite::Arc;
 use tokio::io::{AsyncRead, AsyncWrite};
 
-use super::trigger_exec::query_in;
-use super::view_statements::run_internal;
+use super::policy_paths::run_client_statement;
+use super::trigger_exec::query_as_caller;
 use super::{SessionState, fail_statement, send_command_complete, send_message, sqlstate_for};
 use crate::core::database::Database;
 use crate::core::rql::join::find_keyword;
@@ -438,12 +438,13 @@ where
     let mut lines = plan_lines_with(&explain.statement, planned.as_ref());
     if explain.analyze {
         let started = std::time::Instant::now();
+        // The client's own statement: with its rights and row security.
         let outcome = if is_select {
-            query_in(database, state, &explain.statement, &[])
+            query_as_caller(database, state, &explain.statement, &[])
                 .await?
                 .map(|rows| format!("{} rows", rows.rows.len()))
         } else {
-            run_internal(database, state, &explain.statement).await?
+            Box::pin(run_client_statement(database, state, &explain.statement)).await?
         };
         let elapsed = started.elapsed();
         match outcome {
