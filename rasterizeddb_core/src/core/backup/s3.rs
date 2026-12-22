@@ -273,6 +273,15 @@ impl Response {
     }
 }
 
+/// What must hold of an object for [`S3Client::put_object_if`] to write it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Condition<'a> {
+    /// There is none.
+    Absent,
+    /// It is the one with this ETag.
+    Etag(&'a str),
+}
+
 impl S3Client {
     pub fn new(config: S3Config) -> io::Result<Self> {
         let tls = if config.endpoint.tls {
@@ -345,6 +354,52 @@ impl S3Client {
             .unwrap_or_default()
             .trim_matches('"')
             .to_string())
+    }
+
+    /// [`Self::put_object`] with the body's MD5, which the store compares with
+    /// what it received.
+    pub async fn put_object_checked(&self, key: &str, body: &[u8]) -> io::Result<()> {
+        let md5 = base64_md5(body);
+        let response = self.send("PUT", key, &[], &[("content-md5", md5.as_str())], body, None).await?;
+        expect_ok(&response, "PUT", key)
+    }
+
+    /// Writes `key` only if the store agrees that it stands as `condition`
+    /// says, and returns the new ETag; `None` when it does not (someone else
+    /// wrote it first), which is an answer and not a failure.
+    ///
+    /// A retried request may find its own first attempt: the caller has to
+    /// tell that case by reading the object back.
+    pub async fn put_object_if(&self, key: &str, body: &[u8], condition: Condition<'_>) -> io::Result<Option<String>> {
+        let quoted;
+        let header = match condition {
+            Condition::Absent => ("if-none-match", "*"),
+            Condition::Etag(etag) => {
+                quoted = format!("\"{}\"", etag.trim_matches('"'));
+                ("if-match", quoted.as_str())
+            }
+        };
+        let response = self.send("PUT", key, &[], &[header], body, None).await?;
+        // 404 is what a store answers an `If-Match` on an object that is gone.
+        if response.status == 412 || (response.status == 404 && matches!(condition, Condition::Etag(_))) {
+            return Ok(None);
+        }
+        expect_ok(&response, "PUT", key)?;
+        match response.header("etag").map(|e| e.trim_matches('"').to_string()) {
+            Some(etag) if !etag.is_empty() => Ok(Some(etag)),
+            _ => Err(io::Error::other(format!("S3 returned no ETag for {key}"))),
+        }
+    }
+
+    /// Fetches a whole object and its ETag, or `None` when there is none.
+    pub async fn get_object_tagged(&self, key: &str) -> io::Result<Option<(Vec<u8>, String)>> {
+        let response = self.send("GET", key, &[], &[], &[], None).await?;
+        if response.status == 404 {
+            return Ok(None);
+        }
+        expect_ok(&response, "GET", key)?;
+        let etag = response.header("etag").unwrap_or_default().trim_matches('"').to_string();
+        Ok(Some((response.body, etag)))
     }
 
     /// Uploads a whole object under S3 Object Lock in COMPLIANCE mode until
@@ -677,13 +732,38 @@ impl S3Client {
         part_number: u32,
         body: &[u8],
     ) -> io::Result<String> {
+        self.upload_part_with(key, upload_id, part_number, body, &[]).await
+    }
+
+    /// [`Self::upload_part`] with the body's MD5, which the store compares
+    /// with what it received.
+    pub async fn upload_part_checked(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: u32,
+        body: &[u8],
+    ) -> io::Result<String> {
+        let md5 = base64_md5(body);
+        self.upload_part_with(key, upload_id, part_number, body, &[("content-md5", md5.as_str())])
+            .await
+    }
+
+    async fn upload_part_with(
+        &self,
+        key: &str,
+        upload_id: &str,
+        part_number: u32,
+        body: &[u8],
+        headers: &[(&str, &str)],
+    ) -> io::Result<String> {
         let part = part_number.to_string();
         let response = self
             .send(
                 "PUT",
                 key,
                 &[("partNumber", part.as_str()), ("uploadId", upload_id)],
-                &[],
+                headers,
                 body,
                 None,
             )
@@ -1510,7 +1590,7 @@ fn xml_escape_into(text: &str, out: &mut String) {
 ///
 /// MD5 is used here as a transport checksum on a small XML document, exactly as
 /// the S3 API specifies; nothing about it is relied on for security.
-fn base64_md5(body: &[u8]) -> String {
+pub(super) fn base64_md5(body: &[u8]) -> String {
     use base64::Engine;
     use md5::Digest as _;
     let digest = md5::Md5::digest(body);

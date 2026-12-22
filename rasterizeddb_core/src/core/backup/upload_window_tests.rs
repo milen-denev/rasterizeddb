@@ -60,6 +60,7 @@ fn config(test: &str, incremental_min_bytes: u64) -> BackupConfig {
         staging_max_bytes: 0,
         incremental_min_bytes,
         incremental_chunk_bytes: 0,
+        options: Default::default(),
     }
 }
 

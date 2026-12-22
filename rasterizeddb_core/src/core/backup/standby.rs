@@ -82,7 +82,7 @@ use rclite::Arc as RcArc;
 use serde::{Deserialize, Serialize};
 
 use super::manifest::{self, Manifest, SegmentEntry};
-use super::s3::{S3Client, S3Config};
+use super::crypt::BackupClient;
 use super::{BackupConfig, restore, timeutil};
 use crate::core::database::catalog::DatabaseCatalog;
 use crate::core::storage_providers::CRC;
@@ -819,7 +819,10 @@ pub struct StandbyService {
     /// This server's own backup configuration: the bucket, endpoint and
     /// credentials every source prefix is read with.
     base: BackupConfig,
-    client: S3Client,
+    client: BackupClient,
+    /// One client per source prefix, each with the keys of that prefix's
+    /// catalogue when it is encrypted.
+    sources: parking_lot::Mutex<BTreeMap<String, BackupClient>>,
     root: PathBuf,
     catalog: Option<RcArc<DatabaseCatalog>>,
     config: StandbyConfig,
@@ -864,17 +867,11 @@ impl StandbyService {
         catalog: Option<RcArc<DatabaseCatalog>>,
         config: StandbyConfig,
     ) -> io::Result<Arc<Self>> {
-        let client = S3Client::new(S3Config {
-            endpoint: base.endpoint.clone(),
-            region: base.region.clone(),
-            bucket: base.bucket.clone(),
-            credentials: base.credentials.clone(),
-            path_style: base.path_style,
-            max_attempts: base.max_attempts,
-        })?;
+        let client = BackupClient::new(&base)?;
         let service = Arc::new(Self {
             base,
             client,
+            sources: Default::default(),
             root: root.to_path_buf(),
             catalog,
             config,
@@ -1007,6 +1004,15 @@ impl StandbyService {
     }
 
     /// This server's backup configuration, pointed at `prefix`.
+    fn source_client(&self, config: &BackupConfig) -> BackupClient {
+        let prefix = config.normalized_prefix();
+        self.sources
+            .lock()
+            .entry(prefix.clone())
+            .or_insert_with(|| self.client.for_prefix(prefix))
+            .clone()
+    }
+
     fn source_config(&self, prefix: &str) -> BackupConfig {
         BackupConfig {
             prefix: prefix.to_string(),
@@ -1234,7 +1240,8 @@ impl StandbyService {
         state: &FollowState,
     ) -> io::Result<u32> {
         let config = self.source_config(prefix);
-        let manifest = read_manifest(&self.client, &config).await.map_err(|e| io::Error::other(e.message().to_string()))?;
+        let client = self.source_client(&config);
+        let manifest = read_manifest(&client, &config).await.map_err(|e| io::Error::other(e.message().to_string()))?;
         let segments = manifest.segments_for(&state.name);
         let shipments = super::sidecars::shipments_for(
             &manifest.sidecars,
@@ -1252,7 +1259,7 @@ impl StandbyService {
         let dir = restore::sidecar_destination(&copy, &final_store);
         let mut applied = 0;
         for shipment in shipments {
-            let body = self.client.get_object(&shipment.key).await?;
+            let body = client.get_object(&shipment.key).await?;
             let body = tokio::task::spawn_blocking(move || zstd::stream::decode_all(&body[..]))
                 .await
                 .map_err(|e| io::Error::other(format!("sidecar decompressor panicked: {e}")))??;
@@ -1393,7 +1400,8 @@ impl StandbyService {
             ));
         };
         let config = self.source_config(&follower.prefix);
-        let manifest = read_manifest(&self.client, &config).await?;
+        let client = self.source_client(&config);
+        let manifest = read_manifest(&client, &config).await?;
         let mut after: HashSet<String> = manifest
             .fences
             .iter()
@@ -1434,7 +1442,8 @@ impl StandbyService {
         let name = follower.name.clone();
         let layout = self.layout(&name);
         let config = self.source_config(&follower.prefix);
-        let manifest = read_manifest(&self.client, &config).await?;
+        let client = self.source_client(&config);
+        let manifest = read_manifest(&client, &config).await?;
         if manifest.instance_id != state.source_instance {
             return Err(RoundError::Stop(
                 Phase::Failed,
@@ -1488,7 +1497,7 @@ impl StandbyService {
 
         let mut file = ReplayFile::begin(&layout, state)?;
         for segment in &new {
-            let bytes = restore::fetch_segment(&self.client, &segment.key)
+            let bytes = restore::fetch_segment(&client, &segment.key)
                 .await
                 .map_err(|e| RoundError::Retry(format!("could not fetch {}: {e}", segment.key)))?;
             file.push(segment, &bytes).map_err(RoundError::retry)?;
@@ -1519,7 +1528,8 @@ impl StandbyService {
     ) -> Result<FollowState, RoundError> {
         let refused = |m: String| RoundError::Stop(Phase::Failed, m);
         let config = self.source_config(prefix);
-        let manifest = read_manifest(&self.client, &config).await?;
+        let client = self.source_client(&config);
+        let manifest = read_manifest(&client, &config).await?;
         let snapshot = manifest
             .snapshots_newest_first()
             .into_iter()
@@ -1591,7 +1601,7 @@ impl StandbyService {
         std::fs::create_dir_all(&copy).map_err(|e| RoundError::Retry(format!("could not create {}: {e}", copy.display())))?;
         let within = format!("{name}/");
         let select = within.clone();
-        restore::download_snapshot_selected(&self.client, snapshot, &copy, move |entry| {
+        restore::download_snapshot_selected(&client, snapshot, &copy, move |entry| {
             entry.strip_prefix(select.as_str()).map(str::to_string)
         })
         .await
@@ -1606,7 +1616,7 @@ impl StandbyService {
         }
         for object in &snapshot.objects {
             if let Some(rest) = object.name.strip_prefix(&within) {
-                restore::download_object_as(&self.client, object, &copy, rest)
+                restore::download_object_as(&client, object, &copy, rest)
                     .await
                     .map_err(|e| RoundError::Retry(format!("could not fetch {}: {e}", object.key)))?;
             }
@@ -1763,11 +1773,13 @@ fn state_word(phase: Phase, consistent: bool) -> &'static str {
     }
 }
 
-async fn read_manifest(client: &S3Client, config: &BackupConfig) -> Result<Manifest, RoundError> {
+async fn read_manifest(client: &BackupClient, config: &BackupConfig) -> Result<Manifest, RoundError> {
     let key = config.key(manifest::MANIFEST_KEY);
     match client.get_object(&key).await {
-        Ok(bytes) => Manifest::decode(&bytes).map_err(|e| {
-            RoundError::Stop(Phase::Failed, format!("the catalogue at s3://{}/{key} cannot be read: {e}", config.bucket))
+        Ok(bytes) => client.open_catalogue(&bytes).await.map_err(|e| {
+            let why = format!("the catalogue at s3://{}/{key} cannot be read: {e}", config.bucket);
+            // A key service that does not answer may answer the next round.
+            if e.kind() == io::ErrorKind::NotConnected { RoundError::Retry(why) } else { RoundError::Stop(Phase::Failed, why) }
         }),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Err(RoundError::Retry(format!(
             "no backup catalogue at s3://{}/{key}",
