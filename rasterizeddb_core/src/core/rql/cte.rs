@@ -1219,6 +1219,10 @@ const FILL_CHUNK_BYTES: usize = 4 * 1024 * 1024;
 /// writes has to reach a disk.
 pub const TEMP_TABLE_PREFIX: &str = "__cte_";
 
+/// The prefix of a session's temporary table (`pgwire::temp_tables`), one of
+/// [`TEMP_TABLE_PREFIX`]'s that lives as long as its session.
+pub const SESSION_TABLE_PREFIX: &str = "__cte_tmp_";
+
 tokio::task_local! {
     /// Set while this module creates one of its own temporaries, and while a
     /// replica applies a peer's statements (the peer's temporaries arrive as
