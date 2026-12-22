@@ -170,6 +170,7 @@ Read [Columnar tables](docs/columnar-tables.md) before you use one. Three known 
 | 0A000, 42501 | `SET SESSION AUTHORIZATION` to another role | `SET ROLE` |
 | 42601 | `SET myapp.x` with no value | `SET myapp.x = ''` |
 | 2BP01 | `DROP ROLE` of a role that a policy names | `DROP OWNED BY` it, or `DROP POLICY`, first |
+| 42501 | An `UPDATE` whose new row the role's `SELECT` policy hides, such as a soft delete that sets `deleted_at`, and an `INSERT ... RETURNING` of such a row. PostgreSQL refuses them too | Let the `SELECT` policy show the row to the role that writes it, or do the write in a `SECURITY DEFINER` function |
 | 42704 | A text search configuration that does not exist | One that `pg_ts_config` lists |
 | 42704 | `CREATE TABLE … USING name` with an unknown name. 1.2.8 ignored `USING` and made an ordinary table, for `USING columnar` as well | `heap`, or no `USING` |
 
