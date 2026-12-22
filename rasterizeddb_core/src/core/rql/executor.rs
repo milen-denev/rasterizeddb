@@ -6929,7 +6929,8 @@ impl ComputedColumns {
             let mut row = span.and_then(crate::core::row::row::Row::decode).map_err(|e| e.to_string())?;
             retype_flagged(&mut row, &self.null_flags);
             row.columns.truncate(self.visible_columns);
-            splice_values(&mut row, &slot_values(&row, &self.slots, &self.schema)?);
+            let computed = slot_values(&row, &self.slots, &self.schema)?;
+            splice_values(&mut row, &computed);
             row.columns.truncate(self.output_columns);
             row.extend_serialized(&mut out);
         }

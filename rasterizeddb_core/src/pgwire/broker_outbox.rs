@@ -373,7 +373,10 @@ fn already_in(topic: &Topic, id: i64) -> Result<Option<(std::sync::Arc<Partition
     let from = time_of(id) - CLOCK_SLACK_US;
     for p in 0..topic.partition_count() {
         let partition = topic.partition(p).map_err(|e| e.to_string())?;
-        let mut at = partition.offset_for_time(from).map_err(|e| e.to_string())?;
+        // No record that late: it is not in this partition.
+        let Some((mut at, _)) = partition.offset_for_time(from).map_err(|e| e.to_string())? else {
+            continue;
+        };
         loop {
             let read = partition.read(at, 1 << 20).map_err(|e| e.to_string())?;
             if read.bytes.is_empty() {
