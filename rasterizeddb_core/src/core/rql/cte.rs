@@ -3695,7 +3695,7 @@ async fn materialize_derived_inner(
     // (`count_over_derived`). Before the computed items below: the derived
     // table's own (`unnest(…) v(id)`) become this statement's by it, and
     // were left unread ("missing FROM-clause entry for table v").
-    if let Some(counted) = crate::core::rql::count_over_derived::rewrite(&current) {
+    if let Some(counted) = crate::core::rql::count_over_derived::rewrite_known(&current, &columns_of) {
         current = counted;
         found_any = true;
     }

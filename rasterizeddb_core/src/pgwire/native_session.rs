@@ -1079,6 +1079,12 @@ impl NativeSession {
         {
             return true;
         }
+        // `set_config(…)` sets the session's: the engine has no such
+        // function. Outside a block what it set lasts for the statement
+        // (the module's notes on settings).
+        if has(b"set_config") {
+            return true;
+        }
         {
             let temps = self.temp_tables.lock().unwrap_or_else(|e| e.into_inner());
             if super::temp_tables::rewrite(&temps, stmt).is_some() {

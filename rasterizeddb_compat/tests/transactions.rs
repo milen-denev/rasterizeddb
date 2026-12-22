@@ -1453,11 +1453,11 @@ async fn discard_all_gives_the_next_borrower_a_clean_session() {
     assert_eq!(session_settings(&mut c).await, defaults, "RESET ALL left a setting");
 
     // DISCARD ALL is refused inside a block, which it fails; the others run.
+    raw(&mut c, "SET default_transaction_read_only = on").await.unwrap();
     raw(&mut c, "BEGIN").await.unwrap();
     raw(&mut c, "DISCARD PLANS").await.expect("DISCARD PLANS in a block");
     raw(&mut c, "DISCARD TEMP").await.expect("DISCARD TEMP in a block");
     raw(&mut c, "DISCARD SEQUENCES").await.expect("DISCARD SEQUENCES in a block");
-    raw(&mut c, "SET default_transaction_read_only = on").await.unwrap();
     assert_eq!(raw(&mut c, "DISCARD ALL").await, Err("25001".to_string()));
     assert_eq!(raw(&mut c, "SELECT id FROM t").await, Err("25P02".to_string()), "the refusal did not fail the block");
     raw(&mut c, "ROLLBACK").await.unwrap();

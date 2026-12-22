@@ -106,6 +106,10 @@ pub(super) async fn query_as_session(database: &Arc<Database>, state: &mut Sessi
     if state.statement_failed {
         return Ok(Err(state.statement_error.clone().unwrap_or_else(|| "statement failed".to_string())));
     }
+    // A failed block's refusal (25P02) is sent without failing the statement.
+    if let Some((_, message)) = super::view_statements::error_in(sink.get_ref()) {
+        return Ok(Err(message));
+    }
     Ok(Ok(decode(sink.get_ref())))
 }
 
@@ -696,6 +700,8 @@ async fn run_statements(
                         savepoint = Some(name);
                     }
                 }
+                // With no savepoint, the settings its failure takes back.
+                let settings = (!handlers.is_empty() && !in_block).then(|| state.settings_mark());
                 let batch_error = state.error_in_batch;
                 match Box::pin(run_statements(database, state, ctx, body, new, old, vars)).await? {
                     Ok(result) => {
@@ -726,6 +732,9 @@ async fn run_statements(
                                     return Ok(Err(failure(e)));
                                 }
                             }
+                        }
+                        if let Some(mark) = settings {
+                            state.settings_back_to(mark);
                         }
                         state.statement_failed = false;
                         state.statement_error = None;

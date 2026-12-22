@@ -15,6 +15,7 @@
 //! references and constants only — no call, so no aggregate, set-returning,
 //! window or volatile function, and no subquery. ORDER BY changes no count.
 
+use crate::core::rql::lock_set::{self, Tok};
 use crate::core::sql_scan::{is_identifier_byte, skip_comment, skip_quoted};
 
 /// The words at parenthesis depth 0 of `sql`, upper-cased, with their byte
@@ -145,6 +146,139 @@ pub fn rewrite(sql: &str) -> Option<String> {
     Some(format!("{}{}", head, inner[from_at..order_at].trim_end()))
 }
 
+/// [`rewrite`], but not where the inner select list names a column its FROM
+/// does not have: the list is dropped unread by the rewrite, and the
+/// statement counted rows where PostgreSQL reports 42703. Left as written,
+/// the derived table is run and reports it. `columns_of` gives a relation's
+/// columns, `None` for one it does not know.
+pub(crate) fn rewrite_known(sql: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<String> {
+    let counted = rewrite(sql)?;
+    let (_, _, inner, _) = crate::core::rql::cte::next_derived_table(sql)?;
+    (!names_an_unknown_column(&inner, columns_of)).then_some(counted)
+}
+
+/// A FROM item's name in the statement and its columns, where they are known.
+type FromItem = (String, Option<Vec<String>>);
+
+/// The FROM item at `toks[at]` and the index past it; `None` for one this
+/// does not read (a parenthesised join or a derived table).
+fn from_item(toks: &[Tok<'_>], at: usize, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> Option<(FromItem, usize)> {
+    let (name, _, mut next) = lock_set::relation_span_at(toks, at)?;
+    let function = toks.get(next) == Some(&Tok::Punct('('));
+    let mut columns = if function {
+        next = lock_set::past_parens(toks, next);
+        if toks.get(next).is_some_and(|t| lock_set::is_kw(t, "WITH")) {
+            return None;
+        }
+        None
+    } else {
+        columns_of(&name)
+    };
+    let past = lock_set::skip_alias(toks, next);
+    let mut alias = name.clone();
+    if past != next {
+        let at = next + usize::from(lock_set::is_kw(&toks[next], "AS"));
+        if let Some(Tok::Word { text, quoted }) = toks.get(at) {
+            alias = lock_set::word_text(text, *quoted);
+            // `AS v(a, b)`: new names for the first columns, or a
+            // function's.
+            if toks.get(at + 1) == Some(&Tok::Punct('(')) {
+                let named: Vec<String> = (at + 2..past)
+                    .filter(|&i| matches!(toks[i - 1], Tok::Punct('(' | ',')))
+                    .filter_map(|i| match &toks[i] {
+                        Tok::Word { text, quoted } => Some(lock_set::word_text(text, *quoted)),
+                        _ => None,
+                    })
+                    .collect();
+                // Only these two are known to give no column past the list
+                // but their own name's.
+                if function && ["unnest", "generate_series"].iter().any(|f| name.eq_ignore_ascii_case(f)) {
+                    columns = Some(vec![name]);
+                    if let Some(columns) = columns.as_mut() {
+                        columns.extend(named);
+                    }
+                } else if let Some(columns) = columns.as_mut() {
+                    for (column, name) in columns.iter_mut().zip(named) {
+                        *column = name;
+                    }
+                }
+            }
+        }
+    }
+    Some(((alias, columns), past))
+}
+
+/// Words that begin a select item and are no column.
+const NOT_A_COLUMN: &[&str] = &[
+    "NULL", "TRUE", "FALSE", "CASE", "NOT", "ARRAY", "INTERVAL", "ROW", "CAST", "CURRENT_DATE", "CURRENT_TIME", "CURRENT_TIMESTAMP",
+    "CURRENT_USER", "CURRENT_ROLE", "CURRENT_CATALOG", "CURRENT_SCHEMA", "SESSION_USER", "USER", "LOCALTIME", "LOCALTIMESTAMP", "ALL",
+];
+
+/// Columns every table has beside its own.
+const SYSTEM_COLUMNS: &[&str] = &["ctid", "xmin", "xmax", "cmin", "cmax", "tableoid", "oid"];
+
+/// Whether the select list of `inner` surely names a column its FROM items
+/// do not have. Unsure is no: a name of a relation this does not know, or
+/// one of an outer statement's.
+fn names_an_unknown_column(inner: &str, columns_of: &dyn Fn(&str) -> Option<Vec<String>>) -> bool {
+    let (toks, _) = lock_set::tokens_spanned(inner);
+    let Some(from) = toks.iter().position(|t| lock_set::is_kw(t, "FROM")) else { return false };
+    let mut items: Vec<FromItem> = Vec::new();
+    let mut i = from + 1;
+    let mut due = true;
+    while i < toks.len() {
+        if due {
+            due = false;
+            let Some((item, next)) = from_item(&toks, i, columns_of) else { return false };
+            items.push(item);
+            i = next.max(i + 1);
+            continue;
+        }
+        let t = &toks[i];
+        if *t == Tok::Punct('(') {
+            i = lock_set::past_parens(&toks, i);
+            continue;
+        }
+        if lock_set::is_kw(t, "WHERE") || lock_set::is_kw(t, "ORDER") {
+            break;
+        }
+        due = *t == Tok::Punct(',') || lock_set::is_kw(t, "JOIN");
+        i += 1;
+    }
+    let has = |columns: &[String], name: &str| {
+        name.starts_with("__")
+            || SYSTEM_COLUMNS.iter().any(|c| name.eq_ignore_ascii_case(c))
+            || columns.iter().any(|c| c.eq_ignore_ascii_case(name))
+    };
+    let list = &toks[1..from];
+    (0..list.len()).any(|i| {
+        let Tok::Word { text, quoted } = &list[i] else { return false };
+        let name = lock_set::word_text(text, *quoted);
+        let before = i.checked_sub(1).map(|p| &list[p]);
+        let dot = |at: usize| list.get(at) == Some(&Tok::Punct('.'));
+        if dot(i + 1) {
+            // `item.column`, and not a part of a longer name or of a type's.
+            let Some(Tok::Word { text, quoted }) = list.get(i + 2) else { return false };
+            if dot(i + 3) || before.is_some_and(|t| matches!(t, Tok::Punct('.' | ':'))) {
+                return false;
+            }
+            let column = lock_set::word_text(text, *quoted);
+            return items
+                .iter()
+                .find(|(alias, _)| alias.eq_ignore_ascii_case(&name))
+                .and_then(|(_, columns)| columns.as_ref())
+                .is_some_and(|columns| !has(columns, &column));
+        }
+        // A bare name that begins an item; `date '2024-01-01'` is a constant.
+        let begins = before.is_none_or(|t| *t == Tok::Punct(','));
+        begins
+            && list.get(i + 1) != Some(&Tok::Other)
+            && (*quoted || !NOT_A_COLUMN.iter().any(|w| text.eq_ignore_ascii_case(w)))
+            && !items.iter().any(|(alias, _)| alias.eq_ignore_ascii_case(&name))
+            && items.iter().all(|(_, columns)| columns.as_ref().is_some_and(|columns| !has(columns, &name)))
+    })
+}
+
 /// The select list of a statement [`counts_all_of`] answers for, reading the
 /// count from the column `count` of `relation`.
 pub(crate) fn read_count_from(sql: &str, start: usize, relation: &str) -> Option<String> {
@@ -155,7 +289,36 @@ pub(crate) fn read_count_from(sql: &str, start: usize, relation: &str) -> Option
 
 #[cfg(test)]
 mod tests {
-    use super::rewrite;
+    use super::{rewrite, rewrite_known};
+
+    #[test]
+    fn a_list_naming_a_column_that_is_not_there_is_left_to_report_it() {
+        let columns_of = |name: &str| match name {
+            "q1" => Some(vec!["id".to_string(), "n".to_string()]),
+            "q2" => Some(vec!["id".to_string(), "m".to_string()]),
+            _ => None,
+        };
+        let known = |sql: &str| rewrite_known(sql, &columns_of).is_some();
+        for sql in [
+            "SELECT count(*) FROM (SELECT v.nosuch FROM q1 JOIN unnest(array[1,2]) AS v(id) ON v.id = q1.id) x",
+            "SELECT count(*) FROM (SELECT nosuch FROM q1) x",
+            "SELECT count(*) FROM (SELECT id, a.nosuch FROM q1 a WHERE n > 1) x",
+            "SELECT count(*) FROM (SELECT a.id, m FROM q1 a, q1 b) x",
+            "SELECT count(*) FROM (SELECT a.id FROM q1 AS a(k)) x",
+        ] {
+            assert!(!known(sql), "{sql}");
+        }
+        for sql in [
+            "SELECT count(*) FROM (SELECT v.id FROM q1 JOIN unnest(array[1,2]) AS v(id) ON v.id = q1.id) x",
+            "SELECT count(*) FROM (SELECT * FROM q1) x",
+            "SELECT count(*) FROM (SELECT a.*, b.m, n FROM q1 a LEFT JOIN q2 AS b ON a.id = b.id ORDER BY n) x",
+            "SELECT count(*) FROM (SELECT NULL, 1, 'x' AS y, date '2024-01-01', \"id\", n::text AS t, ctid FROM q1) x",
+            "SELECT count(*) FROM (SELECT anything, u.other FROM unknown u) x",
+            "SELECT count(*) FROM (SELECT a.k, a.n, q1 FROM q1 AS a(k), q1) x",
+        ] {
+            assert!(known(sql), "{sql}");
+        }
+    }
 
     #[test]
     fn a_paginators_count_reads_the_inner_from_and_where() {

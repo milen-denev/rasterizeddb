@@ -72,6 +72,8 @@ pub use learned_write::RUNS as LEARNED_WRITE_RUNS;
 mod owner_tests;
 #[cfg(test)]
 mod roles_tests;
+#[cfg(all(test, not(feature = "enable_long_row")))]
+mod set_config_tests;
 #[cfg(test)]
 mod schema_view_tests;
 #[cfg(test)]
@@ -3557,6 +3559,12 @@ struct SessionState {
     /// acknowledged and dropped, so `SHOW application_name` was empty after
     /// a `SET` of it.
     settings: HashMap<String, String>,
+    /// A statement outside a block is running: a transaction of its own, so
+    /// the settings it changes go back when it fails, and its `SET LOCAL`s
+    /// when it ends (`set_config`).
+    settings_scope: bool,
+    /// What that statement's settings go back to, once it changed one.
+    settings_undo: Option<Box<set_config::SettingsUndo>>,
     /// `PREPARE`d statements by name (`sql_prepare`).
     sql_prepared: HashMap<String, sql_prepare::Prepared>,
     /// What a `pg_dump` session's catalogue queries are answered from
@@ -3833,11 +3841,11 @@ struct Savepoint {
     name: String,
     /// The sub-transaction opened for it. Writes after this point carry this id.
     id: TxId,
-    /// The session's `synchronous_commit` when this savepoint was established.
-    ///
-    /// `ROLLBACK TO` restores it, as PostgreSQL does: a `SET LOCAL` made after
-    /// the savepoint is undone along with the writes it accompanied.
-    synchronous_commit: Option<bool>,
+    /// The session's settings when this savepoint was established, which
+    /// `ROLLBACK TO` restores as PostgreSQL does: a `SET` made after the
+    /// savepoint is undone along with the writes it accompanied. `None` when
+    /// the block had changed none yet.
+    settings: set_config::SettingsMark,
     /// How many DDL steps the block had registered when this was set
     /// (`database::block_ddl`): `ROLLBACK TO` undoes the ones after.
     ddl_steps: usize,
@@ -3858,32 +3866,9 @@ struct SessionTransaction {
     /// committed: an export moved or drained the rows that waited in them.
     #[cfg(feature = "columnar")]
     compact_after: Vec<declared_partition_statements::crdb::Own>,
-    /// What to put `SessionState::synchronous_commit` back to when this block
-    /// ends, if a `SET LOCAL` inside it changed the value.
-    ///
-    /// `None` means no `SET LOCAL` happened and nothing is owed. `Some(prev)`
-    /// holds the value from *before* the first one, so a second `SET LOCAL` in
-    /// the same block does not overwrite the restore target with its
-    /// predecessor's value.
-    local_synchronous_commit: Option<Option<bool>>,
-    /// `idle_in_transaction_session_timeout` from before the first `SET
-    /// LOCAL` of it in this block, to be put back when it ends. Same shape and
-    /// reason as `local_synchronous_commit`.
-    ///
-    /// One record per setting rather than one for the pair: a shared record
-    /// would make a `SET LOCAL` of one timeout also restore the other, and so
-    /// silently undo a plain session `SET` of it made later in the block.
-    local_idle_in_transaction: Option<Duration>,
-    /// The same for `idle_session_timeout`.
-    local_idle_session: Option<Duration>,
-    /// `default_transaction_isolation` from before the first `SET LOCAL` of
-    /// it in this block, put back when the block ends.
-    local_default_isolation: Option<IsolationLevel>,
-    /// The same for `default_transaction_read_only`.
-    local_default_read_only: Option<bool>,
-    /// The plain run-time parameters `SET LOCAL` set in this block
-    /// (`SessionState::settings`), gone with it.
-    local_settings: HashMap<String, String>,
+    /// What the session's settings go back to when this block ends, once a
+    /// `SET` in it changed one (`set_config::SettingsUndo`).
+    settings: Option<Box<set_config::SettingsUndo>>,
     /// Whether a statement has run in this block (anything past the SET,
     /// SHOW and transaction-control statements answered above the engine).
     /// After it the level is fixed: PostgreSQL refuses a change with 25001
@@ -4030,6 +4015,8 @@ impl SessionState {
             temp_session: fastrand::u64(..),
             copy_in_ran: false,
             settings: HashMap::new(),
+            settings_scope: false,
+            settings_undo: None,
             sql_prepared: HashMap::new(),
             dump_model: None,
             branch_ddl: Vec::new(),
@@ -4070,14 +4057,6 @@ impl SessionState {
         self.idle_session_timeout = self.limits.idle_session_timeout;
         self.shape_change = shape_change.unwrap_or_default();
         self.settings.clear();
-        if let Some(t) = self.transaction.as_mut() {
-            t.local_settings.clear();
-            t.local_synchronous_commit = None;
-            t.local_idle_in_transaction = None;
-            t.local_idle_session = None;
-            t.local_default_isolation = None;
-            t.local_default_read_only = None;
-        }
     }
 
     /// Whether a commit in this session waits for its `fdatasync`.
@@ -4090,12 +4069,15 @@ impl SessionState {
             .unwrap_or_else(crate::synchronous_commit)
     }
 
-    /// Puts back what a `SET LOCAL` inside `t` changed.
+    /// Puts back what the end of `t` undoes: what a `SET LOCAL` changed when
+    /// it commits, every `SET` when it failed (`set_config`). A block that is
+    /// rolled back without having failed takes `undo_block_settings`.
     ///
-    /// Called from every path that closes a block — both COMMIT arms and
-    /// ROLLBACK — because a setting that outlived its block would be the
-    /// opposite of what `LOCAL` asked for, and for `synchronous_commit` that
-    /// means silently running later transactions at a durability nobody chose.
+    /// Called from every path that closes a block, because a setting that
+    /// outlived its block would be the opposite of what `LOCAL` asked for:
+    /// for `synchronous_commit` that means silently running later
+    /// transactions at a durability nobody chose, and for a parameter a
+    /// policy reads, showing one tenant's rows to the next.
     ///
     /// Before the commit itself, which is still to be made as the block asked:
     /// `committing_sync` keeps that for `commit_block`. The block's
@@ -4105,21 +4087,7 @@ impl SessionState {
     /// it.
     fn end_block_settings(&mut self, t: &SessionTransaction) {
         self.committing_sync = self.synchronous_commit();
-        if let Some(previous) = t.local_synchronous_commit {
-            self.synchronous_commit = previous;
-        }
-        if let Some(previous) = t.local_idle_in_transaction {
-            self.idle_in_transaction_timeout = previous;
-        }
-        if let Some(previous) = t.local_idle_session {
-            self.idle_session_timeout = previous;
-        }
-        if let Some(previous) = t.local_default_isolation {
-            self.default_isolation = previous;
-        }
-        if let Some(previous) = t.local_default_read_only {
-            self.default_read_only = previous;
-        }
+        self.settle_block_settings(t);
     }
 
     /// The idle timeout to run while waiting for the next message, if one is
@@ -9336,6 +9304,7 @@ where
                     result
                 }
                 None => {
+                    state.begin_statement_settings();
                     #[cfg(not(any(test, feature = "test_tokens")))]
                     let inner = execute_recorded_inner(
                         database,
@@ -9365,13 +9334,15 @@ where
                         }
                         result
                     };
-                    crate::core::mvcc::owner::statement(
+                    let result = crate::core::mvcc::owner::statement(
                         &transactions,
                         &row_locks,
                         crate::core::mvcc::owner::OwnerKind::Statement,
                         crate::core::notice::collect_with(trace_partitions, inner),
                     )
-                    .await
+                    .await;
+                    state.end_statement_settings(result.is_ok());
+                    result
                 }
             }
         }))
@@ -10845,6 +10816,7 @@ where
                     break;
                 }
                 state.deferred_conflict = false;
+                state.undo_statement_settings();
                 tokio::task::yield_now().await;
             }
             Ok(())
@@ -15792,12 +15764,7 @@ fn open_block(
         // A chained block starts fresh: `SET LOCAL` belongs to the block that
         // ran it, and `COMMIT AND CHAIN` carries the characteristics over, not
         // the settings.
-        local_synchronous_commit: None,
-        local_idle_in_transaction: None,
-        local_idle_session: None,
-        local_default_isolation: None,
-        local_default_read_only: None,
-        local_settings: HashMap::new(),
+        settings: None,
         queried: false,
         level,
         read_only,
@@ -15888,7 +15855,7 @@ fn opens_an_implicit_block(sql: &str) -> bool {
 /// durable is not a commit.
 async fn commit_block(
     database: &Arc<Database>,
-    state: &SessionState,
+    state: &mut SessionState,
     mut t: SessionTransaction,
 ) -> Result<(), (&'static str, String)> {
     // The block's notifications, sent once it has committed (`notify`).
@@ -15897,8 +15864,15 @@ async fn commit_block(
     let after_commit = std::mem::take(&mut t.after_commit);
     #[cfg(feature = "columnar")]
     let compact_after = std::mem::take(&mut t.compact_after);
+    let settings = t.settings.take();
     let committed = Box::pin(commit_block_inner(database, state, t)).await;
     state.advisory.end_block();
+    // A block that did not commit takes its settings back (08007 did).
+    if let (Err((code, _)), Some(undo)) = (&committed, settings)
+        && *code != "08007"
+    {
+        state.put_back_settings(undo.before);
+    }
     #[cfg(feature = "columnar")]
     if committed.is_ok() && !compact_after.is_empty() {
         // Not the commit's to wait for: the rows are dead either way.
@@ -16423,6 +16397,7 @@ where
         if !notifies.is_empty()
             && let Err(e) = prepared_notes::save(database, &gid, state.backend_pid, &notifies)
         {
+            state.undo_block_settings(&t);
             database.block_ddl_abort(t.id).await;
             database.abort_transaction(t.id);
             t.owner.release();
@@ -16432,6 +16407,7 @@ where
         }
         if let Err(e) = database.prepare_transaction(t.id, &gid) {
             prepared_notes::take(database, &gid);
+            state.undo_block_settings(&t);
             database.block_ddl_abort(t.id).await;
             database.abort_transaction(t.id);
             t.owner.release();
@@ -16789,11 +16765,14 @@ where
             }
         };
         if for_session {
+            state.keep_settings();
             if let Some(level) = modes.level {
                 state.default_isolation = level;
+                state.note_session_setting("default_transaction_isolation");
             }
             if let Some(read_only) = modes.read_only {
                 state.default_read_only = read_only;
+                state.note_session_setting("default_transaction_read_only");
             }
         } else {
             match state.transaction.as_mut() {
@@ -16902,7 +16881,7 @@ where
             return Ok(true);
         }
         // Read before the borrow below, which takes `state` mutably.
-        let established_with = state.synchronous_commit;
+        let settings = state.settings_mark();
         match state.transaction.as_mut() {
             None => {
                 // PostgreSQL refuses rather than opening a block implicitly: a
@@ -16924,7 +16903,7 @@ where
                 t.savepoints.push(Savepoint {
                     name,
                     id,
-                    synchronous_commit: established_with,
+                    settings,
                     ddl_steps: database.block_ddl_len(t.id),
                 });
                 send_command_complete(stream, "SAVEPOINT").await?;
@@ -16949,7 +16928,7 @@ where
         }
         // Set inside the borrow below and applied after it, since restoring it
         // writes to `state` while the block is still borrowed from it.
-        let mut restore_sync: Option<Option<bool>> = None;
+        let mut restore: Option<set_config::SettingsMark> = None;
         match state.transaction.as_mut() {
             None => {
                 send_error_response(stream, "25P01", "ROLLBACK TO SAVEPOINT can only be used in transaction blocks").await?;
@@ -16978,9 +16957,10 @@ where
                             return Ok(true);
                         }
                         // Everything after it goes, and so does its own work —
-                        // including a `SET LOCAL` made after it. Captured here
+                        // including a `SET` made after it. Captured here
                         // and applied once the borrow of `state` ends.
-                        restore_sync = Some(t.savepoints[index].synchronous_commit);
+                        let settings = t.savepoints[index].settings.take();
+                        restore = Some(settings.clone());
                         let target = t.savepoints[index].id;
                         database.transactions.rollback_savepoint(target);
                         t.savepoints.truncate(index);
@@ -16990,8 +16970,8 @@ where
                         t.savepoints.push(Savepoint {
                             name,
                             id: fresh,
-                            // Re-established at the value just restored.
-                            synchronous_commit: restore_sync.flatten(),
+                            // Re-established at the values just restored.
+                            settings,
                             ddl_steps,
                         });
 
@@ -17004,8 +16984,8 @@ where
                 }
             }
         }
-        if let Some(value) = restore_sync {
-            state.synchronous_commit = value;
+        if let Some(mark) = restore {
+            state.settings_back_to(mark);
         }
         return Ok(true);
     }
@@ -17066,7 +17046,7 @@ where
                 send_notice(stream, "25P01", "there is no transaction in progress").await?;
             }
             Some(t) => {
-                state.end_block_settings(&t);
+                state.undo_block_settings(&t);
                 // The versions this transaction wrote stay on disk; marking it
                 // aborted is what makes them invisible, and reclamation removes
                 // them once no snapshot can reach them.
@@ -17099,29 +17079,6 @@ fn flush_outcomes(database: &Arc<Database>) {
     if let Err(e) = database.transactions.flush() {
         log::error!("Could not make the transaction outcome durable: {}", e);
     }
-}
-
-/// Recognises `SET <key> = <value>` and `RESET <key>`, in the spellings clients
-/// actually send.
-///
-/// `None` when the statement is about something else, `Some(None)` for a reset
-/// or an explicit `DEFAULT`, and `Some(Some(value))` otherwise.
-///
-/// `SET LOCAL` is accepted and treated as `SET SESSION`. Honouring the
-/// difference would mean unwinding the value at the end of every block, and a
-/// session that asked for weaker durability inside one and then kept it is a
-/// smaller surprise than one that silently ends up stronger than it asked for.
-/// Whether a `SET` names `LOCAL`, so it applies to the open block rather than
-/// the session.
-///
-/// [`strip_setting`] deliberately accepts `SESSION` and `LOCAL` alike, because
-/// which one was written does not change how the *value* parses. It does change
-/// how long the value lives, which is what this answers.
-fn is_set_local(lower: &str) -> bool {
-    lower
-        .trim()
-        .strip_prefix("set ")
-        .is_some_and(|rest| rest.trim_start().starts_with("local "))
 }
 
 /// `statement_timeout`'s value, in milliseconds.
@@ -17177,6 +17134,14 @@ fn format_memory_setting(bytes: u64) -> String {
     format!("{bytes}B")
 }
 
+/// Recognises `SET <key> = <value>` and `RESET <key>`, in the spellings clients
+/// actually send.
+///
+/// `None` when the statement is about something else, `Some(None)` for a reset
+/// or an explicit `DEFAULT`, and `Some(Some(value))` otherwise.
+///
+/// `SESSION` and `LOCAL` are accepted alike: which one was written does not
+/// change how the value parses, only how long it lives (`set_config`).
 fn strip_setting(lower: &str, key: &str) -> Option<Option<String>> {
     let s = lower.trim().trim_end_matches(';').trim();
 
@@ -17184,11 +17149,12 @@ fn strip_setting(lower: &str, key: &str) -> Option<Option<String>> {
         return (rest.trim() == key).then_some(None);
     }
 
-    let rest = s.strip_prefix("set ")?;
+    let rest = s.strip_prefix("set ")?.trim_start();
     let rest = rest
         .strip_prefix("session ")
         .or_else(|| rest.strip_prefix("local "))
-        .unwrap_or(rest);
+        .unwrap_or(rest)
+        .trim_start();
     let rest = rest.strip_prefix(key)?;
 
     // `= value`, `to value`, or nothing we recognise. The last case matters:
@@ -17415,31 +17381,6 @@ fn session_rewrite(
     )
 }
 
-/// `SET [SESSION] ROLE r` → `Some(Some(r))`; `SET ROLE NONE` and `RESET
-/// ROLE` → `Some(None)`; anything else `None`. `SET LOCAL ROLE` is not this
-/// (it is refused as an unknown setting).
-fn set_role_target(lower: &str, original: &str) -> Option<Option<String>> {
-    let l = lower.trim().trim_end_matches(';').trim();
-    if l == "reset role" {
-        return Some(None);
-    }
-    let rest = l.strip_prefix("set session role ").or_else(|| l.strip_prefix("set role "))?;
-    let rest = rest.trim();
-    if rest == "none" {
-        return Some(None);
-    }
-    // The original's case for a quoted name; a bare one folds.
-    let raw = original.trim().trim_end_matches(';').trim();
-    let raw = raw.get(raw.len().saturating_sub(rest.len())..).unwrap_or(rest).trim();
-    Some(Some(if raw.starts_with('"') && raw.ends_with('"') && raw.len() > 1 {
-        raw[1..raw.len() - 1].replace("\"\"", "\"")
-    } else if raw.starts_with('\'') && raw.ends_with('\'') && raw.len() > 1 {
-        raw[1..raw.len() - 1].to_string()
-    } else {
-        rest.to_string()
-    }))
-}
-
 /// A `SET [SESSION | LOCAL] name {TO | =} value` or `RESET name` of a
 /// parameter `SessionState::settings` keeps: whether it is `LOCAL`, the name
 /// lowercased, and the value (`None` for `RESET` and `DEFAULT`). A quoted
@@ -17630,13 +17571,10 @@ fn invalid_isolation_value(key: &str, value: &str) -> String {
 ///
 /// `value` is what [`strip_setting`] returned: `None` for `RESET` or
 /// `DEFAULT` (READ COMMITTED, read-write). A value the parameter does not
-/// take is refused, never dropped. `SET LOCAL` outside a block warns and
-/// changes nothing, as in PostgreSQL; inside one it lasts until the block
-/// ends.
+/// take is refused, never dropped.
 async fn set_transaction_default<S>(
     state: &mut SessionState,
     stream: &mut S,
-    lower: &str,
     key: &str,
     value: Option<String>,
 ) -> io::Result<()>
@@ -17660,23 +17598,6 @@ where
         },
     };
     let (level, read_only) = if isolation { (level, None) } else { (None, read_only) };
-    if is_set_local(lower) {
-        let (default_isolation, default_read_only) = (state.default_isolation, state.default_read_only);
-        match state.transaction.as_mut() {
-            None => {
-                send_notice(stream, "25P01", "SET LOCAL can only be used in transaction blocks").await?;
-                return send_command_complete(stream, "SET").await;
-            }
-            Some(t) => {
-                if level.is_some() {
-                    t.local_default_isolation.get_or_insert(default_isolation);
-                }
-                if read_only.is_some() {
-                    t.local_default_read_only.get_or_insert(default_read_only);
-                }
-            }
-        }
-    }
     if let Some(level) = level {
         state.default_isolation = level;
     }
@@ -17740,10 +17661,10 @@ where
 ///
 /// - `RESET ALL`: [`SessionState::reset_all`].
 /// - `DISCARD ALL`: refused inside a block (25001), as in PostgreSQL;
-///   otherwise `RESET ALL`, every prepared statement deallocated and every
-///   portal closed. The rest of what PostgreSQL's does (session
-///   authorization, LISTEN, advisory locks, temporary tables, sequence
-///   state) has nothing here to reset.
+///   otherwise `RESET ALL`, a `SET ROLE` undone, every prepared statement
+///   deallocated and every portal closed. The rest of what PostgreSQL's does
+///   (LISTEN, advisory locks, temporary tables, sequence state) is not reset
+///   here.
 /// - `DISCARD PLANS`: every prepared statement's learned parse dropped, so
 ///   its next executions take the text path and learn it again.
 /// - `DISCARD TEMP` and `DISCARD SEQUENCES`: nothing to discard (no
@@ -17764,6 +17685,11 @@ where
                 return Ok(Some(true));
             }
             state.reset_all();
+            // PostgreSQL's `SET SESSION AUTHORIZATION DEFAULT`: the next
+            // borrower of a pooled connection is not left in this one's role.
+            if let Some(login) = state.session_user.take() {
+                state.principal = login;
+            }
             state.statements.clear();
             state.portals.clear();
             state.sql_prepared.clear();
@@ -17816,44 +17742,6 @@ where
             }
         },
     };
-
-    // As for `synchronous_commit`: `SET LOCAL` outside a block changes
-    // nothing and says so, and inside one records the value to put back —
-    // only this setting's, so the other timeout is left to whatever its own
-    // statements in the block decide.
-    let previous = match kind {
-        IdleKind::InTransaction => state.idle_in_transaction_timeout,
-        IdleKind::Session => state.idle_session_timeout,
-    };
-    if is_set_local(lower) {
-        match state.transaction.as_mut() {
-            None => {
-                send_notice(
-                    stream,
-                    "25P01",
-                    "SET LOCAL can only be used in transaction blocks",
-                )
-                .await?;
-                return send_command_complete(stream, "SET").await;
-            }
-            Some(t) => {
-                let record = match kind {
-                    IdleKind::InTransaction => &mut t.local_idle_in_transaction,
-                    IdleKind::Session => &mut t.local_idle_session,
-                };
-                record.get_or_insert(previous);
-            }
-        }
-    } else if let Some(t) = state.transaction.as_mut() {
-        // A plain `SET` (or `RESET`) after a `SET LOCAL` of the same setting
-        // supersedes it: PostgreSQL keeps the session value once the block
-        // commits. Leaving the record would put the pre-block value back and
-        // silently drop the timeout the client just asked for.
-        match kind {
-            IdleKind::InTransaction => t.local_idle_in_transaction = None,
-            IdleKind::Session => t.local_idle_session = None,
-        }
-    }
 
     match kind {
         IdleKind::InTransaction => state.idle_in_transaction_timeout = new,
@@ -17952,6 +17840,56 @@ async fn handle_builtin_query<S>(
 where
     S: AsyncWrite + Unpin,
 {
+    match set_config::change_of(stmt) {
+        Some((local, key)) => Box::pin(change_setting(state, stream, stmt, omit_description, local, &key)).await,
+        None => answer_builtin_query(state, stream, stmt, omit_description).await,
+    }
+}
+
+/// A `SET`, `RESET` or `DISCARD ALL` of `key`, with what the settings were
+/// kept first, so that the end of the block (or of the statement, outside
+/// one) can put back what it undoes (`set_config::SettingsUndo`).
+async fn change_setting<S>(
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+    omit_description: bool,
+    local: bool,
+    key: &str,
+) -> io::Result<bool>
+where
+    S: AsyncWrite + Unpin,
+{
+    // `SET LOCAL` outside a block has nothing to be local to but its own
+    // statement: PostgreSQL warns, and the session keeps what it had.
+    if local && state.transaction.is_none() {
+        send_notice(stream, "25P01", "SET LOCAL can only be used in transaction blocks").await?;
+        if !state.settings_scope {
+            send_command_complete(stream, "SET").await?;
+            return Ok(true);
+        }
+    }
+    state.keep_settings();
+    let failed = std::mem::replace(&mut state.statement_failed, false);
+    let handled = answer_builtin_query(state, stream, stmt, omit_description).await;
+    let changed = matches!(handled, Ok(true)) && !state.statement_failed;
+    state.statement_failed |= failed;
+    if changed && !local {
+        state.note_session_setting(key);
+    }
+    handled
+}
+
+/// [`handle_builtin_query`]'s answers.
+async fn answer_builtin_query<S>(
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+    omit_description: bool,
+) -> io::Result<bool>
+where
+    S: AsyncWrite + Unpin,
+{
     let s = stmt.trim();
     // Nothing answered here is a row change, and a row change can be a
     // 100 KB batch (`COPY` sends them): it is not lower-cased and scanned
@@ -17983,8 +17921,25 @@ where
 
     // `SET ROLE r`, `SET ROLE NONE`, `RESET ROLE` (roles plan R2): act as a
     // role the session user is a member of, with that role's rights.
-    if let Some(target) = set_role_target(&s_lower, s) {
+    if let Some(change) = set_config::role_change(s) {
         let base = state.session_user.clone().unwrap_or_else(|| state.principal.clone());
+        // `SET SESSION AUTHORIZATION`: back to the login role, which also
+        // ends a `SET ROLE`. To another role it is refused: acknowledged and
+        // not done, what followed ran with the login role's rights.
+        let target = match change {
+            set_config::RoleChange::Role(target) => target,
+            set_config::RoleChange::Authorization(None) => None,
+            set_config::RoleChange::Authorization(Some(name)) if name == base.name => None,
+            set_config::RoleChange::Authorization(Some(name)) => {
+                let (code, message) = if base.superuser {
+                    ("0A000", format!("SET SESSION AUTHORIZATION \"{name}\" is not supported: use SET ROLE"))
+                } else {
+                    ("42501", format!("permission denied to set session authorization \"{name}\""))
+                };
+                fail_statement(state, stream, code, &message).await?;
+                return Ok(true);
+            }
+        };
         match target {
             None => {
                 if let Some(orig) = state.session_user.take() {
@@ -17998,7 +17953,8 @@ where
                     return Ok(false);
                 };
                 let Some(r) = crate::auth::lookup_role(&database, &role).await else {
-                    send_error_response(stream, "22023", &format!("role \"{role}\" does not exist")).await?;
+                    // Fails the block: what follows was meant for that role.
+                    fail_statement(state, stream, "22023", &format!("role \"{role}\" does not exist")).await?;
                     return Ok(true);
                 };
                 let member = base.superuser
@@ -18007,7 +17963,7 @@ where
                         Err(_) => false,
                     };
                 if !member {
-                    send_error_response(stream, "42501", &format!("permission denied to set role \"{role}\"")).await?;
+                    fail_statement(state, stream, "42501", &format!("permission denied to set role \"{role}\"")).await?;
                     return Ok(true);
                 }
                 state.session_user.get_or_insert(base.clone());
@@ -18053,30 +18009,6 @@ where
     // for their `fdatasync`. Answered before the branch below, which would hand
     // anything the engine recognises to the executor.
     if let Some(rest) = strip_setting(&s_lower, "synchronous_commit") {
-        let local = is_set_local(&s_lower);
-        // `SET LOCAL` outside a block has nothing to be local to. PostgreSQL
-        // warns and changes nothing, and so does this: applying it to the
-        // session instead would make a statement asking for one transaction's
-        // durability quietly decide every later transaction's.
-        if local && state.transaction.is_none() {
-            send_notice(
-                stream,
-                "25P01",
-                "SET LOCAL can only be used in transaction blocks",
-            )
-            .await?;
-            send_command_complete(stream, "SET").await?;
-            return Ok(true);
-        }
-        // Recorded before the change, and only for the first `SET LOCAL` in the
-        // block, so what is put back at the end is the value the block started
-        // with rather than whatever the previous `SET LOCAL` left.
-        if local {
-            let previous = state.synchronous_commit;
-            if let Some(t) = state.transaction.as_mut() {
-                t.local_synchronous_commit.get_or_insert(previous);
-            }
-        }
         match rest {
             // `RESET`, or `SET ... = DEFAULT`: back to following the server.
             None => {
@@ -18089,7 +18021,8 @@ where
                     send_command_complete(stream, "SET").await?;
                 }
                 None => {
-                    send_error_response(
+                    fail_statement(
+                        state,
                         stream,
                         "22023",
                         &format!(
@@ -18125,7 +18058,8 @@ where
                     send_command_complete(stream, "SET").await?;
                 }
                 None => {
-                    send_error_response(
+                    fail_statement(
+                        state,
                         stream,
                         "22023",
                         &format!(
@@ -18155,7 +18089,8 @@ where
                     send_command_complete(stream, "SET").await?;
                 }
                 None => {
-                    send_error_response(
+                    fail_statement(
+                        state,
                         stream,
                         "22023",
                         &format!("parameter \"partition_trace\" requires a Boolean value: \"{}\"", value),
@@ -18181,7 +18116,8 @@ where
                     send_command_complete(stream, "SET").await?;
                 }
                 None => {
-                    send_error_response(
+                    fail_statement(
+                        state,
                         stream,
                         "22023",
                         &format!(
@@ -18211,7 +18147,8 @@ where
                     send_command_complete(stream, "SET").await?;
                 }
                 None => {
-                    send_error_response(
+                    fail_statement(
+                        state,
                         stream,
                         "22023",
                         &format!("invalid value for parameter \"lock_timeout\": \"{}\"", value),
@@ -18225,8 +18162,7 @@ where
 
     // `rdb.shape_change` (Q2): what an `Execute` whose result changed shape
     // since its `Describe` answers. A real setting, so a value it does not
-    // know is refused rather than acknowledged and dropped. `SET LOCAL` is
-    // taken as a session setting, as `lock_timeout`'s is.
+    // know is refused rather than acknowledged and dropped.
     if let Some(rest) = strip_setting(&s_lower, ShapeChangeMode::SETTING) {
         match rest {
             None => {
@@ -18278,7 +18214,7 @@ where
         .into_iter()
         .find_map(|key| strip_setting(&s_lower, key).map(|value| (key, value)))
     {
-        set_transaction_default(state, stream, &s_lower, key, value).await?;
+        set_transaction_default(state, stream, key, value).await?;
         return Ok(true);
     }
     if let Some((key, value)) = ["transaction_isolation", "transaction_read_only"]
@@ -18341,7 +18277,13 @@ where
     // whose value decides how this server behaves is acknowledged and
     // reported as the server has it, as before.
     if s_lower.starts_with("set ") || s_lower.starts_with("reset ") {
-        let Some((local, key, value)) = plain_setting(s) else {
+        let Some((_, key, value)) = plain_setting(s) else {
+            // A role change this did not read is never acknowledged: the
+            // client would take the rows of the wrong role for that one's.
+            if set_config::change_of(s).is_some_and(|(_, k)| k == "role" || k == "session_authorization") {
+                fail_statement(state, stream, "42601", "syntax error in SET ROLE or SET SESSION AUTHORIZATION").await?;
+                return Ok(true);
+            }
             // `RESET TimeZone` and the like: back to what it always is here.
             if let Some(key) = s_lower.trim().trim_end_matches(';').strip_prefix("reset ") {
                 if !is_plain_setting_name(key.trim()) {
@@ -18353,40 +18295,16 @@ where
             send_command_complete(stream, "SET").await?;
             return Ok(true);
         };
-        if local && state.transaction.is_none() {
-            send_notice(stream, "25P01", "SET LOCAL can only be used in transaction blocks").await?;
-        } else if local {
-            // A custom parameter (`myapp.x`) set only for the block is
-            // still defined after it, as the empty string, as PostgreSQL's
-            // placeholder is.
-            if key.contains('.') {
-                state.settings.entry(key.clone()).or_default();
+        match value {
+            Some(v) => {
+                state.settings.insert(key, v);
             }
-            if let Some(t) = state.transaction.as_mut() {
-                match value {
-                    Some(v) => {
-                        t.local_settings.insert(key, v);
-                    }
-                    None => {
-                        t.local_settings.remove(&key);
-                    }
-                }
+            // A custom parameter's default is the empty string.
+            None if key.contains('.') => {
+                state.settings.insert(key, String::new());
             }
-        } else {
-            if let Some(t) = state.transaction.as_mut() {
-                t.local_settings.remove(&key);
-            }
-            match value {
-                Some(v) => {
-                    state.settings.insert(key, v);
-                }
-                // A custom parameter's default is the empty string.
-                None if key.contains('.') => {
-                    state.settings.insert(key, String::new());
-                }
-                None => {
-                    state.settings.remove(&key);
-                }
+            None => {
+                state.settings.remove(&key);
             }
         }
         send_command_complete(stream, if s_lower.starts_with("reset ") { "RESET" } else { "SET" }).await?;
@@ -18578,17 +18496,17 @@ where
         // Its replies are this one's to read, not the client's
         // (`internal_run`): held, its `CommandComplete` ended this reply.
         let handled = internal_run(Box::pin(handle_builtin_query(state, &mut replies, &set, true))).await?;
-        if replies.first() == Some(&b'E') {
-            stream.write_all(&replies).await?;
+        if let Some((code, message)) = view_statements::error_in(&replies) {
+            fail_statement(state, stream, &code, &message).await?;
             return Ok(true);
         }
         if !handled {
             fail_statement(state, stream, "0A000", &format!("set_config of \"{name}\" is not supported")).await?;
             return Ok(true);
         }
-        // The value it set. A local one outside a block lasts only this
-        // statement, but is still what it answers, as PostgreSQL's does.
-        let now = if local && state.transaction.is_none() {
+        // The value it set, a local one outside a block included, which
+        // lasts to the end of this statement as PostgreSQL's does.
+        let now = if local && state.transaction.is_none() && !state.settings_scope {
             value
         } else {
             show_parameter(state, &name.to_ascii_lowercase()).unwrap_or(value)
@@ -18926,14 +18844,9 @@ static LISTEN_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16:
 /// level and access mode a client set are what it reads back, and
 /// `is_superuser` is what the client was authenticated as.
 fn show_parameter(state: &SessionState, key: &str) -> Option<String> {
-    // A plain parameter as this session set it, its block's `SET LOCAL`
-    // first (`SessionState::settings`).
-    if let Some(value) = state
-        .transaction
-        .as_ref()
-        .and_then(|t| t.local_settings.get(key))
-        .or_else(|| state.settings.get(key))
-    {
+    // A plain parameter as it is set now, a `SET LOCAL` included
+    // (`SessionState::settings`).
+    if let Some(value) = state.settings.get(key) {
         return Some(value.clone());
     }
     let level_name = |level: IsolationLevel| match level {
@@ -18963,7 +18876,9 @@ fn show_parameter(state: &SessionState, key: &str) -> Option<String> {
         "data_checksums" => "on".to_string(),
         "lc_collate" | "lc_ctype" => "C".to_string(),
         "is_superuser" => on_off(state.principal.may_administer()).to_string(),
-        "session_authorization" | "role" => state.principal.name.clone(),
+        "session_authorization" => state.session_user.as_ref().unwrap_or(&state.principal).name.clone(),
+        // `none` until a `SET ROLE`, as PostgreSQL shows it.
+        "role" => state.session_user.as_ref().map_or_else(|| "none".to_string(), |_| state.principal.name.clone()),
         "transaction_isolation" => level_name(
             state
                 .transaction
