@@ -451,3 +451,60 @@ async fn a_users_table_named_like_a_statements_own_is_streamed() {
     }
     rows(&db, &mut s, "SELECT pg_drop_replication_slot('stage_stream')").await;
 }
+
+/// The figures of a column-only table are of the rows a reader sees: not of
+/// a load that is running or was rolled back, of a group again whose drop
+/// was, and of the rows that wait, not of the slots they left.
+///
+/// Mutation: `store::figures_of` counts every group that has no drop record.
+#[tokio::test(flavor = "multi_thread")]
+async fn figures_are_of_the_rows_a_reader_sees() {
+    use crate::core::columnar::store;
+    crate::replication::test_support::init_globals();
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_string_lossy().to_string();
+    let db = Arc::new(Database::new_named(&root, false, "figures_seen").await);
+    let (mut s, mut t) = (session(&db), session(&db));
+    /// In groups, outside them.
+    async fn now(db: &Arc<Database>) -> (u64, u64) {
+        let table = stored(db, "fs");
+        let tx = db.transactions.begin();
+        let seen = table.visibility_for(tx);
+        let figures = store::figures_seen(&*table, &seen).await.unwrap();
+        // The one without a snapshot tells the same of the groups.
+        let plain = store::figures(&*table).await.unwrap();
+        assert_eq!((plain.groups, plain.rows, plain.frozen_slots), (figures.groups, figures.rows, 0));
+        drop(seen);
+        db.abort_transaction(tx);
+        (figures.rows, figures.outside)
+    }
+    ok(&db, &mut s, "CREATE TABLE fs (id INT, t TEXT) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO fs SELECT i, 'x' FROM generate_series(1, 20000) i").await;
+    move_now(&db, "fs").await;
+    ok(&db, &mut s, "INSERT INTO fs VALUES (20001, 'y'), (20002, 'y')").await;
+    assert_eq!(now(&db).await, (20000, 2));
+    // One deleted, and a load running beside.
+    ok(&db, &mut s, "DELETE FROM fs WHERE id = 5").await;
+    ok(&db, &mut t, "BEGIN").await;
+    ok(&db, &mut t, "INSERT INTO fs SELECT i, 'z' FROM generate_series(30001, 32000) i").await;
+    assert_eq!(now(&db).await, (19999, 2));
+    ok(&db, &mut t, "ROLLBACK").await;
+    assert_eq!(now(&db).await, (19999, 2));
+    // A delete of every row that is rolled back.
+    ok(&db, &mut t, "BEGIN").await;
+    ok(&db, &mut t, "DELETE FROM fs").await;
+    ok(&db, &mut t, "ROLLBACK").await;
+    assert_eq!(now(&db).await, (19999, 2));
+    ok(&db, &mut s, "DELETE FROM fs WHERE id > 20000").await;
+    assert_eq!(now(&db).await, (19999, 0));
+    ok(&db, &mut s, "INSERT INTO fs VALUES (7, 'w')").await;
+
+    drop((s, t));
+    drop(db);
+    crate::core::wal::remove_for(&root);
+    let db = Arc::new(Database::new_named(&root, false, "figures_seen").await);
+    let mut s = session(&db);
+    assert_eq!(now(&db).await, (19999, 1));
+    ok(&db, &mut s, "TRUNCATE fs").await;
+    assert_eq!(now(&db).await, (0, 0));
+}

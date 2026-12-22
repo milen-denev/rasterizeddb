@@ -840,8 +840,13 @@ pub struct Figures {
     pub groups: u64,
     /// The rows the groups give: those changed since are not among them.
     pub rows: u64,
-    /// The slot the unfrozen tail starts at.
+    /// The slot the unfrozen tail starts at: 0 for a column-only table,
+    /// whose groups cover no slots.
     pub frozen_slots: u64,
+    /// The rows no group gives. For a column-only table those the snapshot
+    /// sees, by [`figures_seen`]; the slots past the groups otherwise, with
+    /// dead rows among them.
+    pub outside: u64,
     pub bytes: u64,
     /// By the schema field's write order.
     pub columns: std::collections::BTreeMap<u64, ColumnFigures>,
@@ -855,11 +860,51 @@ pub struct ColumnFigures {
     pub encodings: std::collections::BTreeMap<&'static str, u64>,
 }
 
+/// [`Figures`] of what is committed now. The rows outside are not counted
+/// one by one ([`Figures::outside`]).
 pub async fn figures<S: StorageIO>(table: &Table<S>) -> io::Result<Figures> {
+    let now = table.visibility_for(FROZEN_TX);
+    let slots = table.io_pointers()?.get_len().await / ROW_POINTER_RECORD_LEN as u64;
+    figures_of(table, &now, slots).await
+}
+
+/// [`Figures`] as `visibility` sees them, a statement's snapshot: a column-only
+/// table's groups are those a query under it reads, and the rows that wait
+/// outside them are counted, unless there are more slots than a query reads
+/// ([`LOOSE_MOST`]): then the slots are.
+pub async fn figures_seen<S: StorageIO>(table: &Table<S>, visibility: &Visibility) -> io::Result<Figures> {
+    // As [`view`]: no row moves to another slot while they are counted.
+    let _gate = table.compaction_gate.read().await;
+    let _reading = table.reading()?;
+    let slots = table.io_pointers()?.get_len().await / ROW_POINTER_RECORD_LEN as u64;
+    let mut out = figures_of(table, visibility, slots).await?;
+    if table.schema.special.is_column_only() && slots <= LOOSE_MOST {
+        out.outside = 0;
+        let mut at = 0;
+        while at < slots {
+            let n = (slots - at).min(16 << 10);
+            let some = pointers(table, at, n as usize).await?;
+            out.outside += some.iter().filter(|p| visibility.visible(p.deleted, p.xmin, p.xmax)).count() as u64;
+            at += n;
+        }
+    }
+    Ok(out)
+}
+
+/// The figures of the groups `visibility` sees, of a table of `slots` slots.
+async fn figures_of<S: StorageIO>(table: &Table<S>, visibility: &Visibility, slots: u64) -> io::Result<Figures> {
     let mut state = table.columnar_changes.state.lock().await;
     state.load(table).await?;
-    let mut out = Figures { frozen_slots: state.frozen_slots(), ..Figures::default() };
-    for g in state.live().iter().filter(|g| g.dropped_tx.is_none()) {
+    // A column-only table's groups are there and gone as their transactions
+    // came out: one of a load still running, or rolled back, is not counted,
+    // and one whose drop was rolled back is.
+    let only = state.only;
+    let frozen_slots = if only { 0 } else { state.frozen_slots() };
+    let mut out = Figures { frozen_slots, outside: slots.saturating_sub(frozen_slots), ..Figures::default() };
+    let counted = |g: &&std::sync::Arc<GroupMeta>| {
+        if only { visibility.visible(false, g.created_tx, g.dropped_tx.unwrap_or(NO_TX)) } else { g.dropped_tx.is_none() }
+    };
+    for g in state.live().iter().filter(counted) {
         let gone = state.changed.get(&g.id).map_or(0, |c| c.gone.iter().map(|w| w.count_ones() as u64).sum());
         out.groups += 1;
         out.rows += (g.rows as u64).saturating_sub(gone);
