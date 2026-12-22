@@ -24,6 +24,8 @@ pub struct Counters {
     pub template_hits: u64,
     pub template_misses: u64,
     pub template_refuted: u64,
+    /// Statements routed again because a shard's schema had moved.
+    pub schema_moves: u64,
     pub classify_errors: u64,
     pub retries: u64,
     pub lost_08007: u64,
@@ -66,7 +68,7 @@ impl Counters {
             ($($f:ident),*) => {$( self.$f += o.$f; )*};
         }
         sum!(
-            statements, routed, fan_outs, broadcasts, broadcasts_too_large, role_statements, template_hits, template_misses, template_refuted, classify_errors, retries,
+            statements, routed, fan_outs, broadcasts, broadcasts_too_large, role_statements, template_hits, template_misses, template_refuted, schema_moves, classify_errors, retries,
             lost_08007, down_08006, shard_waits, shard_waits_ended, shard_wait_micros, refused_no_key, refused_cross_shard, refusals_other, bytes_in, bytes_out,
             sessions_opened, sessions_closed, virtual_sessions, virtual_sessions_reused, auth_failures, panics, map_refreshes, compressed_out,
             compressed_in, compression_saved_bytes
@@ -106,6 +108,7 @@ impl Counters {
             ("template_hits", self.template_hits.to_string()),
             ("template_misses", self.template_misses.to_string()),
             ("route_template_refuted", self.template_refuted.to_string()),
+            ("schema_moves", self.schema_moves.to_string()),
             ("classify_errors", self.classify_errors.to_string()),
             ("retries", self.retries.to_string()),
             ("lost_08007", self.lost_08007.to_string()),
