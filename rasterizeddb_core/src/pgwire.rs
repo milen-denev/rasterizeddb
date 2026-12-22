@@ -13987,7 +13987,7 @@ where
     if crate::core::tenant_quota::is_over(database)
         && match &purpose {
             QueryPurpose::InsertRow(d) => !crate::core::tenant_quota::exempt_table(&d.table_name),
-            QueryPurpose::UpdateRow(d) => !crate::core::tenant_quota::exempt_table(&d.table_name),
+            QueryPurpose::UpdateRow(sql) => !crate::core::tenant_quota::exempt_update(sql),
             QueryPurpose::AddColumn(_) | QueryPurpose::CreateTable(_) | QueryPurpose::CreateIndex(_) => true,
             _ => false,
         }

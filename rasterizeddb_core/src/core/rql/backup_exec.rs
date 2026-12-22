@@ -579,6 +579,7 @@ fn require_service() -> Result<Arc<BackupService>, Vec<u8>> {
 enum Cell {
     Text(String),
     Number(u64),
+    Null,
 }
 
 fn row(cells: &[Cell]) -> Row {
@@ -590,6 +591,7 @@ fn row(cells: &[Cell]) -> Row {
                 crate::core::value_codec::count_as_bigint(*n).to_le_bytes().to_vec(),
                 DbType::I64,
             ),
+            Cell::Null => (Vec::new(), DbType::NULL),
         };
         let mut block = MEMORY_POOL.acquire(bytes.len());
         block.into_slice_mut().copy_from_slice(&bytes);

@@ -147,6 +147,16 @@ pub fn exempt_table(table: &str) -> bool {
         || (bare.starts_with("__rdb_") && !bare.starts_with(crate::sqlcompat::TEMP_PREFIX))
 }
 
+/// [`exempt_table`] for the table an `UPDATE` statement writes.
+pub fn exempt_update(sql: &str) -> bool {
+    let mut words = sql.split_whitespace().skip(1);
+    let target = match words.next() {
+        Some(w) if w.eq_ignore_ascii_case("only") => words.next(),
+        w => w,
+    };
+    target.is_some_and(exempt_table)
+}
+
 /// Records one measurement; returns whether the database went over or came
 /// back, for the log.
 pub(crate) fn record(name: &str, used: u64, limit: u64) {
@@ -224,5 +234,7 @@ mod tests {
         assert!(exempt_table(crate::auth::ROLE_TABLE));
         assert!(!exempt_table("orders"));
         assert!(!exempt_table("\"orders\""));
+        assert!(exempt_update("UPDATE __rdb_privileges SET a = 1"));
+        assert!(!exempt_update("UPDATE ONLY orders SET note = '__rdb_privileges'"));
     }
 }
