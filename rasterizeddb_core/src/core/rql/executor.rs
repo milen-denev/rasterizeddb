@@ -19565,7 +19565,10 @@ fn collect_condition_columns(
 /// scan failed and left the sequence unseeded, and a `SERIAL` restarted at 1
 /// after every restart: a silent duplicate on a column with no unique key.
 /// So a partitioned table that cannot be read is an error here, which the
-/// insert reports; a plain table's failure is only logged, as it always was.
+/// insert reports, and so is a column-only one: its rows are in its row
+/// groups, which the scan refuses to answer without, and its ids started
+/// again at 1 after every restart. Any other plain table's failure is only
+/// logged, as it always was.
 ///
 /// `target` is the INSERT's target, resolved by the caller under its ROW
 /// EXCLUSIVE (a partitioned one by its name); callers ask
@@ -19609,6 +19612,18 @@ async fn seed_sequences(
         wanted.iter().map(|(_, f)| f.clone()).collect();
     let fetch = crate::core::rql::join::fetch_for(&fetch_fields, schema);
     let empty = crate::core::rql::join::fetch_for(&[], schema);
+    #[cfg(feature = "columnar")]
+    if partitioned.is_none() && table.schema.special.is_column_only() {
+        for (name, field) in wanted {
+            let last = crate::core::columnar::store::largest(&table, &field, tx)
+                .await
+                .map_err(|e| format!("could not read '{}' to seed its sequences: {}", table_name, e))?
+                .unwrap_or(0);
+            crate::core::rql::sequence::seed(database.id, &name, last);
+            crate::core::rql::sequence::mark_floored(database.id, &name, table_name);
+        }
+        return Ok(());
+    }
     if let Some(pt) = partitioned {
         // From the durable reservation when the table has one (§10, phase 3
         // P5a): no partition is opened or read. The reservation is at or
@@ -19639,7 +19654,19 @@ async fn seed_sequences(
             Err(e) => Err(e),
         }
         .map_err(|e| format!("could not read '{}' to seed its sequences: {}", table_name, e))?;
+        #[cfg_attr(not(feature = "columnar"), allow(unused_mut))]
+        let mut in_groups: Vec<Option<i64>> = vec![None; wanted.len()];
         for (pid, partition) in partitions {
+            #[cfg(feature = "columnar")]
+            if partition.schema.special.is_column_only() {
+                for ((_, field), most) in wanted.iter().zip(&mut in_groups) {
+                    let held = crate::core::columnar::store::largest(&partition, field, tx).await.map_err(|e| {
+                        format!("could not read partition {} of '{}' to seed its sequences: {}", pid, table_name, e)
+                    })?;
+                    *most = (*most).max(held);
+                }
+                continue;
+            }
             let found = partition
                 .query_row("", &schema.to_vec(), empty.clone(), fetch.clone(), None, None)
                 .await
@@ -19651,9 +19678,10 @@ async fn seed_sequences(
                 })?;
             rows.extend(found);
         }
-        for (name, field) in wanted {
+        for ((name, field), in_groups) in wanted.into_iter().zip(in_groups) {
             let last =
                 crate::core::rql::sequence::max_of_column(&rows, field.write_order, &field.db_type)
+                    .max(in_groups)
                     .unwrap_or(0);
             crate::core::rql::sequence::seed(database.id, &name, last);
             // The counter is at or above `last` now, whoever seeded it.

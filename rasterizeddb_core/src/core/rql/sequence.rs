@@ -502,20 +502,22 @@ pub fn max_of_column(
                 .map(i64::from_le_bytes),
             _ => None,
         };
-        // On a shard, this shard's values carry its id above bit 40
-        // ([`shard_serial`]); the counter is the bits below. A row moved in
-        // from another shard carries that shard's id and says nothing about
-        // this counter.
-        let value = match (value, shard_prefix()) {
-            (Some(v), Some(prefix)) => (v >> SHARD_SERIAL_BITS == prefix as i64).then_some(v & SHARD_SERIAL_MASK),
-            (v, None) => v,
-            (None, _) => None,
-        };
-        if let Some(value) = value {
+        if let Some(value) = value.and_then(count_of) {
             max = Some(max.map_or(value, |m: i64| m.max(value)));
         }
     }
     max
+}
+
+/// The count in a stored value `v`. On a shard, this shard's values carry
+/// its id above bit 40 ([`shard_serial`]); the counter is the bits below. A
+/// row moved in from another shard carries that shard's id and says nothing
+/// about this counter: `None`.
+pub(crate) fn count_of(v: i64) -> Option<i64> {
+    match shard_prefix() {
+        Some(prefix) => (v >> SHARD_SERIAL_BITS == prefix as i64).then_some(v & SHARD_SERIAL_MASK),
+        None => Some(v),
+    }
 }
 
 /// Bits of a sharded `BIGSERIAL` value its counter fills; the shard id is

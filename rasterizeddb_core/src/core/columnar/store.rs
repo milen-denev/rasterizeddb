@@ -37,7 +37,7 @@ use std::sync::LazyLock;
 
 use rclite::Arc;
 
-use super::chunk::{Column, ColumnBuilder};
+use super::chunk::{Column, ColumnBuilder, Data};
 use super::group::{self, GroupMeta, Manifest, GROUP_BYTES};
 use super::types::{self, Class};
 use crate::core::db_type::DbType;
@@ -1016,6 +1016,62 @@ pub async fn seen<S: StorageIO>(table: &Table<S>, visibility: &Visibility) -> io
     let mut state = table.columnar_changes.state.lock().await;
     state.load(table).await?;
     Ok(state.live().iter().filter(|g| visibility.visible(false, g.created_tx, g.dropped_tx.unwrap_or(NO_TX))).cloned().collect())
+}
+
+/// The largest count column-only `table` holds in the whole-number column
+/// `field` ([`count_of`]), in its row groups (by their statistics) and in the
+/// rows that wait outside them: what a `SERIAL` counter is seeded from.
+/// `None` for no such value.
+///
+/// Counted are the rows a new snapshot sees, those `tx` has deleted among
+/// them (it may yet roll back), and those `tx` itself has written.
+///
+/// [`count_of`]: crate::core::rql::sequence::count_of
+pub async fn largest<S: StorageIO>(table: &Table<S>, field: &SchemaField, tx: u64) -> io::Result<Option<i64>> {
+    use crate::core::rql::sequence;
+    if !matches!(field.db_type, DbType::I16 | DbType::I32 | DbType::I64) {
+        return Ok(None);
+    }
+    // As [`view`]: nothing moves or gives away a row while it is looked at.
+    let _gate = table.compaction_gate.read().await;
+    let _reading = table.reading()?;
+    let _segment = held(table).await;
+    let mut most: Option<i64> = None;
+    let snapshots = [table.visibility_for(FROZEN_TX), table.visibility_for(tx)];
+    for visibility in &snapshots {
+        for g in seen(table, visibility).await? {
+            // (A column the group was written without reads NULL.)
+            let Some(chunk) = g.fields.iter().position(|f| *f == field.write_order).and_then(|at| g.columns.get(at)) else {
+                continue;
+            };
+            let Some((_, high)) = chunk.stats.int_range else { continue };
+            let count = |v: i128| i64::try_from(v).ok().and_then(sequence::count_of);
+            if let Some(n) = count(high) {
+                most = most.max(Some(n));
+                continue;
+            }
+            // The highest is another shard's: this one's are below it.
+            let column = group::decode_column(&read_group(&table.io_schema, &g).await?, chunk).map_err(io::Error::other)?;
+            if let Data::Int(values) = &column.data {
+                most = most.max(values.iter().enumerate().filter(|(i, _)| column.is_valid(*i)).filter_map(|(_, v)| count(*v)).max());
+            }
+        }
+    }
+    let fetch = crate::core::rql::join::fetch_for(std::slice::from_ref(field), &table.schema.fields);
+    let io_rows = table.io_rows()?.clone();
+    let slots = table.io_pointers()?.get_len().await / ROW_POINTER_RECORD_LEN as u64;
+    let mut at = 0;
+    while at < slots {
+        let n = (slots - at).min(16 << 10);
+        for p in pointers(table, at, n as usize).await? {
+            if snapshots.iter().any(|v| v.visible(p.deleted, p.xmin, p.xmax)) {
+                let row = p.fetch_row(io_rows.clone(), &fetch).await.map_err(io::Error::from)?;
+                most = most.max(sequence::max_of_column(std::slice::from_ref(&row), field.write_order, &field.db_type));
+            }
+        }
+        at += n;
+    }
+    Ok(most)
 }
 
 /// Writes the rows of column-only `table`'s row groups into its row files,
