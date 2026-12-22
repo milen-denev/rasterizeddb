@@ -30187,10 +30187,13 @@ async fn execute_with_need_inner(
             // keys whose referencing rows are dealt with and the rows the scan
             // deletes must be the same rows. See `keys_about_to_be_deleted`.
             // Or the one its reads took, when it read first (a subquery).
+            // (Never put off to the write lock for a column-only table: its
+            // row groups and its row files are read one after the other.)
             let referenced = !referencing_keys(&database, &table_name).is_empty();
+            let put_off = !referenced && !table.schema.special.is_column_only();
             let self_references: Vec<SelfReference>;
             let statement_visibility = statement_snapshot_for(depth, || {
-                if referenced { table.statement_visibility(tx) } else { table.statement_visibility_deferred(tx) }
+                if put_off { table.statement_visibility_deferred(tx) } else { table.statement_visibility(tx) }
             })
             .or_else(|| referenced.then(|| table.visibility_for(tx)));
             match match statement_visibility.as_ref().filter(|_| referenced) {
