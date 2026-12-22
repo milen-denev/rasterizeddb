@@ -104,6 +104,11 @@ pub(crate) trait Env {
     fn user_variable(&self, name: &str) -> Value;
     fn database(&self) -> &Arc<Database>;
     fn database_name(&self) -> &str;
+    /// The database `DATABASE()` answers: the session's own, also while a
+    /// statement over another one runs there.
+    fn session_database(&self) -> &str {
+        self.database_name()
+    }
     fn last_insert_id(&self) -> u64;
     fn found_rows(&self) -> u64;
     fn row_count(&self) -> i64;
@@ -1226,7 +1231,7 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
                 cx.env.last_insert_id().to_string()
             ))]
         }
-        "DATABASE" | "SCHEMA" => vec![literal_str(cx.env.database_name())],
+        "DATABASE" | "SCHEMA" => vec![literal_str(cx.env.session_database())],
         "VERSION" => vec![literal_str(super::SERVER_VERSION)],
         "CONNECTION_ID" => vec![Token::raw(format!(
             "({}::bigint)",

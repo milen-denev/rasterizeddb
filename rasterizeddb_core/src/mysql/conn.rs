@@ -215,9 +215,34 @@ pub(crate) struct Session {
     next_statement: u32,
     next_isolation: Option<String>,
     next_read_only: Option<bool>,
-    deferred_fks: Vec<String>,
+    /// Foreign keys left out while FOREIGN_KEY_CHECKS is 0, with the
+    /// database each belongs to: a dump of several databases switches
+    /// between them before it turns the checks on.
+    deferred_fks: Vec<(String, String)>,
+    /// Set while a statement over another database runs in it.
+    away: Option<Away>,
+    /// The isolation level the open transaction was started with, when it
+    /// was named there.
+    block_isolation: Option<String>,
     registered: StdArc<Registered>,
     peer_watch: Option<StdArc<crate::pgwire::PeerWatch>>,
+}
+
+/// The session's own database, while a statement runs in another one.
+struct Away {
+    database: String,
+    /// Whether the session's transaction is open (the other database's
+    /// session has none).
+    in_block: bool,
+}
+
+/// What [`Session::enter_database`] put aside.
+struct Home {
+    bridge: PgBridge,
+    login: ProxiedLogin,
+    names: HashMap<String, HashMap<String, String>>,
+    names_read: Option<(String, std::time::Instant)>,
+    temp_tables: HashMap<String, String>,
 }
 
 pub(crate) async fn serve_connection(
@@ -313,6 +338,8 @@ pub(crate) async fn serve_connection(
         next_isolation: None,
         next_read_only: None,
         deferred_fks: Vec::new(),
+        away: None,
+        block_isolation: None,
         registered,
         peer_watch: watch,
     };
@@ -700,9 +727,7 @@ impl Env for Session {
             "identity" | "last_insert_id" => Some(Value::Int(self.last_insert_id as i64)),
             "hostname" => Some(Value::Str("localhost".into())),
             "pseudo_thread_id" => Some(Value::Int(self.conn_id as i64)),
-            "in_transaction" => Some(Value::Int(
-                self.bridge.as_ref().is_some_and(|b| b.in_block()) as i64,
-            )),
+            "in_transaction" => Some(Value::Int(self.in_transaction() as i64)),
             _ => self.vars.get(name).cloned(),
         }
     }
@@ -721,6 +746,12 @@ impl Env for Session {
             .as_ref()
             .map(|b| b.database_name.as_str())
             .unwrap_or("")
+    }
+    fn session_database(&self) -> &str {
+        match &self.away {
+            Some(away) => &away.database,
+            None => self.database_name(),
+        }
     }
     fn last_insert_id(&self) -> u64 {
         self.last_insert_id
@@ -769,9 +800,17 @@ impl Session {
             .unwrap_or(true)
     }
 
+    /// Whether the client's transaction is open.
+    fn in_transaction(&self) -> bool {
+        match &self.away {
+            Some(away) => away.in_block,
+            None => self.bridge.as_ref().is_some_and(|b| b.in_block()),
+        }
+    }
+
     fn status(&self, more: bool) -> u16 {
         let mut s = 0u16;
-        if self.bridge.as_ref().is_some_and(|b| b.in_block()) {
+        if self.in_transaction() {
             s |= results::STATUS_IN_TRANS;
         }
         if self.autocommit() {
@@ -816,23 +855,7 @@ impl Session {
                 let b = self.bridge.as_ref().unwrap();
                 *self.registered.cancel.lock() = Some((b.pid, b.key));
                 *self.registered.database.lock() = database.to_string();
-                // Session settings carried over to the new session.
-                let mut replay = Vec::new();
-                if let Some(Value::Str(level)) = self.vars.get("transaction_isolation") {
-                    if let Some(words) = admin::isolation_words(level) {
-                        if words != "READ COMMITTED" {
-                            replay.push(format!(
-                                "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL {words}"
-                            ));
-                        }
-                    }
-                }
-                for sql in replay {
-                    if let Err(n) = self.silent(&sql).await {
-                        return Err(results::error_from_engine(&n));
-                    }
-                }
-                Ok(())
+                self.replay_settings().await
             }
             Err(OpenRefused::NoDatabase) => Err(MyError::new(
                 1049,
@@ -853,6 +876,33 @@ impl Session {
             )),
             Err(OpenRefused::Io(e)) => Err(MyError::new(1105, "HY000", e.to_string())),
         }
+    }
+
+    /// The session's settings, given to the engine session just opened.
+    async fn replay_settings(&mut self) -> Result<(), MyError> {
+        let mut replay = Vec::new();
+        if let Some(Value::Str(level)) = self.vars.get("transaction_isolation")
+            && let Some(words) = admin::isolation_words(level)
+            && words != "READ COMMITTED"
+        {
+            replay.push(format!("SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL {words}"));
+        }
+        if let Some(Value::Str(zone)) = self.vars.get("time_zone")
+            && !zone.eq_ignore_ascii_case("SYSTEM")
+        {
+            replay.push(time_zone_sql(zone));
+        }
+        if let Some(Value::Int(ms)) = self.vars.get("max_execution_time")
+            && *ms > 0
+        {
+            replay.push(format!("SET statement_timeout = {ms}"));
+        }
+        for sql in replay {
+            if let Err(n) = self.silent(&sql).await {
+                return Err(results::error_from_engine(&n));
+            }
+        }
+        Ok(())
     }
 
     async fn command_loop(&mut self) -> io::Result<()> {
@@ -877,7 +927,7 @@ impl Session {
                 0x01 => return Ok(()),
                 0x02 => {
                     let db = String::from_utf8_lossy(body).into_owned();
-                    self.use_database(&db).await;
+                    self.use_database(&db, false).await;
                 }
                 0x03 => {
                     *self.registered.query.lock() =
@@ -1043,34 +1093,41 @@ impl Session {
         let _ = self.silent("RESET ALL").await;
     }
 
-    async fn use_database(&mut self, db: &str) {
+    /// `USE db`; whether it succeeded.
+    async fn use_database(&mut self, db: &str, more: bool) -> bool {
+        // The database already open: nothing to switch, in a transaction too
+        // (mysqldump --single-transaction sends it there).
+        if self.bridge.as_ref().is_some_and(|b| b.database_name == db) {
+            self.ok_more(more);
+            return true;
+        }
+        if self.shared.catalog.get(db).is_none() {
+            self.err(&super::databases::unknown(db));
+            return false;
+        }
         if self.bridge.as_ref().is_some_and(|b| b.in_block()) {
             // MySQL keeps the transaction across USE; a session here belongs
             // to one database, so the switch would end it.
             self.err(&MyError::new(
                 1105,
                 "HY000",
-                "USE inside a transaction is not supported: COMMIT or ROLLBACK first",
+                "USE of another database inside a transaction is not supported: COMMIT or ROLLBACK first",
             ));
-            return;
-        }
-        if self.shared.catalog.get(db).is_none() {
-            self.err(&MyError::new(
-                1049,
-                "42000",
-                format!("Unknown database '{db}'"),
-            ));
-            return;
-        }
-        if self.bridge.as_ref().is_some_and(|b| b.database_name == db) {
-            self.ok(0, 0, "");
-            return;
+            return false;
         }
         // Prepared statements belong to the old session.
         self.statements.clear();
         match self.open(db).await {
-            Ok(()) => self.ok(0, 0, ""),
-            Err(e) => self.err(&e),
+            Ok(()) => {
+                self.names.clear();
+                self.names_read = None;
+                self.ok_more(more);
+                true
+            }
+            Err(e) => {
+                self.err(&e);
+                false
+            }
         }
     }
 
@@ -1507,7 +1564,9 @@ impl Session {
     /// asked of the next one.
     fn begin_sql(&mut self, read_only: Option<bool>, isolation: Option<String>) -> String {
         let mut sql = String::from("BEGIN");
-        if let Some(level) = isolation.or_else(|| self.next_isolation.take()) {
+        let level = isolation.or_else(|| self.next_isolation.take());
+        self.block_isolation = level.clone();
+        if let Some(level) = level {
             sql.push_str(" ISOLATION LEVEL ");
             sql.push_str(&level);
         }
@@ -1686,7 +1745,8 @@ impl Session {
                         .await;
                 }
                 if !forward.deferred.is_empty() {
-                    self.deferred_fks.extend(forward.deferred.iter().cloned());
+                    let database = self.database_name().to_string();
+                    self.deferred_fks.extend(forward.deferred.iter().map(|sql| (database.clone(), sql.clone())));
                 }
                 let affected = if capture {
                     returned
@@ -1784,8 +1844,140 @@ impl Session {
         Ok(())
     }
 
-    /// One statement of a query; whether it succeeded.
+    /// The database a statement is about, when that is not the open one.
+    fn other_database(&self, tokens: &[Token]) -> Result<Option<String>, MyError> {
+        super::databases::home(tokens, self.database_name(), &|name| self.shared.catalog.get(name).is_some())
+    }
+
+    /// One statement of a query; whether it succeeded. One that names another
+    /// database's tables runs in that database.
     async fn statement(
+        &mut self,
+        sql: &[u8],
+        tokens: Vec<Token>,
+        more: bool,
+        rows_mode: Rows,
+    ) -> io::Result<bool> {
+        match self.other_database(&tokens) {
+            Ok(None) => self.statement_here(sql, tokens, more, rows_mode).await,
+            Ok(Some(database)) => Box::pin(self.statement_in(&database, sql, tokens, more, rows_mode)).await,
+            Err(e) => {
+                self.err(&e);
+                Ok(false)
+            }
+        }
+    }
+
+    /// A statement over the tables of `database`, run in a session of that
+    /// database with this one's login and settings.
+    async fn statement_in(
+        &mut self,
+        database: &str,
+        sql: &[u8],
+        tokens: Vec<Token>,
+        more: bool,
+        rows_mode: Rows,
+    ) -> io::Result<bool> {
+        if let Err(e) = self.may_leave(database, &tokens).await {
+            self.err(&e);
+            return Ok(false);
+        }
+        let home = match self.enter_database(database).await {
+            Ok(home) => home,
+            Err(e) => {
+                self.err(&e);
+                return Ok(false);
+            }
+        };
+        let result = self.statement_here(sql, tokens, more, rows_mode).await;
+        self.leave_database(home).await;
+        result
+    }
+
+    /// Whether a statement may run in another database now. That is a
+    /// transaction of its own there: a write inside this session's would be
+    /// committed whatever becomes of this one, so it is refused; a DDL
+    /// statement ends the open transaction, as it does in MySQL.
+    async fn may_leave(&mut self, database: &str, tokens: &[Token]) -> Result<(), MyError> {
+        let head = tokens.iter().find_map(|t| t.upper()).unwrap_or_default();
+        if self.away.is_some() {
+            return Err(MyError::unsupported(format!(
+                "a procedure of one database over tables of another (`{database}`)"
+            )));
+        }
+        if tokens.get(1).is_some_and(|t| t.is_word("TEMPORARY")) {
+            return Err(MyError::unsupported("a TEMPORARY table in another database than the open one"));
+        }
+        if matches!(head.as_str(), "CREATE" | "ALTER" | "DROP" | "RENAME" | "TRUNCATE") {
+            return self.implicit_commit().await;
+        }
+        if !self.in_transaction() && self.autocommit() {
+            return Ok(());
+        }
+        let system = tokens.iter().any(|t| t.ident().is_some_and(super::databases::is_system));
+        if matches!(head.as_str(), "SHOW" | "DESCRIBE" | "DESC" | "EXPLAIN") || (head == "SELECT" && system) {
+            return Ok(());
+        }
+        // A plain read sees what is committed, as each statement of this
+        // transaction does; not so above READ COMMITTED, whose snapshot is
+        // this database's alone.
+        let level = match &self.block_isolation {
+            Some(level) if self.in_transaction() => level.clone(),
+            _ => self.vars.get("transaction_isolation").and_then(|v| v.text()).unwrap_or_default().replace('-', " "),
+        };
+        let locks = tokens.iter().any(|t| t.is_word("FOR") || t.is_word("LOCK") || t.is_word("INTO"));
+        if matches!(head.as_str(), "SELECT" | "WITH")
+            && !locks
+            && matches!(level.to_ascii_uppercase().as_str(), "READ COMMITTED" | "READ UNCOMMITTED")
+        {
+            return Ok(());
+        }
+        Err(MyError::unsupported(format!(
+            "a statement over another database (`{database}`) inside a transaction: COMMIT or ROLLBACK first, or USE {database}"
+        )))
+    }
+
+    /// Puts a session of `database` in place of this one's, for one
+    /// statement; [`Self::leave_database`] puts it back.
+    async fn enter_database(&mut self, database: &str) -> Result<Home, MyError> {
+        let watch = self.peer_watch.clone();
+        let bridge = self.open_other(database, watch).await?;
+        let away = Away { database: self.database_name().to_string(), in_block: self.in_transaction() };
+        let login = std::mem::replace(&mut self.login, bridge.login.clone());
+        *self.registered.cancel.lock() = Some((bridge.pid, bridge.key));
+        let own = self.bridge.replace(bridge).expect("a session after authentication has a bridge");
+        self.away = Some(away);
+        let home = Home {
+            bridge: own,
+            login,
+            names: std::mem::take(&mut self.names),
+            names_read: self.names_read.take(),
+            temp_tables: std::mem::take(&mut self.temp_tables),
+        };
+        if let Err(e) = self.replay_settings().await {
+            self.leave_database(home).await;
+            return Err(e);
+        }
+        Ok(home)
+    }
+
+    async fn leave_database(&mut self, home: Home) {
+        *self.registered.cancel.lock() = Some((home.bridge.pid, home.bridge.key));
+        let visited = self.bridge.replace(home.bridge);
+        self.away = None;
+        self.login = home.login;
+        self.names = home.names;
+        self.names_read = home.names_read;
+        self.temp_tables = home.temp_tables;
+        self.on_update.clear();
+        self.columns_view = None;
+        if let Some(visited) = visited {
+            visited.terminate().await;
+        }
+    }
+
+    /// One statement, in the database that is open.
+    async fn statement_here(
         &mut self,
         sql: &[u8],
         tokens: Vec<Token>,
@@ -1889,8 +2081,7 @@ impl Session {
                 Ok(false)
             }
             Action::Use(db) => {
-                self.use_database(&db).await;
-                Ok(true)
+                Ok(self.use_database(&db, more).await)
             }
             Action::Begin {
                 read_only,
@@ -2170,8 +2361,13 @@ impl Session {
                         self.vars.insert(name, Value::Int(on));
                         if on == 1 {
                             let pending = std::mem::take(&mut self.deferred_fks);
-                            for sql in pending {
-                                self.silent(&sql).await.map_err(engine_error)?;
+                            let own = self.database_name().to_string();
+                            for (database, sql) in pending {
+                                if database == own {
+                                    self.silent(&sql).await.map_err(engine_error)?;
+                                } else {
+                                    self.other_database_fetch(&database, &sql).await?.map_err(engine_error)?;
+                                }
                             }
                         }
                     }
@@ -2196,13 +2392,7 @@ impl Session {
                     }
                     "time_zone" => {
                         let zone = value.text().unwrap_or_else(|| "SYSTEM".into());
-                        let sql = if zone.eq_ignore_ascii_case("SYSTEM") {
-                            "SET TIME ZONE 'UTC'".to_string()
-                        } else if let Some(offset) = utc_offset(&zone) {
-                            format!("SET TIME ZONE INTERVAL '{offset}' HOUR TO MINUTE")
-                        } else {
-                            format!("SET TIME ZONE '{}'", zone.replace('\'', "''"))
-                        };
+                        let sql = time_zone_sql(&zone);
                         self.silent(&sql).await.map_err(|e| {
                             MyError::new(
                                 1298,
@@ -2876,47 +3066,41 @@ impl Session {
         }
     }
 
+    /// A session of another database, with this one's login.
+    async fn open_other(
+        &mut self,
+        database: &str,
+        watch: Option<StdArc<crate::pgwire::PeerWatch>>,
+    ) -> Result<PgBridge, MyError> {
+        let options = BridgeOptions {
+            login: self.login.clone(),
+            limits: self.shared.config.limits,
+            watch,
+            parameters: HashMap::from([("database".to_string(), database.to_string())]),
+            lenient_booleans: true,
+            implicit_assignment: true,
+            room_given: false,
+        };
+        match PgBridge::open(self.shared.catalog.clone(), database, options).await {
+            Ok(b) => Ok(b),
+            Err(OpenRefused::NoDatabase) => Err(super::databases::unknown(database)),
+            // Not admitted there: another database's roles are another
+            // set of accounts (`proxied::login_for`).
+            Err(OpenRefused::Denied(why)) => Err(MyError::new(
+                1044,
+                "42000",
+                format!("Access denied for user '{}' to database '{database}': {why}", self.user),
+            )),
+            Err(_) => Err(MyError::new(1105, "HY000", format!("database '{database}' cannot be read now"))),
+        }
+    }
+
     async fn other_database_fetch(
         &mut self,
         database: &str,
         sql: &str,
     ) -> Result<Result<(Vec<PgField>, Vec<Vec<Option<String>>>), PgNotice>, MyError> {
-        let options = BridgeOptions {
-            login: self.login.clone(),
-            limits: self.shared.config.limits,
-            watch: None,
-            parameters: HashMap::new(),
-            lenient_booleans: true,
-            implicit_assignment: true,
-            room_given: false,
-        };
-        let mut bridge = match PgBridge::open(self.shared.catalog.clone(), database, options).await
-        {
-            Ok(b) => b,
-            Err(OpenRefused::NoDatabase) => {
-                return Err(MyError::new(
-                    1049,
-                    "42000",
-                    format!("Unknown database '{database}'"),
-                ));
-            }
-            // Not admitted there: another database's roles are another
-            // set of accounts (`proxied::login_for`).
-            Err(OpenRefused::Denied(why)) => {
-                return Err(MyError::new(
-                    1044,
-                    "42000",
-                    format!("Access denied for user '{}' to database '{database}': {why}", self.user),
-                ));
-            }
-            Err(_) => {
-                return Err(MyError::new(
-                    1105,
-                    "HY000",
-                    format!("database '{database}' cannot be read now"),
-                ));
-            }
-        };
+        let mut bridge = self.open_other(database, None).await?;
         std::mem::swap(self.bridge.as_mut().unwrap(), &mut bridge);
         let result = self.fetch(sql).await;
         std::mem::swap(self.bridge.as_mut().unwrap(), &mut bridge);
@@ -3497,6 +3681,15 @@ impl Session {
             long_data: HashMap::new(),
         };
         let mut columns: Vec<MyColumn> = Vec::new();
+        // About another database's tables, or about a database a `?` names:
+        // run as text at each execute, in the database it is then about.
+        let elsewhere = match self.other_database(&tokens) {
+            Ok(other) => other.is_some() || super::databases::filtered_by_parameter(&tokens),
+            Err(e) => {
+                self.err(&e);
+                return Ok(());
+            }
+        };
         // `@v` and `@@v` are read at each execute in MySQL; their values are
         // written into the translation, so such a statement is translated
         // again at each execute rather than prepared on the engine.
@@ -3509,7 +3702,7 @@ impl Session {
             // `information_schema.columns ... table_name = ?`: its rows are
             // built for the table the value names (`columns_scope`).
             || columns_scope(&tokens) == Some(ColumnsScope::Unbound);
-        if matches!(action, Action::Data) {
+        if matches!(action, Action::Data) && !elsewhere {
             self.load_on_update(&tokens).await;
             self.load_names(&tokens).await;
             self.load_columns_view(&tokens).await;
@@ -5794,6 +5987,17 @@ fn wrong_value(name: &str, value: &Value) -> MyError {
             value.text().unwrap_or_else(|| "NULL".into())
         ),
     )
+}
+
+/// The engine's statement for MySQL's `time_zone`.
+fn time_zone_sql(zone: &str) -> String {
+    if zone.eq_ignore_ascii_case("SYSTEM") {
+        "SET TIME ZONE 'UTC'".to_string()
+    } else if let Some(offset) = utc_offset(zone) {
+        format!("SET TIME ZONE INTERVAL '{offset}' HOUR TO MINUTE")
+    } else {
+        format!("SET TIME ZONE '{}'", zone.replace('\'', "''"))
+    }
 }
 
 /// `+05:30` as `+05:30` for an INTERVAL time zone, or `None` for a named zone.
