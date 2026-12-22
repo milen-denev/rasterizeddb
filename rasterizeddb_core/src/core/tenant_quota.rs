@@ -198,14 +198,13 @@ pub async fn measure(catalog: &DatabaseCatalog) {
     recount(&usage);
 }
 
-/// Measures for as long as `catalog` lives; started once by the server when
-/// a tenancy policy is installed.
-pub async fn run(catalog: std::sync::Weak<DatabaseCatalog>) {
+/// Measures for as long as the process runs: the served catalogue lives that
+/// long (`catalog::register_served`). Started once by the server when a
+/// tenancy policy is installed.
+pub async fn run(catalog: rclite::Arc<DatabaseCatalog>) {
     loop {
         let began = Instant::now();
-        let Some(held) = catalog.upgrade() else { return };
-        measure(&held).await;
-        drop(held);
+        measure(&catalog).await;
         tokio::time::sleep((began.elapsed() * 20).max(Duration::from_secs(1))).await;
     }
 }

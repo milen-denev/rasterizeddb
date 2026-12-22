@@ -3124,7 +3124,7 @@ fn main() -> std::io::Result<()> {
         match args.tenant_quotas.to_ascii_lowercase().as_str() {
             "on" | "true" | "1" => {
                 if rasterizeddb_core::core::policy_hooks::installed() {
-                    tokio::spawn(rasterizeddb_core::core::tenant_quota::run(std::sync::Arc::downgrade(&catalog)));
+                    tokio::spawn(rasterizeddb_core::core::tenant_quota::run(catalog.clone()));
                 }
             }
             "off" | "false" | "0" => rasterizeddb_core::core::tenant_quota::set_enabled(false),
