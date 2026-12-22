@@ -223,33 +223,48 @@ impl OwnerScope {
 }
 
 tokio::task_local! {
-    static SCOPE: OwnerScope;
+    /// `None` inside [`apart`]: no scope, whatever is around it.
+    static SCOPE: Option<OwnerScope>;
+}
+
+/// `f` of the scope the caller runs in; `None` outside every one.
+fn with_scope<R>(f: impl FnOnce(&OwnerScope) -> R) -> Option<R> {
+    SCOPE.try_with(|scope| scope.as_ref().map(f)).ok().flatten()
+}
+
+/// Runs `fut` outside the owner scope around it, for a session of the
+/// server's own that commits its work beside the statement it runs in (a
+/// partition made for a row, `declared_partition_statements::analytics`):
+/// its statements get owners of their own, so its locks go at its own
+/// `COMMIT`. Joined to the statement's owner, they were held to the end of
+/// the statement, or of its block. The caller tells the wait-for graph that
+/// the statement waits for it (`RowLocks::set_waiting`).
+pub fn apart<F: Future>(fut: F) -> impl Future<Output = F::Output> {
+    SCOPE.scope(None, fut)
 }
 
 /// Whether the caller runs inside an owner scope.
 pub fn in_scope() -> bool {
-    SCOPE.try_with(|_| ()).is_ok()
+    with_scope(|_| ()).is_some()
 }
 
 /// Whether the caller runs inside an owner scope of the database whose
 /// transactions `transactions` are: an owner is one database's transaction,
 /// so a sub-execution against another database never joins it.
 fn in_scope_of(transactions: &Arc<TransactionManager>) -> bool {
-    SCOPE.try_with(|scope| Arc::ptr_eq(&scope.transactions, transactions)).unwrap_or(false)
+    with_scope(|scope| Arc::ptr_eq(&scope.transactions, transactions)).unwrap_or(false)
 }
 
 /// The scope's owner if it has one already; `None` outside a scope or before
 /// a lazy one is minted. Never mints.
 pub fn current() -> Option<StatementOwner> {
-    SCOPE
-        .try_with(|scope| {
-            scope.resolved().map(|owner| StatementOwner {
-                owner,
-                kind: scope.kind,
-            })
+    with_scope(|scope| {
+        scope.resolved().map(|owner| StatementOwner {
+            owner,
+            kind: scope.kind,
         })
-        .ok()
-        .flatten()
+    })
+    .flatten()
 }
 
 /// The family a write in this task belongs to, for the database whose
@@ -261,27 +276,38 @@ pub fn current() -> Option<StatementOwner> {
 /// mints. One task-local read.
 #[inline]
 pub fn family_for(transactions: &TransactionManager) -> Option<TxId> {
-    SCOPE
-        .try_with(|scope| {
-            if std::ptr::eq(Arc::as_ptr(&scope.transactions), transactions) {
-                scope.resolved().map(|o| o.id())
-            } else {
-                None
-            }
-        })
-        .ok()
-        .flatten()
+    with_scope(|scope| {
+        if std::ptr::eq(Arc::as_ptr(&scope.transactions), transactions) {
+            scope.resolved().map(|o| o.id())
+        } else {
+            None
+        }
+    })
+    .flatten()
 }
 
 /// The scope's owner, beginning O now if this is an autocommit scope that has
 /// none yet. `None` only outside every scope.
 pub fn ensure() -> Option<StatementOwner> {
-    SCOPE
-        .try_with(|scope| StatementOwner {
-            owner: scope.ensure(),
-            kind: scope.kind,
-        })
-        .ok()
+    with_scope(|scope| StatementOwner {
+        owner: scope.ensure(),
+        kind: scope.kind,
+    })
+}
+
+/// Makes `tx`, a block an autocommit statement opened for the statements it
+/// runs, act for that statement's O until O is released: the statement's
+/// table locks are O's and its row waits were `tx`'s, two nodes of the
+/// wait-for graph with nothing between them, so a cycle through both was
+/// never found and hung for ever. A no-op in a client's block, whose
+/// transaction is its owner.
+pub fn adopt_block(row_locks: &RowLocks, tx: TxId) {
+    if with_scope(|scope| scope.row_locks.is_some()).unwrap_or(false)
+        && let Some(o) = ensure()
+    {
+        // `RowLocks::release_owner` ends the alias.
+        std::mem::forget(row_locks.owner_alias(tx, o.owner));
+    }
 }
 
 /// Takes O as the statement's own transaction, for a `WITH` statement whose
@@ -292,7 +318,7 @@ pub fn ensure() -> Option<StatementOwner> {
 /// the caller then begins its own transaction and aliases it to [`ensure`]'s
 /// owner.
 pub fn adopt_transaction() -> Option<TxId> {
-    SCOPE.try_with(|scope| scope.take(true)).ok().flatten()
+    with_scope(|scope| scope.take(true)).flatten()
 }
 
 /// The transaction the attempt loop's first attempt runs as: O itself
@@ -305,7 +331,7 @@ pub fn adopt_transaction() -> Option<TxId> {
 /// The loop ends the claimed transaction itself, and calls [`outlive`]
 /// before it aborts it and [`attempt_ended`] once it is done with it.
 pub fn claim_attempt() -> Option<TxId> {
-    SCOPE.try_with(|scope| scope.take(false)).ok().flatten()
+    with_scope(|scope| scope.take(false)).flatten()
 }
 
 /// Called before the attempt loop aborts `tx`: when `tx` is the scope's O
@@ -315,7 +341,7 @@ pub fn claim_attempt() -> Option<TxId> {
 /// still-running statement's locks or node for a dead one. A no-op for any
 /// other id.
 pub fn outlive(tx: TxId) {
-    let _ = SCOPE.try_with(|scope| {
+    let _ = with_scope(|scope| {
         if scope.fixed.is_none()
             && !scope.adopted.load(Ordering::Acquire)
             && let Some(owner) = scope.minted.get().copied()
@@ -335,7 +361,7 @@ pub fn outlive(tx: TxId) {
 /// later attempt of the autocommit loop does, so O must stay live. A no-op
 /// for any other id.
 pub fn outlive_adopted(tx: TxId) {
-    let _ = SCOPE.try_with(|scope| {
+    let _ = with_scope(|scope| {
         if scope.fixed.is_none()
             && let Some(owner) = scope.minted.get().copied()
             && owner.id() == tx
@@ -352,7 +378,7 @@ pub fn outlive_adopted(tx: TxId) {
 /// knows the attempt was ended. One atomic store, so the committing path
 /// registers nothing.
 pub fn attempt_ended(tx: TxId) {
-    let _ = SCOPE.try_with(|scope| {
+    let _ = with_scope(|scope| {
         if scope.fixed.is_none() && scope.minted.get().is_some_and(|o| o.id() == tx) {
             scope.ended.store(true, Ordering::Release);
         }
@@ -378,7 +404,7 @@ pub fn statement<F: Future>(
         return futures::future::Either::Left(fut);
     }
     futures::future::Either::Right(SCOPE.scope(
-        OwnerScope {
+        Some(OwnerScope {
             kind,
             fixed: None,
             minted: OnceLock::new(),
@@ -388,7 +414,7 @@ pub fn statement<F: Future>(
             outlived: AtomicBool::new(false),
             transactions: transactions.clone(),
             row_locks: Some(row_locks.clone()),
-        },
+        }),
         fut,
     ))
 }
@@ -407,7 +433,7 @@ pub fn under<F: Future>(
 ) -> impl Future<Output = F::Output> {
     match LockOwner::block(transactions.top_level(root)) {
         Some(owner) if !in_scope_of(transactions) => futures::future::Either::Right(SCOPE.scope(
-            OwnerScope {
+            Some(OwnerScope {
                 kind,
                 fixed: Some(owner),
                 minted: OnceLock::new(),
@@ -417,7 +443,7 @@ pub fn under<F: Future>(
                 outlived: AtomicBool::new(false),
                 transactions: transactions.clone(),
                 row_locks: None,
-            },
+            }),
             fut,
         )),
         _ => futures::future::Either::Left(fut),

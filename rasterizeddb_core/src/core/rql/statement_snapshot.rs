@@ -75,6 +75,44 @@ fn fresh_reads() -> parking_lot::Mutex<Reads> {
     parking_lot::Mutex::new(Reads { snapshots: smallvec::SmallVec::new(), tables: Some(Vec::new()), pending: None })
 }
 
+tokio::task_local! {
+    /// The snapshot the statement's source is read under ([`with_source`]).
+    static SOURCE: Visibility;
+}
+
+/// Runs `f`, a statement that stores what it reads (`INSERT … SELECT`,
+/// `CREATE TABLE … AS`), so that what [`of_source`] wraps reads under
+/// `snapshot`: the one its partitions were listed for
+/// (`declared_partition_statements::rewrite`). Its own checks and writes
+/// read as of now, as they do without it: scoped whole, an upsert would
+/// not see the row it conflicts with.
+pub fn with_source<F: std::future::Future>(
+    snapshot: Option<Visibility>,
+    f: F,
+) -> impl std::future::Future<Output = F::Output> {
+    match snapshot {
+        Some(snapshot) => futures::future::Either::Left(SOURCE.scope(snapshot, f)),
+        None => futures::future::Either::Right(f),
+    }
+}
+
+/// Runs `f`, which reads the rows such a statement stores, under the
+/// snapshot [`with_source`] gave it, if one did.
+pub fn of_source<F: std::future::Future>(f: F) -> impl std::future::Future<Output = F::Output> {
+    under(SOURCE.try_with(Clone::clone).ok(), f)
+}
+
+/// Runs `f` with every read of it under `snapshot`, when there is one.
+pub fn under<F: std::future::Future>(snapshot: Option<Visibility>, f: F) -> impl std::future::Future<Output = F::Output> {
+    match snapshot {
+        Some(snapshot) => {
+            let reads = Reads { snapshots: smallvec::smallvec![snapshot], tables: None, pending: None };
+            futures::future::Either::Left(READ.scope(parking_lot::Mutex::new(reads), f))
+        }
+        None => futures::future::Either::Right(f),
+    }
+}
+
 /// Runs `f` with one snapshot for all its reads.
 ///
 /// Not an `async fn`, so `f` is stored once rather than once as an
@@ -111,6 +149,23 @@ pub(crate) fn in_write_scope() -> bool {
 /// of another database left this one's reads unshared.
 pub fn get_or_take(manager: &Arc<TransactionManager>, take: impl FnOnce() -> Visibility) -> Visibility {
     get_or_take_noting(manager, Noting::Unknown, take)
+}
+
+/// [`get_or_take`] for a relation the statement materialised itself, read
+/// under `tx`. A snapshot the statement took outside any transaction, before
+/// the relation was filled under `tx`, does not see it: `take`'s does.
+pub(crate) fn get_or_take_derived(
+    manager: &Arc<TransactionManager>,
+    tx: crate::core::mvcc::TxId,
+    take: impl Fn() -> Visibility,
+) -> Visibility {
+    use crate::core::mvcc::transaction::{FROZEN_TX, NO_TX};
+    let bare = |own| own == FROZEN_TX || own == NO_TX;
+    let kept = get_or_take_noting(manager, Noting::Derived, &take);
+    match &kept {
+        Visibility::AsOf { snapshot, .. } if bare(snapshot.own) && !bare(tx) => take(),
+        _ => kept,
+    }
 }
 
 /// How many snapshots the statement holds: a mark for [`rewind`].

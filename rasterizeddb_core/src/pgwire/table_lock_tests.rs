@@ -353,6 +353,146 @@ async fn lock_table_on_a_partitioned_table_blocks_its_partitions() {
     crate::core::wal::remove_for(&dir.path().to_string_lossy());
 }
 
+/// A parent made with `PARTITION BY RANGE`, an analytics table among them,
+/// is locked with its partitions: SHARE and up hold every writer off, by the
+/// parent and by a partition, and a statement that makes, attaches or
+/// detaches one; reads go on beside SHARE and wait behind ACCESS EXCLUSIVE.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn lock_table_on_a_range_partitioned_table_blocks_its_writers() {
+    let db = db().await;
+    let mut setup = session(&db);
+    for sql in [
+        "CREATE TABLE rp (k INT NOT NULL, v INT) PARTITION BY RANGE (k)",
+        "CREATE TABLE rp_1 PARTITION OF rp FOR VALUES FROM (0) TO (100)",
+        "CREATE TABLE rp_old PARTITION OF rp FOR VALUES FROM (500) TO (600)",
+        "CREATE TABLE rp_new (k INT NOT NULL, v INT)",
+        "INSERT INTO rp VALUES (1, 1), (2, 2)",
+        "CREATE ANALYTICS TABLE an (ts TIMESTAMPTZ NOT NULL, v INT) WITH (partition_interval = '1 day')",
+        "INSERT INTO an VALUES ('2026-01-01 00:00:00+00', 1)",
+        "EXPORT CRDB FROM an INTO an_pieces",
+    ] {
+        ok(&db, &mut setup, sql).await;
+    }
+    let writes = [
+        "INSERT INTO rp VALUES (3, 3)",
+        "INSERT INTO rp SELECT k + 10, v FROM rp_1 WHERE k = 1",
+        "INSERT INTO rp_1 VALUES (4, 4)",
+        "UPDATE rp SET v = 9 WHERE k = 1",
+        "DELETE FROM rp WHERE k = 2",
+        "CREATE TABLE rp_2 PARTITION OF rp FOR VALUES FROM (100) TO (200)",
+        "ALTER TABLE rp ATTACH PARTITION rp_new FOR VALUES FROM (300) TO (400)",
+        "ALTER TABLE rp DETACH PARTITION rp_old",
+        "INSERT INTO an VALUES ('2026-01-01 01:00:00+00', 2)",
+        "INSERT INTO an VALUES ('2026-02-01 01:00:00+00', 2)",
+        "INSERT INTO an SELECT TIMESTAMPTZ '2026-01-01 02:00:00+00' + g * INTERVAL '1 second', g FROM generate_series(1, 5) g",
+        "IMPORT CRDB INTO an FROM an_pieces",
+    ];
+    for (mode, writes) in [("SHARE", &writes[..1]), ("ACCESS EXCLUSIVE", &writes[..])] {
+        for sql in writes {
+            let mut h = holder(&db, "an, rp", mode).await;
+            let waiter = spawn(&db, session(&db), sql);
+            tokio::time::sleep(SETTLE).await;
+            assert!(!waiter.is_finished(), "{sql}: ran beside the table's {mode}");
+            ok(&db, &mut h, "COMMIT").await;
+            let (_, out, _) = finish(sql, waiter).await;
+            out.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+    }
+    let mut r = session(&db);
+    let mut h = holder(&db, "an, rp", "SHARE").await;
+    for sql in ["SELECT v FROM rp", "SELECT v FROM an"] {
+        ok(&db, &mut r, sql).await;
+    }
+    ok(&db, &mut h, "COMMIT").await;
+    let mut h = holder(&db, "an, rp", "ACCESS EXCLUSIVE").await;
+    // The holder's own statements go on, a new partition among them.
+    ok(&db, &mut h, "INSERT INTO an VALUES ('2026-03-01 00:00:00+00', 5), ('2026-01-01 00:00:00+00', 5)").await;
+    ok(&db, &mut h, "INSERT INTO rp VALUES (50, 5)").await;
+    ok(&db, &mut r, "SET lock_timeout = '300ms'").await;
+    for sql in ["SELECT v FROM rp", "SELECT v FROM an", "INSERT INTO an VALUES ('2026-01-01 03:00:00+00', 2)"] {
+        let e = send(&db, &mut r, sql).await.expect_err(sql);
+        assert_eq!(sqlstate_of(&e), "55P03", "{sql}: {e}");
+    }
+    ok(&db, &mut h, "COMMIT").await;
+    ok(&db, &mut r, "INSERT INTO an VALUES ('2026-01-01 03:00:00+00', 2)").await;
+    for table in ["rp", "rp_1", "an", "an_p20260101"] {
+        assert_nothing_queued(&db, table).await;
+    }
+}
+
+/// `NOWAIT` on the parent is refused by a lock on one of its partitions, and
+/// a writer already in its block goes on writing the parent while a
+/// `LOCK TABLE` of it waits.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_writer_ahead_of_a_waiting_lock_on_a_range_parent_goes_on() {
+    let db = db().await;
+    let mut w = session(&db);
+    for sql in [
+        "CREATE ANALYTICS TABLE ah (ts TIMESTAMPTZ NOT NULL, v INT) WITH (partition_interval = '1 day')",
+        "INSERT INTO ah VALUES ('2026-01-01 00:00:00+00', 1)",
+        "BEGIN",
+        "INSERT INTO ah VALUES ('2026-01-01 00:00:00+00', 2)",
+    ] {
+        ok(&db, &mut w, sql).await;
+    }
+    let mut l = session(&db);
+    ok(&db, &mut l, "BEGIN").await;
+    let e = send(&db, &mut l, "LOCK TABLE ah IN ACCESS EXCLUSIVE MODE NOWAIT").await.unwrap_err();
+    assert_eq!(sqlstate_of(&e), "55P03", "{e}");
+    ok(&db, &mut l, "ROLLBACK").await;
+    ok(&db, &mut l, "BEGIN").await;
+    let waiter = spawn(&db, l, "LOCK TABLE ah IN ACCESS EXCLUSIVE MODE");
+    tokio::time::sleep(SETTLE).await;
+    assert!(!waiter.is_finished());
+    // A partition it has, one it has not, and a read.
+    let started = Instant::now();
+    for sql in ["INSERT INTO ah VALUES ('2026-01-01 00:00:00+00', 3)", "INSERT INTO ah VALUES ('2026-01-07 00:00:00+00', 4)", "SELECT v FROM ah", "COMMIT"] {
+        tokio::time::timeout(BOUND, ok(&db, &mut w, sql)).await.unwrap_or_else(|_| panic!("{sql}: waits for the lock that waits for it"));
+    }
+    assert!(started.elapsed() < Duration::from_secs(3), "{:?}", started.elapsed());
+    let (mut l, out, _) = finish("LOCK TABLE", waiter).await;
+    out.unwrap();
+    assert_eq!(ok(&db, &mut l, "SELECT v FROM ah").await, 4);
+    ok(&db, &mut l, "COMMIT").await;
+}
+
+/// A `DROP TABLE` of a range-partitioned parent, in a block or not, waits
+/// for a block that reads it holding nothing the reader's next statement
+/// needs, whatever the partitions are called.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn dropping_a_range_parent_waits_for_a_reader_without_a_deadlock() {
+    let db = db().await;
+    for in_block in [false, true] {
+        let mut r = session(&db);
+        for sql in [
+            "CREATE TABLE zz (k INT NOT NULL, v INT) PARTITION BY RANGE (k)",
+            "CREATE TABLE aa_1 PARTITION OF zz FOR VALUES FROM (0) TO (100)",
+            "CREATE TABLE aa_2 PARTITION OF zz FOR VALUES FROM (100) TO (200)",
+            "INSERT INTO zz VALUES (1, 1), (101, 2)",
+            "BEGIN",
+            "SELECT v FROM zz WHERE k = 1",
+        ] {
+            ok(&db, &mut r, sql).await;
+        }
+        let mut d = session(&db);
+        if in_block {
+            ok(&db, &mut d, "BEGIN").await;
+        }
+        let waiter = spawn(&db, d, "DROP TABLE zz");
+        tokio::time::sleep(SETTLE).await;
+        assert!(!waiter.is_finished(), "dropped beside a block that read it");
+        let read = tokio::time::timeout(BOUND, ok(&db, &mut r, "SELECT v FROM zz")).await;
+        assert_eq!(read.expect("the reader waits for the drop that waits for it"), 2);
+        ok(&db, &mut r, "COMMIT").await;
+        let (mut d, out, _) = finish("DROP TABLE", waiter).await;
+        out.unwrap();
+        if in_block {
+            ok(&db, &mut d, "COMMIT").await;
+        }
+        assert!(!db.has_table("zz") && !db.has_table("aa_1"));
+    }
+}
+
 /// What `SHOW name` answers.
 async fn show(db: &Arc<Database>, s: &mut Session, name: &str) -> String {
     Box::pin(execute_recorded(db, &mut s.state, &mut s.server, &format!("SHOW {name}"), &[], false, None))

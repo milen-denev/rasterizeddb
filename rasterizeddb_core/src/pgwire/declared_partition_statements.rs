@@ -9,8 +9,9 @@
 //! one catalogue-bit test per statement.
 
 use super::trigger_exec::{cast_of, field, literal, query, quote_ident, visible_fields};
-use super::view_statements::{run_internal, run_internal_ddl};
+use super::view_statements::{open_own_block, run_internal, run_internal_ddl};
 use super::*;
+use crate::core::mvcc::Visibility;
 use crate::core::mvcc::table_locks::TableMode;
 use crate::core::row::schema::{SchemaField, TableSchema};
 use crate::core::rql::declared_partitions::{
@@ -131,10 +132,14 @@ async fn begin_own(database: &Arc<Database>, state: &mut SessionState) -> io::Re
     if state.transaction.is_some() {
         return Ok(Ok(false));
     }
-    Ok(match run_internal(database, state, "BEGIN").await? {
-        Ok(_) => Ok(true),
-        Err(e) => Err(engine(e)),
-    })
+    Ok(open_own_block(database, state).await?.map(|()| true).map_err(engine))
+}
+
+/// Takes `mode` on the parent `name` for the statement, as every statement
+/// on it does before it reads which partitions there are: a `LOCK TABLE` of
+/// the parent holds it off, and in one order (the parent, then partitions).
+async fn lock_parent(database: &Arc<Database>, name: &str, mode: TableMode) -> Result<(), Failure> {
+    database.lock_table(name, crate::core::mvcc::owner::ensure(), mode).await.map_err(engine)
 }
 
 /// Ends the block [`begin_own`] opened and answers the statement: `tag` and
@@ -586,6 +591,10 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             Ok(Ok(()))
         }
         Statement::CreatePartition { name, parent, bound, .. } => {
+            // (A partition made beside a statement: that one holds it.)
+            if !state.parent_held {
+                step!(lock_parent(database, &parent, TableMode::RowExclusive).await);
+            }
             let Some(loaded) = step!(load(database, state, &parent).await) else {
                 return Ok(Err(not_partitioned(database, &parent)));
             };
@@ -633,6 +642,7 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
             Ok(Ok(()))
         }
         Statement::Attach { parent, name, bound } => {
+            step!(lock_parent(database, &parent, TableMode::RowExclusive).await);
             let Some(loaded) = step!(load(database, state, &parent).await) else {
                 return Ok(Err(not_partitioned(database, &parent)));
             };
@@ -685,6 +695,7 @@ async fn run_statement_steps(database: &Arc<Database>, state: &mut SessionState,
         // Answered before a block is opened (`handle_statement`).
         Statement::HashPartition { .. } => Ok(Ok(())),
         Statement::Detach { parent, name } => {
+            step!(lock_parent(database, &parent, TableMode::RowExclusive).await);
             let Some(loaded) = step!(load(database, state, &parent).await) else {
                 return Ok(Err(not_partitioned(database, &parent)));
             };
@@ -1456,10 +1467,19 @@ fn names_an_item(items: &[(String, std::ops::Range<usize>, bool)], name: &str, a
     items.iter().any(|(n, body, recursive)| *n == name && (at >= body.end || (*recursive && body.contains(&at))))
 }
 
-pub(super) async fn rewrite(database: &Arc<Database>, state: &mut SessionState, stmt: &str) -> io::Result<Result<Rewrite, Failure>> {
+/// `tx` is the statement's own transaction, begun here when a read's
+/// snapshot has to be taken for it; `source` is left the snapshot a
+/// statement that stores what it reads must read under.
+pub(super) async fn rewrite(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stmt: &str,
+    tx: &mut OwnedStatementTx<'_>,
+    source: &mut Option<Visibility>,
+) -> io::Result<Result<Rewrite, Failure>> {
     let mut text: Option<String> = None;
     for _ in 0..3 {
-        let planned = match rewrite_once(database, state, text.as_deref().unwrap_or(stmt)).await? {
+        let planned = match rewrite_once(database, state, text.as_deref().unwrap_or(stmt), tx, source).await? {
             Ok(planned) => planned,
             Err(e) => return Ok(Err(e)),
         };
@@ -1472,7 +1492,60 @@ pub(super) async fn rewrite(database: &Arc<Database>, state: &mut SessionState, 
     Ok(Ok(text.map_or(Rewrite::Unchanged, Rewrite::Text)))
 }
 
-async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: &str) -> io::Result<Result<Rewrite, Failure>> {
+/// What a statement that reads a parent reads it as.
+#[derive(Clone, Copy, PartialEq)]
+enum Reads {
+    /// A query: everything under the statement's one snapshot.
+    Whole,
+    /// `INSERT … SELECT`, `CREATE TABLE … AS`: what it stores.
+    Source,
+    /// Any other statement: under snapshots taken where it runs.
+    Later,
+}
+
+fn reads_of(stmt: &str) -> Reads {
+    use crate::core::rql::statement_snapshot;
+    // (A write fed by a WITH query or a derived table reads as one too.)
+    if statement_snapshot::in_write_scope() || statement_snapshot::is_read_only(stmt) {
+        return if statement_snapshot::in_scope() { Reads::Whole } else { Reads::Later };
+    }
+    let starts = |text: &str, word: &str| crate::core::sql_scan::starts_with_keyword(text.trim_start(), word);
+    let stores = starts(stmt, "INSERT")
+        || starts(stmt, "CREATE")
+        || matches!(crate::core::rql::cte::split_with(stmt), Ok(Some((_, outer))) if starts(&outer, "INSERT"));
+    if stores { Reads::Source } else { Reads::Later }
+}
+
+/// How often a statement is planned again because partitions came or went
+/// while it was.
+const PLANS: usize = 6;
+
+/// One pass of [`rewrite`].
+///
+/// A read sees all of what another statement wrote, or nothing: the rows of
+/// a load that makes partitions as it goes are in partitions listed at one
+/// moment and read at another otherwise, and the read had those of the
+/// partitions there were. So, in this order: the parents are locked, the
+/// partitions listed, and the relations the statement reads locked (waiting
+/// for whoever drops one, or is making it); then the snapshot is taken, and
+/// the list looked at again. What is new since is read too: a row the
+/// snapshot sees is in a partition committed before it, so listed by then.
+async fn rewrite_once(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stmt: &str,
+    tx: &mut OwnedStatementTx<'_>,
+    source: &mut Option<Visibility>,
+) -> io::Result<Result<Rewrite, Failure>> {
+    use crate::core::rql::{executor::lock_statement_set, statement_snapshot};
+    macro_rules! tri {
+        ($e:expr) => {
+            match $e {
+                Ok(v) => v,
+                Err(e) => return Ok(Err(e)),
+            }
+        };
+    }
     let ctes = crate::core::rql::views::cte_names(stmt);
     let items = with_items(stmt);
     let refs: Vec<lock_set::RelationRef> = lock_set::relation_references(stmt)
@@ -1480,23 +1553,131 @@ async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: 
         .filter(|r| !ctes.contains(&r.name.to_ascii_lowercase()) || !names_an_item(&items, &r.name, r.span.start))
         .filter(|r| database.declared_partitions.contains(&r.name))
         .collect();
-    if refs.is_empty() {
+    // `SHOW COLUMNS FROM parent` asks about the parent itself: its name stays
+    // a name. Written out as its partitions it was "takes one table name".
+    if refs.is_empty() || crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "SHOW") {
         return Ok(Ok(Rewrite::Unchanged));
     }
+    let owner = crate::core::mvcc::owner::ensure();
+    let named: Vec<(String, TableMode)> = refs.iter().map(|r| (r.name.clone(), r.mode)).collect();
+    tri!(database.tables_for(&named, owner).await.map_err(engine));
+    let reads = reads_of(stmt);
+    let mut before: Option<Planned> = None;
+    // Where the statement's snapshot is, once taken here.
+    let mut snapshot_at: Option<usize> = None;
+    for plans in 1.. {
+        let mark = statement_snapshot::mark();
+        let settled = dp::Settled::mark(database);
+        let parents = tri!(parents_of(database, state, &refs).await);
+        if before.is_none() {
+            // A block's read of the catalogue took the statement's snapshot:
+            // it is taken below, with the locks held.
+            statement_snapshot::rewind(mark);
+        }
+        if parents.is_empty() {
+            return Ok(Ok(Rewrite::Unchanged));
+        }
+        let Some(planned) = tri!(plan(state, stmt, &refs, &parents)) else {
+            let target = refs.iter().find(|r| r.mode != TableMode::AccessShare).expect("an INSERT has a target");
+            let loaded = parents.iter().find(|l| l.parent.name.eq_ignore_ascii_case(&target.name)).expect("a target is loaded");
+            // Its source may read parents: those reads are rewritten when the
+            // statements made here run.
+            return Box::pin(route_insert(database, state, stmt, target, loaded)).await;
+        };
+        if let Some(before) = &before {
+            if before.uses == planned.uses {
+                return Ok(Ok(planned.rewrite));
+            }
+            if plans >= PLANS {
+                return Ok(Ok(planned.rewrite));
+            }
+        }
+        // Every relation it reads or writes, before the snapshot.
+        let text = match &planned.rewrite {
+            Rewrite::Text(text) => text.as_str(),
+            _ => stmt,
+        };
+        tri!(lock_statement_set(database, text).await.map_err(engine));
+        tri!(database.tables_for(&planned.uses, owner).await.map_err(engine));
+        let gone: Vec<(String, TableMode)> = planned.uses.iter().filter(|(p, _)| !database.has_table(p)).cloned().collect();
+        if !gone.is_empty() && plans < PLANS {
+            // Dropped as this was planned. Its name's lock comes when the one
+            // who dropped it is done, and the list is without it then.
+            tri!(database.lock_names(&gone, owner).await.map_err(engine));
+            if before.take().is_some() {
+                statement_snapshot::rewind(snapshot_at.unwrap_or(mark));
+            }
+            continue;
+        }
+        let widened = before.as_ref().is_some_and(|b| b.uses.iter().all(|p| planned.uses.contains(p)));
+        if widened {
+            // The partitions made since the list the snapshot was taken by,
+            // and all of that list.
+            return Ok(Ok(planned.rewrite));
+        }
+        if before.is_some() {
+            statement_snapshot::rewind(snapshot_at.unwrap_or(mark));
+        }
+        if reads != Reads::Later {
+            // A CTE's rows are written under the statement's transaction, so
+            // its snapshot is that transaction's.
+            let reader = match state.current_tx() {
+                Some(tx) => tx,
+                None if crate::core::rql::cte::has_with_clause(text) || statement_snapshot::in_write_scope() => tx.begin(),
+                None => crate::core::mvcc::transaction::FROZEN_TX,
+            };
+            let take = || Visibility::for_snapshot(database.transactions.snapshot(reader), database.transactions.clone());
+            snapshot_at = Some(statement_snapshot::mark());
+            if reads == Reads::Whole {
+                let _ = statement_snapshot::get_or_take_noting(&database.transactions, statement_snapshot::Noting::Derived, take);
+            } else {
+                *source = Some(take());
+            }
+        }
+        if settled.still(database) {
+            return Ok(Ok(planned.rewrite));
+        }
+        before = Some(planned);
+    }
+    unreachable!("the last plan is taken as it is")
+}
+
+/// The parents `refs` name, with their partitions.
+async fn parents_of(database: &Arc<Database>, state: &SessionState, refs: &[lock_set::RelationRef]) -> Result<Vec<Loaded>, Failure> {
     let mut parents: Vec<Loaded> = Vec::new();
-    for r in &refs {
+    for r in refs {
         if parents.iter().any(|l| l.parent.name.eq_ignore_ascii_case(&r.name)) {
             continue;
         }
-        match load(database, state, &r.name).await {
-            Ok(Some(loaded)) => parents.push(loaded),
-            Ok(None) => {}
-            Err(e) => return Ok(Err(e)),
-        }
+        parents.extend(load(database, state, &r.name).await?);
     }
-    if parents.is_empty() {
-        return Ok(Ok(Rewrite::Unchanged));
-    }
+    Ok(parents)
+}
+
+/// A statement written for the partitions `parents` have.
+struct Planned {
+    rewrite: Rewrite,
+    /// The partitions it reads and writes, in name order.
+    uses: Vec<(String, TableMode)>,
+}
+
+/// `stmt` for the partitions `parents` have; `None` for an `INSERT` into
+/// one, which is routed ([`route_insert`]).
+fn plan(state: &SessionState, stmt: &str, refs: &[lock_set::RelationRef], parents: &[Loaded]) -> Result<Option<Planned>, Failure> {
+    let mut uses: Vec<(String, TableMode)> = Vec::new();
+    let rewrite = plan_into(state, stmt, refs, parents, &mut uses)?;
+    uses.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    uses.dedup();
+    Ok(rewrite.map(|rewrite| Planned { rewrite, uses }))
+}
+
+fn plan_into(
+    state: &SessionState,
+    stmt: &str,
+    refs: &[lock_set::RelationRef],
+    parents: &[Loaded],
+    uses: &mut Vec<(String, TableMode)>,
+) -> Result<Option<Rewrite>, Failure> {
     // Planned here every time: never from a parse learned for the parent.
     crate::core::rql::prepared::note_rewritten();
     let of = |name: &str| parents.iter().find(|l| l.parent.name.eq_ignore_ascii_case(name));
@@ -1507,11 +1688,6 @@ async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: 
         "DELETE" => Some("DELETE"),
         _ => None,
     };
-    // `SHOW COLUMNS FROM parent` asks about the parent itself: its name stays
-    // a name. Written out as its partitions it was "takes one table name".
-    if first == "SHOW" {
-        return Ok(Ok(Rewrite::Unchanged));
-    }
     let reads_only = matches!(first.as_str(), "SELECT" | "VALUES" | "TABLE");
     let written: Vec<&lock_set::RelationRef> =
         refs.iter().filter(|r| !reads_only && r.mode != TableMode::AccessShare && of(&r.name).is_some()).collect();
@@ -1519,11 +1695,11 @@ async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: 
         ([], _) => None,
         ([one], Some(_)) if stmt[..one.span.start].matches(|c: char| c == '(').count() == 0 => Some(*one),
         _ => {
-            return Ok(Err(refuse(
+            return Err(refuse(
                 "0A000",
                 "this statement writes a partitioned table from inside another statement (a WITH query, MERGE): \
                  write it with a plain INSERT, UPDATE or DELETE",
-            )));
+            ));
         }
     };
     let single = lock_set::single_relation(stmt);
@@ -1547,7 +1723,7 @@ async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: 
     };
     // Every read of a parent, as its partitions.
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
-    for r in &refs {
+    for r in refs {
         if target.is_some_and(|t| t.span == r.span) {
             continue;
         }
@@ -1573,6 +1749,7 @@ async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: 
             None => loaded.parent.partitions.iter().collect(),
         };
         let ordered_by = in_key_order(loaded, &mut reachable);
+        uses.extend(reachable.iter().map(|p| (p.name.clone(), TableMode::AccessShare)));
         let own_alias = quote_ident(&r.name);
         let text = match reachable.as_slice() {
             // Nothing to read: the parent itself, which holds no row.
@@ -1606,7 +1783,7 @@ async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: 
                             edits.push((range.clone(), text));
                             continue;
                         }
-                        _ => return Ok(Ok(Rewrite::Text(text))),
+                        _ => return Ok(Some(Rewrite::Text(text))),
                     }
                 }
                 let pushed = narrowed.and_then(|s| {
@@ -1636,19 +1813,17 @@ async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: 
     };
     let Some(target) = target else {
         if edits.is_empty() {
-            return Ok(Ok(Rewrite::Unchanged));
+            return Ok(Some(Rewrite::Unchanged));
         }
-        return Ok(Ok(Rewrite::Text(apply(&edits))));
+        return Ok(Some(Rewrite::Text(apply(&edits))));
     };
     let loaded = of(&target.name).expect("a written parent is loaded");
     let verb = verb.expect("a target has a verb");
     if read_only(state) {
-        return Ok(Err(refuse("25006", read_only_message(verb))));
+        return Err(refuse("25006", read_only_message(verb)));
     }
     if verb == "INSERT" {
-        // Its source may read parents: those reads are rewritten when the
-        // statements made here run.
-        return Box::pin(route_insert(database, state, stmt, target, loaded)).await;
+        return Ok(None);
     }
     let moves_key = verb == "UPDATE"
         && assigned_columns(stmt).iter().any(|c| loaded.parent.keys.iter().any(|k| c.eq_ignore_ascii_case(k)));
@@ -1656,6 +1831,7 @@ async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: 
         Some(s) => loaded.parent.reachable(&constraints(loaded, &s.conjuncts)),
         None => loaded.parent.partitions.iter().collect(),
     };
+    uses.extend(reachable.iter().map(|p| (p.name.clone(), TableMode::RowExclusive)));
     let keep_name = !target.aliased && qualifies_with(stmt, &target.name, &target.span);
     let mut statements: Vec<String> = reachable
         .iter()
@@ -1689,9 +1865,9 @@ async fn rewrite_once(database: &Arc<Database>, state: &mut SessionState, stmt: 
             ));
             statements.push(format!("DELETE FROM {} WHERE {stray}", quote_ident(&p.name)));
         }
-        return Ok(Ok(Rewrite::Many { statements, verb, counted }));
+        return Ok(Some(Rewrite::Many { statements, verb, counted }));
     }
-    Ok(Ok(match statements.len() {
+    Ok(Some(match statements.len() {
         // No partition can hold such a row: the parent, which holds none,
         // answers with its count of zero and its RETURNING's columns.
         0 if edits.is_empty() => Rewrite::Unchanged,
@@ -1893,6 +2069,7 @@ pub(super) struct Routes {
 
 impl Routes {
     pub(super) async fn load(database: &Arc<Database>, state: &SessionState, table: &str) -> Option<Routes> {
+        lock_parent(database, table, TableMode::RowExclusive).await.ok()?;
         load(database, state, table).await.ok().flatten().map(|loaded| Routes { loaded })
     }
 

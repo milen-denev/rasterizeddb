@@ -12488,8 +12488,6 @@ async fn execute_lock_table(
     statement: crate::core::rql::row_lock::LockTable,
     tx: TxId,
 ) -> Vec<u8> {
-    use crate::core::mvcc::table_locks::{Request, WaitRole};
-
     // PostgreSQL refuses this outside a transaction block, because the lock
     // would be released the instant the statement ended and the caller would be
     // left believing it held one. Same answer here, and for the same reason.
@@ -12505,29 +12503,62 @@ async fn execute_lock_table(
         if !database.has_table(name) && !database.is_partitioned(name) {
             return ddl_error(&format!("relation '{}' does not exist", name));
         }
-        let key = database.lock_key(name);
-        let locks = database.row_locks.table_locks();
-        if statement.nowait {
-            if !locks.try_acquire(owner.owner, &key, mode) {
-                return ddl_error(&format!("could not obtain lock on relation \"{}\"", name));
-            }
+        if let Err(e) = take_named_lock(database, owner, name, mode, statement.nowait).await {
+            return ddl_error(&e);
+        }
+        // A parent made with PARTITION BY RANGE or LIST, with its partitions
+        // (`rql::declared_partitions`), as PostgreSQL locks them: after it, as
+        // every statement on it takes them. Those there are now, and this
+        // transaction's own.
+        if !database.declared_partitions.contains(name) {
             continue;
         }
-        let wait = match locks.request(owner.owner, &key, mode, WaitRole::Other) {
-            Request::Granted => continue,
-            Request::Queued(wait) => wait,
-        };
-        let timeout = crate::core::cancel::lock_timeout();
-        let cancelled = || crate::core::cancel::tripped().is_some();
-        if let Err(e) = locks
-            .wait_for(&wait, timeout, &cancelled, &|o| database.row_locks.table_deadlock_check(o))
-            .await
-        {
-            return ddl_error(&crate::core::database::table_for::lock_error_message(e, &key, mode));
+        let mut partitions = Vec::new();
+        for reader in [None, Some(tx)] {
+            match crate::core::rql::declared_partitions::partition_names(database, name, reader).await {
+                Ok(names) => partitions.extend(names),
+                Err(e) => return ddl_error(&e),
+            }
+        }
+        partitions.sort_unstable();
+        partitions.dedup();
+        for partition in partitions.iter().filter(|p| database.has_table(p)) {
+            if let Err(e) = take_named_lock(database, owner, partition, mode, statement.nowait).await {
+                return ddl_error(&e);
+            }
         }
     }
 
     ddl_ok(0)
+}
+
+/// One table's lock for `LOCK TABLE`, waited for unless `nowait`.
+async fn take_named_lock(
+    database: &Database,
+    owner: crate::core::mvcc::owner::StatementOwner,
+    name: &str,
+    mode: TableMode,
+    nowait: bool,
+) -> Result<(), String> {
+    use crate::core::mvcc::table_locks::{Request, WaitRole};
+    let key = database.lock_key(name);
+    let locks = database.row_locks.table_locks();
+    if nowait {
+        return match locks.try_acquire(owner.owner, &key, mode) {
+            true => Ok(()),
+            false => Err(format!("could not obtain lock on relation \"{}\"", name)),
+        };
+    }
+    let wait = match locks.request(owner.owner, &key, mode, WaitRole::Other) {
+        Request::Granted => return Ok(()),
+        Request::Queued(wait) => wait,
+    };
+    let timeout = crate::core::cancel::lock_timeout();
+    let cancelled = || crate::core::cancel::tripped().is_some();
+    locks
+        .wait_for(&wait, timeout, &cancelled, &|o| database.row_locks.table_deadlock_check(o))
+        .await
+        .map_err(|e| crate::core::database::table_for::lock_error_message(e, &key, mode))
 }
 
 /// A ledger statement (`ledger_hooks::is_ledger_statement`): the special
@@ -14976,7 +15007,7 @@ async fn insert_from_select(
         );
     }
 
-    let rows = match run_subquery(select_sql, database, tx).await {
+    let rows = match crate::core::rql::statement_snapshot::of_source(run_subquery(select_sql, database, tx)).await {
         Ok(rows) => rows,
         Err(e) => {
             error!("INSERT … SELECT: {}", e);

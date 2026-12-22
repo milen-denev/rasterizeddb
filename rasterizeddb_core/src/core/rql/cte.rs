@@ -3197,9 +3197,10 @@ pub(crate) async fn create_table_as(
     let query = unparenthesised.as_ref();
     let distinct_on = crate::core::rql::distinct_on::rewrite_statement(query);
     let query = distinct_on.as_deref().unwrap_or(query);
-    let materialized = materialize(query, database, tx).await?;
+    use crate::core::rql::statement_snapshot::of_source;
+    let materialized = of_source(Box::pin(materialize(query, database, tx))).await?;
     let after_cte = materialized.as_ref().map(|m| m.rewritten.as_str()).unwrap_or(query);
-    let derived = match Box::pin(materialize_derived(after_cte, database, tx)).await {
+    let derived = match of_source(Box::pin(materialize_derived(after_cte, database, tx))).await {
         Ok(d) => d,
         Err(e) => {
             if let Some(m) = &materialized {
@@ -3242,7 +3243,7 @@ async fn build_table_as(
     }
     // The query's own error, as it would be on its own: not the subquery
     // runner's prefix.
-    let (rows, scales) = crate::core::rql::executor::run_query_rows_scaled(query, database, tx)
+    let (rows, scales) = crate::core::rql::statement_snapshot::of_source(crate::core::rql::executor::run_query_rows_scaled(query, database, tx))
         .await
         .map_err(|e| e.strip_prefix("subquery failed: ").map(str::to_string).unwrap_or(e))?;
     let labels = result_labels(query, database)

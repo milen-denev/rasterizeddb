@@ -115,6 +115,8 @@ mod debezium_queries_tests;
 mod derived_pushdown_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_tests;
+#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+mod partition_concurrency_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod wide_numeric_tests;
 #[cfg(test)]
@@ -2973,9 +2975,29 @@ where
 struct OwnedStatementTx<'a> {
     database: &'a Arc<Database>,
     tx: Option<TxId>,
+    /// Given up after `tx` has ended (a field's drop follows the guard's).
+    alias: Option<crate::core::mvcc::row_locks::AliasGuard<'a>>,
 }
 
 impl OwnedStatementTx<'_> {
+    /// The statement's transaction, begun the first time it is asked for:
+    /// its owner O, or one that acts for O when O's was taken.
+    fn begin(&mut self) -> TxId {
+        if let Some(tx) = self.tx {
+            return tx;
+        }
+        let tx = match crate::core::mvcc::owner::adopt_transaction() {
+            Some(o) => o,
+            None => {
+                let tx = self.database.transactions.begin_autocommit();
+                self.alias = crate::core::mvcc::owner::ensure().map(|o| self.database.row_locks.owner_alias(tx, o.owner));
+                tx
+            }
+        };
+        self.tx = Some(tx);
+        tx
+    }
+
     /// The statement closes the transaction itself from here on.
     fn disarm(&mut self) {
         self.tx = None;
@@ -3502,6 +3524,9 @@ struct SessionState {
     /// for the parent itself: not carried to the partitions again, and not
     /// asked for the privilege the statement it stands for was asked for.
     partition_internal: bool,
+    /// The parent of the partition this session makes is locked by the
+    /// statement it makes it for (`declared_partition_statements::analytics`).
+    parent_held: bool,
     /// Partitions made beside this session's transaction for its rows
     /// (`declared_partition_statements::analytics`).
     analytics_made: declared_partition_statements::analytics::Made,
@@ -4009,6 +4034,7 @@ impl SessionState {
             statement_sqlstate: None,
             view_internal: false,
             partition_internal: false,
+            parent_held: false,
             analytics_made: Default::default(),
             system_catalog: false,
             system_statement: false,
@@ -9137,8 +9163,13 @@ where
     // locks (see `ReplyHold`): held on the signal, drained below once the
     // signal's scope, and with it the owner's, has ended.
     let holds_reply = state.transaction.is_none();
+    // A statement run for another (a partition made for a row): it stops
+    // with that one, which stays the session's running statement.
+    let outer = crate::core::cancel::current();
+    let nested = outer.is_some() && INTERNAL_RUN.try_with(|_| ()).is_ok();
     let cancel = {
         let mut base = crate::core::cancel::StatementCancel::new(deadline)
+            .within(outer)
             .with_lock_timeout(state.lock_timeout_ms.unwrap_or(0))
             .with_reserved(state.text_room);
         if let Some(bytes) = state.statement_memory {
@@ -9165,12 +9196,16 @@ where
     // slot still holds this statement, so a cancel that arrives late trips a
     // signal no one reads instead of stopping the next statement. Set here,
     // above the query-stats paths, for the reason the scope below is.
-    let _published = SESSION_CANCEL
-        .try_with(|session| {
-            session.statement_started(stmt);
-            session.publish(cancel.clone())
+    let _published = (!nested)
+        .then(|| {
+            SESSION_CANCEL
+                .try_with(|session| {
+                    session.statement_started(stmt);
+                    session.publish(cancel.clone())
+                })
+                .ok()
         })
-        .ok();
+        .flatten();
 
     // The statement is **not** dropped when the client goes: it is asked to
     // stop, and unwinds through the ordinary scan-error path. Dropping it would
@@ -10835,6 +10870,33 @@ where
     }
 }
 
+/// [`execute_single_statement`] for a statement another one runs or names
+/// (a routed `INSERT`'s query, a view's fill, an `EXECUTE`'s): in a database
+/// with partitioned tables a read among them is one snapshot's, as
+/// [`run_statement_plain`] runs a client's, so a parent's partitions are
+/// read as they were at one moment.
+async fn execute_inner_statement<S>(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stream: &mut S,
+    stmt: &str,
+    result_formats: &[i16],
+    omit_description: bool,
+) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    use crate::core::rql::statement_snapshot;
+    let run = Box::pin(execute_single_statement(database, state, stream, stmt, result_formats, omit_description));
+    if database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
+        && !statement_snapshot::in_scope()
+        && statement_snapshot::is_read_only(stmt)
+    {
+        return statement_snapshot::scope(run).await;
+    }
+    run.await
+}
+
 /// How many times the wire runs a CTE- or derived-table-fed write that
 /// ends in a write conflict (`run_statement`), its reads taken afresh each
 /// time; the last attempt's conflict is reported.
@@ -12305,12 +12367,19 @@ where
     // A partitioned parent (`rql::declared_partitions`), after the views: a
     // view may read one. A read becomes the partitions its WHERE can reach,
     // a write is routed to them.
+    //
+    // The statement's transaction, when it has one of its own (below): the
+    // rewrite may take the statement's snapshot, which is taken for it.
+    let mut owned_tx = OwnedStatementTx { database, tx: None, alias: None };
+    // What an `INSERT … SELECT` or a `CREATE TABLE … AS` that reads a parent
+    // reads it under.
+    let mut source = None;
     let partition_text;
     let stmt = if database.has_table(crate::core::rql::declared_partitions::PART_TABLE)
         && crate::core::rql::declared_partitions::may_name_a_parent(database, stmt).await
     {
         use declared_partition_statements::Rewrite;
-        match Box::pin(declared_partition_statements::rewrite(database, state, stmt)).await? {
+        match Box::pin(declared_partition_statements::rewrite(database, state, stmt, &mut owned_tx, &mut source)).await? {
             Ok(Rewrite::Unchanged) => stmt,
             Ok(Rewrite::Text(text)) => {
                 // The partition is named by this execution's key: the next
@@ -12433,7 +12502,6 @@ where
     // second owner beside it: its CTE bodies and the outer statement hold
     // their locks as O. Should O already have been begun as a plain owner, a
     // transaction of its own acts for it through an alias instead.
-    let mut _cte_alias: Option<crate::core::mvcc::row_locks::AliasGuard<'_>> = None;
     let cte_tx = match state.current_tx() {
         Some(tx) => Some((tx, false)),
         // A derived table read at the wire too: its rows and the write are
@@ -12441,26 +12509,14 @@ where
         None if crate::core::rql::cte::has_with_clause(stmt)
             || crate::core::rql::statement_snapshot::is_write_read_at_the_wire(stmt) =>
         {
-            let tx = match crate::core::mvcc::owner::adopt_transaction() {
-                Some(o) => o,
-                None => {
-                    let tx = database.transactions.begin_autocommit();
-                    _cte_alias = crate::core::mvcc::owner::ensure()
-                        .map(|o| database.row_locks.owner_alias(tx, o.owner));
-                    tx
-                }
-            };
-            Some((tx, true))
+            Some((owned_tx.begin(), true))
         }
-        None => None,
+        // Begun for the snapshot, for what no longer reads as a WITH.
+        None => owned_tx.tx.map(|tx| (tx, true)),
     };
     let effective_tx = cte_tx
         .map(|(tx, _)| tx)
         .unwrap_or(crate::core::mvcc::transaction::FROZEN_TX);
-    let mut owned_tx = OwnedStatementTx {
-        database,
-        tx: cte_tx.and_then(|(tx, owned)| owned.then_some(tx)),
-    };
 
     // A unique index is a constraint; rewritten into the ALTER TABLE the engine
     // enforces before anything else looks at the statement. It is still tagged
@@ -12805,8 +12861,8 @@ where
         }
     }
 
-    let materialized = match crate::core::rql::cte::materialize(stmt, database, effective_tx).await
-    {
+    let source_read = crate::core::rql::cte::materialize(stmt, database, effective_tx);
+    let materialized = match crate::core::rql::statement_snapshot::under(source.clone(), source_read).await {
         Ok(m) => m,
         Err(e) => {
             if let Some(c) = &catalog {
@@ -12827,8 +12883,9 @@ where
     // the same way a CTE does, and for the same reason: the scan reads one
     // relation at a time. Run after the CTE rewrite so a derived table inside a
     // CTE body is handled too.
+    let source_read = crate::core::rql::cte::materialize_derived(after_cte, database, effective_tx);
     let derived =
-        match crate::core::rql::cte::materialize_derived(after_cte, database, effective_tx).await {
+        match crate::core::rql::statement_snapshot::under(source.clone(), source_read).await {
             Ok(d) => d,
             Err(e) => {
                 if let Some(m) = &materialized {
@@ -12862,7 +12919,7 @@ where
     }
     // One parse memo per statement: its describe, its scales and its run
     // read the same SELECT (`lexer_query::parse_memo_scope`).
-    let result = Box::pin(crate::core::rql::lexer_query::parse_memo_scope(execute_single_statement_inner(
+    let ran = Box::pin(crate::core::rql::lexer_query::parse_memo_scope(execute_single_statement_inner(
         database,
         state,
         stream,
@@ -12870,8 +12927,8 @@ where
         result_formats,
         omit_description,
         unique_index,
-    )))
-    .await;
+    )));
+    let result = crate::core::rql::statement_snapshot::with_source(source, ran).await;
 
     state.statement_tx = restore_tx;
 
@@ -17220,7 +17277,7 @@ where
                 Ok(text) => text,
                 Err((code, message)) => return fail_statement(state, stream, code, &message).await,
             };
-            let ran = Box::pin(execute_single_statement(database, state, stream, &text, result_formats, omit_description)).await;
+            let ran = Box::pin(execute_inner_statement(database, state, stream, &text, result_formats, omit_description)).await;
             // A prepared schema change is the branch log's as its bound text.
             if ran.is_ok() && !state.statement_failed && schema_verb(&text) {
                 state.branch_ddl.push(text);

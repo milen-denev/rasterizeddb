@@ -2900,12 +2900,17 @@ impl<S: StorageIO> Table<S> {
         let Some(manager) = versions.as_ref() else {
             return Visibility::All;
         };
-        let noting = if self.schema.name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX) {
-            crate::core::rql::statement_snapshot::Noting::Derived
-        } else {
-            crate::core::rql::statement_snapshot::Noting::Table(&self.max_writer)
-        };
+        if self.schema.name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX) {
+            return crate::core::rql::statement_snapshot::get_or_take_derived(manager, tx, || self.visibility_for(tx));
+        }
+        let noting = crate::core::rql::statement_snapshot::Noting::Table(&self.max_writer);
         crate::core::rql::statement_snapshot::get_or_take_noting(manager, noting, || self.visibility_for(tx))
+    }
+
+    /// The highest transaction id that ever wrote this table (since it was
+    /// opened): a snapshot whose `xmin` is above it sees every write there is.
+    pub(crate) fn last_writer(&self) -> TxId {
+        self.max_writer.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// The snapshot a write's statement already read under, when it read

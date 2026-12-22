@@ -108,7 +108,7 @@ pub(super) async fn query_in(
     let was_capturing = std::mem::replace(&mut state.native_capture, false);
     let kept_result = state.native_result.take();
     let ran =
-        internal_run(Box::pin(execute_single_statement(database, state, &mut sink, sql, result_formats, false))).await;
+        internal_run(Box::pin(execute_inner_statement(database, state, &mut sink, sql, result_formats, false))).await;
     state.native_capture = was_capturing;
     state.native_result = kept_result;
     state.view_internal = was_internal;
@@ -1506,7 +1506,7 @@ where
     // One transaction for all of it.
     let own_block = state.transaction.is_none();
     if own_block {
-        if let Err(e) = super::view_statements::run_internal(database, state, "BEGIN").await? {
+        if let Err(e) = super::view_statements::open_own_block(database, state).await? {
             return send_error_response(stream, sqlstate_for(&e), &e).await;
         }
     }

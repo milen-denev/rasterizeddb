@@ -23,6 +23,10 @@ pub(super) type Boxed<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output 
 pub(super) struct Own {
     database: Arc<Database>,
     pub(super) state: SessionState,
+    /// Its statements lock under owners of their own, not under the owner
+    /// of the statement it is run in (`owner::apart`): what they lock goes
+    /// at its COMMIT. For what asks for nothing that statement holds.
+    apart: bool,
 }
 
 impl Own {
@@ -36,7 +40,7 @@ impl Own {
         );
         state.system_catalog = true;
         state.lock_timeout_ms = Some(WAIT_MS);
-        Own { database: database.clone(), state }
+        Own { database: database.clone(), state, apart: false }
     }
 
     /// Named, not `async`: a statement makes a partition by running one, and
@@ -49,7 +53,11 @@ impl Own {
         self.state.message_us = crate::core::statement_clock::wall_us();
         self.state.error_in_batch = false;
         let mut sink = std::io::Cursor::new(Vec::<u8>::new());
-        let ran = internal_run(Box::pin(execute_recorded(&self.database, &mut self.state, &mut sink, sql, &[], true, None))).await;
+        let statement = Box::pin(execute_recorded(&self.database, &mut self.state, &mut sink, sql, &[], true, None));
+        let ran = match self.apart {
+            true => internal_run(crate::core::mvcc::owner::apart(statement)).await,
+            false => internal_run(statement).await,
+        };
         let failed = std::mem::replace(&mut self.state.statement_failed, false);
         ran.map_err(|e| engine(e.to_string()))?;
         if failed {
@@ -68,16 +76,41 @@ impl Own {
 
     pub(super) async fn rollback(&mut self) {
         if self.state.transaction.is_some() {
-            let _ = self.run("ROLLBACK").await;
+            // Whatever stopped the statement it ran for does not stop this.
+            let signal = crate::core::cancel::StatementCancel::disabled();
+            let _ = crate::core::cancel::STATEMENT_CANCEL.scope(signal, self.run("ROLLBACK")).await;
         }
     }
 }
 
-/// One maker of partitions at a time for each table.
+/// One maker of a rollup store's rows at a time.
 pub(super) fn making(database: u64, table: &str) -> StdArc<tokio::sync::Mutex<()>> {
     type Made = HashMap<(u64, String), StdArc<tokio::sync::Mutex<()>>>;
     static MAKING: LazyLock<std::sync::Mutex<Made>> = LazyLock::new(Default::default);
     MAKING.lock().unwrap_or_else(|e| e.into_inner()).entry((database, table.to_ascii_lowercase())).or_default().clone()
+}
+
+/// A statement's turn to make partitions of a table, given back when dropped.
+struct Turn {
+    database: Arc<Database>,
+    held: Option<(LockOwner, String)>,
+}
+
+impl Turn {
+    async fn take(database: &Arc<Database>, table: &str) -> Result<Turn, String> {
+        let owner = crate::core::mvcc::owner::ensure();
+        let name = format!("__rdb_making:{}", table.to_ascii_lowercase());
+        database.lock_table(&name, owner, TableMode::AccessExclusive).await?;
+        Ok(Turn { database: database.clone(), held: owner.map(|o| (o.owner, database.lock_key(&name).into_owned())) })
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        if let Some((owner, name)) = &self.held {
+            self.database.row_locks.table_locks().release_mode(*owner, name, TableMode::AccessExclusive);
+        }
+    }
 }
 
 /// The role a partition of `table` belongs to: the table's owner.
@@ -231,13 +264,26 @@ async fn make_them(
     let key_kind = move |key: &str| field(&fields, key).and_then(Kind::of);
     let owner = owner_of(database, state, &name).await;
     let root = state.transaction.as_ref().map(|t| t.id);
-    let held_by_us = root.and_then(LockOwner::block).is_some_and(|owner| {
-        database.row_locks.table_locks().holds(owner, &name).conflicts_with(TableMode::RowExclusive)
+    let held_by_us = crate::core::mvcc::owner::ensure().is_some_and(|o| {
+        database.row_locks.table_locks().holds(o.owner, &database.lock_key(&name)).conflicts_with(TableMode::RowExclusive)
     });
+    // Kept to the statement's or its block's end: no one alters the table,
+    // or has it locked, while its partition is made.
+    if let Err(e) = lock_parent(database, &name, TableMode::RowExclusive).await {
+        return Ok(Err(e));
+    }
     if !held_by_us {
-        let turn = making(database.id, &name);
-        let _turn = turn.lock().await;
+        // One maker of partitions at a time for each table: a lock of the
+        // lock manager's, so a wait for it is ended by a timeout, a cancel
+        // or the deadlock check, as any other is.
+        let turn = Turn::take(database, &name).await;
+        let _turn = match turn {
+            Ok(turn) => turn,
+            Err(e) => return Ok(Err(engine(e))),
+        };
         let mut own = Own::new(database, &owner);
+        own.apart = true;
+        own.state.parent_held = true;
         if root.is_none() {
             own.state.lock_timeout_ms = state.lock_timeout_ms;
         }
@@ -264,7 +310,8 @@ async fn make_them(
             // changed it.
             Ok(None) if root.is_some() => {}
             Ok(None) => return Ok(Err(refuse("40001", format!("the analytics table \"{name}\" changed while a row was written to it")))),
-            Err((code, _)) if code == "55P03" && root.is_some() => {}
+            // Something this block holds, or a cycle through it, is in the way.
+            Err((code, _)) if matches!(code.as_str(), "55P03" | "40P01") && root.is_some() => {}
             Err(e) => return Ok(Err(e)),
         }
     }
@@ -332,9 +379,17 @@ async fn make_beside(
         return Ok(None);
     }
     own.run("BEGIN").await?;
-    // An ALTER of the table waits, or is waited for: a partition is never
-    // made from a recipe that is being changed.
-    own.run(&format!("LOCK TABLE {} IN ROW EXCLUSIVE MODE", quote_ident(name))).await?;
+    // The statement waits for that block until it ends, in the wait-for
+    // graph too: whatever the block waits for, and that waits for the
+    // statement, is a cycle.
+    let waiter = crate::core::mvcc::owner::ensure().map(|o| o.owner.id());
+    let _edge = waiter.zip(own.state.transaction.as_ref().map(|t| t.id)).map(|(waiter, made_in)| {
+        database.row_locks.set_waiting(waiter, &[made_in]);
+        database.row_locks.waiting_guard(waiter)
+    });
+    // The statement holds ROW EXCLUSIVE on the table (`lock_parent`), so its
+    // recipe is not changed under this. Not asked for again here: behind an
+    // ACCESS EXCLUSIVE that waits for the statement, it would never come.
     let Some(mut parent) = dp::load(database, name, key_kind, None).await.map_err(engine)?.filter(same) else {
         return Ok(None);
     };

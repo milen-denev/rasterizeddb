@@ -715,6 +715,12 @@ impl Database {
     /// it too) then leaves the table as it was; dropped at once, a rolled-back
     /// drop destroyed the table and its rows.
     pub(crate) async fn block_drop_defer(&self, root: TxId, drops: Vec<(String, String)>) -> Result<(), String> {
+        // All of them at once, in the order every statement takes them: a
+        // partitioned parent is dropped after its partitions and locked
+        // before them.
+        let exclusive = crate::core::mvcc::table_locks::TableMode::AccessExclusive;
+        let set: Vec<_> = drops.iter().map(|(table, _)| (table.clone(), exclusive)).collect();
+        self.lock_names(&set, crate::core::mvcc::owner::current()).await?;
         for (table, _) in &drops {
             self.relation_for(
                 table,
