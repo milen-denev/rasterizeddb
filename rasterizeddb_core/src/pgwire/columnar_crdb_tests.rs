@@ -3,8 +3,39 @@
 //! transaction that is prepared, a node that stops.
 
 use super::columnar_settle_tests::{failed, one, paused, tag, two_nodes, until};
-use super::owner_tests::{ok, session};
+use super::owner_tests::{Session, ok, session};
 use super::*;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+/// What `sql` is answered with: each `CopyData` as it came, and the tag or
+/// the error.
+async fn copied(db: &Arc<Database>, s: &mut Session, sql: &str) -> (Vec<u8>, Result<String, String>) {
+    Box::pin(execute_recorded(db, &mut s.state, &mut s.server, sql, &[], false, None)).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let mut data = Vec::new();
+    loop {
+        let kind = s.client.read_u8().await.unwrap();
+        let len = s.client.read_i32().await.unwrap() as usize;
+        let mut body = vec![0u8; len - 4];
+        s.client.read_exact(&mut body).await.unwrap();
+        match kind {
+            b'd' => data.extend_from_slice(&body),
+            b'C' => return (data, Ok(String::from_utf8_lossy(&body).trim_end_matches('\0').to_string())),
+            b'E' => return (data, Err(String::from_utf8_lossy(&body).to_string())),
+            _ => {}
+        }
+    }
+}
+
+/// `COPY table FROM STDIN (FORMAT crdb)` of `file`.
+async fn copy_in(db: &Arc<Database>, s: &mut Session, table: &str, file: &[u8]) -> Result<String, String> {
+    // (What the client sends waits in the pipe until it is read.)
+    s.client.write_u8(b'd').await.unwrap();
+    s.client.write_i32(file.len() as i32 + 4).await.unwrap();
+    s.client.write_all(file).await.unwrap();
+    s.client.write_u8(b'c').await.unwrap();
+    s.client.write_i32(4).await.unwrap();
+    copied(db, s, &format!("COPY {table} FROM STDIN (FORMAT crdb)")).await.1
+}
 
 /// The two nodes have heard all the other sent: each writes a row and waits
 /// for the other's. (A table to each: a write to one both write may be
@@ -178,4 +209,108 @@ async fn once_knows_a_file_that_was_taken_without_it() {
     ok(&db, &mut s, "CREATE TABLE narrow (id BIGINT NOT NULL, need INT NOT NULL)").await;
     assert!(failed(&db, &mut s, "IMPORT CRDB INTO narrow FROM pieces ONCE").await.contains("23502"));
     assert_eq!(tag(&db, &mut s, "IMPORT CRDB INTO narrow FROM pieces ONCE SET (need = 1)").await, "IMPORT 5");
+}
+
+/// Rows went into a column-only table past its constraints and triggers,
+/// and into a partition past its bound: `INSERT` and `COPY` of the same
+/// rows are refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_files_rows_are_checked_as_an_inserts_are() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE DOMAIN pos AS INT CHECK (VALUE > 5)",
+        "CREATE DOMAIN any_int AS INT",
+        "CREATE TABLE low (a INT, b TEXT) USING column_only",
+        "INSERT INTO low SELECT i, 'x' FROM generate_series(4, 6) i",
+        "EXPORT CRDB FROM low INTO low_pieces",
+        "CREATE TABLE high (a INT, b TEXT) USING column_only",
+        "INSERT INTO high SELECT i, 'x' FROM generate_series(6, 8) i",
+        "EXPORT CRDB FROM high INTO high_pieces",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    let (low, _) = copied(&db, &mut s, "COPY low TO STDOUT (FORMAT crdb)").await;
+    let (high, _) = copied(&db, &mut s, "COPY high TO STDOUT (FORMAT crdb)").await;
+    for (at, (column, refused)) in [("INT CHECK (a > 5)", true), ("pos", true), ("any_int", false)].into_iter().enumerate() {
+        let t = format!("ct{at}");
+        ok(&db, &mut s, &format!("CREATE TABLE {t} (a {column}, b TEXT) USING column_only")).await;
+        // Into an empty table, one with rows in its row files, and one with
+        // rows in row groups too.
+        for before in ["", "INSERT", "groups"] {
+            match before {
+                "INSERT" => _ = ok(&db, &mut s, &format!("INSERT INTO {t} VALUES (9, 'y')")).await,
+                "groups" => _ = super::declared_partition_statements::analytics::move_waiting(&db, &t).await.unwrap(),
+                _ => {}
+            }
+            let count = format!("SELECT count(*) FROM {t}");
+            let had: u64 = one(&db, &mut s, &count).await.parse().unwrap();
+            if refused {
+                assert!(failed(&db, &mut s, &format!("IMPORT CRDB INTO {t} FROM low_pieces")).await.contains("23514"), "{t}");
+                assert!(copy_in(&db, &mut s, &t, &low).await.expect_err("a bad row").contains("23514"), "{t}");
+                assert_eq!(one(&db, &mut s, &count).await, had.to_string(), "{t}: rows of a refused file");
+            }
+            assert_eq!(tag(&db, &mut s, &format!("IMPORT CRDB INTO {t} FROM high_pieces")).await, "IMPORT 3");
+            assert_eq!(copy_in(&db, &mut s, &t, &high).await.as_deref(), Ok("COPY 3"), "{t}");
+            assert_eq!(one(&db, &mut s, &count).await, (had + 6).to_string(), "{t}");
+        }
+    }
+    // A trigger sees each row, of a drain too where it is one of a statement.
+    for sql in [
+        "CREATE TABLE seen (what TEXT)",
+        "CREATE FUNCTION see() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO seen (what) VALUES (TG_OP); RETURN NEW; END $$",
+        "CREATE FUNCTION saw() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN INSERT INTO seen (what) VALUES (TG_OP); RETURN NULL; END $$",
+        "CREATE TABLE tt (a INT, b TEXT) USING column_only",
+        "CREATE TRIGGER each_row AFTER INSERT ON tt FOR EACH ROW EXECUTE FUNCTION see()",
+        "CREATE TRIGGER each_statement AFTER DELETE ON tt FOR EACH STATEMENT EXECUTE FUNCTION saw()",
+        "IMPORT CRDB INTO tt FROM low_pieces",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM seen WHERE what = 'INSERT'").await, "3");
+    assert_eq!(tag(&db, &mut s, "EXPORT CRDB FROM tt INTO tt_pieces DRAIN").await, "EXPORT 3");
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM seen WHERE what = 'DELETE'").await, "1");
+    assert_eq!(one(&db, &mut s, "SELECT count(*) FROM tt").await, "0");
+}
+
+/// A file whose rows are another partition's.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_stays_within_the_partition_it_goes_into() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE src (ts DATE, k INT) USING column_only",
+        "INSERT INTO src VALUES ('2026-01-05', 1), ('2026-03-01', 2)",
+        "EXPORT CRDB FROM src INTO pieces",
+        "CREATE TABLE one_day (k INT) USING column_only",
+        "INSERT INTO one_day VALUES (7)",
+        "EXPORT CRDB FROM one_day INTO day_pieces",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for column_only in [false, true] {
+        for sql in [
+            "DROP TABLE IF EXISTS pb",
+            "CREATE TABLE pb (ts DATE, k INT) PARTITION BY RANGE (ts)",
+            "CREATE TABLE pb_1 PARTITION OF pb FOR VALUES FROM ('2026-01-01') TO ('2026-02-01')",
+            "CREATE TABLE pb_3 PARTITION OF pb FOR VALUES FROM ('2026-03-01') TO ('2026-04-01')",
+        ] {
+            ok(&db, &mut s, sql).await;
+        }
+        for part in ["pb_1", "pb_3"] {
+            if column_only {
+                ok(&db, &mut s, &format!("ALTER TABLE {part} SET ACCESS METHOD column_only")).await;
+            }
+            let e = failed(&db, &mut s, &format!("IMPORT CRDB INTO {part} FROM pieces")).await;
+            assert!(e.contains("23514") && e.contains("violates partition constraint"), "{part}, {column_only}: {e}");
+        }
+        assert_eq!(one(&db, &mut s, "SELECT count(*) FROM pb").await, "0");
+        // The column the partition is by, given to every row or to none.
+        assert!(failed(&db, &mut s, "IMPORT CRDB INTO pb_1 FROM day_pieces SET (ts = '2026-02-01')").await.contains("23514"));
+        assert!(failed(&db, &mut s, "IMPORT CRDB INTO pb_1 FROM day_pieces").await.contains("23514"));
+        assert_eq!(tag(&db, &mut s, "IMPORT CRDB INTO pb_1 FROM day_pieces SET (ts = '2026-01-31')").await, "IMPORT 1");
+        assert_eq!(tag(&db, &mut s, "IMPORT CRDB INTO pb FROM pieces").await, "IMPORT 2");
+        assert_eq!(one(&db, &mut s, "SELECT count(*) FROM pb_1").await, "2");
+        assert_eq!(one(&db, &mut s, "SELECT count(*) FROM pb WHERE ts >= DATE '2026-03-01'").await, "1");
+    }
 }

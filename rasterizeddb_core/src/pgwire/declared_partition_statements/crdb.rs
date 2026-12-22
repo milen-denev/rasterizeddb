@@ -745,8 +745,9 @@ async fn export(
     let Some(view) = database.schema_view(table) else { return Ok(Err(no_table(table))) };
     let schema = view.schema().clone();
     drop(view);
-    // (Sent on, a drain is the `DELETE` the other nodes are sent.)
-    let direct = !parent && schema.special.is_column_only() && !(drain && sent_on(database));
+    // (Sent on, a drain is the `DELETE` the other nodes are sent; and it is
+    // one where a trigger waits for it.)
+    let direct = !parent && schema.special.is_column_only() && !(drain && (sent_on(database) || has_triggers(database, table).await));
     let create = format!("CREATE TABLE {} (seq INTEGER PRIMARY KEY, piece BYTEA NOT NULL)", quote_ident(pieces));
     tri!(run_own(database, state, pieces, &create, true).await?);
     if !state.own_tables.iter().any(|t| t == pieces) {
@@ -872,6 +873,62 @@ async fn export(
     Ok(Ok(format!("EXPORT {rows}")))
 }
 
+/// Whether `table` may have triggers. (They are kept by the name in lower
+/// case, and a quoted name may be written otherwise.)
+async fn has_triggers(database: &Arc<Database>, table: &str) -> bool {
+    use crate::core::rql::triggers::may_have_triggers;
+    may_have_triggers(database, table).await || may_have_triggers(database, &table.to_ascii_lowercase()).await
+}
+
+/// Whether rows may be added to column-only `table` as row groups: no
+/// constraint, no trigger and no partition's bound has a say about one. An
+/// `INSERT` asks them, and groups added as they are ask nothing.
+pub(crate) async fn takes_groups(database: &Arc<Database>, tx: Option<TxId>, table: &str, schema: &TableSchema) -> Result<bool, String> {
+    // (A column of a domain with no check has a `CHECK (TRUE)`.)
+    let checked = schema.checks.iter().any(|c| !c.is_deleted && !c.expression.trim().eq_ignore_ascii_case("TRUE"));
+    if checked || has_triggers(database, table).await {
+        return Ok(false);
+    }
+    Ok(dp::parent_of(database, table, tx).await?.is_none())
+}
+
+/// What the rows of a file that goes into partition `table` have to meet:
+/// the partition's bound, over the file's columns and the values `set`
+/// gives. `None` for a table that is no partition.
+async fn bound_on(
+    database: &Arc<Database>,
+    state: &SessionState,
+    tx: TxId,
+    table: &str,
+    header: &crdb::Header,
+    set: &[(String, String)],
+    has_default: &(dyn Fn(&str) -> bool + Sync),
+) -> Result<Option<String>, Failure> {
+    let Some(parent) = dp::parent_of(database, table, Some(tx)).await.map_err(engine)? else { return Ok(None) };
+    let Some(loaded) = load(database, state, &parent).await? else { return Ok(None) };
+    let Some(partition) = loaded.parent.partitions.iter().find(|p| p.name.eq_ignore_ascii_case(table)) else { return Ok(None) };
+    let mut keys = Vec::with_capacity(loaded.parent.keys.len());
+    for (key, cast) in loaded.parent.keys.iter().zip(&loaded.casts) {
+        let value = if let Some((_, value)) = set.iter().find(|(c, _)| c.eq_ignore_ascii_case(key)) {
+            value.clone()
+        } else if let Some(c) = header.columns.iter().find(|c| c.name.eq_ignore_ascii_case(key)) {
+            quote_ident(&c.name)
+        } else if has_default(key) {
+            return Err(refuse(
+                "0A000",
+                format!("the file has no column \"{key}\", which places a row in a partition, and its default is not known before the row is stored: import it into \"{parent}\""),
+            ));
+        } else {
+            "NULL".to_string()
+        };
+        keys.push(format!("CAST({value} AS {cast})"));
+    }
+    if let Some(n) = loaded.parent.buckets() {
+        keys[0] = format!("{}({}, {n})", crate::core::rql::analytics::BUCKET_FUNCTION, keys[0]);
+    }
+    Ok(Some(loaded.parent.condition(partition, &keys, &loaded.bound_casts())))
+}
+
 /// How an import takes the file's groups.
 struct Plan {
     /// The table the groups are added to: the target, or the one made for
@@ -884,6 +941,8 @@ struct Plan {
     /// The table made for the statement, and the statement that carries its
     /// rows on.
     staged: Option<(String, String)>,
+    /// The bound the staged rows have to meet ([`bound_on`]).
+    bound: Option<String>,
     /// The file's columns that are carried, when the rows go on by their
     /// values ([`carry_by_values`]).
     by_values: Option<Vec<String>>,
@@ -1072,16 +1131,26 @@ async fn import(
     let (header, sha256) = tri!(reader.finish().map_err(bad_file));
     debug_assert_eq!(header.rows, rows);
     let Some(plan) = plan else { return Ok(Err(bad_file("the file ends early".to_string()))) };
-    let Plan { into, staged, by_values, remembered, .. } = plan;
+    let Plan { into, staged, bound, by_values, remembered, .. } = plan;
     drop(into);
     if let Some((staging, carry)) = staged {
+        if let Some(bound) = bound {
+            let sql = format!("SELECT count(*) FROM {} WHERE {bound}", quote_ident(&staging));
+            let within = tri!(dp::rows(database, &sql, Some(tx)).await.map_err(engine));
+            if within.first().and_then(|r| r.first()).and_then(|n| n.parse::<u64>().ok()) != Some(rows) {
+                return Ok(Err(refuse("23514", format!("new row for relation \"{table}\" violates partition constraint"))));
+            }
+        }
         let stored = match &by_values {
             Some(columns) => tri!(carry_by_values(database, state, tx, table, &staging, columns, set).await?),
             None => tag_count(&tri!(run_internal(database, state, &carry).await?.map_err(engine))),
         };
-        if stored != rows {
+        // (A trigger may keep a row out, or a rule of its own put it
+        // elsewhere: what is counted is what was stored.)
+        if stored != rows && !has_triggers(database, table).await {
             return Ok(Err(engine(format!("{rows} rows were read from the file and {stored} were stored in \"{table}\""))));
         }
+        rows = stored;
         tri!(run_own(database, state, &staging, &format!("DROP TABLE {}", quote_ident(&staging)), true).await?);
     }
     if let Some(id) = remembered {
@@ -1341,12 +1410,14 @@ async fn plan_for(
         && set.is_empty()
         && taken.iter().zip(&header.columns).all(|(f, c)| same(f, c))
         && !fields.iter().any(|f| !in_file(&f.name) && has_default(&f.name))
-        && !schema.generated.iter().any(|g| in_file(&g.column));
+        && !schema.generated.iter().any(|g| in_file(&g.column))
+        && tri!(takes_groups(database, Some(tx), table, &schema).await.map_err(engine));
     if direct {
         let into = tri!(plain(database, tx, table, TableMode::RowExclusive).await);
         let required = taken.iter().filter(|f| not_null(&f.name)).map(|f| (f.write_order, f.name.clone())).collect();
-        return Ok(Ok(Some(Plan { into, orders: taken.iter().map(|f| f.write_order).collect(), required, staged: None, by_values: None, remembered })));
+        return Ok(Ok(Some(Plan { into, orders: taken.iter().map(|f| f.write_order).collect(), required, staged: None, bound: None, by_values: None, remembered })));
     }
+    let bound = if parent { None } else { tri!(bound_on(database, state, tx, table, header, set, &has_default).await) };
     let staging = staging_name();
     if let Some(c) = header.columns.iter().find(|c| !is_type(&c.sql_type)) {
         return Ok(Err(bad_file(format!("its column \"{}\" has no type this server reads: {:?}", c.name, c.sql_type))));
@@ -1391,7 +1462,7 @@ async fn plan_for(
         quote_ident(&staging)
     );
     let by_values = sent_on.then(|| header.columns.iter().filter(|c| !is_set(&c.name)).map(|c| c.name.clone()).collect());
-    Ok(Ok(Some(Plan { into, orders, required: Vec::new(), staged: Some((staging, carry)), by_values, remembered })))
+    Ok(Ok(Some(Plan { into, orders, required: Vec::new(), staged: Some((staging, carry)), bound, by_values, remembered })))
 }
 
 #[cfg(test)]
