@@ -139,6 +139,19 @@ async fn begin_own(database: &Arc<Database>, state: &mut SessionState) -> io::Re
     Ok(open_own_block(database, state).await?.map(|()| true).map_err(engine))
 }
 
+/// Whether `stmt` is an `UPDATE` or `DELETE` of a partitioned table that
+/// reads a relation besides the rows it writes (a subquery's, a `FROM` or
+/// `USING` table, the parent again): run a partition at a time, all of it
+/// has to read as of one moment, before any partition was written.
+pub(super) async fn writes_a_parent_and_reads(database: &Arc<Database>, stmt: &str) -> bool {
+    let starts = |word: &str| crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), word);
+    if !database.has_table(dp::PART_TABLE) || !(starts("UPDATE") || starts("DELETE")) || !dp::may_name_a_parent(database, stmt).await {
+        return false;
+    }
+    let refs = lock_set::relation_references(stmt);
+    refs.len() > 1 && refs.iter().any(|r| r.mode != TableMode::AccessShare && database.declared_partitions.contains(&r.name))
+}
+
 /// Takes `mode` on the parent `name` for the statement, as every statement
 /// on it does before it reads which partitions there are: a `LOCK TABLE` of
 /// the parent holds it off, and in one order (the parent, then partitions).
@@ -167,6 +180,16 @@ where
             && let Err(e) = ended
         {
             result = Err(engine(e));
+        }
+        // The caller replays the statement whole (`run_statement`), under
+        // the owner it has: its own transaction, aborted here, may be it.
+        if state.defer_conflict && matches!(&result, Err((code, _)) if code == "40001") {
+            if let Some(owner) = crate::core::mvcc::owner::ensure() {
+                crate::core::mvcc::owner::outlive_adopted(owner.owner.id());
+            }
+            state.deferred_conflict = true;
+            state.statement_failed = true;
+            return Ok(());
         }
     }
     match result {
@@ -1249,6 +1272,33 @@ pub(super) async fn widen_drop(database: &Arc<Database>, state: &SessionState, s
             if cascade { " CASCADE" } else { "" }
         )
     })
+}
+
+/// Takes ACCESS EXCLUSIVE on what a `DROP TABLE` of a parent drops, the
+/// parents first and then the other tables, the order every statement on a
+/// parent locks in: while it waits for a reader it holds nothing that reader
+/// needs. Nothing for a `DROP` that names no parent.
+pub(super) async fn lock_dropped(database: &Arc<Database>, state: &SessionState, names: &[String]) -> Result<(), Failure> {
+    let (parents, others): (Vec<&String>, Vec<&String>) =
+        names.iter().filter(|n| database.has_table(n)).partition(|n| database.declared_partitions.contains(n));
+    if parents.is_empty() {
+        return Ok(());
+    }
+    for name in &parents {
+        lock_parent(database, name, TableMode::AccessExclusive).await?;
+    }
+    // A partition made since the statement was written out (`widen_drop`)
+    // would outlive its parent as a table of its own.
+    for name in &parents {
+        let made = dp::partition_names(database, name, state.current_tx()).await.map_err(engine)?;
+        if made.iter().any(|p| !names.iter().any(|n| n.eq_ignore_ascii_case(p))) {
+            return Err(refuse("40001", &format!("a partition of \"{name}\" was made while its DROP waited; run it again")));
+        }
+    }
+    for name in others {
+        lock_parent(database, name, TableMode::AccessExclusive).await?;
+    }
+    Ok(())
 }
 
 /// After a table DDL statement ran: a dropped table's catalogue rows go,
@@ -2453,6 +2503,9 @@ where
         Ok(own) => own,
         Err((code, message)) => return send_error_response(stream, &code, &message).await,
     };
+    if own_block && let Some(tx) = state.current_tx() {
+        crate::core::rql::statement_snapshot::hand_over(&database.transactions, tx);
+    }
     let mut out = Vec::<u8>::new();
     let mut described = false;
     let mut total: u64 = 0;
@@ -2475,7 +2528,9 @@ where
         let was_capturing = std::mem::replace(&mut state.native_capture, false);
         let kept_result = state.native_result.take();
         state.names_resolved = true;
-        let ran = internal_run(Box::pin(execute_single_statement(database, state, &mut sink, sql, result_formats, omit_description))).await;
+        let one = internal_run(Box::pin(execute_single_statement(database, state, &mut sink, sql, result_formats, omit_description)));
+        // Rows are moved as the statement left them, not as it read them.
+        let ran = if own_count { one.await } else { crate::core::rql::statement_snapshot::apart(one).await };
         state.names_resolved = false;
         state.native_capture = was_capturing;
         state.native_result = kept_result;

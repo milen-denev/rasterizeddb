@@ -178,9 +178,29 @@ pub(crate) fn get_or_take_derived(
     let bare = |own| own == FROZEN_TX || own == NO_TX;
     let kept = get_or_take_noting(manager, Noting::Derived, &take);
     match &kept {
-        Visibility::AsOf { snapshot, .. } if !bare(tx) && (bare(snapshot.own) || manager.snapshot_within(snapshot, tx).is_none()) => take(),
+        Visibility::AsOf { snapshot, .. } if !bare(tx) => match manager.snapshot_within(snapshot, tx) {
+            Some(seen) if !bare(snapshot.own) => Visibility::for_snapshot(seen, manager.clone()),
+            _ => take(),
+        },
         _ => kept,
     }
+}
+
+/// The snapshot this statement holds for `manager`'s database becomes `tx`'s,
+/// at the moment it was taken: the statement runs from here in a block opened
+/// for it (a write to several partitions). Left the statement's own, a read
+/// made outside any transaction id did not see the derived table the block
+/// had filled, and `UPDATE parent … FROM (SELECT …) q` changed no row.
+pub(crate) fn hand_over(manager: &Arc<TransactionManager>, tx: crate::core::mvcc::TxId) {
+    let _ = READ.try_with(|read| {
+        for kept in read.lock().snapshots.iter_mut() {
+            if let Visibility::AsOf { manager: m, snapshot } = kept
+                && Arc::ptr_eq(m, manager)
+            {
+                *kept = Visibility::for_snapshot(manager.snapshot_as(snapshot, tx), manager.clone());
+            }
+        }
+    });
 }
 
 /// How many snapshots the statement holds: a mark for [`rewind`].

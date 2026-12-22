@@ -3605,6 +3605,13 @@ fn null_tests_arithmetic(text: &str) -> bool {
     crate::core::sql_scan::contains_ignore_ascii_case(text, b"null") && has_arithmetic(text)
 }
 
+/// Whether the one comparison `body` is arithmetic tested for NULL.
+fn tests_arithmetic_for_null(body: &str) -> bool {
+    comparison_operator(body).is_some_and(|(at, _, keyword)| {
+        keyword && is_null_test(&body[at..]) && has_arithmetic(&body[..at]) && comparison_operator(&body[..at]).is_none()
+    })
+}
+
 /// [`needs_evaluator`], or arithmetic over a column that keeps each value's
 /// own scale ([`own_scale_arithmetic`]).
 fn evaluated(text: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
@@ -4912,7 +4919,7 @@ fn lift_term(
         // onto the comparison below still leaves an unknown row out.
         let case = format!("CASE WHEN ({body}) THEN true WHEN NOT ({body}) THEN false END");
         format!("{} = true", lift_operand(&case, schema, true)?)
-    } else if plain {
+    } else if plain && !tests_arithmetic_for_null(body) {
         // Let through for a `DISTINCT FROM` the sugar rewrite reads itself.
         return Ok(term.to_string());
     } else {
@@ -9467,6 +9474,17 @@ mod tests {
         assert_eq!(rd("NOT (doc->>'a' IS NULL)"), format!("({flag} = 0 AND doc ->> 'a' NOTNULL)"));
         // A path on the right of the operator stays inside the guard.
         assert_eq!(rd("'1' = doc->'n'"), format!("({flag} = 0 AND '1' = doc -> 'n')"));
+    }
+
+    /// `a + 1 IS NULL` without parentheses, as with them.
+    #[test]
+    fn arithmetic_is_tested_for_null() {
+        for clause in ["age + 1 IS NULL", "age + 1 IS NOT NULL", "age * 2 IS NULL OR id = 1", "NOT (age * id IS NULL)", "age + 1 ISNULL"] {
+            let lifted = lift_evaluated_operands(clause, &schema()).unwrap();
+            assert!(lifted.as_bytes().contains(&LIFTED_OPEN), "{clause}: not lifted: {lifted}");
+            let out = rewrite_scan_where(clause, &schema()).unwrap_or_else(|e| panic!("{clause}: {e} (lifted: {lifted})"));
+            assert!(out.contains("NULL"), "{clause}: {out}");
+        }
     }
 
     /// Arithmetic over a NULL is NULL, and a comparison with it holds for no

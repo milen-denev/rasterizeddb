@@ -22,7 +22,7 @@ impl TenancyPolicy for Limited {
 /// `SHOW DATABASE QUOTA`'s used, limit, state and refusals.
 async fn quota(c: &Client) -> (i64, Option<i64>, String, i64) {
     let rows = c.query("SHOW DATABASE QUOTA", &[]).await.unwrap();
-    let r = &rows[0];
+    let r = rows.get(0).unwrap();
     (r.get(1).unwrap(), r.get(2).ok(), r.get(3).unwrap(), r.get(4).unwrap())
 }
 
@@ -72,15 +72,16 @@ async fn a_full_database_takes_no_writes_and_gives_space_back() {
     refused(&c, "ALTER TABLE keep ADD COLUMN w BIGINT").await;
     // Prepared, with values: the same.
     for id in 10i64..14 {
-        let e = c.execute("INSERT INTO keep (id, v) VALUES ($1, $2)", &[&id, &"p"]).await.unwrap_err();
+        let e = c.execute("INSERT INTO keep (id, v) VALUES ($1, $2)", &[id.into(), "p".into()]).await.unwrap_err();
         assert!(e.to_string().contains("storage limit"), "{e}");
     }
     let (_, _, _, refusals) = quota(&c).await;
     assert!(refusals >= 11, "{refusals}");
     // Reads go on, over a table expression and a join too.
     let rows = c.query("WITH k AS (SELECT id FROM t) SELECT COUNT(*) FROM k JOIN keep ON keep.id = k.id", &[]).await.unwrap();
-    assert_eq!(rows[0].get::<i64>(0).unwrap(), 2);
-    assert_eq!(c.query("SELECT v FROM keep WHERE id = 1", &[]).await.unwrap()[0].get::<String>(0).unwrap(), "a");
+    assert_eq!(rows.get(0).unwrap().get::<i64>(0).unwrap(), 2);
+    let rows = c.query("SELECT v FROM keep WHERE id = 1", &[]).await.unwrap();
+    assert_eq!(rows.get(0).unwrap().get::<String>(0).unwrap(), "a");
 
     // A raised limit holds at once, with no round of measuring between.
     LIMIT.store(used as u64 * 10, Ordering::SeqCst);

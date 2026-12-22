@@ -2891,6 +2891,14 @@ impl<S: StorageIO> Table<S> {
         }
     }
 
+    /// Whether this is a relation a statement made for itself (a CTE's or a
+    /// derived table's), read by that statement alone. Not a session's
+    /// temporary table, which shares the prefix and outlives the statement.
+    pub(crate) fn is_statement_relation(&self) -> bool {
+        self.schema.name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
+            && !self.schema.name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX)
+    }
+
     /// [`Table::visibility_for`] for a query: inside a read-only statement,
     /// the snapshot every read of that statement shares
     /// ([`crate::core::rql::statement_snapshot`]). An unversioned table reads
@@ -2900,7 +2908,19 @@ impl<S: StorageIO> Table<S> {
         let Some(manager) = versions.as_ref() else {
             return Visibility::All;
         };
-        if self.schema.name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX) {
+        // A session's temporary table is read as any table: it outlives the
+        // statement, and the transaction that last wrote it.
+        if self.schema.name.starts_with(crate::core::rql::cte::TEMP_TABLE_PREFIX)
+            && !self.schema.name.starts_with(crate::core::rql::cte::SESSION_TABLE_PREFIX)
+        {
+            // It holds this statement's rows and no others, so it is read as
+            // the transaction that filled it: the reader's id may be another
+            // of the statement's (none at all for a subquery, a savepoint
+            // for a write in a block), under which the rows did not show.
+            let filled_by = self.last_writer();
+            if filled_by > crate::core::mvcc::transaction::FROZEN_TX {
+                return self.visibility_for(filled_by);
+            }
             return crate::core::rql::statement_snapshot::get_or_take_derived(manager, tx, || self.visibility_for(tx));
         }
         let noting = crate::core::rql::statement_snapshot::Noting::Table(&self.max_writer);

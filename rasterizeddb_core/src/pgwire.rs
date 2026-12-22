@@ -11094,7 +11094,14 @@ where
         // met the same superseded version (100% 40001 against an incrementer
         // of the same row). Inside a block the statement cannot be undone
         // alone, and its conflict is reported.
-        None if crate::core::rql::statement_snapshot::is_write_read_at_the_wire(stmt) => {
+        //
+        // A write of a partitioned table that reads any relation too is one
+        // of these: it runs as a statement per partition, and each read what
+        // the ones before it had written (`UPDATE p SET v = v + (SELECT
+        // sum(v) FROM p)`).
+        None if crate::core::rql::statement_snapshot::is_write_read_at_the_wire(stmt)
+            || Box::pin(declared_partition_statements::writes_a_parent_and_reads(database, stmt)).await =>
+        {
             let replays = if state.current_tx().is_none() { WIRE_REPLAYS } else { 1 };
             for attempt in 1..=replays {
                 state.defer_conflict = attempt < replays;
@@ -11812,6 +11819,16 @@ where
     if database.has_table(crate::core::rql::views::VIEW_TABLE)
         && view_statements::guard_table_ddl(database, state, stream, stmt, ddl.clone()).await?
     {
+        return Ok(true);
+    }
+    // A parent's locks before anything of it goes: outside a block each
+    // delete below commits by itself, and the DROP that then waited for a
+    // reader's block had already taken the partitions out of the catalogue,
+    // so that reader's next statement read a table with none (0 rows).
+    if let crate::core::rql::views::TableDdl::Drop { names, .. } = &ddl
+        && let Err((code, message)) = declared_partition_statements::lock_dropped(database, state, names).await
+    {
+        fail_statement(state, stream, &code, &message).await?;
         return Ok(true);
     }
     // A dropped relation's owner and grants go with it, in its transaction:

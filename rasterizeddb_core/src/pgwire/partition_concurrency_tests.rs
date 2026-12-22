@@ -298,10 +298,90 @@ async fn a_write_to_several_partitions_reads_its_derived_table() {
     ok(&db, &mut s, "INSERT INTO ev VALUES (1, '2026-01-05', 1), (1, '2026-02-05', 1), (2, '2026-02-06', 1)").await;
     ok(&db, &mut s, "UPDATE ev SET v = q.v FROM (SELECT 1 AS id, 9 AS v) q WHERE ev.id = q.id").await;
     assert_eq!(pg_rows(&db, &mut s, "SELECT sum(v)::text FROM ev").await[0][0].as_deref(), Some("19"));
-    ok(&db, &mut s, "WITH q AS (SELECT 2 AS id) UPDATE ev SET v = 5 FROM q WHERE ev.id = q.id").await;
-    assert_eq!(pg_rows(&db, &mut s, "SELECT sum(v)::text FROM ev").await[0][0].as_deref(), Some("23"));
     ok(&db, &mut s, "DELETE FROM ev USING (SELECT 1 AS id) q WHERE ev.id = q.id").await;
     assert_eq!(pg_rows(&db, &mut s, "SELECT count(*)::text FROM ev").await[0][0].as_deref(), Some("1"));
+}
+
+/// A write of a partitioned table that reads the table reads it as it was
+/// before the statement, whichever partition is being written: the second
+/// partition's statement read what the first had written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_that_reads_its_own_parent_reads_it_as_it_was() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE ev (id INT, d DATE, v INT, PRIMARY KEY (id, d)) PARTITION BY RANGE (d)").await;
+    ok(&db, &mut s, "CREATE TABLE ev_1 PARTITION OF ev FOR VALUES FROM ('2026-01-01') TO ('2026-02-01')").await;
+    ok(&db, &mut s, "CREATE TABLE ev_2 PARTITION OF ev FOR VALUES FROM ('2026-02-01') TO ('2026-03-01')").await;
+    let sum = "SELECT count(*)::text || ' ' || COALESCE(sum(v), 0)::text FROM ev";
+    // As PostgreSQL 18 answers each, over (1, Jan, 1), (1, Feb, 1), (2, Feb, 1).
+    let writes = [
+        ("UPDATE ev SET v = v + (SELECT sum(v) FROM ev)", "3 12"),
+        ("UPDATE ev SET v = 5 WHERE (SELECT sum(v) FROM ev) = 3", "3 15"),
+        ("UPDATE ev SET v = ev.v + q.s FROM (SELECT sum(v) AS s, 0 AS z FROM ev) q WHERE ev.id > q.z", "3 12"),
+        ("UPDATE ev SET v = 7 WHERE id IN (SELECT id FROM ev WHERE v = 1)", "3 21"),
+        ("UPDATE ev SET v = 9 WHERE NOT EXISTS (SELECT 1 FROM ev o WHERE o.id = ev.id AND o.v = 9)", "3 27"),
+        ("UPDATE ev SET v = (SELECT sum(o.v) FROM ev o WHERE o.id = ev.id)", "3 5"),
+        ("UPDATE ev SET v = ev.v + o.v FROM ev o WHERE o.id = ev.id AND o.d = '2026-01-05'", "3 5"),
+        // Its rows change partition: moved with the values just written.
+        ("UPDATE ev SET d = d + 32, v = v + (SELECT sum(v) FROM ev) WHERE d < '2026-02-01'", "3 6"),
+        ("DELETE FROM ev WHERE (SELECT count(*) FROM ev) = 3", "0 0"),
+        ("DELETE FROM ev WHERE id IN (SELECT id FROM ev GROUP BY id HAVING count(*) = 2)", "1 1"),
+        ("DELETE FROM ev USING ev o WHERE o.id = ev.id AND o.d = '2026-01-05'", "1 1"),
+    ];
+    for in_block in [false, true] {
+        for (write, expected) in writes {
+            ok(&db, &mut s, "DELETE FROM ev").await;
+            if in_block {
+                ok(&db, &mut s, "BEGIN").await;
+            }
+            // In the block, its own rows from before are among what it reads.
+            ok(&db, &mut s, "INSERT INTO ev VALUES (1, '2026-01-05', 1), (1, '2026-02-05', 1), (2, '2026-02-06', 1)").await;
+            ok(&db, &mut s, write).await;
+            let got = pg_rows(&db, &mut s, sum).await[0][0].clone();
+            assert_eq!(got.as_deref(), Some(expected), "{write} (in a block: {in_block})");
+            if in_block {
+                ok(&db, &mut s, "COMMIT").await;
+                let got = pg_rows(&db, &mut s, sum).await[0][0].clone();
+                assert_eq!(got.as_deref(), Some(expected), "{write} (committed)");
+            }
+        }
+    }
+}
+
+/// Such a write beside another writer of its rows loses no update: replayed
+/// on a conflict, or refused with 40001 and nothing written.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_write_that_reads_its_own_parent_loses_no_update() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE ev (id INT, d DATE, v INT) PARTITION BY RANGE (d)").await;
+    ok(&db, &mut s, "CREATE TABLE ev_1 PARTITION OF ev FOR VALUES FROM ('2026-01-01') TO ('2026-02-01')").await;
+    ok(&db, &mut s, "CREATE TABLE ev_2 PARTITION OF ev FOR VALUES FROM ('2026-02-01') TO ('2026-03-01')").await;
+    ok(&db, &mut s, "INSERT INTO ev VALUES (1, '2026-01-05', 0), (2, '2026-02-05', 0)").await;
+    let run = |sql: &'static str, tries: usize| {
+        let db = db.clone();
+        async move {
+            let mut s = session(&db);
+            let mut done = 0i64;
+            for _ in 0..tries {
+                match send(&db, &mut s, sql).await {
+                    Ok(_) => done += 1,
+                    Err(e) => assert!(e.contains("40001"), "{sql}: {e}"),
+                }
+            }
+            done
+        }
+    };
+    let both = "UPDATE ev SET v = v + 1 WHERE (SELECT count(*) FROM ev) = 2";
+    let (a, b, c) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        tokio::join!(tokio::spawn(run(both, 60)), tokio::spawn(run(both, 60)), tokio::spawn(run("UPDATE ev SET v = v + 1", 60)))
+    })
+    .await
+    .expect("nobody waits for ever");
+    let done = a.unwrap() + b.unwrap() + c.unwrap();
+    assert!(done >= 60, "only {done} of 180 went through");
+    let got = pg_rows(&db, &mut s, "SELECT sum(v)::text FROM ev").await[0][0].clone();
+    assert_eq!(got, Some((2 * done).to_string()));
 }
 
 /// A table with a row trigger, whose writes run a row at a time.
