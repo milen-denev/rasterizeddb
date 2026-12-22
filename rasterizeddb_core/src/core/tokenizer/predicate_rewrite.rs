@@ -9472,6 +9472,17 @@ mod tests {
     /// Arithmetic over a NULL is NULL, and a comparison with it holds for no
     /// row; it was "unknown column 'null' is not defined in the schema". Only
     /// a plain chain folds: a side that is anything else keeps its text.
+    /// `a + 1 IS NULL` without parentheses, as with them.
+    #[test]
+    fn arithmetic_is_tested_for_null() {
+        for clause in ["age + 1 IS NULL", "age + 1 IS NOT NULL", "age * 2 IS NULL OR id = 1", "NOT (age * id IS NULL)", "age + 1 ISNULL"] {
+            let lifted = lift_evaluated_operands(clause, &schema()).unwrap();
+            assert!(lifted.as_bytes().contains(&LIFTED_OPEN), "{clause}: not lifted: {lifted}");
+            let out = rewrite_scan_where(clause, &schema()).unwrap_or_else(|e| panic!("{clause}: {e} (lifted: {lifted})"));
+            assert!(out.contains("NULL"), "{clause}: {out}");
+        }
+    }
+
     #[test]
     fn arithmetic_over_a_null_compares_as_unknown() {
         let f = fold_null_operand_comparisons;

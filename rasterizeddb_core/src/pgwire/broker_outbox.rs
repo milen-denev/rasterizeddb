@@ -698,8 +698,8 @@ mod tests {
             assert_eq!(show(pg_rows(&db, &mut s, &format!("SELECT count(*) FROM {t}")).await), ["3"], "{t}");
         }
         run(&db, &mut s, "EXPLAIN SELECT value FROM broker_read('logs')").await.expect("explained");
-        ok(&db, &mut s, "BROKER CREATE TOPIC \"app::events\"").await;
-        ok(&db, &mut s, "BROKER PUBLISH \"app::events\" 'e'").await;
+        ok(&db, &mut s, "BROKER CREATE TOPIC app::events").await;
+        ok(&db, &mut s, "BROKER PUBLISH app::events 'e'").await;
         assert_eq!(show(pg_rows(&db, &mut s, "SELECT value FROM broker_read('app::events'::text)").await), ["e"]);
 
         // A function's body reads only what its caller's own statement may.

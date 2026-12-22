@@ -126,7 +126,7 @@ impl Server {
         let p = |n: &str| ports.iter().find(|(x, _)| *x == n).unwrap().1.to_string();
         let mut c = Command::new(&program);
         c.args(["--location", dir.path().join("data").to_str().unwrap(), "--protocol", "both"])
-            .args(["--pg-addr", "127.0.0.1", "--pg-port", &p("pgwire"), "--pg-auth", "trust", "--pg-user", "postgres"])
+            .args(["--pg-addr", "127.0.0.1", "--pg-port", &p("pgwire"), "--pg-auth", "trust", "--pg-user", "postgres", "--pg-tls", "disable"])
             .args(["--pg-socket-dir", dir.path().to_str().unwrap(), "--pg-socket-auth", "trust"])
             .args(["--rdb-addr", "127.0.0.1", "--rdb-port", &p("native"), "--rdb-auth", "trust"])
             .args(["--mysql-port", &p("mysql"), "--mysql-addr", "127.0.0.1", "--mssql-port", &p("tds"), "--mssql-addr", "127.0.0.1"])

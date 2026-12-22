@@ -11814,6 +11814,16 @@ where
     {
         return Ok(true);
     }
+    // A parent's locks before anything of it goes: outside a block each
+    // delete below commits by itself, and the DROP that then waited for a
+    // reader's block had already taken the partitions out of the catalogue,
+    // so that reader's next statement read a table with none (0 rows).
+    if let crate::core::rql::views::TableDdl::Drop { names, .. } = &ddl
+        && let Err((code, message)) = declared_partition_statements::lock_dropped(database, state, names).await
+    {
+        fail_statement(state, stream, code, &message).await?;
+        return Ok(true);
+    }
     // A dropped relation's owner and grants go with it, in its transaction:
     // kept, a table created later under the name took them over.
     if database.has_table(crate::core::rql::privileges::ACL_TABLE)

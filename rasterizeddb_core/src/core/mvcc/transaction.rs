@@ -2130,6 +2130,16 @@ impl TransactionManager {
         Some(seen)
     }
 
+    /// The moment of `snapshot` with `tx`'s own writes among what it sees: a
+    /// statement that took its snapshot and then runs in a block opened for
+    /// it (`statement_snapshot::hand_over`).
+    pub(crate) fn snapshot_as(&self, snapshot: &Snapshot, tx: TxId) -> Snapshot {
+        let family = Self::family_locked(&self.inner.read(), tx);
+        let mut seen = Snapshot::at_with_family(snapshot.xmax, (*snapshot.running).clone(), tx, family);
+        seen.registration = snapshot.registration.clone();
+        seen
+    }
+
     /// Fixes `tx`'s snapshot for its whole life, rather than one per statement.
     ///
     /// This is `REPEATABLE READ`. Taken at the point it is called rather than at

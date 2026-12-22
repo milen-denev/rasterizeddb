@@ -1251,6 +1251,33 @@ pub(super) async fn widen_drop(database: &Arc<Database>, state: &SessionState, s
     })
 }
 
+/// Takes ACCESS EXCLUSIVE on what a `DROP TABLE` of a parent drops, the
+/// parents first and then the other tables, the order every statement on a
+/// parent locks in: while it waits for a reader it holds nothing that reader
+/// needs. Nothing for a `DROP` that names no parent.
+pub(super) async fn lock_dropped(database: &Arc<Database>, state: &SessionState, names: &[String]) -> Result<(), Failure> {
+    let (parents, others): (Vec<&String>, Vec<&String>) =
+        names.iter().filter(|n| database.has_table(n)).partition(|n| database.declared_partitions.contains(n));
+    if parents.is_empty() {
+        return Ok(());
+    }
+    for name in &parents {
+        lock_parent(database, name, TableMode::AccessExclusive).await?;
+    }
+    // A partition made since the statement was written out (`widen_drop`)
+    // would outlive its parent as a table of its own.
+    for name in &parents {
+        let made = dp::partition_names(database, name, state.current_tx()).await.map_err(engine)?;
+        if made.iter().any(|p| !names.iter().any(|n| n.eq_ignore_ascii_case(p))) {
+            return Err(refuse("40001", &format!("a partition of \"{name}\" was made while its DROP waited; run it again")));
+        }
+    }
+    for name in others {
+        lock_parent(database, name, TableMode::AccessExclusive).await?;
+    }
+    Ok(())
+}
+
 /// After a table DDL statement ran: a dropped table's catalogue rows go,
 /// and a renamed one's follow it.
 pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, ddl: &crate::core::rql::views::TableDdl) {
@@ -2453,6 +2480,9 @@ where
         Ok(own) => own,
         Err((code, message)) => return send_error_response(stream, &code, &message).await,
     };
+    if own_block && let Some(tx) = state.current_tx() {
+        crate::core::rql::statement_snapshot::hand_over(&database.transactions, tx);
+    }
     let mut out = Vec::<u8>::new();
     let mut described = false;
     let mut total: u64 = 0;

@@ -568,7 +568,7 @@ mod tests {
     fn an_unknown_backup_subject_is_rejected() {
         let err = parse("BACKUP TABLE users").unwrap_err();
         assert!(
-            err.contains("expected DATABASE, WAL, PRUNE or ROLLOVER"),
+            err.contains("expected DATABASE [FULL], WAL, PRUNE, ROLLOVER, COPY or ROTATE KEY"),
             "{err}"
         );
     }

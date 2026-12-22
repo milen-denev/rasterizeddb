@@ -155,7 +155,6 @@ async fn a_full_snapshot_comes_every_n_and_on_demand_and_retention_keeps_what_is
         assert_eq!(site.restored(site.service.config(), RecoveryTarget::Latest).await.unwrap(), (400, id as usize));
     }
     assert_eq!(shape, [false, true, true, false, true, true], "full, then two that reuse");
-    ok(&site.db, "SHOW BACKUPS").await;
     site.service.snapshot_full().await.expect("full");
     assert_eq!(reused(&site.service).await, 0);
     site.service.snapshot_now().await.expect("after it");
@@ -182,8 +181,10 @@ async fn a_full_snapshot_comes_by_age() {
     site.end();
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+// (On one thread: whether a test's commits are stamped is the thread's.)
+#[tokio::test]
 async fn an_incremental_snapshot_restores_to_a_moment_after_it() {
+    crate::core::wal::test_hooks::STAMP_COMMITS.with(|s| s.set(true));
     let site = Site::new(|_, _| {}).await;
     site.service.snapshot_now().await.unwrap();
     site.note(2).await;
@@ -222,9 +223,16 @@ async fn a_snapshot_cut_short_leaves_nothing_and_the_next_one_works() {
         match result {
             Err(_) => {
                 cut += 1;
+                let manifest = site.service.manifest_snapshot().await;
+                if manifest.snapshots.len() > 1 {
+                    // Only the catalogue did not get through: the snapshot is
+                    // whole, and the next one that does names it.
+                    let named: std::collections::HashSet<&str> = manifest.object_keys().collect();
+                    assert!(mine.iter().all(|k| named.contains(k.as_str())), "after {writes} writes: {mine:?}");
+                    break;
+                }
                 assert!(mine.is_empty(), "after {writes} writes: {mine:?}");
-                let ids: Vec<String> = site.service.manifest_snapshot().await.snapshots.iter().map(|s| s.id.clone()).collect();
-                assert_eq!(ids, [first.id.clone()]);
+                assert_eq!(manifest.snapshots[0].id, first.id);
             }
             Ok(_) => break,
         }

@@ -626,7 +626,8 @@ async fn the_cache_stays_within_its_size_and_drops_the_least_used() {
     let c = cached(&shared, dir.path(), 50_000);
     assert_eq!(c.cache.stats().entries, 2);
     assert_eq!(files(dir.path()).len(), 2);
-    c.store.delete(vec!["r/t/c0@1-1".into(), "r/t/c29@1-1".into()]).await.unwrap();
+    // The files' dates say what was used last, and c0's is its first write.
+    c.store.delete(vec!["r/t/c28@1-1".into(), "r/t/c29@1-1".into()]).await.unwrap();
     assert_eq!(c.cache.stats().bytes, 0);
 }
 
