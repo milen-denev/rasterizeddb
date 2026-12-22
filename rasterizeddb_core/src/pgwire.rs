@@ -5455,7 +5455,10 @@ async fn hold_locks(
     }
     let rows = match privileges::load_shared(database, state.current_tx()).await {
         Ok(rows) => rows,
-        Err(e) => return Ok(Err(("42501".to_string(), format!("permission denied: the privilege catalogue could not be read ({e})")))),
+        Err(e) => {
+            let (code, message) = privileges::unreadable("privilege", &e);
+            return Ok(Err((code.to_string(), message)));
+        }
     };
     let me = state.principal.name.as_str();
     for (name, _) in &locked {
@@ -9780,6 +9783,17 @@ where
             }
         }))
         .await;
+    // A block still open that only this statement can have opened, and that
+    // is not the client's (`BEGIN`): one its own error kept it from ending.
+    // Never left on the session, where it refuses everything that follows.
+    if block_root.is_none()
+        && state.transaction.is_some()
+        && (result.is_err() || state.statement_failed)
+        && !opens_a_block(stmt)
+    {
+        log::warn!("a failed statement left its own transaction open; it is rolled back");
+        let _ = Box::pin(end_own_block(database, state, false)).await;
+    }
     // The statement's commit is seen by everyone: the advisory locks it took
     // for itself go, before its client hears.
     state.advisory.end_statement(state.transaction.is_some());
@@ -16358,6 +16372,12 @@ pub(crate) fn certified_ddl(sql: &str) -> bool {
     }
 }
 
+/// Whether `sql` is a client's `BEGIN` or `START TRANSACTION`.
+fn opens_a_block(sql: &str) -> bool {
+    let head = crate::core::sql_scan::after_leading_comments(sql).trim_start();
+    ["BEGIN", "START"].iter().any(|verb| crate::core::sql_scan::starts_with_keyword(head, verb))
+}
+
 /// Opens the implicit block a batch's statements share (see
 /// `SessionTransaction::implicit`), with the session's characteristics.
 fn open_implicit_block(database: &Arc<Database>, state: &mut SessionState) {
@@ -16414,6 +16434,45 @@ fn opens_an_implicit_block(sql: &str) -> bool {
 /// On a failure the transaction is rolled back and released, and the error
 /// to report is returned: a commit whose rows or outcome could not be made
 /// durable is not a commit.
+/// Ends the block a statement opened for itself (a write on several
+/// partitions, a `MERGE`, a write with triggers, a `COPY`): committed, or
+/// rolled back when `commit` is false or a statement in it failed.
+///
+/// Not a `COMMIT` or `ROLLBACK` run as a statement: those take every step a
+/// client's text takes, which read catalogues, and a statement past its
+/// timeout has each of its reads refused. The `ROLLBACK` failed so, nobody
+/// looked at how it went, and the session was left in a failed block its
+/// client never opened: every later statement was refused (25P02).
+pub(super) async fn end_own_block(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    commit: bool,
+) -> Result<(), (&'static str, String)> {
+    let Some(t) = state.transaction.take() else {
+        return Ok(());
+    };
+    if commit && !t.failed {
+        state.end_block_settings(&t);
+        return commit_block(database, state, t).await;
+    }
+    state.undo_block_settings(&t);
+    abort_block(database, state, t).await;
+    if commit {
+        // Its writes are gone, so it is no success.
+        let message = state.statement_error.clone().unwrap_or_else(|| "the statement's transaction was rolled back".to_string());
+        return Err((sqlstate_for(&message), message));
+    }
+    Ok(())
+}
+
+/// Rolls back a block taken off its session.
+async fn abort_block(database: &Arc<Database>, state: &mut SessionState, t: SessionTransaction) {
+    database.block_ddl_abort(t.id).await;
+    t.abort_unless_aborted(database);
+    t.owner.release();
+    state.advisory.end_block();
+}
+
 async fn commit_block(
     database: &Arc<Database>,
     state: &mut SessionState,

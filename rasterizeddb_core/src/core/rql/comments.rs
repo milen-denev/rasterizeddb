@@ -757,7 +757,7 @@ async fn refused(database: &Arc<Database>, target: &Target, tx: Option<TxId>) ->
     let me = viewer.user.as_str();
     let rows = match privileges::load_shared(database, tx).await {
         Ok(rows) => rows,
-        Err(e) => return Some(("42501", format!("permission denied: the privilege catalogue could not be read ({e})"))),
+        Err(e) => return Some(crate::core::rql::privileges::unreadable("privilege", &e.to_string())),
     };
     let of = |key: &str, what: String| (!privileges::owns(&rows, me, key)).then(|| ("42501", format!("must be owner of {what}")));
     match target {

@@ -1729,10 +1729,9 @@ where
         Box::pin(fire_write(database, state, &mut out, stmt, event, table, &schema, &fields, &all, result_formats, omit_description, check.as_deref()))
             .await?;
     if own_block {
-        let end = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
-        let ended = super::view_statements::run_internal(database, state, end).await?;
-        if result.is_ok() && let Err(e) = ended {
-            return send_error_response(stream, sqlstate_for(&e), &e).await;
+        let ended = Box::pin(super::end_own_block(database, state, result.is_ok())).await;
+        if result.is_ok() && let Err((code, message)) = ended {
+            return send_error_response(stream, code, &message).await;
         }
     }
     match result {

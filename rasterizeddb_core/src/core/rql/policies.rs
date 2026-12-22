@@ -925,7 +925,7 @@ pub async fn context(database: &Arc<Database>, stmt: &str, actor: &Actor<'_>, tx
     if actor.superuser {
         return Ok(None);
     }
-    let rows = privileges::load_shared(database, tx).await.map_err(|e| ("42501", format!("permission denied: the privilege catalogue could not be read ({e})")))?;
+    let rows = privileges::load_shared(database, tx).await.map_err(|e| crate::core::rql::privileges::unreadable("privilege", &e.to_string()))?;
     if !rows.iter().any(|r| r.privilege == RLS) || bypasses(&rows, actor.role) {
         return Ok(None);
     }

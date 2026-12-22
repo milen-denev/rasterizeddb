@@ -156,12 +156,11 @@ where
 {
     let mut result = result;
     if own_block {
-        let end = if result.is_ok() { "COMMIT" } else { "ROLLBACK" };
-        let ended = run_internal(database, state, end).await?;
+        let ended = Box::pin(super::end_own_block(database, state, result.is_ok())).await;
         if result.is_ok()
-            && let Err(e) = ended
+            && let Err((code, message)) = ended
         {
-            result = Err(engine(e));
+            result = Err((code.to_string(), message));
         }
     }
     match result {
@@ -2078,6 +2077,11 @@ async fn route_insert(
         // column's default otherwise).
         let mut asked: Vec<(usize, String, bool)> = Vec::new();
         for (i, row) in rows.iter().enumerate() {
+            if i % 4096 == 0
+                && let Some(reason) = crate::core::cancel::tripped()
+            {
+                return Ok(Err(engine(reason.eval_error().as_str().to_string())));
+            }
             let written = carried[column].and_then(|at| row.get(at)).filter(|e| !e.eq_ignore_ascii_case("DEFAULT"));
             let client = written.is_some();
             let expression = match written {
@@ -2279,6 +2283,12 @@ where
     let mut result: Result<(), Failure> = Ok(());
     for (at_statement, sql) in statements.iter().enumerate() {
         let own_count = at_statement < counted;
+        // Its time is up, or its client gone: asked here too, since a
+        // partition's short statement may end before it asks.
+        if let Some(reason) = crate::core::cancel::tripped() {
+            result = Err(engine(reason.eval_error().as_str().to_string()));
+            break;
+        }
         let mut sink = std::io::Cursor::new(Vec::<u8>::new());
         // The session's own statement still (its row-level security and its
         // triggers apply to the partition), only not planned here again and
