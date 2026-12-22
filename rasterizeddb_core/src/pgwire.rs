@@ -11094,7 +11094,14 @@ where
         // met the same superseded version (100% 40001 against an incrementer
         // of the same row). Inside a block the statement cannot be undone
         // alone, and its conflict is reported.
-        None if crate::core::rql::statement_snapshot::is_write_read_at_the_wire(stmt) => {
+        //
+        // A write of a partitioned table that reads any relation too is one
+        // of these: it runs as a statement per partition, and each read what
+        // the ones before it had written (`UPDATE p SET v = v + (SELECT
+        // sum(v) FROM p)`).
+        None if crate::core::rql::statement_snapshot::is_write_read_at_the_wire(stmt)
+            || Box::pin(declared_partition_statements::writes_a_parent_and_reads(database, stmt)).await =>
+        {
             let replays = if state.current_tx().is_none() { WIRE_REPLAYS } else { 1 };
             for attempt in 1..=replays {
                 state.defer_conflict = attempt < replays;
