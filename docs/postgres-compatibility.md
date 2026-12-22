@@ -1198,9 +1198,12 @@ asked for, and the name has to be resolved to have a catalogue to check. The
 cost is that an unauthenticated client can tell which database names exist.
 
 `CREATE DATABASE <name>` and `DROP DATABASE [IF EXISTS] <name>` work over the
-wire. `CREATE DATABASE` takes no options — `WITH OWNER`, `TEMPLATE`, `ENCODING`
-are refused rather than accepted and ignored, since nothing here would honour
-them. A dropped database is refused while any session is still attached to it,
+wire. `CREATE DATABASE` takes `OWNER`, `TEMPLATE` (a copy of that database), and
+the options that ask for what every database here already is, so a tool's dialog
+works: `ENCODING 'UTF8'`, `TABLESPACE pg_default`, `CONNECTION LIMIT -1`,
+`IS_TEMPLATE false`, `ALLOW_CONNECTIONS true`, `LOCALE`, `LC_COLLATE` and
+`LC_CTYPE` of `C` or `en_US.UTF-8`, `TEMPLATE template0`. Any other value or
+option is refused rather than accepted and ignored. A dropped database is refused while any session is still attached to it,
 as in PostgreSQL, and the default database cannot be dropped at all.
 
 Names are stricter than PostgreSQL's: letters, digits and underscores, not

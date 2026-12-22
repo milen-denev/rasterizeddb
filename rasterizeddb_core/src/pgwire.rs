@@ -59,6 +59,7 @@ mod set_config;
 mod advisory;
 mod signal;
 mod called_values;
+mod alter_objects;
 mod pg_dump;
 mod sql_prepare;
 mod policy_paths;
@@ -12416,6 +12417,11 @@ where
         && !show_parameter(state, crate::core::rql::assignment::IMPLICIT_PARAMETER).is_some_and(|v| v.trim_matches('\'') == "on")
     {
         return fail_statement(state, stream, "42804", &message).await;
+    }
+    // A function's or a trigger's rename and owner, `REINDEX`
+    // (`alter_objects`): before the `OWNER TO` of a relation is read.
+    if let Some(parsed) = alter_objects::parse(stmt) {
+        return Box::pin(alter_objects::run(database, state, stream, parsed)).await;
     }
     // `ALTER VIEW v OWNER TO r` and `ALTER SEQUENCE s OWNER TO r`, which
     // `pg_dump` writes after each: the privilege statement they are, before

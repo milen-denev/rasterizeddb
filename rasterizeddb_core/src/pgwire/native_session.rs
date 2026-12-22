@@ -1098,7 +1098,8 @@ impl NativeSession {
         if (parenthesised && crate::core::rql::correlated::rewrite_select(stmt).is_some())
             || crate::core::rql::cte::has_with_clause(stmt)
             || (parenthesised && crate::core::rql::cte::next_derived_table(stmt).is_some())
-            || (!begins_with_data_verb(stmt) && (is_session_statement(stmt) || schema_object()))
+            || (!begins_with_data_verb(stmt)
+                && (is_session_statement(stmt) || schema_object() || super::alter_objects::parse(stmt).is_some()))
             // `current_database()`, `current_user`, `current_setting(…)`:
             // read from the session, which the native path has none of.
             || super::session_values::names_any(stmt)

@@ -1465,6 +1465,75 @@ pub fn validate_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// `text` with a space on each side of every `=` outside quotes.
+fn spaced_equals(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 8);
+    let mut quote = None;
+    for c in text.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            None if c == '\'' || c == '"' => quote = Some(c),
+            None if c == '=' => {
+                out.push_str(" = ");
+                continue;
+            }
+            _ => {}
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// Takes the options of a `CREATE DATABASE` that ask for what every database
+/// here is out of its `words` (and `tokens`, the same words as written),
+/// from `from` on; the refusal of one asking for anything else. Options it
+/// does not know stay, for the caller to refuse.
+fn drop_true_options(tokens: &mut Vec<&str>, words: &mut Vec<String>, from: usize) -> Result<(), String> {
+    if words.get(from).is_some_and(|w| w == "WITH") && words.len() > from + 1 {
+        tokens.remove(from);
+        words.remove(from);
+    }
+    let mut at = from;
+    while at < words.len() {
+        let limit = words[at] == "CONNECTION" && words.get(at + 1).is_some_and(|w| w == "LIMIT");
+        let allowed: &[&str] = match words[at].as_str() {
+            "ENCODING" => &["UTF8", "UTF-8", "UNICODE", "6"],
+            "TABLESPACE" => &["PG_DEFAULT"],
+            "CONNECTION" if limit => &["-1"],
+            "IS_TEMPLATE" => &["FALSE", "OFF", "0"],
+            "ALLOW_CONNECTIONS" => &["TRUE", "ON", "1"],
+            // What `SHOW lc_collate` and `pg_database` report.
+            "LOCALE" | "LC_COLLATE" | "LC_CTYPE" => &["C", "C.UTF-8", "C.UTF8", "POSIX", "EN_US.UTF-8", "EN_US.UTF8"],
+            "LOCALE_PROVIDER" => &["LIBC"],
+            "STRATEGY" => &["WAL_LOG", "FILE_COPY"],
+            // PostgreSQL's empty ones; any other makes a copy.
+            "TEMPLATE" => &["TEMPLATE0", "TEMPLATE1"],
+            _ => {
+                at += 1;
+                continue;
+            }
+        };
+        let mut value = at + if limit { 2 } else { 1 };
+        if words.get(value).is_some_and(|w| w == "=") {
+            value += 1;
+        }
+        let option = if limit { "CONNECTION LIMIT".to_string() } else { words[at].clone() };
+        let Some(asked) = words.get(value) else {
+            return Err(format!("CREATE DATABASE … {option} needs a value"));
+        };
+        let plain = asked.trim_matches(['\'', '"']);
+        if plain == "DEFAULT" || allowed.contains(&plain) {
+            tokens.drain(at..=value);
+            words.drain(at..=value);
+        } else if option == "TEMPLATE" {
+            at = value + 1;
+        } else {
+            return Err(format!("CREATE DATABASE … {option} {} is not supported: every database here has {}", tokens[value], allowed[0]));
+        }
+    }
+    Ok(())
+}
+
 /// A parsed `CREATE DATABASE`, `DROP DATABASE` or `SHOW DATABASES` statement.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DatabaseStatement {
@@ -1678,6 +1747,8 @@ pub fn parse_database_statement(sql: &str) -> Option<Result<DatabaseStatement, S
                 }
                 None => (None, trimmed.to_string(), upper),
             };
+            // `ENCODING='UTF8'` is three words, as `ENCODING = 'UTF8'` is.
+            let (trimmed, upper) = (spaced_equals(&trimmed), spaced_equals(&upper));
             let tokens: Vec<&str> = trimmed.split_whitespace().collect();
             let if_not_exists = upper.contains("IF NOT EXISTS");
             let index = if if_not_exists { 5 } else { 2 };
@@ -1701,6 +1772,9 @@ pub fn parse_database_statement(sql: &str) -> Option<Result<DatabaseStatement, S
                 let start = if at > index + 1 && words_owned[at - 1] == "WITH" { at - 1 } else { at };
                 tokens.drain(start..=end);
                 words_owned.drain(start..=end);
+            }
+            if let Err(e) = drop_true_options(&mut tokens, &mut words_owned, index + 1) {
+                return Some(Err(e));
             }
             // `TEMPLATE db` is a copy: a branch of `db`. `template0` and
             // `template1` are PostgreSQL's empty templates, a plain create.
@@ -1737,12 +1811,11 @@ pub fn parse_database_statement(sql: &str) -> Option<Result<DatabaseStatement, S
                     });
                 }
             }
-            // `WITH OWNER`, `ENCODING` and the rest are silently
-            // accepted by nothing here; saying so beats creating a database
-            // that ignores half of what was asked for.
+            // Nothing is accepted and ignored: saying so beats creating a
+            // database that is not what was asked for.
             if tokens.len() > index + 1 {
                 return Some(Err(format!(
-                    "CREATE DATABASE takes no options here; unexpected {:?}",
+                    "CREATE DATABASE does not take this option here: {:?}",
                     tokens[index + 1]
                 )));
             }
@@ -1881,11 +1954,47 @@ mod tests {
 
     #[test]
     fn unsupported_options_are_reported_rather_than_ignored() {
-        // OWNER is taken (the roles work); the rest are still refused.
-        assert!(
-            parse_database_statement("CREATE DATABASE x WITH ENCODING 'LATIN1'")
-                .unwrap()
-                .is_err()
+        // OWNER is taken (the roles work), and a value every database has.
+        for sql in [
+            "CREATE DATABASE x WITH ENCODING 'LATIN1'",
+            "CREATE DATABASE x ENCODING='SQL_ASCII'",
+            "CREATE DATABASE x TABLESPACE fast",
+            "CREATE DATABASE x CONNECTION LIMIT 5",
+            "CREATE DATABASE x IS_TEMPLATE true",
+            "CREATE DATABASE x LC_COLLATE 'de_DE.UTF-8'",
+            "CREATE DATABASE x ENCODING",
+            "CREATE DATABASE x OID 5",
+        ] {
+            assert!(parse_database_statement(sql).unwrap().is_err(), "{sql}");
+        }
+    }
+
+    /// Catches the option a tool's dialog always sends refused though it
+    /// asks for what every database is.
+    #[test]
+    fn options_that_are_already_true_are_taken() {
+        let made = |owner: Option<&str>| {
+            Some(Ok(DatabaseStatement::Create {
+                name: "x".into(),
+                if_not_exists: false,
+                owner: owner.map(str::to_string),
+                encryption: None,
+            }))
+        };
+        for sql in [
+            "CREATE DATABASE x ENCODING = 'UTF8'",
+            "CREATE DATABASE x encoding='utf-8'",
+            "CREATE DATABASE x WITH ENCODING 'UTF8' TEMPLATE = template0",
+            "CREATE DATABASE x TEMPLATE template0 ENCODING DEFAULT",
+        ] {
+            assert_eq!(parse_database_statement(sql), made(None), "{sql}");
+        }
+        assert_eq!(
+            parse_database_statement(
+                "CREATE DATABASE x\n    WITH\n    OWNER = bob\n    ENCODING = 'UTF8'\n    TABLESPACE = pg_default\n    \
+                 CONNECTION LIMIT = -1\n    IS_TEMPLATE = False;"
+            ),
+            made(Some("bob"))
         );
     }
 
