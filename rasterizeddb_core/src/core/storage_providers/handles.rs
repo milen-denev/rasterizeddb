@@ -323,8 +323,12 @@ pub(super) fn register(held: &Arc<dyn Held>) {
 /// `SET CONFIG storage.max_open_files`; 0: derived.
 static CONFIGURED: AtomicU64 = AtomicU64::new(0);
 
+/// Sets the budget; one below what is open closes idle files now. Waiting for
+/// the next file to be opened, a server whose tables were all open already
+/// never closed one.
 pub fn set_max_open_files(n: u64) {
     CONFIGURED.store(n, Ordering::Relaxed);
+    make_room();
 }
 
 /// Table-file handles open now, in this process.

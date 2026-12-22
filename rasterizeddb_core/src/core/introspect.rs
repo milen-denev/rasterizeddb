@@ -4505,7 +4505,7 @@ async fn set_config_in(database: Option<&Arc<Database>>, key: &str, value: &str)
 /// from the settings file ([`apply_saved_hot_keys`]). `replication.*` and
 /// `vacuum.enabled` act on an open database and are neither.
 const PROCESS_WIDE_SECTIONS: &[&str] = &[
-    "wal", "filter", "query_stats", "auto_compact", "partition", "index_snapshot", "shard", "roles", "foreign_keys", "mssql",
+    "wal", "storage", "filter", "query_stats", "auto_compact", "partition", "index_snapshot", "shard", "roles", "foreign_keys", "mssql",
     "data_checksums", "scrub",
     "analytics", "semantic", "js",
 ];
@@ -5396,6 +5396,7 @@ mod tests {
             ("data_checksums.verify", "perhaps"),
             ("scrub.repair_from_peers", "perhaps"),
             ("scrub.interval_hours", "often"),
+            ("storage.max_open_files", "many"),
             ("scrub.rate_mb", "fast"),
             ("semantic.enabled", "perhaps"),
             ("semantic.threads", "many"),
