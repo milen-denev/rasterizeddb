@@ -185,9 +185,9 @@ async fn lock_timeout_zero_waits_unbounded() {
     tokio::time::sleep(Duration::from_millis(1600)).await;
     assert!(!waiter.is_finished(), "the unbounded wait ended before the holder did");
     ok(&db, &mut h, "COMMIT").await;
-    let (_, out, took) = finish("INSERT under lock_timeout = 0", waiter).await;
+    // How long it took is not asked: its task may start after this one sleeps.
+    let (_, out, _) = finish("INSERT under lock_timeout = 0", waiter).await;
     assert_eq!(out.unwrap_or_else(|e| panic!("{e}")), 0);
-    assert!(took >= Duration::from_millis(1600));
 }
 
 /// Cancellation ends a wait with 57014 (here `statement_timeout`, the same
