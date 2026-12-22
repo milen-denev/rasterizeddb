@@ -327,6 +327,14 @@ async fn a_write_that_reads_its_own_parent_reads_it_as_it_was() {
         ("DELETE FROM ev WHERE (SELECT count(*) FROM ev) = 3", "0 0"),
         ("DELETE FROM ev WHERE id IN (SELECT id FROM ev GROUP BY id HAVING count(*) = 2)", "1 1"),
         ("DELETE FROM ev USING ev o WHERE o.id = ev.id AND o.d = '2026-01-05'", "1 1"),
+        // Behind a WITH.
+        ("WITH q AS (SELECT sum(v) AS s FROM ev) UPDATE ev SET v = v + (SELECT s FROM q)", "3 12"),
+        ("WITH q AS (SELECT id, count(*) AS n FROM ev GROUP BY id) UPDATE ev SET v = q.n FROM q WHERE q.id = ev.id", "3 5"),
+        ("WITH q AS (SELECT id FROM ev WHERE v = 1), r AS (SELECT id FROM q WHERE id = 1) UPDATE ev SET v = 7 WHERE id IN (SELECT id FROM r)", "3 15"),
+        ("WITH q AS (SELECT sum(v) AS s FROM ev) UPDATE ev SET d = d + 32, v = v + (SELECT s FROM q) WHERE d < '2026-02-01'", "3 6"),
+        ("WITH q AS (SELECT id FROM ev GROUP BY id HAVING count(*) = 2) DELETE FROM ev USING q WHERE q.id = ev.id", "1 1"),
+        ("WITH q AS (SELECT id + 5 AS id, d, v + 1 AS v FROM ev) INSERT INTO ev SELECT id, d, v FROM q", "6 9"),
+        ("INSERT INTO ev (id, d, v) WITH q AS (SELECT id, d, v FROM ev) SELECT id + 5, d, 0 FROM q", "6 3"),
     ];
     for in_block in [false, true] {
         for (write, expected) in writes {
@@ -346,6 +354,28 @@ async fn a_write_that_reads_its_own_parent_reads_it_as_it_was() {
             }
         }
     }
+}
+
+/// What a WITH item before a write may not do: be worked out once for each
+/// partition when that shows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_with_item_that_answers_anew_does_not_feed_a_write_of_a_parent() {
+    let db = db().await;
+    let mut s = session(&db);
+    days(&db, "wv").await;
+    ok(&db, &mut s, "INSERT INTO wv VALUES (TIMESTAMPTZ '2026-01-02 00:00:00+00', 4)").await;
+    ok(&db, &mut s, "CREATE TABLE wq (id INT)").await;
+    ok(&db, &mut s, "INSERT INTO wq VALUES (1), (2)").await;
+    let before = pg_rows(&db, &mut s, "SELECT count(*)::text, sum(a)::text FROM wv").await;
+    for write in [
+        "WITH q AS (SELECT random() AS r) UPDATE wv SET a = 0 WHERE (SELECT r FROM q) >= 0",
+        "WITH q AS (DELETE FROM wq RETURNING id) DELETE FROM wv USING q WHERE wv.a = q.id",
+    ] {
+        let e = send(&db, &mut s, write).await.expect_err(write);
+        assert!(e.contains("0A000"), "{write}: {e}");
+    }
+    assert_eq!(pg_rows(&db, &mut s, "SELECT count(*)::text, sum(a)::text FROM wv").await, before);
+    assert_eq!(pg_rows(&db, &mut s, "SELECT count(*)::text FROM wq").await[0][0].as_deref(), Some("2"));
 }
 
 /// Such a write beside another writer of its rows loses no update: replayed

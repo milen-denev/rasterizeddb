@@ -15412,9 +15412,10 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         return if has("(the disk is full)") { "53100" } else { "58030" };
     }
     // A partition that could not be opened for lack of file descriptors
-    // (`partition::table::out_of_resources`): `insufficient_resources`, as
+    // (`partition::table::out_of_resources`), or a table or database that
+    // could not be made (`handles::require`): `insufficient_resources`, as
     // PostgreSQL reports running out of them. Early, for the reason above.
-    if has("insufficient resources: partition") {
+    if has("insufficient resources: ") {
         return "53000";
     }
     // A collecting aggregate past PostgreSQL's size limit

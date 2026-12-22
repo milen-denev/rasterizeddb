@@ -144,7 +144,8 @@ async fn begin_own(database: &Arc<Database>, state: &mut SessionState) -> io::Re
 /// `USING` table, the parent again): run a partition at a time, all of it
 /// has to read as of one moment, before any partition was written.
 pub(super) async fn writes_a_parent_and_reads(database: &Arc<Database>, stmt: &str) -> bool {
-    let starts = |word: &str| crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), word);
+    let written = &stmt[after_with(stmt)..];
+    let starts = |word: &str| crate::core::sql_scan::starts_with_keyword(written.trim_start(), word);
     if !database.has_table(dp::PART_TABLE) || !(starts("UPDATE") || starts("DELETE")) || !dp::may_name_a_parent(database, stmt).await {
         return false;
     }
@@ -1551,6 +1552,24 @@ fn with_items(stmt: &str) -> Vec<(String, std::ops::Range<usize>, bool)> {
     out
 }
 
+/// Where the statement proper starts, after its leading WITH; 0 without one.
+fn after_with(stmt: &str) -> usize {
+    match crate::core::rql::cte::split_with(stmt) {
+        Ok(Some((_, outer))) if stmt.ends_with(outer.as_str()) => stmt.len() - outer.len(),
+        _ => 0,
+    }
+}
+
+/// `WITH … INSERT INTO t … SELECT …` as `INSERT INTO t … WITH … SELECT …`,
+/// which is the same statement with its items beside the query that reads
+/// them. `None` for one whose rows are not from a query.
+fn with_in_source(stmt: &str) -> Option<String> {
+    let at = after_with(stmt);
+    let (with, insert) = stmt.split_at(at);
+    let query = insert_query(insert)?;
+    (at > 0).then(|| format!("{}{} {}", &insert[..query.start], with.trim(), &insert[query.start..]))
+}
+
 /// Whether a reference to `name` at `at` reads a WITH item rather than the
 /// table: an item is seen after its body, and inside it only when recursive.
 /// `WITH t AS (SELECT * FROM t)` reads the table `t`.
@@ -1679,6 +1698,16 @@ async fn rewrite_once(
         let Some(planned) = tri!(plan(state, stmt, &refs, &parents)) else {
             let target = refs.iter().find(|r| r.mode != TableMode::AccessShare).expect("an INSERT has a target");
             let loaded = parents.iter().find(|l| l.parent.name.eq_ignore_ascii_case(&target.name)).expect("a target is loaded");
+            if after_with(stmt) > 0 {
+                let moved = with_in_source(stmt);
+                let target = moved.as_deref().and_then(|text| {
+                    lock_set::relation_references(text).into_iter().find(|r| r.mode != TableMode::AccessShare && r.name == target.name)
+                });
+                let (Some(text), Some(target)) = (moved, target) else {
+                    return Ok(Err(refuse("0A000", WRITES_FROM_INSIDE)));
+                };
+                return Box::pin(route_insert(database, state, &text, &target, loaded)).await;
+            }
             // Its source may read parents: those reads are rewritten when the
             // statements made here run.
             return Box::pin(route_insert(database, state, stmt, target, loaded)).await;
@@ -1753,6 +1782,9 @@ async fn parents_of(database: &Arc<Database>, state: &SessionState, refs: &[lock
     Ok(parents)
 }
 
+const WRITES_FROM_INSIDE: &str = "this statement writes a partitioned table from inside another statement (a WITH query, MERGE): \
+                                  write it with a plain INSERT, UPDATE or DELETE";
+
 /// A statement written for the partitions `parents` have.
 struct Planned {
     rewrite: Rewrite,
@@ -1781,7 +1813,12 @@ fn plan_into(
     crate::core::rql::prepared::note_rewritten();
     let of = |name: &str| parents.iter().find(|l| l.parent.name.eq_ignore_ascii_case(name));
     let first = stmt.trim_start().split(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("").to_ascii_uppercase();
-    let verb: Option<&'static str> = match first.as_str() {
+    // A write behind a leading WITH is that write, each partition's with the
+    // same items before it.
+    let items = with_items(stmt);
+    let start = after_with(stmt);
+    let written_as = stmt[start..].trim_start().split(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("").to_ascii_uppercase();
+    let verb: Option<&'static str> = match written_as.as_str() {
         "INSERT" => Some("INSERT"),
         "UPDATE" => Some("UPDATE"),
         "DELETE" => Some("DELETE"),
@@ -1792,15 +1829,16 @@ fn plan_into(
         refs.iter().filter(|r| !reads_only && r.mode != TableMode::AccessShare && of(&r.name).is_some()).collect();
     let target = match (written.as_slice(), verb) {
         ([], _) => None,
-        ([one], Some(_)) if stmt[..one.span.start].matches(|c: char| c == '(').count() == 0 => Some(*one),
-        _ => {
-            return Err(refuse(
-                "0A000",
-                "this statement writes a partitioned table from inside another statement (a WITH query, MERGE): \
-                 write it with a plain INSERT, UPDATE or DELETE",
-            ));
-        }
+        ([one], Some(_)) if one.span.start >= start && !stmt[start..one.span.start].contains('(') => Some(*one),
+        _ => return Err(refuse("0A000", WRITES_FROM_INSIDE)),
     };
+    // An item that writes would write once for each partition.
+    let item_writes = |body: &str| {
+        ["INSERT", "UPDATE", "DELETE", "MERGE"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(&body[after_with(body)..], w))
+    };
+    if target.is_some() && items.iter().any(|(_, body, _)| item_writes(stmt[body.clone()].trim_start())) {
+        return Err(refuse("0A000", WRITES_FROM_INSIDE));
+    }
     let single = lock_set::single_relation(stmt);
     // An `INSERT … SELECT`'s query, when it reads one relation: narrowed by
     // its own condition as a statement of its own is. Read through every
@@ -1925,7 +1963,7 @@ fn plan_into(
         return Ok(None);
     }
     let moves_key = verb == "UPDATE"
-        && assigned_columns(stmt).iter().any(|c| loaded.parent.keys.iter().any(|k| c.eq_ignore_ascii_case(k)));
+        && assigned_columns(&stmt[start..]).iter().any(|c| loaded.parent.keys.iter().any(|k| c.eq_ignore_ascii_case(k)));
     let reachable = match single.as_ref().filter(|s| s.name.eq_ignore_ascii_case(&target.name)) {
         Some(s) => loaded.parent.reachable(&constraints(loaded, &s.conjuncts)),
         None => loaded.parent.partitions.iter().collect(),
@@ -1945,6 +1983,20 @@ fn plan_into(
             apply(&all)
         })
         .collect();
+    // Each partition's statement works the items out again, over the same
+    // rows: the same answer, unless an item asks for another each time.
+    if statements.len() > 1
+        && items.iter().any(|(_, body, _)| crate::core::rql::replicated_values::calls_volatile(&stmt[body.clone()]))
+    {
+        return Err(refuse(
+            "0A000",
+            format!(
+                "a WITH query that calls a volatile function (random(), clock_timestamp()) cannot feed an {verb} of the \
+                 partitioned table \"{}\": keep its rows in a temporary table first",
+                loaded.parent.name
+            ),
+        ));
+    }
     // An `UPDATE` of the key: a row it leaves outside its partition's
     // bound moves, as PostgreSQL moves it. After every partition's update,
     // each partition's strays go through the parent (routed as an INSERT

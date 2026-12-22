@@ -1732,6 +1732,8 @@ impl Database {
     pub async fn try_new_named(location: &str, in_memory: bool, name: &str) -> Result<Self, String> {
         let mut installed_root_log = false;
         if !in_memory {
+            use crate::core::storage_providers::handles;
+            handles::require(handles::FOR_A_DATABASE).map_err(|e| e.to_string())?;
             let dir_exists = tokio::fs::metadata(location).await.is_ok();
 
             if !dir_exists {
@@ -4845,6 +4847,7 @@ impl Database {
             warn!("CREATE TABLE refused: {}", reason);
             return Err(io::Error::new(io::ErrorKind::AlreadyExists, reason));
         }
+        crate::core::storage_providers::handles::require(crate::core::storage_providers::handles::FOR_A_TABLE)?;
         self.add_table_unguarded(create_table).await
     }
 

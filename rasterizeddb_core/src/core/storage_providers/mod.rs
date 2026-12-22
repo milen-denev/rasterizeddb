@@ -1,5 +1,6 @@
 pub mod backend;
 pub mod file_sync;
+pub mod handles;
 pub mod helpers;
 pub mod inplace_seq;
 #[cfg(feature = "kv_storage")]

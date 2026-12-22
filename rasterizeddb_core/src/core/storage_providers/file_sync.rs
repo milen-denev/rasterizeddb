@@ -25,6 +25,7 @@ use smallvec::SmallVec;
 
 // Removed chunk cache; no longer need helpers::Chunk
 
+use super::handles::{Files, Held, retrying};
 use super::{CRC, traits::StorageIO};
 use crate::core::index_store::gated_io::{Failure, GatedIo, Site};
 
@@ -344,7 +345,8 @@ impl LocalStorageProvider {
         // sampled the old length in between (see `crate::core::torn_tail`).
         crate::core::wal::lower_floor_for(&self.location, Path::new(&self.file_str), len)?;
         {
-            let file = self.write_file.write();
+            let _writing = self.write_file.write();
+            let file = self.files.main.get()?;
             file.set_len(len)?;
             let _synced = crate::core::sync_audit::note("file.data", Path::new(&self.file_str));
             file.sync_all()?;
@@ -390,7 +392,7 @@ impl LocalStorageProvider {
     /// Only the overwritten range is copied, clipped to the file's current
     /// length — bytes past the end have nothing to restore.
     fn overwrite_with_undo(
-        file: &mut std::fs::File,
+        mut file: &std::fs::File,
         position: u64,
         buffer: &[u8],
     ) -> Result<(), (io::Error, io::Result<()>)> {
@@ -409,7 +411,7 @@ impl LocalStorageProvider {
             while got < undo.len() {
                 #[cfg(unix)]
                 let n = std::os::unix::fs::FileExt::read_at(
-                    &*file,
+                    file,
                     &mut undo[got..],
                     position + got as u64,
                 );
@@ -903,10 +905,14 @@ enum LandRound {
 /// writer bumping the staged-length counters — the read path's cost is the
 /// shared `append_file` lock, not these.
 pub struct LocalStorageProvider {
-    pub(super) append_file: Arc<RwLock<std::fs::File>>,
-    pub(super) write_file: Arc<RwLock<std::fs::File>>,
-    // Dedicated read-only handles so read paths avoid lock contention.
-    pub(super) read_file: RcArc<std::fs::File>,
+    /// Held by whoever appends to the main file, and to publish the two
+    /// lengths together.
+    pub(super) append_file: Arc<RwLock<()>>,
+    /// Held by whoever writes in place through the handle's cursor.
+    pub(super) write_file: Arc<RwLock<()>>,
+    /// The handles, shared by every clone; an idle file's are closed under
+    /// pressure and opened again when used (`handles`).
+    pub(super) files: Arc<Files>,
     pub(crate) location: String,
     pub(crate) table_name: String,
     pub(crate) file_str: String,
@@ -915,8 +921,7 @@ pub struct LocalStorageProvider {
     pub(crate) inplace: Arc<super::inplace_seq::InPlaceSeq>,
     // temp staging file used for append_data()
     pub(crate) temp_file_str: String,
-    pub(super) temp_file: Arc<RwLock<std::fs::File>>,
-    pub(super) temp_read_file: RcArc<std::fs::File>,
+    pub(super) temp_file: Arc<RwLock<()>>,
     // In-memory mirror of staged temp bytes (fast path for reads).
     pub(super) temp_mem: RwLock<Vec<u8>>,
     pub(super) temp_mem_len: AtomicU64,
@@ -957,22 +962,12 @@ pub struct LocalStorageProvider {
     /// `position + len` cannot outrun the allocator, because a provider that
     /// appends only ever overwrites *within* the length it already handed out.
     pub(super) inplace_end: AtomicU64,
-    // Memory map published with ArcSwap and owned by Arc to allow thread-local caches to own a handle safely.
-    pub(crate) _memory_map: Arc<ArcSwap<Mmap>>,
-    /// What the per-thread cache holds of `_memory_map`, so this provider can
-    /// let go of every thread's copy when it goes ([`CachedMaps`]).
-    tls_maps: CachedMaps,
-    // Monotonic generation counter; bumped whenever the mmap is refreshed.
-    // Used to cheaply invalidate per-thread cached mmap handles.
-    pub(crate) mmap_gen: AtomicU64,
-    /// Identifies this provider's mapping in the per-thread cache, for the life
-    /// of the process. See [`next_mmap_key`].
-    pub(crate) mmap_key: u64,
+    /// The mapping reads go through.
+    pub(crate) mapped: Arc<Mapped>,
     /// When a reader last had the mapping made again for being short
     /// (`StorageIO::refresh_resident`), in milliseconds of [`refresh_clock`].
     refreshed_ms: AtomicU64,
     pub(crate) hash: u32,
-    _locked: AtomicBool,
     // true when there is data in temp_file waiting to be flushed
     temp_has_data: AtomicBool,
     /// The main file's directory entry is known durable: this handle created
@@ -993,39 +988,124 @@ pub struct LocalStorageProvider {
     commit: Arc<CommitState>,
 }
 
+/// One provider's mapping of its file, and what each thread caches of it.
+///
+/// Apart from the provider so the open-file budget (`handles`) can drop an
+/// idle file's mapping: a read that finds none makes it again.
+pub(crate) struct Mapped {
+    memory_map: ArcSwap<Mmap>,
+    /// What the per-thread cache holds of `memory_map`, so this provider can
+    /// let go of every thread's copy when it goes ([`CachedMaps`]).
+    tls_maps: CachedMaps,
+    /// Monotonic generation counter; bumped whenever the mmap is refreshed.
+    /// Used to cheaply invalidate per-thread cached mmap handles.
+    pub(crate) mmap_gen: AtomicU64,
+    /// Identifies this provider's mapping in the per-thread cache, for the life
+    /// of the process. See [`next_mmap_key`].
+    pub(crate) mmap_key: u64,
+    /// Held while the mapping is replaced.
+    locked: AtomicBool,
+    /// Read or written since the open-file budget last looked.
+    used: AtomicBool,
+    files: Arc<Files>,
+}
+
+impl Mapped {
+    /// Maps the file behind `files`, and counts it in the open-file budget.
+    fn new(files: Arc<Files>) -> io::Result<Arc<Mapped>> {
+        let map = map_whole(&*files.read()?)?;
+        let mapped = Arc::new(Mapped {
+            memory_map: ArcSwap::new(map),
+            tls_maps: CachedMaps::default(),
+            mmap_gen: AtomicU64::new(1),
+            mmap_key: next_mmap_key(),
+            locked: AtomicBool::new(false),
+            used: AtomicBool::new(true),
+            files,
+        });
+        let held: Arc<dyn Held> = mapped.clone();
+        super::handles::register(&held);
+        Ok(mapped)
+    }
+
+    #[inline(always)]
+    fn note_use(&self) {
+        // Loaded first: every reader of the file shares the line.
+        if !self.used.load(Ordering::Relaxed) {
+            self.used.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Puts `map` in place; the caller holds `locked`.
+    fn publish(&self, map: Arc<Mmap>) {
+        self.memory_map.store(map.clone());
+        // Before the generation moves, so a cache that sees the new
+        // generation refreshes from the new holder.
+        self.tls_maps.replace(map);
+        // Bump generation to invalidate thread-local caches.
+        // Acquire/Release pairing ensures that if a thread observes a new generation,
+        // it also observes the newly stored mmap.
+        self.mmap_gen.fetch_add(1, Ordering::Release);
+    }
+}
+
+impl Mapped {
+    fn unmapped(files: Arc<Files>) -> Arc<Mapped> {
+        Arc::new(Mapped {
+            memory_map: ArcSwap::new(no_map()),
+            tls_maps: CachedMaps::default(),
+            mmap_gen: AtomicU64::new(1),
+            mmap_key: next_mmap_key(),
+            locked: AtomicBool::new(false),
+            used: AtomicBool::new(true),
+            files,
+        })
+    }
+}
+
+impl Held for Mapped {
+    fn files(&self) -> &Files {
+        &self.files
+    }
+
+    fn used(&self) -> &AtomicBool {
+        &self.used
+    }
+
+    fn let_go(&self) -> bool {
+        // Being mapped now, so in use; and it may be this very thread's.
+        if self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            return false;
+        }
+        self.publish(no_map());
+        self.locked.store(false, Ordering::Release);
+        self.files.close_main();
+        true
+    }
+}
+
 unsafe impl Sync for LocalStorageProvider {}
 unsafe impl Send for LocalStorageProvider {}
 
 impl Clone for LocalStorageProvider {
     fn clone(&self) -> Self {
-        let map = Arc::new(unsafe {
-            map_for_reads(&std::fs::File::open(&self.file_str).unwrap()).unwrap()
+        // A mapping of its own over the same handles. Without one its reads
+        // go to the handle, which reports what is wrong.
+        let mapped = Mapped::new(self.files.clone()).unwrap_or_else(|e| {
+            error!("{} could not be mapped: {}", self.file_str, e);
+            Mapped::unmapped(self.files.clone())
         });
-
-        let read_file = RcArc::new(
-            std::fs::File::options()
-                .read(true)
-                .open(&self.file_str)
-                .unwrap(),
-        );
-        let temp_read_file = RcArc::new(
-            std::fs::File::options()
-                .read(true)
-                .open(&self.temp_file_str)
-                .unwrap(),
-        );
 
         Self {
             append_file: self.append_file.clone(),
             write_file: self.write_file.clone(),
-            read_file,
+            files: self.files.clone(),
             location: self.location.clone(),
             table_name: self.table_name.clone(),
             file_str: self.file_str.clone(),
             inplace: self.inplace.clone(),
             temp_file_str: self.temp_file_str.clone(),
             temp_file: self.temp_file.clone(),
-            temp_read_file,
             temp_mem: RwLock::new(self.temp_mem.read().clone()),
             temp_mem_len: AtomicU64::new(self.temp_mem_len.load(Ordering::Acquire)).into(),
             temp_file_len: AtomicU64::new(self.temp_file_len.load(Ordering::Acquire)).into(),
@@ -1033,13 +1113,9 @@ impl Clone for LocalStorageProvider {
                 .into(),
             inplace_end: AtomicU64::new(self.inplace_end.load(std::sync::atomic::Ordering::SeqCst))
                 .into(),
-            _memory_map: Arc::new(arc_swap::ArcSwap::new(map)),
-            mmap_gen: AtomicU64::new(1).into(),
-            tls_maps: CachedMaps::default(),
-            mmap_key: next_mmap_key(),
+            mapped,
             refreshed_ms: AtomicU64::new(0),
             hash: CRC.checksum(format!("{}+++{}", self.location, self.table_name).as_bytes()),
-            _locked: AtomicBool::new(false).into(),
             temp_has_data: AtomicBool::new(self.temp_has_data.load(Ordering::Relaxed)).into(),
             entry_synced: AtomicBool::new(self.entry_synced.load(Ordering::Acquire)),
             entry_shared: self.entry_shared.clone(),
@@ -1125,6 +1201,35 @@ unsafe fn map_for_reads(file: &std::fs::File) -> io::Result<Mmap> {
         options.len(0);
     }
     unsafe { options.map(file) }
+}
+
+/// `e` again, for a caller that keeps the first.
+fn reported(e: &io::Error) -> io::Error {
+    match e.raw_os_error() {
+        Some(code) => io::Error::from_raw_os_error(code),
+        None => io::Error::new(e.kind(), e.to_string()),
+    }
+}
+
+/// The whole of `file`, mapped. An empty file has nothing to map, and a
+/// mapping of it would hold it open for nothing.
+fn map_whole(file: &std::fs::File) -> io::Result<Arc<Mmap>> {
+    if file.metadata()?.len() == 0 {
+        return Ok(no_map());
+    }
+    // SAFETY: a table file is shortened only by `truncate`, which replaces
+    // the mapping.
+    Ok(Arc::new(unsafe { map_for_reads(file)? }))
+}
+
+/// A mapping of nothing, which every read finds too short.
+fn no_map() -> Arc<Mmap> {
+    static NONE: OnceLock<Arc<Mmap>> = OnceLock::new();
+    NONE.get_or_init(|| {
+        let empty = MmapOptions::new().len(0).map_anon().and_then(|map| map.make_read_only());
+        Arc::new(empty.expect("a mapping of no bytes"))
+    })
+    .clone()
 }
 
 /// The least time between two remaps a reader asks for
@@ -1264,7 +1369,16 @@ fn next_mmap_key() -> u64 {
 }
 
 impl LocalStorageProvider {
+    /// [`Self::try_new`], for the callers that have no way to report a file
+    /// that cannot be opened.
     pub async fn new(location: &str, table_name: Option<&str>) -> LocalStorageProvider {
+        Self::try_new(location, table_name).await.unwrap_or_else(|e| {
+            panic!("could not open {} in {location}: {e}", table_name.unwrap_or("CONFIG_TABLE.db"))
+        })
+    }
+
+    /// Opens a table file, creating it if it is not there.
+    pub async fn try_new(location: &str, table_name: Option<&str>) -> io::Result<LocalStorageProvider> {
         if let Some(table_name) = table_name {
             let delimiter = if cfg!(unix) {
                 "/"
@@ -1300,36 +1414,15 @@ impl LocalStorageProvider {
             // journal commit, ~30 for one CREATE TABLE.
             let created_main = !file_path.exists() && !file_path.is_file();
             if created_main {
-                _ = std::fs::File::create(&file_str).unwrap();
+                retrying(|| std::fs::File::create(&file_str))?;
             }
-
-            let file_append = std::fs::File::options()
-                .read(true)
-                .append(true)
-                .open(&file_str)
-                .unwrap();
-
-            let file_write = std::fs::File::options()
-                .read(true)
-                .write(true)
-                .open(&file_str)
-                .unwrap();
-
-            let file_read_mmap = std::fs::File::options()
-                .read(true)
-                .write(true)
-                .open(&file_str)
-                .unwrap();
-
-            let read_file =
-                RcArc::new(std::fs::File::options().read(true).open(&file_str).unwrap());
 
             // Ensure temp staging file exists next to main file
             let temp_file_str = format!("{}.tmp", file_str);
 
             let created_temp = !Path::new(&temp_file_str).exists();
             if created_temp {
-                _ = std::fs::File::create(&temp_file_str).unwrap();
+                retrying(|| std::fs::File::create(&temp_file_str))?;
             }
             let mut entry_synced = false;
             if created_main || created_temp {
@@ -1339,19 +1432,6 @@ impl LocalStorageProvider {
                 crate::core::sync_path::report_failed_sync("the directory entry", std::path::Path::new(&temp_file_str), synced);
             }
 
-            let temp_file = std::fs::File::options()
-                .create(true)
-                .read(true)
-                .write(true)
-                .open(&temp_file_str)
-                .unwrap();
-
-            let temp_read_file = RcArc::new(
-                std::fs::File::options()
-                    .read(true)
-                    .open(&temp_file_str)
-                    .unwrap(),
-            );
 
             #[cfg(not(test))]
             let temp_len = std::fs::metadata(&temp_file_str)
@@ -1383,34 +1463,26 @@ impl LocalStorageProvider {
                 temp_len
             };
 
-            let map = Arc::new(ArcSwap::new(Arc::new(unsafe {
-                map_for_reads(&file_read_mmap).unwrap()
-            })));
-
-            let file_len = file_read_mmap.metadata().unwrap().len();
+            let (files, file_len) = Files::open(&file_str, &temp_file_str)?;
+            let files = Arc::new(files);
 
             let local_storage_provider = LocalStorageProvider {
-                append_file: Arc::new(RwLock::new(file_append)),
-                write_file: Arc::new(RwLock::new(file_write)),
-                read_file,
+                append_file: Default::default(),
+                write_file: Default::default(),
+                mapped: Mapped::new(files.clone())?,
+                files,
                 location: final_location.to_string(),
                 table_name: table_name.to_string(),
                 inplace: super::inplace_seq::for_path(&file_str),
                 file_str: file_str.clone(),
                 temp_file_str,
-                temp_file: Arc::new(RwLock::new(temp_file)),
-                temp_read_file,
+                temp_file: Default::default(),
                 temp_mem: RwLock::new(Vec::new()),
                 temp_mem_len: AtomicU64::new(0).into(),
                 file_len: AtomicU64::new(file_len).into(),
                 inplace_end: AtomicU64::new(0).into(),
-                _memory_map: map,
-                mmap_gen: AtomicU64::new(1).into(),
-                tls_maps: CachedMaps::default(),
-                mmap_key: next_mmap_key(),
                 refreshed_ms: AtomicU64::new(0),
                 hash: CRC.checksum(format!("{}+++{}", final_location, table_name).as_bytes()),
-                _locked: AtomicBool::new(false).into(),
                 temp_file_len: AtomicU64::new(temp_len).into(),
                 temp_has_data: AtomicBool::new(false).into(),
                 entry_synced: AtomicBool::new(entry_synced),
@@ -1427,7 +1499,7 @@ impl LocalStorageProvider {
             }
 
             local_storage_provider.register_with_wal();
-            local_storage_provider
+            Ok(local_storage_provider)
         } else {
             let delimiter = if cfg!(unix) {
                 "/"
@@ -1448,49 +1520,15 @@ impl LocalStorageProvider {
 
             let file_str = format!("{}{}{}", location_str, delimiter, "CONFIG_TABLE.db");
 
-            _ = std::fs::File::create(&file_str).unwrap();
+            retrying(|| std::fs::File::create(&file_str))?;
             crate::core::sync_path::report_failed_sync("the directory entry", std::path::Path::new(&file_str), crate::core::wal::sync_parent_dir(std::path::Path::new(&file_str)));
-
-            let file_append = std::fs::File::options()
-                .read(true)
-                .append(true)
-                .open(&file_str)
-                .unwrap();
-
-            let file_write = std::fs::File::options()
-                .read(true)
-                .write(true)
-                .open(&file_str)
-                .unwrap();
-
-            let file_read_mmap = std::fs::File::options()
-                .read(true)
-                .write(true)
-                .open(&file_str)
-                .unwrap();
-
-            let read_file =
-                RcArc::new(std::fs::File::options().read(true).open(&file_str).unwrap());
 
             // Ensure temp staging file exists next to main file
             let temp_file_str = format!("{}.tmp", file_str);
             if !Path::new(&temp_file_str).exists() {
-                _ = std::fs::File::create(&temp_file_str).unwrap();
+                retrying(|| std::fs::File::create(&temp_file_str))?;
                 crate::core::sync_path::report_failed_sync("the directory entry", std::path::Path::new(&temp_file_str), crate::core::wal::sync_parent_dir(std::path::Path::new(&temp_file_str)));
             }
-            let temp_file = std::fs::File::options()
-                .create(true)
-                .read(true)
-                .write(true)
-                .open(&temp_file_str)
-                .unwrap();
-
-            let temp_read_file = RcArc::new(
-                std::fs::File::options()
-                    .read(true)
-                    .open(&temp_file_str)
-                    .unwrap(),
-            );
             #[cfg(not(test))]
             let temp_len = std::fs::metadata(&temp_file_str)
                 .map(|m| m.len())
@@ -1521,16 +1559,14 @@ impl LocalStorageProvider {
                 temp_len
             };
 
-            let map = Arc::new(ArcSwap::new(Arc::new(unsafe {
-                map_for_reads(&file_read_mmap).unwrap()
-            })));
-
-            let file_len = file_read_mmap.metadata().unwrap().len();
+            let (files, file_len) = Files::open(&file_str, &temp_file_str)?;
+            let files = Arc::new(files);
 
             let local_storage_provider = LocalStorageProvider {
-                append_file: Arc::new(RwLock::new(file_append)),
-                write_file: Arc::new(RwLock::new(file_write)),
-                read_file,
+                append_file: Default::default(),
+                write_file: Default::default(),
+                mapped: Mapped::new(files.clone())?,
+                files,
                 location: location_str.to_string(),
                 // The name the log keys this file by: it must be the file this
                 // provider writes, or its records would carry `temp.db`'s id.
@@ -1538,19 +1574,13 @@ impl LocalStorageProvider {
                 inplace: super::inplace_seq::for_path(&file_str),
                 file_str: file_str.clone(),
                 temp_file_str,
-                temp_file: Arc::new(RwLock::new(temp_file)),
-                temp_read_file,
+                temp_file: Default::default(),
                 temp_mem: RwLock::new(Vec::new()),
                 temp_mem_len: AtomicU64::new(0).into(),
                 file_len: AtomicU64::new(file_len).into(),
                 inplace_end: AtomicU64::new(0).into(),
-                _memory_map: map,
-                mmap_gen: AtomicU64::new(1).into(),
-                tls_maps: CachedMaps::default(),
-                mmap_key: next_mmap_key(),
                 refreshed_ms: AtomicU64::new(0),
                 hash: CRC.checksum(format!("{}+++{}", location_str, "CONFIG_TABLE.db").as_bytes()),
-                _locked: AtomicBool::new(false).into(),
                 temp_file_len: AtomicU64::new(temp_len).into(),
                 temp_has_data: AtomicBool::new(false).into(),
                 entry_synced: AtomicBool::new(false),
@@ -1564,7 +1594,7 @@ impl LocalStorageProvider {
             }
 
             local_storage_provider.register_with_wal();
-            local_storage_provider
+            Ok(local_storage_provider)
         }
     }
 
@@ -1664,7 +1694,7 @@ impl LocalStorageProvider {
     /// for append, so bytes left past `file_len` would put the next append's
     /// bytes after them while it reports `file_len` as their offset. The
     /// staged copy is untouched either way, so the flush can be retried.
-    fn land_into_main(&self, main: &mut std::fs::File, bytes: &[u8]) -> io::Result<()> {
+    fn land_into_main(&self, mut main: &std::fs::File, bytes: &[u8]) -> io::Result<()> {
         let at = self.file_len.load(Ordering::Acquire);
         if let Err(e) = main.write_all(bytes).and_then(|()| main.flush()) {
             if let Err(cut) = cut_append_file(main, &self.file_str, at) {
@@ -1731,8 +1761,9 @@ impl LocalStorageProvider {
         if self.temp_mem_len.load(Ordering::Acquire) == len as u64 {
             let mem = self.temp_mem.write();
             if mem.len() == len {
-                let mut main = self.append_file.write();
-                self.land_into_main(&mut main, &mem)?;
+                let _appending = self.append_file.write();
+                let main = self.files.append.get()?;
+                self.land_into_main(&main, &mem)?;
                 let _synced = crate::core::sync_audit::note("file.data", Path::new(&self.file_str));
                 synced = main.sync_all();
                 // The mirror is deliberately NOT cleared yet. Until the length
@@ -1754,13 +1785,16 @@ impl LocalStorageProvider {
             // Read all staged bytes from the temp file.
             // NOTE: we keep using the locked temp handle to avoid cursor races with staging writes.
             {
-                let mut temp = self.temp_file.write();
+                let _staging = self.temp_file.write();
+                let temp = self.files.temp.get()?;
+                let mut temp: &std::fs::File = &temp;
                 temp.seek(SeekFrom::Start(0))?;
                 temp.read_exact(&mut buf[..])?;
             }
 
-            let mut main = self.append_file.write();
-            self.land_into_main(&mut main, &buf[..])?;
+            let _appending = self.append_file.write();
+            let main = self.files.append.get()?;
+            self.land_into_main(&main, &buf[..])?;
             let _synced = crate::core::sync_audit::note("file.data", Path::new(&self.file_str));
             synced = main.sync_all();
 
@@ -1793,10 +1827,12 @@ impl LocalStorageProvider {
         }
         self.temp_mem_len.store(0, Ordering::Release);
         {
-            let mut temp = self.temp_file.write();
-            temp.seek(SeekFrom::Start(0))?;
-            temp.set_len(0)?;
-            let _ = temp.flush();
+            let _staging = self.temp_file.write();
+            if let Some(temp) = self.files.staging()? {
+                temp.set_len(0)?;
+            }
+            // Open only while it holds bytes: most files are never staged to.
+            self.files.temp.close();
         }
 
         // Clear pending flag
@@ -1809,37 +1845,38 @@ impl LocalStorageProvider {
         if !MAPS_FILES {
             return;
         }
-        // Reuse the dedicated read-only handle; avoids repeated open/close overhead.
-        let file = &*self.read_file;
+        self.mapped.note_use();
+        // Before the lock below: opening the file may close others, which
+        // takes theirs.
+        let file = self.files.read();
 
         // Acquire a simple spin lock to serialize remapping
         while self
-            ._locked
+            .mapped
+            .locked
             .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
             .is_err()
         {
             std::hint::spin_loop();
         }
 
-        // Create new memory map with the current file size
-        let map = Arc::new(unsafe { map_for_reads(file).unwrap() });
-        self._memory_map.store(map.clone());
-        // Before the generation moves, so a cache that sees the new
-        // generation refreshes from the new holder.
-        self.tls_maps.replace(map);
-
-        // Bump generation to invalidate thread-local caches.
-        // Acquire/Release pairing ensures that if a thread observes a new generation,
-        // it also observes the newly stored mmap.
-        self.mmap_gen.fetch_add(1, Ordering::Release);
-
-        self._locked.store(false, Ordering::Release);
+        // Create new memory map with the current file size. Without one the
+        // old must go all the same: it may span bytes a truncation cut off.
+        // Reads then go to the handle, which reports what is wrong.
+        let map = file.and_then(|file| map_whole(&file)).unwrap_or_else(|e| {
+            error!("{} could not be mapped: {}", self.file_str, e);
+            no_map()
+        });
+        self.mapped.publish(map);
+        self.mapped.locked.store(false, Ordering::Release);
     }
 
     #[inline(always)]
     fn with_cached_mmap<R>(&self, f: impl FnOnce(&Mmap) -> R) -> R {
-        let provider_key = self.mmap_key;
-        let generation = self.mmap_gen.load(Ordering::Acquire);
+        let mapped = &*self.mapped;
+        mapped.note_use();
+        let provider_key = mapped.mmap_key;
+        let generation = mapped.mmap_gen.load(Ordering::Acquire);
         TLS_MMAP_CACHE.with(|cell| {
             let mut cache = cell.borrow_mut();
             let (entries, next) = &mut *cache;
@@ -1851,7 +1888,7 @@ impl LocalStorageProvider {
                     // load it was with the `Arc<Mmap>` held directly. In the
                     // entry of this provider's older generation if there is
                     // one, else in the next in turn.
-                    let holder = self.tls_maps.current(&self._memory_map);
+                    let holder = mapped.tls_maps.current(&mapped.memory_map);
                     // SAFETY: a holder of a live provider (this one) is never
                     // emptied; see `CachedMap`.
                     let map: *const Mmap = unsafe { (*holder.map.get()).as_deref() }
@@ -1938,7 +1975,7 @@ impl LocalStorageProvider {
 
     #[inline(always)]
     pub fn is_locked(&self) -> bool {
-        self._locked.load(Ordering::Relaxed)
+        self.mapped.locked.load(Ordering::Relaxed)
     }
 
     #[inline(always)]
@@ -2085,7 +2122,7 @@ impl LocalStorageProvider {
             // millions of subsequent reads, while spawn_blocking incurs tokio
             // scheduler + parking_lot mutex overhead on every call.
             if overall_copied < start_copied + phase1_target {
-                let mmap_len_now = self._memory_map.load().len() as u64;
+                let mmap_len_now = self.mapped.memory_map.load().len() as u64;
                 if main_len > mmap_len_now {
                     self.update_memory_map();
                     let still_needed = (start_copied + phase1_target) - overall_copied;
@@ -2107,19 +2144,25 @@ impl LocalStorageProvider {
             // dwarfs the syscall itself. Briefly blocking the worker is fine
             // here because the only reason we get here is a true cache miss
             // beyond mmap coverage that the remap above couldn't fix.
-            while overall_copied < start_copied + phase1_target {
+            let main = if overall_copied < start_copied + phase1_target {
+                self.mapped.note_use();
+                Some(self.files.read()?)
+            } else {
+                None
+            };
+            while let Some(main) = main.as_ref().filter(|_| overall_copied < start_copied + phase1_target) {
                 let needed = (start_copied + phase1_target) - overall_copied;
                 let dst = &mut buffer[overall_copied..overall_copied + needed];
 
                 #[cfg(unix)]
                 let n = {
                     use std::os::unix::fs::FileExt;
-                    self.read_file.read_at(dst, *position)?
+                    main.read_at(dst, *position)?
                 };
                 #[cfg(windows)]
                 let n = {
                     use std::os::windows::fs::FileExt;
-                    self.read_file.seek_read(dst, *position)?
+                    main.seek_read(dst, *position)?
                 };
 
                 if n == 0 {
@@ -2153,16 +2196,17 @@ impl LocalStorageProvider {
                     let needed = to_read - copied;
                     let current_temp_pos = *position - main_len;
                     let dst = &mut buffer[overall_copied..overall_copied + needed];
+                    let staged = self.files.temp.get()?;
 
                     #[cfg(unix)]
                     let n = {
                         use std::os::unix::fs::FileExt;
-                        self.temp_read_file.read_at(dst, current_temp_pos)?
+                        staged.read_at(dst, current_temp_pos)?
                     };
                     #[cfg(windows)]
                     let n = {
                         use std::os::windows::fs::FileExt;
-                        self.temp_read_file.seek_read(dst, current_temp_pos)?
+                        staged.seek_read(dst, current_temp_pos)?
                     };
 
                     overall_copied += n;
@@ -2237,8 +2281,9 @@ impl LocalStorageProvider {
         // is safe for the one kind of write that comes here.
         let written = {
             use crate::core::pos_io::FileExt;
-            let file = self.write_file.write();
-            self.inplace.write(|| file.write_all_at(buffer, position))
+            let _writing = self.write_file.write();
+            self.mapped.note_use();
+            self.files.main.get().and_then(|file| self.inplace.write(|| file.write_all_at(buffer, position)))
         };
         let written_ok = written.is_ok();
         if let Err(e) = written {
@@ -2312,8 +2357,11 @@ impl LocalStorageProvider {
         // put back if the write fails part-way, so a failed overwrite leaves
         // the old row rather than a mix of two.
         let written = {
-            let mut file = self.write_file.write();
-            self.inplace.write(|| Self::overwrite_with_undo(&mut file, position, buffer))
+            let _writing = self.write_file.write();
+            self.mapped.note_use();
+            self.files.main.get().map_err(|e| (e, Ok(()))).and_then(|file| {
+                self.inplace.write(|| Self::overwrite_with_undo(&file, position, buffer))
+            })
         };
         if let Err((e, restored)) = written {
             if let Err(restore) = restored {
@@ -2398,18 +2446,26 @@ impl StorageIO for LocalStorageProvider {
             failed_appends::record(&self.location, &self.file_str, txn, io::Error::other("injected append failure"));
             return (self.file_len.load(Ordering::Acquire), txn);
         }
-        let mut file = self.append_file.write();
+        let appending = self.append_file.write();
+        self.mapped.note_use();
+        let file = self.files.append.get();
         // `file_len` is the append allocator, and this is where these bytes go.
         let at = self.file_len.load(Ordering::Acquire);
         #[cfg(test)]
-        let written = match failed_appends::SHORT_APPEND.with(|h| h.take()) {
-            Some(keep) => file
-                .write_all(&buffer[..keep.min(buffer.len())])
-                .and_then(|()| Err(io::Error::other("injected short append"))),
-            None => file.write_all(buffer).and_then(|()| file.flush()),
-        };
+        let written = file.as_ref().map_err(reported).and_then(|file| {
+            let mut file: &std::fs::File = file;
+            match failed_appends::SHORT_APPEND.with(|h| h.take()) {
+                Some(keep) => file
+                    .write_all(&buffer[..keep.min(buffer.len())])
+                    .and_then(|()| Err(io::Error::other("injected short append"))),
+                None => file.write_all(buffer),
+            }
+        });
         #[cfg(not(test))]
-        let written = file.write_all(buffer).and_then(|()| file.flush());
+        let written = file.as_ref().map_err(reported).and_then(|file| {
+            let mut file: &std::fs::File = file;
+            file.write_all(buffer)
+        });
         if let Err(e) = written {
             // A write can fail part-way — a full disk, EIO — with some of the
             // bytes already in the file. This used to `unwrap()`: the panic
@@ -2417,13 +2473,16 @@ impl StorageIO for LocalStorageProvider {
             // the next append's offset no longer described where its bytes
             // landed. Cut back to the allocator's end instead, leave `file_len`
             // where it was, and fail the transaction at `commit_durable`.
-            if let Err(cut) = cut_append_file(&file, &self.file_str, at) {
+            // Nothing was written if the file could not be opened.
+            if let Ok(file) = &file
+                && let Err(cut) = cut_append_file(file, &self.file_str, at)
+            {
                 let _ = self.commit.poison(format!(
                     "append to {} failed ({}) and could not be cut back: {}",
                     self.file_str, e, cut
                 ));
             }
-            drop(file);
+            drop(appending);
             error!("append to {} failed: {}", self.file_str, e);
             failed_appends::record(&self.location, &self.file_str, txn, e);
             return (at, txn);
@@ -2437,7 +2496,7 @@ impl StorageIO for LocalStorageProvider {
         // Release the append lock before any flush. Holding it across the flush
         // would serialize appends behind the device and leave nothing for the
         // shared commit to batch.
-        drop(file);
+        drop(appending);
 
         // A directory being bulk-loaded takes neither a log record nor a flush:
         // the loader syncs every file once at the end, and a load that dies
@@ -2466,7 +2525,7 @@ impl StorageIO for LocalStorageProvider {
             })
         };
 
-        let mmap_len = self._memory_map.load().len() as u64;
+        let mmap_len = self.mapped.memory_map.load().len() as u64;
         if new_len > mmap_len + REMAP_GROWTH_THRESHOLD {
             self.update_memory_map();
         }
@@ -2535,7 +2594,8 @@ impl StorageIO for LocalStorageProvider {
         // (which nests `temp_mem` -> `append_file` and never takes `temp_file`
         // while holding `temp_mem`).
         let mut mem = self.temp_mem.write();
-        let mut tf = self.temp_file.write();
+        let tf = self.temp_file.write();
+        let staging = self.files.staging();
 
         // Placed by the staged length, not by seeking to the file's end: the
         // length is what reads, the flush and `temp_mem` all go by, and after
@@ -2543,19 +2603,24 @@ impl StorageIO for LocalStorageProvider {
         // hold both locks here.
         let staged_at = self.temp_file_len.load(Ordering::Acquire);
         #[cfg(test)]
-        let written = match failed_appends::SHORT_APPEND.with(|h| h.take()) {
-            Some(keep) => tf
-                .seek(SeekFrom::Start(staged_at))
-                .and_then(|_| tf.write_all(&buffer[..keep.min(buffer.len())]))
-                .and_then(|()| Err(io::Error::other("injected short staged append"))),
-            None => tf
-                .seek(SeekFrom::Start(staged_at))
-                .and_then(|_| tf.write_all(buffer)),
-        };
+        let written = staging.as_ref().map_err(reported).and_then(|file| {
+            let Some(file) = file else { return Ok(()) };
+            let mut file: &std::fs::File = file;
+            file.seek(SeekFrom::Start(staged_at))?;
+            match failed_appends::SHORT_APPEND.with(|h| h.take()) {
+                Some(keep) => file
+                    .write_all(&buffer[..keep.min(buffer.len())])
+                    .and_then(|()| Err(io::Error::other("injected short staged append"))),
+                None => file.write_all(buffer),
+            }
+        });
         #[cfg(not(test))]
-        let written = tf
-            .seek(SeekFrom::Start(staged_at))
-            .and_then(|_| tf.write_all(buffer));
+        let written = staging.as_ref().map_err(reported).and_then(|file| {
+            let Some(file) = file else { return Ok(()) };
+            let mut file: &std::fs::File = file;
+            file.seek(SeekFrom::Start(staged_at))?;
+            file.write_all(buffer)
+        });
         if let Err(e) = written {
             // A full disk or a file-size limit (EFBIG) can stop the write
             // part-way. This used to `unwrap()`, and the panic left the partial
@@ -2566,7 +2631,9 @@ impl StorageIO for LocalStorageProvider {
             // and nothing mirrored; the partial bytes are cut back off, and the
             // failure is reported by the `commit_durable` that lands staged
             // bytes, which every caller makes before calling the copy durable.
-            if let Err(cut) = tf.set_len(staged_at) {
+            if let Ok(Some(file)) = &staging
+                && let Err(cut) = file.set_len(staged_at)
+            {
                 let _ = self.commit.poison(format!(
                     "staged append to {} failed ({}) and could not be cut back: {}",
                     self.temp_file_str, e, cut
@@ -2578,8 +2645,6 @@ impl StorageIO for LocalStorageProvider {
             failed_appends::record_staged(&self.file_str, e);
             return self.file_len.load(Ordering::Acquire) + staged_at;
         }
-        let _ = tf.flush();
-
         // Mirror staged bytes in memory for faster read-back.
         mem.extend_from_slice(buffer);
 
@@ -2618,7 +2683,7 @@ impl StorageIO for LocalStorageProvider {
 
         // Hold our own handle to the mapping. If a concurrent append re-maps
         // the file, this Arc keeps the region we handed out alive.
-        let map: std::sync::Arc<Mmap> = std::sync::Arc::clone(&*self._memory_map.load());
+        let map: std::sync::Arc<Mmap> = std::sync::Arc::clone(&*self.mapped.memory_map.load());
         if end > map.len() as u64 {
             return None;
         }
@@ -2808,7 +2873,7 @@ impl StorageIO for LocalStorageProvider {
     }
 
     fn refresh_resident(&self) -> bool {
-        if !MAPS_FILES || self._memory_map.load().len() as u64 >= self.load_file_len() {
+        if !MAPS_FILES || self.mapped.memory_map.load().len() as u64 >= self.load_file_len() {
             return false;
         }
         // One reader in each interval makes it again; the others, and this
@@ -2889,19 +2954,20 @@ impl StorageIO for LocalStorageProvider {
             GatedIo::record_failure(&self.location, &self.table_name, Failure::Untokened, e);
             return;
         });
-        let mut file = self.write_file.write();
-        let written = self.inplace.write(|| file.seek(seek).and_then(|_| file.write_all(buffer)))
-            .and_then(|()| file.flush())
-            .and_then(|()| {
-                let _synced = crate::core::sync_audit::note("file.data", Path::new(&self.file_str));
-                file.sync_all()
-            });
+        let writing = self.write_file.write();
+        self.mapped.note_use();
+        let written = self.files.main.get().and_then(|file| {
+            let mut file: &std::fs::File = &file;
+            self.inplace.write(|| file.seek(seek).and_then(|_| file.write_all(buffer)))?;
+            let _synced = crate::core::sync_audit::note("file.data", Path::new(&self.file_str));
+            file.sync_all()
+        });
         if let Err(e) = written {
             // Used to `unwrap()`. The trait gives this no way to return the
             // error and there is no old copy to restore, so the file is
             // poisoned: every later `commit_durable` on it fails rather than
             // reporting success over bytes that may be half-written.
-            drop(file);
+            drop(writing);
             let _ = self.commit.poison(format!(
                 "write to {} at {:?} failed: {}",
                 self.file_str, seek, e
@@ -2934,48 +3000,16 @@ impl StorageIO for LocalStorageProvider {
         _ = std::fs::File::create(&file_str).unwrap();
         crate::core::sync_path::report_failed_sync("the directory entry", std::path::Path::new(&file_str), crate::core::wal::sync_parent_dir(std::path::Path::new(&file_str)));
 
-        let file_append = std::fs::File::options()
-            .read(true)
-            .append(true)
-            .open(&file_str)
-            .unwrap();
-
-        let file_write = std::fs::File::options()
-            .read(true)
-            .write(true)
-            .open(&file_str)
-            .unwrap();
-
-        let file_read_mmap = std::fs::File::options()
-            .read(true)
-            .write(true)
-            .open(&file_str)
-            .unwrap();
-
-        let read_file = RcArc::new(std::fs::File::options().read(true).open(&file_str).unwrap());
-
-        // Do NOT truncate here. We may be opening an existing companion file (e.g. FIELDS.db)
-        // from tests or runtime, and truncation would destroy previously appended data.
-        let file_len = file_read_mmap.metadata().unwrap().len();
-
         let temp_file_str = format!("{}.tmp", file_str);
         if !Path::new(&temp_file_str).exists() {
             _ = std::fs::File::create(&temp_file_str).unwrap();
             crate::core::sync_path::report_failed_sync("the directory entry", std::path::Path::new(&temp_file_str), crate::core::wal::sync_parent_dir(std::path::Path::new(&temp_file_str)));
         }
-        let temp_file = std::fs::File::options()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(&temp_file_str)
-            .unwrap();
-
-        let temp_read_file = RcArc::new(
-            std::fs::File::options()
-                .read(true)
-                .open(&temp_file_str)
-                .unwrap(),
-        );
+        // Do NOT truncate here. We may be opening an existing companion file (e.g. FIELDS.db)
+        // from tests or runtime, and truncation would destroy previously appended data.
+        let (files, file_len) = Files::open(&file_str, &temp_file_str)
+            .unwrap_or_else(|e| panic!("could not open {file_str}: {e}"));
+        let files = Arc::new(files);
 
         // Preserve any existing staged temp bytes; tests may rely on persistence across openings.
         let mut staged_len = std::fs::metadata(&temp_file_str)
@@ -2994,30 +3028,23 @@ impl StorageIO for LocalStorageProvider {
         }
 
         let local_storage_provider = Self {
-            append_file: Arc::new(RwLock::new(file_append)),
-            write_file: Arc::new(RwLock::new(file_write)),
-            read_file,
+            append_file: Default::default(),
+            write_file: Default::default(),
+            mapped: Mapped::new(files.clone()).unwrap_or_else(|e| panic!("could not map {file_str}: {e}")),
+            files,
             location: final_location.to_string(),
             table_name: "temp.db".to_string(),
             inplace: super::inplace_seq::for_path(&file_str),
             file_str: file_str.clone(),
             temp_file_str,
-            temp_file: Arc::new(RwLock::new(temp_file)),
-            temp_read_file,
+            temp_file: Default::default(),
             temp_mem: RwLock::new(Vec::new()),
             temp_mem_len: AtomicU64::new(0).into(),
             temp_file_len: AtomicU64::new(staged_len).into(),
             file_len: AtomicU64::new(file_len).into(),
             inplace_end: AtomicU64::new(0).into(),
-            _memory_map: Arc::new(ArcSwap::new(Arc::new(unsafe {
-                map_for_reads(&file_read_mmap).unwrap()
-            }))),
-            mmap_gen: AtomicU64::new(1).into(),
-            tls_maps: CachedMaps::default(),
-            mmap_key: next_mmap_key(),
             refreshed_ms: AtomicU64::new(0),
             hash: CRC.checksum(format!("{}+++{}", final_location, "temp.db").as_bytes()),
-            _locked: AtomicBool::new(false).into(),
             temp_has_data: AtomicBool::new(false).into(),
             entry_synced: AtomicBool::new(false),
             entry_shared: None,
@@ -3121,35 +3148,14 @@ impl StorageIO for LocalStorageProvider {
         // created too (see `new`).
         let created_main = !file_path.exists();
         if created_main {
-            std::fs::File::create(file_path)?;
+            retrying(|| std::fs::File::create(file_path))?;
         }
-
-        let file_append = std::fs::File::options()
-            .read(true)
-            .append(true)
-            .open(file_path)?;
-
-        let file_write = std::fs::File::options()
-            .read(true)
-            .write(true)
-            .open(file_path)?;
-
-        let file_read_mmap = std::fs::File::options()
-            .read(true)
-            .write(true)
-            .open(file_path)?;
-
-        let read_file = RcArc::new(
-            std::fs::File::options()
-                .read(true)
-                .open(file_path)?,
-        );
 
         let temp_file_str = format!("{}.tmp", new_table);
 
         let created_temp = !Path::new(&temp_file_str).exists();
         if created_temp {
-            std::fs::File::create(&temp_file_str)?;
+            retrying(|| std::fs::File::create(&temp_file_str))?;
         }
         // Inside `sharing_entry_syncs` the directory is synced once for
         // every file created there, not here.
@@ -3163,47 +3169,31 @@ impl StorageIO for LocalStorageProvider {
         // Returned above when the sync failed.
         let entry_synced = created_main && entry_shared.is_none();
 
-        let temp_file = std::fs::File::options()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(&temp_file_str)?;
-
-        let temp_read_file = RcArc::new(
-            std::fs::File::options()
-                .read(true)
-                .open(&temp_file_str)?,
-        );
-
         let staged_len = std::fs::metadata(&temp_file_str)
             .map(|m| m.len())
             .unwrap_or(0);
 
-        let file_len = file_read_mmap.metadata()?.len();
+        let (files, file_len) = Files::open(&new_table, &temp_file_str)?;
+        let files = Arc::new(files);
 
         let local_storage_provider = Self {
-            append_file: Arc::new(RwLock::new(file_append)),
-            write_file: Arc::new(RwLock::new(file_write)),
-            read_file,
+            append_file: Default::default(),
+            write_file: Default::default(),
+            mapped: Mapped::new(files.clone())?,
+            files,
             location: final_location.to_string(),
             table_name: name.to_string(),
             inplace: super::inplace_seq::for_path(&new_table),
             file_str: new_table.clone(),
             temp_file_str,
-            temp_file: Arc::new(RwLock::new(temp_file)),
-            temp_read_file,
+            temp_file: Default::default(),
             temp_mem: RwLock::new(Vec::new()),
             temp_mem_len: AtomicU64::new(0).into(),
             temp_file_len: AtomicU64::new(staged_len).into(),
             file_len: AtomicU64::new(file_len).into(),
             inplace_end: AtomicU64::new(0).into(),
-            _memory_map: Arc::new(ArcSwap::new(Arc::new(unsafe { map_for_reads(&file_read_mmap)? }))),
-            mmap_gen: AtomicU64::new(1).into(),
-            tls_maps: CachedMaps::default(),
-            mmap_key: next_mmap_key(),
             refreshed_ms: AtomicU64::new(0),
             hash: CRC.checksum(format!("{}+++{}", final_location, name).as_bytes()),
-            _locked: AtomicBool::new(false).into(),
             temp_has_data: AtomicBool::new(false).into(),
             entry_synced: AtomicBool::new(entry_synced),
             entry_shared,
@@ -3710,9 +3700,9 @@ mod test {
                 super::failed_appends::NO_UNDO.set(!undo);
                 let t = std::time::Instant::now();
                 for i in 0..N {
-                    let mut file = p.write_file.write();
+                    let _writing = p.write_file.write();
                     super::LocalStorageProvider::overwrite_with_undo(
-                        &mut file,
+                        &p.files.main.get().unwrap(),
                         (i * 64) % ((1 << 20) - 64),
                         &[7u8; 64],
                     )

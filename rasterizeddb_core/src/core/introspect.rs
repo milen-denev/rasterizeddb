@@ -3809,6 +3809,16 @@ const CONFIG_KEYS: &[ConfigKey] = &[
         help: "how long an automatic compaction retries the log checkpoint, its table stopped, before keeping the file tails; 0 never checkpoints",
     },
     ConfigKey {
+        section: "storage",
+        key: "max_open_files",
+        hot: true,
+        set_with: "SET CONFIG storage.max_open_files = 0",
+        options: "",
+        help: "file handles table files may hold in this process, across databases, two for each file in use; past it \
+               the files of idle tables are closed, and opened again by their next use; 0 derives it: three quarters \
+               of the process's open-file limit less 2,048, and at most a quarter of the machine's (fs.file-max)",
+    },
+    ConfigKey {
         section: "partition",
         key: "open_budget",
         hot: true,
@@ -4068,6 +4078,7 @@ fn config(database: &Arc<Database>) -> Vec<Row> {
             ("auto_compact", "time_share_pct") => crate::auto_compact_time_share_pct().to_string(),
             ("auto_compact", "checkpoint_wait_ms") => crate::auto_compact_checkpoint_wait_ms().to_string(),
             ("roles", "create_database_roles") => crate::auth::create_database_roles().to_string(),
+            ("storage", "max_open_files") => crate::core::storage_providers::handles::limit().to_string(),
             ("partition", "open_budget") => crate::core::partition::budget::process_figures().0.to_string(),
             ("partition", "max_open") => crate::core::partition::budget::settings::max_open().to_string(),
             ("partition", "idle_close_secs") => crate::core::partition::budget::settings::idle_close_secs().to_string(),
@@ -4756,6 +4767,22 @@ fn set_process_wide(key: &str, section: &str, name: &str, value: &str) -> Result
                 return Err(format!("{key} is {was}; an epoch never goes down"));
             }
             return Ok(format!("{key} is now {n}"));
+        }
+        "storage" if name == "max_open_files" => {
+            use crate::core::storage_providers::handles;
+            let n: u64 = value
+                .trim()
+                .trim_matches('\'')
+                .parse()
+                .map_err(|_| format!("`{}` is not a whole number for {}", value, key))?;
+            handles::set_max_open_files(n);
+            // The budget in effect, as SHOW CONFIG reports it.
+            let in_effect = handles::limit();
+            Ok(if n == 0 {
+                format!("{key} is now derived from the open-file limits: {in_effect}")
+            } else {
+                format!("{key} is now {in_effect}")
+            })
         }
         "partition" => {
             use crate::core::partition::budget::settings;

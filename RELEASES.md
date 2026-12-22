@@ -17,6 +17,14 @@
 
 - A read takes its snapshot after it has locked the parent and listed the partitions, so a row it can see is in a partition it reads. `LOCK TABLE parent` locks the parent and all its partitions ([docs/declarative-partitioning.md](docs/declarative-partitioning.md)).
 
+- **`WITH … INSERT`, `UPDATE` and `DELETE` work on a partitioned table.** They were refused with `0A000`. Still refused: a `WITH` query that itself writes, and, for a write that reaches several partitions, one that calls `random()` or another function with a new answer at every call.
+
+### Open files
+
+- **A table needs about a third of the open files it did**: two for each of its files instead of six.
+- **The files of idle tables are closed when the server holds too many**, and opened again by the next statement that uses them. Until now they stayed open until the server stopped, and a server with hundreds of databases could use up the machine's limit and stop other programs from opening files. The limit is `SET CONFIG storage.max_open_files` ([docs/open-files.md](docs/open-files.md)). Linux and macOS; Windows has no such limit.
+- `CREATE TABLE` and `CREATE DATABASE` fail with `53000` when no file can be opened. The connection was closed.
+
 ### Columnar tables (preview)
 
 - `pg_rdb_columnar_partitions` and `SHOW PARTITIONS` say `column_only` in `storage` for a column-only table, where they said `columnar`.
