@@ -2742,83 +2742,81 @@ fn row_in_list(
 /// ordinary `(a = 1) AND (b = 2)` and a tuple `IN` list are both left alone.
 pub(crate) fn expand_row_value_comparisons(clause: &str) -> Result<String, String> {
     const OPS: &[&str] = &[">=", "<=", "<>", "!=", "=", ">", "<"];
-    let mut current = clause.to_string();
+    // One pass, left to right. A comparison's own form is gone through in its
+    // turn, for one inside it: it has a level less each time.
+    let mut out = String::new();
+    let mut copied = 0usize;
+    let bytes = clause.as_bytes();
+    let mut quote: Option<u8> = None;
 
-    // Bounded: each pass replaces one comparison with a form that has no
-    // top-level comma, so the count strictly decreases.
-    for _ in 0..64 {
-        let bytes = current.as_bytes();
-        let mut quote: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
         let mut replacement: Option<(usize, usize, String)> = None;
-
-        let mut i = 0usize;
-        while i < bytes.len() {
-            let c = bytes[i];
-            match quote {
-                Some(q) => {
-                    if c == q {
-                        quote = None;
-                    }
+        let c = bytes[i];
+        match quote {
+            Some(q) => {
+                if c == q {
+                    quote = None;
                 }
-                None => {
-                    if c == b'\'' || c == b'"' {
-                        quote = Some(c);
-                    } else if c == b'(' && !opens_a_call(&current, i) {
-                        if let Some(close) = matching_paren_at(&current, i) {
-                            let left_items = split_row_items(&current[i + 1..close]);
-                            if left_items.len() >= 2 {
-                                let after = &current[close + 1..];
-                                let lead = after.len() - after.trim_start().len();
-                                let rest = after.trim_start();
-                                if let Some((text, end)) =
-                                    row_in_list(&current, close + 1 + lead, &left_items)?
-                                {
-                                    replacement = Some((i, end, text));
-                                } else if let Some(op) =
-                                    OPS.iter().find(|op| rest.starts_with(**op))
-                                {
-                                    let tail = rest[op.len()..].trim_start();
-                                    let consumed = close
-                                        + 1
-                                        + lead
-                                        + op.len()
-                                        + (rest[op.len()..].len() - tail.len());
-                                    if tail.starts_with('(') {
-                                        if let Some(rclose) = matching_paren_at(&current, consumed)
-                                        {
-                                            let right_items =
-                                                split_row_items(&current[consumed + 1..rclose]);
-                                            if right_items.len() == left_items.len() {
-                                                let expanded = match *op {
-                                                    "=" => left_items
-                                                        .iter()
-                                                        .zip(right_items.iter())
-                                                        .map(|(l, r)| format!("{l} = {r}"))
-                                                        .collect::<Vec<_>>()
-                                                        .join(" AND "),
-                                                    "<>" | "!=" => left_items
-                                                        .iter()
-                                                        .zip(right_items.iter())
-                                                        .map(|(l, r)| format!("{l} <> {r}"))
-                                                        .collect::<Vec<_>>()
-                                                        .join(" OR "),
-                                                    other => row_comparison(
-                                                        &left_items,
-                                                        &right_items,
-                                                        other,
-                                                    ),
-                                                };
-                                                replacement =
-                                                    Some((i, rclose + 1, format!("({expanded})")));
-                                            } else {
-                                                return Err(format!(
-                                                    "a row comparison needs the same number \
-                                                     of values on both sides, but the left \
-                                                     has {} and the right has {}",
-                                                    left_items.len(),
-                                                    right_items.len()
-                                                ));
-                                            }
+            }
+            None => {
+                if c == b'\'' || c == b'"' {
+                    quote = Some(c);
+                } else if c == b'(' && !opens_a_call(clause, i) {
+                    if let Some(close) = matching_paren_at(clause, i) {
+                        let left_items = split_row_items(&clause[i + 1..close]);
+                        if left_items.len() >= 2 {
+                            let after = &clause[close + 1..];
+                            let lead = after.len() - after.trim_start().len();
+                            let rest = after.trim_start();
+                            if let Some((text, end)) =
+                                row_in_list(clause, close + 1 + lead, &left_items)?
+                            {
+                                replacement = Some((i, end, text));
+                            } else if let Some(op) =
+                                OPS.iter().find(|op| rest.starts_with(**op))
+                            {
+                                let tail = rest[op.len()..].trim_start();
+                                let consumed = close
+                                    + 1
+                                    + lead
+                                    + op.len()
+                                    + (rest[op.len()..].len() - tail.len());
+                                if tail.starts_with('(') {
+                                    if let Some(rclose) = matching_paren_at(clause, consumed)
+                                    {
+                                        let right_items =
+                                            split_row_items(&clause[consumed + 1..rclose]);
+                                        if right_items.len() == left_items.len() {
+                                            let expanded = match *op {
+                                                "=" => left_items
+                                                    .iter()
+                                                    .zip(right_items.iter())
+                                                    .map(|(l, r)| format!("{l} = {r}"))
+                                                    .collect::<Vec<_>>()
+                                                    .join(" AND "),
+                                                "<>" | "!=" => left_items
+                                                    .iter()
+                                                    .zip(right_items.iter())
+                                                    .map(|(l, r)| format!("{l} <> {r}"))
+                                                    .collect::<Vec<_>>()
+                                                    .join(" OR "),
+                                                other => row_comparison(
+                                                    &left_items,
+                                                    &right_items,
+                                                    other,
+                                                ),
+                                            };
+                                            replacement =
+                                                Some((i, rclose + 1, format!("({expanded})")));
+                                        } else {
+                                            return Err(format!(
+                                                "a row comparison needs the same number \
+                                                 of values on both sides, but the left \
+                                                 has {} and the right has {}",
+                                                left_items.len(),
+                                                right_items.len()
+                                            ));
                                         }
                                     }
                                 }
@@ -2827,20 +2825,18 @@ pub(crate) fn expand_row_value_comparisons(clause: &str) -> Result<String, Strin
                     }
                 }
             }
-            if replacement.is_some() {
-                break;
-            }
-            i += 1;
         }
-
-        match replacement {
-            Some((start, end, text)) => {
-                current = format!("{}{}{}", &current[..start], text, &current[end..]);
-            }
-            None => return Ok(current),
+        if let Some((start, end, text)) = replacement {
+            out.push_str(&clause[copied..start]);
+            out.push_str(&expand_row_value_comparisons(&text)?);
+            copied = end;
+            i = end;
+            continue;
         }
+        i += 1;
     }
-    Err("too many row comparisons in one clause".to_string())
+    out.push_str(&clause[copied..]);
+    Ok(out)
 }
 
 /// What a [`NullSpan`] is, for the constant-NULL folds.

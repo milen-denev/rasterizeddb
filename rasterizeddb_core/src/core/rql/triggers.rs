@@ -988,7 +988,8 @@ fn simple(item: &str) -> Result<PlStmt, Refusal> {
                 None => (item.find('=').ok_or_else(|| ("42601", format!("syntax error in PL/pgSQL: {item}")))?, 1),
             };
             let target = item[..at].trim().to_ascii_lowercase();
-            if target.is_empty() || target.contains(' ') {
+            // (A quoted column's name may hold a space: `NEW."a b" := 1`.)
+            if target.is_empty() || target.split('"').step_by(2).any(|part| part.contains(' ')) {
                 return Err(("42601", format!("syntax error in PL/pgSQL: {item}")));
             }
             PlStmt::Assign { target, expr: item[at + len..].trim().to_string() }

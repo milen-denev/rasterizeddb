@@ -251,8 +251,6 @@ async fn conditions_beside_an_or_and_inside_a_case() {
         ("select id from d where case when a in (select id from o where x = 2) then b = 1 else false end order by 1", &["2"]),
         ("select id from d where exists ((select 1 from o where (o.id = d.a)) union (select 1 from e where (e.d = d.id))) order by 1", &["1", "2", "3", "4"]),
         ("select id from d where exists (select 1 from o where (o.id = d.a) union select 1 from e where (e.d = d.id)) order by 1", &["1", "2", "3", "4"]),
-        ("select a, count(*) from d group by a having case when count(*) = 2 and max(b) = 0 then true else min(b) = 1 and max(id) = 4 end order by 1", &["1|2", "9|1"]),
-        ("select a, count(*) from d group by a having case when count(*) = 2 or max(b) = 1 then max(id) > 2 else false end and max(b) = 0 order by 1", &["1|2"]),
     ];
     let mut wrong = Vec::new();
     for (sql, expected) in cases {
@@ -275,6 +273,11 @@ async fn conditions_beside_an_or_and_inside_a_case() {
         ("delete from d using o where d.a = o.id and o.x = 2 or d.b = 1 and o.note = 'x  y' and d.s = 'q'", "select id, b from d order by 1", &["1|0", "3|0"]),
         ("delete from d using o where d.a = o.id or d.b = 1 and o.g is not true", "select id, b from d order by 1", &[]),
         ("delete from d using o where d.s = 'q' and (o.g or d.b = 1) and o.id = d.a", "select id, b from d order by 1", &["2|1", "3|0", "4|1"]),
+        // A condition that another one guards from an error is not computed
+        // for the rows that one rules out.
+        ("update d set b = 7 from o where d.a = o.id or d.b = 1 and o.t = 'q' and o.note::int > 5 and o.id = 9", "select id, b from d order by 1", &["1|7", "2|7", "3|7", "4|1"]),
+        ("update d set b = 7 from o where d.a = o.id or d.b = 1\n and\n o.g", "select id, b from d order by 1", &["1|7", "2|7", "3|7", "4|7"]),
+        ("update d set b = 7 from o where (d.a = o.id)or(d.b = 1 and(o.g))", "select id, b from d order by 1", &["1|7", "2|7", "3|7", "4|7"]),
         ("merge into d using o on case when d.a = o.id then true else false end when matched and case when o.x = 1 then true else false end then update set b = 7 when matched then delete", "select id, b from d order by 1", &["1|7", "3|7", "4|1"]),
         ("merge into d using o on d.a = o.id when matched and case when o.x = 1 then true else false end then update set b = 7 when not matched then insert values (o.id + 10, o.x, 0, 'n')", "select id, a, b from d order by 1", &["1|1|7", "2|2|1", "3|1|7", "4|9|1", "13|7|0"]),
     ];

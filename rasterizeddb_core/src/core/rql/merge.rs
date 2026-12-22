@@ -160,9 +160,10 @@ fn parse(text: &str) -> Result<Merge, Refusal> {
     // a clause (`WHEN [NOT] MATCHED`), not a CASE's WHEN.
     let mut starts = Vec::new();
     let mut from = 0;
-    while let Some(at) = find_keyword(clauses_text, "WHEN", from) {
+    while let Some(at) = crate::core::rql::join::find_outside_case(clauses_text, "WHEN", from) {
         let after = clauses_text[at + 4..].trim_start().to_ascii_uppercase();
-        if after.starts_with("MATCHED") || after.starts_with("NOT MATCHED") || after.starts_with("NOT\n") {
+        let whole = |word: &str| after.strip_prefix(word).is_some_and(|r| !r.starts_with(|c: char| c.is_alphanumeric() || c == '_'));
+        if whole("MATCHED") || after.starts_with("NOT MATCHED") || after.starts_with("NOT\n") {
             starts.push(at);
         }
         from = at + 4;

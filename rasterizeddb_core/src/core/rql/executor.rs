@@ -9913,6 +9913,8 @@ async fn delete_using_join(
     depth: usize,
     tx: TxId,
 ) -> Result<Vec<u8>, String> {
+    let condition = evenly_spaced(condition);
+    let condition = condition.as_str();
     // The target's key. Without one there is no way to name the row again.
     // Composite on every partitioned target, whose rows are written back
     // through the partitioned `DELETE`, each routed by the key to its one
@@ -10127,6 +10129,8 @@ async fn update_from_join(
         .trim_matches('"')
         .to_string();
     let aliases = vec![target_alias.to_string(), source_alias];
+    let condition = evenly_spaced(condition);
+    let condition = condition.as_str();
     let (join_condition, correlated) = split_correlated_terms(condition, &aliases)?;
     if join_condition.trim().is_empty() {
         return Err(
@@ -10618,7 +10622,7 @@ fn shared_terms(
     let Some(terms) = terms else { return (None, None) };
     let sources = source_aliases(source_clause);
     let (shared, own): (Vec<String>, Vec<String>) = terms.into_iter().partition(|term| {
-        crate::core::sql_scan::contains_ignore_ascii_case(term, b"SELECT")
+        crate::core::rql::join::find_keyword(term, "SELECT", 0).is_some()
             && !sources.iter().any(|s| crate::core::rql::policies::reads_from_outside(term, s))
     });
     let shared: Vec<String> =
@@ -11288,13 +11292,14 @@ fn source_parts(term: &str, target_alias: &str, target_columns: &[String], parts
                     return source_parts(part, target_alias, target_columns, parts);
                 }
                 if reads_the_target(alone, target_alias, target_columns)
-                    || crate::core::sql_scan::contains_ignore_ascii_case(alone, b"SELECT")
+                    || crate::core::rql::join::find_keyword(alone, "SELECT", 0).is_some()
                 {
                     return part.clone();
                 }
-                // Asked again it answers anew: it held when the join asked.
-                if crate::core::rql::replicated_values::calls_volatile(alone) || crate::core::rql::generated::moves_a_sequence(alone) {
-                    return "1 = 1".to_string();
+                // The join asks it of every pair, those another condition here
+                // rules out among them.
+                if may_fail(alone) {
+                    return part.clone();
                 }
                 parts.push(alone.to_string());
                 format!("{SOURCE_PARTS}.p{} = 1", parts.len() - 1)
@@ -11311,6 +11316,85 @@ fn source_parts(term: &str, target_alias: &str, target_columns: &[String], parts
         return each(conjuncts, " AND ");
     }
     term.to_string()
+}
+
+/// Whether computing `condition` can raise an error, or answers anew each
+/// time: anything with a cast, arithmetic or a call in it, by its text.
+fn may_fail(condition: &str) -> bool {
+    const NO_CALL: [&str; 7] = ["ANY", "ALL", "SOME", "IN", "AND", "OR", "NOT"];
+    let bytes = condition.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            quote @ (b'\'' | b'"') => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != quote {
+                    i += 1;
+                }
+            }
+            b'/' | b'%' | b'+' | b'*' | b'^' => return true,
+            b'-' if bytes.get(i + 1) != Some(&b'>') => return true,
+            b':' if bytes.get(i + 1) == Some(&b':') => return true,
+            b'(' => {
+                let before = condition[..i].trim_end();
+                let word = &before[before.rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '"')).map_or(0, |at| {
+                    at + before[at..].chars().next().map_or(1, char::len_utf8)
+                })..];
+                if !word.is_empty() && !NO_CALL.iter().any(|w| w.eq_ignore_ascii_case(word)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    // Calls written without brackets answer anew, or not, as the rest do.
+    crate::core::rql::replicated_values::calls_volatile(condition)
+}
+
+/// `condition` with each run of whitespace outside quotes as one space, and
+/// one between a bracket and an `AND` or `OR` it touches: the readers of a
+/// joined write's condition look for ` AND `.
+fn evenly_spaced(condition: &str) -> String {
+    // Quoted some other way, or a comment: as it is.
+    if ["$", "\\", "--", "/*"].iter().any(|s| condition.contains(s)) {
+        return condition.to_string();
+    }
+    let mut out = String::with_capacity(condition.len());
+    let mut quote: Option<char> = None;
+    let mut chars = condition.trim().char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        if let Some(q) = quote {
+            out.push(c);
+            if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        if c.is_whitespace() {
+            if !out.ends_with(' ') {
+                out.push(' ');
+            }
+            continue;
+        }
+        if c == '\'' || c == '"' {
+            quote = Some(c);
+        }
+        if c.is_ascii_alphabetic() && out.ends_with(')') {
+            let word: String = condition.trim()[at..].chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
+            if word.eq_ignore_ascii_case("AND") || word.eq_ignore_ascii_case("OR") {
+                out.push(' ');
+            }
+        }
+        if c == '(' {
+            let last = out.rsplit(|c: char| !(c.is_alphanumeric() || c == '_')).next().unwrap_or("");
+            if last.eq_ignore_ascii_case("AND") || last.eq_ignore_ascii_case("OR") {
+                out.push(' ');
+            }
+        }
+        out.push(c);
+    }
+    out
 }
 
 /// Whether `term` reads a column of a write's target, by its alias or bare.
@@ -19694,11 +19778,88 @@ async fn seed_sequences(
     target: Option<&crate::core::database::Relation>,
     tx: TxId,
 ) -> Result<(), String> {
+    let Some(target) = target else { return Ok(()) };
+    let names: Vec<String> = crate::core::rql::sequence::named_by(&target.schema().defaults).collect();
+    raise_sequences(database, &names, Some((table_name, target)), tx).await
+}
+
+/// Raises the counters `names` above the rows of every table that reads one
+/// of them, `own` (the insert's target) the last, and marks each done.
+///
+/// Every table, not the insert's alone: the partitions of a `PARTITION BY`
+/// table number their rows from one counter. Raised to the floor of the one
+/// partition the first insert after a restart went to, it handed out ids the
+/// others hold, silently. The marks are made when all are read: another
+/// insert that finds its table marked takes a value at once.
+async fn raise_sequences(
+    database: &Arc<Database>,
+    names: &[String],
+    own: Option<(&str, &crate::core::database::Relation)>,
+    tx: TxId,
+) -> Result<(), String> {
+    use crate::core::rql::sequence;
+    let mut done = Vec::new();
+    let mut read = std::collections::HashSet::new();
+    for (name, table, _) in crate::core::rql::sequence_catalog::implicit_sequences(database) {
+        // (A `CREATE SEQUENCE` one keeps its own place on disk.)
+        if !names.contains(&name)
+            || own.is_some_and(|(own, _)| own.eq_ignore_ascii_case(&table))
+            || sequence::explicit(database.id, &name).is_some()
+            || sequence::is_floored(database.id, &name, &table)
+            || sequence::restarted_by(database.id, &name, tx)
+            || !read.insert(table.clone())
+        {
+            continue;
+        }
+        let relation = database.relation_for(&table, owner(), TableMode::AccessShare).await?;
+        done.extend(Box::pin(seed_from(database, &table, relation.as_ref(), tx)).await?);
+    }
+    if let Some((table, target)) = own {
+        done.extend(Box::pin(seed_from(database, table, Some(target), tx)).await?);
+    }
+    for (name, table) in done {
+        sequence::mark_floored(database.id, &name, &table);
+    }
+    Ok(())
+}
+
+/// Before a `nextval` or `setval` of the implicit sequence `name` (a
+/// `SERIAL` or identity column's) outside an insert: its counter raised, once
+/// in this process, above the rows of the tables that read it. After a
+/// restart `SELECT nextval('t_id_seq')` answered 1 whatever `t` held.
+pub(crate) async fn ready_sequence(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<(), String> {
+    use crate::core::rql::sequence;
+    // Under no table's name: of all of them.
+    const ALL: &str = "";
+    let tx = tx.unwrap_or(crate::core::mvcc::FROZEN_TX);
+    sequence::settle_restarts(database.id, |tx| !database.transactions.unfinished(tx));
+    if sequence::is_floored(database.id, name, ALL)
+        || sequence::explicit(database.id, name).is_some()
+        || sequence::restarted_by(database.id, name, tx)
+    {
+        return Ok(());
+    }
+    Box::pin(raise_sequences(database, &[name.to_ascii_lowercase()], None, tx)).await?;
+    sequence::mark_floored(database.id, name, ALL);
+    Ok(())
+}
+
+/// [`seed_sequences`] for the rows of one table: the counters it raised, each
+/// with the table's name, for the caller to mark
+/// ([`crate::core::rql::sequence::mark_floored`]).
+async fn seed_from(
+    database: &Arc<Database>,
+    table_name: &str,
+    target: Option<&crate::core::database::Relation>,
+    tx: TxId,
+) -> Result<Vec<(String, String)>, String> {
     let (table, partitioned) = match target {
         Some(crate::core::database::Relation::Plain(table)) => (table.clone(), None),
         Some(crate::core::database::Relation::Partitioned(pt)) => (pt.shell().clone(), Some(pt.clone())),
         None => return Ok(()),
     };
+
+    let mut done: Vec<(String, String)> = Vec::new();
 
     // Which columns are serial, and which of their sequences still need a seed.
     let mut wanted: Vec<(String, crate::core::row::schema::SchemaField)> = Vec::new();
@@ -19718,7 +19879,7 @@ async fn seed_sequences(
         }
     }
     if wanted.is_empty() {
-        return Ok(());
+        return Ok(done);
     }
 
     let schema = &table.schema.fields;
@@ -19734,9 +19895,9 @@ async fn seed_sequences(
                 .map_err(|e| format!("could not read '{}' to seed its sequences: {}", table_name, e))?
                 .unwrap_or(0);
             crate::core::rql::sequence::seed(database.id, &name, last);
-            crate::core::rql::sequence::mark_floored(database.id, &name, table_name);
+            done.push((name, table_name.to_string()));
         }
-        return Ok(());
+        return Ok(done);
     }
     if let Some(pt) = partitioned {
         // From the durable reservation when the table has one (§10, phase 3
@@ -19750,13 +19911,13 @@ async fn seed_sequences(
                 .resume_serial(&name)
                 .map_err(|e| format!("could not read '{}' to seed its sequences: {}", table_name, e))?
             {
-                crate::core::rql::sequence::mark_floored(database.id, &name, table_name);
+                done.push((name, table_name.to_string()));
             } else {
                 unseeded.push((name, field));
             }
         }
         if unseeded.is_empty() {
-            return Ok(());
+            return Ok(done);
         }
         let wanted = unseeded;
         let fetch_fields: Vec<crate::core::row::schema::SchemaField> =
@@ -19801,9 +19962,9 @@ async fn seed_sequences(
             // The counter is at or above `last` now, whoever seeded it.
             pt.track_serial(&name, last, true)
                 .map_err(|e| format!("could not reserve '{}''s sequence {}: {}", table_name, name, e))?;
-            crate::core::rql::sequence::mark_floored(database.id, &name, table_name);
+            done.push((name, table_name.to_string()));
         }
-        return Ok(());
+        return Ok(done);
     }
     let rows = match table
         .query_row("", &schema.to_vec(), empty, fetch, None, None)
@@ -19819,7 +19980,7 @@ async fn seed_sequences(
                 table_name,
                 e
             );
-            return Ok(());
+            return Ok(done);
         }
     };
 
@@ -19828,9 +19989,9 @@ async fn seed_sequences(
             crate::core::rql::sequence::max_of_column(&rows, field.write_order, &field.db_type)
                 .unwrap_or(0);
         crate::core::rql::sequence::seed(database.id, &name, last);
-        crate::core::rql::sequence::mark_floored(database.id, &name, table_name);
+        done.push((name, table_name.to_string()));
     }
-    Ok(())
+    Ok(done)
 }
 
 /// Whether `schema` (table `table_name`'s) declares a serial column whose
@@ -23483,7 +23644,7 @@ async fn execute_alter_table_action(
             // arm, reported done and doing nothing, so a restored identity
             // column had no default and every insert failed NOT NULL.
             if first == "ADD" {
-                return match add_identity(&plan.table_name, &schema, &field, detail[3..].trim()) {
+                return match add_identity(&plan.table_name, &schema, &field, detail[3..].trim(), &sequences_named_elsewhere(&database, &plan.table_name)) {
                     Ok(entry) => match database
                         .reload_with(&plan.table_name, |old| async move {
                             crate::core::rql::column_default::append(old.io_schema.clone(), &entry)
@@ -23645,28 +23806,43 @@ async fn execute_alter_table_action(
 /// its kind, after PostgreSQL's checks in its words. The sequence options
 /// are those `CREATE TABLE` accepts, plus `SEQUENCE NAME` when it names that
 /// sequence (`pg_dump` always writes it): this engine names an identity
-/// column's sequence itself.
+/// column's sequence itself. Or one in `elsewhere`, those other tables'
+/// columns count on, which it then shares.
 fn add_identity(
     table: &str,
     schema: &crate::core::row::schema::TableSchema,
     field: &crate::core::row::schema::SchemaField,
     clause: &str,
+    elsewhere: &std::collections::HashSet<String>,
 ) -> Result<crate::core::rql::column_default::ColumnDefault, String> {
     use crate::core::rql::{column_default, sequence};
-    let expected = sequence::sequence_name(table, &field.name);
+    let mut expected = sequence::sequence_name(table, &field.name);
     // `SEQUENCE NAME n` out of the options, checked against the name here.
     let mut clause = clause.to_string();
     if let Some(open) = clause.find('(')
         && let Some(close) = crate::core::sql_scan::matching_close(&clause, open)
     {
-        let options = clause[open + 1..close].to_string();
+        // A quoted name is one word, whatever is in it.
+        let mut quoted = false;
+        let options: String = clause[open + 1..close]
+            .chars()
+            .map(|c| {
+                quoted ^= c == '"';
+                if quoted && c == ' ' { '\u{1}' } else { c }
+            })
+            .collect();
         let words: Vec<&str> = options.split_whitespace().collect();
         if let Some(at) = words
             .windows(2)
             .position(|w| w[0].eq_ignore_ascii_case("SEQUENCE") && w[1].eq_ignore_ascii_case("NAME"))
         {
             let named = words.get(at + 2).ok_or("SEQUENCE NAME names no sequence")?;
-            if sequence::sequence_name_of(named) != expected {
+            let of = sequence::sequence_name_of(&named.replace('\u{1}', " "));
+            // Another table's column counts on it: a partition's identity
+            // column shares its parent's sequence.
+            if elsewhere.contains(&of) {
+                expected = of;
+            } else if of != expected {
                 return Err(format!(
                     "identity option SEQUENCE NAME {named} is not supported: the sequence of identity column \
                      \"{}\" of table \"{table}\" is named {expected}",
