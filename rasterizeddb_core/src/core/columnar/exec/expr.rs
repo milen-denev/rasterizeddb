@@ -361,6 +361,28 @@ impl BE {
         }
     }
 
+    /// Whether it does with an [`Ty::Opaque`] value what the engine cannot:
+    /// anything but show it, pick it (a CASE's branch, all of them of one
+    /// type) and tell whether it is NULL.
+    pub fn looks_inside(&self) -> bool {
+        let held = |e: &BE| e.ty == Ty::Opaque || e.looks_inside();
+        match &self.k {
+            K::Col(_) => false,
+            K::Lit(s) => self.ty == Ty::Opaque && !s.is_null(),
+            K::IsNull(e, _) => e.looks_inside(),
+            K::Case(arms, otherwise) => {
+                let of = |v: &BE| v.looks_inside() || (v.ty == Ty::Opaque) != (self.ty == Ty::Opaque);
+                arms.iter().any(|(c, v)| held(c) || of(v)) || otherwise.as_ref().is_some_and(|o| of(o))
+            }
+            _ if self.ty == Ty::Opaque => true,
+            K::Arith(_, a, b) | K::Cmp(_, a, b) | K::Concat(a, b) => held(a) || held(b),
+            K::Shift { e, .. } | K::Fit { e, .. } | K::Not(e) | K::InList(e, _, _) | K::Like(e, _, _) | K::Cast(e) | K::Extract(_, e)
+            | K::Neg(e) => held(e),
+            K::And(v) | K::Or(v) | K::Func(_, v) => v.iter().any(held),
+            K::Substr(a, b, c) => held(a) || held(b) || c.as_ref().is_some_and(|c| held(c)),
+        }
+    }
+
     /// The expression with every column index mapped through `f`.
     pub fn remap(&self, f: &dyn Fn(usize) -> usize) -> BE {
         match self.k {
@@ -493,6 +515,7 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
         Expr::InList { expr, list, negated } => {
             let mut x = bind(expr, env)?;
             let list = list.iter().map(|item| bind(item, env)).collect::<Result<Vec<_>, _>>()?;
+            not_opaque(&x, "IN")?;
             // Compared in a type that holds them all: `i IN (0.5)` is not
             // `i IN (1)`.
             for b in &list {
@@ -509,6 +532,10 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
         }
         Expr::Like { expr, pattern, negated, case_insensitive } => {
             let mut x = bind(expr, env)?;
+            // (PostgreSQL's LIKE of a `bytea` is of its bytes, not its text.)
+            if x.ty == Ty::Raw(Raw::Bytea) {
+                return Err("LIKE of a bytea".into());
+            }
             if x.ty != Ty::Str {
                 // As its text, as PostgreSQL's `LIKE` on a value cast to it.
                 x = cast(x, Ty::Str).map_err(|_| "LIKE on a value with no text".to_string())?;
@@ -547,6 +574,9 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                 });
             }
             let ty = ty.unwrap_or(Ty::Str);
+            if ty == Ty::Opaque {
+                return Err("a CASE of this type".into());
+            }
             let db = common_db(ty, arms.iter().map(|(_, t)| t).chain(otherwise.iter()));
             // Among instants a `timestamp` branch is the instant it names.
             let zoned = ty == Ty::Ts && db == DbType::DATETIME;
@@ -690,6 +720,7 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                 n => {
                     let Some((rf, ty)) = row_function(n, args.len()) else { return Err(format!("function {n}")) };
                     let mut bound = args.iter().map(|a| bind(a, env)).collect::<Result<Vec<_>, String>>()?;
+                    bound.iter().try_for_each(|b| not_opaque(b, n))?;
                     if ty == Ty::F64 {
                         // Of doubles: a decimal is PostgreSQL's numeric form,
                         // left to the row executor.
@@ -796,7 +827,10 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                     db = Some(bound[0].db.clone());
                     Ty::Ts
                 }
-                Func::Abs => bound.first().map(|b| b.ty).ok_or("ABS()")?,
+                Func::Abs => match bound.first().map(|b| b.ty).ok_or("ABS()")? {
+                    ty if ty.numeric() => ty,
+                    _ => return Err("ABS of a non-number".into()),
+                },
                 Func::ToTimestamp => {
                     if !matches!(bound[0].ty, Ty::Int | Ty::Dec(_) | Ty::Num | Ty::F64) {
                         return Err("TO_TIMESTAMP of a non-number".into());
@@ -843,9 +877,10 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                     _ => return Err("ROUND of a non-number".into()),
                 },
                 Func::Coalesce | Func::Greatest | Func::Least => {
-                    if f != Func::Coalesce && bound.iter().any(|b| b.ty == Ty::Str) {
+                    if f != Func::Coalesce && bound.iter().any(|b| matches!(b.ty, Ty::Str | Ty::Raw(_))) {
                         return Err("GREATEST or LEAST of strings".into());
                     }
+                    bound.iter().try_for_each(|b| not_opaque(b, "COALESCE, GREATEST or LEAST"))?;
                     let mut ty = None;
                     for b in &bound {
                         if !matches!(b.k, K::Lit(Scalar::Null)) {
@@ -1031,6 +1066,11 @@ fn cast_named(b: BE, t: &TypeName) -> Result<BE, String> {
     cast_to(b, ty, db)
 }
 
+/// Refuses `what` of a value the engine does not look inside.
+fn not_opaque(b: &BE, what: &str) -> Result<(), String> {
+    if b.ty == Ty::Opaque { Err(format!("{what} of a {}", b.db)) } else { Ok(()) }
+}
+
 /// `b` as `ty`, kept as `db`: integers of another width are checked.
 pub fn cast_to(b: BE, ty: Ty, db: DbType) -> Result<BE, String> {
     let b = cast(b, ty)?;
@@ -1058,6 +1098,11 @@ pub fn common(a: Ty, b: Ty) -> Result<Ty, String> {
 
 /// The type of a UNION's column over columns of types `a` and `b`.
 pub fn union_type(a: &(Ty, DbType), b: &(Ty, DbType)) -> Result<(Ty, DbType), String> {
+    // Values the engine does not look inside, of one type: carried as they
+    // are (a partitioned table's rows are such a UNION ALL).
+    if a.0 == Ty::Opaque && a == b {
+        return Ok(a.clone());
+    }
     let ty = unify(a.0, b.0)?;
     Ok(match ty {
         Ty::Int => (ty, int_db(int_width(&a.1).max(int_width(&b.1)))),
@@ -1161,6 +1206,8 @@ pub fn plain(e: BE) -> BE {
 
 fn unify(a: Ty, b: Ty) -> Result<Ty, String> {
     Ok(match (a, b) {
+        // (Two of them may still be two types.)
+        (Ty::Opaque, _) | (_, Ty::Opaque) => return Err("a value of a type the engine only shows, beside another".into()),
         (a, b) if a == b => a,
         // Each value keeps the places it has.
         (Ty::Int, Ty::Dec(0)) | (Ty::Dec(0), Ty::Int) => Ty::Dec(0),
@@ -1176,6 +1223,10 @@ pub fn cast(b: BE, ty: Ty) -> Result<BE, String> {
     if b.ty == ty {
         return Ok(b);
     }
+    if ty == Ty::Opaque {
+        return Err(format!("cast from {:?} to a type the engine only shows", b.ty));
+    }
+    not_opaque(&b, "a cast")?;
     if let K::Lit(s) = &b.k {
         if ty == Ty::Str && !s.is_null() {
             return Ok(BE::lit(Scalar::Str(scalar_text(s, b.ty, b.db).into_bytes()), ty));
@@ -1242,6 +1293,7 @@ pub fn coerce_scalar(s: &Scalar, from: Ty, to: Ty) -> Result<Scalar, String> {
                     _ => return Err("bad boolean".into()),
                 },
                 Ty::Str => s.clone(),
+                Ty::Opaque => return Err("a constant of a type the engine only shows".into()),
                 Ty::Raw(raw) => Scalar::Str(raw.parse(t).ok_or_else(|| format!("22P02: invalid input syntax for type {}: \"{t}\"", raw.db()))?),
             }
         }
@@ -1368,6 +1420,10 @@ fn binary(op: BinOp, l: BE, r: BE) -> Result<BE, String> {
         return compare(c, l, r);
     }
     if op == BinOp::Concat {
+        // (`bytea || bytea` is of their bytes, not of their text.)
+        if [&l, &r].iter().any(|b| b.ty == Ty::Raw(Raw::Bytea)) {
+            return Err("|| of a bytea".into());
+        }
         let l = cast(l, Ty::Str)?;
         let r = cast(r, Ty::Str)?;
         return Ok(BE::new(K::Concat(Box::new(l), Box::new(r)), Ty::Str));
@@ -1465,6 +1521,8 @@ pub fn shift(e: BE, sign: i64, months: i64, days: i64, micros: i64) -> Result<BE
 }
 
 pub fn coerce_pair(l: BE, r: BE) -> Result<(BE, BE), String> {
+    not_opaque(&l, "a comparison")?;
+    not_opaque(&r, "a comparison")?;
     if alike(l.ty, r.ty) {
         return Ok((l, r));
     }

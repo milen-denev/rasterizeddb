@@ -1,0 +1,256 @@
+//! The types of a columnar table's columns: each is compared, sorted, joined
+//! and shown as PostgreSQL has it, whether its rows are in row groups, wait
+//! in the row files, or both; and a `DELETE` on a column-only table takes the
+//! rows PostgreSQL's takes, or is refused and takes none. Every answer here
+//! is PostgreSQL 18's.
+
+use super::correlated_subquery_tests::pg_rows;
+use super::owner_tests::{Session, ok, send, session};
+use super::*;
+
+/// Where a table's rows lie.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Lie {
+    /// In the row groups of a column-only table.
+    Groups,
+    /// In its row files: written one statement at a time.
+    Files,
+    /// The first half in its row groups, the rest in its row files.
+    Both,
+    /// In a columnar table, which keeps them in the row files too.
+    Columnar,
+}
+
+const ALL: [Lie; 4] = [Lie::Groups, Lie::Files, Lie::Both, Lie::Columnar];
+
+/// The table `name` of `rows` (each a `VALUES` row), lying as `lie` says.
+async fn placed(db: &Arc<Database>, s: &mut Session, name: &str, columns: &str, rows: &[String], lie: Lie) {
+    let first = match lie {
+        Lie::Files => 0,
+        Lie::Both => rows.len().div_ceil(2),
+        _ => rows.len(),
+    };
+    ok(db, s, &format!("CREATE TABLE {name} ({columns})")).await;
+    for some in rows[..first].chunks(1500) {
+        ok(db, s, &format!("INSERT INTO {name} VALUES {}", some.join(", "))).await;
+    }
+    let method = if lie == Lie::Columnar { "columnar" } else { "column_only" };
+    ok(db, s, &format!("ALTER TABLE {name} SET ACCESS METHOD {method}")).await;
+    for some in rows[first..].chunks(1500) {
+        ok(db, s, &format!("INSERT INTO {name} VALUES {}", some.join(", "))).await;
+    }
+    if lie != Lie::Columnar {
+        let Some(crate::core::database::relation::Relation::Plain(table)) = db.relation(name) else { panic!("{name}") };
+        let held = crate::core::columnar::store::figures(&table).await.unwrap().rows;
+        assert_eq!(held, first as u64, "{name}: the rows in row groups");
+    }
+}
+
+fn rows_of(rows: &[&str]) -> Vec<String> {
+    rows.iter().map(|r| r.to_string()).collect()
+}
+
+/// An answer as `psql -At` prints it, a row after ` / `.
+async fn shown(db: &Arc<Database>, s: &mut Session, sql: &str) -> String {
+    let rows = pg_rows(db, s, sql).await;
+    let line = |r: &Vec<Option<String>>| r.iter().map(|c| c.clone().unwrap_or_default()).collect::<Vec<_>>().join("|");
+    rows.iter().map(line).collect::<Vec<_>>().join(" / ")
+}
+
+/// Runs `sql` and gives its CommandComplete tag, or the error.
+async fn tag(db: &Arc<Database>, s: &mut Session, sql: &str) -> Result<String, String> {
+    use tokio::io::AsyncReadExt;
+    Box::pin(execute_recorded(db, &mut s.state, &mut s.server, sql, &[], false, None)).await.unwrap();
+    loop {
+        let kind = s.client.read_u8().await.unwrap();
+        let len = s.client.read_i32().await.unwrap() as usize;
+        let mut body = vec![0u8; len - 4];
+        s.client.read_exact(&mut body).await.unwrap();
+        match kind {
+            b'C' => return Ok(String::from_utf8_lossy(&body).trim_end_matches('\0').to_string()),
+            b'E' => return Err(String::from_utf8_lossy(&body).to_string()),
+            _ => {}
+        }
+    }
+}
+
+/// Each of `cases` over a table of `rows`, wherever they lie.
+async fn everywhere(columns: &str, rows: &[&str], cases: &[(&str, &str)]) {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for lie in ALL {
+        placed(&db, &mut s, "t", columns, &rows_of(rows), lie).await;
+        for (sql, want) in cases {
+            assert_eq!(shown(&db, &mut s, sql).await, *want, "{lie:?}: {sql}");
+        }
+        ok(&db, &mut s, "DROP TABLE t").await;
+    }
+}
+
+/// `DELETE FROM t WHERE …`, each in a block that is rolled back: how many
+/// rows PostgreSQL takes, and whether a column-only table with row groups
+/// refuses it (its rows stay).
+async fn deletes(columns: &str, rows: &[&str], cases: &[(&str, usize, bool)]) {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for lie in ALL {
+        placed(&db, &mut s, "t", columns, &rows_of(rows), lie).await;
+        for (cond, want, refused) in cases {
+            ok(&db, &mut s, "BEGIN").await;
+            let got = tag(&db, &mut s, &format!("DELETE FROM t WHERE {cond}")).await;
+            if *refused && matches!(lie, Lie::Groups | Lie::Both) {
+                let e = got.expect_err(cond);
+                assert!(e.contains("0A000"), "{lie:?}: {cond}: {e}");
+            } else {
+                assert_eq!(got, Ok(format!("DELETE {want}")), "{lie:?}: {cond}");
+                assert_eq!(shown(&db, &mut s, "SELECT count(*) FROM t").await, (rows.len() - want).to_string(), "{lie:?}: {cond}");
+            }
+            ok(&db, &mut s, "ROLLBACK").await;
+            assert_eq!(shown(&db, &mut s, "SELECT count(*) FROM t").await, rows.len().to_string(), "{lie:?}: {cond}");
+        }
+        ok(&db, &mut s, "DROP TABLE t").await;
+    }
+}
+
+const WHOLE: &str = "id int, bb bytea, a int[], jb jsonb, r int4range, bt bit(4), v text";
+const WHOLE_ROWS: [&str; 4] = [
+    r#"(1, '\x61', '{1,2,3}', '{"a":10}', '[1,5)', '1010', 'x')"#,
+    r#"(2, '\x00ff', '{10}', '{"a":10.0}', '[2,3)', '1111', 'y')"#,
+    "(3, NULL, NULL, NULL, NULL, NULL, NULL)",
+    r#"(4, '\xe9', '{1,2,3}', '1', 'empty', '0000', 'z')"#,
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bytea_is_compared_as_bytes() {
+    everywhere(
+        WHOLE,
+        &WHOLE_ROWS,
+        &[
+            (r"SELECT id FROM t WHERE bb = '\x61' ORDER BY id", "1"),
+            (r"SELECT id FROM t WHERE bb <> '\x61' ORDER BY id", "2 / 4"),
+            (r"SELECT id FROM t WHERE bb > '\x61' ORDER BY id", "4"),
+            (r"SELECT id FROM t WHERE bb IN ('\x61', '\x00ff') ORDER BY id", "1 / 2"),
+            ("SELECT id, bb FROM t ORDER BY bb, id", r"2|\x00ff / 1|\x61 / 4|\xe9 / 3|"),
+            ("SELECT min(bb), max(bb), count(DISTINCT bb) FROM t", r"\x00ff|\xe9|3"),
+            ("SELECT id, encode(bb, 'hex'), bb::text, length(bb) FROM t ORDER BY id", r"1|61|\x61|1 / 2|00ff|\x00ff|2 / 3||| / 4|e9|\xe9|1"),
+            (r"SELECT id, bb || '\x01'::bytea FROM t ORDER BY id", r"1|\x6101 / 2|\x00ff01 / 3| / 4|\xe901"),
+            ("SELECT id, CASE WHEN id < 3 THEN bb END FROM t ORDER BY id", r"1|\x61 / 2|\x00ff / 3| / 4|"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn arrays_and_documents_are_not_compared_as_their_stored_bytes() {
+    everywhere(
+        WHOLE,
+        &WHOLE_ROWS,
+        &[
+            (
+                "SELECT id, a, jb, r, bt FROM t ORDER BY id",
+                r#"1|{1,2,3}|{"a": 10}|[1,5)|1010 / 2|{10}|{"a": 10.0}|[2,3)|1111 / 3|||| / 4|{1,2,3}|1|empty|0000"#,
+            ),
+            ("SELECT id FROM t WHERE a = '{1,2,3}' ORDER BY id", "1 / 4"),
+            ("SELECT id FROM t WHERE a <> '{1,2,3}' ORDER BY id", "2"),
+            ("SELECT id FROM t WHERE a > '{1,2,3}' ORDER BY id", "2"),
+            ("SELECT id FROM t WHERE a IS NOT NULL ORDER BY id", "1 / 2 / 4"),
+            (r#"SELECT id FROM t WHERE jb = '{"a":10}' ORDER BY id"#, "1 / 2"),
+            (r#"SELECT id FROM t WHERE jb <> '{"a": 10}' ORDER BY id"#, "4"),
+            ("SELECT id FROM t WHERE r = '[1,5)' ORDER BY id", "1"),
+            ("SELECT id FROM t WHERE bt = '1010' ORDER BY id", "1"),
+            ("SELECT count(a), count(jb), count(*) FROM t", "3|3|4"),
+            ("SELECT id FROM t ORDER BY a, id", "1 / 4 / 2 / 3"),
+            ("SELECT x.id, y.id FROM t x JOIN t y ON x.a = y.a WHERE x.id < y.id ORDER BY 1, 2", "1|4"),
+            ("SELECT id, a FROM t WHERE id < 3 UNION ALL SELECT id, a FROM t WHERE id = 4 ORDER BY 1", "1|{1,2,3} / 2|{10} / 4|{1,2,3}"),
+        ],
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_by_a_value_with_no_byte_order_takes_the_right_rows_or_none() {
+    deletes(
+        WHOLE,
+        &WHOLE_ROWS,
+        &[
+            ("a <> '{1,2,3}'", 1, true),
+            (r#"jb <> '{"a": 10}'"#, 1, true),
+            (r"bb = '\x61'", 1, false),
+            (r"bb <> '\x61'", 2, false),
+            (r"bb IN ('\x61', '\x00ff')", 2, false),
+            ("a IS NULL", 1, false),
+            ("jb IS NOT NULL AND id > 1", 2, false),
+        ],
+    )
+    .await;
+}
+
+/// The conditions that were a fault's own counts, over enough rows to fill
+/// row groups.
+#[tokio::test(flavor = "multi_thread")]
+async fn conditions_on_arrays_and_documents_count_as_postgresql() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let mut rows: Vec<String> = (1..=9000).map(|i| format!("({i}, '{{\"k\":{i}}}', '{{{i},{}}}')", i + 1)).collect();
+    rows.push("(9001, NULL, NULL)".into());
+    rows.push("(9002, '{\"k\":9002}', NULL)".into());
+    let few: Vec<String> = (1..=100).map(|i| format!("('{{\"k\":{i}}}')")).collect();
+    ok(&db, &mut s, "CREATE TABLE few (j jsonb)").await;
+    ok(&db, &mut s, &format!("INSERT INTO few VALUES {}", few.join(", "))).await;
+    for lie in [Lie::Groups, Lie::Columnar] {
+        placed(&db, &mut s, "t", "id int, j jsonb, a int[]", &rows, lie).await;
+        // (The last two: a refusal of the row executor's is no wrong answer.)
+        for (cond, want, may_refuse) in [
+            (r#"j <> '{"k":5}'"#, 9000, false),
+            ("a <> '{26,27}'", 8999, false),
+            (r#"j IS DISTINCT FROM '{"k":5}'"#, 9001, false),
+            ("a NOT IN ('{26,27}', '{1,2}')", 8998, true),
+            ("j NOT IN (SELECT j FROM few)", 8901, true),
+        ] {
+            let sql = format!("SELECT count(*) FROM t WHERE {cond}");
+            if may_refuse && send(&db, &mut s, &sql).await.is_err() {
+                continue;
+            }
+            assert_eq!(shown(&db, &mut s, &sql).await, want.to_string(), "{lie:?}: {cond}");
+        }
+        if lie == Lie::Groups {
+            for cond in [r#"j <> '{"k":5}'"#, "a <> '{26,27}'", r#"j IS DISTINCT FROM '{"k":5}'"#, "a NOT IN ('{26,27}', '{1,2}')"] {
+                let e = tag(&db, &mut s, &format!("DELETE FROM t WHERE {cond}")).await.expect_err(cond);
+                assert!(e.contains("0A000"), "{cond}: {e}");
+            }
+            assert_eq!(shown(&db, &mut s, "SELECT count(*) FROM t").await, "9002");
+        }
+        ok(&db, &mut s, "DROP TABLE t").await;
+    }
+}
+
+/// A partitioned table with one column-only partition: its rows and those of
+/// the row partition are compared alike, and a `DELETE` that one partition
+/// refuses takes no row of the other.
+#[tokio::test(flavor = "multi_thread")]
+async fn one_column_only_partition_answers_as_the_others() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE pp (id int, ts timestamp, a int[], jb jsonb) PARTITION BY RANGE (ts)").await;
+    ok(&db, &mut s, "CREATE TABLE pp1 PARTITION OF pp FOR VALUES FROM ('2026-01-01') TO ('2026-02-01')").await;
+    ok(&db, &mut s, "CREATE TABLE pp2 PARTITION OF pp FOR VALUES FROM ('2026-02-01') TO ('2026-03-01')").await;
+    ok(
+        &db,
+        &mut s,
+        r#"INSERT INTO pp VALUES (1, '2026-01-05', '{1,2,3}', '{"a":10}'), (2, '2026-02-05', '{1,2,3}', '{"a":10}'), (3, '2026-02-06', '{10}', '{"a":2}'), (4, '2026-01-07', '{7}', '1')"#,
+    )
+    .await;
+    ok(&db, &mut s, "ALTER TABLE pp2 SET ACCESS METHOD column_only").await;
+    for (sql, want) in [
+        ("SELECT id FROM pp WHERE a = '{1,2,3}' ORDER BY id", "1 / 2"),
+        ("SELECT id FROM pp2 WHERE a = '{1,2,3}' ORDER BY id", "2"),
+        (r#"SELECT id FROM pp WHERE jb = '{"a":10}' ORDER BY id"#, "1 / 2"),
+        ("SELECT id, a FROM pp ORDER BY id", "1|{1,2,3} / 2|{1,2,3} / 3|{10} / 4|{7}"),
+        ("SELECT id FROM pp ORDER BY a, id", "1 / 2 / 4 / 3"),
+    ] {
+        assert_eq!(shown(&db, &mut s, sql).await, want, "{sql}");
+    }
+    let e = tag(&db, &mut s, "DELETE FROM pp WHERE a <> '{1,2,3}'").await.expect_err("a condition its row groups are not tested for");
+    assert!(e.contains("0A000"), "{e}");
+    assert_eq!(shown(&db, &mut s, "SELECT count(*) FROM pp").await, "4");
+}

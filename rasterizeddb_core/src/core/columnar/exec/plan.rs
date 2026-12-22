@@ -1865,6 +1865,9 @@ fn side_by_side(l: &Scope, r: &Scope) -> Scope {
 
 fn coerce_keys(a: BE, b: BE) -> Result<(BE, BE), String> {
     let (a, b) = (expr::plain(a), expr::plain(b));
+    if a.ty == Ty::Opaque || b.ty == Ty::Opaque {
+        return Err("a join by values the engine only shows".into());
+    }
     if expr::alike(a.ty, b.ty) {
         return Ok((a, b));
     }
@@ -3012,6 +3015,58 @@ fn walk_expr(e: &Expr, f: &mut dyn FnMut(&Expr), _star: &mut bool) {
     }
 }
 
+/// Whether nothing in `plan` looks inside a value the engine only carries
+/// ([`Ty::Opaque`]): an array, a `jsonb` or a range is not joined, grouped,
+/// sorted or compared by its stored bytes, which would be other rows than
+/// PostgreSQL's. Asked of the whole plan, before it is run, so that no way
+/// into it is forgotten.
+pub fn sound(plan: &Plan) -> Result<(), String> {
+    let held = |what: &str| Err(format!("{what} a value of a type the engine only shows"));
+    let any = |v: &[BE]| v.iter().any(|e| e.ty == Ty::Opaque || e.looks_inside());
+    let inside = |v: &[BE]| v.iter().any(BE::looks_inside);
+    let sorts = |keys: &[SortKey]| keys.iter().any(|k| k.e.ty == Ty::Opaque || k.e.looks_inside());
+    match plan {
+        Plan::Scan { filter, .. } if filter.as_ref().is_some_and(BE::looks_inside) => return held("a condition on"),
+        Plan::Filter { pred, .. } if pred.looks_inside() => return held("a condition on"),
+        Plan::Project { exprs, .. } if inside(exprs) => return held("a computation on"),
+        Plan::Join { lkeys, rkeys, .. } | Plan::Exists { lkeys, rkeys, .. } if any(lkeys) || any(rkeys) => return held("a join by"),
+        Plan::Join { residual: Some(r), .. } if r.looks_inside() => return held("a join by"),
+        Plan::Exists { tests, .. } if tests.iter().any(|(_, t)| t.as_ref().is_some_and(BE::looks_inside)) => return held("a join by"),
+        Plan::Agg { keys, .. } if any(keys) => return held("GROUP BY"),
+        Plan::Agg { aggs, .. } => {
+            for a in aggs {
+                // (Counted, or picked by another: not looked at.)
+                let carried = match a.f {
+                    AggF::Count => !a.distinct,
+                    AggF::Pick { .. } => true,
+                    _ => false,
+                };
+                let bad = |e: &BE, carried: bool| e.looks_inside() || e.ty == Ty::Opaque && !carried;
+                if a.arg.as_ref().is_some_and(|e| bad(e, carried)) || a.by.as_ref().is_some_and(|e| bad(e, false)) {
+                    return held("an aggregate of");
+                }
+            }
+        }
+        Plan::Sort { keys, .. } if sorts(keys) => return held("ORDER BY"),
+        Plan::Distinct { input } if input.shape().iter().any(|(ty, _)| *ty == Ty::Opaque) => return held("DISTINCT of"),
+        Plan::Union { all: false, .. } if plan.shape().iter().any(|(ty, _)| *ty == Ty::Opaque) => return held("UNION of"),
+        Plan::Window { parts, order, funcs, .. } => {
+            if any(parts) || sorts(order) {
+                return held("a window over");
+            }
+            for f in funcs {
+                let carried = matches!(f.f, WinF::Agg(WinAgg::Count) | WinF::Offset(_) | WinF::First | WinF::Last);
+                if f.arg.as_ref().is_some_and(|e| e.looks_inside() || e.ty == Ty::Opaque && !carried) {
+                    return held("a window function of");
+                }
+            }
+        }
+        Plan::Shared { plan, .. } => return sound(plan),
+        _ => {}
+    }
+    plan.inputs().into_iter().try_for_each(sound)
+}
+
 /// The decimal places each output column of `plan` is shown at, as the
 /// row executor and PostgreSQL show them: a column read through keeps its
 /// stored scale, and so do `SUM`/`MIN`/`MAX` of one; `AVG` has sixteen;
@@ -3028,4 +3083,91 @@ pub fn output_scales(plan: &Plan) -> Vec<u32> {
             _ => DEC_SCALE,
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plan for each place that would look inside a value the engine only
+    /// carries: every one is refused, and what only carries it is not.
+    #[test]
+    fn nothing_looks_inside_a_value_the_engine_only_shows() {
+        // An integer, then an array.
+        let rows = || Box::new(Plan::Empty(vec![(Ty::Int, DbType::I32), (Ty::Opaque, DbType::ARRAY)]));
+        let id = || BE::col(0, Ty::Int, DbType::I32);
+        let held = || BE::col(1, Ty::Opaque, DbType::ARRAY);
+        let key = |e: BE| SortKey { e, desc: false, nulls_first: false };
+        let agg = |f: AggF, arg: BE, by: Option<BE>, distinct: bool| Plan::Agg {
+            input: rows(),
+            keys: vec![id()],
+            aggs: vec![AggSpec { f, ty: arg.ty, db: arg.db.clone(), arg: Some(arg), by, distinct }],
+        };
+        let whole = Frame { rows: false, start: Bound::All, end: Bound::All };
+        let window = |parts: Vec<BE>, order: Vec<SortKey>, f: WinF| Plan::Window {
+            input: rows(),
+            parts,
+            order,
+            funcs: vec![WinSpec { f, arg: Some(held()), otherwise: Scalar::Null, frame: whole, ty: Ty::Opaque, db: DbType::ARRAY }],
+        };
+        let join = |lkeys: Vec<BE>, rkeys: Vec<BE>, residual: Option<BE>| Plan::Join {
+            left: rows(),
+            right: rows(),
+            kind: JoinKind::Inner,
+            lkeys,
+            rkeys,
+            residual,
+        };
+        let same = |a: BE, b: BE| BE::new(K::Cmp(expr::Cmp::Eq, Box::new(a), Box::new(b)), Ty::Bool);
+        let null = |e: BE| BE::new(K::IsNull(Box::new(e), false), Ty::Bool);
+        let under = |plan: Plan| Plan::Shared { key: "k".into(), plan: std::sync::Arc::new(plan) };
+        let refused = [
+            ("a condition", Plan::Filter { input: rows(), pred: same(held(), held()) }),
+            ("a condition under another", Plan::Filter { input: rows(), pred: null(same(held(), held())) }),
+            ("a list", Plan::Filter { input: rows(), pred: BE::new(K::InList(Box::new(held()), vec![Scalar::Null], false), Ty::Bool) }),
+            ("a computed column", Plan::Project { input: rows(), exprs: vec![BE::new(K::Cast(Box::new(held())), Ty::Str)] }),
+            ("a call", Plan::Project { input: rows(), exprs: vec![BE::new(K::Func(expr::Func::Coalesce, vec![held()]), Ty::Opaque)] }),
+            ("a constant", Plan::Project { input: rows(), exprs: vec![BE::lit(Scalar::Str(b"{1}".to_vec()), Ty::Opaque)] }),
+            ("a join", join(vec![held()], vec![held()], None)),
+            ("a join's other condition", join(vec![id()], vec![id()], Some(same(held(), BE::col(3, Ty::Opaque, DbType::ARRAY))))),
+            ("EXISTS", Plan::Exists { left: rows(), right: rows(), lkeys: vec![held()], rkeys: vec![held()], tests: vec![(true, None)] }),
+            (
+                "EXISTS by more than a key",
+                Plan::Exists { left: rows(), right: rows(), lkeys: vec![id()], rkeys: vec![id()], tests: vec![(true, Some(same(held(), held())))] },
+            ),
+            ("GROUP BY", Plan::Agg { input: rows(), keys: vec![held()], aggs: Vec::new() }),
+            ("min", agg(AggF::Min, held(), None, false)),
+            ("max", agg(AggF::Max, held(), None, false)),
+            ("mode", agg(AggF::Mode, held(), None, false)),
+            ("a percentile", agg(AggF::Disc(0.5), held(), None, false)),
+            ("a count of distinct ones", agg(AggF::Count, held(), None, true)),
+            ("about how many distinct ones", agg(AggF::Approx, held(), None, false)),
+            ("the value where one is least", agg(AggF::Pick { max: false }, id(), Some(held()), false)),
+            ("ORDER BY", Plan::Sort { input: rows(), keys: vec![key(held())] }),
+            ("DISTINCT", Plan::Distinct { input: rows() }),
+            ("UNION", Plan::Union { inputs: vec![*rows(), *rows()], all: false }),
+            ("PARTITION BY", window(vec![held()], Vec::new(), WinF::First)),
+            ("a window's ORDER BY", window(Vec::new(), vec![key(held())], WinF::First)),
+            ("min over a window", window(Vec::new(), Vec::new(), WinF::Agg(WinAgg::Min))),
+            ("a WITH query", under(Plan::Distinct { input: rows() })),
+            ("a plan under another", Plan::Limit { input: Box::new(Plan::Distinct { input: rows() }), limit: None, offset: 0 }),
+        ];
+        for (what, plan) in &refused {
+            assert!(sound(plan).is_err(), "{what}");
+        }
+        let taken = [
+            ("shown", Plan::Project { input: rows(), exprs: vec![held(), BE::null(Ty::Opaque, DbType::ARRAY)] }),
+            ("NULL or not", Plan::Filter { input: rows(), pred: null(held()) }),
+            ("counted", agg(AggF::Count, held(), None, false)),
+            ("picked by another", agg(AggF::Pick { max: true }, held(), Some(id()), false)),
+            ("carried through a join", join(vec![id()], vec![id()], None)),
+            ("carried through a sort", Plan::Sort { input: rows(), keys: vec![key(id())] }),
+            ("UNION ALL", Plan::Union { inputs: vec![*rows(), *rows()], all: true }),
+            ("the row before's", window(Vec::new(), vec![key(id())], WinF::Offset(-1))),
+            ("of a WITH query", under(*rows())),
+        ];
+        for (what, plan) in &taken {
+            assert_eq!(sound(plan), Ok(()), "{what}");
+        }
+    }
 }

@@ -405,6 +405,7 @@ pub async fn describe(database: &Arc<Database>, sql: &str) -> Option<Vec<(String
         let planner = Planner { catalog: &catalog, wanted };
         prepare(&mut q, &[], &planner, &ctx).ok()?;
         let planned = planner.query(&q, &[]).ok()?;
+        plan::sound(&planned.plan).ok()?;
         let shape = planned.plan.shape();
         Some(planned.names.into_iter().zip(shape.into_iter().map(|(_, db)| db)).collect())
     });
@@ -544,6 +545,9 @@ async fn answer_taken(
             Err(e) => return declined(only, &sql_owned, &e),
         };
         planned.plan = finished(planned.plan, &ctx, false);
+        if let Err(e) = plan::sound(&planned.plan) {
+            return declined(only, &sql_owned, &e);
+        }
         let shape = planned.plan.shape();
         let scales = match given {
             Some(Scales::Given(s)) => s,
@@ -627,7 +631,7 @@ fn fields_of(
             _ => f.db_type.clone(),
         };
         let scale = f.scale.unwrap_or(crate::core::value_codec::DECIMAL_SCALE);
-        let ty = ty_of(&db.physical()).or_else(|| ty_of(&db)).map(|ty| match (ty, class) {
+        let ty = ty_of(&db).map(|ty| match (ty, class) {
             (Ty::Dec(_), Class::Int { .. }) if scale <= DEC_SCALE => Ty::Dec(scale as u8),
             // A plain read passes each value's cell through, past 38 digits
             // too ([`plain_read`]).
@@ -855,6 +859,12 @@ fn prepare_expr(e: &mut Expr, ctes: &[Cte], planner: &Planner, ctx: &run::Ctx) -
                     return Err("42601: subquery must return only one column".into());
                 }
                 let plan = finished(planned.plan, ctx, true);
+                // Left as it is, which the planner then refuses: a value the
+                // engine only shows is no constant, and what looks inside
+                // one is the row executor's to run.
+                if shape[0].0 == Ty::Opaque || plan::sound(&plan).is_err() {
+                    return Ok(());
+                }
                 let batches = run::run(&plan, ctx)?;
                 let all = Batch::concat(batches, &shape);
                 if all.rows > 1 {
@@ -975,6 +985,11 @@ pub async fn matching_rows(
     visibility: &Visibility,
 ) -> Result<Vec<(std::sync::Arc<crate::core::columnar::group::GroupMeta>, Vec<bool>)>, String> {
     let name = table.schema.name.clone();
+    // No row group: every row is the row files', whose DELETE the row
+    // executor runs, whatever the condition.
+    if super::store::seen(&table, visibility).await.map_err(|e| format!("{name}: {e}"))?.is_empty() {
+        return Ok(Vec::new());
+    }
     let alias = alias.map(|a| format!(" AS {a}")).unwrap_or_default();
     let sql = format!("SELECT 1 FROM {}{alias} WHERE {where_sql}", crate::core::rql::views::quote_ident(&name));
     let of = name.clone();
@@ -994,6 +1009,7 @@ pub async fn matching_rows(
         prepare(&mut q, &[], &planner, &ctx).map_err(|e| refused(&e))?;
         let planned = planner.query(&q, &[]).map_err(|e| refused(&e))?;
         let plan = finished(planned.plan, &ctx, false);
+        plan::sound(&plan).map_err(|e| refused(&e))?;
         run::matching(&plan, &ctx).map_err(|e| {
             if e.contains(crate::core::rql::expr::PAST_38_DIGITS) || e.starts_with("its condition") {
                 refused(&e)
