@@ -1,3 +1,4 @@
+pub mod bind;
 pub mod cert;
 pub mod client;
 pub mod common;
@@ -5,6 +6,8 @@ pub mod config;
 pub mod error;
 pub mod exec;
 mod frame;
+#[cfg(unix)]
+pub mod handover;
 mod interrupt;
 pub mod mux;
 pub mod net;
