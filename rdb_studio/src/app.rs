@@ -40,6 +40,10 @@ pub struct Studio {
     /// The connection form, which is also the profile being edited.
     pub form: Connection,
     pub profiles: Vec<Connection>,
+    /// Where they are kept; `None` keeps them for this run only.
+    profiles_file: Option<std::path::PathBuf>,
+    /// The saved profile whose row asks whether to delete it.
+    pub deleting_profile: Option<usize>,
     /// The server refused an operator-only panel to this login (42501):
     /// those panels are not asked again on this connection.
     pub operator_refused: bool,
@@ -230,6 +234,9 @@ pub struct Studio {
     pub replication: Option<ReplicationSnapshot>,
     pub peer_name: String,
     pub peer_address: String,
+    pub publication_name: String,
+    /// Comma-separated; empty publishes every table.
+    pub publication_tables: String,
     /// `REPLICATION CHECK`'s lines, from the last run.
     pub replication_check: Option<Result<Vec<String>, String>>,
     pub replication_checking: bool,
@@ -270,6 +277,17 @@ pub struct Studio {
     /// until it is fixed, and a message that scrolls past leaves the user
     /// looking at six empty tabs with no explanation.
     pub flavor_warning: Option<String>,
+
+    /// The editor's tabs, snippets, error position and cell panel.
+    pub workbench: crate::workbench::Workbench,
+    /// Ctrl+K, while it is open.
+    pub palette: Option<crate::palette::Palette>,
+    /// The page each group of tabs was last left on.
+    pub last_tab: HashMap<TabGroup, Tab>,
+    pub analytics: crate::analytics::Page,
+    pub monitor: crate::monitor::Page,
+    pub functions: crate::functions::Page,
+    pub search: crate::search::Page,
 }
 
 /// Where each page of the data browser ended, for paging by key.
@@ -284,15 +302,22 @@ pub struct Keyset {
     pub after: Vec<Option<String>>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tab {
     Dashboard,
     Overview,
     Tables,
     Schema,
     Data,
+    /// Column storage, analytics tables, summaries and settling tables.
+    Analytics,
+    /// The `search_text` columns.
+    Search,
+    Functions,
     Query,
     Activity,
+    /// Who is connected, and the locks.
+    Sessions,
     Bench,
     Backup,
     Branches,
@@ -309,57 +334,116 @@ pub enum Tab {
     Ledger,
 }
 
-impl Tab {
-    #[cfg(feature = "enterprise")]
-    pub const ALL: [Tab; 19] = {
-        let mut all = [Tab::Ledger; 19];
-        let mut i = 0;
-        while i < 18 {
-            all[i] = Self::GPL[i];
-            i += 1;
-        }
-        all
-    };
-    #[cfg(not(feature = "enterprise"))]
-    pub const ALL: [Tab; 18] = Self::GPL;
+/// The tabs in fives rather than in one strip nobody can see the end of:
+/// what a page is about, then the page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TabGroup {
+    /// What the database holds.
+    Data,
+    /// Asking it.
+    Query,
+    /// What the server is doing.
+    Monitor,
+    /// Where the data is, and its copies.
+    Operate,
+    /// Who may do what, and how the server behaves.
+    Admin,
+}
 
-    const GPL: [Tab; 18] = [
-        Tab::Dashboard,
-        Tab::Overview,
+impl TabGroup {
+    pub const ALL: [TabGroup; 5] =
+        [TabGroup::Data, TabGroup::Query, TabGroup::Monitor, TabGroup::Operate, TabGroup::Admin];
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            TabGroup::Data => "DATA",
+            TabGroup::Query => "QUERY",
+            TabGroup::Monitor => "MONITOR",
+            TabGroup::Operate => "OPERATE",
+            TabGroup::Admin => "ADMIN",
+        }
+    }
+}
+
+impl Tab {
+    /// Every page, in the order its group shows it.
+    pub const ALL: &'static [Tab] = &[
+        // Data
+        Tab::Data,
         Tab::Tables,
         Tab::Schema,
-        Tab::Data,
+        Tab::Analytics,
+        Tab::Search,
+        Tab::Functions,
+        // The key/value store and the broker: data, but not tables.
+        Tab::Keys,
+        Tab::Broker,
+        // Query
         Tab::Query,
-        // Next to QUERY, and after it: the two are the same subject from
-        // opposite ends. QUERY is the statement you are writing; ACTIVITY is
-        // every statement the server has already answered, this console's
-        // included.
-        Tab::Activity,
-        // After ACTIVITY: what the server has done, then how fast it can do
-        // one thing again.
         Tab::Bench,
+        // Monitor. ACTIVITY is every statement the server has answered;
+        // SESSIONS is who is asking now.
+        Tab::Dashboard,
+        Tab::Overview,
+        Tab::Activity,
+        Tab::Sessions,
+        // Operate: the copies of the data, one kept for a bad day and one to
+        // work on; where the bytes are; the other nodes.
         Tab::Backup,
-        // Next to BACKUP: both are copies of the data, one kept for a bad
-        // day and one to work on.
         Tab::Branches,
-        // Next to BACKUP rather than next to CONFIG: both pages are about where
-        // the bytes are and what happens when a disk goes, and an operator
-        // opening one usually wants the other.
         Tab::Storage,
         Tab::Replication,
-        // After REPLICATION: both are about the other nodes, one holding
-        // copies of this one's rows, the other holding the rest of them.
         Tab::Shards,
         Tab::Migrate,
-        // The key/value store: data, but not tables.
-        Tab::Keys,
-        // Next to KEYS: the other thing a server holds that is not a table,
-        // messages instead of values.
-        Tab::Broker,
-        // Before CONFIG: who may connect, then how the server behaves.
+        // Admin
         Tab::Roles,
         Tab::Config,
+        #[cfg(feature = "enterprise")]
+        Tab::Ledger,
     ];
+
+    /// The pages that have something to say about a server of this kind.
+    pub fn shown(flavor: Flavor) -> impl Iterator<Item = Tab> {
+        Self::ALL.iter().copied().filter(move |tab| flavor == Flavor::Rasterized || !tab.rasterized_only())
+    }
+
+    /// Pages about what only RasterizedDB has. A PostgreSQL profile does not
+    /// offer them, rather than opening on an explanation.
+    pub fn rasterized_only(&self) -> bool {
+        match self {
+            Tab::Analytics
+            | Tab::Search
+            | Tab::Keys
+            | Tab::Broker
+            | Tab::Branches
+            | Tab::Shards
+            | Tab::Migrate => true,
+            #[cfg(feature = "enterprise")]
+            Tab::Ledger => true,
+            _ => false,
+        }
+    }
+
+    pub fn group(&self) -> TabGroup {
+        match self {
+            Tab::Data
+            | Tab::Tables
+            | Tab::Schema
+            | Tab::Analytics
+            | Tab::Search
+            | Tab::Functions
+            | Tab::Keys
+            | Tab::Broker => TabGroup::Data,
+            Tab::Query | Tab::Bench => TabGroup::Query,
+            Tab::Dashboard | Tab::Overview | Tab::Activity | Tab::Sessions => TabGroup::Monitor,
+            Tab::Backup | Tab::Branches | Tab::Storage | Tab::Replication | Tab::Shards | Tab::Migrate => {
+                TabGroup::Operate
+            }
+            Tab::Roles | Tab::Config => TabGroup::Admin,
+            #[cfg(feature = "enterprise")]
+            Tab::Ledger => TabGroup::Admin,
+        }
+    }
 
     pub fn label(&self) -> &'static str {
         match self {
@@ -367,9 +451,13 @@ impl Tab {
             Tab::Overview => "OVERVIEW",
             Tab::Tables => "TABLES",
             Tab::Schema => "SCHEMA",
-            Tab::Data => "DATA",
+            Tab::Data => "ROWS",
+            Tab::Analytics => "ANALYTICS",
+            Tab::Search => "SEARCH",
+            Tab::Functions => "FUNCTIONS",
             Tab::Query => "QUERY",
             Tab::Activity => "ACTIVITY",
+            Tab::Sessions => "SESSIONS",
             Tab::Bench => "BENCH",
             Tab::Backup => "BACKUP",
             Tab::Branches => "BRANCHES",
@@ -478,6 +566,8 @@ pub enum Modal {
         columns: Vec<String>,
         scripts: Vec<crate::import::Script>,
     },
+    /// The keyboard shortcuts (F1).
+    Help,
 }
 
 /// A column being changed in a dialog: what it is, and what it is to become.
@@ -728,16 +818,30 @@ pub enum TableLayout {
     /// Column files alone: loaded, read and deleted whole, a fraction of the
     /// size (`USING column_only`).
     ColumnOnly,
+    /// Partitioned by time, its partitions becoming columnar as they age
+    /// (`CREATE ANALYTICS TABLE`).
+    Analytics,
+    /// Rows while they change, columns once a rule says they are done
+    /// (`CREATE SETTLING TABLE`).
+    Settling,
 }
 
 impl TableLayout {
-    pub const ALL: [TableLayout; 3] = [TableLayout::Rows, TableLayout::Columnar, TableLayout::ColumnOnly];
+    pub const ALL: [TableLayout; 5] = [
+        TableLayout::Rows,
+        TableLayout::Columnar,
+        TableLayout::ColumnOnly,
+        TableLayout::Analytics,
+        TableLayout::Settling,
+    ];
 
     pub fn label(&self) -> &'static str {
         match self {
             TableLayout::Rows => "ROWS",
             TableLayout::Columnar => "COLUMNAR",
             TableLayout::ColumnOnly => "COLUMN ONLY",
+            TableLayout::Analytics => "ANALYTICS",
+            TableLayout::Settling => "SETTLING",
         }
     }
 
@@ -745,7 +849,9 @@ impl TableLayout {
         match self {
             TableLayout::Rows => "rows in row files: keys, indexes, updates",
             TableLayout::Columnar => "row files plus a column copy that analytics queries read",
-            TableLayout::ColumnOnly => "columns alone, far smaller: loaded and read, never updated; no keys or indexes",
+            TableLayout::ColumnOnly => "columns alone, far smaller: loaded, read and deleted, never updated; no keys or indexes",
+            TableLayout::Analytics => "partitioned by time; old partitions move into columns, and are dropped when you say",
+            TableLayout::Settling => "rows while they change, moved into columns once your rule says they are done",
         }
     }
 
@@ -755,7 +861,14 @@ impl TableLayout {
             TableLayout::Rows => "",
             TableLayout::Columnar => " USING columnar",
             TableLayout::ColumnOnly => " USING column_only",
+            // Statements of their own, with their options at the end.
+            TableLayout::Analytics | TableLayout::Settling => "",
         }
+    }
+
+    /// Whether the PARTITION BY form is offered with it.
+    pub fn partitions(&self) -> bool {
+        matches!(self, TableLayout::Rows)
     }
 }
 
@@ -772,6 +885,10 @@ pub struct Partitioning {
     pub key: Vec<usize>,
     /// `PARTITIONS n`. Empty leaves it to the server's default.
     pub count: String,
+    /// An analytics table's options.
+    pub options: crate::analytics::Options,
+    /// A settling table's rule.
+    pub rule: String,
 }
 
 /// The most columns a partition key takes: the hash is split 48/16 or
@@ -961,6 +1078,8 @@ pub enum PartitionEdit {
     /// Adds the column at this position to the key, or takes it out.
     Key(usize),
     Count(String),
+    Option(crate::analytics::OptionKey, String),
+    Rule(String),
 }
 
 /// What the lower half of the table pane shows.
@@ -1077,6 +1196,11 @@ pub enum Refresh {
     /// purge or key rotation): the LEDGER page.
     #[cfg(feature = "enterprise")]
     Ledger,
+    /// A table converted, a summary made, a rule or an option changed.
+    Analytics,
+    Sessions,
+    Functions,
+    Search,
 }
 
 #[derive(Debug, Clone)]
@@ -1103,6 +1227,8 @@ pub enum Message {
     /// The keyring's part of saving a profile is done (or refused).
     ProfileSaved(Connection, Result<(), String>),
     DeleteProfile(usize),
+    /// The profile whose deletion is being asked about, or none any more.
+    AskDeleteProfile(Option<usize>),
     /// A deleted profile's password is out of the OS keyring (or is not).
     ProfileForgotten(String, Result<(), String>),
     Connect,
@@ -1110,8 +1236,20 @@ pub enum Message {
     FlavorDetected(Flavor),
     Disconnect,
 
+    // --- the pages that keep their messages to themselves
+    Workbench(crate::workbench::Msg),
+    Palette(crate::palette::Msg),
+    Analytics(crate::analytics::Msg),
+    Monitor(crate::monitor::Msg),
+    Functions(crate::functions::Msg),
+    Search(crate::search::Msg),
+
     // --- navigation
     SelectTab(Tab),
+    /// A group of tabs: its page last left, or its first.
+    SelectGroup(TabGroup),
+    /// F5: run in the editor, read again anywhere else.
+    Again,
     SelectTable(String),
     SelectDatabase(String),
     /// Moves the tab strip sideways by this many pixels: its `<` and `>`
@@ -1310,6 +1448,10 @@ pub enum Message {
     PeerName(String),
     PeerAddress(String),
     AddPeer,
+    PublicationName(String),
+    PublicationTables(String),
+    CreatePublication,
+    DropPublication(String),
     PausePeer(String, bool),
     ResyncPeer(String),
     DropPeer(String),
@@ -1382,14 +1524,10 @@ pub enum Message {
     CsvOpened(Result<Option<(std::path::PathBuf, String)>, String>),
     /// How many rows went in, and the failure that stopped the rest.
     CsvImported(u64, Option<String>, Duration),
-    /// Write the selected table to a `.crdb` file, or take one into it.
+    /// Write the selected table to a `.crdb` file, or take one into it: the
+    /// ANALYTICS page's transfers, for the table in hand.
     ExportCrdb,
     ImportCrdb,
-    /// `None`: the dialog was dismissed. Else the file, rows and bytes.
-    CrdbExported(Option<Result<(std::path::PathBuf, u64, u64), String>>),
-    /// `None`: the dialog was dismissed. Else the rows, and whether the file
-    /// had been imported before.
-    CrdbImported(Option<Result<(u64, bool), String>>),
     FileSaved(Result<Option<std::path::PathBuf>, String>),
     Copied(String),
     LoadHistory(usize),
@@ -1601,6 +1739,11 @@ pub enum ImportField {
 pub enum ModalKind {
     CreateRole,
     CreateTable,
+    /// The new-table dialog, set to an analytics or a settling table.
+    CreateAnalyticsTable,
+    CreateSettlingTable,
+    /// The keyboard shortcuts.
+    Help,
     CreateDatabase,
     AddColumn,
     CreateIndex,
@@ -1663,8 +1806,23 @@ fn read_saved_password(profile: &Connection) -> Task<Message> {
 }
 
 impl Studio {
+    fn keep_profiles(&self) -> Result<(), String> {
+        match &self.profiles_file {
+            Some(file) => profiles::save_to(file, &self.profiles),
+            None => Err("no configuration directory: the profiles last until this window closes".to_string()),
+        }
+    }
+
+    /// A console with no saved profiles, which keeps none: what a test or an
+    /// example wants. `main` starts [`Studio::launch`], which reads and writes
+    /// the files of the person at the keyboard.
     pub fn new(opening: Option<String>) -> (Self, Task<Message>) {
-        let saved = profiles::load();
+        Self::with_profiles(None, opening)
+    }
+
+    /// The console with the profiles in `file`, which it writes back to.
+    pub fn with_profiles(file: Option<std::path::PathBuf>, opening: Option<String>) -> (Self, Task<Message>) {
+        let saved = file.as_deref().map(profiles::load_from).unwrap_or_default();
         // A profile named on the command line is opened, not merely selected:
         // `rdb_studio local` should put you in front of the database, and
         // stopping at a filled-in form with one button to press is a step that
@@ -1680,6 +1838,8 @@ impl Studio {
         let studio = Self {
             form,
             profiles: saved,
+            profiles_file: file,
+            deleting_profile: None,
             session: None,
             operator_refused: false,
             connecting: false,
@@ -1754,6 +1914,13 @@ impl Studio {
             sampled_at: None,
             metrics_error: None,
             flavor_warning: None,
+            workbench: crate::workbench::Workbench::default(),
+            palette: None,
+            last_tab: HashMap::new(),
+            analytics: crate::analytics::Page::default(),
+            monitor: crate::monitor::Page::default(),
+            functions: crate::functions::Page::default(),
+            search: crate::search::Page::default(),
             backup: None,
             import: dialect::ImportRequest::default(),
             import_running: false,
@@ -1780,6 +1947,8 @@ impl Studio {
             replication_check: None,
             replication_checking: false,
             peer_address: String::new(),
+            publication_name: String::new(),
+            publication_tables: String::new(),
             storage: None,
             storage_path: String::new(),
             storage_role: "primary",
@@ -1856,6 +2025,27 @@ impl Studio {
             subscriptions.push(
                 iced::time::every(EDITOR_KEEPALIVE).map(|_| Message::EditorKeepalive),
             );
+        }
+        if self.analytics.transfer.running.is_some() {
+            subscriptions.push(
+                iced::time::every(Duration::from_millis(250))
+                    .map(|_| Message::Analytics(crate::analytics::Msg::Tick)),
+            );
+        }
+        if self.session.is_some() && self.monitor.follow && self.tab == Tab::Sessions {
+            subscriptions.push(
+                iced::time::every(Duration::from_secs(3))
+                    .map(|_| Message::Monitor(crate::monitor::Msg::Reload)),
+            );
+        }
+        if self.workbench.unwritten() {
+            subscriptions.push(
+                iced::time::every(Duration::from_secs(1))
+                    .map(|_| Message::Workbench(crate::workbench::Msg::Persist)),
+            );
+        }
+        if self.session.is_some() {
+            subscriptions.push(iced::event::listen_with(crate::shortcuts::pressed));
         }
         Subscription::batch(subscriptions)
     }
@@ -2057,18 +2247,20 @@ impl Studio {
                     Some(index) => self.profiles[index] = form.clone(),
                     None => self.profiles.push(form.clone()),
                 }
-                self.status = match profiles::save(&self.profiles) {
+                self.status = match self.keep_profiles() {
                     Ok(()) => Status::Done(format!("saved profile `{}`", form.name)),
                     Err(e) => Status::Failed(e),
                 };
                 Task::none()
             }
+            Message::AskDeleteProfile(index) => { self.deleting_profile = index; Task::none() }
             Message::DeleteProfile(index) => {
+                self.deleting_profile = None;
                 if index >= self.profiles.len() {
                     return Task::none();
                 }
                 let removed = self.profiles.remove(index);
-                if let Err(e) = profiles::save(&self.profiles) {
+                if let Err(e) = self.keep_profiles() {
                     self.status = Status::Failed(e);
                 }
                 if !removed.password_in_keyring() {
@@ -2105,6 +2297,10 @@ impl Studio {
                 self.query_cancel = None;
                 self.cancel_sent = false;
                 self.editor_transaction = None;
+                self.forget_pages();
+                if session.flavor == Flavor::Postgres && self.tab.rasterized_only() {
+                    self.tab = Tab::Dashboard;
+                }
                 self.status = Status::Done(format!(
                     "connected to {} ({}, {})",
                     session.server,
@@ -2162,6 +2358,7 @@ impl Studio {
                 self.cancel_sent = false;
                 self.editor_transaction = None;
                 self.kv = KvBrowser::default();
+                self.forget_pages();
                 self.roles.clear();
                 self.flavor_warning = None;
                 self.backup = None;
@@ -2221,8 +2418,42 @@ impl Studio {
             }
 
             // ---- navigation ------------------------------------------------
+            Message::Workbench(msg) => self.update_workbench(msg),
+            Message::Palette(msg) => self.update_palette(msg),
+            Message::Analytics(msg) => self.update_analytics(msg),
+            Message::Monitor(msg) => self.update_monitor(msg),
+            Message::Functions(msg) => self.update_functions(msg),
+            Message::Search(msg) => self.update_search(msg),
+            Message::SelectGroup(group) => {
+                let flavor = self.flavor();
+                let tab = self
+                    .last_tab
+                    .get(&group)
+                    .copied()
+                    .filter(|tab| Tab::shown(flavor).any(|t| t == *tab))
+                    .or_else(|| Tab::shown(flavor).find(|t| t.group() == group));
+                match tab {
+                    Some(tab) => self.update(Message::SelectTab(tab)),
+                    None => Task::none(),
+                }
+            }
+            Message::Again => match self.tab {
+                Tab::Query if self.query_cancel.is_none() => self.update(Message::RunQuery),
+                Tab::Query => Task::none(),
+                Tab::Data | Tab::Tables => match self.selected_table.clone() {
+                    Some(table) => Task::batch([self.load_tables(), self.update(Message::SelectTable(table))]),
+                    None => self.load_tables(),
+                },
+                Tab::Schema => self.load_schema(),
+                Tab::Config => self.load_config(),
+                tab => self.update(Message::SelectTab(tab)),
+            },
             Message::SelectTab(tab) => {
+                if tab != self.tab {
+                    self.workbench.cell = None;
+                }
                 self.tab = tab;
+                self.last_tab.insert(tab.group(), tab);
                 // A revealed vault value does not outlive the page it was
                 // revealed on.
                 #[cfg(feature = "enterprise")]
@@ -2265,11 +2496,31 @@ impl Studio {
                     Tab::Branches => self.load_branches(),
                     // Depths and backlogs move all the time.
                     Tab::Broker => self.load_broker(),
+                    // A job may have moved a partition since.
+                    Tab::Analytics => {
+                        if let Some(table) = &self.selected_table
+                            && self.analytics.snapshot.is_none()
+                        {
+                            self.analytics.picked = Some(table.clone());
+                        }
+                        self.load_analytics()
+                    }
+                    Tab::Sessions => self.load_sessions(),
+                    Tab::Functions => self.load_functions(),
+                    Tab::Search => self.load_search(),
                     _ => Task::none(),
                 }
             }
             Message::SelectTable(name) => {
                 let changed = self.selected_table.as_deref() != Some(name.as_str());
+                self.workbench.cell = None;
+                let picked = if self.tab == Tab::Analytics
+                    && self.analytics.snapshot.as_ref().is_some_and(|s| s.relation(&name).is_some())
+                {
+                    self.update_analytics(crate::analytics::Msg::Pick(name.clone()))
+                } else {
+                    Task::none()
+                };
                 self.selected_table = Some(name);
                 if changed {
                     self.data_page = 0;
@@ -2297,7 +2548,7 @@ impl Studio {
                 }
                 // No `load_page` here: it is issued once the columns land, so
                 // the key it orders by is this table's. See `ColumnsLoaded`.
-                Task::batch([self.load_table_stats(), self.load_columns()])
+                Task::batch([picked, self.load_table_stats(), self.load_columns()])
             }
             Message::SelectDatabase(name) => {
                 // Switching database means a new connection: the protocol binds
@@ -2578,6 +2829,10 @@ impl Studio {
                 })
             }
             Message::DataLoaded(page, signature, result) => self.absorb(result, |studio, (grid, total)| {
+                // The cell in the panel may not be on this page.
+                if studio.tab == Tab::Data {
+                    studio.workbench.cell = None;
+                }
                 studio.note_page_end(page, &signature, &grid);
                 studio.data = grid;
                 if let Some(total) = total {
@@ -3409,6 +3664,30 @@ impl Studio {
             }
             Message::PeerName(v) => { self.peer_name = v; Task::none() }
             Message::PeerAddress(v) => { self.peer_address = v; Task::none() }
+            Message::PublicationName(v) => { self.publication_name = v; Task::none() }
+            Message::PublicationTables(v) => { self.publication_tables = v; Task::none() }
+            Message::CreatePublication => {
+                match dialect::create_publication_sql(&self.publication_name, &self.publication_tables) {
+                    Ok(sql) => {
+                        self.publication_name.clear();
+                        self.publication_tables.clear();
+                        self.statement(sql, Refresh::Replication)
+                    }
+                    Err(e) => { self.status = Status::Failed(e); Task::none() }
+                }
+            }
+            Message::DropPublication(name) => {
+                self.modal = Some(Modal::Confirm {
+                    title: format!("Drop publication {}", name),
+                    body: format!(
+                        "Consumers that subscribe to {name} stop receiving its tables and report \
+                         an error the next time they connect. The tables themselves are untouched."
+                    ),
+                    statement: dialect::drop_publication_sql(&name),
+                    refresh: Refresh::Replication,
+                });
+                Task::none()
+            }
             Message::AddPeer => {
                 match dialect::peer_add_sql(&self.peer_name, &self.peer_address) {
                     Ok(sql) => {
@@ -3695,25 +3974,36 @@ impl Studio {
 
             // ---- query editor ----------------------------------------------
             Message::EditorAction(action) => {
-                // The list was for the word as it stood; typing on changes it.
-                if action.is_edit() {
+                use iced::widget::text_editor::{Action, Edit};
+                let typed = matches!(action, Action::Edit(Edit::Insert(_) | Edit::Backspace));
+                self.editor.perform(action);
+                // The list was for the word as it stood; typing on changes
+                // it, and going elsewhere ends it.
+                if typed {
+                    self.suggest();
+                } else {
                     self.completions.clear();
                 }
-                self.editor.perform(action);
                 Task::none()
             }
             Message::Complete => {
+                // Asked again, the next one.
+                if !self.completions.is_empty() {
+                    return self.update_workbench(crate::workbench::Msg::MoveSuggestion(1));
+                }
                 let prefix = crate::sqledit::word_before_cursor(&self.editor);
-                let candidates = crate::sqledit::completions(
-                    &prefix,
-                    &self.completion_names(),
-                    crate::sqllex::KEYWORDS,
-                );
-                self.completions.clear();
+                let text = self.editor.text();
+                let cursor = self.editor.cursor().position;
+                let byte = crate::sqllex::byte_at(&text, cursor.line, cursor.column);
+                let candidates: Vec<String> = crate::complete::suggest(&text, byte, &self.known_names())
+                    .into_iter()
+                    .filter(|c| !c.eq_ignore_ascii_case(&prefix))
+                    .collect();
+                self.workbench.suggestion = 0;
                 match candidates.as_slice() {
                     [] => {
                         self.status = Status::Failed(if prefix.is_empty() {
-                            "type the start of a name, then Ctrl+Space".to_string()
+                            "nothing to complete here".to_string()
                         } else {
                             format!("nothing known starts with `{}`", prefix)
                         });
@@ -3733,12 +4023,24 @@ impl Studio {
                 self.completions.clear();
                 iced::widget::operation::focus(crate::views::query::editor_id())
             }
-            Message::EditorNewline => { crate::sqledit::newline(&mut self.editor); Task::none() }
-            Message::ToggleComment => { crate::sqledit::toggle_comment(&mut self.editor); Task::none() }
+            Message::EditorNewline => {
+                self.completions.clear();
+                crate::sqledit::newline(&mut self.editor);
+                Task::none()
+            }
+            Message::ToggleComment => {
+                self.completions.clear();
+                crate::sqledit::toggle_comment(&mut self.editor);
+                Task::none()
+            }
             Message::RunStatement => {
                 let cursor = self.editor.cursor().position;
-                match crate::sqllex::statement_at(&self.editor.text(), cursor.line, cursor.column) {
-                    Some(sql) => self.run_sql(sql),
+                let text = self.editor.text();
+                match crate::sqllex::statement_span(&text, cursor.line, cursor.column) {
+                    Some(span) => {
+                        let origin = span.start;
+                        self.run_text(text[span].to_string(), origin, 0)
+                    }
                     None => {
                         self.status = Status::Failed("there is no statement under the cursor".into());
                         Task::none()
@@ -3758,7 +4060,18 @@ impl Studio {
                 // Running only what is highlighted is how anyone works through
                 // a scratch buffer of half a dozen statements.
                 match self.editor.selection() {
-                    Some(sql) if !sql.trim().is_empty() => self.run_sql(sql),
+                    Some(sql) if !sql.trim().is_empty() => {
+                        let cursor = self.editor.cursor();
+                        let from = cursor.selection.map_or(cursor.position, |other| {
+                            if (other.line, other.column) < (cursor.position.line, cursor.position.column) {
+                                other
+                            } else {
+                                cursor.position
+                            }
+                        });
+                        let origin = crate::sqllex::byte_at(&self.editor.text(), from.line, from.column);
+                        self.run_text(sql, origin, 0)
+                    }
                     _ => {
                         self.status =
                             Status::Failed("nothing is selected — highlight a statement first".into());
@@ -3775,6 +4088,8 @@ impl Studio {
                 self.editor = text_editor::Content::new();
                 self.results.clear();
                 self.query_error = None;
+                self.workbench.fault = None;
+                self.workbench.new_results();
                 Task::none()
             }
             Message::InsertTemplate(template) => {
@@ -3784,19 +4099,12 @@ impl Studio {
                 };
                 let key = self.row_key().map(|k| k.column);
                 let sql = template.render(&table, &self.columns, key.as_deref());
-                self.editor = text_editor::Content::with_text(&sql);
+                self.open_doc(None, None, &sql);
                 self.tab = Tab::Query;
                 Task::none()
             }
             Message::CopyResult(index, format) => {
-                let Some(Outcome::Rows(grid)) = self.results.get(index) else {
-                    return Task::none();
-                };
-                let table = self.selected_table.clone().unwrap_or_default();
-                // In the order it is on screen, not the order it arrived: a
-                // result someone re-sorted and then copied has to come out the
-                // way they were looking at it.
-                let grid = views::in_sorted_order(self.sort.get(views::QUERY_SCOPE), grid);
+                let Some((grid, table)) = self.result_on_screen(index) else { return Task::none() };
                 let rendered = crate::export::render(&grid, format, &table);
                 let rows = grid.rows.len();
                 Task::batch([
@@ -3810,13 +4118,9 @@ impl Studio {
                 ])
             }
             Message::ExportResult(index, format) => {
-                let Some(Outcome::Rows(grid)) = self.results.get(index) else {
-                    return Task::none();
-                };
-                let table = self.selected_table.clone().unwrap_or_default();
-                let grid = views::in_sorted_order(self.sort.get(views::QUERY_SCOPE), grid);
+                let Some((grid, table)) = self.result_on_screen(index) else { return Task::none() };
                 let contents = crate::export::render(&grid, format, &table);
-                let base = if table.is_empty() {
+                let base = if table == crate::export::NO_TABLE {
                     format!("result-{}", index + 1)
                 } else {
                     table
@@ -3897,51 +4201,22 @@ impl Studio {
             }
 
             which @ (Message::ExportCrdb | Message::ImportCrdb) => {
-                let (Some(session), Some(table)) = (self.session.clone(), self.selected_table.clone()) else {
+                use crate::analytics::{Msg, Section};
+                let Some(table) = self.selected_table.clone() else {
                     self.status = Status::Failed("select a table first".into());
                     return Task::none();
                 };
+                self.analytics.picked = Some(table);
+                self.analytics.section = Section::Transfer;
                 if matches!(which, Message::ExportCrdb) {
-                    Task::perform(
-                        async move {
-                            let spec = crate::files::SaveSpec::new(format!("{table}.crdb"), "CRDB", &["crdb"]);
-                            let path = crate::files::pick_save(spec).await?;
-                            Some(session.export_crdb(&table, &path).await.map(|(rows, bytes)| (path, rows, bytes)))
-                        },
-                        Message::CrdbExported,
-                    )
+                    self.update_analytics(Msg::Export(false))
                 } else {
-                    Task::perform(
-                        async move {
-                            let path = crate::files::pick_open("CRDB", &["crdb"]).await?;
-                            Some(session.import_crdb(&table, &path).await)
-                        },
-                        Message::CrdbImported,
-                    )
+                    // The file is looked at there, and taken by IMPORT.
+                    Task::batch([
+                        self.update(Message::SelectTab(Tab::Analytics)),
+                        self.update_analytics(Msg::PickFile),
+                    ])
                 }
-            }
-            Message::CrdbExported(None) | Message::CrdbImported(None) => Task::none(),
-            Message::CrdbExported(Some(result)) => {
-                self.status = match result {
-                    Ok((path, rows, bytes)) => Status::Done(format!(
-                        "{} row{} written to {} ({} bytes)",
-                        count(rows),
-                        if rows == 1 { "" } else { "s" },
-                        path.display(),
-                        count(bytes)
-                    )),
-                    Err(e) => Status::Failed(e),
-                };
-                Task::none()
-            }
-            Message::CrdbImported(Some(result)) => {
-                self.status = match result {
-                    Ok((_, true)) => Status::Done("that file was imported into this table before: nothing was taken".to_string()),
-                    Ok((rows, false)) => Status::Done(format!("{} row{} imported", count(rows), if rows == 1 { "" } else { "s" })),
-                    Err(e) => Status::Failed(e),
-                };
-                self.data_total = None;
-                Task::batch([self.load_page(), self.load_table_stats()])
             }
 
             Message::OpenSqlFile => Task::perform(
@@ -3949,9 +4224,10 @@ impl Studio {
                 Message::SqlFileOpened,
             ),
             Message::SqlFileOpened(Ok(Some((path, contents)))) => {
-                self.editor = text_editor::Content::with_text(&contents);
+                let name = path.file_name().map(|n| n.to_string_lossy().into_owned());
                 self.tab = Tab::Query;
                 self.status = Status::Done(format!("opened {}", path.display()));
+                self.open_doc(name, Some(path), &contents);
                 Task::none()
             }
             // Dismissing the dialog is a decision, not a failure.
@@ -3980,7 +4256,8 @@ impl Studio {
                 // DROP and DELETE statements of the session as readily as the
                 // SELECTs, and a click that re-ran one would be a loaded gun.
                 let Some(entry) = self.history.get(index) else { return Task::none() };
-                self.editor = text_editor::Content::with_text(&entry.sql);
+                let sql = entry.sql.clone();
+                self.open_doc(None, None, &sql);
                 self.tab = Tab::Query;
                 Task::none()
             }
@@ -3988,7 +4265,9 @@ impl Studio {
                 let Some(sql) = self.history.get(index).map(|e| e.sql.clone()) else {
                     return Task::none();
                 };
-                self.editor = text_editor::Content::with_text(&sql);
+                if self.query_cancel.is_none() {
+                    self.open_doc(None, None, &sql);
+                }
                 self.tab = Tab::Query;
                 self.run_sql(sql)
             }
@@ -4003,59 +4282,59 @@ impl Studio {
             Message::DeleteHistory(index) => {
                 if index < self.history.len() {
                     self.history.remove(index);
+                    self.workbench.touch_history();
                 }
                 Task::none()
             }
-            Message::ClearHistory => { self.history.clear(); Task::none() }
+            Message::ClearHistory => {
+                self.history.clear();
+                self.workbench.touch_history();
+                Task::none()
+            }
 
             Message::QueryFinished(answer, elapsed) => {
                 let sql = self.pending_sql.take().unwrap_or_default();
+                let sent = self.workbench.sent.take();
                 self.query_cancel = None;
                 self.cancel_sent = false;
-                self.query_notices = answer.notices;
                 if answer.transaction.is_some() {
                     self.editor_transaction = answer.transaction;
                 }
-                match answer.result {
+                let mut changed_schema = false;
+                match &answer.result {
                     Ok(outcomes) => {
-                        let rows: usize = outcomes
-                            .iter()
-                            .map(|o| match o {
-                                Outcome::Rows(grid) => grid.rows.len(),
-                                Outcome::Affected { .. } => 0,
-                            })
-                            .sum();
-                        let affected: u64 = outcomes
-                            .iter()
-                            .map(|o| match o {
-                                Outcome::Affected { rows, .. } => *rows,
-                                Outcome::Rows(_) => 0,
-                            })
-                            .sum();
-                        let outcome = RunOutcome::Ok {
-                            statements: outcomes.len(),
-                            rows,
-                            affected,
-                        };
+                        let (mut rows, mut affected) = (0usize, 0u64);
+                        for outcome in outcomes {
+                            match outcome {
+                                Outcome::Rows(grid) => rows += grid.rows.len(),
+                                Outcome::Affected { rows, tag } => {
+                                    affected += rows;
+                                    changed_schema |= ["CREATE", "DROP", "ALTER"]
+                                        .iter()
+                                        .any(|verb| tag.to_ascii_uppercase().starts_with(verb));
+                                }
+                            }
+                        }
+                        let outcome = RunOutcome::Ok { statements: outcomes.len(), rows, affected };
                         self.status = Status::Done(format!(
                             "{} in {}",
                             outcome.summary(),
                             duration(elapsed)
                         ));
                         self.record(sql, elapsed, outcome);
-                        self.query_error = None;
-                        self.results = outcomes;
-                        self.last_elapsed = Some(elapsed);
                     }
                     Err(e) => {
                         self.record(sql, elapsed, RunOutcome::Failed(e.clone()));
-                        self.results.clear();
-                        self.query_error = Some(e.clone());
-                        self.status = Status::Failed(e);
-                        self.last_elapsed = Some(elapsed);
+                        self.status = Status::Failed(e.clone());
                     }
                 }
-                Task::none()
+                self.finish_run(sent, answer.result, answer.error, answer.notices, elapsed);
+                // A table made in the editor belongs in the sidebar.
+                if changed_schema {
+                    Task::batch([self.load_tables(), self.load_schema()])
+                } else {
+                    Task::none()
+                }
             }
             Message::CancelQuery => {
                 let Some(canceller) = self.query_cancel.clone() else { return Task::none() };
@@ -4164,6 +4443,27 @@ impl Studio {
                         superuser: false,
                         error: None,
                     },
+                    ModalKind::Help => Modal::Help,
+                    ModalKind::CreateAnalyticsTable => Modal::CreateTable {
+                        name: String::new(),
+                        columns: crate::analytics::starting_columns(self.flavor()),
+                        partitioning: Partitioning {
+                            layout: TableLayout::Analytics,
+                            count: "64".to_string(),
+                            ..Partitioning::default()
+                        },
+                        error: None,
+                    },
+                    ModalKind::CreateSettlingTable => Modal::CreateTable {
+                        name: String::new(),
+                        columns: vec![NewColumn::key(self.flavor())],
+                        partitioning: Partitioning {
+                            layout: TableLayout::Settling,
+                            count: "64".to_string(),
+                            ..Partitioning::default()
+                        },
+                        error: None,
+                    },
                     ModalKind::CreateTable => Modal::CreateTable {
                         name: String::new(),
                         columns: vec![NewColumn::key(self.flavor())],
@@ -4262,7 +4562,14 @@ impl Studio {
             Message::PartitionForm(edit) => {
                 if let Some(Modal::CreateTable { columns, partitioning, .. }) = &mut self.modal {
                     match edit {
-                        PartitionEdit::Layout(layout) => partitioning.layout = layout,
+                        PartitionEdit::Layout(layout) => {
+                            partitioning.layout = layout;
+                            if !layout.partitions() {
+                                partitioning.enabled = false;
+                            }
+                        }
+                        PartitionEdit::Option(key, value) => partitioning.options.set(key, value),
+                        PartitionEdit::Rule(rule) => partitioning.rule = rule,
                         PartitionEdit::Enabled(v) => partitioning.enabled = v,
                         PartitionEdit::Strategy(strategy) => {
                             partitioning.strategy = strategy;
@@ -4391,6 +4698,12 @@ impl Studio {
                 Task::none()
             }
             Message::StatementFinished(refresh, sql, elapsed, Ok(message)) => {
+                if refresh == Refresh::Functions && sql.starts_with("CREATE") {
+                    self.functions.form = None;
+                }
+                if refresh == Refresh::Analytics && sql.starts_with("CREATE MATERIALIZED VIEW") {
+                    self.analytics.summary.name.clear();
+                }
                 self.record(
                     sql,
                     elapsed,
@@ -4401,6 +4714,9 @@ impl Studio {
                     self.verify_gone = self.expect_gone.take();
                 }
                 match refresh {
+                    Refresh::Tables if self.tab == Tab::Analytics => {
+                        Task::batch([self.load_tables(), self.load_schema(), self.load_analytics()])
+                    }
                     Refresh::Tables => Task::batch([self.load_tables(), self.load_schema()]),
                     Refresh::Databases => self.load_databases(),
                     Refresh::Roles => self.load_roles(),
@@ -4419,6 +4735,13 @@ impl Studio {
                     Refresh::Storage => self.load_storage(),
                     Refresh::Activity => self.load_activity(),
                     Refresh::Broker => self.load_broker(),
+                    Refresh::Analytics => {
+                        Task::batch([self.load_analytics(), self.load_tables(), self.load_schema()])
+                    }
+                    Refresh::Sessions => self.load_sessions(),
+                    // JavaScript's switch is a setting.
+                    Refresh::Functions => Task::batch([self.load_functions(), self.load_config()]),
+                    Refresh::Search => Task::batch([self.load_search(), self.load_columns()]),
                     #[cfg(feature = "enterprise")]
                     Refresh::Ledger => self.load_ledger(),
                     Refresh::Branches => {
@@ -4542,7 +4865,16 @@ impl Studio {
 
     fn reload_everything(&mut self) -> Task<Message> {
         self.status = Status::Busy("loading".to_string());
+        // The rest are read when their page is next opened.
+        let page = match self.tab {
+            Tab::Analytics => self.load_analytics(),
+            Tab::Search => self.load_search(),
+            Tab::Functions => self.load_functions(),
+            Tab::Sessions => self.load_sessions(),
+            _ => Task::none(),
+        };
         Task::batch([
+            page,
             self.load_stats(),
             self.load_tables(),
             self.load_databases(),
@@ -4813,7 +5145,14 @@ impl Studio {
                     }
                     _ => Vec::new(),
                 };
-                Box::new(ReplicationSnapshot { stats, supported, peers, restricted: false, slots })
+                let publications = match session.query(dialect::publications_sql()).await {
+                    Ok(grid) if grid.column_index("puballtables").is_some() => {
+                        let tables = session.query(dialect::publication_tables_sql()).await.unwrap_or_default();
+                        dialect::parse_publications(&grid, &tables)
+                    }
+                    _ => Vec::new(),
+                };
+                Box::new(ReplicationSnapshot { stats, supported, peers, restricted: false, slots, publications })
             },
             Message::ReplicationLoaded,
         )
@@ -5105,7 +5444,7 @@ impl Studio {
         )
     }
 
-    fn load_tables(&self) -> Task<Message> {
+    pub(crate) fn load_tables(&self) -> Task<Message> {
         let Some(session) = self.session.clone() else { return Task::none() };
         let sql = dialect::tables_sql(session.flavor).to_string();
         // The RANGE / LIST parents with the table list, so the pane knows
@@ -5290,16 +5629,53 @@ impl Studio {
         )
     }
 
-    /// The names Ctrl+Space completes: every table, the selected table's
-    /// columns, and every column the schema map has loaded.
-    fn completion_names(&self) -> Vec<String> {
-        let mut names: Vec<String> = self.tables.iter().map(|t| t.name.clone()).collect();
-        names.extend(self.columns.iter().map(|c| c.name.clone()));
-        for table in &self.schema.tables {
-            names.push(table.name.clone());
-            names.extend(table.columns.iter().map(|c| c.name.clone()));
+    /// The names a word in the editor completes to: every table, and the
+    /// columns of those the schema map or the table pane has loaded.
+    pub(crate) fn known_names(&self) -> crate::complete::Known {
+        let mut tables: Vec<(String, Vec<String>)> = self
+            .schema
+            .tables
+            .iter()
+            .map(|t| (t.name.clone(), t.columns.iter().map(|c| c.name.clone()).collect()))
+            .collect();
+        let known: std::collections::HashSet<String> = tables.iter().map(|(name, _)| name.clone()).collect();
+        for table in self.tables.iter().filter(|t| !known.contains(&t.name)) {
+            let columns = if self.selected_table.as_ref() == Some(&table.name) {
+                self.columns.iter().map(|c| c.name.clone()).collect()
+            } else {
+                Vec::new()
+            };
+            tables.push((table.name.clone(), columns));
         }
-        names
+        crate::complete::Known { tables }
+    }
+
+    /// What the newer pages read from a server, forgotten with it.
+    fn forget_pages(&mut self) {
+        self.analytics = crate::analytics::Page::default();
+        self.monitor = crate::monitor::Page::default();
+        self.functions = crate::functions::Page::default();
+        self.search = crate::search::Page::default();
+        self.workbench.cell = None;
+        self.palette = None;
+    }
+
+    /// A result as it is on screen, sorted and found in, and the table its
+    /// rows are named for: what is copied has to be what was looked at.
+    fn result_on_screen(&self, index: usize) -> Option<(std::borrow::Cow<'_, Grid>, String)> {
+        let Some(Outcome::Rows(grid)) = self.results.get(index) else { return None };
+        let shown = self.workbench.shown(index, grid, self.sort.get(views::QUERY_SCOPE));
+        let grid = match &shown.order {
+            None => std::borrow::Cow::Borrowed(grid),
+            Some(order) => std::borrow::Cow::Owned(Grid {
+                total: None,
+                columns: grid.columns.clone(),
+                rows: order.iter().map(|row| grid.rows[*row].clone()).collect(),
+                tag: grid.tag.clone(),
+            }),
+        };
+        let table = self.workbench.table_of(index).unwrap_or_else(|| crate::export::NO_TABLE.to_string());
+        Some((grid, table))
     }
 
     /// A page of the KEYS tab's scan: from the start, or on from the last
@@ -5412,7 +5788,7 @@ impl Studio {
     ///
     /// The count is a scan on both engines, so it is not repeated for every
     /// page; the footer shows the figure it got when the table was opened.
-    fn load_page(&self) -> Task<Message> {
+    pub(crate) fn load_page(&self) -> Task<Message> {
         let (Some(session), Some(table)) = (self.session.clone(), self.selected_table.clone())
         else {
             return Task::none();
@@ -5524,7 +5900,15 @@ impl Studio {
 
     // -- writing -------------------------------------------------------------
 
+    /// Runs the whole of the tab on screen.
     fn run_sql(&mut self, sql: String) -> Task<Message> {
+        self.run_text(sql, 0, 0)
+    }
+
+    /// Runs `sql`, which began at byte `origin` of the tab on screen after
+    /// `added` bytes put in front of it: an error's position is read back
+    /// through both.
+    pub(crate) fn run_text(&mut self, sql: String, origin: usize, added: usize) -> Task<Message> {
         let Some(session) = self.session.clone() else { return Task::none() };
         if sql.trim().is_empty() {
             return Task::none();
@@ -5537,6 +5921,9 @@ impl Studio {
         // Held rather than pushed: the entry is only worth keeping once it has
         // an outcome and a duration to keep with it.
         self.pending_sql = Some(sql.clone());
+        self.completions.clear();
+        self.workbench.sent =
+            Some(crate::workbench::Sent { doc: self.workbench.doc().id, origin, added, sql: sql.clone() });
         let canceller = session.canceller();
         self.query_cancel = Some(canceller.clone());
         self.cancel_sent = false;
@@ -5596,9 +5983,10 @@ impl Studio {
         });
         // A convenience, not a record: an unbounded one is a slow leak in a
         // console left open for days.
-        while self.history.len() > 200 {
+        while self.history.len() > 500 {
             self.history.remove(0);
         }
+        self.workbench.touch_history();
     }
 
     /// Runs a statement a dialog or a button built, rather than one typed.
@@ -5606,7 +5994,7 @@ impl Studio {
     /// It goes into the same history as anything typed: what a console did on
     /// your behalf is exactly what you want to find when you are working out
     /// what happened.
-    fn statement(&mut self, sql: String, refresh: Refresh) -> Task<Message> {
+    pub(crate) fn statement(&mut self, sql: String, refresh: Refresh) -> Task<Message> {
         let Some(session) = self.session.clone() else { return Task::none() };
         self.status = Status::Busy("running".to_string());
 
@@ -5802,6 +6190,7 @@ impl Studio {
             Modal::Confirm { statement, refresh, .. } => self.statement(statement, refresh),
 
             Modal::ConfirmImport { statement, .. } => self.start_import(statement),
+            Modal::Help => Task::none(),
 
             Modal::ConfirmCsv { scripts, .. } => {
                 let Some(session) = self.session.clone() else { return Task::none() };
@@ -6169,11 +6558,29 @@ pub fn create_table_with(
         body.push(format!("PRIMARY KEY ({})", key.join(", ")));
     }
 
-    let mut sql = format!(
-        "CREATE TABLE {} ({})",
-        dialect::quote_ident(name),
-        body.join(", ")
-    );
+    let ident = dialect::quote_ident(name);
+    match partitioning.layout {
+        TableLayout::Analytics => {
+            crate::analytics::check_analytics(columns, &partitioning.options)?;
+            return Ok(format!(
+                "CREATE ANALYTICS TABLE {ident} ({}){}",
+                body.join(", "),
+                partitioning.options.with_clause()?
+            ));
+        }
+        TableLayout::Settling => {
+            if usable.iter().any(|c| c.data_type().to_ascii_uppercase().contains("JSON")) {
+                return Err("a settling table takes no JSON column: its settled side keeps columns alone".to_string());
+            }
+            return Ok(format!(
+                "CREATE SETTLING TABLE {ident} ({}) SETTLE WHEN ({})",
+                body.join(", "),
+                crate::analytics::check_rule(&partitioning.rule)?
+            ));
+        }
+        TableLayout::Rows | TableLayout::Columnar | TableLayout::ColumnOnly => {}
+    }
+    let mut sql = format!("CREATE TABLE {ident} ({})", body.join(", "));
     if partitioning.layout != TableLayout::Rows {
         if partitioning.enabled {
             return Err("a columnar table is not partitioned here: CREATE ANALYTICS TABLE partitions one by time".to_string());

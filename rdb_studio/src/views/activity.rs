@@ -91,7 +91,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     framed(
         "ACTIVITY",
         Some(reload_button()),
-        scrollable(body).height(Fill).style(theme::scroller).into(),
+        scrollable(body).spacing(8).height(Fill).style(theme::scroller).into(),
     )
 }
 
@@ -407,7 +407,9 @@ fn shapes<'a>(
     }
 
     let layout = super::GridLayout::new(studio, "activity:shapes");
-    let columns = vec![
+    // Columns the server does not have are left out, not drawn as dashes.
+    let says_why = snapshot.shapes.iter().any(|shape| shape.last_error.is_some());
+    let mut columns = vec![
         super::GridColumn::new("calls", "CALLS", 84.0).right(),
         super::GridColumn::new("total", "TOTAL MS", 104.0).right(),
         super::GridColumn::new("mean", "MEAN MS", 96.0).right(),
@@ -419,6 +421,11 @@ fn shapes<'a>(
         super::GridColumn::new("errors", "ERRORS", 84.0).right(),
         super::GridColumn::new("statement", "STATEMENT", 560.0),
     ];
+    if says_why {
+        let at = columns.len() - 1;
+        columns.insert(at, super::GridColumn::new("sqlstate", "SQLSTATE", 84.0));
+        columns.push(super::GridColumn::new("last_error", "LAST ERROR", 420.0));
+    }
     let widths = super::column_widths(&layout, &columns);
     let total = super::grid_total(&widths);
 
@@ -435,6 +442,8 @@ fn shapes<'a>(
             None => super::SortKey::Empty,
         },
         "errors" => optional(shape.errors),
+        "sqlstate" => super::SortKey::text(shape.last_sqlstate.as_deref().unwrap_or_default()),
+        "last_error" => super::SortKey::text(shape.last_error.as_deref().unwrap_or_default()),
         "statement" => super::SortKey::text(&shape.statement),
         _ => super::SortKey::number(shape.total_ms),
     });
@@ -443,9 +452,7 @@ fn shapes<'a>(
     for (index, shape) in shapes.into_iter().enumerate() {
         let failing = shape.errors.unwrap_or(0) > 0;
 
-        let line = super::grid_row(
-            &widths,
-            vec![
+        let mut cells = vec![
                 super::grid_cell(count(shape.calls), true, theme::TEXT),
                 super::grid_cell(millis(shape.total_ms), true, theme::TEXT),
                 super::grid_cell(
@@ -475,13 +482,18 @@ fn shapes<'a>(
                     true,
                     if failing { theme::BAD } else { theme::TEXT_FAINT },
                 ),
-                super::grid_cell(
-                    super::elide(&shape.statement, 220).to_string(),
-                    false,
-                    theme::TEXT,
-                ),
-            ],
-        );
+        ];
+        let said = |value: &Option<String>| {
+            super::elide(value.as_deref().unwrap_or_default(), 220).to_string()
+        };
+        if says_why {
+            cells.push(super::grid_cell(said(&shape.last_sqlstate), false, theme::BAD));
+        }
+        cells.push(super::grid_cell(super::elide(&shape.statement, 220).to_string(), false, theme::TEXT));
+        if says_why {
+            cells.push(super::grid_cell(said(&shape.last_error), false, theme::TEXT_DIM));
+        }
+        let line = super::grid_row(&widths, cells);
 
         body = body.push(super::grid_stripe(
             index,

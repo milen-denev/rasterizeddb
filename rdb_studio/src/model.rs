@@ -1690,6 +1690,17 @@ pub struct ReplicationSnapshot {
     pub restricted: bool,
     /// Logical replication (CDC) slots, from `pg_replication_slots`.
     pub slots: Vec<ReplicationSlot>,
+    /// What those slots' consumers can subscribe to, from `pg_publication`.
+    pub publications: Vec<Publication>,
+}
+
+/// A named set of tables a logical replication consumer subscribes to.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Publication {
+    pub name: String,
+    /// `FOR ALL TABLES`: `tables` stays empty, because the set is not a list.
+    pub all_tables: bool,
+    pub tables: Vec<String>,
 }
 
 /// A logical replication slot: a change-data-capture consumer's place in the
@@ -2035,6 +2046,10 @@ pub struct StatementShape {
     pub materialised: Option<u64>,
     pub materialised_ms: Option<f64>,
     pub errors: Option<u64>,
+    /// The last failure's SQLSTATE and message; `None` from a server that
+    /// does not keep them, blank for a shape that never failed.
+    pub last_sqlstate: Option<String>,
+    pub last_error: Option<String>,
     pub last_seen: String,
     pub statement: String,
 }

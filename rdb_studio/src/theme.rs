@@ -31,8 +31,8 @@ pub const LINE: Color = color!(0x322C28);
 pub const LINE_BRIGHT: Color = color!(0x4A423C);
 
 pub const TEXT: Color = color!(0xE8E2DC);
-pub const TEXT_DIM: Color = color!(0x9A8F86);
-pub const TEXT_FAINT: Color = color!(0x6B625B);
+pub const TEXT_DIM: Color = color!(0xADA298);
+pub const TEXT_FAINT: Color = color!(0x8F847B);
 
 pub const OK: Color = color!(0x7FA65C);
 pub const WARN: Color = color!(0xD9A441);
@@ -247,7 +247,7 @@ pub fn tab(active: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
             } else if hovered {
                 RAISED
             } else {
-                BG
+                Color::TRANSPARENT
             })),
             text_color: if active { TEXT } else { TEXT_DIM },
             border: Border {

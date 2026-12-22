@@ -23,15 +23,16 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     // to it for as long as the returned element lives.
     let Some(table) = studio.selected_table.as_deref() else {
         return framed(
-            "DATA",
+            "ROWS",
             None,
-            container(text("Select a table.").size(13).color(theme::TEXT_FAINT))
+            container(text("Pick a table on the left, or press Ctrl+K and type its name.").size(13).color(theme::TEXT_FAINT))
                 .center_x(Fill)
                 .center_y(Fill)
                 .into(),
         );
     };
 
+    let rasterized = studio.flavor() == Flavor::Rasterized;
     let key = studio.row_key();
     let editable = key.is_some();
 
@@ -50,6 +51,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
 
     let editing = studio.editing.clone();
     let numeric_for_grid = numeric.clone();
+    let shown = studio.workbench.cell.as_ref().map(|c| c.at);
 
     let grid = result_grid(
         &studio.data,
@@ -109,39 +111,51 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
                 numeric_for_grid.get(column_index).copied().unwrap_or(false),
             );
 
-            if !editable {
-                return content;
+            // One click shows the value in full, two edit it: a click that
+            // edited made looking at a long value a way to change it.
+            let cell = iced::widget::mouse_area(
+                container(content).width(Fill).style(super::cell::mark(shown == Some((row_index, column_index)))),
+            )
+            .interaction(iced::mouse::Interaction::Pointer)
+            .on_press(Message::Workbench(crate::workbench::Msg::DataCell(row_index, column_index)));
+            if editable {
+                cell.on_double_click(Message::BeginEdit { row: row_index, column: column_index }).into()
+            } else {
+                cell.into()
             }
-
-            iced::widget::button(content)
-                .padding(0)
-                .width(Fill)
-                .style(theme::cell(false))
-                .on_press(Message::BeginEdit { row: row_index, column: column_index })
-                .into()
         },
         editable.then(|| delete_column()),
     );
 
-    let body = column![
-        key_note(&key, table),
-        filter_bar(studio),
-        insert_row(studio),
-        grid,
-        footer(studio),
-    ]
-    .spacing(8);
+    let grid: Element<'_, Message> = if studio.data.columns.is_empty() {
+        super::faint(if matches!(studio.status, crate::app::Status::Busy(_)) { "reading…" } else { "nothing read" })
+    } else {
+        grid
+    };
+    let mut middle = row![grid].spacing(8).height(Fill);
+    if let Some(cell) = &studio.workbench.cell {
+        middle = middle.push(super::cell::view(cell, editable.then_some(cell.at)));
+    }
+    let mut body = column![key_note(&key, table), filter_bar(studio), insert_row(studio), middle].spacing(8);
+    if studio.data.rows.is_empty() && !studio.data.columns.is_empty() {
+        body = body.push(super::faint(if studio.data_filter_applied.is_some() {
+            "no row matches the condition"
+        } else {
+            "the table is empty"
+        }));
+    }
+    let body = body.push(footer(studio));
 
     framed(
-        format!("DATA · {}", table),
+        format!("ROWS · {}", table),
         Some(
             row![
                 small_button("INSERT ROW", editable.then_some(Message::BeginInsert)),
                 small_button("ADD COLUMN", Some(Message::OpenModal(ModalKind::AddColumn))),
                 small_button("IMPORT CSV", Some(Message::ImportCsv)),
                 // A whole table, as the compressed column file the server writes.
-                small_button("EXPORT .CRDB", Some(Message::ExportCrdb)),
-                small_button("IMPORT .CRDB", Some(Message::ImportCrdb)),
+                if rasterized { small_button("EXPORT .CRDB", Some(Message::ExportCrdb)) } else { nothing() },
+                if rasterized { small_button("IMPORT .CRDB", Some(Message::ImportCrdb)) } else { nothing() },
                 small_button("REFRESH", Some(Message::SelectTable(table.to_string()))),
                 // Labelled for what it is. Exporting page 3 and getting a file
                 // called `users.csv` invites someone to think they have the
@@ -157,6 +171,10 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         ),
         body.into(),
     )
+}
+
+fn nothing<'a>() -> Element<'a, Message> {
+    Space::new().width(0).into()
 }
 
 /// Says, once and plainly, whether this table can be edited.

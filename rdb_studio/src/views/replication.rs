@@ -65,6 +65,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         check_report(studio),
         peers(studio, snapshot, flavor, manageable),
         slots(snapshot, manageable),
+        publications(studio, snapshot),
         counters(studio, snapshot),
     ]
     .spacing(10);
@@ -72,7 +73,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     framed(
         "REPLICATION",
         Some(small_button("RELOAD", Some(Message::ReloadReplication))),
-        scrollable(body).height(Fill).style(theme::scroller).into(),
+        scrollable(body).spacing(8).height(Fill).style(theme::scroller).into(),
     )
 }
 
@@ -591,6 +592,57 @@ fn slots(snapshot: &ReplicationSnapshot, manageable: bool) -> Element<'static, M
         );
     }
     list.into()
+}
+
+/// The publications and the form that makes one. Both servers take the same
+/// statements, so this is not hidden on either.
+fn publications(studio: &Studio, snapshot: &ReplicationSnapshot) -> Element<'static, Message> {
+    let mut list = column![section_label("PUBLICATIONS")].spacing(4);
+    if snapshot.publications.is_empty() {
+        list = list.push(
+            text("None. A change-data-capture consumer names a publication to say which tables it follows.")
+                .size(11)
+                .color(theme::TEXT_FAINT),
+        );
+    }
+    for publication in &snapshot.publications {
+        let tables = match (publication.all_tables, publication.tables.is_empty()) {
+            (true, _) => "every table".to_string(),
+            (false, true) => "no table".to_string(),
+            (false, false) => publication.tables.join(", "),
+        };
+        list = list.push(
+            container(
+                row![
+                    text(publication.name.clone()).size(12).font(theme::MONO).width(Length::FillPortion(3)),
+                    text(tables).size(11).color(theme::TEXT_DIM).width(Length::FillPortion(9)),
+                    small_button("DROP", Some(Message::DropPublication(publication.name.clone()))),
+                ]
+                .spacing(8)
+                .align_y(iced::Center),
+            )
+            .padding([4, 8])
+            .width(Fill)
+            .style(theme::tile),
+        );
+    }
+    let named = !studio.publication_name.trim().is_empty();
+    list.push(
+        row![
+            super::field("Name", &studio.publication_name, Message::PublicationName),
+            super::field(
+                "Tables, comma separated (empty: every table)",
+                &studio.publication_tables,
+                Message::PublicationTables,
+            ),
+            column![
+                Space::new().height(15),
+                small_button("CREATE PUBLICATION", named.then_some(Message::CreatePublication)),
+            ],
+        ]
+        .spacing(10),
+    )
+    .into()
 }
 
 fn or_dash(value: &str) -> String {

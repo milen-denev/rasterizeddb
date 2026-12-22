@@ -5,6 +5,18 @@
 //! the `BROKER …` statement it sends, the drops go through the confirmation
 //! dialog, and the message panel shows what `READ` (which takes nothing),
 //! `POP` (which takes and acknowledges) and `SHOW PARTITIONS` answered.
+//!
+//! # To add with the server's support
+//!
+//! - **Publishing inside a transaction.** The publish form sends its statement
+//!   on the console's own connection, outside any block. A publish that is to
+//!   commit with other statements belongs in the editor's session
+//!   (`Studio::run_text`), beside its transaction pill; the form then needs one
+//!   button that puts its statement in a tab ([`crate::app::Studio::open_doc`]).
+//! - **`SELECT` from a topic.** The message panel is filled from
+//!   `Studio::broker_browse`; a query answers a `Grid` like `READ` does, so it
+//!   is one more statement for that panel, and topic names join the tables in
+//!   `Studio::known_names` for the editor to complete.
 
 use iced::widget::{Space, button, column, container, row, scrollable, text};
 use iced::{Element, Fill, Length};
@@ -73,7 +85,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         permissions(studio, snapshot),
     ]
     .spacing(10);
-    framed("BROKER", reload, scrollable(body).height(Fill).style(theme::scroller).into())
+    framed("BROKER", reload, scrollable(body).spacing(8).height(Fill).style(theme::scroller).into())
 }
 
 fn unsupported(refusal: &str) -> Element<'_, Message> {

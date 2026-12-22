@@ -40,7 +40,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     framed(
         "BRANCHES",
         reload,
-        scrollable(body).height(Fill).style(theme::scroller).into(),
+        scrollable(body).spacing(8).height(Fill).style(theme::scroller).into(),
     )
 }
 

@@ -49,7 +49,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     for e in &studio.role_access.errors {
         body = body.push(text(format!("Not shown: {e}")).size(11).color(theme::TEXT_FAINT));
     }
-    framed("ROLES", Some(toolbar.into()), scrollable(body.padding(iced::Padding { right: 12.0, ..iced::Padding::ZERO })).height(Fill).style(theme::scroller).into())
+    framed("ROLES", Some(toolbar.into()), scrollable(body).spacing(8).height(Fill).style(theme::scroller).into())
 }
 
 fn row_button<'a>(label: &str, on: Option<Message>, destructive: bool) -> Element<'a, Message> {

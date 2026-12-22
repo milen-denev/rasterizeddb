@@ -84,7 +84,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     let body = column![
         headline,
         identity,
-        scrollable(sections).height(Fill).style(theme::scroller),
+        scrollable(sections).spacing(8).height(Fill).style(theme::scroller),
     ]
     .spacing(14);
 

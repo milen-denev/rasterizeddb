@@ -71,7 +71,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
             grid = grid.push(line);
         }
         grid = grid.push(largest_tables(studio));
-        scrollable(grid).height(Fill).style(theme::scroller).into()
+        scrollable(grid).spacing(8).height(Fill).style(theme::scroller).into()
     };
 
     super::framed(

@@ -76,9 +76,11 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         text("dashed: DEFERRABLE, checked at COMMIT").size(11).color(theme::TEXT_FAINT),
         Space::new().width(Fill),
         text(format!(
-            "{} tables · {} relationships",
+            "{} table{} · {} relationship{}",
             studio.schema.tables.len(),
-            studio.schema.edges.len()
+            if studio.schema.tables.len() == 1 { "" } else { "s" },
+            studio.schema.edges.len(),
+            if studio.schema.edges.len() == 1 { "" } else { "s" }
         ))
         .size(11)
         .font(theme::MONO)

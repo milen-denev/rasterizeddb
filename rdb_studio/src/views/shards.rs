@@ -55,7 +55,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         body = body.push(rebalance(studio, snapshot));
         body = body.push(gateway(studio, snapshot));
     }
-    framed("SHARDS", reload(), scrollable(body).height(Fill).style(theme::scroller).into())
+    framed("SHARDS", reload(), scrollable(body).spacing(8).height(Fill).style(theme::scroller).into())
 }
 
 const UNSUPPORTED_TITLE: &str = "This server does not report a cluster map";

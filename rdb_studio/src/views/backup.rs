@@ -25,6 +25,15 @@
 //! supported", the page prints the start-up command that does it, filled in
 //! from the destination and the recovery target already chosen — because the
 //! moment someone needs that is the worst moment to be reading documentation.
+//!
+//! # To add with the server's support: incremental backups
+//!
+//! The catalogue is parsed by name (`dialect::parse_backups`), so a column that
+//! says which backup an increment builds on becomes one more `Option` field
+//! there, a column in the grid when a server has it, and a line in the restore
+//! warning about the chain it needs. The statement that takes one goes beside
+//! `BACKUP DATABASE` in `dialect.rs`, and its button beside BACKUP NOW, offered
+//! only when the status query reports the feature.
 
 use iced::widget::{Space, column, container, pick_list, row, rule, scrollable, text};
 use iced::{Center, Element, Fill, Length};
@@ -186,7 +195,7 @@ fn unreadable<'a>(
         );
     }
 
-    container(scrollable(panel).height(Fill).style(theme::scroller))
+    container(scrollable(panel).spacing(8).height(Fill).style(theme::scroller))
         .padding(10)
         .into()
 }
@@ -246,7 +255,7 @@ fn unavailable<'a>(
         );
     }
 
-    container(scrollable(panel).height(Fill).style(theme::scroller))
+    container(scrollable(panel).spacing(8).height(Fill).style(theme::scroller))
         .padding(10)
         .into()
 }
@@ -753,7 +762,7 @@ fn restore_panel<'a>(
     framed(
         "RESTORE",
         None,
-        scrollable(form).height(Fill).style(theme::scroller).into(),
+        scrollable(form).spacing(8).height(Fill).style(theme::scroller).into(),
     )
 }
 

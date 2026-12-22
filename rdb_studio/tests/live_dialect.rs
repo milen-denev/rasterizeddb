@@ -14,8 +14,8 @@
 //! laptop:
 //!
 //! ```sh
-//! RDB_STUDIO_TEST_PG=postgresql://user:pw@127.0.0.1:5432/db?sslmode=disable \
-//! RDB_STUDIO_TEST_RDB=postgresql://user@127.0.0.1:5432/postgres?sslmode=disable \
+//! RDB_STUDIO_TEST_PG=postgresql://user:pw@127.0.0.1:5432/db \
+//! RDB_STUDIO_TEST_RDB=postgresql://user@127.0.0.1:5432/postgres \
 //!   cargo test -p rdb_studio --test live_dialect -- --nocapture
 //! ```
 //!
@@ -23,6 +23,8 @@
 //! runs the same suite over it: `rdb://user:pw@127.0.0.1:61170?login=password`,
 //! or a socket file, `rdb://user@/tmp/rdb.sock?login=trust` (`login` is
 //! `password`, `peer` or `trust`; `password` by default).
+//!
+//! TLS is used when the server offers it; `?sslmode=disable` asks for none.
 //!
 //! Both are optional and independent; whichever is set is exercised.
 
@@ -57,7 +59,7 @@ fn profile(url: &str, flavor: Flavor) -> Connection {
         password: password.to_string(),
         save_password: false,
         password_store: None,
-        tls: TlsMode::Disable,
+        tls: if url.contains("sslmode=disable") { TlsMode::Disable } else { TlsMode::Prefer },
         transport: rdb_studio::model::Transport::Wire,
         login: rdb_studio::model::NativeLogin::Password,
         verify_server: false,
@@ -1850,7 +1852,6 @@ async fn exercise_reopen(variable: &str, flavor: Flavor) {
     let proxy = Proxy::start(format!("{}:{}", profile.host, profile.port)).await;
     profile.host = "127.0.0.1".to_string();
     profile.port = proxy.port;
-    profile.tls = TlsMode::Disable;
     profile.verify_server = false;
     let session = conn::connect(profile).await.unwrap_or_else(|e| panic!("{variable}: {e}"));
     let one = |grid: &rdb_studio::model::Grid| grid.rows.first().and_then(|r| r.first().cloned().flatten());
@@ -2009,4 +2010,142 @@ async fn exercise_analyze(variable: &str) {
 async fn analyze_of_a_statement_is_refused_and_explain_analyze_answers() {
     let _serial = serial().await;
     exercise_analyze("RDB_STUDIO_TEST_RDB").await;
+}
+
+/// The SESSIONS and FUNCTIONS pages' statements: the list holds this very
+/// connection's kind of client, a lock somebody holds is shown with its
+/// holder, and a function goes from the form to the list and away again.
+async fn exercise_sessions_and_functions(variable: &str, flavor: Flavor) {
+    use rdb_studio::{functions, monitor};
+    let Some(session) = open(variable, flavor).await else {
+        eprintln!("skipped: {variable} is not set");
+        return;
+    };
+    let _turn = serial().await;
+    let sessions = session.query(monitor::sessions_sql(flavor)).await.unwrap_or_else(|e| panic!("sessions: {e}"));
+    assert!(sessions.column_index("pid").is_some(), "{:?}", sessions.columns);
+    for client in monitor::parse_sessions(&sessions) {
+        assert!(!client.pid.is_empty(), "{client:?}");
+    }
+
+    let holder = open(variable, flavor).await.unwrap();
+    holder.query("SELECT pg_advisory_lock(424242)").await.expect("an advisory lock");
+    let locks = session.query(monitor::LOCKS_SQL).await.unwrap_or_else(|e| panic!("locks: {e}"));
+    let names = session.query(monitor::RELATION_NAMES_SQL).await.unwrap_or_else(|e| panic!("names: {e}"));
+    let locks = monitor::parse_locks(&locks, &names);
+    assert!(
+        locks.iter().any(|l| l.kind == "advisory" && l.granted && l.target.contains("424242")),
+        "{flavor}: {locks:?}"
+    );
+    let _ = holder.query("SELECT pg_advisory_unlock(424242)").await;
+
+    let mut form = functions::Form { name: "studio_live_add".into(), ..Default::default() };
+    form.arguments = "a int, b int".into();
+    for sql in rdb_studio::sqllex::statements(&form.sql().unwrap()) {
+        let text = form.sql().unwrap();
+        session.query(&text[sql]).await.unwrap_or_else(|e| panic!("create: {e}"));
+    }
+    let listed = session.query(functions::routines_sql(flavor)).await.unwrap_or_else(|e| panic!("routines: {e}"));
+    let routines = functions::parse_routines(&listed);
+    let mine = routines.iter().find(|r| r.name == "studio_live_add").expect("listed");
+    assert_eq!((mine.language.as_str(), mine.procedure), ("sql", false), "{mine:?}");
+    session.query(&mine.create_sql()).await.unwrap_or_else(|e| panic!("again, from the catalogue: {e}\n{}", mine.create_sql()));
+    session.query(functions::TRIGGERS_SQL).await.unwrap_or_else(|e| panic!("triggers: {e}"));
+    session.query(&mine.drop_sql()).await.unwrap_or_else(|e| panic!("{}: {e}", mine.drop_sql()));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sessions_locks_and_functions_are_read_on_both_servers() {
+    exercise_sessions_and_functions("RDB_STUDIO_TEST_PG", Flavor::Postgres).await;
+    exercise_sessions_and_functions("RDB_STUDIO_TEST_RDB", Flavor::Rasterized).await;
+}
+
+/// The SEARCH page's statements, on a server built with search columns.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_search_column_is_declared_searched_and_dropped() {
+    use rdb_studio::search;
+    let Some(session) = open("RDB_STUDIO_TEST_RDB", Flavor::Rasterized).await else {
+        eprintln!("skipped: RDB_STUDIO_TEST_RDB is not set");
+        return;
+    };
+    let _turn = serial().await;
+    const TABLE: &str = "studio_live_notes";
+    let run = async |sql: String| session.query(&sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let _ = session.query(&format!("DROP TABLE IF EXISTS {TABLE}")).await;
+    if session.query(&format!("CREATE TABLE {TABLE} (id INT PRIMARY KEY, body search_text)")).await.is_err() {
+        eprintln!("skipped: the server has no search columns");
+        return;
+    }
+    run(search::drop_search_sql(TABLE, "body")).await;
+    run(search::set_search_sql(TABLE, "body", "simple", false)).await;
+    run(format!("INSERT INTO {TABLE} VALUES (1, 'the quick brown fox'), (2, 'a slow green turtle')")).await;
+    let columns = search::parse_columns(&run(search::COLUMNS_SQL.to_string()).await);
+    let mine = columns.iter().find(|c| c.table == TABLE).expect("listed");
+    assert_eq!((mine.configuration.as_str(), mine.semantic()), ("simple", false), "{mine:?}");
+    for form in [
+        search::Form { text: "quick fxo".into(), typos: false, all_words: false, ..Default::default() },
+        search::Form { text: "it's \"brown fox\"".into(), all_words: false, ..Default::default() },
+        search::Form { text: "turtl".into(), mode: search::Mode::Keyword, ..Default::default() },
+    ] {
+        let found = run(form.sql(TABLE, &["body"]).unwrap()).await;
+        assert_eq!(found.rows.len(), 1, "{form:?}: {found:?}");
+        assert!(found.value(0, "body_found").unwrap().contains('«'), "{found:?}");
+    }
+    run(format!("DROP TABLE {TABLE}")).await;
+}
+
+/// Publications are the same statements on both servers.
+#[tokio::test(flavor = "multi_thread")]
+async fn publications_are_made_listed_and_dropped() {
+    for (variable, flavor) in
+        [("RDB_STUDIO_TEST_PG", Flavor::Postgres), ("RDB_STUDIO_TEST_RDB", Flavor::Rasterized)]
+    {
+        let Some(session) = open(variable, flavor).await else {
+            eprintln!("skipped: {variable} is not set");
+            continue;
+        };
+        let _turn = serial().await;
+        let run = async |sql: String| session.query(&sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let read = async || {
+            dialect::parse_publications(
+                &run(dialect::publications_sql().to_string()).await,
+                &run(dialect::publication_tables_sql().to_string()).await,
+            )
+        };
+        let _ = session.query(&dialect::drop_publication_sql("studio_live_pub")).await;
+        run("DROP TABLE IF EXISTS studio_live_published".into()).await;
+        run("CREATE TABLE studio_live_published (id INT PRIMARY KEY)".into()).await;
+        run(dialect::create_publication_sql("studio_live_pub", "studio_live_published").unwrap()).await;
+        let mine = read().await.into_iter().find(|p| p.name == "studio_live_pub").expect("listed");
+        assert_eq!((mine.all_tables, mine.tables), (false, vec!["studio_live_published".to_string()]));
+        run(dialect::drop_publication_sql("studio_live_pub")).await;
+        assert!(read().await.iter().all(|p| p.name != "studio_live_pub"));
+        run("DROP TABLE studio_live_published".into()).await;
+    }
+}
+
+/// What a refused connection says: the server's words and their code. And
+/// `require` never goes on in cleartext when the server has no TLS.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_connection_says_why() {
+    for (variable, flavor) in
+        [("RDB_STUDIO_TEST_PG", Flavor::Postgres), ("RDB_STUDIO_TEST_RDB", Flavor::Rasterized)]
+    {
+        let Ok(url) = std::env::var(variable) else { continue };
+        let there = profile(&url, flavor);
+        if there.transport != rdb_studio::model::Transport::Wire {
+            continue;
+        }
+        let missing = Connection { database: "studio_live_no_such".into(), ..there.clone() };
+        let said = conn::connect(missing).await.err().unwrap_or_else(|| panic!("{variable}: connected"));
+        assert!(said.contains("studio_live_no_such") && said.contains("SQLSTATE 3D000"), "{variable}: {said}");
+
+        let encrypted = conn::connect(there.clone()).await.expect("connects").link() != "PLAIN";
+        let mode = if encrypted { TlsMode::Disable } else { TlsMode::Require };
+        match conn::connect(Connection { tls: mode, ..there }).await {
+            // A server may take both.
+            Ok(session) => assert_eq!((encrypted, session.link()), (true, "PLAIN"), "{variable}"),
+            Err(said) => assert!(said.contains("TLS"), "{variable}: {said}"),
+        }
+    }
 }

@@ -264,6 +264,10 @@ fn detail(studio: &Studio) -> Element<'_, Message> {
     ]
     .spacing(6);
     if studio.flavor() == crate::model::Flavor::Rasterized {
+        actions = actions.push(small_button(
+            "HOW IT IS KEPT",
+            Some(Message::Analytics(crate::analytics::Msg::Open(name.clone()))),
+        ));
         actions = actions.push(small_button("CHECK INDEXES", Some(Message::CheckIndexes)));
         actions = actions.push(small_button("VERIFY", Some(Message::VerifyTable)));
         actions = actions.push(small_button(
@@ -285,9 +289,11 @@ fn detail(studio: &Studio) -> Element<'_, Message> {
             )),
         ));
     }
-    let actions = actions.push(row![
-        small_button("BROWSE", Some(Message::SelectTab(crate::app::Tab::Data))),
-        iced::widget::button(text("DROP TABLE").size(11).font(theme::MONO))
+    actions = actions.push(small_button("VACUUM", Some(vacuum(&name, false))));
+    actions = actions.push(small_button("VACUUM FULL", Some(vacuum(&name, true))));
+    actions = actions.push(small_button("BROWSE", Some(Message::SelectTab(crate::app::Tab::Data))));
+    let actions = actions
+        .push(iced::widget::button(text("DROP TABLE").size(11).font(theme::MONO))
             .padding([5, 10])
             .style(theme::destructive)
             .on_press(confirm(
@@ -295,9 +301,9 @@ fn detail(studio: &Studio) -> Element<'_, Message> {
                 format!("This permanently removes `{}` and every row in it.", name),
                 format!("DROP TABLE {}", crate::dialect::quote_ident(&name)),
                 Refresh::Tables,
-            )),
-    ]
-    .spacing(6));
+            )))
+        .wrap()
+        .vertical_spacing(6);
 
     let mut body = column![actions].spacing(6);
     if partitioned {
@@ -367,6 +373,34 @@ fn detail(studio: &Studio) -> Element<'_, Message> {
     container(framed(name.to_uppercase(), None, body.into()))
         .width(Length::Fixed(DETAIL_WIDTH))
         .into()
+}
+
+/// The confirmation for `VACUUM`, which says what each form costs: the plain
+/// one runs beside readers and writers, `FULL` rewrites the table.
+fn vacuum(table: &str, full: bool) -> Message {
+    let quoted = crate::dialect::quote_ident(table);
+    if full {
+        confirm(
+            "Rewrite table",
+            format!(
+                "VACUUM FULL writes `{table}` anew without its dead rows and gives the space back \
+                 to the disk. The table is locked while it runs, and both copies are on disk until \
+                 it ends."
+            ),
+            format!("VACUUM FULL {quoted}"),
+            Refresh::CurrentTable,
+        )
+    } else {
+        confirm(
+            "Vacuum table",
+            format!(
+                "This makes the space of dead rows in `{table}` usable again. Reads and writes go \
+                 on meanwhile."
+            ),
+            format!("VACUUM {quoted}"),
+            Refresh::CurrentTable,
+        )
+    }
 }
 
 /// Slots per live row above which a table is worth pointing out. An update
@@ -709,7 +743,7 @@ fn declared<'a>(studio: &'a Studio, parent: &str) -> Element<'a, Message> {
         .align_y(iced::Center);
         list = list.push(container(line).padding([2, 6]).width(Fill).style(theme::tile));
     }
-    iced::widget::scrollable(list).height(Fill).style(theme::scroller).into()
+    iced::widget::scrollable(list).spacing(8).height(Fill).style(theme::scroller).into()
 }
 
 fn partitions<'a>(studio: &'a Studio, table: &str) -> Element<'a, Message> {
