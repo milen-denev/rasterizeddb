@@ -634,6 +634,18 @@ impl Database {
             .map(|entry| *entry.key())
     }
 
+    /// Whether a block holds every file of plain table `table` aside, its
+    /// rows as well as its schema: what a statement does to both is then
+    /// undone together. (Its ACCESS EXCLUSIVE makes that block the caller's.)
+    #[cfg(feature = "columnar")]
+    pub(crate) fn block_holds_rows(&self, table: &str) -> bool {
+        self.block_ddl.iter().any(|entry| {
+            entry.value().iter().any(|s| {
+                matches!(&s.undo, Undo::Restore { table: t, set: FileSet::Whole, .. } if t.eq_ignore_ascii_case(table))
+            })
+        })
+    }
+
     /// Before block `root`'s rewrite of partitioned table `table` moves its
     /// catalogue row from `old_uid` to `new_uid` (`rewrite_partitioned`):
     /// the step that moves it back, its intent written first, so a crash

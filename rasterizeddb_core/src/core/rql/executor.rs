@@ -22503,6 +22503,33 @@ async fn set_access_method(
     }
 }
 
+/// Moves the rows that wait in the row files of column-only `table` into its
+/// row groups, before its schema alone is given another column: a row
+/// written before is misread under the longer layout.
+///
+/// The move belongs to `tx` while a block holds the table's files aside
+/// (`database::block_ddl`), since a failure puts rows and schema back
+/// together. Where nothing holds them (a statement a replication peer sent,
+/// which runs in no block), the schema would stay changed while the moved
+/// rows came back to life in the old layout: there the move commits first,
+/// by itself, and a failure afterwards has no row to misread.
+#[cfg(feature = "columnar")]
+async fn move_ahead_of_layout(
+    database: &Arc<Database>,
+    name: &str,
+    table: &crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>,
+    tx: TxId,
+) -> Result<(), String> {
+    if !database.block_holds_rows(name) {
+        Box::pin(crate::pgwire::declared_partition_statements::analytics::move_waiting(database, name))
+            .await
+            .map_err(|(_, e)| e)?;
+    }
+    // (After such a move, what is left is what `tx` itself wrote.)
+    crate::core::columnar::store::move_waiting(table, tx).await.map_err(|e| e.to_string())?;
+    Ok(())
+}
+
 async fn execute_alter_table_action(
     plan: crate::core::rql::lexer_alter::AlterTable,
     database: &Arc<Database>,
@@ -22548,7 +22575,14 @@ async fn execute_alter_table_action(
             {
                 return ddl_error("0A000: a JSON column is not supported on a column-only table");
             }
-            if let Err(e) = crate::core::columnar::store::move_waiting(&table, tx).await {
+            // A column that is there already changes nothing below.
+            let new = match &plan.action {
+                AlterAction::AddColumn { name, .. } => {
+                    !table.schema.fields.iter().any(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(name))
+                }
+                _ => true,
+            };
+            if new && let Err(e) = Box::pin(move_ahead_of_layout(database, &plan.table_name, &table, tx)).await {
                 return ddl_error(&format!("the rows waiting in \"{}\" could not be moved into its row groups: {e}", plan.table_name));
             }
             0
