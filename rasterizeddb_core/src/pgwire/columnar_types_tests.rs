@@ -327,3 +327,26 @@ async fn a_settled_rows_time_and_interval_are_read_beside_the_rest() {
     assert_eq!(shown(&db, &mut s, "SELECT id, tm, iv FROM st_all ORDER BY id").await, all);
     assert_eq!(shown(&db, &mut s, "SELECT id FROM st_all WHERE tm > '09:30' ORDER BY id").await, "1 / 2");
 }
+
+/// `"Name"` and `name` are two columns, and each is the one named.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_quoted_name_in_mixed_case_is_the_column_it_names() {
+    let columns = r#"id int, "Name" text, name text, "Order No" int"#;
+    let rows = ["(1, 'A', 'x', 10)", "(2, 'B', 'y', 20)", "(3, 'A', 'y', NULL)", "(4, NULL, 'x', 40)"];
+    everywhere(
+        columns,
+        &rows,
+        &[
+            (r#"SELECT id, "Name" FROM t ORDER BY id"#, "1|A / 2|B / 3|A / 4|"),
+            (r#"SELECT id, name FROM t WHERE "Name" = 'A' ORDER BY id"#, "1|x / 3|y"),
+            (r#"SELECT id FROM t WHERE name = 'x' ORDER BY id"#, "1 / 4"),
+            (r#"SELECT "Name", count(*), sum("Order No") FROM t GROUP BY "Name" ORDER BY "Name""#, "A|2|10 / B|1|20 / |1|40"),
+            (r#"SELECT NAME, max(t."Order No") FROM t GROUP BY Name ORDER BY name"#, "x|40 / y|20"),
+            (r#"SELECT x.id, y.id FROM t x JOIN t y ON x."Order No" = y."Order No" WHERE y."Name" = 'B'"#, "2|2"),
+            (r#"SELECT d."Name" FROM (SELECT DISTINCT "Name" FROM t) d WHERE d."Name" IS NOT NULL ORDER BY 1"#, "A / B"),
+            ("SELECT * FROM t WHERE id = 1", "1|A|x|10"),
+        ],
+    )
+    .await;
+    deletes(columns, &rows, &[(r#""Name" = 'A'"#, 2, false), ("name = 'x'", 2, false), (r#""Order No" > 15 AND "Name" IS NOT NULL"#, 1, false)]).await;
+}

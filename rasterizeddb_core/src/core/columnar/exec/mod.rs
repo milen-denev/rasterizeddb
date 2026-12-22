@@ -623,7 +623,6 @@ fn fields_of(
     let mut fields = Vec::new();
     let mut read: Vec<(SchemaField, Class)> = Vec::new();
     for (f, class) in &all_fields {
-        let lower = f.name.to_ascii_lowercase();
         // `timestamp` and `timestamptz` are stored alike and shown apart.
         // And a `character(n)` is stored as text and compared, and shown,
         // blank-padded.
@@ -648,11 +647,12 @@ fn fields_of(
             }
             continue;
         };
-        if wanted.is_none_or(|w| w.contains(&lower) || w.contains(&f.name)) {
+        if wanted.is_none_or(|w| plan::wants(w, &f.name)) {
             read.push((f.clone(), *class));
         }
         fields.push(FieldMeta {
-            name: lower,
+            // (As it is spelled: `"Name"` and `name` are two columns.)
+            name: f.name.clone(),
             ty,
             db,
             class: *class,

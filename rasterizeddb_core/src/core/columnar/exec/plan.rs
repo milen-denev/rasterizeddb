@@ -393,8 +393,18 @@ pub struct Scope {
 }
 
 impl Scope {
+    /// The column of the name. A name without quotes is one in lower case;
+    /// but SQL of the engine's own may name a stored `"Id"` as it is spelled,
+    /// without quotes (a client's text comes here in lower case already).
     pub fn resolve(&self, qualifier: Option<&Ident>, name: &Ident) -> Result<Option<usize>, String> {
-        let n = name.folded();
+        let folded = name.folded();
+        Ok(match self.named(qualifier, &folded)? {
+            None if folded != name.text => self.named(qualifier, &name.text)?,
+            found => found,
+        })
+    }
+
+    fn named(&self, qualifier: Option<&Ident>, n: &str) -> Result<Option<usize>, String> {
         let q = qualifier.map(Ident::folded);
         let mut found = None;
         for (i, c) in self.cols.iter().enumerate() {
@@ -872,7 +882,7 @@ impl<'a> Planner<'a> {
                     .fields
                     .iter()
                     .enumerate()
-                    .filter(|(_, f)| self.wanted.as_ref().is_none_or(|w| w.contains(&f.name)))
+                    .filter(|(_, f)| self.wanted.as_ref().is_none_or(|w| wants(w, &f.name)))
                     .map(|(i, _)| i)
                     .collect();
                 let scope = Scope {
@@ -2948,6 +2958,12 @@ pub fn wanted_columns(q: &Query) -> Option<HashSet<String>> {
         }
     }, &mut star);
     if star { None } else { Some(names) }
+}
+
+/// Whether `wanted`, of [`wanted_columns`], may name the column `name`: as it
+/// is spelled, or in lower case ([`Scope::resolve`]).
+pub fn wants(wanted: &HashSet<String>, name: &str) -> bool {
+    wanted.contains(name) || wanted.contains(&name.to_ascii_lowercase())
 }
 
 fn walk_query(q: &Query, f: &mut dyn FnMut(&Expr), star: &mut bool) {
