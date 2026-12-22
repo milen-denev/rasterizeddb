@@ -245,6 +245,12 @@ fn implicit_alias(expression: &str) -> Option<&str> {
     // `x IS` aliased `NULL`, caught above; `a AND b` is not aliased).
     let prev_word = before.rsplit(|c: char| c.is_whitespace() || c == '(').next().unwrap_or("");
     const OPERATOR_WORDS: &[&str] = &["AND", "OR", "NOT", "IS", "IN", "LIKE", "ILIKE", "BETWEEN", "THEN", "ELSE", "WHEN", "CASE", "AT", "COLLATE", "SIMILAR", "TO", "ESCAPE", "DISTINCT", "SELECT"];
+    // `at` and `escape` are no reserved words, and columns are called so
+    // (`SELECT at a FROM orders`): alone before the name there is no operand
+    // for the operator, and it is the column.
+    if before.eq_ignore_ascii_case("AT") || before.eq_ignore_ascii_case("ESCAPE") {
+        return Some(last.trim_matches('"'));
+    }
     if OPERATOR_WORDS.iter().any(|k| prev_word.eq_ignore_ascii_case(k)) {
         return None;
     }
@@ -290,6 +296,14 @@ fn split_alias(item: &str) -> (&str, Option<&str>) {
     let mut depth = 0usize;
     let mut i = 0usize;
     while i + 4 <= upper.len() {
+        // Nothing in quotes is an alias or a parenthesis: a value that is a
+        // query's text (`pg_get_viewdef(oid)`, put in as a CASE over the
+        // views' texts) named its column after an ` AS ` inside it, and the
+        // relation built from it was "syntax error in CREATE TABLE".
+        if matches!(upper[i], b'\'' | b'"') {
+            i = crate::core::sql_scan::quoted_end(&upper, i, upper[i]).max(i + 1);
+            continue;
+        }
         match upper[i] {
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
@@ -3349,6 +3363,24 @@ pub async fn drop_temps(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `at a` is a column called `at`, `d AT x` is no alias. Breaks when the
+    /// column that stands alone is read as the operator again.
+    #[test]
+    fn a_column_called_at_takes_an_alias() {
+        assert_eq!(implicit_alias("at a"), Some("a"));
+        assert_eq!(item_label("at a").as_deref(), Some("a"));
+        assert_eq!(implicit_alias("d AT x"), None);
+    }
+
+    /// Breaks when `split_alias` reads quoted text again: a view's text in a
+    /// literal holds ` AS ` and brackets.
+    #[test]
+    fn an_as_inside_a_literal_is_no_alias() {
+        let item = "CASE oid WHEN 5 THEN 'SELECT a AS b FROM t WHERE (a' END AS d";
+        assert_eq!(split_alias(item), ("CASE oid WHEN 5 THEN 'SELECT a AS b FROM t WHERE (a' END", Some("d")));
+        assert_eq!(split_alias("CASE 1 WHEN 1 THEN 'x AS y' END").1, None);
+    }
 
     /// An alias without `AS` names the item; an expression's last keyword
     /// or operand does not.
