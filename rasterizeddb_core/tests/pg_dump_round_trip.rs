@@ -573,8 +573,8 @@ fn real_pg_dump_round_trips_plain_and_partitioned_tables() {
     }
 }
 
-/// Functions, a procedure, a trigger, domains (one over an enum, one whose
-/// check calls a function) and comments.
+/// Functions, a procedure, a trigger, domains (one whose check calls a
+/// function), row-level security and comments.
 const ROUTINES: &[&str] = &[
     "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')",
     "CREATE FUNCTION is_mail(t text) RETURNS boolean LANGUAGE sql IMMUTABLE STRICT AS $$ SELECT t LIKE '%@%' $$",
@@ -587,6 +587,10 @@ const ROUTINES: &[&str] = &[
     "CREATE TABLE notes (id INT PRIMARY KEY, mail email, work work_mail, state mood, note TEXT)",
     "CREATE PROCEDURE add_note(n int) LANGUAGE sql AS $$ INSERT INTO notes (id, mail) VALUES (n, 'p@x.org') $$",
     "CREATE TRIGGER notes_touch BEFORE INSERT ON notes FOR EACH ROW EXECUTE FUNCTION touch()",
+    "CREATE POLICY seen ON notes FOR SELECT USING (id > 0)",
+    "ALTER TABLE notes ENABLE ROW LEVEL SECURITY",
+    "ALTER TABLE notes FORCE ROW LEVEL SECURITY",
+    "COMMENT ON POLICY seen ON notes IS 'all of them'",
     "COMMENT ON FUNCTION add_vat(numeric) IS 'with tax'",
     "COMMENT ON TABLE notes IS 'What was said'",
     "COMMENT ON COLUMN notes.mail IS 'Who said it'",
@@ -602,11 +606,18 @@ const ROUTINE_READS: &[&str] = &[
     "SELECT attname, format_type(atttypid, atttypmod) FROM pg_attribute WHERE attrelid = 'notes'::regclass AND attnum > 0 ORDER BY attnum",
     "SELECT obj_description('notes'::regclass), col_description('notes'::regclass, 2)",
     "SELECT obj_description(oid, 'pg_proc') FROM pg_proc WHERE proname = 'add_vat'",
+    "SELECT relrowsecurity, relforcerowsecurity FROM pg_class WHERE relname = 'notes'",
+    "SELECT polname, polcmd, polpermissive, polqual FROM pg_policy ORDER BY polname",
+    "SELECT obj_description(oid, 'pg_policy') FROM pg_policy WHERE polname = 'seen'",
+    // The check's own text: a dump that wraps it adds a pair of parentheses
+    // at each round.
+    "SELECT conname, pg_get_constraintdef(oid) FROM pg_constraint WHERE conname = 'email_check'",
     "SELECT * FROM notes ORDER BY id",
 ];
 
-/// A dump carries the functions, the procedure, the trigger, the domains and
-/// the comments, and they work after a restore. Catches: any of `pg_dump`'s
+/// A dump carries the functions, the procedure, the trigger, the domains, the
+/// row-level security (lost, the restored table showed every row to
+/// everyone) and the comments, and they work after a restore. Catches: any of `pg_dump`'s
 /// queries for them answered with no rows, which leaves them out with exit
 /// status 0 and nothing said.
 #[test]
@@ -643,6 +654,11 @@ fn real_pg_dump_round_trips_routines_triggers_domains_and_comments() {
     at("CREATE TRIGGER notes_touch BEFORE INSERT ON public.notes FOR EACH ROW EXECUTE FUNCTION public.touch();");
     at("COMMENT ON FUNCTION public.add_vat(x numeric) IS 'with tax';");
     at("COMMENT ON COLUMN public.notes.mail IS 'Who said it';");
+    at("CREATE POLICY seen ON public.notes FOR SELECT USING (id > 0);");
+    at("ALTER TABLE public.notes ENABLE ROW LEVEL SECURITY;");
+    at("ALTER TABLE ONLY public.notes FORCE ROW LEVEL SECURITY;");
+    // Found by PostgreSQL only by its schema, as a dump empties `search_path`.
+    at("CHECK (public.is_mail(VALUE))");
     // The function its check calls comes first, or the restore stops there.
     assert!(at("CREATE FUNCTION public.is_mail(") < at("CREATE DOMAIN public.work_mail"), "{text}");
     assert!(!text.contains("__domain_") && !text.contains("__enum_"), "an internal check is in the dump:\n{text}");

@@ -465,16 +465,17 @@ the rows.
 domains too), `NOT NULL`, `DEFAULT`, `CHECK`, `PRIMARY KEY`, `UNIQUE`,
 `FOREIGN KEY`, secondary indexes, `SERIAL` and explicit sequences with their
 values, identity columns, views and materialized views, functions and
-procedures, triggers, and comments. A `SERIAL`'s value is the one its next
+procedures, triggers, row-level security (its policies, and whether it is on
+or forced), and comments. A `SERIAL`'s value is the one its next
 insert would seed, even right after a restart, when `pg_sequences` shows none
 yet. Expressions are schema-qualified as PostgreSQL's deparser writes them for
 the empty `search_path` a restore may run under (`nextval('public.s'::regclass)`,
 `REFERENCES public.t(id)`, a view's `FROM public.t`).
 
 **What does not**, said in a `WARNING` the session sends as `pg_dump` lists
-the relations (shown by `pg_dump --verbose` only): `GRANT`s, and row-level
-security (policies and whether it is on: set it again before the restored
-database is used); and, not named there, column collations (`rdb_ci`, …).
+the relations (shown by `pg_dump --verbose` only): `GRANT`s; and, not named
+there, column collations (`rdb_ci`, …). A policy `TO` a role needs that role on
+the target before the restore, as from PostgreSQL.
 `LANGUAGE javascript` functions restore into RasterizedDB only. Owners come across as the owning role's name; use
 `--no-owner` on a target without those roles (a server run with `--pg-auth
 trust` and no `--pg-user` has none, and every `OWNER TO` fails there).

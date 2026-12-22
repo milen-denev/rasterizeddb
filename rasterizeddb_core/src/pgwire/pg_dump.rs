@@ -39,9 +39,9 @@
 //! partition a table with its rows, then `ATTACH PARTITION`. An index a
 //! partition has from its parent is left to the parent's.
 //!
-//! **Functions, procedures, triggers, domains and comments** are dumped as
-//! PostgreSQL dumps them. What is left out is said in a notice
-//! (`DumpModel::not_dumped`): grants, and row-level security policies.
+//! **Functions, procedures, triggers, domains, row-level security and
+//! comments** are dumped as PostgreSQL dumps them. What is left out is said
+//! in a notice (`DumpModel::not_dumped`): grants.
 //!
 //! **Names.** A dump sets `search_path` to `''` before it creates anything,
 //! so every relation an expression names must be schema-qualified as
@@ -79,6 +79,8 @@ const PG_ENUM: i64 = 3501;
 const PG_PROC: i64 = 1255;
 /// `pg_trigger`'s.
 const PG_TRIGGER: i64 = 2620;
+/// `pg_policy`'s.
+const PG_POLICY: i64 = 3256;
 
 /// Whether this session is `pg_dump`'s: it turned `synchronize_seqscans`
 /// off, which `pg_dump` does as it connects (`setup_connection`) and before
@@ -94,8 +96,7 @@ pub(super) fn is_dump_session(state: &SessionState) -> bool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Kind {
     /// A catalogue that holds nothing here: extensions, operators, casts,
-    /// text-search objects, publications, …; and the policies, which
-    /// `DumpModel::not_dumped` lists.
+    /// text-search objects, publications, …
     Empty,
     Roles,
     Namespaces,
@@ -143,6 +144,8 @@ pub(super) enum Kind {
     Function(i64),
     /// `getTriggers`: the triggers of the listed tables.
     Triggers,
+    /// `getPolicies`: the row-level security policies of the listed tables.
+    Policies,
     /// `format_type(<oid>, NULL)`: an argument's type in a routine's tag.
     TypeName(i64),
     /// `collectComments`: every comment.
@@ -241,6 +244,9 @@ pub(super) fn recognize(sql: &str) -> Option<Kind> {
     if has("join pg_trigger t on (src.tbloid = t.tgrelid)") {
         return Some(Kind::Triggers);
     }
+    if has("join pg_policy pol on (src.tbloid = pol.polrelid)") {
+        return Some(Kind::Policies);
+    }
     if has("join pg_attribute a on (src.tbloid = a.attrelid)") {
         return Some(Kind::Attributes);
     }
@@ -299,7 +305,6 @@ pub(super) fn recognize(sql: &str) -> Option<Kind> {
         "from pg_partitioned_table",
         "from pg_statistic_ext",
         "from pg_rewrite",
-        "join pg_policy pol",
         "from pg_publication",
         "from pg_publication_rel",
         "from pg_publication_namespace",
@@ -495,8 +500,7 @@ pub(super) struct DumpModel {
     /// The database's name.
     database: String,
     /// What this database holds that a dump from here leaves out: its
-    /// grants and its row-level security, which no catalogue query here
-    /// answers yet.
+    /// grants, which no catalogue query here answers yet.
     not_dumped: Vec<String>,
 }
 
@@ -535,8 +539,17 @@ fn oid_of_type(name: &str) -> i64 {
 
 async fn build(database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxId) -> Result<DumpModel, String> {
     use crate::core::rql::{catalog_views, sequence_catalog, views};
-    let model = catalog_views::model_for(database, tx).await?;
     let view_tx = (tx != crate::core::mvcc::transaction::FROZEN_TX).then_some(tx);
+    // The model lists nothing for a catalogue it could not read, and a dump
+    // must not leave out what is there: each is read here first, and the
+    // dump fails where one cannot be.
+    Box::pin(crate::core::rql::user_types::load(database, None, view_tx)).await?;
+    Box::pin(crate::core::rql::domains::load(database, None, view_tx)).await?;
+    Box::pin(crate::core::rql::functions::load(database, None, view_tx)).await?;
+    Box::pin(crate::core::rql::triggers::load(database, None, view_tx)).await?;
+    Box::pin(crate::core::rql::policies::load(database, None, view_tx)).await?;
+    let acl = Box::pin(crate::core::rql::privileges::load(database, view_tx)).await?;
+    let model = catalog_views::model_for(database, tx).await?;
     let defs = views::load(database, None, view_tx).await?;
     let explicit = sequence_catalog::load(database, None, view_tx).await?;
     let implicit = sequence_catalog::implicit_sequences(database);
@@ -574,6 +587,7 @@ async fn build(database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxI
         });
     }
     let names: Vec<String> = model.rels.iter().map(|r| r.name.clone()).collect();
+    let functions = function_names(&model);
     let mut view_map = HashMap::new();
     for def in &defs {
         let deps = def
@@ -581,7 +595,7 @@ async fn build(database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxI
             .iter()
             .filter_map(|d| model.rels.iter().find(|r| r.name.eq_ignore_ascii_case(d)).map(|r| r.oid))
             .collect();
-        view_map.insert(catalog_model::oid_of(&def.name), (qualify_relations(&def.definition, &names), deps));
+        view_map.insert(catalog_model::oid_of(&def.name), (qualify_routines(&qualify_relations(&def.definition, &names), &functions), deps));
     }
     let mut partitions = HashMap::new();
     for rel in model.rels.iter().filter(|r| r.kind == "p") {
@@ -610,21 +624,16 @@ async fn build(database: &Arc<Database>, tx: crate::core::mvcc::transaction::TxI
         }
     }
     let mut not_dumped: Vec<String> = Vec::new();
-    for p in &model.policies {
-        not_dumped.push(format!("policy {} on {}", p.name, p.table));
-    }
-    for rel in model.rels.iter().filter(|r| r.rls.0) {
-        not_dumped.push(format!("ROW LEVEL SECURITY on {}", rel.name));
-    }
-    if database.has_table(crate::core::rql::privileges::ACL_TABLE) {
-        for a in crate::core::rql::privileges::load(database, view_tx).await.unwrap_or_default() {
-            // `DEFINER` marks a function's SECURITY DEFINER, which is dumped.
-            if a.privilege != "OWNER"
-                && a.privilege != crate::core::rql::privileges::DEFINER
-                && a.relation != crate::auth::ROLE_ATTR_RELATION
-            {
-                not_dumped.push(format!("GRANT {} ON {} TO {}", a.privilege, a.relation, a.grantee));
-            }
+    for a in acl {
+        // `DEFINER` marks a function's SECURITY DEFINER, and the last two a
+        // table's row-level security, which are dumped.
+        if a.privilege != "OWNER"
+            && a.privilege != crate::core::rql::privileges::DEFINER
+            && a.privilege != crate::core::rql::policies::RLS
+            && a.privilege != crate::core::rql::policies::RLS_FORCE
+            && a.relation != crate::auth::ROLE_ATTR_RELATION
+        {
+            not_dumped.push(format!("GRANT {} ON {} TO {}", a.privilege, a.relation, a.grantee));
         }
     }
     Ok(DumpModel { model, sequences, views: view_map, partitions, parents, attached, database: database.name.clone(), not_dumped })
@@ -944,6 +953,59 @@ fn routine_result(dm: &DumpModel, p: &catalog_model::ProcRow) -> String {
     }
 }
 
+/// The functions an expression may call.
+fn function_names(model: &catalog_model::Model) -> Vec<String> {
+    model.procs.iter().filter(|p| p.kind == "f").map(|p| p.name.clone()).collect()
+}
+
+/// `sql` with each call of one of `functions` schema-qualified: a restore
+/// runs under an empty `search_path`, where PostgreSQL finds no other.
+fn qualify_routines(sql: &str, functions: &[String]) -> String {
+    use crate::core::sql_scan::{is_identifier_byte, quoted_end, skip_comment, skip_quoted};
+    if functions.is_empty() {
+        return sql.to_string();
+    }
+    let bytes = sql.as_bytes();
+    let mut out = String::with_capacity(sql.len() + 16);
+    let (mut copied, mut i) = (0usize, 0usize);
+    // `AS f(a, b)` names an alias.
+    let mut after_as = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        let quoted = b == b'"';
+        if !quoted && !is_identifier_byte(b) {
+            let end = skip_comment(bytes, i).or_else(|| skip_quoted(bytes, i)).unwrap_or(i + 1);
+            i = end.max(i + 1);
+            after_as = false;
+            continue;
+        }
+        let start = i;
+        i = if quoted {
+            quoted_end(bytes, i, b'"').min(bytes.len())
+        } else {
+            i + bytes[i..].iter().take_while(|b| is_identifier_byte(**b)).count()
+        };
+        let word = &sql[start..i];
+        let name = match word.strip_prefix('"').and_then(|w| w.strip_suffix('"')) {
+            Some(inner) => inner.replace("\"\"", "\""),
+            None => word.to_ascii_lowercase(),
+        };
+        let called = bytes[i..].iter().find(|b| !b.is_ascii_whitespace()) == Some(&b'(');
+        if called && !after_as && (start == 0 || bytes[start - 1] != b'.') && functions.contains(&name) {
+            out.push_str(&sql[copied..start]);
+            out.push_str(&qualified(&name));
+            copied = i;
+        }
+        after_as = !quoted && name == "as";
+    }
+    out.push_str(&sql[copied..]);
+    out
+}
+
 /// The partition key index `pg_dump` is shown on a partitioned table: its
 /// oid, name and definition.
 fn partition_index(dm: &DumpModel, rel: &Rel) -> Option<(i64, String, String)> {
@@ -1140,8 +1202,8 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                     ("relhasoids", flag(false)),
                     ("relispopulated", flag(true)),
                     ("relreplident", s("d")),
-                    ("relrowsecurity", flag(false)),
-                    ("relforcerowsecurity", flag(false)),
+                    ("relrowsecurity", flag(rel.rls.0)),
+                    ("relforcerowsecurity", flag(rel.rls.1)),
                     ("relminmxid", s(0)),
                     ("tminmxid", s(0)),
                     ("reloptions", options),
@@ -1189,7 +1251,7 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
         Kind::Domain(oid) => {
             if let Some(d) = dm.domain(*oid) {
                 let (base, typmod) = dm.model.types.base_of(d);
-                let default = d.default.as_deref().map(pg_default);
+                let default = d.default.as_deref().map(|e| qualify_routines(&pg_default(e), &function_names(&dm.model)));
                 rows.push(vec![
                     ("typnotnull", flag(d.not_null)),
                     ("typdefn", s(known_type(dm, base, Some(typmod)).unwrap_or_else(|| d.base.clone()))),
@@ -1203,12 +1265,15 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
             if let Some(d) = dm.domain(*oid) {
                 let mut checks: Vec<&(String, String)> = d.checks.iter().collect();
                 checks.sort();
+                let functions = function_names(&dm.model);
                 for (name, expression) in checks {
                     rows.push(vec![
                         ("tableoid", s(PG_CONSTRAINT)),
                         ("oid", s(catalog_model::domain_constraint_oid(&d.name, name))),
                         ("conname", s(name)),
-                        ("consrc", s(format!("CHECK (({}))", expression.trim()))),
+                        // One pair of parentheses: a second would be kept
+                        // as part of the check, one more at each restore.
+                        ("consrc", s(format!("CHECK ({})", qualify_routines(expression.trim(), &functions)))),
                         ("convalidated", flag(true)),
                         ("contype", s("c")),
                     ]);
@@ -1278,6 +1343,45 @@ fn rows_of(kind: &Kind, sql: &str, dm: &DumpModel) -> Rows {
                         ("tableoid", s(PG_TRIGGER)),
                         ("oid", s(catalog_model::trigger_oid(&t.table, &t.name))),
                         ("tgispartition", flag(false)),
+                    ]);
+                }
+            }
+        }
+        Kind::Policies => {
+            let names: Vec<String> = dm.model.rels.iter().map(|r| r.name.clone()).collect();
+            let functions = function_names(&dm.model);
+            let written = |e: &String| qualify_routines(&qualify_relations(e, &names), &functions);
+            for rel in listed(dm, &listed_oids(sql)) {
+                let mut policies: Vec<_> = dm.model.policies.iter().filter(|p| p.table.eq_ignore_ascii_case(&rel.name)).collect();
+                policies.sort_by(|a, b| a.name.cmp(&b.name));
+                for p in policies {
+                    // NULL for PUBLIC, which `pg_dump` then leaves out.
+                    let to_all = p.roles.is_empty() || p.roles.iter().any(|r| r.eq_ignore_ascii_case("public"));
+                    let roles: Vec<String> = p
+                        .roles
+                        .iter()
+                        .map(|r| match r.to_ascii_lowercase().as_str() {
+                            "current_user" | "current_role" | "session_user" => r.clone(),
+                            _ => ident(r),
+                        })
+                        .collect();
+                    let command = match p.command.as_str() {
+                        "SELECT" => "r",
+                        "INSERT" => "a",
+                        "UPDATE" => "w",
+                        "DELETE" => "d",
+                        _ => "*",
+                    };
+                    rows.push(vec![
+                        ("oid", s(catalog_model::policy_oid(&p.table, &p.name))),
+                        ("tableoid", s(PG_POLICY)),
+                        ("polrelid", s(rel.oid)),
+                        ("polname", s(&p.name)),
+                        ("polcmd", s(command)),
+                        ("polpermissive", flag(p.permissive)),
+                        ("polroles", if to_all { None } else { s(roles.join(", ")) }),
+                        ("polqual", p.using.as_ref().and_then(|e| s(written(e)))),
+                        ("polwithcheck", p.check.as_ref().and_then(|e| s(written(e)))),
                     ]);
                 }
             }
@@ -1765,6 +1869,19 @@ mod tests {
         );
     }
 
+    /// Catches an expression PostgreSQL cannot restore, with no schema in
+    /// its `search_path` to find the function in.
+    #[test]
+    fn calls_of_the_databases_functions_are_qualified() {
+        let functions = ["is_mail".to_string(), "Is Mail".to_string()];
+        let q = |sql: &str| qualify_routines(sql, &functions);
+        assert_eq!(q("is_mail(VALUE) AND length(VALUE) > 3"), "public.is_mail(VALUE) AND length(VALUE) > 3");
+        assert_eq!(q("NOT \"Is Mail\" (x)"), "NOT public.\"Is Mail\" (x)");
+        for same in ["public.is_mail(VALUE)", "x = 'is_mail(1)'", "is_mail > 1", "SELECT 1 FROM t AS is_mail(a)"] {
+            assert_eq!(q(same), same);
+        }
+    }
+
     #[test]
     fn a_domain_waits_for_the_functions_its_check_calls() {
         assert!(names_call("is_mail(VALUE)", "is_mail"));
@@ -1827,6 +1944,8 @@ mod tests {
             ("SELECT t.tableoid, t.oid, i.indrelid FROM unnest('{16391}'::pg_catalog.oid[]) AS src(tbloid)\nJOIN pg_catalog.pg_index i ON (src.tbloid = i.indrelid) JOIN pg_catalog.pg_class t ON (t.oid = i.indexrelid)", Kind::Indexes),
             ("SELECT c.tableoid, c.oid, conrelid, conname, confrelid, conindid, pg_catalog.pg_get_constraintdef(c.oid) AS condef\nFROM unnest('{16389}'::pg_catalog.oid[]) AS src(tbloid)\nJOIN pg_catalog.pg_constraint c ON (src.tbloid = c.conrelid)\nWHERE contype = 'f' AND conparentid = 0 ORDER BY conrelid, conname", Kind::ForeignKeys),
             ("SELECT t.tgrelid, t.tgname FROM unnest('{16391}'::pg_catalog.oid[]) AS src(tbloid)\nJOIN pg_catalog.pg_trigger t ON (src.tbloid = t.tgrelid)", Kind::Triggers),
+            // `getPolicies`.
+            ("SELECT pol.oid, pol.tableoid, pol.polrelid, pol.polname, pol.polcmd, pol.polpermissive, CASE WHEN pol.polroles = '{0}' THEN NULL ELSE    pg_catalog.array_to_string(ARRAY(SELECT pg_catalog.quote_ident(rolname) from pg_catalog.pg_roles WHERE oid = ANY(pol.polroles)), ', ') END AS polroles FROM unnest('{16391}'::pg_catalog.oid[]) AS src(tbloid)\nJOIN pg_catalog.pg_policy pol ON (src.tbloid = pol.polrelid)", Kind::Policies),
             ("SELECT classid, objid, refclassid, refobjid, deptype FROM pg_depend WHERE deptype != 'p' AND deptype != 'e'\nUNION ALL\nSELECT 'pg_opfamily'::regclass AS classid FROM pg_depend d, pg_amop o", Kind::Dependencies),
             ("SELECT DISTINCT attrelid FROM pg_attribute WHERE attacl IS NOT NULL", Kind::Empty),
             ("SELECT description, classoid, objoid, objsubid FROM pg_catalog.pg_description ORDER BY classoid, objoid, objsubid", Kind::Descriptions),
