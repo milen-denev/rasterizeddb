@@ -6,17 +6,13 @@
 //! dialog, and the message panel shows what `READ` (which takes nothing),
 //! `POP` (which takes and acknowledges) and `SHOW PARTITIONS` answered.
 //!
-//! # To add with the server's support
+//! # Transactions and `SELECT` (1.2.10)
 //!
-//! - **Publishing inside a transaction.** The publish form sends its statement
-//!   on the console's own connection, outside any block. A publish that is to
-//!   commit with other statements belongs in the editor's session
-//!   (`Studio::run_text`), beside its transaction pill; the form then needs one
-//!   button that puts its statement in a tab ([`crate::app::Studio::open_doc`]).
-//! - **`SELECT` from a topic.** The message panel is filled from
-//!   `Studio::broker_browse`; a query answers a `Grid` like `READ` does, so it
-//!   is one more statement for that panel, and topic names join the tables in
-//!   `Studio::known_names` for the editor to complete.
+//! Both go through the editor, whose session keeps a block open and whose grid
+//! filters and exports: SELECT puts a `broker_read` of the topic in a tab, and
+//! IN A TRANSACTION the publish form's statement between `BEGIN` and `COMMIT`.
+//! Neither is run from here. They are offered when the server answers a
+//! `broker_read` ([`BrokerSnapshot::selects`]).
 
 use iced::widget::{Space, button, column, container, row, scrollable, text};
 use iced::{Element, Fill, Length};
@@ -76,7 +72,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     }
     let body = column![
         create_form(studio),
-        publish_form(studio),
+        publish_form(studio, snapshot.selects == Some(true)),
         browse_panel(studio),
         topics(studio, snapshot),
         queues(studio, snapshot),
@@ -244,7 +240,7 @@ fn create_form(studio: &Studio) -> Element<'_, Message> {
     .into()
 }
 
-fn publish_form(studio: &Studio) -> Element<'_, Message> {
+fn publish_form(studio: &Studio, in_blocks: bool) -> Element<'_, Message> {
     let form = &studio.broker_publish;
     let statement = dialect::broker_publish_sql(form);
     let route: Element<'_, Message> = if form.via_exchange {
@@ -279,10 +275,20 @@ fn publish_form(studio: &Studio) -> Element<'_, Message> {
                         statement.is_ok().then_some(Message::BrokerPublish)
                     ),
                 ],
+                in_blocks.then(|| column![
+                    Space::new().height(15),
+                    small_button("IN A TRANSACTION", statement.is_ok().then_some(Message::BrokerInTransaction)),
+                ]),
             ]
             .spacing(8)
             .align_y(iced::alignment::Vertical::Bottom),
             preview(&statement),
+            in_blocks.then(|| text(
+                "Sent at once from here. IN A TRANSACTION puts it in the editor between BEGIN and COMMIT: the message \
+                 is then sent when the block commits, and not at all if it is rolled back."
+            )
+            .size(10)
+            .color(theme::TEXT_FAINT)),
         ]
         .spacing(6),
     )
@@ -299,7 +305,11 @@ fn browse_panel(studio: &Studio) -> Element<'_, Message> {
         field("From", &read.from, BrokerField::ReadFrom),
         field("Limit", &read.limit, BrokerField::ReadLimit),
         container(
-            text("READ uses partition, from and limit; POP uses limit, and takes the messages it shows.")
+            text(if studio.broker.as_ref().is_some_and(|b| b.selects == Some(true)) {
+                "READ and SELECT use partition, from and limit, and take nothing; POP uses limit, and takes the messages it shows."
+            } else {
+                "READ uses partition, from and limit; POP uses limit, and takes the messages it shows."
+            })
                 .size(10)
                 .color(theme::TEXT_FAINT)
         )
@@ -431,6 +441,11 @@ fn drop_button<'a>(message: Message) -> Element<'a, Message> {
     button(text("DROP").size(11).font(theme::MONO)).padding([5, 10]).style(theme::destructive).on_press(message).into()
 }
 
+/// Opens the editor on a `SELECT` of the messages, where the server has it.
+fn select_button<'a>(s: &BrokerSnapshot, topic: &str) -> Option<Element<'a, Message>> {
+    (s.selects == Some(true)).then(|| small_button("SELECT", Some(Message::BrokerSelect(topic.to_string()))))
+}
+
 fn topics<'a>(_studio: &'a Studio, s: &'a BrokerSnapshot) -> Element<'a, Message> {
     const H: [(&str, f32, bool); 7] = [
         ("TOPIC", 160.0, false),
@@ -457,6 +472,7 @@ fn topics<'a>(_studio: &'a Studio, s: &'a BrokerSnapshot) -> Element<'a, Message
                 ],
                 row![
                     small_button("READ", Some(Message::BrokerRead(t.name.clone()))),
+                    select_button(s, &t.name),
                     small_button("PARTITIONS", Some(Message::BrokerPartitions(t.name.clone()))),
                     drop_button(Message::BrokerDrop("TOPIC", t.name.clone())),
                 ]
@@ -490,6 +506,7 @@ fn queues<'a>(_studio: &'a Studio, s: &'a BrokerSnapshot) -> Element<'a, Message
                 ],
                 row![
                     small_button("READ", Some(Message::BrokerRead(q.name.clone()))),
+                    select_button(s, &q.name),
                     small_button("POP", Some(Message::BrokerPop(q.name.clone()))),
                     drop_button(Message::BrokerDrop("QUEUE", q.name.clone())),
                 ]

@@ -47,6 +47,12 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     }
 
     let mut body = column![health(snapshot), summary(snapshot), shard_grid(studio, snapshot)].spacing(10);
+    if !snapshot.split.is_empty() {
+        body = body.push(split(snapshot));
+    }
+    if !snapshot.members.is_empty() {
+        body = body.push(members(studio, snapshot));
+    }
     body = body.push(load(studio, snapshot));
     if !snapshot.prepared.is_empty() {
         body = body.push(prepared(snapshot));
@@ -125,6 +131,16 @@ fn health(snapshot: &ShardsSnapshot) -> Element<'static, Message> {
             ),
         ));
     }
+    if snapshot.is_leaderless() {
+        any = true;
+        warnings = warnings.push(banner(
+            theme::BAD,
+            "THIS SHARD'S GROUP HAS NO LEADER",
+            "No member that this node knows of leads the Raft group, so the shard takes no writes. It elects one \
+             when a majority of its voters reach each other."
+                .to_string(),
+        ));
+    }
     if snapshot.gateway_value("draining") == Some("true") {
         any = true;
         warnings = warnings.push(banner(
@@ -179,10 +195,149 @@ fn summary(snapshot: &ShardsSnapshot) -> Element<'static, Message> {
             labelled("HOME SHARD", snapshot.gateway_value("home_shard").unwrap_or("—").to_string()),
             labelled("SCHEMA EPOCH", snapshot.gateway_value("schema_epoch").unwrap_or("—").to_string()),
         ]
+        .push(snapshot.clock.as_ref().map(|clock| labelled("COMMIT TIMESTAMPS", clock_text(clock))))
         .spacing(24),
     ]
     .spacing(10)
     .into()
+}
+
+/// The reached shard's commit clock: whether commits are stamped, its time,
+/// and the cluster-wide reads open at one timestamp.
+fn clock_text(clock: &ShardClock) -> String {
+    if clock.stamping != "on" {
+        return clock.stamping.clone();
+    }
+    let mut said = "on".to_string();
+    if let Some(ms) = clock.clock_ms {
+        said.push_str(&format!(" · {}", when(&(ms / 1000).to_string())));
+    }
+    if clock.open_snapshots > 0 {
+        said.push_str(&format!(" · {} snapshot(s) open", clock.open_snapshots));
+    }
+    said
+}
+
+// ---------------------------------------------------------------------------
+// The reached shard's group, and a split under way
+// ---------------------------------------------------------------------------
+
+/// Which shard an answer of the reached node is about.
+fn reached(snapshot: &ShardsSnapshot) -> String {
+    match (snapshot.through_gateway(), snapshot.shards.iter().find(|s| s.this)) {
+        (true, Some(s)) => format!("SHARD {}, THE GATEWAY'S HOME", s.id),
+        (_, Some(s)) => format!("SHARD {}", s.id),
+        _ => "THE REACHED SHARD".to_string(),
+    }
+}
+
+/// Read only: `rdb-shard` and the `SHARD MEMBER` statements change a group.
+fn members<'a>(studio: &'a Studio, snapshot: &'a ShardsSnapshot) -> Element<'a, Message> {
+    use super::{GridColumn, ListRow, SortKey};
+    let rows: Vec<ListRow> = snapshot
+        .members
+        .iter()
+        .map(|m| {
+            let role = match m.role.as_str() {
+                "leader" => theme::OK,
+                "learner" => theme::WARN,
+                _ => theme::TEXT,
+            };
+            let state = match m.behind() {
+                None => theme::TEXT_FAINT,
+                Some(0) => theme::TEXT_DIM,
+                Some(_) => theme::WARN,
+            };
+            let address = m.address.clone().unwrap_or_else(|| "not told".to_string());
+            ListRow {
+                cells: vec![
+                    (m.id.to_string(), theme::TEXT, SortKey::number(m.id as f64)),
+                    (m.role.to_uppercase(), role, SortKey::text(&m.role)),
+                    (m.state(), state, m.behind().map_or(SortKey::Empty, |n| SortKey::number(n as f64))),
+                    (address.clone(), if m.address.is_some() { theme::TEXT_DIM } else { theme::TEXT_FAINT }, SortKey::text(&address)),
+                    (
+                        m.matched.map_or_else(String::new, |n| n.to_string()),
+                        theme::TEXT_DIM,
+                        m.matched.map_or(SortKey::Empty, |n| SortKey::number(n as f64)),
+                    ),
+                ],
+                press: None,
+                active: m.own,
+            }
+        })
+        .collect();
+    let columns = vec![
+        GridColumn::new("id", "MEMBER", 80.0).right(),
+        GridColumn::new("role", "ROLE", 100.0),
+        GridColumn::new("state", "STATE", 250.0),
+        GridColumn::new("address", "RAFT ADDRESS", 240.0),
+        GridColumn::new("matched", "LOG ENTRY", 120.0).right(),
+    ];
+    let height = grid_height(rows.len());
+    container(
+        column![
+            section_label(format!("RAFT GROUP OF {}", reached(snapshot))),
+            container(super::list_grid(studio, "shards:members", columns, rows, "")).height(Length::Fixed(height)),
+            container(
+                text(
+                    "The leader takes the writes; a voter counts for a commit; a witness votes and keeps no data; a \
+                     learner follows the log and does not vote."
+                )
+                .size(10)
+                .color(theme::TEXT_FAINT)
+            )
+            .padding([4, 8]),
+        ]
+        .spacing(2),
+    )
+    .width(Fill)
+    .style(theme::panel)
+    .into()
+}
+
+/// What a clone split's state means for this shard.
+fn split_text(split: &ShardSplit) -> String {
+    let blocks = if split.lo.is_empty() { String::new() } else { format!(" [{}, {})", split.lo, split.hi) };
+    match (split.side.as_str(), split.state.as_str()) {
+        ("source", _) => format!(
+            "Blocks{blocks} of this shard are going to the new shard {}. They take no writes until the new map is \
+             published; the other blocks do.",
+            split.shard
+        ),
+        (_, "copying") => format!(
+            "This node is becoming shard {}: it copies the files and follows the log of the shard it splits from. \
+             Writes go on there.",
+            split.shard
+        ),
+        (_, "detached") => format!(
+            "This node was split off as shard {} with blocks{blocks}. It leads a group of its own.",
+            split.shard
+        ),
+        (side, state) => format!("{side}: {state}, shard {}{blocks}", split.shard),
+    }
+}
+
+fn split(snapshot: &ShardsSnapshot) -> Element<'static, Message> {
+    let mut list = column![section_label(format!("SPLIT · {}", reached(snapshot)))].spacing(6);
+    for s in &snapshot.split {
+        list = list.push(
+            row![
+                super::pill(s.state.to_uppercase(), if s.running() { theme::WARN } else { theme::OK }),
+                text(split_text(s)).size(12).color(theme::TEXT).width(Fill),
+                text(s.id.clone()).size(10).font(theme::MONO).color(theme::TEXT_FAINT),
+            ]
+            .spacing(8)
+            .align_y(iced::Alignment::Center),
+        );
+    }
+    if snapshot.split.iter().any(ShardSplit::running) {
+        list = list.push(
+            text("`rdb-shard split --clone` runs it. This page reads it again every two seconds.")
+                .size(10)
+                .color(theme::TEXT_FAINT),
+        );
+    }
+    container(list).padding(8).width(Fill).style(theme::panel).into()
 }
 
 fn labelled(label: &'static str, v: String) -> Element<'static, Message> {
@@ -532,6 +687,23 @@ mod tests {
         assert_eq!(snapshot.gateway_value("gateway"), Some("gw-1"));
     }
 
+    #[test]
+    fn a_split_says_what_it_does_to_writes() {
+        let of = |side: &str, state: &str, lo: &str| {
+            split_text(&ShardSplit { side: side.into(), state: state.into(), shard: 3, lo: lo.into(), hi: "0x20".into(), id: String::new() })
+        };
+        assert!(of("source", "split", "0x10").contains("[0x10, 0x20) of this shard are going to the new shard 3"));
+        assert!(of("clone", "copying", "").contains("Writes go on there"));
+        assert!(of("clone", "detached", "0x10").contains("split off as shard 3 with blocks [0x10, 0x20)"));
+    }
+
+    #[test]
+    fn a_clock_that_is_off_shows_no_time() {
+        let clock = |stamping: &str| ShardClock { stamping: stamping.into(), clock_ms: Some(3_600_000), prepared: 0, open_snapshots: 2 };
+        assert_eq!(clock_text(&clock("off")), "off");
+        assert_eq!(clock_text(&clock("on")), "on · 01:00:00 UTC · 2 snapshot(s) open");
+    }
+
     /// The page renders every state without panicking: a cluster through a
     /// gateway with a hole in the map and a prepared part, and one shard
     /// directly with no tables.
@@ -549,6 +721,15 @@ mod tests {
                 gateway: vec![("gateway".into(), "gw".into()), ("draining".into(), "true".into()), ("routed".into(), "12".into())],
                 load: vec![TableLoad { table: "orders".into(), partitions: 2, row_slots: 40, bytes: 4096 }],
                 prepared: vec!["rdb2pc:gw:1".into()],
+                members: vec![
+                    ShardMember { id: 1, role: "voter".into(), own: true, address: None, matched: Some(9), last_index: 9 },
+                    ShardMember { id: 2, role: "learner".into(), own: false, address: Some("b:7".into()), matched: None, last_index: 9 },
+                ],
+                split: vec![
+                    ShardSplit { side: "source".into(), state: "split".into(), shard: 3, lo: "0x0".into(), hi: "0x8".into(), id: "s1".into() },
+                    ShardSplit { side: "clone".into(), state: "copying".into(), shard: 3, ..Default::default() },
+                ],
+                clock: Some(ShardClock { stamping: "on".into(), clock_ms: Some(1), prepared: 0, open_snapshots: 0 }),
                 rebalance: vec![("state".into(), "running".into()), ("started_at".into(), "1764000000".into()), ("log".into(), "move 0: orders: 10 rows copied and verified".into())],
                 ..Default::default()
             }),
