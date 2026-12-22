@@ -3443,7 +3443,7 @@ pub async fn substitute_in_subqueries(
             // `d = (SELECT max(ts) …)` over a `date` column read it as a date
             // and matched the whole day, where PostgreSQL compares the
             // column's midnight with it.
-            format!("{literal}::{}", if zoned { "timestamptz" } else { "timestamp" })
+            format!("{literal}::{}", if zoned_item == Some(true) { "timestamptz" } else { "timestamp" })
         } else {
             literal
         };

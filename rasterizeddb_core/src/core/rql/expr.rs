@@ -9721,7 +9721,7 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
                 )
             ) {
                 for (value, arg) in values.iter_mut().zip(args) {
-                    if value.db_type() == Some(DbType::DATETIME) {
+                    if value.db_type() == Some(&DbType::DATETIME) {
                         let taken = std::mem::replace(value, Value::Null);
                         *value = if yields_timestamp(arg) { local_timestamp_text(taken)? } else { zoned_timestamp_text(taken) };
                     }
