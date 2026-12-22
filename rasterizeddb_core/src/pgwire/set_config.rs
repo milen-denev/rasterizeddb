@@ -153,6 +153,18 @@ impl SessionState {
         }
     }
 
+    /// Whether a `SET LOCAL` of `key` just run is there to be read back: in a
+    /// block, or in a statement outside one for a parameter that is kept
+    /// ([`Settings`]). One that is accepted and not acted on (`TimeZone`)
+    /// reads as its fixed value.
+    pub(super) fn keeps_local(&self, key: &str) -> bool {
+        let fixed = matches!(
+            key,
+            "timezone" | "log_timezone" | "datestyle" | "intervalstyle" | "client_encoding" | "standard_conforming_strings"
+        );
+        self.transaction.is_some() || (self.settings_scope && !fixed)
+    }
+
     pub(super) fn put_back_settings(&mut self, to: Settings) {
         let left = std::mem::replace(&mut self.settings, to.values);
         // A custom parameter (`myapp.x`) once set stays defined, as the
@@ -635,7 +647,7 @@ async fn run_call(database: &Arc<Database>, state: &mut SessionState, args: &str
     }
     // With no block and no statement for a local one to last in, it is
     // still what the call answers.
-    let lasts = !local || state.transaction.is_some() || state.settings_scope;
+    let lasts = !local || state.keeps_local(&key);
     let now = if lasts { show_parameter(state, &key).or(value) } else { value };
     Ok(Ok(format!("'{}'::text", now.unwrap_or_default().replace('\'', "''"))))
 }

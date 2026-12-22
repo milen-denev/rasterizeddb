@@ -11960,11 +11960,7 @@ where
         };
         return match Box::pin(advisory::run(&state.advisory, database, call)).await {
             Ok(value) => {
-                let answer = advisory::shape(stmt)
-                    .unwrap_or_default()
-                    .replacen("SELECT TRUE ", &format!("SELECT {value} "), 1)
-                    .replacen("SELECT '' ", &format!("SELECT {value} "), 1)
-                    .replacen("SELECT 1 ", &format!("SELECT {value} "), 1);
+                let answer = advisory::answer(stmt, value).unwrap_or_default();
                 Box::pin(execute_single_statement_unscoped(database, state, stream, &answer, result_formats, omit_description)).await
             }
             // The wait's own end: a deadlock, a timeout, a cancel.
@@ -15147,6 +15143,11 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     }
     if has("08007: transaction ") {
         return "08007";
+    }
+    // `cannot_coerce`: a lock call's answer cast to a type it has no cast to
+    // (`advisory`).
+    if m.starts_with("cannot cast type void to ") || m.starts_with("cannot cast type boolean to ") {
+        return "42846";
     }
     // Wrapped by a caller that names the table or partition first.
     if has("rdb02: ") {
@@ -18863,7 +18864,7 @@ where
         }
         // The value it set, a local one outside a block included, which
         // lasts to the end of this statement as PostgreSQL's does.
-        let now = if local && state.transaction.is_none() && !state.settings_scope {
+        let now = if local && !state.keeps_local(&name.to_ascii_lowercase()) {
             value
         } else {
             show_parameter(state, &name.to_ascii_lowercase()).unwrap_or(value)

@@ -57,6 +57,12 @@ async fn set_config_takes_parameters_and_expressions() {
         t.commit().await.expect("commit");
         assert_eq!(rows(&c, "SELECT current_setting('app.org')").await, "o'1");
     }
+    // Outside a block, one that is kept and one that is not (`TimeZone`)
+    // both answer what was set.
+    assert_eq!(rows(&c, "SELECT set_config('timezone', 'Europe/Sofia', true)").await, "Europe/Sofia");
+    assert_eq!(one(c.query_one("SELECT set_config('timezone', $1, true)", &[&"Europe/Sofia"]).await.expect("zone")).as_deref(), Some("Europe/Sofia"));
+    assert_eq!(rows(&c, "SELECT set_config('app.org', '9', true), current_setting('app.org')").await, "9|9");
+    assert_eq!(rows(&c, "SELECT set_config('statement_timeout', '5000', true)").await, "5s");
     assert_eq!(rows(&c, "SELECT set_config('app.org', NULL, false)").await, "");
     assert_eq!(refused(&c, "SELECT set_config(NULL, 'x', false)").await, "22004");
 }

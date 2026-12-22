@@ -445,11 +445,122 @@ impl Held {
     }
 }
 
-/// The function a statement `SELECT pg_…advisory…(args) [AS label]` calls,
-/// its arguments' text and its label; `None` for any other statement.
-fn parts(stmt: &str) -> Option<(String, Vec<String>, String)> {
+/// What a statement `SELECT pg_…advisory…(args)[::type…][ = true] [AS label]`
+/// says.
+struct Parts {
+    /// The function it calls.
+    name: String,
+    args: Vec<String>,
+    label: String,
+    /// What is made of the call's answer, as SQL to go behind it: its casts,
+    /// and a comparison.
+    tail: String,
+    compared: bool,
+    /// Why the answer has no such cast. Said before anything is locked.
+    refusal: Option<String>,
+}
+
+impl Parts {
+    /// `value`, an answer of the call, as the statement gives it.
+    fn made_of(&self, value: &str) -> String {
+        match (self.tail.is_empty(), self.compared) {
+            (true, _) => value.to_string(),
+            (_, true) => format!("(({value}){})", self.tail),
+            _ => format!("({value}){}", self.tail),
+        }
+    }
+
+    /// The statement that gives `value`, an answer of the call.
+    fn answer(&self, value: &str) -> String {
+        format!("SELECT {} AS {}", self.made_of(value), self.quoted_label())
+    }
+
+    fn quoted_label(&self) -> String {
+        format!("\"{}\"", self.label.replace('"', "\"\""))
+    }
+
+    /// Whether the call answers true or false, and not the void
+    /// `pg_advisory_lock` returns, an empty text.
+    fn boolean(&self) -> bool {
+        answers_boolean(&self.name)
+    }
+}
+
+fn answers_boolean(name: &str) -> bool {
+    name.contains("try_") || (name.contains("unlock") && name != "pg_advisory_unlock_all")
+}
+
+/// The type `text` starts with, by PostgreSQL's name, and the length of its
+/// spelling; `None` for one a lock's answer is not cast to here.
+fn type_at(text: &str) -> Option<(&'static str, usize)> {
+    let word_at = |at: usize| text[at..].bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+    let blank_at = |at: usize| text[at..].len() - text[at..].trim_start().len();
+    let mut end = word_at(0);
+    let ty = match text[..end].to_ascii_lowercase().as_str() {
+        "bool" | "boolean" => "boolean",
+        "int" | "int4" | "integer" => "integer",
+        "int2" | "smallint" => "smallint",
+        "int8" | "bigint" => "bigint",
+        "float4" | "real" => "real",
+        "float8" => "double precision",
+        "numeric" | "decimal" => "numeric",
+        "text" => "text",
+        "varchar" => "character varying",
+        "bpchar" => "bpchar",
+        "char" | "character" => {
+            let next = end + blank_at(end);
+            let word = word_at(next);
+            if text[next..next + word].eq_ignore_ascii_case("varying") {
+                end = next + word;
+                "character varying"
+            } else {
+                "character"
+            }
+        }
+        _ => return None,
+    };
+    let open = end + blank_at(end);
+    if text[open..].starts_with('(') {
+        let close = open + text[open..].find(')')?;
+        let length = text[open + 1..close].trim();
+        if !is_text(ty) || length.is_empty() || !length.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        end = close + 1;
+    }
+    Some((ty, end))
+}
+
+fn is_text(ty: &str) -> bool {
+    matches!(ty, "text" | "character varying" | "character" | "bpchar")
+}
+
+/// Whether PostgreSQL casts a value of `from` to `to`, of the types
+/// [`type_at`] knows and `void`.
+fn casts(from: &str, to: &str) -> bool {
+    is_text(to)
+        || is_text(from)
+        || match from {
+            "void" => false,
+            "boolean" => matches!(to, "boolean" | "integer"),
+            "integer" => true,
+            _ => to != "boolean",
+        }
+}
+
+/// The parts of a statement that is one lock call, `None` for any other.
+fn parts(stmt: &str) -> Option<Parts> {
     let s = stmt.trim().trim_end_matches(';').trim();
     let rest = s.get(..6).filter(|w| w.eq_ignore_ascii_case("SELECT")).map(|_| s[6..].trim_start())?;
+    // `CAST(call AS type)`: the call with `::type` behind it.
+    if let Some(open) = rest.get(..4).filter(|w| w.eq_ignore_ascii_case("CAST")).map(|_| rest.len() - rest[4..].trim_start().len())
+        && rest[open..].starts_with('(')
+    {
+        let close = crate::core::sql_scan::matching_close(rest, open)?;
+        let inner = &rest[open + 1..close];
+        let at = crate::core::rql::join::find_keyword(inner, "AS", 0)?;
+        return parts(&format!("SELECT {}::{}{}", inner[..at].trim(), inner[at + 2..].trim(), &rest[close + 1..]));
+    }
     let rest = rest.strip_prefix("pg_catalog.").unwrap_or(rest);
     let open = rest.find('(')?;
     let name = rest[..open].trim().to_ascii_lowercase();
@@ -463,16 +574,40 @@ fn parts(stmt: &str) -> Option<(String, Vec<String>, String)> {
         .map(|a| a.trim().to_string())
         .filter(|a| !a.is_empty())
         .collect();
-    let after = rest[close + 1..].trim();
+    let mut after = rest[close + 1..].trim();
+    let (mut tail, mut compared, mut refusal) = (String::new(), false, None);
+    if !mysql {
+        let mut from = if answers_boolean(&name) { "boolean" } else { "void" };
+        while let Some(cast) = after.strip_prefix("::").map(str::trim_start) {
+            let (to, len) = type_at(cast)?;
+            if refusal.is_none() && !casts(from, to) {
+                refusal = Some(format!("cannot cast type {from} to {to}"));
+            }
+            tail.push_str("::");
+            tail.push_str(&cast[..len]);
+            from = to;
+            after = cast[len..].trim_start();
+        }
+        if from == "boolean"
+            && let Some(with) = after.strip_prefix('=').map(str::trim_start)
+        {
+            let word = with.bytes().take_while(|b| b.is_ascii_alphanumeric() || *b == b'_').count();
+            let value = ["TRUE", "FALSE"].into_iter().find(|v| with[..word].eq_ignore_ascii_case(v))?;
+            tail.push_str(" = ");
+            tail.push_str(value);
+            compared = true;
+            after = with[word..].trim_start();
+        }
+    }
     let label = if after.is_empty() {
-        name.clone()
+        if compared { "?column?".to_string() } else { name.clone() }
     } else {
         let alias = match after.get(..2).filter(|w| w.eq_ignore_ascii_case("AS")) {
             Some(_) if after[2..].starts_with(|c: char| c.is_whitespace() || c == '"') => after[2..].trim_start(),
             _ => after,
         };
-        // One label and nothing more: another select item (`,id`) or a cast
-        // (`::int`) read as one would be dropped, a second lock with it.
+        // One label and nothing more: another select item (`,id`) read as
+        // one would be dropped, a second lock with it.
         match alias.strip_prefix('"').and_then(|a| a.strip_suffix('"')) {
             Some(inner) if !inner.is_empty() && !inner.replace("\"\"", "").contains('"') => inner.replace("\"\"", "\""),
             None if alias.starts_with(|c: char| c.is_alphabetic() || c == '_')
@@ -483,7 +618,7 @@ fn parts(stmt: &str) -> Option<(String, Vec<String>, String)> {
             _ => return None,
         }
     };
-    Some((name, args, label))
+    Some(Parts { name, args, label, tail, compared, refusal })
 }
 
 /// `stmt` without its comments, when it may be a lock call: a `FROM` or a
@@ -528,7 +663,7 @@ fn several(stmt: &str) -> Option<Vec<String>> {
         .into_iter()
         .map(|item| {
             let one = format!("SELECT {}", item.trim());
-            let (name, ..) = parts(&one)?;
+            let name = parts(&one)?.name;
             (name == "pg_advisory_unlock_all" || named(&name, (false, 0)).is_some()).then_some(one)
         })
         .collect()
@@ -546,13 +681,14 @@ pub(super) async fn computed(
 ) -> std::io::Result<Option<Result<String, String>>> {
     let stmt = &*uncommented(stmt);
     if let Some(calls) = several(stmt) {
+        // Before the first of them locks anything.
+        if let Some(refusal) = calls.iter().find_map(|one| parts(one)?.refusal) {
+            return Ok(Some(Err(refusal)));
+        }
         let mut answers = Vec::with_capacity(calls.len());
         for one in &calls {
-            let answer = match call(one) {
-                Some(Ok(asked)) => {
-                    let label = parts(one).map(|(_, _, label)| label).unwrap_or_default().replace('"', "\"\"");
-                    run(&state.advisory, database, asked).await.map(|value| format!("SELECT {value} AS \"{label}\""))
-                }
+            let answer = match (call(one), parts(one)) {
+                (Some(Ok(asked)), Some(p)) => run(&state.advisory, database, asked).await.map(|value| p.answer(value)),
                 _ => match Box::pin(computed(database, state, one)).await? {
                     Some(answer) => answer,
                     None => return Ok(None),
@@ -566,7 +702,11 @@ pub(super) async fn computed(
         return Ok(Some(Ok(format!("SELECT {}", answers.join(", ")))));
     }
     let (head, rest) = before_from(stmt);
-    let Some((name, args, label)) = parts(head) else { return Ok(None) };
+    let Some(p) = parts(head) else { return Ok(None) };
+    if let Some(refusal) = &p.refusal {
+        return Ok(Some(Err(refusal.clone())));
+    }
+    let (name, args) = (&p.name, &p.args);
     if !name.starts_with("pg_") || args.is_empty() || (rest.is_empty() && !matches!(call(stmt), Some(Err(_)))) {
         return Ok(None);
     }
@@ -576,14 +716,14 @@ pub(super) async fn computed(
         _ => return Ok(None),
     };
     // A function this module does not have, before anything is computed.
-    if named(&name, (false, 0)).is_none() {
+    if named(name, (false, 0)).is_none() {
         return Ok(None);
     }
     let rows = match super::trigger_exec::query_as_session(database, state, &format!("SELECT {keys} {rest}")).await? {
         Ok(rows) => rows.rows,
         Err(e) => return Ok(Some(Err(e))),
     };
-    let void = !(name.contains("try_") || name.contains("unlock"));
+    let void = !p.boolean();
     let mut answers = Vec::with_capacity(rows.len());
     for row in rows {
         let read: Option<Vec<i64>> = row.iter().map(|cell| cell.as_deref().and_then(|v| v.parse().ok())).collect();
@@ -596,7 +736,7 @@ pub(super) async fn computed(
                 continue;
             }
         };
-        let Some(asked) = named(&name, key) else { return Ok(None) };
+        let Some(asked) = named(name, key) else { return Ok(None) };
         // A row whose lock is free waits for nothing, so asks nothing there.
         if let Some(reason) = crate::core::cancel::tripped() {
             return Ok(Some(Err(reason.eval_error().as_str().to_string())));
@@ -606,13 +746,12 @@ pub(super) async fn computed(
             Err(e) => return Ok(Some(Err(e))),
         }
     }
-    let label = label.replace('"', "\"\"");
     Ok(Some(Ok(match answers.as_slice() {
-        [one] => format!("SELECT {one} AS \"{label}\""),
-        [] => format!("SELECT {} AS \"{label}\" WHERE FALSE", if void { "''" } else { "TRUE" }),
+        [one] => p.answer(one),
+        [] => format!("{} WHERE FALSE", p.answer(if void { "''" } else { "TRUE" })),
         many => {
             let tuples: Vec<String> = many.iter().enumerate().map(|(n, v)| format!("({n}, {v})")).collect();
-            format!("SELECT v.answer AS \"{label}\" FROM (VALUES {}) AS v(n, answer) ORDER BY v.n", tuples.join(", "))
+            format!("{} FROM (VALUES {}) AS v(n, answer) ORDER BY v.n", p.answer("v.answer"), tuples.join(", "))
         }
     })))
 }
@@ -632,25 +771,33 @@ fn named(name: &str, key: (bool, i64)) -> Option<Call> {
 
 /// The answer's shape, for a describe and for the reply: a statement that
 /// returns the constant the call would (`TRUE`, or the void PostgreSQL's
-/// `pg_advisory_lock` returns, an empty text), under the call's label.
+/// `pg_advisory_lock` returns, an empty text), cast as the call's answer is
+/// and under its label.
 pub(crate) fn shape(stmt: &str) -> Option<String> {
     let stmt = &*uncommented(stmt);
     if let Some(calls) = several(stmt) {
         let answers = calls.iter().map(|one| Some(shape(one)?["SELECT ".len()..].to_string())).collect::<Option<Vec<_>>>()?;
         return Some(format!("SELECT {}", answers.join(", ")));
     }
-    let (name, _, label) = parts(before_from(stmt).0)?;
+    let p = parts(before_from(stmt).0)?;
     // MySQL's answer 1 or 0 (NULL for a lock no one holds).
-    if matches!(name.as_str(), "get_lock" | "release_lock" | "is_free_lock" | "release_all_locks") {
-        return Some(format!("SELECT 1 AS \"{}\"", label.replace('"', "\"\"")));
+    if matches!(p.name.as_str(), "get_lock" | "release_lock" | "is_free_lock" | "release_all_locks") {
+        return Some(p.answer("1"));
     }
-    let boolean = name.contains("try_") || name.contains("unlock");
-    let void = matches!(name.as_str(), "pg_advisory_lock" | "pg_advisory_xact_lock" | "pg_advisory_lock_shared" | "pg_advisory_xact_lock_shared" | "pg_advisory_unlock_all");
-    if !boolean && !void {
+    let void = matches!(p.name.as_str(), "pg_advisory_lock" | "pg_advisory_xact_lock" | "pg_advisory_lock_shared" | "pg_advisory_xact_lock_shared" | "pg_advisory_unlock_all");
+    if !p.boolean() && !void {
         return None;
     }
-    let value = if name == "pg_advisory_unlock_all" || void { "''" } else { "TRUE" };
-    Some(format!("SELECT {value} AS \"{}\"", label.replace('"', "\"\"")))
+    // One that is refused is described all the same: running it says why.
+    if p.refusal.is_some() {
+        return Some(format!("SELECT NULL::text AS {}", p.quoted_label()));
+    }
+    Some(p.answer(if void { "''" } else { "TRUE" }))
+}
+
+/// The statement that gives `value`, what [`run`] answered for `stmt`'s call.
+pub(crate) fn answer(stmt: &str, value: &str) -> Option<String> {
+    Some(parts(&uncommented(stmt))?.answer(value))
 }
 
 /// A key's value: a number, quoted or not, or a bound one, or integer
@@ -808,7 +955,7 @@ impl Arithmetic<'_> {
 /// The call `stmt` makes, `Some(Err)` for one with arguments that are no
 /// key, `None` for any other statement.
 pub(crate) fn call(stmt: &str) -> Option<Result<Call, String>> {
-    let (name, args, _) = parts(&uncommented(stmt))?;
+    let Parts { name, args, .. } = parts(&uncommented(stmt))?;
     let key = || -> Result<(bool, i64), String> {
         match args.as_slice() {
             [k] => number(k).map(|k| (false, k)).ok_or_else(|| format!("{name} needs a bigint key")),
@@ -1167,9 +1314,33 @@ mod tests {
         for taken in ["", " AS l", " as l", " l", " AS \"a \"\"b\"", " AS\"l\""] {
             assert!(call(&format!("SELECT pg_try_advisory_lock(1){taken}")).is_some(), "{taken}");
         }
-        for left in [",id", "::int", ",pg_advisory_xact_lock(2)", " AS \"a\",\"b\"", "+1", " AS 1", " l, m"] {
+        for left in [",id", "::int[]", "::jsonb", "::text::", "::text l m", "::numeric(1)", "::int = true", " = 1", " = true and x", ",pg_advisory_xact_lock(2)", " AS \"a\",\"b\"", "+1", " AS 1", " l, m"] {
             assert_eq!(call(&format!("SELECT pg_try_advisory_lock(1){left}")), None, "{left}");
             assert_eq!(shape(&format!("SELECT pg_try_advisory_lock(id){left} FROM jobs")), None, "{left}");
+        }
+        // Cast, compared, or both ways of writing a cast.
+        for (made, is) in [
+            ("pg_try_advisory_lock(1)::text", "(TRUE)::text AS \"pg_try_advisory_lock\""),
+            ("pg_try_advisory_lock(1) :: INT AS got", "(TRUE)::INT AS \"got\""),
+            ("pg_try_advisory_lock(1)::character varying (3)::text \"x\"", "(TRUE)::character varying (3)::text AS \"x\""),
+            ("cast(pg_try_advisory_lock(cast(1 as bigint)) as varchar) l", "(TRUE)::varchar AS \"l\""),
+            ("pg_try_advisory_lock(1)=true", "((TRUE) = TRUE) AS \"?column?\""),
+            ("pg_try_advisory_lock(1) = False AS no", "((TRUE) = FALSE) AS \"no\""),
+            ("pg_advisory_xact_lock(1, 2)::text", "('')::text AS \"pg_advisory_xact_lock\""),
+            ("pg_advisory_unlock_all()::varchar", "('')::varchar AS \"pg_advisory_unlock_all\""),
+        ] {
+            let stmt = format!("SELECT {made}");
+            assert_eq!(shape(&stmt), Some(format!("SELECT {is}")), "{made}");
+            assert_eq!(answer(&stmt, "FALSE"), Some(format!("SELECT {}", is.replacen("(TRUE)", "(FALSE)", 1).replacen("('')", "(FALSE)", 1))), "{made}");
+            assert!(parts(&stmt).unwrap().refusal.is_none(), "{made}");
+        }
+        for (made, why) in [
+            ("pg_advisory_lock(1)::int", "cannot cast type void to integer"),
+            ("pg_advisory_unlock_all()::bool", "cannot cast type void to boolean"),
+            ("pg_try_advisory_lock(1)::bigint", "cannot cast type boolean to bigint"),
+            ("pg_try_advisory_lock(1)::int::bigint::bool", "cannot cast type bigint to boolean"),
+        ] {
+            assert_eq!(parts(&format!("SELECT {made}")).and_then(|p| p.refusal).as_deref(), Some(why));
         }
         assert_eq!(shape("SELECT pg_try_advisory_lock(1) AS \"a \"\"b\"").as_deref(), Some("SELECT TRUE AS \"a \"\"b\""));
         for commented in [

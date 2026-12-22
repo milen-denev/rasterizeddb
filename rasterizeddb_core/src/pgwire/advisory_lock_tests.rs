@@ -282,6 +282,72 @@ async fn every_call_of_a_select_list_is_made() {
     assert!(!free(&db, 7_310_094).await);
 }
 
+/// A call's answer cast to another type, as clients that cannot read a `void`
+/// write it: the lock is taken, and what is cast is the call's own answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_calls_answer_may_be_cast() {
+    let db = db().await;
+    let (mut a, mut b) = (session(&db), session(&db));
+    ok(&db, &mut a, "BEGIN").await;
+    for (key, cast) in [(7_310_201, "::text"), (7_310_202, "::varchar"), (7_310_203, "::text AS l"), (7_310_204, "::character varying(5)")] {
+        assert_eq!(cell(&db, &mut a, &format!("SELECT pg_advisory_xact_lock({key}){cast}")).await, "", "{cast}");
+        assert!(!free(&db, key).await, "{cast}");
+    }
+    assert_eq!(cell(&db, &mut a, "SELECT CAST(pg_advisory_xact_lock(7310, 205) AS text)").await, "");
+    assert_eq!(cell(&db, &mut b, "SELECT pg_try_advisory_lock(7310, 205)").await, "f");
+    ok(&db, &mut a, "COMMIT").await;
+    assert!(free(&db, 7_310_201).await && free(&db, 7_310_204).await);
+
+    // Held by another session: the answer is no, whatever it is cast to.
+    ok(&db, &mut a, "SELECT pg_advisory_lock_shared(7310211)::text").await;
+    for (made, no, yes) in [
+        ("::text", "false", "true"),
+        ("::varchar(2)", "fa", "tr"),
+        ("::int", "0", "1"),
+        ("::int::text", "0", "1"),
+        ("::boolean", "f", "t"),
+        ("::bool::text", "false", "true"),
+        (" = true", "f", "t"),
+        ("=false", "t", "f"),
+    ] {
+        let sql = format!("SELECT pg_try_advisory_xact_lock(7310211){made}");
+        assert_eq!(cell(&db, &mut b, &sql).await, no, "{made}, held");
+        assert_eq!(cell(&db, &mut a, &sql).await, yes, "{made}, its own");
+        assert_eq!(cell(&db, &mut b, &sql).await, no, "{made}, held, again");
+    }
+    assert_eq!(
+        pg_rows(&db, &mut b, "SELECT pg_try_advisory_lock(7310211)::text, pg_try_advisory_lock(7310212)::int AS n").await,
+        vec![vec![Some("false".to_string()), Some("1".to_string())]]
+    );
+    assert!(!free(&db, 7_310_212).await);
+    assert_eq!(cell(&db, &mut b, "SELECT pg_advisory_unlock(7310211)::text").await, "false");
+    assert_eq!(cell(&db, &mut b, "SELECT pg_advisory_unlock(7310212)::text").await, "true");
+    assert!(free(&db, 7_310_212).await);
+    assert_eq!(cell(&db, &mut a, "SELECT pg_advisory_unlock_all()::text").await, "");
+    assert!(free(&db, 7_310_211).await);
+    for null in ["pg_try_advisory_lock(NULL)::text", "pg_advisory_lock(NULL)::text", "pg_try_advisory_lock(NULL)::int"] {
+        assert_eq!(cell(&db, &mut a, &format!("SELECT {null}")).await, "NULL", "{null}");
+    }
+
+    // One per row, and a key that is computed.
+    ok(&db, &mut b, "SELECT pg_advisory_lock(7310222)").await;
+    let rows = pg_rows(&db, &mut a, "SELECT pg_try_advisory_lock(k)::text FROM unnest(ARRAY[7310221, 7310222]::bigint[]) AS v(k)").await;
+    assert_eq!(rows, vec![vec![Some("true".to_string())], vec![Some("false".to_string())]]);
+    assert_eq!(cell(&db, &mut a, "SELECT pg_try_advisory_lock(abs(-7310223))::int").await, "1");
+    assert!(!free(&db, 7_310_223).await);
+
+    // No such cast: refused before the lock, of every call in the list.
+    for (sql, why) in [
+        ("SELECT pg_advisory_lock(7310231)::int", "cannot cast type void to integer"),
+        ("SELECT pg_try_advisory_lock(7310231)::bigint", "cannot cast type boolean to bigint"),
+        ("SELECT pg_try_advisory_lock(7310231), pg_advisory_lock(7310232)::boolean", "cannot cast type void to boolean"),
+    ] {
+        let e = send(&db, &mut a, sql).await.expect_err(sql);
+        assert!(e.contains("42846") && e.contains(why), "{sql}: {e}");
+        assert!(free(&db, 7_310_231).await && free(&db, 7_310_232).await, "{sql}");
+    }
+}
+
 /// A prepared transaction holds its locks until its outcome, whoever gives
 /// it, and across a restart.
 #[cfg(feature = "sharding_2pc")]
