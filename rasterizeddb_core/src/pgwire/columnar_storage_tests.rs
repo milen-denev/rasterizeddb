@@ -373,7 +373,12 @@ async fn a_snapshot_older_than_a_change_of_layout_is_refused() {
     let third = db.transactions.begin();
     assert_eq!(store::note_relaid(&key, third), Some(second), "{previous:?}");
     assert!(store::seen(&*table, &between).await.is_err(), "one still running");
-    assert_eq!(store::note_relaid(&key, third), Some(second), "noted twice");
+    // A second change by the same transaction, undone to a savepoint after
+    // the first: the first still stands.
+    let again = store::note_relaid(&key, third);
+    assert_eq!(again, Some(third), "noted twice");
+    store::restore_relaid(&key, again);
+    assert!(store::seen(&*table, &between).await.is_err(), "the first change stands");
     store::restore_relaid(&key, Some(second));
     db.abort_transaction(third);
     let refused = |r: std::io::Result<Vec<std::sync::Arc<crate::core::columnar::group::GroupMeta>>>| {

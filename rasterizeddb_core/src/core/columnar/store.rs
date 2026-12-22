@@ -289,14 +289,17 @@ fn check_relaid_key(key: &str) {
 /// Notes that `tx` lays the row files of a column-only table out anew: a
 /// snapshot that does not see `tx` is refused from now on ([`view`],
 /// [`seen`]), until every snapshot does. Called under the table's exclusive
-/// lock. The mark before, for [`restore_relaid`] when `tx` is rolled back.
+/// lock. The mark before, for [`restore_relaid`] when the change is undone:
+/// `tx` itself when it had changed the table already.
 pub fn note_relaid(key: &str, tx: u64) -> Option<u64> {
     check_relaid_key(key);
     let mut all = RELAID.lock();
     let marks = all.entry(key.to_string()).or_default();
     if marks.last() == Some(&tx) {
-        // Noted already: before it is what was before the first time.
-        return marks.len().checked_sub(2).map(|at| marks[at]);
+        // Noted already, by an earlier ALTER of the same transaction. That
+        // one may stand while this one is undone, to a savepoint between
+        // them: the mark stays then, and goes with the first.
+        return Some(tx);
     }
     let previous = marks.last().copied();
     marks.push(tx);
