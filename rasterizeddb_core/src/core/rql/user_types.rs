@@ -616,16 +616,7 @@ impl Relations {
 }
 
 async fn relations_of(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Relations, Refusal> {
-    use crate::core::rql::lock_set::{tokens_spanned, word_text, Tok};
-    let mut names: Vec<String> = tokens_spanned(sql)
-        .0
-        .iter()
-        .filter_map(|tok| match tok {
-            Tok::Word { text, quoted: true } => Some(word_text(text, true)),
-            Tok::Word { text, quoted: false } => Some(text.to_ascii_lowercase()),
-            _ => None,
-        })
-        .collect();
+    let mut names: Vec<String> = crate::core::rql::lock_set::relation_references(sql).into_iter().map(|r| r.name).collect();
     names.sort();
     names.dedup();
     let mut out = Relations::default();
