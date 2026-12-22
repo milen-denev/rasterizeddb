@@ -25690,7 +25690,13 @@ pub async fn execute_as(
     database: Arc<Database>,
 ) -> Vec<u8> {
     let (transactions, row_locks) = (database.transactions.clone(), database.row_locks.clone());
-    crate::core::mvcc::owner::statement(&transactions, &row_locks, kind, execute(query, database)).await
+    let run = crate::core::mvcc::owner::statement(&transactions, &row_locks, kind, execute(query, database));
+    if kind == crate::core::mvcc::owner::OwnerKind::Auth {
+        // The engine's own catalogue read, made while a statement is being
+        // prepared: that statement's snapshot is not this read's to take.
+        return Box::pin(crate::core::rql::statement_snapshot::apart(run)).await;
+    }
+    run.await
 }
 
 /// `execute`, with the caller choosing whether the commit waits for its sync.

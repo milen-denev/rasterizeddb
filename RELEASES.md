@@ -11,6 +11,8 @@ Several ways around a policy are closed. If a database relies on row-level secur
 - **Functions, triggers, `DO` blocks, `EXPLAIN ANALYZE`, `REFRESH` and rollups keep the caller's policies**, and a `SECURITY DEFINER` body its owner's. Tables such a body drops or alters pass the same checks as a client's own statement.
 - **`UPDATE … FROM`, `DELETE … USING`, `SELECT … FOR UPDATE` and writes on tables with triggers** check each row under its lock, so a row changed in between is looked at again.
 - **`DROP ROLE` is refused while a policy names the role**, and so is `ALTER POLICY … TO` a role that does not exist.
+- **A `WITH` query run by a role that is not a superuser returns its rows** in a database that uses row security. Outside a transaction block it could return none.
+- **A view may use `current_user`, `session_user` and `current_setting`**, which are its reader's, as in PostgreSQL. Reading such a view was an error.
 - **Refused for now, with 0A000, where a table's policies apply to the role**: `MERGE`; `WITH … UPDATE`; a joined write on a table with no primary key or `NOT NULL` unique key; and a policy that calls a PL/pgSQL function with more than a `RETURN`.
 
 ### Settings and transactions
