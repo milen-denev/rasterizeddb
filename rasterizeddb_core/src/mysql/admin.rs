@@ -40,6 +40,12 @@ pub(crate) enum Action {
         id: u32,
         query_only: bool,
     },
+    /// `ALTER DATABASE [db] [DEFAULT] CHARACTER SET x COLLATE y`: checked,
+    /// and nothing to change (a column's collation is its own here).
+    AlterDatabase {
+        name: Option<String>,
+        charsets: Vec<String>,
+    },
     Error(MyError),
 }
 
@@ -70,8 +76,10 @@ pub(crate) enum Show {
     Index {
         table: String,
     },
+    /// A table's, or a view's by either name.
     CreateTable {
         table: String,
+        view: bool,
     },
     CreateDatabase {
         name: String,
@@ -84,7 +92,15 @@ pub(crate) enum Show {
     Charset,
     Collation,
     Processlist,
-    Grants,
+    Grants {
+        /// `None` for the session's own.
+        user: Option<String>,
+    },
+    /// CHECK / ANALYZE / OPTIMIZE / REPAIR TABLE.
+    Maintain {
+        op: &'static str,
+        tables: Vec<String>,
+    },
     TableStatus,
     /// A listing MySQL has and this server has nothing for.
     Empty(Vec<&'static str>),
@@ -109,9 +125,79 @@ fn ident(tokens: &[Token], i: usize) -> Option<String> {
 fn table_at(tokens: &[Token], i: usize) -> Option<(String, usize)> {
     let first = ident(tokens, i)?;
     if tokens.get(i + 1).is_some_and(|t| t.is_op(".")) {
-        return Some((ident(tokens, i + 2)?, i + 3));
+        let table = ident(tokens, i + 2)?;
+        return Some((qualified(&first, table), i + 3));
+    }
+    // `SHOW COLUMNS FROM t FROM db`.
+    if matches!(word(tokens, i + 1).as_str(), "FROM" | "IN")
+        && let Some(database) = ident(tokens, i + 2)
+    {
+        return Some((qualified(&database, first), i + 3));
     }
     Some((first, i + 1))
+}
+
+/// A table of one of MySQL's own databases keeps its qualifier; another
+/// database's runs there (`databases::home`).
+fn qualified(database: &str, table: String) -> String {
+    if super::databases::is_system(database) { format!("{database}.{table}") } else { table }
+}
+
+/// The tables of `ANALYZE TABLE a, db.b …`, from `i`.
+fn tables_from(tokens: &[Token], mut i: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Some((table, next)) = table_at(tokens, i) {
+        out.push(table);
+        if !tokens.get(next).is_some_and(|t| t.is_op(",")) {
+            break;
+        }
+        i = next + 1;
+    }
+    out
+}
+
+fn classify_alter_database(tokens: &[Token]) -> Action {
+    const OPTIONS: &[&str] = &["DEFAULT", "CHARACTER", "CHARSET", "COLLATE", "ENCRYPTION", "READ"];
+    let mut i = 2;
+    let name = match tokens.get(i) {
+        Some(t) if t.ident().is_some() && !OPTIONS.iter().any(|w| t.is_word(w)) => {
+            i += 1;
+            ident(tokens, 2)
+        }
+        _ => None,
+    };
+    let mut charsets = Vec::new();
+    let mut any = false;
+    while i < tokens.len() {
+        if word(tokens, i) == "DEFAULT" {
+            i += 1;
+        }
+        let option = word(tokens, i);
+        i += match option.as_str() {
+            "CHARACTER" if word(tokens, i + 1) == "SET" => 2,
+            "CHARSET" | "COLLATE" | "ENCRYPTION" => 1,
+            _ => return Action::Error(MyError::unsupported("ALTER DATABASE other than CHARACTER SET, COLLATE and ENCRYPTION")),
+        };
+        if tokens.get(i).is_some_and(|t| t.is_op("=")) {
+            i += 1;
+        }
+        let Some(value) = tokens.get(i).map(set_word).filter(|v| !v.is_empty()) else {
+            return Action::Error(MyError::syntax("ALTER DATABASE needs a value for its option"));
+        };
+        match option.as_str() {
+            "ENCRYPTION" if value != "n" => return Action::Error(MyError::unsupported("ENCRYPTION of one database")),
+            "ENCRYPTION" => {}
+            // A collation's name starts with its character set.
+            "COLLATE" => charsets.push(value.split('_').next().unwrap_or("").to_string()),
+            _ => charsets.push(value),
+        }
+        any = true;
+        i += 1;
+    }
+    if !any {
+        return Action::Error(MyError::syntax("ALTER DATABASE needs an option"));
+    }
+    Action::AlterDatabase { name, charsets }
 }
 
 fn filter_from(tokens: &[Token], from: usize) -> Filter {
@@ -268,10 +354,24 @@ pub(crate) fn classify(tokens: &[Token]) -> (Action, Filter) {
                 ),
             }
         }
+        "ANALYZE" | "OPTIMIZE" | "CHECK" | "REPAIR" => {
+            let at = 1 + usize::from(matches!(word(tokens, 1).as_str(), "LOCAL" | "NO_WRITE_TO_BINLOG"));
+            let tables = if word(tokens, at) == "TABLE" { tables_from(tokens, at + 1) } else { Vec::new() };
+            if tables.is_empty() {
+                return (Action::Error(MyError::syntax(format!("{head} needs TABLE and a table's name"))), none);
+            }
+            let op = match head.as_str() {
+                "ANALYZE" => "analyze",
+                "OPTIMIZE" => "optimize",
+                "CHECK" => "check",
+                _ => "repair",
+            };
+            (Action::Show(Show::Maintain { op, tables }), none)
+        }
+        "ALTER" if matches!(word(tokens, 1).as_str(), "DATABASE" | "SCHEMA") => (classify_alter_database(tokens), none),
         // Accepted and ignored: table locks (sessions isolate through
-        // transactions here), caches, statistics, and the binary log.
-        "LOCK" | "UNLOCK" | "FLUSH" | "ANALYZE" | "OPTIMIZE" | "CHECK" | "REPAIR" | "PURGE"
-        | "RESET" => (Action::Ok, none),
+        // transactions here), caches and the binary log.
+        "LOCK" | "UNLOCK" | "FLUSH" | "PURGE" | "RESET" => (Action::Ok, none),
         "DO" => (Action::Ok, none),
         "GRANT" | "REVOKE" => (
             Action::Error(MyError::unsupported(
@@ -437,8 +537,8 @@ fn classify_show(tokens: &[Token]) -> (Action, Filter) {
             }
         },
         "CREATE" => match word(tokens, i + 1).as_str() {
-            "TABLE" => match table_at(tokens, i + 2) {
-                Some((table, _)) => Show::CreateTable { table },
+            kind @ ("TABLE" | "VIEW") => match table_at(tokens, i + 2) {
+                Some((table, _)) => Show::CreateTable { table, view: kind == "VIEW" },
                 None => {
                     return (
                         Action::Error(MyError::syntax("SHOW CREATE TABLE needs a table")),
@@ -476,7 +576,16 @@ fn classify_show(tokens: &[Token]) -> (Action, Filter) {
         "CHARACTER" | "CHARSET" => Show::Charset,
         "COLLATION" => Show::Collation,
         "PROCESSLIST" => Show::Processlist,
-        "GRANTS" => Show::Grants,
+        "GRANTS" => {
+            let user = match (word(tokens, i + 1).as_str(), tokens.get(i + 2).map(|t| &t.tok)) {
+                ("FOR", Some(Tok::Word(w))) if w.eq_ignore_ascii_case("CURRENT_USER") => None,
+                ("FOR", Some(Tok::Word(w) | Tok::Quoted(w))) => Some(w.clone()),
+                ("FOR", Some(Tok::Str(s))) => Some(String::from_utf8_lossy(s).into_owned()),
+                ("FOR", _) => return (Action::Error(MyError::syntax("SHOW GRANTS FOR names an account")), filter),
+                _ => None,
+            };
+            return (Action::Show(Show::Grants { user }), Filter::default());
+        }
         "TABLE" if word(tokens, i + 1) == "STATUS" => Show::TableStatus,
         "TRIGGERS" => Show::Empty(vec![
             "Trigger",
@@ -487,8 +596,27 @@ fn classify_show(tokens: &[Token]) -> (Action, Filter) {
             "Created",
             "sql_mode",
             "Definer",
+            "character_set_client",
+            "collation_connection",
+            "Database Collation",
         ]),
-        "EVENTS" => Show::Empty(vec!["Db", "Name", "Definer", "Time zone", "Type"]),
+        "EVENTS" => Show::Empty(vec![
+            "Db",
+            "Name",
+            "Definer",
+            "Time zone",
+            "Type",
+            "Execute at",
+            "Interval value",
+            "Interval field",
+            "Starts",
+            "Ends",
+            "Status",
+            "Originator",
+            "character_set_client",
+            "collation_connection",
+            "Database Collation",
+        ]),
         "PLUGINS" => Show::Empty(vec!["Name", "Status", "Type", "Library", "License"]),
         "PROCEDURE" | "FUNCTION" => {
             Show::Empty(vec!["Db", "Name", "Type", "Definer", "Modified", "Created"])
@@ -522,7 +650,7 @@ pub(crate) fn like_matches(pattern: &str, text: &str) -> bool {
 }
 
 /// The variables a session starts with.
-pub(crate) fn initial_variables(tls: bool, port: u16) -> BTreeMap<String, Value> {
+pub(crate) fn initial_variables(tls: bool, port: u16, max_connections: usize) -> BTreeMap<String, Value> {
     let s = |v: &str| Value::Str(v.to_string());
     let i = Value::Int;
     let mut m = BTreeMap::new();
@@ -541,6 +669,23 @@ pub(crate) fn initial_variables(tls: bool, port: u16) -> BTreeMap<String, Value>
         ("collation_connection", s("utf8mb4_bin")),
         ("collation_database", s("utf8mb4_bin")),
         ("collation_server", s("utf8mb4_bin")),
+        // What this server has not is off or empty, never an unknown
+        // variable (1193) a tool stops at.
+        ("basedir", s("")),
+        ("datadir", s("")),
+        ("default_authentication_plugin", s("caching_sha2_password")),
+        ("disabled_storage_engines", s("")),
+        ("event_scheduler", s("OFF")),
+        ("general_log", i(0)),
+        ("have_profiling", s("NO")),
+        ("innodb_version", s(super::SERVER_VERSION)),
+        ("log_bin_trust_function_creators", i(0)),
+        ("max_connections", i(max_connections as i64)),
+        ("max_user_connections", i(0)),
+        ("partial_revokes", i(0)),
+        ("profiling", i(0)),
+        ("secure_file_priv", Value::Null),
+        ("slow_query_log", i(0)),
         ("default_storage_engine", s("InnoDB")),
         ("default_week_format", i(0)),
         ("div_precision_increment", i(4)),
@@ -697,6 +842,22 @@ mod tests {
             }
         ));
         assert!(matches!(classify_sql("SELECT 1"), Action::Data));
+    }
+
+    /// Mutations: ANALYZE answered OK without its rows, the second table of
+    /// the list lost, `SHOW GRANTS FOR` answered with one's own.
+    #[test]
+    fn maintenance_grants_and_database_options() {
+        assert!(matches!(classify_sql("ANALYZE LOCAL TABLE a, shop.b"), Action::Show(Show::Maintain { op: "analyze", tables }) if tables == ["a", "b"]));
+        assert!(matches!(classify_sql("SHOW GRANTS FOR 'u'@'%'"), Action::Show(Show::Grants { user: Some(u) }) if u == "u"));
+        assert!(matches!(classify_sql("SHOW GRANTS FOR CURRENT_USER()"), Action::Show(Show::Grants { user: None })));
+        assert!(matches!(classify_sql("SHOW COLUMNS FROM TABLES FROM information_schema"), Action::Show(Show::Columns { table, .. }) if table == "information_schema.TABLES"));
+        assert!(matches!(
+            classify_sql("ALTER DATABASE shop DEFAULT COLLATE utf8mb4_bin"),
+            Action::AlterDatabase { name: Some(n), charsets } if n == "shop" && charsets == ["utf8mb4"]
+        ));
+        assert!(matches!(classify_sql("ALTER DATABASE CHARACTER SET = latin1"), Action::AlterDatabase { name: None, charsets } if charsets == ["latin1"]));
+        assert!(matches!(classify_sql("ALTER DATABASE shop READ ONLY = 1"), Action::Error(_)));
     }
 
     #[test]

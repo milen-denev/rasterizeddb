@@ -22,6 +22,7 @@ use tokio::io::AsyncWriteExt;
 use rclite::Arc;
 
 use crate::core::database::Database;
+use crate::core::sql_scan::shown_spaces;
 use crate::pgwire::proxied::{
     BridgeOptions, OpenRefused, PgBridge, PgField, PgNotice, ProxiedLogin, data_row_cells,
     parse_row_description, tag_count,
@@ -33,6 +34,14 @@ use super::packet::{MyStream, Packets, Reader, put_lenenc_int};
 use super::results::{self, MyColumn};
 use super::translate::{self, Env, Forward, Kind, MyError, Value};
 use super::{MyAuth, MyTls, Registered, SERVER_VERSION, Shared};
+
+mod reports;
+mod shown;
+pub(crate) mod system_views;
+
+/// The engine's `information_schema.columns`, as [`described_from`] reads it.
+const ENGINE_COLUMNS: &str =
+    "column_name, data_type, character_maximum_length, numeric_precision, numeric_scale, is_nullable, datetime_precision";
 
 // Capability flags.
 const CLIENT_LONG_PASSWORD: u32 = 1;
@@ -127,6 +136,8 @@ struct Prepared {
     /// The `?`s of an INSERT's AUTO_INCREMENT column
     /// (`translate::auto_increment_parameters`).
     id_params: Vec<usize>,
+    /// Its FROM's labels, for its result's columns.
+    labels: reports::Labels,
     param_oids: Vec<u32>,
     /// The engine statement's text, to prepare it again with the types the
     /// client's values carry (`retype_for_numbers`).
@@ -196,7 +207,13 @@ pub(crate) struct Session {
     /// MySQL's `information_schema.columns` for this statement, built when it
     /// reads that view (`load_columns_view`), for the translator.
     columns_view: Option<String>,
+    /// MySQL's other system views the statement names (`load_system_views`).
+    system_views: HashMap<&'static str, system_views::SystemView>,
     names_read: Option<(String, std::time::Instant)>,
+    /// The labels of the running statement's FROM, and where a result's
+    /// columns come from (`describe_fields`).
+    labels: reports::Labels,
+    origins: reports::Origins,
     /// TEMPORARY tables: their name → the table that holds them (the engine
     /// has no temporary tables; see [`crate::sqlcompat::TEMP_PREFIX`]).
     temp_tables: HashMap<String, String>,
@@ -309,6 +326,7 @@ pub(crate) async fn serve_connection(
     io.exact = false;
     let tls = io.stream.is_secure();
     let port = shared.config.tcp.as_ref().map(|t| t.1).unwrap_or(0);
+    let limit = shared.config.limits.max_connections;
     let mut session = Session {
         io,
         shared: shared.clone(),
@@ -317,7 +335,7 @@ pub(crate) async fn serve_connection(
         user,
         login,
         bridge: None,
-        vars: admin::initial_variables(tls, port),
+        vars: admin::initial_variables(tls, port, limit),
         user_vars: HashMap::new(),
         sql_prepared: HashMap::new(),
         last_insert_id: 0,
@@ -327,7 +345,10 @@ pub(crate) async fn serve_connection(
         on_update: HashMap::new(),
         names: HashMap::new(),
         columns_view: None,
+        system_views: HashMap::new(),
         names_read: None,
+        labels: Default::default(),
+        origins: Default::default(),
         temp_tables: HashMap::new(),
         temp_prefix: crate::sqlcompat::temp_table_prefix(
             "my",
@@ -780,6 +801,12 @@ impl Env for Session {
     fn mysql_columns_view(&self) -> Option<&str> {
         self.columns_view.as_deref()
     }
+    fn mysql_system_view(&self, name: &str) -> Option<&system_views::SystemView> {
+        self.system_views.get(name)
+    }
+    fn mysql_system_view_of(&self, sql: &str) -> Option<&system_views::SystemView> {
+        self.system_views.values().find(|v| sql.starts_with(&v.sql))
+    }
     fn mode(&self) -> Mode {
         Mode::from_sql_mode(
             self.vars
@@ -1086,7 +1113,8 @@ impl Session {
         let _ = self.drain_to_ready().await;
         let tls = self.io.stream.is_secure();
         let port = self.shared.config.tcp.as_ref().map(|t| t.1).unwrap_or(0);
-        self.vars = admin::initial_variables(tls, port);
+        let limit = self.shared.config.limits.max_connections;
+        self.vars = admin::initial_variables(tls, port, limit);
         self.user_vars.clear();
         self.sql_prepared.clear();
         self.warnings.clear();
@@ -1348,7 +1376,7 @@ impl Session {
         self.silent(&format!("SELECT setval({}, {next}, false)", lit(&sequence))).await.map(|_| ())
     }
 
-        /// Moves `table`'s AUTO_INCREMENT counter past the column's largest
+    /// Moves `table`'s AUTO_INCREMENT counter past the column's largest
     /// value, after an insert that gave the column values itself: MySQL's
     /// counter does; the engine's sequence would hand out a taken one next.
     async fn advance_auto_increment(&mut self, table: &str, column: &str) {
@@ -1378,7 +1406,7 @@ impl Session {
         }
     }
 
-/// Runs a query whose rows are for this session (SHOW, SET's values),
+    /// Runs a query whose rows are for this session (SHOW, SET's values),
     /// as text.
     async fn fetch(
         &mut self,
@@ -1479,7 +1507,7 @@ impl Session {
             match frame.tag {
                 b'T' => {
                     let fields = parse_row_description(frame.body)?;
-                    let cols: Vec<MyColumn> = fields.iter().map(results::column_for).collect();
+                    let cols: Vec<MyColumn> = self.describe_fields(&fields);
                     if !capture {
                         let at = self.io.begin();
                         put_lenenc_int(self.io.buf(), cols.len() as u64);
@@ -1614,6 +1642,9 @@ impl Session {
         bound: Option<(&str, Vec<(i16, Option<Vec<u8>>)>)>,
     ) -> io::Result<bool> {
         let ddl = forward.kind == Kind::Ddl;
+        if ddl {
+            self.origins.forget();
+        }
         // A failed block (which only an internal failure leaves) is ended
         // before anything else runs in it.
         if self.bridge().status == b'E' {
@@ -2002,8 +2033,10 @@ impl Session {
         self.names = home.names;
         self.names_read = home.names_read;
         self.temp_tables = home.temp_tables;
+        self.origins.forget();
         self.on_update.clear();
         self.columns_view = None;
+        self.system_views.clear();
         if let Some(visited) = visited {
             visited.terminate().await;
         }
@@ -2076,10 +2109,29 @@ impl Session {
             self.warnings.clear();
         }
         match action {
+            Action::Data if ["EXPLAIN", "DESCRIBE", "DESC"].iter().any(|w| crate::sqlcompat::kw(&tokens, 0, w)) => {
+                Box::pin(self.explain(sql, tokens, more, rows_mode)).await
+            }
             Action::Data => {
+                let tokens = if reports::sleeps(&tokens) {
+                    match Box::pin(self.sleep(sql, tokens)).await {
+                        Ok(t) => t,
+                        Err(e) => {
+                            self.err(&e);
+                            return Ok(false);
+                        }
+                    }
+                } else {
+                    tokens
+                };
+                self.labels = reports::labels_of(&tokens);
                 self.load_on_update(&tokens).await;
                 self.load_names(&tokens).await;
                 self.load_columns_view(&tokens).await;
+                if let Err(e) = self.load_system_views(&tokens).await {
+                    self.err(&e);
+                    return Ok(false);
+                }
                 let translated = translate::translate(sql, tokens, self, false);
                 match translated {
                     Ok(mut forward) => {
@@ -2106,8 +2158,28 @@ impl Session {
                 }
             }
             Action::Ok => {
+                if reports::sleeps(&tokens)
+                    && let Err(e) = Box::pin(self.sleep(sql, tokens)).await
+                {
+                    self.err(&e);
+                    return Ok(false);
+                }
                 self.ok_more(more);
                 Ok(true)
+            }
+            Action::AlterDatabase { name, charsets } => {
+                let name = name.unwrap_or_else(|| self.database_name().to_string());
+                let known = if self.shared.catalog.get(&name).is_none() { Err(super::databases::unknown(&name)) } else { Ok(()) };
+                match known.and_then(|_| charsets.iter().try_for_each(|c| check_charset(c))) {
+                    Ok(()) => {
+                        self.ok_more(more);
+                        Ok(true)
+                    }
+                    Err(e) => {
+                        self.err(&e);
+                        Ok(false)
+                    }
+                }
             }
             Action::Error(e) => {
                 self.err(&e);
@@ -2242,7 +2314,7 @@ impl Session {
                 self.ok_more(more);
                 Ok(true)
             }
-            Action::Show(show) => self.show(show, filter, more, rows_mode).await,
+            Action::Show(show) => Box::pin(self.show(show, filter, more, rows_mode)).await,
             Action::Kill { id, query_only } => match self.kill(id, query_only) {
                 Ok(()) => {
                     self.ok_more(more);
@@ -2373,7 +2445,8 @@ impl Session {
                 Ok(())
             }
             Target::System(name) => {
-                let initial = admin::initial_variables(tls, port);
+                let limit = self.shared.config.limits.max_connections;
+                let initial = admin::initial_variables(tls, port, limit);
                 let value = match self.evaluate(&a.value).await? {
                     Some(v) => v,
                     None => initial.get(&name).cloned().unwrap_or(Value::Null),
@@ -2596,9 +2669,12 @@ impl Session {
             .enumerate()
             .map(|(i, r)| {
                 let mut cells = vec![i.to_string()];
-                cells.extend(r.iter().map(|c| match c {
-                    Some(v) => translate::string_sql(v.as_bytes()),
-                    None => "NULL::text".into(),
+                // A number compares as one: `WHERE Non_unique = 0`.
+                cells.extend(r.iter().zip(columns).map(|(c, column)| match (c, column.type_code == results::T_LONGLONG) {
+                    (Some(v), true) if v.parse::<i64>().is_ok() => format!("({v})::bigint"),
+                    (_, true) => "NULL::bigint".into(),
+                    (Some(v), false) => translate::string_sql(v.as_bytes()),
+                    (None, false) => "NULL::text".into(),
                 }));
                 format!("({})", cells.join(", "))
             })
@@ -2637,18 +2713,24 @@ impl Session {
         let db = self.database_name().to_string();
         match show {
             Show::Databases => {
-                let rows = self
-                    .shared
-                    .catalog
-                    .names()
-                    .into_iter()
-                    .map(|n| vec![Some(n)])
-                    .collect();
+                let rows = self.all_databases().into_iter().map(|n| vec![Some(n)]).collect();
                 self.send_rows(vec![t("Database")], rows, filter, more, rows_mode)
                     .await
             }
             Show::Tables { full, database } => {
                 let target = database.unwrap_or_else(|| db.clone());
+                if let Some(names) = system_views::system_tables(&target) {
+                    let kind = if target.eq_ignore_ascii_case("mysql") { "BASE TABLE" } else { "SYSTEM VIEW" };
+                    let mut columns = vec![t(&format!("Tables_in_{target}"))];
+                    if full {
+                        columns.push(t("Table_type"));
+                    }
+                    let rows = names
+                        .into_iter()
+                        .map(|n| if full { vec![Some(n), Some(kind.to_string())] } else { vec![Some(n)] })
+                        .collect();
+                    return self.send_rows(columns, rows, filter, more, rows_mode).await;
+                }
                 let listing = if target == db {
                     self.fetch("SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'public' AND table_name <> 'rdb_roles' AND substring(table_name, 1, 2) <> '__' ORDER BY table_name").await
                 } else {
@@ -2674,7 +2756,7 @@ impl Session {
                 let rows = rows
                     .into_iter()
                     .map(|r| {
-                        let mut out = vec![r.first().cloned().flatten()];
+                        let mut out = vec![r.first().cloned().flatten().map(|n| shown_spaces(&n).into_owned())];
                         if full {
                             out.push(r.get(1).cloned().flatten());
                         }
@@ -2715,7 +2797,7 @@ impl Session {
                         if full {
                             row.extend([
                                 Some("select,insert,update,references".to_string()),
-                                Some(String::new()),
+                                Some(c.comment),
                             ]);
                         }
                         row
@@ -2750,8 +2832,37 @@ impl Session {
                 ];
                 self.send_rows(columns, rows, filter, more, rows_mode).await
             }
-            Show::CreateTable { table } => {
-                let text = match self.create_table_text(&table).await {
+            Show::CreateTable { table, view } => {
+                let shown = shown_spaces(&translate::stored_name(&table)).into_owned();
+                let text = match self.view_named(&table).await {
+                    Ok(Some(found)) => {
+                        return match self.create_view_text(&found).await {
+                            Ok(text) => {
+                                self.send_rows(
+                                    vec![t("View"), t("Create View"), t("character_set_client"), t("collation_connection")],
+                                    vec![vec![Some(shown), Some(text), Some("utf8mb4".into()), Some("utf8mb4_bin".into())]],
+                                    Filter::default(),
+                                    more,
+                                    rows_mode,
+                                )
+                                .await
+                            }
+                            Err(e) => {
+                                self.err(&e);
+                                Ok(false)
+                            }
+                        };
+                    }
+                    Ok(None) => self.create_table_text(&table).await.and_then(|text| {
+                        if view {
+                            Err(MyError::new(1347, "HY000", format!("'{db}.{shown}' is not VIEW")))
+                        } else {
+                            Ok(text)
+                        }
+                    }),
+                    Err(e) => Err(e),
+                };
+                let text = match text {
                     Ok(text) => text,
                     Err(e) => {
                         self.err(&e);
@@ -2760,7 +2871,7 @@ impl Session {
                 };
                 self.send_rows(
                     vec![t("Table"), t("Create Table")],
-                    vec![vec![Some(table), Some(text)]],
+                    vec![vec![Some(shown), Some(text)]],
                     Filter::default(),
                     more,
                     rows_mode,
@@ -2809,11 +2920,14 @@ impl Session {
                 .await
             }
             Show::Status => {
+                let uptime = self.shared.started.elapsed().as_secs().to_string();
+                let running = super::registry().lock().values().filter(|r| r.query.lock().is_some()).count();
                 let rows = vec![
-                    vec![
-                        Some("Uptime".into()),
-                        Some(self.shared.started.elapsed().as_secs().to_string()),
-                    ],
+                    vec![Some("Uptime".into()), Some(uptime.clone())],
+                    vec![Some("Uptime_since_flush_status".into()), Some(uptime)],
+                    vec![Some("Queries".into()), Some(self.shared.questions.load(Ordering::Relaxed).to_string())],
+                    vec![Some("Threads_cached".into()), Some("0".into())],
+                    vec![Some("Threads_running".into()), Some(running.to_string())],
                     vec![
                         Some("Threads_connected".into()),
                         Some(self.shared.active.load(Ordering::Relaxed).to_string()),
@@ -2877,14 +2991,7 @@ impl Session {
                 .await
             }
             Show::Engines => {
-                let rows = vec![vec![
-                    Some("InnoDB".into()),
-                    Some("DEFAULT".into()),
-                    Some("RasterizedDB storage, transactional".into()),
-                    Some("YES".into()),
-                    Some("NO".into()),
-                    Some("YES".into()),
-                ]];
+                let rows = system_views::engine_rows();
                 self.send_rows(
                     vec![
                         t("Engine"),
@@ -2931,26 +3038,7 @@ impl Session {
                 .await
             }
             Show::Collation => {
-                let rows = vec![
-                    vec![
-                        Some("binary".into()),
-                        Some("binary".into()),
-                        Some("63".into()),
-                        Some("Yes".into()),
-                        Some("Yes".into()),
-                        Some("1".into()),
-                        Some("NO PAD".into()),
-                    ],
-                    vec![
-                        Some("utf8mb4_bin".into()),
-                        Some("utf8mb4".into()),
-                        Some("46".into()),
-                        Some("Yes".into()),
-                        Some("Yes".into()),
-                        Some("1".into()),
-                        Some("PAD SPACE".into()),
-                    ],
-                ];
+                let rows = system_views::collation_rows();
                 self.send_rows(
                     vec![
                         t("Collation"),
@@ -2969,24 +3057,7 @@ impl Session {
                 .await
             }
             Show::Processlist => {
-                let mut rows: Vec<Vec<Option<String>>> = super::registry()
-                    .lock()
-                    .iter()
-                    .map(|(id, r)| {
-                        let query = r.query.lock().clone();
-                        vec![
-                            Some(id.to_string()),
-                            Some(r.user.clone()),
-                            Some(r.host.clone()),
-                            Some(r.database.lock().clone()),
-                            Some(if query.is_some() { "Query" } else { "Sleep" }.into()),
-                            Some(r.since.elapsed().as_secs().to_string()),
-                            Some(String::new()),
-                            query,
-                        ]
-                    })
-                    .collect();
-                rows.sort_by_key(|r| r[0].as_deref().and_then(|v| v.parse::<u32>().ok()));
+                let rows = self.process_rows();
                 self.send_rows(
                     vec![
                         MyColumn::int("Id"),
@@ -3005,60 +3076,45 @@ impl Session {
                 )
                 .await
             }
-            Show::Grants => {
-                let grant = if self.login.superuser {
-                    format!(
-                        "GRANT ALL PRIVILEGES ON *.* TO `{}`@`%` WITH GRANT OPTION",
-                        self.user
-                    )
-                } else {
-                    format!("GRANT USAGE ON *.* TO `{}`@`%`", self.user)
-                };
-                let name = format!("Grants for {}@%", self.user);
-                self.send_rows(
-                    vec![t(&name)],
-                    vec![vec![Some(grant)]],
-                    filter,
-                    more,
-                    rows_mode,
-                )
-                .await
-            }
+            Show::Grants { user } => match self.grants(user).await {
+                Ok((user, rows)) => self.send_rows(vec![t(&format!("Grants for {user}@%"))], rows, filter, more, rows_mode).await,
+                Err(e) => {
+                    self.err(&e);
+                    Ok(false)
+                }
+            },
+            Show::Maintain { op, tables } => self.maintain(op, tables, more, rows_mode).await,
             Show::TableStatus => {
-                let rows = match self.fetch("SELECT table_name, table_type FROM information_schema.tables WHERE table_schema = 'public' AND table_name <> 'rdb_roles' AND substring(table_name, 1, 2) <> '__' ORDER BY table_name").await {
-                    Ok((_, rows)) => rows,
+                let listed = match self.listed(true).await {
+                    Ok(listed) => listed,
                     Err(e) => {
                         self.err(&results::error_from_engine(&e));
                         return Ok(false);
                     }
                 };
-                let database = self.database().clone();
-                let rows = rows
+                let rows = listed
                     .into_iter()
-                    .map(|r| {
-                        let name = r.first().cloned().flatten().unwrap_or_default();
-                        let view = r.get(1).cloned().flatten().is_some_and(|k| k == "VIEW");
-                        let auto = translate::auto_increment_column(&database, &name)
-                            .map(|_| "1".to_string());
+                    .map(|s| {
+                        let table = |v: &str| (!s.view).then(|| v.to_string());
                         vec![
-                            Some(name),
-                            (!view).then(|| "InnoDB".into()),
-                            (!view).then(|| "10".into()),
-                            (!view).then(|| "Dynamic".into()),
+                            Some(s.shown.clone()),
+                            table("InnoDB"),
+                            table("10"),
+                            table("Dynamic"),
+                            table(&s.rows.to_string()),
+                            table(&s.bytes.checked_div(s.rows).unwrap_or(0).to_string()),
+                            table(&s.bytes.to_string()),
+                            table("0"),
+                            table("0"),
+                            table("0"),
+                            s.next.map(|n| n.to_string()),
                             None,
                             None,
                             None,
-                            None,
-                            None,
-                            None,
-                            auto,
-                            None,
-                            None,
-                            None,
-                            (!view).then(|| "utf8mb4_bin".into()),
+                            table("utf8mb4_bin"),
                             None,
                             Some(String::new()),
-                            Some(if view { "VIEW".into() } else { String::new() }),
+                            Some(if s.view { "VIEW".into() } else { s.comment.clone() }),
                         ]
                     })
                     .collect();
@@ -3141,30 +3197,6 @@ impl Session {
         Ok(result)
     }
 
-    /// A table's columns as SHOW COLUMNS describes them.
-    async fn describe_table(&mut self, table: &str) -> Result<Vec<Described>, MyError> {
-        let name = table.to_lowercase();
-        let database = self.database().clone();
-        let Some(view) = database.schema_view(&name) else {
-            return Err(MyError::new(
-                1146,
-                "42S02",
-                format!("Table '{}.{}' doesn't exist", self.database_name(), table),
-            ));
-        };
-        let schema = view.schema().clone();
-        let sql = format!(
-            "SELECT column_name, data_type, character_maximum_length, numeric_precision, numeric_scale, is_nullable \
-             FROM information_schema.columns WHERE table_name = {} ORDER BY ordinal_position",
-            translate::string_sql(name.as_bytes())
-        );
-        let (_, rows) = self
-            .fetch(&sql)
-            .await
-            .map_err(|e| results::error_from_engine(&e))?;
-        Ok(described_from(&schema, rows))
-    }
-
     /// MySQL's `information_schema.columns`, as a derived table, when the
     /// statement reads it: SHOW COLUMNS' answers (`described_from`) for
     /// every table, in MySQL's columns. The engine's view has PostgreSQL's
@@ -3180,12 +3212,26 @@ impl Session {
             // Translated again at each execute with the value in place.
             Some(ColumnsScope::Unbound) => Some(Vec::new()),
         };
+        Box::pin(self.build_columns_view(wanted)).await
+    }
+
+    /// [`Self::load_columns_view`] for the tables of `wanted`, or all: rare,
+    /// so its state is not part of every statement's.
+    async fn build_columns_view(&mut self, wanted: Option<Vec<String>>) {
         let guard = self.bridge().in_block();
         if guard {
             let _ = self.silent("SAVEPOINT rdb_mysql_columns").await;
         }
         let only = wanted.as_ref().map_or_else(String::new, |w| {
-            let names: Vec<String> = w.iter().map(|n| translate::string_sql(n.as_bytes())).collect();
+            // The engine's view shows a name's spaces as spaces.
+            let mut names: Vec<String> = Vec::new();
+            for n in w {
+                names.push(translate::string_sql(n.as_bytes()));
+                let stored = translate::stored_name(n);
+                if stored != *n {
+                    names.push(translate::string_sql(stored.as_bytes()));
+                }
+            }
             if names.is_empty() {
                 " WHERE 1 = 0".to_string()
             } else {
@@ -3194,8 +3240,7 @@ impl Session {
         });
         let read = self
             .fetch_system(&format!(
-                "SELECT table_name, column_name, data_type, character_maximum_length, numeric_precision, numeric_scale, is_nullable \
-                 FROM information_schema.columns{only} ORDER BY table_name, ordinal_position"
+                "SELECT table_name, {ENGINE_COLUMNS} FROM information_schema.columns{only} ORDER BY table_name, ordinal_position"
             ))
             .await;
         if guard {
@@ -3206,10 +3251,9 @@ impl Session {
         }
         let Ok((_, rows)) = read else { return };
         let database = self.database().clone();
-        let db = self.database_name().to_string();
-        let lit = |v: Option<&str>| v.map_or_else(|| "NULL".to_string(), |v| translate::string_sql(v.as_bytes()));
-        let num = |v: Option<i64>| v.map_or_else(|| "CAST(NULL AS BIGINT)".to_string(), |v| v.to_string());
-        let mut out: Vec<String> = Vec::new();
+        let notes = self.load_notes().await;
+        // Each relation's columns: the tables', then the views'.
+        let mut relations: Vec<(String, Vec<Described>)> = Vec::new();
         let mut at = 0;
         while at < rows.len() {
             let table = rows[at].first().cloned().flatten().unwrap_or_default();
@@ -3222,54 +3266,76 @@ impl Session {
             if table.starts_with("__") || table == crate::auth::ROLE_TABLE {
                 continue;
             }
-            let Some(view) = database.schema_view(&table) else { continue };
+            let name = translate::stored_name(&table);
+            let Some(view) = database.schema_view(&name) else { continue };
+            relations.push((shown_spaces(&name).into_owned(), described_from(view.schema(), group, &name, &notes)));
+        }
+        // A view names no types where the engine keeps it: its query is
+        // described. MySQL answers a view's columns as a table's.
+        for view in crate::core::rql::views::load(&database, None, None).await.unwrap_or_default() {
+            let shown = shown_spaces(&view.name).into_owned();
+            if view.name.starts_with("__")
+                || relations.iter().any(|(n, _)| *n == shown)
+                || wanted.as_ref().is_some_and(|w| !w.iter().any(|n| *n == shown || *n == view.name))
+                || !self.may_read(&view.name).await
+            {
+                continue;
+            }
+            let sql = format!("SELECT * FROM {}", crate::sqlcompat::ident_sql(&view.name));
+            if let Ok(described) = self.query_columns(&sql).await {
+                relations.push((shown, described));
+            }
+        }
+        let db = self.database_name().to_string();
+        let lit = |v: Option<&str>| v.map_or_else(|| "NULL".to_string(), |v| translate::string_sql(v.as_bytes()));
+        let num = |v: Option<i64>, first: bool| match v {
+            None => "CAST(NULL AS BIGINT)".to_string(),
+            Some(v) if first || i32::try_from(v).is_err() => format!("CAST({v} AS BIGINT)"),
+            Some(v) => v.to_string(),
+        };
+        let mut out: Vec<String> = Vec::new();
+        for (table, described) in relations {
             let declared = self.names.get(&table);
             let shown_table = declared.and_then(|d| d.get("")).cloned().unwrap_or_else(|| table.clone());
-            for (k, d) in described_from(view.schema(), group).into_iter().enumerate() {
-                let base = d.mysql_type.split('(').next().unwrap_or(&d.mysql_type).trim().to_string();
-                let inner = d.mysql_type.split_once('(').map(|(_, r)| r.trim_end_matches(')').to_string());
-                let (length, precision, scale) = match (d.text, inner.as_deref()) {
-                    (true, Some(n)) => (n.trim().parse::<i64>().ok(), None, None),
-                    (true, None) => (Some(65535), None, None),
-                    (false, Some(ps)) if base == "decimal" => {
-                        let mut it = ps.split(',').map(|x| x.trim().parse::<i64>().ok());
-                        (None, it.next().flatten(), it.next().flatten())
-                    }
-                    _ => (None, None, None),
-                };
+            for (k, d) in described.into_iter().enumerate() {
+                let facts = shown::facts(&d.mysql_type);
+                // The first row's cells carry the columns' types.
+                let first = out.is_empty();
                 let shown = declared.and_then(|m| m.get(&d.name)).cloned().unwrap_or_else(|| d.name.clone());
                 out.push(format!(
-                    "({db}, {db}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, 'select,insert,update,references', '', '')",
+                    "({db}, {db}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, 'select,insert,update,references', {}, '')",
                     lit(Some(&shown_table)),
                     lit(Some(&shown)),
                     k + 1,
                     lit(d.default.as_deref()),
                     lit(Some(if d.nullable { "YES" } else { "NO" })),
-                    lit(Some(&base)),
-                    num(length),
-                    num(length.map(|n| n * 4)),
-                    num(precision),
-                    num(scale),
+                    lit(Some(shown::base_type(&d.mysql_type))),
+                    num(facts.length, first),
+                    num(facts.octets, first),
+                    num(facts.precision, first),
+                    num(facts.scale, first),
+                    num(facts.fraction, first),
                     lit(d.text.then_some("utf8mb4")),
                     lit(d.text.then_some(d.collation)),
                     lit(Some(&d.mysql_type)),
                     lit(Some(&d.key)),
                     lit(Some(&d.extra)),
+                    lit(Some(&d.comment)),
                     db = lit(Some(&db)),
                 ));
             }
         }
         let cols = "table_catalog, table_schema, table_name, column_name, ordinal_position, column_default, is_nullable, \
                     data_type, character_maximum_length, character_octet_length, numeric_precision, numeric_scale, \
-                    character_set_name, collation_name, column_type, column_key, extra, privileges, column_comment, \
-                    generation_expression";
+                    datetime_precision, character_set_name, collation_name, column_type, column_key, extra, privileges, \
+                    column_comment, generation_expression";
         self.columns_view = Some(if out.is_empty() {
             format!(
                 "(SELECT * FROM (VALUES (CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), \
                  CAST(NULL AS BIGINT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS BIGINT), \
-                 CAST(NULL AS BIGINT), CAST(NULL AS BIGINT), CAST(NULL AS BIGINT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), \
+                 CAST(NULL AS BIGINT), CAST(NULL AS BIGINT), CAST(NULL AS BIGINT), CAST(NULL AS BIGINT), CAST(NULL AS TEXT), \
                  CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), CAST(NULL AS TEXT), \
-                 CAST(NULL AS TEXT))) AS v({cols}) WHERE 1 = 0)"
+                 CAST(NULL AS TEXT), CAST(NULL AS TEXT))) AS v({cols}) WHERE 1 = 0)"
             )
         } else {
             format!("(SELECT * FROM (VALUES {}) AS v({cols}))", out.join(", "))
@@ -3373,9 +3439,14 @@ fn columns_scope(tokens: &[Token]) -> Option<ColumnsScope> {
 }
 
 /// SHOW COLUMNS' description of a table's columns from the engine's
-/// `information_schema.columns` rows (column_name, data_type,
-/// character_maximum_length, numeric_precision, numeric_scale, is_nullable).
-fn described_from(schema: &crate::core::row::schema::TableSchema, rows: Vec<Vec<Option<String>>>) -> Vec<Described> {
+/// `information_schema.columns` rows ([`ENGINE_COLUMNS`]), completed with
+/// what this front end recorded of `table` ([`shown::settle`]).
+fn described_from(
+    schema: &crate::core::row::schema::TableSchema,
+    rows: Vec<Vec<Option<String>>>,
+    table: &str,
+    notes: &shown::Notes,
+) -> Vec<Described> {
     {
         let primary: Vec<String> = schema.primary_key.iter().cloned().collect();
         let unique: Vec<String> = schema
@@ -3418,9 +3489,11 @@ fn described_from(schema: &crate::core::row::schema::TableSchema, rows: Vec<Vec<
         let mut out = Vec::new();
         for r in rows {
             let get = |k: usize| r.get(k).cloned().flatten();
-            let column = get(0).unwrap_or_default();
+            // The view shows a name's spaces as spaces; the schema keeps
+            // them in the catalogue's form.
+            let column = get(0).unwrap_or_default().replace(' ', crate::core::sql_scan::SPACE_IN_NAME);
             let data_type = get(1).unwrap_or_default();
-            let (mysql_type, text) = mysql_type_name(&data_type, get(2), get(3), get(4));
+            let (mysql_type, text) = mysql_type_name(&data_type, get(2), get(3), get(4), get(6));
             let default_expr = schema
                 .defaults
                 .iter()
@@ -3430,28 +3503,6 @@ fn described_from(schema: &crate::core::row::schema::TableSchema, rows: Vec<Vec<
             let auto = default_expr
                 .as_deref()
                 .is_some_and(|d| d.trim_start().to_ascii_lowercase().starts_with("nextval("));
-            let (default, extra) = match default_expr {
-                _ if auto => (None, "auto_increment".to_string()),
-                Some(d) => {
-                    let lower = d.to_ascii_lowercase();
-                    if lower.starts_with("now()") || lower.starts_with("current_timestamp") {
-                        (
-                            Some("CURRENT_TIMESTAMP".to_string()),
-                            "DEFAULT_GENERATED".to_string(),
-                        )
-                    } else {
-                        let stripped =
-                            crate::core::rql::column_default::strip_redundant_cast(&d).to_string();
-                        let unquoted = stripped
-                            .strip_prefix('\'')
-                            .and_then(|s| s.strip_suffix('\''))
-                            .map(|s| s.replace("''", "'"))
-                            .unwrap_or(stripped);
-                        (Some(unquoted), String::new())
-                    }
-                }
-                None => (None, String::new()),
-            };
             let key = if primary.contains(&column) {
                 "PRI"
             } else if unique.contains(&column) {
@@ -3466,17 +3517,23 @@ fn described_from(schema: &crate::core::row::schema::TableSchema, rows: Vec<Vec<
                 crate::core::rql::collation::Strength::CaseInsensitive => "utf8mb4_0900_as_ci",
                 crate::core::rql::collation::Strength::CaseAccentInsensitive => "utf8mb4_0900_ai_ci",
             };
-            out.push(Described {
+            let mut described = Described {
                 nullable: get(5).as_deref() == Some("YES") && !primary.contains(&column),
-                name: column,
+                name: shown_spaces(&column).into_owned(),
                 mysql_type,
                 text,
                 collation,
                 key: key.to_string(),
-                default,
-                extra,
+                expression: default_expr,
+                default: None,
+                default_sql: None,
+                extra: if auto { "auto_increment".into() } else { String::new() },
+                on_update: None,
+                comment: String::new(),
                 auto,
-            });
+            };
+            shown::settle(&mut described, table, notes);
+            out.push(described);
         }
         out
     }
@@ -3485,6 +3542,10 @@ fn described_from(schema: &crate::core::row::schema::TableSchema, rows: Vec<Vec<
 impl Session {
 
     fn index_rows(&mut self, table: &str) -> Result<Vec<Vec<Option<String>>>, MyError> {
+        // A system view has no keys.
+        if table.split_once('.').is_some_and(|(schema, _)| super::databases::is_system(schema)) {
+            return Ok(Vec::new());
+        }
         index_rows_of(self.database(), table).ok_or_else(|| {
             MyError::new(1146, "42S02", format!("Table '{}.{}' doesn't exist", self.database_name(), table))
         })
@@ -3499,18 +3560,19 @@ impl Session {
 /// Connector/J, so Liquibase added it a second time (42P16).
 pub(crate) fn index_rows_of(database: &Database, table: &str) -> Option<Vec<Vec<Option<String>>>> {
     {
-        let name = table.to_lowercase();
+        let name = translate::stored_name(table);
+        let shown = |name: &str| Some(shown_spaces(name).into_owned());
         let view = database.schema_view(&name)?;
         let schema = view.schema();
         let mut rows = Vec::new();
         let mut push = |key: &str, non_unique: bool, columns: &[String], kind: &str| {
             for (seq, column) in columns.iter().enumerate() {
                 rows.push(vec![
-                    Some(name.clone()),
+                    shown(&name),
                     Some((non_unique as u8).to_string()),
-                    Some(key.to_string()),
+                    shown(key),
                     Some((seq + 1).to_string()),
-                    Some(column.clone()),
+                    shown(column),
                     Some("A".into()),
                     None,
                     None,
@@ -3579,97 +3641,6 @@ pub(crate) fn index_rows_of(database: &Database, table: &str) -> Option<Vec<Vec<
 }
 
 impl Session {
-
-    async fn create_table_text(&mut self, table: &str) -> Result<String, MyError> {
-        let described = self.describe_table(table).await?;
-        let name = table.to_lowercase();
-        let mut lines: Vec<String> = described
-            .iter()
-            .map(|c| {
-                let mut line = format!("  `{}` {}", c.name, c.mysql_type);
-                // A case-insensitive column says so, so a dump made from
-                // this loads as the same column.
-                if c.text && c.collation != "utf8mb4_bin" {
-                    line.push_str(&format!(" COLLATE {}", c.collation));
-                }
-                if !c.nullable {
-                    line.push_str(" NOT NULL");
-                }
-                if c.auto {
-                    line.push_str(" AUTO_INCREMENT");
-                } else if let Some(d) = &c.default {
-                    if d == "CURRENT_TIMESTAMP" || d.parse::<f64>().is_ok() {
-                        line.push_str(&format!(" DEFAULT {d}"));
-                    } else {
-                        line.push_str(&format!(" DEFAULT '{}'", d.replace('\'', "''")));
-                    }
-                } else if c.nullable {
-                    line.push_str(" DEFAULT NULL");
-                }
-                line
-            })
-            .collect();
-        let rows = self.index_rows(&name)?;
-        let mut keys: Vec<(String, bool, Vec<String>, bool)> = Vec::new();
-        for r in rows {
-            let key = r[2].clone().unwrap_or_default();
-            let non_unique = r[1].as_deref() == Some("1");
-            let column = r[4].clone().unwrap_or_default();
-            let fulltext = r[10].as_deref() == Some("FULLTEXT");
-            match keys.iter_mut().find(|k| k.0 == key) {
-                Some(k) => k.2.push(column),
-                None => keys.push((key, non_unique, vec![column], fulltext)),
-            }
-        }
-        for (key, non_unique, columns, fulltext) in keys {
-            let cols = columns
-                .iter()
-                .map(|c| format!("`{c}`"))
-                .collect::<Vec<_>>()
-                .join(",");
-            lines.push(if key == "PRIMARY" {
-                format!("  PRIMARY KEY ({cols})")
-            } else if fulltext {
-                format!("  FULLTEXT KEY `{key}` ({cols})")
-            } else if non_unique {
-                format!("  KEY `{key}` ({cols})")
-            } else {
-                format!("  UNIQUE KEY `{key}` ({cols})")
-            });
-        }
-        if let Some(view) = self.database().schema_view(&name) {
-            use crate::core::rql::foreign_key::ReferentialAction as A;
-            let action = |a: &A| match a {
-                A::NoAction => None,
-                A::Restrict => Some("RESTRICT"),
-                A::Cascade => Some("CASCADE"),
-                A::SetNull => Some("SET NULL"),
-                A::SetDefault => Some("SET DEFAULT"),
-            };
-            for fk in view.schema().foreign_keys.iter().filter(|f| !f.is_deleted) {
-                let list = |columns: &[String]| columns.iter().map(|c| format!("`{c}`")).collect::<Vec<_>>().join(", ");
-                let mut line = format!(
-                    "  CONSTRAINT `{}` FOREIGN KEY ({}) REFERENCES `{}` ({})",
-                    fk.name,
-                    list(&fk.columns),
-                    fk.parent_table,
-                    list(&fk.parent_columns)
-                );
-                if let Some(a) = action(&fk.on_delete) {
-                    line.push_str(&format!(" ON DELETE {a}"));
-                }
-                if let Some(a) = action(&fk.on_update) {
-                    line.push_str(&format!(" ON UPDATE {a}"));
-                }
-                lines.push(line);
-            }
-        }
-        Ok(format!(
-            "CREATE TABLE `{name}` (\n{}\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_bin",
-            lines.join(",\n")
-        ))
-    }
-
     // -----------------------------------------------------------------------
     // Prepared statements
     // -----------------------------------------------------------------------
@@ -3708,6 +3679,7 @@ impl Session {
             sql: sql.to_vec(),
             params,
             id_params: Vec::new(),
+            labels: Default::default(),
             param_oids: Vec::new(),
             engine_sql: None,
             retyped: 0,
@@ -3718,7 +3690,9 @@ impl Session {
         // About another database's tables, or about a database a `?` names:
         // run as text at each execute, in the database it is then about.
         let elsewhere = match self.other_database(&tokens) {
-            Ok(other) => other.is_some() || super::databases::filtered_by_parameter(&tokens),
+            Ok(other) => {
+                other.is_some() || super::databases::filtered_by_parameter(&tokens) || reports::answered_here(&tokens)
+            }
             Err(e) => {
                 self.err(&e);
                 return Ok(());
@@ -3736,10 +3710,18 @@ impl Session {
             // `information_schema.columns ... table_name = ?`: its rows are
             // built for the table the value names (`columns_scope`).
             || columns_scope(&tokens) == Some(ColumnsScope::Unbound);
+        // A system view is a list of rows made for the statement: described
+        // on the engine for its columns, and made again at each execute.
+        let lists = tokens.windows(2).any(|w| w[1].is_op(".") && w[0].ident().is_some_and(super::databases::is_system));
         if matches!(action, Action::Data) && !elsewhere {
             self.load_on_update(&tokens).await;
             self.load_names(&tokens).await;
             self.load_columns_view(&tokens).await;
+            if let Err(e) = self.load_system_views(&tokens).await {
+                self.err(&e);
+                return Ok(());
+            }
+            self.labels = reports::labels_of(&tokens);
             // A `*` over a table with declared spellings is spelled out by
             // the translation, which DDL can make stale (a renamed column):
             // translated again at each execute, as MySQL re-prepares.
@@ -3790,12 +3772,21 @@ impl Session {
                     }
                 }
                 match error {
+                    None if lists => {
+                        let b = self.bridge();
+                        b.close(b'S', &name);
+                        b.sync();
+                        self.drain_to_ready().await?;
+                        if forward.kind == Kind::Query {
+                            columns = self.describe_fields(&fields);
+                        }
+                    }
                     None => {
                         prepared.engine_name = Some(name);
                         prepared.engine_sql = Some(forward.statements[0].clone());
                         prepared.param_oids = oids;
                         if forward.kind == Kind::Query {
-                            columns = fields.iter().map(results::column_for).collect();
+                            columns = self.describe_fields(&fields);
                         }
                     }
                     // A statement the engine cannot prepare is run as text
@@ -3839,6 +3830,7 @@ impl Session {
                 results::write_eof(&mut self.io, status, 0);
             }
         }
+        prepared.labels = std::mem::take(&mut self.labels);
         self.statements.insert(id, prepared);
         Ok(())
     }
@@ -3871,7 +3863,9 @@ impl Session {
         }
         self.cursors.remove(&id);
         if cursor && prepared.kind == Kind::Query {
+            self.labels = std::mem::take(&mut prepared.labels);
             let r = self.open_cursor(id, &prepared, values).await;
+            prepared.labels = std::mem::take(&mut self.labels);
             self.statements.insert(id, prepared);
             if let Err(e) = r {
                 self.err(&e);
@@ -3917,8 +3911,10 @@ impl Session {
                     deferred: Vec::new(),
                     system: Vec::new(),
                 };
+                self.labels = std::mem::take(&mut prepared.labels);
                 self.forward(forward, false, Rows::Binary, Some((&name, params)))
                     .await?;
+                prepared.labels = std::mem::take(&mut self.labels);
             }
             _ => {
                 // Run as text with the values in place of the `?`s.
@@ -4370,6 +4366,7 @@ impl Session {
                     .collect();
                 let tokens = self.rename_temp_references(tokens);
                 self.load_columns_view(&tokens).await;
+                self.load_system_views(&tokens).await?;
                 let forward = translate::translate(&prepared.sql, tokens, self, false)?;
                 let sql = forward.statements.last().cloned().unwrap_or_default();
                 let (fields, rows) = self
@@ -4379,7 +4376,7 @@ impl Session {
                 (fields, rows.into_iter().collect())
             }
         };
-        let columns: Vec<MyColumn> = fields.iter().map(results::column_for).collect();
+        let columns: Vec<MyColumn> = self.describe_fields(&fields);
         let schema = self.database_name().to_string();
         let at = self.io.begin();
         put_lenenc_int(self.io.buf(), columns.len() as u64);
@@ -5979,8 +5976,17 @@ struct Described {
     collation: &'static str,
     nullable: bool,
     key: String,
+    /// The engine's default expression.
+    expression: Option<String>,
+    /// The default as a listing shows it.
     default: Option<String>,
+    /// The default as SHOW CREATE TABLE writes it after `DEFAULT`; `None`
+    /// when there is none, or MySQL has no words for it.
+    default_sql: Option<String>,
     extra: String,
+    /// The clock an ON UPDATE sets.
+    on_update: Option<String>,
+    comment: String,
     auto: bool,
 }
 
@@ -5990,7 +5996,13 @@ fn mysql_type_name(
     length: Option<String>,
     precision: Option<String>,
     scale: Option<String>,
+    fraction: Option<String>,
 ) -> (String, bool) {
+    let clock = |name: &str| match fraction.as_deref().and_then(|f| f.parse::<u8>().ok()) {
+        Some(0) => name.to_string(),
+        Some(p @ 1..=6) => format!("{name}({p})"),
+        _ => format!("{name}(6)"),
+    };
     match data_type {
         "smallint" => ("smallint".into(), false),
         "integer" => ("int".into(), false),
@@ -6000,7 +6012,12 @@ fn mysql_type_name(
         "double precision" => ("double".into(), false),
         "numeric" => (
             match (precision, scale) {
-                (Some(p), Some(s)) => format!("decimal({p},{s})"),
+                // MySQL's largest is decimal(65,30).
+                (Some(p), Some(s)) => {
+                    let p = p.parse::<i64>().unwrap_or(65).clamp(1, 65);
+                    let s = s.parse::<i64>().unwrap_or(0).clamp(0, 30).min(p);
+                    format!("decimal({p},{s})")
+                }
                 _ => "decimal(65,30)".into(),
             },
             false,
@@ -6014,13 +6031,19 @@ fn mysql_type_name(
         ),
         "text" => ("text".into(), true),
         "date" => ("date".into(), false),
-        "timestamp without time zone" => ("datetime(6)".into(), false),
-        "timestamp with time zone" => ("timestamp(6)".into(), false),
-        "time without time zone" | "time with time zone" => ("time(6)".into(), false),
+        "timestamp without time zone" => (clock("datetime"), false),
+        "timestamp with time zone" => (clock("timestamp"), false),
+        "time without time zone" | "time with time zone" => (clock("time"), false),
         "bytea" => ("longblob".into(), false),
         "json" | "jsonb" => ("json".into(), false),
         "uuid" => ("char(36)".into(), true),
-        other => (other.to_string(), true),
+        // The engine's own types: the nearest MySQL has, so that what SHOW
+        // CREATE TABLE prints is a statement MySQL reads.
+        "oid" => ("bigint".into(), false),
+        "name" | "interval" => ("varchar(64)".into(), true),
+        "inet" | "cidr" => ("varchar(43)".into(), true),
+        "macaddr" => ("varchar(23)".into(), true),
+        _ => ("text".into(), true),
     }
 }
 

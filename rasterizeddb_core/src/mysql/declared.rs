@@ -332,6 +332,10 @@ pub(crate) fn mysql_expression(text: &str) -> Option<String> {
             Tok::Op(o) if ["(", ")", ",", ".", "=", "<", ">", "<=", ">=", "<>", "!=", "+", "-", "*", "/", "%"].contains(&o.as_str()) => {
                 out.push_str(o)
             }
+            // `E'…'`: escapes MySQL reads in every string.
+            Tok::Word(w) if w.eq_ignore_ascii_case("E") && tokens.get(k + 1).is_some_and(|s| !s.space && matches!(s.tok, Tok::Str(_))) => {
+                return None;
+            }
             Tok::Word(w) => {
                 let call = tokens.get(k + 1).is_some_and(|p| p.is_op("("));
                 let upper = w.to_ascii_uppercase();
@@ -349,6 +353,176 @@ pub(crate) fn mysql_expression(text: &str) -> Option<String> {
                     out.push_str(w);
                 }
             }
+            _ => return None,
+        }
+        k += 1;
+    }
+    Some(out)
+}
+
+/// Functions of the engine's that MySQL has not, or has with other meanings
+/// or arguments.
+const ENGINE_FUNCTIONS: &[&str] = &[
+    "STRING_AGG", "ARRAY_AGG", "TO_CHAR", "TO_TIMESTAMP", "TO_DATE", "TO_NUMBER", "DATE_TRUNC", "DATE_PART", "GENERATE_SERIES", "ENCODE",
+    "DECODE", "CONVERT_TO", "CONVERT_FROM", "STRPOS", "CHR", "TO_HEX", "SPLIT_PART", "INITCAP", "UNNEST", "RDB_MYSQL_NUMBER", "DIV", "AGE",
+    "JSONB_BUILD_OBJECT", "JSONB_BUILD_ARRAY", "JSON_BUILD_OBJECT", "JSON_BUILD_ARRAY", "JSON_AGG", "JSONB_AGG", "BOOL_AND", "BOOL_OR",
+];
+
+/// The type after a `::`, from `i`, as a CAST's in MySQL, and the index
+/// after it.
+fn cast_target(tokens: &[Token], i: usize) -> Option<(String, usize)> {
+    let name = tokens.get(i)?.ident()?.to_ascii_lowercase();
+    let mut end = i + 1;
+    if (name == "double" && tokens.get(end).is_some_and(|t| t.is_word("PRECISION")))
+        || (name == "character" && tokens.get(end).is_some_and(|t| t.is_word("VARYING")))
+    {
+        end += 1;
+    }
+    let mut arguments = String::new();
+    if tokens.get(end).is_some_and(|t| t.is_op("(")) {
+        let close = matching_paren(tokens, end)?;
+        let numbers: Option<Vec<String>> = split_commas(&tokens[end + 1..close])
+            .iter()
+            .map(|p| match p.as_slice() {
+                [Token { tok: Tok::Num(n), .. }] => Some(n.clone()),
+                _ => None,
+            })
+            .collect();
+        arguments = format!("({})", numbers?.join(","));
+        end = close + 1;
+    }
+    if tokens.get(end).is_some_and(|t| t.is_op("[") || t.is_word("WITH") || t.is_word("WITHOUT")) {
+        return None;
+    }
+    let target = match name.as_str() {
+        "text" | "varchar" | "character" | "bpchar" => format!("CHAR{arguments}"),
+        "int" | "integer" | "int2" | "int4" | "int8" | "smallint" | "bigint" => "SIGNED".into(),
+        "numeric" | "decimal" if arguments.is_empty() => "DECIMAL(65,30)".into(),
+        "numeric" | "decimal" => format!("DECIMAL{arguments}"),
+        "real" | "float4" => "FLOAT".into(),
+        "double" | "float8" => "DOUBLE".into(),
+        "date" => "DATE".into(),
+        "timestamp" | "timestamptz" => "DATETIME(6)".into(),
+        "time" => "TIME(6)".into(),
+        "json" | "jsonb" => "JSON".into(),
+        "bytea" => "BINARY".into(),
+        _ => return None,
+    };
+    Some((target, end))
+}
+
+/// A view's stored query in MySQL's words, or `None` when it has something
+/// MySQL has no form of.
+pub(crate) fn mysql_query(text: &str) -> Option<String> {
+    let mode = super::lex::Mode { ansi_quotes: true, pipes_as_concat: false, no_backslash_escapes: true };
+    let tokens = super::lex::lex(text.as_bytes(), mode).ok()?;
+    // The engine's operators that this lexer reads as two.
+    let mut joined: Vec<Token> = Vec::with_capacity(tokens.len());
+    for t in tokens {
+        if !t.space
+            && let Some(last) = joined.last_mut()
+        {
+            let pair = match (&last.tok, &t.tok) {
+                (Tok::Op(a), Tok::Op(b)) if a == ":" && b == ":" => Some("::"),
+                (Tok::Op(a), Tok::Op(b)) if a == "!" && b == "~" => Some("!~"),
+                _ => None,
+            };
+            if let Some(pair) = pair {
+                last.tok = Tok::Op(pair.to_string());
+                continue;
+            }
+        }
+        joined.push(t);
+    }
+    let mut out = String::new();
+    for t in query_words(&joined)? {
+        if t.space && !out.is_empty() {
+            out.push(' ');
+        }
+        match &t.tok {
+            Tok::Quoted(name) => out.push_str(&mysql_name(name)),
+            Tok::Str(s) => out.push_str(&mysql_string(&String::from_utf8_lossy(s))),
+            Tok::Word(w) | Tok::Num(w) | Tok::Op(w) | Tok::Raw(w) => out.push_str(w),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn query_words(tokens: &[Token]) -> Option<Vec<Token>> {
+    let mut out: Vec<Token> = Vec::with_capacity(tokens.len());
+    let glued = |t: Token| Token { space: false, ..t };
+    let mut k = 0;
+    while k < tokens.len() {
+        let t = &tokens[k];
+        match &t.tok {
+            Tok::Op(o) if o == "::" => {
+                let start = super::translate::operand_start(&out, out.len())?;
+                let mut value: Vec<Token> = out.drain(start..).collect();
+                let (target, end) = cast_target(tokens, k + 1)?;
+                let first = value.first_mut()?;
+                let mut call = Token::word("CAST");
+                call.space = std::mem::replace(&mut first.space, false);
+                out.push(call);
+                out.push(glued(Token::op("(")));
+                out.extend(value);
+                out.push(Token::raw(format!("AS {target}")));
+                out.push(glued(Token::op(")")));
+                k = end;
+                continue;
+            }
+            // Concatenation, which MySQL reads as OR.
+            Tok::Op(o) if o == "||" => {
+                let start = super::translate::operand_start(&out, out.len())?;
+                let mut left: Vec<Token> = out.drain(start..).collect();
+                let mut end = super::translate::operand_end(tokens, k + 1)?;
+                while tokens.get(end + 1).is_some_and(|t| t.is_op("::")) {
+                    end = cast_target(tokens, end + 2)?.1 - 1;
+                }
+                let right = query_words(&tokens[k + 1..=end])?;
+                let first = left.first_mut()?;
+                let mut call = Token::word("CONCAT");
+                call.space = std::mem::replace(&mut first.space, false);
+                out.push(call);
+                out.push(glued(Token::op("(")));
+                out.extend(left);
+                out.push(glued(Token::op(",")));
+                out.extend(right);
+                out.push(glued(Token::op(")")));
+                k = end + 1;
+                continue;
+            }
+            // `~*`: without case, whatever the collation.
+            Tok::Op(o) if o.ends_with('~') && tokens.get(k + 1).is_some_and(|n| !n.space && n.is_op("*")) => return None,
+            Tok::Op(o) if o == "~" => out.push(Token::word("REGEXP")),
+            Tok::Op(o) if o == "!~" => out.push(Token::raw("NOT REGEXP")),
+            Tok::Op(o)
+                if ["(", ")", ",", ".", "=", "<", ">", "<=", ">=", "<>", "!=", "+", "-", "*", "/", "%"].contains(&o.as_str()) =>
+            {
+                out.push(t.clone())
+            }
+            Tok::Word(w) => {
+                let next = |at: usize| tokens.get(k + at);
+                if w.eq_ignore_ascii_case("NULLS") {
+                    // MySQL's own order: first ascending, last descending.
+                    let descending = out.last().is_some_and(|p| p.is_word("DESC"));
+                    if !next(1)?.is_word(if descending { "LAST" } else { "FIRST" }) {
+                        return None;
+                    }
+                    k += 2;
+                    continue;
+                }
+                let foreign = ["ILIKE", "SIMILAR", "ARRAY", "FULL", "FILTER", "COLLATE"].iter().any(|f| w.eq_ignore_ascii_case(f))
+                    || (w.eq_ignore_ascii_case("DISTINCT")
+                        && next(1).is_some_and(|n| n.is_word("FROM") || n.is_word("ON")))
+                    || (w.eq_ignore_ascii_case("E") && next(1).is_some_and(|s| !s.space && matches!(s.tok, Tok::Str(_))));
+                let call = next(1).is_some_and(|p| p.is_op("("));
+                if foreign || (call && ENGINE_FUNCTIONS.iter().any(|f| w.eq_ignore_ascii_case(f))) {
+                    return None;
+                }
+                out.push(t.clone());
+            }
+            Tok::Quoted(_) | Tok::Str(_) | Tok::Num(_) => out.push(t.clone()),
             _ => return None,
         }
         k += 1;
@@ -424,6 +598,23 @@ mod tests {
         assert_eq!(mysql_expression("(a)::text = 'x'"), None);
         assert_eq!(mysql_expression("a ~ '^x'"), None);
         assert_eq!(mysql_expression("my_function(a)"), None);
+    }
+
+    /// Mutations: `||` kept (OR in MySQL), a cast kept as `::`, an aggregate
+    /// of the engine's passed through.
+    #[test]
+    fn a_views_query_is_mysqls_or_none() {
+        for (stored, shown) in [
+            ("SELECT id, \"N x\" FROM c", Some("SELECT id, `N x` FROM c")),
+            ("SELECT a || 'x' || b AS s FROM t", Some("SELECT CONCAT(CONCAT(a, 'x'), b) AS s FROM t")),
+            ("SELECT (a + 1)::text FROM t", Some("SELECT CAST((a + 1) AS CHAR) FROM t")),
+            ("SELECT t.a::bigint FROM t ORDER BY a NULLS FIRST", Some("SELECT CAST(t.a AS SIGNED) FROM t ORDER BY a")),
+            ("SELECT string_agg(a, ',') FROM t", None),
+            ("SELECT a FROM t ORDER BY a NULLS LAST", None),
+            ("SELECT a::int[] FROM t", None),
+        ] {
+            assert_eq!(mysql_query(stored).as_deref(), shown, "{stored}");
+        }
     }
 
     #[test]

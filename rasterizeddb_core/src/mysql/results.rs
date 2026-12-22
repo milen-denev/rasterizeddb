@@ -48,6 +48,11 @@ pub(crate) const T_STRING: u8 = 254;
 pub(crate) const T_GEOMETRY: u8 = 255;
 
 // Column flags.
+pub(crate) const F_NOT_NULL: u16 = 1;
+pub(crate) const F_PRI_KEY: u16 = 2;
+pub(crate) const F_UNIQUE_KEY: u16 = 4;
+pub(crate) const F_MULTIPLE_KEY: u16 = 8;
+pub(crate) const F_AUTO_INCREMENT: u16 = 512;
 const F_BLOB: u16 = 16;
 const F_BINARY: u16 = 128;
 const F_TIMESTAMP: u16 = 1024;
@@ -77,10 +82,22 @@ pub(crate) enum Conv {
     When,
 }
 
+/// The table and the column a result column is of.
+#[derive(Debug)]
+pub(crate) struct Origin {
+    pub(crate) table: String,
+    pub(crate) column: String,
+    /// What the column's keys and NOT NULL say of it (`F_PRI_KEY`, …).
+    pub(crate) flags: u16,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct MyColumn {
     pub(crate) name: String,
-    pub(crate) table: String,
+    /// `None` for an expression: a client may only write back a column.
+    pub(crate) origin: Option<std::sync::Arc<Origin>>,
+    /// The table's alias in the statement.
+    pub(crate) label: Option<String>,
     pub(crate) type_code: u8,
     pub(crate) charset: u16,
     pub(crate) length: u32,
@@ -94,7 +111,8 @@ impl MyColumn {
     pub(crate) fn text(name: &str) -> Self {
         MyColumn {
             name: name.to_string(),
-            table: String::new(),
+            origin: None,
+            label: None,
             type_code: T_VAR_STRING,
             charset: CHARSET_UTF8MB4_BIN,
             length: 256,
@@ -108,7 +126,8 @@ impl MyColumn {
     pub(crate) fn int(name: &str) -> Self {
         MyColumn {
             name: name.to_string(),
-            table: String::new(),
+            origin: None,
+            label: None,
             type_code: T_LONGLONG,
             charset: CHARSET_BINARY,
             length: 21,
@@ -213,7 +232,8 @@ pub(crate) fn column_for(field: &PgField) -> MyColumn {
     };
     MyColumn {
         name: field.name.clone(),
-        table: String::new(),
+        origin: None,
+        label: None,
         type_code,
         charset,
         length,
@@ -229,10 +249,14 @@ pub(crate) fn write_column(io: &mut Packets, schema: &str, column: &MyColumn) {
     let out = io.buf();
     put_lenenc_str(out, b"def");
     put_lenenc_str(out, schema.as_bytes());
-    put_lenenc_str(out, column.table.as_bytes());
-    put_lenenc_str(out, column.table.as_bytes());
+    let (table, original) = match &column.origin {
+        Some(o) => (o.table.as_str(), o.column.as_str()),
+        None => ("", ""),
+    };
+    put_lenenc_str(out, column.label.as_deref().unwrap_or(table).as_bytes());
+    put_lenenc_str(out, table.as_bytes());
     put_lenenc_str(out, column.name.as_bytes());
-    put_lenenc_str(out, column.name.as_bytes());
+    put_lenenc_str(out, original.as_bytes());
     out.push(0x0c);
     out.extend_from_slice(&column.charset.to_le_bytes());
     out.extend_from_slice(&column.length.to_le_bytes());

@@ -36,7 +36,7 @@ impl Scope<'_> {
         }
         let relations = self.relations.get_or_init(|| super::translate::statement_relations(self.tokens, self.env));
         let found = |table: &str, column: &str, to: usize| -> Option<Column> {
-            let view = self.env.database().schema_view(table)?;
+            let view = self.env.database().schema_view(&super::translate::stored_key(table))?;
             let schema = view.schema();
             let f = schema.fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(column))?;
             Some(Column {
@@ -145,7 +145,7 @@ pub(super) fn typed_expressions(tokens: Vec<Token>, env: &dyn Env) -> Vec<Token>
     let words = tokens.iter().enumerate().any(|(i, t)| match &t.tok {
         Tok::Word(w) => {
             let is = |word: &&str| w.eq_ignore_ascii_case(word);
-            ["LIKE", "REGEXP", "RLIKE"].iter().any(is) || (call(i) && (["HEX", "LEFT", "RIGHT"].iter().any(is) || VALUE_CALLS.iter().any(is)))
+            ["LIKE", "REGEXP", "RLIKE"].iter().any(is) || (call(i) && (["HEX", "LEFT", "RIGHT", "TO_BASE64"].iter().any(is) || VALUE_CALLS.iter().any(is)))
         }
         _ => false,
     });
@@ -233,6 +233,20 @@ pub(super) fn typed_expressions(tokens: Vec<Token>, env: &dyn Env) -> Vec<Token>
                             }
                             _ => {}
                         }
+                    }
+                }
+                // The bytes of a BLOB, not the text `\x…` of them.
+                "TO_BASE64" | "SHA2" if scope.column(i + 2).is_some_and(|c| c.ty == DbType::BYTEA) => {
+                    let Some(c) = scope.column(i + 2) else { continue };
+                    let name = scope.text(&c);
+                    let bits = tokens.get(c.to + 1).map(|t| &t.tok);
+                    match (upper.as_str(), bits) {
+                        ("TO_BASE64", _) if c.to == close => edits.push(replaced(i, close + 1, format!("encode({name}, 'base64')"))),
+                        ("SHA2", Some(Tok::Num(n))) if c.to + 2 == close && ["0", "224", "256", "384", "512"].contains(&n.as_str()) => {
+                            let bits = if n == "0" { "256" } else { n.as_str() };
+                            edits.push(replaced(i, close + 1, format!("encode(sha{bits}({name}), 'hex')")))
+                        }
+                        _ => {}
                     }
                 }
                 "LEFT" | "RIGHT" => {
