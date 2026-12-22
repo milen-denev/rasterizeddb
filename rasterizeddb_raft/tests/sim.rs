@@ -91,14 +91,18 @@ struct Leases {
     forget_on_restart: bool,
     /// Nodes are held up now and then: this many steps in a thousand.
     hold_ups: u64,
+    /// Each for up to this many steps.
+    hold_steps: u64,
     /// Nodes crash and are back at once, while what they promised still
     /// counts: this many steps in a thousand.
     restarts: u64,
+    /// True time per step (and tick), in milliseconds.
+    step_ms: u64,
 }
 
 impl Default for Leases {
     fn default() -> Self {
-        Leases { timing: LeaseTiming::default(), drift_permille: 50, forget_on_restart: false, hold_ups: 10, restarts: 5 }
+        Leases { timing: LeaseTiming::default(), drift_permille: 50, forget_on_restart: false, hold_ups: 10, hold_steps: 20, restarts: 5, step_ms: STEP_MS }
     }
 }
 
@@ -227,7 +231,7 @@ impl Sim {
     /// What `id`'s clock reads now.
     fn clock(&self, id: NodeId) -> u64 {
         let n = &self.nodes[&id];
-        n.clock_start + self.step * STEP_MS * n.clock_rate / 1_000
+        n.clock_start + self.step * self.leases.step_ms * n.clock_rate / 1_000
     }
 
     /// Reads `id`'s published lease as a session's thread does, whatever
@@ -436,8 +440,15 @@ impl Sim {
         }
     }
 
+    /// The leader of the latest term: one held up or cut off still takes
+    /// itself for the leader of an earlier one, and commands sent to it
+    /// alone kept the group from committing anything it could miss.
     fn leader(&self) -> Option<NodeId> {
-        self.nodes.iter().find(|(_, n)| n.raft.as_ref().is_some_and(|r| r.role() == Role::Leader)).map(|(i, _)| *i)
+        self.nodes
+            .iter()
+            .filter_map(|(i, n)| n.raft.as_ref().filter(|r| r.role() == Role::Leader).map(|r| (r.term(), *i)))
+            .max()
+            .map(|(_, i)| i)
     }
 
     /// One step: ticks, deliveries, faults, a proposal now and then.
@@ -547,9 +558,9 @@ impl Sim {
                         let _ = self.nodes.get_mut(&l).unwrap().raft.as_mut().unwrap().transfer_leader(pick);
                     }
                 }
-                // Its loop is held up, for up to two seconds.
+                // Its loop is held up.
                 n if (100..100 + self.leases.hold_ups).contains(&n) => {
-                    let until = self.step + 1 + self.rng.below(20);
+                    let until = self.step + 1 + self.rng.below(self.leases.hold_steps);
                     self.nodes.get_mut(&pick).unwrap().held_until = until;
                 }
                 n if (300..300 + self.leases.restarts).contains(&n) && self.nodes[&pick].raft.is_some() => {
@@ -724,13 +735,19 @@ fn stale_reads(leases: Leases, seeds: std::ops::Range<u64>) -> u64 {
 #[test]
 fn raft_sim_notices_broken_leases() {
     let hold = LeaseTiming { hold_ms: MAX_LEASE_HOLD_MS, drift_permille: 0 };
-    // Held up often: a leader that takes its ticks steps down by itself.
-    let sound = Leases { timing: hold, drift_permille: 0, hold_ups: 60, restarts: 30, ..Default::default() };
+    // Held up often, since a leader that takes its ticks steps down by
+    // itself, and for long: the others must outlast their promises, elect
+    // one of them and commit a command before it is back.
+    let sound = Leases { timing: hold, drift_permille: 0, hold_ups: 60, hold_steps: 60, restarts: 30, ..Default::default() };
     assert_eq!(stale_reads(sound, 7_000..7_300), 0, "a sound lease served a stale read");
     let drift = Leases { drift_permille: 900, ..sound };
     assert!(stale_reads(drift, 7_000..7_300) > 0, "clocks far beyond the bound went unnoticed");
+    // Promises that last many steps, so an election fits in what is left of
+    // them.
+    let sound = Leases { step_ms: 20, ..sound };
+    assert_eq!(stale_reads(sound, 8_000..8_300), 0, "a sound lease served a stale read");
     let forget = Leases { forget_on_restart: true, ..sound };
-    assert!(stale_reads(forget, 7_000..8_500) > 0, "restarts that forget promises went unnoticed");
+    assert!(stale_reads(forget, 8_000..8_300) > 0, "restarts that forget promises went unnoticed");
 }
 
 /// A leader that sent `TimeoutNow` has no lease for the rest of its term,
