@@ -91,6 +91,14 @@ async fn every_page_draws() {
         {
             send(&mut studio, Message::SelectTable(table)).await;
         }
+        // The dashboard before it has a line to draw.
+        send(&mut studio, Message::SelectTab(Tab::Dashboard)).await;
+        draw(&studio, &format!("{prefix}-first-dashboard"));
+        for _ in 0..8 {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            send(&mut studio, Message::SelectTab(Tab::Overview)).await;
+            send(&mut studio, Message::Tick).await;
+        }
         for tab in Tab::shown(flavor) {
             send(&mut studio, Message::SelectTab(tab)).await;
             draw(&studio, &format!("{prefix}-{}", tab.label().to_lowercase().replace(' ', "-")));
@@ -98,6 +106,7 @@ async fn every_page_draws() {
         editor(&mut studio, prefix).await;
         if flavor == Flavor::Rasterized {
             analytics_pages(&mut studio).await;
+            opened(&mut studio).await;
         }
         dialogs(&mut studio, prefix, flavor).await;
         moments(&mut studio, prefix).await;
@@ -119,13 +128,17 @@ async fn moments(studio: &mut Studio, prefix: &str) {
         send(studio, Message::BeginInsert).await;
         send(studio, Message::InsertValue(0, "1".into())).await;
         send(studio, Message::InsertValue(1, "Ada".into())).await;
+        let joined = studio.columns.iter().position(|c| c.name == "joined").expect("customers.joined");
+        send(studio, Message::InsertValue(joined, "2026-12-01 09:00:00+00".into())).await;
         send(studio, Message::CommitInsert).await;
         assert!(studio.row_error.is_some(), "a second customer 1 is refused: {:?}", studio.status);
         draw(studio, &format!("{prefix}-rows-insert-refused"));
         send(studio, Message::CancelInsert).await;
+        assert!(!matches!(studio.status, rdb_studio::app::Status::Failed(_)), "{:?}", studio.status);
         small(studio, &format!("{prefix}-rows-small")).await;
 
         send(studio, Message::SelectTab(Tab::Tables)).await;
+        draw(studio, &format!("{prefix}-tables-customers"));
         small(studio, &format!("{prefix}-tables-small")).await;
     }
 
@@ -248,6 +261,28 @@ async fn analytics_pages(studio: &mut Studio) {
     send(studio, Message::Analytics(Msg::ExportTo("archive_log".into(), true, Some(to)))).await;
     draw(studio, "rdb-dialog-drain");
     send(studio, Message::ModalCancel).await;
+}
+
+/// A topic read, a key open and a role managed, where the server has one.
+async fn opened(studio: &mut Studio) {
+    send(studio, Message::SelectTab(Tab::Broker)).await;
+    let topic = studio.broker.as_ref().and_then(|b| b.topics.iter().find(|t| t.messages > 0)).map(|t| t.name.clone());
+    if let Some(topic) = topic {
+        send(studio, Message::BrokerRead(topic)).await;
+        assert!(studio.broker_browse.is_some(), "{:?}", studio.status);
+        draw(studio, "rdb-opened-topic");
+    }
+    send(studio, Message::SelectTab(Tab::Keys)).await;
+    if let Some(key) = studio.kv.keys.iter().find(|k| k.contains(':')).or(studio.kv.keys.first()).cloned() {
+        send(studio, Message::KvSelect(key)).await;
+        assert!(studio.kv.selected.is_some(), "{:?}", studio.status);
+        draw(studio, "rdb-opened-key");
+    }
+    send(studio, Message::SelectTab(Tab::Roles)).await;
+    if let Some(role) = studio.roles.iter().find(|r| !r.superuser).map(|r| r.name.clone()) {
+        send(studio, Message::RoleManage(Some(role))).await;
+        draw(studio, "rdb-opened-role");
+    }
 }
 
 async fn dialogs(studio: &mut Studio, prefix: &str, flavor: Flavor) {

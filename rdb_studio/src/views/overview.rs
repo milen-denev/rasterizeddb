@@ -24,14 +24,15 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
             .unwrap_or_else(|| "—".to_string())
     };
 
+    let tile = |label, value, note| super::tile_of(label, value, note, 26.0);
     let headline = row![
-        super::tile("TABLES", figure("tables"), None),
-        super::tile("ROW SLOTS", figure("row_slots"), Some("upper bound on live rows".into())),
-        super::tile("TOTAL SIZE", figure("total_bytes"), None),
-        super::tile("DATA", figure("data_bytes"), None),
-        super::tile("ROW POINTERS", figure("pointer_bytes"), Some("where each row version is".into())),
-        super::tile("INDEX", figure("index_bytes"), None),
-        super::tile(
+        tile("TABLES", figure("tables"), None),
+        tile("ROW SLOTS", figure("row_slots"), Some("upper bound on live rows".into())),
+        tile("TOTAL SIZE", figure("total_bytes"), None),
+        tile("DATA", figure("data_bytes"), None),
+        tile("ROW POINTERS", figure("pointer_bytes"), Some("where each row version is".into())),
+        tile("INDEX", figure("index_bytes"), None),
+        tile(
             "RECLAIMABLE",
             figure("reclaimable_bytes"),
             Some("a VACUUM would return this".into()),

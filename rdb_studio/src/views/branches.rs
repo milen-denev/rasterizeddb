@@ -170,7 +170,7 @@ fn branches<'a>(studio: &'a Studio, snapshot: &'a BranchesSnapshot) -> Element<'
     // any window narrower than the whole grid.
     let columns = vec![
         super::GridColumn::new("branch", "BRANCH", 140.0),
-        super::GridColumn::new("actions", "", 330.0).unsortable(),
+        super::GridColumn::new("actions", "CHANGE", 330.0).unsortable(),
         super::GridColumn::new("parent", "PARENT", 110.0),
         super::GridColumn::new("point", "POINT", 140.0),
         super::GridColumn::new("method", "METHOD", 70.0),

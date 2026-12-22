@@ -79,20 +79,20 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     .align_y(Center);
 
     let mut columns = vec![
-        GridColumn::new("pid", "PID", 84.0),
-        GridColumn::new("role", "ROLE", 120.0),
-        GridColumn::new("database", "DATABASE", 120.0),
-        GridColumn::new("client", "CLIENT", 150.0),
-        GridColumn::new("application", "APPLICATION", 150.0),
-        GridColumn::new("protocol", "PROTOCOL", 90.0),
-        GridColumn::new("state", "STATE", 150.0),
-        GridColumn::new("statement_ms", "STATEMENT", 100.0).right(),
-        GridColumn::new("transaction_ms", "TRANSACTION", 110.0).right(),
-        GridColumn::new("connected_ms", "CONNECTED", 110.0).right(),
-        GridColumn::new("statement", "RUNNING, OR RAN LAST", 460.0),
+        GridColumn::new("pid", "PID", 64.0),
+        GridColumn::new("role", "ROLE", 120.0).flex(80.0),
+        GridColumn::new("database", "DATABASE", 120.0).flex(80.0),
+        GridColumn::new("client", "CLIENT", 150.0).flex(110.0),
+        GridColumn::new("application", "APPLICATION", 150.0).flex(90.0),
+        GridColumn::new("protocol", "PROTOCOL", 70.0),
+        GridColumn::new("state", "STATE", 150.0).flex(80.0),
+        GridColumn::new("statement_ms", "STATEMENT", 90.0).right(),
+        GridColumn::new("transaction_ms", "TRANSACTION", 100.0).right(),
+        GridColumn::new("connected_ms", "CONNECTED", 86.0).right(),
+        GridColumn::new("statement", "RUNNING, OR RAN LAST", 460.0).flex(150.0),
     ];
     if studio.flavor() == Flavor::Postgres {
-        columns.insert(10, GridColumn::new("waiting", "WAITS FOR", 160.0));
+        columns.insert(10, GridColumn::new("waiting", "WAITS FOR", 160.0).flex(90.0));
     }
     let picked = page.picked.as_deref();
     let rows = shown
@@ -176,6 +176,12 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         );
     }
 
+    // As tall as what it says, up to a point: the sessions have the rest.
+    let lock_height = match (&snapshot.locks_error, snapshot.locks.len()) {
+        (Some(_), _) => 130.0,
+        (None, 0) => 84.0,
+        (None, rows) => (54.0 + 25.0 + super::BAR + super::ROW_HEIGHT * rows as f32).min(280.0),
+    };
     let lock_rows = snapshot
         .locks
         .iter()
@@ -227,13 +233,13 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         (true, false) => format!("LOCKS · {}", count(snapshot.locks.len() as u64)),
     };
     column![
-        container(framed("SESSIONS", None, top.into())).height(Length::FillPortion(3)),
+        container(framed("SESSIONS", None, top.into())).height(Fill),
         container(framed(
             title,
             Some(text(note).size(10).color(theme::TEXT_FAINT).into()),
             locks
         ))
-        .height(Length::FillPortion(2)),
+        .height(Length::Fixed(lock_height)),
     ]
     .spacing(10)
     .into()

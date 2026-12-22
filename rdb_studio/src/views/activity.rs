@@ -81,7 +81,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         return framed("ACTIVITY", Some(reload_button()), unsupported(flavor));
     }
 
-    let (records, statements) = snapshot.shown(studio.activity_own);
+    let (records, _) = snapshot.shown(studio.activity_own);
     let hidden = snapshot.recent.len() - records.len();
     let own = super::toggle(
         &if hidden > 0 {
@@ -92,14 +92,20 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
         studio.activity_own,
         Message::ShowOwnStatements,
     );
-    let body = column![
-        summary(&records, &statements, flavor),
-        recent(studio, snapshot.recent_supported, records, flavor),
-        shapes(studio, snapshot.shapes_supported, statements, flavor),
-    ]
-    .spacing(10);
+    let body = iced::widget::responsive(move |size| {
+        // The page's own bar is beside the lists, not over them.
+        let room = size.width - 20.0;
+        let (records, statements) = snapshot.shown(studio.activity_own);
+        let body = column![
+            summary(&records, &statements, flavor),
+            recent(studio, snapshot.recent_supported, records, flavor, room),
+            shapes(studio, snapshot.shapes_supported, statements, flavor, room),
+        ]
+        .spacing(10);
+        scrollable(body).spacing(8).height(Fill).style(theme::scroller).into()
+    });
 
-    let mut page = column![scrollable(body).spacing(8).height(Fill).style(theme::scroller)].spacing(8);
+    let mut page = column![body].spacing(8);
     if let Some(statement) = &studio.activity_picked {
         page = page.push(picked(statement));
     }
@@ -223,8 +229,10 @@ fn summary(
         ),
     };
 
+    // Room for two lines, which the longest of the notes needs.
+    let tile = |label, value, note| super::tile_of(label, value, note, 26.0);
     row![
-        super::tile(
+        tile(
             match flavor {
                 Flavor::Rasterized => "STATEMENTS",
                 Flavor::Postgres => "RUNNING",
@@ -238,10 +246,10 @@ fn summary(
                 .to_string()
             ),
         ),
-        super::tile("SHAPES", count(shapes.len() as u64), Some("distinct statements".to_string())),
-        super::tile("SLOWEST", slowest.0, slowest.1),
-        super::tile("ROWS SCANNED", read, read_note),
-        super::tile(
+        tile("SHAPES", count(shapes.len() as u64), Some("distinct statements".to_string())),
+        tile("SLOWEST", slowest.0, slowest.1),
+        tile("ROWS SCANNED", read, read_note),
+        tile(
             "FAILED",
             count(failures as u64),
             Some(
@@ -266,6 +274,7 @@ fn recent<'a>(
     supported: bool,
     records: Vec<&'a StatementRecord>,
     flavor: Flavor,
+    room: f32,
 ) -> Element<'a, Message> {
     let mut head = column![section_label(dialect::recent_statements_label(flavor))].spacing(2);
     if let Some(caveat) = dialect::recent_statements_caveat(flavor) {
@@ -329,7 +338,7 @@ fn recent<'a>(
     let columns = keep(vec![
         super::GridColumn::new("started", "STARTED", if day.is_some() { 118.0 } else { 176.0 }),
         super::GridColumn::new("ms", "TIME", 92.0).right(),
-        super::GridColumn::new("statement", "STATEMENT", 620.0),
+        super::GridColumn::new("statement", "STATEMENT", 620.0).flex(220.0),
         super::GridColumn::new("status", "STATUS", 74.0),
         super::GridColumn::new("rows", "ROWS", 84.0).right(),
         super::GridColumn::new("scanned", "SCANNED", 104.0).right(),
@@ -338,7 +347,7 @@ fn recent<'a>(
         super::GridColumn::new("database", "DATABASE", 110.0),
         super::GridColumn::new("user", "USER", 110.0),
     ], &wanted);
-    let widths = super::column_widths(&layout, &columns);
+    let widths = super::fitted_widths(&layout, &columns, room);
     let total = super::grid_total(&widths);
 
     // Newest first as it arrives, which is the order this list is *for*; a
@@ -422,7 +431,7 @@ fn recent<'a>(
     container(
         column![
             head,
-            super::grid_frame(
+            super::grid_in_page(
                 &layout,
                 &widths,
                 super::grid_header(&layout, &columns, &widths),
@@ -462,6 +471,7 @@ fn shapes<'a>(
     supported: bool,
     mut shapes: Vec<&'a StatementShape>,
     flavor: Flavor,
+    room: f32,
 ) -> Element<'a, Message> {
     // The label says what the order actually is. "COSTLIEST FIRST" over a list
     // somebody has re-sorted by calls is a heading that contradicts the grid
@@ -518,7 +528,7 @@ fn shapes<'a>(
     let columns = keep(vec![
         super::GridColumn::new("calls", "CALLS", 84.0).right(),
         super::GridColumn::new("total", "TOTAL", 92.0).right(),
-        super::GridColumn::new("statement", "STATEMENT", 620.0),
+        super::GridColumn::new("statement", "STATEMENT", 620.0).flex(220.0),
         super::GridColumn::new("mean", "MEAN", 92.0).right(),
         super::GridColumn::new("max", "LONGEST", 92.0).right(),
         super::GridColumn::new("rows", "ROWS", 92.0).right(),
@@ -527,9 +537,9 @@ fn shapes<'a>(
         super::GridColumn::new("built_ms", "BUILT IN", 96.0).right(),
         super::GridColumn::new("errors", "ERRORS", 84.0).right(),
         super::GridColumn::new("sqlstate", "SQLSTATE", 84.0),
-        super::GridColumn::new("last_error", "LAST ERROR", 420.0),
+        super::GridColumn::new("last_error", "LAST ERROR", 420.0).flex(160.0),
     ], &wanted);
-    let widths = super::column_widths(&layout, &columns);
+    let widths = super::fitted_widths(&layout, &columns, room);
     let total = super::grid_total(&widths);
 
     super::sort_rows(&layout, &mut shapes, |shape, column| match column {
@@ -600,7 +610,7 @@ fn shapes<'a>(
     container(
         column![
             head,
-            super::grid_frame(
+            super::grid_in_page(
                 &layout,
                 &widths,
                 super::grid_header(&layout, &columns, &widths),

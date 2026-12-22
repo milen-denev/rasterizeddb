@@ -397,7 +397,7 @@ fn panel<'a>(title: &'static str, empty: &'static str, rows: Vec<Element<'a, Mes
 }
 
 fn cells<'a>(values: Vec<(String, f32, bool)>, actions: Element<'a, Message>) -> Element<'a, Message> {
-    let mut line = row![].spacing(4).align_y(iced::alignment::Vertical::Center);
+    let mut line = row![].spacing(12).align_y(iced::alignment::Vertical::Center);
     for (v, w, right) in values {
         line = line.push(
             text(v)
@@ -413,7 +413,7 @@ fn cells<'a>(values: Vec<(String, f32, bool)>, actions: Element<'a, Message>) ->
 }
 
 fn heads<'a>(names: &[(&'static str, f32, bool)]) -> Element<'a, Message> {
-    let mut line = row![].spacing(4);
+    let mut line = row![].spacing(12);
     for (n, w, right) in names {
         line = line.push(
             text(*n)

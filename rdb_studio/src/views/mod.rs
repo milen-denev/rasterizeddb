@@ -1750,6 +1750,7 @@ pub fn framed<'a>(
         text(title.into()).size(11).font(theme::MONO).color(theme::TEXT_DIM),
         Space::new().width(Fill),
     ]
+    .spacing(6)
     .align_y(Center);
     if let Some(trailing) = trailing {
         strip = strip.push(trailing);
@@ -1770,18 +1771,27 @@ pub fn framed<'a>(
 
 /// One figure with its name under it, and the accent rule that ties the row of
 /// them together.
-pub fn tile(
+pub fn tile(label: impl Into<String>, value: String, note: Option<String>) -> Element<'static, Message> {
+    tile_of(label, value, note, Length::Shrink)
+}
+
+/// [`tile`], with its note in a space of `note_height`: the tiles of a row are
+/// as tall as each other whichever of their notes wrap.
+pub fn tile_of(
     label: impl Into<String>,
     value: String,
     note: Option<String>,
+    note_height: impl Into<Length>,
 ) -> Element<'static, Message> {
     let mut inner = column![
         text(value).size(21).font(theme::MONO).color(theme::TEXT),
         text(label.into()).size(10).font(theme::MONO).color(theme::TEXT_DIM),
     ]
     .spacing(3);
-    if let Some(note) = note {
-        inner = inner.push(text(note).size(10).color(theme::TEXT_FAINT));
+    let note_height = note_height.into();
+    if note.is_some() || note_height != Length::Shrink {
+        let note = text(note.unwrap_or_default()).size(10).color(theme::TEXT_FAINT);
+        inner = inner.push(container(note).height(note_height).clip(true));
     }
 
     container(
@@ -1857,6 +1867,9 @@ pub struct GridColumn {
     /// order to put `RESTORE…` in, and a header that responds to a click by
     /// doing nothing is worse than one that does not respond.
     pub sortable: bool,
+    /// How narrow [`fitted_widths`] may make it so that the grid fits its
+    /// pane. `None` for a column that is as wide as its figures.
+    pub least: Option<f32>,
 }
 
 impl GridColumn {
@@ -1865,7 +1878,7 @@ impl GridColumn {
         header: impl Into<String>,
         width: f32,
     ) -> Self {
-        Self { key: key.into(), header: header.into(), width, right: false, sortable: true }
+        Self { key: key.into(), header: header.into(), width, right: false, sortable: true, least: None }
     }
 
     /// A column of figures, which reads down the page only when right-aligned.
@@ -1878,6 +1891,13 @@ impl GridColumn {
     /// nothing can meaningfully be ordered by.
     pub fn unsortable(mut self) -> Self {
         self.sortable = false;
+        self
+    }
+
+    /// A column that gives way when the pane is narrow, down to `least`, and
+    /// takes what is left when it is wide.
+    pub fn flex(mut self, least: f32) -> Self {
+        self.least = Some(least);
         self
     }
 }
@@ -1996,6 +2016,54 @@ pub fn column_widths(layout: &GridLayout<'_>, columns: &[GridColumn]) -> Vec<f32
                 .unwrap_or(column.width)
         })
         .collect()
+}
+
+/// What [`grid_frame`]'s bar covers of the last column, or of the last row.
+pub const BAR: f32 = 10.0;
+
+/// The width a grid of `rows` has for its columns in a pane of `size`.
+pub fn grid_room(size: iced::Size, rows: usize) -> f32 {
+    let scrolls = rows as f32 * ROW_HEIGHT + 25.0 > size.height;
+    size.width - if scrolls { BAR } else { 0.0 }
+}
+
+/// [`column_widths`], fitted to `room`: the flexible columns shrink until the
+/// grid fits, and the widest of them takes what is left over.
+///
+/// When not all of them fit, as many as do fill the pane and the rest start
+/// past its edge, so that no column is cut in half. A width somebody dragged
+/// is theirs and is kept.
+pub fn fitted_widths(layout: &GridLayout<'_>, columns: &[GridColumn], room: f32) -> Vec<f32> {
+    let mut widths = column_widths(layout, columns);
+    let least: Vec<f32> = columns
+        .iter()
+        .zip(&widths)
+        .map(|(column, width)| {
+            let dragged = layout.widths.contains_key(&width_key(&layout.scope, &column.key));
+            column.least.filter(|_| !dragged).map_or(*width, |least| least.min(*width))
+        })
+        .collect();
+    let mut needed = 0.0;
+    let shown = least
+        .iter()
+        .take_while(|width| {
+            needed += **width + GRIP;
+            needed <= room
+        })
+        .count();
+    let flexible = |at: &usize| {
+        columns[*at].least.is_some() && !layout.widths.contains_key(&width_key(&layout.scope, &columns[*at].key))
+    };
+    let spare = room - grid_total(&widths[..shown]);
+    if spare < 0.0 {
+        let give: f32 = (0..shown).map(|at| widths[at] - least[at]).sum();
+        for at in 0..shown {
+            widths[at] += spare * (widths[at] - least[at]) / give;
+        }
+    } else if let Some(widest) = (0..shown).filter(flexible).max_by(|a, b| widths[*a].total_cmp(&widths[*b])) {
+        widths[widest] += spare;
+    }
+    widths
 }
 
 /// How wide the whole grid is, handles included.
@@ -2183,7 +2251,17 @@ pub fn grid_header<'a>(
                 container(Space::new().width(GRIP).height(Length::Fill)).style(theme::grip),
             )
             .interaction(iced::mouse::Interaction::ResizingHorizontally)
-            .on_press(Message::BeginColumnResize(key.clone(), width))
+            .on_press(Message::BeginColumnResize(
+                key.clone(),
+                width,
+                // The others stay where they are while this one is dragged.
+                columns
+                    .iter()
+                    .zip(widths)
+                    .filter(|(other, _)| other.least.is_some() && other.key != column.key)
+                    .map(|(other, width)| (width_key(&layout.scope, &other.key), *width))
+                    .collect(),
+            ))
             .on_double_click(Message::ResetColumnWidth(key)),
         );
     }
@@ -2273,6 +2351,32 @@ pub fn grid_frame<'a>(
         .into()
 }
 
+/// [`grid_frame`] at its own height, for a page that scrolls by itself: the bar
+/// under it has its own room instead of the last row's.
+pub fn grid_in_page<'a>(
+    layout: &GridLayout<'_>,
+    widths: &[f32],
+    header: Element<'a, Message>,
+    body: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let table = scrollable(
+        column![header, rule::horizontal(1).style(theme::hairline), body]
+            .width(Length::Fixed(grid_total(widths))),
+    )
+    .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::default().spacing(2)))
+    .width(Fill)
+    .style(theme::scroller);
+    if !layout.resizing {
+        return table.into();
+    }
+    iced::widget::mouse_area(table)
+        .on_move(|point| Message::ColumnResizeMove(point.x))
+        .on_release(Message::EndColumnResize)
+        .on_exit(Message::EndColumnResize)
+        .interaction(iced::mouse::Interaction::ResizingHorizontally)
+        .into()
+}
+
 /// A row of a [`list_grid`].
 pub struct ListRow {
     /// Each cell's text, its colour, and what it sorts by.
@@ -2313,8 +2417,6 @@ pub fn list_grid<'a>(
         return faint(empty.to_string());
     }
     let layout = GridLayout::new(studio, scope);
-    let widths = column_widths(&layout, &columns);
-    let total = grid_total(&widths);
     sort_rows(&layout, &mut rows, |row, key| {
         columns
             .iter()
@@ -2322,18 +2424,35 @@ pub fn list_grid<'a>(
             .and_then(|at| row.cells.get(at))
             .map_or(SortKey::Empty, |(_, _, key)| key.clone())
     });
+    if !columns.iter().any(|c| c.least.is_some()) {
+        return list_body(&layout, &columns, &column_widths(&layout, &columns), &rows);
+    }
+    iced::widget::responsive(move |size| {
+        let layout = GridLayout::new(studio, scope);
+        list_body(&layout, &columns, &fitted_widths(&layout, &columns, grid_room(size, rows.len())), &rows)
+    })
+    .into()
+}
+
+fn list_body<'a>(
+    layout: &GridLayout<'_>,
+    columns: &[GridColumn],
+    widths: &[f32],
+    rows: &[ListRow],
+) -> Element<'a, Message> {
+    let total = grid_total(widths);
     let mut body = column![].spacing(0);
-    for (index, row) in rows.into_iter().enumerate() {
+    for (index, row) in rows.iter().enumerate() {
         let cells = row
             .cells
-            .into_iter()
+            .iter()
             .enumerate()
             .map(|(at, (value, colour, _))| {
-                grid_cell(elide(&value, 220).into_owned(), columns.get(at).is_some_and(|c| c.right), colour)
+                grid_cell(elide(value, 220).into_owned(), columns.get(at).is_some_and(|c| c.right), *colour)
             })
             .collect();
-        let line = container(grid_row(&widths, cells)).width(Length::Fixed(total)).height(Length::Fixed(ROW_HEIGHT));
-        let line: Element<'a, Message> = match row.press {
+        let line = container(grid_row(widths, cells)).width(Length::Fixed(total)).height(Length::Fixed(ROW_HEIGHT));
+        let line: Element<'a, Message> = match row.press.clone() {
             Some(message) => {
                 button(line).padding(0).style(theme::tree_item(row.active)).on_press(message).into()
             }
@@ -2341,7 +2460,7 @@ pub fn list_grid<'a>(
         };
         body = body.push(grid_stripe(index, line));
     }
-    grid_frame(&layout, &widths, grid_header(&layout, &columns, &widths), body.into())
+    grid_frame(layout, widths, grid_header(layout, columns, widths), body.into())
 }
 
 /// A page before its first answer, or without a server that has it.
@@ -2576,21 +2695,18 @@ pub fn grid_frame_with_total<'a>(
 /// had the same fixed 200-to-280px metric column, which truncates a data
 /// directory path and a long setting name alike. One implementation, and the
 /// columns move.
-/// Returns an element that borrows nothing: every cell owns its text, so a
-/// caller may build the slice on the spot rather than having to keep one alive
-/// for as long as the screen is drawn.
-pub fn metric_grid(
-    studio: &Studio,
-    scope: impl Into<String>,
-    stats: &[Stat],
-) -> Element<'static, Message> {
+pub fn metric_grid<'a>(studio: &'a Studio, scope: String, stats: &'a [Stat]) -> Element<'a, Message> {
+    iced::widget::responsive(move |size| metric_body(studio, &scope, stats, grid_room(size, stats.len()))).into()
+}
+
+fn metric_body<'a>(studio: &'a Studio, scope: &str, stats: &'a [Stat], room: f32) -> Element<'a, Message> {
     let layout = GridLayout::new(studio, scope);
     let specs = vec![
-        GridColumn::new("metric", "METRIC", 250.0),
-        GridColumn::new("value", "VALUE", 220.0),
-        GridColumn::new("detail", "", 460.0),
+        GridColumn::new("metric", "METRIC", 250.0).flex(180.0),
+        GridColumn::new("value", "VALUE", 220.0).flex(150.0),
+        GridColumn::new("detail", "WHAT IT IS", 460.0).flex(200.0),
     ];
-    let widths = column_widths(&layout, &specs);
+    let widths = fitted_widths(&layout, &specs, room);
     let total = grid_total(&widths);
 
     // By name to find one, or by value to see which of forty figures is the
@@ -2822,6 +2938,31 @@ mod tests {
         let mut widths = HashMap::new();
         widths.insert(width_key("tables", "name"), 340.0);
         assert_eq!(column_widths(&layout(&widths, "tables"), &columns()), vec![340.0, 90.0]);
+    }
+
+    #[test]
+    fn flexible_columns_make_a_grid_fit() {
+        let columns = vec![
+            GridColumn::new("statement", "STATEMENT", 600.0).flex(200.0),
+            GridColumn::new("rows", "ROWS", 100.0).right(),
+            GridColumn::new("user", "USER", 100.0).flex(50.0),
+        ];
+        let none = HashMap::new();
+        let fitted = |room: f32| fitted_widths(&layout(&none, "g"), &columns, room);
+        for room in [365.0 + GRIP, 500.0, 900.0, 1600.0] {
+            let widths = fitted(room);
+            assert!((grid_total(&widths) - room).abs() < 0.01, "{room}: {widths:?}");
+            assert!(widths[0] >= 200.0 && widths[1] == 100.0 && widths[2] >= 50.0, "{room}: {widths:?}");
+        }
+        // Too narrow for all three: two fill it, and none is cut in half.
+        let widths = fitted(340.0);
+        assert!((grid_total(&widths[..2]) - 340.0).abs() < 0.01, "{widths:?}");
+        // No room at all is a pane not laid out yet.
+        assert_eq!(fitted(0.0), vec![600.0, 100.0, 100.0]);
+
+        let mut dragged = HashMap::new();
+        dragged.insert(width_key("g", "statement"), 640.0);
+        assert_eq!(fitted_widths(&layout(&dragged, "g"), &columns, 500.0)[0], 640.0);
     }
 
     /// Two grids both have a `name` column, and they are not the same column.

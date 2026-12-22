@@ -525,7 +525,7 @@ fn catalogue<'a>(studio: &'a Studio, entries: &'a [BackupEntry]) -> Element<'a, 
         super::GridColumn::new("stored", "STORED", 90.0).right(),
         super::GridColumn::new("original", "ORIGINAL", 90.0).right(),
         super::GridColumn::new("ratio", "RATIO", 70.0).right(),
-        super::GridColumn::new("action", "", 104.0).unsortable(),
+        super::GridColumn::new("action", "RESTORE", 104.0).unsortable(),
         super::GridColumn::new("detail", "WHERE", 420.0),
     ];
     let widths = super::column_widths(&layout, &columns);

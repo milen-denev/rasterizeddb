@@ -106,6 +106,12 @@ fn footprint_cells(sum: &Footprint) -> Vec<(String, iced::Color, SortKey)> {
     ]
 }
 
+/// A partition's bound: the day alone where it is one's first instant, which
+/// all but the shortest partitions' are.
+fn day(at: &str) -> &str {
+    at.strip_suffix(" 00:00:00+00").unwrap_or(at)
+}
+
 fn footprint_columns() -> Vec<GridColumn> {
     vec![
         GridColumn::new("groups", "ROW GROUPS", 100.0).right(),
@@ -140,8 +146,8 @@ fn storage<'a>(studio: &'a Studio, snapshot: &'a Snapshot) -> Element<'a, Messag
         })
         .collect();
     let mut columns = vec![
-        GridColumn::new("name", "TABLE", 190.0),
-        GridColumn::new("kept", "KEPT AS", 110.0),
+        GridColumn::new("name", "TABLE", 190.0).flex(120.0),
+        GridColumn::new("kept", "KEPT AS", 110.0).flex(90.0),
         GridColumn::new("partitions", "PARTITIONS", 96.0).right(),
     ];
     columns.extend(footprint_columns());
@@ -210,7 +216,7 @@ fn one_table<'a>(studio: &'a Studio, snapshot: &'a Snapshot, relation: &'a Relat
                     GridColumn::new("bytes", "SIZE", 90.0).right(),
                     GridColumn::new("share", "SHARE", 70.0).right(),
                     GridColumn::new("nulls", "NULLS", 90.0).right(),
-                    GridColumn::new("encodings", "ENCODINGS, AND THE CHUNKS THAT USE THEM", 420.0),
+                    GridColumn::new("encodings", "ENCODINGS, AND THE CHUNKS THAT USE THEM", 420.0).flex(200.0),
                 ],
                 rows,
                 "",
@@ -236,8 +242,8 @@ fn one_table<'a>(studio: &'a Studio, snapshot: &'a Snapshot, relation: &'a Relat
                 let method = snapshot.relation(&p.name).map(|r| r.method);
                 let mut cells = vec![
                     text_of(p.name.clone()),
-                    text_of(p.from.clone()),
-                    text_of(p.to.clone()),
+                    text_of(day(&p.from)),
+                    text_of(day(&p.to)),
                     match method {
                         Some(m) => (m.label().to_string(), method_colour(m), SortKey::text(m.label())),
                         None => text_of(""),
@@ -248,10 +254,10 @@ fn one_table<'a>(studio: &'a Studio, snapshot: &'a Snapshot, relation: &'a Relat
             })
             .collect();
         let mut columns = vec![
-            GridColumn::new("name", "PARTITION", 200.0),
-            GridColumn::new("from", "FROM", 160.0),
-            GridColumn::new("to", "TO", 160.0),
-            GridColumn::new("kept", "KEPT AS", 110.0),
+            GridColumn::new("name", "PARTITION", 200.0).flex(130.0),
+            GridColumn::new("from", "FROM", 160.0).flex(84.0),
+            GridColumn::new("to", "TO", 160.0).flex(84.0),
+            GridColumn::new("kept", "KEPT AS", 110.0).flex(90.0),
         ];
         columns.extend(footprint_columns());
         column![
@@ -289,8 +295,8 @@ fn tables<'a>(studio: &'a Studio, snapshot: &'a Snapshot) -> Element<'a, Message
                 text_of(t.time_column.clone()),
                 text_of(t.partition_interval.clone()),
                 count_of(t.partitions),
-                text_of(t.from.clone()),
-                text_of(t.to.clone()),
+                text_of(day(&t.from)),
+                text_of(day(&t.to)),
                 count_of(t.in_columns),
                 count_of(t.outside),
                 bytes_of(t.columnar_bytes),
@@ -307,12 +313,12 @@ fn tables<'a>(studio: &'a Studio, snapshot: &'a Snapshot) -> Element<'a, Message
             studio,
             "analytics:tables",
             vec![
-                GridColumn::new("name", "TABLE", 170.0),
-                GridColumn::new("time", "TIME", 90.0),
+                GridColumn::new("name", "TABLE", 170.0).flex(110.0),
+                GridColumn::new("time", "TIME", 90.0).flex(50.0),
                 GridColumn::new("interval", "PER PARTITION", 110.0),
                 GridColumn::new("partitions", "PARTITIONS", 96.0).right(),
-                GridColumn::new("from", "FROM", 160.0),
-                GridColumn::new("to", "TO", 160.0),
+                GridColumn::new("from", "FROM", 160.0).flex(84.0),
+                GridColumn::new("to", "TO", 160.0).flex(84.0),
                 GridColumn::new("in_columns", "ROWS IN COLUMNS", 130.0).right(),
                 GridColumn::new("outside", "NOT YET", 100.0).right(),
                 GridColumn::new("columnar_bytes", "COLUMN FILES", 110.0).right(),
@@ -358,14 +364,14 @@ fn tables<'a>(studio: &'a Studio, snapshot: &'a Snapshot) -> Element<'a, Message
         studio,
         "analytics:jobs",
         vec![
-            GridColumn::new("table", "TABLE", 140.0),
-            GridColumn::new("job", "JOB", 130.0),
+            GridColumn::new("table", "TABLE", 140.0).flex(100.0),
+            GridColumn::new("job", "JOB", 130.0).flex(80.0),
             GridColumn::new("every", "EVERY", 80.0).right(),
             GridColumn::new("last", "LAST RUN", 170.0),
             GridColumn::new("took", "TOOK MS", 84.0).right(),
             GridColumn::new("parts", "PARTITIONS", 96.0).right(),
             GridColumn::new("next", "NEXT RUN", 170.0),
-            GridColumn::new("error", "LAST ERROR", 320.0),
+            GridColumn::new("error", "LAST ERROR", 320.0).flex(110.0),
         ],
         jobs,
         "No job is scheduled.",

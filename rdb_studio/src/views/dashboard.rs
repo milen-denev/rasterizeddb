@@ -19,7 +19,7 @@
 //! [`crate::model::SeriesKind::Rate`] for why.
 
 use iced::mouse;
-use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke, Text};
+use iced::widget::canvas::{self, Frame, Geometry, Path, Stroke};
 use iced::widget::{Space, column, container, row, scrollable, text};
 use iced::{Center, Color, Element, Fill, Length, Point, Rectangle, Renderer, Size, Theme};
 
@@ -167,12 +167,18 @@ fn card<'a>(spec: &'a SeriesSpec, studio: &'a Studio) -> Element<'a, Message> {
         _ => theme::RUST,
     };
 
-    let chart = iced::widget::Canvas::new(Spark {
-        points: points.map(|p| p.iter().copied().collect()).unwrap_or_default(),
-        colour,
-    })
-    .width(Fill)
-    .height(Length::Fixed(74.0));
+    let drawn: Vec<f64> = points.map(|p| p.iter().copied().collect()).unwrap_or_default();
+    let chart: Element<'_, Message> = if drawn.len() < 2 {
+        // A line needs two points.
+        let message = if studio.live { "The line starts at the second sample." } else { "Paused before the second sample." };
+        container(text(message).size(11).color(theme::TEXT_FAINT))
+            .center_x(Fill)
+            .center_y(Length::Fixed(74.0))
+            .style(theme::panel)
+            .into()
+    } else {
+        iced::widget::Canvas::new(Spark { points: drawn, colour }).width(Fill).height(Length::Fixed(74.0)).into()
+    };
 
     container(
         column![
@@ -341,14 +347,6 @@ impl canvas::Program<Message> for Spark {
         frame.fill_rectangle(Point::ORIGIN, bounds.size(), theme::BG);
 
         if self.points.len() < 2 || width <= 1.0 || height <= 1.0 {
-            frame.fill_text(Text {
-                content: "…".to_string(),
-                position: Point::new(6.0, height / 2.0 - 6.0),
-                color: theme::TEXT_FAINT,
-                size: 11.0.into(),
-                font: theme::MONO,
-                ..Text::default()
-            });
             return vec![frame.into_geometry()];
         }
 

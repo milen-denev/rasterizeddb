@@ -23,11 +23,12 @@ const BOTH_FIT: f32 = 1000.0;
 pub fn view(studio: &Studio) -> Element<'_, Message> {
     iced::widget::responsive(move |size| {
         if size.width < BOTH_FIT {
-            detail(studio)
+            detail(studio, size.width)
         } else {
+            let beside = ((size.width - 10.0) * 0.6).min(DETAIL_WIDTH);
             row![
-                container(list(studio)).width(Length::FillPortion(2)),
-                container(detail(studio)).width(Length::FillPortion(3)).max_width(DETAIL_WIDTH),
+                list(studio, iced::Size::new(size.width - 10.0 - beside - 20.0, size.height - 56.0)),
+                container(detail(studio, beside)).width(Length::Fixed(beside)),
             ]
             .spacing(10)
             .height(Fill)
@@ -49,10 +50,10 @@ fn covers(index: &IndexInfo, column: &str) -> bool {
     })
 }
 
-fn list(studio: &Studio) -> Element<'_, Message> {
+fn list(studio: &Studio, pane: iced::Size) -> Element<'_, Message> {
     let layout = super::GridLayout::new(studio, "tables");
     let columns = columns();
-    let widths = super::column_widths(&layout, &columns);
+    let widths = super::fitted_widths(&layout, &columns, super::grid_room(pane, studio.filtered_tables().len()));
 
     let mut tables = studio.filtered_tables();
     super::sort_rows(&layout, &mut tables, |table, column| match column {
@@ -132,7 +133,7 @@ fn list(studio: &Studio) -> Element<'_, Message> {
 /// is no longer the constraint.
 fn columns() -> Vec<super::GridColumn> {
     vec![
-        super::GridColumn::new("table", "TABLE", 150.0),
+        super::GridColumn::new("table", "TABLE", 150.0).flex(110.0),
         super::GridColumn::new("total", "TOTAL", 84.0).right(),
         super::GridColumn::new("reclaimable", "RECLAIMABLE", 104.0).right(),
         super::GridColumn::new("row_slots", "ROW SLOTS", 96.0).right(),
@@ -140,7 +141,7 @@ fn columns() -> Vec<super::GridColumn> {
         super::GridColumn::new("columns", "COLS", 60.0).right(),
         super::GridColumn::new("data", "DATA", 92.0).right(),
         super::GridColumn::new("index", "INDEX", 92.0).right(),
-        super::GridColumn::new("primary_key", "PRIMARY KEY", 150.0),
+        super::GridColumn::new("primary_key", "PRIMARY KEY", 150.0).flex(100.0),
     ]
 }
 
@@ -167,7 +168,7 @@ fn storage_cell(table: &TableInfo) -> Element<'_, Message> {
 /// are on screen without scrolling, which is where they are needed.
 const DETAIL_WIDTH: f32 = 700.0;
 
-fn detail(studio: &Studio) -> Element<'_, Message> {
+fn detail(studio: &Studio, width: f32) -> Element<'_, Message> {
     let Some(name) = studio.selected_table.clone() else {
         return container(
             text("Select a table.").size(13).color(theme::TEXT_FAINT),
@@ -179,15 +180,19 @@ fn detail(studio: &Studio) -> Element<'_, Message> {
     };
 
     let layout = super::GridLayout::new(studio, format!("columns:{}", name));
-    let specs = vec![
-        super::GridColumn::new("column", "COLUMN", 170.0),
-        super::GridColumn::new("type", "TYPE", 140.0),
-        super::GridColumn::new("flags", "", 170.0).unsortable(),
-        super::GridColumn::new("actions", "", 110.0).unsortable(),
-        super::GridColumn::new("default", "DEFAULT", 160.0),
-        super::GridColumn::new("comment", "COMMENT", 240.0),
+    let mut specs = vec![
+        super::GridColumn::new("column", "COLUMN", 160.0).flex(110.0),
+        super::GridColumn::new("type", "TYPE", 180.0).flex(100.0),
+        super::GridColumn::new("flags", "KEYS AND RULES", 160.0).flex(120.0).unsortable(),
+        super::GridColumn::new("actions", "CHANGE", 100.0).unsortable(),
+        super::GridColumn::new("default", "DEFAULT", 160.0).flex(80.0),
     ];
-    let widths = super::column_widths(&layout, &specs);
+    // A column nobody wrote anything in takes the room of the others.
+    let commented = !studio.column_comments.is_empty();
+    if commented {
+        specs.push(super::GridColumn::new("comment", "COMMENT", 240.0).flex(90.0));
+    }
+    let widths = super::fitted_widths(&layout, &specs, width - 20.0 - super::BAR);
 
     let partition_key: Vec<&str> = studio
         .partition_key()
@@ -230,9 +235,7 @@ fn detail(studio: &Studio) -> Element<'_, Message> {
             flags = flags.push(super::pill(method.to_ascii_uppercase(), theme::OK));
         }
 
-        let line = super::grid_row(
-            &widths,
-            vec![
+        let mut cells = vec![
                 super::grid_cell(info.name.clone(), false, theme::TEXT),
                 super::grid_cell(info.data_type.clone(), false, theme::TEXT_DIM),
                 container(flags).padding([3, 6]).into(),
@@ -265,13 +268,12 @@ fn detail(studio: &Studio) -> Element<'_, Message> {
                 .padding([2, 6])
                 .into(),
                 super::grid_cell(info.default.clone(), false, theme::TEXT_FAINT),
-                super::grid_cell(
-                    studio.column_comments.get(&info.name).cloned().unwrap_or_default(),
-                    false,
-                    theme::TEXT_FAINT,
-                ),
-            ],
-        );
+        ];
+        if commented {
+            let comment = studio.column_comments.get(&info.name).cloned().unwrap_or_default();
+            cells.push(super::grid_cell(comment, false, theme::TEXT_FAINT));
+        }
+        let line = super::grid_row(&widths, cells);
         column_rows = column_rows.push(super::grid_stripe(
             index,
             container(line)
@@ -279,12 +281,19 @@ fn detail(studio: &Studio) -> Element<'_, Message> {
                 .into(),
         ));
     }
-    let columns = super::grid_frame(
-        &layout,
-        &widths,
-        super::grid_header(&layout, &specs, &widths),
-        column_rows.into(),
-    );
+    let columns: Element<'_, Message> = match &studio.columns_error {
+        Some(why) => container(text(format!("The columns could not be read: {why}")).size(12).font(theme::MONO))
+            .padding(10)
+            .width(Fill)
+            .style(theme::error_box)
+            .into(),
+        None => super::grid_frame(
+            &layout,
+            &widths,
+            super::grid_header(&layout, &specs, &widths),
+            column_rows.into(),
+        ),
+    };
 
     let partitioned = studio.partition_key().is_some();
     // Offered for a partitioned table too: the server applies column and
@@ -574,7 +583,7 @@ fn indexes<'a>(studio: &'a Studio, table: &str) -> Element<'a, Message> {
         super::GridColumn::new("kind", "KIND", 76.0),
         super::GridColumn::new("columns", "COLUMNS", 170.0),
         super::GridColumn::new("owner", "OWNED BY", 110.0),
-        super::GridColumn::new("action", "", 150.0).unsortable(),
+        super::GridColumn::new("action", "CHANGE", 150.0).unsortable(),
     ];
     let widths = super::column_widths(&layout, &specs);
 

@@ -32,9 +32,15 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     .spacing(8)
     .align_y(Center);
 
-    let mut body = column![roles_grid(studio)].spacing(10);
+    let body = iced::widget::responsive(move |size| page(studio, size.width - 34.0));
+    framed("ROLES", Some(toolbar.into()), body.into())
+}
+
+/// The page, whose grids have `room` for their columns.
+fn page(studio: &Studio, room: f32) -> Element<'_, Message> {
+    let mut body = column![roles_grid(studio, room)].spacing(10);
     if let Some(role) = studio.role_selected.as_ref().and_then(|n| studio.roles.iter().find(|r| &r.name == n)) {
-        body = body.push(detail(studio, role));
+        body = body.push(detail(studio, role, room - 16.0));
     } else {
         body = body.push(
             text(
@@ -49,7 +55,7 @@ pub fn view(studio: &Studio) -> Element<'_, Message> {
     for e in &studio.role_access.errors {
         body = body.push(text(format!("Not shown: {e}")).size(11).color(theme::TEXT_FAINT));
     }
-    framed("ROLES", Some(toolbar.into()), scrollable(body).spacing(8).height(Fill).style(theme::scroller).into())
+    scrollable(body).spacing(8).height(Fill).style(theme::scroller).into()
 }
 
 fn row_button<'a>(label: &str, on: Option<Message>, destructive: bool) -> Element<'a, Message> {
@@ -127,9 +133,11 @@ fn grid<'a>(
     mut rows: Vec<(Vec<Element<'a, Message>>, Vec<String>)>,
     row_height: f32,
     max_height: f32,
+    room: f32,
 ) -> Element<'a, Message> {
     let layout = super::GridLayout::new(studio, scope.to_string());
-    let widths = super::column_widths(&layout, &specs);
+    let tall = 44.0 + rows.len() as f32 * row_height > max_height;
+    let widths = super::fitted_widths(&layout, &specs, if tall { room - super::BAR } else { room });
     let total = super::grid_total(&widths);
     let keys: Vec<String> = specs.iter().map(|c| c.key.to_string()).collect();
     super::sort_rows(&layout, &mut rows, |(_, sort), column| {
@@ -175,19 +183,19 @@ fn members_of<'a>(studio: &'a Studio, role: &str) -> Vec<&'a str> {
     studio.roles.iter().filter(|r| r.member_of.iter().any(|m| m == role)).map(|r| r.name.as_str()).collect()
 }
 
-fn roles_grid(studio: &Studio) -> Element<'_, Message> {
+fn roles_grid(studio: &Studio, room: f32) -> Element<'_, Message> {
     let current = studio.form.user.as_str();
     let selected = studio.role_selected.as_deref();
     let specs = vec![
-        super::GridColumn::new("name", "ROLE", 180.0),
-        super::GridColumn::new("actions", "", 220.0).unsortable(),
-        super::GridColumn::new("flags", "ATTRIBUTES", 300.0).unsortable(),
-        super::GridColumn::new("member_of", "MEMBER OF", 170.0),
-        super::GridColumn::new("members", "MEMBERS", 170.0),
+        super::GridColumn::new("name", "ROLE", 180.0).flex(100.0),
+        super::GridColumn::new("actions", "CHANGE", 200.0).unsortable(),
+        super::GridColumn::new("flags", "ATTRIBUTES", 300.0).flex(200.0).unsortable(),
+        super::GridColumn::new("member_of", "MEMBER OF", 170.0).flex(80.0),
+        super::GridColumn::new("members", "MEMBERS", 170.0).flex(80.0),
         super::GridColumn::new("tables", "TABLES GRANTED", 120.0).right(),
         super::GridColumn::new("owns", "OWNS", 70.0).right(),
         super::GridColumn::new("conn", "CONN LIMIT", 90.0).right(),
-        super::GridColumn::new("until", "VALID UNTIL", 190.0),
+        super::GridColumn::new("until", "VALID UNTIL", 190.0).flex(90.0),
     ];
     let rows = studio
         .roles
@@ -238,10 +246,10 @@ fn roles_grid(studio: &Studio) -> Element<'_, Message> {
             (cells, sort)
         })
         .collect();
-    section("ROLES", grid(studio, "roles", specs, rows, 27.0, 420.0))
+    section("ROLES", grid(studio, "roles", specs, rows, 27.0, 420.0, room))
 }
 
-fn detail<'a>(studio: &'a Studio, role: &'a RoleInfo) -> Element<'a, Message> {
+fn detail<'a>(studio: &'a Studio, role: &'a RoleInfo, room: f32) -> Element<'a, Message> {
     let name = role.name.as_str();
     let mut col = column![].spacing(10);
     if role.superuser {
@@ -259,9 +267,9 @@ fn detail<'a>(studio: &'a Studio, role: &'a RoleInfo) -> Element<'a, Message> {
     }
     col = col.push(attributes(studio, role));
     col = col.push(membership(studio, role));
-    col = col.push(table_privileges(studio, name));
+    col = col.push(table_privileges(studio, name, room));
     col = col.push(default_privileges(studio, name));
-    col = col.push(policies(studio, name));
+    col = col.push(policies(studio, name, room));
     container(column![section_label(format!("ROLE {}", name.to_uppercase())), col].spacing(4))
         .padding(8)
         .width(Fill)
@@ -403,7 +411,7 @@ fn privilege_ticks<'a>(studio: &Studio, prefix: &str) -> (iced::widget::Row<'a, 
     (r, chosen)
 }
 
-fn table_privileges<'a>(studio: &'a Studio, name: &'a str) -> Element<'a, Message> {
+fn table_privileges<'a>(studio: &'a Studio, name: &'a str, room: f32) -> Element<'a, Message> {
     let access = &studio.role_access;
     let owned: Vec<&str> = access.owned.iter().filter(|(o, _)| o == name).map(|(_, t)| t.as_str()).collect();
     let mut col = column![].spacing(8);
@@ -419,9 +427,9 @@ fn table_privileges<'a>(studio: &'a Studio, name: &'a str) -> Element<'a, Messag
         col = col.push(text("No table granted to it.").size(11).color(theme::TEXT_FAINT));
     } else {
         let specs = vec![
-            super::GridColumn::new("table", "TABLE", 200.0),
-            super::GridColumn::new("privileges", "PRIVILEGES (* = may grant on)", 520.0).unsortable(),
-            super::GridColumn::new("actions", "", 120.0).unsortable(),
+            super::GridColumn::new("table", "TABLE", 200.0).flex(120.0),
+            super::GridColumn::new("privileges", "PRIVILEGES (* = may grant on)", 520.0).flex(260.0).unsortable(),
+            super::GridColumn::new("actions", "CHANGE", 120.0).unsortable(),
         ];
         let rows = grants
             .iter()
@@ -443,7 +451,7 @@ fn table_privileges<'a>(studio: &'a Studio, name: &'a str) -> Element<'a, Messag
                 )
             })
             .collect();
-        col = col.push(grid(studio, &format!("role-grants-{name}"), specs, rows, 27.0, 300.0));
+        col = col.push(grid(studio, &format!("role-grants-{name}"), specs, rows, 27.0, 300.0, room));
     }
     let tables: Vec<String> = studio.tables.iter().map(|t| t.name.clone()).collect();
     let (ticks, chosen) = privilege_ticks(studio, "priv:");
@@ -519,7 +527,7 @@ fn default_privileges<'a>(studio: &'a Studio, name: &'a str) -> Element<'a, Mess
     section("DEFAULT PRIVILEGES", col.into())
 }
 
-fn policies<'a>(studio: &'a Studio, name: &'a str) -> Element<'a, Message> {
+fn policies<'a>(studio: &'a Studio, name: &'a str, room: f32) -> Element<'a, Message> {
     let access = &studio.role_access;
     let q = dialect::quote_ident;
     let mut col = column![].spacing(8);
@@ -528,14 +536,14 @@ fn policies<'a>(studio: &'a Studio, name: &'a str) -> Element<'a, Message> {
         col = col.push(text("No policy names this role (or PUBLIC).").size(11).color(theme::TEXT_FAINT));
     } else {
         let specs = vec![
-            super::GridColumn::new("name", "POLICY", 150.0),
+            super::GridColumn::new("name", "POLICY", 150.0).flex(90.0),
             super::GridColumn::new("table", "TABLE", 150.0),
             super::GridColumn::new("cmd", "FOR", 80.0),
             super::GridColumn::new("kind", "KIND", 110.0),
-            super::GridColumn::new("using", "USING (ROWS IT SEES)", 260.0),
-            super::GridColumn::new("check", "WITH CHECK (ROWS IT WRITES)", 260.0),
+            super::GridColumn::new("using", "USING (ROWS IT SEES)", 260.0).flex(150.0),
+            super::GridColumn::new("check", "WITH CHECK (ROWS IT WRITES)", 260.0).flex(190.0),
             super::GridColumn::new("rls", "RLS ON TABLE", 110.0).unsortable(),
-            super::GridColumn::new("actions", "", 80.0).unsortable(),
+            super::GridColumn::new("actions", "CHANGE", 80.0).unsortable(),
         ];
         let rows = mine
             .iter()
@@ -576,7 +584,7 @@ fn policies<'a>(studio: &'a Studio, name: &'a str) -> Element<'a, Message> {
                 )
             })
             .collect();
-        col = col.push(grid(studio, &format!("role-policies-{name}"), specs, rows, 27.0, 300.0));
+        col = col.push(grid(studio, &format!("role-policies-{name}"), specs, rows, 27.0, 300.0, room));
     }
     let tables: Vec<String> = studio.tables.iter().map(|t| t.name.clone()).collect();
     let command = studio.role_inputs.get("policy_cmd").cloned().unwrap_or_else(|| "SELECT".to_string());

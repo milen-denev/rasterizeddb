@@ -466,31 +466,36 @@ fn footer<'a>(studio: &'a Studio, diagnostics: &[Diagnostic]) -> Element<'a, Mes
     let warnings = diagnostics.len() - errors;
     let plural = |n: usize, word: &str| format!("{n} {word}{}", if n == 1 { "" } else { "s" });
 
-    row![
+    let place = row![
         text(format!("Ln {}, Col {}", cursor.line + 1, column + 1))
-            .size(10)
+            .size(10).wrapping(iced::widget::text::Wrapping::None)
             .font(theme::MONO)
             .color(theme::TEXT_DIM),
         text(format!("· {}", plural(studio.editor.line_count(), "line")))
-            .size(10)
+            .size(10).wrapping(iced::widget::text::Wrapping::None)
             .font(theme::MONO)
             .color(theme::TEXT_FAINT),
         if diagnostics.is_empty() {
-            text("· no problems").size(10).font(theme::MONO).color(theme::TEXT_FAINT)
+            text("· no problems").size(10).wrapping(iced::widget::text::Wrapping::None).font(theme::MONO).color(theme::TEXT_FAINT)
         } else {
             text(format!("· {} · {}", plural(errors, "error"), plural(warnings, "warning")))
-                .size(10)
+                .size(10).wrapping(iced::widget::text::Wrapping::None)
                 .font(theme::MONO)
                 .color(if errors > 0 { theme::BAD } else { theme::WARN })
         },
         match studio.last_elapsed {
-            None => text(String::new()).size(10),
+            None => text(String::new()).size(10).wrapping(iced::widget::text::Wrapping::None),
             Some(elapsed) => text(format!("· ran in {}", duration(elapsed)))
-                .size(10)
+                .size(10).wrapping(iced::widget::text::Wrapping::None)
                 .font(theme::MONO)
                 .color(theme::TEXT_DIM),
         },
-        Space::new().width(Fill),
+    ]
+    .spacing(8);
+    // Where the two do not fit beside each other, the place is cut: it is one
+    // line, and the status bar says how long the run took too.
+    row![
+        container(place).width(Fill).clip(true),
         small_link("UNDO", studio.workbench.can_undo().then(|| send(Msg::Undo))),
         small_link("REOPEN TAB", (!studio.workbench.closed.is_empty()).then(|| send(Msg::Reopen))),
         super::toggle("suggest while typing", studio.workbench.suggest, |v| send(Msg::Suggest(v))),
@@ -505,7 +510,7 @@ fn footer<'a>(studio: &'a Studio, diagnostics: &[Diagnostic]) -> Element<'a, Mes
 fn small_link<'a>(label: &'static str, press: Option<Message>) -> Element<'a, Message> {
     match press {
         None => Space::new().width(0).into(),
-        Some(press) => button(text(label).size(10).font(theme::MONO))
+        Some(press) => button(text(label).size(10).font(theme::MONO).wrapping(iced::widget::text::Wrapping::None))
             .padding([2, 6])
             .style(theme::secondary)
             .on_press(press)

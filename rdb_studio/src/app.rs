@@ -65,6 +65,8 @@ pub struct Studio {
     pub db_stats: Vec<Stat>,
     pub table_stats: Vec<Stat>,
     pub columns: Vec<ColumnInfo>,
+    /// Why the selected table's columns could not be read.
+    pub columns_error: Option<String>,
     /// The selected table's indexes, loaded once its columns are: which index
     /// is the primary key's is read against them. See `ColumnsLoaded`.
     pub indexes: Vec<IndexInfo>,
@@ -543,6 +545,9 @@ pub struct Resize {
     /// position.
     pub from: Option<f32>,
     pub start_width: f32,
+    /// The grid's flexible columns as they are laid out, fixed there by the
+    /// first movement.
+    pub others: Vec<(String, f32)>,
 }
 
 /// How one grid is sorted.
@@ -1557,7 +1562,8 @@ pub enum Message {
     /// key. Clicking the same header again reverses it, and a third time
     /// returns the grid to the server's order.
     SortColumn(String, String),
-    BeginColumnResize(String, f32),
+    /// The column, its width, and the widths of the grid's flexible columns.
+    BeginColumnResize(String, f32, Vec<(String, f32)>),
     ColumnResizeMove(f32),
     EndColumnResize,
     ResetColumnWidth(String),
@@ -1959,6 +1965,7 @@ impl Studio {
             db_stats: Vec::new(),
             table_stats: Vec::new(),
             columns: Vec::new(),
+            columns_error: None,
             indexes: Vec::new(),
             partitions: Vec::new(),
             detail_section: DetailSection::Statistics,
@@ -2776,6 +2783,7 @@ impl Studio {
                 if self.selected_table.as_deref() != Some(table.as_str()) {
                     return Task::none();
                 }
+                self.columns_error = result.as_ref().err().cloned();
                 // The page waits for this: `row_key` needs the columns of the
                 // table being paged, not of whichever one was open before.
                 // Loaded even when the columns failed, since an unordered page
@@ -4093,8 +4101,8 @@ impl Studio {
                 }
                 Task::none()
             }
-            Message::BeginColumnResize(key, width) => {
-                self.resizing = Some(Resize { key, from: None, start_width: width });
+            Message::BeginColumnResize(key, width, others) => {
+                self.resizing = Some(Resize { key, from: None, start_width: width, others });
                 Task::none()
             }
             Message::ColumnResizeMove(x) => {
@@ -4109,6 +4117,8 @@ impl Studio {
                 // stop someone making one very wide.
                 let width = (resize.start_width + (x - from)).max(48.0);
                 self.column_widths.insert(resize.key.clone(), width);
+                // Not at the press: a double click is one too.
+                self.column_widths.extend(resize.others.drain(..));
                 Task::none()
             }
             Message::EndColumnResize => { self.resizing = None; Task::none() }
@@ -4173,7 +4183,16 @@ impl Studio {
                 self.inserting = Some(vec![String::new(); self.data.columns.len().max(1)]);
                 Task::none()
             }
-            Message::CancelInsert => { self.inserting = None; self.row_error = None; Task::none() }
+            Message::CancelInsert => {
+                self.inserting = None;
+                // The refusal goes with the row it was about.
+                if let (Some(why), Status::Failed(shown)) = (self.row_error.take(), &self.status)
+                    && *shown == why
+                {
+                    self.status = Status::Idle;
+                }
+                Task::none()
+            }
             Message::RowWritten(table, sql, elapsed, result) => {
                 self.row_writing = false;
                 // Another table may be open by now, with a form of its own.
@@ -6095,6 +6114,7 @@ impl Studio {
         // which has no `id`, and the whole browser reports an error for the
         // table.
         self.columns.clear();
+        self.columns_error = None;
         self.indexes.clear();
         self.partitions.clear();
         self.table_comment = None;
@@ -7810,6 +7830,36 @@ mod tests {
         assert!(studio.data.rows.is_empty(), "rows of users under the name of orders");
         let _ = studio.update(Message::ColumnsLoaded("users".into(), Ok(vec![keyed("id", "BIGINT")])));
         assert!(studio.columns.is_empty(), "columns of users under the name of orders");
+    }
+
+    /// The pane says why it is empty, until another table is picked.
+    #[test]
+    fn columns_that_could_not_be_read_say_why() {
+        let mut studio = reading_users();
+        let _ = studio.update(Message::ColumnsLoaded("users".into(), Err("permission denied for table users".into())));
+        assert_eq!(studio.columns_error.as_deref(), Some("permission denied for table users"));
+        let _ = studio.update(Message::ColumnsLoaded("users".into(), Ok(vec![keyed("id", "BIGINT")])));
+        assert_eq!(studio.columns_error, None);
+        let _ = studio.update(Message::ColumnsLoaded("users".into(), Err("gone".into())));
+        let _ = studio.update(Message::SelectTable("orders".to_string()));
+        assert_eq!(studio.columns_error, None);
+    }
+
+    /// A drag moves the edge that is dragged and no other; a double click,
+    /// which is a press too, moves none.
+    #[test]
+    fn dragging_a_column_leaves_the_flexible_ones_where_they_are() {
+        let mut studio = reading_users();
+        let press = Message::BeginColumnResize("g/rows".into(), 90.0, vec![("g/statement".into(), 410.0)]);
+        let _ = studio.update(press.clone());
+        assert!(studio.column_widths.is_empty());
+        let _ = studio.update(Message::ResetColumnWidth("g/rows".into()));
+        assert!(studio.column_widths.is_empty());
+        let _ = studio.update(press);
+        let _ = studio.update(Message::ColumnResizeMove(10.0));
+        let _ = studio.update(Message::ColumnResizeMove(30.0));
+        assert_eq!(studio.column_widths.get("g/rows"), Some(&110.0));
+        assert_eq!(studio.column_widths.get("g/statement"), Some(&410.0));
     }
 
     /// The other database's answers, still on their way when the connection

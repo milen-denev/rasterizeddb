@@ -221,9 +221,9 @@ fn shard_grid<'a>(studio: &'a Studio, snapshot: &'a ShardsSnapshot) -> Element<'
     let columns = vec![
         super::GridColumn::new("id", "SHARD", 70.0).right(),
         super::GridColumn::new("address", "ADDRESS", 180.0),
-        super::GridColumn::new("this", "", 90.0),
+        super::GridColumn::new("this", "HERE", 90.0),
         super::GridColumn::new("share", "SHARE", 80.0).right(),
-        super::GridColumn::new("bar", "", 130.0).unsortable(),
+        super::GridColumn::new("bar", "OF ALL", 130.0).unsortable(),
         super::GridColumn::new("ranges", "RANGES", 80.0).right(),
         super::GridColumn::new("standbys", "STANDBYS", 200.0),
     ];

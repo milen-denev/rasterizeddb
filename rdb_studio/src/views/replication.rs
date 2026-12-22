@@ -233,9 +233,10 @@ fn summary(snapshot: &ReplicationSnapshot, flavor: Flavor) -> Element<'static, M
         Flavor::Postgres => (bytes(worst), "bytes of WAL behind"),
     };
 
+    let tile = |label, value, note| super::tile_of(label, value, note, 26.0);
     column![
         row![
-            super::tile(
+            tile(
                 "STATE",
                 match snapshot.active() {
                     Some(true) => "ACTIVE".to_string(),
@@ -250,18 +251,18 @@ fn summary(snapshot: &ReplicationSnapshot, flavor: Flavor) -> Element<'static, M
                     .to_string()
                 ),
             ),
-            super::tile(
+            tile(
                 "PEERS",
                 format!("{} / {}", text_of("peers_connected"), text_of("peers")),
                 Some("connected of configured".to_string()),
             ),
             if snapshot.peers.is_empty() {
-                super::tile("MAX LAG", "—".to_string(), Some("nobody to lag".to_string()))
+                tile("MAX LAG", "—".to_string(), Some("nobody to lag".to_string()))
             } else {
-                super::tile("MAX LAG", lag_value, Some(lag_unit.to_string()))
+                tile("MAX LAG", lag_value, Some(lag_unit.to_string()))
             },
-            super::tile("MODE", text_of("mode"), Some("how long a commit waits".to_string())),
-            super::tile("LOCAL SEQUENCE", text_of("local_sequence"), None),
+            tile("MODE", text_of("mode"), Some("how long a commit waits".to_string())),
+            tile("LOCAL SEQUENCE", text_of("local_sequence"), None),
         ]
         .spacing(10),
         row![
@@ -406,7 +407,7 @@ fn peers<'a>(
         super::GridColumn::new("sent", "SENT", 104.0).right(),
         super::GridColumn::new("dropped", "DROPPED", 92.0).right(),
         super::GridColumn::new("codec", "CODEC", 84.0),
-        super::GridColumn::new("actions", "", 264.0).unsortable(),
+        super::GridColumn::new("actions", "CHANGE", 264.0).unsortable(),
     ];
     let widths = super::column_widths(&layout, &columns);
     let total = super::grid_total(&widths);

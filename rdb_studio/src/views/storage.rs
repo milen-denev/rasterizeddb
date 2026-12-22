@@ -254,9 +254,10 @@ fn summary(snapshot: &StorageSnapshot, flavor: Flavor) -> Element<'static, Messa
         .number("tables")
         .unwrap_or_else(|| snapshot.placements.len() as u64);
 
+    let tile = |label, value, note| super::tile_of(label, value, note, 26.0);
     column![
         row![
-            super::tile(
+            tile(
                 "POLICY",
                 snapshot.policy().to_string(),
                 Some(
@@ -267,12 +268,12 @@ fn summary(snapshot: &StorageSnapshot, flavor: Flavor) -> Element<'static, Messa
                     .to_string()
                 ),
             ),
-            super::tile(
+            tile(
                 "DIRECTORIES",
                 format!("{} / {}", snapshot.primaries().filter(|l| l.enabled).count(), snapshot.locations.len()),
                 Some("taking tables, of all".to_string()),
             ),
-            super::tile(
+            tile(
                 "BACKUP COPIES",
                 if backups == 0 { "none".to_string() } else { count(backups as u64) },
                 Some(
@@ -283,7 +284,7 @@ fn summary(snapshot: &StorageSnapshot, flavor: Flavor) -> Element<'static, Messa
                     .to_string(),
                 ),
             ),
-            super::tile(
+            tile(
                 "TABLES",
                 count(tables),
                 Some({
@@ -293,7 +294,7 @@ fn summary(snapshot: &StorageSnapshot, flavor: Flavor) -> Element<'static, Messa
                     if own > 0 { format!("{own} of them the server's own; {across}") } else { across.to_string() }
                 }),
             ),
-            super::tile(
+            tile(
                 "KV STORES",
                 if snapshot.stores.is_empty() {
                     "none".to_string()
@@ -306,7 +307,7 @@ fn summary(snapshot: &StorageSnapshot, flavor: Flavor) -> Element<'static, Messa
                     format!("holding {} tables", count(snapshot.tables_on_stores()))
                 }),
             ),
-            super::tile(
+            tile(
                 "FREE",
                 if known { bytes(free.unwrap_or(0)) } else { "—".to_string() },
                 Some(
@@ -468,7 +469,7 @@ fn locations<'a>(
         super::GridColumn::new("used", "USED", 68.0).right(),
     ];
     if manageable {
-        columns.push(super::GridColumn::new("actions", "", 330.0).unsortable());
+        columns.push(super::GridColumn::new("actions", "CHANGE", 330.0).unsortable());
     }
     let widths = super::column_widths(&layout, &columns);
     let total = super::grid_total(&widths);
