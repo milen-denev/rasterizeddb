@@ -4,7 +4,7 @@
 
 use super::columnar_tests::{one, tag};
 use super::correlated_subquery_tests::pg_rows;
-use super::owner_tests::{Session, ok, session};
+use super::owner_tests::{Session, ok, send, session};
 use super::*;
 
 type Stored = Arc<crate::core::row::table::Table<crate::core::storage_providers::backend::DbStorageProvider>>;
@@ -216,4 +216,116 @@ async fn tables_of_one_name_in_two_databases_are_swept_apart() {
         assert!(!still(store::manifest(&table.io_schema).await.unwrap(), *tx), "forgotten and still written down");
         assert_eq!(one(db, s, "SELECT count(*) FROM sa").await, "100");
     }
+}
+
+/// A user's column whose name begins with `__` is a column like any other:
+/// a row group has its values, whichever way its rows came, and gives them
+/// back. The groups left it out, and it read 0 when the table was changed
+/// back.
+///
+/// Mutation: `store::group_fields` leaves out every name that begins so.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_column_named_with_two_underscores_keeps_its_values() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let all = "SELECT string_agg(id::text || ':' || coalesce(__x::text, '-') || ':' || coalesce(\"__Note\", '-'), ' ' ORDER BY id) FROM ";
+    let columns = "(id INT, __x INT, \"__Note\" TEXT, n INT NOT NULL)";
+    let rows = "(1, 11, 'one', 7), (2, NULL, 'two', 8), (3, 33, NULL, 9)";
+    let want = "1:11:one 2:-:two 3:33:-";
+
+    // Row files to row groups and back.
+    ok(&db, &mut s, &format!("CREATE TABLE uh {columns}")).await;
+    ok(&db, &mut s, &format!("INSERT INTO uh VALUES {rows}")).await;
+    ok(&db, &mut s, "ALTER TABLE uh SET ACCESS METHOD column_only").await;
+    assert_eq!(one(&db, &mut s, &format!("{all} uh")).await, want);
+    ok(&db, &mut s, "ALTER TABLE uh SET ACCESS METHOD heap").await;
+    assert_eq!(one(&db, &mut s, &format!("{all} uh")).await, want);
+    assert_eq!(line(&db, &mut s, "SELECT * FROM uh WHERE id = 1").await, "1|11|one|7");
+
+    // Rows that wait, rows moved, and both.
+    ok(&db, &mut s, &format!("CREATE TABLE uo {columns} USING column_only")).await;
+    ok(&db, &mut s, &format!("INSERT INTO uo VALUES {rows}")).await;
+    assert_eq!(one(&db, &mut s, &format!("{all} uo")).await, want);
+    assert_eq!(move_now(&db, "uo").await, 3);
+    assert_eq!(one(&db, &mut s, &format!("{all} uo")).await, want);
+    ok(&db, &mut s, "INSERT INTO uo VALUES (4, 44, 'four', 10)").await;
+    assert_eq!(one(&db, &mut s, &format!("{all} uo")).await, format!("{want} 4:44:four"));
+    assert_eq!(line(&db, &mut s, "SELECT * FROM uo WHERE id = 1").await, "1|11|one|7");
+    // A delete writes the other rows of the group anew; a column added later
+    // leaves the values where they are.
+    assert_eq!(tag(&db, &mut s, "DELETE FROM uo WHERE __x = 11").await, Ok("DELETE 1".to_string()));
+    ok(&db, &mut s, "ALTER TABLE uo ADD COLUMN z INT").await;
+    assert_eq!(one(&db, &mut s, &format!("{all} uo")).await, "2:-:two 3:33:- 4:44:four");
+
+    // A load straight into row groups, and a table that keeps both.
+    ok(&db, &mut s, &format!("CREATE TABLE ul {columns} USING column_only")).await;
+    ok(&db, &mut s, "INSERT INTO ul SELECT * FROM uh").await;
+    assert_eq!(one(&db, &mut s, &format!("{all} ul")).await, want);
+    ok(&db, &mut s, &format!("CREATE TABLE uc {columns} USING columnar")).await;
+    ok(&db, &mut s, "INSERT INTO uc SELECT * FROM uh").await;
+    crate::core::columnar::store::freeze(&*stored(&db, "uc"), true).await.unwrap();
+    assert_eq!(one(&db, &mut s, &format!("{all} uc")).await, want);
+    assert_eq!(line(&db, &mut s, "SELECT * FROM uc WHERE id = 1").await, "1|11|one|7");
+}
+
+/// Row groups written before had such a column left out, and nothing tells
+/// that from a column added since: it is refused, by name, and not read as
+/// NULL. The other columns are read, and a `DELETE` keeps the refusal. (A
+/// column added behind the groups stands for the old file.)
+///
+/// Mutation: `store::left_out` finds none.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_column_the_row_groups_were_written_without_is_refused() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE lo (id INT, t TEXT) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO lo VALUES (1, 'a'), (2, 'b'), (3, 'c')").await;
+    move_now(&db, "lo").await;
+    ok(&db, &mut s, "ALTER TABLE lo ADD COLUMN __y INT").await;
+    ok(&db, &mut s, "INSERT INTO lo VALUES (4, 'd', 40)").await;
+    for round in 0..2 {
+        for sql in [
+            "SELECT * FROM lo",
+            "SELECT sum(__y) FROM lo",
+            "SELECT id FROM lo WHERE __y IS NULL",
+            "DELETE FROM lo WHERE __y = 40",
+            "ALTER TABLE lo SET ACCESS METHOD heap",
+        ] {
+            let error = send(&db, &mut s, sql).await.expect_err(sql);
+            assert!(error.contains("__y") && error.contains("not supported"), "round {round}: {sql}: {error}");
+        }
+        let left = if round == 0 { "1234" } else { "134" };
+        assert_eq!(one(&db, &mut s, "SELECT string_agg(id::text, '' ORDER BY id) FROM lo").await, left);
+        if round == 0 {
+            // The group is written anew, without the column still.
+            assert_eq!(tag(&db, &mut s, "DELETE FROM lo WHERE id = 2").await, Ok("DELETE 1".to_string()));
+        }
+    }
+    ok(&db, &mut s, "ALTER TABLE lo DROP COLUMN __y").await;
+    assert_eq!(line(&db, &mut s, "SELECT * FROM lo WHERE id = 4").await, "4|d");
+}
+
+/// A `USING columnar` table has the values in its row files: they are read
+/// there, and the next freeze makes the row groups again with the column.
+///
+/// Mutation: `store::freeze` without its `unfreeze` leaves the old group.
+#[tokio::test(flavor = "multi_thread")]
+async fn row_groups_that_lack_a_column_are_made_again() {
+    use crate::core::columnar::store;
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE lc (id INT, t TEXT) USING columnar").await;
+    ok(&db, &mut s, "INSERT INTO lc SELECT i, 't' || i::text FROM generate_series(1, 3000) i").await;
+    store::freeze(&*stored(&db, "lc"), true).await.unwrap();
+    ok(&db, &mut s, "ALTER TABLE lc ADD COLUMN __y INT").await;
+    ok(&db, &mut s, "INSERT INTO lc VALUES (3001, 'new', 7)").await;
+    let sql = "SELECT count(*), count(__y), sum(__y), sum(id) FROM lc";
+    assert_eq!(line(&db, &mut s, sql).await, "3001|1|7|4504501");
+    let table = stored(&db, "lc");
+    store::freeze(&*table, true).await.unwrap();
+    let order = table.schema.fields.iter().find(|f| f.name == "__y").unwrap().write_order;
+    let manifest = store::manifest(&table.io_schema).await.unwrap();
+    assert!(manifest.live().count() > 0);
+    assert!(manifest.live().all(|g| g.fields.contains(&order)), "a group without the column is left");
+    assert_eq!(line(&db, &mut s, sql).await, "3001|1|7|4504501");
 }

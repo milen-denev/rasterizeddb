@@ -64,11 +64,11 @@ fn freeze_lock(key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
 }
 
 /// The columns a row group holds: every live schema field, in write order,
-/// with the class each is stored as. Not the engine's own companions: a NULL
-/// flag is its column's validity in a group ([`Cells`]), and nothing asks a
-/// group for the others.
+/// with the class each is stored as. Not the engine's own companions
+/// ([`engine_made`]): a NULL flag is its column's validity in a group
+/// ([`Cells`]), and nothing asks a group for the others.
 pub fn group_fields(fields: &[SchemaField]) -> Vec<(SchemaField, Class)> {
-    let mut live: Vec<SchemaField> = fields.iter().filter(|f| !f.is_deleted && !f.name.starts_with("__")).cloned().collect();
+    let mut live: Vec<SchemaField> = fields.iter().filter(|f| !f.is_deleted && !engine_made(f, fields)).cloned().collect();
     live.sort_by_key(|f| f.write_order);
     live.into_iter()
         .map(|f| {
@@ -76,6 +76,66 @@ pub fn group_fields(fields: &[SchemaField]) -> Vec<(SchemaField, Class)> {
             (f, class)
         })
         .collect()
+}
+
+/// Whether the engine made `field` for itself, beside a column of `fields`
+/// or in every row. A name like one of its own is not enough: `__x` is a
+/// column a user may declare, and so is `__null_x` where there is no `x`.
+fn engine_made(field: &SchemaField, fields: &[SchemaField]) -> bool {
+    use crate::core::rql::{collation, expression_key, nullable, row_version};
+    let name = field.name.as_str();
+    if !name.starts_with("__") {
+        return false;
+    }
+    // (Of a dropped column too: its companion is no column of the user's.)
+    let beside = |base: &str| fields.iter().any(|f| f.name.eq_ignore_ascii_case(base));
+    if nullable::is_flag(name) {
+        return beside(&name[nullable::NULL_FLAG_PREFIX.len()..]);
+    }
+    if nullable::is_tick_digit(name) {
+        return beside(&name[nullable::TICK_DIGIT_PREFIX.len()..]);
+    }
+    if let Some((base, _)) = collation::companion_of(name) {
+        return beside(base);
+    }
+    if let Some((base, _)) = crate::core::search::companion_of(name) {
+        return beside(base);
+    }
+    if expression_key::is_column(name) {
+        // The hash of the expression, as `expression_key` names it.
+        let hash = &name[expression_key::PREFIX.len()..];
+        return hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    name == row_version::COLUMN || (name == crate::core::ledger_hooks::LEDGER_TS && field.db_type == DbType::I64)
+}
+
+/// The first of `fields` whose values are not in one of `groups`, though
+/// rows were written with them: before 1.2.10 a row group left out every
+/// column whose name begins with `__`, a user's too. A column added after
+/// the group was written is not in it either, and reads NULL there; the two
+/// cannot be told apart, so a column with such a name is never read as NULL.
+fn left_out<'a, 'g>(
+    fields: impl IntoIterator<Item = &'a SchemaField>,
+    groups: impl IntoIterator<Item = &'g std::sync::Arc<GroupMeta>>,
+) -> Option<&'a SchemaField> {
+    let named: Vec<&SchemaField> = fields.into_iter().filter(|f| f.name.starts_with("__")).collect();
+    if named.is_empty() {
+        return None;
+    }
+    let mut groups = groups.into_iter();
+    groups.find_map(|g| named.iter().copied().find(|f| !g.fields.contains(&f.write_order)))
+}
+
+/// What a statement is told that needs `field`, which [`left_out`] found.
+fn refuse_left_out(table: &str, field: &SchemaField) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::Unsupported,
+        format!(
+            "column \"{0}\" cannot be read: row groups of \"{table}\" were written without it (before 1.2.10 columns whose names begin with \
+             \"__\" were left out), and reading it as NULL is not supported; the other columns can be read, and DROP COLUMN \"{0}\" keeps them",
+            field.name
+        ),
+    )
 }
 
 /// The class a field is stored as. A number whose slot is not the type's
@@ -415,6 +475,9 @@ pub async fn view<S: StorageIO>(table: &Table<S>, visibility: &Visibility, field
         let mut state = table.columnar_changes.state.lock().await;
         state.load(table).await?;
         let seen = |g: &&std::sync::Arc<GroupMeta>| visibility.visible(false, g.created_tx, g.dropped_tx.unwrap_or(NO_TX));
+        if let Some(field) = left_out(fields, state.live().iter().filter(seen)) {
+            return Err(refuse_left_out(&table.schema.name, field));
+        }
         let groups: Vec<_> = state.live().iter().filter(seen).map(|g| (g.clone(), None)).collect();
         (groups, Vec::new(), 0, slots >= MOVE_AT)
     } else {
@@ -422,6 +485,11 @@ pub async fn view<S: StorageIO>(table: &Table<S>, visibility: &Visibility, field
         state.load(table).await?;
         if state.live().iter().any(|g| g.rows as u64 != g.slots) {
             // Written before a group had a row for every slot.
+            return Ok(None);
+        }
+        if left_out(fields, state.live()).is_some() {
+            // The row files have its values: the row executor's, until the
+            // table is frozen again ([`freeze`]).
             return Ok(None);
         }
         let groups: Vec<_> = state.live().iter().map(|g| (g.clone(), state.changed.get(&g.id).map(|c| c.gone.clone()))).collect();
@@ -618,6 +686,16 @@ pub async fn freeze<S: StorageIO>(table: &Table<S>, all: bool) -> io::Result<Fro
     let lock = freeze_lock(&table.io_schema.get_name());
     let _held = lock.lock().await;
     let mut out = Frozen::default();
+    let without = {
+        let live = group_fields(&table.schema.fields);
+        let mut state = table.columnar_changes.state.lock().await;
+        state.load(table).await?;
+        left_out(live.iter().map(|(f, _)| f), state.live()).is_some()
+    };
+    if without {
+        // The groups are copies: made again from the row files, with it.
+        unfreeze(table).await?;
+    }
     drop_dead(table).await?;
     loop {
         let (rows, more) = freeze_one(table, all).await?;
@@ -1008,8 +1086,19 @@ impl Encoded {
 }
 
 /// The row groups of column-only `table` that `visibility` sees, to be read
-/// one by one ([`read_group`]) while [`held`] is held.
+/// one by one ([`read_group`]) while [`held`] is held: refused when one of
+/// them lacks the values of a column, which would be read as NULL.
 pub async fn seen<S: StorageIO>(table: &Table<S>, visibility: &Visibility) -> io::Result<Vec<std::sync::Arc<GroupMeta>>> {
+    let groups = groups_seen(table, visibility).await?;
+    let live = group_fields(&table.schema.fields);
+    match left_out(live.iter().map(|(f, _)| f), &groups) {
+        Some(field) => Err(refuse_left_out(&table.schema.name, field)),
+        None => Ok(groups),
+    }
+}
+
+/// [`seen`], whatever columns they have.
+async fn groups_seen<S: StorageIO>(table: &Table<S>, visibility: &Visibility) -> io::Result<Vec<std::sync::Arc<GroupMeta>>> {
     if !table.schema.special.is_column_only() {
         return Err(io::Error::other(format!("{} is not a column-only table", table.schema.name)));
     }
@@ -1039,7 +1128,7 @@ pub async fn largest<S: StorageIO>(table: &Table<S>, field: &SchemaField, tx: u6
     let mut most: Option<i64> = None;
     let snapshots = [table.visibility_for(FROZEN_TX), table.visibility_for(tx)];
     for visibility in &snapshots {
-        for g in seen(table, visibility).await? {
+        for g in groups_seen(table, visibility).await? {
             // (A column the group was written without reads NULL.)
             let Some(chunk) = g.fields.iter().position(|f| *f == field.write_order).and_then(|at| g.columns.get(at)) else {
                 continue;
@@ -1111,11 +1200,14 @@ pub async fn move_back<S: StorageIO>(table: &Table<S>, tx: u64) -> io::Result<u6
         .map(|f| {
             if f.is_deleted {
                 From::Nothing
+            } else if let Some(at) = live.iter().position(|(l, _)| l.write_order == f.write_order) {
+                // (First: a user's column may be named like a flag.)
+                From::Column(at)
             } else if nullable::is_flag(&f.name) {
                 let of = &f.name[nullable::NULL_FLAG_PREFIX.len()..];
                 live.iter().position(|(l, _)| l.name.eq_ignore_ascii_case(of)).map_or(From::Nothing, From::IsNull)
             } else {
-                live.iter().position(|(l, _)| l.write_order == f.write_order).map_or(From::Nothing, From::Column)
+                From::Nothing
             }
         })
         .collect();
@@ -1239,7 +1331,12 @@ pub async fn delete_where(
                 None => None,
             });
         }
-        let mut loading = Loading::new(&**table);
+        // A column [`left_out`] of the group is left out of the new one: its
+        // values are not known, and NULLs would say they were.
+        let kept: Vec<SchemaField> =
+            live.iter().map(|(f, _)| f).filter(|f| !f.name.starts_with("__") || g.fields.contains(&f.write_order)).cloned().collect();
+        let fresh = || Loading { cells: Cells::new(&**table, &kept), most: rows_most_of(&**table) };
+        let mut loading = fresh();
         for (i, hit) in hit.iter().enumerate().take(g.rows as usize) {
             if *hit {
                 gone += 1;
@@ -1271,7 +1368,7 @@ pub async fn delete_where(
             }
             loading.push(&row)?;
             if loading.full() {
-                made.extend(std::mem::replace(&mut loading, Loading::new(&**table)).encode()?);
+                made.extend(std::mem::replace(&mut loading, fresh()).encode()?);
             }
         }
         made.extend(loading.encode()?);
