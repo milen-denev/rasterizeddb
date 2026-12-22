@@ -178,7 +178,7 @@ pub fn split_with(sql: &str) -> Result<Option<(Vec<CteDef>, String)>, String> {
 ///
 /// `None` when the item has no name this can determine — refused rather than
 /// invented, since the outer query refers to these by name.
-fn item_label(item: &str) -> Option<String> {
+pub(crate) fn item_label(item: &str) -> Option<String> {
     let item = item.trim();
     if item.is_empty() {
         return None;
@@ -3841,6 +3841,11 @@ async fn materialize_derived_inner(
 
     if !found_any {
         return Ok(None);
+    }
+    // `JOIN … USING` with what was a derived table whose columns its text did
+    // not tell (a `*`, a function's): it is a relation now (`join_using`).
+    if let Some(rewritten) = crate::core::rql::join_using::rewrite_statement(&current, &columns_of) {
+        current = rewritten.map_err(|(_, message)| message)?;
     }
     // A window whose keys are computed (`OVER (ORDER BY x / 3)`) over what
     // was a derived table or a function until now: its columns are known, so
