@@ -138,7 +138,7 @@ async fn the_page_does_what_its_buttons_say() {
     let directory = std::env::temp_dir().join(format!("studio-live-{}", std::process::id()));
     std::fs::create_dir_all(&directory).unwrap();
     let file = directory.join("events.crdb");
-    page(&mut studio, Msg::ExportTo(false, Some(file.clone()))).await;
+    page(&mut studio, Msg::ExportTo(EVENTS.into(), false, Some(file.clone()))).await;
     assert_eq!(rows(&studio, EVENTS).await, 3000, "an export leaves the rows");
     let picked = rdb_studio::analytics::read_header(file).await.unwrap();
     assert_eq!((picked.info.rows, picked.info.columns.len()), (3000, 3));
@@ -151,7 +151,14 @@ async fn the_page_does_what_its_buttons_say() {
     // Once: the same file again takes nothing.
     page(&mut studio, Msg::Import).await;
     assert_eq!(rows(&studio, COPY).await, 3000);
-    page(&mut studio, Msg::ExportTo(true, Some(directory.join("drained.crdb")))).await;
+    // Another table picked while the save dialog is open: the drain is still
+    // of the one whose button was pressed, and only once it is agreed to.
+    page(&mut studio, Msg::Pick(EVENTS.into())).await;
+    page(&mut studio, Msg::ExportTo(COPY.into(), true, Some(directory.join("drained.crdb")))).await;
+    assert_eq!(rows(&studio, COPY).await, 3000, "nothing before the question is answered");
+    common::send(&mut studio, Message::ModalSubmit).await;
+    assert_eq!(rows(&studio, EVENTS).await, 3000, "the table picked meanwhile keeps its rows");
+    page(&mut studio, Msg::Pick(COPY.into())).await;
     assert_eq!(rows(&studio, COPY).await, 0, "a drain takes them");
     assert_eq!(studio.analytics.transfer.log.len(), 4);
     assert!(studio.analytics.transfer.running.is_none());

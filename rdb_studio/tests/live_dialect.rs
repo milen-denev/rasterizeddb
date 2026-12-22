@@ -342,10 +342,12 @@ async fn exercise(session: &Session) {
     // same database, in parallel with this one, so one listed above can be
     // gone by the time it is asked about. They are not the fixture.
     for table in tables.iter().filter(|t| !(t.name.starts_with("rdb_studio_") && t.name.ends_with("_probe"))) {
-        let stats = session
-            .query(&dialect::table_stats_sql(flavor, &table.name))
-            .await
-            .unwrap_or_else(|e| panic!("{flavor}: table stats for {}: {e}", table.name));
+        let stats = match session.query(&dialect::table_stats_sql(flavor, &table.name)).await {
+            Ok(stats) => stats,
+            // Listed to a role that may not read it.
+            Err(e) if e.contains("is a system catalog") => continue,
+            Err(e) => panic!("{flavor}: table stats for {}: {e}", table.name),
+        };
         assert!(
             !dialect::parse_stats(&stats).is_empty(),
             "{flavor}: no statistics for {}", table.name
@@ -1507,7 +1509,10 @@ async fn a_role_is_created_repassworded_and_dropped() {
         .execute(&dialect::role_password_sql(name, "second").unwrap())
         .await
         .unwrap_or_else(|e| panic!("{flavor}: alter role: {e}"));
-    if logs_in_by_password {
+    // A listener that trusts whoever connects never looks at the password.
+    if logs_in_by_password && conn::connect(as_role("neither")).await.is_ok() {
+        eprintln!("skipped: {flavor} does not ask for a password here");
+    } else if logs_in_by_password {
         assert!(
             conn::connect(as_role("first'pw")).await.is_err(),
             "{flavor}: the old password still works"
@@ -2030,13 +2035,19 @@ async fn exercise_sessions_and_functions(variable: &str, flavor: Flavor) {
 
     let holder = open(variable, flavor).await.unwrap();
     holder.query("SELECT pg_advisory_lock(424242)").await.expect("an advisory lock");
-    let locks = session.query(monitor::LOCKS_SQL).await.unwrap_or_else(|e| panic!("locks: {e}"));
-    let names = session.query(monitor::RELATION_NAMES_SQL).await.unwrap_or_else(|e| panic!("names: {e}"));
-    let locks = monitor::parse_locks(&locks, &names);
-    assert!(
-        locks.iter().any(|l| l.kind == "advisory" && l.granted && l.target.contains("424242")),
-        "{flavor}: {locks:?}"
-    );
+    match session.query(monitor::LOCKS_SQL).await {
+        // Before 1.2.9; the page says so.
+        Err(e) if flavor == Flavor::Rasterized && e.contains("pg_locks") => eprintln!("skipped: no pg_locks"),
+        Err(e) => panic!("locks: {e}"),
+        Ok(locks) => {
+            let names = session.query(monitor::RELATION_NAMES_SQL).await.unwrap_or_else(|e| panic!("names: {e}"));
+            let locks = monitor::parse_locks(&locks, &names);
+            assert!(
+                locks.iter().any(|l| l.kind == "advisory" && l.granted && l.target.contains("424242")),
+                "{flavor}: {locks:?}"
+            );
+        }
+    }
     let _ = holder.query("SELECT pg_advisory_unlock(424242)").await;
 
     let mut form = functions::Form { name: "studio_live_add".into(), ..Default::default() };

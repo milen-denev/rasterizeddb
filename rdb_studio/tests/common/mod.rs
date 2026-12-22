@@ -54,8 +54,10 @@ pub fn profile(url: &str, flavor: Flavor) -> Connection {
 }
 
 pub async fn connected(url: &str, flavor: Flavor) -> Studio {
-    let session = rdb_studio::conn::connect(profile(url, flavor)).await.unwrap_or_else(|e| panic!("{url}: {e}"));
+    let form = profile(url, flavor);
+    let session = rdb_studio::conn::connect(form.clone()).await.unwrap_or_else(|e| panic!("{url}: {e}"));
     let (mut studio, _) = Studio::new(None);
+    studio.form = form;
     send(&mut studio, Message::Connected(Ok(session))).await;
     studio
 }

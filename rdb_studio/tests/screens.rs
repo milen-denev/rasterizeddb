@@ -100,7 +100,74 @@ async fn every_page_draws() {
             analytics_pages(&mut studio).await;
         }
         dialogs(&mut studio, prefix, flavor).await;
+        moments(&mut studio, prefix).await;
     }
+}
+
+/// What the pages look like in the middle of something, or after it failed.
+async fn moments(studio: &mut Studio, prefix: &str) {
+    if studio.tables.iter().any(|t| t.name == "customers") {
+        send(studio, Message::SelectTab(Tab::Data)).await;
+        send(studio, Message::SelectTable("customers".into())).await;
+        send(studio, Message::DataFilter("no_such_column = 1".into())).await;
+        send(studio, Message::ApplyDataFilter).await;
+        assert!(studio.data_error.is_some());
+        draw(studio, &format!("{prefix}-rows-filter-refused"));
+        send(studio, Message::ClearDataFilter).await;
+        send(studio, Message::SelectTable("customers".into())).await;
+
+        send(studio, Message::BeginInsert).await;
+        send(studio, Message::InsertValue(0, "1".into())).await;
+        send(studio, Message::InsertValue(1, "Ada".into())).await;
+        send(studio, Message::CommitInsert).await;
+        assert!(studio.row_error.is_some(), "a second customer 1 is refused: {:?}", studio.status);
+        draw(studio, &format!("{prefix}-rows-insert-refused"));
+        send(studio, Message::CancelInsert).await;
+        small(studio, &format!("{prefix}-rows-small")).await;
+
+        send(studio, Message::SelectTab(Tab::Tables)).await;
+        small(studio, &format!("{prefix}-tables-small")).await;
+    }
+
+    studio.editor =
+        text_editor::Content::with_text("SELECT 1;\nDELETE FROM customers;\nALTER TABLE orders DROP COLUMN note");
+    send(studio, Message::SelectTab(Tab::Query)).await;
+    send(studio, Message::RunQuery).await;
+    assert!(studio.modal.is_some(), "it asks first");
+    draw(studio, &format!("{prefix}-dialog-run"));
+    send(studio, Message::ModalCancel).await;
+
+    send(
+        studio,
+        Message::Confirm {
+            title: "Drop table".into(),
+            body: "This permanently removes `no_such_table` and every row in it.".into(),
+            statement: "DROP TABLE \"no_such_table\"".into(),
+            refresh: rdb_studio::app::Refresh::Tables,
+        },
+    )
+    .await;
+    send(studio, Message::ModalSubmit).await;
+    assert!(studio.modal_error.is_some());
+    draw(studio, &format!("{prefix}-dialog-confirm-refused"));
+    send(studio, Message::ModalCancel).await;
+
+    send(studio, Message::SelectTab(Tab::Activity)).await;
+    let slowest = studio.activity.as_ref().and_then(|a| {
+        let (recent, shapes) = a.shown(false);
+        rdb_studio::model::ActivitySnapshot::slowest(&recent, &shapes).map(|(_, s)| s.to_string())
+    });
+    if let Some(statement) = slowest {
+        send(studio, Message::PickStatement(statement)).await;
+        draw(studio, &format!("{prefix}-activity-picked"));
+    }
+}
+
+/// The smallest window anyone would work in.
+async fn small(studio: &mut Studio, name: &str) {
+    send(studio, Message::Resized(1024.0)).await;
+    draw_at(studio, name, (1024.0, 640.0));
+    send(studio, Message::Resized(rdb_studio::app::WINDOW_WIDTH)).await;
 }
 
 async fn editor(studio: &mut Studio, prefix: &str) {
@@ -176,6 +243,11 @@ async fn analytics_pages(studio: &mut Studio) {
         send(studio, Message::Analytics(Msg::Section(section))).await;
         draw(studio, &format!("rdb-analytics-{}", section.label().to_lowercase().replace(' ', "-")));
     }
+    // Asked, and not agreed to.
+    let to = PathBuf::from("/srv/exports/archive_log.crdb");
+    send(studio, Message::Analytics(Msg::ExportTo("archive_log".into(), true, Some(to)))).await;
+    draw(studio, "rdb-dialog-drain");
+    send(studio, Message::ModalCancel).await;
 }
 
 async fn dialogs(studio: &mut Studio, prefix: &str, flavor: Flavor) {
@@ -211,7 +283,6 @@ async fn dialogs(studio: &mut Studio, prefix: &str, flavor: Flavor) {
     draw(studio, &format!("{prefix}-palette"));
     send(studio, Message::Palette(palette::Msg::Open)).await;
 
-    // The smallest window anyone would work in.
     send(studio, Message::SelectTab(Tab::Query)).await;
-    draw_at(studio, &format!("{prefix}-query-small"), (1024.0, 640.0));
+    small(studio, &format!("{prefix}-query-small")).await;
 }
