@@ -176,3 +176,86 @@ async fn a_snapshot_older_than_an_added_column_is_refused() {
         );
     }
 }
+
+/// The code and the message of an `ErrorResponse`'s body.
+fn code_and_message(body: &str) -> (String, String) {
+    let field = |tag: char| body.split('\0').find_map(|f| f.strip_prefix(tag)).unwrap_or_default().to_string();
+    (field('C'), field('M'))
+}
+
+/// Runs `sql` through Parse, Bind and Execute; its error's code and message.
+async fn refused_when_prepared(db: &Arc<Database>, sql: &str) -> (String, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut s = session(db);
+    let mut batch = Vec::new();
+    let mut message = |tag: u8, body: &[u8]| {
+        batch.push(tag);
+        batch.extend_from_slice(&((body.len() + 4) as i32).to_be_bytes());
+        batch.extend_from_slice(body);
+    };
+    message(b'P', &[&b"\0"[..], sql.as_bytes(), &b"\0\0\0"[..]].concat());
+    message(b'B', b"\0\0\0\0\0\0\0\0");
+    message(b'E', b"\0\0\0\0\0");
+    message(b'S', b"");
+    message(b'X', b"");
+    s.client.write_all(&batch).await.unwrap();
+    Box::pin(run_message_loop_inner(db, &mut s.state, &mut s.server)).await.expect("the session ended cleanly");
+    loop {
+        let kind = s.client.read_u8().await.unwrap();
+        let len = s.client.read_i32().await.unwrap() as usize;
+        let mut body = vec![0u8; len - 4];
+        s.client.read_exact(&mut body).await.unwrap();
+        match kind {
+            b'E' => return code_and_message(&String::from_utf8_lossy(&body)),
+            b'Z' => panic!("{sql} did not fail"),
+            _ => {}
+        }
+    }
+}
+
+/// The engine leads a message with its code so that it keeps it from one
+/// statement to the next; a client is given it as a field, once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_message_reaches_the_client_without_its_code_in_front() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE dz (id INT, v BIGINT, w BIGINT) USING column_only").await;
+    put(&db, &mut s, "dz", &["(1, 10, 2)", "(2, 20, 0)"], Lie::Grouped).await;
+    let sql = "SELECT sum(v / w) FROM dz";
+    let want = ("22012".to_string(), "division by zero".to_string());
+    assert_eq!(code_and_message(&failed(&db, &mut s, sql).await), want);
+    assert_eq!(refused_when_prepared(&db, sql).await, want);
+
+    // Refused by the table, and by a partition of the table named.
+    ok(&db, &mut s, "CREATE ANALYTICS TABLE oc (ts TIMESTAMPTZ NOT NULL, v BIGINT) WITH (partition_interval = '1 month', column_only_after = '0')").await;
+    ok(&db, &mut s, "INSERT INTO oc VALUES ('2026-01-06 00:00:00+00', 5)").await;
+    for sql in ["UPDATE dz SET v = 0", "UPDATE oc SET v = 0 WHERE v = 5", "ALTER TABLE dz ADD COLUMN u INT CHECK (u > 0)"] {
+        let (code, message) = code_and_message(&failed(&db, &mut s, sql).await);
+        assert_eq!(code, "0A000", "{sql}: {message}");
+        assert!(!message.starts_with("0A000"), "{sql}: {message}");
+        let (code, message) = refused_when_prepared(&db, sql).await;
+        assert_eq!(code, "0A000", "{sql}: {message}");
+        assert!(!message.starts_with("0A000"), "{sql}: {message}");
+    }
+}
+
+#[test]
+fn only_a_messages_own_code_is_taken_off() {
+    for (message, code, want) in [
+        ("22012: division by zero", "22012", "division by zero"),
+        ("0A000: no", "0A000", "no"),
+        // Another code, or none, or what only looks like one.
+        ("22012: division by zero", "XX000", "22012: division by zero"),
+        ("division by zero", "22012", "division by zero"),
+        ("22012:division", "22012", "22012:division"),
+        ("22012: ", "22012", "22012: "),
+        ("süß: no", "22012", "süß: no"),
+        // The gateway reads this one in the message.
+        ("RDB02: not here", "RDB02", "RDB02: not here"),
+    ] {
+        assert_eq!(without_code(message, code), want, "{message} {code}");
+        if code != "XX000" && message.starts_with(code) && message[5..].starts_with(':') {
+            assert_eq!(sqlstate_for(message), code, "{message}");
+        }
+    }
+}

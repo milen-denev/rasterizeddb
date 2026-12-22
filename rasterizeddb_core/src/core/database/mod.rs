@@ -7922,6 +7922,9 @@ fn with_sqlstate(mut answer: Vec<u8>) -> Vec<u8> {
         return answer;
     }
     let code = crate::pgwire::sqlstate_of_message(message);
+    // Said once, at the end: not in front of the message too.
+    let led = message.len() - crate::pgwire::without_code(message, code).len();
+    answer.drain(at + 1..at + 1 + led);
     answer.extend_from_slice(format!(" (SQLSTATE {code})").as_bytes());
     answer
 }

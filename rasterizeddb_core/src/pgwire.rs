@@ -15577,6 +15577,25 @@ fn insert_arity_refusal_of(database: &Database, sql: &str) -> Option<&'static st
     crate::core::rql::executor::insert_arity_refusal(view.schema(), sql)
 }
 
+/// `message` without the code it leads with (`22012: division by zero`),
+/// when that is `sqlstate`, which the client is given in a field of its own.
+///
+/// Only for text that leaves the server: inside it a message travels alone,
+/// and its code is read back from it ([`sqlstate_for`]). A sharding refusal
+/// (`RDB02`) keeps its code, which the gateway looks for in the message.
+pub(crate) fn without_code<'m>(message: &'m str, sqlstate: &str) -> &'m str {
+    if sqlstate.len() != 5 || sqlstate.starts_with("RDB") {
+        return message;
+    }
+    match message.get(..5) {
+        Some(head) if head.eq_ignore_ascii_case(sqlstate) => match message[5..].strip_prefix(": ") {
+            Some(rest) if !rest.trim().is_empty() => rest,
+            _ => message,
+        },
+        _ => message,
+    }
+}
+
 pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     let raw = message.to_ascii_lowercase();
     // Matched outside quoted text: a message quotes the value or statement
@@ -15610,7 +15629,9 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     for code in [
         "RDB02", "RDB03", "57P03", "0A000", "22003", "42501", "XX000", "55000", "XX001", "42601", "42704", "42P01",
         "42710", "22023", "22021", "42809", "42602", "58030", "22007", "22001", "25001", "08007", "25006",
-        "53100", "3D000",
+        "53100", "3D000", "08P01", "21000", "22008", "22012", "22014", "22P02", "23502", "23503", "23505", "23514",
+        "25P01", "28000", "2BP01", "40001", "42702", "42703", "42803", "42804", "42883", "42939", "42P10", "42P17",
+        "42P20", "53200", "53400", "54000", "54001", "55006", "57014",
     ] {
         if message.get(..code.len()).is_some_and(|head| head.eq_ignore_ascii_case(code))
             && message[code.len()..].starts_with(':')
@@ -22050,6 +22071,9 @@ where
     for notice in crate::core::notice::drain() {
         send_engine_notice(stream, &notice).await?;
     }
+    // A reply another statement reads (`internal_run`) keeps the code in the
+    // message: that statement may pass the message on without its field.
+    let message = if INTERNAL_RUN.try_with(|_| ()).is_ok() { message } else { without_code(message, sqlstate) };
     // A name stored with its spaces stood in for, as the client wrote it.
     let message = crate::core::sql_scan::shown_spaces(message);
     // Each field ends at a NUL: one inside the text ended the message early
