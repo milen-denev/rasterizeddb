@@ -15790,19 +15790,18 @@ async fn insert_from_select(
         return Some(result);
     }
 
-    // A scanned row reports a document, a byte string and an array by their
-    // physical type, which is text, so their stored bytes were written back as
-    // a text literal: copying a JSONB column failed with 22P02. The query's
-    // declared output types say what each value really is.
+    // A scanned row reports every type of varying length (a document, an
+    // array, a range, a bit string, a path, a vector) by its physical type,
+    // which is text, so its stored bytes were written back as a text literal:
+    // copying a JSONB column failed with 22P02, and a range's with a NUL in
+    // the message. The query's declared output types say what each value
+    // really is.
     let declared = {
         let declared = crate::core::rql::cte::declared_item_types(select_sql, database);
         if declared.is_empty() { star_output_types(select_sql, database) } else { declared }
     };
     let erased = |t: &crate::core::db_type::DbType| {
-        matches!(
-            t,
-            crate::core::db_type::DbType::JSONB | crate::core::db_type::DbType::BYTEA | crate::core::db_type::DbType::ARRAY
-        )
+        t.physical() == crate::core::db_type::DbType::STRING && *t != crate::core::db_type::DbType::STRING
     };
     // A `timestamptz` item's literal carries its `+00`, so a text column
     // takes PostgreSQL's text; a `timestamp` column reading it discards the
@@ -15813,6 +15812,10 @@ async fn insert_from_select(
         let mut parts: Vec<String> = Vec::with_capacity(row.columns.len());
         for (at, column) in row.columns.iter().enumerate() {
             let column_type = match declared.get(at).cloned().flatten() {
+                // (Its elements' type is not in its text.)
+                Some(crate::core::db_type::DbType::ARRAYOF(_)) if column.column_type != crate::core::db_type::DbType::NULL => {
+                    crate::core::db_type::DbType::ARRAY
+                }
                 Some(t) if erased(&t) && column.column_type != crate::core::db_type::DbType::NULL => t,
                 _ => column.column_type.clone(),
             };
@@ -15843,6 +15846,8 @@ async fn insert_from_select(
             } else {
                 crate::core::rql::subquery::value_to_literal(&column_type, column.data.into_slice())
             };
+            // (No value of a range, a shape or a vector is without bytes.)
+            let literal = literal.or_else(|| column.data.into_slice().is_empty().then(|| "NULL".to_string()));
             let Some(literal) = literal else {
                 return Some(ddl_error(&format!(
                     "INSERT … SELECT returned a {} value that cannot be written",

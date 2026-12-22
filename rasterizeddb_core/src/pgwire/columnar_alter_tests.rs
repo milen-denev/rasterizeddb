@@ -259,3 +259,93 @@ fn only_a_messages_own_code_is_taken_off() {
         }
     }
 }
+
+/// Types of varying length are stored as bytes, and `INSERT … SELECT` wrote
+/// those bytes down as text.
+#[tokio::test(flavor = "multi_thread")]
+async fn insert_select_carries_ranges_bits_shapes_and_arrays() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    let columns = "id INT, i4 INT4RANGE, i8 INT8RANGE, n NUMRANGE, ts TSRANGE, tz TSTZRANGE, d DATERANGE, b BIT(4), vb VARBIT, \
+                   p PATH, g POLYGON, a INT[], ta TEXT[], x BYTEA, j JSONB";
+    ok(&db, &mut s, &format!("CREATE TABLE src ({columns})")).await;
+    let rows = [
+        "(1, '[1,5]', '(,10)', '[1.5,2.5)', '[2026-01-01 08:00,2026-01-02)', '[2026-01-01 08:00+00,)', '[2026-01-01,2026-01-03]', \
+         '1010', '10111', '((0,0),(1,1),(2,0))', '((0,0),(1,1),(2,0))', '{1,NULL,3}', '{\"a b\",\"it''s\"}', '\\x00ff', '{\"k\": 1}')",
+        "(2, 'empty', 'empty', 'empty', 'empty', 'empty', 'empty', '0000', '0', '[(0,0),(1.5,1)]', '((1,2),(3,4))', '{}', '{}', '\\x01', '[]')",
+        "(3, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL)",
+    ];
+    ok(&db, &mut s, &format!("INSERT INTO src VALUES {}", rows.join(", "))).await;
+    let want = pg_rows(&db, &mut s, "SELECT * FROM src ORDER BY id").await;
+    assert_eq!(want[0][1].as_deref(), Some("[1,6)"));
+    assert_eq!(want[0][7].as_deref(), Some("1010"));
+    assert_eq!(want[0][10].as_deref(), Some("((0,0),(1,1),(2,0))"));
+    assert!(want[2][1..].iter().all(Option::is_none));
+
+    ok(&db, &mut s, &format!("CREATE TABLE by_star ({columns})")).await;
+    ok(&db, &mut s, "INSERT INTO by_star SELECT * FROM src").await;
+    assert_eq!(pg_rows(&db, &mut s, "SELECT * FROM by_star ORDER BY id").await, want, "row to row");
+    // By name, in another order.
+    ok(&db, &mut s, "CREATE TABLE by_name (g POLYGON, i4 INT4RANGE, id INT, b BIT(4))").await;
+    ok(&db, &mut s, "INSERT INTO by_name (id, b, i4, g) SELECT id, b, i4, g FROM src WHERE id < 3").await;
+    assert_eq!(
+        read(&db, &mut s, "SELECT id, b, i4, g FROM by_name ORDER BY id").await,
+        "1|1010|[1,6)|((0,0),(1,1),(2,0));2|0000|empty|((1,2),(3,4))"
+    );
+
+    // Out of row groups. (A column-only table keeps no JSON.)
+    let columns = columns.trim_end_matches(", j JSONB");
+    let names = "id, i4, i8, n, ts, tz, d, b, vb, p, g, a, ta, x";
+    let want = pg_rows(&db, &mut s, &format!("SELECT {names} FROM src ORDER BY id")).await;
+    for using in ["columnar", "column_only"] {
+        for lie in LIES {
+            let from = format!("{using}_{}", format!("{lie:?}").to_lowercase());
+            ok(&db, &mut s, &format!("CREATE TABLE {from} ({columns}) USING {using}")).await;
+            for id in 1..=3 {
+                ok(&db, &mut s, &format!("INSERT INTO {from} SELECT {names} FROM src WHERE id = {id}")).await;
+                if using == "column_only" && (lie == Lie::Grouped || lie == Lie::Both && id == 2) {
+                    declared_partition_statements::analytics::move_waiting(&db, &from).await.map_err(|e| e.1.clone()).unwrap();
+                }
+            }
+            ok(&db, &mut s, &format!("CREATE TABLE to_{from} ({columns})")).await;
+            ok(&db, &mut s, &format!("INSERT INTO to_{from} SELECT * FROM {from}")).await;
+            assert_eq!(pg_rows(&db, &mut s, &format!("SELECT * FROM to_{from} ORDER BY id")).await, want, "{from}");
+        }
+    }
+}
+
+#[cfg(feature = "vector")]
+#[tokio::test(flavor = "multi_thread")]
+async fn insert_select_carries_vectors() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE v1 (id INT, e VECTOR(3))").await;
+    ok(&db, &mut s, "INSERT INTO v1 VALUES (1, '[1,0.5,-2]'), (2, NULL)").await;
+    ok(&db, &mut s, "CREATE TABLE v2 (id INT, e VECTOR(3))").await;
+    ok(&db, &mut s, "INSERT INTO v2 SELECT id, e FROM v1").await;
+    assert_eq!(read(&db, &mut s, "SELECT id, e FROM v2 ORDER BY id").await, "1|[1,0.5,-2];2|");
+}
+
+/// Each field of an `ErrorResponse` ends at a NUL: one in the text itself
+/// cost the client its place in the stream.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_nul_in_an_error_keeps_the_connection() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    send_error_response(&mut s.server, "22P02", "malformed range literal: \"\0\0\u{1}\"").await.unwrap();
+    send_command_complete(&mut s.server, "SELECT 0").await.unwrap();
+    use tokio::io::AsyncReadExt;
+    let mut seen = Vec::new();
+    for _ in 0..2 {
+        let kind = s.client.read_u8().await.unwrap();
+        let len = s.client.read_i32().await.unwrap() as usize;
+        let mut body = vec![0u8; len - 4];
+        s.client.read_exact(&mut body).await.unwrap();
+        if kind == b'E' {
+            let (code, message) = code_and_message(&String::from_utf8_lossy(&body));
+            assert_eq!((code.as_str(), message.as_str()), ("22P02", "malformed range literal: \"\\0\\0\u{1}\""));
+        }
+        seen.push(kind);
+    }
+    assert_eq!(seen, [b'E', b'C']);
+}
