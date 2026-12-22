@@ -2255,7 +2255,7 @@ impl Database {
                 transactions.set_row_locks(&row_locks);
                 row_locks
             },
-            schema_generation: StdArc::new(std::sync::atomic::AtomicU64::new(0).into()),
+            schema_generation: StdArc::new(std::sync::atomic::AtomicU64::new(first_schema_generation()).into()),
             shape_epoch: std::sync::atomic::AtomicU64::new(0).into(),
             replication: replication.clone(),
             location: (!in_memory).then(|| location.to_string()),
@@ -8802,6 +8802,15 @@ fn rows_of(response: &[u8]) -> u64 {
         Some(2) => crate::core::row::row::count_serialized_rows(&response[1..]),
         _ => 0,
     }
+}
+
+/// Where a database's `schema_generation` starts: each instance opened in
+/// this process counts from a number of its own, so a database dropped and
+/// created again under its name never repeats a generation the first one had
+/// (a gateway tells the two apart by it, `shard::rshard`).
+fn first_schema_generation() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) << 32
 }
 
 /// Bumps the schema generation when dropped — that is, once the change it
