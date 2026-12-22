@@ -1704,7 +1704,7 @@ impl NativeSession {
         &self,
         listener: Option<std::time::Duration>,
     ) -> crate::core::cancel::StatementCancel {
-        let (timeout, lock_timeout, _, memory) = self.role_settings.get().copied().unwrap_or_default();
+        let (timeout, lock_timeout, _, memory, _) = self.role_settings.get().copied().unwrap_or_default();
         let timeout = match timeout {
             Some(0) => None,
             Some(ms) => Some(std::time::Duration::from_millis(ms)),

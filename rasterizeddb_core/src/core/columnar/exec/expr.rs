@@ -747,6 +747,7 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                 Func::Ltrim | Func::Rtrim | Func::Left | Func::Right | Func::Replace | Func::SplitPart => Ty::Str,
                 Func::StartsWith => Ty::Bool,
                 Func::Row(_) => return Err("a row function bound twice".into()),
+                Func::ToWall(_) | Func::ToInstant(_) | Func::TruncOnWall(..) => return Err("a zone step bound twice".into()),
                 Func::Length | Func::Strpos => Ty::Int,
                 Func::Floor | Func::Ceil => match bound.iter().map(|b| b.ty).collect::<Vec<_>>()[..] {
                     [Ty::F64] => Ty::F64,

@@ -123,6 +123,7 @@ pub(crate) mod plpgsql_inline;
 pub mod triggers;
 pub mod merge;
 pub mod policies;
+pub(crate) mod zoned;
 pub mod privileges;
 
 #[cfg(test)]
