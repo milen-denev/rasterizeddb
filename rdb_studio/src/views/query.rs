@@ -476,7 +476,8 @@ fn footer<'a>(studio: &'a Studio, diagnostics: &[Diagnostic]) -> Element<'a, Mes
             .font(theme::MONO)
             .color(theme::TEXT_FAINT),
         if diagnostics.is_empty() {
-            text("· no problems").size(10).wrapping(iced::widget::text::Wrapping::None).font(theme::MONO).color(theme::TEXT_FAINT)
+            // Nothing to say, and the small window has no room to say it.
+            text(String::new()).size(10).wrapping(iced::widget::text::Wrapping::None)
         } else {
             text(format!("· {} · {}", plural(errors, "error"), plural(warnings, "warning")))
                 .size(10).wrapping(iced::widget::text::Wrapping::None)
@@ -498,7 +499,7 @@ fn footer<'a>(studio: &'a Studio, diagnostics: &[Diagnostic]) -> Element<'a, Mes
         container(place).width(Fill).clip(true),
         small_link("UNDO", studio.workbench.can_undo().then(|| send(Msg::Undo))),
         small_link("REOPEN TAB", (!studio.workbench.closed.is_empty()).then(|| send(Msg::Reopen))),
-        super::toggle("suggest while typing", studio.workbench.suggest, |v| send(Msg::Suggest(v))),
+        super::toggle("suggest", studio.workbench.suggest, |v| send(Msg::Suggest(v))),
     ]
     .spacing(8)
     .align_y(Center)
