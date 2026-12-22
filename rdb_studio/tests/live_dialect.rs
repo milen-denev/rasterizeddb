@@ -72,6 +72,11 @@ fn native_profile(rest: &str) -> Connection {
     let (rest, query) = rest.split_once('?').unwrap_or((rest, ""));
     let (credentials, place) = rest.rsplit_once('@').unwrap_or(("", rest));
     let (user, password) = credentials.split_once(':').unwrap_or((credentials, ""));
+    // `host:port/database`; a socket is a path of its own.
+    let (place, database) = match place.split_once('/') {
+        Some((server, database)) if !server.is_empty() => (server, database),
+        _ => (place, ""),
+    };
     let (host, port) = if place.starts_with('/') {
         (place.to_string(), rdb_studio::model::NATIVE_PORT)
     } else {
@@ -91,7 +96,7 @@ fn native_profile(rest: &str) -> Connection {
         flavor: Flavor::Rasterized,
         host,
         port,
-        database: String::new(),
+        database: database.to_string(),
         user: user.to_string(),
         password: password.to_string(),
         save_password: false,

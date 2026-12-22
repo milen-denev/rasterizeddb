@@ -782,6 +782,13 @@ impl ConfigEntry {
         self.set_with.split_whitespace().next().filter(|w| w.starts_with("--"))
     }
 
+    /// `1024 to 122880`, for a number the server bounds.
+    pub fn range(&self) -> Option<&str> {
+        let number = |text: &str| text.trim().parse::<f64>().is_ok();
+        let (low, high) = self.options.split_once(" to ")?;
+        (number(low) && number(high)).then_some(self.options.trim())
+    }
+
     /// The values this setting takes, when it takes a fixed set.
     ///
     /// The server's `options` when it reports them. Until every server does,
@@ -802,12 +809,17 @@ impl ConfigEntry {
                 _ => return Vec::new(),
             }
         };
+        if self.range().is_some() {
+            return Vec::new();
+        }
         // An empty entry is a value, not a gap: PostgreSQL's
         // `ssl_max_protocol_version` takes `''`, meaning no maximum, and lists
         // it among its `enumvals`. Only repeats are dropped.
         let mut seen = std::collections::HashSet::new();
+        // Some of RasterizedDB's settings list theirs as `on, off`.
+        let between = if options.contains('|') { '|' } else { ',' };
         options
-            .split('|')
+            .split(between)
             .map(str::trim)
             .filter(|o| seen.insert(o.to_string()))
             .map(|o| match o.strip_suffix('N') {

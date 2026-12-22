@@ -345,7 +345,7 @@ fn value_editor<'a>(key: &str, entry: &ConfigEntry, value: &str) -> Element<'a, 
     let choices = entry.choices();
     if choices.is_empty() {
         let key = key.to_string();
-        return text_input("", value)
+        let input = text_input("", value)
             .on_input({
                 let key = key.clone();
                 move |v| Message::ConfigEdit(key.clone(), v)
@@ -355,8 +355,13 @@ fn value_editor<'a>(key: &str, entry: &ConfigEntry, value: &str) -> Element<'a, 
             .size(12)
             .font(theme::MONO)
             .style(theme::input)
-            .width(Fill)
-            .into();
+            .width(Fill);
+        return match entry.range() {
+            Some(range) => {
+                column![input, text(range.to_string()).size(10).color(theme::TEXT_FAINT)].spacing(2).into()
+            }
+            None => input.into(),
+        };
     }
 
     let current = choice_of(&choices, value);

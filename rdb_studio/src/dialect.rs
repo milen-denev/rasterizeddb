@@ -3888,6 +3888,15 @@ mod tests {
         // The server's own list wins over every fallback.
         let reported = entry("mode", "async", "async|all");
         assert_eq!(reported.choices().len(), 2);
+        // RasterizedDB lists some with commas.
+        let commas = entry("key_reads_by_index", "on", "on, off");
+        assert_eq!(commas.choices().iter().map(|c| c.to_string()).collect::<Vec<_>>(), ["on", "off"]);
+        assert_eq!(choice_of(&commas.choices(), "off"), Some((1, String::new())));
+        // A range is not a choice of one.
+        let bounded = entry("row_group_rows", "122880", "1024 to 122880");
+        assert!(bounded.choices().is_empty());
+        assert_eq!(bounded.range(), Some("1024 to 122880"));
+        assert_eq!(mode.range(), None);
         // A number is a text box.
         assert!(entry("ack_timeout_ms", "5000", "").choices().is_empty());
         // PostgreSQL lists an empty value among an enum's choices.
