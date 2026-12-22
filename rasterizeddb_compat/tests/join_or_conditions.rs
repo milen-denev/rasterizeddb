@@ -302,3 +302,57 @@ async fn conditions_beside_an_or_and_inside_a_case() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// A joined write whose condition compares a value of its source with a
+/// constant, beside one on the target: the value was written into the
+/// recheck without its type, `'2024-02-29' = '2024-02-29'::date` held of no
+/// row, and the write passed them all over without an error.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_joined_write_rechecks_the_source_values_with_their_types() {
+    let server = TestServer::start().await.expect("server should start");
+    let pool = server.connect_sqlx().await.expect("should connect");
+    for sql in [
+        "CREATE TABLE t (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO t VALUES (1, 0), (2, 0), (3, 0)",
+        "CREATE TABLE c (id INT PRIMARY KEY, d DATE, ts TIMESTAMP, tz TIMESTAMPTZ, h TIME, u UUID, bo BOOLEAN, m INT)",
+        "INSERT INTO c VALUES (1, '2024-02-29', '2024-02-29 10:00', '2024-02-29 10:00+00', '10:00', '00000000-0000-0000-0000-000000000001', TRUE, 9), \
+         (2, '2024-02-29', '2024-02-29 10:00', '2024-02-29 10:00+00', '10:00', '00000000-0000-0000-0000-000000000001', TRUE, 9), \
+         (3, '2024-01-01', '2024-01-01 09:00', '2990-01-01 00:00+00', '09:00', '00000000-0000-0000-0000-000000000002', FALSE, 1)",
+    ] {
+        sqlx::raw_sql(sql).execute(&pool).await.expect(sql);
+    }
+    let mut wrong = Vec::new();
+    for condition in [
+        "c.d = '2024-02-29'::date",
+        "c.d = DATE '2024-02-29'",
+        "c.d + 1 = '2024-03-01'::date",
+        "c.d BETWEEN DATE '2024-02-29' AND DATE '2024-03-01'",
+        "c.ts = '2024-02-29 10:00'",
+        "c.ts >= TIMESTAMP '2024-02-29 10:00'",
+        "c.ts + interval '1 day' > '2024-03-01'::timestamp",
+        "c.tz = '2024-02-29 10:00+00'",
+        "c.tz < now()",
+        "c.h = TIME '10:00:00'",
+        "c.u = '00000000-0000-0000-0000-000000000001'::uuid",
+        "c.bo",
+        "NOT (NOT c.bo)",
+        "c.bo IS TRUE",
+        "c.bo = 't'::boolean",
+        "c.m * 2 = 18",
+    ] {
+        for write in [
+            format!("UPDATE t a SET v = 1 FROM c WHERE a.id = c.id AND (a.v = 5 OR {condition})"),
+            format!("DELETE FROM t a USING c WHERE a.id = c.id AND (a.v = 5 OR {condition})"),
+            format!("UPDATE t a SET v = 1 FROM c WHERE a.id = c.id AND (a.v = 0 AND {condition})"),
+        ] {
+            let mut tx = pool.begin().await.expect("begin");
+            match sqlx::raw_sql(AssertSqlSafe(write.clone())).execute(&mut *tx).await {
+                Ok(done) if done.rows_affected() == 2 => {}
+                Ok(done) => wrong.push(format!("{write}: {} rows", done.rows_affected())),
+                Err(e) => wrong.push(format!("{write}: {e}")),
+            }
+            tx.rollback().await.expect("rollback");
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}

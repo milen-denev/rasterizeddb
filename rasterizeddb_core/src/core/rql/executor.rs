@@ -9951,9 +9951,9 @@ async fn delete_using_join(
     let recheck = terms
         .filter(|t| !t.is_empty())
         .map(|terms| pad_varying_beside_padded(terms, table, target_alias, source_clause, database));
-    let (recheck_text, recheck_refs) = recheck_of(recheck, target_alias, &target_columns, source_clause);
+    let (recheck_text, recheck_refs) = recheck_of(recheck, target_alias, &target_columns, source_clause, database);
     let mut projection: Vec<String> = key.names().map(|k| format!("{}.{}", target_alias, k)).collect();
-    projection.extend(recheck_refs.iter().map(|(_, value)| value.clone()));
+    projection.extend(recheck_refs.iter().map(|r| r.value.clone()));
     let joined_returning = returning.and_then(|r| JoinedReturning::of(r.trim(), source_clause, database));
     let returning_at = projection.len();
     if let Some(joined) = &joined_returning {
@@ -10006,14 +10006,14 @@ async fn delete_using_join(
         let recheck = match &recheck_text {
             Some(text) => {
                 let mut bindings: Vec<(String, String)> = Vec::with_capacity(recheck_refs.len());
-                for (offset, (reference, _)) in recheck_refs.iter().enumerate() {
+                for (offset, reference) in recheck_refs.iter().enumerate() {
                     let carried = row
                         .columns
                         .get(width + offset)
                         .ok_or_else(|| "the join returned fewer values than the delete needs".to_string())?;
                     let literal = joined_literal(carried, scales.as_deref(), width + offset)
                         .ok_or_else(|| "a joined value cannot be written back".to_string())?;
-                    bindings.push((reference.clone(), literal));
+                    bindings.push((reference.written.clone(), reference.typed(literal)));
                 }
                 Some(substitute_outer_refs(&strip_qualifier(text, target_alias), &bindings))
             }
@@ -10242,8 +10242,8 @@ async fn update_from_join(
     let recheck = terms
         .filter(|t| !t.is_empty())
         .map(|terms| pad_varying_beside_padded(terms, table, target_alias, source_clause, database));
-    let (recheck_text, recheck_refs) = recheck_of(recheck, target_alias, &target_columns, source_clause);
-    projection.extend(recheck_refs.iter().map(|(_, value)| value.clone()));
+    let (recheck_text, recheck_refs) = recheck_of(recheck, target_alias, &target_columns, source_clause, database);
+    projection.extend(recheck_refs.iter().map(|r| r.value.clone()));
     let joined_returning = returning.and_then(|r| JoinedReturning::of(r.trim(), source_clause, database));
     let returning_at = projection.len();
     if let Some(joined) = &joined_returning {
@@ -10426,8 +10426,8 @@ async fn update_from_join(
         let recheck = match &recheck_text {
             Some(text) => {
                 let mut bindings: Vec<(String, String)> = Vec::with_capacity(recheck_refs.len());
-                for (offset, (reference, _)) in recheck_refs.iter().enumerate() {
-                    bindings.push((reference.clone(), literal_at(recheck_at + offset)?));
+                for (offset, reference) in recheck_refs.iter().enumerate() {
+                    bindings.push((reference.written.clone(), reference.typed(literal_at(recheck_at + offset)?)));
                 }
                 Some(substitute_outer_refs(&strip_qualifier(text, target_alias), &bindings))
             }
@@ -11254,6 +11254,36 @@ fn recheck_terms(
 /// The relation the parts [`source_parts`] takes out are written as columns of.
 const SOURCE_PARTS: &str = "__rdb_part";
 
+/// A reference in the recheck of a joined write to a value of the source.
+struct RecheckRef {
+    /// As the recheck writes it.
+    written: String,
+    /// The expression the join carries out for it.
+    value: String,
+    /// The type of the column it is, when that is known.
+    sql_type: Option<String>,
+}
+
+impl RecheckRef {
+    /// `literal`, a value of it, with the type of a column whose value is
+    /// written in quotes and compared as something else. Beside a constant
+    /// or in arithmetic it was a text: `c.d = '2026-02-28'::date` in an `OR`
+    /// held of no row, and the write passed them all over, silently.
+    fn typed(&self, literal: String) -> String {
+        const QUOTED: [&str; 5] = ["DATE", "TIME", "TIMESTAMP", "INTERVAL", "UUID"];
+        match &self.sql_type {
+            // (`1` is no condition by itself, and no boolean beside one.)
+            Some(t) if t.to_ascii_uppercase().starts_with("BOOL") && matches!(literal.as_str(), "0" | "1") => {
+                if literal == "1" { "TRUE" } else { "FALSE" }.to_string()
+            }
+            Some(t) if literal.starts_with('\'') && literal.ends_with('\'') && QUOTED.iter().any(|q| t.to_ascii_uppercase().starts_with(q)) => {
+                format!("{literal}::{t}")
+            }
+            _ => literal,
+        }
+    }
+}
+
 /// The recheck of a joined write as one condition, and what each reference
 /// in it stands for: a value the join carries out for each row.
 fn recheck_of(
@@ -11261,16 +11291,24 @@ fn recheck_of(
     target_alias: &str,
     target_columns: &[String],
     source_clause: &str,
-) -> (Option<String>, Vec<(String, String)>) {
+    database: &Database,
+) -> (Option<String>, Vec<RecheckRef>) {
     let Some(terms) = terms else { return (None, Vec::new()) };
     let mut parts: Vec<String> = Vec::new();
     let terms: Vec<String> = terms.iter().map(|t| source_parts(t, target_alias, target_columns, &mut parts)).collect();
     let text = crate::core::rql::join::all_of(&terms);
-    let mut refs: Vec<(String, String)> =
-        qualified_refs(&text, &source_aliases(source_clause)).into_iter().map(|r| (r.clone(), r)).collect();
-    refs.extend(
-        parts.into_iter().enumerate().map(|(n, part)| (format!("{SOURCE_PARTS}.p{n}"), format!("CASE WHEN {part} THEN 1 ELSE 0 END"))),
-    );
+    let mut refs: Vec<RecheckRef> = qualified_refs(&text, &source_aliases(source_clause))
+        .into_iter()
+        .map(|r| {
+            let sql_type = joined_returning_types(&r, source_clause, database).and_then(|t| t.into_iter().next()).map(|(_, t)| t);
+            RecheckRef { value: r.clone(), written: r, sql_type }
+        })
+        .collect();
+    refs.extend(parts.into_iter().enumerate().map(|(n, part)| RecheckRef {
+        written: format!("{SOURCE_PARTS}.p{n}"),
+        value: format!("CASE WHEN {part} THEN 1 ELSE 0 END"),
+        sql_type: None,
+    }));
     (Some(text), refs)
 }
 
@@ -11321,7 +11359,7 @@ fn source_parts(term: &str, target_alias: &str, target_columns: &[String], parts
 /// Whether computing `condition` can raise an error, or answers anew each
 /// time: anything with a cast, arithmetic or a call in it, by its text.
 fn may_fail(condition: &str) -> bool {
-    const NO_CALL: [&str; 7] = ["ANY", "ALL", "SOME", "IN", "AND", "OR", "NOT"];
+    const NO_CALL: [&str; 8] = ["NOW", "ANY", "ALL", "SOME", "IN", "AND", "OR", "NOT"];
     let bytes = condition.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -11334,7 +11372,13 @@ fn may_fail(condition: &str) -> bool {
             }
             b'/' | b'%' | b'+' | b'*' | b'^' => return true,
             b'-' if bytes.get(i + 1) != Some(&b'>') => return true,
-            b':' if bytes.get(i + 1) == Some(&b':') => return true,
+            // (A constant's own cast fails for every row or none.)
+            b':' if bytes.get(i + 1) == Some(&b':') => {
+                if !condition[..i].trim_end().ends_with('\'') {
+                    return true;
+                }
+                i += 1;
+            }
             b'(' => {
                 let before = condition[..i].trim_end();
                 let word = &before[before.rfind(|c: char| !(c.is_alphanumeric() || c == '_' || c == '"')).map_or(0, |at| {

@@ -373,3 +373,34 @@ async fn a_trigger_for_another_event_changes_no_policy() {
     run(&c, "RESET ROLE").await;
     assert_eq!(rows(&c, "SELECT id FROM z").await, "2");
 }
+
+/// Two relations under policies in a comma join, which was refused (42P01),
+/// and a boolean column a policy reads that the new row leaves NULL.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_comma_join_and_a_null_boolean_under_policies() {
+    let server = TestServer::start().await.expect("server");
+    let c = client(&server).await;
+    run(&c, "CREATE ROLE comma LOGIN; CREATE TABLE free (id INT PRIMARY KEY); INSERT INTO free VALUES (1), (2)").await;
+    for t in ["ta", "tb"] {
+        run(&c, &format!("CREATE TABLE {t} (id INT PRIMARY KEY, x INT); INSERT INTO {t} VALUES (1, 1), (2, 2), (3, 1)")).await;
+        run(&c, &format!("ALTER TABLE {t} ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON {t} USING (x = 1)")).await;
+    }
+    run(&c, "CREATE TABLE r2 (id INT PRIMARY KEY, x INT, b BOOLEAN); INSERT INTO r2 VALUES (1, 1, NULL), (2, 2, NULL)").await;
+    run(&c, "ALTER TABLE r2 ENABLE ROW LEVEL SECURITY; CREATE POLICY p ON r2 USING (x = 1 OR b) WITH CHECK (true)").await;
+    run(&c, "GRANT ALL ON ta, tb, free, r2 TO comma; SET ROLE comma").await;
+    for (sql, expected) in [
+        ("SELECT a.id * 10 + b.id FROM ta a, tb b ORDER BY 1", "11 13 31 33"),
+        ("SELECT a.id * 10 + b.id FROM ta a, tb b WHERE a.id = b.id ORDER BY 1", "11 33"),
+        ("SELECT a.id * 10 + b.id FROM ta a, tb b WHERE b.id > 1 OR a.id = 1 ORDER BY 1", "11 13 33"),
+        ("SELECT a.id * 10 + b.id FROM ta a, ta b WHERE b.id > 1 ORDER BY 1", "13 33"),
+        ("SELECT a.id * 100 + b.id * 10 + f.id FROM ta a, tb b, free f WHERE f.id = a.id ORDER BY 1", "111 131"),
+        ("SELECT f.id * 10 + b.id FROM free f, tb b WHERE f.id = 2 ORDER BY 1", "21 23"),
+        ("SELECT count(*) FROM ta, tb", "4"),
+        ("SELECT count(*) FROM ta WHERE EXISTS (SELECT 1 FROM tb, free WHERE tb.id = free.id AND tb.id = ta.id)", "1"),
+        ("UPDATE r2 SET x = 1 WHERE id = 1 RETURNING id", "1"),
+        ("INSERT INTO r2 VALUES (9, 1, NULL) RETURNING id", "9"),
+        ("SELECT id FROM r2 ORDER BY 1", "1 9"),
+    ] {
+        assert_eq!(rows(&c, sql).await, expected, "{sql}");
+    }
+}

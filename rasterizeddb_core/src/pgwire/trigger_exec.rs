@@ -2103,9 +2103,11 @@ async fn fire_write(
             let after: Values = stored.names.iter().map(kept).zip(row.into_iter()).collect();
             // Row-level security: the row as stored, defaults filled.
             if let Some(check) = rls_check {
-                let columns = after.iter().map(|(c, _)| quote_ident(c)).collect::<Vec<_>>().join(", ");
-                let values = after.iter().map(|(c, v)| literal(v, field(fields, c).and_then(cast_of))).collect::<Vec<_>>().join(", ");
-                let probe = format!("SELECT ({check}) IS TRUE FROM (VALUES ({values})) AS {quoted}({columns})");
+                // A SELECT's columns, not those of a `VALUES`, which gives a
+                // boolean NULL no type (`x = 1 OR b` was refused).
+                let one = |(c, v): &(String, Option<String>)| format!("{} AS {}", literal(v, field(fields, c).and_then(cast_of)), quote_ident(c));
+                let values = after.iter().map(one).collect::<Vec<_>>().join(", ");
+                let probe = format!("SELECT ({check}) IS TRUE FROM (SELECT {values}) AS {quoted}");
                 let passed = match fresh(Box::pin(query_resolved(database, state, &probe))).await? {
                     Ok(rows) => rows.rows.first().and_then(|r| r.first()).cloned().flatten().is_some_and(|v| matches!(v.as_str(), "t" | "true" | "TRUE")),
                     Err(e) => return Ok(Err(failure(e))),
