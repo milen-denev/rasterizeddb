@@ -65,6 +65,10 @@ impl CancelReason {
     }
 }
 
+/// The database and lock owner a session's statements act for (0: none yet),
+/// which its advisory locks carry, so a wait for one is an edge to it.
+pub type OwnerCell = Arc<parking_lot::Mutex<(u64, crate::core::mvcc::TxId)>>;
+
 /// One statement's reason to stop, shared with whatever is executing it.
 pub struct StatementCancel {
     /// When this statement stops being allowed to run. `None` disables it,
@@ -93,6 +97,9 @@ pub struct StatementCancel {
     /// the statement makes; `0`, the default, is no bound (PostgreSQL's
     /// meaning, never "fail at once").
     lock_timeout_ms: u64,
+    /// Set for an autocommit statement of a session that may hold advisory
+    /// locks: told the statement's owner when it begins ([`note_owner`]).
+    owner_cell: Option<OwnerCell>,
     /// The end of the statement's wire reply, held until its lock owner has
     /// released (pgwire's `ReplyHold`); `None` when nothing is held back.
     held_reply: Option<parking_lot::Mutex<HeldReply>>,
@@ -178,6 +185,7 @@ impl StatementCancel {
             gone: None,
             ask_gone_from: None,
             lock_timeout_ms: 0,
+            owner_cell: None,
             held_reply: None,
             notices: None,
             started: Instant::now(),
@@ -306,6 +314,12 @@ impl StatementCancel {
     /// (milliseconds; `0` is no bound).
     pub fn with_lock_timeout(mut self, ms: u64) -> Self {
         self.lock_timeout_ms = ms;
+        self
+    }
+
+    /// Tells `cell` the statement's lock owner once it has one.
+    pub fn with_owner_cell(mut self, cell: Option<OwnerCell>) -> Self {
+        self.owner_cell = cell;
         self
     }
 
@@ -491,6 +505,19 @@ pub async fn with_lock_timeout<F: std::future::Future>(ms: u64, fut: F) -> F::Ou
     STATEMENT_CANCEL
         .scope(Arc::new(StatementCancel::new(None).with_lock_timeout(ms)), fut)
         .await
+}
+
+/// The current statement's owner has begun as `id`. The first one is the
+/// statement's; a later scope's within it is another's.
+pub fn note_owner(id: crate::core::mvcc::TxId) {
+    let _ = STATEMENT_CANCEL.try_with(|c| {
+        if let Some(cell) = &c.owner_cell {
+            let mut owner = cell.lock();
+            if owner.1 == crate::core::mvcc::transaction::NO_TX {
+                owner.1 = id;
+            }
+        }
+    });
 }
 
 /// The current statement's `lock_timeout`; no bound outside a statement.
