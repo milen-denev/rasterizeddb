@@ -516,10 +516,14 @@ pub fn hpersist<A: Access, O: Reply>(a: &mut A, args: &[&[u8]], out: &mut O) {
             let map = as_hash(v, now)?;
             Ok(fields
                 .iter()
-                .map(|f| match map.get(f) {
-                    None => -2,
-                    Some(_) if map.clear_deadline(f) => 1,
-                    Some(_) => -1,
+                .map(|f| {
+                    if map.get(f).is_none() {
+                        -2
+                    } else if map.clear_deadline(f) {
+                        1
+                    } else {
+                        -1
+                    }
                 })
                 .collect::<Vec<i64>>())
         });

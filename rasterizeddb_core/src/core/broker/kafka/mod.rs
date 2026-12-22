@@ -1131,8 +1131,8 @@ impl Conn {
                 w.i32(p);
                 let part = topic.as_ref().and_then(|t| t.partition(p as u32).ok());
                 let found = part.map(|part| match at {
-                    -1 => Ok((part.next_offset(), -1)),
-                    -2 => Ok((part.log_start(), -1)),
+                    -1 => Ok((part.next_offset() as i64, -1)),
+                    -2 => Ok((part.log_start() as i64, -1)),
                     // The record's own time comes with its offset, and -1
                     // for both says that no record is that late.
                     t => part
