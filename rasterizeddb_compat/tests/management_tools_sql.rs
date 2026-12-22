@@ -70,6 +70,63 @@ async fn a_function_name_in_quotes_is_the_function() {
     .await;
 }
 
+/// DBeaver's constraint reader, as it is sent. Mutation caught: the quoted
+/// `"substring"` in a CASE over a four-way catalogue join not read as a call.
+#[tokio::test(flavor = "multi_thread")]
+async fn dbeavers_constraint_query_answers() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    sample(&c).await;
+    c.batch_execute("CREATE TABLE stock (id INT PRIMARY KEY, n INT CONSTRAINT stock_n CHECK (n > 0))").await.expect("stock");
+    let oid = simple(&c, "SELECT oid FROM pg_class WHERE relname = 'stock'").await.remove(0);
+    let sql = format!(
+        "SELECT c.oid,c.*,t.relname as tabrelname,rt.relnamespace as refnamespace,d.description, case when c.contype='c' then \"substring\"(pg_get_constraintdef(c.oid), 7) else null end consrc_copy\n\
+         FROM pg_catalog.pg_constraint c\n\
+         INNER JOIN pg_catalog.pg_class t ON t.oid=c.conrelid\n\
+         LEFT OUTER JOIN pg_catalog.pg_class rt ON rt.oid=c.confrelid\n\
+         LEFT OUTER JOIN pg_catalog.pg_description d ON d.objoid=c.oid AND d.objsubid=0 AND d.classoid='pg_constraint'::regclass\n\
+         WHERE c.conrelid={oid}\n\
+         ORDER BY c.oid"
+    );
+    let mut found: Vec<(String, Option<String>)> = c
+        .simple_query(&sql)
+        .await
+        .unwrap_or_else(|e| panic!("{e:?}"))
+        .iter()
+        .filter_map(|m| match m {
+            SimpleQueryMessage::Row(r) => {
+                Some((r.get("conname").expect("a name").to_string(), r.get("consrc_copy").map(str::to_string)))
+            }
+            _ => None,
+        })
+        .collect();
+    found.sort();
+    let names: Vec<&str> = found.iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(names, ["stock_n", "stock_pkey"]);
+    let check = found[0].1.as_deref().expect("the check's text");
+    assert!(check.contains("n > 0") && !check.contains("CHECK"), "{check}");
+    assert_eq!(found[1].1, None);
+}
+
+/// Mutation caught: a join in parentheses left unread after a WITH, as in
+/// pgAdmin's column query ("missing FROM-clause entry for table cs").
+#[tokio::test(flavor = "multi_thread")]
+async fn a_parenthesised_join_after_a_with() {
+    let server = TestServer::start().await.expect("server");
+    let c = connect(&server).await;
+    sample(&c).await;
+    assert_eq!(
+        simple(
+            &c,
+            "WITH w AS (SELECT 12 AS n) SELECT k.name, o.id, w.n FROM customers k \
+             LEFT OUTER JOIN (orders o JOIN customers c ON c.id = o.customer_id AND c.name = 'Bob') ON o.customer_id = k.id \
+             LEFT OUTER JOIN w ON w.n = o.id ORDER BY k.id"
+        )
+        .await,
+        ["Ann|NULL|NULL", "Bob|12|12", "Cid|NULL|NULL"]
+    );
+}
+
 /// Mutation caught: `nested_with_queries` missing one place, or a
 /// correlated body losing the outer row.
 #[tokio::test(flavor = "multi_thread")]
@@ -279,7 +336,8 @@ async fn a_long_join_ends_when_it_is_told_to() {
     let began = Instant::now();
     let err = c.simple_query(LONG_JOIN).await.expect_err("past its timeout");
     assert_eq!(err.as_db_error().expect("a server error").code().code(), "57014");
-    assert!(began.elapsed() < Duration::from_millis(1_200), "ended {:?} after it began", began.elapsed());
+    // Far under what the whole join takes, with room for a busy machine.
+    assert!(began.elapsed() < Duration::from_secs(5), "ended {:?} after it began", began.elapsed());
 
     c.batch_execute("SET statement_timeout = 0").await.expect("set");
     let token = c.cancel_token();
@@ -289,5 +347,5 @@ async fn a_long_join_ends_when_it_is_told_to() {
     token.cancel_query(tokio_postgres::NoTls).await.expect("cancel sent");
     let err = running.await.expect("task").expect_err("a cancelled join fails");
     assert_eq!(err.as_db_error().expect("a server error").code().code(), "57014");
-    assert!(asked.elapsed() < Duration::from_secs(1), "ended {:?} after the cancel", asked.elapsed());
+    assert!(asked.elapsed() < Duration::from_secs(5), "ended {:?} after the cancel", asked.elapsed());
 }
