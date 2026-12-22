@@ -836,6 +836,13 @@ mod tests {
             is_deleted: false,
         };
         assert_eq!(GeneratedColumn::from_vec(&entry.into_vec()).unwrap(), entry);
+        // Mutation: the name kept without what is no ASCII letter or digit.
+        for column in ["__ci_va]l", "prénom", "sale date"] {
+            let entry = GeneratedColumn { column: column.to_string(), ..entry.clone() };
+            assert_eq!(GeneratedColumn::from_vec(&entry.into_vec()).unwrap(), entry);
+        }
+        let long = GeneratedColumn { column: "é".repeat(65) + "a", ..entry };
+        assert_eq!(GeneratedColumn::from_vec(&long.into_vec()).unwrap().column, "é".repeat(64));
     }
 
     #[test]

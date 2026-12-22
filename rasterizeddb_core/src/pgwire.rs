@@ -21573,7 +21573,8 @@ where
     let origins = DESCRIBED
         .try_with(|(database, sql)| {
             let flat = crate::core::sql_scan::flatten_whitespace(sql);
-            if flat.trim_start().get(..6).is_some_and(|w| w.eq_ignore_ascii_case("SELECT")) {
+            let reads = |word: &str| flat.trim_start().get(..word.len()).is_some_and(|w| w.eq_ignore_ascii_case(word));
+            if reads("SELECT") || (reads("WITH") && crate::core::rql::statement_snapshot::is_read_only(&flat)) {
                 return crate::core::rql::catalog_model::column_origins(database, &flat);
             }
             // A write's `RETURNING`: each echoed column's type and modifier.

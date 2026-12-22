@@ -119,6 +119,8 @@ pub enum TypeStatement {
     AddValue { name: String, label: String, if_not_exists: bool, place: Option<(bool, String)> },
     Rename { name: String, to: String },
     RenameValue { name: String, from: String, to: String },
+    /// `OWNER TO role`: a type has no owner here, so nothing changes.
+    Owner { name: String },
 }
 
 /// Words of `sql` as a type statement reads them: identifiers folded
@@ -296,7 +298,11 @@ fn parse_words(w: &[String]) -> Result<TypeStatement, Refusal> {
         let to = literal(&w[at + 4]).ok_or_else(|| syntax(&w[at + 4]))?;
         return Ok(TypeStatement::RenameValue { name, from, to });
     }
-    Err(refusal("0A000", "ALTER TYPE supports ADD VALUE, RENAME TO and RENAME VALUE"))
+    // What `pg_dump` writes after each type.
+    if kw(w.get(at), "OWNER") && kw(w.get(at + 1), "TO") && w.len() == at + 3 {
+        return Ok(TypeStatement::Owner { name });
+    }
+    Err(refusal("0A000", "ALTER TYPE supports ADD VALUE, RENAME TO, RENAME VALUE and OWNER TO"))
 }
 
 /// Where a new label goes among `labels`.

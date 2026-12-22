@@ -225,8 +225,11 @@ The unix socket has no TLS. SQL Server authentication only.
 **Requests.** SQL batches; RPC calls `sp_executesql`, `sp_prepare`,
 `sp_prepexec`, `sp_execute`, `sp_unprepare`, `sp_reset_connection` (typed
 parameters are bound through the engine, never written into the SQL);
-transaction-manager requests (`SqlConnection.BeginTransaction`); the
-reset-connection flag of pooled connections; attention.
+API cursors (`sp_cursoropen`, `sp_cursorfetch`, …, which ODBC, OLE DB and
+JDBC page by); transaction-manager requests
+(`SqlConnection.BeginTransaction`); the reset-connection flag of pooled
+connections; attention: a cancel, or a client's command timeout, stops a
+running query, `WAITFOR` and a `WHILE` loop, and the connection goes on.
 
 **Batches** run as SQL Server runs them: statements need no `;`, and an
 error ends as much of the batch as SQL Server 2022's does (checked error by
@@ -275,6 +278,42 @@ client can create and drop its own (`EnsureCreated`, `EnsureDeleted`).
 Database names are found without case (`CREATE DATABASE [DenevColors]`
 makes `denevcolors`, which a login naming `DenevColors` opens), and a
 pooled connection's reset returns to the login's database after a `USE`.
+
+**Limits and plans.** `SET ROWCOUNT n` (JDBC's `setMaxRows`) ends every
+result set after `n` rows until `SET ROWCOUNT 0` or the pooled connection's
+reset. A write of at most `n` rows runs; one of more is undone and refused,
+where SQL Server writes `n` rows and leaves the rest (use `TOP`), and `MERGE`
+is refused while the limit is set. Under `SET SHOWPLAN_XML`, `SHOWPLAN_ALL`
+or `SHOWPLAN_TEXT ON`, `SET NOEXEC ON` and `SET PARSEONLY ON` nothing runs. A
+SHOWPLAN answers each statement's text and kind in the shape tools read, with
+no operators and no costs; `EXPLAIN` over the PostgreSQL protocol gives the
+engine's plan.
+
+**The catalogue** is built when it is read. Beside the views in the table
+above there are the ones management tools read: `sys.views`,
+`sql_modules`, `check_constraints`, `default_constraints`,
+`identity_columns`, `partitions`, `parameters`, `extended_properties`,
+`filegroups`, `database_files`, `master_files`, `database_principals`,
+`server_principals`, `database_permissions`, `database_role_members`,
+`configurations`, `dm_exec_sessions`, `dm_exec_requests`,
+`dm_exec_connections`, `dm_os_host_info` and others. A view about something
+the engine lacks (assemblies, table types, partition functions, keys and
+certificates, audits, …) is there and has no rows. `partitions.rows` is the
+engine's estimate. A login that is not a superuser sees the views and checks
+of tables it has a privilege on, definitions it may read, and its own
+sessions; `dm_exec_connections` is error 300 to it. A transport the engine
+does not know is NULL there.
+
+The help procedures `sp_help`, `sp_helptext`, `sp_helpindex`, `sp_columns`,
+`sp_tables`, `sp_pkeys`, `sp_databases`, `sp_who`, `sp_who2`, `sp_spaceused`
+(the rows; no sizes) and `sp_describe_first_result_set` answer from it.
+`sp_addextendedproperty`, `sp_updateextendedproperty` and
+`sp_dropextendedproperty` keep `MS_Description` alone, as the engine's
+`COMMENT ON`; `fn_listextendedproperty` and `sys.extended_properties` read it.
+
+**Views.** `CREATE VIEW`, `CREATE OR ALTER VIEW` and `ALTER VIEW` keep the
+text they were written with. As in the engine, altering a view may add
+columns at its end, not drop or rename those it has.
 
 **Names show as declared.** The engine folds identifiers to lower case;
 the front end records each table's, column's, constraint's, index's and
@@ -377,7 +416,9 @@ a filtered index that is not unique is built over every row.
 - **Cursors**: `DECLARE … CURSOR [LOCAL] [SCROLL|STATIC|FAST_FORWARD] FOR
   SELECT`, `OPEN` (which reads the rows), `FETCH NEXT/PRIOR/FIRST/LAST/
   ABSOLUTE/RELATIVE [INTO]`, `@@FETCH_STATUS`, `CLOSE`, `DEALLOCATE`.
-  Updatable cursors (`FOR UPDATE`, `WHERE CURRENT OF`) are refused.
+  Updatable cursors (`FOR UPDATE`, `WHERE CURRENT OF`) are refused. An API
+  cursor too reads its rows when it opens and is read-only, whatever kind the
+  client asks for; the client is told so.
 - **`MERGE`** with `WHEN MATCHED [AND …] THEN UPDATE/DELETE`, `WHEN NOT
   MATCHED [BY TARGET] THEN INSERT`, `WHEN NOT MATCHED BY SOURCE [AND …]`,
   from a table, a subquery or `VALUES`: run atomically as statements the
@@ -443,10 +484,10 @@ application lock) reports the break instead.
 
 **Refused**: `MERGE … OUTPUT` (other than EF Core's insert form) and a `MERGE`
 that updates a column its `ON` reads, `FOR XML RAW/AUTO/EXPLICIT`, stored
-functions and triggers, `rowversion`, computed columns, unique indexes
+functions and triggers, `rowversion`, computed columns, sequences, synonyms, unique indexes
 with any other filter, `APPLY` of a table-valued function other than `OPENJSON`, `OPENJSON` over a
 row's JSON in a plain join,
-`SET ROWCOUNT`, `TOP … PERCENT/WITH TIES`, `OUTPUT … INTO`, `SELECT @v = @v
+`TOP … PERCENT/WITH TIES`, `OUTPUT … INTO`, `SELECT @v = @v
 + … FROM` over more than one row, and Windows authentication.
 `TRY_CAST`/`TRY_CONVERT` raise the conversion error where SQL Server would
 return NULL.
@@ -467,6 +508,8 @@ return NULL.
 - The "String or binary data would be truncated" error (2628) does not name
   the table, column and value: the engine does not pass them to the front
   end.
+- A `datetimeoffset` keeps its moment, not the offset it was written with: it
+  is read back at offset `+00:00`.
 
 ## Verified with
 

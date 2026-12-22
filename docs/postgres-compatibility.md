@@ -470,8 +470,7 @@ Where it differs from PostgreSQL:
   DEFAULT` as if it had none.
 - A domain's `NOT NULL` reports the column's 23502 message, not `domain d
   does not allow null values`.
-- `pg_type` lists no domain, so `psql`'s `\dD` shows none; domain statements
-  are refused over the native protocol.
+- Domain statements are refused over the native protocol.
 
 ### Subqueries reading outer columns
 
@@ -550,10 +549,20 @@ that is a constant (a sequence's is a new value per row).
 
 Statements accepted without acting, each for a stated reason rather than
 silently: index DDL (the engine maintains its own indexes), extensions, schemas,
-`COMMENT ON`, `ANALYZE`/`VACUUM`, and table storage tuning —
+`ANALYZE`/`VACUUM`, and table storage tuning —
 `ALTER TABLE … SET COMPRESSION`, `SET`/`RESET (reloptions)`,
 `VALIDATE CONSTRAINT`, `CLUSTER`, `OWNER TO`. `CHECK` is enforced; see
 [CHECK constraints](#check-constraints).
+
+`COMMENT ON` is stored and read back (`obj_description`, `col_description`,
+`psql`'s `\d+`); a comment on an object that does not exist is an error. A
+type's or a domain's comment needs a superuser. The comment of an index, a
+constraint, a sequence, a function, a type, a trigger, a policy or a role is
+lost when that object is renamed.
+
+`pg_dump` carries tables, views, sequences, functions, procedures, triggers,
+enum types, domains, row-level security and comments. It does not carry the
+`GRANT`s, and says so in a notice.
 
 **`UNIQUE` and `PRIMARY KEY` are enforced, including composite keys.** Declared
 inline, as a table constraint, or through `ALTER TABLE … ADD CONSTRAINT`;
@@ -1659,9 +1668,7 @@ source) all run now and are no longer gaps. What is still missing:
 - **Types**: `CREATE TYPE` for composites and ranges (enums work, see
   "Enum types" above), multirange types (`int4multirange`),
   NUMERIC `NaN`. A `money` value prints as a plain number (`12.5`), where
-  PostgreSQL prints `$12.50`. `'nosuch'::regclass` is not refused (42P01 in
-  PostgreSQL): a sequence's name is not known to the text pass that reads
-  the cast. `::regtype` over a column (`atttypid::regtype`) is the type's
+  PostgreSQL prints `$12.50`. `::regtype` over a column (`atttypid::regtype`) is the type's
   name, and sorts and compares by its oid as in PostgreSQL, except as an
   `ORDER BY` key of a grouped or `DISTINCT` query or a set operation, which
   is refused
@@ -1695,8 +1702,9 @@ source) all run now and are no longer gaps. What is still missing:
 - **Functions**: `pg_get_viewdef` answers the view's query as it was
   written (what `pg_views.definition` shows), where PostgreSQL prints its own
   layout of it, one select item to a line; the pretty flag and the wrap
-  column change nothing. Missing: `range_agg`, `row_to_json` of a whole row
-  (`row_to_json(t)`; of `row(…)` it works), the XML functions,
+  column change nothing. Missing: `range_agg`, `row_to_json` of a table's
+  whole row (`row_to_json(t)`; of `row(…)`, and of a derived table that names
+  its columns, it works), the XML functions,
   `json_to_record` and `json_to_recordset` (the `jsonb_*` ones work),
   `NESTED PATH` and `PASSING` in `JSON_TABLE`, `WITH UNIQUE KEYS` in
   `JSON_OBJECT`, `JSON_ARRAY(SELECT …)` and the weights argument of

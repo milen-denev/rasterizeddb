@@ -895,6 +895,12 @@ mod tests {
             identity: None,
         };
         assert_eq!(ColumnDefault::from_vec(&entry.into_vec()).unwrap(), entry);
+        // Mutation: the name kept without what is no ASCII letter or digit,
+        // and the column's DEFAULT lost.
+        for column in ["va]l", "prénom", "sale date"] {
+            let entry = ColumnDefault { column: column.to_string(), ..entry.clone() };
+            assert_eq!(ColumnDefault::from_vec(&entry.into_vec()).unwrap(), entry);
+        }
     }
 
     /// The record names its column exactly, or the column has no default.
