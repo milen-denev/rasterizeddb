@@ -363,12 +363,19 @@ async fn a_joined_write_with_a_correlated_subquery() {
         ("c", "a.id = c.id AND a.id <= 32 AND EXISTS (SELECT 1 FROM t x WHERE x.id = a.id AND x.v <> c.m) AND EXISTS (SELECT 1 FROM m WHERE m.v = a.v AND m.id <> a.id + 900)", 32),
         ("c", "a.id = c.id AND a.id <= 33 AND EXISTS (SELECT 1 FROM t x WHERE x.id = a.id AND x.v <> c.m) AND NOT EXISTS (SELECT 1 FROM m WHERE m.v = a.v AND m.id > a.id + 900)", 33),
         ("t b", "a.id = b.id AND EXISTS (SELECT 1 FROM hold WHERE hold.id = a.id AND hold.tenant <= b.tenant)", 2),
-        ("t", "a.id = t.id + 1 AND NOT EXISTS (SELECT 1 FROM hold WHERE hold.id = a.id AND hold.tenant = t.tenant)", 299),
         ("t b", "a.id = b.id + 1 AND NOT EXISTS (SELECT 1 FROM hold WHERE hold.id = a.id AND hold.tenant <> b.tenant)", 297),
         // A query over the target reads none of what the statement wrote.
         ("c", "a.id = c.id AND EXISTS (SELECT 1 FROM t x WHERE x.id = 1 AND x.v < c.m)", 300),
         ("c", "a.id = c.id AND EXISTS (SELECT 1 FROM t x WHERE x.id = 1 AND x.v = 0 AND x.tenant <> a.tenant + 5)", 300),
         ("c", "a.id = c.id AND (SELECT count(*) FROM t x WHERE x.tenant = a.tenant AND x.v < c.m) = 100", 300),
+        // The target's table in the query by its own name.
+        ("c", "a.id = c.id AND EXISTS (SELECT 1 FROM t WHERE t.id = a.id + 1)", 299),
+        ("t", "a.id = t.id AND a.id > 1 AND EXISTS (SELECT 1 FROM t WHERE t.id = a.id + 1)", 298),
+        // A query in a query, both over the row being written: it was folded
+        // into the same statement without end, and the server stopped.
+        ("c", "a.id = c.id AND EXISTS (SELECT 1 FROM hold WHERE hold.id = a.id AND EXISTS (SELECT 1 FROM m WHERE m.id = a.id AND m.v < hold.v))", 1),
+        ("c", "a.id = c.id AND EXISTS (SELECT 1 FROM hold WHERE hold.id = a.id AND NOT EXISTS (SELECT 1 FROM t WHERE t.id = a.id + 298))", 1),
+        ("c", "a.id = c.id AND NOT EXISTS (SELECT 1 FROM hold WHERE hold.id = a.id AND EXISTS (SELECT 1 FROM m WHERE m.id = a.id AND m.v < hold.v))", 299),
         ("c", "a.id = c.id AND EXISTS (SELECT 1 FROM m t WHERE t.v = a.v AND t.id = c.id)", 1),
     ] {
         for sql in [

@@ -11613,16 +11613,28 @@ async fn fold_joined_condition(rewritten: String, delete: bool, database: &Arc<D
 
 /// Folds `sql`'s subqueries into literals and runs the statement that
 /// leaves, under the same transaction and depth.
-async fn execute_flattened(sql: &str, verb: &str, database: Arc<Database>, depth: usize, tx: TxId) -> Vec<u8> {
-    match substitute_in_subqueries(sql, &database, tx).await {
-        Ok(flattened) => {
-            let Some(purpose) = recognize_query_purpose(&flattened) else {
-                return ddl_error(&format!("could not parse the {} after subquery substitution", verb));
-            };
-            Box::pin(execute_with_context(purpose, database, depth, tx)).await
+///
+/// `None` when it folds nothing of a joined write (`UPDATE … FROM`, `DELETE …
+/// USING`): what is left is the join's to answer. Dispatched again, the same
+/// statement came back here without end, and the stack it ran out of was the
+/// whole server's: `… AND EXISTS (SELECT 1 FROM h WHERE h.id = a.id AND EXISTS
+/// (SELECT 1 FROM m WHERE m.id = a.id AND m.v < h.v))` stopped it.
+async fn execute_flattened(sql: &str, verb: &str, database: Arc<Database>, depth: usize, tx: TxId) -> Option<Vec<u8>> {
+    let flattened = match substitute_in_subqueries(sql, &database, tx).await {
+        Ok(flattened) => flattened,
+        Err(e) => return Some(ddl_error(&e)),
+    };
+    if flattened == sql {
+        let source = if verb == "DELETE" { "USING" } else { "FROM" };
+        if crate::core::rql::join::find_keyword(sql, source, 0).is_some() {
+            return None;
         }
-        Err(e) => ddl_error(&e),
+        return Some(ddl_error(&format!("a subquery in this {verb} reads the row being written in a way that is not supported")));
     }
+    let Some(purpose) = recognize_query_purpose(&flattened) else {
+        return Some(ddl_error(&format!("could not parse the {} after subquery substitution", verb)));
+    };
+    Some(Box::pin(execute_with_context(purpose, database, depth, tx)).await)
 }
 
 /// Whether an `UPDATE` or a `DELETE` reads before it writes, so its attempt
@@ -28760,7 +28772,9 @@ async fn execute_with_need_inner(
                 && !(crate::core::rql::join::find_keyword(sql, "FROM", 0).is_none()
                     && crate::core::rql::subquery::find_correlated_scalar_subquery(sql).is_some())
             {
-                return Box::pin(execute_flattened(sql, "UPDATE", database.clone(), depth, tx)).await;
+                if let Some(response) = Box::pin(execute_flattened(sql, "UPDATE", database.clone(), depth, tx)).await {
+                    return response;
+                }
             }
             // `UPDATE t SET … FROM src WHERE …` reads one relation to write
             // another, which the single-relation write path cannot express.
@@ -29447,7 +29461,9 @@ async fn execute_with_need_inner(
             if let QueryPurpose::DeleteRow(sql) = &query
                 && has_subquery(sql)
             {
-                return Box::pin(execute_flattened(sql, "DELETE", database.clone(), depth, tx)).await;
+                if let Some(response) = Box::pin(execute_flattened(sql, "DELETE", database.clone(), depth, tx)).await {
+                    return response;
+                }
             }
             // `DELETE … USING` names a second relation, which the
             // single-relation path cannot express — and must never degrade
