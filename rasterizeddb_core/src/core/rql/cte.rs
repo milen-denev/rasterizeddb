@@ -3730,7 +3730,7 @@ async fn materialize_derived_inner(
                 None => break,
             }
         }
-        let computed = match crate::core::rql::table_functions::compute(&item) {
+        let computed = match crate::core::rql::table_functions::compute_in(&item, database).await {
             Ok(computed) => computed,
             // A function over an earlier item's column is a `LATERAL` item,
             // with or without the word.

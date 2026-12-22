@@ -121,6 +121,10 @@ pub fn perform_math_operation(
     // Checked, not `debug_assert`ed: release builds compile assertions out, and
     // the mismatch then reaches `from_le_bytes`, which panics on a short slice.
     if input1.len() != input2.len() {
+        // A NUMERIC past nine places says its own scale, at another width.
+        if *db_type == DbType::DECIMAL {
+            return decimal_operation(input1, input2, operation);
+        }
         return Err(EvalError::OperandSizeMismatch);
     }
 
@@ -148,9 +152,9 @@ pub fn perform_math_operation(
 ///
 /// The planner lifts a column read at its declared scale to the engine scale
 /// before it gets here (see `ColumnTransformer::column_1_scale`) and encodes a
-/// literal at the engine scale, so both operands share one. The product and
-/// quotient are the expression evaluator's own (`expr::decimal_mul_engine`),
-/// so `WHERE v * 2 = 200` and `SELECT v * 2` agree to the last digit.
+/// literal at the engine scale, so both operands share one. An operand or an
+/// answer nine places cannot hold is carried at its own scale
+/// ([`decimal_operation_exact`]).
 ///
 /// Integer arithmetic on the raw `i128`s was the wrong answer this replaces in
 /// principle — `v * 2` of two scaled values is scaled twice — though in
@@ -162,25 +166,64 @@ fn decimal_operation(
     operation: &MathOperation,
 ) -> std::result::Result<MemoryBlock, EvalError> {
     let (Ok(a), Ok(b)) = (<[u8; 16]>::try_from(input1), <[u8; 16]>::try_from(input2)) else {
-        return Err(EvalError::OperandSizeMismatch);
+        return decimal_operation_exact(input1, input2, operation);
     };
     let (x, y) = (i128::from_le_bytes(a), i128::from_le_bytes(b));
+    const ONE: i128 = 10i128.pow(crate::core::value_codec::DECIMAL_SCALE);
+    // The sixteen-byte answer only when nine places hold it exactly.
     let value = match operation {
         MathOperation::Add => x.checked_add(y),
         MathOperation::Subtract => x.checked_sub(y),
-        MathOperation::Multiply => crate::core::rql::expr::decimal_mul_engine(x, y),
+        MathOperation::Multiply => x.checked_mul(y).filter(|p| p % ONE == 0).map(|p| p / ONE),
         MathOperation::Divide => {
             if y == 0 {
                 return Err(EvalError::DivisionByZero);
             }
-            crate::core::rql::expr::decimal_div_engine(x, y)
+            x.checked_mul(ONE).filter(|n| n % y == 0).map(|n| n / y)
         }
         // `^` and `|/` over NUMERIC would go through a float here and lose
         // digits silently; refused instead.
         _ => return Err(EvalError::UnsupportedType),
+    };
+    match value {
+        Some(value) => Ok(block_of(&value.to_le_bytes())),
+        None => decimal_operation_exact(input1, input2, operation),
     }
-    .ok_or(EvalError::ArithmeticOverflow)?;
-    Ok(block_of(&value.to_le_bytes()))
+}
+
+/// [`decimal_operation`] where nine places or an i128 cannot carry an operand
+/// or the answer: by PostgreSQL's rules at any size
+/// (`wide_numeric::AnyNum`), in a cell that says its own scale, which the
+/// next step and the comparison read by value. `c * c > 0` over a
+/// NUMERIC(12,6) holding 0.000001 was cut to 0 and dropped the row, without
+/// a word; `a + 1` over twelve places, and `h + 1` over a value of 36
+/// digits, were refused.
+#[cold]
+#[inline(never)]
+fn decimal_operation_exact(
+    input1: &[u8],
+    input2: &[u8],
+    operation: &MathOperation,
+) -> std::result::Result<MemoryBlock, EvalError> {
+    use crate::core::rql::wide_numeric::read_cell;
+    let engine = Some(crate::core::value_codec::DECIMAL_SCALE);
+    let (Some(x), Some(y)) = (read_cell(input1, engine), read_cell(input2, engine)) else {
+        return Err(EvalError::OperandSizeMismatch);
+    };
+    let value = match operation {
+        MathOperation::Add => x.add(&y),
+        MathOperation::Subtract => x.sub(&y),
+        MathOperation::Multiply => x.mul(&y),
+        MathOperation::Divide => {
+            if y.is_zero() {
+                return Err(EvalError::DivisionByZero);
+            }
+            x.div(&y)
+        }
+        _ => return Err(EvalError::UnsupportedType),
+    }
+    .map_err(|e| EvalError::from_expression(&e))?;
+    Ok(block_of(&value.to_cell()))
 }
 
 #[inline(always)]

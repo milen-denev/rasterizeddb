@@ -163,56 +163,12 @@ fn parse_computed_item(
         };
 
         let slot = inputs.len();
-        let ty = func.result_type(arg.as_ref().map(|f| &f.db_type));
         let name = format!(
             "{}{}",
             crate::core::rql::aggregate::COMPUTED_INPUT_PREFIX,
             slot
         );
-        let mut synth_field = SchemaField::new(
-            name.clone(),
-            ty.clone(),
-            ty.get_size(),
-            0,
-            slot as u64,
-            false,
-        );
-        // SUM, MIN and MAX of a `NUMERIC(p, s)` column fold its stored
-        // integers, so their result is at the column's scale; AVG divides at
-        // the engine scale or wider (`AggFunc::decimal_output_scale`). Carried
-        // here so the expression lifts it to the engine scale like a column
-        // read — `MIN(v) + 1` over a `NUMERIC(10,2)` added 1 to 100 as 10^9
-        // to 10^4.
-        if matches!(ty, crate::core::db_type::DbType::DECIMAL) {
-            synth_field.scale = func.synthetic_scale(arg.as_ref());
-        }
-        // `array_agg(n)` is an array of its argument's type, so an element
-        // of it is one: `(array_agg(n ORDER BY ts DESC))[1]` over a bigint
-        // was described (and sent) as text, and a driver reading an integer
-        // refused the column.
-        if matches!(func, crate::core::rql::aggregate::AggFunc::ArrayAgg) && arg_expr.is_none() {
-            if let Some(element) = arg.as_ref().map(|f| &f.db_type) {
-                use crate::core::db_type::DbType;
-                if matches!(
-                    element,
-                    DbType::I16 | DbType::I32 | DbType::I64 | DbType::F32 | DbType::F64 | DbType::BOOL | DbType::INET | DbType::UUID
-                ) {
-                    synth_field.set_text_typmod(crate::core::rql::type_modifier::element_typmod(element.to_byte(), None));
-                }
-            }
-        }
-        // MIN and MAX of a `timestamp` (without time zone) column are one
-        // too, so `max(a)::text` has no offset (`expr::yields_timestamp`).
-        if matches!(
-            func,
-            crate::core::rql::aggregate::AggFunc::Min | crate::core::rql::aggregate::AggFunc::Max
-        ) && ty == crate::core::db_type::DbType::DATETIME
-        {
-            synth_field.without_time_zone = match &arg_expr {
-                Some(computed) => crate::core::rql::expr::yields_timestamp(&computed.expr),
-                None => arg.as_ref().is_some_and(|f| f.without_time_zone),
-            };
-        }
+        let synth_field = crate::core::rql::aggregate::computed_input_field(slot, func, arg.as_ref(), arg_expr.as_ref());
         synth_schema.push(synth_field);
         inputs.push(crate::core::rql::aggregate::ComputedInput { func, arg, arg_expr, filter, call, distinct });
         rewritten.push_str(&name);
@@ -2360,6 +2316,27 @@ fn parse_select_query(
     };
     let mut where_combined: Option<String> = None;
     if let Some(split) = &having_split {
+        // A column beside an aggregate has one value per group only when it
+        // is a grouping key (or follows from one).
+        if !split.key_columns.is_empty() {
+            let keys: Vec<&SchemaField> = group_by_raw
+                .map(|list| {
+                    crate::core::rql::join::split_top_level_commas(list)
+                        .iter()
+                        .filter_map(|item| plain_group_column(item, schema))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !keys.iter().any(|f| determines_its_relation(f, schema))
+                && let Some(column) =
+                    split.key_columns.iter().find(|c| !keys.iter().any(|f| f.name.eq_ignore_ascii_case(column_name(c))))
+            {
+                return Err(format!(
+                    "column \"{}\" must appear in the GROUP BY clause or be used in an aggregate function",
+                    column.trim_matches('"')
+                ));
+            }
+        }
         if !split.row_terms.is_empty() {
             let Some(list) = group_by_raw else {
                 return Err(format!(
@@ -2722,6 +2699,7 @@ fn parse_select_query(
                             next_virtual += 1;
                             computed_group_keys.push(crate::core::rql::aggregate::ComputedKey {
                                 write_order: field.write_order,
+                                wide: crate::core::rql::expr::output_is_wide(expr),
                                 expr: expr.clone(),
                                 schema: expr_reads(expr, schema),
                                 item: Some(position),
@@ -2778,6 +2756,7 @@ fn parse_select_query(
                         next_virtual += 1;
                         computed_group_keys.push(crate::core::rql::aggregate::ComputedKey {
                             write_order: field.write_order,
+                            wide: crate::core::rql::expr::output_is_wide(&parsed),
                             expr: parsed,
                             schema: key_schema,
                             item: matching,
@@ -2996,6 +2975,7 @@ fn parse_select_query(
             next_virtual += 1;
             computed_group_keys.push(crate::core::rql::aggregate::ComputedKey {
                 write_order: field.write_order,
+                wide: crate::core::rql::expr::output_is_wide(expr),
                 expr: expr.clone(),
                 schema: expr_reads(expr, schema),
                 item: Some(position),

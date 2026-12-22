@@ -258,13 +258,17 @@ fn plan_table(table: &SourceTable, options: &ImportOptions) -> Result<TablePlan,
             if let Some(scale) = types::numeric_scale(column.type_modifier) {
                 let declared_precision = types::numeric_precision(column.type_modifier);
                 if scale >= 0
-                    && declared_precision
-                        .is_some_and(|p| p > i32::from(crate::core::rql::type_modifier::SCALED_SLOT_PRECISION))
+                    && declared_precision.is_some_and(|p| {
+                        // Up to 38 digits, too many places can be asked for
+                        // as text.
+                        (p > i32::from(crate::core::rql::type_modifier::SCALED_SLOT_PRECISION)
+                            || options.wide_numeric != WideNumeric::Text)
+                            && crate::core::rql::type_modifier::numeric_keeps_own_scale(Some((p as u16, scale as u16)))
+                    })
                 {
-                    // Past 38 digits the column keeps each value at its own
-                    // scale, held to the declaration (any scale up to the
-                    // precision): its values are checked as numbers, not as
-                    // units at the scale.
+                    // The column keeps each value at its own scale, held to
+                    // the declaration: its values are checked as numbers, not
+                    // as units at the scale.
                     let precision = declared_precision.unwrap_or_default();
                     mapping.declared = format!("NUMERIC({}, {})", precision, scale);
                 } else if scale >= 0 && scale <= crate::core::rql::type_modifier::MAX_DECIMAL_SCALE as i32
@@ -946,10 +950,9 @@ mod tests {
     }
 
     #[test]
-    fn a_numeric_finer_than_the_storage_holds_is_refused_up_front() {
+    fn a_numeric_finer_than_the_units_hold_is_declared_as_it_was() {
         let mut c = column("amount", "numeric", false);
-        // Past `MAX_DECIMAL_SCALE`, which a column of 38 digits or fewer
-        // cannot hold.
+        // Past `MAX_DECIMAL_SCALE`: kept at each value's own scale.
         let scale = crate::core::rql::type_modifier::MAX_DECIMAL_SCALE as i32 + 1;
         c.type_modifier = ((38 << 16) | scale) + 4;
         c.formatted_type = format!("numeric(38,{})", scale);
@@ -958,9 +961,9 @@ mod tests {
             notes: Vec::new(),
         };
 
-        let error = plan(&schema, &ImportOptions::default()).unwrap_err();
-        assert!(error.contains("decimal places"), "{}", error);
-        assert!(error.contains("--pg-import-wide-numeric text"), "{}", error);
+        let planned = plan(&schema, &ImportOptions::default()).expect("numeric(38,31) is a number");
+        let mapping = &planned.tables[0].columns[0].mapping;
+        assert_eq!((mapping.declared.clone(), mapping.decimal_scale), (format!("NUMERIC(38, {scale})"), None));
 
         let options = ImportOptions {
             wide_numeric: WideNumeric::Text,

@@ -85,7 +85,8 @@ const PRIVILEGE_FUNCTIONS: &[&str] = &[
 /// Whether `sql` may call one of [`PRIVILEGE_FUNCTIONS`]: the caller loads
 /// the ACL only then.
 pub(crate) fn names_privilege_function(sql: &str) -> bool {
-    (contains_ignore_ascii_case(sql, b"_privilege") || contains_ignore_ascii_case(sql, b"pg_has_role"))
+    contains_ignore_ascii_case(sql, b"broker_read")
+        || (contains_ignore_ascii_case(sql, b"_privilege") || contains_ignore_ascii_case(sql, b"pg_has_role"))
         && PRIVILEGE_FUNCTIONS.iter().any(|f| contains_ignore_ascii_case(sql, f.as_bytes()))
 }
 
@@ -169,18 +170,19 @@ fn privilege_answer(function: &str, args: &str, session: &Session) -> Option<Str
                 "CREATE" => p::may_create(acl, &role),
                 _ => false,
             },
-            "pg_has_role" => match privilege {
-                "MEMBER" | "SET" => p::settable_roles(acl, &role).iter().any(|r| r == object) || p::roles_of(acl, &role).iter().any(|r| r == object),
-                "USAGE" => p::roles_of(acl, &role).iter().any(|r| r == object),
-                _ => false,
-            },
+            "pg_has_role" => p::has_role(acl, &role, privilege).iter().any(|r| r == object),
             _ => false,
         }
     };
     let answer = |yes: bool| Some(if yes { "TRUE" } else { "FALSE" }.to_string());
     if let Some(named) = name_argument(rest[0], session) {
         let object = crate::core::rql::sequence::sequence_name_of(named.split('(').next().unwrap_or(&named).trim());
-        return answer(wanted.iter().any(|w| holds(&object, w)));
+        let yes = wanted.iter().any(|w| holds(&object, w));
+        // Another role may be a superuser, which its memberships do not say.
+        if !yes && function == "pg_has_role" && role != session.user {
+            return Some(is_superuser(&role));
+        }
+        return answer(yes);
     }
     // The object is an expression: an oid of a catalogue row.
     let expression = rest[0];
@@ -230,13 +232,6 @@ fn privilege_over_role_column(
     if role_expr.is_empty() {
         return None;
     }
-    // `pg_has_role(role, 'name', …)`: a role is a member of itself, whatever
-    // the ACL says of it.
-    let itself = if function == "pg_has_role" {
-        Some(name_argument(rest.first()?, session)?)
-    } else {
-        None
-    };
     let mut roles: Vec<String> = acl
         .iter()
         .flat_map(|r| [r.grantee.clone(), r.grantor.clone()])
@@ -264,13 +259,8 @@ fn privilege_over_role_column(
         }
     };
     let mut differing: Vec<String> = Vec::new();
-    // A superuser holds every privilege and is a member of every role.
+    // A superuser holds every privilege.
     let mut arms: Vec<String> = vec![format!("({role_expr}) IN (SELECT rolname FROM pg_catalog.pg_roles WHERE rolsuper)")];
-    if let Some(name) = &itself {
-        roles.push(name.clone());
-        roles.sort();
-        roles.dedup();
-    }
     for role in &roles {
         let answer = privilege_answer(function, &args_for(role), session)?;
         if answer != other {
@@ -287,44 +277,99 @@ fn privilege_over_role_column(
     Some(format!("({})", arms.join(" OR ")))
 }
 
-/// `pg_has_role([role,] <expression>, 'privilege')` with a non-literal
-/// role (an oid column of a catalogue query: Debezium's
-/// `SELECT … FROM pg_roles WHERE pg_has_role('u', oid, 'member')`):
-/// `TRUE` for a superuser asking of itself, as in PostgreSQL, else the
-/// expression among the oids of the roles it reaches. `None` when the form
-/// is another.
+/// A test of whether the role named `role` is a superuser.
+fn is_superuser(role: &str) -> String {
+    format!("({} IN (SELECT rolname FROM pg_catalog.pg_roles WHERE rolsuper))", literal(role))
+}
+
+/// `pg_has_role([role,] role, 'privilege')` with a role that is an
+/// expression, a name or an oid of a catalogue row (Debezium's `SELECT …
+/// FROM pg_roles WHERE pg_has_role('u', oid, 'member')`): a test of its text
+/// against the names and the oids of the roles that answer true. `None` when
+/// both are named, or the form is another.
 fn has_role_over_column(args: &str, session: &Session, acl: &[crate::core::rql::privileges::AclRow]) -> Option<String> {
     use crate::core::rql::privileges as p;
     let parts: Vec<&str> = crate::core::sql_scan::split_top_level(args, b',').into_iter().map(str::trim).collect();
-    let text = |a: &str| -> Option<String> {
-        let a = a.split("::").next().unwrap_or(a).trim();
-        a.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')).map(|x| x.replace("''", "'"))
-    };
-    let (role, expr, privilege) = match parts.as_slice() {
-        [expr, privilege] => (session.user.to_string(), *expr, text(privilege)?),
-        [role, expr, privilege] => (name_argument(role, session)?, *expr, text(privilege)?),
+    let own = literal(session.user);
+    let (role, object, privilege) = match parts.as_slice() {
+        [object, privilege] => (own.as_str(), *object, *privilege),
+        [role, object, privilege] => (*role, *object, *privilege),
         _ => return None,
     };
-    if name_argument(expr, session).is_some() || expr.is_empty() {
+    if role.is_empty() || object.is_empty() {
         return None;
     }
-    if session.superuser && role == session.user {
-        return Some("TRUE".to_string());
+    let privilege = name_argument(privilege, session)?.trim().to_ascii_uppercase();
+    if !matches!(privilege.as_str(), "MEMBER" | "SET" | "USAGE") {
+        return None;
     }
-    let mut reached: Vec<String> = match privilege.trim().to_ascii_uppercase().as_str() {
-        "MEMBER" | "SET" => {
-            let mut r = p::settable_roles(acl, &role);
-            r.extend(p::roles_of(acl, &role));
-            r
-        }
-        "USAGE" => p::roles_of(acl, &role),
-        _ => Vec::new(),
+    // The roles `role` reaches, itself among them.
+    let reached = |role: &str| -> Vec<String> {
+        let mut r = p::has_role(acl, role, &privilege);
+        r.retain(|r| r != "public");
+        r
     };
-    reached.push(role);
-    reached.sort();
-    reached.dedup();
-    let names: Vec<String> = reached.iter().map(|r| literal(r)).collect();
-    Some(format!("(({expr}) IN (SELECT oid FROM pg_catalog.pg_roles WHERE rolname IN ({})))", names.join(", ")))
+    // Whether the expression `e` is a role for which `test` holds, by name
+    // or by oid. A column says by its name which it is (`oid`, `roleid`,
+    // `rolname`, `usename`); of anything else, digits alone are an oid.
+    let one_of = |e: &str, test: &str| {
+        let e = e.trim();
+        let last = e.rsplit('.').next().unwrap_or(e).trim_matches('"').to_ascii_lowercase();
+        let column = last.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        let by_name = format!("CAST(({e}) AS text) IN (SELECT rolname FROM pg_catalog.pg_roles WHERE {test})");
+        let by_oid = format!("CAST(({e}) AS text) IN (SELECT CAST(oid AS text) FROM pg_catalog.pg_roles WHERE {test})");
+        if column && last.ends_with("name") {
+            format!("({by_name})")
+        } else if column && (last.ends_with("oid") || last.ends_with("id")) {
+            format!("({by_oid})")
+        } else {
+            format!("({by_name} AND CAST(({e}) AS text) !~ '^[0-9]+$' OR {by_oid})")
+        }
+    };
+    let named = |roles: &[String]| format!("rolname IN ({})", roles.iter().map(|r| literal(r)).collect::<Vec<_>>().join(", "));
+    // Every role a membership names: any other reaches itself alone.
+    let known = || {
+        let mut roles: Vec<String> = acl
+            .iter()
+            .flat_map(|r| [r.grantee.clone(), r.grantor.clone()])
+            .filter(|r| !r.is_empty() && r != "public" && !r.starts_with('@'))
+            .collect();
+        roles.sort();
+        roles.dedup();
+        roles
+    };
+    match (name_argument(role, session), name_argument(object, session)) {
+        (Some(_), Some(_)) => None,
+        (Some(role), None) => {
+            if session.superuser && role == session.user {
+                return Some("TRUE".to_string());
+            }
+            let holds = one_of(object, &named(&reached(&role)));
+            Some(if role == session.user { holds } else { format!("({holds} OR {})", is_superuser(&role)) })
+        }
+        // A superuser is a member of every role.
+        (None, Some(object)) => {
+            let mut reaching: Vec<String> = known().into_iter().filter(|r| reached(r).contains(&object)).collect();
+            reaching.push(object);
+            Some(one_of(role, &format!("(rolsuper OR {})", named(&reaching))))
+        }
+        (None, None) => {
+            let pair = format!("CAST(({role}) AS text) || '/' || CAST(({object}) AS text)");
+            let mut arms = vec![
+                one_of(role, "rolsuper"),
+                format!("CAST(({role}) AS text) = CAST(({object}) AS text)"),
+                format!("{pair} IN (SELECT rolname || '/' || CAST(oid AS text) FROM pg_catalog.pg_roles)"),
+                format!("{pair} IN (SELECT CAST(oid AS text) || '/' || rolname FROM pg_catalog.pg_roles)"),
+            ];
+            for r in known() {
+                let to = reached(&r);
+                if to.len() > 1 {
+                    arms.push(format!("({} AND {})", one_of(role, &named(&[r])), one_of(object, &named(&to))));
+                }
+            }
+            Some(format!("({})", arms.join(" OR ")))
+        }
+    }
 }
 
 /// `sql` with each session value replaced; `None` when it names none, an
@@ -345,9 +390,84 @@ pub(crate) fn rewrite(sql: &str, session: &Session) -> Result<Option<String>, (&
     } else {
         sql
     };
+    broker_reads(sql, session)?;
     match from_session_relations(sql, session) {
         Some(relations) => Ok(Some(rewrite_values(&relations, session)?.unwrap_or(relations))),
         None => rewrite_values(sql, session),
+    }
+}
+
+/// Checks each `broker_read('orders', …)` and `broker_read_binary(…)` of
+/// `sql`: once the session's role may read the topic, the running statement
+/// may (`table_functions::let_read_topic`). Here because the executor knows
+/// no role, so a call that did not come through a session (an SQL routine's
+/// body) reads nothing its caller's statement could not.
+fn broker_reads(sql: &str, session: &Session) -> Result<(), (&'static str, String)> {
+    if !contains_ignore_ascii_case(sql, b"broker_read") {
+        return Ok(());
+    }
+    let bytes = sql.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) {
+            i = end.max(i + 1);
+            continue;
+        }
+        if !is_identifier_byte(bytes[i]) {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && is_identifier_byte(bytes[i]) {
+            i += 1;
+        }
+        let word = &sql[start..i];
+        let binary = word.eq_ignore_ascii_case("broker_read_binary");
+        if !binary && !word.eq_ignore_ascii_case("broker_read") {
+            continue;
+        }
+        let open = i + (sql[i..].len() - sql[i..].trim_start().len());
+        // A column or a table of that name.
+        if bytes.get(open) != Some(&b'(') {
+            continue;
+        }
+        if defines_an_object(sql) {
+            return Err(("0A000", format!("{word} is not supported in a stored definition: it reads as the role that runs the statement")));
+        }
+        let Some(close) = matching_close(sql, open) else { continue };
+        let args: Vec<String> =
+            crate::core::sql_scan::split_top_level(&sql[open + 1..close], b',').into_iter().map(|a| a.trim().to_string()).collect();
+        #[cfg(feature = "broker")]
+        {
+            use crate::core::rql::privileges as p;
+            let read = crate::core::broker::sql::ReadArgs::parse(&args, binary).map_err(|e| ("22023", e))?;
+            let allowed = session.superuser
+                || session.acl.is_some_and(|acl| p::allows(acl, session.user, &p::topic_key(&read.topic), "CONSUME"));
+            if !allowed {
+                return Err(("42501", format!("permission denied for topic {}", read.topic)));
+            }
+            crate::core::rql::table_functions::let_read_topic(read.topic);
+            i = open + 1;
+        }
+        #[cfg(not(feature = "broker"))]
+        {
+            let _ = (args, session);
+            return Err(("0A000", format!("{word}: this build has no message broker")));
+        }
+    }
+    Ok(())
+}
+
+/// Whether `sql` stores the query it holds, rather than runs it: any
+/// `CREATE` but a `CREATE … TABLE … AS`, and `ALTER`.
+fn defines_an_object(sql: &str) -> bool {
+    let mut words = sql.split_whitespace().map(str::to_ascii_uppercase);
+    match words.next().as_deref() {
+        Some("ALTER") => true,
+        Some("CREATE") => words
+            .find(|w| !matches!(w.as_str(), "TEMP" | "TEMPORARY" | "UNLOGGED" | "ANALYTICS" | "GLOBAL" | "LOCAL"))
+            .is_none_or(|w| w != "TABLE"),
+        _ => false,
     }
 }
 
@@ -379,6 +499,8 @@ static SESSION_WORDS: std::sync::LazyLock<aho_corasick::AhoCorasick> = std::sync
             "pg_current_xact_id",
             "_privilege",
             "pg_has_role",
+            // broker_reads
+            "broker_read",
         ])
         .expect("fixed patterns build")
 });

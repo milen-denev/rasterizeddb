@@ -419,14 +419,84 @@ Other members of the group have the rest.
 5. Replication: **done**. Effects ride the key/value cache's `FLAG_KV` records
    as `BROKER_FORMAT_V1` chunks (`broker/repl.rs`): DDL by name, stamped
    batches at their offsets, subscription records. A partition is written on
-   one node at a time; memory topics and retention stay local. Still to do:
-   transactional publish (`BROKER PUBLISH` inside a SQL transaction is
-   appended at commit) and reading a topic with `SELECT`.
+   one node at a time; memory topics and retention stay local. Transactional
+   publish and reading a topic with `SELECT` are §10.
 6. Tests and benchmarks, run against each protocol's own load tool: native,
    then `kafka-producer-perf-test`/`rpk`, `rabbitmq-perf-test` and
    `emqtt-bench`, compared with Redpanda, RabbitMQ and EMQX.
 
-## 10. Verification
+## 10. SQL transactions and `SELECT`
+
+### Publishing in a transaction
+
+`BROKER PUBLISH` and `BROKER SEND` inside a transaction block send their
+message when the block commits, and never when it does not:
+
+```sql
+BEGIN;
+INSERT INTO orders VALUES (17, 'paid');
+BROKER PUBLISH order_events '{"id": 17, "status": "paid"}' KEY '17';
+COMMIT;
+```
+
+- The role's grant and the topic are checked at the statement, whose answer
+  names the topic with a NULL partition and offset: neither exists yet.
+- The message is a row of `__rdb_broker_outbox`, written in the block's own
+  transaction. `ROLLBACK`, `ROLLBACK TO` a savepoint, a `COMMIT` that fails
+  and a crash before the commit take it away with the block's other writes.
+- After the commit the session appends the message, before `COMMIT` answers.
+  The row is deleted a moment later, once the append is as durable as the
+  topic promises; until then the row keeps the message. A block's messages
+  keep their order in each partition.
+- A block that publishes is synced to disk at its commit even under
+  `synchronous_commit = off`: a message must not outlive the rows it is about.
+- A server that stopped between the commit and the append sends the message
+  when it starts again. The batch carries the row's id where a producer's id
+  goes (its top bit set), so one that had reached the log is found there and
+  is not sent twice.
+- `COMMIT PREPARED` sends its transaction's messages in the same way.
+- A topic deleted between the statement and the commit takes the message with
+  it (a warning in the log).
+- Under replication each row names the node that wrote it, and only that node
+  sends the message; the peers get it on the broker's stream. A member of a
+  Raft group sends what it left behind when it next leads the group. A node
+  that is lost for good keeps its unsent messages, and each start logs how
+  many wait for another node.
+- The statements of one simple query, and of one extended-protocol batch, are
+  a block too. A publish alone is sent at once and answers its offset.
+- A read-only transaction refuses both statements.
+
+`SET broker.publish_in_transaction = 'immediate'` sends at the statement,
+whatever becomes of the block, as releases before 1.2.10 did. The default is
+`commit`.
+
+### Reading a topic
+
+`broker_read` gives a topic's messages as rows, to filter, join and aggregate:
+
+```sql
+SELECT key, value::jsonb ->> 'status' AS status, time
+FROM broker_read('order_events')
+WHERE time > now() - interval '1 hour';
+
+SELECT * FROM broker_read('order_events', partition => 0, from_offset => 1200, max_rows => 500);
+```
+
+The arguments, by position or by name, are `topic`, `partition` (all of them
+when left out or NULL), `from_offset` and `max_rows`. Each is a constant. The
+columns are `partition`, `"offset"` (a reserved word, so quoted), `time`,
+`key`, `value` and `headers` (JSONB). `broker_read_binary` gives `key` and
+`value` as `BYTEA`, for messages that are not UTF-8 text.
+
+Reading needs `CONSUME` on the topic. It takes nothing from any
+subscription, and it stops where the log ended when the statement read it.
+Rows come partition by partition; add an `ORDER BY` to rely on an order. One
+call reads at most a million messages or 512 MB and is refused past that: use
+`from_offset` and `max_rows` to read in parts. What it reads counts towards
+`statement_memory`. It is not supported in a view, and in an SQL function it
+reads nothing the calling statement does not read itself.
+
+## 11. Verification
 
 `.claude/reviews/broker/`: `run.sh` drives real clients (librdkafka, pika,
 paho-mqtt, the native client) against a release build: Kafka, AMQP, MQTT,

@@ -3563,6 +3563,48 @@ fn arithmetic_over(text: &str, schema: &SmallVec<[SchemaField; 20]>, wanted: imp
             })
 }
 
+/// Whether `text` has arithmetic outside quotes; a leading sign is none.
+fn has_arithmetic(text: &str) -> bool {
+    let mut quote: Option<u8> = None;
+    let mut operand = false;
+    for &c in text.as_bytes() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => {}
+            None => match c {
+                b'\'' | b'"' => {
+                    quote = Some(c);
+                    operand = true;
+                }
+                b'+' | b'-' | b'*' | b'/' | b'%' if operand => return true,
+                b'(' | b',' | b'=' | b'<' | b'>' => operand = false,
+                c if c.is_ascii_whitespace() || c == b'+' || c == b'-' => {}
+                _ => operand = true,
+            },
+        }
+    }
+    false
+}
+
+/// Whether `rest`, what follows an operand, is a NULL test and nothing more.
+fn is_null_test(rest: &str) -> bool {
+    let words: Vec<&str> = rest.split_whitespace().collect();
+    let is = |w: &str, k: &str| w.eq_ignore_ascii_case(k);
+    match words.as_slice() {
+        [a] => is(a, "ISNULL") || is(a, "NOTNULL"),
+        [a, b] => is(a, "IS") && is(b, "NULL"),
+        [a, b, c] => is(a, "IS") && is(b, "NOT") && is(c, "NULL"),
+        _ => false,
+    }
+}
+
+/// Whether `text` may test arithmetic for NULL (`a + 1 IS NULL`), which the
+/// scan's reader has no form for ("syntax error at or near IS"). Coarse: only
+/// says the terms are worth reading one by one.
+fn null_tests_arithmetic(text: &str) -> bool {
+    crate::core::sql_scan::contains_ignore_ascii_case(text, b"null") && has_arithmetic(text)
+}
+
 /// [`needs_evaluator`], or arithmetic over a column that keeps each value's
 /// own scale ([`own_scale_arithmetic`]).
 fn evaluated(text: &str, schema: &SmallVec<[SchemaField; 20]>) -> bool {
@@ -4345,6 +4387,7 @@ pub fn lift_evaluated_operands(
         && !may_compare_an_array(clause, schema)
         && !mentions_containment(clause)
         && !mentions_compared_groups(clause)
+        && !null_tests_arithmetic(clause)
     {
         return Ok(clause.to_string());
     }
@@ -4815,6 +4858,7 @@ fn lift_term(
         && !in_after_non_column(term)
         && !mentions_containment(term)
         && !mentions_compared_groups(term)
+        && !null_tests_arithmetic(term)
     {
         return Ok(term.to_string());
     }
@@ -5502,7 +5546,8 @@ fn lift_comparison(
             return Ok(format!("({}) {}", lifted, rest.trim_start()));
         }
     }
-    if !evaluated(left_text, schema) {
+    let null_tested = is_null_test(rest) && comparison_operator(left_text).is_none() && has_arithmetic(left_text);
+    if !evaluated(left_text, schema) && !null_tested {
         // The operand is the tokenizer's own. A list item or a bound that
         // needs the evaluator is lifted on its own: `price BETWEEN qty % 7
         // AND 10` was refused as "BETWEEN bounds must be separated by AND",

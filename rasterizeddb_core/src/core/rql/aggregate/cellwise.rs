@@ -959,7 +959,7 @@ impl Cellwise {
         let Some(Some(key)) = self.keys.get_mut(k) else {
             return Err("a computed grouping key cannot be folded from cells".to_string());
         };
-        key.of(sources, chunk, r, |row| crate::core::rql::expr::eval(&computed.expr, row, &computed.schema))
+        key.of(sources, chunk, r, |row| crate::core::rql::expr::eval_output_planned(&computed.expr, computed.wide, row, &computed.schema))
     }
 }
 

@@ -837,10 +837,10 @@ fn digits_past_scale(text: &str, scale: u32) -> bool {
 ///
 /// Checked after rounding to the scale, as PostgreSQL checks it:
 /// `9999999999.995` rounds to 10000000000.00 and overflows, while
-/// `9999999999.994` fits. A precision this engine cannot represent, or one
-/// below the scale, is not checked.
+/// `9999999999.994` fits. A precision this engine cannot represent is not
+/// checked. One below the scale is: `numeric(3, 5)` holds under 0.01.
 pub fn check_numeric_precision(unscaled: i128, precision: u32, scale: u32) -> Result<(), String> {
-    if precision == 0 || precision > 38 || precision < scale {
+    if precision == 0 || precision > 38 {
         return Ok(());
     }
     if unscaled.unsigned_abs() >= 10u128.pow(precision) {
@@ -849,7 +849,7 @@ pub fn check_numeric_precision(unscaled: i128, precision: u32, scale: u32) -> Re
              absolute value less than 10^{}",
             precision,
             scale,
-            precision - scale
+            i64::from(precision) - i64::from(scale)
         ));
     }
     Ok(())
@@ -3489,6 +3489,18 @@ pub fn split_decimal_cell(bytes: &[u8]) -> Option<(i128, Option<u32>)> {
         )),
         _ => None,
     }
+}
+
+/// The units at [`DECIMAL_SCALE`] of a `DECIMAL` cell that says its own
+/// scale, when that scale holds the value exactly.
+pub fn decimal_at_engine_scale(bytes: &[u8]) -> Option<i128> {
+    let (value, scale) = split_decimal_cell(bytes)?;
+    let scale = scale?;
+    if scale <= DECIMAL_SCALE {
+        return value.checked_mul(10i128.pow(DECIMAL_SCALE - scale));
+    }
+    let past = 10i128.pow(scale - DECIMAL_SCALE);
+    (value % past == 0).then(|| value / past)
 }
 
 /// PostgreSQL's binary `numeric` for `unscaled / 10^scale`, with the display

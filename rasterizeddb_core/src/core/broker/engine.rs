@@ -63,6 +63,16 @@ pub(crate) const BUILTIN_EXCHANGES: &[(&str, ExchangeKind)] = &[
     ("amq.mqtt", ExchangeKind::Mqtt),
 ];
 
+/// Refuses a client's batch that carries a SQL transaction's message id
+/// ([`batch::TRANSACTION_PRODUCER`]): with one it could pass for a message
+/// still waiting in the outbox, which would then never be sent.
+fn no_transaction_id(b: &[u8]) -> Result<(), BrokerError> {
+    if BatchView::trusted(b).producer_id() & batch::TRANSACTION_PRODUCER != 0 {
+        return Err(BrokerError::new(Code::BadBatch, "a producer id has its top bit clear"));
+    }
+    Ok(())
+}
+
 pub fn check_name(what: &str, name: &str) -> Result<(), BrokerError> {
     if name.is_empty() || name.len() > MAX_NAME {
         return Err(BrokerError::invalid(format!("{what} name must be 1 to {MAX_NAME} bytes")));
@@ -795,6 +805,7 @@ impl Broker {
             let limit = topic.config.read().max_batch_bytes as usize;
             batch::check(batch, limit, true)?;
             one_plain_batch(batch)?;
+            no_transaction_id(batch)?;
         } else if batch.len() < batch::HEADER {
             return Err(BrokerError::new(Code::BadBatch, "batch too short"));
         }
@@ -817,6 +828,7 @@ impl Broker {
         if verify {
             batch::check(batch, batch::MAX_BATCH, true)?;
             one_plain_batch(batch)?;
+            no_transaction_id(batch)?;
         }
         let topics = self.route(exchange, key, batch)?;
         if verify {
