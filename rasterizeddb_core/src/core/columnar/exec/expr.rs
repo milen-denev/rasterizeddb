@@ -708,6 +708,10 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                         }
                         bound = bound.into_iter().map(to_wall).collect();
                     }
+                    // A timestamp in a text is its own kind's text.
+                    if matches!(n, "CONCAT_WS" | "FORMAT") {
+                        bound = bound.into_iter().map(|b| if b.ty == Ty::Ts { cast(b, Ty::Str) } else { Ok(b) }).collect::<Result<_, _>>()?;
+                    }
                     // A document shows a number with the places it has: each
                     // decimal as one that says them.
                     let json = matches!(n, "JSON_BUILD_OBJECT" | "JSON_BUILD_ARRAY");

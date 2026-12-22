@@ -139,7 +139,8 @@ async fn a_login_names_its_zone() {
     assert_eq!(psql(&client, "SHOW TIME ZONE").await, ["Europe/Sofia"]);
     client.batch_execute("RESET TimeZone").await.expect("reset");
     assert_eq!(psql(&client, "SELECT current_setting('timezone')").await, ["Asia/Tokyo"]);
-    client.batch_execute("SET TIME ZONE 'UTC'; DISCARD ALL").await.expect("discard");
+    client.batch_execute("SET TIME ZONE 'UTC'").await.expect("set");
+    client.batch_execute("DISCARD ALL").await.expect("discard");
     assert_eq!(psql(&client, "SELECT '2026-07-01 00:00'::timestamptz").await, ["2026-07-01 00:00:00+09"]);
 
     let mut unknown = config(&server);

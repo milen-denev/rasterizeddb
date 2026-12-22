@@ -670,8 +670,10 @@ enum KeyNumber {
     /// A `date` against a timestamp: both as the instant, the date at its
     /// midnight, as PostgreSQL's `date = timestamp` compares them. Matched by
     /// bytes, four of a date met eight of a timestamp and `a.d = b.ts` joined
-    /// nothing, without a word.
-    Instant,
+    /// nothing, without a word. `wall`: this side is a wall clock (a date, a
+    /// `timestamp`) and the other a `timestamptz`; it is the instant it names
+    /// in the session's zone.
+    Instant { wall: crate::core::session_zone::SessionZone },
 }
 
 /// A numeric key's value in the common type ([`KeyNumber`]): an exact
@@ -694,7 +696,7 @@ impl KeyNumber {
     fn read_wide(self, bytes: &[u8]) -> Option<KeyNumberValue> {
         use crate::core::rql::wide_numeric::{canonical_wide_cell, read_cell};
         match self {
-            KeyNumber::Instant => None,
+            KeyNumber::Instant { .. } => None,
             KeyNumber::Exact { .. } => {
                 let cell = canonical_wide_cell(bytes)?;
                 // Short once the zeros at its end are gone: as a short one.
@@ -735,7 +737,7 @@ impl KeyNumber {
             }
         };
         match self {
-            KeyNumber::Instant => {
+            KeyNumber::Instant { wall } => {
                 let us = match ty {
                     DbType::DATE => (i64::from(i32::from_be_bytes(bytes.try_into().ok()?))
                         + i64::from(crate::core::pg_types::PG_EPOCH_DAYS))
@@ -743,7 +745,7 @@ impl KeyNumber {
                     DbType::DATETIME | DbType::TIMESTAMP => i64::from_le_bytes(bytes.try_into().ok()?),
                     _ => return None,
                 };
-                Some(KeyNumberValue::Exact(i128::from(us), 0))
+                Some(KeyNumberValue::Exact(i128::from(if wall.is_utc() { us } else { wall.to_utc(us) }), 0))
             }
             KeyNumber::Exact { scale } => exact(scale).map(|v| KeyNumberValue::Exact(v.m, v.s)),
             KeyNumber::Float { scale } => {
@@ -796,8 +798,15 @@ fn key_numbers(l: &SchemaField, r: &SchemaField) -> Option<(KeyNumber, KeyNumber
     let float = |t: &DbType| matches!(t, DbType::F32 | DbType::F64);
     let number = |t: &DbType| integer(t) || float(t) || *t == DbType::DECIMAL;
     let stamp = |t: &DbType| matches!(t, DbType::DATETIME | DbType::TIMESTAMP);
-    if (l.db_type == DbType::DATE && stamp(&r.db_type)) || (stamp(&l.db_type) && r.db_type == DbType::DATE) {
-        return Some((KeyNumber::Instant, KeyNumber::Instant));
+    let dated = |t: &DbType| *t == DbType::DATE || stamp(t);
+    if dated(&l.db_type) && dated(&r.db_type) {
+        let zone = crate::core::session_zone::current();
+        let instant = |f: &SchemaField| f.literal_type() == DbType::DATETIME;
+        let moved = !zone.is_utc() && instant(l) != instant(r);
+        if moved || (l.db_type == DbType::DATE) != (r.db_type == DbType::DATE) {
+            let read = |f: &SchemaField| KeyNumber::Instant { wall: if moved && !instant(f) { zone } else { Default::default() } };
+            return Some((read(l), read(r)));
+        }
     }
     if !number(&l.db_type) || !number(&r.db_type) {
         return None;

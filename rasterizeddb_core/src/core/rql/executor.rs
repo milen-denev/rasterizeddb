@@ -756,7 +756,7 @@ pub(crate) async fn item_subqueries_as_values(
         let document = cte::document_columns(&found.inner_sql, database).first().copied().unwrap_or(false);
         let exact = !cte::blank_padded_columns(&found.inner_sql, database).first().copied().unwrap_or(false);
         let zoned = cte::zoned_timestamp_items(&found.inner_sql, database).first().copied().flatten();
-        let mut literal = subquery::rows_to_scalar(&rows, document, exact, zoned.unwrap_or(false))?;
+        let mut literal = subquery::rows_to_scalar(&rows, document, exact, zoned)?;
         let cell = rows.first().and_then(|r| r.columns.first());
         // No row, or a NULL: the type the subquery's item is declared with.
         let ty = cell
@@ -3361,7 +3361,6 @@ pub async fn substitute_in_subqueries(
             .first()
             .copied()
             .flatten();
-        let zoned = zoned_item.unwrap_or(false);
         // A `vector` column's value (`ORDER BY v <-> (SELECT v FROM t WHERE
         // id = 5)`): a scan reports the cell as text, as it does a document,
         // and its packed bytes were refused as a constant.
@@ -3378,7 +3377,7 @@ pub async fn substitute_in_subqueries(
         };
         let literal = match vector_literal {
             Some(literal) => literal,
-            None => subquery::rows_to_scalar(&rows, document, exact, zoned)?,
+            None => subquery::rows_to_scalar(&rows, document, exact, zoned_item)?,
         };
         // No row: NULL of the column's type, as PostgreSQL types it. Bare, it
         // was text, and a lateral built over it (`LEFT JOIN ua ON ua.id =
@@ -8998,6 +8997,50 @@ pub(crate) fn set_op_branch_spans(sql: &str) -> Vec<(usize, usize)> {
         .collect()
 }
 
+/// The name and type of each column `sql` answers, as a client is told them,
+/// a `timestamp` told from a `timestamptz`; empty when they cannot be said.
+fn described_columns<'a>(
+    sql: &'a str,
+    database: &'a Arc<Database>,
+) -> std::pin::Pin<Box<dyn Future<Output = Vec<(String, crate::core::db_type::DbType)>> + Send + 'a>> {
+    Box::pin(async move {
+        match crate::pgwire::describe_query(database, sql).await {
+            Ok(Some((columns, _))) => columns,
+            _ => Vec::new(),
+        }
+    })
+}
+
+/// For a session whose zone is not UTC: a set operation's column that is a
+/// `timestamptz` in one branch and a `timestamp` or a date in another is a
+/// `timestamptz` in all, the others cast, as PostgreSQL resolves the types.
+/// The two kinds are one storage type, so the branches' rows were combined as
+/// they were and a wall clock was shown as an instant.
+async fn branches_in_one_zone(parts: &mut crate::core::rql::join::UnionParts, database: &Arc<Database>) {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::views::quote_ident;
+    let mut described = Vec::with_capacity(parts.branches.len());
+    for branch in &parts.branches {
+        described.push(described_columns(branch, database).await);
+    }
+    let instants: Vec<usize> = (0..described.iter().map(Vec::len).max().unwrap_or(0))
+        .filter(|at| described.iter().any(|d| d.get(*at).is_some_and(|(_, t)| *t == DbType::DATETIME)))
+        .collect();
+    for (branch, columns) in parts.branches.iter_mut().zip(described) {
+        let moved = |at: usize| instants.contains(&at) && matches!(columns[at].1, DbType::TIMESTAMP | DbType::DATE);
+        if !(0..columns.len()).any(moved) {
+            continue;
+        }
+        let items: Vec<String> = columns
+            .iter()
+            .enumerate()
+            .map(|(at, (name, _))| format!("c{at}{} AS {}", if moved(at) { "::timestamptz" } else { "" }, quote_ident(name)))
+            .collect();
+        let names: Vec<String> = (0..columns.len()).map(|at| format!("c{at}")).collect();
+        *branch = format!("SELECT {} FROM ({branch}) AS __uz({})", items.join(", "), names.join(", "));
+    }
+}
+
 async fn execute_union_inner(sql: &str, database: &Arc<Database>, tx: TxId) -> Vec<u8> {
     let mut parts = match crate::core::rql::join::split_union(sql) {
         Some(Ok(parts)) => parts,
@@ -9007,6 +9050,9 @@ async fn execute_union_inner(sql: &str, database: &Arc<Database>, tx: TxId) -> V
     // A string constant beside a typed column, as that type
     // (`set_ops::type_string_constants`).
     crate::core::rql::set_ops::type_string_constants(&mut parts, database);
+    if !crate::core::session_zone::current().is_utc() {
+        branches_in_one_zone(&mut parts, database).await;
+    }
     let parts = parts;
     // Columns of two families at one position: PostgreSQL's 42804
     // (`set_ops::refuse_mismatched_columns`).
@@ -10540,7 +10586,7 @@ async fn update_from_join(
                         // Compared here as text against the term's literal
                         // (`scalar_comparison_holds`), never substituted.
                         let value =
-                            crate::core::rql::subquery::rows_to_scalar(&produced, document, false, false)?;
+                            crate::core::rql::subquery::rows_to_scalar(&produced, document, false, None)?;
                         answers.insert(resolved, (value.clone(), document));
                         (value, document)
                     }
@@ -15671,7 +15717,24 @@ async fn insert_from_select(
     // A `timestamptz` item's literal carries its `+00`, so a text column
     // takes PostgreSQL's text; a `timestamp` column reading it discards the
     // zone and keeps the value (`cte::zoned_timestamp_items`).
-    let zoned = crate::core::rql::cte::zoned_timestamp_items(select_sql, database);
+    let mut zoned = crate::core::rql::cte::zoned_timestamp_items(select_sql, database);
+    // A zone other than UTC: a `timestamp` of any query, a join's or a `*`'s
+    // too, is told from a `timestamptz`, and its literal below is bare, its
+    // wall clock, which a `timestamptz` column reads in the session's zone.
+    let moved = !crate::core::session_zone::current().is_utc();
+    if moved {
+        let columns = described_columns(select_sql, database).await;
+        if !columns.is_empty() {
+            zoned = columns
+                .iter()
+                .map(|(_, t)| match t {
+                    crate::core::db_type::DbType::DATETIME => Some(true),
+                    crate::core::db_type::DbType::TIMESTAMP => Some(false),
+                    _ => None,
+                })
+                .collect();
+        }
+    }
     let mut tuples: Vec<String> = Vec::with_capacity(rows.len());
     for row in &rows {
         let mut parts: Vec<String> = Vec::with_capacity(row.columns.len());
@@ -15686,6 +15749,11 @@ async fn insert_from_select(
                 && zoned.get(at).copied().flatten() == Some(true)
             {
                 crate::core::rql::subquery::zoned_timestamp_literal(column.data.into_slice())
+            } else if moved
+                && column_type == crate::core::db_type::DbType::DATETIME
+                && zoned.get(at).copied().flatten() == Some(false)
+            {
+                crate::core::rql::subquery::bare_timestamp_literal(column.data.into_slice())
             } else if matches!(column_type, crate::core::db_type::DbType::F64 | crate::core::db_type::DbType::F32) {
                 // A float stays a float: as the bare constant `1e+20` it was
                 // a `numeric`, and a text column stored that numeric's text

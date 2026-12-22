@@ -399,7 +399,7 @@ pub async fn describe(database: &Arc<Database>, sql: &str) -> Option<Vec<(String
         catalog.insert(name, std::sync::Arc::new(meta));
     }
     let handle = tokio::runtime::Handle::current();
-    let planned = tokio::task::spawn_blocking(move || {
+    let planned = on_blocking_thread(move || {
         let ctx = run::Ctx::new(handle);
         let mut q = q;
         let planner = Planner { catalog: &catalog, wanted };
@@ -416,6 +416,13 @@ pub async fn describe(database: &Arc<Database>, sql: &str) -> Option<Vec<(String
 /// would split the statement): scales as [`plan::output_scales`] gives them.
 pub async fn try_run_described(database: &Arc<Database>, sql: &str, tx: TxId) -> Option<Result<Described, String>> {
     answer(database, sql, tx, None).await
+}
+
+/// `f` on a thread that may block, under this statement's clock: its `now()`
+/// and its time zone, which a task-local does not take there.
+fn on_blocking_thread<R: Send + 'static>(f: impl FnOnce() -> R + Send + 'static) -> tokio::task::JoinHandle<R> {
+    let clock = crate::core::statement_clock::current();
+    tokio::task::spawn_blocking(move || crate::core::statement_clock::on_thread(clock, f))
 }
 
 async fn answer(database: &Arc<Database>, sql: &str, tx: TxId, given: Option<Scales>) -> Option<Result<Described, String>> {
@@ -523,7 +530,7 @@ async fn answer_taken(
     if catalog.keys().any(|n| room::forced_for_tests().lock().unwrap().contains(n.as_str())) {
         room.force();
     }
-    let joined = tokio::task::spawn_blocking(move || {
+    let joined = on_blocking_thread(move || {
         crate::idle_trim::columnar_statement();
         room::within(Some(room), move || {
         let ctx = run::Ctx::new(handle);
@@ -980,7 +987,7 @@ pub async fn matching_rows(
     let mut catalog = Catalog::new();
     catalog.insert(name.clone(), std::sync::Arc::new(meta));
     let handle = tokio::runtime::Handle::current();
-    let joined = tokio::task::spawn_blocking(move || {
+    let joined = on_blocking_thread(move || {
         let ctx = run::Ctx::new(handle);
         let mut q = q;
         let planner = Planner { catalog: &catalog, wanted };

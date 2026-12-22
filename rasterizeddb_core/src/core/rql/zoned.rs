@@ -191,8 +191,8 @@ pub(crate) fn call(
             let of_zone = match text(values.first()).as_str() {
                 "EPOCH" => return Ok(None),
                 "TIMEZONE" => east,
-                "TIMEZONE_HOUR" => east / 3600,
-                "TIMEZONE_MINUTE" => east / 60 % 60,
+                "TIMEZONE_HOUR" | "TIMEZONE_H" => east / 3600,
+                "TIMEZONE_MINUTE" | "TIMEZONE_M" => east / 60 % 60,
                 _ => return plain(&walls(values)).map(Some),
             };
             Ok(Some(if func == TextFunc::DatePart {

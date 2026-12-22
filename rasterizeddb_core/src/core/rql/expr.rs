@@ -2242,7 +2242,7 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                 // precision` spelling. `EPOCH` answered a double here, which
                 // printed 86400 where PostgreSQL prints 86400.000000.
                 let canonical = date_field(&field)?;
-                date_field_applies(canonical, &static_type(&source), true)?;
+                date_field_applies(canonical, &dated_type(&source), true)?;
                 return Ok(Expr::Call(
                     TextFunc::ExtractField,
                     vec![Expr::Literal { bytes: canonical.as_bytes().to_vec(), db_type: DbType::STRING }, source],
@@ -2455,7 +2455,7 @@ pub fn parse(text: &str, schema: &[SchemaField]) -> Result<Expr, String> {
                         return Ok(Expr::Call(TextFunc::DatePart, args));
                     };
                     let canonical = date_field(&String::from_utf8_lossy(bytes).to_ascii_uppercase())?;
-                    date_field_applies(canonical, &static_type(&args[1]), false)?;
+                    date_field_applies(canonical, &dated_type(&args[1]), false)?;
                     let mut args = args;
                     args[0] = Expr::Literal { bytes: canonical.as_bytes().to_vec(), db_type: DbType::STRING };
                     Ok(Expr::Call(TextFunc::DatePart, args))
@@ -4025,6 +4025,18 @@ fn common_timestamp<'a>(branches: impl Iterator<Item = &'a Expr>) -> bool {
         }
     }
     any
+}
+
+/// A `timestamptz` value as text: its time in the session's zone, with the
+/// offset.
+fn zoned_timestamp_text(value: Value) -> Value {
+    match &value {
+        Value::Data { bytes, db_type: DbType::DATETIME } if bytes.len() == 8 => {
+            let us = i64::from_le_bytes(bytes.as_slice().try_into().expect("eight bytes"));
+            Value::Data { bytes: crate::core::value_codec::show_timestamptz_us(us).into_bytes(), db_type: DbType::STRING }
+        }
+        _ => value,
+    }
 }
 
 /// A `timestamp` value as text: its wall-clock time, no offset.
@@ -8656,6 +8668,9 @@ fn at_time_zone(value: Expr, zone: Expr) -> Result<Expr, String> {
         DbType::DATE => (PgFunc::TimezoneToLocal, cast_to(value, "timestamptz")?),
         DbType::STRING if matches!(value, Expr::Literal { .. }) => (PgFunc::TimezoneToLocal, cast_to(value, "timestamptz")?),
         DbType::NULL => return Ok(Expr::Null),
+        // A NULL put in a column's place (a generated column's input) is
+        // typed as the text it is written as.
+        _ if matches!(value, Expr::Null) => return Ok(Expr::Null),
         other => return Err(format!("AT TIME ZONE needs a timestamp, timestamptz or date, not {other:?}")),
     };
     Ok(Expr::Call(TextFunc::Pg(func), vec![zone, value]))
@@ -8791,6 +8806,9 @@ fn date_field(upper: &str) -> Result<&'static str, String> {
         "CENTURY" | "CENTURIES" => "CENTURY",
         "MILLENNIUM" | "MILLENNIA" | "MILLENNIUMS" => "MILLENNIUM",
         "EPOCH" => "EPOCH",
+        "TIMEZONE" => "TIMEZONE",
+        "TIMEZONE_H" | "TIMEZONE_HOUR" => "TIMEZONE_HOUR",
+        "TIMEZONE_M" | "TIMEZONE_MINUTE" => "TIMEZONE_MINUTE",
         other => {
             return Err(format!("unit \"{}\" not recognized for type timestamp with time zone", other.to_lowercase()))
         }
@@ -8809,6 +8827,15 @@ fn date_field_applies(field: &str, ty: &DbType, extract: bool) -> Result<(), Str
         DbType::DATE if extract && time_of_day => {
             Err(format!("unit \"{}\" not supported for type date", field.to_lowercase()))
         }
+        DbType::INTERVAL if zone_field(field) => {
+            Err(format!("unit \"{}\" not supported for type interval", field.to_lowercase()))
+        }
+        DbType::DATE if extract && zone_field(field) => {
+            Err(format!("unit \"{}\" not supported for type date", field.to_lowercase()))
+        }
+        DbType::TIMESTAMP | DbType::DATE if zone_field(field) => {
+            Err(format!("unit \"{}\" not supported for type timestamp without time zone", field.to_lowercase()))
+        }
         DbType::DATE | DbType::DATETIME | DbType::TIMESTAMP | DbType::INTERVAL | DbType::NULL => Ok(()),
         other => Err(format!(
             "function {}({}) does not exist",
@@ -8818,6 +8845,21 @@ fn date_field_applies(field: &str, ty: &DbType, extract: bool) -> Result<(), Str
                 t => t.to_string().to_lowercase(),
             }
         )),
+    }
+}
+
+/// Whether `field` is part of an instant's offset from UTC, which only a
+/// `timestamptz` has.
+fn zone_field(field: &str) -> bool {
+    matches!(field, "TIMEZONE" | "TIMEZONE_HOUR" | "TIMEZONE_MINUTE")
+}
+
+/// The type whose fields `expr` has: a `timestamp` told from a `timestamptz`,
+/// which are one storage type.
+fn dated_type(expr: &Expr) -> DbType {
+    match static_type(expr) {
+        DbType::DATETIME if yields_timestamp(expr) => DbType::TIMESTAMP,
+        other => other,
     }
 }
 
@@ -8912,6 +8954,8 @@ fn date_field_value(field: &str, value: &Value) -> Result<Option<crate::core::rq
         "MILLENNIUM" => PgNum::int((y as i128 + 999) / 1000),
         "EPOCH" if *db_type == DbType::DATE => PgNum::int((us / 1_000_000) as i128),
         "EPOCH" => at(us as i128)?,
+        // Under UTC; another zone's is `zoned::call`'s.
+        "TIMEZONE" | "TIMEZONE_HOUR" | "TIMEZONE_MINUTE" => PgNum::int(0),
         other => return Err(format!("unit \"{}\" not supported", other.to_lowercase())),
     }))
 }
@@ -9663,6 +9707,23 @@ pub fn eval(expr: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value, Str
                                 *db_type = DbType::JSONTEXT;
                             }
                         }
+                    }
+                }
+            }
+            // A timestamp in a text is its own kind's text: `concat(w)` left
+            // the `+00` off a `timestamptz`.
+            if matches!(
+                func,
+                TextFunc::Pg(
+                    crate::core::rql::pg_functions::PgFunc::Concat
+                        | crate::core::rql::pg_functions::PgFunc::ConcatWs
+                        | crate::core::rql::pg_functions::PgFunc::Format
+                )
+            ) {
+                for (value, arg) in values.iter_mut().zip(args) {
+                    if value.db_type() == Some(DbType::DATETIME) {
+                        let taken = std::mem::replace(value, Value::Null);
+                        *value = if yields_timestamp(arg) { local_timestamp_text(taken)? } else { zoned_timestamp_text(taken) };
                     }
                 }
             }
@@ -10468,7 +10529,8 @@ pub fn cast(value: Value, target: &DbType) -> Result<Value, String> {
                 .map(|bytes| Value::Data { bytes, db_type: DbType::DATETIME })
                 .ok_or_else(|| format!("invalid input syntax for type timestamp: \"{}\"", text.trim()));
         }
-        return cast(Value::Data { bytes, db_type }, &DbType::DATETIME);
+        // A date's midnight is a wall clock, whatever the session's zone.
+        return crate::core::session_zone::in_utc(|| cast(Value::Data { bytes, db_type }, &DbType::DATETIME));
     }
 
     // Text in, typed out: the literal is re-read as the target type. The
