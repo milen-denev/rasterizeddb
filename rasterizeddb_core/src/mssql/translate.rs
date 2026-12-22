@@ -17,6 +17,7 @@
 
 use rclite::Arc;
 
+use super::catalog::{self, Extras};
 use super::lex::{Tok, Token, matching_paren, split_commas};
 use crate::core::database::Database;
 use crate::sqlcompat::{
@@ -66,6 +67,9 @@ pub(crate) struct TsqlError {
     pub(crate) class: u8,
     pub(crate) state: u8,
     pub(crate) message: String,
+    /// The line of its batch or procedure the failing statement starts on;
+    /// 0 until it is known (`conn::Session::run`).
+    pub(crate) line: i32,
 }
 
 impl TsqlError {
@@ -75,6 +79,7 @@ impl TsqlError {
             class: 16,
             state: 1,
             message: message.into(),
+            line: 0,
         }
     }
 
@@ -154,6 +159,15 @@ pub(crate) trait Env {
     /// engine holds it under.
     fn shown_object(&self, _name: &str) -> Option<String> {
         None
+    }
+    /// The views, roles, sessions and comments the statement asks about, as
+    /// far as the session's login may see them.
+    fn extras(&self) -> std::borrow::Cow<'_, Extras> {
+        std::borrow::Cow::Owned(Extras::default())
+    }
+    /// CONNECTIONPROPERTY's answer.
+    fn connection_property(&self, _name: &str) -> Value {
+        Value::Null
     }
 }
 
@@ -324,6 +338,16 @@ fn statement_end(tokens: &[Token], start: usize) -> usize {
                     j += 1;
                     continue;
                 }
+                // The permissions of a GRANT, DENY or REVOKE are statement
+                // words themselves (`GRANT SELECT, INSERT ON t TO u`,
+                // `REVOKE GRANT OPTION FOR UPDATE ON t FROM u`): until its
+                // ON, TO or FROM, and the GRANT of `WITH GRANT OPTION`.
+                if matches!(head.as_str(), "GRANT" | "DENY" | "REVOKE")
+                    && ((w == "GRANT" && prev == "WITH") || find_top(&tokens[start..j], 1, &["ON", "TO", "FROM"]).is_none())
+                {
+                    j += 1;
+                    continue;
+                }
                 let continues = match w.as_str() {
                     "SELECT" => {
                         matches!(
@@ -351,6 +375,8 @@ fn statement_end(tokens: &[Token], start: usize) -> usize {
                             || prev_op && head == "CREATE"
                             || (head == "WITH" && !main_verb)
                     }
+                    // `CREATE OR ALTER VIEW v AS …`.
+                    "ALTER" if head == "CREATE" => prev == "OR",
                     "DROP" | "ALTER" => head == "ALTER",
                     // `INSERT INTO @t [(…)] EXEC sp_fkeys …`: the rows the
                     // procedure answers go into the table.
@@ -375,6 +401,14 @@ fn statement_end(tokens: &[Token], start: usize) -> usize {
                         (matches!(head.as_str(), "CREATE" | "ALTER") && kw(tokens, start + 1, "FULLTEXT"))
                             || tokens.get(j + 1).is_some_and(|n| n.is_op("("))
                             || matches!(prev.as_str(), "ROLLUP" | "CUBE")
+                            // `CREATE LOGIN l WITH PASSWORD = 'p'`, `ALTER
+                            // USER u WITH DEFAULT_SCHEMA = dbo`.
+                            || (matches!(head.as_str(), "CREATE" | "ALTER")
+                                && (kw(tokens, start + 1, "LOGIN") || kw(tokens, start + 1, "USER")))
+                            // `CREATE VIEW v WITH SCHEMABINDING AS SELECT …`.
+                            || (matches!(head.as_str(), "CREATE" | "ALTER")
+                                && (kw(tokens, start + 1, "VIEW") || (kw(tokens, start + 1, "OR") && kw(tokens, start + 3, "VIEW")))
+                                && find_top(&tokens[start..j], 1, &["AS"]).is_none())
                             // `CREATE VIEW v AS WITH c AS (…) SELECT …`: the
                             // view's query. Split there, the view had no query
                             // (42601) and its CTE ran as a batch of its own,
@@ -750,6 +784,10 @@ pub(crate) struct Cx<'a> {
     /// `OBJECT_NAME(object_id) = @p`), over views keyed by their table:
     /// only its rows are built. A subquery inherits it.
     sys_table: Option<String>,
+    /// The words of a statement reading the catalogue, folded, with `*`
+    /// when it has one: the views' rarely read columns are built only for a
+    /// statement that names them. `None`: not known, all are.
+    mentions: Option<std::collections::HashSet<String>>,
     /// The FROM relations of the SELECT whose list is being rewritten
     /// (`from_relations`): what types an aggregate's column argument.
     relations: Vec<(String, Option<String>)>,
@@ -771,8 +809,18 @@ impl<'a> Cx<'a> {
             binary_outputs: Vec::new(),
             catalog_table: None,
             sys_table: None,
+            mentions: None,
             relations: Vec::new(),
         }
+    }
+
+    /// The constant columns of a catalogue view this statement may read.
+    fn constants_of(&self, view: &str) -> Vec<catalog::Constant> {
+        catalog::constants(view)
+            .iter()
+            .filter(|(name, ..)| self.mentions.as_ref().is_none_or(|m| m.contains("*") || m.contains(*name)))
+            .copied()
+            .collect()
     }
 }
 
@@ -808,6 +856,7 @@ const STRING_FUNCTIONS: &[&str] = &[
     "OBJECT_NAME",
     "OBJECT_SCHEMA_NAME",
     "OBJECT_DEFINITION",
+    "TYPE_NAME",
     "COL_NAME",
     "SCHEMA_NAME",
     "NEWID",
@@ -1473,7 +1522,7 @@ fn fk_objects(env: &dyn Env) -> Vec<(i64, String, String)> {
         }
         let Some(view) = database.schema_view(&t) else { continue };
         for fk in view.schema().foreign_keys.iter().filter(|k| !k.is_deleted) {
-            let name = env.shown_object(&name_key(&fk.name)).unwrap_or_else(|| fk.name.clone());
+            let name = env.shown_object(&name_key(&fk.name)).unwrap_or_else(|| plain_name(&fk.name));
             out.push((object_id(&format!("{t}.{}", fk.name)), name, t.clone()));
         }
     }
@@ -1530,9 +1579,224 @@ fn col_length(table: &str, column: &str, env: &dyn Env) -> Option<i64> {
     })
 }
 
-/// `[dbo].[t]`, `dbo.t`, `t` written in a string (OBJECT_ID's argument).
+/// `[dbo].[t]`, `dbo.t`, `t` written in a string (OBJECT_ID's argument),
+/// as the engine keeps it: a space in it is `SPACE_IN_NAME`.
 fn object_name_in(text: &str) -> String {
-    super::lex::last_name_part(text).to_lowercase()
+    super::lex::last_name_part(text).to_lowercase().replace(' ', crate::core::sql_scan::SPACE_IN_NAME)
+}
+
+/// A stored name as a person reads it, where no declared spelling is known.
+fn plain_name(name: &str) -> String {
+    super::lex::decode_dots(&crate::core::sql_scan::shown_spaces(name)).into_owned()
+}
+
+/// A relation's name as it is shown.
+fn relation_shown(env: &dyn Env, name: &str) -> String {
+    env.shown(name, None).unwrap_or_else(|| plain_name(name))
+}
+
+/// The CHECK constraints the login may see: (object id, name, table, the
+/// constraint, its definition when the login may read it).
+fn check_objects(env: &dyn Env) -> Vec<(i64, String, String, String, Option<String>)> {
+    let database = env.database();
+    let x = env.extras();
+    let mut out = Vec::new();
+    for t in database.table_names() {
+        if (t.starts_with("__") && env.shown(&t, None).is_none()) || !x.sees(&t) {
+            continue;
+        }
+        let Some(view) = database.schema_view(&t) else { continue };
+        for c in view.schema().checks.iter().filter(|c| !c.is_deleted) {
+            let name = env.shown_object(&name_key(&c.name)).unwrap_or_else(|| plain_name(&c.name));
+            let definition = x.defines(&t).then(|| {
+                let e = plain_name(c.expression.trim());
+                if e.starts_with('(') && e.ends_with(')') { e } else { format!("({e})") }
+            });
+            out.push((object_id(&format!("{t}.{}", c.name)), name, t.clone(), c.name.clone(), definition));
+        }
+    }
+    out
+}
+
+/// The columns' DEFAULTs as objects (`sys.default_constraints`): (object id,
+/// name, table, definition). An identity's is none.
+fn default_objects(env: &dyn Env) -> Vec<(i64, String, String, String)> {
+    let database = env.database();
+    let mut out = Vec::new();
+    for t in database.table_names() {
+        if t.starts_with("__") && env.shown(&t, None).is_none() {
+            continue;
+        }
+        let Some(view) = database.schema_view(&t) else { continue };
+        let schema = view.schema();
+        for f in schema.fields.iter().filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name)) {
+            let Some(default) = schema.defaults.iter().filter(|d| !d.is_deleted && d.column == f.name).map(|d| d.expression.clone()).next_back()
+            else {
+                continue;
+            };
+            if default.to_ascii_lowercase().starts_with("nextval(") {
+                continue;
+            }
+            let unicode = f.db_type == crate::core::db_type::DbType::STRING && !f.json_text;
+            out.push((
+                default_object_id(&t, &f.name),
+                default_constraint_name(env, &t, &f.name),
+                t.clone(),
+                tsql_default_definition(&default, unicode),
+            ));
+        }
+    }
+    out
+}
+
+/// An argument's text where it is known now: a literal, a parameter's value
+/// or a variable's (`Some(None)` for NULL and DEFAULT).
+fn settled_text(a: &[Token], env: &dyn Env) -> Option<Option<String>> {
+    known_text(a, env).or_else(|| match a {
+        [Token { tok: Tok::UserVar(v), .. }] => env.variable(v).map(|v| v.text()),
+        [t] if t.is_word("DEFAULT") => Some(None),
+        [Token { tok: Tok::Num(n), .. }] => Some(Some(n.clone())),
+        _ => None,
+    })
+}
+
+/// `item` as a FROM item, aliased by `name` unless `next` gives an alias: an
+/// engine derived table needs one.
+fn push_from_item(out: &mut Vec<Token>, item: String, next: Option<&Token>, name: &str) {
+    out.push(Token::raw(item));
+    let given = next.is_some_and(|a| a.is_word("AS") || (matches!(a.tok, Tok::Word(_) | Tok::Quoted(_)) && !is_clause_word(a)));
+    if !given {
+        out.push(Token::raw(quote_ident(name)));
+    }
+}
+
+/// `fn_listextendedproperty(name, 'SCHEMA', s, 'TABLE' | 'VIEW', t, 'COLUMN',
+/// c)`: the comments (`MS_Description`) of the level the arguments name, a
+/// NULL name being each of its level.
+fn extended_property_list(args: &[Vec<Token>], cx: &Cx) -> Result<String, TsqlError> {
+    const COLUMNS: &str = "objtype:text objname:text name:text value:text";
+    if args.len() != 7 {
+        return Err(TsqlError::new(
+            if args.len() < 7 { 313 } else { 8144 },
+            "An insufficient or excessive number of arguments were supplied for the procedure or function fn_listextendedproperty.",
+        ));
+    }
+    let mut known = Vec::with_capacity(7);
+    for a in args {
+        known.push(settled_text(a, cx.env).ok_or_else(|| TsqlError::unsupported("fn_listextendedproperty of an expression"))?);
+    }
+    let level = |k: usize| known[k].as_deref().map(str::to_ascii_uppercase);
+    let ours = known[0].as_deref().is_none_or(|n| n.eq_ignore_ascii_case("MS_Description"))
+        && level(1).as_deref() == Some("SCHEMA")
+        && known[2].as_deref().is_none_or(|s| s.eq_ignore_ascii_case("dbo"));
+    let x = cx.env.extras();
+    let mut rows = Vec::new();
+    for (relation, column, body) in x.comments.iter().filter(|_| ours) {
+        let kind = if x.views.iter().any(|v| v.name == *relation) { "VIEW" } else { "TABLE" };
+        let shown = relation_shown(cx.env, relation);
+        if level(3).as_deref() != Some(kind) || known[4].as_deref().is_some_and(|n| !n.eq_ignore_ascii_case(&shown)) {
+            continue;
+        }
+        let (ty, name) = match (column, level(5).as_deref()) {
+            (None, None) => (kind, shown),
+            (Some(c), Some("COLUMN")) => {
+                let c = cx.env.shown(relation, Some(c)).unwrap_or_else(|| plain_name(c));
+                if known[6].as_deref().is_some_and(|n| !n.eq_ignore_ascii_case(&c)) {
+                    continue;
+                }
+                ("COLUMN", c)
+            }
+            _ => continue,
+        };
+        rows.push(format!("('{ty}', {}, 'MS_Description', {})", sql_str(&name), sql_str(body)));
+    }
+    Ok(super::lex::decode_dots(&filled_or_empty(rows, COLUMNS)).into_owned())
+}
+
+/// `GENERATE_SERIES(start, stop [, step])` in a FROM list: one column,
+/// `value`, counting down when the start is the larger and no step is given.
+fn series(args: &[Vec<Token>], cx: &mut Cx) -> Result<String, TsqlError> {
+    if !(2..=3).contains(&args.len()) {
+        return Err(TsqlError::new(174, "The GENERATE_SERIES function requires 2 to 3 arguments."));
+    }
+    let number = |a: &[Token]| -> Option<i64> {
+        match a {
+            [sign, n] if sign.is_op("-") => match &n.tok {
+                Tok::Num(n) => n.parse::<i64>().ok().map(|n| -n),
+                _ => None,
+            },
+            _ => settled_text(a, cx.env).flatten().and_then(|t| t.trim().parse().ok()),
+        }
+    };
+    let ends = (number(&args[0]), number(&args[1]));
+    let mut call = Vec::new();
+    for (k, a) in args.iter().enumerate() {
+        call.push(match (k, ends) {
+            (0, (Some(n), _)) | (1, (_, Some(n))) => n.to_string(),
+            _ => render_text(&rewrite_expr(a.clone(), cx)?),
+        });
+    }
+    if args.len() == 2 && matches!(ends, (Some(a), Some(b)) if a > b) {
+        call.push("-1".into());
+    }
+    let ints = matches!(ends, (Some(a), Some(b)) if i32::try_from(a).is_ok() && i32::try_from(b).is_ok());
+    Ok(format!(
+        "(SELECT {} AS \"value\" FROM generate_series({}) AS g(n))",
+        if ints { "CAST(g.n AS integer)" } else { "g.n" },
+        call.join(", ")
+    ))
+}
+
+/// The bits of the catalogue's views read as numbers, which the engine's
+/// booleans are not: `i.is_primary_key + 2*i.is_unique_constraint`,
+/// `~t.is_disabled`.
+fn catalog_bits(tokens: Vec<Token>) -> Vec<Token> {
+    let arithmetic = |t: Option<&Token>| t.is_some_and(|t| ["+", "-", "*", "/", "%", "&", "|", "^"].iter().any(|o| t.is_op(o)));
+    let mut out: Vec<Token> = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        let qualified = tokens[i].ident().is_some() && tokens.get(i + 1).is_some_and(|d| d.is_op("."));
+        let at = if qualified { i + 2 } else { i };
+        let flag = tokens.get(at).and_then(|t| t.ident()).is_some_and(|w| {
+            let w = w.to_ascii_lowercase();
+            w.starts_with("is_") || w.starts_with("has_")
+        });
+        let whole = flag
+            && !out.last().is_some_and(|p| p.is_op("."))
+            && !tokens.get(at + 1).is_some_and(|t| t.is_op("(") || t.is_op("."));
+        if whole && out.last().is_some_and(|p| p.is_op("~")) {
+            out.pop();
+            out.push(Token::raw("(NOT"));
+            out.extend(tokens[i..=at].iter().cloned());
+            out.push(Token::raw(")"));
+        } else if whole && (arithmetic(out.last()) || arithmetic(tokens.get(at + 1))) {
+            out.push(Token::raw("CAST("));
+            out.extend(tokens[i..=at].iter().cloned());
+            out.push(Token::raw("AS integer)"));
+        } else {
+            out.extend(tokens[i..=at.min(tokens.len() - 1)].iter().cloned());
+        }
+        i = at + 1;
+    }
+    out
+}
+
+/// The column a CHECK constraint is about when it reads one alone (its
+/// `parent_column_id`), else 0.
+fn check_column(schema: &crate::core::row::schema::TableSchema, expression: &str) -> usize {
+    let mut used: Vec<usize> = Vec::new();
+    let visible = || schema.fields.iter().filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name));
+    for word in expression.split(|c: char| !(c.is_alphanumeric() || c == '_')) {
+        if let Some(k) = visible().position(|f| f.name.eq_ignore_ascii_case(word))
+            && !used.contains(&k)
+        {
+            used.push(k);
+        }
+    }
+    match used[..] {
+        [k] => k + 1,
+        _ => 0,
+    }
 }
 
 /// `CROSS APPLY (…) [AS] t` is `CROSS JOIN LATERAL (…) t`; `OUTER APPLY`
@@ -1735,6 +1999,32 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                         continue;
                     }
                 }
+                // `sys.fn_listextendedproperty(…)`, a table-valued function.
+                if name.eq_ignore_ascii_case("sys")
+                    && tokens.get(i + 3).is_some_and(|p| p.is_op("("))
+                    && let Some(function) = tokens.get(i + 2).and_then(|x| x.ident()).map(str::to_ascii_lowercase)
+                    && matches!(function.as_str(), "fn_listextendedproperty" | "fn_varbintohexsubstring" | "fn_varbintohexstr")
+                {
+                    let close = matching_paren(&tokens, i + 3).ok_or_else(|| TsqlError::syntax("unbalanced parentheses"))?;
+                    let args = split_commas(&tokens[i + 4..close]);
+                    if function == "fn_listextendedproperty" {
+                        let list = extended_property_list(&args, cx)?;
+                        push_from_item(&mut out, list, tokens.get(close + 1), &function);
+                    } else {
+                        // (0x before it or not, binary, from byte, bytes: 0 is
+                        // all): the whole value, as tools ask for a `sid`.
+                        let whole = |k: usize, n: &str| args.get(k).is_none_or(|a| matches!(&a[..], [Token { tok: Tok::Num(v), .. }] if v == n));
+                        let (value, prefix) = match args.len() {
+                            1 => (&args[0], true),
+                            4 if whole(2, "1") && whole(3, "0") => (&args[1], whole(0, "1")),
+                            _ => return Err(TsqlError::unsupported(format!("{function} of a part of a value"))),
+                        };
+                        let value = render_text(&rewrite_expr(value.clone(), cx)?);
+                        out.push(Token::raw(format!("({}encode(({value}), 'hex'))", if prefix { "'0x' || " } else { "" })));
+                    }
+                    i = close + 1;
+                    continue;
+                }
                 // sys.tables, INFORMATION_SCHEMA.COLUMNS: views of the
                 // catalogue.
                 if let Some(view) = tokens.get(i + 2).and_then(|x| x.ident()) {
@@ -1756,22 +2046,32 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
         }
         // `sysobjects`, bare or under `dbo.` (cut above): the old catalogue,
         // unless a table of the database has that name.
-        if t.ident().is_some_and(|w| w.eq_ignore_ascii_case("sysobjects"))
+        let in_from = out
+            .last()
+            .is_some_and(|p| p.is_word("FROM") || p.is_word("JOIN") || p.is_word("APPLY") || p.is_op(",") && cx.past_select_list);
+        if in_from
+            && let Some(old) = t.ident().map(str::to_ascii_lowercase)
+            && matches!(old.as_str(), "sysobjects" | "sysindexes" | "sysprocesses")
             && !tokens.get(i + 1).is_some_and(|d| d.is_op(".") || d.is_op("("))
-            && out.last().is_some_and(|p| p.is_word("FROM") || p.is_word("JOIN") || p.is_op(","))
-            && cx.env.database().schema_view("sysobjects").is_none()
+            && cx.env.database().schema_view(&old).is_none()
         {
-            if let Some(sql) = catalog_view("sys", "sysobjects", cx)? {
-                out.push(Token::raw(sql));
-                let alias_given = tokens.get(i + 1).is_some_and(|a| {
-                    a.is_word("AS") || (matches!(a.tok, Tok::Word(_) | Tok::Quoted(_)) && !is_clause_word(a))
-                });
-                if !alias_given {
-                    out.push(Token::raw(quote_ident("sysobjects")));
-                }
+            if let Some(sql) = catalog_view("sys", &old, cx)? {
+                push_from_item(&mut out, sql, tokens.get(i + 1), &old);
                 i += 1;
                 continue;
             }
+        }
+        if in_from
+            && tokens.get(i + 1).is_some_and(|p| p.is_op("("))
+            && let Some(function) = t.ident().map(str::to_ascii_lowercase)
+            && matches!(function.as_str(), "fn_listextendedproperty" | "generate_series")
+        {
+            let close = matching_paren(&tokens, i + 1).ok_or_else(|| TsqlError::syntax("unbalanced parentheses"))?;
+            let args = split_commas(&tokens[i + 2..close]);
+            let item = if function == "generate_series" { series(&args, cx)? } else { extended_property_list(&args, cx)? };
+            push_from_item(&mut out, item, tokens.get(close + 1), &function);
+            i = close + 1;
+            continue;
         }
         // A subquery: a query of its own (TOP, FOR JSON, …).
         if t.is_op("(") && kw(&tokens, i + 1, "SELECT") {
@@ -1903,6 +2203,19 @@ pub(crate) fn rewrite_expr(tokens: Vec<Token>, cx: &mut Cx) -> Result<Vec<Token>
                 let mut xor = Token::op("#");
                 xor.space = t.space;
                 out.push(xor);
+            }
+            // A binary beside a numeric operator is the number its bytes
+            // write (`@@MICROSOFTVERSION / 0x10000 & 0xff`).
+            Tok::Hex(b)
+                if b.len() <= 7
+                    && [i.checked_sub(1), Some(i + 1)].into_iter().flatten().filter_map(|k| tokens.get(k)).any(|n| {
+                        ["&", "|", "^", "/", "*", "%"].iter().any(|o| n.is_op(o))
+                    }) =>
+            {
+                let n = b.iter().fold(0u64, |n, x| (n << 8) | u64::from(*x));
+                let mut v = Token::new(Tok::Num(n.to_string()));
+                v.space = t.space;
+                out.push(v);
             }
             Tok::Op(o) if o == "!<" => out.push(Token::op(">=")),
             Tok::Op(o) if o == "!>" => out.push(Token::op("<=")),
@@ -2729,17 +3042,30 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
             cast
         }
         "QUOTENAME" => {
+            let r = raw();
+            // The quote is known here or refused; one SQL Server does not
+            // take is NULL.
+            let quote = match r.get(1) {
+                None => Some("[".to_string()),
+                Some(q) => settled_text(q, cx.env).ok_or_else(|| TsqlError::unsupported("QUOTENAME with an expression as its quote"))?,
+            };
+            let (open, close) = match quote.as_deref().map(|q| q.chars().next().unwrap_or('[')) {
+                Some('[' | ']') => ("[", "]"),
+                Some('(' | ')') => ("(", ")"),
+                Some('<' | '>') => ("<", ">"),
+                Some('{' | '}') => ("{", "}"),
+                Some('\'') => ("'", "'"),
+                Some('"') => ("\"", "\""),
+                Some('`') => ("`", "`"),
+                _ => return Ok(Some(vec![Token::raw("CAST(NULL AS text)")])),
+            };
             let a = args(cx)?;
-            let mut out = vec![Token::raw("('[' ||")];
+            let mut out = vec![Token::raw(format!("({} ||", sql_str(open)))];
             out.extend(call(
                 "replace",
-                vec![
-                    a.into_iter().next().unwrap_or_default(),
-                    vec![literal_str("]")],
-                    vec![literal_str("]]")],
-                ],
+                vec![a.into_iter().next().unwrap_or_default(), vec![literal_str(close)], vec![literal_str(&close.repeat(2))]],
             ));
-            out.push(Token::raw("|| ']')"));
+            out.push(Token::raw(format!("|| {})", sql_str(close))));
             out
         }
         "STRING_AGG" => {
@@ -2766,7 +3092,12 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
             })?;
             let amount = rewrite_expr(r[1].clone(), cx)?;
             let date = rewrite_expr(r[2].clone(), cx)?;
+            let text = !r[2].is_empty() && stringish(&r[2], 0, r[2].len() - 1, cx);
             let mut out = wrap(date);
+            if text {
+                // `'1990-01-01'`: a time, not text joined to the interval.
+                out.push(Token::raw("::timestamp"));
+            }
             out.push(Token::op("+"));
             let mut step = wrap(amount);
             step.push(Token::raw(format!("* interval '{factor} {unit}'")));
@@ -2972,16 +3303,20 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
             let exists = name.as_deref().is_some_and(|n| {
                 let table = cx.env.database().has_table(n);
                 let routine = cx.env.routines().iter().any(|(r, _)| r == n);
+                let view = cx.env.extras().views.iter().any(|v| v.name == n);
                 match kind.as_deref() {
                     Some("U") => table,
                     Some("P") => routine,
+                    Some("V") => view,
                     Some(_) => false,
-                    None => table || routine,
+                    None => table || routine || view,
                 }
             });
+            // A constraint's name is matched as it is shown.
+            let as_shown = name.as_deref().map(plain_name);
             // A foreign key, by its name (`IF OBJECT_ID('FK_x', 'F') IS NOT
             // NULL ALTER TABLE … DROP CONSTRAINT FK_x`).
-            let fk = match (&name, kind.as_deref()) {
+            let fk = match (&as_shown, kind.as_deref()) {
                 (Some(n), None | Some("F")) if !exists => {
                     fk_objects(cx.env).into_iter().find(|(_, shown, _)| shown.eq_ignore_ascii_case(n)).map(|(id, ..)| id)
                 }
@@ -2989,7 +3324,19 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
             };
             // A primary key or UNIQUE constraint, by its name, with the id
             // `sys.objects` and `sys.key_constraints` give it.
-            let fk = fk.or_else(|| match (&name, kind.as_deref()) {
+            let fk = fk.or_else(|| match (&as_shown, kind.as_deref()) {
+                (Some(n), None | Some("C")) if !exists => {
+                    check_objects(cx.env).into_iter().find(|(_, shown, ..)| shown.eq_ignore_ascii_case(n)).map(|(id, ..)| id)
+                }
+                _ => None,
+            });
+            let fk = fk.or_else(|| match (&as_shown, kind.as_deref()) {
+                (Some(n), None | Some("D")) if !exists => {
+                    default_objects(cx.env).into_iter().find(|(_, shown, ..)| shown.eq_ignore_ascii_case(n)).map(|(id, ..)| id)
+                }
+                _ => None,
+            });
+            let fk = fk.or_else(|| match (&as_shown, kind.as_deref()) {
                 (Some(n), None | Some("PK") | Some("UQ")) if !exists => {
                     let database = cx.env.database();
                     database.table_names().into_iter().find_map(|t| {
@@ -3026,9 +3373,12 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
                 .table_names()
                 .into_iter()
                 .filter(|n| !n.starts_with("__") || cx.env.shown(n, None).is_some())
-                .map(|n| (object_id(&n), cx.env.shown(&n, None).unwrap_or(n)))
-                .chain(cx.env.routines().into_iter().map(|(n, _)| (object_id(&n), n)))
+                .map(|n| (object_id(&n), relation_shown(cx.env, &n)))
+                .chain(cx.env.routines().into_iter().map(|(n, d)| (object_id(&n), catalog::routine_shown(&n, &d))))
+                .chain(cx.env.extras().views.iter().map(|v| (object_id(&v.name), relation_shown(cx.env, &v.name))))
                 .chain(fk_objects(cx.env).into_iter().map(|(id, n, _)| (id, n)))
+                .chain(check_objects(cx.env).into_iter().map(|(id, n, ..)| (id, n)))
+                .chain(default_objects(cx.env).into_iter().map(|(id, n, ..)| (id, n)))
                 .collect();
             let schema = upper == "OBJECT_SCHEMA_NAME";
             let answer = |name: &str| if schema { literal_str("dbo") } else { literal_str(name) };
@@ -3066,27 +3416,10 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
             let Some(arg) = a.into_iter().next() else {
                 return Err(TsqlError::syntax("OBJECT_DEFINITION takes an object id"));
             };
-            let database = cx.env.database();
-            let mut texts: Vec<(i64, String)> = Vec::new();
-            for t in database.table_names() {
-                if t.starts_with("__") && cx.env.shown(&t, None).is_none() {
-                    continue;
-                }
-                let Some(view) = database.schema_view(&t) else { continue };
-                let schema = view.schema();
-                for f in schema.fields.iter().filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name)) {
-                    let Some(default) = schema.defaults.iter().filter(|d| !d.is_deleted && d.column == f.name).map(|d| d.expression.clone()).next_back()
-                    else {
-                        continue;
-                    };
-                    if default.to_ascii_lowercase().starts_with("nextval(") {
-                        continue;
-                    }
-                    let unicode = f.db_type == crate::core::db_type::DbType::STRING && !f.json_text;
-                    texts.push((default_object_id(&t, &f.name), tsql_default_definition(&default, unicode)));
-                }
-            }
+            let mut texts: Vec<(i64, String)> = default_objects(cx.env).into_iter().map(|(id, _, _, text)| (id, text)).collect();
             texts.extend(cx.env.routines().into_iter().map(|(n, d)| (object_id(&n), d)));
+            texts.extend(cx.env.extras().views.iter().filter_map(|v| Some((object_id(&v.name), super::lex::decode_dots(v.definition.as_deref()?).into_owned()))));
+            texts.extend(check_objects(cx.env).into_iter().filter_map(|(id, _, _, _, text)| Some((id, text?))));
             if texts.is_empty() {
                 return Ok(Some(vec![Token::raw("CAST(NULL AS text)")]));
             }
@@ -3121,7 +3454,7 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
                     .fields
                     .iter()
                     .filter(|f| !f.is_deleted && !crate::core::rql::nullable::is_hidden(&f.name))
-                    .map(|f| cx.env.shown(&t, Some(&f.name)).unwrap_or_else(|| f.name.clone()))
+                    .map(|f| cx.env.shown(&t, Some(&f.name)).unwrap_or_else(|| plain_name(&f.name)))
                     .collect();
                 for (k, name) in visible.iter().enumerate() {
                     any = true;
@@ -3133,12 +3466,78 @@ fn rewrite_call(name: &str, inner: &[Token], cx: &mut Cx) -> Result<Option<Vec<T
                     out.push(literal_str(name));
                 }
             }
+            for v in &cx.env.extras().views {
+                for (k, (name, ..)) in v.columns.iter().enumerate() {
+                    any = true;
+                    out.push(Token::raw("WHEN ("));
+                    out.extend(object.clone());
+                    out.push(Token::raw(format!(") = {} AND (", object_id(&v.name))));
+                    out.extend(column.clone());
+                    out.push(Token::raw(format!(") = {} THEN", k + 1)));
+                    out.push(literal_str(&cx.env.shown(&v.name, Some(name)).unwrap_or_else(|| plain_name(name))));
+                }
+            }
             if !any {
                 return Ok(Some(vec![Token::raw("CAST(NULL AS text)")]));
             }
             out.push(Token::raw("ELSE CAST(NULL AS text) END)"));
             out
         }
+        // A type's name by its `user_type_id`, and back; NULL for any other.
+        "TYPE_NAME" => {
+            let a = args(cx)?;
+            arity(&a, &[1])?;
+            let arms: String = catalog::TYPE_NAMES.iter().map(|(id, name)| format!(" WHEN {id} THEN '{name}'")).collect();
+            vec![Token::raw(format!("(CASE ({}){arms} ELSE CAST(NULL AS text) END)", render_text(&a[0])))]
+        }
+        "TYPE_ID" => {
+            let a = args(cx)?;
+            arity(&a, &[1])?;
+            let arms: String = catalog::TYPE_NAMES.iter().map(|(id, name)| format!(" WHEN '{name}' THEN {id}")).collect();
+            vec![Token::raw(format!("(CASE lower(replace(replace({}, '[', ''), ']', '')){arms} ELSE CAST(NULL AS integer) END)", render_text(&a[0])))]
+        }
+        // What SET CONTEXT_INFO set in this session.
+        "CONTEXT_INFO" if inner.is_empty() => vec![match cx.env.function("CONTEXT_INFO") {
+            Some(v @ Value::Bytes(_)) => v.token(),
+            _ => Token::raw("CAST(NULL AS bytea)"),
+        }],
+        "CONNECTIONPROPERTY" => {
+            let r = raw();
+            arity(&r, &[1])?;
+            let name = settled_text(&r[0], cx.env)
+                .ok_or_else(|| TsqlError::unsupported("CONNECTIONPROPERTY of an expression"))?
+                .unwrap_or_default();
+            vec![match cx.env.connection_property(&name.to_ascii_lowercase()) {
+                Value::Null => Token::raw("CAST(NULL AS text)"),
+                v => v.token(),
+            }]
+        }
+        // An identity column's first value and step.
+        "IDENT_SEED" | "IDENT_INCR" => {
+            let r = raw();
+            arity(&r, &[1])?;
+            let table = settled_text(&r[0], cx.env)
+                .ok_or_else(|| TsqlError::unsupported(format!("{upper} of an expression")))?
+                .map(|t| object_name_in(&t))
+                .unwrap_or_default();
+            let sequence = cx.env.database().schema_view(&table).and_then(|v| {
+                let schema = v.schema();
+                schema.defaults.iter().filter(|d| !d.is_deleted).find_map(|d| {
+                    let e = d.expression.to_lowercase();
+                    e.starts_with("nextval(").then(|| e.split('\'').nth(1).unwrap_or_default().to_string())
+                })
+            });
+            let x = cx.env.extras();
+            let found = sequence.and_then(|s| x.sequences.iter().find(|(n, ..)| *n == s).map(|(_, seed, step)| if upper == "IDENT_SEED" { *seed } else { *step }));
+            vec![Token::raw(match found {
+                Some(n) => format!("CAST({n} AS numeric(38,0))"),
+                None => "CAST(NULL AS numeric(38,0))".into(),
+            })]
+        }
+        // No full-text service of SQL Server's kind, and no Windows login
+        // policy: off, and unknown.
+        "FULLTEXTSERVICEPROPERTY" => vec![Token::raw("CAST(0 AS integer)")],
+        "LOGINPROPERTY" | "FULLTEXTCATALOGPROPERTY" => vec![Token::raw("CAST(NULL AS integer)")],
         "SCHEMA_ID" => {
             let r = raw();
             let name = r
@@ -3290,6 +3689,25 @@ pub(crate) fn server_property(name: &str) -> Value {
         "recovery" => s("FULL"),
         "useraccess" => s("MULTI_USER"),
         "version" => Value::Int(957),
+        "editionid" => Value::Int(-2117995310),
+        "productbuild" => s("4000"),
+        "resourceversion" => s("16.00.4000"),
+        "computernamephysicalnetbios" => s("rasterizeddb"),
+        "processid" => Value::Int(i64::from(std::process::id())),
+        "lcid" => Value::Int(1033),
+        "comparisonstyle" => Value::Int(0),
+        "sqlcharset" => Value::Int(1),
+        "sqlcharsetname" => s("iso_1"),
+        "pathseparator" => s(std::path::MAIN_SEPARATOR_STR),
+        "licensetype" => s("DISABLED"),
+        "filestreamconfiguredlevel"
+        | "filestreameffectivelevel"
+        | "isadvancedanalyticsinstalled"
+        | "isbigdatacluster"
+        | "isexternalauthenticationonly"
+        | "islocaldb"
+        | "ispolybaseinstalled"
+        | "istempdbmetadatamemoryoptimized" => Value::Int(0),
         _ => Value::Null,
     }
 }
@@ -3326,14 +3744,14 @@ struct Index {
 
 fn table_indexes(env: &dyn Env, t: &str) -> Vec<Index> {
     let database = env.database();
-    let shown_table = |t: &str| env.shown(t, None).unwrap_or_else(|| t.to_string());
+    let shown_table = |t: &str| relation_shown(env, t);
 
         let Some(view) = database.schema_view(t) else { return Vec::new() };
         let schema = view.schema();
         let named = |engine: &str| {
             env
                 .shown_object(&name_key(engine))
-                .unwrap_or_else(|| super::lex::decode_dots(crate::sqlcompat::plain_index_name(t, engine)).into_owned())
+                .unwrap_or_else(|| plain_name(crate::sqlcompat::plain_index_name(t, engine)))
         };
         // A key over a column's collation key (`__ci_name`) is the
         // column's, to a reader of the catalogue.
@@ -3439,8 +3857,10 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
     tables.sort();
     let db = cx.env.database_name().to_string();
     // Names as they were declared over this protocol (`NAMES_TABLE`).
-    let shown_table = |t: &str| cx.env.shown(t, None).unwrap_or_else(|| t.to_string());
-    let shown_column = |t: &str, c: &str| cx.env.shown(t, Some(c)).unwrap_or_else(|| c.to_string());
+    let shown_table = |t: &str| relation_shown(cx.env, t);
+    let shown_column = |t: &str, c: &str| cx.env.shown(t, Some(c)).unwrap_or_else(|| plain_name(c));
+    let extras = cx.env.extras();
+    let mut views: Vec<&catalog::ViewInfo> = extras.views.iter().collect();
     // A read for one table builds only its rows (`catalog_table_named`,
     // `sys_table_named`).
     if schema == "sys"
@@ -3453,12 +3873,14 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                 || shown_table(t).eq_ignore_ascii_case(only)
                 || super::lex::decode_dots(t).eq_ignore_ascii_case(only)
         });
+        views.retain(|v| v.name.eq_ignore_ascii_case(only) || shown_table(&v.name).eq_ignore_ascii_case(only));
     }
     if schema == "information_schema" {
         if let Some(only) = cx.catalog_table.as_deref() {
             tables.retain(|t| {
                 shown_table(t).eq_ignore_ascii_case(only) || super::lex::decode_dots(t).eq_ignore_ascii_case(only)
             });
+            views.retain(|v| v.name.eq_ignore_ascii_case(only) || shown_table(&v.name).eq_ignore_ascii_case(only));
         }
     }
     // A view with no rows still has its columns' types: an empty database's
@@ -3543,15 +3965,76 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
             .collect()
     };
     let indexes_of = |t: &str| -> Vec<Index> { table_indexes(cx.env, t) };
+    // The view with the constant columns the statement reads.
+    let with = |rows: Vec<String>, cols: &[&str], fallback: String| -> String {
+        let (rows, cols, fallback) = catalog::with_constants(rows, cols, fallback, &cx.constants_of(view.as_str()));
+        values(rows, &cols, fallback)
+    };
+    // A column's precision and scale (`sys.columns`), its type written as
+    // `columns_of` writes it.
+    let precision_of = |t: &str, name: &str, ty: &str| -> (i64, i64) {
+        let Some(view) = database.schema_view(t) else { return (0, 0) };
+        let schema = view.schema();
+        let field = schema.fields.iter().find(|f| !f.is_deleted && f.name == name);
+        if ty == "decimal" {
+            let p = crate::core::rql::type_modifier::precision_of(name, &schema.type_modifiers).unwrap_or(38);
+            let s = field.and_then(|f| f.scale).unwrap_or(crate::core::value_codec::DECIMAL_SCALE);
+            return (i64::from(p), i64::from(s));
+        }
+        // The digits of a second it keeps: seven with its 100 ns digit.
+        let tick = tick_column(name);
+        let fraction = if schema.fields.iter().any(|f| !f.is_deleted && f.name == tick) {
+            7
+        } else {
+            match field.and_then(|f| f.text_typmod()) {
+                Some(crate::core::rql::type_modifier::TextTypmod::Precision(p)) => {
+                    i64::from(p & crate::core::rql::type_modifier::PRECISION_DIGITS)
+                }
+                _ => 6,
+            }
+        };
+        catalog::precision_and_scale(ty, fraction)
+    };
+    // Its bytes, from its type: a declared length counts two a character.
+    let bytes_of = |ty: &str, precision: i64, default: i32| -> i64 {
+        if ty.starts_with("decimal") {
+            return catalog::decimal_bytes(precision);
+        }
+        ty.split_once('(')
+            .and_then(|(_, r)| r.trim_end_matches(')').parse::<i64>().ok())
+            .map_or(i64::from(default), |n| n * 2)
+    };
     let sql = match (schema.as_str(), view.as_str()) {
         ("sys", "tables") | ("sys", "objects") | ("sys", "all_objects") | ("sys", "procedures") => {
-            let cols = ["name", "object_id", "principal_id", "schema_id", "parent_object_id", "type", "type_desc", "create_date", "modify_date", "is_ms_shipped"];
+            let cols = OBJECT_COLUMNS;
             let mut rows: Vec<String> = Vec::new();
             if view != "procedures" {
                 rows.extend(tables.iter().map(|t| format!("({}, {}, NULL::integer, 1, 0, 'U', 'USER_TABLE', localtimestamp, localtimestamp, false)", sql_str(&shown_table(t)), object_id(t))));
             }
             if view != "tables" {
-                rows.extend(cx.env.routines().iter().map(|(n, _)| format!("({}, {}, NULL::integer, 1, 0, 'P', 'SQL_STORED_PROCEDURE', localtimestamp, localtimestamp, false)", sql_str(n), object_id(n))));
+                rows.extend(cx.env.routines().iter().map(|(n, d)| format!("({}, {}, NULL::integer, 1, 0, 'P', 'SQL_STORED_PROCEDURE', localtimestamp, localtimestamp, false)", sql_str(&catalog::routine_shown(n, d)), object_id(n))));
+            }
+            if matches!(view.as_str(), "objects" | "all_objects") {
+                rows.extend(views.iter().map(|v| view_object(&shown_table(&v.name), &v.name)));
+                for (id, name, t, ..) in check_objects(cx.env) {
+                    rows.push(format!(
+                        "({}, {id}, NULL::integer, 1, {}, 'C', 'CHECK_CONSTRAINT', localtimestamp, localtimestamp, false)",
+                        sql_str(&name),
+                        object_id(&t)
+                    ));
+                }
+                for t in &tables {
+                    for (name, _, _, default, identity) in columns_of(t) {
+                        if default.is_some() && !identity {
+                            rows.push(format!(
+                                "({}, {}, NULL::integer, 1, {}, 'D', 'DEFAULT_CONSTRAINT', localtimestamp, localtimestamp, false)",
+                                sql_str(&default_constraint_name(cx.env, t, &name)),
+                                default_object_id(t, &name),
+                                object_id(t)
+                            ));
+                        }
+                    }
+                }
             }
             if matches!(view.as_str(), "objects" | "all_objects") {
                 // Primary keys and UNIQUE constraints, by the ids
@@ -3574,12 +4057,24 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                 }
                 rows.extend(fk_objects(cx.env).iter().map(|(id, n, t)| format!("({}, {id}, NULL::integer, 1, {}, 'F', 'FOREIGN_KEY_CONSTRAINT', localtimestamp, localtimestamp, false)", sql_str(n), object_id(t))));
             }
-            values(rows, &cols, empty(&cols))
+            with(rows, &cols, empty(&cols))
+        }
+        ("sys", "views") | ("sys", "all_views") => {
+            let rows = views.iter().map(|v| view_object(&shown_table(&v.name), &v.name)).collect();
+            with(rows, &OBJECT_COLUMNS, empty(&OBJECT_COLUMNS))
         }
         ("sys", "sql_modules") | ("sys", "all_sql_modules") => {
             let cols = ["object_id", "definition", "uses_ansi_nulls", "uses_quoted_identifier", "is_schema_bound"];
-            let rows = cx.env.routines().iter().map(|(n, d)| format!("({}, {}, true, true, false)", object_id(n), sql_str(d))).collect();
-            values(rows, &cols, empty(&cols))
+            let mut rows: Vec<String> = cx.env.routines().iter().map(|(n, d)| format!("({}, {}, true, true, false)", object_id(n), sql_str(d))).collect();
+            // A view's or a constraint's text, NULL for a login that may not
+            // read it.
+            let shown = |d: Option<&str>| d.map(sql_str).unwrap_or_else(|| "CAST(NULL AS text)".into());
+            rows.extend(views.iter().map(|v| format!("({}, {}, true, true, false)", object_id(&v.name), shown(v.definition.as_deref()))));
+            with(rows, &cols, empty(&cols))
+        }
+        ("sys", "system_sql_modules") => {
+            let cols = ["object_id", "definition", "uses_ansi_nulls", "uses_quoted_identifier", "is_schema_bound"];
+            with(Vec::new(), &cols, empty(&cols))
         }
         ("sys", "fn_helpcollations") => {
             const COLLATIONS: &[(&str, &str)] = &[
@@ -3595,9 +4090,6 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
             let rows: Vec<String> = COLLATIONS.iter().map(|(n, d)| format!("({}, {})", sql_str(n), sql_str(d))).collect();
             format!("(SELECT * FROM (VALUES {}) AS v(name, description))", rows.join(", "))
         }
-        ("sys", "views") | ("sys", "triggers") | ("sys", "sequences") | ("sys", "synonyms") => {
-            empty(&["name", "object_id", "schema_id", "type", "type_desc"])
-        }
         ("sys", "schemas") => "(SELECT * FROM (VALUES ('dbo', 1, 1), ('sys', 4, 4), ('INFORMATION_SCHEMA', 3, 4)) AS v(name, schema_id, principal_id))".into(),
         ("sys", "databases") => {
             let mut rows = Vec::new();
@@ -3610,12 +4102,12 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                     sql_str(&name)
                 ));
             }
-            format!(
-                "(SELECT * FROM (VALUES {}) AS v(name, database_id, collation_name, state, state_desc, compatibility_level, \
-                 is_read_committed_snapshot_on, snapshot_isolation_state, snapshot_isolation_state_desc, recovery_model_desc, \
-                 user_access_desc, is_auto_close_on, is_read_only, containment, delayed_durability_desc))",
-                rows.join(", ")
-            )
+            let cols = [
+                "name", "database_id", "collation_name", "state", "state_desc", "compatibility_level",
+                "is_read_committed_snapshot_on", "snapshot_isolation_state", "snapshot_isolation_state_desc", "recovery_model_desc",
+                "user_access_desc", "is_auto_close_on", "is_read_only", "containment", "delayed_durability_desc",
+            ];
+            with(rows, &cols, empty(&cols))
         }
         ("sys", "columns") | ("sys", "all_columns") => {
             // `default_object_id`: the column's DEFAULT in
@@ -3639,12 +4131,10 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                     // Its DEFAULT's row in `sys.default_constraints`.
                     let default_id = if default.is_some() && !identity { default_object_id(t, &name) } else { 0 };
                     let (type_id, max_len) = type_ids(&ty);
+                    let (precision, scale) = precision_of(t, &name, &ty);
                     // A declared length, in bytes as SQL Server counts
                     // them (two per character of nvarchar / nchar).
-                    let max_len = ty
-                        .split_once('(')
-                        .and_then(|(_, r)| r.trim_end_matches(')').parse::<i32>().ok())
-                        .map_or(max_len, |n| n * 2);
+                    let max_len = bytes_of(&ty, precision, max_len);
                     // As INFORMATION_SCHEMA.COLUMNS says: a case-insensitive
                     // column has the server's collation (every one read BIN2).
                     let binary = view.as_ref().is_none_or(|v| crate::core::rql::collation::of(&name, &v.schema().fields).is_binary());
@@ -3654,7 +4144,7 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                         "CAST(NULL AS text)".to_string()
                     };
                     rows.push(format!(
-                        "({}, {}, {}, {type_id}, {type_id}, {max_len}, 0, 0, {nullable}, {identity}, false, {default_id}, {collation}, false, false, false, \
+                        "({}, {}, {}, {type_id}, {type_id}, {max_len}, {precision}, {scale}, {nullable}, {identity}, false, {default_id}, {collation}, false, false, false, \
                          false, 0, 'NOT_APPLICABLE', false, false, false, 0, 0, true, false, false, false, false, CAST(NULL AS integer), false)",
                         object_id(t),
                         sql_str(&shown_column(t, &name)),
@@ -3662,7 +4152,146 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                     ));
                 }
             }
-            values(rows, &cols, empty(&cols))
+            for v in &views {
+                for (k, (name, oid, typmod)) in v.columns.iter().enumerate() {
+                    let ty = catalog::type_of_oid(*oid, *typmod);
+                    let (type_id, max_len) = type_ids(&ty);
+                    let (precision, scale) = catalog::precision_and_scale(&ty, 6);
+                    let max_len = bytes_of(&ty, precision, max_len);
+                    let collation = if matches!(type_id, 231 | 239) { "'SQL_Latin1_General_CP1_CI_AS'" } else { "CAST(NULL AS text)" };
+                    rows.push(format!(
+                        "({}, {}, {}, {type_id}, {type_id}, {max_len}, {precision}, {scale}, true, false, false, 0, {collation}, false, false, false, \
+                         false, 0, 'NOT_APPLICABLE', false, false, false, 0, 0, true, false, false, false, false, CAST(NULL AS integer), false)",
+                        object_id(&v.name),
+                        sql_str(&shown_column(&v.name, name)),
+                        k + 1
+                    ));
+                }
+            }
+            with(rows, &cols, empty(&cols))
+        }
+        // The columns the engine numbers itself. `seed_value` and
+        // `increment_value` are its sequence's.
+        ("sys", "identity_columns") => {
+            let cols = [
+                "object_id", "name", "column_id", "system_type_id", "user_type_id", "max_length", "precision", "scale", "is_nullable",
+                "is_identity", "is_computed", "seed_value", "increment_value", "last_value", "is_not_for_replication",
+            ];
+            let mut rows = Vec::new();
+            for t in &tables {
+                for (k, (name, ty, nullable, default, identity)) in columns_of(t).into_iter().enumerate() {
+                    if !identity {
+                        continue;
+                    }
+                    let (type_id, max_len) = type_ids(&ty);
+                    let (precision, scale) = precision_of(t, &name, &ty);
+                    // `nextval('orders_id_seq')`
+                    let sequence = default.as_deref().and_then(|d| d.split('\'').nth(1)).unwrap_or_default().to_lowercase();
+                    let (seed, step) = extras
+                        .sequences
+                        .iter()
+                        .find(|(n, ..)| *n == sequence)
+                        .map_or(("CAST(NULL AS bigint)".to_string(), "CAST(NULL AS bigint)".to_string()), |(_, a, b)| {
+                            (format!("CAST({a} AS bigint)"), format!("CAST({b} AS bigint)"))
+                        });
+                    rows.push(format!(
+                        "({}, {}, {}, {type_id}, {type_id}, {}, {precision}, {scale}, {nullable}, true, false, {seed}, {step}, CAST(NULL AS bigint), false)",
+                        object_id(t),
+                        sql_str(&shown_column(t, &name)),
+                        k + 1,
+                        bytes_of(&ty, precision, max_len),
+                    ));
+                }
+            }
+            let fallback = empty(&cols)
+                .replace("CAST(NULL AS text) AS seed_value", "CAST(NULL AS bigint) AS seed_value")
+                .replace("CAST(NULL AS text) AS increment_value", "CAST(NULL AS bigint) AS increment_value")
+                .replace("CAST(NULL AS text) AS last_value", "CAST(NULL AS bigint) AS last_value");
+            values(rows, &cols, fallback)
+        }
+        // The procedures' parameters, from their definitions.
+        ("sys", "parameters" | "all_parameters") => {
+            let cols = [
+                "object_id", "name", "parameter_id", "system_type_id", "user_type_id", "max_length", "precision", "scale", "is_output",
+                "is_cursor_ref", "has_default_value", "is_xml_document", "default_value", "xml_collection_id", "is_readonly", "is_nullable",
+            ];
+            let mut rows = Vec::new();
+            for (n, d) in cx.env.routines() {
+                let Some(Ok(def)) = super::lex::lex(&d).ok().and_then(|t| super::routines::parse_create(&t)) else { continue };
+                for (k, p) in def.params.iter().enumerate() {
+                    let ty = p.ty.to_ascii_lowercase();
+                    let id = catalog::TYPE_NAMES.iter().find(|(_, t)| *t == ty).map_or(231, |(id, _)| *id);
+                    // The length and precision are not kept with the
+                    // parameter's type: unknown here, not guessed.
+                    let (precision, scale) = if matches!(ty.as_str(), "decimal" | "numeric" | "datetime2" | "datetimeoffset" | "time") {
+                        ("CAST(NULL AS integer)".to_string(), "CAST(NULL AS integer)".to_string())
+                    } else {
+                        let (p, s) = catalog::precision_and_scale(&ty, 0);
+                        (p.to_string(), s.to_string())
+                    };
+                    let length = match ty.as_str() {
+                        "char" | "nchar" | "varchar" | "nvarchar" | "binary" | "varbinary" | "decimal" | "numeric" => "CAST(NULL AS integer)".to_string(),
+                        _ => type_ids(&ty).1.to_string(),
+                    };
+                    rows.push(format!(
+                        "({}, {}, {}, {}, {id}, {length}, {precision}, {scale}, {}, false, false, false, CAST(NULL AS text), 0, false, true)",
+                        object_id(&n),
+                        sql_str(&format!("@{}", p.name)),
+                        k + 1,
+                        if id == 256 { 231 } else { id },
+                        p.output
+                    ));
+                }
+            }
+            let fallback = empty(&cols).replace("CAST(NULL AS text) AS has_default_value", "CAST(NULL AS boolean) AS has_default_value");
+            values(rows, &cols, fallback)
+        }
+        // One partition for each table's rows and for each of its other
+        // indexes, with the engine's row estimate (NULL when it has none).
+        ("sys", part @ ("partitions" | "dm_db_partition_stats" | "sysindexes" | "system_internals_allocation_units")) => {
+            let mut rows = Vec::new();
+            for t in &tables {
+                let indexes = indexes_of(t);
+                let clustered = indexes.first().is_some_and(|i| i.primary);
+                let count = extras
+                    .rows
+                    .iter()
+                    .find(|(n, _)| n == t)
+                    .map_or_else(|| "CAST(NULL AS bigint)".to_string(), |(_, n)| format!("CAST({n} AS bigint)"));
+                let table_row = (if clustered { 1 } else { 0 }, if clustered { indexes[0].name.clone() } else { shown_table(t) });
+                let all = std::iter::once(table_row)
+                    .chain(indexes.iter().enumerate().skip(usize::from(clustered)).map(|(k, i)| (k + 1, i.name.clone())));
+                for (id, name) in all {
+                    let partition = object_id(&format!("{t}\u{1}partition\u{1}{id}"));
+                    let object = object_id(t);
+                    rows.push(match part {
+                        "partitions" => format!(
+                            "(CAST({partition} AS bigint), {object}, {id}, 1, CAST({partition} AS bigint), {count}, 0, 'NONE', 0, false, 'OFF')"
+                        ),
+                        "sysindexes" => format!(
+                            "({object}, 0, {id}, {count}, {count}, {}, 0, 0, 0, CAST(NULL AS integer), CAST(NULL AS integer), CAST(NULL AS integer))",
+                            if id == 0 { "CAST(NULL AS text)".to_string() } else { sql_str(&name) }
+                        ),
+                        _ => format!(
+                            "(CAST({partition} AS bigint), {object}, {id}, 1, {count}, CAST(NULL AS bigint), CAST(NULL AS bigint), CAST(NULL AS bigint))"
+                        ),
+                    });
+                }
+            }
+            match part {
+                "partitions" => filled_or_empty(
+                    rows,
+                    "partition_id:bigint object_id:integer index_id:integer partition_number:integer hobt_id:bigint rows:bigint data_compression:integer data_compression_desc:text filestream_filegroup_id:integer xml_compression:boolean xml_compression_desc:text",
+                ),
+                "sysindexes" => filled_or_empty(
+                    rows,
+                    "id:integer status:integer indid:integer rows:bigint rowcnt:bigint name:text origfillfactor:integer keycnt:integer minlen:integer dpages:integer reserved:integer used:integer",
+                ),
+                _ => filled_or_empty(
+                    rows,
+                    "partition_id:bigint object_id:integer index_id:integer partition_number:integer row_count:bigint used_page_count:bigint reserved_page_count:bigint in_row_data_page_count:bigint",
+                ),
+            }
         }
         // SQL Server 2022's built-in types as it lists them: `sysname` is
         // its own user type (256) over nvarchar's system type, so the usual
@@ -3782,7 +4411,7 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                         .collect::<Vec<_>>()
                         .join(", ")
                 );
-                values(rows, &cols, fallback)
+                with(rows, &cols, fallback)
             } else {
                 let cols = ["object_id", "index_id", "index_column_id", "column_id", "key_ordinal", "partition_ordinal", "is_descending_key", "is_included_column"];
                 let mut rows = Vec::new();
@@ -3804,7 +4433,7 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                         .collect::<Vec<_>>()
                         .join(", ")
                 );
-                values(rows, &cols, fallback)
+                with(rows, &cols, fallback)
             }
         }
         // Each PRIMARY KEY and UNIQUE constraint, as `sys.indexes` lists it
@@ -3851,7 +4480,7 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            values(rows, &cols, fallback)
+            with(rows, &cols, fallback)
         }
         // No rows (the engine's defaults, checks and keys are not named
         // objects a script can drop one by one), but each with the columns
@@ -3876,6 +4505,13 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
             }
             for (n, d) in cx.env.routines() {
                 rows.push(format!("({}, 0, 1, 0, CAST(NULL AS bytea), 2, 0, false, false, {})", object_id(&n), sql_str(&d)));
+            }
+            let texts = views
+                .iter()
+                .filter_map(|v| Some((object_id(&v.name), v.definition.clone()?)))
+                .chain(check_objects(cx.env).into_iter().filter_map(|(id, _, _, _, d)| Some((id, d?))));
+            for (id, text) in texts {
+                rows.push(format!("({id}, 0, 1, 0, CAST(NULL AS bytea), 2, 0, false, false, {})", sql_str(&text)));
             }
             let fallback = "(SELECT CAST(NULL AS integer) AS id, CAST(NULL AS integer) AS number, CAST(NULL AS integer) AS colid, \
                             CAST(NULL AS integer) AS status, CAST(NULL AS bytea) AS ctext, CAST(NULL AS integer) AS texttype, \
@@ -3910,7 +4546,7 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            values(rows, &cols, fallback)
+            with(rows, &cols, fallback)
         }
         // The foreign keys, as SQL Server lists them (EF Core, mssql-jdbc's
         // getImportedKeys, SSMS): `foreign_keys` one row per key,
@@ -3941,7 +4577,7 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
             for t in &tables {
                 let Some(sv) = database.schema_view(t) else { continue };
                 for fk in sv.schema().foreign_keys.iter().filter(|k| !k.is_deleted) {
-                    let name = cx.env.shown_object(&name_key(&fk.name)).unwrap_or_else(|| fk.name.clone());
+                    let name = cx.env.shown_object(&name_key(&fk.name)).unwrap_or_else(|| plain_name(&fk.name));
                     let fk_id = object_id(&format!("{t}.{}", fk.name));
                     let parent = fk.parent_table.to_lowercase();
                     let parent_indexes = indexes_of(&parent);
@@ -4015,19 +4651,171 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                     .collect::<Vec<_>>()
                     .join(", ")
             );
-            values(rows, cols, fallback)
+            with(rows, cols, fallback)
+        }
+        ("sys", "check_constraints") => {
+            let cols = [
+                "object_id", "name", "parent_object_id", "parent_column_id", "definition", "type", "type_desc", "is_disabled", "schema_id",
+                "is_not_trusted", "is_not_for_replication", "uses_database_collation", "is_system_named",
+            ];
+            let rows = check_objects(cx.env)
+                .into_iter()
+                .filter_map(|(id, name, t, engine, definition)| {
+                    let view = database.schema_view(&t)?;
+                    let schema = view.schema();
+                    let check = schema.checks.iter().find(|c| !c.is_deleted && c.name == engine)?;
+                    Some(format!(
+                        "({id}, {}, {}, {}, {}, 'C', 'CHECK_CONSTRAINT', false, 1, false, false, true, {})",
+                        sql_str(&name),
+                        object_id(&t),
+                        check_column(schema, &check.expression),
+                        definition.as_deref().map(sql_str).unwrap_or_else(|| "CAST(NULL AS text)".into()),
+                        cx.env.shown_object(&name_key(&engine)).is_none()
+                    ))
+                })
+                .collect();
+            with(rows, &cols, empty(&cols))
+        }
+        // The comments on tables, views and columns, as the property tools
+        // keep them under.
+        ("sys", "extended_properties") => {
+            let mut rows = Vec::new();
+            for (table, column, body) in &extras.comments {
+                let minor = match column {
+                    None => 0,
+                    Some(c) => {
+                        let at = match extras.views.iter().find(|v| v.name == *table) {
+                            Some(v) => v.columns.iter().position(|(n, ..)| n.eq_ignore_ascii_case(c)),
+                            None => columns_of(table).iter().position(|(n, ..)| n.eq_ignore_ascii_case(c)),
+                        };
+                        let Some(at) = at else { continue };
+                        at + 1
+                    }
+                };
+                rows.push(format!("(1, 'OBJECT_OR_COLUMN', {}, {minor}, 'MS_Description', {})", object_id(table), sql_str(body)));
+            }
+            filled_or_empty(rows, "class:integer class_desc:text major_id:integer minor_id:integer name:text value:text")
+        }
+        // `sp_columns`' rows, `sp_pkeys`' and `sp_helpindex`' (as
+        // `rdb_fkeys` are `sp_fkeys`').
+        ("sys", "rdb_columns") => {
+            let d = sql_str(&db);
+            let null = || "CAST(NULL AS integer)".to_string();
+            let mut rows = Vec::new();
+            let mut push = |relation: &str, k: usize, name: &str, ty: &str, (precision, scale): (i64, i64), nullable: bool, default: Option<String>, identity: bool| {
+                let base = ty.split('(').next().unwrap_or(ty);
+                let length = ty.split_once('(').and_then(|(_, r)| r.trim_end_matches(')').parse::<i64>().ok());
+                // ODBC 3's type, the size, its bytes, whether a number, and
+                // the SQL Server 6.5 type sp_columns still tells.
+                let (code, size, bytes, radix, old) = match base {
+                    "bit" => (-7, 1, 1, false, 50),
+                    "tinyint" => (-6, 3, 1, true, if nullable { 38 } else { 48 }),
+                    "smallint" => (5, 5, 2, true, if nullable { 38 } else { 52 }),
+                    "int" => (4, 10, 4, true, if nullable { 38 } else { 56 }),
+                    "bigint" => (-5, 19, 8, true, 63),
+                    "real" => (7, 24, 4, true, if nullable { 109 } else { 59 }),
+                    "float" => (6, 53, 8, true, if nullable { 109 } else { 62 }),
+                    "decimal" => (3, precision, precision + 2, true, 106),
+                    "date" => (91, 10, 6, false, 0),
+                    "time" => (-154, precision, 12, false, 0),
+                    "datetime" | "smalldatetime" | "datetime2" => (93, precision, 16, false, if nullable { 111 } else { 61 }),
+                    "datetimeoffset" => (-155, precision, 20, false, 0),
+                    "uniqueidentifier" => (-11, 36, 16, false, 37),
+                    "varbinary" => (-3, 0, 0, false, 37),
+                    "nchar" => (-8, length.unwrap_or(0), length.unwrap_or(0) * 2, false, 39),
+                    _ => (-9, length.unwrap_or(0), length.unwrap_or(0) * 2, false, 39),
+                };
+                let scaled = matches!(base, "tinyint" | "smallint" | "int" | "bigint" | "decimal" | "time" | "datetime" | "smalldatetime" | "datetime2" | "datetimeoffset");
+                let text = matches!(base, "nchar" | "nvarchar" | "varbinary");
+                rows.push(format!(
+                    "({d}, 'dbo', {}, {}, {code}, {}, {size}, {bytes}, {}, {}, {}, CAST(NULL AS text), {}, {}, {}, {}, {}, '{}', 0, 0, 0, {}, \
+                     CAST(NULL AS text), CAST(NULL AS text), CAST(NULL AS text), CAST(NULL AS text), CAST(NULL AS text), CAST(NULL AS text), {old})",
+                    sql_str(&shown_table(relation)),
+                    sql_str(&shown_column(relation, name)),
+                    sql_str(&if identity { format!("{base} identity") } else { base.to_string() }),
+                    if scaled { scale.to_string() } else { null() },
+                    if radix { "10".to_string() } else { null() },
+                    i32::from(nullable),
+                    default
+                        .filter(|_| !identity)
+                        .map_or_else(|| "CAST(NULL AS text)".to_string(), |x| sql_str(&tsql_default_definition(&x, ty.starts_with('n')))),
+                    if matches!(code, 91 | 93) { "9".to_string() } else { code.to_string() },
+                    match code {
+                        91 => "1".to_string(),
+                        93 => "3".to_string(),
+                        _ => null(),
+                    },
+                    if text { bytes.to_string() } else { null() },
+                    k + 1,
+                    if nullable { "YES" } else { "NO" },
+                    i32::from(identity),
+                ));
+            };
+            for t in &tables {
+                for (k, (name, ty, nullable, default, identity)) in columns_of(t).into_iter().enumerate() {
+                    push(t, k, &name, &ty, precision_of(t, &name, &ty), nullable, default, identity);
+                }
+            }
+            for v in &views {
+                for (k, (name, oid, typmod)) in v.columns.iter().enumerate() {
+                    let ty = catalog::type_of_oid(*oid, *typmod);
+                    push(&v.name, k, name, &ty, catalog::precision_and_scale(&ty, 6), true, None, false);
+                }
+            }
+            filled_or_empty(
+                rows,
+                "table_qualifier:text table_owner:text table_name:text column_name:text data_type:integer type_name:text precision:integer length:integer \
+                 scale:integer radix:integer nullable:integer remarks:text column_def:text sql_data_type:integer sql_datetime_sub:integer \
+                 char_octet_length:integer ordinal_position:integer is_nullable:text ss_is_sparse:integer ss_is_column_set:integer \
+                 ss_is_computed:integer ss_is_identity:integer ss_udt_catalog_name:text ss_udt_schema_name:text ss_udt_assembly_type_name:text \
+                 ss_xml_schemacollection_catalog_name:text ss_xml_schemacollection_schema_name:text ss_xml_schemacollection_name:text ss_data_type:integer",
+            )
+        }
+        ("sys", list @ ("rdb_pkeys" | "rdb_helpindex")) => {
+            let d = sql_str(&db);
+            let mut rows = Vec::new();
+            for t in &tables {
+                let table = sql_str(&shown_table(t));
+                for index in indexes_of(t) {
+                    if list == "rdb_pkeys" {
+                        if index.primary {
+                            for (k, c) in index.columns.iter().enumerate() {
+                                rows.push(format!("({d}, 'dbo', {table}, {}, {}, {})", sql_str(&shown_column(t, c)), k + 1, sql_str(&index.name)));
+                            }
+                        }
+                        continue;
+                    }
+                    let mut what = vec![if index.primary { "clustered" } else { "nonclustered" }];
+                    if index.unique {
+                        what.push("unique");
+                    }
+                    if index.primary {
+                        what.push("primary key");
+                    } else if index.constraint {
+                        what.push("unique key");
+                    }
+                    let keys: Vec<String> = index.columns.iter().map(|c| shown_column(t, c)).collect();
+                    rows.push(format!(
+                        "({table}, {}, {}, {})",
+                        sql_str(&index.name),
+                        sql_str(&format!("{} located on PRIMARY", what.join(", "))),
+                        sql_str(&keys.join(", "))
+                    ));
+                }
+            }
+            if list == "rdb_pkeys" {
+                filled_or_empty(rows, "table_qualifier:text table_owner:text table_name:text column_name:text key_seq:integer pk_name:text")
+            } else {
+                filled_or_empty(rows, "table_name:text index_name:text index_description:text index_keys:text")
+            }
         }
         // No computed columns are kept as such: Directus's schema reader
         // LEFT JOINs computed_columns and was refused (208) without it.
-        ("sys", view @ ("check_constraints" | "extended_properties" | "computed_columns")) => {
-            let cols: &[&str] = match view {
-                "check_constraints" => &["object_id", "name", "parent_object_id", "parent_column_id", "definition", "type", "type_desc", "is_disabled", "schema_id"],
-                "computed_columns" => &[
-                    "object_id", "name", "column_id", "system_type_id", "user_type_id", "max_length", "precision", "scale",
-                    "is_nullable", "is_computed", "definition", "is_persisted", "uses_database_collation",
-                ],
-                _ => &["class", "class_desc", "major_id", "minor_id", "name", "value"],
-            };
+        ("sys", "computed_columns") => {
+            let cols: &[&str] = &[
+                "object_id", "name", "column_id", "system_type_id", "user_type_id", "max_length", "precision", "scale",
+                "is_nullable", "is_computed", "definition", "is_persisted", "uses_database_collation",
+            ];
             let numeric = |c: &str| {
                 c.ends_with("_id")
                     || c.starts_with("is_")
@@ -4047,7 +4835,8 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
         }
         ("information_schema", "tables") => {
             let cols = ["table_catalog", "table_schema", "table_name", "table_type"];
-            let rows = tables.iter().map(|t| format!("({}, 'dbo', {}, 'BASE TABLE')", sql_str(&db), sql_str(&shown_table(t)))).collect();
+            let mut rows: Vec<String> = tables.iter().map(|t| format!("({}, 'dbo', {}, 'BASE TABLE')", sql_str(&db), sql_str(&shown_table(t)))).collect();
+            rows.extend(views.iter().map(|v| format!("({}, 'dbo', {}, 'VIEW')", sql_str(&db), sql_str(&shown_table(&v.name)))));
             values(rows, &cols, empty(&cols))
         }
         ("information_schema", "columns") => {
@@ -4067,7 +4856,7 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
             for t in &tables {
                 let view = database.schema_view(t);
                 let schema = view.as_ref().map(|v| v.schema());
-                for (k, (name, ty, nullable, default, _)) in columns_of(t).into_iter().enumerate() {
+                for (k, (name, ty, nullable, default, identity)) in columns_of(t).into_iter().enumerate() {
                     let base = ty.split('(').next().unwrap_or(&ty).to_string();
                     let len = ty.split_once('(').and_then(|(_, r)| r.trim_end_matches(')').parse::<i64>().ok());
                     let field = schema.and_then(|s| s.fields.iter().find(|f| !f.is_deleted && f.name == name));
@@ -4120,7 +4909,12 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                         sql_str(&shown_table(t)),
                         sql_str(&shown_column(t, &name)),
                         k + 1,
-                        default.map(|d| sql_str(&d)).unwrap_or_else(|| "CAST(NULL AS text)".into()),
+                        // As sys.default_constraints shows it; an identity
+                        // has none.
+                        default
+                            .filter(|_| !identity)
+                            .map(|d| sql_str(&tsql_default_definition(&d, ty.starts_with('n'))))
+                            .unwrap_or_else(|| "CAST(NULL AS text)".into()),
                         sql_str(if nullable { "YES" } else { "NO" }),
                         sql_str(&base),
                         int(max_len),
@@ -4141,15 +4935,84 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                     ));
                 }
             }
+            for v in &views {
+                for (k, (name, oid, typmod)) in v.columns.iter().enumerate() {
+                    let ty = catalog::type_of_oid(*oid, *typmod);
+                    let base = ty.split('(').next().unwrap_or(&ty);
+                    let (p, s) = catalog::precision_and_scale(&ty, 6);
+                    let characters = matches!(base, "nvarchar" | "nchar");
+                    let len = if characters || base == "varbinary" {
+                        Some(ty.split_once('(').and_then(|(_, r)| r.trim_end_matches(')').parse::<i64>().ok()).unwrap_or(-1))
+                    } else {
+                        None
+                    };
+                    let number = matches!(base, "tinyint" | "smallint" | "int" | "bigint" | "decimal" | "real" | "float");
+                    let approximate = matches!(base, "real" | "float");
+                    let time = matches!(base, "date" | "time" | "datetime2" | "datetimeoffset");
+                    rows.push(format!(
+                        "({}, 'dbo', {}, {}, {}, {}, 'YES', {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})",
+                        sql_str(&db),
+                        sql_str(&shown_table(&v.name)),
+                        sql_str(&shown_column(&v.name, name)),
+                        k + 1,
+                        text(None),
+                        sql_str(base),
+                        int(len),
+                        int(len.map(|n| if n > 0 { n * 2 } else { n })),
+                        int(number.then_some(p)),
+                        int(number.then_some(if approximate { 2 } else { 10 })),
+                        int((number && !approximate).then_some(s)),
+                        int(time.then_some(s)),
+                        text(None),
+                        text(None),
+                        text(characters.then_some("UNICODE")),
+                        text(None),
+                        text(None),
+                        text(characters.then_some("SQL_Latin1_General_CP1_CI_AS")),
+                        text(None),
+                        text(None),
+                        text(None),
+                    ));
+                }
+            }
             values(rows, &cols, empty(&cols))
         }
         ("information_schema", "schemata") => format!("(SELECT * FROM (VALUES ({}, 'dbo', 'dbo')) AS v(catalog_name, schema_name, schema_owner))", sql_str(&db)),
         ("information_schema", "routines") => {
             let cols = ["specific_catalog", "specific_schema", "specific_name", "routine_catalog", "routine_schema", "routine_name", "routine_type", "routine_definition", "created", "last_altered"];
-            let rows = cx.env.routines().iter().map(|(n, d)| format!("({db}, 'dbo', {n}, {db}, 'dbo', {n}, 'PROCEDURE', {d}, localtimestamp, localtimestamp)", db = sql_str(&db), n = sql_str(n), d = sql_str(d))).collect();
+            let rows = cx.env.routines().iter().map(|(n, d)| format!("({db}, 'dbo', {n}, {db}, 'dbo', {n}, 'PROCEDURE', {d}, localtimestamp, localtimestamp)", db = sql_str(&db), n = sql_str(&catalog::routine_shown(n, d)), d = sql_str(d))).collect();
             values(rows, &cols, empty(&cols))
         }
-        ("information_schema", "views") => empty(&["table_catalog", "table_schema", "table_name"]),
+        ("information_schema", "views") => {
+            let cols = ["table_catalog", "table_schema", "table_name", "view_definition", "check_option", "is_updatable"];
+            let rows = views
+                .iter()
+                .map(|v| {
+                    format!(
+                        "({}, 'dbo', {}, {}, 'NONE', 'NO')",
+                        sql_str(&db),
+                        sql_str(&shown_table(&v.name)),
+                        v.definition.as_deref().map(sql_str).unwrap_or_else(|| "CAST(NULL AS text)".into())
+                    )
+                })
+                .collect();
+            values(rows, &cols, empty(&cols).replace("CAST(NULL AS boolean) AS is_updatable", "CAST(NULL AS text) AS is_updatable"))
+        }
+        ("information_schema", "check_constraints") => {
+            let cols = ["constraint_catalog", "constraint_schema", "constraint_name", "check_clause"];
+            let rows = check_objects(cx.env)
+                .into_iter()
+                .map(|(_, name, _, _, definition)| {
+                    format!(
+                        "({}, 'dbo', {}, {})",
+                        sql_str(&db),
+                        sql_str(&name),
+                        definition.as_deref().map(sql_str).unwrap_or_else(|| "CAST(NULL AS text)".into())
+                    )
+                })
+                .collect();
+            values(rows, &cols, empty(&cols))
+        }
         // The primary key, the UNIQUE constraints (not unique indexes, as in
         // SQL Server) and the foreign keys. Umbraco reads
         // `CONSTRAINT_COLUMN_USAGE` before its first table is made, and
@@ -4192,11 +5055,18 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                         .unwrap_or_default();
                     constraints.push(Constraint {
                         table: t.clone(),
-                        name: cx.env.shown_object(&name_key(&fk.name)).unwrap_or_else(|| fk.name.clone()),
+                        name: cx.env.shown_object(&name_key(&fk.name)).unwrap_or_else(|| plain_name(&fk.name)),
                         kind: "FOREIGN KEY",
                         columns: fk.columns.clone(),
                         references: Some((parent_key, rule(&fk.on_update), rule(&fk.on_delete))),
                     });
+                }
+            }
+            if view == "table_constraints" {
+                for (_, name, t, ..) in check_objects(cx.env) {
+                    if tables.contains(&t) {
+                        constraints.push(Constraint { table: t, name, kind: "CHECK", columns: Vec::new(), references: None });
+                    }
                 }
             }
             let d = sql_str(&db);
@@ -4248,12 +5118,45 @@ fn catalog_view_stored(schema: &str, view: &str, cx: &Cx) -> Result<Option<Strin
                 .iter()
                 .map(|t| format!("({}, {}, 'U', 'U', 1, 0, localtimestamp)", sql_str(&shown_table(t)), object_id(t)))
                 .collect();
-            rows.extend(cx.env.routines().iter().map(|(n, _)| format!("({}, {}, 'P', 'P', 1, 0, localtimestamp)", sql_str(n), object_id(n))));
+            rows.extend(cx.env.routines().iter().map(|(n, d)| format!("({}, {}, 'P', 'P', 1, 0, localtimestamp)", sql_str(&catalog::routine_shown(n, d)), object_id(n))));
+            rows.extend(views.iter().map(|v| format!("({}, {}, 'V', 'V', 1, 0, localtimestamp)", sql_str(&shown_table(&v.name)), object_id(&v.name))));
             values(rows, &cols, empty(&cols))
+        }
+        ("sys", other) => {
+            let databases = database_ids(cx.env);
+            let name = cx.env.database_name();
+            let current = (name, database_id(name, cx.env.default_database().as_deref()));
+            match catalog::server_view(other, &extras, &databases, current)? {
+                Some(sql) => sql,
+                // What the engine has nothing of: no rows.
+                None => catalog::empty_view(other)
+                    .ok_or_else(|| TsqlError::new(208, format!("Invalid object name '{schema}.{view}'.")))?,
+            }
         }
         _ => return Err(TsqlError::new(208, format!("Invalid object name '{schema}.{view}'."))),
     };
     Ok(Some(sql))
+}
+
+/// The columns `sys.objects` and the views of one kind of object share.
+const OBJECT_COLUMNS: [&str; 10] =
+    ["name", "object_id", "principal_id", "schema_id", "parent_object_id", "type", "type_desc", "create_date", "modify_date", "is_ms_shipped"];
+
+/// A view's row of [`OBJECT_COLUMNS`].
+fn view_object(shown: &str, name: &str) -> String {
+    format!("({}, {}, NULL::integer, 1, 0, 'V', 'VIEW', localtimestamp, localtimestamp, false)", sql_str(shown), object_id(name))
+}
+
+/// `VALUES` rows under `columns` (`name:type …`); with no rows, the columns
+/// alone.
+fn filled_or_empty(rows: Vec<String>, columns: &str) -> String {
+    let columns: Vec<(&str, &str)> = columns.split_whitespace().map(|c| c.split_once(':').unwrap_or((c, "text"))).collect();
+    if rows.is_empty() {
+        let list: Vec<String> = columns.iter().map(|(n, ty)| format!("CAST(NULL AS {ty}) AS {}", ident_sql(n))).collect();
+        return format!("(SELECT {} WHERE 1 = 0)", list.join(", "));
+    }
+    let names: Vec<String> = columns.iter().map(|(n, _)| ident_sql(n)).collect();
+    format!("(SELECT * FROM (VALUES {}) AS v({}))", rows.join(", "), names.join(", "))
 }
 
 /// `datetime` or `smalldatetime`, for a column declared so over this
@@ -4291,7 +5194,7 @@ fn tsql_type_name(t: &crate::core::db_type::DbType, without_tz: bool, json: bool
     }
 }
 
-fn type_ids(ty: &str) -> (i32, i32) {
+pub(crate) fn type_ids(ty: &str) -> (i32, i32) {
     match ty.split('(').next().unwrap_or(ty) {
         "bit" => (104, 1),
         "tinyint" => (48, 1),
@@ -4983,6 +5886,9 @@ fn rewrite_select_inner(
     // expression is sent as the alias, which the engine resolves where it
     // would refuse a grouped expression it does not see in the list.
     let mut item_texts: Vec<(String, String)> = Vec::new();
+    // Columns read from the catalogue's views alone, sent in the width SQL
+    // Server keeps them in.
+    let narrow = name_items && !cx.past_select_list && only_catalog(&tokens[end..]);
     // A grouped query sorts by its output, where even a column is named by
     // its alias; any other sorts by the column itself.
     let grouped = find_top(&tokens, end, &["GROUP"]).is_some()
@@ -5037,6 +5943,16 @@ fn rewrite_select_inner(
             }
             (None, name) => name,
         };
+        if narrow && plain_column {
+            if expr.last().is_some_and(|t| t.is_op("*")) {
+                cx.tick_outputs.extend(catalog::NARROW.iter().map(|(n, ty)| (n.to_string(), *ty)));
+            } else if let Some(c) = expr.last().and_then(|t| t.ident()) {
+                let c = c.to_lowercase();
+                if let Some((_, ty)) = catalog::NARROW.iter().find(|(n, _)| *n == c) {
+                    cx.tick_outputs.push((name.clone().unwrap_or(c), *ty));
+                }
+            }
+        }
         let mut rewritten = rewrite_expr(sql_server_null_order(expr, &|key: &[Token]| key_not_null(key, &item_relations, env)), cx)?;
         if let Some((p, sc)) = typed {
             let mut cast = vec![Token::raw("CAST(")];
@@ -5345,6 +6261,40 @@ fn sys_table_named(rest: &[Token], cx: &Cx) -> Option<String> {
         }
     }
     None
+}
+
+/// Whether a SELECT's `rest` reads `sys` views and nothing else, with no
+/// UNION: every relation of its FROM is one.
+fn only_catalog(rest: &[Token]) -> bool {
+    if !kw(rest, 0, "FROM") || find_top(rest, 0, &["UNION", "EXCEPT", "INTERSECT"]).is_some() {
+        return false;
+    }
+    let end = find_top(rest, 1, &["WHERE", "GROUP", "HAVING", "ORDER", "OPTION", "FOR", "OFFSET"]).unwrap_or(rest.len());
+    let mut depth = 0i32;
+    let mut starts = true;
+    for k in 1..end {
+        let t = &rest[k];
+        if starts {
+            // `sys.x`, `db.sys.x`; not this module's own `sys.rdb_…`.
+            let at = if rest.get(k + 1).is_some_and(|d| d.is_op(".")) && !t.ident().is_some_and(|w| w.eq_ignore_ascii_case("sys")) { k + 2 } else { k };
+            let view = rest.get(at + 2).and_then(|v| v.ident()).unwrap_or_default();
+            if !(rest.get(at).and_then(|w| w.ident()).is_some_and(|w| w.eq_ignore_ascii_case("sys")) && rest.get(at + 1).is_some_and(|d| d.is_op(".")))
+                || view.to_ascii_lowercase().starts_with("rdb_")
+            {
+                return false;
+            }
+            starts = false;
+            continue;
+        }
+        if t.is_op("(") {
+            depth += 1;
+        } else if t.is_op(")") {
+            depth -= 1;
+        } else if depth == 0 && (t.is_op(",") || t.is_word("JOIN") || t.is_word("APPLY")) {
+            starts = true;
+        }
+    }
+    true
 }
 
 /// Whether `tokens` read a catalogue view (`sys.x`, `INFORMATION_SCHEMA.x`).
@@ -6059,7 +7009,7 @@ fn from_relations(tokens: &[Token], at: usize) -> Vec<(String, Option<String>)> 
 }
 
 /// A select list's items with each column keeping a 100 ns digit read
-/// whole: `q.c` as `__rdb_t7_text(q.c, q.__t7_c)` under its name, which
+/// whole: `q.c` as `__rdb_t7_text(q.c, coalesce(q.__t7_c, 0))` under its name, which
 /// the session sends as `datetime2(7)` ([`Forward::ticks`]); a `*` over
 /// such a table spelled out. Unchanged where nothing reads one.
 fn read_ticks_whole(items: Vec<Vec<Token>>, tokens: &[Token], from: usize, project: bool, cx: &mut Cx) -> Result<Vec<Vec<Token>>, TsqlError> {
@@ -6144,7 +7094,9 @@ fn read_ticks_whole(items: Vec<Vec<Token>>, tokens: &[Token], from: usize, proje
         let q = if expr.len() == 3 { format!("{}.", ident_sql(&label)) } else { String::new() };
         cx.tick_outputs.push((shown.clone(), sql_server(ty)));
         out.push(vec![
-            Token::raw(format!("__rdb_t7_text({q}{}, {q}{})", ident_sql(&column), ident_sql(&tick_column(&column)))),
+            // The digit is NULL in a row whose time came from the column's
+            // DEFAULT, which fills the column alone: a 0, not a NULL time.
+            Token::raw(format!("__rdb_t7_text({q}{}, coalesce({q}{}, 0))", ident_sql(&column), ident_sql(&tick_column(&column)))),
             Token::word("AS"),
             Token::new(Tok::Quoted(shown)),
         ]);
@@ -6823,6 +7775,26 @@ fn rewrite_insert(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward,
             // One text, lexed whole: the rewrite reads spans of `sql`.
             let text = format!("{} {}", render_text(&tokens[..j]), sp_fkeys_select(&args, false));
             let again = super::lex::lex(&text).map_err(|e| TsqlError::syntax(e.0))?;
+            return rewrite_insert(&text, again, cx);
+        }
+        // The help procedures that are one SELECT (`INSERT #t EXEC
+        // master.dbo.xp_msver`), with arguments known now.
+        let name = proc.to_ascii_lowercase();
+        let name = name.rsplit('.').next().unwrap_or_default();
+        let mut args = Vec::new();
+        for part in split_commas(&tokens[next.max(j + 2).min(tokens.len())..]) {
+            let (named, value) = match (part.first().map(|t| &t.tok), part.get(1)) {
+                (Some(Tok::UserVar(n)), Some(eq)) if eq.is_op("=") => (Some(n.to_ascii_lowercase()), &part[2..]),
+                _ if part.is_empty() => continue,
+                _ => (None, &part[..]),
+            };
+            let value = settled_text(value, cx.env).ok_or_else(|| TsqlError::unsupported("INSERT … EXEC with an expression as an argument"))?;
+            args.push((named, value));
+        }
+        if let Some(select) = catalog::help_batch(name, &args).filter(|b| !b.contains("; ")) {
+            let text = format!("{} {select}", render_text(&tokens[..j]));
+            let again = super::lex::lex(&text).map_err(|e| TsqlError::syntax(e.0))?;
+            cx.mentions = None;
             return rewrite_insert(&text, again, cx);
         }
         return Err(TsqlError::unsupported("INSERT … EXEC"));
@@ -7805,6 +8777,13 @@ pub(crate) fn engine_collation(name: &str) -> Option<&'static str> {
 /// Server compares them without case), and shown as declared, which
 /// SqlBulkCopy's column mappings match exactly.
 pub(crate) const NAMES_TABLE: &str = "__rdb_tds_names";
+/// `col` of a view's text as CREATE VIEW gave it, and of the engine's text of
+/// it then (`record_definition`). Read with the views, not with the names.
+pub(crate) const DEFINITION_MARK: &str = "!definition";
+pub(crate) const STORED_MARK: &str = "!stored";
+/// How the statement making [`NAMES_TABLE`] starts, and the whole of it.
+pub(crate) const CREATE_NAMES_TABLE: &str = "CREATE TABLE IF NOT EXISTS __rdb_tds_names ";
+pub(crate) const CREATE_NAMES_TABLE_IN_FULL: &str = "CREATE TABLE IF NOT EXISTS __rdb_tds_names (rel text NOT NULL, col text NOT NULL, shown text NOT NULL, PRIMARY KEY (rel, col))";
 
 /// The engine's key for a declared name: folded and fitted as `ident_sql`
 /// stores it.
@@ -7837,9 +8816,7 @@ pub(crate) fn record_names(
     for (engine, shown) in objects {
         rows.push(format!("({}, {}, {})", key(relation), key(&format!("{OBJECT_MARK}{}", name_key(engine))), lit(shown)));
     }
-    let mut out = vec![format!(
-        "CREATE TABLE IF NOT EXISTS {NAMES_TABLE} (rel text NOT NULL, col text NOT NULL, shown text NOT NULL, PRIMARY KEY (rel, col))"
-    )];
+    let mut out = vec![CREATE_NAMES_TABLE_IN_FULL.to_string()];
     if replace {
         out.push(format!("DELETE FROM {NAMES_TABLE} WHERE rel = {}", key(relation)));
     }
@@ -8558,7 +9535,15 @@ fn rewrite_drop(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError> {
             dropped_database = Some((name.to_string(), false));
             vec![format!("DROP DATABASE {ie}{}", ident_sql(name))]
         }
-        "VIEW" => vec![render_text(&rewrite_expr(tokens, cx)?)],
+        // Its name folded, as CREATE VIEW stores it.
+        "VIEW" => split_commas(&tokens[i..])
+            .iter()
+            .map(|p| {
+                table_name_at(p, 0)
+                    .map(|(n, _)| format!("DROP VIEW {ie}{}", ident_sql(&n)))
+                    .ok_or_else(|| TsqlError::syntax("a view name was expected"))
+            })
+            .collect::<Result<Vec<_>, _>>()?,
         other => return Err(TsqlError::unsupported(format!("DROP {other}"))),
     };
     Ok(Forward {
@@ -8981,6 +9966,20 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
     } else {
         tokens
     };
+    let tokens = if reads_catalog(&tokens) { catalog_bits(tokens) } else { tokens };
+    if cx.mentions.is_none() && reads_catalog(&tokens) {
+        cx.mentions = Some(
+            tokens
+                .iter()
+                .enumerate()
+                .filter_map(|(k, t)| match t.ident() {
+                    Some(w) => Some(w.to_lowercase()),
+                    // Not COUNT(*)'s.
+                    None => (t.is_op("*") && !(k > 0 && tokens[k - 1].is_op("("))).then(|| "*".to_string()),
+                })
+                .collect(),
+        );
+    }
     match head.as_str() {
         "SELECT" => {
             // SELECT … INTO t FROM …
@@ -9099,33 +10098,15 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
                         Err(TsqlError::unsupported("schemas other than dbo"))
                     }
                 }
-                "VIEW" | "OR" => {
-                    let at = find_top(&tokens, 2, &["AS"])
-                        .ok_or_else(|| TsqlError::syntax("CREATE VIEW needs AS"))?;
-                    let mut out = rewrite_expr(tokens[..=at].to_vec(), cx)?;
-                    out.extend(rewrite_select(
-                        sql,
-                        tokens[at + 1..].to_vec(),
-                        cx,
-                        false,
-                    )?);
-                    Ok(Forward {
-                        statements: vec![render_text(&out)],
-                        kind: Kind::Ddl,
-                        extra_column: None,
-                        aliases: Vec::new(),
-                        database: None,
-                        ticks: Vec::new(),
-                        binary_lengths: Vec::new(),
-                        system: Vec::new(),
-                    })
-                }
+                "VIEW" | "OR" => rewrite_create_view(sql, tokens, cx),
                 other => Err(TsqlError::unsupported(format!("CREATE {other}"))),
             }
         }
         "ALTER" => {
             if kw(&tokens, 1, "TABLE") {
                 rewrite_alter_table(tokens, cx)
+            } else if kw(&tokens, 1, "VIEW") {
+                rewrite_create_view(sql, tokens, cx)
             } else if kw(&tokens, 1, "DATABASE") && kw(&tokens, 3, "SET") {
                 // Options that tune SQL Server itself, which change no answer
                 // here: user access (EnsureDeleted's SINGLE_USER WITH
@@ -9187,6 +10168,126 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
             system: Vec::new(),
         }),
     }
+}
+
+/// `CREATE [OR ALTER] VIEW v [(a, b)] [WITH SCHEMABINDING] AS SELECT …` and
+/// `ALTER VIEW v …`: the view's name folded as a table's is, its declared
+/// spelling and its columns' recorded (`record_names`). Quoted as written, a
+/// mixed-case name made a view no statement could read.
+fn rewrite_create_view(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError> {
+    let alter = kw(&tokens, 0, "ALTER");
+    let or_alter = kw(&tokens, 1, "OR") && kw(&tokens, 2, "ALTER");
+    let at = if or_alter { 3 } else { 1 };
+    if !kw(&tokens, at, "VIEW") {
+        return Err(TsqlError::unsupported(format!(
+            "CREATE {}",
+            tokens.get(at).and_then(|t| t.upper()).unwrap_or_default()
+        )));
+    }
+    let (name, mut i) = table_name_at(&tokens, at + 1).ok_or_else(|| TsqlError::syntax("a view name was expected"))?;
+    let shown = tokens[i - 1].ident().unwrap_or(&name).to_string();
+    if alter && !cx.env.database().views.contains(&name_key(&name)) {
+        return Err(TsqlError::new(208, format!("Invalid object name '{}'.", super::lex::decode_dots(&shown))));
+    }
+    let mut columns: Vec<String> = Vec::new();
+    if tokens.get(i).is_some_and(|t| t.is_op("(")) {
+        let close = matching_paren(&tokens, i).ok_or_else(|| TsqlError::syntax("unbalanced parentheses"))?;
+        for c in split_commas(&tokens[i + 1..close]) {
+            match c.as_slice() {
+                [t] if t.ident().is_some() => columns.extend(t.ident().map(str::to_string)),
+                _ => return Err(TsqlError::syntax("a view's column list takes names")),
+            }
+        }
+        i = close + 1;
+    }
+    // Their case kept, as an alias' is.
+    let list = columns.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ");
+    let body_at = find_top(&tokens, i, &["AS"]).ok_or_else(|| TsqlError::syntax("CREATE VIEW needs AS"))? + 1;
+    // SCHEMABINDING (a table a view reads is not dropped under it, the
+    // engine's own rule) and VIEW_METADATA change no answer here.
+    for t in &tokens[i..body_at - 1] {
+        if !(t.is_op(",") || ["WITH", "SCHEMABINDING", "VIEW_METADATA"].iter().any(|w| t.is_word(w))) {
+            return Err(TsqlError::unsupported(format!("CREATE VIEW … WITH {}", render_text(std::slice::from_ref(t)))));
+        }
+    }
+    if columns.is_empty() {
+        columns = view_column_names(&tokens[body_at..]);
+    }
+    let body = rewrite_select(sql, tokens[body_at..].to_vec(), cx, false)?;
+    let mut system = record_names(&name, Some(&shown), &columns, &[], true);
+    system.extend(record_definition(&name, &definition_text(sql, &tokens[at..])));
+    Ok(Forward {
+        statements: vec![format!(
+            "CREATE {}VIEW {}{} AS {}",
+            if alter || or_alter { "OR REPLACE " } else { "" },
+            ident_sql(&name),
+            if list.is_empty() { String::new() } else { format!(" ({list})") },
+            render_text(&body)
+        )],
+        kind: Kind::Ddl,
+        extra_column: None,
+        aliases: Vec::new(),
+        database: None,
+        ticks: Vec::new(),
+        binary_lengths: Vec::new(),
+        system,
+    })
+}
+
+/// `CREATE ` and `tokens` as they stand in `sql`, comments and all; written
+/// from the tokens when they were not read from it.
+fn definition_text(sql: &str, tokens: &[Token]) -> String {
+    let rendered = render_text(tokens);
+    let written = match (tokens.first(), tokens.last()) {
+        (Some(a), Some(b)) => sql.get(a.span.0..b.span.1).unwrap_or_default(),
+        _ => "",
+    };
+    let same = super::lex::lex(written).is_ok_and(|t| render_text(&t) == rendered);
+    format!("CREATE {}", (if same { written } else { rendered.as_str() }).trim_end_matches([';', ' ', '\n', '\r', '\t']))
+}
+
+/// The statements recording a view's T-SQL text, and the engine's text of it
+/// beside it: where the two part (the view was made again over another
+/// protocol) the recorded one is not shown.
+fn record_definition(view: &str, text: &str) -> [String; 2] {
+    let rel = sql_str(&name_key(view));
+    let engine = sql_str(&name_key(view).replace(' ', crate::core::sql_scan::SPACE_IN_NAME));
+    [
+        format!("INSERT INTO {NAMES_TABLE} (rel, col, shown) VALUES ({rel}, '{DEFINITION_MARK}', {})", sql_str(&super::lex::decode_dots(text))),
+        format!(
+            "INSERT INTO {NAMES_TABLE} (rel, col, shown) SELECT {rel}, '{STORED_MARK}', definition FROM {} WHERE name = {engine}",
+            crate::core::rql::views::VIEW_TABLE
+        ),
+    ]
+}
+
+/// The names a view's select list gives its columns, as written: an alias,
+/// or the column an item is. An item with neither (`*`, an expression) is
+/// left out.
+fn view_column_names(body: &[Token]) -> Vec<String> {
+    if !kw(body, 0, "SELECT") {
+        return Vec::new();
+    }
+    let mut at = 1;
+    if kw(body, at, "DISTINCT") || kw(body, at, "ALL") {
+        at += 1;
+    }
+    if kw(body, at, "TOP") {
+        at = match body.get(at + 1) {
+            Some(t) if t.is_op("(") => matching_paren(body, at + 1).map_or(body.len(), |c| c + 1),
+            _ => (at + 2).min(body.len()),
+        };
+    }
+    let end = find_top(body, at, &["FROM", "WHERE", "UNION", "EXCEPT", "INTERSECT", "ORDER", "GROUP"]).unwrap_or(body.len());
+    split_commas(&body[at..end])
+        .iter()
+        .filter_map(|item| {
+            let (expr, alias) = split_alias(item);
+            alias.or_else(|| {
+                is_column_reference(&expr).then(|| expr.last().and_then(|t| t.ident()).map(str::to_string)).flatten()
+            })
+        })
+        .collect()
 }
 
 /// Rewrites a condition (IF, WHILE) as a query answering 1 or 0.
