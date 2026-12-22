@@ -9516,6 +9516,16 @@ fn split_correlated_terms(
         if trimmed.is_empty() {
             continue;
         }
+        // The join answers a condition whose first parenthesis opens no query
+        // of its own: an `OR` group, a call, and the counted form an `EXISTS`
+        // or `NOT IN` was given, whose text no statement of its own runs.
+        let opens_query = trimmed
+            .find('(')
+            .is_some_and(|open| crate::core::sql_scan::starts_with_keyword(trimmed[open + 1..].trim_start(), "SELECT"));
+        if !opens_query {
+            plain.push(trimmed.to_string());
+            continue;
+        }
         let (pieces, outer_refs, reads_outer) = correlated_pieces(trimmed, aliases)?;
         if !reads_outer {
             // Uncorrelated, or no subquery: someone else's job.
@@ -32483,8 +32493,17 @@ mod update_from_tests {
         for term in [
             "(SELECT id FROM t WHERE t.x = fwd.user_table_id) IS NULL",
             "bl.m = (SELECT max(m) FROM t WHERE t.x = fwd.user_table_id)",
-            "(bl.m = 1 OR (SELECT count(*) FROM t WHERE t.x = fwd.user_table_id) = 2)",
+            "bl.m = 1 OR (SELECT count(*) FROM t WHERE t.x = fwd.user_table_id) = 2",
         ] {
+            // The last is a disjunction only as the whole condition.
+            if term.contains(" OR ") {
+                let (join, correlated) = split_correlated_terms(term, &aliases()).unwrap();
+                assert!(join.is_empty() && correlated.len() == 1 && correlated[0].whole(), "{term}");
+                // In a group of its own the join answers it.
+                let (join, correlated) = split_correlated_terms(&format!("({term})"), &aliases()).unwrap();
+                assert!(!join.is_empty() && correlated.is_empty(), "{term}");
+                continue;
+            }
             let (join, correlated) = split_correlated_terms(&format!("fwd.id = bl.id AND {term}"), &aliases()).unwrap();
             assert_eq!(join, "fwd.id = bl.id");
             assert!(correlated.len() == 1 && correlated[0].whole(), "{term}");

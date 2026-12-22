@@ -137,6 +137,7 @@ const WITH_A_TABLE: &[(&str, &str)] = &[
 ];
 
 const CONSTANTS: &[(&str, &str)] = &[
+    ("CREATE TABLE one (i int PRIMARY KEY); INSERT INTO one VALUES (1);", ""),
     (
         r#"SELECT 'a', i FROM one WHERE '2026-02-01' = '2026-02-01'::date;"#,
         "a|1",
@@ -303,6 +304,10 @@ const ROWS_AND_SUBQUERIES: &[(&str, &str)] = &[
     (
         r#"SELECT '23', a.id FROM a JOIN b ON (a.x, a.y) = (b.aid, b.id) ORDER BY 2;"#,
         "23|1",
+    ),
+    (
+        r#"SELECT '23b', a.id, b.id FROM a FULL JOIN b ON ROW(a.x, a.y) = (b.aid, b.id) ORDER BY 2, 3;"#,
+        "23b|1|1 23b|2| 23b|3| 23b|4| 23b||2 23b||3 23b||4",
     ),
     (
         r#"SELECT '24', a.id FROM a WHERE (a.x, a.y) IN (SELECT aid, id FROM b) ORDER BY 2;"#,

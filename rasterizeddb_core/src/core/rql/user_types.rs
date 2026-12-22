@@ -558,7 +558,15 @@ pub(crate) async fn order_view(database: &Arc<Database>, query: &str, tx: Option
     }
     let defs = load(database, Some(&wanted), tx).await.map_err(|e| refusal("XX000", e))?;
     let found = relations.resolved(&defs);
-    enum_order::rewrite(query, &defs, &|name| found.get(name).cloned())
+    ordered(query, &defs, &|name| found.get(name).cloned())
+}
+
+/// [`enum_order::rewrite`], and a grouped query sorted by a key it does not
+/// put out as the derived table such an order needs: the pass that makes one
+/// has read the statement before the labels' positions were in it.
+fn ordered(sql: &str, defs: &[EnumType], table: &dyn Fn(&str) -> Option<enum_order::Columns>) -> Result<Option<String>, Refusal> {
+    let ordered = enum_order::rewrite(sql, defs, table)?;
+    Ok(ordered.map(|text| crate::core::rql::distinct_on::rewrite_grouped_order(&text).unwrap_or(text)))
 }
 
 /// Whether `sql` has a word or an operator that orders values.
@@ -682,7 +690,7 @@ pub(crate) fn rewrite_with(
     table: &dyn Fn(&str) -> Option<enum_order::Columns>,
 ) -> Result<Option<String>, Refusal> {
     // First, while the casts still say which type they are to.
-    let ordered = if may_order(sql) { enum_order::rewrite(sql, defs, table)? } else { None };
+    let ordered = if may_order(sql) { ordered(sql, defs, table)? } else { None };
     let sql = ordered.as_deref().unwrap_or(sql);
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let head = sql.trim_start();
@@ -1196,7 +1204,7 @@ mod tests {
         );
         assert_eq!(
             r("SELECT m AS z, count(*) FROM t GROUP BY m ORDER BY 1 DESC, count LIMIT 2;").unwrap(),
-            format!("SELECT m AS z, count(*) FROM t GROUP BY m ORDER BY array_position({a}, m) DESC, count LIMIT 2;")
+            format!("SELECT * FROM (SELECT m AS z, count(*) FROM t GROUP BY m ) AS __rdb_o ORDER BY array_position({a}, __rdb_o.\"z\") DESC, __rdb_o.\"count\" LIMIT 2;")
         );
         // An item that is no output: nothing wrapped, the column sorted in place.
         assert_eq!(r("SELECT m AS z FROM t ORDER BY z, id").unwrap(), format!("SELECT m AS z FROM t ORDER BY array_position({a}, m), id"));

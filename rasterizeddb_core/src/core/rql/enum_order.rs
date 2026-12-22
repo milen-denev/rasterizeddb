@@ -83,6 +83,8 @@ struct Outputs {
     /// A `*` over a relation whose columns are not known.
     partial: bool,
     distinct: bool,
+    /// The query has a `GROUP BY`: it sorts by what it puts out.
+    grouped: bool,
 }
 
 impl Outputs {
@@ -610,6 +612,7 @@ impl<'a> Pass<'a> {
                 i = self.after(i);
             }
         }
+        outputs.grouped = self.find(rest, tail, "group", Some("by")).is_some();
         self.tail(lo, tail, hi, &outputs, distinct, distinct_on.is_some(), &scope)?;
         outputs.distinct = distinct;
         Ok(outputs)
@@ -654,7 +657,11 @@ impl<'a> Pass<'a> {
             items.push((a, stop, b, self.output_named(a, stop, outputs)));
         }
         let enums = |k: &Option<usize>| k.is_some_and(|k| outputs.list[k].ty.is_some());
-        let window = items.iter().any(|(_, _, _, k)| enums(k) && k.is_some_and(|k| outputs.list[k].window));
+        // A window's value, and a group's key: neither query sorts by an
+        // expression over one. (An aggregate's, a grouped query does.)
+        let window = items
+            .iter()
+            .any(|(_, _, _, k)| enums(k) && k.is_some_and(|k| outputs.list[k].window || (outputs.grouped && !outputs.list[k].fold)));
         if whole || window {
             let named_once = |k: usize| {
                 let name = &outputs.list[k].name;
@@ -1742,7 +1749,11 @@ mod tests {
         check("SELECT rank() OVER w FROM t WINDOW w AS (ORDER BY m)", "SELECT rank() OVER w FROM t WINDOW w AS (ORDER BY ~m~)");
         check("SELECT string_agg(note, ',' ORDER BY m) FROM t", "SELECT string_agg(note, ',' ORDER BY ~m~) FROM t");
         check("SELECT DISTINCT ON (g) g, m FROM t ORDER BY g, m DESC", "SELECT DISTINCT ON (g) g, m FROM t ORDER BY g, ~m~ DESC");
-        check("SELECT m, count(*) FROM t GROUP BY m ORDER BY 1", "SELECT m, count(*) FROM t GROUP BY m ORDER BY ~m~");
+        check(
+            "SELECT m, count(*) FROM t GROUP BY m ORDER BY 1",
+            "SELECT * FROM (SELECT m, count(*) FROM t GROUP BY m ) AS __rdb_o ORDER BY ~__rdb_o.\"m\"~",
+        );
+        check("SELECT count(*) FROM t GROUP BY m ORDER BY m", "SELECT count(*) FROM t GROUP BY m ORDER BY ~m~");
         check("SELECT g, max(m) AS z FROM t GROUP BY g ORDER BY z", "SELECT g, (@)[max(~m~)] AS z FROM t GROUP BY g ORDER BY max(~m~)");
         check("SELECT * FROM t ORDER BY m", "SELECT * FROM t ORDER BY ~m~");
         check(
