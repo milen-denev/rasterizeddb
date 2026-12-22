@@ -3476,6 +3476,16 @@ fn main() -> std::io::Result<()> {
                 eprintln!("{e}");
                 std::process::exit(2);
             }
+            // Messages of transactions that committed just before the last
+            // stop, under the broker's settings as given.
+            for database in catalog.all() {
+                rasterizeddb_core::pgwire::broker_outbox::drain_at_start(&database).await;
+            }
+            #[cfg(feature = "sharding_raft")]
+            {
+                let catalog = catalog.clone();
+                tokio::spawn(rasterizeddb_core::pgwire::broker_outbox::follow_leadership(move || catalog.all()));
+            }
             let (socket_mode, socket_group) = socket_permissions(&args);
             match args.broker.native(socket_mode, socket_group, args.pg_cert.as_deref(), args.pg_key.as_deref()) {
                 Ok(Some(config)) => match rasterizeddb_core::core::broker::net::bind(&config).await {

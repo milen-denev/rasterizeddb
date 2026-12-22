@@ -616,16 +616,16 @@ impl AnyNum {
 /// PostgreSQL's 22003 for one past `10^(precision - scale)`.
 pub(crate) fn check_precision(v: &AnyNum, precision: u32, scale: u32) -> Result<(), String> {
     match v {
-        AnyNum::N(n) if precision <= 38 => crate::core::value_codec::check_numeric_precision(n.m, precision, scale),
+        AnyNum::N(n) if precision <= 38 && scale <= precision => crate::core::value_codec::check_numeric_precision(n.m, precision, scale),
         _ => {
-            if precision == 0 || precision < scale {
+            if precision == 0 {
                 return Ok(());
             }
             if v.wide().m.abs() >= pow10(precision) {
                 return Err(format!(
                     "numeric field overflow: a field with precision {precision}, scale {scale} must round to an \
                      absolute value less than 10^{}",
-                    precision - scale
+                    i64::from(precision) - i64::from(scale)
                 ));
             }
             Ok(())

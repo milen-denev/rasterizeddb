@@ -1212,6 +1212,8 @@ pub struct ComputedKey {
     /// can never shadow a scanned column.
     pub write_order: u64,
     pub expr: crate::core::rql::expr::Expr,
+    /// Whether `expr` is read exactly (`expr::output_is_wide`), decided once.
+    pub wide: bool,
     /// The fields the expression reads, with their NULL companions — carried
     /// for the same reason as [`AggregateFilter::schema`]: the fold has no
     /// schema of its own to tell a NULL from a zero.
@@ -4277,7 +4279,7 @@ impl<'p> Folder<'p> {
                             // Exactly, as the select list computes it: at the
                             // engine's nine places `GROUP BY c * c` put
                             // 0.000000000001 in the group of 0.
-                            let value = crate::core::rql::expr::eval_output(&k.expr, row, &k.schema)?;
+                            let value = crate::core::rql::expr::eval_output_planned(&k.expr, k.wide, row, &k.schema)?;
                             push_computed_key_part(&mut self.key, plain.as_deref_mut(), &value, &k.expr, *document);
                         }
                         KeySource::Column(slot) => push_column_key_part(
@@ -7404,6 +7406,7 @@ mod tests {
             group_by: vec![bucket.clone()],
             computed_keys: vec![ComputedKey {
                 write_order: bucket.write_order,
+                wide: crate::core::rql::expr::output_is_wide(&expr),
                 expr,
                 schema: vec![x],
                 item: Some(0),
@@ -8169,6 +8172,7 @@ mod fold_equivalence {
             group_by: vec![synthetic, k1.clone()],
             computed_keys: vec![ComputedKey {
                 write_order: 1000,
+                wide: crate::core::rql::expr::output_is_wide(&key_expr),
                 expr: key_expr,
                 schema: sch,
                 item: Some(0),

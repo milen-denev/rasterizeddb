@@ -1489,6 +1489,23 @@ pub fn settable_roles(rows: &[AclRow], role: &str) -> Vec<String> {
     reachable(rows, role, NOSET)
 }
 
+/// The roles `role` is a member of, itself first, whatever its memberships
+/// let it do: `pg_has_role(…, 'MEMBER')`.
+pub fn member_of(rows: &[AclRow], role: &str) -> Vec<String> {
+    // No row has the empty privilege.
+    reachable(rows, role, "")
+}
+
+/// The roles `role` holds `privilege` on, as `pg_has_role` names it.
+pub fn has_role(rows: &[AclRow], role: &str, privilege: &str) -> Vec<String> {
+    match privilege {
+        "USAGE" => roles_of(rows, role),
+        "SET" => settable_roles(rows, role),
+        "MEMBER" => member_of(rows, role),
+        _ => Vec::new(),
+    }
+}
+
 /// The roles reached from `role` through memberships that carry no `skip`
 /// companion row.
 fn reachable(rows: &[AclRow], role: &str, skip: &str) -> Vec<String> {

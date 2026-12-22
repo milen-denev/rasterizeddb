@@ -197,6 +197,11 @@ impl StatementCancel {
         self.held.lock().push(value);
     }
 
+    /// Whether the statement holds a `T` for which `test` is true.
+    pub fn holds<T: std::any::Any>(&self, test: impl Fn(&T) -> bool) -> bool {
+        self.held.lock().iter().any(|v| v.downcast_ref::<T>().is_some_and(&test))
+    }
+
     /// A large row of `bytes` bytes went into the result.
     pub fn note_large_result(&self, bytes: u64) {
         self.large_results.fetch_add(bytes, Ordering::Relaxed);

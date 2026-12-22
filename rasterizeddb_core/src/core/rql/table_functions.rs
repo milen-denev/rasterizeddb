@@ -55,6 +55,10 @@ pub enum Kind {
     /// `JSON_TABLE(doc, path COLUMNS (…))`, the columns and what follows
     /// them one literal (`more_syntax`).
     JsonTable(Vec<String>),
+    /// `broker_read(topic, …)`, `broker_read_binary(topic, …)`: a broker
+    /// topic's messages, once the session has let the statement read the
+    /// topic ([`let_read_topic`]).
+    Topic { args: Vec<String>, binary: bool },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -179,7 +183,7 @@ fn item_at(sql: &str, at: usize, limit: usize) -> Option<Item> {
         ("GENERATE_SERIES", at + "GENERATE_SERIES".len())
     } else if upper.starts_with("GENERATE_SUBSCRIPTS") {
         ("GENERATE_SUBSCRIPTS", at + "GENERATE_SUBSCRIPTS".len())
-    } else if let Some(name) = ["REGEXP_SPLIT_TO_TABLE", "REGEXP_MATCHES", "STRING_TO_TABLE", "JSONB_PATH_QUERY", "__RDB_ROWS_FROM", "__RDB_JSON_TABLE"]
+    } else if let Some(name) = ["BROKER_READ_BINARY", "BROKER_READ", "REGEXP_SPLIT_TO_TABLE", "REGEXP_MATCHES", "STRING_TO_TABLE", "JSONB_PATH_QUERY", "__RDB_ROWS_FROM", "__RDB_JSON_TABLE"]
         .into_iter()
         .find(|n| upper.starts_with(n) && !upper.as_bytes().get(n.len()).is_some_and(|b| crate::core::sql_scan::is_identifier_byte(*b)))
     {
@@ -222,6 +226,8 @@ fn item_at(sql: &str, at: usize, limit: usize) -> Option<Item> {
                 None if name == "STRING_TO_TABLE" => Kind::Unnest(vec![format!("string_to_array({inside})")]),
                 None if name == "REGEXP_MATCHES" => Kind::Found(Finder::RegexpMatches, args),
                 None if name == "JSONB_PATH_QUERY" => Kind::Found(Finder::JsonbPathQuery, args),
+                None if name == "BROKER_READ" => Kind::Topic { args, binary: false },
+                None if name == "BROKER_READ_BINARY" => Kind::Topic { args, binary: true },
                 None if name == "__RDB_JSON_TABLE" => Kind::JsonTable(args),
                 None if name == "__RDB_ROWS_FROM" => {
                     Kind::Together(args.iter().map(|a| item_at(a, 0, a.len())).collect::<Option<Vec<_>>>()?)
@@ -381,7 +387,7 @@ pub(crate) fn sql_type(db_type: &DbType, scale: Option<u32>, timestamp: bool) ->
 
 /// The item's rows, computed from its constant arguments.
 pub fn compute(item: &Item) -> Result<Computed, String> {
-    let mut computed = match &item.kind {
+    let computed = match &item.kind {
         Kind::GenerateSeries(args) => generate_series(args, &item.alias)?,
         Kind::Unnest(args) => unnest(args)?,
         Kind::Values(rows) => values(rows)?,
@@ -389,7 +395,64 @@ pub fn compute(item: &Item) -> Result<Computed, String> {
         Kind::Found(f, args) => found(*f, args)?,
         Kind::Together(items) => together(items)?,
         Kind::JsonTable(args) => json_table(args)?,
+        Kind::Topic { binary, .. } => topic_columns(*binary),
     };
+    finished(item, computed)
+}
+
+/// [`compute`], for an item that reads the database too: a broker topic's
+/// messages.
+pub async fn compute_in(item: &Item, database: &crate::core::database::Database) -> Result<Computed, String> {
+    let Kind::Topic { args, binary } = &item.kind else { return compute(item) };
+    let mut computed = topic_columns(*binary);
+    #[cfg(feature = "broker")]
+    {
+        let unvouched = "broker_read reads as the role of the session that runs the statement; it cannot be called from a stored definition (not supported)";
+        let read = crate::core::broker::sql::ReadArgs::parse(args, *binary)?;
+        if !crate::core::cancel::current().is_some_and(|s| s.holds(|t: &ReadableTopic| t.0 == read.topic)) {
+            return Err(unvouched.to_string());
+        }
+        computed.rows = crate::core::broker::sql::read_for_select(&database.broker, &read, MAX_ROWS).await?;
+    }
+    #[cfg(not(feature = "broker"))]
+    {
+        let _ = (args, database, &mut computed);
+        return Err("broker_read: this build has no message broker (not supported)".to_string());
+    }
+    #[allow(unreachable_code)]
+    finished(item, computed)
+}
+
+/// A topic the running statement's role may read, kept with the statement
+/// ([`crate::core::cancel::StatementCancel::hold`]): nothing in the
+/// statement's text says so, where another could copy it.
+struct ReadableTopic(String);
+
+/// Lets the running statement read `topic`: the session's role may.
+pub fn let_read_topic(topic: String) {
+    if let Some(statement) = crate::core::cancel::current() {
+        statement.hold(std::sync::Arc::new(ReadableTopic(topic)));
+    }
+}
+
+fn topic_columns(binary: bool) -> Computed {
+    let column = |name: &str, ty: DbType, sql: &str| (name.to_string(), ty, sql.to_string());
+    let (value, value_sql) = if binary { (DbType::BYTEA, "BYTEA") } else { (DbType::STRING, "TEXT") };
+    Computed {
+        columns: vec![
+            column("partition", DbType::I32, "INTEGER"),
+            column("offset", DbType::I64, "BIGINT"),
+            column("time", DbType::DATETIME, "TIMESTAMPTZ"),
+            column("key", value.clone(), value_sql),
+            column("value", value, value_sql),
+            column("headers", DbType::JSONB, "JSONB"),
+        ],
+        rows: Vec::new(),
+    }
+}
+
+/// The item's ordinality and column names over what its function gave.
+fn finished(item: &Item, mut computed: Computed) -> Result<Computed, String> {
     if item.ordinality {
         computed.columns.push(("ordinality".into(), DbType::I64, "BIGINT".into()));
         for (i, row) in computed.rows.iter_mut().enumerate() {

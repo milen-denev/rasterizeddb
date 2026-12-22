@@ -48,6 +48,210 @@ pub fn is_broker_ddl(sql: &str) -> bool {
     ["CREATE", "DROP", "ALTER", "BIND", "UNBIND"].iter().any(|k| first.eq_ignore_ascii_case(k))
 }
 
+/// Whether `sql` is `BROKER PUBLISH` or `BROKER SEND`.
+pub fn is_publish(sql: &str) -> bool {
+    is_broker_statement(sql)
+        && sql.trim_start()[6..].split_whitespace().next().is_some_and(|w| w.eq_ignore_ascii_case("PUBLISH") || w.eq_ignore_ascii_case("SEND"))
+}
+
+/// Where a publish goes.
+pub enum Target {
+    Topic { name: String, partition: u32 },
+    Exchange { name: String, key: String },
+}
+
+/// A publish that has been checked and not sent.
+pub struct Deferred {
+    pub target: Target,
+    pub batch: Vec<u8>,
+    /// The topics it goes to as they are bound now.
+    pub topics: Vec<String>,
+}
+
+/// Checks the publish `sql` as `access` and builds its batch, carrying
+/// `producer`, without sending it (`pgwire::broker_outbox`).
+pub fn defer(sql: &str, handle: &BrokerHandle, access: &mut Access, producer: u64) -> Result<Deferred, String> {
+    let broker = handle.get().map_err(err)?;
+    let mut p = P { toks: tokenize(sql)?, at: 0 };
+    if p.kw("PUBLISH") {
+        let topic = broker.require_topic(&p.name("a topic or queue name")?).map_err(err)?;
+        access.topic(&topic.name, Need::Produce).map_err(err)?;
+        let (batch, partition) = message(&mut p, producer)?;
+        let partition = partition.unwrap_or(BY_KEY);
+        topic.pick(partition, &batch).map_err(err)?;
+        return Ok(Deferred { topics: vec![topic.name.clone()], target: Target::Topic { name: topic.name.clone(), partition }, batch });
+    }
+    if p.kw("SEND") {
+        let name = p.name("an exchange name")?;
+        let key = p.name("a routing key")?;
+        access.publish(&name, &key).map_err(err)?;
+        let (batch, _) = message(&mut p, producer)?;
+        let topics = broker.route(&name, &key, &batch).map_err(err)?;
+        let topics = topics.into_iter().filter_map(|t| broker.topic_by_id(t)).map(|t| t.name.clone()).collect();
+        return Ok(Deferred { target: Target::Exchange { name, key }, batch, topics });
+    }
+    Err("not a publish".into())
+}
+
+/// The answer to a publish that waits for its block: a row a topic, with no
+/// partition and offset yet.
+pub fn placed_later(topics: &[String]) -> Vec<u8> {
+    rows(topics.iter().map(|t| row(&[Cell::Text(t.clone()), Cell::Null, Cell::Null])).collect())
+}
+
+pub fn to_hex(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        out.push(DIGITS[(b >> 4) as usize] as char);
+        out.push(DIGITS[(b & 15) as usize] as char);
+    }
+    out
+}
+
+pub fn from_hex(text: &str) -> Option<Vec<u8>> {
+    let digit = |b: u8| (b as char).to_digit(16).map(|d| d as u8);
+    text.as_bytes().chunks(2).map(|p| Some(digit(p[0])? << 4 | digit(*p.get(1)?)?)).collect()
+}
+
+/// What `broker_read(…)` in a `FROM` list returns: the messages of a topic,
+/// each value as an SQL literal, in the order partition, offset, time, key,
+/// value, headers. `args` are the call's, as written.
+///
+/// The caller has checked the role's grant.
+pub async fn read_for_select(handle: &BrokerHandle, args: &ReadArgs, most: usize) -> Result<Vec<Vec<String>>, String> {
+    let broker = handle.get().map_err(err)?;
+    let topic = broker.require_topic(&args.topic).map_err(err)?;
+    let parts: Vec<u32> = match args.partition {
+        Some(p) => vec![p],
+        None => (0..topic.partition_count()).collect(),
+    };
+    let limit = args.max_rows.unwrap_or(usize::MAX);
+    let text = |b: &[u8]| -> Result<String, String> {
+        if args.binary {
+            return Ok(format!("'\\x{}'::bytea", to_hex(b)));
+        }
+        let t = std::str::from_utf8(b).ok().filter(|t| !t.contains('\0'));
+        t.map(crate::auth::quote)
+            .ok_or_else(|| format!("a message of \"{}\" is not UTF-8 text; read it with broker_read_binary(…)", topic.name))
+    };
+    // What one statement takes of a topic: its rows are held until they are
+    // in the item's table.
+    const MOST_BYTES: usize = 512 << 20;
+    let mut held = 0usize;
+    let mut out: Vec<Vec<String>> = Vec::new();
+    for pi in parts {
+        let part = topic.partition(pi).map_err(err)?;
+        let mut at = super::sub::resolve_start(&topic, pi, args.from);
+        // As far as the log went when the statement began: a busy producer
+        // does not keep it reading.
+        let end = part.next_offset();
+        while at < end && out.len() < limit {
+            let r = part.read(at, 1 << 20).map_err(err)?;
+            if r.bytes.is_empty() {
+                break;
+            }
+            let before = out.len();
+            for b in Batches::trusted(&r.bytes).flatten() {
+                for rec in b.records() {
+                    if rec.offset < at || rec.offset >= end || out.len() >= limit {
+                        continue;
+                    }
+                    if out.len() >= most {
+                        return Err(format!(
+                            "broker_read of \"{}\" returns more than {most} messages; read it in parts with from_offset and max_rows",
+                            topic.name
+                        ));
+                    }
+                    let mut headers = serde_json::Map::new();
+                    for (n, v) in rec.headers() {
+                        headers.insert(String::from_utf8_lossy(n).into_owned(), String::from_utf8_lossy(v).into_owned().into());
+                    }
+                    let headers = serde_json::Value::Object(headers).to_string();
+                    out.push(vec![
+                        pi.to_string(),
+                        rec.offset.to_string(),
+                        crate::auth::quote(&format!("{}+00", crate::core::value_codec::format_timestamp_us(rec.time_us).trim_end_matches("+00"))),
+                        match rec.key {
+                            Some(k) => text(k)?,
+                            None => "NULL".to_string(),
+                        },
+                        text(rec.value)?,
+                        crate::auth::quote(&headers),
+                    ]);
+                }
+                at = b.next_offset();
+            }
+            let bytes: usize = out[before..].iter().flatten().map(|c| c.len() + std::mem::size_of::<String>()).sum();
+            held += bytes;
+            if held > MOST_BYTES {
+                return Err(format!(
+                    "broker_read of \"{}\" returns more than {} MB; read it in parts with from_offset and max_rows",
+                    topic.name,
+                    MOST_BYTES >> 20
+                ));
+            }
+            // Charged to the statement, which also ends here when cancelled.
+            crate::core::cancel::charge(bytes as u64).map_err(|e| e.as_str().to_string())?;
+            tokio::task::yield_now().await;
+        }
+    }
+    Ok(out)
+}
+
+/// The arguments of `broker_read(topic [, partition [, from_offset [,
+/// max_rows]]])`, by position or by name.
+pub struct ReadArgs {
+    pub topic: String,
+    pub partition: Option<u32>,
+    pub from: Start,
+    pub max_rows: Option<usize>,
+    pub binary: bool,
+}
+
+impl ReadArgs {
+    pub fn parse(args: &[String], binary: bool) -> Result<ReadArgs, String> {
+        const NAMES: [&str; 4] = ["topic", "partition", "from_offset", "max_rows"];
+        let mut given: [Option<&str>; 4] = [None; 4];
+        for (i, a) in args.iter().enumerate() {
+            let (slot, value) = match a.split_once("=>").filter(|(n, _)| NAMES.iter().any(|k| n.trim().eq_ignore_ascii_case(k))) {
+                Some((n, v)) => (NAMES.iter().position(|k| n.trim().eq_ignore_ascii_case(k)).expect("just found"), v),
+                None => (i, a.as_str()),
+            };
+            match given.get_mut(slot) {
+                Some(g @ None) => *g = Some(value.trim()),
+                _ => return Err("broker_read takes (topic, partition, from_offset, max_rows)".into()),
+            }
+        }
+        // Without a cast behind it; a `::` inside the quotes is the name's.
+        let bare = |t: &str| -> String {
+            let quoted = if t.starts_with('\'') { crate::core::sql_scan::string_literal_end(t.as_bytes(), 0, false) } else { 0 };
+            let cast = t[quoted..].find("::").map_or(t.len(), |at| quoted + at);
+            t[..cast].trim().to_string()
+        };
+        let quoted = |t: &str| -> Option<String> {
+            let t = bare(t);
+            t.strip_prefix('\'')?.strip_suffix('\'').map(|x| x.replace("''", "'"))
+        };
+        let count = |t: Option<&str>, what: &str| -> Result<Option<u64>, String> {
+            let Some(t) = t.filter(|t| !bare(t).eq_ignore_ascii_case("NULL")) else { return Ok(None) };
+            let digits = quoted(t).unwrap_or_else(|| bare(t));
+            digits.parse().map(Some).map_err(|_| format!("broker_read: {what} is a constant whole number, not {t}"))
+        };
+        let topic = given[0]
+            .and_then(quoted)
+            .filter(|t| !t.is_empty())
+            .ok_or("broker_read takes the topic's name as a constant: broker_read('orders')")?;
+        Ok(ReadArgs {
+            topic,
+            partition: count(given[1], "partition")?.map(|p| p.min(u32::MAX as u64) as u32),
+            from: count(given[2], "from_offset")?.map_or(Start::Earliest, Start::Offset),
+            max_rows: count(given[3], "max_rows")?.map(|n| n as usize),
+            binary,
+        })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 enum Tok {
     Word(String),
@@ -569,7 +773,7 @@ fn run(broker: &Broker, toks: Vec<Tok>, g: &mut Gate) -> Result<Vec<Vec<Cell>>, 
     if p.kw("PUBLISH") {
         let topic = broker.require_topic(&p.name("a topic or queue name")?).map_err(err)?;
         g.topic(&topic.name, Need::Produce)?;
-        let (bytes, partition) = message(&mut p)?;
+        let (bytes, partition) = message(&mut p, 0)?;
         let mut bytes = bytes;
         let (part, a) = broker
             .produce(&topic, partition.unwrap_or(BY_KEY), &mut bytes, false)
@@ -580,7 +784,7 @@ fn run(broker: &Broker, toks: Vec<Tok>, g: &mut Gate) -> Result<Vec<Vec<Cell>>, 
         let exchange = p.name("an exchange name")?;
         let key = p.name("a routing key")?;
         g.access.publish(&exchange, &key).map_err(err)?;
-        let (mut bytes, _) = message(&mut p)?;
+        let (mut bytes, _) = message(&mut p, 0)?;
         let placed = broker.publish(&exchange, &key, &mut bytes, false).map_err(err)?;
         return Ok(placed
             .into_iter()
@@ -693,7 +897,7 @@ fn start(p: &mut P) -> Result<Start, String> {
 }
 
 /// `'value' [KEY 'k'] [PARTITION n] [HEADER 'n' 'v']…`, as one stored batch.
-fn message(p: &mut P) -> Result<(Vec<u8>, Option<u32>), String> {
+fn message(p: &mut P, producer: u64) -> Result<(Vec<u8>, Option<u32>), String> {
     let value = p.arg("a message value")?.bytes().to_vec();
     let mut key: Option<Vec<u8>> = None;
     let mut partition = None;
@@ -712,6 +916,9 @@ fn message(p: &mut P) -> Result<(Vec<u8>, Option<u32>), String> {
         }
     }
     let mut b = BatchBuilder::with_capacity(value.len() + 128);
+    if producer != 0 {
+        b.set_producer(producer, 0, 0);
+    }
     let h: Vec<(&[u8], &[u8])> = headers.iter().map(|(n, v)| (n.as_slice(), v.as_slice())).collect();
     b.push(key.as_deref(), &value, &h).map_err(|e| e.to_string())?;
     Ok((b.finish(), partition))

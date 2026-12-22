@@ -52,6 +52,8 @@ mod partition_aggregates;
 mod logical_replication;
 mod copy;
 pub(crate) mod notify;
+#[cfg(feature = "broker")]
+pub mod broker_outbox;
 mod explain;
 mod temp_tables;
 mod session_values;
@@ -3841,11 +3843,10 @@ struct SessionTransaction {
     /// `NOTIFY`s raised in the block, sent when it commits (`notify`) and
     /// dropped with it when it does not.
     notifies: Vec<(String, String)>,
-    /// `BROKER` statements run once the block has committed, as the
-    /// session's own (an import's message, `declared_partition_statements::crdb`),
-    /// and dropped with it when it does not.
+    /// The messages the block published, sent when it commits
+    /// (`broker_outbox`).
     #[cfg(feature = "broker")]
-    after_commit: Vec<String>,
+    outbox: broker_outbox::Outbox,
     /// Tables whose row files give their room back once the block has
     /// committed: an export moved or drained the rows that waited in them.
     #[cfg(feature = "columnar")]
@@ -13586,7 +13587,10 @@ where
         #[cfg(feature = "broker")]
         _ if matches!(purpose_exec, QueryPurpose::Broker(_)) => {
             let QueryPurpose::Broker(sql) = &purpose_exec else { unreachable!() };
-            privilege_statements::broker_statement(database, state, sql).await
+            match Box::pin(broker_outbox::statement(database, state, sql)).await {
+                Some(answer) => answer,
+                None => privilege_statements::broker_statement(database, state, sql).await,
+            }
         }
         Some(tx) => {
             crate::core::rql::executor::execute_in_txn(purpose_exec, database.clone(), tx).await
@@ -15730,7 +15734,7 @@ fn open_block(
         id,
         notifies: Vec::new(),
         #[cfg(feature = "broker")]
-        after_commit: Vec::new(),
+        outbox: broker_outbox::Outbox::default(),
         #[cfg(feature = "columnar")]
         compact_after: Vec::new(),
         // A chained block starts fresh: `SET LOCAL` belongs to the block that
@@ -15838,10 +15842,16 @@ async fn commit_block(
     // The block's notifications, sent once it has committed (`notify`).
     let notifies = std::mem::take(&mut t.notifies);
     #[cfg(feature = "broker")]
-    let after_commit = std::mem::take(&mut t.after_commit);
+    let outbox = std::mem::take(&mut t.outbox);
     #[cfg(feature = "columnar")]
     let compact_after = std::mem::take(&mut t.compact_after);
-    let committed = Box::pin(commit_block_inner(database, state, t)).await;
+    // A message is durable in its topic within moments, whatever this
+    // session's `synchronous_commit`: the rows it speaks of come first.
+    #[cfg(feature = "broker")]
+    let must_sync = !outbox.is_empty();
+    #[cfg(not(feature = "broker"))]
+    let must_sync = false;
+    let committed = Box::pin(commit_block_inner(database, state, t, must_sync)).await;
     #[cfg(feature = "columnar")]
     if committed.is_ok() && !compact_after.is_empty() {
         // Not the commit's to wait for: the rows are dead either way.
@@ -15859,15 +15869,8 @@ async fn commit_block(
         for (channel, payload) in &notifies {
             notify::publish(database.id, state.backend_pid, channel, payload);
         }
-        // What the block is done for cannot be undone by a message that
-        // could not be sent: said in the log, and the commit stands.
         #[cfg(feature = "broker")]
-        for sql in &after_commit {
-            let answer = privilege_statements::broker_statement(database, state, sql).await;
-            if answer.first() == Some(&3) {
-                log::warn!("a message of a committed block was not published: {}", String::from_utf8_lossy(&answer[1..]));
-            }
-        }
+        broker_outbox::sent_after_commit(database, outbox).await;
     }
     committed
 }
@@ -15876,6 +15879,7 @@ async fn commit_block_inner(
     database: &Arc<Database>,
     state: &SessionState,
     t: SessionTransaction,
+    must_sync: bool,
 ) -> Result<(), (&'static str, String)> {
     // Did the block put anything on disk? Asked before the commit, which
     // retires the transaction and forgets the answer.
@@ -15993,7 +15997,7 @@ async fn commit_block_inner(
     // Unless this session set `synchronous_commit = off`, in which case the
     // promise was never made: the records are in the log and the log writer
     // syncs them within `wal_writer_delay_ms`.
-    if state.synchronous_commit() {
+    if must_sync || state.synchronous_commit() {
         if let Err(e) = database.sync_own_location() {
             log::error!("Could not make the block's rows durable: {}", e);
             database.block_ddl_abort(t.id).await;
@@ -16398,6 +16402,11 @@ where
                 for (channel, payload) in &notes {
                     notify::publish(database.id, pid, channel, payload);
                 }
+            }
+            // Its messages: no session holds their rows (`broker_outbox`).
+            #[cfg(feature = "broker")]
+            if kind == 1 {
+                broker_outbox::drain(database).await;
             }
             send_command_complete(stream, if kind == 1 { "COMMIT PREPARED" } else { "ROLLBACK PREPARED" }).await?
         }

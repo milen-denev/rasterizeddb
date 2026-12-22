@@ -696,6 +696,8 @@ pub struct EvaluatedOperand {
     /// The expression as written, which identifies it.
     pub text: String,
     pub expr: crate::core::rql::expr::Expr,
+    /// Whether the expression is read exactly (`expr::output_is_wide`).
+    wide: bool,
     /// The type the expression yields.
     pub db_type: DbType,
     /// The table's schema, which the evaluator resolves NULL companions in.
@@ -780,6 +782,7 @@ impl EvaluatedOperand {
         }
         Ok(Self {
             text: text.to_string(),
+            wide: crate::core::rql::expr::output_is_wide(&expr),
             expr,
             db_type,
             schema: schema.to_vec(),
@@ -793,8 +796,12 @@ impl EvaluatedOperand {
         row: &R,
         as_type: &DbType,
     ) -> Result<Option<MemoryBlock>, EvalError> {
+        // Exactly, where it is compared as a NUMERIC: cut to nine places,
+        // `CASE … THEN c * c END > 0` lost the row of 0.000001.
+        let wide = self.wide && *as_type == DbType::DECIMAL;
+        let eval = |row: &crate::core::row::row::Row| crate::core::rql::expr::eval_output_planned(&self.expr, wide, row, &self.schema);
         let value = match row.row() {
-            Some(row) => crate::core::rql::expr::eval(&self.expr, row, &self.schema),
+            Some(row) => eval(row),
             None => {
                 let columns = self
                     .reads
@@ -811,7 +818,7 @@ impl EvaluatedOperand {
                     length: 0,
                     columns,
                 };
-                crate::core::rql::expr::eval(&self.expr, &built, &self.schema)
+                eval(&built)
             }
         }
         .map_err(|e| EvalError::from_expression(&e))?;
@@ -820,6 +827,11 @@ impl EvaluatedOperand {
             crate::core::rql::expr::Value::Data { bytes, db_type } => (bytes, db_type),
         };
         if db_type == *as_type {
+            // At the engine's scale when nine places hold it: the form the
+            // literals and the sets it is compared with have.
+            if wide && let Some(units) = crate::core::value_codec::decimal_at_engine_scale(&bytes) {
+                return Ok(Some(pooled_copy(&units.to_le_bytes())));
+            }
             return Ok(Some(pooled_copy(&bytes)));
         }
         // Compared at another width than the expression yields — an `int4`

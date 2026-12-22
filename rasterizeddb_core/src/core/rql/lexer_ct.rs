@@ -100,7 +100,7 @@ impl CreateTable {
                     self.type_modifiers
                         .iter()
                         .find(|m| !m.is_deleted && m.column.eq_ignore_ascii_case(&c.name))
-                        .map(|m| m.precision),
+                        .map(|m| (m.precision, m.scale)),
                 )
             })
             .map(|c| c.name.clone())
@@ -475,6 +475,10 @@ fn parse_create_table(qp: &QueryPurpose, rejection: &mut Option<String>) -> Opti
                 "JSON" | "JSONB"
             );
 
+            if let Some(reason) = crate::core::rql::type_modifier::array_element_refusal(&full_type) {
+                rejection.replace(reason);
+                return None;
+            }
             // `character(n)` and `character varying(n)`: the length is
             // recorded (`type_modifier::TextTypmod`), so every write is held
             // to it and a `character(n)` value is stored, compared and keyed

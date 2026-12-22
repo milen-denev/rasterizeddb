@@ -168,6 +168,21 @@ fn broker_object_exists(database: &Arc<Database>, key: &str) -> Option<bool> {
     }
 }
 
+/// What this session's role may do with the broker's topics and exchanges.
+#[cfg(feature = "broker")]
+pub(super) async fn broker_access(database: &Arc<Database>, state: &SessionState) -> Result<crate::core::broker::acl::Access, String> {
+    use crate::core::broker::acl::Access;
+    let me = state.principal.name.clone();
+    // A superuser is asked nothing, but is given the rows too:
+    // `BROKER SHOW GRANTS` lists them.
+    let mut access = if state.principal.may_administer() { Access::unrestricted(&me) } else { Access::new(&me, false) };
+    match privileges::load_shared(database, state.current_tx()).await {
+        Ok(rows) => access.set_rows(rows, None),
+        Err(e) => return Err(format!("permission denied: the privilege catalogue could not be read ({e})")),
+    }
+    Ok(access)
+}
+
 /// A `BROKER` statement run as this session's role (`broker::acl`): each
 /// topic and exchange it touches is checked, and what it creates is owned
 /// by the role, recorded before the statement's reply. The owner rows are
@@ -176,19 +191,12 @@ fn broker_object_exists(database: &Arc<Database>, key: &str) -> Option<bool> {
 /// to superusers.
 #[cfg(feature = "broker")]
 pub(super) async fn broker_statement(database: &Arc<Database>, state: &SessionState, sql: &str) -> Vec<u8> {
-    use crate::core::broker::acl::{self, Access};
+    use crate::core::broker::acl;
     let me = state.principal.name.clone();
-    // A superuser is asked nothing, but is given the rows too:
-    // `BROKER SHOW GRANTS` lists them.
-    let mut access = if state.principal.may_administer() { Access::unrestricted(&me) } else { Access::new(&me, false) };
-    match privileges::load_shared(database, state.current_tx()).await {
-        Ok(rows) => access.set_rows(rows, None),
-        Err(e) => {
-            return crate::core::introspect::failure(&format!(
-                "permission denied: the privilege catalogue could not be read ({e})"
-            ));
-        }
-    }
+    let mut access = match broker_access(database, state).await {
+        Ok(access) => access,
+        Err(e) => return crate::core::introspect::failure(&e),
+    };
     let (out, effects) = crate::core::broker::sql::execute_as(sql, &database.broker, &mut access);
     for (kind, name, created) in effects {
         if created {

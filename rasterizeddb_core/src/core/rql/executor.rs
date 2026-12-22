@@ -20194,6 +20194,9 @@ async fn retype_array(
     tx: TxId,
 ) -> Result<(), String> {
     use crate::core::rql::type_modifier::{self, TextTypmod};
+    if let Some(reason) = type_modifier::array_element_refusal(declared) {
+        return Err(reason);
+    }
     let wanted = type_modifier::parse_array_element(declared);
     let had = field.text_typmod().filter(|t| matches!(t, TextTypmod::Element(_)));
     if wanted == had {
@@ -20321,6 +20324,9 @@ async fn text_type_change(
     // supported yet. Recording it without converting them labelled arrays
     // the new type would refuse, and kept their old order.
     if field.db_type == DbType::ARRAY {
+        if let Some(reason) = type_modifier::array_element_refusal(declared) {
+            return Err(reason);
+        }
         let wanted = type_modifier::parse_array_element(declared);
         let had = field.text_typmod().filter(|t| matches!(t, TextTypmod::Element(_)));
         if wanted == had {
@@ -20504,7 +20510,7 @@ enum NumericForm {
 
 /// The form a `NUMERIC(precision, scale)` declaration stores its values in.
 fn numeric_form_declared(precision: u16, scale: u16) -> NumericForm {
-    if crate::core::rql::type_modifier::numeric_keeps_own_scale(Some(precision)) {
+    if crate::core::rql::type_modifier::numeric_keeps_own_scale(Some((precision, scale))) {
         NumericForm::Declared { precision: precision.into(), scale: scale.into() }
     } else {
         NumericForm::Scaled { precision: precision.into(), scale: scale.into() }
@@ -21900,7 +21906,7 @@ async fn execute_alter_table_action(
             // expression fails the statement rather than half of it.
             if let Some(expression) = default.as_deref() {
                 let own_scale = db_type == crate::core::db_type::DbType::DECIMAL
-                    && crate::core::rql::type_modifier::numeric_keeps_own_scale(modifier.map(|(precision, _)| precision));
+                    && crate::core::rql::type_modifier::numeric_keeps_own_scale(modifier);
                 if let Err(e) = crate::core::rql::column_default::validate(expression, &db_type, own_scale) {
                     return ddl_error(&e);
                 }
@@ -22152,7 +22158,7 @@ async fn execute_alter_table_action(
             // at its own scale, in a seventeen-byte slot; the database is
             // marked for it before the field record is written.
             let own_scale = db_type == crate::core::db_type::DbType::DECIMAL
-                && crate::core::rql::type_modifier::numeric_keeps_own_scale(new_modifier.as_ref().map(|m| m.precision));
+                && crate::core::rql::type_modifier::numeric_keeps_own_scale(new_modifier.as_ref().map(|m| (m.precision, m.scale)));
             #[cfg(test)]
             let own_scale = own_scale && !database.legacy_numeric_slot.load(std::sync::atomic::Ordering::Relaxed);
             if own_scale {

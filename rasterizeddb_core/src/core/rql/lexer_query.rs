@@ -2699,6 +2699,7 @@ fn parse_select_query(
                             next_virtual += 1;
                             computed_group_keys.push(crate::core::rql::aggregate::ComputedKey {
                                 write_order: field.write_order,
+                                wide: crate::core::rql::expr::output_is_wide(expr),
                                 expr: expr.clone(),
                                 schema: expr_reads(expr, schema),
                                 item: Some(position),
@@ -2755,6 +2756,7 @@ fn parse_select_query(
                         next_virtual += 1;
                         computed_group_keys.push(crate::core::rql::aggregate::ComputedKey {
                             write_order: field.write_order,
+                            wide: crate::core::rql::expr::output_is_wide(&parsed),
                             expr: parsed,
                             schema: key_schema,
                             item: matching,
@@ -2973,6 +2975,7 @@ fn parse_select_query(
             next_virtual += 1;
             computed_group_keys.push(crate::core::rql::aggregate::ComputedKey {
                 write_order: field.write_order,
+                wide: crate::core::rql::expr::output_is_wide(expr),
                 expr: expr.clone(),
                 schema: expr_reads(expr, schema),
                 item: Some(position),

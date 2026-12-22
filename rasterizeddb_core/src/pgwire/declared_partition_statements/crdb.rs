@@ -23,9 +23,9 @@
 //! file id once per table: a repeat is answered `IMPORT 0`. `PUBLISH TO`
 //! sends one message to a broker topic when the import has committed, as
 //! the session's user: a JSON object of the table, the file's id, hash and
-//! caller's block, and its rows. A commit is not undone by a message that
-//! could not be sent, so one may be missing after a failure; none is sent
-//! for an import that did not commit, or for a repeat.
+//! caller's block, and its rows. The message commits with the import
+//! (`broker_outbox`): a crash after the commit sends it at the next start,
+//! once; none is sent for an import that did not commit, or for a repeat.
 //!
 //! A column-only table gives and takes its row groups as they are stored;
 //! any other table goes through a column-only table of its own, made for the
@@ -901,9 +901,8 @@ async fn import(
         })
         .to_string();
         let send = format!("BROKER PUBLISH {} {} KEY {}", crate::auth::quote(topic), crate::auth::quote(&message), crate::auth::quote(table));
-        match state.transaction.as_mut() {
-            Some(block) => block.after_commit.push(send),
-            None => return Ok(Err(engine("no block to publish the import's message after".to_string()))),
+        if let Err(e) = crate::pgwire::broker_outbox::publish(database, state, &send).await {
+            return Ok(Err(refuse("42704", format!("PUBLISH TO {topic}: {e}"))));
         }
     }
     let _ = sha256;
