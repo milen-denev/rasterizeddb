@@ -293,9 +293,12 @@ async fn a_prepared_transaction_holds_its_locks_to_its_outcome() {
     ok(&db, &mut a, "SELECT pg_advisory_lock(7310081)").await;
     ok(&db, &mut a, "BEGIN").await;
     ok(&db, &mut a, "SELECT pg_advisory_xact_lock(7310081)").await;
+    // What the block set is undone with it: a policy may read it.
+    ok(&db, &mut a, "SELECT set_config('app.tenant', 'other', false)").await;
     let e = send(&db, &mut a, "PREPARE TRANSACTION 'g'").await.expect_err("both levels");
     assert!(e.contains("55000"), "{e}");
     assert!(a.state.transaction.is_none());
+    assert_eq!(cell(&db, &mut a, "SELECT coalesce(current_setting('app.tenant', true), '')").await, "");
     drop(a);
     assert!(free(&db, 7_310_081).await);
     drop(db);

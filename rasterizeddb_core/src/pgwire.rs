@@ -16635,6 +16635,7 @@ where
                 .map_err(|e| ("58030", format!("the transaction's advisory locks could not be kept for its outcome: {e}")))
         };
         if let Err((code, message)) = kept {
+            state.undo_block_settings(&t);
             database.block_ddl_abort(t.id).await;
             database.abort_transaction(t.id);
             t.owner.release();

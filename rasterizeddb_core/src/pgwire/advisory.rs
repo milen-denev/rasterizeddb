@@ -739,13 +739,19 @@ impl Arithmetic<'_> {
             self.rest = &self.rest[digits..];
             found
         };
-        // An integer cast changes nothing here.
+        // An integer cast changes nothing here, in its type's range.
         loop {
             self.blank();
             let Some(after) = self.rest.strip_prefix(b"::") else { return Some(value) };
             let name = after.iter().take_while(|b| b.is_ascii_alphanumeric() || **b == b'_').count();
             let cast = std::str::from_utf8(&after[..name]).ok()?.to_ascii_lowercase();
-            if !matches!(cast.as_str(), "bigint" | "int8" | "integer" | "int" | "int4" | "smallint" | "int2") {
+            let fits = match cast.as_str() {
+                "bigint" | "int8" => true,
+                "integer" | "int" | "int4" => i32::try_from(value).is_ok(),
+                "smallint" | "int2" => i16::try_from(value).is_ok(),
+                _ => false,
+            };
+            if !fits {
                 return None;
             }
             self.rest = &after[name..];
@@ -761,7 +767,9 @@ pub(crate) fn call(stmt: &str) -> Option<Result<Call, String>> {
         match args.as_slice() {
             [k] => number(k).map(|k| (false, k)).ok_or_else(|| format!("{name} needs a bigint key")),
             [a, b] => match (number(a), number(b)) {
-                (Some(a), Some(b)) => Ok((true, ((a as i64) << 32) | (b as u32 as i64))),
+                // Out of `integer`'s range it is no key: cut to 32 bits it
+                // was another one's.
+                (Some(a), Some(b)) if i32::try_from(a).is_ok() && i32::try_from(b).is_ok() => Ok((true, (a << 32) | (b as u32 as i64))),
                 _ => Err(format!("{name} needs two integer keys")),
             },
             _ => Err(format!("function {name} takes one bigint or two integer keys")),
@@ -1067,9 +1075,13 @@ mod tests {
         }
         assert_eq!(call("SELECT pg_advisory_lock(hashtext('migrations'))"), Some(Ok(Call::Lock { key: (false, 331260518), xact: false, wait: true })));
         assert_eq!(call("SELECT pg_try_advisory_lock(42, HASHTEXT('abc'::text))"), Some(Ok(Call::Lock { key: (true, (42 << 32) | (-785388649i32 as u32 as i64)), xact: false, wait: false })));
-        for bad in ["hashtext(1)", "hashtext('a' || 'b')", "hashtexts('a')", "1 +", "9223372036854775807 + 1", "1 / 0", "now()", "1 2", "'a'", "1::text"] {
+        for bad in ["hashtext(1)", "hashtext('a' || 'b')", "hashtexts('a')", "1 +", "9223372036854775807 + 1", "1 / 0", "now()", "1 2", "'a'", "1::text", "5000000000::int", "40000::int2", "5000000000, 1", "1, 2147483648"] {
             assert!(matches!(call(&format!("SELECT pg_advisory_lock({bad})")), Some(Err(_))), "{bad}");
         }
+        assert_eq!(
+            call("SELECT pg_advisory_lock(-2147483648, -1)"),
+            Some(Ok(Call::Lock { key: (true, ((i32::MIN as i64) << 32) | 0xffff_ffff), xact: false, wait: true }))
+        );
         assert_eq!(
             call("SELECT get_lock('1667824628', '0') AS \"GET_LOCK(?, ?)\""),
             Some(Ok(Call::Named { name: "1667824628".into(), timeout: 0.0 }))
