@@ -1064,6 +1064,7 @@ async fn an_analytics_tables_partitions_are_column_only_from_creation() {
     alike(&db, &mut s, "orr", &["oc"], &queries).await;
     let (all, only) = kinds_of(&db, "oc").await;
     assert!(all == only && all >= 4, "{all} partitions of oc, {only} of them column-only");
+    assert_eq!(one(&db, &mut s, "SELECT string_agg(DISTINCT storage, ',') FROM pg_rdb_columnar_partitions WHERE table_name = 'oc'").await, "column_only");
     // The rows were written into row groups by the loads themselves.
     let rows: i64 = one(&db, &mut s, "SELECT sum(rows_in_columns) FROM pg_rdb_columnar_partitions WHERE table_name = 'oc'").await.parse().unwrap();
     assert!(rows >= 120_000, "{rows} rows in row groups");

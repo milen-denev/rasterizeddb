@@ -12,6 +12,10 @@
 
 - A read takes its snapshot after it has locked the parent and listed the partitions, so a row it can see is in a partition it reads. `LOCK TABLE parent` locks the parent and all its partitions ([docs/declarative-partitioning.md](docs/declarative-partitioning.md)).
 
+### Columnar tables (preview)
+
+- `pg_rdb_columnar_partitions` and `SHOW PARTITIONS` say `column_only` in `storage` for a column-only table, where they said `columnar`.
+
 ### Message broker
 
 - **`BROKER PUBLISH` and `BROKER SEND` in a transaction send at its commit**, and not at all when it does not commit; a crash between the commit and the send does not lose or repeat the message. **This changes the default**: until now the message went out at the statement. `SET broker.publish_in_transaction = 'immediate'` keeps the old behaviour.

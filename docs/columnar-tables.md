@@ -241,8 +241,8 @@ For rows that change for a while and then stop, see [settling-tables.md](settlin
 
 Two things to know about `pg_rdb_columnar_partitions`:
 
-- `storage` is `row` or `columnar`, and says `columnar` for a column-only table too. To tell them
-  apart: `SELECT c.relname, a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam`.
+- `storage` is `row`, `columnar` or `column_only`. Before 1.2.10 it said `columnar` for a
+  column-only table too.
 - `total_bytes` counts the row files and leaves out the column files, as `pg_total_relation_size`
   does. The space on disk is `total_bytes + columnar_bytes`.
 

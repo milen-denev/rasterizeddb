@@ -800,7 +800,8 @@ pub(crate) fn columns_of(view: &str) -> Option<&'static [(&'static str, crate::c
 
 /// A relation as the views count it.
 struct Counted {
-    columnar: bool,
+    /// `row`, `columnar` or `column_only`.
+    storage: &'static str,
     groups: u64,
     rows: u64,
     /// Row versions past the last row group, dead ones too.
@@ -812,13 +813,13 @@ struct Counted {
 
 async fn counted(database: &Arc<Database>, name: &str) -> Result<Counted, String> {
     let (total_bytes, live, _) = crate::core::rql::catalog_views::relation_size(database, name).await?;
-    let mut out = Counted { columnar: false, groups: 0, rows: 0, outside: live.max(0) as u64, columnar_bytes: 0, total_bytes, columns: Vec::new() };
+    let mut out = Counted { storage: "row", groups: 0, rows: 0, outside: live.max(0) as u64, columnar_bytes: 0, total_bytes, columns: Vec::new() };
     #[cfg(feature = "columnar")]
     if let Some(crate::core::database::relation::Relation::Plain(table)) = database.relation(name)
         && table.schema.special.is_columnar()
     {
         let figures = crate::core::columnar::store::figures(&table).await.map_err(|e| e.to_string())?;
-        out.columnar = true;
+        out.storage = if table.schema.special.is_column_only() { "column_only" } else { "columnar" };
         out.groups = figures.groups;
         out.rows = figures.rows;
         out.outside = slots(database, name).await.saturating_sub(figures.frozen_slots);
@@ -983,7 +984,7 @@ pub(crate) async fn rows_of(
                     t(&partition),
                     from,
                     to,
-                    t(if c.columnar { "columnar" } else { "row" }),
+                    t(c.storage),
                     n(c.groups),
                     n(c.rows),
                     n(c.outside),
