@@ -1839,6 +1839,9 @@ struct NameScope {
 /// One bracket, or the statement around them all.
 struct NameLevel {
     scope: usize,
+    /// The scope it began with: that of the table an `INSERT` writes, which
+    /// the query it stores has no part in.
+    first: usize,
     outer: Option<usize>,
     /// A query is in it, so that its `FROM` is a clause and not a word of
     /// `EXTRACT(… FROM …)`.
@@ -1902,7 +1905,7 @@ pub(crate) fn replace_relation_references(sql: &str, from: &str, to: &str) -> St
     let next = |at: usize| bytes[at..].iter().position(|b| !b.is_ascii_whitespace()).map(|n| (bytes[at + n], at + n));
 
     let mut scopes = vec![NameScope::default()];
-    let mut levels = vec![NameLevel { scope: 0, outer: None, query: true, in_from: false, reading: Reading::Other }];
+    let mut levels = vec![NameLevel { scope: 0, first: 0, outer: None, query: true, in_from: false, reading: Reading::Other }];
     // Where the name is: a relation, or a qualifier read in a scope, which is
     // asked once all of them are known.
     let mut found: Vec<(usize, Option<usize>)> = Vec::new();
@@ -1962,7 +1965,7 @@ pub(crate) fn replace_relation_references(sql: &str, from: &str, to: &str) -> St
                         level.scope
                     };
                     let reading = if in_from { Reading::Relation { target: false } } else { Reading::Other };
-                    levels.push(NameLevel { scope, outer, query, in_from, reading });
+                    levels.push(NameLevel { scope, first: scope, outer, query, in_from, reading });
                 }
                 b')' => {
                     level.settle(&mut scopes);
@@ -1998,7 +2001,8 @@ pub(crate) fn replace_relation_references(sql: &str, from: &str, to: &str) -> St
         (before, last, token) = (last, word, b'a');
         match level.reading {
             Reading::Relation { .. } if matches!(keyword, "ONLY" | "LATERAL") => continue,
-            Reading::Relation { target } if !ENDS_ITEM.contains(&keyword) => {
+            // (Some of those words may name a table: `set` does.)
+            Reading::Relation { target } if is_name || !ENDS_ITEM.contains(&keyword) => {
                 if !qualifies {
                     let called = next(i).is_some_and(|(b, _)| b == b'(');
                     level.reading = Reading::Alias(if !is_name {
@@ -2056,9 +2060,19 @@ pub(crate) fn replace_relation_references(sql: &str, from: &str, to: &str) -> St
                 level.in_from = false;
                 level.reading = Reading::Relation { target: true };
             }
+            // Behind `INSERT INTO k SELECT … FROM k` these are the written
+            // table's again.
+            "RETURNING" => {
+                level.in_from = false;
+                level.scope = level.first;
+            }
+            "CONFLICT" if previous == "ON" && scopes[level.first].hidden => {
+                level.in_from = false;
+                level.scope = level.first;
+            }
             "ORDINALITY" if previous == "WITH" => level.reading = Reading::Alias(Named::Other),
             "WHERE" | "GROUP" | "HAVING" | "ORDER" | "LIMIT" | "OFFSET" | "FETCH" | "FOR" | "UNION" | "INTERSECT" | "EXCEPT" | "WINDOW"
-            | "QUALIFY" | "RETURNING" | "SET" | "VALUES" => level.in_from = false,
+            | "QUALIFY" | "SET" | "VALUES" => level.in_from = false,
             _ => {}
         }
     }
@@ -3994,6 +4008,11 @@ mod tests {
             ("UPDATE h SET a = k.a FROM k WHERE h.i = k.i", "UPDATE h SET a = __t.a FROM __t WHERE h.i = __t.i"),
             ("INSERT INTO h (i, k) SELECT i, k FROM k", "INSERT INTO h (i, k) SELECT i, k FROM __t"),
             ("INSERT INTO k SELECT k.i FROM k", "INSERT INTO k SELECT __t.i FROM __t"),
+            ("INSERT INTO k SELECT k.i FROM k RETURNING k.a", "INSERT INTO k SELECT __t.i FROM __t RETURNING k.a"),
+            (
+                "INSERT INTO k (i, a) SELECT k.i, k.a FROM k WHERE k.i > 1 ON CONFLICT (i) DO UPDATE SET a = k.a + excluded.a",
+                "INSERT INTO k (i, a) SELECT __t.i, __t.a FROM __t WHERE __t.i > 1 ON CONFLICT (i) DO UPDATE SET a = k.a + excluded.a",
+            ),
             (
                 "MERGE INTO h USING k ON h.i = k.i WHEN MATCHED THEN UPDATE SET a = k.a",
                 "MERGE INTO h USING __t ON h.i = __t.i WHEN MATCHED THEN UPDATE SET a = __t.a",
@@ -4002,6 +4021,9 @@ mod tests {
         ] {
             assert_eq!(replace_relation_references(sql, "k", "__t"), out, "{sql}");
         }
+        // A name that is a word of the language, but may be a table's.
+        let sql = "SELECT set.a FROM set WHERE set.a = 1";
+        assert_eq!(replace_relation_references(sql, "set", "__t"), "SELECT __t.a FROM __t WHERE __t.a = 1");
     }
 
     /// The statement temporaries' prefix is refused for any other table,
