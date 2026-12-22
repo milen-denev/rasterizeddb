@@ -2049,6 +2049,9 @@ async fn shard_admin(database: &Arc<Database>, admin: &ShardAdmin) -> Result<Str
                 None => return Err(format!("relation \"{table}\" does not exist")),
             }
             crate::core::shard::reference::set(&database.name, table, on)?;
+            // How statements on it route has changed, as after DDL: a
+            // gateway classifies them again.
+            database.schema_generation.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
             Ok(format!(
                 "{table} {} on this shard",
                 if on { "is a reference table (send this to every shard, and copy its rows)" } else { "is no longer a reference table" }

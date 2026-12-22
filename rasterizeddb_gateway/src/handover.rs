@@ -36,6 +36,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
+pub use rastcp::handover::{manager_allows, notify_main_pid};
+use rastcp::handover::{read_line, send_line};
 use rustix::net::{RecvAncillaryBuffer, RecvAncillaryMessage, RecvFlags, SendAncillaryBuffer, SendAncillaryMessage, SendFlags, recvmsg, sendmsg};
 
 /// The environment variable naming the socket a new process is handed its
@@ -48,28 +50,6 @@ const MAX_STATE: usize = 64 << 20;
 
 fn other(e: impl std::fmt::Display) -> String {
     e.to_string()
-}
-
-fn send_line(s: &mut UnixStream, line: &str) -> Result<(), String> {
-    // One write: `receive` takes what one recvmsg returns, and a newline
-    // written apart would be read as the (empty) next line.
-    s.write_all(format!("{line}\n").as_bytes()).map_err(|e| format!("the handover socket: {e}"))
-}
-
-/// One line, read a byte at a time: nothing past its end is taken, so a
-/// descriptor sent with the next message is still there to receive.
-fn read_line(s: &mut impl Read) -> Result<String, String> {
-    let mut out = Vec::new();
-    let mut b = [0u8; 1];
-    loop {
-        match s.read(&mut b) {
-            Ok(0) => return Err("the other process closed the handover socket".into()),
-            Ok(_) if b[0] == b'\n' => return String::from_utf8(out).map_err(other),
-            Ok(_) if out.len() > 4096 => return Err("an overlong line on the handover socket".into()),
-            Ok(_) => out.push(b[0]),
-            Err(e) => return Err(format!("the handover socket: {e}")),
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -230,41 +210,6 @@ fn socket_dir() -> Result<PathBuf, String> {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::DirBuilder::new().mode(0o700).create(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     Ok(dir)
-}
-
-/// Whether a handover can be told to the service manager: under systemd a
-/// service whose main process ends is stopped, new process and all, unless
-/// it was told of the new main process first, which needs the unit's
-/// `NotifyAccess=`. Not under a service manager there is nobody to tell.
-pub fn manager_allows() -> Result<(), String> {
-    if std::env::var_os("INVOCATION_ID").is_some() && std::env::var_os("NOTIFY_SOCKET").is_none() {
-        return Err("this service's unit does not set NotifyAccess=main, so systemd could not be told of the new process".into());
-    }
-    Ok(())
-}
-
-/// Tells the service manager the service's main process is now `pid`.
-pub fn notify_main_pid(pid: u32) -> Result<(), String> {
-    let Some(path) = std::env::var_os("NOTIFY_SOCKET") else { return Ok(()) };
-    let socket = std::os::unix::net::UnixDatagram::unbound().map_err(other)?;
-    let message = format!("MAINPID={pid}\nREADY=1\n");
-    let bytes = path.as_encoded_bytes();
-    let sent = if let Some(name) = bytes.strip_prefix(b"@") {
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::linux::net::SocketAddrExt;
-            let addr = std::os::unix::net::SocketAddr::from_abstract_name(name).map_err(other)?;
-            socket.send_to_addr(message.as_bytes(), &addr)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = name;
-            Err(std::io::Error::other("an abstract notify socket off Linux"))
-        }
-    } else {
-        socket.send_to(message.as_bytes(), Path::new(&path))
-    };
-    sent.map(|_| ()).map_err(|e| format!("telling the service manager of process {pid}: {e}"))
 }
 
 /// The exchange up to the new process's first request after it has the

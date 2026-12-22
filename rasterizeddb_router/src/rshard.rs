@@ -48,6 +48,9 @@
 //! | 0x14 | Compression | codec u8 (1 zstd), level i32, min_bytes u32: frames from now on may be [`compressed_frame`]s. Asked again on a live connection, the new level and threshold replace the old; `min_bytes` = [`COMPRESSION_OFF`] turns compression off (a shard that predates it keeps a threshold no frame reaches, which is the same). Either side reads both kinds of frame at any time |
 //! | 0x13 | Coordinate | session u64, map_epoch u64, partials list(bytes), bytes (one simple Query) |
 //! | 0x0B | Native | session u64, map_epoch u64, bytes (one native-protocol request, in the native session opened as `session`) |
+//! | 0x1A | Pg, checked | as 0x05, refused with [`SCHEMA_MOVED`] before effect when the schema is not the one the session pinned (PinSchema). Sent only on a session that has pinned one |
+//! | 0x1B | Pg, routed and checked | as 0x15 and 0x1A |
+//! | 0x1C | PinSchema | session u64 |
 //! | 0x18 | NativeOpen | session u64, database str, role str, pinned u8, multiplexed u8 |
 //!
 //! | kind | response | body |
@@ -62,6 +65,7 @@
 //! | 0x88 | PartReply | session u64, map_epoch u64, more u8, status u8, head bytes, rows list(sort_key bytes, row bytes), tail bytes |
 //! | 0x89 | Done | none |
 //! | 0x8A | NativeReply | map_epoch u64, in_block u8 (the session holds an open transaction block), bytes (the native-protocol response) |
+//! | 0x8E | Schema | version u64 |
 //! | 0xFF | Refused | sqlstate [5], before_effect u8, map_epoch u64, message str |
 //!
 //! # Semantics
@@ -103,6 +107,16 @@
 //!   the gateway knows which it sent. A chunk never splits a backend
 //!   message: every PgReply's bytes are whole messages. A refusal before anything ran is
 //!   `Refused` with `before_effect = 1`: safe to retry elsewhere.
+//! - **PinSchema** pins the session to its database's schema as it is now
+//!   and answers that schema's version ([`Response::Schema`]): a number that
+//!   changes with every table created, changed, renamed or dropped there and
+//!   never comes back. From then on a checked Pg, an ExecPart or a Coordinate
+//!   on the session is refused with [`SCHEMA_MOVED`], before effect, once the
+//!   schema has moved. So a gateway that classified its route templates
+//!   after it learned the version knows, with no question per statement,
+//!   that none runs by a template from before a change. A shard that
+//!   predates it refuses the request ([`PROTOCOL`]), and is sent unchecked
+//!   requests; a gateway that predates it never pins, and is never refused.
 //! - **CloseSession** ends a virtual session; any open transaction rolls
 //!   back. A session whose mux connection is lost is closed by the shard
 //!   too (a lease on the connection, R6).
@@ -160,6 +174,10 @@ pub const HELLO_FIRST: [u8; 5] = *b"08P02";
 /// SQLSTATE: the shard is stopping and takes no new request, refused
 /// before effect: the request is safe to send again once the shard is back.
 pub const STOPPING: [u8; 5] = *b"57P01";
+/// SQLSTATE: the database's schema is not the one the session was pinned to
+/// ([`Request::PinSchema`]), refused before effect: pin again, classify the
+/// statement again, resend.
+pub const SCHEMA_MOVED: [u8; 5] = *b"RDB04";
 /// SQLSTATE: a protocol violation.
 pub const PROTOCOL: [u8; 5] = *b"08P01";
 
@@ -236,7 +254,12 @@ pub enum Request {
     },
     /// `routed`: sent by a route template that names this shard (kind
     /// 0x15), so nothing here is a keyless statement to coordinate.
-    Pg { session: u64, map_epoch: u64, bytes: Vec<u8>, routed: bool },
+    /// `checked`: refused with [`SCHEMA_MOVED`] unless the schema is still
+    /// the one the session pinned (kinds 0x1A and 0x1B).
+    Pg { session: u64, map_epoch: u64, bytes: Vec<u8>, routed: bool, checked: bool },
+    /// Pins `session` to its database's schema as it is now, answered with
+    /// its version by [`Response::Schema`].
+    PinSchema { session: u64 },
     Continue { session: u64 },
     CloseSession { session: u64 },
     /// Puts `session` back as it was when opened, so the gateway can hand
@@ -363,6 +386,8 @@ pub enum Response {
     /// as (sender's backend pid, channel, payload). `lost`: notes after
     /// `since` that the shard's bounded outbox no longer holds.
     Notifications { next: u64, lost: bool, notes: Vec<(i32, String, String)> },
+    /// Answers `PinSchema`: the version of the schema now pinned.
+    Schema { version: u64 },
 }
 
 /// What SCRAM-SHA-256 needs to verify a role's proof (G9).
@@ -655,8 +680,8 @@ impl Request {
             Request::MapFetch => 0x02,
             Request::AuthFetch { .. } => 0x03,
             Request::OpenSession { .. } => 0x04,
-            Request::Pg { routed: false, .. } => 0x05,
-            Request::Pg { routed: true, .. } => 0x15,
+            Request::Pg { routed, checked, .. } => pg_kind(*routed, *checked),
+            Request::PinSchema { .. } => 0x1C,
             Request::Continue { .. } => 0x06,
             Request::CloseSession { .. } => 0x07,
             Request::ResetSession { .. } => 0x17,
@@ -700,7 +725,10 @@ impl Request {
             Request::Pg { session, map_epoch, bytes, .. } => {
                 w.u64(*session).u64(*map_epoch).bytes(bytes);
             }
-            Request::Continue { session } | Request::CloseSession { session } | Request::ResetSession { session } => {
+            Request::Continue { session }
+            | Request::CloseSession { session }
+            | Request::ResetSession { session }
+            | Request::PinSchema { session } => {
                 w.u64(*session);
             }
             Request::Classify { database, schema_epoch, source, text } => {
@@ -764,7 +792,7 @@ impl Request {
     pub fn encode_pg_as(out: &mut Vec<u8>, routed: bool, session: u64, map_epoch: u64, bytes: &[u8]) {
         out.clear();
         out.reserve(PG_HEAD + bytes.len());
-        Self::begin_pg(out, routed, session, map_epoch);
+        Self::begin_pg(out, routed, false, session, map_epoch);
         out.extend_from_slice(bytes);
         Self::finish_pg(out);
     }
@@ -773,11 +801,11 @@ impl Request {
     /// the frontend messages straight after it, then calls
     /// [`Self::finish_pg`]. For a request put together from several pieces,
     /// which are then copied once.
-    pub fn begin_pg(out: &mut Vec<u8>, routed: bool, session: u64, map_epoch: u64) {
+    pub fn begin_pg(out: &mut Vec<u8>, routed: bool, checked: bool, session: u64, map_epoch: u64) {
         out.clear();
         out.extend_from_slice(&MAGIC);
         out.push(VERSION);
-        out.push(if routed { 0x15 } else { 0x05 });
+        out.push(pg_kind(routed, checked));
         out.extend_from_slice(&session.to_le_bytes());
         out.extend_from_slice(&map_epoch.to_le_bytes());
         out.extend_from_slice(&0u32.to_le_bytes());
@@ -814,7 +842,11 @@ impl Request {
                 }
                 Request::OpenSession { session, database, role, params, gateway: r.str()?, pinned: r.bool()? }
             }
-            k @ (0x05 | 0x15) => Request::Pg { session: r.u64()?, map_epoch: r.u64()?, bytes: r.bytes()?.to_vec(), routed: k == 0x15 },
+            k @ (0x05 | 0x15 | 0x1A | 0x1B) => {
+                let (routed, checked) = pg_flags(k).expect("a Pg kind");
+                Request::Pg { session: r.u64()?, map_epoch: r.u64()?, bytes: r.bytes()?.to_vec(), routed, checked }
+            }
+            0x1C => Request::PinSchema { session: r.u64()? },
             0x06 => Request::Continue { session: r.u64()? },
             0x07 => Request::CloseSession { session: r.u64()? },
             0x17 => Request::ResetSession { session: r.u64()? },
@@ -867,24 +899,23 @@ impl Request {
     /// [`Request::Pg`]'s messages stay in the memory they arrived in, where
     /// `decode` copies them.
     pub fn decode_owned(mut bytes: Vec<u8>) -> Result<Request, String> {
-        let pg = bytes.len() >= PG_HEAD && bytes[..2] == MAGIC && bytes[2] == VERSION && matches!(bytes[3], 0x05 | 0x15);
-        if !pg {
+        let pg = if bytes.len() >= PG_HEAD && bytes[..2] == MAGIC && bytes[2] == VERSION { pg_flags(bytes[3]) } else { None };
+        let Some((routed, checked)) = pg else {
             return Self::decode(&bytes);
-        }
+        };
         let mut r = Reader::new(&bytes[4..PG_HEAD]);
         let (session, map_epoch, len) = (r.u64()?, r.u64()?, r.u32()? as usize);
         if len > MAX_FIELD || bytes.len() - PG_HEAD != len {
             return Self::decode(&bytes);
         }
-        let routed = bytes[3] == 0x15;
         bytes.drain(..PG_HEAD);
-        Ok(Request::Pg { session, map_epoch, bytes, routed })
+        Ok(Request::Pg { session, map_epoch, bytes, routed, checked })
     }
 
     /// The session and the size of the messages of an encoded
     /// [`Request::Pg`] that is large enough to ask room for first.
     pub fn to_reserve(encoded: &[u8]) -> Option<Request> {
-        if encoded.len() < RESERVE_FROM || !matches!(encoded.get(3), Some(0x05 | 0x15)) {
+        if encoded.len() < RESERVE_FROM || encoded.get(3).and_then(|k| pg_flags(*k)).is_none() {
             return None;
         }
         let session = u64::from_le_bytes(encoded.get(4..12)?.try_into().ok()?);
@@ -895,6 +926,28 @@ impl Request {
 /// The bytes of a [`Request::Pg`] before its frontend messages: magic,
 /// version, kind, session, map epoch and the messages' length.
 const PG_HEAD: usize = 2 + 1 + 1 + 8 + 8 + 4;
+
+/// The kind byte of a [`Request::Pg`].
+const fn pg_kind(routed: bool, checked: bool) -> u8 {
+    match (routed, checked) {
+        (false, false) => 0x05,
+        (true, false) => 0x15,
+        (false, true) => 0x1A,
+        (true, true) => 0x1B,
+    }
+}
+
+/// `(routed, checked)` of a [`Request::Pg`]'s kind byte; `None` for any
+/// other request's.
+const fn pg_flags(kind: u8) -> Option<(bool, bool)> {
+    match kind {
+        0x05 => Some((false, false)),
+        0x15 => Some((true, false)),
+        0x1A => Some((false, true)),
+        0x1B => Some((true, true)),
+        _ => None,
+    }
+}
 
 impl Response {
     pub fn kind(&self) -> u8 {
@@ -913,6 +966,7 @@ impl Response {
             Response::Decided { .. } => 0x8B,
             Response::Waits { .. } => 0x8C,
             Response::Notifications { .. } => 0x8D,
+            Response::Schema { .. } => 0x8E,
         }
     }
 
@@ -986,6 +1040,9 @@ impl Response {
                 for (pid, channel, payload) in notes {
                     w.u32(*pid as u32).str(channel).str(payload);
                 }
+            }
+            Response::Schema { version } => {
+                w.u64(*version);
             }
             Response::Refused(r) => {
                 w.raw(&r.sqlstate).u8(r.before_effect as u8).u64(r.map_epoch).str(&r.message);
@@ -1081,6 +1138,7 @@ impl Response {
                 }
                 Response::Notifications { next, lost, notes }
             }
+            0x8E => Response::Schema { version: r.u64()? },
             0xFF => Response::Refused(Refusal {
                 sqlstate: r.array()?,
                 before_effect: r.bool()?,
@@ -1150,14 +1208,14 @@ mod compression_tests {
     #[test]
     fn a_routed_pg_request_and_one_built_in_pieces_round_trip() {
         for routed in [false, true] {
-            let r = Request::Pg { session: 7, map_epoch: 3, bytes: b"Q\0\0\0\x05\0".to_vec(), routed };
+            let r = Request::Pg { session: 7, map_epoch: 3, bytes: b"Q\0\0\0\x05\0".to_vec(), routed, checked: false };
             assert_eq!(Request::decode(&r.encode()).unwrap(), r);
             let mut whole = Vec::new();
             Request::encode_pg_as(&mut whole, routed, 7, 3, b"Q\0\0\0\x05\0");
             assert_eq!(whole, r.encode());
             // Built in pieces: the same bytes, the length written last.
             let mut pieces = vec![0xFF; 3];
-            Request::begin_pg(&mut pieces, routed, 7, 3);
+            Request::begin_pg(&mut pieces, routed, false, 7, 3);
             pieces.extend_from_slice(b"Q\0\0");
             pieces.extend_from_slice(b"\0\x05\0");
             Request::finish_pg(&mut pieces);
@@ -1165,12 +1223,12 @@ mod compression_tests {
         }
         let mut plain = Vec::new();
         Request::encode_pg(&mut plain, 1, 2, b"");
-        assert_eq!(Request::decode(&plain).unwrap(), Request::Pg { session: 1, map_epoch: 2, bytes: Vec::new(), routed: false });
+        assert_eq!(Request::decode(&plain).unwrap(), Request::Pg { session: 1, map_epoch: 2, bytes: Vec::new(), routed: false, checked: false });
     }
 
     #[test]
     fn a_request_read_in_its_own_memory_is_the_same_request() {
-        let pg = |routed| Request::Pg { session: 7, map_epoch: 3, bytes: b"Q\0\0\0\x05\0".to_vec(), routed };
+        let pg = |routed| Request::Pg { session: 7, map_epoch: 3, bytes: b"Q\0\0\0\x05\0".to_vec(), routed, checked: false };
         for r in [pg(false), pg(true), Request::MapFetch, Request::Reserve { session: 9, bytes: 50 << 20 }] {
             assert_eq!(Request::decode_owned(r.encode()).unwrap(), r);
             assert_eq!(Request::decode(&r.encode()).unwrap(), r);
@@ -1185,6 +1243,25 @@ mod compression_tests {
         Request::encode_pg_as(&mut large, true, 7, 3, &vec![0; RESERVE_FROM]);
         assert_eq!(Request::to_reserve(&large), Some(Request::Reserve { session: 7, bytes: RESERVE_FROM as u64 }));
         assert_eq!(Request::to_reserve(&pg(true).encode()), None);
+    }
+
+    #[test]
+    fn a_checked_pg_request_and_the_schema_pin_round_trip() {
+        for routed in [false, true] {
+            let r = Request::Pg { session: 7, map_epoch: 3, bytes: vec![9; RESERVE_FROM], routed, checked: true };
+            let mut built = Vec::new();
+            Request::begin_pg(&mut built, routed, true, 7, 3);
+            built.extend_from_slice(&vec![9; RESERVE_FROM]);
+            Request::finish_pg(&mut built);
+            assert_eq!(built, r.encode());
+            assert_eq!(Request::to_reserve(&built), Some(Request::Reserve { session: 7, bytes: RESERVE_FROM as u64 }));
+            assert_eq!(Request::decode(&built).unwrap(), r);
+            assert_eq!(Request::decode_owned(built).unwrap(), r);
+        }
+        let pin = Request::PinSchema { session: 12 };
+        assert_eq!(Request::decode(&pin.encode()).unwrap(), pin);
+        let schema = Response::Schema { version: u64::MAX - 1 };
+        assert_eq!(Response::decode(&schema.encode()).unwrap(), schema);
     }
 
     #[test]

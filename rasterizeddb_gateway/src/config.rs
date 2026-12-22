@@ -89,6 +89,10 @@ pub struct Config {
     /// shard (B4.5) rather than refused.
     pub gather: bool,
     pub template_cache_per_core: usize,
+    /// Statements routed by a template are refused by a shard whose schema
+    /// has moved since, and routed again ([`crate::schema`]). On; off is
+    /// what gateways did before 1.2.10.
+    pub schema_check: bool,
     pub template_cache_shared: usize,
     pub auth_cache_secs: u64,
     pub admin: Option<SocketAddr>,
@@ -222,6 +226,7 @@ impl Default for Config {
             gather_max_bytes: 256 << 20,
             broadcast_max_bytes: 16 << 20,
             template_cache_per_core: 4096,
+            schema_check: true,
             template_cache_shared: 65_536,
             auth_cache_secs: 60,
             admin: None,
@@ -408,6 +413,13 @@ impl Config {
             "gather_max_bytes" => self.gather_max_bytes = num(v)? as usize,
             "broadcast_max_bytes" => self.broadcast_max_bytes = num(v)? as usize,
             "template_cache_per_core" => self.template_cache_per_core = num(v)?.max(16) as usize,
+            "schema_check" => {
+                self.schema_check = match v.to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => true,
+                    "off" | "false" | "0" => false,
+                    _ => return Err(format!("schema_check is on or off, not {v:?}")),
+                }
+            }
             "template_cache_shared" => self.template_cache_shared = num(v)?.max(16) as usize,
             "auth_cache_secs" => self.auth_cache_secs = num(v)?,
             "admin" => self.admin = opt(v).map(|a| a.parse()).transpose().map_err(|_| "not host:port")?,

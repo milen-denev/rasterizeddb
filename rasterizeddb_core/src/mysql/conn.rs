@@ -858,6 +858,9 @@ impl Session {
     async fn command_loop(&mut self) -> io::Result<()> {
         let mut stopping = self.shared.stopping.subscribe();
         loop {
+            // A stop leaves an open transaction its time (`MyServer::drain`).
+            let in_block = self.bridge.as_ref().is_some_and(|b| b.in_block());
+            let close_at = if in_block { super::CLOSING_ALL } else { super::CLOSING };
             let registered = self.registered.clone();
             let packet = tokio::select! {
                 p = self.io.read() => match p {
@@ -866,7 +869,7 @@ impl Session {
                     Err(e) => return Err(e),
                 },
                 _ = registered.kill.notified() => return Ok(()),
-                _ = stopping.wait_for(|s| *s) => return Ok(()),
+                _ = stopping.wait_for(|s| *s >= close_at) => return Ok(()),
             };
             let Some(&command) = packet.first() else {
                 continue;

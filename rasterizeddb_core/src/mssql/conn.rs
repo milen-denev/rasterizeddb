@@ -1275,13 +1275,16 @@ impl Session {
     async fn request_loop(&mut self) -> io::Result<()> {
         let mut stopping = self.shared.stopping.subscribe();
         loop {
+            // A stop leaves an open transaction its time (`MsServer::drain`).
+            let in_block = self.bridge.as_ref().is_some_and(|b| b.in_block());
+            let close_at = if in_block { super::CLOSING_ALL } else { super::CLOSING };
             let message = tokio::select! {
                 m = self.wire.read() => match m {
                     Ok(m) => m,
                     Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(()),
                     Err(e) => return Err(e),
                 },
-                _ = stopping.wait_for(|s| *s) => return Ok(()),
+                _ = stopping.wait_for(|s| *s >= close_at) => return Ok(()),
             };
             self.last_done = None;
             if message.status & (tds::ST_RESET_CONNECTION | tds::ST_RESET_CONNECTION_SKIP_TRAN) != 0

@@ -19,6 +19,9 @@ TimeoutStopSec=120
 Restart=on-failure
 RestartSec=5
 LimitNOFILE=1048576
+# An update without a refused connection (SIGUSR2, docs/zero-downtime.md):
+# the server names the new process as the service's.
+NotifyAccess=main
 
 NoNewPrivileges=yes
 ProtectSystem=strict

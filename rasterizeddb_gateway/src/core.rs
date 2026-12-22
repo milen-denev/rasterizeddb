@@ -16,7 +16,8 @@ use rasterizeddb_router::shard_map::ShardMap;
 
 use crate::config::ShardTrust;
 use crate::counters::Counters;
-use crate::state::{Shared, TemplateEntry};
+use crate::route::Route;
+use crate::state::Shared;
 
 /// Why a call to a shard failed.
 #[derive(Debug)]
@@ -64,6 +65,9 @@ pub struct Link {
     /// The shard on this connection knows [`Request::Reserve`], as far as is
     /// known.
     reserves: Cell<bool>,
+    /// The shard on this connection knows [`Request::PinSchema`], as far as
+    /// is known.
+    pub pins: Cell<bool>,
 }
 
 impl Link {
@@ -327,6 +331,7 @@ impl Link {
     async fn hello(&self, core: &Core) -> Result<(), CallError> {
         self.connection.set(self.connection.get() + 1);
         self.reserves.set(true);
+        self.pins.set(true);
         let map = core.map();
         let req = Request::Hello {
             cluster_id: map.cluster_id(),
@@ -418,18 +423,18 @@ fn stale(route: &Option<IdleRoute>) -> bool {
 /// A core's route-template cache: `database → shapes / parse texts`.
 #[derive(Default)]
 pub struct CoreTemplates {
-    by_db: HashMap<String, (HashMap<String, TemplateEntry>, HashMap<String, TemplateEntry>)>,
+    by_db: HashMap<String, (HashMap<String, Rc<Route>>, HashMap<String, Rc<Route>>)>,
     count: usize,
 }
 
 impl CoreTemplates {
-    pub fn get(&self, database: &str, parse: bool, text: &str, min_epoch: u64) -> Option<&TemplateEntry> {
+    pub fn get(&self, database: &str, parse: bool, text: &str, min_epoch: u64, generation: u64) -> Option<&Rc<Route>> {
         let (s, p) = self.by_db.get(database)?;
         let e = if parse { p.get(text) } else { s.get(text) }?;
-        (e.schema_epoch >= min_epoch).then_some(e)
+        (e.schema_epoch >= min_epoch && e.generation == generation).then_some(e)
     }
 
-    pub fn put(&mut self, cap: usize, database: &str, parse: bool, text: &str, e: TemplateEntry) {
+    pub fn put(&mut self, cap: usize, database: &str, parse: bool, text: &str, e: Rc<Route>) {
         if self.count >= cap {
             self.by_db.clear();
             self.count = 0;
@@ -652,6 +657,7 @@ impl Core {
             schema_epoch: Cell::new(0),
             connection: Cell::new(0),
             reserves: Cell::new(true),
+            pins: Cell::new(true),
         });
         self.links.borrow_mut().insert(shard, link.clone());
         Ok(link)

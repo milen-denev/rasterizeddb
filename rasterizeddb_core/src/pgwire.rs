@@ -594,7 +594,7 @@ pub async fn start_pgwire_on(
     let tcp = match listen.tcp {
         Some((addr, port)) => {
             LISTEN_PORT.store(port, Ordering::Relaxed);
-            Some(TcpListener::bind(format!("{}:{}", addr, port)).await?)
+            Some(rastcp::bind::tcp(&format!("{}:{}", addr, port)).await?)
         }
         None => None,
     };
@@ -923,6 +923,7 @@ async fn serve_pgwire(
     let mut failed_accepts: u64 = 0;
     let mut last_capacity_warning: Option<tokio::time::Instant> = None;
 
+    crate::handover::listener_ready();
     loop {
         #[cfg(unix)]
         let accepted = tokio::select! {
@@ -1252,7 +1253,7 @@ async fn drain_pgwire_connections(active: &AtomicUsize, sessions: &SessionsEnd) 
 
     log::info!("pgwire server stopping, draining {} session(s)", remaining);
 
-    let deadline = tokio::time::Instant::now() + DRAIN_GRACE;
+    let deadline = tokio::time::Instant::now() + crate::shutdown::drain_grace(DRAIN_GRACE);
 
     loop {
         // Idle sessions outside a block have nothing to finish: ended at

@@ -73,6 +73,8 @@ pub(crate) struct VSession {
     pub parsed: HashMap<String, u64>,
     /// What a CancelRequest is sent with.
     pub backend_key: u64,
+    /// The schema the shard refuses its checked requests by.
+    pub pin: Option<crate::schema::Pin>,
 }
 
 /// A prepared statement as the client defined it.
@@ -87,7 +89,7 @@ pub(crate) struct Stmt {
 
 /// A statement's route template and what it was valid under.
 struct StmtRoute {
-    template: RouteTemplate,
+    route: Rc<route::Route>,
     schema_epoch: u64,
     /// [`Core::refuted`] when it was taken: a template a shard refuted
     /// since is looked up again.
@@ -282,6 +284,16 @@ pub struct Session {
     /// a shard refuted its template (`refuted_before_effect`): a second
     /// refusal is the client's to see, never another round.
     pub(crate) stale_retried: bool,
+    /// The schemas of this session's database, as the shards last told.
+    pub(crate) schema: std::sync::Arc<crate::schema::DbSchema>,
+    /// The templates the statement being run was routed by.
+    pub(crate) decisions: Vec<crate::schema::Decision>,
+    /// The statement was not run because a schema had moved: it is routed
+    /// again ([`Session::schema_round`]).
+    pub(crate) schema_moved: bool,
+    /// ...because this shard reads it another way than the home shard.
+    pub(crate) schema_differs: Option<u32>,
+    pub(crate) schema_rounds: u32,
     /// Who this session is, for an observer (`hooks::Observer`).
     pub client: crate::hooks::ClientInfo,
     /// Bytes written to the client so far, and the first error's SQLSTATE
@@ -416,6 +428,7 @@ pub(crate) fn local_of(text: &str) -> Local {
 impl Session {
     pub fn new(core: Rc<Core>, login: Login) -> Session {
         let unrouted = core.shared.cfg.unrouted;
+        let schema = core.shared.schemas.of(&login.database);
         Session {
             core,
             login,
@@ -451,6 +464,11 @@ impl Session {
             pending_gather: None,
             pending_broadcast: None,
             stale_retried: false,
+            schema,
+            decisions: Vec::new(),
+            schema_moved: false,
+            schema_differs: None,
+            schema_rounds: 0,
             client: crate::hooks::ClientInfo {
                 session: 0,
                 database: String::new(),
@@ -538,6 +556,12 @@ impl Session {
         // repeated on each statement that reaches that shard.
         if sqlstate.as_bytes() == rshard::SESSION_GONE && self.txn.status == b'I' {
             self.vs.clear();
+        }
+        // Not an answer yet: the statement did nothing and is routed again
+        // (`schema_round`).
+        if sqlstate.as_bytes() == rshard::SCHEMA_MOVED {
+            self.schema_moved = true;
+            return;
         }
         pg::error(&mut self.out, "ERROR", sqlstate, message);
         self.fail_block();
@@ -1409,35 +1433,52 @@ impl Session {
         let retries = self.core.shared.cfg.retries;
         // A COPY into a reference table routes as the home shard's (its
         // statement names no key) but its rows belong on every shard.
-        if text.trim_start().get(..5).is_some_and(|w| w.eq_ignore_ascii_case("COPY "))
-            && let Some(outcome) = self.copy_split_start(conn, text).await?
-        {
-            return Ok(outcome);
+        self.schema_rounds = 0;
+        if text.trim_start().get(..5).is_some_and(|w| w.eq_ignore_ascii_case("COPY ")) {
+            while let Some(outcome) = self.copy_split_start(conn, text).await? {
+                match self.schema_round().await {
+                    Some(None) => continue,
+                    Some(Some(answered)) => return Ok(answered),
+                    None => return Ok(outcome),
+                }
+            }
         }
         self.stale_retried = false;
-        for attempt in 0..=retries {
+        let mut attempt = 0;
+        loop {
             self.core.refresh_if_stale().await;
             let map = self.core.map();
+            self.decisions.clear();
             let (target, tkey) = self.decide_simple(&map, text).await;
             let outcome = match target {
                 Target::Refuse { sqlstate, message } => {
-                    // A multi-row INSERT is split by the shard each row
-                    // goes to; so is a COPY's every row.
-                    if sqlstate == "0A000"
-                        && let Some(outcome) = self.split_insert(conn, msg, text).await?
-                    {
-                        return Ok(outcome);
-                    }
-                    if sqlstate == "0A000"
-                        && let Some(outcome) = self.copy_split_start(conn, text).await?
-                    {
-                        return Ok(outcome);
-                    }
+                    let mut ran = None;
                     if sqlstate == "0A000" {
-                        self.core.counters.borrow_mut().refused_no_key += 1;
+                        // Refused by a template, which may be of a schema
+                        // the home shard has left behind.
+                        let home = self.core.shared.home(&map);
+                        if !self.schema_ready(&[home]).await {
+                            ran = Some(Outcome::Retry);
+                        }
+                        // A multi-row INSERT is split by the shard each row
+                        // goes to; so is a COPY's every row.
+                        if ran.is_none() {
+                            ran = self.split_insert(conn, msg, text).await?;
+                        }
+                        if ran.is_none() {
+                            ran = self.copy_split_start(conn, text).await?;
+                        }
                     }
-                    self.error_ready(sqlstate, &message);
-                    return Ok(Outcome::Done { error: true });
+                    match ran {
+                        Some(outcome) => outcome,
+                        None => {
+                            if sqlstate == "0A000" {
+                                self.core.counters.borrow_mut().refused_no_key += 1;
+                            }
+                            self.error_ready(sqlstate, &message);
+                            return Ok(Outcome::Done { error: true });
+                        }
+                    }
                 }
                 // Through the retry loop below, as a routed statement: a part
                 // refused before effect (a moving range, a shard a map epoch
@@ -1448,11 +1489,17 @@ impl Session {
                 Target::Broadcast { small, merge, gather } => self.broadcast_run(conn, text, &small, merge, &gather, None).await?,
                 Target::Shard(s) => {
                     self.core.counters.borrow_mut().routed += 1;
-                    self.run_on(conn, s, msg, Vec::new(), tkey.as_ref().map(|t| (Source::Shape, t.as_str()))).await?
+                    self.run_on(conn, s, msg, Vec::new(), tkey.as_ref().map(|t| (Source::Shape, &**t))).await?
                 }
             };
+            match self.schema_round().await {
+                Some(None) => continue,
+                Some(Some(answered)) => return Ok(answered),
+                None => {}
+            }
             match outcome {
                 Outcome::Retry if attempt < retries => {
+                    attempt += 1;
                     self.core.counters.borrow_mut().retries += 1;
                     continue;
                 }
@@ -1463,12 +1510,11 @@ impl Session {
                 o => return Ok(o),
             }
         }
-        unreachable!("the loop returns on its last attempt")
     }
 
     /// The target of a simple query, and the template text it was decided
     /// by (for refutation).
-    pub(crate) async fn decide_simple(&mut self, map: &ShardMap, text: &str) -> (Target, Option<String>) {
+    pub(crate) async fn decide_simple(&mut self, map: &ShardMap, text: &str) -> (Target, Option<Rc<str>>) {
         if let Some(s) = self.target_known() {
             return (Target::Shard(s), None);
         }
@@ -1477,8 +1523,12 @@ impl Session {
             Some(sh) => (sh.text, sh.slots),
             None => (text.to_string(), Vec::new()),
         };
-        let template = match route::template(&self.core, &self.login.database, Source::Shape, &shape, home).await {
-            Ok(t) => t,
+        let shape: Rc<str> = shape.into();
+        let template = match route::template(&self.core, &self.login.database, &self.schema, Source::Shape, &shape, home).await {
+            Ok(r) => {
+                self.decided_by(Source::Shape, shape.clone(), r.clone());
+                r.template.clone()
+            }
             Err(e) => {
                 return (
                     Target::Refuse { sqlstate: "08006", message: format!("the statement could not be classified: {e}") },
@@ -1618,7 +1668,7 @@ impl Session {
         if self.core.shared.cfg.session_pool > 0
             && let Some(idle) = self.core.take_idle(&self.session_key(shard), link.connection.get())
         {
-            self.vs.insert(shard, VSession { id: idle.id, connection: idle.connection, parsed: HashMap::new(), backend_key: idle.backend_key });
+            self.vs.insert(shard, VSession { id: idle.id, connection: idle.connection, parsed: HashMap::new(), backend_key: idle.backend_key, pin: None });
             if let Ok(mut t) = self.login.cancel.lock() {
                 t.push((shard, idle.backend_key));
             }
@@ -1643,7 +1693,7 @@ impl Session {
         .encode();
         match link.call(&self.core, &req).await {
             Ok(Response::SessionOpened { backend_key, .. }) => {
-                self.vs.insert(shard, VSession { id, connection: link.connection.get(), parsed: HashMap::new(), backend_key });
+                self.vs.insert(shard, VSession { id, connection: link.connection.get(), parsed: HashMap::new(), backend_key, pin: None });
                 if let Ok(mut t) = self.login.cancel.lock() {
                     t.push((shard, backend_key));
                 }
@@ -1756,11 +1806,29 @@ impl Session {
         needs: Vec<(String, bool)>,
         tkey: Option<(Source, &str)>,
     ) -> io::Result<Outcome> {
+        let routed = tkey.is_some();
+        self.run_on_as(conn, shard, msgs, needs, tkey, routed).await
+    }
+
+    /// [`Self::run_on`]; `routed`: the template named this shard, so the
+    /// shard need not ask whether the statement is one to coordinate.
+    pub(crate) async fn run_on_as<S: AsyncWrite + Unpin>(
+        &mut self,
+        conn: &mut S,
+        shard: u32,
+        msgs: &[u8],
+        needs: Vec<(String, bool)>,
+        tkey: Option<(Source, &str)>,
+        routed: bool,
+    ) -> io::Result<Outcome> {
         // A failed block runs nothing on a shard it has not reached: that
         // shard knows no failure, and would run it.
         if self.txn.status == b'E' && self.txn.shard.is_some_and(|s| s != shard) && !self.txn.shards.contains(&shard) {
             self.error_ready("25P02", "current transaction is aborted, commands ignored until end of transaction block");
             return Ok(Outcome::Done { error: true });
+        }
+        if tkey.is_some() && !self.schema_ready(&[shard]).await {
+            return Ok(Outcome::Retry);
         }
         let vs_id = match self.ensure_vs(shard).await {
             Ok(id) => id,
@@ -1781,10 +1849,9 @@ impl Session {
         };
 
         // The payload: a pending BEGIN, lazy re-Parses, then the client's.
-        // `tkey`: a template named this shard, so the shard need not ask
-        // whether the statement is one to coordinate.
         let mut payload = self.core.buffer();
-        Request::begin_pg(&mut payload, tkey.is_some(), vs_id, self.core.map().epoch());
+        let checked = tkey.is_some() && self.checked(shard);
+        Request::begin_pg(&mut payload, routed, checked, vs_id, self.core.map().epoch());
         let mut filter = ReplyFilter::none();
         let first_of_txn = self.txn.status != b'I' && self.txn.shard.is_none();
         if first_of_txn && !self.txn.pending.is_empty() {
@@ -2219,6 +2286,12 @@ impl Session {
     /// statement may move (autocommit, or a transaction's first statement),
     /// else reported (R2).
     async fn refused(&mut self, shard: u32, r: Refusal, tkey: Option<(Source, &str)>) -> Outcome {
+        // The shard's schema is not the one the statement was routed by:
+        // nothing ran, wherever the transaction stands.
+        if r.before_effect && r.sqlstate == rshard::SCHEMA_MOVED {
+            self.schema_moved = true;
+            return Outcome::Retry;
+        }
         let movable = self.txn.shard.is_none() && self.login.pinned.is_none();
         if r.sqlstate == rshard::SESSION_GONE {
             self.vs.remove(&shard);
@@ -2261,9 +2334,12 @@ impl Session {
         }
         let retries = self.core.shared.cfg.retries;
         self.stale_retried = false;
-        for attempt in 0..=retries {
+        self.schema_rounds = 0;
+        let mut attempt = 0;
+        loop {
             self.core.refresh_if_stale().await;
             let map = self.core.map();
+            self.decisions.clear();
             self.pending_fanout = None;
             self.pending_gather = None;
             self.pending_broadcast = None;
@@ -2273,8 +2349,17 @@ impl Session {
                     // A fan-out whose parts were refused for a moving map
                     // goes again, as a routed statement does.
                     let mut ran = None;
+                    // Refused by a template, which may be of a schema the
+                    // home shard has left behind.
+                    if code == "0A000" {
+                        let home = self.core.shared.home(&map);
+                        if !self.schema_ready(&[home]).await {
+                            ran = Some(Outcome::Retry);
+                        }
+                    }
                     // A join with small global tables, copied to the shards.
-                    if let Some((small, merge, gather)) = self.pending_broadcast.take()
+                    if ran.is_none()
+                        && let Some((small, merge, gather)) = self.pending_broadcast.take()
                         && sync
                     {
                         ran = self.broadcast_extended(conn, batch, &small, merge, &gather).await?;
@@ -2294,8 +2379,18 @@ impl Session {
                     {
                         ran = self.fan_out_extended(conn, batch, merge, writes).await?;
                     }
+                    // A prepared multi-row INSERT is split by row.
+                    if ran.is_none() && code == "0A000" && sync {
+                        ran = self.split_extended(conn, batch).await?;
+                    }
+                    match self.schema_round().await {
+                        Some(None) => continue,
+                        Some(Some(answered)) => return Ok(answered),
+                        None => {}
+                    }
                     match ran {
                         Some(Outcome::Retry) if attempt < retries => {
+                            attempt += 1;
                             self.core.counters.borrow_mut().retries += 1;
                             continue;
                         }
@@ -2305,13 +2400,6 @@ impl Session {
                         }
                         Some(outcome) => return Ok(outcome),
                         None => {}
-                    }
-                    // A prepared multi-row INSERT is split by row.
-                    if code == "0A000"
-                        && sync
-                        && let Some(outcome) = self.split_extended(conn, batch).await?
-                    {
-                        return Ok(outcome);
                     }
                     if code == "0A000" {
                         self.core.counters.borrow_mut().refused_no_key += 1;
@@ -2329,8 +2417,14 @@ impl Session {
             };
             self.core.counters.borrow_mut().routed += 1;
             let outcome = self.run_on(conn, target, batch, needs, tkey.as_deref().map(|t| (Source::Parse, t))).await?;
+            match self.schema_round().await {
+                Some(None) => continue,
+                Some(Some(answered)) => return Ok(answered),
+                None => {}
+            }
             if let Outcome::Retry = outcome {
                 if attempt < retries {
+                    attempt += 1;
                     self.core.counters.borrow_mut().retries += 1;
                     continue;
                 }
@@ -2340,7 +2434,6 @@ impl Session {
             self.after_extended(batch, target);
             return Ok(outcome);
         }
-        unreachable!("the loop returns on its last attempt")
     }
 
     /// The batch's shard, the statement names it uses without parsing them
@@ -2380,14 +2473,18 @@ impl Session {
                     }
                     let (text, template) = match parsed {
                         Some(t) => {
-                            let template = route::template(&self.core, &self.login.database, Source::Parse, t, home)
+                            let r = route::template(&self.core, &self.login.database, &self.schema, Source::Parse, t, home)
                                 .await
                                 .map_err(|e| ("08006", format!("the statement could not be classified: {e}")))?;
-                            (BatchText::Parsed(t), template)
+                            if self.core.shared.cfg.schema_check {
+                                self.decided_by(Source::Parse, t.into(), r.clone());
+                            }
+                            (BatchText::Parsed(t), r.template.clone())
                         }
                         None => {
-                            let (text, template) = self.stored_template(name, home).await?;
-                            (BatchText::Stored(text), template)
+                            let (text, r) = self.stored_template(name, home).await?;
+                            self.decided_by(Source::Parse, text.clone(), r.clone());
+                            (BatchText::Stored(text), r.template.clone())
                         }
                     };
                     let shard = match template {
@@ -2450,6 +2547,11 @@ impl Session {
             // A batch that only parses or describes: the block's shard, or
             // where the last statement went.
             let block = if self.txn.status != b'I' && !self.core.shared.cfg.two_phase { self.txn.shard } else { None };
+            // ...or the home shard, for a statement on a table only that one
+            // has; and wherever it goes, described from the schema there now.
+            if let Some((shard, text)) = self.described_on(batch, home, block.or(self.last_shard).unwrap_or(home)).await {
+                return Ok((shard, needs, Some(text)));
+            }
             return Ok((block.or(self.last_shard).unwrap_or(home), needs, None));
         };
         if routes.iter().any(|(s, _)| *s != first) {
@@ -2460,11 +2562,46 @@ impl Session {
         Ok((first, needs, Some(text)))
     }
 
+    /// Where a batch that only parses or describes goes: `usual`, unless its
+    /// statement is one for the home shard. `None` when nothing in the batch
+    /// is classified (no statement in it, or the shard could not say).
+    async fn described_on(&mut self, batch: &[u8], home: u32, usual: u32) -> Option<(u32, Rc<str>)> {
+        if !self.core.shared.cfg.schema_check || self.txn.status == b'E' {
+            return None;
+        }
+        let mut first: Option<(u32, Rc<str>)> = None;
+        for (t, m) in pg::messages(batch) {
+            let (text, r) = match t {
+                b'P' => {
+                    let (_, text) = pg::parse_parse(m)?;
+                    let text: Rc<str> = text.into();
+                    let r = route::template(&self.core, &self.login.database, &self.schema, Source::Parse, &text, home).await.ok()?;
+                    (text, r)
+                }
+                b'D' if pg::body(m).first() == Some(&b'S') => {
+                    let (name, _) = pg::cstr(&pg::body(m)[1..])?;
+                    if !self.statements.contains_key(name) {
+                        continue;
+                    }
+                    self.stored_template(name, home).await.ok()?
+                }
+                _ => continue,
+            };
+            let shard = match r.template {
+                RouteTemplate::Home if names_a_table(&text) => self.within_block(home, &text).unwrap_or(usual),
+                _ => usual,
+            };
+            self.decided_by(Source::Parse, text.clone(), r);
+            first.get_or_insert((shard, text));
+        }
+        first
+    }
+
     /// The text and route template of a statement the client prepared
     /// earlier. The template is kept with the statement, so an execution
     /// neither copies nor hashes the text; it is looked up again after a
     /// schema change, or after a shard refuted a template on this core.
-    async fn stored_template(&mut self, name: &str, home: u32) -> Result<(Rc<str>, RouteTemplate), (&'static str, String)> {
+    async fn stored_template(&mut self, name: &str, home: u32) -> Result<(Rc<str>, Rc<route::Route>), (&'static str, String)> {
         let schema_epoch = self.core.shared.schema_epoch.load(std::sync::atomic::Ordering::Acquire);
         let refuted = self.core.refuted.get();
         let Some(stmt) = self.statements.get(name) else {
@@ -2473,13 +2610,14 @@ impl Session {
         if let Some(r) = &stmt.route
             && r.schema_epoch >= schema_epoch
             && r.refuted == refuted
+            && r.route.generation == self.schema.generation()
         {
             self.core.counters.borrow_mut().template_hits += 1;
-            return Ok((stmt.text.clone(), r.template.clone()));
+            return Ok((stmt.text.clone(), r.route.clone()));
         }
         let text = stmt.text.clone();
         let generation = stmt.generation;
-        let template = route::template(&self.core, &self.login.database, Source::Parse, &text, home)
+        let route = route::template(&self.core, &self.login.database, &self.schema, Source::Parse, &text, home)
             .await
             .map_err(|e| ("08006", format!("the statement could not be classified: {e}")))?;
         // The epoch read before the lookup: a template classified under a
@@ -2487,9 +2625,9 @@ impl Session {
         if let Some(stmt) = self.statements.get_mut(name)
             && stmt.generation == generation
         {
-            stmt.route = Some(StmtRoute { template: template.clone(), schema_epoch, refuted });
+            stmt.route = Some(StmtRoute { route: route.clone(), schema_epoch, refuted });
         }
-        Ok((text, template))
+        Ok((text, route))
     }
 
     /// The gateway's record of the client's statements after a batch ran.

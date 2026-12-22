@@ -53,6 +53,41 @@ pub async fn termination_signal() {
     }
 }
 
+/// Set once the process has begun to stop, for good or for the process that
+/// takes its place ([`crate::handover`]).
+static STOPPING: std::sync::LazyLock<tokio::sync::watch::Sender<bool>> = std::sync::LazyLock::new(|| tokio::sync::watch::channel(false).0);
+/// When the drains of a handover end: one deadline for every listener.
+static DRAIN_UNTIL: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+/// Begins the stop. `drain`: how long the sessions have, when it is not
+/// each listener's own grace.
+pub fn begin(drain: Option<std::time::Duration>) {
+    if let Some(d) = drain {
+        let _ = DRAIN_UNTIL.set(std::time::Instant::now() + d);
+    }
+    STOPPING.send_replace(true);
+}
+
+pub fn is_stopping() -> bool {
+    *STOPPING.borrow()
+}
+
+/// Resolves once the process has begun to stop: every accept loop ends then,
+/// so a connection that comes later waits in the socket's queue for the
+/// process that has it next instead of being cut by this one's end.
+pub async fn stopping() {
+    let _ = STOPPING.subscribe().wait_for(|s| *s).await;
+}
+
+/// How long a listener's sessions have to end: `usual`, or in a handover
+/// what is left until its deadline.
+pub fn drain_grace(usual: std::time::Duration) -> std::time::Duration {
+    match DRAIN_UNTIL.get() {
+        Some(until) => until.saturating_duration_since(std::time::Instant::now()),
+        None => usual,
+    }
+}
+
 static SIGNAL_HOOKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Whether the engine may take the process's termination signals
@@ -88,8 +123,12 @@ where
         return;
     }
     tokio::spawn(async move {
-        termination_signal().await;
-        info!("Termination signal received, draining before exit");
+        tokio::select! {
+            _ = termination_signal() => {}
+            _ = stopping() => {}
+        }
+        begin(None);
+        info!("Stopping, draining before exit");
         on_signal();
 
         // A drain that does not end is reported while it waits, naming the
@@ -110,9 +149,19 @@ where
                 }
             }
         };
+        tokio::pin!(report);
+        if crate::handover::handing_over() {
+            // The first signal of a handover ends the process that was to
+            // take over: this one goes on closing, and nothing follows it.
+            tokio::select! {
+                _ = termination_signal() => {}
+                _ = &mut report => {}
+            }
+            let _ = tokio::task::spawn_blocking(crate::handover::cancel).await;
+        }
         tokio::select! {
             _ = termination_signal() => {}
-            _ = report => {}
+            _ = &mut report => {}
         }
         warn!("Second termination signal received, exiting immediately");
         std::process::exit(130);

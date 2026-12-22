@@ -8,7 +8,10 @@ not parse or run SQL, and it does not decode rows. The design is
 
 The gateway is never what keeps data correct. Every shard refuses a read or
 write outside the ranges it owns (`RDB02`). So a stale map or a wrong
-template costs a retry or an error, never wrong rows.
+template costs a retry or an error, never wrong rows. The same goes for a
+schema that changed: a shard refuses a statement routed by its schema as it
+was (`RDB04`), before running it, and the gateway routes it again
+([below](#after-a-schema-change)).
 
 ## Running it
 
@@ -49,6 +52,7 @@ the file. A dash in a key means the same as an underscore.
 | `shard_compression_min_bytes` | 1024 | Frames shorter than this are sent as they are. |
 | `gather_max_bytes` | 256 MiB | A fan-out's gathered result. Past it the statement fails with `54000`; it is never truncated. |
 | `template_cache_per_core`, `template_cache_shared` | 4096, 65536 | Sizes of the route-template caches. |
+| `schema_check` | `on` | Statements are refused by a shard whose schema has changed since they were routed, and routed again ([After a schema change](#after-a-schema-change)). `off`: as before 1.2.10, a template is kept until a shard contradicts it with `RDB02`. |
 | `auth_cache_secs` | `60` | How long role keys fetched from the home shard are cached. |
 | `admin` | off | `host:port` for `GET /metrics` (Prometheus text) and a plain-text dump of `SHOW GATEWAY`. |
 | `native_listen`, `native_role`, `native_database` | off | The native front end (below). |
@@ -209,6 +213,36 @@ The gateway tries these in order (B1a.6):
      route key in cluster mode"`.
    - A shape whose results can be combined exactly is decided by
      `unrouted`: refused, or sent to every shard (below).
+
+### After a schema change
+
+DDL can change where a statement belongs: a table dropped and created with
+another shard key, a sharded table that becomes a reference table, a
+renamed one with another in its place. The DDL may reach the shards through
+this gateway, another one, or their own ports.
+
+- Each shard counts its schema changes. The gateway pins each session it has
+  on a shard to the count there, once, and marks what it routes by a
+  template. The shard compares the two before it runs the statement (one
+  memory read) and refuses it when they differ. Nothing is asked per
+  statement.
+- A refused statement did nothing. The gateway drops what it knew of that
+  database's templates, classifies the statement again and sends it where it
+  belongs now. The client sees nothing. A Describe is answered from the
+  schema as it is now, too.
+- Before a template from the home shard first sends a statement to another
+  shard, that shard is asked for its own reading of it. DDL sent to the
+  shards one after another leaves them different for a while: a statement
+  that reads differently on two of them waits up to two seconds for them to
+  agree, then fails with `40001`. `rdb-shard ddl` fences the shards for a
+  change that must not be seen half done.
+- In a transaction that has already written on other shards, a change on a
+  shard fails the statement with `40001`: only the client can start the
+  transaction over.
+- `schema_moves` in `SHOW GATEWAY` counts the statements routed again.
+
+Both ends need 1.2.10. An older shard is sent what it was always sent, and an
+older gateway asks for no check.
 
 ### Transactions
 
@@ -441,7 +475,8 @@ Limits in this version:
 - the cluster schema epoch;
 - sessions;
 - statements routed and fanned out;
-- template hits, misses and refutations;
+- template hits, misses and refutations, and statements routed again after a
+  schema change (`schema_moves`);
 - refusals by kind, retries, `08006` and `08007` counts;
 - bytes in and out;
 - hop latency p50 and p99.

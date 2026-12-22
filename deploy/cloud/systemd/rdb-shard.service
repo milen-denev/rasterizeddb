@@ -20,6 +20,9 @@ RestartSec=2
 KillSignal=SIGTERM
 TimeoutStopSec=60
 LimitNOFILE=1048576
+# SIGUSR2 hands the shard's sockets to a new process (docs/zero-downtime.md),
+# which it names as the service's.
+NotifyAccess=main
 UMask=0077
 
 # The service writes its data directory and nothing else.

@@ -7,12 +7,16 @@
 //! cache, the shared second level, or, once per shape, a shard's
 //! `Classify`.
 
+use std::rc::Rc;
+use std::sync::{Arc, Mutex};
+
 use rasterizeddb_router::KeyFamily;
 use rasterizeddb_router::key::{KeyValue, shard_block};
 use rasterizeddb_router::literals::{Literal, parse_uuid};
 use rasterizeddb_router::rshard::{Request, Response, RouteTemplate, Source};
 
 use crate::core::{CallError, Core};
+use crate::schema::{DbSchema, Seen};
 use crate::state::TemplateEntry;
 
 /// An explicit route key (`SET rdb.route_key`, the native `route=` option).
@@ -104,26 +108,57 @@ pub fn param_block(binary: bool, value: Option<&[u8]>, family: KeyFamily) -> Opt
     shard_block(v, family).ok()
 }
 
+/// A template as this core holds it.
+pub struct Route {
+    pub template: RouteTemplate,
+    pub schema_epoch: u64,
+    /// The schema generation it was looked up in ([`DbSchema`]).
+    pub generation: u64,
+    seen: Seen,
+}
+
+impl Route {
+    /// Whether `shard` is known to read the statement as the template says.
+    pub fn seen(&self, shard: u32) -> bool {
+        self.seen.has(shard)
+    }
+
+    pub fn saw(&self, shard: u32) {
+        self.seen.add(shard);
+    }
+}
+
+impl From<TemplateEntry> for Route {
+    fn from(e: TemplateEntry) -> Route {
+        Route { template: e.template, schema_epoch: e.schema_epoch, generation: e.generation, seen: Seen::over(e.seen) }
+    }
+}
+
 /// The template for `text` in `database`: this core's cache, the shared
-/// level, then a `Classify` to `shard` (the home shard by default).
+/// level, then a `Classify` to `shard` (the home shard by default). One
+/// looked up in an earlier generation of `schema` is no answer.
 pub async fn template(
     core: &Core,
     database: &str,
+    schema: &DbSchema,
     source: Source,
     text: &str,
     shard: u32,
-) -> Result<RouteTemplate, String> {
+) -> Result<Rc<Route>, String> {
     let parse = source == Source::Parse;
     let min = core.shared.schema_epoch.load(std::sync::atomic::Ordering::Acquire);
-    if let Some(e) = core.templates.borrow().get(database, parse, text, min) {
+    // Read before the shard is asked: a change during the question leaves
+    // the answer in a generation that is over.
+    let generation = schema.generation();
+    if let Some(e) = core.templates.borrow().get(database, parse, text, min, generation) {
         core.counters.borrow_mut().template_hits += 1;
-        return Ok(e.template.clone());
+        return Ok(e.clone());
     }
-    if let Some(e) = core.shared.templates.get(database, parse, text, min) {
+    if let Some(e) = core.shared.templates.get(database, parse, text, min, generation) {
         core.counters.borrow_mut().template_hits += 1;
-        let t = e.template.clone();
-        core.templates.borrow_mut().put(core.shared.cfg.template_cache_per_core, database, parse, text, e);
-        return Ok(t);
+        let r = Rc::new(Route::from(e));
+        core.templates.borrow_mut().put(core.shared.cfg.template_cache_per_core, database, parse, text, r.clone());
+        return Ok(r);
     }
     core.counters.borrow_mut().template_misses += 1;
     let link = core.link(shard)?;
@@ -131,10 +166,11 @@ pub async fn template(
     match link.call(core, &req).await {
         Ok(Response::Template { schema_epoch, template }) => {
             core.shared.note_schema_epoch(schema_epoch);
-            let e = TemplateEntry { template: template.clone(), schema_epoch };
+            let e = TemplateEntry { template, schema_epoch, generation, seen: Arc::new(Mutex::new(vec![shard])) };
             core.shared.templates.put(database, parse, text, e.clone());
-            core.templates.borrow_mut().put(core.shared.cfg.template_cache_per_core, database, parse, text, e);
-            Ok(template)
+            let r = Rc::new(Route::from(e));
+            core.templates.borrow_mut().put(core.shared.cfg.template_cache_per_core, database, parse, text, r.clone());
+            Ok(r)
         }
         Ok(Response::Refused(r)) => {
             core.counters.borrow_mut().classify_errors += 1;
@@ -151,9 +187,15 @@ pub async fn template(
 /// Drops a template that a shard refuted with `RDB02` (B1a.6), from both
 /// levels.
 pub fn refute(core: &Core, database: &str, source: Source, text: &str) {
+    forget(core, database, source, text);
+    core.counters.borrow_mut().template_refuted += 1;
+}
+
+/// Drops a template from both levels: the next statement of its text asks
+/// the shard again.
+pub fn forget(core: &Core, database: &str, source: Source, text: &str) {
     let parse = source == Source::Parse;
     core.templates.borrow_mut().remove(database, parse, text);
     core.shared.templates.remove(database, parse, text);
     core.refuted.set(core.refuted.get() + 1);
-    core.counters.borrow_mut().template_refuted += 1;
 }
