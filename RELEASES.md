@@ -140,6 +140,16 @@ Several ways around a policy are closed. If a database relies on row-level secur
 - **A shard's Raft group (a preview) no longer stops** when a block reads a temporary relation (`generate_series`, a `WITH`, a temporary table) and then writes, or when a row of a table with no key is updated or deleted. Either one halted every member. The row is found by all its columns now. A table with no key that has a float, JSON, array or bytes column refuses `UPDATE` and `DELETE` (0A000): give it a key.
 - **Cloud kit: `public-cert.sh` makes a gateway's certificate** where no public CA issues one, and `install.sh` refuses a CA's own certificate, an expired one, or one that does not match its key, before it installs anything. A certificate made with `openssl req -x509` alone is a CA's, and strict clients refuse it.
 
+### Known faults
+
+These give a wrong result without an error. They are in 1.2.8 too, and are to be fixed in 1.2.10.
+
+- **A comma before a `RIGHT` or `FULL JOIN`**: `FROM a, b RIGHT JOIN c ON …` is read as `(a, b) RIGHT JOIN c`, so rows of `c` without a match come back once, with `a` empty, instead of once for every row of `a`. Write the outer join first: `FROM b RIGHT JOIN c ON … CROSS JOIN a`.
+- **An identity column of a table made with `PARTITION BY`** counts in each partition on its own, so ids repeat across partitions.
+- **`UPDATE … FROM` and `DELETE … USING` can pass rows over** when one condition reads the joined table and also holds a subquery on the table being written, under that table's own name. Give the table in the subquery an alias.
+- **`DELETE … USING` with `a.id = (SELECT min(id) FROM t WHERE t.parent = a.parent)`**, a subquery on the table being deleted from, can delete too few rows. Give the table in the subquery an alias and use it for its columns.
+- **`random()` or another volatile call beside an `OR`** in the condition of an `UPDATE … FROM` or `DELETE … USING` is computed twice for a row, so fewer rows are written than should be.
+
 ### Preview: columnar tables
 
 Tables that store rows a column at a time, compressed, for reports over many rows. They are new in this release and a **preview**: behaviour may change, and they should not hold the only copy of important data yet. Ordinary tables are not affected.
@@ -171,6 +181,7 @@ Read [Columnar tables](docs/columnar-tables.md) before you use one. Three known 
 | 42803 | A window over a column that is neither grouped nor in an aggregate | An aggregate of it, or group by it |
 | 42501 | A query under a policy that reads another table, when the role has no `SELECT` on that table | `GRANT SELECT` on it to the role |
 | 0A000 | `COPY … FROM` into a table whose policies apply to the role | `INSERT`, or a role with `BYPASSRLS` |
+| 0A000 | A `RIGHT` or `FULL JOIN` beside a comma in `FROM`, when a table in that `FROM` has policies that apply to the role | Write the comma as a `CROSS JOIN` after the outer join |
 | 0A000, 42501 | `SET SESSION AUTHORIZATION` to another role | `SET ROLE` |
 | 42601 | `SET myapp.x` with no value | `SET myapp.x = ''` |
 | 2BP01 | `DROP ROLE` of a role that a policy names | `DROP OWNED BY` it, or `DROP POLICY`, first |
