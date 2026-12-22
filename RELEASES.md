@@ -2,6 +2,46 @@
 
 ## 1.2.10 (not released)
 
+### Queries
+
+- **A large result is sent while it is read.** A plain `SELECT` from one table over the PostgreSQL protocol starts sending once 4 MiB of rows are gathered, instead of after the last one: the first rows come sooner and the server does not hold the whole result. It applies to a read with nothing left to do to its rows (no `ORDER BY`, `LIMIT`, `DISTINCT`, window or computed column) from a table without partitions. When a client reads slowly, or a writer waits for the table, the rest is gathered in memory as before. **An error found late in the scan now comes after rows were sent**, as in PostgreSQL. `RDB_RESULT_STREAMING=0` in the server's environment turns it off.
+- **`NUMERIC` is computed as exactly in `WHERE`, `GROUP BY` and `HAVING` as in a select list.** Products, quotients and literals with more than nine decimal places were cut or refused in a `WHERE`, and a computed `GROUP BY` key merged values that differ after the ninth place. `HAVING` reads arithmetic, casts and calls over aggregates.
+- `ALTER COLUMN … TYPE` whose rounding breaks a `CHECK` fails with `23514`.
+
+### Partitioned tables
+
+- A read takes its snapshot after it has locked the parent and listed the partitions, so a row it can see is in a partition it reads. `LOCK TABLE parent` locks the parent and all its partitions ([docs/declarative-partitioning.md](docs/declarative-partitioning.md)).
+
+### Message broker
+
+- **`BROKER PUBLISH` and `BROKER SEND` in a transaction send at its commit**, and not at all when it does not commit; a crash between the commit and the send does not lose or repeat the message. **This changes the default**: until now the message went out at the statement. `SET broker.publish_in_transaction = 'immediate'` keeps the old behaviour.
+- **A topic is read with `SELECT`**: `SELECT … FROM broker_read('topic')`, to filter, join and aggregate its messages. It takes nothing from a subscription and needs `CONSUME` on the topic ([docs/broker.md](docs/broker.md)).
+
+### Backups and tables on S3
+
+- **Backups can be sealed before upload**: `--s3-encryption-key` encrypts every object and the catalogue, and `BACKUP ROTATE KEY` changes the key. **Without the key a sealed backup cannot be restored**: keep it somewhere other than the server.
+- **A verified second copy in another bucket or region**: `--s3-copy-bucket`, `BACKUP COPY`, and `--restore-from-copy` to restore from it.
+- **A full snapshot now and then among incremental ones**: `--s3-full-every N`, `--s3-full-max-age-hours H`, `BACKUP DATABASE FULL` ([docs/s3-backup.md](docs/s3-backup.md)).
+- **A store of tables on S3 can be held to one writer.** With `LEASE_SECS` a second server is refused while the first renews, and a server that was paused and replaced cannot acknowledge a write. It cannot be turned off while tables are on the store, and older versions refuse the store.
+- **A cache on local disk for tables on S3**: `DISK_CACHE_BYTES`. It survives restarts, is checked at every read and needs the lease ([docs/kv-storage.md](docs/kv-storage.md)).
+
+All of these are off unless set.
+
+### Updating without refused connections
+
+- **A single server hands its listening sockets to its new version** on `SIGUSR2` (Unix). Connections made meanwhile wait until the new process has opened the data directory; none is refused. If the new version does not come up, the old one starts again. `--handover-drain-secs` (30) and `--handover-open-secs` (600). **The running server must already be 1.2.10**: the signal ends an older one, so the update to 1.2.10 is a restart ([docs/zero-downtime.md](docs/zero-downtime.md)).
+
+### Gateway
+
+- **A statement never runs by a route from an older schema.** A shard whose schema changed since the statement was routed refuses it before running it, and the gateway routes it again. `schema_moves` in `SHOW GATEWAY` counts these; `schema_check = off` turns it off. Both ends need 1.2.10 ([docs/gateway.md](docs/gateway.md#after-a-schema-change)).
+
+### Studio
+
+- **New pages**: ANALYTICS (columnar and settling tables, `.crdb` export, drain and import), SESSIONS (activity and locks), FUNCTIONS and SEARCH.
+- **A new query screen**: tabs, completion, `EXPLAIN` as a plan, the place of an error, find in a result, five formats to copy and save, snippets, and a history with secrets masked. `Ctrl+K` opens the palette, `F1` the list of keys.
+- **It asks before `DROP`, `TRUNCATE` and an `UPDATE` or `DELETE` without `WHERE`**, and a change of database can no longer leave a write aimed at the one before.
+- **Security: a connection set to require TLS, or to verify the certificate, went on in cleartext when the server had no TLS.** It is refused now.
+
 ### Sharded clusters
 
 - **A whole cluster is backed up and restored at one point.** `rdb-shard backup --mark NAME` names one point in every shard's S3 archive, and `rdb-shard restore --mark NAME` checks the archives and prints how to restore every shard to it (`--restore-at-mark`). A transaction over several shards is in the restore on all of them or on none. On any server with backups: `CLUSTER BACKUP MARK 'name'`, `CLUSTER BACKUP DROP MARK 'name'`, `SHOW CLUSTER MARKS`. A mark keeps what it needs in the archive until it is dropped. Do not let an older server archive to a prefix with marks: it drops them ([docs/s3-backup.md](docs/s3-backup.md) §8.1).
