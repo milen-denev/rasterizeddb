@@ -229,9 +229,15 @@ impl Session {
                 }
             }
         }
+        use crate::core::rql::comments::Target;
         for c in crate::core::rql::comments::load(&database, None).await {
-            let column = c.column.as_deref().map(|n| shown_spaces(n).into_owned()).unwrap_or_default();
-            notes.comments.insert((shown_spaces(&c.table).into_owned(), column), c.body);
+            // MySQL has comments on tables and columns only.
+            let (table, column) = match &c.target {
+                Target::Relation(name) => (name, ""),
+                Target::Column { table, column } => (table, column.as_str()),
+                _ => continue,
+            };
+            notes.comments.insert((shown_spaces(table).into_owned(), shown_spaces(column).into_owned()), c.body);
         }
         notes
     }

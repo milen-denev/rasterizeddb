@@ -9537,7 +9537,7 @@ fn rewrite_create_index(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, Tsql
     })
 }
 
-fn rewrite_drop(tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, TsqlError> {
+fn rewrite_drop(tokens: Vec<Token>) -> Result<Forward, TsqlError> {
     let mut dropped_database = None;
     let what = tokens.get(1).and_then(|t| t.upper()).unwrap_or_default();
     let mut i = 2;
@@ -10201,7 +10201,7 @@ fn translate_in(sql: &str, tokens: Vec<Token>, cx: &mut Cx) -> Result<Forward, T
                 )))
             }
         }
-        "DROP" => rewrite_drop(tokens, cx),
+        "DROP" => rewrite_drop(tokens),
         "TRUNCATE" => {
             let (table, _) = table_name_at(&tokens, 2)
                 .ok_or_else(|| TsqlError::syntax("TRUNCATE TABLE needs a table"))?;
