@@ -235,3 +235,32 @@ const SPELLINGS_REFUSED: &[Refusal] = &[
 async fn signs_prefix_operators_and_spellings_of_constants_are_read() {
     everywhere("expression_shape_spellings", SPELLINGS, SPELLINGS_REFUSED, &[]).await;
 }
+
+const CASES: &[Answer] = &[
+    ("SELECT t.id FROM t LEFT JOIN u ON u.tid=t.id WHERE CASE WHEN u.v IS NULL THEN 0 ELSE 1 END = 0 ORDER BY 1", "3 / 4"),
+    ("SELECT t.id FROM t LEFT JOIN u ON u.tid=t.id WHERE CASE WHEN u.v IS NOT NULL THEN 0 ELSE 1 END = 0 ORDER BY 1", "1 / 1 / 2"),
+    ("SELECT t.id FROM t JOIN u ON u.tid=t.id WHERE CASE WHEN u.v IS NULL THEN 0 ELSE 1 END = 1 ORDER BY 1", "1 / 1 / 2"),
+    ("SELECT t.id FROM t LEFT JOIN u ON u.tid=t.id WHERE CASE u.v WHEN 5 THEN 0 ELSE 1 END = 0 ORDER BY 1", "1"),
+    ("SELECT t.id FROM t LEFT JOIN u ON u.tid=t.id WHERE CASE WHEN u.v IN (5,6) THEN 0 ELSE 1 END = 0 ORDER BY 1", "1 / 1"),
+    ("SELECT t.id FROM t LEFT JOIN u ON u.tid=t.id WHERE CASE WHEN u.v BETWEEN 5 AND 6 THEN 0 ELSE 1 END = 0 ORDER BY 1", "1 / 1"),
+    ("SELECT t.id FROM t LEFT JOIN u ON u.tid=t.id WHERE CASE WHEN u.w LIKE 'p%' THEN 0 ELSE 1 END = 0 ORDER BY 1", "1"),
+    ("SELECT t.id FROM t LEFT JOIN u ON u.tid=t.id WHERE 0 = CASE WHEN u.v IS NULL THEN 0 ELSE 1 END ORDER BY 1", "3 / 4"),
+    ("SELECT t.id FROM t LEFT JOIN u ON u.tid=t.id WHERE CASE WHEN u.v IS NULL THEN 0 ELSE 1 END IS NOT NULL ORDER BY 1", "1 / 1 / 2 / 3 / 4"),
+    ("SELECT t.id FROM t LEFT JOIN u ON u.tid=t.id WHERE CASE WHEN u.v IS NULL THEN 0 ELSE 1 END IN (0, 2) ORDER BY 1", "3 / 4"),
+    ("SELECT t.id FROM t LEFT JOIN u ON u.tid=t.id WHERE CASE WHEN u.v IS NULL THEN true ELSE false END ORDER BY 1", "3 / 4"),
+    ("SELECT t.id FROM t LEFT JOIN u ON u.tid=t.id WHERE CASE WHEN u.v IS NULL THEN 0 ELSE 1 END = 0 AND t.id > 1 ORDER BY 1", "3 / 4"),
+    ("SELECT t.id FROM t LEFT JOIN u ON u.tid=t.id WHERE CASE WHEN u.v IS NULL AND t.a = 10 THEN 0 ELSE 1 END = 0 ORDER BY 1", "4"),
+    ("SELECT t.id FROM t LEFT JOIN u ON u.tid=t.id WHERE CASE WHEN u.v = 5 THEN 0 WHEN u.v IS NULL THEN 2 ELSE 1 END <> 1 ORDER BY 1", "1 / 3 / 4"),
+    ("SELECT t.id FROM t LEFT JOIN u ON u.tid=t.id WHERE t.id + CASE WHEN u.v IS NULL THEN 0 ELSE 1 END = 2 ORDER BY 1", "1 / 1"),
+    ("SELECT t.id FROM t LEFT JOIN u ON u.tid=t.id AND CASE WHEN u.v IS NULL THEN 0 ELSE 1 END = 1 ORDER BY 1", "1 / 1 / 2 / 3 / 4"),
+    ("SELECT id FROM t WHERE CASE WHEN a IS NULL THEN 0 ELSE 1 END = 0", "3"),
+    ("SELECT count(*) FILTER (WHERE CASE WHEN u.v IS NULL THEN 0 ELSE 1 END = 0) FROM t LEFT JOIN u ON u.tid=t.id", "2"),
+    ("SELECT t.a FROM t LEFT JOIN u ON u.tid=t.id GROUP BY t.a HAVING CASE WHEN max(u.v) IS NULL THEN 0 ELSE 1 END = 0 ORDER BY 1", "NULL"),
+    ("SELECT id, CASE WHEN a IS NULL THEN 0 ELSE 1 END = 0 FROM t ORDER BY id", "1|f / 2|f / 3|t / 4|f"),
+    ("SELECT id, CASE WHEN a IS NULL THEN 0 ELSE 1 END + CASE WHEN b LIKE 'x%' THEN 1 ELSE 0 END > 1 AS x FROM t ORDER BY id", "1|t / 2|f / 3|f / 4|f"),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_case_in_a_condition_is_one_operand() {
+    everywhere("expression_shape_cases", CASES, &[], &[]).await;
+}

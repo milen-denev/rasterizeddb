@@ -1127,6 +1127,43 @@ pub(crate) fn case_block_end(text: &str) -> Option<usize> {
         .map(|(_, e, _)| *e)
 }
 
+/// `text` with each `CASE … END` that is part of a longer condition in
+/// parentheses, `(CASE … END) = 0`; `None` when there is none. A reader of a
+/// condition looks for its operator by words, and took an `IS`, a `BETWEEN`
+/// or a `LIKE` inside the block for the condition's own.
+pub(crate) fn case_blocks_in_parentheses(text: &str) -> Option<String> {
+    if !crate::core::sql_scan::contains_ignore_ascii_case(text, b"case") {
+        return None;
+    }
+    let nesting = Nesting::of(text);
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut open = None;
+    for &(start, end, depth) in &nesting.keywords {
+        let word = &text[start..end];
+        if depth > 0 || !nesting.top_level(start) {
+            continue;
+        }
+        if word.eq_ignore_ascii_case("CASE") {
+            open = Some(start);
+        } else if word.eq_ignore_ascii_case("END")
+            && let Some(from) = open.take()
+            && !(text[..from].trim().is_empty() && text[end..].trim().is_empty())
+        {
+            out.push_str(&text[copied..from]);
+            out.push('(');
+            out.push_str(&text[from..end]);
+            out.push(')');
+            copied = end;
+        }
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&text[copied..]);
+    Some(out)
+}
+
 /// Every function [`parse`] evaluates from arguments: the names its call
 /// dispatch matches on. A `WHERE` hands an operand calling one of them to this
 /// evaluator (`predicate_rewrite::lift_evaluated_operands`), as it does a
@@ -3275,6 +3312,9 @@ pub fn parse_cond(text: &str, schema: &[SchemaField]) -> Result<Cond, String> {
             }
         }
     }
+    if let Some(bracketed) = case_blocks_in_parentheses(text) {
+        return parse_cond(&bracketed, schema);
+    }
     if let Some(parts) = split_on_keyword(text, "OR") {
         let mut out = Vec::with_capacity(parts.len());
         for part in parts {
@@ -3985,6 +4025,9 @@ pub fn parse_condition(text: &str, schema: &[SchemaField]) -> Result<Condition, 
     use crate::core::rql::join::find_keyword;
 
     let text = text.trim();
+    if let Some(bracketed) = case_blocks_in_parentheses(text) {
+        return parse_condition(&bracketed, schema);
+    }
     if let Some(at) = find_keyword(text, "IS", 0) {
         let tail = text[at + 2..].trim().to_ascii_uppercase();
         // `a = 1 AND b IS NULL` is two conditions (`parse_cond`): the test is
