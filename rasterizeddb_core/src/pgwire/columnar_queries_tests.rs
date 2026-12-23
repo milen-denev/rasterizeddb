@@ -682,9 +682,20 @@ async fn a_documents_text_is_read_by_the_engine() {
     let mut s = session(&db);
     ok(&db, &mut s, "CREATE TABLE dt (id INT NOT NULL, b JSONB) USING column_only").await;
     ok(&db, &mut s, r#"INSERT INTO dt VALUES (1, '{"b": 1.50, "a": [1, null, "x"]}'), (2, NULL), (3, 'null'), (4, '"é"'), (5, '{"a": "x"}')"#).await;
-    for sql in ["SELECT id, b::text FROM dt ORDER BY id", "SELECT id FROM dt WHERE b::text LIKE '%x%'", "SELECT b::text, count(*) FROM dt GROUP BY 1"] {
+    for sql in [
+        "SELECT id, b::text FROM dt ORDER BY id",
+        "SELECT id FROM dt WHERE b::text LIKE '%x%'",
+        "SELECT b::text, count(*) FROM dt GROUP BY 1",
+        "SELECT b::text || 'q' FROM dt",
+    ] {
         assert!(engine_takes(&db, sql).await, "{sql}");
     }
+    // A document put together with another is one, and has no LIKE: neither
+    // is done to its text.
+    for sql in ["SELECT b || b FROM dt", r#"SELECT b || '{"z": 1}' FROM dt"#, "SELECT id FROM dt WHERE b LIKE '%x%'"] {
+        assert!(!engine_takes(&db, sql).await, "{sql}");
+    }
+    assert!(send(&db, &mut s, "SELECT count(*) FROM dt WHERE b LIKE '%x%'").await.is_err());
     for grouped in [false, true] {
         if grouped {
             super::declared_partition_statements::analytics::move_waiting(&db, "dt").await.unwrap();
@@ -695,6 +706,10 @@ async fn a_documents_text_is_read_by_the_engine() {
             ("SELECT id FROM dt WHERE b::text = 'null'", "3"),
             ("SELECT id FROM dt WHERE b::text IS NULL", "2"),
             ("SELECT max(length(b::text)) FROM dt", "32"),
+            ("SELECT b::text || 'q' FROM dt ORDER BY id", r#"{"a": [1, null, "x"], "b": 1.50}q /  / nullq / "é"q / {"a": "x"}q"#),
+            (r#"SELECT b || '{"z": 1}' FROM dt WHERE id IN (1, 5) ORDER BY id"#, r#"{"a": [1, null, "x"], "b": 1.50, "z": 1} / {"a": "x", "z": 1}"#),
+            ("SELECT b || b FROM dt WHERE id IN (1, 4) ORDER BY id", r#"{"a": [1, null, "x"], "b": 1.50} / ["é", "é"]"#),
+            (r#"SELECT id FROM dt WHERE b || '{"z": 1}' = '{"a": "x", "z": 1}'"#, "5"),
         ] {
             assert_eq!(shown(&db, &mut s, sql).await, rows, "{sql}, in groups: {grouped}");
         }
@@ -702,5 +717,227 @@ async fn a_documents_text_is_read_by_the_engine() {
         ok(&db, &mut s, "INSERT INTO dt_as SELECT id, b::text FROM dt").await;
         assert_eq!(shown(&db, &mut s, "SELECT b FROM dt_as WHERE id = 5").await, r#"{"a": "x"}"#);
         ok(&db, &mut s, "DROP TABLE dt_as").await;
+    }
+}
+
+/// `cases` over the tables `setup` makes (`{using}` where the kind of table
+/// goes), as ordinary tables, as columnar ones, and as column-only ones whose
+/// rows wait in the row files and lie in row groups.
+async fn of_every_kind(setup: &[&str], tables: &[&str], cases: &[(&str, &str)]) {
+    for (using, grouped) in [("", false), (" USING columnar", false), (" USING column_only", false), (" USING column_only", true)] {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let mut s = session(&db);
+        for sql in setup {
+            ok(&db, &mut s, &sql.replace("{using}", using)).await;
+        }
+        for table in tables.iter().filter(|_| grouped) {
+            super::declared_partition_statements::analytics::move_waiting(&db, table).await.map_err(|e| e.1).unwrap();
+        }
+        for (sql, want) in cases {
+            let sql = sql.replace("{using}", using);
+            assert_eq!(shown(&db, &mut s, &sql).await, *want, "{using}, in groups: {grouped}: {sql}");
+        }
+    }
+}
+
+/// A stored cell of these types is tagged as the type it is stored as, a
+/// computed one with its own: they were never one row of a set operation,
+/// nor sorted among each other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_set_operations_stored_and_computed_values_meet() {
+    of_every_kind(
+        &[
+            "CREATE TABLE so (id int, ta text[], ia int[], na numeric[], by bytea, bt bit(3), vb varbit(8), ir int4range, nr numrange, ts timestamp, tz timestamptz, cd cidr, tv tsvector, jb jsonb){using}",
+            r#"INSERT INTO so VALUES (1,'{a,b}','{1,2}','{1.0}','\x01ff','101','1','[1,5)','[1.0,2)','2026-01-01 10:00','2026-01-01 10:00+00','10.0.0.0/8','a b','{"a":1}'),(2,'{a,c}','{10}','{1}','\x02','111','0001','[2,3)','[1,2.0)','2026-01-02 10:00','2026-01-02 10:00+00','10.1.0.0/16','b','{"a":1.0}'),(3,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL)"#,
+            "CREATE TABLE sp (id int, x int){using}",
+            "INSERT INTO sp VALUES (1,1),(2,2),(3,3)",
+        ],
+        &["so", "sp"],
+        &[
+            ("SELECT count(*) FROM (SELECT ta FROM so UNION SELECT coalesce(ta, ta) FROM so) q", "3"),
+            ("SELECT count(*) FROM (SELECT ia FROM so UNION SELECT coalesce(ia, ia) FROM so) q", "3"),
+            ("SELECT count(*) FROM (SELECT na FROM so UNION SELECT coalesce(na, na) FROM so) q", "2"),
+            ("SELECT count(*) FROM (SELECT by FROM so UNION SELECT coalesce(by, by) FROM so) q", "3"),
+            ("SELECT count(*) FROM (SELECT bt FROM so UNION SELECT coalesce(bt, bt) FROM so) q", "3"),
+            ("SELECT count(*) FROM (SELECT vb FROM so UNION SELECT coalesce(vb, vb) FROM so) q", "3"),
+            ("SELECT count(*) FROM (SELECT ir FROM so UNION SELECT coalesce(ir, ir) FROM so) q", "3"),
+            ("SELECT count(*) FROM (SELECT nr FROM so UNION SELECT coalesce(nr, nr) FROM so) q", "2"),
+            ("SELECT count(*) FROM (SELECT ts FROM so UNION SELECT coalesce(ts, ts) FROM so) q", "3"),
+            ("SELECT count(*) FROM (SELECT tz FROM so UNION SELECT coalesce(tz, tz) FROM so) q", "3"),
+            ("SELECT count(*) FROM (SELECT cd FROM so UNION SELECT coalesce(cd, cd) FROM so) q", "3"),
+            ("SELECT count(*) FROM (SELECT tv FROM so UNION SELECT coalesce(tv, tv) FROM so) q", "3"),
+            ("SELECT count(*) FROM (SELECT jb FROM so UNION SELECT coalesce(jb, jb) FROM so) q", "2"),
+            ("SELECT count(*) FROM (SELECT ta, ia FROM so UNION SELECT ARRAY['a','b'], ARRAY[1,2]) q", "3"),
+            ("SELECT count(*) FROM (SELECT ia FROM so WHERE id = 1 INTERSECT SELECT ARRAY[1, 2]) q", "1"),
+            ("SELECT count(*) FROM (SELECT ts FROM so EXCEPT SELECT '2026-01-01 10:00'::timestamp) q", "2"),
+            ("SELECT count(*) FROM (SELECT * FROM so UNION SELECT * FROM so) q", "3"),
+            ("SELECT count(*) FROM (SELECT na, id FROM so WHERE id = 1 UNION SELECT na, 1 FROM so WHERE id = 2) q", "1"),
+            ("SELECT count(*) FROM (SELECT so.* FROM so WHERE id < 3 INTERSECT SELECT so.* FROM so JOIN sp ON sp.id = so.id WHERE sp.x < 3) q", "2"),
+            ("SELECT count(*) FROM (SELECT so.ts FROM so JOIN sp ON sp.id = so.id UNION SELECT ts + interval '0' FROM so) q", "3"),
+            ("SELECT ia FROM so UNION SELECT ARRAY[3] ORDER BY 1", "{1,2} / {3} / {10}"),
+            ("SELECT vb FROM so WHERE id < 3 UNION ALL SELECT '01'::varbit ORDER BY 1", "0001 / 01 / 1"),
+            ("SELECT ts FROM so UNION SELECT '2026-01-01 12:00'::timestamp ORDER BY 1 DESC", " / 2026-01-02 10:00:00 / 2026-01-01 12:00:00 / 2026-01-01 10:00:00"),
+            ("SELECT ir FROM so UNION SELECT '(,2)'::int4range ORDER BY 1", "(,2) / [1,5) / [2,3)"),
+        ],
+    )
+    .await;
+}
+
+/// The engine fills a computed `character(n)` up with blanks, which a set
+/// operation, an INSERT into a text column and an IN took for its value.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_computed_characters_blanks_are_no_part_of_its_value() {
+    of_every_kind(
+        &[
+            "CREATE TABLE ch (id int, c char(6), d char(4), v varchar(6)){using}",
+            "INSERT INTO ch VALUES (1,'ab','ab','ab'),(2,'cd','cd','cd'),(3,NULL,NULL,'x')",
+        ],
+        &["ch"],
+        &[
+            ("SELECT count(*) FROM (SELECT c FROM ch UNION SELECT CASE WHEN id > 0 THEN c END FROM ch) q", "3"),
+            ("SELECT count(*) FROM (SELECT c FROM ch UNION SELECT coalesce(c, 'x') FROM ch) q", "4"),
+            ("SELECT count(*) FROM (SELECT c FROM ch EXCEPT SELECT CASE WHEN id = 1 THEN c END FROM ch) q", "1"),
+            ("SELECT count(*) FROM (SELECT c FROM ch UNION SELECT d FROM ch) q", "3"),
+            ("SELECT count(*) FROM (SELECT v FROM ch INTERSECT SELECT coalesce(c, 'x') FROM ch) q", "3"),
+            ("SELECT count(*) FROM (SELECT coalesce(c, 'x') FROM ch UNION SELECT a.c FROM ch a JOIN ch b ON a.id = b.id) q", "4"),
+            ("CREATE TABLE cw (t text){using}", ""),
+            ("INSERT INTO cw SELECT coalesce(c, 'x') FROM ch", ""),
+            ("SELECT '<' || t || '>' FROM cw ORDER BY 1", "<ab> / <cd> / <x>"),
+            ("SELECT count(*) FROM cw WHERE t IN (SELECT coalesce(c, 'x') FROM ch)", "3"),
+        ],
+    )
+    .await;
+}
+
+/// `regr_count` and `corr` beside an ordered `string_agg`, which the engine
+/// declines: "function 'regr_count' is not supported yet".
+#[tokio::test(flavor = "multi_thread")]
+async fn an_aggregate_left_to_the_engine_runs_beside_one_it_lacks() {
+    of_every_kind(
+        &[
+            "CREATE TABLE ra (id int, g int, x float8, y float8, t text){using}",
+            "INSERT INTO ra VALUES (1,1,1,2,'b'),(2,1,2,3,'a'),(3,1,3,5,'c'),(4,2,1,NULL,'d'),(5,2,2,1,'e')",
+            "CREATE TABLE rb (g int, n text){using}",
+            "INSERT INTO rb VALUES (1,'one'),(3,'three')",
+        ],
+        &["ra", "rb"],
+        &[
+            ("SELECT g, regr_count(y, x), string_agg(t, ',' ORDER BY t) FROM ra GROUP BY g ORDER BY g", "1|3|a,b,c / 2|1|d,e"),
+            ("SELECT rb.n, regr_count(ra.y, ra.x), string_agg(ra.t, ',' ORDER BY ra.t DESC) FROM ra RIGHT JOIN rb ON ra.g = rb.g GROUP BY rb.n ORDER BY rb.n", "one|3|c,b,a / three|0|"),
+            ("SELECT round(corr(y, x)::numeric, 6), string_agg(t, '' ORDER BY id) FROM ra", "0.717137|bacde"),
+            ("WITH q AS (SELECT g, regr_count(y, x) AS n, string_agg(t, ',' ORDER BY t) AS s FROM ra GROUP BY g) SELECT * FROM q ORDER BY g", "1|3|a,b,c / 2|1|d,e"),
+            ("SELECT rb.n, (SELECT max(n) FROM (SELECT regr_count(y, x) AS n, string_agg(t, ',' ORDER BY t) AS s FROM ra GROUP BY g) q) FROM rb ORDER BY 1", "one|3 / three|3"),
+            ("SELECT regr_count(y, x), string_agg(t, ',' ORDER BY t) FROM ra WHERE g = 1 UNION ALL SELECT regr_count(y, x), string_agg(t, ',' ORDER BY t) FROM ra WHERE g = 2 ORDER BY 1", "1|d,e / 3|a,b,c"),
+            ("CREATE VIEW rv AS SELECT g, regr_count(y, x) AS n, string_agg(t, ',' ORDER BY t) AS s FROM ra GROUP BY g", ""),
+            ("SELECT * FROM rv ORDER BY g", "1|3|a,b,c / 2|1|d,e"),
+        ],
+    )
+    .await;
+}
+
+/// `inf - inf` is a NaN of another sign bit than `'NaN'`.
+#[tokio::test(flavor = "multi_thread")]
+async fn every_nan_is_one_value() {
+    of_every_kind(
+        &[
+            "CREATE TABLE fn (id int, d float8){using}",
+            "INSERT INTO fn VALUES (1,'NaN'),(2,'Infinity'),(3,'-Infinity'),(4,1),(5,1)",
+        ],
+        &["fn"],
+        &[
+            ("SELECT d - d, count(*) FROM fn GROUP BY 1 ORDER BY 1", "0|2 / NaN|3"),
+            ("SELECT count(*) FROM (SELECT DISTINCT d - d FROM fn) q", "2"),
+            ("SELECT count(*) FROM (SELECT d - d FROM fn UNION SELECT 'NaN'::float8 FROM fn) q", "2"),
+            ("SELECT count(*) FROM fn a JOIN fn b ON a.d - a.d = b.d - b.d", "13"),
+            ("SELECT count(DISTINCT d - d) FROM fn", "2"),
+            ("SELECT id, count(*) OVER (PARTITION BY d - d) FROM fn ORDER BY id", "1|3 / 2|3 / 3|3 / 4|2 / 5|2"),
+        ],
+    )
+    .await;
+}
+
+/// A join that kept no row gave its groups no columns: a sort, a HAVING or an
+/// expression above them ended the statement in a panic.
+#[tokio::test(flavor = "multi_thread")]
+async fn groups_of_a_join_that_keeps_no_row() {
+    of_every_kind(
+        &[
+            "CREATE TABLE cf (id int, k int, s int){using}",
+            "INSERT INTO cf SELECT x, x % 50, x % 40 FROM generate_series(1, 6000) x",
+            "CREATE TABLE cg (id int, k int, s int){using}",
+            "INSERT INTO cg SELECT x, x % 40, x % 7 FROM generate_series(1, 200) x",
+        ],
+        &["cf", "cg"],
+        &[
+            ("SELECT g.s, g.k, count(*) FROM cf f JOIN cg g ON f.s = g.k WHERE f.k = 25 AND g.id < 9 GROUP BY 1, 2 ORDER BY 1", "5|5|30"),
+            ("SELECT g.s, g.k, count(*) FROM cf f JOIN cg g ON f.s = g.k WHERE f.k = 25 AND g.id < 3 GROUP BY 1, 2 ORDER BY 1", ""),
+            ("SELECT g.s, g.k, count(*) + 1 FROM cf f JOIN cg g ON f.s = g.k WHERE f.k = 25 AND g.id < 3 GROUP BY 1, 2", ""),
+            ("SELECT g.s, g.k FROM cf f JOIN cg g ON f.s = g.k WHERE f.k = 25 AND g.id < 3 GROUP BY 1, 2 HAVING count(*) > 1", ""),
+            ("SELECT max(n) FROM (SELECT g.s, g.k, count(*) AS n FROM cf f JOIN cg g ON f.s = g.k WHERE f.k = 25 AND g.id < 3 GROUP BY 1, 2) q", ""),
+        ],
+    )
+    .await;
+}
+
+/// The same where another statement takes the rows. (A column-only table's
+/// are refused there: such a statement has no copy to fall back on.)
+#[tokio::test(flavor = "multi_thread")]
+async fn an_aggregate_left_to_the_engine_runs_in_an_insert() {
+    let query = "SELECT g, regr_count(y, x) AS n, string_agg(t, ',' ORDER BY t) AS s FROM ra GROUP BY g";
+    for using in ["", " USING columnar"] {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let mut s = session(&db);
+        ok(&db, &mut s, &format!("CREATE TABLE ra (id int, g int, x float8, y float8, t text){using}")).await;
+        ok(&db, &mut s, "INSERT INTO ra VALUES (1,1,1,2,'b'),(2,1,2,3,'a'),(3,1,3,5,'c'),(4,2,1,NULL,'d'),(5,2,2,1,'e')").await;
+        ok(&db, &mut s, "CREATE TABLE rd (g int, n bigint, s text)").await;
+        ok(&db, &mut s, &format!("INSERT INTO rd {query}")).await;
+        ok(&db, &mut s, &format!("CREATE TABLE re AS {query}")).await;
+        for table in ["rd", "re"] {
+            assert_eq!(shown(&db, &mut s, &format!("SELECT * FROM {table} ORDER BY g")).await, "1|3|a,b,c / 2|1|d,e", "{using}: {table}");
+        }
+        // Alone it is the engine's still.
+        ok(&db, &mut s, "INSERT INTO rd SELECT 9, regr_count(y, x), max(t) FROM ra").await;
+        assert_eq!(shown(&db, &mut s, "SELECT n, s FROM rd WHERE g = 9").await, "4|e", "{using}");
+    }
+}
+
+/// And is described before it runs, which a driver asks for first.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_aggregate_left_to_the_engine_is_described() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for (table, using) in [("dr", ""), ("dc", " USING columnar"), ("dn", " USING column_only")] {
+        ok(&db, &mut s, &format!("CREATE TABLE {table} (g int, x float8, y float8, t text){using}")).await;
+        let sql = format!("SELECT g, regr_count(y, x), string_agg(t, ',' ORDER BY t) FROM {table} GROUP BY g");
+        let described = describe_query(&db, &sql).await.unwrap_or_else(|e| panic!("{using}: {e}"));
+        let types: Vec<DbType> = described.expect(using).0.into_iter().map(|(_, t)| t).collect();
+        assert_eq!(types, [DbType::I32, DbType::I64, DbType::STRING], "{using}");
+    }
+}
+
+/// `x IN (SELECT …)` of no row is false, and `NOT IN` true: as the list `()`
+/// it was refused for a column-only table's rows in row groups.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_delete_by_a_subquery_of_no_row() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TABLE zd (k int, v int) USING column_only").await;
+    ok(&db, &mut s, "INSERT INTO zd SELECT nullif(i, 6000), i % 7 FROM generate_series(1, 6000) i").await;
+    super::declared_partition_statements::analytics::move_waiting(&db, "zd").await.map_err(|e| e.1).unwrap();
+    ok(&db, &mut s, "CREATE TABLE ze (k int)").await;
+    let e = tag(&db, &mut s, "DELETE FROM zd WHERE nope IN (SELECT k FROM ze)").await.expect_err("a column that is not there");
+    assert!(e.contains("42703"), "{e}");
+    for (cond, want) in [
+        ("k IN (SELECT k FROM ze)", 0),
+        ("k = ANY (SELECT k FROM ze)", 0),
+        ("NOT (k NOT IN (SELECT k FROM ze))", 0),
+        ("k IN (SELECT k FROM ze) OR v = 3", 857),
+        ("v = 3 AND k NOT IN (SELECT k FROM ze)", 857),
+        // The NULL too.
+        ("k NOT IN (SELECT k FROM ze)", 6000),
+    ] {
+        ok(&db, &mut s, "BEGIN").await;
+        assert_eq!(tag(&db, &mut s, &format!("DELETE FROM zd WHERE {cond}")).await, Ok(format!("DELETE {want}")), "{cond}");
+        ok(&db, &mut s, "ROLLBACK").await;
     }
 }
