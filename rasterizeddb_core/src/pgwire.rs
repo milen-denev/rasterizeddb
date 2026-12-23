@@ -7646,7 +7646,18 @@ fn relation_column_names_carried(database: &Database, name: &str) -> Option<Vec<
     Some(names)
 }
 
-pub(crate) async fn describe_query(
+/// The box hides the future's type, as `executor::execute_attempt`'s does: a
+/// describe reads views and subqueries down to a table's counters, and
+/// spelled out that nests past the compiler's recursion limit where a
+/// session is spawned.
+pub(crate) fn describe_query<'a>(
+    database: &'a Arc<Database>,
+    query: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<Option<(Vec<(String, DbType)>, bool)>>> + Send + 'a>> {
+    Box::pin(describe_query_text(database, query))
+}
+
+async fn describe_query_text(
     database: &Arc<Database>,
     query: &str,
 ) -> io::Result<Option<(Vec<(String, DbType)>, bool)>> {
