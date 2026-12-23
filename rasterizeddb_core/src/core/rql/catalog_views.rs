@@ -2139,6 +2139,13 @@ async fn build(
             listed(rows)
         }
         "sequences" | "pg_sequences" => {
+            use crate::core::rql::sequence_catalog;
+            // Its value is for whoever may read it, as in PostgreSQL.
+            let reader = crate::core::cancel::viewer().filter(|v| view == "pg_sequences" && !v.superuser).map(|v| v.user);
+            let implicit = if reader.is_some() { sequence_catalog::implicit_sequences(database) } else { Vec::new() };
+            let readable = |name: &str| {
+                reader.as_deref().is_none_or(|role| sequence_catalog::allowed(database, &acl, role, "currval", name, &implicit))
+            };
             let rows = sequences
                 .iter()
                 .map(|seq| match view {
@@ -2170,8 +2177,8 @@ async fn build(
                         V::I(seq.increment),
                         V::B(seq.cycle),
                         V::I(seq.cache),
-                        seq.last.map_or(V::N, V::I),
-                        owner(&seq.name),
+                        seq.last.filter(|_| readable(&seq.name)).map_or(V::N, V::I),
+                        owner(seq.table.as_deref().unwrap_or(&seq.name)),
                     ],
                 })
                 .collect();
@@ -3002,6 +3009,8 @@ pub(crate) struct SequenceRow {
     pub(crate) cycle: bool,
     pub(crate) cache: i64,
     pub(crate) last: Option<i64>,
+    /// The table whose column it is, for an implicit one: its owner's too.
+    pub(crate) table: Option<String>,
 }
 
 /// Every sequence of `database` as `tx` sees it: each explicit one with its
@@ -3029,6 +3038,7 @@ pub(crate) async fn sequence_rows(
             cycle: def.cycle,
             cache: def.cache,
             last,
+            table: None,
         });
     }
     for (name, table, column) in sequence_catalog::implicit_sequences(database) {
@@ -3060,6 +3070,7 @@ pub(crate) async fn sequence_rows(
             cycle: false,
             cache: 1,
             last: sequence::current(database.id, &name).filter(|v| *v > 0),
+            table: Some(table),
         });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));

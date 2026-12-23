@@ -77,8 +77,14 @@ async fn resolve_target(database: &Arc<Database>, target: Target, tx: Option<TxI
             Resolved { keys: names.into_iter().map(pair).collect(), valid: privileges::SEQUENCE_PRIVILEGES, label: "sequence" }
         }
         Target::AllSequencesInSchema => {
-            let all = crate::core::rql::sequence_catalog::load(database, None, tx).await.map_err(|e| ("XX000", e))?;
-            Resolved { keys: all.into_iter().map(|s| pair(s.name)).collect(), valid: privileges::SEQUENCE_PRIVILEGES, label: "sequence" }
+            use crate::core::rql::sequence_catalog;
+            let all = sequence_catalog::load(database, None, tx).await.map_err(|e| ("XX000", e))?;
+            // The columns' too, as in PostgreSQL.
+            let mut names: Vec<String> = all.into_iter().map(|s| s.name).collect();
+            names.extend(sequence_catalog::owned_sequences(database).into_iter().map(|(name, _, _)| name));
+            names.sort();
+            names.dedup();
+            Resolved { keys: names.into_iter().map(pair).collect(), valid: privileges::SEQUENCE_PRIVILEGES, label: "sequence" }
         }
         Target::Routines { kind, names } => {
             let mut keys = Vec::new();
@@ -264,6 +270,31 @@ async fn set_companion(
     }
 }
 
+/// [`privileges::may_grant`], and for a column's sequence, which has no owner
+/// of its own here, what its table's owner may.
+fn may_grant(database: &Arc<Database>, rows: &[AclRow], me: &str, key: &str, label: &str, privilege: &str) -> bool {
+    use crate::core::rql::{sequence, sequence_catalog};
+    privileges::may_grant(rows, me, key, privilege)
+        || label == "sequence"
+            && sequence::explicit(database.id, key).is_none()
+            && sequence_catalog::table_of(&sequence_catalog::implicit_sequences(database), key)
+                .is_some_and(|table| privileges::owns(rows, me, table))
+}
+
+/// Whether `who` may read the sequence `name`; `None` when it is none.
+async fn may_read_sequence(database: &Arc<Database>, rows: &[AclRow], who: &str, name: &str) -> Option<bool> {
+    use crate::core::rql::{sequence, sequence_catalog};
+    if database.has_table(name) || database.views.contains(name) {
+        return None;
+    }
+    if Box::pin(sequence_catalog::ensure_loaded(database)).await.is_err() {
+        return Some(false);
+    }
+    let all = sequence_catalog::implicit_sequences(database);
+    (sequence::explicit(database.id, name).is_some() || sequence_catalog::table_of(&all, name).is_some())
+        .then(|| sequence_catalog::allowed(database, rows, who, "select", name, &all))
+}
+
 /// `role` as a statement names it, `CURRENT_USER`, `CURRENT_ROLE` and
 /// `SESSION_USER` as the roles they are.
 fn named_role(state: &SessionState, role: String) -> String {
@@ -422,7 +453,7 @@ where
                 }
                 for (table, shown) in &tables {
                     for p in &privs {
-                        if !admin && !privileges::may_grant(&rows, &me, table, privileges::column_privilege(p).map_or(p.as_str(), |(base, _)| base)) {
+                        if !admin && !may_grant(database, &rows, &me, table, label, privileges::column_privilege(p).map_or(p.as_str(), |(base, _)| base)) {
                             return Err(fail("42501", format!("permission denied for {label} {shown}")));
                         }
                         if let Some((base, columns)) = privileges::column_privilege(p) {
@@ -492,7 +523,7 @@ where
                 }
                 for (table, shown) in &tables {
                     for p in &privs {
-                        if !admin && !privileges::may_grant(&rows, &me, table, privileges::column_privilege(p).map_or(p.as_str(), |(base, _)| base)) {
+                        if !admin && !may_grant(database, &rows, &me, table, label, privileges::column_privilege(p).map_or(p.as_str(), |(base, _)| base)) {
                             return Err(fail("42501", format!("permission denied for {label} {shown}")));
                         }
                         if let Some((base, columns)) = privileges::column_privilege(p) {
@@ -1130,6 +1161,12 @@ async fn check_reading(
         if privilege == "SELECT" && asked.contains(&r.name) {
             continue;
         }
+        if let Some(allowed) = may_read_sequence(database, rows, me, &r.name).await {
+            if !allowed {
+                return Some(("42501", format!("permission denied for sequence {}", r.name)));
+            }
+            continue;
+        }
         // A locking read needs UPDATE besides SELECT, as in PostgreSQL: on
         // one column is enough.
         if privilege == "SELECT"
@@ -1697,7 +1734,8 @@ fn view_owner_refusal<'a>(
             {
                 continue;
             }
-            if !privileges::allows(rows, owner, &r.name, privilege) {
+            let sequence = may_read_sequence(database, rows, owner, &r.name).await;
+            if !sequence.unwrap_or_else(|| privileges::allows(rows, owner, &r.name, privilege)) {
                 return Some((
                     "42501",
                     format!("permission denied for table {}: the owner of view {} does not hold {privilege} on it", r.name, view.name),
@@ -1778,7 +1816,8 @@ pub(crate) async fn definer_refusal_of(
                 if privileges::engine_relation(&rows, &r.name) || !relation_exists(database, &r.name, tx).await {
                     continue;
                 }
-                if !privileges::allows(&rows, owner, &r.name, "SELECT") {
+                let sequence = may_read_sequence(database, &rows, owner, &r.name).await;
+                if !sequence.unwrap_or_else(|| privileges::allows(&rows, owner, &r.name, "SELECT")) {
                     return Some((
                         "42501",
                         format!("permission denied for table {}: the owner of SECURITY DEFINER function {name} does not hold SELECT on it", r.name),

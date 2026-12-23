@@ -1759,13 +1759,30 @@ pub(crate) async fn build_model(
     ready_of: &(dyn Fn(&Relation) -> bool + Sync),
     sizes: &HashMap<String, (i64, i64, i64)>,
 ) -> Model {
-    let acl = if database.has_table(crate::core::rql::privileges::ACL_TABLE) {
+    let mut acl = if database.has_table(crate::core::rql::privileges::ACL_TABLE) {
         crate::core::rql::privileges::load(database, tx)
             .await
             .unwrap_or_default()
     } else {
         Vec::new()
     };
+    // A column's sequence is listed as its table's owner's, as PostgreSQL's
+    // is: the ACL has no owner for it.
+    let of_columns: Vec<crate::core::rql::privileges::AclRow> = gathered
+        .sequences
+        .iter()
+        .filter_map(|s| {
+            let owner = crate::core::rql::privileges::owner_of(&acl, s.table.as_deref()?)?;
+            crate::core::rql::privileges::owner_of(&acl, &s.name).is_none().then(|| crate::core::rql::privileges::AclRow {
+                relation: s.name.clone(),
+                grantee: owner.to_string(),
+                privilege: "OWNER".to_string(),
+                grantor: owner.to_string(),
+                grantable: false,
+            })
+        })
+        .collect();
+    acl.extend(of_columns);
     let roles = roles(database, &acl).await;
     let owner = |relation: &str| {
         crate::core::rql::privileges::owner_of(&acl, relation)
@@ -4314,6 +4331,7 @@ mod tests {
                 cycle: false,
                 cache: 1,
                 last: None,
+                table: None,
             }],
             view_reads: vec![("big_orders".to_string(), vec!["orders".to_string()])],
             shared_descriptions: vec![(oid_of("shop"), 1262, "the shop".to_string())],

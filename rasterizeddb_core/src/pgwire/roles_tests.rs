@@ -842,3 +842,55 @@ async fn a_table_named_with_underscores_is_its_owners() {
     assert_eq!(first_cell(&db, &mut s, "SELECT n FROM __mine").await.as_deref(), Some("1"));
     refused(&db, &mut s, "DELETE FROM __mine").await;
 }
+
+/// A sequence is read by who may: its own grants for one `CREATE SEQUENCE`
+/// made, its table's owner's and readers' for a SERIAL column's, and whoever
+/// was granted either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sequence_is_read_by_who_was_granted_it() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["alice", "bob", "carol"]).await;
+    ok(&db, &mut s, "GRANT CREATE ON SCHEMA public TO alice, bob, carol").await;
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "CREATE SEQUENCE own_seq START 7").await;
+    ok(&db, &mut s, "CREATE TABLE kk (id SERIAL PRIMARY KEY, v INT)").await;
+    ok(&db, &mut s, "INSERT INTO kk (v) VALUES (1), (2)").await;
+    ok(&db, &mut s, "SELECT nextval('own_seq')").await;
+    let read = |name: &str| format!("SELECT last_value FROM {name}");
+    for (name, value) in [("own_seq", "7"), ("kk_id_seq", "2")] {
+        act_as(&mut s, Some("bob"));
+        for sql in [read(name), format!("SELECT (SELECT last_value FROM {name})"), format!("CREATE TABLE took AS SELECT * FROM {name}")] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("42501") && e.contains(&format!("permission denied for sequence {name}")), "{sql}: {e}");
+        }
+        act_as(&mut s, Some("alice"));
+        assert_eq!(first_cell(&db, &mut s, &read(name)).await.as_deref(), Some(value));
+        // Its owner's to give, a column's as well.
+        ok(&db, &mut s, &format!("GRANT SELECT ON SEQUENCE {name} TO bob")).await;
+        act_as(&mut s, Some("bob"));
+        assert_eq!(first_cell(&db, &mut s, &read(name)).await.as_deref(), Some(value));
+        refused(&db, &mut s, &format!("SELECT nextval('{name}')")).await;
+    }
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO bob").await;
+    act_as(&mut s, Some("bob"));
+    assert_eq!(first_cell(&db, &mut s, "SELECT nextval('kk_id_seq')").await.as_deref(), Some("3"));
+    refused(&db, &mut s, "SELECT setval('kk_id_seq', 1)").await;
+    act_as(&mut s, None);
+    let owner = "SELECT pg_get_userbyid(relowner) FROM pg_class WHERE relname = 'kk_id_seq'";
+    assert_eq!(first_cell(&db, &mut s, owner).await.as_deref(), Some("alice"));
+    // Its grants go with its table, and with a rename of it.
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "ALTER TABLE kk RENAME TO mm").await;
+    act_as(&mut s, Some("bob"));
+    ok(&db, &mut s, "SELECT nextval('mm_id_seq')").await;
+    act_as(&mut s, Some("alice"));
+    ok(&db, &mut s, "DROP TABLE mm").await;
+    act_as(&mut s, Some("carol"));
+    ok(&db, &mut s, "CREATE TABLE mm (id SERIAL PRIMARY KEY, v INT)").await;
+    ok(&db, &mut s, "INSERT INTO mm (v) VALUES (1)").await;
+    act_as(&mut s, Some("bob"));
+    refused(&db, &mut s, "SELECT nextval('mm_id_seq')").await;
+    refused(&db, &mut s, &read("mm_id_seq")).await;
+}

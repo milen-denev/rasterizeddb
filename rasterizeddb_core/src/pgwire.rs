@@ -8020,7 +8020,7 @@ async fn describe_query_text(
     // A sequence read as a relation, as its row (`sequence_statements`).
     let sequence_rows;
     let stmt = match crate::core::rql::sequence_catalog::relations_as_rows(database, stmt) {
-        Ok(Some(text)) => {
+        Ok(Some((text, _))) => {
             sequence_rows = text;
             sequence_rows.as_str()
         }
@@ -13048,7 +13048,14 @@ where
     if database.has_table(crate::core::rql::privileges::ACL_TABLE)
         && let crate::core::rql::views::TableDdl::Drop { names, .. } = &ddl
     {
-        for name in names {
+        // And what was granted on its columns' sequences.
+        let loaded = Box::pin(crate::core::rql::sequence_catalog::ensure_loaded(database)).await.is_ok();
+        let sequences: Vec<String> = names
+            .iter()
+            .filter(|_| loaded)
+            .flat_map(|name| crate::core::rql::sequence_catalog::of_table(database, name))
+            .collect();
+        for name in names.iter().chain(&sequences) {
             let filter = format!("relation = {}", crate::auth::quote(name));
             if let Err(e) = crate::core::rql::privileges::delete_where(database, &filter, state.current_tx()).await {
                 fail_statement(state, stream, sqlstate_for(&e), &e).await?;

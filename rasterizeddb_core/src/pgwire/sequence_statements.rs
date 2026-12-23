@@ -172,16 +172,22 @@ pub(super) async fn prepare_statement(
     }
     // A sequence read as a relation (`SELECT last_value FROM s`), as its row.
     match sequence_catalog::relations_as_rows(database, stmt)? {
-        Some(rows) => Ok(Some(prepare_calls(database, tx, &rows, role).await?.unwrap_or(rows))),
+        Some((rows, read)) => {
+            if let Some(role) = role {
+                let asked = read.iter().map(|name| ("select", name.clone())).collect();
+                let denied = denied_calls(database, tx, asked, role).await?;
+                if let Some(name) = read.into_iter().find(|name| denied.contains(&("select", name.clone()))) {
+                    return Err(("42501", format!("permission denied for sequence {name}")));
+                }
+            }
+            Ok(Some(prepare_calls(database, tx, &rows, role).await?.unwrap_or(rows)))
+        }
         None => prepare_calls(database, tx, stmt, role).await,
     }
 }
 
 /// The refusal when `role` may not make the sequence calls `stmt` makes
-/// (R2), as PostgreSQL checks them: `nextval` needs USAGE or UPDATE,
-/// `currval` USAGE or SELECT, `setval` UPDATE. A SERIAL or identity
-/// column's sequence, which has no ACL of its own here, is its table's: a
-/// write to the table lets it advance, a read lets it be read.
+/// (R2), as PostgreSQL checks them ([`sequence_catalog::allowed`]).
 async fn sequence_refusal(database: &Arc<Database>, tx: Option<TxId>, stmt: &str, role: &str) -> Option<(&'static str, String)> {
     let calls = sequence_catalog::calls_in(stmt);
     if calls.is_empty() {
@@ -197,7 +203,8 @@ async fn sequence_refusal(database: &Arc<Database>, tx: Option<TxId>, stmt: &str
     }
 }
 
-/// Those of `calls` (a function and a sequence) that `role` may not make.
+/// Those of `calls` (a function, or `select`, and a sequence) that `role` may
+/// not make.
 async fn denied_calls(
     database: &Arc<Database>,
     tx: Option<TxId>,
@@ -209,29 +216,9 @@ async fn denied_calls(
     let Ok(rows) = privileges::load_shared(database, tx).await else {
         return Err(("42501", "permission denied: the privileges could not be read".to_string()));
     };
-    let mut implicit = None;
+    let implicit = if calls.is_empty() { Vec::new() } else { sequence_catalog::implicit_sequences(database) };
     for (func, name) in calls {
-        let explicit = privileges::owner_of(&rows, &name).is_some();
-        let (relation, needs): (String, &[&str]) = if explicit {
-            (name.clone(), match func {
-                "nextval" => &["USAGE", "UPDATE"],
-                "currval" => &["USAGE", "SELECT"],
-                _ => &["UPDATE"],
-            })
-        } else {
-            let all = implicit.get_or_insert_with(|| sequence_catalog::implicit_sequences(database));
-            // Its column's own table, by which it is named; not one that
-            // reads it too (`CREATE TABLE … (LIKE …)`), which may be
-            // another's.
-            let own = |(s, table, column): &&(String, String, String)| *s == format!("{table}_{column}_seq").to_ascii_lowercase();
-            let mut readers = all.iter().filter(|(s, _, _)| *s == name);
-            match readers.clone().find(own).or_else(|| readers.next()) {
-                Some((_, table, _)) => (table.clone(), if func == "currval" { &["SELECT"] } else { &["INSERT", "UPDATE"] }),
-                // Neither owned nor a column's: a superuser's alone.
-                None => (name.clone(), &["USAGE"]),
-            }
-        };
-        if !needs.iter().any(|p| privileges::allows(&rows, role, &relation, p)) {
+        if !sequence_catalog::allowed(database, &rows, role, func, &name, &implicit) {
             denied.insert((func, name));
         }
     }
@@ -518,7 +505,14 @@ where
             for def in all.iter().filter(|d| {
                 d.owned_by.split('.').next().is_some_and(|t| names.iter().any(|n| n.eq_ignore_ascii_case(t)))
             }) {
-                if let Err(e) = sequence_catalog::remove(database, &def.name, tx).await {
+                // With its owner and grants: kept, one made later under the
+                // name was the first one's owner's.
+                let filter = format!("relation = {}", crate::auth::quote(&def.name));
+                let mut gone = sequence_catalog::remove(database, &def.name, tx).await;
+                if gone.is_ok() && database.has_table(crate::core::rql::privileges::ACL_TABLE) {
+                    gone = crate::core::rql::privileges::delete_where(database, &filter, tx).await;
+                }
+                if let Err(e) = gone {
                     fail_statement(state, stream, sqlstate_for(&e), &e).await?;
                     return Ok(true);
                 }

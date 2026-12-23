@@ -1673,6 +1673,17 @@ pub fn allows(rows: &[AclRow], role: &str, relation: &str, privilege: &str) -> b
     if acting.iter().any(|r| r == owner) {
         return true;
     }
+    granted_to(rows, &acting, relation, privilege)
+}
+
+/// Whether `privilege` on `relation` was granted to `role`, one it is a
+/// member of or PUBLIC, whether it has an owner here or not: a column's
+/// sequence is its table's (`sequence_catalog::allowed`).
+pub fn granted(rows: &[AclRow], role: &str, relation: &str, privilege: &str) -> bool {
+    granted_to(rows, &roles_of(rows, role), relation, privilege)
+}
+
+fn granted_to(rows: &[AclRow], acting: &[String], relation: &str, privilege: &str) -> bool {
     // Granted under the name the owner's row has, or since under this one.
     let held = held_name(rows, relation);
     rows.iter().any(|r| {
