@@ -2560,6 +2560,16 @@ async fn move_rows<S: StorageIO>(table: &Table<S>, tx: u64, one: bool) -> io::Re
     Ok((moved, among.is_some()))
 }
 
+/// Waits for a write of `table`'s manifest that is still under way. It is a
+/// task of its own and outlives a statement that was dropped, which then no
+/// longer holds the table's gate. For [`Table::retire`]: the instance that
+/// follows must not write the same file beside it.
+pub(crate) async fn writes_ended<S: StorageIO>(table: &Table<S>) {
+    // (The state is let go of first: the write may be waited for there too.)
+    let writing = table.columnar_changes.state.lock().await.writing.clone();
+    drop(writing.lock_owned().await);
+}
+
 /// Whether a query that finds unfrozen rows starts a background freeze
 /// (`RDB_COLUMNAR_REFREEZE=0` turns it off; a load still freezes).
 pub fn refreeze_enabled() -> bool {

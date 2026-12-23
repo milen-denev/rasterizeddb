@@ -2485,6 +2485,8 @@ impl<S: StorageIO> Table<S> {
         // writes row groups, into files that are another table's by then.
         if self.schema.special.is_columnar() {
             let _frozen = self.compaction_gate.write().await;
+            #[cfg(feature = "columnar")]
+            crate::core::columnar::store::writes_ended(self).await;
         }
         #[cfg(feature = "columnar")]
         if self.schema.special.is_column_only()
