@@ -2016,14 +2016,19 @@ Refused by name rather than run in part:
 ## Added surfaces
 
 - **Another session's statement or session**: `pg_cancel_backend(pid)` and
-  `pg_terminate_backend(pid [, timeout])`, alone or over `pg_stat_activity`,
-  for sessions of every protocol. A role may signal its own sessions and those
+  `pg_terminate_backend(pid [, timeout])`, in a select list, a `WHERE` or
+  alone in a `FROM`, over `pg_stat_activity` or any rows, for sessions of every
+  protocol. A role may signal its own sessions and those
   of a role it is a member of, a member of `pg_signal_backend` any session but
   a superuser's, and only the server's administrator a session of another
   database (42501 otherwise). An unknown pid answers `f` with a warning. An
   ended native session answers 57P01 from then on; its socket closes when the
-  client leaves, or by the idle limit. The calls are refused (0A000) inside
-  another expression or in a `WHERE`.
+  client leaves, or by the idle limit. The calls are refused (0A000), and
+  nobody is signalled, where it is not known which rows they are evaluated
+  for: in a `CASE`, a `COALESCE`, a `FILTER` or beside an `OR`, in a `WHERE`
+  beside a `LIMIT`, in an `ORDER BY` or a join's condition, and in a subquery
+  that is not read whole. In a `WHERE` they reach only rows the other
+  conditions take, whatever the order they are written in.
 - **`EXPLAIN (FORMAT JSON)` and `(FORMAT XML)`**: the steps the text form
   prints, as a tree of `Plan` objects with `Node Type`, `Relation Name`,
   `Filter` and the like. A step is named by what this engine does (`Scan`), not

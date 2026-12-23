@@ -163,7 +163,7 @@ async fn another_customers_session_is_not_there_to_signal() {
         clerk.told();
         for call in ["pg_cancel_backend", "pg_terminate_backend"] {
             assert_eq!(clerk.rows(&format!("SELECT {call}({pid})")).await, ["f"], "{call} {pid}");
-            assert_eq!(clerk.told(), [format!("WARNING 01000: PID {pid} is not a PostgreSQL server process")], "{call}");
+            assert_eq!(clerk.told(), [format!("WARNING 01000: PID {pid} is not a PostgreSQL backend process")], "{call}");
         }
     }
     assert_eq!(other.rows("SELECT 1").await, ["1"], "it goes on");

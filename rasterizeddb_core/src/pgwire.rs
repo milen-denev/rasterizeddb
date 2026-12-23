@@ -23753,6 +23753,20 @@ async fn send_error_response_at<S>(stream: &mut S, sqlstate: &str, message: &str
 where
     S: AsyncWrite + Unpin,
 {
+    // The statement of a session `pg_terminate_backend` ended: its client is
+    // told of the end, once, and not of a statement it might send again.
+    if sqlstate == "57014"
+        && INTERNAL_RUN.try_with(|_| ()).is_err()
+        && current_session_cancel()
+            .is_some_and(|s| s.is_terminated() && s.activity.lock().unwrap_or_else(|e| e.into_inner()).protocol == "postgres")
+    {
+        bounded_final_write(SESSION_END_WRITE_BOUND, async {
+            send_fatal_error_response(stream, "57P01", "terminating connection due to administrator command").await?;
+            stream.flush().await
+        })
+        .await?;
+        return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "the session was ended by pg_terminate_backend"));
+    }
     // Whatever the statement raised before it failed goes first, as
     // PostgreSQL sends it (`RAISE NOTICE` then `RAISE EXCEPTION`): it was
     // dropped with the statement's notices when no completion followed.
@@ -23790,10 +23804,12 @@ where
         .flatten()
         .map(|rest| format!("A field with {}.", rest.trim_end_matches('.')));
     let message = if overflow_detail.is_some() { "numeric field overflow" } else { message };
+    let denied = (sqlstate == "42501").then(|| signal::detail(message)).flatten();
+    let message = denied.map_or(message, |(head, _)| head);
     payload.push(b'M');
     payload.extend_from_slice(fk.as_ref().map_or(message, |f| f.message).as_bytes());
     payload.push(0);
-    if let Some(detail) = &overflow_detail {
+    if let Some(detail) = overflow_detail.as_deref().or(denied.map(|(_, detail)| detail)) {
         payload.push(b'D');
         payload.extend_from_slice(detail.as_bytes());
         payload.push(0);

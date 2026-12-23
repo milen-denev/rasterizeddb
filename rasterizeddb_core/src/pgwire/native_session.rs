@@ -1448,6 +1448,10 @@ impl NativeSession {
             }
         }
         self.keep_temp_tables(state);
+        // Cancelled by the end of the session, not by a caller.
+        if answer.first() == Some(&3) && super::current_session_cancel().is_some_and(|s| s.is_terminated()) {
+            return native_error("57P01", ENDED_MESSAGE);
+        }
         answer
     }
 
