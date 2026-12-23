@@ -60,6 +60,8 @@ pub(crate) fn rewrite(sql: &str) -> Option<String> {
         return None;
     }
     let mut edits = Vec::new();
+    // `CREATE TABLE … AS`: a name its list gives twice is refused.
+    let table = !front_end && text.is(0, "CREATE") && (1..5).find(|&i| text.is(i, "TABLE") || text.is(i, "VIEW")).is_some_and(|i| text.is(i, "TABLE"));
     // Whether the statement's own list is still to come.
     let mut first = !front_end && ["SELECT", "WITH", "CREATE"].iter().any(|w| text.is(0, w));
     for i in 0..text.t.len() {
@@ -94,12 +96,24 @@ pub(crate) fn rewrite(sql: &str) -> Option<String> {
         let apart = if held { names_apart(&text, &items, (i, hi), !front_end) } else { Vec::new() };
         let mut given: Vec<String> = Vec::new();
         for (n, &(l, h)) in items.iter().enumerate() {
+            let own = table && !nested;
             let name = match apart.get(n) {
+                // (It is named where it is run, `executor::scalar_subquery_label`.)
+                Some(Some(_)) if own && is_subquery(&text, l, h) => continue,
                 Some(Some(name)) => name.clone(),
                 _ if front_end => continue,
                 _ => {
-                    let query = if nested { (up + 1, hi) } else { (0, hi) };
-                    let Some(name) = name_to_write(&text, l, h, query, nested) else { continue };
+                    // Beside a cast subquery of a table's own list only the
+                    // clauses after the list could read its name.
+                    let query = if nested {
+                        (up + 1, hi)
+                    } else if own && text.paren(l) && (text.is(l + 1, "SELECT") || in_brackets(&text, l, h)) {
+                        (to, hi)
+                    } else {
+                        (0, hi)
+                    };
+                    let subquery = (nested && is_subquery(&text, l, h)) || (own && in_brackets(&text, l, h));
+                    let Some(name) = name_to_write(&text, l, h, query, subquery) else { continue };
                     // A relation has a name once.
                     if nested && given.contains(&name) {
                         continue;
@@ -118,6 +132,16 @@ pub(crate) fn rewrite(sql: &str) -> Option<String> {
 /// Whether the item in `l..h` is a subquery and nothing more.
 fn is_subquery(text: &Text<'_>, l: usize, h: usize) -> bool {
     text.paren(l) && text.is(l + 1, "SELECT") && text.t[l].mate == h - 1
+}
+
+/// Whether it is one in brackets of its own, `((SELECT …))`.
+fn in_brackets(text: &Text<'_>, mut l: usize, mut h: usize) -> bool {
+    let given = l;
+    while h > l && text.paren(l) && text.paren(l + 1) && text.t[l].mate == h - 1 {
+        l += 1;
+        h -= 1;
+    }
+    l > given && is_subquery(text, l, h)
 }
 
 /// What of the query whose `SELECT` is at `at` is read by the names it gives.
@@ -306,8 +330,8 @@ fn names_apart(text: &Text<'_>, items: &[(usize, usize)], query: (usize, usize),
 }
 
 /// The name of the item in `l..h` of the query in `query`, when it is one of
-/// those and has none.
-fn name_to_write(text: &Text<'_>, l: usize, h: usize, query: (usize, usize), nested: bool) -> Option<String> {
+/// those and has none. `subquery`: it is one whose name has to be written.
+fn name_to_write(text: &Text<'_>, l: usize, h: usize, query: (usize, usize), subquery: bool) -> Option<String> {
     if l >= h {
         return None;
     }
@@ -316,7 +340,7 @@ fn name_to_write(text: &Text<'_>, l: usize, h: usize, query: (usize, usize), nes
     if text.t[l].kind == Kind::Word && text.paren(l + 1) && text.t[l + 1].mate == h - 1 && !own(l) {
         return None;
     }
-    let rewritten = (nested && is_subquery(text, l, h))
+    let rewritten = subquery
         || (l..h).any(|i| {
             own(i)
                 || (text.is(i, "AT") && text.is(i + 1, "TIME") && text.is(i + 2, "ZONE"))
@@ -375,6 +399,13 @@ mod tests {
             "SELECT x.max FROM (SELECT id, (SELECT max(id) FROM b) FROM a) x",
             "SELECT x.max FROM (SELECT id, (SELECT max(id) FROM b) AS \"max\" FROM a) x",
         );
+        // The subquery reads `k` itself.
+        check(
+            "CREATE TABLE t AS SELECT (SELECT max(d) FROM b), (SELECT k FROM b)::int8 FROM a",
+            "CREATE TABLE t AS SELECT (SELECT max(d) FROM b), (SELECT k FROM b)::int8 AS \"k\" FROM a",
+        );
+        check("CREATE TABLE t AS SELECT k, ((SELECT d FROM b)) FROM a", "CREATE TABLE t AS SELECT k, ((SELECT d FROM b)) AS \"d\" FROM a");
+        check("CREATE TABLE t AS SELECT (SELECT k FROM b), (SELECT k FROM b)", "(as written)");
     }
 
     #[test]

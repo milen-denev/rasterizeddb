@@ -325,10 +325,11 @@ pub(super) fn literal_types(database: &Database, sql: &str, count: usize) -> Box
                 }
                 Certain::Cast
             }
-            None => match beside_a_column(&toks, i) {
-                Some(at) => {
-                    if let Some(place) = placed.get_mut(*n - 1).filter(|p| p.is_none()) {
-                        *place = column_at(database, &relations(&toks), &[], &toks, Some(at));
+            None => match context.literal_beside(i) {
+                Some(oid) => {
+                    // (A boolean's text is quoted, and so typed text.)
+                    if let Some(place) = placed.get_mut(*n - 1).filter(|p| matches!(p, None | Some(16))) {
+                        *place = Some(oid);
                     }
                     Certain::Cast
                 }
@@ -365,35 +366,6 @@ pub(super) fn literal_types(database: &Database, sql: &str, count: usize) -> Box
             }
         })
         .collect()
-}
-
-/// The lone column whose type the parameter at token `i` takes as an item of
-/// `ARRAY[column, $1]` or beside `&` and `|`: a bit string bound to `0110`
-/// was the number 110 there.
-fn beside_a_column(toks: &[Tok], i: usize) -> Option<usize> {
-    let bit_operator = |k: usize| matches!(toks.get(k), Some(Tok::Op(op)) if op == "&" || op == "|");
-    let ends = |k: usize| matches!(toks.get(k), None | Some(Tok::Close | Tok::Comma | Tok::Other | Tok::Ident(..)));
-    if i >= 2 && bit_operator(i - 1) && matches!(toks[i - 2], Tok::Ident(..)) && (i == 2 || ends(i - 3)) {
-        return Some(i - 2);
-    }
-    if bit_operator(i + 1) && matches!(toks.get(i + 2), Some(Tok::Ident(..))) && ends(i + 3) {
-        return Some(i + 2);
-    }
-    // The items of the constructor, each one token.
-    let item = |t: &Tok| matches!(t, Tok::Param(_) | Tok::Comma | Tok::Str | Tok::Ident(..));
-    let open = (0..i).rev().find(|&k| !item(&toks[k]))?;
-    if toks[open] != Tok::Other || !open.checked_sub(1).is_some_and(|k| toks[k].keyword("ARRAY")) {
-        return None;
-    }
-    let close = (i..toks.len()).find(|&k| !item(&toks[k]))?;
-    if toks[close] != Tok::Other {
-        return None;
-    }
-    (open + 1..close).find(|&k| {
-        matches!(&toks[k], Tok::Ident(_, name) if !["NULL", "TRUE", "FALSE"].iter().any(|w| name.eq_ignore_ascii_case(w)))
-            && !matches!(toks[k - 1], Tok::Ident(..))
-            && !matches!(toks[k + 1], Tok::Ident(..))
-    })
 }
 
 /// Whether the parameter at token `i` is only tested for NULL there.
