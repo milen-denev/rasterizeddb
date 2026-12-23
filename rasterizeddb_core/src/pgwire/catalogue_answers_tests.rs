@@ -62,6 +62,15 @@ async fn a_partial_index_follows_a_renamed_column_and_a_block() {
         "ib_b|CREATE INDEX ib_b ON public.ib USING btree (\"My Col\") WHERE (id IN (1, 2))",
     ];
     assert_eq!(shown(pg_rows(&db, &mut s, listed).await), held);
+    // One whose expression or predicate reads a dropped column goes with it.
+    ok(&db, &mut s, "CREATE TABLE ig (a text, b int, c date)").await;
+    ok(&db, &mut s, "CREATE INDEX ig_e ON ig (lower(a), b)").await;
+    ok(&db, &mut s, "CREATE INDEX ig_p ON ig (b) WHERE length(a) > 3").await;
+    ok(&db, &mut s, "CREATE INDEX ig_c ON ig (b) WHERE c > date '2020-01-01' AND b IS NOT NULL").await;
+    let left = "SELECT indexname FROM pg_indexes WHERE tablename = 'ig' ORDER BY 1";
+    assert_eq!(shown(pg_rows(&db, &mut s, left).await), ["ig_c", "ig_e", "ig_p"]);
+    ok(&db, &mut s, "ALTER TABLE ig DROP COLUMN a").await;
+    assert_eq!(shown(pg_rows(&db, &mut s, left).await), ["ig_c"]);
     // A block's DROP: taken back with it, and done with it.
     for (end, left) in [("ROLLBACK", 2), ("COMMIT", 0)] {
         ok(&db, &mut s, "BEGIN").await;
@@ -151,6 +160,8 @@ async fn arrays_in_a_select_list_stand_side_by_side() {
     let (names, rows) = pg_named(&db, &mut s, sql).await;
     assert_eq!(names, ["id", "generate_subscripts", "v"]);
     assert_eq!(shown(rows), ["1|1|1", "1|2|2", "3|1|7"]);
+    let sql = "SELECT unnest(ARRAY[4, 5]) AS u, generate_subscripts(ARRAY[4, 5], 1)";
+    assert_eq!(shown(pg_rows(&db, &mut s, sql).await), ["4|1", "5|2"]);
     let sql = "SELECT * FROM rfa r, unnest(r.a, r.b) WITH ORDINALITY k(x, y, n) ORDER BY id, n";
     let (names, rows) = pg_named(&db, &mut s, sql).await;
     assert_eq!(names, ["id", "a", "b", "x", "y", "n"]);
@@ -211,6 +222,35 @@ async fn a_table_a_cursor_reads_is_not_changed_under_it() {
             assert!(refused.contains("55006") && refused.contains(&message), "{query}: {change}: {refused}");
             ok(&db, &mut s, "ROLLBACK").await;
         }
+    }
+    // What depends on the table comes first, and the view is still there.
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "DECLARE b CURSOR FOR SELECT * FROM c1").await;
+    let refused = send(&db, &mut s, "DROP TABLE c1").await.unwrap_err();
+    assert!(refused.contains("2BP01"), "{refused}");
+    ok(&db, &mut s, "ROLLBACK").await;
+    assert!(pg_rows(&db, &mut s, "SELECT id FROM vc").await.is_empty());
+    // A partition under its parent's cursor, and a temporary table.
+    ok(&db, &mut s, "CREATE TABLE cp (id int, m int) PARTITION BY LIST (m)").await;
+    ok(&db, &mut s, "CREATE TABLE cp1 PARTITION OF cp FOR VALUES IN (1)").await;
+    ok(&db, &mut s, "CREATE TABLE cp2 PARTITION OF cp FOR VALUES IN (2)").await;
+    ok(&db, &mut s, "CREATE TEMP TABLE ct (id int)").await;
+    for (read, change, refusal) in [
+        ("cp", "DROP TABLE cp1", Some("cannot DROP TABLE \"cp1\"")),
+        ("cp", "TRUNCATE cp1", Some("cannot TRUNCATE \"cp1\"")),
+        ("cp1", "DROP TABLE cp", Some("cannot DROP TABLE \"cp1\"")),
+        ("cp1", "DROP TABLE cp2", None),
+        ("ct", "DROP TABLE ct", Some("cannot DROP TABLE \"ct\"")),
+        ("ct", "TRUNCATE ct", Some("cannot TRUNCATE \"ct\"")),
+    ] {
+        ok(&db, &mut s, "BEGIN").await;
+        ok(&db, &mut s, &format!("DECLARE b CURSOR FOR SELECT * FROM {read}")).await;
+        match (send(&db, &mut s, change).await, refusal) {
+            (Ok(_), None) => {}
+            (Err(e), Some(message)) => assert!(e.contains("55006") && e.contains(message), "{read}: {change}: {e}"),
+            (other, _) => panic!("{read}: {change}: {other:?}"),
+        }
+        ok(&db, &mut s, "ROLLBACK").await;
     }
     // Another table, a rename, a WITH item of that name, and a closed cursor.
     ok(&db, &mut s, "BEGIN").await;
