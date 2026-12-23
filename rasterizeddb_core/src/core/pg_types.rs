@@ -683,6 +683,16 @@ pub fn bits_of_integer(value: i64, n: u32) -> Vec<u8> {
     encode_bits(&bits)
 }
 
+/// A stored bit string cast to an integer of `width` bits, as `bittoint4` and
+/// `bittoint8` read it: its bits, so 32 of them can be negative. `None` when
+/// it has more.
+pub fn integer_of_bits(bytes: &[u8], width: u32) -> Option<i64> {
+    let count = bit_count(bytes).filter(|n| *n <= width && *n <= 64)?;
+    let all = bytes[4..].iter().fold(0u64, |all, b| (all << 8) | u64::from(*b));
+    let value = all >> ((bytes.len() - 4) as u32 * 8 - count);
+    Some(if width == 32 { i64::from(value as u32 as i32) } else { value as i64 })
+}
+
 /// A stored bit string assigned to a column of `n` bits: refused when it is
 /// of another length than `bit(n)` (22026), or longer than `bit varying(n)`
 /// (22001). Zeros past the length are no exception, as spaces are for text.

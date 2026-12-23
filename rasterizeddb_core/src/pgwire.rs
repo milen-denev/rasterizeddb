@@ -5017,10 +5017,10 @@ where
     // into a text column is rendered as its value (`'007'` stored as `7`,
     // `'+15551234'` as `15551234`). A parameter's text is stored as sent, as
     // PostgreSQL stores an unknown-typed value in a text column, so one bound
-    // where a text column takes it is typed `text` and quoted. So
-    // is one beside an interval, a `real`, a date and every other type a bare
-    // number is not of (`param_infer::literal_types`). Only a client
-    // that declared no type and did not describe the statement (libpq's
+    // where a text column takes it is typed `text` and quoted. One beside an
+    // interval, a `real`, a date and every other type a bare number is not of
+    // is typed so too (`param_infer::literal_types`). Only a client that
+    // declared no type and did not describe the statement (libpq's
     // `PQexecParams`, psql's `\bind`) reaches here with OID 0; the position
     // is read only then.
     let untyped_number = |p: &BoundParam| {
@@ -16190,7 +16190,9 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     }
     // `extract`, `date_part` and `date_trunc` of a unit there is not.
     // So with a length `varchar(n)`, `char(n)` or `bit(n)` cannot have.
-    if has(" not recognized for type ") || m.starts_with("length for type ") {
+    if has(" not recognized for type ")
+        || (has("length for type ") && (has(" must be at least 1") || has(" cannot exceed ")))
+    {
         return "22023";
     }
     // A regular-expression flag PostgreSQL refuses: invalid_parameter_value,

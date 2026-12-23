@@ -22647,8 +22647,14 @@ async fn text_type_change(
                 "SELECT {column} FROM {table} WHERE length({column}) {} {n} LIMIT 1",
                 if fixed { "<>" } else { ">" }
             );
-            if let Some(cell) = run_subquery(&probe, database, tx).await?.first().and_then(|r| r.columns.first()) {
+            if let Some(cell) = Box::pin(run_subquery(&probe, database, tx)).await?.first().and_then(|r| r.columns.first()) {
                 crate::core::pg_types::check_bit_length(cell.data.into_slice(), n, fixed)?;
+                // The row says one does not fit, whatever form its cell came in.
+                return Err(if fixed {
+                    format!("bit string length does not match type bit({n})")
+                } else {
+                    format!("bit string too long for type bit varying({n})")
+                });
             }
         }
         return Ok(type_modifier::text_typmod_records(&field.name, wanted, &schema.type_modifiers));

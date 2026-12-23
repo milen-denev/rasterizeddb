@@ -72,6 +72,11 @@ async fn expressions_answer_in_the_type_of_their_values() {
             (r#"SELECT id FROM v WHERE CASE WHEN bo THEN 'a' ELSE t END ~ 'a|b' ORDER BY id"#, Ok(r#"1 / 2"#)),
             (r#"SELECT id FROM v WHERE CASE WHEN bo THEN CASE WHEN k = 1 THEN 'c' END ELSE t END ~ '^b' ORDER BY id"#, Ok(r#"2"#)),
             (r#"SELECT id FROM v WHERE "Straße" ~ '^a' ORDER BY id"#, Ok(r#"1"#)),
+            (r#"SELECT id FROM v WHERE ta[1] ~ 'a' ORDER BY id"#, Ok(r#"1"#)),
+            (r#"SELECT id FROM v WHERE ta[1]::text ~ 'a' ORDER BY id"#, Ok(r#"1"#)),
+            (r#"SELECT id FROM v WHERE t::varchar(3) ~ 'b1' ORDER BY id"#, Ok(r#"1"#)),
+            (r#"SELECT mod((-9223372036854775808)::bigint, (-1)::bigint)"#, Ok(r#"0"#)),
+            (r#"SELECT B'101'::int, 5::bit(3)::int, (-1)::bit(32)::int, B'101'::bigint"#, Ok(r#"5|5|-1|5"#)),
             (r#"SELECT count(DISTINCT substring(t from '[a-z]+')) FROM v"#, Ok(r#"1"#)),
             (r#"SELECT id FROM v ORDER BY ARRAY[-k, id]"#, Ok(r#"3 / 2 / 1"#)),
             (r#"SELECT ARRAY[E'a\tb', E'c\nd', 'e f', 'g']::text"#, Ok(r#"{"a	b","c

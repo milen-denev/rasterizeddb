@@ -10924,6 +10924,13 @@ pub fn cast(value: Value, target: &DbType) -> Result<Value, String> {
     if db_type == *target {
         return Ok(Value::Data { bytes, db_type });
     }
+    // `B'101'::int` is 5, the number its bits are; through its text it was 101.
+    if db_type == DbType::BIT && matches!(target, DbType::I32 | DbType::I64) {
+        let width = if *target == DbType::I32 { 32 } else { 64 };
+        let value = crate::core::pg_types::integer_of_bits(&bytes, width).ok_or_else(|| integer_out_of_range(target))?;
+        let bytes = if width == 32 { (value as i32).to_le_bytes().to_vec() } else { value.to_le_bytes().to_vec() };
+        return Ok(Value::Data { bytes, db_type: target.clone() });
+    }
     // An infinite date is an infinite timestamp, and the other way round.
     if matches!(target, DbType::DATE | DbType::DATETIME | DbType::TIMESTAMP)
         && let Some(last) = crate::core::date_input::infinity_of(&db_type, &bytes)
