@@ -594,7 +594,7 @@ pub(crate) fn without_paths(text: &str, database: &Arc<Database>) -> String {
 }
 
 /// [`without_paths`] over `paths`, the database's own first.
-fn masked(text: &str, paths: &[String]) -> String {
+pub(super) fn masked(text: &str, paths: &[String]) -> String {
     let mut paths: Vec<(usize, &String)> = paths.iter().enumerate().filter(|(_, p)| !p.is_empty()).collect();
     // The longest first: one may begin another.
     paths.sort_by_key(|(_, p)| std::cmp::Reverse(p.len()));

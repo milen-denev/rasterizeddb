@@ -40,6 +40,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::database::identity;
 use super::*;
 
 /// Present in every branch's directory.
