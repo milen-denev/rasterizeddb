@@ -158,6 +158,9 @@ pub(super) struct Learned {
     /// The schema generation the templates were learned at.
     generation: u64,
     by_classes: Vec<(Vec<u8>, Slot)>,
+    /// The values that stand for an enum's label, with its labels, as they
+    /// were at a generation: one that is none is the text path's to refuse.
+    labels: Option<(u64, Vec<(usize, Vec<String>)>)>,
 }
 
 /// What to do with one execution.
@@ -170,6 +173,25 @@ pub(super) enum Step<'l> {
 }
 
 impl Learned {
+    /// Whether one of `literals` is no label of the enum column it is
+    /// compared with or assigned to.
+    pub(super) fn breaks_a_label(
+        &mut self,
+        database: &crate::core::database::Database,
+        sql: &str,
+        generation: u64,
+        literals: &[String],
+    ) -> bool {
+        use crate::core::rql::user_types;
+        if database.types.is_empty() {
+            return false;
+        }
+        if self.labels.as_ref().is_none_or(|(at, _)| *at != generation) {
+            self.labels = Some((generation, user_types::labelled_params(database, sql)));
+        }
+        self.labels.as_ref().is_some_and(|(_, labels)| user_types::breaks_a_label(labels, literals))
+    }
+
     /// The step for an execution of `sql` (its values as `$n`) with these
     /// values' literals.
     pub(super) fn step(&mut self, sql: &str, generation: u64, literals: &[String]) -> Step<'_> {

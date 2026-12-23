@@ -444,26 +444,26 @@ type and its labels. Enum values order by the labels' declared order, as
 PostgreSQL orders them, wherever a statement orders them: `ORDER BY` at any
 depth, in a window and in an aggregate; `<`, `<=`, `>`, `>=` and `[NOT]
 BETWEEN` against a label, a parameter or another value of the type, `ANY` and
-`ALL` of a list of labels, and rows (`(m, a) < (n, b)`); `min`,
-`max`, `greatest`, `least`, `percentile_disc` and `mode`. A value keeps its
+`ALL` of a list of labels or of an array column, and rows (`(m, a) < (n, b)`);
+`min`, `max`, `greatest`, `least`, `percentile_disc` and `mode`;
+`array_agg(DISTINCT m ORDER BY m)`. An array of the type (`mood[]`) orders by
+its elements in the same way. A value keeps its
 type through a derived table, a `WITH` query, a view, `coalesce`, `CASE` and
 the like. `enum_first`, `enum_last` and `enum_range` (one
-or two arguments) answer from the labels. A parameter that is no label matches nothing,
-where PostgreSQL refuses it (22P02). A column holds the label as `text`, kept to the labels by a hidden
+or two arguments) answer from the labels. A constant or a parameter compared
+with a value of the type that is no label is refused, as is one written to a
+column (22P02, `invalid input value for enum mood: "glad"`). A column holds the label as `text`, kept to the labels by a hidden
 constraint the type's `ALTER`s replace.
 
 Where it differs from PostgreSQL:
 
 - The labels' text is compared, not their order, beside a text expression
-  (`m > note`, `m > $1::text`), between two arrays of labels, against the
-  elements of an array column (`'ok' < ANY(labels)`), and by an aggregate
-  with both `DISTINCT` and `ORDER BY`. A column that `CREATE TABLE … AS` makes from an enum is `text`.
+  (`m > note`, `m > $1::text`). `SELECT unnest(labels) … ORDER BY 1, id` is
+  refused (0A000) where `id` is not in the select list. A column that `CREATE TABLE … AS` makes from an enum is `text`.
 - `DROP TYPE` of an enum that a view's query names is refused (2BP01), and
   with `CASCADE` too (0A000): drop the view first. A view made by 1.2.9 or
   earlier says `text` where its query named the type, until it is dropped and
   created again.
-- The 22P02 a column reports does not name the value (`invalid input value
-  for enum "Status"`); a cast's does.
 - A row's column is typed `text` on the wire and in `information_schema`.
 - `ALTER TABLE … ALTER COLUMN … TYPE <enum>` and `DROP TYPE … CASCADE` with
   columns of the type are refused (0A000); type statements are refused over

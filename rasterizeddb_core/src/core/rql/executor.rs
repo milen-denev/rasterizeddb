@@ -21514,6 +21514,13 @@ pub(crate) fn check_constraints_hold(
         match compiled.violated(row, &schema.fields, table_name, &constraint.name) {
             Ok(false) => {}
             Ok(true) => {
+                // A value that is no label of its enum type is refused when
+                // it is read, before any check: by the value.
+                if let Some(refusal) = schema.checks.iter().filter(|c| !c.is_deleted).find_map(|c| {
+                    crate::core::rql::user_types::EnumCheck::of(&c.name, &c.expression, &schema.fields)?.refused(row)
+                }) {
+                    return Err(refusal);
+                }
                 // The row is refused; under which name is PostgreSQL's
                 // choice (`check_reported_before`). Only now, on the way
                 // out, are the checks after this one judged.
@@ -22286,6 +22293,8 @@ pub(crate) struct UpdateRowChecks {
     /// Each check's name, compiled, and whether every column it reads is
     /// assigned a constant.
     checks: Vec<(String, CompiledCheck, bool)>,
+    /// Those that keep a column to an enum type, to name the value refused.
+    enums: Vec<crate::core::rql::user_types::EnumCheck>,
     /// The refusal of a row, for a check whose function cannot be called.
     uncallable: Option<String>,
     /// Set once a row has passed every check: the constant ones need no
@@ -22306,6 +22315,7 @@ impl UpdateRowChecks {
     ) -> Self {
         let mut out = UpdateRowChecks {
             checks: Vec::new(),
+            enums: Vec::new(),
             uncallable: None,
             constants_hold: std::sync::atomic::AtomicBool::new(false),
             bound: crate::core::rql::declared_partitions::updated_bound(&schema.name),
@@ -22336,6 +22346,7 @@ impl UpdateRowChecks {
             // recomputed generated column, holds an empty placeholder in the
             // plan: its value exists only once the row is read.
             let constant = columns.iter().all(|f| assigned(f.write_order)) && !columns.iter().any(|f| computed(f.write_order));
+            out.enums.extend(crate::core::rql::user_types::EnumCheck::of(&constraint.name, &constraint.expression, &schema.fields));
             out.checks.push((constraint.name.clone(), compiled, constant));
         }
         out
@@ -22381,6 +22392,9 @@ impl UpdateRowChecks {
             match compiled.violated(&row, fields, table_name, name) {
                 Ok(false) => {}
                 Ok(true) => {
+                    if let Some(refusal) = self.enums.iter().find_map(|e| e.refused(&row)) {
+                        return Err(refusal);
+                    }
                     // Under the name PostgreSQL reports
                     // (`check_reported_before`).
                     let mut reported = name.as_str();

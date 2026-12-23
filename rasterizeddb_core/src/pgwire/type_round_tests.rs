@@ -1,0 +1,175 @@
+//! Enum types, domains, `bit`, `char(n)`, documents in arrays and booleans:
+//! what a value's type makes of it in a comparison, an order, a set operation
+//! or a description. Every answer is PostgreSQL 18's; a row's values are
+//! joined by `|`, the rows by ` / `, and an error is `!` and its code and
+//! message.
+
+use super::feature_round_tests::{Rows, db, ok, q};
+use super::owner_tests::{Session, session};
+use super::untyped_param_tests::{bound, kinds};
+use super::*;
+
+fn joined(rows: &Rows) -> String {
+    let row = |r: &Vec<Option<String>>| r.iter().map(|v| v.as_deref().unwrap_or("NULL")).collect::<Vec<_>>().join("|");
+    rows.iter().map(row).collect::<Vec<_>>().join(" / ")
+}
+
+fn said(answer: Result<Rows, String>) -> String {
+    match answer {
+        Ok(rows) => joined(&rows),
+        Err(e) => {
+            let field = |k: char| e.split('\0').find_map(|f| f.strip_prefix(k)).unwrap_or("").to_string();
+            format!("!{} {}", field('C'), field('M'))
+        }
+    }
+}
+
+/// Every storage a table of these tests is made in, and what follows its
+/// columns there.
+fn storages() -> Vec<&'static str> {
+    let mut out = kinds().to_vec();
+    if out.len() > 1 {
+        out.push(" USING column_only");
+    }
+    out
+}
+
+/// Runs `cases` over tables made by `setup` (`{u}` is the storage) in each of
+/// `storages`, by the simple and the extended protocol. All that differ are
+/// reported, not the first alone.
+async fn answers_in(storages: &[&str], setup: &[&str], cases: &[(&str, &str)]) {
+    let mut wrong = Vec::new();
+    for using in storages {
+        let db = db().await;
+        let mut s = session(&db);
+        for sql in setup {
+            ok(&db, &mut s, &sql.replace("{u}", using)).await;
+        }
+        for (sql, expected) in cases {
+            let simple = said(q(&db, &mut s, sql).await);
+            let extended = said(bound(&db, &mut s, sql, &[]).await);
+            for (how, got) in [("simple", simple), ("extended", extended)] {
+                if got != *expected {
+                    wrong.push(format!("[{how}{using}] {sql}\n  expected {expected}\n  got      {got}"));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+async fn answers(setup: &[&str], cases: &[(&str, &str)]) {
+    answers_in(&storages(), setup, cases).await;
+}
+
+const ENUMS: &[&str] = &[
+    "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')",
+    "CREATE TABLE ta (id int, e mood, a mood[]){u}",
+    "INSERT INTO ta VALUES (1, 'happy', '{happy,sad}'), (2, 'sad', '{sad,happy}'), (3, 'ok', '{ok}'), (4, NULL, NULL), (5, 'ok', '{sad}')",
+];
+
+/// An array of an enum goes by its labels' declared order.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_array_of_an_enum_goes_by_the_labels_order() {
+    answers(ENUMS, &[
+        ("SELECT id FROM ta ORDER BY a, id", "5 / 2 / 3 / 1 / 4"),
+        ("SELECT id FROM ta ORDER BY a DESC, id", "4 / 1 / 3 / 2 / 5"),
+        ("SELECT min(a), max(a) FROM ta", "{sad}|{happy,sad}"),
+        ("SELECT id FROM ta WHERE a > '{ok}'", "1"),
+        ("SELECT id FROM ta WHERE a > ARRAY['ok']::mood[]", "1"),
+        ("SELECT id FROM ta WHERE a BETWEEN '{ok}' AND '{happy}'", "3"),
+        ("SELECT id FROM ta WHERE a NOT BETWEEN '{ok}' AND '{happy}' ORDER BY id", "1 / 2 / 5"),
+        ("SELECT id FROM ta WHERE 'ok' < ANY (a) ORDER BY id", "1 / 2"),
+        ("SELECT id FROM ta WHERE e > ANY (a) ORDER BY id", "1 / 5"),
+        ("SELECT id FROM ta WHERE a[1] < 'ok' ORDER BY id", "2 / 5"),
+        ("SELECT id FROM ta WHERE a[1] < a[2]", "2"),
+        ("SELECT ARRAY['ok']::mood[] < ARRAY['happy']::mood[]", "t"),
+        ("SELECT '{sad}'::mood[] < '{happy}'::mood[], 'sad'::mood < ANY ('{happy}'::mood[])", "t|t"),
+        ("SELECT greatest('{sad}'::mood[], '{happy}'::mood[])", "{happy}"),
+        ("SELECT a, count(*) FROM ta GROUP BY a ORDER BY a", "{sad}|1 / {sad,happy}|1 / {ok}|1 / {happy,sad}|1 / NULL|1"),
+        ("SELECT DISTINCT a FROM ta ORDER BY a", "{sad} / {sad,happy} / {ok} / {happy,sad} / NULL"),
+        ("SELECT unnest(a) u FROM ta ORDER BY u", "sad / sad / sad / ok / happy / happy"),
+        ("SELECT u FROM ta, unnest(a) u ORDER BY u, id", "sad / sad / sad / ok / happy / happy"),
+        ("SELECT id, rank() OVER (ORDER BY a) FROM ta ORDER BY id", "1|4 / 2|2 / 3|3 / 4|5 / 5|1"),
+        ("SELECT array_agg(a ORDER BY a) FROM ta WHERE id IN (3, 5)", "{{sad},{ok}}"),
+        ("SELECT id FROM ta WHERE a = '{ok}' OR a @> '{happy}' ORDER BY id", "1 / 2 / 3"),
+    ])
+    .await;
+}
+
+/// What `DISTINCT` gathers is sorted as the type sorts.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_distinct_aggregate_of_an_enum_goes_by_its_order() {
+    answers(ENUMS, &[
+        ("SELECT array_agg(DISTINCT e) FROM ta", "{sad,ok,happy,NULL}"),
+        ("SELECT array_agg(DISTINCT e ORDER BY e DESC) FROM ta", "{NULL,happy,ok,sad}"),
+        ("SELECT array_agg(DISTINCT e) FILTER (WHERE id < 4) AS z FROM ta", "{sad,ok,happy}"),
+        ("SELECT jsonb_agg(DISTINCT e ORDER BY e DESC) FROM ta WHERE id < 4", "[\"happy\", \"ok\", \"sad\"]"),
+        ("SELECT json_agg(DISTINCT e) FROM ta WHERE id < 4", "[\"sad\", \"ok\", \"happy\"]"),
+        ("SELECT id % 2, array_agg(DISTINCT e) FROM ta WHERE id < 4 GROUP BY 1 ORDER BY 1", "0|{sad} / 1|{ok,happy}"),
+    ])
+    .await;
+}
+
+/// A constant that is no label of the enum it stands for is an error, not an
+/// answer of no rows; a value a column refuses is named.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_constant_that_is_no_label_is_refused() {
+    const NONE: &str = "!22P02 invalid input value for enum mood: \"nosuch\"";
+    answers(ENUMS, &[
+        ("SELECT id FROM ta WHERE e = ANY ('{nosuch}')", NONE),
+        ("SELECT id FROM ta WHERE e = ANY ('{ok,nosuch}')", NONE),
+        ("SELECT id FROM ta WHERE e IN ('ok', 'nosuch')", NONE),
+        ("SELECT id FROM ta WHERE e = 'nosuch'", NONE),
+        ("SELECT id FROM ta WHERE a = '{nosuch}'", NONE),
+        ("SELECT id FROM ta WHERE a @> '{nosuch}'", NONE),
+        ("SELECT id FROM ta WHERE e IS DISTINCT FROM 'nosuch'", NONE),
+        ("SELECT coalesce(e, 'nosuch') FROM ta", NONE),
+        ("SELECT CASE e WHEN 'nosuch' THEN 1 END FROM ta", NONE),
+        ("INSERT INTO ta VALUES (9, 'nosuch', NULL)", NONE),
+        ("INSERT INTO ta VALUES (9, 'ok', '{ok,nosuch}')", NONE),
+        ("SELECT id FROM ta WHERE e IN ('ok', 'sad') ORDER BY id", "2 / 3 / 5"),
+        ("SELECT id FROM ta WHERE e = ANY ('{happy}')", "1"),
+    ])
+    .await;
+}
+
+/// The same of a bound value, once the statement runs from a learned parse
+/// too, and of an `UPDATE`'s.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_bound_value_that_is_no_label_is_refused() {
+    const NONE: &str = "!22P02 invalid input value for enum mood: \"nosuch\"";
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in ENUMS {
+        ok(&db, &mut s, &sql.replace("{u}", "")).await;
+    }
+    ok(&db, &mut s, "PREPARE p AS SELECT id FROM ta WHERE e = $1 ORDER BY id").await;
+    for (label, ids) in [("ok", "3 / 5"), ("sad", "2"), ("happy", "1"), ("nosuch", NONE), ("ok", "3 / 5")] {
+        assert_eq!(said(q(&db, &mut s, &format!("EXECUTE p('{label}')")).await), ids, "{label}");
+        assert_eq!(said(bound(&db, &mut s, "SELECT id FROM ta WHERE e = $1 ORDER BY id", &[label]).await), ids, "{label}");
+        assert_eq!(said(q(&db, &mut s, &format!("SELECT id FROM ta WHERE e = '{label}' ORDER BY id")).await), ids, "{label}");
+    }
+    let sql = "SELECT id FROM ta WHERE e = ANY ($1) ORDER BY id";
+    assert_eq!(said(bound(&db, &mut s, sql, &["{ok}"]).await), "3 / 5");
+    assert_eq!(said(bound(&db, &mut s, sql, &["{nosuch}"]).await), NONE);
+    for sql in ["UPDATE ta SET e = $1 WHERE id = 1 RETURNING id", "INSERT INTO ta VALUES (10, $1, NULL) RETURNING id"] {
+        assert_eq!(said(bound(&db, &mut s, sql, &["nosuch"]).await), NONE, "{sql}");
+    }
+}
+
+/// A keyed write kept as a template asks for a label as its text does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_repeated_write_refuses_what_is_no_label() {
+    let db = db().await;
+    let mut s = session(&db);
+    ok(&db, &mut s, "CREATE TYPE mood AS ENUM ('sad', 'ok', 'happy')").await;
+    ok(&db, &mut s, "CREATE TABLE w (id int PRIMARY KEY, n int, e mood)").await;
+    ok(&db, &mut s, "INSERT INTO w VALUES (1, 0, 'ok'), (2, 0, 'sad'), (3, 0, 'happy'), (4, 0, 'ok')").await;
+    let sql = "UPDATE w SET n = $1 WHERE id = $2 AND e = $3";
+    for (n, id, e) in [("5", "1", "ok"), ("6", "2", "sad"), ("7", "3", "happy"), ("8", "4", "ok")] {
+        bound(&db, &mut s, sql, &[n, id, e]).await.unwrap();
+    }
+    assert_eq!(said(bound(&db, &mut s, sql, &["9", "1", "nosuch"]).await), "!22P02 invalid input value for enum mood: \"nosuch\"");
+    assert_eq!(said(q(&db, &mut s, "SELECT n FROM w ORDER BY id").await), "5 / 6 / 7 / 8");
+}

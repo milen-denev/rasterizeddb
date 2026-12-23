@@ -360,7 +360,7 @@ pub fn display_name(name: &str) -> String {
 
 /// A violated enum constraint's error as PostgreSQL reports a value that is
 /// no label: 22P02, naming the type. The value is not in the engine's
-/// message, so it is not in this one.
+/// message, so it is not in this one ([`EnumCheck`] names it).
 pub fn violation(message: &str) -> Option<String> {
     let at = message.find(&format!("violates check constraint \"{CONSTRAINT_PREFIX}"))?;
     let name_at = at + "violates check constraint \"".len() + CONSTRAINT_PREFIX.len();
@@ -368,6 +368,111 @@ pub fn violation(message: &str) -> Option<String> {
     let name = &rest[..rest.find('"')?];
     let (ty, _) = name.rsplit_once("__")?;
     Some(format!("invalid input value for enum {}", display_name(ty)))
+}
+
+/// The labels an enum constraint's expression lists, each once.
+pub(crate) fn constraint_labels(expression: &str) -> Vec<String> {
+    let bytes = expression.as_bytes();
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(end) = skip_quoted(bytes, i).or_else(|| skip_comment(bytes, i)) else {
+            i += 1;
+            continue;
+        };
+        if bytes[i] == b'\''
+            && let Some(label) = literal(&expression[i..end])
+            && !out.contains(&label)
+        {
+            out.push(label);
+        }
+        i = end.max(i + 1);
+    }
+    out
+}
+
+/// The labels of the enum type of `column`, each as the literal a statement
+/// writes; `None` for a column of another type. For what runs a statement
+/// from an earlier one's parse, which skips [`rewrite`].
+pub(crate) fn label_literals(schema: &crate::core::row::schema::TableSchema, column: &str) -> Option<Vec<String>> {
+    schema.checks.iter().filter(|c| !c.is_deleted && !c.expression.contains("cardinality(")).find_map(|c| {
+        let (_, own) = constraint_parts(&c.name, &c.expression)?;
+        own.eq_ignore_ascii_case(column).then(|| constraint_labels(&c.expression).iter().map(|l| crate::auth::quote(l)).collect())
+    })
+}
+
+/// Whether one of `literals` stands where `labels` says a label has to, and
+/// is none.
+pub(crate) fn breaks_a_label(labels: &[(usize, Vec<String>)], literals: &[impl AsRef<str>]) -> bool {
+    labels.iter().any(|(at, known)| {
+        literals.get(*at).is_some_and(|l| l.as_ref().starts_with('\'') && !known.iter().any(|k| k == l.as_ref()))
+    })
+}
+
+/// The parameters an `UPDATE` or `DELETE` of one table compares with, or
+/// assigns to, its enum columns (`column = $n`), with those types' labels.
+pub(crate) fn labelled_params(database: &Database, sql: &str) -> Vec<(usize, Vec<String>)> {
+    use crate::core::rql::lock_set::{tokens_spanned, word_text, Tok};
+    let (toks, spans) = tokens_spanned(sql);
+    let word = |i: usize| match toks.get(i) {
+        Some(Tok::Word { text, quoted }) => Some(if *quoted { word_text(text, true) } else { text.to_ascii_lowercase() }),
+        _ => None,
+    };
+    let mut at = match word(0).as_deref() {
+        Some("update") => 1,
+        Some("delete") => 2,
+        _ => return Vec::new(),
+    };
+    while toks.get(at + 1) == Some(&Tok::Punct('.')) {
+        at += 2;
+    }
+    let Some(view) = word(at).and_then(|table| database.schema_view(&table)) else { return Vec::new() };
+    let mut out = Vec::new();
+    for i in at..toks.len().saturating_sub(2) {
+        if toks[i + 1] == Tok::Punct('=')
+            && let Some(column) = word(i)
+            && let Some(param) = sql[spans[i + 2].clone()].strip_prefix('$').and_then(|n| n.parse::<usize>().ok())
+            && let Some(at) = param.checked_sub(1)
+            && let Some(labels) = label_literals(view.schema(), &column)
+        {
+            out.push((at, labels));
+        }
+    }
+    out
+}
+
+/// The enum constraint of a column, to say which value of a row broke it.
+pub(crate) struct EnumCheck {
+    ty: String,
+    write_order: u64,
+    labels: Vec<String>,
+}
+
+impl EnumCheck {
+    /// `None` for a check that is no enum's.
+    pub(crate) fn of(name: &str, expression: &str, fields: &[crate::core::row::schema::SchemaField]) -> Option<Self> {
+        let (ty, column) = constraint_parts(name, expression)?;
+        let field = fields.iter().find(|f| !f.is_deleted && f.name.eq_ignore_ascii_case(&column))?;
+        Some(EnumCheck { ty, write_order: field.write_order, labels: constraint_labels(expression) })
+    }
+
+    /// PostgreSQL's 22P02 for the value of `row` that is no label.
+    pub(crate) fn refused(&self, row: &crate::core::row::row::Row) -> Option<String> {
+        use crate::core::db_type::DbType;
+        let id = crate::core::row::row::schema_id_of(self.write_order);
+        let column = row.columns.iter().find(|c| c.schema_id == id && c.column_type != DbType::NULL)?;
+        let bytes = column.data.into_slice();
+        let unknown = |value: &[u8]| {
+            let value = String::from_utf8_lossy(value);
+            (!self.labels.iter().any(|l| *l == value)).then(|| value.into_owned())
+        };
+        let value = if column.column_type == DbType::ARRAY {
+            crate::core::value_codec::decode_array_dims(bytes)?.2.into_iter().flatten().find_map(unknown)?
+        } else {
+            unknown(bytes)?
+        };
+        Some(format!("invalid input value for enum {}: \"{value}\"", display_name(&self.ty)))
+    }
 }
 
 /// The registry, read from the table once per process.
@@ -616,7 +721,7 @@ async fn rewrite_enums(database: &Arc<Database>, sql: &str, tx: Option<TxId>) ->
         }
         return Ok(None);
     }
-    let relations = if may_order(sql) { Box::pin(relations_of(database, sql, tx)).await? } else { Relations::default() };
+    let relations = if may_order(sql) || may_compare(sql) { Box::pin(relations_of(database, sql, tx)).await? } else { Relations::default() };
     let mut wanted = mentioned;
     wanted.extend(relations.types());
     wanted.sort();
@@ -699,8 +804,17 @@ fn ordered(sql: &str, defs: &[EnumType], table: &dyn Fn(&str) -> Option<enum_ord
 
 /// Whether `sql` has a word or an operator that orders values.
 fn may_order(sql: &str) -> bool {
+    let has = |word: &str| crate::core::sql_scan::contains_ignore_ascii_case(sql, word.as_bytes());
     sql.contains(['<', '>'])
-        || ["order", "between", "max", "min", "greatest", "least"]
+        || ["order", "between", "max", "min", "greatest", "least", "array_sort"].into_iter().any(has)
+        || (has("distinct") && has("_agg"))
+}
+
+/// Whether `sql` may compare a column with a string, which an enum's has to
+/// be a label of.
+fn may_compare(sql: &str) -> bool {
+    sql.contains('\'')
+        && ["where", "join", "case", "coalesce", "nullif", "having", "filter", "update", "distinct"]
             .iter()
             .any(|word| crate::core::sql_scan::contains_ignore_ascii_case(sql, word.as_bytes()))
 }
@@ -708,14 +822,15 @@ fn may_order(sql: &str) -> bool {
 /// The tables and views a statement may name, with their columns.
 #[derive(Default)]
 struct Relations {
-    /// Each table's columns, with the enum type of those that have one.
-    tables: Vec<(String, Vec<(String, Option<String>)>)>,
+    /// Each table's columns, with the enum type of those that have one and
+    /// whether the column is an array of it.
+    tables: Vec<(String, Vec<(String, Option<(String, bool)>)>)>,
     views: Vec<crate::core::rql::views::ViewDef>,
 }
 
 impl Relations {
     fn types(&self) -> Vec<String> {
-        self.tables.iter().flat_map(|(_, columns)| columns.iter().filter_map(|(_, ty)| ty.clone())).collect()
+        self.tables.iter().flat_map(|(_, columns)| columns.iter().filter_map(|(_, ty)| ty.as_ref().map(|(t, _)| t.clone()))).collect()
     }
 
     /// The columns by relation, each type an index into `defs`. A view's
@@ -725,7 +840,11 @@ impl Relations {
             .tables
             .into_iter()
             .map(|(table, columns)| {
-                let typed = |ty: Option<String>| ty.and_then(|t| defs.iter().position(|d| d.name == t));
+                let typed = |ty: Option<(String, bool)>| {
+                    let (name, array) = ty?;
+                    let at = defs.iter().position(|d| d.name == name)?;
+                    Some(if array { at | enum_order::ARRAY } else { at })
+                };
                 (table, columns.into_iter().map(|(c, ty)| (c, typed(ty))).collect())
             })
             .collect();
@@ -788,12 +907,14 @@ async fn relations_of(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> 
         }
         let Some(view) = database.schema_view(&name) else { continue };
         let schema = view.schema();
-        let enums: Vec<(String, String)> = schema
+        let enums: Vec<(String, (String, bool))> = schema
             .checks
             .iter()
-            .filter(|check| !check.is_deleted && !check.expression.contains("cardinality("))
-            .filter_map(|check| constraint_parts(&check.name, &check.expression))
-            .map(|(ty, column)| (column, ty))
+            .filter(|check| !check.is_deleted)
+            .filter_map(|check| {
+                let (ty, column) = constraint_parts(&check.name, &check.expression)?;
+                Some((column, (ty, check.expression.contains("cardinality("))))
+            })
             .collect();
         let columns = schema
             .fields
@@ -818,7 +939,7 @@ pub(crate) fn rewrite_with(
     table: &dyn Fn(&str) -> Option<enum_order::Columns>,
 ) -> Result<Option<String>, Refusal> {
     // First, while the casts still say which type they are to.
-    let ordered = if may_order(sql) { ordered(sql, defs, table)? } else { None };
+    let ordered = if may_order(sql) || may_compare(sql) { ordered(sql, defs, table)? } else { None };
     let sql = ordered.as_deref().unwrap_or(sql);
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
     let head = sql.trim_start();
@@ -1426,5 +1547,10 @@ mod tests {
             Some("invalid input value for enum \"Status\"")
         );
         assert_eq!(violation("violates check constraint \"t_check\""), None);
+        let def = EnumType { name: "e".into(), labels: vec!["a".into(), "o'k".into()] };
+        for array in [false, true] {
+            let declared = column_constraint(&def, "m", array);
+            assert_eq!(constraint_labels(&declared[declared.find("CHECK").unwrap()..]), def.labels);
+        }
     }
 }

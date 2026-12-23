@@ -171,6 +171,8 @@ pub static MORE: &[More] = &[
     // The places in an enum's labels of an array's elements
     // (`rql::enum_order`): the type's name, its labels, the array.
     f("__RDB_LABELS_AT", (3, 3), array_, labels_at),
+    // The labels at an array's places in them: the labels, the array.
+    f("__RDB_LABELS_OF", (2, 2), array_, labels_of),
     f("ARRAY_REVERSE", (1, 1), array_, array_reverse),
     f("ARRAY_SORT", (1, 3), array_, array_sort),
     f("ARRAY_TO_JSON", (1, 2), json_, |a| Ok(data(array_json(&a[0])?.into_bytes(), DbType::JSONTEXT))),
@@ -1378,6 +1380,25 @@ fn labels_at(a: &[Value]) -> Result<Value, String> {
         codec::build_array_dims(23, if found.is_empty() { &[] } else { &dims }, found.iter().map(|f| f.as_ref().map(|f| f.as_bytes()))),
         DbType::ARRAY,
     ))
+}
+
+/// The labels `a[0]` at the places `a[1]`, what [`labels_at`] was given.
+fn labels_of(a: &[Value]) -> Result<Value, String> {
+    let (oid, _, labels) = array_of(&a[0])?;
+    let (_, dims, places) = array_of(&a[1])?;
+    let mut found: Vec<Option<&[u8]>> = Vec::with_capacity(places.len());
+    for place in &places {
+        found.push(match place {
+            None => None,
+            Some(at) => std::str::from_utf8(at)
+                .ok()
+                .and_then(|at| at.parse::<usize>().ok())
+                .and_then(|at| at.checked_sub(1))
+                .and_then(|at| labels.get(at).copied())
+                .flatten(),
+        });
+    }
+    Ok(data(codec::build_array_dims(oid, if found.is_empty() { &[] } else { &dims }, found.iter().copied()), DbType::ARRAY))
 }
 
 fn array_positions(a: &[Value]) -> Result<Value, String> {

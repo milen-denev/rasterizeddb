@@ -205,6 +205,8 @@ mod set_branch_tests;
 mod shape_repair_tests;
 #[cfg(test)]
 mod condition_round_tests;
+#[cfg(test)]
+mod type_round_tests;
 mod fixed_rows;
 mod native_session;
 #[cfg(test)]
@@ -4884,6 +4886,10 @@ struct PreparedLearned {
     /// fraction in it is compared item by item at the wider type, which the
     /// text path decides from the values.
     listed: Vec<bool>,
+    /// Each value compared with an enum column, and the literals of its
+    /// labels: any other is the text path's to refuse. Empty for a statement
+    /// that compares none.
+    labels: Vec<(usize, Vec<String>)>,
     /// A run with exactly these literals made exactly this parse again: the
     /// same statement text, so its parse is the same function of the same
     /// schema, as a statement with no values at all is cached on. A
@@ -11353,6 +11359,9 @@ fn express_plan<'p>(
     if literals.iter().zip(&l.classes).any(|(lit, class)| lit.is_empty() || pr::literal_class(lit) != Some(*class)) {
         return Why::Values.left();
     }
+    if crate::core::rql::user_types::breaks_a_label(&l.labels, literals) {
+        return Why::Values.left();
+    }
     let LearnedIndex::Ready(index) = &l.index else {
         return Why::NoIndex.left();
     };
@@ -11405,6 +11414,12 @@ fn watch_step(
             }) =>
         {
             // A tied value with another literal: its place is not known.
+            WatchStep::Text
+        }
+        PreparedSelect::Ready(l)
+            if literals.as_ref().is_some_and(|lits| crate::core::rql::user_types::breaks_a_label(&l.labels, lits)) =>
+        {
+            // No label of the enum it is compared with: refused as text.
             WatchStep::Text
         }
         PreparedSelect::Ready(l) => match (literals, classes) {
@@ -11591,10 +11606,15 @@ where
         let write = match state.statements.get_mut(*name) {
             Some(info) => {
                 let sql = info.sql.clone();
-                match info.write.step(&sql, generation, values) {
+                let write = match info.write.step(&sql, generation, values) {
                     learned_write::Step::Run(template) => Write::Run(template.kind(), template.render(values)),
                     learned_write::Step::Watch => Write::Watch,
                     learned_write::Step::Text => Write::Text,
+                };
+                match write {
+                    // The text path refuses it by its value.
+                    Write::Run(..) if info.write.breaks_a_label(database, &sql, generation, values) => Write::Text,
+                    write => write,
                 }
             }
             None => Write::Text,
@@ -11868,6 +11888,11 @@ fn learn_into(
                 pinned: Vec::new(),
                 tied: if tied.iter().any(|t| *t) { tied } else { Vec::new() },
                 listed: pr::listed_params(sql),
+                labels: columns
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(at, c)| crate::core::rql::user_types::label_literals(table.schema(), c).map(|l| (at, l)))
+                    .collect(),
                 exact: false,
                 route: None,
                 index: LearnedIndex::None,
