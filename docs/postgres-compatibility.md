@@ -2021,6 +2021,9 @@ Refused by name rather than run in part:
   as PostgreSQL's planner would name it, there are no costs, and `Plan Rows`
   is the table's row count, on scans only and only for a role that may read the
   table. JSON is of type `json`, XML of type `text`; `YAML` is refused (0A000).
+- **Rights to `EXPLAIN`**: a role needs the rights the statement itself needs
+  (42501 otherwise), on tables, columns, views and functions, also without
+  `ANALYZE`, for `EXPLAIN EXECUTE` and `EXPLAIN MERGE` too.
 - **Rename and owner**: `ALTER FUNCTION | PROCEDURE | ROUTINE … RENAME TO |
   OWNER TO | SET SCHEMA public` and `ALTER TRIGGER … RENAME TO`, in a block
   too. An owner may be `CURRENT_USER`, `CURRENT_ROLE` or `SESSION_USER`. The

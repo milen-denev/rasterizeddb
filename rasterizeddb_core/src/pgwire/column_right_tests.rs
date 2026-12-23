@@ -52,6 +52,84 @@ async fn tables(db: &Arc<Database>, s: &mut Session, using: &str) {
     }
 }
 
+/// EXPLAIN asks what the statement would, though it runs nothing: the plan
+/// was shown to a role that may read none of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explain_asks_for_the_rights_of_its_statement() {
+    let cases: &[(&str, bool)] = &[
+        ("SELECT id, name FROM emp", false),
+        ("SELECT salary FROM emp", true),
+        ("SELECT * FROM emp", true),
+        ("SELECT id FROM emp WHERE salary = 1", true),
+        ("SELECT count(*) FROM emp", false),
+        ("TABLE emp", true),
+        ("SELECT id FROM emp FOR UPDATE", false),
+        ("WITH w AS (SELECT * FROM lg) SELECT 1 FROM w", true),
+        // A view is read with its owner's rights, once it may be.
+        ("SELECT * FROM salaries", false),
+        ("SELECT * FROM closed", true),
+        ("INSERT INTO lg VALUES (1, 'x')", false),
+        ("INSERT INTO oth VALUES (1, 1, 1)", true),
+        ("UPDATE emp SET name = 'q' WHERE id = 1", false),
+        ("UPDATE emp SET name = salary::text", true),
+        ("UPDATE oth SET e = 1", true),
+        ("DELETE FROM emp WHERE id = 1", false),
+        ("DELETE FROM oth", true),
+        ("MERGE INTO emp USING oth ON emp.id = oth.id WHEN MATCHED THEN DELETE", false),
+        ("MERGE INTO emp USING oth ON emp.id = oth.id WHEN MATCHED AND emp.salary > 1 THEN DELETE", true),
+        ("MERGE INTO oth USING emp ON emp.id = oth.id WHEN MATCHED THEN DELETE", true),
+        ("CREATE TABLE copied AS SELECT salary FROM emp", true),
+        ("SELECT shut(1)", true),
+        ("SELECT shut(id) FROM emp", true),
+        ("SELECT open_to_all(1)", false),
+        ("EXECUTE paid", true),
+        ("EXECUTE named", false),
+        ("SELECT 1", false),
+        ("VALUES (1)", false),
+    ];
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["r1", "r2", "r3", "r4", "r5"]).await;
+    for using in kinds() {
+        act_as(&mut s, None);
+        for view in ["salaries", "closed"] {
+            ok(&db, &mut s, &format!("DROP VIEW IF EXISTS {view}")).await;
+        }
+        tables(&db, &mut s, using).await;
+        for sql in [
+            "CREATE VIEW salaries AS SELECT salary FROM emp",
+            "CREATE VIEW closed AS SELECT id FROM emp",
+            "GRANT SELECT ON salaries TO r1",
+            "CREATE OR REPLACE FUNCTION shut(a int) RETURNS int LANGUAGE sql AS 'SELECT a'",
+            "REVOKE EXECUTE ON FUNCTION shut(int) FROM PUBLIC",
+            "CREATE OR REPLACE FUNCTION open_to_all(a int) RETURNS int LANGUAGE sql AS 'SELECT a'",
+            "DEALLOCATE ALL",
+            "PREPARE paid AS SELECT salary FROM emp",
+            "PREPARE named AS SELECT name FROM emp",
+        ] {
+            ok(&db, &mut s, sql).await;
+        }
+        act_as(&mut s, Some("r1"));
+        for form in ["EXPLAIN ", "EXPLAIN (FORMAT JSON) "] {
+            let explained: Vec<(String, bool)> = cases.iter().map(|(sql, refused)| (format!("{form}{sql}"), *refused)).collect();
+            let explained: Vec<(&str, bool)> = explained.iter().map(|(sql, refused)| (sql.as_str(), *refused)).collect();
+            all(&db, &mut s, using, &explained).await;
+        }
+        act_as(&mut s, None);
+        ok(&db, &mut s, "EXPLAIN SELECT salary FROM emp").await;
+    }
+    for sql in [
+        "CREATE TABLE parted (id int, secret int) PARTITION BY RANGE (id)",
+        "CREATE TABLE parted_1 PARTITION OF parted FOR VALUES FROM (0) TO (10)",
+        "GRANT SELECT (id) ON parted TO r1",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    act_as(&mut s, Some("r1"));
+    let cases = [("EXPLAIN SELECT id FROM parted", false), ("EXPLAIN SELECT secret FROM parted", true), ("EXPLAIN SELECT id FROM parted_1", true)];
+    all(&db, &mut s, "", &cases).await;
+}
+
 const READS: &[(&str, bool)] = &[
     ("SELECT row_to_json(e) FROM ov v JOIN emp e ON e.id = v.id", true),
     ("SELECT json_agg(e) FROM ov v JOIN emp e ON e.id = v.id", true),
