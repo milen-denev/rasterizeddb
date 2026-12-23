@@ -72,8 +72,12 @@ pub fn constant_branch(branch: &str) -> Option<Vec<(Option<DbType>, u32)>> {
                     Some(at) => item[..at].trim(),
                     None => item,
                 };
-                if value.eq_ignore_ascii_case("NULL") || is_cast_null(value) {
+                if value.eq_ignore_ascii_case("NULL") {
                     (Some(DbType::NULL), 0)
+                } else if is_cast_null(value) {
+                    // Of its type: `SELECT NULL::bigint UNION ALL SELECT 15`
+                    // is a `bigint`, and the 15 is widened to it.
+                    (Some(cast_null_type(value)), 0)
                 } else if value.eq_ignore_ascii_case("TRUE") || value.eq_ignore_ascii_case("FALSE") {
                     (Some(DbType::BOOL), 0)
                 } else if value.len() >= 2 && value.starts_with('\'') && value.ends_with('\'') {
@@ -115,10 +119,9 @@ pub fn constant_branch(branch: &str) -> Option<Vec<(Option<DbType>, u32)>> {
 }
 
 /// Whether `value` is a NULL with a type written on it: `NULL::numeric`,
-/// `NULL::numeric(10,2)`, `CAST(NULL AS text)`. Its cells are NULL whatever
-/// the type, so beside a NUMERIC column it is the NULL branch a bare `NULL`
-/// is. It was an expression of unknown type, and `SELECT id, v FROM t EXCEPT
-/// SELECT 3, NULL::numeric` was refused for it.
+/// `NULL::numeric(10,2)`, `CAST(NULL AS text)`: it is of that type
+/// ([`cast_null_type`]). It was an expression of unknown type, and `SELECT
+/// id, v FROM t EXCEPT SELECT 3, NULL::numeric` was refused for it.
 fn is_cast_null(value: &str) -> bool {
     let value = value.trim();
     let type_name = |text: &str| {
@@ -141,6 +144,24 @@ fn is_cast_null(value: &str) -> bool {
     match crate::core::rql::join::find_keyword(inner, "AS", 0) {
         Some(at) => inner[..at].trim().eq_ignore_ascii_case("NULL") && type_name(&inner[at + 2..]),
         None => false,
+    }
+}
+
+/// The type of `value`, a NULL with a type written on it ([`is_cast_null`]);
+/// `NULL` where the type is not one this knows by its name (a user's own), or
+/// one of the `reg…` types, which stand beside an `oid`.
+fn cast_null_type(value: &str) -> DbType {
+    let of_reg_type = value
+        .rsplit("::")
+        .next()
+        .and_then(|name| name.trim_start().get(..3))
+        .is_some_and(|start| start.eq_ignore_ascii_case("reg"));
+    if of_reg_type {
+        return DbType::NULL;
+    }
+    match crate::core::rql::no_from::parse(&format!("SELECT {value}")) {
+        Some(Ok(select)) => select.columns().first().map_or(DbType::NULL, |(_, t)| t.clone()),
+        _ => DbType::NULL,
     }
 }
 
@@ -240,7 +261,8 @@ fn branch_sides(branch: &str, types: &[Option<DbType>]) -> Vec<Side> {
     // A `DISTINCT` or an `ORDER BY` of the branch's own has made its
     // constants text.
     let Some((_, list, false)) = branch_list(branch) else { return sides };
-    if !(list.contains('\'') || crate::core::rql::join::find_keyword(list, "NULL", 0).is_some())
+    // (`NULL::date`: nothing separates the word from its type.)
+    if !(list.contains('\'') || crate::core::sql_scan::contains_ignore_ascii_case(list, b"NULL"))
         || crate::core::rql::join::find_phrase(branch, &["ORDER", "BY"], 0).is_some()
     {
         return sides;
@@ -262,9 +284,9 @@ fn branch_sides(branch: &str, types: &[Option<DbType>]) -> Vec<Side> {
             Side::Constant
         } else if is_cast_null(value) {
             // `NULL::int` has its type.
-            match crate::core::rql::no_from::parse(&format!("SELECT {value}")) {
-                Some(Ok(select)) => select.columns().first().map_or(Side::Null, |(_, t)| Side::Of(t.clone())),
-                _ => Side::Null,
+            match cast_null_type(value) {
+                DbType::NULL => Side::Null,
+                t => Side::Of(t),
             }
         } else {
             continue;
@@ -1960,8 +1982,8 @@ mod tests {
                 (Some(DbType::DECIMAL), 2),
                 (Some(DbType::STRING), 0),
                 (Some(DbType::NULL), 0),
-                (Some(DbType::NULL), 0),
-                (Some(DbType::NULL), 0)
+                (Some(DbType::DECIMAL), 0),
+                (Some(DbType::STRING), 0)
             ])
         );
         // An item that computes its value is typed as the statement types

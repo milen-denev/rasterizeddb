@@ -861,15 +861,28 @@ impl<'a> Planner<'a> {
                 }
                 // (A `timestamptz` beside a `timestamp` or a date makes the
                 // column one, and the others are moved.)
-                let to = ls.iter().zip(&rs).map(|(a, b)| expr::union_type(a, b)).collect::<Result<Vec<_>, String>>()?;
+                // A NULL without a type has the other side's.
+                let (ln, rn) = (bare_nulls(left, ls.len()), bare_nulls(right, rs.len()));
+                let to = (0..ls.len())
+                    .map(|i| match (ln[i], rn[i]) {
+                        (true, false) => Ok(rs[i].clone()),
+                        (false, true) => Ok(ls[i].clone()),
+                        _ => expr::union_type(&ls[i], &rs[i]),
+                    })
+                    .collect::<Result<Vec<_>, String>>()?;
                 let mut inputs = Vec::with_capacity(2);
-                for (plan, is) in [(l.plan, ls), (r.plan, rs)] {
-                    if is.iter().zip(&to).all(|(a, b)| a.0 == b.0 && (!matches!(a.0, Ty::Int | Ty::F64 | Ty::Ts) || a.1 == b.1)) {
+                for (plan, is, nulls) in [(l.plan, ls, ln), (r.plan, rs, rn)] {
+                    if is.iter().zip(&to).all(|(a, b)| a.0 == b.0 && (!matches!(a.0, Ty::Int | Ty::F64 | Ty::Ts) || a.1 == b.1))
+                        && is.iter().zip(&to).zip(&nulls).all(|((a, b), null)| !null || a == b)
+                    {
                         inputs.push(plan);
                         continue;
                     }
                     let exprs = is.into_iter().zip(&to).enumerate();
                     let exprs = exprs.map(|(i, ((ty, db), to))| {
+                        if nulls[i] {
+                            return Ok(BE::null(to.0, to.1.clone()));
+                        }
                         let col = BE::col(i, ty, db);
                         let col = if to.0 == Ty::Ts && to.1 == DbType::DATETIME { expr::to_instant(col)? } else { col };
                         expr::cast_to(col, to.0, to.1.clone())
@@ -3407,6 +3420,19 @@ pub fn output_scales(plan: &Plan) -> Vec<u32> {
             _ => DEC_SCALE,
         })
         .collect()
+}
+
+/// Which of the `n` columns of a set operation's side are the constant NULL,
+/// written without a type. (A `DISTINCT` and a set operation inside make such
+/// a column text, as in PostgreSQL.)
+fn bare_nulls(side: &SetExpr, n: usize) -> Vec<bool> {
+    match side {
+        SetExpr::Query(q) => bare_nulls(&q.body, n),
+        SetExpr::Select(s) if !s.distinct && s.distinct_on.is_empty() && s.items.len() == n => {
+            s.items.iter().map(|i| matches!(i, SelectItem::Expr { expr: Expr::Literal(Literal::Null), .. })).collect()
+        }
+        _ => vec![false; n],
+    }
 }
 
 #[cfg(test)]

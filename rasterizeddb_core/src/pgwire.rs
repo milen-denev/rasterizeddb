@@ -8722,8 +8722,10 @@ fn union_bpchar_fields(
         .map(|branch| crate::core::rql::set_ops::branch_bpchar_widths(branch, database))
         .collect();
     let width_of = |branch: usize, at: usize| widths[branch].get(at).copied().flatten();
-    let only_nulls = |branch: usize, at: usize| {
-        crate::core::rql::set_ops::branch_types(&branches[branch], database, &[], false).get(at) == Some(&Some(DbType::NULL))
+    // (Or a `NULL::character(n)`, a branch of constants.)
+    let only_nulls = |branch: usize, at: usize, n: u32| {
+        let types = crate::core::rql::set_ops::branch_types(&branches[branch], database, &[], false);
+        matches!(types.get(at), Some(Some(t)) if *t == DbType::NULL || *t == DbType::bpchar(n))
     };
     for (at, (_, ty)) in fields.iter_mut().enumerate() {
         if !matches!(ty, DbType::BPCHAR(_)) {
@@ -8732,7 +8734,7 @@ fn union_bpchar_fields(
         *ty = match (0..branches.len()).find_map(|branch| width_of(branch, at)) {
             Some(n)
                 if (first_alone && width_of(0, at) == Some(n))
-                    || (0..branches.len()).all(|branch| width_of(branch, at) == Some(n) || only_nulls(branch, at)) =>
+                    || (0..branches.len()).all(|branch| width_of(branch, at) == Some(n) || only_nulls(branch, at, n)) =>
             {
                 DbType::bpchar(n)
             }

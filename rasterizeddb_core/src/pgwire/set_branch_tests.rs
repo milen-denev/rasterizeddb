@@ -483,3 +483,86 @@ async fn the_native_protocol_answers_the_same() {
         assert_eq!(got.join(" / "), want, "{sql}");
     }
 }
+
+/// A `NULL` with a type gives its column the type: the other branches'
+/// constants are read as it, and numbers widened to it. `NULL::bigint`
+/// before an integer lost the integer, without an error.
+const TYPED_NULLS: [(&str, &str, &str); 24] = [
+    ("SELECT NULL::bigint AS x UNION ALL SELECT 15", "x", "15 / NULL"),
+    ("SELECT CAST(NULL AS bigint) AS x UNION SELECT 15 UNION SELECT 16", "x", "15 / 16 / NULL"),
+    ("SELECT 15 AS x UNION ALL SELECT NULL::bigint UNION ALL SELECT 5000000000", "x", "15 / 5000000000 / NULL"),
+    ("SELECT NULL::bigint AS x, 'a' AS y UNION ALL SELECT 15, 'b' UNION ALL SELECT 16, 'c'", "x|y", "15|b / 16|c / NULL|a"),
+    ("SELECT NULL::bigint AS x UNION ALL SELECT length('abc')", "x", "3 / NULL"),
+    ("SELECT NULL::bigint AS x UNION ALL (SELECT 15 UNION ALL SELECT 16)", "x", "15 / 16 / NULL"),
+    ("SELECT NULL AS x UNION ALL SELECT 15", "x", "15 / NULL"),
+    ("SELECT NULL::numeric AS x UNION ALL SELECT 15", "x", "15 / NULL"),
+    ("SELECT NULL::numeric AS x UNION ALL SELECT 15 UNION ALL SELECT 2.50", "x", "15 / 2.50 / NULL"),
+    ("SELECT NULL::float8 AS x UNION ALL SELECT 15", "x", "15 / NULL"),
+    ("SELECT NULL::float8 AS x UNION ALL SELECT '0.1'::real", "x", "0.10000000149011612 / NULL"),
+    ("SELECT NULL::real AS x UNION ALL SELECT 5000000000", "x", "5e+09 / NULL"),
+    ("SELECT NULL::date AS x UNION ALL SELECT '2024-05-06'", "x", "2024-05-06 / NULL"),
+    ("SELECT NULL::timestamp AS x UNION ALL SELECT '2024-05-06'::date", "x", "2024-05-06 00:00:00 / NULL"),
+    ("SELECT '2024-05-06'::date AS x UNION ALL SELECT NULL::timestamptz", "x", "2024-05-06 00:00:00+00 / NULL"),
+    ("SELECT NULL::uuid AS x UNION SELECT 'a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11'", "x", "NULL / a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11"),
+    ("SELECT NULL::jsonb AS x UNION ALL SELECT '{\"a\":1}'", "x", "NULL / {\"a\": 1}"),
+    ("SELECT '{\"a\":1}' AS x UNION ALL SELECT NULL::jsonb", "x", "NULL / {\"a\": 1}"),
+    ("SELECT NULL::interval AS x UNION ALL SELECT '1 day'", "x", "1 day / NULL"),
+    ("SELECT NULL::int[] AS x UNION ALL SELECT '{1,2}'", "x", "NULL / {1,2}"),
+    ("SELECT NULL::bytea AS x UNION ALL SELECT '\\x0102'", "x", "NULL / \\x0102"),
+    ("SELECT NULL::char(4) AS x UNION ALL SELECT c FROM cc", "x", "NULL / x    / y   "),
+    (
+        "SELECT x, x + 1 AS y, pg_typeof(x) AS t FROM (SELECT NULL::bigint AS x UNION ALL SELECT 15) q",
+        "x|y|t",
+        "15|16|bigint / NULL|NULL|bigint",
+    ),
+    // As `SHOW TENANTS` lists them, the first tenant without limits.
+    (
+        "SELECT 'a' AS tenant, CAST(NULL AS BIGINT) AS connections, CAST(NULL AS BIGINT) AS max_bytes, CAST(NULL AS BOOLEAN) AS over_quota \
+         UNION ALL SELECT 'b' AS tenant, 15 AS connections, 5368709120 AS max_bytes, FALSE AS over_quota \
+         UNION ALL SELECT 'c' AS tenant, 300 AS connections, CAST(NULL AS BIGINT) AS max_bytes, TRUE AS over_quota",
+        "tenant|connections|max_bytes|over_quota",
+        "a|NULL|NULL|NULL / b|15|5368709120|f / c|300|NULL|t",
+    ),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_null_with_a_type_gives_its_column_the_type() {
+    let db = memory().await;
+    let mut s = session(&db);
+    fill(&db, &mut s, "").await;
+    answers(&db, &mut s, &TYPED_NULLS).await;
+    let error = send(&db, &mut s, "SELECT NULL::text UNION ALL SELECT 15").await.expect_err("text and an integer");
+    assert!(error.contains("\0C42804\0"), "{error}");
+}
+
+/// A bare `NULL` has the type of the other side's column, also where the
+/// rows are written into another table: that was refused on a column-only
+/// table, as a text beside an integer.
+#[cfg(all(feature = "columnar", not(feature = "enable_long_row")))]
+#[tokio::test(flavor = "multi_thread")]
+async fn a_bare_null_beside_a_column_of_a_column_table() {
+    for using in ["", " USING columnar", " USING column_only"] {
+        let db = memory().await;
+        let mut s = session(&db);
+        ok(&db, &mut s, &format!("CREATE TABLE un(i int, b bigint, d date){using}")).await;
+        for sql in [
+            "INSERT INTO un VALUES (1, 5000000000, '2024-01-02'), (2, 7, NULL)",
+            "CREATE TABLE c1 AS SELECT NULL AS x UNION ALL SELECT b FROM un",
+            "CREATE TABLE c2(x bigint, y date)",
+            "INSERT INTO c2 SELECT NULL, NULL UNION ALL SELECT i, d FROM un UNION ALL SELECT b, NULL FROM un",
+        ] {
+            ok(&db, &mut s, sql).await;
+        }
+        answers(
+            &db,
+            &mut s,
+            &[
+                ("SELECT x, pg_typeof(x) AS t FROM c1", "x|t", "5000000000|bigint / 7|bigint / NULL|bigint"),
+                ("SELECT * FROM c2", "x|y", "1|2024-01-02 / 2|NULL / 5000000000|NULL / 7|NULL / NULL|NULL"),
+                ("SELECT i, NULL AS n FROM un UNION ALL SELECT i, b FROM un", "i|n", "1|5000000000 / 1|NULL / 2|7 / 2|NULL"),
+                ("SELECT NULL AS x UNION SELECT i FROM un UNION SELECT b FROM un", "x", "1 / 2 / 5000000000 / 7 / NULL"),
+            ],
+        )
+        .await;
+    }
+}
