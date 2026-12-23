@@ -299,6 +299,7 @@ fn scalar_subquery(sql: &str, correlated: bool) -> Option<InSubquery> {
     if !may_hold(sql, b"SELECT") {
         return None;
     }
+    crate::core::cancel::text_read(sql.len());
     let bytes = sql.as_bytes();
     let upper = sql.to_ascii_uppercase();
 

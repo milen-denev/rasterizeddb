@@ -42,7 +42,8 @@ async fn a_loop_without_an_end_stops_at_the_timeout() {
     assert_eq!(one(&db, &mut s, "SELECT 1 + 1").await, "2");
 }
 
-/// What a client nests past any written statement is one error.
+/// What a client nests past any written statement is one error: of its text,
+/// by the look every front end takes at it first, and of a text it computes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_statement_nested_too_deep_is_refused() {
     let db = crate::replication::test_support::in_memory_database().await;
@@ -52,17 +53,53 @@ async fn a_statement_nested_too_deep_is_refused() {
         format!("SELECT {}1{}", "(".repeat(n), ")".repeat(n)),
         format!("SELECT {}1", "- ".repeat(n)),
         format!("SELECT {}1{}", "(SELECT ".repeat(n), ")".repeat(n)),
+        format!("DO $$ BEGIN {}NULL; {}END $$", "BEGIN ".repeat(n), "END; ".repeat(n)),
+        format!("DO $$ BEGIN {}NULL; {}END $$", "IF true THEN ".repeat(n), "END IF; ".repeat(n)),
+    ] {
+        let refused = crate::core::stack_limit::refuse_nesting(sql.as_bytes());
+        // A body is looked at where it is read, not in its `$$`.
+        if sql.starts_with("DO") {
+            assert!(refused.is_none());
+            let e = send(&db, &mut s, &sql).await.unwrap_err();
+            assert!(e.contains("54001"), "{e}");
+        } else {
+            assert_eq!(refused.map(|(code, _)| code), Some("54001"), "{}", &sql[..60]);
+        }
+    }
+    for sql in [
         "SELECT 'a' ~ repeat('(', 100000)".to_string(),
         "SELECT 'a' ~ (repeat('(', 100000) || 'a' || repeat(')', 100000))".to_string(),
         "SELECT repeat('!', 100000)::tsquery".to_string(),
         "SELECT to_tsquery('simple', repeat('(', 100000) || 'a' || repeat(')', 100000))".to_string(),
-        format!("DO $$ BEGIN {}NULL; {}END $$", "BEGIN ".repeat(n), "END; ".repeat(n)),
-        format!("DO $$ BEGIN {}NULL; {}END $$", "IF true THEN ".repeat(n), "END IF; ".repeat(n)),
     ] {
         let e = send(&db, &mut s, &sql).await.unwrap_err();
         assert!(e.contains("54001") && e.contains("stack depth limit exceeded"), "{}: {e}", &sql[..60.min(sql.len())]);
         assert_eq!(one(&db, &mut s, "SELECT 1 + 1").await, "2");
     }
+}
+
+/// Statements as long as a client likes, of parts no limit counts, end with
+/// their time: the passes over the text ask, for nothing else does.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_long_text_ends_with_its_statements_time() {
+    use crate::core::cancel::{STATEMENT_CANCEL, StatementCancel};
+    use futures::FutureExt;
+    let long = format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(20_000));
+    let reading = |deadline| {
+        let long = &long;
+        std::panic::AssertUnwindSafe(STATEMENT_CANCEL.scope(
+            std::sync::Arc::new(StatementCancel::new(deadline)),
+            async move {
+                // More than any statement reads before it is asked.
+                (0..2_000).map(|_| crate::core::rql::join::find_keyword(long, "NOWHERE", 0).map_or(0, |_| 1)).sum::<usize>()
+            },
+        ))
+        .catch_unwind()
+    };
+    let ended = reading(Some(std::time::Instant::now())).await.unwrap_err();
+    let said = crate::core::stack_limit::said(&*ended).expect("a statement's error");
+    assert!(said.contains("statement timeout"), "{said}");
+    assert_eq!(reading(None).await.ok(), Some(0));
 }
 
 /// Sessions adding to one row each add to what the last one stored.

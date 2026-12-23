@@ -385,7 +385,15 @@ pub(crate) async fn answer_marked(
         let Ok(text) = std::str::from_utf8(text) else {
             return simple_error("22021", "the statement is not valid UTF-8", b'I');
         };
+        if let Some((code, message)) = crate::core::stack_limit::refuse_nesting(text.as_bytes()) {
+            return simple_error(code, &message, b'I');
+        }
         return match session {
+            Some(session) if text.len() >= crate::core::cancel::COUNTED_TEXT => {
+                let signal = std::sync::Arc::new(session.statement_cancel(None));
+                let _published = super::current_session_cancel().map(|s| s.publish(signal.clone()));
+                crate::core::cancel::STATEMENT_CANCEL.scope(signal, Box::pin(session.describe(text))).await
+            }
             Some(session) => Box::pin(session.describe(text)).await,
             None => simple_error(
                 "0A000",

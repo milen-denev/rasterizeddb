@@ -128,6 +128,8 @@ pub struct StatementCancel {
     overrun_logged: std::sync::atomic::AtomicBool,
     /// What the statement keeps until it ends ([`Self::hold`]).
     held: parking_lot::Mutex<Vec<Arc<dyn std::any::Any + Send + Sync>>>,
+    /// What its passes read of long texts ([`text_read`]).
+    text_read: AtomicU64,
     /// Bytes of large rows among its results, and the room asked for to read
     /// large rows (`large_memory::room_to_read`).
     large_results: AtomicU64,
@@ -203,6 +205,7 @@ impl StatementCancel {
             budget: DEFAULT_BUDGET.load(Ordering::Relaxed),
             overrun_logged: std::sync::atomic::AtomicBool::new(false),
             held: parking_lot::Mutex::new(Vec::new()),
+            text_read: AtomicU64::new(0),
             large_results: AtomicU64::new(0),
             large_room: AtomicU64::new(0),
             step_aside: std::sync::atomic::AtomicBool::new(false),
@@ -605,6 +608,52 @@ fn give_way_and_go_on() -> Result<(), String> {
 pub fn must_go_on() {
     if let Err(message) = go_on() {
         crate::core::stack_limit::unwind_with(message);
+    }
+}
+
+/// A text shorter than this is not counted by [`text_read`]: every point
+/// statement, and what a pass over one costs.
+pub(crate) const COUNTED_TEXT: usize = 512;
+/// What one thread reads of long texts between two looks at the statement.
+const READ_STEP: usize = 1 << 20;
+/// What a statement may read of its own text, over all passes, before it is
+/// asked whether it may go on. No pass over a text ends a statement that has
+/// read less, so one is not ended between two steps of its work for the few
+/// passes every statement makes.
+const READ_FREELY: u64 = 256 << 20;
+
+/// A pass read `bytes` bytes of a statement's text. Readers that go over a
+/// text once for each of its parts take time that grows with the square of
+/// its length, wait for nothing and cannot fail: `statement_timeout`, a
+/// `CancelRequest` and a client that left all went unheard for as long as
+/// they took. Called by the readers the others are made of; past
+/// [`READ_FREELY`] a statement that is to stop ends there ([`must_go_on`]),
+/// and one asked to step aside does.
+#[inline]
+pub fn text_read(bytes: usize) {
+    if bytes >= COUNTED_TEXT {
+        count_text(bytes);
+    }
+}
+
+#[inline(never)]
+fn count_text(bytes: usize) {
+    thread_local! {
+        static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+    let read = READ.with(|r| {
+        let read = r.get().saturating_add(bytes);
+        r.set(if read < READ_STEP { read } else { 0 });
+        read
+    });
+    if read < READ_STEP {
+        return;
+    }
+    let far = STATEMENT_CANCEL
+        .try_with(|c| c.text_read.fetch_add(read as u64, Ordering::Relaxed).saturating_add(read as u64) > READ_FREELY)
+        .unwrap_or(false);
+    if far {
+        must_go_on();
     }
 }
 

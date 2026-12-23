@@ -3425,7 +3425,14 @@ where
                 }
             }
             b'D' => {
-                handle_describe(database, state, stream, &payload).await?;
+                match describe_signal(state, &payload) {
+                    None => handle_describe(database, state, stream, &payload).await?,
+                    Some(signal) => {
+                        let _published = SESSION_CANCEL.try_with(|session| session.publish(signal.clone())).ok();
+                        let described = Box::pin(handle_describe(database, state, stream, &payload));
+                        crate::core::cancel::STATEMENT_CANCEL.scope(signal, described).await?;
+                    }
+                }
             }
             b'E' => {
                 state.message_us = crate::core::statement_clock::wall_us();
@@ -5055,6 +5062,33 @@ where
     );
     // BindComplete
     send_message(stream, b'2', &[]).await
+}
+
+/// The signal a long statement is described under: the session's
+/// `statement_timeout`, a `CancelRequest` and the client leaving end it as
+/// they end the statement itself. `None` for a short one, whose description
+/// takes no time worth a limit.
+fn describe_signal(state: &SessionState, payload: &[u8]) -> Option<StdArc<crate::core::cancel::StatementCancel>> {
+    let name = payload.get(1..)?.split(|b| *b == 0).next()?;
+    let name = std::str::from_utf8(name).ok()?;
+    let statement = match payload[0] {
+        b'P' => state.portals.get(name)?.stmt_name.as_str(),
+        _ => name,
+    };
+    if state.statements.get(statement)?.sql.len() < crate::core::cancel::COUNTED_TEXT {
+        return None;
+    }
+    let deadline = state
+        .statement_limit_ms()
+        .filter(|ms| *ms > 0)
+        .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
+    let signal = crate::core::cancel::StatementCancel::new(deadline)
+        .with_lock_timeout(state.lock_timeout_ms.unwrap_or(0))
+        .with_reserved(state.text_room);
+    Some(StdArc::new(match PEER_WATCH.try_with(|w| w.clone()).ok().flatten() {
+        Some(watch) => signal.watching(Box::new(move || watch.gone())),
+        None => signal,
+    }))
 }
 
 async fn handle_describe<S>(

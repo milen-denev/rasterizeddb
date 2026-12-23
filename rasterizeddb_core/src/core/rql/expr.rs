@@ -1006,6 +1006,7 @@ impl Nesting {
         if is_one_literal(text) {
             return Nesting { place: Vec::new(), keywords: Vec::new() };
         }
+        crate::core::cancel::text_read(text.len());
         let bytes = text.as_bytes();
         let mut place = vec![QUOTED; bytes.len()];
         let at_level = |level: u32| if level == 0 { TOP } else { NESTED };
