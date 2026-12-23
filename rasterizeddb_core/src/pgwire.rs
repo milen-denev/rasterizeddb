@@ -190,6 +190,8 @@ mod vacuum_snapshot_tests;
 #[cfg(test)]
 mod set_operation_types_tests;
 #[cfg(test)]
+mod set_branch_tests;
+#[cfg(test)]
 mod shape_repair_tests;
 mod fixed_rows;
 mod native_session;
@@ -12209,7 +12211,7 @@ pub(crate) fn rewrite_statement_text<'a>(
     }
     // A `WINDOW` clause's names written into each `OVER`
     // (`sql_scan::named_windows`).
-    if let Some(text) = crate::core::sql_scan::named_windows(&stmt).map_err(|e| ("42P20", e))? {
+    if let Some(text) = crate::core::sql_scan::named_windows(&stmt).map_err(|e| ("42704", e))? {
         stmt = Cow::Owned(text);
     }
     // Unquoted names folded to lowercase, as PostgreSQL's lexer folds them,

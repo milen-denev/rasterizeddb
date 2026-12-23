@@ -1415,7 +1415,7 @@ pub fn row_assignments(sql: &str) -> Result<Option<String>, String> {
 /// p), b AS (a ORDER BY x)`). Each query in brackets (a derived table, a CTE,
 /// a subquery) has a clause of its own, which names nothing outside it.
 ///
-/// `Ok(None)` when there is none; 42P20's message for an `OVER` naming a
+/// `Ok(None)` when there is none; 42704's message for an `OVER` naming a
 /// window the clause does not define.
 pub fn named_windows(sql: &str) -> Result<Option<String>, String> {
     if !contains_ignore_ascii_case(sql, b"over") {
@@ -1485,7 +1485,7 @@ fn outer_named_windows(sql: &str) -> Result<Option<String>, String> {
         return answer;
     }
     // With no clause, an `OVER name` still names a window that does not
-    // exist (42P20, as PostgreSQL).
+    // exist (42704, as PostgreSQL).
     let (at, clause_end) = match find_keyword(sql, "WINDOW", 0) {
         Some(at) => (
             at,

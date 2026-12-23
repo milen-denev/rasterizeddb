@@ -30293,6 +30293,12 @@ pub async fn execute_in_txn(query: QueryPurpose, database: Arc<Database>, tx: Tx
 /// on is the server's, and running out of it ends every session.
 struct EnteredAgain(std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + Send>>);
 
+/// [`execute_in_txn`], entered from inside it. No `async fn`, so that its
+/// future is told to be `Send` outside the ones that await it.
+fn entered_again(query: QueryPurpose, database: Arc<Database>, tx: TxId) -> EnteredAgain {
+    EnteredAgain(Box::pin(execute_in_txn(query, database, tx)))
+}
+
 /// More than a statement nests: each run has replaced the subqueries of its
 /// text, so a second one inside it is rare.
 const MOST_ENTERED: usize = 64;
@@ -33053,7 +33059,7 @@ async fn execute_with_need_inner(
                             );
                             return result;
                         };
-                        return EnteredAgain(Box::pin(execute_in_txn(purpose, database.clone(), tx))).await;
+                        return entered_again(purpose, database.clone(), tx).await;
                     }
                     Err(e) => {
                         error!("Cannot run subquery: {}", e);

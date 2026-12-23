@@ -84,7 +84,7 @@ fn over_derived(sql: &str, keys_only: bool) -> Option<String> {
         || find_keyword(body, "HAVING", 0).is_some()
         || folds(list)
         || folds(order_text);
-    if !grouped && over_at_top(order_text) {
+    if !grouped && !keys_only && over_at_top(order_text) {
         return sorted_by_windows(list, body, order_text, tail, distinct);
     }
     if !grouped || !(windows || sets || keys_only) || keys_only && (windows || sets || group_at.is_none()) {

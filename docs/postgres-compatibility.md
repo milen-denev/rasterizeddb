@@ -563,6 +563,9 @@ on either side makes that comparison unknown, so `NOT IN` keeps only the rows
 that differ for certain, as in PostgreSQL. A subquery with no rows makes `IN`
 false and `NOT IN` true, whatever the row holds.
 
+`x op ANY (SELECT …)` and `x op ALL (SELECT …)` take a correlated subquery of
+one column too, unless it groups, limits its rows or is a set operation.
+
 ### `LIKE` and `ILIKE`
 
 `LIKE` and `ILIKE` support the full pattern language. Patterns that reduce to a
