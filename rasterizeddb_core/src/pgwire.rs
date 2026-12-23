@@ -138,6 +138,8 @@ mod cross_join_order_tests;
 #[cfg(test)]
 mod quoted_table_name_tests;
 #[cfg(test)]
+mod catalogue_answers_tests;
+#[cfg(test)]
 mod statement_memory_tests;
 #[cfg(all(test, feature = "logical_replication"))]
 mod durable_slot_tests;

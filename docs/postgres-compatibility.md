@@ -456,6 +456,10 @@ Where it differs from PostgreSQL:
   (`m > note`, `m > $1::text`), inside an array (`m < ANY(array)`) or a row
   (`(m, a) < (n, b)`), and by an aggregate with both `DISTINCT` and
   `ORDER BY`. A column that `CREATE TABLE … AS` makes from an enum is `text`.
+- `DROP TYPE` of an enum that a view's query names is refused (2BP01), and
+  with `CASCADE` too (0A000): drop the view first. A view made by 1.2.9 or
+  earlier says `text` where its query named the type, until it is dropped and
+  created again.
 - The 22P02 a column reports does not name the value (`invalid input value
   for enum "Status"`); a cast's does.
 - A row's column is typed `text` on the wire and in `information_schema`.
@@ -513,6 +517,10 @@ A cursor without `HOLD` needs a transaction block (`25P01`) and ends with it.
 One made `WITH HOLD` lasts until `CLOSE`, `DISCARD ALL` or the end of the
 session, if its block commits. `ROLLBACK TO` closes the cursors made after the
 savepoint.
+
+While its block is open, a table its query reads, itself or through a view, is
+not dropped, truncated or altered, and gets no new index (`55006`); a table
+reached only by the `CASCADE` of another is not checked.
 
 What differs from PostgreSQL:
 
@@ -1835,8 +1843,8 @@ sequences, views, triggers, `MERGE`, `DO` blocks, `PREPARE`/`EXECUTE`,
 `ROLLUP`/`CUBE`/`GROUPING SETS`, `WITH RECURSIVE`, a column list on a table
 alias (`FROM t AS x(a, b)`), `^@`, `OVERLAPS`, a literal's `::regclass` /
 `::regtype` (a name, a name with a modifier, an oid written as a number, an
-enum's or a domain's name; 42704 for a name no type has), `to_regclass`,
-`CREATE TABLE … AS` over a `SELECT`, `TABLE`, `VALUES` or a parenthesised
+enum's or a domain's name; 42704 for a name no type has), `to_regclass`
+and `to_regtype`, `CREATE TABLE … AS` over a `SELECT`, `TABLE`, `VALUES` or a parenthesised
 query, `pg_get_viewdef`, and a set operation whose branches are in
 parentheses (with correlated subqueries or `EXISTS` in them, as a group
 `(a UNION b) INTERSECT c`, as a CTE's body, a derived table or an `INSERT`'s

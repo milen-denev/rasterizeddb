@@ -407,7 +407,7 @@ pub(crate) async fn rename(database: &Arc<Database>, d: &Declared, to: &str, tx:
     replace(database, d, &renamed, tx).await.map_err(|e| ("XX000", e))
 }
 
-async fn run(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Vec<u8>, String> {
+pub(crate) async fn run(database: &Arc<Database>, sql: &str, tx: Option<TxId>) -> Result<Vec<u8>, String> {
     use crate::core::rql::{executor, lexer_s1::recognize_query_purpose};
     let purpose = recognize_query_purpose(sql).ok_or_else(|| format!("could not parse: {sql}"))?;
     let response = match tx {
