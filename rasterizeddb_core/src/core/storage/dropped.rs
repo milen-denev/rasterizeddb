@@ -150,7 +150,12 @@ impl Leaving {
             }
             text.push_str(&format!("location\t{}\t{}\n", place.role.as_str(), place.dir));
             for file in &own {
-                text.push_str(&format!("file\t{}\t{file}\n", number(&dir.join(file))?));
+                match number(&dir.join(file)) {
+                    Ok(number) => text.push_str(&format!("file\t{number}\t{file}\n")),
+                    // A staging file, gone meanwhile.
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
             }
             any = true;
             names.extend(own);
