@@ -80,6 +80,7 @@ the file. A dash in a key means the same as an underscore.
 | `route_pause_wait_secs` | `30` | Per-user shards: how long a login of a paused route (`PUT /v1/shards/{id}/routes/…` `{"state": "paused"}`) waits for it to open before it gets `57P03`. Only that route's logins wait. |
 | `shard_down_wait_secs` | `0` (off) | How long a statement whose shard cannot be reached waits for it to come back before it fails with `08006`. Set it above the time a shard takes to restart, and a restart is a pause for its clients, not an error: sessions stay connected, statements outside a transaction wait and then run. Only a request of which nothing was sent waits; a shard that is stopping refuses new requests before they take effect and answers the ones it was running (`shard_down_waits`, `shard_down_waiting` and `shard_down_wait_ms` on the admin endpoint). A transaction that was open on the shard is lost with it, and its next statement says so. The PostgreSQL and native front ends and `POST /v1/sql` all wait. |
 | `shard_hold` | `off` | `on`: a shard can be held for a planned restart (`PUT /v1/shards/{id}/hold`, below). Each session then counts itself while it runs a statement or a transaction; off, nothing is counted and a hold is refused (409). |
+| `session_state_lost` | `end` | What becomes of a session whose shard restarted. `end`: the gateway asks shards what each session holds. The next shard session gets the client's settings and `PREPARE`d statements again, and a client whose temporary tables, session advisory locks or `WITH HOLD` cursors are gone is disconnected with `57P01`. `keep`: nothing is asked, and the session goes on without them, as before 1.2.10. |
 | `database_max_sessions` | `0` (unlimited) | Per-database fair use: the client sessions one database may hold on this gateway. Over it, a login is refused with `53300` "too many connections for database". A database's own value (configuration API, `PUT /v1/databases/{db}/limits`) takes precedence. |
 | `database_max_in_flight` | `0` (unlimited) | The statements of one database in flight at once on this gateway. One over the cap waits its turn, in arrival order; statements inside an open transaction are not held. |
 | `database_in_flight_wait_ms` | `30000` | How long a statement waits for its turn before it is refused with `53400` (it had no effect, and is safe to retry). |
@@ -141,6 +142,24 @@ change) from dropped statements into a pause:
   waits for it. This alone covers a restart nobody announced: sessions stay
   connected and statements outside a transaction wait, then run. A
   transaction that was open on the shard is lost.
+- **`session_state_lost = end`** (the default) decides what a session is
+  afterwards. The gateway gives its next shard session what the client's had:
+  - its settings, as they were in force after its last transaction, whether
+    `SET`, `set_config` or a function made them, `SET ROLE` included;
+  - its SQL `PREPARE`d statements, on the shard they were made on.
+
+  A temporary table, a session advisory lock and a `WITH HOLD` cursor cannot
+  be given again. A session that has one is ended with `57P01`, at once also
+  when it is idle, and so is one whose settings or prepared statements the
+  shard no longer accepts, or that `session_memory` had no room for. It
+  connects again and starts anew, instead of finding that a table it made does
+  not exist or that a lock it relies on is another's. A native connection is
+  closed likewise; its protocol says nothing between two requests, so only one
+  that sends a request first reads the reason. `sessions_with_state` and
+  `sessions_state_lost` on the admin endpoint count these sessions of the
+  PostgreSQL front end. `currval` before the first `nextval` is an error
+  (`55000`), as in a new session. A shard of 1.2.9 or older tells nothing: its
+  sessions go on as with `keep`.
 - **`shard_hold = on`** and the hold, for a planned restart that breaks no
   transaction:
 
@@ -547,13 +566,13 @@ application name `rdb-sql-api`.
 |---|---|
 | `0A000` | No route key, or one statement or batch would reach two shards. Also features not available through the gateway: LISTEN/NOTIFY, the function-call protocol, replication connections. |
 | `42501` | A pinned role tried to change its routing. |
-| `08006` | A shard is down, or the statement could not be classified because the home shard is down. Nothing was sent. |
+| `08006` | A shard is down, or the statement could not be classified because the home shard is down. Nothing was sent. Also a COPY whose shard went away before its end: nothing of it was stored. |
 | `08007` | The connection to a shard was lost after the statement was sent, so its outcome is unknown. It is not retried. Inside a transaction the client connection is closed too. |
-| `57P03` | A range kept being refused while it moved, past `retries`. |
+| `57P03` | The statement was refused more than `retries` times, while a range moved or its shard restarted. It did not run: send it again. |
 | `54000` | A fan-out result passed `gather_max_bytes`, a message or batch passed `max_message_bytes` or `max_batch_bytes`, or a session would keep more than `session_memory`. With `FATAL`: more notifications waited for the session than `listener_queue_memory`. |
 | `53200` | Other sessions' large messages filled `large_message_memory`, or the database's share of it, for `large_message_wait_secs`, or the shard had no memory for the statement, or the database's sessions keep all that `database_session_memory` allows. Nothing was done. Try again. With `FATAL`, the clients of the database have too many large answers unread (`database_reply_memory`): the statement was stopped, and a write in it may have taken effect. Over the native protocol the same is an `ERROR` for a statement that has run: a write in it took effect. |
 | `53300` | `max_sessions`, `max_logins`, `max_logins_per_address` or the database's session limit reached. |
-| `57P01` | The gateway is shutting down, the session's database was removed, or its role was changed since the login (reconnect). |
+| `57P01` | The gateway is shutting down, the session's database was removed, or its role was changed since the login (reconnect). Also: the shard restarted, and the session's temporary tables, advisory locks or cursors went with it (`session_state_lost`). |
 
 These shard refusals are retried without the client seeing them, at most
 `retries` times, and only in autocommit or on a transaction's first
@@ -562,6 +581,15 @@ statement:
 - `RDB03` (the range moved): the map is refreshed first.
 - `57P03` (fenced): the retry waits briefly first.
 - A shard that lost the virtual session: a new session is opened.
+
+A session-level `SET`, a `RESET` and `DISCARD ALL` go the same way. A
+`DISCARD ALL` whose shard session is gone succeeds without one: there is
+nothing left to discard. A COPY's rows and a `COMMIT` are never sent again.
+
+At login the gateway reports the parameter `rdb.refusals` as `exact`: its
+`57P03` always means that the statement did not run. Gateways before 1.2.10
+do not report it, and could answer `57P03` to a `DISCARD ALL` sent ahead of a
+statement that was then stored.
 
 ## The native front end
 
