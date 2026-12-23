@@ -950,15 +950,16 @@ impl Lane {
             }
             targets.push((table, rows));
         }
+        // (Before a row of the block is taken anywhere: one that cannot be
+        // packed sends the whole block to the statements.)
+        let packed = off_the_reactor(|| run::par_map(targets, |(table, rows)| table.pack(rows).map(|p| (table, p))));
+        let Ok(packed) = packed.into_iter().collect::<Result<Vec<(Target, Packed)>, String>>() else { return Ok(false) };
+        let several = packed.len() > 1 || !only.is_empty();
         if !only.is_empty() {
-            // Rows a group holds are in no log a replica or a change stream
-            // reads: by the statements then.
+            // Rows a group holds are in no log a shard's replica reads: by
+            // the statements then. (`store::append` tells a change stream.)
             #[cfg(feature = "sharding_raft")]
             if crate::core::shard::capture::active() {
-                return Ok(false);
-            }
-            #[cfg(feature = "logical_replication")]
-            if crate::core::cdc::active() {
                 return Ok(false);
             }
             // Every row held to what an INSERT holds it to before any is
@@ -992,9 +993,6 @@ impl Lane {
             }
             add_groups(full, tx).await?;
         }
-        let packed = off_the_reactor(|| run::par_map(targets, |(table, rows)| table.pack(rows).map(|p| (table, p))));
-        let Ok(packed) = packed.into_iter().collect::<Result<Vec<(Target, Packed)>, String>>() else { return Ok(false) };
-        let several = packed.len() > 1;
         for (i, (table, rows)) in packed.into_iter().enumerate() {
             match table.append_packed(&rows, tx).await.map_err(|e| e.to_string())? {
                 Appended::Written => {}

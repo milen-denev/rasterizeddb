@@ -680,9 +680,130 @@ async fn dump_model(database: &Arc<Database>, state: &mut SessionState) -> Resul
             model.sequences[i].last = Some(last);
         }
     }
+    #[cfg(feature = "columnar")]
+    list_imported_files(database, state, &mut model).await?;
     let model = StdArc::new(model);
     state.dump_model = tx.map(|tx| (tx, model.clone()));
     Ok(model)
+}
+
+/// Lists the files `IMPORT CRDB` has taken as a table of the dump's, when
+/// there are some: its rows are written by [`imported_files`], as data, so
+/// that a dump of the schema alone does not say a file was taken. Restored
+/// without them, a database took every file again.
+#[cfg(feature = "columnar")]
+async fn list_imported_files(database: &Arc<Database>, state: &SessionState, dm: &mut DumpModel) -> Result<(), String> {
+    use super::declared_partition_statements::crdb;
+    if crdb::is_restored_list(database) || crdb::files_for_dump(database, state).await?.is_empty() {
+        return Ok(());
+    }
+    if dm.rel_named(crdb::RESTORED_TABLE).is_some() {
+        dm.not_dumped.push(format!("the list of files IMPORT CRDB has taken (a table named \"{}\" is in its place)", crdb::RESTORED_TABLE));
+        return Ok(());
+    }
+    // The role's that dumps: what it restores is believed where it owns the
+    // tables too.
+    let owner = dm.model.roles.iter().find(|r| r.name == state.principal.name).map_or(catalog_model::BOOTSTRAP_ROLE, |r| r.oid);
+    let columns = crdb::FILES_COLUMNS
+        .iter()
+        .enumerate()
+        .map(|(at, (name, ty))| {
+            let (type_oid, len) = match *ty {
+                "BIGINT" => (20, 8),
+                "TIMESTAMPTZ" => (1184, 8),
+                _ => (25, -1),
+            };
+            catalog_model::Column {
+                attnum: at as i64 + 1,
+                name: name.to_string(),
+                type_oid,
+                typmod: -1,
+                len,
+                not_null: true,
+                default: None,
+                identity: "",
+                generated: "",
+                collation: 0,
+                compression: String::new(),
+            }
+        })
+        .collect();
+    dm.model.rels.push(Rel {
+        oid: catalog_model::oid_of(crdb::RESTORED_TABLE),
+        name: crdb::RESTORED_TABLE.to_string(),
+        kind: "r",
+        owner,
+        columns,
+        indexes: Vec::new(),
+        constraints: Vec::new(),
+        bytes: 0,
+        index_bytes: 0,
+        tuples: 0,
+        partition_key: Vec::new(),
+        options: Vec::new(),
+        acl: Vec::new(),
+        rls: (false, false),
+        search: Vec::new(),
+        columnar: false,
+        column_only: false,
+    });
+    Ok(())
+}
+
+/// The rows of the list of imported files, for the `COPY` of `table` with
+/// `columns` by which a dump reads it; `None` for any other table.
+#[cfg(feature = "columnar")]
+pub(super) async fn imported_files(
+    database: &Arc<Database>,
+    state: &SessionState,
+    table: &str,
+    columns: &[String],
+) -> Result<Option<Vec<Vec<Option<String>>>>, String> {
+    use super::declared_partition_statements::crdb;
+    if table != crdb::RESTORED_TABLE || !is_dump_session(state) || (database.has_table(table) && !crdb::is_restored_list(database)) {
+        return Ok(None);
+    }
+    let at: Vec<usize> = if columns.is_empty() {
+        (0..crdb::FILES_COLUMNS.len()).collect()
+    } else {
+        columns.iter().filter_map(|c| crdb::FILES_COLUMNS.iter().position(|(name, _)| name == c)).collect()
+    };
+    if !columns.is_empty() && at.len() != columns.len() {
+        return Ok(None);
+    }
+    let files = crdb::files_for_dump(database, state).await?;
+    Ok(Some(files.into_iter().map(|row| at.iter().map(|i| row.get(*i).cloned()).collect()).collect()))
+}
+
+/// The `LOCK TABLE` of a dump without the table [`list_imported_files`]
+/// lists, which is none to lock; empty when it names no other. `None` for
+/// any other statement.
+#[cfg(feature = "columnar")]
+pub(super) fn without_imported_files(database: &Database, state: &SessionState, stmt: &str) -> Option<String> {
+    use super::declared_partition_statements::crdb::RESTORED_TABLE;
+    // (Asked of every statement: the words of this one first.)
+    let lock = stmt.trim_start().get(..4).is_some_and(|w| w.eq_ignore_ascii_case("LOCK"));
+    if !lock || !is_dump_session(state) || database.has_table(RESTORED_TABLE) {
+        return None;
+    }
+    unlisted(stmt, &format!("public.{RESTORED_TABLE}"))
+}
+
+/// `LOCK TABLE a, b IN … MODE` without `name`; empty when there is no other.
+#[cfg(feature = "columnar")]
+fn unlisted(stmt: &str, name: &str) -> Option<String> {
+    let at = stmt.match_indices(name).map(|(at, _)| at).find(|at| {
+        let end = stmt.as_bytes().get(at + name.len());
+        end.is_none_or(|b| !crate::core::sql_scan::is_identifier_byte(*b)) && !stmt[..*at].ends_with(['"', '.'])
+    })?;
+    let (before, after) = (stmt[..at].trim_end(), stmt[at + name.len()..].trim_start());
+    Some(if let Some(before) = before.strip_suffix(',') {
+        format!("{before} {after}")
+    } else if let Some(after) = after.strip_prefix(',') {
+        format!("{before}{after}")
+    } else {
+        String::new()
+    })
 }
 
 /// The first cell of what `sql` returns, run through this session's own
@@ -1906,6 +2027,20 @@ mod tests {
         assert!(!names_call("not_is_mail(VALUE)", "is_mail"));
         assert!(!names_call("is_mail2(VALUE)", "is_mail"));
         assert!(!names_call("VALUE = is_mail", "is_mail"));
+    }
+
+    /// The list of imported files is no table to lock.
+    #[cfg(feature = "columnar")]
+    #[test]
+    fn a_dumps_lock_leaves_out_what_is_no_table() {
+        let name = "public.rdb_imported_files";
+        let q = |sql: &str| unlisted(sql, name);
+        let mode = "IN ACCESS SHARE MODE";
+        assert_eq!(q(&format!("LOCK TABLE public.a, {name}, public.b {mode}")).unwrap(), format!("LOCK TABLE public.a , public.b {mode}"));
+        assert_eq!(q(&format!("LOCK TABLE {name}, public.b {mode}")).unwrap(), format!("LOCK TABLE public.b {mode}"));
+        assert_eq!(q(&format!("LOCK TABLE public.a, {name} {mode}")).unwrap(), format!("LOCK TABLE public.a {mode}"));
+        assert_eq!(q(&format!("LOCK TABLE {name} {mode}")).unwrap(), "");
+        assert_eq!(q(&format!("LOCK TABLE {name}_2, public.b {mode}")), None);
     }
 
     #[test]

@@ -147,6 +147,8 @@ mod columnar_settle_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod columnar_crdb_tests;
 #[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
+mod columnar_files_tests;
+#[cfg(all(test, feature = "columnar", not(feature = "enable_long_row")))]
 mod partition_concurrency_tests;
 #[cfg(all(test, not(feature = "enable_long_row")))]
 mod wide_numeric_tests;
@@ -12322,6 +12324,15 @@ where
     {
         return pg_dump::answer(database, state, stream, stmt, kind, omit_description).await;
     }
+    // Its lock of the list of imported files, which is no table.
+    #[cfg(feature = "columnar")]
+    let unlisted = pg_dump::without_imported_files(database, state, stmt);
+    #[cfg(feature = "columnar")]
+    let stmt = match unlisted.as_deref() {
+        Some("") => return send_command_complete(stream, "LOCK TABLE").await,
+        Some(rest) => rest,
+        None => stmt,
+    };
     // `PREPARE`, `EXECUTE`, `DEALLOCATE` (`sql_prepare`): before any
     // rewrite, which would act on a `PREPARE`'s statement as if it ran now.
     if let Some(parsed) = sql_prepare::parse(stmt) {
