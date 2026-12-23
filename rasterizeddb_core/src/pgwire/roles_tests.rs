@@ -648,3 +648,30 @@ async fn a_file_is_carried_with_the_rights_on_the_table_it_names() {
     let e = refused(&db, &mut s, "SELECT * FROM secret").await;
     assert!(e.contains("42501"), "{e}");
 }
+
+/// A share lock holds up the table's writers, so it asks for `UPDATE`, on one
+/// column at least, as `FOR UPDATE` does. Every answer is PostgreSQL 18's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_lock_of_any_strength_needs_update() {
+    let db = db().await;
+    let mut s = session(&db);
+    roles(&db, &mut s, &["lk_r"]).await;
+    for sql in ["CREATE TABLE lk (a INT PRIMARY KEY, b INT)", "INSERT INTO lk VALUES (1, 1)", "GRANT SELECT, DELETE ON lk TO lk_r"] {
+        ok(&db, &mut s, sql).await;
+    }
+    let locks = ["FOR UPDATE", "FOR NO KEY UPDATE", "FOR SHARE", "FOR KEY SHARE"];
+    act_as(&mut s, Some("lk_r"));
+    assert_eq!(ok(&db, &mut s, "SELECT * FROM lk").await, 1);
+    for lock in locks {
+        for sql in [format!("SELECT * FROM lk {lock}"), format!("SELECT 1 WHERE EXISTS (SELECT 1 FROM lk {lock})")] {
+            let e = refused(&db, &mut s, &sql).await;
+            assert!(e.contains("42501") && e.contains("permission denied for table lk"), "{sql}: {e}");
+        }
+    }
+    act_as(&mut s, None);
+    ok(&db, &mut s, "GRANT UPDATE (b) ON lk TO lk_r").await;
+    act_as(&mut s, Some("lk_r"));
+    for lock in locks {
+        assert_eq!(ok(&db, &mut s, &format!("SELECT * FROM lk {lock}")).await, 1, "{lock}");
+    }
+}

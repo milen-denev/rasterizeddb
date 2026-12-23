@@ -1294,6 +1294,17 @@ pub struct ExpandOptions<'a> {
     pub writing_materialized: Option<&'a str>,
 }
 
+/// A view's stored `query` as this session reads it.
+pub(crate) async fn as_read(database: &Arc<Database>, query: &str, tx: Option<TxId>) -> Result<String, Refusal> {
+    let ordered = Box::pin(crate::core::rql::user_types::run_view(database, query, tx)).await?;
+    let query = ordered.unwrap_or_else(|| query.to_string());
+    // A constant kept without an offset is one of a view a UTC session made.
+    if crate::core::session_zone::current().is_utc() {
+        return Ok(query);
+    }
+    Box::pin(constants_with_offsets(database, &query, true, tx)).await.map_err(|e| refusal("XX000", e))
+}
+
 /// `sql` with every view it reads written as the derived table it stands for,
 /// recursively; `Ok(None)` when it names no view. A write to a view, and to a
 /// materialized view other than by `REFRESH`, is refused.
@@ -1382,17 +1393,7 @@ pub async fn expand(
                         None => None,
                     };
                     let query = computed.as_ref().unwrap_or(&view.definition);
-                    let ordered = Box::pin(crate::core::rql::user_types::run_view(database, query, tx)).await?;
-                    let query = ordered.as_ref().unwrap_or(query);
-                    // A constant kept without an offset is one of a view a
-                    // UTC session made.
-                    let said = if crate::core::session_zone::current().is_utc() {
-                        None
-                    } else {
-                        let read = Box::pin(constants_with_offsets(database, query, true, tx)).await;
-                        Some(read.map_err(|e| refusal("XX000", e))?)
-                    };
-                    let query = said.as_ref().unwrap_or(query);
+                    let query = as_read(database, query, tx).await?;
                     let derived = if r.aliased {
                         format!("({query})")
                     } else {

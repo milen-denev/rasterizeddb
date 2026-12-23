@@ -3502,6 +3502,10 @@ fn fold_null_comparisons(clause: &str) -> String {
     // Offset in `out` where the current term began, so the whole comparison can
     // be replaced rather than just its right-hand side.
     let mut term_start = 0usize;
+    // The term each open group stands in: a group may be the comparison's
+    // left side, `(a * 10) = NULL`, and is replaced with it. Left behind, the
+    // plan was `(a * 10) 1 = 0`.
+    let mut groups: Vec<usize> = Vec::new();
 
     while i < bytes.len() {
         let b = bytes[i];
@@ -3535,9 +3539,15 @@ fn fold_null_comparisons(clause: &str) -> String {
         // `fold_constant_null_tests` let `@p IS NULL` through. A quote right
         // after a separator was likewise copied without opening the quote.
         if let Some(keyword) = [" AND ", " OR ", "(", ")"].into_iter().find(|k| upper[i..].starts_with(k)) {
+            if keyword == "(" {
+                groups.push(term_start);
+            }
             out.push_str(&clause[i..i + keyword.len()]);
             i += keyword.len();
-            term_start = out.len();
+            term_start = match keyword {
+                ")" => groups.pop().unwrap_or(out.len()),
+                _ => out.len(),
+            };
             continue;
         }
 
@@ -11635,6 +11645,10 @@ mod tests {
         assert_eq!(rw("country <> NULL"), "1 = 0");
         // The whole comparison goes, not just its right-hand side.
         assert_eq!(rw("id = 5 AND country = NULL"), "id = 5 AND 1 = 0");
+        // Also when that side is a group, or a group begins it.
+        assert_eq!(fold_null_comparisons("id = 5 AND (a * 10) = NULL"), "id = 5 AND 1 = 0");
+        assert_eq!(fold_null_comparisons("(a = 1 OR (a + (b)) * 2 <> NULL) AND b = 1"), "(a = 1 OR 1 = 0) AND b = 1");
+        assert_eq!(fold_null_comparisons("(a = 1) AND (b = NULL OR c = 2)"), "(a = 1) AND (1 = 0 OR c = 2)");
         // `IS NULL` asks a different question and must not be folded away —
         // on a nullable column. (On a NOT NULL one it *is* the constant.)
         assert_ne!(

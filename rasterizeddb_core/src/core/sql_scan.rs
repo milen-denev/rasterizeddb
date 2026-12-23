@@ -6020,7 +6020,9 @@ pub(crate) fn bare_select_aliases(sql: &str) -> Option<String> {
         let ends_expression = before.ends_with([')', ']', '\'']) || before.ends_with(|c: char| c.is_ascii_digit());
         // `1e5`, `x::int4`: a number's own letters, and not after `::`.
         let number_tail = before.ends_with(|c: char| c.is_ascii_digit()) && before.rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '_')).next().is_some_and(|w| w.chars().any(|c| c.is_ascii_alphabetic()));
-        if plain && gap && ends_expression && !number_tail && !before.is_empty() {
+        // `x::float8 d`: a type of one word ends the cast.
+        let typed = || !["VARYING", "PRECISION"].iter().any(|w| word.eq_ignore_ascii_case(w)) && crate::core::rql::type_names::ends_in_a_cast(before);
+        if plain && gap && !before.is_empty() && (ends_expression && !number_tail || typed()) {
             changed = true;
             out_items.push(format!("{} AS {}", before, word));
         } else {
@@ -7821,6 +7823,7 @@ mod tests {
         use super::bare_select_aliases;
         assert_eq!(bare_select_aliases("select id, v > 0 applied from la order by id").as_deref(), Some("select id, v > 0 AS applied from la order by id"));
         assert_eq!(bare_select_aliases("select 1 > 0 x").as_deref(), Some("select 1 > 0 AS x"));
+        assert_eq!(bare_select_aliases("select w::float8 d, a::text b FROM t").as_deref(), Some("select w::float8 AS d, a::text AS b FROM t"));
         assert_eq!(bare_select_aliases("SELECT count(*) total, max(x) FROM t").as_deref(), Some("SELECT count(*) AS total, max(x) FROM t"));
         for kept in [
             "SELECT id, naïve FROM tëst2",
@@ -7834,6 +7837,7 @@ mod tests {
             "SELECT 1e5 FROM t",
             "SELECT count(*) OVER w FROM t",
             "SELECT interval '1' day FROM t",
+            "SELECT w::double precision, a::text COLLATE \"C\", a::timestamp AT TIME ZONE 'UTC' FROM t",
         ] {
             assert_eq!(bare_select_aliases(kept), None, "{kept}");
         }

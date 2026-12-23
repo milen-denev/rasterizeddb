@@ -46,6 +46,7 @@ mod type_statements;
 mod routine_statements;
 mod trigger_exec;
 mod merge_exec;
+mod view_locks;
 pub(crate) mod declared_partition_statements;
 mod partition_aggregates;
 #[cfg(feature = "logical_replication")]
@@ -55,6 +56,7 @@ pub(crate) mod notify;
 #[cfg(feature = "broker")]
 pub mod broker_outbox;
 mod explain;
+mod table_oids;
 mod temp_tables;
 mod session_values;
 mod set_config;
@@ -218,6 +220,8 @@ mod type_round_tests;
 mod wire_type_tests;
 #[cfg(test)]
 mod expression_shape_tests;
+#[cfg(test)]
+mod statement_forms_tests;
 mod fixed_rows;
 mod native_session;
 #[cfg(test)]
@@ -6920,6 +6924,12 @@ async fn describe_for_wire(
     // statistics flush and scheduler).
     // A join's row lock, as the statement runs it: the join without the
     // clause (`join_lock_split`).
+    if view_locks::may_lock(query)
+        && Box::pin(view_locks::concerns(database, query)).await
+        && let Some(plain) = view_locks::unlocked(query)
+    {
+        return Box::pin(describe_for_wire(database, &plain)).await;
+    }
     if let Some((_, plain)) = join_lock_split(database, query) {
         return Box::pin(describe_for_wire(database, &with_locked_keys(&plain, &[]))).await;
     }
@@ -7948,6 +7958,12 @@ async fn describe_query_text(
     let flat = crate::core::rql::case_marks::rewrite_in(database, &flat).ok().flatten().unwrap_or(flat);
     let flat = crate::core::rql::alias_marks::rewrite_in(database, &flat).unwrap_or(flat);
     let flat = crate::core::tokenizer::pagination::constant_page_counts(&flat).ok().flatten().unwrap_or(flat);
+    // `tableoid`, as a value of its type (`table_oids`).
+    let with_oids = match table_oids::mentioned(&flat) {
+        true => table_oids::rewrite(database, &[], &flat, None, true).await.ok().flatten(),
+        false => None,
+    };
+    let flat = with_oids.unwrap_or(flat);
     // `search(...)`, its score, highlight and snippet, as the statement
     // runs (`search::sql::rewrite_query`). Left out, a prepared search with
     // one of them in its list was described as nothing and sent its rows
@@ -8003,6 +8019,7 @@ async fn describe_query_text(
         crate::core::rql::named_arguments::rewrite,
         crate::core::sql_scan::timezone_calls,
         crate::core::sql_scan::computed_reg_casts,
+        crate::core::rql::type_names::one_word,
         crate::core::rql::select_aliases::written,
         crate::core::sql_scan::constant_order_terms,
         crate::core::sql_scan::expand_array_calls,
@@ -8077,6 +8094,12 @@ async fn describe_query_text(
             None => Ok(None),
         };
     }
+    if let Some(statement) = crate::core::rql::merge::split_with_merge(stmt) {
+        return match merge_exec::describe_with(database, &statement) {
+            Some(text) => Box::pin(describe_query(database, &text)).await,
+            None => Ok(None),
+        };
+    }
     let inlined_calls;
     let stmt = match crate::core::rql::functions::inline_calls(database, stmt, None, None, false).await {
         Ok(Some(text)) => {
@@ -8095,8 +8118,14 @@ async fn describe_query_text(
             };
             // The session's values its query names, as their types.
             expanded_views = session_values::stand_ins(&expanded_views).unwrap_or(expanded_views);
+            if table_oids::mentioned(&expanded_views)
+                && let Ok(Some(text)) = table_oids::rewrite(database, &[], &expanded_views, None, true).await
+            {
+                expanded_views = text;
+            }
             // A view's row, whose columns its query now says.
             expanded_views = crate::core::rql::whole_rows::rewrite_in(database, &expanded_views).unwrap_or(expanded_views);
+            expanded_views = crate::core::rql::type_names::one_word(&expanded_views).unwrap_or(expanded_views);
             expanded_views.as_str()
         }
         _ => stmt,
@@ -13057,12 +13086,21 @@ pub(crate) fn rewrite_statement_text<'a>(
     if let Some(text) = crate::core::sql_scan::computed_reg_casts(&stmt) {
         stmt = Cow::Owned(text);
     }
+    // `x::double precision` as `x::float8` (`rql::type_names`): the readers
+    // of an alias below take the last word after a cast for one.
+    if let Some(text) = crate::core::rql::type_names::one_word(&stmt) {
+        stmt = Cow::Owned(text);
+    }
     // `v > 0 applied`: a bare alias after an expression (`rql::select_aliases`).
     if let Some(text) = crate::core::rql::select_aliases::written(&stmt) {
         stmt = Cow::Owned(text);
     }
     // `UPDATE ONLY t` (`join_write::without_only`).
     if let Some(text) = crate::core::rql::join_write::without_only(&stmt, database) {
+        stmt = Cow::Owned(text);
+    }
+    // `DELETE FROM t USING u` with no WHERE (`rql::delete_using`).
+    if let Some(text) = crate::core::rql::delete_using::with_condition(&stmt) {
         stmt = Cow::Owned(text);
     }
     // `UPDATE … FROM a JOIN b ON c` as the comma form (`sql_scan::write_from_inner_joins`).
@@ -13917,7 +13955,15 @@ where
     // realm delete): the join has no row locks of its own, so each locked
     // table's rows are locked by key first, in the session's transaction,
     // and the join runs without the clause (`join_lock_split`).
-    let mut join_locked = join_lock_split(database, stmt);
+    // Over a view or a derived table that is done below (`view_locks`).
+    if let Some((code, message)) = view_locks::named(stmt) {
+        return fail_statement(state, stream, &code, &message).await;
+    }
+    let locks_a_view = view_locks::may_lock(stmt) && Box::pin(view_locks::concerns(database, stmt)).await;
+    // A role held to policies has them held by the split, where no view is read.
+    let split = !locks_a_view || policy_paths::held_role(state) && !crate::core::rql::views::names_a_known_view(database, stmt);
+    let mut join_locked = if split { join_lock_split(database, stmt) } else { None };
+    let locks_a_view = locks_a_view && join_locked.is_none();
     // The relations it locked, for a role held to policies.
     let mut locked: Vec<(String, String)> = Vec::new();
     if let Some((locks, plain)) = &mut join_locked
@@ -13970,6 +14016,21 @@ where
         *plain = with_locked_keys(plain, &keys);
     }
     let stmt = join_locked.as_ref().map_or(stmt, |(_, plain)| plain.as_str());
+    // `tableoid` of a table, as its value (`table_oids`): before the passes
+    // below, which know the columns a table has.
+    let with_oids = if table_oids::mentioned(stmt) {
+        let temps: &[temp_tables::TempTable] = if resolved { &[] } else { &state.temp_tables };
+        match table_oids::rewrite(database, temps, stmt, state.current_tx(), false).await {
+            Ok(text) => text,
+            Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+        }
+    } else {
+        None
+    };
+    if with_oids.is_some() {
+        crate::core::rql::prepared::note_rewritten();
+    }
+    let stmt = with_oids.as_deref().unwrap_or(stmt);
     // The text-only rewrites, shared with the native protocol
     // (`rewrite_statement_text`).
     let search_width = show_parameter(state, "hnsw.ef_search")
@@ -14274,9 +14335,12 @@ where
     }
     if let Some(parsed) = crate::core::rql::merge::parse_merge(stmt) {
         return match parsed {
-            Ok(merge) => merge_exec::run_merge(database, state, stream, merge, result_formats, omit_description).await,
+            Ok(merge) => merge_exec::run_merge(database, state, stream, merge, Vec::new(), result_formats, omit_description).await,
             Err((code, message)) => fail_statement(state, stream, code, &message).await,
         };
+    }
+    if let Some(statement) = crate::core::rql::merge::split_with_merge(stmt) {
+        return Box::pin(merge_exec::run_with_merge(database, state, stream, statement, result_formats, omit_description)).await;
     }
     // `EXPLAIN [ANALYZE] …` (`explain`).
     if let Some(parsed) = explain::parse_explain(stmt) {
@@ -14429,6 +14493,11 @@ where
             // A body may read a temporary table: its names are resolved as
             // the statement's were. (Before the views are written out, whose
             // names are the permanent tables'.)
+            let temps: &[temp_tables::TempTable] = if resolved { &[] } else { &state.temp_tables };
+            let text = match table_oids::in_new_text(database, temps, text, state.current_tx()).await {
+                Ok(text) => text,
+                Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+            };
             let text = match if resolved { None } else { temp_tables::rewrite(&state.temp_tables, &text) } {
                 Some(named) => named,
                 None => text,
@@ -14517,6 +14586,10 @@ where
         }
     };
     let stmt = with_viewdefs.as_deref().unwrap_or(stmt);
+    if locks_a_view {
+        let reader = reader.as_deref().filter(|_| !views_checked);
+        return Box::pin(view_locks::run(database, state, stream, stmt, reader, result_formats, omit_description)).await;
+    }
     let expanded_views;
     let mut stores_read = false;
     let stmt = if database.has_table(crate::core::rql::views::VIEW_TABLE) {
@@ -14564,6 +14637,10 @@ where
                     Err((code, message)) => return fail_statement(state, stream, code, &message).await,
                 };
                 stores_read = stores(&text) > 0;
+                let text = match table_oids::in_new_text(database, &[], text, state.current_tx()).await {
+                    Ok(text) => text,
+                    Err((code, message)) => return fail_statement(state, stream, code, &message).await,
+                };
                 // Through the rewrites again: the derived tables are new text.
                 match rewrite_statement_text(database, &text) {
                     Ok(again) => {
@@ -16999,6 +17076,7 @@ fn engine_integrity_phrase(message: &str, statement: &str) -> Option<&'static st
         ("duplicate value for unique", "23505"),
         ("duplicate key value", "23505"),
         ("violates foreign key constraint", "23503"),
+        ("violates restrict setting of foreign key constraint", "23001"),
         ("violates not-null constraint", "23502"),
         ("violates check constraint", "23514"),
         ("violates partition constraint", "23514"),
@@ -17292,7 +17370,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         "42710", "22023", "22021", "42809", "42602", "58030", "22007", "22001", "25001", "08007", "25006",
         "53100", "3D000", "08P01", "21000", "22008", "22012", "22014", "22P02", "23502", "23503", "23505", "23514",
         "25P01", "28000", "2BP01", "40001", "42702", "42703", "42803", "42804", "42883", "42939", "42P10", "42P17",
-        "42P20", "53200", "53400", "54000", "54001", "55006", "57014",
+        "42P20", "53200", "53400", "54000", "54001", "55006", "57014", "23001",
     ] {
         if message.get(..code.len()).is_some_and(|head| head.eq_ignore_ascii_case(code))
             && message[code.len()..].starts_with(':')
@@ -17895,6 +17973,9 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
         "40001"
     } else if has("duplicate value for unique") || has("duplicate key value") {
         "23505"
+    } else if has("violates restrict setting of foreign key constraint") {
+        // restrict_violation.
+        "23001"
     } else if has("violates foreign key constraint")
         || (has("foreign key") && has("does not exist"))
     {
@@ -24246,7 +24327,8 @@ struct ForeignKeyFields<'m> {
 /// The engine's two wordings: `insert or update on table "c" violates foreign
 /// key constraint "f": key (a)=(1) is not present in table "p"`, and `update
 /// or delete on table "p" violates foreign key constraint "f" on table "c"`
-/// with an optional `: key (a)=(1) is still referenced from table "c"`.
+/// with an optional `: key (a)=(1) is still referenced from table "c"`;
+/// RESTRICT's own `violates RESTRICT setting of foreign key constraint`.
 /// `None` for any other text.
 fn foreign_key_fields(message: &str) -> Option<ForeignKeyFields<'_>> {
     let quoted_after = |text: &str, lead: &str| -> Option<String> {
@@ -24263,13 +24345,15 @@ fn foreign_key_fields(message: &str) -> Option<ForeignKeyFields<'_>> {
     };
     let table = if head.starts_with("insert or update on table \"") {
         quoted_after(head, "insert or update on table \"")?
-    } else if head.starts_with("update or delete on table \"") && head.contains("\" violates foreign key constraint \"") {
+    } else if head.starts_with("update or delete on table \"")
+        && (head.contains("\" violates foreign key constraint \"") || head.contains("\" violates RESTRICT setting of foreign key constraint \""))
+    {
         let at = head.rfind(" on table \"")?;
         quoted_after(&head[at..], " on table \"")?
     } else {
         return None;
     };
-    if !head.contains(" violates foreign key constraint \"") {
+    if !head.contains(" violates foreign key constraint \"") && !head.contains(" violates RESTRICT setting of foreign key constraint \"") {
         return None;
     }
     Some(ForeignKeyFields { message: head, detail, table })
@@ -24288,6 +24372,20 @@ async fn send_error_response_at<S>(stream: &mut S, sqlstate: &str, message: &str
 where
     S: AsyncWrite + Unpin,
 {
+    // The statement of a session `pg_terminate_backend` ended: its client is
+    // told of the end, once, and not of a statement it might send again.
+    if sqlstate == "57014"
+        && INTERNAL_RUN.try_with(|_| ()).is_err()
+        && current_session_cancel()
+            .is_some_and(|s| s.is_terminated() && s.activity.lock().unwrap_or_else(|e| e.into_inner()).protocol == "postgres")
+    {
+        bounded_final_write(SESSION_END_WRITE_BOUND, async {
+            send_fatal_error_response(stream, "57P01", "terminating connection due to administrator command").await?;
+            stream.flush().await
+        })
+        .await?;
+        return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "the session was ended by pg_terminate_backend"));
+    }
     // Whatever the statement raised before it failed goes first, as
     // PostgreSQL sends it (`RAISE NOTICE` then `RAISE EXCEPTION`): it was
     // dropped with the statement's notices when no completion followed.
@@ -24316,7 +24414,7 @@ where
     // A foreign key's violation as PostgreSQL lays it out: the key in DETAIL
     // (`Key (a)=(20) is not present in table "p".`), and the referencing
     // table and its schema as fields of their own, which ORMs read.
-    let fk = (sqlstate == "23503").then(|| foreign_key_fields(message)).flatten();
+    let fk = matches!(sqlstate, "23503" | "23001").then(|| foreign_key_fields(message)).flatten();
     // A declared precision's overflow as PostgreSQL lays it out: `numeric
     // field overflow`, and the field's limit in DETAIL (`A field with
     // precision 5, scale 2 must round to an absolute value less than 10^3.`).
@@ -24325,12 +24423,19 @@ where
         .flatten()
         .map(|rest| format!("A field with {}.", rest.trim_end_matches('.')));
     let message = if overflow_detail.is_some() { "numeric field overflow" } else { message };
+    let denied = (sqlstate == "42501").then(|| signal::detail(message)).flatten();
+    let message = denied.map_or(message, |(head, _)| head);
     payload.push(b'M');
     payload.extend_from_slice(fk.as_ref().map_or(message, |f| f.message).as_bytes());
     payload.push(0);
-    if let Some(detail) = &overflow_detail {
+    if let Some(detail) = overflow_detail.as_deref().or(denied.map(|(_, detail)| detail)) {
         payload.push(b'D');
         payload.extend_from_slice(detail.as_bytes());
+        payload.push(0);
+    }
+    if sqlstate == "21000" && message == merge_exec::MERGE_ROW_TWICE {
+        payload.push(b'H');
+        payload.extend_from_slice(b"Ensure that not more than one source row matches any one target row.");
         payload.push(0);
     }
     if let Some(f) = &fk {

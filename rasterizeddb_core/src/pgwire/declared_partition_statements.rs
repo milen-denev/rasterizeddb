@@ -2174,6 +2174,44 @@ fn union_of(loaded: &Loaded, partitions: &[&Partition], alias: &str, condition: 
     format!("({})", branches.join(" UNION ALL "))
 }
 
+/// [`union_of`] for a statement that asks which partition a row is in: each
+/// one's rows have its `tableoid` beside them (`table_oids`).
+fn union_with_oids(
+    loaded: &Loaded,
+    partitions: &[&str],
+    alias: &str,
+    condition: Option<&str>,
+    named: Option<&[&str]>,
+) -> String {
+    use super::table_oids::{READ_NAME, READ_OID, of_table, values_of};
+    let columns = loaded
+        .fields
+        .iter()
+        .filter(|f| named.is_none_or(|n| n.contains(&f.name.as_str())))
+        .map(|f| quote_ident(&f.name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let branches: Vec<String> = partitions
+        .iter()
+        .map(|p| {
+            let (oid, name) = values_of(p);
+            let mut branch = format!("SELECT {columns}, {oid} AS {READ_OID}, {name} AS {READ_NAME} FROM {}", quote_ident(p));
+            if let Some(condition) = condition {
+                branch.push_str(&format!(" AS {alias} WHERE {}", of_table(condition, (READ_OID, READ_NAME), p)));
+            }
+            branch
+        })
+        .collect();
+    format!("({})", branches.join(" UNION ALL "))
+}
+
+/// `text`, which writes the partition `partition`, with that one's
+/// `tableoid`.
+fn with_target(text: String, partition: &str) -> String {
+    use super::table_oids::{TARGET_NAME, TARGET_OID, of_table};
+    if text.contains(TARGET_OID) { of_table(&text, (TARGET_OID, TARGET_NAME), partition) } else { text }
+}
+
 /// Plans `stmt`, which may name a parent: [`rewrite_once`], and again on
 /// what it wrote while that still reads a parent (the routed `INSERT` of
 /// values that read one).
@@ -2498,6 +2536,8 @@ fn plan_into(
             .filter_map(|range| Some((range.clone(), lock_set::single_relation(stmt.get(range)?)?)))
             .collect()
     };
+    // Whether it asks which partition a row it reads is in.
+    let asks_oids = stmt.contains(super::table_oids::READ_OID);
     // Every read of a parent, as its partitions.
     let mut edits: Vec<(std::ops::Range<usize>, String)> = Vec::new();
     for r in refs {
@@ -2528,6 +2568,27 @@ fn plan_into(
         let ordered_by = in_key_order(loaded, &mut reachable);
         uses.extend(reachable.iter().map(|p| (p.name.clone(), TableMode::AccessShare)));
         let own_alias = quote_ident(&r.name);
+        if asks_oids {
+            let mut read: Vec<&str> = reachable.iter().map(|p| p.name.as_str()).collect();
+            let none = read.is_empty();
+            if let Some(first) = loaded.parent.partitions.first().filter(|_| none) {
+                // No partition can hold such a row: no row of one, which has
+                // the columns.
+                uses.push((first.name.clone(), TableMode::AccessShare));
+                read.push(&first.name);
+            } else if none {
+                read.push(&loaded.parent.name);
+            }
+            let named = narrowed.and_then(|s| {
+                super::partition_aggregates::named_columns(query, &loaded.fields, &s.name, &s.name_span, s.alias.as_deref())
+            });
+            let condition = narrowed.and_then(|s| query.get(s.condition.clone()?)).map(str::trim).filter(|c| !c.is_empty());
+            let condition = if none { Some("FALSE") } else { condition };
+            let alias = narrowed.and_then(|s| s.alias.clone()).unwrap_or_else(|| own_alias.clone());
+            let union = union_with_oids(loaded, &read, &alias, condition, named.as_deref());
+            edits.push((r.span.clone(), if r.aliased { union } else { format!("{union} AS {own_alias}") }));
+            continue;
+        }
         let text = match reachable.as_slice() {
             // Nothing to read: the parent itself, which holds no row.
             [] => continue,
@@ -2620,7 +2681,7 @@ fn plan_into(
                 quote_ident(&p.name)
             };
             all.push((target.span.clone(), name));
-            apply(&all)
+            with_target(apply(&all), &p.name)
         })
         .collect();
     // Each partition's statement works the items out again, over the same
@@ -2647,6 +2708,18 @@ fn plan_into(
     // in the one block. A partition's own rows meet its condition, so a
     // row moved in is never moved again.
     if moves_key && !statements.is_empty() {
+        // A row that moves is returned before it does.
+        let returned = crate::core::rql::join::find_keyword(stmt, "RETURNING", start);
+        if returned.is_some_and(|at| stmt[at..].contains(super::table_oids::TARGET_OID)) {
+            return Err(refuse(
+                "0A000",
+                format!(
+                    "tableoid cannot be returned by an UPDATE that may move rows of the partitioned table \"{}\" to \
+                     another partition: read it with a SELECT afterwards",
+                    loaded.parent.name
+                ),
+            ));
+        }
         let counted = statements.len();
         let columns = loaded.fields.iter().map(|f| quote_ident(&f.name)).collect::<Vec<_>>().join(", ");
         for p in &reachable {
@@ -2664,8 +2737,8 @@ fn plan_into(
     Ok(Some(match statements.len() {
         // No partition can hold such a row: the parent, which holds none,
         // answers with its count of zero and its RETURNING's columns.
-        0 if edits.is_empty() => Rewrite::Unchanged,
-        0 => Rewrite::Text(apply(&edits)),
+        0 if edits.is_empty() && !stmt.contains(super::table_oids::TARGET_OID) => Rewrite::Unchanged,
+        0 => Rewrite::Text(with_target(apply(&edits), &loaded.parent.name)),
         1 => Rewrite::Text(statements.remove(0)),
         _ => {
             let counted = statements.len();
@@ -3161,6 +3234,7 @@ async fn route_insert(
     let mut statements = Vec::new();
     for (partition, rows) in &groups {
         let head = head(partition);
+        let tail = with_target(tail.to_string(), &partition.name);
         if head.ends_with("DEFAULT VALUES") {
             statements.push(format!("{head} {tail}"));
             continue;

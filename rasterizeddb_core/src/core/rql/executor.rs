@@ -2703,7 +2703,8 @@ pub(crate) fn exists_over_set_operation(sql: &str) -> Option<String> {
 /// `x` is one column; bare, it is qualified with the outer relation (inside
 /// the subquery a bare name would be the subquery's own column), so only a
 /// statement with one outer relation is rewritten then. A subquery that
-/// groups, limits, orders or combines is left as written.
+/// groups, limits, orders or combines is read as a table of its rows first
+/// (`subquery_rows`).
 pub(crate) fn correlated_in_as_exists(sql: &str) -> Option<String> {
     use crate::core::rql::join::{find_keyword, find_phrase};
     use crate::core::rql::subquery;
@@ -2724,13 +2725,12 @@ pub(crate) fn correlated_in_as_exists(sql: &str) -> Option<String> {
         }
         let inner = sub.inner_sql.trim();
         let outer = outer_relation_names_at(&current, sub.start);
-        let reads_outer = subquery::outer_refs(inner)
-            .iter()
-            .any(|(qualifier, _)| outer.iter().any(|o| o.eq_ignore_ascii_case(qualifier)))
-            || subquery::from_list_reads_outer(inner, &outer);
+        let reads_outer = subquery_reads_outer(inner, &outer);
         if !reads_outer {
             continue;
         }
+        let as_a_table = crate::core::rql::subquery_rows::as_a_table(inner);
+        let inner = as_a_table.as_deref().unwrap_or(inner);
         let Some(from_at) = find_keyword(inner, "FROM", 0) else { continue };
         if find_phrase(inner, &["GROUP", "BY"], 0).is_some()
             || find_phrase(inner, &["ORDER", "BY"], 0).is_some()
@@ -2833,7 +2833,16 @@ pub(crate) fn correlated_in_as_exists(sql: &str) -> Option<String> {
             // A value (a select item, under a NOT, in a CASE): all three,
             // NULL when no row is equal and one may be.
             let (hit, miss) = if negated { ("FALSE", "TRUE") } else { ("TRUE", "FALSE") };
-            format!("(CASE WHEN {equal} THEN {hit} WHEN {maybe} THEN NULL ELSE {miss} END)")
+            let value = format!("(CASE WHEN {equal} THEN {hit} WHEN {maybe} THEN NULL ELSE {miss} END)");
+            // A whole select item keeps its name: a CASE has one of its own.
+            let before = current[..lhs_start].trim_end();
+            let after = current[sub.end..].trim_start();
+            let starts_item = before.ends_with(',') || before.len() >= 6 && before.as_bytes()[before.len() - 6..].eq_ignore_ascii_case(b"SELECT");
+            let whole_item = starts_item
+                && (after.starts_with(',') || crate::core::sql_scan::starts_with_keyword(after, "FROM"))
+                && find_keyword(&current, "FROM", 0).is_some_and(|f| f >= sub.end)
+                && crate::core::rql::expr::Nesting::of(&current).top_level(lhs_start);
+            if whole_item { format!("{value} AS \"?column?\"") } else { value }
         };
         current = format!("{}{}{}", &current[..lhs_start], exists, &current[sub.end..]);
         from = lhs_start + exists.len();
@@ -2855,7 +2864,8 @@ pub(crate) fn correlated_in_as_exists(sql: &str) -> Option<String> {
 ///
 /// Read as one value, the subquery failed for its second row (21000). An
 /// aggregate with no groups is one value, and compared as that. A subquery
-/// that groups, limits or combines is left as written.
+/// that groups, limits or combines is read as a table of its rows first
+/// (`subquery_rows`).
 pub(crate) fn correlated_quantified(sql: &str) -> Option<String> {
     use crate::core::rql::join::{find_keyword, find_phrase};
     use crate::core::rql::subquery;
@@ -2879,13 +2889,13 @@ pub(crate) fn correlated_quantified(sql: &str) -> Option<String> {
         }
         let inner = found.inner_sql.trim();
         let outer = outer_relation_names_at(&current, found.start);
-        let reads_outer = subquery::outer_refs(inner)
-            .iter()
-            .any(|(qualifier, _)| outer.iter().any(|o| o.eq_ignore_ascii_case(qualifier)))
-            || subquery::from_list_reads_outer(inner, &outer);
+        let reads_outer = subquery_reads_outer(inner, &outer);
         if !reads_outer || !crate::core::sql_scan::starts_with_keyword(inner, "SELECT") {
             continue;
         }
+        let as_a_table = crate::core::rql::subquery_rows::as_a_table(inner)
+            .filter(|_| !answers_one_aggregated_row(inner));
+        let inner = as_a_table.as_deref().unwrap_or(inner);
         let Some(from_at) = find_keyword(inner, "FROM", 0) else { continue };
         if find_phrase(inner, &["GROUP", "BY"], 0).is_some()
             || ["HAVING", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT", "WINDOW"]
@@ -2941,6 +2951,28 @@ pub(crate) fn correlated_quantified(sql: &str) -> Option<String> {
         changed = true;
     }
     changed.then_some(current)
+}
+
+/// Whether `inner` reads a column of one of `outer`, anywhere in it.
+fn subquery_reads_outer(inner: &str, outer: &[String]) -> bool {
+    use crate::core::rql::subquery;
+    // With no FROM of its own every relation it names is another's.
+    let without_from = crate::core::rql::join::find_keyword(inner, "FROM", 0).is_none().then(|| format!("{inner} FROM __none"));
+    subquery::outer_refs(without_from.as_deref().unwrap_or(inner))
+        .iter()
+        .any(|(qualifier, _)| outer.iter().any(|o| o.eq_ignore_ascii_case(qualifier)))
+        || subquery::from_list_reads_outer(inner, outer)
+}
+
+/// Whether `inner` is one aggregated row over what it reads: aggregates, and
+/// nothing that makes more rows, or fewer, of them.
+fn answers_one_aggregated_row(inner: &str) -> bool {
+    use crate::core::rql::join::find_keyword;
+    let Some(from_at) = find_keyword(inner, "FROM", 0) else { return false };
+    !crate::core::rql::lexer_query::find_aggregate_calls(&inner[..from_at]).is_empty()
+        && !["GROUP", "HAVING", "LIMIT", "OFFSET", "FETCH", "UNION", "INTERSECT", "EXCEPT", "WINDOW"]
+            .iter()
+            .any(|k| find_keyword(inner, k, 0).is_some())
 }
 
 /// Where the operand ending `text` begins: back over names, numbers,
@@ -3172,6 +3204,15 @@ fn single_outer_alias(sql: &str) -> Option<String> {
             .unwrap_or(sql.len());
         sql[from..end].to_string()
     };
+    // One query under a name, which a partitioned table is by now.
+    let written = list.trim();
+    if written.starts_with('(') {
+        let close = crate::core::sql_scan::matching_close(written, 0)?;
+        let after = written[close + 1..].trim();
+        let alias = crate::core::rql::lexer_query::leading_word(after, "AS").unwrap_or(after).trim_matches('"');
+        let one_word = !alias.is_empty() && alias.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80);
+        return one_word.then(|| alias.to_string());
+    }
     if list.contains(',') || find_keyword(&list, "JOIN", 0).is_some() || list.contains('(') {
         return None;
     }
@@ -5612,11 +5653,11 @@ fn same_columns(a: &[String], b: &[String]) -> bool {
 /// they were found and the statement refused (23503) where PostgreSQL,
 /// checking at the end of the statement, deletes them all.
 pub(crate) struct SelfReference {
-    fk_name: String,
+    fk: crate::core::rql::foreign_key::ForeignKey,
     column: String,
     literals: Vec<String>,
-    /// A composite key, with the child-typed tuples its rows must not hold.
-    composite: Option<(crate::core::rql::foreign_key::ForeignKey, Vec<Vec<String>>)>,
+    /// For a composite key, the child-typed tuples its rows must not hold.
+    composite: Option<Vec<Vec<String>>>,
 }
 
 tokio::task_local! {
@@ -5690,12 +5731,12 @@ impl ChecksLeft {
         };
         // One read for a key's every deleted value.
         let same = self.parents.iter_mut().find_map(|a| match a {
-            KeyAction::Left { table: of, check: c } if *of == table && c.fk_name == check.fk_name && c.column == check.column => Some(c),
+            KeyAction::Left { table: of, check: c } if *of == table && c.fk.name == check.fk.name && c.column == check.column => Some(c),
             _ => None,
         });
         match same {
-            Some(SelfReference { composite: Some((_, tuples)), .. }) => {
-                tuples.extend(check.composite.into_iter().flat_map(|(_, more)| more));
+            Some(SelfReference { composite: Some(tuples), .. }) => {
+                tuples.extend(check.composite.into_iter().flatten());
             }
             Some(same) => same.literals.extend(check.literals),
             None => self.parents.push(KeyAction::Left { table, check }),
@@ -5789,20 +5830,16 @@ async fn check_self_references_left(
     tx: TxId,
 ) -> Result<(), String> {
     for check in deferred {
-        if let Some((fk, tuples)) = &check.composite {
-            if fk_composite::referenced_by_child(database, table, fk, tuples, tx).await? {
-                return Err(fk_composite::parent_violation(table, fk, table));
-            }
+        let fk = &check.fk;
+        if let Some(tuples) = &check.composite {
+            fk_composite::refuse_referenced(database, table, fk, table, fk.on_delete, tuples, tx).await?;
             continue;
         }
         let left = referenced_values_now(database, table, &check.column, &check.literals, tx, Some(1), KeySide::Child)
             .await
-            .map_err(|e| format!("foreign key \"{}\" could not be checked: {}", check.fk_name, e))?;
+            .map_err(|e| format!("foreign key \"{}\" could not be checked: {}", fk.name, e))?;
         if !left.is_empty() {
-            return Err(format!(
-                "update or delete on table \"{}\" violates foreign key constraint \"{}\" on table \"{}\"",
-                table, check.fk_name, table
-            ));
+            return Err(fk_composite::refused_by(database, table, fk, table, fk.on_delete, &left[..1]));
         }
     }
     Ok(())
@@ -5999,9 +6036,9 @@ async fn apply_on_delete(
         if fk.on_delete.blocks() && child_table.eq_ignore_ascii_case(parent_table) {
             let (column, literals, composite) = match fk.single() {
                 Some((column, _)) => (column.to_string(), child_keys.into_iter().flatten().collect(), None),
-                None => (String::new(), Vec::new(), Some((fk.clone(), child_keys))),
+                None => (String::new(), Vec::new(), Some(child_keys)),
             };
-            let check = SelfReference { fk_name: fk.name.clone(), column, literals, composite };
+            let check = SelfReference { fk: fk.clone(), column, literals, composite };
             actions.push(KeyAction::Left { table: parent_table.to_string(), check });
             continue;
         }
@@ -6071,7 +6108,7 @@ async fn on_delete_of_one_column(
         .await
         .map_err(unchecked)?;
         if !referencing.is_empty() {
-            return Err(violation());
+            return Err(fk_composite::refused_by(database, parent_table, &fk, &child_table, fk.on_delete, &referencing[..1]));
         }
         return Ok(());
     }
@@ -7002,11 +7039,7 @@ async fn lock_keys_before_update(
         .await
         .map_err(|e| format!("foreign key \"{}\" could not be checked: {}", fk.name, e))?;
         if !referencing.is_empty() {
-            return Err(format!(
-                "update or delete on table \"{}\" violates foreign key constraint \"{}\" on \
-                 table \"{}\"",
-                parent_table, fk.name, child_table
-            ));
+            return Err(fk_composite::refused_by(database, parent_table, &fk, &child_table, fk.on_update, &referencing[..1]));
         }
     }
     Ok(())
@@ -7096,13 +7129,6 @@ async fn on_update_of_one_column(
 
     let unchecked =
         |e: String| format!("foreign key \"{}\" could not be checked: {}", fk.name, e);
-    let violation = || {
-        format!(
-            "update or delete on table \"{}\" violates foreign key constraint \"{}\" on \
-             table \"{}\"",
-            parent_table, fk.name, child_table
-        )
-    };
 
     // Old keys a parent still holds, as of now.
     let present: std::collections::HashSet<Vec<u8>> = referenced_values_now(
@@ -7315,7 +7341,7 @@ async fn on_update_of_one_column(
                  not act on it",
                 child_table, parent_table, fk.name
             ),
-            _ => violation(),
+            _ => fk_composite::refused_by(database, parent_table, &fk, &child_table, fk.on_update, &left[..1]),
         });
     }
     Ok(())

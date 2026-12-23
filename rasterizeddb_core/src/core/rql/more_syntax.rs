@@ -10,7 +10,7 @@
 //! parts are not where its grammar puts them is left as written, for the
 //! parser to refuse.
 
-use crate::core::sql_scan::{matching_close, skip_comment, skip_quoted, split_top_level};
+use crate::core::sql_scan::{matching_close, skip_comment, skip_quoted, split_top_level, starts_with_keyword};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -403,16 +403,40 @@ const CALLS: &[&str] = &[
     "regexp_split_to_table", "string_to_table", "json_table", "ts_stat",
 ];
 
-/// Whether any of it can be in the text, in one pass over its words: a
-/// statement of every other kind pays this and nothing more. Literals are
-/// stepped over.
-/// Whether `rest`, the text after a `count`, opens `(DISTINCT (`.
+/// Whether `rest`, the text after a `count`, opens `((`, `(ROW(` or either
+/// after a `DISTINCT`.
 fn counts_a_row(rest: &str) -> bool {
     let Some(r) = rest.trim_start().strip_prefix('(') else { return false };
     let r = r.trim_start();
-    r.get(..8).is_some_and(|w| w.eq_ignore_ascii_case("DISTINCT")) && r[8..].trim_start().starts_with('(')
+    let r = if starts_with_keyword(r, "DISTINCT") { r[8..].trim_start() } else { r };
+    r.starts_with('(') || (starts_with_keyword(r, "ROW") && r[3..].trim_start().starts_with('('))
 }
 
+/// The row value `item`, `(a, b)` or `ROW(a)`, as a call of `key` over its
+/// fields, a row among them the same way; `None` when it is not one.
+fn row_as_call(item: &str, key: &str) -> Option<String> {
+    let item = item.trim();
+    let named = starts_with_keyword(item, "ROW");
+    let body = if named { item[3..].trim_start() } else { item };
+    if crate::core::stack_limit::low() || !body.starts_with('(') || crate::core::rql::expr::matching_paren(body, 0) != Some(body.len() - 1) {
+        return None;
+    }
+    let inside = &body[1..body.len() - 1];
+    // A query's commas part no fields: `count((SELECT max(x) FROM a, b))`.
+    if !named && ["SELECT", "WITH", "VALUES", "TABLE"].iter().any(|w| starts_with_keyword(inside.trim_start(), w)) {
+        return None;
+    }
+    let fields = if inside.trim().is_empty() { Vec::new() } else { split_top_level(inside, b',') };
+    if !named && fields.len() < 2 {
+        return None;
+    }
+    let fields: Vec<String> = fields.iter().map(|f| row_as_call(f, key).unwrap_or_else(|| f.trim().to_string())).collect();
+    Some(format!("{key}({})", fields.join(", ")))
+}
+
+/// Whether any of it can be in the text, in one pass over its words: a
+/// statement of every other kind pays this and nothing more. Literals are
+/// stepped over.
 fn may_have_one(sql: &str) -> bool {
     let b = sql.as_bytes();
     let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80;
@@ -846,16 +870,15 @@ fn call(t: &Text, at: usize, name: &str) -> Option<Edit> {
         return nested_array(t, at, close, inside);
     }
     if name == "count" {
-        // `count(DISTINCT (a, b))` counts the distinct row values: each
-        // spelled as the JSON array of its fields, which keeps a NULL apart
-        // from the text 'null' and one field's text from the next one's.
-        let rest = inside.get(8..).filter(|_| inside.get(..8).is_some_and(|w| w.eq_ignore_ascii_case("DISTINCT")))?.trim_start();
-        let open = rest.strip_prefix('(')?;
-        let end = crate::core::rql::expr::matching_paren(rest, 0)?;
-        if end != rest.len() - 1 || split_top_level(&open[..end - 1], b',').len() < 2 {
-            return None;
-        }
-        return done(close + 1, format!("count(DISTINCT CAST(json_build_array({}) AS TEXT))", &open[..end - 1]));
+        // `count(DISTINCT (a, b))` counts the distinct row values, each by
+        // what `=` compares its fields by, a NULL among them (`__RDB_ROW_KEY`).
+        // `count((a, b))` counts every row: a row value is never NULL.
+        let with = if starts_with_keyword(inside, "DISTINCT") {
+            format!("count(DISTINCT {})", row_as_call(&inside[8..], "__rdb_row_key")?)
+        } else {
+            format!("count({})", row_as_call(inside, "json_build_array")?)
+        };
+        return done(close + 1, with);
     }
     if t.text(at + 1) != "(" {
         return None;

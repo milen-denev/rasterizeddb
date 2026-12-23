@@ -1240,6 +1240,15 @@ impl NativeSession {
         {
             return true;
         }
+        // A locking clause that names what its FROM does not have: refused
+        // there, and ignored by the engine.
+        if super::view_locks::named(stmt).is_some() {
+            return true;
+        }
+        // The oid of a row's table, which pgwire's path writes in.
+        if super::table_oids::mentioned(stmt) {
+            return true;
+        }
         // `rdb_index_check(…)`, `rdb_verify_table(…)`, `rdb_verify_database()`:
         // pgwire's path answers them (rows, and notices for the remarks); the
         // engine has no such function. The byte search keeps the parse off
@@ -1517,6 +1526,10 @@ impl NativeSession {
             }
         }
         self.keep_temp_tables(state);
+        // Cancelled by the end of the session, not by a caller.
+        if answer.first() == Some(&3) && super::current_session_cancel().is_some_and(|s| s.is_terminated()) {
+            return native_error("57P01", ENDED_MESSAGE);
+        }
         answer
     }
 

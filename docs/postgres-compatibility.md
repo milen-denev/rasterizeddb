@@ -618,9 +618,10 @@ that differ for certain, as in PostgreSQL. A subquery with no rows makes `IN`
 false and `NOT IN` true, whatever the row holds.
 
 `x op ANY (SELECT …)` and `x op ALL (SELECT …)` take a correlated subquery of
-one column too. One that groups, limits its rows or is a set operation, there
-or in `IN` and `EXISTS`, is run for each outer row; it is refused where the
-left operand is itself an aggregate or a subquery.
+one column too. A correlated subquery of `IN`, `ANY`, `ALL` or `EXISTS` may
+group, limit its rows, be a set operation or start with a `WITH` that reads
+the outer row; one that does is run for each outer row. It is refused where
+the left operand is itself an aggregate or a subquery.
 
 ### `LIKE` and `ILIKE`
 
@@ -768,7 +769,8 @@ sidecar so they survive a restart; and droppable by name.
   since a foreign key constrains what a value may be, not whether there is one.
 - **Delete** applies the declared `ON DELETE` action: `CASCADE` removes the
   referencing rows, `SET NULL` clears the reference, and `RESTRICT`/`NO ACTION`
-  refuse while a reference remains.
+  refuse while a reference remains: `NO ACTION` with 23503, `RESTRICT` with
+  PostgreSQL 18's 23001 ("violates RESTRICT setting of foreign key constraint").
 
 Every check is phrased as a query the engine already runs — a `SELECT` to test
 existence, a `DELETE` or `UPDATE` to propagate — so constraint enforcement is
@@ -800,8 +802,8 @@ parent row holding all of its key values at once.
   and by `VALIDATE CONSTRAINT`. A key onto the table itself is asked at the
   end of the statement, as a one-column one is.
 - The parent's `DELETE`, and an `UPDATE` that moves a referenced tuple, act
-  on the referencing rows whole: `NO ACTION` and `RESTRICT` refuse (23503)
-  while a child still references the tuple; `CASCADE` deletes the children,
+  on the referencing rows whole: `NO ACTION` and `RESTRICT` refuse (23503
+  and 23001) while a child still references the tuple; `CASCADE` deletes the children,
   or moves each to its parent's new tuple (pairs that chain in one statement
   are applied as the children were); `SET NULL` and `SET DEFAULT` set every
   key column, or, for `ON DELETE`, only the ones listed (PostgreSQL 15's
@@ -1820,7 +1822,22 @@ change to the committed version if the row still qualifies (or skips it).
 (`55P03`), `statement_timeout`, a cancel, or a deadlock (`40P01`).
 
 
+### `tableoid`
+
+The oid of the table a row is in, as `pg_class` shows it; of a partitioned
+table's row, the partition's. It is a `bigint` on the wire, as every oid here,
+and `tableoid::regclass` is the table's name as text where it is shown.
+Refused (0A000): grouping by it in `ROLLUP`, `CUBE` or `GROUPING SETS`; that of
+a partitioned table in a `MERGE`; returning it from an `UPDATE` of a partition
+key; and `*` beside it over a partitioned table joined by `USING` or `NATURAL`.
+
 ### Row locks (`FOR UPDATE`, `FOR SHARE`, `SKIP LOCKED`, `NOWAIT`)
+
+Over a view or a derived table the rows of the tables it reads are locked, at
+every depth, by their primary keys. Refused (0A000): a view that is a `UNION`
+leaving out equal rows, one over a table without a key or with row-level
+security, a view joined by `USING` or `NATURAL` and read as `*`, and more than
+50,000 rows.
 
 A locking read takes each row's lock and waits (bounded) for a holder. A
 writer honours them, but how it meets one depends on timing:
@@ -1972,6 +1989,14 @@ source) all run now and are no longer gaps. What is still missing:
   the `SEARCH`/`CYCLE` clauses of a recursive CTE, `FOR UPDATE`
   on a table with no unique column, and a `WINDOW` clause inside a subquery
   (the outermost one works).
+- **`MERGE`** may stand after a `WITH` or be an item of one, and its target
+  needs no key. Rows without a key are named by all their values and cannot be
+  locked: when another session writes one while the `MERGE` runs, the `MERGE`
+  fails with `40001`, to be run again, where PostgreSQL would wait and go on.
+  Refused: a view as the target, `SET (a, b) = (SELECT …)`, a `WITH` item
+  named as the target that a condition or a value reads, `SELECT INTO` after a
+  `WITH` that has a `MERGE`, and an `UPDATE` or `DELETE` of a table without a
+  key that has a case-insensitive column.
 - **Functions**: `pg_get_viewdef` answers the view's query as it was
   written (what `pg_views.definition` shows), where PostgreSQL prints its own
   layout of it, one select item to a line; the pretty flag and the wrap
@@ -2093,14 +2118,19 @@ Refused by name rather than run in part:
 ## Added surfaces
 
 - **Another session's statement or session**: `pg_cancel_backend(pid)` and
-  `pg_terminate_backend(pid [, timeout])`, alone or over `pg_stat_activity`,
-  for sessions of every protocol. A role may signal its own sessions and those
+  `pg_terminate_backend(pid [, timeout])`, in a select list, a `WHERE` or
+  alone in a `FROM`, over `pg_stat_activity` or any rows, for sessions of every
+  protocol. A role may signal its own sessions and those
   of a role it is a member of, a member of `pg_signal_backend` any session but
   a superuser's, and only the server's administrator a session of another
   database (42501 otherwise). An unknown pid answers `f` with a warning. An
   ended native session answers 57P01 from then on; its socket closes when the
-  client leaves, or by the idle limit. The calls are refused (0A000) inside
-  another expression or in a `WHERE`.
+  client leaves, or by the idle limit. The calls are refused (0A000), and
+  nobody is signalled, where it is not known which rows they are evaluated
+  for: in a `CASE`, a `COALESCE`, a `FILTER` or beside an `OR`, in a `WHERE`
+  beside a `LIMIT`, in an `ORDER BY` or a join's condition, and in a subquery
+  that is not read whole or stands beside a `WITH` that writes. In a `WHERE` they reach only rows the other
+  conditions take, whatever the order they are written in.
 - **`EXPLAIN (FORMAT JSON)` and `(FORMAT XML)`**: the steps the text form
   prints, as a tree of `Plan` objects with `Node Type`, `Relation Name`,
   `Filter` and the like. A step is named by what this engine does (`Scan`), not

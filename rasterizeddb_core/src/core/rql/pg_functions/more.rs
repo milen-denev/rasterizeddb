@@ -345,6 +345,8 @@ pub static MORE: &[More] = &[
         Value::Data { db_type, .. } => Err(format!("function row_to_json({}) does not exist", codec::pg_input_type_name(db_type))),
         Value::Null => Ok(Value::Null),
     }),
+    // One text for every row value `=` calls equal (`count(DISTINCT (a, b))`).
+    nullable("__RDB_ROW_KEY", (0, ANY), text_, row_key),
     // The first argument, evaluated in the zone the second names
     // (`expr::in_its_own_zone`).
     nullable("__RDB_IN_ZONE", (2, 2), as_first, |a| Ok(a[0].clone())),
@@ -1894,6 +1896,41 @@ fn repeats_a_key(text: &str) -> bool {
 
 fn is_there(count: &Value) -> bool {
     !count.is_null() && text_of(count) != "0"
+}
+
+/// The fields of a row value as one text, the same for two rows exactly when
+/// each field of one equals the other's or both are NULL. A field's length
+/// stands before it, so that no field's text reads as two.
+fn row_key(a: &[Value]) -> Result<Value, String> {
+    use std::fmt::Write;
+    let mut out = String::new();
+    for value in a {
+        let Value::Data { bytes, db_type } = value else {
+            out.push('n');
+            continue;
+        };
+        if *db_type == DbType::DECIMAL {
+            // 1.50 is 1.5, by its digits: a cell need not say its scale.
+            let text = text_of(value);
+            let text = if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.') } else { text.as_str() };
+            let text = if text == "-0" { "0" } else { text };
+            let _ = write!(out, "t{}:{text}", text.len());
+            continue;
+        }
+        let key = codec::computed_equality_key(db_type, bytes);
+        match std::str::from_utf8(&key) {
+            Ok(text) => {
+                let _ = write!(out, "t{}:{text}", text.len());
+            }
+            Err(_) => {
+                let _ = write!(out, "h{}:", key.len());
+                for b in key.iter() {
+                    let _ = write!(out, "{b:02x}");
+                }
+            }
+        }
+    }
+    Ok(text_value(out))
 }
 
 /// `row_to_json(row(…))`: the names and values in turn, written tight.

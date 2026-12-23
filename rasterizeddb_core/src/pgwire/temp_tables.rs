@@ -307,8 +307,8 @@ pub(super) fn rewrite(temps: &[TempTable], sql: &str) -> Option<String> {
         edits.push((r.span, text));
     }
     // `MERGE INTO t [AS x] USING …`, whose target no relation list holds.
-    if let Some((span, name, aliased)) = merge_target(sql) {
-        if let Some(real) = real_of(&name) {
+    for (span, name, aliased) in merge_targets(sql) {
+        if let Some(real) = real_of(&name).filter(|_| !edits.iter().any(|(e, _)| e.start == span.start)) {
             let quoted = crate::core::rql::views::quote_ident(real);
             let text = if aliased { quoted } else { format!("{quoted} AS {}", alias_of(&name)) };
             edits.push((span, text));
@@ -389,10 +389,27 @@ fn is_write_target(before: &str) -> bool {
     is(last, "UPDATE") || is(last, "INTO") || (is(last, "FROM") && words.next().is_some_and(|w| is(w, "DELETE")))
 }
 
-/// The target of a `MERGE` statement: where it is written, its name, and
+/// The [`merge_target`] of a `MERGE`, and of each in or after a `WITH`.
+fn merge_targets(sql: &str) -> Vec<(std::ops::Range<usize>, String, bool)> {
+    use crate::core::rql::lock_set::{Tok, is_kw, tokens_spanned};
+    if !crate::core::rql::cte::has_with_clause(sql) || !crate::core::sql_scan::contains_ignore_ascii_case(sql, b"merge") {
+        return merge_target(sql, 0).into_iter().collect();
+    }
+    let (toks, spans) = tokens_spanned(sql);
+    (1..toks.len())
+        .filter(|&i| {
+            is_kw(&toks[i], "MERGE")
+                && matches!(toks[i - 1], Tok::Punct('(' | ')'))
+                && toks.get(i + 1).is_some_and(|t| is_kw(t, "INTO"))
+        })
+        .filter_map(|i| merge_target(sql, spans[i].start))
+        .collect()
+}
+
+/// The target of the `MERGE` at `at`: where it is written, its name, and
 /// whether it has an alias. `None` for any other statement, and for a target
 /// in a schema that is not `pg_temp`.
-fn merge_target(sql: &str) -> Option<(std::ops::Range<usize>, String, bool)> {
+fn merge_target(sql: &str, at: usize) -> Option<(std::ops::Range<usize>, String, bool)> {
     let word = |from: usize| -> Option<(usize, usize)> {
         let start = from + sql[from..].len() - sql[from..].trim_start().len();
         let bytes = sql.as_bytes();
@@ -403,7 +420,7 @@ fn merge_target(sql: &str) -> Option<(std::ops::Range<usize>, String, bool)> {
         (len > 0).then_some((start, start + len))
     };
     let is = |(s, e): (usize, usize), k: &str| sql[s..e].eq_ignore_ascii_case(k);
-    let merge = word(0).filter(|w| is(*w, "MERGE"))?;
+    let merge = word(at).filter(|w| is(*w, "MERGE"))?;
     let mut name = word(merge.1)?;
     if is(name, "INTO") {
         name = word(name.1)?;
@@ -498,6 +515,10 @@ mod tests {
             (
                 "MERGE INTO u x USING t ON x.b = t.b WHEN MATCHED THEN DELETE",
                 "MERGE INTO u x USING \"__cte_tmp_1_t\" AS t ON x.b = t.b WHEN MATCHED THEN DELETE",
+            ),
+            (
+                "WITH v AS (SELECT 1 AS b) MERGE INTO t USING v ON t.b = v.b WHEN MATCHED THEN DELETE",
+                "WITH v AS (SELECT 1 AS b) MERGE INTO \"__cte_tmp_1_t\" AS t USING v ON t.b = v.b WHEN MATCHED THEN DELETE",
             ),
         ] {
             assert_eq!(rewrite(&temps, sql).as_deref(), Some(expected), "{sql}");

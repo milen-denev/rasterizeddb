@@ -204,7 +204,7 @@ fn row_function(name: &str, n: usize) -> Option<(crate::core::rql::expr::TextFun
     let ty = match name {
         "MD5" | "REVERSE" | "INITCAP" | "REPEAT" | "TRANSLATE" | "REGEXP_REPLACE" | "TO_HEX" | "CHR" | "QUOTE_LITERAL"
         | "CONCAT_WS" | "FORMAT" | "TO_CHAR" | "HOST" | "ABBREV" | "REGEXP_SUBSTR" | "OVERLAY" | "LPAD" | "RPAD"
-        | "SIMILAR_TO_ESCAPE" | "ENCODE" | "CONVERT_FROM" | "JSON_BUILD_OBJECT" | "JSON_BUILD_ARRAY" => Ty::Str,
+        | "SIMILAR_TO_ESCAPE" | "ENCODE" | "CONVERT_FROM" | "JSON_BUILD_OBJECT" | "JSON_BUILD_ARRAY" | "__RDB_ROW_KEY" => Ty::Str,
         "SHA224" | "SHA256" | "SHA384" | "SHA512" | "DECODE" | "CONVERT_TO" => Ty::Raw(Raw::Bytea),
         "ASCII" | "REGEXP_COUNT" | "WIDTH_BUCKET" => Ty::Int,
         "POWER" | "POW" | "SQRT" | "CBRT" | "EXP" | "LN" | "SIN" | "COS" | "TAN" | "COT" | "ASIN" | "ACOS" | "ATAN" | "ATAN2"
@@ -1104,10 +1104,11 @@ pub fn bind(e: &Expr, env: &mut dyn Env) -> Result<BE, String> {
                     // A document shows a number with the places it has: each
                     // decimal as one that says them.
                     let json = matches!(n, "JSON_BUILD_OBJECT" | "JSON_BUILD_ARRAY");
-                    if json {
+                    let digits = json || n == "__RDB_ROW_KEY";
+                    if digits {
                         bound = bound.into_iter().map(|b| if matches!(b.ty, Ty::Dec(_)) { cast(b, Ty::Num) } else { Ok(b) }).collect::<Result<_, _>>()?;
                     }
-                    if bound.iter().any(|b| matches!(b.ty, Ty::Dec(_) | Ty::Num)) && n != "TO_CHAR" && n != "WIDTH_BUCKET" && !json {
+                    if bound.iter().any(|b| matches!(b.ty, Ty::Dec(_) | Ty::Num)) && n != "TO_CHAR" && n != "WIDTH_BUCKET" && !digits {
                         return Err(format!("{n} of a decimal"));
                     }
                     let db = match ty {
