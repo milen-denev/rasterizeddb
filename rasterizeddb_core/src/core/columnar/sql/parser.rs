@@ -1337,7 +1337,8 @@ mod tests {
             ("casts", &|n| chain("::int", n)),
             ("UNION", &|n| format!("select 1{}", " union select 1".repeat(n))),
             ("bracketed selects", &|n| format!("{}select 1{}", "(".repeat(n), ")".repeat(n))),
-            ("bracketed tables", &|n| format!("select a from {}t join u on b = c{}", "(".repeat(n), ")".repeat(n))),
+            // A second bracket in a row reads as a derived table, so each holds a table first.
+            ("bracketed tables", &|n| format!("select a from {}t{}", "(t cross join ".repeat(n), ")".repeat(n))),
         ];
         for (name, text) in kinds {
             if let Err(e) = parse_query(&text(10)) {
