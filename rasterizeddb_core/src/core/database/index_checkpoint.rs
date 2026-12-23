@@ -315,7 +315,7 @@ impl Database {
     /// (`shutdown::seal_all`).
     pub async fn seal_for_shutdown(&self, deadline: Duration) -> ShutdownReport {
         let until = tokio::time::Instant::now() + deadline;
-        let targets = self.stop_for_shutdown().await;
+        let targets = self.stop_for_shutdown(until).await;
         seal_stopped(vec![targets], until).await.pop().unwrap_or_default()
     }
 
@@ -324,20 +324,23 @@ impl Database {
     /// turned off, since what it applies passes the gate and a ticket queued
     /// behind a shutdown seal would re-dirty it. Gives the file sets
     /// [`seal_stopped`] is to seal: plain tables and open partitions alike.
-    pub(crate) async fn stop_for_shutdown(&self) -> Vec<Target> {
+    /// A name a cut session's DDL still holds is waited for, never past
+    /// `until`: the stop ends with that table left out, not with a kill.
+    pub(crate) async fn stop_for_shutdown(&self, until: tokio::time::Instant) -> Vec<Target> {
         // The sessions are gone: partitioned tables' SERIAL marks exactly.
         self.record_clean_shutdown().await;
         self.replication.set_active(false);
         for peer in self.replication.peers() {
             peer.stop();
         }
-        self.open_targets("shutdown", None).await
+        self.open_targets("shutdown", STOP_PATIENCE, until).await
     }
 
     /// Every file set of this database that is open now, by name; `who` asks,
-    /// for the log. With `patience`, a name whose lock a running DDL holds
-    /// longer than that is left out.
-    pub(crate) async fn open_targets(&self, who: &str, patience: Option<Duration>) -> Vec<Target> {
+    /// for the log. A name whose lock a running DDL holds longer than
+    /// `patience` is left out; so is, almost at once, one still held past
+    /// `until`, since a block may hold a thousand of them.
+    pub(crate) async fn open_targets(&self, who: &str, patience: Duration, until: tokio::time::Instant) -> Vec<Target> {
         let mut targets: Vec<Target> = Vec::new();
         let mut names = self.relation_names();
         names.sort();
@@ -354,12 +357,11 @@ impl Database {
                 kind: OwnerKind::Statement,
             };
             let asked = self.relation_for(&name, Some(statement), TableMode::AccessShare);
-            let relation = match patience {
-                None => asked.await,
-                Some(limit) => match tokio::time::timeout(limit, asked).await {
-                    Ok(relation) => relation,
-                    Err(_) => Err("it is locked by another statement".to_string()),
-                },
+            let left = until.saturating_duration_since(tokio::time::Instant::now());
+            let limit = patience.min(left).max(LEAST_PATIENCE);
+            let relation = match tokio::time::timeout(limit, asked).await {
+                Ok(relation) => relation,
+                Err(_) => Err("it is locked by another statement".to_string()),
             };
             self.row_locks.release_owner(own);
             self.transactions.end_owner(own.id());
@@ -375,6 +377,12 @@ impl Database {
         targets
     }
 }
+
+/// How long a stop waits for a name still locked once the sessions are gone.
+const STOP_PATIENCE: Duration = Duration::from_secs(5);
+/// The least a name is waited for, whatever the time left: one nobody holds
+/// is had well within it.
+const LEAST_PATIENCE: Duration = Duration::from_millis(10);
 
 /// One file set to seal, with the name a report gives it.
 pub(crate) type Target = (String, Arc<Table<DbStorageProvider>>);

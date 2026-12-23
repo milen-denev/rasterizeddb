@@ -236,7 +236,7 @@ pub(crate) async fn prepare(databases: Vec<Arc<Database>>, within: Duration, sta
     let mut summary = Summary::default();
 
     // 1.
-    let targets = open_targets(&databases).await;
+    let targets = open_targets(&databases, seal_until).await;
     let build_until = started + within / 2;
     while !crate::shutdown::is_stopping()
         && Instant::now() < build_until
@@ -259,7 +259,7 @@ pub(crate) async fn prepare(databases: Vec<Arc<Database>>, within: Duration, sta
     // 4. The tables as they are now: some were created, replaced or opened
     // meanwhile. Twice at most: a write that began before step 3 may still
     // have overwritten a row under the first of these.
-    let mut targets = open_targets(&databases).await;
+    let mut targets = open_targets(&databases, seal_until).await;
     for _ in 0..2 {
         match seal_round(&targets, seal_until).await {
             0 => break,
@@ -299,10 +299,10 @@ pub(crate) async fn prepare(databases: Vec<Arc<Database>>, within: Duration, sta
     summary
 }
 
-async fn open_targets(databases: &[Arc<Database>]) -> Vec<Target> {
+async fn open_targets(databases: &[Arc<Database>], until: Instant) -> Vec<Target> {
     let mut all = Vec::new();
     for database in databases {
-        for (name, table) in database.open_targets("prepare", Some(LOCK_PATIENCE)).await {
+        for (name, table) in database.open_targets("prepare", LOCK_PATIENCE, until).await {
             all.push((format!("{}.{name}", database.name), table));
         }
     }
@@ -331,7 +331,12 @@ async fn seal_round(targets: &[Target], until: Instant) -> usize {
         if crate::shutdown::is_stopping() {
             break;
         }
-        let Some(place) = allowance.admit_until(cost.memory, until).await else {
+        // A stop ends the wait too, so that the seals running are told.
+        let admitted = tokio::select! {
+            place = allowance.admit_until(cost.memory, until) => place,
+            _ = crate::shutdown::stopping() => None,
+        };
+        let Some(place) = admitted else {
             break;
         };
         if !leaves_room(table.gate().dir(), writing.load(Ordering::Acquire).saturating_add(cost.snapshot)) {
@@ -502,6 +507,13 @@ pub async fn for_handover() -> Held {
             Err(e) => eprintln!("handover: not prepared: {e}"),
         },
         _ = crate::shutdown::stopping() => {}
+        // The steps keep to their time but for a moment to end in; a disk
+        // that hangs must not keep the new process waiting for ever. The work
+        // goes on as the task it is, and the stop waits for it as for one a
+        // statement asked for.
+        _ = tokio::time::sleep(within + CANCEL_GRACE * 5) => {
+            eprintln!("handover: still preparing after its time; going on");
+        }
     }
     held
 }

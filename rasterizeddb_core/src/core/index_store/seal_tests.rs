@@ -587,11 +587,11 @@ async fn a_stop_seals_all_databases_together_and_one_failure_stops_no_other() {
         1,
         StdArc::new(|_: &failpoint::Hit<'_>| Outcome::Fail(std::io::Error::other("a full disk"))),
     ));
+    let until = tokio::time::Instant::now() + Duration::from_secs(60);
     let mut groups = Vec::new();
     for db in &dbs {
-        groups.push(db.stop_for_shutdown().await);
+        groups.push(db.stop_for_shutdown(until).await);
     }
-    let until = tokio::time::Instant::now() + Duration::from_secs(60);
     let reports = seal_stopped(groups, until).await;
     drop(guards);
     assert_eq!(reports.len(), 2);

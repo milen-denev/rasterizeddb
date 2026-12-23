@@ -244,7 +244,7 @@ pub async fn seal_all(catalog: &crate::core::database::catalog::DatabaseCatalog)
     let databases = catalog.all();
     let mut targets = Vec::with_capacity(databases.len());
     for database in &databases {
-        targets.push(database.stop_for_shutdown().await);
+        targets.push(database.stop_for_shutdown(until).await);
     }
     let reports = crate::core::database::index_checkpoint::seal_stopped(targets, until).await;
     for (database, report) in databases.iter().zip(reports) {
