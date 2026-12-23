@@ -955,6 +955,18 @@ fn dek(db: &Database, c: &Col) -> Result<crypto::Dek, String> {
     if let Some(k) = cache.lock().get(&c.id) {
         return Ok(k.clone());
     }
+    crate::vault::one_at_a_time(&db.ledger_store(), &format!("column {:032x}", c.id), || {
+        // Opened by the caller before this one, while this one waited.
+        let opened = cache.lock().get(&c.id).cloned();
+        match opened {
+            Some(k) => Ok(k),
+            None => open_dek(db, c, cache),
+        }
+    })
+}
+
+/// The column's data key, unwrapped by its vault's key and kept in `cache`.
+fn open_dek(db: &Database, c: &Col, cache: &Mutex<HashMap<u128, crypto::Dek>>) -> Result<crypto::Dek, String> {
     let g = crate::ledger::guard().ok_or("XX000: the ledger guard is not installed")?;
     let plain = crate::vault::key_open(g, &db.ledger_store(), &vault_schema(db, &c.vault)?, &c.key, &c.wrapped, &dek_aad(c.id))
         .map_err(|e| format!("could not unwrap the key of encrypted column {}.{}: {e}", c.table, c.column))?;

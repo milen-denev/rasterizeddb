@@ -74,6 +74,31 @@ const MAX_FETCH: usize = 64 << 20;
 /// The longest a fetch may wait.
 const MAX_WAIT: Duration = Duration::from_secs(60);
 
+/// How long a connection may stay logged out while a tenancy policy is
+/// installed: the port is every customer's, and a socket that never logs in
+/// belongs to none of them.
+const LOGIN_TIME: Duration = Duration::from_secs(30);
+
+/// Resolves at `by`; never when there is none.
+async fn until(by: Option<tokio::time::Instant>) {
+    match by {
+        Some(by) => tokio::time::sleep_until(by).await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Writes all of `out`, by `by` when there is one: a client that reads
+/// nothing would otherwise be waited for past its time to log in.
+async fn write_by(sock: &mut Sock, out: &[u8], by: Option<tokio::time::Instant>) -> io::Result<()> {
+    match by {
+        None => sock.write_all(out).await,
+        // The kind of a client that has gone, which is not logged.
+        Some(by) => tokio::time::timeout_at(by, sock.write_all(out))
+            .await
+            .unwrap_or_else(|_| Err(io::ErrorKind::BrokenPipe.into())),
+    }
+}
+
 /// Binds the listeners, refusing an unauthenticated one anyone can reach.
 pub async fn bind(config: &NativeConfig) -> io::Result<Listeners> {
     if config.port.is_none() && config.socket.is_none() {
@@ -218,6 +243,9 @@ impl Conn {
     async fn run(&mut self, mut sock: Sock) -> io::Result<()> {
         let mut inbuf: Vec<u8> = Vec::with_capacity(64 * 1024);
         let mut out: Vec<u8> = Vec::with_capacity(64 * 1024);
+        // When a client that has not logged in is let go.
+        let mut login_by = (!self.authed && crate::core::policy_hooks::installed())
+            .then(|| tokio::time::Instant::now() + LOGIN_TIME);
         loop {
             // Frames already in the buffer run before reading more.
             let mut at = 0;
@@ -227,25 +255,28 @@ impl Conn {
                     Ok(None) => break,
                     Err(e) => {
                         wire::error_frame(&mut out, 0, 0, Code::Protocol, &e.to_string());
-                        sock.write_all(&out).await?;
+                        write_by(&mut sock, &out, login_by).await?;
                         return Ok(());
                     }
                 };
                 if !self.authed && h.body_len > UNAUTH_FRAME {
                     wire::error_frame(&mut out, h.op, h.corr, Code::AuthRequired, "authenticate first");
-                    sock.write_all(&out).await?;
+                    write_by(&mut sock, &out, login_by).await?;
                     return Ok(());
                 }
                 let body_at = at + wire::FRAME_HEADER;
                 let end = body_at + h.body_len;
                 let flow = self.handle(h, &mut inbuf[body_at..end], &mut out).await;
                 at = end;
+                if self.authed {
+                    login_by = None;
+                }
                 if out.len() >= FLUSH_AT {
-                    sock.write_all(&out).await?;
+                    write_by(&mut sock, &out, login_by).await?;
                     out.clear();
                 }
                 if flow.is_err() {
-                    sock.write_all(&out).await?;
+                    write_by(&mut sock, &out, login_by).await?;
                     return Ok(());
                 }
             }
@@ -262,8 +293,13 @@ impl Conn {
                 }
             }
             if !out.is_empty() {
-                sock.write_all(&out).await?;
+                write_by(&mut sock, &out, login_by).await?;
                 out.clear();
+            }
+            // A client that keeps sending is always ready, so the wait below
+            // may not see its time pass.
+            if login_by.is_some_and(|by| tokio::time::Instant::now() >= by) {
+                return Ok(());
             }
             // A frame larger than the buffer's room: make room for it, in steps,
             // so a length a client claims is never allocated before its bytes
@@ -290,6 +326,7 @@ impl Conn {
                 }
                 Some(f) = self.push_rx.recv() => out.extend_from_slice(&f),
                 _ = wait => {}
+                _ = until(login_by) => return Ok(()),
             }
         }
     }

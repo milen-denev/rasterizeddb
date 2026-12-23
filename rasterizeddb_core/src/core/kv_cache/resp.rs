@@ -124,6 +124,36 @@ const WINDOW_KEYS: usize = 32;
 
 static NEXT_CLIENT: AtomicU64 = AtomicU64::new(1);
 
+/// A connection's `CLIENT ID`. Counted, as Redis counts them; random when the
+/// server is shared by customers (`shared`), since the difference of two
+/// counted ids says how many connections the others opened in between. 53
+/// bits, which a client that keeps numbers as doubles still holds exactly.
+fn client_id(shared: bool) -> u64 {
+    if !shared {
+        return NEXT_CLIENT.fetch_add(1, Ordering::Relaxed);
+    }
+    let mut bytes = [0u8; 8];
+    crate::auth::fill_random(&mut bytes);
+    (u64::from_le_bytes(bytes) & ((1 << 53) - 1)).max(1)
+}
+
+/// How long a connection may stay logged out while a tenancy policy is
+/// installed: the port is every customer's, and a socket that never logs in
+/// belongs to none of them.
+const LOGIN_TIME: Duration = Duration::from_secs(30);
+
+/// Writes all of `out`, by `by` when there is one: a client that reads
+/// nothing would otherwise be waited for past its time to log in.
+async fn write_by(sock: &mut Sock, out: &[u8], by: Option<tokio::time::Instant>) -> io::Result<()> {
+    match by {
+        None => sock.write_all(out).await,
+        // The kind of a client that has gone, which is not logged.
+        Some(by) => tokio::time::timeout_at(by, sock.write_all(out))
+            .await
+            .unwrap_or_else(|_| Err(io::ErrorKind::BrokenPipe.into())),
+    }
+}
+
 /// Binds the listeners, refusing an unauthenticated one anyone can reach.
 pub async fn bind(config: &RespConfig) -> io::Result<RespListeners> {
     if config.port.is_none() && config.socket.is_none() {
@@ -601,7 +631,7 @@ impl Conn {
             database: served.default.clone(),
             served,
             session: None,
-            id: NEXT_CLIENT.fetch_add(1, Ordering::Relaxed),
+            id: client_id(crate::core::policy_hooks::installed()),
             peer,
             name: None,
             v3: false,
@@ -636,7 +666,15 @@ impl Conn {
         let mut inbuf: Vec<u8> = Vec::with_capacity(16 * 1024);
         let mut out: Vec<u8> = Vec::with_capacity(16 * 1024);
         let mut need = 0usize;
+        // When a client that is not logged in is let go; `RESET` logs one
+        // out, and starts its time again.
+        let mut login_by: Option<tokio::time::Instant> = None;
         loop {
+            if self.authed {
+                login_by = None;
+            } else if login_by.is_none() && crate::core::policy_hooks::installed() {
+                login_by = Some(tokio::time::Instant::now() + LOGIN_TIME);
+            }
             // Room for what the parser said the next command needs, and
             // never less than a healthy read, so a large value arrives in
             // few reads and a small one costs no reallocation.
@@ -670,6 +708,16 @@ impl Conn {
                         }
                         continue;
                     }
+                }
+            } else if let Some(by) = login_by {
+                // Asked first: a client that keeps sending is always ready,
+                // and a read that is ready is taken before the time is.
+                if tokio::time::Instant::now() >= by {
+                    return Ok(());
+                }
+                match tokio::time::timeout_at(by, sock.read_buf(&mut inbuf)).await {
+                    Ok(n) => n?,
+                    Err(_) => return Ok(()),
                 }
             } else {
                 sock.read_buf(&mut inbuf).await?
@@ -714,7 +762,7 @@ impl Conn {
                             break 'batch;
                         }
                         if out.len() >= FLUSH_AT {
-                            sock.write_all(&out).await?;
+                            write_by(&mut sock, &out, login_by.filter(|_| !self.authed)).await?;
                             out.clear();
                         }
                     }
@@ -743,11 +791,14 @@ impl Conn {
                 self.handle.inner().stats.count_commands(commands_run);
             }
             if !out.is_empty() {
-                sock.write_all(&out).await?;
+                write_by(&mut sock, &out, login_by.filter(|_| !self.authed)).await?;
                 out.clear();
             }
             if flow == Flow::Close {
-                let _ = sock.shutdown().await;
+                let _ = match login_by {
+                    Some(by) => tokio::time::timeout_at(by, sock.shutdown()).await.unwrap_or(Ok(())),
+                    None => sock.shutdown().await,
+                };
                 return Ok(());
             }
             inbuf.drain(..pos);
@@ -1746,6 +1797,16 @@ mod tests {
         let (names, ended) = window_at(&buf, &mut pos, false, false);
         assert!(names.is_empty());
         assert!(matches!(ended, Some(Frame::Error(_))), "{ended:?}");
+    }
+
+    #[test]
+    fn a_client_id_on_a_shared_server_counts_nothing() {
+        let (a, b) = (client_id(true), client_id(true));
+        assert!(a >= 1 && a < 1 << 53 && b >= 1 && b < 1 << 53, "{a} {b}");
+        assert_ne!(a, b);
+        assert!(a.abs_diff(b) > 1, "they follow each other");
+        let counted = client_id(false);
+        assert!(client_id(false) > counted);
     }
 
     #[test]

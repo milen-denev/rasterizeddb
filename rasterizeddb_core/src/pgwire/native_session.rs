@@ -556,6 +556,10 @@ pub(crate) struct NativeSession {
     /// ([`Self::with_statement_timeout`]). A block's `SET statement_timeout`
     /// replaces it until the block ends.
     statement_timeout_ms: Option<u64>,
+    /// What the database's tenant allows a statement, in milliseconds,
+    /// whatever the listener, the role or a `SET` says
+    /// ([`super::tenant_timeout_cap`]).
+    tenant_timeout_ms: Option<u64>,
 }
 
 /// What [`NativeSession::text_step`] decided for an autocommit statement.
@@ -613,6 +617,7 @@ impl NativeSession {
         authenticated: bool,
         multiplexed: bool,
     ) -> Self {
+        let tenant_timeout_ms = super::tenant_timeout_cap(&database.name, superuser);
         Self {
             database,
             user: user.to_string(),
@@ -632,6 +637,7 @@ impl NativeSession {
             temp_session: fastrand::u64(..),
             text_shapes: std::sync::Mutex::new(std::collections::HashMap::new()),
             statement_timeout_ms: None,
+            tenant_timeout_ms,
         }
     }
 
@@ -1016,8 +1022,17 @@ impl NativeSession {
         }
         // Ledger and vault statements: the session path says who runs them
         // (`ledger_hooks::with_session`), which their privileges and a
-        // vault's audit need.
-        if crate::core::ledger_hooks::is_ledger_statement(stmt) {
+        // vault's audit need. Making a ledger table or a vault is one of them:
+        // who asks decides whether it may name a key or an anchor of the
+        // server's own. Read without comments, as the parser reads it.
+        let special = |stmt: &str| {
+            crate::core::ledger_hooks::is_ledger_statement(stmt) || crate::core::rql::ledger_ddl::split(stmt).is_some()
+        };
+        if special(stmt)
+            || (!begins_with_data_verb(stmt)
+                && (stmt.contains("/*") || stmt.contains("--"))
+                && special(&crate::core::rql::lexer_s1::strip_sql_comments(stmt)))
+        {
             return true;
         }
         // A table with an encrypted column: the session path guards the
@@ -1554,6 +1569,12 @@ impl NativeSession {
             Some(ms) => Some(std::time::Duration::from_millis(ms)),
             None => super::native_statement_limit(listener),
         };
+        let timeout = match self.tenant_timeout_ms {
+            None => timeout,
+            cap => super::bounded_timeout(timeout.map(|t| (t.as_millis() as u64).max(1)), cap)
+                .filter(|ms| *ms > 0)
+                .map(std::time::Duration::from_millis),
+        };
         let mut signal = crate::core::cancel::StatementCancel::new(timeout.map(|t| std::time::Instant::now() + t))
             .with_lock_timeout(lock_timeout.unwrap_or(0));
         // A client that has gone stops its statement, as a pgwire one does.
@@ -1582,6 +1603,8 @@ impl NativeSession {
             },
             ConnectionLimits::default(),
         );
+        // Its tenant's bound, which no SET lifts.
+        state.tenant_timeout_ms = self.tenant_timeout_ms;
         // The listener's bound on a statement; a block's own SET replaces it.
         if self.statement_timeout_ms.is_some() {
             state.statement_timeout_ms = self.statement_timeout_ms;
@@ -2165,6 +2188,34 @@ mod tests {
         for sql in ["/* note */ CREATE VIEW v AS SELECT 1", "(SELECT 1)", "", "SELECTED"] {
             assert!(!begins_with_data_verb(sql), "{sql}");
         }
+    }
+
+    /// Making a vault or a ledger table takes the path that knows who asks,
+    /// with a comment inside the statement too.
+    #[tokio::test]
+    async fn making_a_vault_takes_the_session_path() {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let native = NativeSession::new(db, "rasterized", true, true, false);
+        for sql in [
+            "CREATE VAULT v (id INT PRIMARY KEY, secret TEXT)",
+            "CREATE /* a note */ VAULT v (id INT PRIMARY KEY, secret TEXT)",
+            "CREATE LEDGER TABLE l (id INT PRIMARY KEY)",
+            "CREATE -- a note\n LEDGER TABLE l (id INT PRIMARY KEY)",
+        ] {
+            assert!(native.needs_session_path(sql).await, "{sql}");
+        }
+    }
+
+    /// A native session's statement is stopped at its tenant's limit, with
+    /// no limit of the listener's or the role's.
+    #[tokio::test]
+    async fn a_tenants_limit_holds_for_a_native_statement() {
+        let db = crate::replication::test_support::in_memory_database().await;
+        let mut native = NativeSession::new(db, "rasterized", true, true, false);
+        native.tenant_timeout_ms = Some(1);
+        let statement = native.statement_cancel(None);
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert_eq!(statement.tripped(), Some(crate::core::cancel::CancelReason::Timeout));
     }
 
     #[test]

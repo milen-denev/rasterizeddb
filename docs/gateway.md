@@ -45,6 +45,13 @@ the file. A dash in a key means the same as an underscore.
 | `max_batch_bytes` | 256 MiB | Pipelined extended messages without a Sync, up to 1000 MiB. A larger batch fails with `54000` and nothing of it runs; the connection lives. Only when a Flush already sent its first part to a shard is the connection closed, so that the shard rolls that part back. |
 | `large_message_memory` | 1 GiB | What the whole gateway holds of client messages and batches over 1 MiB. A message that does not fit in what is left waits for `large_message_wait_secs`, then fails with `53200`. A message is counted twice while it is read and then batched, so allow twice the largest value you expect, times the sessions that send one at once. |
 | `large_message_wait_secs` | 30 | How long a large message waits for `large_message_memory` before it fails. Its client is not read from meanwhile. 0 refuses at once. |
+| `database_large_message_memory` | `0` (a quarter of `large_message_memory`, or what one message of `max_message_bytes` needs when that is more) | The most that one database's clients hold of `large_message_memory` together. It is never under 16 MiB. A PostgreSQL message over it waits for `large_message_wait_secs`, then fails with `53200`; a Redis command over it ends its connection. What a connection buffers past 64 KiB counts. With the defaults the share is 512 MiB; lower `max_message_bytes` to give each database less. |
+| `message_stall_secs` | `60` | How long a message whose first byte has arrived may go without another byte before its connection is ended (`0`: for ever). A large message must also keep a pace of 32 KiB a second. Between messages a client may be quiet for as long as it likes. Holds for PostgreSQL and Redis clients. |
+| `login_timeout_secs` | `30` | How long a PostgreSQL connection may take from its accept to the end of its login (`0`: no limit). A wait of the gateway's own for a shard does not count. On a gateway with `user_routing` the Redis front end has the same limit. |
+| `max_logins` | `10000` | PostgreSQL connections that have not logged in yet, in all (`0`: no limit). They are counted apart from `max_sessions`. Above it a new connection gets `53300`. |
+| `max_logins_per_address` | `1000` | The same for one client address, or one IPv6 /64 (`0`: no limit). Raise it, or turn it off, where many clients reach the gateway through one proxy or NAT and connect at the same moment. |
+| `login_salt_secret_file` | — | A file of at least 16 bytes that keys the salt an unknown role is answered with (Authentication, below). Give every gateway of a cluster the same file. Without it the salt is keyed by the cluster's id, which they share too. A file that is named and cannot be read stops the start. |
+| `operator_logins` | `off` | `on`: the operator's role (`api_shard_role`) may log in to customers' databases through this gateway. Off, on a gateway with `user_routing = require`, it is answered as a role that does not exist, in every database but `api_shard_database`. The configuration API does not log in this way and is not affected. |
 | `shard_compression` | `off` | `zstd` or `zstd:LEVEL` (-7 to 22): after Hello each link to a shard asks it to compress (rshard `Compression`, 0x14), and from then on frames of at least `shard_compression_min_bytes` go compressed both ways, each only when that makes it smaller. A shard too old to know the request leaves that link uncompressed (logged). Worth it on links between machines: fan-out rows, partials and RETURNING rows compress well; on one host it costs CPU for nothing. `SHOW GATEWAY` reports it, with `shard_frames_compressed_in`/`_out` and `shard_compression_saved_bytes`. Built with the default `shard_compression` feature. The enterprise gateway's API sets a shard's own level over this one (`PUT /v1/shards/{id}/compression`, 1 to 19 or off): each link asks its shard again at its next call, on the live connection. |
 | `shard_compression_min_bytes` | 1024 | Frames shorter than this are sent as they are. |
 | `gather_max_bytes` | 256 MiB | A fan-out's gathered result. Past it the statement fails with `54000`; it is never truncated. |
@@ -172,6 +179,27 @@ reported as `08007`, outcome unknown, though nothing of it ran.
 
 The only state the gateway keeps on disk is the highest map epoch it has
 seen. A gateway restarted with an older map refuses to start.
+
+#### Gateways and shards of different versions
+
+Update the gateways first and the shards last, one at a time. A gateway
+from 1.2.10 on tells the shard which credentials a login was checked
+against, and the shard checks that they are still the role's:
+
+| Gateway | Shard | What happens |
+|---|---|---|
+| 1.2.10 | 1.2.9 or older | The shard ignores what it is told and serves the session as before. |
+| 1.2.9 or older | 1.2.10 | The gateway sends nothing, and the shard serves the session as before. |
+| 1.2.10 | 1.2.10 | The check is made, on a gateway with `user_routing` and `auth = scram`. |
+
+Sessions stay open across the update of a shard as across any restart of
+it. One exception: a session whose role was given a new password, or was
+otherwise altered, after it logged in has to log in again when the shard is
+next asked for a session, which a restart causes. It ends with `57P01`.
+
+An older gateway does not start with a key it does not know. Before you go
+back to one, take the keys that are new out of its file and out of
+`/v1/settings`.
 
 ## How a statement is routed
 
@@ -316,6 +344,20 @@ What a pinned session gets:
   `tls-server-end-point` channel binding.
 - **Unknown roles.** The exchange runs to the end with a made-up salt, so an
   unknown role and a wrong password look the same to the client (`28P01`).
+  The salt depends on the database and the role, and is the same on every
+  gateway of the cluster and after a restart (`login_salt_secret_file`).
+- **A login belongs to its database.** When a tenant is dropped, or a
+  database loses its last route, its open sessions end (`57P01`, on every
+  front end of the gateway), its pooled shard sessions are closed, and its
+  cached keys are forgotten. Sessions through a port forward end when the
+  forward is removed.
+- **A changed role.** With `user_routing` and `auth = scram`, a shard
+  refuses to open a session for a login whose role has other credentials
+  now, and the client's session ends with `57P01`. A session that is open
+  on its shard already goes on after a password change; it has to log in
+  again when it next needs a new shard session, for instance after the
+  shard restarted. A native connection is checked when it opens its session
+  on the shard, and a `LISTEN` session when a notification arrives.
 - **Shard sessions.** Sessions on shards are opened as the authenticated
   role, and the shards check grants again.
 
@@ -330,11 +372,19 @@ IPv4 client. Rules live in the configuration store (`gateway_firewall`) and
 are managed with `/v1/firewall[/{database}]` (see `src/api.rs`).
 
 - **Where.** A PostgreSQL login as soon as its startup message names the
-  database, before any password exchange or shard contact (`28000`, `no
-  access to database "x" from this address`, the same whether or not the
-  database exists); a native login as soon as its hello names it; the Redis
+  database; a native login as soon as its hello names it; the Redis
   front end at accept (the shards' default database) and at each `AUTH
-  role@database`; a port forward at accept, by its label.
+  role@database`; a port forward at accept, by its label; `POST /v1/sql`
+  for its `client_ip`.
+- **What a refused client is told.** With `auth = scram` the login goes
+  through the whole password exchange and fails as a wrong password does,
+  whatever the password was: `28P01` for a PostgreSQL or native client,
+  `401` from `POST /v1/sql`, a refused `AUTH` for a Redis one. Under `auth =
+  trust` it is `28000`, `no access to database "x" from this address`, and a
+  session closed by a changed rule is told so too. A forwarded connection is
+  closed. When a password that is right is refused, look at `refused` in
+  `GET /v1/firewall/{database}`, which counts these since the start, and at
+  the gateway's log, which names the address.
 - **Changes** apply at once to new connections, and close the open
   sessions and forwarded connections they refuse (a PostgreSQL session
   between messages, an open transaction rolled back; one running a
@@ -345,6 +395,23 @@ are managed with `/v1/firewall[/{database}]` (see `src/api.rs`).
   everyone to its database. Without `config_dir` no rule can be set.
 - **The client address** is the TCP peer: a NAT or proxy in front of the
   gateway (Docker's userland proxy included) must keep it.
+
+## Creating a route once (`If-None-Match`)
+
+`PUT /v1/shards/{id}/routes/{database}/{role}` (enterprise gateway) sets a
+route, and moves it when the database is routed elsewhere. With the header
+`If-None-Match: *` it only creates one:
+
+- When the database has no route, for any role on any shard, the route is
+  made and the answer is that of an ordinary PUT.
+- When it has one, the answer is `412 Precondition Failed`. The route that
+  is there, its state and its sessions are left alone, and the answer does
+  not say which shard it goes to.
+- Of two creates sent at once, one succeeds and the other gets `412`.
+
+Use it when you create a database, so that a name in use is never routed
+away from its owner. Leave the header out to pause, open or move a route. A
+gateway older than 1.2.10 ignores the header and sets the route.
 
 ## SQL over the API (`api_sql`)
 
@@ -380,8 +447,8 @@ cells as text or `null`.
 | Status | When |
 |---|---|
 | 400 | The statement failed: `{"error", "sqlstate"}`; or the request did not parse |
-| 401 | Unknown role or wrong password (`28P01`, indistinguishable) |
-| 403 | The database's firewall rule refuses `client_ip` |
+| 401 | Unknown role, wrong password, or a `client_ip` the database's firewall rule refuses (`28P01`, indistinguishable) |
+| 403 | The role has no route here, or its login no longer stands: the role was changed or the database was removed |
 | 429 | The database's session or in-flight limit |
 | 502 | The shard link failed |
 | 503 | The gateway is draining |
@@ -406,9 +473,9 @@ application name `rdb-sql-api`.
 | `08007` | The connection to a shard was lost after the statement was sent, so its outcome is unknown. It is not retried. Inside a transaction the client connection is closed too. |
 | `57P03` | A range kept being refused while it moved, past `retries`. |
 | `54000` | A fan-out result passed `gather_max_bytes`, or a message or batch passed `max_message_bytes` or `max_batch_bytes`. |
-| `53200` | Other sessions' large messages filled `large_message_memory` for `large_message_wait_secs`, or the shard had no memory for the statement. Nothing was done. Try again. |
-| `53300` | `max_sessions` reached. |
-| `57P01` | The gateway is shutting down. |
+| `53200` | Other sessions' large messages filled `large_message_memory`, or the database's share of it, for `large_message_wait_secs`, or the shard had no memory for the statement. Nothing was done. Try again. |
+| `53300` | `max_sessions`, `max_logins`, `max_logins_per_address` or the database's session limit reached. |
+| `57P01` | The gateway is shutting down, the session's database was removed, or its role was changed since the login (reconnect). |
 
 These shard refusals are retried without the client seeing them, at most
 `retries` times, and only in autocommit or on a transaction's first

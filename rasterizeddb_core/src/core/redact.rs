@@ -47,6 +47,9 @@ pub const SECRET_BEARING: &[&str] = &[
     "SECRET",
     "SESSION_TOKEN",
     "TOKEN",
+    // MySQL's password clause, `CREATE USER … IDENTIFIED [WITH plugin] BY 'x'`,
+    // which holds none of the words above.
+    "IDENTIFIED",
 ];
 
 /// `sql` with everything from the first secret-bearing keyword onward removed.
@@ -527,6 +530,15 @@ mod tests {
             "CREATE USER alice PASSWORD <redacted>"
         );
         assert_eq!(
+            statement("CREATE USER 'b9'@'%' IDENTIFIED BY 's3cret'"),
+            "CREATE USER 'b9'@'%' IDENTIFIED <redacted>"
+        );
+        assert_eq!(
+            statement("alter user b9 identified with caching_sha2_password by 's3cret'"),
+            "alter user b9 IDENTIFIED <redacted>"
+        );
+        assert!(!super::keeps("ALTER USER b9 IDENTIFIED BY 's3cret'"));
+        assert_eq!(
             statement("IMPORT FROM POSTGRES HOST 'h' USER 'u' PASSWORD 'p' INTO t"),
             "IMPORT FROM POSTGRES HOST 'h' USER 'u' PASSWORD <redacted>"
         );
@@ -602,7 +614,7 @@ mod tests {
             "password", "PASSWORD", "PassWord", "password_hash", "xpassword", "passwords",
             "access_key_id", "ACCESS_KEY", "access_key_idx", "secret_access_key",
             "SECRET_KEY", "secret", "Secret", "secretive", "_secret", "session_token",
-            "token", "TOKENS", "tok", "token1", "1token", "é", "日本", "😀", "Ω",
+            "token", "TOKENS", "tok", "token1", "1token", "identified", "Identified_", "é", "日本", "😀", "Ω",
             " ", "\n", "\t", "(", ")", ",", "=", "'", "'x'", "_", "a", "Z", "9", "--", ";",
             "SELECT", "FROM", "WITH", "SET", "user", "ßecret",
         ];

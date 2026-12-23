@@ -108,16 +108,6 @@ pub(crate) fn listener_is_full(active: usize, logging_in: usize, max: usize, apa
     if apart { active.saturating_sub(logging_in) >= max || logging_in >= max } else { active >= max }
 }
 
-/// The statement timeout a session runs under, in milliseconds: the one it
-/// asked for, never more than its tenant's `cap` (0 asks for none).
-pub(crate) fn bounded_timeout(asked: Option<u64>, cap: Option<u64>) -> Option<u64> {
-    match (asked, cap) {
-        (Some(asked), Some(cap)) if asked > 0 => Some(asked.min(cap)),
-        (_, Some(cap)) => Some(cap),
-        (asked, None) => asked,
-    }
-}
-
 /// Whether `password` is the one `verifier` was made from. A role that does
 /// not exist or has no password (`None`) matches nothing, the empty password
 /// included, and costs the same key derivation as one that has: how long a
@@ -275,8 +265,9 @@ where
             return Ok(());
         }
         // The database's own limits (T7), as a pgwire login is held to them.
-        // A gateway's sessions are left to the gateway: one client there may
-        // hold several.
+        // How many sessions a gateway opens is left to the gateway: one
+        // client there may hold several. How long their statements run is
+        // held to the limit like any customer's (`tenant_timeout_cap`).
         if front_end {
             let tenant = policy.limits(&database.name);
             if let Some(max) = tenant.max_connections {
@@ -293,7 +284,7 @@ where
             }
             tenant.statement_timeout_ms
         } else {
-            None
+            tenant_timeout_cap(&database.name, login.superuser)
         }
     };
     let mut key = [0u8; 4];
@@ -1015,16 +1006,6 @@ mod tenant_limit_tests {
         assert_eq!(LoggingIn::enter(&count).1, 1, "and gone again with its guard");
         drop(one);
         assert_eq!(count.load(std::sync::atomic::Ordering::Acquire), 0);
-    }
-
-    #[test]
-    fn a_session_cannot_ask_for_more_time_than_its_tenant_has() {
-        assert_eq!(bounded_timeout(Some(500), Some(1000)), Some(500));
-        assert_eq!(bounded_timeout(Some(5000), Some(1000)), Some(1000));
-        assert_eq!(bounded_timeout(Some(0), Some(1000)), Some(1000), "0 asks for none");
-        assert_eq!(bounded_timeout(None, Some(1000)), Some(1000));
-        assert_eq!(bounded_timeout(Some(0), None), Some(0));
-        assert_eq!(bounded_timeout(None, None), None);
     }
 
     /// A role with no password took the empty one (over TDS, and over MySQL

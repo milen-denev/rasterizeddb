@@ -1,5 +1,44 @@
 # Releases
 
+## 1.2.10 (not released yet)
+
+### Servers and gateways shared by several customers: read this before you update
+
+This release keeps the databases of different customers on one server further apart. A server without a tenancy policy (`tenant_mode strict` in the enterprise configuration) keeps its behaviour, except where it is said below.
+
+**Before the update**
+
+- **Name the key providers of existing vaults.** On a server with a tenancy policy, a vault's key provider and a ledger's anchor are the operator's to name, and those from before the update need the operator's approval. Until it is given, statements on such a vault, and on columns encrypted with it, are refused (42501). To have no gap, put a line `vault_key <name> <provider URI>` into the enterprise configuration for each provider you trust, before the update: 1.2.9 reads the line and does nothing with it. Or run `VAULT v ROTATE KEY` as the operator afterwards. `SHOW LEDGER` shows the provider a vault names: read it before you approve it.
+- **Look at your connection limits.** A tenant's `connections` limit counts its MySQL, SQL Server, Redis and broker connections too, together with its PostgreSQL ones. Raise it for a tenant that is near it.
+- **Give a password to roles that have none.** A role without a password can no longer log in over the MySQL and SQL Server ports. This holds on every server.
+
+**The update**
+
+- **Update the gateways first and the shards last.** Gateways and shards of 1.2.9 and 1.2.10 work together in either combination, and open sessions stay open across a shard's restart as before. See [Gateways and shards of different versions](docs/gateway.md#gateways-and-shards-of-different-versions).
+
+**After the update**
+
+- **Set new passwords for roles whose password was set over the MySQL port** (`CREATE USER`, `ALTER USER`, `SET PASSWORD`), on a server that several customers share.
+- **Approve existing ledger anchors.** Run `ALTER LEDGER TABLE t ADD ANCHOR '<sink>'` again as the operator, with the same sink. Until then the ledger goes on without that anchor, and `SHOW LEDGER` says so. Sinks named by `ledger_anchor` in the configuration are written as before.
+
+### Gateway
+
+- **New settings**, each with a default that needs no action: `login_timeout_secs` (30), `max_logins` (10000), `max_logins_per_address` (1000), `message_stall_secs` (60), `database_large_message_memory`, `login_salt_secret_file` and `operator_logins`. They are described in [docs/gateway.md](docs/gateway.md). Where many clients come through one proxy or NAT, look at `max_logins_per_address`.
+- **The operator's role does not log in to customers' databases through a gateway with `user_routing = require`.** Set `operator_logins = on` where you need it. The configuration API works as before.
+- **An address that a database's firewall rule refuses is answered as a wrong password**, not with 28000 (`401` instead of `403` from `POST /v1/sql`). Monitoring that looks for 28000 has to change. `GET /v1/firewall/{database}` counts the refusals.
+- **Sessions end with their database.** When a tenant is dropped or a database loses its last route, its open sessions end with 57P01. A session whose role was given a new password goes on until it needs a new session on the shard, then ends with 57P01 and has to log in again.
+- **A route can be created without replacing one**: `PUT` of a route with `If-None-Match: *` answers 412 when the database has a route.
+- **A large message or a login that stops arriving ends its connection**, and one database's clients can hold only their share of `large_message_memory`.
+
+### Tenants
+
+- **`RESTORE TENANT` takes no point from before the tenant was made**, and no LSN for a tenant made by this release or a later one. `SHOW TENANTS` has a new column, `created_at`.
+- **A MySQL or SQL Server session cannot go from one customer's database to another's with `USE`**, also where the role and the password are the same: connect to the other database.
+
+### Going back to 1.2.9
+
+A 1.2.9 gateway does not start with a setting it does not know: take the new ones out of its configuration file and its stored settings first.
+
 ## 1.2.9 (2026-12-22)
 
 ### Row security: read this if you use policies

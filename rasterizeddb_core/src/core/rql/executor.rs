@@ -192,7 +192,8 @@ async fn execute_join_with(
             // With the statement: logged bare, Nextcloud's install left 89 of
             // these (`relation 'pg_class' does not exist`) that a retry then
             // answered, and nothing to find the statement by.
-            error!("Cannot plan join: {}: {}", e, crate::core::redact::for_log(sql));
+            let shown = crate::core::redact::in_database(&database.name, || crate::core::redact::for_log(sql));
+            error!("Cannot plan join: {}: {}", e, shown);
             return error(&e);
         }
     };

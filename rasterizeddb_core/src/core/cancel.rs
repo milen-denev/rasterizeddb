@@ -608,8 +608,13 @@ impl SessionCancel {
     /// `pg_stat_activity`.
     pub fn statement_started(&self, text: &str) {
         let now = std::time::SystemTime::now();
+        // Its own database's encrypted columns alone decide what is cut: cut
+        // by every database's, the text told one customer of another's.
+        // Outside the lock, since that looks the database up.
+        let database = self.activity.lock().unwrap_or_else(|e| e.into_inner()).database.clone();
+        let query = crate::core::redact::in_database(&database, || crate::core::redact::statement(text));
         let mut a = self.activity.lock().unwrap_or_else(|e| e.into_inner());
-        a.query = crate::core::redact::statement(text);
+        a.query = query;
         a.query_start = Some(now);
         a.state = "active";
         a.state_change = now;

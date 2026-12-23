@@ -477,3 +477,35 @@ async fn a_count_reports_a_column_that_is_not_there() {
     assert_eq!(row(&db, &mut s, sql).await, "2");
     assert_eq!(row(&db, &mut s, "SELECT count(*) FROM (SELECT id, n FROM q1 WHERE n > 1 ORDER BY n) x").await, "2");
 }
+
+/// No way of writing `statement_timeout` lifts what the database's tenant is
+/// given; a shorter one holds.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_setting_lifts_a_tenants_statement_timeout() {
+    let db = db().await;
+    let mut s = session(&db);
+    s.state.tenant_timeout_ms = Some(60_000);
+    for sql in [
+        "SET statement_timeout = 0",
+        "SET statement_timeout = '1h'",
+        "SET statement_timeout TO DEFAULT",
+        "RESET statement_timeout",
+        "SELECT set_config('statement_timeout', '0', false)",
+        "RESET ALL",
+    ] {
+        ok(&db, &mut s, sql).await;
+        assert_eq!(s.state.statement_limit_ms(), Some(60_000), "{sql}");
+        assert_eq!(row(&db, &mut s, "SHOW statement_timeout").await, "1min", "{sql}");
+    }
+    ok(&db, &mut s, "SET statement_timeout = 500").await;
+    assert_eq!(s.state.statement_limit_ms(), Some(500));
+    ok(&db, &mut s, "BEGIN").await;
+    ok(&db, &mut s, "SET LOCAL statement_timeout = 0").await;
+    assert_eq!(s.state.statement_limit_ms(), Some(60_000));
+    ok(&db, &mut s, "COMMIT").await;
+    assert_eq!(s.state.statement_limit_ms(), Some(500));
+
+    ok(&db, &mut s, "SET statement_timeout = 0").await;
+    s.state.tenant_timeout_ms = Some(100);
+    fails(&db, &mut s, "SELECT pg_sleep(5)", "57014").await;
+}

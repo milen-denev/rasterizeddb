@@ -39,9 +39,10 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use rasterizeddb_core::core::ledger_hooks::{LedgerReply, LedgerRequest};
 use rasterizeddb_core::core::row::schema::TableSchema;
 
@@ -341,33 +342,78 @@ impl KeyProvider for Quiet {
 /// the keyring another one holds, and each keeps a thread.
 const AT_ONCE: usize = 8;
 
-static RUNNING: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+/// How long an operation waits for its turn before it is refused: a pool's
+/// connections that all open one column's key after a restart take turns,
+/// instead of failing their queries.
+const TURN_WAIT: Duration = if cfg!(test) { Duration::from_secs(1) } else { Duration::from_secs(5) };
+
+/// How many operations wait for a turn at once, of one database and of all.
+/// A waiting one keeps a thread, and the runtime has 512 for everything.
+const WAITING_OF_ONE: usize = 64;
+const WAITING_OF_ALL: usize = 256;
+
+#[derive(Default)]
+struct Turns {
+    /// Operations running, by what bounds them: a database, or one key of it.
+    running: HashMap<String, usize>,
+    /// Operations waiting, by database.
+    waiting: HashMap<String, usize>,
+}
+
+impl Turns {
+    fn full(&self, gate: &str, at_once: usize) -> bool {
+        self.running.get(gate).is_some_and(|n| *n >= at_once)
+    }
+}
+
+static TURNS: OnceLock<Mutex<Turns>> = OnceLock::new();
+static TURN_ENDED: Condvar = Condvar::new();
+
+fn turns() -> &'static Mutex<Turns> {
+    TURNS.get_or_init(Default::default)
+}
+
+fn less_one(counts: &mut HashMap<String, usize>, key: &str) {
+    if let Some(n) = counts.get_mut(key) {
+        *n -= 1;
+        if *n == 0 {
+            counts.remove(key);
+        }
+    }
+}
 
 struct Slot(String);
 
 impl Slot {
-    fn take(store_key: &str) -> Result<Slot, String> {
-        let mut running = RUNNING.get_or_init(Default::default).lock();
-        let n = running.entry(store_key.to_string()).or_insert(0);
-        if *n >= AT_ONCE {
-            return Err(format!(
-                "53000: {AT_ONCE} vault operations of this database are running already: run this one again when one has ended"
-            ));
+    /// A turn at `gate`, which `at_once` hold at a time, for an operation of
+    /// the database `store_key`. Waits for it ([`TURN_WAIT`]): called off the
+    /// runtime's workers.
+    fn take(gate: &str, store_key: &str, at_once: usize) -> Result<Slot, String> {
+        let mut t = turns().lock();
+        if t.full(gate, at_once) {
+            let room = t.waiting.get(store_key).is_none_or(|n| *n < WAITING_OF_ONE) && t.waiting.values().sum::<usize>() < WAITING_OF_ALL;
+            if room {
+                *t.waiting.entry(store_key.to_string()).or_insert(0) += 1;
+                let until = Instant::now() + TURN_WAIT;
+                while t.full(gate, at_once) && !TURN_ENDED.wait_until(&mut t, until).timed_out() {}
+                less_one(&mut t.waiting, store_key);
+            }
+            if t.full(gate, at_once) {
+                return Err(
+                    "53000: too many vault operations of this database are running already: run this one again when one has ended".to_string()
+                );
+            }
         }
-        *n += 1;
-        Ok(Slot(store_key.to_string()))
+        *t.running.entry(gate.to_string()).or_insert(0) += 1;
+        Ok(Slot(gate.to_string()))
     }
 }
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut running = RUNNING.get_or_init(Default::default).lock();
-        if let Some(n) = running.get_mut(&self.0) {
-            *n -= 1;
-            if *n == 0 {
-                running.remove(&self.0);
-            }
-        }
+        less_one(&mut turns().lock().running, &self.0);
+        // All of them: they wait for different turns.
+        TURN_ENDED.notify_all();
     }
 }
 
@@ -376,8 +422,6 @@ impl Drop for Slot {
 /// databases' above all, move to another thread. Four statements against a
 /// key service that never answered stopped the whole server.
 fn off_worker<R>(f: impl FnOnce() -> R) -> R {
-    // `ledger_s3` is what brings tokio in; the server is built with it.
-    #[cfg(feature = "ledger_s3")]
     if tokio::runtime::Handle::try_current().is_ok_and(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread) {
         return tokio::task::block_in_place(f);
     }
@@ -387,8 +431,25 @@ fn off_worker<R>(f: impl FnOnce() -> R) -> R {
 /// One vault operation of the database `store_key`: bounded ([`AT_ONCE`]),
 /// off the runtime's workers, its errors without the server's paths.
 fn operation<R>(store_key: &str, f: impl FnOnce() -> Result<R, String>) -> Result<R, String> {
-    let _slot = if server_names::tenancy() { Some(Slot::take(store_key)?) } else { None };
-    off_worker(f).map_err(|e| server_names::without_paths(store_key, e))
+    off_worker(|| {
+        let _slot = if server_names::tenancy() { Some(Slot::take(store_key, store_key, AT_ONCE)?) } else { None };
+        f()
+    })
+    .map_err(|e| server_names::without_paths(store_key, e))
+}
+
+/// Runs `f`, which opens the key `what` of the database `store_key` unless
+/// one before it has, one caller at a time under a tenancy policy: a pool's
+/// first reads of an encrypted column share one call to the key service
+/// rather than take every slot of their database.
+pub(crate) fn one_at_a_time<R>(store_key: &str, what: &str, f: impl FnOnce() -> Result<R, String>) -> Result<R, String> {
+    if !server_names::tenancy() {
+        return f();
+    }
+    off_worker(|| {
+        let _turn = Slot::take(&format!("{store_key}\0{what}"), store_key, 1)?;
+        f()
+    })
 }
 
 fn provider(store_key: &str, uri: &str) -> Result<Arc<dyn KeyProvider>, String> {
@@ -1156,6 +1217,59 @@ mod tests {
             operation("memory:slots", || nested("memory:slots-b", AT_ONCE)).expect("another database has its own");
         });
         nested("memory:slots", AT_ONCE + 1).expect("no bound without a tenancy policy");
+    }
+
+    #[test]
+    fn an_operation_waits_for_its_turn() {
+        const STORE: &str = "memory:turns";
+        let slots: Vec<Slot> = (0..AT_ONCE).map(|_| Slot::take(STORE, STORE, AT_ONCE).unwrap()).collect();
+        let ninth = std::thread::spawn(|| Slot::take(STORE, STORE, AT_ONCE).map(drop));
+        while !ninth.is_finished() && !turns().lock().waiting.contains_key(STORE) {
+            std::thread::yield_now();
+        }
+        drop(slots);
+        ninth.join().unwrap().expect("a turn that ended was given to it");
+        let t = turns().lock();
+        assert!(!t.waiting.contains_key(STORE) && !t.running.contains_key(STORE), "nothing is left counted");
+    }
+
+    #[test]
+    fn a_bounded_number_of_operations_waits() {
+        const STORE: &str = "memory:turns-full";
+        let _held = Slot::take(STORE, STORE, 1).unwrap();
+        turns().lock().waiting.insert(STORE.to_string(), WAITING_OF_ONE);
+        let asked = Instant::now();
+        let refused = Slot::take(STORE, STORE, 1).map(drop).unwrap_err();
+        turns().lock().waiting.remove(STORE);
+        assert!(refused.starts_with("53000") && asked.elapsed() < TURN_WAIT, "{refused}");
+    }
+
+    #[test]
+    fn a_key_many_ask_for_is_opened_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static OPENED: AtomicUsize = AtomicUsize::new(0);
+        static KEY: Mutex<Option<u8>> = Mutex::new(None);
+        // More than run at once, as a pool's connections after a restart.
+        let readers: Vec<_> = (0..3 * AT_ONCE)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    server_names::run_as(server_names::Asker::Customer, || {
+                        one_at_a_time("memory:one-key", "column 1", || {
+                            if let Some(k) = *KEY.lock() {
+                                return Ok(k);
+                            }
+                            OPENED.fetch_add(1, Ordering::Relaxed);
+                            *KEY.lock() = Some(7);
+                            Ok(7)
+                        })
+                    })
+                })
+            })
+            .collect();
+        for r in readers {
+            assert_eq!(r.join().unwrap(), Ok(7));
+        }
+        assert_eq!(OPENED.load(Ordering::Relaxed), 1);
     }
 
     #[test]

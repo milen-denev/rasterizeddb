@@ -21,7 +21,7 @@ use subtle::ConstantTimeEq;
 /// Iteration count for new verifiers. PostgreSQL's own default.
 pub const SCRAM_DEFAULT_ITERATIONS: u32 = 4096;
 
-const SCRAM_SALT_LEN: usize = 16;
+pub(crate) const SCRAM_SALT_LEN: usize = 16;
 const SCRAM_NONCE_LEN: usize = 18;
 
 /// How a connection is expected to authenticate.

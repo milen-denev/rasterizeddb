@@ -38,6 +38,8 @@
 //! database and not in another. A database therefore has to be resolved
 //! *before* its connection can be authenticated, which is why a name that does
 //! not exist is reported as such to a client that has not authenticated yet.
+//! Under a tenancy policy it is answered as a wrong password instead
+//! ([`DatabaseCatalog::stand_in_verifier`]).
 //! Database names are not secret; the alternative is refusing a typo with
 //! "password authentication failed".
 
@@ -182,9 +184,9 @@ pub struct DatabaseCatalog {
     /// Each branch's merge base, once opened: `(generation, database)`.
     #[cfg(feature = "db_branching")]
     bases: DashMap<String, (u64, Arc<Database>), ahash::RandomState>,
-    /// When a database of each name was last dropped, for a login made before
-    /// that ([`DatabaseCatalog::dropped_since_login`]). Of this process only.
-    dropped: std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>,
+    /// What the salts of roles that do not exist are made with
+    /// ([`DatabaseCatalog::stand_in_verifier`]), once one was asked for.
+    salt_secret: std::sync::OnceLock<[u8; 32]>,
     /// Held for the catalogue's life; `None` in memory and for a catalogue
     /// over databases another one opened.
     _lock: Option<LocationLock>,
@@ -276,6 +278,21 @@ impl DatabaseCatalog {
             }
         }
 
+        // Databases from before identities get theirs, for the backups made
+        // from here on. One that cannot be written is said and the server
+        // starts: a restore that needs it is refused.
+        if let Some(root) = root
+            && crate::core::policy_hooks::installed()
+        {
+            let root = std::path::Path::new(root);
+            for name in databases.iter().map(|e| e.key().clone()).collect::<Vec<String>>() {
+                let dir = if name == default_name { root.to_path_buf() } else { root.join(&name) };
+                if let Err(e) = super::identity::ensure(&dir) {
+                    warn!("database \"{name}\" has no identity, so nothing can be restored for it: {e}");
+                }
+            }
+        }
+
         let databases = StdArc::new(databases);
         crate::core::auto_compact::spawn(StdArc::downgrade(&databases), |map| {
             map.iter().map(|e| e.database.clone()).collect()
@@ -296,7 +313,7 @@ impl DatabaseCatalog {
             fixed: false,
             #[cfg(feature = "db_branching")]
             bases: DashMap::with_hasher(ahash::RandomState::new()),
-            dropped: Default::default(),
+            salt_secret: Default::default(),
             _lock: lock,
         });
         if let Some(root) = root {
@@ -350,7 +367,7 @@ impl DatabaseCatalog {
             fixed: false,
             #[cfg(feature = "db_branching")]
             bases: DashMap::with_hasher(ahash::RandomState::new()),
-            dropped: Default::default(),
+            salt_secret: Default::default(),
             _lock: None,
         })
     }
@@ -372,7 +389,7 @@ impl DatabaseCatalog {
             fixed: true,
             #[cfg(feature = "db_branching")]
             bases: DashMap::with_hasher(ahash::RandomState::new()),
-            dropped: Default::default(),
+            salt_secret: Default::default(),
             _lock: None,
         })
     }
@@ -612,6 +629,8 @@ impl DatabaseCatalog {
         match Database::try_new_named(&final_dir.to_string_lossy(), false, name).await {
             Ok(database) => {
                 let database = Arc::new(database);
+                // What an earlier database of the name ran is not this one's.
+                forget_statements(name);
                 self.databases.insert(name.to_string(), Entry::new(database.clone()));
                 Ok(database)
             }
@@ -639,17 +658,56 @@ impl DatabaseCatalog {
         }
     }
 
-    /// Whether a database called `name` was dropped after a login made
-    /// `login_age` ago. That login was checked against the roles of the
-    /// database that is gone: whatever has the name now is another, perhaps
-    /// another customer's, and is not opened for it. A gateway keeps its
-    /// clients across the drop, and knows a database by its name only.
-    pub fn dropped_since_login(&self, name: &str, login_age: std::time::Duration) -> bool {
-        self.dropped
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(name)
-            .is_some_and(|at| at.elapsed() <= login_age)
+    /// What a login as `user` to `name` is checked against when there is no
+    /// such database, no such role in it, or none that may log in: a SCRAM
+    /// verifier no password matches, whose salt says nothing about which it
+    /// was.
+    ///
+    /// A role of the default database shows the salt it has there. CREATE
+    /// DATABASE copies the operator's role as it is stored, so that one salt
+    /// told an existing database from a missing one, where the copy cannot be
+    /// given another without the password. Any other name has a salt of its
+    /// own in each database, the same at every attempt and after a restart,
+    /// as a real one is.
+    pub(crate) async fn stand_in_verifier(&self, name: &str, user: &str) -> crate::auth::Verifier {
+        use crate::auth::Verifier;
+        let known = match self.get(&self.default_name) {
+            Some(default) => crate::auth::lookup_role(&default, user).await.and_then(|r| r.verifier),
+            None => None,
+        };
+        let (iterations, salt) = match known {
+            Some(Verifier::Scram { iterations, salt, .. }) => (iterations, salt),
+            _ => {
+                let secret = self.salt_secret.get_or_init(|| self.new_salt_secret());
+                // A NUL cannot be in either name, so no two pairs read the same.
+                let salt = crate::core::fips::hmac_sha256(secret, format!("{name}\0{user}").as_bytes());
+                (crate::auth::SCRAM_DEFAULT_ITERATIONS, salt[..crate::auth::SCRAM_SALT_LEN].to_vec())
+            }
+        };
+        Verifier::Scram { iterations, salt, stored_key: vec![0; 32], server_key: vec![0; 32] }
+    }
+
+    /// The secret of the stand-in salts: from the default database's
+    /// identity, which is random and stays. A salt that changed with a
+    /// restart would mark the roles that are not there. Not from a stored
+    /// password, which a salt made of it would let anyone guess at.
+    fn new_salt_secret(&self) -> [u8; 32] {
+        let mut seed = [0u8; 16];
+        match self.root.as_deref().map(|root| super::identity::ensure(std::path::Path::new(root))) {
+            Some(Ok(identity)) => seed = identity,
+            made => {
+                if let Some(Err(e)) = made {
+                    warn!("the salts shown for roles that do not exist change with a restart: {e}");
+                }
+                crate::auth::fill_random(&mut seed);
+            }
+        }
+        crate::core::fips::hmac_sha256(&seed, b"rasterizeddb stand-in salt")
+    }
+
+    /// How many sessions are attached to the database `name`.
+    pub(crate) fn sessions_of(&self, name: &str) -> usize {
+        self.databases.get(name).map_or(0, |e| e.sessions.load(Ordering::Acquire))
     }
 
     /// Whether catalogue changes replicate: the default database replicates,
@@ -803,6 +861,10 @@ impl DatabaseCatalog {
                 // this one's log goes on past them (see `keep_stream_marks`).
                 resume_stream_marks(std::path::Path::new(root), name, &path)
                     .map_err(|e| format!("could not create database \"{}\": {}", name, e))?;
+                // Which database this is, whatever its name: a backup of an
+                // earlier one of the name is told from its own by it.
+                super::identity::ensure(&path)
+                    .map_err(|e| format!("could not create database \"{}\": {}", name, e))?;
                 // Refused as an error, not a panic: a panic here ends the
                 // client's session where it should answer the statement.
                 Database::try_new_named(&path.to_string_lossy(), false, name).await?
@@ -878,6 +940,8 @@ impl DatabaseCatalog {
             );
         }
 
+        // What an earlier database of the name ran is not this one's.
+        forget_statements(name);
         self.databases
             .insert(name.to_string(), Entry::new(database.clone()));
 
@@ -984,12 +1048,9 @@ impl DatabaseCatalog {
         // Out of the map first: a session that resolves the name after this
         // point must not be handed files that are about to be unlinked.
         self.databases.remove(name);
-        // Before a CREATE can use the name again: a login older than this is
-        // not one to that database.
-        self.dropped
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(name.to_string(), std::time::Instant::now());
+        // What it ran is kept by its name, which another customer may be
+        // given next. No session of it is left to add to that.
+        forget_statements(name);
         // Its sequences' counters. A recreated database has a new id and would
         // never read them, so this only releases them.
         crate::core::rql::sequence::forget_database(database_id);
@@ -1143,6 +1204,15 @@ const PENDING_CREATE: &str = "db_replication.pending_create";
 /// In the root, followed by a name: that database's `DROP` is not yet
 /// recorded for the peers. See [`DatabaseCatalog::drop_database`].
 const PENDING_DROP: &str = "db_replication.pending_drop.";
+
+/// Lets go of the recent statements and figures kept under a database's name
+/// (`SHOW QUERIES`, `SHOW QUERY STATS`).
+fn forget_statements(name: &str) {
+    #[cfg(feature = "query_stats")]
+    crate::core::query_stats::forget_database(name);
+    #[cfg(not(feature = "query_stats"))]
+    let _ = name;
+}
 
 /// Where a dropped database's log counters wait for a database created again
 /// under its name. A leading dot: never a database.
@@ -2215,25 +2285,63 @@ mod role_seeding_tests {
 }
 
 #[cfg(test)]
-mod reused_name_tests {
+mod tenant_tests {
     use super::*;
-    use std::time::Duration;
+    use crate::auth::{AuthMethod, Verifier};
 
-    /// A login made before a database was dropped is not one to the database
-    /// created again under its name; one made since is.
+    fn salt(v: &Verifier) -> Vec<u8> {
+        match v {
+            Verifier::Scram { salt, .. } => salt.clone(),
+            other => panic!("no SCRAM verifier: {other:?}"),
+        }
+    }
+
+    /// The operator's role shows one salt whatever database is named, there
+    /// or not; any other role that is missing one of its own per database.
     #[tokio::test]
-    async fn a_login_older_than_the_drop_is_known() {
+    async fn a_salt_does_not_say_which_databases_there_are() {
         let catalog = DatabaseCatalog::open(None, "postgres").await.expect("in-memory catalogue");
-        let hour = Duration::from_secs(3600);
-        catalog.create("tenant_again").await.expect("create");
-        assert!(!catalog.dropped_since_login("tenant_again", hour), "never dropped");
-        catalog.drop_database("tenant_again", "postgres").await.expect("drop");
-        assert!(catalog.dropped_since_login("tenant_again", hour));
-        catalog.create("tenant_again").await.expect("create again");
-        assert!(catalog.dropped_since_login("tenant_again", hour), "the old login reaches the new database");
-        tokio::time::sleep(Duration::from_millis(20)).await;
-        assert!(!catalog.dropped_since_login("tenant_again", Duration::from_millis(1)), "a new login is refused");
-        assert!(!catalog.dropped_since_login("postgres", hour), "another database is affected");
+        let default = catalog.get("postgres").expect("the default database");
+        crate::auth::ensure_role_catalogue(&default, "root", Some("rootpw"), AuthMethod::ScramSha256).await.expect("roles");
+        let created = catalog.create("salt_tenant").await.expect("create");
+        let real = crate::auth::lookup_role(&created, "root").await.expect("copied").verifier.expect("a password");
+        let stand_in = catalog.stand_in_verifier("salt_missing", "root").await;
+        assert_eq!(salt(&stand_in), salt(&real));
+        assert_eq!(salt(&catalog.stand_in_verifier("salt_tenant", "root").await), salt(&real));
+        assert!(!crate::auth::verify_password(&stand_in, "root", "rootpw"), "it lets nobody in");
+
+        let one = salt(&catalog.stand_in_verifier("salt_missing", "ana").await);
+        assert_eq!(one.len(), salt(&real).len());
+        assert_eq!(one, salt(&catalog.stand_in_verifier("salt_missing", "ana").await), "the same at every attempt");
+        assert_ne!(one, salt(&catalog.stand_in_verifier("salt_tenant", "ana").await));
+        assert_ne!(one, salt(&catalog.stand_in_verifier("salt_missing", "bob").await));
+    }
+
+    /// A database has an identity from its CREATE, and one made again under
+    /// its name another: a restore tells the two apart by it.
+    #[tokio::test]
+    async fn a_name_made_again_has_another_identity() {
+        let root = tempfile::tempdir().unwrap();
+        let catalog = DatabaseCatalog::open(root.path().to_str(), "postgres").await.expect("catalogue");
+        let dir = root.path().join("again");
+        let of = || super::super::identity::read(&dir).expect("readable");
+        catalog.create("again").await.expect("create");
+        let first = of().expect("made with the database");
+        catalog.drop_database("again", "postgres").await.expect("drop");
+        catalog.create("again").await.expect("create again");
+        assert_ne!(of().expect("made with the database"), first);
+    }
+
+    #[tokio::test]
+    async fn an_attached_session_is_counted_until_it_ends() {
+        let catalog = DatabaseCatalog::open(None, "postgres").await.expect("in-memory catalogue");
+        catalog.create("counted").await.expect("create");
+        assert_eq!(catalog.sessions_of("counted"), 0);
+        let guard = catalog.connect("counted").expect("connect");
+        assert_eq!(catalog.sessions_of("counted"), 1);
+        drop(guard);
+        assert_eq!(catalog.sessions_of("counted"), 0);
+        assert_eq!(catalog.sessions_of("no_such_database"), 0);
     }
 }
 

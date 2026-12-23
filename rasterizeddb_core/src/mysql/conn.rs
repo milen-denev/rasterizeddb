@@ -792,17 +792,11 @@ fn is_system_schema(name: &str) -> bool {
     ["information_schema", "mysql", "performance_schema", "sys"].iter().any(|s| s.eq_ignore_ascii_case(name))
 }
 
-/// A running statement as the process list shows it: its first 256
-/// characters, cut where a secret starts. MySQL's own password clause
-/// (`IDENTIFIED BY 'x'`) is one that `core::redact` does not know.
-fn process_info(text: &str) -> String {
-    let mut shown = crate::core::redact::statement_bounded(text, 256);
-    const CLAUSE: &str = "IDENTIFIED";
-    if let Some(at) = shown.to_ascii_uppercase().find(CLAUSE) {
-        shown.truncate(at + CLAUSE.len());
-        shown.push_str(" <redacted>");
-    }
-    shown
+/// A running statement of a session in `database` as the process list shows
+/// it: its first 256 characters, cut where a secret starts, MySQL's own
+/// password clause (`IDENTIFIED BY 'x'`) included.
+fn process_info(database: &str, text: &str) -> String {
+    crate::core::redact::in_database(database, || crate::core::redact::statement_bounded(text, 256))
 }
 
 fn unknown_database(name: &str) -> MyError {
@@ -2350,7 +2344,7 @@ impl Session {
                         let cap = crate::core::policy_hooks::tenancy()
                             .limits(self.database_name())
                             .statement_timeout_ms;
-                        let ms = crate::pgwire::proxied::bounded_timeout(Some(ms), cap).unwrap_or(ms);
+                        let ms = crate::pgwire::bounded_timeout(Some(ms), cap).unwrap_or(ms);
                         self.silent(&format!("SET statement_timeout = {ms}"))
                             .await
                             .map_err(engine_error)?;
@@ -2870,7 +2864,7 @@ impl Session {
                     .iter()
                     .filter(|(_, r)| all || self.same_account(r))
                     .map(|(id, r)| {
-                        let query = r.query.lock().as_deref().map(process_info);
+                        let query = r.query.lock().as_deref().map(|text| process_info(&r.database.lock(), text));
                         vec![
                             Some(id.to_string()),
                             Some(r.user.clone()),
@@ -5950,12 +5944,12 @@ mod process_info_tests {
             "SET PASSWORD FOR b9 = 'SECRETMARK'",
             "CREATE ROLE b9 LOGIN PASSWORD 'SECRETMARK'",
         ] {
-            let shown = process_info(sql);
+            let shown = process_info("d", sql);
             assert!(!shown.contains("SECRETMARK"), "{shown}");
             assert!(shown.ends_with("<redacted>"), "{shown}");
         }
-        assert_eq!(process_info("SELECT 1"), "SELECT 1");
-        assert_eq!(process_info(&"x".repeat(900)).chars().filter(|c| *c == 'x').count(), 256);
+        assert_eq!(process_info("d", "SELECT 1"), "SELECT 1");
+        assert_eq!(process_info("d", &"x".repeat(900)).chars().filter(|c| *c == 'x').count(), 256);
     }
 }
 

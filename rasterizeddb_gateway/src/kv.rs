@@ -31,7 +31,8 @@ use crate::state::Shared;
 /// The longest argument the gateway relays (64 MiB).
 const MAX_ARGUMENT: usize = 64 << 20;
 
-/// The longest command, all of its arguments together.
+/// The longest command, all of its arguments together. One from a client that
+/// has yet to log in is held to `pg::MAX_LOGIN_MESSAGE`.
 const MAX_COMMAND: usize = 256 << 20;
 
 /// The longest line: a length, a number, a simple string or an error.
@@ -77,13 +78,17 @@ struct Bounds<'a> {
     total: usize,
     /// The longest wait for its next bytes.
     stall: Option<std::time::Duration>,
+    /// When its first byte was here: all of it has `stall` from then on, and
+    /// the time its bytes take at the slowest rate (`pg::LEAST_RATE`). A
+    /// client that sends a byte now and then does not keep its memory.
+    began: std::time::Instant,
     /// Counts what was read of it.
     held: Option<&'a mut pg::Held>,
 }
 
 impl Bounds<'_> {
     fn none() -> Bounds<'static> {
-        Bounds { total: usize::MAX, stall: None, held: None }
+        Bounds { total: usize::MAX, stall: None, began: std::time::Instant::now(), held: None }
     }
 
     /// `bytes` of the value are here.
@@ -106,9 +111,13 @@ impl Bounds<'_> {
         let came = r.fill_buf();
         let buf = match self.stall {
             None => came.await?,
-            Some(limit) => tokio::time::timeout(limit, came)
-                .await
-                .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "a command stopped arriving before its end"))??,
+            Some(limit) => {
+                let paced = self.began + limit + std::time::Duration::from_secs((out.len() / pg::LEAST_RATE) as u64);
+                let until = paced.min(std::time::Instant::now() + limit);
+                tokio::time::timeout_at(until.into(), came)
+                    .await
+                    .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "a command stopped arriving before its end"))??
+            }
         };
         if buf.is_empty() {
             return Err(std::io::ErrorKind::UnexpectedEof.into());
@@ -206,9 +215,6 @@ pub async fn serve(shared: Arc<Shared>, addr: SocketAddr, shards: BTreeMap<u32, 
     };
     log::info!("kv (Redis protocol) listening on {addr}");
     let shards = Arc::new(shards);
-    // Every Redis client together: many send their first commands before any
-    // login, so there is no database to count one of them in.
-    let share = Arc::new(pg::Share::new(shared.cfg.database_large_share()));
     loop {
         let Ok((sock, from)) = listener.accept().await else {
             continue;
@@ -223,9 +229,9 @@ pub async fn serve(shared: Arc<Shared>, addr: SocketAddr, shards: BTreeMap<u32, 
         }
         #[cfg(not(feature = "firewall"))]
         let _ = from;
-        let (shared, shards, share) = (shared.clone(), shards.clone(), share.clone());
+        let (shared, shards) = (shared.clone(), shards.clone());
         tokio::spawn(async move {
-            if let Err(e) = client(shared, shards, share, sock, from.ip()).await {
+            if let Err(e) = client(shared, shards, sock, from.ip()).await {
                 log::debug!("kv client ended: {e}");
             }
         });
@@ -276,7 +282,7 @@ fn with_wrong_password(name: &str, args: &[&[u8]]) -> Vec<u8> {
     out
 }
 
-async fn client(shared: Arc<Shared>, shards: Arc<BTreeMap<u32, String>>, share: Arc<pg::Share>, sock: TcpStream, ip: std::net::IpAddr) -> std::io::Result<()> {
+async fn client(shared: Arc<Shared>, shards: Arc<BTreeMap<u32, String>>, sock: TcpStream, ip: std::net::IpAddr) -> std::io::Result<()> {
     let (rd, mut wr) = sock.into_split();
     let mut rd = BufReader::new(rd);
     let mut ups: BTreeMap<u32, Upstream> = BTreeMap::new();
@@ -292,7 +298,16 @@ async fn client(shared: Arc<Shared>, shards: Arc<BTreeMap<u32, String>>, share: 
     let mut fw_rx = crate::firewall::global().subscribe();
     #[cfg(not(feature = "firewall"))]
     let _ = ip;
-    let mut held = pg::Held::new(&shared.large).sharing(&share);
+    // On a gateway of many owners' databases a client that has not logged in
+    // is nobody's yet: it has as long as any login, and its commands are as
+    // small as a login's. Elsewhere a shard may ask for no login at all.
+    let routed = shared.cfg.user_routing != crate::config::UserRoutingMode::Off;
+    let mut logged_in = !routed;
+    let login_due = (routed && !shared.cfg.login_timeout.is_zero()).then(|| tokio::time::Instant::now() + shared.cfg.login_timeout);
+    // What it buffers counts in its own database's share, as a PostgreSQL
+    // session's does; before it names one, that is the default database.
+    let share_of = |database: &str| pg::Held::new(&shared.large).sharing(shared.hooks.limits.of(database).large());
+    let mut held = share_of(&shared.cfg.api_shard_database);
     let stall = (!shared.cfg.message_stall.is_zero()).then_some(shared.cfg.message_stall);
     loop {
         held.hold(0);
@@ -323,18 +338,26 @@ async fn client(shared: Arc<Shared>, shards: Arc<BTreeMap<u32, String>>, share: 
                     }
                 }
             };
+            let late = async {
+                match login_due.filter(|_| !logged_in) {
+                    Some(due) => tokio::time::sleep_until(due).await,
+                    None => std::future::pending().await,
+                }
+            };
             let next = async {
                 // Between commands a client may be quiet for as long as it
                 // likes.
                 if rd.fill_buf().await?.is_empty() {
                     return Err(std::io::ErrorKind::UnexpectedEof.into());
                 }
-                read_value(&mut rd, &mut cmd, &mut Bounds { total: MAX_COMMAND, stall, held: Some(&mut held) }).await
+                let total = if logged_in { MAX_COMMAND } else { pg::MAX_LOGIN_MESSAGE };
+                read_value(&mut rd, &mut cmd, &mut Bounds { total, stall, began: std::time::Instant::now(), held: Some(&mut held) }).await
             };
             let over = tokio::select! {
                 r = next => Ok(r),
                 m = refused => Err(m),
                 m = dropped => Err(m),
+                _ = late => Err("not logged in within login_timeout_secs".to_string()),
             };
             match over {
                 Ok(r) => r,
@@ -347,7 +370,13 @@ async fn client(shared: Arc<Shared>, shards: Arc<BTreeMap<u32, String>>, share: 
         match read {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
-            Err(e) => return Err(e),
+            Err(e) => {
+                // Not waited for long: a client that does not read would
+                // keep what is held for it.
+                let said = format!("-ERR {e}\r\n");
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), wr.write_all(said.as_bytes())).await;
+                return Err(e);
+            }
         }
         let Some(args) = args_of(&cmd) else {
             wr.write_all(b"-ERR the gateway accepts commands as RESP arrays only\r\n").await?;
@@ -400,6 +429,12 @@ async fn client(shared: Arc<Shared>, shards: Arc<BTreeMap<u32, String>>, share: 
                 reply = b"-WRONGPASS invalid username-password pair or user is disabled.\r\n".to_vec();
             }
             if !reply.starts_with(b"-") {
+                // A shard answers none of these before the login it asks for.
+                logged_in = true;
+                // `AUTH password` names no database: it is the default one's.
+                if login.is_some() || name == "AUTH" {
+                    held = share_of(login.as_ref().map_or(shared.cfg.api_shard_database.as_str(), |(d, _)| d.as_str()));
+                }
                 if let Some(login) = login
                     && !databases.iter().any(|(d, _)| *d == login.0)
                 {
@@ -452,6 +487,8 @@ async fn client(shared: Arc<Shared>, shards: Arc<BTreeMap<u32, String>>, share: 
                 format!("-ERR shard {target}: {e}\r\n").into_bytes()
             }
         };
+        // A shard that serves it without a login asks for none.
+        logged_in |= !reply.starts_with(b"-");
         wr.write_all(&reply).await?;
     }
 }
@@ -569,17 +606,98 @@ mod tests {
         let mut r = BufReader::new(server);
         client.write_all(b"*1\r\n$67108864\r\nabc").await.unwrap();
         let mut out = Vec::new();
-        let e = read_value(&mut r, &mut out, &mut Bounds { total: MAX_COMMAND, stall, held: Some(&mut held) }).await.unwrap_err();
+        let e = read_value(&mut r, &mut out, &mut Bounds { total: MAX_COMMAND, stall, began: std::time::Instant::now(), held: Some(&mut held) }).await.unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "it stopped arriving");
         assert!(out.capacity() <= pg::COUNTED && share.used() == 0, "{} bytes for a length", out.capacity());
-        // Two megabytes of an argument, where all Redis clients have one.
+        // Two megabytes of an argument, where its database's clients have one.
         let mut big = b"$2097152\r\n".to_vec();
         big.resize(big.len() + (2 << 20), b'x');
-        let e = read_value(&mut BufReader::new(&big[..]), &mut Vec::new(), &mut Bounds { total: MAX_COMMAND, stall, held: Some(&mut held) }).await.unwrap_err();
+        let e = read_value(&mut BufReader::new(&big[..]), &mut Vec::new(), &mut Bounds { total: MAX_COMMAND, stall, began: std::time::Instant::now(), held: Some(&mut held) }).await.unwrap_err();
         assert_eq!(e.kind(), std::io::ErrorKind::InvalidData);
         assert!(share.used() > 0);
         drop(held);
         assert_eq!(share.used(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_kv_command_sent_a_byte_at_a_time_ends() {
+        let stall = std::time::Duration::from_millis(100);
+        let (mut client, server) = tokio::io::duplex(4096);
+        let writer = tokio::spawn(async move {
+            client.write_all(b"*1\r\n$100000\r\n").await.unwrap();
+            // Each well within the stall.
+            while client.write_all(b"x").await.is_ok() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        });
+        let mut bounds = Bounds { total: MAX_COMMAND, stall: Some(stall), began: std::time::Instant::now(), held: None };
+        let mut r = BufReader::new(server);
+        let mut out = Vec::new();
+        let read = read_value(&mut r, &mut out, &mut bounds);
+        let e = tokio::time::timeout(stall * 100, read).await.expect("it has an end").unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut);
+        writer.abort();
+    }
+
+    /// A Redis client of a gateway with routed logins, before a shard that
+    /// answers every command `+OK`; how its connection ends.
+    async fn routed_client(login_timeout: std::time::Duration) -> (Arc<Shared>, TcpStream, tokio::task::JoinHandle<std::io::Result<()>>) {
+        let shard = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let shards = Arc::new(BTreeMap::from([(0, shard.local_addr().unwrap().to_string())]));
+        tokio::spawn(async move {
+            let (sock, _) = shard.accept().await.unwrap();
+            let (r, mut w) = sock.into_split();
+            let mut r = BufReader::new(r);
+            while read_value(&mut r, &mut Vec::new(), &mut Bounds::none()).await.is_ok() {
+                w.write_all(b"+OK\r\n").await.unwrap();
+            }
+        });
+        let mut cfg = crate::config::Config::default();
+        cfg.user_routing = crate::config::UserRoutingMode::Require;
+        cfg.login_timeout = login_timeout;
+        let shared = Arc::new(crate::probe_shared(cfg));
+        let front = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let c = TcpStream::connect(front.local_addr().unwrap()).await.unwrap();
+        let (sock, from) = front.accept().await.unwrap();
+        let served = tokio::spawn(client(shared.clone(), shards, sock, from.ip()));
+        (shared, c, served)
+    }
+
+    #[tokio::test]
+    async fn a_kv_client_counts_in_its_own_database_once_it_is_logged_in() {
+        let minute = std::time::Duration::from_secs(60);
+        // The start of a 2 MiB value.
+        let mut large = b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$2097152\r\n".to_vec();
+        large.resize(large.len() + (512 << 10), b'x');
+
+        let (_, mut c, served) = routed_client(minute).await;
+        let _ = c.write_all(&large).await;
+        let e = tokio::time::timeout(minute, served).await.unwrap().unwrap().unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidData, "no large command before the login");
+
+        let (shared, mut c, _served) = routed_client(minute).await;
+        c.write_all(b"*3\r\n$4\r\nAUTH\r\n$8\r\nbob@acme\r\n$2\r\npw\r\n").await.unwrap();
+        let mut said = [0u8; 5];
+        tokio::io::AsyncReadExt::read_exact(&mut c, &mut said).await.unwrap();
+        assert_eq!(&said, b"+OK\r\n");
+        c.write_all(&large).await.unwrap();
+        let used = |d: &str| shared.hooks.limits.of(d).large().used();
+        let began = std::time::Instant::now();
+        while used("acme") < 512 << 10 {
+            assert!(began.elapsed() < minute, "{} counted", used("acme"));
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!((used("globex"), used(&shared.cfg.api_shard_database)), (0, 0), "nobody else's share");
+    }
+
+    #[tokio::test]
+    async fn a_kv_client_that_does_not_log_in_ends() {
+        let (_, mut c, served) = routed_client(std::time::Duration::from_millis(50)).await;
+        let mut said = Vec::new();
+        let read = tokio::io::AsyncReadExt::read_to_end(&mut c, &mut said);
+        tokio::time::timeout(std::time::Duration::from_secs(20), read).await.expect("it is closed").unwrap();
+        assert!(said.starts_with(b"-ERR not logged in"), "{}", String::from_utf8_lossy(&said));
+        served.await.unwrap().unwrap();
     }
 
     #[test]

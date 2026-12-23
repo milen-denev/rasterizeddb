@@ -53,7 +53,7 @@ pub const LARGE_MESSAGE: usize = 1 << 20;
 pub const COUNTED: usize = 64 << 10;
 
 /// The slowest a message may arrive once memory is held for all of it.
-const LEAST_RATE: usize = 32 << 10;
+pub const LEAST_RATE: usize = 32 << 10;
 
 /// Why a message was read past instead of returned.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

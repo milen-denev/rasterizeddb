@@ -72,6 +72,8 @@ pub use learned_write::RUNS as LEARNED_WRITE_RUNS;
 #[cfg(test)]
 mod startup_tests;
 #[cfg(test)]
+mod quiet_login_tests;
+#[cfg(test)]
 mod owner_tests;
 #[cfg(test)]
 mod roles_tests;
@@ -2324,6 +2326,26 @@ where
         .unwrap_or_else(|| catalog.default_name())
         .to_string();
 
+    // Under a tenancy policy nobody is told before a login which customers
+    // this server has: a database that is not there, or not open yet, asks
+    // for a password as any other does and refuses it as a wrong one. A
+    // `trust` listener has no password to be wrong.
+    if crate::core::policy_hooks::installed()
+        && auth.method != crate::auth::AuthMethod::Trust
+        && (catalog.is_loading(&requested) || catalog.get(&requested).is_none())
+    {
+        log::info!("connection refused: no database named {:?} takes connections", requested);
+        let watch = PEER_WATCH.try_with(|w| w.clone()).ok().flatten();
+        let mut conn = wire_out::WireStream::new(stream, watch);
+        let login = Box::pin(authenticate(&catalog, &requested, None, &mut conn, parameters, auth, context.peer_uid, true)).await;
+        let result = match login {
+            Err(e) => refuse_login(&mut conn, e).await,
+            Ok(_) => Ok(()),
+        };
+        let _ = bounded_final_write(SESSION_END_WRITE_BOUND, conn.flush()).await;
+        return result;
+    }
+
     // Refused with a reason. Before this the exclusion was an accident — a
     // database being imported had no role catalogue yet, so every login failed
     // as "password authentication failed", which says nothing about why.
@@ -2382,7 +2404,9 @@ async fn authenticate_and_serve<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let principal = match authenticate(database, stream, parameters, auth, context.peer_uid).await {
+    let quiet = crate::core::policy_hooks::installed();
+    let login = authenticate(&catalog, &database.name, Some(database), stream, parameters, auth, context.peer_uid, quiet).await;
+    let principal = match login {
         Ok(principal) => {
             log::debug!(
                 "authenticated {} via {}{}{}",
@@ -2393,29 +2417,7 @@ where
             );
             principal
         }
-        // Out of time is not a wrong password, and saying `28P01` would send
-        // whoever reads the log looking for a credential problem. PostgreSQL's
-        // words and code for it. Best-effort: the client that let the
-        // deadline pass may not be reading, and the deadline still bounds
-        // this write.
-        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
-            log::info!("authentication timed out");
-            let _ = send_fatal_error_response(
-                stream,
-                "57014",
-                "canceling authentication due to timeout",
-            )
-            .await;
-            return Ok(());
-        }
-        Err(e) => {
-            log::info!("authentication refused: {}", e);
-            // A `trust` login of a role that cannot log in (no such role,
-            // NOLOGIN) is no wrong password: PostgreSQL's 28000.
-            let code = if e.kind() == io::ErrorKind::NotFound { "28000" } else { "28P01" };
-            send_fatal_error_response(stream, code, &e.to_string()).await?;
-            return Ok(());
-        }
+        Err(e) => return refuse_login(stream, e).await,
     };
 
     // Its role's VALID UNTIL and CONNECTION LIMIT (R2), the slot held for
@@ -2520,6 +2522,45 @@ where
             ),
         ))
         .await
+}
+
+/// Answers a login that failed with `e`.
+async fn refuse_login<S>(stream: &mut S, e: io::Error) -> io::Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    // Out of time is not a wrong password, and saying `28P01` would send
+    // whoever reads the log looking for a credential problem. PostgreSQL's
+    // words and code for it. Best-effort: the client that let the
+    // deadline pass may not be reading, and the deadline still bounds
+    // this write.
+    if e.kind() == io::ErrorKind::TimedOut {
+        log::info!("authentication timed out");
+        let _ = send_fatal_error_response(stream, "57014", "canceling authentication due to timeout").await;
+        return Ok(());
+    }
+    log::info!("authentication refused: {}", e);
+    // A `trust` login of a role that cannot log in (no such role,
+    // NOLOGIN) is no wrong password: PostgreSQL's 28000.
+    let code = if e.kind() == io::ErrorKind::NotFound { "28000" } else { "28P01" };
+    send_fatal_error_response(stream, code, &e.to_string()).await
+}
+
+/// The statement timeout a session runs under, in milliseconds: the one it
+/// asked for, never more than its tenant's `cap` (0 asks for none).
+pub(crate) fn bounded_timeout(asked: Option<u64>, cap: Option<u64>) -> Option<u64> {
+    match (asked, cap) {
+        (Some(asked), Some(cap)) if asked > 0 => Some(asked.min(cap)),
+        (_, Some(cap)) => Some(cap),
+        (asked, None) => asked,
+    }
+}
+
+/// The longest any statement of a session may run, whatever the session
+/// sets: its database's own limit (T7). A superuser in a customer's database
+/// is the operator, who set that limit and may lift it for its own work.
+pub(crate) fn tenant_timeout_cap(database: &str, superuser: bool) -> Option<u64> {
+    if superuser { None } else { crate::core::policy_hooks::tenancy().limits(database).statement_timeout_ms }
 }
 
 #[cfg(test)]
@@ -2988,7 +3029,9 @@ async fn run_message_loop<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let tenant_timeout = tenant_timeout_cap(&database.name, principal.superuser);
     let mut state = SessionState::new(catalog, database.name.clone(), auth, principal, limits);
+    state.tenant_timeout_ms = tenant_timeout;
     state.backend_pid = backend_pid;
     state.advisory.set_pid(backend_pid);
     // Applied before the first statement, so a driver that set it at connection
@@ -3509,6 +3552,12 @@ struct SessionState {
     /// as milliseconds because that is the unit `SHOW` reports when the value
     /// carries no unit of its own.
     statement_timeout_ms: Option<u64>,
+    /// What the database's tenant allows a statement, in milliseconds
+    /// ([`tenant_timeout_cap`]). Kept beside the setting and applied where a
+    /// statement starts ([`Self::statement_limit_ms`]), not where the setting
+    /// is written: `SET`, `SET LOCAL`, `RESET`, `set_config`, a function's
+    /// `SET` clause and the end of a block all write it.
+    tenant_timeout_ms: Option<u64>,
     /// `SET lock_timeout` for this session, in milliseconds: how long one
     /// table-lock wait may last before it fails with 55P03. `None` never set
     /// and zero both mean no bound, PostgreSQL's default (§7: a bounded
@@ -4090,6 +4139,7 @@ impl SessionState {
             default_isolation: IsolationLevel::default(),
             default_read_only: false,
             statement_timeout_ms: None,
+            tenant_timeout_ms: None,
             lock_timeout_ms: None,
             statement_memory: None,
             partition_trace: false,
@@ -4146,6 +4196,13 @@ impl SessionState {
     /// engine's own text is not.
     fn role_rights(&self) -> bool {
         !self.view_internal || self.client_text
+    }
+
+    /// How long the session's next statement may run, in milliseconds: its
+    /// `statement_timeout`, and never more than its tenant is given. `None`
+    /// and 0 are no limit.
+    fn statement_limit_ms(&self) -> Option<u64> {
+        bounded_timeout(self.statement_timeout_ms, self.tenant_timeout_ms)
     }
 
     /// `RESET ALL`: every setting a `SET` stores back to its session
@@ -5950,7 +6007,7 @@ async fn describe_for_wire(
             log::warn!(
                 "Could not describe the columns of a prepared statement; \
                  the client will see it as returning none: {}",
-                crate::core::redact::for_log(query.trim())
+                crate::core::redact::in_database(&database.name, || crate::core::redact::for_log(query.trim()))
             );
         }
     }
@@ -9407,7 +9464,7 @@ where
     // Zero means no limit, as it does in PostgreSQL, so it produces no
     // deadline rather than one that has already passed.
     let deadline = state
-        .statement_timeout_ms
+        .statement_limit_ms()
         .filter(|ms| *ms > 0)
         .map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
     // The scan asks this per batch, in the same place it checks the deadline.
@@ -11210,9 +11267,10 @@ where
     )
     .await;
     if state.statement_failed {
+        let shown = crate::core::redact::in_database(&database.name, || crate::core::redact::for_log(stmt));
         match state.statement_error.as_deref() {
-            Some(reason) => log::error!("Statement failed ({}): {}", reason, crate::core::redact::for_log(stmt)),
-            None => log::error!("Statement failed: {}", crate::core::redact::for_log(stmt)),
+            Some(reason) => log::error!("Statement failed ({}): {}", reason, shown),
+            None => log::error!("Statement failed: {}", shown),
         }
     }
     result
@@ -13288,11 +13346,11 @@ where
             Some(reason) => log::error!(
                 "Statement failed ({}): {}",
                 reason,
-                crate::core::redact::for_log(effective)
+                crate::core::redact::in_database(&database.name, || crate::core::redact::for_log(effective))
             ),
             None => log::error!(
                 "Statement failed: {}",
-                crate::core::redact::for_log(effective)
+                crate::core::redact::in_database(&database.name, || crate::core::redact::for_log(effective))
             ),
         }
     }
@@ -13419,7 +13477,7 @@ where
         "Statement [pid {}{}]: {}",
         state.backend_pid,
         if state.transaction.is_some() { ", in block" } else { "" },
-        crate::core::redact::for_log(stmt.trim())
+        crate::core::redact::in_database(&database.name, || crate::core::redact::for_log(stmt.trim()))
     );
 
     if handle_transaction_control(database, state, stream, stmt).await? {
@@ -19332,6 +19390,18 @@ where
 /// until one is bound, as PostgreSQL's default.
 static LISTEN_PORT: std::sync::atomic::AtomicU16 = std::sync::atomic::AtomicU16::new(5432);
 
+/// Whether `SHOW port` may tell the session the port this server listens on:
+/// anyone without a tenancy policy, and with one its operator.
+fn sees_listen_port(state: &SessionState) -> bool {
+    !crate::core::policy_hooks::installed()
+        || crate::core::policy_hooks::tenancy().is_process_admin(&crate::core::policy_hooks::SessionContext {
+            role: &state.principal.name,
+            database: &state.database_name,
+            protocol: "pgwire",
+            superuser: state.principal.superuser,
+        })
+}
+
 /// The value of a run-time parameter as `SHOW` reports it, or `None` for one
 /// this server does not have.
 ///
@@ -19404,8 +19474,9 @@ fn show_parameter(state: &SessionState, key: &str) -> Option<String> {
         // client that set one, and an operator checking whether statements were
         // bounded, were both told the opposite of the truth.
         // In the largest unit that divides it exactly, as PostgreSQL prints
-        // it (`5s`, not `5000ms`).
-        "statement_timeout" => match state.statement_timeout_ms {
+        // it (`5s`, not `5000ms`). What statements run under: a setting past
+        // the tenant's limit reads as that limit.
+        "statement_timeout" => match state.statement_limit_ms() {
             Some(ms) => format_time_setting(Duration::from_millis(ms)),
             None => "0".to_string(),
         },
@@ -19447,6 +19518,9 @@ fn show_parameter(state: &SessionState, key: &str) -> Option<String> {
         "autovacuum" => "on".to_string(),
         "shared_buffers" => "128MB".to_string(),
         "listen_addresses" => "*".to_string(),
+        // Behind a gateway the listener's port is the shard's own, which a
+        // customer has no use for.
+        "port" if !sees_listen_port(state) => "5432".to_string(),
         "port" => LISTEN_PORT.load(Ordering::Relaxed).to_string(),
         // The data directory is a superuser's to read, as in PostgreSQL
         // (pg_read_all_settings): it says where on the host the data is.
@@ -20993,12 +21067,24 @@ fn format_column_text_inner(db_type: DbType, bytes: &[u8]) -> Option<String> {
 /// client is told. Every failure reports the same thing — a wrong password and
 /// an unknown user are indistinguishable, so the protocol cannot be used to
 /// enumerate accounts.
+///
+/// Logs a client in to the database `requested`, which is `database`; `None`
+/// when there is none a client may enter, and then the login is refused after
+/// the exchange a wrong password gets.
+///
+/// `quiet` (a tenancy policy is installed): nothing the exchange carries says
+/// whether the database or the role is there
+/// ([`DatabaseCatalog::stand_in_verifier`]).
+#[allow(clippy::too_many_arguments)]
 async fn authenticate<S>(
-    database: &Arc<Database>,
+    catalog: &DatabaseCatalog,
+    requested: &str,
+    database: Option<&Arc<Database>>,
     stream: &mut S,
     parameters: &HashMap<String, String>,
     config: &AuthConfig,
     peer_uid: Option<u32>,
+    quiet: bool,
 ) -> io::Result<Principal>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -21008,6 +21094,9 @@ where
     let user = parameters.get("user").cloned().unwrap_or_default();
 
     if config.method == AuthMethod::Trust {
+        let Some(database) = database else {
+            return Err(io::Error::new(io::ErrorKind::NotFound, format!("role \"{user}\" does not exist")));
+        };
         // As the named role, with its attributes; never an administrator by
         // itself (`auth::trust_login`). Refused as PostgreSQL refuses a
         // `trust` login of a role that does not exist (28000).
@@ -21031,12 +21120,30 @@ where
 
     // A missing role still runs the exchange to completion, so the timing and
     // the messages match those of a wrong password.
-    let role = crate::auth::lookup_role(database, &user).await;
-    let verifier = role
-        .as_ref()
-        .and_then(|r| r.verifier.clone())
-        .unwrap_or(Verifier::Plain(String::new()));
+    let role = match database {
+        Some(database) => crate::auth::lookup_role(database, &user).await,
+        // The same work as for a database that is there; what it finds in the
+        // default one is not taken.
+        None => {
+            if let Some(default) = catalog.get(catalog.default_name()) {
+                let _ = crate::auth::lookup_role(&default, &user).await;
+            }
+            None
+        }
+    };
     let may_login = role.as_ref().map(|r| r.can_login).unwrap_or(false);
+    let stored = role.as_ref().and_then(|r| r.verifier.clone());
+    let verifier = if quiet {
+        let stand_in = catalog.stand_in_verifier(requested, &user).await;
+        // Only a SCRAM verifier has a salt to show, and a role that may not
+        // log in is answered as one that is not there.
+        match stored {
+            Some(v) if may_login && (matches!(v, Verifier::Scram { .. }) || config.method != AuthMethod::ScramSha256) => v,
+            _ => stand_in,
+        }
+    } else {
+        stored.unwrap_or(Verifier::Plain(String::new()))
+    };
     let superuser = role.as_ref().map(|r| r.is_superuser).unwrap_or(false);
     let md5_verifier = matches!(verifier, Verifier::Md5 { .. });
 
@@ -21148,7 +21255,7 @@ where
     send_auth_ok(stream).await?;
     // RD3: md5 is accepted where configured, and every such login is
     // warned about, in the log and to the client.
-    if md5_verifier && crate::auth::warn_if_md5_login(role.as_ref().and_then(|r| r.verifier.as_ref()), &user, &database.name, "pgwire") {
+    if md5_verifier && crate::auth::warn_if_md5_login(role.as_ref().and_then(|r| r.verifier.as_ref()), &user, requested, "pgwire") {
         send_notice(stream, "01000", &crate::auth::md5_login_warning(&user)).await?;
     }
     Ok(Principal {

@@ -19,7 +19,8 @@
 //! - **No session.** A replica or a Raft follower applying another server's
 //!   statement does not know who ran it, and refusing it would halt its
 //!   stream: the names are recorded without the mark, so nothing is done
-//!   with them here.
+//!   with them here. Any other statement no session is known for is taken
+//!   for a customer's.
 //!
 //! Without a tenancy policy none of this applies.
 
@@ -42,7 +43,8 @@ pub(crate) const REFUSED: &str =
 pub(crate) enum Asker {
     Operator,
     Customer,
-    /// No session said, or a replica applying its origin's statement.
+    /// Another server's session: a replica or a Raft follower applies its
+    /// statement here, which that server's own guard has admitted.
     Unknown,
 }
 
@@ -61,10 +63,11 @@ pub(crate) fn asker() -> Asker {
     if let Some(asker) = TEST_ASKER.with(|t| t.get()) {
         return asker;
     }
-    if owner::current().is_some_and(|o| o.kind == OwnerKind::Replication) {
+    let acts_for = owner::current().map(|o| o.kind);
+    if acts_for == Some(OwnerKind::Replication) {
         return Asker::Unknown;
     }
-    let Some((role, superuser)) = ledger_hooks::session() else { return Asker::Unknown };
+    let Some((role, superuser)) = ledger_hooks::session() else { return without_session(acts_for) };
     // The hooks are not told the database. A superuser of any of them is the
     // operator's (`tenancy::StrictTenancy::admit`), which is all this
     // surface asks.
@@ -72,6 +75,19 @@ pub(crate) fn asker() -> Asker {
     match policy_hooks::tenancy().may_use(&ctx, ProcessSurface::StoragePaths) {
         Ok(()) => Asker::Operator,
         Err(_) => Asker::Customer,
+    }
+}
+
+/// Who runs a statement no session said (`ledger_hooks::session`), by what
+/// its lock owner acts for. A Raft follower applies its leader's statements
+/// in a transaction it began itself (`shard::raft_apply`), a block with no
+/// session; every client's block has one. All else is a client's that a front
+/// end did not name, or the engine's own, which names nothing of the
+/// server's: held to what a customer may do.
+fn without_session(acts_for: Option<OwnerKind>) -> Asker {
+    match acts_for {
+        Some(OwnerKind::Replication | OwnerKind::Block) => Asker::Unknown,
+        _ => Asker::Customer,
     }
 }
 
@@ -172,6 +188,18 @@ mod tests {
                 assert!(!provider_approved(&p, "file:/planted"), "{asker:?}");
                 assert!(provider_approved(&p, "file:/kek"), "{asker:?}");
             });
+        }
+    }
+
+    #[test]
+    fn a_statement_nobody_is_known_for_is_a_customers_unless_it_is_applied() {
+        assert_eq!(without_session(None), Asker::Customer);
+        for kind in [OwnerKind::Native, OwnerKind::Statement, OwnerKind::Auth, OwnerKind::Importer] {
+            assert_eq!(without_session(Some(kind)), Asker::Customer, "{kind:?}");
+        }
+        // Refused, a follower's apply would halt it.
+        for kind in [OwnerKind::Replication, OwnerKind::Block] {
+            assert_eq!(without_session(Some(kind)), Asker::Unknown, "{kind:?}");
         }
     }
 

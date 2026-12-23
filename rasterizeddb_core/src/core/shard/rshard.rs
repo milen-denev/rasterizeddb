@@ -866,6 +866,18 @@ fn login_stands(params: &mut Vec<(String, String)>, now: u64) -> bool {
     stands
 }
 
+/// Puts the statement timeout a session may start with into `params`: what
+/// the client asked for, or else what its role is set to (`settings`), and
+/// never more than `cap`.
+fn bound_timeout(params: &mut Vec<(String, String)>, settings: &[(String, String)], cap: Option<u64>) {
+    use crate::pgwire::role_startup_settings;
+    let asked = role_startup_settings(params).0.or_else(|| role_startup_settings(settings).0);
+    let Some(bound) = crate::pgwire::bounded_timeout(asked, cap) else { return };
+    // The parameter of its own is read before one inside `options`.
+    params.retain(|(name, _)| name != "statement_timeout");
+    params.push(("statement_timeout".to_string(), bound.to_string()));
+}
+
 /// What SCRAM needs, from `role` in `database`; never a password. An
 /// unknown role or a non-SCRAM verifier answers `found = false`.
 async fn auth_fetch(conn: &Conn, database: &str, role: &str) -> Response {
@@ -960,6 +972,14 @@ async fn open_session(conn: &Conn, session: u64, database: &str, role: &str, mut
         return refuse(FENCED, true, e);
     }
     let checked = guard.database().id;
+    // The database's own limit on a statement (T7), as a direct login is held
+    // to it. How many connections it may have is the gateway's to count: one
+    // client there may hold several sessions here.
+    let cap = crate::core::policy_hooks::tenancy().limits(database).statement_timeout_ms;
+    if cap.is_some() {
+        let settings = crate::auth::role_settings(guard.database(), &r.name).await;
+        bound_timeout(&mut params, &settings, cap);
+    }
     drop(guard);
     let options = BridgeOptions {
         login: ProxiedLogin {
@@ -2185,6 +2205,26 @@ mod login_epoch_tests {
         assert_eq!(open(&sent[..1], was), (true, 1));
         assert!(!open(&[(LOGIN_EPOCH, "x".to_string())], was).0);
         assert!(!open(&[(LOGIN_EPOCH, format!("{:016x}", was ^ 1)), sent[1].clone()], was).0);
+    }
+
+    /// The tenant's limit holds however the longer timeout was asked for.
+    #[test]
+    fn a_session_starts_within_its_tenants_timeout() {
+        let bound = |sent: &[(&str, &str)], role: &[(&str, &str)], cap: Option<u64>| {
+            let owned = |of: &[(&str, &str)]| of.iter().map(|(n, v)| (n.to_string(), v.to_string())).collect::<Vec<_>>();
+            let mut params = owned(sent);
+            bound_timeout(&mut params, &owned(role), cap);
+            crate::pgwire::role_startup_settings(&params).0
+        };
+        let cap = Some(1000);
+        assert_eq!(bound(&[], &[], cap), Some(1000));
+        assert_eq!(bound(&[("statement_timeout", "5s")], &[], cap), Some(1000));
+        assert_eq!(bound(&[("statement_timeout", "200")], &[], cap), Some(200));
+        assert_eq!(bound(&[("statement_timeout", "0")], &[], cap), Some(1000), "0 asks for none");
+        assert_eq!(bound(&[("options", "-c statement_timeout=5s")], &[], cap), Some(1000));
+        assert_eq!(bound(&[], &[("statement_timeout", "300ms")], cap), Some(300), "the role's shorter one stays");
+        assert_eq!(bound(&[], &[("statement_timeout", "1h")], cap), Some(1000));
+        assert_eq!(bound(&[("statement_timeout", "5s")], &[], None), Some(5000));
     }
 }
 

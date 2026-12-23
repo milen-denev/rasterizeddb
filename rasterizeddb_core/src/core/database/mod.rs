@@ -1,4 +1,5 @@
 pub mod catalog;
+pub mod identity;
 pub mod generation;
 pub mod incompat;
 pub mod index_checkpoint;
@@ -600,7 +601,17 @@ fn table_name_refusal(name: &str) -> Option<String> {
             block_ddl::COPY_PREFIX
         ));
     }
+    // The files a table is recorded in hold a name per line, and so does the
+    // log. A statement's own relations are in none of them, and carry the name
+    // a query gave them.
+    if crate::core::policy_hooks::installed() && !is_statement_scoped(name) && holds_control(name) {
+        return Some(format!("table name {name:?} cannot hold a control character"));
+    }
     table_stem_refusal(name)
+}
+
+fn holds_control(name: &str) -> bool {
+    name.chars().any(char::is_control)
 }
 
 /// The part of [`table_name_refusal`] that is about finding the files again:
@@ -1442,8 +1453,19 @@ fn pool_spec_of(_pool: &StoragePool, _table_name: &str) -> Option<String> {
 }
 
 /// Carries a placement across a rename, which does not move a table.
-#[cfg(feature = "storage_pools")]
+///
+/// A new name that cannot be recorded keeps no placement: its files go to the
+/// database's own directory and are looked for there. A caller whose table
+/// has to be found after a restart asks [`try_pool_rename`].
 fn pool_rename(pool: &StoragePool, old_name: &str, new_name: &str) {
+    if let Err(e) = try_pool_rename(pool, old_name, new_name) {
+        warn!("the placement of {old_name:?} was not carried to {new_name:?}: {e}");
+    }
+}
+
+/// [`pool_rename`], saying when the placement could not be recorded.
+#[cfg(feature = "storage_pools")]
+fn try_pool_rename(pool: &StoragePool, old_name: &str, new_name: &str) -> Result<(), String> {
     // Recorded before the copy rather than after it, so that a crash midway
     // leaves the new name pointing at the directory its half-written files are
     // actually in. The other order strands them somewhere nothing looks.
@@ -1451,12 +1473,45 @@ fn pool_rename(pool: &StoragePool, old_name: &str, new_name: &str) {
     // and losing its placement here would have the renamed table resolve to the
     // database directory and open empty.
     if let Some(spec) = pool.spec_of(old_name) {
-        let _ = pool.pin_backend(new_name, &crate::core::storage::TableBackend::parse(&spec));
+        pool.pin_backend(new_name, &crate::core::storage::TableBackend::parse(&spec))?;
     }
+    Ok(())
 }
 
 #[cfg(not(feature = "storage_pools"))]
-fn pool_rename(_pool: &StoragePool, _old_name: &str, _new_name: &str) {}
+fn try_pool_rename(_pool: &StoragePool, _old_name: &str, _new_name: &str) -> Result<(), String> {
+    Ok(())
+}
+
+#[cfg(test)]
+mod table_name_line_tests {
+    use super::*;
+
+    #[test]
+    fn a_name_with_a_control_character_is_known() {
+        for bad in ["a\nb", "a\rb", "tab\there", "nul\0", "escape\u{1b}", "\u{85}"] {
+            assert!(holds_control(bad), "{bad:?}");
+        }
+        for good in ["orders", "Mixed Case", "caf\u{e9}", "a\"b", "a-b"] {
+            assert!(!holds_control(good), "{good:?}");
+        }
+    }
+
+    /// A placement that cannot be written under the new name is an error to
+    /// the rename: kept silent, the table opened empty after a restart.
+    #[cfg(feature = "storage_pools")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_placement_that_cannot_be_recorded_is_said() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::new_named(&dir.path().to_string_lossy(), false, "placementtests").await;
+        db.storage.pin_backend("held", &crate::core::storage::TableBackend::Memory).expect("pin");
+        assert!(try_pool_rename(&db.storage, "held", "held\nelsewhere").is_err());
+        assert_eq!(db.storage.spec_of("held\nelsewhere"), None);
+        assert_eq!(try_pool_rename(&db.storage, "held", "moved"), Ok(()));
+        assert_eq!(db.storage.spec_of("moved"), db.storage.spec_of("held"));
+        assert_eq!(try_pool_rename(&db.storage, "not_placed", "other\nname"), Ok(()), "nothing to record");
+    }
+}
 
 /// Every directory this database writes into, root first.
 #[cfg(feature = "storage_pools")]
@@ -3560,7 +3615,13 @@ impl Database {
         // copy, so every path below — the copy's destination, the cleanup of a
         // failed one, and the recovery sweep after a crash — resolves the new
         // name to the directory its files are actually in.
-        pool_rename(&self.storage, old_name, new_name);
+        // One that cannot be recorded ends the rename here, before a file is
+        // copied: the table would be looked for in the wrong directory after a
+        // restart, and open empty.
+        if let Err(e) = try_pool_rename(&self.storage, old_name, new_name) {
+            self.abandon_copy(old_name, new_name).await;
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, e));
+        }
         discard_orphan_definition(&self.storage, &self.seeds, new_name);
 
         // The instance is retired first so its maintenance stops before the
@@ -4416,6 +4477,9 @@ impl Database {
             }
         }
 
+        // Where the server keeps its files is not a customer's to know.
+        let paths_shown =
+            crate::core::policy_hooks::session_may_use(&self.name, crate::core::policy_hooks::ProcessSurface::StoragePaths);
         let mut directories = pool_table_paths(&self.storage);
         if let Some(root) = self.db_io_pointers.get_location() {
             directories.push(root);
@@ -4429,6 +4493,7 @@ impl Database {
             for file in table_file_names(name) {
                 for candidate in [file.clone(), format!("{}.tmp", file)] {
                     let path = directory.join(&candidate);
+                    let shown = if paths_shown { path.display().to_string() } else { candidate.clone() };
                     // `symlink_metadata`: a dangling link is still a name taken.
                     //
                     // A drop's unlinks reach the disk only with a later
@@ -4448,7 +4513,7 @@ impl Database {
                                  belongs to no table (left by a dropped or failed one?); move \
                                  it aside if it is not needed",
                                 name,
-                                path.display()
+                                shown
                             ));
                         }
                         // Not "absent": a name the filesystem cannot even look up
@@ -4457,7 +4522,7 @@ impl Database {
                             return Some(format!(
                                 "table \"{}\" cannot be checked for leftover files at {}: {}",
                                 name,
-                                path.display(),
+                                shown,
                                 e
                             ));
                         }
@@ -7141,6 +7206,9 @@ pub(crate) struct NativeConnection {
     activity: std::sync::OnceLock<crate::core::cancel::CancelRegistration>,
     /// Who is at the other end, for `client_addr`.
     peer: Option<std::net::SocketAddr>,
+    /// Opened by a gateway for one of its clients, who may hold several: the
+    /// gateway counts its clients, and the shard not these.
+    by_gateway: bool,
 }
 
 impl NativeConnection {
@@ -7358,6 +7426,7 @@ pub(crate) fn gateway_native_connection(
         admission: tokio::sync::OnceCell::new(),
         activity: std::sync::OnceLock::new(),
         peer: None,
+        by_gateway: true,
     });
     (context, connection)
 }
@@ -7408,6 +7477,7 @@ impl DirectEndpoint {
             admission: tokio::sync::OnceCell::new(),
             activity: std::sync::OnceLock::new(),
             peer: None,
+            by_gateway: false,
         });
         NativeDirect { context, connection }
     }
@@ -7494,6 +7564,7 @@ fn open_native_session(
         admission: tokio::sync::OnceCell::new(),
         activity: std::sync::OnceLock::new(),
         peer: connection.peer.socket_addr(),
+        by_gateway: false,
     }
 }
 
@@ -7528,6 +7599,35 @@ fn native_session_in(
         Some(catalog) => session.attach(catalog),
         None => session,
     }
+}
+
+/// Whether the role a native connection runs as may open one in `database`:
+/// its place under its CONNECTION LIMIT, or why not.
+async fn admit_native(
+    context: &NativeContext,
+    database: &Arc<Database>,
+    principal: &rastcp::session::Principal,
+) -> Result<crate::auth::RoleSlot, String> {
+    // Only a password proves a credential here; a listener without
+    // authentication is held to the limit but not to VALID UNTIL.
+    let slot = crate::auth::admit_role_login(
+        database,
+        &principal.user,
+        principal.superuser,
+        context.authentication_required,
+    )
+    .await
+    .map_err(|(_, message)| message)?;
+    let ctx = crate::core::policy_hooks::SessionContext {
+        role: &principal.user,
+        database: &database.name,
+        protocol: "native",
+        superuser: principal.superuser,
+    };
+    crate::core::policy_hooks::tenancy()
+        .admit(&ctx)
+        .map_err(|e| e.trim_start_matches("28000: ").to_string())?;
+    Ok(slot)
 }
 
 /// One request on a connection: a database selection, or a request run in
@@ -7576,32 +7676,29 @@ async fn serve_native_request(
     };
     let admitted = connection
         .admission
-        .get_or_init(|| async {
+        .get_or_try_init(|| async {
             let database = session.database();
-            // Only a password proves a credential here; a listener without
-            // authentication is held to the limit but not to VALID UNTIL.
-            let slot = crate::auth::admit_role_login(
-                database,
-                &principal.user,
-                principal.superuser,
-                context.authentication_required,
-            )
-            .await
-            .map_err(|(_, message)| message)?;
-            let ctx = crate::core::policy_hooks::SessionContext {
-                role: &principal.user,
-                database: &database.name,
-                protocol: "native",
-                superuser: principal.superuser,
-            };
-            crate::core::policy_hooks::tenancy()
-                .admit(&ctx)
-                .map_err(|e| e.trim_start_matches("28000: ").to_string())?;
-            Ok(slot)
+            // The database's own limit on connections (T7), as a pgwire login
+            // is held to it. Not kept as the connection's answer: drivers go
+            // on using one that answered an error, and it is let in once
+            // there is room.
+            if !connection.by_gateway
+                && let Some(catalog) = &context.catalog
+                && let Some(max) = crate::core::policy_hooks::tenancy().limits(&database.name).max_connections
+                && catalog.sessions_of(&database.name) > max as usize
+            {
+                return Err(format!(
+                    "too many connections for database \"{}\" (its limit is {max}) (SQLSTATE 53300)",
+                    database.name
+                ));
+            }
+            Ok(admit_native(&context, database, &principal).await)
         })
         .await;
-    if let Err(message) = admitted {
-        return error_response(message);
+    match admitted {
+        Ok(Ok(_)) => {}
+        Ok(Err(message)) => return error_response(message),
+        Err(message) => return error_response(&message),
     }
     // Everything below reads the database from the context.
     let context = if Arc::ptr_eq(session.database(), &context.database) {
@@ -7974,7 +8071,7 @@ async fn process_native_request_plain(
     info!(
         "Received query from {}: {}",
         principal,
-        crate::core::redact::statement(&query)
+        crate::core::redact::in_database(&context.database.name, || crate::core::redact::statement(&query))
     );
 
     // The operator's deny-list and the features off for this database, as

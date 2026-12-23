@@ -1347,11 +1347,11 @@ mod tests {
         assert_eq!(refused, format!("replication slot \"{name}\" does not exist"));
         assert!(slot(a, name).is_some(), "dropped from another database");
         create_slot_among(true, name, "test_decoding", b, "b", None, None).unwrap();
-        assert!(create_slot_among(true, name, "test_decoding", b, "b", None, None).unwrap_err().contains("already exists"));
+        assert!(create_slot_among(true, name, "test_decoding", b, "b", None, None).err().unwrap().contains("already exists"));
         drop_slot_among(true, b, name).unwrap();
         assert!(slot(a, name).is_some());
         // One owner's server keeps one name for all, as a PostgreSQL cluster.
-        assert!(create_slot(name, "test_decoding", b, "b", None, None).unwrap_err().contains("already exists"));
+        assert!(create_slot(name, "test_decoding", b, "b", None, None).err().unwrap().contains("already exists"));
         drop_slot(b, name).unwrap();
         assert!(slot(a, name).is_none());
     }
