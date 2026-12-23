@@ -25138,7 +25138,7 @@ async fn store_json_inline(
 }
 
 /// `shadow`, and every shadow table that holds a part of its documents.
-fn shadow_tables_under(database: &Database, shadow: &str, depth: usize, found: &mut Vec<String>) {
+pub(crate) fn shadow_tables_under(database: &Database, shadow: &str, depth: usize, found: &mut Vec<String>) {
     use crate::core::rql::json_map;
     if depth > json_map::MAX_NESTING_DEPTH || found.iter().any(|t| t == shadow) {
         return;

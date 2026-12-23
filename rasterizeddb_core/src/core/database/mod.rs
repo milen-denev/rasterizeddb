@@ -3328,16 +3328,27 @@ impl Database {
                     info!("Kept JSON shadow table {}: another table's documents are in it", json.shadow_table);
                     continue;
                 }
-                // A shadow can itself hold JSON columns, so this walks the chain.
-                if let Err(e) =
-                    Box::pin(self.drop_table_to_depth(&json.shadow_table, depth + 1, false)).await
-                {
-                    // The parent is already gone; failing here would report a
-                    // drop that did happen as one that did not.
-                    error!(
-                        "Dropped {} but could not drop its JSON shadow table {}: {}",
-                        table_name, json.shadow_table, e
-                    );
+                // A shadow's own objects and arrays are in shadows of theirs,
+                // which its schema does not list as JSON columns: they are
+                // found by name, while the shadow is still there to read.
+                let mut shadows = Vec::new();
+                crate::core::rql::executor::shadow_tables_under(self, &json.shadow_table, depth + 1, &mut shadows);
+                if shadows.is_empty() {
+                    shadows.push(json.shadow_table.clone());
+                }
+                for (i, shadow) in shadows.iter().enumerate() {
+                    // One dropped with the shadow that holds it is gone.
+                    if i > 0 && !self.has_table(shadow) {
+                        continue;
+                    }
+                    if let Err(e) = Box::pin(self.drop_table_to_depth(shadow, depth + 1, false)).await {
+                        // The parent is already gone; failing here would report a
+                        // drop that did happen as one that did not.
+                        error!(
+                            "Dropped {} but could not drop its JSON shadow table {}: {}",
+                            table_name, shadow, e
+                        );
+                    }
                 }
             }
         } else {

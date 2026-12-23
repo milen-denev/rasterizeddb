@@ -166,6 +166,15 @@ fn a_table_of_row_groups_stores_its_documents_whole() {
     c.ok("DROP TABLE nm");
     assert_eq!(documents(&mut c, "SELECT j FROM nm_old"), [[serde_json::json!({"a": 1})]]);
 
+    // A dropped table takes every shadow table along, those of the objects
+    // and arrays inside its documents too.
+    let shadows = || server.db.table_names().iter().filter(|n| n.starts_with("__json_") && n.contains("_deep_")).count();
+    c.ok("CREATE TABLE deep (id INT, j JSONB)");
+    c.ok("INSERT INTO deep VALUES (1, '{\"a\": {\"b\": {\"c\": 1}}, \"l\": [1, 2]}')");
+    assert!(shadows() > 1);
+    c.ok("DROP TABLE deep");
+    assert_eq!(shadows(), 0);
+
     drop(c);
     let server = server.restart();
     let mut c = server.connect();
