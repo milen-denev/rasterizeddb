@@ -3904,10 +3904,16 @@ impl Session {
         if !matches!(kind, "DELAY" | "TIME") {
             return Err(TsqlError::unsupported("WAITFOR other than DELAY and TIME"));
         }
-        let (text, dated) = match tokens.get(2..) {
-            Some([t]) => match &t.tok {
+        let mut time = tokens.get(2..).unwrap_or_default();
+        while let Some((last, before)) = time.split_last()
+            && last.is_op(";")
+        {
+            time = before;
+        }
+        let (text, dated) = match time {
+            [t] => match &t.tok {
                 Tok::Str(s) => (String::from_utf8_lossy(s).into_owned(), false),
-                Tok::UserVar(_) => match self.evaluate(&tokens[2..], params).await? {
+                Tok::UserVar(_) => match self.evaluate(time, params).await? {
                     Value::Int(_) => {
                         return Err(TsqlError::new(9815, "Waitfor delay and waitfor time cannot be of type int."));
                     }
