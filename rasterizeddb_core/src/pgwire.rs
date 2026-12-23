@@ -9777,7 +9777,11 @@ where
                                 // deferred DROP never reaches the statement
                                 // path's guards (`catalog_guards`).
                                 match Box::pin(catalog_guards(database, state, stream, stmt)).await {
-                                    Ok(true) => return Ok(()),
+                                    // (With the locks of the DDL it ran.)
+                                    Ok(true) => {
+                                        transactional = std::mem::take(&mut state.kept_ddl_locks);
+                                        return Ok(());
+                                    }
                                     Ok(false) => {}
                                     Err(e) => return Err(e),
                                 }

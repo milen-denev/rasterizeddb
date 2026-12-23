@@ -1165,13 +1165,14 @@ where
         }
         None => None,
     };
-    let refusal = match refusal {
-        None if matches!(ddl, ParentDdl::Alter { .. }) => {
-            super::view_statements::column_ddl_refusal(database, stmt, &table, state.current_tx())
-                .await
-                .map(|(code, message)| (code.to_string(), message))
-        }
-        refusal => refusal,
+    // The views that name a column it changes follow it, or refuse it.
+    let mut views = super::view_statements::ColumnChange::Unseen;
+    if refusal.is_none() && matches!(ddl, ParentDdl::Alter { .. }) {
+        views = super::view_statements::column_change(database, stmt, &[table.as_str()], None, state.current_tx()).await;
+    }
+    let refusal = match &views {
+        super::view_statements::ColumnChange::Refused(code, message) => Some((code.to_string(), message.clone())),
+        _ => refusal,
     };
     if let Some((code, message)) = refusal {
         fail_statement(state, stream, &code, &message).await?;
@@ -1184,7 +1185,15 @@ where
             return Ok(true);
         }
     };
-    let result = Box::pin(carry_ddl(database, state, stmt, &ddl, &loaded)).await?;
+    let mut result = match super::view_statements::before_columns_change(database, state, &views).await? {
+        Ok(()) => Box::pin(carry_ddl(database, state, stmt, &ddl, &loaded)).await?,
+        Err(failure) => Err(failure),
+    };
+    if result.is_ok()
+        && let Err(failure) = super::view_statements::after_columns_change(database, state.current_tx(), &views).await
+    {
+        result = Err(failure);
+    }
     finish(database, state, stream, own_block, result, &[]).await?;
     Ok(true)
 }

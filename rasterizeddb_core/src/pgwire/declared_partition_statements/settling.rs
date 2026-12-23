@@ -6,6 +6,7 @@
 //!     SETTLE WHEN (status = 'submitted' AND NOT open OR created_at < now() - INTERVAL '72 hours')
 //! ALTER SETTLING TABLE carts SETTLE WHEN (…)
 //! SETTLE TABLE carts            -- now; the background job does it every pass
+//! UNSETTLE TABLE carts WHERE (id = 7)   -- settled rows back, to be changed
 //! DROP SETTLING TABLE carts
 //! ```
 //!
@@ -13,9 +14,11 @@
 //! are `carts_settled`, a column-only table of the same columns, and
 //! `carts_all`, a view of both. A row for which the rule holds is moved
 //! from `carts` to `carts_settled` by one transaction (the analytics job's
-//! pass, or `SETTLE TABLE`): a snapshot sees it on one side or the other,
+//! pass, or `SETTLE TABLE`, which in a block is part of that block's
+//! transaction): a snapshot sees it on one side or the other,
 //! never both and never neither. A settled row is no longer changed: its
-//! table takes no `UPDATE`.
+//! table takes no `UPDATE`. `UNSETTLE TABLE` brings one back, by an `INSERT`
+//! into `carts`, which fires the triggers of one.
 //!
 //! The rule is any condition over the table's columns. `now()` in it is
 //! the time of the move, the same for every row of one move.
@@ -27,9 +30,15 @@
 //! With replication one node's job settles, the one that is told to
 //! ([`SETTLE_HERE`]); its rows travel as any others.
 //!
+//! A dump carries the rule as an option of the table (`WITH (settle_when =
+//! '…')`, [`carried`]). A restored table is held: its rows stay until its
+//! owner says `SETTLE TABLE` or gives it a rule, for the foreign keys come
+//! last in a dump and need the rows where they are.
+//!
 //! What is not carried to the settled side: keys (a settled row's id may be
-//! given to a new row) and JSON columns (a table with one is refused). A
-//! column added to the table is added to the settled side by the next move.
+//! given to a new row). A table with a `JSON` column is refused; `JSONB` is
+//! taken. An `ALTER TABLE` that adds, renames or drops a column is done to both tables
+//! and to the view of both.
 
 use super::analytics::Own;
 use super::*;
@@ -39,13 +48,23 @@ use super::*;
 pub(crate) const TABLE: &str = "__rdb_settling";
 const TABLE_DDL: &str = "CREATE TABLE __rdb_settling (tbl TEXT PRIMARY KEY, rule TEXT NOT NULL, settled TEXT NOT NULL, whole TEXT NOT NULL)";
 
+/// The rules that came with a dump and wait for the table's owner ([`TABLE`]'s
+/// columns). In a table of their own: nothing that settles rows reads it, a
+/// server of before there were held rules neither.
+const HELD: &str = "__rdb_settling_held";
+const HELD_DDL: &str = "CREATE TABLE __rdb_settling_held (tbl TEXT PRIMARY KEY, rule TEXT NOT NULL, settled TEXT NOT NULL, whole TEXT NOT NULL)";
+
 const USAGE: &str = "CREATE SETTLING TABLE name (columns) SETTLE WHEN (condition); ALTER SETTLING TABLE name SETTLE WHEN (condition); \
-                     SETTLE TABLE name; DROP SETTLING TABLE [IF EXISTS] name";
+                     SETTLE TABLE name; UNSETTLE TABLE name WHERE (condition); DROP SETTLING TABLE [IF EXISTS] name";
 
 pub(crate) enum Statement {
     Create { name: String, body: String, rule: String, if_not_exists: bool },
+    /// A dump's `CREATE TABLE … WITH (settle_when = '…')`: `create` is the
+    /// statement without the options that are read here.
+    Carried { name: String, create: String, rule: String, settled: String, whole: String, if_not_exists: bool },
     Alter { name: String, rule: String },
     Settle { name: String },
+    Unsettle { name: String, condition: String },
     Drop { name: String, if_exists: bool },
 }
 
@@ -57,13 +76,19 @@ fn syntax(message: impl Into<String>) -> Failure {
 pub(crate) fn parse(sql: &str) -> Option<Result<Statement, Failure>> {
     let head = sql.trim_start();
     let first = head.split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or_default().to_ascii_uppercase();
-    if !matches!(first.as_str(), "CREATE" | "ALTER" | "DROP" | "SETTLE") {
+    if !matches!(first.as_str(), "CREATE" | "ALTER" | "DROP" | "SETTLE" | "UNSETTLE") {
         return None;
+    }
+    if first == "CREATE"
+        && crate::core::sql_scan::contains_ignore_ascii_case(sql, b"settle_when")
+        && let Some(carried) = carried(sql)
+    {
+        return Some(carried);
     }
     let (tokens, spans) = lock_set::tokens_spanned(sql);
     let tokens: Vec<_> = tokens.iter().zip(&spans).filter(|(t, _)| **t != Tok::Punct(';')).collect();
     let kw = |i: usize, word: &str| matches!(tokens.get(i), Some((Tok::Word { text, quoted: false }, _)) if text.eq_ignore_ascii_case(word));
-    let settle = first == "SETTLE";
+    let settle = matches!(first.as_str(), "SETTLE" | "UNSETTLE");
     if settle {
         if !kw(1, "TABLE") {
             return None;
@@ -98,15 +123,16 @@ pub(crate) fn parse(sql: &str) -> Option<Result<Statement, Failure>> {
         }
         None
     };
-    // `SETTLE WHEN (condition)` from `i` to the statement's end: the condition.
-    let rule = |i: usize| -> Option<String> {
-        if !(kw(i, "SETTLE") && kw(i + 1, "WHEN") && matches!(tokens.get(i + 2), Some((Tok::Punct('('), _)))) {
+    // `(condition)` from `i` to the statement's end: the condition.
+    let bracketed = |i: usize| -> Option<String> {
+        if !matches!(tokens.get(i), Some((Tok::Punct('('), _))) {
             return None;
         }
-        let close = closing(i + 2).filter(|close| *close + 1 == tokens.len())?;
-        let text = sql[tokens[i + 2].1.end..tokens[close].1.start].trim();
+        let close = closing(i).filter(|close| *close + 1 == tokens.len())?;
+        let text = sql[tokens[i].1.end..tokens[close].1.start].trim();
         (!text.is_empty()).then(|| text.to_string())
     };
+    let rule = |i: usize| if kw(i, "SETTLE") && kw(i + 1, "WHEN") { bracketed(i + 2) } else { None };
     let bad = || Some(Err(syntax(format!("expected {USAGE}"))));
     let mut i = if settle { 2 } else { 3 };
     let mut flag = false;
@@ -132,10 +158,150 @@ pub(crate) fn parse(sql: &str) -> Option<Result<Statement, Failure>> {
             Some(rule) => Statement::Alter { name, rule },
             None => return bad(),
         },
+        "UNSETTLE" => match bracketed(i + 1).filter(|_| kw(i, "WHERE")).and_then(|text| condition(&text)) {
+            Some(condition) => Statement::Unsettle { name, condition },
+            None => return bad(),
+        },
         _ if i != tokens.len() => return bad(),
         "DROP" => Statement::Drop { name, if_exists: flag },
         _ => Statement::Settle { name },
     }))
+}
+
+/// A `CREATE TABLE name (columns) … WITH (settle_when = 'rule')`, as a dump
+/// holds a settling table: its rule, and the names of what is beside it
+/// where they are not the ones it is made with (`settled_table`,
+/// `whole_view`). `None` for any other statement: a partitioned table or one
+/// made of a query takes no rule, and its parser refuses the option.
+fn carried(sql: &str) -> Option<Result<Statement, Failure>> {
+    let (tokens, spans) = lock_set::tokens_spanned(sql);
+    let kw = |i: usize, word: &str| tokens.get(i).is_some_and(|t| lock_set::is_kw(t, word));
+    let punct = |i: usize, c: char| tokens.get(i) == Some(&Tok::Punct(c));
+    let word = |i: usize| match tokens.get(i) {
+        Some(Tok::Word { text, quoted: true }) => Some(lock_set::word_text(text, true)),
+        Some(Tok::Word { text, quoted: false }) => Some(text.to_ascii_lowercase()),
+        _ => None,
+    };
+    if !(kw(0, "CREATE") && kw(1, "TABLE")) {
+        return None;
+    }
+    let if_not_exists = kw(2, "IF") && kw(3, "NOT") && kw(4, "EXISTS");
+    let mut i = if if_not_exists { 5 } else { 2 };
+    let mut name = word(i)?;
+    i += 1;
+    if punct(i, '.') {
+        name = word(i + 1)?;
+        i += 2;
+    }
+    if !punct(i, '(') {
+        return None;
+    }
+    // The group of the options, the first `WITH (` past the column list.
+    let mut depth = 0usize;
+    let mut with = None;
+    let mut group = None;
+    for at in i..tokens.len() {
+        match tokens[at] {
+            Tok::Punct('(') => {
+                if depth == 0 && at > i && with.is_none() && kw(at - 1, "WITH") {
+                    with = Some(at);
+                }
+                depth += 1;
+            }
+            Tok::Punct(')') => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0
+                    && group.is_none()
+                    && let Some(open) = with
+                {
+                    group = Some((open, at));
+                }
+            }
+            _ if depth == 0 && (kw(at, "PARTITION") || kw(at, "AS")) => return None,
+            _ => {}
+        }
+    }
+    let (open, close) = group?;
+    let mut options: Vec<std::ops::Range<usize>> = Vec::new();
+    let mut from = open + 1;
+    for at in open + 1..=close {
+        match tokens[at] {
+            Tok::Punct('(') => depth += 1,
+            Tok::Punct(')') if at < close => depth -= 1,
+            Tok::Punct(',') if depth == 0 => {
+                options.push(from..at);
+                from = at + 1;
+            }
+            _ => {}
+        }
+    }
+    options.push(from..close);
+    let mut kept = Vec::new();
+    let mut given: [Option<String>; 3] = [None, None, None];
+    for option in options {
+        if option.is_empty() {
+            return Some(Err(syntax("syntax error: an empty parameter")));
+        }
+        let text = |from: usize| &sql[spans[from].start..spans[option.end - 1].end];
+        let named = word(option.start).unwrap_or_default();
+        let Some(which) = ["settle_when", "settled_table", "whole_view"].iter().position(|n| *n == named) else {
+            kept.push(text(option.start));
+            continue;
+        };
+        let value = match punct(option.start + 1, '=') && option.end == option.start + 3 {
+            true => word(option.start + 2).or_else(|| string(text(option.start + 2))),
+            false => None,
+        };
+        let Some(value) = value.filter(|v| !v.trim().is_empty()) else {
+            return Some(Err(refuse("22023", format!("invalid value for \"{named}\""))));
+        };
+        if given[which].replace(value).is_some() {
+            return Some(Err(refuse("22023", format!("parameter \"{named}\" specified more than once"))));
+        }
+    }
+    let [rule, settled, whole] = given;
+    let rule = match condition(&rule?) {
+        Some(rule) => rule,
+        None => return Some(Err(refuse("22023", "invalid value for \"settle_when\": it is not one condition"))),
+    };
+    let settled = settled.unwrap_or_else(|| format!("{name}_settled"));
+    let whole = whole.unwrap_or_else(|| format!("{name}_all"));
+    if [settled.as_str(), whole.as_str()].contains(&name.as_str()) || settled == whole {
+        return Some(Err(refuse("22023", "a settling table, its \"settled_table\" and its \"whole_view\" are three relations")));
+    }
+    let mut create = sql[..spans[open - 1].start].trim_end().to_string();
+    if !kept.is_empty() {
+        create.push_str(&format!(" WITH ({})", kept.join(", ")));
+    }
+    create.push_str(&sql[spans[close].end..]);
+    Some(Ok(Statement::Carried { name, create, rule, settled, whole, if_not_exists }))
+}
+
+/// The text of a string constant, however it is quoted.
+fn string(text: &str) -> Option<String> {
+    use crate::core::value_codec::{unescape_e_string, unquote_sql};
+    match text.as_bytes().first()? {
+        b'\'' if text.len() >= 2 && text.ends_with('\'') => Some(unquote_sql(text).into_owned()),
+        b'E' | b'e' if text.len() >= 3 && text.ends_with('\'') => unescape_e_string(&text[2..text.len() - 1]).ok(),
+        b'$' => {
+            let tag = text[1..].find('$')? + 2;
+            Some(text.get(tag..text.len().checked_sub(tag)?)?.to_string())
+        }
+        _ => None,
+    }
+}
+
+/// `text` as the condition of a rule, without its comments; `None` when it
+/// is more or less than what stands between two brackets.
+fn condition(text: &str) -> Option<String> {
+    let text = crate::core::rql::lexer_s1::strip_sql_comments(text);
+    if lock_set::tokens_spanned(&text).0.contains(&Tok::Punct(';')) {
+        return None;
+    }
+    match parse(&format!("ALTER SETTLING TABLE t SETTLE WHEN ({text})")) {
+        Some(Ok(Statement::Alter { rule, .. })) => Some(rule),
+        _ => None,
+    }
 }
 
 pub(in crate::pgwire) async fn statement<S>(database: &Arc<Database>, state: &mut SessionState, stream: &mut S, stmt: &str) -> io::Result<Option<()>>
@@ -143,8 +309,9 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let Some(parsed) = parse(stmt) else {
-        return match alter_refusal(database, state, stmt).await {
-            Some((code, message)) => fail_statement(state, stream, &code, &message).await.map(Some),
+        return match altered(database, state, stmt).await? {
+            Some(Ok(())) => send_command_complete(stream, "ALTER TABLE").await.map(Some),
+            Some(Err((code, message))) => fail_statement(state, stream, &code, &message).await.map(Some),
             None => Ok(None),
         };
     };
@@ -175,12 +342,18 @@ fn work<'a>(
         if state.role_rights() {
             let probe = match &statement {
                 Statement::Create { name, body, .. } => format!("CREATE TABLE {} {body}", quote_ident(name)),
+                Statement::Carried { create, .. } => create.clone(),
                 Statement::Alter { name, .. } | Statement::Drop { name, .. } => format!("DROP TABLE {}", quote_ident(name)),
                 Statement::Settle { name } => format!("DELETE FROM {}", quote_ident(name)),
+                // (Of the settled side it is asked with its name: `unsettle`.)
+                Statement::Unsettle { name, .. } => format!("INSERT INTO {} DEFAULT VALUES", quote_ident(name)),
             };
             let known = match &statement {
-                Statement::Create { .. } => true,
-                Statement::Alter { name, .. } | Statement::Drop { name, .. } | Statement::Settle { name } => database.has_table(name),
+                Statement::Create { .. } | Statement::Carried { .. } => true,
+                Statement::Alter { name, .. }
+                | Statement::Drop { name, .. }
+                | Statement::Settle { name }
+                | Statement::Unsettle { name, .. } => database.has_table(name),
             };
             if known && let Some((code, message)) = privilege_statements::check(database, state, &probe).await {
                 return Ok(Err((code.to_string(), message)));
@@ -195,19 +368,24 @@ fn work<'a>(
             }
         }
         if let Statement::Settle { name } = &statement {
-            if state.transaction.is_some() {
-                return Ok(Err(refuse("25001", "SETTLE TABLE cannot run inside a transaction block: the move is a transaction of its own")));
-            }
-            return Ok(match entry(database, name, None).await {
-                Ok(Some(_)) => move_rows(database, name).await.map(|moved| {
-                    if let Some(staying) = moved.staying {
-                        crate::core::notice::push("NOTICE", "00000", staying);
-                    }
-                    format!("SETTLE {}", moved.rows)
-                }),
-                Ok(None) => Err(not_settling(name)),
-                Err(e) => Err(e),
-            });
+            // In a block it is a statement of that block: it sees what the
+            // block did, and is undone with it.
+            let held = match entry(database, name, state.current_tx()).await {
+                Ok(found) => found.is_some_and(|found| found.held),
+                Err(failure) => return Ok(Err(failure)),
+            };
+            let moved = match state.transaction.is_some() {
+                _ if held => settle_held(database, state, name).await?,
+                true => move_rows(database, name, &mut Runner::Block(&mut *state)).await,
+                false => settle(database, name).await,
+            };
+            return Ok(moved.and_then(|moved| {
+                let moved = moved.ok_or_else(|| not_settling(name))?;
+                if let Some(staying) = moved.staying {
+                    crate::core::notice::push("NOTICE", "00000", staying);
+                }
+                Ok(format!("SETTLE {}", moved.rows))
+            }));
         }
         let own_block = match begin_own(database, state).await? {
             Ok(own) => own,
@@ -215,8 +393,13 @@ fn work<'a>(
         };
         let mut result = match statement {
             Statement::Create { name, body, rule, if_not_exists } => create(database, state, &name, &body, &rule, if_not_exists).await?,
+            Statement::Carried { name, create, rule, settled, whole, if_not_exists } => {
+                let found = Entry { rule, settled, whole, held: true };
+                carry(database, state, &name, &create, &found, if_not_exists).await?
+            }
             Statement::Alter { name, rule } => alter(database, state, &name, &rule).await?,
             Statement::Drop { name, if_exists } => drop_table(database, state, &name, if_exists).await?,
+            Statement::Unsettle { name, condition } => unsettle(database, state, &name, &condition).await.map(|n| format!("UNSETTLE {n}")),
             Statement::Settle { .. } => Ok("SETTLE 0".to_string()),
         };
         if own_block {
@@ -250,52 +433,235 @@ struct Entry {
     rule: String,
     settled: String,
     whole: String,
+    /// It came with a dump, and nothing settles until the table's owner says
+    /// so ([`HELD`]).
+    held: bool,
+}
+
+impl Entry {
+    /// The catalogue table it is a row of.
+    fn table(&self) -> &'static str {
+        if self.held { HELD } else { TABLE }
+    }
+
+    /// Stores it as the one of settling table `name`.
+    async fn store(&self, database: &Arc<Database>, name: &str, tx: TxId) -> Result<(), Failure> {
+        let table = self.table();
+        if !database.has_table(table) {
+            // A statement of its own: an empty table outliving a rolled-back
+            // block holds nothing.
+            dp::run(database, if self.held { HELD_DDL } else { TABLE_DDL }, None).await.map_err(engine)?;
+        }
+        let quote = crate::auth::quote;
+        let (rule, settled, whole) = (quote(&self.rule), quote(&self.settled), quote(&self.whole));
+        let row = format!("INSERT INTO {table} (tbl, rule, settled, whole) VALUES ({}, {rule}, {settled}, {whole})", quote(name));
+        dp::run(database, &row, Some(tx)).await.map(|_| ()).map_err(engine)
+    }
+}
+
+/// Every settling table with its entry, by name.
+async fn entries(database: &Arc<Database>, tx: Option<TxId>) -> Result<Vec<(String, Entry)>, String> {
+    let mut out = Vec::new();
+    for (table, held) in [(TABLE, false), (HELD, true)] {
+        if !database.has_table(table) {
+            continue;
+        }
+        for row in dp::rows(database, &format!("SELECT tbl, rule, settled, whole FROM {table}"), tx).await? {
+            if let Ok([name, rule, settled, whole]) = <[String; 4]>::try_from(row) {
+                out.push((name, Entry { rule, settled, whole, held }));
+            }
+        }
+    }
+    out.sort_by(|(a, _), (b, _)| a.cmp(b));
+    Ok(out)
 }
 
 async fn entry(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<Option<Entry>, Failure> {
-    if !database.has_table(TABLE) {
-        return Ok(None);
+    for (table, held) in [(TABLE, false), (HELD, true)] {
+        if !database.has_table(table) {
+            continue;
+        }
+        let sql = format!("SELECT rule, settled, whole FROM {table} WHERE tbl = {}", crate::auth::quote(name));
+        let mut rows = dp::rows(database, &sql, tx).await.map_err(engine)?;
+        if let Some(Ok([rule, settled, whole])) = rows.pop().map(<[String; 3]>::try_from) {
+            return Ok(Some(Entry { rule, settled, whole, held }));
+        }
     }
-    let sql = format!("SELECT rule, settled, whole FROM {TABLE} WHERE tbl = {}", crate::auth::quote(name));
-    let mut rows = dp::rows(database, &sql, tx).await.map_err(engine)?;
-    Ok(rows.pop().and_then(|row| {
-        let mut row = row.into_iter();
-        Some(Entry { rule: row.next()?, settled: row.next()?, whole: row.next()? })
-    }))
+    Ok(None)
 }
 
-/// The columns of `name` as a table of its own declares them, and their
-/// names alone.
-fn columns_of(database: &Database, name: &str) -> Result<(Vec<String>, Vec<String>), Failure> {
+/// [`entry`] for an `ALTER TABLE`: none of a table that was restored without
+/// its settled side, which is altered as any other.
+async fn sided(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result<Option<Entry>, Failure> {
+    Ok(entry(database, name, tx).await?.filter(|found| !found.held || database.has_table(&found.settled)))
+}
+
+/// `name` as the settling tables' catalogue has it in `column`. A table made
+/// as "Carts" is kept so, and is found by any spelling: looked up in small
+/// letters, its ALTER changed one side alone. In small letters when it is not
+/// there.
+async fn as_stored(database: &Arc<Database>, column: &str, name: &str, tx: Option<TxId>) -> String {
+    let mut other_case = None;
+    for table in [TABLE, HELD] {
+        if !database.has_table(table) {
+            continue;
+        }
+        for stored in dp::rows(database, &format!("SELECT {column} FROM {table}"), tx).await.unwrap_or_default().into_iter().flatten() {
+            if stored == name {
+                return stored;
+            }
+            if stored.eq_ignore_ascii_case(name) {
+                other_case = Some(stored);
+            }
+        }
+    }
+    other_case.unwrap_or_else(|| name.to_ascii_lowercase())
+}
+
+/// The settling table whose settled rows `name` holds, if it holds any's.
+async fn settled_of(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Option<String> {
+    let name = &as_stored(database, "settled", name, tx).await;
+    for table in [TABLE, HELD] {
+        if !database.has_table(table) {
+            continue;
+        }
+        let sql = format!("SELECT tbl FROM {table} WHERE settled = {}", crate::auth::quote(name));
+        if let Some(row) = dp::rows(database, &sql, tx).await.ok()?.pop() {
+            return row.into_iter().next();
+        }
+    }
+    None
+}
+
+/// Whether `name` is a settling table or the table beside one, whose
+/// columns are not altered as another table's are.
+pub(in crate::pgwire) async fn is_one(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> bool {
+    if !database.has_table(TABLE) && !database.has_table(HELD) {
+        return false;
+    }
+    let name = as_stored(database, "tbl", name, tx).await;
+    matches!(sided(database, &name, tx).await, Ok(Some(_))) || settled_of(database, &name, tx).await.is_some()
+}
+
+/// The columns of a table, in order.
+struct Columns {
+    /// As a table of its own declares them.
+    declared: Vec<String>,
+    /// Their names, quoted and as they are.
+    names: Vec<String>,
+    plain: Vec<String>,
+    /// Their types, without a length or a precision.
+    types: Vec<&'static str>,
+}
+
+fn columns_of(database: &Database, name: &str) -> Result<Columns, Failure> {
     let Some(view) = database.schema_view(name) else {
         return Err(refuse("42P01", format!("relation \"{name}\" does not exist")));
     };
     let schema = view.schema().clone();
     drop(view);
-    let mut declared = Vec::new();
-    let mut names = Vec::new();
+    let mut columns = Columns { declared: Vec::new(), names: Vec::new(), plain: Vec::new(), types: Vec::new() };
     for f in visible_fields(&schema) {
         let ty = crate::core::introspect::declared_type(&f, &schema);
-        if ty.to_ascii_uppercase().starts_with("JSON") {
-            return Err(refuse(
-                "0A000",
-                format!("column \"{}\" of \"{name}\" is {ty}: a settling table has no JSON column, for its settled rows are kept in columns", f.name),
-            ));
+        // A `json` value is text the view of both cannot look into, and one
+        // that `json_shadow_tables` took apart is rows of another table.
+        let refused = if schema.json_columns.iter().any(|c| !c.is_deleted && c.column.eq_ignore_ascii_case(&f.name)) {
+            Some("is JSON kept in a table of its own (json_shadow_tables)")
+        } else if ty.eq_ignore_ascii_case("JSON") {
+            Some("is JSON")
+        } else {
+            None
+        };
+        if let Some(refused) = refused {
+            return Err(refuse("0A000", format!("column \"{}\" of \"{name}\" {refused}: a settling table takes JSONB columns, not JSON", f.name)));
         }
-        declared.push(format!("{} {ty}", quote_ident(&f.name)));
-        names.push(quote_ident(&f.name));
+        columns.declared.push(format!("{} {ty}", quote_ident(&f.name)));
+        columns.names.push(quote_ident(&f.name));
+        columns.types.push(crate::core::introspect::sql_type_name(&f.literal_type()));
+        columns.plain.push(f.name);
     }
-    Ok((declared, names))
+    Ok(columns)
+}
+
+/// The query of the view of both.
+fn both(name: &str, settled: &str, names: &[String]) -> String {
+    let names = names.join(", ");
+    format!("SELECT {names} FROM {} UNION ALL SELECT {names} FROM {}", quote_ident(name), quote_ident(settled))
 }
 
 fn view_of(name: &str, settled: &str, whole: &str, names: &[String]) -> String {
-    let names = names.join(", ");
-    format!(
-        "CREATE VIEW {} AS SELECT {names} FROM {} UNION ALL SELECT {names} FROM {}",
-        quote_ident(whole),
-        quote_ident(name),
-        quote_ident(settled)
-    )
+    format!("CREATE VIEW {} AS {}", quote_ident(whole), both(name, settled, names))
+}
+
+/// The session the statements of a move, or of what goes with it, are run by.
+enum Runner<'a> {
+    /// One of the engine's own.
+    Own(&'a mut Own),
+    /// The one that asked, in the transaction it has open.
+    Block(&'a mut SessionState),
+}
+
+impl Runner<'_> {
+    fn state(&mut self) -> &mut SessionState {
+        match self {
+            Runner::Own(own) => &mut own.state,
+            Runner::Block(state) => state,
+        }
+    }
+
+    /// Runs `sql`, the engine's own text.
+    fn run<'s>(&'s mut self, database: &'s Arc<Database>, sql: &'s str) -> analytics::Boxed<'s, Result<(), Failure>> {
+        match self {
+            Runner::Own(own) => own.run(sql),
+            Runner::Block(state) => Box::pin(async move {
+                let ddl = ["ALTER", "CREATE", "DROP"].iter().any(|w| crate::core::sql_scan::starts_with_keyword(sql.trim_start(), w));
+                let was = std::mem::replace(&mut state.partition_internal, true);
+                let ran = if ddl { run_internal_ddl(database, state, sql).await } else { run_internal(database, state, sql).await };
+                state.partition_internal = was;
+                in_block(state, ran)
+            }),
+        }
+    }
+
+    /// [`Runner::run`] for an `INSERT` or a `DELETE` of a move: as `who`, for
+    /// it fires the triggers of either side, whose bodies are a client's.
+    async fn write_as(&mut self, database: &Arc<Database>, who: &Principal, sql: &str) -> Result<(), Failure> {
+        let before = std::mem::replace(&mut self.state().principal, who.clone());
+        let ran = match self {
+            Runner::Own(own) => {
+                own.state.system_catalog = false;
+                let ran = own.run(sql).await;
+                own.state.system_catalog = true;
+                ran
+            }
+            Runner::Block(state) => {
+                let was = std::mem::replace(&mut state.partition_internal, true);
+                state.names_resolved = true;
+                let ran = crate::pgwire::view_statements::run_as_caller(database, state, sql).await;
+                state.names_resolved = false;
+                state.partition_internal = was;
+                in_block(state, ran)
+            }
+        };
+        self.state().principal = before;
+        ran
+    }
+}
+
+/// How a statement run in the block of `state` went. Its own SQLSTATE where
+/// it has one: a client retries on some.
+fn in_block(state: &mut SessionState, ran: io::Result<Result<String, String>>) -> Result<(), Failure> {
+    match ran {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(message)) => {
+            let code = state.statement_sqlstate.take().filter(|c| state.statement_failed && c != "XX000");
+            Err(match code {
+                Some(code) => (code, message),
+                None => engine(message),
+            })
+        }
+        Err(e) => Err(engine(e.to_string())),
+    }
 }
 
 /// The rule, checked against the table it is over: one the table cannot
@@ -341,7 +707,7 @@ async fn create(
     let make = format!("CREATE TABLE {} {body}", quote_ident(name));
     // (Its rows go into row groups, which hold a JSON column whole or not at all.)
     tri!(crate::core::rql::json_map::storing_whole(true, run_plain(database, state, &make, true)).await?);
-    let (declared, names) = tri!(columns_of(database, name));
+    let Columns { declared, names, .. } = tri!(columns_of(database, name));
     tri!(check_rule(database, state, name, rule).await?);
     let make = format!("CREATE TABLE {} ({}) USING column_only", quote_ident(&settled), declared.join(", "));
     tri!(run_plain(database, state, &make, true).await?);
@@ -352,22 +718,134 @@ async fn create(
         privilege_statements::record_owner(database, state, made).await;
     }
     tri!(run_plain(database, state, &view_of(name, &settled, &whole, &names), true).await?);
-    if !database.has_table(TABLE) {
-        // A statement of its own: an empty table outliving a rolled-back
-        // block holds nothing.
-        tri!(dp::run(database, TABLE_DDL, None).await.map_err(engine));
-    }
-    let quote = crate::auth::quote;
-    let row = format!("INSERT INTO {TABLE} (tbl, rule, settled, whole) VALUES ({}, {}, {}, {})", quote(name), quote(rule), quote(&settled), quote(&whole));
-    tri!(dp::run(database, &row, Some(tx)).await.map_err(engine));
-    privilege_statements::record_owner(database, state, &whole).await;
+    let found = Entry { rule: rule.to_string(), settled, whole, held: false };
+    tri!(found.store(database, name, tx).await);
+    privilege_statements::record_owner(database, state, &found.whole).await;
     Ok(Ok("CREATE TABLE".to_string()))
+}
+
+/// Makes the table a dump had with a rule, and keeps the rule for its owner:
+/// neither what the rule names nor what is beside the table need be there
+/// yet.
+async fn carry(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    name: &str,
+    create: &str,
+    found: &Entry,
+    if_not_exists: bool,
+) -> io::Result<Result<String, Failure>> {
+    let Some(tx) = state.current_tx() else { return Ok(Err(engine("no transaction to make the table in".to_string()))) };
+    if database.has_table(name) {
+        return Ok(if if_not_exists {
+            crate::core::notice::push("NOTICE", "42P07", format!("relation \"{name}\" already exists, skipping"));
+            Ok("CREATE TABLE".to_string())
+        } else {
+            Err(refuse("42P07", format!("relation \"{name}\" already exists")))
+        });
+    }
+    tri!(crate::core::rql::json_map::storing_whole(true, run_plain(database, state, create, true)).await?);
+    privilege_statements::record_owner(database, state, name).await;
+    tri!(found.store(database, name, tx).await);
+    crate::core::notice::push(
+        "WARNING",
+        "01000",
+        format!("settling table \"{name}\" is held: none of its rows settles until its owner runs SETTLE TABLE {}", quote_ident(name)),
+    );
+    Ok(Ok("CREATE TABLE".to_string()))
+}
+
+/// Refuses a session that does not own what a held entry says is beside its
+/// table: an option of a `CREATE TABLE` names it, and may name another
+/// role's.
+async fn owns_beside(database: &Arc<Database>, state: &SessionState, found: &Entry) -> Result<(), Failure> {
+    if !found.held || !state.role_rights() {
+        return Ok(());
+    }
+    if database.has_table(&found.settled)
+        && let Some((code, message)) = privilege_statements::check(database, state, &format!("DROP TABLE {}", quote_ident(&found.settled))).await
+    {
+        return Err(refuse(code, message));
+    }
+    match privilege_statements::require_view_owner(database, state, std::slice::from_ref(&found.whole)).await {
+        Some((code, message)) => Err(refuse(code, message)),
+        None => Ok(()),
+    }
+}
+
+/// Lets the rows of `name`, held since a restore, settle by `rule` from now
+/// on: what was not looked at when the dump was read is looked at here.
+async fn release(database: &Arc<Database>, state: &mut SessionState, name: &str, found: Entry, rule: &str) -> io::Result<Result<(), Failure>> {
+    let Some(tx) = state.current_tx() else { return Ok(Err(engine("no transaction to change the table in".to_string()))) };
+    if state.role_rights()
+        && let Some((code, message)) = privilege_statements::check(database, state, &format!("DROP TABLE {}", quote_ident(name))).await
+    {
+        return Ok(Err(refuse(code, message)));
+    }
+    tri!(owns_beside(database, state, &found).await);
+    let view = tri!(crate::core::rql::views::lookup(database, &found.whole, Some(tx)).await.map_err(engine));
+    for (missing, what) in [(!database.has_table(&found.settled), &found.settled), (view.is_none(), &found.whole)] {
+        if missing {
+            return Ok(Err(refuse(
+                "55000",
+                format!("settling table \"{name}\" is held: \"{what}\", which is beside it, was not restored"),
+            )));
+        }
+    }
+    tri!(check_rule(database, state, name, rule).await?);
+    let sql = format!("DELETE FROM {HELD} WHERE tbl = {}", crate::auth::quote(name));
+    tri!(dp::run(database, &sql, Some(tx)).await.map_err(engine));
+    let found = Entry { rule: rule.to_string(), held: false, ..found };
+    Ok(found.store(database, name, tx).await)
+}
+
+/// `SETTLE TABLE` of a held table: it is held no longer, and its rows are
+/// moved, or neither.
+async fn settle_held(database: &Arc<Database>, state: &mut SessionState, name: &str) -> io::Result<Result<Option<Moved>, Failure>> {
+    let own_block = tri!(begin_own(database, state).await?);
+    let mut result = release_and_move(database, state, name).await?;
+    if own_block {
+        // The locks it kept go with the block.
+        state.kept_ddl_locks = false;
+        let ended = Box::pin(end_own_block(database, state, result.is_ok())).await;
+        if result.is_ok()
+            && let Err((code, message)) = ended
+        {
+            result = Err(refuse(code, message));
+        }
+    }
+    Ok(result)
+}
+
+async fn release_and_move(database: &Arc<Database>, state: &mut SessionState, name: &str) -> io::Result<Result<Option<Moved>, Failure>> {
+    let Some(tx) = state.current_tx() else { return Ok(Err(engine("no transaction to move rows in".to_string()))) };
+    let Some(found) = tri!(entry(database, name, Some(tx)).await) else { return Ok(Ok(None)) };
+    if found.held {
+        // The rule is asked as a superuser from now on, whoever wrote it: the
+        // table's owner may have, in the text of the CREATE TABLE.
+        let rule = found.rule.clone();
+        if (policy_paths::holds_a_query(&rule) || policy_paths::calls_a_routine(database, &rule).await)
+            && !tri!(writer(database, name, tx).await).superuser
+        {
+            return Ok(Err(refuse(
+                "0A000",
+                format!(
+                    "settling table \"{name}\" is held: its rule has a query or a CREATE FUNCTION function in it, and its owner is no \
+                     superuser; a superuser may give it the rule with ALTER SETTLING TABLE"
+                ),
+            )));
+        }
+        tri!(release(database, state, name, found, &rule).await?);
+    }
+    Ok(move_rows(database, name, &mut Runner::Block(state)).await)
 }
 
 async fn alter(database: &Arc<Database>, state: &mut SessionState, name: &str, rule: &str) -> io::Result<Result<String, Failure>> {
     let Some(tx) = state.current_tx() else { return Ok(Err(engine("no transaction to change the table in".to_string()))) };
-    if tri!(entry(database, name, Some(tx)).await).is_none() {
-        return Ok(Err(not_settling(name)));
+    let Some(found) = tri!(entry(database, name, Some(tx)).await) else { return Ok(Err(not_settling(name))) };
+    if found.held {
+        tri!(release(database, state, name, found, rule).await?);
+        return Ok(Ok("ALTER TABLE".to_string()));
     }
     tri!(check_rule(database, state, name, rule).await?);
     let quote = crate::auth::quote;
@@ -386,10 +864,11 @@ async fn drop_table(database: &Arc<Database>, state: &mut SessionState, name: &s
             Err(not_settling(name))
         });
     };
+    tri!(owns_beside(database, state, &found).await);
     tri!(run_plain(database, state, &format!("DROP VIEW IF EXISTS {}", quote_ident(&found.whole)), true).await?);
     tri!(run_plain(database, state, &format!("DROP TABLE IF EXISTS {}", quote_ident(&found.settled)), true).await?);
     tri!(run_plain(database, state, &format!("DROP TABLE IF EXISTS {}", quote_ident(name)), true).await?);
-    let sql = format!("DELETE FROM {TABLE} WHERE tbl = {}", crate::auth::quote(name));
+    let sql = format!("DELETE FROM {} WHERE tbl = {}", found.table(), crate::auth::quote(name));
     tri!(dp::run(database, &sql, Some(tx)).await.map_err(engine));
     // Their owner, grants and policies go with them (`catalog_guards` does
     // it for a client's own `DROP TABLE`): a table made later under one of
@@ -404,44 +883,207 @@ async fn drop_table(database: &Arc<Database>, state: &mut SessionState, name: &s
     Ok(Ok("DROP TABLE".to_string()))
 }
 
-/// Why `stmt` may not run: an `ALTER TABLE` of a settling table that its
-/// settled side does not follow. A move adds a column there and does nothing
-/// else: over a renamed column, a dropped or a retyped one, or a new one with
-/// a value of its own, the settled rows read NULL.
-async fn alter_refusal(database: &Arc<Database>, state: &SessionState, stmt: &str) -> Option<Failure> {
-    use crate::core::db_type::DbType;
-    use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
-    use crate::core::rql::views::TableDdl;
-    if !crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "ALTER") || !database.has_table(TABLE) {
-        return None;
-    }
-    let Some(TableDdl::Alter { name, rename_to: None }) = crate::core::rql::views::table_ddl(stmt) else { return None };
-    let name = name.to_ascii_lowercase();
-    let text = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
-    let actions = parse_alter_table_actions(&crate::core::sql_scan::fold_core_statement(&text)).ok()?;
-    let found = entry(database, &name, state.current_tx()).await.ok()??;
-    // (Whoever may not change the table is told that.)
-    if state.role_rights() && privilege_statements::check(database, state, stmt).await.is_some() {
-        return None;
-    }
-    let what = actions.iter().find_map(|a| match &a.action {
-        AlterAction::RenameColumn { .. } => Some("RENAME COLUMN"),
-        AlterAction::DropColumn { .. } => Some("DROP COLUMN"),
-        AlterAction::AlterColumn { detail, .. } if detail.trim_start().get(..4).is_some_and(|d| d.eq_ignore_ascii_case("TYPE")) => {
-            Some("ALTER COLUMN TYPE")
+/// Whether an `ALTER COLUMN` with this detail gives the column another type.
+fn retypes(detail: &str) -> bool {
+    let detail = detail.trim_start();
+    let starts = |word: &str| crate::core::sql_scan::starts_with_keyword(detail, word);
+    starts("TYPE") || starts("SET") && crate::core::sql_scan::starts_with_keyword(detail[3..].trim_start(), "DATA")
+}
+
+/// Whether column `column` has one type in `name` and another in `settled`.
+fn apart(database: &Database, name: &str, settled: &str, column: &str) -> bool {
+    let of = |table: &str| {
+        let columns = columns_of(database, table).ok()?;
+        let at = columns.plain.iter().position(|c| c.eq_ignore_ascii_case(column))?;
+        Some(columns.types[at])
+    };
+    matches!((of(name), of(settled)), (Some(one), Some(other)) if one != other)
+}
+
+/// An `ALTER TABLE` of a settling table: done to the settled rows' table and
+/// to the view of both too, all of it or none. Over a column one of them did
+/// not follow, the settled rows read NULL. `None` for a statement that does
+/// not concern them.
+fn altered<'a>(database: &'a Arc<Database>, state: &'a mut SessionState, stmt: &'a str) -> analytics::Boxed<'a, io::Result<Option<Result<(), Failure>>>> {
+    Box::pin(async move {
+        use crate::core::rql::lexer_alter::{AlterAction, parse_alter_table_actions};
+        use crate::core::rql::views::TableDdl;
+        if !crate::core::sql_scan::starts_with_keyword(stmt.trim_start(), "ALTER")
+            || !(database.has_table(TABLE) || database.has_table(HELD))
+        {
+            return Ok(None);
         }
+        let Some(TableDdl::Alter { name, rename_to: None }) = crate::core::rql::views::table_ddl(stmt) else { return Ok(None) };
+        let name = as_stored(database, "tbl", &name, state.current_tx()).await;
+        let text = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
+        let Ok(actions) = parse_alter_table_actions(&crate::core::sql_scan::fold_core_statement(&text)) else { return Ok(None) };
+        let actions: Vec<AlterAction> = actions.into_iter().map(|a| a.action).collect();
+        let Ok(found) = sided(database, &name, state.current_tx()).await else { return Ok(None) };
+        // (Whoever may not change the table is told that.)
+        if state.role_rights() && privilege_statements::check(database, state, stmt).await.is_some() {
+            return Ok(None);
+        }
+        let of_columns = |a: &AlterAction| {
+            matches!(a, AlterAction::RenameColumn { .. } | AlterAction::DropColumn { .. } | AlterAction::AddColumn { .. })
+                || matches!(a, AlterAction::AlterColumn { detail, .. } if retypes(detail))
+        };
+        if !actions.iter().any(of_columns) {
+            return Ok(None);
+        }
+        let Some(found) = found else {
+            // The table beside one: what its columns are is said by the first.
+            return Ok(settled_of(database, &name, state.current_tx()).await.map(|of| {
+                Err(refuse(
+                    "0A000",
+                    format!("\"{name}\" holds the settled rows of \"{of}\", and its columns follow that table's: ALTER TABLE {} instead", quote_ident(&of)),
+                ))
+            }));
+        };
+        if let Err(failure) = owns_beside(database, state, &found).await {
+            return Ok(Some(Err(failure)));
+        }
+        if let Some(what) = actions.iter().find_map(|a| unfollowed(database, &name, &found.settled, a)) {
+            return Ok(Some(Err(refuse(
+                "0A000",
+                format!("{what} on settling table \"{name}\" is not supported yet: its settled rows, in \"{}\", would not follow it", found.settled),
+            ))));
+        }
+        if actions.len() > 1 && actions.iter().any(|a| matches!(a, AlterAction::RenameColumn { .. })) {
+            return Ok(Some(Err(refuse("0A000", format!("RENAME COLUMN of settling table \"{name}\" is not supported beside other actions: write it alone")))));
+        }
+        if read_only(state) {
+            return Ok(Some(Err(refuse("25006", read_only_message("ALTER TABLE")))));
+        }
+        // A policy that cannot follow the rename refuses it.
+        if let Some((table, from, to)) = renamed_column(database, stmt)
+            && let Err((code, message)) =
+                crate::core::rql::policies::rename_column(database, &table, &from, &to, state.current_tx(), false).await
+        {
+            return Ok(Some(Err(refuse(code, message))));
+        }
+        // What is said on the way is said with the statement's own completion.
+        let notices = crate::core::notice::hold();
+        let own_block = match begin_own(database, state).await? {
+            Ok(own) => own,
+            Err(failure) => return Ok(Some(Err(failure))),
+        };
+        let mut result = alter_both(database, state, stmt, &name, &actions).await;
+        if own_block {
+            // The locks it kept go with the block.
+            state.kept_ddl_locks = false;
+            let ended = Box::pin(end_own_block(database, state, result.is_ok())).await;
+            if result.is_ok()
+                && let Err((code, message)) = ended
+            {
+                result = Err(refuse(code, message));
+            }
+        }
+        drop(notices);
+        Ok(Some(result))
+    })
+}
+
+/// What of an `ALTER TABLE` the settled rows cannot follow.
+fn unfollowed(database: &Database, name: &str, settled: &str, action: &crate::core::rql::lexer_alter::AlterAction) -> Option<&'static str> {
+    use crate::core::db_type::DbType;
+    use crate::core::rql::lexer_alter::AlterAction;
+    match action {
+        // (Two that differ already are made alike by it, or refused by `align`.)
+        AlterAction::AlterColumn { name: column, detail } if retypes(detail) && !apart(database, name, settled, column) => Some("ALTER COLUMN TYPE"),
         AlterAction::AddColumn { default: Some(value), .. } if !value.trim().eq_ignore_ascii_case("NULL") => Some("ADD COLUMN with a DEFAULT"),
         AlterAction::AddColumn { generated: Some(_), .. } => Some("ADD COLUMN of a generated column"),
         AlterAction::AddColumn { nullable: false, .. } => Some("ADD COLUMN of a NOT NULL column"),
-        AlterAction::AddColumn { json: true, .. } | AlterAction::AddColumn { db_type: DbType::JSONB | DbType::JSONTEXT, .. } => {
-            Some("ADD COLUMN of a JSON column")
-        }
+        // (One that `json_shadow_tables` takes apart is refused by `align`.)
+        AlterAction::AddColumn { json: false, db_type: DbType::JSONTEXT, .. } => Some("ADD COLUMN of a JSON column, but for a JSONB one,"),
         _ => None,
-    })?;
-    Some(refuse(
-        "0A000",
-        format!("{what} on settling table \"{name}\" is not supported yet: its settled rows, in \"{}\", would not follow it", found.settled),
-    ))
+    }
+}
+
+async fn alter_both(
+    database: &Arc<Database>,
+    state: &mut SessionState,
+    stmt: &str,
+    name: &str,
+    actions: &[crate::core::rql::lexer_alter::AlterAction],
+) -> Result<(), Failure> {
+    use crate::core::rql::lexer_alter::AlterAction;
+    use crate::core::rql::views::{self, columns};
+    use crate::pgwire::view_statements::{ColumnChange, after_columns_change, before_columns_change, column_change};
+    // The table first and then what is beside it, as a move locks them.
+    let settled = match entry(database, name, state.current_tx()).await? {
+        Some(found) => found.settled,
+        None => return Err(not_settling(name)),
+    };
+    for table in [name, settled.as_str()] {
+        let lock = format!("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE", quote_ident(table));
+        Runner::Block(&mut *state).run(database, &lock).await?;
+    }
+    let tx = state.current_tx();
+    let Some(found) = entry(database, name, tx).await? else { return Err(not_settling(name)) };
+    let settled = quote_ident(&found.settled);
+    let has = columns_of(database, &found.settled)?.plain;
+    let had = |column: &str| has.iter().any(|h| h.eq_ignore_ascii_case(column));
+    // The rule follows a rename, and keeps the column it names from a drop.
+    let mut rule = None;
+    let mut beside = Vec::new();
+    for action in actions {
+        match action {
+            AlterAction::RenameColumn { from, to } => {
+                let shown = |table: &str| columns_of(database, table).ok().map(|c| c.plain);
+                let rename = columns::Rename { tables: &[name], from, to, columns: &shown };
+                rule = columns::rename_in_expression(&found.rule, name, name, &rename).map_err(|_| {
+                    refuse(
+                        "0A000",
+                        format!(
+                            "cannot rename column \"{from}\" of settling table \"{name}\": its rule names it in a way this cannot follow; \
+                             give it another with ALTER SETTLING TABLE first"
+                        ),
+                    )
+                })?;
+                if had(from) {
+                    beside.push(format!("ALTER TABLE {settled} RENAME COLUMN {} TO {}", quote_ident(from), quote_ident(to)));
+                }
+            }
+            AlterAction::DropColumn { name: column, .. } => {
+                let of = |relation: &str, column: &str| {
+                    columns_of(database, relation).is_ok_and(|c| c.plain.iter().any(|c| c.eq_ignore_ascii_case(column)))
+                };
+                let asked = format!("SELECT 1 FROM {} WHERE ({})", quote_ident(name), found.rule);
+                if of(name, column) && views::names_column(&asked, name, column, &of) {
+                    return Err(refuse(
+                        "2BP01",
+                        format!(
+                            "cannot drop column {column} of table {name} because other objects depend on it: its SETTLE WHEN condition names \
+                             it; give it another with ALTER SETTLING TABLE first"
+                        ),
+                    ));
+                }
+                if had(column) {
+                    beside.push(format!("ALTER TABLE {settled} DROP COLUMN {}", quote_ident(column)));
+                }
+            }
+            _ => {}
+        }
+    }
+    // The views over any of the three, but the one that is made again.
+    let of = [name, found.settled.as_str(), found.whole.as_str()];
+    let change = column_change(database, stmt, &of, Some(&found.whole), tx).await;
+    if let ColumnChange::Refused(code, message) = &change {
+        return Err(refuse(code, message.clone()));
+    }
+    before_columns_change(database, state, &change).await.map_err(|e| engine(e.to_string()))??;
+    let mut runner = Runner::Block(&mut *state);
+    runner.run(database, stmt).await?;
+    for sql in &beside {
+        runner.run(database, sql).await?;
+    }
+    align(database, &mut runner, name, &found, true).await?;
+    if let Some(rule) = rule {
+        let quote = crate::auth::quote;
+        let sql = format!("UPDATE {} SET rule = {} WHERE tbl = {}", found.table(), quote(&rule), quote(name));
+        dp::run(database, &sql, tx).await.map_err(engine)?;
+    }
+    after_columns_change(database, tx, &change).await
 }
 
 /// `rule` with every `now()` (and what else names the current time) as the
@@ -489,38 +1131,53 @@ pub(super) fn instant(us: i64) -> String {
 }
 
 /// The settled side given the columns the table has gained since, and the
-/// view of both made again over them.
-async fn align(database: &Arc<Database>, own: &mut Own, name: &str, found: &Entry) -> Result<Vec<String>, Failure> {
-    let (declared, names) = columns_of(database, name)?;
-    let (_, has) = columns_of(database, &found.settled)?;
-    let mut added = false;
-    for (column, name) in declared.iter().zip(&names) {
-        if !has.contains(name) {
-            own.run(&format!("ALTER TABLE {} ADD COLUMN {column}", quote_ident(&found.settled))).await?;
-            added = true;
-        }
-    }
-    if added || has.iter().any(|h| !names.contains(h)) {
-        // The view names the columns it was made over.
-        let shown = database.schema_view(&found.whole).map(|v| visible_fields(v.schema()).iter().map(|f| quote_ident(&f.name)).collect::<Vec<_>>());
-        if shown.as_ref() != Some(&names) {
-            // The same view still: its owner and its grants stay.
-            use crate::core::rql::privileges;
-            let tx = own.state.current_tx();
-            let mut kept = privileges::load(database, tx).await.map_err(engine)?;
-            kept.retain(|r| r.relation == found.whole);
-            own.run(&format!("DROP VIEW IF EXISTS {}", quote_ident(&found.whole))).await?;
-            own.run(&view_of(name, &found.settled, &found.whole, &names)).await?;
-            if !kept.is_empty() {
-                // (The job's, which has just made it.)
-                privileges::delete_where(database, &format!("relation = {}", crate::auth::quote(&found.whole)), tx).await.map_err(engine)?;
-                for row in &kept {
-                    privileges::put(database, row, tx).await.map_err(engine)?;
-                }
+/// view of both made again over them when it changed (or `changed` says so).
+/// The names of the columns both have.
+async fn align(database: &Arc<Database>, runner: &mut Runner<'_>, name: &str, found: &Entry, changed: bool) -> Result<Vec<String>, Failure> {
+    use crate::core::rql::views;
+    let columns = columns_of(database, name)?;
+    let has = columns_of(database, &found.settled)?;
+    let mut changed = changed || has.names.iter().any(|h| !columns.names.contains(h));
+    for (at, column) in columns.names.iter().enumerate() {
+        match has.names.iter().position(|h| h == column) {
+            None => {
+                let sql = format!("ALTER TABLE {} ADD COLUMN {}", quote_ident(&found.settled), columns.declared[at]);
+                runner.run(database, &sql).await?;
+                changed = true;
             }
+            Some(there) if has.types[there] != columns.types[at] => {
+                return Err(refuse(
+                    "42804",
+                    format!(
+                        "column {column} is {} in \"{name}\" and {} in \"{}\", where its settled rows are: make them alike with \
+                         ALTER TABLE {} ALTER COLUMN {column} TYPE {}",
+                        columns.types[at],
+                        has.types[there],
+                        found.settled,
+                        quote_ident(name),
+                        has.types[there]
+                    ),
+                ));
+            }
+            Some(_) => {}
         }
     }
-    Ok(names)
+    if changed {
+        // The view names the columns it was made over. In its place, so its
+        // owner, its grants and the views over it stay.
+        let tx = runner.state().current_tx();
+        match views::lookup(database, &found.whole, tx).await.map_err(engine)? {
+            Some(view) if view.columns == columns.plain => {}
+            Some(mut view) => {
+                view.definition = both(name, &found.settled, &columns.names);
+                view.deps = views::query_deps(&view.definition);
+                view.columns = columns.plain;
+                views::store(database, &view, true, tx).await.map_err(engine)?;
+            }
+            None => runner.run(database, &view_of(name, &found.settled, &found.whole, &columns.names)).await?,
+        }
+    }
+    Ok(columns.names)
 }
 
 /// What a move did: how many rows settled, and what is to be said of those
@@ -713,19 +1370,26 @@ fn literal_in_list(value: Option<&str>, cast: Option<&str>) -> String {
 /// table's owner may not; through the path a client's query takes, for it
 /// may join, and its values come as text. (Boxed and named, as [`Own::run`]
 /// is.)
-fn asked<'a>(database: &'a Arc<Database>, own: &'a mut Own, sql: &'a str) -> analytics::Boxed<'a, Result<Vec<Vec<Option<String>>>, Failure>> {
+fn asked<'a, 'r: 'a>(
+    database: &'a Arc<Database>,
+    runner: &'a mut Runner<'r>,
+    sql: &'a str,
+) -> analytics::Boxed<'a, Result<Vec<Vec<Option<String>>>, Failure>> {
     Box::pin(async move {
-        own.state.message_us = crate::core::statement_clock::wall_us();
+        if let Runner::Own(own) = runner {
+            own.state.message_us = crate::core::statement_clock::wall_us();
+        }
+        let state = runner.state();
         // (A table that references this one may be a partitioned one.)
-        let was = std::mem::replace(&mut own.state.partition_internal, false);
-        let ran = query(database, &mut own.state, sql).await;
-        own.state.partition_internal = was;
+        let was = std::mem::replace(&mut state.partition_internal, false);
+        let ran = query(database, state, sql).await;
+        state.partition_internal = was;
         Ok(ran.map_err(|e| engine(e.to_string()))?.map_err(engine)?.rows)
     })
 }
 
-async fn number(database: &Arc<Database>, own: &mut Own, sql: &str) -> Result<u64, Failure> {
-    let rows = asked(database, own, sql).await?;
+async fn number(database: &Arc<Database>, runner: &mut Runner<'_>, sql: &str) -> Result<u64, Failure> {
+    let rows = asked(database, runner, sql).await?;
     rows.first()
         .and_then(|r| r.first())
         .and_then(|n| n.as_deref())
@@ -735,14 +1399,43 @@ async fn number(database: &Arc<Database>, own: &mut Own, sql: &str) -> Result<u6
 
 /// Moves the rows of settling table `name` for which its rule holds, and
 /// which no other row references, to its settled side, as one transaction.
-pub(crate) async fn move_rows(database: &Arc<Database>, name: &str) -> Result<Moved, Failure> {
+/// `None`: it is no settling table.
+pub(crate) async fn settle(database: &Arc<Database>, name: &str) -> Result<Option<Moved>, Failure> {
+    let mut own = Own::new(database, "rdb_analytics");
+    own.state.partition_internal = true;
+    let moved = move_rows(database, name, &mut Runner::Own(&mut own)).await;
+    let moved = match moved {
+        Ok(Some(moved)) if moved.rows > 0 => match own.run("COMMIT").await {
+            Ok(()) => Ok(Some(moved)),
+            Err(e) => Err(e),
+        },
+        moved => moved,
+    };
+    // Whatever is open yet moved nothing.
+    own.rollback().await;
+    if let Ok(Some(moved)) = &moved
+        && moved.rows > 0
+        && let Ok(Some(found)) = entry(database, name, None).await
+    {
+        // Few rows wait in the settled side's row files until there are
+        // enough of them for a row group.
+        analytics::move_waiting_soon(database.clone(), found.settled);
+    }
+    moved
+}
+
+/// The move, in the transaction of the block `runner` has open, or in one it
+/// opens and leaves open when there are rows to move.
+async fn move_rows(database: &Arc<Database>, name: &str, runner: &mut Runner<'_>) -> Result<Option<Moved>, Failure> {
     let nothing = Moved { rows: 0, staying: None };
-    let Some(found) = entry(database, name, None).await? else { return Ok(nothing) };
-    if !database.has_table(name) || !database.has_table(&found.settled) {
-        return Ok(nothing);
+    // (A block's own: what it did is seen, a rule it gave the table too.)
+    let tx = runner.state().current_tx();
+    let Some(found) = entry(database, name, tx).await? else { return Ok(None) };
+    if found.held || !database.has_table(name) || !database.has_table(&found.settled) {
+        return Ok(Some(nothing));
     }
     // Rows its policies guard are not moved to where none does.
-    let acl = crate::core::rql::privileges::load_shared(database, None).await.map_err(engine)?;
+    let acl = crate::core::rql::privileges::load_shared(database, tx).await.map_err(engine)?;
     let guarded = |table: &str| crate::core::rql::policies::rls_state(&acl, table).0;
     if guarded(name) && !guarded(&found.settled) {
         return Err(refuse(
@@ -753,66 +1446,59 @@ pub(crate) async fn move_rows(database: &Arc<Database>, name: &str) -> Result<Mo
     let table = quote_ident(name);
     let count = |condition: &str| format!("SELECT count(*)::text FROM {table} WHERE {condition}");
     // Nothing to move, most times: asked without a lock.
-    let meeting = counted(dp::rows(database, &count(&format!("({})", found.rule)), None).await.map_err(engine)?);
+    let meeting = counted(dp::rows(database, &count(&format!("({})", found.rule)), tx).await.map_err(engine)?);
     if meeting == 0 {
-        return Ok(nothing);
+        return Ok(Some(nothing));
     }
-    let mut own = Own::new(database, "rdb_analytics");
-    own.state.partition_internal = true;
     // Nor is a lock taken for rows that all stay: readers wait for it.
     let choice = Choice::of(database, name, &found.rule).await?;
-    if !choice.free.is_empty() && number(database, &mut own, &count(&format!("({}){}", found.rule, choice.free))).await? == 0 {
-        return Ok(Moved { rows: 0, staying: choice.staying(name, meeting) });
+    if !choice.free.is_empty() && number(database, runner, &count(&format!("({}){}", found.rule, choice.free))).await? == 0 {
+        return Ok(Some(Moved { rows: 0, staying: choice.staying(name, meeting) }));
     }
-    own.run("BEGIN").await?;
-    let moved = move_in(database, &mut own, name, &found).await;
-    match moved {
-        Ok(moved) if moved.rows > 0 => {
-            if let Err(e) = own.run("COMMIT").await {
-                own.rollback().await;
-                return Err(e);
-            }
-            // Few rows wait in the settled side's row files until there
-            // are enough of them for a row group.
-            analytics::move_waiting_soon(database.clone(), found.settled.clone());
-            Ok(moved)
-        }
-        Ok(moved) => {
-            own.rollback().await;
-            Ok(moved)
-        }
-        Err(e) => {
-            own.rollback().await;
-            Err(e)
-        }
+    if matches!(runner, Runner::Own(_)) {
+        runner.run(database, "BEGIN").await?;
     }
+    move_in(database, runner, name, &found).await.map(Some)
 }
 
 fn counted(rows: Vec<Vec<String>>) -> u64 {
     rows.first().and_then(|r| r.first()).and_then(|n| n.parse::<u64>().ok()).unwrap_or(0)
 }
 
-async fn move_in(database: &Arc<Database>, own: &mut Own, name: &str, found: &Entry) -> Result<Moved, Failure> {
-    let Some(tx) = own.state.current_tx() else { return Err(engine("no transaction to move rows in".to_string())) };
+/// Whom the rows of `name` are moved as: the table's owner, no superuser
+/// unless it is one, or the job itself where the table has none.
+async fn writer(database: &Arc<Database>, name: &str, tx: TxId) -> Result<Principal, Failure> {
+    let acl = crate::core::rql::privileges::load_shared(database, Some(tx)).await.map_err(engine)?;
+    Ok(match crate::core::rql::privileges::owner_of(&acl, name) {
+        Some(owner) => {
+            let superuser = crate::auth::lookup_role_in(database, owner, Some(tx)).await.is_some_and(|r| r.is_superuser);
+            Principal { name: owner.to_string(), superuser, authenticated: true }
+        }
+        None => Principal { name: "rdb_analytics".to_string(), superuser: true, authenticated: true },
+    })
+}
+
+async fn move_in(database: &Arc<Database>, runner: &mut Runner<'_>, name: &str, found: &Entry) -> Result<Moved, Failure> {
+    let Some(tx) = runner.state().current_tx() else { return Err(engine("no transaction to move rows in".to_string())) };
     let (table, settled) = (quote_ident(name), quote_ident(&found.settled));
     // The tables that reference this one first, and in one order: no row that
     // references one of these comes while they are chosen and deleted.
     let children = Choice::of(database, name, &found.rule).await?.children;
     if !children.is_empty() {
         let list: Vec<String> = children.iter().map(|c| quote_ident(c)).collect();
-        own.run(&format!("LOCK TABLE {} IN SHARE MODE", list.join(", "))).await?;
+        runner.run(database, &format!("LOCK TABLE {} IN SHARE MODE", list.join(", "))).await?;
     }
     // No row comes, goes or changes between what is written and what is
     // deleted.
-    own.run(&format!("LOCK TABLE {table} IN EXCLUSIVE MODE")).await?;
-    own.run(&format!("LOCK TABLE {settled} IN ROW EXCLUSIVE MODE")).await?;
+    runner.run(database, &format!("LOCK TABLE {table} IN EXCLUSIVE MODE")).await?;
+    runner.run(database, &format!("LOCK TABLE {settled} IN ROW EXCLUSIVE MODE")).await?;
     // As they are under the locks: a foreign key made since is of a table
     // that is not locked.
     let choice = Choice::of(database, name, &found.rule).await?;
     if choice.children.iter().any(|c| !children.contains(c)) {
         return Err(refuse("40001", format!("could not serialize access: a foreign key onto \"{name}\" was made while its rows were to settle")));
     }
-    let names = align(database, own, name, found).await?.join(", ");
+    let names = align(database, runner, name, found, false).await?.join(", ");
     let now = &instant(crate::core::rql::analytics::now());
     let rule = format!("({})", at_instant(&found.rule, now));
     let count = |from: &str, condition: &str| format!("SELECT count(*)::text FROM {from} WHERE {condition}");
@@ -826,7 +1512,7 @@ async fn move_in(database: &Arc<Database>, own: &mut Own, name: &str, found: &En
     // the choice reads.
     let may_go = match choice.free.is_empty() {
         true => meeting,
-        false => number(database, own, &count(&table, &format!("{rule}{}", choice.free))).await?,
+        false => number(database, runner, &count(&table, &format!("{rule}{}", choice.free))).await?,
     };
     if choice.key.is_empty() && may_go != meeting {
         return Err(refuse(
@@ -839,7 +1525,7 @@ async fn move_in(database: &Arc<Database>, own: &mut Own, name: &str, found: &En
         true => {
             let columns: Vec<&str> = choice.key.iter().map(|column| column.quoted.as_str()).collect();
             let sql = format!("SELECT {} FROM {table} WHERE {rule}{}", columns.join(", "), choice.free);
-            let chosen = asked(database, own, &sql).await?;
+            let chosen = asked(database, runner, &sql).await?;
             if chosen.len() as u64 != may_go {
                 return Err(refuse("40001", format!("could not serialize access: the rows of \"{name}\" that settle changed as they were chosen")));
             }
@@ -853,31 +1539,13 @@ async fn move_in(database: &Arc<Database>, own: &mut Own, name: &str, found: &En
     }
     let before = format!("SELECT count(*)::text FROM {settled}");
     let had = counted(dp::rows(database, &before, Some(tx)).await.map_err(engine)?);
-    // As the table's owner, no superuser unless it is one: these fire the
-    // triggers of either side, whose bodies are a client's.
-    let acl = crate::core::rql::privileges::load_shared(database, None).await.map_err(engine)?;
-    let mut job = None;
-    if let Some(owner) = crate::core::rql::privileges::owner_of(&acl, name) {
-        let superuser = crate::auth::lookup_role_in(database, owner, None).await.is_some_and(|r| r.is_superuser);
-        let as_owner = Principal { name: owner.to_string(), superuser, authenticated: true };
-        job = Some(std::mem::replace(&mut own.state.principal, as_owner));
-    }
-    own.state.system_catalog = false;
-    let mut moved = Ok(());
+    let who = writer(database, name, tx).await?;
     for condition in &conditions {
-        moved = own.run(&format!("INSERT INTO {settled} ({names}) SELECT {names} FROM {table} WHERE {condition}")).await;
-        if moved.is_ok() {
-            moved = own.run(&format!("DELETE FROM {table} WHERE {condition}")).await;
-        }
-        if moved.is_err() {
-            break;
-        }
+        runner
+            .write_as(database, &who, &format!("INSERT INTO {settled} ({names}) SELECT {names} FROM {table} WHERE {condition}"))
+            .await?;
+        runner.write_as(database, &who, &format!("DELETE FROM {table} WHERE {condition}")).await?;
     }
-    own.state.system_catalog = true;
-    if let Some(job) = job {
-        own.state.principal = job;
-    }
-    moved?;
     // Each row on one side: as many came as were asked for, and none is left.
     let mut left = 0;
     for condition in &conditions {
@@ -893,6 +1561,104 @@ async fn move_in(database: &Arc<Database>, own: &mut Own, name: &str, found: &En
     Ok(Moved { rows, staying })
 }
 
+/// Takes the settled rows of `name` that meet `condition` back into it, in
+/// the transaction the session has open, where they can be changed: as the
+/// session's role, for it is an `INSERT` and a `DELETE` of its own.
+async fn unsettle(database: &Arc<Database>, state: &mut SessionState, name: &str, condition: &str) -> Result<u64, Failure> {
+    let Some(tx) = state.current_tx() else { return Err(engine("no transaction to move rows in".to_string())) };
+    let Some(found) = entry(database, name, Some(tx)).await? else { return Err(not_settling(name)) };
+    if !database.has_table(&found.settled) {
+        return Err(refuse("42P01", format!("relation \"{}\" does not exist", found.settled)));
+    }
+    if database.replication.is_active() {
+        return Err(refuse(
+            "0A000",
+            "UNSETTLE TABLE is not supported while the database replicates: a peer that has not settled the row yet would have it twice",
+        ));
+    }
+    // The condition is asked twice, before a row came back and after: what
+    // reads other rows, or answers anew each time, would name others.
+    let condition = at_instant(condition, &instant(crate::core::rql::analytics::now()));
+    if policy_paths::holds_a_query(&condition)
+        || crate::core::rql::replicated_values::calls_volatile(&condition)
+        || crate::core::rql::generated::moves_a_sequence(&condition)
+        || policy_paths::calls_a_routine(database, &condition).await
+    {
+        return Err(refuse(
+            "0A000",
+            "an UNSETTLE TABLE condition is one over the row's own columns: no query, no volatile function and no CREATE FUNCTION function",
+        ));
+    }
+    let (table, settled) = (quote_ident(name), quote_ident(&found.settled));
+    let delete = format!("DELETE FROM {settled} WHERE ({condition})");
+    if state.role_rights() {
+        let read = format!("SELECT * FROM {settled} WHERE ({condition})");
+        for asked in [&read, &delete] {
+            if let Some((code, message)) = privilege_statements::check(database, state, asked).await {
+                return Err(refuse(code, message));
+            }
+        }
+        let message = "UNSETTLE TABLE is not supported on a table with row-level security for this role";
+        if let Some((code, message)) = policy_paths::held_refusal(database, state, &[format!("SELECT * FROM {table}"), read], message).await {
+            return Err(refuse(code, message));
+        }
+    }
+    let who = state.principal.clone();
+    let mut runner = Runner::Block(&mut *state);
+    // In the order a move takes them, and neither side written meanwhile:
+    // the rows of both are counted before and after.
+    for table in [&table, &settled] {
+        runner.run(database, &format!("LOCK TABLE {table} IN EXCLUSIVE MODE")).await?;
+    }
+    let generated: Vec<String> = match database.schema_view(name) {
+        Some(view) => view.schema().generated.iter().filter(|g| !g.is_deleted).map(|g| g.column.clone()).collect(),
+        None => return Err(refuse("42P01", format!("relation \"{name}\" does not exist"))),
+    };
+    let has = columns_of(database, &found.settled)?.names;
+    let columns = columns_of(database, name)?;
+    let (mut names, mut values) = (Vec::new(), Vec::new());
+    for (quoted, plain) in columns.names.iter().zip(&columns.plain) {
+        // (A generated one is computed again.)
+        if generated.iter().any(|g| g.eq_ignore_ascii_case(plain)) {
+            continue;
+        }
+        names.push(quoted.as_str());
+        // (A column of after the last move reads NULL in a settled row.)
+        values.push(if has.contains(quoted) { quoted.as_str() } else { "NULL" });
+    }
+    let (names, values) = (names.join(", "), values.join(", "));
+    let before = both_counted(database, &table, &settled, tx).await?;
+    let insert =
+        format!("INSERT INTO {table} ({names}) OVERRIDING SYSTEM VALUE SELECT {values} FROM {settled} WHERE ({condition})");
+    runner.write_as(database, &who, &insert).await?;
+    runner.write_as(database, &who, &delete).await?;
+    let after = both_counted(database, &table, &settled, tx).await?;
+    let (came, went) = (after.0.saturating_sub(before.0), before.1.saturating_sub(after.1));
+    if came != went {
+        return Err(refuse(
+            "40001",
+            format!("could not serialize access: {went} rows left \"{}\" and {came} arrived in \"{name}\"", found.settled),
+        ));
+    }
+    if came > 0 && !found.held {
+        let meeting = format!("SELECT count(*)::text FROM {table} WHERE ({})", found.rule);
+        let n = counted(dp::rows(database, &meeting, Some(tx)).await.map_err(engine)?);
+        if n > 0 {
+            let said = format!("{n} rows of \"{name}\" meet its rule, and settle with the next move unless they are changed");
+            crate::core::notice::push("NOTICE", "00000", said);
+        }
+    }
+    Ok(came)
+}
+
+/// How many rows either side has.
+async fn both_counted(database: &Arc<Database>, table: &str, settled: &str, tx: TxId) -> Result<(u64, u64), Failure> {
+    let count = |of: &str| format!("SELECT count(*)::text FROM {of}");
+    let here = counted(dp::rows(database, &count(table), Some(tx)).await.map_err(engine)?);
+    let there = counted(dp::rows(database, &count(settled), Some(tx)).await.map_err(engine)?);
+    Ok((here, there))
+}
+
 /// The settling tables, for the list of the background jobs.
 pub(super) async fn listed(database: &Arc<Database>, tx: Option<TxId>) -> Vec<String> {
     if !database.has_table(TABLE) {
@@ -900,6 +1666,58 @@ pub(super) async fn listed(database: &Arc<Database>, tx: Option<TxId>) -> Vec<St
     }
     let rows = dp::rows(database, &format!("SELECT tbl FROM {TABLE} ORDER BY tbl"), tx).await.unwrap_or_default();
     rows.into_iter().filter_map(|row| row.into_iter().next()).collect()
+}
+
+/// The rows of `pg_rdb_settling_tables`.
+pub(super) async fn shown(database: &Arc<Database>, tx: Option<TxId>) -> Result<Vec<Vec<crate::core::rql::catalog_model::V>>, String> {
+    use crate::core::rql::catalog_model::V;
+    let mut out = Vec::new();
+    for (name, found) in entries(database, tx).await? {
+        let rows = match database.has_table(&found.settled) {
+            true => {
+                let counted = analytics::counted(database, &found.settled, tx).await?;
+                V::I((counted.rows + counted.outside) as i64)
+            }
+            false => V::N,
+        };
+        let ran = analytics::ran(database.id, &name, "settle");
+        let at = ran.as_ref().map(|r| {
+            let second = r.at / 1_000_000 * 1_000_000;
+            crate::core::rql::analytics::printed(crate::core::rql::declared_partitions::Kind::TimestampTz, second)
+        });
+        out.push(vec![
+            V::T(name),
+            V::T(found.rule),
+            V::T(found.settled),
+            V::T(found.whole),
+            rows,
+            V::B(found.held),
+            at.map_or(V::N, V::T),
+            ran.and_then(|r| r.error).map_or(V::N, V::T),
+        ]);
+    }
+    Ok(out)
+}
+
+/// The options that make each settling table one again when its dump is
+/// restored ([`carried`]). None with `RDB_DUMP_SETTLE_RULE=0`: PostgreSQL,
+/// and a server of before they were read, refuse the `CREATE TABLE` that has
+/// them.
+pub(in crate::pgwire) async fn dumped(database: &Arc<Database>, tx: Option<TxId>) -> Result<Vec<(String, Vec<String>)>, String> {
+    if std::env::var("RDB_DUMP_SETTLE_RULE").is_ok_and(|v| v == "0") {
+        return Ok(Vec::new());
+    }
+    let options = |(name, found): (String, Entry)| {
+        let mut options = vec![format!("settle_when={}", found.rule)];
+        if found.settled != format!("{name}_settled") {
+            options.push(format!("settled_table={}", found.settled));
+        }
+        if found.whole != format!("{name}_all") {
+            options.push(format!("whole_view={}", found.whole));
+        }
+        (name, options)
+    };
+    Ok(entries(database, tx).await?.into_iter().map(options).collect())
 }
 
 /// Whether this node's background job settles rows while the database
@@ -915,14 +1733,24 @@ pub(super) async fn pass(database: &Arc<Database>) {
     let Ok(tables) = dp::rows(database, &format!("SELECT tbl FROM {TABLE} ORDER BY tbl"), None).await else { return };
     for name in tables.into_iter().filter_map(|row| row.into_iter().next()) {
         let started = std::time::Instant::now();
+        // The rows a client's block settled, which wait in the settled
+        // side's row files since its COMMIT.
+        if let Ok(Some(found)) = entry(database, &name, None).await
+            && let Some(crate::core::database::relation::Relation::Plain(settled)) = database.relation(&found.settled)
+            && crate::core::columnar::store::waiting(&settled).await.is_some()
+        {
+            drop(settled);
+            analytics::move_waiting_soon(database.clone(), found.settled);
+        }
         if database.replication.is_active() && !SETTLE_HERE.load(std::sync::atomic::Ordering::Relaxed) {
             let said = "nothing is settled on this node: with replication one node settles, the one where SET CONFIG analytics.settle_here = on is given";
             analytics::said(database.id, &name, "settle", started, 0, Some(said.to_string()));
             continue;
         }
-        let moved = move_rows(database, &name).await;
-        match moved {
-            Ok(Moved { rows, staying }) => {
+        match settle(database, &name).await {
+            // (Dropped since the list was read.)
+            Ok(None) => {}
+            Ok(Some(Moved { rows, staying })) => {
                 if rows > 0 {
                     log::info!("settling: moved {rows} rows of {name} to its settled side");
                 }
@@ -939,16 +1767,30 @@ pub(super) async fn pass(database: &Arc<Database>) {
 pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, ddl: &crate::core::rql::views::TableDdl) {
     use crate::auth::quote;
     use crate::core::rql::views::TableDdl;
-    if !database.has_table(TABLE) {
-        return;
-    }
-    let statements: Vec<String> = match ddl {
-        TableDdl::Drop { names, .. } => names.iter().map(|n| format!("DELETE FROM {TABLE} WHERE tbl = {}", quote(&n.to_ascii_lowercase()))).collect(),
-        TableDdl::Alter { name, rename_to: Some(to) } => {
-            vec![format!("UPDATE {TABLE} SET tbl = {} WHERE tbl = {}", quote(&to.to_ascii_lowercase()), quote(&name.to_ascii_lowercase()))]
+    let mut statements: Vec<String> = Vec::new();
+    for table in [TABLE, HELD] {
+        if !database.has_table(table) {
+            continue;
         }
-        _ => Vec::new(),
-    };
+        match ddl {
+            TableDdl::Drop { names, .. } => {
+                for name in names {
+                    let name = as_stored(database, "tbl", name, tx).await;
+                    statements.push(format!("DELETE FROM {table} WHERE tbl = {}", quote(&name)));
+                }
+            }
+            TableDdl::Alter { name, rename_to: Some(to) } => {
+                // As the table has it now: "Carts" keeps its capital.
+                let now = database.schema_view(to).map(|v| v.schema().name.clone()).filter(|now| now.eq_ignore_ascii_case(to));
+                let to = quote(&now.unwrap_or_else(|| to.to_ascii_lowercase()));
+                for column in ["tbl", "settled"] {
+                    let name = quote(&as_stored(database, column, name, tx).await);
+                    statements.push(format!("UPDATE {table} SET {column} = {to} WHERE {column} = {name}"));
+                }
+            }
+            _ => {}
+        }
+    }
     for sql in statements {
         if let Err(e) = dp::run(database, &sql, tx).await {
             crate::core::notice::push("WARNING", "01000", format!("the settling tables' catalogue did not follow the statement: {e}"));
@@ -972,16 +1814,67 @@ mod tests {
         assert_eq!(rule, "status = ')' and (not open)");
         assert!(matches!(parse("ALTER SETTLING TABLE c SETTLE WHEN (done)"), Some(Ok(Statement::Alter { .. }))));
         assert!(matches!(parse("SETTLE TABLE public.c;"), Some(Ok(Statement::Settle { name })) if name == "c"));
+        assert!(
+            matches!(parse("unsettle table public.c where (id = 1);"), Some(Ok(Statement::Unsettle { name, condition })) if name == "c" && condition == "id = 1")
+        );
         assert!(matches!(parse("DROP SETTLING TABLE IF EXISTS c"), Some(Ok(Statement::Drop { if_exists: true, .. }))));
         for bad in [
             "CREATE SETTLING TABLE c (id int)",
             "CREATE SETTLING TABLE c (id int) SETTLE WHEN ()",
             "CREATE SETTLING TABLE c (id int) SETTLE WHEN (a) extra",
             "SETTLE TABLE c now",
+            "UNSETTLE TABLE c",
+            "UNSETTLE TABLE c WHERE id = 1",
+            "UNSETTLE TABLE c WHERE ()",
+            "UNSETTLE TABLE c WHERE (a) OR (b)",
         ] {
             assert!(matches!(parse(bad), Some(Err(_))), "{bad}");
         }
-        for other in ["CREATE TABLE c (id int)", "DROP TABLE c", "SELECT 1", "ALTER TABLE c ADD COLUMN x int"] {
+        for other in ["CREATE TABLE c (id int, settle_when text)", "CREATE TABLE c (id int)", "DROP TABLE c", "SELECT 1", "ALTER TABLE c ADD COLUMN x int"] {
+            assert!(parse(other).is_none(), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_dumps_rule_is_read() {
+        let read = |sql: &str| match parse(sql) {
+            Some(Ok(Statement::Carried { name, create, rule, settled, whole, .. })) => [name, create, rule, settled, whole],
+            Some(Err((code, message))) => panic!("{sql}: {code} {message}"),
+            _ => panic!("{sql}: not read"),
+        };
+        assert_eq!(
+            read("CREATE TABLE public.carts (\n    id integer,\n    note text\n)\nWITH (settle_when='note = ''it''''s'' OR at < now()');"),
+            [
+                "carts",
+                "CREATE TABLE public.carts (\n    id integer,\n    note text\n);",
+                "note = 'it''s' OR at < now()",
+                "carts_settled",
+                "carts_all"
+            ]
+        );
+        assert_eq!(
+            read("CREATE TABLE c (id int) USING heap WITH (fillfactor=70, settle_when=done, settled_table=\"Old\", whole_view='every') TABLESPACE x"),
+            ["c", "CREATE TABLE c (id int) USING heap WITH (fillfactor=70) TABLESPACE x", "done", "Old", "every"]
+        );
+        assert_eq!(read("CREATE TABLE c (d int) WITH (settle_when = $$d = 1 -- one\n$$)")[2], "d = 1");
+        assert_eq!(read(r"CREATE TABLE c (d text) WITH (settle_when = E'd = \'x\'')")[2], "d = 'x'");
+        for bad in [
+            "settle_when",
+            "settle_when = ''",
+            "settle_when = 'a) OR (b'",
+            "settle_when = 'a; DROP TABLE c'",
+            "settle_when = 'a = ''b'",
+            "settle_when = 'a', settle_when = 'b'",
+            "settle_when = 'a', settled_table = c",
+            "settle_when = 'a', settled_table = d, whole_view = d",
+        ] {
+            assert!(matches!(parse(&format!("CREATE TABLE c (a bool) WITH ({bad})")), Some(Err(_))), "{bad}");
+        }
+        for other in [
+            "CREATE TABLE c (a int) PARTITION BY RANGE (a) WITH (settle_when = 'a')",
+            "CREATE TABLE c (a int) WITH (settle_when = 'a') AS SELECT 1",
+            "CREATE TEMP TABLE c (a int) WITH (settle_when = 'a')",
+        ] {
             assert!(parse(other).is_none(), "{other}");
         }
     }

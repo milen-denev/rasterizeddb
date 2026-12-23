@@ -1133,6 +1133,11 @@ impl NativeSession {
                 // Row-level security's statements (`rql::policies`).
                 || crate::core::rql::policies::parse_policy_statement(stmt).is_some()
         };
+        // The statements of a settling table: the engine has none of them.
+        #[cfg(feature = "columnar")]
+        if !begins_with_data_verb(stmt) && super::declared_partition_statements::settling::parse(stmt).is_some() {
+            return true;
+        }
         // A correlated scalar subquery and a derived table are both written
         // in parentheses: a statement with none has neither, and is not
         // searched for them keyword by keyword.
@@ -1166,9 +1171,11 @@ impl NativeSession {
         }
         let upper_head = stmt[..head_end].to_ascii_uppercase();
         // A table's row-level security policies are dropped with it and
-        // follow its columns' names (`policies::rename_column`).
+        // follow its columns' names (`policies::rename_column`), and so do
+        // the views that read it.
         if (upper_head.starts_with("ALTER TABLE") || upper_head.starts_with("DROP TABLE"))
-            && database.has_table(crate::core::rql::policies::POLICY_TABLE)
+            && (database.has_table(crate::core::rql::policies::POLICY_TABLE)
+                || database.has_table(crate::core::rql::views::VIEW_TABLE))
         {
             return true;
         }

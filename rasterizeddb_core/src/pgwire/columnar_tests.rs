@@ -678,7 +678,7 @@ async fn a_settling_table_moves_the_rows_its_rule_names() {
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM carts").await, "0");
     assert_eq!(one(&db, &mut s, "SELECT count(site) FROM carts_all").await, "299");
     assert!(failed(&db, &mut s, "ALTER SETTLING TABLE carts SETTLE WHEN (nope)").await.contains("SETTLE WHEN"));
-    assert!(failed(&db, &mut s, "CREATE SETTLING TABLE j (id INT, d JSONB) SETTLE WHEN (id > 0)").await.contains("JSON"));
+    assert!(failed(&db, &mut s, "CREATE SETTLING TABLE j (id INT, d JSON) SETTLE WHEN (id > 0)").await.contains("JSON"));
     assert!(failed(&db, &mut s, "SETTLE TABLE plain").await.contains("not a settling table"));
     assert_eq!(one(&db, &mut s, "SELECT count(*) FROM pg_class WHERE relname IN ('j', 'j_settled', 'j_all')").await, "0");
     ok(&db, &mut s, "DROP SETTLING TABLE carts").await;
