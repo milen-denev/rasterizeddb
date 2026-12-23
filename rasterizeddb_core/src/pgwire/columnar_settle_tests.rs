@@ -438,6 +438,33 @@ async fn a_settling_tables_columns_are_altered_on_both_sides() {
     }
 }
 
+/// A settling table made under a quoted name with capitals is found by its
+/// ALTER, its rename and its drop: one side alone was changed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_settling_table_with_capitals_is_altered_on_both_sides() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE SETTLING TABLE \"Carts\" (id INT PRIMARY KEY, done BOOLEAN NOT NULL, v INT) SETTLE WHEN (done AND v > 0)",
+        "INSERT INTO \"Carts\" VALUES (1, true, 1), (2, false, 2)",
+        "SETTLE TABLE \"Carts\"",
+        "ALTER TABLE \"Carts\" RENAME COLUMN v TO w",
+        "INSERT INTO \"Carts\" VALUES (3, true, 3)",
+        "SETTLE TABLE \"Carts\"",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    assert_eq!(column(&db, &mut s, "SELECT w FROM \"Carts_settled\" ORDER BY id").await, ["1", "3"]);
+    assert_eq!(column(&db, &mut s, "SELECT w FROM \"Carts_all\" ORDER BY id").await, ["1", "2", "3"]);
+    let tables = "SELECT count(*) FROM pg_rdb_settling_tables";
+    assert_eq!(one(&db, &mut s, tables).await, "1");
+    ok(&db, &mut s, "ALTER TABLE \"Carts\" RENAME TO \"Trays\"").await;
+    assert_eq!(tag(&db, &mut s, "SETTLE TABLE \"Trays\"").await, "SETTLE 0");
+    ok(&db, &mut s, "DROP VIEW \"Carts_all\"").await;
+    ok(&db, &mut s, "DROP TABLE \"Trays\"").await;
+    assert_eq!(one(&db, &mut s, tables).await, "0");
+}
+
 /// In a block, SETTLE TABLE is a statement of that block: it moves what the
 /// block changed, is undone with it, and leaves the block open.
 #[tokio::test(flavor = "multi_thread")]

@@ -496,8 +496,31 @@ async fn sided(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Result
     Ok(entry(database, name, tx).await?.filter(|found| !found.held || database.has_table(&found.settled)))
 }
 
+/// `name` as the settling tables' catalogue has it in `column`. A table made
+/// as "Carts" is kept so, and is found by any spelling: looked up in small
+/// letters, its ALTER changed one side alone. In small letters when it is not
+/// there.
+async fn as_stored(database: &Arc<Database>, column: &str, name: &str, tx: Option<TxId>) -> String {
+    let mut other_case = None;
+    for table in [TABLE, HELD] {
+        if !database.has_table(table) {
+            continue;
+        }
+        for stored in dp::rows(database, &format!("SELECT {column} FROM {table}"), tx).await.unwrap_or_default().into_iter().flatten() {
+            if stored == name {
+                return stored;
+            }
+            if stored.eq_ignore_ascii_case(name) {
+                other_case = Some(stored);
+            }
+        }
+    }
+    other_case.unwrap_or_else(|| name.to_ascii_lowercase())
+}
+
 /// The settling table whose settled rows `name` holds, if it holds any's.
 async fn settled_of(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> Option<String> {
+    let name = &as_stored(database, "settled", name, tx).await;
     for table in [TABLE, HELD] {
         if !database.has_table(table) {
             continue;
@@ -513,7 +536,10 @@ async fn settled_of(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> O
 /// Whether `name` is a settling table or the table beside one, whose
 /// columns are not altered as another table's are.
 pub(in crate::pgwire) async fn is_one(database: &Arc<Database>, name: &str, tx: Option<TxId>) -> bool {
-    let name = name.to_ascii_lowercase();
+    if !database.has_table(TABLE) && !database.has_table(HELD) {
+        return false;
+    }
+    let name = as_stored(database, "tbl", name, tx).await;
     matches!(sided(database, &name, tx).await, Ok(Some(_))) || settled_of(database, &name, tx).await.is_some()
 }
 
@@ -886,7 +912,7 @@ fn altered<'a>(database: &'a Arc<Database>, state: &'a mut SessionState, stmt: &
             return Ok(None);
         }
         let Some(TableDdl::Alter { name, rename_to: None }) = crate::core::rql::views::table_ddl(stmt) else { return Ok(None) };
-        let name = name.to_ascii_lowercase();
+        let name = as_stored(database, "tbl", &name, state.current_tx()).await;
         let text = crate::core::rql::lexer_s1::strip_sql_comments(stmt);
         let Ok(actions) = parse_alter_table_actions(&crate::core::sql_scan::fold_core_statement(&text)) else { return Ok(None) };
         let actions: Vec<AlterAction> = actions.into_iter().map(|a| a.action).collect();
@@ -1746,12 +1772,20 @@ pub(super) async fn after_table_ddl(database: &Arc<Database>, tx: Option<TxId>, 
         }
         match ddl {
             TableDdl::Drop { names, .. } => {
-                statements.extend(names.iter().map(|n| format!("DELETE FROM {table} WHERE tbl = {}", quote(&n.to_ascii_lowercase()))));
+                for name in names {
+                    let name = as_stored(database, "tbl", name, tx).await;
+                    statements.push(format!("DELETE FROM {table} WHERE tbl = {}", quote(&name)));
+                }
             }
-            TableDdl::Alter { name, rename_to: Some(to) } => statements.extend(["tbl", "settled"].iter().map(|column| {
-                let (to, name) = (quote(&to.to_ascii_lowercase()), quote(&name.to_ascii_lowercase()));
-                format!("UPDATE {table} SET {column} = {to} WHERE {column} = {name}")
-            })),
+            TableDdl::Alter { name, rename_to: Some(to) } => {
+                // As the table has it now: "Carts" keeps its capital.
+                let now = database.schema_view(to).map(|v| v.schema().name.clone()).filter(|now| now.eq_ignore_ascii_case(to));
+                let to = quote(&now.unwrap_or_else(|| to.to_ascii_lowercase()));
+                for column in ["tbl", "settled"] {
+                    let name = quote(&as_stored(database, column, name, tx).await);
+                    statements.push(format!("UPDATE {table} SET {column} = {to} WHERE {column} = {name}"));
+                }
+            }
             _ => {}
         }
     }
