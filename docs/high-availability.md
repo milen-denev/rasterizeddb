@@ -19,7 +19,7 @@ Replication and certified replication keep a database available through a failur
 
 **One server.** A crash of the server process loses nothing that was acknowledged; with synchronous commit on, neither does a power loss. At the next start the write-ahead log is replayed and index snapshots are loaded, so a clean stop restarts in seconds and a crash in the time the log takes to replay. The server refuses to open a log damaged in the middle instead of dropping committed history (unless told otherwise).
 
-**A replicating cluster.** Every node takes reads and writes. A node that is down is caught up from its peers' replication logs when it returns, up to `--replication-retention-mb`; past that it needs a fresh base copy. There is no leader, so there is no election to wait for: clients move to another node, by a load balancer or by a list of addresses in the driver.
+**A replicating cluster.** Every node takes reads and writes. A node that is down is caught up from its peers' replication logs when it returns, up to `--replication-retention-mb`; past that it needs a fresh base copy. There is no leader, so there is no election to wait for: clients move to another node, by a load balancer or by a list of addresses in the driver. To update the cluster, restart its nodes one at a time and wait for `/readyz` on each before the next; with strict replication the other nodes keep taking writes meanwhile.
 
 **A majority cluster.** With `majority` mode a commit waits for acknowledgement from half the peers, rounded up, for at most `--replication-ack-timeout-ms` (2 s in the profiles). With strict replication a commit its peers missed fails with `08007` and an isolated node refuses writes. This is the setup where "acknowledged" means "on more than one machine".
 

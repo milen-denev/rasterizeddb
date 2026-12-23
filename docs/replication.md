@@ -165,7 +165,7 @@ change) has no durable outcome to tie its record to. A schema change's record
 is synced on its own account before the statement returns; a row write that
 changed nothing is not, since a crash loses nothing a peer could be missing.
 
-Under `--replication-mode sync|quorum:N|all` the commit additionally waits
+Under `--replication-mode sync|majority|quorum:N|all` the commit additionally waits
 until that many peers report the transaction applied, bounded by
 `ack_timeout`. The local commit has already happened; the timeout bounds how
 long a slow peer can hold a client's write open. A peer that refuses the
@@ -193,9 +193,17 @@ guarantee:
   The peer count is read when the write starts, so a partition that begins
   during the commit is reported as `08007`, not refused.
 
+The question is asked of the node a client writes to. A transaction that a peer
+sends is applied whatever this node can reach, because its origin has committed
+it: a node that comes back takes its peers' records first and is counted by them
+as soon as it does. (Before 1.2.10 such a node refused them, and restarting a
+strict cluster node by node could end with every node refusing writes.)
+
 The price is write availability: under `sync` with one peer, losing either node
-stops writes on the other. Use `quorum:N` with `N` a majority of the other
-nodes to keep writing through the loss of a minority. Refusals are counted as
+stops writes on the other. Use `majority` to keep writing through the loss of a
+minority: a commit waits for half the peers, rounded up, which with this node is
+more than half of the cluster, and the number follows the peers as they are
+added and removed. `quorum:N` sets the number by hand. Refusals are counted as
 `strict_refusals` in `SHOW REPLICATION STATS`.
 
 ## 4. The wire
@@ -510,7 +518,7 @@ rasterizeddb_core --location /data --replication --node-id 2 \
 | `--replication-cluster <NAME>` | `rasterizeddb` |
 | `--replication-token <SECRET>` | unset |
 | `--replication-compression <SPEC>` | `auto:zstd:1` |
-| `--replication-mode <MODE>` | `async` |
+| `--replication-mode <MODE>` | `async`; also `sync`, `majority`, `quorum:N`, `all` (see §3.3) |
 | `--replication-ack-timeout-ms <MS>` | 5000 |
 | `--replication-strict` | off (see §3.3) |
 | `--replication-conflict <POLICY>` | `abort` |
@@ -742,7 +750,7 @@ and restarting the nodes that trusted it — there is no CRL or OCSP check.
 No leader election and no quorum reads. By default there is no split-brain
 protection either: two partitioned halves both keep accepting writes, and the
 conflict policy decides what happens when they meet. `--replication-strict`
-with `quorum:N` (N a majority of the other nodes) closes most of that: the
+with `majority` closes most of that: the
 minority side refuses writes (§3.3). It is still not consensus. A write that
 committed on the majority side's node before the partition was noticed, and
 was not yet acknowledged, is reported to its client as `08007`, not undone. If

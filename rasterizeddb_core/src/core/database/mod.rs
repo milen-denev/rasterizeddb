@@ -2601,6 +2601,31 @@ impl Database {
         &self,
         tx: crate::core::mvcc::TxId,
     ) -> std::io::Result<TransactionFamily> {
+        self.commit_durable(tx, true)
+    }
+
+    /// [`Database::commit_written_transaction`] for a transaction another
+    /// node committed and this one applied. Strict replication's question,
+    /// whether this node reaches enough peers to take a write
+    /// (`Replication::admit_write`), is not asked: the write was taken
+    /// already, by its origin. Asked here, a node back from a restart refused
+    /// its peers' records for as long as too few of them were streaming, a
+    /// peer whose record is refused stops counting the link as streaming, and
+    /// restarting the nodes one after the other ended with every one of them
+    /// refusing writes.
+    pub fn commit_applied_transaction(
+        &self,
+        tx: crate::core::mvcc::TxId,
+    ) -> std::io::Result<TransactionFamily> {
+        self.commit_durable(tx, false)
+    }
+
+    /// `began_here` is false for a transaction a peer sent.
+    fn commit_durable(
+        &self,
+        tx: crate::core::mvcc::TxId,
+        began_here: bool,
+    ) -> std::io::Result<TransactionFamily> {
         self.transactions.check_ids_reserved(tx)?;
         self.sync_other_locations()?;
         let mut family = self.family_of(tx);
@@ -2635,7 +2660,7 @@ impl Database {
         let certified = self.certify_commit(tx)?;
         // The replication record, ahead of the commit: on failure nothing
         // has been committed, and the caller aborts.
-        self.prepare_replication(tx, &mut family)?;
+        self.prepare_replication(tx, &mut family, began_here)?;
         // The change stream's place in the commit order, taken before the
         // commit is visible (a later writer of the same rows prepares after
         // it) and released once it is.
@@ -2804,7 +2829,7 @@ impl Database {
         if let Err(e) = self.ledger_prepare(tx) {
             error!("A transaction committed without its ledger entry ({e}); VERIFY LEDGER will report its rows");
         }
-        if let Err(e) = self.prepare_replication(tx, &mut family) {
+        if let Err(e) = self.prepare_replication(tx, &mut family, true) {
             self.replication.note_capture_failure(format!(
                 "A transaction committed but could not be written to the replication log ({}); \
                  the peers will not receive it",
@@ -2821,6 +2846,7 @@ impl Database {
         &self,
         tx: crate::core::mvcc::TxId,
         family: &mut TransactionFamily,
+        began_here: bool,
     ) -> std::io::Result<()> {
         if !self.replication.is_active() {
             return Ok(());
@@ -2828,8 +2854,9 @@ impl Database {
         let wrote = self.transactions.wrote_family(tx);
         // Under strict replication a node that cannot reach enough peers
         // takes no writes. Asked here, before the commit, so a refusal
-        // leaves nothing committed and the caller aborts.
-        if wrote {
+        // leaves nothing committed and the caller aborts. Not asked for a
+        // peer's transaction (`commit_applied_transaction`).
+        if wrote && began_here {
             self.replication.admit_write().map_err(std::io::Error::other)?;
         }
         if self

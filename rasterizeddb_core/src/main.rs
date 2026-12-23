@@ -1123,7 +1123,7 @@ struct Args {
     replication_compression: Option<String>,
 
     /// How long a commit waits for its peers: `async` (default), `sync`,
-    /// `quorum:N` or `all`.
+    /// `majority` (of the cluster, this node counted), `quorum:N` or `all`.
     #[arg(long = "replication-mode", value_name = "MODE")]
     replication_mode: Option<String>,
 
@@ -1416,7 +1416,7 @@ fn replication_config(
     if let Some(mode) = args.replication_mode.as_deref() {
         config.sync_mode = SyncMode::parse(mode).ok_or_else(|| {
             format!(
-                "--replication-mode {:?}: expected async, sync, quorum:N or all",
+                "--replication-mode {:?}: expected async, sync, majority, quorum:N or all",
                 mode
             )
         })?;
