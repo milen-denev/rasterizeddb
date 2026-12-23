@@ -391,3 +391,92 @@ async fn a_merge_into_a_column_only_table_deletes_and_inserts() {
     assert_eq!(said(&db, &mut s, sql).await, "DELETE|2;DELETE|2;INSERT|3");
     assert_eq!(said(&db, &mut s, "SELECT id, v, g FROM t ORDER BY id").await, "1|10|a;3|300|n;4|40|NULL");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_row_lock_over_a_view_is_on_the_rows_of_its_tables() {
+    let db = db().await;
+    let mut s = session(&db);
+    for sql in [
+        "CREATE TABLE bk (id int PRIMARY KEY, v int, n text)",
+        "INSERT INTO bk VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c')",
+        "CREATE TABLE bc (a int, b int, v int, PRIMARY KEY (a, b))",
+        "INSERT INTO bc VALUES (1, 1, 10), (1, 2, 20)",
+        "CREATE TABLE bp (id int PRIMARY KEY, v int) PARTITION BY RANGE (id)",
+        "CREATE TABLE bp1 PARTITION OF bp FOR VALUES FROM (0) TO (2)",
+        "CREATE TABLE bp2 PARTITION OF bp FOR VALUES FROM (2) TO (100)",
+        "INSERT INTO bp VALUES (1, 10), (2, 20)",
+        "CREATE VIEW v1 AS SELECT id, v * 2 AS w, n FROM bk WHERE v >= 20",
+        "CREATE VIEW v2 AS SELECT * FROM v1",
+        "CREATE VIEW vj AS SELECT b.id, b.v, c.v AS cv FROM bk b JOIN bc c ON c.a = b.id",
+        "CREATE VIEW vl AS SELECT b.id, c.v AS cv FROM bk b LEFT JOIN bc c ON c.a = b.id",
+        "CREATE VIEW vg AS SELECT v, count(*) AS c FROM bk GROUP BY v",
+        "CREATE VIEW vu AS SELECT id FROM bk UNION ALL SELECT id FROM bp",
+        "CREATE VIEW vt AS SELECT id, v FROM bk ORDER BY v DESC LIMIT 2",
+        "CREATE VIEW vp AS SELECT id, v FROM bp",
+        "CREATE VIEW vc AS WITH q AS (SELECT id FROM bk) SELECT q.id, p.v FROM q JOIN bp p ON p.id = q.id",
+        "CREATE VIEW vf AS SELECT g, b.id FROM generate_series(1, 2) g, bk b",
+        "CREATE VIEW vs (p, q) AS SELECT id, n FROM bk WHERE EXISTS (SELECT 1 FROM bp WHERE bp.id = bk.id)",
+        "CREATE VIEW vq AS SELECT id, v AS pay FROM bk WHERE v < 100",
+        "CREATE MATERIALIZED VIEW mv AS SELECT id FROM bk",
+    ] {
+        ok(&db, &mut s, sql).await;
+    }
+    for (sql, answer) in [
+        ("SELECT * FROM v1 ORDER BY id FOR UPDATE", "2|40|b;3|60|c"),
+        ("SELECT * FROM v2 ORDER BY w DESC LIMIT 1 FOR UPDATE", "3|60|c"),
+        ("SELECT id, cv FROM vj ORDER BY cv FOR SHARE", "1|10;1|20"),
+        ("SELECT * FROM vu ORDER BY id FOR UPDATE", "1;1;2;2;3"),
+        ("SELECT * FROM vt ORDER BY id FOR UPDATE", "2|20;3|30"),
+        ("SELECT * FROM vp ORDER BY id FOR UPDATE", "1|10;2|20"),
+        ("SELECT * FROM vc ORDER BY 1 FOR UPDATE", "1|10;2|20"),
+        ("SELECT * FROM vf ORDER BY 1, 2 LIMIT 4 FOR UPDATE", "1|1;1|2;1|3;2|1"),
+        ("SELECT * FROM vs ORDER BY p FOR NO KEY UPDATE", "1|a;2|b"),
+        ("SELECT x.p, b.v FROM vs x JOIN bk b ON b.id = x.p ORDER BY 1 FOR UPDATE OF x NOWAIT", "1|10;2|20"),
+        ("SELECT * FROM (SELECT id FROM bk WHERE v > 10) d ORDER BY 1 FOR UPDATE", "2;3"),
+        ("SELECT * FROM v1 WHERE w > 40 FOR UPDATE SKIP LOCKED", "3|60|c"),
+        ("SELECT v1.*, 1 AS one FROM v1 ORDER BY id FOR KEY SHARE", "2|40|b|1;3|60|c|1"),
+        ("SELECT upper(n) FROM v1 ORDER BY id DESC FOR UPDATE", "C;B"),
+        ("SELECT id FROM vq ORDER BY id DESC LIMIT 1 OFFSET 1 FOR UPDATE SKIP LOCKED", "2"),
+        ("SELECT bk.id, z.o FROM bk, (SELECT 1 AS o) z WHERE id = 1 FOR UPDATE OF z", "1|1"),
+        ("SELECT * FROM v1 WHERE id = 1 FOR UPDATE", ""),
+        ("SELECT * FROM vl FOR UPDATE", "0A000 FOR UPDATE cannot be applied to the nullable side of an outer join"),
+        ("SELECT * FROM vg FOR UPDATE", "0A000 FOR UPDATE is not allowed with GROUP BY clause"),
+        ("SELECT * FROM (SELECT max(v) FROM bk) d FOR SHARE", "0A000 FOR SHARE is not allowed with aggregate functions"),
+        ("SELECT count(*) FROM v1 FOR UPDATE", "0A000 FOR UPDATE is not allowed with aggregate functions"),
+        ("SELECT * FROM mv FOR UPDATE", "42809 cannot lock rows in materialized view \"mv\""),
+        ("SELECT * FROM v1 FOR UPDATE OF zz", "42P01 relation \"zz\" in FOR UPDATE clause not found in FROM clause"),
+        ("SELECT * FROM bk b FOR SHARE OF bk", "42P01 relation \"bk\" in FOR SHARE clause not found in FROM clause"),
+        ("SELECT * FROM bk FOR UPDATE OF public.bk", "42601 FOR UPDATE must specify unqualified relation names"),
+        ("SELECT * FROM bk, generate_series(1, 1) g FOR UPDATE OF g", "0A000 FOR UPDATE cannot be applied to a function"),
+        ("WITH q AS (SELECT 1 AS id) SELECT * FROM bk, q FOR UPDATE OF q", "0A000 FOR UPDATE cannot be applied to a WITH query"),
+        ("SELECT id FROM bk WHERE id = 1 FOR UPDATE OF BK", "1"),
+    ] {
+        assert_eq!(said(&db, &mut s, sql).await, answer, "{sql}");
+    }
+    let (_, columns) = described(&db, &mut s, "SELECT * FROM v1 WHERE id = $1 FOR UPDATE").await.unwrap();
+    assert_eq!(columns.unwrap().into_iter().map(|c| c.0).collect::<Vec<_>>(), ["id", "w", "n"]);
+
+    // What another session meets.
+    let mut other = session(&db);
+    ok(&db, &mut s, "BEGIN").await;
+    assert_eq!(said(&db, &mut s, "SELECT id FROM vq ORDER BY id LIMIT 1 FOR UPDATE").await, "1");
+    for sql in ["SELECT id FROM bk WHERE id = 1 FOR SHARE NOWAIT", "SELECT id FROM vq ORDER BY id FOR UPDATE NOWAIT"] {
+        assert!(said(&db, &mut other, sql).await.starts_with("55P03 "), "{sql}");
+    }
+    for (sql, answer) in [
+        ("SELECT id FROM bk WHERE id = 2 FOR UPDATE NOWAIT", "2"),
+        ("SELECT id FROM vq ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED", "2"),
+        ("SELECT id FROM vq ORDER BY id FOR UPDATE SKIP LOCKED", "2;3"),
+    ] {
+        assert_eq!(said(&db, &mut other, sql).await, answer, "{sql}");
+    }
+    // The row it waits for no longer belongs, and the next is taken.
+    ok(&db, &mut s, "UPDATE bk SET v = 200 WHERE id = 1").await;
+    let waits = said(&db, &mut other, "SELECT id, pay FROM vq ORDER BY id LIMIT 1 FOR UPDATE");
+    let commits = async {
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        ok(&db, &mut s, "COMMIT").await;
+    };
+    let (took, ()) = tokio::join!(waits, commits);
+    assert_eq!(took, "2|20");
+}

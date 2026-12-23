@@ -46,6 +46,7 @@ mod type_statements;
 mod routine_statements;
 mod trigger_exec;
 mod merge_exec;
+mod view_locks;
 pub(crate) mod declared_partition_statements;
 mod partition_aggregates;
 #[cfg(feature = "logical_replication")]
@@ -6747,6 +6748,11 @@ async fn describe_for_wire(
     // statistics flush and scheduler).
     // A join's row lock, as the statement runs it: the join without the
     // clause (`join_lock_split`).
+    if Box::pin(view_locks::concerns(database, query)).await
+        && let Some(plain) = view_locks::unlocked(query)
+    {
+        return Box::pin(describe_for_wire(database, &plain)).await;
+    }
     if let Some((_, plain)) = join_lock_split(database, query) {
         return Box::pin(describe_for_wire(database, &with_locked_keys(&plain, &[]))).await;
     }
@@ -13658,7 +13664,12 @@ where
     // realm delete): the join has no row locks of its own, so each locked
     // table's rows are locked by key first, in the session's transaction,
     // and the join runs without the clause (`join_lock_split`).
-    let mut join_locked = join_lock_split(database, stmt);
+    // Over a view or a derived table that is done below (`view_locks`).
+    if let Some((code, message)) = view_locks::named(stmt) {
+        return fail_statement(state, stream, &code, &message).await;
+    }
+    let locks_a_view = view_locks::concerns(database, stmt).await;
+    let mut join_locked = if locks_a_view { None } else { join_lock_split(database, stmt) };
     // The relations it locked, for a role held to policies.
     let mut locked: Vec<(String, String)> = Vec::new();
     if let Some((locks, plain)) = &mut join_locked
@@ -14235,6 +14246,10 @@ where
         }
     };
     let stmt = with_viewdefs.as_deref().unwrap_or(stmt);
+    if locks_a_view {
+        let reader = reader.as_deref().filter(|_| !views_checked);
+        return Box::pin(view_locks::run(database, state, stream, stmt, reader, result_formats, omit_description)).await;
+    }
     let expanded_views;
     let mut stores_read = false;
     let stmt = if database.has_table(crate::core::rql::views::VIEW_TABLE) {

@@ -1176,6 +1176,11 @@ impl NativeSession {
         {
             return true;
         }
+        // A locking clause that names what its FROM does not have: refused
+        // there, and ignored by the engine.
+        if super::view_locks::named(stmt).is_some() {
+            return true;
+        }
         // `rdb_index_check(…)`, `rdb_verify_table(…)`, `rdb_verify_database()`:
         // pgwire's path answers them (rows, and notices for the remarks); the
         // engine has no such function. The byte search keeps the parse off

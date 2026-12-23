@@ -574,7 +574,7 @@ where
 
 /// Ends the block a statement opened for itself and sends its reply, with a
 /// command tag where the reply has none, or its error.
-async fn answer<S>(
+pub(super) async fn answer<S>(
     database: &Arc<Database>,
     state: &mut SessionState,
     stream: &mut S,

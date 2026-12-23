@@ -1749,6 +1749,12 @@ change to the committed version if the row still qualifies (or skips it).
 
 ### Row locks (`FOR UPDATE`, `FOR SHARE`, `SKIP LOCKED`, `NOWAIT`)
 
+Over a view or a derived table the rows of the tables it reads are locked, at
+every depth, by their primary keys. Refused (0A000): a view that is a `UNION`
+leaving out equal rows, one over a table without a key or with row-level
+security, a view joined by `USING` or `NATURAL` and read as `*`, and more than
+50,000 rows.
+
 A locking read takes each row's lock and waits (bounded) for a holder. A
 writer honours them, but how it meets one depends on timing:
 
