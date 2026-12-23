@@ -338,7 +338,8 @@ pub(super) fn refusal(root: &str, path: &str, new: bool) -> Option<String> {
         .iter()
         .find(|n| {
             n.was_given(path)
-                || (new && n.kin && n.dirs.iter().any(|at| overlap(at, path)))
+                || (new
+                    && n.dirs.iter().any(|at| overlap(at, path) && (n.kin || has_partition(at, &own_uids(&n.root)))))
                 || (new && n.tables.iter().any(|(at, table)| overlap(at, path) && has_table(&n.root, at, table)))
         })
         .map(|n| format!("{path} is a storage location of another database, {:?}: each needs a directory of its own", n.name))
@@ -372,8 +373,10 @@ pub(super) fn settle(state: &mut PoolState, root: &str) -> bool {
     }
     for mut location in judged {
         let path = location.path.clone();
+        // Another database's own directory: never followed, whatever is there.
+        let foreign = super::in_another_database(root, &path, location.role, false);
         location.confirmed =
-            real(Path::new(&path)).starts_with(&own) || id.is_some_and(|id| register.holds(&id, &path));
+            !foreign && (real(Path::new(&path)).starts_with(&own) || id.is_some_and(|id| register.holds(&id, &path)));
         let mut tables: Vec<String> = state
             .placements
             .iter()
@@ -390,7 +393,8 @@ pub(super) fn settle(state: &mut PoolState, root: &str) -> bool {
         let mut waits: Vec<String> = Vec::new();
         for table in tables {
             let follows = location.confirmed
-                || (location.role == LocationRole::Primary
+                || (!foreign
+                    && location.role == LocationRole::Primary
                     && has_table(root, &path, &table)
                     && !others.iter().any(|n| n.keeps(&path, &table)));
             if follows {
@@ -407,7 +411,7 @@ pub(super) fn settle(state: &mut PoolState, root: &str) -> bool {
             state.locations.push(location);
             continue;
         }
-        let used = opens > 0 || (location.role == LocationRole::Primary && has_partition(&path, &uids));
+        let used = opens > 0 || (!foreign && location.role == LocationRole::Primary && has_partition(&path, &uids));
         warn!(
             "the database in {root} has the storage location {path}, and nothing says that the operator of this server \
              added it: it takes no new tables{}. If it is yours, confirm it with STORAGE ADD LOCATION '{path}' in that \
@@ -688,6 +692,120 @@ mod tests {
         assert_eq!(one.location_of("secret"), None);
         assert_eq!(one.location_of("mine").as_deref(), Some(disk.as_str()), "no other database has a table of the name");
         close(one);
+    }
+
+    /// A mirror holds the database's catalogue. Made a primary location since,
+    /// it is still this database's, and its tables are served.
+    #[test]
+    fn a_mirror_made_primary_goes_on_serving_its_tables() {
+        for identity_there in [true, false] {
+            let server = Server::new(&["shop"]);
+            let disk = server.disk("m");
+            std::fs::write(Path::new(&disk).join(DATABASE_MARKER_FILE), b"").unwrap();
+            if identity_there {
+                let own = Path::new(&server.root("shop")).join(identity::IDENTITY_FILE);
+                std::fs::copy(own, Path::new(&disk).join(identity::IDENTITY_FILE)).unwrap();
+            }
+            table_in(&disk, "orders");
+            server.pool_file("shop", &[&disk], &[(&disk, "orders")]);
+            for _ in 0..2 {
+                let pool = server.open("shop");
+                assert_eq!(pool.location_of("orders").as_deref(), Some(disk.as_str()));
+                assert!(!pool.is_waiting("orders"));
+                close(pool);
+            }
+            let pool = server.open("shop");
+            assert!(pool.confirm_location(&disk).unwrap().is_some());
+            close(pool);
+            let pool = server.open("shop");
+            assert!(pool.takes_tables(&disk));
+            assert_eq!(pool.location_of("orders").as_deref(), Some(disk.as_str()));
+            close(pool);
+        }
+    }
+
+    /// What is not followed stays in the file: the operator decides about it.
+    #[test]
+    fn a_location_that_is_not_followed_is_held_and_not_erased() {
+        let server = Server::new(&["shop", "other"]);
+        let theirs = server.root("other");
+        table_in(&theirs, "secret");
+        server.pool_file("shop", &[&theirs], &[(&theirs, "secret"), ("/nowhere/at/all", "gone")]);
+        let written = std::fs::read_to_string(Path::new(&server.root("shop")).join(POOL_FILE)).unwrap();
+        for _ in 0..3 {
+            let pool = server.open("shop");
+            assert_eq!(pool.all_paths(), [server.root("shop")]);
+            assert!(pool.is_waiting("secret") && pool.is_waiting("gone"));
+            assert_eq!(pool.location_of("secret"), None);
+            assert!(pool.confirm_location(&theirs).unwrap_err().contains("another database"));
+            close(pool);
+            let kept = Path::new(&server.root("shop")).join(super::super::POOL_FILE_AS_READ);
+            assert_eq!(std::fs::read_to_string(kept).unwrap(), written, "as it was before the first start");
+        }
+        let pool = server.open("shop");
+        assert_eq!(pool.drop_location(&theirs).unwrap(), theirs, "the operator can take it out");
+        close(pool);
+        assert!(Path::new(&theirs).join("secret_schema.db").exists());
+    }
+
+    #[test]
+    fn a_location_spelled_through_its_parent_is_followed() {
+        let server = Server::new(&["shop"]);
+        let (disk, _) = (server.disk("d"), server.disk("x"));
+        let spelled = server.disks.path().join("x/../d").to_string_lossy().into_owned();
+        table_in(&disk, "orders");
+        server.pool_file("shop", &[&spelled], &[(&spelled, "orders")]);
+        for _ in 0..2 {
+            let pool = server.open("shop");
+            assert_eq!(pool.location_of("orders").as_deref(), Some(spelled.as_str()));
+            close(pool);
+        }
+        // Into another database's directory it leads no more than directly.
+        let server = Server::new(&["shop", "other"]);
+        let spelled = format!("{}/../other", server.root("shop"));
+        table_in(&server.root("other"), "secret");
+        server.pool_file("shop", &[&spelled], &[(&spelled, "secret")]);
+        let pool = server.open("shop");
+        assert!(pool.is_waiting("secret"));
+        assert!(pool.confirm_location(&spelled).is_err());
+        close(pool);
+    }
+
+    /// A branch 1.2.9 made has an identity of its own and nothing in the
+    /// register: its pool file and its maps say whose files those are.
+    #[test]
+    fn a_branch_with_its_own_identity_is_not_given_its_parents_directory() {
+        let server = Server::new(&["shop", "copy", "third"]);
+        let disk = server.disk("d");
+        let uid = 0x33u64;
+        for name in ["shop", "copy"] {
+            std::fs::write(Path::new(&server.root(name)).join(format!("{PREFIX}{uid:016x}_map_0.db")), b"map").unwrap();
+        }
+        std::fs::write(Path::new(&disk).join(format!("{PREFIX}{uid:016x}_00000000.db")), b"rows").unwrap();
+        server.pool_file("shop", &[&disk], &[]);
+        let root = server.root("copy");
+        let moved = format!("{root}/pool-location-0");
+        std::fs::create_dir_all(&moved).unwrap();
+        server.pool_file("copy", &[&moved], &[]);
+        let file = Path::new(&root).join(POOL_FILE);
+        let text = std::fs::read_to_string(&file).unwrap() + &format!("alias\t{disk}\t{moved}\n");
+        std::fs::write(&file, text).unwrap();
+
+        let copy = server.open("copy");
+        for at in [disk.clone(), format!("{disk}/deeper")] {
+            let refused = copy.add_location(&at, LocationRole::Primary, 1, true).unwrap_err();
+            assert!(refused.contains("another database"), "{refused}");
+        }
+        assert_eq!(copy.partition_dir_now(&disk).as_deref(), Some(moved.as_str()));
+        close(copy);
+        // Nor is anyone else, while the parent has partitions there.
+        let third = server.open("third");
+        assert!(third.add_location(&disk, LocationRole::Primary, 1, true).is_err());
+        close(third);
+        let shop = server.open("shop");
+        assert!(shop.confirm_location(&disk).unwrap().is_some(), "the parent still can");
+        assert!(shop.takes_tables(&disk));
+        close(shop);
     }
 
     /// Two databases with tables in one directory: neither is copied with the

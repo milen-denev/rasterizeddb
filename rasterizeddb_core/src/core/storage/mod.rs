@@ -436,6 +436,7 @@ impl StorageManager {
                 // ([`data_locations`]), so a line not followed here is taken
                 // out of it before they do.
                 if left_out {
+                    keep_as_read(&path, &text);
                     manager.persist();
                 }
             }
@@ -811,8 +812,23 @@ impl StorageManager {
             }
         }
 
+        // A copy's partition maps name the original's directory, and an alias
+        // says where those files are here. With the directory itself in the
+        // pool they would be read and written in the original's.
+        if let Some((from, to)) = self
+            .state
+            .read()
+            .aliases
+            .iter()
+            .find(|(from, _)| contains_path(from, &path) || contains_path(&path, from) || same_directory(from, &path))
+        {
+            return Err(format!(
+                "{path} cannot be a storage location of this database: it is a copy of another database, whose files are in \
+                 {from}. Its own are in {to}"
+            ));
+        }
         if self.guarded {
-            if in_another_database(root, &path, role) {
+            if in_another_database(root, &path, role, true) {
                 return Err(format!("{path} is another database's directory, or holds this one's"));
             }
             if let Some(why) = operator_locations::refusal(root, &path, true) {
@@ -862,7 +878,7 @@ impl StorageManager {
         let Some(location) = self.unconfirmed().into_iter().find(|l| l.path == path) else {
             return Ok(None);
         };
-        if in_another_database(root, &path, location.role) {
+        if in_another_database(root, &path, location.role, false) {
             return Err(format!("{path} is another database's directory, or holds this one's"));
         }
         if let Some(why) = operator_locations::refusal(root, &path, false) {
@@ -930,7 +946,11 @@ impl StorageManager {
         // database's.
         let mut only_there: Vec<&str> =
             waiting.iter().filter(|table| !operator_locations::in_own_directory(root, table)).map(String::as_str).collect();
-        if !only_there.is_empty() && operator_locations::refusal(root, &path, false).is_none() {
+        let role = state.held_locations.iter().find(|l| l.path == path).map_or(LocationRole::Primary, |l| l.role);
+        if !only_there.is_empty()
+            && !in_another_database(root, &path, role, false)
+            && operator_locations::refusal(root, &path, false).is_none()
+        {
             only_there.sort_unstable();
             return Err(format!(
                 "{path} is recorded as holding table(s) that wait for it to be confirmed: {}. Confirm it with \
@@ -1928,6 +1948,23 @@ fn first_location(text: &str) -> Option<String> {
         )
 }
 
+/// Where the pool file is kept as it was read, before the first rewrite that
+/// does not follow all of it: for an operator whose line was one of those.
+const POOL_FILE_AS_READ: &str = "db_storage.cfg.as_read";
+
+/// Writes `text` beside the pool file `path`, once: what a later start reads
+/// is this server's own rewriting.
+fn keep_as_read(path: &Path, text: &str) {
+    let kept = path.with_file_name(POOL_FILE_AS_READ);
+    if kept.exists() {
+        return;
+    }
+    match std::fs::write(&kept, text) {
+        Ok(()) => warn!("{} is kept as it was in {}", path.display(), kept.display()),
+        Err(e) => error!("{} could not be kept as it was in {}: {e}", path.display(), kept.display()),
+    }
+}
+
 /// Applies a rendered pool file to `state`.
 ///
 /// Tab-separated rather than a serialisation format: paths contain spaces and
@@ -1939,7 +1976,13 @@ fn parse_into(text: &str, root: &str, state: &mut PoolState) -> Result<(), Strin
 }
 
 /// [`parse_into`]; and, `guarded`, following no line that sends this database
-/// into another's files. Returns whether one was left out.
+/// into another's files. Returns whether there was one, so that the file has
+/// to be written again.
+///
+/// A location or a table that is not followed is held: it stays in the file
+/// as `unconfirmed` and closed, for the operator to decide. One taken out of
+/// the file would be lost to every build, and a line that looks wrong here
+/// may be an operator's.
 ///
 /// `guarded` where customers share the server (a tenancy policy). A table's
 /// name was once written unescaped, so a name with a line break in it wrote
@@ -2021,33 +2064,32 @@ fn parse_pool(text: &str, root: &str, state: &mut PoolState, guarded: bool) -> R
                     locations[0].enabled = enabled.trim() != "disabled";
                     continue;
                 }
-                if guarded && in_another_database(root, &path, role) {
-                    error!(
-                        "{POOL_FILE} in {root}, line {}: {path:?} is another database's directory, so it is not \
-                         a storage location of this one",
-                        number + 1
-                    );
-                    left_out = true;
-                    continue;
-                }
-                locations.push(StorageLocation {
+                let mut location = StorageLocation {
                     path,
                     role,
                     weight: weight.max(1),
                     enabled: enabled.trim() != "disabled",
                     confirmed: true,
-                });
+                };
+                if guarded && in_another_database(root, &location.path, role, false) {
+                    error!(
+                        "{POOL_FILE} in {root}, line {}: {:?} is another database's directory, so it is not used as \
+                         a storage location of this one, and what the file places there stays closed",
+                        number + 1,
+                        location.path
+                    );
+                    left_out = true;
+                    location.confirmed = false;
+                    held_locations.push(location);
+                    continue;
+                }
+                locations.push(location);
             }
             "unconfirmed" => match fields.collect::<Vec<_>>().as_slice() {
                 ["location", role, weight, enabled, path] => {
                     let role = LocationRole::parse(role).ok_or_else(|| at("unconfirmed location"))?;
-                    let path = normalize(path);
-                    if guarded && in_another_database(root, &path, role) {
-                        left_out = true;
-                        continue;
-                    }
                     held_locations.push(StorageLocation {
-                        path,
+                        path: normalize(path),
                         role,
                         weight: weight.trim().parse::<u32>().map_err(|_| at("location weight"))?.max(1),
                         enabled: enabled.trim() != "disabled",
@@ -2055,12 +2097,7 @@ fn parse_pool(text: &str, root: &str, state: &mut PoolState, guarded: bool) -> R
                     });
                 }
                 ["table", place, name @ ..] if !name.is_empty() => {
-                    let place = normalize(place);
-                    if locations.iter().chain(&held_locations).any(|l| l.path == place) {
-                        held_tables.insert(name.join("\t"), place);
-                    } else {
-                        left_out = true;
-                    }
+                    held_tables.insert(name.join("\t"), normalize(place));
                 }
                 _ => return Err(at("unconfirmed")),
             },
@@ -2083,12 +2120,19 @@ fn parse_pool(text: &str, root: &str, state: &mut PoolState, guarded: bool) -> R
                 }
                 let backend = TableBackend::parse(at_path);
                 if guarded && backend.directory().is_some_and(|dir| !locations.iter().any(|l| l.path == dir)) {
+                    // Its files in the database's own directory are what it
+                    // has; without them it would open there as empty.
+                    let here = operator_locations::in_own_directory(root, &name);
                     error!(
                         "{POOL_FILE} in {root}, line {}: table {name:?} is placed in a directory that is not a \
-                         storage location of this database, so the line is not followed",
-                        number + 1
+                         storage location of this database, so the line is not followed and the table {}",
+                        number + 1,
+                        if here { "opens from the database's own directory" } else { "stays closed" }
                     );
                     left_out = true;
+                    if let Some(dir) = backend.directory().filter(|_| !here) {
+                        held_tables.insert(name, normalize(dir));
+                    }
                     continue;
                 }
                 placements.insert(name, backend.as_spec());
@@ -2105,6 +2149,8 @@ fn parse_pool(text: &str, root: &str, state: &mut PoolState, guarded: bool) -> R
     if version.is_none() {
         return Err("no version line".to_string());
     }
+    // A table with a line that is followed waits for none.
+    held_tables.retain(|table, _| !placements.contains_key(table));
 
     // A placement naming a directory the pool no longer lists is the one
     // inconsistency that loses data quietly, so it is reported and the table is
@@ -2143,10 +2189,14 @@ const DATABASE_MARKER_FILE: &str = "db_data_schema.db";
 /// Databases are directories side by side in the default database's own
 /// (`<data>/<name>`). A mirror (`BACKUP` role) elsewhere looks like a database
 /// too, being a copy of this one, so only a location for tables is held to
-/// that there.
-fn in_another_database(root: &str, path: &str, role: LocationRole) -> bool {
+/// that there. `new`: it is named now, and anything that looks like a database
+/// is refused. One this database has already may have been its mirror, made a
+/// primary location since: that is another's only if something there says so.
+fn in_another_database(root: &str, path: &str, role: LocationRole, new: bool) -> bool {
     let is_database = |dir: &Path| dir.join(DATABASE_MARKER_FILE).exists();
-    if Path::new(path).components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+    if Path::new(path).components().any(|c| matches!(c, std::path::Component::ParentDir))
+        && (new || std::fs::canonicalize(path).is_err())
+    {
         return true;
     }
     // As the file system has them, so a link is no way in.
@@ -2168,7 +2218,22 @@ fn in_another_database(root: &str, path: &str, role: LocationRole) -> bool {
             return child != root && is_database(&child);
         }
     }
-    role == LocationRole::Primary && is_database(&path)
+    role == LocationRole::Primary && is_database(&path) && (new || says_it_is_another(&root, &path))
+}
+
+/// Whether the directory `path`, which has a catalogue, says that it is a
+/// database other than the one in `root`: by a pool file written for it, or by
+/// its identity.
+fn says_it_is_another(root: &Path, path: &Path) -> bool {
+    use crate::core::database::identity;
+    if pool_file_root(path).is_some_and(|at| same_directory(&at, &path.to_string_lossy())) {
+        return true;
+    }
+    match (identity::read(path), identity::read(root)) {
+        (Ok(Some(there)), Ok(Some(own))) => there != own,
+        (Ok(None), _) => false,
+        _ => true,
+    }
 }
 
 /// Picks a directory for a new table.
