@@ -770,7 +770,7 @@ fn any_type_name(cell: &crate::core::row::row::Column, declared: Option<&crate::
         return Some(own);
     }
     let ty = match (&cell.column_type, declared) {
-        (DbType::STRING, Some(declared @ (DbType::JSONB | DbType::JSONTEXT | DbType::JSON | DbType::TSVECTOR))) => declared,
+        (DbType::STRING, Some(declared @ (DbType::JSONB | DbType::JSONTEXT | DbType::JSON | DbType::TSVECTOR | DbType::RECORD))) => declared,
         (DbType::JSON, Some(declared @ DbType::JSONTEXT)) => declared,
         (ty, _) => ty,
     };
@@ -785,6 +785,7 @@ fn any_type_name(cell: &crate::core::row::row::Column, declared: Option<&crate::
         | DbType::MACADDR
         | DbType::MACADDR8
         | DbType::TSVECTOR
+        | DbType::RECORD
         | DbType::POINT
         | DbType::LINE
         | DbType::LSEG

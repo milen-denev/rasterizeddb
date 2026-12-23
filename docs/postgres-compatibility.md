@@ -423,7 +423,7 @@ from the rows it is refused (0A000).
 Rewritten to the statements they stand for before anything else reads them:
 `TABLE t`; a CTE's `AS [NOT] MATERIALIZED`; `INSERT … DEFAULT VALUES`;
 `SELECT … INTO [TEMP] t`; `CREATE UNLOGGED TABLE` (a table here is always
-logged, which an unlogged one is allowed to be); `ROW(a, b)`;
+logged, which an unlogged one is allowed to be); `ROW(a, b)` beside another row;
 `a [NOT] SIMILAR TO p`; `UPDATE … SET (a, b) = (x, y)` and `= (SELECT p, q
 …)` (one scalar subquery per column, so a volatile function in it runs once
 per column; a list mixing an aggregate with a plain value, `(SELECT
@@ -1902,12 +1902,13 @@ source) all run now and are no longer gaps. What is still missing:
 - **Functions**: `pg_get_viewdef` answers the view's query as it was
   written (what `pg_views.definition` shows), where PostgreSQL prints its own
   layout of it, one select item to a line; the pretty flag and the wrap
-  column change nothing. A whole row is a value only as JSON (`row_to_json(t)`,
-  `to_jsonb(t)`, `json_agg(x)`, `json_build_object('t', t)`), counted
-  (`count(t)`) and tested (`t IS NOT NULL`): `SELECT t FROM t`, `t::text`,
-  `array_agg(t)` and `json_agg(DISTINCT t)` are not (`jsonb_agg(DISTINCT t)`
-  is). So with `NEW`, `OLD` and `record` variables in PL/pgSQL: they are read
-  as JSON, compared (`OLD.* IS DISTINCT FROM NEW.*`), tested for NULL and
+  column change nothing. A row, `ROW(a, b)`, `(a, b)` or a table's whole row
+  (`SELECT t FROM t`), is a value of type `record`: shown, sent and copied as
+  PostgreSQL's, compared, sorted, grouped, and taken by `array_agg`,
+  `json_agg` and `to_json`. A table's row is described as `record` too, where
+  PostgreSQL names the table's own type, and no column may be of one
+  (`CREATE TABLE … AS SELECT t FROM t` is refused, 42P16). `NEW`, `OLD`
+  and `record` variables in PL/pgSQL are read as JSON, compared (`OLD.* IS DISTINCT FROM NEW.*`), tested for NULL and
   written out (`NEW.*`), and elsewhere refused as whole values (0A000).
   Missing: `range_agg`, the XML functions,
   `NESTED PATH` and `PASSING` in `JSON_TABLE`, `WITH UNIQUE KEYS` in

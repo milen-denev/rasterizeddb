@@ -528,3 +528,186 @@ const WINDOW_TYPES: &[Types] = &[
 async fn lists_and_other_aggregates_are_made_over_a_window() {
     everywhere("expression_shape_windowed", COLLECTED, COLLECTED_REFUSED, WINDOW_TYPES).await;
 }
+
+const ROW_VALUES: &[Answer] = &[
+    ("SELECT ROW(1, 'a')", "(1,a)"),
+    ("SELECT (1, 'a')", "(1,a)"),
+    ("SELECT ROW(a, b) FROM t ORDER BY id", r#"(10,x) / (20,"y, ""q""") / (,) / (10,"")"#),
+    ("SELECT (a, b) FROM t ORDER BY id", r#"(10,x) / (20,"y, ""q""") / (,) / (10,"")"#),
+    ("SELECT id, (a, b) AS p, n FROM t ORDER BY id", r#"1|(10,x)|1.50 / 2|(20,"y, ""q""")|2.25 / 3|(,)|NULL / 4|(10,"")|0.00"#),
+    ("SELECT ROW(t.a, u.v) FROM t JOIN u ON u.tid = t.id ORDER BY u.id", "(10,5) / (10,6) / (20,7)"),
+    ("SELECT ROW()", "()"),
+    ("SELECT ROW(1)", "(1)"),
+    ("SELECT ROW(NULL, NULL)", "(,)"),
+    ("SELECT ROW(NULL, NULL) IS NULL", "t"),
+    ("SELECT ROW(1, NULL) IS NULL, ROW(1, NULL) IS NOT NULL, ROW(1,2) IS NOT NULL", "f|f|t"),
+    ("SELECT row_to_json(ROW(1,'a'))", r#"{"f1":1,"f2":"a"}"#),
+    ("SELECT row_to_json(ROW(a, b)) FROM t ORDER BY id", r#"{"f1":10,"f2":"x"} / {"f1":20,"f2":"y, \"q\""} / {"f1":null,"f2":null} / {"f1":10,"f2":""}"#),
+    ("SELECT to_jsonb(ROW(a, b)) FROM t ORDER BY id", r#"{"f1": 10, "f2": "x"} / {"f1": 20, "f2": "y, \"q\""} / {"f1": null, "f2": null} / {"f1": 10, "f2": ""}"#),
+    ("SELECT to_json((a, b)) FROM t ORDER BY id", r#"{"f1":10,"f2":"x"} / {"f1":20,"f2":"y, \"q\""} / {"f1":null,"f2":null} / {"f1":10,"f2":""}"#),
+    ("SELECT json_agg(ROW(a, b) ORDER BY id) FROM t", r#"[{"f1":10,"f2":"x"}, 
+ {"f1":20,"f2":"y, \"q\""}, 
+ {"f1":null,"f2":null}, 
+ {"f1":10,"f2":""}]"#),
+    ("SELECT jsonb_agg((a, b) ORDER BY id) FROM t", r#"[{"f1": 10, "f2": "x"}, {"f1": 20, "f2": "y, \"q\""}, {"f1": null, "f2": null}, {"f1": 10, "f2": ""}]"#),
+    ("SELECT array_agg(ROW(a, b) ORDER BY id) FROM t", r#"{"(10,x)","(20,\"y, \"\"q\"\"\")","(,)","(10,\"\")"}"#),
+    ("SELECT count(ROW(a, b)) FROM t", "4"),
+    ("SELECT count(DISTINCT (a, b)) FROM t", "4"),
+    ("SELECT count(DISTINCT ROW(a, ok)) FROM t", "3"),
+    ("SELECT ROW(1, 'a')::text", "(1,a)"),
+    ("SELECT (a, b)::text FROM t ORDER BY id", r#"(10,x) / (20,"y, ""q""") / (,) / (10,"")"#),
+    ("SELECT ROW(a, b) = ROW(10, 'x') FROM t ORDER BY id", "t / f / NULL / f"),
+    ("SELECT (a, b) = (10, 'x') FROM t ORDER BY id", "t / f / NULL / f"),
+    ("SELECT id FROM t WHERE (a, b) = (10, 'x')", "1"),
+    ("SELECT id FROM t WHERE ROW(a, b) IS NULL", "3"),
+    ("SELECT id FROM t WHERE (a, b) IS NOT NULL ORDER BY 1", "1 / 2 / 4"),
+    ("SELECT id, (a, b) IS NULL FROM t ORDER BY 1", "1|f / 2|f / 3|t / 4|f"),
+    ("SELECT id, ROW(a, b) IS NOT NULL FROM t ORDER BY 1", "1|t / 2|t / 3|f / 4|t"),
+    ("SELECT ROW(id, n, d, ok, arr, js, ip) FROM t ORDER BY id", r#"(1,1.50,2026-01-02,t,"{1,2,3}","{""a"": [1, 2], ""k"": 1}",10.0.0.1/8) / (2,2.25,2026-02-03,f,{4},"{""k"": 2}",192.168.1.0/24) / (3,,,,,,) / (4,0.00,2026-03-04,t,{},[],::1)"#),
+    ("SELECT ROW(1, ROW(2, 3))", r#"(1,"(2,3)")"#),
+    ("SELECT ((1, 2), 3)", r#"("(1,2)",3)"#),
+    (r#"SELECT ROW('a b', 'c"d', 'e\f', '', ' ', 'g(h', 'x,y')"#, r#"("a b","c""d","e\\f",""," ","g(h","x,y")"#),
+    ("SELECT pg_typeof(ROW(1,2))", "record"),
+    ("SELECT pg_typeof((a, b)) FROM t WHERE id = 1", "record"),
+    ("SELECT ROW(a + 1, upper(b)) FROM t ORDER BY id", r#"(11,X) / (21,"Y, ""Q""") / (,) / (11,"")"#),
+    ("SELECT a, ROW(a, count(*)) FROM t GROUP BY a ORDER BY a", "10|(10,2) / 20|(20,1) / NULL|(,1)"),
+    ("SELECT ROW(count(*), sum(a)) FROM t", "(4,40)"),
+    ("SELECT ROW(a, b) FROM t WHERE id = 1 UNION ALL SELECT ROW(1, 'z')", "(10,x) / (1,z)"),
+    ("SELECT DISTINCT ROW(a, ok) FROM t ORDER BY 1", "(10,t) / (20,f) / (,)"),
+    ("SELECT ROW(a, b) FROM t ORDER BY ROW(a, b)", r#"(10,"") / (10,x) / (20,"y, ""q""") / (,)"#),
+    ("SELECT id FROM t ORDER BY (a, b)", "4 / 1 / 2 / 3"),
+    ("SELECT id FROM t ORDER BY ROW(a, b) DESC", "3 / 2 / 1 / 4"),
+    ("SELECT s.r FROM (SELECT ROW(a, b) AS r FROM t WHERE id = 1) s", "(10,x)"),
+    ("WITH c AS (SELECT (a, b) AS r FROM t) SELECT r FROM c ORDER BY r", r#"(10,"") / (10,x) / (20,"y, ""q""") / (,)"#),
+    ("SELECT CASE WHEN a = 10 THEN ROW(a, b) END FROM t ORDER BY id", r#"(10,x) / NULL / NULL / (10,"")"#),
+    ("SELECT coalesce(ROW(a, b), ROW(1, 'x')) FROM t WHERE id = 1", "(10,x)"),
+    ("SELECT (SELECT ROW(max(v), min(w)) FROM u WHERE u.tid = t.id) FROM t ORDER BY id", "(6,p) / (7,r) / (,) / (,)"),
+    ("SELECT id, ROW(t.*) FROM t WHERE id = 1", r#"1|(1,10,x,1.50,"{""a"": [1, 2], ""k"": 1}",2026-01-02,t,"{1,2,3}",10.0.0.1/8)"#),
+    ("SELECT ROW(t.*, 5) FROM t WHERE id = 1", r#"(1,10,x,1.50,"{""a"": [1, 2], ""k"": 1}",2026-01-02,t,"{1,2,3}",10.0.0.1/8,5)"#),
+    ("SELECT row_to_json(ROW(t.*)) FROM t WHERE id = 1", r#"{"f1":1,"f2":10,"f3":"x","f4":1.50,"f5":{"a": [1, 2], "k": 1},"f6":"2026-01-02","f7":true,"f8":[1,2,3],"f9":"10.0.0.1/8"}"#),
+    ("SELECT ROW(a, b) FROM t LIMIT 0", ""),
+    ("SELECT ROW(t.a, u.v) FROM t LEFT JOIN u ON u.tid = t.id ORDER BY t.id, u.id", "(10,5) / (10,6) / (20,7) / (,) / (10,)"),
+    ("SELECT max(ROW(a, b)) FROM t", "(,)"),
+    ("SELECT ROW(1, 2) < ROW(1, 3), (1, 2) <> (1, 2), ROW(1, NULL) = ROW(1, 2), (2, NULL) > (1, 2)", "t|f|NULL|t"),
+    ("SELECT ROW(1,2) IS DISTINCT FROM ROW(1,3)", "t"),
+    ("SELECT json_build_object('p', ROW(1, 'a'))", r#"{"p" : {"f1":1,"f2":"a"}}"#),
+    ("SELECT jsonb_build_array(ROW(a, b)) FROM t ORDER BY id", r#"[{"f1": 10, "f2": "x"}] / [{"f1": 20, "f2": "y, \"q\""}] / [{"f1": null, "f2": null}] / [{"f1": 10, "f2": ""}]"#),
+];
+
+const ROW_USES: &[Answer] = &[
+    ("SELECT array_agg((a, b) ORDER BY id) FROM t GROUP BY ok ORDER BY ok", r#"{"(20,\"y, \"\"q\"\"\")"} / {"(10,x)","(10,\"\")"} / {"(,)"}"#),
+    ("SELECT ROW(a, b) || 'x' FROM t WHERE id = 1", "(10,x)x"),
+    ("SELECT concat(ROW(a, b), 'x') FROM t ORDER BY id", r#"(10,x)x / (20,"y, ""q""")x / (,)x / (10,"")x"#),
+    ("SELECT format('%s', ROW(1, 2))", "(1,2)"),
+    ("SELECT ARRAY[ROW(1, 'a'), ROW(2, 'b c')]", r#"{"(1,a)","(2,\"b c\")"}"#),
+    ("SELECT (ROW(1, 2)).f1", "1"),
+    ("VALUES (ROW(1, 2)), (ROW(3, 4))", "(1,2) / (3,4)"),
+    ("SELECT (a, b) IN ((10, 'x'), (20, 'z')) FROM t ORDER BY id", "t / f / NULL / f"),
+    ("SELECT string_agg(ROW(a, b)::text, ';' ORDER BY id) FROM t", r#"(10,x);(20,"y, ""q""");(,);(10,"")"#),
+    ("SELECT ROW (1, 2)", "(1,2)"),
+    ("SELECT row(a) FROM t ORDER BY id", "(10) / (20) / () / (10)"),
+    ("SELECT ROW(a, b) row, id FROM t WHERE id = 1", "(10,x)|1"),
+    ("SELECT t FROM t ORDER BY id", r#"(1,10,x,1.50,"{""a"": [1, 2], ""k"": 1}",2026-01-02,t,"{1,2,3}",10.0.0.1/8) / (2,20,"y, ""q""",2.25,"{""k"": 2}",2026-02-03,f,{4},192.168.1.0/24) / (3,,,,,,,,) / (4,10,"",0.00,[],2026-03-04,t,{},::1)"#),
+    ("SELECT t.* , t FROM t WHERE id=1", r#"1|10|x|1.50|{"a": [1, 2], "k": 1}|2026-01-02|t|{1,2,3}|10.0.0.1/8|(1,10,x,1.50,"{""a"": [1, 2], ""k"": 1}",2026-01-02,t,"{1,2,3}",10.0.0.1/8)"#),
+    ("SELECT t::text FROM t WHERE id = 1", r#"(1,10,x,1.50,"{""a"": [1, 2], ""k"": 1}",2026-01-02,t,"{1,2,3}",10.0.0.1/8)"#),
+    ("SELECT pg_typeof(t) FROM t WHERE id = 1", "t"),
+    ("SELECT array_agg(u) FROM u", r#"{"(1,1,5,p)","(2,1,6,q)","(3,2,7,r)","(4,9,8,s)"}"#),
+    ("SELECT array_agg(u ORDER BY id DESC) FROM u", r#"{"(4,9,8,s)","(3,2,7,r)","(2,1,6,q)","(1,1,5,p)"}"#),
+    ("SELECT max(u) FROM u", "(4,9,8,s)"),
+    ("SELECT s FROM (SELECT u FROM u) s", r#"("(1,1,5,p)") / ("(2,1,6,q)") / ("(3,2,7,r)") / ("(4,9,8,s)")"#),
+    ("SELECT u FROM t LEFT JOIN u ON u.tid = t.id ORDER BY t.id, u.id", "(1,1,5,p) / (2,1,6,q) / (3,2,7,r) / NULL / NULL"),
+    ("SELECT (u).v FROM u", "5 / 6 / 7 / 8"),
+    ("SELECT DISTINCT u FROM u ORDER BY u", "(1,1,5,p) / (2,1,6,q) / (3,2,7,r) / (4,9,8,s)"),
+    ("SELECT count(*), u FROM u GROUP BY u ORDER BY u", "1|(1,1,5,p) / 1|(2,1,6,q) / 1|(3,2,7,r) / 1|(4,9,8,s)"),
+    ("SELECT concat(u) FROM u", "(1,1,5,p) / (2,1,6,q) / (3,2,7,r) / (4,9,8,s)"),
+    ("SELECT u = u FROM u", "t / t / t / t"),
+    ("SELECT id FROM u ORDER BY u", "1 / 2 / 3 / 4"),
+    ("SELECT ROW(1.5, DATE '2026-01-01', NULL::int, true, 2.0::float8)", "(1.5,2026-01-01,,t,2)"),
+    ("SELECT (u).id, (u).w FROM u WHERE (u).v > 6 ORDER BY 1", "3|r / 4|s"),
+    ("SELECT (t).js->>'k' FROM t ORDER BY id", "1 / 2 / NULL / NULL"),
+    ("SELECT u.id FROM u JOIN u AS x ON x = u ORDER BY 1", "1 / 2 / 3 / 4"),
+    ("SELECT id, ROW(a, b) IS NOT DISTINCT FROM ROW(10, 'x'::text) FROM t ORDER BY id", "1|t / 2|f / 3|f / 4|f"),
+    ("SELECT json_agg(DISTINCT u) FROM u", r#"[{"id":1,"tid":1,"v":5,"w":"p"}, 
+ {"id":2,"tid":1,"v":6,"w":"q"}, 
+ {"id":3,"tid":2,"v":7,"w":"r"}, 
+ {"id":4,"tid":9,"v":8,"w":"s"}]"#),
+    ("SELECT jsonb_agg(DISTINCT u) FROM u", r#"[{"v": 5, "w": "p", "id": 1, "tid": 1}, {"v": 6, "w": "q", "id": 2, "tid": 1}, {"v": 7, "w": "r", "id": 3, "tid": 2}, {"v": 8, "w": "s", "id": 4, "tid": 9}]"#),
+    ("SELECT json_agg(DISTINCT ROW(ok, a) ORDER BY ROW(ok, a)) FROM t", r#"[{"f1":false,"f2":20}, 
+ {"f1":true,"f2":10}, 
+ {"f1":null,"f2":null}]"#),
+    ("SELECT array_agg(u) OVER (ORDER BY id) FROM u ORDER BY id", r#"{"(1,1,5,p)"} / {"(1,1,5,p)","(2,1,6,q)"} / {"(1,1,5,p)","(2,1,6,q)","(3,2,7,r)"} / {"(1,1,5,p)","(2,1,6,q)","(3,2,7,r)","(4,9,8,s)"}"#),
+    ("SELECT count(u) OVER () FROM u", "4 / 4 / 4 / 4"),
+    ("SELECT to_json(ARRAY[ROW(1, 2), ROW(3, NULL)])", r#"[{"f1":1,"f2":2},{"f1":3,"f2":null}]"#),
+    ("SELECT (array_agg(ROW(a, b) ORDER BY id))[1] FROM t", "(10,x)"),
+    ("SELECT x FROM (SELECT array_agg(ROW(a, ok) ORDER BY id) AS x FROM t) s", r#"{"(10,t)","(20,f)","(,)","(10,t)"}"#),
+    ("WITH c AS MATERIALIZED (SELECT array_agg(u ORDER BY id) AS x FROM u) SELECT x, to_json(x) FROM c", r#"{"(1,1,5,p)","(2,1,6,q)","(3,2,7,r)","(4,9,8,s)"}|[{"id":1,"tid":1,"v":5,"w":"p"},{"id":2,"tid":1,"v":6,"w":"q"},{"id":3,"tid":2,"v":7,"w":"r"},{"id":4,"tid":9,"v":8,"w":"s"}]"#),
+    ("WITH c AS MATERIALIZED (SELECT id, u FROM u) SELECT u, to_json(c.u) FROM c ORDER BY id", r#"(1,1,5,p)|{"id":1,"tid":1,"v":5,"w":"p"} / (2,1,6,q)|{"id":2,"tid":1,"v":6,"w":"q"} / (3,2,7,r)|{"id":3,"tid":2,"v":7,"w":"r"} / (4,9,8,s)|{"id":4,"tid":9,"v":8,"w":"s"}"#),
+    ("SELECT s.r, count(*) FROM (SELECT ROW(ok, a) AS r FROM t) s GROUP BY s.r ORDER BY s.r", "(f,20)|1 / (t,10)|2 / (,)|1"),
+    ("SELECT ROW(a, count(*)) FROM t GROUP BY a ORDER BY a", "(10,2) / (20,1) / (,1)"),
+    ("SELECT row_to_json(r) FROM (SELECT ROW(1, 2) AS r) s", r#"{"f1":1,"f2":2}"#),
+    ("SELECT (SELECT u FROM u WHERE u.tid = t.id ORDER BY u.id LIMIT 1) FROM t ORDER BY id", "(1,1,5,p) / (3,2,7,r) / NULL / NULL"),
+    ("SELECT t.id, u FROM t LEFT JOIN u ON u.tid = t.id WHERE u IS NULL ORDER BY 1", "3|NULL / 4|NULL"),
+    ("SELECT length(ROW(a, b)::text) FROM t ORDER BY id", "6 / 15 / 3 / 7"),
+    ("SELECT ROW(n, 1.50, avg(n) OVER ()) FROM t WHERE id < 3 ORDER BY id", "(1.50,1.50,1.8750000000000000) / (2.25,1.50,1.8750000000000000)"),
+    ("SELECT concat(avg(a)), to_json(avg(a)), ROW(avg(a)) FROM t", "13.3333333333333333|13.3333333333333333|(13.3333333333333333)"),
+    ("SELECT CASE WHEN id = 1 THEN (1, 2) ELSE (3, 4) END FROM t WHERE id < 3 ORDER BY id", "(1,2) / (3,4)"),
+    ("SELECT nullif(ROW(1, 2), ROW(1, 2)), nullif(ROW(1, 2), ROW(1, 3))", "NULL|(1,2)"),
+    ("SELECT ROW(1, 'a')::text || '!'", "(1,a)!"),
+    ("SELECT v.x FROM (VALUES (ROW(1, 2)), (ROW(3, 4))) AS v(x)", "(1,2) / (3,4)"),
+    ("SELECT (1, 2)::text = '(1,2)'", "t"),
+    ("SELECT (ROW(1, 2)).*", "1|2"),
+    ("SELECT u.id FROM u WHERE u IS DISTINCT FROM ROW(1, 1, 5, 'p'::text) ORDER BY 1", "2 / 3 / 4"),
+    ("SELECT count(*) FROM u WHERE u = ROW(1, 1, 5, 'p'::text)", "1"),
+    ("SELECT ROW(id, w) FROM u WHERE id = 1 UNION SELECT ROW(1, 'p'::text) UNION SELECT ROW(2, 'z'::text) ORDER BY 1", "(1,p) / (2,z)"),
+];
+const ROWS_REFUSED: &[Refusal] = &[
+    ("CREATE TABLE rx AS SELECT ROW(1, 2) AS r", "42P16", r#"column "r" has pseudo-type record"#),
+    ("CREATE TABLE rx AS SELECT array_agg(ROW(id, 2)) AS r FROM u", "42P16", r#"column "r" has pseudo-type record[]"#),
+    ("SELECT ROW(1, 2)::int", "42846", "cannot cast type record to integer"),
+    ("SELECT ROW(a, b)::int FROM t", "42846", "cannot cast type record to integer"),
+    ("SELECT ROW(1, 2) = ROW(1, 2, 3)", "42601", "unequal number of entries in row expressions"),
+    ("SELECT (u).nope FROM u", "42703", "column u.nope does not exist"),
+];
+const ROW_TYPES: &[Types] = &[
+    ("SELECT ROW(1, 'a'), (a, b), t, t::text FROM t", &[2249, 2249, 2249, 25]),
+    ("SELECT array_agg(u), json_agg(DISTINCT u), max(u), count(u) FROM u", &[2287, 114, 2249, 20]),
+    ("SELECT x.r FROM (SELECT ROW(a, b) AS r FROM t) x", &[2249]),
+    ("SELECT ARRAY[ROW(1, 2)], (ROW(1, 2)).f1", &[2287, 23]),
+];
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_is_a_value() {
+    everywhere("expression_shape_rows", ROW_VALUES, ROWS_REFUSED, ROW_TYPES).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_is_read_grouped_and_kept_as_any_value() {
+    everywhere("expression_shape_row_uses", ROW_USES, &[], &[]).await;
+}
+
+/// What `sql`, a `COPY … TO STDOUT`, sends.
+async fn copied(db: &Arc<Database>, s: &mut Session, sql: &str) -> Vec<u8> {
+    Box::pin(handle_simple_query(db, &mut s.state, &mut s.server, sql)).await.unwrap();
+    let said = super::param_type_tests::frames(s, b"Z").await;
+    said.into_iter().filter(|(kind, _)| *kind == b'd').flat_map(|(_, body)| body).collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_row_is_copied_as_text_and_in_its_binary_form() {
+    let db = crate::replication::test_support::in_memory_database().await;
+    let mut s = session(&db);
+    fill(&db, &mut s, "", &[]).await;
+    for (sql, want) in [
+        ("COPY (SELECT id, ROW(a, b) FROM t ORDER BY id) TO STDOUT", "1\t(10,x)\n2\t(20,\"y, \"\"q\"\"\")\n3\t(,)\n4\t(10,\"\")\n"),
+        (
+            "COPY (SELECT id, (a, b) FROM t WHERE id < 3 ORDER BY id) TO STDOUT (FORMAT csv)",
+            "1,\"(10,x)\"\n2,\"(20,\"\"y, \"\"\"\"q\"\"\"\"\"\")\"\n",
+        ),
+    ] {
+        assert_eq!(String::from_utf8(copied(&db, &mut s, sql).await).unwrap(), want, "{sql}");
+    }
+    // `record_send`: the fields, each with its type, a NULL's too.
+    let sent = copied(&db, &mut s, "COPY (SELECT ROW(id, 'p'::text, v + NULL) FROM u WHERE id = 1) TO STDOUT (FORMAT binary)").await;
+    let row = b"\0\x01\0\0\0\x21\0\0\0\x03\0\0\0\x17\0\0\0\x04\0\0\0\x01\0\0\0\x19\0\0\0\x01p\0\0\0\x17\xff\xff\xff\xff";
+    assert!(sent.windows(row.len()).any(|w| w == row), "{sent:?}");
+}

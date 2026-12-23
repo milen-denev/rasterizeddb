@@ -2104,6 +2104,9 @@ pub(crate) fn element_type_of_oid(oid: i32) -> Option<crate::core::db_type::DbTy
         1562 => DbType::VARBIT,
         114 => DbType::JSONTEXT,
         3802 => DbType::JSONB,
+        // (Its element's text is `records::held`, which `format_array` shows
+        // as a record's.)
+        2249 => DbType::RECORD,
         _ => return None,
     })
 }
@@ -2155,6 +2158,9 @@ pub fn hold_array_elements_to(
         let mut canonical =
             crate::core::session_zone::in_utc(|| crate::pgwire::format_column_text_scaled(element.clone(), &encoded, None))
                 .unwrap_or_else(|| text.to_string());
+        if *element == DbType::RECORD {
+            canonical = text.to_string();
+        }
         // A `numeric` keeps the places it was written with, as PostgreSQL's
         // does (`1.50` stays `1.50`, `01.0` is `1.0`); the formatter drops
         // trailing zeros.
@@ -2416,6 +2422,12 @@ pub(crate) fn session_element(text: &str) -> String {
 /// Renders the binary array representation back to `{a,b,NULL}`, nested as
 /// it has dimensions (`{{1,2},{3,4}}`).
 pub fn format_array(raw: &[u8]) -> Option<String> {
+    format_array_as(raw, true)
+}
+
+/// [`format_array`], a record among the elements `shown` as PostgreSQL shows
+/// one, or as the text it reads back from (`records::held`).
+pub(crate) fn format_array_as(raw: &[u8], shown: bool) -> Option<String> {
     let (oid, dims, elements) = decode_array_dims(raw)?;
     if dims.is_empty() {
         return Some("{}".to_string());
@@ -2431,6 +2443,12 @@ pub fn format_array(raw: &[u8]) -> Option<String> {
             None => "NULL".to_string(),
             Some(bytes) => {
                 let mut value = String::from_utf8_lossy(bytes).into_owned();
+                if oid == 2249
+                    && shown
+                    && let Some(shown) = crate::core::rql::records::read_held(&value).and_then(|raw| crate::core::rql::records::text(&raw).ok())
+                {
+                    value = shown;
+                }
                 if zoned {
                     value = session_element(&value);
                 }
@@ -4027,6 +4045,7 @@ pub fn pg_input_type_name(db_type: &crate::core::db_type::DbType) -> &'static st
         DbType::HALFVEC => "halfvec",
         DbType::SPARSEVEC => "sparsevec",
         DbType::TSVECTOR => "tsvector",
+        DbType::RECORD => "record",
         DbType::POLYGON => "polygon",
         DbType::CIRCLE => "circle",
         DbType::INT4RANGE => "int4range",
@@ -4222,6 +4241,7 @@ pub fn encode_literal(db_type: &crate::core::db_type::DbType, literal: &str) -> 
             .or_else(|_| crate::core::text_search::canonical_tsvector(literal.trim()))
             .ok()
             .map(String::into_bytes),
+        DbType::RECORD => crate::core::rql::records::read_held(text),
         DbType::POLYGON => crate::core::pg_types::parse_polygon(text),
         DbType::CIRCLE => crate::core::pg_types::parse_circle(text),
         DbType::INT4RANGE
@@ -4261,6 +4281,7 @@ pub fn has_text_literal(db_type: &crate::core::db_type::DbType) -> bool {
             | DbType::HALFVEC
             | DbType::SPARSEVEC
             | DbType::TSVECTOR
+            | DbType::RECORD
             | DbType::POLYGON
             | DbType::CIRCLE
             | DbType::INT4RANGE

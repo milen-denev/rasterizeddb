@@ -66,6 +66,7 @@ answer! {
     stamp_ = DbType::DATETIME;
     vector_ = DbType::TSVECTOR;
     point_ = DbType::POINT;
+    record_ = DbType::RECORD;
 }
 
 fn as_first(types: &[DbType]) -> DbType {
@@ -328,6 +329,17 @@ pub static MORE: &[More] = &[
     nullable("__RDB_RECORD_JSON_OF", (2, ANY), json_, |a| {
         if is_there(&a[1]) { record_json(&a[2..], if is_there(&a[0]) { ",\n " } else { "," }) } else { Ok(Value::Null) }
     }),
+    // A row as a value, and one an outer join may leave out (`records`).
+    nullable("__RDB_RECORD", (0, ANY), record_, |a| crate::core::rql::records::make(a)),
+    nullable("__RDB_RECORD_OF", (1, ANY), record_, |a| {
+        if is_there(&a[0]) { crate::core::rql::records::make(&a[1..]) } else { Ok(Value::Null) }
+    }),
+    // Of a relation's row it is `__rdb_record_json` (`whole_rows`).
+    f("ROW_TO_JSON", (1, 1), json_, |a| match &a[0] {
+        Value::Data { bytes, db_type: DbType::RECORD } => Ok(data(crate::core::rql::records::json(bytes)?.into_bytes(), DbType::JSONTEXT)),
+        Value::Data { db_type, .. } => Err(format!("function row_to_json({}) does not exist", codec::pg_input_type_name(db_type))),
+        Value::Null => Ok(Value::Null),
+    }),
     // The first argument, evaluated in the zone the second names
     // (`expr::in_its_own_zone`).
     nullable("__RDB_IN_ZONE", (2, 2), as_first, |a| Ok(a[0].clone())),
@@ -400,6 +412,15 @@ pub fn record_fields(index: u16) -> Option<usize> {
         "__RDB_RECORD_JSON" => Some(0),
         "__RDB_ROW_JSON" => Some(1),
         "__RDB_RECORD_JSON_OF" => Some(2),
+        _ => None,
+    }
+}
+
+/// As [`record_fields`], of a call that makes a record.
+pub fn record_value_fields(index: u16) -> Option<usize> {
+    match MORE[index as usize].name {
+        "__RDB_RECORD" => Some(0),
+        "__RDB_RECORD_OF" => Some(1),
         _ => None,
     }
 }
@@ -1396,7 +1417,7 @@ fn array_positions(a: &[Value]) -> Result<Value, String> {
     if dims.len() > 1 {
         return Err("searching for elements in multidimensional arrays is not supported".to_string());
     }
-    let wanted = (!a[1].is_null()).then(|| text_of(&a[1]).into_bytes());
+    let wanted = (!a[1].is_null()).then(|| element_text(&a[1]).into_bytes());
     let found: Vec<String> = elements
         .iter()
         .enumerate()
@@ -1568,6 +1589,9 @@ fn element_json(oid: i32, e: &Option<&[u8]>) -> String {
         700 | 701 | 1700 if text.parse::<f64>().is_ok_and(f64::is_finite) => text.into_owned(),
         16 => if matches!(&*text, "t" | "true") { "true" } else { "false" }.to_string(),
         114 | 3802 => text.into_owned(),
+        2249 => crate::core::rql::records::read_held(&text)
+            .and_then(|raw| crate::core::rql::records::json(&raw).ok())
+            .unwrap_or_else(|| "null".to_string()),
         1184 if !crate::core::session_zone::current().is_utc() => {
             json_string(&crate::core::rql::aggregate::json_timestamptz(&codec::session_element(&text)))
         }

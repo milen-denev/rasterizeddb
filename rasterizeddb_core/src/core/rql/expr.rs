@@ -831,6 +831,7 @@ pub(crate) fn cast_target(name: &str) -> Option<DbType> {
             "HALFVEC" => DbType::HALFVEC,
             "SPARSEVEC" => DbType::SPARSEVEC,
             "TSVECTOR" => DbType::TSVECTOR,
+            crate::core::rql::records::TYPE_NAME => DbType::RECORD,
             "POLYGON" => DbType::POLYGON,
             "CIRCLE" => DbType::CIRCLE,
             "INT4RANGE" => DbType::INT4RANGE,
@@ -1593,7 +1594,8 @@ fn constructed_element<'a>(args: impl Iterator<Item = &'a Expr>) -> Option<u8> {
             | DbType::INTERVAL
             | DbType::INET
             | DbType::MACADDR
-            | DbType::MACADDR8) => ty,
+            | DbType::MACADDR8
+            | DbType::RECORD) => ty,
             DbType::DATETIME if yields_timestamp(arg) => DbType::TIMESTAMP,
             _ => return None,
         };
@@ -4548,6 +4550,44 @@ fn zoned_timestamp_text(value: Value) -> Value {
     }
 }
 
+/// The values a record is made of, each as the type its field is said to have:
+/// a value alone does not say which kind of timestamp it is, a `character(n)`
+/// value is stored without its blanks, and `1 + 1` is worked out as a `bigint`.
+/// A NULL's type goes with its field's name (`records::make`).
+fn as_record_fields(args: &[Expr], values: &mut [Value]) {
+    let number = |t: &DbType| matches!(t, DbType::I16 | DbType::I32 | DbType::I64 | DbType::F32 | DbType::F64);
+    for (args, values) in args.chunks_exact(2).zip(values.chunks_exact_mut(2)) {
+        let ([_, arg], [name, value]) = (args, values) else { continue };
+        let Value::Data { bytes, db_type } = &mut *value else {
+            if let Value::Data { db_type, .. } = name {
+                *db_type = if yields_json_text(arg) { DbType::JSONTEXT } else { static_type(arg) };
+            }
+            continue;
+        };
+        match db_type {
+            DbType::DATETIME if crate::core::rql::zoned::is_wall(arg) => *db_type = DbType::TIMESTAMP,
+            DbType::STRING => {
+                if let Some(n) = bpchar_width(arg)
+                    && !crate::core::statement_clock::front_end()
+                    && let Ok(text) = std::str::from_utf8(bytes)
+                {
+                    let padded = crate::core::rql::type_modifier::pad_to(text, n).into_owned();
+                    *bytes = padded.into_bytes();
+                    *db_type = DbType::BPCHAR(0);
+                }
+            }
+            held if number(held) && !matches!(arg, Expr::Column(_) | Expr::Literal { .. }) => {
+                let said = static_type(arg);
+                if said != *held && number(&said) {
+                    let taken = std::mem::replace(value, Value::Null);
+                    *value = coerce_to(taken, &said);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Each `timestamptz` a JSON builder is given, as the JSON it is there: with
 /// its offset (`"2026-01-02T03:04:05+00:00"`), which its value alone, stored
 /// as a `timestamp`'s is, cannot tell the function to write. Not the keys of
@@ -4555,6 +4595,14 @@ fn zoned_timestamp_text(value: Value) -> Value {
 /// its padding, which it is stored without.
 fn instants_as_json(func: crate::core::rql::pg_functions::PgFunc, args: &[Expr], values: &mut [Value]) {
     use crate::core::rql::pg_functions::PgFunc;
+    if let PgFunc::More(index) = func
+        && let Some(skipped) = crate::core::rql::pg_functions::more::record_value_fields(index)
+    {
+        if let (Some(args), Some(values)) = (args.get(skipped..), values.get_mut(skipped..)) {
+            as_record_fields(args, values);
+        }
+        return;
+    }
     // How many arguments come before the first, and whether they are pairs.
     let (skipped, keyed) = match func {
         PgFunc::JsonBuildObject | PgFunc::JsonBuildObjectText => (0, true),
@@ -5835,6 +5883,7 @@ pub(crate) fn as_text(value: &Value) -> String {
         Value::Data { bytes, db_type } => match db_type {
             // A `tsvector` is stored as its canonical text.
             DbType::STRING | DbType::TSVECTOR => String::from_utf8_lossy(bytes).to_string(),
+            DbType::RECORD => crate::core::rql::records::text(bytes).unwrap_or_default(),
             DbType::CHAR => crate::core::value_codec::legacy_char_text(bytes).to_string(),
             // A document's text is its JSON, not its encoding.
             DbType::JSONB => {
@@ -7985,6 +8034,13 @@ fn shown_argument(arg: &Expr, row: &Row, schema: &[SchemaField]) -> Result<Value
         Expr::Arith(..) | Expr::Mod(..) | Expr::Coalesce(_) | Expr::Case { .. } | Expr::Least(_) | Expr::Greatest(_) | Expr::NullIf(..) | Expr::Call(..) => {
             static_type(arg) == DbType::DECIMAL
         }
+        // `concat(avg(a))`: the aggregate's own places, which are more than
+        // the engine's.
+        Expr::Column(f) => {
+            f.db_type == DbType::DECIMAL
+                && f.scale.is_some_and(|s| s > crate::core::value_codec::DECIMAL_SCALE)
+                && f.name.starts_with(crate::core::rql::aggregate::COMPUTED_INPUT_PREFIX)
+        }
         _ => false,
     };
     if computed && let Some(value) = pg_numeric(arg, row, schema)? {
@@ -9568,6 +9624,22 @@ pub(crate) fn yields_json_text(expr: &Expr) -> bool {
         // others are too, or an untyped string or NULL.
         Expr::Coalesce(args) => json_text_of_all(args.iter()),
         Expr::Case { whens, otherwise } => json_text_of_all(whens.iter().map(|(_, value)| value).chain(otherwise.as_deref())),
+        _ => false,
+    }
+}
+
+/// Whether `expr` is a `json`, or a row with one among its fields: no two of
+/// either are told alike.
+pub(crate) fn lacks_equality(expr: &Expr) -> bool {
+    crate::core::stack_limit::must();
+    if yields_json_text(expr) {
+        return true;
+    }
+    match expr {
+        Expr::Call(TextFunc::Pg(crate::core::rql::pg_functions::PgFunc::More(index)), args) => {
+            crate::core::rql::pg_functions::more::record_value_fields(*index)
+                .is_some_and(|skipped| args.iter().skip(skipped + 1).step_by(2).any(lacks_equality))
+        }
         _ => false,
     }
 }
@@ -11527,6 +11599,22 @@ pub fn cast(value: Value, target: &DbType) -> Result<Value, String> {
                 "cannot cast type tsvector to {}",
                 crate::core::value_codec::pg_input_type_name(other)
             )),
+        };
+    }
+    // A record: its text, or read back from the text the engine holds one as
+    // (`records::held`). Any other type is none of its fields'.
+    if *target == DbType::RECORD {
+        return match db_type {
+            DbType::STRING | DbType::UNKNOWN => crate::core::rql::records::read_held(&String::from_utf8_lossy(&bytes))
+                .map(|bytes| Value::Data { bytes, db_type: DbType::RECORD })
+                .ok_or_else(|| "input of anonymous composite types is not implemented".to_string()),
+            other => Err(format!("cannot cast type {} to record", crate::core::value_codec::pg_input_type_name(&other))),
+        };
+    }
+    if db_type == DbType::RECORD {
+        return match target {
+            DbType::STRING => Ok(Value::Data { bytes: crate::core::rql::records::text(&bytes)?.into_bytes(), db_type: DbType::STRING }),
+            other => Err(format!("cannot cast type record to {}", crate::core::value_codec::pg_input_type_name(other))),
         };
     }
     // To `json`: text checked to be one document and kept as written; a

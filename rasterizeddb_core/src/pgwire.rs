@@ -16979,6 +16979,16 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
             return code;
         }
     }
+    // A row as a value (`rql::records`).
+    if has("has pseudo-type record") {
+        return "42P16";
+    }
+    if has("input of anonymous composite types is not implemented") {
+        return "0A000";
+    }
+    if has("row expressions can have at most") {
+        return "54011";
+    }
     // Before anything the message may be wrapped in.
     if has(crate::core::stack_limit::MESSAGE) {
         return crate::core::stack_limit::SQLSTATE;
@@ -17028,6 +17038,7 @@ pub(crate) fn sqlstate_for(message: &str) -> &'static str {
     // (`advisory`).
     if m.starts_with("cannot cast type void to ")
         || m.starts_with("cannot cast type boolean to ")
+        || m.starts_with("cannot cast type record to ")
         || has("cannot cast type bit")
         || (m.starts_with("cannot cast type ") && m.ends_with(" to boolean"))
     {
@@ -22488,7 +22499,7 @@ fn numeric_element_cell(text: &str, engine: Vec<u8>) -> Vec<u8> {
     }
 }
 
-fn format_column_binary(db_type: DbType, bytes: &[u8], scale: Option<u32>) -> Option<Vec<u8>> {
+pub(crate) fn format_column_binary(db_type: DbType, bytes: &[u8], scale: Option<u32>) -> Option<Vec<u8>> {
     if matches!(db_type, DbType::NULL | DbType::START | DbType::END) {
         return None;
     }
@@ -22724,6 +22735,7 @@ fn format_column_binary(db_type: DbType, bytes: &[u8], scale: Option<u32>) -> Op
         | DbType::DATERANGE => Some(bytes.to_vec()),
         // `tsvectorsend`'s layout, from the canonical text it is stored as.
         DbType::TSVECTOR => Some(crate::core::text_search::tsvector_to_wire(std::str::from_utf8(bytes).ok()?)),
+        DbType::RECORD => crate::core::rql::records::wire(bytes),
         _ => format_column_text(db_type, bytes).map(|s| s.into_bytes()),
     }
 }
@@ -22970,6 +22982,13 @@ fn format_column_text_inner(db_type: DbType, bytes: &[u8]) -> Option<String> {
             // path and its replacement characters.
             text_from_bytes(bytes)
         }
+        DbType::RECORD => match crate::core::rql::records::text(bytes) {
+            Ok(text) => text,
+            Err(e) => {
+                log::error!("a record could not be shown: {}", e);
+                return None;
+            }
+        },
         // A `character(n)` value is stored without its trailing spaces and
         // shown blank-padded to its length, as PostgreSQL shows it.
         DbType::BPCHAR(n) => crate::core::rql::type_modifier::pad_to(&text_from_bytes(bytes), u32::from(n)).into_owned(),

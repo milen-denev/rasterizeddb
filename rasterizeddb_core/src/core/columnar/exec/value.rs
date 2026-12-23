@@ -202,6 +202,7 @@ pub fn ty_of(db: &DbType) -> Option<Ty> {
         | DbType::U64
         | DbType::U128
         | DbType::JSON
+        | DbType::RECORD
         | DbType::UNKNOWN
         | DbType::NULL
         | DbType::START

@@ -710,6 +710,7 @@ fn sql_type_of(db_type: &DbType) -> Option<&'static str> {
         DbType::HALFVEC => "HALFVEC",
         DbType::SPARSEVEC => "SPARSEVEC",
         DbType::TSVECTOR => "TSVECTOR",
+        DbType::RECORD => crate::core::rql::records::TYPE_NAME,
         DbType::POLYGON => "POLYGON",
         DbType::CIRCLE => "CIRCLE",
         DbType::INT4RANGE => "INT4RANGE",
@@ -4133,6 +4134,12 @@ async fn build_table_as(
                 names.get(index).copied().unwrap_or("?")
             )
         })?;
+    // A record is a value and no column's type.
+    for (name, column) in names.iter().zip(&columns) {
+        if let Some(rest) = column.sql_type.strip_prefix(crate::core::rql::records::TYPE_NAME) {
+            return Err(format!("column \"{name}\" has pseudo-type record{rest}"));
+        }
+    }
     // A column of an enum or a domain stays one: as its base type the new
     // table took any value, and sorted an enum by its letters.
     let own_types = named_types(query, &labels, database);

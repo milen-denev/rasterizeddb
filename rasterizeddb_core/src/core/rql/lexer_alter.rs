@@ -1039,6 +1039,8 @@ pub fn parse_column_type(tokens: &[&str]) -> Result<(DbType, usize), String> {
         "HALFVEC" => DbType::HALFVEC,
         "SPARSEVEC" => DbType::SPARSEVEC,
         "TSVECTOR" => DbType::TSVECTOR,
+        // (No client may write this name: a table's column is never one.)
+        crate::core::rql::records::TYPE_NAME => DbType::RECORD,
         "POLYGON" => DbType::POLYGON,
         "CIRCLE" => DbType::CIRCLE,
         "INT4RANGE" => DbType::INT4RANGE,

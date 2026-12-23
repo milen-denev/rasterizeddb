@@ -6610,11 +6610,11 @@ fn refuse_json_keys(
     distinct: bool,
 ) -> Result<(), String> {
     use crate::core::rql::aggregate::SelectItem;
-    use crate::core::rql::expr::yields_json_text;
+    use crate::core::rql::expr::lacks_equality;
     use crate::core::rql::set_ops::{NO_JSON_EQUALITY, NO_JSON_ORDER};
     let is_json = |f: &SchemaField| f.literal_type() == DbType::JSONTEXT;
     let item_is_json = |item: &JoinSelectItem| match &item.expr {
-        Some(expr) => yields_json_text(expr),
+        Some(expr) => lacks_equality(expr),
         None => item.reads_column() && is_json(&item.field),
     };
     if let Some(plan) = aggregate {
@@ -6640,7 +6640,7 @@ fn refuse_json_keys(
     if distinct && items.iter().any(item_is_json) {
         return Err(NO_JSON_EQUALITY.to_string());
     }
-    if order_by.iter().any(|(_, field, _)| is_json(field)) || order_exprs.iter().any(|(expr, ..)| yields_json_text(expr)) {
+    if order_by.iter().any(|(_, field, _)| is_json(field)) || order_exprs.iter().any(|(expr, ..)| lacks_equality(expr)) {
         return Err(NO_JSON_ORDER.to_string());
     }
     Ok(())

@@ -10,7 +10,7 @@ use super::*;
 use tokio::io::AsyncReadExt;
 
 /// The messages up to the first of `ends` or an error.
-async fn frames(s: &mut Session, ends: &[u8]) -> Vec<(u8, Vec<u8>)> {
+pub(super) async fn frames(s: &mut Session, ends: &[u8]) -> Vec<(u8, Vec<u8>)> {
     let mut out = Vec::new();
     loop {
         let kind = s.client.read_u8().await.unwrap();

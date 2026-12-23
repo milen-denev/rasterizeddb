@@ -3935,6 +3935,7 @@ pub(crate) fn compare_bytes_as_type(
         // An array element by element, as PostgreSQL orders one
         // (`value_codec::array_order`).
         DbType::ARRAY | DbType::ARRAYOF(_) => crate::core::value_codec::array_order(a, b),
+        DbType::RECORD => crate::core::rql::records::order(a, b),
         DbType::STRING
         // Its canonical text: equal vectors are equal bytes.
         | DbType::TSVECTOR

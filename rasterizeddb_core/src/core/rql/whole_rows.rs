@@ -2,10 +2,15 @@
 //! `json_agg(x)` over a table, a derived table or a `WITH` query, and
 //! `row_to_json(ROW(1, 'a'))`.
 //!
-//! The engine has no composite value, so the row is written as its columns
+//! The engine has no composite types, so the row is written as its columns
 //! by name, `__rdb_record_json('id', t.id, 'name', t.name)`, where the
 //! statement and the catalogue say what the columns are. A row this cannot
 //! tell the columns of is left as it was written, and refused further on.
+//!
+//! So is a row that is a value itself, `SELECT t`, `ROW(a, b)` or `(a, b)`,
+//! as `__rdb_record('f1', a, 'f2', b)` (`records`). Where a row is compared
+//! with another written one (`(a, b) = (1, 2)`, `IN`), its fields are
+//! compared elsewhere, one by one.
 //!
 //! As PostgreSQL does, a name that is a column's anywhere the call can see
 //! is that column, and only otherwise a relation's row.
@@ -917,8 +922,15 @@ impl<'a> Reader<'a> {
         Some(Row { fields, present })
     }
 
-    /// The value in `lo..hi` as a row, when it is one.
+    /// The value in `lo..hi` as a row, when it is one, for its JSON.
     fn row(&self, lo: usize, hi: usize) -> Option<Row> {
+        self.row_with(lo, hi, false)
+    }
+
+    /// [`Self::row`]; a row among its fields is a JSON value, or with
+    /// `records` a record.
+    fn row_with(&self, lo: usize, hi: usize, records: bool) -> Option<Row> {
+        crate::core::stack_limit::must();
         if lo >= hi {
             return None;
         }
@@ -930,10 +942,10 @@ impl<'a> Reader<'a> {
                 return None;
             }
             // `(1, 'a')` is `ROW(1, 'a')`.
-            return if self.split(lo + 1, hi - 1).len() > 1 { self.constructed(lo + 1, hi - 1) } else { self.row(lo + 1, hi - 1) };
+            return if self.split(lo + 1, hi - 1).len() > 1 { self.constructed(lo + 1, hi - 1, records) } else { self.row_with(lo + 1, hi - 1, records) };
         }
         if self.is(lo, "ROW") && self.paren(lo + 1) && self.t[lo + 1].mate == hi - 1 {
-            return self.constructed(lo + 2, hi - 1);
+            return self.constructed(lo + 2, hi - 1, records);
         }
         self.row_of(&self.whole_relation(lo, hi)?)
     }
@@ -1034,7 +1046,7 @@ impl<'a> Reader<'a> {
     }
 
     /// `ROW(…)`: fields `f1`, `f2`, ….
-    fn constructed(&self, lo: usize, hi: usize) -> Option<Row> {
+    fn constructed(&self, lo: usize, hi: usize, records: bool) -> Option<Row> {
         let mut fields: Vec<String> = Vec::new();
         for (l, h) in self.split(lo, hi) {
             if let Some(r) = self.starred_relation(l, h) {
@@ -1044,7 +1056,8 @@ impl<'a> Reader<'a> {
                 }
                 continue;
             }
-            let value = match self.row(l, h) {
+            let value = match self.row_with(l, h, records) {
+                Some(row) if records => record_call(&row),
                 Some(row) => value_call(&row, false),
                 None => self.span(l, h).to_string(),
             };
@@ -1143,7 +1156,10 @@ impl<'a> Reader<'a> {
         let mut clause = None;
         let mut i = self.levels(at)[0].0;
         while i < at {
-            if self.is_any(i, &["SELECT", "RETURNING", "FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "VALUES", "SET", "LIMIT"]) {
+            if self.is_any(i, &["SELECT", "RETURNING", "FROM", "WHERE", "GROUP", "HAVING", "WINDOW", "ORDER", "VALUES", "SET", "LIMIT"])
+                // `IS DISTINCT FROM`.
+                && !(i > 0 && self.is(i, "FROM") && self.is(i - 1, "DISTINCT"))
+            {
                 clause = Some(i);
             }
             i = self.next(i);
@@ -1188,13 +1204,20 @@ impl<'a> Reader<'a> {
         let (mut written, mut counted) = (0usize, 0usize);
         // (MySQL and SQL Server have no whole rows.)
         let own = !crate::core::statement_clock::front_end();
+        let named = if own && may_be_a_value(self.sql.as_bytes()) { Some(self.relation_names()) } else { None };
         for i in 0..self.t.len() {
             written += edits[counted..].iter().map(|e| e.2.len()).sum::<usize>();
             counted = edits.len();
             crate::core::stack_limit::must_fit_text(most, written);
             if own && self.is(i, "IS") {
                 edits.extend(self.row_is_null(i));
+                if let Some(named) = &named {
+                    self.told_apart(i, named, &mut edits);
+                }
                 continue;
+            }
+            if let Some(named) = &named {
+                self.row_values(i, named, &mut edits);
             }
             if self.kind(i) != Some(Kind::Word) || !self.paren(i + 1) {
                 continue;
@@ -1218,10 +1241,13 @@ impl<'a> Reader<'a> {
                     let distinct = self.is(lo, "DISTINCT");
                     let lo = if distinct || self.is(lo, "ALL") { lo + 1 } else { lo };
                     let hi = self.find(lo, close, &["ORDER", "RETURNING", "ABSENT"]).unwrap_or(close);
-                    if let Some(row) = self.row(lo, hi) {
+                    if distinct && own {
+                        // The rows are told apart, and sorted, as records.
+                        if let Some(row) = self.row_with(lo, hi, true) {
+                            edits.push(self.replaced(lo, hi, record_call(&row)));
+                        }
+                    } else if let Some(row) = self.row(lo, hi) {
                         let text = match name.starts_with("jsonb") {
-                            // (Only `jsonb` values can be told apart.)
-                            true if distinct => format!("to_jsonb({})", value_call(&row, false)),
                             true => value_call(&row, false),
                             false if self.in_a_window(close) => format!("{}, {}", element_call(&row), super::window::WHOLE_ROWS),
                             false => element_call(&row),
@@ -1251,6 +1277,426 @@ impl<'a> Reader<'a> {
             }
         }
         edits
+    }
+
+    /// The names of the statement's relations: a bare one may be a row.
+    fn relation_names(&self) -> std::collections::HashSet<String> {
+        let mut out = std::collections::HashSet::new();
+        for i in 0..self.t.len() {
+            if self.is(i, "FROM") && !(i > 0 && self.is(i - 1, "DISTINCT")) {
+                let up = self.t[i].up;
+                let hi = if up == NONE { self.t.len() } else { self.t[up].mate };
+                let end = self.find(i + 1, hi, CLAUSES).unwrap_or(hi);
+                out.extend(self.from_list(i + 1, end).unwrap_or_default().into_iter().map(|r| r.alias));
+            } else if self.is_any(i, &["UPDATE", "INTO", "USING"]) {
+                // The name, and the alias after it.
+                let mut at = if self.is(i + 1, "ONLY") { i + 2 } else { i + 1 };
+                while self.kind(at + 1) == Some(Kind::Dot) {
+                    at += 2;
+                }
+                out.extend(self.name(at));
+                at += if self.is(at + 1, "AS") { 2 } else { 1 };
+                out.extend(self.name(at));
+            }
+        }
+        out
+    }
+
+    /// The row that is a value at token `i`: `ROW(…)`, `(a, b)`, a relation's
+    /// name; `(t).c` and `(ROW(…)).f1`; two rows compared at an operator.
+    fn row_values(&self, i: usize, named: &std::collections::HashSet<String>, edits: &mut Vec<Edit>) {
+        let kind = self.kind(i);
+        if kind == Some(Kind::Other) {
+            if matches!(self.text(i), "=" | "<" | ">" | "!") {
+                self.compared_rows(i, named, edits);
+            }
+            return;
+        }
+        let constructor = self.is(i, "ROW") && self.paren(i + 1);
+        let hi = if constructor {
+            self.t[i + 1].mate + 1
+        } else if self.paren(i) {
+            // (Read as part of its `ROW`.)
+            if i > 0 && self.is(i - 1, "ROW") {
+                return;
+            }
+            let mate = self.t[i].mate;
+            if let Some(edit) = self.field_of_row(i, mate) {
+                edits.push(edit);
+                return;
+            }
+            if self.opens_query(i + 1) || self.split(i + 1, mate).len() < 2 {
+                return;
+            }
+            mate + 1
+        } else if matches!(kind, Some(Kind::Word | Kind::Quoted)) && !(i > 0 && self.kind(i - 1) == Some(Kind::Dot)) {
+            let mut hi = i + 1;
+            // `t.*`, whose rows an aggregate or a function reads.
+            while self.kind(hi) == Some(Kind::Dot) {
+                hi += 2;
+            }
+            if hi > i + 1 && self.kind(hi - 1) != Some(Kind::Star) {
+                return;
+            }
+            let last = if hi > i + 1 { hi - 3 } else { i };
+            if !self.name(last).is_some_and(|n| named.contains(&n)) {
+                return;
+            }
+            // `SELECT t.*` is its columns.
+            if hi > i + 1 && !self.is_argument(i, hi) {
+                return;
+            }
+            hi
+        } else {
+            return;
+        };
+        let Some(place) = self.value_place(i, hi, constructor) else { return };
+        // (`GRANT SELECT (a, b) ON t` has a list there.)
+        if self.query_around(i).is_none() {
+            return;
+        }
+        let name = if constructor || self.paren(i) {
+            "row".to_string()
+        } else {
+            let Some(r) = self.whole_relation(i, hi) else { return };
+            // Of a query further out an aggregate is that one's.
+            let up = self.t[i].up;
+            let aggregate = up != NONE
+                && up > 0
+                && self.is_any(up - 1, &["count", "array_agg", "min", "max", "any_value", "json_agg", "jsonb_agg", "json_arrayagg"]);
+            if aggregate && self.query_around(r.start) != self.query_around(i) {
+                return;
+            }
+            r.alias
+        };
+        // `SELECT DISTINCT t … ORDER BY t`: the item itself.
+        if let Place::Sorted(clause) = place {
+            match self.selected(clause, i, hi) {
+                Some(Selected::Named) => return,
+                Some(Selected::At(n)) => {
+                    edits.push(self.replaced(i, hi, n.to_string()));
+                    return;
+                }
+                None => {}
+            }
+        }
+        let Some(row) = self.row_with(i, hi, true) else { return };
+        // `pg_typeof(t)` is the table.
+        if i >= 2 && self.is(i - 2, "pg_typeof") && self.paren(i - 1) && self.kind(hi) == Some(Kind::Close) {
+            if let Some(table) = self.whole_relation(i, hi).filter(|_| !constructor).and_then(|r| r.table) {
+                let start = self.call_start(i - 2);
+                edits.push(self.replaced(start, hi + 1, format!("'{}'::text", identifier(&table).replace('\'', "''"))));
+                if let Some(at) = self.label_place(start, hi) {
+                    edits.push((at, at, " AS pg_typeof".to_string()));
+                }
+                return;
+            }
+        }
+        edits.push(self.replaced(i, hi, record_call(&row)));
+        // `SELECT ((a, b))`: the parentheses are of the item.
+        let (mut lo, mut close) = (i, hi - 1);
+        while lo > 0 && self.paren(lo - 1) && self.t[lo - 1].mate == close + 1 && !self.is_call(lo - 1) {
+            (lo, close) = (lo - 1, close + 1);
+        }
+        if let Some(at) = self.label_place(lo, close) {
+            edits.push((at, at, format!(" AS {}", quote_ident(&name))));
+        }
+    }
+
+    /// Whether the parenthesis at `open` holds a call's arguments.
+    fn is_call(&self, open: usize) -> bool {
+        const WORDS: &[&str] = &[
+            "SELECT", "DISTINCT", "ALL", "BY", "THEN", "ELSE", "WHEN", "CASE", "RETURNING", "WHERE", "HAVING", "AND", "OR", "NOT",
+            "ON", "IN", "ANY", "SOME", "EXISTS", "VALUES", "USING", "SETS", "CUBE", "ROLLUP", "OVER", "SET", "FROM", "JOIN", "AS",
+            "FILTER", "GROUP", "UNION", "INTERSECT", "EXCEPT", "LATERAL", "LIKE", "ILIKE", "BETWEEN", "IS", "LIMIT", "OFFSET",
+            "GROUPING", "ROW", "MATERIALIZED", "CONFLICT", "KEY", "UNIQUE", "CHECK", "REFERENCES", "INCLUDE", "WITH", "ORDER",
+        ];
+        open > 0 && matches!(self.kind(open - 1), Some(Kind::Word | Kind::Quoted)) && !self.is_any(open - 1, WORDS)
+    }
+
+    /// Whether `lo..hi` is a whole argument of a call.
+    fn is_argument(&self, lo: usize, hi: usize) -> bool {
+        let up = self.t[lo].up;
+        up != NONE
+            && self.paren(up)
+            && self.is_call(up)
+            && matches!(self.kind(lo - 1), Some(Kind::Open | Kind::Comma))
+            && (matches!(self.kind(hi), Some(Kind::Close | Kind::Comma)) || self.is(hi, "ORDER"))
+    }
+
+    /// Where the operand `lo..hi` stands, when a row there is a value: not
+    /// beside an operator that takes a row apart, and not a list.
+    /// `constructor`: it is written `ROW(…)`, which is a row where `(a, b)`
+    /// is a list (`GROUP BY (a, b)`).
+    fn value_place(&self, lo: usize, hi: usize, constructor: bool) -> Option<Place> {
+        let (mut lo, mut hi) = (lo, hi);
+        while lo > 0 && self.paren(lo - 1) && self.t[lo - 1].mate == hi && !self.is_call(lo - 1) {
+            // `VALUES ((1, 2)), (ROW(3, 4))`: a line's one value.
+            let line = lo > 1 && (self.is(lo - 2, "VALUES") || self.kind(lo - 2) == Some(Kind::Comma));
+            if line && self.clause_of(lo - 1).is_some_and(|c| self.is(c, "VALUES")) {
+                return Some(Place::Value);
+            }
+            // The one item of a list is none of these parentheses'.
+            if lo > 1 && self.is_any(lo - 2, &["IN", "ANY", "ALL", "SOME", "VALUES", "USING", "ON", "SETS", "CUBE", "ROLLUP", "INTO", "OVER"]) {
+                return None;
+            }
+            (lo, hi) = (lo - 1, hi + 1);
+        }
+        let before = lo.checked_sub(1)?;
+        // What follows it.
+        let clause = self.clause_of(lo);
+        let selected = clause.is_some_and(|c| self.is_any(c, &["SELECT", "RETURNING"]));
+        let joined = |i: usize| self.text(i) == "|" && self.text(i + 1) == "|";
+        let ends = match self.kind(hi) {
+            None | Some(Kind::Comma | Kind::Close) => true,
+            Some(Kind::Quoted) => selected,
+            Some(Kind::Word) if self.is_any(hi, CLAUSES) => true,
+            Some(Kind::Word) if self.is_any(hi, &["AS", "END", "THEN", "ELSE", "WHEN", "ASC", "DESC", "NULLS", "RETURNING"]) => true,
+            // An alias, and no operator.
+            Some(Kind::Word) => {
+                selected
+                    && !self.is_any(
+                        hi,
+                        &[
+                            "IS", "IN", "NOT", "LIKE", "ILIKE", "SIMILAR", "BETWEEN", "AND", "OR", "OVERLAPS", "COLLATE", "AT", "ISNULL",
+                            "NOTNULL", "OPERATOR",
+                        ],
+                    )
+            }
+            _ => self.text(hi) == ";" || joined(hi) || (self.text(hi) == ":" && self.text(hi + 1) == ":"),
+        };
+        if !ends {
+            return None;
+        }
+        // And what comes before it.
+        if self.is_any(before, &["THEN", "ELSE", "SELECT", "RETURNING"]) || (before > 0 && joined(before - 1)) {
+            return Some(Place::Value);
+        }
+        if self.is_any(before, &["DISTINCT", "ALL"]) {
+            // `SELECT DISTINCT …`, `count(DISTINCT …)`; no `UNION ALL (…)`.
+            let first = before > 0 && (self.is(before - 1, "SELECT") || (self.paren(before - 1) && self.is_call(before - 1)));
+            return first.then_some(Place::Value);
+        }
+        if self.is(before, "BY") {
+            let grouped = before > 0 && !self.is(before - 1, "ORDER");
+            return (!grouped || constructor || !self.paren(lo)).then_some(Place::Sorted(before));
+        }
+        if !matches!(self.kind(before), Some(Kind::Comma | Kind::Open)) {
+            return None;
+        }
+        // One of a list: whose?
+        if let Some(clause) = clause {
+            if self.is_any(clause, &["SELECT", "RETURNING"]) {
+                return Some(Place::Value);
+            }
+            let sorted = self.is(clause, "ORDER") || (self.is(clause, "GROUP") && (constructor || !self.paren(lo)));
+            return sorted.then_some(Place::Sorted(clause + 1));
+        }
+        let up = self.t[lo].up;
+        if up == NONE {
+            return None;
+        }
+        let inside = if self.paren(up) { self.is_call(up) } else { up > 0 && self.is(up - 1, "ARRAY") };
+        // `VALUES (ROW(1, 2), 3)`.
+        let listed = self.paren(up)
+            && up > 0
+            && (self.is(up - 1, "VALUES") || self.kind(up - 1) == Some(Kind::Comma))
+            && self.clause_of(up).is_some_and(|c| self.is(c, "VALUES"));
+        (inside || listed).then_some(Place::Value)
+    }
+
+    /// The item of the select list that the term `lo..hi` of the clause whose
+    /// `BY` is at `by` is written as: a list told apart (`DISTINCT`) or
+    /// grouped has no other values to sort by.
+    fn selected(&self, by: usize, lo: usize, hi: usize) -> Option<Selected> {
+        let start = self.levels(by)[0].0;
+        let mut select = None;
+        let mut i = start;
+        while i < by {
+            if self.is(i, "SELECT") {
+                select = Some(i);
+            }
+            i = self.next(i);
+        }
+        let select = select?;
+        // The whole term, and nothing of a larger one.
+        let whole = (self.is(lo - 1, "BY") || self.kind(lo - 1) == Some(Kind::Comma))
+            && (self.kind(hi).is_none() || self.kind(hi) == Some(Kind::Comma) || self.kind(hi) == Some(Kind::Close) || self.text(hi) == ";"
+                || self.is_any(hi, CLAUSES) || self.is_any(hi, &["ASC", "DESC", "NULLS"]));
+        if !whole {
+            return None;
+        }
+        let from = self.after_quantifier(select + 1);
+        let to = self.find(from, by, CLAUSES)?;
+        let same = |l: usize, h: usize| h - l == hi - lo && (0..h - l).all(|k| self.text(l + k).eq_ignore_ascii_case(self.text(lo + k)));
+        let bare = if hi == lo + 1 { self.name(lo) } else { None };
+        for (n, (l, h)) in self.split(from, to).into_iter().enumerate() {
+            if l >= h {
+                return None;
+            }
+            // Behind a `*` its place is not known.
+            if self.kind(h - 1) == Some(Kind::Star) {
+                return None;
+            }
+            if h - l > 2 && self.is(h - 2, "AS") && bare.is_some() && self.name(h - 1) == bare {
+                return Some(Selected::Named);
+            }
+            let unnamed = if h - l > 2 && self.is(h - 2, "AS") { h - 2 } else { h };
+            if same(l, unnamed) {
+                return Some(Selected::At(n + 1));
+            }
+        }
+        None
+    }
+
+    /// The operand that ends before token `end`, when it is a row.
+    fn row_before(&self, end: usize) -> Option<(usize, usize)> {
+        let last = end.checked_sub(1)?;
+        let lo = match self.kind(last)? {
+            Kind::Close if self.text(last) == ")" => {
+                let open = self.t[last].mate;
+                if open > 0 && self.is(open - 1, "ROW") {
+                    open - 1
+                } else if self.is_call(open) || self.opens_query(open + 1) || self.split(open + 1, last).len() < 2 {
+                    return None;
+                } else {
+                    open
+                }
+            }
+            Kind::Star => {
+                let mut lo = last.checked_sub(2)?;
+                while lo >= 2 && self.kind(lo - 1) == Some(Kind::Dot) {
+                    lo -= 2;
+                }
+                lo
+            }
+            Kind::Word | Kind::Quoted if last == 0 || self.kind(last - 1) != Some(Kind::Dot) => last,
+            _ => return None,
+        };
+        // Alone on its side.
+        let alone = lo == 0
+            || matches!(self.kind(lo - 1), Some(Kind::Comma | Kind::Open))
+            || self.is_any(
+                lo - 1,
+                &["SELECT", "DISTINCT", "ALL", "WHERE", "AND", "OR", "NOT", "ON", "WHEN", "THEN", "ELSE", "HAVING", "RETURNING"],
+            );
+        alone.then_some((lo, end))
+    }
+
+    /// The operand that starts at token `at`, when it is a row.
+    fn row_after(&self, at: usize) -> Option<(usize, usize)> {
+        let hi = if self.is(at, "ROW") && self.paren(at + 1) {
+            self.t[at + 1].mate + 1
+        } else if self.paren(at) {
+            if self.opens_query(at + 1) || self.split(at + 1, self.t[at].mate).len() < 2 {
+                return None;
+            }
+            self.t[at].mate + 1
+        } else if matches!(self.kind(at)?, Kind::Word | Kind::Quoted) && !self.paren(at + 1) {
+            let mut hi = at + 1;
+            while self.kind(hi) == Some(Kind::Dot) {
+                hi += 2;
+            }
+            if hi > at + 1 && self.kind(hi - 1) != Some(Kind::Star) {
+                return None;
+            }
+            hi
+        } else {
+            return None;
+        };
+        let alone = match self.kind(hi) {
+            None | Some(Kind::Comma | Kind::Close | Kind::Word | Kind::Quoted) => true,
+            _ => self.text(hi) == ";",
+        };
+        alone.then_some((at, hi))
+    }
+
+    /// Whether the row at `lo` is a written one, and not a relation's.
+    fn is_written(&self, lo: usize) -> bool {
+        self.paren(lo) || (self.is(lo, "ROW") && self.paren(lo + 1))
+    }
+
+    /// `t = u`, the operator at `i`: records, whose fields are alike when both
+    /// are NULL. Two written rows are compared as such, elsewhere.
+    fn compared_rows(&self, i: usize, named: &std::collections::HashSet<String>, edits: &mut Vec<Edit>) {
+        let operator = |i: usize| matches!(self.text(i), "=" | "<" | ">" | "!");
+        if i == 0 || operator(i - 1) || self.kind(i - 1) == Some(Kind::Other) {
+            return;
+        }
+        let right = if operator(i + 1) { i + 2 } else { i + 1 };
+        let (Some(left), Some(right)) = (self.row_before(i), self.row_after(right)) else { return };
+        if self.is_written(left.0) && self.is_written(right.0) {
+            return;
+        }
+        self.as_records(left, right, named, edits);
+    }
+
+    /// `a IS [NOT] DISTINCT FROM b` of two rows, the `IS` at `i`.
+    fn told_apart(&self, i: usize, named: &std::collections::HashSet<String>, edits: &mut Vec<Edit>) {
+        let at = if self.is(i + 1, "NOT") { i + 2 } else { i + 1 };
+        if !self.is(at, "DISTINCT") || !self.is(at + 1, "FROM") {
+            return;
+        }
+        let (Some(left), Some(right)) = (self.row_before(i), self.row_after(at + 2)) else { return };
+        self.as_records(left, right, named, edits);
+    }
+
+    fn as_records(
+        &self,
+        left: (usize, usize),
+        right: (usize, usize),
+        named: &std::collections::HashSet<String>,
+        edits: &mut Vec<Edit>,
+    ) {
+        // (A column's name is not looked for in the whole text.)
+        let may_be = |(lo, hi): (usize, usize)| {
+            let last = if hi > lo + 1 { hi.saturating_sub(3) } else { lo };
+            self.is_written(lo) || self.name(last).is_some_and(|n| named.contains(&n))
+        };
+        if !may_be(left) || !may_be(right) || self.query_around(left.0).is_none() {
+            return;
+        }
+        let (Some(l), Some(r)) = (self.row_with(left.0, left.1, true), self.row_with(right.0, right.1, true)) else { return };
+        edits.push(self.replaced(left.0, left.1, record_call(&l)));
+        edits.push(self.replaced(right.0, right.1, record_call(&r)));
+    }
+
+    /// `(t).c`, `(t).*`, `(ROW(1, 2)).f1` and `(ROW(1, 2)).*`, the
+    /// parentheses at `open` and `close`.
+    fn field_of_row(&self, open: usize, close: usize) -> Option<Edit> {
+        if self.kind(close + 1) != Some(Kind::Dot) || (open > 0 && self.is_call(open)) {
+            return None;
+        }
+        let (lo, hi) = (open + 1, close);
+        let all = self.kind(close + 2) == Some(Kind::Star);
+        if self.is_written(lo) && (self.next(if self.paren(lo) { lo } else { lo + 1 }) == hi) {
+            let inner = if self.paren(lo) { lo } else { lo + 1 };
+            let fields = self.split(inner + 1, self.t[inner].mate);
+            // (`ROW(t.*)` has more fields than are written.)
+            if fields.is_empty() || fields.iter().any(|&(l, h)| l >= h || self.kind(h - 1) == Some(Kind::Star)) || self.opens_query(inner + 1) {
+                return None;
+            }
+            if all {
+                let list = fields.iter().enumerate().map(|(n, &(l, h))| format!("{} AS f{}", self.span(l, h), n + 1)).collect::<Vec<_>>();
+                // An item of the select list, which each field is then.
+                self.label_place(open, close + 2)?;
+                return Some(self.replaced(open, close + 3, list.join(", ")));
+            }
+            let name = self.name(close + 2)?;
+            let n: usize = name.strip_prefix('f')?.parse().ok().filter(|n| (1..=fields.len()).contains(n))?;
+            let value = format!("({})", self.span(fields[n - 1].0, fields[n - 1].1));
+            return Some(match self.label_place(open, close + 2) {
+                Some(at) if at == self.t[close + 2].end => (self.t[open].start, at, format!("{value} AS {name}")),
+                _ => self.replaced(open, close + 3, value),
+            });
+        }
+        let r = self.whole_relation(lo, hi)?;
+        let field = if all {
+            "*".to_string()
+        } else {
+            identifier(&self.name(close + 2)?)
+        };
+        Some(self.replaced(open, close + 3, format!("{}.{field}", identifier(&r.alias))))
     }
 
     /// Whether the call that ends at `close` is over a window.
@@ -1427,6 +1873,28 @@ fn after_comma(fields: &str) -> String {
     if fields.is_empty() { String::new() } else { format!(", {fields}") }
 }
 
+/// The row as a record (`records`).
+fn record_call(row: &Row) -> String {
+    match &row.present {
+        None => format!("__rdb_record({})", row.fields),
+        Some(present) => format!("__rdb_record_of({present}{})", after_comma(&row.fields)),
+    }
+}
+
+/// Where a row stands as a value.
+enum Place {
+    Value,
+    /// A term of the `ORDER BY` or `GROUP BY` whose `BY` is at the token.
+    Sorted(usize),
+}
+
+/// An item of the select list a term is written as.
+enum Selected {
+    /// By its name, which the term is.
+    Named,
+    At(usize),
+}
+
 /// The row as an element of `json_agg`, which starts a line for each
 /// (`aggregate::finish_collected`).
 fn element_call(row: &Row) -> String {
@@ -1457,7 +1925,207 @@ fn may_have_one(sql: &str) -> bool {
         b"jsonb_object_agg",
     ];
     (contains_ignore_ascii_case(sql, b"json") && CALLS.iter().any(|w| contains_ignore_ascii_case(sql, w)))
-        || (tests_a_row(sql.as_bytes()) && !crate::core::statement_clock::front_end())
+        || (!crate::core::statement_clock::front_end() && (tests_a_row(sql.as_bytes()) || may_be_a_value(sql.as_bytes())))
+}
+
+/// Whether a row may be a value in the text: `ROW(`, `(a, b)` where an
+/// operand is, or a relation's name that stands alone.
+fn may_be_a_value(b: &[u8]) -> bool {
+    /// What is read of the lists in it before it is taken to have one.
+    const MOST: usize = 1 << 16;
+    let mut left = MOST;
+    let start = b.iter().position(|c| !c.is_ascii_whitespace()).unwrap_or(0);
+    // The rows of an `INSERT` are lists, and of a long one only the start is
+    // looked at.
+    let insert = b.get(start..start + 6).is_some_and(|w| w.eq_ignore_ascii_case(b"insert"));
+    let b = if insert { &b[..b.len().min(start + MOST)] } else { b };
+    let mut listed = false;
+    let mut subquery = false;
+    for open in memchr::memchr_iter(b'(', b) {
+        let mut end = open;
+        while end > 0 && b[end - 1].is_ascii_whitespace() {
+            end -= 1;
+        }
+        let at = name_start(b, end);
+        let word = &b[at..end];
+        let is = |w: &[u8]| word.eq_ignore_ascii_case(w);
+        if is(b"row") {
+            return true;
+        }
+        subquery |= opens_with(b, open + 1, &[b"select", b"with", b"values"]);
+        listed |= insert && is(b"values");
+        let operand = match word {
+            [] => !listed && end > 0 && matches!(b[end - 1], b',' | b'(' | b'[' | b'|'),
+            _ => [&b"select"[..], b"distinct", b"all", b"by", b"then", b"else", b"returning", b"from"].iter().any(|w| is(w)),
+        };
+        if operand && is_a_list(b, open, &mut left) {
+            return true;
+        }
+    }
+    has_a_lone_name(b, subquery)
+}
+
+/// Whether one of `words` is what follows `at`.
+fn opens_with(b: &[u8], at: usize, words: &[&[u8]]) -> bool {
+    let mut at = at;
+    while b.get(at).is_some_and(u8::is_ascii_whitespace) {
+        at += 1;
+    }
+    let word = &b[at.min(b.len())..name_end(b, at)];
+    words.iter().any(|w| word.eq_ignore_ascii_case(w))
+}
+
+/// Whether the parenthesis at `open` holds a comma of its own and no query.
+/// `left`: how much of the text may still be read to tell.
+fn is_a_list(b: &[u8], open: usize, left: &mut usize) -> bool {
+    if opens_with(b, open + 1, &[b"select", b"with", b"values"]) {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut i = open;
+    while i < b.len() {
+        if let Some(end) = skip_quoted(b, i) {
+            let end = end.max(i + 1);
+            *left = left.saturating_sub(end - i);
+            i = end;
+        } else {
+            match b[i] {
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return false;
+                    }
+                }
+                b',' if depth == 1 => return true,
+                _ => {}
+            }
+            i += 1;
+            *left = left.saturating_sub(1);
+        }
+        if *left == 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a name `FROM`, `JOIN`, `UPDATE` or `INTO` gives a relation stands
+/// alone as a value somewhere. `subquery`: the text has one, whose alias
+/// follows its parenthesis.
+fn has_a_lone_name(b: &[u8], subquery: bool) -> bool {
+    let blanks = |at: usize| at + b[at.min(b.len())..].iter().take_while(|c| c.is_ascii_whitespace()).count();
+    // The name at `at`, the last of `s.t`, and its alias; where they end.
+    let named = |at: usize| -> (bool, usize) {
+        let mut at = blanks(at);
+        let mut end = name_end(b, at);
+        while b.get(end) == Some(&b'.') && name_end(b, end + 1) > end + 1 {
+            at = end + 1;
+            end = name_end(b, at);
+        }
+        if end == at {
+            return (false, at);
+        }
+        if stands_alone(b, at, end) {
+            return (true, end);
+        }
+        let mut next = blanks(end);
+        let mut last = name_end(b, next);
+        if b[next.min(b.len())..last].eq_ignore_ascii_case(b"as") {
+            next = blanks(last);
+            last = name_end(b, next);
+        }
+        if last == next || NO_ALIAS.iter().any(|w| b[next..last].eq_ignore_ascii_case(w.as_bytes())) {
+            return (false, end);
+        }
+        (stands_alone(b, next, last), last)
+    };
+    let part = |c: Option<&u8>| c.is_some_and(|c| is_identifier_byte(*c) || *c >= 0x80);
+    for word in [&b"from"[..], b"join", b"update", b"into"] {
+        for k in memchr::memchr2_iter(word[0], word[0].to_ascii_uppercase(), b) {
+            if !b.get(k..k + word.len()).is_some_and(|w| w.eq_ignore_ascii_case(word))
+                || part(b.get(k + word.len()))
+                || (k > 0 && part(b.get(k - 1)))
+            {
+                continue;
+            }
+            let mut at = k + word.len();
+            loop {
+                let (alone, end) = named(at);
+                if alone {
+                    return true;
+                }
+                let next = blanks(end);
+                if b.get(next) != Some(&b',') || end == at {
+                    break;
+                }
+                at = next + 1;
+            }
+        }
+    }
+    subquery
+        && memchr::memchr_iter(b')', b).any(|k| {
+            let mut at = blanks(k + 1);
+            let mut end = name_end(b, at);
+            if b[at.min(b.len())..end].eq_ignore_ascii_case(b"as") {
+                at = blanks(end);
+                end = name_end(b, at);
+            }
+            end > at && !NO_ALIAS.iter().any(|w| b[at..end].eq_ignore_ascii_case(w.as_bytes())) && stands_alone(b, at, end)
+        })
+}
+
+/// Whether the name in `at..end` stands somewhere else as a whole operand:
+/// not `t.a`, `t(…)`, `FROM t` or `t.t`.
+fn stands_alone(b: &[u8], at: usize, end: usize) -> bool {
+    const BEFORE: &[&[u8]] = &[
+        b"select", b"distinct", b"all", b"by", b"then", b"else", b"when", b"returning", b"where", b"and", b"or", b"not", b"having",
+        b"on",
+    ];
+    const AFTER: &[&[u8]] = &[
+        b"from", b"as", b"is", b"order", b"asc", b"desc", b"nulls", b"where", b"group", b"having", b"union", b"intersect", b"except",
+        b"limit", b"offset", b"fetch", b"for", b"then", b"else", b"when", b"end", b"and", b"or", b"window", b"on",
+    ];
+    let quotes = usize::from(b[at] == b'"');
+    let name = &b[at + quotes..(end - quotes).max(at + quotes)];
+    let Some(&first) = name.first() else { return false };
+    let part = |c: Option<&u8>| c.is_some_and(|c| is_identifier_byte(*c) || *c >= 0x80);
+    memchr::memchr2_iter(first.to_ascii_lowercase(), first.to_ascii_uppercase(), b).any(|k| {
+        if k == at + quotes
+            || !b.get(k..k + name.len()).is_some_and(|w| w.eq_ignore_ascii_case(name))
+            || part(b.get(k + name.len()))
+            || (k > 0 && part(b.get(k - 1)))
+        {
+            return false;
+        }
+        let quoted = k > 0 && b[k - 1] == b'"';
+        let mut before = if quoted { k - 1 } else { k };
+        let mut after = k + name.len() + usize::from(quoted);
+        while before > 0 && b[before - 1].is_ascii_whitespace() {
+            before -= 1;
+        }
+        while b.get(after).is_some_and(u8::is_ascii_whitespace) {
+            after += 1;
+        }
+        let follows = match b.get(after) {
+            None | Some(b',' | b')' | b']' | b':' | b';' | b'=' | b'<' | b'>' | b'!' | b'|') => true,
+            // `t.*`, a call's argument.
+            Some(b'.') => b.get(after + 1) == Some(&b'*') && matches!(before.checked_sub(1).map(|p| b[p]), Some(b'(')),
+            Some(_) => {
+                let word = &b[after..name_end(b, after)];
+                AFTER.iter().any(|w| w.eq_ignore_ascii_case(word))
+            }
+        };
+        follows
+            && match before.checked_sub(1).map(|p| b[p]) {
+                Some(b',' | b'(' | b'[' | b'=' | b'<' | b'>' | b'|') => true,
+                Some(c) if is_identifier_byte(c) => {
+                    let word = &b[name_start(b, before)..before];
+                    BEFORE.iter().any(|w| w.eq_ignore_ascii_case(word))
+                }
+                _ => false,
+            }
+    })
 }
 
 /// Whether `count(x)`, `x IS NULL` or `x IS NOT NULL` may be of a relation's
@@ -1878,7 +2546,59 @@ mod tests {
         );
         check(
             "SELECT jsonb_agg(DISTINCT a) FROM a",
-            "SELECT jsonb_agg(DISTINCT to_jsonb(__rdb_record_json('id', a.id, 'name', a.name))) FROM a",
+            "SELECT jsonb_agg(DISTINCT __rdb_record('id', a.id, 'name', a.name)) FROM a",
         );
+    }
+
+    #[test]
+    fn a_row_is_a_value() {
+        const A: &str = "__rdb_record('id', a.id, 'name', a.name)";
+        for (sql, expected) in [
+            ("SELECT ROW(1, 'a')", "SELECT __rdb_record('f1', 1, 'f2', 'a') AS \"row\"".to_string()),
+            ("SELECT (1, 'a')", "SELECT __rdb_record('f1', 1, 'f2', 'a') AS \"row\"".to_string()),
+            ("SELECT ROW()", "SELECT __rdb_record() AS \"row\"".to_string()),
+            ("SELECT (id, name) AS p FROM a", "SELECT __rdb_record('f1', id, 'f2', name) AS p FROM a".to_string()),
+            ("SELECT (id, name)::text FROM a", "SELECT __rdb_record('f1', id, 'f2', name)::text AS \"row\" FROM a".to_string()),
+            (
+                "SELECT ROW(1, (2, 3))",
+                "SELECT __rdb_record('f1', 1, 'f2', __rdb_record('f1', 2, 'f2', 3)) AS \"row\"".to_string(),
+            ),
+            ("SELECT count((id, name)) FROM a", "SELECT count(__rdb_record('f1', id, 'f2', name)) FROM a".to_string()),
+            ("SELECT array_agg(a) FROM a", format!("SELECT array_agg({A}) FROM a")),
+            ("SELECT a FROM a", format!("SELECT {A} AS \"a\" FROM a")),
+            ("SELECT x FROM a x", "SELECT __rdb_record('id', x.id, 'name', x.name) AS \"x\" FROM a x".to_string()),
+            ("SELECT id FROM a ORDER BY a DESC", format!("SELECT id FROM a ORDER BY {A} DESC")),
+            ("SELECT id FROM a WHERE a = a", format!("SELECT id FROM a WHERE {A} = {A}")),
+            (
+                "SELECT ROW(1, 2) IS DISTINCT FROM ROW(1, 3)",
+                "SELECT __rdb_record('f1', 1, 'f2', 2) IS DISTINCT FROM __rdb_record('f1', 1, 'f2', 3)".to_string(),
+            ),
+            ("SELECT (a).name FROM a", "SELECT a.name FROM a".to_string()),
+            ("SELECT (ROW(1, 2)).f2", "SELECT (2) AS f2".to_string()),
+        ] {
+            check(sql, &expected);
+        }
+    }
+
+    #[test]
+    fn a_list_is_no_row() {
+        for sql in [
+            "SELECT id FROM a WHERE (id, name) = (1, 'x')",
+            "SELECT id FROM a WHERE (id, name) IN ((1, 'x'), (2, 'y'))",
+            "SELECT id FROM a GROUP BY (id, name)",
+            "SELECT DISTINCT ON (id, name) id FROM a",
+            "SELECT a.id FROM a JOIN b USING (id, label)",
+            "SELECT max(id) OVER (PARTITION BY id, name) FROM a",
+            "INSERT INTO a (id, name) VALUES (1, 'x'), (2, 'y')",
+            "UPDATE a SET (id, name) = (1, 'x')",
+            "VALUES (1, 2), (3, 4)",
+            "SELECT coalesce(id, 1), (id) FROM a",
+            "SELECT a.* FROM a",
+            "SELECT (SELECT 1, 2)",
+            "GRANT SELECT (id, name) ON a TO b",
+            "SELECT sm FROM sm",
+        ] {
+            check(sql, "(as written)");
+        }
     }
 }

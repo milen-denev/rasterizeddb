@@ -1767,6 +1767,15 @@ fn char_span(text: &str, from: usize, to: usize) -> &str {
     &rest[..end]
 }
 
+/// The text a value is held as in an array of its type: a record's says its
+/// fields' types, any other's is the one it shows.
+fn element_text(v: &Value) -> String {
+    match v {
+        Value::Data { bytes, db_type: DbType::RECORD } => crate::core::rql::records::held(bytes),
+        _ => text_of(v),
+    }
+}
+
 /// A value as the text PostgreSQL prints it.
 pub(crate) fn text_of(v: &Value) -> String {
     match v {
@@ -3107,7 +3116,7 @@ fn call_inner(func: PgFunc, args: &[Value]) -> Result<Value, String> {
                 if a.is_null() {
                     literal.push_str("NULL");
                 } else {
-                    literal.push_str(&array_element(&text_of(a)));
+                    literal.push_str(&array_element(&element_text(a)));
                 }
             }
             literal.push('}');
@@ -3718,7 +3727,7 @@ fn array_call(func: PgFunc, args: &[Value]) -> Result<Value, String> {
     let (oid, dims, elements) = crate::core::value_codec::decode_array_dims(raw).ok_or("could not read the array")?;
     let multi = dims.len() > 1;
     // An element argument as the array's elements are held: its text.
-    let probe = |v: &Value| -> Option<Vec<u8>> { (!v.is_null()).then(|| text_of(v).into_bytes()) };
+    let probe = |v: &Value| -> Option<Vec<u8>> { (!v.is_null()).then(|| element_text(v).into_bytes()) };
     let same = |e: Option<&[u8]>, p: &Option<Vec<u8>>| match (e, p) {
         (None, None) => true,
         (Some(e), Some(p)) => crate::core::value_codec::array_elements_equal(oid, e, p),
@@ -3798,6 +3807,7 @@ pub(crate) fn json_of(v: &Value) -> Result<String, String> {
             }
             DbType::DATETIME | DbType::TIMESTAMP => json_string(&text_of(v).replacen(' ', "T", 1)),
             DbType::ARRAY => more::array_json(v)?,
+            DbType::RECORD => crate::core::rql::records::json(bytes)?,
             _ => json_string(&text_of(v)),
         },
     })

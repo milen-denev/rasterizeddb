@@ -1164,17 +1164,17 @@ pub(crate) fn refuse_json_equality(
     computed: &[ComputedKey],
     distinct: bool,
 ) -> Result<(), String> {
-    use crate::core::rql::expr::yields_json_text;
+    use crate::core::rql::expr::lacks_equality;
     let is_json = |f: &SchemaField| f.literal_type() == DbType::JSONTEXT;
     let counted = |distinct: bool, arg: &Option<SchemaField>, expr: &Option<ArgExpression>| {
         distinct
             && match expr {
-                Some(e) => yields_json_text(&e.expr),
+                Some(e) => lacks_equality(&e.expr),
                 None => arg.as_ref().is_some_and(is_json),
             }
     };
     let refused = keys.iter().any(is_json)
-        || computed.iter().any(|k| yields_json_text(&k.expr))
+        || computed.iter().any(|k| lacks_equality(&k.expr))
         || items.iter().any(|item| {
             let called = match item {
                 SelectItem::Aggregate { arg, arg_expr, distinct, .. } => counted(*distinct, arg, arg_expr),
@@ -2910,6 +2910,10 @@ impl Acc {
                     }
                     match v {
                         None => text.push_str("NULL"),
+                        // (An array holds a record with its fields' types.)
+                        Some(bytes) if matches!(elem.as_ref().map(|f| &f.db_type), Some(DbType::RECORD)) => {
+                            text.push_str(&crate::core::rql::records::held(bytes));
+                        }
                         Some(bytes) => {
                             let value = element(bytes)?;
                             let value = match value.as_str() {
@@ -2953,13 +2957,14 @@ impl Acc {
                     if i > 0 {
                         // `json_agg` starts a line for each array and row
                         // that is there.
-                        text.push_str(if v.is_some() && (array || row) { ", \n " } else { ", " });
+                        text.push_str(if v.is_some() && (array || row || ty == DbType::RECORD) { ", \n " } else { ", " });
                     }
                     match v {
                         None => text.push_str("null"),
                         Some(bytes) if array => text.push_str(&crate::core::rql::pg_functions::more::array_json(
                             &crate::core::rql::expr::Value::Data { bytes: bytes.clone(), db_type: DbType::ARRAY },
                         )?),
+                        Some(bytes) if ty == DbType::RECORD => text.push_str(&crate::core::rql::records::json(bytes)?),
                         Some(bytes) => {
                             let rendered = element(bytes)?;
                             match ty {
